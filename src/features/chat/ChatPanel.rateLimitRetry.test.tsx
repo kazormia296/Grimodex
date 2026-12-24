@@ -371,7 +371,8 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
     attach();
     useChatStore.setState({
       refreshContextLayers: async () => {
-        attachments.getState().record(path.id, "webSearch");
+        const store = attachments.getState();
+        store.record(store.preparationToken!, "webSearch");
         return null;
       },
     });
@@ -419,6 +420,23 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
         kind === "ok",
       );
       expect(attachments.getState().notices).toEqual(kind === "ok" ? [] : [14]);
+      if (kind !== "ok") {
+        await act(async () => {
+          send.mock.calls[1][2].onDone({ stopReason: "stopped" });
+        });
+        expect(chatApi.saveMessagePrompt).toHaveBeenCalledOnce();
+        // 再送の監査に渡る引数とプロンプトの控えに、除外名も外した印も残さない。
+        const savedAndSent = JSON.stringify([
+          send.mock.calls[1],
+          vi.mocked(chatApi.saveMessagePrompt).mock.calls,
+        ]);
+        expect(savedAndSent).not.toMatch(
+          /甲|乙|entry-[ab]|resendDropped|relationPath|notice14/,
+        );
+        expect(savedAndSent).not.toContain(
+          i18next.t("chat.relationPath.notice14"),
+        );
+      }
       expect(restore).not.toHaveBeenCalled();
       expect(JSON.stringify(state().messages)).not.toMatch(/甲と乙|entry-a/);
     },
@@ -651,7 +669,7 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
       expect(attachments.getState()).toBe(before);
     });
     it.each(["s1", null])(
-      "会話の作成中に選んだ道は作成先に結び付けずに残す（会話 %s）",
+      "会話の作成中に選んだ道は未定の時だけ作成先に結び付け、次に送れる（会話 %s）",
       async (sessionId) => {
         const send = stream();
         const pending = gate();
@@ -672,16 +690,29 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
         expect(state().activeSessionId).toBe(session.id);
         expect(send).toHaveBeenCalledOnce();
         expectOriginalPath(send.mock.calls[0]);
+        const bound = { ...next, target: other.target };
         expect(attachments.getState()).toMatchObject({
-          attachment: next,
-          target: next.target,
+          attachment: bound,
+          target: bound.target,
           createdSessionId: null,
           preparingId: null,
           outcome: null,
           notices: [6],
         });
-        store.begin(next.id);
-        expect(attachments.getState().preparingId).toBe(next.id);
+        vi.mocked(paths.checkRelationPathForChat).mockImplementationOnce(
+          async () => {
+            expect(attachments.getState().preparingId).toBe(next.id);
+            return { ...ok, ...bound };
+          },
+        );
+        await original.sendMessage(B, undefined, {
+          relationPath: attachments.getState().attachment!,
+        });
+        expect(send).toHaveBeenCalledTimes(2);
+        const request = JSON.stringify(send.mock.calls[1][0]);
+        expect(request).toContain(other.shownText);
+        expect(request).not.toContain(path.shownText);
+        expect(attachments.getState().attachment).toBeNull();
       },
     );
     function pauseCheck() {
@@ -696,6 +727,102 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
       );
       return { started: started.promise, release: pending.release };
     }
+    async function stopDuringCheck() {
+      const check = pauseCheck();
+      attachments.getState().offer(path);
+      const first = original.sendMessage(A, undefined, { relationPath: path });
+      await check.started;
+      state().stopGeneration();
+      return async () => {
+        check.release();
+        await first;
+      };
+    }
+    it.each([false, true])(
+      "停止した確認が次の開始後に戻っても次の準備と受付を奪わない（次は本文のみ %s）",
+      async (plain) => {
+        const send = stream();
+        const finishFirst = await stopDuringCheck();
+        const started = gate();
+        const pending = gate();
+        const refresh = state().refreshContextLayers;
+        useChatStore.setState({
+          refreshContextLayers: vi
+            .fn(refresh)
+            .mockImplementationOnce(async (opts) => {
+              started.release();
+              await pending.promise;
+              return plain ? null : refresh(opts);
+            }),
+        });
+        if (plain) limitOnce(send);
+        const second = original.sendMessage(B, undefined, {
+          relationPath: path,
+        });
+        await started.promise;
+        await finishFirst();
+        const preparing = attachments.getState();
+        pending.release();
+        await second;
+        expect(send).toHaveBeenCalledOnce();
+        if (plain) {
+          expectPlain(send.mock.calls[0], B);
+          expect(attachments.getState().attachment).toEqual(path);
+          await advance();
+          expect(send).toHaveBeenCalledTimes(2);
+          expectPlain(send.mock.calls[1], B);
+          expect(attachments.getState().attachment).toEqual(path);
+        } else {
+          expectOriginalPath(send.mock.calls[0]);
+          expect(attachments.getState().attachment).toBeNull();
+        }
+        expect(preparing).toMatchObject({
+          preparingId: path.id,
+          outcome: null,
+        });
+      },
+    );
+    it("停止後に入れ替えた道を古い指定で送り直しても本文だけを送る", async () => {
+      const send = stream();
+      const finishFirst = await stopDuringCheck();
+      attachments.getState().offer(other);
+      await original.sendMessage(B, undefined, { relationPath: path });
+      await finishFirst();
+      expect(send).toHaveBeenCalledOnce();
+      expectPlain(send.mock.calls[0], B);
+      expect(paths.checkRelationPathForChat).toHaveBeenCalledOnce();
+      expect(attachments.getState().attachment).toEqual(other);
+    });
+    it.each(["外す", "入れ替え", "そのまま"])(
+      "受付前の429の待ちで%s：再送開始時に同じ添付だけを使う",
+      async (operation) => {
+        const send = stream();
+        const store = attachments.getState();
+        store.offer(path);
+        useChatStore.setState({
+          refreshContextLayers: vi
+            .fn(state().refreshContextLayers)
+            .mockRejectedValueOnce(new Error("429")),
+        });
+        vi.useFakeTimers();
+        await original.sendMessage(A, undefined, { relationPath: path });
+        expect(state().isRateLimitRetryPending).toBe(true);
+        expect(attachments.getState().attachment).toEqual(path);
+        expect(send).not.toHaveBeenCalled();
+        if (operation === "外す") store.remove(path.id);
+        if (operation === "入れ替え") store.offer(other);
+        await advance();
+        expect(send).toHaveBeenCalledOnce();
+        if (operation === "そのまま") expectOriginalPath(send.mock.calls[0]);
+        else expectPlain(send.mock.calls[0]);
+        expect(paths.checkRelationPathForChat).toHaveBeenCalledTimes(
+          operation === "そのまま" ? 1 : 0,
+        );
+        expect(attachments.getState().attachment).toEqual(
+          operation === "入れ替え" ? other : null,
+        );
+      },
+    );
     it.each(["移動後", "移動前"])(
       "確認中の%sに選んだ道は終了時に移動先と照合する",
       async (order) => {

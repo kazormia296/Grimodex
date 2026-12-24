@@ -181,8 +181,9 @@ function withRelationPathPreparation(
   return (content, instruction, options) => {
     const path = options?.relationPath;
     if (!path) return send(content, instruction, options);
-    // 初回だけ記録を作り、準備の前に作る seed と再送の札で共有する。
-    const initial = (options._rateLimitRetry ?? 0) >= 1 ? undefined : {};
+    // seed と再送の札で共有する記録は試行ごとに作り、前の準備の印は引き継がない。
+    const retry = (options._rateLimitRetry ?? 0) >= 1;
+    const attempt = retry ? { ...options._pathSend, token: undefined } : {};
     let preparation: ReturnType<typeof beginRelationPathSend>;
     const finish = () => {
       preparation?.finish();
@@ -193,14 +194,17 @@ function withRelationPathPreparation(
       instruction,
       {
         ...options,
-        _pathSend: initial ?? options._pathSend,
+        _pathSend: attempt,
         _onAccepted: () => {
           preparation?.accept();
           finish();
           options._onAccepted?.();
         },
       },
-      () => (preparation = beginRelationPathSend(path.id, initial)),
+      () => {
+        if (retry && options._pathSend?.preparedId !== path.id) return;
+        return (preparation = beginRelationPathSend(path.id, attempt));
+      },
     ).finally(finish);
   };
 }
@@ -579,7 +583,16 @@ export function createChatTurnStoreActions(
           sessionIdForPersist = session.id;
           turnSessionId = session.id;
           sendControl.sessionId = session.id;
-          pathSend?.bindCreatedSession(session.id);
+          if (turnWorkspaceIdentity)
+            pathSend?.bindCreatedSession(session.id, {
+              workspacePath: turnWorkspaceIdentity.path,
+              workspaceOpenRevision: turnWorkspaceIdentity.openRevision,
+              projectId: turnProjectId,
+              chatScope,
+              activeSceneId,
+              scopeAnchorId,
+              sessionId: null,
+            });
           set((state) => ({
             sessions: [session, ...state.sessions],
             activeSessionId: session.id,

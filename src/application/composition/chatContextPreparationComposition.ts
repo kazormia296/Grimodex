@@ -1807,7 +1807,8 @@ async function prepareWithRelationPath(
       openRevision: target.workspaceOpenRevision,
     });
   // 未定で始めた送信は、自分で作成した会話だけを初回と受付後の再送で使える。
-  const { createdSessionId, preparedId, acceptedId } = input.pathSend ?? {};
+  const { createdSessionId, preparedId, acceptedId, token } =
+    input.pathSend ?? {};
   const bound =
     target.sessionId === null &&
     createdSessionId &&
@@ -1857,10 +1858,10 @@ async function prepareWithRelationPath(
       result = insertRelationPathBlock(prepared, block, tokens, check.lang);
     } catch {
       debugLog.warn("relation-path", "insert");
-      state.reject(id, "unavailable", resend);
+      if (token !== undefined) state.reject(token, "unavailable", resend);
       throw new RelationPathSendError();
     }
-    state.record(id, "included");
+    if (token !== undefined) state.record(token, "included");
     return result;
   }
   if (resend && check.kind !== "unavailable") {
@@ -1870,29 +1871,41 @@ async function prepareWithRelationPath(
       debugLog.warn("relation-path", "workspace");
       throw new RelationPathSendError();
     }
-    state.record(id, "resendDropped");
+    if (token !== undefined) state.record(token, "resendDropped");
     return rebuilt;
   }
-  state.reject(id, check.kind === "changed" ? check : check.kind, resend);
+  if (token !== undefined)
+    state.reject(token, check.kind === "changed" ? check : check.kind, resend);
   throw new RelationPathSendError();
 }
 
 export const chatContextPreparationComposition: ChatContextPreparationPort = {
-  beginRelationPathSend(id, initial) {
+  beginRelationPathSend(id, attempt) {
     const state = useRelationPathAttachmentStore.getState();
-    state.begin(id);
-    if (initial && useRelationPathAttachmentStore.getState().preparingId === id)
-      initial.preparedId = id;
+    const token = state.begin(id, attempt.acceptedId === id);
+    if (token === undefined) return;
+    attempt.token = token;
+    attempt.preparedId = id;
     return {
-      bindCreatedSession: (sessionId) => {
-        if (initial?.preparedId === id) initial.createdSessionId = sessionId;
-        state.bindCreatedSession(id, sessionId);
+      bindCreatedSession: (sessionId, source) => {
+        if (
+          useRelationPathAttachmentStore.getState().preparationToken !==
+            token ||
+          !state.target ||
+          !sameRelationPathTarget(state.target, source)
+        )
+          return;
+        attempt.createdSessionId = sessionId;
+        state.bindCreatedSession(token, sessionId, source);
       },
       accept: () => {
-        if (initial?.preparedId === id) initial.acceptedId = id;
-        state.accept(id);
+        const current = useRelationPathAttachmentStore.getState();
+        if (current.preparationToken !== token) return;
+        if (current.includedToken === token) attempt.acceptedId = id;
+        else if (!attempt.acceptedId) delete attempt.preparedId;
+        state.accept(token);
       },
-      finish: () => state.finish(id),
+      finish: () => state.finish(token),
     };
   },
   capture: capturePreparationSnapshot,
@@ -1900,16 +1913,19 @@ export const chatContextPreparationComposition: ChatContextPreparationPort = {
     const captured = resolveCapturedSnapshot(input, snapshot);
     if (input.purpose === "send" && input.relationPath) {
       const { id, resend } = input.relationPath;
-      const preparedId = resend
-        ? input.pathSend?.preparedId
-        : useRelationPathAttachmentStore.getState().preparingId;
-      if (preparedId !== id) return prepareCaptured(input, captured);
+      const { token, preparedId, acceptedId } = input.pathSend ?? {};
+      const state = useRelationPathAttachmentStore.getState();
+      const acceptedRetry = resend && acceptedId === id;
+      if (
+        preparedId !== id ||
+        (!acceptedRetry && token !== state.preparationToken)
+      )
+        return prepareCaptured(input, captured);
       const web = captured.kind === "public-web";
       if (!web && input.route?.transport !== "codex-app-server")
         return prepareWithRelationPath(input, captured);
-      useRelationPathAttachmentStore
-        .getState()
-        .record(id, web ? "webSearch" : "codexTransport");
+      if (token !== undefined)
+        state.record(token, web ? "webSearch" : "codexTransport");
     }
     return prepareCaptured(input, captured);
   },

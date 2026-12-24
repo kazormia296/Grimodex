@@ -1,5 +1,11 @@
 // @vitest-environment happy-dom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { changeUiLanguage } from "@/lib/i18n";
 import en from "@/locales/en.json";
@@ -42,8 +48,7 @@ it.each(["ja", "en"] as const)(
     const text = (lang === "ja" ? ja : en).chat.relationPath;
     const state = store.getState();
     state.offer(attachment);
-    state.begin(attachment.id);
-    const { container } = render(
+    const { container, rerender } = render(
       <RelationPathAttachmentBlock
         attachment={attachment}
         notices={[6]}
@@ -56,11 +61,35 @@ it.each(["ja", "en"] as const)(
     screen.getByText(text.timing);
     screen.getByText(text.reply);
     screen.getByText(text.notice6);
-    const button = screen.getByRole("button", { name: text.remove });
-    fireEvent.click(button);
+    screen.getByRole("button", { name: text.remove });
+    let token!: number;
+    act(() => {
+      token = state.begin(attachment.id)!;
+    });
+    expect(container.textContent).not.toContain(attachment.shownText);
+    expect(screen.queryByRole("heading")).toBeNull();
+    expect(screen.queryByRole("button")).toBeNull();
+    screen.getByText(text.notice6);
+    state.remove(attachment.id);
     expect(store.getState().attachment).toBe(attachment);
-    state.finish(attachment.id);
-    fireEvent.click(button);
+    act(() => state.finish(token));
+    fireEvent.click(screen.getByRole("button", { name: text.remove }));
+    expect(store.getState().attachment).toBeNull();
+    act(() => {
+      state.offer(attachment);
+      state.begin(attachment.id);
+    });
+    const next = { ...attachment, id: "next", shownText: "丙と丁" };
+    act(() => state.offer(next));
+    rerender(
+      <RelationPathAttachmentBlock
+        attachment={next}
+        notices={store.getState().notices}
+        remove={state.remove}
+      />,
+    );
+    screen.getByText(next.shownText);
+    fireEvent.click(screen.getByRole("button", { name: text.remove }));
     expect(store.getState().attachment).toBeNull();
   },
 );

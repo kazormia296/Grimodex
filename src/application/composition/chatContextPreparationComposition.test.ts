@@ -671,8 +671,12 @@ describe("最初の送信に採択された Codex の露出", () => {
       shownText: "甲と乙は友人。",
       shownDecisions: [],
     };
-    const args = { workspaceIdentity, relationPath: path };
-    const pathSend = { preparedId: path.id };
+    const pathSend = { preparedId: path.id, token: 0 };
+    const args = { workspaceIdentity, relationPath: path, pathSend };
+    function begin(id: string) {
+      pathSend.preparedId = id;
+      pathSend.token = attachments.getState().begin(id)!;
+    }
     const check = () => vi.mocked(paths.checkRelationPathForChat);
     beforeEach(() => {
       setCurrentWorkspaceIdentity({ path: "/ws", openRevision: 1 });
@@ -682,7 +686,7 @@ describe("最初の送信に採択された Codex の露出", () => {
         lang: "ja",
       });
       attachments.getState().offer(path);
-      attachments.getState().begin(path.id);
+      begin(path.id);
     });
     afterEach(() => {
       attachments.setState(attachments.getInitialState(), true);
@@ -713,7 +717,7 @@ describe("最初の送信に採択された Codex の露出", () => {
         const scope = { chatScope, activeSceneId, scopeAnchorId };
         const relationPath = { ...path, target: { ...target, ...scope } };
         attachments.getState().offer(relationPath);
-        attachments.getState().begin(relationPath.id);
+        begin(relationPath.id);
         let release!: () => void;
         const gate = new Promise<void>((resolve) => {
           release = resolve;
@@ -728,6 +732,7 @@ describe("最初の送信に採択された Codex の露出", () => {
           ...scope,
           threadFocus,
           workspaceIdentity,
+          pathSend,
           relationPath,
           effectiveSceneId: chatScope === "scene" ? scene.id : null,
         });
@@ -754,7 +759,7 @@ describe("最初の送信に採択された Codex の露出", () => {
         const scope = { chatScope, activeSceneId, scopeAnchorId: null };
         const relationPath = { ...path, target: { ...target, ...scope } };
         attachments.getState().offer(relationPath);
-        attachments.getState().begin(relationPath.id);
+        begin(relationPath.id);
         usePhaseStore.setState({ projectResolutionModeMissing: true });
         let release!: () => void;
         const gate = new Promise<void>((resolve) => {
@@ -769,6 +774,7 @@ describe("最初の送信に採択された Codex の露出", () => {
         const pending = prepare({
           ...scope,
           workspaceIdentity,
+          pathSend,
           relationPath,
           effectiveSceneId: chatScope === "scene" ? scene.id : null,
         });
@@ -802,7 +808,7 @@ describe("最初の送信に採択された Codex の露出", () => {
           shownText: "犬と猫は仲間。",
         };
         attachments.getState().offer(relationPath);
-        attachments.getState().begin(relationPath.id);
+        begin(relationPath.id);
         for (const deliveryMode of ["plain", "cache"] as const) {
           m.enabled = deliveryMode === "cache";
           check().mockResolvedValue({
@@ -812,6 +818,7 @@ describe("最初の送信に採択された Codex の露出", () => {
           });
           const result = await prepare({
             workspaceIdentity,
+            pathSend,
             relationPath,
             chatScope,
             effectiveSceneId: chatScope === "scene" ? scene.id : null,
@@ -855,14 +862,36 @@ describe("最初の送信に採択された Codex の露出", () => {
         expect(check()).not.toHaveBeenCalled();
       },
     );
+    it("同じ道で次の準備が始まると、古い照合と遅れた受付は次の印を使えない", async () => {
+      const beginSend =
+        chatContextPreparationComposition.beginRelationPathSend!;
+      const first = {};
+      const previous = beginSend(path.id, first)!;
+      const second = {};
+      const current = beginSend(path.id, second)!;
+      const stale = await prepare({ ...args, pathSend: first });
+      expect(stale.prompt).not.toContain(path.shownText);
+      expect(check()).not.toHaveBeenCalled();
+      await prepare({ ...args, pathSend: second });
+      previous.bindCreatedSession("other", target);
+      previous.accept();
+      previous.finish();
+      expect(first).not.toHaveProperty("createdSessionId");
+      expect(first).not.toHaveProperty("acceptedId");
+      expect(attachments.getState().attachment).toBe(path);
+      current.accept();
+      current.finish();
+      expect(second).toHaveProperty("acceptedId", path.id);
+      expect(attachments.getState().attachment).toBeNull();
+    });
     it("未定の会話の道は受付済みの同じ送信の再送でだけ作成先に引き継ぐ", async () => {
       const state = attachments.getState();
       const initial = {};
       const send = chatContextPreparationComposition.beginRelationPathSend!(
         path.id,
         initial,
-      );
-      send.bindCreatedSession("created");
+      )!;
+      send.bindCreatedSession("created", target);
       await prepare({ ...args, pathSend: initial, sessionId: "created" });
       const retry = {
         ...args,
@@ -879,7 +908,7 @@ describe("最初の送信に採択された Codex の露出", () => {
       );
       await prepare({ ...retry, sessionId: "created" });
       state.offer(path);
-      state.begin(path.id);
+      begin(path.id);
       await expect(prepare({ ...args, sessionId: "created" })).rejects.toThrow(
         RelationPathSendError,
       );
@@ -935,6 +964,7 @@ describe("最初の送信に採択された Codex の露出", () => {
           ...scope,
           workspaceIdentity,
           effectiveSceneId: null,
+          pathSend,
           relationPath,
         }),
       ).rejects.toThrow(RelationPathSendError);
@@ -942,7 +972,7 @@ describe("最初の送信に採択された Codex の露出", () => {
       expect(attachments.getState().notices).toEqual([]);
     });
     it("作業場が未確定の時と読んでいる間に切り替わった時は断る", async () => {
-      await expect(prepare({ relationPath: path })).rejects.toThrow(
+      await expect(prepare({ relationPath: path, pathSend })).rejects.toThrow(
         RelationPathSendError,
       );
       expect(check()).not.toHaveBeenCalled();
@@ -1048,7 +1078,7 @@ describe("最初の送信に採択された Codex の露出", () => {
     it.each(["public-web", "app-server"] as const)(
       "準備していない道には %s の知らせを出さない",
       async (transport) => {
-        attachments.getState().finish(path.id);
+        attachments.getState().finish(pathSend.token);
         await prepareExcluded(transport);
         expect(attachments.getState()).toMatchObject({
           notices: [],
@@ -1063,7 +1093,7 @@ describe("最初の送信に採択された Codex の露出", () => {
         const result = await prepareExcluded(transport);
         expect(JSON.stringify(result)).not.toContain(path.shownText);
         expect(check()).not.toHaveBeenCalled();
-        attachments.getState().accept(path.id);
+        attachments.getState().accept(pathSend.token);
         expect(attachments.getState()).toMatchObject({
           attachment: path,
           notices: [web ? 12 : 13],

@@ -32,6 +32,8 @@ interface State {
   attachment: Attachment | null;
   target: Target | null;
   preparingId: string | null;
+  preparationToken: number | null;
+  includedToken: number | null;
   createdSessionId: string | null;
   pendingTarget: Target | null;
   acceptedId: string | null;
@@ -39,18 +41,28 @@ interface State {
   notices: readonly number[];
   offer(attachment: Attachment): void;
   remove(id: string): void;
-  begin(id: string | null): void;
-  bindCreatedSession(id: string, sessionId: string): void;
-  finish(id: string): void;
-  record(id: string, outcome: Outcome): void;
-  accept(id: string): void;
-  reject(id: string, reason: Rejection, resend?: boolean): void;
+  begin(id: string, acceptedRetry?: boolean): number | undefined;
+  bindCreatedSession(token: number, sessionId: string, source: Target): void;
+  finish(token: number): void;
+  record(token: number, outcome: Outcome): void;
+  accept(token: number): void;
+  reject(token: number, reason: Rejection, resend?: boolean): void;
   syncTarget(target: Target): void;
 }
+
+export function selectNextRelationPathAttachment({
+  attachment,
+  preparingId,
+}: Pick<State, "attachment" | "preparingId">) {
+  return attachment?.id === preparingId ? null : attachment;
+}
+
 const empty = {
   attachment: null,
   target: null,
   preparingId: null,
+  preparationToken: null,
+  includedToken: null,
   createdSessionId: null,
   pendingTarget: null,
   acceptedId: null,
@@ -58,8 +70,35 @@ const empty = {
   notices: [],
 };
 export const useRelationPathAttachmentStore = create<State>((set, get) => {
-  const matches = (id: string) =>
-    (get().attachment?.id ?? get().acceptedId) === id;
+  let sequence = 0;
+  const matches = (token: number) => {
+    const { attachment, acceptedId, preparingId, preparationToken } = get();
+    return (
+      token === preparationToken &&
+      (attachment?.id ?? acceptedId) === preparingId
+    );
+  };
+  const finish = (
+    token: number,
+    result?: Pick<State, "outcome" | "notices">,
+  ) => {
+    const { preparationToken, target, pendingTarget } = get();
+    if (preparationToken !== token) return;
+    if (
+      pendingTarget &&
+      target &&
+      !sameRelationPathTarget(target, pendingTarget)
+    )
+      set(empty);
+    else
+      set({
+        preparingId: null,
+        preparationToken: null,
+        includedToken: null,
+        pendingTarget: null,
+        ...result,
+      });
+  };
   return {
     ...empty,
     offer: (attachment) =>
@@ -72,62 +111,69 @@ export const useRelationPathAttachmentStore = create<State>((set, get) => {
         notices: get().attachment ? [6] : [],
       }),
     remove: (id) => {
-      if (get().attachment?.id === id && !get().preparingId) set(empty);
+      const state = get();
+      if (selectNextRelationPathAttachment(state)?.id !== id) return;
+      set(
+        state.preparingId
+          ? { attachment: null, target: null, notices: [] }
+          : empty,
+      );
     },
-    begin: (id) => {
-      if (id === (get().attachment?.id ?? null))
-        set({
-          preparingId: id,
-          createdSessionId: null,
-          acceptedId: null,
-          outcome: null,
-          notices: [],
-        });
+    begin: (id, acceptedRetry) => {
+      const { attachment, acceptedId } = get();
+      if (id !== (acceptedRetry ? acceptedId : attachment?.id)) return;
+      const token = ++sequence;
+      set({
+        preparingId: id,
+        preparationToken: token,
+        includedToken: null,
+        createdSessionId: null,
+        outcome: null,
+        notices: [],
+      });
+      return token;
     },
-    bindCreatedSession: (id, sessionId) => {
-      const { preparingId, attachment } = get();
+    bindCreatedSession: (token, sessionId, source) => {
+      const { preparationToken, preparingId, attachment } = get();
       if (
-        preparingId !== id ||
-        attachment?.id !== id ||
-        attachment.target.sessionId !== null
+        preparationToken !== token ||
+        !attachment ||
+        source.sessionId !== null ||
+        !sameRelationPathTarget(attachment.target, source)
       )
         return;
       const target = { ...attachment.target, sessionId };
       set({
-        createdSessionId: sessionId,
+        createdSessionId: attachment.id === preparingId ? sessionId : null,
         target,
         attachment: { ...attachment, target },
       });
     },
-    finish: (id) => {
-      const { preparingId, target, pendingTarget } = get();
-      if (preparingId !== id) return;
-      if (
-        pendingTarget &&
-        target &&
-        !sameRelationPathTarget(target, pendingTarget)
-      )
-        set(empty);
-      else set({ preparingId: null, pendingTarget: null });
-    },
-    record: (id, outcome) => {
-      if (matches(id))
+    finish,
+    record: (token, outcome) => {
+      if (get().preparationToken !== token) return;
+      // 次の道が選ばれていても、今回実際に添えたかは受付時に必要。
+      const includedToken = outcome === "included" ? token : null;
+      if (!matches(token)) set({ includedToken });
+      else
         set({
+          includedToken,
           outcome,
           notices: outcome === "resendDropped" ? [] : noticesByOutcome[outcome],
         });
     },
-    accept: (id) => {
-      const { attachment, acceptedId, outcome } = get();
+    accept: (token) => {
+      if (!matches(token)) return;
+      const { attachment, acceptedId, outcome, preparingId: id } = get();
       if (attachment?.id === id && outcome === "included")
         set({ attachment: null, acceptedId: id });
       else if (acceptedId === id && outcome === "resendDropped")
         set({ notices: noticesByOutcome.resendDropped });
     },
-    reject: (id, reason, resend) => {
-      if (!matches(id)) return;
+    reject: (token, reason, resend) => {
+      if (!matches(token)) return;
       const { attachment } = get();
-      if (resend) set({ outcome: null, notices: [10] });
+      if (resend) finish(token, { outcome: null, notices: [10] });
       else if (typeof reason !== "string" && attachment) {
         const { shownText, shownDecisions } = reason;
         set({

@@ -1,5 +1,9 @@
 import { useTranslation } from "react-i18next";
 import type { ChatRelationPathAttachment } from "./relationPathAttachment";
+import {
+  selectNextRelationPathAttachment,
+  useRelationPathAttachmentStore,
+} from "./relationPathAttachmentStore";
 
 interface Props {
   attachment: ChatRelationPathAttachment | null;
@@ -8,11 +12,14 @@ interface Props {
 }
 
 export function RelationPathAttachmentBlock({
-  attachment,
+  attachment: selected,
   notices,
   remove,
 }: Props) {
   const { t } = useTranslation();
+  const attachment = useRelationPathAttachmentStore(({ preparingId }) =>
+    selectNextRelationPathAttachment({ attachment: selected, preparingId }),
+  );
   if (!attachment && !notices.length) return null;
   return (
     <div>
