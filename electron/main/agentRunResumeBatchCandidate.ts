@@ -19,13 +19,18 @@ import { readAgentRunInteractionStates } from "./agentRunInteractions.js";
 import {
   readInterruptedOrigin,
   readPersistence,
+  timedRunReader,
   unavailable,
   type Reader,
   type RunView,
 } from "./agentRunInterrupted.js";
 import { parseAgentRunLedger } from "./agentRunLedgerRead.js";
 import { buildAdoptedBatchCheckpoint } from "./agentRunResumeAdopted.js";
-import type { assembleBatchResume } from "./agentRunResumeAssemble.js";
+import type {
+  assembleBatchResume,
+  ResumeSendTargets,
+} from "./agentRunResumeAssemble.js";
+import type { readResumeCurrent } from "./agentRunResumeNow.js";
 import {
   matchFixedTextLocale,
   toBatchFixedTexts,
@@ -113,6 +118,25 @@ export function verifyBatchRecords(
   return { kind: "verified" as const, checkpoint, ledger, calls };
 }
 
+function currentDeps(
+  reader: Pick<Reader, "read"> & { check: () => void },
+  backend: Pick<Backend, "dbExecute">,
+  identity: unknown,
+): Parameters<typeof readResumeCurrent>[0] {
+  return {
+    identity,
+    dbExecute: (...args) => reader.read(() => backend.dbExecute(...args)),
+    read: async (start) => {
+      reader.check();
+      try {
+        return await start();
+      } finally {
+        reader.check();
+      }
+    },
+  };
+}
+
 export function currentReader(
   reader: Reader,
   backend: Pick<Backend, "dbExecute">,
@@ -120,20 +144,101 @@ export function currentReader(
 ): Parameters<typeof assembleBatchResume>[0]["readCurrent"] {
   return async (input) =>
     (await import("./agentRunResumeNow.js")).readResumeCurrent(
-      {
-        identity: reader.context.callerIdentity,
-        dbExecute: (...args) => reader.read(() => backend.dbExecute(...args)),
-        read: async (start) => {
-          check();
-          try {
-            return await start();
-          } finally {
-            check();
-          }
-        },
-      },
+      currentDeps(
+        { read: reader.read, check },
+        backend,
+        reader.context.callerIdentity,
+      ),
       input,
     );
+}
+
+export function interactionStatesReader(
+  reader: Pick<Reader, "read">,
+  backend: Pick<Backend, "agentRunReadInteractions">,
+  request: Parameters<typeof readAgentRunInteractionStates>[1],
+) {
+  return () =>
+    readAgentRunInteractionStates(
+      {
+        agentRunReadInteractions: async (scope) =>
+          JSON.stringify(
+            await reader.read(() => {
+              if (!backend.agentRunReadInteractions) return unavailable();
+              return backend.agentRunReadInteractions(scope);
+            }),
+          ),
+      },
+      request,
+    );
+}
+
+export async function recheckResumeSend(
+  backend: Pick<Backend, "dbExecute">,
+  identity: unknown,
+  checkCurrent: () => void,
+  projectId: string,
+  runId: string,
+  targets: ResumeSendTargets,
+) {
+  const reader = timedRunReader(checkCurrent);
+  const { judgeResumeSnapshot, resumeBasis } =
+    await import("./agentRunResumeAssemble.js");
+  const { readResumeCurrent, readResumeStamp } =
+    await import("./agentRunResumeNow.js");
+  const { reads, stripped, treeTargets } = targets;
+  const deps = currentDeps(reader, backend, identity);
+  const input = {
+    projectId,
+    runId,
+    exposure: targets,
+    treeTargets,
+    basis: [
+      ...resumeBasis(reads),
+      ...Array.from(targets.injectedDefinitionIds, (sourceId) => ({
+        sourceKind: "codex_detail_definition",
+        sourceId,
+      })),
+    ],
+  };
+  const seen = new Set<string>();
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const before = await readResumeStamp(deps, input, "before");
+    const snapshot = await readResumeCurrent(deps, input);
+    const after = await readResumeStamp(deps, input, "after");
+    for (const id of before.ids) seen.add(id);
+    for (const id of after.ids) seen.add(id);
+    reader.check();
+    if (canonicalJson(before) !== canonicalJson(after)) continue;
+    const result = judgeResumeSnapshot(
+      targets,
+      snapshot,
+      treeTargets,
+      reads,
+      targets.entriesWithLaterOutput,
+    );
+    if (result.kind === "blocked_hidden") return result.kind;
+    // after.ids は重複のない seen の部分集合。全試行で見た行が残っていることを確かめる。
+    if (seen.size !== after.ids.length) return "unverifiable";
+    if (result.kind !== "strip" && result.kind !== "continue")
+      return result.kind;
+    if (snapshot.kind !== "ok") return "unverifiable";
+    for (const id of targets.injectedEntryIds) {
+      if (!snapshot.injectedEntryIds?.has(id)) return "unverifiable";
+    }
+    for (const id of targets.injectedDefinitionIds) {
+      if (!snapshot.current.get(`codex_detail_definition:${id}`))
+        return "unverifiable";
+    }
+    if (reads.some((read) => read.unknownSource)) return "unverifiable";
+    if (
+      result.kind === "strip" &&
+      !result.toolCallIds.every((id) => stripped.has(id))
+    )
+      return "strip";
+    return "continue";
+  }
+  return "unverifiable";
 }
 
 async function readCandidate(
@@ -190,18 +295,11 @@ async function readCandidate(
     {
       readCurrent: currentReader(reader, backend),
       readInteractionStates: async () =>
-        (interactionStateOf = await readAgentRunInteractionStates(
-          {
-            agentRunReadInteractions: async (scope) =>
-              JSON.stringify(
-                await reader.read(() => {
-                  if (!backend.agentRunReadInteractions) return unavailable();
-                  return backend.agentRunReadInteractions(scope);
-                }),
-              ),
-          },
+        (interactionStateOf = await interactionStatesReader(
+          reader,
+          backend,
           request,
-        )),
+        )()),
     },
     {
       projectId: request.projectId,
@@ -229,6 +327,7 @@ async function readCandidate(
   const adopted = buildAdoptedBatchCheckpoint(
     verifiedCheckpoint,
     assembled.batch,
+    assembled.emptyExposureToolCallIds,
   );
   if (!adopted) return stop("invalid_adopted_checkpoint");
   if (!interactionStateOf) return unavailable();
@@ -243,6 +342,7 @@ async function readCandidate(
     pending: [view.pendingId, view.pendingVersion] as const,
     digest,
     batch: assembled.batch,
+    sendTargets: assembled.sendTargets,
     adoptedCreateIds: assembled.adoptedCreateIds,
     hasReissueCard: assembled.hasReissueCard,
     reissueCardToolCallId: assembled.reissueCardToolCallId,

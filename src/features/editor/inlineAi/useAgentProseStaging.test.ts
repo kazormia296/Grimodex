@@ -35,6 +35,7 @@ const h = vi.hoisted(() => ({
   enqueue: vi.fn(),
   clear: vi.fn(),
   loadLatestProposedProse: vi.fn(async () => h.proposal),
+  loadProposedProseById: vi.fn(async () => h.proposal),
   isAutoAcceptEnabled: vi.fn(async () => h.enabled),
   isProposalStale: vi.fn(async () => h.stale),
   isProseDeferred: vi.fn(async () => false),
@@ -68,6 +69,7 @@ vi.mock("@/features/agent-writes/proseStagingStore", async (importOriginal) => {
       (selector: (s: unknown) => unknown) => selector(getState()),
       {
         getState,
+        getInitialState: actual.useProseStagingStore.getInitialState,
         setState: actual.useProseStagingStore.setState,
         subscribe: actual.useProseStagingStore.subscribe,
       },
@@ -79,6 +81,7 @@ vi.mock("@/features/agent-writes/proseDeferral", () => ({
 }));
 vi.mock("@/features/agent-writes/prose", () => ({
   loadLatestProposedProse: h.loadLatestProposedProse,
+  loadProposedProseById: h.loadProposedProseById,
   agentAcceptProseStage: h.agentAcceptProseStage,
   agentDiscardProseStage: h.agentDiscardProseStage,
 }));
@@ -488,7 +491,7 @@ describe("useAgentProseStaging — 提案の保存待ち", () => {
     h.clear.mockReset();
     h.enqueue.mockReset();
     diffApi.showProvidedText.mockReset();
-    useProseStagingStore.setState({ pending: null });
+    useProseStagingStore.setState(useProseStagingStore.getInitialState(), true);
     dirty(false);
   });
 
@@ -656,7 +659,22 @@ describe("useAgentProseStaging — 提案の保存待ち", () => {
     transaction();
     await vi.advanceTimersByTimeAsync(0);
     // 再描画しない mock なので、同じ effect が一度だけ空の枠を照合する。
-    expect(h.reads.slice(expired)).toEqual([{ ...before, pending: null }]);
+    expect(h.reads.slice(expired)).toEqual([
+      {
+        ...before,
+        pending: null,
+        queue: { [proposal.sceneId]: [proposal] },
+        queueVersion: before.queueVersion + 3,
+        gate: {
+          [proposal.sceneId]: {
+            hidden: new Set(),
+            waiting: proposal.stagingId,
+            paused: false,
+            streak: 1,
+          },
+        },
+      },
+    ]);
     expect(h.saveDocument).toHaveBeenCalledTimes(1);
     expect(diffApi.showProvidedText).not.toHaveBeenCalled();
   });
@@ -702,14 +720,17 @@ describe("useAgentProseStaging — 提案の保存待ち", () => {
       if (exit === "unmount") reject(new Error("late"));
       else resolve();
       await vi.advanceTimersByTimeAsync(10_000);
-      expect(pending()).toBe(proposal);
+      expect(pending()).toBeNull();
+      expect(
+        useProseStagingStore.getState().queue?.[proposal.sceneId]?.[0],
+      ).toEqual(proposal);
       expect(diffApi.showProvidedText).not.toHaveBeenCalled();
       expect(debugLog.warn).not.toHaveBeenCalled();
       expect(h.toastError).not.toHaveBeenCalled();
     },
   );
 
-  it("T5 保存の reject は既存の警告を記録し、pending を保つ", async () => {
+  it("保存の reject は警告を記録し、提案は残して知らせを一回出す", async () => {
     const { reject, proposal } = start();
     reject(new Error("save failed"));
     await vi.advanceTimersByTimeAsync(0);
@@ -721,7 +742,9 @@ describe("useAgentProseStaging — 提案の保存待ち", () => {
     );
     await vi.advanceTimersByTimeAsync(10_000);
     expect(pending()).toBe(proposal);
-    expect(h.toastError).not.toHaveBeenCalled();
+    expect(h.toastError).toHaveBeenCalledExactlyOnceWith(
+      "inlineAi.proposalSaveNotConfirmed",
+    );
     expect(diffApi.showProvidedText).not.toHaveBeenCalled();
   });
 
@@ -750,14 +773,16 @@ describe("useAgentProseStaging — 提案の保存待ち", () => {
     expect(pending()).toBeNull();
     unmount();
     dirty(false);
-    h.loadLatestProposedProse.mockClear();
-    h.enqueue.mockImplementation((pending) =>
-      useProseStagingStore.setState({ pending }),
-    );
+    const state = useProseStagingStore.getState;
+    expect(state().queue[proposal.sceneId][0]).toBe(proposal);
+    expect(h.loadProposedProseById).not.toHaveBeenCalled();
     const reopened = mount();
     await vi.advanceTimersByTimeAsync(0);
-    expect(h.loadLatestProposedProse).toHaveBeenCalledTimes(2);
-    expect(h.enqueue).toHaveBeenCalledExactlyOnceWith(proposal);
+    expect(h.loadProposedProseById).toHaveBeenCalledExactlyOnceWith(
+      proposal.stagingId,
+      { projectId: "proj-1", sceneId: proposal.sceneId },
+    );
+    expect(state().queue[proposal.sceneId] ?? []).toEqual([]);
     reopened.rerender(proposal.sceneId);
     expect(diffApi.showProvidedText).toHaveBeenCalledExactlyOnceWith(
       proposal.text,

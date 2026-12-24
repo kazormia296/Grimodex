@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
-import type { ApprovalLedgerAction } from "./agentRunReconcileApproval.js";
+import { AGENT_RUN_FIXED_TEXT_LOCALES as locales } from "../shared/agentRunFixedTextLocales.js";
+import {
+  reconcileApprovalLedger,
+  type ApprovalLedgerAction,
+} from "./agentRunReconcileApproval.js";
 import type { AgentRunLedgerEntry } from "./agentRunRecorderPort.js";
 import { foldBatchResume } from "./agentRunResumeBatch.js";
+import { toBatchFixedTexts } from "./agentRunResumeFixedTexts.js";
 
 type FoldInput = Parameters<typeof foldBatchResume>[0];
 type StopReason = Extract<
@@ -265,6 +270,206 @@ describe("最後の応答の突き合わせ", () => {
     input.checkpoint.conversation[1].results = [];
     expectStop(input, "malformed");
   });
+});
+
+describe("Codex 書込みの承認が成立しなかった場合", () => {
+  function ended(
+    history = false,
+    action: ApprovalLedgerAction = "fixed_rejected",
+  ) {
+    const input = fixture();
+    const turn = history ? 0 : 1;
+    const response = input.checkpoint.conversation[turn];
+    const [toolUseId] = response.toolUseIds;
+    const row = {
+      ...ledgerRow(toolUseId, response.executionId, "update_codex_entry"),
+      capabilityState: "awaiting_approval",
+      executionState: "pending",
+    } satisfies AgentRunLedgerEntry;
+    const summary = locales.ja.rejected;
+    response.results = [
+      {
+        toolUseId,
+        summary,
+        content: `Error: ${summary}`,
+        isError: true,
+        tokensUsed: 0,
+        exposure: [],
+      },
+    ];
+    input.ledger = input.ledger.map((r) =>
+      r.toolCallId === toolUseId ? row : r,
+    );
+    input.actions = input.actions.map((r) =>
+      r.toolCallId === toolUseId ? { ...r, action } : r,
+    );
+    input.fixedTexts = toBatchFixedTexts(locales.en);
+    return { input, row, response, saved: response.results[0], turn };
+  }
+
+  for (const history of [false, true]) {
+    it(`却下を現在の言語で作り直す（履歴=${history}）`, () => {
+      const { input, saved, turn } = ended(history);
+      const result = foldBatchResume(input);
+      if (result.kind !== "ok") throw new Error(result.reason);
+      const summary = locales.en.rejected;
+      expect(result.batch.turns[turn].results).toStrictEqual([
+        {
+          toolUseId: saved.toolUseId,
+          summary,
+          content: `Error: ${summary}`,
+          isError: true,
+          tokensUsed: 0,
+        },
+      ]);
+      expect(result.emptyExposureToolCallIds.size).toBe(0);
+      expect(result.adoptedCreateIds).toEqual([]);
+    });
+
+    it.each([
+      ["fixed_rejected", locales.ja.notExecuted, locales.en.rejected],
+      ["fixed_superseded", locales.ja.rejected, locales.en.notExecuted],
+    ] as const)(
+      `%s では別の結末を示す保存結果も使わない（履歴=${history}）`,
+      (action, text, summary) => {
+        const { input, saved, turn } = ended(history, action);
+        delete saved.exposure;
+        Object.assign(saved, {
+          content: `Error: ${text}`,
+          summary: text,
+          isError: false,
+          tokensUsed: 17,
+        });
+        expect(fold(input).turns[turn].results).toStrictEqual([
+          {
+            toolUseId: saved.toolUseId,
+            content: `Error: ${summary}`,
+            summary,
+            isError: true,
+            tokensUsed: 0,
+          },
+        ]);
+      },
+    );
+
+    it.each([
+      ["非空露出", { exposure: savedResult.exposure }],
+      ["不正な露出", { exposure: null }],
+      ["basis", { basis: [] }],
+      ["contentOmitted", { contentOmitted: true }],
+    ] as const)(`却下の %s を拒む（履歴=${history}）`, (_label, patch) => {
+      const { input, saved } = ended(history);
+      Object.assign(saved, patch);
+      expectStop(input, "unverifiable_result");
+    });
+  }
+
+  it.each(["pending", "failed"] as const)(
+    "未発行・%s の対象変更では保存結果の有無を問わず固定文を返す",
+    (executionState) => {
+      const { input, row, saved, response } = ended(false, "fixed_superseded");
+      Object.assign(row, { capabilityState: "not_issued", executionState });
+      const summary = locales.en.notExecuted;
+      Object.assign(saved, { summary, content: `Error: ${summary}` });
+      input.fixedTexts = toBatchFixedTexts(locales.ja);
+      expect(fold(input).turns[1].results[0].summary).toBe(
+        locales.ja.notExecuted,
+      );
+      response.results = [];
+      expect(foldBatchResume(input)).toMatchObject({
+        kind: "ok",
+        emptyExposureToolCallIds: new Set([row.toolCallId]),
+      });
+    },
+  );
+
+  it.each([
+    { capabilityState: "approved" },
+    { capabilityState: "issued" },
+    { capabilityState: "consumed" },
+    { capabilityState: "unknown" },
+    { executionState: "committed" },
+    { executionState: "executing" },
+    { executionState: "unknown" },
+  ])("台帳が %o なら新規作成も再利用もしない", (patch) => {
+    const { input, row, response } = ended();
+    Object.assign(row, patch);
+    expectStop(input, "unverifiable_result");
+    response.results = [];
+    expectStop(input, "unverifiable_result");
+  });
+
+  it.each([
+    ["issued", "committed"],
+    ["consumed", "pending"],
+    ["consumed", "failed"],
+  ] as const)(
+    "更新の受領が正しくても %s・%s は通さない",
+    (capabilityState, executionState) => {
+      const { input, row, saved } = ended(false, "reuse_result");
+      Object.assign(row, { capabilityState, executionState });
+      Object.assign(saved, {
+        isError: false,
+        content: JSON.stringify({ id: "codex" }),
+        summary: "Updated codex entry codex",
+      });
+      expectStop(input, "unverifiable_result");
+    },
+  );
+
+  it.each(["none", "approved", "expired", "pending"] as const)(
+    "承認が %s なら同じ未実行の文でも再利用しない",
+    (interactionState) => {
+      const { input, saved, row } = ended();
+      const summary = locales.ja.notExecuted;
+      Object.assign(saved, { summary, content: `Error: ${summary}` });
+      const [action] = reconcileApprovalLedger([
+        {
+          ...row,
+          kind: "write",
+          interactionState,
+          isProposal: false,
+          savedResult: "error",
+        },
+      ]);
+      input.actions = [action, input.actions[1]];
+      expectStop(input, "unverifiable_result");
+    },
+  );
+
+  it.each([
+    "fixed_unexecuted",
+    "fixed_expired",
+    "fixed_failed",
+    "fixed_executed",
+    "reuse_result",
+    "reissue_card",
+  ] as const)("%s では露出のない保存結果を通さない", (action) => {
+    const { input, saved } = ended(false, action);
+    delete saved.exposure;
+    expectStop(input, "unverifiable_result");
+  });
+
+  it.each(fixedActions)(
+    "%s で新たに露出を記録する呼び出しを限定する",
+    (action) => {
+      const { input, response, row } = ended(false, action);
+      response.results = [];
+      if (action === "fixed_executed")
+        Object.assign(row, {
+          capabilityState: "consumed",
+          executionState: "committed",
+        });
+      const marked =
+        action === "fixed_rejected" || action === "fixed_superseded";
+      const result = foldBatchResume(input);
+      if (result.kind !== "ok") throw new Error(result.reason);
+      expect([...result.emptyExposureToolCallIds]).toEqual(
+        marked ? [row.toolCallId] : [],
+      );
+      expect(result.adoptedCreateIds).toEqual([]);
+    },
+  );
 });
 
 describe("再開判定", () => {

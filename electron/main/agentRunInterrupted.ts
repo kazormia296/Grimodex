@@ -271,7 +271,10 @@ function fixed(
   return { kind: "fixed", code };
 }
 
-type PartialBackend = Pick<NapiBackendLike, "dbExecute">;
+type PartialBackend = Pick<
+  NapiBackendLike,
+  "dbExecute" | "agentRunReadInteractions"
+>;
 type PartialCandidate = Extract<
   Awaited<ReturnType<typeof readInterruptedOrigin>>,
   { checkpoint: unknown }
@@ -318,6 +321,29 @@ type ResumeChecks = {
     row: RunView,
   ): Promise<boolean>;
 };
+
+export function timedRunReader(
+  checkCurrent: () => void,
+  deadlineAt = performance.now() + READ_DEADLINE_MS,
+) {
+  const check = () => {
+    checkCurrent();
+    if (performance.now() >= deadlineAt) return unavailable();
+  };
+  const read = async (start: () => Promise<string>): Promise<unknown> => {
+    check();
+    try {
+      const raw = await raceDeadline(start(), deadlineAt - performance.now());
+      check();
+      if (raw === TIMED_OUT || typeof raw !== "string") return unavailable();
+      return JSON.parse(raw) as unknown;
+    } catch (error) {
+      check();
+      throw error;
+    }
+  };
+  return { check, read };
+}
 
 export function readyRead<T extends MastraAgentTurnInvokeContext>(
   command:
@@ -366,22 +392,7 @@ export function readyRead<T extends MastraAgentTurnInvokeContext>(
       port.assertCloseAdmission();
     else if (!port.isCurrent()) throw new ReadFailure("refused");
   };
-  const check = () => {
-    checkCurrent();
-    if (performance.now() >= deadlineAt) return unavailable();
-  };
-  const read = async (start: () => Promise<string>): Promise<unknown> => {
-    check();
-    try {
-      const raw = await raceDeadline(start(), deadlineAt - performance.now());
-      check();
-      if (raw === TIMED_OUT || typeof raw !== "string") return unavailable();
-      return JSON.parse(raw) as unknown;
-    } catch (error) {
-      check();
-      throw error;
-    }
-  };
+  const { check, read } = timedRunReader(checkCurrent, deadlineAt);
   const native = (method: Parameters<RunScope["read"]>[0], payload: unknown) =>
     read(() => port.read(method, payload));
   const readView = async (runId: string) => {

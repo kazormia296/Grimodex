@@ -704,6 +704,7 @@ describe("共有 core の年表 4 本（main の DB adapter と turn の入力�
             chatSessionId: "session",
             writerSessionId: "writer",
             chatMessageId: "message",
+            userMessageId: "user",
             projectId,
             currentSceneId,
             messages: [],

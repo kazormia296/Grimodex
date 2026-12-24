@@ -186,7 +186,8 @@ describe("unsaved edits guard with the quit finalizer", () => {
     const quit = vi.fn();
     const finalizer = createNarrativeMaintenanceQuitFinalizer({
       dispose,
-      complete: vi.fn(),
+      complete: { cleanup: vi.fn() },
+      waitForAllWindowsClosed: () => new Promise<void>(() => {}),
       quit,
       exit,
       confirmFatalExit: () => made.guard.confirmBeforeFatalExit(),

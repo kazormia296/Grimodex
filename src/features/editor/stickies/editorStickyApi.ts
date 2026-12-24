@@ -15,6 +15,7 @@ export interface CreateEditorStickyInput {
   documentKey: DocumentKey;
   /** Set only for an intentional Global History restore. */
   id?: string;
+  previousVersion?: number;
   body?: string;
   paletteId?: string;
   colorSlot?: number;
@@ -141,6 +142,9 @@ export async function createEditorSticky(
   const row = await invoke<EditorStickyWire>("editor_sticky_create", {
     payload: {
       ...(input.id === undefined ? {} : { id: input.id }),
+      ...(input.previousVersion == null
+        ? {}
+        : { previousVersion: input.previousVersion }),
       projectId: input.projectId,
       documentKey: encodeDocumentKey(input.documentKey),
       body: input.body ?? EMPTY_STICKY_BODY,

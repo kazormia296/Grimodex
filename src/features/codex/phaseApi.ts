@@ -139,7 +139,7 @@ export async function createPhase(
   const run = options.scanStagingImport
     ? runScanStagingMutation
     : runOrdinaryTimelapseMutation;
-  return run(projectId, async () => {
+  const outcome = await run(projectId, async () => {
     if (Object.prototype.hasOwnProperty.call(data, "contentOverride")) {
       const recheckedProjectId = await resolveEntryProjectId(data.entryId);
       if (!recheckedProjectId || recheckedProjectId !== projectId) {
@@ -156,7 +156,6 @@ export async function createPhase(
       await markImpactBaselinePhasesRestricted(data.entryId);
     }
     const createdAt = data.createdAt ?? new Date().toISOString();
-    let rows: CodexEntryPhase[];
     let written: { version?: number } | null | undefined;
     try {
       written = await invoke<{ version?: number } | null>("codex_mutate", {
@@ -178,16 +177,19 @@ export async function createPhase(
           ...(options.scanStagingImport ? { requireScanStaging: true } : {}),
         },
       });
-      const created = await getPhase(data.id);
-      rows = created ? [created] : [];
     } catch (error) {
       const existing = await getPhase(data.id).catch(() => undefined);
       if (existing) throw new PhaseVersionConflictError(data.id);
       throw error;
     }
-    const created = rows[0];
-    if (!created) {
-      throw new Error(`Failed to create Phase '${data.id}'`);
+    let created: CodexEntryPhase | undefined;
+    try {
+      created = await getPhase(data.id);
+      if (!created) throw new Error(`Failed to create Phase '${data.id}'`);
+    } catch (cause) {
+      return new PhaseEntryUnverifiedMarker(
+        new PhaseEntryWriteUnverifiedError(data.id, written?.version, cause),
+      );
     }
     if (isAiVisibleMode(contextMode)) {
       // Failure only leaves a conservative stale restriction marker.
@@ -201,6 +203,8 @@ export async function createPhase(
     }
     return attachWrittenVersion(created, written?.version);
   });
+  if (outcome instanceof PhaseEntryUnverifiedMarker) throw outcome.error;
+  return outcome;
 }
 
 // 確定した書込みの通知を済ませてから、読み直しの結果を呼び手に伝える。

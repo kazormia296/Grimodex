@@ -1,4 +1,8 @@
 import { summaryPlainOrNull } from "../../../../summaryDocument.js";
+import {
+  summaryForAi,
+  unreadableSummaryMark,
+} from "../../../../summaryReadSafety.js";
 import type {
   CodexEntryPhase,
   CodexPhaseDetailOverride,
@@ -91,11 +95,41 @@ export function resolveCodexContexts<
   return { resolvedById, phasesByEntry, entriesById };
 }
 
+type ResolvedSummary = Pick<
+  ResolvedCodexState,
+  "summary" | "summaryUnreadable"
+>;
+
 export function contextSummary(
   entry: Pick<ResolvableCodexContextEntry, "summary">,
-  resolved?: Pick<ResolvedCodexState, "summary">,
-): string | null {
-  return resolved ? resolved.summary : summaryPlainOrNull(entry.summary);
+  resolved?: ResolvedSummary,
+): { summary: string; summaryUnreadable?: true } {
+  // 文脈バーは従来の平文を表示し、プロンプト側だけ印を使う。
+  if (resolved)
+    return {
+      summary: resolved.summary ?? "",
+      ...(resolved.summaryUnreadable && { summaryUnreadable: true }),
+    };
+  const { text, unreadable } = summaryForAi(entry.summary);
+  return unreadable
+    ? {
+        summary: summaryPlainOrNull(entry.summary) ?? "",
+        summaryUnreadable: true,
+      }
+    : { summary: text ?? "" };
+}
+
+export function contextSummaryForAi(
+  entry: Pick<ResolvableCodexContextEntry, "summary">,
+  resolved: ResolvedSummary | undefined,
+  lang?: string | null,
+  body = "",
+): { content: string; summaryUnreadable?: true } {
+  if (body) return { content: body };
+  const value = contextSummary(entry, resolved);
+  return value.summaryUnreadable
+    ? { content: unreadableSummaryMark(lang), summaryUnreadable: true }
+    : { content: value.summary };
 }
 
 export function materializeResolvedCodexContext<

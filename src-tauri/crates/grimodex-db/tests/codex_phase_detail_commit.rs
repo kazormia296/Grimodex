@@ -1143,6 +1143,36 @@ fn apply_entry_detail_phase(db: &Database, tag: &str) -> String {
 }
 
 #[test]
+fn recreate_phase_commit_keeps_the_undone_state_on_preflight_refusal() -> anyhow::Result<()> {
+    let db = migrated_db();
+    db.execute(
+        "INSERT INTO codex_entries (id, project_id, type, name)
+         VALUES ('entry-cycle', 'project-1', 'character', 'Existing')",
+        &[],
+        "run",
+    )?;
+    let create = json!({
+        "phaseId":"phase-cycle", "entryId":"entry-cycle", "label":"Cycle", "detailOverrides":[]
+    });
+    let kind = "codex.phase.create";
+    let pairs = seed_approved_proposals(&db, "run-cycle", "set-cycle", &[(kind, create.clone())]);
+    let applied = prepare_and_apply(&db, build_prepare(
+        "req-cycle", "digest-cycle", "set-cycle", "run-cycle",
+        vec![(pairs[0].0.clone(), pairs[0].1.clone(), kind.to_owned(), create)], vec![],
+    ));
+    let commit = applied["commitId"].as_str().unwrap();
+    narrative_extraction::narrative_extraction_undo_commit(&db, replay_payload(commit, "cycle-undo"))?;
+    let redo = narrative_extraction::narrative_extraction_redo_commit(
+        &db,
+        replay_payload(commit, "cycle-redo"),
+    );
+    assert!(redo.unwrap_err().to_string().contains("codex_phase"));
+    assert_eq!(commit_status(&db, commit), "undone");
+    assert_eq!(phase_rows(&db, "phase-cycle"), 0);
+    Ok(())
+}
+
+#[test]
 fn undo_of_a_phase_commit_after_a_snapshot_restore_is_refused_and_changes_nothing() {
     let db = migrated_db();
     seed_definition(&db, "def-age", "年齢");

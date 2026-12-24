@@ -124,7 +124,7 @@ function seedProject(
     version,
   );
   db.prepare(
-    "INSERT INTO codex_detail_definitions (id, project_id, type_slug, name, version) VALUES (?, ?, 'character', ?, ?)",
+    "INSERT INTO codex_detail_definitions (id, project_id, type_slug, name, include_in_context, version) VALUES (?, ?, 'character', ?, 1, ?)",
   ).run(defId + suffix, projectId, privateText, version);
   db.prepare(
     "INSERT INTO codex_detail_values (id, entry_id, definition_id, value, version) VALUES (?, ?, ?, ?, ?)",
@@ -404,9 +404,9 @@ it("Native は削除した露出項目のゴミ箱の可視性を再開判定に
       },
     });
     if (result.kind === "ok") {
-      expect(result.missingExposedEntry === true).toBe(
-        suffix === "malformed" || suffix === "elsewhere-trash",
-      );
+      // この fixture は削除の記録（entry.delete）を書かないので、ゴミ箱の行が
+      // あっても記録の無い項目のまま残る。
+      expect(result.missingWithoutRecord).toEqual(new Set([id]));
       expect(judgeResume(saved, result.now)).toEqual(
         kind === "strip" ? { kind, toolCallIds: [suffix] } : { kind },
       );

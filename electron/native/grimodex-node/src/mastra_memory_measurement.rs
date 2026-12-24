@@ -11,6 +11,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
+mod author_declaration_outputs_tests;
 
 const PROJECT: &str = "mp10-synthetic";
 const MAX_INPUT_BYTES: u64 = 8 * 1024 * 1024;

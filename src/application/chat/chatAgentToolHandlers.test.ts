@@ -336,6 +336,7 @@ describe("createChatResearchSubagentHandler", () => {
     const { createCoreReadDb } =
       await import("@/../electron/shared/readDomain/core/readDb");
     const versionReads: unknown[][] = [];
+    let stored = "";
     let failVisibility = false;
     const db = createCoreReadDb(async (sql, params) => {
       if (sql.includes('"name"') && sql.includes('"version"')) {
@@ -346,7 +347,7 @@ describe("createChatResearchSubagentHandler", () => {
       if (failVisibility) throw new Error("可視性判定失敗");
       return {
         rows: [
-          ["visible", "", "mentioned", 1],
+          ["visible", stored, "mentioned", 1],
           ["hidden-id", "", "hidden", 2],
         ],
       };
@@ -407,6 +408,13 @@ describe("createChatResearchSubagentHandler", () => {
     expect(recorded.message).toStrictEqual(plain.message);
     expect(recorded.parent).toStrictEqual(plain.parent);
     expect(recorded.parent).not.toHaveProperty("exposure");
+
+    const { unreadableSummary } =
+      await import("@/../electron/shared/summaryTestCases");
+    stored = unreadableSummary;
+    expect((await research(true)).message?.content).toBe(
+      '[{"id":"visible","name":"visible","type":"character","summary":"","summary_unreadable":true}]',
+    );
 
     failVisibility = true;
     const failed = await research(true);

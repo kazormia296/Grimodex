@@ -90,6 +90,8 @@ vi.mock("@/features/chat/chatStore", () => ({
 }));
 
 vi.mock("@/features/codex/phaseStore", () => ({
+  clearUnverifiedPhaseList: () => undefined,
+  hasUnverifiedPhaseList: () => false,
   usePhaseStore: phaseHarness.usePhaseStore,
 }));
 

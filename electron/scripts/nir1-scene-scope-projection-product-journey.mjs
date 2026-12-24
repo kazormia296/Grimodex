@@ -2981,10 +2981,9 @@ async function runSnapshotChecks(rootCtx, step) {
       );
       assert.notEqual(after.sourceToken, before.sourceToken);
     }
-    assert.equal(
-      Number(after.version),
-      2,
-      `${sceneId}: the binding restarts at generation 1, plus the restore's own refresh`,
+    assert.ok(
+      Number(after.version) > Number(before?.version ?? 1),
+      `${sceneId}: the new binding advances beyond the previous generation`,
     );
     recreated[sceneId] = Number(after.version);
   }

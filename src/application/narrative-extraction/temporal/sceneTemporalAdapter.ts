@@ -1,4 +1,6 @@
 import type { EventPrecision } from "@/db/schema";
+import type { Binding } from "@/features/editor/sceneMeta/sceneScopeTypes";
+import type { TemporalTimelineRef } from "@/features/narrative-extraction/temporal/timeline";
 import { digestStableJson } from "@/features/narrative-extraction/source/digest";
 import type {
   AbsoluteWindowConstraint,
@@ -40,6 +42,7 @@ import {
 export interface SceneTemporalDomainRow {
   readonly projectId: string;
   readonly sceneId: string;
+  readonly queryIdentity: Binding["queryIdentity"];
   readonly documentRef: DocumentRef;
   readonly version: number;
   readonly updatedAt: string;
@@ -62,6 +65,7 @@ export interface AdaptSceneTemporalRowsInput {
   readonly projectId: string;
   readonly calendar: AdapterCalendarIdentity | null;
   readonly rows: readonly SceneTemporalDomainRow[];
+  readonly timeline?: TemporalTimelineRef;
   readonly projection?: SceneTemporalProjectionContext;
 }
 
@@ -200,7 +204,7 @@ export async function adaptSceneTemporalRows(
     nodes.push(
       await makeNode({
         id: nodeId,
-        timeline: { kind: "primary" },
+        timeline: snapshot.timeline ?? { kind: "primary" },
         subject: { kind: "scene", documentRef: row.documentRef },
         shape: hasEnd ? "interval" : hasStart ? "point" : "unknown",
         discoursePositions: [],
