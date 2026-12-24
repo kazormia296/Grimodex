@@ -574,7 +574,7 @@ impl Database {
             }
         }
 
-        if (current == 56
+        if (matches!(current, 56 | 57)
             && has_context_mode()?
             && has_v56_checkpoint_invariants_without_author_column(&conn)?)
             || (current == 55 && has_v55_schema_checkpoint_invariants(&conn)?)
@@ -11138,6 +11138,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     mod codex_context;
+    mod trash_links;
 
     fn sqlite_schema_objects(conn: &Connection) -> anyhow::Result<Vec<(String, String)>> {
         let mut stmt =

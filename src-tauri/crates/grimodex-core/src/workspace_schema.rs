@@ -909,6 +909,7 @@ pub fn has_v13_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> 
 /// v55 は Codex の自前 FTS と dirty 表を追加する。
 /// v56 は Codex の状態履歴と専用の写しを追加する。
 /// v57 は Codex 文脈の文と消去の印を追加する。
+/// v58 はゴミ箱の紐づけの控え・復元の対応・保留の表を追加する。
 pub fn has_current_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
     // 既存の write clock 検査は新しい実表の trigger も対象にする。
     Ok(has_v56_checkpoint_invariants_without_author_column(conn)?
