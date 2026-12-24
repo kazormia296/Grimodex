@@ -362,3 +362,47 @@ fn record_shape_and_field_set_are_closed() -> anyhow::Result<()> {
     assert!(read_codex_context_records_for_run(&db, PROJECT, RUN).is_err());
     Ok(())
 }
+
+#[test]
+fn ai_and_mcp_surfaces_do_not_name_the_context_record() -> std::io::Result<()> {
+    fn check(path: &std::path::Path) -> std::io::Result<()> {
+        assert!(!path.is_symlink(), "{}", path.display());
+        if path.is_dir() {
+            for entry in std::fs::read_dir(path)? {
+                check(&entry?.path())?;
+            }
+            return Ok(());
+        }
+        let text = std::fs::read_to_string(path)?;
+        for name in [
+            "codex.context-record",
+            "narrative_codex_context_texts",
+            "narrative_codex_context_clear_marks",
+            "read_codex_context_records_for_run",
+            "count_codex_context_items",
+        ] {
+            assert!(!text.contains(name), "{}: {name}", path.display());
+        }
+        Ok(())
+    }
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    check(&root.join("src-tauri/crates/grimodex-mcp/src"))?;
+    check(&root.join("agent-tool-manifest.json"))
+}
+
+#[test]
+fn read_rejects_a_record_item_without_its_name_row() -> anyhow::Result<()> {
+    let db = fixture()?;
+    seed_record(&db, PROJECT, RUN, ENTRY)?;
+    db.with_conn(|conn| {
+        let deleted = conn.execute(
+            "DELETE FROM narrative_codex_context_texts WHERE run_id=?1 AND field_name='name'",
+            [RUN],
+        )?;
+        assert_eq!(deleted, 1);
+        Ok(())
+    })?;
+    assert!(read_codex_context_records_for_run(&db, PROJECT, RUN).is_err());
+    Ok(())
+}

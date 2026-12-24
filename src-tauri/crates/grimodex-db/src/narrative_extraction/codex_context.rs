@@ -544,6 +544,10 @@ pub(crate) fn read_codex_context_records_for_run(
                 );
                 fields.push(field);
             }
+            for field in fields.iter().filter(|field| field.name == "name") {
+                entries.remove(&(field.call, field.item));
+            }
+            ensure!(entries.is_empty(), "missing context name");
             records.push((record, fields));
         }
         Ok(records)
