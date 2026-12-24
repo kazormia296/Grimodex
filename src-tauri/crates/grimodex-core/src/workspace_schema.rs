@@ -909,8 +909,17 @@ pub fn has_v13_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> 
 /// v55 は Codex の自前 FTS と dirty 表を追加する。
 /// v56 は Codex の状態履歴と専用の写しを追加する。
 /// v57 は Codex 文脈の文と消去の印を追加する。
+/// v58 は出来事の日付の由来と時間軸が未確定の前後関係を追加する。
 pub fn has_current_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
-    // 既存の write clock 検査は新しい実表の trigger も対象にする。
+    // v57 から呼ぶ write clock 検査は新しい実表の trigger も対象にする。
+    Ok(has_v57_checkpoint_invariants(conn)?
+        && table_columns(conn, "events")?
+            .iter()
+            .any(|col| col.name == "date_origin")
+        && has_author_order_storage(conn)?)
+}
+
+pub fn has_v57_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
     Ok(has_v56_checkpoint_invariants_without_author_column(conn)?
         && has_author_reveal_scene_column(conn)?
         && has_codex_context_storage(conn)?)
@@ -921,6 +930,67 @@ pub const CODEX_CONTEXT_TABLES: [&str; 2] = [
     "narrative_codex_context_clear_marks",
 ];
 pub const NARRATIVE_CODEX_CONTEXT_V57_DDL: &str = include_str!("narrative_codex_context_v57.sql");
+pub const NARRATIVE_AUTHOR_ORDERS_V58_DDL: &str = include_str!("narrative_author_orders_v58.sql");
+
+fn has_author_order_storage(conn: &Connection) -> anyhow::Result<bool> {
+    const TABLE: &str = "narrative_author_orders";
+    const UNIQUE: &str = "uq_narrative_author_orders_semantic_key";
+    let names = [
+        "order_id",
+        "project_id",
+        "before_kind",
+        "before_id",
+        "after_kind",
+        "after_id",
+        "relation",
+        "semantic_key",
+        "saved_mark",
+        "row_version",
+        "created_at",
+    ];
+    let columns = table_columns(conn, TABLE)?;
+    if columns.len() != names.len() || !table_exists(conn, TABLE)? {
+        return Ok(false);
+    }
+    for (col, name) in columns.iter().zip(names) {
+        let default = match name {
+            "relation" => Some("'before'"),
+            "saved_mark" => Some("'undetermined'"),
+            "row_version" => Some("0"),
+            _ => None,
+        };
+        let ty = if name == "row_version" {
+            "INTEGER"
+        } else {
+            "TEXT"
+        };
+        let primary = name == "order_id";
+        if col.name != name
+            || col.declared_type != ty
+            || col.not_null == primary
+            || col.primary_key != i32::from(primary)
+            || col.default.as_deref() != default
+        {
+            return Ok(false);
+        }
+    }
+    Ok(foreign_key_rows(conn, TABLE)?.len() == 1
+        && foreign_key_matches(conn, TABLE, "project_id", "projects", "id")?
+        && conn
+            .prepare(
+                "SELECT 1 FROM pragma_index_list(?1) WHERE name=?2 AND [unique]=1 AND partial=0",
+            )?
+            .exists([TABLE, UNIQUE])?
+        && index_columns(conn, UNIQUE)? == ["project_id", "semantic_key"]
+        && has_plain_query_indexes(
+            conn,
+            &[(
+                TABLE,
+                "idx_narrative_author_orders_project",
+                &["project_id"],
+            )],
+        )?)
+}
 
 fn has_codex_context_storage(conn: &Connection) -> anyhow::Result<bool> {
     let [texts, marks] = CODEX_CONTEXT_TABLES;
@@ -3930,6 +4000,29 @@ pub(crate) fn compact_sql(sql: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn author_order_storage_requires_exact_columns_keys_and_indexes() -> anyhow::Result<()> {
+        let conn = Connection::open_in_memory()?;
+        assert!(!has_author_order_storage(&conn)?);
+        conn.execute_batch(NARRATIVE_AUTHOR_ORDERS_V58_DDL)?;
+        assert!(has_author_order_storage(&conn)?);
+        for (original, changed) in [
+            ("order_id TEXT PRIMARY KEY", "order_id TEXT"),
+            ("before_id TEXT NOT NULL", "before_id TEXT"),
+            ("row_version INTEGER", "row_version REAL"),
+            ("DEFAULT 0", "DEFAULT 1"),
+            ("ON DELETE CASCADE", "ON DELETE RESTRICT"),
+            ("CREATE UNIQUE INDEX", "CREATE INDEX"),
+            ("project_id, semantic_key", "semantic_key, project_id"),
+            ("(project_id);", "(project_id) WHERE row_version > 0;"),
+        ] {
+            let db = Connection::open_in_memory()?;
+            db.execute_batch(&NARRATIVE_AUTHOR_ORDERS_V58_DDL.replace(original, changed))?;
+            assert!(!has_author_order_storage(&db)?, "{changed}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn context_storage_requires_the_exact_keys_and_column_shapes() -> anyhow::Result<()> {

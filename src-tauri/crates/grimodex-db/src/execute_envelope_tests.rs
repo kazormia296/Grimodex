@@ -170,6 +170,158 @@ fn codex_context_tables_reject_generic_sql_without_changing_rows_or_clocks() -> 
     Ok(())
 }
 
+fn assert_author_order_denied(db: &Database, sql: &str, method: &str) {
+    for origin in [SqlOrigin::Renderer, SqlOrigin::McpGeneric] {
+        let error = db
+            .execute_untrusted(origin, sql, &[], method)
+            .expect_err(sql);
+        assert!(
+            error.to_string().starts_with(RENDERER_SQL_SECURITY_ERROR),
+            "{origin:?} {sql}: {error}"
+        );
+    }
+    let error =
+        with_profile_egress_sql(|| db.execute_untrusted(SqlOrigin::McpGeneric, sql, &[], method))
+            .expect_err(sql);
+    assert!(
+        error.to_string().starts_with(RENDERER_PROFILE_EGRESS_ERROR),
+        "{sql}: {error}"
+    );
+    let error = db
+        .execute_renderer_profile_egress(sql, &[], method)
+        .expect_err(sql);
+    assert!(
+        error.to_string().starts_with(RENDERER_PROFILE_EGRESS_ERROR),
+        "{sql}: {error}"
+    );
+}
+
+#[test]
+fn author_orders_reject_generic_sql_without_changing_rows_or_clocks() -> anyhow::Result<()> {
+    let (db, _) = seeded_db();
+    let insert = "INSERT INTO narrative_author_orders
+        (order_id, project_id, before_kind, before_id, after_kind, after_id, semantic_key, created_at)
+        VALUES ('order', 'project-1', 'scene', 's', 'event', 'e', 'key', 'now')";
+    let update = "UPDATE narrative_author_orders SET row_version = 1";
+    let delete = "DELETE FROM narrative_author_orders";
+    let select = "SELECT * FROM narrative_author_orders";
+    for origin in [SqlOrigin::TrustedMigration, SqlOrigin::TrustedDomainWriter] {
+        db.execute_with_origin(origin, insert, &[], "run")?;
+        db.execute_with_origin(origin, update, &[], "run")?;
+        assert_eq!(
+            db.execute_with_origin(origin, select, &[], "all")?[0]["row_version"],
+            1
+        );
+        db.execute_with_origin(origin, delete, &[], "run")?;
+    }
+    db.execute(insert, &[], "run")?;
+    let before = db.with_conn(crate::migrate::table_digests_for_test)?;
+    for sql in [
+        select,
+        "SELECT count(*) FROM narrative_author_orders",
+        "SELECT semantic_key FROM narrative_author_orders",
+    ] {
+        assert_author_order_denied(&db, sql, "all");
+    }
+    for sql in [insert, update, delete] {
+        assert_author_order_denied(&db, sql, "run");
+    }
+    assert_eq!(
+        db.with_conn(crate::migrate::table_digests_for_test)?,
+        before
+    );
+    Ok(())
+}
+
+#[test]
+fn date_origin_reads_distinguish_mcp_from_renderer_on_all_sql_paths() -> anyhow::Result<()> {
+    let (db, _) = seeded_db();
+    db.execute(
+        "INSERT INTO events (id, project_id, date_origin) VALUES ('e', 'project-1', 'app-provisional')",
+        &[],
+        "run",
+    )?;
+    for sql in ["SELECT date_origin FROM events", "SELECT * FROM events"] {
+        let statements = [BatchStatement {
+            sql: sql.into(),
+            params: vec![],
+            method: "all".into(),
+        }];
+        let probe = || -> anyhow::Result<()> {
+            for origin in [SqlOrigin::Renderer, SqlOrigin::McpGeneric] {
+                let results = [
+                    (
+                        "execute_with_origin",
+                        db.execute_with_origin(origin, sql, &[], "all"),
+                    ),
+                    (
+                        "execute_untrusted",
+                        db.execute_untrusted(origin, sql, &[], "all"),
+                    ),
+                    (
+                        "execute_batch_tx_with_origin",
+                        db.execute_batch_tx_with_origin(origin, &statements),
+                    ),
+                    (
+                        "execute_batch_tx_untrusted",
+                        db.execute_batch_tx_untrusted(origin, &statements),
+                    ),
+                ];
+                let mut unexpected = Vec::new();
+                for (path, result) in results {
+                    if origin == SqlOrigin::Renderer {
+                        assert_eq!(
+                            result?[0]["date_origin"], "app-provisional",
+                            "{path}: {sql}"
+                        );
+                    } else if !matches!(result, Err(ref err) if err.to_string().starts_with(RENDERER_SQL_SECURITY_ERROR))
+                    {
+                        unexpected.push(path);
+                    }
+                }
+                assert!(unexpected.is_empty(), "{origin:?} {sql}: {unexpected:?}");
+            }
+            db.execute_untrusted(SqlOrigin::McpGeneric, "SELECT id FROM events", &[], "all")?;
+            Ok(())
+        };
+        probe()?;
+        with_profile_egress_sql(probe)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn observe_generic_sql_reads_of_temporal_constraints_and_saved_event_values() -> anyhow::Result<()>
+{
+    let (db, _) = seeded_db();
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO narrative_temporal_constraints
+                (id, project_id, kind, authority, strictness, semantic_key, fingerprint, payload_json, created_at, updated_at)
+             VALUES ('c','project-1','interval-relation','user-confirmed','hard','key','fp',
+                     '{\"relation\":\"before\"}','now','now');
+             INSERT INTO project_snapshots (id, project_id, name) VALUES ('snap','project-1','snap');
+             INSERT INTO project_snapshot_aux (snapshot_id, scope, payload_json)
+             VALUES ('snap','events','[{\"date_origin\":\"app-provisional\"}]');
+             INSERT INTO undo_journal
+                (id, project_id, surface, entity_kind, entity_id, op_kind, before_json, base_version, result_version)
+             VALUES ('j','project-1','chronicle','event','e','update','{\"dateOrigin\":\"app-provisional\"}',0,1);",
+        )?;
+        Ok(())
+    })?;
+    for sql in [
+        "SELECT payload_json FROM narrative_temporal_constraints",
+        "SELECT payload_json FROM project_snapshot_aux",
+        "SELECT before_json FROM undo_journal",
+    ] {
+        for origin in [SqlOrigin::Renderer, SqlOrigin::McpGeneric] {
+            let result = db.execute_untrusted(origin, sql, &[], "all");
+            eprintln!("{origin:?} {sql}: {result:?}");
+        }
+    }
+    Ok(())
+}
+
 fn assert_envelope_denied(error: &anyhow::Error, context: &str) {
     let message = error.to_string();
     assert!(

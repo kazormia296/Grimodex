@@ -499,6 +499,29 @@ mod schema_compatibility_tests {
     }
 
     #[test]
+    fn incomplete_author_order_storage_requires_read_only_access() -> anyhow::Result<()> {
+        let database = Database::new(std::path::Path::new(":memory:"))?;
+        database.migrate()?;
+        database.with_conn(|conn| {
+            let version = grimodex_core::SCHEMA_VERSION;
+            assert!(schema_allows_writes(conn, version)?);
+            for change in [
+                "DROP TABLE narrative_author_orders",
+                "ALTER TABLE narrative_author_orders DROP COLUMN row_version",
+                "DROP INDEX uq_narrative_author_orders_semantic_key",
+                "DROP INDEX idx_narrative_author_orders_project",
+                "DROP TRIGGER grimodex_clock_narrative_author_orders_au",
+                "ALTER TABLE events DROP COLUMN date_origin",
+            ] {
+                conn.execute_batch(&format!("SAVEPOINT probe; {change}"))?;
+                assert!(!schema_allows_writes(conn, version)?, "{change}");
+                conn.execute_batch("ROLLBACK TO probe; RELEASE probe")?;
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn current_marker_missing_runtime_policy_forces_mcp_readonly_mode() {
         let database =
             Database::new(std::path::Path::new(":memory:")).expect("open compatibility fixture");
