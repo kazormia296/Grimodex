@@ -4233,7 +4233,6 @@ mod tests {
         snapshot
     }
 
-    #[cfg(any())]
     #[test]
     fn codex_context_history_survives_scene_and_entry_restore() -> anyhow::Result<()> {
         use crate::narrative_extraction::codex_context::{

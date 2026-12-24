@@ -7179,7 +7179,6 @@ mod tests {
         db
     }
 
-    #[cfg(any())]
     #[test]
     fn codex_context_record_is_verified_without_reading_its_text() -> anyhow::Result<()> {
         use crate::narrative_extraction::{

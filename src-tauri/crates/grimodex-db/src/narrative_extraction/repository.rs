@@ -76,6 +76,9 @@ const RUN_CANCELLED_ATTEMPT_ERROR_MESSAGE: &str = "NEX_RUN_CANCELLED: Run cancel
 const RUN_CANCELLED_ATTEMPT_FAILURE_CODE: &str = "NEX_RUN_CANCELLED";
 const RUN_CANCELLED_ATTEMPT_POLICY_VERSION: &str = "v1";
 const CHRONICLE_RUN_SPEC_KIND: &str = "chronicle.extract.run-spec@2";
+pub(super) const CHRONICLE_RUN_SPEC_V3_KIND: &str = "chronicle.extract.run-spec@3";
+pub(super) const RESOLVE_PARTICIPANTS: &str = "chronicle.resolve-participants@1";
+pub(super) const CODEX_CONTEXT_RECORD: &str = "codex.context-record@1";
 const CHRONICLE_EXISTING_EVENTS_CATALOG_KIND: &str = "chronicle.existing-events-catalog@1";
 
 #[derive(Default)]
@@ -373,6 +376,51 @@ const CHRONICLE_PLAN_PREDECESSOR_TASK_KINDS: [&str; 8] = [
     "chronicle.synthesize-event@1",
     "chronicle.match-existing-events@1",
 ];
+pub(super) const CHRONICLE_EXTRACT_TASK_CHAIN_V3: [&str; 10] = [
+    "source.snapshot@1",
+    "source.window-plan@1",
+    "chronicle.observe-events@1",
+    "evidence.resolve@1",
+    "chronicle.merge-local-observations@1",
+    "chronicle.cluster-event-observations@1",
+    "chronicle.synthesize-event@1",
+    "chronicle.match-existing-events@1",
+    RESOLVE_PARTICIPANTS,
+    CHRONICLE_PLAN_TASK_KIND,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChronicleSpec {
+    V2,
+    V3,
+}
+
+impl ChronicleSpec {
+    fn from_kind(spec: &Value) -> Self {
+        if spec.get("kind").and_then(Value::as_str) == Some(CHRONICLE_RUN_SPEC_V3_KIND) {
+            Self::V3
+        } else {
+            Self::V2
+        }
+    }
+
+    fn chain(self) -> &'static [&'static str] {
+        match self {
+            Self::V2 => &CHRONICLE_EXTRACT_TASK_CHAIN,
+            Self::V3 => &CHRONICLE_EXTRACT_TASK_CHAIN_V3,
+        }
+    }
+
+    fn predecessors(self) -> &'static [&'static str] {
+        match self {
+            Self::V2 => &CHRONICLE_PLAN_PREDECESSOR_TASK_KINDS,
+            Self::V3 => {
+                &CHRONICLE_EXTRACT_TASK_CHAIN_V3[..CHRONICLE_EXTRACT_TASK_CHAIN_V3.len() - 1]
+            }
+        }
+    }
+}
+
 const CHRONICLE_PLAN_TASK_KIND: &str = "chronicle.plan-proposals@1";
 const CHRONICLE_PLAN_ARTIFACT_KIND: &str = "chronicle.proposal-plan@1";
 const CHRONICLE_RAW_OBSERVATIONS_ARTIFACT_KIND: &str = "chronicle.raw-observations@1";
@@ -526,6 +574,32 @@ fn validate_current_chronicle_run_spec(
         is_current_chronicle_run_spec(surface_path_id, spec_json),
         "NEX_CHRONICLE_RUN_SPEC_INVALID: Chronicle Run v2 markers require kind '{CHRONICLE_RUN_SPEC_KIND}'"
     );
+    validate_chronicle_spec_fields(ChronicleSpec::V2, spec_json, spec_digest, catalog_digest)
+}
+
+fn validate_stored_chronicle_run_spec(
+    surface_path_id: &str,
+    spec_json: &Value,
+    spec_digest: &str,
+    catalog_digest: Option<&str>,
+) -> anyhow::Result<bool> {
+    if ChronicleSpec::from_kind(spec_json) == ChronicleSpec::V3 {
+        anyhow::ensure!(
+            surface_path_id == CHRONICLE_EXTRACT_SURFACE_PATH,
+            "NEX_CHRONICLE_RUN_SPEC_INVALID: unexpected Chronicle Run surface"
+        );
+        validate_chronicle_spec_fields(ChronicleSpec::V3, spec_json, spec_digest, catalog_digest)
+    } else {
+        validate_current_chronicle_run_spec(surface_path_id, spec_json, spec_digest, catalog_digest)
+    }
+}
+
+fn validate_chronicle_spec_fields(
+    version: ChronicleSpec,
+    spec_json: &Value,
+    spec_digest: &str,
+    catalog_digest: Option<&str>,
+) -> anyhow::Result<bool> {
     let object = spec_json.as_object().ok_or_else(|| {
         anyhow::anyhow!("NEX_CHRONICLE_RUN_SPEC_INVALID: Chronicle Run specJson must be an object")
     })?;
@@ -544,10 +618,14 @@ fn validate_current_chronicle_run_spec(
     );
     anyhow::ensure!(
         object.get("domain").and_then(Value::as_str) == Some("chronicle")
-            && object.get("version").and_then(Value::as_u64) == Some(2),
+            && object.get("version").and_then(Value::as_u64)
+                == Some(match version {
+                    ChronicleSpec::V2 => 2,
+                    ChronicleSpec::V3 => 3,
+                }),
         "NEX_CHRONICLE_RUN_SPEC_INVALID: Chronicle Run spec domain/version is unsupported"
     );
-    let expected_task_chain = json!(CHRONICLE_EXTRACT_TASK_CHAIN);
+    let expected_task_chain = json!(version.chain());
     anyhow::ensure!(
         object.get("taskChain") == Some(&expected_task_chain),
         "NEX_CHRONICLE_RUN_SPEC_INVALID: Chronicle Run taskChain is not the exact production DAG"
@@ -611,7 +689,7 @@ fn validate_chronicle_run_value(run: &Value) -> anyhow::Result<bool> {
             anyhow::anyhow!("NEX_CHRONICLE_RUN_SPEC_INVALID: stored Run specDigest is missing")
         })?;
     let catalog_digest = object.get("catalogDigest").and_then(Value::as_str);
-    validate_current_chronicle_run_spec(surface_path_id, spec_json, spec_digest, catalog_digest)
+    validate_stored_chronicle_run_spec(surface_path_id, spec_json, spec_digest, catalog_digest)
 }
 
 pub(crate) fn current_chronicle_run_spec_for_run(
@@ -619,6 +697,14 @@ pub(crate) fn current_chronicle_run_spec_for_run(
     project_id: &str,
     run_id: &str,
 ) -> anyhow::Result<bool> {
+    Ok(load_chronicle_spec(conn, project_id, run_id)?.is_some())
+}
+
+fn load_chronicle_spec(
+    conn: &Connection,
+    project_id: &str,
+    run_id: &str,
+) -> anyhow::Result<Option<ChronicleSpec>> {
     let (surface_path_id, spec_json_text, spec_digest, catalog_digest): (
         String,
         String,
@@ -636,12 +722,13 @@ pub(crate) fn current_chronicle_run_spec_for_run(
             "NEX_CHRONICLE_RUN_SPEC_INVALID: stored Chronicle Run specJson is malformed: {error}"
         )
     })?;
-    validate_current_chronicle_run_spec(
+    let current = validate_stored_chronicle_run_spec(
         &surface_path_id,
         &spec_json,
         &spec_digest,
         catalog_digest.as_deref(),
-    )
+    )?;
+    Ok(current.then(|| ChronicleSpec::from_kind(&spec_json)))
 }
 
 /// Return the sealed execution mode for a current Chronicle Run. Legacy rows
@@ -669,7 +756,7 @@ fn current_chronicle_execution_mode_for_run(
             "NEX_CHRONICLE_RUN_SPEC_INVALID: stored Chronicle Run specJson is malformed: {error}"
         )
     })?;
-    if !validate_current_chronicle_run_spec(
+    if !validate_stored_chronicle_run_spec(
         &surface_path_id,
         &spec_json,
         &spec_digest,
@@ -980,29 +1067,59 @@ pub(crate) fn insert_artifacts_for_attempt(
 }
 
 pub fn create_run(db: &Database, payload: CreateRunPayload) -> anyhow::Result<Value> {
+    anyhow::ensure!(
+        ChronicleSpec::from_kind(&payload.spec_json) != ChronicleSpec::V3
+            && payload
+                .tasks
+                .iter()
+                .all(|task| task.task_kind != RESOLVE_PARTICIPANTS),
+        "NEX_CHRONICLE_INTERNAL_TASK_REQUIRED"
+    );
+    create_run_inner(db, payload, ChronicleSpec::V2)
+}
+
+// 送信を有効にするまで製品からは呼び出さない。
+#[allow(dead_code)]
+pub(super) fn create_chronicle_run_v3(
+    db: &Database,
+    payload: CreateRunPayload,
+) -> anyhow::Result<Value> {
+    anyhow::ensure!(
+        ChronicleSpec::from_kind(&payload.spec_json) == ChronicleSpec::V3,
+        "NEX_CHRONICLE_RUN_SPEC_INVALID: expected sealed participant spec"
+    );
+    create_run_inner(db, payload, ChronicleSpec::V3)
+}
+
+fn create_run_inner(
+    db: &Database,
+    payload: CreateRunPayload,
+    version: ChronicleSpec,
+) -> anyhow::Result<Value> {
     let run_id = payload
         .run_id
         .clone()
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     validate_run_id(&run_id)?;
-    let current_chronicle_spec = validate_current_chronicle_run_spec(
+    let current_chronicle_spec = validate_stored_chronicle_run_spec(
         &payload.surface_path_id,
         &payload.spec_json,
         &payload.spec_digest,
         payload.catalog_digest.as_deref(),
     )?;
     if current_chronicle_spec {
+        let chain = version.chain();
         let mut seen = HashSet::with_capacity(payload.tasks.len());
         for task in &payload.tasks {
             anyhow::ensure!(
-                CHRONICLE_EXTRACT_TASK_CHAIN.contains(&task.task_kind.as_str())
+                chain.contains(&task.task_kind.as_str())
                     && seen.insert(task.task_kind.as_str()),
                 "NEX_CHRONICLE_RUN_TASK_TOPOLOGY_INVALID: current Chronicle Run tasks must be the exact production DAG"
             );
         }
         anyhow::ensure!(
-            seen.len() == CHRONICLE_EXTRACT_TASK_CHAIN.len()
-                && CHRONICLE_EXTRACT_TASK_CHAIN
+            seen.len() == chain.len()
+                && chain
                     .iter()
                     .all(|task_kind| seen.contains(task_kind)),
             "NEX_CHRONICLE_RUN_TASK_TOPOLOGY_INVALID: current Chronicle Run tasks must include each production DAG kind exactly once"
@@ -2595,6 +2712,7 @@ fn build_chronicle_task_resume_candidate(
     conn: &Connection,
     row: ChronicleTaskResumeRunRow,
     now: DateTime<Utc>,
+    version: ChronicleSpec,
 ) -> anyhow::Result<Option<ChronicleTaskResumeCandidateRow>> {
     let spec_json: Value = serde_json::from_str(&row.spec_json_text).map_err(|error| {
         anyhow::anyhow!(
@@ -2602,7 +2720,11 @@ fn build_chronicle_task_resume_candidate(
             row.run_id
         )
     })?;
-    if !validate_current_chronicle_run_spec(
+    if ChronicleSpec::from_kind(&spec_json) != version {
+        return Ok(None);
+    }
+    let chain = version.chain();
+    if !validate_stored_chronicle_run_spec(
         CHRONICLE_EXTRACT_SURFACE_PATH,
         &spec_json,
         &row.spec_digest,
@@ -2694,7 +2816,7 @@ fn build_chronicle_task_resume_candidate(
         validate_chronicle_resume_task_lifecycle(conn, &row.run_id, &task)?;
         let task_kind = task.task_kind.clone();
         anyhow::ensure!(
-            CHRONICLE_EXTRACT_TASK_CHAIN.contains(&task_kind.as_str())
+            chain.contains(&task_kind.as_str())
                 && tasks_by_kind.insert(task_kind.clone(), task).is_none(),
             "NEX_CHRONICLE_RESUME_TOPOLOGY_INVALID: Run '{}' has an unknown or duplicate Task kind '{}'",
             row.run_id,
@@ -2702,8 +2824,8 @@ fn build_chronicle_task_resume_candidate(
         );
     }
     anyhow::ensure!(
-        tasks_by_kind.len() == CHRONICLE_EXTRACT_TASK_CHAIN.len()
-            && CHRONICLE_EXTRACT_TASK_CHAIN
+        tasks_by_kind.len() == chain.len()
+            && chain
                 .iter()
                 .all(|task_kind| tasks_by_kind.contains_key(*task_kind)),
         "NEX_CHRONICLE_RESUME_TOPOLOGY_INVALID: Run '{}' does not contain the exact Chronicle DAG",
@@ -2712,7 +2834,7 @@ fn build_chronicle_task_resume_candidate(
 
     let mut completed_task_kinds = Vec::new();
     let mut next_task_kind: Option<&str> = None;
-    for task_kind in CHRONICLE_EXTRACT_TASK_CHAIN {
+    for &task_kind in chain {
         let task = tasks_by_kind
             .get(task_kind)
             .ok_or_else(|| anyhow::anyhow!("unreachable checked Chronicle Task topology"))?;
@@ -2901,6 +3023,23 @@ pub fn list_chronicle_task_resume_candidates(
     db: &Database,
     payload: ListChronicleTaskResumeCandidatesPayload,
 ) -> anyhow::Result<Value> {
+    list_chronicle_candidates(db, payload, ChronicleSpec::V2)
+}
+
+// 仕様ごとに候補を分け、公開の一覧には既存の連鎖だけを返す。
+#[allow(dead_code)]
+pub(super) fn list_chronicle_task_resume_candidates_v3(
+    db: &Database,
+    payload: ListChronicleTaskResumeCandidatesPayload,
+) -> anyhow::Result<Value> {
+    list_chronicle_candidates(db, payload, ChronicleSpec::V3)
+}
+
+fn list_chronicle_candidates(
+    db: &Database,
+    payload: ListChronicleTaskResumeCandidatesPayload,
+    version: ChronicleSpec,
+) -> anyhow::Result<Value> {
     anyhow::ensure!(
         !payload.project_id.is_empty() && payload.project_id.trim() == payload.project_id,
         "NEX_CHRONICLE_RESUME_CANDIDATE_REQUEST_INVALID: projectId must be non-empty and unpadded"
@@ -2930,7 +3069,8 @@ pub fn list_chronicle_task_resume_candidates(
         let now = Utc::now();
         let mut candidates = Vec::new();
         for row in rows {
-            if let Some(candidate) = build_chronicle_task_resume_candidate(conn, row, now)? {
+            if let Some(candidate) = build_chronicle_task_resume_candidate(conn, row, now, version)?
+            {
                 candidates.push(candidate);
             }
         }
@@ -2978,12 +3118,13 @@ fn validate_chronicle_blocked_discard_expectation(
             "NEX_CHRONICLE_RESUME_DISCARD_STALE: exact Chronicle Run is no longer present"
         )
     })?;
-    let candidate = build_chronicle_task_resume_candidate(conn, row, Utc::now())?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "NEX_CHRONICLE_RESUME_DISCARD_STALE: Run is not a current Chronicle recovery candidate"
-            )
-        })?;
+    let candidate =
+        build_chronicle_task_resume_candidate(conn, row, Utc::now(), ChronicleSpec::V2)?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "NEX_CHRONICLE_RESUME_DISCARD_STALE: Run is not a current Chronicle recovery candidate"
+                )
+            })?;
     let value = candidate.value;
     let current_availability = value["availability"].as_str();
     let current_blocked_code = value["blockedCode"].as_str();
@@ -3088,19 +3229,58 @@ pub fn claim_task(
     db: &Database,
     payload: super::models::ClaimTaskPayload,
 ) -> anyhow::Result<Value> {
+    claim_task_inner(db, payload, false)
+}
+
+// 参加者の解決は専用の完了処理と組み合わせて使う。
+#[allow(dead_code)]
+pub(super) fn claim_resolve_participants(
+    db: &Database,
+    payload: super::models::ClaimTaskPayload,
+) -> anyhow::Result<Value> {
+    anyhow::ensure!(
+        matches!(payload.task_kinds.as_deref(), Some([kind]) if kind == RESOLVE_PARTICIPANTS),
+        "NEX_CHRONICLE_PARTICIPANT_TASK_REQUIRED"
+    );
+    claim_task_inner(db, payload, true)
+}
+
+fn claim_task_inner(
+    db: &Database,
+    payload: super::models::ClaimTaskPayload,
+    participants: bool,
+) -> anyhow::Result<Value> {
     db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             require_narrative_extraction_allowed(conn)?;
             ensure_run_project(conn, &payload.run_id, &payload.project_id)?;
             ensure_generic_task_api_allowed(conn, &payload.run_id)?;
-            validate_current_chronicle_claim_prefix(
-                conn,
-                &payload.project_id,
-                &payload.run_id,
-                payload.task_kinds.as_deref(),
-            )?;
+            let version = load_chronicle_spec(conn, &payload.project_id, &payload.run_id)?;
+            if participants {
+                anyhow::ensure!(
+                    version == Some(ChronicleSpec::V3),
+                    "NEX_CHRONICLE_PARTICIPANT_SPEC_REQUIRED"
+                );
+            }
+            if let Some(version) = version {
+                validate_current_chronicle_claim_prefix(
+                    conn,
+                    version.chain(),
+                    &payload.run_id,
+                    payload.task_kinds.as_deref(),
+                )?;
+            }
+            if !participants
+                && matches!(payload.task_kinds.as_deref(), Some([kind]) if kind == RESOLVE_PARTICIPANTS)
+            {
+                return Ok(json!({ "claimed": false }));
+            }
             validate_current_chronicle_live_catalog(conn, &payload.project_id, &payload.run_id)?;
             let claimed = claim_next_task(conn, &payload)?;
+            anyhow::ensure!(
+                participants || claimed.as_ref().is_none_or(|task| task.task_kind != RESOLVE_PARTICIPANTS),
+                "NEX_CHRONICLE_INTERNAL_TASK_REQUIRED"
+            );
             Ok(match claimed {
                 Some(task) => json!({
                     "claimed": true,
@@ -3118,13 +3298,10 @@ pub fn claim_task(
 /// lease plan-proposals before its inputs existed.
 fn validate_current_chronicle_claim_prefix(
     conn: &Connection,
-    project_id: &str,
+    chain: &[&str],
     run_id: &str,
     requested_task_kinds: Option<&[String]>,
 ) -> anyhow::Result<()> {
-    if !current_chronicle_run_spec_for_run(conn, project_id, run_id)? {
-        return Ok(());
-    }
     let mut statement = conn.prepare(
         "SELECT task_kind, status
            FROM narrative_extraction_tasks
@@ -3143,14 +3320,11 @@ fn validate_current_chronicle_claim_prefix(
         );
     }
     anyhow::ensure!(
-        statuses.len() == CHRONICLE_EXTRACT_TASK_CHAIN.len()
-            && CHRONICLE_EXTRACT_TASK_CHAIN
-                .iter()
-                .all(|kind| statuses.contains_key(*kind)),
+        statuses.len() == chain.len() && chain.iter().all(|kind| statuses.contains_key(*kind)),
         "NEX_CHRONICLE_CLAIM_TOPOLOGY_INVALID: current Chronicle Run does not contain the exact production task DAG"
     );
     let mut encountered_incomplete = false;
-    for task_kind in CHRONICLE_EXTRACT_TASK_CHAIN {
+    for &task_kind in chain {
         let status = statuses
             .get(task_kind)
             .map(String::as_str)
@@ -3177,7 +3351,7 @@ fn validate_current_chronicle_claim_prefix(
             ),
         }
     }
-    let next_kind = CHRONICLE_EXTRACT_TASK_CHAIN.iter().find(|task_kind| {
+    let next_kind = chain.iter().find(|task_kind| {
         statuses
             .get(**task_kind)
             .map(String::as_str)
@@ -3207,6 +3381,7 @@ fn validate_chronicle_plan_predecessors_completed(
     conn: &Connection,
     project_id: &str,
     run_id: &str,
+    version: ChronicleSpec,
 ) -> anyhow::Result<()> {
     let mut statement = conn.prepare(
         "SELECT task_kind, status
@@ -3225,14 +3400,12 @@ fn validate_chronicle_plan_predecessors_completed(
             "NEX_CHRONICLE_PLAN_TOPOLOGY_INVALID: current Chronicle Run duplicates task kind '{task_kind}'"
         );
     }
+    let chain = version.chain();
     anyhow::ensure!(
-        statuses.len() == CHRONICLE_EXTRACT_TASK_CHAIN.len()
-            && CHRONICLE_EXTRACT_TASK_CHAIN
-                .iter()
-                .all(|kind| statuses.contains_key(*kind)),
+        statuses.len() == chain.len() && chain.iter().all(|kind| statuses.contains_key(*kind)),
         "NEX_CHRONICLE_PLAN_TOPOLOGY_INVALID: current Chronicle Run does not contain the exact production task DAG"
     );
-    for task_kind in CHRONICLE_PLAN_PREDECESSOR_TASK_KINDS {
+    for &task_kind in version.predecessors() {
         anyhow::ensure!(
             statuses.get(task_kind).map(String::as_str) == Some("completed"),
             "NEX_CHRONICLE_PLAN_PREDECESSOR_INCOMPLETE: terminal Chronicle plan requires completed predecessor '{task_kind}'"
@@ -3255,22 +3428,26 @@ fn validate_chronicle_plan_proposal_set_finish_input(
         params![payload.task_id, payload.run_id],
         |row| row.get(0),
     )?;
-    let current_chronicle_spec =
-        current_chronicle_run_spec_for_run(conn, &payload.project_id, &payload.run_id)?;
-    if !current_chronicle_spec || task_kind != CHRONICLE_PLAN_TASK_KIND {
+    let version = load_chronicle_spec(conn, &payload.project_id, &payload.run_id)?;
+    let Some(version) = version.filter(|_| task_kind == CHRONICLE_PLAN_TASK_KIND) else {
         anyhow::ensure!(
             payload.chronicle_plan_proposal_set.is_none(),
             "NEX_CHRONICLE_PLAN_PROPOSAL_SET_FORBIDDEN: typed Chronicle ProposalSet finish is only valid for the current Chronicle plan Task"
         );
         return Ok(());
-    }
+    };
 
     let finish = payload.chronicle_plan_proposal_set.as_ref().ok_or_else(|| {
         anyhow::anyhow!(
             "NEX_CHRONICLE_PLAN_PROPOSAL_SET_REQUIRED: current Chronicle plan Task must terminalize its ProposalSet in the same transaction"
         )
     })?;
-    validate_chronicle_plan_predecessors_completed(conn, &payload.project_id, &payload.run_id)?;
+    validate_chronicle_plan_predecessors_completed(
+        conn,
+        &payload.project_id,
+        &payload.run_id,
+        version,
+    )?;
     let proposal_set = &finish.proposal_set;
     anyhow::ensure!(
         proposal_set.run_id == payload.run_id && proposal_set.project_id == payload.project_id,
@@ -4396,6 +4573,22 @@ fn validate_chronicle_plan_proposal_set_binding_for_resume(
     Ok(proposal_set_id)
 }
 
+fn ensure_generic_task_terminal_allowed(
+    conn: &Connection,
+    run_id: &str,
+    task_id: &str,
+) -> anyhow::Result<()> {
+    ensure_generic_task_api_allowed(conn, run_id)?;
+    let reserved: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM narrative_extraction_tasks
+            WHERE id = ?1 AND run_id = ?2 AND task_kind = ?3)",
+        params![task_id, run_id, RESOLVE_PARTICIPANTS],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(!reserved, "NEX_CHRONICLE_INTERNAL_TASK_REQUIRED");
+    Ok(())
+}
+
 pub fn finish_task(db: &Database, payload: FinishTaskPayload) -> anyhow::Result<Value> {
     let mut compatibility_owner = super::source_revision::ForegroundValidationControl;
     finish_task_with_control(db, payload, &mut compatibility_owner)
@@ -4416,7 +4609,14 @@ pub fn finish_task_with_control(
         with_immediate_transaction(conn, |conn| {
             validation_owner.check(super::nir1_entity_relation_index::GraphWorkStage::Source)?;
             ensure_run_project(conn, &payload.run_id, &payload.project_id)?;
-            ensure_generic_task_api_allowed(conn, &payload.run_id)?;
+            ensure_generic_task_terminal_allowed(conn, &payload.run_id, &payload.task_id)?;
+            anyhow::ensure!(
+                payload
+                    .artifacts
+                    .iter()
+                    .all(|artifact| artifact.artifact_kind != CODEX_CONTEXT_RECORD),
+                "NEX_CHRONICLE_INTERNAL_ARTIFACT_REQUIRED"
+            );
             verify_task_lease(
                 conn,
                 &payload.task_id,
@@ -4532,7 +4732,7 @@ pub fn fail_task(db: &Database, payload: FailTaskPayload) -> anyhow::Result<Valu
     db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             ensure_run_project(conn, &payload.run_id, &payload.project_id)?;
-            ensure_generic_task_api_allowed(conn, &payload.run_id)?;
+            ensure_generic_task_terminal_allowed(conn, &payload.run_id, &payload.task_id)?;
             verify_task_lease(
                 conn,
                 &payload.task_id,
@@ -4609,7 +4809,7 @@ pub fn fail_task(db: &Database, payload: FailTaskPayload) -> anyhow::Result<Valu
     })
 }
 
-fn maybe_complete_run(conn: &Connection, run_id: &str) -> anyhow::Result<()> {
+pub(super) fn maybe_complete_run(conn: &Connection, run_id: &str) -> anyhow::Result<()> {
     let remaining: i64 = conn.query_row(
         "SELECT COUNT(*)
            FROM narrative_extraction_tasks
@@ -4695,7 +4895,7 @@ pub fn get_run_review_bundle(
             "SELECT id, run_id, task_id, attempt_id, artifact_kind,
                     payload_storage, payload_json, payload_ref, payload_digest, created_at
                FROM narrative_extraction_artifacts
-              WHERE run_id = ?1
+              WHERE run_id = ?1 AND artifact_kind <> 'codex.context-record@1'
               ORDER BY created_at ASC, id ASC",
         )?;
         let artifacts: Vec<Value> = artifact_stmt
@@ -5016,7 +5216,7 @@ fn validate_chronicle_resume_artifacts(
         return Ok(None);
     }
 
-    const TASK_ARTIFACTS: [(&str, &str); 9] = [
+    const TASK_ARTIFACTS: [(&str, &str); 10] = [
         ("source.snapshot@1", "source.snapshot@1"),
         ("source.window-plan@1", "source.window-plan@1"),
         ("chronicle.observe-events@1", "chronicle.raw-observations@1"),
@@ -5037,6 +5237,7 @@ fn validate_chronicle_resume_artifacts(
             "chronicle.match-existing-events@1",
             "chronicle.existing-event-matches@1",
         ),
+        (RESOLVE_PARTICIPANTS, CODEX_CONTEXT_RECORD),
         ("chronicle.plan-proposals@1", "chronicle.proposal-plan@1"),
     ];
 

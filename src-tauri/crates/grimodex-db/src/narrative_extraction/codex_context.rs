@@ -3,9 +3,9 @@
 use super::execution_state::next_run_lifecycle_timestamp_in_tx;
 use super::models::ArtifactInput;
 use super::repository::{
-    current_chronicle_run_spec_for_run, ensure_run_project, insert_artifacts_for_attempt, maybe_complete_run,
-    validate_current_chronicle_live_catalog, CHRONICLE_RUN_SPEC_V3_KIND, CODEX_CONTEXT_RECORD,
-    RESOLVE_PARTICIPANTS,
+    current_chronicle_run_spec_for_run, ensure_run_project, insert_artifacts_for_attempt,
+    maybe_complete_run, validate_current_chronicle_live_catalog, CHRONICLE_RUN_SPEC_V3_KIND,
+    CODEX_CONTEXT_RECORD, RESOLVE_PARTICIPANTS,
 };
 use super::task_leases::{verify_task_lease, with_immediate_transaction};
 use crate::Database;
@@ -258,27 +258,27 @@ fn insert_fields(
                     ],
                 )?;
             }
-            let mut stmt = conn.prepare_cached("SELECT field_name FROM narrative_codex_context_texts
-                WHERE project_id=?1 AND run_id=?2 AND task_id=?3 AND call_ordinal=?4 AND item_ordinal=?5")?;
-            let saved = stmt
-                .query_map(
-                    params![
-                        record.project_id,
-                        record.run_id,
-                        record.task_id,
-                        key.0,
-                        key.1
-                    ],
-                    |r| r.get::<_, String>(0),
-                )?
-                .collect::<rusqlite::Result<HashSet<_>>>()?;
-            ensure!(
-                saved.len() == group.len() && group.keys().all(|name| saved.contains(*name)),
-                "context field set mismatch"
-            );
         }
     }
     ensure!(grouped.is_empty(), "unbound context fields");
+
+    // 最後の INSERT の後に、先に書いた項目も含めて全欄の鍵を照合する。
+    let mut expected: HashSet<_> = fields
+        .iter()
+        .map(|f| (f.call, f.item, f.name.to_owned()))
+        .collect();
+    let mut stmt = conn.prepare(
+        "SELECT call_ordinal, item_ordinal, field_name FROM narrative_codex_context_texts
+          WHERE project_id=?1 AND run_id=?2 AND task_id=?3",
+    )?;
+    let mut rows = stmt.query(params![record.project_id, record.run_id, record.task_id])?;
+    while let Some(row) = rows.next()? {
+        ensure!(
+            expected.remove(&(row.get(0)?, row.get(1)?, row.get(2)?)),
+            "unexpected context field"
+        );
+    }
+    ensure!(expected.is_empty(), "missing context field");
     Ok(())
 }
 
@@ -369,7 +369,10 @@ pub(crate) fn fail_resolve_participants(
     db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             verify_attempt(conn, a)?;
-            ensure!(current_chronicle_run_spec_for_run(conn, &a.project_id, &a.run_id)?, "invalid context run");
+            ensure!(
+                current_chronicle_run_spec_for_run(conn, &a.project_id, &a.run_id)?,
+                "invalid context run"
+            );
             let now = now_rfc3339_millis();
             let status = if requeue { "queued" } else { "failed" };
             let updated = conn.execute(
@@ -394,7 +397,7 @@ pub(crate) fn fail_resolve_participants(
                 "UPDATE narrative_extraction_runs
                     SET status='failed', completed_at=?1, outcome_summary_json=?2, version=version+1
                   WHERE id=?3 AND status='running'",
-                params![completed, json!({"failedTaskId":a.task_id}).to_string(), a.run_id],
+                params![completed, json!({"failedTaskId": a.task_id}).to_string(), a.run_id],
             )?;
             ensure!(updated == 1, "run failure update rejected");
             Ok(())
@@ -464,9 +467,10 @@ pub(crate) fn count_codex_context_items(
     db.with_conn(|conn| {
         Ok(conn.query_row(
             &format!(
-                "SELECT count(*) FILTER (WHERE active),count(*) FILTER (WHERE NOT active)
-        FROM (SELECT max(cleared_at IS NULL) AS active FROM narrative_codex_context_texts
-        WHERE project_id=?1 AND {column}=?2 GROUP BY run_id,task_id,call_ordinal,item_ordinal)"
+                "SELECT count(*) FILTER (WHERE active), count(*) FILTER (WHERE NOT active)
+                   FROM (SELECT max(cleared_at IS NULL) AS active FROM narrative_codex_context_texts
+                          WHERE project_id=?1 AND {column}=?2
+                          GROUP BY run_id, task_id, call_ordinal, item_ordinal)"
             ),
             [project, id],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -522,7 +526,11 @@ pub(crate) fn read_codex_context_records_for_run(
             let mut fields = Vec::new();
             while let Some(r) = values.next()? {
                 let field = StoredField {
-                    call: r.get(0)?, item: r.get(1)?, name: r.get(2)?, text: r.get(3)?, cleared_at: r.get(5)?,
+                    call: r.get(0)?,
+                    item: r.get(1)?,
+                    name: r.get(2)?,
+                    text: r.get(3)?,
+                    cleared_at: r.get(5)?,
                 };
                 let fingerprint: Option<String> = r.get(4)?;
                 let entry: String = r.get(6)?;
@@ -536,7 +544,7 @@ pub(crate) fn read_codex_context_records_for_run(
                 );
                 fields.push(field);
             }
-            records.push((record,fields));
+            records.push((record, fields));
         }
         Ok(records)
     })

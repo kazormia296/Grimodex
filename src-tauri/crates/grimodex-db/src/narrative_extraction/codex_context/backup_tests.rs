@@ -76,7 +76,7 @@ fn checkpoint_scan_detects_residue_when_secure_delete_is_ignored() -> anyhow::Re
     for _ in 0..2 {
         let (dir, db) = workspace()?;
         assert_present(&checkpoint(&db, &dir)?);
-        db.with_conn(|conn| {
+        db.with_conn_mut(|conn| {
             conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
                 AuthAction::Pragma {
                     pragma_name: "secure_delete",
@@ -87,7 +87,7 @@ fn checkpoint_scan_detects_residue_when_secure_delete_is_ignored() -> anyhow::Re
             Ok(())
         })?;
         clear_codex_context_for_run(&db, "project", "extraction")?;
-        db.with_conn(|conn| {
+        db.with_conn_mut(|conn| {
             conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
             assert_all_tables_clean(conn)
         })?;

@@ -238,6 +238,36 @@ fn read(db: &Database, run: &str) -> anyhow::Result<Vec<StoredField>> {
 }
 
 #[test]
+fn all_field_sets_are_verified_after_the_last_insert() -> anyhow::Result<()> {
+    let db = fixture()?;
+    let a = start(&db, PROJECT, RUN)?;
+    let ticket = read_codex_context_send_ticket(&db, &a)?;
+    let (mut record, mut fields) = input(&a, ENTRY);
+    let mut later = record.calls[0].clone();
+    later.call_ordinal = 1;
+    record.calls.push(later);
+    fields.push(Field {
+        call: 1,
+        item: 0,
+        name: "name",
+        text: MARKS[0],
+    });
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER change_previous_field AFTER INSERT ON narrative_codex_context_texts
+             WHEN NEW.call_ordinal = 1 BEGIN
+               UPDATE narrative_codex_context_texts SET field_name='unexpected'
+                WHERE call_ordinal=0 AND field_name='name';
+             END;",
+        )?;
+        Ok(())
+    })?;
+    rejected(&db, || {
+        complete_resolve_participants_with_records(&db, &a, Some(&ticket), &record, &fields)
+    })
+}
+
+#[test]
 fn record_shape_and_field_set_are_closed() -> anyhow::Result<()> {
     let db = fixture()?;
     let a = start(&db, PROJECT, RUN)?;

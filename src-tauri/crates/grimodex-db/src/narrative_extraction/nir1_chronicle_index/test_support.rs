@@ -12,7 +12,7 @@ pub(in crate::narrative_extraction) struct CleanContextTrace;
 
 impl tracing::field::Visit for CleanContextTrace {
     fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        let _ = value;
+        super::super::codex_context::tests::assert_clean(format!("{value:?}").as_bytes());
     }
 }
 

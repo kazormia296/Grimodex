@@ -126,7 +126,11 @@ fn clear_scopes_preserve_history_and_count_items() -> anyhow::Result<()> {
             if by_run { (1, 0) } else { (0, 1) }
         );
         if by_run {
-            assert_eq!(read(&db, "other-run")?.len(), 3);
+            let remaining = read(&db, "other-run")?;
+            assert_eq!(remaining.len(), 3);
+            for marker in MARKS {
+                assert!(remaining.iter().any(|f| f.text.as_deref() == Some(marker)));
+            }
         } else {
             assert!(read(&db, RUN)?
                 .iter()
@@ -201,6 +205,9 @@ fn first_attempt_uses_one_ticket_for_all_calls_regardless_of_wall_time() -> anyh
 
 #[test]
 fn retries_respect_entry_and_run_marks_and_current_attempt() -> anyhow::Result<()> {
+    let _log = tracing::subscriber::set_default(
+        crate::narrative_extraction::nir1_chronicle_index::test_support::CleanContextTrace,
+    );
     for by_run in [false, true] {
         for requeue in [false, true] {
             for number in [2, 3] {
