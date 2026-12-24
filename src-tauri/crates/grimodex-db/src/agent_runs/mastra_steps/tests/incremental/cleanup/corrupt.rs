@@ -238,7 +238,7 @@ fn with_second_run(status: &str, unreadable: bool) -> Database {
         )
     })
     .unwrap();
-    reply(&db, "s", "second-row");
+    save_reply(&db, "s", "second-row", Some("second"));
     if status == "finalizing" {
         begin_finalizing(
             &db,

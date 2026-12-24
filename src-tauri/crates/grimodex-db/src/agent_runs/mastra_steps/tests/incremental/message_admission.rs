@@ -34,6 +34,147 @@ fn assert_empty(db: &Database) {
 }
 
 #[test]
+fn 待機中の自分の返答は破棄で消える() {
+    for state in ["waiting_user", "waiting_approval"] {
+        let db = started();
+        execute(&db, &format!("UPDATE agent_runs SET status='{state}'"));
+        save(&db, "sdk-assistant", "assistant").unwrap();
+        assert_eq!(
+            checkpoint(&db)["writtenMessageIds"],
+            json!(["sdk-assistant"])
+        );
+        execute(&db, "UPDATE agent_runs SET status='interrupted'");
+        runs::discard_run(&db, "m", "owner", 0).unwrap();
+        assert_empty(&db);
+    }
+}
+
+#[test]
+fn 同じ会話の別の窓の行は破棄後も残る() {
+    for state in ["running", "waiting_user", "waiting_approval", "finalizing"] {
+        let db = started();
+        if state == "finalizing" {
+            begin_finalizing(
+                &db,
+                "m",
+                "owner",
+                ActiveStatus::Running,
+                0,
+                TerminalOutcome::Completed,
+                "sdk-assistant",
+            )
+            .unwrap();
+        } else {
+            execute(&db, &format!("UPDATE agent_runs SET status='{state}'"));
+        }
+        save(&db, "other-window", "assistant").unwrap();
+        save(&db, "sdk-assistant", "assistant").unwrap();
+        assert_eq!(
+            checkpoint(&db)["writtenMessageIds"],
+            json!(["sdk-assistant"])
+        );
+        execute(&db, "UPDATE agent_runs SET status='interrupted'");
+        runs::discard_run(&db, "m", "owner", i64::from(state == "finalizing")).unwrap();
+        assert_eq!(
+            scalar::<String>(&db, "SELECT group_concat(id) FROM chat_messages"),
+            "other-window"
+        );
+    }
+}
+
+#[test]
+fn 取り込み済みの質問と次の返答を一緒に保存する() {
+    let db = started();
+    save(&db, "question", "user").unwrap();
+    execute(&db, "INSERT INTO nir1_generation_message_versions(id,project_id,session_id,message_id,origin,body_digest,created_at_ms)
+        VALUES ('v','p','s','question','human','sha256:test',1);
+        DELETE FROM chat_messages WHERE id='question';");
+    let mut question = message("question");
+    question["role"] = json!("user");
+    question["previouslyStored"] = json!(true);
+    let saved = write(&db, keyed(json!([question, message("next")])), "owner");
+    assert_eq!(saved["refusedNewMessages"], 1);
+    assert_eq!(saved["messages"][0]["id"], "next");
+    assert_eq!(
+        scalar::<String>(&db, "SELECT group_concat(id) FROM chat_messages"),
+        "next"
+    );
+}
+
+#[test]
+fn 編集と再生成の後は新しい行の本文を保つ() {
+    for role in ["user", "assistant"] {
+        let db = started();
+        save(&db, "old", role).unwrap();
+        crate::chat_typed_writes::delete_messages_by_ids(
+            &db,
+            serde_json::from_value(json!({"messageIds":["old"]})).unwrap(),
+        )
+        .unwrap();
+        save(&db, "replacement", role).unwrap();
+        let mut old = message("old");
+        old["role"] = json!(role);
+        old["previouslyStored"] = json!(true);
+        assert_eq!(write(&db, keyed(json!([old])), "owner"), refused());
+        let patch =
+            json!({"operation":"update","messages":[{"id":"old","content":old["content"]}]});
+        assert_eq!(write(&db, patch, "owner"), json!([]));
+        assert_eq!(
+            scalar::<String>(
+                &db,
+                "SELECT group_concat(id||':'||content) FROM chat_messages"
+            ),
+            "replacement:ordinary"
+        );
+    }
+}
+
+#[test]
+fn 本文が更新された行への保存と更新は作者の文を保つ() {
+    for (operation, parts) in [
+        ("save", true),
+        ("update", true),
+        ("save", false),
+        ("update", false),
+    ] {
+        let db = started();
+        let mut old = message("reply");
+        write(&db, keyed(json!([old])), "owner");
+        execute(
+            &db,
+            "UPDATE chat_messages SET content='revision' WHERE id='reply'",
+        );
+        if !parts {
+            execute(
+                &db,
+                "DELETE FROM mastra_message_parts WHERE message_id='reply'",
+            );
+        }
+        old["previouslyStored"] = json!(true);
+        let payload = if operation == "save" {
+            keyed(json!([old]))
+        } else {
+            json!({"operation":"update","messages":[{"id":"reply","content":old["content"]}]})
+        };
+        write(&db, payload, "owner");
+        assert_eq!(
+            scalar::<String>(&db, "SELECT content FROM chat_messages WHERE id='reply'"),
+            "revision",
+            "{operation}"
+        );
+        let history = crate::mastra_memory::message_read(
+            &db,
+            serde_json::from_value(json!({"operation":"list","threadId":"s"})).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            history["messages"][0]["content"]["parts"][0]["text"],
+            "revision"
+        );
+    }
+}
+
+#[test]
 fn 記録なしの保存でも既読行と新規行を区別する() {
     let db = current_schema_memory().unwrap();
     seed_sessions(&db);

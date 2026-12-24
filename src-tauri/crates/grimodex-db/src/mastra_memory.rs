@@ -411,7 +411,7 @@ pub fn vector_query(
 
         // Build the SDK candidate identity from the message's actual owner. A scoped
         // query returns only these identifiers, even if an old chunk has stale metadata.
-        let mut statement = conn.prepare(
+        let mut statement = conn.prepare(&format!(
             "SELECT v.id, v.vector, v.message_id,
                     CASE WHEN ?3 IS NULL THEN v.metadata_json
                     ELSE json_object('message_id', m.id, 'thread_id', s.id, 'resource_id', ?5) END
@@ -419,9 +419,9 @@ pub fn vector_query(
              JOIN chat_messages m ON m.id = v.message_id
              JOIN chat_sessions s ON s.id = m.session_id
              WHERE v.index_name = ?1 AND s.id NOT LIKE 'nir1-local-%'
-               AND (?3 IS NULL OR (s.project_id = ?3 AND s.id <> ?4))
+               AND (?3 IS NULL OR (s.project_id = ?3 AND s.id <> ?4)) AND {VISIBLE_MESSAGE}
              LIMIT ?2",
-        )?;
+        ))?;
         let mut rows = statement.query(params![
             index_name,
             MAX_VECTOR_ROWS as i64 + 1,
@@ -1226,16 +1226,32 @@ fn captured_message(conn: &Connection, message_id: &str) -> Result<bool> {
     )?)
 }
 
+// ページを切り出す前に、出典の解除を待つ行を除く。
+const VISIBLE_MESSAGE: &str = "NOT EXISTS (
+    SELECT 1 FROM agent_runs r, json_each(CASE WHEN json_valid(r.checkpoint) THEN r.checkpoint END, '$.writtenMessageIds') ids
+    WHERE r.chat_session_id=m.session_id AND r.status='discarded' AND r.route='mastra'
+      AND r.mastra_memory_turn=1 AND r.checkpoint IS NOT NULL AND ids.value=m.id)";
+
 fn message_value(conn: &Connection, message_id: &str) -> Result<Option<Value>> {
+    stored_message(conn, message_id, None)
+}
+
+fn stored_message(
+    conn: &Connection,
+    message_id: &str,
+    incoming: Option<&Value>,
+) -> Result<Option<Value>> {
     let row = conn
         .query_row(
-            "SELECT m.id, m.session_id, m.role, m.content, m.created_at, mp.parts_json,
+            &format!(
+                "SELECT m.id, m.session_id, m.role, m.content, m.created_at, mp.parts_json,
                     m.metadata, r.id
                FROM chat_messages m
                JOIN chat_sessions s ON s.id = m.session_id
                LEFT JOIN mastra_message_parts mp ON mp.message_id = m.id
                LEFT JOIN mastra_resources r ON r.project_id = s.project_id
-              WHERE m.id = ?1 AND s.id NOT LIKE 'nir1-local-%'",
+              WHERE m.id = ?1 AND s.id NOT LIKE 'nir1-local-%' AND {VISIBLE_MESSAGE}"
+            ),
             params![message_id],
             |row| {
                 Ok((
@@ -1251,24 +1267,29 @@ fn message_value(conn: &Connection, message_id: &str) -> Result<Option<Value>> {
             },
         )
         .optional()?;
-    Ok(row.map(|(id, thread_id, role, body, created_at, parts, metadata, resource_id)| {
-        let content = parts
+    Ok(row.and_then(|(id, thread_id, role, body, created_at, parts, metadata, resource_id)| {
+        let parts = parts
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .unwrap_or_else(|| {
-                let mut content = json!({ "format": 2, "parts": [{"type":"text", "text": body}], "content": body });
-                if let Some(raw) = metadata.and_then(|value| serde_json::from_str::<Value>(&value).ok()) {
-                    content["metadata"] = raw;
-                }
-                content
-            });
-        json!({
+            .filter(|content| text_content(content) == body);
+        // 画面の本文と対応する部品がない行は、記憶から本文を差し替えない。
+        if parts.is_none() && incoming.is_some_and(|content| text_content(content) != body) {
+            return None;
+        }
+        let content = parts.unwrap_or_else(|| {
+            let mut content = json!({ "format": 2, "parts": [{"type":"text", "text": body}], "content": body });
+            if let Some(raw) = metadata.and_then(|value| serde_json::from_str::<Value>(&value).ok()) {
+                content["metadata"] = raw;
+            }
+            content
+        });
+        Some(json!({
             "id": id,
             "threadId": thread_id,
             "resourceId": resource_id,
             "role": role,
             "createdAt": created_at,
             "content": content,
-        })
+        }))
     }))
 }
 
@@ -1485,11 +1506,20 @@ fn write_message(
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
         .optional()?;
+    let captured = captured_message(conn, &message.id)?;
+    if captured && existing.is_none() {
+        *refused += 1;
+        return Ok(None);
+    }
     let previous = if let Some((session_id, role)) = &existing {
         if session_id != &message.thread_id || role != &message.role {
             return refuse(MemoryRefusal::ScopeMismatch);
         }
-        message_value(conn, &message.id)?
+        let incoming = (!captured).then_some(&message.content);
+        let Some(current) = stored_message(conn, &message.id, incoming)? else {
+            return Ok(None);
+        };
+        Some(current)
     } else {
         None
     };
@@ -1527,7 +1557,6 @@ fn write_message(
     if conflicts_with_step {
         return refuse(MemoryRefusal::ScopeMismatch);
     }
-    let captured = captured_message(conn, &message.id)?;
     if !captured {
         // A user row cannot supersede a live NIR-1 human capture.
         if message.role == "user"
@@ -1580,6 +1609,8 @@ fn write_message(
                 &project_id,
                 &message.thread_id,
                 &message.id,
+                &message.role,
+                run.map(|(id, _)| id),
             )?;
         }
     }
@@ -1604,7 +1635,8 @@ fn patch_message(conn: &Connection, message: MemoryMessagePatch) -> Result<Optio
     let Some(content) = message.content else {
         return message_value(conn, &message.id);
     };
-    let Some(existing) = message_value(conn, &message.id)? else {
+    let captured = captured_message(conn, &message.id)?;
+    let Some(existing) = stored_message(conn, &message.id, (!captured).then_some(&content))? else {
         return Ok(None);
     };
     let mut content = sanitized_content(content, &existing["content"])?;
@@ -1627,7 +1659,7 @@ fn patch_message(conn: &Connection, message: MemoryMessagePatch) -> Result<Optio
         ObservationMessageWrite::Keep(current) => return Ok(current),
     };
     let encoded = serde_json::to_string(&content)?;
-    if captured_message(conn, &message.id)? {
+    if captured {
         conn.execute(
             "INSERT INTO mastra_message_parts (message_id, parts_json) VALUES (?1, ?2)
              ON CONFLICT(message_id) DO UPDATE SET parts_json = excluded.parts_json
@@ -1720,7 +1752,7 @@ fn message_positions(
     let query = format!(
         "SELECT m.id, m.session_id, m.created_at, {metadata}
            FROM chat_messages m JOIN chat_sessions s ON s.id = m.session_id {join}
-          WHERE s.id NOT LIKE 'nir1-local-%' AND s.id IN ({placeholders})"
+          WHERE s.id NOT LIKE 'nir1-local-%' AND s.id IN ({placeholders}) AND {VISIBLE_MESSAGE}"
     );
     let mut statement = conn.prepare(&query)?;
     let mut rows = statement.query(params_from_iter(session_ids))?;
@@ -1815,7 +1847,9 @@ fn turn_history_page(
     per_page: usize,
 ) -> Result<Value> {
     let (offset, count) = page_window(page, Some(per_page))?;
-    let mut query = conn.prepare("SELECT id,created_at FROM chat_messages WHERE session_id=?1")?;
+    let mut query = conn.prepare(&format!(
+        "SELECT m.id,m.created_at FROM chat_messages m WHERE m.session_id=?1 AND {VISIBLE_MESSAGE}"
+    ))?;
     let mut keys = query
         .query_map(params![thread_id], |row| {
             let created_at: String = row.get(1)?;
@@ -2486,10 +2520,11 @@ fn commit_active_observations(db: &Database, input: ActiveObservationCommit) -> 
             // The observer may have been awaiting its model while a message was deleted.
             // Compare only sources the adapter actually obtained from durable storage.
             let missing: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM json_each(?1) w
+                &format!("SELECT EXISTS(SELECT 1 FROM json_each(?1) w
                  WHERE (?2 IS NULL OR w.value->>'$.threadId'=?2)
                    AND NOT EXISTS (SELECT 1 FROM chat_messages m JOIN chat_sessions s ON m.session_id=s.id
-                       WHERE m.id=w.value->>'$.id' AND m.session_id=w.value->>'$.threadId' AND s.project_id=?3))",
+                       WHERE m.id=w.value->>'$.id' AND m.session_id=w.value->>'$.threadId' AND s.project_id=?3
+                         AND {VISIBLE_MESSAGE}))"),
                 params![serde_json::to_string(&input.stored_sources)?,thread,input.project_id],
                 |row| row.get(0),
             )?;

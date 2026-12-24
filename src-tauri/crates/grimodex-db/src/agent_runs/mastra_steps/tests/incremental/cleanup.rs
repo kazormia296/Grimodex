@@ -4,6 +4,10 @@ use super::*;
 use crate::chat_typed_writes::{self as chat, DeleteMessagesRequest};
 
 fn reply(db: &Database, session: &str, id: &str) {
+    save_reply(db, session, id, None);
+}
+
+fn save_reply(db: &Database, session: &str, id: &str, run: Option<&str>) {
     let calls = [json!({"id":"argmark"}), json!({})]
         .into_iter()
         .enumerate()
@@ -12,11 +16,11 @@ fn reply(db: &Database, session: &str, id: &str) {
             "toolName":"read_scene","args":args,"result":format!("resultmark{i}")})
         })
         .collect::<Vec<_>>();
-    message_write(
+    crate::mastra_memory::message_write_with_owner(
         db,
         MessageWriteCommand::Save {
-            run_id: None,
-            turn_id: None,
+            run_id: run.map(String::from),
+            turn_id: run.map(|_| "turn".into()),
             messages: vec![MemoryMessageInput {
                 id: id.into(),
                 thread_id: session.into(),
@@ -34,6 +38,7 @@ fn reply(db: &Database, session: &str, id: &str) {
                 expected_seed_digest: None,
             }],
         },
+        run.map(|_| "owner"),
     )
     .unwrap();
 }
@@ -46,7 +51,7 @@ fn history() -> Database {
         reply(&db, session, id);
     }
     begin(&db, &initial()).unwrap();
-    reply(&db, "s", "new");
+    save_reply(&db, "s", "new", Some("m"));
     db
 }
 
@@ -200,7 +205,6 @@ fn next_writes(db: &Database) {
 
 #[test]
 fn 記憶の新規行を四状態で控え中断中は控えない() {
-    let db = started();
     for state in [
         "running",
         "waiting_user",
@@ -208,18 +212,22 @@ fn 記憶の新規行を四状態で控え中断中は控えない() {
         "finalizing",
         "interrupted",
     ] {
+        let db = started();
         if state == "finalizing" {
-            execute(&db, "UPDATE agent_runs SET status='running'");
             finalizing(&db);
         } else {
             execute(&db, &format!("UPDATE agent_runs SET status='{state}'"));
         }
-        save(&db, state, "assistant").unwrap();
+        save(&db, "sdk-assistant", "assistant").unwrap();
+        if state == "interrupted" {
+            assert!(checkpoint(&db).get("writtenMessageIds").is_none());
+        } else {
+            assert_eq!(
+                checkpoint(&db)["writtenMessageIds"],
+                json!(["sdk-assistant"])
+            );
+        }
     }
-    assert_eq!(
-        checkpoint(&db)["writtenMessageIds"],
-        json!(["running", "waiting_user", "waiting_approval", "finalizing"])
-    );
 }
 
 #[test]
@@ -230,7 +238,7 @@ fn 破棄と置き換えは起点と以前の行を保ち控えの行だけを�
             if origin {
                 save(&db, "origin-user", "user").unwrap();
             }
-            save(&db, "copy", "user").unwrap();
+            save_owned(&db, "copy", "user").unwrap();
             execute(
                 &db,
                 "INSERT INTO mastra_memory_vectors(index_name,id,vector,message_id)
@@ -348,7 +356,7 @@ fn 完了失敗停止回収は考えだけ除き本文と道具の字句と要�
         let db = history();
         observe(&db, Some("new"));
         save(&db, "origin-user", "user").unwrap();
-        reply(&db, "s", "thought");
+        save_reply(&db, "s", "thought", Some("m"));
         execute(
             &db,
             r#"UPDATE mastra_message_parts SET parts_json='{"format":2,"parts":[{"type":"reasoning","reasoning":"partthought"}]}' WHERE message_id='thought';

@@ -319,18 +319,23 @@ describe("記憶が受け取った行の ID", () => {
         });
         return key;
       };
-      if (scenario !== "記録なし") await start("first");
+      const first = scenario === "記録なし" ? undefined : await start("first");
       const ids = ["list", "include", "byId", "update", "turnHistory"];
       await writer.saveMessages({
-        messages: [
-          ...ids.map(message),
-          { ...message("foreign"), threadId: "peer" },
-        ],
+        messages: [{ ...message("foreign"), threadId: "peer" }],
       });
+      await new NativeMemoryStorage(
+        backend,
+        projectId,
+        undefined,
+        undefined,
+        undefined,
+        () => first,
+      ).saveMessages({ messages: ids.map(message) });
       await new MemoryRuntimeOwner(raw).withTurn(
         () => undefined,
         async (scoped) => {
-          let key: Awaited<ReturnType<typeof start>> | undefined;
+          let key = first;
           const storage = new NativeMemoryStorage(
             scoped,
             projectId,
@@ -361,6 +366,7 @@ describe("記憶が受け取った行の ID", () => {
           const saved = await storage.saveMessages({
             messages: [message("save")],
           });
+          key = undefined;
           const known = [
             ...listed.messages,
             ...included.messages,
@@ -1404,17 +1410,25 @@ describe("Mastra memory adapters against the real Native addon", () => {
     ).toBeNull();
   });
 
-  async function terminalFixture() {
+  async function terminalFixture(recorded = true) {
     const { createMastraAgentRuntime } =
       await import("./mastra/agentRuntime.js");
     const { fixtureAudit, route, tool } =
       await import("../test-fixtures/mastraDurableStepProtocol.js");
     const { backend, projectId, workspacePath } = await openSampleWorkspace();
-    const storage = new NativeMemoryStorage(backend, projectId);
     const owner = new MemoryRuntimeOwner(backend);
     const resourceId = "terminal-resource";
     const threadId = "terminal-thread";
     const runId = "terminal-run";
+    const getSaveRun = () => (recorded ? { runId, turnId: "turn" } : undefined);
+    const storage = new NativeMemoryStorage(
+      backend,
+      projectId,
+      undefined,
+      undefined,
+      undefined,
+      getSaveRun,
+    );
     const now = new Date();
     await storage.saveResource({
       resource: { id: resourceId, createdAt: now, updatedAt: now },
@@ -1479,6 +1493,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
               backend: scoped,
               projectId,
               chatSessionId: threadId,
+              getSaveRun,
               summary: {
                 language: "en",
                 observer: summaryRole,
@@ -1608,8 +1623,9 @@ describe("Mastra memory adapters against the real Native addon", () => {
     },
   );
 
-  it("承認待ちで保存した SDK の行と画面の ID を区別する", async () => {
-    const { backend, db, run, start, rows, digest } = await terminalFixture();
+  it("承認待ちの回と記録なしの窓の返答を区別する", async () => {
+    const { backend, db, run, start, rows, digest } =
+      await terminalFixture(false);
     const { runId } = start;
     try {
       await db
@@ -1664,9 +1680,15 @@ describe("Mastra memory adapters against the real Native addon", () => {
         String(m.parts_json).includes(digest),
       )?.id;
       expect(id).toBeDefined();
-      expect(
-        JSON.parse(String(checkpoint?.checkpoint)).writtenMessageIds,
-      ).toContain(id);
+      expect(checkpoint?.checkpoint).toBeNull();
+      await backend.agentRunInterrupt!({
+        runId,
+        expectedStatus: "waiting_approval",
+        version: 1,
+        reason: "renderer_lost",
+      });
+      await backend.agentRunDiscard!({ runId, version: 2 });
+      expect(await rows()).toEqual(messages);
     } finally {
       await db.close();
     }

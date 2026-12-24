@@ -5002,11 +5002,11 @@ pub(crate) fn seed_snapshot_contents(path: &Path) -> Database {
         TerminalOutcome::Completed,
     )
     .expect("finish Mastra run");
-    message_write(
+    crate::mastra_memory::message_write_with_owner(
         &db,
         MessageWriteCommand::Save {
-            run_id: None,
-            turn_id: None,
+            run_id: Some("mastra-active".into()),
+            turn_id: Some("turn".into()),
             messages: vec![MemoryMessageInput {
                 id: "active-reply".into(),
                 thread_id: "mastra-active".into(),
@@ -5025,6 +5025,7 @@ pub(crate) fn seed_snapshot_contents(path: &Path) -> Database {
                 expected_seed_digest: None,
             }],
         },
+        Some("owner"),
     )
     .expect("save active reply");
     db.with_conn(|conn| {

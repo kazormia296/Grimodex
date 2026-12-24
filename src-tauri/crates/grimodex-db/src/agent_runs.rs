@@ -27,6 +27,7 @@ pub use mastra_steps::{
     read_open_mastra_step, MastraStepCall, MastraStepFill, MastraStepOpen, MastraStepRead,
     MastraStepReceipt, MastraStepWrite,
 };
+pub(crate) use message_cleanup::retry_discarded;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ActiveStatus {
@@ -1115,7 +1116,8 @@ fn finish_finalizing_in_tx(
     owner: &str,
     version: i64,
 ) -> Result<RunState> {
-    let message_cleanup_incomplete = message_cleanup::finish(tx, run_id, false)?;
+    let message_cleanup_incomplete =
+        message_cleanup::finish(tx, run_id, false)? != message_cleanup::Outcome::Complete;
     let status = tx
         .query_row(
             "UPDATE agent_runs SET status=finalizing_target_status,
@@ -1170,22 +1172,32 @@ fn finish_without_messages_in_tx(
     outcome: TerminalOutcome,
 ) -> Result<RunState> {
     let (status, reason) = outcome.sql();
-    let message_cleanup_incomplete = message_cleanup::finish(tx, run_id, status == "discarded")?;
+    let cleanup = message_cleanup::finish(tx, run_id, status == "discarded")?;
     require_cas(
         tx,
         run_id,
         owner,
         tx.execute(
             "UPDATE agent_runs SET status=?1,terminal_reason=?2,
-                checkpoint=NULL,checkpoint_digest=NULL,checkpoint_step=0,tool_call_ledger='[]',
+                checkpoint=CASE WHEN ?7 THEN checkpoint END,
+                checkpoint_digest=CASE WHEN ?7 THEN checkpoint_digest END,
+                checkpoint_step=0,tool_call_ledger='[]',
                 version=version+1,activity_at=datetime('now'),updated_at=datetime('now')
           WHERE run_id=?3 AND execution_owner=?4 AND status=?5 AND version=?6",
-            params![status, reason, run_id, owner, expected, version],
+            params![
+                status,
+                reason,
+                run_id,
+                owner,
+                expected,
+                version,
+                cleanup == message_cleanup::Outcome::Retry
+            ],
         )?,
     )?;
     clear_terminal_payloads(tx, run_id)?;
     Ok(RunState {
-        message_cleanup_incomplete,
+        message_cleanup_incomplete: cleanup != message_cleanup::Outcome::Complete,
         ..RunState::new(run_id, version + 1, status)
     })
 }
@@ -2534,9 +2546,11 @@ pub(crate) fn scrub_copy(conn: &mut Connection, clean_messages: bool) -> Result<
     conn.pragma_update(None, "foreign_keys", "ON")?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let before = tx.total_changes();
-    if clean_messages {
-        message_cleanup::scrub_copy(&tx)?;
-    }
+    let pending = if clean_messages {
+        message_cleanup::scrub_copy(&tx)?
+    } else {
+        Vec::new()
+    };
     let messages_changed = tx.total_changes() != before;
     let runs = tx.execute(
         "UPDATE agent_runs SET checkpoint=NULL,checkpoint_step=0,checkpoint_digest=NULL,
@@ -2554,6 +2568,10 @@ pub(crate) fn scrub_copy(conn: &mut Connection, clean_messages: bool) -> Result<
                       OR resumable != 0 OR not_resumable_reason IS NOT 'restored_from_copy'))",
         [],
     )?;
+    // 写しにも、破棄済みの空行を取り除くための ID だけを引き継ぐ。
+    for (run, ids) in pending {
+        mastra_steps::retain_message_ids(&tx, &run, ids)?;
+    }
     let interactions = tx.execute(
         "UPDATE agent_run_interactions SET request='',resolution='',target_basis=NULL
           WHERE request != '' OR resolution IS NOT '' OR target_basis IS NOT NULL",

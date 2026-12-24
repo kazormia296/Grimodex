@@ -42,7 +42,7 @@ pub(crate) fn delete_session_messages<T: AsRef<str>>(
     Ok(deleted)
 }
 
-fn purge_if_affected<T: AsRef<str>>(
+pub(crate) fn purge_if_affected<T: AsRef<str>>(
     conn: &Connection,
     session: &str,
     message_ids: &[T],
