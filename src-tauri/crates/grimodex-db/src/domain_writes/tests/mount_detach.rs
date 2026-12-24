@@ -103,6 +103,15 @@ fn mount_detach_assigns_distinct_keys_in_display_order_per_parent() {
              ('last', 'p1', 'scene', 'root', 'z.md', 'external-root://A/z.md'),
              ('deep', 'p1', 'scene', 'created-parent', 'z.md', 'external-root://A/sub/z.md');",
         )?;
+        for id in ["case", "local", "last", "deep"] {
+            crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
+                conn,
+                "p1",
+                id,
+                NOW,
+                crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
+            )?;
+        }
         Ok(())
     })
     .unwrap();
