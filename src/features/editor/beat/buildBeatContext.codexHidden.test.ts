@@ -1,4 +1,8 @@
 // @vitest-environment happy-dom
+import {
+  unreadableSummary,
+  unreadableMark,
+} from "@/../electron/shared/summaryTestCases";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -447,10 +451,21 @@ describe("buildBeatContextForGeneration — hidden の Codex", () => {
         "scene-2",
         "p1",
       );
+      h.phases[0]!.summaryOverride = unreadableSummary;
+      const marked = await buildBeatContextForGeneration(
+        editor,
+        "b1",
+        "scene-2",
+        "p1",
+      );
       editor.destroy();
       expect(result).toMatchObject({
         ok: true,
         ctx: { codexSummaries: '- 凛: {"type":"doc"}' },
+      });
+      expect(marked).toMatchObject({
+        ok: true,
+        ctx: { codexSummaries: `- 凛: ${unreadableMark}` },
       });
     },
   );

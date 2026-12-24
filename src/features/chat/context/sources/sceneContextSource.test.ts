@@ -13,12 +13,17 @@ vi.mock(
 import type { CodexEntryPhase, CodexPhaseDetailOverride } from "@/db/schema";
 import type { CodexContextEntry } from "@/features/codex/api";
 import { decideCodexAiVisibility } from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
+import {
+  readableSummaries,
+  unreadableSummary,
+  englishMark,
+} from "@/../electron/shared/summaryTestCases";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import type { PinnedCodexEntryWithData } from "../../chatApi";
 import type { ChatMessage } from "../../chatTypes";
-import { buildSystemPrompt } from "../../contextBuilder";
+import { buildSystemPrompt, countTokens } from "../../contextBuilder";
 import { createApprovedCodexRanker } from "../../context/approvedCodexRank";
 import { createSceneTurnContextRequest } from "../turnContextRequest";
 import { CodexContextReadError, stripCodexContent } from "./codexContextIndex";
@@ -364,6 +369,75 @@ describe("collectSceneContext", () => {
     ]);
     expect(excludedAutoIds).toEqual(new Set(["x", "note"]));
   });
+
+  async function sceneSummaryPrompt(summary: string | null) {
+    const parent = entry({
+      id: "parent",
+      name: "Parent",
+      contextMode: "always",
+      summary,
+    });
+    const child = entry({
+      id: "child",
+      name: "Child",
+      parentId: parent.id,
+      contextMode: "always",
+      summary,
+      content: doc("BODY-7Q2-FALLBACK"),
+    });
+    const manual = entry({ id: "manual", name: "Pin", summary });
+    const result = await collectSceneContext(
+      request({ entries: [parent, child, manual], sessionId: "session-1" }),
+      {
+        ...phaseDeps([]),
+        listPinnedCodex: async () => [pinnedCodex(manual, "manual")],
+      },
+    );
+    return buildSystemPrompt(result.promptInput).prompt;
+  }
+
+  it("場面と pin と子の読めない概要を印にする", async () => {
+    const prompt = await sceneSummaryPrompt(unreadableSummary);
+    expect(prompt).not.toMatch(/TEXT-|TAIL|EXTRA-|META|BODY-7Q2|FALLBACK/u);
+    expect(prompt).toContain(`Summary: ${englishMark}`);
+    expect(prompt).toContain(`Child: ${englishMark}`);
+    expect(prompt).toBe(await sceneSummaryPrompt(englishMark));
+  });
+
+  it("CLI とコピー・比較の組立てでも pin の印を保つ", async () => {
+    const { flattenMessagesForCli } =
+      await import("@/application/chat/chatTurnPayload");
+    const { createChatContextStoreActions } =
+      await import("@/application/chat/chatContextStoreActions");
+    const prompt = await sceneSummaryPrompt(unreadableSummary);
+    const expected = await sceneSummaryPrompt(englishMark);
+    const actions = createChatContextStoreActions({
+      set: vi.fn(),
+      get: () => ({
+        messages: [],
+        agentMode: false,
+        ragEnabled: false,
+        refreshContextLayers: async () => ({ prompt }),
+      }),
+    } as unknown as Parameters<typeof createChatContextStoreActions>[0]);
+    expect(await actions.buildPromptForCopy("質問")).toBe(
+      `[system]\n${expected}\n\n---\n\n[user]\n質問`,
+    );
+    expect(flattenMessagesForCli([{ role: "system", content: prompt }])).toBe(
+      `[system]\n${expected}`,
+    );
+  });
+
+  it.each(readableSummaries)(
+    "場面・子・pin の文脈: $name",
+    async ({ stored, plain }) => {
+      const prompt = await sceneSummaryPrompt(stored);
+      const template = await sceneSummaryPrompt(plain?.trim() ? "FIXED" : null);
+      expect(prompt).toBe(
+        template.replaceAll("FIXED", () => plain?.trim() ?? ""),
+      );
+    },
+  );
 
   it("renders document summaries for base, child and manual Phase contexts as plain text", async () => {
     const parent = entry({
@@ -1529,6 +1603,41 @@ describe("collectSceneContext", () => {
       expect(prompt).not.toContain("Private Phase summary");
     },
   );
+
+  it("場面の参照タブを短縮するときも印を分割しない", async () => {
+    const active = entry({
+      id: "tab",
+      name: "Tab",
+      content: "",
+      summary: unreadableSummary,
+    });
+    const { promptInput } = await collectSceneContext(
+      request({ entries: [active], activeTabId: active.id }),
+      phaseDeps([]),
+    );
+    const input = {
+      ...promptInput,
+      scene: { ...promptInput.scene!, content: "scene" },
+      conversationTokens: 0,
+      outputReservationTokens: 0,
+    };
+    expect(input.activeTabContent?.content).toBe(englishMark);
+    const limit = countTokens(buildSystemPrompt(input).prompt);
+    let dropped = false;
+    for (let delta = 0; delta < limit; delta++) {
+      const { prompt } = buildSystemPrompt({
+        ...input,
+        contextWindow: limit - delta,
+      });
+      const text = prompt.replaceAll(englishMark, "");
+      expect(text).not.toContain("cannot be read)");
+      if (!prompt.includes(englishMark)) {
+        dropped = true;
+        break;
+      }
+    }
+    expect(dropped).toBe(true);
+  });
 
   it("uses the base body for an active tab with a hidden Phase (N1)", async () => {
     const alice = entry({ id: "alice", name: "Alice" });

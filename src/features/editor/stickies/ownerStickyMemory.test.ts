@@ -126,6 +126,35 @@ describe("createOwnerStickyMemory", () => {
     expect(h.toast).not.toHaveBeenCalled();
   });
 
+  it("削除時の付箋を控えと取り消しに使う", async () => {
+    const key: DocumentKey = { kind: "codex", id: "entry", phaseId: "phase" };
+    put(sticky("a", key, "準備時"));
+    const memory = createOwnerStickyMemory("p1");
+    await memory.capture("entry", [key]);
+    dropOwner();
+    const deleted = [sticky("a", key, "削除時")];
+    memory.rememberDeleted("entry", deleted);
+    expect(memory.captured("entry")).toEqual(deleted);
+    await memory.restore("entry");
+    expect(at(key)).toEqual(deleted);
+    dropOwner();
+    memory.rememberDeleted("entry", []);
+    await memory.restore("entry");
+    expect(at(key)).toEqual([]);
+    expect(h.reload).toHaveBeenCalledTimes(2);
+  });
+
+  it("読めない付箋の印がある時は、読めた分を作って知らせる", async () => {
+    const memory = createOwnerStickyMemory("p1");
+    await memory.capture("snippet-1", snippetStickyKeys("snippet-1"));
+    memory.rememberDeleted("snippet-1", [sticky("a", snippetKey)], true);
+
+    await memory.restore("snippet-1");
+
+    expect(h.order).toEqual(["a"]);
+    expect(h.toast).toHaveBeenCalledTimes(1);
+  });
+
   it("creates only the missing ones", async () => {
     put(sticky("a", snippetKey));
     put(sticky("b", snippetKey));

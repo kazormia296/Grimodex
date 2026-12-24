@@ -7,6 +7,7 @@ use crate::snapshots::{
     restore_codex_authorship_spans, restore_snippet_authorship_spans,
     restore_unknown_codex_authorship_spans,
 };
+use crate::writes::LANE_SUMMARY_MODEL;
 
 #[derive(Debug, Clone)]
 pub struct UndoJournalInsert<'a> {
@@ -562,6 +563,576 @@ pub fn advance_codex_replay_token(
     Ok(())
 }
 
+/// 画面の取り消し・やり直しの着地の版（landing）につながる、再生行の隣の AI の行。
+/// 版を付け替える前に探し、書いた後の実の行と照合してから付け替える。
+/// 取り消しは AI の行の after、やり直しは before の写しと照合する。
+pub struct AdjacentAgentRow {
+    journal_id: String,
+    snapshot: serde_json::Value,
+    redo: bool,
+}
+
+/// 隣の AI の行を探す向き。取り消しは再生行の基点が landing、やり直しは再生行の結果が landing。
+#[derive(Clone, Copy)]
+enum AdjacentDirection {
+    Undo { require_versions: bool },
+    Redo { require_versions: bool },
+}
+
+const AGENT_SURFACE: &str = "in-app-agent";
+
+const CODEX_LIVE_SNAPSHOT_SQL: &str = "SELECT json_object(
+    'type', type, 'name', name, 'summary', summary, 'content', content,
+    'aliases', aliases, 'excludedAliases', excluded_aliases, 'readings', readings,
+    'parentId', parent_id, 'icon', icon, 'contextMode', context_mode,
+    'childrenBudget', children_budget, 'notes', notes)
+ FROM codex_entries WHERE id = ?1 AND project_id = ?2";
+
+const CODEX_RESTORE_KEYS: [&str; 12] = [
+    "type",
+    "name",
+    "summary",
+    "content",
+    "aliases",
+    "excludedAliases",
+    "readings",
+    "parentId",
+    "icon",
+    "contextMode",
+    "childrenBudget",
+    "notes",
+];
+
+const FORESHADOW_LIVE_SNAPSHOT_SQL: &str = "SELECT json_object(
+    'title', title, 'intent', intent, 'notes', notes,
+    'payoffSceneId', payoff_scene_id, 'payoffFromPos', payoff_from_pos,
+    'payoffToPos', payoff_to_pos, 'payoffConfirmed', payoff_confirmed,
+    'abandoned', abandoned, 'secret', secret, 'loadBearing', load_bearing,
+    'mechanism', mechanism, 'codexLinkDirtyAt', codex_link_dirty_at,
+    'createdAt', created_at)
+ FROM foreshadows WHERE id = ?1 AND project_id = ?2";
+
+const FORESHADOW_RESTORE_KEYS: [&str; 13] = [
+    "title",
+    "intent",
+    "notes",
+    "payoffSceneId",
+    "payoffFromPos",
+    "payoffToPos",
+    "payoffConfirmed",
+    "abandoned",
+    "secret",
+    "loadBearing",
+    "mechanism",
+    "codexLinkDirtyAt",
+    "createdAt",
+];
+
+/// 復元が書く欄ごとに、AI の行の after の写しと実の行が同じ鍵・同じ値か。写しに鍵が無い時は一致しない。
+fn live_matches_after(live: &serde_json::Value, after: &serde_json::Value, keys: &[&str]) -> bool {
+    keys.iter()
+        .all(|key| after.get(*key).is_some() && after.get(*key) == live.get(*key))
+}
+
+type TagSet = Vec<(String, Option<String>)>;
+
+/// 項目のタグ控え（名前と色の JSON 配列、または null）を、タグの組として読む。読めない時は None。
+fn tag_cache_set(cache: &serde_json::Value) -> Option<TagSet> {
+    let items: Vec<serde_json::Value> = match cache {
+        serde_json::Value::Null => Vec::new(),
+        serde_json::Value::String(text) => serde_json::from_str(text).ok()?,
+        _ => return None,
+    };
+    let mut set = items
+        .iter()
+        .map(|item| {
+            let name = item.get("name")?.as_str()?.to_string();
+            let color = match item.get("color") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(value) => Some(value.as_str()?.to_string()),
+            };
+            Some((name, color))
+        })
+        .collect::<Option<TagSet>>()?;
+    set.sort();
+    Some(set)
+}
+
+fn live_tag_set(conn: &Connection, project_id: &str, entry_id: &str) -> anyhow::Result<TagSet> {
+    let mut stmt = conn.prepare(
+        "SELECT tag.name, tag.color FROM codex_entry_tags link
+         JOIN codex_tags tag ON tag.id = link.tag_id
+         WHERE link.entry_id = ?1 AND tag.project_id = ?2",
+    )?;
+    let mut set = stmt
+        .query_map(params![entry_id, project_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?
+        .collect::<rusqlite::Result<TagSet>>()?;
+    set.sort();
+    Ok(set)
+}
+
+fn sorted_values(mut values: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    values.sort_by_key(serde_json::Value::to_string);
+    values
+}
+
+/// 項目の実の行が、AI の行の after の写しと、復元が書く全欄・タグ・本文と概要の出典・公開範囲で一致するか。
+fn codex_live_matches_agent_after(
+    conn: &Connection,
+    project_id: &str,
+    entry_id: &str,
+    after: &serde_json::Value,
+) -> anyhow::Result<bool> {
+    let raw: String = conn.query_row(
+        CODEX_LIVE_SNAPSHOT_SQL,
+        params![entry_id, project_id],
+        |row| row.get(0),
+    )?;
+    let live: serde_json::Value = serde_json::from_str(&raw)?;
+    if !live_matches_after(&live, after, &CODEX_RESTORE_KEYS) {
+        return Ok(false);
+    }
+    let Some(cache) = after.get("tagsCache") else {
+        return Ok(false);
+    };
+    let Some(expected_tags) = tag_cache_set(cache) else {
+        return Ok(false);
+    };
+    if live_tag_set(conn, project_id, entry_id)? != expected_tags {
+        return Ok(false);
+    }
+    let Some(expected_spans) = after
+        .get("authorshipSpans")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Ok(false);
+    };
+    let live_spans = crate::snapshots::codex_span_items(conn, entry_id, false, true)?;
+    let Some(live_spans) = live_spans.as_array() else {
+        return Ok(false);
+    };
+    Ok(spans_match_with_untimed_summary(expected_spans, live_spans))
+}
+
+/// 概要の出典の時刻は、記録が時刻の欄を持つ時だけ比べる（check_codex_summary と同じ規則）。
+/// 記録に時刻の欄が無い概要の出典（概要を変えない AI 更新や旧形式の行）があれば、時刻を持つ記録は
+/// 実の行に同じものがある時だけ一致とし、残りは時刻以外で比べる。
+fn spans_match_with_untimed_summary(
+    expected: &[serde_json::Value],
+    live: &[serde_json::Value],
+) -> bool {
+    let is_summary = |span: &serde_json::Value| {
+        span.get("model").and_then(serde_json::Value::as_str) == Some(LANE_SUMMARY_MODEL)
+    };
+    let untimed = expected
+        .iter()
+        .any(|span| is_summary(span) && span.get("timestamp").is_none());
+    if !untimed {
+        return sorted_values(expected.to_vec()) == sorted_values(live.to_vec());
+    }
+    let mut rest = live.to_vec();
+    for span in expected
+        .iter()
+        .filter(|span| is_summary(span) && span.get("timestamp").is_some())
+    {
+        let Some(index) = rest.iter().position(|candidate| candidate == span) else {
+            return false;
+        };
+        rest.swap_remove(index);
+    }
+    let without_time = |spans: &[serde_json::Value]| {
+        spans
+            .iter()
+            .map(|span| {
+                let mut span = span.clone();
+                if is_summary(&span) {
+                    if let Some(object) = span.as_object_mut() {
+                        object.remove("timestamp");
+                    }
+                }
+                span
+            })
+            .collect::<Vec<_>>()
+    };
+    sorted_values(without_time(expected)) == sorted_values(without_time(live))
+}
+
+fn foreshadow_live_matches_agent_after(
+    conn: &Connection,
+    project_id: &str,
+    foreshadow_id: &str,
+    after: &serde_json::Value,
+) -> anyhow::Result<bool> {
+    let raw: String = conn.query_row(
+        FORESHADOW_LIVE_SNAPSHOT_SQL,
+        params![foreshadow_id, project_id],
+        |row| row.get(0),
+    )?;
+    let live: serde_json::Value = serde_json::from_str(&raw)?;
+    Ok(live_matches_after(&live, after, &FORESHADOW_RESTORE_KEYS))
+}
+
+/// 再生行に隣接する AI の行を 1 つだけ探す（付け替えの前に呼ぶ）。
+/// 取り消しは、再生行の基点が landing で、landing を結果に持つ AI の行を探す。
+/// やり直しは、再生行の結果が landing で、landing を基点に持つ AI の行を探す（写しは before）。
+/// landing を指す他の行は手の行だけであること。版つき（`require_versions`）の時は、
+/// landing を指す行すべてが版を持つこと。見つからない・読めない時は None。
+fn find_adjacent_agent_row(
+    conn: &Connection,
+    project_id: &str,
+    entity_kind: &str,
+    entity_id: &str,
+    replayed_journal_id: &str,
+    landing: i64,
+    direction: AdjacentDirection,
+) -> anyhow::Result<Option<AdjacentAgentRow>> {
+    let (redo, require_versions) = match direction {
+        AdjacentDirection::Undo { require_versions } => (false, require_versions),
+        AdjacentDirection::Redo { require_versions } => (true, require_versions),
+    };
+    let mut stmt = conn.prepare(
+        "SELECT id, surface, op_kind, base_version, result_version, after_json, before_json
+         FROM undo_journal
+         WHERE project_id = ?1 AND entity_kind = ?2 AND entity_id = ?3
+           AND (base_version = ?4 OR result_version = ?4)",
+    )?;
+    let rows = stmt
+        .query_map(
+            params![project_id, entity_kind, entity_id, landing],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // 取り消しは再生行が landing を基点に持ち、やり直しは landing を結果に持つ。
+    let replayed_at_landing = rows.iter().any(|(id, _, _, base, result, _, _)| {
+        let at = if redo { *result } else { *base };
+        id == replayed_journal_id && at == landing
+    });
+    if !replayed_at_landing {
+        return Ok(None);
+    }
+    let mut adjacent = None;
+    for (id, surface, op_kind, base, result, raw_after, raw_before) in rows {
+        if id == replayed_journal_id {
+            continue;
+        }
+        let raw = if redo { raw_before } else { raw_after };
+        let snap: Option<serde_json::Value> = raw.and_then(|raw| serde_json::from_str(&raw).ok());
+        if require_versions && !snap.as_ref().is_some_and(foreshadow_snapshot_has_version) {
+            return Ok(None);
+        }
+        if surface == "manual" {
+            continue;
+        }
+        // 取り消しは landing を結果に持つ AI の行、やり直しは landing を基点に持つ AI の行。
+        let touches_landing = if redo {
+            base == landing
+        } else {
+            result == landing
+        };
+        let is_agent_candidate = touches_landing
+            && surface == AGENT_SURFACE
+            && matches!(op_kind.as_str(), "create" | "update")
+            && adjacent.is_none();
+        if !is_agent_candidate {
+            return Ok(None);
+        }
+        let Some(snapshot) = snap.filter(serde_json::Value::is_object) else {
+            return Ok(None);
+        };
+        adjacent = Some(AdjacentAgentRow {
+            journal_id: id,
+            snapshot,
+            redo,
+        });
+    }
+    Ok(adjacent)
+}
+
+/// 項目の画面の取り消しの再生行に直接つながる AI の行を、版の付け替えの前に探す。
+pub fn find_adjacent_agent_codex_row(
+    conn: &Connection,
+    project_id: &str,
+    entry_id: &str,
+    replayed_journal_id: &str,
+    landing: i64,
+) -> Option<AdjacentAgentRow> {
+    find_adjacent_agent_row(
+        conn,
+        project_id,
+        "codex_entry",
+        entry_id,
+        replayed_journal_id,
+        landing,
+        AdjacentDirection::Undo {
+            require_versions: false,
+        },
+    )
+    .ok()
+    .flatten()
+}
+
+/// 項目の画面のやり直しの再生行に直接つながる AI の行を、版の付け替えの前に探す（取り消しと同じ条件）。
+pub fn find_adjacent_agent_codex_row_for_redo(
+    conn: &Connection,
+    project_id: &str,
+    entry_id: &str,
+    replayed_journal_id: &str,
+    landing: i64,
+) -> Option<AdjacentAgentRow> {
+    find_adjacent_agent_row(
+        conn,
+        project_id,
+        "codex_entry",
+        entry_id,
+        replayed_journal_id,
+        landing,
+        AdjacentDirection::Redo {
+            require_versions: false,
+        },
+    )
+    .ok()
+    .flatten()
+}
+
+/// 書いた後の実の行が AI の行の写し（取り消しは after、やり直しは before）と一致した時だけ、
+/// その AI の行の版を再生後の版へ付け替える。一致しない時・読めない時は何もしない（再生は成功のまま）。
+pub fn reattach_adjacent_agent_codex_row(
+    conn: &Connection,
+    project_id: &str,
+    entry_id: &str,
+    adjacent: Option<AdjacentAgentRow>,
+    landing: i64,
+    replay_version: i64,
+) {
+    let Some(adjacent) = adjacent else {
+        return;
+    };
+    if !codex_live_matches_agent_after(conn, project_id, entry_id, &adjacent.snapshot)
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let _ = if adjacent.redo {
+        conn.execute(
+            "UPDATE undo_journal SET base_version = ?1
+              WHERE id = ?2 AND project_id = ?3 AND base_version = ?4",
+            params![replay_version, adjacent.journal_id, project_id, landing],
+        )
+    } else {
+        conn.execute(
+            "UPDATE undo_journal SET result_version = ?1
+              WHERE id = ?2 AND project_id = ?3 AND result_version = ?4",
+            params![replay_version, adjacent.journal_id, project_id, landing],
+        )
+    };
+}
+
+/// 伏線の型付きの画面の取り消し（履歴の再生）で、再生行と手の行の版を進め、直前の AI の行を付け替える。
+/// 版つき（v12 以降）の記録だけを対象にする。条件に合わない時は何もせず、取り消しは成功のまま。
+pub fn reattach_foreshadow_history_undo(
+    conn: &Connection,
+    project_id: &str,
+    foreshadow_id: &str,
+    replayed_journal_id: &str,
+    before_version: i64,
+    replay_version: i64,
+) {
+    let _ = reattach_foreshadow_history_undo_checked(
+        conn,
+        project_id,
+        foreshadow_id,
+        replayed_journal_id,
+        before_version,
+        replay_version,
+    );
+}
+
+fn reattach_foreshadow_history_undo_checked(
+    conn: &Connection,
+    project_id: &str,
+    foreshadow_id: &str,
+    replayed_journal_id: &str,
+    before_version: i64,
+    replay_version: i64,
+) -> anyhow::Result<()> {
+    let (entity_kind, entity_id, op_kind, landing, result, before_raw, after_raw): (
+        String,
+        String,
+        String,
+        i64,
+        i64,
+        Option<String>,
+        Option<String>,
+    ) = conn.query_row(
+        "SELECT entity_kind, entity_id, op_kind, base_version, result_version,
+                before_json, after_json
+           FROM undo_journal WHERE id = ?1 AND project_id = ?2",
+        params![replayed_journal_id, project_id],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ))
+        },
+    )?;
+    let versioned = |raw: &Option<String>| {
+        raw.as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .is_some_and(|snap| foreshadow_snapshot_has_version(&snap))
+    };
+    if entity_kind != "foreshadow"
+        || entity_id != foreshadow_id
+        || op_kind != "update"
+        || result != before_version
+        || landing >= result
+        || !versioned(&before_raw)
+        || !versioned(&after_raw)
+    {
+        return Ok(());
+    }
+    let adjacent = find_adjacent_agent_row(
+        conn,
+        project_id,
+        "foreshadow",
+        foreshadow_id,
+        replayed_journal_id,
+        landing,
+        AdjacentDirection::Undo {
+            require_versions: true,
+        },
+    )?;
+    // 再生行と手の行の版を、この再生の版へ進める（版つきの行だけ。AI の行には触れない）。
+    conn.execute(
+        "UPDATE undo_journal
+            SET base_version = CASE WHEN base_version = ?1 THEN ?2 ELSE base_version END,
+                result_version = CASE WHEN result_version = ?1 THEN ?2 ELSE result_version END
+          WHERE project_id = ?3 AND entity_kind = 'foreshadow' AND entity_id = ?4
+            AND (id = ?5 OR surface = 'manual')
+            AND (base_version = ?1 OR result_version = ?1)",
+        params![
+            landing,
+            replay_version,
+            project_id,
+            foreshadow_id,
+            replayed_journal_id
+        ],
+    )?;
+    if let Some(adjacent) = adjacent {
+        let snapshot = &adjacent.snapshot;
+        if foreshadow_live_matches_agent_after(conn, project_id, foreshadow_id, snapshot)? {
+            conn.execute(
+                "UPDATE undo_journal SET result_version = ?1
+                  WHERE id = ?2 AND project_id = ?3 AND result_version = ?4",
+                params![replay_version, adjacent.journal_id, project_id, landing],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// 伏線の型付きの画面のやり直し（履歴の再生）で、再生行の結果の版を、この再生の版へ進める。
+/// 版つき（v12 以降）の記録で、再生の前の版が再生行の基点と一致する時だけ行う。
+/// 同じ結果の版を持つ手の行も進める。AI の行には触れない。
+pub fn advance_foreshadow_history_redo(
+    conn: &Connection,
+    project_id: &str,
+    foreshadow_id: &str,
+    replayed_journal_id: &str,
+    before_version: i64,
+    replay_version: i64,
+) {
+    let _ = advance_foreshadow_history_redo_checked(
+        conn,
+        project_id,
+        foreshadow_id,
+        replayed_journal_id,
+        before_version,
+        replay_version,
+    );
+}
+
+fn advance_foreshadow_history_redo_checked(
+    conn: &Connection,
+    project_id: &str,
+    foreshadow_id: &str,
+    replayed_journal_id: &str,
+    before_version: i64,
+    replay_version: i64,
+) -> anyhow::Result<()> {
+    let (entity_kind, entity_id, op_kind, base, token, before_raw, after_raw): (
+        String,
+        String,
+        String,
+        i64,
+        i64,
+        Option<String>,
+        Option<String>,
+    ) = conn.query_row(
+        "SELECT entity_kind, entity_id, op_kind, base_version, result_version,
+                before_json, after_json
+           FROM undo_journal WHERE id = ?1 AND project_id = ?2",
+        params![replayed_journal_id, project_id],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ))
+        },
+    )?;
+    let versioned = |raw: &Option<String>| {
+        raw.as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .is_some_and(|snap| foreshadow_snapshot_has_version(&snap))
+    };
+    if entity_kind != "foreshadow"
+        || entity_id != foreshadow_id
+        || op_kind != "update"
+        || base != before_version
+        || !versioned(&before_raw)
+        || !versioned(&after_raw)
+    {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE undo_journal
+         SET base_version = CASE WHEN base_version = ?1 THEN ?2 ELSE base_version END,
+             result_version = CASE WHEN result_version = ?1 THEN ?2 ELSE result_version END
+         WHERE project_id = ?3 AND entity_kind = 'foreshadow' AND entity_id = ?4
+           AND (id = ?5 OR surface = 'manual')
+           AND (base_version = ?1 OR result_version = ?1)",
+        params![
+            token,
+            replay_version,
+            project_id,
+            foreshadow_id,
+            replayed_journal_id
+        ],
+    )?;
+    Ok(())
+}
+
 fn foreshadow_snapshot_has_version(snap: &serde_json::Value) -> bool {
     snap.get("version")
         .and_then(serde_json::Value::as_i64)
@@ -914,13 +1485,15 @@ pub fn advance_snippet_journal_state_token(
 }
 
 /// Revert an undo-journal entry (global-history undo path).
+/// 同じ取引で行の版を書いた時だけ、書いた版を返す。書かない時は None。
 pub fn revert_undo_journal_in_tx(
     conn: &Connection,
     project_id: &str,
     journal_id: &str,
     restore_sequence: Option<i64>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<i64>> {
     let row = load_undo_journal(conn, project_id, journal_id)?;
+    let mut written_version: Option<i64> = None;
     match row.entity_kind.as_str() {
         "codex_entry" => match row.op_kind.as_str() {
             "create" => {
@@ -953,6 +1526,7 @@ pub fn revert_undo_journal_in_tx(
                     row.result_version,
                     restore_sequence,
                 )?;
+                written_version = Some(replay_version);
                 advance_codex_journal_state_token(
                     conn,
                     project_id,
@@ -1092,6 +1666,7 @@ pub fn revert_undo_journal_in_tx(
                     row.base_version,
                     row.result_version,
                 )? {
+                    written_version = Some(replay_version);
                     advance_foreshadow_journal_state_token(
                         conn,
                         project_id,
@@ -1127,17 +1702,19 @@ pub fn revert_undo_journal_in_tx(
         },
         other => anyhow::bail!("revert_undo_journal: unsupported entity_kind '{other}'"),
     }
-    Ok(())
+    Ok(written_version)
 }
 
 /// Re-apply an undo-journal entry (global-history redo path).
+/// 同じ取引で行の版を書いた時だけ、書いた版を返す。書かない時は None。
 pub fn apply_undo_journal_in_tx(
     conn: &Connection,
     project_id: &str,
     journal_id: &str,
     restore_sequence: Option<i64>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<i64>> {
     let row = load_undo_journal(conn, project_id, journal_id)?;
+    let mut written_version: Option<i64> = None;
     match row.entity_kind.as_str() {
         "codex_entry" => match row.op_kind.as_str() {
             "create" => {
@@ -1166,6 +1743,8 @@ pub fn apply_undo_journal_in_tx(
                     row.result_version,
                     replay_version,
                 )?;
+                // 作成のやり直しも、同じ取引で書いた版を返す（画面の覚えを進めるため）。
+                written_version = Some(replay_version);
             }
             "update" => {
                 let after = row
@@ -1183,6 +1762,7 @@ pub fn apply_undo_journal_in_tx(
                     row.base_version,
                     restore_sequence,
                 )?;
+                written_version = Some(replay_version);
                 advance_codex_journal_state_token(
                     conn,
                     project_id,
@@ -1284,6 +1864,8 @@ pub fn apply_undo_journal_in_tx(
                         row.result_version,
                         replay_version,
                     )?;
+                    // 版つきの作成のやり直しは、書いた版を返す（画面の覚えを進めるため）。
+                    written_version = Some(replay_version);
                 } else {
                     insert_foreshadow_from_snap(conn, &snap, None)?;
                 }
@@ -1302,6 +1884,7 @@ pub fn apply_undo_journal_in_tx(
                     row.result_version,
                     row.base_version,
                 )? {
+                    written_version = Some(replay_version);
                     advance_foreshadow_journal_state_token(
                         conn,
                         project_id,
@@ -1341,7 +1924,7 @@ pub fn apply_undo_journal_in_tx(
         },
         other => anyhow::bail!("apply_undo_journal: unsupported entity_kind '{other}'"),
     }
-    Ok(())
+    Ok(written_version)
 }
 
 /// Build codex update before_json with authorship spans (call before mutation).

@@ -1,3 +1,4 @@
+use serde::de::IgnoredAny;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -44,6 +45,121 @@ pub fn summary_plain(value: &str) -> String {
 
 pub fn summary_plain_opt(value: Option<&str>) -> Option<String> {
     value.map(summary_plain)
+}
+
+pub struct SummaryForAi {
+    pub text: Option<String>,
+    pub unreadable: bool,
+}
+
+pub fn summary_for_ai(value: Option<&str>) -> SummaryForAi {
+    // 単独サロゲートを含む文書も保存値の判定で除かれる。
+    let unreadable = !is_readable_stored_summary(value);
+    SummaryForAi {
+        text: if unreadable {
+            None
+        } else {
+            value.map(summary_plain)
+        },
+        unreadable,
+    }
+}
+
+pub fn is_readable_stored_summary(value: Option<&str>) -> bool {
+    let Some(raw) = value else { return true };
+    match serde_json::from_str::<Value>(raw) {
+        Ok(node) => node["type"] != "doc" || readable_summary_node(&node, None),
+        Err(_) => unrepresentable_root_type(raw).as_deref() != Some("doc"),
+    }
+}
+
+// Value の深さ・数値・文字列の制約で失敗しても、壊れた JSON と doc を区別する。
+fn unrepresentable_root_type(raw: &str) -> Option<String> {
+    let mut fields = raw.trim_start().strip_prefix('{')?;
+    serde_json::from_str::<IgnoredAny>(raw).ok()?;
+
+    // 子は再帰せずに読み飛ばす。重複した type は JSON.parse と同じく最後を採る。
+    let mut kind = None;
+    loop {
+        let (key, rest) = split_json_value(fields)?;
+        let (value, rest) = split_json_value(rest.trim_start().strip_prefix(':')?)?;
+        if serde_json::from_str::<String>(key).ok().as_deref() == Some("type") {
+            kind = serde_json::from_str::<String>(value).ok();
+        }
+        let Some(next) = rest.trim_start().strip_prefix(',') else {
+            return kind;
+        };
+        fields = next;
+    }
+}
+
+fn split_json_value(raw: &str) -> Option<(&str, &str)> {
+    let mut stream = serde_json::Deserializer::from_str(raw).into_iter::<IgnoredAny>();
+    stream.next()?.ok()?;
+    Some(raw.split_at(stream.byte_offset()))
+}
+
+fn readable_summary_node(node: &Value, parent: Option<&str>) -> bool {
+    let Some(fields) = node.as_object() else {
+        return false;
+    };
+    let Some(kind) = node["type"].as_str() else {
+        return false;
+    };
+    match (parent, kind) {
+        (None, "doc") | (Some("doc"), "paragraph") | (Some("paragraph"), "hardBreak") => {}
+        (Some("paragraph"), "text") if node["text"].is_string() => {}
+        _ => return false,
+    }
+    fields.iter().all(|(key, value)| match key.as_str() {
+        "type" => true,
+        "text" => kind == "text",
+        "attrs" => value.as_object().is_some_and(|attrs| attrs.is_empty()),
+        "content" => value.as_array().is_some_and(|children| {
+            children
+                .iter()
+                .all(|child| readable_summary_node(child, Some(kind)))
+        }),
+        "marks" => value.as_array().is_some_and(|marks| {
+            marks.len() <= 1
+                && marks
+                    .iter()
+                    .all(|mark| kind == "text" && readable_authorship_mark(mark))
+        }),
+        _ => false,
+    })
+}
+
+fn readable_authorship_mark(mark: &Value) -> bool {
+    let Some(fields) = mark.as_object() else {
+        return false;
+    };
+    if fields.len() != 2 || mark["type"] != "authorship" {
+        return false;
+    }
+    let Some(attrs) = mark["attrs"].as_object() else {
+        return false;
+    };
+    if !matches!(
+        attrs.get("source").and_then(Value::as_str),
+        Some("human" | "ai" | "unknown")
+    ) {
+        return false;
+    }
+    attrs.iter().all(|(key, value)| match key.as_str() {
+        "source" => true,
+        "timestamp" | "model" | "chatMessageId" | "traceId" | "toolName" | "toolVersion" => {
+            value.is_null() || value.is_string()
+        }
+        "manualOverride" => value.is_boolean(),
+        "originalLength" => {
+            value.is_null()
+                || value
+                    .as_f64()
+                    .is_some_and(|n| n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0)
+        }
+        _ => false,
+    })
 }
 
 pub fn summary_doc_from_plain(plain: &str) -> String {
@@ -385,6 +501,111 @@ mod tests {
             "../tests/fixtures/summary_document_cases.json"
         ))
         .expect("valid summary document fixture")
+    }
+
+    #[derive(Deserialize)]
+    struct ReadSafetyCase {
+        name: String,
+        stored: Option<String>,
+        readable: bool,
+    }
+
+    fn read_safety_cases() -> Vec<ReadSafetyCase> {
+        #[derive(Deserialize)]
+        struct Fixture {
+            cases: Vec<ReadSafetyCase>,
+        }
+        serde_json::from_str::<Fixture>(include_str!("../tests/fixtures/summary_read_safety.json"))
+            .expect("valid summary read safety fixture")
+            .cases
+    }
+
+    fn ai_cases() -> Vec<ReadSafetyCase> {
+        #[derive(Deserialize)]
+        struct Fixture {
+            cases: Vec<ReadSafetyCase>,
+        }
+        serde_json::from_str::<Fixture>(include_str!("../tests/fixtures/summary_for_ai_cases.json"))
+            .unwrap()
+            .cases
+    }
+
+    #[test]
+    fn summary_document_characterizes_json_limits() {
+        for case in ai_cases() {
+            let stored = case.stored.unwrap();
+            let expected = match case.name.as_str() {
+                "duplicate-number" | "duplicate-depth" => &stored,
+                "pair" | "emoji" => "😀",
+                "escaped" => r"\ud800",
+                _ => &stored,
+            };
+            assert_eq!(summary_plain(&stored), expected, "{}", case.name);
+            assert_eq!(is_readable_stored_summary(Some(&stored)), case.readable);
+        }
+    }
+
+    #[test]
+    fn summary_for_ai_checks_duplicate_value_limits() {
+        let nested = |n| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        for (value, readable) in [
+            ("1e308", true),
+            ("1e309", false),
+            (&nested(126), true),
+            (&nested(127), false),
+        ] {
+            let doc = format!(r#"{{"type":"doc","content":{value},"content":[]}}"#);
+            assert_eq!(summary_plain(&doc), if readable { "" } else { &doc });
+            let result = summary_for_ai(Some(&doc));
+            assert_eq!(result.unreadable, !readable);
+            assert_eq!(result.text.as_deref(), readable.then_some(""));
+        }
+    }
+
+    #[test]
+    fn summary_for_ai_preserves_only_readable_text() {
+        for case in ai_cases().into_iter().chain(read_safety_cases()) {
+            let stored = case.stored.as_deref();
+            let result = summary_for_ai(stored);
+            assert_eq!(result.unreadable, !case.readable, "{}", case.name);
+            let expected = if case.readable {
+                summary_plain_opt(stored)
+            } else {
+                None
+            };
+            assert_eq!(result.text, expected, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn summary_read_safety_matches_expected_readability() {
+        let failures: Vec<_> = read_safety_cases()
+            .into_iter()
+            .filter(|case| is_readable_stored_summary(case.stored.as_deref()) != case.readable)
+            .map(|case| case.name)
+            .collect();
+        assert!(failures.is_empty(), "{}", failures.join(", "));
+    }
+
+    #[test]
+    fn summary_read_safety_skips_deep_values_without_recursion() {
+        let nested = format!("{}{}", "[".repeat(10_000), "]".repeat(10_000));
+        let doc = format!(r#"{{"content": {nested}, "type": "doc"}}"#);
+        assert!(!is_readable_stored_summary(Some(&doc)));
+        assert!(is_readable_stored_summary(Some(&doc[..doc.len() - 1])));
+    }
+
+    #[test]
+    fn summary_read_safety_covers_readable_and_required_unreadable_cases() {
+        let cases = read_safety_cases();
+        assert!(cases.iter().filter(|case| case.readable).count() >= 10);
+        for i in 1..=23 {
+            let name = format!("U{i}");
+            assert!(
+                cases.iter().any(|c| c.name == name && !c.readable),
+                "{name}"
+            );
+        }
     }
 
     #[test]

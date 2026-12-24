@@ -29,7 +29,9 @@ type JsonNode = {
   text?: string;
 };
 
-function mentionToText(attrs: Record<string, unknown> | undefined): string {
+export function mentionToText(
+  attrs: Record<string, unknown> | undefined,
+): string {
   const label = attrs?.label;
   return typeof label === "string" && label !== "" ? `@${label}` : "";
 }
@@ -41,23 +43,31 @@ function mentionToText(attrs: Record<string, unknown> | undefined): string {
  */
 export function extractBeatTextFromJson(
   nodes: readonly unknown[] | undefined,
+  mentionText: (
+    attrs: Record<string, unknown> | undefined,
+  ) => string = mentionToText,
 ): string {
   if (!nodes) return "";
   return nodes
     .map((raw) => {
       const n = raw as JsonNode;
       if (n.type === "text") return n.text ?? "";
-      if (n.type === "mention") return mentionToText(n.attrs);
-      return extractBeatTextFromJson(n.content);
+      if (n.type === "mention") return mentionText(n.attrs);
+      return extractBeatTextFromJson(n.content, mentionText);
     })
     .join("");
 }
 
 /**
  * `extractBeatTextFromJson` の live PM doc 版。`node.textContent` は
- * mention atom を空文字にするため使わない。
+ * mention atom を空文字にするため使わない。言及の文字は `mentionText` で決める（既定は @ラベル）。
  */
-export function extractBeatTextFromNode(node: PMNode): string {
+export function extractBeatTextFromNode(
+  node: PMNode,
+  mentionText: (
+    attrs: Record<string, unknown> | undefined,
+  ) => string = mentionToText,
+): string {
   let text = "";
   node.descendants((child) => {
     if (child.isText) {
@@ -65,7 +75,7 @@ export function extractBeatTextFromNode(node: PMNode): string {
       return false;
     }
     if (child.type.name === "mention") {
-      text += mentionToText(child.attrs);
+      text += mentionText(child.attrs);
       return false;
     }
     return true;
@@ -94,7 +104,12 @@ function measureJsonNodeSize(node: JsonNode): number {
  * sceneBeat nodes in doc order. Safe to call when the editor is unavailable
  * (e.g. in chat context). sceneBeat is always a top-level block node.
  */
-export function listPlacedBeatsFromJson(docJson: unknown): PlacedBeatInfo[] {
+export function listPlacedBeatsFromJson(
+  docJson: unknown,
+  mentionText: (
+    attrs: Record<string, unknown> | undefined,
+  ) => string = mentionToText,
+): PlacedBeatInfo[] {
   const root = docJson as JsonNode | null | undefined;
   if (!root || !Array.isArray(root.content)) return [];
 
@@ -110,7 +125,7 @@ export function listPlacedBeatsFromJson(docJson: unknown): PlacedBeatInfo[] {
           beatId,
           beatPos: pos,
           index: results.length + 1,
-          instructions: extractBeatTextFromJson(node.content),
+          instructions: extractBeatTextFromJson(node.content, mentionText),
           beatType: isBeatType(attrs.beatType) ? attrs.beatType : "free",
           povCharacterId: typeof attrs.pov === "string" ? attrs.pov : null,
         });

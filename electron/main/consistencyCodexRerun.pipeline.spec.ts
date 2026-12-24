@@ -69,7 +69,7 @@ function renderer(specifier: string): Promise<Record<string, any>> {
 const projectId = "default-project";
 const model = "fixture-local-model";
 const folderId = "chapter";
-const entryId = "character";
+const firstEntryId = "character";
 let root: string | undefined;
 let workspacePath: string;
 let backend: NapiBackendLike | undefined;
@@ -195,7 +195,11 @@ afterAll(async () => {
   if (root) rmSync(root, { recursive: true, force: true });
 });
 
-async function runChapter(name: string) {
+async function runChapter(
+  name: string,
+  chapter = folderId,
+  entryId = firstEntryId,
+) {
   const { buildMultiPayload, CONSISTENCY_PROMPT_VERSION } = await renderer(
     "@/features/post-effect/consistencyPayloadBuilder",
   );
@@ -203,7 +207,7 @@ async function runChapter(name: string) {
   const { scenes, inputHash } = await buildMultiPayload(
     projectId,
     "folder",
-    folderId,
+    chapter,
     model,
     "consistency",
   );
@@ -222,7 +226,7 @@ async function runChapter(name: string) {
         project_id: projectId,
         effect_type: "consistency",
         scope_type: "folder",
-        scope_target_id: folderId,
+        scope_target_id: chapter,
         model,
         model_override: null,
         provider_override: null,
@@ -244,19 +248,17 @@ async function runChapter(name: string) {
     const run = runs.find(({ id }) => id === started.run_id);
     if (run?.status !== "running" || Date.now() >= deadline) {
       expect(run?.status).toBe("completed");
-      return started;
+      return { ...started, scenes };
     }
     await delay(50);
   }
 }
 
-it("章の校閲では Codex の改名後に全場面を調べ、同じ入力なら完了した結果を使う", async () => {
+async function createChapter(folderId: string, entryId: string, name: string) {
   const { useTreeStore } = await renderer("@/features/tree/treeStore");
   const { createNode } = await renderer("@/features/tree/api");
   const { usePhaseStore } = await renderer("@/features/codex/phaseStore");
-  const { createCodexEntry, updateCodexEntry } = await renderer(
-    "@/features/codex/api",
-  );
+  const { createCodexEntry } = await renderer("@/features/codex/api");
   await useTreeStore.getState().loadTree(projectId, 1);
   await createNode({
     id: folderId,
@@ -268,7 +270,7 @@ it("章の校閲では Codex の改名後に全場面を調べ、同じ入力な
   for (const id of ["a1", "a2"]) {
     const text = `場面 ${id}`;
     await createNode({
-      id,
+      id: `${folderId}-${id}`,
       projectId,
       parentId: folderId,
       nodeType: "scene",
@@ -282,23 +284,28 @@ it("章の校閲では Codex の改名後に全場面を調べ、同じ入力な
   }
   await useTreeStore.getState().reloadTreeOrThrow(projectId, 1);
   usePhaseStore.getState().recomputeSceneOrder(useTreeStore.getState().nodes);
-  const entry = await createCodexEntry(
+  return createCodexEntry(
     {
       id: entryId,
       projectId,
       type: "character",
-      name: "Alice",
+      name,
       contextMode: "always",
     },
     { suppressImeExport: true },
   );
+}
+
+it("章の校閲では Codex の改名後に全場面を調べ、同じ入力なら完了した結果を使う", async () => {
+  const { updateCodexEntry } = await renderer("@/features/codex/api");
+  const entry = await createChapter(folderId, firstEntryId, "Alice");
   const initial = await runChapter("Alice");
   expect(initial.from_cache).toBe(false);
   expect(calls).toBe(2);
 
   await updateCodexEntry(
     projectId,
-    entryId,
+    firstEntryId,
     { name: "Bob" },
     { baseVersion: entry.version, suppressImeExport: true },
   );
@@ -311,4 +318,37 @@ it("章の校閲では Codex の改名後に全場面を調べ、同じ入力な
   expect(unchanged.from_cache).toBe(true);
   expect(unchanged.run_id).toBe(renamed.run_id);
   expect(calls).toBe(4);
+});
+
+it("詳細欄を含めない設定で章を再実行すると項目だけを使って調べる", async () => {
+  const { createDefinition, updateDefinition, upsertValue } = await renderer(
+    "@/features/codex/detailApi",
+  );
+  const chapter = "detail-chapter";
+  const character = "detail-character";
+  await createChapter(chapter, character, "Carol");
+  const field = await createDefinition({
+    id: "color",
+    projectId,
+    typeSlug: "character",
+    name: "色",
+    includeInContext: 1,
+  });
+  await upsertValue(character, field.id, "青");
+  const check = async (detail_values: { name: string; value: string }[]) => {
+    const run = await runChapter("Carol", chapter, character);
+    expect(run.from_cache).toBe(false);
+    for (const scene of run.scenes) {
+      expect(JSON.parse(scene.codex_payload_json)).toContainEqual(
+        expect.objectContaining({ id: character, detail_values }),
+      );
+    }
+  };
+  await check([{ name: "色", value: "青" }]);
+  await updateDefinition(
+    field.id,
+    { includeInContext: 0 },
+    { baseVersion: field.version },
+  );
+  await check([]);
 });
