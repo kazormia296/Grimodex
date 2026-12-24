@@ -1511,6 +1511,25 @@ describe("D2a profile egress gate", () => {
     }
   });
 
+  it("年表の入力は内部の読みとしてだけ受け付ける", async () => {
+    const command = "chronicle_temporal_inputs_read";
+    expect(Object.hasOwn(NAPI_COMMANDS, command)).toBe(true);
+    for (const [name, entries] of Object.entries(d2aRouteLedgersForTest())) {
+      expect(
+        [...entries].filter((entry) => entry === command),
+        name,
+      ).toHaveLength(name === "internal" ? 1 : 0);
+    }
+    const restricted = await createProfileEgressGate(backend());
+    const callerIdentity = restricted.issueCallerIdentity(11);
+    expect(() =>
+      restricted.assertInvoke(command, { callerIdentity }),
+    ).not.toThrow();
+    expect(() => restricted.assertInvoke(command, {})).not.toThrow();
+    const unrestricted = await createProfileEgressGate(null);
+    expect(() => unrestricted.assertInvoke(command, {})).not.toThrow();
+  });
+
   it("keeps native-only saves and stop controls available", async () => {
     const gate = await createProfileEgressGate(backend());
     const callerIdentity = gate.issueCallerIdentity(11);
