@@ -206,6 +206,22 @@ mod tests {
     }
 
     #[test]
+    fn try_count_matches_the_shared_fixture_except_unreadable_objects() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/authorship_count_cases.json"
+        ))
+        .expect("valid authorship count fixture");
+        for case in fixture["cases"].as_array().expect("cases array") {
+            let name = case["name"].as_str().expect("case name");
+            let text = case["value"].as_str().expect("case input");
+            let unreadable_object =
+                text.trim_start().starts_with('{') && serde_json::from_str::<Value>(text).is_err();
+            let expected = (!unreadable_object).then(|| count_json_or_plain(text));
+            assert_eq!(try_count_json_or_plain(text), expected, "{name}");
+        }
+    }
+
+    #[test]
     fn lone_surrogate_escapes_are_replaced_only_when_unpaired() {
         for (input, expected) in [
             (r"\ud83d\ude00", r"\ud83d\ude00"),
