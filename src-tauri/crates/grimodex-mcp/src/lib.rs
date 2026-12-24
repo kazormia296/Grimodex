@@ -4,6 +4,7 @@ mod db;
 mod license_gate;
 mod profile_gate;
 mod profile_state;
+mod reply_lease;
 mod sanitize;
 mod server;
 mod tools;
@@ -56,6 +57,58 @@ fn startup_policy_snapshot(
     }
 }
 
+#[cfg(debug_assertions)]
+fn dev_entry_enabled() -> bool {
+    std::env::var_os("GRIMODEX_MCP_DEV_ENTRY").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn test_panic_enabled() -> bool {
+    std::env::var_os("GRIMODEX_MCP_TEST_PANIC_AFTER_START").is_some()
+}
+
+#[cfg(not(debug_assertions))]
+fn dev_entry_enabled() -> bool {
+    false
+}
+
+/// 標準エラーの出し方を選ぶためだけに使う。
+#[cfg(debug_assertions)]
+pub fn fixed_stderr_enabled() -> bool {
+    dev_entry_enabled()
+}
+
+#[cfg(not(debug_assertions))]
+pub fn fixed_stderr_enabled() -> bool {
+    false
+}
+
+/// 標準エラーの固定の 1 行を書く。書けなくても panic しない。
+pub(crate) fn write_fixed_stderr_line(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+/// 試験の build だけの口。起動の後に panic を起こす（既定では何もしない）。
+#[cfg(debug_assertions)]
+fn panic_after_start() {
+    if test_panic_enabled() {
+        panic!("test panic");
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn panic_after_start() {}
+
+/// 切断の種類の名前（file の log にだけ残す。詳細の文は残さない）。
+fn waiting_kind(error: &tokio::task::JoinError) -> &'static str {
+    if error.is_panic() {
+        "ServicePanicked"
+    } else {
+        "ServiceCancelled"
+    }
+}
+
 /// Run the stdio MCP server to completion.
 ///
 /// Async entry point. The caller (either the standalone `[[bin]]` shim or the
@@ -65,11 +118,16 @@ fn startup_policy_snapshot(
 /// returns would skip the guard's `Drop` (and thus skip the final log flush)
 /// if it lived in their frame instead.
 pub async fn run(cli: Cli) -> anyhow::Result<()> {
+    let fixed_stderr = dev_entry_enabled();
     if cli
         .profile_egress_file
         .as_deref()
         .is_some_and(|path| !path.is_absolute())
     {
+        if fixed_stderr {
+            // 仮の文
+            write_fixed_stderr_line("grimodex-mcp: failed to start");
+        }
         anyhow::bail!("--profile-egress-file must be an absolute path");
     }
 
@@ -83,7 +141,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
 
     // Keep the guard alive for this function's lifetime. Dropping it flushes
     // pending lines synchronously; binding to `_` would discard logs.
-    let _log_guard = init_mcp_logging(env_filter);
+    let _log_guard = init_mcp_logging(env_filter, fixed_stderr);
 
     // Electron owns its userData directory, which can differ from Tauri's
     // historical app-data location. Resolve the optional main-process-owned
@@ -93,7 +151,40 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         cli.profile_egress_file.as_deref(),
         cli.license_file.as_deref(),
     );
-    let license_file_path = license_gate::resolve_license_file_path(cli.license_file)?;
+    let license_file_path = license_gate::resolve_license_file_path(cli.license_file)
+        .map_err(|error| startup_error(error, fixed_stderr, "LicenseFilePath"))?;
+
+    if dev_entry_enabled() {
+        let handler = server::thin_server::ThinServer::new(
+            profile_paths,
+            cli.workspace,
+            cli.project,
+            cli.all_projects,
+            cli.readonly,
+            license_file_path,
+        );
+        let (stdin, stdout) = rmcp::transport::io::stdio();
+        let transport = rmcp::transport::async_rw::AsyncRwTransport::new_server(stdin, stdout);
+        let service = rmcp::serve_server(handler, reply_lease::LeasedTransport::new(transport))
+            .await
+            .map_err(|error| startup_error(error.into(), fixed_stderr, "ServeStart"))?;
+        if fixed_stderr {
+            // 仮の文
+            write_fixed_stderr_line("grimodex-mcp: started");
+        }
+        panic_after_start();
+        service.waiting().await.inspect_err(|error| {
+            if fixed_stderr {
+                tracing::error!(
+                    kind = waiting_kind(error),
+                    "MCP service stopped with an error"
+                );
+                // 仮の文
+                write_fixed_stderr_line("grimodex-mcp: stopped because of an error");
+            }
+        })?;
+        return Ok(());
+    }
 
     let OpenedWork {
         _workspace_lease,
@@ -101,7 +192,8 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         readonly,
         project_id,
         policy,
-    } = open_work(&cli.workspace, cli.project, cli.readonly)?;
+    } = open_work(&cli.workspace, cli.project, cli.readonly)
+        .map_err(|error| startup_error(error, fixed_stderr, "OpenWork"))?;
     let session_id = uuid::Uuid::new_v4().to_string();
 
     tracing::info!(
@@ -127,8 +219,20 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     )
     .with_profile_paths(profile_paths);
     let (stdin, stdout) = rmcp::transport::io::stdio();
-    let service = rmcp::serve_server(handler, (stdin, stdout)).await?;
-    service.waiting().await?;
+    let service = rmcp::serve_server(handler, (stdin, stdout))
+        .await
+        .map_err(|error| startup_error(error.into(), fixed_stderr, "ServeStart"))?;
+    panic_after_start();
+    service.waiting().await.inspect_err(|error| {
+        if fixed_stderr {
+            tracing::error!(
+                kind = waiting_kind(error),
+                "MCP service stopped with an error"
+            );
+            // 仮の文
+            write_fixed_stderr_line("grimodex-mcp: stopped because of an error");
+        }
+    })?;
 
     Ok(())
 }
@@ -144,7 +248,7 @@ struct OpenedWork {
 fn open_work(
     workspace: &Path,
     project: Option<String>,
-    mut readonly: bool,
+    readonly: bool,
 ) -> anyhow::Result<OpenedWork> {
     // Validate workspace
     let db_path = workspace.join("grimodex.db");
@@ -164,8 +268,31 @@ fn open_work(
             )
         })?;
 
-    // Open DB
-    let conn = db::open_db(&db_path)?;
+    let (conn, readonly, _) = open_connection(&db_path, readonly)?;
+
+    // Resolve the initial project. In --all-projects mode this is just the
+    // starting "current" project (the agent can switch via select_project);
+    // --project is honored as the initial selection when given.
+    let project_id = match project {
+        Some(id) => id,
+        None => db::get_first_project_id(&conn)?,
+    };
+
+    let policy = startup_policy_snapshot(&conn, &project_id)?;
+    Ok(OpenedWork {
+        conn,
+        readonly,
+        project_id,
+        policy,
+        _workspace_lease,
+    })
+}
+
+fn open_connection(
+    db_path: &Path,
+    mut readonly: bool,
+) -> anyhow::Result<(rusqlite::Connection, bool, bool)> {
+    let conn = db::open_db(db_path)?;
 
     // Schema skew guard: MCP opens the DB without the desktop migration
     // supervisor, so writes require the current SCHEMA_VERSION marker and a
@@ -194,22 +321,8 @@ fn open_work(
         readonly = true;
     }
 
-    // Resolve the initial project. In --all-projects mode this is just the
-    // starting "current" project (the agent can switch via select_project);
-    // --project is honored as the initial selection when given.
-    let project_id = match project {
-        Some(id) => id,
-        None => db::get_first_project_id(&conn)?,
-    };
-
-    let policy = startup_policy_snapshot(&conn, &project_id)?;
-    Ok(OpenedWork {
-        conn,
-        readonly,
-        project_id,
-        policy,
-        _workspace_lease,
-    })
+    // 3 つ目は、版の確認で読み取り専用に落とした時だけ真。標準エラーの行は呼び手が出す。
+    Ok((conn, readonly, !schema_write_compatible))
 }
 
 fn schema_allows_writes(conn: &rusqlite::Connection, user_version: i32) -> anyhow::Result<bool> {
@@ -225,10 +338,22 @@ fn schema_allows_writes(conn: &rusqlite::Connection, user_version: i32) -> anyho
 /// stdio transport needs the I/O driver and a multi-thread runtime, so we
 /// build `new_multi_thread().enable_all()` explicitly.
 pub fn run_blocking(cli: Cli) -> anyhow::Result<()> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?;
-    rt.block_on(run(cli))
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(_) if dev_entry_enabled() => {
+            // 仮の文。runtime は log の guard より前に作るので、詳細は残らない。
+            write_fixed_stderr_line("grimodex-mcp: failed to start");
+            std::process::exit(1)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    match rt.block_on(run(cli)) {
+        Err(_) if dev_entry_enabled() => std::process::exit(1),
+        result => result,
+    }
 }
 
 #[cfg(test)]
@@ -255,12 +380,23 @@ mod profile_gate_cli_tests {
     }
 }
 
+/// 起動の失敗を、旗が有効の時だけ固定の 1 行と、種類の名前（file の log）に残す。
+fn startup_error(error: anyhow::Error, fixed_stderr: bool, kind: &'static str) -> anyhow::Error {
+    if fixed_stderr {
+        tracing::error!(kind, "MCP startup failed");
+        // 仮の文
+        write_fixed_stderr_line("grimodex-mcp: failed to start");
+    }
+    error
+}
+
 /// Daily-rotating file log under `~/.grimodex/logs/lint-mcp-*.log` plus
 /// stderr. Returns `Some(WorkerGuard)` only when the file sink is wired
 /// up — caller must keep it alive (drop = flush).
 #[must_use = "drop the guard at process exit; binding to `_` discards file logs"]
 fn init_mcp_logging(
     env_filter: tracing_subscriber::EnvFilter,
+    fixed_stderr: bool,
 ) -> Option<tracing_appender::non_blocking::WorkerGuard> {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
@@ -273,18 +409,25 @@ fn init_mcp_logging(
     if let Err(e) = std::fs::create_dir_all(&dir) {
         // Stderr-only fallback so the server still starts under read-only
         // home dirs (CI sandboxes, hardened containers).
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(env_filter)
-            .with_writer(std::io::stderr)
-            .try_init();
-        eprintln!("grimodex-mcp: log dir setup failed ({e}); file logging disabled");
+        if fixed_stderr {
+            // 仮の文
+            write_fixed_stderr_line(
+                "grimodex-mcp: log directory setup failed; file logging is off",
+            );
+        } else {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(env_filter)
+                .with_writer(std::io::stderr)
+                .try_init();
+            eprintln!("grimodex-mcp: log dir setup failed ({e}); file logging disabled");
+        }
         return None;
     }
 
     let appender = tracing_appender::rolling::daily(&dir, "lint-mcp.log");
     let (writer, guard) = tracing_appender::non_blocking(appender);
 
-    let stderr_layer = fmt::layer().with_writer(std::io::stderr).compact();
+    let stderr_layer = (!fixed_stderr).then(|| fmt::layer().with_writer(std::io::stderr).compact());
     let file_layer = fmt::layer()
         .with_writer(writer)
         .with_ansi(false)
@@ -339,6 +482,20 @@ mod schema_compatibility_tests {
                 Ok(())
             })
             .expect("verify previous marker is read-only for MCP");
+    }
+
+    #[test]
+    fn incomplete_context_storage_requires_read_only_access() -> anyhow::Result<()> {
+        let database = Database::new(std::path::Path::new(":memory:"))?;
+        database.migrate()?;
+        database.with_conn(|conn| {
+            for table in grimodex_core::workspace_schema::CODEX_CONTEXT_TABLES {
+                conn.execute_batch(&format!("SAVEPOINT probe; DROP TABLE {table}"))?;
+                assert!(!schema_allows_writes(conn, grimodex_core::SCHEMA_VERSION)?);
+                conn.execute_batch("ROLLBACK TO probe; RELEASE probe")?;
+            }
+            Ok(())
+        })
     }
 
     #[test]
