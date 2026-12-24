@@ -501,6 +501,7 @@ export interface TreeNodeRestoreSnapshot {
   sourceUri: string | null;
   sourceMtime: string | null;
   restoreState: TreeNodeRestoreState;
+  chronicleUnreadable?: true;
 }
 
 /**
@@ -571,7 +572,9 @@ export async function loadTreeNodeRestoreSnapshot(
     row.chronicleEndMinute === null &&
     row.chronicleEndGranularity === "none" &&
     row.chroniclePrecision === "exact";
-  if (!chronicleIsDefault && !chronicleGroupIsRestorable(row)) {
+  const chronicleUnreadable =
+    !chronicleIsDefault && !chronicleGroupIsRestorable(row);
+  if (chronicleUnreadable) {
     // A legacy row whose date range cannot be sent in the shape Main and Native
     // accept (a REAL day or minute, a granularity outside the known words).
     // The Undo must still succeed: the date alone is left out (it comes back
@@ -600,6 +603,7 @@ export async function loadTreeNodeRestoreSnapshot(
     sourceUri: row.sourceUri ?? null,
     sourceMtime: row.sourceMtime ?? null,
     restoreState,
+    ...(chronicleUnreadable ? { chronicleUnreadable: true } : {}),
   };
 }
 

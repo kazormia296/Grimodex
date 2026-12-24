@@ -415,6 +415,29 @@ fn unplaced_beat_preview(beats: &str) -> Option<String> {
     serde_json::to_string(&lines).ok()
 }
 
+fn scene_chronicle(
+    payload: &Value,
+    broken_links: &mut Vec<String>,
+) -> crate::domain_writes::TreeNodeRestoreState {
+    use crate::domain_writes::{TreeNodeRestoreState, TREE_NODE_RESTORE_COLUMNS};
+
+    // 作中日付だけを取り出し、削除の取り消しと同じ組で検証する。
+    let fields = TREE_NODE_RESTORE_COLUMNS
+        .iter()
+        .filter(|(key, _)| key.starts_with("chronicle"))
+        .filter_map(|(key, _)| payload.get(key).map(|v| (key.to_string(), v.clone())))
+        .collect();
+    if !optional_bool(payload, "chronicleUnreadable", false) {
+        if let Ok(date) = serde_json::from_value::<TreeNodeRestoreState>(Value::Object(fields)) {
+            if date.validate_chronicle_group().is_ok() {
+                return date;
+            }
+        }
+    }
+    broken_links.push("chronicle".into());
+    TreeNodeRestoreState::default()
+}
+
 fn restore_scene_in_tx(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -487,13 +510,17 @@ fn restore_scene_in_tx(
         .get("charCount")
         .and_then(Value::as_i64)
         .unwrap_or(0);
+    let date = scene_chronicle(payload, &mut broken_links);
     conn.execute(
         "INSERT INTO tree_nodes (
              id, project_id, parent_id, node_type, title, synopsis, sort_order,
              story_time_order, story_time_label, pov_character_id, location_id,
-             status, content, unplaced_beats_doc, unplaced_beat_preview, char_count, version
+             status, content, unplaced_beats_doc, unplaced_beat_preview, char_count, version,
+             intent, aliases, excluded_aliases,
+             chronicle_start_time, chronicle_start_minute, chronicle_start_granularity,
+             chronicle_end_time, chronicle_end_minute, chronicle_end_granularity, chronicle_precision
          ) VALUES (?1, ?2, ?3, 'scene', ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                   ?11, ?12, ?13, ?14, ?15, 0)",
+                   ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
         params![
             new_id,
             project_id,
@@ -510,6 +537,16 @@ fn restore_scene_in_tx(
             beats,
             unplaced_beat_preview(beats),
             char_count,
+            payload["intent"].as_str(),
+            payload["aliases"].as_str().unwrap_or("[]"),
+            payload["excludedAliases"].as_str().unwrap_or("[]"),
+            date.chronicle_start_time,
+            date.chronicle_start_minute,
+            date.chronicle_start_granularity.as_deref().unwrap_or("none"),
+            date.chronicle_end_time,
+            date.chronicle_end_minute,
+            date.chronicle_end_granularity.as_deref().unwrap_or("none"),
+            date.chronicle_precision.as_deref().unwrap_or("exact"),
         ],
     )?;
     let snapshot = Database::execute_with_conn(
@@ -605,6 +642,22 @@ fn restore_grid_chapter_in_tx(
     })
 }
 
+fn source_chat_message<'a>(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    payload: &'a Value,
+    broken_links: &mut Vec<String>,
+) -> anyhow::Result<Option<&'a str>> {
+    let Some(id) = payload["sourceChatMessageId"].as_str() else {
+        return Ok(None);
+    };
+    if crate::snippet_writes::project_owns_message(conn, project_id, id)? {
+        return Ok(Some(id));
+    }
+    broken_links.push("sourceChatMessage".into());
+    Ok(None)
+}
+
 fn restore_codex_in_tx(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -644,8 +697,9 @@ fn restore_codex_in_tx(
     conn.execute(
         "INSERT INTO codex_entries (
              id, project_id, parent_id, type, name, aliases, excluded_aliases,
-             summary, content, icon, context_mode, children_budget, notes, readings, version
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0)",
+             summary, content, icon, context_mode, children_budget, notes, readings, version,
+             tags_cache, source_chat_message_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, ?15, ?16)",
         params![
             new_id,
             project_id,
@@ -664,6 +718,8 @@ fn restore_codex_in_tx(
                 .unwrap_or("compact"),
             optional_string(payload, "notes"),
             optional_string(payload, "readings"),
+            payload["tagsCache"].as_str(),
+            source_chat_message(conn, project_id, payload, &mut broken_links)?,
         ],
     )?;
     *phase_events = phases::restore_in_tx(
@@ -718,8 +774,8 @@ fn restore_snippet_in_tx(
     conn.execute(
         "INSERT INTO snippets (
              id, project_id, title, content, tags_cache, content_source,
-             scene_id, version
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+             scene_id, version, usage_count, source_chat_message_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)",
         params![
             new_id,
             project_id,
@@ -728,6 +784,10 @@ fn restore_snippet_in_tx(
             optional_string(payload, "tags"),
             optional_string(payload, "contentSource"),
             scene_id,
+            optional_i64(payload, "usageCount")
+                .filter(|n| *n >= 0)
+                .unwrap_or(0),
+            source_chat_message(conn, project_id, payload, &mut broken_links)?,
         ],
     )?;
     let snapshot = Database::execute_with_conn(
@@ -1029,6 +1089,9 @@ pub fn restore(
             &item_payload,
             &mut restored,
         )?;
+        if matches!(trash_row.1.as_str(), "scene" | "codex-entry" | "snippet") {
+            restored.broken_links.push("linksNotSaved".into());
+        }
         let object_key = narrative_object_key(restored.entity_kind, &restored.new_id);
         let feed_state = restored_feed_state(&tx, &payload.project_id, &object_key, &restored)?;
         let occurred_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -1194,6 +1257,7 @@ pub fn prune(
 mod tests {
     use super::*;
 
+    mod fields;
     mod phases;
     mod stickies;
 
@@ -1374,7 +1438,7 @@ mod tests {
 
         let first = restore(&db, restore_request("trash-scene-1")).expect("restore Scene");
         assert_eq!(first.new_id, "restored-scene:trash-scene-1");
-        assert!(first.broken_links.is_empty());
+        assert_eq!(first.broken_links, ["linksNotSaved"]);
         let mut replay_request = restore_request("trash-scene-1");
         replay_request.session_id = "session-after-restart".to_string();
         let replay = restore(&db, replay_request).expect("retry restore");

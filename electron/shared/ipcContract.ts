@@ -740,6 +740,11 @@ export interface IdentityCorrectionExtractionApplyItemInput {
   };
 }
 
+export interface DeletedSnippetFields {
+  usageCount?: number;
+  sourceChatMessageId?: string | null;
+}
+
 export interface DeletedCodexPhase {
   id: string;
   entryId: string;
@@ -8712,6 +8717,25 @@ function isDeletedCodexSticky(value: unknown): value is DeletedCodexSticky {
   );
 }
 
+function parseSnippetDeleteResponse(json: string): unknown {
+  const value = parseWire(json);
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return value;
+  const receipt = value as Record<string, unknown>;
+  const { usageCount, sourceChatMessageId } = receipt;
+  if (
+    typeof usageCount !== "number" ||
+    !Number.isSafeInteger(usageCount) ||
+    usageCount < 0
+  ) {
+    delete receipt.usageCount;
+  }
+  if (sourceChatMessageId !== null && typeof sourceChatMessageId !== "string") {
+    delete receipt.sourceChatMessageId;
+  }
+  return receipt;
+}
+
 function parseCodexDeleteResponse(json: string): unknown {
   const value = parseWire(json);
   if (typeof value !== "object" || value === null || Array.isArray(value))
@@ -13205,7 +13229,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   },
   snippet_delete: {
     run: async (b, a) =>
-      parseWire(
+      parseSnippetDeleteResponse(
         await b.snippetDelete(requireSnippetWriterPayload(a, "snippet_delete")),
       ),
   },

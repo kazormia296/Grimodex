@@ -221,6 +221,12 @@ interface EntryStore {
 }
 
 interface RendererModules {
+  sonner: {
+    toast: {
+      warning(message: string): string | number;
+      success(message: string): string | number;
+    };
+  };
   "@/features/codex/codexStore": { useCodexStore: EntryStore };
   "@/features/snippets/snippetStore": { useSnippetStore: EntryStore };
   "@/runtime/workspaceIdentity": {
@@ -371,6 +377,16 @@ interface RendererModules {
     useTrashBinStore: { getState(): TrashStoreState };
     flushPendingTrashItemsStrict(): Promise<void>;
   };
+  "@/features/trash-bin/pickupHandlers": {
+    pickupAndDispatch(
+      item: TrashItemData,
+      target: { kind: "scenes-panel" },
+      point: { x: number; y: number },
+    ): Promise<
+      | { ok: true; newId: string; brokenLinks: string[] }
+      | { ok: false; reason: string }
+    >;
+  };
   "@/features/trash-bin/api": {
     listTrashItems(projectId: string): Promise<TrashItemData[]>;
     restoreStructuralTrashItem(
@@ -388,6 +404,11 @@ interface RendererModules {
   };
   "@/features/codex/api": {
     createCodexEntry(entry: CodexEntryFixture): Promise<unknown>;
+    updateCodexEntry(
+      projectId: string,
+      id: string,
+      data: { name: string },
+    ): Promise<unknown>;
     deleteCodexEntry(
       projectId: string,
       id: string,
@@ -433,6 +454,12 @@ interface RendererModules {
   };
   "@/features/snippets/api": {
     createSnippet(snippet: SnippetFixture): Promise<unknown>;
+    incrementSnippetUsageCount(projectId: string, id: string): Promise<void>;
+    updateSnippet(
+      projectId: string,
+      id: string,
+      data: { title: string },
+    ): Promise<unknown>;
     deleteSnippet(projectId: string, id: string): Promise<void>;
   };
   "@/features/settings/settingsStore": {
@@ -1691,6 +1718,160 @@ describe("ゴミ箱から付箋と未配置ビートを復元する", () => {
     expect(await read()).toEqual(before);
   });
 
+  it("本文が空の場面を狙い・作中日付・別名・視点人物・場所付きで復元し、編集と削除を行う", async () => {
+    const { w } = await prepare();
+    const { scene } = await seedFields(w, "trash-tree", "{}");
+    await deleteInTree(w, scene);
+    const { newId, brokenLinks } = await restoreFromTrash(w.projectId, scene);
+    expect(await row(w, newId)).toMatchObject({
+      intent: "狙い",
+      aliases: '["別称"]',
+      excluded_aliases: '["除外"]',
+      chronicle_start_time: 100,
+      chronicle_start_minute: 30,
+      chronicle_start_granularity: "time",
+      chronicle_end_time: 101,
+      chronicle_end_minute: 45,
+      chronicle_end_granularity: "time",
+      chronicle_precision: "approx",
+      pov_character_id: w.codexId,
+      location_id: w.codexId,
+    });
+    expect(brokenLinks).toEqual(["linksNotSaved"]);
+    const api = await treeApi();
+    await api.updateNode(newId, { title: "変更後" });
+    expect((await row(w, newId)).title).toBe("変更後");
+    await api.deleteNode(newId, w.projectId);
+    expect(await row(w, newId)).toEqual({});
+  });
+
+  it("本文が空の項目をタグ・出典・表示設定付きで復元し、編集と削除を行う", async () => {
+    const { w } = await prepare();
+    const { entry, message } = await seedFields(w, "trash-codex", "{}");
+    await deleteEntry(w, "codex_entries", entry);
+    const { newId, brokenLinks } = await restoreFromTrash(w.projectId, entry);
+    const read = () =>
+      w.rows(
+        "SELECT name, context_mode, tags_cache, source_chat_message_id FROM codex_entries WHERE id = ?",
+        [newId],
+      );
+    expect(await read()).toEqual([
+      {
+        name: "項目",
+        context_mode: "hidden",
+        tags_cache: '[{"name":"タグ","color":null}]',
+        source_chat_message_id: message,
+      },
+    ]);
+    expect(brokenLinks).toEqual(["linksNotSaved"]);
+    const api = await renderer("@/features/codex/api");
+    await api.updateCodexEntry(w.projectId, newId, { name: "変更後" });
+    expect((await read())[0].name).toBe("変更後");
+    await api.deleteCodexEntry(w.projectId, newId);
+    expect(await read()).toEqual([]);
+  });
+
+  it("本文が空の断片をタグ・削除時点の利用回数・出典付きで復元し、編集と削除を行う", async () => {
+    const { w } = await prepare();
+    const { snippet, message } = await seedFields(
+      w,
+      "trash-snippet",
+      '{"type":"doc","content":[]}',
+    );
+    const api = await renderer("@/features/snippets/api");
+    await deleteEntry(w, "snippets", snippet, () =>
+      api.incrementSnippetUsageCount(w.projectId, snippet),
+    );
+    const { newId, brokenLinks } = await restoreFromTrash(w.projectId, snippet);
+    const read = () =>
+      w.rows(
+        "SELECT title, tags_cache, usage_count, source_chat_message_id FROM snippets WHERE id = ?",
+        [newId],
+      );
+    expect(await read()).toEqual([
+      {
+        title: "断片",
+        tags_cache: '["タグ"]',
+        usage_count: 4,
+        source_chat_message_id: message,
+      },
+    ]);
+    expect(brokenLinks).toEqual(["linksNotSaved"]);
+    await api.updateSnippet(w.projectId, newId, { title: "変更後" });
+    expect((await read())[0].title).toBe("変更後");
+    await api.deleteSnippet(w.projectId, newId);
+    expect(await read()).toEqual([]);
+  });
+
+  it("既定値だけの空の場面は記録しない", async () => {
+    const { w, store, trash } = await prepare();
+    const id = "trash-empty-scene";
+    await sceneWithBeats(w, id, "[]");
+    await deleteInTree(w, id);
+    await store.flushPendingTrashItemsStrict();
+    expect(
+      (await trash.listTrashItems(w.projectId)).some(
+        ({ payload }) => "originalId" in payload && payload.originalId === id,
+      ),
+    ).toBe(false);
+  });
+
+  it("旧形式の作中日付だけの場面を既定値で復元して知らせる", async () => {
+    const { w } = await prepare();
+    const id = "trash-legacy-date";
+    const db = await openSqliteInChildProcess(w.dbPath);
+    try {
+      await db
+        .prepare(
+          `INSERT INTO tree_nodes (id, project_id, node_type, chronicle_start_time, chronicle_start_granularity)
+        VALUES (?, ?, 'scene', 10, 'legacy')`,
+        )
+        .run(id, w.projectId);
+    } finally {
+      await db.close();
+    }
+    await deleteInTree(w, id);
+    const { newId, brokenLinks } = await restoreFromTrash(w.projectId, id);
+    expect(brokenLinks).toEqual(["chronicle", "linksNotSaved"]);
+    expect(await row(w, newId)).toMatchObject({
+      chronicle_start_time: null,
+      chronicle_start_granularity: "none",
+    });
+  });
+
+  it("場面パネルへの復元で紐づけの控えについて一度だけ知らせる", async () => {
+    const { w, store, trash } = await prepare();
+    const id = "trash-drop";
+    await sceneWithBeats(w, id, beats);
+    await deleteInTree(w, id);
+    await store.flushPendingTrashItemsStrict();
+    const item = (await trash.listTrashItems(w.projectId)).find(
+      ({ payload }) => "originalId" in payload && payload.originalId === id,
+    )!;
+    const { pickupAndDispatch } = await renderer(
+      "@/features/trash-bin/pickupHandlers",
+    );
+    const { toast } = await renderer("sonner");
+    const warning = vi.spyOn(toast, "warning").mockReturnValue(1);
+    const success = vi.spyOn(toast, "success").mockReturnValue(2);
+    try {
+      const result = await pickupAndDispatch(
+        item,
+        { kind: "scenes-panel" },
+        { x: 0, y: 0 },
+      );
+      if (!result.ok) throw new Error(result.reason);
+      expect(warning.mock.calls).toEqual([
+        ["この記録は紐づけを保存していないため、紐づけは戻りません"],
+      ]);
+      expect(success).not.toHaveBeenCalled();
+      expect((await row(w, result.newId)).unplaced_beats_doc).toBe(beats);
+    } finally {
+      warning.mockRestore();
+      success.mockRestore();
+    }
+  });
+
   it("場面の削除直後の取り消しで未配置ビートを復元する", async () => {
     const { w } = await prepare();
     const id = "undo-beats";
@@ -2149,7 +2330,7 @@ describe("Trash restore brings back the Codex phases (real Main + Native)", () =
     });
 
     const restored = await restoreFromTrash(w.projectId, id);
-    expect(restored.brokenLinks).toEqual([]);
+    expect(restored.brokenLinks).toEqual(["linksNotSaved"]);
     const after = await phaseRows(w, restored.newId);
     expect(after).toHaveLength(2);
     // Every copied column matches except the id (derived for the new entry).
@@ -2259,7 +2440,7 @@ describe("Trash restore brings back the Codex phases (real Main + Native)", () =
     });
 
     const restored = await restoreFromTrash(w.projectId, id);
-    expect(restored.brokenLinks).toEqual([]);
+    expect(restored.brokenLinks).toEqual(["linksNotSaved"]);
     expect(await phaseRows(w, restored.newId)).toHaveLength(0);
     expect(await entryMode(w, restored.newId)).toBe("mentioned");
   });
@@ -2289,7 +2470,7 @@ describe("Trash restore brings back the Codex phases (real Main + Native)", () =
     });
 
     const restored = await restoreFromTrash(w.projectId, id);
-    expect(restored.brokenLinks).toEqual([]);
+    expect(restored.brokenLinks).toEqual(["linksNotSaved"]);
     expect(await entryMode(w, restored.newId)).toBe("hidden");
     expect(await phaseRows(w, restored.newId)).toHaveLength(1);
   });
@@ -2432,7 +2613,7 @@ describe("Trash restore brings back the Codex phases (real Main + Native)", () =
       phases,
     });
     const restored = await restoreFromTrash(w.projectId, entry.id);
-    expect(restored.brokenLinks).toEqual([]);
+    expect(restored.brokenLinks).toEqual(["linksNotSaved"]);
 
     const after = await read(restored.newId);
     for (const sceneId of queries) {

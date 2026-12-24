@@ -8,6 +8,7 @@
  * 1500ms 以内 Ctrl+Z を吸収できる。
  */
 
+import type { DeletedSnippetFields } from "../../../electron/shared/ipcContract.js";
 import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import type { CodexEntry } from "@/features/codex/api";
@@ -24,6 +25,7 @@ import type {
   GridChapterPayload,
   MapStickyPayload,
   ScenePayload,
+  SceneRestoreFields,
   SnippetPayload,
   TrashStickyPayload,
 } from "./types";
@@ -130,6 +132,7 @@ export interface CaptureSceneOpts {
   content: string;
   /** unplacedBeatsDoc — TreeNodeData には載っていないので呼び出し側で渡す。未指定なら "[]" */
   beats?: string;
+  sceneFields?: SceneRestoreFields;
   /** 親フォルダの表示名 (削除時点の値、Tree から解決して渡す) */
   folderHintName: string | null;
   tempId: string;
@@ -137,18 +140,28 @@ export interface CaptureSceneOpts {
   stickies?: readonly EditorSticky[];
 }
 
-export function unplacedBeatCount(doc: unknown): number | null {
+function arrayLength(doc: unknown): number | null {
   if (typeof doc !== "string") return null;
   try {
-    const beats: unknown = JSON.parse(doc);
-    return Array.isArray(beats) ? beats.length : null;
+    const items: unknown = JSON.parse(doc);
+    return Array.isArray(items) ? items.length : null;
   } catch {
     return null;
   }
 }
 
+export { arrayLength as unplacedBeatCount };
+
 export function captureSceneDeletion(opts: CaptureSceneOpts): void {
-  const { projectId, node, content, beats, folderHintName, tempId } = opts;
+  const {
+    projectId,
+    node,
+    content,
+    beats,
+    sceneFields,
+    folderHintName,
+    tempId,
+  } = opts;
 
   // フォルダ自体はゴミ箱に入れない (中の scene のみが trash に積まれる仕様)。
   // 万一フォルダで呼ばれても黙って無視する。
@@ -156,8 +169,20 @@ export function captureSceneDeletion(opts: CaptureSceneOpts): void {
 
   const bodyText = extractPlainText(content);
   const kept = stickyField(opts.stickies);
-  // タイトルには既定名が入るため、本文・付箋・未配置ビートで判定する。
-  if (allBlank(bodyText) && !kept.stickies && !unplacedBeatCount(beats)) return;
+  // 作中日付は既定値以外の組、または読み取りの印を受け取る。
+  if (
+    allBlank(
+      bodyText,
+      sceneFields?.intent,
+      node.povCharacterId,
+      node.locationId,
+    ) &&
+    !sceneFields?.chroniclePrecision &&
+    !sceneFields?.chronicleUnreadable &&
+    !kept.stickies &&
+    !arrayLength(beats)
+  )
+    return;
   const bodyPreview = truncate(bodyText, BODY_PREVIEW_MAX);
   const previewText = truncate(node.title || bodyPreview, PREVIEW_TEXT_MAX);
 
@@ -167,6 +192,7 @@ export function captureSceneDeletion(opts: CaptureSceneOpts): void {
     // 本文が読めなかった時は空文字になる。空の本文でないと復元できない。
     body: content || "{}",
     beats: beats ?? "[]",
+    ...sceneFields,
     povCharacterId: node.povCharacterId ?? null,
     folderHintId: node.parentId ?? null,
     folderHintName,
@@ -274,6 +300,7 @@ export function captureCodexDeletion(opts: CaptureCodexOpts): void {
   if (
     allBlank(summary, bodyText) &&
     (!readings || readings === "{}") &&
+    !arrayLength(entry.tagsCache) &&
     !kept.stickies &&
     !opts.stickiesUnreadable &&
     !hasPhaseData
@@ -295,6 +322,8 @@ export function captureCodexDeletion(opts: CaptureCodexOpts): void {
     aliases: entry.aliases ?? null,
     excludedAliases: entry.excludedAliases ?? null,
     readings: entry.readings ?? null,
+    tagsCache: entry.tagsCache ?? null,
+    sourceChatMessageId: entry.sourceChatMessageId ?? null,
     icon: entry.icon ?? null,
     notes: entry.notes ?? null,
     contextMode: entry.contextMode,
@@ -328,7 +357,7 @@ export function captureCodexDeletion(opts: CaptureCodexOpts): void {
   );
 }
 
-export interface CaptureSnippetOpts {
+export interface CaptureSnippetOpts extends DeletedSnippetFields {
   projectId: string;
   snippet: Snippet;
   tempId: string;
@@ -340,10 +369,8 @@ export function captureSnippetDeletion(opts: CaptureSnippetOpts): void {
   const { projectId, snippet, tempId } = opts;
   const bodyText = readSnippetBody(snippet.content);
   const kept = stickyField(opts.stickies);
-  // 本文が空の Snippet は保存しない。
-  // タイトルはデフォルト名で常に埋まっているため判定に含めない。
-  // 付箋があれば保存する。
-  if (allBlank(bodyText) && !kept.stickies) return;
+  if (allBlank(bodyText) && !kept.stickies && !arrayLength(snippet.tagsCache))
+    return;
   const bodyPreview = truncate(
     bodyText.replace(/\s+/g, " ").trim(),
     BODY_PREVIEW_MAX,
@@ -357,6 +384,8 @@ export function captureSnippetDeletion(opts: CaptureSnippetOpts): void {
     tags: snippet.tagsCache ?? null,
     contentSource: snippet.contentSource ?? null,
     sceneId: snippet.sceneId ?? null,
+    usageCount: opts.usageCount,
+    sourceChatMessageId: opts.sourceChatMessageId,
     ...kept,
   };
 

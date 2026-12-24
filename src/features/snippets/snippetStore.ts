@@ -25,7 +25,6 @@ import {
 } from "@/lib/saveOutcome";
 import { notifyIfWorkspaceQuarantined } from "@/features/concurrency/notifyWorkspaceQuarantined";
 import { applyUndoJournal } from "@/features/agent-writes/undoJournal";
-import type { CanonicalWriteReceipt } from "@/features/native-writes/writeContext";
 import {
   createOwnerStickyMemory,
   snippetStickyKeys,
@@ -451,7 +450,7 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
     if (before && !useGlobalHistoryStore.getState().isReplaying) {
       await stickies.capture(id, snippetStickyKeys(id));
     }
-    let deletionReceipt: CanonicalWriteReceipt | undefined;
+    let deletionReceipt: Awaited<ReturnType<typeof snippetApi.deleteSnippet>>;
     try {
       deletionReceipt = await snippetApi.deleteSnippet(
         getCurrentProjectId(),
@@ -476,6 +475,8 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
     captureSnippetDeletion({
       projectId: captured.projectId,
       snippet: captured,
+      usageCount: deletionReceipt.usageCount,
+      sourceChatMessageId: deletionReceipt.sourceChatMessageId,
       tempId: trashTempId,
       stickies: stickies.captured(id),
     });

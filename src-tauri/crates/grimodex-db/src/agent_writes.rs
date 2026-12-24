@@ -16368,11 +16368,7 @@ pub(crate) mod tests {
                 "projectId": project, "itemId": "item", "requestId": "restore", "sessionId": "sess"
             }))?,
         )?;
-        assert!(
-            restored.broken_links.is_empty(),
-            "{:?}",
-            restored.broken_links
-        );
+        assert_eq!(restored.broken_links, ["linksNotSaved"]);
         assert_eq!(phase_mode(&restored.new_id)?, "hidden");
         let phase = &receipt["deletedPhases"][0];
         assert_eq!(phase["version"], 1);

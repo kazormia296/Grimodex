@@ -864,6 +864,21 @@ describe("snippetStore", () => {
       );
     });
 
+    it("削除の応答にある利用回数と出典をゴミ箱の控えに渡す", async () => {
+      useSnippetStore.setState({
+        entries: [fakeSnippet({ usageCount: 1, sourceChatMessageId: "old" })],
+      });
+      mockDeleteSnippet.mockResolvedValue({
+        ...TEST_WRITE_RECEIPT,
+        usageCount: 5,
+        sourceChatMessageId: null,
+      });
+      await useSnippetStore.getState().remove("snippet-1");
+      expect(captureSnippetDeletion).toHaveBeenLastCalledWith(
+        expect.objectContaining({ usageCount: 5, sourceChatMessageId: null }),
+      );
+    });
+
     it("passes the stickies read before the delete to the Trash record", async () => {
       const remembered = [{ id: "sticky-1" }];
       stickyMemory.captured.mockReturnValueOnce(remembered);

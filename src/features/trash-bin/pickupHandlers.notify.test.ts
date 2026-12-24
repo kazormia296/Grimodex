@@ -83,6 +83,20 @@ describe("notifyRestoreOutcome", () => {
     );
   });
 
+  it("紐づけの控えについて専用の文で一度だけ知らせる", () => {
+    notifyRestoreOutcome({
+      ok: true,
+      newId: "n",
+      brokenLinks: ["linksNotSaved", "entryHidden", "linksNotSaved", "parent"],
+    });
+    expect(toasts.warning.mock.calls).toEqual([
+      ["trashBin.linksNotSaved"],
+      ["trashBin.restoredHiddenWarning"],
+      ["trashBin.brokenLinkWarning (parent)"],
+    ]);
+    expect(toasts.success).not.toHaveBeenCalled();
+  });
+
   it("失敗はエラーとして知らせる", () => {
     notifyRestoreOutcome({ ok: false, reason: "rejected", message: "x" });
     expect(toasts.error).toHaveBeenCalledWith("trashBin.pickupFailed: x");

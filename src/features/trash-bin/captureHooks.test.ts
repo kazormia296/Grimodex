@@ -413,6 +413,53 @@ describe("空コンテンツのキャプチャは skip される", () => {
     expect(enqueueSpy).not.toHaveBeenCalled();
   });
 
+  it.each(["[]", "[ ]", "{}", "not-json"])(
+    "タグの配列に要素があるときだけ空の項目と断片を記録する: %s",
+    (tagsCache) => {
+      captureCodexDeletion({
+        projectId: "p",
+        entry: makeCodex({ summary: null, tagsCache }),
+        categoryLabel: null,
+        iconName: null,
+        tempId: "entry",
+      });
+      captureSnippetDeletion({
+        projectId: "p",
+        snippet: makeSnippet({ content: "", tagsCache }),
+        tempId: "snippet",
+      });
+      expect(enqueueSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { sceneFields: { intent: "狙い" } },
+    {
+      sceneFields: {
+        chronicleStartTime: 0,
+        chronicleStartGranularity: "day",
+        chronicleEndGranularity: "none",
+        chroniclePrecision: "exact",
+      },
+    },
+    { sceneFields: { chronicleUnreadable: true as const } },
+    { povCharacterId: "person" },
+    { locationId: "place" },
+  ])(
+    "場面は本文が空でも設定があれば記録する: %j",
+    ({ sceneFields, ...refs }) => {
+      captureSceneDeletion({
+        projectId: "p",
+        node: makeNode(refs),
+        content: "{}",
+        sceneFields,
+        folderHintName: null,
+        tempId: "scene",
+      });
+      expect(enqueueSpy).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("scene: 本文があれば保存される", () => {
     captureSceneDeletion({
       projectId: "p",

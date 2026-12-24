@@ -3,6 +3,10 @@ import { toast } from "sonner";
 import type { HistoryCommand } from "@/store/globalHistoryStore";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import type { TreeNodeRestoreSnapshot } from "@/features/tree/api";
+import {
+  SCENE_RESTORE_KEYS,
+  type SceneRestoreFields,
+} from "@/features/trash-bin/types";
 import { debugLog, rootCause } from "@/lib/debugLog";
 
 const REDO_CONTENT_CHANGED = "TREE_DELETE_REDO_CONTENT_CHANGED:";
@@ -33,6 +37,7 @@ interface TrashCapture {
   node: TreeNodeData;
   content: string;
   beats: string;
+  sceneFields?: SceneRestoreFields;
   folderHintName: string | null;
   tempId: string;
 }
@@ -198,6 +203,7 @@ async function deleteTreeSubtreeWithAuthority(
   const trackHistory = !ports.isReplaying();
   const contentSnapshots: Record<string, string> = {};
   const restoreSnapshots: Record<string, TreeNodeRestoreSnapshot> = {};
+  const unreadableSnapshots = new Set<string>();
 
   // Read what an Undo must put back. A failed read keeps the older snapshot
   // (the redo path) or, on the first delete, falls back to the create fields.
@@ -222,7 +228,12 @@ async function deleteTreeSubtreeWithAuthority(
           );
         }
       }
-      if (snapshot) restoreSnapshots[node.id] = snapshot;
+      if (snapshot) {
+        restoreSnapshots[node.id] = snapshot;
+        unreadableSnapshots.delete(node.id);
+      } else if (keepOnFailure) {
+        unreadableSnapshots.add(node.id);
+      }
       if (node.nodeType !== "scene") continue;
       if (snapshot) {
         contentSnapshots[node.id] = snapshot.content;
@@ -265,9 +276,24 @@ async function deleteTreeSubtreeWithAuthority(
   const trashTempIds = new Map<string, string>();
   const trashCaptures = new Map<string, Omit<TrashCapture, "tempId">>();
   function trashContent(nodeId: string) {
+    const snapshot = restoreSnapshots[nodeId];
+    // 再登録する本体の欄は、今回読めた値だけを使う。
+    const state = unreadableSnapshots.has(nodeId)
+      ? undefined
+      : snapshot?.restoreState;
+    const sceneFields: SceneRestoreFields | undefined =
+      state &&
+      Object.fromEntries(
+        SCENE_RESTORE_KEYS.filter((key) => state[key] !== undefined).map(
+          (key) => [key, state[key]],
+        ),
+      );
+    if (sceneFields && snapshot.chronicleUnreadable)
+      sceneFields.chronicleUnreadable = true;
     return {
       content: contentSnapshots[nodeId] ?? "",
-      beats: restoreSnapshots[nodeId]?.restoreState.unplacedBeatsDoc ?? "[]",
+      beats: snapshot?.restoreState.unplacedBeatsDoc ?? "[]",
+      sceneFields,
     };
   }
   if (trackHistory) {

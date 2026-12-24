@@ -12074,6 +12074,33 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       expect(accepted.ok).toBe(true);
       expect(calls).toContainEqual({ method, args: [payload] });
 
+      if (command === "snippet_delete") {
+        for (const [input, kept] of [
+          [{ usageCount: 3, sourceChatMessageId: 7 }, { usageCount: 3 }],
+          [
+            { usageCount: "3", sourceChatMessageId: "m" },
+            { sourceChatMessageId: "m" },
+          ],
+          [
+            { usageCount: -1, sourceChatMessageId: null },
+            { sourceChatMessageId: null },
+          ],
+        ]) {
+          backend.snippetDelete = async () =>
+            JSON.stringify({ undoJournalId: "j", ...input });
+          expect(
+            await dispatchInvoke(
+              command,
+              { payload },
+              { backend, shell: noShell },
+            ),
+          ).toEqual({
+            ok: true,
+            value: { undoJournalId: "j", ...kept },
+          });
+        }
+      }
+
       const rejected = fakeBackend();
       const historyPayload = {
         ...payload,

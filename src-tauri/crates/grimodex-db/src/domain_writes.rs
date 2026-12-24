@@ -2689,7 +2689,7 @@ impl TreeNodeRestoreState {
     /// Undo half way through a subtree. This is narrower than `tree_node_patch`
     /// (which also takes any string as a granularity), so it widens nothing.
     /// Nothing here looks at another row.
-    fn validate_chronicle_group(&self) -> anyhow::Result<()> {
+    pub(crate) fn validate_chronicle_group(&self) -> anyhow::Result<()> {
         let any = self.chronicle_start_time.is_some()
             || self.chronicle_start_minute.is_some()
             || self.chronicle_start_granularity.is_some()

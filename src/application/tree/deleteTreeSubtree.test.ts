@@ -279,6 +279,32 @@ describe("deleteTreeSubtree restore snapshots (DR-UND-1)", () => {
     };
   }
 
+  it("場面の控えには復元用の欄だけを選び、読み取り時の値があるときだけ添える", async () => {
+    const testPorts = ports([
+      node("folder", null, "folder"),
+      node("a", "folder"),
+      node("b", "folder"),
+    ]);
+    testPorts.loadRestoreSnapshot = async (id) =>
+      id === "a"
+        ? {
+            ...snapshot("本文"),
+            restoreState: {
+              intent: "狙い",
+              aliases: "[]",
+              contextMode: "always",
+              createdAt: "2026-01-01",
+              placedBeatPreview: "[]",
+              unplacedBeatPreview: "[]",
+            },
+          }
+        : null;
+    await deleteTreeSubtree("folder", testPorts);
+    const [[a], [b]] = vi.mocked(testPorts.captureTrash).mock.calls;
+    expect(a.sceneFields).toStrictEqual({ intent: "狙い", aliases: "[]" });
+    expect(b.sceneFields).toBeUndefined();
+  });
+
   it("単独の場面の控えに未配置ビートの文字列をそのまま渡す", async () => {
     const testPorts = ports([node("scene", null)]);
     const beats = '[ {"content":null} ]';
@@ -417,6 +443,31 @@ describe("deleteTreeSubtree restore snapshots (DR-UND-1)", () => {
       "generation-2",
       snapshot("generation-2"),
     );
+  });
+
+  it("やり直し時に読めた欄だけを再登録し、取り消しには前回の控えも使う", async () => {
+    const testPorts = ports([node("scene", null)]);
+    testPorts.loadRestoreSnapshot = vi
+      .fn()
+      .mockResolvedValueOnce(snapshot("前回"))
+      .mockResolvedValueOnce(null);
+    vi.mocked(testPorts.cancelTrash).mockReturnValue(true);
+    await deleteTreeSubtree("scene", testPorts);
+    const command = testPorts.history[0]!;
+    await command.undo();
+    await command.redo();
+    vi.mocked(testPorts.captureTrash).mockClear();
+    vi.mocked(testPorts.restorePersisted).mockRejectedValueOnce(
+      new Error("stopped"),
+    );
+    await expect(command.undo()).rejects.toThrow("stopped");
+    expect(testPorts.restorePersisted).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: "scene" }),
+      "前回",
+      snapshot("前回"),
+    );
+    const [[capture]] = vi.mocked(testPorts.captureTrash).mock.calls;
+    expect(capture.sceneFields).toBeUndefined();
   });
 
   it("keeps the older snapshot when the redo's re-read fails", async () => {

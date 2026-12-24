@@ -199,9 +199,13 @@ export function notifyRestoreOutcome(result: RestoreOutcome): void {
   const hiddenFallback = result.brokenLinks.some((link) =>
     HIDDEN_FALLBACK_LINKS.has(link),
   );
+  const linksNotSaved = result.brokenLinks.includes("linksNotSaved");
   const links = result.brokenLinks.filter(
-    (link) => !HIDDEN_FALLBACK_LINKS.has(link),
+    (link) => link !== "linksNotSaved" && !HIDDEN_FALLBACK_LINKS.has(link),
   );
+  if (linksNotSaved) {
+    toast.warning(i18next.t("trashBin.linksNotSaved"));
+  }
   if (hiddenFallback) {
     toast.warning(i18next.t("trashBin.restoredHiddenWarning"));
   }
@@ -209,7 +213,7 @@ export function notifyRestoreOutcome(result: RestoreOutcome): void {
     toast.warning(
       i18next.t("trashBin.brokenLinkWarning") + ` (${links.join(", ")})`,
     );
-  } else if (!hiddenFallback) {
+  } else if (!hiddenFallback && !linksNotSaved) {
     toast.success(i18next.t("trashBin.pickupSuccess"));
   }
 }

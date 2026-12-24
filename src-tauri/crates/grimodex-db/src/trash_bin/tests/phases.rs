@@ -152,7 +152,7 @@ fn restores_every_phase_and_override_column() {
     ]);
     let result = restore_codex(&db, "complete", fields);
     assert_eq!(result.new_id, "restored-codex-entry:complete");
-    assert!(result.broken_links.is_empty());
+    assert_eq!(result.broken_links, ["linksNotSaved"]);
     assert_eq!(
         phase_rows(&db, &result.new_id),
         vec![
@@ -206,7 +206,7 @@ fn preserves_hidden_entries_and_hidden_phases() {
     fields["contextMode"] = json!("hidden");
     fields["phases"] = json!([]);
     let hidden_entry = restore_codex(&db, "hidden-entry", fields);
-    assert!(hidden_entry.broken_links.is_empty());
+    assert_eq!(hidden_entry.broken_links, ["linksNotSaved"]);
     assert_eq!(
         entry_context_mode(&db, &hidden_entry.new_id),
         json!("hidden")
@@ -222,7 +222,7 @@ fn preserves_hidden_entries_and_hidden_phases() {
         { "label": "Suppress", "contextModeOverride": "suppress" }
     ]);
     let public_entry = restore_codex(&db, "public-entry", fields);
-    assert!(public_entry.broken_links.is_empty());
+    assert_eq!(public_entry.broken_links, ["linksNotSaved"]);
     assert_eq!(
         entry_context_mode(&db, &public_entry.new_id),
         json!("always")
@@ -264,7 +264,10 @@ fn drops_missing_and_cross_project_references() {
         }
     ]);
     let result = restore_codex(&db, "broken-refs", fields);
-    assert_eq!(result.broken_links, ["phaseAnchor", "phaseValues"]);
+    assert_eq!(
+        result.broken_links,
+        ["phaseAnchor", "phaseValues", "linksNotSaved"]
+    );
     let rows = phase_rows(&db, &result.new_id);
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|row| row["anchor_node_id"].is_null()));
@@ -289,7 +292,10 @@ fn hides_entry_and_phases_with_invalid_or_missing_context_override() {
         { "label": "Missing mode" }
     ]);
     let result = restore_codex(&db, "broken-phase-modes", fields);
-    assert_eq!(result.broken_links, ["entryHidden", "phaseHidden"]);
+    assert_eq!(
+        result.broken_links,
+        ["entryHidden", "phaseHidden", "linksNotSaved"]
+    );
     assert_eq!(entry_context_mode(&db, &result.new_id), json!("hidden"));
     let rows = phase_rows(&db, &result.new_id);
     assert_eq!(rows.len(), 3);
@@ -309,7 +315,10 @@ fn one_invalid_phase_override_hides_the_entry_but_keeps_the_other_overrides() {
         { "label": "Wrong case", "contextModeOverride": "Hidden" }
     ]);
     let result = restore_codex(&db, "one-broken-phase", fields);
-    assert_eq!(result.broken_links, ["entryHidden", "phaseHidden"]);
+    assert_eq!(
+        result.broken_links,
+        ["entryHidden", "phaseHidden", "linksNotSaved"]
+    );
     assert_eq!(entry_context_mode(&db, &result.new_id), json!("hidden"));
     let rows = phase_rows(&db, &result.new_id);
     assert_eq!(rows.len(), 3);
@@ -325,7 +334,7 @@ fn null_phase_override_is_a_valid_no_override() {
     fields["contextMode"] = json!("always");
     fields["phases"] = json!([{ "label": "No override", "contextModeOverride": null }]);
     let result = restore_codex(&db, "null-override", fields);
-    assert!(result.broken_links.is_empty());
+    assert_eq!(result.broken_links, ["linksNotSaved"]);
     assert_eq!(entry_context_mode(&db, &result.new_id), json!("always"));
     let rows = phase_rows(&db, &result.new_id);
     assert_eq!(rows.len(), 1);
@@ -347,7 +356,7 @@ fn duplicate_values_and_negative_versions_do_not_break_the_restore() {
         ]
     }]);
     let result = restore_codex(&db, "duplicate-values", fields);
-    assert_eq!(result.broken_links, ["phaseValues"]);
+    assert_eq!(result.broken_links, ["phaseValues", "linksNotSaved"]);
     let rows = phase_rows(&db, &result.new_id);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["version"], json!(0));
@@ -397,7 +406,11 @@ fn hides_entry_when_phase_capture_is_incomplete() {
             .expect("Codex fields")
             .extend(extra.as_object().expect("phase fields").clone());
         let result = restore_codex(&db, item_id, fields);
-        assert_eq!(result.broken_links, ["entryHidden", "phases"], "{item_id}");
+        assert_eq!(
+            result.broken_links,
+            ["entryHidden", "phases", "linksNotSaved"],
+            "{item_id}"
+        );
         assert_eq!(entry_context_mode(&db, &result.new_id), json!("hidden"));
         let rows = phase_rows(&db, &result.new_id);
         if let Some(index) = kept_index {
@@ -433,7 +446,7 @@ fn hides_entry_with_invalid_or_missing_context_mode() {
                 .remove("contextMode");
         }
         let result = restore_codex(&db, item_id, fields);
-        assert_eq!(result.broken_links, ["entryHidden"]);
+        assert_eq!(result.broken_links, ["entryHidden", "linksNotSaved"]);
         assert_eq!(entry_context_mode(&db, &result.new_id), json!("hidden"));
     }
 }
@@ -444,7 +457,7 @@ fn restores_legacy_record_without_phases() {
     let mut fields = codex_payload();
     fields["contextMode"] = json!("suppress");
     let result = restore_codex(&db, "legacy", fields.clone());
-    assert!(result.broken_links.is_empty());
+    assert_eq!(result.broken_links, ["linksNotSaved"]);
     assert_eq!(entry_context_mode(&db, &result.new_id), json!("suppress"));
     assert!(phase_rows(&db, &result.new_id).is_empty());
 
@@ -453,7 +466,7 @@ fn restores_legacy_record_without_phases() {
         .expect("Codex fields")
         .remove("contextMode");
     let result = restore_codex(&db, "legacy-missing-mode", fields);
-    assert_eq!(result.broken_links, ["entryHidden"]);
+    assert_eq!(result.broken_links, ["entryHidden", "linksNotSaved"]);
     assert_eq!(entry_context_mode(&db, &result.new_id), json!("hidden"));
     assert!(phase_rows(&db, &result.new_id).is_empty());
 }
@@ -655,7 +668,7 @@ fn restores_phase_stickies_onto_the_restored_phases() {
 
     let result = restore_codex(&db, "phase-stickies", fields);
 
-    assert!(result.broken_links.is_empty(), "{:?}", result.broken_links);
+    assert_eq!(result.broken_links, ["linksNotSaved"]);
     let row = |body: &str, phase: Option<usize>, z_index: i64| {
         json!({
             "body": body,
@@ -690,7 +703,7 @@ fn unusable_phase_stickies_are_reported_once_and_the_rest_restore() {
 
     let result = restore_codex(&db, "broken-phase-stickies", fields);
 
-    assert_eq!(result.broken_links, ["stickies"]);
+    assert_eq!(result.broken_links, ["stickies", "linksNotSaved"]);
     let bodies: Vec<Value> = stickies_of(&db, &result.new_id)
         .into_iter()
         .map(|row| row["body"].clone())
