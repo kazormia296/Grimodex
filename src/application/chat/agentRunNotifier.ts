@@ -8,6 +8,7 @@ import {
   type AgentRunStopWord,
 } from "@/../electron/shared/agentRunStopReason";
 import { isAgentRunNotifyStatus } from "@/lib/agentRunNotifyApi";
+import type { AgentRunCheckpointResponse } from "@/../electron/shared/agentRunCheckpointWire";
 import type { AgentRunCut, CheckpointCounts } from "./agentRunCheckpointSend";
 
 type StartRequest = Extract<AgentRunNotifyRequest, { event: "start" }>;
@@ -44,7 +45,10 @@ type Deps = {
 
 export type TurnNotifier = {
   recorded(): boolean;
-  checkpoint(cut: AgentRunCut, counts?: CheckpointCounts): void;
+  checkpoint(
+    cut: AgentRunCut,
+    counts?: CheckpointCounts,
+  ): Promise<AgentRunCheckpointResponse["status"] | undefined>;
   finalizing(word: FinalizingWord): Promise<void>;
   finalized(): Promise<void>;
   closed(word: AgentRunStopWord): Promise<void>;
@@ -129,7 +133,7 @@ export function createAgentRunNotifier({
         return {
           start: noop,
           recorded: () => false,
-          checkpoint: () => {},
+          checkpoint: async () => undefined,
           finalizing: noop,
           finalized: noop,
           closed: noop,
@@ -314,18 +318,26 @@ export function createAgentRunNotifier({
           }));
         },
         recorded: () => startResult === "recorded",
-        checkpoint(cut, counts) {
+        async checkpoint(cut, counts) {
           if (!scope || ending || stopped || startResult !== "recorded") return;
           const captured = scope;
-          void queue(getSession(), "checkpoint", () =>
-            waitFor(
-              import("./agentRunCheckpointSend").then(
-                ({ sendAgentRunCheckpoint }) =>
-                  sendAgentRunCheckpoint(captured, cut, counts),
-              ),
-              waitMs.terminal,
-            ),
-          );
+          return queue(getSession(), "checkpoint", async () => {
+            // 再開の注入が読込待ちで時間切れになっても、closed の後から発行しない。
+            let expired = false;
+            try {
+              return await waitFor(
+                import("./agentRunCheckpointSend").then(
+                  ({ sendAgentRunCheckpoint }) => {
+                    if (adopted && cut.kind === "injection" && expired) return;
+                    return sendAgentRunCheckpoint(captured, cut, counts);
+                  },
+                ),
+                waitMs.terminal,
+              );
+            } finally {
+              expired = true;
+            }
+          });
         },
         finalizing: (word) =>
           terminal({
