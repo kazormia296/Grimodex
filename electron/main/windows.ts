@@ -287,14 +287,25 @@ function attachWindowChrome(
         passedClose = undefined;
       }
     },
-    async confirm(signal) {
+    async confirm(signal, kind) {
+      const resumable = kind === "resumable";
       const { response } = await dialog.showMessageBox(win, {
         type: "warning",
         title: PRODUCT_WINDOW_TITLE,
         message:
-          "このウィンドウを閉じると、保存していない変更が失われることがあります。",
-        detail: "Closing this window may lose unsaved changes.",
-        buttons: ["待つ / Wait", "それでも閉じる / Close anyway"],
+          "アプリが応答していないため、まだ閉じていません。保存を待たずに閉じた場合、未保存の変更を失うおそれがあります。" +
+          (resumable
+            ? "\nこの画面を開いたままにすると、応答が戻り次第、保存して閉じます。"
+            : ""),
+        detail:
+          "Grimodex is not responding, so the window is still open. Closing without waiting for the save may lose unsaved changes." +
+          (resumable
+            ? "\nLeave this open and it will save and close once the app responds."
+            : ""),
+        buttons: [
+          kind === "issued" ? "待つ / Wait" : "閉じるのをやめる / Don't close",
+          "保存を待たずに閉じる / Close without saving first",
+        ],
         defaultId: 0,
         cancelId: 0,
         noLink: true,
