@@ -84,7 +84,14 @@ describe("NIR-1 typed Entity/Relation Revision renderer API", () => {
       cursor: "page-2",
       limit: 50,
     };
-    const page = { rows: [], nextCursor: null, excludedRelationCount: 1 };
+    const page = {
+      rows: [],
+      nextCursor: null,
+      excludedRelationCount: 1,
+      skippedNameRecordCount: 2,
+      affectedRelations: [],
+      excludedByRevision: [],
+    };
     h.invoke.mockResolvedValueOnce(page);
     expect(await listNir1EntityRelationBulkReview(request)).toEqual(page);
     expect(h.invoke).toHaveBeenCalledExactlyOnceWith(

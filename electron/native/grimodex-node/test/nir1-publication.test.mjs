@@ -384,10 +384,20 @@ test("relation review pages require exact fields and the active workspace", asyn
       cursor: null,
       limit: 50,
     });
+    await assert.rejects(
+      rig.backend.nir1EntityRelationBulkReviewList(
+        workspaceRequest(rig.workspace, {
+          projectId: "default-project",
+          limit: 1,
+        }),
+        rig.wire,
+      ),
+    );
     for (const override of [
       { extra: true },
       { projectId: " " },
       { cursor: "" },
+      { limit: 0 },
       { limit: 51 },
       { expectedWorkspacePath: other },
     ]) {

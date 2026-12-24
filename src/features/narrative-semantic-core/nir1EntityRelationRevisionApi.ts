@@ -121,6 +121,12 @@ export interface Nir1EntityRelationBulkReviewRow {
   readonly currentScenes: readonly Nir1BulkReviewScene[];
   readonly earlierApprovedSceneId: string | null;
   readonly initialScene: Nir1BulkReviewScene | null;
+  readonly initialSceneReason:
+    | "endpointAbsent"
+    | "bodyLimit"
+    | "missingNameRecord"
+    | "unverifiable"
+    | null;
   readonly approvedRevisionIds: readonly string[];
 }
 
@@ -128,10 +134,12 @@ export interface Nir1EntityRelationBulkReviewResponse {
   readonly rows: readonly Nir1EntityRelationBulkReviewRow[];
   readonly nextCursor: string | null;
   readonly excludedRelationCount: number;
+  readonly skippedNameRecordCount: number;
   readonly affectedRelations: readonly {
     readonly relationId: string;
     readonly availableRevisionIds: readonly string[];
   }[];
+  /** Across pages, sum each revisionId only once. */
   readonly excludedByRevision: readonly {
     readonly revisionId: string;
     readonly excludedRelationCount: number;

@@ -1044,6 +1044,7 @@ it("publishes a relation review page through the router and Native before and af
   expect(page).toMatchObject({
     rows: expect.any(Array),
     excludedRelationCount: expect.any(Number),
+    skippedNameRecordCount: expect.any(Number),
   });
   await rig.activate();
   expect(ok(await list())).toEqual(page);
