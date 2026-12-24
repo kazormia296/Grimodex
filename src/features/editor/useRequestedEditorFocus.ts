@@ -8,6 +8,20 @@ interface RequestedEditorFocusOptions {
   focus: () => void;
 }
 
+function hasFocusedOtherInput(): boolean {
+  const active = document.activeElement;
+  // 中央の本文間では移動できる。チャットや広い Codex も TipTap なので区別する。
+  return (
+    active instanceof HTMLInputElement ||
+    active instanceof HTMLTextAreaElement ||
+    (active instanceof HTMLElement &&
+      active.isContentEditable &&
+      !active.matches(
+        '[data-editor-input-authority="workspace"] [data-editor-pane-body]',
+      ))
+  );
+}
+
 /**
  * Consume an explicit focus handoff both for a document that is still loading
  * and for an already-loaded pane that was merely revealed on phone.
@@ -23,16 +37,18 @@ export function useRequestedEditorFocus({
     let focusFrame: number | null = null;
 
     const fulfill = (): void => {
-      if (
-        disposed ||
-        !useEditorSessionStore.getState().consumeEditorFocusRequest(groupIndex)
-      ) {
+      const session = useEditorSessionStore.getState();
+      if (disposed || !session.focusRequests[groupIndex]) return;
+      if (focusFrame !== null) cancelAnimationFrame(focusFrame);
+      if (hasFocusedOtherInput()) {
+        session.consumeEditorFocusRequest(groupIndex);
         return;
       }
-      if (focusFrame !== null) cancelAnimationFrame(focusFrame);
+      // 他方の本文で入力が始まれば、描画直前まで要求を取り消せるようにする。
       focusFrame = requestAnimationFrame(() => {
         focusFrame = null;
-        if (!disposed) focus();
+        if (disposed || !session.consumeEditorFocusRequest(groupIndex)) return;
+        if (!hasFocusedOtherInput()) focus();
       });
     };
 

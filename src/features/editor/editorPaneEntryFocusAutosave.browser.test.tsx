@@ -13,7 +13,14 @@
  * DB 読み、文書の読み込み）だけが fake。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import i18next from "@/lib/i18n";
 import { userEvent } from "vitest/browser";
 import type { Editor as TiptapEditor } from "@tiptap/core";
@@ -136,6 +143,7 @@ vi.mock(
 import { EditorPane } from "./EditorPane";
 import { TabBar } from "./TabBar";
 import { useTabStore } from "./tabStore";
+import { useRequestedEditorFocus } from "./useRequestedEditorFocus";
 import { codexEntries, snippets } from "@/db/schema";
 import type { CodexEntry } from "@/features/codex/api";
 import type { Snippet } from "@/features/snippets/api";
@@ -287,11 +295,13 @@ function installBridge(kind: Kind) {
 
 async function mountPane(
   kind: Kind,
+  phaseIdOverride?: string | null,
 ): Promise<{ editor: TiptapEditor; pm: HTMLElement }> {
   const view = render(
     <EditorPane
       nodeId={ENTRY_ID}
       contentType={kind}
+      phaseIdOverride={phaseIdOverride}
       groupIndex={0}
       onFocus={() => {}}
     />,
@@ -438,6 +448,36 @@ it("時期の本文への焦点要求や Tab 移動では選択を開かず、�
   await screen.findByRole("dialog", { name });
   expect(editor.getText()).toBe("start");
 });
+
+it("広い Codex の本文にある焦点を中央の本文への要求で奪わない", async () => {
+  h.kind = "codex";
+  const { pm } = await mountPane("codex", null);
+  const focus = vi.fn();
+  renderHook(() =>
+    useRequestedEditorFocus({ groupIndex: 1, ready: true, focus }),
+  );
+  pm.focus();
+  useEditorSessionStore.getState().requestEditorFocus(1);
+  await nextFrame();
+  expect(useEditorSessionStore.getState().focusRequests[1]).toBe(false);
+  expect(focus).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(pm);
+});
+
+it.each(["読み込み前", "読み込み後"])(
+  "広い Codex の編集器は%sに出たグループ 0 の焦点要求を消費しない",
+  async (timing) => {
+    h.kind = "codex";
+    const session = useEditorSessionStore.getState();
+    if (timing === "読み込み前") session.requestEditorFocus(0);
+    const { pm } = await mountPane("codex", null);
+    if (timing === "読み込み後") session.requestEditorFocus(0);
+    await nextFrame();
+    await nextFrame();
+    expect(useEditorSessionStore.getState().focusRequests[0]).toBe(true);
+    expect(document.activeElement).not.toBe(pm);
+  },
+);
 
 describe.each<[string, Kind]>([
   ["Codex タブ", "codex"],

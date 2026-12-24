@@ -16,15 +16,14 @@
  * IPC（window.grimodex.invoke の fake。T-10 では timelapse の採番器と snapshot の anchor も
  * 同じ fake が持つ）。
  *
- * 範囲：mount するのは EditorPane 単体。SceneEditor など上位の単位は通していない（コードを読んだ範囲では、
- * 上位に editable の変化で focus を戻す処理は無い。useRequestedEditorFocus は store の明示の focus 要求だけ
- * を消費する）。T-10 以外では timelapse の recorder は既定の状態（未 bind）。
+ * 範囲：ツリーの試験は ScenesPanel と EditorArea を通し、それ以外は EditorPane 単体。
+ * T-10 以外では timelapse の recorder は既定の状態（未 bind）。
  *
  * 入力は vitest/browser の userEvent.keyboard（CDP の実キー入力）。focus を失えば文字は
  * document.body に飛ぶので、「打った文字が本文に入るか」を実際に確かめられる。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, waitFor } from "@testing-library/react";
+import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { userEvent } from "vitest/browser";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 
@@ -92,10 +91,10 @@ vi.mock("@/features/editor/document/loadEditorDocument", () => ({
     nodeType: options?.tree?.nodeType ?? "scene",
     storage: options?.tree?.storage ?? "database",
   }),
-  loadEditorDocument: vi.fn(async () => ({
+  loadEditorDocument: vi.fn(async ({ id }: { id: string }) => ({
     binding: {
       kind: "tree",
-      id: SCENE_ID,
+      id,
       nodeType: "scene",
       storage: "database",
       loadedVersion: 0,
@@ -103,7 +102,12 @@ vi.mock("@/features/editor/document/loadEditorDocument", () => ({
     content: {
       type: "doc",
       content: [
-        { type: "paragraph", content: [{ type: "text", text: "start" }] },
+        {
+          type: "paragraph",
+          content: [
+            { type: "text", text: id === SCENE_ID ? "start" : "other" },
+          ],
+        },
       ],
     },
     unplacedBeatsDoc: "[]",
@@ -196,6 +200,15 @@ vi.mock(
 );
 
 import { EditorPane } from "./EditorPane";
+import { loadEditorDocument } from "./document/loadEditorDocument";
+import { ChatInput } from "../chat/components/ChatInput";
+import { CenterContent } from "../layout/CenterContent";
+import { EditorArea } from "../layout/EditorArea";
+import { buildDefaultLayoutState } from "../layout/layoutStateUtils";
+import { useLayoutStore } from "../layout/layoutStore";
+import { ScenesPanel } from "../tree/ScenesPanel";
+import { useTabStore } from "./tabStore";
+import { useEditorStore } from "./editorStore";
 import { useTreeStore, type TreeNodeData } from "../tree/treeStore";
 import { useProjectStore } from "../project/projectStore";
 import { useEditorSessionStore } from "./editorSessionStore";
@@ -329,15 +342,19 @@ function installBridge() {
   };
 }
 
-async function mountPane(): Promise<{ editor: TiptapEditor; pm: HTMLElement }> {
-  const view = render(
+function pane(nodeId: string) {
+  return (
     <EditorPane
-      nodeId={SCENE_ID}
+      nodeId={nodeId}
       contentType="scene"
       groupIndex={0}
       onFocus={() => {}}
-    />,
+    />
   );
+}
+
+async function mountPane() {
+  const view = render(pane(SCENE_ID));
   const pm = await waitFor(
     () => {
       const el = view.container.querySelector<HTMLElement>(".ProseMirror");
@@ -354,7 +371,7 @@ async function mountPane(): Promise<{ editor: TiptapEditor; pm: HTMLElement }> {
     },
     { timeout: 10_000 },
   );
-  return { editor: latestEditor(), pm };
+  return { editor: latestEditor(), pm, rerender: view.rerender };
 }
 
 beforeEach(() => {
@@ -387,6 +404,7 @@ afterEach(async () => {
   // genesis barrier で失敗する）と、遅れた保存が次の試験へ漏れるのを先に断つ。
   discardAllAutoSaves();
   cleanup();
+  useTabStore.setState(useTabStore.getInitialState());
   await nextFrame();
   _resetDocumentSaveCoordinatorForTests();
   _resetRetainedEditorRecoveryDraftsForTests();
@@ -443,6 +461,250 @@ async function typeAndSave(
 
 const KEY = { kind: "tree", id: SCENE_ID, storage: "database" } as const;
 const isDirty = () => useEditorSessionStore.getState().isDocumentDirty(KEY);
+
+function holdNextLoad() {
+  const load = vi.mocked(loadEditorDocument);
+  const original = load.getMockImplementation()!;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  const started = vi.fn();
+  load.mockImplementationOnce(async (...args) => {
+    started();
+    await gate;
+    return original(...args);
+  });
+  return { started, release };
+}
+
+function CssHiddenEditor() {
+  const open = useLayoutStore((s) => s.layout.center.editorOpen);
+  return (
+    <div className={open ? undefined : "hidden"}>
+      <EditorArea />
+    </div>
+  );
+}
+
+async function selectBInTree(split: boolean, close?: "外す" | "CSS 非表示") {
+  useLayoutStore.setState({ layout: buildDefaultLayoutState() });
+  const other = { ...SCENE, id: "scene-other", title: "B", sortOrder: "a1" };
+  const scenes = [SCENE, other];
+  useTreeStore.setState({ nodes: scenes, scenes });
+  // B を既存タブにして、ツリーの選択だけでは左の A をプレビューで置き換えない。
+  const tabs = useTabStore.getState();
+  if (split) tabs.openInSecondaryGroup(other.id);
+  else tabs.openPinned(other.id);
+  tabs.openPinned(SCENE_ID);
+  const Area =
+    close === "外す" ? CenterContent : close ? CssHiddenEditor : EditorArea;
+  const { container } = render(
+    <>
+      <ScenesPanel />
+      <Area />
+    </>,
+  );
+  await waitFor(() => {
+    expect(useEditorStore.getState().editor?.getText()).toBe("start");
+    if (split) {
+      expect(useEditorStore.getState().rightEditor?.getText()).toBe("other");
+    }
+  });
+  if (close) {
+    const body = useEditorStore.getState().rightEditor!.view.dom;
+    act(() => useLayoutStore.getState().togglePanel("editor"));
+    expect(body.isConnected).toBe(close === "CSS 非表示");
+    expect(body).not.toBeVisible();
+  }
+  act(() => useTreeStore.getState().selectNode(other.id, false));
+  const tree = container.querySelector<HTMLElement>(
+    '[data-droptarget-id="scenes-panel"] div[tabindex="0"]',
+  )!;
+  tree.focus();
+  expect(useTabStore.getState().activeGroupIndex).toBe(0);
+  return { left: useEditorStore.getState().editor!, tree };
+}
+
+describe("場面を開いた時の焦点の受け渡し", () => {
+  it.each(["Ctrl+Enter", "Enter", "クリック", "右が前面の要求"])(
+    "右に表示済みの B をツリーで選択：%s の打鍵先",
+    async (action) => {
+      const { left, tree } = await selectBInTree(true);
+      const right = useEditorStore.getState().rightEditor!;
+      const focusedLeft = vi.fn();
+      left.view.dom.addEventListener("focus", focusedLeft);
+      if (action === "クリック") {
+        await userEvent.click(
+          tree.querySelector<HTMLElement>('[data-node-row="scene-other"]')!,
+        );
+      } else if (action === "右が前面の要求") {
+        act(() => useTabStore.getState().setActiveGroup(1));
+        useTabStore.getState().requestEditorFocus(1);
+      } else {
+        await userEvent.keyboard(
+          action === "Enter" ? "{Enter}" : "{Control>}{Enter}{/Control}",
+        );
+      }
+      await nextFrame();
+      await nextFrame();
+      await userEvent.keyboard("X");
+      if (action === "クリック") {
+        // プレビューのクリックは基点どおりパネルの先頭を取る。
+        expect(left.getText()).toContain("X");
+        expect(right.getText()).toBe("other");
+      } else {
+        expect(focusedLeft).not.toHaveBeenCalled();
+        expect(right.getText()).toContain("X");
+        expect(left.getText()).toBe("start");
+      }
+    },
+  );
+
+  it("右の本文に焦点がある時はパネルの要求で左に戻さない", async () => {
+    await selectBInTree(true);
+    const right = useEditorStore.getState().rightEditor!;
+    right.view.focus();
+    useLayoutStore.getState().requestEditorFocus();
+    await nextFrame();
+    expect(document.activeElement).toBe(right.view.dom);
+  });
+
+  it.each([
+    ["外す", "Ctrl+Enter"],
+    ["外す", "Enter"],
+    ["CSS 非表示", "Ctrl+Enter"],
+    ["CSS 非表示", "Enter"],
+  ] as const)(
+    "エディタを閉じる（%s）→ ツリーで B を %s → 右に打てる",
+    async (close, action) => {
+      await selectBInTree(true, close);
+      await userEvent.keyboard(
+        action === "Enter" ? "{Enter}" : "{Control>}{Enter}{/Control}",
+      );
+      await waitFor(() => {
+        expect(useEditorStore.getState().editor?.getText()).toBe("start");
+        expect(useEditorStore.getState().rightEditor?.getText()).toBe("other");
+      });
+      await nextFrame();
+      await nextFrame();
+      await userEvent.keyboard("X");
+      expect(useEditorStore.getState().rightEditor!.getText()).toContain("X");
+      expect(useEditorStore.getState().editor!.getText()).toBe("start");
+    },
+  );
+
+  it.each(["焦点だけ", "打鍵", "変換開始", "Enter", "貼り付け", "元に戻す"])(
+    "ツリーで Ctrl+Enter を押し、右を読み込む間に左で%s",
+    async (action) => {
+      const { left } = await selectBInTree(false);
+      if (action === "元に戻す") left.commands.insertContent("X");
+      const { started, release } = holdNextLoad();
+      try {
+        await userEvent.keyboard("{Control>}{Enter}{/Control}");
+        await waitFor(() => expect(started).toHaveBeenCalled());
+        left.view.focus();
+        expect(document.activeElement).toBe(left.view.dom);
+        expect(useEditorSessionStore.getState().focusRequests[1]).toBe(true);
+        if (action === "打鍵") await userEvent.keyboard("X");
+        if (action === "Enter") {
+          await userEvent.keyboard("{Enter}");
+          expect(left.state.doc.childCount).toBe(2);
+        }
+        if (action === "貼り付け") {
+          const clipboardData = new DataTransfer();
+          clipboardData.setData("text/plain", "P");
+          left.view.dom.dispatchEvent(
+            new ClipboardEvent("paste", {
+              clipboardData,
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+          expect(left.getText()).toContain("P");
+        }
+        if (action === "元に戻す") {
+          await userEvent.keyboard("{Control>}z{/Control}");
+          expect(left.getText()).toBe("start");
+        }
+        if (action === "変換開始") {
+          left.view.dom.dispatchEvent(
+            new CompositionEvent("compositionstart", { bubbles: true }),
+          );
+          left.view.dom.dispatchEvent(
+            new CompositionEvent("compositionend", { bubbles: true }),
+          );
+        }
+      } finally {
+        release();
+      }
+      await waitFor(() =>
+        expect(useEditorStore.getState().rightEditor?.getText()).toBe("other"),
+      );
+      const right = useEditorStore.getState().rightEditor!;
+      await nextFrame();
+      await nextFrame();
+      await userEvent.keyboard("Y");
+      if (action === "焦点だけ") {
+        expect(right.getText()).toContain("Y");
+        expect(left.getText()).toBe("start");
+      } else {
+        expect(left.getText()).toContain(action === "打鍵" ? "XY" : "Y");
+        expect(right.getText()).toBe("other");
+      }
+    },
+  );
+
+  it("読み込み中にチャットで打ち始めたら、完了後の文字もチャットに入る", async () => {
+    const chat = render(<ChatInput onSend={async () => true} />);
+    const input = await chat.findByRole("textbox");
+    expect(input.isContentEditable).toBe(true);
+    const { started, release } = holdNextLoad();
+
+    useEditorSessionStore.getState().requestEditorFocus(0);
+    const loading = mountPane();
+    try {
+      await waitFor(() => expect(started).toHaveBeenCalled());
+      input.focus();
+      await userEvent.keyboard("A");
+      expect(input.textContent).toBe("A");
+    } finally {
+      release();
+    }
+    const { editor } = await loading;
+    await nextFrame();
+    await nextFrame();
+    expect(useEditorSessionStore.getState().focusRequests[0]).toBe(false);
+    expect(document.activeElement).toBe(input);
+    await userEvent.keyboard("B");
+    expect(input.textContent).toBe("AB");
+    expect(editor.state.doc.textContent).toBe("start");
+  });
+
+  it("場面を切り替えて戻ると、焦点を受け取った本文の元の位置に打てる", async () => {
+    const other = { ...SCENE, id: "scene-other" };
+    const scenes = [SCENE, other];
+    useTreeStore.setState({ nodes: scenes, scenes });
+    const { editor, pm, rerender } = await mountPane();
+    editor.commands.setTextSelection(3);
+    rerender(pane(other.id));
+    await waitFor(() => {
+      expect(editor.state.doc.textContent).toBe("other");
+      expect(editor.isEditable).toBe(true);
+    });
+    rerender(pane(SCENE_ID));
+    useEditorSessionStore.getState().requestEditorFocus(0);
+    await waitFor(() => expect(document.activeElement).toBe(pm));
+    await userEvent.keyboard("X");
+    expect(editor.state.doc.textContent).toBe("stXart");
+  });
+
+  it("ほかの欄へ移らなければ、開いた場面の本文にそのまま打てる", async () => {
+    useEditorSessionStore.getState().requestEditorFocus(0);
+    const { editor, pm } = await mountPane();
+    await waitFor(() => expect(document.activeElement).toBe(pm));
+    await userEvent.keyboard("X");
+    expect(editor.state.doc.textContent).toContain("X");
+  });
+});
 
 describe("EditorPane の autosave と editor focus（実 Chromium）", () => {
   it("対照（web・window.grimodex なし）：autosave が走っても fence を取らず、focus が残って続きが入る", async () => {
