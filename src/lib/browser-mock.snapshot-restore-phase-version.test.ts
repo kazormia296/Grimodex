@@ -123,6 +123,18 @@ describe("browser mock: phase versions after project restore", () => {
     return result.noOp;
   }
 
+  it("再作成が返す版で直後の保存ができる", async () => {
+    await update(1);
+    await update(2);
+    await mutate("phase.delete", { expectedVersion: 3 });
+    const reply = await mutate("phase.create", { entryId, version: 2 });
+    const written = await version();
+    expect(written).toBeGreaterThan(3);
+    expect(reply).toMatchObject({ version: written });
+    await update(Number(written));
+    expect(await version()).toBe(Number(written) + 1);
+  });
+
   it("restore_advances_phase_version_past_recorded_history", async () => {
     await update(1);
     expect(await version()).toBe(2);

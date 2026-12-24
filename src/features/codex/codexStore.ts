@@ -22,6 +22,7 @@ import type {
 import { CodexVersionConflictError } from "./occ";
 import { isCodexContextModeHiddenFromAi } from "./context/codexVisibilityPolicy";
 import { registerEntryBaseContextMode } from "./phaseExclusion";
+import { clearUnverifiedPhaseList } from "./phaseStore";
 import {
   beginEntryExclusion,
   clearEntryUnverified,
@@ -60,6 +61,7 @@ import {
 import {
   captureMutationAuthority,
   isCurrentMutationAuthority,
+  type MutationAuthority,
   runAuthoritativeMutation,
 } from "@/features/concurrency/mutationAuthority";
 import {
@@ -342,6 +344,17 @@ function entryCount(id: string): number {
 function recordWrite(id: string) {
   writeCount++;
   entryCounts.set(id, entryCount(id) + 1);
+}
+
+function recordDeletion(
+  id: string,
+  authority: MutationAuthority,
+  receipt: CanonicalWriteReceipt | undefined,
+) {
+  recordWrite(id);
+  if (receipt && isCurrentMutationAuthority(authority)) {
+    clearUnverifiedPhaseList(id);
+  }
 }
 
 function recordRows(entries: CodexEntry[], targets: CodexMatchRow[] = []) {
@@ -833,7 +846,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
                   baseVersion: captured.version,
                 },
               );
-              recordWrite(captured.id);
+              recordDeletion(captured.id, authority, deleted);
               if (deleted?.deletedStickies) {
                 stickies.rememberDeleted(
                   captured.id,
@@ -1406,7 +1419,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           collectLinks:
             !!before && !useGlobalHistoryStore.getState().isReplaying,
         });
-        recordWrite(id);
+        recordDeletion(id, authority, deletionReceipt);
         await get().loadEntries();
         removeDeletedTarget();
       } catch (e) {
@@ -1507,7 +1520,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
                 },
               );
               linkReceiptId = deleted?.linkSnapshot?.receiptId;
-              recordWrite(captured.id);
+              recordDeletion(captured.id, authority, deleted);
               if (deleted?.deletedStickies) {
                 stickies.rememberDeleted(
                   captured.id,

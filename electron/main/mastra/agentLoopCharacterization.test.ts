@@ -4,7 +4,8 @@ vi.mock("../../../src/features/chat/contextBuilder", () => ({
   ensureTokenizer: async () => undefined,
   countTokens: (text: string) => text.length,
 }));
-vi.mock("../../../src/features/chat/agent/toolTurnCache", () => ({
+vi.mock("../../../src/features/chat/agent/toolTurnCache.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../src/features/chat/agent/toolTurnCache.js")>()),
   beginAgentToolTurn: () => undefined,
 }));
 

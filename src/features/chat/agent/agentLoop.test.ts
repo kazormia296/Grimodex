@@ -220,6 +220,43 @@ describe("runAgentLoop", () => {
     },
   );
 
+  it.each([
+    { declared: true, error: undefined, timing: false },
+    { declared: true, error: "", timing: undefined },
+    { declared: true, error: "失敗", timing: undefined },
+    { declared: false, error: undefined, timing: undefined },
+  ])(
+    "停止前の成功だけ時点を伝える（宣言=$declared、エラー=$error）",
+    async ({ declared, error, timing }) => {
+      const name = "update_event";
+      const onToolComplete = vi.fn();
+      const executeTool = vi.fn(async () => toolResult({ name, error }));
+      const result = await runAgentLoop(
+        baseOptions({
+          tools: declared ? [tool(name)] : [],
+          sendToLLM: vi
+            .fn()
+            .mockResolvedValueOnce(toolUseResponse(name))
+            .mockResolvedValueOnce(endResponse()),
+          keepsAfterStop: () => true,
+          onToolComplete,
+          executeTool,
+        }),
+      );
+      expect(executeTool).toHaveBeenCalledTimes(declared ? 1 : 0);
+      expect(onToolComplete).toHaveBeenCalledOnce();
+      expect(onToolComplete.mock.calls[0][1]).toBe(timing);
+      expect(result.toolCallRecords[0]).toEqual({
+        name,
+        params: {},
+        resultSummary: declared
+          ? "ok"
+          : `Tool not available this turn: ${name}`,
+        tokensUsed: declared ? 5 : 0,
+      });
+    },
+  );
+
   it("does not start a new turn when aborted between turns", async () => {
     let aborted = false;
     const sendToLLM = vi

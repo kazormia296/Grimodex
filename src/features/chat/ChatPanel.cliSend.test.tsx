@@ -161,6 +161,12 @@ async function submit(draftKey = key) {
   return { input, editor, draft };
 }
 
+// 送信の結果（失敗の通知・画面の文・送信の回数）は非同期に届く。確かめる式は変えず、上限つきで待つ。
+// 既定の 1 秒は CI で足りないことがあるため、上限を明示する。
+function expectSettled(check: () => void) {
+  return vi.waitFor(check, { timeout: 10_000 });
+}
+
 it.each([
   "D2A_EGRESS_DENIED: profile-activation-stopped",
   "ENOENT",
@@ -174,15 +180,17 @@ it.each([
     },
   );
   const { input, editor, draft } = await submit();
-  expect(state().error).toBe(message);
-  expect(
-    screen.getByText(aiFailureText(message) ?? message),
-  ).toBeInTheDocument();
-  expect(toast.error).toHaveBeenCalledOnce();
-  expect(chatApi.addMessage).not.toHaveBeenCalled();
-  expect(state().messages).toEqual(history);
-  expect(state().streamingDraft).toBeNull();
-  expect(editor.getJSON()).toEqual(draft.doc);
+  await expectSettled(() => {
+    expect(state().error).toBe(message);
+    expect(
+      screen.getByText(aiFailureText(message) ?? message),
+    ).toBeInTheDocument();
+    expect(toast.error).toHaveBeenCalledOnce();
+    expect(chatApi.addMessage).not.toHaveBeenCalled();
+    expect(state().messages).toEqual(history);
+    expect(state().streamingDraft).toBeNull();
+    expect(editor.getJSON()).toEqual(draft.doc);
+  });
   fireEvent.blur(input);
   expect(readChatInputDraft(key)).toEqual(draft);
   expect(cliApi.sendCliChatStream).toHaveBeenCalledOnce();
@@ -230,17 +238,25 @@ function submitUnsupportedOpenCode() {
 
 it("OpenCode の送信が未対応の識別子で失敗した回は、文を出す", async () => {
   await submitUnsupportedOpenCode();
-  expect(state().error).toBe(opencodeUnsupportedText);
-  expect(screen.getByText(opencodeUnsupportedText)).toBeInTheDocument();
-  expect(toast.error).toHaveBeenCalledExactlyOnceWith(opencodeUnsupportedText);
+  await expectSettled(() => {
+    expect(state().error).toBe(opencodeUnsupportedText);
+    expect(screen.getByText(opencodeUnsupportedText)).toBeInTheDocument();
+    expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+      opencodeUnsupportedText,
+    );
+  });
 });
 
 it("OpenCode の送信が未対応の識別子で失敗した回は、入力欄と下書きを戻す", async () => {
   const { input, editor, draft } = await submitUnsupportedOpenCode();
+  await expectSettled(() => {
+    expect(state().error).toBe(opencodeUnsupportedText);
+    expect(editor.getJSON()).toEqual(draft.doc);
+  });
+  // 否定の確かめは、失敗の処理が済んだ後（上の待ちの後）に置く。
   expect(chatApi.addMessage).not.toHaveBeenCalled();
   expect(state().messages).toEqual(history);
   expect(state().streamingDraft).toBeNull();
-  expect(editor.getJSON()).toEqual(draft.doc);
   fireEvent.blur(input);
   expect(readChatInputDraft(key)).toEqual(draft);
 });
@@ -269,7 +285,10 @@ it("新しい会話の送信でセッションを作成した後の CLI の通�
   const { editor, draft, input } = await submit(
     chatInputDraftKey({ ...target, sessionId: null }),
   );
-  expect(state().activeSessionId).toBe("s1");
+  await expectSettled(() => {
+    expect(state().activeSessionId).toBe("s1");
+    expect(cliApi.sendCliChatStream).toHaveBeenCalledOnce();
+  });
   await act(async () => {
     vi.mocked(cliApi.sendCliChatStream).mock.calls[0][2].onError("ENOENT");
   });
@@ -277,14 +296,18 @@ it("新しい会話の送信でセッションを作成した後の CLI の通�
   expect(editor.getJSON()).toEqual(draft.doc);
   fireEvent.blur(input);
   expect(readChatInputDraft(key)).toEqual(draft);
+  expect(cliApi.sendCliChatStream).toHaveBeenCalledTimes(1);
 });
 
 it.each([false, true])(
   "会話を替えてから CLI の通知（turn 解放済み: %s）",
   async (released) => {
     const { editor, draft } = await submit();
-    expect(editor.isEmpty).toBe(true);
-    expect(readChatInputDraft(key)).toBeNull();
+    await expectSettled(() => {
+      expect(cliApi.sendCliChatStream).toHaveBeenCalledOnce();
+      expect(editor.isEmpty).toBe(true);
+      expect(readChatInputDraft(key)).toBeNull();
+    });
     act(() =>
       useChatStore.setState({
         activeSessionId: "s2",
@@ -304,23 +327,31 @@ it.each([false, true])(
     expect(readChatInputDraft(key)).toEqual(draft);
     act(() => useChatStore.setState({ activeSessionId: "s1" }));
     expect(editor.getJSON()).toEqual(draft.doc);
+    expect(cliApi.sendCliChatStream).toHaveBeenCalledTimes(1);
   },
 );
 
 it("CLI の通知の前に入力欄を閉じた回の状態", async () => {
   const { draft } = await submit();
+  await expectSettled(() =>
+    expect(cliApi.sendCliChatStream).toHaveBeenCalledOnce(),
+  );
   cleanup();
   await act(async () => {
     vi.mocked(cliApi.sendCliChatStream).mock.calls[0][2].onError("ENOENT");
   });
   expect(readChatInputDraft(key)).toEqual(draft);
   expect(state().messages).toEqual(history);
+  expect(cliApi.sendCliChatStream).toHaveBeenCalledTimes(1);
 });
 
 it.each(["追記", "別の稿", "削除", "全消去", "本文", "thinking", "停止"])(
   "受付から CLI の通知までに %s",
   async (event) => {
     const { editor } = await submit();
+    await expectSettled(() =>
+      expect(cliApi.sendCliChatStream).toHaveBeenCalledOnce(),
+    );
     const callbacks = vi.mocked(cliApi.sendCliChatStream).mock.calls[0][2];
     const other = {
       doc: { type: "doc", content: [{ type: "paragraph" }] },
@@ -343,6 +374,7 @@ it.each(["追記", "別の稿", "削除", "全消去", "本文", "thinking", "�
       cleanup();
       expect(readChatInputDraft(key)).toEqual(other);
     }
+    expect(cliApi.sendCliChatStream).toHaveBeenCalledTimes(1);
   },
 );
 
@@ -369,14 +401,25 @@ it.each(["auto", "app-server", "http"] as const)(
       new Error("ENOENT"),
     );
     const { editor, draft } = await submit();
-    expect(state().error).toBe("ENOENT");
-    if (transport === "auto") {
-      expect(editor.getJSON()).toEqual(draft.doc);
-      expect(state().messages).toEqual(history);
+    await expectSettled(() => {
+      expect(state().error).toBe("ENOENT");
+      if (transport === "auto") {
+        expect(editor.getJSON()).toEqual(draft.doc);
+        expect(state().messages).toEqual(history);
+      } else {
+        expect(editor.isEmpty).toBe(true);
+        expect(state().messages).toHaveLength(4);
+      }
+    });
+    // 送信は 1 回だけ。その経路の送信の口が 1 回呼ばれ、ほかの口は呼ばれていないことを確かめる。
+    if (transport === "http") {
+      expect(chatApi.sendChatMessageStream).toHaveBeenCalledOnce();
+      expect(codexAppApi.sendCodexAppTurn).not.toHaveBeenCalled();
     } else {
-      expect(editor.isEmpty).toBe(true);
-      expect(state().messages).toHaveLength(4);
+      expect(codexAppApi.sendCodexAppTurn).toHaveBeenCalledOnce();
+      expect(chatApi.sendChatMessageStream).not.toHaveBeenCalled();
     }
+    expect(cliApi.sendCliChatStream).not.toHaveBeenCalled();
   },
 );
 
@@ -421,7 +464,7 @@ it("CLI の 429 の上限で終わり、入力欄への戻しが断られた時�
   vi.useRealTimers();
   vi.mocked(cliApi.sendCliChatStream).mockResolvedValue(() => {});
   void state().sendMessage("質問B", undefined, { _onAccepted: vi.fn() });
-  await vi.waitFor(() =>
+  await expectSettled(() =>
     expect(cliApi.sendCliChatStream).toHaveBeenCalledTimes(5),
   );
   const prompt = vi.mocked(cliApi.sendCliChatStream).mock.calls[4][0].prompt;
@@ -446,7 +489,7 @@ it("CLI の失敗の後に会話が替わって中断し、入力欄への戻し
   expect(state().messages).toEqual(history);
   act(() => useChatStore.setState({ activeSessionId: "s1" }));
   void state().sendMessage("質問B", undefined, { _onAccepted: vi.fn() });
-  await vi.waitFor(() =>
+  await expectSettled(() =>
     expect(cliApi.sendCliChatStream).toHaveBeenCalledTimes(2),
   );
   const prompt = vi.mocked(cliApi.sendCliChatStream).mock.calls[1][0].prompt;
@@ -486,7 +529,10 @@ it.each(["同じ会話", "会話の変更", "追記"])(
     await act(async () => {
       fireEvent.submit(input.closest("form")!);
     });
-    expect(input).toHaveValue("");
+    await expectSettled(() => {
+      expect(input).toHaveValue("");
+      expect(cliApi.sendCliChatStream).toHaveBeenCalledOnce();
+    });
     if (event === "追記")
       fireEvent.change(input, { target: { value: "質問B" } });
     if (event === "会話の変更")
@@ -503,6 +549,7 @@ it.each(["同じ会話", "会話の変更", "追記"])(
     }
     expect(input).toHaveValue(event === "追記" ? "質問B" : " 質問A ");
     expect(state().messages).toHaveLength(event === "追記" ? 4 : 2);
+    expect(cliApi.sendCliChatStream).toHaveBeenCalledTimes(1);
   },
 );
 
@@ -520,10 +567,15 @@ it.each(["変更", "送信"])(
     await act(async () => {
       fireEvent.submit(input.closest("form")!);
     });
+    await expectSettled(() =>
+      expect(cliApi.sendCliChatStream).toHaveBeenCalledOnce(),
+    );
     act(() => useChatStore.setState({ activeSessionId: "s2" }));
     await act(async () => {
       vi.mocked(cliApi.sendCliChatStream).mock.calls[0][2].onError("ENOENT");
     });
+    // 2 回目の送信は「送信」の分岐の中だけ。ここまでで 1 回であることを確かめる。
+    expect(cliApi.sendCliChatStream).toHaveBeenCalledTimes(1);
     act(() => useChatStore.setState({ activeSessionId: "s1" }));
     expect(input).toHaveValue(" 質問A ");
     expect(readChatInputDraft(key)?.doc.content?.[0].content?.[0].text).toBe(
@@ -567,8 +619,12 @@ it("CLI の失敗の通知が受付より先に届き、保存値が欄の文と
   await act(async () => {
     fireEvent.click(screen.getByTestId("chat-send"));
   });
+  await expectSettled(() => {
+    expect(state().error).toBe("ENOENT");
+    expect(editor.getText()).toBe("質問A");
+  });
+  // 否定の確かめは、失敗の処理が済んだ後（上の待ちの後）に置く。
   expect(state().messages).toEqual(history);
-  expect(editor.getText()).toBe("質問A");
   await act(async () => {
     editor.commands.keyboardShortcut("Enter");
   });
@@ -590,7 +646,9 @@ it("CLI の 429 の上限で終わる回で、待つ間に入力欄へ新しい�
     )
     .mockRejectedValue(new Error("429"));
   const { editor } = await submit();
-  expect(cliApi.sendCliChatStream).toHaveBeenCalledTimes(1);
+  await expectSettled(() =>
+    expect(cliApi.sendCliChatStream).toHaveBeenCalledTimes(1),
+  );
   vi.useFakeTimers();
   await act(async () => {
     rejectFirst(new Error("429"));
@@ -629,6 +687,9 @@ it("CLI の失敗の後に会話が替わり、元の会話に下書きがあっ
       }),
   );
   const { input, editor } = await submit();
+  await expectSettled(() =>
+    expect(cliApi.sendCliChatStream).toHaveBeenCalledOnce(),
+  );
   const storedText = () =>
     readChatInputDraft(key)?.doc.content?.[0].content?.[0].text;
   act(() => {
@@ -647,4 +708,5 @@ it("CLI の失敗の後に会話が替わり、元の会話に下書きがあっ
   expect(state().messages).toEqual(history);
   expect(editor.getText()).toBe("質問C");
   expect(storedText()).toBe("質問B");
+  expect(cliApi.sendCliChatStream).toHaveBeenCalledTimes(1);
 });

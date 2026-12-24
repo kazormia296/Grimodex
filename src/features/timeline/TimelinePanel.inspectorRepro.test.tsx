@@ -67,6 +67,8 @@ vi.mock("@/features/codex/phaseResolver", () => ({
   computeGlobalSceneOrder: vi.fn(() => new Map()),
 }));
 vi.mock("@/features/codex/phaseStore", () => ({
+  clearUnverifiedPhaseList: () => undefined,
+  hasUnverifiedPhaseList: () => false,
   usePhaseStore: vi.fn((sel: (s: unknown) => unknown) =>
     sel({ phasesByEntry: {} }),
   ),

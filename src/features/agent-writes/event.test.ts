@@ -260,6 +260,18 @@ describe("event detail の AI 帰属焼込 (#2)", () => {
     h.currentProjectId = "p1";
   });
 
+  it("agentCreateEvent は作成の返事の版を onCreatedVersion に知らせる", async () => {
+    h.invoke.mockResolvedValueOnce({ ...writeResult, version: 7 });
+    const onCreatedVersion = vi.fn();
+    const created = await agentCreateEvent(
+      { requestId: "event-create-version", title: "作成" },
+      undefined,
+      onCreatedVersion,
+    );
+    expect(onCreatedVersion).toHaveBeenCalledExactlyOnceWith(7);
+    expect(created).toEqual({ id: "e1", title: "作成" });
+  });
+
   it("AI 経路 agentCreateEvent は detail に authorship マークを焼き込む", async () => {
     await agentCreateEvent({
       requestId: "event-detail-create",

@@ -21,6 +21,7 @@ type RecordingBackend = Parameters<
 >[0]["backend"];
 
 export interface ProductAgentRunRecording {
+  readonly recordingState?: "recording" | "unavailable";
   /** `registerIpcRouter` の `legacyRunRecording`。閉じている時は今と同じ `{ enabled: false }`。 */
   readonly legacyRunRecording: LegacyRunRecording;
   readonly approvalRecorder?: AgentRunApprovalPort & AgentRunResolver;
@@ -48,6 +49,7 @@ export interface ProductAgentRunRecordingOptions {
 }
 
 const closed: ProductAgentRunRecording = {
+  recordingState: "unavailable",
   legacyRunRecording: { enabled: false },
   shutdown: async () => undefined,
 };
@@ -175,6 +177,7 @@ export function createProductAgentRunRecording({
   }
 
   return {
+    recordingState: "recording",
     legacyRunRecording: {
       enabled: true,
       recorder: recording.recorder,

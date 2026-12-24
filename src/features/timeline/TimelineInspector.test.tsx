@@ -12,6 +12,8 @@ import {
 vi.mock("@/lib/tauri", () => ({ invoke: vi.fn() }));
 
 vi.mock("@/features/codex/phaseStore", () => ({
+  clearUnverifiedPhaseList: () => undefined,
+  hasUnverifiedPhaseList: () => false,
   usePhaseStore: vi.fn((sel: (s: unknown) => unknown) =>
     sel({ phasesByEntry: {} }),
   ),

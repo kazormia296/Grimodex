@@ -140,6 +140,42 @@ describe("Chat message retry persistence with real SQLite", () => {
     ]);
   });
 
+  it("本文なしの書込み行を再試行し、開き直しても前の返事と一行ずつ表示する", async () => {
+    const sessionId = "session-stopped-write";
+    sqliteHarness.seedSession!(sessionId);
+    await addMessage(sessionId, "assistant", "前の返事", {
+      id: "previous",
+      createdAt: "2026-07-30T00:00:00.000Z",
+      recordTimelapse: false,
+    });
+    const metadata = JSON.stringify({
+      stopped: true,
+      tool_calls: [
+        {
+          name: "update_event",
+          params: { title: "変更" },
+          resultSummary: "成功",
+          tokensUsed: 5,
+        },
+      ],
+    });
+    const options = {
+      id: "stopped-write",
+      metadata,
+      createdAt: "2026-07-30T00:00:00.001Z",
+      recordTimelapse: false,
+    };
+    await addMessage(sessionId, "assistant", "", options);
+    await addMessage(sessionId, "assistant", "", options);
+    sqliteHarness.reopen!();
+    const rows = await listMessages(sessionId);
+    expect(rows).toMatchObject([
+      { id: "previous", content: "前の返事" },
+      { id: options.id, role: "assistant", content: "", metadata },
+    ]);
+    expect(visibleChatRows(rows, false)).toEqual(rows);
+  });
+
   it("本文のない承認満了行を再試行しても重複せず、再読込後に一覧に残る", async () => {
     const sessionId = "session-approval-timeout";
     sqliteHarness.seedSession!(sessionId);

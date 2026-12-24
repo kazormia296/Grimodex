@@ -110,6 +110,7 @@ describe("IR を含まない tool 定義 module の静的試験", () => {
       "run_app_command",
       "propose_setting_change",
       "codex_state_history_list",
+      "author_declaration_summary",
     ]) {
       expect(M4_READ_TOOL_NAMES as readonly string[]).not.toContain(forbidden);
     }

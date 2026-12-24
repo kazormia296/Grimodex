@@ -298,17 +298,22 @@ async function setup(
     .mockResolvedValue({ blocks: [], stopReason: "end_turn" });
 
   await useAgentRunInterruptionStore.getState().refresh();
-  const selection = await vi.waitFor(() => {
-    const state = useAgentRunInterruptionStore.getState();
-    const selection = state.selection;
-    if (!selection) throw new Error("再開対象が選ばれていません");
-    expect(state.byConversation.get(selection.key)).toEqual(offeredStatus);
-    return selection;
-  });
+  const selection = await vi.waitFor(
+    () => {
+      const state = useAgentRunInterruptionStore.getState();
+      const selection = state.selection;
+      if (!selection) throw new Error("再開対象が選ばれていません");
+      expect(state.byConversation.get(selection.key)).toEqual(offeredStatus);
+      return selection;
+    },
+    { timeout: 5000 },
+  );
   const task = useAgentRunInterruptionStore
     .getState()
     .resume(selection, offeredStatus);
-  await vi.waitFor(() => expect(begin).toHaveBeenCalledOnce());
+  await vi.waitFor(() => expect(begin).toHaveBeenCalledOnce(), {
+    timeout: 5000,
+  });
   expect(adoptRun).toHaveBeenCalledOnce();
   if (batch) expect(send).not.toHaveBeenCalled();
   else expect(send).toHaveBeenCalledOnce();

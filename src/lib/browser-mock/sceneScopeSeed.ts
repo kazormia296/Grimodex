@@ -82,9 +82,10 @@ export interface SceneScopeBindingInput {
   sceneId: string;
   sceneIncarnationId: string;
   updatedAt: string;
+  version?: number;
 }
 
-/** production の narrative_scene_scope::source_token と同じ式（Unknown の既定値、version 1）。 */
+/** production の narrative_scene_scope::source_token と同じ式（Unknown の既定値）。 */
 export function sceneScopeBindingSourceToken(
   registry: Parameters<typeof registrySourceToken>[0],
   input: SceneScopeBindingInput,
@@ -100,7 +101,7 @@ export function sceneScopeBindingSourceToken(
     materialConstraint: DEFAULT_MATERIAL_CONSTRAINT,
     knowledgeHolder: READER,
     audience: READER,
-    version: 1,
+    version: input.version ?? 1,
     updatedAt: input.updatedAt,
   });
 }
@@ -125,6 +126,7 @@ export function seedSceneScopeBindings(
   projectId: string,
   sceneIds: readonly string[],
   updatedAt: string,
+  version = 1,
 ): void {
   const registry = initialSceneScopeRegistry();
   db.run(
@@ -150,7 +152,7 @@ export function seedSceneScopeBindings(
           project_id, scene_id, scene_incarnation_id, compatibility_marker,
           query_identity_json, material_constraint_json, knowledge_holder_json,
           audience_json, version, source_token, updated_at
-       ) VALUES (?, ?, ?, 'unknown', ?, ?, ?, ?, 1, ?, ?)
+       ) VALUES (?, ?, ?, 'unknown', ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(project_id, scene_id) DO NOTHING`,
       [
         projectId,
@@ -160,7 +162,9 @@ export function seedSceneScopeBindings(
         JSON.stringify(DEFAULT_MATERIAL_CONSTRAINT),
         JSON.stringify(READER),
         JSON.stringify(READER),
+        version,
         sceneScopeBindingSourceToken(registry, {
+          version,
           projectId,
           sceneId,
           sceneIncarnationId,

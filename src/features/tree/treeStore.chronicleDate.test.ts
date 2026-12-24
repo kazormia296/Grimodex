@@ -36,6 +36,8 @@ vi.mock("./api", () => ({
 }));
 
 vi.mock("@/features/codex/phaseStore", () => ({
+  clearUnverifiedPhaseList: () => undefined,
+  hasUnverifiedPhaseList: () => false,
   usePhaseStore: { getState: () => ({ recomputeSceneOrder: vi.fn() }) },
 }));
 

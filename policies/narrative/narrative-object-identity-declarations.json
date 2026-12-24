@@ -37,6 +37,16 @@
           "materialKind": "state-change",
           "keyTemplate": "codex-state-change:{change_id}",
           "sourceColumn": "codex_state_changes.change_id"
+        },
+        {
+          "materialKind": "plot-thread",
+          "keyTemplate": "plot-thread:{thread_id}",
+          "sourceColumn": "plot_threads.id"
+        },
+        {
+          "materialKind": "foreshadow",
+          "keyTemplate": "foreshadow:{foreshadow_id}",
+          "sourceColumn": "foreshadows.id"
         }
       ]
     }

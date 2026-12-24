@@ -24,6 +24,8 @@ vi.mock("@/features/tree/treeStore", () => ({
   useTreeStore: (select: (state: typeof h.tree) => unknown) => select(h.tree),
 }));
 vi.mock("@/features/codex/phaseStore", () => ({
+  clearUnverifiedPhaseList: () => undefined,
+  hasUnverifiedPhaseList: () => false,
   usePhaseStore: (select: (state: unknown) => unknown) =>
     select({ resolutionMode: "reading" }),
 }));

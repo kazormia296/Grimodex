@@ -10,6 +10,13 @@ export const PROTECTED_TOOLS: ReadonlyMap<string, string | null> = new Map(
   ).map(({ name, requiredPolicy }) => [name, requiredPolicy]),
 );
 
+/** 本文の提案（stage）と画面の操作（ui）。作者の停止で本文も予約も無い新しい行には残さない。 */
+export const PROPOSAL_AND_UI_TOOLS: ReadonlySet<string> = new Set(
+  AGENT_TOOL_MANIFEST.filter(
+    ({ effect }) => effect === "stage" || effect === "ui",
+  ).map(({ name }) => name),
+);
+
 /** Main verifies the token and the canonical input when the writer consumes it. */
 export function writeGrantFailure(
   name: string,

@@ -2,7 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 import type { ChatMessage } from "@/features/chat/chatTypes";
 import type { ChatTurnRuntime } from "./chatTurnRuntime";
 import type { ChatState } from "./chatStoreTypes";
-import { createTurnRecovery } from "./chatTurnRecovery";
+import {
+  createAuthorStopToolRecords,
+  createTurnRecovery,
+} from "./chatTurnRecovery";
 import { createChatTurnRuntime } from "./chatTurnRuntime";
 import {
   createTurnControl,
@@ -108,7 +111,10 @@ describe("createTurnRecovery", () => {
   });
 });
 
-function setupAgentRunRecovery(recorded = true) {
+function setupAgentRunRecovery(
+  recorded = true,
+  authorStop?: ReturnType<typeof createAuthorStopToolRecords>,
+) {
   const runtime = createChatTurnRuntime();
   const sessionId = "session-1";
   const userMessage = {
@@ -173,6 +179,7 @@ function setupAgentRunRecovery(recorded = true) {
   };
   const recovery = createTurnRecovery({
     runtime,
+    authorStop,
     turnId: "turn-1",
     workspaceIdentity: null,
     projectId: "project-1",
@@ -390,6 +397,38 @@ describe("AgentRun recovery hooks", () => {
       "finalized",
     ]);
   });
+
+  it.each([{}, { tool_calls: [] }])(
+    "本文なしの作者停止で元の記録が %j でも成功を含む列を保存する",
+    async (initial) => {
+      const authorStop = createAuthorStopToolRecords(
+        { aborted: true, stopCause: "author_stop" },
+        { savesStoppedTools: () => true, keepsAfterStopAllowed: () => true },
+      );
+      const call = {
+        name: "update_event",
+        params: { title: "変更" },
+        resultSummary: "成功",
+        tokensUsed: 3,
+      };
+      authorStop.noteCompletion(call, true);
+      const { recovery, assistantRow, assistantMessage, stoppedArgs } =
+        setupAgentRunRecovery(true, authorStop);
+      assistantRow.reserved = false;
+      assistantMessage.content = "";
+      assistantMessage.metadata = JSON.stringify(initial);
+      const args = stoppedArgs("author_stop");
+      await recovery.finalizeStoppedAgentTurnAfterTransport(args);
+      expect(assistantRow.persist).toHaveBeenCalledExactlyOnceWith(
+        assistantMessage.sessionId,
+        "",
+        expect.objectContaining({
+          metadata: expect.stringContaining(JSON.stringify([call])),
+        }),
+      );
+      expect(args.commitAssistantReplacement).not.toHaveBeenCalled();
+    },
+  );
 
   it("finalizes only after a retained retry saves successfully", async () => {
     const { recovery, runtime, sessionId, events } = setupAgentRunRecovery();

@@ -343,6 +343,33 @@ it.each([true, false])(
   },
 );
 
+it.each([
+  ["文", { text: "応答" }, true],
+  ["考え", { thinkingBlocks: [{ type: "thinking", thinking: "考え" }] }, true],
+  ["道具", { toolUseIds: ["other"] }, true],
+  ["空の応答", {}, false],
+  ["並列", null, false],
+  ["最後", null, false],
+] satisfies [string, Partial<Response> | null, boolean][])(
+  "U1 読みより後の出力：%s",
+  (label, later, expected) => {
+    const first = response();
+    if (label === "並列") first.toolUseIds.push("parallel");
+    const conversation = [first];
+    if (later)
+      conversation.push({
+        executionId: "later",
+        text: "",
+        thinkingBlocks: [],
+        toolUseIds: [],
+        results: [],
+        ...later,
+      });
+    const reads = collectResumeReads(conversation, [ledgerEntry("get_scene")]);
+    expect(reads?.[0].hasLaterOutput).toBe(expected);
+  },
+);
+
 it("台帳は応答 ID と toolUseId の両方で照合する", () => {
   expect(
     collectResumeReads(
@@ -367,6 +394,7 @@ it.each([
           {
             toolUseId: "c",
             unknownSource: false,
+            hasLaterOutput: false,
             basis: [{ sourceKind: "codex_entry", sourceId: "e", version: "1" }],
           },
         ],

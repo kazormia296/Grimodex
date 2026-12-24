@@ -834,6 +834,23 @@ describe("chatApi - session/message persistence", () => {
       expect(mockScheduleChatIndex).toHaveBeenCalledWith("msg-x");
     });
 
+    it("本文なしの書込み行は索引とタイムラプスに加えない", async () => {
+      mockScheduleChatIndex.mockClear();
+      vi.mocked(recordChatMessageAdd).mockClear();
+      mockInsertChain([{ id: "write", sessionId: "s1", role: "assistant" }]);
+      mockUpdateChain();
+      await addMessage("s1", "assistant", "", {
+        id: "write",
+        metadata: JSON.stringify({
+          stopped: true,
+          tool_calls: [{ name: "update_event" }],
+        }),
+        recordTimelapse: false,
+      });
+      expect(mockScheduleChatIndex).not.toHaveBeenCalled();
+      expect(recordChatMessageAdd).not.toHaveBeenCalled();
+    });
+
     it("does NOT schedule episodic index for system or empty messages", async () => {
       mockScheduleChatIndex.mockClear();
       mockInsertChain([{ id: "sys", sessionId: "s1", role: "system" }]);

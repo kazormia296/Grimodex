@@ -1,8 +1,15 @@
+import { beginEntryExclusion } from "./entryExclusion";
+
 /** phaseStore と送信の判定の両方が読むので、どちらにも置かない。 */
 const pending = new Set<{ id: string }>();
 const unverified = new Set<string>();
 // 保存を始めた回数。読み直しの間に始まって終わった保存も、段階ごとに見分けられる。
 const started = new Map<string, number>();
+
+/** 作成中の時期はまだ一覧にないため、項目に印を付ける。 */
+export function beginPhaseCreationExclusion(entryId: string): () => void {
+  return beginEntryExclusion(entryId);
+}
 
 export function beginPhaseExclusion(id: string): () => void {
   const change = { id };

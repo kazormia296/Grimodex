@@ -50,6 +50,39 @@ function waitForAbort(signal: AbortSignal): Promise<AgentApprovalBeginResult> {
 }
 
 describe("agentApprovalRuns", () => {
+  it("画面からは main 用の待ちを開始できず、その後 main が開始できる", async () => {
+    const runs = setup();
+    const open = vi.fn(async () => approved);
+    expect(runs.holdForMain(run, call, open)).toBe(true);
+    await expect(runs.begin(call)).resolves.toEqual(unavailable);
+    expect(open).not.toHaveBeenCalled();
+    expect(runs.hold(run, call, open)).toBe(false);
+    await expect(runs.beginFromMain(call)).resolves.toEqual(approved);
+    expect(open).toHaveBeenCalledTimes(1);
+  });
+
+  it("画面用に預けた待ちは main が断られた後も画面から開始できる", async () => {
+    const runs = setup();
+    const open = vi.fn(async () => approved);
+    expect(runs.hold(run, call, open)).toBe(true);
+    await expect(runs.beginFromMain(call)).resolves.toEqual(unavailable);
+    expect(open).not.toHaveBeenCalled();
+    await expect(runs.begin(call)).resolves.toEqual(approved);
+    expect(open).toHaveBeenCalledTimes(1);
+  });
+
+  it("reserve で確保した待ちは画面だけが開始できる", async () => {
+    const runs = setup();
+    const reservation = runs.reserve(run, call)!;
+    expect(
+      reservation.attach(change.interactionId, Promise.resolve(approved)),
+    ).toBe(true);
+    await expect(runs.beginFromMain(call)).resolves.toEqual(unavailable);
+    expect(reservation.hasBegun()).toBe(false);
+    await expect(runs.begin(call)).resolves.toEqual(approved);
+    expect(reservation.hasBegun()).toBe(true);
+  });
+
   it.each([
     ["stopped", "cancelled"],
     ["interrupted", "suspended"],

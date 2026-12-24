@@ -2,7 +2,6 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
-  useMemo,
   useRef,
   useState,
 } from "react";
@@ -13,6 +12,7 @@ import i18next from "@/lib/i18n";
 import {
   stagingPanes,
   useProseStagingStore,
+  type PendingProseProposal,
 } from "@/features/agent-writes/proseStagingStore";
 import type {
   ReproposalNotice,
@@ -23,6 +23,7 @@ import {
   agentAcceptProseStage,
   agentDiscardProseStage,
   loadLatestProposedProse,
+  loadProposedProseById,
 } from "@/features/agent-writes/prose";
 import {
   isProseDeferred,
@@ -33,12 +34,17 @@ import {
   isAutoApplyUnapplied,
   isHeadlessAppliable,
   isProposalStale,
+  setAutoApplyUnapplied,
 } from "@/features/agent-writes/autoAcceptGate";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { saveDocument, saveScene } from "@/features/editor/editorSaveRegistry";
-import { documentKeyForEditor } from "@/features/editor/document/documentKey";
+import {
+  documentKeyForEditor,
+  type DocumentKey,
+} from "@/features/editor/document/documentKey";
 import {
   awaitCoordinatedDocumentMutationsForDocuments,
+  currentDocumentMutationSettled,
   DocumentQuiescenceLimitError,
   hasPendingCoordinatedDocumentMutation,
   isExclusiveDocumentLeaseActive,
@@ -57,7 +63,10 @@ import {
 } from "@/hooks/useAutoSave";
 import { useTabStore, type GroupIndex } from "@/features/editor/tabStore";
 import { debugLog, errorDetail } from "@/lib/debugLog";
-import { externalDocumentStateKey } from "@/features/concurrency/externalWriteStore";
+import {
+  externalDocumentStateKey,
+  useExternalWriteStore,
+} from "@/features/concurrency/externalWriteStore";
 import {
   captureMutationAuthority,
   isCurrentMutationAuthority,
@@ -86,6 +95,49 @@ import { isReorderActiveInEditor } from "../reorder/ReorderInteractionExtension"
 
 const SAVE_WAIT_MS = REPROPOSAL_PRIORITY_MS;
 const state = useProseStagingStore.getState;
+
+function sceneOpen(sceneId: string) {
+  return Array.from(stagingPanes).some((p) => p.sceneId === sceneId);
+}
+
+function pendingOccupied() {
+  const { pending } = state();
+  return (
+    pending &&
+    (sceneOpen(pending.sceneId) ||
+      useInlineAiStore.getState().stagingId === pending.stagingId)
+  );
+}
+
+// 帯中も直接保存で確定した同じ稿の予約だけを除き、失敗や保持は数える。
+function hasUnsavedProse(key: DocumentKey, dedicated: boolean) {
+  return (
+    useEditorSessionStore.getState().isDocumentDirty(key) ||
+    hasPendingOrFailedAutoSaveForDocument(key, dedicated)
+  );
+}
+
+function replacementBaseMoved(
+  editor: Editor,
+  base: ProseMirrorNode | null,
+  isSplit: boolean,
+) {
+  return (
+    base !== null &&
+    !(isSplit
+      ? areSplitInlineAiDocumentsEqual(editor.state.doc, base)
+      : editor.state.doc.eq(base))
+  );
+}
+
+function warnLoadFailure(error: unknown) {
+  debugLog.warn("proseStaging", "proposal 再ロードに失敗", errorDetail(error));
+}
+
+function discard(proposal: PendingProseProposal) {
+  setAutoApplyUnapplied(proposal.stagingId, true);
+  state().discardHead(proposal);
+}
 
 interface InlineAiDiffApi {
   showProvidedText: (
@@ -154,7 +206,17 @@ export function useAgentProseStaging(
   paneGroup = groupIndex,
 ) {
   const pending = useProseStagingStore((s) => s.pending);
-  const pane = useRef<StagingPane>({ sceneId, isRecipient: false });
+  const queueVersion = useProseStagingStore((s) => s.queueVersion);
+  const pane = useRef<StagingPane & { visit: number }>({
+    sceneId,
+    isRecipient: false,
+    visit: 0,
+  });
+  const shownRef = useRef<PendingProseProposal | null>(null);
+  const decidedRef = useRef<PendingProseProposal | null>(null);
+  const promoting = useRef(false);
+  const blockedLatest = useRef<(() => void) | null>(null);
+  const [reevalTick, reeval] = useState(0);
   const clearPending = useProseStagingStore((s) => s.clear);
   const enqueue = useProseStagingStore((s) => s.enqueue);
   const { showProvidedText } = diffApi;
@@ -163,22 +225,34 @@ export function useAgentProseStaging(
   const stagedBase = useRef<ReturnType<typeof captureStagedProse>>(null);
   // 見送った提案は、同じ場面を開いている間は表示の経路に入れない。
   const dedicated = stagedProse !== undefined;
-  const skipForGrid = useMemo(() => {
-    const skipped = new Set<string>();
-    return (stagingId: string) => {
-      if (!dedicated || !sceneId) return false;
-      if (isGridBeatPending(sceneId)) skipped.add(stagingId);
-      return skipped.has(stagingId);
-    };
-  }, [dedicated, sceneId]);
-  const deferredInScene = useRef(new Set<string>());
+  const skipForGrid = useCallback(
+    (stagingId: string) => {
+      if (!sceneId) return false;
+      if (dedicated && isGridBeatPending(sceneId))
+        state().hideInScene(sceneId, stagingId);
+      return state().gate[sceneId]?.hidden.has(stagingId) ?? false;
+    },
+    [dedicated, sceneId],
+  );
   useLayoutEffect(() => {
     const current = pane.current;
     stagingPanes.add(current);
     return () => {
-      deferredInScene.current = new Set();
       stagingPanes.delete(current);
+      if (sceneId && !sceneOpen(sceneId)) {
+        const s = state();
+        if (s.pending?.sceneId === sceneId) s.returnToHead(s.pending);
+        const shown = shownRef.current;
+        if (shown && shown !== decidedRef.current && s.gate[sceneId])
+          s.returnToHead(shown);
+        s.resetScene(sceneId);
+      }
+      shownRef.current = decidedRef.current = null;
+      blockedLatest.current = null;
+      failedAttempt.current = null;
       state().receiver?.update(current, true);
+      // 再取得する保持には同じ pane を渡し、以前の照合だけを区別する。
+      current.visit++;
     };
   }, [sceneId]);
   const uncertain = useInlineAiStore(
@@ -195,7 +269,8 @@ export function useAgentProseStaging(
       toast.dismiss(STAGED_PROSE_UNKNOWN_NOTICE_ID);
     };
   }, [uncertain]);
-  const idle = useInlineAiStore((s) => s.status === "idle");
+  const status = useInlineAiStore((s) => s.status);
+  const idle = status === "idle";
   const failedAttempt = useRef<{
     editor: Editor;
     pending: NonNullable<typeof pending>;
@@ -222,6 +297,166 @@ export function useAgentProseStaging(
     state().receiver?.update(pane.current);
   });
 
+  // 採否や延期を伴わない終了では、同じ場面を開き直すまで先頭で待つ。
+  useEffect(() => {
+    const shown = shownRef.current;
+    if (!idle || !shown || applying.current !== null) return;
+    if (shown !== decidedRef.current && state().gate[shown.sceneId]) {
+      state().hideInScene(shown.sceneId, shown.stagingId);
+      state().returnToHead(shown);
+      setAutoApplyUnapplied(shown.stagingId, true);
+    }
+    shownRef.current = decidedRef.current = null;
+  }, [idle, applyingSession]);
+
+  useEffect(() => {
+    if (
+      !sceneId ||
+      !isRecipient ||
+      promoting.current ||
+      applying.current !== null
+    )
+      return;
+    const s = state();
+    const gate = s.gate[sceneId];
+    if (gate?.paused) return;
+    const head = s.peekHead(sceneId);
+    // 相手の表示開始でも枠は空く。差分が閉じたら、列を優先して一度だけ読み直す。
+    if (!s.pending && status === "idle" && blockedLatest.current) {
+      const resume = blockedLatest.current;
+      blockedLatest.current = null;
+      if (!head) resume();
+    }
+    if (!head) return;
+    if (
+      s.pending?.sceneId === sceneId &&
+      gate?.waiting === s.pending.stagingId
+    ) {
+      discard(s.pending);
+      reeval((n) => n + 1);
+      return;
+    }
+    const visit = pane.current.visit;
+    const waiting = gate?.waiting === head.stagingId;
+    const key = documentKeyForEditor("scene", sceneId);
+    const blocked = (editor: Editor) =>
+      editor.isDestroyed ||
+      hasPendingCoordinatedDocumentMutation(key) ||
+      hasUnsavedProse(key, dedicated) ||
+      hasExternalEditConflictForStateKey(externalDocumentStateKey(key)) ||
+      isEditorComposing(editor) ||
+      isBeatStreaming(editor) ||
+      isReorderActiveInSameDocument(editor);
+    const canPromote = () =>
+      visit === pane.current.visit &&
+      pane.current.isRecipient &&
+      acceptsStaging(sceneId, groupIndex, useTabStore.getState()) &&
+      useInlineAiStore.getState().status === "idle" &&
+      !pendingOccupied() &&
+      !state().gate[sceneId]?.paused &&
+      state().peekHead(sceneId) === head &&
+      !skipForGrid(head.stagingId);
+    if (!canPromote()) return;
+    let changed = false;
+    if (waiting) {
+      if (s.queue[sceneId].length > 1) {
+        discard(head);
+        reeval((n) => n + 1);
+        return;
+      }
+      // 受取画面が替わると置換元の稿を比べられない。開き直すまで列に残す。
+      if (head.mode === "replace")
+        return setAutoApplyUnapplied(head.stagingId, true);
+      // 保存待ちで始まった期限は延ばさない。列へ戻った後は保存を発行せず、
+      // 待ちが解けた時にだけ通常の先頭の照合に戻す。
+      if (!editor || editor.isDestroyed) return;
+      if (blocked(editor)) {
+        const saved = currentDocumentMutationSettled(key);
+        const wake = () =>
+          queueMicrotask(() => {
+            if (changed) return;
+            // 打鍵ごとには描画しない。新たな保存が始まればその決着を待つ。
+            if (
+              saved ||
+              hasPendingCoordinatedDocumentMutation(key) ||
+              !blocked(editor)
+            )
+              reeval((n) => n + 1);
+          });
+        if (saved) {
+          void saved.then(wake);
+          return () => {
+            changed = true;
+          };
+        }
+        const peers = sameDocumentEditors(editor);
+        const dom = editor.view.dom;
+        for (const peer of peers) peer.on("transaction", wake);
+        dom.addEventListener("compositionend", wake);
+        const off = [
+          subscribeExclusiveDocumentLease(key, wake),
+          subscribeBeatStreamEnd(editor, wake),
+          useExternalWriteStore.subscribe(wake),
+          useEditorSessionStore.subscribe(wake),
+          subscribeAutoSaveUnsavedState(wake),
+        ];
+        return () => {
+          changed = true;
+          for (const peer of peers) peer.off("transaction", wake);
+          dom.removeEventListener("compositionend", wake);
+          for (const unsubscribe of off) unsubscribe();
+        };
+      }
+    }
+
+    const authority = captureMutationAuthority(
+      getCurrentProjectId(),
+      getCurrentProjectId,
+    );
+    promoting.current = true;
+    void (async () => {
+      let failed = false;
+      try {
+        const row = await loadProposedProseById(head.stagingId, {
+          projectId: authority.projectId,
+          sceneId,
+        });
+        if (!isCurrentMutationAuthority(authority) || !canPromote()) return;
+        if (waiting) {
+          if (!editor || state().queue[sceneId].length > 1 || blocked(editor))
+            return;
+          if (failedAttempt.current?.pending.stagingId === head.stagingId)
+            failedAttempt.current = null;
+        }
+        if (!row) s.removeHead(sceneId);
+        else s.commitHead(sceneId, row);
+      } catch (error) {
+        failed = true;
+        debugLog.warn("proseStaging", "提案の照合に失敗", errorDetail(error));
+      } finally {
+        promoting.current = false;
+        // 照合の途中で届いた変化だけは、読込の例外でも一度評価する。
+        if (!failed || changed) reeval((n) => n + 1);
+      }
+    })();
+    return () => {
+      changed = true;
+    };
+  }, [
+    sceneId,
+    isRecipient,
+    groupIndex,
+    skipForGrid,
+    editor,
+    dedicated,
+    isSplit,
+    pending,
+    status,
+    queueVersion,
+    reevalTick,
+    applyingSession,
+  ]);
+
   /**
    * シーンの最新 proposed 行を diff UI へ乗せる。mount 時と accept/reject
    * 完了後のチェーンが共用する (判定の食い違い防止)。
@@ -242,33 +477,67 @@ export function useAgentProseStaging(
    * 変わっていなくても suppress しない — 次に試すのは再起動の後の drain。
    */
   const surfaceLatestProposal = useCallback(
-    async (
+    async function surface(
       targetSceneId: string,
       isCancelled?: () => boolean,
       notice?: ReproposalNotice,
-    ): Promise<void> => {
-      const deferred = deferredInScene.current;
-      const load = () => loadLatestProposedProse(targetSceneId, [...deferred]);
+    ): Promise<void> {
+      const visit = pane.current.visit;
+      const authority = captureMutationAuthority(
+        getCurrentProjectId(),
+        getCurrentProjectId,
+      );
       const cancelled = () =>
         isCancelled?.() ||
-        deferred !== deferredInScene.current ||
+        visit !== pane.current.visit ||
+        !isCurrentMutationAuthority(authority) ||
         notice?.cancelled();
-      const isDeferredHere = (stagingId: string) => {
-        if (!deferred.has(stagingId)) return false;
-        if (state().pending?.stagingId === stagingId) {
-          clearPending();
-        }
+      const retryWhenIdle = () => {
+        if (notice || pane.current.sceneId !== targetSceneId) return;
+        blockedLatest.current = () => {
+          if (cancelled()) return;
+          void surface(targetSceneId, isCancelled).catch(warnLoadFailure);
+        };
+      };
+      const occupied = () => {
+        if (notice) return false;
+        if (state().peekHead(targetSceneId)) return true;
+        if (!pendingOccupied()) return false;
+        if (state().pending?.sceneId !== targetSceneId) retryWhenIdle();
         return true;
       };
-      const projectId = getCurrentProjectId();
+      if (occupied()) return;
+      const hidden = () => state().gate[targetSceneId]?.hidden;
+      const load = () =>
+        loadLatestProposedProse(targetSceneId, Array.from(hidden() ?? []));
+      const isDeferredHere = (stagingId: string) => {
+        if (!hidden()?.has(stagingId)) return false;
+        const p = state().pending;
+        if (p?.stagingId === stagingId) state().returnToHead(p);
+        return true;
+      };
+      const { projectId } = authority;
       const proposal = await load();
       if (cancelled()) return;
       if (!proposal) return notice?.release("no-target");
-      if (
-        isDeferredHere(proposal.stagingId) ||
-        useInlineAiStore.getState().status !== "idle"
-      )
+      if (isDeferredHere(proposal.stagingId))
         return notice?.release("suppressed");
+      const ai = useInlineAiStore.getState();
+      if (ai.status !== "idle") {
+        // 初読中に別場面の差分が出ると、相手の pending は既に空いている。
+        if (
+          ai.status === "diffShown" &&
+          ai.activeEditorGroup !== null &&
+          ai.activeEditorGroup !== pane.current.groupIndex &&
+          !isSceneDisplayedInGroup(
+            targetSceneId,
+            ai.activeEditorGroup,
+            useTabStore.getState(),
+          )
+        )
+          retryWhenIdle();
+        return notice?.release("suppressed");
+      }
       if (
         isHeadlessAppliable(proposal) &&
         !isAutoApplyUnapplied(proposal.stagingId) &&
@@ -332,9 +601,10 @@ export function useAgentProseStaging(
       ) {
         return;
       }
-      enqueue(notice ? { ...fresh, receipt: notice.receipt } : fresh);
+      if (!occupied())
+        enqueue(notice ? { ...fresh, receipt: notice.receipt } : fresh);
     },
-    [clearPending, enqueue, skipForGrid],
+    [enqueue, skipForGrid],
   );
 
   useEffect(() => {
@@ -345,11 +615,7 @@ export function useAgentProseStaging(
         notice?.release("load-failed");
         // reject を握って unhandled rejection を防ぐ。取りこぼしても次回
         // mount / accept 後チェーンで再ロードされる。
-        debugLog.warn(
-          "proseStaging",
-          "proposal 再ロードに失敗",
-          errorDetail(e),
-        );
+        warnLoadFailure(e);
       });
     };
     surface(() => cancelled);
@@ -393,19 +659,35 @@ export function useAgentProseStaging(
         !skipForGrid(pending.stagingId)
       );
     };
-    if (!canConsumePending() || !editor) return hold?.skipDisplay(!!editor);
-    if (deferredInScene.current.has(pending.stagingId)) {
-      hold?.release("suppressed");
-      clearPending();
-      return;
-    }
-    if (!idle || useInlineAiStore.getState().status !== "idle") {
-      if (useInlineAiStore.getState().stagingId !== pending.stagingId)
+    let attempting = false;
+    const consumable = canConsumePending();
+    const ai = useInlineAiStore.getState();
+    if (!consumable || !idle || ai.status !== "idle") {
+      if (
+        !attempting &&
+        ai.stagingId !== pending.stagingId &&
+        state().pending === pending
+      ) {
+        // 同じ画面で生成の終了を待つ再提示は、引渡し先を保つ。
+        state().returnToHead(pending, consumable && ai.status === "generating");
         hold?.release("suppressed");
+      }
       return;
     }
+    if (state().gate[sceneId]?.paused) {
+      state().returnToHead(pending);
+      return hold?.release("suppressed");
+    }
+    if (!editor) return hold?.skipDisplay(false);
 
     const { stagingId, text, mode, replaceFrom, replaceTo } = pending;
+    const rememberShown = () => {
+      if (useInlineAiStore.getState().stagingId === stagingId) {
+        shownRef.current = pending;
+        decidedRef.current = null;
+      }
+      state().resetStreak(pending);
+    };
     const originalRange =
       mode === "replace" && replaceFrom != null && replaceTo != null
         ? { from: replaceFrom, to: replaceTo }
@@ -423,18 +705,25 @@ export function useAgentProseStaging(
                 ? editor.state.selection.from
                 : editor.state.doc.content.size,
           };
-      if (hold) hold.show(() => showProvidedText(text, options));
-      else void showProvidedText(text, options);
+      const show = () => {
+        const started = showProvidedText(text, options);
+        if (typeof started === "boolean") {
+          if (started) rememberShown();
+          return started;
+        }
+        return started.then((ok) => {
+          if (ok) rememberShown();
+          return ok;
+        });
+      };
+      if (hold) hold.show(show);
+      else void show();
       return;
     }
 
     const key = documentKeyForEditor("scene", sceneId);
-    // 帯中も直接保存で確定した同じ稿の予約だけを除き、失敗や保持は数える。
-    const hasUnsaved = () =>
-      useEditorSessionStore.getState().isDocumentDirty(key) ||
-      hasPendingOrFailedAutoSaveForDocument(key, !!stagedProse);
+    const hasUnsaved = () => hasUnsavedProse(key, !!stagedProse);
     let cancelled = false;
-    let attempting = false;
     let deferredByBeat = false;
     let replacementBase: ProseMirrorNode | null = null;
     // 並べ替えの途中に届いた置換の、届いた時の本文（並べ替えの後の比べ直しにだけ使う）。
@@ -466,18 +755,35 @@ export function useAgentProseStaging(
         }
       },
     );
+    const reportFailure = () => {
+      state().failStreak(sceneId);
+      state().markWaiting(pending);
+      const paused = state().gate[sceneId].paused;
+      if (paused && state().pending === pending) state().returnToHead(pending);
+      toast.error(
+        i18next.t(
+          paused
+            ? "inlineAi.proposalSavePaused"
+            : "inlineAi.proposalSaveNotConfirmed",
+        ),
+      );
+    };
     const expire = () => {
+      if (state().pending !== pending) return;
       hold?.release("expired");
       attempting = false;
       replacementBase = null;
       if (state().pending === pending) clearPending();
-      toast.error(i18next.t("inlineAi.proposalSaveNotConfirmed"));
+      state().returnToHead(pending);
+      reportFailure();
+    };
+    const startWait = () => {
+      if (waiting) return;
+      waiting = true;
+      waitTimer = setTimeout(() => settle(expire), SAVE_WAIT_MS);
     };
     const replacementMoved = () =>
-      replacementBase !== null &&
-      !(isSplit
-        ? areSplitInlineAiDocumentsEqual(editor.state.doc, replacementBase)
-        : editor.state.doc.eq(replacementBase));
+      replacementBaseMoved(editor, replacementBase, isSplit);
     const isCurrent = () =>
       !cancelled &&
       !editor.isDestroyed &&
@@ -487,7 +793,9 @@ export function useAgentProseStaging(
         isSceneDisplayedInBothGroups(sceneId, useTabStore.getState()));
     const finish = (started: boolean) => {
       if (stoppedByPriority) return;
-      attempting = false;
+      attempting = waiting = false;
+      clearTimeout(waitTimer);
+      if (started && state().pending === pending) rememberShown();
       hold?.release(started ? "shown" : "show-failed");
       if (started && state().pending === pending) {
         failedAttempt.current = null;
@@ -500,7 +808,7 @@ export function useAgentProseStaging(
         // 置換は座標で当てるので、本文が変わった後に出し直すと別の箇所を指す。
         // ここで手放し、場面を開き直したときに読み直す。画面の切替や分割の
         // 終わりでも出し直さない。
-        if (state().pending === pending) clearPending();
+        if (state().pending === pending) discard(pending);
       } else if (deferredByBeat) {
         if (!isBeatStreaming(editor)) retry();
       } else if (!started && isCurrent()) {
@@ -523,6 +831,7 @@ export function useAgentProseStaging(
     const tryShow = (settled = false) => {
       if (attempting || cancelled) return;
       if (!isCurrent()) return hold?.release("scope-changed");
+      if (state().gate[sceneId]?.paused) return;
       // 保存の待ちの後の比べ直しは、並べ替えの途中でも先に行う。待ちの間に本文の順が動いていれば範囲が古い。
       if (settled && replacementMoved()) return finish(false);
       // 並べ替えの途中（分割の相手の画面を含む）は出さない。終わった次の変化で改めて試みる。
@@ -555,6 +864,7 @@ export function useAgentProseStaging(
       if (busy) {
         if (isExclusiveDocumentLeaseActive(key)) return;
         attempting = true;
+        startWait();
         replacementBase = originalRange ? editor.state.doc : null;
         const authority = captureMutationAuthority(
           getCurrentProjectId(),
@@ -661,14 +971,19 @@ export function useAgentProseStaging(
             attempting = false;
             tryShow();
           });
-        waiting = true;
-        waitTimer = setTimeout(() => settle(expire), SAVE_WAIT_MS);
+        startWait();
         const saving = saveDocument(key, canSave, { prepare: true });
         if (hold) hold.saving = saving;
         void saving
           .then(saved, (error) =>
             settle(() => {
               hold?.release("save-failed");
+              if (
+                isCurrent() &&
+                !replacementMoved() &&
+                !isReorderActiveInSameDocument(editor)
+              )
+                reportFailure();
               handleError(error);
             }),
           )
@@ -734,10 +1049,7 @@ export function useAgentProseStaging(
     stagedProse,
   ]);
 
-  // 単一スロット pending は同一シーン複数 blocked のうち 1 件しか保持
-  // できない。accept/reject 完了後に次の proposed 行をチェーンで surface し、
-  // ユーザーが順に処理できるようにする (diffApi.accept / rejectOrAbort は
-  // 同期で inline-AI store を idle に戻すため、直後に surface 判定できる)。
+  // 採否の後、場面の列が空なら DB に残る提案を照合する。
   const surfaceNextInChain = useCallback(
     (isCurrent?: () => boolean) => {
       if (!sceneId || isCurrent?.() === false) return;
@@ -788,7 +1100,7 @@ export function useAgentProseStaging(
   const beginDecision = useCallback(
     (stagingId: string) => {
       const { sessionId, activeEditor } = useInlineAiStore.getState();
-      const deferred = deferredInScene.current;
+      const visit = pane.current.visit;
       const key = pane.current.projection?.keyRef.current;
       const authority = captureMutationAuthority(
         getCurrentProjectId(),
@@ -802,7 +1114,7 @@ export function useAgentProseStaging(
             current.sessionId === sessionId &&
             current.activeEditor === activeEditor &&
             diffApi.getActiveStagingId() === stagingId &&
-            deferredInScene.current === deferred &&
+            pane.current.visit === visit &&
             pane.current.projection?.keyRef.current === key &&
             isCurrentMutationAuthority(authority)
           );
@@ -834,6 +1146,12 @@ export function useAgentProseStaging(
           enqueue,
           useInlineAiStore.getState().stagedProseUncertain,
         );
+        if (
+          result !== "unknown" &&
+          result !== "retry" &&
+          shownRef.current === base.proposal
+        )
+          decidedRef.current = base.proposal;
         if (useInlineAiStore.getState().sessionId === base.sessionId) {
           useInlineAiStore.setState({
             stagedProseUncertain: result === "unknown",
@@ -860,6 +1178,7 @@ export function useAgentProseStaging(
             err,
           );
           toast.info(i18next.t("inlineAi.proposalAlreadyFinalized"));
+          decidedRef.current = shownRef.current;
           diffApi.rejectOrAbort();
           surfaceNextInChain();
           return;
@@ -868,6 +1187,7 @@ export function useAgentProseStaging(
         return;
       }
       if (!isCurrent()) return;
+      decidedRef.current = shownRef.current;
       diffApi.accept();
       surfaceNextInChain();
     } finally {
@@ -899,6 +1219,7 @@ export function useAgentProseStaging(
         console.warn("[proseStaging] discard finalize failed", err);
       }
       if (!isCurrent()) return;
+      decidedRef.current = shownRef.current;
       diffApi.rejectOrAbort();
       surfaceNextInChain();
     } finally {
@@ -920,10 +1241,10 @@ export function useAgentProseStaging(
     const stagingId = diffApi.getActiveStagingId();
     if (!stagingId) return;
 
-    const deferred = deferredInScene.current;
+    const visit = pane.current.visit;
     const release = beginApplying(sessionId);
     const isCurrent = () =>
-      deferred === deferredInScene.current &&
+      visit === pane.current.visit &&
       useInlineAiStore.getState().sessionId === sessionId;
     try {
       try {
@@ -932,19 +1253,22 @@ export function useAgentProseStaging(
         if (isCurrent()) toast.error(i18next.t("inlineAi.deferFailed"));
         return;
       }
-      if (deferred !== deferredInScene.current) return;
-      deferred.add(stagingId);
+      if (visit !== pane.current.visit || !sceneId) return;
+      state().hideInScene(sceneId, stagingId);
       if (!isCurrent()) return;
-      // 閉じた直後は、同じ場面に積まれていた差分も開かない。
-      if (state().pending?.sceneId === sceneId) {
-        clearPending();
+      const queued = state().pending;
+      if (queued?.sceneId === sceneId) state().returnToHead(queued);
+      const shown = shownRef.current;
+      if (shown?.stagingId === stagingId) {
+        decidedRef.current = shown;
+        state().returnToHead(shown);
       }
       diffApi.rejectOrAbort();
       toast.success(i18next.t("inlineAi.deferDone"));
     } finally {
       release();
     }
-  }, [clearPending, diffApi, editor, sceneId, beginApplying]);
+  }, [diffApi, editor, sceneId, beginApplying]);
 
   const isApplyingStagedProse = useInlineAiStore(
     (s) => applyingSession !== null && s.sessionId === applyingSession,

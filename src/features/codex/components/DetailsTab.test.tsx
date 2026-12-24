@@ -173,6 +173,8 @@ vi.mock("../phaseStore", () => {
   const usePhaseStore = (selector: (state: typeof phaseState) => unknown) =>
     selector(phaseState);
   return {
+    clearUnverifiedPhaseList: () => undefined,
+    hasUnverifiedPhaseList: () => false,
     usePhaseStore: Object.assign(usePhaseStore, {
       getState: () => phaseState,
     }),

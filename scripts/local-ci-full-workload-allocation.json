@@ -101,7 +101,7 @@
     },
     {
       "path": "electron/scripts/product-journey-harness.mjs",
-      "sha256": "022c097afed68adeda9947e6f4fbcd27060fd9cb5a993c9e2faa2f25c8f4b475"
+      "sha256": "c0e0da632611f5e2491c2b53439f8a122952779bdc090a4749eaef6b573301b2"
     },
     {
       "path": "electron/scripts/product-journey-catalog.mjs",

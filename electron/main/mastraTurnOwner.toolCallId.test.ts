@@ -207,6 +207,7 @@ function fixture(calls: Call[], options: FixtureOptions = {}) {
       writerSessionId: "writer",
       currentSceneId: "scene",
       chatMessageId: "message",
+      userMessageId: "user",
       messages: [
         { role: "system", content: "system" },
         { role: "user", content: "start" },

@@ -25,7 +25,11 @@ fn new_db() -> anyhow::Result<Database> {
     Ok(db)
 }
 
-fn mutate(db: &Database, operation: &str, mut fields: Value) -> anyhow::Result<()> {
+fn mutate(db: &Database, operation: &str, fields: Value) -> anyhow::Result<()> {
+    write(db, operation, fields).map(|_| ())
+}
+
+fn write(db: &Database, operation: &str, mut fields: Value) -> anyhow::Result<Value> {
     let request = Uuid::new_v4().to_string();
     let event = Uuid::new_v4().to_string();
     fields["operation"] = json!(operation);
@@ -43,8 +47,7 @@ fn mutate(db: &Database, operation: &str, mut fields: Value) -> anyhow::Result<(
             "authorityRoute": "human-direct", "caller": "human-ui",
             "controls": ["runtime-policy", "actor-context", "typed-writer", "occ", "change-event", "change-feed"]
         }))?,
-    )?;
-    Ok(())
+    )
 }
 
 fn create_phase(db: &Database) -> anyhow::Result<()> {
@@ -158,6 +161,46 @@ fn restore(db: &Database, id: &str) -> anyhow::Result<bool> {
     )?;
     assert_eq!(heads.len(), 1);
     Ok(apply_project_snapshot_restore(db, payload(db, id)?)?.no_op)
+}
+
+#[test]
+fn recreate_phase_after_two_restores_uses_the_written_version() -> anyhow::Result<()> {
+    let db = new_db()?;
+    snapshot(&db, "empty")?;
+    let created = write(&db, "phase.create", json!({"phaseId":"phase", "entryId":"entry"}))?;
+    assert_eq!(created["version"], 0);
+    for base in 0..3 {
+        update(&db, base)?;
+    }
+    snapshot(&db, "saved")?;
+    delete(&db, 3)?;
+    restore(&db, "saved")?;
+    let stale = version(&db, "phase")?;
+    restore(&db, "empty")?;
+    let reply = write(&db, "phase.create", json!({"phaseId":"phase", "entryId":"entry", "version":4}))?;
+    let recreated = version(&db, "phase")?;
+    assert_eq!(reply["version"], recreated);
+    for base in recreated..stale.max(recreated + 1) {
+        update(&db, base)?;
+    }
+    let saved = || db.execute("SELECT version, label FROM codex_entry_phases WHERE id='phase'", &[], "all");
+    let before = saved()?;
+    let result = update(&db, stale);
+    assert!(recreated > stale, "{recreated} <= {stale}; save: {result:?}");
+    assert_eq!(result.unwrap_err().to_string(), "phase version conflict");
+    assert_eq!(saved()?, before);
+    Ok(())
+}
+
+#[test]
+fn recreate_phase_counts_only_integer_versions_in_this_project() -> anyhow::Result<()> {
+    let db = new_db()?;
+    create_phase(&db)?;
+    delete(&db, 1)?;
+    db.execute("INSERT INTO codex_entry_phases(id,entry_id,version) VALUES ('other','entry','invalid')", &[], "run")?;
+    create_phase(&db)?;
+    assert!(version(&db, "phase")? > 1);
+    Ok(())
 }
 
 fn saved_phase() -> anyhow::Result<Database> {

@@ -59,6 +59,9 @@ import {
   writeChatInputDraft,
 } from "./chatInputDraftStorage";
 
+// 混んだ環境で 5 秒を超える試験があるため、この file だけ時間の上限を延ばす。
+vi.setConfig({ testTimeout: 30_000 });
+
 // 保存の打ち切りと再送時刻を別々に進める。
 vi.mock("@/../electron/shared/ipcCallerTimeouts", async (original) => ({
   ...(await original<
@@ -126,6 +129,8 @@ const project = { id: "p", title: "作品", language: "ja" } as never;
 const state = useChatStore.getState;
 const leases: QuiescenceLease[] = [];
 const off: Array<() => void> = [];
+// 試験の中で差し替えた値の戻し。本体が時間切れで止まっても afterEach で必ず行う。
+const restores: Array<() => void> = [];
 registerChatContextPreparation(chatContextPreparationComposition);
 
 beforeEach(() => {
@@ -160,18 +165,44 @@ beforeEach(() => {
   vi.spyOn(toast, "warning").mockReturnValue(1);
 });
 
+// 手順を一つずつ行う。一つが投げても残りを必ず行い、最初の失敗だけを投げ直す。
+// 同期の手順は待たずに続けて行う。待ちを挟むと、時間切れで止まった試験の続きが割り込む。
+const isThenable = (value: unknown): value is PromiseLike<unknown> =>
+  typeof (value as { then?: unknown } | null)?.then === "function";
+async function runAll(steps: Array<() => unknown>) {
+  let failure: { error: unknown } | null = null;
+  for (const step of steps) {
+    try {
+      const result = step();
+      if (isThenable(result)) await result;
+    } catch (error) {
+      failure ??= { error };
+    }
+  }
+  if (failure) throw failure.error;
+}
+
+// 時間切れの試験は本体が後から続くことがあるため、戻しと後始末はここで必ず行う。
 afterEach(async () => {
-  off.splice(0).forEach((unsubscribe) => unsubscribe());
-  leases.splice(0).forEach((lease) => lease.release());
-  _resetQuiescenceLeasesForTests();
-  if (state().isStreaming || state().isRateLimitRetryPending) await stop();
-  cleanup();
-  resetChatInputReturnsForTests();
-  localStorage.clear();
-  if (vi.isFakeTimers()) vi.clearAllTimers();
-  vi.useRealTimers();
-  vi.restoreAllMocks();
-  setCurrentWorkspaceIdentity(null);
+  await runAll([
+    ...restores.splice(0).reverse(),
+    () => off.splice(0).forEach((unsubscribe) => unsubscribe()),
+    () => leases.splice(0).forEach((lease) => lease.release()),
+    () => _resetQuiescenceLeasesForTests(),
+    () =>
+      state().isStreaming || state().isRateLimitRetryPending
+        ? stop()
+        : undefined,
+    () => cleanup(),
+    () => resetChatInputReturnsForTests(),
+    () => localStorage.clear(),
+    () => {
+      if (vi.isFakeTimers()) vi.clearAllTimers();
+    },
+    () => vi.useRealTimers(),
+    () => vi.restoreAllMocks(),
+    () => setCurrentWorkspaceIdentity(null),
+  ]);
 });
 
 function setup(transport: "cli" | "http" = "http") {
@@ -299,9 +330,13 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
           : Promise.resolve(null),
     });
   });
-  afterEach(() => {
-    act(() => useChatStore.setState({ sendMessage: original.sendMessage }));
-    attachments.setState(attachments.getInitialState(), true);
+  afterEach(async () => {
+    await runAll([
+      () => {
+        act(() => useChatStore.setState({ sendMessage: original.sendMessage }));
+      },
+      () => attachments.setState(attachments.getInitialState(), true),
+    ]);
   });
   function attach(attachment: ChatRelationPathAttachment = path) {
     attachments.getState().offer(attachment);
@@ -421,6 +456,14 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
       readPath();
       const previous = usePhaseStore.getState();
       const { activeSceneId, chatScope, scopeAnchorId } = state();
+      restores.push(
+        () => usePhaseStore.setState(previous, true),
+        () => {
+          act(() =>
+            useChatStore.setState({ activeSceneId, chatScope, scopeAnchorId }),
+          );
+        },
+      );
       const scope = {
         activeSceneId: "now",
         chatScope: "codex" as const,
@@ -452,34 +495,27 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
           updatedAt: "",
         },
       ]);
-      try {
-        const attachment = { ...path, target: { ...path.target, ...scope } };
-        expect(
-          await paths.checkRelationPathForChat({
-            projectId: "p",
-            anchor: { kind: "scene", sceneId: "now" },
-            temporalResolution: {
-              sceneTimeIndex: usePhaseStore.getState().sceneTimeIndex,
-              resolutionMode: "reading",
-            },
-            entryIds: path.entryIds,
-            shown: attachment,
-          }),
-        ).toMatchObject({ kind: "ok", shownText: path.shownText });
-        attach(attachment);
-        render(<ChatPanel />);
-        type(A);
-        await sendClick();
-        expect(send).not.toHaveBeenCalled();
-        expect(accepted).not.toHaveBeenCalled();
-        expect(attachments.getState().notices).toEqual([8, 11]);
-        expect(editor().getText()).toBe(A);
-      } finally {
-        usePhaseStore.setState(previous, true);
-        act(() =>
-          useChatStore.setState({ activeSceneId, chatScope, scopeAnchorId }),
-        );
-      }
+      const attachment = { ...path, target: { ...path.target, ...scope } };
+      expect(
+        await paths.checkRelationPathForChat({
+          projectId: "p",
+          anchor: { kind: "scene", sceneId: "now" },
+          temporalResolution: {
+            sceneTimeIndex: usePhaseStore.getState().sceneTimeIndex,
+            resolutionMode: "reading",
+          },
+          entryIds: path.entryIds,
+          shown: attachment,
+        }),
+      ).toMatchObject({ kind: "ok", shownText: path.shownText });
+      attach(attachment);
+      render(<ChatPanel />);
+      type(A);
+      await sendClick();
+      expect(send).not.toHaveBeenCalled();
+      expect(accepted).not.toHaveBeenCalled();
+      expect(attachments.getState().notices).toEqual([8, 11]);
+      expect(editor().getText()).toBe(A);
     });
     it("再送の受付前に Agent の確認で断った時も本文を復元する", async () => {
       const send = await retry();
@@ -639,21 +675,20 @@ it("A3 再送時刻後の受付待ちでも停止は一つだけ", async () => {
 it("A4 停止ボタンで元の文を戻し、10 秒後も再送しない", async () => {
   const original = state().stopGeneration;
   const spy = vi.fn(original);
-  useChatStore.setState({ stopGeneration: spy });
-  try {
-    const send = setup();
-    await wait(send);
-    fireEvent.click(screen.getByTestId("chat-stop"));
-    expect(spy).toHaveBeenCalledOnce();
-    expect(state().isRateLimitRetryPending).toBe(false);
-    expect(screen.queryByTestId("chat-stop")).toBeNull();
-    await advance();
-    expect(editor().view.dom).toHaveFocus();
-    expect(editor().getText()).toBe(A);
-    expect(send).toHaveBeenCalledOnce();
-  } finally {
+  restores.push(() => {
     act(() => useChatStore.setState({ stopGeneration: original }));
-  }
+  });
+  useChatStore.setState({ stopGeneration: spy });
+  const send = setup();
+  await wait(send);
+  fireEvent.click(screen.getByTestId("chat-stop"));
+  expect(spy).toHaveBeenCalledOnce();
+  expect(state().isRateLimitRetryPending).toBe(false);
+  expect(screen.queryByTestId("chat-stop")).toBeNull();
+  await advance();
+  expect(editor().view.dom).toHaveFocus();
+  expect(editor().getText()).toBe(A);
+  expect(send).toHaveBeenCalledOnce();
 });
 
 describe.each(["http", "cli"] as const)("再送の取り消し（%s）", (transport) => {

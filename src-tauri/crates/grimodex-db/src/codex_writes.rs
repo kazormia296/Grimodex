@@ -988,6 +988,19 @@ fn phase_create(
     let now = optional_string(&payload.fields, "createdAt")?
         .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
     crate::narrative_extraction::ensure_phase_id_available(conn, &phase_id)?;
+    let requested = optional_i64(&payload.fields, "version")?.unwrap_or(0);
+    let version = if requested > 0 {
+        // 画面は削除した版の次を指定する。
+        crate::restore_version::RestoreTable::Phases.recreate(
+            conn,
+            &payload.project_id,
+            &phase_id,
+            None,
+            requested - 1,
+        )?
+    } else {
+        requested
+    };
     conn.execute(
         "INSERT INTO codex_entry_phases
             (id, entry_id, anchor_node_id, label, summary_override,
@@ -1001,15 +1014,12 @@ fn phase_create(
             optional_string(&payload.fields, "summaryOverride")?,
             optional_string(&payload.fields, "contentOverride")?,
             optional_string(&payload.fields, "contextModeOverride")?,
-            optional_i64(&payload.fields, "version")?.unwrap_or(0),
+            version,
             now,
         ],
     )?;
     replace_phase_overrides(conn, &phase_id, &payload.project_id, &payload.fields)?;
-    Ok((
-        phase_id,
-        optional_i64(&payload.fields, "version")?.unwrap_or(0),
-    ))
+    Ok((phase_id, version))
 }
 
 fn replace_phase_overrides(

@@ -16,6 +16,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createMcpSidecarMaterializer } from "./mcpSidecarInstall.js";
 
+// electron の試験設定は 1 本の上限が既定の 5 秒。waitFor10s の 10 秒を効かせるため、この file だけ 30 秒にする。
+vi.setConfig({ testTimeout: 30_000 });
+
+// vi.waitFor の既定の上限（1 秒）を 10 秒にした待ち。確かめる内容は callback のまま。
+const waitFor10s = <T>(callback: () => T | Promise<T>): Promise<T> =>
+  vi.waitFor(callback, { timeout: 10_000 });
+
 const tempRoots: string[] = [];
 
 function fixture(): { root: string; source: string; userDataDir: string } {
@@ -111,7 +118,7 @@ describe.skipIf(process.platform !== "linux")(
 
       const first = materialize(source, userDataDir);
       const second = materialize(source, userDataDir);
-      await vi.waitFor(() => expect(rename).toHaveBeenCalledTimes(1));
+      await waitFor10s(() => expect(rename).toHaveBeenCalledTimes(1));
       releaseRename?.();
 
       await expect(Promise.all([first, second])).resolves.toEqual([

@@ -177,7 +177,7 @@ afterEach(() => {
   resetWorkspaceLifecycleProjectionForTest();
   useWorkspaceStore.setState(useWorkspaceStore.getInitialState());
   useTabStore.setState(useTabStore.getInitialState());
-  useProseStagingStore.getState().clear();
+  useProseStagingStore.setState(useProseStagingStore.getInitialState(), true);
   publishCurrentProjectId(null);
 });
 

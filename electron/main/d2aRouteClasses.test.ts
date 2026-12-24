@@ -1,5 +1,5 @@
 // NIR-1 DA-1 ST3 (K3/2 "restricted 下の route 区分"): the five publication route
-// classes, the 51-command own-data-read ledger, the generic-SQL early
+// classes, the 52-command own-data-read ledger, the generic-SQL early
 // classification, and the Main -> Native own-data-read classification.
 //
 // The own-data-read opening is a single switch (`D2A_OWN_DATA_READ_OPEN`, true
@@ -70,7 +70,7 @@ vi.mock("./windows.js", () => ({
 
 const { registerIpcRouter } = await import("./ipc.js");
 
-/** K3/2 "区分の構成": the 51 own-data-read commands, by group. */
+/** K3/2 "区分の構成": the 52 own-data-read commands, by group. */
 const OWN_DATA_READ_BY_GROUP = {
   search: [
     "fts_search",
@@ -133,6 +133,7 @@ const OWN_DATA_READ_BY_GROUP = {
     "narrative_maintenance_stale_proposal_scenes",
   ],
   chronicleRecordComparison: ["chronicle_event_record_comparison"],
+  authorDeclarationSummary: ["author_declaration_summary"],
   structureHealth: [
     "narrative_structure_health_list",
     "narrative_structure_health_detail",
@@ -241,15 +242,15 @@ describe("own-data-read ledger (K3/2 区分の構成)", () => {
     expect(route(command), command).toBe("own-data-read");
   });
 
-  it("holds exactly the 51 confirmed commands, each a real NAPI command", () => {
+  it("holds exactly the 52 confirmed commands, each a real NAPI command", () => {
     const ledgers = d2aRouteLedgersForTest();
-    expect(OWN_DATA_READ_COMMANDS).toHaveLength(51);
-    expect(new Set(OWN_DATA_READ_COMMANDS).size).toBe(51);
+    expect(OWN_DATA_READ_COMMANDS).toHaveLength(52);
+    expect(new Set(OWN_DATA_READ_COMMANDS).size).toBe(52);
     expect([...ledgers.ownDataRead].sort()).toEqual(
       [...OWN_DATA_READ_COMMANDS].sort(),
     );
     expect(Object.values(OWN_DATA_READ_BY_GROUP).map((g) => g.length)).toEqual([
-      7, 4, 9, 2, 2, 3, 2, 6, 13, 1, 2,
+      7, 4, 9, 2, 2, 3, 2, 6, 13, 1, 1, 2,
     ]);
     for (const command of OWN_DATA_READ_COMMANDS) {
       expect(Object.hasOwn(NAPI_COMMANDS, command), command).toBe(true);
@@ -906,6 +907,23 @@ describe("gate: own-data-read with the opening on", () => {
     ).toThrow(DENIED("unclassified"));
   });
 
+  it("requires Main identity for the declaration summary only while restricted", async () => {
+    const command = "author_declaration_summary";
+    const unrestricted = await createProfileEgressGate(backend(false), open);
+    expect(() => unrestricted.assertInvoke(command, {})).not.toThrow();
+    const gate = await createProfileEgressGate(backend(true), open);
+    const callerIdentity = gate.issueCallerIdentity(11);
+    expect(() => gate.assertInvoke(command, {})).toThrow(
+      DENIED("own-data-read"),
+    );
+    expect(() => gate.assertInvoke(command, { callerIdentity })).not.toThrow();
+    expect(() =>
+      gate.assertInvoke(command, {
+        callerIdentity: { ...callerIdentity, callerId: "forged" },
+      }),
+    ).toThrow(DENIED("unclassified"));
+  });
+
   it("passes ledger commands and own-data SQL with a Main-issued identity", async () => {
     const gate = await createProfileEgressGate(backend(true), open);
     const callerIdentity = gate.issueCallerIdentity(11);
@@ -1011,6 +1029,9 @@ describe("gate: own-data-read with the opening on", () => {
       expect(() => gate.assertInvoke("fts_search", args)).toThrow(
         DENIED("own-data-read"),
       );
+      expect(() =>
+        gate.assertInvoke("author_declaration_summary", args),
+      ).toThrow(DENIED("own-data-read"));
       expect(() => gate.assertInvoke("trash_bin_list", args)).toThrow(
         DENIED("own-data-read"),
       );

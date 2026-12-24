@@ -25,6 +25,8 @@ import * as chatApi from "@/features/chat/chatApi";
 import type { ChatMessage } from "@/features/chat/chatTypes";
 import { getTokenEstimatorFamily } from "@/features/chat/contextBuilder";
 import { useAiSettingsStore } from "@/features/chat/store";
+import { AiVisibilityUnconfirmedError } from "@/features/codex/context/codexExclusionCheck";
+import { prepareResumeContext } from "./chatAgentResumeContext";
 import { isWriteRestrictedByLicense } from "@/features/license/gate";
 import { invokeAgentRunResume } from "@/lib/agentRunResumeApi";
 import { debugLog, errorDetail } from "@/lib/debugLog";
@@ -250,6 +252,9 @@ export async function resumeAgentRun(
   let adopted: ReturnType<typeof adoptTurnAgentRun> | undefined;
   let restoreRows: (() => void) | undefined;
   let saving = false;
+  let visibilityStop: AiVisibilityUnconfirmedError | undefined;
+  const stopVisibility = () =>
+    (visibilityStop ??= new AiVisibilityUnconfirmedError());
   try {
     set({ isStreaming: true, agentProgress: null, agentContinuation: null });
     if (shouldAbortTurn()) return;
@@ -507,7 +512,12 @@ export async function resumeAgentRun(
     });
     if (batch) assistantRow.observeText(observedText);
     const batcher = createAgentTextBatcher((text) => {
-      if (shouldAbortTurn()) return;
+      if (
+        authorStop.dropsPendingText() ||
+        !coordinator.isCurrent(control) ||
+        !canContinue()
+      )
+        return;
       set((current) => ({
         messages: current.messages.map((message) =>
           message.id === reply.id
@@ -523,56 +533,110 @@ export async function resumeAgentRun(
           (await fetchRequiredProjectContext(projectId)).language ?? "ja";
         assertTurnAuthority();
         const input = [...history, userMessage];
-        prepared = await prepareChatContext({
-          requestId: operationId,
-          purpose: "send",
-          privacy: "private",
-          projectId,
-          sessionId: chatSessionId,
-          activeSceneId: turn.activeSceneId ?? "",
-          activeProjectId: projectId,
-          effectiveSceneId: turn.effectiveSceneId,
-          chatScope: state.chatScope,
-          scopeAnchorId: state.scopeAnchorId,
-          threadFocus: state.threadFocusOverride,
-          mode: "agent",
-          agentToolsAvailable: true,
-          route,
-          budget: resolveContextPreparationBudget({
-            mode: "agent",
-            route,
-            inputOverheadTokens: estimateContextInputOverhead({
-              route,
-              messages: input,
-              tools,
-            }),
-          }),
-          messages: input,
-          omitUnboundedConversationContext: true,
-          outgoingUserMessage: origin.content,
-          commandInstruction: turn.commandInstruction ?? undefined,
-          mentionedSceneIds: turn.mentionedSceneIds,
-          mentionedCodexIds: turn.mentionedCodexIds,
-          inputPinnedEntryIds: state.inputPinnedEntryIds,
-          excludedAutoEntryIds: state.excludedAutoEntryIds,
-          sessionStableCodexIds: state.sessionStableCodexIds,
-          sessionStableContextInitialized:
-            state.sessionStableContextInitialized,
-          includeBodies: state.includeBodies,
-          includeMapBoard: state.includeMapBoard,
-          mapBoardId: state.mapBoardId,
-          trackRecallPromote: false,
-          allowSceneRecallSeedFallback: false,
-        });
-        assertTurnAuthority();
-        const { injectionExposure } = prepared;
-        if (injectionExposure) {
+        const buildContext = () =>
+          prepareResumeContext(
+            { projectId, sceneId: turn.effectiveSceneId },
+            () => {
+              const current = get();
+              return prepareChatContext({
+                requestId: operationId,
+                purpose: "send",
+                privacy: "private",
+                projectId,
+                sessionId: chatSessionId,
+                activeSceneId: turn.activeSceneId ?? "",
+                activeProjectId: projectId,
+                effectiveSceneId: turn.effectiveSceneId,
+                chatScope: state.chatScope,
+                scopeAnchorId: state.scopeAnchorId,
+                threadFocus: state.threadFocusOverride,
+                mode: "agent",
+                agentToolsAvailable: true,
+                route,
+                budget: resolveContextPreparationBudget({
+                  mode: "agent",
+                  route,
+                  inputOverheadTokens: estimateContextInputOverhead({
+                    route,
+                    messages: input,
+                    tools,
+                  }),
+                }),
+                messages: input,
+                omitUnboundedConversationContext: true,
+                outgoingUserMessage: origin.content,
+                commandInstruction: turn.commandInstruction ?? undefined,
+                mentionedSceneIds: turn.mentionedSceneIds,
+                mentionedCodexIds: turn.mentionedCodexIds,
+                inputPinnedEntryIds: current.inputPinnedEntryIds,
+                excludedAutoEntryIds: current.excludedAutoEntryIds,
+                sessionStableCodexIds: current.sessionStableCodexIds,
+                sessionStableContextInitialized:
+                  current.sessionStableContextInitialized,
+                includeBodies: current.includeBodies,
+                includeMapBoard: current.includeMapBoard,
+                mapBoardId: current.mapBoardId,
+                trackRecallPromote: false,
+                allowSceneRecallSeedFallback: false,
+              });
+            },
+            assertTurnAuthority,
+          );
+        const recordInjection = (
+          exposure: NonNullable<typeof prepared>["injectionExposure"],
+        ) =>
+          exposure &&
           agentRun.checkpoint({
             kind: "injection",
-            ...injectionExposure,
+            ...exposure,
             generation: claim.version,
           });
-        }
+        let context = await buildContext().catch(async (error) => {
+          if (
+            !(error instanceof AiVisibilityUnconfirmedError) ||
+            shouldAbortTurn()
+          )
+            throw error;
+          visibilityStop = error;
+          const receipt = await recordInjection({
+            items: [],
+            unrecorded: false,
+          });
+          if (receipt !== "recorded")
+            debugLog.warn("ChatStore", "再開時の注入の記録が未確認です");
+          throw error;
+        });
+        assertTurnAuthority();
+        prepared = context.prepared;
+        const pendingBatch = batch?.phase === "batch";
+        // 保留がある時は到着だけを通知し、親に送る組み直しで項目を記録する。
+        void recordInjection(
+          pendingBatch && prepared.injectionExposure
+            ? { items: [], unrecorded: false }
+            : prepared.injectionExposure,
+        );
+        const fullyInjectedIds = new Set(prepared.fullyInjectedIds);
+        const sendAgentMessage: typeof chatApi.sendAgentMessage = async (
+          ...args
+        ) => {
+          if (visibilityStop) throw visibilityStop;
+          const allow = await context.confirm().catch(() => {
+            throw stopVisibility();
+          });
+          assertTurnAuthority();
+          args[17] = () => {
+            if (visibilityStop || !allow()) {
+              stopVisibility();
+              return false;
+            }
+            return true;
+          };
+          try {
+            return await chatApi.sendAgentMessage(...args);
+          } catch (error) {
+            throw visibilityStop ?? error;
+          }
+        };
         promptSnapshot = prepared.prompt;
         totalTokens = prepared.totalTokens;
         const agentControl = getAgentControlPrompts(language);
@@ -611,7 +675,7 @@ export async function resumeAgentRun(
         });
         const runResearchSubagent = createChatResearchSubagentHandler({
           set,
-          sendAgentMessage: chatApi.sendAgentMessage,
+          sendAgentMessage,
           research: toolContext.research,
           recordAiUsage,
           assertTurnAuthority,
@@ -647,7 +711,7 @@ export async function resumeAgentRun(
           handleAskUserTool,
           runResearchSubagent,
           beforeExecute: assistantRow.before,
-          fullyInjectedIds: new Set(prepared.fullyInjectedIds),
+          fullyInjectedIds,
           chatMessageId: reply.id,
           approval: {
             projectId,
@@ -661,29 +725,22 @@ export async function resumeAgentRun(
           guardedExecuteTool,
           continuation?.uiOperations.attempts,
         );
-        const prompt = prepared.prompt;
         const messages = buildAgentPayloadMessages({
-          systemPrompt: prompt,
+          systemPrompt: prepared.prompt,
           history,
           content: origin.content,
         });
-        result = await runAgentLoop({
-          messages: continuation
-            ? messages.concat(continuation.messages)
-            : messages,
-          ...(continuation && {
-            resume: continuation.resume,
-            maxUserQuestions: continuation.maxUserQuestions,
-          }),
-          tools,
-          tokenBudget,
-          maxToolCalls,
-          shouldAbort: shouldAbortTurn,
-          keepsAfterStop: authorStop.keepsAfterStop,
-          callLimitMessage: agentControl.callLimitMessage,
-          tokenBudgetMessage: agentControl.tokenBudgetMessage,
-          userQuestionLimitMessage: agentControl.userQuestionLimitMessage,
-          sendToLLM: createAgentSendToLLM({
+        const makeSender = ({
+          prompt,
+          cacheSegments,
+          volatileTail,
+        }: typeof context.prepared) => {
+          const delivery = {
+            systemCacheSegmentsForAgent: cacheSegments,
+            systemVolatileTailForAgent: volatileTail,
+            getSystemPrompt: () => prompt,
+          };
+          const send = createAgentSendToLLM({
             turnRoute: route,
             xprov: null,
             agentRole: undefined,
@@ -692,13 +749,11 @@ export async function resumeAgentRun(
             sendTurnId: operationId,
             assistantMessageId: reply.id,
             agentThinkingParams: route.thinking,
-            systemCacheSegmentsForAgent: prepared.cacheSegments,
+            ...delivery,
             agentApiVariant: route.apiVariant,
             webSearchConfig: null,
-            systemVolatileTailForAgent: prepared.volatileTail,
             currentProvider: route.provider,
-            chatApi,
-            getSystemPrompt: () => prompt,
+            chatApi: { sendAgentMessage },
             assertTurnAuthority,
             // この操作は保存済みの起点を再送するため、composer の下書きを退役させない。
             retirePriorCapture: noop,
@@ -727,8 +782,75 @@ export async function resumeAgentRun(
             setParentInputTokenDrift: (value) => {
               drift = value;
             },
+          });
+          return { ...delivery, send };
+        };
+        let sender = makeSender(prepared);
+        let rebuild = pendingBatch;
+        result = await runAgentLoop({
+          messages: continuation
+            ? messages.concat(continuation.messages)
+            : messages,
+          ...(continuation && {
+            resume: continuation.resume,
+            maxUserQuestions: continuation.maxUserQuestions,
           }),
-          executeTool: executeWithUiLimit,
+          tools,
+          tokenBudget,
+          maxToolCalls,
+          shouldAbort: shouldAbortTurn,
+          keepsAfterStop: authorStop.keepsAfterStop,
+          callLimitMessage: agentControl.callLimitMessage,
+          tokenBudgetMessage: agentControl.tokenBudgetMessage,
+          userQuestionLimitMessage: agentControl.userQuestionLimitMessage,
+          sendToLLM: async (msgs, activeTools) => {
+            if (visibilityStop) throw visibilityStop;
+            if (rebuild) {
+              assertTurnAuthority();
+              try {
+                const next = await buildContext();
+                assertTurnAuthority();
+                const receipt = await recordInjection(
+                  next.prepared.injectionExposure,
+                );
+                assertTurnAuthority();
+                if (receipt !== "recorded") throw stopVisibility();
+                context = next;
+                prepared = next.prepared;
+                sender = makeSender(prepared);
+                promptSnapshot = prepared.prompt;
+                totalTokens = prepared.totalTokens;
+                fullyInjectedIds.clear();
+                for (const id of prepared.fullyInjectedIds)
+                  fullyInjectedIds.add(id);
+                rebuild = false;
+              } catch (error) {
+                if (shouldAbortTurn()) throw error;
+                throw stopVisibility();
+              }
+            }
+            if (pendingBatch) {
+              const { prompt, cacheSegments, volatileTail } = context.prepared;
+              // ループが保持する会話には待ちに入る前の system がある。
+              msgs = msgs.filter((message) => message.role !== "system");
+              if (prompt) msgs.unshift({ role: "system", content: prompt });
+              if (
+                prepared?.prompt !== prompt ||
+                sender.getSystemPrompt() !== prompt ||
+                prepared.cacheSegments !== cacheSegments ||
+                sender.systemCacheSegmentsForAgent !== cacheSegments ||
+                prepared.volatileTail !== volatileTail ||
+                sender.systemVolatileTailForAgent !== volatileTail ||
+                (msgs[0]?.role === "system" ? msgs[0].content : "") !== prompt
+              )
+                throw stopVisibility();
+            }
+            return sender.send(msgs, activeTools);
+          },
+          executeTool: (...args) => {
+            if (visibilityStop) throw visibilityStop;
+            return executeWithUiLimit(...args);
+          },
           onCheckpoint: (cut) =>
             agentRun.checkpoint(
               cut,
@@ -743,13 +865,13 @@ export async function resumeAgentRun(
           onProgress: (agentProgress) => {
             if (!shouldAbortTurn()) set({ agentProgress });
           },
-          onToolComplete: (record, afterStop) => {
+          onToolComplete: (record, succeededAfterStop) => {
             toolContext.attachUsedIds(record);
-            authorStop.noteCompletion(record, afterStop);
+            authorStop.noteCompletion(record, succeededAfterStop);
             if (
               !resumedToolCalls ||
               (shouldAbortTurn() &&
-                !(afterStop === true && canSaveAuthorStop()))
+                !(succeededAfterStop === true && canSaveAuthorStop()))
             )
               return;
             resumedToolCalls.push(record);
@@ -774,6 +896,7 @@ export async function resumeAgentRun(
     } catch (error) {
       if (!canSaveAuthorStop() && !approvalTimedOut()) {
         if (
+          !visibilityStop &&
           !shouldAbortTurn() &&
           (observedText || resumedToolCalls?.length) &&
           (!batchResume || failureWord(error) !== "abandoned")
@@ -796,7 +919,7 @@ export async function resumeAgentRun(
 
     const createRecovery = () =>
       createTurnRecovery({
-        getAuthorStoppedTools: authorStop.getAuthorStoppedTools,
+        authorStop,
         runtime: turnRuntime,
         turnId: operationId,
         workspaceIdentity: selection.workspace,
@@ -861,8 +984,15 @@ export async function resumeAgentRun(
       return;
     }
     const citations = sanitizeCitations(result?.citations ?? []);
+    const writeOnly = !observedText && authorStop.hasAuthorStoppedWrite();
+    // 予約も本文も無い新しい行は、成功した提案と画面の操作を外した列にする（保存と画面で同じ列）。
+    const writeOnlyCalls = assistantRow.reserved
+      ? authorStop.getAuthorStoppedTools()
+      : authorStop.getNewRowAuthorStoppedTools();
     const metadata = JSON.stringify({
-      tool_calls: resumedToolCalls ?? result?.toolCallRecords ?? [],
+      tool_calls: writeOnly
+        ? writeOnlyCalls
+        : (resumedToolCalls ?? result?.toolCallRecords ?? []),
       ...(word === "author_stop" ? { stopped: true } : {}),
       ...(result?.outputTruncated ? { output_truncated: true } : {}),
       ...(result?.finalThinkingBlocks.length
@@ -884,7 +1014,8 @@ export async function resumeAgentRun(
       observedText ||
         assistantRow.reserved ||
         result?.outputTruncated ||
-        hasResumedToolCalls
+        hasResumedToolCalls ||
+        writeOnly
         ? [userMessage, lastMessage]
         : [userMessage],
     );
@@ -932,6 +1063,11 @@ export async function resumeAgentRun(
     });
   } catch (error) {
     if (error instanceof ChatTurnPersistenceError) throw error;
+    if (visibilityStop && !saving && !shouldAbortTurn()) {
+      await adopted?.closed("abandoned");
+      toast.error(visibilityStop.message);
+      return;
+    }
     if (!saving)
       await adopted?.closed(
         shouldAbortTurn() ? interruptWord() : failureWord(error),

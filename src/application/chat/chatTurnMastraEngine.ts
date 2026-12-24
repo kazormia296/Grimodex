@@ -121,6 +121,7 @@ export interface MastraTurnExecutionContext {
   projectId: string;
   currentSceneId: string | null;
   chatMessageId: string;
+  userMessageId: string;
   assistantMessage: ChatMessage;
   messages: readonly AgentMessagePayload[];
   route: ResolvedChatTurnRoute | null;
@@ -485,6 +486,7 @@ export function createMastraTurnAttempt(
           projectId: context.projectId,
           currentSceneId: context.currentSceneId,
           chatMessageId: context.chatMessageId,
+          userMessageId: context.userMessageId,
           messages: context.messages.map((message) => {
             if (message.role === "tool_result") {
               throw new Error("Unexpected legacy tool result in history");

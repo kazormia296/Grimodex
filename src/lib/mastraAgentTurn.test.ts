@@ -45,6 +45,7 @@ const REQUEST: MastraAgentTurnStartRequest = {
   projectId: "project-1",
   currentSceneId: "scene-1",
   chatMessageId: "message-1",
+  userMessageId: "user-1",
   messages: [{ role: "user", content: "SECRET-CHAT-TEXT" }],
   route: {
     provider: "anthropic",

@@ -2361,6 +2361,19 @@ export const MAIN_PROCESS_NOISE_ALLOWLIST = Object.freeze([
     pattern:
       /^\[\d+:\d+\/\d+\.\d+:ERROR:gpu\/command_buffer\/service\/shared_image\/shared_image_manager\.cc:\d+\] SharedImageManager::ProduceMemory: Trying to Produce a Memory representation from a non-existent mailbox\.\r?\n?$/,
   }),
+  Object.freeze({
+    id: "electron-gtk-message-box-handler",
+    phases: Object.freeze([
+      ...PRODUCT_JOURNEY_ELECTRON_PHASES,
+      "chronicle-extract-edit-approve-apply-reopen/reopen",
+    ]),
+    reason:
+      "Electron 43.8.3 の GTK の確認窓: allowed only up to the number of close-veto confirmation dialogs opened in the same phase.",
+    expiresOn: "2027-03-31",
+    perPhaseLimitLine: /^\[close-veto\] event=dialog-open(?=\s|$)/,
+    pattern:
+      /^\[\d+:\d+\/\d+\.\d+:ERROR:content\/browser\/browser_main_loop\.cc:\d+\] GLib-GObject: (?:[^\s:]*\/)?gsignal\.c:\d+: instance '0x[0-9a-f]+' has no handler with id '\d+'\r?\n?$/,
+  }),
 ]);
 
 const MAIN_PROCESS_ERROR_PATTERNS = Object.freeze([
@@ -2411,7 +2424,9 @@ function validateMainProcessNoiseAllowlist(allowlist) {
       allowance.reason.trim() === "" ||
       typeof allowance.expiresOn !== "string" ||
       !/^\d{4}-\d{2}-\d{2}$/.test(allowance.expiresOn) ||
-      !(allowance.pattern instanceof RegExp)
+      !(allowance.pattern instanceof RegExp) ||
+      (allowance.perPhaseLimitLine !== undefined &&
+        !(allowance.perPhaseLimitLine instanceof RegExp))
     ) {
       throw new Error(
         "main-process noise allowances require id, phases, reason, expiresOn, and pattern",
@@ -2420,10 +2435,25 @@ function validateMainProcessNoiseAllowlist(allowlist) {
   }
 }
 
+// perPhaseLimitLine を持つ許可は、同じ phase の main の記録でその行が
+// 現れた回数までだけ使える。
+function hasRemainingPhaseAllowance(allowance, phase, recorded) {
+  if (!allowance.perPhaseLimitLine) return true;
+  const inPhase = recorded.filter((issue) => issue.phase === phase);
+  const limit = inPhase.filter((issue) =>
+    allowance.perPhaseLimitLine.test(issue.message),
+  ).length;
+  const used = inPhase.filter(
+    (issue) => issue.allowance?.id === allowance.id,
+  ).length;
+  return used < limit;
+}
+
 function resolveMainProcessNoiseAllowance(
   phase,
   message,
   allowlist,
+  recorded,
   today = new Date().toISOString().slice(0, 10),
 ) {
   return allowlist.find((allowance) => {
@@ -2431,7 +2461,8 @@ function resolveMainProcessNoiseAllowance(
     return (
       allowance.expiresOn >= today &&
       allowance.phases.includes(phase) &&
-      allowance.pattern.test(message)
+      allowance.pattern.test(message) &&
+      hasRemainingPhaseAllowance(allowance, phase, recorded)
     );
   });
 }
@@ -4419,6 +4450,7 @@ export function createProductJourneyHarness({
             phase,
             message,
             mainProcessNoiseAllowlist,
+            mainDiagnostics,
           )
         : undefined;
     mainDiagnostics.push({

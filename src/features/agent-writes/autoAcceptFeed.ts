@@ -33,9 +33,9 @@ const inFlight = new Set<string>();
 
 /**
  * Apply one proposal. Returns true if the caller should skip the human-review
- * enqueue (applied, deferred, finalized elsewhere, or already in flight);
- * false if it should fall back to manual review
- * (unsupported mode, file-backed, error). A row that was not applied stays
+ * enqueue (applied, deferred, finalized elsewhere, uncertain, or in flight);
+ * false for manual review (unsupported mode, file-backed, stale).
+ * A row that was not applied stays
  * `proposed` and is marked so that opening its scene shows the diff.
  */
 async function applyOne(
@@ -78,7 +78,8 @@ async function applyOne(
   } catch (e) {
     debugLog.error("autoAcceptProse", "auto-apply failed", errorDetail(e));
     setAutoApplyUnapplied(proposal.stagingId, true);
-    return false;
+    // 適用結果が不明な間は表示せず、場面を開き直す時に照合する。
+    return true;
   } finally {
     inFlight.delete(proposal.stagingId);
   }
@@ -118,18 +119,8 @@ export async function drainProposedProse(
       consumed += 1;
     } else {
       if (!isAuthoritative()) return;
-      // live poller (externalWriteFeed) と同じ not-applied フォールバック:
-      // 適用できなかった行 (stale-base-version / unsupported-mode / エラー等)
-      // は diff レビュー導線 (proseStagingStore) へ enqueue する。これが無いと、
-      // auto-accept ON の headless-appliable 行はシーンを開いた時の再ロード
-      // (useAgentProseStaging) でも suppress され、「適用もされず diff にも
-      // 出ない」サイレント孤児になる。store は単一 pending なので複数 blocked
-      // 時は最後の 1 件だけ残る — 残りは、シーンを開いた時の再ロードが最新
-      // proposed 行を 1 件 surface し (stale 行は suppression 対象外)、以降は
-      // useAgentProseStaging の accept/reject 後チェーン再ロードが次の行を
-      // 順に enqueue する。つまり blocked 行はユーザーが順に処理する前提の
-      // 逐次到達で、この enqueue はその起点 (最初の 1 件) を保証する。
-      useProseStagingStore.getState().enqueue(proposal);
+      // 手動確認の列には場面ごとに読込順（古い順）で入れる。
+      useProseStagingStore.getState().enqueueArrival(proposal);
     }
   }
   debugLog.info(

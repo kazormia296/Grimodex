@@ -180,6 +180,75 @@ function fixture() {
 afterEach(() => vi.restoreAllMocks());
 
 it.each([
+  ["U2 注入・応答なし", "注入", false, false],
+  ["U2 注入・応答あり", "注入", true, false],
+  ["U2 根拠だけ・後の出力あり", "根拠", true, false],
+  ["U2 根拠だけ・後の出力なし", "根拠", false, false],
+  ["U2 露出だけ・後の出力あり", "露出", true, false],
+  ["U2 露出だけ・後の出力なし", "露出", false, false],
+  ["U4 非公開の記録を優先", "注入", true, true],
+] as const)("%s：記録なしの項目", async (_, source, later, hidden) => {
+  const { deps, input } = fixture();
+  const { checkpoint, ledger } = input;
+  checkpoint.phase = "awaiting_response";
+  if (source === "注入") {
+    checkpoint.injection = {
+      items: hidden
+        ? [exposedEntry, { ...exposedEntry, entryId: "hidden" }]
+        : [exposedEntry],
+      unrecorded: false,
+    };
+    if (!later) {
+      checkpoint.conversation = [];
+      checkpoint.counters.totalCalls = 0;
+      ledger.length = 0;
+    }
+  } else {
+    if (!later) {
+      checkpoint.conversation = [];
+      ledger.length = 0;
+    }
+    checkpoint.conversation.unshift({
+      executionId: "read",
+      text: "",
+      thinkingBlocks: [],
+      toolUseIds: ["read"],
+      results: [
+        saved(
+          "read",
+          source === "根拠"
+            ? { basis: [codexBasis], exposure: [] }
+            : { exposure: [exposedEntry] },
+        ),
+      ],
+    });
+    ledger.unshift(ledgerRow("read", "get_codex_entry", "read"));
+    checkpoint.counters.totalCalls = ledger.length;
+  }
+  deps.readCurrent.mockResolvedValue({
+    kind: "ok",
+    now: {
+      ...now,
+      entries: [],
+      trashedHiddenEntryIds: new Set(hidden ? ["hidden"] : []),
+    },
+    current: new Map([
+      ["tree_node:scene", "1"],
+      ["codex_entry:entry", null],
+    ]),
+    missingWithoutRecord: new Set(["entry"]),
+  });
+  const assembled = await assembleBatchResume(deps, input);
+  if (later)
+    expect(assembled).toEqual({
+      kind: "stop",
+      reason: hidden ? "blocked_hidden" : "unverifiable",
+      markHidden: hidden,
+    });
+  else expect(assembled.kind).toBe("ok");
+});
+
+it.each([
   {
     label: "記録不完全",
     reason: "records_incomplete",
@@ -273,7 +342,12 @@ it.each([
     // 先行する部品も未知の道具を拒むため、組み立て役の防御を単独で検証する。
     setup: () => {
       vi.spyOn(resumeContent, "collectResumeReads").mockReturnValueOnce([
-        { toolUseId: "call", basis: [sceneBasis], unknownSource: false },
+        {
+          toolUseId: "call",
+          basis: [sceneBasis],
+          unknownSource: false,
+          hasLaterOutput: false,
+        },
       ]);
       vi.spyOn(toolKinds, "agentRunToolKind").mockReturnValueOnce(undefined);
     },

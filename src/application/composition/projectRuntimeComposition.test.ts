@@ -34,6 +34,8 @@ vi.mock("@/runtime/workspaceIdentity", () => ({
   getCurrentWorkspaceIdentity: identityMock,
 }));
 vi.mock("@/features/codex/phaseStore", () => ({
+  clearUnverifiedPhaseList: () => undefined,
+  hasUnverifiedPhaseList: () => false,
   usePhaseStore: { getState: () => ({ setResolutionMode: vi.fn() }) },
 }));
 vi.mock("@/features/settings/settingsStore", () => ({

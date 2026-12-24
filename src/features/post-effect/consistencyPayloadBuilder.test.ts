@@ -74,6 +74,8 @@ vi.mock(
 );
 
 vi.mock("@/features/codex/phaseStore", () => ({
+  clearUnverifiedPhaseList: () => undefined,
+  hasUnverifiedPhaseList: () => false,
   usePhaseStore: {
     getState: mockPhaseGetState,
   },

@@ -33,10 +33,9 @@ pub fn chronicle_event_origin(
     event_id: &str,
 ) -> rusqlite::Result<Option<ChronicleEventOrigin>> {
     conn.query_row(ORIGIN_SQL, [project_id, event_id], |row| {
-        // Contract: the application columns are read strictly. A proposal, revision or commit ID
-        // that is not TEXT (a BLOB, say) makes this function return Err, and the comparison of
-        // this one event fails as a whole. Callers treat Err as "cannot compare". This reads a
-        // single event, never a list. Only the title below is read leniently.
+        // Read application IDs strictly (non-TEXT returns Err); only the title is lenient.
+        // The declaration summary calls this once per event, so the number of queries
+        // grows linearly with the number of events in the project.
         Ok(ChronicleEventOrigin {
             proposal_id: row.get(0)?,
             revision_id: row.get(1)?,

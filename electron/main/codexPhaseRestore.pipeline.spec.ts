@@ -132,7 +132,7 @@ describe("段階の作り直しと独自項目の書き戻し（実 Native）", 
       handler(event, cmd, args);
 
     // 次の phase.create の応答を返す前（読み戻しの前）に挟む処理。
-    let afterPhaseCreate: (() => Promise<unknown>) | null = null;
+    let afterPhaseCreate: ((version: number) => Promise<unknown>) | null = null;
     (globalThis as Record<string, unknown>).window = {
       grimodex: {
         invoke: async (cmd: string, args?: Record<string, unknown>) => {
@@ -145,7 +145,7 @@ describe("段階の作り直しと独自項目の書き戻し（実 Native）", 
           ) {
             const interrupt = afterPhaseCreate;
             afterPhaseCreate = null;
-            await interrupt();
+            await interrupt(ok<PhaseRow>(envelope).version);
           }
           return envelope;
         },
@@ -231,19 +231,21 @@ describe("段階の作り直しと独自項目の書き戻し（実 Native）", 
 
     // 割り込みなし：書込みが返した版が添えられ、その版を土台に書き戻せる。
     const restored = await phaseApi.createPhase({ ...phase, version: 2 });
-    expect(restored.__writtenVersion).toBe(2);
+    expect(restored.version).toBeGreaterThan(1);
+    expect(restored.__writtenVersion).toBe(restored.version);
     await phaseApi.patchPhaseAggregate({
       phaseId,
-      baseVersion: 2,
+      baseVersion: restored.__writtenVersion!,
       detailOverrides: override("削除前"),
     });
     expect(await savedValues()).toEqual(["削除前"]);
-    expect(await phaseApi.deletePhase(phaseId, { expectedVersion: 3 })).toBe(
-      true,
-    );
+    const deletedVersion = restored.version + 1;
+    expect(
+      await phaseApi.deletePhase(phaseId, { expectedVersion: deletedVersion }),
+    ).toBe(true);
 
     // 作成の書込みと読み戻しの間に、外が値を保存する。
-    afterPhaseCreate = () =>
+    afterPhaseCreate = (written) =>
       invoke("codex_mutate", {
         payload: {
           operation: "phase.aggregate",
@@ -251,17 +253,20 @@ describe("段階の作り直しと独自項目の書き戻し（実 Native）", 
           ...createCanonicalWriteContext(),
           surface: "manual",
           phaseId,
-          baseVersion: 4,
+          baseVersion: written,
           detailOverrides: override("外"),
         },
       });
-    const interrupted = await phaseApi.createPhase({ ...phase, version: 4 });
-    expect(interrupted.version).toBe(5);
-    expect(interrupted.__writtenVersion).toBe(4);
+    const interrupted = await phaseApi.createPhase({
+      ...phase,
+      version: deletedVersion + 1,
+    });
+    expect(interrupted.__writtenVersion).toBeGreaterThan(deletedVersion);
+    expect(interrupted.version).toBe(interrupted.__writtenVersion! + 1);
     await expect(
       phaseApi.patchPhaseAggregate({
         phaseId,
-        baseVersion: 4,
+        baseVersion: interrupted.__writtenVersion!,
         detailOverrides: override("削除前"),
       }),
     ).rejects.toMatchObject({ name: "PhaseVersionConflictError" });

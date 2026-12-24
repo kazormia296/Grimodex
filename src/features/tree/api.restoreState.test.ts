@@ -3,6 +3,10 @@ import { describe, expect, it, vi } from "vitest";
 
 import { debugLog } from "@/lib/debugLog";
 import { invoke } from "@/lib/tauri";
+import {
+  initialSceneScopeRegistry,
+  sceneScopeBindingSourceToken,
+} from "@/lib/browser-mock/sceneScopeSeed";
 import { createCanonicalWriteContext } from "@/features/native-writes/writeContext";
 
 import {
@@ -131,7 +135,31 @@ describe("Tree delete Undo restores the database row", () => {
         expect(after![column], column).toEqual(before![column]);
       }
       // version is not restored (the Source token must not return to an earlier value).
-      expect(restored).toMatchObject({ id, version: 0 });
+      expect(restored.id).toBe(id);
+      expect(restored.version).toBeGreaterThan(before!.version);
+      expect(after!.version).toBe(restored.version);
+      if (nodeType === "scene") {
+        const { rows } = await invoke<{
+          rows: Record<string, string | number>[];
+        }>("db_execute", {
+          sql: `SELECT version, scene_incarnation_id, updated_at, source_token
+                  FROM narrative_scene_scope_bindings WHERE scene_id = ?`,
+          params: [id],
+          method: "all",
+        });
+        const binding = rows[0]!;
+        expect(binding.version).toBeGreaterThan(1);
+        expect(binding.version).toBe(restored.version);
+        expect(binding.source_token).toBe(
+          sceneScopeBindingSourceToken(initialSceneScopeRegistry(), {
+            projectId: "default-project",
+            sceneId: id,
+            version: Number(binding.version),
+            sceneIncarnationId: String(binding.scene_incarnation_id),
+            updatedAt: String(binding.updated_at),
+          }),
+        );
+      }
       expect(after!.storyTimeOrder).toBe(nodeType === "scene" ? "b3" : null);
       expect(after!.contextMode).toBe(nodeType === "note" ? "hidden" : null);
     },

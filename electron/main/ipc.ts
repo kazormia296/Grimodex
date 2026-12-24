@@ -35,6 +35,7 @@ import {
 } from "./agentApprovalIpc.js";
 import type { LegacyAgentApprovalHold } from "./agentApprovalLegacyHold.js";
 import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
+import { isMastraRunRegistered } from "./mastraRunRegistry.js";
 import type { AgentRunLifecycle } from "./agentRunLifecycleRoute.js";
 import {
   createAgentRunSwitchCoordinator,
@@ -1426,6 +1427,7 @@ export async function recordLegacyAgentResponse(
   )
     return false;
   const execution = { senderId, operationId, projectId, executionId };
+  if (isMastraRunRegistered(execution)) return false;
   try {
     if (audit.pathId === "agent_research_subagent") {
       await recorder.recordSubagentExecution(execution);

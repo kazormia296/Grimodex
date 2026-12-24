@@ -14,6 +14,7 @@ import { codexSettingsStamp } from "./context/codexExclusionCheck";
 import {
   beginEntryExclusion,
   clearEntryUnverified,
+  isEntryExclusionPending,
   markEntryUnverified,
 } from "./entryExclusion";
 import * as api from "./phaseApi";
@@ -214,6 +215,37 @@ async function prepare(route: string): Promise<() => Promise<unknown>> {
         );
   }
 }
+
+it.each(["作成", "作成のやり直し", "削除の取り消し"])(
+  "%sで時期を保存する間は項目の印で照合を止める",
+  async (route) => {
+    let start: () => Promise<unknown> = () =>
+      store().createPhase({ entryId: "entry", label: "新しい時期" });
+    if (route === "作成のやり直し") {
+      const undo = await prepare("作成の取り消し");
+      await undo();
+      start = history().redo;
+    } else if (route === "削除の取り消し") {
+      await store().deletePhase("S");
+      start = history().undo;
+    }
+    const entered = gate();
+    const hold = gate();
+    vi.mocked(api.createPhase).mockImplementationOnce(async (data) => {
+      entered.open();
+      await hold.wait;
+      return { ...db, ...data };
+    });
+    const done = start();
+    await entered.wait;
+    const during = [isEntryExclusionPending("entry"), codexSettingsStamp()];
+    hold.open();
+    await done;
+    expect(during).toEqual([true, null]);
+    expect(isEntryExclusionPending("entry")).toBe(false);
+    expect(codexSettingsStamp()).not.toBeNull();
+  },
+);
 
 const blocked = () => isInlineAiPhaseBodyBlocked(source);
 function observe(view: string) {

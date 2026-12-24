@@ -85,6 +85,8 @@ const tree = {
   nodes: [{ id: "anchor", nodeType: "scene", title: "A" }, scene],
 };
 vi.mock("../phaseStore", () => ({
+  clearUnverifiedPhaseList: () => undefined,
+  hasUnverifiedPhaseList: () => false,
   usePhaseStore: (select: (state: typeof timeline) => unknown) =>
     select(timeline),
 }));

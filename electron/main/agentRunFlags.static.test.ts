@@ -5,6 +5,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
+import {
+  MASTRA_REGISTERED_TURN_FAILED,
+  MASTRA_WRITE_REFUSED,
+  MASTRA_WRITE_REFUSED_SUMMARY,
+} from "./mastraRunRegistry.js";
 
 const mainDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -23,6 +28,29 @@ const only = (source: string, pattern: RegExp): string | undefined => {
 };
 
 describe("the recording flag of main and the notify flag of the renderer", () => {
+  it("記録の旗は main だけが読み、断りと登録後の失敗の文はそれぞれ一つの定数を使う", () => {
+    const owner = codeOf("mastraTurnOwner.ts");
+    const registry = codeOf("mastraRunRegistry.ts");
+    expect(owner + registry).not.toContain("AGENT_RUN_RECORDING_ENABLED");
+    expect(owner).not.toContain("responseBlocks");
+    const sources = [
+      owner,
+      registry,
+      codeOf("mastraTurnOwner.test.ts"),
+      codeOf("mastraRunRegistry.test.ts"),
+      codeOf("mastraRunRecord.pipeline.spec.ts"),
+      codeOf("../../src/application/chat/chatTurnStoreActions.mastra.test.ts"),
+    ].join(" ");
+    for (const text of [
+      MASTRA_WRITE_REFUSED,
+      MASTRA_WRITE_REFUSED_SUMMARY,
+      MASTRA_REGISTERED_TURN_FAILED,
+    ]) {
+      expect(registry).toContain(text);
+      expect(sources.split(text)).toHaveLength(2);
+    }
+  });
+
   it("hold the same value", () => {
     const main = only(
       codeOf("index.ts"),

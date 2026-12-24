@@ -32,6 +32,8 @@ vi.mock("@/features/tree/treeStore", () => ({
   useTreeStore: { getState: () => ({ nodes }) },
 }));
 vi.mock("@/features/codex/phaseStore", () => ({
+  clearUnverifiedPhaseList: () => undefined,
+  hasUnverifiedPhaseList: () => false,
   usePhaseStore: {
     getState: () => ({
       sceneTimeIndex: buildSceneTimeIndex(nodes),

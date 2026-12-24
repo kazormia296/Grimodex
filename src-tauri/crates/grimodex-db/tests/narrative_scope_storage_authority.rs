@@ -1008,7 +1008,7 @@ fn assert_restore_runs_inside_the_create_transaction(hit: &Hit, sources: &[Sourc
     let gate = at("payload.origin == NarrativeChangeOrigin::Undo");
     let insert = at("INSERT INTO tree_nodes");
     let restore = at("restore_tree_node_state_in_tx(");
-    let binding = at("ensure_scene_scope_binding_in_tx(");
+    let binding = at("ensure_scene_scope_binding_in_tx(").min(at("recreate_scene_scope_binding_in_tx("));
     assert!(
         gate < insert && insert < restore && restore < binding,
         "order in the create writer: the Undo gate, the INSERT, the restore, then the binding"
@@ -1211,7 +1211,7 @@ fn scope_writer_coverage_manifest_is_complete() {
     }
     for hit in hits.iter().filter(|hit| class_of(hit) == ProjectRestore) {
         if hit.verb_table == "DELETE tree_nodes" {
-            assert_body_contains(hit, &["ensure_scene_scope_binding_in_tx"]);
+            assert_body_contains(hit, &["recreate_scene_scope_binding_in_tx"]);
         }
     }
 }
@@ -1674,6 +1674,7 @@ fn scene_scope_default_inheritance_is_reachable_only_from_the_three_creation_wri
     const DO_NOT_INHERIT: &str = "SceneScopeInit::UnknownRepairOrRestore";
     const DECIDE: &str = "scene_scope_init_for_create(";
     const ENSURE: &str = "ensure_scene_scope_binding_in_tx(";
+    const RECREATE: &str = "recreate_scene_scope_binding_in_tx(";
     const SCENE_SCOPE: &str =
         "src-tauri/crates/grimodex-db/src/narrative_extraction/scene_scope.rs";
     const ALLOWED: &[(&str, &str)] = &[
@@ -1695,9 +1696,13 @@ fn scene_scope_default_inheritance_is_reachable_only_from_the_three_creation_wri
     let mut decide_sites = BTreeSet::new();
     let mut variable_calls = BTreeSet::new();
     let mut literal_calls = Vec::new();
+    let mut recreations = Vec::new();
     for source in &sources {
         let owners = function_of_each_line(&source.lines);
         for (index, line) in source.lines.iter().enumerate() {
+            if line.contains(RECREATE) && function_name(line).is_none() {
+                recreations.push(owners[index].clone().unwrap_or_default());
+            }
             if !line.contains(INHERIT) && !line.contains(DECIDE) && !line.contains(ENSURE) {
                 continue;
             }
@@ -1745,8 +1750,9 @@ fn scene_scope_default_inheritance_is_reachable_only_from_the_three_creation_wri
         variable_calls, allowed,
         "only the three writers pass the decision's result"
     );
+    assert_eq!(recreations, ["tree_node_create_wire_with_authority", "apply_project_snapshot_restore"]);
     // The production creations that never inherit (R10): body-save repair,
-    // sample (two), capacity fixtures (two), snapshot restore, performance seed and
+    // sample (two), capacity fixtures (two), performance seed and
     // Trash restore. A new binding creation must be classified here.
     let literal: Vec<(&str, &str)> = literal_calls
         .iter()
@@ -1762,10 +1768,6 @@ fn scene_scope_default_inheritance_is_reachable_only_from_the_three_creation_wri
             (
                 "src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_capacity_fixtures.rs",
                 "seed_catalog_and_authorities"
-            ),
-            (
-                "src-tauri/crates/grimodex-db/src/project_snapshots.rs",
-                "apply_project_snapshot_restore"
             ),
             (
                 "src-tauri/crates/grimodex-db/src/runtime_performance_seed.rs",
@@ -1834,12 +1836,16 @@ fn scene_scope_default_inheritance_is_reachable_only_from_the_three_creation_wri
         .any(|site| site.2 == "NewSceneInheritProjectDefault,"));
     assert!(functions.contains(&Some("scene_scope_init_for_create".to_string())));
     assert!(inherit_sites.iter().any(|site| site.1.as_deref()
-        == Some("ensure_scene_scope_binding_in_tx")
+        == Some("ensure_binding_at_version")
         && site.2.contains("=>")));
     let scene_scope = sources
         .iter()
         .find(|source| source.path == SCENE_SCOPE)
         .expect("scene_scope.rs");
+    let recreate = scene_scope.lines.iter().position(|line| {
+        function_name(line).as_deref() == Some("recreate_scene_scope_binding_in_tx")
+    }).expect("recreate binding");
+    assert!(function_body(&scene_scope.lines, recreate).contains(DO_NOT_INHERIT));
     let decision = scene_scope
         .lines
         .iter()

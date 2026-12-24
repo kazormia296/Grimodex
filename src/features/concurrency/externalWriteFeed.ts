@@ -417,7 +417,7 @@ async function fanOut(
         }
       }
       if (!isAuthoritative()) return;
-      if (!consumed) useProseStagingStore.getState().enqueue(proposal);
+      if (!consumed) useProseStagingStore.getState().enqueueArrival(proposal);
     } catch {
       // ignore load failures; user can reopen scene to retry
     }

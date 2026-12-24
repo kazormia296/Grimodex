@@ -52,6 +52,7 @@ const request = {
   projectId: "project",
   currentSceneId: null,
   chatMessageId: "message",
+  userMessageId: "user",
   route: {
     provider: "anthropic",
     model: "claude-x",

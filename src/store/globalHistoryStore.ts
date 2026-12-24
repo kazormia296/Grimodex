@@ -3,6 +3,7 @@ import i18next from "i18next";
 import { toast } from "sonner";
 import { isVersionConflictError } from "@/lib/versionConflict";
 import { CodexEntryWriteUnverifiedError } from "@/features/codex/entryExclusion";
+import { PhaseEntryWriteUnverifiedError } from "@/features/codex/phaseExclusion";
 import type { DocumentKey } from "@/features/editor/document/documentKey";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import { isBlockingConfirmOpen } from "@/lib/blockingConfirm";
@@ -186,6 +187,13 @@ export function setHistoryDropHandler(
   handler: ((cmd: HistoryCommand) => void) | null,
 ): void {
   historyDropHandler = handler;
+}
+
+function isUnverifiedCodexWrite(error: unknown): boolean {
+  return (
+    error instanceof CodexEntryWriteUnverifiedError ||
+    error instanceof PhaseEntryWriteUnverifiedError
+  );
 }
 
 /** 失敗で履歴を全部消した時の、error と段の名前。呼び手の知らせに使う。 */
@@ -439,7 +447,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
         // closure reachable so the user can retry with its retained requestId.
         keepEntry = true;
         throw err;
-      } else if (err instanceof CodexEntryWriteUnverifiedError) {
+      } else if (isUnverifiedCodexWrite(err)) {
         unverified = true;
       } else {
         get().clear();
@@ -536,7 +544,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
         // request identity captured by this history command.
         keepEntry = true;
         throw err;
-      } else if (err instanceof CodexEntryWriteUnverifiedError) {
+      } else if (isUnverifiedCodexWrite(err)) {
         unverified = true;
       } else {
         get().clear();

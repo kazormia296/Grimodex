@@ -41,6 +41,8 @@ vi.mock("@/features/layout/layoutStore", () => ({
   ),
 }));
 vi.mock("@/features/codex/phaseStore", () => ({
+  clearUnverifiedPhaseList: () => undefined,
+  hasUnverifiedPhaseList: () => false,
   usePhaseStore: Object.assign(
     vi.fn((sel: (s: unknown) => unknown) => sel({ phasesByEntry: {} })),
     {

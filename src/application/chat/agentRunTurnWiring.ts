@@ -153,7 +153,10 @@ export function createTurnAgentRunFactory(notify: typeof notifyAgentRun) {
       closeUnconfirmed: (cause) => hooks?.closeUnconfirmed(cause) ?? noop(),
     };
   };
-  return Object.assign(create, { adopt: notifier.adopt });
+  return Object.assign(create, {
+    adopt: notifier.adopt,
+    retryTerminals: notifier.retryTerminals,
+  });
 }
 
 let forProductionTurn: ReturnType<typeof createTurnAgentRunFactory> | undefined;
@@ -164,9 +167,23 @@ export function createTurnAgentRun(turn: Turn): TurnAgentRun | undefined {
   return forProductionTurn(turn);
 }
 
+export { AGENT_RUN_NOTIFY_ENABLED };
+
+export function retryTurnTerminals(chatSessionId: string) {
+  return forProductionTurn?.retryTerminals(chatSessionId);
+}
+
 export function adoptTurnAgentRun(
   turn: Parameters<Notifier["adopt"]>[0],
 ): TurnNotifier {
   forProductionTurn ??= createTurnAgentRunFactory(notifyAgentRun);
   return forProductionTurn.adopt(turn);
+}
+
+/** Mastra の回の終わりの語。停止した回は旧経路と同じ停止の原因の語、それ以外は完了。 */
+export function mastraStopWord(
+  stopped: boolean,
+  control: { readonly stopCause?: ChatStopCause },
+) {
+  return stopped ? terminalWordForStop(control.stopCause) : "completed";
 }

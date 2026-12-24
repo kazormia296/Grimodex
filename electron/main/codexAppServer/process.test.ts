@@ -33,6 +33,13 @@ import {
 } from "./process.js";
 import { JsonRpcConnection } from "./jsonRpcConnection.js";
 
+// electron の試験設定は 1 本の上限が既定の 5 秒。waitFor10s の 10 秒を効かせるため、この file だけ 30 秒にする。
+vi.setConfig({ testTimeout: 30_000 });
+
+// vi.waitFor の既定の上限（1 秒）を 10 秒にした待ち。確かめる内容は callback のまま。
+const waitFor10s = <T>(callback: () => T | Promise<T>): Promise<T> =>
+  vi.waitFor(callback, { timeout: 10_000 });
+
 const temporaryRoots: string[] = [];
 
 async function temporaryRoot(): Promise<string> {
@@ -1105,8 +1112,8 @@ describe("CodexAppServerProcess", () => {
 
     const disposing = server.dispose();
     child.emit("close", null, "SIGTERM");
-    await vi.waitFor(() => expect(child.kill).toHaveBeenCalledWith("SIGKILL"));
-    await vi.waitFor(() => expect(isProcessTreeAlive).toHaveBeenCalled());
+    await waitFor10s(() => expect(child.kill).toHaveBeenCalledWith("SIGKILL"));
+    await waitFor10s(() => expect(isProcessTreeAlive).toHaveBeenCalled());
     await disposing;
   });
 

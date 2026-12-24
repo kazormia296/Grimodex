@@ -10,7 +10,10 @@ import {
   DialogFooter,
 } from "@/components/ui/dialog";
 import { useAiSettingsStore } from "@/features/chat/store";
-import { codexSettingsStamp } from "@/features/codex/context/codexExclusionCheck";
+import {
+  codexSettingsStamp,
+  shouldBlockCodexSend,
+} from "@/features/codex/context/codexExclusionCheck";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import type { AiProvider } from "@/features/chat/types";
 import { AbConfigForm } from "./AbConfigForm";
@@ -166,7 +169,7 @@ export function AbChatDialog({
     setPending(true);
     try {
       const stamp = codexSettingsStamp();
-      const canSend = () => stamp !== null && codexSettingsStamp() === stamp;
+      const canSend = () => !shouldBlockCodexSend(stamp, codexSettingsStamp());
       // 公開の設定が mount の時から変わったか。止める条件は変えず、文の選び方だけに使う。
       // mount 時に保留だった設定は比べる基準が無いので、後で確定しても変化とは数えない。
       const mountChanged = () =>

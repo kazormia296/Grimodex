@@ -188,6 +188,7 @@ const request = (
   projectId: "project-1",
   currentSceneId: null,
   chatMessageId: "message-1",
+  userMessageId: "user-1",
   messages: [
     { role: "system", content: "You write." },
     { role: "user", content: "Continue the scene." },

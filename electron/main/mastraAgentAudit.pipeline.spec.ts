@@ -1124,6 +1124,7 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
         projectId,
         currentSceneId: null,
         chatMessageId,
+        userMessageId: base.userMessageId,
         messages: base.messages,
         route: {
           ...base.route,

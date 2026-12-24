@@ -5,15 +5,19 @@ pub enum ObjectIdentityKind {
     Event,
     Phase,
     StateChange,
+    PlotThread,
+    Foreshadow,
 }
 
 impl ObjectIdentityKind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Entity,
         Self::Relation,
         Self::Event,
         Self::Phase,
         Self::StateChange,
+        Self::PlotThread,
+        Self::Foreshadow,
     ];
 
     pub fn material_kind(&self) -> &'static str {
@@ -23,6 +27,8 @@ impl ObjectIdentityKind {
             Self::Event => "event",
             Self::Phase => "phase",
             Self::StateChange => "state-change",
+            Self::PlotThread => "plot-thread",
+            Self::Foreshadow => "foreshadow",
         }
     }
 
@@ -33,6 +39,8 @@ impl ObjectIdentityKind {
             Self::Event => "chronicle-event:",
             Self::Phase => "codex-phase:",
             Self::StateChange => "codex-state-change:",
+            Self::PlotThread => "plot-thread:",
+            Self::Foreshadow => "foreshadow:",
         }
     }
 

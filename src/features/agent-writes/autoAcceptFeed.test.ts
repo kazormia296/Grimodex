@@ -88,7 +88,7 @@ beforeEach(() => {
   h.isProseDeferred.mockResolvedValue(false);
   // clearAllMocks は実装を戻さない。試験で差し替えた実装を持ち越さない。
   h.autoApplyProseProposal.mockImplementation(async () => h.state.outcome);
-  useProseStagingStore.getState().clear();
+  useProseStagingStore.setState(useProseStagingStore.getInitialState(), true);
 });
 
 describe("auto-accept gate (live handler)", () => {
@@ -219,7 +219,7 @@ describe("backlog drain", () => {
     expect(h.autoApplyProseProposal).toHaveBeenCalledTimes(2);
   });
 
-  it("適用できなかった backlog 行は diff レビューへ enqueue する (live poller と同じ fallback)", async () => {
+  it("適用できなかった backlog 行は確認の列へ入る", async () => {
     h.state.toggleOn = true;
     h.state.backlog = [
       proposal({ stagingId: "s1", baseVersion: 1 }),
@@ -235,7 +235,11 @@ describe("backlog drain", () => {
     );
     await drainProposedProse("proj-1");
     expect(h.autoApplyProseProposal).toHaveBeenCalledTimes(2);
-    expect(useProseStagingStore.getState().pending?.stagingId).toBe("s2");
+    expect(
+      useProseStagingStore
+        .getState()
+        .queue?.["scene-1"]?.map((p) => p.stagingId),
+    ).toEqual(["s2"]);
   });
 
   it("適用済みの backlog 行は enqueue しない", async () => {
@@ -251,7 +255,10 @@ describe("backlog drain", () => {
     h.autoApplyProseProposal.mockRejectedValueOnce(new Error("disk I/O error"));
     await drainProposedProse("proj-1");
     expect(isAutoApplyUnapplied("s1")).toBe(true);
-    expect(useProseStagingStore.getState().pending?.stagingId).toBe("s1");
+    expect(useProseStagingStore.getState().pending).toBeNull();
+    expect(useProseStagingStore.getState().queue?.["scene-1"] ?? []).toEqual(
+      [],
+    );
 
     h.state.outcome = { applied: false, reason: "anchor-not-found" };
     await drainProposedProse("proj-1");

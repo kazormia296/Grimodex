@@ -1,0 +1,30 @@
+{
+  "setupSignalKind": [
+    "causal-seed",
+    "prophetic-hint",
+    "object-plant",
+    "character-trait",
+    "atmospheric-motif",
+    "dialogue-echo",
+    "other"
+  ],
+  "payoffSignalKind": [
+    "causal-unlock",
+    "character-reveal",
+    "object-return",
+    "motif-resolution",
+    "thematic-payoff",
+    "dialogue-echo",
+    "other"
+  ],
+  "bridgeKind": [
+    "direct-echo",
+    "causal-unlock",
+    "character-reveal",
+    "object-return",
+    "motif-resolution",
+    "thematic-payoff",
+    "other"
+  ],
+  "materiality": ["major", "moderate", "minor"]
+}

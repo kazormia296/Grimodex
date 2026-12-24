@@ -1,3 +1,4 @@
+import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
 import { useChatHistoryStore } from "@/features/chat/chatHistoryStore";
 import { useChatStore } from "@/features/chat/chatStore";
 import { useChronicleStore } from "@/features/chronicle/chronicleStore";
@@ -124,6 +125,10 @@ const participants: readonly ProjectLifecycleParticipant[] = [
       useInlineAiStore.getState().reset();
       proseRevertWatch.clearAll();
     },
+  },
+  {
+    id: "prose-staging",
+    reset: () => useProseStagingStore.getState().resetForProject(),
   },
   { id: "editor", reset: () => useEditorStore.getState().setEditor(null) },
   { id: "editor-stickies", reset: () => resetEditorStickyStoreForProject() },

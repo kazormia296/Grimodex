@@ -8,6 +8,7 @@ import * as phaseApi from "./phaseApi";
 import { attachWrittenVersion, writtenVersionOf } from "./writtenVersion";
 import { isCodexContextModeHiddenFromAi } from "./context/codexVisibilityPolicy";
 import {
+  beginPhaseCreationExclusion,
   beginPhaseExclusion,
   clearPhaseUnverified,
   markPhaseUnverified,
@@ -121,6 +122,19 @@ export interface PhaseState {
 }
 
 const phaseEntryGenerations = new Map<string, number>();
+// 作成した行が手元に無い時は、時期一覧の読み直しか項目の削除確定を待つ。
+const unverifiedPhaseLists = new Set<string>();
+
+export function hasUnverifiedPhaseList(ids?: readonly string[]): boolean {
+  return ids
+    ? ids.some((id) => unverifiedPhaseLists.has(id))
+    : unverifiedPhaseLists.size > 0;
+}
+
+export function clearUnverifiedPhaseList(entryId: string): void {
+  unverifiedPhaseLists.delete(entryId);
+}
+
 // 読み込みを出した順の番号と、項目ごとに store へ入った番号。
 let phaseLoadSequence = 0;
 const appliedPhaseLoads = new Map<string, number>();
@@ -133,6 +147,46 @@ function phaseEntryGeneration(entryId: string): number {
 function invalidatePhaseEntryLoads(entryId: string | undefined): void {
   if (!entryId) return;
   phaseEntryGenerations.set(entryId, phaseEntryGeneration(entryId) + 1);
+}
+
+function markPhaseListUnverified(entryId: string): void {
+  invalidatePhaseEntryLoads(entryId);
+  unverifiedPhaseLists.add(entryId);
+}
+
+async function createStoredPhase(
+  epoch: number,
+  data: Parameters<typeof phaseApi.createPhase>[0],
+): Promise<CodexEntryPhase> {
+  const { entryId } = data;
+  invalidatePhaseEntryLoads(entryId);
+  let phase: CodexEntryPhase;
+  try {
+    phase = await phaseApi.createPhase(data);
+  } catch (error) {
+    if (
+      error instanceof PhaseEntryWriteUnverifiedError &&
+      usePhaseStore.getState().projectEpoch === epoch
+    ) {
+      markPhaseListUnverified(entryId);
+    }
+    throw error;
+  }
+  if (usePhaseStore.getState().projectEpoch !== epoch) return phase;
+  // 独自項目の復元が失敗しても、作成済みの時期は照合に含める。
+  invalidatePhaseEntryLoads(entryId);
+  usePhaseStore.setState((state) => ({
+    phasesByEntry: {
+      ...state.phasesByEntry,
+      [entryId]: [
+        ...(state.phasesByEntry[entryId] ?? []).filter(
+          (p) => p.id !== phase.id,
+        ),
+        phase,
+      ],
+    },
+  }));
+  return phase;
 }
 
 function findEntryIdForPhase(
@@ -375,6 +429,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
 
   resetForProject() {
     phaseEntryGenerations.clear();
+    unverifiedPhaseLists.clear();
     phaseHistoryVersionAliases.clear();
     set((state) => ({
       projectEpoch: state.projectEpoch + 1,
@@ -437,6 +492,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
       for (const phase of phases) delete nextOverrides[phase.id];
       Object.assign(nextOverrides, overridesByPhase);
       for (const phase of phases) clearPhaseUnverified(phase.id);
+      clearUnverifiedPhaseList(entryId);
 
       return {
         phasesByEntry: { ...state.phasesByEntry, [entryId]: phases },
@@ -447,25 +503,16 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
 
   async createPhase(data) {
     const epoch = get().projectEpoch;
-    invalidatePhaseEntryLoads(data.entryId);
     const id = crypto.randomUUID();
-    const phase = await phaseApi.createPhase({
-      id,
-      ...data,
-    });
-    if (get().projectEpoch !== epoch) return phase;
-    invalidatePhaseEntryLoads(phase.entryId);
-    set((state) => {
-      if (state.projectEpoch !== epoch) return state;
-      const existing = state.phasesByEntry[phase.entryId] ?? [];
-      return {
-        phasesByEntry: {
-          ...state.phasesByEntry,
-          [phase.entryId]: [...existing, phase],
-        },
-      };
-    });
-    notifyPhaseDocumentWrite(phase, "phase.create");
+    const finish = beginPhaseCreationExclusion(data.entryId);
+    let phase: CodexEntryPhase;
+    try {
+      phase = await createStoredPhase(epoch, { id, ...data });
+      if (get().projectEpoch !== epoch) return phase;
+      notifyPhaseDocumentWrite(phase, "phase.create");
+    } finally {
+      finish();
+    }
 
     if (!useGlobalHistoryStore.getState().isReplaying) {
       const cap = {
@@ -519,45 +566,34 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         },
         async redo() {
           if (get().projectEpoch !== cap.projectEpoch) return;
-          invalidatePhaseEntryLoads(cap.phase.entryId);
-          const restored = await phaseApi.createPhase({
-            id: cap.phase.id,
-            entryId: cap.phase.entryId,
-            anchorNodeId: cap.phase.anchorNodeId ?? null,
-            label: cap.phase.label,
-            summaryOverride: cap.phase.summaryOverride ?? null,
-            contentOverride: cap.phase.contentOverride ?? null,
-            contextModeOverride: cap.phase.contextModeOverride ?? null,
-            // Re-creation must never reuse the pre-delete OCC token. A stale
-            // editor that loaded the Phase before undo would otherwise pass
-            // CAS after redo (ABA).
-            version: cap.deleteVersion + 1,
-            createdAt: cap.phase.createdAt,
-            updatedAt: cap.phase.updatedAt,
-          });
-          cap.deleteVersion = writtenVersionOf(restored);
-          advancePhaseHistoryVersion(
-            cap.phase.id,
-            cap.logicalVersion,
-            cap.deleteVersion,
-          );
-          if (get().projectEpoch !== cap.projectEpoch) return;
-          invalidatePhaseEntryLoads(cap.phase.entryId);
-          set((state) => {
-            if (state.projectEpoch !== cap.projectEpoch) return state;
-            return {
-              phasesByEntry: {
-                ...state.phasesByEntry,
-                [cap.phase.entryId]: [
-                  ...(state.phasesByEntry[cap.phase.entryId] ?? []).filter(
-                    (p) => p.id !== cap.phase.id,
-                  ),
-                  restored,
-                ],
-              },
-            };
-          });
-          notifyPhaseDocumentWrite(restored, "phase.create.redo");
+          const finish = beginPhaseCreationExclusion(cap.phase.entryId);
+          try {
+            const restored = await createStoredPhase(cap.projectEpoch, {
+              id: cap.phase.id,
+              entryId: cap.phase.entryId,
+              anchorNodeId: cap.phase.anchorNodeId ?? null,
+              label: cap.phase.label,
+              summaryOverride: cap.phase.summaryOverride ?? null,
+              contentOverride: cap.phase.contentOverride ?? null,
+              contextModeOverride: cap.phase.contextModeOverride ?? null,
+              // Re-creation must never reuse the pre-delete OCC token. A stale
+              // editor that loaded the Phase before undo would otherwise pass
+              // CAS after redo (ABA).
+              version: cap.deleteVersion + 1,
+              createdAt: cap.phase.createdAt,
+              updatedAt: cap.phase.updatedAt,
+            });
+            if (get().projectEpoch !== cap.projectEpoch) return;
+            cap.deleteVersion = writtenVersionOf(restored);
+            advancePhaseHistoryVersion(
+              cap.phase.id,
+              cap.logicalVersion,
+              cap.deleteVersion,
+            );
+            notifyPhaseDocumentWrite(restored, "phase.create.redo");
+          } finally {
+            finish();
+          }
           // 付箋は通知の後に戻す。この後は段階の一覧を書かない。
           await cap.stickies.restore();
         },
@@ -903,82 +939,103 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         },
         async undo() {
           if (get().projectEpoch !== cap.projectEpoch) return;
-          invalidatePhaseEntryLoads(cap.phase.entryId);
-          let restored = await phaseApi.createPhase({
-            id: cap.phase.id,
-            entryId: cap.phase.entryId,
-            anchorNodeId: cap.phase.anchorNodeId ?? null,
-            label: cap.phase.label,
-            summaryOverride: cap.phase.summaryOverride ?? null,
-            contentOverride: cap.phase.contentOverride ?? null,
-            contextModeOverride: cap.phase.contextModeOverride ?? null,
-            // Use the most recently deleted token, not the original snapshot.
-            // Every delete→restore cycle advances monotonically and rejects
-            // editors whose session predates the deletion.
-            version:
-              (cap.redoDeleteVersion ??
-                resolvePhaseHistoryVersion(cap.phase.id, cap.logicalVersion)) +
-              1,
-            createdAt: cap.phase.createdAt,
-            updatedAt: cap.phase.updatedAt,
-          });
-          const createdVersion = writtenVersionOf(restored);
-          // 作り直した直後に外が書いていたら、履歴の版をそれ以上進めず、後の Redo を拒ませる。
-          const intervened = restored.version !== createdVersion;
-          cap.redoDeleteVersion = createdVersion;
-          advancePhaseHistoryVersion(
-            cap.phase.id,
-            cap.logicalVersion,
-            createdVersion,
-          );
-          if (get().projectEpoch !== cap.projectEpoch) return;
-          // Restore detail overrides in one aggregate write (single version bump).
-          let restoredOverrides = cap.overrides;
-          if (cap.overrides.length > 0) {
-            // 消えた欄の分は除く（1 つでもあると全体が拒まれ、付箋も戻らない）。読めなければ
-            // 除かない。空になっても書き、版の照合を残す。
-            const writable = await phaseApi
-              .filterOverridesWithDefinition(cap.overrides)
-              .catch(() => cap.overrides);
-            if (get().projectEpoch !== cap.projectEpoch) return;
-            const patched = await phaseApi.patchPhaseAggregate({
-              phaseId: cap.phase.id,
-              // 読み戻した版でなく、作成が書いた版。直後の外の保存を上書きしない。
-              baseVersion: createdVersion,
-              detailOverrides: writable.map((ov) => ({
-                definitionId: ov.definitionId,
-                value: ov.value ?? null,
-              })),
+          const finish = beginPhaseCreationExclusion(cap.phase.entryId);
+          try {
+            let restored = await createStoredPhase(cap.projectEpoch, {
+              id: cap.phase.id,
+              entryId: cap.phase.entryId,
+              anchorNodeId: cap.phase.anchorNodeId ?? null,
+              label: cap.phase.label,
+              summaryOverride: cap.phase.summaryOverride ?? null,
+              contentOverride: cap.phase.contentOverride ?? null,
+              contextModeOverride: cap.phase.contextModeOverride ?? null,
+              // Use the most recently deleted token, not the original snapshot.
+              // Every delete→restore cycle advances monotonically and rejects
+              // editors whose session predates the deletion.
+              version:
+                (cap.redoDeleteVersion ??
+                  resolvePhaseHistoryVersion(
+                    cap.phase.id,
+                    cap.logicalVersion,
+                  )) + 1,
+              createdAt: cap.phase.createdAt,
+              updatedAt: cap.phase.updatedAt,
             });
-            restored = patched.phase;
-            restoredOverrides = patched.overrides;
-            if (!intervened) {
-              advancePhaseHistoryVersion(
-                cap.phase.id,
-                cap.logicalVersion,
-                restored.version,
-              );
+            if (get().projectEpoch !== cap.projectEpoch) return;
+            const createdVersion = writtenVersionOf(restored);
+            // 作り直した直後に外が書いていたら、履歴の版をそれ以上進めず、後の Redo を拒ませる。
+            const intervened = restored.version !== createdVersion;
+            cap.redoDeleteVersion = createdVersion;
+            advancePhaseHistoryVersion(
+              cap.phase.id,
+              cap.logicalVersion,
+              createdVersion,
+            );
+            // Restore detail overrides in one aggregate write (single version bump).
+            if (cap.overrides.length > 0) {
+              // 消えた欄の分は除く（1 つでもあると全体が拒まれ、付箋も戻らない）。読めなければ
+              // 除かない。空になっても書き、版の照合を残す。
+              const writable = await phaseApi
+                .filterOverridesWithDefinition(cap.overrides)
+                .catch(() => cap.overrides);
+              if (get().projectEpoch !== cap.projectEpoch) return;
+              let patched: phaseApi.PatchPhaseAggregateResult;
+              try {
+                patched = await phaseApi.patchPhaseAggregate({
+                  phaseId: cap.phase.id,
+                  // 読み戻した版でなく、作成が書いた版。直後の外の保存を上書きしない。
+                  baseVersion: createdVersion,
+                  detailOverrides: writable.map((ov) => ({
+                    definitionId: ov.definitionId,
+                    value: ov.value ?? null,
+                  })),
+                });
+              } catch (error) {
+                if (
+                  error instanceof PhaseVersionConflictError &&
+                  get().projectEpoch === cap.projectEpoch
+                ) {
+                  // 外の変更と競合したら、仮に載せた行だけを取り下げ、再読込まで止める。
+                  const { entryId } = restored;
+                  markPhaseListUnverified(entryId);
+                  set((state) => ({
+                    phasesByEntry: {
+                      ...state.phasesByEntry,
+                      [entryId]: (state.phasesByEntry[entryId] ?? []).filter(
+                        (p) => p !== restored,
+                      ),
+                    },
+                  }));
+                }
+                throw error;
+              }
+              if (get().projectEpoch !== cap.projectEpoch) return;
+              restored = patched.phase;
+              if (!intervened) {
+                advancePhaseHistoryVersion(
+                  cap.phase.id,
+                  cap.logicalVersion,
+                  restored.version,
+                );
+              }
+              invalidatePhaseEntryLoads(cap.phase.entryId);
+              set((state) => ({
+                phasesByEntry: {
+                  ...state.phasesByEntry,
+                  [cap.phase.entryId]: (
+                    state.phasesByEntry[cap.phase.entryId] ?? []
+                  ).map((p) => (p.id === cap.phase.id ? restored : p)),
+                },
+                detailOverrides: {
+                  ...state.detailOverrides,
+                  [cap.phase.id]: patched.overrides,
+                },
+              }));
             }
+            notifyPhaseDocumentWrite(restored, "phase.delete.undo");
+          } finally {
+            finish();
           }
-          if (get().projectEpoch !== cap.projectEpoch) return;
-          invalidatePhaseEntryLoads(cap.phase.entryId);
-          set((state) => {
-            if (state.projectEpoch !== cap.projectEpoch) return state;
-            return {
-              phasesByEntry: {
-                ...state.phasesByEntry,
-                [cap.phase.entryId]: [
-                  ...(state.phasesByEntry[cap.phase.entryId] ?? []),
-                  restored,
-                ],
-              },
-              detailOverrides: {
-                ...state.detailOverrides,
-                [cap.phase.id]: restoredOverrides,
-              },
-            };
-          });
-          notifyPhaseDocumentWrite(restored, "phase.delete.undo");
           // 付箋は通知の後に戻す。この後は段階の一覧を書かない。
           await cap.stickies.restore();
         },
