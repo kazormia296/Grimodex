@@ -749,3 +749,78 @@ fn 紐づけの書込みに失敗した復元は全体を巻き戻す() -> anyho
     assert_eq!(count(&db, "SELECT count(*) FROM trash_items")?, 1);
     Ok(())
 }
+
+#[test]
+fn 残っている原本で外した固定は写しに結ばず件数で知らせる() -> anyhow::Result<()> {
+    for (keep, contexts) in [(false, "always"), (false, "suppress"), (true, "always")] {
+        let db = test_db();
+        let receipt = db.with_conn(|c| {
+            c.execute_batch(
+                "INSERT INTO codex_entries(id,project_id,type) VALUES('x','default-project','lore');
+                 INSERT INTO tree_nodes(id,project_id,node_type) VALUES('s','default-project','scene');
+                 INSERT INTO chat_sessions(id,project_id) VALUES ('pinned','default-project');
+                 INSERT INTO chat_sessions(id,project_id,codex_anchor_id) VALUES ('anchored','default-project','x');
+                 INSERT INTO chat_session_pinned_codex(id,session_id,codex_entry_id) VALUES ('p','pinned','x');
+                 INSERT INTO scene_codex_pins(scene_id,entry_id,created_at) VALUES ('s','x','t');
+                 INSERT INTO codex_quick_pins(entry_id,created_at) VALUES ('x','t');",
+            )?;
+            let receipt = super::super::links::capture(c, PROJECT, "codex-entry", "x", "j")?;
+            c.execute("DELETE FROM codex_entries WHERE id='x'", [])?;
+            Ok(receipt)
+        })?;
+        let mut request = serde_json::to_value(structure_payload(
+            "item",
+            "codex-entry",
+            json!({"originalId":"x","name":"項目","category":"lore","contextMode":"always","body":"{}"}),
+        ))?;
+        request["linkReceiptId"] = receipt["receiptId"].clone();
+        create(&db, serde_json::from_value(request)?)?;
+        // 原本は戻っていて、作者は固定を外している（keep の時は固定も戻っている）。
+        db.with_conn(|c| {
+            c.execute(
+                "INSERT INTO codex_entries(id,project_id,type,context_mode) VALUES('x','default-project','lore',?1)",
+                [contexts],
+            )?;
+            if keep {
+                c.execute_batch(
+                    "INSERT INTO chat_session_pinned_codex(id,session_id,codex_entry_id) VALUES ('p','pinned','x');
+                     INSERT INTO scene_codex_pins(scene_id,entry_id,created_at) VALUES ('s','x','t');
+                     INSERT INTO codex_quick_pins(entry_id,created_at) VALUES ('x','t');",
+                )?;
+            }
+            Ok(())
+        })?;
+        let result = restore(&db, restore_request("item"))?;
+        let id = result.new_id.clone();
+        let bound = count(
+            &db,
+            &format!(
+                "SELECT (SELECT count(*) FROM chat_session_pinned_codex WHERE codex_entry_id='{id}')
+                      + (SELECT count(*) FROM scene_codex_pins WHERE entry_id='{id}')
+                      + (SELECT count(*) FROM codex_quick_pins WHERE entry_id='{id}')
+                      + (SELECT count(*) FROM chat_sessions WHERE codex_anchor_id='{id}')"
+            ),
+        )?;
+        let skipped: Vec<_> = result
+            .skipped_links
+            .iter()
+            .map(|link| (link.kind.as_str(), link.reason.as_str(), link.count))
+            .collect();
+        if keep {
+            assert_eq!(bound, 3);
+            assert_eq!(skipped, [("anchor", "notRestored", 1)]);
+        } else {
+            assert_eq!(bound, 0);
+            assert_eq!(
+                skipped,
+                [
+                    ("anchor", "notRestored", 1),
+                    ("quickPin", "notRestored", 1),
+                    ("scenePin", "notRestored", 1),
+                    ("spotlight", "notRestored", 1),
+                ]
+            );
+        }
+    }
+    Ok(())
+}

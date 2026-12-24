@@ -15,6 +15,7 @@ const MISMATCH: &str = "mismatch";
 const OCCUPIED: &str = "occupied";
 const UNREADABLE: &str = "unreadable";
 const WITHHELD: &str = "withheld";
+const NOT_RESTORED: &str = "notRestored";
 
 /// 出来事ごとに、戻す開示の欄（控えの種類の名前と写しの欄の名前）をまとめる。版は 1 回だけ進める。
 type Reveals = BTreeMap<String, Vec<(&'static str, &'static str)>>;
@@ -111,13 +112,16 @@ pub(super) fn write(
     }
     let mut reveals = Reveals::new();
     for (name, rows) in &snapshot.rows {
-        if withhold_sessions && matches!(name.as_str(), "spotlight" | "anchor") {
-            if !rows.is_empty() {
-                outcome.skip(name, WITHHELD, rows.len());
-            }
-            continue;
-        }
         for (index, row) in rows.iter().enumerate() {
+            // 作者が外した固定は、コンテキストの設定より先に理由にする。
+            if owner.released(name, row)? {
+                outcome.skip(name, NOT_RESTORED, 1);
+                continue;
+            }
+            if withhold_sessions && matches!(name.as_str(), "spotlight" | "anchor") {
+                outcome.skip(name, WITHHELD, 1);
+                continue;
+            }
             if ["event_id", "foreshadow_id"].iter().any(|&field| {
                 key(row, field).is_some_and(|peer| unreadable_peers.contains(&(field, peer)))
             }) {
@@ -191,6 +195,54 @@ fn unreadable_data(error: &anyhow::Error) -> bool {
 type Skip = Option<&'static str>;
 
 impl Owner<'_> {
+    /// 原本が残っていて、作者が原本からこの固定（会話の固定・起点、ピン）を外していれば true。
+    fn released(&self, name: &str, row: &Value) -> anyhow::Result<bool> {
+        let (table, prefix) = match self.kind {
+            "codex-entry" => ("codex_entries", "codex"),
+            "snippet" => ("snippets", "snippet"),
+            _ => return Ok(false),
+        };
+        if self.id == self.original {
+            return Ok(false);
+        }
+        let (held, peer) = match name {
+            "spotlight" => {
+                let column = if prefix == "snippet" {
+                    "snippet_id"
+                } else {
+                    "codex_entry_id"
+                };
+                (
+                    format!("chat_session_pinned_codex WHERE session_id=?3 AND {column}=?1"),
+                    key(row, "session_id"),
+                )
+            }
+            "anchor" => (
+                format!("chat_sessions WHERE id=?3 AND {prefix}_anchor_id=?1"),
+                key(row, "session_id"),
+            ),
+            "scenePin" => (
+                "scene_codex_pins WHERE scene_id=?3 AND entry_id=?1".to_owned(),
+                key(row, "scene_id"),
+            ),
+            "quickPin" => (
+                "codex_quick_pins WHERE entry_id=?1 AND ?3 IS NOT NULL".to_owned(),
+                Some(self.original),
+            ),
+            _ => return Ok(false),
+        };
+        let Some(peer) = peer else {
+            return Ok(false);
+        };
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM {table} WHERE id=?1 AND project_id=?2)
+                AND NOT EXISTS(SELECT 1 FROM {held})"
+        );
+        Ok(self
+            .conn
+            .query_row(&sql, [self.original, self.project, peer], |r| r.get(0))?)
+    }
+
     fn peer(&self, table: &str, id: &str) -> anyhow::Result<Skip> {
         let check = match table {
             "tree_nodes" => "project_id=?2 AND node_type='scene'",

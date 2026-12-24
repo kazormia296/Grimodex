@@ -33,12 +33,20 @@ fn deleted_entry(mode: &str, phases: Value) -> anyhow::Result<Database> {
     Ok(db)
 }
 
+/// 今の原本を置く。同じ作品の原本は、会話の固定と起点を持ったままにする。
 fn original(db: &Database, project: &str, mode: &str) -> anyhow::Result<()> {
     db.with_conn(|c| {
         c.execute(
             "INSERT INTO codex_entries(id,project_id,type,context_mode) VALUES('x',?1,'lore',?2)",
             [project, mode],
         )?;
+        if project == PROJECT {
+            c.execute_batch(
+                "INSERT INTO chat_session_pinned_codex(id,session_id,codex_entry_id)
+                   SELECT 'p',id,'x' FROM chat_sessions WHERE id='pinned';
+                 UPDATE chat_sessions SET codex_anchor_id='x' WHERE id='anchored';",
+            )?;
+        }
         Ok(())
     })
 }
@@ -195,7 +203,12 @@ fn 原本が常に含めるなら控えの値と紐づけを戻す() -> anyhow::
         let copy = restore_copy(&db)?;
         assert_eq!(copy.mode, recorded);
         assert!(copy.notices.is_empty());
-        assert_eq!((copy.pinned, copy.anchored), (1, 1));
+        // 起点は原本が持ったままなので、写しには結ばない。
+        assert_eq!((copy.pinned, copy.anchored), (1, 0));
+        assert_eq!(
+            copy.skipped,
+            [("anchor".to_string(), "occupied".to_string(), 1)]
+        );
     }
     Ok(())
 }
@@ -248,7 +261,7 @@ fn 控えにもある除外の段階だけなら写しを下げない() -> anyho
     assert_eq!(copy.mode, "always");
     assert_eq!(copy.phases, [some("hidden")]);
     assert!(copy.notices.is_empty());
-    assert_eq!((copy.pinned, copy.anchored), (1, 1));
+    assert_eq!((copy.pinned, copy.anchored), (1, 0));
     Ok(())
 }
 
@@ -442,7 +455,7 @@ fn 原本が変わっていなければ引き継ぎの形を保って紐づけ�
     let copy = restore_copy(&db)?;
     assert_eq!(copy.mode, "always");
     assert_eq!(copy.phases, [some("suppress"), None, some("always")]);
-    assert_eq!((copy.pinned, copy.anchored), (1, 1));
+    assert_eq!((copy.pinned, copy.anchored), (1, 0));
     Ok(())
 }
 

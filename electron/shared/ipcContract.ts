@@ -768,6 +768,7 @@ export const LINK_REASONS = [
   "unreadable",
   "unauthorized",
   "withheld",
+  "notRestored",
 ] as const;
 
 export interface SkippedLink {
