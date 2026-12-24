@@ -6,11 +6,13 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
 } from "@testing-library/react";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { useTreeStore } from "@/features/tree/treeStore";
-import { flushAllAutoSaves } from "@/hooks/useAutoSave";
+import { discardDetachedDrafts } from "@/hooks/detachedDrafts";
+import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 import { makeNodeData } from "@/test-utils/nodeFixture";
 import type { CodexEntry } from "../api";
 import { buildSceneTimeIndex } from "../context/sceneTimeIndex";
@@ -78,7 +80,10 @@ beforeEach(() => {
   vi.mocked(updatePhase).mockReset();
 });
 afterEach(() => {
+  discardAllAutoSaves();
   cleanup();
+  // 帯で止めた下書きは外れる時に預けられる。次の試験の欄へ戻さない。
+  discardDetachedDrafts(`codex-phase:${entry.id}:${phase.id}:summary`);
   vi.restoreAllMocks();
   useTreeStore.setState(initialTree);
   usePhaseStore.setState(initialPhases);
@@ -99,6 +104,10 @@ function view() {
 }
 function summaryField() {
   return screen.getByRole("textbox");
+}
+/** 画面が持つ一覧の行の概要。書込みの返値で置き換わる。 */
+function storedSummary() {
+  return usePhaseStore.getState().phasesByEntry[entry.id]?.[0]?.summaryOverride;
 }
 async function typeSummary(value: string) {
   fireEvent.change(summaryField(), { target: { value } });
@@ -176,7 +185,7 @@ describe.each([
       0,
     );
     expect(summaryField()).toHaveValue("春夏");
-    expect(phaseRead.row.summaryOverride).toBe(returned.summaryOverride);
+    expect(storedSummary()).toBe(returned.summaryOverride);
   });
 });
 
@@ -192,4 +201,122 @@ it("返った版がない時は土台を進めず競合を知らせる", async (
   await typeSummary("春夏");
   expect(updatePhase).toHaveBeenCalledTimes(1);
   expect(useExternalWriteStore.getState().conflicts.length).toBeGreaterThan(0);
+  expect(summaryField()).toHaveValue("春夏");
+  expect(storedSummary()).toBe("外の概要");
 });
+
+it("保存の返事を待つ間に打ち足した下書きは、帯を出さずに続けて送る", async () => {
+  view();
+  const saved = summaryDocFromPlain("春");
+  let reply!: () => void;
+  vi.mocked(updatePhase)
+    .mockImplementationOnce(
+      () =>
+        new Promise<CodexEntryPhase>((resolve) => {
+          reply = () =>
+            resolve(
+              attachWrittenVersion(
+                { ...phase, summaryOverride: saved, version: 4 },
+                4,
+              ),
+            );
+        }),
+    )
+    .mockResolvedValueOnce(
+      attachWrittenVersion(
+        { ...phase, summaryOverride: "春夏", version: 5 },
+        5,
+      ),
+    );
+  fireEvent.change(summaryField(), { target: { value: "春" } });
+  let flushing!: Promise<void>;
+  act(() => {
+    flushing = flushAllAutoSaves();
+  });
+  await waitFor(() => expect(updatePhase).toHaveBeenCalledTimes(1));
+  phaseRead.row = { ...phase, summaryOverride: saved, version: 4 };
+  fireEvent.change(summaryField(), { target: { value: "春夏" } });
+  await act(async () => {
+    reply();
+    await flushing;
+  });
+  expect(updatePhase).toHaveBeenCalledTimes(2);
+  expect(updatePhase).toHaveBeenLastCalledWith(
+    phase.id,
+    { summaryOverride: "春夏" },
+    expect.objectContaining({ baseVersion: 4 }),
+  );
+  expect(useExternalWriteStore.getState().conflicts).toHaveLength(0);
+});
+
+describe.each(["保存の返事を待つ間", "保存が返った後"] as const)(
+  "版の違う保存で、%sに保存前の文へ打ち戻した下書き",
+  (timing) => {
+    it("帯で保持を選ぶと、打った文を送る", async () => {
+      const outside = { ...phase, summaryOverride: "外の概要", version: 5 };
+      const load = vi.fn(async () => {
+        usePhaseStore.setState({ phasesByEntry: { [entry.id]: [outside] } });
+      });
+      usePhaseStore.setState({ loadPhasesForEntry: load });
+      view();
+      let reply!: () => void;
+      vi.mocked(updatePhase)
+        .mockImplementationOnce(
+          () =>
+            new Promise<CodexEntryPhase>((resolve) => {
+              // 書込みが作った版（4）と、読み直した行の版（5）が違う返値。
+              reply = () => resolve(attachWrittenVersion({ ...outside }, 4));
+            }),
+        )
+        .mockResolvedValueOnce(
+          attachWrittenVersion({ ...phase, version: 6 }, 6),
+        );
+      const deliver = (flushing: Promise<void>) =>
+        act(async () => {
+          reply();
+          await flushing;
+        });
+      const typeBack = () =>
+        fireEvent.change(summaryField(), { target: { value: "元の概要" } });
+
+      fireEvent.change(summaryField(), { target: { value: "春" } });
+      let flushing!: Promise<void>;
+      act(() => {
+        flushing = flushAllAutoSaves().catch(() => {});
+      });
+      await waitFor(() => expect(updatePhase).toHaveBeenCalledTimes(1));
+      phaseRead.row = outside;
+      if (timing === "保存が返った後") {
+        await deliver(flushing);
+        typeBack();
+        await act(async () => {
+          await flushAllAutoSaves().catch(() => {});
+        });
+      } else {
+        typeBack();
+        await deliver(flushing);
+      }
+      expect(updatePhase).toHaveBeenCalledTimes(1);
+      expect(useExternalWriteStore.getState().conflicts.length).toBeGreaterThan(
+        0,
+      );
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("external-edit-keep"));
+      });
+      await waitFor(() =>
+        expect(useExternalWriteStore.getState().conflicts).toHaveLength(0),
+      );
+      await act(async () => {
+        await flushAllAutoSaves();
+      });
+      expect(load).toHaveBeenCalled();
+      expect(updatePhase).toHaveBeenCalledTimes(2);
+      expect(updatePhase).toHaveBeenLastCalledWith(
+        phase.id,
+        { summaryOverride: "元の概要" },
+        expect.objectContaining({ baseVersion: 5 }),
+      );
+    });
+  },
+);
