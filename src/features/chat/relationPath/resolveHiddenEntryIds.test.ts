@@ -13,6 +13,8 @@ import {
 } from "@/features/codex/entryExclusion";
 import * as index from "../context/sources/codexContextIndex";
 import {
+  resolveConnectionHiddenEntryIds,
+  resolveConnectionsTemporalInput,
   resolveHiddenEntryIds,
   resolveRelationPathTemporalInput,
 } from "./resolveHiddenEntryIds";
@@ -22,7 +24,7 @@ const db = vi.hoisted(() => ({
   phases: vi.fn(),
   chat: {
     chatScope: "project",
-    activeSceneId: "scene-1",
+    activeSceneId: "scene-1" as string | null,
     scopeAnchorId: null as string | null,
     threadFocusOverride: null as null | { threadId: string; title: string },
   },
@@ -97,6 +99,42 @@ it("時期で除外が解除される項目は、解除の前の場面では除�
   expect(await resolveHiddenEntryIds("project", ["candidate"])).toEqual(
     new Set(),
   );
+});
+
+it("connections は codex で最新、scene では scene、scene 無しでは base を使う", () => {
+  db.chat.chatScope = "codex";
+  db.chat.activeSceneId = "3";
+  expect(resolveConnectionsTemporalInput().anchor).toEqual({ kind: "latest" });
+  db.chat.chatScope = "project";
+  expect(resolveConnectionsTemporalInput().anchor).toEqual({
+    kind: "scene",
+    sceneId: "3",
+  });
+  db.chat.activeSceneId = null;
+  expect(resolveConnectionsTemporalInput().anchor).toEqual({ kind: "base" });
+});
+
+it("connections の時期で解いた除外を返す", async () => {
+  db.entries.mockResolvedValue([{ id: "candidate", contextMode: "hidden" }]);
+  db.phases.mockResolvedValue([
+    {
+      id: "phase",
+      entryId: "candidate",
+      anchorNodeId: "2",
+      contextModeOverride: "mentioned",
+      summaryOverride: null,
+      contentOverride: null,
+    },
+  ]);
+  db.chat.activeSceneId = "1";
+  db.chat.chatScope = "project";
+  expect(
+    await resolveConnectionHiddenEntryIds("project", ["candidate"]),
+  ).toEqual(new Set(["candidate"]));
+  db.chat.activeSceneId = "2";
+  expect(
+    await resolveConnectionHiddenEntryIds("project", ["candidate"]),
+  ).toEqual(new Set());
 });
 
 it("thread の指定がある時は codex でも最新の時期にしない", () => {

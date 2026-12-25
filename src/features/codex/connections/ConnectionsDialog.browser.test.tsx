@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   cleanup,
   fireEvent,
@@ -11,6 +11,8 @@ import type { CodexEntry } from "../api";
 const store = vi.hoisted(() => ({
   entries: [] as CodexEntry[],
   types: [] as never[],
+  listRelations: vi.fn(),
+  resolveHidden: vi.fn(),
 }));
 vi.mock("./connectionsAvailability", () => ({
   CODEX_CONNECTIONS_UI_ENABLED: true,
@@ -31,6 +33,16 @@ vi.mock("../codexStore", () => ({
   useCodexStore: (selector: (state: typeof store) => unknown) =>
     selector(store),
 }));
+vi.mock("../codexRelationApi", () => ({
+  listCodexRelations: (...args: unknown[]) => store.listRelations(...args),
+}));
+vi.mock("../codexRelationEvents", () => ({
+  subscribeCodexRelationsChanged: () => () => {},
+}));
+vi.mock("./connectionsChatBridge", () => ({
+  resolveConnectionsHiddenEntryIds: (...args: unknown[]) =>
+    store.resolveHidden(...args),
+}));
 import { ConnectionsDialog } from "./ConnectionsDialog";
 import { ConnectionsEntry } from "./ConnectionsEntry";
 import { RelationsTab } from "../components/RelationsTab";
@@ -38,6 +50,11 @@ import { RelationsTab } from "../components/RelationsTab";
 afterEach(() => {
   cleanup();
   document.body.innerHTML = "";
+});
+
+beforeEach(() => {
+  store.listRelations.mockReset().mockResolvedValue([]);
+  store.resolveHidden.mockReset().mockResolvedValue(new Set());
 });
 
 const self = {
@@ -101,6 +118,36 @@ describe("つながり小窓のブラウザ配置", () => {
     }
   });
 
+  it("幅 720 px で一覧が小窓の中に収まる", async () => {
+    await page.viewport(720, 800);
+    const other = { ...self, id: "other", name: unbrokenName } as CodexEntry;
+    store.entries = [self, other];
+    store.listRelations.mockResolvedValue([
+      {
+        id: "link",
+        fromCodexId: "self",
+        toCodexId: "other",
+        directionality: "directed",
+        relationType: "友人",
+        label: "友人",
+      },
+    ]);
+    const view = render(
+      <ConnectionsDialog entry={self} open onOpenChange={() => {}} />,
+    );
+    fireEvent.change(screen.getByRole("textbox", { name: "相手の項目" }), {
+      target: { value: "A" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: new RegExp(unbrokenName) }),
+    );
+    await screen.findByText("直接つながっている");
+    const dialog = screen.getByRole("dialog").getBoundingClientRect();
+    const list = screen.getByText("直接つながっている").getBoundingClientRect();
+    expect(list.left).toBeGreaterThanOrEqual(dialog.left);
+    expect(list.right).toBeLessThanOrEqual(dialog.right);
+    view.unmount();
+  });
   it("入口は本物の viewport 判定で 720 px 未満には出ない", async () => {
     await page.viewport(719, 800);
     const hiddenView = render(<ConnectionsEntry entry={self} />);

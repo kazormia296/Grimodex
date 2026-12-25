@@ -7,9 +7,29 @@ import type { CodexEntry } from "../api";
 const holder = vi.hoisted(() => ({
   entries: [] as CodexEntry[],
   types: [] as { slug: string; label: string }[],
+  relations: [] as Record<string, unknown>[],
+  listRelations:
+    vi.fn<(...args: unknown[]) => Promise<Record<string, unknown>[]>>(),
+  resolveHidden: vi.fn(),
+  relationChanged: vi.fn(
+    (_projectId: string, _callback: () => void) => () => {},
+  ),
 }));
 vi.mock("../codexStore", () => ({
   useCodexStore: (selector: (s: typeof holder) => unknown) => selector(holder),
+}));
+vi.mock("../codexRelationApi", () => ({
+  listCodexRelations: (projectId: string) => holder.listRelations(projectId),
+}));
+vi.mock("../codexRelationEvents", () => ({
+  subscribeCodexRelationsChanged: (projectId: string, callback: () => void) =>
+    holder.relationChanged(projectId, callback),
+}));
+vi.mock("./connectionsChatBridge", () => ({
+  resolveConnectionsHiddenEntryIds: (
+    projectId: string,
+    entryIds: readonly string[],
+  ) => holder.resolveHidden(projectId, entryIds),
 }));
 import { ConnectionsDialog } from "./ConnectionsDialog";
 
@@ -29,6 +49,13 @@ const open = (onOpenChange = vi.fn()) =>
 beforeEach(() => {
   holder.entries = [self];
   holder.types = [];
+  holder.relations = [];
+  holder.listRelations.mockClear();
+  holder.resolveHidden.mockClear();
+  holder.relationChanged.mockClear();
+  holder.listRelations.mockResolvedValue([]);
+  holder.resolveHidden.mockResolvedValue(new Set());
+  holder.relationChanged.mockReturnValue(() => {});
 });
 
 describe("相手の項目を選ぶ小窓", () => {
@@ -57,6 +84,7 @@ describe("相手の項目を選ぶ小窓", () => {
   it("AI から除外の項目にも札を付けて選べる", async () => {
     const hidden = entry("hidden", "秘密", "p", "hidden");
     holder.entries = [self, hidden];
+    holder.resolveHidden.mockResolvedValue(new Set(["hidden"]));
     const user = userEvent.setup();
     open();
     await user.type(
@@ -98,6 +126,146 @@ describe("相手の項目を選ぶ小窓", () => {
       expect(document.activeElement).toBe(
         screen.getByRole("textbox", { name: "相手の項目" }),
       ),
+    );
+  });
+  it("関係を読めない時は確かめられない旨を出し、つながっていないと出さない", async () => {
+    holder.entries = [self, entry("other", "ミナ")];
+    holder.listRelations.mockRejectedValueOnce(new Error("read failed"));
+    const user = userEvent.setup();
+    open();
+    await user.type(
+      screen.getByRole("textbox", { name: "相手の項目" }),
+      "ミナ",
+    );
+    await user.click(screen.getByRole("button", { name: /ミナ/ }));
+    expect(
+      await screen.findByText(
+        "内容を確かめられませんでした。もう一度お試しください",
+      ),
+    );
+    expect(
+      screen.queryByText("この 2 つの項目は、つながっていません。"),
+    ).toBeNull();
+  });
+  it("調べている間の文を出す", async () => {
+    holder.entries = [self, entry("other", "ミナ")];
+    holder.listRelations.mockReturnValue(new Promise(() => {}));
+    const user = userEvent.setup();
+    open();
+    await user.type(
+      screen.getByRole("textbox", { name: "相手の項目" }),
+      "ミナ",
+    );
+    await user.click(screen.getByRole("button", { name: /ミナ/ }));
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "つながりを調べています…",
+    );
+  });
+  it("古い相手の結果で上書きしない", async () => {
+    holder.entries = [self, entry("first", "ミナ"), entry("second", "ユリ")];
+    let releaseFirst!: (rows: Record<string, unknown>[]) => void;
+    holder.listRelations
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            releaseFirst = resolve;
+          }),
+      )
+      .mockResolvedValueOnce([
+        {
+          id: "second-link",
+          fromCodexId: "self",
+          toCodexId: "second",
+          relationType: "友人",
+          label: "友人",
+          directionality: "directed",
+        },
+      ]);
+    const user = userEvent.setup();
+    open();
+    await user.type(
+      screen.getByRole("textbox", { name: "相手の項目" }),
+      "ミナ",
+    );
+    await user.click(screen.getByRole("button", { name: /ミナ/ }));
+    await waitFor(() => expect(holder.listRelations).toHaveBeenCalled());
+    await user.click(screen.getByRole("button", { name: "選び直す" }));
+    await user.type(
+      screen.getByRole("textbox", { name: "相手の項目" }),
+      "ユリ",
+    );
+    await user.click(screen.getByRole("button", { name: /ユリ/ }));
+    expect(await screen.findByText("直接つながっている")).toBeTruthy();
+    releaseFirst([]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.getByText("相手の項目：ユリ")).toBeTruthy();
+    expect(screen.getByText("直接つながっている")).toBeTruthy();
+  });
+  it("時期で AI から除外になる項目に札と渡せない理由を出す", async () => {
+    const hidden = entry("hidden", "秘密");
+    holder.entries = [self, hidden];
+    holder.listRelations.mockResolvedValue([
+      {
+        id: "hidden-link",
+        fromCodexId: "self",
+        toCodexId: "hidden",
+        relationType: "知人",
+        label: "知人",
+        directionality: "directed",
+      },
+    ]);
+    holder.resolveHidden.mockResolvedValue(new Set(["hidden"]));
+    const user = userEvent.setup();
+    open();
+    await user.type(
+      screen.getByRole("textbox", { name: "相手の項目" }),
+      "秘密",
+    );
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole("button", { name: /秘密/ })).getByText(
+          "（AI から除外）",
+        ),
+      ).toBeTruthy(),
+    );
+    await user.click(screen.getByRole("button", { name: /秘密/ }));
+    expect(
+      await screen.findByText(
+        "「AI から除外」の項目を通るため、AI に渡せません",
+      ),
+    ).toBeTruthy();
+    expect(screen.getByText("秘密")).toBeTruthy();
+  });
+  it("除外の解き直しに失敗しても項目の設定で札を付ける", async () => {
+    holder.entries = [self, entry("hidden", "秘密", "p", "hidden")];
+    holder.resolveHidden.mockRejectedValue(new Error("phase read failed"));
+    const user = userEvent.setup();
+    open();
+    await user.type(
+      screen.getByRole("textbox", { name: "相手の項目" }),
+      "秘密",
+    );
+    expect(await screen.findByText("（AI から除外）")).toBeTruthy();
+  });
+  it("関係が変わったら読み直す", async () => {
+    holder.entries = [self, entry("other", "ミナ")];
+    let changed = () => {};
+    holder.relationChanged.mockImplementation((_id, callback) => {
+      changed = callback as () => void;
+      return () => {};
+    });
+    const user = userEvent.setup();
+    open();
+    await user.type(
+      screen.getByRole("textbox", { name: "相手の項目" }),
+      "ミナ",
+    );
+    await user.click(screen.getByRole("button", { name: /ミナ/ }));
+    await waitFor(() => expect(holder.listRelations).toHaveBeenCalled());
+    const calls = holder.listRelations.mock.calls.length;
+    changed();
+    await waitFor(() =>
+      expect(holder.listRelations.mock.calls.length).toBeGreaterThan(calls),
     );
   });
   it("閉じて開き直すと相手は未定に戻る", async () => {

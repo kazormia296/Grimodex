@@ -105,12 +105,14 @@ export function ConnectionsResults({
                           details?.relationType ||
                           relation.relationId;
                         return (
-                          <span key={relation.relationId}>
+                          <span key={relation.relationId} className="break-all">
                             {t("codex.connections.link", { arrow, label })}
                           </span>
                         );
                       })}
-                    {entryNames.get(id) ?? id}
+                    <span className="break-all">
+                      {entryNames.get(id) ?? id}
+                    </span>
                     {excludedEntryIds.has(id) && (
                       <span className="ml-1 shrink-0">
                         {t("codex.connections.excludedTag")}
