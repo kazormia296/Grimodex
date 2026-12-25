@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 
 const OPEN_BUDGET: Duration = Duration::from_millis(500);
 // 事前の見積り用。実際の期限は検出開始から全作品で共有する。
-const NODE_US: u128 = 1_000;
-const DESCENDANT_US: u128 = 400;
+const NODE_US: u128 = 2_000;
+const DESCENDANT_US: u128 = 1_250;
+const BATCH_US: u128 = 100_000;
 
 const OCCUPIED: &str = "SELECT 1 FROM tree_nodes WHERE project_id = ?1 AND parent_id IS ?2
     AND sort_order = ?3 AND archived_at IS NULL";
@@ -33,6 +34,9 @@ struct ParentGroup {
     targets: HashSet<String>,
     updates: usize,
     has_folder: bool,
+    estimate_us: u128,
+    max_row_us: u128,
+    last_assignment: Option<i64>,
 }
 
 type Groups = BTreeMap<(String, Option<String>), ParentGroup>;
@@ -58,6 +62,41 @@ fn live_groups(conn: &Connection) -> anyhow::Result<Groups> {
             group.updates += usize::try_from(count - 1)?;
             group.has_folder |= folders > 0;
             group.targets.insert(key);
+        }
+    }
+    {
+        // 既存の確定記録を使い、まだ手を付けていない親、前回の確定が古い親を先に回す。
+        let mut latest = conn.prepare(
+            "SELECT MAX((SELECT c.id FROM change_events c
+               JOIN narrative_change_transactions t ON t.project_id=c.project_id
+                 AND t.source_change_event_uid=c.event_uid AND t.origin='migration'
+               WHERE c.project_id=n.project_id AND c.domain='tree' AND c.op_type='tree.node.patch'
+                 AND c.entity_id=n.id ORDER BY c.sequence DESC LIMIT 1))
+             FROM tree_nodes n WHERE n.project_id=?1 AND n.parent_id IS ?2 AND n.archived_at IS NULL",
+        )?;
+        let mut folders = conn.prepare(
+            "SELECT id, sort_order FROM tree_nodes WHERE project_id=?1 AND parent_id IS ?2
+             AND node_type='folder' AND archived_at IS NULL",
+        )?;
+        let prioritize_by_history = groups.len() > 1;
+        for ((project, parent), group) in &mut groups {
+            if prioritize_by_history {
+                group.last_assignment =
+                    latest.query_row(params![project, parent], |row| row.get(0))?;
+            }
+            group.estimate_us = group.updates as u128 * NODE_US;
+            if group.has_folder {
+                let mut rows = folders.query(params![project, parent])?;
+                while let Some(row) = rows.next()? {
+                    if group.targets.contains(row.get_ref(1)?.as_str()?) {
+                        let descendants =
+                            live_scene_subtree_count(conn, project, row.get_ref(0)?.as_str()?)?;
+                        let cost = descendants as u128 * DESCENDANT_US;
+                        group.estimate_us += cost;
+                        group.max_row_us = group.max_row_us.max(NODE_US + cost);
+                    }
+                }
+            }
         }
     }
     Ok(groups)
@@ -125,8 +164,10 @@ fn keys_in_gap(
         if budget.expired() {
             return None;
         }
-        let last = keys.last().map(String::as_str).or(lower);
-        keys.push(tree_order_in_gap(last, upper)?);
+        let previous = keys.last().map(String::as_str).or(lower);
+        let key = tree_order_in_gap(previous, upper)?;
+        validate_order_key(&key).ok()?;
+        keys.push(key);
     }
     Some(keys)
 }
@@ -150,18 +191,16 @@ fn plan_siblings<'a>(
         let count = group.len() - 1;
         // 表示順に進み、配置済みの末尾と次の組の先頭を区間の境界にする。
         let upper = groups.peek().map(|next| next[0].key.as_str());
-        let (rows, keys) = if let Some(keys) = keys_in_gap(count, Some(key), upper, budget) {
+        // 元の鍵に残る行を連続させるため、割当先の外側から確定する。
+        if let Some(keys) = keys_in_gap(count, Some(key), upper, budget) {
             lower = keys.last().cloned();
-            (&group[1..], keys)
+            changes.extend(group[1..].iter().zip(keys).rev());
+        } else if let Some(keys) = keys_in_gap(count, previous.as_deref(), Some(key), budget) {
+            changes.extend(group[..count].iter().zip(keys));
         } else {
-            let Some(keys) = keys_in_gap(count, previous.as_deref(), Some(key), budget) else {
-                budget.check()?;
-                *skipped += 1;
-                continue;
-            };
-            (&group[..count], keys)
-        };
-        changes.extend(rows.iter().zip(keys));
+            budget.check()?;
+            *skipped += 1;
+        }
     }
     Ok(changes)
 }
@@ -218,14 +257,31 @@ thread_local! {
     pub(super) static LIST_IDS_BEFORE_WRITE: std::cell::Cell<Option<Vec<String>>> = const { std::cell::Cell::new(None) };
 }
 
+#[derive(Clone, Copy)]
 struct Budget {
-    limit: Duration,
+    limit_us: u128,
+    spent_us: u128,
     deadline: Instant,
+    #[cfg(test)]
+    writes_left: Option<usize>,
 }
 
 impl Budget {
     fn expired(&self) -> bool {
         Instant::now() >= self.deadline
+    }
+
+    fn full(&self) -> bool {
+        self.spent_us >= self.limit_us || self.expired()
+    }
+
+    fn fits(&self, cost: u128, reserve: Duration) -> bool {
+        self.spent_us + cost <= self.limit_us
+            && cost + reserve.as_micros()
+                < self
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_micros()
     }
 
     fn check(&self) -> anyhow::Result<()> {
@@ -251,7 +307,7 @@ fn timed<T>(
 
 enum Assignment {
     Completed(usize),
-    TooLarge(usize),
+    Partial,
 }
 
 fn repair_in_tx(
@@ -271,37 +327,33 @@ fn repair_in_tx(
             .collect::<rusqlite::Result<_>>()?;
         LIST_IDS_BEFORE_WRITE.set(Some(ids));
     }
+    let start = Instant::now();
     let before = screen_order(tx, project, parent, budget)?;
-    let count = before
-        .siblings
-        .chunk_by(|a, b| a.key == b.key)
-        .filter(|group| targets.contains(&group[0].key))
-        .map(|group| group.len() - 1)
-        .sum::<usize>();
-    let mut estimate = count as u128 * NODE_US;
-    if estimate > budget.limit.as_micros() {
-        return Ok(Assignment::TooLarge(count));
-    }
-    budget.check()?;
+    let reserve = (start.elapsed() * 2).max(Duration::from_millis(20));
     let changes = plan_siblings(&before.siblings, targets, &mut skipped, budget)?;
-    for (node, _) in &changes {
-        if node.folder {
-            budget.check()?;
-            estimate += live_scene_subtree_count(tx, project, &node.id)? as u128 * DESCENDANT_US;
-            if estimate > budget.limit.as_micros() {
-                return Ok(Assignment::TooLarge(changes.len()));
-            }
-        }
-    }
+    let batch_start = budget.spent_us;
+    let mut assignment = Assignment::Completed(skipped);
     for (node, key) in changes {
         budget.check()?;
+        if budget.spent_us - batch_start >= BATCH_US || budget.full() {
+            assignment = Assignment::Partial;
+            break;
+        }
+        let mut cost = NODE_US;
+        if node.folder {
+            cost += live_scene_subtree_count(tx, project, &node.id)? as u128 * DESCENDANT_US;
+        }
+        if !budget.fits(cost, reserve) {
+            assignment = Assignment::Partial;
+            break;
+        }
         write_position(tx, session, project, node, &key)?;
+        budget.spent_us += cost;
         #[cfg(test)]
-        if let Some(left) = EXPIRE_AFTER_WRITES.take() {
-            if left == 1 {
-                budget.deadline = Instant::now();
-            } else {
-                EXPIRE_AFTER_WRITES.set(Some(left - 1));
+        if let Some(left) = &mut budget.writes_left {
+            *left = left.saturating_sub(1);
+            if *left == 0 {
+                budget.spent_us = budget.limit_us;
             }
         }
     }
@@ -316,7 +368,7 @@ fn repair_in_tx(
                 .eq(after.siblings.iter().map(|n| &n.id)),
         "tree sibling order changed during maintenance"
     );
-    Ok(Assignment::Completed(skipped))
+    Ok(assignment)
 }
 
 pub(crate) fn repair(db: &Database, path: &std::path::Path) -> anyhow::Result<()> {
@@ -329,30 +381,35 @@ pub(super) fn repair_with_budget(
     limit: Duration,
 ) -> anyhow::Result<()> {
     let mut budget = Budget {
-        limit,
+        limit_us: limit.as_micros(),
+        spent_us: 0,
         deadline: Instant::now() + limit,
+        #[cfg(test)]
+        writes_left: EXPIRE_AFTER_WRITES.take(),
     };
     let groups = db.with_conn_mut(|conn| timed(conn, budget.deadline, live_groups))?;
     if groups.is_empty() {
         return Ok(());
     }
-    let session = uuid::Uuid::new_v4();
+    let session = uuid::Uuid::new_v4().to_string();
     let mut skipped = 0;
     let mut failed = 0;
-    let mut oversized_parents = 0;
-    let mut oversized_updates = 0;
-    let mut remaining = groups.len();
-    // 短い組を先に確定する。同じ見積りの組では、開始位置を開くたびに分散する。
     let mut groups: Vec<_> = groups.into_iter().collect();
-    groups.rotate_left(session.as_u128() as usize % remaining);
-    groups.sort_by_key(|(_, group)| (group.updates, group.has_folder));
-    let session = session.to_string();
+    groups.sort_by_key(|(_, group)| {
+        // 一行だけで予算を使い切る親より、ほかの親に先に番を回す。
+        let heavy = group.max_row_us > budget.limit_us;
+        (heavy, group.last_assignment, group.estimate_us)
+    });
+    let mut groups = std::collections::VecDeque::from(groups);
     let maintenance = Database::new_for_workspace_maintenance(path)?;
     maintenance.with_conn_mut(|conn| {
-        for ((project, parent), group) in groups {
-            if budget.expired() {
+        let mut attempts_left = groups.len();
+        while !budget.full() && attempts_left > 0 {
+            let Some(((project, parent), group)) = groups.pop_front() else {
                 break;
-            }
+            };
+            attempts_left -= 1;
+            let mut batch = budget;
             let result = with_immediate_transaction(conn, |tx| {
                 let assignment = timed(tx, budget.deadline, |tx| {
                     repair_in_tx(
@@ -361,17 +418,19 @@ pub(super) fn repair_with_budget(
                         &project,
                         parent.as_deref(),
                         &group.targets,
-                        &mut budget,
+                        &mut batch,
                     )
                 })?;
                 budget.check()?;
                 Ok(assignment)
             });
             match result {
-                Ok(Assignment::Completed(count)) => skipped += count,
-                Ok(Assignment::TooLarge(count)) => {
-                    oversized_parents += 1;
-                    oversized_updates += count;
+                Ok(assignment) => {
+                    budget = batch;
+                    match assignment {
+                        Assignment::Completed(count) => skipped += count,
+                        Assignment::Partial => groups.push_back(((project, parent), group)),
+                    }
                 }
                 Err(_) if budget.expired() => {
                     tracing::warn!(
@@ -383,15 +442,12 @@ pub(super) fn repair_with_budget(
                 Err(error) if !conn.is_autocommit() => return Err(error),
                 Err(_) => failed += 1,
             }
-            remaining -= 1;
         }
         Ok(())
     })?;
-    if oversized_parents > 0 || remaining > 0 {
+    if !groups.is_empty() {
         tracing::warn!(
-            oversized_parents,
-            oversized_updates,
-            remaining,
+            remaining = groups.len(),
             "workspace tree order maintenance deferred parents"
         );
     }

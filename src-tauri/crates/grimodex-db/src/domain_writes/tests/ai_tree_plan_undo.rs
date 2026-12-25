@@ -705,6 +705,45 @@ fn tree_order_checks_plan_version_and_position_on_reopen() -> anyhow::Result<()>
 }
 
 #[test]
+fn tree_order_checks_move_only_plan_version_on_reopen() -> anyhow::Result<()> {
+    let ws = tree_order_open::Workspace::new()?;
+    let undo = ws.db(|db| {
+        run_sql(db, "INSERT INTO projects (id, title) VALUES ('p1', 'One')");
+        tree_node_create(db, tree_create_payload("root", "folder", "a0", None))?;
+        run_sql(
+            db,
+            "INSERT INTO tree_nodes (id, project_id, parent_id, node_type, sort_order)
+             VALUES ('first', 'p1', 'root', 'folder', 'a0')",
+        );
+        tree_node_create(db, tree_create_payload("moved", "folder", "a1", None))?;
+        seed_ai_tree_authority(db, "moved");
+        let mut plan = ai_tree_payload("move");
+        plan.creates.clear();
+        plan.updates = vec![movement("moved", "root", "a1")];
+        plan.ops = Some(vec![
+            json!({"op":"move", "nodeId":"moved", "newParentRef":"root", "pos":{}}),
+        ]);
+        let receipt = apply_ai_tree_plan(db, plan)?;
+        run_sql(db, "UPDATE tree_nodes SET sort_order='a1' WHERE id='first'");
+        Ok(undo_payload(&receipt, "undo-move"))
+    })?;
+    ws.open()?;
+    ws.db(|db| {
+        let row = db.with_conn(|conn| select_tree_node(conn, "p1", "moved"))?;
+        assert_ne!(row["sortOrder"], "a1");
+        assert_eq!(row["version"], undo.expected_versions[0].version + 1);
+        assert_refused_unchanged(
+            db,
+            undo,
+            "AI_TREE_PLAN_VERSION_MISMATCH:",
+            "moved",
+            "SELECT 1",
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn tree_order_redo_records_and_checks_the_persisted_key() -> anyhow::Result<()> {
     let db = tree_sort_order::project()?;
     let mut plan = scaffold("forward", "created", "chapter", "scene");

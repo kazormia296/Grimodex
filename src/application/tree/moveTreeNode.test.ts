@@ -80,6 +80,31 @@ describe("moveTreeNode", () => {
     ).toBe(-1);
   });
 
+  it.each(["z", "a", "m", "tail"])(
+    "restores the visible position of %s during a partial reassignment",
+    async (id) => {
+      const ports = harness([
+        node("z", "a1"),
+        node("a", "a1"),
+        node("m", "a1"),
+        node("tail", "a1V"),
+        node("next", "a2"),
+      ]);
+      const order = () =>
+        [...ports.currentNodes]
+          .sort((a, b) => cmpKeys(a.sortOrder, b.sortOrder))
+          .map((entry) => entry.id);
+      const original = order();
+      await moveTreeNode(id, null, undefined, ports);
+      const moved = order();
+      expect(moved).toEqual([...original.filter((item) => item !== id), id]);
+      await ports.history[0]!.undo();
+      expect(order()).toEqual(original);
+      await ports.history[0]!.redo();
+      expect(order()).toEqual(moved);
+    },
+  );
+
   it("passes null parent ids through to persistence", async () => {
     const ports = harness([{ ...node("a", "a0"), parentId: "folder" }]);
 

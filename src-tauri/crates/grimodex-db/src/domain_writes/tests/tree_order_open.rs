@@ -484,6 +484,110 @@ fn commits_complete_parents_independently() -> anyhow::Result<()> {
 }
 
 #[test]
+fn preserves_every_boundary_and_fits_the_remaining_keys_on_reopen() -> anyhow::Result<()> {
+    for (bound, reverse) in [("a1000001", false), ("a10", true)] {
+        let ws = Workspace::new()?;
+        ws.db(|db| {
+            seed(db, "low", "scene", None, "a0", RFC)?;
+            for id in ["z", "a", "m", "c", "b", "k"] {
+                seed(db, id, "scene", None, "a1", RFC)?;
+            }
+            seed(db, "high", "scene", None, bound, RFC)?;
+            db.with_conn(|conn| Ok(conn.execute_batch("ANALYZE")?))
+        })?;
+        let original = ws.db(screen)?;
+        for written in 1..=5 {
+            tree_order_maintenance::EXPIRE_AFTER_WRITES.set(Some(1));
+            ws.open()?;
+            ws.db(|db| {
+                assert_eq!(screen(db)?, original);
+                for (index, id) in original[1..7].iter().enumerate() {
+                    let row = db.with_conn(|conn| select_tree_node(conn, PROJECT, id))?;
+                    let key = row["sortOrder"].as_str().unwrap();
+                    validate_order_key(key)?;
+                    let changed = if reverse {
+                        index < written
+                    } else {
+                        index >= 6 - written
+                    };
+                    assert_eq!(key != "a1", changed, "{id} at {written}");
+                    assert_eq!(row["version"], if changed { 2 } else { 1 });
+                }
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn replays_moves_on_each_side_of_a_partial_assignment() -> anyhow::Result<()> {
+    for index in 0..4 {
+        let ws = Workspace::new()?;
+        seed_keys(&ws, &["a1", "a1", "a1", "a1", "a2"])?;
+        tree_order_maintenance::EXPIRE_AFTER_WRITES.set(Some(1));
+        ws.open()?;
+        ws.db(|db| {
+            let original = screen(db)?;
+            let id = &original[index];
+            let row = db.with_conn(|conn| select_tree_node(conn, PROJECT, id))?;
+            let key = row["sortOrder"].as_str().unwrap();
+            let version = row["version"].as_i64().unwrap();
+            let place = |step, order| {
+                tree_node_patch(
+                    db,
+                    patch(
+                        id,
+                        version + step,
+                        json!({"parentId":null, "sortOrder":order}),
+                        &format!("2026-07-30T00:00:0{step}Z"),
+                    ),
+                )
+            };
+            place(0, "a3")?;
+            let moved = screen(db)?;
+            assert_eq!(moved.last(), Some(id));
+            let undone = place(1, key)?;
+            if index < 3 {
+                // 同じ希望位置に二行残る場合、通常の保存はその二行と確定済みの行の間を使う。
+                let assigned = undone["sortOrder"].as_str().unwrap();
+                let next = db.with_conn(|conn| select_tree_node(conn, PROJECT, &original[3]))?;
+                assert!("a1" < assigned && assigned < next["sortOrder"].as_str().unwrap());
+            }
+            if index >= 2 {
+                assert_eq!(screen(db)?, original);
+            }
+            place(2, "a3")?;
+            assert_eq!(screen(db)?, moved);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn alternates_partial_parents_across_opens() -> anyhow::Result<()> {
+    let ws = Workspace::new()?;
+    ws.db(seed_parents)?;
+    for turn in 1..=3 {
+        tree_order_maintenance::EXPIRE_AFTER_WRITES.set(Some(1));
+        ws.open()?;
+        ws.db(|db| {
+            assert_eq!(
+                rows(
+                    db,
+                    "SELECT count(DISTINCT parent_id) AS parents, count(*) AS n
+                FROM tree_nodes WHERE version=2"
+                )?,
+                [json!({"parents":turn, "n":turn})]
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn resumes_from_the_first_unfinished_parent_on_next_open() -> anyhow::Result<()> {
     let ws = Workspace::new()?;
     ws.db(seed_parents)?;
@@ -493,10 +597,15 @@ fn resumes_from_the_first_unfinished_parent_on_next_open() -> anyhow::Result<()>
     tree_order_maintenance::EXPIRE_AFTER_WRITES.set(Some(3));
     ws.open()?;
     let first = ws.db(changed)?;
-    assert_eq!(first.len(), 1);
-    assert_eq!(first[0]["n"], 2);
+    assert_eq!(
+        first,
+        [
+            json!({"parent_id":"a", "n":2}),
+            json!({"parent_id":"b", "n":1})
+        ]
+    );
     ws.db(|db| {
-        assert_eq!(rows(db, "SELECT count(*) AS n FROM narrative_change_transactions WHERE origin = 'migration'")?, [json!({"n":2})]);
+        assert_eq!(rows(db, "SELECT count(*) AS n FROM narrative_change_transactions WHERE origin = 'migration'")?, [json!({"n":3})]);
         Ok(())
     })?;
     ws.open()?;
@@ -521,7 +630,7 @@ fn gives_small_parents_a_turn_before_a_long_assignment() -> anyhow::Result<()> {
         Ok(())
     })?;
     for completed in 1..=2 {
-        tree_order_maintenance::EXPIRE_AFTER_WRITES.set(Some(2));
+        tree_order_maintenance::EXPIRE_AFTER_WRITES.set(Some(1));
         ws.open()?;
         ws.db(|db| {
             assert_eq!(rows(db, "SELECT count(*) AS n FROM tree_nodes WHERE version=2 AND parent_id IN ('b','c')")?, [json!({"n":completed})]);
@@ -533,7 +642,42 @@ fn gives_small_parents_a_turn_before_a_long_assignment() -> anyhow::Result<()> {
 }
 
 #[test]
-fn leaves_a_large_parent_intact_and_processes_small_parents() -> anyhow::Result<()> {
+fn weighs_descendant_scenes_when_choosing_the_first_parent() -> anyhow::Result<()> {
+    let ws = Workspace::new()?;
+    ws.db(|db| {
+        seed(db, "a", "folder", None, "a0", RFC)?;
+        seed(db, "b", "folder", None, "a1", RFC)?;
+        for id in ["left", "right"] {
+            seed(db, id, "folder", Some("a"), "a1", RFC)?;
+            for i in 0..4 {
+                seed(
+                    db,
+                    &format!("{id}-{i}"),
+                    "scene",
+                    Some(id),
+                    &format!("a{i}"),
+                    RFC,
+                )?;
+            }
+        }
+        for id in ["x", "y", "z"] {
+            seed(db, id, "scene", Some("b"), "a1", RFC)?;
+        }
+        Ok(())
+    })?;
+    tree_order_maintenance::EXPIRE_AFTER_WRITES.set(Some(1));
+    ws.open()?;
+    ws.db(|db| {
+        assert_eq!(
+            rows(db, "SELECT parent_id FROM tree_nodes WHERE version=2")?,
+            [json!({"parent_id":"b"})]
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn advances_a_large_parent_after_processing_small_parents() -> anyhow::Result<()> {
     let ws = Workspace::new()?;
     ws.db(|db| {
         seed(db, "folder", "folder", None, "a0", RFC)?;
@@ -549,19 +693,81 @@ fn leaves_a_large_parent_intact_and_processes_small_parents() -> anyhow::Result<
             Ok(())
         })
     })?;
+    let before = ws.db(screen)?;
     ws.open()?;
     ws.db(|db| {
-        assert_eq!(
-            rows(db, "SELECT count(*) AS n FROM tree_nodes WHERE node_type='note' AND sort_order='a1' AND version=0")?,
-            [json!({"n":3000})]
-        );
+        assert_eq!(screen(db)?, before);
+        let written: i64 = db.with_conn(|conn| {
+            Ok(conn.query_row("SELECT count(*) FROM tree_nodes WHERE node_type='note' AND sort_order > 'a1' AND version=1", [], |row| row.get(0))?)
+        })?;
+        assert!((1..250).contains(&written), "{written}");
         assert_eq!(
             rows(db, "SELECT count(DISTINCT sort_order) AS keys FROM tree_nodes WHERE parent_id='folder'")?,
             [json!({"keys":2})]
         );
-        assert_eq!(rows(db, "SELECT count(*) AS n FROM narrative_change_transactions WHERE origin = 'migration'")?, [json!({"n":1})]);
+        assert_eq!(rows(db, "SELECT count(*) AS n FROM narrative_change_transactions WHERE origin = 'migration'")?, [json!({"n":written + 1})]);
         Ok(())
     })
+}
+
+#[test]
+fn keeps_committed_order_when_a_later_parent_reaches_the_deadline() -> anyhow::Result<()> {
+    let ws = Workspace::new()?;
+    ws.db(|db| {
+        seed(db, "small", "folder", None, "a1", RFC)?;
+        seed(db, "large", "folder", None, "a2", RFC)?;
+        seed(db, "child-0", "scene", Some("small"), "a1", RFC)?;
+        seed(db, "child-1", "scene", Some("small"), "a1", RFC)?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100)
+                 INSERT INTO tree_nodes (id, project_id, parent_id, node_type, sort_order)
+                 SELECT 'note-' || i, 'default-project', 'large', 'note', 'a1' FROM n;
+                 CREATE TRIGGER long_assignment BEFORE UPDATE OF sort_order ON tree_nodes
+                 WHEN (SELECT count(*) FROM narrative_change_transactions WHERE origin='migration') = 10 BEGIN
+                     SELECT sum(i) FROM (WITH RECURSIVE n(i) AS
+                        (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000000) SELECT i FROM n);
+                 END;",
+            )?;
+            Ok(())
+        })
+    })?;
+    let before = ws.db(screen)?;
+    ws.open()?;
+    ws.db(|db| {
+        assert_eq!(screen(db)?, before);
+        let written = rows(
+            db,
+            "SELECT id FROM narrative_change_transactions WHERE origin='migration'",
+        )?;
+        assert_eq!(written.len(), 1);
+        db.with_conn(|conn| Ok(conn.execute_batch("DROP TRIGGER long_assignment")?))
+    })?;
+    let mut written = ws.db(|db| {
+        Ok(rows(
+            db,
+            "SELECT id FROM narrative_change_transactions WHERE origin='migration'",
+        )?
+        .len())
+    })?;
+    for _ in 0..10 {
+        if written == 100 {
+            break;
+        }
+        ws.open()?;
+        assert_eq!(ws.db(screen)?, before);
+        let next = ws.db(|db| {
+            Ok(rows(
+                db,
+                "SELECT id FROM narrative_change_transactions WHERE origin='migration'",
+            )?
+            .len())
+        })?;
+        assert!(next > written && next <= 100, "{written} -> {next}");
+        written = next;
+    }
+    assert_eq!(written, 100);
+    Ok(())
 }
 
 #[test]
@@ -570,6 +776,7 @@ fn assigns_keys_within_adjacent_intervals() -> anyhow::Result<()> {
         (&["a1", "a1", "a11", "a11", "a110"][..], &[1, 2][..]),
         (&["a0", "a1", "a1", "a10"], &[1]),
         (&["a1", "a10", "a10", "a100"], &[]),
+        (&["a10", "a10", "a100"], &[]),
     ] {
         let ws = Workspace::new()?;
         seed_keys(&ws, keys)?;
@@ -623,6 +830,7 @@ fn measures_tree_order_on_disk() -> anyhow::Result<()> {
         (0, 3000, 2),
         (0, 3000, 10),
         (0, 3000, 20),
+        (0, 500, 500),
         (0, 3000, 3000),
         (100, 50, 0),
     ] {
@@ -632,8 +840,7 @@ fn measures_tree_order_on_disk() -> anyhow::Result<()> {
         } else {
             equal.saturating_sub(1)
         };
-        let path = ws.path.join("ws/grimodex.db");
-        ws.db(|db| {
+        let original = ws.db(|db| {
             let keys = generate_n_keys_between(None, None, scenes)?;
             for i in 0..folders.max(1) {
                 let folder = format!("folder-{i}");
@@ -646,26 +853,33 @@ fn measures_tree_order_on_disk() -> anyhow::Result<()> {
                     seed(db, &format!("scene-{i}-{j}"), "scene", parent, key, RFC)?;
                 }
             }
-            assert!(path.is_file());
             db.optimize_without_wait()?;
-            let changed = || db.with_conn(|conn| {
-                let count: i64 = conn.query_row("SELECT COUNT(*) FROM tree_nodes WHERE version = 2", [], |row| row.get(0))?;
-                Ok(usize::try_from(count)?)
-            });
+            screen(db)
+        })?;
+        let mut written = 0;
+        for pass in 1.. {
             let start = std::time::Instant::now();
-            tree_order_maintenance::repair(db, &path)?;
+            ws.open()?;
             let elapsed = start.elapsed();
-            let written = changed()?;
-            println!("folders={folders}, scenes_per_parent={scenes}, equal={equal}, open={elapsed:?}, updates={written}");
-            if folders > 0 || equal == 3000 {
-                assert_eq!(written, 0);
-                let start = std::time::Instant::now();
-                tree_order_maintenance::repair_with_budget(db, &path, std::time::Duration::from_secs(600))?;
-                println!("all={:?}", start.elapsed());
-            } else {
-                assert_eq!(written, expected);
+            let total: usize = ws.db(|db| {
+                assert_eq!(screen(db)?, original);
+                db.with_conn(|conn| {
+                    let count: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM tree_nodes WHERE version = 2",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    Ok(usize::try_from(count)?)
+                })
+            })?;
+            println!("folders={folders}, scenes_per_parent={scenes}, equal={equal}, pass={pass}, open={elapsed:?}, updates={total}");
+            if total == expected {
+                break;
             }
-            assert_eq!(changed()?, expected);
+            assert!(total > written && total < expected);
+            written = total;
+        }
+        ws.db(|db| {
             assert!(rows(db, "SELECT 1 FROM tree_nodes GROUP BY project_id, parent_id, sort_order HAVING COUNT(*) > 1")?.is_empty());
             let events = if folders > 0 { expected * (scenes + 1) } else { expected * 2 };
             assert_eq!(rows(db, "SELECT COUNT(*) AS n FROM narrative_change_events e JOIN narrative_change_transactions t ON e.transaction_id = t.id WHERE t.origin = 'migration'")?, [json!({"n":events})]);
