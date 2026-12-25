@@ -1,0 +1,102 @@
+[
+  {
+    "input": "<p>before<span data-type=\"mention\" data-id=\"x\">old</span>after</p>",
+    "expected": "<p>before@nowafter</p>",
+    "names": {
+      "x": "@now"
+    },
+    "hidden": {
+      "x": ""
+    },
+    "rust_expected": "beforeafter\n"
+  },
+  {
+    "input": "<p><span data-type=\"mention\" data-id=\"h\" <span class=\"a\">@secret-name</span></p>",
+    "expected": "<p></p>",
+    "names": {},
+    "hidden": {
+      "h": "secret-name"
+    },
+    "rust_expected": "\n"
+  },
+  {
+    "input": "<p>HP<MAX <span class=\"a\">x</span></p>",
+    "expected": "<p>HP<MAX <span class=\"a\">x</span></p>",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "HP<MAX x\n"
+  },
+  {
+    "input": "<p>a<b and <span class=\"a\">tail</span></p>",
+    "expected": "<p>a<b and <span class=\"a\">tail</span></p>",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "a<b and tail\n"
+  },
+  {
+    "input": "<p>before<span data-type=\"mention\" data-id=\"h\"><SPAN>x</SPAN>secret-name</span></p>",
+    "expected": "<p>before</p>",
+    "names": {},
+    "hidden": {
+      "h": ""
+    },
+    "rust_expected": "before\n"
+  },
+  {
+    "input": "x<y=\"a <span data-type=\"mention\" data-id=\"x\">old</SPAN>",
+    "expected": "x<y=\"a @now",
+    "names": {
+      "x": "@now"
+    },
+    "hidden": {
+      "x": ""
+    },
+    "rust_expected": "x<y=\"a "
+  },
+  {
+    "input": "<p>intent @handwritten</p>",
+    "expected": "<p>intent @handwritten</p>",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "intent @handwritten\n"
+  },
+  {
+    "input": "12345",
+    "expected": "12345",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "12345"
+  },
+  {
+    "input": "\"old label\"",
+    "expected": "\"old label\"",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "\"old label\""
+  },
+  {
+    "input": "{}",
+    "expected": "{}",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "{}"
+  },
+  {
+    "input": "<p><span data-type=\"mention\" data-id=\"h\">@secret-name\nnext text</p>",
+    "expected": "<p>\nnext text</p>",
+    "names": {},
+    "hidden": {
+      "h": "secret-name"
+    },
+    "rust_expected": "\nnext text\n"
+  },
+  {
+    "input": "<p><span data-type=\"mention\" data-id=\"h\">@secret-name</p><p>next text</p>",
+    "expected": "<p></p><p>next text</p>",
+    "names": {},
+    "hidden": {
+      "h": "secret-name"
+    },
+    "rust_expected": "\nnext text\n"
+  }
+]

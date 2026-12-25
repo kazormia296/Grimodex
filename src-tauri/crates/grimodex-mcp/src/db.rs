@@ -747,6 +747,23 @@ fn fts_tokens(raw: &str) -> impl Iterator<Item = &str> {
     raw.split_whitespace().filter(|t| t.chars().count() >= 3)
 }
 
+fn snippet_private_hit(raw: &str, query: &str, like_mode: bool) -> bool {
+    let query = query.trim_matches('%');
+    let tokens = if like_mode {
+        query.split_whitespace().collect::<Vec<_>>()
+    } else {
+        fts_tokens(query).collect::<Vec<_>>()
+    };
+    crate::tools::snippets::snippet_mention_secrets(raw).iter().any(|secret| {
+        let folded = secret.to_lowercase();
+        tokens.iter().any(|token| {
+            let needle = token.to_lowercase();
+            let prefix = needle.chars().take(4).collect::<String>();
+            folded.contains(&needle) || (prefix.chars().count() >= 4 && folded.contains(&prefix))
+        })
+    })
+}
+
 fn register_snippet_search(conn: &Connection) -> rusqlite::Result<()> {
     use rusqlite::functions::FunctionFlags;
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
@@ -764,6 +781,12 @@ fn register_snippet_search(conn: &Connection) -> rusqlite::Result<()> {
         let query = ctx.get::<String>(1)?;
         let hit = fts_tokens(&query).any(|token| text.contains(&token.to_lowercase()));
         Ok(hit)
+    })?;
+    conn.create_scalar_function("grimodex_snippet_private_hit", 3, flags, |ctx| {
+        let raw = ctx.get::<String>(0)?;
+        let query = ctx.get::<String>(1)?;
+        let like_mode = ctx.get::<bool>(2)?;
+        Ok(snippet_private_hit(&raw, &query, like_mode))
     })
 }
 
@@ -923,10 +946,10 @@ pub fn search_fts(
                AND ({title} OR {body} OR EXISTS (
                  SELECT 1 FROM json_each(CASE WHEN json_valid(s.tags_cache) THEN s.tags_cache END) t
                  WHERE typeof(t.key) = 'integer' AND {tag}
-               ))
+               ) OR NOT grimodex_snippet_private_hit(s.content, ?4, ?5))
              {order} LIMIT ?3"
         ))?;
-        let rows = stmt.query_map(params![project_id, pattern, lim, term], |row| {
+        let rows = stmt.query_map(params![project_id, pattern, lim, term, use_like], |row| {
             Ok(SearchResult {
                 source_type: "snippet".to_string(),
                 id: row.get(0)?,
@@ -5137,6 +5160,35 @@ pub(crate) mod tests {
         for query in ["HP<MAX", "A</B", "<3"] {
             assert_eq!(ids(query, 1), ["plain"], "{query}");
         }
+    }
+
+    #[test]
+    fn snippet_private_hit_checks_substrings_and_four_character_prefixes() {
+        let raw = r#"<span data-type="mention" data-id="h">needle-tail</span>"#;
+        assert!(snippet_private_hit(raw, "needless", false));
+        assert!(snippet_private_hit(raw, "%needless%", true));
+        assert!(snippet_private_hit(raw, "nee", false));
+    }
+
+    #[test]
+    fn search_snippets_uses_visible_first_then_private_attribute_check() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        conn.execute(
+            "INSERT INTO snippets (id, project_id, title, content) VALUES
+             ('private', 'p1', '題', '<p><span data-type=\"mention\" data-id=\"h\">needle-private</span></p>'),
+             ('visible', 'p1', 'needle', '<p><span data-type=\"mention\" data-id=\"h\">needle-private</span></p>')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE snippets_fts USING fts5(title, content, tags_cache, tokenize='trigram');
+             INSERT INTO snippets_fts(rowid, title, content, tags_cache)
+             SELECT rowid, title, content, tags_cache FROM snippets;",
+        )
+        .unwrap();
+        let hits = search_fts(&conn, "p1", "needle", "snippets", 10).unwrap();
+        assert_eq!(hits.iter().map(|hit| hit.id.as_str()).collect::<Vec<_>>(), ["visible"]);
     }
 
     #[test]

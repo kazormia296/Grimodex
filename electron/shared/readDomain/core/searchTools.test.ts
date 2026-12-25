@@ -440,6 +440,26 @@ describe("search_snippets", () => {
     },
   );
 
+  it("候補を可視文字、非表示語の先頭4字、FTS差分の順で照合する", async () => {
+    const rows = [
+      ["private", "題", null, '<p><span data-type="mention" data-id="h">needle-tail</span></p>'],
+      ["visible", "needless", null, '<p><span data-type="mention" data-id="h">needle-tail</span></p>'],
+      ["morphology", "題", null, "The runners were running."],
+    ];
+    const { executors } = makeCtx({
+      fts: async () => rows.map(([id]) => ({ sourceType: "snippet", id: String(id) })),
+      answers: { snippets: rows },
+    });
+    const result = await executors.search_snippets({ query: "needless" });
+    expect(result.content.map((item) => item.id)).toEqual(["visible", "morphology"]);
+    const short = makeCtx({
+      answers: {
+        snippets: [["short", "題", null, '<p><span data-type="mention" data-id="h">abc</span></p>']],
+      },
+    });
+    expect((await short.executors.search_snippets({ query: "ab" })).content).toEqual([]);
+  });
+
   it("言及印のない候補は後段の部分一致で全文検索結果から落とさない", async () => {
     const { executors } = makeCtx({
       fts: async () => [{ sourceType: "snippet", id: "s1" }],

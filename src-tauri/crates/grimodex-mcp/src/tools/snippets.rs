@@ -118,19 +118,87 @@ fn is_cut_span(raw: &str) -> bool {
 }
 
 fn is_mention(tag: &str) -> bool {
-    let mut parts = tag.split('"');
-    while let (Some(attrs), Some(value)) = (parts.next(), parts.next()) {
-        if value == "mention"
-            && attrs
-                .trim_end()
-                .strip_suffix('=')
-                .and_then(|s| s.split_ascii_whitespace().next_back())
-                == Some("data-type")
-        {
-            return true;
+    let mut i = tag.trim_start_matches('/').find(char::is_whitespace).unwrap_or(tag.len());
+    let bytes = tag.as_bytes();
+    while i < bytes.len() {
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) { i += 1; }
+        let start = i;
+        while bytes.get(i).is_some_and(|b| !b.is_ascii_whitespace() && !matches!(*b, b'=' | b'/' | b'>')) { i += 1; }
+        if i == start { i += 1; continue; }
+        let key = tag[start..i].to_ascii_lowercase();
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) { i += 1; }
+        if bytes.get(i) != Some(&b'=') { continue; }
+        i += 1;
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) { i += 1; }
+        let quote = bytes.get(i).copied().filter(|b| matches!(b, b'\'' | b'"'));
+        if quote.is_some() { i += 1; }
+        let start_value = i;
+        if let Some(quote) = quote {
+            while bytes.get(i).is_some_and(|b| *b != quote && *b != b'<' && *b != b'\n' && *b != b'\r') { i += 1; }
+        } else {
+            while bytes.get(i).is_some_and(|b| !b.is_ascii_whitespace() && *b != b'>') { i += 1; }
         }
+        if key == "data-type" && tag[start_value..i].eq_ignore_ascii_case("mention") { return true; }
+        if quote.is_some() && bytes.get(i) == quote.as_ref() { i += 1; }
     }
     false
+}
+
+pub(crate) fn snippet_mention_secrets(mut raw: &str) -> Vec<String> {
+    let mut secrets = Vec::new();
+    while let Some(at) = raw.find('<') {
+        raw = &raw[at + 1..];
+        let Some(end) = tag_end(raw) else {
+            if is_cut_span(raw) && is_mention(raw) {
+                let end = raw.find(['<', '\r', '\n']).unwrap_or(raw.len());
+                secrets.push(raw[..end].to_string());
+                raw = &raw[end..];
+                continue;
+            }
+            continue;
+        };
+        let tag = &raw[..end];
+        let closing = tag.starts_with('/');
+        if !closing
+            && tag
+                .split_ascii_whitespace()
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case("span"))
+            && is_mention(tag)
+        {
+            let bytes = tag.as_bytes();
+            let mut i = tag.find(char::is_whitespace).unwrap_or(tag.len());
+            while i < bytes.len() {
+                while bytes.get(i).is_some_and(u8::is_ascii_whitespace) { i += 1; }
+                while bytes.get(i).is_some_and(|b| !matches!(*b, b'=' | b'/' | b'>') && !b.is_ascii_whitespace()) { i += 1; }
+                while bytes.get(i).is_some_and(u8::is_ascii_whitespace) { i += 1; }
+                if bytes.get(i) != Some(&b'=') { i += 1; continue; }
+                i += 1;
+                while bytes.get(i).is_some_and(u8::is_ascii_whitespace) { i += 1; }
+                let quote = bytes.get(i).copied().filter(|b| *b == 39 || *b == b'"');
+                if quote.is_some() { i += 1; }
+                let start = i;
+                if let Some(q) = quote {
+                    while bytes.get(i).is_some_and(|b| *b != q) { i += 1; }
+                } else {
+                    while bytes.get(i).is_some_and(|b| !b.is_ascii_whitespace() && *b != b'>') { i += 1; }
+                }
+                if i > start { secrets.push(tag[start..i].to_string()); }
+                if quote.is_some() && bytes.get(i) == quote.as_ref() { i += 1; }
+            }
+            if tag.split_ascii_whitespace().next().is_some_and(|name| name.eq_ignore_ascii_case("span")) && is_mention(tag) {
+                let after = end + 1;
+                if let Some(close) = raw[after..].to_ascii_lowercase().find("</span") {
+                    secrets.push(raw[after..after + close].to_string());
+                } else {
+                    let boundary = raw[after..].find(['<', '\r', '\n']).map_or(raw.len(), |n| after + n);
+                    secrets.push(raw[after..boundary].to_string());
+                }
+            }
+        }
+        raw = &raw[end + 1..];
+    }
+    secrets
 }
 
 fn snippet_html_text(mut raw: &str) -> String {
@@ -152,6 +220,14 @@ fn snippet_html_text(mut raw: &str) -> String {
             continue;
         }
         if !raw.starts_with('<') {
+            if mention_depth > 0 {
+                if let Some(n) = raw.find(['\r', '\n']) {
+                    text.push(raw.as_bytes()[n] as char);
+                    raw = &raw[n + 1..];
+                    mention_depth = 0;
+                    continue;
+                }
+            }
             let n = raw.find(['<', '&']).unwrap_or(raw.len());
             if visible {
                 text.push_str(&raw[..n]);
@@ -179,6 +255,18 @@ fn snippet_html_text(mut raw: &str) -> String {
         }
         let Some(end) = tag_end(raw) else {
             if is_cut_span(raw) {
+                if is_mention(raw) {
+                    let boundary = raw.find(['<', '\r', '\n']).unwrap_or(raw.len());
+                    let mut end = boundary;
+                    if raw[boundary..].get(..5).is_some_and(|head| head.eq_ignore_ascii_case("<span")) {
+                        if let Some(close) = raw[boundary + 5..].to_ascii_lowercase().find("</span") {
+                            let close_start = boundary + 5 + close;
+                            end = raw[close_start..].find('>').map_or(raw.len(), |n| close_start + n + 1);
+                        }
+                    }
+                    raw = &raw[end..];
+                    continue;
+                }
                 break;
             }
             if visible {
@@ -226,6 +314,13 @@ fn snippet_html_text(mut raw: &str) -> String {
             skip_until = None;
         }
         if mention_depth > 0 {
+            if block_end {
+                mention_depth = 0;
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                continue;
+            }
             if name == "span" {
                 if closing {
                     mention_depth -= 1;
@@ -444,6 +539,46 @@ mod tests {
             ),
             "本文"
         );
+    }
+
+    #[test]
+    fn snippet_html_reads_shared_mention_cases() {
+        #[derive(Deserialize)]
+        struct Case {
+            input: String,
+            rust_expected: String,
+        }
+        let cases: Vec<Case> = serde_json::from_str(include_str!(
+            "../../../../../electron/shared/readDomain/lib/mentionSpanCases.json"
+        ))
+        .expect("shared mention cases are valid");
+        for case in cases {
+            assert_eq!(snippet_html_text(&case.input), case.rust_expected, "{}", case.input);
+        }
+    }
+
+    #[test]
+    fn snippet_html_keeps_generated_outside_text_and_hides_private_names() {
+        let fragments = [
+            r#"<span data-type="mention" data-id="h">"#,
+            r#"<SPAN data-id='h' data-type='mention'>"#,
+            r#"<span data-type="mention" data-id="h" <span>"#,
+            r#"<span data-type = "mention" data-id="h">"#,
+            r#"<span data-id="h" data-type="mention">"#,
+        ];
+        let mut seed = 0x51f15eu32;
+        for index in 0..2000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let secret = format!("secret-{index}-{seed:x}");
+            let fragment = fragments[(seed as usize) % fragments.len()];
+            let closing = if index % 3 == 0 { "</SPAN>" } else { "</span>" };
+            let input = format!("outside-{index}-before{fragment}{secret}{closing}outside-{index}-after");
+            let output = snippet_html_text(&input);
+            assert!(!output.contains(&secret), "private name {index}");
+            assert!(output.contains(&format!("outside-{index}-beforeoutside-{index}-after")), "outside text {index}: {output}");
+        }
     }
 
     #[test]

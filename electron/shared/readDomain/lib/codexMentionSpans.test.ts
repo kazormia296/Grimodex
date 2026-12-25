@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import {
   escapeHtmlText,
@@ -12,6 +13,49 @@ const scene =
 const link =
   '<span data-codex-semantic-link="" data-codex-entry-label="旧名">地の文</span>';
 const name = (id: string | null) => (id === "x" ? "@今の名" : "");
+const cases = JSON.parse(
+  readFileSync(new URL("./mentionSpanCases.json", import.meta.url), "utf8"),
+) as { input: string; expected: string; names: Record<string, string> }[];
+
+it("reads the shared mention span cases", () => {
+  for (const testCase of cases) {
+    expect(
+      replaceMentionSpansInHtml(testCase.input, (id) =>
+        id ? (testCase.names[id] ?? "") : "",
+      ),
+      testCase.input,
+    ).toBe(testCase.expected);
+  }
+});
+
+it("keeps generated outside text and removes generated private names", () => {
+  let seed = 0x51f15e;
+  const next = () => {
+    seed ^= seed << 13;
+    seed ^= seed >>> 17;
+    seed ^= seed << 5;
+    return seed >>> 0;
+  };
+  const fragments = [
+    (name: string) => `<span data-type="mention" data-id="h">${name}</span>`,
+    (name: string) => `<SPAN data-id='h' data-type='mention'>${name}</SPAN>`,
+    (name: string) => `<span data-type="mention" data-id="h" <span>${name}</span>`,
+    (name: string) => `<span data-type = "mention" data-id="h">${name}`,
+    (name: string) => `x<y="a <span data-type="mention" data-id="h">${name}</SPAN>`,
+  ];
+  for (let i = 0; i < 2000; i += 1) {
+    const secret = `secret-${i}-${next().toString(16)}`;
+    const outsideBefore = `outside-${i}-before`;
+    const outsideAfter = `outside-${i}-after`;
+    const fragment = fragments[next() % fragments.length]!(secret);
+    const output = replaceMentionSpansInHtml(
+      `${outsideBefore}${fragment}${outsideAfter}`,
+      () => "",
+    );
+    expect(output, `private name ${i}`).not.toContain(secret);
+    expect(output, `outside text ${i}`).toContain(`${outsideBefore}${outsideAfter}`);
+  }
+});
 
 it("印だけを判定し、属性順・引用符・深さを考慮して完全な言及だけを数える", () => {
   const outer = '<span data-entry-id="x" data-role="mentioned">';

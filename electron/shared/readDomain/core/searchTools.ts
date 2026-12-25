@@ -4,6 +4,7 @@ import type { CoreReadContext } from "../../mastraRead/ports.js";
 import { snippets, treeNodes } from "../db/schema.js";
 import { codepointLength, tokenizeFtsQuery } from "../lib/fts.js";
 import { isStoredBodyHtml } from "../lib/storedBodyText.js";
+import { mentionSearchSecrets } from "../lib/codexMentionSpans.js";
 import { requireCoreProjectId } from "./readContext.js";
 import {
   buildLikeOrCondition,
@@ -248,20 +249,24 @@ export async function searchSnippets(
     const folded = text.toLowerCase();
     return tokens.some((token) => folded.includes(token.toLowerCase()));
   };
+  const hiddenMatches = (body: string) =>
+    mentionSearchSecrets(body).some((secret) =>
+      tokens.some((token) => {
+        const foldedSecret = secret.toLowerCase();
+        const foldedToken = token.toLowerCase();
+        const prefix = [...foldedToken].slice(0, 4).join("");
+        return likeContains(secret, token) || (prefix.length >= 4 && foldedSecret.includes(prefix));
+      }),
+    );
   const content = [];
   for (const { id, title, tagsCache, content: body } of rows) {
     const tags = parseTagsCacheNames(tagsCache);
-    const hasMention = /<span\b[^>]*\bdata-type\s*=\s*["']mention["']/i.test(
-      body,
-    );
-    const preview = snippetBodyExcerpt(
-      body,
-      tokens,
-      mentionText,
-      (text) =>
-        !hasMention || matches(title) || tags.some(matches) || matches(text),
-    );
-    if (preview === null) continue;
+    let visibleMatch = matches(title) || tags.some(matches);
+    const preview = snippetBodyExcerpt(body, tokens, mentionText, (text) => {
+      visibleMatch ||= matches(text);
+      return true;
+    });
+    if (preview === null || (!visibleMatch && hiddenMatches(body))) continue;
     content.push({ id, title, tags, preview });
     if (content.length === SEARCH_SNIPPETS_LIMIT) break;
   }
