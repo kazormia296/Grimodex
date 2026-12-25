@@ -64,6 +64,33 @@ fn retired(db: &Database, revision: &Value) -> Result<()> {
     Ok(())
 }
 
+fn unavailable_reason(db: &Database, revision: &Value) -> Result<String> {
+    let read = db.with_read_transaction(|c| {
+        read_nir1_entity_relation_revision(c, PROJECT, revision["revisionId"].as_str().unwrap())
+    })?;
+    match read {
+        Nir1EntityRelationRevisionRead::Unavailable { reason } => Ok(reason),
+        _ => anyhow::bail!("the Revision is still available"),
+    }
+}
+
+/// Tree rows recorded with the latest Scene Scope generation of `a3-source`.
+fn recorded_placement(db: &Database) -> Result<Vec<(String, String)>> {
+    db.with_conn(|c| {
+        let mut query = c.prepare(
+            "SELECT json_extract(object_key_json,'$.kind'), changed_paths_json
+               FROM narrative_change_events
+              WHERE json_extract(object_key_json,'$.kind') IN ('scene','component')
+                AND transaction_id=(SELECT transaction_id FROM narrative_change_events
+                     WHERE json_extract(object_key_json,'$.kind')='scene-scope'
+                       AND json_extract(object_key_json,'$.sceneId')='a3-source'
+                     ORDER BY after_version DESC LIMIT 1)",
+        )?;
+        let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    })
+}
+
 #[test]
 fn undo_and_explicit_scope_do_not_restore_an_approval() -> Result<()> {
     for chapter in [false, true] {
@@ -165,6 +192,22 @@ fn a_scene_or_chapter_move_and_its_inverse_both_require_review() -> Result<()> {
             change(&db, node, field, after, "forward")?;
             retired(&db, &revision)?;
             assert_eq!(
+                unavailable_reason(&db, &revision)?,
+                "source-revision-changed"
+            );
+            if field != "archivedAt" {
+                let kind = if node == "chapter" {
+                    "component"
+                } else {
+                    "scene"
+                };
+                assert_eq!(
+                    recorded_placement(&db)?,
+                    [(kind.to_owned(), format!("[\"/{field}\"]"))],
+                    "recorded paths: {node}.{field}"
+                );
+            }
+            assert_eq!(
                 row(&db)?["staleReason"],
                 if field == "archivedAt" {
                     "sceneArchived"
@@ -214,6 +257,74 @@ fn moves_mixed_with_other_scope_changes_stay_unverifiable() -> Result<()> {
     approve(&db, "a3-source", &["nir1-edge"])?;
     change(&db, "a3-source", "sortOrder", json!("b1"), "move")?;
     change(&db, "a3-source", "storyTimeOrder", json!("b0"), "story")?;
+    assert_eq!(row(&db)?["staleReason"], "unverifiable");
+    Ok(())
+}
+
+#[test]
+fn a_move_with_a_change_of_another_member_stays_unverifiable() -> Result<()> {
+    let db = fixture()?;
+    sql(&db, "INSERT INTO codex_relations
+        (id,project_id,from_codex_id,to_codex_id,relation_type,directionality,version,updated_at)
+        VALUES ('nir1-second','default-project','nir1-bob','nir1-alice','trusts','directed',1,'2026-09-12T00:00:00Z')")?;
+    approve(&db, "a3-source", &["nir1-edge", "nir1-second"])?;
+    change(&db, "a3-source", "sortOrder", json!("b1"), "move")?;
+    let reasons = || -> Result<Vec<(Value, Value)>> {
+        let page = list(&db, None, 50)?;
+        let rows = page["rows"].as_array().unwrap();
+        Ok(rows
+            .iter()
+            .map(|row| (row["relationId"].clone(), row["staleReason"].clone()))
+            .collect())
+    };
+    assert_eq!(
+        reasons()?,
+        [
+            (json!("nir1-edge"), json!("sceneMoved")),
+            (json!("nir1-second"), json!("sceneMoved")),
+        ]
+    );
+    sql(
+        &db,
+        "UPDATE codex_relations SET version=2, updated_at='2026-12-23T00:00:00Z'
+        WHERE id='nir1-second'",
+    )?;
+    assert_eq!(
+        reasons()?,
+        [
+            (json!("nir1-edge"), json!("unverifiable")),
+            (json!("nir1-second"), json!("contentChanged")),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_move_with_a_change_of_an_unrelated_entry_stays_unverifiable() -> Result<()> {
+    let db = fixture()?;
+    sql(
+        &db,
+        "INSERT INTO codex_entries(id,project_id,type,name,summary,updated_at)
+        VALUES ('nir1-third','default-project','character','Carol','Carol','2026-09-12T00:00:00Z')",
+    )?;
+    let revision = prepare_nir1_entity_relation_revision(
+        &db,
+        Nir1EntityRelationRevisionPrepareRequest {
+            project_id: PROJECT.into(),
+            scene_id: "a3-source".into(),
+            proposal_key: None,
+            entity_ids: vec!["nir1-third".into()],
+            relation_ids: vec!["nir1-edge".into()],
+        },
+    )?["result"]
+        .clone();
+    decide(&db, &revision, "approved")?;
+    change(&db, "a3-source", "sortOrder", json!("b1"), "move")?;
+    assert_eq!(row(&db)?["staleReason"], "sceneMoved");
+    sql(
+        &db,
+        "UPDATE codex_entries SET updated_at='2026-12-23T00:00:00Z' WHERE id='nir1-third'",
+    )?;
     assert_eq!(row(&db)?["staleReason"], "unverifiable");
     Ok(())
 }

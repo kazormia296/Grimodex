@@ -6,7 +6,7 @@ pub(super) struct Revision {
     pub members: BTreeSet<String>,
     pub scenes: Vec<String>,
     pub available: bool,
-    pub material_mismatch: bool,
+    pub move_candidate: bool,
     pub content_changed_relations: HashSet<String>,
 }
 
@@ -34,9 +34,11 @@ fn load(
                 && p.bundle.revision_id == id =>
         {
             let mut revision = Revision::from_bundle(&p.bundle);
+            let mut members_unchanged = false;
             if approved {
-                revision.content_changed_relations =
-                    source_changed_relations(conn, project, &p.bundle)?;
+                let changes = source_changes(conn, project, &p.bundle)?;
+                members_unchanged = !changes.any_entity && changes.relations.is_empty();
+                revision.content_changed_relations = changes.relations;
             }
             let typed = read_typed_revision_core_with_scope_authority(
                 conn,
@@ -47,11 +49,14 @@ fn load(
                 DecisionRead::Approval,
                 |_, _| Ok(()),
             )?;
-            revision.material_mismatch = approved
+            // A Scope generation advance already fails the live source check.
+            // Entry and Relation changes report the same reason, so no member
+            // of the Revision may have changed.
+            revision.move_candidate = members_unchanged
                 && matches!(
                     &typed,
                     TypedRevisionCoreRead::Unavailable { reason }
-                        if reason == "revision-material-mismatch"
+                        if reason == "source-revision-changed"
                 );
             revision.available = approved && matches!(typed, TypedRevisionCoreRead::Available(()));
             Ok(revision)
@@ -90,7 +95,7 @@ impl Revision {
                 .collect(),
             scenes,
             available: false,
-            material_mismatch: false,
+            move_candidate: false,
             content_changed_relations: HashSet::new(),
         }
     }
@@ -130,11 +135,17 @@ pub(super) fn scene_state(
     })
 }
 
-fn source_changed_relations(
+struct SourceChanges {
+    /// Includes an Entry that no Relation of the Revision names.
+    any_entity: bool,
+    relations: HashSet<String>,
+}
+
+fn source_changes(
     conn: &Connection,
     project: &str,
     bundle: &EntityRelationBundle,
-) -> anyhow::Result<HashSet<String>> {
+) -> anyhow::Result<SourceChanges> {
     let expected_entities: HashMap<_, _> = bundle
         .entities
         .iter()
@@ -189,7 +200,7 @@ fn source_changed_relations(
             changed.then_some(*id)
         })
         .collect();
-    Ok(bundle
+    let relations = bundle
         .relations
         .iter()
         .filter(|relation| {
@@ -203,7 +214,11 @@ fn source_changed_relations(
                     })
         })
         .map(|relation| relation.edge_id.clone())
-        .collect())
+        .collect();
+    Ok(SourceChanges {
+        any_entity: !changed_entities.is_empty(),
+        relations,
+    })
 }
 
 #[derive(Default)]
@@ -336,7 +351,7 @@ pub(super) fn moved_revisions(
         .flat_map(|review| review.approved.iter())
         .filter(|id| {
             let revision = &cache[*id];
-            revision.material_mismatch && revision.scenes.len() == 1
+            revision.move_candidate && revision.scenes.len() == 1
         })
         .cloned()
         .collect();

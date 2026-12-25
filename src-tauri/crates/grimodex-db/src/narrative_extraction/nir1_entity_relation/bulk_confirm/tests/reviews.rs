@@ -47,7 +47,10 @@ fn unreadable_approval_keeps_dependency_members_for_excluded_relation_counts() -
          VALUES ('hidden-edge','default-project','nir1-alice','hidden-entry','9999');",
     )?;
     let approved = approve(&db, "nir1", &["nir1-edge", "hidden-edge"])?;
-    sql(&db, "UPDATE codex_entries SET context_mode='hidden' WHERE id='hidden-entry'")?;
+    sql(
+        &db,
+        "UPDATE codex_entries SET context_mode='hidden' WHERE id='hidden-entry'",
+    )?;
     let revision_id = approved["revisionId"].as_str().unwrap();
     db.with_conn(|conn| {
         conn.execute(
@@ -58,10 +61,13 @@ fn unreadable_approval_keeps_dependency_members_for_excluded_relation_counts() -
     })?;
     let page = list(&db, None, 50)?;
     assert_eq!(page["rows"].as_array().unwrap().len(), 1);
-    assert_eq!(page["excludedByRevision"], json!([{
-        "revisionId": approved["revisionId"],
-        "excludedRelationCount": 1,
-    }]));
+    assert_eq!(
+        page["excludedByRevision"],
+        json!([{
+            "revisionId": approved["revisionId"],
+            "excludedRelationCount": 1,
+        }])
+    );
     Ok(())
 }
 
@@ -192,7 +198,11 @@ fn source_edits_and_restore_keep_the_approved_id_but_require_review() -> Result<
         assert_eq!(item["status"], "needsReview");
         assert_eq!(
             item["staleReason"],
-            if edit { "contentChanged" } else { "unverifiable" }
+            if edit {
+                "contentChanged"
+            } else {
+                "unverifiable"
+            }
         );
         assert_eq!(initial(&db)?, "nir1");
     }
