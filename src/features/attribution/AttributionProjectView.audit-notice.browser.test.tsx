@@ -45,14 +45,11 @@ afterEach(cleanup);
 
 describe("監査 ZIP の常時表示 notice", () => {
   it("狭い幅と通常幅で日本語・英語の案内が見え、折り返して収まる", async () => {
-    for (const [width, size] of [
-      [320, "narrow"],
-      [1024, "normal"],
-    ] as const) {
+    for (const width of [320, 1024]) {
       await page.viewport(width, 720);
       for (const nextLanguage of ["ja", "en"] as const) {
         await changeUiLanguage(nextLanguage);
-        const { container, unmount } = render(<AttributionProjectView />);
+        const { unmount } = render(<AttributionProjectView />);
         const notice = screen.getByText(
           nextLanguage === "ja"
             ? ja.attribution.exportAiAuditBundleContentScope
