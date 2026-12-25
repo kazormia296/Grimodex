@@ -1126,6 +1126,13 @@ mod tests {
                                 |row| row.get(0),
                             )?;
                             assert!(indexed == summary_plain(input), "{language}: {}", entry.id);
+                        } else {
+                            let indexed: String = conn.query_row(
+                                "SELECT summary FROM codex_fts WHERE entry_id = ?1",
+                                [&entry.id],
+                                |row| row.get(0),
+                            )?;
+                            assert!(indexed.is_empty(), "{language}: {}", entry.id);
                         }
                     }
                     Ok(())
