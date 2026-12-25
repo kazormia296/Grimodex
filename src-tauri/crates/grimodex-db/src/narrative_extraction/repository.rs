@@ -4851,6 +4851,7 @@ pub fn get_run_review_bundle(
         ensure_run_project(conn, &run_id, &project_id)?;
         let current_chronicle_spec =
             current_chronicle_run_spec_for_run(conn, &project_id, &run_id)?;
+        let d4_run = super::d4_save_check::review_run(conn, &run_id)?;
         let typed_relation_set_count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM narrative_proposal_sets
               WHERE run_id = ?1 AND project_id = ?2 AND set_kind = ?3",
@@ -5031,6 +5032,18 @@ pub fn get_run_review_bundle(
                           AND r.proposal_id = p.id
                   WHERE p.proposal_set_id = ?1
                   ORDER BY p.created_at ASC, p.id ASC"
+            } else if d4_run {
+                "SELECT p.id, p.proposal_set_id, p.proposal_key, p.kind, p.status,
+                        r.payload_json AS payload_json, p.current_revision_id, p.created_at,
+                        p.updated_at, r.origin_kind,
+                        r.reconciliation_envelope_digest,
+                        r.reconciliation_envelope_json
+                   FROM narrative_proposals p
+                   INNER JOIN narrative_proposal_revisions r
+                           ON r.id = p.current_revision_id
+                          AND r.proposal_id = p.id
+                  WHERE p.proposal_set_id = ?1
+                  ORDER BY p.created_at ASC, p.id ASC"
             } else {
                 "SELECT p.id, p.proposal_set_id, p.proposal_key, p.kind, p.status,
                         p.payload_json, p.current_revision_id, p.created_at,
@@ -5095,6 +5108,16 @@ pub fn get_run_review_bundle(
                 drop(envelopes);
                 #[cfg(test)]
                 super::review_bundle_snapshot_tests::after_candidates_before_application_reads();
+            } else if d4_run {
+                let persisted_count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM narrative_proposals WHERE proposal_set_id = ?1",
+                    params![proposal_set_id],
+                    |row| row.get(0),
+                )?;
+                anyhow::ensure!(
+                    rows.len() == persisted_count as usize,
+                    "NEX_D4_RESUME_REVISION_INCONSISTENT: proposals"
+                );
             }
 
             for proposal in &mut rows {
@@ -10332,6 +10355,79 @@ mod unit_tests {
             },
         )
         .expect("canonical zero-cluster proof permits deterministic-empty Synthesis");
+    }
+
+    #[test]
+    fn chronicle_lists_plan_finish_counts_only_its_run_proposal_set() {
+        let db = test_db();
+        let d4_run_id = "d4-count-fixture";
+        create_current_chronicle_run(&db, d4_run_id);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE narrative_extraction_runs SET surface_path_id = 'd4.review' WHERE id = ?1",
+                params![d4_run_id],
+            )?;
+            conn.execute(
+                "INSERT INTO narrative_proposal_sets (id, run_id, project_id, set_kind, created_at, updated_at)
+                 VALUES ('d4-count-set', ?1, 'project-1', 'd4.review@1', '2026-08-26T00:00:00.000Z', '2026-08-26T00:00:00.000Z')",
+                params![d4_run_id],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .expect("seed a D4 ProposalSet in the same project");
+
+        let chronicle_run_id = "chronicle-count-fixture";
+        create_current_chronicle_run(&db, chronicle_run_id);
+        let (task_id, attempt_id) = claim_current_plan(&db, chronicle_run_id);
+        let proposal = valid_chronicle_proposal("event:count-fixture", "Count fixture");
+        let finished = finish_task(
+            &db,
+            current_plan_finish_payload(
+                chronicle_run_id,
+                &task_id,
+                &attempt_id,
+                vec![proposal.clone()],
+                Some(vec![proposal]),
+            ),
+        )
+        .expect("finish succeeds alongside another run's D4 ProposalSet");
+        let chronicle_set_id = chronicle_plan_proposal_set_id(chronicle_run_id, &task_id);
+        assert_eq!(finished["proposalSet"]["proposalSetId"], chronicle_set_id);
+        let validated_set_id = db
+            .with_conn(|conn| {
+                validate_chronicle_plan_proposal_set_binding_for_resume(
+                    conn,
+                    "project-1",
+                    chronicle_run_id,
+                    &task_id,
+                    &attempt_id,
+                )
+            })
+            .expect("resume binding ignores another run's D4 ProposalSet");
+        assert_eq!(validated_set_id, chronicle_set_id);
+
+        let (project_sets, chronicle_sets, d4_sets) = db
+            .with_conn(|conn| {
+                Ok((
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM narrative_proposal_sets WHERE project_id = 'project-1'",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )?,
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM narrative_proposal_sets WHERE run_id = ?1 AND project_id = 'project-1'",
+                        params![chronicle_run_id],
+                        |row| row.get::<_, i64>(0),
+                    )?,
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM narrative_proposal_sets WHERE run_id = ?1 AND project_id = 'project-1'",
+                        params![d4_run_id],
+                        |row| row.get::<_, i64>(0),
+                    )?,
+                ))
+            })
+            .expect("count project and run ProposalSets");
+        assert_eq!((project_sets, chronicle_sets, d4_sets), (2, 1, 1));
     }
 
     #[test]
