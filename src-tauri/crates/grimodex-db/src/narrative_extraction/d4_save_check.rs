@@ -48,7 +48,7 @@ pub(super) fn is_review_envelope(envelope: &Value) -> bool {
     )
 }
 
-fn review_run(conn: &Connection, run: &str) -> Result<bool> {
+pub(super) fn review_run(conn: &Connection, run: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT surface_path_id = ?2 FROM narrative_extraction_runs WHERE id = ?1",
         [run, SURFACE],
