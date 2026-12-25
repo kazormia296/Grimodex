@@ -175,6 +175,13 @@ export {
 } from "./chatAssistantRowReservation";
 
 export { isTruncatedStopReason };
+export {
+  mentionedScenesMetadata,
+  replaceReplyRow,
+  retryOptions,
+  userRowApi,
+  withTurnRows,
+} from "./chatTurnUserRow";
 
 /**
  * Agent の turn の後に出す「続行」の理由。上限で打ち切られた turn には出し、

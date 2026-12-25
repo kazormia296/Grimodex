@@ -764,6 +764,8 @@ describe("useChatStore", () => {
     __resetDynamicModelCapsForTests();
     vi.clearAllMocks();
     mockListAiModels.mockResolvedValue([]);
+    // 再生成の保存は、元の user 行が DB にあるかを一覧で確かめる。
+    mockListMessages.mockResolvedValue([]);
     setCurrentImeWorkspaceIdentity({
       path: "/workspace/chat-store-test",
       openRevision: 1,
@@ -2471,6 +2473,7 @@ describe("useChatStore", () => {
         expect(useChatStore.getState().messages).toEqual([msg1, msg2]);
         expect(sendMessage).toHaveBeenCalledWith("こんにちは", undefined, {
           _replaceAssistantMessageId: msg2.id,
+          _sourceUserMessage: msg1,
         });
         expect(chatApi.deleteMessage).not.toHaveBeenCalled();
       } finally {
