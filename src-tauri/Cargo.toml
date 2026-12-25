@@ -112,6 +112,6 @@ grimodex-mcp = { path = "crates/grimodex-mcp" }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
-dirs = "6"
+dirs = "7"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
