@@ -1,8 +1,8 @@
 import { describe, it, expect } from "vitest";
-import type { CodexSnapshot } from "./diff";
+import { computeCodexDiff, type CodexSnapshot } from "./diff";
 import { canIncludeResolvedCodexContext } from "@/features/codex/context/codexVisibilityPolicy";
 import { deriveImpactPending } from "./impactPending";
-import { effectiveRestrictedPhaseIds } from "./impactGate";
+import { effectiveRestrictedPhaseIds, impactDiffSnapshots } from "./impactGate";
 
 const base: CodexSnapshot = {
   name: "アリス",
@@ -28,6 +28,21 @@ function built(
     hasRestrictedPhases: false,
     ...extra,
   };
+}
+
+/** 件数の対象の詳細欄が、年齢の 15 から 17 への変更であること。 */
+function expectAgeChange(baseline: CodexSnapshot, current: CodexSnapshot) {
+  const { safeBaseline, safeSnapshot } = impactDiffSnapshots(
+    baseline,
+    current,
+    effectiveRestrictedPhaseIds(baseline, current),
+    built(current).includedDetails,
+  );
+  expect(
+    computeCodexDiff(safeBaseline, safeSnapshot).filter(
+      (change) => change.field === "detail",
+    ),
+  ).toEqual([{ field: "detail", name: "年齢", old: "15", new: "17" }]);
 }
 
 describe("deriveImpactPending: baseline の有無", () => {
@@ -133,7 +148,7 @@ describe("deriveImpactPending: 差分の件数", () => {
 describe("deriveImpactPending: 門（run が no-candidates で止める条件）", () => {
   const changed: CodexSnapshot = {
     ...base,
-    details: [{ name: "年齢", value: "17" }],
+    details: [{ definitionId: "def-年齢", name: "年齢", value: "17" }],
   };
 
   it.each(["hidden", "suppress", "unknown-mode", ""])(
@@ -160,6 +175,10 @@ describe("deriveImpactPending: 門（run が no-candidates で止める条件）
           ? "pending"
           : "gated",
       );
+      if (r.state === "pending") {
+        expect(r.changeCount).toBe(1);
+        expectAgeChange(base, changed);
+      }
     },
   );
 
@@ -211,7 +230,7 @@ describe("知らせと run が共有する Phase の除外集合", () => {
     };
     const current = {
       ...base,
-      details: [{ name: "年齢", value: "17" }],
+      details: [{ definitionId: "def-年齢", name: "年齢", value: "17" }],
       allPhaseIds: [],
       phases: [],
     };
@@ -222,6 +241,7 @@ describe("知らせと run が共有する Phase の除外集合", () => {
     expect(effectiveRestrictedPhaseIds(baseline, current)).toEqual(
       new Set(["p1"]),
     );
+    expectAgeChange(baseline, current);
   });
 });
 
@@ -241,7 +261,7 @@ describe("deriveImpactPending: Phase の削除・制限の解除（run の redac
   const noPhase: CodexSnapshot = { ...base, phases: [], allPhaseIds: [] };
   const aged = (s: CodexSnapshot): CodexSnapshot => ({
     ...s,
-    details: [{ name: "年齢", value: "17" }],
+    details: [{ definitionId: "def-年齢", name: "年齢", value: "17" }],
   });
 
   it("証明の無い Phase の削除（visibleDeletedPhaseIds に無い）は、その Phase を除いた件数を数える（run と同じ）", () => {
@@ -251,6 +271,7 @@ describe("deriveImpactPending: Phase の削除・制限の解除（run の redac
         built: built(aged(noPhase)),
       }),
     ).toEqual({ state: "pending", changeCount: 1 });
+    expectAgeChange(withPhase, aged(noPhase));
   });
 
   it("証明の無い Phase の削除だけなら、その Phase を除くと差分なしで none（非公開 Phase の内容は数えない）", () => {
@@ -267,6 +288,7 @@ describe("deriveImpactPending: Phase の削除・制限の解除（run の redac
     expect(
       deriveImpactPending({ baseline, built: built(aged(noPhase)) }),
     ).toEqual({ state: "pending", changeCount: 2 });
+    expectAgeChange(baseline, aged(noPhase));
   });
 
   it("legacy の baseline（allPhaseIds・来歴無し）の Phase 削除も、その Phase を除いた件数を数える", () => {
@@ -282,6 +304,7 @@ describe("deriveImpactPending: Phase の削除・制限の解除（run の redac
         built: built({ ...aged(base), phases: [] }),
       }),
     ).toEqual({ state: "pending", changeCount: 1 });
+    expectAgeChange(legacy, { ...aged(base), phases: [] });
   });
 
   it("baseline の restrictedPhaseIds の Phase が現在も存在・公開なら制限は解除され、数える", () => {
@@ -292,6 +315,7 @@ describe("deriveImpactPending: Phase の削除・制限の解除（run の redac
     expect(
       deriveImpactPending({ baseline, built: built(aged(withPhase)) }),
     ).toEqual({ state: "pending", changeCount: 1 });
+    expectAgeChange(baseline, aged(withPhase));
   });
 
   it("baseline の restrictedPhaseIds の Phase が現在無ければ、その Phase を除いて数える", () => {
@@ -304,6 +328,7 @@ describe("deriveImpactPending: Phase の削除・制限の解除（run の redac
     expect(
       deriveImpactPending({ baseline, built: built(aged(noPhase)) }),
     ).toEqual({ state: "pending", changeCount: 1 });
+    expectAgeChange(baseline, aged(noPhase));
   });
 
   it("undo で baseline と同じ状態に戻れば none", () => {

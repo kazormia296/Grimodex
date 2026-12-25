@@ -545,15 +545,37 @@ it.each([null, "new-value"] as const)(
   },
 );
 
-it("番号の無い基準の同じ値は差分にせず、番号を付けて保存する", async () => {
-  const { entryId, saved } = await arrange();
-  const legacy = withoutIds(saved);
-  await saveBaseline(projectId, entryId, legacy);
-  expect(await readImpactPending(entryId)).toEqual({ state: "none" });
-  expect(await getBaseline(entryId)).toEqual(legacy);
-  expect((await runImpactReview(entryId)).status).toBe("no-change");
-  expect(start).not.toHaveBeenCalled();
-  expect(await getBaseline(entryId)).toEqual(saved);
+it.each([false, true])(
+  "番号の無い基準の同じ値は差分にせず、番号を付けて保存する（時期=%s）",
+  async (phase) => {
+    const { entryId, saved } = await arrange(phase);
+    const legacy = withoutIds(saved);
+    await saveBaseline(projectId, entryId, legacy);
+    expect(await readImpactPending(entryId)).toEqual({ state: "none" });
+    expect(await getBaseline(entryId)).toEqual(legacy);
+    expect((await runImpactReview(entryId)).status).toBe("no-change");
+    expect(narrow).not.toHaveBeenCalled();
+    expect(start).not.toHaveBeenCalled();
+    expect(await getBaseline(entryId)).toEqual(saved);
+  },
+);
+
+it("番号の無い基準の変えていない時期の欄は、変更として送らない", async () => {
+  const { entryId, saved } = await arrange(true);
+  await saveBaseline(projectId, entryId, withoutIds(saved));
+  await db
+    .update(codexEntries)
+    .set({ summary: "summary-after" })
+    .where(eq(codexEntries.id, entryId));
+  expect((await runImpactReview(entryId)).status).toBe("started");
+  expect(payload().changes).toEqual([
+    {
+      field: "summary",
+      name: null,
+      old: "summary-before",
+      new: "summary-after",
+    },
+  ]);
 });
 
 it("番号の無い基準の変更値を旧値にしない", async () => {
@@ -563,6 +585,27 @@ it("番号の無い基準の変更値を旧値にしない", async () => {
   expect((await runImpactReview(entryId)).status).toBe("started");
   expect(payload().changes).toEqual([
     { field: "detail", name, old: "", new: "next-value" },
+  ]);
+  expectNotSent(value);
+});
+
+it("番号の無い基準の時期の欄の変更を拾い、旧値は空にする", async () => {
+  const { entryId, id, name, saved } = await arrange(true);
+  await saveBaseline(projectId, entryId, withoutIds(saved));
+  await setPhaseDetail(entryId, id, "phase-after");
+  expect(await readImpactPending(entryId)).toEqual({
+    state: "pending",
+    changeCount: 1,
+  });
+  expect((await runImpactReview(entryId)).status).toBe("started");
+  expect(payload().changes).toEqual([
+    {
+      field: "phase_detail",
+      name,
+      phase: "後編",
+      old: "",
+      new: "phase-after",
+    },
   ]);
   expectNotSent(value);
 });
@@ -645,6 +688,43 @@ it("改名して含めない欄の旧値は送らない", async () => {
     { field: "detail", name, old: "", new: "new-value" },
   ]);
   expectNotSent(value, id, loc);
+});
+
+it("消した欄の旧値は送らない", async () => {
+  const { entryId, id, name } = await arrange();
+  const loc = await changeKind(entryId, name);
+  await upsertValue(entryId, loc, "new-value");
+  await deleteDefinition(id);
+  expect((await runImpactReview(entryId)).status).toBe("started");
+  expect(payload().changes).toEqual([
+    { field: "detail", name, old: "", new: "new-value" },
+  ]);
+  expectNotSent(value, id, loc);
+});
+
+it("含めない欄の時期の値を解除した後は比べない", async () => {
+  const { entryId, id, name, saved, update } = await arrange(true);
+  await update({ includeInContext: 0 });
+  await usePhaseStore.getState().loadPhasesForEntry(entryId);
+  const phaseId = saved.phases![0].phaseId;
+  await usePhaseStore.getState().deleteDetailOverride(phaseId, id);
+  expect(await listDetailOverridesByPhase(phaseId)).toEqual([]);
+  await changeKind(entryId, name);
+  expect(await readImpactPending(entryId)).toEqual({ state: "none" });
+  expect((await runImpactReview(entryId)).status).toBe("no-change");
+  expect(narrow).not.toHaveBeenCalled();
+  expect(start).not.toHaveBeenCalled();
+});
+
+it("消した欄と消した時期の旧値は比べない", async () => {
+  const { entryId, id, name, saved } = await arrange(true);
+  await changeKind(entryId, name);
+  await deleteDefinition(id);
+  await removePhase(entryId, saved);
+  expect(await readImpactPending(entryId)).toEqual({ state: "none" });
+  expect((await runImpactReview(entryId)).status).toBe("no-change");
+  expect(narrow).not.toHaveBeenCalled();
+  expect(start).not.toHaveBeenCalled();
 });
 
 it("改名した時期の欄は今の欄名で比べる", async () => {
