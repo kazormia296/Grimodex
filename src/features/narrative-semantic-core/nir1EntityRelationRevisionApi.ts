@@ -108,17 +108,18 @@ export interface Nir1BulkReviewScene {
 }
 
 export type Nir1InitialSceneReason =
-  | "endpointAbsent"
+  | "unverifiable"
   | "bodyLimit"
   | "missingNameRecord"
   | "nameAmbiguous"
-  | "unverifiable";
+  | "endpointAbsent";
 
 export type Nir1BulkReviewStaleReason =
-  | "contentChanged"
+  | "unverifiable"
   | "sceneDeleted"
-  | "sceneMoved"
-  | "unverifiable";
+  | "sceneArchived"
+  | "contentChanged"
+  | "sceneMoved";
 
 export interface Nir1EntityRelationBulkReviewRow {
   readonly relationId: string;

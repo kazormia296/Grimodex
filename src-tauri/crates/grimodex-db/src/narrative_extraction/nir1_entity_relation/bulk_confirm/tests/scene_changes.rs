@@ -164,17 +164,57 @@ fn a_scene_or_chapter_move_and_its_inverse_both_require_review() -> Result<()> {
             assert_eq!(row(&db)?["status"], "confirmed");
             change(&db, node, field, after, "forward")?;
             retired(&db, &revision)?;
-            if field == "archivedAt" {
-                assert_eq!(initial(&db)?, Value::Null);
-                assert_eq!(row(&db)?["initialScene"], Value::Null);
-                assert_eq!(row(&db)?["staleReason"], "sceneDeleted");
-            } else {
-                assert_eq!(row(&db)?["initialScene"]["sceneId"], "a3-source");
-            }
+            assert_eq!(
+                row(&db)?["staleReason"],
+                if field == "archivedAt" {
+                    "sceneArchived"
+                } else {
+                    "sceneMoved"
+                },
+                "forward change: {node}.{field}"
+            );
             change(&db, node, field, before, "back")?;
             retired(&db, &revision)?;
+            assert_eq!(
+                row(&db)?["staleReason"],
+                if field == "archivedAt" {
+                    "unverifiable"
+                } else {
+                    "sceneMoved"
+                }
+            );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn an_unarchived_scene_still_requires_review() -> Result<()> {
+    let db = fixture()?;
+    approve(&db, "a3-source", &["nir1-edge"])?;
+    change(
+        &db,
+        "a3-source",
+        "archivedAt",
+        json!("2026-12-23T00:00:00Z"),
+        "archive",
+    )?;
+    assert_eq!(row(&db)?["staleReason"], "sceneArchived");
+    change(&db, "a3-source", "archivedAt", Value::Null, "unarchive")?;
+    let item = row(&db)?;
+    assert_eq!(item["status"], "needsReview");
+    assert_eq!(item["staleReason"], "unverifiable");
+    assert_eq!(item["currentScenes"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn moves_mixed_with_other_scope_changes_stay_unverifiable() -> Result<()> {
+    let db = fixture()?;
+    approve(&db, "a3-source", &["nir1-edge"])?;
+    change(&db, "a3-source", "sortOrder", json!("b1"), "move")?;
+    change(&db, "a3-source", "storyTimeOrder", json!("b0"), "story")?;
+    assert_eq!(row(&db)?["staleReason"], "unverifiable");
     Ok(())
 }
 
@@ -184,7 +224,7 @@ fn deleting_one_start_does_not_change_the_remaining_disclosure() -> Result<()> {
     let early = approve(&db, "a3-source", &["nir1-edge"])?;
     let late = approve(&db, "nir1", &["nir1-edge"])?;
     assert_eq!(row(&db)?["status"], "needsReview");
-    assert_eq!(row(&db)?["staleReason"], "sceneMoved");
+    assert_eq!(row(&db)?["staleReason"], "unverifiable");
     assert_eq!(row(&db)?["earlierApprovedSceneId"], "a3-source");
     assert_eq!(
         row(&db)?["currentScenes"],

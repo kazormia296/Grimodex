@@ -19,20 +19,21 @@ struct Scene<'a> {
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 enum InitialSceneReason {
-    EndpointAbsent,
+    Unverifiable,
     BodyLimit,
     MissingNameRecord,
     NameAmbiguous,
-    Unverifiable,
+    EndpointAbsent,
 }
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 enum StaleReason {
-    ContentChanged,
-    SceneDeleted,
-    SceneMoved,
     Unverifiable,
+    SceneDeleted,
+    SceneArchived,
+    ContentChanged,
+    SceneMoved,
 }
 
 #[derive(Serialize)]
@@ -84,6 +85,7 @@ pub fn read_nir1_entity_relation_bulk_review_list(
             revisions::review(conn, project, id, &reads, &mut cache)?,
         );
     }
+    let moved_revisions = revisions::moved_revisions(conn, project, &reviews, &cache, &scope)?;
     let (affected, excluded) = revisions::impacts(conn, project, &reviews, &reads, &mut cache)?;
     let scene = |id| Scene {
         scene_id: id,
@@ -117,27 +119,44 @@ pub fn read_nir1_entity_relation_bulk_review_list(
             None
         } else if review.approved.iter().any(|id| cache[id].scenes.is_empty()) {
             Some(StaleReason::Unverifiable)
-        } else if let Some(scene) = review
-            .approved
-            .iter()
-            .flat_map(|id| &cache[id].scenes)
-            .find(|id| !ranks.contains_key(id.as_str()))
-        {
-            Some(if revisions::scene_exists(conn, project, scene)? {
-                StaleReason::SceneMoved
-            } else {
-                StaleReason::SceneDeleted
-            })
-        } else if review
-            .approved
-            .iter()
-            .any(|id| cache[id].content_changed_relations.contains(&relation.relation_id))
-        {
-            Some(StaleReason::ContentChanged)
-        } else if earlier.is_some() {
-            Some(StaleReason::SceneMoved)
         } else {
-            Some(StaleReason::Unverifiable)
+            let missing = review
+                .approved
+                .iter()
+                .flat_map(|id| &cache[id].scenes)
+                .filter(|id| !ranks.contains_key(id.as_str()));
+            let mut deleted = false;
+            let mut archived = false;
+            let mut unclassified = false;
+            for scene in missing {
+                match revisions::scene_state(conn, project, scene)? {
+                    revisions::SceneState::Deleted => deleted = true,
+                    revisions::SceneState::Archived => archived = true,
+                    revisions::SceneState::Other => unclassified = true,
+                }
+            }
+            if deleted {
+                Some(StaleReason::SceneDeleted)
+            } else if archived {
+                Some(StaleReason::SceneArchived)
+            } else if unclassified {
+                Some(StaleReason::Unverifiable)
+            } else if review.approved.iter().any(|id| {
+                cache[id]
+                    .content_changed_relations
+                    .contains(&relation.relation_id)
+            }) {
+                Some(StaleReason::ContentChanged)
+            } else if review.available.is_empty()
+                && review
+                    .approved
+                    .iter()
+                    .all(|id| moved_revisions.contains(id))
+            {
+                Some(StaleReason::SceneMoved)
+            } else {
+                Some(StaleReason::Unverifiable)
+            }
         };
         rows.push(Row {
             relation,

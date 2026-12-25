@@ -1153,6 +1153,68 @@ function leavesNoCredential(envelope: Envelope): void {
 it("publishes a relation review page through the router and Native before and after activation", async () => {
   const rig = await startMain(newAppData());
   const ws = await seedWorkspace(rig);
+  const bodyMarker = "BulkReviewBodyMarker_X8";
+  const titleMarker = "BulkReviewTitleMarker_Q4";
+  const sceneId = randomUUID();
+  const title = titleMarker;
+  const content = JSON.stringify({
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [{ type: "text", text: `Visible A Visible B ${bodyMarker}` }],
+      },
+    ],
+  });
+  ok(
+    await rig.route("tree_node_create", {
+      payload: {
+        projectId: ws.projectId,
+        sessionId: "session",
+        requestId: randomUUID(),
+        eventUid: randomUUID(),
+        origin: "human",
+        authorityRoute: "human-direct",
+        caller: "human-ui",
+        controls: [
+          "runtime-policy",
+          "actor-context",
+          "typed-writer",
+          "occ",
+          "change-event",
+          "change-feed",
+        ],
+        provenance: null,
+        writesAuthorityProtectedField: false,
+        originalTransactionId: null,
+        undoJournalId: null,
+        id: sceneId,
+        nodeType: "scene",
+        title,
+        sortOrder: "z9",
+        content,
+        canonicalPayload: { parentId: null, sortOrder: "z9", title },
+      },
+    }),
+  );
+  for (const entryId of ["bulk-visible-a", "bulk-visible-b"]) {
+    ok(
+      await rig.route("db_execute", {
+        sql: "INSERT INTO scene_codex_mentions (scene_id, codex_entry_id, source, role) VALUES (?, ?, 'body', 'mentioned')",
+        params: [sceneId, entryId],
+        method: "run",
+      }),
+    );
+  }
+  const stored = ok<{ rows: { content: string; title: string }[] }>(
+    await rig.route("db_execute", {
+      sql: "SELECT content, title FROM tree_nodes WHERE id = ?",
+      params: [sceneId],
+      method: "all",
+    }),
+  ).rows[0];
+  expect(stored.content).toContain(bodyMarker);
+  expect(stored.title).toContain(titleMarker);
   const list = () =>
     rig.route("nir1_entity_relation_bulk_review_list", {
       expectedWorkspacePath: ws.path,
@@ -1160,16 +1222,29 @@ it("publishes a relation review page through the router and Native before and af
       cursor: null,
       limit: 50,
     });
-  const page = ok(await list());
+  const page = ok<{
+    rows: { relationId: string; initialScene: { sceneId: string } | null }[];
+    excludedRelationCount: number;
+    skippedNameRecordCount: number;
+    affectedRelations: unknown[];
+    excludedByRevision: unknown[];
+    nextCursor: string | null;
+  }>(await list());
   expect(page).toMatchObject({
     rows: expect.any(Array),
     excludedRelationCount: expect.any(Number),
     skippedNameRecordCount: expect.any(Number),
   });
-  expect(
-    page.rows.some((row) => row.relationId === "bulk-visible-relation"),
-  ).toBe(true);
-  expect(page.excludedRelationCount).toBeGreaterThanOrEqual(1);
+  expect(page.rows).toHaveLength(1);
+  expect(page.rows[0].relationId).toBe("bulk-visible-relation");
+  expect(page.excludedRelationCount).toBe(1);
+  expect(page.skippedNameRecordCount).toBe(0);
+  expect(page.affectedRelations).toEqual([]);
+  expect(page.excludedByRevision).toEqual([]);
+  expect(page.nextCursor).toBeNull();
+  expect(page.rows[0].initialScene?.sceneId).toBe(sceneId);
+  expect(JSON.stringify(page)).not.toContain(bodyMarker);
+  expect(JSON.stringify(page)).not.toContain(titleMarker);
   for (const row of page.rows) {
     expect(Object.keys(row).sort()).toEqual([
       "approvedRevisionIds",

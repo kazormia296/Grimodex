@@ -129,9 +129,46 @@ fn ambiguity_reason_precedes_absent_endpoint() -> Result<()> {
     sql(&db, "INSERT INTO codex_entries(id,project_id,type,name,aliases,excluded_aliases) VALUES ('other-bob','default-project','character','Other','[\"Bob\"]',NULL)")?;
     body(&db, "Bob", false, 0)?;
     assert_eq!(row(&db)?["initialSceneReason"], "nameAmbiguous");
-    sql(&db, "INSERT INTO codex_entries(id,project_id,type,name,aliases,excluded_aliases) VALUES ('other-alice','default-project','character','Other','[\"Alice\"]',NULL)")?;
-    body(&db, "Alice Bob", false, 0)?;
+    sql(
+        &db,
+        "DELETE FROM scene_codex_pins WHERE entry_id='nir1-alice'",
+    )?;
     assert_eq!(row(&db)?["initialSceneReason"], "nameAmbiguous");
+
+    let db = mentions()?;
+    sql(&db, "DELETE FROM scene_codex_pins WHERE entry_id='nir1-alice';
+        INSERT INTO codex_entries(id,project_id,type,name,aliases,excluded_aliases) VALUES ('other-alice','default-project','character','Other','[\"Alice\"]',NULL)")?;
+    body(&db, "unused", false, 0)?;
+    assert_eq!(row(&db)?["initialSceneReason"], "nameAmbiguous");
+    Ok(())
+}
+
+#[test]
+fn ambiguity_yields_to_other_reasons() -> Result<()> {
+    let db = mentions()?;
+    approve(&db, "a3-source", &["nir1-edge"])?;
+    sql(&db, "INSERT INTO codex_entries(id,project_id,type,name,aliases,excluded_aliases) VALUES ('other-bob','default-project','character','Other','[\"Bob\"]',NULL)")?;
+    sql(&db, "UPDATE narrative_proposal_revisions SET payload_json='{}' WHERE id=(SELECT current_revision_id FROM narrative_proposals WHERE status='approved')")?;
+    assert_eq!(row(&db)?["initialSceneReason"], "unverifiable");
+
+    let db = mentions()?;
+    sql(&db, "DELETE FROM scene_codex_pins WHERE entry_id='nir1-alice';
+        INSERT INTO scene_codex_mentions(scene_id,codex_entry_id,source) VALUES ('nir1','nir1-alice','body');
+        DELETE FROM scene_codex_mentions WHERE codex_entry_id='nir1-bob' AND source='semantic';")?;
+    sql(&db, "INSERT INTO codex_entries(id,project_id,type,name,aliases,excluded_aliases) VALUES ('other-bob','default-project','character','Other','[\"Bob\"]',NULL)")?;
+    body(&db, "Alice", false, 8 * 1024 * 1024 + 1)?;
+    assert_eq!(row(&db)?["initialSceneReason"], "bodyLimit");
+    Ok(())
+}
+
+#[test]
+fn broken_excluded_aliases_drop_only_the_aliases() -> Result<()> {
+    let db = mentions()?;
+    body(&db, "Bob", false, 0)?;
+    sql(&db, "INSERT INTO codex_entries(id,project_id,type,name,aliases,excluded_aliases) VALUES ('bad-excluded','default-project','character','Other','[\"Bob\"]','not-json')")?;
+    let page = list(&db, None, 1)?;
+    assert_eq!(page["rows"][0]["initialScene"]["sceneId"], "nir1");
+    assert_eq!(page["skippedNameRecordCount"], 1);
     Ok(())
 }
 
@@ -139,7 +176,10 @@ fn ambiguity_reason_precedes_absent_endpoint() -> Result<()> {
 fn empty_aliases_are_absent_and_broken_aliases_keep_the_name_reserved() -> Result<()> {
     let db = mentions()?;
     body(&db, "Bob", false, 0)?;
-    sql(&db, "UPDATE codex_entries SET aliases='', excluded_aliases='   ' WHERE id='nir1-bob'")?;
+    sql(
+        &db,
+        "UPDATE codex_entries SET aliases='', excluded_aliases='   ' WHERE id='nir1-bob'",
+    )?;
     let page = list(&db, None, 1)?;
     assert_eq!(page["rows"].as_array().unwrap().len(), 1);
     assert_eq!(page["rows"][0]["initialScene"]["sceneId"], "nir1");

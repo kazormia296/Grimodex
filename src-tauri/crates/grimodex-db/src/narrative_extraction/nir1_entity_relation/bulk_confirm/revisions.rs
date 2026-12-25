@@ -6,6 +6,7 @@ pub(super) struct Revision {
     pub members: BTreeSet<String>,
     pub scenes: Vec<String>,
     pub available: bool,
+    pub material_mismatch: bool,
     pub content_changed_relations: HashSet<String>,
 }
 
@@ -34,21 +35,25 @@ fn load(
         {
             let mut revision = Revision::from_bundle(&p.bundle);
             if approved {
-                revision.content_changed_relations = source_changed_relations(conn, project, &p.bundle)?;
+                revision.content_changed_relations =
+                    source_changed_relations(conn, project, &p.bundle)?;
             }
-            revision.available = approved
+            let typed = read_typed_revision_core_with_scope_authority(
+                conn,
+                project,
+                (id, Some(p)),
+                false,
+                ProjectReadSource::Registration(reads),
+                DecisionRead::Approval,
+                |_, _| Ok(()),
+            )?;
+            revision.material_mismatch = approved
                 && matches!(
-                    read_typed_revision_core_with_scope_authority(
-                        conn,
-                        project,
-                        (id, Some(p)),
-                        false,
-                        ProjectReadSource::Registration(reads),
-                        DecisionRead::Approval,
-                        |_, _| Ok(()),
-                    )?,
-                    TypedRevisionCoreRead::Available(())
+                    &typed,
+                    TypedRevisionCoreRead::Unavailable { reason }
+                        if reason == "revision-material-mismatch"
                 );
+            revision.available = approved && matches!(typed, TypedRevisionCoreRead::Available(()));
             Ok(revision)
         }
         StoredDocument::Parsed(Err(error)) if is_validation_terminated(&error) => Err(error),
@@ -66,7 +71,7 @@ fn load(
                 }
             }
             Ok(revision)
-        },
+        }
     }
 }
 
@@ -85,13 +90,25 @@ impl Revision {
                 .collect(),
             scenes,
             available: false,
+            material_mismatch: false,
             content_changed_relations: HashSet::new(),
         }
     }
 }
 
-pub(super) fn scene_exists(conn: &Connection, project: &str, scene: &str) -> anyhow::Result<bool> {
-    Ok(conn.query_row(
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum SceneState {
+    Deleted,
+    Archived,
+    Other,
+}
+
+pub(super) fn scene_state(
+    conn: &Connection,
+    project: &str,
+    scene: &str,
+) -> anyhow::Result<SceneState> {
+    let (exists, archived): (bool, bool) = conn.query_row(
         "WITH RECURSIVE path(id,parent_id,archived_at) AS (
              SELECT id,parent_id,archived_at FROM tree_nodes
               WHERE project_id=?1 AND id=?2 AND node_type='scene'
@@ -99,11 +116,18 @@ pub(super) fn scene_exists(conn: &Connection, project: &str, scene: &str) -> any
              SELECT parent.id,parent.parent_id,parent.archived_at FROM tree_nodes parent
               JOIN path child ON parent.project_id=?1 AND parent.id=child.parent_id
          )
-         SELECT EXISTS(SELECT 1 FROM path WHERE archived_at IS NULL)
-            AND NOT EXISTS(SELECT 1 FROM path WHERE archived_at IS NOT NULL)",
+         SELECT EXISTS(SELECT 1 FROM path),
+                EXISTS(SELECT 1 FROM path WHERE archived_at IS NOT NULL)",
         params![project, scene],
-        |row| row.get(0),
-    )?)
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(if !exists {
+        SceneState::Deleted
+    } else if archived {
+        SceneState::Archived
+    } else {
+        SceneState::Other
+    })
 }
 
 fn source_changed_relations(
@@ -122,9 +146,10 @@ fn source_changed_relations(
         "SELECT id, updated_at FROM codex_entries
           WHERE project_id=?1 AND id IN (SELECT value FROM json_each(?2))",
     )?;
-    let rows = query.query_map(params![project, serde_json::to_string(&entity_ids)?], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
+    let rows = query.query_map(
+        params![project, serde_json::to_string(&entity_ids)?],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )?;
     for row in rows {
         let (id, updated_at) = row?;
         current_entities.insert(id, updated_at);
@@ -140,9 +165,16 @@ fn source_changed_relations(
         "SELECT id, version, updated_at FROM codex_relations
           WHERE project_id=?1 AND id IN (SELECT value FROM json_each(?2))",
     )?;
-    let rows = query.query_map(params![project, serde_json::to_string(&relation_ids)?], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?))
-    })?;
+    let rows = query.query_map(
+        params![project, serde_json::to_string(&relation_ids)?],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        },
+    )?;
     for row in rows {
         let (id, version, updated_at) = row?;
         current_relations.insert(id, (version, updated_at));
@@ -255,17 +287,19 @@ impl Review {
         ranks: &HashMap<&str, u64>,
         cache: &'a HashMap<String, Revision>,
     ) -> Result<&'a str, InitialSceneReason> {
-        use InitialSceneReason::Unverifiable;
-        if first.is_unresolved_ambiguous(&relation.from.id)
-            || first.is_unresolved_ambiguous(&relation.to.id)
-        {
-            return Err(InitialSceneReason::NameAmbiguous);
-        }
+        use InitialSceneReason::{EndpointAbsent, NameAmbiguous, Unverifiable};
         if self.approved.iter().any(|id| cache[id].scenes.is_empty()) {
             return Err(Unverifiable);
         }
-        let from = first.get(&relation.from.id)?;
-        let to = first.get(&relation.to.id)?;
+        let (from, to) = match (first.get(&relation.from.id), first.get(&relation.to.id)) {
+            (Ok(from), Ok(to)) => (from, to),
+            (Err(NameAmbiguous), Err(EndpointAbsent | NameAmbiguous))
+            | (Err(EndpointAbsent), Err(NameAmbiguous)) => return Err(NameAmbiguous),
+            (Err(NameAmbiguous), Err(reason)) | (Err(reason), Err(NameAmbiguous)) => {
+                return Err(reason)
+            }
+            (Err(reason), _) | (_, Err(reason)) => return Err(reason),
+        };
         if !self.approved.is_empty() {
             // No fallback to a remaining or computed start if an anchor disappeared.
             let mut last = None;
@@ -286,6 +320,161 @@ impl Review {
             _ => Err(Unverifiable),
         }
     }
+}
+
+/// Find approvals whose Scope became unavailable solely through recorded tree placement edits.
+pub(super) fn moved_revisions(
+    conn: &Connection,
+    project: &str,
+    reviews: &BTreeMap<&str, Review>,
+    cache: &HashMap<String, Revision>,
+    scope: &super::super::super::project_scope_authority::LiveProjectScopeRead,
+) -> anyhow::Result<HashSet<String>> {
+    let candidates: BTreeSet<_> = reviews
+        .values()
+        .filter(|review| review.available.is_empty())
+        .flat_map(|review| review.approved.iter())
+        .filter(|id| {
+            let revision = &cache[*id];
+            revision.material_mismatch && revision.scenes.len() == 1
+        })
+        .cloned()
+        .collect();
+    if candidates.is_empty() {
+        return Ok(HashSet::new());
+    }
+
+    let mut origins = HashMap::new();
+    for id in &candidates {
+        let revision = &cache[id];
+        let scene = &revision.scenes[0];
+        let Some(binding) = scope.scene_bindings.get(scene) else {
+            continue;
+        };
+        if !scope
+            .authority
+            .mappings
+            .iter()
+            .any(|mapping| mapping.scene_ref == format!("scene:{scene}"))
+        {
+            continue;
+        }
+        let saved: Option<String> = conn
+            .query_row(
+                "SELECT revision_token FROM narrative_revision_source_basis
+                  WHERE revision_id=?1 AND source_kind=?2 AND source_key=?3",
+                params![id, projection::SOURCE_KIND, projection::source_key(scene)?],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(saved) = saved else {
+            continue;
+        };
+        let first_generation = binding.version.saturating_sub(1_024).max(1);
+        let mut origin = None;
+        for generation in (first_generation..binding.version).rev() {
+            let mut probe = binding.clone();
+            probe.version = generation;
+            let Ok(token) = projection::build_projection(&probe, &scope.authority)
+                .and_then(|value| projection::projection_token(&value))
+            else {
+                continue;
+            };
+            if token == saved {
+                origin = Some(generation);
+                break;
+            }
+        }
+        if let Some(generation) = origin {
+            origins.insert(id.clone(), (scene.clone(), generation, binding.version));
+        }
+    }
+    if origins.is_empty() {
+        return Ok(HashSet::new());
+    }
+
+    let scenes: BTreeSet<_> = origins
+        .values()
+        .map(|(scene, _, _)| scene.as_str())
+        .collect();
+    let mut query = conn.prepare_cached(
+        "SELECT json_extract(s.object_key_json,'$.sceneId'), s.after_version,
+                t.object_key_json, t.changed_paths_json
+           FROM narrative_change_events s
+           JOIN narrative_change_events t
+             ON t.project_id=s.project_id AND t.transaction_id=s.transaction_id
+          WHERE s.project_id=?1
+            AND json_extract(s.object_key_json,'$.kind')='scene-scope'
+            AND json_extract(s.object_key_json,'$.sceneId') IN (SELECT value FROM json_each(?2))
+            AND json_extract(t.object_key_json,'$.kind') IN ('scene','component')",
+    )?;
+    let mut rows = query.query(params![project, serde_json::to_string(&scenes)?])?;
+    let mut events = HashMap::<String, HashMap<i64, Vec<(Value, Vec<String>)>>>::new();
+    while let Some(row) = rows.next()? {
+        let scene: String = row.get(0)?;
+        let Some(version) = row.get::<_, Option<i64>>(1)? else {
+            continue;
+        };
+        let key: Value = serde_json::from_str(&row.get::<_, String>(2)?).unwrap_or(Value::Null);
+        let paths: Vec<String> =
+            serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or_default();
+        events
+            .entry(scene)
+            .or_default()
+            .entry(version)
+            .or_default()
+            .push((key, paths));
+    }
+
+    let mut moved = HashSet::new();
+    for (id, (scene, generation, current)) in origins {
+        let mut ancestors = HashSet::new();
+        let mut query = conn.prepare_cached(
+            "WITH RECURSIVE path(id,parent_id) AS (
+                 SELECT id,parent_id FROM tree_nodes
+                  WHERE project_id=?1 AND id=?2 AND node_type='scene'
+                 UNION ALL
+                 SELECT parent.id,parent.parent_id FROM tree_nodes parent
+                  JOIN path child ON parent.project_id=?1 AND parent.id=child.parent_id
+             ) SELECT id FROM path",
+        )?;
+        let rows = query.query_map(params![project, scene], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            ancestors.insert(row?);
+        }
+        let Some(scene_events) = events.get(&scene) else {
+            continue;
+        };
+        let explained = (generation + 1..=current).all(|version| {
+            let Some(version_events) = scene_events.get(&version) else {
+                return false;
+            };
+            let placements: Vec<_> = version_events
+                .iter()
+                .filter(|(key, _)| {
+                    let target = match key["kind"].as_str() {
+                        Some("scene") => key["sceneId"].as_str(),
+                        Some("component") => key["componentId"]
+                            .as_str()
+                            .and_then(|id| id.strip_prefix("tree-node:")),
+                        _ => None,
+                    };
+                    target.is_some_and(|target| ancestors.contains(target))
+                })
+                .collect();
+            !placements.is_empty()
+                && placements.iter().all(|(_, paths)| {
+                    !paths.is_empty()
+                        && paths
+                            .iter()
+                            .all(|path| matches!(path.as_str(), "/parentId" | "/sortOrder"))
+                })
+        });
+        if explained {
+            moved.insert(id);
+        }
+    }
+    Ok(moved)
 }
 
 /// The union is page-local; available alternatives for each member may be off-page.

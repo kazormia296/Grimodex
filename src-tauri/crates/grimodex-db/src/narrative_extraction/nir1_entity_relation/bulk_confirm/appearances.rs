@@ -37,18 +37,22 @@ fn dictionary(conn: &Connection, project: &str) -> anyhow::Result<Dictionary> {
         let id: String = row.get(0)?;
         let aliases = parse_aliases(3)?;
         let excluded_aliases = parse_aliases(4)?;
-        if aliases.is_none() || excluded_aliases.is_none() {
+        let valid_alias_data = aliases.is_some() && excluded_aliases.is_some();
+        if !valid_alias_data {
             skipped.insert(id.clone());
         }
         let entry = MatchEntry {
             id,
             name: row.get(1)?,
             entry_type: row.get(2)?,
-            aliases: aliases
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|s| !s.trim_matches(whitespace).is_empty())
-                .collect(),
+            aliases: if valid_alias_data {
+                aliases.unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+            .into_iter()
+            .filter(|s| !s.trim_matches(whitespace).is_empty())
+            .collect(),
             excluded_aliases: excluded_aliases
                 .unwrap_or_default()
                 .into_iter()
@@ -125,19 +129,15 @@ impl Appearances {
     pub(super) fn get(&self, id: &str) -> Result<&str, InitialSceneReason> {
         if let Some(scene) = self.found.get(id) {
             Ok(scene)
-        } else if self.ambiguous.contains(id) {
-            Err(InitialSceneReason::NameAmbiguous)
         } else if self.limited.contains(id) {
             Err(InitialSceneReason::BodyLimit)
         } else if self.skipped_names.contains(id) {
             Err(InitialSceneReason::MissingNameRecord)
+        } else if self.ambiguous.contains(id) {
+            Err(InitialSceneReason::NameAmbiguous)
         } else {
             Err(InitialSceneReason::EndpointAbsent)
         }
-    }
-
-    pub(super) fn is_unresolved_ambiguous(&self, id: &str) -> bool {
-        self.ambiguous.contains(id) && !self.found.contains_key(id)
     }
 }
 
