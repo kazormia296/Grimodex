@@ -78,10 +78,26 @@ describe("notifyRestoreOutcome", () => {
     );
   });
 
-  it("カテゴリ・シーン・ボード・伏線とフィールドも件数で知らせる", () => {
+  it("カテゴリ・シーン・ボードとフィールドも件数で知らせる", () => {
     expectNotices(
-      ["category", "scene", "payoffScene", "board", "phaseValues", "setups"],
-      "タイプ 1 件、シーン 1 件、回収シーン 1 件は、相手が見つからないため戻していません\nボード 1 件、フェーズのフィールドの値 1 件は戻していません\nSetup 1 件は、控えがないため戻していません",
+      ["category", "scene", "payoffScene", "board", "phaseValues"],
+      "タイプ 1 件、シーン 1 件、回収シーン 1 件は、相手が見つからないため戻していません\nボード 1 件、フェーズのフィールドの値 1 件は戻していません",
+    );
+  });
+
+  it("理由の行は件数の多い順に並べる", () => {
+    notifyRestoreOutcome({
+      ok: true,
+      newId: "n",
+      brokenLinks: ["board", "stickies", "stickies"],
+      skippedLinks: [
+        { kind: "setups", reason: "notSaved", count: 2 },
+        { kind: "label", reason: "notSaved", count: 3 },
+      ],
+    });
+    expect(toasts.warning).toHaveBeenCalledExactlyOnceWith(
+      "Setup 2 件、ラベル 3 件は、控えがないため戻していません\n付箋 2 件は、控えを読み取れなかったため戻していません\nボード 1 件は戻していません",
+      LINE_BREAKS,
     );
   });
 

@@ -760,15 +760,35 @@ export const LINK_KINDS = [
   "reveal",
   "authorReveal",
   "unknown",
+  // 控えない紐づけは、件数だけを返す。
+  "label",
+  "setups",
+  "payoffScene",
+  "payoffs",
+  "payoffSupport",
+  "codexLink",
+  "plot",
+  "sceneEvent",
+  "phaseAnchor",
+  "snippetScene",
+  "chatSession",
+  "mapPosition",
+  "mapEdge",
+  "versions",
+  "povCharacter",
+  "location",
+  "eventPrimary",
+  "eventLocation",
+  "childEntry",
 ] as const;
 export const LINK_REASONS = [
   "missing",
   "mismatch",
   "occupied",
   "unreadable",
-  "unauthorized",
   "withheld",
   "notRestored",
+  "notSaved",
 ] as const;
 
 export interface SkippedLink {

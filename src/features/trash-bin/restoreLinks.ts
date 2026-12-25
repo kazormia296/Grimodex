@@ -31,17 +31,23 @@ export function skippedLinkMessage(
     counts.set(kind, (counts.get(kind) ?? 0) + count);
     byReason.set(reason, counts);
   }
-  return Array.from(byReason, ([reason, counts]) => {
-    const items = Array.from(counts, ([kind, count]) =>
-      i18next.t("trashBin.linkCount", {
-        kind: i18next.t(`trashBin.linkKinds.${kind}`),
-        count,
-      }),
-    );
-    return i18next.t(`trashBin.linkReasons.${reason}`, {
-      items: items.join(i18next.t("trashBin.linkSeparator")),
-    });
-  }).join("\n");
+  const total = (counts: Map<string, number>) =>
+    Array.from(counts.values()).reduce((sum, count) => sum + count, 0);
+  // 理由の行は、件数の多い順に並べる。
+  const lines = Array.from(byReason).sort((a, b) => total(b[1]) - total(a[1]));
+  return lines
+    .map(([reason, counts]) => {
+      const items = Array.from(counts, ([kind, count]) =>
+        i18next.t("trashBin.linkCount", {
+          kind: i18next.t(`trashBin.linkKinds.${kind}`),
+          count,
+        }),
+      );
+      return i18next.t(`trashBin.linkReasons.${reason}`, {
+        items: items.join(i18next.t("trashBin.linkSeparator")),
+      });
+    })
+    .join("\n");
 }
 
 export async function afterLinkRestore(

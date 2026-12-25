@@ -208,7 +208,6 @@ const FIELD_REASONS = new Map([
   ["payoffScene", "notFound"],
   ["phaseValues", "notRestored"],
   ["board", "notRestored"],
-  ["setups", "notSaved"],
 ]);
 
 export function notifyRestoreOutcome(

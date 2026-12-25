@@ -3840,7 +3840,21 @@
       "anchor": "Conversation anchors",
       "reveal": "Reveal scenes",
       "authorReveal": "Author disclosure scenes",
-      "unknown": "Links"
+      "unknown": "Links",
+      "label": "Labels",
+      "payoffs": "Payoffs",
+      "payoffSupport": "Setup and payoff pairs",
+      "codexLink": "Codex links",
+      "plot": "Plot threads",
+      "sceneEvent": "Event scene links",
+      "snippetScene": "Snippet scenes",
+      "chatSession": "Scene chats",
+      "mapPosition": "Map positions",
+      "mapEdge": "Map connections",
+      "versions": "Version history",
+      "eventPrimary": "Event main characters",
+      "eventLocation": "Event locations",
+      "childEntry": "Child entries"
     },
     "linkReasons": {
       "notFound": "Not restored because the linked items could not be found: {{items}}.",
@@ -3850,7 +3864,6 @@
       "mismatch": "Not restored because the project or type did not match: {{items}}.",
       "occupied": "Not restored because a value was already set: {{items}}.",
       "unreadable": "Not restored because the saved data could not be read: {{items}}.",
-      "unauthorized": "Not restored because the author's action is required: {{items}}.",
       "withheld": "Not restored to match the Context setting: {{items}}."
     },
     "restoredHiddenWarning": "Some details could not be restored, so this was restored as \"Exclude from AI\". Please review it.",
