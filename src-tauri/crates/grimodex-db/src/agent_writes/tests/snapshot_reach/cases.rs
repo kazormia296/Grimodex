@@ -16,7 +16,7 @@ fn return_to_first(r: &Run, later: Value, empty_body: bool) {
     let late = r.save("late");
     assert_eq!(early.spans[0][5], "first:main");
     assert_eq!(late.spans[0][5], "later:main");
-    r.restore(&late);
+    restore_after_rename(r, &late);
     r.edit(json!({"name":"B"}));
     r.restore(&early);
 }
@@ -199,7 +199,7 @@ fn even_a_matching_older_body_is_not_recovered() {
     let r = Run::new(&db);
     r.ai("first", T1, json!({"content":CODE}));
     let first = r.save("first");
-    r.restore(&first);
+    restore_after_rename(&r, &first);
     r.edit(json!({"name":"B"}));
     r.restore(&first);
     r.delete_undo();

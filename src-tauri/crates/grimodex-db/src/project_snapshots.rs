@@ -4323,17 +4323,18 @@ mod tests {
     #[test]
     fn entity_settings_source_uri_conflict_prefers_current_active_scene() -> anyhow::Result<()> {
         let db = fixture();
+        register_root(&db, "r");
         db.with_conn(|conn| {
             conn.execute(
                 "UPDATE tree_nodes
-                    SET source_uri = 'file:///same.md', source_mtime = '1'
+                    SET source_uri = 'external-root://r/same.md', source_mtime = '1'
                   WHERE id = 't1'",
                 [],
             )?;
             conn.execute(
                 "INSERT INTO tree_nodes
                     (id, project_id, node_type, title, sort_order, source_uri, source_mtime)
-                 VALUES ('t3', 'p1', 'scene', 'Two', 'b', 'file:///same.md', '1')",
+                 VALUES ('t3', 'p1', 'scene', 'Two', 'b', 'external-root://r/same.md', '1')",
                 [],
             )?;
             Ok(())
@@ -4373,7 +4374,7 @@ mod tests {
             assert_eq!(rows[0]["source_mtime"], Value::Null);
             assert_eq!(rows[0]["content"], json!("{}"));
             assert_eq!(rows[1]["id"], json!("t3"));
-            assert_eq!(rows[1]["source_uri"], json!("file:///same.md"));
+            assert_eq!(rows[1]["source_uri"], json!("external-root://r/same.md"));
             Ok(())
         })?;
         let version: i64 = db.with_conn(|conn| {
@@ -4387,7 +4388,7 @@ mod tests {
         let payload = serde_json::from_value(json!({
             "sceneId": "t1", "projectId": "p1", "requestId": "save-detached",
             "sessionId": "test-session", "eventUid": "save-detached-event",
-            "origin": "human", "includeSidecars": false, "baseVersion": version,
+            "origin": "human", "includeSidecars": true, "baseVersion": version,
             "updatedAt": "2026-12-25T00:00:00.000Z", "contentJson": body,
             "charCount": 0, "unplacedBeatsDoc": "[]", "authorshipSpans": [],
             "foreshadowSetups": [], "foreshadowPayoffs": [], "foreshadowBaseVersions": {},
@@ -4412,9 +4413,11 @@ mod tests {
         for mode in ["always", "mentioned", "suppress", "hidden"] {
             let db = fixture();
             seed_referenced_character(&db);
+            register_root(&db, "r");
             db.with_conn(|conn| {
                 conn.execute(
-                    "UPDATE tree_nodes SET context_mode = ?1, source_uri = 'file:///captured.md'
+                    "UPDATE tree_nodes SET context_mode = ?1,
+                            source_uri = 'external-root://r/captured.md'
                       WHERE id = 't1'",
                     [mode],
                 )?;
@@ -4436,8 +4439,8 @@ mod tests {
                 )],
             );
             assert_eq!(rows[0]["context_mode"], json!(mode));
-            assert_eq!(rows[0]["source_uri"], json!("file:///captured.md"));
-            assert!(notices.is_empty(), "{mode}");
+            assert_eq!(rows[0]["source_uri"], Value::Null);
+            assert_eq!(notices, vec![detached_notice(1)], "{mode}");
             let (rows, notices) = resolve_settings(
                 &db,
                 "s-absent",
@@ -4458,14 +4461,19 @@ mod tests {
         let db = fixture();
         db.with_conn(|conn| {
             conn.execute(
-                "UPDATE tree_nodes SET source_uri = 'file:///captured.md', source_mtime = '1'
+                "UPDATE tree_nodes
+                    SET source_uri = 'external-root://r/captured.md', source_mtime = '1'
                   WHERE id = 't1'",
                 [],
             )?;
             Ok(())
         })?;
         create_project_snapshot(&db, empty_snapshot("s-live-uri"))?;
-        for (uri, mtime) in [(Some("file:///current.md"), Some("2")), (None, None)] {
+        register_root(&db, "r");
+        for (uri, mtime) in [
+            (Some("external-root://r/current.md"), Some("2")),
+            (None, None),
+        ] {
             db.with_conn(|conn| {
                 conn.execute(
                     "UPDATE tree_nodes SET source_uri = ?1, source_mtime = ?2 WHERE id = 't1'",
@@ -4479,7 +4487,7 @@ mod tests {
                 RestoreScope::Body,
                 vec![(
                     SnapshotRestoreTable::TreeNodes,
-                    json!({"id": "t1", "node_type": "scene"}),
+                    json!({"id": "t1", "node_type": "scene", "content": "{}"}),
                 )],
             );
             assert_eq!(rows[0]["source_uri"], json!(uri));
@@ -4634,6 +4642,528 @@ mod tests {
             assert_eq!(snippet, (None, 0));
             Ok(())
         })?;
+        Ok(())
+    }
+
+    const LINKED_BODY: &str = r#"{"type":"doc","content":[{"type":"paragraph"}]}"#;
+
+    fn register_root(db: &Database, root_id: &str) {
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO project_settings (project_id, key, value)
+                 VALUES ('p1', 'external.roots', ?1)",
+                [json!([{"id": root_id, "path": "/mnt", "label": "M"}]).to_string()],
+            )?;
+            Ok(())
+        })
+        .expect("register external root");
+    }
+
+    fn detached_notice(count: i64) -> LossNotice {
+        LossNotice {
+            kind: "external_scene_detached".to_owned(),
+            count,
+        }
+    }
+
+    fn set_link(db: &Database, node_id: &str, uri: Option<&str>, archived_at: Option<&str>) {
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET source_uri = ?1, source_mtime = ?2, archived_at = ?3
+                  WHERE id = ?4",
+                params![uri, uri.map(|_| "1"), archived_at, node_id],
+            )?;
+            Ok(())
+        })
+        .expect("set link");
+    }
+
+    #[test]
+    fn entity_settings_link_resolution_table() -> anyhow::Result<()> {
+        const AT: &str = "2026-12-24T00:00:00Z";
+        const OLD: &str = "external-root://r/old.md";
+        const NOW: &str = "external-root://r/now.md";
+        const BODY: &str = r#"{"type":"doc"}"#;
+        // (live row: archived, body), captured archived, node type, kept link, counted
+        type Live = Option<(Option<&'static str>, &'static str)>;
+        type Case<'a> = (Live, Option<&'a str>, &'a str, Option<&'a str>, i64);
+        const SPACED: &str = r#"{ "type": "doc" }"#;
+        let cases: [Case; 15] = [
+            (Some((None, BODY)), None, "scene", Some(NOW), 0),
+            (Some((None, LINKED_BODY)), None, "scene", None, 1),
+            (Some((Some(AT), BODY)), None, "scene", None, 1),
+            (Some((Some(AT), BODY)), Some(AT), "scene", Some(NOW), 0),
+            (Some((None, LINKED_BODY)), Some(AT), "scene", None, 1),
+            (Some((None, BODY)), Some(AT), "scene", Some(NOW), 0),
+            (
+                Some((Some(AT), LINKED_BODY)),
+                Some(AT),
+                "scene",
+                Some(NOW),
+                0,
+            ),
+            (Some((None, SPACED)), None, "scene", Some(NOW), 0),
+            (None, None, "scene", None, 1),
+            (None, Some(AT), "scene", Some(OLD), 0),
+            (Some((None, LINKED_BODY)), None, "folder", Some(NOW), 0),
+            (Some((Some(AT), BODY)), None, "folder", None, 0),
+            (Some((Some(AT), BODY)), Some(AT), "folder", Some(NOW), 0),
+            (None, None, "folder", None, 0),
+            (Some((None, BODY)), Some(AT), "folder", Some(NOW), 0),
+        ];
+        for (index, (live, captured_archived, node_type, kept, counted)) in
+            cases.into_iter().enumerate()
+        {
+            let db = fixture();
+            register_root(&db, "r");
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE tree_nodes SET node_type = ?1 WHERE id = 't1'",
+                    [node_type],
+                )?;
+                Ok(())
+            })?;
+            set_link(&db, "t1", Some(OLD), captured_archived);
+            let mut snapshot = empty_snapshot("s-link");
+            snapshot.tree_rows[0].insert("node_type".to_owned(), json!(node_type));
+            create_project_snapshot(&db, snapshot)?;
+            match live {
+                Some((archived_at, body)) => {
+                    set_link(&db, "t1", Some(NOW), archived_at);
+                    db.with_conn(|conn| {
+                        conn.execute("UPDATE tree_nodes SET content = ?1 WHERE id = 't1'", [body])?;
+                        Ok(())
+                    })?;
+                }
+                None => db.with_conn(|conn| {
+                    conn.execute("DELETE FROM tree_nodes WHERE id = 't1'", [])?;
+                    Ok(())
+                })?,
+            }
+            let mut inserts = vec![SnapshotInsertPlan {
+                table: SnapshotRestoreTable::TreeNodes,
+                row: raw(json!({"id": "t1", "node_type": node_type, "content": BODY})),
+                mode: SnapshotInsertMode::Insert,
+            }];
+            let notices = db.with_conn(|conn| {
+                entity_settings::resolve(
+                    conn,
+                    "p1",
+                    "s-link",
+                    &HashSet::from([RestoreScope::Body]),
+                    &mut inserts,
+                )
+            })?;
+            assert_eq!(inserts[0].row["source_uri"], json!(kept), "case {index}");
+            assert_eq!(
+                inserts[0].row["source_mtime"].is_null(),
+                kept.is_none(),
+                "case {index}"
+            );
+            let expected = (counted > 0).then(|| detached_notice(counted));
+            assert_eq!(
+                notices,
+                expected.into_iter().collect::<Vec<_>>(),
+                "case {index}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn entity_settings_link_requires_registered_root() -> anyhow::Result<()> {
+        for (uri, kept) in [
+            ("external-root://r/a.md", true),
+            ("external-root://other/a.md", false),
+            ("external-root://r", false),
+            ("file:///a.md", false),
+        ] {
+            let db = fixture();
+            register_root(&db, "r");
+            set_link(&db, "t1", Some(uri), None);
+            create_project_snapshot(&db, empty_snapshot("s-root"))?;
+            let (rows, _) = resolve_settings(
+                &db,
+                "s-root",
+                RestoreScope::Body,
+                vec![(
+                    SnapshotRestoreTable::TreeNodes,
+                    json!({"id": "t1", "node_type": "scene", "content": "{}"}),
+                )],
+            );
+            assert_eq!(rows[0]["source_uri"], json!(kept.then_some(uri)), "{uri}");
+            assert_eq!(rows[0]["source_mtime"].is_null(), !kept, "{uri}");
+        }
+        Ok(())
+    }
+
+    /// The confirmation and the result carry the same count of detached Scenes,
+    /// a Folder alone carries none, and a detached row keeps its place.
+    #[test]
+    fn entity_settings_link_counts_match_preview_and_apply() -> anyhow::Result<()> {
+        for (live_body, counted) in [(LINKED_BODY, 1), ("{}", 0)] {
+            let db = fixture();
+            register_root(&db, "r");
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order)
+                     VALUES ('f1', 'p1', 'folder', 'Folder', 'b')",
+                    [],
+                )?;
+                conn.execute(
+                    "UPDATE tree_nodes SET parent_id = 'f1', sort_order = 'c' WHERE id = 't1'",
+                    [],
+                )?;
+                Ok(())
+            })?;
+            set_link(&db, "f1", Some("external-root://r/dir"), None);
+            set_link(&db, "t1", Some("external-root://r/dir/a.md"), None);
+            let mut snapshot = empty_snapshot("s-count");
+            let mut folder = snapshot.tree_rows[0].clone();
+            folder.insert("node_id".to_owned(), json!("f1"));
+            folder.insert("node_type".to_owned(), json!("folder"));
+            folder.insert("sort_order".to_owned(), json!("b"));
+            snapshot.tree_rows[0].insert("parent_id".to_owned(), json!("f1"));
+            snapshot.tree_rows[0].insert("sort_order".to_owned(), json!("c"));
+            snapshot.tree_rows.insert(0, folder);
+            create_project_snapshot(&db, snapshot)?;
+            set_link(
+                &db,
+                "f1",
+                Some("external-root://r/dir"),
+                Some("2026-12-24T00:00:00Z"),
+            );
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE tree_nodes SET content = ?1 WHERE id = 't1'",
+                    [live_body],
+                )?;
+                Ok(())
+            })?;
+            let scopes = vec![RestoreScope::Body];
+            let preview = project_snapshot_restore_context(
+                &db,
+                "p1".into(),
+                "s-count".into(),
+                scopes.clone(),
+            )?;
+            let result = apply_project_snapshot_restore(
+                &db,
+                canonical_restore_payload(&db, "restore-count", "s-count", scopes),
+            )?;
+            assert_eq!(result.dropped, preview.loss_notices);
+            let detached = result
+                .dropped
+                .iter()
+                .filter(|notice| notice.kind == "external_scene_detached")
+                .cloned()
+                .collect::<Vec<_>>();
+            let expected = (counted > 0).then(|| detached_notice(counted));
+            assert_eq!(detached, expected.into_iter().collect::<Vec<_>>());
+            db.with_conn(|conn| {
+                let rows = query_rows(
+                    conn,
+                    "SELECT id, parent_id, sort_order, source_uri, archived_at
+                       FROM tree_nodes WHERE project_id = 'p1' ORDER BY id",
+                    &[],
+                )?;
+                assert_eq!(rows[0]["source_uri"], Value::Null);
+                assert_eq!(rows[0]["archived_at"], Value::Null);
+                assert_eq!(rows[1]["parent_id"], json!("f1"));
+                assert_eq!(rows[1]["sort_order"], json!("c"));
+                assert_eq!(rows[1]["source_uri"].is_null(), counted > 0);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// A was linked to a.md and B to b.md when captured; then A was archived
+    /// and B's file was renamed to a.md.
+    #[test]
+    fn entity_settings_link_follows_renamed_file() -> anyhow::Result<()> {
+        let db = fixture();
+        register_root(&db, "r");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order)
+                 VALUES ('t3', 'p1', 'scene', 'Two', 'b')",
+                [],
+            )?;
+            Ok(())
+        })?;
+        set_link(&db, "t1", Some("external-root://r/a.md"), None);
+        set_link(&db, "t3", Some("external-root://r/b.md"), None);
+        let mut snapshot = empty_snapshot("s-renamed");
+        let mut second = snapshot.tree_rows[0].clone();
+        second.insert("node_id".to_owned(), json!("t3"));
+        second.insert("sort_order".to_owned(), json!("b"));
+        snapshot.tree_rows.push(second);
+        create_project_snapshot(&db, snapshot)?;
+        set_link(
+            &db,
+            "t1",
+            Some("external-root://r/a.md"),
+            Some("2026-12-24T00:00:00Z"),
+        );
+        set_link(&db, "t3", Some("external-root://r/a.md"), None);
+        apply_project_snapshot_restore(
+            &db,
+            canonical_restore_payload(
+                &db,
+                "restore-renamed",
+                "s-renamed",
+                vec![RestoreScope::Body],
+            ),
+        )?;
+        db.with_conn(|conn| {
+            let rows = query_rows(
+                conn,
+                "SELECT id, source_uri FROM tree_nodes WHERE project_id = 'p1' ORDER BY id",
+                &[],
+            )?;
+            assert_eq!(rows[0]["source_uri"], Value::Null);
+            assert_eq!(rows[1]["source_uri"], json!("external-root://r/a.md"));
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Two live rows already share one file: the one that held it when captured
+    /// keeps it, and the smaller id when that does not single one out.
+    #[test]
+    fn entity_settings_link_shared_by_live_rows() -> anyhow::Result<()> {
+        const URI: &str = "external-root://r/a.md";
+        for (first_captured, winner) in [("external-root://r/b.md", "t3"), (URI, "t1")] {
+            let db = fixture();
+            register_root(&db, "r");
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order)
+                     VALUES ('t3', 'p1', 'scene', 'Two', 'b')",
+                    [],
+                )?;
+                Ok(())
+            })?;
+            set_link(&db, "t1", Some(first_captured), None);
+            set_link(&db, "t3", Some(URI), None);
+            let mut snapshot = empty_snapshot("s-shared");
+            let mut second = snapshot.tree_rows[0].clone();
+            second.insert("node_id".to_owned(), json!("t3"));
+            second.insert("sort_order".to_owned(), json!("b"));
+            snapshot.tree_rows.push(second);
+            create_project_snapshot(&db, snapshot)?;
+            set_link(&db, "t1", Some(URI), None);
+            let row = |id: &str| {
+                (
+                    SnapshotRestoreTable::TreeNodes,
+                    json!({"id": id, "node_type": "scene", "content": "{}"}),
+                )
+            };
+            let (rows, _) = resolve_settings(
+                &db,
+                "s-shared",
+                RestoreScope::Body,
+                vec![row("t3"), row("t1")],
+            );
+            let linked = rows
+                .iter()
+                .filter(|row| row["source_uri"] == json!(URI))
+                .map(|row| row["id"].as_str().unwrap_or_default())
+                .collect::<Vec<_>>();
+            assert_eq!(linked, vec![winner], "{first_captured}");
+        }
+        Ok(())
+    }
+
+    /// Neither a captured value nor a missing one lowers the strength of the
+    /// live setting, and an unreadable captured value reads as hidden.
+    #[test]
+    fn entity_settings_visibility_floor() -> anyhow::Result<()> {
+        let db = fixture();
+        seed_referenced_character(&db);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET node_type = 'note', context_mode = 'suppress'
+                  WHERE id = 't1'",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE codex_entries SET context_mode = 'suppress' WHERE id = 'c1'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        let mut snapshot = empty_snapshot("s-floor");
+        snapshot.tree_rows[0].insert("node_type".to_owned(), json!("note"));
+        create_project_snapshot(&db, snapshot)?;
+        let note = |db: &Database| {
+            resolve_settings(
+                db,
+                "s-floor",
+                RestoreScope::Body,
+                vec![(
+                    SnapshotRestoreTable::TreeNodes,
+                    json!({"id": "t1", "node_type": "note", "content": "{}"}),
+                )],
+            )
+            .0[0]["context_mode"]
+                .clone()
+        };
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET context_mode = 'hidden' WHERE id = 't1'",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE codex_entries SET context_mode = 'hidden' WHERE id = 'c1'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        assert_eq!(note(&db), json!("hidden"), "live note is stronger");
+        for captured in ["always", "mentioned", "suppress"] {
+            let (rows, _) = resolve_settings(
+                &db,
+                "s-floor",
+                RestoreScope::Codex,
+                vec![(
+                    SnapshotRestoreTable::CodexEntries,
+                    json!({"id": "c1", "context_mode": captured}),
+                )],
+            );
+            assert_eq!(rows[0]["context_mode"], json!("hidden"), "{captured}");
+        }
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET context_mode = 'always' WHERE id = 't1'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        for captured in [Some(json!("future")), None] {
+            edit_entity_settings(&db, "s-floor", |payload| {
+                let row = payload["treeNodes"][0]
+                    .as_object_mut()
+                    .expect("tree record");
+                match &captured {
+                    Some(value) => row.insert("context_mode".to_owned(), value.clone()),
+                    None => row.remove("context_mode"),
+                };
+            });
+            assert_eq!(note(&db), json!("hidden"), "{captured:?}");
+        }
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET context_mode = 'hidden' WHERE id = 't1'",
+                [],
+            )?;
+            conn.execute(
+                "DELETE FROM project_snapshot_aux
+                  WHERE snapshot_id = 's-floor' AND scope = 'entity_settings'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        assert_eq!(note(&db), json!("hidden"), "snapshot without a record");
+        let (rows, notices) = resolve_settings(
+            &db,
+            "s-floor",
+            RestoreScope::Codex,
+            vec![(
+                SnapshotRestoreTable::CodexEntryPhases,
+                json!({"id": "gone", "entry_id": "c1", "context_mode_override": "future"}),
+            )],
+        );
+        assert_eq!(rows[0]["context_mode_override"], json!("hidden"));
+        assert!(notices.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn entity_settings_tags_follow_tag_rows() -> anyhow::Result<()> {
+        let db = fixture();
+        seed_referenced_character(&db);
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO codex_tags (id, project_id, name, color)
+                 VALUES ('live-tag', 'p1', 'Live', '#111111')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO snippets (id, project_id, title) VALUES ('sn1', 'p1', 'Snippet')",
+                [],
+            )?;
+            Ok(())
+        })?;
+        create_project_snapshot(&db, empty_snapshot("s-tags"))?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM project_snapshot_aux
+                  WHERE snapshot_id = 's-tags' AND scope = 'entity_settings'",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE codex_entries SET tags_cache = '[{\"name\":\"Now\",\"color\":null}]'
+                  WHERE id = 'c1'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        let entry = || {
+            (
+                SnapshotRestoreTable::CodexEntries,
+                json!({"id": "c1", "context_mode": "mentioned"}),
+            )
+        };
+        let names = |row: &RawRow| -> Vec<String> {
+            serde_json::from_str::<Vec<Value>>(row["tags_cache"].as_str().unwrap_or("[]"))
+                .expect("tags cache")
+                .iter()
+                .filter_map(|tag| tag["name"].as_str().map(str::to_owned))
+                .collect()
+        };
+        let (rows, _) = resolve_settings(
+            &db,
+            "s-tags",
+            RestoreScope::Codex,
+            vec![
+                (
+                    SnapshotRestoreTable::CodexTags,
+                    json!({"id": "b", "name": "Beta", "color": null}),
+                ),
+                (
+                    SnapshotRestoreTable::CodexTags,
+                    json!({"id": "a", "name": "Alpha", "color": "#222222"}),
+                ),
+                entry(),
+                (
+                    SnapshotRestoreTable::CodexEntryTags,
+                    json!({"entry_id": "c1", "tag_id": "b"}),
+                ),
+                (
+                    SnapshotRestoreTable::CodexEntryTags,
+                    json!({"entry_id": "c1", "tag_id": "a"}),
+                ),
+            ],
+        );
+        assert_eq!(names(&rows[2]), ["Alpha", "Beta"]);
+        let (rows, _) = resolve_settings(&db, "s-tags", RestoreScope::Codex, vec![entry()]);
+        assert_eq!(rows[0]["tags_cache"], json!("[]"));
+        // Without the Codex scope the tag rows themselves are the live ones.
+        let (rows, _) = resolve_settings(
+            &db,
+            "s-tags",
+            RestoreScope::Snippet,
+            vec![
+                (SnapshotRestoreTable::Snippets, json!({"id": "sn1"})),
+                (
+                    SnapshotRestoreTable::SnippetEntryTags,
+                    json!({"snippet_id": "sn1", "tag_id": "live-tag"}),
+                ),
+            ],
+        );
+        assert_eq!(names(&rows[0]), ["Live"]);
         Ok(())
     }
 

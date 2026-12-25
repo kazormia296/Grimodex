@@ -8,6 +8,9 @@ use super::{
 };
 
 const SCOPE: &str = "entity_settings";
+/// Project setting that lists the registered external roots.
+const EXTERNAL_ROOTS_KEY: &str = "external.roots";
+const EXTERNAL_URI_PREFIX: &str = "external-root://";
 
 pub(super) fn capture(conn: &Connection, project_id: &str) -> anyhow::Result<Value> {
     let project = [SqlValue::Text(project_id.to_owned())];
@@ -80,6 +83,8 @@ struct Settings {
 struct Counts {
     tightened: HashSet<String>,
     unverified_notes: i64,
+    /// Scenes restored without their external link.
+    detached_scenes: i64,
 }
 
 impl Counts {
@@ -95,6 +100,12 @@ impl Counts {
             notices.push(LossNotice {
                 kind: "ai_setting_unverified".to_owned(),
                 count: self.unverified_notes,
+            });
+        }
+        if self.detached_scenes > 0 {
+            notices.push(LossNotice {
+                kind: "external_scene_detached".to_owned(),
+                count: self.detached_scenes,
             });
         }
         notices
@@ -290,39 +301,35 @@ fn owned_message(conn: &Connection, project_id: &str, value: &Value) -> anyhow::
     Ok(if exists { value.clone() } else { Value::Null })
 }
 
+/// The row that keeps a file claimed by several restored rows: one that holds
+/// it now, then the one that held it when captured, then the smallest id.
 fn choose_uri_winner(
     ids: &[String],
     settings: &Settings,
     live: &HashMap<String, RawRow>,
     uri: &str,
 ) -> String {
-    let snapshot_active = ids
-        .iter()
-        .filter(|id| {
-            settings.tree.get(*id).is_some_and(|row| {
-                row.get("source_uri").and_then(Value::as_str) == Some(uri)
-                    && row.get("archived_at").is_some_and(Value::is_null)
-            })
+    let holds = |row: Option<&RawRow>| {
+        row.is_some_and(|row| {
+            row.get("source_uri").and_then(Value::as_str) == Some(uri) && !is_archived(row)
         })
-        .cloned()
-        .collect::<Vec<_>>();
-    if snapshot_active.len() == 1 {
-        return snapshot_active[0].clone();
-    }
-    let current_active = ids
+    };
+    let mut candidates = ids
         .iter()
-        .filter(|id| {
-            live.get(*id).is_some_and(|row| {
-                row.get("source_uri").and_then(Value::as_str) == Some(uri)
-                    && row.get("archived_at").is_some_and(Value::is_null)
-            })
-        })
-        .cloned()
+        .filter(|id| holds(live.get(*id)))
         .collect::<Vec<_>>();
-    if current_active.len() == 1 {
-        return current_active[0].clone();
+    if candidates.is_empty() {
+        candidates = ids.iter().collect();
     }
-    ids.iter().min().cloned().unwrap_or_default()
+    let captured = candidates
+        .iter()
+        .filter(|id| holds(settings.tree.get(**id)))
+        .collect::<Vec<_>>();
+    let winner = match captured.as_slice() {
+        [only] => Some(**only),
+        _ => candidates.iter().min().copied(),
+    };
+    winner.cloned().unwrap_or_default()
 }
 
 fn resolve_uri_collisions(
@@ -360,6 +367,193 @@ fn resolve_uri_collisions(
                     .insert("source_mtime".to_owned(), Value::Null);
             }
         }
+    }
+    Ok(())
+}
+
+fn is_archived(row: &RawRow) -> bool {
+    row.get("archived_at").is_some_and(|value| !value.is_null())
+}
+
+fn is_folder(row: &RawRow) -> bool {
+    row.get("node_type").and_then(Value::as_str) == Some("folder")
+}
+
+fn same_body(current: &RawRow, restored: &RawRow) -> bool {
+    let body = |row: &RawRow| {
+        row.get("content")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let (Some(current), Some(restored)) = (body(current), body(restored)) else {
+        return false;
+    };
+    current == restored
+        || matches!(
+            (
+                serde_json::from_str::<Value>(&current),
+                serde_json::from_str::<Value>(&restored),
+            ),
+            (Ok(current), Ok(restored)) if current == restored
+        )
+}
+
+/// Whether a Tree row is restored without its link to an external file. This is
+/// the only place that decides it. A link outside the registered roots is not
+/// restored. A row that the restore brings into the list (absent or archived
+/// now, active afterwards) goes without it, and one that stays out of the list
+/// keeps it. An active live row keeps it when it is a folder or already holds
+/// the same body.
+fn detaches_link(current: Option<&RawRow>, restored: &RawRow, registered: bool) -> bool {
+    if !registered {
+        return true;
+    }
+    match current {
+        None => !is_archived(restored),
+        Some(current) if is_archived(current) => !is_archived(restored),
+        Some(current) => !is_folder(restored) && !same_body(current, restored),
+    }
+}
+
+fn registered_roots(conn: &Connection, project_id: &str) -> anyhow::Result<HashSet<String>> {
+    let value = conn
+        .query_row(
+            "SELECT value FROM project_settings WHERE project_id = ?1 AND key = ?2",
+            rusqlite::params![project_id, EXTERNAL_ROOTS_KEY],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let roots = value
+        .as_deref()
+        .and_then(|value| serde_json::from_str::<Vec<Value>>(value).ok())
+        .unwrap_or_default();
+    Ok(roots
+        .iter()
+        .filter_map(|root| root.get("id")?.as_str().map(str::to_owned))
+        .collect())
+}
+
+fn under_registered_root(uri: &str, roots: &HashSet<String>) -> bool {
+    uri.strip_prefix(EXTERNAL_URI_PREFIX)
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(root, _)| roots.contains(root))
+}
+
+fn clear_link(row: &mut RawRow) {
+    row.insert("source_uri".to_owned(), Value::Null);
+    row.insert("source_mtime".to_owned(), Value::Null);
+}
+
+/// Sets the link of every restored Tree row. Expects `archived_at` to be final.
+/// Returns how many Scenes had a link to take and are restored without it.
+/// Folders are not counted.
+fn resolve_links(
+    conn: &Connection,
+    project_id: &str,
+    inserts: &mut [SnapshotInsertPlan],
+    settings: &Settings,
+    live: &HashMap<String, RawRow>,
+) -> anyhow::Result<i64> {
+    let roots = registered_roots(conn, project_id)?;
+    let mut linked_scenes = Vec::new();
+    for (index, insert) in inserts.iter_mut().enumerate() {
+        if insert.table != SnapshotRestoreTable::TreeNodes {
+            continue;
+        }
+        let node_id = id(&insert.row, insert.table)?.to_owned();
+        let current = live.get(&node_id);
+        take_uri_pair(&mut insert.row, settings.tree.get(&node_id), current);
+        let Some(uri) = insert.row.get("source_uri").and_then(Value::as_str) else {
+            continue;
+        };
+        let registered = under_registered_root(uri, &roots);
+        if insert.row.get("node_type").and_then(Value::as_str) == Some("scene") {
+            linked_scenes.push(index);
+        }
+        if detaches_link(current, &insert.row, registered) {
+            clear_link(&mut insert.row);
+        }
+    }
+    resolve_uri_collisions(inserts, settings, live)?;
+    Ok(linked_scenes
+        .into_iter()
+        .filter(|index| inserts[*index].row["source_uri"].is_null())
+        .count() as i64)
+}
+
+/// The tag cache that matches the tag rows of one entry or snippet. A cache
+/// that already says the same is kept as it is.
+fn tags_cache_from_rows(current: Option<&Value>, mut tags: Vec<(String, Value)>) -> Value {
+    tags.sort_by(|left, right| left.0.cmp(&right.0));
+    let derived = tags
+        .into_iter()
+        .map(|(name, color)| json!({"name": name, "color": color}))
+        .collect::<Vec<_>>();
+    match current.and_then(Value::as_str) {
+        None if derived.is_empty() => Value::Null,
+        Some(held)
+            if serde_json::from_str::<Vec<Value>>(held).is_ok_and(|held| held == derived) =>
+        {
+            Value::String(held.to_owned())
+        }
+        _ => Value::String(Value::Array(derived).to_string()),
+    }
+}
+
+/// Without a captured tag cache, rebuild it from the tag rows that the restore
+/// inserts.
+fn align_tags_cache(
+    conn: &Connection,
+    project_id: &str,
+    inserts: &mut [SnapshotInsertPlan],
+    owner: (SnapshotRestoreTable, SnapshotRestoreTable, &str),
+    records: &HashMap<String, RawRow>,
+    live: &HashMap<String, RawRow>,
+) -> anyhow::Result<()> {
+    let (owner_table, link_table, owner_column) = owner;
+    let mut tags = row_map(conn, SnapshotRestoreTable::CodexTags, project_id)?;
+    for insert in inserts.iter() {
+        if insert.table == SnapshotRestoreTable::CodexTags {
+            tags.insert(
+                id(&insert.row, insert.table)?.to_owned(),
+                insert.row.clone(),
+            );
+        }
+    }
+    let mut linked = HashMap::<String, Vec<(String, Value)>>::new();
+    for insert in inserts.iter().filter(|insert| insert.table == link_table) {
+        let text = |column: &str| insert.row.get(column).and_then(Value::as_str);
+        let (Some(owner_id), Some(tag)) = (
+            text(owner_column),
+            text("tag_id").and_then(|tag_id| tags.get(tag_id)),
+        ) else {
+            continue;
+        };
+        let Some(name) = tag.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        linked.entry(owner_id.to_owned()).or_default().push((
+            name.to_owned(),
+            tag.get("color").cloned().unwrap_or(Value::Null),
+        ));
+    }
+    for insert in inserts
+        .iter_mut()
+        .filter(|insert| insert.table == owner_table)
+    {
+        let owner_id = id(&insert.row, insert.table)?.to_owned();
+        if records
+            .get(&owner_id)
+            .and_then(|row| usable_nullable_text(row, "tags_cache"))
+            .is_some()
+        {
+            continue;
+        }
+        let cache = tags_cache_from_rows(
+            live.get(&owner_id).and_then(|row| row.get("tags_cache")),
+            linked.remove(&owner_id).unwrap_or_default(),
+        );
+        insert.row.insert("tags_cache".to_owned(), cache);
     }
     Ok(())
 }
@@ -483,9 +677,8 @@ pub(super) fn resolve(
                 Value::Null,
                 true,
             );
-            take_uri_pair(&mut insert.row, setting, current);
         }
-        resolve_uri_collisions(inserts, &settings, &tree_live)?;
+        counts.detached_scenes = resolve_links(conn, project_id, inserts, &settings, &tree_live)?;
     }
 
     if scopes.contains(&RestoreScope::Codex) {
@@ -534,16 +727,16 @@ pub(super) fn resolve(
             .filter(|insert| insert.table == SnapshotRestoreTable::CodexEntryPhases)
         {
             let phase_id = id(&insert.row, insert.table)?.to_owned();
-            let Some(current) = phases_live.get(&phase_id) else {
-                continue;
-            };
-            let old = current.get("context_mode_override").unwrap_or(&Value::Null);
+            let current = phases_live.get(&phase_id);
+            let old = current
+                .and_then(|row| row.get("context_mode_override"))
+                .unwrap_or(&Value::Null);
             let snapshot = insert
                 .row
                 .get("context_mode_override")
                 .unwrap_or(&Value::Null);
             let final_mode = merge_phase_mode(old, snapshot);
-            if phase_mode_tightened(old, &final_mode) {
+            if current.is_some() && phase_mode_tightened(old, &final_mode) {
                 if let Some(entry_id) = insert.row.get("entry_id").and_then(Value::as_str) {
                     counts.tightened.insert(entry_id.to_owned());
                 }
@@ -552,6 +745,18 @@ pub(super) fn resolve(
                 .row
                 .insert("context_mode_override".to_owned(), final_mode);
         }
+        align_tags_cache(
+            conn,
+            project_id,
+            inserts,
+            (
+                SnapshotRestoreTable::CodexEntries,
+                SnapshotRestoreTable::CodexEntryTags,
+                "entry_id",
+            ),
+            &settings.codex,
+            &codex_live,
+        )?;
     }
 
     if scopes.contains(&RestoreScope::Snippet) {
@@ -582,6 +787,18 @@ pub(super) fn resolve(
                 Value::from(restored_usage_count(setting, current)),
             );
         }
+        align_tags_cache(
+            conn,
+            project_id,
+            inserts,
+            (
+                SnapshotRestoreTable::Snippets,
+                SnapshotRestoreTable::SnippetEntryTags,
+                "snippet_id",
+            ),
+            &settings.snippets,
+            &snippet_live,
+        )?;
     }
     Ok(counts.notices())
 }
@@ -645,6 +862,33 @@ mod tests {
         assert_eq!(
             merge_phase_mode(&json!("suppress"), &json!("hidden")),
             json!("suppress")
+        );
+    }
+
+    /// A was active on the file when captured; B holds it now and A is archived.
+    #[test]
+    fn entity_settings_link_prefers_live_row() {
+        let row = |uri: &str, archived: Value| {
+            serde_json::from_value::<RawRow>(json!({"source_uri": uri, "archived_at": archived}))
+                .expect("row")
+        };
+        let mut settings = Settings::default();
+        settings.tree.insert("a".to_owned(), row("x", Value::Null));
+        settings.tree.insert("b".to_owned(), row("y", Value::Null));
+        let mut live = HashMap::new();
+        live.insert("a".to_owned(), row("x", json!("2026-12-24T00:00:00Z")));
+        live.insert("b".to_owned(), row("x", Value::Null));
+        let ids = ["a".to_owned(), "b".to_owned()];
+        assert_eq!(choose_uri_winner(&ids, &settings, &live, "x"), "b");
+        // No live row holds it: the one that held it when captured keeps it.
+        assert_eq!(
+            choose_uri_winner(&ids, &settings, &HashMap::new(), "x"),
+            "a"
+        );
+        // Neither rule singles one out: the smaller id keeps it.
+        assert_eq!(
+            choose_uri_winner(&ids, &Settings::default(), &HashMap::new(), "x"),
+            "a"
         );
     }
 
