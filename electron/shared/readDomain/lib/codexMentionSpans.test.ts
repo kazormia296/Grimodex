@@ -3,6 +3,7 @@ import { expect, it } from "vitest";
 import {
   escapeHtmlText,
   mentionIdsInHtml,
+  mentionSearchSecrets,
   replaceMentionSpansInHtml,
 } from "./codexMentionSpans.js";
 
@@ -36,24 +37,52 @@ it("keeps generated outside text and removes generated private names", () => {
     seed ^= seed << 5;
     return seed >>> 0;
   };
+  // kept は言及の外の手書きとして残る部分。閉じていない言及は後ろの文も隠す。
   const fragments = [
-    (name: string) => `<span data-type="mention" data-id="h">${name}</span>`,
-    (name: string) => `<SPAN data-id='h' data-type='mention'>${name}</SPAN>`,
-    (name: string) => `<span data-type="mention" data-id="h" <span>${name}</span>`,
-    (name: string) => `<span data-type = "mention" data-id="h">${name}`,
-    (name: string) => `x<y="a <span data-type="mention" data-id="h">${name}</SPAN>`,
+    {
+      build: (name: string) =>
+        `<span data-type="mention" data-id="h">${name}</span>`,
+      kept: "",
+      tail: true,
+    },
+    {
+      build: (name: string) =>
+        `<SPAN data-id='h' data-type='mention'>${name}</SPAN>`,
+      kept: "",
+      tail: true,
+    },
+    {
+      build: (name: string) =>
+        `<span data-type="mention" data-id="h" <span>${name}</span>`,
+      kept: "",
+      tail: true,
+    },
+    {
+      build: (name: string) =>
+        `<span data-type = "mention" data-id="h">${name}`,
+      kept: "",
+      tail: false,
+    },
+    {
+      build: (name: string) =>
+        `x<y="a <span data-type="mention" data-id="h">${name}</SPAN>`,
+      kept: 'x<y="a ',
+      tail: true,
+    },
   ];
   for (let i = 0; i < 2000; i += 1) {
     const secret = `secret-${i}-${next().toString(16)}`;
     const outsideBefore = `outside-${i}-before`;
     const outsideAfter = `outside-${i}-after`;
-    const fragment = fragments[next() % fragments.length]!(secret);
+    const fragment = fragments[next() % fragments.length]!;
     const output = replaceMentionSpansInHtml(
-      `${outsideBefore}${fragment}${outsideAfter}`,
+      `${outsideBefore}${fragment.build(secret)}${outsideAfter}`,
       () => "",
     );
     expect(output, `private name ${i}`).not.toContain(secret);
-    expect(output, `outside text ${i}`).toContain(`${outsideBefore}${outsideAfter}`);
+    expect(output, `outside text ${i}`).toBe(
+      `${outsideBefore}${fragment.kept}${fragment.tail ? outsideAfter : ""}`,
+    );
   }
 });
 
@@ -132,4 +161,54 @@ it("意味づけの属性だけを指定時に外し、印のない文は保つ"
   expect(
     replaceMentionSpansInHtml(link, name, { dropSemanticLinks: true }),
   ).toBe("地の文");
+});
+
+it("閉じていない言及は位置を進め、非表示の名前の候補を空文字にしない", () => {
+  const body = '<p>KEY<span data-type = "mention" data-id="k_y';
+  expect(mentionIdsInHtml(body)).toEqual([]);
+  expect(mentionSearchSecrets(body)).toEqual([
+    '<span data-type = "mention" data-id="k_y',
+  ]);
+  expect(
+    replaceMentionSpansInHtml(body, (id) => `[${id}]`, { escapeTextLt: true }),
+  ).toBe("<p>KEY[null]");
+});
+
+it("属性値に < を含む言及は、どこで切っても名前を残さない", () => {
+  const full =
+    '<span data-label="<秘<b>密" data-type="mention" data-id="h">秘密</span>';
+  for (let end = full.length; end >= 2; end--) {
+    const raw = `前${full.slice(0, end)}`;
+    expect(
+      replaceMentionSpansInHtml(raw, () => ""),
+      `end=${end}`,
+    ).toBe("前");
+  }
+});
+
+it.each([
+  ['<span data-type="mention" data-id="h" <span class="a">秘密', "前[null]"],
+  ['<span data-type="mention" data-id="h"><em>秘密</em>', "前[null]"],
+  [
+    '<span data-type="mention" data-id="h"><span data-x="<span ">内</span>秘密</span>',
+    "前[null]",
+  ],
+  ['<span data-type="mention" data-id="h">伏\n秘密</span>', "前[h]"],
+])("壊れた言及や改行を含む言及の名前を残さない: %j", (tail, expected) => {
+  const raw = `前${tail}`;
+  expect(replaceMentionSpansInHtml(raw, (id) => `[${id}]`)).toBe(expected);
+  expect(
+    mentionSearchSecrets(raw).some((value) => value.includes("秘密")),
+  ).toBe(true);
+});
+
+it("空の言及から空文字の候補を作らない", () => {
+  for (const raw of [
+    '<span data-type="mention" data-id="h"></span>',
+    '<span data-type="mention" data-id="h">',
+    '<span data-type="mention" data-id="">\n本文',
+    '<span data-type="mention" <span></span>',
+  ]) {
+    expect(mentionSearchSecrets(raw), raw).not.toContain("");
+  }
 });

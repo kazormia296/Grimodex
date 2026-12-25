@@ -442,22 +442,62 @@ describe("search_snippets", () => {
 
   it("候補を可視文字、非表示語の先頭4字、FTS差分の順で照合する", async () => {
     const rows = [
-      ["private", "題", null, '<p><span data-type="mention" data-id="h">needle-tail</span></p>'],
-      ["visible", "needless", null, '<p><span data-type="mention" data-id="h">needle-tail</span></p>'],
+      [
+        "private",
+        "題",
+        null,
+        '<p><span data-type="mention" data-id="h">needle-tail</span></p>',
+      ],
+      [
+        "visible",
+        "needless",
+        null,
+        '<p><span data-type="mention" data-id="h">needle-tail</span></p>',
+      ],
       ["morphology", "題", null, "The runners were running."],
     ];
     const { executors } = makeCtx({
-      fts: async () => rows.map(([id]) => ({ sourceType: "snippet", id: String(id) })),
+      fts: async () =>
+        rows.map(([id]) => ({ sourceType: "snippet", id: String(id) })),
       answers: { snippets: rows },
     });
     const result = await executors.search_snippets({ query: "needless" });
-    expect(result.content.map((item) => item.id)).toEqual(["visible", "morphology"]);
+    expect(
+      (result.content as Array<{ id: string }>).map((item) => item.id),
+    ).toEqual(["visible", "morphology"]);
     const short = makeCtx({
       answers: {
-        snippets: [["short", "題", null, '<p><span data-type="mention" data-id="h">abc</span></p>']],
+        snippets: [
+          [
+            "short",
+            "題",
+            null,
+            '<p><span data-type="mention" data-id="h">abc</span></p>',
+          ],
+        ],
       },
     });
-    expect((await short.executors.search_snippets({ query: "ab" })).content).toEqual([]);
+    expect(
+      (await short.executors.search_snippets({ query: "ab" })).content,
+    ).toEqual([]);
+  });
+
+  it("閉じていない言及だけに一致する候補は、走査を終えて落とす", async () => {
+    const { executors } = makeCtx({
+      fts: async () => [{ sourceType: "snippet", id: "cut" }],
+      answers: {
+        snippets: [
+          ["cut", "題", null, '<p>KEY<span data-type = "mention" data-id="k_y'],
+        ],
+      },
+    });
+    expect((await executors.search_snippets({ query: "k_y" })).content).toEqual(
+      [],
+    );
+    const visible = await executors.search_snippets({ query: "KEY" });
+    expect(
+      (visible.content as Array<{ id: string }>).map((item) => item.id),
+    ).toEqual(["cut"]);
   });
 
   it("言及印のない候補は後段の部分一致で全文検索結果から落とさない", async () => {
