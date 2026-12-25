@@ -538,7 +538,7 @@ describe("fetchSemanticRecall (hybrid mode)", () => {
     });
   }
 
-  it("queries fts_search (scope=scenes) and fuses it to rescue a borderline scene", async () => {
+  it("queries fts_search (scope=scenes_live) and fuses it to rescue a borderline scene", async () => {
     routeInvoke({
       dense: [
         makeHit({ sceneId: "dango", score: 0.825 }),
@@ -563,7 +563,7 @@ describe("fetchSemanticRecall (hybrid mode)", () => {
     const ftsCall = mockInvoke.mock.calls.find(([cmd]) => cmd === "fts_search");
     expect(ftsCall).toBeDefined();
     const ftsPayload = ftsCall![1] as Record<string, unknown>;
-    expect(ftsPayload.scope).toBe("scenes");
+    expect(ftsPayload.scope).toBe("scenes_live");
     expect(ftsPayload.projectId).toBe("p1");
     expect(ftsPayload.query).toBe("アイリーンのシーン");
     expect(ftsPayload.limit).toBe(SEMANTIC_RECALL_SPARSE_LIMIT);

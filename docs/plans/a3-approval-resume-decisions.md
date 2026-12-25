@@ -216,6 +216,8 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
 - 事実（Pub-G Gap の下調べ、Mastra が確認）：破棄の経路の計画は `assistantMessage: null`（`agentRunPreservation.ts`）で、`preserveInterruptedRun` は assistant 行に触れない。一方、Run の行（`RunView`）は `originUserMessageId` と `originAssistantMessageId` を持つ（`agentRunInterrupted.ts:406`。Native の `TurnPersistence` もこの id で行を読む）。
 - 決定（統合、2026-12-07）：**main の Run close が、計画に assistant 行の参照を入れる。** 行の特定を renderer の推測（「その会話の最新の部分保存の行」）に頼らない。担当は Mastra の main。第 8 節の 9b。Pub-G Gap の PR-2b（第 8 節の 9）が、この参照を使って `resuming` を外す。契約（行の metadata の限定的な書き換え）の追加は Pub-G Gap が統合を通して担当する。
 
+- 契約の追記：`agent_run_interrupted_content` の `next: "discard"` に限り、`scope: "user_and_assistant"` は `userMessage` と `assistantMessage: { id, createdAt, content }` を必須とする。返答本文は空白だけを認めず UTF-8 で 8 MiB 以下。この範囲以外では返答本文を返さず、`user_only` の `assistantMessage` は従来どおり部分保存行の参照または `null`。
+
 ### DR-A3R-13 `batch` の畳み込みと DR-A3R-11 の訂正（2026-12-07、6b の調査から）
 
 - 事実：loop の再開（`rebuildAgentLoopResume`、`runAgentLoop`）は、最後の途中バッチの `done` に無い道具を実行する。だから突き合わせの動作（`reconcileApprovalLedger`）をそのまま renderer に渡すと、却下済み・実行済みの書き換えが再実行の候補になる。`judgeResume` は、版の不一致を `strip`（その結果だけ外す）、露出済みの項目や適用 Phase の hidden 化を `blocked_hidden`（回全体を止める）と返す（`agentRunResumeJudge.ts:193-240`）。
@@ -255,6 +257,7 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
   - ゴミ箱への書き込みは削除とは別の取引（通常 1.5 秒後）で、失敗・停止中・キャプチャ OFF なら行ができない。
   - 完全削除・期限切れの掃除（既定 60 日、10,500 件超）の後。ゴミ箱からの復元は新しい ID になり、元の ID の行は消える。
 - 残る制限：画面の削除の Undo や再削除で同じ項目の古い行が残ると、後で隠すのをやめた項目でも止まることがある（止める側）。同じキーが重複する `payload`（画面は作らない。保存の IPC へ直接書いた時だけ）は、SQLite が最初の値を読むので、後の値を使う復元の判定と食い違うことがある。
+- 注入と公開の削除記録の照合は DR-A3R-35 を参照。
 
 ### DR-A3R-16 台帳のある回の「候補」の読みと、残りの段の切り直し（2026-12-08、6b-3③b）
 
@@ -688,3 +691,24 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
 | Change Feed の書き手の検査と試験、IPC 契約の command 表・型                      | 入れる                                 |
 | `AGENT_TOOL_COMMANDS`・`AGENT_AUTHORITY_COMMANDS`、agent の承認の表・Mastra の表 | 入れない                               |
 | redo の束縛                                                                      | 変えない                               |
+
+### DR-A3R-34 再開した回の送信前の照合
+
+- 送る前の照合は、読みの前後で作品の状態が同じ時の結果を使う。
+- ゴミ箱の記録が無い削除済みの項目を読んだ後に AI の出力がある回は、続けない。
+
+### DR-A3R-35 再開時の注入と削除の記録の照合
+
+- claim の時にあった注入の項目と欄の定義が、送信の時にそろっていなければ送らない。
+- 削除の記録は、今の削除に対応する物だけを公開の記録に数える。
+
+### DR-A3R-36 非公開にした時に再開を止める対象の注入
+
+- 非公開にした時に再開を止める対象に数える注入は、AI に送った、または送った可能性がある組み立ての分にする。
+- 保留の道具がある再開の 1 回目の注入の通知は、項目を載せない（DR-A3R-24 の到着の扱いは同じ）。
+
+### DR-A3R-37 会話の対象に応じた再開時の照合
+
+- 場面の会話はその場面、章とスニペットの会話は回の控えの場面で照合する。Codex の会話と控えに場面がない回は場面なしで照合する。
+- 控えの場面を使う再開のうち、`chat_sessions` の `node_id`・`codex_anchor_id`・`snippet_anchor_id` がすべて NULL の会話だけは、控えの場面で見えることに加え、起点を置ける段階を最後まで畳んだ作者向けの状態が非公開でないことも確かめる。作品全体の会話と対象を削除した会話を同じに扱う。判定できない時は送らない。
+- AI 向けの共通の判定は [DR-PHC-1](phase-hidden-content-only-decisions-2026-12.md) のまま、非公開の段階の中身だけを出さない。

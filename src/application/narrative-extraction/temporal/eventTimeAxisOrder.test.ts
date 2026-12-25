@@ -45,6 +45,23 @@ const unknown = { kind: "undetermined", marks: [] };
 const before = borrowed("before");
 
 it.each([
+  ["before", march, june, ["borrowed-time-axis", "provisional-date"]],
+  ["after", june, march, ["borrowed-time-axis", "provisional-date"]],
+  ["same-instant", ten, ten, ["borrowed-time-axis", "provisional-date"]],
+  ["same-day", june, june, ["borrowed-time-axis", "provisional-date"]],
+  ["undetermined", ten, june, []],
+] as const)(
+  "reports the marks for a provisional start when the order is %s",
+  (kind, left, right, marks) => {
+    const provisional = { ...right, dateOrigin: "provisional" as const };
+    expect(eventTimeAxisOrder(left, provisional, scenes, calendar)).toEqual({
+      kind,
+      marks,
+    });
+  },
+);
+
+it.each([
   ["identical minutes", ten, ten, borrowed("same-instant")],
   [
     "same day regardless of residual minutes",

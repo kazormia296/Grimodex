@@ -57,6 +57,7 @@ const mockEntry: CodexEntry = {
 
 const mockPhaseState = {
   phasesByEntry: {} as Record<string, CodexEntryPhase[]>,
+  detailOverrides: {},
   globalSceneOrder: new Map<string, number>(),
   sceneTimeIndex: buildSceneTimeIndex([
     scene("scene-1", "a0"),
@@ -71,6 +72,8 @@ const mockPhaseState = {
 };
 
 vi.mock("../phaseStore", () => ({
+  clearUnverifiedPhaseList: () => undefined,
+  hasUnverifiedPhaseList: () => false,
   usePhaseStore: Object.assign(
     (selector: (s: typeof mockPhaseState) => unknown) =>
       selector(mockPhaseState),
@@ -146,7 +149,7 @@ describe("TimelineTab", () => {
         mode: "reading",
         anchorNodeId: "scene-2",
         baseContent: "base-content",
-      }),
+      }).content,
     ).toBe("early-content");
   });
 
@@ -186,8 +189,60 @@ describe("TimelineTab", () => {
         anchorNodeId: "scene-1",
         baseContent: "base-content",
         targetPhaseId: "target",
-      }),
+      }).content,
     ).toBe("base-content");
+  });
+
+  it.each([
+    ["写す", "非公開の本文"],
+    ["写さず、空から書く", "{}"],
+    ["やめる", undefined],
+  ] as const)("既存の時期に本文を写す前に選ぶ：%s", async (action, value) => {
+    const source = {
+      id: "source",
+      entryId: mockEntry.id,
+      label: "最初",
+      anchorNodeId: "scene-1",
+      summaryOverride: null,
+      contentOverride: "非公開の本文",
+      contextModeOverride: "hidden",
+      version: 1,
+      createdAt: mockEntry.createdAt,
+      updatedAt: mockEntry.updatedAt,
+    };
+    const target = {
+      ...source,
+      id: "target",
+      label: "続き",
+      anchorNodeId: "scene-2",
+      contentOverride: null,
+      contextModeOverride: "always",
+    };
+    mockPhaseState.phasesByEntry[mockEntry.id] = [source, target];
+    mockPhaseState.updatePhase.mockResolvedValue(target);
+    render(<TimelineTab entry={mockEntry} />);
+    fireEvent.click(
+      screen.getByText("続き").parentElement!.querySelector("button")!,
+    );
+    const content = screen.getAllByRole("checkbox")[1]!;
+    const save = screen.getByRole("button", { name: "保存" });
+    fireEvent.click(content);
+    expect(save).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: action }));
+    expect(mockPhaseState.updatePhase).not.toHaveBeenCalled();
+    fireEvent.click(save);
+    if (value === undefined) {
+      expect(content).not.toBeChecked();
+      expect(mockPhaseState.updatePhase).not.toHaveBeenCalled();
+    } else {
+      await waitFor(() =>
+        expect(mockPhaseState.updatePhase).toHaveBeenCalledWith(
+          target.id,
+          { contentOverride: value },
+          { comparedRow: target },
+        ),
+      );
+    }
   });
 
   it("フェーズなし時に説明テキストが表示される", async () => {

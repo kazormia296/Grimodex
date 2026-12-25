@@ -35,6 +35,7 @@ import {
 } from "./agentApprovalIpc.js";
 import type { LegacyAgentApprovalHold } from "./agentApprovalLegacyHold.js";
 import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
+import { isMastraRunRegistered } from "./mastraRunRegistry.js";
 import type { AgentRunLifecycle } from "./agentRunLifecycleRoute.js";
 import {
   createAgentRunSwitchCoordinator,
@@ -1104,6 +1105,10 @@ function mainOwnedContentSpans(
   }
 }
 
+function recordedAuthorshipModel(model: string | null): string | null {
+  return model?.startsWith("__lane_") && model.endsWith("__") ? null : model;
+}
+
 function mainOwnedCodexAuthorship(
   payload: CommandArgs,
   capability: AgentAuthorityCapabilityRecord,
@@ -1115,7 +1120,7 @@ function mainOwnedCodexAuthorship(
       fromPos: 0,
       toPos: payload.summary.length,
       source: "ai",
-      model: capability.model ?? "__lane_summary__",
+      model: "__lane_summary__",
       timestamp,
       chatMsgId: capability.chatMessageId,
       traceId: capability.mainOwnedProvenanceId,
@@ -1284,6 +1289,10 @@ function bindMainOwnedAgentMutation(
   ) {
     return null;
   }
+  const recorded = {
+    ...capability,
+    model: recordedAuthorshipModel(capability.model),
+  };
   const bound: CommandArgs = {
     ...payload,
     projectId: capability.projectId,
@@ -1292,7 +1301,7 @@ function bindMainOwnedAgentMutation(
     chatMessageId: capability.chatMessageId,
     toolCallId: capability.toolCallId,
     traceId: capability.mainOwnedProvenanceId,
-    model: capability.model,
+    model: recorded.model,
   };
   if (!bindApprovedAgentTarget(bound, capability)) return null;
   if (
@@ -1326,7 +1335,7 @@ function bindMainOwnedAgentMutation(
     bound.stagingId = capability.stagingId;
     bound.sourceSurface = "in-app-agent";
   }
-  bindMainOwnedRichTextFields(bound, capability);
+  bindMainOwnedRichTextFields(bound, recorded);
   if (capability.expectedEntityId !== null) {
     const identityField = (() => {
       switch (capability.toolName) {
@@ -1359,7 +1368,7 @@ function bindMainOwnedAgentMutation(
     capability.toolName === "create_codex_entry" ||
     capability.toolName === "update_codex_entry"
   ) {
-    const spans = mainOwnedCodexAuthorship(bound, capability);
+    const spans = mainOwnedCodexAuthorship(bound, recorded);
     const hasAuthorshipPatch =
       capability.toolName === "create_codex_entry" ||
       bound.summary !== undefined ||
@@ -1379,10 +1388,10 @@ function bindMainOwnedAgentMutation(
     bound.sourceChatMessageId = capability.chatMessageId;
     bound.authorshipSpans = mainOwnedContentSpans(
       bound.content,
-      capability.model,
-      capability.chatMessageId,
-      capability.mainOwnedProvenanceId,
-      mainOwnedAuthorshipTimestamp(capability),
+      recorded.model,
+      recorded.chatMessageId,
+      recorded.mainOwnedProvenanceId,
+      mainOwnedAuthorshipTimestamp(recorded),
     ).map(({ lane: _lane, ...span }) => span);
   }
   return bound;
@@ -1426,6 +1435,7 @@ export async function recordLegacyAgentResponse(
   )
     return false;
   const execution = { senderId, operationId, projectId, executionId };
+  if (isMastraRunRegistered(execution)) return false;
   try {
     if (audit.pathId === "agent_research_subagent") {
       await recorder.recordSubagentExecution(execution);

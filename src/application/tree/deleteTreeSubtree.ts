@@ -33,6 +33,7 @@ interface TrashCapture {
   projectId: string;
   node: TreeNodeData;
   content: string;
+  beats: string;
   folderHintName: string | null;
   tempId: string;
 }
@@ -268,6 +269,12 @@ async function deleteTreeSubtreeWithAuthority(
   for (const deletedId of successfullyDeleted) ports.closeTabs(deletedId);
   const trashTempIds = new Map<string, string>();
   const trashCaptures = new Map<string, Omit<TrashCapture, "tempId">>();
+  function trashContent(nodeId: string) {
+    return {
+      content: contentSnapshots[nodeId] ?? "",
+      beats: restoreSnapshots[nodeId]?.restoreState.unplacedBeatsDoc ?? "[]",
+    };
+  }
   if (trackHistory) {
     for (const node of deletedNodes) {
       if (!successfullyDeleted.has(node.id) || node.nodeType !== "scene")
@@ -277,7 +284,7 @@ async function deleteTreeSubtreeWithAuthority(
       const capture = {
         projectId: node.projectId,
         node,
-        content: contentSnapshots[node.id] ?? "",
+        ...trashContent(node.id),
         folderHintName:
           deletedNodes.find((candidate) => candidate.id === node.parentId)
             ?.title ??
@@ -446,14 +453,14 @@ async function deleteTreeSubtreeWithAuthority(
           id,
         );
         await captureSnapshots(refreshed, true);
-        // What a later Undo gives back to the Trash is the body as of now.
+        // 取り消しの途中で積み直す控えにも、やり直し時点の本文と未配置ビートを使う。
         for (const node of refreshed) {
           const capture = trashCaptures.get(node.id);
           if (!capture) continue;
           trashCaptures.set(node.id, {
             ...capture,
             node,
-            content: contentSnapshots[node.id] ?? capture.content,
+            ...trashContent(node.id),
           });
         }
         try {

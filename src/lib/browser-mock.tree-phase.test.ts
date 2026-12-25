@@ -681,6 +681,17 @@ describe("browser mock tree_node_create restoreState (DR-UND-1 parity)", () => {
     };
   }
 
+  async function expectRecreated(id: string, before: Record<string, unknown>) {
+    const [after] = await rows(
+      mock,
+      `SELECT ${COLUMNS} FROM tree_nodes WHERE id = ?`,
+      [id],
+    );
+    expect(after!.version).toBeGreaterThan(Number(before.version));
+    expect(after).toEqual({ ...before, version: after!.version });
+    return after!.version;
+  }
+
   it("returns a scene row to its state before the delete (same as Rust)", async () => {
     const { before, receipt } = await seed("restore-scene", "scene");
     const response = await mock.invoke<Record<string, unknown>>(
@@ -695,18 +706,12 @@ describe("browser mock tree_node_create restoreState (DR-UND-1 parity)", () => {
         ),
       },
     );
-    expect(
-      (
-        await rows(mock, `SELECT ${COLUMNS} FROM tree_nodes WHERE id = ?`, [
-          "restore-scene",
-        ])
-      )[0],
-    ).toEqual(before);
+    const version = await expectRecreated("restore-scene", before);
     expect(response).toMatchObject({
       storyTimeOrder: "b3",
       contextMode: "hidden",
       povCharacterId: "pov-1",
-      version: 0,
+      version,
       chronicleStartTime: 100,
       chronicleStartMinute: 540,
       chronicleStartGranularity: "time",
@@ -927,13 +932,7 @@ describe("browser mock tree_node_create restoreState (DR-UND-1 parity)", () => {
       await mock.invoke("tree_node_create", {
         payload: undoPayload(id, "scene", receipt, before, stateOf(before)),
       });
-      expect(
-        (
-          await rows(mock, `SELECT ${COLUMNS} FROM tree_nodes WHERE id = ?`, [
-            id,
-          ])
-        )[0],
-      ).toEqual(before);
+      await expectRecreated(id, before);
     }
   });
 
@@ -999,13 +998,7 @@ describe("browser mock tree_node_create restoreState (DR-UND-1 parity)", () => {
       });
     }
     for (const [id] of tree) {
-      expect(
-        (
-          await rows(mock, `SELECT ${COLUMNS} FROM tree_nodes WHERE id = ?`, [
-            id,
-          ])
-        )[0],
-      ).toEqual(before.get(id));
+      await expectRecreated(id, before.get(id)!);
     }
   });
 

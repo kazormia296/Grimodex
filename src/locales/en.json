@@ -1175,6 +1175,12 @@
       "toolProtocolDesc": "Tool-call format for the agent. \"auto\" treats it as Hermes format (in-body <tool_call>) only when the model name contains \"hermes\". Select \"hermes\" explicitly for Qwen, etc.",
       "toolProtocolAuto": "auto (recommended)",
       "connectionSettingsConflict": "Connection settings changed in another window, so this change was not saved. Review them and try again.",
+      "saveConflict": {
+        "title": "This change has not been saved",
+        "body": "Connection settings were changed in another window. Show the current settings, then enter your change again.",
+        "action": "Discard input and show current settings",
+        "hint": "This button does not delete saved API keys or endpoints."
+      },
       "modelInfoAutoUpdate": "Auto-update model information",
       "modelInfoAutoUpdateDesc": "In the packaged app, fetches public model information (context length, capabilities) from raw.githubusercontent.com (GitHub) shortly after each launch and then every 24 hours while the app is running (if a request fails, it is tried up to 3 times in the same cycle; development builds do not fetch). No manuscript text, settings, or API keys are sent. Turn this off to delete the fetched copy and use only the information bundled with the app.",
       "modelInfoAutoUpdateSaveFailed": "Could not save the model information auto-update setting: {{message}}",
@@ -2007,6 +2013,22 @@
     "toolAuthorizationRequired": "Tool execution requires authorization.",
     "toolInputUnsupported": "The tool input format or fields are unsupported.",
     "title": "AI Chat",
+    "relationPath": {
+      "add": "Add to next message",
+      "heading": "Added to your next message",
+      "timing": "Relations have no timing, so ones that start after the current scene are included too.",
+      "reply": "The AI's reply may keep these names.",
+      "remove": "Don't add this",
+      "notice6": "Replaced your previous selection.",
+      "notice7": "The content or its AI setting changed, so nothing was sent. Here is the current version.",
+      "notice8": "This connection includes an entry set to \"Exclude from AI\", so it can't be sent to AI.",
+      "notice9": "The selected connection can't be found. Search again.",
+      "notice10": "The content couldn't be checked. Try again.",
+      "notice11": "Nothing was sent.",
+      "notice12": "Not added to messages that use web search.",
+      "notice13": "Not added with the current Codex transport, because it can't be limited to one message.",
+      "notice14": "The selected connection wasn't added when the message was sent again."
+    },
     "generating": "Generating…",
     "agentContinue": "Continue",
     "agentContinueHint": "Stopped at the limit. Resumes with a fresh budget.",
@@ -4428,7 +4450,8 @@
       "save": "The AI diff could not start because both panes could not be saved."
     },
     "proposalApplyFailed": "Could not apply the proposal. The scene text is unchanged.",
-    "proposalSaveNotConfirmed": "The suggestion wasn't shown because the text couldn't be confirmed as saved.",
+    "proposalSaveNotConfirmed": "This suggestion wasn't shown because the text couldn't be confirmed as saved. It may appear again when you reopen the scene.",
+    "proposalSavePaused": "The text still couldn't be confirmed as saved, so suggestions are paused in this scene. Reopen the scene to resume.",
     "proposalApplyUnknown": "Could not confirm whether the proposal was applied. Select Accept to check again.",
     "proposalApplyConflictRetry": "The scene text changed. It was reloaded and the proposal is shown again.",
     "proposalApplyConflictReplace": "The scene text changed, so the preview was closed. The proposal is still available.",
@@ -4813,6 +4836,10 @@
     "updateFailed": "Failed to update Phase",
     "deleteFailed": "Failed to delete Phase",
     "updateMissing": "Could not save because this Phase was deleted or could not be found.",
+    "copyNotice": "This content was written in a Phase hidden from AI.",
+    "copyAction": "Copy",
+    "emptyAction": "Start blank without copying",
+    "cancelAction": "Cancel",
     "editConflict": "This Phase was updated in another window. Reload the latest version before editing it again.",
     "history": {
       "created": "Phase created",
@@ -5558,7 +5585,7 @@
     "connected": "Connected"
   },
   "aiVisibility": {
-    "unconfirmed": "Grimodex could not confirm what can be shared with the AI, so nothing was sent. Start the generation again from the beginning. If this keeps happening, reopen the project."
+    "unconfirmed": "Grimodex could not confirm what can be shared with the AI, so nothing was sent. Try again. If this keeps happening, reopen the project."
   },
   "aiTree": {
     "scaffoldTitle": "Generate outline with AI",

@@ -4,6 +4,8 @@ import {
   buildAgentRunResponseCheckpoint,
   buildInitialAgentRunCheckpoint,
 } from "./agentRunCheckpoint.js";
+import { ReadFailure } from "./agentRunInterrupted.js";
+import { canonicalJson, sha256Hex } from "./mainGrant.js";
 import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
 import { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type { ProfileEgressGate } from "./profileEgress.js";
@@ -180,6 +182,7 @@ function fixture(changes: Record<string, unknown> = {}) {
     command = statusCommand,
     input: unknown = scope,
     config: Parameters<typeof dispatchAgentRunInvoke>[3] = recording,
+    resumeDeps?: Parameters<typeof dispatchAgentRunInvoke>[5],
   ) =>
     dispatchAgentRunInvoke(
       command,
@@ -187,6 +190,7 @@ function fixture(changes: Record<string, unknown> = {}) {
       event,
       config,
       gate as unknown as ProfileEgressGate,
+      resumeDeps,
     );
   const recover = () => recorder.recoverWorkspace({ minActivityAgeSecs: 1800 });
   const close = (input: unknown = closeRequest) => invoke(closeCommand, input);
@@ -1164,6 +1168,279 @@ it("status は定義した欄だけを返し、content とログに別の本文�
   await expect(f.invoke()).resolves.toEqual(value("unavailable"));
   for (const log of logs) expect(log).not.toHaveBeenCalled();
 });
+
+function partialFixture(
+  changes: Record<string, unknown> = {},
+  phase = "batch",
+) {
+  const f = fixture({ ledgerEntryCount: 2, ...changes });
+  f.lifecycle.deadlineMs = 5000;
+  const state = {
+    ...f.readState,
+    checkpoint: {
+      ...checkpoint,
+      phase,
+      injection: { items: [], unrecorded: false },
+      counters: { ...checkpoint.counters, totalCalls: 1 },
+      conversation: [
+        {
+          executionId: "read",
+          text: "最初の文",
+          thinkingBlocks: [{ type: "thinking", thinking: "思考の目印" }],
+          toolUseIds: ["scene"],
+          results: [
+            {
+              toolUseId: "scene",
+              content: "結果の目印",
+              summary: "要約の目印",
+              tokensUsed: 3,
+              isError: false,
+              basis: [
+                { sourceKind: "tree_node", sourceId: "scene", version: "1" },
+              ],
+            },
+          ],
+        },
+        {
+          executionId: "empty",
+          text: "",
+          thinkingBlocks: [],
+          toolUseIds: [],
+          results: [],
+        },
+        {
+          executionId: "last",
+          text: "次の文",
+          thinkingBlocks: [],
+          toolUseIds: ["pending"],
+          results: [],
+        },
+      ],
+      question:
+        phase === "question"
+          ? {
+              toolUseId: "pending",
+              spec: { questions: [{ question: "質問の目印" }] },
+            }
+          : null,
+    },
+    ledger: [
+      ["read", "scene", "get_scene"],
+      [
+        "last",
+        "pending",
+        phase === "question" ? "ask_user" : "update_foreshadow",
+      ],
+    ].map(([executionId, toolCallId, name]) => ({
+      executionId,
+      toolCallId,
+      name,
+      canonicalArgs: { value: "引数の目印" },
+      argsDigest: "digest",
+      chatMessageId: assistant.id,
+      mainOwnedProvenanceId: "",
+      model: "model",
+      capabilityState: "not_issued",
+      executionState: "pending",
+    })),
+  };
+  f.backend.agentRunReadResumeState.mockImplementation(async () =>
+    JSON.stringify({
+      ...state,
+      checkpointDigest: sha256Hex(canonicalJson(state.checkpoint)),
+    }),
+  );
+  const dbExecute = vi.fn(async () => '{"rows":[]}');
+  const deps = {
+    backend: { dbExecute, getAiSettings: vi.fn() },
+    capabilities: new Map(),
+  };
+  f.persistence(true);
+  return {
+    ...f,
+    state,
+    dbExecute,
+    content: () => f.invoke(contentCommand, target, undefined, deps),
+    discard: (extra = {}) =>
+      f.invoke(closeCommand, { ...closeRequest, ...extra }, undefined, deps),
+  };
+}
+
+const onlyUser = value("found", {
+  next: "discard",
+  scope: "user_only",
+  userMessage: user,
+  assistantMessage: null,
+});
+
+it.each(["batch", "question", "approval", "blocked", "finalizing"])(
+  "%s は応答の本文だけを順に返し、返答の保存前には閉じない",
+  async (kind) => {
+    const changes =
+      kind === "blocked"
+        ? { resumeBlockDetail: "model_unavailable" }
+        : kind === "finalizing"
+          ? {
+              finalizingTargetStatus: "completed",
+              finalizingTargetReason: "completed",
+            }
+          : kind === "approval" || kind === "question"
+            ? {
+                pending: {
+                  interactionId: "pending",
+                  version: 1,
+                  kind: kind === "question" ? "user_question" : "approval",
+                },
+              }
+            : {};
+    const f = partialFixture(
+      changes,
+      kind === "question" || kind === "approval" ? kind : "batch",
+    );
+    await expect(f.invoke(contentCommand, target)).resolves.toEqual(onlyUser);
+    await expect(f.content()).resolves.toEqual(
+      value("found", {
+        next: "discard",
+        scope: "user_and_assistant",
+        userMessage: user,
+        assistantMessage: { ...assistant, content: "最初の文\n\n次の文" },
+      }),
+    );
+    await expect(f.discard()).resolves.toEqual(value("needs_preserve"));
+    expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+    f.dbExecute.mockClear();
+    f.backend.agentRunReadTurnPersistence.mockResolvedValue(
+      JSON.stringify({
+        userMessageComplete: true,
+        assistantMessageComplete: true,
+        assistantContentPresent: true,
+      }),
+    );
+    await expect(f.discard()).resolves.toEqual(value("discarded"));
+    expect(f.dbExecute).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  "hidden_source_read",
+  "checkpoint_write_failed",
+  "ledger_write_failed",
+  "route_unsupported",
+  "空白",
+  "返答確定済み",
+])("%s では現在値を照会しない", async (reason) => {
+  const f = partialFixture(
+    reason.includes("_")
+      ? { resumable: false, notResumableReason: reason }
+      : {},
+  );
+  if (reason === "空白")
+    f.state.checkpoint.conversation.forEach((row) => (row.text = " \t"));
+  if (reason === "返答確定済み") f.persistence(true, true);
+  await expect(f.content()).resolves.toEqual(onlyUser);
+  await expect(f.discard()).resolves.toEqual(value("discarded"));
+  expect(f.dbExecute).not.toHaveBeenCalled();
+});
+
+it("応答前は依頼文の取得と破棄で判定の部品を読み込まない", async () => {
+  const f = fixture();
+  f.persistence(true);
+  const load = vi.fn(() => {
+    throw new Error("unexpected load");
+  });
+  vi.doMock("./agentRunPartialReply.js", load);
+  onTestFinished(() => {
+    vi.doUnmock("./agentRunPartialReply.js");
+  });
+  const deps = {
+    backend: { dbExecute: f.backend.dbExecute, getAiSettings: vi.fn() },
+    capabilities: new Map(),
+  };
+  await expect(
+    f.invoke(contentCommand, target, undefined, deps),
+  ).resolves.toEqual(onlyUser);
+  await expect(
+    f.invoke(closeCommand, closeRequest, undefined, deps),
+  ).resolves.toEqual(value("discarded"));
+  expect(load).not.toHaveBeenCalled();
+});
+
+it("履歴の切断では返答を判定しない", async () => {
+  const f = partialFixture();
+  f.backend.agentRunReadTurnPersistence.mockResolvedValue(
+    JSON.stringify({
+      userMessageComplete: false,
+      assistantMessageComplete: false,
+      assistantContentPresent: false,
+      historyCutAllowed: true,
+    }),
+  );
+  await expect(f.discard({ historyCutMessageId: "earlier" })).resolves.toEqual(
+    value("discarded"),
+  );
+  expect(f.dbExecute).not.toHaveBeenCalled();
+});
+
+it.each(["読込失敗", "例外", "期限"])(
+  "判定の%sでも依頼文を保存して破棄できる",
+  async (reason) => {
+    const f = partialFixture();
+    const load = vi.fn(() => {
+      throw new Error("load");
+    });
+    if (reason === "読込失敗") {
+      vi.doMock("./agentRunPartialReply.js", load);
+      onTestFinished(() => {
+        vi.doUnmock("./agentRunPartialReply.js");
+      });
+    } else if (reason === "例外")
+      f.dbExecute.mockRejectedValue(new ReadFailure("unavailable"));
+    else {
+      vi.useFakeTimers({
+        toFake: ["setTimeout", "clearTimeout", "performance"],
+      });
+      f.dbExecute.mockImplementation(() => new Promise(() => {}));
+    }
+    for (const [read, expected] of [
+      [f.content, onlyUser],
+      [f.discard, value("discarded")],
+    ] as const) {
+      const result = read();
+      if (reason === "期限") {
+        await vi.dynamicImportSettled();
+        await vi.advanceTimersByTimeAsync(5000);
+      }
+      await expect(result).resolves.toEqual(expected);
+    }
+    expect(reason === "読込失敗" ? load : f.dbExecute).toHaveBeenCalled();
+  },
+);
+
+it.each(["refused", "conflict", "窓", "作品", "版"] as const)(
+  "判定中の %s で依頼文も返さず閉じない",
+  async (reason) => {
+    for (const close of [false, true]) {
+      const f = partialFixture();
+      f.dbExecute.mockImplementation(async () => {
+        if (reason === "refused" || reason === "conflict")
+          throw new ReadFailure(reason);
+        if (reason === "窓") f.win.isDestroyed.mockReturnValue(true);
+        if (reason === "作品") f.switchAwayAndBack();
+        if (reason === "版")
+          f.backend.agentRunGetRunView.mockResolvedValue(
+            JSON.stringify({ ...view, version: 3 }),
+          );
+        return '{"rows":[]}';
+      });
+      await expect(close ? f.discard() : f.content()).resolves.toEqual(
+        value(
+          reason === "版" || reason === "conflict" ? "conflict" : "refused",
+        ),
+      );
+      expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+    }
+  },
+);
 
 it("結果と未解決の質問があっても、作者の発言だけを保存して破棄する", async () => {
   const checkpointWithProgress = {

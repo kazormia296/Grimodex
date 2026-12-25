@@ -189,7 +189,22 @@ describe("resolveUnderRoot", () => {
   it("存在しないパスは解決失敗（write は既存ファイルのみ成立の契約）", async () => {
     const root = tempDir("resolve-missing");
     await expect(resolveUnderRoot(root, "nope.md")).rejects.toThrow(
-      /failed to resolve/,
+      /^ENOENT: failed to resolve external path$/,
+    );
+  });
+
+  it("登録先やリンクを確認できない時は不在と区別する", async () => {
+    const root = tempDir("resolve-unknown");
+    await expect(
+      resolveUnderRoot(path.join(root, "offline"), "a.md"),
+    ).rejects.toThrow(/^failed to resolve /);
+    try {
+      symlinkSync(path.join(root, "target"), path.join(root, "link.md"));
+    } catch {
+      return;
+    }
+    await expect(resolveUnderRoot(root, "link.md")).rejects.toThrow(
+      /^failed to resolve /,
     );
   });
 });
@@ -442,6 +457,19 @@ describe("scanRoot", () => {
     const intro = result.files.find((f) => f.relPath === "chapter/01-intro.md");
     expect(intro?.content).toBe("# Intro\n");
     expect(intro?.contentHash).toBe(contentHash("# Intro\n"));
+  });
+
+  it("読込上限を超えるファイルも個別に存在を確認できる", async () => {
+    const dir = tempDir("scan-limit");
+    const fd = openSync(path.join(dir, "large.md"), "w");
+    ftruncateSync(fd, MAX_TEXT_FILE_BYTES + 1);
+    closeSync(fd);
+    writeFileSync(path.join(dir, "small.md"), "ok");
+    const scan = await scanRoot(dir);
+    expect(scan.files.map((file) => file.relPath)).toEqual(["small.md"]);
+    const file = await resolveUnderRoot(dir, "large.md");
+    await expect(fileMtimeIso(file)).resolves.toEqual(expect.any(String));
+    await expect(readTextFile(file)).rejects.toThrow(/too large/);
   });
 
   it("非 .md を除外", async () => {

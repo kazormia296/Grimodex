@@ -90,9 +90,7 @@ fn assert_refused_unchanged(
     assert_eq!(queries.map(|sql| rows(db, sql)), before);
 }
 
-#[test]
-fn ai_tree_plan_undo_accepts_untouched_scaffold_and_restores_moved_and_renamed_scene() {
-    let db = fixture();
+fn scaffold_with_scene() -> ApplyAiTreePlanPayload {
     let mut plan = scaffold("create-tree", "outline-folder", "root", "folder");
     plan.creates.push(AiTreePlanCreateInput {
         temp_id: Some("tmp:scene".to_owned()),
@@ -110,7 +108,13 @@ fn ai_tree_plan_undo_accepts_untouched_scaffold_and_restores_moved_and_renamed_s
         "nodeType": "scene",
         "title": "AI Scene",
     }));
-    let receipt = apply_ai_tree_plan(&db, plan).unwrap();
+    plan
+}
+
+#[test]
+fn ai_tree_plan_undo_accepts_untouched_scaffold_and_restores_moved_and_renamed_scene() {
+    let db = fixture();
+    let receipt = apply_ai_tree_plan(&db, scaffold_with_scene()).unwrap();
     run_sql(
         &db,
         "INSERT INTO chat_sessions (id, project_id, node_id) VALUES ('empty-chat', 'p1', 'ai-scene');
@@ -210,12 +214,227 @@ fn ai_tree_plan_undo_refuses_manual_or_moved_children_and_retries_after_removal(
     );
 }
 
+const PLACEMENT_CONFLICT: &str = "AI_TREE_PLAN_PLACEMENT_CONFLICT:";
+
+fn place(db: &Database, id: &str, parent: &str, order: &str) {
+    let patch = json!({ "parentId": parent, "sortOrder": order });
+    tree_node_patch(
+        db,
+        tree_patch_payload(
+            id,
+            serde_json::from_value(patch).unwrap(),
+            None,
+            "2026-08-13T01:00:10Z",
+        ),
+    )
+    .unwrap();
+}
+
+fn rename_plan(db: &Database) -> ApplyAiTreePlanPayload {
+    seed_ai_tree_authority(db, "moved");
+    let mut plan = ai_tree_payload("rename");
+    plan.creates.clear();
+    plan.updates[0].placement = None;
+    plan.ops.as_mut().unwrap().retain(|op| op["op"] == "rename");
+    plan
+}
+
+#[test]
+fn ai_tree_plan_concurrent_writers_preserve_scene_and_placement() {
+    let db = fixture();
+    let plan = rename_plan(&db);
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            apply_ai_tree_plan(&db, plan).unwrap();
+        });
+        start.wait();
+        place(&db, "moved", "created-parent", "a0");
+    });
+    let scenes = rows(
+        &db,
+        "SELECT id, parent_id, title FROM tree_nodes WHERE project_id = 'p1' AND node_type = 'scene'",
+    );
+    assert_eq!(scenes.len(), 1);
+    assert_eq!(scenes[0]["id"], "moved");
+    assert_eq!(scenes[0]["parent_id"], "created-parent");
+    assert_eq!(scenes[0]["title"], "Moved by AI");
+    db.with_conn(|conn| {
+        assert!(is_live_scene(conn, "p1", "moved")?);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn ai_tree_plan_undo_checks_placement_of_created_nodes() {
+    let db = fixture();
+    let receipt = apply_ai_tree_plan(&db, scaffold("make-scene", "ai-scene", "root", "scene"))
+        .unwrap();
+    place(&db, "ai-scene", "created-parent", "a0");
+    assert_refused_unchanged(
+        &db,
+        undo_payload(&receipt, "undo-scene"),
+        PLACEMENT_CONFLICT,
+        "ai-scene",
+        "SELECT 1",
+    );
+}
+
+#[test]
+fn ai_tree_plan_undo_checks_all_created_placements_before_content() {
+    let db = fixture();
+    let receipt = apply_ai_tree_plan(&db, scaffold_with_scene()).unwrap();
+    run_sql(
+        &db,
+        "UPDATE tree_nodes SET version = version + 1 WHERE id IN ('outline-folder', 'ai-scene');
+         UPDATE tree_nodes SET content = '{\"text\":\"本文\"}', sort_order = 'a1' WHERE id = 'ai-scene';",
+    );
+    assert_refused_unchanged(
+        &db,
+        undo_payload(&receipt, "undo-arrange"),
+        PLACEMENT_CONFLICT,
+        "ai-scene",
+        "SELECT 1",
+    );
+}
+
+fn redo_plan(mut plan: ApplyAiTreePlanPayload, receipt: &Value) -> ApplyAiTreePlanPayload {
+    let undo = undo_payload(receipt, "unused");
+    plan.request_id = "redo".to_owned();
+    plan.updated_at = "2026-08-13T01:02:00Z".to_owned();
+    plan.original_transaction_id = Some(undo.original_transaction_id);
+    plan.undo_journal_id = Some(undo.undo_journal_id);
+    plan.authority_route = undo.authority_route;
+    plan.caller = undo.caller;
+    plan.controls = undo.controls;
+    plan.provenance = None;
+    plan.redo = true;
+    for update in &mut plan.updates {
+        update.base_version += 2;
+    }
+    plan
+}
+
+#[test]
+fn ai_tree_plan_history_checks_placement_and_accepts_matching_order() {
+    let db = fixture();
+    let plan = rename_plan(&db);
+    let receipt = apply_ai_tree_plan(&db, plan.clone()).unwrap();
+    let undo = undo_payload(&receipt, "undo-rename");
+    place(&db, "moved", "created-parent", "a0");
+    assert_refused_unchanged(&db, undo.clone(), PLACEMENT_CONFLICT, "moved", "SELECT 1");
+    let patch = json!({ "parentId": null, "sortOrder": "a0" });
+    tree_node_patch(
+        &db,
+        tree_patch_payload(
+            "moved",
+            serde_json::from_value(patch).unwrap(),
+            None,
+            "2026-08-13T01:00:20Z",
+        ),
+    )
+    .unwrap();
+    undo_ai_tree_plan(&db, undo).unwrap();
+    let redo = redo_plan(plan, &receipt);
+    let patch = json!({ "sortOrder": "a2" });
+    tree_node_patch(
+        &db,
+        tree_patch_payload(
+            "moved",
+            serde_json::from_value(patch).unwrap(),
+            None,
+            "2026-08-13T01:01:10Z",
+        ),
+    )
+    .unwrap();
+    let sql = "SELECT * FROM tree_nodes ORDER BY id";
+    let before = rows(&db, sql);
+    let error = apply_ai_tree_plan(&db, redo).unwrap_err().to_string();
+    assert!(error.starts_with(PLACEMENT_CONFLICT), "{error}");
+    assert_eq!(rows(&db, sql), before);
+}
+
+fn folder_plan(db: &Database, swap: bool) -> ApplyAiTreePlanPayload {
+    run_sql(
+        db,
+        "UPDATE tree_nodes SET parent_id = 'root' WHERE id = 'created-parent';
+         UPDATE tree_nodes SET parent_id = 'created-parent' WHERE id = 'moved';",
+    );
+    seed_ai_tree_authority(db, "created-parent");
+    let mut plan = ai_tree_payload("arrange");
+    plan.creates.clear();
+    plan.updates = vec![AiTreePlanUpdateInput {
+        id: "created-parent".to_owned(),
+        base_version: 0,
+        placement: Some(AiTreePlanPlacementInput {
+            parent_id: None,
+            sort_order: if swap { "a0" } else { "a1" }.to_owned(),
+        }),
+        title: None,
+    }];
+    plan.ops = Some(vec![json!({
+        "op": "move", "nodeId": "created-parent", "newParentRef": null,
+    })]);
+    if swap {
+        seed_ai_tree_authority(db, "root");
+        plan.updates.push(AiTreePlanUpdateInput {
+            id: "root".to_owned(),
+            base_version: 0,
+            placement: Some(AiTreePlanPlacementInput {
+                parent_id: Some("created-parent".to_owned()),
+                sort_order: "a1".to_owned(),
+            }),
+            title: None,
+        });
+        plan.ops.as_mut().unwrap().push(json!({
+            "op": "move", "nodeId": "root", "newParentRef": "created-parent",
+        }));
+    }
+    plan
+}
+
+#[test]
+fn ai_tree_plan_undo_checks_folder_ancestry() {
+    let db = fixture();
+    let receipt = apply_ai_tree_plan(&db, folder_plan(&db, false)).unwrap();
+    place(&db, "root", "created-parent", "a1");
+    assert_refused_unchanged(
+        &db,
+        undo_payload(&receipt, "undo-arrange"),
+        PLACEMENT_CONFLICT,
+        "created-parent",
+        "SELECT 1",
+    );
+    db.with_conn(|conn| {
+        assert!(is_live_scene(conn, "p1", "moved")?);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn ai_tree_plan_history_uses_final_folder_placement() {
+    let db = fixture();
+    let plan = folder_plan(&db, true);
+    let sql = "SELECT id, parent_id, sort_order FROM tree_nodes ORDER BY id";
+    let original = rows(&db, sql);
+    let receipt = apply_ai_tree_plan(&db, plan.clone()).unwrap();
+    let forward = rows(&db, sql);
+    undo_ai_tree_plan(&db, undo_payload(&receipt, "undo-arrange")).unwrap();
+    assert_eq!(rows(&db, sql), original);
+    let mut redo = redo_plan(plan, &receipt);
+    redo.updates.reverse();
+    apply_ai_tree_plan(&db, redo).unwrap();
+    assert_eq!(rows(&db, sql), forward);
+}
+
 #[test]
 fn ai_tree_plan_undo_refuses_body_save_and_versionless_edits() {
     for (edit, detail) in [
         ("UPDATE tree_nodes SET content = '{\"text\":\"本文\"}', version = version + 1 WHERE id = 'ai-scene'", "changed version"),
         ("UPDATE tree_nodes SET title = 'Manual rename' WHERE id = 'ai-scene'", "differs from the creation snapshot"),
-        ("UPDATE tree_nodes SET parent_id = 'created-parent' WHERE id = 'ai-scene'", "differs from the creation snapshot"),
     ] {
         let db = fixture();
         let receipt = apply_ai_tree_plan(&db, scaffold("make-scene", "ai-scene", "root", "scene"))
@@ -575,4 +794,44 @@ fn ai_tree_plan_undo_refuses_sticky_added_after_redo() {
         "sticky",
         "SELECT * FROM editor_stickies WHERE id = 'sticky'",
     );
+}
+
+/// 作った場面の範囲が動いた後の取り消しとやり直しでも、範囲の書込みが続く。
+#[test]
+fn ai_tree_plan_redo_keeps_a_scene_scope_write_accepted() {
+    let db = fixture();
+    let plan = scaffold("forward", "ai-scene", "root", "scene");
+    let receipt = apply_ai_tree_plan(&db, plan.clone()).unwrap();
+    let move_parent = |sort_order: &str, updated_at: &str| {
+        let patch = json!({ "sortOrder": sort_order });
+        tree_node_patch(
+            &db,
+            tree_patch_payload(
+                "root",
+                serde_json::from_value(patch).unwrap(),
+                None,
+                updated_at,
+            ),
+        )
+        .unwrap();
+    };
+    move_parent("a5", "2026-08-13T01:00:20Z");
+    let scope_events = "SELECT object_key_json FROM narrative_change_events
+          WHERE json_extract(object_key_json, '$.kind') = 'scene-scope'
+            AND json_extract(object_key_json, '$.sceneId') = 'ai-scene'";
+    assert_eq!(rows(&db, scope_events).len(), 1);
+    undo_ai_tree_plan(&db, undo_payload(&receipt, "undo")).unwrap();
+    let redone = apply_ai_tree_plan(&db, redo_plan(plan.clone(), &receipt)).unwrap();
+    move_parent("a6", "2026-08-13T01:02:20Z");
+
+    // 2 巡目も、前向きの受け取りの id と、やり直しの版で送る。
+    let mut second_undo = undo_payload(&receipt, "undo-after-redo");
+    second_undo.expected_versions = undo_payload(&redone, "unused").expected_versions;
+    second_undo.updated_at = "2026-08-13T01:03:00Z".to_owned();
+    undo_ai_tree_plan(&db, second_undo).unwrap();
+    let mut second_redo = redo_plan(plan, &receipt);
+    second_redo.request_id = "redo-again".to_owned();
+    second_redo.updated_at = "2026-08-13T01:04:00Z".to_owned();
+    apply_ai_tree_plan(&db, second_redo).unwrap();
+    move_parent("a7", "2026-08-13T01:04:20Z");
 }

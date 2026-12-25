@@ -343,6 +343,13 @@ fn wire_without_restore_state_keeps_the_plain_fingerprint() {
     );
 }
 
+fn assert_recreated(before: &serde_json::Map<String, Value>, after: &serde_json::Map<String, Value>) {
+    assert!(after["version"].as_i64().unwrap() > before["version"].as_i64().unwrap());
+    let mut expected = before.clone();
+    expected.insert("version".into(), after["version"].clone());
+    assert_eq!(*after, expected);
+}
+
 #[test]
 fn undo_with_restore_state_returns_a_scene_row_to_its_state_before_the_delete() {
     let db = new_db();
@@ -355,8 +362,8 @@ fn undo_with_restore_state_returns_a_scene_row_to_its_state_before_the_delete() 
     .expect("undo create");
     let after = row(&db, "scene-r").expect("restored row");
     // version と updated_at 以外（createdAt を含む）が削除前と同じ。
-    assert_eq!(Value::Object(after.clone()), Value::Object(before.clone()));
-    assert_eq!(after["version"], json!(0));
+    assert_recreated(&before, &after);
+    assert_eq!(response["version"], after["version"]);
     for (key, expected) in [
         ("intent", json!("goal")),
         ("storyTimeOrder", json!("b3")),
@@ -418,7 +425,7 @@ fn undo_with_restore_state_returns_a_note_with_its_ai_context_settings() {
     )
     .expect("undo note");
     let after = row(&db, "note-r").expect("restored");
-    assert_eq!(Value::Object(after.clone()), Value::Object(before));
+    assert_recreated(&before, &after);
     assert_eq!(after["contextMode"], json!("hidden"));
     assert_eq!(after["aliases"], json!("[\"a\",\"b\"]"));
 }
@@ -441,10 +448,7 @@ fn undo_with_restore_state_returns_a_folder() {
         undo_payload_with_state("folder-r", "folder", &before, &receipt, "undo-f"),
     )
     .expect("undo folder");
-    assert_eq!(
-        Value::Object(row(&db, "folder-r").unwrap()),
-        Value::Object(before)
-    );
+    assert_recreated(&before, &row(&db, "folder-r").unwrap());
 }
 
 #[test]
@@ -846,11 +850,7 @@ fn restore_state_puts_back_an_inconsistent_legacy_range_faithfully() {
         )
         .unwrap_or_else(|error| panic!("{name}: the undo must succeed: {error}"));
         assert_eq!(chronicle_row(&db, &id), before_chronicle, "{name}");
-        assert_eq!(
-            Value::Object(row(&db, &id).unwrap()),
-            Value::Object(before),
-            "{name}"
-        );
+        assert_recreated(&before, &row(&db, &id).unwrap());
     }
 }
 
@@ -1012,6 +1012,32 @@ fn replay_delete(
     )
 }
 
+#[test]
+fn recreate_on_create_redo_advances_both_scene_versions() -> anyhow::Result<()> {
+    let db = new_db();
+    let payload = create_payload("scene", "scene", None);
+    let created = create(&db, payload.clone())?;
+    let receipt = &created["__writeReceipt"];
+    let binding = || count(&db, "SELECT version FROM narrative_scene_scope_bindings WHERE scene_id='scene'");
+    assert_eq!(created["version"], 0);
+    assert_eq!(binding(), 1);
+    let mut previous = (0, 1);
+    for i in 0..2 {
+        replay_delete(&db, "scene", "undo", receipt, &format!("undo-{i}"))?;
+        let mut redo = payload.clone();
+        redo["requestId"] = json!(format!("redo-{i}"));
+        redo["eventUid"] = json!(format!("uid-redo-{i}"));
+        redo["origin"] = json!("redo");
+        redo["originalTransactionId"] = receipt["maintenanceTransactionId"].clone();
+        redo["undoJournalId"] = receipt["undoJournalId"].clone();
+        let written = create(&db, redo)?["version"].as_i64().unwrap();
+        assert!(written > previous.0);
+        assert!(binding() > previous.1);
+        previous = (written, binding());
+    }
+    Ok(())
+}
+
 fn replay_patch(
     db: &Database,
     id: &str,
@@ -1031,6 +1057,56 @@ fn replay_patch(
             "undoJournalId": receipt["undoJournalId"]
         }))?,
     )
+}
+
+#[test]
+fn a_scene_update_replays_after_its_delete_is_undone() -> anyhow::Result<()> {
+    let db = new_db();
+    let mut node = create_payload("scene", "scene", None);
+    create(&db, node.clone())?;
+    let current = || {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT title, version FROM tree_nodes WHERE id = 'scene'",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )?)
+        })
+        .expect("scene row")
+    };
+    let write = |req: &str, origin: &str, title: &str, replayed: Option<&Value>| {
+        let mut payload = json!({
+            "projectId": P, "requestId": req, "sessionId": SESSION,
+            "eventUid": format!("uid-{req}"), "nodeId": "scene",
+            "patch": { "title": title }, "baseVersion": null, "bumpVersion": false,
+            "updatedAt": "2026-08-25T00:00:00.000Z", "changeEvent": null,
+            "origin": origin
+        });
+        if let Some(receipt) = replayed {
+            payload["originalTransactionId"] = receipt["maintenanceTransactionId"].clone();
+            payload["undoJournalId"] = receipt["undoJournalId"].clone();
+        }
+        tree_node_patch(&db, de::<TreeNodePatchPayload>(payload)?)
+    };
+    let updated = write("update", "human", "Renamed", None)?;
+    let receipt = &updated["__writeReceipt"];
+    let before_delete = current().1;
+    let deleted = delete(&db, "scene", "delete")?;
+    node["title"] = json!("Renamed");
+    create(&db, undo_create_payload(&node, &deleted, "undo-delete"))?;
+    let mut previous = current();
+    assert_eq!(previous.0, "Renamed");
+    assert!(previous.1 > before_delete);
+    for (req, origin, title) in [
+        ("undo-update", "undo", "Title scene"),
+        ("redo-update", "redo", "Renamed"),
+    ] {
+        write(req, origin, title, Some(receipt))?;
+        let written = current();
+        assert_eq!(written, (title.to_string(), previous.1));
+        previous = written;
+    }
+    Ok(())
 }
 
 /// 記録にある id と同じ id の生きた node（削除の後に人が作り直したもの）。
@@ -1179,10 +1255,7 @@ fn the_root_is_put_back_without_reading_the_record() {
     let tree = build_tree();
     forge_record(&tree.db, &tree.receipt, None);
     create_wire(&tree.db, undo_node(&tree, "folder-a", "undo-a-root")).expect("root");
-    assert_eq!(
-        Value::Object(row(&tree.db, "folder-a").expect("restored")),
-        Value::Object(tree.before["folder-a"].clone())
-    );
+    assert_recreated(&tree.before["folder-a"], &row(&tree.db, "folder-a").unwrap());
 }
 
 /// T2f：journal が delete のものでなければ（op_kind／entity_kind の違い）、記録に id があっても通さない。
@@ -1300,11 +1373,7 @@ fn undo_of_a_folder_subtree_returns_every_node_as_it_was() {
             .unwrap_or_else(|error| panic!("undo {id}: {error}"));
     }
     for (id, _, _) in TREE_NODES {
-        assert_eq!(
-            Value::Object(row(&tree.db, id).expect("restored")),
-            Value::Object(tree.before[id].clone()),
-            "{id}"
-        );
+        assert_recreated(&tree.before[id], &row(&tree.db, id).unwrap());
     }
     // 復元した場面には Scope の束縛が従来どおり付く。
     assert_eq!(
@@ -1391,11 +1460,7 @@ fn an_interrupted_subtree_undo_resumes_and_replays_idempotently() {
             .unwrap_or_else(|error| panic!("resume {id}: {error}"));
     }
     for (id, _, _) in TREE_NODES {
-        assert_eq!(
-            Value::Object(row(&tree.db, id).expect("restored")),
-            Value::Object(tree.before[id].clone()),
-            "{id}"
-        );
+        assert_recreated(&tree.before[id], &row(&tree.db, id).unwrap());
     }
     // 別の requestId で同じ id をもう 1 度作っても、行は 1 つのまま変わらない（二重適用）。
     let before = row_counts(&tree.db);
@@ -1422,6 +1487,7 @@ fn redo_then_undo_again_restores_the_recorded_nodes_only() {
     for (id, _, _) in TREE_NODES {
         create_wire(&tree.db, undo_node(&tree, id, &format!("undo-{id}"))).expect("undo");
     }
+    let first = row(&tree.db, "scene-a1").unwrap();
     let record_before = journal_record(&tree.db, &tree.receipt);
 
     replay_delete_all(&tree, "redo", "redo-delete-tree");
@@ -1434,12 +1500,9 @@ fn redo_then_undo_again_restores_the_recorded_nodes_only() {
             .unwrap_or_else(|error| panic!("second undo {id}: {error}"));
     }
     for (id, _, _) in TREE_NODES {
-        assert_eq!(
-            Value::Object(row(&tree.db, id).expect("restored")),
-            Value::Object(tree.before[id].clone()),
-            "{id}"
-        );
+        assert_recreated(&tree.before[id], &row(&tree.db, id).unwrap());
     }
+    assert_recreated(&first, &row(&tree.db, "scene-a1").unwrap());
     let mut late = undo_node(&tree, "scene-b1", "reundo-added-later");
     late["id"] = json!("added-later");
     late["parentId"] = json!("folder-b");
@@ -1497,17 +1560,41 @@ fn a_child_undo_continues_the_feed_the_delete_wrote() {
           WHERE feed_tx.cause_kind = 'undo'
             AND event.mutation_kind = 'create'
             AND event.before_version IS NULL
-            AND event.after_version IS NOT NULL",
+            AND event.after_version IS NOT NULL
+            AND json_extract(event.object_key_json, '$.kind') <> 'scene-scope'",
     );
     assert_eq!(undo_creates, 5, "an event per node, none with a before");
+    let undo_scopes = count(
+        &tree.db,
+        "SELECT COUNT(*)
+           FROM narrative_change_transactions feed_tx
+           JOIN narrative_change_events event ON event.transaction_id = feed_tx.id
+          WHERE feed_tx.cause_kind = 'undo'
+            AND event.mutation_kind = 'create'
+            AND json_extract(event.object_key_json, '$.kind') = 'scene-scope'",
+    );
     let deleted_events = count(
         &tree.db,
         "SELECT COUNT(*)
            FROM narrative_change_transactions feed_tx
            JOIN narrative_change_events event ON event.transaction_id = feed_tx.id
-          WHERE feed_tx.cause_kind = 'forward' AND feed_tx.request_id = 'delete-folder-a'",
+          WHERE feed_tx.cause_kind = 'forward' AND feed_tx.request_id = 'delete-folder-a'
+            AND json_extract(event.object_key_json, '$.kind') <> 'scene-scope'",
     );
     assert_eq!(deleted_events, 5, "the delete wrote an event per node");
+    let deleted_scopes = count(
+        &tree.db,
+        "SELECT COUNT(*)
+           FROM narrative_change_transactions feed_tx
+           JOIN narrative_change_events event ON event.transaction_id = feed_tx.id
+          WHERE feed_tx.cause_kind = 'forward' AND feed_tx.request_id = 'delete-folder-a'
+            AND json_extract(event.object_key_json, '$.kind') = 'scene-scope'",
+    );
+    assert_eq!(
+        (deleted_scopes, undo_scopes),
+        (2, 2),
+        "each scene with a scope record gets a delete and a create event"
+    );
 }
 
 /// T7（測定。通常は走らせない）：大きい章の undo の時間。debug build の値で、閾値の assert は置かない。

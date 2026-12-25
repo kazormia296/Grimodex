@@ -4,7 +4,7 @@ import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { AiPolicyWriteBlockedError } from "@/features/ai-policy/writeBlockedError";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { getCurrentProjectId } from "@/features/project/projectStore";
-import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { writeHistorySink } from "./writeHistorySink";
 import { useChronicleStore } from "@/features/chronicle/chronicleStore";
 import { createOwnerStickyMemory } from "@/features/editor/stickies/ownerStickyMemory";
 import { scheduleEventIndex } from "@/features/semantic-search/scheduler";
@@ -256,10 +256,7 @@ async function trackedEventWrite(
         })
       : createCanonicalWriteContext(authorityOrigin, undefined, requestId)
     : null;
-  if (
-    commandKind === "agent_event_delete" &&
-    !useGlobalHistoryStore.getState().isReplaying
-  ) {
+  if (commandKind === "agent_event_delete" && writeHistorySink()) {
     const eventId = payload.eventId as string;
     await ownerStickies?.capture(eventId, [
       { kind: "chronicle-event", id: eventId },
@@ -362,9 +359,10 @@ export function projectChronicleWrite(
   ) {
     scheduleEventIndex(result.entityId);
   }
-  if (!useGlobalHistoryStore.getState().isReplaying) {
+  const history = writeHistorySink();
+  if (history) {
     const journalId = result.undoJournalId;
-    useGlobalHistoryStore.getState().push({
+    history.push({
       kind: "chronicle",
       label: i18next.t(historyLabelKey),
       operationId: journalId,
@@ -432,6 +430,7 @@ export interface AgentEventCreateInput {
 export async function agentCreateEvent(
   input: AgentEventCreateInput,
   opts?: TrackedWriteOpts,
+  onCreatedVersion?: (version: number) => void,
 ): Promise<{ id: string; title: string }> {
   // AI/agent 経路では detail（リッチテキスト = PM JSON）に AI 帰属マークを
   // 焼き込む。codex/snippet 経路と同じ markCodexContentAsAi を再利用し、
@@ -479,6 +478,7 @@ export async function agentCreateEvent(
     "chronicle.agentHistoryCreate",
     opts,
   );
+  onCreatedVersion?.(result.version);
   return { id: result.entityId, title: input.title ?? "" };
 }
 

@@ -303,6 +303,7 @@ const READ_ONLY_COMMAND_TIMEOUTS = new Map<string, number>([
   // 載せないと mutation 扱いになり、timeout が無く、workspace 切替・終了の静止を待たせる。
   ["get_model_capability_snapshot", IPC_TIMEOUT_MS],
   ["narrative_extraction_capture_workspace_binding", IPC_TIMEOUT_MS],
+  ["chronicle_temporal_inputs_read", IPC_TIMEOUT_MS],
   ["validate_workspace_path", IPC_TIMEOUT_MS],
   ["list_backups", IPC_TIMEOUT_MS],
   ["list_system_fonts", IPC_TIMEOUT_MS],
