@@ -809,7 +809,7 @@ Workspace chain: ${workspace.highWaterSequence} events, high-water ${workspace.h
 
 ## Content scope: read before sharing
 
-This ZIP also includes the full text of material the AI has never touched and of material kept private from the AI. Selection by AI origin does not apply to these files. The text appears in three places:
+This ZIP also includes the full text of material the AI has never touched and of material kept private from the AI. Selection by AI origin does not apply to these files. The text mainly appears in these places, and it can also appear in other files:
 - Semantic-search index (text split into chunks): \`legacy-evidence/scene_chunks.jsonl\`, \`legacy-evidence/codex_chunks.jsonl\`, \`legacy-evidence/event_chunks.jsonl\`.
 - Edit records (typed text, titles, names, and before and after values): \`legacy-evidence/change_events.jsonl\`.
 - AI processing records (the text read while building the local search index and reranker candidate text): \`ledger/project-events.jsonl\`.
