@@ -1,0 +1,158 @@
+[
+  {
+    "name": "dropped marker",
+    "markerStates": ["same", "same"],
+    "savedPayload": {
+      "thread": {
+        "threadHypothesisId": "plot-thread:bound",
+        "binding": { "kind": "bind-existing", "threadRef": "PT1" },
+        "name": "帰還",
+        "description": { "kind": "fill-if-empty", "value": "故郷への旅" },
+        "prominence": null,
+        "core": {
+          "kind": "composite",
+          "components": [],
+          "unifyingConcern": "帰路を探す"
+        }
+      },
+      "markers": [
+        {
+          "threadHypothesisId": "plot-thread:bound",
+          "documentRef": "s2",
+          "phaseType": "introduce",
+          "note": null,
+          "developmentInferenceIds": ["d1"],
+          "evidenceAnchorIds": ["anchor:s2"],
+          "existing": { "status": "same", "markerRef": "M1" }
+        }
+      ],
+      "blocked": false
+    }
+  },
+  {
+    "name": "shrunk refs",
+    "markerStates": ["refs:M1,M2", "refs:M2,M3"],
+    "savedPayload": {
+      "thread": {
+        "threadHypothesisId": "plot-thread:bound",
+        "binding": { "kind": "bind-existing", "threadRef": "PT1" },
+        "name": "帰還",
+        "description": { "kind": "fill-if-empty", "value": "故郷への旅" },
+        "prominence": null,
+        "core": {
+          "kind": "composite",
+          "components": [],
+          "unifyingConcern": "帰路を探す"
+        }
+      },
+      "markers": [
+        {
+          "threadHypothesisId": "plot-thread:bound",
+          "documentRef": "s2",
+          "phaseType": "introduce",
+          "note": null,
+          "developmentInferenceIds": ["d1"],
+          "evidenceAnchorIds": ["anchor:s2"],
+          "existing": {
+            "status": "same-scene-different-phase",
+            "markerRefs": ["M1", "M2"]
+          }
+        },
+        {
+          "threadHypothesisId": "plot-thread:bound",
+          "documentRef": "s1",
+          "phaseType": "develop",
+          "note": null,
+          "developmentInferenceIds": ["d2"],
+          "evidenceAnchorIds": ["anchor:s1"],
+          "existing": {
+            "status": "same-scene-different-phase",
+            "markerRefs": ["M3"]
+          }
+        }
+      ],
+      "blocked": true
+    }
+  },
+  {
+    "name": "dropped and shrunk",
+    "markerStates": ["same", "same", "refs:M1,M2"],
+    "savedPayload": {
+      "thread": {
+        "threadHypothesisId": "plot-thread:bound",
+        "binding": { "kind": "bind-existing", "threadRef": "PT1" },
+        "name": "帰還",
+        "description": { "kind": "fill-if-empty", "value": "故郷への旅" },
+        "prominence": null,
+        "core": {
+          "kind": "composite",
+          "components": [],
+          "unifyingConcern": "帰路を探す"
+        }
+      },
+      "markers": [
+        {
+          "threadHypothesisId": "plot-thread:bound",
+          "documentRef": "s2",
+          "phaseType": "introduce",
+          "note": null,
+          "developmentInferenceIds": ["d1"],
+          "evidenceAnchorIds": ["anchor:s2"],
+          "existing": { "status": "same", "markerRef": "M1" }
+        },
+        {
+          "threadHypothesisId": "plot-thread:bound",
+          "documentRef": "s3",
+          "phaseType": "climax",
+          "note": null,
+          "developmentInferenceIds": ["d2"],
+          "evidenceAnchorIds": ["anchor:s1"],
+          "existing": {
+            "status": "same-scene-different-phase",
+            "markerRefs": ["M2"]
+          }
+        }
+      ],
+      "blocked": true
+    }
+  },
+  {
+    "name": "no losses",
+    "markerStates": ["absent", "absent"],
+    "savedPayload": {
+      "thread": {
+        "threadHypothesisId": "plot-thread:2",
+        "binding": { "kind": "create-new" },
+        "name": "帰還",
+        "description": { "kind": "set-on-create", "value": "故郷への旅" },
+        "prominence": null,
+        "core": {
+          "kind": "composite",
+          "components": [],
+          "unifyingConcern": "帰路を探す"
+        }
+      },
+      "markers": [
+        {
+          "threadHypothesisId": "plot-thread:2",
+          "documentRef": "s2",
+          "phaseType": "introduce",
+          "note": null,
+          "developmentInferenceIds": ["d1"],
+          "evidenceAnchorIds": ["anchor:s2"],
+          "existing": { "status": "absent" }
+        },
+        {
+          "threadHypothesisId": "plot-thread:2",
+          "documentRef": "s1",
+          "phaseType": "develop",
+          "note": null,
+          "developmentInferenceIds": ["d2"],
+          "evidenceAnchorIds": ["anchor:s1"],
+          "existing": { "status": "absent" }
+        }
+      ],
+      "blocked": false
+    }
+  }
+]

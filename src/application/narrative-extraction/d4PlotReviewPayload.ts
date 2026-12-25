@@ -28,7 +28,19 @@ export type D4PlotPayloadDropReason =
   | "unsupported-core"
   | "blank-concern";
 export type D4PlotPayloadResult =
-  | { readonly ok: true; readonly payload: D4PlotReviewPayload }
+  | {
+      readonly ok: true;
+      readonly payload: D4PlotReviewPayload;
+      readonly drops: readonly {
+        readonly documentRef: string;
+        readonly phaseType: PlacePlotThreadMarkerProposalPayload["phaseType"];
+        readonly ref: string;
+        readonly reason: "duplicate-marker";
+        readonly index: number;
+        readonly beforeCount?: number;
+        readonly afterCount?: number;
+      }[];
+    }
   | { readonly ok: false; readonly reason: D4PlotPayloadDropReason };
 
 export function buildD4PlotReviewPayload(
@@ -76,7 +88,11 @@ export function buildD4PlotReviewPayload(
 
   const usedMarkerRefs = new Set<string>();
   const markers: PlacePlotThreadMarkerProposalPayload[] = [];
-  for (const proposal of unit.markerProposals) {
+  const drops: Extract<
+    D4PlotPayloadResult,
+    { readonly ok: true }
+  >["drops"][number][] = [];
+  for (const [index, proposal] of unit.markerProposals.entries()) {
     const marker = proposal.payload;
     let existing: PlacePlotThreadMarkerProposalPayload["existing"];
     switch (marker.existing.status) {
@@ -84,14 +100,36 @@ export function buildD4PlotReviewPayload(
         existing = { status: "absent" };
         break;
       case "same":
-        if (usedMarkerRefs.has(marker.existing.markerRef)) continue;
+        if (usedMarkerRefs.has(marker.existing.markerRef)) {
+          drops.push({
+            documentRef: marker.documentRef,
+            phaseType: marker.phaseType,
+            ref: marker.existing.markerRef,
+            reason: "duplicate-marker",
+            index,
+          });
+          continue;
+        }
         usedMarkerRefs.add(marker.existing.markerRef);
         existing = { status: "same", markerRef: marker.existing.markerRef };
         break;
       case "same-scene-different-phase": {
-        const markerRefs = marker.existing.markerRefs.filter(
+        const originalRefs = marker.existing.markerRefs;
+        const markerRefs = originalRefs.filter(
           (ref) => !usedMarkerRefs.has(ref),
         );
+        for (const ref of originalRefs) {
+          if (!usedMarkerRefs.has(ref)) continue;
+          drops.push({
+            documentRef: marker.documentRef,
+            phaseType: marker.phaseType,
+            ref,
+            reason: "duplicate-marker",
+            index,
+            beforeCount: originalRefs.length,
+            afterCount: markerRefs.length,
+          });
+        }
         if (markerRefs.length === 0) continue;
         for (const ref of markerRefs) usedMarkerRefs.add(ref);
         existing = { status: "same-scene-different-phase", markerRefs };
@@ -131,5 +169,6 @@ export function buildD4PlotReviewPayload(
       blocked: unit.blocked,
       ...(unit.intent !== undefined && { intent: unit.intent }),
     },
+    drops,
   };
 }

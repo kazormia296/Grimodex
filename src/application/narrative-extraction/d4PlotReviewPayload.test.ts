@@ -7,6 +7,7 @@ import {
   type PlotReviewUnit,
 } from "@/features/plot-threads/extraction/plotReviewPlan";
 import { buildD4PlotReviewPayload } from "./d4PlotReviewPayload";
+import fixtures from "./d4PlotReviewPayload.fixtures.json";
 
 const first: PlotThreadHypothesisPayload = {
   threadId: "plot-thread:2",
@@ -42,7 +43,10 @@ const bound: PlotThreadHypothesisPayload = {
 
 function unit(
   hypothesis: PlotThreadHypothesisPayload = first,
-  existing?: (documentRef: string) =>
+  existing?: (
+    documentRef: string,
+    index: number,
+  ) =>
     | { readonly status: "absent" }
     | { readonly status: "same"; readonly markerRef: string }
     | {
@@ -54,7 +58,11 @@ function unit(
   const plan = planPlotThreadProposalsWithExclusions({
     hypotheses: [hypothesis],
     ...(existing && {
-      resolveExistingMarker: (_, marker) => existing(marker.documentRef),
+      resolveExistingMarker: (_, marker) =>
+        existing(
+          marker.documentRef,
+          marker.documentRef === "s2" ? 0 : marker.documentRef === "s1" ? 1 : 2,
+        ),
     }),
   });
   return buildPlotReviewPlan(
@@ -85,9 +93,97 @@ const expectedMarkers = [
 ];
 
 describe("buildD4PlotReviewPayload", () => {
+  it.each(fixtures)("reports marker losses for $name", (fixture) => {
+    const source = unit(fixture.name === "no losses" ? first : bound);
+    const withThirdMarker =
+      fixture.name === "dropped and shrunk"
+        ? ({
+            ...source,
+            markerProposals: [
+              ...source.markerProposals,
+              {
+                ...source.markerProposals[1],
+                payload: {
+                  ...source.markerProposals[1].payload,
+                  documentRef: "s3",
+                  phaseType: "climax" as const,
+                },
+              },
+            ],
+          } as PlotReviewUnit)
+        : source;
+    const result = buildD4PlotReviewPayload({
+      ...withThirdMarker,
+      blocked:
+        fixture.name === "shrunk refs" || fixture.name === "dropped and shrunk",
+      markerProposals: withThirdMarker.markerProposals.map(
+        (proposal, index) => {
+          const state = fixture.markerStates[index];
+          const existing =
+            state === "absent"
+              ? { status: "absent" as const }
+              : state === "same"
+                ? { status: "same" as const, markerRef: "M1" }
+                : {
+                    status: "same-scene-different-phase" as const,
+                    markerRefs: state.slice("refs:".length).split(","),
+                  };
+          return { ...proposal, payload: { ...proposal.payload, existing } };
+        },
+      ),
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.payload).toStrictEqual(fixture.savedPayload);
+    const expectedDrops =
+      fixture.name === "dropped marker"
+        ? [
+            {
+              documentRef: "s1",
+              phaseType: "develop",
+              ref: "M1",
+              reason: "duplicate-marker",
+              index: 1,
+            },
+          ]
+        : fixture.name === "shrunk refs"
+          ? [
+              {
+                documentRef: "s1",
+                phaseType: "develop",
+                ref: "M2",
+                reason: "duplicate-marker",
+                index: 1,
+                beforeCount: 2,
+                afterCount: 1,
+              },
+            ]
+          : fixture.name === "dropped and shrunk"
+            ? [
+                {
+                  documentRef: "s1",
+                  phaseType: "develop",
+                  ref: "M1",
+                  reason: "duplicate-marker",
+                  index: 1,
+                },
+                {
+                  documentRef: "s3",
+                  phaseType: "climax",
+                  ref: "M1",
+                  reason: "duplicate-marker",
+                  index: 2,
+                  beforeCount: 2,
+                  afterCount: 1,
+                },
+              ]
+            : [];
+    expect(result.drops).toStrictEqual(expectedDrops);
+  });
   it("builds the explicit persistence shape", () => {
     expect(buildD4PlotReviewPayload(unit())).toStrictEqual({
       ok: true,
+      drops: [],
       payload: {
         thread: {
           threadHypothesisId: "plot-thread:2",
