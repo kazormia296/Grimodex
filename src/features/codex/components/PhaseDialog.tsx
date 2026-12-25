@@ -2,7 +2,11 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { X } from "lucide-react";
 import { toast } from "sonner";
-import { summaryPlainOrNull } from "@/../electron/shared/summaryDocument";
+import {
+  summaryDisplay,
+  summaryLF,
+  summaryPlainOrNull,
+} from "@/../electron/shared/summaryDocument";
 import type { CodexEntryPhase } from "../phaseApi";
 import { usePhaseStore } from "../phaseStore";
 import { SceneSelector } from "./SceneSelector";
@@ -188,15 +192,19 @@ export function PhaseDialog({
         );
         if (summaryDraft) {
           const { base } = summaryDraft;
-          const summaryChanged =
-            summaryEnabled !== (base !== null) ||
-            (summaryEnabled &&
-              summaryValue !== (summaryPlainOrNull(base) ?? ""));
-          // 元に戻した概要は送らないが、表示の土台が変わっていないかは照合する。
-          if (summaryChanged) {
-            take("summaryOverride", summaryDraft, summaryOverride);
-          } else if (row.summaryOverride !== base) {
+          // 概要は生値で先に照合し、競合時は入力を残す。
+          if (row.summaryOverride !== base) {
             overwrites = true;
+          } else {
+            const summaryChanged =
+              summaryEnabled !== (base !== null) ||
+              (summaryEnabled &&
+                (typeof base !== "string" ||
+                  summaryDisplay(base).trim() !==
+                    summaryLF(summaryValue).trim()));
+            if (summaryChanged) {
+              take("summaryOverride", summaryDraft, summaryOverride);
+            }
           }
         }
         // 本文の上書きを足す時、先に誰かが書いていればそれを残す。
