@@ -875,6 +875,7 @@ pub(crate) fn ensure_calendar_version(
     Ok(())
 }
 
+#[cfg(test)]
 #[test]
 fn event_chronicle_patch_restores_captured_date_origin() -> anyhow::Result<()> {
     let db = crate::Database::new(std::path::Path::new(":memory:"))?;
