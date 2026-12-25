@@ -4639,7 +4639,8 @@
     "aiAudit": {
       "aiRunning": "AIの実行中なので、書き出せません。終わってからもう一度書き出してください。",
       "verificationFailed": "監査ZIPは書き出しましたが、ハッシュチェーンの整合性確認に失敗しました。ZIP内のREADMEとmanifestを確認してください。",
-      "exportFailed": "AI使用監査ZIPを書き出せませんでした。"
+      "exportFailed": "AI使用監査ZIPを書き出せませんでした。",
+      "chronicleAiEventsStatement": "この一覧は、年表の AI 抽出を通って取り込まれた出来事を示します。取り込む前に手で直した内容も含みます。以前の版（2.0.10 まで）の抽出で作った出来事は入りません。"
     },
     "knowledgeAiChars": "Codex/Snippet AI: {{chars}}字",
     "aiUsageLocations": "AI 使用箇所",

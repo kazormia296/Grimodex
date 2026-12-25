@@ -4676,7 +4676,8 @@
     "aiAudit": {
       "aiRunning": "An AI run is in progress, so the export was not started. Export again after it finishes.",
       "verificationFailed": "The audit ZIP was exported, but hash-chain verification failed. Review its README and manifest.",
-      "exportFailed": "The AI use audit ZIP could not be exported."
+      "exportFailed": "The AI use audit ZIP could not be exported.",
+      "chronicleAiEventsStatement": "This list shows the events that were imported through the Chronicle's AI extraction. It also includes content that was edited by hand before import. Events made by extraction in earlier versions (up to 2.0.10) are not included."
     },
     "knowledgeAiChars": "Codex/Snippet AI: {{chars}} chars",
     "aiUsageLocations": "AI usage locations",
