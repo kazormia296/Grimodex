@@ -68,18 +68,12 @@ export function canonicalStoredBody(raw: string | null | undefined): string {
   const read = readStoredBody(raw);
   if (read === "") return "";
   const doc = schemaDoc(read);
+  // 壊れた doc（content が配列でない）は、比べられないので空と区別して生の文字で残す。
+  if (doc.content !== undefined && !Array.isArray(doc.content)) return String(raw);
   const content = [...(doc.content ?? [])];
   while (content.length > 0 && isBlankParagraph(content[content.length - 1])) {
     content.pop();
   }
   if (content.length === 0) return "";
   return JSON.stringify(canonicalValue({ type: "doc", content }));
-}
-
-/** 2 つの本文が同じ文か。 */
-export function sameStoredBody(
-  a: string | null | undefined,
-  b: string | null | undefined,
-): boolean {
-  return canonicalStoredBody(a) === canonicalStoredBody(b);
 }
