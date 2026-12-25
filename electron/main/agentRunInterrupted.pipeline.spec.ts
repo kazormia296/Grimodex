@@ -10,6 +10,7 @@ import {
 } from "../shared/agentRunLifecycleWire.js";
 import {
   AGENT_RUN_RESUME_COMMANDS,
+  type AgentRunInterruptedStatus,
   type AgentRunResumeRequests,
 } from "../shared/agentRunResumeWire.js";
 import {
@@ -47,7 +48,11 @@ vi.mock("./windows.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./windows.js")>()),
   getWindow: ipc.getWindow,
 }));
+vi.mock("@/application/chat/agentRunNotifyAvailability", () => ({
+  AGENT_RUN_NOTIFY_ENABLED: true,
+}));
 vi.mock("@/features/timelapse/captureChat", () => ({
+  reserveChatMessageAdds: () => ({ commit: vi.fn(), discard: vi.fn() }),
   recordChatMessageAdd: vi.fn(),
   recordChatMessagesDeleteFrom: vi.fn(),
 }));
@@ -197,7 +202,7 @@ async function openFixture(enabled: boolean) {
     chatSessionId: "interrupted-chat",
     expectedWorkspacePath: workspacePath,
   } satisfies AgentRunResumeRequests[typeof interruptedStatus];
-  return { native, invoke, scope, runId };
+  return { native, invoke, scope, runId, recorder, sender };
 }
 
 function ok<T>(value: T) {
@@ -270,7 +275,203 @@ async function saveAssistantMessage(
   });
 }
 
+async function startRun(historyCut = false) {
+  const fixture = await openFixture(true);
+  const { scope, invoke } = fixture;
+  const { projectId, chatSessionId, expectedWorkspacePath } = scope;
+  await expect(
+    invoke("db_execute", {
+      sql: "INSERT INTO chat_sessions (id, project_id, title) VALUES (?, ?, ?)",
+      params: [chatSessionId, projectId, "中断する会話"],
+      method: "run",
+    }),
+  ).resolves.toEqual(ok({ rows: [] }));
+  if (historyCut) await saveUserMessage(invoke, chatSessionId, earlierMessage);
+  const notification = { projectId, expectedWorkspacePath, operationId };
+  const start = {
+    ...notification,
+    event: "start",
+    chatSessionId,
+    userMessageId: userMessage.id,
+    assistantMessageId: assistantMessage.id,
+    userMessage: userMessage.content,
+    w0: {
+      userCreatedAt: userMessage.createdAt,
+      assistantCreatedAt: assistantMessage.createdAt,
+      turn: {
+        activeSceneId: null,
+        effectiveSceneId: null,
+        mentionedSceneIds: [],
+        mentionedCodexIds: [],
+        commandInstruction: null,
+      },
+      limits: { tokenBudget: 19_200, maxToolCalls: 12, maxUserQuestions: 8 },
+    },
+  } satisfies AgentRunNotifyRequest;
+  await expect(invoke(AGENT_RUN_NOTIFY_COMMAND, start)).resolves.toEqual(
+    ok({ status: "recorded" }),
+  );
+  return { ...fixture, notification };
+}
+
 describe("実 Native と main IPC での中断回の保存と破棄", () => {
+  it.each(["道具の途中", "質問待ち"])(
+    "%s で中断した応答を会話に残して途中経過を消す",
+    async (kind) => {
+      const { native, recorder, scope, runId, sender, invoke, notification } =
+        await startRun();
+      const turn = {
+        senderId: sender.id,
+        operationId,
+        projectId: scope.projectId,
+      };
+      const question = kind === "質問待ち";
+      const content = "調べたところ、";
+      await expect(
+        recorder.recordCheckpointCut(turn, {
+          kind: "injection",
+          items: [],
+          unrecorded: false,
+        }),
+      ).resolves.toBe("recorded");
+      await expect(
+        recorder.recordResponse({
+          ...turn,
+          executionId: "response",
+          chatMessageId: assistantMessage.id,
+          model: "model",
+          responseBlocks: [
+            { type: "thinking", thinking: "思考の目印" },
+            { type: "text", content },
+          ],
+          toolUses: [
+            {
+              id: "call",
+              name: question ? "ask_user" : "get_scene",
+              input: { text: "引数の目印" },
+            },
+          ],
+        }),
+      ).resolves.toBe("recorded");
+      if (question) {
+        await expect(
+          recorder.recordCheckpointCut(turn, {
+            kind: "question",
+            toolUseId: "call",
+            spec: {
+              questions: [
+                {
+                  question: "質問の目印",
+                  kind: "text",
+                  options: [],
+                  allowFreeText: true,
+                },
+              ],
+            },
+          }),
+        ).resolves.toBe("recorded");
+        const executionId = "response";
+        const resolution = recorder.resolveRun({ ...turn, executionId });
+        if (resolution.kind !== "recorded")
+          throw new Error("質問の回がありません");
+        const state = JSON.parse(
+          await native.agentRunReadResumeState!({ runId }),
+        );
+        expect(state.checkpoint.phase).toBe("question");
+        const waiting = await resolution.transact(async (expectedVersion) =>
+          JSON.parse(
+            await native.agentRunOpenQuestion!({
+              runId,
+              expectedVersion,
+              executionId,
+              interactionId: "question",
+              toolCallId: "call",
+              argsDigest: state.ledger[0].argsDigest,
+              request: "質問の目印",
+            }),
+          ),
+        );
+        expect(waiting.status).toBe("waiting_user");
+      } else await saveAssistantMessage(invoke, scope.chatSessionId, "");
+      await expect(
+        invoke(AGENT_RUN_NOTIFY_COMMAND, {
+          ...notification,
+          event: "closed",
+          word: "project_switch",
+        } satisfies AgentRunNotifyRequest),
+      ).resolves.toEqual(ok({ status: "recorded" }));
+      const status = await invoke(interruptedStatus, scope);
+      if (!status.ok) throw new Error("状態を読み込めません");
+      const run = status.value as AgentRunInterruptedStatus;
+      expect(run).toMatchObject({
+        status: "found",
+        runId,
+        runStatus: "interrupted",
+        waitingFor: question ? "user_question" : null,
+      });
+      await expect(
+        invoke(interruptedContent, {
+          ...scope,
+          runId,
+          expectedVersion: run.version,
+        }),
+      ).resolves.toEqual(
+        ok({
+          status: "found",
+          next: "discard",
+          scope: "user_and_assistant",
+          userMessage: { ...userMessage, mentionedSceneIds: [] },
+          assistantMessage: { ...assistantMessage, content },
+        }),
+      );
+      vi.stubGlobal("window", { grimodex: { shell: "electron", invoke } });
+      const module = "@/application/chat/agentRunPreservation";
+      const { preserveInterruptedRun } = await import(
+        /* @vite-ignore */ module
+      );
+      await expect(
+        preserveInterruptedRun({
+          request: scope,
+          run,
+          confirmed: true,
+          confirmedScope: "user_and_assistant",
+          canWrite: () => true,
+          canConfirmSavedUser: () => true,
+          refresh: async () => "none",
+          showMessages: vi.fn(),
+        }),
+      ).resolves.toBe(true);
+      await expect(
+        invoke("db_execute", {
+          sql: "SELECT id, role, content, metadata, created_at FROM chat_messages WHERE session_id = ? ORDER BY created_at",
+          params: [scope.chatSessionId],
+          method: "all",
+        }),
+      ).resolves.toEqual(
+        ok({
+          rows: [
+            {
+              id: userMessage.id,
+              role: "user",
+              content: userMessage.content,
+              metadata: null,
+              created_at: userMessage.createdAt,
+            },
+            {
+              id: assistantMessage.id,
+              role: "assistant",
+              content,
+              metadata: '{"stopped":true}',
+              created_at: assistantMessage.createdAt,
+            },
+          ],
+        }),
+      );
+      expect(
+        JSON.parse(await native.agentRunGetRunView!({ runId })),
+      ).toMatchObject({ status: "discarded", checkpointBytes: 0 });
+    },
+  );
   it.each([
     {
       name: "発言が未保存なら終端せず、保存後に破棄する",
@@ -288,41 +489,9 @@ describe("実 Native と main IPC での中断回の保存と破棄", () => {
       historyCut: true,
     },
   ])("$name", async ({ savedBeforeInterrupt, historyCut }) => {
-    const { native, invoke, scope, runId } = await openFixture(true);
-    const { projectId, chatSessionId, expectedWorkspacePath } = scope;
-    await expect(
-      invoke("db_execute", {
-        sql: "INSERT INTO chat_sessions (id, project_id, title) VALUES (?, ?, ?)",
-        params: [chatSessionId, projectId, "中断する会話"],
-        method: "run",
-      }),
-    ).resolves.toEqual(ok({ rows: [] }));
-    if (historyCut)
-      await saveUserMessage(invoke, chatSessionId, earlierMessage);
-    const notification = { projectId, expectedWorkspacePath, operationId };
-    const start = {
-      ...notification,
-      event: "start",
-      chatSessionId,
-      userMessageId: userMessage.id,
-      assistantMessageId: "assistant-message",
-      userMessage: userMessage.content,
-      w0: {
-        userCreatedAt: userMessage.createdAt,
-        assistantCreatedAt: "2026-12-03T03:00:00.001Z",
-        turn: {
-          activeSceneId: null,
-          effectiveSceneId: null,
-          mentionedSceneIds: [],
-          mentionedCodexIds: [],
-          commandInstruction: null,
-        },
-        limits: { tokenBudget: 19_200, maxToolCalls: 12, maxUserQuestions: 8 },
-      },
-    } satisfies AgentRunNotifyRequest;
-    await expect(invoke(AGENT_RUN_NOTIFY_COMMAND, start)).resolves.toEqual(
-      ok({ status: "recorded" }),
-    );
+    const { native, invoke, scope, runId, notification } =
+      await startRun(historyCut);
+    const { chatSessionId } = scope;
     if (savedBeforeInterrupt) await saveUserMessage(invoke, chatSessionId);
     await expect(
       invoke(AGENT_RUN_NOTIFY_COMMAND, {
@@ -440,42 +609,8 @@ describe("実 Native と main IPC での中断回の保存と破棄", () => {
       phase: "saved_pending_discard",
     },
   ])("$name", async ({ content, metadata, phase }) => {
-    const { invoke, scope, runId } = await openFixture(true);
-    const { projectId, chatSessionId, expectedWorkspacePath } = scope;
-    await expect(
-      invoke("db_execute", {
-        sql: "INSERT INTO chat_sessions (id, project_id, title) VALUES (?, ?, ?)",
-        params: [chatSessionId, projectId, "中断する会話"],
-        method: "run",
-      }),
-    ).resolves.toEqual(ok({ rows: [] }));
-    const notification = { projectId, expectedWorkspacePath, operationId };
-    await expect(
-      invoke(AGENT_RUN_NOTIFY_COMMAND, {
-        ...notification,
-        event: "start",
-        chatSessionId,
-        userMessageId: userMessage.id,
-        assistantMessageId: assistantMessage.id,
-        userMessage: userMessage.content,
-        w0: {
-          userCreatedAt: userMessage.createdAt,
-          assistantCreatedAt: assistantMessage.createdAt,
-          turn: {
-            activeSceneId: null,
-            effectiveSceneId: null,
-            mentionedSceneIds: [],
-            mentionedCodexIds: [],
-            commandInstruction: null,
-          },
-          limits: {
-            tokenBudget: 19_200,
-            maxToolCalls: 12,
-            maxUserQuestions: 8,
-          },
-        },
-      } satisfies AgentRunNotifyRequest),
-    ).resolves.toEqual(ok({ status: "recorded" }));
+    const { invoke, scope, runId, notification } = await startRun();
+    const { chatSessionId } = scope;
     await saveUserMessage(invoke, chatSessionId);
     await saveAssistantMessage(invoke, chatSessionId, content, metadata);
     await expect(

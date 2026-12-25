@@ -54,7 +54,7 @@ fn fresh_and_v53_converge_without_mutating_existing_rows() -> anyhow::Result<()>
     db.migrate()?;
     assert_eq!(
         db.with_conn(version_and_total_changes)?,
-        (56, changes_before)
+        (grimodex_core::SCHEMA_VERSION, changes_before)
     );
     assert_eq!(
         db.with_conn(inspect_connection)?,
@@ -116,7 +116,10 @@ fn v53_upgrade_rolls_back_partial_creation_and_can_retry() -> anyhow::Result<()>
         Ok(())
     })?;
     db.migrate()?;
-    assert_eq!(db.with_conn(version_and_total_changes)?.0, 56);
+    assert_eq!(
+        db.with_conn(version_and_total_changes)?.0,
+        grimodex_core::SCHEMA_VERSION
+    );
     Ok(())
 }
 
@@ -169,7 +172,10 @@ fn v53_upgrade_rolls_back_when_a_write_clock_trigger_fails() -> anyhow::Result<(
         Ok(())
     })?;
     db.migrate()?;
-    assert_eq!(db.with_conn(version_and_total_changes)?.0, 56);
+    assert_eq!(
+        db.with_conn(version_and_total_changes)?.0,
+        grimodex_core::SCHEMA_VERSION
+    );
     assert_eq!(
         db.with_conn(clock_triggers)?.len(),
         triggers_before.len() + 12 // v54 と v56 の各 2 表に 3 本ずつ
@@ -190,7 +196,10 @@ fn current_marker_requires_both_v54_tables_and_exact_index() -> anyhow::Result<(
         db.with_conn(|conn| {
             assert!(has_current_schema_checkpoint_invariants(conn)?);
             conn.execute_batch(&ddl)?;
-            assert_eq!(version_and_total_changes(conn)?.0, 56);
+            assert_eq!(
+                version_and_total_changes(conn)?.0,
+                grimodex_core::SCHEMA_VERSION
+            );
             assert!(!has_current_schema_checkpoint_invariants(conn)?);
             Ok(())
         })?;
