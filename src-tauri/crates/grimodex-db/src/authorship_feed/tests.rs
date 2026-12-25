@@ -147,7 +147,8 @@ fn h2_created_entry_has_continuous_head_without_writing() {
         assert_eq!(state, FeedHeadState::Continuous);
         assert_eq!(after, before);
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
 }
 
 #[test]
@@ -155,7 +156,8 @@ fn h3_changed_snapshot_has_broken_head_without_writing() {
     let db = db();
     project(&db);
     create_entry(&db, "entry-a");
-    db.with_conn(|conn| update_content(conn, "entry-a", "outside")).unwrap();
+    db.with_conn(|conn| update_content(conn, "entry-a", "outside"))
+        .unwrap();
     db.with_conn(|conn| {
         let before: i64 = conn.query_row("SELECT total_changes()", [], |row| row.get(0))?;
         let state = read_feed_head_state(
@@ -167,7 +169,8 @@ fn h3_changed_snapshot_has_broken_head_without_writing() {
         assert_eq!(state, FeedHeadState::Broken);
         assert_eq!(after, before);
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
 }
 
 #[test]

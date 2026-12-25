@@ -47,11 +47,33 @@ pub(crate) enum FeedHeadState {
 }
 
 pub(crate) fn read_feed_head_state(
-    _conn: &rusqlite::Connection,
-    _project_id: &str,
-    _object_key: &serde_json::Value,
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    object_key: &serde_json::Value,
 ) -> anyhow::Result<FeedHeadState> {
-    anyhow::bail!("not implemented")
+    let identity = crate::canonical_feed_snapshots::object_key_identity(object_key)?;
+    let Some(head) = previous_event_after_state(conn, project_id, &identity)? else {
+        return Ok(FeedHeadState::Absent);
+    };
+    let snapshot = crate::canonical_feed_snapshots::canonical_snapshot_for_object_key(
+        conn, project_id, object_key,
+    )?
+    .ok_or_else(|| anyhow::anyhow!("feed object has no canonical snapshot"))?;
+    let version = snapshot.get("version").and_then(Value::as_i64);
+    let digest = narrative_snapshot_digest(&snapshot)?;
+    Ok(if feed_head_matches_snapshot(head, version, &digest) {
+        FeedHeadState::Continuous
+    } else {
+        FeedHeadState::Broken
+    })
+}
+
+fn feed_head_matches_snapshot(
+    head: (Option<i64>, Option<String>),
+    version: Option<i64>,
+    digest: &str,
+) -> bool {
+    head == (version, Some(digest.to_owned()))
 }
 
 pub(crate) fn write_and_append_feed_updates_in_tx(
@@ -133,7 +155,7 @@ pub(crate) fn write_and_append_feed_updates_in_tx(
             continue;
         };
         anyhow::ensure!(
-            head == (target.before_version, Some(target.before_digest.clone())),
+            feed_head_matches_snapshot(head, target.before_version, &target.before_digest),
             "projected change does not continue from the feed head"
         );
         events.push(NarrativeChangeEventInput {
