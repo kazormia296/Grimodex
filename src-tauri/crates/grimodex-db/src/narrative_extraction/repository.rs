@@ -4851,6 +4851,7 @@ pub fn get_run_review_bundle(
         ensure_run_project(conn, &run_id, &project_id)?;
         let current_chronicle_spec =
             current_chronicle_run_spec_for_run(conn, &project_id, &run_id)?;
+        let d4_run = super::d4_save_check::review_run(conn, &run_id)?;
         let typed_relation_set_count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM narrative_proposal_sets
               WHERE run_id = ?1 AND project_id = ?2 AND set_kind = ?3",
@@ -5031,6 +5032,18 @@ pub fn get_run_review_bundle(
                           AND r.proposal_id = p.id
                   WHERE p.proposal_set_id = ?1
                   ORDER BY p.created_at ASC, p.id ASC"
+            } else if d4_run {
+                "SELECT p.id, p.proposal_set_id, p.proposal_key, p.kind, p.status,
+                        r.payload_json AS payload_json, p.current_revision_id, p.created_at,
+                        p.updated_at, r.origin_kind,
+                        r.reconciliation_envelope_digest,
+                        r.reconciliation_envelope_json
+                   FROM narrative_proposals p
+                   INNER JOIN narrative_proposal_revisions r
+                           ON r.id = p.current_revision_id
+                          AND r.proposal_id = p.id
+                  WHERE p.proposal_set_id = ?1
+                  ORDER BY p.created_at ASC, p.id ASC"
             } else {
                 "SELECT p.id, p.proposal_set_id, p.proposal_key, p.kind, p.status,
                         p.payload_json, p.current_revision_id, p.created_at,
@@ -5095,6 +5108,16 @@ pub fn get_run_review_bundle(
                 drop(envelopes);
                 #[cfg(test)]
                 super::review_bundle_snapshot_tests::after_candidates_before_application_reads();
+            } else if d4_run {
+                let persisted_count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM narrative_proposals WHERE proposal_set_id = ?1",
+                    params![proposal_set_id],
+                    |row| row.get(0),
+                )?;
+                anyhow::ensure!(
+                    rows.len() == persisted_count as usize,
+                    "NEX_D4_RESUME_REVISION_INCONSISTENT: proposals"
+                );
             }
 
             for proposal in &mut rows {

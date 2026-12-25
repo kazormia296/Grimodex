@@ -309,7 +309,11 @@ function installBridge() {
         const reply = h.holdReply;
         h.holdReply = null;
         if (reply) await reply;
-        return { ok: true, value: null };
+        // 返事には、実際の書込みと同じく、この書込みが作った版を添える。
+        return {
+          ok: true,
+          value: { entityId: phaseId, version: version + 1 },
+        };
       }
       if (cmd === "timelapse_append_batch") {
         return { ok: true, value: { tailSequence: 1 } };

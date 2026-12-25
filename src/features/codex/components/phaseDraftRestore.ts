@@ -6,6 +6,7 @@
 import { useCallback, useEffect, useRef } from "react";
 import i18next from "i18next";
 import { toast } from "sonner";
+import { summaryLF } from "@/../electron/shared/summaryDocument";
 import {
   holdDetachedDraft,
   takeDetachedDraft,
@@ -98,19 +99,26 @@ export function requestPhaseChoice(entryId: string, phaseId: string) {
   });
 }
 
-/** 書けた下書きを外す。書く間に打ち足された下書きは、書けた値を土台にする。 */
+/**
+ * 書けた下書きを外す。書く間に打ち足された下書きは `nextBase`（不明なら undefined）を土台にする。
+ * 打ち直しは改行の形を除いて比べる（欄の値は LF、写した文は CRLF のことがある）。
+ */
 export function settlePhaseDraft(
   drafts: Map<string, PhaseDraft>,
   phaseId: string,
   draft: PhaseDraft,
   snapshot: PhaseDraft,
+  nextBase: string | null | undefined,
 ): void {
   if (drafts.get(phaseId) !== draft) return;
   if (draft.value === snapshot.value && draft.edits === snapshot.edits) {
     drafts.delete(phaseId);
   } else {
-    draft.retyped = draft.value === snapshot.value;
-    draft.base = snapshot.value;
+    draft.retyped =
+      nextBase === undefined
+        ? true
+        : summaryLF(draft.value) === summaryLF(snapshot.value);
+    draft.base = nextBase;
     delete draft.keptBase;
   }
 }

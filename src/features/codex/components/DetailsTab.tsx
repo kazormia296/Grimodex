@@ -11,6 +11,7 @@ import { toast } from "sonner";
 import { ChevronDown, ChevronRight, ExternalLink, Wand2 } from "lucide-react";
 import type { CodexEntry } from "../api";
 import {
+  summaryDisplay,
   summaryLF,
   summaryPlainOrNull,
 } from "@/../electron/shared/summaryDocument";
@@ -24,7 +25,10 @@ import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
-import { writtenVersionOf } from "@/features/codex/writtenVersion";
+import {
+  returnedWrittenVersionOf,
+  writtenVersionOf,
+} from "@/features/codex/writtenVersion";
 import { getPhase, type CodexEntryPhase } from "../phaseApi";
 import { PhaseCopyHint, PhaseCopyNotice } from "./PhaseCopyNotice";
 import { usePhaseCopyGate } from "./usePhaseCopyGate";
@@ -478,13 +482,22 @@ export function DetailsTab({
           }
           // 読み直した版は間の外の書込みを含みうる。この書込みが作った版を持つ。
           const written = writtenVersionOf(updated);
+          // 概要は、書込みの版が読み直した行と合わなければ土台を不明にする（次の照合は帯を出す）。
+          const nextBase =
+            field === "summary" &&
+            (returnedWrittenVersionOf(updated) === undefined ||
+              returnedWrittenVersionOf(updated) !== updated.version)
+              ? undefined
+              : field === "summary"
+                ? updated.summaryOverride
+                : snapshot.value;
           if (
             drafts.get(phaseId) === draft &&
             shownPhaseIdRef.current === phaseId
           ) {
-            phaseBasesRef.current[field] = snapshot.value;
+            phaseBasesRef.current[field] = nextBase;
           }
-          settlePhaseDraft(drafts, phaseId, draft, snapshot);
+          settlePhaseDraft(drafts, phaseId, draft, snapshot, nextBase);
           const documentKey: DocumentKey = {
             kind: "codex",
             id: updated.entryId,
@@ -926,11 +939,12 @@ export function DetailsTab({
       const draft = drafts.get(phaseSessionId);
       if (!draft) continue;
       delete draft.needsChoice;
-      if (
-        draft.copyChoice !== "pending" &&
-        draft.value === draft.base &&
-        !draft.retyped
-      ) {
+      const sameAsBase =
+        drafts === pendingPhaseSummariesRef.current
+          ? typeof draft.base === "string" &&
+            summaryDisplay(draft.base) === summaryLF(draft.value)
+          : draft.value === draft.base;
+      if (draft.copyChoice !== "pending" && sameAsBase && !draft.retyped) {
         drafts.delete(phaseSessionId);
       } else {
         draft.keptBase = keptBase;
@@ -1109,11 +1123,23 @@ export function DetailsTab({
     if (draft) {
       draft.value = value;
       // 打って土台へ戻した欄も、打ち直しとして数える。
-      if (value === draft.base) draft.retyped = true;
+      const sameAsBase =
+        field === "summary"
+          ? typeof draft.base === "string" &&
+            summaryDisplay(draft.base) === summaryLF(value)
+          : value === draft.base;
+      if (sameAsBase) draft.retyped = true;
     } else {
+      const base = phaseBasesRef.current[field];
+      const sameAsBase =
+        field === "summary"
+          ? typeof base === "string" &&
+            summaryDisplay(base) === summaryLF(value)
+          : value === base;
       draft = {
         value,
-        base: phaseBasesRef.current[field],
+        base,
+        ...(sameAsBase ? { retyped: true } : {}),
         copyChoice: choice ?? "notRequired",
       };
       drafts.set(phaseId, draft);

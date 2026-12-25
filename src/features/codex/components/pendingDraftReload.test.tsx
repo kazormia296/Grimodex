@@ -629,7 +629,10 @@ describe("段階の詳細欄の読み直し", () => {
           ...data,
           version: persistedPhase.version + 1,
         };
-        return persistedPhase;
+        return attachWrittenVersion(
+          { ...persistedPhase },
+          persistedPhase.version,
+        );
       });
     });
     const externalWrite = () => {
