@@ -75,6 +75,16 @@ let newEntryQueue: Promise<unknown> = Promise.resolve();
 /** 複製の保存待ちの間の項目。同じ項目の複製は重ねない。 */
 const duplicatingIds = new Set<string>();
 
+/** 項目が、タグの絞り込みに入るか。絞り込みが空なら、どの項目も入る。 */
+function matchesTagFilter(
+  entry: Pick<CodexEntry, "tagsCache">,
+  selectedTags: ReadonlySet<string>,
+): boolean {
+  if (selectedTags.size === 0) return true;
+  const tags = parseTags(entry.tagsCache).map((t) => t.name);
+  return [...selectedTags].some((tag) => tags.includes(tag));
+}
+
 function runNewEntryInOrder<T>(task: () => Promise<T>): Promise<T> {
   const run = newEntryQueue.then(task, task);
   newEntryQueue = run.catch(() => undefined);
@@ -781,10 +791,7 @@ export function CodexManagementPanel({
   // S1: tag-filtered entries
   const tagFilteredEntries = useMemo(() => {
     if (selectedTags.size === 0) return entries;
-    return entries.filter((e) => {
-      const tags = parseTags(e.tagsCache).map((t) => t.name);
-      return [...selectedTags].some((tag) => tags.includes(tag));
-    });
+    return entries.filter((e) => matchesTagFilter(e, selectedTags));
   }, [entries, selectedTags]);
 
   // Sorted entries (client-side, only for non-category sorts)
@@ -1022,15 +1029,17 @@ export function CodexManagementPanel({
           setActiveDetailTab("details");
           setSelectedEntry(newEntry);
           if (isStackMode) setShowDetail(true);
-        } else if (selectedTags.size > 0) {
-          setSelectedTags(new Set());
         }
+        // タグの絞り込みで写しが隠れる時だけ外す。保存を待つ間に変えた絞り込みで判定する。
+        setSelectedTags((prev) =>
+          matchesTagFilter(newEntry, prev) ? prev : new Set(),
+        );
         setScrollToEntryId(newEntry.id);
       } finally {
         duplicatingIds.delete(id);
       }
     },
-    [create, isStackMode, selectedTags, setSelectedEntry, t],
+    [create, isStackMode, setSelectedEntry, t],
   );
 
   const handleFindInScenes = useCallback(

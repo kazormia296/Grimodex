@@ -1360,6 +1360,70 @@ describe("CodexManagementPanel", () => {
       expect(input).toHaveValue("アリス続き");
     });
 
+    it.each([
+      { label: "詳細欄に入力中", typing: true },
+      { label: "入力していない", typing: false },
+    ])(
+      "押した後に絞り込んで写しが隠れる時は、絞り込みを外して写しを出す（$label）",
+      async ({ typing }) => {
+        const entry = { ...mockEntries[0], tagsCache: '["札"]' };
+        const copyRow = { ...entry, id: "copy", name: "写し", tagsCache: null };
+        mockListCodexEntries.mockResolvedValue([entry]);
+        vi.mocked(getCodexEntry).mockResolvedValue(entry);
+        let finishCreate!: () => void;
+        mockCreateCodexEntry.mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finishCreate = () => resolve(copyRow);
+            }),
+        );
+        const user = userEvent.setup();
+        render(<CodexManagementPanel />);
+        await user.click(await screen.findByTestId("codex-entry-codex-1"));
+        await openMenu();
+        await clickMenu("entry-context-menu-duplicate");
+        await waitFor(() => expect(mockCreateCodexEntry).toHaveBeenCalled());
+        // 押した後・完了前に絞り込んでから、完了を待つ。
+        await user.click(screen.getByTestId("codex-tag-filter-札"));
+        if (typing) {
+          await user.type(screen.getByTestId("codex-detail-name"), "続き");
+        }
+        finishCreate();
+        expect(
+          await screen.findByTestId("codex-entry-copy"),
+        ).toBeInTheDocument();
+      },
+    );
+
+    it("押した後に絞り込んでも写しが見える時は、絞り込みをそのまま保つ", async () => {
+      const entry = { ...mockEntries[0], tagsCache: '["札"]' };
+      const other = { ...entry, id: "codex-2", name: "ボブ", tagsCache: null };
+      const copyRow = { ...entry, id: "copy", name: "写し" };
+      mockListCodexEntries.mockResolvedValue([entry, other]);
+      vi.mocked(getCodexEntry).mockResolvedValue(entry);
+      let finishCreate!: () => void;
+      mockCreateCodexEntry.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishCreate = () => resolve(copyRow);
+          }),
+      );
+      const user = userEvent.setup();
+      render(<CodexManagementPanel />);
+      await user.click(await screen.findByTestId("codex-entry-codex-1"));
+      expect(screen.getByTestId("codex-entry-codex-2")).toBeInTheDocument();
+      await openMenu();
+      await clickMenu("entry-context-menu-duplicate");
+      await waitFor(() => expect(mockCreateCodexEntry).toHaveBeenCalled());
+      // 押した後・完了前に絞り込む。写しは札を持つので、札のない項目は隠れたまま。
+      await user.click(screen.getByTestId("codex-tag-filter-札"));
+      expect(screen.queryByTestId("codex-entry-codex-2")).toBeNull();
+      await user.type(screen.getByTestId("codex-detail-name"), "続き");
+      finishCreate();
+      expect(await screen.findByTestId("codex-entry-copy")).toBeInTheDocument();
+      expect(screen.queryByTestId("codex-entry-codex-2")).toBeNull();
+    });
+
     it.each(["作品", "作業場"])(
       "段階の読込中に%sが変わった場合は作らない",
       async (scope) => {
