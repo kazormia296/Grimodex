@@ -11,7 +11,7 @@ import {
   type useAutoSave,
 } from "@/hooks/useAutoSave";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
-import { readStoredBody } from "@/features/editor/document/readStoredBody";
+import { canonicalStoredBody } from "@/features/editor/document/storedBodyCompare";
 import {
   detailDraftKey,
   type DetailDraftSource,
@@ -38,15 +38,13 @@ function storedText(row: Texts, field: CodexTextField): string {
 }
 
 /**
- * メモの欄は doc の JSON を返す。保存が平文（CRLF を含む）や空でも、打って戻した欄を
- * 手元の変更に数えないように、比べる時だけ両方を欄が読む doc にそろえる。保存する文は
- * 変えない。
+ * 本文とメモの欄は doc の JSON を返す。保存が平文（CRLF を含む）や空、AI・MCP の形でも、
+ * 打って戻した欄を手元の変更に数えないように、比べる時だけ共通の判定（storedBodyCompare）
+ * で同じ形にそろえる。保存する文は変えない。
  */
 function comparable(field: CodexTextField, text: string): string {
-  if (field !== "notes") return text;
-  return JSON.stringify(
-    readStoredBody(text) || { type: "doc", content: [{ type: "paragraph" }] },
-  );
+  if (field === "summary") return text;
+  return canonicalStoredBody(text);
 }
 
 export interface CodexDraftBase {

@@ -14,7 +14,9 @@ import {
   summaryDisplay,
   summaryDocFromPlain,
 } from "@/../electron/shared/summaryDocument";
+import { agentMarkdownToProseMirrorJson } from "@/../electron/shared/agentMarkdownToProseMirror";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { markCodexContentAsAi } from "@/features/agent-writes/codex";
 import { codexEntries } from "@/db/schema";
 import { useAttributionStore } from "@/features/attribution/attributionStore";
 import * as chat from "@/features/chat/chatApi";
@@ -25,6 +27,7 @@ import {
   flushAllAutoSaves,
   hasAnyPendingOrFailedAutoSave,
 } from "@/hooks/useAutoSave";
+import { prosemirrorToText } from "@/lib/prosemirror";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import type { CodexEntry } from "../api";
 import { useCodexStore } from "../codexStore";
@@ -95,6 +98,7 @@ let row: CodexEntry;
 let failed = false;
 const writes: string[] = [];
 const notes: string[] = [];
+const bodies: string[] = [];
 const generate = vi.spyOn(chat, "generateSynopsisFromContent");
 
 // 保存後の行はキーの順・既定値の省略が送信値と異なる。
@@ -136,7 +140,7 @@ beforeEach(() => {
     updatedAt: "2026-01-01",
   };
   failed = false;
-  writes.length = notes.length = 0;
+  writes.length = notes.length = bodies.length = 0;
   generate.mockReset();
   publishCurrentProjectId(row.projectId);
   setCurrentWorkspaceIdentity({ path: "/summary.gdx", openRevision: 1 });
@@ -155,7 +159,12 @@ beforeEach(() => {
       command: string,
       args: {
         sql?: string;
-        payload?: { summary?: string; notes?: string; baseVersion: number };
+        payload?: {
+          summary?: string;
+          content?: string | null;
+          notes?: string;
+          baseVersion: number;
+        };
       },
     ) => {
       if (command === "db_execute") {
@@ -171,8 +180,9 @@ beforeEach(() => {
         };
       }
       if (command !== "codex_update") return { ok: true, value: [] };
-      const { summary, notes: memo, baseVersion } = args.payload!;
+      const { summary, content, notes: memo, baseVersion } = args.payload!;
       if (summary !== undefined) writes.push(summary);
+      if (content !== undefined) bodies.push(content ?? "");
       if (memo !== undefined) notes.push(memo);
       if (failed || baseVersion !== row.version)
         return { ok: false, error: "not saved" };
@@ -180,6 +190,7 @@ beforeEach(() => {
         ...row,
         summary: summary === undefined ? row.summary : stored(summary),
         notes: memo ?? row.notes,
+        content: content === undefined ? row.content : (content ?? ""),
         version: row.version + 1,
       };
       return {
@@ -370,10 +381,15 @@ it("保存先が平文だけの古い形なら、出典が分からないだけ�
 });
 
 // メモの欄は doc の JSON を返すので、保存が平文や空でも同じ文書として比べる。
+/** 表示中の本文かメモの欄。 */
+const miniEditor = () =>
+  (
+    document.querySelector(
+      '[data-testid="codex-content-editor"] .ProseMirror',
+    ) as HTMLElement & { editor: Editor }
+  ).editor;
 function editNotes(undo: boolean) {
-  const { editor } = document.querySelector(
-    '[data-testid="codex-content-editor"] .ProseMirror',
-  ) as HTMLElement & { editor: Editor };
+  const editor = miniEditor();
   act(() => {
     editor.commands.insertContentAt(editor.state.doc.content.size - 1, "追");
   });
@@ -382,14 +398,15 @@ function editNotes(undo: boolean) {
       editor.commands.undo();
     });
 }
-async function keepAfterOutsideNotes() {
-  row = { ...row, notes: "外の変更", version: 2 };
+async function keepAfterOutside(patch: Partial<CodexEntry>) {
+  row = { ...row, ...patch, version: 2 };
   showConflict();
   await choose("keep");
   await act(async () => {
     await flushAllAutoSaves();
   });
 }
+const keepAfterOutsideNotes = () => keepAfterOutside({ notes: "外の変更" });
 
 it.each(["甲\r\n乙", "甲\n乙", null])(
   "メモを打って戻しただけなら、「保持」で外の値を古い文で上書きしない（%#）",
@@ -429,6 +446,194 @@ it("打ったままのメモは、「保持」で今までどおり書く", asyn
   editNotes(false);
   await keepAfterOutsideNotes();
   expect(notes.map(summaryDisplay)).toEqual(["甲\n乙追"]);
+});
+
+// 本文の欄も doc の JSON を返す。保存の形が欄の書く形と違っても、同じ文書として比べる。
+const aiBody = (markdown: string) =>
+  markCodexContentAsAi(agentMarkdownToProseMirrorJson(markdown), {
+    chatMessageId: "msg-1",
+  });
+// grimodex-mcp の Markdown の変換に、agent_writes が出典の印を足した形。
+const mcpAttrs = {
+  source: "ai",
+  model: null,
+  timestamp: "2026-12-25T00:00:00.000000000+00:00",
+  chatMessageId: null,
+  traceId: null,
+};
+const mcpBody = doc(text("甲", mcpAttrs));
+// 同じ本文を欄が書いた形：属性を全部持ち、順も違う。
+const mcpShown = JSON.stringify({
+  type: "doc",
+  content: [
+    {
+      type: "paragraph",
+      attrs: { lintDisabled: null },
+      content: [
+        text("甲", {
+          ...attrs("ai"),
+          ...mcpAttrs,
+          toolName: null,
+          toolVersion: null,
+          originalLength: null,
+        }),
+      ],
+    },
+  ],
+});
+const shownBody = () => JSON.stringify(miniEditor().getJSON());
+/** 実際の打鍵と同じく、末尾に打つ。 */
+function typeInBody() {
+  act(() => {
+    miniEditor().commands.focus("end");
+    miniEditor().commands.insertContent("追");
+  });
+}
+/** 打った 1 文字を、消すか元に戻すで戻す。 */
+function revertBody(how: "消す" | "undo") {
+  const editor = miniEditor();
+  act(() => {
+    if (how === "undo") {
+      editor.commands.undo();
+      return;
+    }
+    const { from } = editor.state.selection;
+    editor.commands.deleteRange({ from: from - 1, to: from });
+  });
+}
+
+it.each(
+  [
+    "甲\n乙",
+    "甲\r\n乙",
+    aiBody("甲"),
+    // 末尾が段落でない本文。欄は打つと末尾に空の段落を足し、消しても残る。
+    aiBody("- 甲\n- 乙"),
+    aiBody("## 甲"),
+    mcpBody,
+    "{}",
+    '{"type":"doc","content":[]}',
+  ].flatMap((body) =>
+    (["消す", "undo"] as const).map((how) => [how, body] as const),
+  ),
+)(
+  "本文を打って %s で戻しただけなら、「保持」で外の値を古い文で上書きしない（%#）",
+  async (how, body) => {
+    row = { ...row, content: body };
+    render(detail());
+    typeInBody();
+    revertBody(how);
+    await keepAfterOutside({ content: "外の本文" });
+    expect(bodies).toEqual([]);
+    expect(row.content).toBe("外の本文");
+    expect(conflict()).toBeNull();
+  },
+);
+
+it.each(["甲\r\n乙", aiBody("- 甲\n- 乙"), "{}"])(
+  "打ったままの本文は、「保持」で欄の文をそのまま書く（%#）",
+  async (body) => {
+    row = { ...row, content: body };
+    render(detail());
+    typeInBody();
+    const typed = shownBody();
+    await keepAfterOutside({ content: "外の本文" });
+    expect(bodies).toEqual([typed]);
+  },
+);
+
+it.each(["甲", aiBody("- 甲")])(
+  "文があった本文を空にした操作は、「保持」で書く（%#）",
+  async (body) => {
+    row = { ...row, content: body };
+    render(detail());
+    act(() => {
+      miniEditor().commands.selectAll();
+      miniEditor().commands.deleteSelection();
+    });
+    const emptied = shownBody();
+    await keepAfterOutside({ content: "外の本文" });
+    expect(bodies).toEqual([emptied]);
+    expect(prosemirrorToText(row.content).trim()).toBe("");
+  },
+);
+
+it("本文の lint の無効化を切り替えた変更は、「保持」で書く", async () => {
+  row = { ...row, content: aiBody("甲") };
+  render(detail());
+  act(() => {
+    miniEditor().commands.updateAttributes("paragraph", {
+      lintDisabled: ["*"],
+    });
+  });
+  const toggled = shownBody();
+  expect(toggled).toContain('"lintDisabled":["*"]');
+  await keepAfterOutside({ content: "外の本文" });
+  expect(bodies).toEqual([toggled]);
+});
+
+async function leaveBodyDraft() {
+  const view = render(detail());
+  failed = true;
+  typeInBody();
+  await tick(2500);
+  await act(async () => view.unmount());
+  await tick();
+  bodies.length = 0;
+  failed = false;
+}
+async function reopenWith(content: string) {
+  row = { ...row, content, version: 2 };
+  render(detail());
+  await tick(2500);
+  // 競合で保存が止まると、待つ側は止まったと知らされる。ここでは衝突の表示を見る。
+  await act(async () => {
+    await flushAllAutoSaves().catch(() => undefined);
+  });
+}
+
+it.each([
+  ["甲\r\n乙", "甲\n乙"],
+  [mcpBody, mcpShown],
+])(
+  "戻した本文の下書きは、保存先の形だけが違っても競合にせず書く（%#）",
+  async (body, moved) => {
+    row = { ...row, content: body };
+    await leaveBodyDraft();
+    await reopenWith(moved);
+    expect(conflict()).toBeNull();
+    expect(bodies).toHaveLength(1);
+    expect(prosemirrorToText(bodies[0])).toContain("追");
+  },
+);
+
+it.each([
+  ["甲\n乙", "甲\n丙"],
+  ["甲", aiBody("甲")],
+])(
+  "戻した本文の下書きは、保存先の文か出典の印が違えば競合にして書かない（%#）",
+  async (body, moved) => {
+    row = { ...row, content: body };
+    await leaveBodyDraft();
+    await reopenWith(moved);
+    expect(conflict()).toBeVisible();
+    expect(bodies).toEqual([]);
+    expect(row.content).toBe(moved);
+  },
+);
+
+it("打って戻して保持した後に打ち足すと、保存先と照合して知らせ、外の値を残す", async () => {
+  row = { ...row, content: "甲\r\n乙" };
+  render(detail());
+  typeInBody();
+  revertBody("undo");
+  await keepAfterOutside({ content: "外の本文" });
+  expect(conflict()).toBeNull();
+  typeInBody();
+  await tick(2500);
+  expect(bodies).toEqual([]);
+  expect(conflict()).toBeVisible();
+  expect(row.content).toBe("外の本文");
 });
 
 function mockSummaryRead(reject: () => boolean) {
