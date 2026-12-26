@@ -936,6 +936,13 @@ mod tool_route_tests {
         server: GrimodexServer,
         requests: impl IntoIterator<Item = (String, Arguments)>,
     ) -> Vec<(String, CallOutcome)> {
+        call_tool_requests_with_project_id(server, requests).await.0
+    }
+
+    async fn call_tool_requests_with_project_id(
+        server: GrimodexServer,
+        requests: impl IntoIterator<Item = (String, Arguments)>,
+    ) -> (Vec<(String, CallOutcome)>, String) {
         let (server_io, _client_io) = tokio::io::duplex(64 * 1024);
         let (server_read, server_write) = tokio::io::split(server_io);
         let server_transport =
@@ -974,8 +981,9 @@ mod tool_route_tests {
                 .await;
             outcomes.push((name, result));
         }
+        let project_id = running.service().project_id();
         running.cancel().await.expect("close test server");
-        outcomes
+        (outcomes, project_id)
     }
 
     fn codex_entry_count(db_path: &Path) -> i64 {
@@ -1358,16 +1366,14 @@ mod tool_route_tests {
         .expect("set current Off policy");
         drop(conn);
         let server = all_projects_server(&db_path, "p1").with_profile_paths(Some(profile_paths(&root, "switch-on")));
-        let outcome = call_tool_requests(
-            server.clone(),
+        let (outcomes, selected_project) = call_tool_requests_with_project_id(
+            server,
             [("select_project".to_string(), serde_json::json!({"project_id":"p2"}).as_object().unwrap().clone())],
         )
-        .await
-        .pop()
-        .expect("select_project outcome")
-        .1;
+        .await;
+        let outcome = outcomes.into_iter().next().expect("select_project outcome").1;
         assert!(outcome.is_ok(), "target policy controls switching: {outcome:?}");
-        assert_eq!(server.project_id(), "p2", "successful switch selects target");
+        assert_eq!(selected_project, "p2", "successful switch selects target");
         std::fs::remove_dir_all(root).expect("remove test directory");
     }
 
@@ -1387,20 +1393,18 @@ mod tool_route_tests {
         .expect("set target Off policy");
         drop(conn);
         let server = all_projects_server(&db_path, "p1").with_profile_paths(Some(profile_paths(&root, "switch-off")));
-        let outcome = call_tool_requests(
-            server.clone(),
+        let (outcomes, selected_project) = call_tool_requests_with_project_id(
+            server,
             [("select_project".to_string(), serde_json::json!({"project_id":"p2"}).as_object().unwrap().clone())],
         )
-        .await
-        .pop()
-        .expect("select_project outcome")
-        .1;
+        .await;
+        let outcome = outcomes.into_iter().next().expect("select_project outcome").1;
         let error = outcome.expect_err("Off target is denied");
         let message = format!("{error:?} {error}");
         assert!(message.contains(super::AI_POLICY_OFF_DENIAL), "{message}");
         assert!(!message.contains("Secret Target Name"), "{message}");
         assert!(!message.contains("preset") && !message.contains("bodyWrite"), "{message}");
-        assert_eq!(server.project_id(), "p1", "denied switch preserves current project");
+        assert_eq!(selected_project, "p1", "denied switch preserves current project");
         std::fs::remove_dir_all(root).expect("remove test directory");
     }
 
@@ -1415,17 +1419,15 @@ mod tool_route_tests {
         .expect("set target Off policy");
         drop(conn);
         let server = all_projects_server(&db_path, "p1").with_profile_paths(Some(profile_paths(&root, "switch-enabled")));
-        let outcome = call_tool_requests(
-            server.clone(),
+        let (outcomes, selected_project) = call_tool_requests_with_project_id(
+            server,
             [("select_project".to_string(), serde_json::json!({"project_id":"p2"}).as_object().unwrap().clone())],
         )
-        .await
-        .pop()
-        .expect("select_project outcome")
-        .1;
+        .await;
+        let outcome = outcomes.into_iter().next().expect("select_project outcome").1;
         let error = outcome.expect_err("Off target is denied regardless of current policy");
         assert!(format!("{error:?} {error}").contains(super::AI_POLICY_OFF_DENIAL));
-        assert_eq!(server.project_id(), "p1", "denied switch preserves current project");
+        assert_eq!(selected_project, "p1", "denied switch preserves current project");
         std::fs::remove_dir_all(root).expect("remove test directory");
     }
 
