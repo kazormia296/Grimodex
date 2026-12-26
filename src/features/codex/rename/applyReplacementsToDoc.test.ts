@@ -173,6 +173,62 @@ describe("applyReplacementsToDoc", () => {
     ).toBe(0);
     editor.destroy();
   });
+
+  it("チェック項目の中の名前は置換し、画像をまたぐ一致は飛ばして画像を残す", () => {
+    const image = {
+      src: "data:image/png;base64,AAAA",
+      alt: "地図",
+      title: "港の地図",
+    };
+    const editor = editorWith({
+      type: "doc",
+      content: [
+        {
+          type: "taskList",
+          content: [
+            {
+              type: "taskItem",
+              attrs: { checked: true },
+              content: [
+                {
+                  type: "paragraph",
+                  content: [{ type: "text", text: "アキラの荷物" }],
+                },
+              ],
+            },
+          ],
+        },
+        {
+          type: "paragraph",
+          content: [
+            { type: "text", text: "アキ" },
+            { type: "image", attrs: image },
+            { type: "text", text: "ラ" },
+          ],
+        },
+      ],
+    });
+    const doc = editor.state.doc;
+    const spans = spansOf(doc, "アキラ");
+    expect(spans).toHaveLength(2);
+
+    const res = applyReplacementsToDoc(doc, spans, "アキト");
+
+    expect(res.applied).toBe(1);
+    expect(res.skipped).toBe(1);
+    expect(() => res.doc.check()).not.toThrow();
+    const taskItem = res.doc.firstChild?.firstChild;
+    expect(taskItem?.type.name).toBe("taskItem");
+    expect(taskItem?.attrs.checked).toBe(true);
+    expect(taskItem?.textContent).toBe("アキトの荷物");
+    const split = res.doc.child(1);
+    expect(split.childCount).toBe(3);
+    expect(split.child(0).text).toBe("アキ");
+    expect(split.child(1).type.name).toBe("image");
+    expect(split.child(1).attrs).toMatchObject(image);
+    expect(split.child(2).text).toBe("ラ");
+    editor.destroy();
+  });
 });
 
 describe("applyReplacementsToString", () => {

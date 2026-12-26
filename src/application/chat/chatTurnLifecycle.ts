@@ -157,6 +157,8 @@ export function captureRouteIsEligible(
     commandInstruction === undefined &&
     options?.overrideAgentMode === undefined &&
     !options?._replaceAssistantMessageId &&
+    // 保存済みの行を使い続ける回は capture しない（capture は行を新しく作る）。
+    !options?._sourceUserMessage &&
     !options?.relationPath &&
     !options?.mentionedSceneIds?.length &&
     !options?.mentionedCodexIds?.length,

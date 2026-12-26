@@ -35,7 +35,8 @@ test("Electron main の pipeline 試験（vitest.electron-native.config.ts）が
     {
       cwd: repoRoot,
       encoding: "utf8",
-      timeout: 600_000,
+      // 全件は手元で約 670 秒（pipeline spec の増加）。CI の上限 600 秒に当たらないよう 900 秒にする。
+      timeout: 900_000,
       maxBuffer: 64 * 1024 * 1024,
       // vitest は CI で色を付け、`Test Files` と件数の間に色の符号が入る
       // （hosted の GitHub Actions で実測）。色を止め、残っても照合の前に除く。
