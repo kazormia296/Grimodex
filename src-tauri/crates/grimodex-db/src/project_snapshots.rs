@@ -4981,6 +4981,89 @@ mod tests {
         Ok(())
     }
 
+    /// A Scene shown now with no link: a captured mark would leave it archived
+    /// and listed nowhere, so the restore keeps it active.
+    #[test]
+    fn entity_settings_link_unlinked_shown_scene_stays_listed() -> anyhow::Result<()> {
+        const AT: &str = "2026-12-24T00:00:00Z";
+        let db = fixture();
+        register_root(&db, "r");
+        set_link(&db, "t1", None, Some(AT));
+        create_project_snapshot(&db, empty_snapshot("s-unlinked"))?;
+        set_link(&db, "t1", None, None);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET content = ?1 WHERE id = 't1'",
+                [LINKED_BODY],
+            )?;
+            Ok(())
+        })?;
+        apply_project_snapshot_restore(
+            &db,
+            canonical_restore_payload(
+                &db,
+                "restore-unlinked",
+                "s-unlinked",
+                vec![RestoreScope::Body],
+            ),
+        )?;
+        db.with_conn(|conn| {
+            let rows = query_rows(
+                conn,
+                "SELECT source_uri, archived_at FROM tree_nodes WHERE id = 't1'",
+                &[],
+            )?;
+            assert_eq!(rows[0]["source_uri"], Value::Null);
+            assert_eq!(rows[0]["archived_at"], Value::Null);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// A Scene or folder shown now under a root that is not registered, with the
+    /// same body: the link goes, and the captured mark goes with it.
+    #[test]
+    fn entity_settings_link_unregistered_shown_row_stays_listed() -> anyhow::Result<()> {
+        const AT: &str = "2026-12-24T00:00:00Z";
+        const URI: &str = "external-root://other/a.md";
+        for node_type in ["scene", "folder"] {
+            let db = fixture();
+            register_root(&db, "r");
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE tree_nodes SET node_type = ?1 WHERE id = 't1'",
+                    [node_type],
+                )?;
+                Ok(())
+            })?;
+            set_link(&db, "t1", Some(URI), Some(AT));
+            let mut snapshot = empty_snapshot("s-unregistered");
+            snapshot.tree_rows[0].insert("node_type".to_owned(), json!(node_type));
+            create_project_snapshot(&db, snapshot)?;
+            set_link(&db, "t1", Some(URI), None);
+            apply_project_snapshot_restore(
+                &db,
+                canonical_restore_payload(
+                    &db,
+                    "restore-unregistered",
+                    "s-unregistered",
+                    vec![RestoreScope::Body],
+                ),
+            )?;
+            db.with_conn(|conn| {
+                let rows = query_rows(
+                    conn,
+                    "SELECT source_uri, archived_at FROM tree_nodes WHERE id = 't1'",
+                    &[],
+                )?;
+                assert_eq!(rows[0]["source_uri"], Value::Null, "{node_type}");
+                assert_eq!(rows[0]["archived_at"], Value::Null, "{node_type}");
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     /// The rows that a later rescan of the folder starts from: a Scene that keeps
     /// its link is active, under the registered root, with the restored body, and
     /// a Scene restored without its link is active with no link to scan.

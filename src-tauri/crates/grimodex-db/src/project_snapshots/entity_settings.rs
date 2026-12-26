@@ -453,6 +453,16 @@ fn clear_link(row: &mut RawRow) {
     row.insert("source_mtime".to_owned(), Value::Null);
 }
 
+/// A row shown now that the restore would archive without a usable link is
+/// restored active: an archived row without a link is in no list.
+fn clear_mark_without_link(current: Option<&RawRow>, restored: &mut RawRow) {
+    let shown_now = current.is_some_and(|current| !is_archived(current));
+    let unlinked = restored.get("source_uri").is_none_or(Value::is_null);
+    if shown_now && unlinked && is_archived(restored) {
+        restored.insert("archived_at".to_owned(), Value::Null);
+    }
+}
+
 /// Sets the link of every restored Tree row. Expects `archived_at` to hold the
 /// value taken for the restore; `detaches_link` may clear it.
 /// Returns how many Scenes had a link to take and are restored without it.
@@ -474,6 +484,7 @@ fn resolve_links(
         let current = live.get(&node_id);
         take_uri_pair(&mut insert.row, settings.tree.get(&node_id), current);
         let Some(uri) = insert.row.get("source_uri").and_then(Value::as_str) else {
+            clear_mark_without_link(current, &mut insert.row);
             continue;
         };
         let registered = under_registered_root(uri, &roots);
@@ -483,6 +494,7 @@ fn resolve_links(
         if detaches_link(current, &mut insert.row, registered) {
             clear_link(&mut insert.row);
         }
+        clear_mark_without_link(current, &mut insert.row);
     }
     resolve_uri_collisions(inserts, settings, live)?;
     Ok(linked_scenes
