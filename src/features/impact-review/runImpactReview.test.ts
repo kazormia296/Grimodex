@@ -5,7 +5,15 @@ import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 // --- module mocks ---------------------------------------------------------
 vi.mock("./snapshot", () => ({ buildCodexSnapshot: vi.fn() }));
 vi.mock("./baseline", () => ({ getBaseline: vi.fn(), saveBaseline: vi.fn() }));
+const narrowingDeps = vi.hoisted(() => ({
+  semanticSearch: vi.fn(),
+  invoke: vi.fn(),
+}));
 vi.mock("./narrowing", () => ({ narrowCandidateScenes: vi.fn() }));
+vi.mock("@/features/semantic-search/api", () => ({
+  semanticSearch: narrowingDeps.semanticSearch,
+}));
+vi.mock("@/lib/tauri", () => ({ invoke: narrowingDeps.invoke }));
 vi.mock("@/features/post-effect/api", () => ({ runPostEffectMulti: vi.fn() }));
 vi.mock("@/features/post-effect/consistencyPayloadBuilder", () => ({
   IMPACT_REVIEW_PROMPT_VERSION: "impact_review_v1.1",
@@ -157,14 +165,21 @@ describe("runImpactReview", () => {
     });
   });
 
-  it("keeps pending changes when only excluded archived candidates match", async () => {
+  it("keeps pending changes when actual narrowing finds only an archived FTS match", async () => {
     vi.mocked(getBaseline).mockResolvedValue({
       ...snap,
       details: [{ name: "年齢", value: "12", fieldType: "text" }],
     });
-    const candidates = [] as Awaited<ReturnType<typeof narrowCandidateScenes>>;
-    candidates.excludedArchivedSceneIds = ["archived-scene"];
-    vi.mocked(narrowCandidateScenes).mockResolvedValue(candidates);
+    dbWhere.mockResolvedValueOnce([]);
+    narrowingDeps.semanticSearch.mockResolvedValue([]);
+    narrowingDeps.invoke.mockImplementation(async (_command, args) =>
+      args.scope === "scenes"
+        ? [{ sourceType: "scene", id: "archived-scene" }]
+        : [],
+    );
+    const { narrowCandidateScenes: actualNarrow } =
+      await vi.importActual<typeof import("./narrowing")>("./narrowing");
+    vi.mocked(narrowCandidateScenes).mockImplementation(actualNarrow);
 
     const result = await runImpactReview("e1");
 
