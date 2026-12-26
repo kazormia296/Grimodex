@@ -69,7 +69,8 @@ export function canonicalStoredBody(raw: string | null | undefined): string {
   if (read === "") return "";
   const doc = schemaDoc(read);
   // 壊れた doc（content が配列でない）は、比べられないので空と区別して生の文字で残す。
-  if (doc.content !== undefined && !Array.isArray(doc.content)) return String(raw);
+  if (doc.content !== undefined && !Array.isArray(doc.content))
+    return String(raw);
   const content = [...(doc.content ?? [])];
   while (content.length > 0 && isBlankParagraph(content[content.length - 1])) {
     content.pop();
