@@ -4635,11 +4635,13 @@
     "exportHtml": "HTML",
     "exportProjectReportTitle": "プロジェクト全体の帰属レポートを書き出す",
     "exportAiAuditBundle": "AI使用証拠監査ZIP",
-    "exportAiAuditBundleTitle": "現在本文の帰属、導入後のforward実行ledger、DBに残存する旧形式証拠のうちAI由来を構造的に確認できる選択済み証拠を書き出します。監査導入前の完全な履歴ではありません。完全なプロンプト・文脈・応答・他シーン本文や、モデルに渡した秘密情報を含み得るため、共有前に全ファイルを確認してください",
+    "exportAiAuditBundleTitle": "現在本文の帰属、導入後の forward 実行 ledger、DB に残存する旧形式証拠を書き出します。監査導入前の完全な履歴ではありません。AI が触れていない資料や、AI に非公開の資料の本文も入ります。入る主な場所は、意味検索の索引、編集の記録、AI の処理の記録（索引づくりで読んだ本文と並べ替え候補の本文）です。ほかのファイルに入ることもあります。題名や名前も含みます。直す前の文や消した文も残ることがあります。完全なプロンプト・文脈・応答・他シーン本文や、モデルに渡した秘密情報を含み得るため、共有前に全ファイルを確認してください",
+    "exportAiAuditBundleContentScope": "AI使用証拠監査ZIP には、AI が触れていない資料や、AI に非公開の資料の本文も入ります。",
     "aiAudit": {
       "aiRunning": "AIの実行中なので、書き出せません。終わってからもう一度書き出してください。",
       "verificationFailed": "監査ZIPは書き出しましたが、ハッシュチェーンの整合性確認に失敗しました。ZIP内のREADMEとmanifestを確認してください。",
-      "exportFailed": "AI使用監査ZIPを書き出せませんでした。"
+      "exportFailed": "AI使用監査ZIPを書き出せませんでした。",
+      "chronicleAiEventsStatement": "この一覧は、年表の AI 抽出を通って取り込まれた出来事を示します。取り込む前に手で直した内容も含みます。以前の版（2.0.10 まで）の抽出で作った出来事は入りません。"
     },
     "knowledgeAiChars": "Codex/Snippet AI: {{chars}}字",
     "aiUsageLocations": "AI 使用箇所",
@@ -5364,8 +5366,10 @@
     "keepLocal": "編集中の内容を保持",
     "reload": "ファイルから再読み込み",
     "removeConfirmTitle": "マウントを解除しますか？",
-    "removeConfirmBody": "「{{label}}」のマウントを解除すると、関連するシーンと注釈データ（帰属・伏線など）が完全に削除されます。ディスク上の Markdown ファイル自体は削除されません。",
-    "removeConfirmAction": "解除して削除",
+    "removeConfirmBody": "『{{label}}』のマウントを解除します。シーンはフォルダから切り離した普通のシーンとして残ります。ファイルに書き出していない編集は、先に書き出します。解除でファイルが削除されることはありません。",
+    "removeConfirmBodyUnreachable": "『{{label}}』のマウントを解除します。シーンはフォルダから切り離した普通のシーンとして残ります。フォルダに接続できないため、ファイルには書き出さずに解除します。本文はアプリに残りますが、ファイルは古いままになることがあります。解除でファイルが削除されることはありません。",
+    "removeConfirmArchived": "アーカイブされていたシーン（ファイルが外で削除された物など）も、一覧に出ます。",
+    "removeConfirmAction": "マウントを解除",
     "addTitle": "外部 MD ルートを追加",
     "path": "フォルダパス",
     "pathPlaceholder": "/path/to/novel",
@@ -5375,6 +5379,7 @@
     "toast": {
       "mounted": "「{{label}}」をマウントしました",
       "removed": "外部マウントを解除しました",
+      "unsavedScenes": "ファイルへの書き出しを終えられないシーンがあるため、解除しませんでした。外部の変更との競合が出ていれば、どちらを残すか選んでから、もう一度お試しください。",
       "fileDeletedExternally": "ファイルが外部で削除されました",
       "renamed": "「{{title}}」にリネームされました",
       "reconcileFailed": "「{{label}}」の同期に失敗しました",
@@ -6461,6 +6466,7 @@
     "startTime": "開始",
     "endTime": "終了",
     "precisionLabel": "日付の確度",
+    "dateOriginLabel": "日付の由来",
     "sceneDate": "作中日付",
     "primaryCodex": "主人物",
     "none": "なし",
@@ -6633,6 +6639,9 @@
       "exact": "確定",
       "approx": "おおよそ",
       "unknown": "不明"
+    },
+    "dateOrigin": {
+      "provisional": "アプリが仮に入れた日付"
     },
     "a11yLoaded": "年表を読み込みました（{{count}}件）",
     "a11yZoomLevel": "ズーム: {{unit}}単位"

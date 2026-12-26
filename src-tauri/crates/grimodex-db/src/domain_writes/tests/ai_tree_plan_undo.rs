@@ -795,3 +795,43 @@ fn ai_tree_plan_undo_refuses_sticky_added_after_redo() {
         "SELECT * FROM editor_stickies WHERE id = 'sticky'",
     );
 }
+
+/// 作った場面の範囲が動いた後の取り消しとやり直しでも、範囲の書込みが続く。
+#[test]
+fn ai_tree_plan_redo_keeps_a_scene_scope_write_accepted() {
+    let db = fixture();
+    let plan = scaffold("forward", "ai-scene", "root", "scene");
+    let receipt = apply_ai_tree_plan(&db, plan.clone()).unwrap();
+    let move_parent = |sort_order: &str, updated_at: &str| {
+        let patch = json!({ "sortOrder": sort_order });
+        tree_node_patch(
+            &db,
+            tree_patch_payload(
+                "root",
+                serde_json::from_value(patch).unwrap(),
+                None,
+                updated_at,
+            ),
+        )
+        .unwrap();
+    };
+    move_parent("a5", "2026-08-13T01:00:20Z");
+    let scope_events = "SELECT object_key_json FROM narrative_change_events
+          WHERE json_extract(object_key_json, '$.kind') = 'scene-scope'
+            AND json_extract(object_key_json, '$.sceneId') = 'ai-scene'";
+    assert_eq!(rows(&db, scope_events).len(), 1);
+    undo_ai_tree_plan(&db, undo_payload(&receipt, "undo")).unwrap();
+    let redone = apply_ai_tree_plan(&db, redo_plan(plan.clone(), &receipt)).unwrap();
+    move_parent("a6", "2026-08-13T01:02:20Z");
+
+    // 2 巡目も、前向きの受け取りの id と、やり直しの版で送る。
+    let mut second_undo = undo_payload(&receipt, "undo-after-redo");
+    second_undo.expected_versions = undo_payload(&redone, "unused").expected_versions;
+    second_undo.updated_at = "2026-08-13T01:03:00Z".to_owned();
+    undo_ai_tree_plan(&db, second_undo).unwrap();
+    let mut second_redo = redo_plan(plan, &receipt);
+    second_redo.request_id = "redo-again".to_owned();
+    second_redo.updated_at = "2026-08-13T01:04:00Z".to_owned();
+    apply_ai_tree_plan(&db, second_redo).unwrap();
+    move_parent("a7", "2026-08-13T01:04:20Z");
+}

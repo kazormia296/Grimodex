@@ -20,8 +20,9 @@ use crate::idempotency::{
 };
 use crate::narrative_extraction::change_feed::{
     append_canonical_and_narrative_change_in_tx, narrative_snapshot_digest,
-    require_replay_lineage_in_project, AppendNarrativeChangeTransactionInput,
-    NarrativeChangeCauseKind, NarrativeChangeEventInput, NarrativeChangeOrigin,
+    require_replay_lineage_in_project, require_typed_inverse_lineage_in_project,
+    restore_marker_newer_than, AppendNarrativeChangeTransactionInput, NarrativeChangeCauseKind,
+    NarrativeChangeEventInput, NarrativeChangeOrigin, REPLAY_SUPERSEDED_BY_RESTORE,
 };
 use crate::Database;
 
@@ -684,9 +685,27 @@ fn record_manual_mutation_fields(
     }
 }
 
+/// 型つきの段階再生で、元の前進の取引が概要を送ったかを調べる。
+/// 元の取引の event は、project と前進の event の UID で引き、
+/// `UNIQUE(project_id, canonical_change_event_uid, event_ordinal)` の索引に乗せる。
+const TYPED_PHASE_REPLAY_SUMMARY_SQL: &str = "SELECT 1
+   FROM narrative_change_transactions transaction_row
+   JOIN narrative_change_events event_row
+     ON event_row.project_id = transaction_row.project_id
+    AND event_row.canonical_change_event_uid = transaction_row.source_change_event_uid
+  WHERE transaction_row.id = ?1
+    AND transaction_row.project_id = ?2
+    AND event_row.transaction_id = transaction_row.id
+    AND json_extract(event_row.object_key_json, '$.kind') = 'codex-phase'
+    AND json_extract(event_row.object_key_json, '$.phaseId') = ?3
+    AND EXISTS (
+        SELECT 1 FROM json_each(event_row.changed_paths_json) path
+         WHERE path.value = '/summaryOverride'
+    )";
+
 fn run_mutation<F>(
     db: &Database,
-    payload: AgentCodexMutationPayload,
+    mut payload: AgentCodexMutationPayload,
     operation: &'static str,
     mutate: F,
     renderer_context: Option<&RendererCanonicalWriteContext>,
@@ -726,8 +745,16 @@ where
                     && payload.undo_journal_id.is_none())),
         "undo/redo origin requires originalTransactionId and undoJournalId"
     );
+    let is_typed_phase_replay = is_replay
+        && matches!(
+            payload.operation.as_str(),
+            "phase.create" | "phase.update" | "phase.delete"
+        );
     let event_uid = payload.event_uid.clone();
     let request_id = payload.request_id.clone();
+    if is_typed_phase_replay {
+        payload.undo_journal_id = None;
+    }
     let payload_hash = canonical_write_payload_fingerprint("agent_codex_mutate", &payload)?;
     let timestamp = chrono::Utc::now().timestamp_millis();
     let now = chrono::Utc::now().to_rfc3339();
@@ -745,7 +772,82 @@ where
             if let Some(response) = load_idempotent_response(conn, &idempotency_request)? {
                 return Ok(response);
             }
-            if is_replay {
+            if is_typed_phase_replay {
+                let original_transaction_id = payload
+                    .original_transaction_id
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("originalTransactionId is required"))?;
+                let phase_id = required_string(&payload.fields, "phaseId")?;
+                require_typed_inverse_lineage_in_project(
+                    conn,
+                    &payload.project_id,
+                    original_transaction_id,
+                    "codex",
+                    &phase_id,
+                )?;
+                let expected_op_type = match (payload.origin, payload.operation.as_str()) {
+                    (NarrativeChangeOrigin::Undo, "phase.create") => "phase.delete",
+                    (NarrativeChangeOrigin::Undo, "phase.update")
+                    | (NarrativeChangeOrigin::Redo, "phase.update") => "phase.update",
+                    (NarrativeChangeOrigin::Undo, "phase.delete") => "phase.create",
+                    (NarrativeChangeOrigin::Redo, "phase.create") => "phase.create",
+                    (NarrativeChangeOrigin::Redo, "phase.delete") => "phase.delete",
+                    _ => unreachable!("typed phase replay operation was checked"),
+                };
+                let forward_sequence = conn
+                    .query_row(
+                        "SELECT transaction_row.source_change_event_sequence
+                           FROM narrative_change_transactions transaction_row
+                           JOIN change_events canonical
+                             ON canonical.project_id = transaction_row.project_id
+                            AND canonical.event_uid = transaction_row.source_change_event_uid
+                          WHERE transaction_row.id = ?1
+                            AND transaction_row.project_id = ?2
+                            AND canonical.entity_type = 'phase'
+                            AND canonical.op_type = ?3",
+                        params![
+                            original_transaction_id,
+                            payload.project_id,
+                            expected_op_type
+                        ],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .optional()?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "typed inverse Change Feed lineage does not match the forward phase operation"
+                        )
+                    })?;
+                if payload.operation == "phase.update"
+                    && payload.fields.contains_key("summaryOverride")
+                {
+                    let summary_was_changed = conn
+                        .query_row(
+                            TYPED_PHASE_REPLAY_SUMMARY_SQL,
+                            params![original_transaction_id, payload.project_id, phase_id],
+                            |row| row.get::<_, i64>(0),
+                        )
+                        .optional()?
+                        .is_some();
+                    anyhow::ensure!(
+                        summary_was_changed,
+                        "typed inverse Change Feed lineage does not include /summaryOverride"
+                    );
+                }
+                // 復元より古い再生は、版や行の照合より先に断る。
+                anyhow::ensure!(
+                    !restore_marker_newer_than(conn, &payload.project_id, forward_sequence)?,
+                    REPLAY_SUPERSEDED_BY_RESTORE
+                );
+                if payload.operation == "phase.create" {
+                    require_version_above_deleted_phase(
+                        conn,
+                        &payload.project_id,
+                        &phase_id,
+                        &payload.fields,
+                    )?;
+                }
+            } else if is_replay {
                 require_replay_lineage_in_project(
                     conn,
                     &payload.project_id,
@@ -960,6 +1062,41 @@ fn relation_delete(
         chrono::Utc::now().timestamp_millis(),
     )?;
     Ok((relation_id, 0))
+}
+
+/// 画面の Undo／Redo が段階を作り直す時は、直近の削除で消した版より大きい版を求める。
+/// 直近の記録が削除でない時と、消した版が分からないか負の時も断る。
+fn require_version_above_deleted_phase(
+    conn: &Connection,
+    project_id: &str,
+    phase_id: &str,
+    fields: &Map<String, Value>,
+) -> anyhow::Result<()> {
+    let identity = crate::canonical_feed_snapshots::object_key_identity(
+        &json!({"kind": "codex-phase", "phaseId": phase_id}),
+    )?;
+    let deleted_version = conn
+        .query_row(
+            "SELECT event.before_version
+               FROM narrative_change_object_heads head
+               JOIN narrative_change_events event
+                 ON event.project_id = head.project_id AND event.id = head.event_id
+              WHERE head.project_id = ?1 AND head.object_identity = ?2
+                AND event.mutation_kind = 'delete'",
+            params![project_id, identity],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .optional()?
+        .flatten();
+    let requested = optional_i64(fields, "version")?;
+    anyhow::ensure!(
+        matches!(
+            (requested, deleted_version),
+            (Some(next), Some(deleted)) if next > deleted && deleted >= 0
+        ),
+        "phase '{phase_id}' version conflict"
+    );
+    Ok(())
 }
 
 fn phase_create(
@@ -1844,6 +1981,1775 @@ mod tests {
             .expect("count relations"),
             0
         );
+    }
+
+    fn typed_replay(
+        mut payload: AgentCodexMutationPayload,
+        origin: NarrativeChangeOrigin,
+        original_transaction_id: &str,
+    ) -> AgentCodexMutationPayload {
+        payload.origin = origin;
+        payload.original_transaction_id = Some(original_transaction_id.to_string());
+        payload.undo_journal_id = Some(uuid::Uuid::new_v4().to_string());
+        payload
+    }
+
+    const HUMAN_DIRECT_CONTROLS: [&str; 6] = [
+        "runtime-policy",
+        "actor-context",
+        "typed-writer",
+        "occ",
+        "change-event",
+        "change-feed",
+    ];
+    const HISTORY_REPLAY_CONTROLS: [&str; 6] = [
+        "original-transaction",
+        "journal-lineage",
+        "typed-writer",
+        "occ",
+        "change-event",
+        "change-feed",
+    ];
+    const INTERACTIVE_AGENT_CONTROLS: [&str; 9] = [
+        "knowledge-write-policy",
+        "stable-request-id",
+        "agent-provenance",
+        "field-authority",
+        "typed-writer",
+        "occ",
+        "undo-journal",
+        "change-event",
+        "change-feed",
+    ];
+
+    /// renderer の入口へ渡る文脈。ID は payload の物をそのまま写す。
+    fn renderer_context(
+        payload: &AgentCodexMutationPayload,
+        route: &str,
+        caller: &str,
+        controls: &[&str],
+    ) -> RendererCanonicalWriteContext {
+        let mut context = json!({
+            "requestId": payload.request_id,
+            "eventUid": payload.event_uid,
+            "origin": payload.origin,
+            "authorityRoute": route,
+            "caller": caller,
+            "controls": controls,
+            "originalTransactionId": payload.original_transaction_id,
+            "undoJournalId": payload.undo_journal_id,
+        });
+        if route == "interactive-agent-command" {
+            context["provenance"] = json!({"requestId": payload.request_id, "traceId": "trace"});
+        }
+        serde_json::from_value(context).expect("renderer context")
+    }
+
+    /// 画面の通常の書込み（human-direct）。
+    fn screen_write(db: &Database, payload: AgentCodexMutationPayload) -> anyhow::Result<Value> {
+        let context =
+            renderer_context(&payload, "human-direct", "human-ui", &HUMAN_DIRECT_CONTROLS);
+        renderer_codex_mutate_impl(db, payload, context)
+    }
+
+    /// 画面の Undo／Redo（history-replay）。
+    fn history_write(db: &Database, payload: AgentCodexMutationPayload) -> anyhow::Result<Value> {
+        let context = renderer_context(
+            &payload,
+            "history-replay",
+            "undo-redo-command",
+            &HISTORY_REPLAY_CONTROLS,
+        );
+        renderer_codex_mutate_impl(db, payload, context)
+    }
+
+    fn transaction_id(response: &Value) -> String {
+        response["maintenanceTransactionId"]
+            .as_str()
+            .expect("maintenance transaction id")
+            .to_string()
+    }
+
+    /// 段階の (id, 版, 概要) の一覧と、変更の記録・冪等の行の数。
+    type PhaseReplayState = (Vec<(String, i64, Option<String>)>, Vec<i64>);
+
+    /// 拒否の前後で比べる状態を読む。
+    fn phase_replay_state(db: &Database) -> PhaseReplayState {
+        db.with_conn(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT id, version, summary_override FROM codex_entry_phases ORDER BY id",
+            )?;
+            let phases = statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let counts = [
+                "change_events",
+                "narrative_change_transactions",
+                "narrative_change_events",
+                "idempotency_requests",
+            ]
+            .into_iter()
+            .map(|table| {
+                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+            })
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+            Ok((phases, counts))
+        })
+        .expect("read replay state")
+    }
+
+    /// 指定の再生が履歴の入口で通る状態を作り、その再生の payload を返す。
+    fn phase_replay_on_valid_state(
+        operation: &str,
+        origin: NarrativeChangeOrigin,
+    ) -> (Database, AgentCodexMutationPayload) {
+        let db = test_db();
+        let create = json!({
+            "phaseId": "phase-route", "entryId": "e1", "label": "Start",
+            "summaryOverride": "Before", "detailOverrides": [],
+        });
+        let update = |base_version: i64, summary: &str| {
+            json!({
+                "phaseId": "phase-route", "baseVersion": base_version, "summaryOverride": summary,
+            })
+        };
+        let delete = json!({"phaseId": "phase-route", "expectedVersion": 0});
+        // 削除の後の作り直しは、消した版より大きい版を送る。
+        let mut recreate = create.clone();
+        recreate["version"] = json!(1);
+        let forward = |operation: &str, fields: &Value| {
+            let response = screen_write(&db, mutation("p1", operation, fields.clone()))
+                .expect("forward write");
+            transaction_id(&response)
+        };
+        let history =
+            |operation: &str, origin: NarrativeChangeOrigin, fields: &Value, root: &str| {
+                let payload = typed_replay(mutation("p1", operation, fields.clone()), origin, root);
+                history_write(&db, payload).expect("earlier history step")
+            };
+        let created = forward("phase.create", &create);
+        let (root, fields) = match (operation, origin) {
+            ("phase.create", NarrativeChangeOrigin::Undo) => {
+                (forward("phase.delete", &delete), recreate.clone())
+            }
+            ("phase.create", NarrativeChangeOrigin::Redo) => {
+                history(
+                    "phase.delete",
+                    NarrativeChangeOrigin::Undo,
+                    &delete,
+                    &created,
+                );
+                (created, recreate.clone())
+            }
+            ("phase.update", NarrativeChangeOrigin::Undo) => (
+                forward("phase.update", &update(0, "After")),
+                update(1, "Before"),
+            ),
+            ("phase.update", NarrativeChangeOrigin::Redo) => {
+                let root = forward("phase.update", &update(0, "After"));
+                history(
+                    "phase.update",
+                    NarrativeChangeOrigin::Undo,
+                    &update(1, "Before"),
+                    &root,
+                );
+                (root, update(2, "After"))
+            }
+            ("phase.delete", NarrativeChangeOrigin::Undo) => (created, delete.clone()),
+            ("phase.delete", NarrativeChangeOrigin::Redo) => {
+                let root = forward("phase.delete", &delete);
+                let restored = history(
+                    "phase.create",
+                    NarrativeChangeOrigin::Undo,
+                    &recreate,
+                    &root,
+                );
+                (
+                    root,
+                    json!({"phaseId": "phase-route", "expectedVersion": restored["version"]}),
+                )
+            }
+            other => unreachable!("unexpected phase replay {other:?}"),
+        };
+        let payload = typed_replay(mutation("p1", operation, fields), origin, &root);
+        (db, payload)
+    }
+
+    #[test]
+    fn typed_phase_replay_uses_forward_phase_lineage() {
+        let db = test_db();
+        let created = agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "phase.create",
+                json!({
+                    "phaseId": "phase-lineage",
+                    "entryId": "e1",
+                    "label": "Start",
+                    "summaryOverride": "Before",
+                    "detailOverrides": [],
+                }),
+            ),
+        )
+        .expect("create phase");
+        let forward_id = created["maintenanceTransactionId"]
+            .as_str()
+            .expect("forward transaction");
+        let updated = agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "phase.update",
+                json!({
+                    "phaseId": "phase-lineage",
+                    "baseVersion": 0,
+                    "summaryOverride": "After",
+                }),
+            ),
+        )
+        .expect("update phase");
+        let update_id = updated["maintenanceTransactionId"]
+            .as_str()
+            .expect("update transaction");
+        let undo = typed_replay(
+            mutation(
+                "p1",
+                "phase.update",
+                json!({
+                    "phaseId": "phase-lineage",
+                    "baseVersion": 1,
+                    "summaryOverride": "Before",
+                }),
+            ),
+            NarrativeChangeOrigin::Undo,
+            update_id,
+        );
+        let result = agent_codex_mutate_impl(&db, undo);
+        assert!(result.is_ok(), "a phase update inverse with its forward lineage must succeed: {result:?}; create lineage was {forward_id}");
+    }
+
+    #[test]
+    fn typed_phase_replay_rejects_unrelated_operation_and_summary_lineage() {
+        let db = test_db();
+        let created = agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "phase.create",
+                json!({
+                    "phaseId": "phase-lineage",
+                    "entryId": "e1",
+                    "label": "Start",
+                    "detailOverrides": [],
+                }),
+            ),
+        )
+        .expect("create phase");
+        let create_id = created["maintenanceTransactionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let renamed = agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "phase.update",
+                json!({
+                    "phaseId": "phase-lineage", "baseVersion": 0, "label": "Renamed",
+                }),
+            ),
+        )
+        .expect("update label");
+        let update_id = renamed["maintenanceTransactionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        for origin in [NarrativeChangeOrigin::Undo, NarrativeChangeOrigin::Redo] {
+            let mut replay = typed_replay(
+                mutation(
+                    "p1",
+                    "phase.update",
+                    json!({
+                        "phaseId": "phase-lineage", "baseVersion": 1, "summaryOverride": "Summary",
+                    }),
+                ),
+                origin,
+                &update_id,
+            );
+            replay.request_id = format!("summary-lineage-{origin:?}");
+            let err = agent_codex_mutate_impl(&db, replay).expect_err("summary lineage absent");
+            assert!(err
+                .to_string()
+                .contains("typed inverse Change Feed lineage"));
+        }
+
+        let mut wrong_operation = typed_replay(
+            mutation(
+                "p1",
+                "phase.update",
+                json!({
+                    "phaseId": "phase-lineage", "baseVersion": 1, "label": "Start",
+                }),
+            ),
+            NarrativeChangeOrigin::Undo,
+            &create_id,
+        );
+        wrong_operation.request_id = "wrong-forward-operation".to_string();
+        let err = agent_codex_mutate_impl(&db, wrong_operation)
+            .expect_err("create lineage cannot authorize an update replay");
+        assert!(err
+            .to_string()
+            .contains("typed inverse Change Feed lineage"));
+        db.with_conn(|conn| {
+            assert_eq!(
+                conn.query_row(
+                    "SELECT version FROM codex_entry_phases WHERE id = 'phase-lineage'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )?,
+                1
+            );
+            assert_eq!(
+                conn.query_row("SELECT COUNT(*) FROM change_events", [], |row| row
+                    .get::<_, i64>(0))?,
+                2
+            );
+            assert_eq!(
+                conn.query_row(
+                    "SELECT COUNT(*) FROM narrative_change_transactions",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )?,
+                2
+            );
+            Ok(())
+        })
+        .expect("rejected replay leaves state unchanged");
+    }
+
+    #[test]
+    fn typed_phase_replay_rejects_other_entities_projects_and_domains() {
+        let db = test_db();
+        for (project, phase, entry) in [
+            ("p1", "phase-target", "e1"),
+            ("p1", "phase-other", "e1"),
+            ("p2", "phase-foreign", "e2"),
+        ] {
+            agent_codex_mutate_impl(
+                &db,
+                mutation(project, "phase.create", json!({
+                    "phaseId": phase, "entryId": entry, "label": "Start", "summaryOverride": "Before", "detailOverrides": [],
+                })),
+            ).expect("create lineage phase");
+        }
+        agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "phase.update",
+                json!({
+                    "phaseId": "phase-target", "baseVersion": 0, "summaryOverride": "After",
+                }),
+            ),
+        )
+        .expect("update target phase");
+        let other_phase = agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "phase.update",
+                json!({
+                    "phaseId": "phase-other", "baseVersion": 0, "summaryOverride": "Other",
+                }),
+            ),
+        )
+        .expect("update other phase");
+        let foreign_phase = agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p2",
+                "phase.update",
+                json!({
+                    "phaseId": "phase-foreign", "baseVersion": 0, "summaryOverride": "Foreign",
+                }),
+            ),
+        )
+        .expect("update foreign phase");
+        let tag = agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "tag.create",
+                json!({"tagId": "tag-lineage", "name": "Tag", "color": "#123456"}),
+            ),
+        )
+        .expect("create tag");
+        db.with_conn(|conn| {
+            conn.execute("INSERT INTO codex_entries (id, project_id, type, name) VALUES ('e3', 'p1', 'person', 'Three')", [])?;
+            Ok(())
+        }).expect("add relation target");
+        let relation = agent_codex_mutate_impl(
+            &db,
+            mutation("p1", "relation.create", json!({"relationId": "relation-lineage", "fromCodexId": "e1", "toCodexId": "e3", "label": "related"})),
+        ).expect("create relation");
+        agent_codex_mutate_impl(
+            &db,
+            mutation("p1", "phase.create", json!({
+                "phaseId": "phase-delete-kind", "entryId": "e1", "label": "Delete", "detailOverrides": [],
+            })),
+        ).expect("create delete-kind phase");
+        let phase_delete = agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "phase.delete",
+                json!({"phaseId": "phase-delete-kind", "expectedVersion": 0}),
+            ),
+        )
+        .expect("delete-kind forward transaction");
+        let undo_other = typed_replay(
+            mutation(
+                "p1",
+                "phase.update",
+                json!({
+                    "phaseId": "phase-other", "baseVersion": 1, "summaryOverride": "Before",
+                }),
+            ),
+            NarrativeChangeOrigin::Undo,
+            other_phase["maintenanceTransactionId"].as_str().unwrap(),
+        );
+        let undo_transaction =
+            agent_codex_mutate_impl(&db, undo_other).expect("create undo transaction");
+        let before = db
+            .with_conn(|conn| {
+                Ok((
+                    conn.query_row(
+                        "SELECT version FROM codex_entry_phases WHERE id = 'phase-target'",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )?,
+                    conn.query_row("SELECT COUNT(*) FROM change_events", [], |row| {
+                        row.get::<_, i64>(0)
+                    })?,
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM narrative_change_transactions",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )?,
+                    conn.query_row("SELECT COUNT(*) FROM idempotency_requests", [], |row| {
+                        row.get::<_, i64>(0)
+                    })?,
+                ))
+            })
+            .expect("capture state");
+        for (index, id) in [
+            other_phase["maintenanceTransactionId"].as_str().unwrap(),
+            foreign_phase["maintenanceTransactionId"].as_str().unwrap(),
+            tag["maintenanceTransactionId"].as_str().unwrap(),
+            relation["maintenanceTransactionId"].as_str().unwrap(),
+            phase_delete["maintenanceTransactionId"].as_str().unwrap(),
+            undo_transaction["maintenanceTransactionId"]
+                .as_str()
+                .unwrap(),
+            "missing-lineage-transaction",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut replay = typed_replay(
+                mutation(
+                    "p1",
+                    "phase.update",
+                    json!({
+                        "phaseId": "phase-target", "baseVersion": 1, "summaryOverride": "Before",
+                    }),
+                ),
+                NarrativeChangeOrigin::Undo,
+                id,
+            );
+            replay.request_id = format!("bad-lineage-{index}");
+            let error =
+                agent_codex_mutate_impl(&db, replay).expect_err("unrelated lineage rejected");
+            assert!(
+                error
+                    .to_string()
+                    .contains("typed inverse Change Feed lineage"),
+                "{error}"
+            );
+        }
+        db.with_conn(|conn| {
+            assert_eq!(
+                conn.query_row(
+                    "SELECT version FROM codex_entry_phases WHERE id = 'phase-target'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )?,
+                before.0
+            );
+            assert_eq!(
+                conn.query_row("SELECT COUNT(*) FROM change_events", [], |row| row
+                    .get::<_, i64>(0))?,
+                before.1
+            );
+            assert_eq!(
+                conn.query_row(
+                    "SELECT COUNT(*) FROM narrative_change_transactions",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )?,
+                before.2
+            );
+            assert_eq!(
+                conn.query_row("SELECT COUNT(*) FROM idempotency_requests", [], |row| row
+                    .get::<_, i64>(
+                    0
+                ))?,
+                before.3
+            );
+            Ok(())
+        })
+        .expect("rejected lineage leaves all rows unchanged");
+    }
+
+    #[test]
+    fn typed_phase_replay_retry_ignores_new_undo_journal_id() {
+        let db = test_db();
+        let created = agent_codex_mutate_impl(
+            &db,
+            mutation("p1", "phase.create", json!({
+                "phaseId": "phase-retry", "entryId": "e1", "label": "Start", "detailOverrides": [],
+            })),
+        ).expect("create phase");
+        let updated = agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "phase.update",
+                json!({
+                    "phaseId": "phase-retry", "baseVersion": 0, "label": "Changed",
+                }),
+            ),
+        )
+        .expect("update phase");
+        let mut replay = typed_replay(
+            mutation(
+                "p1",
+                "phase.update",
+                json!({
+                    "phaseId": "phase-retry", "baseVersion": 1, "label": "Start",
+                }),
+            ),
+            NarrativeChangeOrigin::Undo,
+            updated["maintenanceTransactionId"].as_str().unwrap(),
+        );
+        let first = agent_codex_mutate_impl(&db, replay.clone()).expect("undo phase update");
+        replay.undo_journal_id = Some(uuid::Uuid::new_v4().to_string());
+        let retry = agent_codex_mutate_impl(&db, replay.clone()).expect("retry undo");
+        assert_eq!(retry, first);
+        replay.original_transaction_id = Some(
+            created["maintenanceTransactionId"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+        replay.request_id = "different-lineage-request".to_string();
+        let conflict = agent_codex_mutate_impl(&db, replay).expect_err("wrong forward lineage");
+        assert!(conflict
+            .to_string()
+            .contains("typed inverse Change Feed lineage"));
+        db.with_conn(|conn| {
+            assert_eq!(
+                conn.query_row(
+                    "SELECT version FROM codex_entry_phases WHERE id = 'phase-retry'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )?,
+                2
+            );
+            assert_eq!(
+                conn.query_row(
+                    "SELECT COUNT(*) FROM narrative_change_transactions",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )?,
+                3
+            );
+            assert_eq!(
+                conn.query_row(
+                    "SELECT undo_journal_id FROM narrative_change_transactions WHERE id = ?1",
+                    [first["maintenanceTransactionId"].as_str().unwrap()],
+                    |row| row.get::<_, Option<String>>(0)
+                )?,
+                None
+            );
+            Ok(())
+        })
+        .expect("retry adds no feed row and replay journal is omitted");
+    }
+
+    #[test]
+    fn non_typed_replays_keep_the_existing_lineage_check() {
+        let db = test_db();
+        for (operation, fields) in [
+            (
+                "phase.aggregate",
+                json!({"phaseId": "phase-none", "baseVersion": 0, "label": "X"}),
+            ),
+            ("relation.delete", json!({"relationId": "relation-none"})),
+            (
+                "detail.definition.update",
+                json!({"definitionId": "detail-none", "name": "X"}),
+            ),
+        ] {
+            for origin in [NarrativeChangeOrigin::Undo, NarrativeChangeOrigin::Redo] {
+                let replay = typed_replay(
+                    mutation("p1", operation, fields.clone()),
+                    origin,
+                    "absent-forward",
+                );
+                let error = agent_codex_mutate_impl(&db, replay)
+                    .expect_err("untyped replay uses journal validation");
+                assert!(
+                    error.to_string().contains("Change Feed replay lineage"),
+                    "{operation}: {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn agent_renderer_routes_reject_phase_replay_payloads() {
+        for operation in ["phase.create", "phase.update", "phase.delete"] {
+            for origin in [NarrativeChangeOrigin::Undo, NarrativeChangeOrigin::Redo] {
+                let (db, payload) = phase_replay_on_valid_state(operation, origin);
+                let before = phase_replay_state(&db);
+                let reject = |payload: AgentCodexMutationPayload,
+                              context: RendererCanonicalWriteContext| {
+                    renderer_agent_codex_mutate_impl(&db, payload, context)
+                        .expect_err("the agent entry must reject a phase replay")
+                        .to_string()
+                };
+
+                let history_context = renderer_context(
+                    &payload,
+                    "history-replay",
+                    "undo-redo-command",
+                    &HISTORY_REPLAY_CONTROLS,
+                );
+                assert_eq!(
+                    reject(payload.clone(), history_context),
+                    "Authority route 'history-replay' is not allowed for this writer",
+                    "{operation} {origin:?}"
+                );
+
+                let agent_context = renderer_context(
+                    &payload,
+                    "interactive-agent-command",
+                    "chat-tool-executor",
+                    &INTERACTIVE_AGENT_CONTROLS,
+                );
+                assert_eq!(
+                    reject(payload.clone(), agent_context),
+                    format!(
+                        "Origin '{}' is not valid for authority route 'interactive-agent-command'",
+                        origin.as_str()
+                    ),
+                    "{operation} {origin:?}"
+                );
+
+                // AI の origin にしても、agent の経路は来歴の ID を受けない。
+                let mut ai_apply = payload.clone();
+                ai_apply.origin = NarrativeChangeOrigin::AiApply;
+                let agent_context = renderer_context(
+                    &ai_apply,
+                    "interactive-agent-command",
+                    "chat-tool-executor",
+                    &INTERACTIVE_AGENT_CONTROLS,
+                );
+                assert_eq!(
+                    reject(ai_apply, agent_context),
+                    "history-replay requires undo/redo origin and complete transaction/journal lineage",
+                    "{operation} {origin:?}"
+                );
+
+                assert_eq!(phase_replay_state(&db), before, "{operation} {origin:?}");
+                // 同じ payload は、履歴の入口では通る。
+                history_write(&db, payload).expect("the same replay is valid on the history entry");
+            }
+        }
+    }
+
+    #[test]
+    fn typed_phase_create_and_delete_replays_match_the_forward_operation() {
+        let db = test_db();
+        agent_codex_mutate_impl(
+            &db,
+            mutation("p1", "phase.create", json!({
+                "phaseId": "phase-delete-forward", "entryId": "e1", "label": "Start", "detailOverrides": [],
+            })),
+        ).expect("create phase");
+        let delete = agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "phase.delete",
+                json!({"phaseId": "phase-delete-forward", "expectedVersion": 0}),
+            ),
+        )
+        .expect("delete phase");
+        let undo_delete = typed_replay(
+            mutation(
+                "p1",
+                "phase.create",
+                json!({
+                    "phaseId": "phase-delete-forward", "entryId": "e1", "label": "Start", "detailOverrides": [],
+                    "version": 1,
+                }),
+            ),
+            NarrativeChangeOrigin::Undo,
+            delete["maintenanceTransactionId"].as_str().unwrap(),
+        );
+        let restored =
+            agent_codex_mutate_impl(&db, undo_delete).expect("undo deletion by recreating phase");
+        let redo_delete = typed_replay(
+            mutation(
+                "p1",
+                "phase.delete",
+                json!({"phaseId": "phase-delete-forward", "expectedVersion": restored["version"]}),
+            ),
+            NarrativeChangeOrigin::Redo,
+            delete["maintenanceTransactionId"].as_str().unwrap(),
+        );
+        agent_codex_mutate_impl(&db, redo_delete).expect("redo deletion");
+
+        let create_root = agent_codex_mutate_impl(
+            &db,
+            mutation("p1", "phase.create", json!({
+                "phaseId": "phase-create-forward", "entryId": "e1", "label": "Again", "detailOverrides": [],
+            })),
+        ).expect("create second phase");
+        let undo_create = typed_replay(
+            mutation(
+                "p1",
+                "phase.delete",
+                json!({"phaseId": "phase-create-forward", "expectedVersion": 0}),
+            ),
+            NarrativeChangeOrigin::Undo,
+            create_root["maintenanceTransactionId"].as_str().unwrap(),
+        );
+        agent_codex_mutate_impl(&db, undo_create).expect("undo creation by deleting phase");
+        let redo_create = typed_replay(
+            mutation(
+                "p1",
+                "phase.create",
+                json!({
+                    "phaseId": "phase-create-forward", "entryId": "e1", "label": "Again", "detailOverrides": [],
+                    "version": 1,
+                }),
+            ),
+            NarrativeChangeOrigin::Redo,
+            create_root["maintenanceTransactionId"].as_str().unwrap(),
+        );
+        agent_codex_mutate_impl(&db, redo_create).expect("redo creation");
+    }
+
+    #[test]
+    fn typed_phase_update_undo_and_redo_follow_the_forward_feed() {
+        let db = test_db();
+        let created = agent_codex_mutate_impl(
+            &db,
+            mutation("p1", "phase.create", json!({
+                "phaseId": "phase-roundtrip", "entryId": "e1", "label": "Start", "summaryOverride": "Before", "detailOverrides": [],
+            })),
+        ).expect("create phase");
+        let updated = agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "phase.update",
+                json!({
+                    "phaseId": "phase-roundtrip", "baseVersion": 0, "summaryOverride": "After",
+                }),
+            ),
+        )
+        .expect("update phase");
+        let root = updated["maintenanceTransactionId"].as_str().unwrap();
+        let undo = typed_replay(
+            mutation(
+                "p1",
+                "phase.update",
+                json!({
+                    "phaseId": "phase-roundtrip", "baseVersion": 1, "summaryOverride": "Before",
+                }),
+            ),
+            NarrativeChangeOrigin::Undo,
+            root,
+        );
+        agent_codex_mutate_impl(&db, undo).expect("undo update");
+        let redo = typed_replay(
+            mutation(
+                "p1",
+                "phase.update",
+                json!({
+                    "phaseId": "phase-roundtrip", "baseVersion": 2, "summaryOverride": "After",
+                }),
+            ),
+            NarrativeChangeOrigin::Redo,
+            root,
+        );
+        agent_codex_mutate_impl(&db, redo).expect("redo update");
+        db.with_conn(|conn| {
+            let rows: Vec<(String, String, Option<String>)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT transaction_row.cause_kind, canonical.op_type, transaction_row.undo_journal_id
+                       FROM narrative_change_transactions transaction_row
+                       JOIN change_events canonical ON canonical.event_uid = transaction_row.source_change_event_uid
+                      WHERE canonical.entity_id = 'phase-roundtrip' ORDER BY transaction_row.rowid",
+                )?;
+                let rows = stmt
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                rows
+            };
+            assert_eq!(rows.len(), 4);
+            assert_eq!(rows.iter().map(|row| row.1.as_str()).collect::<Vec<_>>(), vec!["phase.create", "phase.update", "phase.update", "phase.update"]);
+            assert!(rows[2..].iter().all(|row| row.2.is_none()));
+            assert_eq!(conn.query_row("SELECT summary_override FROM codex_entry_phases WHERE id = 'phase-roundtrip'", [], |row| row.get::<_, Option<String>>(0))?, Some("After".to_string()));
+            assert_eq!(created["entityId"], "phase-roundtrip");
+            Ok(())
+        }).expect("phase feed remains continuous");
+    }
+
+    #[test]
+    fn history_entry_undoes_and_redoes_a_phase_update() {
+        let db = test_db();
+        screen_write(
+            &db,
+            mutation(
+                "p1",
+                "phase.create",
+                json!({
+                    "phaseId": "phase-history", "entryId": "e1", "label": "Start",
+                    "summaryOverride": "Before", "detailOverrides": [],
+                }),
+            ),
+        )
+        .expect("create phase");
+        let updated = screen_write(
+            &db,
+            mutation(
+                "p1",
+                "phase.update",
+                json!({"phaseId": "phase-history", "baseVersion": 0, "summaryOverride": "After"}),
+            ),
+        )
+        .expect("update phase");
+        let root = transaction_id(&updated);
+
+        for (origin, base_version, summary) in [
+            (NarrativeChangeOrigin::Undo, 1, "Before"),
+            (NarrativeChangeOrigin::Redo, 2, "After"),
+        ] {
+            let replay = typed_replay(
+                mutation(
+                    "p1",
+                    "phase.update",
+                    json!({
+                        "phaseId": "phase-history", "baseVersion": base_version,
+                        "summaryOverride": summary,
+                    }),
+                ),
+                origin,
+                &root,
+            );
+            let response = history_write(&db, replay).expect("replay on the history entry");
+            assert_eq!(response["version"], base_version + 1);
+            db.with_conn(|conn| {
+                let phase: (String, i64) = conn.query_row(
+                    "SELECT summary_override, version FROM codex_entry_phases
+                      WHERE id = 'phase-history'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                assert_eq!(phase, (summary.to_string(), base_version + 1));
+                let feed: (String, String, Option<String>, Option<String>, String) = conn
+                    .query_row(
+                        "SELECT transaction_row.cause_kind, transaction_row.origin,
+                                transaction_row.original_transaction_id,
+                                transaction_row.undo_journal_id,
+                                json_extract(canonical.payload, '$.authorityRoute')
+                           FROM narrative_change_transactions transaction_row
+                           JOIN change_events canonical
+                             ON canonical.project_id = transaction_row.project_id
+                            AND canonical.event_uid = transaction_row.source_change_event_uid
+                          WHERE transaction_row.id = ?1",
+                        [transaction_id(&response)],
+                        |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                            ))
+                        },
+                    )?;
+                assert_eq!(
+                    feed,
+                    (
+                        origin.as_str().to_string(),
+                        origin.as_str().to_string(),
+                        Some(root.clone()),
+                        None,
+                        "history-replay".to_string(),
+                    )
+                );
+                Ok(())
+            })
+            .expect("replay is recorded");
+        }
+    }
+
+    #[test]
+    fn typed_phase_replay_rejects_swapped_create_and_delete_lineage() {
+        let db = test_db();
+        let create = json!({
+            "phaseId": "phase-swap", "entryId": "e1", "label": "Start", "detailOverrides": [],
+        });
+        let delete = json!({"phaseId": "phase-swap", "expectedVersion": 0});
+        let created = screen_write(&db, mutation("p1", "phase.create", create.clone()))
+            .expect("create phase");
+        let deleted = screen_write(&db, mutation("p1", "phase.delete", delete.clone()))
+            .expect("delete phase");
+        let create_root = transaction_id(&created);
+        let delete_root = transaction_id(&deleted);
+        let replay = |origin, operation: &str, fields: &Value, root: &str| {
+            history_write(
+                &db,
+                typed_replay(mutation("p1", operation, fields.clone()), origin, root),
+            )
+        };
+        let reject =
+            |origin: NarrativeChangeOrigin, operation: &str, fields: &Value, root: &str| {
+                let before = phase_replay_state(&db);
+                let error = replay(origin, operation, fields, root).expect_err("swapped lineage");
+                assert_eq!(
+                    error.to_string(),
+                    "typed inverse Change Feed lineage does not match the forward phase operation",
+                    "{origin:?} {operation}"
+                );
+                assert_eq!(phase_replay_state(&db), before, "{origin:?} {operation}");
+            };
+
+        // 作り直しは消した版より大きい版を送り、後の削除は返った版を送る。
+        let recreate = |version: i64| {
+            let mut fields = create.clone();
+            fields["version"] = json!(version);
+            fields
+        };
+        let delete_at =
+            |version: &Value| json!({"phaseId": "phase-swap", "expectedVersion": version});
+
+        // 段階が無い状態。同じ payload は、正しい来歴なら通る。
+        reject(
+            NarrativeChangeOrigin::Undo,
+            "phase.create",
+            &recreate(1),
+            &create_root,
+        );
+        reject(
+            NarrativeChangeOrigin::Redo,
+            "phase.create",
+            &recreate(1),
+            &delete_root,
+        );
+        let restored = replay(
+            NarrativeChangeOrigin::Undo,
+            "phase.create",
+            &recreate(1),
+            &delete_root,
+        )
+        .expect("undo the deletion");
+        let restored_version = &restored["version"];
+        // 段階がある状態。
+        reject(
+            NarrativeChangeOrigin::Undo,
+            "phase.delete",
+            &delete_at(restored_version),
+            &delete_root,
+        );
+        reject(
+            NarrativeChangeOrigin::Redo,
+            "phase.delete",
+            &delete_at(restored_version),
+            &create_root,
+        );
+        replay(
+            NarrativeChangeOrigin::Redo,
+            "phase.delete",
+            &delete_at(restored_version),
+            &delete_root,
+        )
+        .expect("redo the deletion");
+        let recreated = replay(
+            NarrativeChangeOrigin::Redo,
+            "phase.create",
+            &recreate(restored_version.as_i64().expect("version") + 1),
+            &create_root,
+        )
+        .expect("redo the creation");
+        replay(
+            NarrativeChangeOrigin::Undo,
+            "phase.delete",
+            &delete_at(&recreated["version"]),
+            &create_root,
+        )
+        .expect("undo the creation");
+    }
+
+    #[test]
+    fn typed_phase_replay_retry_with_another_forward_transaction_conflicts() {
+        let db = test_db();
+        screen_write(
+            &db,
+            mutation(
+                "p1",
+                "phase.create",
+                json!({
+                    "phaseId": "phase-conflict", "entryId": "e1", "label": "Start",
+                    "summaryOverride": "A", "detailOverrides": [],
+                }),
+            ),
+        )
+        .expect("create phase");
+        let update = |base_version: i64, summary: &str| {
+            let response = screen_write(
+                &db,
+                mutation(
+                    "p1",
+                    "phase.update",
+                    json!({
+                        "phaseId": "phase-conflict", "baseVersion": base_version,
+                        "summaryOverride": summary,
+                    }),
+                ),
+            )
+            .expect("update phase");
+            transaction_id(&response)
+        };
+        let first_root = update(0, "B");
+        let second_root = update(1, "C");
+        let replay = typed_replay(
+            mutation(
+                "p1",
+                "phase.update",
+                json!({"phaseId": "phase-conflict", "baseVersion": 2, "summaryOverride": "B"}),
+            ),
+            NarrativeChangeOrigin::Undo,
+            &second_root,
+        );
+        history_write(&db, replay.clone()).expect("undo the second update");
+
+        let mut other = replay;
+        other.original_transaction_id = Some(first_root);
+        let before = phase_replay_state(&db);
+        let error = history_write(&db, other.clone())
+            .expect_err("the same request cannot name another forward transaction");
+        assert_eq!(
+            error.to_string(),
+            "CODEX_MUTATION_REQUEST_CONFLICT: request id reused with different payload"
+        );
+        assert_eq!(phase_replay_state(&db), before);
+
+        // 指した取引そのものは、別の要求なら来歴として通る。
+        other.request_id = uuid::Uuid::new_v4().to_string();
+        other.event_uid = uuid::Uuid::new_v4().to_string();
+        other.fields.insert("baseVersion".to_string(), json!(3));
+        history_write(&db, other).expect("the named transaction is a valid lineage");
+    }
+
+    #[test]
+    fn typed_phase_replay_rejects_changes_older_than_a_restore() {
+        use crate::narrative_extraction::change_feed::restore_fixture_tests::restore_marker_count;
+        use crate::project_snapshots::{
+            apply_project_snapshot_restore, build_canonical_restore_plan, create_project_snapshot,
+            ApplyProjectSnapshotRestorePayload, CreateProjectSnapshotPayload, RestoreScope,
+        };
+
+        let db = test_db();
+        db.with_conn(|conn| {
+            crate::narrative_extraction::create_epoch_in_tx(conn, "p1", "manual-rebuild", None)?;
+            conn.execute_batch(
+                "INSERT INTO chat_sessions (id, project_id, title)
+                   VALUES ('session', 'p1', 'Local');
+                 INSERT INTO codex_entries (id, project_id, type, name)
+                   VALUES ('e3', 'p1', 'person', 'Three');",
+            )?;
+            Ok(())
+        })
+        .expect("prepare restore");
+        let create = json!({
+            "phaseId": "phase-stale", "entryId": "e1", "label": "Start",
+            "summaryOverride": "V0", "detailOverrides": [],
+        });
+        let update = |base_version: i64, summary: &str| {
+            json!({
+                "phaseId": "phase-stale", "baseVersion": base_version, "summaryOverride": summary,
+            })
+        };
+        let forward = |operation: &str, fields: Value| {
+            let response =
+                screen_write(&db, mutation("p1", operation, fields)).expect("forward write");
+            transaction_id(&response)
+        };
+        let replay = |origin, operation: &str, fields: Value, root: &str| {
+            history_write(
+                &db,
+                typed_replay(mutation("p1", operation, fields), origin, root),
+            )
+        };
+        let create_root = forward("phase.create", create);
+        let first_root = forward("phase.update", update(0, "V1"));
+        let second_root = forward("phase.update", update(1, "V2"));
+        replay(
+            NarrativeChangeOrigin::Undo,
+            "phase.update",
+            update(2, "V1"),
+            &second_root,
+        )
+        .expect("undo before the restore");
+
+        let codex_rows = db
+            .execute(
+                "SELECT 'saved' AS snapshot_id, id AS entry_id, type, name, parent_id, aliases,
+                        excluded_aliases, summary, icon, context_mode, children_budget, notes,
+                        NULL AS body_version_id, created_at, updated_at
+                   FROM codex_entries WHERE project_id = 'p1'",
+                &[],
+                "all",
+            )
+            .expect("capture codex rows");
+        create_project_snapshot(
+            &db,
+            CreateProjectSnapshotPayload {
+                project_id: "p1".into(),
+                snapshot_id: "saved".into(),
+                name: "saved".into(),
+                description: None,
+                created_at: "2026-08-23T00:00:00Z".into(),
+                tree_rows: vec![],
+                codex_rows,
+                snippet_rows: vec![],
+                version_ids: vec![],
+            },
+        )
+        .expect("create snapshot");
+        // 段階は変えず、別の項目だけを変えてから戻す。
+        db.execute(
+            "UPDATE codex_entries SET name = 'Renamed' WHERE id = 'e3'",
+            &[],
+            "run",
+        )
+        .expect("change another entry");
+        let inserts = db
+            .with_conn(|conn| {
+                let scopes = std::collections::HashSet::from([RestoreScope::Codex]);
+                Ok(build_canonical_restore_plan(conn, "p1", "saved", &scopes)?.inserts)
+            })
+            .expect("restore plan");
+        let restored = apply_project_snapshot_restore(
+            &db,
+            ApplyProjectSnapshotRestorePayload {
+                project_id: "p1".into(),
+                snapshot_id: "saved".into(),
+                session_id: "session".into(),
+                request_id: "restore".into(),
+                scopes: vec![RestoreScope::Codex],
+                inserts,
+            },
+        )
+        .expect("restore");
+        assert!(!restored.no_op);
+        db.with_conn(|conn| {
+            assert_eq!(restore_marker_count(conn, "p1")?, 1);
+            Ok(())
+        })
+        .expect("restore marker");
+
+        let before = phase_replay_state(&db);
+        assert_eq!(
+            before.0,
+            vec![("phase-stale".to_string(), 3, Some("V1".to_string()))]
+        );
+        for (origin, operation, fields, root) in [
+            (
+                NarrativeChangeOrigin::Undo,
+                "phase.update",
+                update(3, "V0"),
+                &first_root,
+            ),
+            (
+                NarrativeChangeOrigin::Redo,
+                "phase.update",
+                update(3, "V2"),
+                &second_root,
+            ),
+            (
+                NarrativeChangeOrigin::Undo,
+                "phase.delete",
+                json!({"phaseId": "phase-stale", "expectedVersion": 3}),
+                &create_root,
+            ),
+        ] {
+            let error = replay(origin, operation, fields, root)
+                .expect_err("a change older than the restore cannot be replayed");
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("NARRATIVE_CHANGE_FEED_REPLAY_SUPERSEDED_BY_RESTORE:"),
+                "{origin:?} {operation}: {error}"
+            );
+            assert_eq!(phase_replay_state(&db), before, "{origin:?} {operation}");
+        }
+
+        // 復元より後の変更は戻せる。
+        let later_root = forward("phase.update", update(3, "Later"));
+        replay(
+            NarrativeChangeOrigin::Undo,
+            "phase.update",
+            update(4, "V1"),
+            &later_root,
+        )
+        .expect("undo a change made after the restore");
+    }
+
+    #[test]
+    fn typed_phase_replay_summary_check_searches_by_the_forward_event_uid() {
+        let db = test_db();
+        screen_write(
+            &db,
+            mutation(
+                "p1",
+                "phase.create",
+                json!({
+                    "phaseId": "phase-bulk", "entryId": "e1", "label": "Start",
+                    "summaryOverride": "S0", "detailOverrides": [],
+                }),
+            ),
+        )
+        .expect("create phase");
+        let update = |base_version: i64, field: &str, value: String| {
+            let mut fields = json!({"phaseId": "phase-bulk", "baseVersion": base_version});
+            fields[field] = json!(value);
+            let response =
+                screen_write(&db, mutation("p1", "phase.update", fields)).expect("update phase");
+            transaction_id(&response)
+        };
+        let label_root = update(0, "label", "Renamed".to_string());
+        let summary_root = update(1, "summaryOverride", "S1".to_string());
+        // 同じ段階の、概要を送る別の取引を多く並べる。
+        for version in 2..202 {
+            update(version, "summaryOverride", format!("S{version}"));
+        }
+
+        let undo = |root: &str| {
+            history_write(
+                &db,
+                typed_replay(
+                    mutation(
+                        "p1",
+                        "phase.update",
+                        json!({
+                            "phaseId": "phase-bulk", "baseVersion": 202,
+                            "summaryOverride": "S0",
+                        }),
+                    ),
+                    NarrativeChangeOrigin::Undo,
+                    root,
+                ),
+            )
+        };
+        let before = phase_replay_state(&db);
+        let error = undo(&label_root).expect_err("the named transaction sent no summary");
+        assert_eq!(
+            error.to_string(),
+            "typed inverse Change Feed lineage does not include /summaryOverride"
+        );
+        assert_eq!(phase_replay_state(&db), before);
+        undo(&summary_root).expect("the named transaction sent a summary");
+
+        // 行が多くても、元の取引の event は UNIQUE の索引で引く。
+        db.with_conn(|conn| {
+            let mut statement = conn.prepare(&format!(
+                "EXPLAIN QUERY PLAN {TYPED_PHASE_REPLAY_SUMMARY_SQL}"
+            ))?;
+            let plan = statement
+                .query_map(params![summary_root, "p1", "phase-bulk"], |row| {
+                    row.get::<_, String>(3)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert!(
+                plan.iter().any(|line| line.starts_with("SEARCH event_row ")
+                    && line.ends_with("(project_id=? AND canonical_change_event_uid=?)")),
+                "{plan:?}"
+            );
+            Ok(())
+        })
+        .expect("query plan");
+    }
+
+    /// 復元より古い再生を断る文。
+    const SUPERSEDED_BY_RESTORE: &str = "NARRATIVE_CHANGE_FEED_REPLAY_SUPERSEDED_BY_RESTORE: the change being replayed predates a project snapshot restore and can no longer be undone or redone";
+
+    /// 再生の結果。通った時は、拒否の文と並べて読めるように返値を入れる。
+    fn replay_outcome(db: &Database, payload: AgentCodexMutationPayload) -> String {
+        match history_write(db, payload) {
+            Ok(response) => format!("accepted: {response}"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn typed_phase_replay_older_than_a_restore_is_refused_before_version_checks() {
+        use crate::narrative_extraction::change_feed::restore_fixture_tests::restore_marker_count;
+        use crate::project_snapshots::{
+            apply_project_snapshot_restore, build_canonical_restore_plan, create_project_snapshot,
+            ApplyProjectSnapshotRestorePayload, CreateProjectSnapshotPayload, RestoreScope,
+        };
+
+        let db = test_db();
+        db.with_conn(|conn| {
+            crate::narrative_extraction::create_epoch_in_tx(conn, "p1", "manual-rebuild", None)?;
+            conn.execute_batch(
+                "INSERT INTO chat_sessions (id, project_id, title)
+                   VALUES ('session', 'p1', 'Local');",
+            )?;
+            Ok(())
+        })
+        .expect("prepare restore");
+        let create = |id: &str| {
+            json!({
+                "phaseId": id, "entryId": "e1", "label": "Start",
+                "summaryOverride": "冬の章", "detailOverrides": [],
+            })
+        };
+        let recreate = |id: &str, version: i64| {
+            let mut fields = create(id);
+            fields["version"] = json!(version);
+            fields
+        };
+        let delete_at =
+            |id: &str, version: &Value| json!({"phaseId": id, "expectedVersion": version});
+        let forward = |operation: &str, fields: Value| {
+            let response =
+                screen_write(&db, mutation("p1", operation, fields)).expect("forward write");
+            transaction_id(&response)
+        };
+        // kept は復元で内容が戻る。gone は控えの前に消す。back は控えの後に消し、復元で戻る。
+        // same は復元で変わらない（削除して作り直してから控える）。
+        let kept_create = forward("phase.create", create("phase-kept"));
+        forward("phase.create", create("phase-gone"));
+        let gone_delete = forward("phase.delete", delete_at("phase-gone", &json!(0)));
+        forward("phase.create", create("phase-back"));
+        forward("phase.create", create("phase-same"));
+        let same_delete = forward("phase.delete", delete_at("phase-same", &json!(0)));
+        let same_restored = history_write(
+            &db,
+            typed_replay(
+                mutation("p1", "phase.create", recreate("phase-same", 1)),
+                NarrativeChangeOrigin::Undo,
+                &same_delete,
+            ),
+        )
+        .expect("undo the deletion before the snapshot");
+
+        let codex_rows = db
+            .execute(
+                "SELECT 'saved' AS snapshot_id, id AS entry_id, type, name, parent_id, aliases,
+                        excluded_aliases, summary, icon, context_mode, children_budget, notes,
+                        NULL AS body_version_id, created_at, updated_at
+                   FROM codex_entries WHERE project_id = 'p1'",
+                &[],
+                "all",
+            )
+            .expect("capture codex rows");
+        create_project_snapshot(
+            &db,
+            CreateProjectSnapshotPayload {
+                project_id: "p1".into(),
+                snapshot_id: "saved".into(),
+                name: "saved".into(),
+                description: None,
+                created_at: "2026-08-23T00:00:00Z".into(),
+                tree_rows: vec![],
+                codex_rows,
+                snippet_rows: vec![],
+                version_ids: vec![],
+            },
+        )
+        .expect("create snapshot");
+        let kept_update = forward(
+            "phase.update",
+            json!({"phaseId": "phase-kept", "baseVersion": 0, "summaryOverride": "春の章"}),
+        );
+        let back_delete = forward("phase.delete", delete_at("phase-back", &json!(0)));
+        let inserts = db
+            .with_conn(|conn| {
+                let scopes = std::collections::HashSet::from([RestoreScope::Codex]);
+                Ok(build_canonical_restore_plan(conn, "p1", "saved", &scopes)?.inserts)
+            })
+            .expect("restore plan");
+        let restored = apply_project_snapshot_restore(
+            &db,
+            ApplyProjectSnapshotRestorePayload {
+                project_id: "p1".into(),
+                snapshot_id: "saved".into(),
+                session_id: "session".into(),
+                request_id: "restore".into(),
+                scopes: vec![RestoreScope::Codex],
+                inserts,
+            },
+        )
+        .expect("restore");
+        assert!(!restored.no_op);
+        db.with_conn(|conn| {
+            assert_eq!(restore_marker_count(conn, "p1")?, 1);
+            Ok(())
+        })
+        .expect("restore marker");
+
+        let before = phase_replay_state(&db);
+        let row = |id: &str| before.0.iter().find(|row| row.0 == id);
+        // 内容が戻った段階は版が進み、控えの後に消した段階は戻り、控えの前に消した段階は無い。
+        assert!(row("phase-kept").expect("kept row").1 > 1);
+        assert!(row("phase-back").is_some());
+        assert!(row("phase-gone").is_none());
+
+        let outcomes = [
+            // 更新の Undo（復元の前の版）
+            (
+                NarrativeChangeOrigin::Undo,
+                "phase.update",
+                json!({"phaseId": "phase-kept", "baseVersion": 1, "summaryOverride": "冬の章"}),
+                &kept_update,
+            ),
+            // 作成の Undo（復元の前の版）
+            (
+                NarrativeChangeOrigin::Undo,
+                "phase.delete",
+                delete_at("phase-kept", &json!(1)),
+                &kept_create,
+            ),
+            // 削除の Undo（復元で行が戻った段階）
+            (
+                NarrativeChangeOrigin::Undo,
+                "phase.create",
+                recreate("phase-back", 1),
+                &back_delete,
+            ),
+            // 削除の Undo（行が無い段階。版は消した版以下）
+            (
+                NarrativeChangeOrigin::Undo,
+                "phase.create",
+                recreate("phase-gone", 0),
+                &gone_delete,
+            ),
+            // 削除の Redo（復元で行と版が変わらない段階）
+            (
+                NarrativeChangeOrigin::Redo,
+                "phase.delete",
+                delete_at("phase-same", &same_restored["version"]),
+                &same_delete,
+            ),
+            // 更新の Redo（復元の前の版）
+            (
+                NarrativeChangeOrigin::Redo,
+                "phase.update",
+                json!({"phaseId": "phase-kept", "baseVersion": 1, "summaryOverride": "春の章"}),
+                &kept_update,
+            ),
+        ]
+        .map(|(origin, operation, fields, root)| {
+            replay_outcome(
+                &db,
+                typed_replay(mutation("p1", operation, fields), origin, root),
+            )
+        });
+        assert_eq!(outcomes, [SUPERSEDED_BY_RESTORE; 6]);
+        assert_eq!(phase_replay_state(&db), before);
+    }
+
+    #[test]
+    fn typed_phase_recreate_requires_a_version_above_the_deleted_one() {
+        let db = test_db();
+        let create = json!({
+            "phaseId": "phase-floor", "entryId": "e1", "label": "Start",
+            "summaryOverride": "冬の章", "detailOverrides": [],
+        });
+        screen_write(&db, mutation("p1", "phase.create", create.clone())).expect("create phase");
+        for base_version in [0, 1] {
+            screen_write(
+                &db,
+                mutation(
+                    "p1",
+                    "phase.update",
+                    json!({"phaseId": "phase-floor", "baseVersion": base_version, "label": "Edited"}),
+                ),
+            )
+            .expect("update phase");
+        }
+        let deleted = screen_write(
+            &db,
+            mutation(
+                "p1",
+                "phase.delete",
+                json!({"phaseId": "phase-floor", "expectedVersion": 2}),
+            ),
+        )
+        .expect("delete phase");
+        let root = transaction_id(&deleted);
+        let recreate = |version: Value| {
+            let mut fields = create.clone();
+            fields["version"] = version;
+            typed_replay(
+                mutation("p1", "phase.create", fields),
+                NarrativeChangeOrigin::Undo,
+                &root,
+            )
+        };
+
+        // 同じ版、小さい版、null、省略は断る。
+        let before = phase_replay_state(&db);
+        let omitted = typed_replay(
+            mutation("p1", "phase.create", create.clone()),
+            NarrativeChangeOrigin::Undo,
+            &root,
+        );
+        let outcomes = [
+            recreate(json!(2)),
+            recreate(json!(1)),
+            recreate(json!(0)),
+            recreate(Value::Null),
+            omitted,
+        ]
+        .map(|payload| replay_outcome(&db, payload));
+        assert_eq!(outcomes, ["phase 'phase-floor' version conflict"; 5]);
+        assert_eq!(phase_replay_state(&db), before);
+
+        // 1 大きい版は通り、版が前へ進む。同じ要求の再送は同じ結果を返す。
+        let accepted = recreate(json!(3));
+        let first = history_write(&db, accepted.clone()).expect("one above the deleted version");
+        let first_version = first["version"].as_i64().expect("version");
+        assert!(first_version > 2);
+        let mut retry = accepted;
+        retry.undo_journal_id = Some(uuid::Uuid::new_v4().to_string());
+        assert_eq!(
+            history_write(&db, retry).expect("retry the same request"),
+            first
+        );
+
+        // 2 大きい版も通る。
+        history_write(
+            &db,
+            typed_replay(
+                mutation(
+                    "p1",
+                    "phase.delete",
+                    json!({"phaseId": "phase-floor", "expectedVersion": first_version}),
+                ),
+                NarrativeChangeOrigin::Redo,
+                &root,
+            ),
+        )
+        .expect("redo the deletion");
+        history_write(&db, recreate(json!(first_version + 2)))
+            .expect("two above the deleted version");
+    }
+
+    #[test]
+    fn typed_phase_recreate_is_refused_without_a_usable_delete_record() {
+        let db = test_db();
+        let create = |id: &str| json!({"phaseId": id, "entryId": "e1", "label": "Start", "detailOverrides": []});
+        let forward = |operation: &str, fields: Value| {
+            let response =
+                screen_write(&db, mutation("p1", operation, fields)).expect("forward write");
+            transaction_id(&response)
+        };
+        let delete =
+            |id: &str| forward("phase.delete", json!({"phaseId": id, "expectedVersion": 0}));
+        let recreate = |id: &str, version: i64, origin: NarrativeChangeOrigin, root: &str| {
+            let mut fields = create(id);
+            fields["version"] = json!(version);
+            typed_replay(mutation("p1", "phase.create", fields), origin, root)
+        };
+        let set_deleted_version = |id: &str, version: Option<i64>| {
+            db.with_conn(|conn| {
+                Ok(conn.execute(
+                    "UPDATE narrative_change_events SET before_version = ?1
+                      WHERE project_id = 'p1' AND mutation_kind = 'delete'
+                        AND json_extract(object_key_json, '$.phaseId') = ?2",
+                    params![version, id],
+                )?)
+            })
+            .expect("rewrite the delete record")
+        };
+
+        // 段階が残っていて、直近の記録が削除でない。
+        let live_create = forward("phase.create", create("phase-live"));
+        // 削除の記録の版が NULL。
+        forward("phase.create", create("phase-null"));
+        let null_delete = delete("phase-null");
+        assert_eq!(set_deleted_version("phase-null", None), 1);
+        // 削除の記録の版が i64 の最大。
+        forward("phase.create", create("phase-max"));
+        let max_delete = delete("phase-max");
+        assert_eq!(set_deleted_version("phase-max", Some(i64::MAX)), 1);
+
+        let before = phase_replay_state(&db);
+        let outcomes = [
+            recreate("phase-live", 5, NarrativeChangeOrigin::Redo, &live_create),
+            recreate("phase-null", 5, NarrativeChangeOrigin::Undo, &null_delete),
+            recreate("phase-max", 5, NarrativeChangeOrigin::Undo, &max_delete),
+            recreate(
+                "phase-max",
+                i64::MAX,
+                NarrativeChangeOrigin::Undo,
+                &max_delete,
+            ),
+        ]
+        .map(|payload| replay_outcome(&db, payload));
+        assert_eq!(
+            outcomes,
+            [
+                "phase 'phase-live' version conflict",
+                "phase 'phase-null' version conflict",
+                "phase 'phase-max' version conflict",
+                "phase 'phase-max' version conflict",
+            ]
+        );
+        assert_eq!(phase_replay_state(&db), before);
+    }
+
+    #[test]
+    fn typed_phase_recreate_is_refused_with_a_negative_delete_record() {
+        let db = test_db();
+        let create = json!({
+            "phaseId": "phase-negative", "entryId": "e1", "label": "Start", "detailOverrides": [],
+        });
+        screen_write(&db, mutation("p1", "phase.create", create.clone())).expect("create phase");
+        let deleted = screen_write(
+            &db,
+            mutation(
+                "p1",
+                "phase.delete",
+                json!({"phaseId": "phase-negative", "expectedVersion": 0}),
+            ),
+        )
+        .expect("delete phase");
+        let root = transaction_id(&deleted);
+        let rewritten = db
+            .with_conn(|conn| {
+                Ok(conn.execute(
+                    "UPDATE narrative_change_events SET before_version = -1
+                      WHERE project_id = 'p1' AND mutation_kind = 'delete'
+                        AND json_extract(object_key_json, '$.phaseId') = 'phase-negative'",
+                    [],
+                )?)
+            })
+            .expect("rewrite the delete record");
+        assert_eq!(rewritten, 1);
+
+        // 壊れた負の版は、それより大きい版を送っても断る。
+        let before = phase_replay_state(&db);
+        let outcomes = [0, 5].map(|version| {
+            let mut fields = create.clone();
+            fields["version"] = json!(version);
+            let payload = typed_replay(
+                mutation("p1", "phase.create", fields),
+                NarrativeChangeOrigin::Undo,
+                &root,
+            );
+            replay_outcome(&db, payload)
+        });
+        assert_eq!(outcomes, ["phase 'phase-negative' version conflict"; 2]);
+        assert_eq!(phase_replay_state(&db), before);
+    }
+
+    #[test]
+    fn typed_phase_recreate_floor_follows_the_latest_delete() {
+        let db = test_db();
+        let create = json!({
+            "phaseId": "phase-cycle", "entryId": "e1", "label": "Start", "detailOverrides": [],
+        });
+        screen_write(&db, mutation("p1", "phase.create", create.clone())).expect("create phase");
+        let deleted = screen_write(
+            &db,
+            mutation(
+                "p1",
+                "phase.delete",
+                json!({"phaseId": "phase-cycle", "expectedVersion": 0}),
+            ),
+        )
+        .expect("delete phase");
+        let root = transaction_id(&deleted);
+        let recreate = |version: i64| {
+            let mut fields = create.clone();
+            fields["version"] = json!(version);
+            typed_replay(
+                mutation("p1", "phase.create", fields),
+                NarrativeChangeOrigin::Undo,
+                &root,
+            )
+        };
+        let first = history_write(&db, recreate(1)).expect("first undo of the deletion");
+        let first_version = first["version"].as_i64().expect("version");
+        // 作り直しの版は記録の末尾まで進むので、二周目の下限は元の削除より大きい。
+        assert!(first_version > 1);
+        history_write(
+            &db,
+            typed_replay(
+                mutation(
+                    "p1",
+                    "phase.delete",
+                    json!({"phaseId": "phase-cycle", "expectedVersion": first_version}),
+                ),
+                NarrativeChangeOrigin::Redo,
+                &root,
+            ),
+        )
+        .expect("redo the deletion");
+
+        // 元の削除の版の次では足りず、直近の削除で消した版より大きい版が要る。
+        let before = phase_replay_state(&db);
+        let outcomes =
+            [recreate(1), recreate(first_version)].map(|payload| replay_outcome(&db, payload));
+        assert_eq!(outcomes, ["phase 'phase-cycle' version conflict"; 2]);
+        assert_eq!(phase_replay_state(&db), before);
+        history_write(&db, recreate(first_version + 1)).expect("above the latest deleted version");
+    }
+
+    #[test]
+    fn screen_phase_create_reuses_a_deleted_id_without_a_version() {
+        let db = test_db();
+        let create = json!({
+            "phaseId": "phase-reuse", "entryId": "e1", "label": "Start", "detailOverrides": [],
+        });
+        screen_write(&db, mutation("p1", "phase.create", create.clone())).expect("create phase");
+        screen_write(
+            &db,
+            mutation(
+                "p1",
+                "phase.delete",
+                json!({"phaseId": "phase-reuse", "expectedVersion": 0}),
+            ),
+        )
+        .expect("delete phase");
+        let reused = screen_write(&db, mutation("p1", "phase.create", create))
+            .expect("a normal create has no version floor");
+        assert_eq!(reused["version"], 0);
     }
 
     fn assert_phase_id_taken(phase_id: &str) -> anyhow::Result<()> {

@@ -14,6 +14,8 @@ import { getTableColumns, getTableName } from "drizzle-orm";
 import i18next from "i18next";
 import { toast } from "sonner";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
+import { replaceSummary, summaryText } from "./summaryField.testSupport";
 import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
 import { acquireQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
@@ -1251,7 +1253,7 @@ async function openWithBothConflicts() {
   vi.useFakeTimers();
   await createConflict();
 
-  fireEvent.change(summary, { target: { value: "要約の下書き" } });
+  replaceSummary(summary, "要約の下書き");
   db.prepare(
     "UPDATE codex_entries SET summary = ?, version = version + 1 WHERE id = ?",
   ).run("外で保存した要約", entry.id);
@@ -1284,7 +1286,7 @@ it("同時に帯がある時、欄の保持は欄だけを書き、項目の帯�
   expect(mutate).toHaveBeenCalledTimes(2);
   expect(banner()).not.toBeInTheDocument();
   expect(itemBanner.getByTestId(keepId)).toBeInTheDocument();
-  expect(summary).toHaveValue("要約の下書き");
+  expect(summaryText(summary)).toBe("要約の下書き");
   expect(savedEntry()).toEqual(before);
   expect(updateEntry).not.toHaveBeenCalled();
 });
@@ -1300,11 +1302,14 @@ it("同時に帯がある時、項目の保持は要約だけを書き、欄の�
   await elapse(1000);
 
   expect(updateEntry).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({ summary: "要約の下書き", baseVersion: 2 }),
+    expect.objectContaining({
+      summary: summaryDocFromPlain("要約の下書き"),
+      baseVersion: 2,
+    }),
   );
   expect(savedEntry()).toEqual({
     ...before,
-    summary: "要約の下書き",
+    summary: summaryDocFromPlain("要約の下書き"),
     version: 3,
   });
   expect(itemBanner.queryByTestId(keepId)).not.toBeInTheDocument();
@@ -1324,7 +1329,7 @@ it("同時に帯がある時、項目を再読み込みしても、欄の帯と�
   });
   await elapse();
 
-  expect(summary).toHaveValue("外で保存した要約");
+  expect(summaryText(summary)).toBe("外で保存した要約");
   expect(itemBanner.queryByTestId(reloadId)).not.toBeInTheDocument();
   expect(banner()).toBeInTheDocument();
   expect(textEditor().getText()).toBe(local);

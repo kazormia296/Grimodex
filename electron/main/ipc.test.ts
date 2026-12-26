@@ -172,6 +172,7 @@ async function issueAgentCapability(
   toolName: string,
   input: Record<string, unknown>,
   senderId: number,
+  model = "gpt-test",
 ): Promise<{
   capability?: string;
   requestId: string;
@@ -198,7 +199,7 @@ async function issueAgentCapability(
     {
       dbExecute,
       getAiSettings: vi.fn(async () =>
-        JSON.stringify({ provider: "openai", model: "gpt-test" }),
+        JSON.stringify({ provider: "openai", model }),
       ),
       sendAgentMessage,
     } as unknown as NapiBackendLike,
@@ -217,7 +218,7 @@ async function issueAgentCapability(
       messages: [{ role: "user", content: "write" }],
       tools: [{ name: toolName }],
       provider: "openai",
-      model: "gpt-test",
+      model,
       chatMessageId,
       auditContext: {
         expectedWorkspacePath: "/tmp/workspace",
@@ -6059,6 +6060,270 @@ describe("registerIpcRouter fail-soft logging", () => {
     });
   });
 
+  it("create と update の概要の出典は番兵の model を持ち、本文の出典と記録の model は実名を保つ", async () => {
+    const contentModel = (value: unknown) => {
+      const root = JSON.parse(String(value)) as {
+        content?: Array<{
+          content?: Array<{
+            marks?: Array<{ type?: string; attrs?: Record<string, unknown> }>;
+          }>;
+        }>;
+      };
+      return root.content?.[0]?.content?.[0]?.marks?.find(
+        (mark) => mark.type === "authorship",
+      )?.attrs?.model;
+    };
+    const document = JSON.stringify({
+      type: "doc",
+      content: [
+        { type: "paragraph", content: [{ type: "text", text: "AI text" }] },
+      ],
+    });
+    const senderId = 730;
+    const createGrant = await issueAgentCapability(
+      "create_codex_entry",
+      { type: "lore", name: "概要の出典", summary: "要約", content: "AI text" },
+      senderId,
+    );
+    const createPayload = bindRendererAuthorityForIpc(
+      "agent_codex_create",
+      {
+        payload: agentCapabilityPayload(createGrant, {
+          typeSlug: "lore",
+          name: "概要の出典",
+          entryId: createGrant.expectedEntityId,
+          summary: "要約",
+          content: document,
+        }),
+      },
+      senderId,
+    ).payload as Record<string, unknown>;
+    expect(createPayload.authorityRoute).toBe("interactive-agent-command");
+    expect(
+      (createPayload.authorshipSpans as Array<Record<string, unknown>>)[0],
+    ).toMatchObject({
+      fromPos: 0,
+      toPos: 2,
+      source: "ai",
+      model: "__lane_summary__",
+    });
+    expect(
+      (createPayload.authorshipSpans as Array<Record<string, unknown>>)[1]
+        ?.model,
+    ).toBe("gpt-test");
+    expect(createPayload.model).toBe("gpt-test");
+    expect(contentModel(createPayload.content)).toBe("gpt-test");
+
+    const updateSenderId = 731;
+    const updateGrant = await issueAgentCapability(
+      "update_codex_entry",
+      { id: "entry-1", summary: "要約" },
+      updateSenderId,
+    );
+    const updatePayload = bindRendererAuthorityForIpc(
+      "agent_codex_update",
+      {
+        payload: agentCapabilityPayload(updateGrant, {
+          entryId: "entry-1",
+          baseVersion: 1,
+          summary: "要約",
+        }),
+      },
+      updateSenderId,
+    ).payload as Record<string, unknown>;
+    expect(updatePayload.authorityRoute).toBe("interactive-agent-command");
+    expect(
+      (updatePayload.authorshipSpans as Array<Record<string, unknown>>)[0]
+        ?.model,
+    ).toBe("__lane_summary__");
+    expect(updatePayload.authorshipSpanLanes).toEqual(["summary"]);
+  });
+
+  it.each([
+    ["__lane_summary__", 732],
+    ["__lane_content__", 733],
+    ["__lane_other__", 734],
+  ])(
+    "予約の形のモデル名 %s は記録に使わず、作成の束ねは拒まない",
+    async (model, codexSenderId) => {
+      const contentModel = (value: unknown) => {
+        const root = JSON.parse(String(value)) as {
+          content?: Array<{
+            content?: Array<{
+              marks?: Array<{ type?: string; attrs?: Record<string, unknown> }>;
+            }>;
+          }>;
+        };
+        return root.content?.[0]?.content?.[0]?.marks?.find(
+          (mark) => mark.type === "authorship",
+        )?.attrs?.model;
+      };
+      const document = JSON.stringify({
+        type: "doc",
+        content: [
+          { type: "paragraph", content: [{ type: "text", text: "AI text" }] },
+        ],
+      });
+      const grant = await issueAgentCapability(
+        "create_codex_entry",
+        {
+          type: "lore",
+          name: "概要の出典",
+          summary: "要約",
+          content: "AI text",
+        },
+        codexSenderId,
+        model,
+      );
+      const payload = bindRendererAuthorityForIpc(
+        "agent_codex_create",
+        {
+          payload: agentCapabilityPayload(grant, {
+            typeSlug: "lore",
+            name: "概要の出典",
+            entryId: grant.expectedEntityId,
+            summary: "要約",
+            content: document,
+          }),
+        },
+        codexSenderId,
+      ).payload as Record<string, unknown>;
+      expect(payload.authorityRoute).toBe("interactive-agent-command");
+      expect(payload.model).toBeNull();
+      expect(
+        (payload.authorshipSpans as Array<Record<string, unknown>>).map(
+          (span) => span.model,
+        ),
+      ).toEqual(["__lane_summary__", "__lane_content__"]);
+      expect(contentModel(payload.content)).toBeNull();
+
+      const snippetSenderId = codexSenderId + 10;
+      const snippetGrant = await issueAgentCapability(
+        "create_snippet",
+        { title: "予約名", content: "AI text" },
+        snippetSenderId,
+        model,
+      );
+      const snippetPayload = bindRendererAuthorityForIpc(
+        "agent_snippet_create",
+        {
+          payload: agentCapabilityPayload(snippetGrant, {
+            title: "予約名",
+            snippetId: snippetGrant.expectedEntityId,
+            content: document,
+          }),
+        },
+        snippetSenderId,
+      ).payload as Record<string, unknown>;
+      expect(snippetPayload.model).toBeNull();
+      expect(
+        (snippetPayload.authorshipSpans as Array<Record<string, unknown>>)[0]
+          ?.model,
+      ).toBe("__lane_content__");
+      expect(contentModel(snippetPayload.content)).toBeNull();
+    },
+  );
+
+  const oneLineDocument = (text: string) =>
+    JSON.stringify({
+      type: "doc",
+      content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+    });
+
+  const firstMarkModel = (value: unknown) => {
+    const root = JSON.parse(String(value)) as {
+      content?: Array<{
+        content?: Array<{
+          marks?: Array<{ type?: string; attrs?: Record<string, unknown> }>;
+        }>;
+      }>;
+    };
+    return root.content?.[0]?.content?.[0]?.marks?.find(
+      (mark) => mark.type === "authorship",
+    )?.attrs?.model;
+  };
+
+  it.each([
+    ["__lane_x", 750],
+    ["x__lane_a__", 751],
+    ["__LANE_SUMMARY__", 752],
+    [" __lane_a__ ", 753],
+    ["provider/__lane_a__", 754],
+  ])(
+    "予約の形に当たらないモデル名 %j は、そのまま記録に使う",
+    async (model, senderId) => {
+      const grant = await issueAgentCapability(
+        "create_codex_entry",
+        {
+          type: "lore",
+          name: "概要の出典",
+          summary: "要約",
+          content: "AI text",
+        },
+        senderId,
+        model,
+      );
+      const payload = bindRendererAuthorityForIpc(
+        "agent_codex_create",
+        {
+          payload: agentCapabilityPayload(grant, {
+            typeSlug: "lore",
+            name: "概要の出典",
+            entryId: grant.expectedEntityId,
+            summary: "要約",
+            content: oneLineDocument("AI text"),
+          }),
+        },
+        senderId,
+      ).payload as Record<string, unknown>;
+      expect(payload.authorityRoute).toBe("interactive-agent-command");
+      expect(payload.model).toBe(model);
+      expect(
+        (payload.authorshipSpans as Array<Record<string, unknown>>).map(
+          (span) => span.model,
+        ),
+      ).toEqual(["__lane_summary__", model]);
+      expect(firstMarkModel(payload.content)).toBe(model);
+    },
+  );
+
+  it.each([
+    ["__lane_summary__", 770],
+    ["__lane_content__", 771],
+    ["__lane_other__", 772],
+  ])(
+    "予約の形のモデル名 %s は更新の記録にも使わず、更新の束ねは拒まない",
+    async (model, senderId) => {
+      const grant = await issueAgentCapability(
+        "update_codex_entry",
+        { id: "entry-1", summary: "要約", content: "AI text" },
+        senderId,
+        model,
+      );
+      const payload = bindRendererAuthorityForIpc(
+        "agent_codex_update",
+        {
+          payload: agentCapabilityPayload(grant, {
+            entryId: "entry-1",
+            baseVersion: 1,
+            summary: "要約",
+            content: oneLineDocument("AI text"),
+          }),
+        },
+        senderId,
+      ).payload as Record<string, unknown>;
+      expect(payload.authorityRoute).toBe("interactive-agent-command");
+      expect(payload.model).toBeNull();
+      expect(
+        (payload.authorshipSpans as Array<Record<string, unknown>>).map(
+          (span) => span.model,
+        ),
+      ).toEqual(["__lane_summary__", "__lane_content__"]);
+      expect(payload.authorshipSpanLanes).toEqual(["summary", "content"]);
+      expect(firstMarkModel(payload.content)).toBeNull();
+    },
+  );
+
   it("keeps fenced code blocks schema-valid and tracks their authorship spans", async () => {
     const markdown = "```ts\nconst value = 1\n```";
     const grant = await issueAgentCapability(
@@ -8511,6 +8776,7 @@ describe("NIR-1 router sender binding", () => {
     registerIpcRouter(
       {
         nir1EntityRelationRevisionRead: typedRead,
+        nir1EntityRelationBulkReviewList: typedRead,
       } as unknown as NapiBackendLike,
       {},
       undefined,
@@ -8552,6 +8818,26 @@ describe("NIR-1 router sender binding", () => {
       "nir1_entity_relation_revision_read",
       expect.objectContaining({ callerIdentity: identity }),
     );
+    const command = "nir1_entity_relation_bulk_review_list";
+    const page = {
+      expectedWorkspacePath: "/workspace-1",
+      projectId: "project-1",
+      cursor: null,
+      limit: 50,
+    };
+    expect(
+      await invokeHandler()({ sender: { id: 42 } }, command, page),
+    ).toEqual(envelope);
+    expect(typedRead).toHaveBeenLastCalledWith(page, JSON.stringify(identity));
+    for (const check of [
+      profileEgress.assertInvoke,
+      assertPlaintextPublication,
+    ]) {
+      expect(check).toHaveBeenCalledWith(
+        command,
+        expect.objectContaining({ callerIdentity: identity }),
+      );
+    }
   });
 
   it("runs typed prepare and target/current typed reads through D2a at both boundaries", async () => {

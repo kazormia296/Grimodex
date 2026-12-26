@@ -157,7 +157,7 @@ export function SnippetContextMenu({
         open={true}
         projectId={getCurrentProjectId()}
         initialTitle={snippet.title.slice(0, 60)}
-        initialIntent={snippet.content.slice(0, 200)}
+        initialIntent={exportPlainText(snippet.content).slice(0, 200)}
         onSave={handleSaveForeshadow}
         onClose={() => setForeshadowDialogOpen(false)}
       />

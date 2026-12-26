@@ -31,7 +31,7 @@ import type { SqliteSourceRevisionGuard } from "@/features/post-effect/types";
 
 export interface CodexSnapshotResult {
   snapshot: CodexSnapshot;
-  includedDetailNames: ReadonlySet<string>;
+  includedDetails: ReadonlyMap<string, string>;
   summaryUnreadable: boolean;
   unreadablePhaseSummaryIds: ReadonlySet<string>;
   projectId: string;
@@ -48,15 +48,17 @@ type SnapshotRowKind = "entry" | "detail" | "phase" | "phase-detail";
 const nullText = sql<string | null>`NULL`;
 const missingFieldType = nullText.as("detail_field_type");
 
-function parseIncludedDetailNames(json: string | null): Set<string> {
+function parseIncludedDetails(json: string | null): Map<string, string> {
   try {
-    const names: unknown = JSON.parse(json ?? "[]");
-    return Array.isArray(names) &&
-      names.every((name) => typeof name === "string")
-      ? new Set(names)
-      : new Set();
+    const details: unknown = JSON.parse(json ?? "{}");
+    return details !== null &&
+      typeof details === "object" &&
+      !Array.isArray(details) &&
+      Object.values(details).every((name) => typeof name === "string")
+      ? new Map(Object.entries(details))
+      : new Map();
   } catch {
-    return new Set();
+    return new Map();
   }
 }
 
@@ -102,12 +104,11 @@ export async function buildCodexSnapshot(
       phaseDetailName: nullText,
       phaseDetailValue: nullText,
       fieldType: missingFieldType,
-      // 値の有無とは独立に、項目の作品と種類で欄名を決める。
-      includedDetailNames: sql<string | null>`(
-        SELECT json_group_array(d.name) FROM ${codexDetailDefinitions} d
+      includedDetails: sql<string | null>`(
+        SELECT json_group_object(d.id, d.name) FROM ${codexDetailDefinitions} d
         WHERE d.project_id = codex_entries.project_id
           AND d.type_slug = codex_entries.type AND d.include_in_context = 1
-      )`.as("included_detail_names"),
+      )`.as("included_details"),
     })
     .from(codexEntries)
     .where(eq(codexEntries.id, entryId));
@@ -136,13 +137,16 @@ export async function buildCodexSnapshot(
       phaseDetailName: nullText,
       phaseDetailValue: nullText,
       fieldType: sql<string | null>`${codexDetailDefinitions.fieldType}`,
-      includedDetailNames: nullText,
+      includedDetails: nullText,
     })
     .from(codexDetailValues)
+    .innerJoin(codexEntries, eq(codexDetailValues.entryId, codexEntries.id))
     .innerJoin(
       codexDetailDefinitions,
       and(
         eq(codexDetailValues.definitionId, codexDetailDefinitions.id),
+        eq(codexDetailDefinitions.projectId, codexEntries.projectId),
+        eq(codexDetailDefinitions.typeSlug, codexEntries.type),
         eq(codexDetailDefinitions.includeInContext, 1),
       ),
     )
@@ -174,7 +178,7 @@ export async function buildCodexSnapshot(
       phaseDetailName: nullText,
       phaseDetailValue: nullText,
       fieldType: missingFieldType,
-      includedDetailNames: nullText,
+      includedDetails: nullText,
     })
     .from(codexEntryPhases)
     .where(eq(codexEntryPhases.entryId, entryId));
@@ -203,17 +207,20 @@ export async function buildCodexSnapshot(
       phaseDetailName: sql<string | null>`${codexDetailDefinitions.name}`,
       phaseDetailValue: sql<string | null>`${codexPhaseDetailOverrides.value}`,
       fieldType: sql<string | null>`${codexDetailDefinitions.fieldType}`,
-      includedDetailNames: nullText,
+      includedDetails: nullText,
     })
     .from(codexPhaseDetailOverrides)
     .innerJoin(
       codexEntryPhases,
       eq(codexPhaseDetailOverrides.phaseId, codexEntryPhases.id),
     )
+    .innerJoin(codexEntries, eq(codexEntryPhases.entryId, codexEntries.id))
     .innerJoin(
       codexDetailDefinitions,
       and(
         eq(codexPhaseDetailOverrides.definitionId, codexDetailDefinitions.id),
+        eq(codexDetailDefinitions.projectId, codexEntries.projectId),
+        eq(codexDetailDefinitions.typeSlug, codexEntries.type),
         eq(codexDetailDefinitions.includeInContext, 1),
       ),
     )
@@ -252,6 +259,7 @@ export async function buildCodexSnapshot(
       ? []
       : [
           {
+            definitionId: row.detailId,
             name: row.detailName,
             value,
             fieldType: row.fieldType ?? undefined,
@@ -299,6 +307,7 @@ export async function buildCodexSnapshot(
     const value = detailValueToPlainText(row.phaseDetailValue);
     if (value.trim() !== "") {
       phase.details.push({
+        definitionId: row.phaseDetailId,
         name: row.phaseDetailName,
         value,
         fieldType: row.fieldType ?? undefined,
@@ -349,7 +358,7 @@ export async function buildCodexSnapshot(
 
   return {
     snapshot,
-    includedDetailNames: parseIncludedDetailNames(entry.includedDetailNames),
+    includedDetails: parseIncludedDetails(entry.includedDetails),
     summaryUnreadable: summaryForAi(entry.summary).unreadable,
     unreadablePhaseSummaryIds,
     projectId: entry.projectId,

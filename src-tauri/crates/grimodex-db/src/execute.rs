@@ -509,7 +509,7 @@ fn build_clock_accessor_names(conn: &Connection) -> Option<HashSet<String>> {
     )
 }
 
-fn renderer_sql_rejection(ctx: AuthContext<'_>) -> Option<String> {
+fn renderer_sql_rejection(ctx: AuthContext<'_>, origin: SqlOrigin) -> Option<String> {
     if !matches!(ctx.database_name, None | Some("main") | Some("temp")) {
         return Some("access to an attached database".to_string());
     }
@@ -571,6 +571,25 @@ fn renderer_sql_rejection(ctx: AuthContext<'_>) -> Option<String> {
             || table_name.eq_ignore_ascii_case("narrative_codex_context_clear_marks"))
     {
         return Some("read from closed Codex context table".to_owned());
+    }
+
+    if matches!(ctx.action,
+        AuthAction::Read { table_name, .. }
+        | AuthAction::Insert { table_name }
+        | AuthAction::Update { table_name, .. }
+        | AuthAction::Delete { table_name }
+        if table_name.eq_ignore_ascii_case("narrative_author_orders"))
+    {
+        return Some("access to closed author orders table".to_owned());
+    }
+
+    // 作者の年表は全列を取得してから表示用の項目を選ぶ。
+    if origin == SqlOrigin::McpGeneric
+        && matches!(ctx.action, AuthAction::Read { table_name, column_name }
+            if table_name.eq_ignore_ascii_case("events")
+                && column_name.eq_ignore_ascii_case("date_origin"))
+    {
+        return Some("read from events.date_origin".to_owned());
     }
 
     // 構造の健全性の照合値・判断は通常モードの汎用 SQL でも閉じる。
@@ -934,6 +953,7 @@ fn untrusted_sql_needs_reserved_project_setting_guard(sql: &str) -> bool {
 
 fn with_untrusted_sql_policy<T, F>(
     conn: &mut Connection,
+    origin: SqlOrigin,
     clock_accessor_cache: &ClockAccessorCache,
     reserved_project_setting_guard_requested: bool,
     operation: F,
@@ -972,7 +992,7 @@ where
             let clock_reason = || clock_surface_rejection(&ctx, allowed_clock_accessors.as_ref());
             if let Some(reason) = profile_reason
                 .or_else(clock_reason)
-                .or_else(|| renderer_sql_rejection(ctx))
+                .or_else(|| renderer_sql_rejection(ctx, origin))
             {
                 if let Ok(mut denied) = denied_for_hook.lock() {
                     // A direct mutation of a protected parent may also trigger
@@ -1230,6 +1250,7 @@ impl Database {
                         });
                     let result = with_untrusted_sql_policy(
                         &mut conn,
+                        origin,
                         &self.clock_accessor_cache,
                         reserved_project_setting_guard_requested,
                         |conn| Self::execute_batch_tx_with_conn(conn, statements),
@@ -1578,6 +1599,7 @@ impl Database {
                         untrusted_sql_needs_reserved_project_setting_guard(sql);
                     let result = with_untrusted_sql_policy(
                         &mut conn,
+                        origin,
                         &self.clock_accessor_cache,
                         reserved_project_setting_guard_requested,
                         |conn| Self::execute_with_conn_result(conn, sql, params, method),
@@ -5384,10 +5406,16 @@ mod tests {
     fn session_work_delete_context_defaults_to_deny_between_statements() {
         let db = session_work_seeded_db();
         let mut conn = db.lock_conn().expect("lock test connection");
-        let error = with_untrusted_sql_policy(&mut conn, &db.clock_accessor_cache, false, |conn| {
-            Database::execute_with_conn_result(conn, "SELECT 1", &[], "all")?;
-            Ok(conn.execute("DELETE FROM session_work_plans", [])?)
-        })
+        let error = with_untrusted_sql_policy(
+            &mut conn,
+            SqlOrigin::Renderer,
+            &db.clock_accessor_cache,
+            false,
+            |conn| {
+                Database::execute_with_conn_result(conn, "SELECT 1", &[], "all")?;
+                Ok(conn.execute("DELETE FROM session_work_plans", [])?)
+            },
+        )
         .expect_err("a DELETE without statement context must be denied");
         assert_eq!(
             error.to_string(),
@@ -5731,8 +5759,12 @@ mod tests {
         let db = agent_record_seeded_db();
         {
             let mut conn = db.lock_conn().expect("lock test connection");
-            let error =
-                with_untrusted_sql_policy(&mut conn, &db.clock_accessor_cache, false, |conn| {
+            let error = with_untrusted_sql_policy(
+                &mut conn,
+                SqlOrigin::Renderer,
+                &db.clock_accessor_cache,
+                false,
+                |conn| {
                     Database::execute_with_conn_result(
                         conn,
                         "SELECT * FROM missing_test_table",
@@ -5741,8 +5773,9 @@ mod tests {
                     )
                     .expect_err("statement with missing target must fail");
                     Ok(conn.execute("DELETE FROM agent_runs", [])?)
-                })
-                .expect_err("a DELETE without statement context must be denied");
+                },
+            )
+            .expect_err("a DELETE without statement context must be denied");
             assert_eq!(
                 error.to_string(),
                 format!("{PROTECTED_WRITER_SQL_ERROR}: denied {AGENT_RECORD_MUTATION_REASON}")
@@ -6003,8 +6036,9 @@ mod tests {
             .iter()
             .filter(|table| is_read_open_table(table.name))
             .count();
-        assert_eq!((closed, read_open), (49, 58));
+        assert_eq!((closed, read_open), (50, 58));
         for name in [
+            "narrative_author_orders",
             "narrative_codex_context_texts",
             "narrative_codex_context_clear_marks",
             CODEX_STATE_CHANGES,

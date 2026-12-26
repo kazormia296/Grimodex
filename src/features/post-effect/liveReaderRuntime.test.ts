@@ -198,6 +198,30 @@ describe("live reader document target", () => {
     expect(readerStarts()).toHaveLength(0);
   });
 
+  it("uses an empty recorded model before settings load and preserves the saved model", async () => {
+    for (const model of [undefined, "saved-model"]) {
+      invoke.mockImplementation(async (command: string) => ({
+        ok: true,
+        value:
+          command === "get_ai_settings"
+            ? { model }
+            : command === "start_post_effect_run"
+              ? { run_id: "run" }
+              : command === "list_annotations_for_scene"
+                ? { annotations: [] }
+                : {},
+      }));
+      showDocument(SCENE);
+      startLiveReaderComments();
+      await addText("場面の追記");
+      expect(readerStarts()[0]?.[1]).toMatchObject({
+        args: { model: model ?? "" },
+      });
+      stopLiveReaderComments();
+      invoke.mockReset();
+    }
+  });
+
   it("sends edits from the active scene", async () => {
     showDocument(SCENE);
     startLiveReaderComments();

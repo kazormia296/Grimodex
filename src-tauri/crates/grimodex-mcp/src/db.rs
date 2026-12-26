@@ -1,12 +1,13 @@
 //! Database connection and typed query functions.
 
 use anyhow::{Context, Result};
+use grimodex_core::authorship_count::count_json_or_plain;
 use grimodex_core::chronicle_time::{
     normalize_chronicle_timestamp, require_event_date, resolve_chronicle_granularity,
     validate_canonical_chronicle_date_range, validate_chronicle_date_range, ChronicleDateRange,
     ChronicleTimestamp,
 };
-use grimodex_core::summary_document::summary_for_ai;
+use grimodex_core::summary_document::{is_summary_document, summary_for_ai};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -1152,6 +1153,80 @@ pub fn list_snippets(
         .context("list_snippets query failed")
 }
 
+// 人・不明の印だけの文書も、項目の概要の AI 行に優先する。
+fn marked_summary_ai(value: &str) -> Option<i64> {
+    if !is_summary_document(value) {
+        return None;
+    }
+    let counts = count_json_or_plain(value);
+    (counts.human + counts.ai + counts.unknown > 0).then_some(counts.ai as i64)
+}
+
+fn apply_summary_attribution(
+    conn: &Connection,
+    project_id: &str,
+    rows: &mut Vec<AttributionSourceSummary>,
+) -> Result<()> {
+    let visible = codex_visible_without_scene_for("ce");
+    let mut marked_entries = HashSet::new();
+    let mut chars = 0;
+    let mut spans = 0;
+    let mut entries = conn.prepare(&format!(
+        "SELECT ce.id, ce.summary FROM codex_entries ce
+         WHERE ce.project_id = ?1 AND {visible} AND ce.summary IS NOT NULL"
+    ))?;
+    let mut entries = entries.query([project_id])?;
+    while let Some(row) = entries.next()? {
+        if let Some(ai) = marked_summary_ai(&row.get::<_, String>(1)?) {
+            marked_entries.insert(row.get::<_, String>(0)?);
+            chars += ai;
+            spans += i64::from(ai > 0);
+        }
+    }
+
+    let mut legacy = conn.prepare(&format!(
+        "SELECT a.codex_entry_id, a.from_pos, a.to_pos FROM authorship_spans a
+         JOIN codex_entries ce ON ce.id = a.codex_entry_id
+         WHERE ce.project_id = ?1 AND {visible}
+           AND a.source = 'ai' AND a.model = '__lane_summary__' AND a.phase_id IS NULL"
+    ))?;
+    let mut legacy = legacy.query([project_id])?;
+    while let Some(row) = legacy.next()? {
+        if marked_entries.contains(&row.get::<_, String>(0)?) {
+            chars -= row.get::<_, i64>(2)? - row.get::<_, i64>(1)?;
+            spans -= 1;
+        }
+    }
+
+    let mut phases = conn.prepare(&format!(
+        "SELECT ph.summary_override FROM codex_entry_phases ph
+         JOIN codex_entries ce ON ce.id = ph.entry_id
+         WHERE ce.project_id = ?1 AND {visible}
+           AND ph.summary_override IS NOT NULL AND ph.context_mode_override IS NOT 'hidden'"
+    ))?;
+    let mut phases = phases.query([project_id])?;
+    while let Some(row) = phases.next()? {
+        if let Some(ai) = marked_summary_ai(&row.get::<_, String>(0)?) {
+            chars += ai;
+            spans += i64::from(ai > 0);
+        }
+    }
+
+    if let Some(ai) = rows.iter_mut().find(|row| row.source == "ai") {
+        ai.char_count += chars;
+        ai.span_count += spans;
+    } else if spans > 0 {
+        rows.push(AttributionSourceSummary {
+            source: "ai".to_string(),
+            char_count: chars,
+            span_count: spans,
+        });
+    }
+    rows.retain(|row| row.source != "ai" || row.span_count != 0);
+    rows.sort_by_key(|row| std::cmp::Reverse(row.char_count));
+    Ok(())
+}
+
 pub fn get_attribution_report(
     conn: &Connection,
     project_id: &str,
@@ -1201,8 +1276,17 @@ pub fn get_attribution_report(
         )
     };
 
+    // 全体の集計と概要の差し引きは、同じ読み取り時点にそろえる。
+    let snapshot = if scene_id.is_none() && conn.is_autocommit() {
+        Some(rusqlite::Transaction::new_unchecked(
+            conn,
+            rusqlite::TransactionBehavior::Deferred,
+        )?)
+    } else {
+        None
+    };
     let mut stmt = conn.prepare(&sql_global)?;
-    let rows: Vec<AttributionSourceSummary> = if let Some(sid) = scene_id {
+    let mut rows: Vec<AttributionSourceSummary> = if let Some(sid) = scene_id {
         stmt.query_map(params![sid, project_id], |row| {
             Ok(AttributionSourceSummary {
                 source: row.get(0)?,
@@ -1222,6 +1306,9 @@ pub fn get_attribution_report(
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
 
+    if scene_id.is_none() {
+        apply_summary_attribution(conn, project_id, &mut rows)?;
+    }
     let total_char_count: i64 = rows.iter().map(|r| r.char_count).sum();
 
     // Per-scene breakdown (only when querying the whole project)
@@ -1270,6 +1357,9 @@ pub fn get_attribution_report(
         Vec::new()
     };
 
+    if let Some(snapshot) = snapshot {
+        snapshot.commit()?;
+    }
     Ok(AttributionReport {
         total_char_count,
         by_source: rows,
@@ -3001,6 +3091,15 @@ pub fn chronicle_update_event(
         }
         let result_version = base_version + 1;
         let before = collect_event_snapshot(conn, event_id)?.to_string();
+        let date_changed = canonical_start.day != current.start_time
+            || canonical_start.minute != current.start_minute
+            || canonical_start.granularity != current.start_granularity
+            || canonical_end.day != current.end_time
+            || canonical_end.minute != current.end_minute
+            || canonical_end.granularity != current.end_granularity
+            || patch
+                .precision
+                .is_some_and(|precision| precision != current.precision);
 
         let mut sets: Vec<String> = vec!["updated_at = ?".to_string(), "version = ?".to_string()];
         let mut vals: Vec<V> = vec![V::Text(now.clone()), V::Integer(result_version)];
@@ -3029,6 +3128,9 @@ pub fn chronicle_update_event(
             sets.push("location_codex_id = ?".into());
             vals.push(V::Text(v.to_string()));
             fields.push("locationCodexId");
+        }
+        if date_changed {
+            sets.push("date_origin = NULL".into());
         }
         if touches_chronicle_date || repair.is_some() {
             if canonical_start.day != current.start_time {
@@ -3505,6 +3607,7 @@ pub(crate) mod tests {
     use rusqlite::Connection;
 
     mod phase_detail_hidden;
+    mod summary_attribution_fixture;
     mod summary_documents;
 
     fn marked_summary() -> String {
@@ -3925,6 +4028,7 @@ pub(crate) mod tests {
                 secret INTEGER NOT NULL DEFAULT 0,
                 reveal_scene_id TEXT,
                 author_reveal_scene_id TEXT,
+                date_origin TEXT NULL CHECK (date_origin IS NULL OR date_origin = 'app-provisional'),
                 version INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -4238,7 +4342,13 @@ pub(crate) mod tests {
         assert_eq!(ids, expected);
 
         let rows = chronicle_list_events(&conn, "p1").unwrap();
-        let of = |id: &str| rows.iter().find(|r| r.id == id).unwrap().reveal_scene_id.clone();
+        let of = |id: &str| {
+            rows.iter()
+                .find(|r| r.id == id)
+                .unwrap()
+                .reveal_scene_id
+                .clone()
+        };
         assert_eq!(of("old-only").as_deref(), Some("s1"));
         assert_eq!(of("author-only").as_deref(), Some("s2"));
         assert_eq!(of("both").as_deref(), Some("s2"));
@@ -4260,7 +4370,13 @@ pub(crate) mod tests {
         assert_eq!(ids, vec![("old-only".to_string(), "s1".to_string())]);
 
         let rows = chronicle_list_events(&conn, "p1").unwrap();
-        let of = |id: &str| rows.iter().find(|r| r.id == id).unwrap().reveal_scene_id.clone();
+        let of = |id: &str| {
+            rows.iter()
+                .find(|r| r.id == id)
+                .unwrap()
+                .reveal_scene_id
+                .clone()
+        };
         assert_eq!(of("old-only").as_deref(), Some("s1"));
         assert_eq!(of("neither"), None);
     }
@@ -4288,13 +4404,17 @@ pub(crate) mod tests {
         let conn = make_simple_db();
         insert_project(&conn, "p1", "P");
         insert_reveal_event(&conn, "e-empty", Some(""), None);
-        assert!(chronicle_event_reveal_scene_ids(&conn, "p1").unwrap().is_empty());
+        assert!(chronicle_event_reveal_scene_ids(&conn, "p1")
+            .unwrap()
+            .is_empty());
         let rows = chronicle_list_events(&conn, "p1").unwrap();
         assert_eq!(rows[0].reveal_scene_id, None);
 
         conn.execute_batch("ALTER TABLE events DROP COLUMN author_reveal_scene_id;")
             .unwrap();
-        assert!(chronicle_event_reveal_scene_ids(&conn, "p1").unwrap().is_empty());
+        assert!(chronicle_event_reveal_scene_ids(&conn, "p1")
+            .unwrap()
+            .is_empty());
         let rows = chronicle_list_events(&conn, "p1").unwrap();
         assert_eq!(rows[0].reveal_scene_id, None);
     }
@@ -4946,6 +5066,238 @@ pub(crate) mod tests {
         .unwrap();
         let snips = list_snippets(&conn, "p1", None, 50).unwrap();
         assert_eq!(snips.len(), 2);
+    }
+
+    fn summary_doc(lines: &[&str], source: &str) -> String {
+        use serde_json::json;
+        let marks = match source {
+            "ai" => json!([{"type":"authorship","attrs":{"source":"ai","model":"test-model"}}]),
+            "human" => json!([{"type":"authorship","attrs":{"source":"human"}}]),
+            _ => json!([]),
+        };
+        let content: Vec<_> = lines
+            .iter()
+            .map(|line| {
+                json!({"type":"paragraph","content":[{"type":"text","text":line,"marks":marks}]})
+            })
+            .collect();
+        json!({"type":"doc","content":content}).to_string()
+    }
+
+    fn summary_entry(conn: &Connection, project: &str, id: &str, summary: &str) {
+        conn.execute(
+            "INSERT INTO codex_entries (id, project_id, summary) VALUES (?1, ?2, ?3)",
+            params![id, project, summary],
+        )
+        .unwrap();
+    }
+
+    fn summary_span(
+        conn: &Connection,
+        entry: &str,
+        source: &str,
+        model: &str,
+        phase: Option<&str>,
+        len: i64,
+    ) {
+        conn.execute(
+            "INSERT OR ABORT INTO authorship_spans
+             (id, codex_entry_id, source, model, phase_id, from_pos, to_pos)
+             VALUES (?1 || ?3, ?1, ?2, ?3, ?4, 0, ?5)",
+            params![entry, source, model, phase, len],
+        )
+        .unwrap();
+    }
+
+    fn plain_summary_entries(conn: &Connection) {
+        summary_entry(conn, "p1", "E2", "XYZ");
+        summary_entry(conn, "p1", "E3", "PQ");
+        summary_span(conn, "E3", "ai", "__lane_summary__", None, 2);
+    }
+
+    fn phased_summary_entries(conn: &Connection) {
+        summary_entry(conn, "p1", "E1", &summary_doc(&["AB", "C"], "ai"));
+        summary_entry(conn, "p1", "E5", &summary_doc(&["WX"], "ai"));
+        conn.execute(
+            "UPDATE codex_entries SET context_mode = 'hidden' WHERE id = 'E5'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO codex_entry_phases (id, entry_id, summary_override, context_mode_override)
+             VALUES ('P1', 'E1', ?1, NULL), ('P2', 'E1', ?2, 'hidden')",
+            params![summary_doc(&["RST"], "ai"), summary_doc(&["UV"], "ai")],
+        )
+        .unwrap();
+    }
+
+    fn marked_summary_with_span(conn: &Connection, project: &str, id: &str) {
+        summary_entry(conn, project, id, &summary_doc(&["AB"], "ai"));
+        summary_span(conn, id, "ai", "__lane_summary__", None, 5);
+    }
+
+    fn assert_ai_report(conn: &Connection, project: &str, chars: i64, spans: i64) {
+        let report = get_attribution_report(conn, project, None).unwrap();
+        let ai = report.by_source.iter().find(|row| row.source == "ai");
+        assert_eq!(
+            ai.map(|r| (r.char_count, r.span_count)),
+            Some((chars, spans))
+        );
+        assert_eq!(report.total_char_count, chars);
+    }
+
+    #[test]
+    fn get_attribution_report_reads_spans_and_summaries_from_one_snapshot() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let path =
+            std::env::temp_dir().join(format!("mcp-attribution-{}.db", uuid::Uuid::new_v4()));
+        let seed = make_simple_db();
+        plain_summary_entries(&seed);
+        seed.backup(
+            rusqlite::MAIN_DB,
+            &path,
+            None::<fn(rusqlite::backup::Progress)>,
+        )
+        .unwrap();
+        let mut reader = open_db(&path).unwrap();
+        let writer_path = path.clone();
+        // 元の集計が終わり、概要の SELECT を準備する時に別接続で保存する。
+        reader
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                if let AuthAction::Read {
+                    table_name: "codex_entries",
+                    column_name: "summary",
+                } = ctx.action
+                {
+                    let mut writer = Connection::open(&writer_path).unwrap();
+                    let tx = writer.transaction().unwrap();
+                    tx.execute(
+                        "UPDATE codex_entries SET summary = ?1 WHERE id = 'E3'",
+                        [summary_doc(&["ABC"], "ai")],
+                    )
+                    .unwrap();
+                    tx.execute(
+                        "DELETE FROM authorship_spans WHERE codex_entry_id = 'E3'",
+                        [],
+                    )
+                    .unwrap();
+                    tx.commit().unwrap();
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        assert_ai_report(&reader, "p1", 2, 1);
+        reader
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+            .unwrap();
+        assert_ai_report(&reader, "p1", 3, 1);
+        drop(reader);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn get_attribution_report_counts_project_summary_documents_and_spans() {
+        let conn = make_simple_db();
+        phased_summary_entries(&conn);
+        plain_summary_entries(&conn);
+        marked_summary_with_span(&conn, "p1", "E4");
+        summary_entry(&conn, "p1", "E6", &summary_doc(&["😀"], "ai"));
+        summary_entry(&conn, "p2", "E7", &summary_doc(&["ZZZZ"], "ai"));
+        assert_ai_report(&conn, "p1", 12, 5);
+    }
+
+    #[test]
+    fn get_attribution_report_uses_spans_for_plain_summaries() {
+        let conn = make_simple_db();
+        plain_summary_entries(&conn);
+        assert_ai_report(&conn, "p1", 2, 1);
+    }
+
+    #[test]
+    fn get_attribution_report_prefers_ai_marks_to_summary_spans() {
+        let conn = make_simple_db();
+        marked_summary_with_span(&conn, "p1", "E4");
+        assert_ai_report(&conn, "p1", 2, 1);
+    }
+
+    #[test]
+    fn get_attribution_report_counts_visible_entry_and_phase_summaries() {
+        let conn = make_simple_db();
+        phased_summary_entries(&conn);
+        assert_ai_report(&conn, "p1", 6, 2);
+    }
+
+    #[test]
+    fn get_attribution_report_counts_summary_utf16_units() {
+        let conn = make_simple_db();
+        summary_entry(&conn, "p1", "E6", &summary_doc(&["😀"], "ai"));
+        assert_ai_report(&conn, "p1", 2, 1);
+    }
+
+    #[test]
+    fn get_attribution_report_scopes_summaries_to_project() {
+        let conn = make_simple_db();
+        summary_entry(&conn, "p2", "E7", &summary_doc(&["ZZZZ"], "ai"));
+        let report = get_attribution_report(&conn, "p1", None).unwrap();
+        assert_eq!(report.total_char_count, 0);
+    }
+
+    #[test]
+    fn get_attribution_report_keeps_human_summary_spans() {
+        let conn = make_simple_db();
+        summary_entry(&conn, "p6", "E8h", &summary_doc(&["HI"], "human"));
+        summary_span(&conn, "E8h", "human", "__lane_summary__", None, 3);
+        let report = get_attribution_report(&conn, "p6", None).unwrap();
+        assert_eq!(report.by_source.len(), 1);
+        let row = &report.by_source[0];
+        assert_eq!(
+            (row.source.as_str(), row.char_count, row.span_count),
+            ("human", 3, 1)
+        );
+    }
+
+    #[test]
+    fn get_attribution_report_keeps_ai_summary_spans_only_for_unmarked_documents() {
+        let conn = make_simple_db();
+        summary_entry(&conn, "p3", "E8", &summary_doc(&["QR"], "unmarked"));
+        summary_span(&conn, "E8", "ai", "__lane_summary__", None, 2);
+        assert_ai_report(&conn, "p3", 2, 1);
+        marked_summary_with_span(&conn, "p3", "E10");
+        assert_ai_report(&conn, "p3", 4, 2);
+    }
+
+    #[test]
+    fn get_attribution_report_omits_ai_for_human_marked_summary() {
+        let conn = make_simple_db();
+        summary_entry(&conn, "p4", "E9", &summary_doc(&["HI"], "human"));
+        summary_span(&conn, "E9", "ai", "__lane_summary__", None, 2);
+        let report = get_attribution_report(&conn, "p4", None).unwrap();
+        assert!(report.by_source.iter().all(|row| row.source != "ai"));
+    }
+
+    #[test]
+    fn get_attribution_report_keeps_spans_for_non_document_json_and_plain_text() {
+        let conn = make_simple_db();
+        for (id, value) in [("G1", "{}"), ("G2", r#""doc""#), ("G3", "{")] {
+            summary_entry(&conn, "p5", id, value);
+            summary_span(&conn, id, "ai", "__lane_summary__", None, 1);
+        }
+        assert_ai_report(&conn, "p5", 3, 3);
+    }
+
+    #[test]
+    fn get_attribution_report_keeps_other_model_and_phase_spans() {
+        let conn = make_simple_db();
+        summary_entry(&conn, "p7", "E11", &summary_doc(&["AB"], "ai"));
+        conn.execute(
+            "INSERT INTO codex_entry_phases (id, entry_id) VALUES ('P_x', 'E11')",
+            [],
+        )
+        .unwrap();
+        summary_span(&conn, "E11", "ai", "x-model", None, 3);
+        summary_span(&conn, "E11", "ai", "__lane_summary__", Some("P_x"), 4);
+        assert_ai_report(&conn, "p7", 9, 3);
     }
 
     #[test]
@@ -5811,6 +6163,123 @@ pub(crate) mod tests {
             assert_eq!(owners, (6, 1));
             Ok(())
         }).unwrap();
+    }
+
+    #[test]
+    fn test_chronicle_update_date_clears_origin() {
+        let db = grimodex_db::Database::new(std::path::Path::new(":memory:")).unwrap();
+        db.migrate().unwrap();
+        db.with_conn(|conn| {
+            insert_project(conn, "p1", "Novel");
+            let created = chronicle_create_event(
+                conn,
+                chronicle_create_input("dated", Some(10), None, "day", None, None, "none"),
+            )?;
+            conn.execute(
+                "UPDATE events SET date_origin = 'app-provisional' WHERE id = ?1",
+                params![created.entity_id],
+            )?;
+            chronicle_update_event(
+                conn,
+                "p1",
+                "sess",
+                &created.entity_id,
+                1,
+                ChroniclePatch {
+                    start_time: Some(11),
+                    ..ChroniclePatch::default()
+                },
+            )?;
+            let origin: Option<String> = conn.query_row(
+                "SELECT date_origin FROM events WHERE id = ?1",
+                params![created.entity_id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(origin, None);
+            Ok::<_, anyhow::Error>(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn chronicle_update_clears_origin_for_changed_granularity_or_precision() -> anyhow::Result<()> {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        let created = chronicle_create_event(
+            &conn,
+            chronicle_create_input("dated", Some(10), None, "day", None, None, "none"),
+        )
+        .expect("dated event");
+        conn.execute(
+            "UPDATE events SET date_origin = 'app-provisional' WHERE id = ?1",
+            params![created.entity_id],
+        )
+        .expect("set origin");
+        chronicle_update_event(
+            &conn,
+            "p1",
+            "sess",
+            &created.entity_id,
+            1,
+            ChroniclePatch {
+                start_granularity: Some("month"),
+                ..Default::default()
+            },
+        )
+        .expect("granularity update");
+        let origin: Option<String> = conn.query_row(
+            "SELECT date_origin FROM events WHERE id = ?1",
+            params![created.entity_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(origin, None);
+
+        conn.execute(
+            "UPDATE events SET date_origin = 'app-provisional' WHERE id = ?1",
+            params![created.entity_id],
+        )?;
+        chronicle_update_event(
+            &conn,
+            "p1",
+            "sess",
+            &created.entity_id,
+            2,
+            ChroniclePatch {
+                precision: Some("approx"),
+                ..Default::default()
+            },
+        )
+        .expect("precision update");
+        let origin: Option<String> = conn.query_row(
+            "SELECT date_origin FROM events WHERE id = ?1",
+            params![created.entity_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(origin, None);
+
+        conn.execute(
+            "UPDATE events SET date_origin = 'app-provisional' WHERE id = ?1",
+            params![created.entity_id],
+        )?;
+        chronicle_update_event(
+            &conn,
+            "p1",
+            "sess",
+            &created.entity_id,
+            3,
+            ChroniclePatch {
+                precision: Some("approx"),
+                ..Default::default()
+            },
+        )
+        .expect("identical precision update");
+        let origin: Option<String> = conn.query_row(
+            "SELECT date_origin FROM events WHERE id = ?1",
+            params![created.entity_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(origin.as_deref(), Some("app-provisional"));
+        Ok::<_, anyhow::Error>(())
     }
 
     #[test]

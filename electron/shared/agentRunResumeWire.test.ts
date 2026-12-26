@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  AGENT_RUN_CHECKPOINT_MAX_BYTES,
   AGENT_RUN_LEDGER_MAX_ENTRIES,
   AGENT_RUN_START_LIMIT_CEILINGS,
 } from "./agentRunLimits.js";
@@ -18,6 +19,42 @@ const scope = {
 const target = { ...scope, runId: "run", expectedVersion: 0 };
 const operation = { ...target, operationId: "operation" };
 const resume = { ...operation, requestId: "request" };
+
+it("破棄の返答本文は両方を保存する時だけ必須で、余分な欄・空白だけ・上限超過を拒む", () => {
+  const ref = { id: "assistant", createdAt: "2026-12-04T00:00:00.000Z" };
+  const assistantMessage = { ...ref, content: "途中の文" };
+  const plan = {
+    status: "found",
+    next: "discard",
+    scope: "user_and_assistant",
+    userMessage: { ...ref, id: "user", content: "依頼", mentionedSceneIds: [] },
+    assistantMessage,
+  };
+  const accepts = (fields: object) =>
+    isAgentRunResumeResponse("agent_run_interrupted_content", {
+      ...plan,
+      ...fields,
+    });
+  expect(accepts({})).toBe(true);
+  expect(accepts({ scope: "user_only", assistantMessage: ref })).toBe(true);
+  const limit =
+    "文".repeat(Math.floor(AGENT_RUN_CHECKPOINT_MAX_BYTES / 3)) + "xx";
+  expect(accepts({ assistantMessage: { ...ref, content: limit } })).toBe(true);
+  for (const fields of [
+    { scope: "user_only" },
+    { scope: "none", userMessage: null },
+    { userMessage: null },
+    { next: "finish_replay", stoppedAssistant: ref },
+    { assistantMessage: null },
+    { assistantMessage: ref },
+    { assistantMessage: { ...assistantMessage, thinking: "秘密" } },
+    { reason: "hidden" },
+    ...["", " \n\t", limit + "x", 1].map((content) => ({
+      assistantMessage: { ...ref, content },
+    })),
+  ])
+    expect(accepts(fields)).toBe(false);
+});
 
 describe.each([
   ["agent_run_interrupted_status", scope],
