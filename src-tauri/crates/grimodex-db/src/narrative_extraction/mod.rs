@@ -18,6 +18,7 @@ mod c2zc_canonical_cutover;
 #[cfg(feature = "c2zc-fixture-builder")]
 pub mod c2zc_restore_fixture;
 pub mod change_feed;
+pub mod chronicle_ai_event_list;
 mod chronicle_approval_date;
 mod chronicle_duplicate_recheck;
 mod chronicle_event_hints;
@@ -107,6 +108,7 @@ pub use nir1_change_review_read::{
     Nir1ChangeReviewObjectChange, Nir1ChangeReviewRead, Nir1ChangeReviewResult, ObjectChange,
     CHANGE_REVIEW_PRIOR_SCAN_MAX,
 };
+pub use nir1_entity_relation::bulk_confirm::read_nir1_entity_relation_bulk_review_list;
 pub use nir1_entity_relation::{
     evaluate_nir1_entity_relation_disclosure, find_nir1_entity_relation_revision_run,
     nir1_entity_relation_revision_current_read_for_renderer,

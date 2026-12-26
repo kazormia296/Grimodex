@@ -11520,6 +11520,23 @@ impl Backend {
         .await
     }
 
+    /// 年表の AI 抽出を通って取り込まれた出来事の一覧（AI 使用証拠監査 ZIP 用の作者本人の読み取り）。
+    /// 読み取り取引の中で読み、書き込みの経路を持たない。返すのは番号・種類・日時・取り消し済みかだけ。
+    #[napi]
+    pub async fn chronicle_ai_event_list(&self, project_id: String) -> Result<String> {
+        use grimodex_db::narrative_extraction::chronicle_ai_event_list as list;
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            with_db_state(&state.ws, |db| {
+                let events = db.with_read_transaction(|conn| {
+                    Ok(list::chronicle_ai_event_list(conn, &project_id)?)
+                })?;
+                Ok(serde_json::to_string(&events)?)
+            })
+        })
+        .await
+    }
+
     #[napi]
     pub async fn author_declaration_summary(&self, project_id: String) -> Result<String> {
         use grimodex_db::narrative_extraction::author_declaration_summary::{summary, READ_FAILED};
@@ -14248,6 +14265,44 @@ impl Backend {
         let receipt = narrative_extraction::nir1_entity_relation_revision_prepare_receipt(value)
             .map_err(|error| Error::from_reason(error.to_string()))?;
         serde_json::to_string(&receipt).map_err(|error| Error::from_reason(error.to_string()))
+    }
+
+    /// Read one relation review page from the pinned workspace snapshot.
+    #[napi]
+    pub async fn nir1_entity_relation_bulk_review_list(
+        &self,
+        payload: serde_json::Value,
+        caller_identity: Option<String>,
+    ) -> Result<String> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Request {
+            expected_workspace_path: String,
+            project_id: String,
+            #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+            cursor: Option<String>,
+            limit: usize,
+        }
+
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let guard = admit_publication_entry(&state, caller_identity)?;
+            let request: Request = from_wire("payload", payload)?;
+            let workspace = active_workspace_snapshot(&state.ws)?;
+            validate_narrative_extraction_workspace(&workspace, &request.expected_workspace_path)?;
+            let response = workspace.authority.db().with_read_transaction(|conn| {
+                narrative_extraction::read_nir1_entity_relation_bulk_review_list(
+                    conn,
+                    &request.project_id,
+                    request.cursor.as_deref(),
+                    request.limit,
+                )
+            })?;
+            let wire = serde_json::to_string(&response).map_err(anyhow::Error::from)?;
+            finish_publication_entry(&state, &guard)?;
+            Ok(wire)
+        })
+        .await
     }
 
     /// Re-open one typed NIR-1 Revision from the currently pinned workspace.

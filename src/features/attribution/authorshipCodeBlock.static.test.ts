@@ -6,6 +6,10 @@ import { expect, it } from "vitest";
 const repo = resolve(__dirname, "../../..");
 const exceptions = new Map([
   [
+    "src/features/codex/components/SummaryField.tsx",
+    "Disables codeBlock entirely.",
+  ],
+  [
     "src/features/editor/beat/createUnplacedBeatExtensions.ts",
     "Disables codeBlock entirely.",
   ],

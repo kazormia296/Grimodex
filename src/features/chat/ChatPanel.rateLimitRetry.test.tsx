@@ -186,6 +186,8 @@ beforeEach(() => {
   vi.spyOn(chatApi, "getSessionForProject").mockResolvedValue(session);
   vi.spyOn(chatApi, "listSummaries").mockResolvedValue([]);
   vi.spyOn(chatApi, "addMessage").mockResolvedValue(history[0]);
+  // 再生成の保存は、元の user 行が DB にあるかを一覧で確かめる。
+  vi.spyOn(chatApi, "listMessages").mockResolvedValue([]);
   vi.spyOn(chatApi, "saveMessagePrompt").mockResolvedValue(undefined as never);
   vi.spyOn(chatApi, "deleteMessage").mockResolvedValue(undefined);
   vi.spyOn(toast, "error").mockReturnValue(1);

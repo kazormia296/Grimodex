@@ -511,7 +511,8 @@ it.each(["再生成", "続行"])("CLI で %s した回の後の状態", async (o
   }
   expect(state().error).toBe("ENOENT");
   expect(state().messages.slice(0, 2)).toEqual(history);
-  expect(state().messages).toHaveLength(4);
+  // 再生成は元の依頼文を使うので、増えるのは返答の行だけ。
+  expect(state().messages).toHaveLength(operation === "再生成" ? 3 : 4);
   expect(chatApi.deleteMessage).not.toHaveBeenCalled();
 });
 

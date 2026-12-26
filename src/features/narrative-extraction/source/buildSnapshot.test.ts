@@ -98,6 +98,52 @@ describe("buildNarrativeCorpusSnapshot", () => {
     );
   });
 
+  it("seals a database scene holding a task list and images without their paths or URLs", async () => {
+    const [first, second] = input().documents;
+    const body = JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "taskList",
+          content: [
+            {
+              type: "taskItem",
+              attrs: { checked: true },
+              content: [
+                {
+                  type: "paragraph",
+                  content: [{ type: "text", text: "項目" }],
+                },
+              ],
+            },
+          ],
+        },
+        {
+          type: "paragraph",
+          content: [
+            { type: "image", attrs: { src: "private-folder/picture.png" } },
+            {
+              type: "image",
+              attrs: { src: "https://example.invalid/remote-picture.png" },
+            },
+          ],
+        },
+      ],
+    });
+    const result = await buildNarrativeCorpusSnapshot(
+      input({ documents: [{ ...first, proseMirrorJson: body }, second] }),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.snapshot.documents[0].canonical.text).toBe(
+      "項目\n\uFFFC\uFFFC",
+    );
+    expect(JSON.stringify(result.snapshot)).not.toMatch(
+      /private-folder|remote-picture|example\.invalid/,
+    );
+  });
+
   it.each(['{"type":"doc","content":[]}', "{}"])(
     "seals a corpus with the empty scene body %s using the empty paragraph digests",
     async (emptyBody) => {

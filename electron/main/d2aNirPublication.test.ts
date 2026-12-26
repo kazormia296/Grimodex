@@ -1,4 +1,4 @@
-// NIR-1 DA-1 ST4 (K3/2 `nir1-publication`): the Main side of the six NIR
+// NIR-1 DA-1 ST4 (K3/2 `nir1-publication`): the Main side of the NIR
 // commands (Related Scenes R/IR and Evidence navigation, A2 review reads).
 //
 // Native re-authorizes them at start and at return (publication_guard.rs and
@@ -65,6 +65,7 @@ const NIR_COMMANDS = [
   "related_scenes_continue",
   "related_scenes_graph_continue",
   "nir1_evidence_qualify",
+  "nir1_entity_relation_bulk_review_list",
   "nir1_entity_relation_revision_read",
   "nir1_entity_relation_revision_read_current",
   "nir1_entity_relation_revision_restore",
@@ -107,7 +108,7 @@ function backend(
 }
 
 describe("gate: nir1-publication at invoke (K3/2)", () => {
-  it("holds the seven NIR commands and routes them nir1-publication", async () => {
+  it("holds the eight NIR commands and routes them nir1-publication", async () => {
     expect([...d2aRouteLedgersForTest().nir1Publication].sort()).toEqual(
       [...NIR_COMMANDS].sort(),
     );
@@ -318,12 +319,14 @@ describe("router: the identity reaches Native as a trailing argument only", () =
     const nir1EvidenceQualify = vi.fn(
       async (..._args: unknown[]) => '{"status":"unavailable"}',
     );
+    const list = vi.fn(async (..._args: unknown[]) => '{"rows":[]}');
     const read = vi.fn(async (..._args: unknown[]) => '{"status":"available"}');
     const { invoke, gate } = await routerWith(true, {
       relatedScenesBegin,
       relatedScenesContinue,
       relatedScenesGraphContinue,
       nir1EvidenceQualify,
+      nir1EntityRelationBulkReviewList: list,
       nir1EntityRelationRevisionRead: read,
     });
     const issued = gate.issueCallerIdentity(11);
@@ -357,6 +360,13 @@ describe("router: the identity reaches Native as a trailing argument only", () =
       navigationIdentity: "n",
       callerIdentity: forged,
     });
+    await invoke(event(), "nir1_entity_relation_bulk_review_list", {
+      expectedWorkspacePath: "/workspace",
+      projectId: "p",
+      cursor: null,
+      limit: 50,
+      callerIdentity: forged,
+    });
     await invoke(event(), "nir1_entity_relation_revision_read", {
       expectedWorkspacePath: "/workspace",
       projectId: "p",
@@ -369,6 +379,7 @@ describe("router: the identity reaches Native as a trailing argument only", () =
       relatedScenesGraphContinue.mock.calls[0],
       relatedScenesGraphContinue.mock.calls[1],
       nir1EvidenceQualify.mock.calls[0],
+      list.mock.calls[0],
       read.mock.calls[0],
     ]) {
       expect(call?.at(-1)).toBe(wire);

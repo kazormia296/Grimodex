@@ -185,6 +185,15 @@ describe("toolDefinitions", () => {
     expect(tool!.inputSchema.required).toEqual(["task"]);
   });
 
+  it("外部フォルダの解除を道具・画面操作・設定提案に公開しない", () => {
+    expect(MANIFEST_TOOL_NAMES).not.toContain("tree_node_patch");
+    for (const { inputSchema } of AGENT_TOOLS) {
+      expect(JSON.stringify(inputSchema)).not.toMatch(
+        /"(sourceUri|source_uri|external\.roots|tree_node_patch|removeExternalMount)"/,
+      );
+    }
+  });
+
   it("keeps the tool definitions and security manifest in exact parity", () => {
     // 手順の道具は manifest にだけ入り、legacy の定義には入らない（DR-RB-4、受入れ 10）。
     // 除外は名前の定数の 2 本だけで、その集合は sessionPlanTools の試験が固定する。
