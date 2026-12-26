@@ -258,7 +258,7 @@ describe("概要の保存値から影響度レビューの送信まで", () => {
           promptVersion: "impact_review_v1.1",
           effectType: "impact_review",
           codex: req.scenes.map((scene) => scene.codex_payload_json),
-          scene: req.scenes.map((scene) => scene.scene_text).join("|"),
+          scene: "場面",
           scope: "impact:e:0b36861d",
         }),
       );

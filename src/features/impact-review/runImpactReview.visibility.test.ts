@@ -13,6 +13,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { CodexSnapshot } from "./diff";
+import type { CodexEntryPhase } from "@/features/codex/phaseApi";
 import type { CodexSnapshotResult } from "./snapshot";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 
@@ -141,13 +142,29 @@ function expectNothingSentToAi(): void {
   expect(runPostEffectMulti).not.toHaveBeenCalled();
 }
 
-function requestOf(): { scenes: Array<{ codex_payload_json: string }> } {
+function requestOf(): {
+  scenes: Array<{ scene_id: string; codex_payload_json: string }>;
+} {
   const [req] = vi.mocked(runPostEffectMulti).mock.calls[0];
-  return req as unknown as { scenes: Array<{ codex_payload_json: string }> };
+  return req as unknown as {
+    scenes: Array<{ scene_id: string; codex_payload_json: string }>;
+  };
 }
 
 beforeEach(() => {
   vi.clearAllMocks();
+  usePhaseStore.setState({
+    phasesByEntry: {},
+    sceneTimeIndex: {
+      readingOrder: new Map(),
+      explicitStoryOrder: new Map(),
+      inheritedStoryOrder: new Map(),
+      liveSceneCount: 0,
+      scheduledSceneCount: 0,
+      revision: 0,
+    },
+    resolutionMode: "reading",
+  });
   vi.mocked(buildCodexSnapshot).mockReset();
   vi.mocked(getBaseline).mockReset();
   vi.mocked(saveBaseline).mockReset();
@@ -324,6 +341,53 @@ describe("Phase の制限の門（1 つでも非公開なら run 全体を止め
 });
 
 describe("非制限の run（AI に渡る payload の固定）", () => {
+  it("Phase の位置解決を場面ごとに行い、該当場面にだけ override を送る", async () => {
+    usePhaseStore.setState({
+      phasesByEntry: {
+        e1: [
+          {
+            id: "p1",
+            entryId: "e1",
+            anchorNodeId: "s2",
+            createdAt: "2026-01-01T00:00:00Z",
+          } as CodexEntryPhase,
+        ],
+      },
+      sceneTimeIndex: {
+        readingOrder: new Map([
+          ["s1", 0],
+          ["s2", 1],
+        ]),
+        explicitStoryOrder: new Map(),
+        inheritedStoryOrder: new Map(),
+        liveSceneCount: 2,
+        scheduledSceneCount: 0,
+        revision: 1,
+      },
+      resolutionMode: "reading",
+    });
+    vi.mocked(getBaseline).mockResolvedValue({ ...baseSnap });
+    vi.mocked(buildCodexSnapshot).mockResolvedValue(
+      built({ snapshot: snapWithPhase(false) }),
+    );
+
+    const res = await runImpactReview("e1");
+
+    expect(res.status).toBe("started");
+    const scenes = requestOf().scenes;
+    expect(scenes).toHaveLength(1);
+    expect(scenes[0].scene_id).toBe("s2");
+    expect(JSON.parse(scenes[0].codex_payload_json).changes).toEqual([
+      {
+        field: "phase_summary",
+        name: null,
+        phase: "秘密期",
+        old: "",
+        new: SECRET,
+      },
+    ]);
+  });
+
   it("base の差分だけを payload にし、request 全体が固定される", async () => {
     vi.mocked(getBaseline).mockResolvedValue(baselineAge12);
 
@@ -389,10 +453,52 @@ describe("非制限の run（AI に渡る payload の固定）", () => {
     );
   });
 
-  it("公開の Phase の override は、変更の payload に入る（場面の時点は問わない）", async () => {
-    vi.mocked(getBaseline).mockResolvedValue({ ...baseSnap });
+  it("概要が読めない Phase でも、読める説明・詳細の変更は AI payload に残る", async () => {
+    const baseline: CodexSnapshot = {
+      ...baseSnap,
+      phases: [
+        {
+          phaseId: "p1",
+          label: "秘密期",
+          summary: "旧概要",
+          contentPlain: "旧説明",
+          details: [
+            {
+              definitionId: "phase-state",
+              name: "状態",
+              value: "旧詳細",
+              fieldType: "text",
+            },
+          ],
+        },
+      ],
+    };
+    const current: CodexSnapshot = {
+      ...baseline,
+      phases: [
+        {
+          phaseId: "p1",
+          label: "秘密期",
+          summary: SECRET,
+          contentPlain: "新説明",
+          details: [
+            {
+              definitionId: "phase-state",
+              name: "状態",
+              value: "新詳細",
+              fieldType: "text",
+            },
+          ],
+        },
+      ],
+    };
+    vi.mocked(getBaseline).mockResolvedValue(baseline);
     vi.mocked(buildCodexSnapshot).mockResolvedValue(
-      built({ snapshot: snapWithPhase(false), hasRestrictedPhases: false }),
+      built({
+        snapshot: current,
+        includedDetails: new Map([["phase-state", "状態"]]),
+        unreadablePhaseSummaryIds: new Set(["p1"]),
+      }),
     );
 
     const res = await runImpactReview("e1");
@@ -404,8 +510,22 @@ describe("非制限の run（AI に渡る payload の固定）", () => {
         field: "phase_summary",
         name: null,
         phase: "秘密期",
-        old: "",
-        new: SECRET,
+        old: "（概要はあるが、読めない）",
+        new: "（概要はあるが、読めない）",
+      },
+      {
+        field: "phase_content",
+        name: null,
+        phase: "秘密期",
+        old: "旧説明",
+        new: "新説明",
+      },
+      {
+        field: "phase_detail",
+        name: "状態",
+        phase: "秘密期",
+        old: "旧詳細",
+        new: "新詳細",
       },
     ]);
   });

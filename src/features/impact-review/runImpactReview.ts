@@ -162,7 +162,9 @@ function changesForAi(
     const phaseId = phaseSummaryIds.get(change);
     const unreadable =
       (change.field === "summary" && built.summaryUnreadable) ||
-      (phaseId !== undefined && built.unreadablePhaseSummaryIds.has(phaseId));
+      (change.field === "phase_summary" &&
+        phaseId !== undefined &&
+        built.unreadablePhaseSummaryIds.has(phaseId));
     return unreadable
       ? { ...change, old: change.old && mark, new: change.new && mark }
       : change;
