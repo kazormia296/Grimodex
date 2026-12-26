@@ -323,19 +323,27 @@ fn redo_plan(mut plan: ApplyAiTreePlanPayload, receipt: &Value) -> ApplyAiTreePl
 #[test]
 fn ai_tree_plan_history_checks_placement_and_accepts_matching_order() {
     let db = fixture();
+    // root と moved の同じ鍵を分ける（同じ鍵の位置へ戻す書込みは、空き鍵へずれる）。
+    run_sql(
+        &db,
+        "UPDATE tree_nodes SET sort_order = 'a3' WHERE id = 'root'",
+    );
     let plan = rename_plan(&db);
     let receipt = apply_ai_tree_plan(&db, plan.clone()).unwrap();
     let undo = undo_payload(&receipt, "undo-rename");
-    // root と同じ鍵の位置は画面の経路では書けないので、移動もその逆も直接書く。
-    run_sql(
-        &db,
-        "UPDATE tree_nodes SET parent_id = 'created-parent' WHERE id = 'moved'",
-    );
+    place(&db, "moved", "created-parent", "a0");
     assert_refused_unchanged(&db, undo.clone(), PLACEMENT_CONFLICT, "moved", "SELECT 1");
-    run_sql(
+    let patch = json!({ "parentId": null, "sortOrder": "a0" });
+    tree_node_patch(
         &db,
-        "UPDATE tree_nodes SET parent_id = NULL WHERE id = 'moved'",
-    );
+        tree_patch_payload(
+            "moved",
+            serde_json::from_value(patch).unwrap(),
+            None,
+            "2026-08-13T01:00:20Z",
+        ),
+    )
+    .unwrap();
     undo_ai_tree_plan(&db, undo).unwrap();
     let redo = redo_plan(plan, &receipt);
     let patch = json!({ "sortOrder": "a2" });
