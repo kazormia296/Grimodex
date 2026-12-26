@@ -2,7 +2,8 @@
 mod test_support;
 
 use grimodex_db::narrative_extraction::{
-    self as nx, AppendRevisionPayload, SaveProposalSetPayload,
+    self as nx, AppendRevisionPayload, ApplyCommitPayload, CommitApplicationRef, CommitOperation,
+    PrepareCommitPayload, SaveProposalSetPayload,
 };
 use grimodex_db::{
     load_narrative_runtime_policy_from_db, set_narrative_runtime_policy, Database,
@@ -314,7 +315,10 @@ fn domain_task_kind_and_task_owner_are_bound_to_run() {
     reject(&db, KEY, || save(&db, input));
 
     let mut missing_task = set(PLOT);
-    env(&mut missing_task).as_object_mut().unwrap().remove("taskId");
+    env(&mut missing_task)
+        .as_object_mut()
+        .unwrap()
+        .remove("taskId");
     reject(&db, ENV, || save(&db, missing_task));
 }
 
@@ -461,7 +465,10 @@ fn revision_requires_explicit_binding_matching_kind_and_same_root() {
 #[test]
 fn optional_positions_validate_quote_and_legacy_envelopes_still_save() {
     let legacy_db = database(PLOT);
-    assert!(save(&legacy_db, set(PLOT)).is_ok(), "old envelope without positions remains accepted");
+    assert!(
+        save(&legacy_db, set(PLOT)).is_ok(),
+        "old envelope without positions remains accepted"
+    );
     let db = database(PLOT);
     sql(&db, "UPDATE tree_nodes SET content='{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"private quote\"}]}]}' WHERE id='a'");
     let mut data = set(PLOT);
@@ -478,9 +485,10 @@ fn optional_positions_reject_a_correct_quote_at_the_wrong_position() {
     env(&mut data)["evidenceSet"][0]["fromPos"] = json!(2);
     env(&mut data)["evidenceSet"][0]["toPos"] = json!(15);
     assert_eq!(env(&mut data)["evidenceSet"][0]["quote"], json!(QUOTE));
-    assert_eq!(env(&mut data)["evidenceSet"][0]["quoteDigest"], json!(format!(
-        "sha256:{}", hex::encode(Sha256::digest(QUOTE))
-    )));
+    assert_eq!(
+        env(&mut data)["evidenceSet"][0]["quoteDigest"],
+        json!(format!("sha256:{}", hex::encode(Sha256::digest(QUOTE))))
+    );
     assert_eq!(save(&db, data).unwrap_err().to_string(), ENV);
 }
 
@@ -609,6 +617,9 @@ const DELETE_B: &str = "DELETE FROM tree_nodes WHERE id='b'";
 const CHANGE_BODY: &str = r#"UPDATE tree_nodes SET version=3,
     content='{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"changed"}]}]}'
     WHERE id='a'"#;
+const CHANGE_BODY_B: &str = r#"UPDATE tree_nodes SET version=3,
+    content='{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"changed"}]}]}'
+    WHERE id='b'"#;
 
 fn add_beat(db: &Database, id: &str) {
     let doc = json!({"type":"doc","content":[
@@ -711,7 +722,10 @@ fn positioned_evidence_checks_source_freshness_before_its_position() {
     for (change, code) in [
         (CHANGE_BODY, STALE),
         ("DELETE FROM tree_nodes WHERE id='a'", "NEX_SOURCE_MISSING"),
-        ("UPDATE tree_nodes SET context_mode='hidden' WHERE id='a'", "NEX_SOURCE_MISSING"),
+        (
+            "UPDATE tree_nodes SET context_mode='hidden' WHERE id='a'",
+            "NEX_SOURCE_MISSING",
+        ),
     ] {
         let db = database(PLOT);
         let mut input = set(PLOT);
@@ -727,7 +741,10 @@ fn positioned_revision_checks_source_freshness_before_its_position() {
     for (change, code) in [
         (CHANGE_BODY, STALE),
         ("DELETE FROM tree_nodes WHERE id='a'", "NEX_SOURCE_MISSING"),
-        ("UPDATE tree_nodes SET context_mode='hidden' WHERE id='a'", "NEX_SOURCE_MISSING"),
+        (
+            "UPDATE tree_nodes SET context_mode='hidden' WHERE id='a'",
+            "NEX_SOURCE_MISSING",
+        ),
     ] {
         let db = database(PLOT);
         add_beat(&db, "a");
@@ -1049,6 +1066,235 @@ fn changed_unquoted_reads_do_not_relax_scope_project_or_non_scene_checks() {
     env(&mut input)["readSet"][1]["revisionToken"] = json!("snapshot-v1");
     digest(env(&mut input));
     reject(&db, ENV, || save(&db, input));
+}
+
+#[test]
+fn approved_unlinked_d4_candidate_prepares_and_applies_derived_foreshadow_create() {
+    let db = database(FORESHADOW);
+    add_beat(&db, "a");
+    add_beat(&db, "b");
+    let mut input = set(FORESHADOW);
+    input.proposals[0].payload_json["links"] = json!([]);
+    for evidence in env(&mut input)["evidenceSet"].as_array_mut().unwrap() {
+        evidence["fromPos"] = json!(0);
+        evidence["toPos"] = json!(13);
+    }
+    let saved = save(&db, input).unwrap();
+    decide(&db, &saved, false, "approved").unwrap();
+    let policy = load_narrative_runtime_policy_from_db(&db).unwrap();
+    set_narrative_runtime_policy(
+        &db,
+        SetNarrativeRuntimePolicyInput {
+            expected_version: policy.version,
+            runtime_mode: "manual-apply".into(),
+            maintenance_enabled: false,
+            generic_import_enabled: false,
+            background_ai_enabled: false,
+        },
+    )
+    .unwrap();
+
+    let proposal_id = "prop";
+    let revision_id = saved["revisionId"].as_str().unwrap().to_owned();
+    let stable_id = |prefix: &str, signal: &str| {
+        let digest = Sha256::digest(format!("{proposal_id}\0{signal}").as_bytes());
+        format!("{prefix}-{}", hex::encode(&digest[..16]))
+    };
+    let payload = json!({
+        "foreshadowId": stable_id("d4-foreshadow", "foreshadow-thread:1"),
+        "hypothesisId":"foreshadow-thread:1", "title":TITLE, "intent":null,
+        "mechanism":null, "secret":false,
+        "setups":[{"setupId":stable_id("d4-setup", "s"),"sceneId":"a",
+            "fromPos":0,"toPos":13,"role":"plant","kind":"designated_existing",
+            "aiStrength":null,"rationale":null}],
+        "payoffs":[{"payoffId":stable_id("d4-payoff", "p"),"sceneId":"b",
+            "fromPos":0,"toPos":13,"role":"payoff","confirmed":false,"primary":true,
+            "rationale":null}],
+        "supportEdges":[], "codexEntryIds":[]
+    });
+    let operation = CommitOperation {
+        kind: "foreshadow.aggregate.create".into(),
+        payload,
+        proposal_id: proposal_id.into(),
+        revision_id: revision_id.clone(),
+    };
+    let plan = PrepareCommitPayload {
+        project_id: "p".into(),
+        run_id: "r".into(),
+        proposal_set_id: "set".into(),
+        request_id: "d4-apply-request".into(),
+        plan_digest: "d4-apply-plan".into(),
+        session_id: "d4-apply-session".into(),
+        surface: Some("narrative-extraction".into()),
+        operations: vec![operation],
+        applications: vec![CommitApplicationRef {
+            proposal_id: proposal_id.into(),
+            revision_id,
+        }],
+        expected_tail_ordinal: None,
+        entity_bindings: vec![],
+        expected_calendar_version: None,
+    };
+    reject(&db, "NEX_PROPOSAL_NOT_APPROVED", || {
+        nx::narrative_extraction_prepare_commit(&db, plan.clone())
+    });
+    decide(&db, &saved, true, "approved").unwrap();
+    let prepared = nx::narrative_extraction_prepare_commit(&db, plan.clone()).unwrap();
+    let applied = nx::narrative_extraction_apply_commit(
+        &db,
+        ApplyCommitPayload {
+            project_id: "p".into(),
+            prepared_commit_id: prepared["preparedCommitId"].as_str().unwrap().into(),
+            request_id: plan.request_id,
+            session_id: plan.session_id,
+            expected_version: prepared["version"].as_i64(),
+        },
+    )
+    .unwrap();
+    assert_eq!(applied["status"], "applied");
+    db.with_conn(|conn| {
+        let (roots, setups, payoffs, attribution): (i64, i64, i64, String) = conn.query_row(
+            "SELECT (SELECT count(*) FROM foreshadows),
+                    (SELECT count(*) FROM foreshadow_setups),
+                    (SELECT count(*) FROM foreshadow_payoffs),
+                    (SELECT attribution FROM foreshadow_setups LIMIT 1)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        assert_eq!(
+            (roots, setups, payoffs, attribution.as_str()),
+            (1, 1, 1, "ai")
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn d4_apply_ignores_unquoted_scene_body_edits_but_keeps_cited_scene_fresh() {
+    let db = database(FORESHADOW);
+    add_beat(&db, "a");
+    let mut input = set(FORESHADOW);
+    input.proposals[0].payload_json["payoffs"] = json!([]);
+    input.proposals[0].payload_json["links"] = json!([]);
+    input.proposals[0].payload_json["noPayoffFound"] = json!(true);
+    env(&mut input)["evidenceSet"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|row| row["sourceKey"] == "project:scene:a");
+    env(&mut input)["evidenceSet"][0]["fromPos"] = json!(0);
+    env(&mut input)["evidenceSet"][0]["toPos"] = json!(13);
+    let saved = save(&db, input).unwrap();
+    sql(&db, CHANGE_BODY_B);
+    decide(&db, &saved, true, "approved").unwrap();
+    let policy = load_narrative_runtime_policy_from_db(&db).unwrap();
+    set_narrative_runtime_policy(
+        &db,
+        SetNarrativeRuntimePolicyInput {
+            expected_version: policy.version,
+            runtime_mode: "manual-apply".into(),
+            maintenance_enabled: false,
+            generic_import_enabled: false,
+            background_ai_enabled: false,
+        },
+    )
+    .unwrap();
+    let proposal_id = "prop";
+    let revision_id = saved["revisionId"].as_str().unwrap().to_owned();
+    let digest_id = |prefix: &str, signal: &str| {
+        let digest = Sha256::digest(format!("{proposal_id}\0{signal}").as_bytes());
+        format!("{prefix}-{}", hex::encode(&digest[..16]))
+    };
+    let operation = CommitOperation {
+        kind: "foreshadow.aggregate.create".into(),
+        payload: json!({"foreshadowId":digest_id("d4-foreshadow", "foreshadow-thread:1"),
+            "hypothesisId":"foreshadow-thread:1","title":TITLE,"intent":null,"mechanism":null,"secret":false,
+            "setups":[{"setupId":digest_id("d4-setup", "s"),"sceneId":"a","fromPos":0,"toPos":13,
+                "role":"plant","kind":"designated_existing","aiStrength":null,"rationale":null}],
+            "payoffs":[],"supportEdges":[],"codexEntryIds":[]}),
+        proposal_id: proposal_id.into(),
+        revision_id: revision_id.clone(),
+    };
+    let plan = PrepareCommitPayload {
+        project_id: "p".into(),
+        run_id: "r".into(),
+        proposal_set_id: "set".into(),
+        request_id: "d4-r2-request".into(),
+        plan_digest: "d4-r2-plan".into(),
+        session_id: "d4-r2-session".into(),
+        surface: Some("narrative-extraction".into()),
+        operations: vec![operation],
+        applications: vec![CommitApplicationRef {
+            proposal_id: proposal_id.into(),
+            revision_id,
+        }],
+        expected_tail_ordinal: None,
+        entity_bindings: vec![],
+        expected_calendar_version: None,
+    };
+    let prepared = nx::narrative_extraction_prepare_commit(&db, plan.clone()).unwrap();
+    nx::narrative_extraction_apply_commit(
+        &db,
+        ApplyCommitPayload {
+            project_id: "p".into(),
+            prepared_commit_id: prepared["preparedCommitId"].as_str().unwrap().into(),
+            request_id: plan.request_id,
+            session_id: plan.session_id,
+            expected_version: prepared["version"].as_i64(),
+        },
+    )
+    .unwrap();
+
+    let db = database(FORESHADOW);
+    add_beat(&db, "a");
+    let mut input = set(FORESHADOW);
+    input.proposals[0].payload_json["payoffs"] = json!([]);
+    input.proposals[0].payload_json["links"] = json!([]);
+    input.proposals[0].payload_json["noPayoffFound"] = json!(true);
+    env(&mut input)["evidenceSet"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|row| row["sourceKey"] == "project:scene:a");
+    env(&mut input)["evidenceSet"][0]["fromPos"] = json!(0);
+    env(&mut input)["evidenceSet"][0]["toPos"] = json!(13);
+    let saved = save(&db, input).unwrap();
+    decide(&db, &saved, true, "approved").unwrap();
+    let proposal_id = "prop";
+    let revision_id = saved["revisionId"].as_str().unwrap().to_owned();
+    let digest_id = |prefix: &str, signal: &str| {
+        let digest = Sha256::digest(format!("{proposal_id}\0{signal}").as_bytes());
+        format!("{prefix}-{}", hex::encode(&digest[..16]))
+    };
+    let plan = PrepareCommitPayload {
+        project_id: "p".into(),
+        run_id: "r".into(),
+        proposal_set_id: "set".into(),
+        request_id: "d4-cited-request".into(),
+        plan_digest: "d4-cited-plan".into(),
+        session_id: "d4-cited-session".into(),
+        surface: Some("narrative-extraction".into()),
+        operations: vec![CommitOperation {
+            kind: "foreshadow.aggregate.create".into(),
+            payload: json!({"foreshadowId":digest_id("d4-foreshadow", "foreshadow-thread:1"),
+                "hypothesisId":"foreshadow-thread:1","title":TITLE,"intent":null,"mechanism":null,"secret":false,
+                "setups":[{"setupId":digest_id("d4-setup", "s"),"sceneId":"a","fromPos":0,"toPos":13,
+                    "role":"plant","kind":"designated_existing","aiStrength":null,"rationale":null}],
+                "payoffs":[],"supportEdges":[],"codexEntryIds":[]}),
+            proposal_id: proposal_id.into(),
+            revision_id: revision_id.clone(),
+        }],
+        applications: vec![CommitApplicationRef {
+            proposal_id: proposal_id.into(),
+            revision_id,
+        }],
+        expected_tail_ordinal: None,
+        entity_bindings: vec![],
+        expected_calendar_version: None,
+    };
+    sql(&db, CHANGE_BODY);
+    reject(&db, "NEX_SOURCE_BASIS_STALE", || {
+        nx::narrative_extraction_prepare_commit(&db, plan.clone())
+    });
 }
 
 #[test]

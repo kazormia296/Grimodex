@@ -330,6 +330,10 @@ fn validate_items(
         !setups.is_empty() || !payoffs.is_empty(),
         "foreshadow aggregate requires at least one setup or payoff"
     );
+    anyhow::ensure!(
+        payoffs.iter().filter(|payoff| payoff.primary).count() <= 1,
+        "NEX_FORESHADOW_PRIMARY_PAYOFF_INVALID: an aggregate may have only one primary payoff"
+    );
 
     for setup in setups {
         anyhow::ensure!(
@@ -396,8 +400,8 @@ fn insert_children(
         conn.execute(
             "INSERT INTO foreshadow_setups
                 (id, foreshadow_id, scene_id, from_pos, to_pos, kind, ai_strength,
-                 ai_rationale, role, semantic_key, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+                 ai_rationale, role, semantic_key, attribution, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'ai', ?11, ?11)",
             params![
                 setup.setup_id,
                 root_id,

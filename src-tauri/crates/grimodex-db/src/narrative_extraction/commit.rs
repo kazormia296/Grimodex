@@ -1,6 +1,7 @@
 //! Atomic narrative apply commit engine (prepare / apply / status).
 
 use chrono::Utc;
+use grimodex_core::narrative_d4::validate_d4_foreshadow_review_payload;
 use grimodex_core::narrative_ir::validate_chronicle_scene_event_proposal_payload;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -17,8 +18,8 @@ use super::c2zc_canonical_cutover::{
     is_generic_freshness_canonical, write_application_dependencies_in_tx,
 };
 use super::change_feed::{
-    append_narrative_change_transaction_in_tx, try_scene_canonical_text,
-    journal_op_kind_wrote_nothing, AppendNarrativeChangeTransactionInput, NarrativeChangeCauseKind,
+    append_narrative_change_transaction_in_tx, journal_op_kind_wrote_nothing,
+    try_scene_canonical_text, AppendNarrativeChangeTransactionInput, NarrativeChangeCauseKind,
     NarrativeChangeOrigin, JOURNAL_OP_KIND_BIND,
 };
 use super::chronicle_duplicate_recheck::{LiveChronicleTitles, DUPLICATE_REVIEW_REQUIRED};
@@ -26,10 +27,6 @@ use super::chronicle_operations::{
     apply_chronicle_event_create, ensure_event_id_available, ensure_order_neighbor,
     ensure_scene_versions, generate_append_ordinals, parse_event_create_payload,
     ChronicleEventCreateContext,
-};
-use super::nir_feed_canonical::{
-    current_state, events_with_canonical_state, state_before_operation, uses_canonical_feed_state,
-    FeedTransition,
 };
 use super::codex_operations::{
     apply_codex_entity_bind_existing, apply_codex_entry_create, apply_codex_entry_patch,
@@ -59,6 +56,11 @@ use super::models::{
     ApplyCommitPayload, CommitApplicationRef, CommitOperation, EntityBindingSeed,
     GetCommitStatusPayload, PrepareCommitPayload,
 };
+use super::nir1_entity_relation_index::{GraphWorkControl, GraphWorkStage};
+use super::nir_feed_canonical::{
+    current_state, events_with_canonical_state, state_before_operation, uses_canonical_feed_state,
+    FeedTransition,
+};
 use super::phase_operations::{
     apply_phase_create_in_tx, apply_phase_patch_in_tx, parse_phase_create_payload,
     parse_phase_patch_payload, OP_KIND_PHASE_CREATE, OP_KIND_PHASE_PATCH,
@@ -85,10 +87,9 @@ use super::semantic_bindings::{
     apply_semantic_binding_upsert_in_tx, parse_semantic_binding_upsert_payload,
     OP_KIND_SEMANTIC_BINDING_UPSERT,
 };
-use super::nir1_entity_relation_index::{GraphWorkControl, GraphWorkStage};
 use super::source_revision::{
-    is_validation_terminated, resolve_source_revision_with_validation_context,
-    validation_context, validation_terminated, ValidationTerminationReason,
+    is_validation_terminated, resolve_source_revision_with_validation_context, validation_context,
+    validation_terminated, ValidationTerminationReason,
 };
 use super::task_leases::with_immediate_transaction;
 use super::temporal_constraints::{
@@ -189,11 +190,7 @@ pub fn narrative_extraction_prepare_commit(
     // for the duration of this call, so it supplies an explicit command
     // context instead of silently falling back to `NeverStop`.
     let mut compatibility_owner = StandaloneForegroundValidationControl;
-    narrative_extraction_prepare_commit_with_control(
-        db,
-        payload,
-        Some(&mut compatibility_owner),
-    )
+    narrative_extraction_prepare_commit_with_control(db, payload, Some(&mut compatibility_owner))
 }
 
 /// Foreground lifecycle owner variant.  The borrowed control is threaded only
@@ -525,11 +522,13 @@ fn build_source_contract(
             )
         })?;
         let envelope: Value = serde_json::from_str(&stored_json)?;
-        let validated =
-            validate_reconciliation_envelope(validation.connection(), project_id, run_id, Some(&envelope))?
-                .ok_or_else(|| {
-                    anyhow::anyhow!("NEX_REVISION_ENVELOPE_MISSING: envelope was empty")
-                })?;
+        let validated = validate_reconciliation_envelope(
+            validation.connection(),
+            project_id,
+            run_id,
+            Some(&envelope),
+        )?
+        .ok_or_else(|| anyhow::anyhow!("NEX_REVISION_ENVELOPE_MISSING: envelope was empty"))?;
         anyhow::ensure!(
             validated.digest == stored_digest && validated.canonical_json == stored_json,
             "NEX_REVISION_ENVELOPE_CHANGED: persisted envelope canonical bytes do not match its digest"
@@ -538,7 +537,11 @@ fn build_source_contract(
         let persisted_source_basis = load_source_basis_rows(validation.connection(), revision_id)?;
         ensure_source_basis_storage_matches(&validated.source_basis, &persisted_source_basis)?;
         let relax_d4 = d4_foreshadow_cited_digests(
-            validation.connection(), run_id, proposal_id, revision_id, &envelope,
+            validation.connection(),
+            run_id,
+            proposal_id,
+            revision_id,
+            &envelope,
         )?;
         revision_rows.push(json!({
             "proposalId": proposal_id,
@@ -551,7 +554,8 @@ fn build_source_contract(
                 let Some(expected_digest) = digests.get(&source.source_key) else {
                     continue;
                 };
-                let current_digest = d4_scene_body_digest(validation.connection(), project_id, &source.source_key)?;
+                let current_digest =
+                    d4_scene_body_digest(validation.connection(), project_id, &source.source_key)?;
                 anyhow::ensure!(
                     current_digest == *expected_digest,
                     "NEX_SOURCE_BASIS_STALE: cited source '{}' body changed",
@@ -632,7 +636,8 @@ fn build_source_contract(
                 let Some(expected_digest) = digests.get(input_ref) else {
                     continue;
                 };
-                let current_digest = d4_scene_body_digest(validation.connection(), project_id, input_ref)?;
+                let current_digest =
+                    d4_scene_body_digest(validation.connection(), project_id, input_ref)?;
                 anyhow::ensure!(
                     current_digest == *expected_digest,
                     "NEX_READ_SET_STALE: cited source '{}' body changed",
@@ -715,9 +720,7 @@ fn d4_foreshadow_cited_digests(
             value
                 .as_str()
                 .map(|digest| (key.clone(), digest.to_owned()))
-                .ok_or_else(|| {
-                    anyhow::anyhow!("NEX_READ_SET_DRIFT: cited scene digest is invalid")
-                })
+                .ok_or_else(|| anyhow::anyhow!("NEX_READ_SET_DRIFT: cited scene digest is invalid"))
         })
         .collect::<anyhow::Result<HashMap<_, _>>>()?;
     Ok(Some(digests))
@@ -1018,11 +1021,7 @@ pub fn narrative_extraction_apply_commit(
     payload: ApplyCommitPayload,
 ) -> anyhow::Result<Value> {
     let mut compatibility_owner = StandaloneForegroundValidationControl;
-    narrative_extraction_apply_commit_with_control(
-        db,
-        payload,
-        Some(&mut compatibility_owner),
-    )
+    narrative_extraction_apply_commit_with_control(db, payload, Some(&mut compatibility_owner))
 }
 
 /// Apply counterpart of [`narrative_extraction_prepare_commit_with_control`].
@@ -2828,6 +2827,234 @@ fn validate_current_chronicle_apply_review(
     Ok(())
 }
 
+fn d4_id(prefix: &str, proposal_id: &str, signal_id: &str) -> String {
+    let digest = Sha256::digest(format!("{proposal_id}\0{signal_id}").as_bytes());
+    format!("{prefix}-{}", hex::encode(&digest[..16]))
+}
+
+fn compile_d4_foreshadow_create(
+    conn: &Connection,
+    project_id: &str,
+    run_id: &str,
+    proposal_id: &str,
+    revision_id: &str,
+    proposal: &Value,
+    envelope: &Value,
+) -> anyhow::Result<Value> {
+    let run: (String, String, String) = conn.query_row(
+        "SELECT surface_path_id, spec_json, scope_json FROM narrative_extraction_runs
+          WHERE id = ?1 AND project_id = ?2",
+        params![run_id, project_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let spec: Value = serde_json::from_str(&run.1)?;
+    let task_id = envelope["taskId"].as_str().ok_or_else(|| {
+        anyhow::anyhow!("NEX_PROPOSAL_PAYLOAD_MISMATCH: D4 envelope taskId is missing")
+    })?;
+    let task_matches: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM narrative_extraction_tasks
+          WHERE run_id=?1 AND id=?2 AND task_kind='d4.review.foreshadow')",
+        params![run_id, task_id],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        run.0 == "d4.review"
+            && spec["domain"] == "foreshadow"
+            && envelope["proposalSchemaId"] == "narrative.foreshadow.review"
+            && envelope["proposalSchemaVersion"] == "1"
+            && envelope_schema_version(envelope) == Some(1)
+            && task_matches,
+        "NEX_PROPOSAL_KIND_MISMATCH: revision is not the D4 foreshadow review schema"
+    );
+    validate_d4_foreshadow_review_payload(proposal).map_err(|_| {
+        anyhow::anyhow!("NEX_PROPOSAL_PAYLOAD_MISMATCH: invalid D4 foreshadow review")
+    })?;
+    anyhow::ensure!(
+        load_decision_authority(conn, proposal_id, revision_id)?.actor_kind == "human",
+        "NEX_PROPOSAL_NOT_APPROVED: D4 application requires human approval"
+    );
+    let binding = proposal
+        .pointer("/thread/binding/kind")
+        .and_then(Value::as_str);
+    anyhow::ensure!(
+        binding == Some("create-new") && proposal["blocked"] == false,
+        "NEX_PROPOSAL_PAYLOAD_MISMATCH: only unblocked create-new D4 candidates can be applied"
+    );
+
+    let scope: Value = serde_json::from_str(&run.2)?;
+    let scene_ids = scope["sceneIds"].as_array().ok_or_else(|| {
+        anyhow::anyhow!("NEX_PROPOSAL_PAYLOAD_MISMATCH: D4 run scope has no scene order")
+    })?;
+    let mut ranks = HashMap::new();
+    for (index, scene) in scene_ids.iter().enumerate() {
+        let id = scene
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("invalid D4 scene scope"))?;
+        anyhow::ensure!(ranks.insert(id, index).is_none(), "invalid D4 scene scope");
+    }
+    let mut evidence = HashMap::new();
+    for row in envelope["evidenceSet"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("invalid D4 evidence"))?
+    {
+        let anchor = row["evidenceRef"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("invalid D4 evidence"))?;
+        let source = row["sourceKey"]
+            .as_str()
+            .and_then(|key| key.strip_prefix("project:scene:"))
+            .ok_or_else(|| anyhow::anyhow!("invalid D4 evidence source"))?;
+        let document = row["documentRef"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("invalid D4 document"))?;
+        anyhow::ensure!(
+            ranks
+                .get(source)
+                .is_some_and(|rank| document == format!("D{:06}", rank + 1)),
+            "NEX_PROPOSAL_PAYLOAD_MISMATCH: D4 evidence is outside run scope"
+        );
+        let (Some(from), Some(to)) = (row["fromPos"].as_i64(), row["toPos"].as_i64()) else {
+            anyhow::bail!("NEX_PROPOSAL_PAYLOAD_MISMATCH: D4 evidence positions are required");
+        };
+        anyhow::ensure!(
+            from >= 0 && to > from,
+            "NEX_PROPOSAL_PAYLOAD_MISMATCH: invalid D4 evidence position"
+        );
+        let live: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tree_nodes WHERE id=?1 AND project_id=?2
+              AND node_type='scene' AND archived_at IS NULL
+              AND (context_mode IS NULL OR context_mode <> 'hidden'))",
+            params![source, project_id],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(live, "NEX_SOURCE_MISSING: cited D4 scene is unavailable");
+        anyhow::ensure!(
+            evidence.insert(anchor, (source, from, to)).is_none(),
+            "NEX_PROPOSAL_PAYLOAD_MISMATCH: duplicate D4 evidence"
+        );
+    }
+    let position = |item: &Value, anchor_field: &str| -> anyhow::Result<(String, i64, i64)> {
+        let anchors = item[anchor_field]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("invalid D4 evidence anchors"))?;
+        let anchor = anchors
+            .first()
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("D4 signal has no evidence"))?;
+        let (scene, from, to) = evidence
+            .get(anchor)
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("D4 evidence position is missing"))?;
+        Ok((scene.to_owned(), from, to))
+    };
+    let root = proposal["thread"]["threadHypothesisId"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("invalid D4 hypothesis"))?;
+    let mut setups = Vec::new();
+    let mut setup_ids = HashMap::new();
+    for item in proposal["setups"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("invalid D4 setups"))?
+    {
+        let signal = item["setupSignalId"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("invalid D4 setup signal"))?;
+        let (scene, from, to) = position(item, "evidenceAnchorIds")?;
+        let id = d4_id("d4-setup", proposal_id, signal);
+        setup_ids.insert(signal, id.clone());
+        setups.push(
+            json!({"setupId":id,"sceneId":scene,"fromPos":from,"toPos":to,
+            "role":"plant","kind":"designated_existing","aiStrength":item["strength"],
+            "rationale":item["note"]}),
+        );
+    }
+    let mut payoffs = Vec::new();
+    let mut payoff_ids = HashMap::new();
+    let mut payoff_order = Vec::new();
+    for item in proposal["payoffs"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("invalid D4 payoffs"))?
+    {
+        let signal = item["payoffSignalId"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("invalid D4 payoff signal"))?;
+        let (scene, from, to) = position(item, "evidenceAnchorIds")?;
+        let id = d4_id("d4-payoff", proposal_id, signal);
+        payoff_ids.insert(signal, id.clone());
+        payoff_order.push((ranks[scene.as_str()], id.clone()));
+        payoffs.push(
+            json!({"payoffId":id,"sceneId":scene,"fromPos":from,"toPos":to,
+            "role":"payoff","confirmed":false,"primary":false,"rationale":item["note"]}),
+        );
+    }
+    if let Some((_, primary)) = payoff_order.iter().min_by_key(|(rank, _)| *rank) {
+        for payoff in &mut payoffs {
+            if payoff["payoffId"] == *primary {
+                payoff["primary"] = json!(true);
+            }
+        }
+    }
+    let mut edges = Vec::new();
+    for item in proposal["links"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("invalid D4 links"))?
+    {
+        let setup = item["setupSignalId"]
+            .as_str()
+            .and_then(|id| setup_ids.get(id))
+            .ok_or_else(|| anyhow::anyhow!("invalid D4 link setup"))?;
+        let payoff = item["payoffSignalId"]
+            .as_str()
+            .and_then(|id| payoff_ids.get(id))
+            .ok_or_else(|| anyhow::anyhow!("invalid D4 link payoff"))?;
+        edges.push(json!({"setupId":setup,"payoffId":payoff,
+            "bridgeKind":item["bridgeKind"].as_str().unwrap_or("unspecified"),"explanation":null}));
+    }
+    for (index, setup) in setups.iter().enumerate() {
+        let overlap: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM foreshadow_setups WHERE scene_id=?1
+              AND from_pos < ?3 AND to_pos > ?2)",
+            params![
+                setup["sceneId"].as_str(),
+                setup["fromPos"].as_i64(),
+                setup["toPos"].as_i64()
+            ],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            !overlap,
+            "NEX_FORESHADOW_SETUP_OVERLAP: D4 setup overlaps an existing setup"
+        );
+        anyhow::ensure!(
+            setups[..index].iter().all(|previous| {
+                previous["sceneId"] != setup["sceneId"]
+                    || previous["fromPos"].as_i64().unwrap_or_default()
+                        >= setup["toPos"].as_i64().unwrap_or_default()
+                    || setup["fromPos"].as_i64().unwrap_or_default()
+                        >= previous["toPos"].as_i64().unwrap_or_default()
+            }),
+            "NEX_FORESHADOW_SETUP_OVERLAP: D4 setups overlap each other"
+        );
+    }
+    let intent = if proposal
+        .pointer("/thread/intent/kind")
+        .and_then(Value::as_str)
+        == Some("set-on-create")
+    {
+        proposal["thread"]["intent"]["value"]
+            .as_str()
+            .map(Value::from)
+    } else {
+        None
+    };
+    Ok(
+        json!({"foreshadowId":d4_id("d4-foreshadow", proposal_id, root),
+        "hypothesisId":root,"title":proposal["thread"]["title"],"intent":intent,
+        "mechanism":null,"secret":false,"setups":setups,"payoffs":payoffs,
+        "supportEdges":edges,"codexEntryIds":[]}),
+    )
+}
+
 fn ensure_proposal_approved_and_bound(
     conn: &Connection,
     ctx: &CommitPlanValidationContext<'_>,
@@ -2871,8 +3098,11 @@ fn ensure_proposal_approved_and_bound(
     );
 
     let proposal_kind_base = proposal_kind_base_of(proposal_kind.as_str());
+    let d4_foreshadow_operation = proposal_kind_base == "foreshadow.thread.review"
+        && operation_kind == OP_KIND_FORESHADOW_AGGREGATE_CREATE;
     anyhow::ensure!(
         proposal_kind_allows_operation(proposal_kind_base, operation_kind)
+            || d4_foreshadow_operation
             || (current_chronicle
                 && proposal_kind_base == "chronicle.create-event"
                 && operation_kind == OP_KIND_EVENT_CREATE),
@@ -2897,7 +3127,24 @@ fn ensure_proposal_approved_and_bound(
         "NEX_REVISION_LEGACY_UNBOUND: proposal '{proposal_id}' revision '{revision_id}' requires re-extract/re-review before Apply"
     );
     let revision_payload: Value = serde_json::from_str(&revision_payload_raw)?;
-    let comparable = if current_chronicle {
+    let comparable = if d4_foreshadow_operation {
+        let envelope: Value = envelope_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .ok_or_else(|| {
+                anyhow::anyhow!("NEX_REVISION_ENVELOPE_MISSING: D4 proposal has no Envelope")
+            })?;
+        compile_d4_foreshadow_create(
+            conn,
+            ctx.project_id,
+            ctx.run_id,
+            proposal_id,
+            revision_id,
+            &revision_payload,
+            &envelope,
+        )?
+    } else if current_chronicle {
         anyhow::ensure!(
             proposal_kind_base == "chronicle.create-event"
                 && operation_kind == OP_KIND_EVENT_CREATE,
