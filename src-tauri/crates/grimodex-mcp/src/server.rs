@@ -24,7 +24,7 @@ enum ToolAccess {
     Write,
 }
 
-/// Classification for every router tool; new tools need an entry or inventory tests fail.
+/// Access classification used to apply policy checks at dispatch.
 /// This is not an allow-list.
 const PROFILE_TOOL_LEDGER: &[(&str, ToolAccess)] = &[
     ("list_projects", ToolAccess::Read),
@@ -1372,7 +1372,7 @@ mod tool_route_tests {
     }
 
     #[test]
-    fn tool_inventory_matches_every_router_tool_exactly() {
+    fn tool_access_classification_matches_every_router_tool() {
         let ledger_names: HashSet<&str> = PROFILE_TOOL_LEDGER
             .iter()
             .map(|(name, _)| *name)
