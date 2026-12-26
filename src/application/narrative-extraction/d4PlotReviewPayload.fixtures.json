@@ -1,6 +1,18 @@
 [
   {
     "name": "dropped marker",
+    "thread": "bound",
+    "extraMarker": false,
+    "blocked": false,
+    "expectedDrops": [
+      {
+        "documentRef": "s1",
+        "phaseType": "develop",
+        "ref": "M1",
+        "reason": "duplicate-marker",
+        "index": 1
+      }
+    ],
     "markerStates": ["same", "same"],
     "savedPayload": {
       "thread": {
@@ -31,6 +43,20 @@
   },
   {
     "name": "shrunk refs",
+    "thread": "bound",
+    "extraMarker": false,
+    "blocked": true,
+    "expectedDrops": [
+      {
+        "documentRef": "s1",
+        "phaseType": "develop",
+        "ref": "M2",
+        "reason": "duplicate-marker",
+        "index": 1,
+        "beforeCount": 2,
+        "afterCount": 1
+      }
+    ],
     "markerStates": ["refs:M1,M2", "refs:M2,M3"],
     "savedPayload": {
       "thread": {
@@ -76,6 +102,27 @@
   },
   {
     "name": "dropped and shrunk",
+    "thread": "bound",
+    "extraMarker": true,
+    "blocked": true,
+    "expectedDrops": [
+      {
+        "documentRef": "s1",
+        "phaseType": "develop",
+        "ref": "M1",
+        "reason": "duplicate-marker",
+        "index": 1
+      },
+      {
+        "documentRef": "s3",
+        "phaseType": "climax",
+        "ref": "M1",
+        "reason": "duplicate-marker",
+        "index": 2,
+        "beforeCount": 2,
+        "afterCount": 1
+      }
+    ],
     "markerStates": ["same", "same", "refs:M1,M2"],
     "savedPayload": {
       "thread": {
@@ -118,6 +165,10 @@
   },
   {
     "name": "no losses",
+    "thread": "new",
+    "extraMarker": false,
+    "blocked": false,
+    "expectedDrops": [],
     "markerStates": ["absent", "absent"],
     "savedPayload": {
       "thread": {

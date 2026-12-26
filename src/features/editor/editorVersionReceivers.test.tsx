@@ -262,7 +262,14 @@ function installBridge() {
           ...(contentOverride !== undefined ? { contentOverride } : {}),
           version: version + 1,
         };
-        return { ok: true, value: null };
+        return {
+          ok: true,
+          value: {
+            entityId: h.phase.id,
+            version: version + 1,
+            maintenanceTransactionId: `phase-tx-${version}`,
+          },
+        };
       }
       if (cmd === "timelapse_append_batch") {
         return { ok: true, value: { tailSequence: 1 } };

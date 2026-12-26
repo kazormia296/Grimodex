@@ -14,6 +14,7 @@ import type { OpenResumeApproval } from "./agentRunRecorderPort.js";
 import {
   closeRegistered,
   isMastraRunRegistered,
+  isMastraRunSaving,
   registerMastraRun,
   watchReturnedMastraRun,
 } from "./mastraRunRegistry.js";
@@ -277,12 +278,15 @@ describe("agent_run_notify route", () => {
     expect(recorder.finishWithoutMessages).not.toHaveBeenCalled();
   });
 
-  it.each(["not_recording", "unrecorded"] as const)(
-    "returns the recorder's start outcome %s",
-    async (kind) => {
+  it.each([
+    { kind: "not_recording" },
+    { kind: "unrecorded", cause: "conversation_busy" },
+  ] as const)(
+    "記録開始の結果は理由を含めず $kind だけを返す",
+    async (result) => {
       const { notify, recorder } = fixture();
-      recorder.start.mockResolvedValue({ kind });
-      await expect(notify(start)).resolves.toEqual({ status: kind });
+      recorder.start.mockResolvedValue(result);
+      await expect(notify(start)).resolves.toEqual({ status: result.kind });
     },
   );
 
@@ -580,7 +584,7 @@ describe("agent_run_notify route", () => {
   it.each([
     { kind: "recorded", runId: "private-run" },
     { kind: "not_recording" },
-    { kind: "unrecorded" },
+    { kind: "unrecorded", cause: "other" },
   ] as const)("handles a late start returning $kind", async (outcome) => {
     vi.useFakeTimers();
     const { notify, recorder, lifecycle } = fixture();
@@ -648,7 +652,10 @@ describe("agent_run_notify route", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(recorder.finishWithoutMessages).toHaveBeenCalledOnce();
     // 遅延 close の後の再通知は recorder の判定（終端した Run は unrecorded）に任せる。
-    recorder.start.mockResolvedValueOnce({ kind: "unrecorded" } as never);
+    recorder.start.mockResolvedValueOnce({
+      kind: "unrecorded",
+      cause: "other",
+    });
     await expect(notify(start)).resolves.toEqual({ status: "unrecorded" });
     expect(recorder.start).toHaveBeenCalledTimes(2);
   });
@@ -696,7 +703,7 @@ describe("agent_run_notify route", () => {
     async (different) => {
       vi.useFakeTimers();
       const { notify, recorder, context, getContext } = fixture();
-      const pending = deferred<{ kind: "unrecorded" }>();
+      const pending = deferred<{ kind: "unrecorded"; cause: "other" }>();
       recorder.start.mockReturnValue(pending.promise);
       const starting = notify(start);
       await vi.advanceTimersByTimeAsync(0);
@@ -716,7 +723,7 @@ describe("agent_run_notify route", () => {
       ).then(settled);
       await vi.advanceTimersByTimeAsync(0);
       const earlyResult = settled.mock.calls.slice();
-      pending.resolve({ kind: "unrecorded" });
+      pending.resolve({ kind: "unrecorded", cause: "other" });
       await Promise.all([starting, ending]);
       expect(earlyResult).toEqual([[{ status: "recorded" }]]);
     },
@@ -725,7 +732,7 @@ describe("agent_run_notify route", () => {
   it("includes the queue wait in the deadline and releases the next notification after the previous deadline", async () => {
     vi.useFakeTimers();
     const { notify, recorder, lifecycle } = fixture();
-    const pending = deferred<{ kind: "unrecorded" }>();
+    const pending = deferred<{ kind: "unrecorded"; cause: "other" }>();
     recorder.start.mockReturnValue(pending.promise);
     lifecycle.deadlineMs = 50;
     const starting = notify(start);
@@ -742,7 +749,7 @@ describe("agent_run_notify route", () => {
     await vi.advanceTimersByTimeAsync(25);
     await expect(starting).resolves.toEqual({ status: "unrecorded" });
     await expect(next).resolves.toEqual({ status: "recorded" });
-    pending.resolve({ kind: "unrecorded" });
+    pending.resolve({ kind: "unrecorded", cause: "other" });
     await vi.advanceTimersByTimeAsync(0);
     expect(recorder.finishWithoutMessages).not.toHaveBeenCalled();
   });
@@ -791,7 +798,7 @@ describe("agent_run_notify route", () => {
     },
   );
 
-  it("does not replay events that record after the deadline", async () => {
+  it("records late terminal events so the run is released after the deadline", async () => {
     vi.useFakeTimers();
     const { notify, recorder, lifecycle } = fixture();
     const pending = deferred<{
@@ -806,7 +813,7 @@ describe("agent_run_notify route", () => {
     pending.resolve({ runId: "private-run", version: 1, status: "cancelled" });
     await vi.advanceTimersByTimeAsync(0);
     await expect(notify(closed)).resolves.toEqual({ status: "recorded" });
-    expect(recorder.finishWithoutMessages).toHaveBeenCalledTimes(2);
+    expect(recorder.finishWithoutMessages).toHaveBeenCalledOnce();
   });
 
   it.each([
@@ -850,6 +857,56 @@ describe("agent_run_notify route", () => {
       expect(sender.eventNames()).toEqual([]);
       sender.emit("destroyed");
       expect(gone).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([finalized, { ...closed, word: "abandoned" }])(
+    "読取専用の保存は元の窓の完了・放棄でだけ外し、永続 Run には触れない: %j",
+    async (request) => {
+      const { notify, recorder, context, profile } = fixture();
+      const sender = new EventEmitter();
+      const gone = vi.fn();
+      watchReturnedMastraRun(
+        { ...projectKey, chatSessionId: start.chatSessionId },
+        { sender, win: null },
+        gone,
+        false,
+        {
+          identity: context.callerIdentity,
+          profile,
+          assistantMessageId: "assistant",
+        },
+      );
+      try {
+        expect(isMastraRunRegistered(key)).toBe(false);
+        expect(isMastraRunSaving(key)).toBe(true);
+        const rejected = { status: "unrecorded" };
+        await expect(notify(finalized)).resolves.toEqual(rejected);
+        await expect(
+          notify({ ...finalizing, assistantMessageId: "other" }),
+        ).resolves.toEqual(rejected);
+        await expect(
+          notify({ ...closed, projectId: "other" }),
+        ).resolves.toEqual(rejected);
+        const identity = context.callerIdentity;
+        context.callerIdentity = { ...identity };
+        await expect(notify(closed)).resolves.toEqual(rejected);
+        context.callerIdentity = identity;
+        if (request.event === "finalized")
+          await expect(notify(finalizing)).resolves.toEqual({
+            status: "recorded",
+          });
+        expect(isMastraRunSaving(key)).toBe(true);
+        await expect(notify(request)).resolves.toEqual({ status: "recorded" });
+        await expect(notify(request)).resolves.toEqual({ status: "recorded" });
+        expect(isMastraRunSaving(key)).toBe(false);
+        expect(sender.eventNames()).toEqual([]);
+        expect(gone).not.toHaveBeenCalled();
+        for (const method of Object.values(recorder))
+          expect(method).not.toHaveBeenCalled();
+      } finally {
+        sender.emit("destroyed");
+      }
     },
   );
 

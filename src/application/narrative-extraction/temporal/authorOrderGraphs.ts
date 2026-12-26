@@ -221,6 +221,7 @@ async function adapt(
     projectId: input.projectId,
     timeline,
     calendar: input.adapterCalendar,
+    chronicleCalendar: input.chronicleCalendar,
   };
   const [scene, event] = await Promise.all([
     adaptSceneTemporalRows({ ...common, rows: [...scenes] }),

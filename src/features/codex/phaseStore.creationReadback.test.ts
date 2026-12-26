@@ -64,9 +64,16 @@ const failure = new Error("失敗");
 
 beforeEach(() => {
   useCodexStore.setState({ completionTargets: [entry] });
-  invoke.mockReset().mockResolvedValue({ version: phase.version });
-  read.mockReset().mockResolvedValue([phase]);
+  invoke.mockReset().mockResolvedValue({
+    version: phase.version,
+    maintenanceTransactionId: "phase-write",
+  });
+  read.mockReset().mockImplementation(async () => [{ ...phase }]);
   vi.spyOn(phaseApi, "deletePhase").mockResolvedValue(true);
+  vi.spyOn(phaseApi, "deletePhaseWithReceipt").mockResolvedValue({
+    deleted: true,
+    maintenanceTransactionId: "phase-delete",
+  });
   vi.spyOn(phaseApi, "listPhasesByEntry").mockResolvedValue([phase]);
   vi.spyOn(phaseApi, "listDetailOverridesByPhaseIds").mockResolvedValue([]);
 });

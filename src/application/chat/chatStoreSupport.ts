@@ -5,7 +5,7 @@ import "@/features/chat/cliFailureTranslations";
 import { aiFailureText } from "@/features/profile-egress/profileEgressAiStop";
 import i18next from "@/lib/i18n";
 import { rootCause } from "@/lib/debugLog";
-import { isD2aEgressDenied } from "@/lib/tauri";
+import { IpcInvokeError, isD2aEgressDenied } from "@/lib/tauri";
 import type { ProjectContext } from "@/features/chat/contextBuilder";
 import { isCodexContextReadError } from "@/features/chat/context/codexContextReadError";
 import { isTruncatedStopReason } from "@/features/chat/agent/agentTypes";
@@ -31,10 +31,26 @@ export function turnFailure(error: unknown) {
   };
 }
 
-export function chatFailure(error: unknown) {
+function hasMastraFailureCode(message: string): boolean {
+  return /\b(?:(?:MASTRA|MEMORY|AGENT_RUN|AGENT_AUDIT)_[A-Z0-9_]+|ADAPTER_CLOSED|AI_CONTEXT_WINDOW_EXCEEDED|SESSION_PLAN_REFUSED)\b/.test(
+    message,
+  );
+}
+
+export function chatFailure(error: unknown, mastra = false) {
   const { kind, msg } = turnFailure(error);
   if (kind === "context") return { msg, fixed: null, kind };
   const fixed = cliFailureText(msg);
+  if (
+    mastra &&
+    !fixed &&
+    (hasMastraFailureCode(msg) ||
+      (error instanceof IpcInvokeError && error.code.startsWith("IPC_")))
+  ) {
+    // 予約済みの返答にも msg が残るため、表示と同じ文を渡す。
+    const text = i18next.t("common.error");
+    return { msg: text, fixed: text, kind: null };
+  }
   return { msg, fixed, kind: fixed ? null : kind };
 }
 

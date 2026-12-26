@@ -52,6 +52,11 @@ export type D4PlotUnitDropStage =
   | "review-unit";
 
 export interface D4PlotReviewUnitsResult {
+  readonly unadopted: readonly {
+    readonly stage: D4PlotUnitDropStage;
+    readonly reason: string;
+    readonly index: number;
+  }[];
   readonly items: readonly {
     readonly index: number;
     readonly unit: PlotReviewUnit;
@@ -93,6 +98,7 @@ export async function buildD4PlotReviewUnits(
     sceneDocumentRefs: input.sceneDocumentRefs,
     createInferenceId: input.createId,
   });
+  const unadopted: D4PlotReviewUnitsResult["unadopted"][number][] = [];
   const drops: D4PlotReviewUnitsResult["drops"][number][] =
     input.parse.dropped.map(({ index, reason }) => ({
       stage: "parse",
@@ -102,6 +108,24 @@ export async function buildD4PlotReviewUnits(
   for (const { acceptedIndex, reason } of adapted.dropped) {
     const stage = reason === "unresolved-citation" ? "evidence" : "signals";
     drops.push({ stage, reason, index: acceptedIndex });
+  }
+  const unadoptedKeys = new Set<string>();
+  for (const [index, candidate] of input.parse.candidates.entries()) {
+    for (const development of candidate.developments) {
+      if (
+        development.materiality === "minor" &&
+        development.centrality === "secondary"
+      ) {
+        const key = `signals:non-material-development:${index}`;
+        if (unadoptedKeys.has(key)) continue;
+        unadoptedKeys.add(key);
+        unadopted.push({
+          stage: "signals",
+          reason: "non-material-development",
+          index,
+        });
+      }
+    }
   }
 
   const candidateIndexByDevelopmentId = new Map<string, number>();
@@ -242,5 +266,5 @@ export async function buildD4PlotReviewUnits(
     const index = candidateIndexByHypothesisId.get(unit.hypothesisId)!;
     return { index, unit, anchors: anchorsByCandidate[index] };
   });
-  return { items, drops };
+  return { items, drops, unadopted };
 }

@@ -205,6 +205,7 @@ function resolutionBounds(
 export interface CompileConstraintsOptions {
   readonly weekLengthDays: number | null;
   readonly includeSoft: boolean;
+  readonly priorityConstraintIds?: readonly string[];
 }
 
 export function compileConstraints(
@@ -213,8 +214,11 @@ export function compileConstraints(
   options: CompileConstraintsOptions,
 ): CompileConstraintsResult {
   const sortedNodes = [...nodes].sort((a, b) => a.id.localeCompare(b.id));
-  const sortedConstraints = [...constraints].sort((a, b) =>
-    a.id.localeCompare(b.id),
+  const priorityIds = new Set(options.priorityConstraintIds ?? []);
+  const sortedConstraints = [...constraints].sort(
+    (a, b) =>
+      Number(priorityIds.has(b.id)) - Number(priorityIds.has(a.id)) ||
+      a.id.localeCompare(b.id),
   );
 
   const variables: StnVariable[] = [];
