@@ -18,16 +18,14 @@ use crate::tools;
 
 pub(crate) mod thin_server;
 
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToolAccess {
     Read,
     Write,
 }
 
-/// Test-only classification for every router tool; new tools need an entry or inventory tests fail.
+/// Classification for every router tool; new tools need an entry or inventory tests fail.
 /// This is not an allow-list.
-#[cfg(test)]
 const PROFILE_TOOL_LEDGER: &[(&str, ToolAccess)] = &[
     ("list_projects", ToolAccess::Read),
     // Read only; project switching is available with --all-projects.
@@ -96,6 +94,7 @@ pub(crate) const INVALID_POLICY_WRITE_DENIAL: &str =
     "AI policy is invalid; write tools are disabled";
 pub(crate) const PROJECT_UNAVAILABLE_WRITE_DENIAL: &str =
     "Project is unavailable; write tools are disabled";
+pub(crate) const AI_POLICY_OFF_DENIAL: &str = "knowledgeWrite policy is off for this project";
 
 pub struct GrimodexServer {
     pub conn: grimodex_db::Database,
@@ -199,6 +198,28 @@ impl GrimodexServer {
             Ok(mut g) => *g = project_id,
             Err(poison) => *poison.into_inner() = project_id,
         }
+    }
+
+    /// Deny project-scoped reads when every AI policy axis is disabled.
+    /// Missing and invalid policies retain their established read behavior.
+    pub(crate) fn ensure_read_policy(&self, project_id: &str) -> Result<(), ErrorData> {
+        let conn = self.conn.lock().map_err(internal_err)?;
+        let policy = match grimodex_core::policy::load_policy(&conn, project_id) {
+            Ok(policy) => policy,
+            Err(grimodex_core::policy::PolicyLoadError::ProjectNotFound) => return Ok(()),
+            Err(error) => return Err(internal_err(error)),
+        };
+        let toggles = policy.toggles;
+        if policy.state == grimodex_core::policy::AiPolicyState::Valid
+            && !toggles.chat
+            && !toggles.body_write
+            && !toggles.analysis
+            && !toggles.structure_write
+            && !toggles.knowledge_write
+        {
+            return Err(ErrorData::invalid_params(AI_POLICY_OFF_DENIAL, None));
+        }
+        Ok(())
     }
 
     /// Reload policy from DB on each mutating tool call (in-app toggles take
@@ -698,6 +719,13 @@ impl rmcp::ServerHandler for GrimodexServer {
                 return deny_unadmitted_call().map(CallToolResponse::from);
             }
         };
+        if request.name != "list_projects"
+            && PROFILE_TOOL_LEDGER
+                .iter()
+                .any(|(name, access)| *name == request.name && *access == ToolAccess::Read)
+        {
+            self.ensure_read_policy(&self.project_id())?;
+        }
         let slot = context.extensions.get::<ReplySlot>().cloned();
         if let Some(slot) = &slot {
             slot.mark_executed();
@@ -1254,6 +1282,47 @@ mod tool_route_tests {
         assert!(!read_error.contains("readonly mode"));
         assert_eq!(database_snapshot(&db_path), before, "readonly DB unchanged");
         std::fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    #[tokio::test]
+    async fn project_read_tools_obey_current_ai_policy() {
+        let (root, db_path) = test_database();
+        let conn = rusqlite::Connection::open(&db_path).expect("open fixture database");
+        conn.execute(
+            "UPDATE projects SET ai_policy = ?1 WHERE id = 'p1'",
+            [r#"{"preset":"off","toggles":{"chat":false,"bodyWrite":false,"analysis":false}}"#],
+        )
+        .expect("set Off policy");
+        drop(conn);
+        let off_paths = profile_paths(&root, "off-open");
+        let off_outcome = call_tool_requests(
+            fixture_server(&db_path, false).with_profile_paths(Some(off_paths)),
+            [("get_project".to_string(), Arguments::new())],
+        )
+        .await
+        .pop()
+        .expect("get_project outcome")
+        .1;
+        let error = off_outcome.expect_err("Off project read is denied");
+        assert!(
+            error.to_string().contains(super::AI_POLICY_OFF_DENIAL)
+                || format!("{error:?}").contains(super::AI_POLICY_OFF_DENIAL),
+            "{error:?}; {error}"
+        );
+
+        let (on_root, on_db_path) = test_database();
+        let on_paths = profile_paths(&on_root, "on-open");
+        let on_outcome = call_tool_requests(
+            fixture_server(&on_db_path, false).with_profile_paths(Some(on_paths)),
+            [("get_project".to_string(), Arguments::new())],
+        )
+        .await
+        .pop()
+        .expect("get_project outcome")
+        .1;
+        assert!(on_outcome.is_ok(), "On project remains readable");
+        std::fs::remove_dir_all(root).expect("remove Off fixture");
+        std::fs::remove_dir_all(on_root).expect("remove On fixture");
     }
 
     #[test]
