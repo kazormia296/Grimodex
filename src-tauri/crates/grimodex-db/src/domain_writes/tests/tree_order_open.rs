@@ -510,6 +510,10 @@ fn assigns_keys_to_groups_with_a_linked_folder_and_no_linked_scene() -> anyhow::
             .map(|(old, _)| old["id"].as_str().unwrap())
             .collect::<Vec<_>>();
         assert!(matches!(changed[..], ["chapter" | "mount"]), "{changed:?}");
+        let mount = |nodes: &[Value]| nodes.iter().find(|row| row["id"] == "mount").cloned();
+        let (old, new) = (mount(&before).unwrap(), mount(&tree(db)?).unwrap());
+        assert_ne!(new["sort_order"], old["sort_order"]);
+        assert_eq!(new["source_uri"], "external-root://A/.mount");
         assert!(unsettled(db)?.is_empty());
         assert_eq!(screen(db)?, order);
         snapshot(db)
@@ -517,6 +521,30 @@ fn assigns_keys_to_groups_with_a_linked_folder_and_no_linked_scene() -> anyhow::
     ws.open()?;
     ws.db(|db| {
         assert_eq!(snapshot(db)?, first);
+        Ok(())
+    })?;
+    // 章の下に、同じ鍵の下位フォルダを 2 行置く。
+    ws.db(|db| {
+        for id in ["sub-1", "sub-2"] {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO tree_nodes
+                       (id, project_id, parent_id, node_type, sort_order, story_time_order,
+                        source_uri, content)
+                     VALUES (?1, ?2, 'mount', 'folder', 'a1', ?1, 'external-root://A/sub',
+                             '{\"type\":\"doc\"}')",
+                    params![id, PROJECT],
+                )?;
+                Ok(())
+            })?;
+            seed_head(db, PROJECT, id, "folder", RFC)?;
+        }
+        assert_eq!(unsettled(db)?, [json!("sub-1"), json!("sub-2")]);
+        Ok(())
+    })?;
+    ws.open()?;
+    ws.db(|db| {
+        assert!(unsettled(db)?.is_empty());
         Ok(())
     })
 }
