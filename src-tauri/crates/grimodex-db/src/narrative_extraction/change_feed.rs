@@ -869,14 +869,8 @@ fn collect_canonical_blocks<E>(
         Some("paragraph") | Some("heading") | Some("codeBlock") | Some("sceneBeat") => {
             let prior_blocks = *blocks;
             begin_canonical_block(blocks, offset, pm_offset, segments, emit)?;
-            let pm_start = *pm_offset;
-            *pm_offset += 1;
-            if prior_blocks > 0 {
-                // The same canonical separator covers the closing/opening ProseMirror positions.
-                if let Some(segment) = segments.last_mut() {
-                    segment.2 = pm_start.saturating_sub(1);
-                    segment.3 = *pm_offset;
-                }
+            if prior_blocks == 0 {
+                *pm_offset += 1;
             }
             if let Some(children) = node.get("content").and_then(Value::as_array) {
                 for child in children {
@@ -4855,7 +4849,7 @@ mod tests {
         );
         assert_eq!(
             projection.canonical_range_to_prosemirror(10, 11),
-            Some((11, 12))
+            Some((10, 11))
         );
         let crlf = try_scene_projection(
             r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"a\r\nb"}]}]}"#,
