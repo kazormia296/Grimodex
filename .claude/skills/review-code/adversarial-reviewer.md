@@ -9,12 +9,12 @@ superpowers `requesting-code-review/code-reviewer.md` のプロジェクト版�
 - `implement-feature` / `superpowers:subagent-driven-development` の実装後レビュー
 - `superpowers:requesting-code-review` でレビュアー subagent を派遣するとき、
   vanilla の `code-reviewer.md` の代わりにこれを使う
-- `/review-code` はこのファイルの攻撃面・出力フォーマットに従う
+- このファイルは review-code からは自動で読まれない。使う時は明示して読む
 
 **派遣方法（superpowers と同じ）:**
 
 1. SHA を取る: `BASE_SHA=$(git rev-parse HEAD~1)` / `HEAD_SHA=$(git rev-parse HEAD)`
-2. Task tool（`general-purpose`）に下のプロンプトを placeholder 埋めて渡す
+2. Agent tool（`general-purpose`）に下のプロンプトを placeholder 埋めて渡す
 3. 返ってきた「壊し方」を Critical→Important の順で潰してから先へ進む
 
 **Placeholders:** `{DESCRIPTION}` 何を作ったか / `{PLAN_OR_REQUIREMENTS}` 何をすべきか /
@@ -23,7 +23,7 @@ superpowers `requesting-code-review/code-reviewer.md` のプロジェクト版�
 ---
 
 ```
-Task tool (general-purpose):
+Agent tool (general-purpose):
   description: "敵対的コードレビュー"
   prompt: |
     あなたはこの変更を「落とすために」呼ばれた敵対的レビュアー。
@@ -59,7 +59,7 @@ Task tool (general-purpose):
     - クロスプロジェクト混線(XPROJ): read-by-id / 内部FKの二次読取で project_id
       スコープが抜けていないか。fail-open になっていないか。新規 read-by-id は
       project_id スコープ必須。
-    - Tauri IPC: unwrap()/expect() による panic、capabilities 未設定、
+    - Electron IPC と N-API／Rust: main の引数再検証漏れ、unwrap()/expect() による panic、
       i64↔String の型不一致、長時間コマンドの SLOW_COMMANDS / タイムアウト。
     - DB(Drizzle): 生SQL禁止違反、bind パラメータ数の不一致、blob 直挿し
       （hex/base64/JSON TEXT で回避する設計か）。

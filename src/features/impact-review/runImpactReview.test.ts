@@ -24,8 +24,9 @@ vi.mock("@/prompts/index", () => ({
 vi.mock("@/features/project/projectStore", () => ({
   getCurrentProjectLanguage: () => "ja",
 }));
+const aiSettings = { model: "m1" } as { model?: string };
 vi.mock("@/features/chat/store", () => ({
-  useAiSettingsStore: { getState: () => ({ settings: { model: "m1" } }) },
+  useAiSettingsStore: { getState: () => ({ settings: aiSettings }) },
 }));
 vi.mock("@/lib/prosemirror", () => ({
   prosemirrorToText: (value: string) =>
@@ -86,6 +87,7 @@ const built = {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  aiSettings.model = "m1";
   dbWhere.mockResolvedValue([
     { id: "s2", content: "{}" },
     { id: "s1", content: "{}" },
@@ -280,6 +282,31 @@ describe("runImpactReview", () => {
       state: "pending",
       changeCount: 1,
     });
+  });
+
+  it("uses an empty recorded model before settings are loaded and preserves a saved model", async () => {
+    vi.mocked(getBaseline).mockResolvedValue({
+      ...snap,
+      details: [{ name: "年齢", value: "12", fieldType: "text" }],
+    });
+    vi.mocked(narrowCandidateScenes).mockResolvedValue([
+      { sceneId: "s1", score: 1, matchedBy: ["dense"] },
+    ]);
+    vi.mocked(runPostEffectMulti).mockResolvedValue({
+      runId: "r1",
+      cleanup: () => {},
+    });
+
+    aiSettings.model = undefined;
+    await runImpactReview("e1");
+    expect(vi.mocked(runPostEffectMulti).mock.calls[0][0].model).toBe("");
+
+    vi.mocked(runPostEffectMulti).mockClear();
+    aiSettings.model = "saved-model";
+    await runImpactReview("e1");
+    expect(vi.mocked(runPostEffectMulti).mock.calls[0][0].model).toBe(
+      "saved-model",
+    );
   });
 
   it("starts a run with impact_review payload when candidates exist", async () => {
