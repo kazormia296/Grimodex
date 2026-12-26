@@ -720,6 +720,7 @@ impl rmcp::ServerHandler for GrimodexServer {
             }
         };
         if request.name != "list_projects"
+            && request.name != "select_project"
             && PROFILE_TOOL_LEDGER
                 .iter()
                 .any(|(name, access)| *name == request.name && *access == ToolAccess::Read)
@@ -845,6 +846,10 @@ mod tool_route_tests {
                     "INSERT INTO projects (id, title, ai_policy) VALUES ('p1', 'Novel', ?1)",
                     [FULL_POLICY],
                 )?;
+                conn.execute(
+                    "INSERT INTO projects (id, title, ai_policy) VALUES ('p2', 'Target Novel', ?1)",
+                    [FULL_POLICY],
+                )?;
                 Ok(())
             })
             .expect("seed test project");
@@ -856,6 +861,23 @@ mod tool_route_tests {
         fixture_server_with_connection(
             rusqlite::Connection::open(db_path).expect("open test database connection"),
             readonly,
+        )
+    }
+
+    fn all_projects_server(db_path: &Path, current_project: &str) -> GrimodexServer {
+        GrimodexServer::new(
+            rusqlite::Connection::open(db_path).expect("open test database connection"),
+            current_project.to_string(),
+            true,
+            false,
+            "session-test".to_string(),
+            grimodex_core::policy::AiPolicyToggles {
+                chat: true,
+                body_write: true,
+                analysis: true,
+                structure_write: true,
+                knowledge_write: true,
+            },
         )
     }
 
@@ -1323,6 +1345,80 @@ mod tool_route_tests {
         assert!(on_outcome.is_ok(), "On project remains readable");
         std::fs::remove_dir_all(root).expect("remove Off fixture");
         std::fs::remove_dir_all(on_root).expect("remove On fixture");
+    }
+
+    #[tokio::test]
+    async fn switching_from_off_current_policy_to_enabled_target_succeeds() {
+        let (root, db_path) = test_database();
+        let conn = rusqlite::Connection::open(&db_path).expect("open test database connection");
+        conn.execute(
+            "UPDATE projects SET ai_policy = ?1 WHERE id = 'p1'",
+            [r#"{"preset":"off","toggles":{"chat":false,"bodyWrite":false,"analysis":false}}"#],
+        )
+        .expect("set current Off policy");
+        drop(conn);
+        let server = all_projects_server(&db_path, "p1").with_profile_paths(Some(profile_paths(&root, "switch-on")));
+        let outcome = call_tool_requests(
+            server,
+            [("select_project".to_string(), serde_json::json!({"project_id":"p2"}).as_object().unwrap().clone())],
+        )
+        .await
+        .pop()
+        .expect("select_project outcome")
+        .1;
+        assert!(outcome.is_ok(), "target policy controls switching: {outcome:?}");
+        std::fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    #[tokio::test]
+    async fn switching_to_off_target_is_denied_without_target_details() {
+        let (root, db_path) = test_database();
+        let conn = rusqlite::Connection::open(&db_path).expect("open test database connection");
+        conn.execute(
+            "UPDATE projects SET title = 'Secret Target Name', ai_policy = ?1 WHERE id = 'p2'",
+            [r#"{"preset":"off","toggles":{"chat":false,"bodyWrite":false,"analysis":false}}"#],
+        )
+        .expect("set target Off policy");
+        drop(conn);
+        let server = all_projects_server(&db_path, "p1").with_profile_paths(Some(profile_paths(&root, "switch-off")));
+        let outcome = call_tool_requests(
+            server,
+            [("select_project".to_string(), serde_json::json!({"project_id":"p2"}).as_object().unwrap().clone())],
+        )
+        .await
+        .pop()
+        .expect("select_project outcome")
+        .1;
+        let error = outcome.expect_err("Off target is denied");
+        let message = format!("{error:?} {error}");
+        assert!(message.contains(super::AI_POLICY_OFF_DENIAL), "{message}");
+        assert!(!message.contains("Secret Target Name"), "{message}");
+        assert!(!message.contains("preset") && !message.contains("bodyWrite"), "{message}");
+        std::fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    #[tokio::test]
+    async fn switching_to_off_target_is_denied_from_enabled_current_policy() {
+        let (root, db_path) = test_database();
+        let conn = rusqlite::Connection::open(&db_path).expect("open test database connection");
+        conn.execute(
+            "UPDATE projects SET ai_policy = ?1 WHERE id = 'p2'",
+            [r#"{"preset":"off","toggles":{"chat":false,"bodyWrite":false,"analysis":false}}"#],
+        )
+        .expect("set target Off policy");
+        drop(conn);
+        let server = all_projects_server(&db_path, "p1").with_profile_paths(Some(profile_paths(&root, "switch-enabled")));
+        let outcome = call_tool_requests(
+            server,
+            [("select_project".to_string(), serde_json::json!({"project_id":"p2"}).as_object().unwrap().clone())],
+        )
+        .await
+        .pop()
+        .expect("select_project outcome")
+        .1;
+        let error = outcome.expect_err("Off target is denied regardless of current policy");
+        assert!(format!("{error:?} {error}").contains(super::AI_POLICY_OFF_DENIAL));
+        std::fs::remove_dir_all(root).expect("remove test directory");
     }
 
     #[test]
