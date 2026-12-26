@@ -65,8 +65,10 @@ pub(super) fn resolve_approval_date(
         }
     }
     if let Some(id) = first_evidence {
-        if let Some(day) = evidence_anchor_day(conn, project_id, &id, &scenes, &scene_dates)? {
-            return Ok((EventDate::day(day), false));
+        if let Some((day, provisional)) =
+            evidence_anchor_day(conn, project_id, &id, &scenes, &scene_dates)?
+        {
+            return Ok((EventDate::day(day), provisional));
         }
     }
 
@@ -106,7 +108,7 @@ fn evidence_anchor_day(
     scene_id: &str,
     scenes: &[ChronicleScene],
     scene_dates: &BTreeMap<String, SceneChronicleDate>,
-) -> anyhow::Result<Option<f64>> {
+) -> anyhow::Result<Option<(f64, bool)>> {
     let reading_order = reading_order_from_list(scenes);
     let mut stmt = conn.prepare(
         "SELECT se.scene_id, se.event_id FROM scene_events se
@@ -159,7 +161,21 @@ fn evidence_anchor_day(
         calendar: calendar.as_ref(),
         has_dated_live_scene: None,
     };
-    Ok(resolve_chronicle_anchor_by_date(scene_id, &context)
-        .anchor
-        .start_time)
+    let resolution = resolve_chronicle_anchor_by_date(scene_id, &context);
+    let Some(day) = resolution.anchor.start_time else {
+        return Ok(None);
+    };
+    let provisional = resolution
+        .event_id
+        .map(|event_id| {
+            conn.query_row(
+                "SELECT date_origin FROM events WHERE id = ?1",
+                [event_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .map(|origin| origin.as_deref() == Some("app-provisional"))
+        })
+        .transpose()?
+        .unwrap_or(false);
+    Ok(Some((day, provisional)))
 }

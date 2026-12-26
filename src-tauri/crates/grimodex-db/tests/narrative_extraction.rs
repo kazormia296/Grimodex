@@ -1893,6 +1893,45 @@ fn approval_copies_first_live_dated_evidence_and_records_only_assigned_fields_as
 }
 
 #[test]
+fn approval_borrowed_provisional_date_keeps_app_provisional_origin() {
+    let db = migrated_db();
+    insert_scene(&db, "undated", 0);
+    let first = event_create_payload("first", "First", "undated", 0);
+    let second = event_create_payload("second", "Second", "undated", 0);
+    let payloads = [first, second];
+    let pairs = seed_approved_proposals(
+        &db,
+        "run-borrowed-provisional",
+        "set-borrowed-provisional",
+        &payloads,
+    );
+    let ops = pairs
+        .into_iter()
+        .zip(payloads)
+        .map(|((p, r), op)| (p, r, op))
+        .collect();
+    prepare_and_apply(
+        &db,
+        build_prepare(
+            "req-borrowed-provisional",
+            "digest-borrowed-provisional",
+            "set-borrowed-provisional",
+            "run-borrowed-provisional",
+            ops,
+        ),
+    );
+
+    assert_eq!(
+        approved_event_date_origin(&db, "first").as_deref(),
+        Some("app-provisional")
+    );
+    assert_eq!(
+        approved_event_date_origin(&db, "second").as_deref(),
+        Some("app-provisional")
+    );
+}
+
+#[test]
 fn approval_uses_the_first_evidence_scenes_anchor_before_the_provisional_day() {
     let db = migrated_db();
     insert_scene(&db, "scene-1", 0);
