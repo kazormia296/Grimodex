@@ -23,7 +23,7 @@ export const isStoredHtml = (text: string): boolean =>
 
 let schema: Schema | null = null;
 export const centralSchema = () =>
-  (schema ??= getSchema(getEditorExtensions()));
+  (schema ??= getSchema(getEditorExtensions({ scene: false })));
 
 /**
  * 本文の文字にした時の、leaf node の文字。断片の文字（ごみ箱・本文への挿入）が同じ読みを

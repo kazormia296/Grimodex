@@ -53,6 +53,8 @@ import { usePhaseStore } from "./phaseStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { ConnectedMobileWorkspaceSurface } from "@/features/layout/adaptive/MobileWorkspaceSurfaces";
 import { useCompactNavigationStore } from "@/features/layout/adaptive/compactNavigationStore";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
+import { replaceSummary } from "./components/summaryField.testSupport";
 
 const projectId = "project-1";
 const workspacePath = "/undo-test.gdx";
@@ -376,9 +378,11 @@ const getTab = (index: 1 | 2) =>
   document.querySelector<HTMLElement>(`[data-editor-tab-id="entry-${index}"]`);
 const host = () =>
   document.querySelector<HTMLElement>('[data-editor-group="0"]')!;
+// 詳細欄は概要も editor なので、本文の editor だけを取る。
 const editorIn = (container: HTMLElement) =>
-  container.querySelector<HTMLElement & { editor?: Editor }>(".ProseMirror")
-    ?.editor;
+  container.querySelector<HTMLElement & { editor?: Editor }>(
+    '.ProseMirror:not([data-testid="codex-detail-summary"])',
+  )?.editor;
 const central = () => editorIn(host());
 const body = (value: unknown) =>
   JSON.parse(String(value || "{}")).content?.[0]?.content?.[0]?.text ?? "";
@@ -582,13 +586,11 @@ it("中央で保存した本文を詳細欄に表示し、要約を編集して�
 
   render(<CodexManagementPanel />);
   await waitFor(() => expect(editorIn(detail())?.getText()).toBe(draft));
-  fireEvent.change(screen.getByTestId("codex-detail-summary"), {
-    target: { value: "新しい要約" },
-  });
+  replaceSummary(screen.getByTestId("codex-detail-summary"), "新しい要約");
   await flush();
   expect(log).toMatchObject([
     { base: 0, ok: true },
-    { base: 1, ok: true, sent: { summary: "新しい要約" } },
+    { base: 1, ok: true, sent: { summary: summaryDocFromPlain("新しい要約") } },
   ]);
   await click(screen.getByTestId("codex-detail-delete"));
   await click(screen.getByRole("button", { name: t("common.deleteConfirm") }));

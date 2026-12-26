@@ -420,6 +420,11 @@ export declare class Backend {
    * 読み取り取引の中で比べ、書き込みの経路を持たない。結果が無い時は null を返す。
    */
   chronicleEventRecordComparison(projectId: string, eventId: string): Promise<string>
+  /**
+   * 年表の AI 抽出を通って取り込まれた出来事の一覧（AI 使用証拠監査 ZIP 用の作者本人の読み取り）。
+   * 読み取り取引の中で読み、書き込みの経路を持たない。返すのは番号・種類・日時・取り消し済みかだけ。
+   */
+  chronicleAiEventList(projectId: string): Promise<string>
   authorDeclarationSummary(projectId: string): Promise<string>
   eventSetParticipants(payload: any): Promise<string>
   /**
@@ -855,6 +860,8 @@ export declare class Backend {
    * cannot leave a resumable Run without a typed Revision.
    */
   nir1EntityRelationRevisionPrepare(payload: any, workspaceBinding: any): Promise<string>
+  /** Read one relation review page from the pinned workspace snapshot. */
+  nir1EntityRelationBulkReviewList(payload: any, callerIdentity?: string | undefined | null): Promise<string>
   /**
    * Re-open one typed NIR-1 Revision from the currently pinned workspace.
    * The workspace path is an authority check only; the project and

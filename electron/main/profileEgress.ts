@@ -172,7 +172,7 @@ export type D2aRoute =
 
 /**
  * `own-data-read` (K3/2): typed reads of the author's own data that publish
- * nothing outside the profile.  52 commands, each checked by K3/2 to have no
+ * nothing outside the profile.  53 commands, each checked by K3/2 to have no
  * write in its function body.  A command belongs here, in `DENIED_COMMANDS`,
  * in `INTERNAL_COMMANDS`, in the license ledger or in the typed-result
  * ledger, never two; adding or removing a command here needs a new draftRef.
@@ -216,9 +216,10 @@ const OWN_DATA_READ_COMMANDS = [
   // Trash and snapshot-restore context (2)
   "trash_bin_list",
   "project_snapshot_restore_context",
-  // AI records (6)
+  // AI records (7; chronicle_ai_event_list is DR-AAEX-2, read only, the audit export's list)
   "ai_audit_read_snapshot",
   "ai_audit_verify",
+  "chronicle_ai_event_list",
   "list_post_effect_runs",
   "list_scene_lens_for_project",
   "list_annotations_for_scene",
@@ -253,7 +254,7 @@ const OWN_DATA_READ_COMMANDS = [
  * return (`publication_guard.rs`) and a Main completion check.  Related Scenes
  * R/IR, the Graph wait/settle (`related_scenes_graph_continue`, CP-3a; one
  * command carries both) and Evidence navigation (4) and the A2 review reads
- * (3).  Unrestricted passes them unchecked.  `related_scenes_release` and
+ * (4).  Unrestricted passes them unchecked.  `related_scenes_release` and
  * `related_scenes_release_owner` carry no plaintext and stay `internal`.  The
  * Graph itself stays closed by Native's own gate (PUB-G), not by this ledger.
  *
@@ -273,6 +274,7 @@ const NIR1_PUBLICATION_COMMANDS = [
   "related_scenes_graph_continue",
   "nir1_evidence_qualify",
   // A2 review reads
+  "nir1_entity_relation_bulk_review_list",
   "nir1_entity_relation_revision_read",
   "nir1_entity_relation_revision_read_current",
   "nir1_entity_relation_revision_restore",
