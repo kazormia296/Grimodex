@@ -76,21 +76,47 @@ function renderer<T>(specifier: string): Promise<T> {
 }
 
 type Override = { definitionId: string; value: string };
-type PhaseRow = { version: number; __writtenVersion?: number };
+type PhaseRow = {
+  id: string;
+  label: string;
+  version: number;
+  __writtenVersion?: number;
+};
 
 interface PhaseApi {
-  createPhase(data: {
-    id: string;
-    entryId: string;
-    label: string;
-    version?: number;
-  }): Promise<PhaseRow>;
+  createPhase(
+    data: {
+      id: string;
+      entryId: string;
+      label: string;
+      version?: number;
+    },
+    options?: {
+      replay?: { origin: "undo" | "redo"; originalTransactionId: string };
+    },
+  ): Promise<PhaseRow>;
+  updatePhase(
+    id: string,
+    data: { label: string },
+    options: {
+      baseVersion: number;
+      replay?: { origin: "undo" | "redo"; originalTransactionId: string };
+    },
+  ): Promise<PhaseRow | undefined>;
   patchPhaseAggregate(input: {
     phaseId: string;
     baseVersion: number;
     detailOverrides: Override[];
   }): Promise<unknown>;
   deletePhase(id: string, opts: { expectedVersion: number }): Promise<boolean>;
+  deletePhaseWithReceipt(
+    id: string,
+    opts: {
+      expectedVersion: number;
+      replay?: { origin: "undo" | "redo"; originalTransactionId: string };
+    },
+  ): Promise<{ deleted: boolean; maintenanceTransactionId?: string }>;
+  listPhasesByEntry(entryId: string): Promise<PhaseRow[]>;
   listDetailOverridesByPhase(phaseId: string): Promise<Override[]>;
 }
 
@@ -100,11 +126,18 @@ function ok<T>(envelope: Envelope): T {
 }
 
 describe("段階の作り直しと独自項目の書き戻し（実 Native）", () => {
-  it("作り直しが返した版を土台にすると、独自項目が戻り、直後の外の保存は上書きしない", async () => {
+  it("実Nativeで作成・更新・削除のUndo/Redo往復と段階の復元を確認する", async () => {
     root = mkdtempSync(path.join(os.tmpdir(), "grimodex-phase-restore-"));
     const appData = path.join(realpathSync(root), "app-data");
     mkdirSync(appData, { recursive: true });
     backend = new Backend(appData);
+    const nativeCodexMutate = backend.codexMutate!.bind(backend);
+    const nativePayloads: Record<string, unknown>[] = [];
+    const rendererPayloads: Record<string, unknown>[] = [];
+    backend.codexMutate = async (payload) => {
+      nativePayloads.push(payload as Record<string, unknown>);
+      return nativeCodexMutate(payload);
+    };
 
     const { createProfileEgressGate } = await import("./profileEgress.js");
     const { registerEventBus } = await import("./events.js");
@@ -136,6 +169,9 @@ describe("段階の作り直しと独自項目の書き戻し（実 Native）", 
     (globalThis as Record<string, unknown>).window = {
       grimodex: {
         invoke: async (cmd: string, args?: Record<string, unknown>) => {
+          if (cmd === "codex_mutate" && args?.payload) {
+            rendererPayloads.push(args.payload as Record<string, unknown>);
+          }
           const envelope = await route(cmd, args);
           const payload = args?.payload as { operation?: string } | undefined;
           if (
@@ -270,6 +306,119 @@ describe("段階の作り直しと独自項目の書き戻し（実 Native）", 
         detailOverrides: override("削除前"),
       }),
     ).rejects.toMatchObject({ name: "PhaseVersionConflictError" });
+    expect(await savedValues()).toEqual(["外"]);
+
+    const { getNativeMutationMetadata } = await renderer<{
+      getNativeMutationMetadata(
+        value: object,
+      ): { maintenanceTransactionId?: string } | undefined;
+    }>("@/lib/nativeMutationMetadata");
+    const replayPayloads = () =>
+      nativePayloads.filter((payload) =>
+        ["undo", "redo"].includes(String(payload.origin)),
+      );
+    const replayed = async (value: object) => {
+      const transactionId =
+        getNativeMutationMetadata(value)?.maintenanceTransactionId;
+      expect(transactionId).toEqual(expect.any(String));
+      return transactionId!;
+    };
+    const replayPhaseId = "phase-replay-roundtrip";
+    const replayPhase = {
+      id: replayPhaseId,
+      entryId,
+      label: "作成時",
+    };
+    const createdPhase = await phaseApi.createPhase(replayPhase);
+    const createTransactionId = await replayed(createdPhase);
+    const createUndo = await phaseApi.deletePhaseWithReceipt(replayPhaseId, {
+      expectedVersion: createdPhase.version,
+      replay: { origin: "undo", originalTransactionId: createTransactionId },
+    });
+    expect(createUndo.deleted).toBe(true);
+    expect(createUndo.maintenanceTransactionId).toEqual(expect.any(String));
+    expect(await phaseApi.listPhasesByEntry(entryId)).not.toContainEqual(
+      expect.objectContaining({ id: replayPhaseId }),
+    );
+    const recreatedPhase = await phaseApi.createPhase(
+      { ...replayPhase, version: createdPhase.version + 1 },
+      {
+        replay: { origin: "redo", originalTransactionId: createTransactionId },
+      },
+    );
+    expect(await replayed(recreatedPhase)).toEqual(expect.any(String));
+    expect(await phaseApi.listPhasesByEntry(entryId)).toContainEqual(
+      expect.objectContaining({ id: replayPhaseId, label: "作成時" }),
+    );
+
+    const updatedPhase = await phaseApi.updatePhase(
+      replayPhaseId,
+      { label: "更新後" },
+      { baseVersion: recreatedPhase.version },
+    );
+    expect(updatedPhase).toBeDefined();
+    const updateTransactionId = await replayed(updatedPhase!);
+    const undoneUpdate = await phaseApi.updatePhase(
+      replayPhaseId,
+      { label: "作成時" },
+      {
+        baseVersion: updatedPhase!.version,
+        replay: { origin: "undo", originalTransactionId: updateTransactionId },
+      },
+    );
+    expect(undoneUpdate?.label).toBe("作成時");
+    expect(await replayed(undoneUpdate!)).toEqual(expect.any(String));
+    const redoneUpdate = await phaseApi.updatePhase(
+      replayPhaseId,
+      { label: "更新後" },
+      {
+        baseVersion: undoneUpdate!.version,
+        replay: { origin: "redo", originalTransactionId: updateTransactionId },
+      },
+    );
+    expect(redoneUpdate?.label).toBe("更新後");
+    expect(await replayed(redoneUpdate!)).toEqual(expect.any(String));
+
+    const deleteRoot = await phaseApi.deletePhaseWithReceipt(replayPhaseId, {
+      expectedVersion: redoneUpdate!.version,
+    });
+    expect(deleteRoot.deleted).toBe(true);
+    expect(deleteRoot.maintenanceTransactionId).toEqual(expect.any(String));
+    const deleteUndo = await phaseApi.createPhase(
+      { ...replayPhase, version: redoneUpdate!.version + 1 },
+      {
+        replay: {
+          origin: "undo",
+          originalTransactionId: deleteRoot.maintenanceTransactionId!,
+        },
+      },
+    );
+    expect(await replayed(deleteUndo)).toEqual(expect.any(String));
+    expect(await phaseApi.listPhasesByEntry(entryId)).toContainEqual(
+      expect.objectContaining({ id: replayPhaseId, label: "作成時" }),
+    );
+    const deleteRedo = await phaseApi.deletePhaseWithReceipt(replayPhaseId, {
+      expectedVersion: deleteUndo.version,
+      replay: {
+        origin: "redo",
+        originalTransactionId: deleteRoot.maintenanceTransactionId!,
+      },
+    });
+    expect(deleteRedo.deleted).toBe(true);
+    expect(deleteRedo.maintenanceTransactionId).toEqual(expect.any(String));
+    expect(await phaseApi.listPhasesByEntry(entryId)).not.toContainEqual(
+      expect.objectContaining({ id: replayPhaseId }),
+    );
+
+    expect(replayPayloads()).toHaveLength(6);
+    for (const payload of rendererPayloads.filter((item) =>
+      ["undo", "redo"].includes(String(item.origin)),
+    )) {
+      expect(payload).not.toHaveProperty("undoJournalId");
+    }
+    for (const payload of replayPayloads()) {
+      expect(payload.undoJournalId).toEqual(expect.any(String));
+    }
     expect(await savedValues()).toEqual(["外"]);
   });
 });

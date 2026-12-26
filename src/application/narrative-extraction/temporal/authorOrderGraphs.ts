@@ -157,7 +157,13 @@ function marks({
   const annotations: Annotation[] = [];
   if ("eventId" in before || "eventId" in after)
     annotations.push({ orderId, kind: "borrowed-time-axis" });
-  if (dateOrder === "after")
+  if (
+    dateOrder === "after" &&
+    [before, after].every(
+      (row) =>
+        ("sceneId" in row ? row.chroniclePrecision : row.precision) === "exact",
+    )
+  )
     annotations.push({ orderId, kind: "date-conflict" });
   if (
     [before, after].some(

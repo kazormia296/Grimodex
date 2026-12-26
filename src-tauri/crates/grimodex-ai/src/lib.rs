@@ -3326,6 +3326,10 @@ fn parse_anthropic_response(result: &serde_json::Value) -> anyhow::Result<ChatRe
         .as_str()
         .unwrap_or("end_turn")
         .to_string();
+    anyhow::ensure!(
+        stop_reason != "schema_enforcement_failed",
+        "Anthropic schema enforcement failed"
+    );
     let mut blocks = Vec::new();
     let mut citations: Vec<Citation> = Vec::new();
 
@@ -4965,17 +4969,24 @@ pub(crate) fn reject_provider_stream_failure_before_terminal(
     }
 }
 
-fn observe_anthropic_terminal_marker(event: &serde_json::Value, stop_reason: &mut String) -> bool {
+fn observe_anthropic_terminal_marker(
+    event: &serde_json::Value,
+    stop_reason: &mut String,
+) -> anyhow::Result<bool> {
     match event["type"].as_str() {
-        Some("message_delta") => event["delta"]["stop_reason"]
-            .as_str()
-            .map(|reason| {
-                *stop_reason = reason.to_string();
-                true
-            })
-            .unwrap_or(false),
-        Some("message_stop") => true,
-        _ => false,
+        Some("message_delta") => {
+            let Some(reason) = event["delta"]["stop_reason"].as_str() else {
+                return Ok(false);
+            };
+            anyhow::ensure!(
+                reason != "schema_enforcement_failed",
+                "Anthropic schema enforcement failed"
+            );
+            *stop_reason = reason.to_string();
+            Ok(true)
+        }
+        Some("message_stop") => Ok(true),
+        _ => Ok(false),
     }
 }
 
@@ -5155,7 +5166,7 @@ pub async fn send_chat_stream(
                                 continue;
                             };
                             if !provider_terminal_observed
-                                && observe_anthropic_terminal_marker(&json, &mut stop_reason)
+                                && observe_anthropic_terminal_marker(&json, &mut stop_reason)?
                             {
                                 provider_terminal_observed = true;
                             }
@@ -8096,6 +8107,25 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_anthropic_response_stop_reason_compatibility() {
+        for reason in ["end_turn", "tool_use", "max_tokens", "stop_sequence", "other"] {
+            let response = parse_anthropic_response(&serde_json::json!({
+                "stop_reason": reason,
+                "content": [{ "type": "tool_use", "id": "tool-1", "name": "lookup", "input": {} }]
+            }))
+            .unwrap();
+            assert_eq!(response.stop_reason, reason);
+            assert!(matches!(response.blocks.as_slice(), [ResponseBlock::ToolUse { .. }]));
+        }
+
+        let result = parse_anthropic_response(&serde_json::json!({
+            "stop_reason": "schema_enforcement_failed",
+            "content": [{ "type": "tool_use", "id": "tool-1", "name": "lookup", "input": {} }]
+        }));
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn test_parse_anthropic_response_extracts_web_search_citations() {
         // web_search 使用時: text ブロックに citations、加えて server_tool_use /
         // web_search_tool_result ブロックが混在する。引用のみ抽出し、サーバツール
@@ -10027,7 +10057,7 @@ mod tests {
             "delta": { "stop_reason": "max_tokens" },
             "usage": { "output_tokens": 8 }
         });
-        assert!(observe_anthropic_terminal_marker(&marker, &mut stop_reason));
+        assert!(observe_anthropic_terminal_marker(&marker, &mut stop_reason)?);
         assert_eq!(stop_reason, "max_tokens");
 
         let aborted = resolve_provider_stream_item::<Vec<u8>, std::io::Error>(
@@ -10049,6 +10079,27 @@ mod tests {
         )?;
         assert!(transport_error.is_none());
         assert_eq!(stop_reason, "max_tokens");
+        Ok(())
+    }
+
+    #[test]
+    fn anthropic_schema_enforcement_failure_is_not_a_terminal_success() -> anyhow::Result<()> {
+        let mut stop_reason = "end_turn".to_string();
+        let failure = serde_json::json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": "schema_enforcement_failed" }
+        });
+        assert!(observe_anthropic_terminal_marker(&failure, &mut stop_reason).is_err());
+        assert_eq!(stop_reason, "end_turn");
+
+        for reason in ["end_turn", "tool_use", "max_tokens", "stop_sequence", "other"] {
+            let event = serde_json::json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": reason }
+            });
+            assert!(observe_anthropic_terminal_marker(&event, &mut stop_reason)?);
+            assert_eq!(stop_reason, reason);
+        }
         Ok(())
     }
 

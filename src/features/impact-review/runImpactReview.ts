@@ -650,8 +650,7 @@ export async function runImpactReview(
   }
 
   const ov = resolveRoleSendOverride("post_effect_impact_review");
-  const model =
-    ov.model ?? useAiSettingsStore.getState().settings?.model ?? "gpt-4o-mini";
+  const model = ov.model ?? useAiSettingsStore.getState().settings?.model ?? "";
   const systemPrompt = (await loadPostEffectPrompts(lang)).impactReviewSystem;
 
   const inputHash = await computeInputHash({
