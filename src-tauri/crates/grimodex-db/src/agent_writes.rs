@@ -9458,6 +9458,7 @@ pub(crate) struct EventCreateTxInput<'a> {
     pub start_granularity: &'a str,
     pub end_granularity: &'a str,
     pub precision: &'a str,
+    pub date_origin: Option<&'a str>,
     pub kind: &'a str,
     pub secret: bool,
     pub reveal_scene_id: Option<&'a str>,
@@ -9524,8 +9525,8 @@ pub(crate) fn apply_event_create_in_tx(
          (id, project_id, title, note, detail, ordinal, primary_codex_id,
           location_codex_id, start_time, end_time, start_minute, end_minute,
           start_granularity, end_granularity, precision, kind,
-          secret, reveal_scene_id, lane_group, created_at, updated_at, version)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?20, 1)",
+          secret, reveal_scene_id, lane_group, created_at, updated_at, version, date_origin)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?20, 1, ?21)",
         rusqlite::params![
             input.event_id,
             input.project_id,
@@ -9547,6 +9548,7 @@ pub(crate) fn apply_event_create_in_tx(
             input.reveal_scene_id,
             input.lane_group,
             input.now,
+            input.date_origin,
         ],
     )?;
 
@@ -9713,6 +9715,7 @@ pub fn agent_event_create_with_authority_impl(
                     start_granularity: &start_granularity,
                     end_granularity: &end_granularity,
                     precision: &precision,
+                    date_origin: None,
                     kind: &kind,
                     secret: false,
                     reveal_scene_id: reveal_scene_id.as_deref(),
