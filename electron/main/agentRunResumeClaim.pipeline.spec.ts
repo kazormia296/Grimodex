@@ -1075,6 +1075,64 @@ it("1 台帳のある回を再開し、同じ世代の注入と計数が届け�
   });
 });
 
+it("再開中に再中断した batch は、二度目の ACK と注入を受けて続行できる", async () => {
+  const f = await interruptFixture(await openRunFixture({ writeOnly: true }));
+  const { operationId, projectId, expectedWorkspacePath, expectedVersion } =
+    f.request;
+  const scope = { operationId, projectId, expectedWorkspacePath };
+  const firstRequest = f.request;
+  await expect(f.invoke(resume, firstRequest)).resolves.toMatchObject({
+    ok: true,
+    value: { status: "claimed", version: expectedVersion + 1 },
+  });
+  await expect(acknowledgeFixtureResume(f, firstRequest)).resolves.toEqual(
+    recorded,
+  );
+  await expect(
+    f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
+      ...scope,
+      cut: {
+        kind: "injection",
+        items: [],
+        unrecorded: false,
+        generation: expectedVersion + 1,
+      },
+    }),
+  ).resolves.toEqual(recorded);
+  await expect(
+    f.recorder.interruptSender(f.sender.id, "renderer_lost"),
+  ).resolves.toEqual([]);
+  const interrupted = await f.snapshot();
+  const secondRequest = {
+    ...firstRequest,
+    expectedVersion: interrupted.run.version,
+    operationId: "second-resume",
+    requestId: "second-request",
+  };
+  await expect(f.invoke(resume, secondRequest)).resolves.toMatchObject({
+    ok: true,
+    value: { status: "claimed", version: interrupted.run.version + 1 },
+  });
+  await expect(acknowledgeFixtureResume(f, secondRequest)).resolves.toEqual(
+    recorded,
+  );
+  await expect(
+    f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
+      ...scope,
+      cut: {
+        kind: "injection",
+        items: [],
+        unrecorded: false,
+        generation: interrupted.run.version + 1,
+      },
+    }),
+  ).resolves.toEqual(recorded);
+  expect(JSON.parse((await f.snapshot()).run.checkpoint!).injection).toEqual({
+    items: [],
+    unrecorded: false,
+  });
+});
+
 it.each([
   { when: "注入の後・計数の前", sendCounters: false },
   { when: "計数の後", sendCounters: true },
