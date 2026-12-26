@@ -2800,6 +2800,62 @@
       "canonical": { "origin": "renderer", "opType": "rule.revise" }
     },
     {
+      "id": "narrative.proposal.discard-unreadable",
+      "authorityRoute": "interpreter-projection",
+      "controls": [
+        "proposal-revision",
+        "decision",
+        "prepared-commit",
+        "application-id",
+        "source-basis-occ",
+        "field-authority",
+        "typed-writer",
+        "change-event",
+        "change-feed"
+      ],
+      "feedPolicy": "required",
+      "coverageStatus": "verified",
+      "runtimeEvidence": {
+        "schemaVersion": 1,
+        "status": "verified",
+        "evidenceId": "d4-unreadable-proposal-discard-regressions",
+        "commands": [
+          "cargo test --manifest-path src-tauri/Cargo.toml -p grimodex-db --test d4_proposal_resume"
+        ],
+        "testFiles": ["src-tauri/crates/grimodex-db/tests/d4_proposal_resume.rs"],
+        "controls": [
+          "proposal-revision",
+          "decision",
+          "prepared-commit",
+          "application-id",
+          "source-basis-occ",
+          "field-authority",
+          "typed-writer",
+          "change-event",
+          "change-feed"
+        ]
+      },
+      "reason": "Removes one D4 review proposal whose current revision can no longer be read, after judging that again inside the write transaction. Applied proposals are refused. The canonical event and the feed row carry IDs and a fixed reason code only. No renderer, IPC or MCP route reaches this writer yet.",
+      "implementation": {
+        "module": "src-tauri/crates/grimodex-db/src/narrative_extraction/repository.rs",
+        "symbol": "discard_unreadable_d4_proposal"
+      },
+      "routes": [],
+      "writerIds": ["narrative.authority"],
+      "scope": "project",
+      "requiredIdentities": [
+        "projectId",
+        "requestId",
+        "sessionId",
+        "eventUid",
+        "transactionId"
+      ],
+      "canonical": {
+        "origin": "narrative",
+        "opType": "narrative.proposal.discard-unreadable"
+      }
+    },
+    {
       "id": "identity-correction.application.extraction",
       "authorityRoute": "interpreter-projection",
       "controls": ["proposal-revision","decision","prepared-commit","application-id","source-basis-occ","field-authority","typed-writer","change-event","change-feed"],

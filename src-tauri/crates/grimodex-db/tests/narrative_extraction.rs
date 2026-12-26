@@ -6119,6 +6119,42 @@ fn chronicle_generic_revision_rejects_an_event_id_type_change() {
 }
 
 #[test]
+fn chronicle_generic_revision_replaces_an_unparsable_current_body() {
+    let db = migrated_db();
+    let run_id = "run-rev-broken-body";
+    let (proposal_id, revision_id) = seed_single_proposal(
+        &db,
+        run_id,
+        "set-rev-broken-body",
+        "prop-rev-broken-body",
+    );
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE narrative_proposal_revisions SET payload_json = '{broken' WHERE id = ?1",
+            [&revision_id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    narrative_extraction::narrative_extraction_append_revision(
+        &db,
+        AppendRevisionPayload {
+            run_id: run_id.to_string(),
+            project_id: "project-1".to_string(),
+            proposal_id: proposal_id.clone(),
+            payload_json: json!({ "title": "Rev2" }),
+            expected_current_revision_id: revision_id,
+            created_by: None,
+            reconciliation_envelope: None,
+            inherit_reconciliation_envelope: None,
+        },
+    )
+    .expect("the eventId comparison does not fail on an unparsable body");
+    assert_eq!(count_revisions(&db, &proposal_id), 2);
+}
+
+#[test]
 fn revise_and_decide_approves_atomically_with_new_revision() {
     let db = migrated_db();
     let (proposal_id, rev1) =
