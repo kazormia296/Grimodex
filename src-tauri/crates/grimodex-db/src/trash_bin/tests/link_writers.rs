@@ -497,11 +497,35 @@ fn 削除と復元の間の編集を取り消してやり直しても戻した�
     Ok(())
 }
 
+fn edit_roles(db: &Database, rows: &[(&str, &str)]) -> anyhow::Result<Value> {
+    let base: i64 = one(db, "SELECT version FROM events WHERE id='e'")?;
+    let ids = rows.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+    let roles = rows.iter().map(|(_, role)| *role).collect::<Vec<_>>();
+    crate::agent_writes::agent_event_set_participants_impl(
+        db,
+        serde_json::from_value(json!({
+            "projectId": PROJECT, "sessionId": "session", "surface": "manual",
+            "eventId": "e", "baseVersion": base,
+            "codexEntryIds": ids, "participantRoles": roles
+        }))?,
+    )
+}
+
+fn roles(db: &Database) -> anyhow::Result<String> {
+    one(
+        db,
+        "SELECT ifnull(group_concat(codex_entry_id || ':' || ifnull(role,''), ','), '') FROM
+           (SELECT codex_entry_id, role FROM event_participants WHERE event_id='e'
+             ORDER BY codex_entry_id)",
+    )
+}
+
 #[test]
-fn 原本が残る復元は原本の参加の履歴をそのままにする() -> anyhow::Result<()> {
+fn 原本が残る復元は原本の参加の履歴を保って写しの番号を足す() -> anyhow::Result<()> {
     let db = test_db();
     run(&db, SETUP)?;
-    let joined = edit_participants(&db, &["x"])?;
+    let joined = edit_roles(&db, &[("x", "旧")])?;
+    let recast = edit_roles(&db, &[("x", "語り手")])?;
     let receipt = capture(&db, "codex-entry", "x")?;
     delete_entry(&db)?;
     record_codex(&db, &receipt)?;
@@ -511,24 +535,24 @@ fn 原本が残る復元は原本の参加の履歴をそのままにする() ->
     )?;
     let added = edit_participants(&db, &["x"])?;
     let new_id = restore(&db, restore_request("item"))?.new_id;
-    let mut both = [new_id.as_str(), "x"];
-    both.sort_unstable();
-    let both = both.join(",");
-    assert_eq!(participants(&db)?, both);
+    let both = format!("{new_id}:語り手,x:");
+    assert_eq!(roles(&db)?, both);
 
     replay(&db, &added, "undo")?;
-    assert_eq!(participants(&db)?, new_id);
+    assert_eq!(roles(&db)?, format!("{new_id}:語り手"));
     replay(&db, &added, "redo")?;
-    assert_eq!(participants(&db)?, both);
-    let kept: String = one(
-        &db,
-        &format!(
-            "SELECT json_extract(after_json,'$.participants[0].codexEntryId')
-               FROM undo_journal WHERE id='{}'",
-            joined["undoJournalId"].as_str().unwrap()
-        ),
-    )?;
-    assert_eq!(kept, "x");
+    assert_eq!(roles(&db)?, both);
+    replay(&db, &added, "undo")?;
+
+    // 削除の前の編集の往復では、写しは原本と同じ役で並ぶ。
+    replay(&db, &recast, "undo")?;
+    assert_eq!(roles(&db)?, format!("{new_id}:旧,x:旧"));
+    replay(&db, &joined, "undo")?;
+    assert_eq!(roles(&db)?, "");
+    replay(&db, &joined, "redo")?;
+    assert_eq!(roles(&db)?, format!("{new_id}:旧,x:旧"));
+    replay(&db, &recast, "redo")?;
+    assert_eq!(roles(&db)?, format!("{new_id}:語り手,x:語り手"));
     Ok(())
 }
 

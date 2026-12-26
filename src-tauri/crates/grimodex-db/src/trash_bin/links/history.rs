@@ -22,7 +22,7 @@ pub(super) fn mark(conn: &Connection, project: &str) -> rusqlite::Result<Option<
 }
 
 /// `ids` は元の番号と戻した番号。`mark` が無い控えでは、元の番号の置き換えだけをする。
-/// `survives` は原本が残っている場合。原本の履歴はそのままにして、戻した番号を足すだけにする。
+/// `survives` は原本が残っている場合。原本の名指しは替えず、戻した番号を足すだけにする。
 /// 読めない行は、その行の取り消しがもともとできないので飛ばす。
 pub(super) fn carry(
     conn: &Connection,
@@ -111,6 +111,7 @@ fn patch_bulk(
 }
 
 /// 1 つの操作の前後の写しを直し、直した側を返す。原本が無い時は、元の番号を戻した番号に替える。
+/// 原本が残る時の参加は、原本を名指す側に戻した番号を足す。
 /// 空の値は、削除の後の操作で、前後のどちらもその値を持たない時だけ埋める。
 fn patch(
     sides: [Option<&mut Value>; 2],
@@ -144,7 +145,15 @@ fn patch(
                     who["codexEntryId"] = json!(id);
                     *changed = true;
                 }
-                if fill {
+                // 原本が残る時は、原本を名指す側に、同じ役で戻した番号を足す。
+                let copied = rows
+                    .iter()
+                    .find(|who| survives && who["codexEntryId"] == original)
+                    .map(|who| who["role"].clone());
+                let added = if fill { Some(json!(role)) } else { copied };
+                if let Some(role) =
+                    added.filter(|_| !rows.iter().any(|who| who["codexEntryId"] == id))
+                {
                     rows.push(json!({"codexEntryId": id, "role": role}));
                     rows.sort_by(|a, b| {
                         a["codexEntryId"].as_str().cmp(&b["codexEntryId"].as_str())
