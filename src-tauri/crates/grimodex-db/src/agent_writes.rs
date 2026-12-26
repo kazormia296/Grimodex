@@ -7645,7 +7645,7 @@ pub(crate) fn collect_event_snapshot(
     conn: &rusqlite::Connection,
     event_id: &str,
 ) -> anyhow::Result<Value> {
-    // 全移行の履歴照合は列追加より先。SQLite は同名の先頭列を使うので旧版だけ末尾の NULL を読む。
+    // 欄の追加は履歴照合より前（全移行の早い段）。SQLite は同名の先頭列を使うので、旧版でも NULL の列を読む。
     let event_json: String = conn.query_row(
         "SELECT json_object(
             'id', id, 'projectId', project_id, 'title', title, 'note', note,
