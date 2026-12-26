@@ -1236,23 +1236,88 @@ fn message_value(conn: &Connection, message_id: &str) -> Result<Option<Value>> {
     stored_message(conn, message_id, None)
 }
 
-/// 行に保存された部品の本文（読めない時は None）。
-fn stored_parts_text(conn: &Connection, message_id: &str) -> Result<Option<String>> {
-    let raw: Option<String> = conn
+/// 行の部品の本文。部品の行が無い時は None、行はあるが読めない時は Some(None)。
+fn stored_parts_text(conn: &Connection, message_id: &str) -> Result<Option<Option<String>>> {
+    let raw: Option<Option<String>> = conn
         .query_row(
             "SELECT parts_json FROM mastra_message_parts WHERE message_id = ?1",
             params![message_id],
             |row| row.get(0),
         )
         .optional()?;
-    Ok(raw
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .map(|content| text_content(&content)))
+    Ok(raw.map(|raw| {
+        raw.and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .map(|content| text_content(&content))
+    }))
 }
 
 /// 行の部品が、行の本文と一致して保存されているか。
 fn stored_parts_match(conn: &Connection, message_id: &str, body: &str) -> Result<bool> {
-    Ok(stored_parts_text(conn, message_id)?.as_deref() == Some(body))
+    Ok(stored_parts_text(conn, message_id)?.flatten().as_deref() == Some(body))
+}
+
+/// 作者が自分で止めた返答か。停止の表示は `stopped` だけで、中断（承認の期限切れ）と
+/// 再開の印（resuming）は作者の停止として数えない。
+fn is_author_stop(metadata: &serde_json::Map<String, Value>) -> bool {
+    metadata.get("stopped") == Some(&json!(true))
+        && metadata.get("stop_reason").and_then(Value::as_str) != Some("approval_timeout")
+        && metadata.get("resuming") != Some(&json!(true))
+}
+
+fn author_stopped(conn: &Connection, message_id: &str) -> Result<bool> {
+    let raw: Option<Option<String>> = conn
+        .query_row(
+            "SELECT metadata FROM chat_messages WHERE id = ?1",
+            params![message_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(raw
+        .flatten()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| match value {
+            Value::Object(map) => Some(is_author_stop(&map)),
+            _ => None,
+        })
+        .unwrap_or(false))
+}
+
+/// 完了の文を採る行と、作者が直した行の metadata。既存の metadata を残し、完了の metadata を重ね、
+/// 中断の印（stop_reason・stopped・resuming）を外して finalized を足す。
+/// 作者が止めた行は、停止の印を残し finalized は足さない。判定は既存の metadata で行う。
+fn merge_row_metadata(
+    conn: &Connection,
+    message_id: &str,
+    incoming: Option<&Value>,
+) -> Result<String> {
+    let raw: Option<Option<String>> = conn
+        .query_row(
+            "SELECT metadata FROM chat_messages WHERE id = ?1",
+            params![message_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let mut merged = raw
+        .flatten()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| match value {
+            Value::Object(map) => Some(map),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let was_author_stop = is_author_stop(&merged);
+    if let Some(Value::Object(extra)) = incoming {
+        for (key, value) in extra {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    if !was_author_stop {
+        for key in ["stop_reason", "stopped", "resuming"] {
+            merged.remove(key);
+        }
+        merged.insert("finalized".into(), json!(true));
+    }
+    Ok(serde_json::to_string(&Value::Object(merged))?)
 }
 
 fn stored_message(
@@ -1531,6 +1596,7 @@ fn write_message(
         return Ok(None);
     }
     let mut author_body: Option<String> = None;
+    let mut merge_metadata = false;
     let previous = if let Some((session_id, role)) = &existing {
         if session_id != &message.thread_id || role != &message.role {
             return refuse(MemoryRefusal::ScopeMismatch);
@@ -1543,12 +1609,15 @@ fn write_message(
             let incoming_body = text_content(&message.content);
             if incoming_body != row_body && !stored_parts_match(conn, &message.id, &row_body)? {
                 // 部品が画面の本文と合わず、本文も違う。完了の文を採るのは、途中で止めた
-                // 返答の続きの時だけ（assistant、空でない本文、部品がまだ無い行）。
-                // それ以外で作者が本文を直していた行は、本文を画面のまま残し、
-                // 部品と metadata だけを書く。空の本文と user の行は従来どおり飛ばす。
+                // 返答の続きの時だけ（assistant、空でない本文、部品がまだ無い行、作者が
+                // 作者の停止の印（stopped）が無い行）。それ以外で作者が本文を直していた行は、
+                // 本文を画面のまま残し、部品と metadata だけを書く。
+                // 空の本文と user の行は従来どおり飛ばす。
+                merge_metadata = true;
                 let continues = message.role == "assistant"
                     && !row_body.is_empty()
                     && stored_parts_text(conn, &message.id)?.is_none()
+                    && !author_stopped(conn, &message.id)?
                     && incoming_body.starts_with(&row_body);
                 if !continues {
                     if row_body.is_empty() || message.role != "assistant" {
@@ -1585,7 +1654,11 @@ fn write_message(
     };
     let content_json = serde_json::to_string(&content)?;
     let body = text_content(&content);
-    let metadata = content.get("metadata").map(json_object).transpose()?;
+    let metadata = if merge_metadata {
+        Some(merge_row_metadata(conn, &message.id, content.get("metadata"))?)
+    } else {
+        content.get("metadata").map(json_object).transpose()?
+    };
     let conflicts_with_step: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM mastra_message_parts
             WHERE sdk_message_id=?1 AND run_id IS NOT NULL

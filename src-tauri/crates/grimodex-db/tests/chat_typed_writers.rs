@@ -1061,6 +1061,86 @@ fn mastra_save_takes_the_completion_when_the_screen_text_is_its_prefix() {
 }
 
 #[test]
+fn mastra_save_keeps_a_user_stopped_reply_as_the_author_stopped_it() {
+    use grimodex_db::mastra_memory::{message_write, MessageWriteCommand};
+
+    let db = fixture();
+    // The author's stop leaves only `stopped` on the row (no stop_reason).
+    set_resume_metadata(&db, Some(r#"{"stopped":true}"#));
+    let sdk_save: MessageWriteCommand = serde_json::from_value(json!({
+        "operation": "save",
+        "messages": [{
+            "id": "m2", "threadId": "s1", "role": "assistant",
+            "createdAt": "2026-01-01T00:00:02.000Z",
+            "content": {"format": 2, "parts": [{"type": "text", "text": "answer and the rest"}]}
+        }]
+    })).unwrap();
+    message_write(&db, sdk_save).unwrap();
+    assert_eq!(
+        scalar(&db, "SELECT content FROM chat_messages WHERE id = 'm2'").as_deref(),
+        Some("answer")
+    );
+    let raw = scalar(&db, "SELECT metadata FROM chat_messages WHERE id = 'm2'").unwrap();
+    let metadata: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(metadata["stopped"], json!(true), "{metadata}");
+}
+
+#[test]
+fn mastra_save_of_a_trimmed_reply_keeps_its_metadata_and_drops_the_stop_marks() {
+    use grimodex_db::mastra_memory::{message_write, MessageWriteCommand};
+
+    let db = fixture();
+    set_resume_metadata(
+        &db,
+        Some(r#"{"stopped":true,"stop_reason":"approval_timeout","insertedToEditor":true}"#),
+    );
+    let completion: MessageWriteCommand = serde_json::from_value(json!({
+        "operation": "save",
+        "messages": [{
+            "id": "m2", "threadId": "s1", "role": "assistant",
+            "createdAt": "2026-01-01T00:00:02.000Z",
+            "content": {
+                "format": 2,
+                "parts": [{"type": "text", "text": "answer and the rest"}],
+                "metadata": {"finalized": true}
+            }
+        }]
+    })).unwrap();
+    // The completion arrives first and takes over the interrupted reply.
+    message_write(&db, completion).unwrap();
+    // The author then trims the reply on screen; a later save must keep the trimmed text.
+    db.with_conn(|conn| {
+        conn.execute("UPDATE chat_messages SET content = 'answer' WHERE id = 'm2'", [])?;
+        Ok(())
+    })
+    .expect("author trims the reply");
+    let again: MessageWriteCommand = serde_json::from_value(json!({
+        "operation": "save",
+        "messages": [{
+            "id": "m2", "threadId": "s1", "role": "assistant",
+            "createdAt": "2026-01-01T00:00:02.000Z",
+            "content": {
+                "format": 2,
+                "parts": [{"type": "text", "text": "answer and the rest"}],
+                "metadata": {"finalized": true}
+            }
+        }]
+    })).unwrap();
+    message_write(&db, again).unwrap();
+    assert_eq!(
+        scalar(&db, "SELECT content FROM chat_messages WHERE id = 'm2'").as_deref(),
+        Some("answer")
+    );
+    let raw = scalar(&db, "SELECT metadata FROM chat_messages WHERE id = 'm2'")
+        .expect("metadata is written");
+    let metadata: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(metadata["insertedToEditor"], json!(true));
+    assert_eq!(metadata["finalized"], json!(true));
+    assert!(metadata.get("stop_reason").is_none(), "{metadata}");
+    assert!(metadata.get("stopped").is_none(), "{metadata}");
+}
+
+#[test]
 fn no_writer_inserts_a_row() {
     let db = fixture();
     let sessions = count(&db, "SELECT count(*) FROM chat_sessions");

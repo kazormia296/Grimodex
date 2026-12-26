@@ -103,6 +103,11 @@ pin を追加・解除したとき、Mastra memory への反映と表示の元�
 - M turn でも移行期間は両方へ書き、検索結果を比べてから一本化する。
 - M turn の semantic recall を一時停止し、Mastra vectors のみで使えることを確認してから再開する。
 
+### DR-MP9-11 保存で作者が直した行（2026-12-26、統合の判断）
+
+- 完了の文は、部品の無い assistant の行で、画面の本文で始まり、作者の停止の印（`stopped` が真で、`stop_reason` が `approval_timeout` でなく、`resuming` が真でない）が無い時だけ採る。作者が止めた行は止めた本文を残す。中断の印は今の条件のまま。
+- 作者が直した行と完了の文を採った行は、本文を画面のまま（直した行）または完了の文にし、metadata は既存を残して中断の印（`stop_reason`・`stopped`・`resuming`）を外し `finalized` を足す。作者が止めた行は停止の印を残し `finalized` は足さない。空の本文と user の行は従来どおり飛ばす。
+
 ## 8. 採らなかった案
 
 M turn でも旧要約・recall・pin・控えを併用する案（Mastra 経路で重複保存・注入になる）。M turn で旧 `chat_message_chunks` と Mastra vectors の両方を作る案（二重 embedding が続く）。目的欄を追加する案（不要との回答を受け、DR-MP9-2 を取り下げ済み）。
