@@ -25,10 +25,11 @@ OCC、authorship、change event、Undo Journal、Revision）を出口にする�
 `propose_scene_body` → `prose_staging` → Diff／承認 → `autoApplyProse` の既存 staged
 経路を使い、stale `baseVersion` や file-backed scene は自動適用せず手動レビューへ戻す。
 
-一方、App Server のコマンド／ファイル変更要求は `codexAllowApprovals` の永続 opt-in
-がある場合だけ `workspace-write`／`on-request` とし、main が workspace 内 path と
-pending request ID を再検証した承認カードへ渡す。未知 request、workspace 外 path、
-接続終了・Turn 終了時の未解決 request は明示的に拒否／解放する。
+一方、承認 opt-in がある場合も App Server へ渡す sandbox は `read-only` のままとし、
+approval policy は `on-request`、確認者は `user` に固定する。main は workspace 内 path と
+pending request ID を再検証したファイル変更要求だけを承認カードへ渡す。コマンド実行要求は
+常に拒否し、未知 request、workspace 外 path、接続終了・Turn 終了時の未解決 request も
+明示的に拒否／解放する。
 
 ## 実装順
 

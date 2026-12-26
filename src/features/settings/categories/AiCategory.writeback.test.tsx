@@ -112,11 +112,16 @@ beforeEach(() => {
 });
 
 async function renderCategory() {
-  render(
-    <RuntimeCapabilitiesProvider target="electron">
-      <AiCategory />
-    </RuntimeCapabilitiesProvider>,
-  );
+  // 読み込み後の effect まで act の中で済ませる。findByText で待つだけだと、描画は
+  // 見えても接続先欄のマウント時の effect（キー入力を空にする）が残ったまま戻る
+  // ことがあり、直後の入力が次の描画で消える。
+  await act(async () => {
+    render(
+      <RuntimeCapabilitiesProvider target="electron">
+        <AiCategory />
+      </RuntimeCapabilitiesProvider>,
+    );
+  });
   await screen.findByText("settings.ai.provider");
   loadModels.mockClear();
 }

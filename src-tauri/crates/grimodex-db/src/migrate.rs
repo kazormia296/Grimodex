@@ -2728,6 +2728,13 @@ impl Database {
         )?;
         // 出来事の詳細（リッチテキスト = ProseMirror JSON）。既存 DB へは素 ALTER で追加。
         Self::add_column_if_missing(&conn, "events", "detail", "TEXT")?;
+        // 承認で仮の日付を使った由来（既定 NULL）。補完の日付の書込みより前に欄を揃える。
+        Self::add_column_if_missing(
+            &conn,
+            "events",
+            "date_origin",
+            "TEXT NULL CHECK (date_origin IS NULL OR date_origin = 'app-provisional')",
+        )?;
 
         // 出来事への参加 codex（多対多）。主参加は events.primary_codex_id。
         // src/db/schema.ts の eventParticipants とミラー。
