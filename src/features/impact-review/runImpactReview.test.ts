@@ -86,6 +86,12 @@ const built = {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  dbWhere.mockResolvedValue([
+    { id: "s2", content: "{}" },
+    { id: "s1", content: "{}" },
+  ]);
+  narrowingDeps.semanticSearch.mockReset();
+  narrowingDeps.invoke.mockReset();
   vi.mocked(buildCodexSnapshot).mockResolvedValue(built);
 });
 
