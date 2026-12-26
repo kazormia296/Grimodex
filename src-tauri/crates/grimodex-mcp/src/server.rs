@@ -1359,7 +1359,7 @@ mod tool_route_tests {
         drop(conn);
         let server = all_projects_server(&db_path, "p1").with_profile_paths(Some(profile_paths(&root, "switch-on")));
         let outcome = call_tool_requests(
-            server,
+            server.clone(),
             [("select_project".to_string(), serde_json::json!({"project_id":"p2"}).as_object().unwrap().clone())],
         )
         .await
@@ -1367,13 +1367,19 @@ mod tool_route_tests {
         .expect("select_project outcome")
         .1;
         assert!(outcome.is_ok(), "target policy controls switching: {outcome:?}");
+        assert_eq!(server.project_id(), "p2", "successful switch selects target");
         std::fs::remove_dir_all(root).expect("remove test directory");
     }
 
     #[tokio::test]
-    async fn switching_to_off_target_is_denied_without_target_details() {
+    async fn switching_from_off_to_off_target_is_denied_without_target_details() {
         let (root, db_path) = test_database();
         let conn = rusqlite::Connection::open(&db_path).expect("open test database connection");
+        conn.execute(
+            "UPDATE projects SET ai_policy = ?1 WHERE id = 'p1'",
+            [r#"{"preset":"off","toggles":{"chat":false,"bodyWrite":false,"analysis":false}}"#],
+        )
+        .expect("set current Off policy");
         conn.execute(
             "UPDATE projects SET title = 'Secret Target Name', ai_policy = ?1 WHERE id = 'p2'",
             [r#"{"preset":"off","toggles":{"chat":false,"bodyWrite":false,"analysis":false}}"#],
@@ -1382,7 +1388,7 @@ mod tool_route_tests {
         drop(conn);
         let server = all_projects_server(&db_path, "p1").with_profile_paths(Some(profile_paths(&root, "switch-off")));
         let outcome = call_tool_requests(
-            server,
+            server.clone(),
             [("select_project".to_string(), serde_json::json!({"project_id":"p2"}).as_object().unwrap().clone())],
         )
         .await
@@ -1394,6 +1400,7 @@ mod tool_route_tests {
         assert!(message.contains(super::AI_POLICY_OFF_DENIAL), "{message}");
         assert!(!message.contains("Secret Target Name"), "{message}");
         assert!(!message.contains("preset") && !message.contains("bodyWrite"), "{message}");
+        assert_eq!(server.project_id(), "p1", "denied switch preserves current project");
         std::fs::remove_dir_all(root).expect("remove test directory");
     }
 
@@ -1409,7 +1416,7 @@ mod tool_route_tests {
         drop(conn);
         let server = all_projects_server(&db_path, "p1").with_profile_paths(Some(profile_paths(&root, "switch-enabled")));
         let outcome = call_tool_requests(
-            server,
+            server.clone(),
             [("select_project".to_string(), serde_json::json!({"project_id":"p2"}).as_object().unwrap().clone())],
         )
         .await
@@ -1418,6 +1425,7 @@ mod tool_route_tests {
         .1;
         let error = outcome.expect_err("Off target is denied regardless of current policy");
         assert!(format!("{error:?} {error}").contains(super::AI_POLICY_OFF_DENIAL));
+        assert_eq!(server.project_id(), "p1", "denied switch preserves current project");
         std::fs::remove_dir_all(root).expect("remove test directory");
     }
 
