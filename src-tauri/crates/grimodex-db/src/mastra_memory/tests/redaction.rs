@@ -14,7 +14,7 @@ fn store(conn: &Connection, id: &str, content: Value, patch: bool) -> Result<Val
     } else {
         let mut message = input(id, "s1", "assistant", "");
         message.content = content;
-        write_message(conn, message)?
+        write_message(conn, message, None, None, &mut 0)?
     }
     .expect("message written");
     Ok(message_value(conn, id)?.unwrap()["content"].take())

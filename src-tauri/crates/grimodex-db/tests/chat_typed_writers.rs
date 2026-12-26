@@ -1005,10 +1005,171 @@ fn mastra_save_replaces_the_resume_mark_on_the_same_row() {
         scalar(&db, "SELECT metadata FROM chat_messages WHERE id = 'm2'").as_deref(),
         Some(r#"{"finalized":true}"#)
     );
+    // 作者の画面の本文（answer）は残し、完了の部品と metadata だけを書く。
     assert_eq!(
         scalar(&db, "SELECT content FROM chat_messages WHERE id = 'm2'").as_deref(),
-        Some("finished")
+        Some("answer")
     );
+}
+
+#[test]
+fn mastra_save_keeps_a_trimmed_author_text_when_its_parts_are_longer() {
+    use grimodex_db::mastra_memory::{message_write, MessageWriteCommand};
+
+    let db = fixture();
+    let completion = || -> MessageWriteCommand {
+        serde_json::from_value(json!({
+            "operation": "save",
+            "messages": [{
+                "id": "m2", "threadId": "s1", "role": "assistant",
+                "createdAt": "2026-01-01T00:00:02.000Z",
+                "content": {"format": 2, "parts": [{"type": "text", "text": "answer and the rest"}]}
+            }]
+        })).unwrap()
+    };
+    message_write(&db, completion()).unwrap();
+    db.with_conn(|conn| {
+        conn.execute("UPDATE chat_messages SET content = 'answer' WHERE id = 'm2'", [])?;
+        Ok(())
+    })
+    .expect("author trims the reply");
+    message_write(&db, completion()).unwrap();
+    assert_eq!(
+        scalar(&db, "SELECT content FROM chat_messages WHERE id = 'm2'").as_deref(),
+        Some("answer")
+    );
+}
+
+#[test]
+fn mastra_save_takes_the_completion_when_the_screen_text_is_its_prefix() {
+    use grimodex_db::mastra_memory::{message_write, MessageWriteCommand};
+
+    let db = fixture();
+    let sdk_save: MessageWriteCommand = serde_json::from_value(json!({
+        "operation": "save",
+        "messages": [{
+            "id": "m2", "threadId": "s1", "role": "assistant",
+            "createdAt": "2026-01-01T00:00:02.000Z",
+            "content": {"format": 2, "parts": [{"type": "text", "text": "answer and the rest"}]}
+        }]
+    })).unwrap();
+    message_write(&db, sdk_save).unwrap();
+    assert_eq!(
+        scalar(&db, "SELECT content FROM chat_messages WHERE id = 'm2'").as_deref(),
+        Some("answer and the rest")
+    );
+}
+
+#[test]
+fn mastra_save_keeps_a_user_stopped_reply_as_the_author_stopped_it() {
+    use grimodex_db::mastra_memory::{message_write, MessageWriteCommand};
+
+    let db = fixture();
+    // The author's stop leaves only `stopped` on the row (no stop_reason).
+    set_resume_metadata(&db, Some(r#"{"stopped":true}"#));
+    let sdk_save: MessageWriteCommand = serde_json::from_value(json!({
+        "operation": "save",
+        "messages": [{
+            "id": "m2", "threadId": "s1", "role": "assistant",
+            "createdAt": "2026-01-01T00:00:02.000Z",
+            "content": {"format": 2, "parts": [{"type": "text", "text": "answer and the rest"}]}
+        }]
+    })).unwrap();
+    message_write(&db, sdk_save).unwrap();
+    assert_eq!(
+        scalar(&db, "SELECT content FROM chat_messages WHERE id = 'm2'").as_deref(),
+        Some("answer")
+    );
+    let raw = scalar(&db, "SELECT metadata FROM chat_messages WHERE id = 'm2'").unwrap();
+    let metadata: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(metadata["stopped"], json!(true), "{metadata}");
+}
+
+#[test]
+fn mastra_save_does_not_let_a_completion_rewrite_the_author_stop_marks() {
+    use grimodex_db::mastra_memory::{message_write, MessageWriteCommand};
+
+    let db = fixture();
+    set_resume_metadata(&db, Some(r#"{"stopped":true}"#));
+    db.with_conn(|conn| {
+        conn.execute("UPDATE chat_messages SET content = 'answer' WHERE id = 'm2'", [])?;
+        Ok(())
+    })
+    .expect("author stopped the reply");
+    let completion: MessageWriteCommand = serde_json::from_value(json!({
+        "operation": "save",
+        "messages": [{
+            "id": "m2", "threadId": "s1", "role": "assistant",
+            "createdAt": "2026-01-01T00:00:02.000Z",
+            "content": {
+                "format": 2,
+                "parts": [{"type": "text", "text": "answer and the rest"}],
+                "metadata": {"finalized": true, "stop_reason": "approval_timeout", "resuming": true}
+            }
+        }]
+    })).unwrap();
+    message_write(&db, completion).unwrap();
+    let raw = scalar(&db, "SELECT metadata FROM chat_messages WHERE id = 'm2'").unwrap();
+    let metadata: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(metadata["stopped"], json!(true), "{metadata}");
+    assert!(metadata.get("finalized").is_none(), "{metadata}");
+    assert!(metadata.get("stop_reason").is_none(), "{metadata}");
+    assert!(metadata.get("resuming").is_none(), "{metadata}");
+}
+
+#[test]
+fn mastra_save_of_a_trimmed_reply_keeps_its_metadata_and_drops_the_stop_marks() {
+    use grimodex_db::mastra_memory::{message_write, MessageWriteCommand};
+
+    let db = fixture();
+    set_resume_metadata(
+        &db,
+        Some(r#"{"stopped":true,"stop_reason":"approval_timeout","insertedToEditor":true}"#),
+    );
+    let completion: MessageWriteCommand = serde_json::from_value(json!({
+        "operation": "save",
+        "messages": [{
+            "id": "m2", "threadId": "s1", "role": "assistant",
+            "createdAt": "2026-01-01T00:00:02.000Z",
+            "content": {
+                "format": 2,
+                "parts": [{"type": "text", "text": "answer and the rest"}],
+                "metadata": {"finalized": true}
+            }
+        }]
+    })).unwrap();
+    // The completion arrives first and takes over the interrupted reply.
+    message_write(&db, completion).unwrap();
+    // The author then trims the reply on screen; a later save must keep the trimmed text.
+    db.with_conn(|conn| {
+        conn.execute("UPDATE chat_messages SET content = 'answer' WHERE id = 'm2'", [])?;
+        Ok(())
+    })
+    .expect("author trims the reply");
+    let again: MessageWriteCommand = serde_json::from_value(json!({
+        "operation": "save",
+        "messages": [{
+            "id": "m2", "threadId": "s1", "role": "assistant",
+            "createdAt": "2026-01-01T00:00:02.000Z",
+            "content": {
+                "format": 2,
+                "parts": [{"type": "text", "text": "answer and the rest"}],
+                "metadata": {"finalized": true}
+            }
+        }]
+    })).unwrap();
+    message_write(&db, again).unwrap();
+    assert_eq!(
+        scalar(&db, "SELECT content FROM chat_messages WHERE id = 'm2'").as_deref(),
+        Some("answer")
+    );
+    let raw = scalar(&db, "SELECT metadata FROM chat_messages WHERE id = 'm2'")
+        .expect("metadata is written");
+    let metadata: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(metadata["insertedToEditor"], json!(true));
+    assert_eq!(metadata["finalized"], json!(true));
+    assert!(metadata.get("stop_reason").is_none(), "{metadata}");
+    assert!(metadata.get("stopped").is_none(), "{metadata}");
 }
 
 #[test]
@@ -1366,6 +1527,24 @@ fn metadata_record_keeps_the_patch_key_order() {
 fn writer_source() -> String {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/chat_typed_writes.rs");
     let text = std::fs::read_to_string(path).expect("read chat_typed_writes.rs");
+    code_only(&text)
+}
+
+// The message delete helper moved to chat_typed_writes/observations.rs; the
+// writers call it, so the ordering test reads both files.
+fn writer_source_with_helper() -> String {
+    let text = [
+        concat!(env!("CARGO_MANIFEST_DIR"), "/src/chat_typed_writes.rs"),
+        concat!(env!("CARGO_MANIFEST_DIR"), "/src/chat_typed_writes/observations.rs"),
+    ]
+    .iter()
+    .map(|path| std::fs::read_to_string(path).expect("read writer source"))
+    .collect::<Vec<_>>()
+    .join("\n");
+    code_only(&text)
+}
+
+fn code_only(text: &str) -> String {
     // Code only: drop `//` comment lines (doc comments included).
     text.lines()
         .filter(|line| !line.trim_start().starts_with("//"))
@@ -1393,7 +1572,7 @@ fn function_body<'a>(source: &'a str, name: &str) -> &'a str {
 /// reproducible here.
 #[test]
 fn deletions_check_pending_attempts_inside_their_immediate_transaction() {
-    let source = writer_source();
+    let source = writer_source_with_helper();
     let helper = function_body(&source, "with_immediate_transaction").to_string();
     assert!(helper.contains("BEGIN IMMEDIATE"), "{helper}");
     let message_delete = function_body(&source, "delete_session_messages");
