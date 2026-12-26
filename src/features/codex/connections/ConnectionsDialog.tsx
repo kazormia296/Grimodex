@@ -35,16 +35,21 @@ export function ConnectionsDialog({
   const [other, setOther] = useState<CodexEntry | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const originRef = useRef({ id: entry.id, projectId: entry.projectId });
-  const { candidates, result, excludedEntryIds, relationDetails } =
-    useConnectionsLookup({
-      entry,
-      entries,
-      query,
-      open,
-      other,
-      setOther,
-      onOpenChange,
-    });
+  const {
+    candidates,
+    result,
+    candidateExcludedEntryIds,
+    resultExcludedEntryIds,
+    relationDetails,
+  } = useConnectionsLookup({
+    entry,
+    entries,
+    query,
+    open,
+    other,
+    setOther,
+    onOpenChange,
+  });
 
   useEffect(() => {
     if (
@@ -86,7 +91,7 @@ export function ConnectionsDialog({
       result={result ?? { kind: "searching" }}
       entryNames={new Map(entries.map(({ id, name }) => [id, name]))}
       relationDetails={relationDetails}
-      excludedEntryIds={excludedEntryIds}
+      excludedEntryIds={resultExcludedEntryIds}
     />
   );
 
@@ -150,7 +155,7 @@ export function ConnectionsDialog({
                         <span className="min-w-0 flex-1 break-words">
                           {candidate.name}
                         </span>
-                        {excludedEntryIds.has(candidate.id) && (
+                        {candidateExcludedEntryIds.has(candidate.id) && (
                           <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-xs text-muted-foreground">
                             {t("codex.connections.excludedTag")}
                           </span>

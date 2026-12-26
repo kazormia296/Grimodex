@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { CodexEntry } from "../api";
 
@@ -235,6 +235,66 @@ describe("相手の項目を選ぶ小窓", () => {
       ),
     ).toBeTruthy();
     expect(screen.getByText("秘密")).toBeTruthy();
+  });
+  it("読み直しで候補の除外確認が後から返っても、結果の札と文を変えない", async () => {
+    holder.entries = [
+      self,
+      entry("mid", "仲介"),
+      entry("near", "ミナの師"),
+      entry("other", "ミナ"),
+    ];
+    holder.listRelations.mockResolvedValue(
+      [
+        ["self", "mid"],
+        ["mid", "other"],
+        ["self", "near"],
+        ["near", "other"],
+      ].map(([fromCodexId, toCodexId]) => ({
+        id: `${fromCodexId}-${toCodexId}`,
+        fromCodexId,
+        toCodexId,
+        relationType: "知人",
+        label: "知人",
+        directionality: "directed",
+      })),
+    );
+    // 結果の確認は経路の起点を含み、候補の確認は含まない。
+    const candidateReplies: ((hidden: ReadonlySet<string>) => void)[] = [];
+    holder.resolveHidden.mockImplementation(
+      (_projectId: string, ids: readonly string[]) =>
+        ids.includes("self")
+          ? Promise.resolve(new Set(["mid"]))
+          : new Promise((resolve) => candidateReplies.push(resolve)),
+    );
+    const onOpenChange = vi.fn();
+    const user = userEvent.setup();
+    const view = open(onOpenChange);
+    await user.type(
+      screen.getByRole("textbox", { name: "相手の項目" }),
+      "ミナ",
+    );
+    await user.click(screen.getByRole("button", { name: /ミナ$/ }));
+    await screen.findByText("仲介");
+    const repliesBeforeReload = candidateReplies.length;
+    holder.entries = holder.entries.map((item) => ({ ...item }));
+    view.rerender(
+      <ConnectionsDialog entry={self} open onOpenChange={onOpenChange} />,
+    );
+    expect(candidateReplies.length).toBeGreaterThan(repliesBeforeReload);
+    const notice = "「AI から除外」の項目を通るため、AI に渡せません";
+    const tag = "（AI から除外）";
+    const expectResultExclusions = () => {
+      const hiddenPath = within(screen.getByText("仲介").closest("li")!);
+      expect(hiddenPath.getByText(tag)).toBeTruthy();
+      expect(hiddenPath.getByText(notice)).toBeTruthy();
+      const otherPath = within(screen.getByText("ミナの師").closest("li")!);
+      expect(otherPath.queryByText(tag)).toBeNull();
+      expect(otherPath.queryByText(notice)).toBeNull();
+    };
+    await screen.findByText("仲介");
+    expectResultExclusions();
+    await act(async () => candidateReplies.at(-1)!(new Set(["near"])));
+    expectResultExclusions();
   });
   it("除外の解き直しに失敗しても項目の設定で札を付ける", async () => {
     holder.entries = [self, entry("hidden", "秘密", "p", "hidden")];

@@ -32,9 +32,13 @@ export function useConnectionsLookup({
   onOpenChange: (open: boolean) => void;
 }) {
   const [result, setResult] = useState<ConnectionsDialogResult | null>(null);
-  const [excludedEntryIds, setExcludedEntryIds] = useState<ReadonlySet<string>>(
-    new Set(),
-  );
+  // 候補と結果は別々に確かめるので、遅れた返答が互いを上書きしないよう分ける。
+  const [candidateExcludedEntryIds, setCandidateExcludedEntryIds] = useState<
+    ReadonlySet<string>
+  >(new Set());
+  const [resultExcludedEntryIds, setResultExcludedEntryIds] = useState<
+    ReadonlySet<string>
+  >(new Set());
   const [relationDetails, setRelationDetails] = useState<
     ReadonlyMap<
       string,
@@ -73,14 +77,14 @@ export function useConnectionsLookup({
         )
         .map(({ id }) => id),
     );
-    setExcludedEntryIds(fallback);
+    setCandidateExcludedEntryIds(fallback);
     let current = true;
     void resolveConnectionsHiddenEntryIds(entry.projectId, ids)
       .then((hidden) => {
-        if (current) setExcludedEntryIds(hidden);
+        if (current) setCandidateExcludedEntryIds(hidden);
       })
       .catch(() => {
-        if (current) setExcludedEntryIds(fallback);
+        if (current) setCandidateExcludedEntryIds(fallback);
       });
     return () => {
       current = false;
@@ -161,7 +165,7 @@ export function useConnectionsLookup({
               setRelationDetails(
                 new Map(validRelations.map((row) => [row.id, row])),
               );
-              setExcludedEntryIds(hidden);
+              setResultExcludedEntryIds(hidden);
               setResult(found);
             }
           } catch {
@@ -180,5 +184,11 @@ export function useConnectionsLookup({
     };
   }, [entries, entry.id, entry.projectId, otherId, open, requestRef]);
 
-  return { candidates, result, excludedEntryIds, relationDetails };
+  return {
+    candidates,
+    result,
+    candidateExcludedEntryIds,
+    resultExcludedEntryIds,
+    relationDetails,
+  };
 }
