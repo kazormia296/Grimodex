@@ -1506,6 +1506,44 @@ describe("Codex App Server manager", () => {
     await manager.dispose();
   });
 
+  it("sets the user reviewer when resuming with approval opt-in", async () => {
+    const process = new FakeProcess();
+    const bindings = createBindings();
+    bindings.rows.set("p1/s1/codex-app-server", {
+      projectId: "p1",
+      sessionId: "s1",
+      runtime: "codex-app-server",
+      externalThreadId: "thread-existing",
+      historyRevision: "resume-approval-revision",
+      lastTurnId: "turn-existing",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const manager = createCodexAppServerManager({
+      createProcess: () => process,
+      threadBindings: bindings,
+      getWorkspacePath: async () => TEST_WORKSPACE,
+      getAllowApprovals: async () => true,
+    });
+
+    await expect(
+      manager.startTurn(input("resume-approval-revision")),
+    ).resolves.toMatchObject({ reusedThread: true });
+    expect(
+      process.writes.find((item) => item.method === "thread/resume")?.params,
+    ).toMatchObject({
+      approvalPolicy: "on-request",
+      approvalsReviewer: "user",
+    });
+    expect(
+      process.writes.find((item) => item.method === "turn/start")?.params,
+    ).toMatchObject({
+      approvalPolicy: "on-request",
+      approvalsReviewer: "user",
+    });
+    await manager.dispose();
+  });
+
   it("ACKs an MCP-free retry receipt before the second thread/start RPC", async () => {
     const process = new FakeProcess(true);
     let releaseRetryAppend!: () => void;
@@ -1804,6 +1842,7 @@ describe("Codex App Server manager", () => {
     expect(threadStart?.params).toMatchObject({
       sandbox: "read-only",
       approvalPolicy: "never",
+      approvalsReviewer: "user",
     });
     const turnStart = process.writes.find(
       (item) => item.method === "turn/start",
@@ -1811,6 +1850,7 @@ describe("Codex App Server manager", () => {
     expect(turnStart?.params).toMatchObject({
       sandboxPolicy: { type: "readOnly", networkAccess: false },
       approvalPolicy: "never",
+      approvalsReviewer: "user",
     });
     expect(JSON.stringify(turnStart?.params)).toContain("<grimodex-context");
     expect(JSON.stringify(turnStart?.params)).toContain("old history");
@@ -1851,6 +1891,7 @@ describe("Codex App Server manager", () => {
       cwd: TEST_WORKSPACE,
       sandbox: "read-only",
       approvalPolicy: "never",
+      approvalsReviewer: "user",
       developerInstructions: expect.stringContaining("read-only"),
     });
     expect(
@@ -2521,12 +2562,14 @@ describe("Codex App Server manager", () => {
     ).toMatchObject({
       sandbox: "read-only",
       approvalPolicy: "on-request",
+      approvalsReviewer: "user",
     });
     expect(
       process.writes.find((item) => item.method === "turn/start")?.params,
     ).toMatchObject({
       sandboxPolicy: { type: "readOnly", networkAccess: false },
       approvalPolicy: "on-request",
+      approvalsReviewer: "user",
     });
 
     process.emitData(
