@@ -85,7 +85,7 @@ pub fn read_nir1_entity_relation_bulk_review_list(
             revisions::review(conn, project, id, &reads, &mut cache)?,
         );
     }
-    let moved_revisions = revisions::moved_revisions(conn, project, &reviews, &cache, &scope)?;
+    let moved_revisions = revisions::moved_revisions(conn, project, &reviews, &cache, scope)?;
     let (affected, excluded) = revisions::impacts(conn, project, &reviews, &reads, &mut cache)?;
     let scene = |id| Scene {
         scene_id: id,
