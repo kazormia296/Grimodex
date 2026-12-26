@@ -148,7 +148,17 @@ describe("buildD4PlotReviewPayload", () => {
     const result = buildD4PlotReviewPayload(source);
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect(result.drops).toEqual([]);
+    expect(result.drops).toEqual([
+      {
+        documentRef: "s2",
+        phaseType: "introduce",
+        ref: "",
+        reason: "empty-refs",
+        index: 0,
+        beforeCount: 0,
+        afterCount: 0,
+      },
+    ]);
     expect(
       result.payload.markers.map(({ documentRef }) => documentRef),
     ).toEqual(["s1"]);
@@ -186,8 +196,12 @@ describe("buildD4PlotReviewPayload", () => {
   it("includes chosen intent only when present", () => {
     const chosen = buildD4PlotReviewPayload(unit(first, undefined, true));
     const ordinary = buildD4PlotReviewPayload(unit());
-    expect(chosen.ok && "intent" in chosen.payload).toBe(true);
-    expect(ordinary.ok && "intent" in ordinary.payload).toBe(false);
+    expect(chosen.ok).toBe(true);
+    if (!chosen.ok) return;
+    expect("intent" in chosen.payload).toBe(true);
+    expect(ordinary.ok).toBe(true);
+    if (!ordinary.ok) return;
+    expect("intent" in ordinary.payload).toBe(false);
   });
 
   it("preserves binding and blocked state for existing threads", () => {
@@ -208,7 +222,7 @@ describe("buildD4PlotReviewPayload", () => {
   });
 
   it("deduplicates evidence anchors and conflicting existing marker refs", () => {
-    const source = unit(first, (ref) =>
+    const source = unit(bound, (ref) =>
       ref === "s2"
         ? {
             status: "same-scene-different-phase",
@@ -441,7 +455,9 @@ describe("buildD4PlotReviewPayload", () => {
       },
     } as unknown as PlotReviewUnit;
     const result = buildD4PlotReviewPayload(contaminated);
-    expect(result.ok && result.payload.thread.binding).toStrictEqual(binding);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.payload.thread.binding).toStrictEqual(binding);
   });
 
   it.each([
@@ -461,16 +477,16 @@ describe("buildD4PlotReviewPayload", () => {
       },
     } as unknown as PlotReviewUnit;
     const result = buildD4PlotReviewPayload(contaminated);
-    expect(result.ok && result.payload.thread.description).toStrictEqual(
-      description,
-    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.payload.thread.description).toStrictEqual(description);
   });
 
   it.each([
     { status: "same", markerRef: "M1" },
     { status: "same-scene-different-phase", markerRefs: ["M1"] },
   ])("drops unknown keys from a $status existing marker", (existing) => {
-    const source = unit();
+    const source = unit(bound);
     const [marker] = source.markerProposals;
     const contaminated = {
       ...source,
@@ -485,9 +501,33 @@ describe("buildD4PlotReviewPayload", () => {
       ],
     } as unknown as PlotReviewUnit;
     const result = buildD4PlotReviewPayload(contaminated);
-    expect(result.ok && result.payload.markers[0].existing).toStrictEqual(
-      existing,
-    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.payload.markers[0].existing).toStrictEqual(existing);
+  });
+
+  it("drops existing markers when the thread is create-new", () => {
+    const source = unit(first, () => ({ status: "same", markerRef: "M1" }));
+    const result = buildD4PlotReviewPayload(source);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.payload.markers).toEqual([]);
+    expect(result.drops).toEqual([
+      {
+        documentRef: "s2",
+        phaseType: "introduce",
+        ref: "M1",
+        reason: "create-new-existing-marker",
+        index: 0,
+      },
+      {
+        documentRef: "s1",
+        phaseType: "develop",
+        ref: "M1",
+        reason: "create-new-existing-marker",
+        index: 1,
+      },
+    ]);
   });
 
   it("keeps a non-null marker note instead of filling null", () => {
@@ -500,6 +540,8 @@ describe("buildD4PlotReviewPayload", () => {
       ],
     } as PlotReviewUnit;
     const result = buildD4PlotReviewPayload(noted);
-    expect(result.ok && result.payload.markers[0].note).toBe("帰路の手掛かり");
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.payload.markers[0].note).toBe("帰路の手掛かり");
   });
 });

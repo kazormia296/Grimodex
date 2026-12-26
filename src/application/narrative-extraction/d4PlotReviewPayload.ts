@@ -26,7 +26,9 @@ export interface D4PlotReviewPayload {
 export type D4PlotPayloadDropReason =
   | "blank-name"
   | "unsupported-core"
-  | "blank-concern";
+  | "blank-concern"
+  | "empty-refs"
+  | "create-new-existing-marker";
 export type D4PlotPayloadResult =
   | {
       readonly ok: true;
@@ -35,7 +37,10 @@ export type D4PlotPayloadResult =
         readonly documentRef: string;
         readonly phaseType: PlacePlotThreadMarkerProposalPayload["phaseType"];
         readonly ref: string;
-        readonly reason: "duplicate-marker";
+        readonly reason:
+          | "duplicate-marker"
+          | "empty-refs"
+          | "create-new-existing-marker";
         readonly index: number;
         readonly beforeCount?: number;
         readonly afterCount?: number;
@@ -94,6 +99,22 @@ export function buildD4PlotReviewPayload(
   >["drops"][number][] = [];
   for (const [index, proposal] of unit.markerProposals.entries()) {
     const marker = proposal.payload;
+    if (
+      source.binding.kind === "create-new" &&
+      marker.existing.status !== "absent"
+    ) {
+      drops.push({
+        documentRef: marker.documentRef,
+        phaseType: marker.phaseType,
+        ref:
+          marker.existing.status === "same"
+            ? marker.existing.markerRef
+            : marker.existing.markerRefs.join(","),
+        reason: "create-new-existing-marker",
+        index,
+      });
+      continue;
+    }
     let existing: PlacePlotThreadMarkerProposalPayload["existing"];
     switch (marker.existing.status) {
       case "absent":
@@ -130,7 +151,18 @@ export function buildD4PlotReviewPayload(
             afterCount: markerRefs.length,
           });
         }
-        if (markerRefs.length === 0) continue;
+        if (markerRefs.length === 0) {
+          drops.push({
+            documentRef: marker.documentRef,
+            phaseType: marker.phaseType,
+            ref: "",
+            reason: "empty-refs",
+            index,
+            beforeCount: originalRefs.length,
+            afterCount: 0,
+          });
+          continue;
+        }
         for (const ref of markerRefs) usedMarkerRefs.add(ref);
         existing = { status: "same-scene-different-phase", markerRefs };
         break;

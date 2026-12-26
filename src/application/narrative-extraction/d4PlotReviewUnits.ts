@@ -109,12 +109,16 @@ export async function buildD4PlotReviewUnits(
     const stage = reason === "unresolved-citation" ? "evidence" : "signals";
     drops.push({ stage, reason, index: acceptedIndex });
   }
+  const unadoptedKeys = new Set<string>();
   for (const [index, candidate] of input.parse.candidates.entries()) {
     for (const development of candidate.developments) {
       if (
         development.materiality === "minor" &&
         development.centrality === "secondary"
       ) {
+        const key = `signals:non-material-development:${index}`;
+        if (unadoptedKeys.has(key)) continue;
+        unadoptedKeys.add(key);
         unadopted.push({
           stage: "signals",
           reason: "non-material-development",

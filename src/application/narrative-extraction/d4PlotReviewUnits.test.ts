@@ -292,13 +292,17 @@ describe("buildD4PlotReviewUnits", () => {
         second,
       ]),
     ]);
-    expect(result.unadopted).toContainEqual({
-      stage: "signals",
-      reason: "non-material-development",
-      index: 0,
-    });
+    expect(result.unadopted).toEqual([
+      {
+        stage: "signals",
+        reason: "non-material-development",
+        index: 0,
+      },
+    ]);
     const saved = buildD4PlotReviewPayload(result.items[0].unit);
-    expect(saved.ok && saved.payload.markers).toHaveLength(2);
+    expect(saved.ok).toBe(true);
+    if (!saved.ok) return;
+    expect(saved.payload.markers).toHaveLength(2);
     expect(JSON.stringify(saved)).not.toContain("unadopted");
   });
 
@@ -467,8 +471,10 @@ describe("buildD4PlotReviewUnits", () => {
     await build();
     const options = hooks.manifestOptions as {
       resolveHasCoreConcern: (key: string) => boolean;
+      resolveExactEvidenceSites: (key: string) => number;
     } | null;
     expect(options?.resolveHasCoreConcern("0")).toBe(true);
+    expect(options?.resolveExactEvidenceSites("0")).toBe(2);
     await build([candidate([first, second], "　")]);
     const blankOptions = hooks.manifestOptions as {
       resolveHasCoreConcern: (key: string) => boolean;
