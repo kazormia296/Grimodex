@@ -222,12 +222,22 @@ impl Owner<'_> {
         if self.id == self.original {
             return Ok(());
         }
+        let table = match self.kind {
+            "scene" => "tree_nodes",
+            _ => "codex_entries",
+        };
+        let survives: bool = self.conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id=?1 AND project_id=?2)"),
+            [self.original, self.project],
+            |r| r.get(0),
+        )?;
         history::carry(
             self.conn,
             self.project,
             event,
             (self.original, self.id),
             self.journal_mark,
+            survives,
             restored,
         )
     }

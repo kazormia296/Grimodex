@@ -496,3 +496,38 @@ fn 削除と復元の間の編集を取り消してやり直しても戻した�
     assert_eq!(participants(&db)?, new_id);
     Ok(())
 }
+
+#[test]
+fn 原本が残る復元は原本の参加の履歴をそのままにする() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SETUP)?;
+    let joined = edit_participants(&db, &["x"])?;
+    let receipt = capture(&db, "codex-entry", "x")?;
+    delete_entry(&db)?;
+    record_codex(&db, &receipt)?;
+    run(
+        &db,
+        "INSERT INTO codex_entries(id,project_id,type) VALUES('x','default-project','lore')",
+    )?;
+    let added = edit_participants(&db, &["x"])?;
+    let new_id = restore(&db, restore_request("item"))?.new_id;
+    let mut both = [new_id.as_str(), "x"];
+    both.sort_unstable();
+    let both = both.join(",");
+    assert_eq!(participants(&db)?, both);
+
+    replay(&db, &added, "undo")?;
+    assert_eq!(participants(&db)?, new_id);
+    replay(&db, &added, "redo")?;
+    assert_eq!(participants(&db)?, both);
+    let kept: String = one(
+        &db,
+        &format!(
+            "SELECT json_extract(after_json,'$.participants[0].codexEntryId')
+               FROM undo_journal WHERE id='{}'",
+            joined["undoJournalId"].as_str().unwrap()
+        ),
+    )?;
+    assert_eq!(kept, "x");
+    Ok(())
+}

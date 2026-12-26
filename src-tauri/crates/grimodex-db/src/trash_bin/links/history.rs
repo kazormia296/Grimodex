@@ -22,6 +22,7 @@ pub(super) fn mark(conn: &Connection) -> rusqlite::Result<Option<String>> {
 }
 
 /// `ids` は元の番号と戻した番号。`mark` が無い控えでは、元の番号の置き換えだけをする。
+/// `survives` は原本が残っている場合。原本の履歴はそのままにして、戻した番号を足すだけにする。
 /// 読めない行は、その行の取り消しがもともとできないので飛ばす。
 pub(super) fn carry(
     conn: &Connection,
@@ -29,6 +30,7 @@ pub(super) fn carry(
     event: &str,
     ids: (&str, &str),
     mark: Option<Option<&str>>,
+    survives: bool,
     restored: &Restored<'_>,
 ) -> anyhow::Result<()> {
     // 削除の後の履歴は、目印より後の行。目印の行が無ければ、足さない。
@@ -61,13 +63,14 @@ pub(super) fn carry(
         let after_deletion = after.is_some_and(|after| row > after);
         let mut sides = raw.map(|raw| raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()));
         let changed = if kind == "chronicle_bulk" {
-            patch_bulk(&mut sides, event, ids, after_deletion, restored)
+            patch_bulk(&mut sides, event, ids, after_deletion, survives, restored)
         } else {
             let [before, after] = &mut sides;
             patch(
                 [before.as_mut(), after.as_mut()],
                 ids,
                 after_deletion,
+                survives,
                 restored,
             )
         };
@@ -93,6 +96,7 @@ fn patch_bulk(
     event: &str,
     ids: (&str, &str),
     after_deletion: bool,
+    survives: bool,
     restored: &Restored<'_>,
 ) -> [bool; 2] {
     let [before, after] = sides.each_mut().map(|side| {
@@ -103,21 +107,25 @@ fn patch_bulk(
             .find(|state| state["eventId"] == event)
             .and_then(|state| state.get_mut("snapshot"))
     });
-    patch([before, after], ids, after_deletion, restored)
+    patch([before, after], ids, after_deletion, survives, restored)
 }
 
-/// 1 つの操作の前後の写しを直し、直した側を返す。元の番号はいつでも戻した番号に替える。
+/// 1 つの操作の前後の写しを直し、直した側を返す。原本が無い時は、元の番号を戻した番号に替える。
 /// 空の値は、削除の後の操作で、前後のどちらもその値を持たない時だけ埋める。
 fn patch(
     sides: [Option<&mut Value>; 2],
     (original, id): (&str, &str),
     after_deletion: bool,
+    survives: bool,
     restored: &Restored<'_>,
 ) -> [bool; 2] {
+    let replaced = (!survives).then_some(original);
     let mut changed = [false; 2];
     match restored {
         Restored::Participant(role) => {
-            let names = |who: &Value| who["codexEntryId"] == original || who["codexEntryId"] == id;
+            let names = |who: &Value| {
+                who["codexEntryId"] == id || replaced.is_some_and(|old| who["codexEntryId"] == old)
+            };
             let fill = after_deletion
                 && !sides.iter().flatten().any(|side| {
                     side["participants"]
@@ -130,7 +138,7 @@ fn patch(
                 };
                 for who in rows
                     .iter_mut()
-                    .filter(|who| who["codexEntryId"] == original)
+                    .filter(|who| replaced.is_some_and(|old| who["codexEntryId"] == old))
                 {
                     who["codexEntryId"] = json!(id);
                     *changed = true;
@@ -159,7 +167,10 @@ fn patch(
                     let Some(data) = data else {
                         continue;
                     };
-                    if fill || data.get(*key).is_some_and(|value| value == original) {
+                    if fill
+                        || replaced
+                            .is_some_and(|old| data.get(*key).is_some_and(|value| value == old))
+                    {
                         data.insert((*key).to_owned(), json!(id));
                         *changed = true;
                     }
