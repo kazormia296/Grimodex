@@ -163,20 +163,21 @@ function omRecord(args: unknown[]): Record<string, unknown> {
   return { id: first, value: second };
 }
 
-/** Main-only adapter. Persistence and validation stay in the typed Native commands. */
-/** 1 回の保存の呼びで書かなかった行の数。本文や ID は含まない。受け手は投げないこと。 */
+/** 1 回の保存の呼びで書かなかった行の数。本文や ID は含まない。受け手が投げても保存の結果は変わらない。 */
 export interface MemorySaveOutcome {
   /** 新しい行を断った（行が削除された、または回が受け付けない）。 */
   refusedNewMessages: number;
   /**
-   * 断りではなく書かなかった行。作者が本文を変えた行のほか、記憶の対象でない
-   * 行や、作者の入力の取込み中の行も含むので、これだけでは失敗と扱わない。
+   * 断りではなく、native が返さなかった行。本文が食い違う user の行や本文が空の行、
+   * 記憶の対象でない行、作者の入力の取込み中の行など。assistant の行で作者の本文を
+   * 残して部品と metadata だけを書いた場合は含まない。
    */
   skippedMessages: number;
   /** 呼びが失敗した時の、その呼びの行数。 */
   failedMessages: number;
 }
 
+/** Main-only adapter. Persistence and validation stay in the typed Native commands. */
 export class NativeMemoryStorage extends MemoryStorage {
   readonly supportsObservationalMemory = true;
   readonly supportsPartialThreadUpdate = true;
@@ -477,7 +478,7 @@ export class NativeMemoryStorage extends MemoryStorage {
         }),
       });
     } catch (error) {
-      this.onSaveOutcome?.({
+      this.reportSaveOutcome({
         refusedNewMessages: 0,
         skippedMessages: 0,
         failedMessages: args.messages.length,
@@ -492,7 +493,7 @@ export class NativeMemoryStorage extends MemoryStorage {
       const { refusedNewMessages = 0 } = JSON.parse(wire) as {
         refusedNewMessages?: number;
       };
-      this.onSaveOutcome({
+      this.reportSaveOutcome({
         refusedNewMessages,
         skippedMessages:
           args.messages.length - saved.messages.length - refusedNewMessages,
@@ -500,6 +501,15 @@ export class NativeMemoryStorage extends MemoryStorage {
       });
     }
     return saved;
+  }
+
+  /** 受け手の失敗で、保存の結果（戻り値・例外）を変えない。 */
+  private reportSaveOutcome(outcome: MemorySaveOutcome) {
+    try {
+      this.onSaveOutcome?.(outcome);
+    } catch (error) {
+      console.warn("memory save outcome listener failed", error);
+    }
   }
 
   async updateMessages(args: Parameters<MemoryStorage["updateMessages"]>[0]) {

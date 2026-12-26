@@ -83,6 +83,31 @@ describe("NativeMemoryStorage", () => {
     ]);
   });
 
+  it("受け手が投げても、保存の結果と例外は変わらない", async () => {
+    const { backend } = mockedStorage();
+    const storage = new NativeMemoryStorage(
+      backend,
+      "p1",
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      () => {
+        throw new Error("listener");
+      },
+    );
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.mocked(backend.memoryMessageWrite).mockResolvedValueOnce(
+      json({ messages: [] }),
+    );
+    await expect(storage.saveMessages({ messages: [] })).resolves.toMatchObject(
+      { messages: [] },
+    );
+    const failure = new Error("disk full");
+    vi.mocked(backend.memoryMessageWrite).mockRejectedValueOnce(failure);
+    await expect(storage.saveMessages({ messages: [] })).rejects.toBe(failure);
+  });
+
   it("only degrades the bound history list and keeps writes and other refusals terminal", async () => {
     const { backend } = mockedStorage();
     const onUnavailable = vi.fn();
