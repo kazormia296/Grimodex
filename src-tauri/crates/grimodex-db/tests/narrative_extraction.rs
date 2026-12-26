@@ -7949,6 +7949,34 @@ mod commit_undo_after_restore {
     }
 
     #[test]
+    fn commit_redo_restores_event_date_origin() -> anyhow::Result<()> {
+        let db = prepared_db();
+        let applied = apply_current_chronicle_event(&db, "origin-run", "event", "Event");
+        let commit = applied["commitId"].as_str().unwrap();
+        let journal = applied["journalId"].as_str().unwrap();
+        undo(&db, commit, "origin-undo")?;
+        assert_eq!(event_count(&db), 0);
+        db.with_conn(|conn| {
+            assert_eq!(
+                conn.execute(
+                    "UPDATE narrative_commit_journals SET after_json = json_set(after_json,
+                        '$.entities[0].snapshot.eventData.dateOrigin', 'app-provisional')
+                     WHERE id = ?1 AND json_extract(after_json, '$.entities[0].entityId') = 'event'",
+                    [journal],
+                )?,
+                1
+            );
+            Ok(())
+        })?;
+        redo(&db, commit, "origin-redo")?;
+        assert_eq!(
+            scalar(&db, "SELECT COUNT(*) FROM events WHERE id = 'event' AND date_origin = 'app-provisional'"),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
     fn undo_accepts_an_unedited_event_from_a_pre_author_column_journal() -> anyhow::Result<()> {
         let db = prepared_db();
         let applied = apply_current_chronicle_event(&db, "legacy-run", "event", "Event");

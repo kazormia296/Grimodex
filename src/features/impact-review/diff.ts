@@ -29,6 +29,7 @@ export interface ImpactChange {
 }
 
 export interface CodexSnapshotDetail {
+  definitionId?: string;
   name: string;
   value: string;
   fieldType?: string;
@@ -92,6 +93,10 @@ const FIELD_VALUE_CAP = 4000;
 function cmp(s: string): string {
   return s.replace(/\s+/g, "").normalize("NFKC");
 }
+
+/** computeCodexDiff が同じと扱う 2 つの値か。 */
+export const sameDiffText = (a: string, b: string): boolean =>
+  cmp(a) === cmp(b);
 
 function cap(s: string): string {
   return s.length > FIELD_VALUE_CAP ? s.slice(0, FIELD_VALUE_CAP) + "…" : s;
