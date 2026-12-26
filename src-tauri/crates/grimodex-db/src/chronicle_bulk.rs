@@ -1816,7 +1816,7 @@ pub fn agent_chronicle_bulk_mutate_with_authority_impl(
                         || date.end_time != record.end_time
                         || date.end_minute != record.end_minute
                         || date.end_granularity != record.end_granularity
-                        || date.precision.as_deref() != Some(record.precision.as_str());
+                        || date.precision.as_deref().is_some_and(|precision| precision != record.precision);
                     if changed && date.date_origin == record.date_origin {
                         date.date_origin = None;
                     }
@@ -3218,6 +3218,43 @@ mod tests {
             Ok(())
         })
         .expect("inspect compact journal");
+    }
+
+    #[test]
+    fn bulk_same_date_keeps_date_origin() -> anyhow::Result<()> {
+        let db = test_db();
+        let (project, _, _deleted, edited, _) = setup(&db);
+        // Put the event on the day the operation will set, and mark that date provisional.
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE events SET start_time = 30, start_minute = NULL, start_granularity = 'day',
+                        end_time = NULL, end_minute = NULL, end_granularity = 'none',
+                        date_origin = 'app-provisional'
+                 WHERE id = ?1",
+                [&edited],
+            )?;
+            Ok(())
+        })?;
+        agent_chronicle_bulk_mutate_impl(
+            &db,
+            AgentChronicleBulkPayload {
+                request_id: "bulk-same-date".into(),
+                project_id: project.clone(),
+                session_id: "session".into(),
+                surface: Some("manual".into()),
+                operations: vec![set_event_day(edited.clone(), 1)],
+            },
+        )?;
+        db.with_conn(|conn| {
+            let origin: Option<String> = conn.query_row(
+                "SELECT date_origin FROM events WHERE id = ?1",
+                [&edited],
+                |row| row.get(0),
+            )?;
+            assert_eq!(origin.as_deref(), Some("app-provisional"));
+            Ok(())
+        })?;
+        Ok(())
     }
 
     #[test]

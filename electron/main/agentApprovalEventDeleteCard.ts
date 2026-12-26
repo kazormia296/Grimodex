@@ -1,7 +1,6 @@
 import type {
   AgentApprovalEventRemovals,
   AgentApprovalFieldChange,
-  AgentApprovalFieldName,
   AgentApprovalParticipant,
   AgentApprovalRef,
   AgentApprovalValue,
@@ -50,7 +49,6 @@ const FIELD_KINDS = {
   note: "text",
   kind: "text",
   precision: "text",
-  dateOrigin: "text",
   startGranularity: "text",
   endGranularity: "text",
   startTime: "number",
@@ -60,8 +58,9 @@ const FIELD_KINDS = {
   primaryCodexId: "refs",
   locationCodexId: "refs",
   revealSceneId: "refs",
-} as const satisfies Partial<
-  Record<AgentApprovalFieldName, AgentApprovalValue["kind"]>
+} as const satisfies Record<
+  keyof AgentApprovalEventDeleteCardFacts["before"],
+  AgentApprovalValue["kind"]
 >;
 
 // 場面と関係の上限が決まるまで、参加者と同じ 64 件を仮置きする。
@@ -135,7 +134,9 @@ export function buildAgentApprovalEventDeleteCard(
 
     let chars = eventTitle?.length ?? 0;
     const fields: AgentApprovalFieldChange[] = [];
-    for (const field of Object.keys(before) as (keyof typeof before)[]) {
+    for (const field of Object.keys(
+      FIELD_KINDS,
+    ) as (keyof typeof FIELD_KINDS)[]) {
       const value = fieldValue(FIELD_KINDS[field], before[field], refLabels);
       if (value === null) continue;
       chars += valueChars(value);
