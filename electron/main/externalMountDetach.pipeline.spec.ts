@@ -522,6 +522,29 @@ it("監視中のフォルダの保管したシーンは、配置も書く patch 
   await renderer.tree.updateNode(m.sceneId, {
     archivedAt: new Date().toISOString(),
   });
+  const encoded = encodeURIComponent(m.sceneId);
+  const sticky = ok<{ id: string }>(
+    await route("editor_sticky_create", {
+      payload: {
+        projectId,
+        documentKey: `tree:file:${encoded}`,
+        body: "付箋の本文",
+        paletteId: "default",
+        colorSlot: 0,
+        inlineOffset: 0,
+        blockOffset: 0,
+        zIndex: 0,
+      },
+    }),
+  );
+  const stickies = async (storage: "file" | "database") =>
+    ok<Array<{ id: string; body: string }>>(
+      await route("editor_sticky_list", {
+        projectId,
+        documentKey: `tree:${storage}:${encoded}`,
+      }),
+    );
+  expect(await stickies("database")).toEqual([]);
 
   await renderer.tree.updateNode(m.sceneId, {
     parentId: null,
@@ -538,6 +561,11 @@ it("監視中のフォルダの保管したシーンは、配置も書く patch 
     archived_at: null,
     content,
   });
+  // 付箋は DB の本文の鍵で読める。
+  expect(await stickies("database")).toMatchObject([
+    { id: sticky.id, body: "付箋の本文" },
+  ]);
+  expect(await stickies("file")).toEqual([]);
   // フォルダの解除ではないので、印の章と登録は残る。
   expect((await node(m.folderId)).source_uri).toBe(m.folderUri);
   expect(await registration(m.rootId)).toEqual(REGISTERED);
@@ -551,6 +579,69 @@ it("印の章でない行に sourceUri の null だけを送ると断り、行�
   await expect(
     renderer.tree.updateNode(m.sceneId, { sourceUri: null }),
   ).rejects.toThrow("Invalid mount detach patch");
+
+  expect(await node(m.sceneId)).toEqual(before);
+  expect(await registration(m.rootId)).toEqual(REGISTERED);
+});
+
+it("印の章でない行では、配置の 5 欄のほかの形を断り、行と登録を保つ", async () => {
+  const m = await mountFolder("refused-shapes");
+  const before = await node(m.sceneId);
+  const five = {
+    parentId: null,
+    sortOrder: "a7",
+    archivedAt: null,
+    sourceUri: null,
+    sourceMtime: null,
+  };
+  const without = (key: keyof typeof five) =>
+    Object.fromEntries(Object.entries(five).filter(([field]) => field !== key));
+
+  for (const patch of [
+    { ...five, title: "題" },
+    without("parentId"),
+    without("sortOrder"),
+    without("archivedAt"),
+    without("sourceMtime"),
+  ]) {
+    await expect(
+      renderer.tree.updateNode(m.sceneId, patch),
+      Object.keys(patch).join(),
+    ).rejects.toThrow("Invalid mount detach patch");
+  }
+  await expect(
+    renderer.tree.updateNode(m.sceneId, {
+      archivedAt: null,
+      sourceUri: null,
+      sourceMtime: null,
+    }),
+  ).rejects.toThrow("Mount folder not found");
+
+  // 版の指定は画面の updateNode では送れないので、IPC に直に送る。
+  const { createCanonicalWriteContext } = await load<{
+    createCanonicalWriteContext: () => Record<string, unknown>;
+  }>("@/features/native-writes/writeContext");
+  const { version } = await renderer.tree.loadSceneFull(m.sceneId);
+  for (const versioned of [
+    { bumpVersion: true },
+    { bumpVersion: false, baseVersion: version },
+    { bumpVersion: true, baseVersion: version },
+  ]) {
+    const envelope = await route("tree_node_patch", {
+      payload: {
+        ...createCanonicalWriteContext(),
+        projectId,
+        nodeId: m.sceneId,
+        patch: five,
+        updatedAt: new Date().toISOString(),
+        ...versioned,
+      },
+    });
+    expect(envelope).toMatchObject({
+      ok: false,
+      error: expect.stringContaining("Invalid mount detach patch"),
+    });
+  }
 
   expect(await node(m.sceneId)).toEqual(before);
   expect(await registration(m.rootId)).toEqual(REGISTERED);

@@ -27461,7 +27461,8 @@ export async function createBrowserMock(
         throw new Error(`${command}: ${key} must be a string or null`);
       }
     }
-    // 解除の形は結び付きの欄だけの patch。配置も変える patch は、印の章でなければ通常の書込み。
+    // sourceUri を null にする patch は 2 形だけ。解除は結び付きの 3 欄、
+    // 印の章でない行の通常の書込みは配置を足した 5 欄。
     const clearsSource = patch.sourceUri === null;
     const detach =
       clearsSource &&
@@ -27475,6 +27476,22 @@ export async function createBrowserMock(
         Object.keys(patch).length !== 3 ||
         patch.sourceMtime !== null ||
         patch.archivedAt !== null ||
+        payload.bumpVersion ||
+        payload.baseVersion !== undefined ||
+        payload.changeEvent !== undefined ||
+        payload.sourceDomain !== undefined ||
+        payload.opType !== undefined)
+    )
+      throw new Error("Invalid mount detach patch");
+    const unbindPlacement = clearsSource && !detach;
+    if (
+      unbindPlacement &&
+      (identity.origin !== "human" ||
+        payload.authorityRoute !== "human-direct" ||
+        Object.keys(patch).length !== 5 ||
+        !["parentId", "sortOrder", "archivedAt", "sourceMtime"].every((key) =>
+          Object.hasOwn(patch, key),
+        ) ||
         payload.bumpVersion ||
         payload.baseVersion !== undefined ||
         payload.changeEvent !== undefined ||
@@ -27754,19 +27771,23 @@ export async function createBrowserMock(
         }
         const response = apply(marker);
         const stickyKeys = new Map<string, string>();
-        for (const member of members) {
-          apply(member);
-          const id = encodeURIComponent(member.nodeId);
+        const moveFileStickies = (stickyNodeId: string) => {
+          const id = encodeURIComponent(stickyNodeId);
           const from = `tree:file:${id}`;
           const to = `tree:database:${id}`;
           db.run(
             `UPDATE editor_stickies SET document_key=?
             WHERE project_id=? AND tree_node_id=? AND document_key=?`,
-            [to, identity.projectId, member.nodeId, from],
+            [to, identity.projectId, stickyNodeId, from],
           );
           stickyKeys.set(from, to);
+        };
+        if (unbindPlacement) moveFileStickies(nodeId);
+        for (const member of members) {
+          apply(member);
+          moveFileStickies(member.nodeId);
         }
-        if (source)
+        if (detach && source)
           removeBrowserMountSetting(identity.projectId, source.rootId);
         insertBrowserCanonicalWriteReceipt({
           domain: command,
@@ -27776,12 +27797,10 @@ export async function createBrowserMock(
           now: updatedAt,
         });
         db.run("COMMIT");
-        if (source) {
-          for (const sticky of editorStickyRows.values()) {
-            const key = stickyKeys.get(sticky.documentKey);
-            if (key && sticky.projectId === identity.projectId)
-              sticky.documentKey = key;
-          }
+        for (const sticky of editorStickyRows.values()) {
+          const key = stickyKeys.get(sticky.documentKey);
+          if (key && sticky.projectId === identity.projectId)
+            sticky.documentKey = key;
         }
         options.onDatabaseDirty?.();
         return response;

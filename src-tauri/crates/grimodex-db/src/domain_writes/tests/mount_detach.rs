@@ -50,6 +50,23 @@ fn apply(db: &Database, payload: TreeNodePatchPayload) -> anyhow::Result<Value> 
     tree_node_patch_with_authority(db, payload, Some(context))
 }
 
+const INVALID: &str = "Invalid mount detach patch";
+const NOT_FOUND: &str = "Mount folder not found";
+
+fn assert_refused(label: &str, result: anyhow::Result<Value>, message: &str) {
+    let error = result.expect_err(label);
+    assert_eq!(error.to_string(), message, "{label}: {error:#}");
+}
+
+/// 配置と結び付きの 5 欄。
+fn placement(node_id: &str) -> TreeNodePatchPayload {
+    let mut payload = detach();
+    payload.node_id = node_id.into();
+    payload.patch.insert("parentId".into(), Value::Null);
+    payload.patch.insert("sortOrder".into(), json!("a5"));
+    payload
+}
+
 #[test]
 fn mount_detach_matches_literal_root_and_project_with_ordinary_metadata_history() {
     for id in ["A", "A%_"] {
@@ -281,38 +298,99 @@ fn mount_detach_requires_human_marker_and_only_the_three_nulls() {
         conn.execute("UPDATE tree_nodes SET source_uri='external-root://A/dir/.mount' WHERE id='created-parent'", [])?;
         Ok(())
     }).unwrap();
-    for payload in [mixed, partial, scene, nested] {
-        assert!(apply(&db, payload).is_err());
-    }
-    assert!(tree_node_patch(&db, detach()).is_err());
+    assert_refused("marker with title", apply(&db, mixed), INVALID);
+    assert_refused("two fields", apply(&db, partial), INVALID);
+    assert_refused("scene", apply(&db, scene), NOT_FOUND);
+    assert_refused("nested marker name", apply(&db, nested), NOT_FOUND);
+    assert_refused("no context", tree_node_patch(&db, detach()), INVALID);
     let mut ai = detach();
     ai.origin = NarrativeChangeOrigin::AiApply;
-    assert!(tree_node_patch(&db, ai).is_err());
+    assert_refused("ai origin", tree_node_patch(&db, ai), INVALID);
     apply(&db, detach()).unwrap();
 }
 
 #[test]
-fn mount_detach_leaves_a_placement_patch_on_other_rows_to_the_ordinary_write() {
+fn mount_detach_accepts_only_the_five_placement_fields_on_other_rows() {
     let db = mounted("A");
-    let mut keep = detach();
-    keep.node_id = "moved".into();
-    keep.patch.insert("parentId".into(), Value::Null);
-    keep.patch.insert("sortOrder".into(), json!("a5"));
-    let mut kept_marker = keep.clone();
-    kept_marker.node_id = "root".into();
-    let mut bare = detach();
-    bare.node_id = "moved".into();
-    bare.patch.retain(|key, _| key == "sourceUri");
-    let mut bare_marker = bare.clone();
-    bare_marker.node_id = "root".into();
-    for payload in [kept_marker, bare, bare_marker] {
-        let error = apply(&db, payload).unwrap_err();
-        assert!(
-            error.to_string().contains("Invalid mount detach patch"),
-            "{error:#}"
-        );
+    add_stickies(&db);
+    let snapshot = || {
+        db.with_conn(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT id, document_key, version, body FROM editor_stickies ORDER BY id",
+            )?;
+            let stickies = statement
+                .query_map([], |row| {
+                    Ok(json!([
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?
+                    ]))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((
+                select_tree_node(conn, "p1", "moved")?,
+                select_tree_node(conn, "p1", "root")?,
+                stickies,
+            ))
+        })
+        .unwrap()
+    };
+    let before = snapshot();
+
+    assert_refused(
+        "five fields on the marker",
+        apply(&db, placement("root")),
+        INVALID,
+    );
+    for node in ["moved", "root"] {
+        let mut titled = placement(node);
+        titled.patch.insert("title".into(), json!("Title"));
+        assert_refused("five fields and title", apply(&db, titled), INVALID);
+        let mut bare = placement(node);
+        bare.patch.retain(|key, _| key == "sourceUri");
+        assert_refused("sourceUri only", apply(&db, bare), INVALID);
     }
-    apply(&db, keep).unwrap();
+    for key in ["parentId", "sortOrder", "archivedAt", "sourceMtime"] {
+        let mut missing = placement("moved");
+        missing.patch.remove(key);
+        assert_refused(key, apply(&db, missing), INVALID);
+        // 欄の数が同じでも、別の欄は代わりにならない。
+        let mut swapped = placement("moved");
+        swapped.patch.remove(key);
+        swapped.patch.insert("title".into(), json!("Title"));
+        assert_refused(key, apply(&db, swapped), INVALID);
+    }
+    let mut bumped = placement("moved");
+    bumped.bump_version = true;
+    assert_refused("bumpVersion", apply(&db, bumped), INVALID);
+    let mut based = placement("moved");
+    based.base_version = Some(4);
+    assert_refused("baseVersion", apply(&db, based), INVALID);
+    assert_refused(
+        "no context",
+        tree_node_patch(&db, placement("moved")),
+        INVALID,
+    );
+    let mut ai = placement("moved");
+    ai.origin = NarrativeChangeOrigin::AiApply;
+    assert_refused("ai origin", tree_node_patch(&db, ai), INVALID);
+    let mut imported = placement("moved");
+    imported.origin = NarrativeChangeOrigin::Import;
+    let context = serde_json::from_value(json!({
+        "requestId":imported.request_id, "eventUid":imported.event_uid,
+        "origin":"import", "authorityRoute":"import-apply", "caller":"import-session",
+        "controls":["import-policy","source-package-evidence","typed-writer","occ","change-event","change-feed"]
+    }))
+    .unwrap();
+    assert_refused(
+        "import route",
+        tree_node_patch_with_authority(&db, imported, Some(context)),
+        INVALID,
+    );
+    assert_eq!(snapshot(), before);
+
+    apply(&db, placement("moved")).unwrap();
     db.with_conn(|conn| {
         let row = select_tree_node(conn, "p1", "moved")?;
         for key in ["parentId", "sourceUri", "sourceMtime", "archivedAt"] {
@@ -329,6 +407,47 @@ fn mount_detach_leaves_a_placement_patch_on_other_rows_to_the_ordinary_write() {
             |row| row.get(0),
         )?;
         assert_eq!(serde_json::from_str::<Value>(&settings)?[0]["id"], "A");
+        Ok(())
+    })
+    .unwrap();
+    let list = |project: &str, key: &str| {
+        crate::editor_stickies::list(&db, project.into(), key.into()).unwrap()
+    };
+    let entries = list("p1", "tree:database:moved");
+    assert_eq!(entries.len(), 2);
+    let moved = entries.iter().find(|entry| entry.id == "file").unwrap();
+    assert_eq!(moved.body, "one");
+    assert_eq!(moved.version, 7);
+    assert!(list("p1", "tree:file:moved").is_empty());
+    assert_eq!(list("p2", "tree:file:foreign-node").len(), 1);
+}
+
+#[test]
+fn mount_detach_placement_patch_and_stickies_share_one_transaction() {
+    let db = mounted("A");
+    add_stickies(&db);
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER abort_sticky BEFORE UPDATE ON editor_stickies
+             BEGIN SELECT RAISE(ABORT, 'sticky busy'); END;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let error = apply(&db, placement("moved")).unwrap_err();
+    assert!(error.to_string().contains("sticky busy"), "{error:#}");
+    db.with_conn(|conn| {
+        let row = select_tree_node(conn, "p1", "moved")?;
+        assert!(row["sourceUri"].is_string());
+        assert_eq!(row["archivedAt"], "archived");
+        for table in ["change_events", "undo_journal", "idempotency_requests"] {
+            assert_eq!(
+                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                    .get::<_, i64>(0))?,
+                0,
+                "{table}"
+            );
+        }
         Ok(())
     })
     .unwrap();

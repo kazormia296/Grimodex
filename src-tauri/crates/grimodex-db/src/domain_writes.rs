@@ -4416,6 +4416,21 @@ fn remove_mount_setting_in_tx(
     Ok(())
 }
 
+/// 結び付きを外した行の付箋を、DB の本文の鍵へ付け替える。
+fn move_file_stickies_in_tx(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    node_id: &str,
+) -> anyhow::Result<()> {
+    let encoded = crate::editor_stickies::encode_component(node_id);
+    conn.execute(
+        "UPDATE editor_stickies SET document_key = 'tree:database:' || ?3
+         WHERE project_id = ?1 AND tree_node_id = ?2 AND document_key = 'tree:file:' || ?3",
+        params![project_id, node_id, encoded],
+    )?;
+    Ok(())
+}
+
 /// Expected fields are a precondition for new requests, outside the replay fingerprint.
 pub fn tree_node_patch_with_expected_fields(
     db: &Database,
@@ -4465,7 +4480,8 @@ pub fn tree_node_patch_with_expected_fields(
             "tree node patch undoJournalId does not match canonical authority context"
         );
     }
-    // 解除の形は結び付きの欄だけの patch。配置も変える patch は、印の章でなければ通常の書込み。
+    // sourceUri を null にする patch は 2 形だけ。解除は結び付きの 3 欄、
+    // 印の章でない行の通常の書込みは配置を足した 5 欄。
     let clears_source = payload.patch.get("sourceUri") == Some(&Value::Null);
     let detach = clears_source
         && payload
@@ -4480,6 +4496,21 @@ pub fn tree_node_patch_with_expected_fields(
                 && payload.patch.len() == 3
                 && payload.patch.get("sourceMtime") == Some(&Value::Null)
                 && payload.patch.get("archivedAt") == Some(&Value::Null)
+                && !payload.bump_version
+                && payload.base_version.is_none(),
+            "Invalid mount detach patch"
+        );
+    }
+    let unbind_placement = clears_source && !detach;
+    if unbind_placement {
+        anyhow::ensure!(
+            renderer_context
+                .as_ref()
+                .is_some_and(|context| context.authority_route == "human-direct")
+                && payload.patch.len() == 5
+                && ["parentId", "sortOrder", "archivedAt", "sourceMtime"]
+                    .iter()
+                    .all(|key| payload.patch.contains_key(*key))
                 && !payload.bump_version
                 && payload.base_version.is_none(),
             "Invalid mount detach patch"
@@ -5013,13 +5044,17 @@ pub fn tree_node_patch_with_expected_fields(
                 None => Vec::new(),
             };
             // 印の新しい鍵は、印の 1 回の書込みに含める。
-            let (marker_key, members): (Vec<_>, Vec<_>) =
-                order.into_iter().partition(|(id, _)| *id == payload.node_id);
+            let (marker_key, members): (Vec<_>, Vec<_>) = order
+                .into_iter()
+                .partition(|(id, _)| *id == payload.node_id);
             let mut first = payload.clone();
             if let Some((_, key)) = marker_key.into_iter().next() {
                 first.patch.insert("sortOrder".into(), Value::String(key));
             }
             let response = apply(tx, &first, before)?;
+            if unbind_placement {
+                move_file_stickies_in_tx(tx, &payload.project_id, &payload.node_id)?;
+            }
             if let Some(root_id) = root_id {
                 // 残りも通常の履歴・通知・版の処理を通す。
                 let mut member = payload.clone();
@@ -5030,12 +5065,7 @@ pub fn tree_node_patch_with_expected_fields(
                     member.request_id = uuid::Uuid::new_v4().to_string();
                     member.event_uid = uuid::Uuid::new_v4().to_string();
                     apply(tx, &member, before)?;
-                    let encoded = crate::editor_stickies::encode_component(&member.node_id);
-                    tx.execute(
-                        "UPDATE editor_stickies SET document_key = 'tree:database:' || ?3
-                         WHERE project_id = ?1 AND tree_node_id = ?2 AND document_key = 'tree:file:' || ?3",
-                        params![member.project_id, member.node_id, encoded],
-                    )?;
+                    move_file_stickies_in_tx(tx, &member.project_id, &member.node_id)?;
                 }
                 remove_mount_setting_in_tx(tx, &payload.project_id, &root_id)?;
             }
