@@ -4931,25 +4931,6 @@ impl Database {
                         SELECT RAISE(ABORT, 'ERM_IDENTITY_CORRECTION_APPLICATION_IMMUTABLE');
                     END;",
             )?;
-            // The marker covers the entire workspace, including an empty or new one.
-            if !grimodex_core::workspace_schema::has_chronicle_date_migration_marker(&conn)? {
-                conn.execute_batch(
-                    "CREATE TABLE IF NOT EXISTS chronicle_date_migration_events (
-                        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-                        event_id TEXT NOT NULL,
-                        recorded_at TEXT NOT NULL,
-                        PRIMARY KEY(project_id, event_id)
-                    );",
-                )?;
-                let report = crate::chronicle_date_migration::fill_missing_chronicle_dates(&conn)?;
-                crate::chronicle_date_migration::record_date_changes(&conn, &report)?;
-                conn.execute(
-                    "INSERT INTO schema_data_migrations (migration_id, contract_version, applied_at)
-                     VALUES (?1, 1, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
-                    [grimodex_core::workspace_schema::CHRONICLE_DATE_MIGRATION_ID],
-                )?;
-            }
-            crate::chronicle_date_migration::prune_stale_heads(&conn)?;
             // SCHEMA 50 / DR-A3-1: replay the idempotent DDL here for a
             // current-version workspace with missing AgentRun schema objects too.
             conn.execute_batch(
@@ -5101,6 +5082,26 @@ impl Database {
             "author_reveal_scene_id",
             "TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL",
         )?;
+        // The date fill writes events.date_origin, so it runs after that column exists.
+        // The marker covers the entire workspace, including an empty or new one.
+        if !grimodex_core::workspace_schema::has_chronicle_date_migration_marker(&conn)? {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS chronicle_date_migration_events (
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    event_id TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL,
+                    PRIMARY KEY(project_id, event_id)
+                );",
+            )?;
+            let report = crate::chronicle_date_migration::fill_missing_chronicle_dates(&conn)?;
+            crate::chronicle_date_migration::record_date_changes(&conn, &report)?;
+            conn.execute(
+                "INSERT INTO schema_data_migrations (migration_id, contract_version, applied_at)
+                 VALUES (?1, 1, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+                [grimodex_core::workspace_schema::CHRONICLE_DATE_MIGRATION_ID],
+            )?;
+        }
+        crate::chronicle_date_migration::prune_stale_heads(&conn)?;
         // Install the per-table clock triggers after all schema additions.
         crate::write_clock::install_write_clock_in_tx(conn)?;
         anyhow::ensure!(
