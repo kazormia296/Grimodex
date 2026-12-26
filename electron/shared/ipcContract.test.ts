@@ -16242,7 +16242,7 @@ describe("開けない D4 提案の破棄 IPC 契約", () => {
     const discard = vi.fn(async () =>
       JSON.stringify({
         proposalId: "proposal-1",
-        code: "NEX_D4_ENVELOPE_MISSING",
+        code: "NEX_D4_UNREADABLE_ENVELOPE_MISSING",
       }),
     );
     const backend = {
@@ -16256,7 +16256,7 @@ describe("開けない D4 提案の破棄 IPC 契約", () => {
       ),
     ).resolves.toEqual({
       proposalId: "proposal-1",
-      code: "NEX_D4_ENVELOPE_MISSING",
+      code: "NEX_D4_UNREADABLE_ENVELOPE_MISSING",
     });
     expect(discard).toHaveBeenCalledWith({
       projectId: "project-1",
