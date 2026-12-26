@@ -275,6 +275,150 @@ describe("runImpactReview", () => {
       payloadByScene.get("s2")?.change_id,
     );
   });
+  it("excludes basic changes after null and empty phase overrides", async () => {
+    const phases = [
+      {
+        id: "p1",
+        entryId: "e1",
+        anchorNodeId: "s1",
+        summaryOverride: null,
+        contentOverride: "phase body one",
+        createdAt: "2026-01-01T00:00:00Z",
+      },
+      {
+        id: "p2",
+        entryId: "e1",
+        anchorNodeId: "s2",
+        summaryOverride: null,
+        contentOverride: "phase body two",
+        createdAt: "2026-01-02T00:00:00Z",
+      },
+    ] as CodexEntryPhase[];
+    const index = {
+      readingOrder: new Map([
+        ["s0", 0],
+        ["s1", 1],
+        ["s2", 2],
+      ]),
+      explicitStoryOrder: new Map<string, string>(),
+      inheritedStoryOrder: new Map<string, string>(),
+      liveSceneCount: 3,
+      scheduledSceneCount: 0,
+      revision: 1,
+    };
+    usePhaseStore.setState({
+      phasesByEntry: { e1: phases },
+      detailOverrides: {
+        p1: [{ phaseId: "p1", definitionId: "def-年齢", value: null }],
+        p2: [{ phaseId: "p2", definitionId: "def-年齢", value: "" }],
+      },
+      sceneTimeIndex: index,
+      resolutionMode: "reading",
+    });
+    vi.mocked(buildCodexSnapshot).mockResolvedValue({
+      ...built,
+      snapshot: {
+        ...snap,
+        contentPlain: "新しい基本本文",
+        phases: [
+          {
+            phaseId: "p1",
+            label: "クリア",
+            summary: null,
+            contentPlain: "phase body one",
+            details: [],
+          },
+          {
+            phaseId: "p2",
+            label: "空欄",
+            summary: null,
+            contentPlain: "phase body two",
+            details: [
+              {
+                definitionId: "def-年齢",
+                name: "年齢",
+                value: "",
+                fieldType: "text",
+              },
+            ],
+          },
+        ],
+      },
+    });
+    vi.mocked(getBaseline).mockResolvedValue({
+      ...snap,
+      contentPlain: "以前の基本本文",
+      details: [{ definitionId: "def-年齢", name: "年齢", value: "12" }],
+      phases: [
+        {
+          phaseId: "p1",
+          label: "クリア",
+          summary: null,
+          contentPlain: "以前の段階本文1",
+          details: [
+            {
+              definitionId: "def-年齢",
+              name: "年齢",
+              value: "13",
+              fieldType: "text",
+            },
+          ],
+        },
+        {
+          phaseId: "p2",
+          label: "空欄",
+          summary: null,
+          contentPlain: "以前の段階本文2",
+          details: [
+            {
+              definitionId: "def-年齢",
+              name: "年齢",
+              value: "14",
+              fieldType: "text",
+            },
+          ],
+        },
+      ],
+    });
+    vi.mocked(narrowCandidateScenes).mockResolvedValue(
+      ["s0", "s1", "s2"].map((sceneId) => ({
+        sceneId,
+        score: 1,
+        matchedBy: ["dense"],
+      })),
+    );
+    dbWhere.mockResolvedValueOnce([
+      { id: "s0", content: "{}" },
+      { id: "s1", content: "{}" },
+      { id: "s2", content: "{}" },
+    ]);
+
+    await runImpactReview("e1");
+
+    const payloadByScene = new Map(
+      vi.mocked(runPostEffectMulti).mock.calls[0][0].scenes.map((scene) => [
+        scene.scene_id,
+        JSON.parse(scene.codex_payload_json) as {
+          changes: Array<{ field: string; name: string | null }>;
+        },
+      ]),
+    );
+    const hasBasicChange = (sceneId: string, field: string) =>
+      payloadByScene
+        .get(sceneId)
+        ?.changes.some((change) =>
+          field === "detail"
+            ? change.field === field && change.name === "年齢"
+            : change.field === field,
+        );
+    expect(hasBasicChange("s0", "content")).toBe(true);
+    expect(hasBasicChange("s0", "detail")).toBe(true);
+    expect(hasBasicChange("s1", "content")).toBe(false);
+    expect(hasBasicChange("s1", "detail")).toBe(false);
+    expect(hasBasicChange("s2", "content")).toBe(false);
+    expect(hasBasicChange("s2", "detail")).toBe(false);
+  });
+
   it("sends a basic summary change to scenes with no phase summary override", async () => {
     vi.mocked(getBaseline).mockResolvedValue({ ...snap, summary: "以前の基本概要" });
     vi.mocked(narrowCandidateScenes).mockResolvedValue([

@@ -226,11 +226,14 @@ async function payloadsForScenes(
           const definitionId = [...built.includedDetails].find(
             ([, name]) => name === change.name,
           )?.[0];
-          return definitionId !== undefined &&
+          return (
+            definitionId !== undefined &&
             (detailOverrides[phase.id] ?? []).some(
               (detail) =>
-                detail.definitionId === definitionId && detail.value != null,
-            );
+                detail.definitionId === definitionId &&
+                detail.value !== undefined,
+            )
+          );
         };
         if (phaseId === undefined) {
           return !applicablePhases.some(isOverridden);
