@@ -36,7 +36,7 @@ pub(super) fn resolve_approval_date(
     conn: &Connection,
     project_id: &str,
     evidence: &[String],
-) -> anyhow::Result<EventDate> {
+) -> anyhow::Result<(EventDate, bool)> {
     let evidence: HashSet<_> = evidence.iter().map(String::as_str).collect();
     let mut first_evidence = None;
     let scenes = live_scenes(conn, project_id)?;
@@ -46,14 +46,17 @@ pub(super) fn resolve_approval_date(
         if evidence.contains(scene.id.as_str()) {
             if date.is_some() {
                 let has_end = require_event_date(scene.end_time, &scene.end_granularity).is_ok();
-                return Ok(EventDate {
-                    start_time: scene.start_time,
-                    start_minute: scene.start_minute.filter(|_| scene.start_granularity == "time"),
-                    start_granularity: Some(scene.start_granularity.clone()),
-                    end_time: scene.end_time.filter(|_| has_end),
-                    end_minute: scene.end_minute.filter(|_| has_end && scene.end_granularity == "time"),
-                    end_granularity: has_end.then(|| scene.end_granularity.clone()),
-                });
+                return Ok((
+                    EventDate {
+                        start_time: scene.start_time,
+                        start_minute: scene.start_minute.filter(|_| scene.start_granularity == "time"),
+                        start_granularity: Some(scene.start_granularity.clone()),
+                        end_time: scene.end_time.filter(|_| has_end),
+                        end_minute: scene.end_minute.filter(|_| has_end && scene.end_granularity == "time"),
+                        end_granularity: has_end.then(|| scene.end_granularity.clone()),
+                    },
+                    false,
+                ));
             }
             first_evidence.get_or_insert_with(|| scene.id.clone());
         }
@@ -62,8 +65,10 @@ pub(super) fn resolve_approval_date(
         }
     }
     if let Some(id) = first_evidence {
-        if let Some(day) = evidence_anchor_day(conn, project_id, &id, &scenes, &scene_dates)? {
-            return Ok(EventDate::day(day));
+        if let Some((day, provisional)) =
+            evidence_anchor_day(conn, project_id, &id, &scenes, &scene_dates)?
+        {
+            return Ok((EventDate::day(day), provisional));
         }
     }
 
@@ -91,10 +96,10 @@ pub(super) fn resolve_approval_date(
             start_granularity: scene.start_granularity,
         })
         .collect();
-    Ok(EventDate::day(provisional_base_day(
-        &events,
-        &provisional_scenes,
-    )))
+    Ok((
+        EventDate::day(provisional_base_day(&events, &provisional_scenes)),
+        true,
+    ))
 }
 
 fn evidence_anchor_day(
@@ -103,7 +108,7 @@ fn evidence_anchor_day(
     scene_id: &str,
     scenes: &[ChronicleScene],
     scene_dates: &BTreeMap<String, SceneChronicleDate>,
-) -> anyhow::Result<Option<f64>> {
+) -> anyhow::Result<Option<(f64, bool)>> {
     let reading_order = reading_order_from_list(scenes);
     let mut stmt = conn.prepare(
         "SELECT se.scene_id, se.event_id FROM scene_events se
@@ -156,7 +161,21 @@ fn evidence_anchor_day(
         calendar: calendar.as_ref(),
         has_dated_live_scene: None,
     };
-    Ok(resolve_chronicle_anchor_by_date(scene_id, &context)
-        .anchor
-        .start_time)
+    let resolution = resolve_chronicle_anchor_by_date(scene_id, &context);
+    let Some(day) = resolution.anchor.start_time else {
+        return Ok(None);
+    };
+    let provisional = resolution
+        .event_id
+        .map(|event_id| {
+            conn.query_row(
+                "SELECT date_origin FROM events WHERE id = ?1",
+                [event_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .map(|origin| origin.as_deref() == Some("app-provisional"))
+        })
+        .transpose()?
+        .unwrap_or(false);
+    Ok(Some((day, provisional)))
 }
