@@ -16,8 +16,9 @@ Claude 専用の `update-licenses` はライセンス生成物の更新にだけ
 
 ## Codex への委譲
 
-ユーザー単位の skill `codex-delegate` と agent `codex-worker` が入っている環境では、
-実装・調査・デバッグ・テスト作成・レビューを、自分で手を動かす前にまず Codex に委譲する。
+Codex は基本的に pi を介して利用する。実装・修正・テスト追加など、書込みを伴う委譲は pi に出す。
+Codex を直接起動する（`codex exec`、agent `codex-worker`）のは、読み取り専用（`--sandbox read-only`）の調査・レビューだけ。
+ユーザー単位の skill `codex-delegate` の記述と食い違う場合は、この節を優先する。
 数行で済む修正は、依頼文を書くより速いので自分で行ってよい。
 
 - Claude が持つもの: 設計判断、契約・脅威モデル、ユーザーへの問い、commit／push／PR、最終の受入れの確認。
@@ -25,8 +26,7 @@ Claude 専用の `update-licenses` はライセンス生成物の更新にだけ
   依頼文に範囲と「やらないこと」を書き写し、API key などの認証情報は入れない。
 - 結果は事実（差分と報告）として受け取り、そのまま commit・PR にしない。
   差分が許可範囲に収まるかと、受入れ条件のテストを自分で確かめる。
-- workspace-write の依頼は、差分の無い linked worktree に向ける（メイン checkout は `codex-worker` の事前検査で止まる）。
-  依頼文・結果・ログは repo の外に置く。
+- 依頼文・結果・ログは repo の外に置く。
 
 ## レイアウトの検証
 
