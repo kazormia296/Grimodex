@@ -213,11 +213,20 @@ pub(crate) fn apply_chronicle_event_create(
     let assign_date = supplied.start_time.is_none()
         || supplied.start_granularity.as_deref().unwrap_or("none") == "none";
     let assigned;
-    let (date, precision) = if assign_date {
-        assigned = resolve_approval_date(ctx.conn, ctx.project_id, &scene_ids)?;
-        (&assigned, "unknown")
+    let (date, precision, date_origin) = if assign_date {
+        let (resolved, provisional) = resolve_approval_date(ctx.conn, ctx.project_id, &scene_ids)?;
+        assigned = resolved;
+        (
+            &assigned,
+            "unknown",
+            provisional.then_some("app-provisional"),
+        )
     } else {
-        (supplied, ctx.payload.precision.as_deref().unwrap_or("unknown"))
+        (
+            supplied,
+            ctx.payload.precision.as_deref().unwrap_or("unknown"),
+            None,
+        )
     };
     let kind = ctx
         .payload
@@ -250,6 +259,7 @@ pub(crate) fn apply_chronicle_event_create(
             start_granularity: date.start_granularity.as_deref().unwrap_or("none"),
             end_granularity: date.end_granularity.as_deref().unwrap_or("none"),
             precision,
+            date_origin,
             kind: &kind,
             secret: ctx.payload.secret,
             reveal_scene_id: reveal_scene_id.as_deref(),

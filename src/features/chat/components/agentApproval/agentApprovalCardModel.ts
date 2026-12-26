@@ -61,6 +61,7 @@ const FIELD_LABEL_KEYS: Record<AgentApprovalFieldName, string> = {
   note: "foreshadow.edit.notesLabel",
   kind: "chronicle.kindLabel",
   precision: "chronicle.precisionLabel",
+  dateOrigin: "chronicle.dateOriginLabel",
   primaryCodexId: "chronicle.primaryCodex",
   locationCodexId: "chronicle.location",
   startTime: "chronicle.startTime",
@@ -92,6 +93,9 @@ const CODE_LABEL_KEYS: Partial<
     exact: "chronicle.precision.exact",
     approx: "chronicle.precision.approx",
     unknown: "chronicle.precision.unknown",
+  },
+  dateOrigin: {
+    "app-provisional": "chronicle.dateOrigin.provisional",
   },
   startGranularity: granularityKeys(),
   endGranularity: granularityKeys(),

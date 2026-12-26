@@ -1776,6 +1776,17 @@ fn approved_event_date(db: &Database, id: &str) -> Value {
     .unwrap()
 }
 
+fn approved_event_date_origin(db: &Database, id: &str) -> Option<String> {
+    db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT date_origin FROM events WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )?)
+    })
+    .unwrap()
+}
+
 #[test]
 fn approval_copies_first_live_dated_evidence_and_records_only_assigned_fields_as_system() {
     let db = migrated_db();
@@ -1807,7 +1818,9 @@ fn approval_copies_first_live_dated_evidence_and_records_only_assigned_fields_as
     supplied["startTime"] = json!(17);
     supplied["startGranularity"] = json!("month");
     supplied["precision"] = json!("approx");
-    let payloads = [copied, supplied];
+    let mut provisional = event_create_payload("provisional", "Provisional", "last", 0);
+    provisional["evidenceSceneLinks"] = json!([]);
+    let payloads = [copied, supplied, provisional];
     let pairs = seed_approved_proposals(&db, "run-date", "set-date", &payloads);
     let ops = pairs
         .into_iter()
@@ -1825,6 +1838,12 @@ fn approval_copies_first_live_dated_evidence_and_records_only_assigned_fields_as
     assert_eq!(
         approved_event_date(&db, "supplied"),
         json!([17, null, "month", null, null, "none", "approx"])
+    );
+    assert_eq!(approved_event_date_origin(&db, "copied"), None);
+    assert_eq!(approved_event_date_origin(&db, "supplied"), None);
+    assert_eq!(
+        approved_event_date_origin(&db, "provisional").as_deref(),
+        Some("app-provisional")
     );
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(
@@ -1871,6 +1890,80 @@ fn approval_copies_first_live_dated_evidence_and_records_only_assigned_fields_as
     grimodex_db::agent_writes::agent_event_update_impl(&db, update)
         .expect("AI can revise the date");
     assert_eq!(approved_event_date(&db, "copied")[0], 6);
+}
+
+#[test]
+fn approval_borrowed_provisional_date_keeps_app_provisional_origin() {
+    let db = migrated_db();
+    insert_scene(&db, "undated", 0);
+    let first = event_create_payload("first", "First", "undated", 0);
+    let second = event_create_payload("second", "Second", "undated", 0);
+    let payloads = [first, second];
+    let pairs = seed_approved_proposals(
+        &db,
+        "run-borrowed-provisional",
+        "set-borrowed-provisional",
+        &payloads,
+    );
+    let ops = pairs
+        .into_iter()
+        .zip(payloads)
+        .map(|((p, r), op)| (p, r, op))
+        .collect();
+    prepare_and_apply(
+        &db,
+        build_prepare(
+            "req-borrowed-provisional",
+            "digest-borrowed-provisional",
+            "set-borrowed-provisional",
+            "run-borrowed-provisional",
+            ops,
+        ),
+    );
+
+    assert_eq!(
+        approved_event_date_origin(&db, "first").as_deref(),
+        Some("app-provisional")
+    );
+    assert_eq!(
+        approved_event_date_origin(&db, "second").as_deref(),
+        Some("app-provisional")
+    );
+}
+
+#[test]
+fn approval_borrowed_typed_event_date_keeps_origin_null() {
+    let db = migrated_db();
+    insert_scene(&db, "undated", 0);
+    let mut typed = event_create_payload("typed", "Typed", "undated", 0);
+    typed["startTime"] = json!(17);
+    typed["startGranularity"] = json!("day");
+    typed["precision"] = json!("exact");
+    let borrowed = event_create_payload("borrowed", "Borrowed", "undated", 0);
+    let payloads = [typed, borrowed];
+    let pairs = seed_approved_proposals(&db, "run-borrowed-typed", "set-borrowed-typed", &payloads);
+    let ops = pairs
+        .into_iter()
+        .zip(payloads)
+        .map(|((p, r), op)| (p, r, op))
+        .collect();
+    prepare_and_apply(
+        &db,
+        build_prepare(
+            "req-borrowed-typed",
+            "digest-borrowed-typed",
+            "set-borrowed-typed",
+            "run-borrowed-typed",
+            ops,
+        ),
+    );
+
+    assert_eq!(approved_event_date_origin(&db, "typed"), None);
+    assert_eq!(
+        approved_event_date(&db, "borrowed"),
+        json!([17, null, "day", null, null, "none", "unknown"])
+    );
+    assert_eq!(approved_event_date_origin(&db, "borrowed"), None);
 }
 
 #[test]
@@ -1924,6 +2017,7 @@ fn approval_uses_the_first_evidence_scenes_anchor_before_the_provisional_day() {
         approved_event_date(&db, "borrowed"),
         json!([15, null, "day", null, null, "none", "unknown"])
     );
+    assert_eq!(approved_event_date_origin(&db, "borrowed"), None);
 }
 
 #[test]

@@ -6593,6 +6593,7 @@
     "startTime": "Start",
     "endTime": "End",
     "precisionLabel": "Date precision",
+    "dateOriginLabel": "Date origin",
     "sceneDate": "Story date",
     "primaryCodex": "Main",
     "none": "None",
@@ -6765,6 +6766,9 @@
       "exact": "Exact",
       "approx": "Approx",
       "unknown": "Unknown"
+    },
+    "dateOrigin": {
+      "provisional": "Provisional date added by the app"
     },
     "a11yLoaded": "Chronicle loaded ({{count}} events)",
     "a11yZoomLevel": "Zoom: {{unit}} scale",

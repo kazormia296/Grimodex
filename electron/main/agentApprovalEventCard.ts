@@ -15,6 +15,7 @@ const FIELD_KINDS = {
   note: "text",
   kind: "text",
   precision: "text",
+  dateOrigin: "text",
   startGranularity: "text",
   endGranularity: "text",
   startTime: "number",

@@ -3091,6 +3091,15 @@ pub fn chronicle_update_event(
         }
         let result_version = base_version + 1;
         let before = collect_event_snapshot(conn, event_id)?.to_string();
+        let date_changed = canonical_start.day != current.start_time
+            || canonical_start.minute != current.start_minute
+            || canonical_start.granularity != current.start_granularity
+            || canonical_end.day != current.end_time
+            || canonical_end.minute != current.end_minute
+            || canonical_end.granularity != current.end_granularity
+            || patch
+                .precision
+                .is_some_and(|precision| precision != current.precision);
 
         let mut sets: Vec<String> = vec!["updated_at = ?".to_string(), "version = ?".to_string()];
         let mut vals: Vec<V> = vec![V::Text(now.clone()), V::Integer(result_version)];
@@ -3119,6 +3128,9 @@ pub fn chronicle_update_event(
             sets.push("location_codex_id = ?".into());
             vals.push(V::Text(v.to_string()));
             fields.push("locationCodexId");
+        }
+        if date_changed {
+            sets.push("date_origin = NULL".into());
         }
         if touches_chronicle_date || repair.is_some() {
             if canonical_start.day != current.start_time {
@@ -4016,6 +4028,7 @@ pub(crate) mod tests {
                 secret INTEGER NOT NULL DEFAULT 0,
                 reveal_scene_id TEXT,
                 author_reveal_scene_id TEXT,
+                date_origin TEXT NULL CHECK (date_origin IS NULL OR date_origin = 'app-provisional'),
                 version INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -4329,7 +4342,13 @@ pub(crate) mod tests {
         assert_eq!(ids, expected);
 
         let rows = chronicle_list_events(&conn, "p1").unwrap();
-        let of = |id: &str| rows.iter().find(|r| r.id == id).unwrap().reveal_scene_id.clone();
+        let of = |id: &str| {
+            rows.iter()
+                .find(|r| r.id == id)
+                .unwrap()
+                .reveal_scene_id
+                .clone()
+        };
         assert_eq!(of("old-only").as_deref(), Some("s1"));
         assert_eq!(of("author-only").as_deref(), Some("s2"));
         assert_eq!(of("both").as_deref(), Some("s2"));
@@ -4351,7 +4370,13 @@ pub(crate) mod tests {
         assert_eq!(ids, vec![("old-only".to_string(), "s1".to_string())]);
 
         let rows = chronicle_list_events(&conn, "p1").unwrap();
-        let of = |id: &str| rows.iter().find(|r| r.id == id).unwrap().reveal_scene_id.clone();
+        let of = |id: &str| {
+            rows.iter()
+                .find(|r| r.id == id)
+                .unwrap()
+                .reveal_scene_id
+                .clone()
+        };
         assert_eq!(of("old-only").as_deref(), Some("s1"));
         assert_eq!(of("neither"), None);
     }
@@ -4379,13 +4404,17 @@ pub(crate) mod tests {
         let conn = make_simple_db();
         insert_project(&conn, "p1", "P");
         insert_reveal_event(&conn, "e-empty", Some(""), None);
-        assert!(chronicle_event_reveal_scene_ids(&conn, "p1").unwrap().is_empty());
+        assert!(chronicle_event_reveal_scene_ids(&conn, "p1")
+            .unwrap()
+            .is_empty());
         let rows = chronicle_list_events(&conn, "p1").unwrap();
         assert_eq!(rows[0].reveal_scene_id, None);
 
         conn.execute_batch("ALTER TABLE events DROP COLUMN author_reveal_scene_id;")
             .unwrap();
-        assert!(chronicle_event_reveal_scene_ids(&conn, "p1").unwrap().is_empty());
+        assert!(chronicle_event_reveal_scene_ids(&conn, "p1")
+            .unwrap()
+            .is_empty());
         let rows = chronicle_list_events(&conn, "p1").unwrap();
         assert_eq!(rows[0].reveal_scene_id, None);
     }
@@ -6134,6 +6163,123 @@ pub(crate) mod tests {
             assert_eq!(owners, (6, 1));
             Ok(())
         }).unwrap();
+    }
+
+    #[test]
+    fn test_chronicle_update_date_clears_origin() {
+        let db = grimodex_db::Database::new(std::path::Path::new(":memory:")).unwrap();
+        db.migrate().unwrap();
+        db.with_conn(|conn| {
+            insert_project(conn, "p1", "Novel");
+            let created = chronicle_create_event(
+                conn,
+                chronicle_create_input("dated", Some(10), None, "day", None, None, "none"),
+            )?;
+            conn.execute(
+                "UPDATE events SET date_origin = 'app-provisional' WHERE id = ?1",
+                params![created.entity_id],
+            )?;
+            chronicle_update_event(
+                conn,
+                "p1",
+                "sess",
+                &created.entity_id,
+                1,
+                ChroniclePatch {
+                    start_time: Some(11),
+                    ..ChroniclePatch::default()
+                },
+            )?;
+            let origin: Option<String> = conn.query_row(
+                "SELECT date_origin FROM events WHERE id = ?1",
+                params![created.entity_id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(origin, None);
+            Ok::<_, anyhow::Error>(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn chronicle_update_clears_origin_for_changed_granularity_or_precision() -> anyhow::Result<()> {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        let created = chronicle_create_event(
+            &conn,
+            chronicle_create_input("dated", Some(10), None, "day", None, None, "none"),
+        )
+        .expect("dated event");
+        conn.execute(
+            "UPDATE events SET date_origin = 'app-provisional' WHERE id = ?1",
+            params![created.entity_id],
+        )
+        .expect("set origin");
+        chronicle_update_event(
+            &conn,
+            "p1",
+            "sess",
+            &created.entity_id,
+            1,
+            ChroniclePatch {
+                start_granularity: Some("month"),
+                ..Default::default()
+            },
+        )
+        .expect("granularity update");
+        let origin: Option<String> = conn.query_row(
+            "SELECT date_origin FROM events WHERE id = ?1",
+            params![created.entity_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(origin, None);
+
+        conn.execute(
+            "UPDATE events SET date_origin = 'app-provisional' WHERE id = ?1",
+            params![created.entity_id],
+        )?;
+        chronicle_update_event(
+            &conn,
+            "p1",
+            "sess",
+            &created.entity_id,
+            2,
+            ChroniclePatch {
+                precision: Some("approx"),
+                ..Default::default()
+            },
+        )
+        .expect("precision update");
+        let origin: Option<String> = conn.query_row(
+            "SELECT date_origin FROM events WHERE id = ?1",
+            params![created.entity_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(origin, None);
+
+        conn.execute(
+            "UPDATE events SET date_origin = 'app-provisional' WHERE id = ?1",
+            params![created.entity_id],
+        )?;
+        chronicle_update_event(
+            &conn,
+            "p1",
+            "sess",
+            &created.entity_id,
+            3,
+            ChroniclePatch {
+                precision: Some("approx"),
+                ..Default::default()
+            },
+        )
+        .expect("identical precision update");
+        let origin: Option<String> = conn.query_row(
+            "SELECT date_origin FROM events WHERE id = ?1",
+            params![created.entity_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(origin.as_deref(), Some("app-provisional"));
+        Ok::<_, anyhow::Error>(())
     }
 
     #[test]

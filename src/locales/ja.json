@@ -6461,6 +6461,7 @@
     "startTime": "開始",
     "endTime": "終了",
     "precisionLabel": "日付の確度",
+    "dateOriginLabel": "日付の由来",
     "sceneDate": "作中日付",
     "primaryCodex": "主人物",
     "none": "なし",
@@ -6633,6 +6634,9 @@
       "exact": "確定",
       "approx": "おおよそ",
       "unknown": "不明"
+    },
+    "dateOrigin": {
+      "provisional": "アプリが仮に入れた日付"
     },
     "a11yLoaded": "年表を読み込みました（{{count}}件）",
     "a11yZoomLevel": "ズーム: {{unit}}単位"
