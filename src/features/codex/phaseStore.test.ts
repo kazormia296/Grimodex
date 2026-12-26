@@ -375,6 +375,28 @@ describe("phaseStore", () => {
       expect(useGlobalHistoryStore.getState().past).toEqual([]);
     });
 
+    it("再生の作成が来歴エラーなら、その error を投げて履歴を進めない", async () => {
+      const failure = new Error("restoration provenance rejected");
+      mockCreatePhase
+        .mockResolvedValueOnce(mockPhase)
+        .mockRejectedValueOnce(failure);
+      mockDeletePhase.mockResolvedValue(true);
+      await usePhaseStore.getState().createPhase({
+        entryId: mockPhase.entryId,
+        label: mockPhase.label,
+      });
+      await useGlobalHistoryStore.getState().undo();
+      await expect(useGlobalHistoryStore.getState().redo()).rejects.toBe(
+        failure,
+      );
+
+      expect(useGlobalHistoryStore.getState().past).toEqual([]);
+      expect(useGlobalHistoryStore.getState().future).toEqual([]);
+      expect(usePhaseStore.getState().phasesByEntry[mockPhase.entryId]).toEqual(
+        [],
+      );
+    });
+
     it("redo で元の createdAt と updatedAt を復元する", async () => {
       mockCreatePhase
         .mockResolvedValueOnce(mockPhase)

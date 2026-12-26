@@ -113,6 +113,54 @@ describe("phaseApi mutation contracts", () => {
     },
   );
 
+  it("create と update の受領は、それぞれの返り値から別々に取り出せる", async () => {
+    const { api, invoke, read, getNativeMutationMetadata } =
+      await loadMutationApiHarness();
+    invoke
+      .mockResolvedValueOnce({ maintenanceTransactionId: "create-tx" })
+      .mockResolvedValueOnce({ maintenanceTransactionId: "update-tx" });
+
+    const created = await api.createPhase({
+      id: "phase-1",
+      entryId: "entry-1",
+      label: "Phase",
+    });
+    read.mockImplementation(async () => [
+      {
+        id: "phase-1",
+        entryId: "entry-1",
+        contextModeOverride: "always",
+        version: 2,
+      },
+    ]);
+    const updated = await api.updatePhase(
+      "phase-1",
+      { label: "Updated" },
+      { baseVersion: 1 },
+    );
+
+    expect(getNativeMutationMetadata(created)?.maintenanceTransactionId).toBe(
+      "create-tx",
+    );
+    expect(getNativeMutationMetadata(updated!)?.maintenanceTransactionId).toBe(
+      "update-tx",
+    );
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("create replay は復元・来歴 error を置き換えない", async () => {
+    const { api, invoke } = await loadMutationApiHarness();
+    const failure = new Error("restoration provenance rejected");
+    invoke.mockRejectedValue(failure);
+
+    await expect(
+      api.createPhase(
+        { id: "phase-1", entryId: "entry-1", label: "Phase" },
+        { replay: { origin: "redo", originalTransactionId: "root-tx" } },
+      ),
+    ).rejects.toBe(failure);
+  });
+
   it.each([
     ["create", "version conflict", true],
     ["create", "permission denied", false],
