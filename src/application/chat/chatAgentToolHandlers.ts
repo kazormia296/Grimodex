@@ -4,6 +4,7 @@ import {
   PROTECTED_TOOLS,
   writeGrantFailure,
 } from "@/features/chat/agent/toolWriteAuthorization";
+import { AGENT_TOOL_MANIFEST } from "@/features/chat/agent/toolManifest";
 import {
   getResearchSubagentTools,
   RESEARCH_SUBAGENT_TOOL,
@@ -50,6 +51,23 @@ import {
   MAX_UI_OPERATIONS_PER_TURN,
   UI_OPERATION_TOOL_NAMES,
 } from "@/features/chat/agent/uiOperationTools";
+
+const SAFE_MASTRA_ONLY_EFFECTS = new Set(["read", "ui"]);
+const TOOL_EFFECT_BY_NAME = new Map(
+  AGENT_TOOL_MANIFEST.map(({ name, effect }) => [name, effect]),
+);
+
+export function hasUnsafeFallback(
+  tools: readonly { readonly name: string }[],
+  provider: string | null | undefined,
+): boolean {
+  return (
+    provider === "cli" ||
+    !tools.every((tool) =>
+      SAFE_MASTRA_ONLY_EFFECTS.has(TOOL_EFFECT_BY_NAME.get(tool.name) ?? ""),
+    )
+  );
+}
 
 type SendAgentMessage =
   typeof import("@/features/chat/chatApi").sendAgentMessage;
