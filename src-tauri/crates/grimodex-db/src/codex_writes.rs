@@ -21,8 +21,8 @@ use crate::idempotency::{
 use crate::narrative_extraction::change_feed::{
     append_canonical_and_narrative_change_in_tx, narrative_snapshot_digest,
     require_replay_lineage_in_project, require_typed_inverse_lineage_in_project,
-    AppendNarrativeChangeTransactionInput, NarrativeChangeCauseKind, NarrativeChangeEventInput,
-    NarrativeChangeOrigin,
+    restore_marker_newer_than, AppendNarrativeChangeTransactionInput, NarrativeChangeCauseKind,
+    NarrativeChangeEventInput, NarrativeChangeOrigin, REPLAY_SUPERSEDED_BY_RESTORE,
 };
 use crate::Database;
 
@@ -794,9 +794,9 @@ where
                     (NarrativeChangeOrigin::Redo, "phase.delete") => "phase.delete",
                     _ => unreachable!("typed phase replay operation was checked"),
                 };
-                let lineage_matches_operation = conn
+                let forward_sequence = conn
                     .query_row(
-                        "SELECT 1
+                        "SELECT transaction_row.source_change_event_sequence
                            FROM narrative_change_transactions transaction_row
                            JOIN change_events canonical
                              ON canonical.project_id = transaction_row.project_id
@@ -813,11 +813,11 @@ where
                         |row| row.get::<_, i64>(0),
                     )
                     .optional()?
-                    .is_some();
-                anyhow::ensure!(
-                    lineage_matches_operation,
-                    "typed inverse Change Feed lineage does not match the forward phase operation"
-                );
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "typed inverse Change Feed lineage does not match the forward phase operation"
+                        )
+                    })?;
                 if payload.operation == "phase.update"
                     && payload.fields.contains_key("summaryOverride")
                 {
@@ -833,6 +833,19 @@ where
                         summary_was_changed,
                         "typed inverse Change Feed lineage does not include /summaryOverride"
                     );
+                }
+                // 復元より古い再生は、版や行の照合より先に断る。
+                anyhow::ensure!(
+                    !restore_marker_newer_than(conn, &payload.project_id, forward_sequence)?,
+                    REPLAY_SUPERSEDED_BY_RESTORE
+                );
+                if payload.operation == "phase.create" {
+                    require_version_above_deleted_phase(
+                        conn,
+                        &payload.project_id,
+                        &phase_id,
+                        &payload.fields,
+                    )?;
                 }
             } else if is_replay {
                 require_replay_lineage_in_project(
@@ -1049,6 +1062,38 @@ fn relation_delete(
         chrono::Utc::now().timestamp_millis(),
     )?;
     Ok((relation_id, 0))
+}
+
+/// 画面の Undo／Redo が段階を作り直す時は、直近の削除で消した版より大きい版を求める。
+/// 直近の記録が削除でない時と、消した版が分からない時も断る。
+fn require_version_above_deleted_phase(
+    conn: &Connection,
+    project_id: &str,
+    phase_id: &str,
+    fields: &Map<String, Value>,
+) -> anyhow::Result<()> {
+    let identity = crate::canonical_feed_snapshots::object_key_identity(
+        &json!({"kind": "codex-phase", "phaseId": phase_id}),
+    )?;
+    let deleted_version = conn
+        .query_row(
+            "SELECT event.before_version
+               FROM narrative_change_object_heads head
+               JOIN narrative_change_events event
+                 ON event.project_id = head.project_id AND event.id = head.event_id
+              WHERE head.project_id = ?1 AND head.object_identity = ?2
+                AND event.mutation_kind = 'delete'",
+            params![project_id, identity],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .optional()?
+        .flatten();
+    let requested = optional_i64(fields, "version")?;
+    anyhow::ensure!(
+        matches!((requested, deleted_version), (Some(next), Some(deleted)) if next > deleted),
+        "phase '{phase_id}' version conflict"
+    );
+    Ok(())
 }
 
 fn phase_create(
@@ -2068,6 +2113,9 @@ mod tests {
             })
         };
         let delete = json!({"phaseId": "phase-route", "expectedVersion": 0});
+        // 削除の後の作り直しは、消した版より大きい版を送る。
+        let mut recreate = create.clone();
+        recreate["version"] = json!(1);
         let forward = |operation: &str, fields: &Value| {
             let response = screen_write(&db, mutation("p1", operation, fields.clone()))
                 .expect("forward write");
@@ -2076,12 +2124,12 @@ mod tests {
         let history =
             |operation: &str, origin: NarrativeChangeOrigin, fields: &Value, root: &str| {
                 let payload = typed_replay(mutation("p1", operation, fields.clone()), origin, root);
-                history_write(&db, payload).expect("earlier history step");
+                history_write(&db, payload).expect("earlier history step")
             };
         let created = forward("phase.create", &create);
         let (root, fields) = match (operation, origin) {
             ("phase.create", NarrativeChangeOrigin::Undo) => {
-                (forward("phase.delete", &delete), create.clone())
+                (forward("phase.delete", &delete), recreate.clone())
             }
             ("phase.create", NarrativeChangeOrigin::Redo) => {
                 history(
@@ -2090,7 +2138,7 @@ mod tests {
                     &delete,
                     &created,
                 );
-                (created, create.clone())
+                (created, recreate.clone())
             }
             ("phase.update", NarrativeChangeOrigin::Undo) => (
                 forward("phase.update", &update(0, "After")),
@@ -2109,8 +2157,16 @@ mod tests {
             ("phase.delete", NarrativeChangeOrigin::Undo) => (created, delete.clone()),
             ("phase.delete", NarrativeChangeOrigin::Redo) => {
                 let root = forward("phase.delete", &delete);
-                history("phase.create", NarrativeChangeOrigin::Undo, &create, &root);
-                (root, delete.clone())
+                let restored = history(
+                    "phase.create",
+                    NarrativeChangeOrigin::Undo,
+                    &recreate,
+                    &root,
+                );
+                (
+                    root,
+                    json!({"phaseId": "phase-route", "expectedVersion": restored["version"]}),
+                )
             }
             other => unreachable!("unexpected phase replay {other:?}"),
         };
@@ -2647,17 +2703,19 @@ mod tests {
                 "phase.create",
                 json!({
                     "phaseId": "phase-delete-forward", "entryId": "e1", "label": "Start", "detailOverrides": [],
+                    "version": 1,
                 }),
             ),
             NarrativeChangeOrigin::Undo,
             delete["maintenanceTransactionId"].as_str().unwrap(),
         );
-        agent_codex_mutate_impl(&db, undo_delete).expect("undo deletion by recreating phase");
+        let restored =
+            agent_codex_mutate_impl(&db, undo_delete).expect("undo deletion by recreating phase");
         let redo_delete = typed_replay(
             mutation(
                 "p1",
                 "phase.delete",
-                json!({"phaseId": "phase-delete-forward", "expectedVersion": 0}),
+                json!({"phaseId": "phase-delete-forward", "expectedVersion": restored["version"]}),
             ),
             NarrativeChangeOrigin::Redo,
             delete["maintenanceTransactionId"].as_str().unwrap(),
@@ -2686,6 +2744,7 @@ mod tests {
                 "phase.create",
                 json!({
                     "phaseId": "phase-create-forward", "entryId": "e1", "label": "Again", "detailOverrides": [],
+                    "version": 1,
                 }),
             ),
             NarrativeChangeOrigin::Redo,
@@ -2882,57 +2941,67 @@ mod tests {
                 assert_eq!(phase_replay_state(&db), before, "{origin:?} {operation}");
             };
 
+        // 作り直しは消した版より大きい版を送り、後の削除は返った版を送る。
+        let recreate = |version: i64| {
+            let mut fields = create.clone();
+            fields["version"] = json!(version);
+            fields
+        };
+        let delete_at =
+            |version: &Value| json!({"phaseId": "phase-swap", "expectedVersion": version});
+
         // 段階が無い状態。同じ payload は、正しい来歴なら通る。
         reject(
             NarrativeChangeOrigin::Undo,
             "phase.create",
-            &create,
+            &recreate(1),
             &create_root,
         );
         reject(
             NarrativeChangeOrigin::Redo,
             "phase.create",
-            &create,
+            &recreate(1),
             &delete_root,
         );
-        replay(
+        let restored = replay(
             NarrativeChangeOrigin::Undo,
             "phase.create",
-            &create,
+            &recreate(1),
             &delete_root,
         )
         .expect("undo the deletion");
+        let restored_version = &restored["version"];
         // 段階がある状態。
         reject(
             NarrativeChangeOrigin::Undo,
             "phase.delete",
-            &delete,
+            &delete_at(restored_version),
             &delete_root,
         );
         reject(
             NarrativeChangeOrigin::Redo,
             "phase.delete",
-            &delete,
+            &delete_at(restored_version),
             &create_root,
         );
         replay(
             NarrativeChangeOrigin::Redo,
             "phase.delete",
-            &delete,
+            &delete_at(restored_version),
             &delete_root,
         )
         .expect("redo the deletion");
-        replay(
+        let recreated = replay(
             NarrativeChangeOrigin::Redo,
             "phase.create",
-            &create,
+            &recreate(restored_version.as_i64().expect("version") + 1),
             &create_root,
         )
         .expect("redo the creation");
         replay(
             NarrativeChangeOrigin::Undo,
             "phase.delete",
-            &delete,
+            &delete_at(&recreated["version"]),
             &create_root,
         )
         .expect("undo the creation");
@@ -3227,6 +3296,405 @@ mod tests {
             Ok(())
         })
         .expect("query plan");
+    }
+
+    /// 復元より古い再生を断る文。
+    const SUPERSEDED_BY_RESTORE: &str = "NARRATIVE_CHANGE_FEED_REPLAY_SUPERSEDED_BY_RESTORE: the change being replayed predates a project snapshot restore and can no longer be undone or redone";
+
+    /// 再生の結果。通った時は、拒否の文と並べて読めるように返値を入れる。
+    fn replay_outcome(db: &Database, payload: AgentCodexMutationPayload) -> String {
+        match history_write(db, payload) {
+            Ok(response) => format!("accepted: {response}"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn typed_phase_replay_older_than_a_restore_is_refused_before_version_checks() {
+        use crate::narrative_extraction::change_feed::restore_fixture_tests::restore_marker_count;
+        use crate::project_snapshots::{
+            apply_project_snapshot_restore, build_canonical_restore_plan, create_project_snapshot,
+            ApplyProjectSnapshotRestorePayload, CreateProjectSnapshotPayload, RestoreScope,
+        };
+
+        let db = test_db();
+        db.with_conn(|conn| {
+            crate::narrative_extraction::create_epoch_in_tx(conn, "p1", "manual-rebuild", None)?;
+            conn.execute_batch(
+                "INSERT INTO chat_sessions (id, project_id, title)
+                   VALUES ('session', 'p1', 'Local');",
+            )?;
+            Ok(())
+        })
+        .expect("prepare restore");
+        let create = |id: &str| {
+            json!({
+                "phaseId": id, "entryId": "e1", "label": "Start",
+                "summaryOverride": "冬の章", "detailOverrides": [],
+            })
+        };
+        let recreate = |id: &str, version: i64| {
+            let mut fields = create(id);
+            fields["version"] = json!(version);
+            fields
+        };
+        let delete_at =
+            |id: &str, version: &Value| json!({"phaseId": id, "expectedVersion": version});
+        let forward = |operation: &str, fields: Value| {
+            let response =
+                screen_write(&db, mutation("p1", operation, fields)).expect("forward write");
+            transaction_id(&response)
+        };
+        // kept は復元で内容が戻る。gone は控えの前に消す。back は控えの後に消し、復元で戻る。
+        // same は復元で変わらない（削除して作り直してから控える）。
+        let kept_create = forward("phase.create", create("phase-kept"));
+        forward("phase.create", create("phase-gone"));
+        let gone_delete = forward("phase.delete", delete_at("phase-gone", &json!(0)));
+        forward("phase.create", create("phase-back"));
+        forward("phase.create", create("phase-same"));
+        let same_delete = forward("phase.delete", delete_at("phase-same", &json!(0)));
+        let same_restored = history_write(
+            &db,
+            typed_replay(
+                mutation("p1", "phase.create", recreate("phase-same", 1)),
+                NarrativeChangeOrigin::Undo,
+                &same_delete,
+            ),
+        )
+        .expect("undo the deletion before the snapshot");
+
+        let codex_rows = db
+            .execute(
+                "SELECT 'saved' AS snapshot_id, id AS entry_id, type, name, parent_id, aliases,
+                        excluded_aliases, summary, icon, context_mode, children_budget, notes,
+                        NULL AS body_version_id, created_at, updated_at
+                   FROM codex_entries WHERE project_id = 'p1'",
+                &[],
+                "all",
+            )
+            .expect("capture codex rows");
+        create_project_snapshot(
+            &db,
+            CreateProjectSnapshotPayload {
+                project_id: "p1".into(),
+                snapshot_id: "saved".into(),
+                name: "saved".into(),
+                description: None,
+                created_at: "2026-08-23T00:00:00Z".into(),
+                tree_rows: vec![],
+                codex_rows,
+                snippet_rows: vec![],
+                version_ids: vec![],
+            },
+        )
+        .expect("create snapshot");
+        let kept_update = forward(
+            "phase.update",
+            json!({"phaseId": "phase-kept", "baseVersion": 0, "summaryOverride": "春の章"}),
+        );
+        let back_delete = forward("phase.delete", delete_at("phase-back", &json!(0)));
+        let inserts = db
+            .with_conn(|conn| {
+                let scopes = std::collections::HashSet::from([RestoreScope::Codex]);
+                Ok(build_canonical_restore_plan(conn, "p1", "saved", &scopes)?.inserts)
+            })
+            .expect("restore plan");
+        let restored = apply_project_snapshot_restore(
+            &db,
+            ApplyProjectSnapshotRestorePayload {
+                project_id: "p1".into(),
+                snapshot_id: "saved".into(),
+                session_id: "session".into(),
+                request_id: "restore".into(),
+                scopes: vec![RestoreScope::Codex],
+                inserts,
+            },
+        )
+        .expect("restore");
+        assert!(!restored.no_op);
+        db.with_conn(|conn| {
+            assert_eq!(restore_marker_count(conn, "p1")?, 1);
+            Ok(())
+        })
+        .expect("restore marker");
+
+        let before = phase_replay_state(&db);
+        let row = |id: &str| before.0.iter().find(|row| row.0 == id);
+        // 内容が戻った段階は版が進み、控えの後に消した段階は戻り、控えの前に消した段階は無い。
+        assert!(row("phase-kept").expect("kept row").1 > 1);
+        assert!(row("phase-back").is_some());
+        assert!(row("phase-gone").is_none());
+
+        let outcomes = [
+            // 更新の Undo（復元の前の版）
+            (
+                NarrativeChangeOrigin::Undo,
+                "phase.update",
+                json!({"phaseId": "phase-kept", "baseVersion": 1, "summaryOverride": "冬の章"}),
+                &kept_update,
+            ),
+            // 作成の Undo（復元の前の版）
+            (
+                NarrativeChangeOrigin::Undo,
+                "phase.delete",
+                delete_at("phase-kept", &json!(1)),
+                &kept_create,
+            ),
+            // 削除の Undo（復元で行が戻った段階）
+            (
+                NarrativeChangeOrigin::Undo,
+                "phase.create",
+                recreate("phase-back", 1),
+                &back_delete,
+            ),
+            // 削除の Undo（行が無い段階。版は消した版以下）
+            (
+                NarrativeChangeOrigin::Undo,
+                "phase.create",
+                recreate("phase-gone", 0),
+                &gone_delete,
+            ),
+            // 削除の Redo（復元で行と版が変わらない段階）
+            (
+                NarrativeChangeOrigin::Redo,
+                "phase.delete",
+                delete_at("phase-same", &same_restored["version"]),
+                &same_delete,
+            ),
+        ]
+        .map(|(origin, operation, fields, root)| {
+            replay_outcome(
+                &db,
+                typed_replay(mutation("p1", operation, fields), origin, root),
+            )
+        });
+        assert_eq!(outcomes, [SUPERSEDED_BY_RESTORE; 5]);
+        assert_eq!(phase_replay_state(&db), before);
+    }
+
+    #[test]
+    fn typed_phase_recreate_requires_a_version_above_the_deleted_one() {
+        let db = test_db();
+        let create = json!({
+            "phaseId": "phase-floor", "entryId": "e1", "label": "Start",
+            "summaryOverride": "冬の章", "detailOverrides": [],
+        });
+        screen_write(&db, mutation("p1", "phase.create", create.clone())).expect("create phase");
+        for base_version in [0, 1] {
+            screen_write(
+                &db,
+                mutation(
+                    "p1",
+                    "phase.update",
+                    json!({"phaseId": "phase-floor", "baseVersion": base_version, "label": "Edited"}),
+                ),
+            )
+            .expect("update phase");
+        }
+        let deleted = screen_write(
+            &db,
+            mutation(
+                "p1",
+                "phase.delete",
+                json!({"phaseId": "phase-floor", "expectedVersion": 2}),
+            ),
+        )
+        .expect("delete phase");
+        let root = transaction_id(&deleted);
+        let recreate = |version: Value| {
+            let mut fields = create.clone();
+            fields["version"] = version;
+            typed_replay(
+                mutation("p1", "phase.create", fields),
+                NarrativeChangeOrigin::Undo,
+                &root,
+            )
+        };
+
+        // 同じ版、小さい版、null、省略は断る。
+        let before = phase_replay_state(&db);
+        let omitted = typed_replay(
+            mutation("p1", "phase.create", create.clone()),
+            NarrativeChangeOrigin::Undo,
+            &root,
+        );
+        let outcomes = [
+            recreate(json!(2)),
+            recreate(json!(1)),
+            recreate(json!(0)),
+            recreate(Value::Null),
+            omitted,
+        ]
+        .map(|payload| replay_outcome(&db, payload));
+        assert_eq!(outcomes, ["phase 'phase-floor' version conflict"; 5]);
+        assert_eq!(phase_replay_state(&db), before);
+
+        // 1 大きい版は通り、版が前へ進む。同じ要求の再送は同じ結果を返す。
+        let accepted = recreate(json!(3));
+        let first = history_write(&db, accepted.clone()).expect("one above the deleted version");
+        let first_version = first["version"].as_i64().expect("version");
+        assert!(first_version > 2);
+        let mut retry = accepted;
+        retry.undo_journal_id = Some(uuid::Uuid::new_v4().to_string());
+        assert_eq!(
+            history_write(&db, retry).expect("retry the same request"),
+            first
+        );
+
+        // 2 大きい版も通る。
+        history_write(
+            &db,
+            typed_replay(
+                mutation(
+                    "p1",
+                    "phase.delete",
+                    json!({"phaseId": "phase-floor", "expectedVersion": first_version}),
+                ),
+                NarrativeChangeOrigin::Redo,
+                &root,
+            ),
+        )
+        .expect("redo the deletion");
+        history_write(&db, recreate(json!(first_version + 2)))
+            .expect("two above the deleted version");
+    }
+
+    #[test]
+    fn typed_phase_recreate_is_refused_without_a_usable_delete_record() {
+        let db = test_db();
+        let create = |id: &str| json!({"phaseId": id, "entryId": "e1", "label": "Start", "detailOverrides": []});
+        let forward = |operation: &str, fields: Value| {
+            let response =
+                screen_write(&db, mutation("p1", operation, fields)).expect("forward write");
+            transaction_id(&response)
+        };
+        let delete =
+            |id: &str| forward("phase.delete", json!({"phaseId": id, "expectedVersion": 0}));
+        let recreate = |id: &str, version: i64, origin: NarrativeChangeOrigin, root: &str| {
+            let mut fields = create(id);
+            fields["version"] = json!(version);
+            typed_replay(mutation("p1", "phase.create", fields), origin, root)
+        };
+        let set_deleted_version = |id: &str, version: Option<i64>| {
+            db.with_conn(|conn| {
+                Ok(conn.execute(
+                    "UPDATE narrative_change_events SET before_version = ?1
+                      WHERE project_id = 'p1' AND mutation_kind = 'delete'
+                        AND json_extract(object_key_json, '$.phaseId') = ?2",
+                    params![version, id],
+                )?)
+            })
+            .expect("rewrite the delete record")
+        };
+
+        // 段階が残っていて、直近の記録が削除でない。
+        let live_create = forward("phase.create", create("phase-live"));
+        // 削除の記録の版が NULL。
+        forward("phase.create", create("phase-null"));
+        let null_delete = delete("phase-null");
+        assert_eq!(set_deleted_version("phase-null", None), 1);
+        // 削除の記録の版が i64 の最大。
+        forward("phase.create", create("phase-max"));
+        let max_delete = delete("phase-max");
+        assert_eq!(set_deleted_version("phase-max", Some(i64::MAX)), 1);
+
+        let before = phase_replay_state(&db);
+        let outcomes = [
+            recreate("phase-live", 5, NarrativeChangeOrigin::Redo, &live_create),
+            recreate("phase-null", 5, NarrativeChangeOrigin::Undo, &null_delete),
+            recreate("phase-max", 5, NarrativeChangeOrigin::Undo, &max_delete),
+            recreate(
+                "phase-max",
+                i64::MAX,
+                NarrativeChangeOrigin::Undo,
+                &max_delete,
+            ),
+        ]
+        .map(|payload| replay_outcome(&db, payload));
+        assert_eq!(
+            outcomes,
+            [
+                "phase 'phase-live' version conflict",
+                "phase 'phase-null' version conflict",
+                "phase 'phase-max' version conflict",
+                "phase 'phase-max' version conflict",
+            ]
+        );
+        assert_eq!(phase_replay_state(&db), before);
+    }
+
+    #[test]
+    fn typed_phase_recreate_floor_follows_the_latest_delete() {
+        let db = test_db();
+        let create = json!({
+            "phaseId": "phase-cycle", "entryId": "e1", "label": "Start", "detailOverrides": [],
+        });
+        screen_write(&db, mutation("p1", "phase.create", create.clone())).expect("create phase");
+        let deleted = screen_write(
+            &db,
+            mutation(
+                "p1",
+                "phase.delete",
+                json!({"phaseId": "phase-cycle", "expectedVersion": 0}),
+            ),
+        )
+        .expect("delete phase");
+        let root = transaction_id(&deleted);
+        let recreate = |version: i64| {
+            let mut fields = create.clone();
+            fields["version"] = json!(version);
+            typed_replay(
+                mutation("p1", "phase.create", fields),
+                NarrativeChangeOrigin::Undo,
+                &root,
+            )
+        };
+        let first = history_write(&db, recreate(1)).expect("first undo of the deletion");
+        let first_version = first["version"].as_i64().expect("version");
+        // 作り直しの版は記録の末尾まで進むので、二周目の下限は元の削除より大きい。
+        assert!(first_version > 1);
+        history_write(
+            &db,
+            typed_replay(
+                mutation(
+                    "p1",
+                    "phase.delete",
+                    json!({"phaseId": "phase-cycle", "expectedVersion": first_version}),
+                ),
+                NarrativeChangeOrigin::Redo,
+                &root,
+            ),
+        )
+        .expect("redo the deletion");
+
+        // 元の削除の版の次では足りず、直近の削除で消した版より大きい版が要る。
+        let before = phase_replay_state(&db);
+        let outcomes =
+            [recreate(1), recreate(first_version)].map(|payload| replay_outcome(&db, payload));
+        assert_eq!(outcomes, ["phase 'phase-cycle' version conflict"; 2]);
+        assert_eq!(phase_replay_state(&db), before);
+        history_write(&db, recreate(first_version + 1)).expect("above the latest deleted version");
+    }
+
+    #[test]
+    fn screen_phase_create_reuses_a_deleted_id_without_a_version() {
+        let db = test_db();
+        let create = json!({
+            "phaseId": "phase-reuse", "entryId": "e1", "label": "Start", "detailOverrides": [],
+        });
+        screen_write(&db, mutation("p1", "phase.create", create.clone())).expect("create phase");
+        screen_write(
+            &db,
+            mutation(
+                "p1",
+                "phase.delete",
+                json!({"phaseId": "phase-reuse", "expectedVersion": 0}),
+            ),
+        )
+        .expect("delete phase");
+        let reused = screen_write(&db, mutation("p1", "phase.create", create))
+            .expect("a normal create has no version floor");
+        assert_eq!(reused["version"], 0);
     }
 
     fn assert_phase_id_taken(phase_id: &str) -> anyhow::Result<()> {

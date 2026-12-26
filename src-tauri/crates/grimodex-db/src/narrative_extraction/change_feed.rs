@@ -453,9 +453,12 @@ fn latest_restore_sequence(
     Ok(None)
 }
 
+/// The refusal of a replay that is older than a snapshot restore.
+pub(crate) const REPLAY_SUPERSEDED_BY_RESTORE: &str = "NARRATIVE_CHANGE_FEED_REPLAY_SUPERSEDED_BY_RESTORE: the change being replayed predates a project snapshot restore and can no longer be undone or redone";
+
 /// True when the project has a snapshot restore whose canonical sequence is
 /// strictly newer than `sequence` (see `latest_restore_marker_sequence`).
-fn restore_marker_newer_than(
+pub(crate) fn restore_marker_newer_than(
     conn: &Connection,
     project_id: &str,
     sequence: i64,
@@ -3324,7 +3327,7 @@ fn append_narrative_change_transaction_with_mode_in_tx(
             )?;
             anyhow::ensure!(
                 !restore_marker_newer_than(conn, &input.project_id, root_sequence)?,
-                "NARRATIVE_CHANGE_FEED_REPLAY_SUPERSEDED_BY_RESTORE: the change being replayed predates a project snapshot restore and can no longer be undone or redone"
+                REPLAY_SUPERSEDED_BY_RESTORE
             );
         }
     }
