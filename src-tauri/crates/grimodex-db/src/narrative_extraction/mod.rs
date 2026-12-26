@@ -108,6 +108,7 @@ pub use nir1_change_review_read::{
     Nir1ChangeReviewObjectChange, Nir1ChangeReviewRead, Nir1ChangeReviewResult, ObjectChange,
     CHANGE_REVIEW_PRIOR_SCAN_MAX,
 };
+pub use nir1_entity_relation::bulk_confirm::read_nir1_entity_relation_bulk_review_list;
 pub use nir1_entity_relation::{
     evaluate_nir1_entity_relation_disclosure, find_nir1_entity_relation_revision_run,
     nir1_entity_relation_revision_current_read_for_renderer,
@@ -813,6 +814,20 @@ pub fn narrative_extraction_get_run_review_bundle(
     payload: RunRefPayload,
 ) -> anyhow::Result<Value> {
     repository::get_run_review_bundle(db, payload.run_id, payload.project_id)
+}
+
+/// Removes one D4 proposal that can no longer be read. Whether it is
+/// unreadable is judged again inside the write transaction.
+///
+/// Human operation only: it records a Human origin, so no automated path (AI,
+/// MCP, background work) may call it. The caller is pinned by
+/// `d4_discard_is_called_only_from_this_entry`.
+pub fn narrative_extraction_discard_unreadable_d4_proposal(
+    db: &Database,
+    project_id: String,
+    proposal_id: String,
+) -> anyhow::Result<Value> {
+    repository::discard_unreadable_d4_proposal(db, project_id, proposal_id)
 }
 
 pub fn narrative_extraction_append_revision(

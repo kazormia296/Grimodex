@@ -6,6 +6,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { Editor, type TiptapEditorHTMLElement } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
@@ -311,6 +312,13 @@ let manualAutoRequests: Pick<
 let autoGate: ReturnType<typeof deferred> | null;
 let bodyReadGate: ReturnType<typeof deferred> | null;
 let loseAutoReply: boolean;
+// 版を見る試験だけが配列にする。null の時は版の読み書きに応えない（今までどおり）。
+let revisions: { content: string; snapshotType: string }[] | null;
+let revisionFault: boolean;
+let revisionGate: ReturnType<typeof deferred> | null;
+/** 場面の行の未配置ビートの列。 */
+let storedBeats: string;
+let bodyReadFault: boolean;
 
 async function applyExternalRow(payload: SaveSceneBodyBundlePayload) {
   const { origin, baseVersion } = payload;
@@ -479,8 +487,33 @@ function installBridge() {
           dbTransactionCount: 1,
         });
       }
+      if (cmd === "revision_create" && revisions) {
+        const { content, snapshotType } = args?.payload as {
+          content: string;
+          snapshotType: string;
+        };
+        expect(args?.payload).toMatchObject({
+          projectId: PROJECT,
+          entityType: "scene",
+          entityId: SCENE,
+        });
+        if (revisionGate) await revisionGate.promise;
+        if (revisionFault) return failure("revision write failed");
+        const created = revisions.at(-1)?.content !== content;
+        if (created) revisions.push({ content, snapshotType });
+        return success({
+          created,
+          id: `revision-${revisions.length}`,
+          versionNumber: revisions.length,
+          createdAt: DATE,
+        });
+      }
       if (cmd === "db_execute") {
         const { sql, params } = args as { sql: string; params: unknown[] };
+        if (sql.includes('from "content_versions"') && revisions) {
+          const latest = revisions.at(-1);
+          return success({ rows: latest ? [[latest.content]] : [] });
+        }
         if (params.includes(DEFERRAL_KEY)) {
           if (sql.startsWith('insert into "project_settings"')) {
             expect(params.slice(0, 3)).toEqual([PROJECT, DEFERRAL_KEY, "1"]);
@@ -593,11 +626,12 @@ function installBridge() {
             bodyReads++;
             const { content, version } = body;
             if (bodyReads === 1 && bodyReadGate) await bodyReadGate.promise;
+            if (bodyReadFault) return failure("body read failed");
             return success({
               rows: [
                 {
                   content,
-                  unplacedBeatsDoc: "[]",
+                  unplacedBeatsDoc: storedBeats,
                   projectId: PROJECT,
                   version,
                 },
@@ -614,7 +648,7 @@ function installBridge() {
                 {
                   version: body.version,
                   content: body.content,
-                  unplacedBeatsDoc: "[]",
+                  unplacedBeatsDoc: storedBeats,
                   sourceUri: null,
                   updatedAt: body.updatedAt,
                 },
@@ -778,6 +812,10 @@ beforeEach(() => {
   manualAutoRequests = [];
   autoGate = bodyReadGate = null;
   loseAutoReply = false;
+  revisions = revisionGate = null;
+  revisionFault = false;
+  storedBeats = "[]";
+  bodyReadFault = false;
   mode = "insert";
   acceptFault = saveFault = "none";
   bodySaveGate = null;
@@ -864,6 +902,7 @@ afterEach(async () => {
     revertGate?.release();
     autoGate?.release();
     bodyReadGate?.release();
+    revisionGate?.release();
     await awaitAllPendingSceneWrites().catch(() => {});
   });
   resetRenderer();
@@ -3097,6 +3136,398 @@ describe("作者の本文提案の反映", () => {
     expect(body.content).toContain(ORIGINAL);
     expect(body.content).toContain(PROPOSAL);
   }, 20_000);
+});
+
+// 読込みか保存の時と同じ本文に打って戻した画面は、帯の「保持」で打っていないに数える。
+describe("打って戻した場面の帯の「保持」", () => {
+  const OUTSIDE = "外で書いた文。";
+  const editor = () => useEditorStore.getState().editor!;
+  const conflicts = () => useExternalWriteStore.getState().conflicts;
+  const shownJson = () => JSON.stringify(editor().getJSON());
+  const manualRevisions = () =>
+    revisions!
+      .filter(({ snapshotType }) => snapshotType === "manual")
+      .map(({ content }) => content);
+  const end = () => editor().state.doc.content.size - 1;
+  const typeChar = () =>
+    act(() => {
+      editor().commands.insertContentAt(end(), "字");
+    });
+  const eraseChar = () =>
+    act(() => {
+      editor().commands.deleteRange({ from: end() - 1, to: end() });
+    });
+  const writeOutside = () => {
+    body = { ...body, content: paragraph(OUTSIDE), version: body.version + 1 };
+  };
+  const showBanner = () =>
+    act(() => {
+      useExternalWriteStore.getState().pushConflict({
+        documentKey: treeDocumentKey(SCENE),
+        sceneId: SCENE,
+        domain: "editor",
+        opType: "scene.update",
+        entityId: SCENE,
+      });
+    });
+  const keepButton = () =>
+    screen.getByRole("button", { name: i18next.t("externalWrite.keepMine") });
+  const keep = () =>
+    act(async () => {
+      fireEvent.click(keepButton());
+    });
+  const reloaded = () =>
+    waitFor(() => {
+      expect(editorBody()?.textContent).toBe(OUTSIDE);
+      expect(conflicts()).toHaveLength(0);
+    });
+
+  beforeEach(() => {
+    harness.autoSaveDelay = 60_000;
+    staging = null;
+    revisions = [];
+  });
+
+  async function openAndTypeThenErase() {
+    render(<Workspace />);
+    await openScene(ORIGINAL, false);
+    await typeChar();
+    await eraseChar();
+    expect(editorBody()?.textContent).toBe(ORIGINAL);
+  }
+
+  it("打って戻した画面は、画面の文を版に 1 つ残して外の本文を読み直し、保存しない", async () => {
+    await openAndTypeThenErase();
+    const shown = shownJson();
+    writeOutside();
+    await showBanner();
+    bodyReads = 0;
+    bodyReadGate = deferred();
+    await keep();
+    // 読込みが終わるまで帯は残る。
+    expect(conflicts()).toHaveLength(1);
+    await act(async () => bodyReadGate!.release());
+    await reloaded();
+    await act(flushAllAutoSaves);
+    expect(saves).toHaveLength(0);
+    expect(body.content).toBe(paragraph(OUTSIDE));
+    expect(manualRevisions()).toEqual([shown]);
+    expect(
+      useEditorSessionStore.getState().isDocumentDirty(treeDocumentKey(SCENE)),
+    ).toBe(false);
+  }, 20_000);
+
+  it("自動保存が外の版で拒まれた後も、打って戻した画面は読み直す", async () => {
+    harness.autoSaveDelay = 50;
+    render(<Workspace />);
+    await openScene(ORIGINAL, false);
+    writeOutside();
+    await typeChar();
+    await eraseChar();
+    await waitFor(() =>
+      expect(saves).toEqual([
+        expect.objectContaining({ result: "version conflict" }),
+      ]),
+    );
+    const shown = shownJson();
+    await showBanner();
+    await keep();
+    await reloaded();
+    expect(manualRevisions()).toEqual([shown]);
+    expect(body.content).toBe(paragraph(OUTSIDE));
+  }, 20_000);
+
+  it("保存した本文へ打って戻した画面も、打っていないに数える", async () => {
+    await openAndTypeThenErase();
+    await typeChar();
+    await act(flushAllAutoSaves);
+    await typeChar();
+    await eraseChar();
+    const shown = shownJson();
+    writeOutside();
+    await showBanner();
+    await keep();
+    await reloaded();
+    expect(manualRevisions()).toEqual([shown]);
+  }, 20_000);
+
+  it("保存で伏線の版が画面へ入った後も、打って戻した画面は打っていないに数える", async () => {
+    const markVersions = () => {
+      const found: unknown[] = [];
+      editor().state.doc.descendants((node) => {
+        for (const mark of node.marks) {
+          if (mark.type.name === "foreshadowPayoff")
+            found.push(mark.attrs.baseVersion);
+        }
+      });
+      return found;
+    };
+    foreshadowVersion = 3;
+    await openAndTypeThenErase();
+    await typeChar();
+    savedForeshadows = [{ id: "foreshadow-1", version: 4 }];
+    // 保存を 1 回だけ通す。版の取込みが予約する追従の保存は、まだ走っていない。
+    await act(() => registry.saveDocument(treeDocumentKey(SCENE)));
+    expect(saves).toEqual([expect.objectContaining({ result: "saved" })]);
+    await waitFor(() => expect(markVersions()).toEqual([4]));
+    await typeChar();
+    await eraseChar();
+    const shown = shownJson();
+    writeOutside();
+    await showBanner();
+    await keep();
+    await reloaded();
+    expect(manualRevisions()).toEqual([shown]);
+  }, 20_000);
+
+  it("打ったままの画面は、今までどおり打った文を保存する", async () => {
+    render(<Workspace />);
+    await openScene(ORIGINAL, false);
+    await typeChar();
+    writeOutside();
+    await showBanner();
+    await keep();
+    expect(conflicts()).toHaveLength(0);
+    await act(flushAllAutoSaves);
+    expect(body.content).toContain(`${ORIGINAL}字`);
+    expect(manualRevisions()).toEqual([]);
+  }, 20_000);
+
+  it("打った分を保存した後に読込み時の本文へ戻した画面は、打った後の扱いのままにする", async () => {
+    render(<Workspace />);
+    await openScene(ORIGINAL, false);
+    await typeChar();
+    await act(flushAllAutoSaves);
+    await eraseChar();
+    writeOutside();
+    await showBanner();
+    await keep();
+    await act(flushAllAutoSaves);
+    expect(body.content).toContain(ORIGINAL);
+    expect(body.content).not.toContain(OUTSIDE);
+    expect(manualRevisions()).toEqual([]);
+  }, 20_000);
+
+  it("版を残せない時は読み直さず、帯と画面の文を残す", async () => {
+    await openAndTypeThenErase();
+    revisionFault = true;
+    writeOutside();
+    await showBanner();
+    await keep();
+    await waitFor(() => expect(harness.toastError).toHaveBeenCalled());
+    expect(conflicts()).toHaveLength(1);
+    expect(editorBody()?.textContent).toBe(ORIGINAL);
+    expect(body.content).toBe(paragraph(OUTSIDE));
+  }, 20_000);
+
+  it("最新の版が画面と同じ文なら、版を増やさずに読み直す", async () => {
+    await openAndTypeThenErase();
+    const latest = { content: shownJson(), snapshotType: "auto" };
+    revisions = [latest];
+    writeOutside();
+    await showBanner();
+    await keep();
+    await reloaded();
+    expect(revisions).toEqual([latest]);
+  }, 20_000);
+
+  it("読み直しに失敗した時は帯を残し、画面の文を保存しない", async () => {
+    await openAndTypeThenErase();
+    const shown = shownJson();
+    writeOutside();
+    await showBanner();
+    bodyReads = 0;
+    bodyReadFault = true;
+    await keep();
+    await waitFor(() => expect(bodyReads).toBeGreaterThan(0));
+    await act(flushAllAutoSaves);
+    expect(conflicts()).toHaveLength(1);
+    expect(editorBody()?.textContent).toBe(ORIGINAL);
+    expect(manualRevisions()).toEqual([shown]);
+    expect(saves).toHaveLength(0);
+    expect(body.content).toBe(paragraph(OUTSIDE));
+  }, 20_000);
+
+  it("版を書く間に打った文は残し、読み直さない", async () => {
+    await openAndTypeThenErase();
+    revisionGate = deferred();
+    writeOutside();
+    await showBanner();
+    bodyReads = 0;
+    await keep();
+    await typeChar();
+    await act(async () => revisionGate!.release());
+    await waitFor(() => expect(keepButton()).toBeEnabled());
+    expect(editorBody()?.textContent).toBe(`${ORIGINAL}字`);
+    expect(conflicts()).toHaveLength(1);
+    expect(bodyReads).toBe(0);
+  }, 20_000);
+
+  it("未配置ビートのある場面も、ビートを変えていなければ読み直す", async () => {
+    storedBeats = JSON.stringify([
+      {
+        id: "beat-stored",
+        beatType: "free",
+        pov: null,
+        collapsed: false,
+        content: [{ type: "text", text: "ビート" }],
+      },
+    ]);
+    await openAndTypeThenErase();
+    writeOutside();
+    await showBanner();
+    await keep();
+    await reloaded();
+    expect(useUnplacedBeatsStore.getState().getBeats(SCENE)).toHaveLength(1);
+  }, 20_000);
+
+  it("未配置ビートも変えた画面は、打った後の扱いのままにする", async () => {
+    await openAndTypeThenErase();
+    act(() => {
+      useUnplacedBeatsStore.getState().addBeat(SCENE, {
+        id: "beat-new",
+        beatType: "free",
+        pov: null,
+        collapsed: false,
+        content: [],
+      });
+    });
+    writeOutside();
+    await showBanner();
+    await keep();
+    expect(conflicts()).toHaveLength(0);
+    expect(manualRevisions()).toEqual([]);
+  }, 20_000);
+
+  it("日本語の変換中は、打った後の扱いのままにする", async () => {
+    await openAndTypeThenErase();
+    vi.spyOn(editor().view, "composing", "get").mockReturnValue(true);
+    writeOutside();
+    await showBanner();
+    await keep();
+    expect(conflicts()).toHaveLength(0);
+    expect(manualRevisions()).toEqual([]);
+  }, 20_000);
+
+  // 読み直しは同じ場面の全画面に効くので、相手の未保存の文がある時はしない。
+  it.each(["保持の前", "版を書く間"] as const)(
+    "分割の相手に未保存の文がある時は読み直さず、相手の文を残す（相手が打つのは%s）",
+    async (timing) => {
+      const peerText = "相手の文。";
+      const paneBody = (i: number) =>
+        screen
+          .getByTestId(`pane-${i}`)
+          .querySelector<TiptapEditorHTMLElement>(".tiptap.ProseMirror")!;
+      const paneEnd = (i: number) =>
+        paneBody(i).editor!.state.doc.content.size - 1;
+      const typeIn = (i: number, text: string) =>
+        act(() => {
+          paneBody(i).editor!.commands.insertContentAt(paneEnd(i), text);
+        });
+      const paneKeep = () =>
+        within(screen.getByTestId("pane-0")).getByRole("button", {
+          name: i18next.t("externalWrite.keepMine"),
+        });
+      // 写しは描画の枠でまとめて届き、読み直しは非同期なので、少し待つ。
+      const later = () => new Promise((resolve) => setTimeout(resolve, 100));
+      const tab = {
+        nodeId: SCENE,
+        contentType: "scene",
+        isPreview: false,
+      } as const;
+      vi.spyOn(tabGroups, "repairTabGroups").mockImplementation(
+        (_, next) => next,
+      );
+      useTabStore.setState({
+        tabs: [tab],
+        activeTabId: SCENE,
+        secondaryTabs: [tab],
+        secondaryActiveTabId: SCENE,
+        secondaryGroupOpen: true,
+        activeGroupIndex: 0,
+      });
+      render(
+        <>
+          {([0, 1] as const).map((i) => (
+            <div key={i} data-testid={`pane-${i}`}>
+              <EditorPane
+                nodeId={SCENE}
+                groupIndex={i}
+                contentType="scene"
+                inputProjectionAuthority="workspace"
+                onFocus={() => {}}
+              />
+            </div>
+          ))}
+        </>,
+      );
+      await waitFor(() => {
+        for (const i of [0, 1]) {
+          expect(paneBody(i).textContent).toBe(ORIGINAL);
+          expect(paneBody(i).getAttribute("contenteditable")).toBe("true");
+        }
+      });
+      await act(async () => proposalGate.release());
+
+      await typeIn(0, "字");
+      await waitFor(() =>
+        expect(paneBody(1).textContent).toBe(`${ORIGINAL}字`),
+      );
+      const eraseInA = () =>
+        act(() => {
+          paneBody(0).editor!.commands.deleteRange({
+            from: paneEnd(0) - 1,
+            to: paneEnd(0),
+          });
+        });
+      let peerShown = `${ORIGINAL}字${peerText}`;
+      if (timing === "保持の前") {
+        await typeIn(1, peerText);
+        await act(later);
+        await eraseInA();
+      } else {
+        await eraseInA();
+        await waitFor(() => expect(paneBody(1).textContent).toBe(ORIGINAL));
+        peerShown = `${ORIGINAL}${peerText}`;
+        revisionGate = deferred();
+      }
+      expect(paneBody(0).textContent).toBe(ORIGINAL);
+      expect(
+        useEditorSessionStore.getState().dirtyEditorInstances[
+          encodeDocumentKey(treeDocumentKey(SCENE))
+        ]?.size,
+      ).toBe(timing === "保持の前" ? 2 : 1);
+
+      writeOutside();
+      await showBanner();
+      bodyReads = 0;
+      await act(async () => {
+        fireEvent.click(paneKeep());
+      });
+      if (timing === "版を書く間") {
+        await typeIn(1, peerText);
+        await act(async () => revisionGate!.release());
+      }
+      await act(later);
+
+      expect(paneBody(1).textContent).toBe(peerShown);
+      expect(bodyReads).toBe(0);
+      if (timing === "保持の前") {
+        // 従来の保持：画面の文を残す。版は作らない。
+        expect(conflicts()).toHaveLength(0);
+        expect(manualRevisions()).toEqual([]);
+        // 保持の保存の後も、相手の文は画面に残る（相手の保存は版が古いので拒まれる）。
+        await act(() => flushAllAutoSaves().catch(() => {}));
+        expect(body.content).not.toContain(OUTSIDE);
+        expect(paneBody(1).textContent).toBe(peerShown);
+      } else {
+        // 版の後の 2 回目の判定：読み直さず、帯を残す。
+        expect(conflicts()).toHaveLength(1);
+        expect(paneKeep()).toBeEnabled();
+      }
+    },
+    20_000,
+  );
 });
 
 describe("確定の後の取り消し", () => {

@@ -16,6 +16,11 @@ import {
   checkAgentRunEntry,
   runAgentRunHistoryCut,
 } from "./agentRunInterruptionEntry";
+import {
+  editDeletionSettled,
+  trackEditDeletion,
+} from "./chatPendingEditDeletion";
+import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 
 interface ChatPersistenceRepository {
   addMessage: (
@@ -54,6 +59,27 @@ interface ChatPersistenceRuntime {
   parseMentionedSceneIds: (
     metadata: string | null | undefined,
   ) => string[] | undefined;
+}
+
+/** 削除できた行を一覧から外す。待つ間の読込みで一覧に入った分も含める。 */
+function withRowsRemoved(
+  current: ChatMessage[],
+  deletedIds: ReadonlySet<string>,
+): ChatMessage[] {
+  const kept = current.filter((row) => !deletedIds.has(row.id));
+  return kept.length === current.length ? current : kept;
+}
+
+/** 一覧から外した行のうち、今の一覧に無いものを元の位置へ出す。 */
+function withRowsShownAgain(
+  current: ChatMessage[],
+  removed: ChatMessage[],
+  index: number,
+): ChatMessage[] {
+  const shown = new Set(current.map((row) => row.id));
+  const missing = removed.filter((row) => !shown.has(row.id));
+  if (missing.length === 0) return current;
+  return [...current.slice(0, index), ...missing, ...current.slice(index)];
 }
 
 export function createChatPersistenceStoreActions(
@@ -114,6 +140,9 @@ export function createChatPersistenceStoreActions(
         toast.info(i18next.t("profileEgress.chat.abAdoptClosed"));
         return false;
       }
+      // 「編集して送る」の削除が終わる前は、行を足さない。
+      const deletion = editDeletionSettled(get);
+      if (deletion && !(await deletion)) return false;
       // A/B ダイアログはスコープを変えずに開くため、ensureSession は現在のスコープ
       // (scene/folder/project/codex/snippet) に対応する正しいセッションを返す。
       const sessionId = await get().ensureSession();
@@ -330,14 +359,33 @@ export function createChatPersistenceStoreActions(
         .slice(index)
         .filter((candidate) => candidate.role !== "system");
       if (activeSessionId) {
-        // The rows leave the list at once; a failed deletion is not silent
-        // (K3/2 "D の扱い": they come back on the next load).
-        repository
-          .deleteMessages(toDelete.map((candidate) => candidate.id))
-          .catch((error) => {
+        // 行は先に一覧から外す。次の送信はこの削除の成功を待つ。失敗は知らせて、
+        // 同じ会話を開いていれば外した行を一覧に出し直す（K3/2 "D の扱い"）。
+        const workspacePath = getCurrentWorkspaceIdentity()?.path;
+        const removed = messages.slice(index);
+        const deletedIds = new Set(toDelete.map((candidate) => candidate.id));
+        const deletion = repository.deleteMessages([...deletedIds]).then(
+          () => {
+            set((state) => ({
+              messages: withRowsRemoved(state.messages, deletedIds),
+            }));
+            return true;
+          },
+          (error: unknown) => {
             runtime.notifyDeleteFailure();
             runtime.reportError("editUserMessage", error);
-          });
+            if (
+              get().activeSessionId === activeSessionId &&
+              getCurrentWorkspaceIdentity()?.path === workspacePath
+            ) {
+              set((state) => ({
+                messages: withRowsShownAgain(state.messages, removed, index),
+              }));
+            }
+            return false;
+          },
+        );
+        trackEditDeletion(get, activeSessionId, deletion);
       }
       set({ messages: messages.slice(0, index) });
       return mentionedSceneIds ? { content, mentionedSceneIds } : { content };

@@ -39,6 +39,7 @@ const h = vi.hoisted(() => ({
       endpointId: undefined,
     }),
   ),
+  aiSettings: { model: "m" } as { model?: string } | undefined,
   nodes: [{ id: "s1", nodeType: "scene", parentId: null }] as {
     id: string;
     nodeType: string;
@@ -65,7 +66,7 @@ vi.mock("@/features/tree/treeStore", () => {
   };
 });
 vi.mock("@/features/chat/store", () => ({
-  useAiSettingsStore: { getState: () => ({ settings: { model: "m" } }) },
+  useAiSettingsStore: { getState: () => ({ settings: h.aiSettings }) },
 }));
 vi.mock("@/features/settings/settingsStore", () => ({
   useSettingsStore: {
@@ -177,6 +178,7 @@ function singleDone(e: { annotation_count?: number; from_cache?: boolean }) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  h.aiSettings = { model: "m" };
   h.getNode.mockResolvedValue(undefined);
   h.blockIfPolicyOff.mockReturnValue(false);
   h.blockIfUnlicensed.mockReturnValue(false);
@@ -212,6 +214,14 @@ beforeEach(() => {
     sceneText: "t",
     inputHash: "h",
   });
+});
+
+it("uses an empty model before settings load and keeps the saved model", async () => {
+  const { commonParams } = await import("./runners/shared");
+  h.aiSettings = undefined;
+  expect(commonParams().model).toBe("");
+  h.aiSettings = { model: "saved-model" };
+  expect(commonParams().model).toBe("saved-model");
 });
 
 it.each([

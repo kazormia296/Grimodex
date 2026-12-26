@@ -449,7 +449,7 @@ describe("own-data-read ledger (K3/2 区分の構成)", () => {
     }
   });
 
-  it("holds the seven NIR commands in nir1-publication and the six local generation commands in nir1-restricted-only", () => {
+  it("holds the eight NIR commands in nir1-publication and the six local generation commands in nir1-restricted-only", () => {
     const ledgers = d2aRouteLedgersForTest();
     expect([...ledgers.nir1Publication].sort()).toEqual(
       [
@@ -457,6 +457,7 @@ describe("own-data-read ledger (K3/2 区分の構成)", () => {
         "related_scenes_continue",
         "related_scenes_graph_continue",
         "nir1_evidence_qualify",
+        "nir1_entity_relation_bulk_review_list",
         "nir1_entity_relation_revision_read",
         "nir1_entity_relation_revision_read_current",
         "nir1_entity_relation_revision_restore",

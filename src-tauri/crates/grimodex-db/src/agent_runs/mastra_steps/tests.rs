@@ -203,6 +203,8 @@ fn both_verbs_require_live_m_admission_and_writes_reject_foreign_message_ids() {
         let saved = message_write(
             &db,
             MessageWriteCommand::Save {
+                run_id: None,
+                turn_id: None,
                 messages: vec![MemoryMessageInput {
                     id: first.sdk_message_id.clone(),
                     thread_id: session.into(),
@@ -351,6 +353,8 @@ fn normal_sdk_history_digests_a_failed_tool_output_without_rewriting_its_inputs(
     message_write(
         &db,
         MessageWriteCommand::Save {
+            run_id: None,
+            turn_id: None,
             messages: vec![MemoryMessageInput {
                 id: "ordinary".into(),
                 thread_id: "s".into(),
