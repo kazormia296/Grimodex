@@ -399,7 +399,7 @@ jobs:
         with:
           toolchain: 1.100.0
 
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || github.ref_type == 'tag'
         with:
           # The impact-selected suites also build and test the N-API crate
@@ -1290,7 +1290,7 @@ jobs:
         with:
           toolchain: 1.100.0
 
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         if: steps.product-journey-impact.outputs.should_run == 'true'
         with:
           workspaces: |
@@ -1397,7 +1397,7 @@ jobs:
         with:
           toolchain: 1.100.0
 
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           workspaces: src-tauri
           key: electron-product-journeys-c2zc
@@ -1679,7 +1679,7 @@ jobs:
         with:
           toolchain: 1.100.0
 
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           workspaces: src-tauri
           key: ime-windows-atomic
@@ -1837,7 +1837,7 @@ jobs:
           toolchain: 1.100.0
 
       - name: Cache Rust builds on macOS
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           workspaces: src-tauri
           key: mcp-macos-profile-lease
@@ -1910,7 +1910,7 @@ jobs:
           toolchain: 1.100.0
           components: clippy
 
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           workspaces: |
             src-tauri
@@ -2069,7 +2069,7 @@ jobs:
           toolchain: 1.100.0
           components: clippy
 
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           workspaces: src-tauri
           key: ${{ matrix.shard }}
@@ -2287,7 +2287,7 @@ jobs:
         with:
           toolchain: 1.100.0
 
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           workspaces: src-tauri
 
@@ -2398,7 +2398,7 @@ jobs:
         with:
           toolchain: 1.100.0
 
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           workspaces: |
             src-tauri
