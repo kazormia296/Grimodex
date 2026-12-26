@@ -237,6 +237,35 @@ describe("solveTemporalGraph", () => {
     expect(result.conflicts[0]?.constraintIds).toContain("z-b-late");
   });
 
+  it("keeps reporting the other conflicts of a touched component", () => {
+    const result = solveTemporalGraph(
+      graph(
+        [node("tn:a"), node("tn:b")],
+        [
+          absoluteDay("a1", "tn:a", 10),
+          absoluteDay("a2", "tn:a", 11),
+          {
+            id: "link",
+            kind: "relative-offset",
+            left: { nodeId: "tn:b", endpoint: "point" },
+            right: { nodeId: "tn:a", endpoint: "point" },
+            offset: { min: 0, max: 0, unit: "day", arithmetic: "fixed" },
+            authority: "explicit-story-text",
+            strictness: "hard",
+            sourceIds: ["obs:link"],
+            fingerprint,
+          },
+          absoluteDay("z1", "tn:b", 20),
+          absoluteDay("z2", "tn:b", 21),
+        ],
+      ),
+      { recentlyTouchedConstraintIds: ["a1"] },
+    );
+    expect(result.conflicts).toHaveLength(2);
+    expect(result.conflicts[1]?.constraintIds).toEqual(["z1", "z2"]);
+    expect(result.hasMoreConflicts).toBe(false);
+  });
+
   it("prioritizes touched conflicts across independent components", () => {
     const result = solveTemporalGraph(
       graph(

@@ -361,7 +361,6 @@ export function solveTemporalGraph(
     const componentIsTouched = component.some((constraint) =>
       touched.has(constraint.id),
     );
-    let foundTouchedConflict = false;
     let remaining = component;
     while (remaining.length > 0) {
       const candidate = solveOnce(
@@ -384,10 +383,6 @@ export function solveTemporalGraph(
       conflicts.push(conflict);
       remaining = reduced;
       solveRetries += 1;
-      foundTouchedConflict ||= conflict.constraintIds.some((id) =>
-        touched.has(id),
-      );
-      if (componentIsTouched && foundTouchedConflict) break;
     }
     if (hasMoreConflicts) break;
   }
