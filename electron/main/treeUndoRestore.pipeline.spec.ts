@@ -1146,10 +1146,10 @@ describe("DR-UND-1: the Undo of a delete restores the row (real router, real Nat
     await makeScene(w, "undo-scene-key");
     const deleted = await deleteLikeTheStore(w, "undo-scene-key");
     await undoLikeTheStore(w, "undo-scene-key", deleted, {
-      unlinkedSortOrder: "a0V",
+      unlinkedSortOrder: "b0V",
     });
     const after = await row(w, "undo-scene-key");
-    expect(after).toMatchObject({ sort_order: "a0V", source_uri: null });
+    expect(after).toMatchObject({ sort_order: "b0V", source_uri: null });
     expect(after.story_time_order).toBe("b3");
   });
 
