@@ -1,0 +1,364 @@
+//! 会話の行の処理は控えの消去と同じ取引に含める。
+use super::mastra_steps::{retain_message_ids, written_message_ids};
+use crate::chat_observations::{delete_session_messages, purge_if_affected};
+use anyhow::Result;
+use rusqlite::{params, OptionalExtension, Transaction};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
+
+// 出典の通知をつなげない場合は、関連付けと観察記憶も含めて削除だけを戻す。
+fn try_delete(tx: &Transaction<'_>, session: &str, ids: &[String]) -> Result<bool> {
+    tx.execute_batch("SAVEPOINT message_unlink")?;
+    let deleted = match delete_session_messages(tx, session, ids) {
+        Ok(_) => true,
+        Err(error)
+            if error
+                .to_string()
+                .starts_with("NARRATIVE_CHANGE_FEED_DISCONTINUITY:") =>
+        {
+            tx.execute_batch("ROLLBACK TO message_unlink")?;
+            false
+        }
+        Err(error) => return Err(error),
+    };
+    tx.execute_batch("RELEASE message_unlink")?;
+    Ok(deleted)
+}
+
+enum Cleanup {
+    Finish,
+    Discard,
+    Copy,
+}
+
+#[derive(PartialEq)]
+pub(super) enum Outcome {
+    Complete,
+    Incomplete,
+    Retry,
+}
+
+struct MemoryRun {
+    id: String,
+    session: String,
+    origin: String,
+}
+
+impl MemoryRun {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            session: row.get(1)?,
+            origin: row.get(2)?,
+        })
+    }
+
+    fn clean_listed(
+        &self,
+        tx: &Transaction<'_>,
+        ids: Vec<String>,
+        mode: Cleanup,
+    ) -> Result<Outcome> {
+        let mut outcome = Outcome::Complete;
+        let mut present = Vec::new();
+        let mut owner = tx.prepare("SELECT session_id FROM chat_messages WHERE id=?1")?;
+        for id in ids {
+            if id == self.origin {
+                continue;
+            }
+            let Some(session) = owner
+                .query_row([&id], |r| r.get::<_, String>(0))
+                .optional()?
+            else {
+                continue;
+            };
+            if session == self.session {
+                present.push(id);
+            } else {
+                outcome = Outcome::Incomplete;
+            }
+        }
+        if matches!(mode, Cleanup::Finish) {
+            for id in present {
+                clean_parts(tx, &id, true)?;
+            }
+            return Ok(Outcome::Complete);
+        }
+        if present.is_empty() || try_delete(tx, &self.session, &present)? {
+            return Ok(outcome);
+        }
+        purge_if_affected(tx, &self.session, &present)?;
+        for id in &present {
+            tx.execute("DELETE FROM mastra_message_parts WHERE message_id=?1", [id])?;
+            tx.execute(
+                "DELETE FROM mastra_memory_vectors WHERE message_id=?1",
+                [id],
+            )?;
+            tx.execute("DELETE FROM chat_message_chunks WHERE message_id=?1", [id])?;
+            tx.execute("DELETE FROM chat_message_prompts WHERE message_id=?1", [id])?;
+            tx.execute(
+                "UPDATE chat_messages SET content='', metadata=NULL WHERE id=?1",
+                [id],
+            )?;
+        }
+        if matches!(mode, Cleanup::Discard) {
+            retain_message_ids(tx, &self.id, present)?;
+        }
+        Ok(Outcome::Retry)
+    }
+
+    fn protected_ids(&self, tx: &Transaction<'_>) -> Result<Option<HashSet<String>>> {
+        let mut stmt = tx.prepare(
+            "SELECT run_id,origin_user_message_id,origin_assistant_message_id FROM agent_runs
+             WHERE chat_session_id=?1 AND run_id<>?2 AND route='mastra' AND mastra_memory_turn=1
+               AND (status IN ('running','waiting_user','waiting_approval','finalizing')
+                    OR (status='interrupted' AND resumable=1))",
+        )?;
+        let mut rows = stmt.query(params![self.session, self.id])?;
+        let mut protected = HashSet::new();
+        while let Some(row) = rows.next()? {
+            let Some(ids) = written_message_ids(tx, &row.get::<_, String>(0)?) else {
+                return Ok(None);
+            };
+            protected.extend(ids);
+            protected.insert(row.get(1)?);
+            protected.extend(row.get::<_, Option<String>>(2)?);
+        }
+        Ok(Some(protected))
+    }
+}
+
+/// 回が書いた行のうち、本文と部品を空にして残っている行。
+fn emptied_rows(tx: &Transaction<'_>, run: &MemoryRun) -> Result<Vec<String>> {
+    let mut pending = tx.prepare(
+        "SELECT 1 FROM chat_messages m WHERE m.id=?1 AND m.session_id=?2 AND m.content=''
+           AND NOT EXISTS(SELECT 1 FROM mastra_message_parts WHERE message_id=m.id)",
+    )?;
+    let mut present = Vec::new();
+    for id in written_message_ids(tx, &run.id).unwrap_or_default() {
+        if id != run.origin && pending.exists(params![id, run.session])? {
+            present.push(id);
+        }
+    }
+    Ok(present)
+}
+
+fn pending_rows(tx: &Transaction<'_>) -> Result<Vec<(MemoryRun, Vec<String>)>> {
+    let mut stmt = tx.prepare(
+        "SELECT run_id,chat_session_id,origin_user_message_id FROM agent_runs
+         WHERE status='discarded' AND checkpoint IS NOT NULL AND route='mastra' AND mastra_memory_turn=1",
+    )?;
+    let runs = stmt
+        .query_map([], MemoryRun::read)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut rows = Vec::new();
+    for run in runs {
+        if written_message_ids(tx, &run.id).is_none() {
+            continue;
+        }
+        let present = emptied_rows(tx, &run)?;
+        rows.push((run, present));
+    }
+    Ok(rows)
+}
+
+pub(crate) fn retry_discarded(tx: &Transaction<'_>) -> Result<()> {
+    for (run, present) in pending_rows(tx)? {
+        if present.is_empty() || try_delete(tx, &run.session, &present)? {
+            tx.execute("UPDATE agent_runs SET checkpoint=NULL,checkpoint_digest=NULL,checkpoint_step=0 WHERE run_id=?1", [run.id])?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn finish(tx: &Transaction<'_>, run_id: &str, discard: bool) -> Result<Outcome> {
+    if discard {
+        retry_discarded(tx)?;
+    }
+    let run = tx
+        .query_row(
+            "SELECT run_id,chat_session_id,origin_user_message_id FROM agent_runs
+         WHERE run_id=?1 AND route='mastra' AND mastra_memory_turn=1",
+            [run_id],
+            MemoryRun::read,
+        )
+        .optional()?;
+    let Some(run) = run else {
+        return Ok(Outcome::Complete);
+    };
+    if let Some(ids) = written_message_ids(tx, run_id) {
+        let mode = if discard {
+            Cleanup::Discard
+        } else {
+            Cleanup::Finish
+        };
+        return run.clean_listed(tx, ids, mode);
+    }
+    let Some(protected) = run.protected_ids(tx)? else {
+        return Ok(Outcome::Incomplete);
+    };
+    clean_session(tx, &run.session, true, Some(&protected))?;
+    Ok(if discard {
+        Outcome::Incomplete
+    } else {
+        Outcome::Complete
+    })
+}
+
+// 道具の引数を再シリアライズせず、検証済み JSON の値を元の字句で取り出す。
+fn take_wire<'a>(input: &mut &'a str) -> Option<&'a str> {
+    let mut stream = serde_json::Deserializer::from_str(input).into_iter::<serde::de::IgnoredAny>();
+    stream.next()?.ok()?;
+    let (wire, rest) = input.split_at(stream.byte_offset());
+    *input = rest.trim_start();
+    Some(wire.trim())
+}
+
+fn without_reasoning(raw: &str, parts: &[Value]) -> Option<String> {
+    let mut body = raw.trim_start().strip_prefix('{')?;
+    let mut fields = Vec::new();
+    loop {
+        let key = take_wire(&mut body)?;
+        body = body.strip_prefix(':')?;
+        let value = take_wire(&mut body)?;
+        match serde_json::from_str::<String>(key).ok()?.as_str() {
+            "reasoning" => (),
+            "parts" => {
+                let mut input = value.strip_prefix('[')?;
+                let mut kept = Vec::new();
+                for (index, part) in parts.iter().enumerate() {
+                    if index != 0 {
+                        input = input.strip_prefix(',')?;
+                    }
+                    let wire = take_wire(&mut input)?;
+                    if part["type"] != "reasoning" {
+                        kept.push(wire);
+                    }
+                }
+                if input.trim() != "]" {
+                    return None;
+                }
+                fields.push(format!("{key}:[{}]", kept.join(",")));
+            }
+            _ => fields.push(format!("{key}:{value}")),
+        }
+        let Some(next) = body.strip_prefix(',') else {
+            break;
+        };
+        body = next;
+    }
+    Some(format!("{{{}}}", fields.join(",")))
+}
+
+/// 読み分けられない行は書き換えず、写し側の呼び手にだけ削除を委ねる。
+fn clean_parts(tx: &Transaction<'_>, id: &str, strip: bool) -> Result<bool> {
+    let mut stmt =
+        tx.prepare_cached("SELECT parts_json FROM mastra_message_parts WHERE message_id=?1")?;
+    let mut rows = stmt.query([id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(true);
+    };
+    let Ok(raw) = row.get_ref(0)?.as_str() else {
+        return Ok(false);
+    };
+    let Ok(Value::Object(content)) = serde_json::from_str(raw) else {
+        return Ok(false);
+    };
+    let Some(Value::Array(parts)) = content.get("parts") else {
+        return Ok(false);
+    };
+    if strip
+        && (content.contains_key("reasoning")
+            || parts.iter().any(|part| part["type"] == "reasoning"))
+    {
+        let Some(visible) = without_reasoning(raw, parts) else {
+            return Ok(false);
+        };
+        tx.execute(
+            "UPDATE mastra_message_parts SET parts_json=?1 WHERE message_id=?2",
+            params![visible, id],
+        )?;
+    }
+    Ok(true)
+}
+
+fn clean_session(
+    tx: &Transaction<'_>,
+    session: &str,
+    strip: bool,
+    protected: Option<&HashSet<String>>,
+) -> Result<()> {
+    let mut stmt = tx.prepare(
+        "SELECT m.id FROM chat_messages m JOIN mastra_message_parts p ON p.message_id=m.id
+         WHERE m.session_id=?1 AND m.role='assistant'",
+    )?;
+    let ids = stmt
+        .query_map([session], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut unreadable = Vec::new();
+    for id in ids {
+        if protected.is_some_and(|set| set.contains(&id)) {
+            continue;
+        }
+        if !clean_parts(tx, &id, strip)? && protected.is_none() {
+            unreadable.push(id);
+        }
+    }
+    if !unreadable.is_empty() && !try_delete(tx, session, &unreadable)? {
+        // 写しで出典の行を残す場合も、読み分けられない parts は残さない。
+        for id in unreadable {
+            tx.execute("DELETE FROM mastra_message_parts WHERE message_id=?1", [id])?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(super) struct CopyRows {
+    /// 破棄済みの回と、空にした行。
+    pub(super) discarded: Vec<(String, Vec<String>)>,
+    /// この写しで本文を空にした、未終了の回と行。
+    pub(super) emptied: Vec<(String, Vec<String>)>,
+}
+
+pub(super) fn scrub_copy(tx: &Transaction<'_>) -> Result<CopyRows> {
+    let supported: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agent_runs') WHERE name='mastra_memory_turn')
+            AND EXISTS(SELECT 1 FROM pragma_table_info('mastra_message_parts') WHERE name='run_id')",
+        [], |r| r.get(0),
+    )?;
+    if !supported {
+        return Ok(CopyRows::default());
+    }
+    let mut stmt = tx.prepare(
+        "SELECT run_id,chat_session_id,origin_user_message_id,
+            status IN ('running','waiting_user','waiting_approval','finalizing','interrupted')
+         FROM agent_runs WHERE route='mastra' AND mastra_memory_turn=1",
+    )?;
+    let mut sessions = BTreeMap::new();
+    let mut emptied = Vec::new();
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let run = MemoryRun::read(row)?;
+        let strip = sessions.entry(run.session.clone()).or_insert(false);
+        if row.get::<_, bool>(3)? {
+            if let Some(ids) = written_message_ids(tx, &run.id) {
+                if run.clean_listed(tx, ids, Cleanup::Copy)? == Outcome::Retry {
+                    let ids = emptied_rows(tx, &run)?;
+                    emptied.push((run.id, ids));
+                }
+            } else {
+                *strip = true;
+            }
+        }
+    }
+    for (session, strip) in sessions {
+        clean_session(tx, &session, strip, None)?;
+    }
+    let discarded = pending_rows(tx)?
+        .into_iter()
+        .filter(|(_, ids)| !ids.is_empty())
+        .map(|(run, ids)| (run.id, ids))
+        .collect();
+    Ok(CopyRows { discarded, emptied })
+}

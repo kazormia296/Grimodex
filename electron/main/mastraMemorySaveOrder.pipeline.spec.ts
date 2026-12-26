@@ -1,0 +1,861 @@
+import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import { afterAll, beforeAll, expect, it, onTestFinished, vi } from "vitest";
+import { loadMastraForTest } from "./mastra/agentModel.testSupport.js";
+import { forgetMastraRun } from "./mastraRunRegistry.js";
+import type { CommandArgs, NapiBackendLike } from "../shared/ipcContract.js";
+import {
+  agentAuthorityRequestId,
+  consumeAndBindAgentAuthorityCapability,
+  issueAgentAuthorityCapabilitiesForSender,
+} from "./ipc.js";
+import type { MainIssuedCallerIdentity } from "./profileEgress.js";
+import type { MastraAgentTurnStartRequest } from "../shared/mastraAgentTurnWire.js";
+import { createPerCodePointTokenizer } from "../shared/mastraRead/tokenizer.testSupport.js";
+import { deferred } from "../test-fixtures/deferred.js";
+import { createAgentApprovalRuns } from "./agentApprovalRuns.js";
+import { notifyAgentRun } from "./agentRunLifecycleRoute.js";
+import type { createAgentRunRecorder } from "./agentRunRecorder.js";
+import { createProductAgentRunRecording } from "./agentRunRecordingFactory.js";
+import { MemoryRuntimeOwner } from "./mastra/memoryRuntimeOwner.js";
+import type { NativeMemoryBackend } from "./mastra/napiMemoryBackend.js";
+import { NativeMemoryStorage } from "./mastra/nativeMemoryStorage.js";
+import { createMastraTurnOwner } from "./mastraTurnOwner.js";
+import { createProfileEgressGate } from "./profileEgress.js";
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
+
+vi.mock("electron", () => ({ BrowserWindow: {}, dialog: {}, ipcMain: {} }));
+
+beforeAll(async () => {
+  await loadMastraForTest();
+});
+afterAll(async () => {
+  const { guard } = await loadMastraForTest();
+  guard.restore();
+  expect(guard.external()).toEqual([]);
+});
+
+type Native = NapiBackendLike &
+  NativeMemoryBackend &
+  Parameters<typeof createAgentRunRecorder>[0]["backend"];
+const { Backend } = createRequire(import.meta.url)(
+  path.resolve(__dirname, "../native/grimodex-node/grimodex-node.node"),
+) as { Backend: new (appData: string) => Native };
+const policy =
+  '{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}';
+const reply = JSON.stringify({
+  blocks: [{ type: "text", content: "response" }],
+  stopReason: "end_turn",
+});
+type Write = {
+  operation: string;
+  runId?: string;
+  turnId?: string;
+  messages?: {
+    id: string;
+    role: string;
+    previouslyStored?: true;
+    content: unknown;
+  }[];
+};
+
+async function fixture(open = true) {
+  const root = await mkdtemp(path.join(os.tmpdir(), "memory-order-"));
+  const appData = path.join(root, "app");
+  await mkdir(appData);
+  const native = new Backend(appData);
+  onTestFinished(async () => {
+    await native.shutdownWorkspaceLifecycle!();
+    await rm(root, { recursive: true, force: true });
+  });
+  const workspace = path.join(root, "workspace");
+  const profile = await createProfileEgressGate(native);
+  const opened = await native.openWorkspace!(workspace);
+  profile.observeWorkspaceOpenResult?.(opened, workspace);
+  const projectId = randomUUID();
+  const base = { projectId, sessionId: "writer", origin: "human" };
+  const createdAt = new Date().toISOString();
+  await native.projectCreate!({
+    ...base,
+    requestId: "create",
+    eventUid: "create",
+    createdAt,
+    updatedAt: createdAt,
+    title: "試験",
+  });
+  await native.projectPatch!({
+    ...base,
+    requestId: "policy",
+    eventUid: "policy",
+    baseUpdatedAt: createdAt,
+    updatedAt: new Date().toISOString(),
+    patch: { aiPolicy: policy },
+  });
+  const journey = "../scripts/mastra-agent-turn-product-journey.mjs";
+  const { startRequest } = (await import(journey)) as {
+    startRequest(
+      args: Partial<MastraAgentTurnStartRequest>,
+    ): MastraAgentTurnStartRequest;
+  };
+  const request = startRequest({ projectId });
+  const storage = new NativeMemoryStorage(native, projectId);
+  const now = new Date();
+  const resourceId = randomUUID();
+  await storage.saveResource({
+    resource: { id: resourceId, createdAt: now, updatedAt: now },
+  });
+  await storage.saveThread({
+    thread: {
+      id: request.chatSessionId,
+      resourceId,
+      title: "Chat",
+      createdAt: now,
+      updatedAt: now,
+    },
+  });
+  const db = await openSqliteInChildProcess(
+    path.join(workspace, "grimodex.db"),
+  );
+  onTestFinished(() => db.close());
+  const run = (turnId = request.turnId) =>
+    db
+      .prepare("SELECT run_id,status,version FROM agent_runs WHERE turn_id=?")
+      .get(turnId);
+  const row = (id: string) =>
+    db
+      .prepare(
+        "SELECT m.role,m.content,p.parts_json FROM chat_messages m LEFT JOIN mastra_message_parts p ON m.id=p.message_id WHERE m.id=?",
+      )
+      .get(id);
+  const send = vi.fn(async () => reply);
+  const start = vi.fn((input: unknown) => native.agentRunStart(input));
+  const read = vi.fn((input: unknown) => native.memoryMessageRead(input));
+  const writes: Write[] = [];
+  const attempts = [
+    vi.spyOn(NativeMemoryStorage.prototype, "saveMessages"),
+    vi.spyOn(NativeMemoryStorage.prototype, "updateMessages"),
+  ];
+  onTestFinished(() => {
+    for (const spy of attempts) spy.mockRestore();
+  });
+  const counts = () => [
+    ...attempts.map((spy) => spy.mock.calls.length),
+    writes.length,
+  ];
+  let returned = false;
+  const pending: {
+    gate: unknown;
+    native: unknown;
+    returned: boolean;
+    present: boolean[];
+    stored: boolean[];
+  }[] = [];
+  const before = vi
+    .fn<(write: Write) => Promise<void>>()
+    .mockResolvedValue(undefined);
+  const results: string[] = [];
+  const write =
+    (method: "memoryMessageWrite" | "memoryObservationalMemoryWrite") =>
+    async (input: Write) => {
+      writes.push(input);
+      const gate = (await run())?.status;
+      const present = await Promise.all(
+        input.messages?.map(async (m) => !!(await row(m.id))) ?? [],
+      );
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      const held = {
+        gate,
+        native: (await run())?.status,
+        returned,
+        present,
+        stored: [] as boolean[],
+      };
+      pending.push(held);
+      await before(input);
+      const result = await native[method](input);
+      results.push(result);
+      held.stored = await Promise.all(
+        input.messages?.map(async (m) => !!(await row(m.id))) ?? [],
+      );
+      return result;
+    };
+  const backend = new Proxy(native, {
+    get(target, prop) {
+      if (prop === "sendAgentMessage") return send;
+      if (prop === "sendChatMessage")
+        return async () =>
+          JSON.stringify({
+            blocks: [
+              {
+                type: "text",
+                content: "<observations>\n* 🟡 A note.\n</observations>",
+              },
+            ],
+            stopReason: "end_turn",
+          });
+      if (prop === "agentRunStart") return start;
+      if (prop === "memoryMessageRead") return read;
+      if (
+        prop === "memoryMessageWrite" ||
+        prop === "memoryObservationalMemoryWrite"
+      )
+        return write(prop);
+      const value = Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const runRecording = createProductAgentRunRecording({
+    backend,
+    profile,
+    approvalRuns: createAgentApprovalRuns({ onChanged: () => undefined }),
+    heartbeatIntervalMs: 0,
+  });
+  const legacy = runRecording.legacyRunRecording;
+  if (!legacy.enabled || !legacy.lifecycle)
+    throw new Error("recording required");
+  const recorder = legacy.recorder as ReturnType<typeof createAgentRunRecorder>;
+  onTestFinished(() => recorder.forgetAll());
+  const memoryOwner = new MemoryRuntimeOwner(backend);
+  const question = deferred<{ requestId: string; toolCallId: string }>();
+  const owner = createMastraTurnOwner({
+    agentAuthorityRequestId,
+    bindWriteCapability: consumeAndBindAgentAuthorityCapability,
+    sendWriteCompleted: () => true,
+    issueWriteCapabilities: (id, args, response, backend, identity, defer) =>
+      issueAgentAuthorityCapabilitiesForSender(
+        id,
+        args as unknown as CommandArgs,
+        response,
+        backend,
+        identity as MainIssuedCallerIdentity,
+        defer,
+        { issuer: "mastra" },
+      ),
+    sendQuestion: (_, payload) => {
+      question.resolve(payload);
+      return true;
+    },
+    open,
+    backend,
+    profile,
+    memoryOwner,
+    memoryRunRecorder: recorder,
+    runRecording,
+    appVersion: "test",
+    secrets: { resolveApiKeyForRequest: () => "fixture" },
+    tokenizer: createPerCodePointTokenizer(),
+    loadRuntime: () => import("./mastra/agentRuntime.js"),
+    loadReadBindings: () => import("./mastraTurnReadBindings.js"),
+  });
+  const contextFor = (id: number) => {
+    const sender = Object.assign(new EventEmitter(), {
+      id,
+      isDestroyed: () => false,
+      send: vi.fn(),
+    });
+    const win = Object.assign(new EventEmitter(), {
+      id,
+      webContents: sender,
+      isDestroyed: () => false,
+    });
+    return { sender, win, callerIdentity: profile.issueCallerIdentity(id) };
+  };
+  const context = contextFor(7);
+  const generate = async (args = request, ctx = context) => {
+    returned = false;
+    try {
+      return await owner.start(ctx, args);
+    } finally {
+      returned = true;
+    }
+  };
+  const finish = async (args = request, ctx = context, word = "completed") => {
+    await native.dbExecute(
+      "INSERT INTO chat_messages(id,session_id,role,content) VALUES (?,?,'assistant',?)",
+      [
+        args.chatMessageId,
+        args.chatSessionId,
+        word === "author_stop" ? "part" : "response",
+      ],
+      "run",
+    );
+    for (const event of ["finalizing", "finalized"]) {
+      expect(
+        await notifyAgentRun(
+          {
+            operationId: args.turnId,
+            projectId,
+            expectedWorkspacePath: workspace,
+            event,
+            ...(event === "finalizing"
+              ? { word, assistantMessageId: args.chatMessageId }
+              : {}),
+          },
+          legacy.lifecycle,
+          () => ctx,
+          profile,
+        ),
+      ).toEqual({ status: "recorded" });
+      expect((await run(args.turnId))?.status).toBe(
+        event === "finalizing"
+          ? "finalizing"
+          : word === "completed"
+            ? "completed"
+            : "cancelled",
+      );
+    }
+  };
+  return {
+    pending,
+    counts,
+    storage,
+    resourceId,
+    native,
+    run,
+    row,
+    generate,
+    finish,
+    context,
+    owner,
+    request,
+    send,
+    start,
+    read,
+    before,
+    writes,
+    results,
+    memoryOwner,
+    question,
+    db,
+    contextFor,
+    recorder,
+    workspace,
+  };
+}
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+async function verifyWrites(f: Fixture) {
+  const runId = (await f.run())?.run_id;
+  expect(runId).toBeTruthy();
+  const rows = new Map<
+    string,
+    {
+      role: string;
+      content: { content?: string; parts: { type: string; text?: string }[] };
+    }
+  >();
+  for (const [i, input] of f.writes.entries()) {
+    const held = f.pending[i];
+    expect(held.returned).toBe(false);
+    expect(held.native).toBe(held.gate);
+    if (held.gate !== undefined) expect(held.gate).toBe("running");
+    if (input.messages) {
+      if (held.gate !== undefined)
+        expect(input).toMatchObject({ runId, turnId: f.request.turnId });
+      expect(input.messages.map((m) => !!m.previouslyStored)).toEqual(
+        held.present,
+      );
+    }
+    const raw = f.results[i];
+    if (raw === undefined) continue;
+    const result = JSON.parse(raw);
+    expect(result ?? {}).not.toHaveProperty("refusedNewMessages");
+    if (!input.messages) continue;
+    expect(held.stored).toEqual(input.messages.map(() => true));
+    expect(result.messages).toMatchObject(
+      input.messages.map(({ id, role }) => ({ id, role })),
+    );
+    for (const message of result.messages) rows.set(message.id, message);
+  }
+  for (const [id, { role, content }] of rows) {
+    const row = await f.row(id);
+    expect(row?.role).toBe(role);
+    expect(row?.content).toBe(
+      content.content ??
+        content.parts
+          .filter((p) => p.type === "text")
+          .map((p) => p.text)
+          .join("\n"),
+    );
+    const parts = JSON.parse(String(row?.parts_json)).parts;
+    expect(parts).toEqual(content.parts);
+    const sent = f.writes
+      .flatMap((w) => w.messages ?? [])
+      .findLast((m) => m.id === id)!;
+    const source = JSON.parse(JSON.stringify(sent.content)) as typeof content;
+    expect(row?.role).toBe(sent.role);
+    expect(parts.map((p: { type: string }) => p.type)).toEqual(
+      source.parts.map((p) => p.type),
+    );
+    expect(parts.filter((p: { type: string }) => p.type === "text")).toEqual(
+      source.parts.filter((p) => p.type === "text"),
+    );
+    if (role === "user")
+      expect(row?.content).toBe(f.request.messages.at(-1)?.content);
+  }
+}
+
+/**
+ * Mastra は処理器が失敗すると `Processor workflow … failed with status: failed — <理由>` を
+ * console.error に出す。この spec は失敗を仕込む試験があるため、期待した理由の log だけを受けて、
+ * 理由と回数を断言する。それ以外の log は、そのまま出す。
+ */
+const processorFailureLog =
+  /Processor workflow \S+ failed with status: failed — ([^;\n]+)/;
+function watchProcessorFailureLogs(expected: string | undefined): {
+  reasons: string[];
+} {
+  const reasons: string[] = [];
+  const original = console.error;
+  const spy = vi
+    .spyOn(console, "error")
+    .mockImplementation((...args: unknown[]) => {
+      const text = args
+        .map((arg) =>
+          arg instanceof Error ? `${arg.name}: ${arg.message}` : String(arg),
+        )
+        .join(" ");
+      const hit = processorFailureLog.exec(text);
+      if (hit && expected && hit[1].trim().startsWith(expected))
+        reasons.push(hit[1].trim());
+      else original.apply(console, args);
+    });
+  onTestFinished(() => spy.mockRestore());
+  return { reasons };
+}
+
+it.each([
+  "complete",
+  "tool",
+  "provider",
+  "storage",
+  "start-stop",
+  "send-stop",
+  "save-stop",
+  "follow-stop",
+  "observe",
+])("保存と終端の順 %s", async (mode) => {
+  const f = await fixture();
+  const logs = watchProcessorFailureLogs(
+    mode === "storage"
+      ? "storage"
+      : ["start-stop", "send-stop", "save-stop", "follow-stop"].includes(mode)
+        ? "MASTRA_AGENT_TURN_CANCELLED"
+        : undefined,
+  );
+  const stop = () => f.owner.cancel(f.context, { turnId: f.request.turnId });
+  if (mode === "provider") f.send.mockRejectedValueOnce(new Error("provider"));
+  if (mode === "storage") f.before.mockRejectedValueOnce(new Error("storage"));
+  if (mode === "start-stop")
+    f.start.mockImplementationOnce(async (input) => {
+      stop();
+      return f.native.agentRunStart(input);
+    });
+  if (mode === "send-stop")
+    f.send.mockImplementationOnce(async () => {
+      stop();
+      return reply;
+    });
+  if (mode === "save-stop")
+    f.before.mockImplementationOnce(async () => {
+      stop();
+    });
+  const tool = mode === "tool" || mode === "follow-stop";
+  if (tool)
+    f.send.mockResolvedValueOnce(
+      JSON.stringify({
+        blocks: [
+          { type: "text", content: "part" },
+          { type: "tool_use", name: "list_chapters", id: "tool", input: {} },
+        ],
+        stopReason: "tool_use",
+      }),
+    );
+  if (mode === "follow-stop")
+    f.send.mockImplementationOnce(async () => {
+      stop();
+      return reply;
+    });
+  if (mode === "observe") {
+    const { provider, model, endpointId, apiVariant, expectedOllamaEndpoint } =
+      f.request.route;
+    const selection = {
+      provider,
+      model,
+      endpointId,
+      apiVariant,
+      expectedOllamaEndpoint,
+    };
+    const { identity } = JSON.parse(
+      await f.native.mastraMemoryConsentStatus!("memory_observer", selection),
+    );
+    await f.native.mastraMemoryConsentAccept!(
+      "memory_observer",
+      selection,
+      identity,
+    );
+    await f.native.authorMemorySettingSet!(f.workspace, f.request.projectId, {
+      key: "observationalMemory",
+      value: true,
+    });
+    await f.storage.saveMessages({
+      messages: [
+        {
+          id: "past",
+          role: "assistant",
+          threadId: f.request.chatSessionId,
+          resourceId: f.resourceId,
+          createdAt: new Date(),
+          content: {
+            format: 2,
+            parts: [{ type: "text", text: "word ".repeat(36000) }],
+          },
+        },
+      ],
+    });
+  }
+  const base = f.counts();
+  const turn = f.generate({
+    ...f.request,
+    ...(tool ? { tools: ["list_chapters"] as const } : {}),
+    loop: { ...f.request.loop, contextWindow: 500000 },
+  });
+  if (["complete", "tool", "follow-stop", "observe"].includes(mode)) {
+    await expect(turn).resolves.toMatchObject({ status: "completed" });
+    expect((await f.run())?.status).toBe("running");
+    await f.finish(
+      f.request,
+      f.context,
+      mode === "follow-stop" ? "author_stop" : "completed",
+    );
+  } else {
+    const failed = mode === "storage" || mode === "provider";
+    await expect(turn).rejects.toThrow(
+      failed ? mode : "MASTRA_AGENT_TURN_CANCELLED",
+    );
+    expect((await f.run())?.status).toBe(failed ? "failed" : "cancelled");
+  }
+  expect(f.send).toHaveBeenCalledTimes(
+    tool ? 2 : mode === "start-stop" ? 0 : 1,
+  );
+  const count =
+    mode === "observe"
+      ? 4
+      : ["start-stop", "send-stop", "follow-stop"].includes(mode)
+        ? 0
+        : 1;
+  const expected = [base[0] + count, 0, mode === "observe" ? 7 : count];
+  expect(f.counts()).toEqual(expected);
+  expect(f.results).toHaveLength(mode === "storage" ? 0 : expected[2]);
+  await verifyWrites(f);
+  if (mode === "observe") {
+    expect(f.writes.some((w) => w.operation === "observe")).toBe(true);
+    expect(
+      new Set(f.writes.flatMap((w) => w.messages?.map((m) => m.id) ?? [])).size,
+    ).toBe(2);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(f.counts()).toEqual(expected);
+  // 仕込んだ失敗の理由の log は、1 回の失敗につき 2 回受ける。
+  expect(logs.reasons).toHaveLength(
+    mode === "storage" ||
+      ["start-stop", "send-stop", "save-stop", "follow-stop"].includes(mode)
+      ? 2
+      : 0,
+  );
+});
+
+it.each(["ask_user", "propose_scene_body"] as const)(
+  "対話の回答と保存の順 %s",
+  async (name) => {
+    const f = await fixture();
+    const input =
+      name === "ask_user"
+        ? {
+            questions: [
+              { question: "Which way?", kind: "single", options: ["A", "B"] },
+            ],
+          }
+        : { sceneId: "scene-1", text: "Proposal", mode: "append" };
+    f.send.mockResolvedValueOnce(
+      JSON.stringify({
+        blocks: [{ type: "tool_use", id: "call", name, input }],
+        stopReason: "tool_use",
+      }),
+    );
+    const turn = f.generate({ ...f.request, tools: [name] });
+    const { requestId, toolCallId } = await Promise.race([
+      f.question.promise,
+      turn.then(() => {
+        throw new Error("dialog expected");
+      }),
+    ]);
+    expect(f.writes).toHaveLength(0);
+    expect((await f.run())?.status).toBe("running");
+    expect(
+      await f.owner.answer(f.context, {
+        requestId,
+        result: {
+          toolCallId,
+          name,
+          content:
+            name === "ask_user"
+              ? { answer: "A" }
+              : { stagingId: "stage", sceneId: "scene-1", status: "proposed" },
+          summary: "answered",
+          tokensUsed: 1,
+        },
+      }),
+    ).toMatchObject({ status: "accepted" });
+    await expect(turn).resolves.toMatchObject({ status: "completed" });
+    expect(f.counts()).toEqual([1, 0, 1]);
+    expect(f.pending).toMatchObject([
+      { gate: "running", present: [false, false] },
+    ]);
+    await verifyWrites(f);
+    await f.finish();
+  },
+);
+
+it.each(["waiting_user", "waiting_approval"])(
+  "DB だけが対話待ちになった回の新規行を省く %s",
+  async (status) => {
+    const f = await fixture();
+    const name = status === "waiting_user" ? "ask_user" : "create_foreshadow";
+    const call = {
+      type: "tool_use" as const,
+      id: "call",
+      name,
+      input:
+        status === "waiting_user"
+          ? {
+              questions: [
+                { question: "Which way?", kind: "single", options: ["A", "B"] },
+              ],
+            }
+          : { title: "fixture" },
+    };
+    f.send.mockResolvedValueOnce(
+      JSON.stringify({ blocks: [call], stopReason: "tool_use" }),
+    );
+    const record = f.recorder.recordResponse.bind(f.recorder);
+    vi.spyOn(f.recorder, "recordResponse").mockImplementationOnce(
+      async (input) => {
+        const recorded = await record(
+          status === "waiting_user" ? { ...input, toolUses: [call] } : input,
+        );
+        const row = await f.db
+          .prepare(
+            "SELECT run_id,version,tool_call_ledger FROM agent_runs WHERE turn_id=?",
+          )
+          .get(f.request.turnId);
+        const [{ argsDigest }] = JSON.parse(String(row?.tool_call_ledger));
+        const interaction = {
+          runId: row?.run_id,
+          expectedVersion: row?.version,
+          executionId: input.executionId,
+          toolCallId: "call",
+          argsDigest,
+          interactionId: randomUUID(),
+          request: "fixture",
+        };
+        if (status === "waiting_user")
+          await f.native.agentRunOpenQuestion!(interaction);
+        else
+          await f.native.agentRunOpenApproval({
+            ...interaction,
+            toolName: name,
+            targetBasis: null,
+          });
+        return recorded;
+      },
+    );
+    const turn = f.generate({ ...f.request, tools: [name] });
+    if (status === "waiting_user") {
+      const { requestId, toolCallId } = await Promise.race([
+        f.question.promise,
+        turn.then(() => {
+          throw new Error("question expected");
+        }),
+      ]);
+      expect((await f.run())?.status).toBe(status);
+      await f.owner.answer(f.context, {
+        requestId,
+        result: {
+          toolCallId,
+          name: "ask_user",
+          content: { answer: "A" },
+          summary: "answered",
+          tokensUsed: 1,
+        },
+      });
+    }
+    const result = await turn;
+    expect(result.status).toBe("completed");
+    expect((await f.run())?.status).toBe(status);
+    expect(f.pending).toMatchObject([
+      { gate: status, present: [false, false] },
+    ]);
+    expect(JSON.parse(f.results[0])).toEqual({
+      messages: [],
+      refusedNewMessages: 2,
+    });
+    expect(f.pending[0].stored).toEqual([false, false]);
+    forgetMastraRun({ senderId: 7, operationId: f.request.turnId });
+  },
+);
+
+it("閉じた入口では記憶と記録器を呼ばない", async () => {
+  const f = await fixture(false);
+  expect(await f.generate()).toMatchObject({
+    status: "refused",
+    reason: "gate-closed",
+  });
+  expect(f.counts()).toEqual([0, 0, 0]);
+  expect(f.read).not.toHaveBeenCalled();
+  expect(f.start).not.toHaveBeenCalled();
+  expect(f.send).not.toHaveBeenCalled();
+});
+
+it("行を省いた保存は一度で決着し、次の送信に進める", async () => {
+  const f = await fixture();
+  f.before.mockImplementationOnce(async ({ runId }) => {
+    await f.native.agentRunInterrupt({
+      runId,
+      expectedStatus: "running",
+      version: 0,
+      reason: "renderer_lost",
+    });
+    await f.native.agentRunDiscard!({ runId, version: 1 });
+  });
+  await expect(f.generate()).resolves.toMatchObject({ status: "completed" });
+  expect(f.counts()).toEqual([1, 0, 1]);
+  expect(JSON.parse(f.results[0])).toEqual({
+    messages: [],
+    refusedNewMessages: 2,
+  });
+  expect(JSON.stringify(f.context.sender.send.mock.calls)).not.toMatch(
+    /memory-degraded|save-failed/,
+  );
+  const next = {
+    ...f.request,
+    turnId: randomUUID(),
+    chatMessageId: randomUUID(),
+    userMessageId: randomUUID(),
+  };
+  await expect(f.generate(next)).resolves.toMatchObject({
+    status: "completed",
+  });
+  await f.finish(next);
+  expect(f.counts()).toEqual([2, 0, 2]);
+  expect(JSON.parse(f.results[1]).messages).toHaveLength(2);
+});
+
+it.each([
+  "interrupted",
+  "discarded",
+  "completed",
+  "provider_error",
+  "user_stop",
+] as const)("実行状態で新規行を選ぶ %s", async (state) => {
+  const f = await fixture();
+  const logs = watchProcessorFailureLogs(
+    state === "interrupted" || state === "discarded"
+      ? "ADAPTER_CLOSED"
+      : "MASTRA_MEMORY_RUN_MISMATCH",
+  );
+  const entered = deferred<Write>();
+  const release = deferred<void>();
+  f.before.mockImplementationOnce(async (write) => {
+    entered.resolve(write);
+    await release.promise;
+  });
+  const turn = f.generate().catch(() => null);
+  const payload = await Promise.race([
+    entered.promise,
+    turn.then(() => {
+      throw new Error("save expected");
+    }),
+  ]);
+  const runId = String((await f.run())?.run_id);
+  const { turnId, projectId } = f.request;
+  const absent = async () => {
+    expect(payload.messages?.map((m) => m.role)).toEqual(["user", "assistant"]);
+    for (const m of payload.messages!) {
+      expect(m.previouslyStored).toBeUndefined();
+      expect(await f.row(m.id)).toBeUndefined();
+      expect(
+        await f.db
+          .prepare("SELECT 1 FROM mastra_message_parts WHERE message_id=?")
+          .get(m.id),
+      ).toBeUndefined();
+    }
+  };
+  const discard = () => f.native.agentRunDiscard!({ runId, version: 1 });
+  try {
+    await absent();
+    if (state === "interrupted" || state === "discarded") {
+      f.context.sender.emit("destroyed");
+      await turn;
+      expect((await f.run())?.status).toBe("interrupted");
+      if (state === "discarded") await discard();
+    } else {
+      await f.recorder.finishWithoutMessages(
+        { senderId: 7, operationId: turnId, projectId },
+        state,
+      );
+    }
+    expect((await f.run())?.status).toBe(
+      state === "user_stop"
+        ? "cancelled"
+        : state === "provider_error"
+          ? "failed"
+          : state,
+    );
+  } finally {
+    release.resolve();
+  }
+  await turn;
+  await f.memoryOwner.waitForIdle().settled;
+  await absent();
+  expect(payload).toMatchObject({ runId, turnId });
+  expect(f.results.map((raw) => JSON.parse(raw))).toEqual([
+    { messages: [], refusedNewMessages: 2 },
+  ]);
+  if (state === "interrupted") {
+    await discard();
+    await absent();
+  }
+  if (state === "discarded") {
+    const other = f.contextFor(8);
+    for (let i = 0; i < 2; i++) {
+      const next = {
+        ...f.request,
+        turnId: randomUUID(),
+        chatMessageId: randomUUID(),
+        userMessageId: randomUUID(),
+      };
+      const reads = f.read.mock.calls.length;
+      expect(await f.generate(next, other)).toMatchObject({
+        status: "completed",
+      });
+      expect(f.read.mock.calls.length).toBeGreaterThan(reads);
+      expect(f.writes.at(-1)).toMatchObject({
+        runId: (await f.run(next.turnId))?.run_id,
+        turnId: next.turnId,
+      });
+      expect(JSON.parse(f.results.at(-1)!)).not.toHaveProperty(
+        "refusedNewMessages",
+      );
+      await f.finish(next, other);
+    }
+    await absent();
+  }
+  // 保存を止めている間に終端が来て、その後で保存を放す試験。処理器の失敗は 2 回受ける。
+  expect(logs.reasons).toHaveLength(2);
+});

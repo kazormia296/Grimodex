@@ -1,3 +1,5 @@
+mod cleanup;
+mod message_admission;
 mod steps;
 
 use super::*;
@@ -127,9 +129,19 @@ fn 今の形の開始は保ち新しい起点は旗付きのマストラだけ�
 }
 
 fn save(db: &Database, id: &str, role: &str) -> Result<Value> {
-    message_write(
+    save_row(db, id, role, None)
+}
+
+fn save_owned(db: &Database, id: &str, role: &str) -> Result<Value> {
+    save_row(db, id, role, Some("m"))
+}
+
+fn save_row(db: &Database, id: &str, role: &str, run: Option<&str>) -> Result<Value> {
+    crate::mastra_memory::message_write_with_owner(
         db,
         MessageWriteCommand::Save {
+            run_id: run.map(String::from),
+            turn_id: run.map(|_| "turn".into()),
             messages: vec![MemoryMessageInput {
                 id: id.into(),
                 thread_id: "s".into(),
@@ -142,6 +154,7 @@ fn save(db: &Database, id: &str, role: &str) -> Result<Value> {
                 expected_seed_digest: None,
             }],
         },
+        run.map(|_| "owner"),
     )
 }
 
@@ -193,7 +206,7 @@ fn processを落としても記憶の新規行だけに同じ取引で番号が�
         &db,
         "SELECT checkpoint IS NULL FROM agent_runs"
     ));
-    save(&db, "copy", "user").unwrap();
+    save_owned(&db, "copy", "user").unwrap();
     drop(db);
     let db = Database::new(&path).unwrap();
     assert!(scalar::<bool>(
@@ -204,8 +217,8 @@ fn processを落としても記憶の新規行だけに同じ取引で番号が�
         checkpoint(&db),
         json!({"turnId":"turn","lastStep":0,"writtenMessageIds":["copy"]})
     );
-    save(&db, "copy", "user").unwrap();
-    save(&db, "reply", "assistant").unwrap();
+    save_owned(&db, "copy", "user").unwrap();
+    save_owned(&db, "reply", "assistant").unwrap();
     assert_eq!(
         scalar::<String>(&db, "SELECT activity_at FROM agent_runs"),
         "2026-11-29 00:00:00"
