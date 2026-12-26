@@ -129,6 +129,8 @@ describe("browser mock typed Tree writes", () => {
     for (const extra of [
       { patch: { ...patch, title: "other" } },
       { patch: { sourceUri: null } },
+      { nodeId: "old", patch: { sourceUri: null } },
+      { patch: { ...patch, parentId: null, sortOrder: "a5" } },
       { nodeId: "old" },
       { origin: "ai-apply", authorityRoute: "interactive-agent-command" },
     ]) {
@@ -168,6 +170,26 @@ describe("browser mock typed Tree writes", () => {
       JOIN narrative_change_transactions t ON t.source_change_event_uid=c.event_uid WHERE c.op_type='tree.node.patch' ORDER BY c.entity_id`,
       ),
     ).toEqual([{ entity_id: "mark" }, { entity_id: "old" }]);
+
+    // 印の章でない行は、配置も書く patch なら通常の書込みになる。
+    await send({
+      requestId: "keep",
+      nodeId: "old",
+      patch: { ...patch, parentId: null, sortOrder: "a5" },
+    });
+    expect(
+      await rows(
+        mock,
+        "SELECT parent_id, sort_order, source_uri, archived_at FROM tree_nodes WHERE id='old'",
+      ),
+    ).toEqual([
+      {
+        parent_id: null,
+        sort_order: "a5",
+        source_uri: null,
+        archived_at: null,
+      },
+    ]);
   });
 
   it("persists create sortOrder and rejects stale patches before dirty/readback", async () => {

@@ -513,3 +513,45 @@ it("起動時に登録できないフォルダは、本文を DB に残して解
   expect(readFileSync(path.join(elsewhere, "note.md"), "utf8")).toBe(original);
   expect(existsSync(m.folder)).toBe(false);
 });
+
+it("監視中のフォルダの保管したシーンは、配置も書く patch で普通のシーンとして残せる", async () => {
+  const m = await mountFolder("keep-archived-scene");
+  const content = await editScene(m.sceneId, "残すシーンの本文");
+  await renderer.writeBack.flushWriteBacksForScenes([m.sceneId]);
+  const written = readFileSync(m.file, "utf8");
+  await renderer.tree.updateNode(m.sceneId, {
+    archivedAt: new Date().toISOString(),
+  });
+
+  await renderer.tree.updateNode(m.sceneId, {
+    parentId: null,
+    sortOrder: "a7",
+    archivedAt: null,
+    sourceUri: null,
+    sourceMtime: null,
+  });
+
+  expect(await node(m.sceneId)).toMatchObject({
+    parent_id: null,
+    source_uri: null,
+    source_mtime: null,
+    archived_at: null,
+    content,
+  });
+  // フォルダの解除ではないので、印の章と登録は残る。
+  expect((await node(m.folderId)).source_uri).toBe(m.folderUri);
+  expect(await registration(m.rootId)).toEqual(REGISTERED);
+  expect(readFileSync(m.file, "utf8")).toBe(written);
+});
+
+it("印の章でない行に sourceUri の null だけを送ると断り、行を保つ", async () => {
+  const m = await mountFolder("bare-null-on-scene");
+  const before = await node(m.sceneId);
+
+  await expect(
+    renderer.tree.updateNode(m.sceneId, { sourceUri: null }),
+  ).rejects.toThrow("Invalid mount detach patch");
+
+  expect(await node(m.sceneId)).toEqual(before);
+  expect(await registration(m.rootId)).toEqual(REGISTERED);
+});

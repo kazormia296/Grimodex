@@ -292,6 +292,49 @@ fn mount_detach_requires_human_marker_and_only_the_three_nulls() {
 }
 
 #[test]
+fn mount_detach_leaves_a_placement_patch_on_other_rows_to_the_ordinary_write() {
+    let db = mounted("A");
+    let mut keep = detach();
+    keep.node_id = "moved".into();
+    keep.patch.insert("parentId".into(), Value::Null);
+    keep.patch.insert("sortOrder".into(), json!("a5"));
+    let mut kept_marker = keep.clone();
+    kept_marker.node_id = "root".into();
+    let mut bare = detach();
+    bare.node_id = "moved".into();
+    bare.patch.retain(|key, _| key == "sourceUri");
+    let mut bare_marker = bare.clone();
+    bare_marker.node_id = "root".into();
+    for payload in [kept_marker, bare, bare_marker] {
+        let error = apply(&db, payload).unwrap_err();
+        assert!(
+            error.to_string().contains("Invalid mount detach patch"),
+            "{error:#}"
+        );
+    }
+    apply(&db, keep).unwrap();
+    db.with_conn(|conn| {
+        let row = select_tree_node(conn, "p1", "moved")?;
+        for key in ["parentId", "sourceUri", "sourceMtime", "archivedAt"] {
+            assert_eq!(row[key], Value::Null, "{key}");
+        }
+        assert_eq!(row["sortOrder"], "a5");
+        assert_eq!(
+            select_tree_node(conn, "p1", "root")?["sourceUri"],
+            "external-root://A/.mount"
+        );
+        let settings: String = conn.query_row(
+            "SELECT value FROM project_settings WHERE project_id='p1' AND key='external.roots'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(serde_json::from_str::<Value>(&settings)?[0]["id"], "A");
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn mount_detach_setting_trigger_aborts_rows_history_feed_and_receipt() {
     let db = mounted("A");
     add_stickies(&db);

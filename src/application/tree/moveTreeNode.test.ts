@@ -49,6 +49,11 @@ function harness(nodes: TreeNodeData[]): MoveTreeNodePorts & {
   };
 }
 
+const fromFolder = (): TreeNodeData => ({
+  ...node("from", "a0"),
+  nodeType: "folder",
+});
+
 describe("moveTreeNode", () => {
   it.each([
     ["移動先の兄弟と同じ鍵", "a0"],
@@ -67,7 +72,7 @@ describe("moveTreeNode", () => {
       old === "a0" ? inParent("first", "Zz") : inParent("first", "01.md");
     const after =
       old === "a0" ? inParent("last", "a1") : inParent("last", "03.md");
-    const ports = harness([before, moved, after]);
+    const ports = harness([fromFolder(), before, moved, after]);
     await moveTreeNode("moved", null, undefined, ports);
     // 移動した後に、元の兄弟の鍵が付け直される。
     ports.applyNodes(
@@ -97,6 +102,7 @@ describe("moveTreeNode", () => {
 
   it("外部フォルダと関係のない項目は、使えない形の鍵もそのまま書き戻す", async () => {
     const ports = harness([
+      fromFolder(),
       { ...node("first", "a0"), parentId: "from" },
       { ...node("moved", "z0"), parentId: "from" },
     ]);
@@ -114,7 +120,7 @@ describe("moveTreeNode", () => {
       parentId: "from",
       sourceUri: "external-root://r/b.md",
     };
-    const ports = harness([linked]);
+    const ports = harness([fromFolder(), linked]);
     await moveTreeNode("moved", null, undefined, ports);
     await ports.history[0]!.undo();
     expect(ports.persist).toHaveBeenLastCalledWith("moved", {

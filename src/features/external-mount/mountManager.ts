@@ -1101,7 +1101,12 @@ async function detachMount(
   let recorded = false;
   let failure: { error: unknown; value: string | null } | undefined;
   try {
-    if (!missing) await mountApi.unregisterMount(rootId);
+    // 利用できないと示した root にも登録が残ることがあるので、解除は常に試す。
+    try {
+      await mountApi.unregisterMount(rootId);
+    } catch (error) {
+      if (!missing) throw error;
+    }
     assertMountAuthorityCurrent(isCurrent);
     if (marker) {
       await detachMountFolder(marker.id);

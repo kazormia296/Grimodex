@@ -27461,7 +27461,13 @@ export async function createBrowserMock(
         throw new Error(`${command}: ${key} must be a string or null`);
       }
     }
-    const detach = patch.sourceUri === null;
+    // 解除の形は結び付きの欄だけの patch。配置も変える patch は、印の章でなければ通常の書込み。
+    const clearsSource = patch.sourceUri === null;
+    const detach =
+      clearsSource &&
+      Object.keys(patch).every((key) =>
+        ["sourceUri", "sourceMtime", "archivedAt"].includes(key),
+      );
     if (
       detach &&
       (identity.origin !== "human" ||
@@ -27501,17 +27507,16 @@ export async function createBrowserMock(
           ? "scene.content_update"
           : "tree.node.patch";
       const source =
-        detach && typeof before.sourceUri === "string"
+        clearsSource && typeof before.sourceUri === "string"
           ? parseSourceUri(before.sourceUri)
           : null;
-      if (
-        detach &&
-        (before.nodeType !== "folder" || source?.relPath !== ".mount")
-      ) {
-        throw new Error("Mount folder not found");
-      }
+      const isMarker =
+        before.nodeType === "folder" && source?.relPath === ".mount";
+      if (detach && !isMarker) throw new Error("Mount folder not found");
+      // 印の章の結び付きは、解除の形でだけ外せる。
+      if (!detach && isMarker) throw new Error("Invalid mount detach patch");
       const memberOrder = () =>
-        source
+        detach && source
           ? browserMountOrder(identity.projectId, source.rootId, nodeId)
           : [];
       const prepare = async (

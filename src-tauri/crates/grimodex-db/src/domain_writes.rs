@@ -4385,6 +4385,15 @@ fn detached_mount_order(
     Ok(order)
 }
 
+/// 行が外部フォルダの印の章なら、その root の id を返す。
+fn mount_marker_root(row: &Value) -> Option<&str> {
+    row["sourceUri"]
+        .as_str()
+        .and_then(|uri| uri.strip_prefix("external-root://"))
+        .and_then(|path| path.strip_suffix("/.mount"))
+        .filter(|id| !id.is_empty() && !id.contains('/') && row["nodeType"] == "folder")
+}
+
 fn remove_mount_setting_in_tx(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -4456,7 +4465,13 @@ pub fn tree_node_patch_with_expected_fields(
             "tree node patch undoJournalId does not match canonical authority context"
         );
     }
-    let detach = payload.patch.get("sourceUri") == Some(&Value::Null);
+    // 解除の形は結び付きの欄だけの patch。配置も変える patch は、印の章でなければ通常の書込み。
+    let clears_source = payload.patch.get("sourceUri") == Some(&Value::Null);
+    let detach = clears_source
+        && payload
+            .patch
+            .keys()
+            .all(|key| matches!(key.as_str(), "sourceUri" | "sourceMtime" | "archivedAt"));
     if detach {
         anyhow::ensure!(
             renderer_context
@@ -4980,17 +4995,15 @@ pub fn tree_node_patch_with_expected_fields(
             if let Some(expected_fields) = expected_fields {
                 crate::tree_patch_expectations::check(&payload.node_id, &before, expected_fields)?;
             }
+            let marker_root = mount_marker_root(&before).map(str::to_owned);
             let root_id = if detach {
-                let id = before["sourceUri"]
-                    .as_str()
-                    .and_then(|uri| uri.strip_prefix("external-root://"))
-                    .and_then(|path| path.strip_suffix("/.mount"))
-                    .filter(|id| {
-                        !id.is_empty() && !id.contains('/') && before["nodeType"] == "folder"
-                    })
-                    .ok_or_else(|| anyhow::anyhow!("Mount folder not found"))?;
-                Some(id.to_owned())
+                Some(marker_root.ok_or_else(|| anyhow::anyhow!("Mount folder not found"))?)
             } else {
+                // 印の章の結び付きは、解除の形でだけ外せる。
+                anyhow::ensure!(
+                    !clears_source || marker_root.is_none(),
+                    "Invalid mount detach patch"
+                );
                 None
             };
             let order = match root_id.as_deref() {

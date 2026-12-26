@@ -80,7 +80,7 @@ const file = {
 const uri = buildSourceUri(root.id, file.relPath);
 const pm = (text: string) => JSON.stringify(markdownToPmJson(text));
 const unsaved =
-  "ファイルに書き出せていないシーンがあるため、解除しませんでした。";
+  "ファイルへの書き出しを終えられないシーンがあるため、解除しませんでした。外部の変更との競合が出ていれば、どちらを残すか選んでから、もう一度お試しください。";
 let sceneId: string;
 
 beforeEach(async () => {
@@ -381,7 +381,7 @@ it("見つからないフォルダの解除の書込みを断られた時は、�
   vi.spyOn(treeApi, "updateNode").mockRejectedValueOnce(new Error("busy"));
   await expect(removeExternalMount(root.id)).rejects.toThrow("busy");
   expect(hasPendingWriteBack(sceneId)).toBe(true);
-  await expectStillMounted();
+  await expectStillMounted(1);
 });
 
 it("監視を再開した時の走査で新しい場面と本文を照合する", async () => {
@@ -627,7 +627,7 @@ it("印の章がなく章を用意できない時は、行と登録をそのま�
   vi.spyOn(treeApi, "createNode").mockRejectedValueOnce(new Error("busy"));
   await expect(removeExternalMount(root.id)).rejects.toThrow("busy");
   expect(await allIds()).toEqual(movedTree());
-  await expectStillMounted();
+  await expectStillMounted(1);
 });
 
 it("章を用意した応答を受け取れない時も章は残らない", async () => {
@@ -640,7 +640,7 @@ it("章を用意した応答を受け取れない時も章は残らない", asyn
   });
   await expect(removeExternalMount(root.id)).rejects.toThrow("response");
   expect(await allIds()).toEqual(movedTree());
-  await expectStillMounted();
+  await expectStillMounted(1);
 });
 
 it("印の章がない解除の書込みを断られても、用意した章は残らない", async () => {
@@ -649,7 +649,7 @@ it("印の章がない解除の書込みを断られても、用意した章は�
   vi.spyOn(treeApi, "updateNode").mockRejectedValueOnce(new Error("busy"));
   await expect(removeExternalMount(root.id)).rejects.toThrow("busy");
   expect(await allIds()).toEqual(movedTree());
-  await expectStillMounted();
+  await expectStillMounted(1);
   expect(await orderInDest()).toEqual(["before", sceneId, "after"]);
 
   await removeExternalMount(root.id);
@@ -833,8 +833,9 @@ it("保存の間に監視から加わった場面も一緒に切り離す", asyn
   expect(scenes.every((scene) => scene.sourceUri === null)).toBe(true);
 });
 
-async function expectStillMounted() {
-  expect(mountApi.unregisterMount).not.toHaveBeenCalled();
+// 接続できないフォルダは、解除の書込みの前に監視の解除を試す。
+async function expectStillMounted(unregisterAttempts = 0) {
+  expect(mountApi.unregisterMount).toHaveBeenCalledTimes(unregisterAttempts);
   expect(await loadRootsFromSettings(projectId)).toEqual([root]);
   expect(useExternalRootStore.getState().roots).toEqual([root]);
   expect((await getNode(sceneId))?.sourceUri).toBe(uri);
@@ -986,35 +987,87 @@ it("監視の応答時に作業場が替われば設定と行をそのままに�
   expect(toast.success).not.toHaveBeenCalled();
 });
 
-it("確認画面は残る場面を案内し、監視の解除ができない時も知らせる", async () => {
-  vi.mocked(mountApi.unregisterMount).mockRejectedValueOnce(new Error("busy"));
+async function openRemoveConfirm() {
   render(<MountListDialog open onClose={vi.fn()} />);
   fireEvent.click(
     screen.getByRole("button", { name: i18next.t("externalMount.remove") }),
   );
-  expect(
-    screen.getByText(
-      `『${root.label}』のマウントを解除します。場面はフォルダから切り離した普通の場面として残ります。ディスク上の Markdown ファイルは変わりません。`,
-    ),
-  ).toBeTruthy();
-  fireEvent.click(
-    screen.getByRole("button", {
-      name: i18next.t("externalMount.removeConfirmAction"),
-    }),
-  );
+  const action = screen.getByRole("button", {
+    name: i18next.t("externalMount.removeConfirmAction"),
+  });
+  await waitFor(() => expect(action).toBeEnabled());
+  return action;
+}
+
+const confirmBody =
+  "『原稿』のマウントを解除します。シーンはフォルダから切り離した普通のシーンとして残ります。ファイルに書き出していない編集は、先に書き出します。解除でファイルが削除されることはありません。";
+const archivedNote =
+  "アーカイブされていたシーン（ファイルが外で削除された物など）も、一覧に出ます。";
+
+it("確認画面は残るシーンを案内し、監視の解除ができない時も知らせる", async () => {
+  vi.mocked(mountApi.unregisterMount).mockRejectedValueOnce(new Error("busy"));
+  const action = await openRemoveConfirm();
+  expect(screen.getByText(confirmBody)).toBeTruthy();
+  expect(screen.queryByText(archivedNote)).toBeNull();
+  fireEvent.click(action);
   await waitFor(() =>
     expect(toast.error).toHaveBeenCalledWith(i18next.t("common.error")),
   );
   expect(toast.success).not.toHaveBeenCalled();
 });
 
-it("英語でも残る場面と書き出し待ちを案内する", async () => {
+it("保管したシーンがある時は、一覧に出ることも案内する", async () => {
+  await db.insert(treeNodes).values({
+    id: "archived",
+    projectId,
+    nodeType: "scene",
+    title: "保管",
+    sortOrder: "a1",
+    sourceUri: buildSourceUri(root.id, "02.md"),
+    archivedAt: file.mtime,
+  });
+  await openRemoveConfirm();
+  expect(screen.getByText(confirmBody)).toBeTruthy();
+  expect(screen.getByText(archivedNote)).toBeTruthy();
+});
+
+it("接続できないフォルダの確認画面は、書き出さないことを案内する", async () => {
+  await startOffline();
+  await openRemoveConfirm();
+  expect(
+    screen.getByText(
+      "『原稿』のマウントを解除します。シーンはフォルダから切り離した普通のシーンとして残ります。フォルダに接続できないため、ファイルには書き出さずに解除します。本文はアプリに残りますが、ファイルは古いままになることがあります。解除でファイルが削除されることはありません。",
+    ),
+  ).toBeTruthy();
+});
+
+it("接続できないフォルダも監視の解除を試し、失敗しても解除する", async () => {
+  await startOffline();
+  vi.mocked(mountApi.unregisterMount).mockRejectedValueOnce(new Error("busy"));
+  await removeExternalMount(root.id);
+  expect(mountApi.unregisterMount).toHaveBeenCalledExactlyOnceWith(root.id);
+  expect(await loadRootsFromSettings()).toEqual([]);
+  expect((await getNode(sceneId))?.sourceUri).toBeNull();
+  expect(toast.success).toHaveBeenCalledWith(
+    i18next.t("externalMount.toast.removed"),
+  );
+});
+
+it("英語でも残るシーンと書き出し待ちを案内する", async () => {
   await ensureLocale("en");
   const t = i18next.getFixedT("en");
   expect(t("externalMount.removeConfirmBody", { label: "Draft" })).toBe(
-    'Disconnect "Draft". Its scenes stay in the app as ordinary scenes, detached from the folder. The Markdown files on disk are not changed.',
+    'Disconnect "Draft". Its scenes stay in the app as ordinary scenes, detached from the folder. Edits not yet written are saved to their files first. Disconnecting does not delete any file.',
+  );
+  expect(
+    t("externalMount.removeConfirmBodyUnreachable", { label: "Draft" }),
+  ).toBe(
+    "Disconnect \"Draft\". Its scenes stay in the app as ordinary scenes, detached from the folder. The folder can't be reached, so its files won't be updated before disconnecting. The text stays in the app, but the files may be out of date. Disconnecting does not delete any file.",
+  );
+  expect(t("externalMount.removeConfirmArchived")).toBe(
+    "Archived scenes (such as those whose files were deleted) will also appear in the list.",
   );
   expect(t("externalMount.toast.unsavedScenes")).toBe(
-    "Some scenes could not be saved to their files, so the folder was not disconnected.",
+    "Some scenes could not finish saving to their files, so the folder was not disconnected. If a file conflict is waiting, resolve it, then try again.",
   );
 });
