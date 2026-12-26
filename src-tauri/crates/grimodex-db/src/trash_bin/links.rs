@@ -10,6 +10,10 @@ use serde_json::{json, Value};
 use super::{NarrativeChangeEventInput, SkippedLink};
 
 mod apply;
+mod history;
+mod unsaved;
+
+pub(crate) use unsaved::foreshadow_unsaved;
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,6 +22,12 @@ struct Snapshot {
     unreadable: BTreeMap<String, usize>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     mismatch: BTreeMap<String, usize>,
+    /// 控えない紐づけの種類ごとの件数。この欄の無い控えは、件数を持たない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unsaved: Option<BTreeMap<String, usize>>,
+    /// 控えを作った時の最後の履歴。これより後の履歴は、削除の後の編集。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    journal_mark: Option<String>,
 }
 
 #[derive(Default)]
@@ -25,6 +35,8 @@ pub(crate) struct Outcome {
     pub events: Vec<NarrativeChangeEventInput>,
     pub skipped: Vec<SkippedLink>,
     pub expired: bool,
+    /// 控えない紐づけの件数を持たない控え。
+    pub unrecorded: bool,
 }
 
 impl Outcome {
@@ -209,6 +221,8 @@ pub(crate) fn capture(
         )?;
     }
     snapshot.check_project(conn, project)?;
+    snapshot.unsaved = Some(unsaved::count(conn, kind, original)?);
+    snapshot.journal_mark = history::mark(conn)?;
     // 同じ履歴で再削除した後は、以前の控えをゴミ箱専用にする。
     conn.execute(
         "UPDATE trash_link_snapshots SET journal_id=NULL
@@ -310,7 +324,7 @@ pub(crate) fn skipped_scene_links(
             for kind in ["authorReveal", "reveal"] {
                 let count = snapshot.rows.get(kind).map_or(0, Vec::len);
                 if count > 0 {
-                    outcome.skip(kind, "unauthorized", count);
+                    outcome.skip(kind, "notRestored", count);
                 }
             }
         } else {

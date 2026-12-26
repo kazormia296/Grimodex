@@ -1,0 +1,171 @@
+//! 復元で戻した参加と開示を、出来事の編集の履歴の写しにも入れる。
+//! 復元は版を付け替えるので、削除と復元の間の編集も取り消せる。写しがそのままだと、
+//! その取り消しで参加と開示が写しの値（空）になる。
+
+use rusqlite::{params, types::ValueRef, Connection, OptionalExtension};
+use serde_json::{json, Value};
+
+pub(super) enum Restored<'a> {
+    Participant(Option<&'a str>),
+    /// 写しの `eventData` の欄の名前。
+    Reveal(&'a [&'a str]),
+}
+
+/// 控えを作る時点の最後の履歴。
+pub(super) fn mark(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT id FROM undo_journal ORDER BY rowid DESC LIMIT 1",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+/// `ids` は元の番号と戻した番号。`mark` が無い控えでは、元の番号の置き換えだけをする。
+/// 読めない行は、その行の取り消しがもともとできないので飛ばす。
+pub(super) fn carry(
+    conn: &Connection,
+    project: &str,
+    event: &str,
+    ids: (&str, &str),
+    mark: Option<Option<&str>>,
+    restored: &Restored<'_>,
+) -> anyhow::Result<()> {
+    // 削除の後の履歴は、目印より後の行。目印の行が無ければ、足さない。
+    let after: Option<i64> = match mark {
+        Some(Some(id)) => conn
+            .query_row("SELECT rowid FROM undo_journal WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?,
+        Some(None) => Some(0),
+        None => None,
+    };
+    let text = |value: ValueRef<'_>| value.as_str().ok().map(str::to_owned);
+    let rows = conn
+        .prepare(
+            "SELECT id, entity_kind, before_json, after_json, rowid FROM undo_journal
+              WHERE project_id=?1
+                AND ((entity_kind='event' AND entity_id=?2) OR entity_kind='chronicle_bulk')",
+        )?
+        .query_map([project, event], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                [text(row.get_ref(2)?), text(row.get_ref(3)?)],
+                row.get::<_, i64>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (journal, kind, raw, row) in rows {
+        let after_deletion = after.is_some_and(|after| row > after);
+        let mut sides = raw.map(|raw| raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()));
+        let changed = if kind == "chronicle_bulk" {
+            patch_bulk(&mut sides, event, ids, after_deletion, restored)
+        } else {
+            let [before, after] = &mut sides;
+            patch(
+                [before.as_mut(), after.as_mut()],
+                ids,
+                after_deletion,
+                restored,
+            )
+        };
+        for ((column, side), changed) in ["before_json", "after_json"]
+            .into_iter()
+            .zip(&sides)
+            .zip(changed)
+        {
+            if let Some(side) = side.as_ref().filter(|_| changed) {
+                conn.execute(
+                    &format!("UPDATE undo_journal SET {column}=?1 WHERE id=?2"),
+                    params![serde_json::to_string(side)?, journal],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 一括編集の写しは、出来事ごとの写しを持つ状態だけを直す。
+fn patch_bulk(
+    sides: &mut [Option<Value>; 2],
+    event: &str,
+    ids: (&str, &str),
+    after_deletion: bool,
+    restored: &Restored<'_>,
+) -> [bool; 2] {
+    let [before, after] = sides.each_mut().map(|side| {
+        side.as_mut()
+            .and_then(|side| side["events"].as_array_mut())
+            .into_iter()
+            .flatten()
+            .find(|state| state["eventId"] == event)
+            .and_then(|state| state.get_mut("snapshot"))
+    });
+    patch([before, after], ids, after_deletion, restored)
+}
+
+/// 1 つの操作の前後の写しを直し、直した側を返す。元の番号はいつでも戻した番号に替える。
+/// 空の値は、削除の後の操作で、前後のどちらもその値を持たない時だけ埋める。
+fn patch(
+    sides: [Option<&mut Value>; 2],
+    (original, id): (&str, &str),
+    after_deletion: bool,
+    restored: &Restored<'_>,
+) -> [bool; 2] {
+    let mut changed = [false; 2];
+    match restored {
+        Restored::Participant(role) => {
+            let names = |who: &Value| who["codexEntryId"] == original || who["codexEntryId"] == id;
+            let fill = after_deletion
+                && !sides.iter().flatten().any(|side| {
+                    side["participants"]
+                        .as_array()
+                        .is_some_and(|rows| rows.iter().any(names))
+                });
+            for (side, changed) in sides.into_iter().zip(&mut changed) {
+                let Some(rows) = side.and_then(|side| side["participants"].as_array_mut()) else {
+                    continue;
+                };
+                for who in rows
+                    .iter_mut()
+                    .filter(|who| who["codexEntryId"] == original)
+                {
+                    who["codexEntryId"] = json!(id);
+                    *changed = true;
+                }
+                if fill {
+                    rows.push(json!({"codexEntryId": id, "role": role}));
+                    rows.sort_by(|a, b| {
+                        a["codexEntryId"].as_str().cmp(&b["codexEntryId"].as_str())
+                    });
+                    *changed = true;
+                }
+            }
+        }
+        Restored::Reveal(keys) => {
+            let mut sides = sides.map(|side| {
+                side.and_then(|side| side.get_mut("eventData"))
+                    .and_then(Value::as_object_mut)
+            });
+            for key in *keys {
+                let fill = after_deletion
+                    && sides
+                        .iter()
+                        .flatten()
+                        .all(|data| data.get(*key).is_none_or(Value::is_null));
+                for (data, changed) in sides.iter_mut().zip(&mut changed) {
+                    let Some(data) = data else {
+                        continue;
+                    };
+                    if fill || data.get(*key).is_some_and(|value| value == original) {
+                        data.insert((*key).to_owned(), json!(id));
+                        *changed = true;
+                    }
+                }
+            }
+        }
+    }
+    changed
+}

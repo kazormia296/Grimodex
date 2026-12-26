@@ -1051,11 +1051,7 @@ fn restore_linked_item(db: &Database, kind: &str, body: Value, receipt: &Value) 
             "projectId": PROJECT, "itemId": "trashed",
         })),
     )?;
-    if kind == "scene" {
-        assert_eq!(result.broken_links, ["linksNotSaved"]);
-    } else {
-        assert!(result.broken_links.is_empty());
-    }
+    assert!(result.broken_links.is_empty(), "{:?}", result.broken_links);
     Ok(result.new_id)
 }
 
@@ -1200,8 +1196,8 @@ fn 画面を介さない取り消しでは開示の指定を件数で返す() ->
     assert_eq!(
         result["skippedLinks"],
         json!([
-            {"kind":"authorReveal","reason":"unauthorized","count":1},
-            {"kind":"reveal","reason":"unauthorized","count":1},
+            {"kind":"authorReveal","reason":"notRestored","count":1},
+            {"kind":"reveal","reason":"notRestored","count":1},
         ])
     );
     Ok(())
@@ -1592,6 +1588,84 @@ fn 一括編集の後に項目を削除して復元しても一括編集を取�
         assert_eq!(start(&db)?, 30);
         journal(&db, &bulk, "undo")?;
         assert_eq!(start(&db)?, 10);
+    }
+    Ok(())
+}
+
+#[test]
+fn 削除と復元の間と前の編集を取り消してやり直しても復元した開示は保たれる() -> Result<()> {
+    let db = db()?;
+    create_node(&db, "scene", "scene", None, "a0")?;
+    create_event(&db, "event", json!({"revealSceneId": "scene"}))?;
+    let retitle = |title: &str| -> Result<Value> {
+        let context = human();
+        agent_event_update_with_authority_impl(
+            &db,
+            dto(wire(
+                &context,
+                json!({
+                    "eventId": "event", "baseVersion": stamp(&db, "events", "event")?.0,
+                    "title": title,
+                }),
+            )),
+            context,
+        )
+    };
+    let earlier = retitle("前の編集")?;
+    let context = human();
+    let deleted = tree::tree_node_delete_wire_with_authority(
+        &db,
+        dto(wire(
+            &context,
+            json!({"nodeId":"scene", "collectLinks":true}),
+        )),
+        Some(context),
+    )?;
+    let between = retitle("間の編集")?;
+    // 一括編集の写しと、読めない行。
+    db.with_conn(|conn| {
+        Ok(conn.execute_batch(
+            r#"INSERT INTO undo_journal(id,project_id,surface,entity_kind,entity_id,op_kind,
+                 before_json,after_json,base_version,result_version) VALUES
+               ('bulk','reference-feed','manual','chronicle_bulk','bulk','update',
+                '{"events":[{"kind":"eventDelete","eventId":"event","snapshot":{"eventData":{"id":"event","revealSceneId":null},"participants":[]},"lastVersion":0}],"scenes":[]}',
+                NULL,0,0),
+               ('broken','reference-feed','manual','event','event','update','{','{',99,99);"#,
+        )?)
+    })?;
+    let new_id = restore_linked_item(
+        &db,
+        "scene",
+        json!({"originalId": "scene", "title": "scene", "body": DOC}),
+        &deleted["sceneLinkSnapshots"][0],
+    )?;
+    let reveal = |sql: &str| -> Result<Option<String>> {
+        db.with_conn(|conn| Ok(conn.query_row(sql, [], |row| row.get(0))?))
+    };
+    let current = "SELECT reveal_scene_id FROM events WHERE id='event'";
+    assert_eq!(reveal(current)?.as_deref(), Some(new_id.as_str()));
+    assert_eq!(
+        reveal(
+            "SELECT json_extract(before_json,'$.events[0].snapshot.eventData.revealSceneId')
+               FROM undo_journal WHERE id='bulk'"
+        )?
+        .as_deref(),
+        Some(new_id.as_str())
+    );
+
+    for (edit, direction) in [
+        (&between, "undo"),
+        (&between, "redo"),
+        (&between, "undo"),
+        (&earlier, "undo"),
+        (&earlier, "redo"),
+    ] {
+        journal(&db, edit, direction)?;
+        assert_eq!(
+            reveal(current)?.as_deref(),
+            Some(new_id.as_str()),
+            "{direction}"
+        );
     }
     Ok(())
 }

@@ -266,7 +266,14 @@ fn drops_missing_and_cross_project_references() {
     let result = restore_codex(&db, "broken-refs", fields);
     assert_eq!(
         result.broken_links,
-        ["phaseAnchor", "phaseValues", "linksNotSaved"]
+        [
+            "phaseAnchor",
+            "phaseValues",
+            "phaseValues",
+            "phaseAnchor",
+            "phaseValues",
+            "linksNotSaved"
+        ]
     );
     let rows = phase_rows(&db, &result.new_id);
     assert_eq!(rows.len(), 2);
@@ -691,7 +698,7 @@ fn restores_phase_stickies_onto_the_restored_phases() {
 }
 
 #[test]
-fn unusable_phase_stickies_are_reported_once_and_the_rest_restore() {
+fn unusable_phase_stickies_are_counted_and_the_rest_restore() {
     let db = test_db();
     let mut fields = codex_payload();
     fields["phases"] = json!([
@@ -703,7 +710,10 @@ fn unusable_phase_stickies_are_reported_once_and_the_rest_restore() {
 
     let result = restore_codex(&db, "broken-phase-stickies", fields);
 
-    assert_eq!(result.broken_links, ["stickies", "linksNotSaved"]);
+    assert_eq!(
+        result.broken_links,
+        ["stickies", "stickies", "stickies", "linksNotSaved"]
+    );
     let bodies: Vec<Value> = stickies_of(&db, &result.new_id)
         .into_iter()
         .map(|row| row["body"].clone())

@@ -16,6 +16,7 @@ const OCCUPIED: &str = "occupied";
 const UNREADABLE: &str = "unreadable";
 const WITHHELD: &str = "withheld";
 const NOT_RESTORED: &str = "notRestored";
+const NOT_SAVED: &str = "notSaved";
 
 /// 出来事ごとに、戻す開示の欄（控えの種類の名前と写しの欄の名前）をまとめる。版は 1 回だけ進める。
 type Reveals = BTreeMap<String, Vec<(&'static str, &'static str)>>;
@@ -26,6 +27,8 @@ struct Owner<'a> {
     kind: &'a str,
     original: &'a str,
     id: &'a str,
+    /// 削除の後の履歴を見分ける目印。無い控えでは、値の置き換えだけをする。
+    journal_mark: Option<Option<&'a str>>,
 }
 
 fn key<'a>(row: &'a Value, name: &str) -> Option<&'a str> {
@@ -60,7 +63,24 @@ pub(super) fn write(
         kind,
         original,
         id,
+        journal_mark: snapshot
+            .unsaved
+            .is_some()
+            .then_some(snapshot.journal_mark.as_deref()),
     };
+    // 「元に戻す」は元の番号で戻すので、控えない分の件数はゴミ箱の復元でだけ知らせる。
+    if id != original {
+        match &snapshot.unsaved {
+            Some(unsaved) => {
+                for (name, count) in unsaved {
+                    if *count > 0 {
+                        outcome.skip(name, NOT_SAVED, *count);
+                    }
+                }
+            }
+            None => outcome.unrecorded = true,
+        }
+    }
     let ids = |field: &str| {
         snapshot
             .rows
@@ -141,6 +161,8 @@ pub(super) fn write(
             for (name, _) in fields {
                 outcome.skip(name, UNREADABLE, 1);
             }
+        } else {
+            owner.carry(event, &history::Restored::Reveal(&keys))?;
         }
     }
     if kind != "scene"
@@ -195,6 +217,21 @@ fn unreadable_data(error: &anyhow::Error) -> bool {
 type Skip = Option<&'static str>;
 
 impl Owner<'_> {
+    /// 戻した参加と開示を、出来事の履歴の写しにも入れる。
+    fn carry(&self, event: &str, restored: &history::Restored<'_>) -> anyhow::Result<()> {
+        if self.id == self.original {
+            return Ok(());
+        }
+        history::carry(
+            self.conn,
+            self.project,
+            event,
+            (self.original, self.id),
+            self.journal_mark,
+            restored,
+        )
+    }
+
     /// 原本が残っていて、作者が原本からこの固定（会話の固定・起点、ピン）を外していれば true。
     fn released(&self, name: &str, row: &Value) -> anyhow::Result<bool> {
         let (table, prefix) = match self.kind {
@@ -450,6 +487,7 @@ impl Owner<'_> {
                         id,
                         row["role"].as_str(),
                     )?;
+                    self.carry(event, &history::Restored::Participant(row["role"].as_str()))?;
                 }
                 usize::from(!linked)
             }

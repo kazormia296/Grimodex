@@ -400,7 +400,7 @@ fn 開示の二つの欄を別々に調べて空の欄だけに書く() -> anyho
     })?;
     record(&db, "trash", "scene", "s", &receipt)?;
     let result = restore(&db, restore_request("trash"))?;
-    assert_eq!(result.broken_links, ["linksNotSaved"]);
+    assert!(result.broken_links.is_empty(), "{:?}", result.broken_links);
     assert_eq!(
         result.skipped_links.iter().map(|s| s.count).sum::<usize>(),
         4
@@ -532,7 +532,7 @@ fn 空の控えを記録に結び復元に使った受け取りを記す() -> an
         conn.execute(
             "INSERT INTO trash_link_snapshots
              (receipt_id,project_id,kind,original_id,journal_id,rows_json,created_at)
-             VALUES ('receipt',?1,'snippet','old','journal','{\"rows\":{},\"unreadable\":{}}',datetime('now'))",
+             VALUES ('receipt',?1,'snippet','old','journal','{\"rows\":{},\"unreadable\":{},\"unsaved\":{}}',datetime('now'))",
             [PROJECT],
         )?;
         Ok(())

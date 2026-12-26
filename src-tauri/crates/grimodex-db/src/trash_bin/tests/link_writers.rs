@@ -421,3 +421,78 @@ fn 伏線の紐づけの復元は伏線の履歴の中身によらず全部戻�
     );
     Ok(())
 }
+
+fn replay(db: &Database, edit: &Value, direction: &str) -> anyhow::Result<()> {
+    crate::agent_writes::agent_undo_journal_wire_impl(
+        db,
+        serde_json::from_value(json!({
+            "requestId": uuid::Uuid::new_v4().to_string(), "projectId": PROJECT,
+            "sessionId": "session", "journalId": edit["undoJournalId"], "direction": direction,
+            "authorityRoute": "history-replay", "origin": direction,
+            "caller": "undo-redo-command",
+            "controls": ["original-transaction","journal-lineage","typed-writer","occ",
+                         "change-event","change-feed"]
+        }))?,
+    )?;
+    Ok(())
+}
+
+fn edit_participants(db: &Database, ids: &[&str]) -> anyhow::Result<Value> {
+    let base: i64 = one(db, "SELECT version FROM events WHERE id='e'")?;
+    crate::agent_writes::agent_event_set_participants_impl(
+        db,
+        serde_json::from_value(json!({
+            "projectId": PROJECT, "sessionId": "session", "surface": "manual",
+            "eventId": "e", "baseVersion": base, "codexEntryIds": ids
+        }))?,
+    )
+}
+
+fn edit_title(db: &Database, title: &str) -> anyhow::Result<Value> {
+    let base: i64 = one(db, "SELECT version FROM events WHERE id='e'")?;
+    crate::agent_writes::agent_event_update_impl(
+        db,
+        serde_json::from_value(json!({
+            "projectId": PROJECT, "sessionId": "session", "surface": "manual",
+            "eventId": "e", "baseVersion": base, "title": title
+        }))?,
+    )
+}
+
+fn participants(db: &Database) -> anyhow::Result<String> {
+    one(
+        db,
+        "SELECT ifnull(group_concat(codex_entry_id, ','), '') FROM
+           (SELECT codex_entry_id FROM event_participants WHERE event_id='e'
+             ORDER BY codex_entry_id)",
+    )
+}
+
+#[test]
+fn 削除と復元の間の編集を取り消してやり直しても戻した参加は残る() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SETUP)?;
+    let joined = edit_participants(&db, &["x"])?;
+    let receipt = capture(&db, "codex-entry", "x")?;
+    delete_entry(&db)?;
+    record_codex(&db, &receipt)?;
+    let added = edit_participants(&db, &["y"])?;
+    let renamed = edit_title(&db, "間の編集")?;
+    let new_id = restore(&db, restore_request("item"))?.new_id;
+    let both = format!("{new_id},y");
+    assert_eq!(participants(&db)?, both);
+
+    replay(&db, &renamed, "undo")?;
+    assert_eq!(participants(&db)?, both);
+    replay(&db, &added, "undo")?;
+    assert_eq!(participants(&db)?, new_id);
+    replay(&db, &added, "redo")?;
+    assert_eq!(participants(&db)?, both);
+    replay(&db, &added, "undo")?;
+    // 削除の前に足した参加の取り消しは、戻した番号の参加を外す。
+    replay(&db, &joined, "undo")?;
+    assert_eq!(participants(&db)?, "");
+    replay(&db, &joined, "redo")?;
+    assert_eq!(participants(&db)?, new_id);
+    Ok(())
+}

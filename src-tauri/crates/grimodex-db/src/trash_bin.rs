@@ -369,33 +369,34 @@ fn restore_editor_stickies_in_tx(
         &document_key,
         item_payload.get("stickies"),
     )?;
-    // Codex の段階の付箋が先に同じ印を足していることがある。
-    if broken && !restored.broken_links.iter().any(|link| link == "stickies") {
-        restored.broken_links.push("stickies".to_string());
-    }
+    // 印は作れなかった 1 件ごとに足す。画面はその数を件数として知らせる。
+    restored
+        .broken_links
+        .extend(std::iter::repeat_n("stickies".to_string(), broken));
     Ok(())
 }
 
-/// 記録の付箋の一覧を `document_key` の持ち主に作り直す。作れない物があれば `true`。
+/// 記録の付箋の一覧を `document_key` の持ち主に作り直し、作れなかった数を返す。
+/// 一覧として読めない時は数えられないので 1。
 fn restore_sticky_list_in_tx(
     conn: &rusqlite::Connection,
     project_id: &str,
     id_scope: &str,
     document_key: &str,
     stickies: Option<&Value>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<usize> {
     let stickies = match stickies {
-        None | Some(Value::Null) => return Ok(false),
+        None | Some(Value::Null) => return Ok(0),
         Some(Value::Array(stickies)) => stickies,
-        Some(_) => return Ok(true),
+        Some(_) => return Ok(1),
     };
-    let mut broken = false;
+    let mut broken = 0;
     for (index, value) in stickies.iter().enumerate() {
         let Some(sticky) =
             restored_sticky_payload(value, id_scope, index, project_id, document_key)
                 .filter(|sticky| editor_stickies::validate_create_content(sticky).is_ok())
         else {
-            broken = true;
+            broken += 1;
             continue;
         };
         editor_stickies::create_with_conn(conn, sticky)?;
@@ -955,13 +956,13 @@ fn restore_foreshadow_in_tx(
         );
     }
     let new_id = restore_id("foreshadow", item_id);
-    let mut broken_links = vec!["setups".to_string()];
+    let mut broken_links = Vec::new();
     let payoff_scene_id = match optional_string(payload, "payoffSceneRef") {
         Some(scene_id) if project_row_exists(conn, "tree_nodes", "id", &scene_id, project_id)? => {
             Some(scene_id)
         }
         Some(_) => {
-            broken_links.insert(0, "payoffScene".to_string());
+            broken_links.push("payoffScene".to_string());
             None
         }
         None => None,
@@ -1150,12 +1151,23 @@ pub fn restore(
                 )?,
                 None => None,
             };
-            if trash_row.1 == "scene" || links.is_none() {
+            if links.as_ref().is_none_or(|outcome| outcome.unrecorded) {
                 restored.broken_links.push("linksNotSaved".into());
             }
             if let Some(outcome) = links {
                 skipped_links = outcome.skipped;
                 phase_events.extend(outcome.events);
+            }
+        }
+        if trash_row.1 == "foreshadow" {
+            // 伏線の持ち物は控えないので、削除の履歴から件数だけを知らせる。
+            let unsaved = match item_payload["originalId"].as_str() {
+                Some(original) => links::foreshadow_unsaved(&tx, &payload.project_id, original)?,
+                None => None,
+            };
+            match unsaved {
+                Some(unsaved) => skipped_links = unsaved,
+                None => restored.broken_links.push("linksNotSaved".into()),
             }
         }
         let object_key = narrative_object_key(restored.entity_kind, &restored.new_id);
@@ -1326,6 +1338,7 @@ mod tests {
     mod fields;
     mod link_writers;
     mod links;
+    mod notices;
     mod phases;
     mod stickies;
 

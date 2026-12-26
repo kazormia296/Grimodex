@@ -1,0 +1,201 @@
+//! 控えない紐づけは、種類と実数で知らせる。無い時は何も知らせない。
+
+use super::*;
+
+fn run(db: &Database, sql: &str) -> anyhow::Result<()> {
+    db.with_conn(|conn| Ok(conn.execute_batch(sql)?))
+}
+
+fn deleted_and_restored(
+    db: &Database,
+    kind: &str,
+    original: &str,
+    delete: &str,
+    strip_unsaved: bool,
+) -> anyhow::Result<TrashBinRestoreResult> {
+    let receipt =
+        db.with_conn(|c| super::super::links::capture(c, PROJECT, kind, original, "j"))?;
+    run(db, delete)?;
+    let mut request = serde_json::to_value(structure_payload(
+        "item",
+        kind,
+        json!({"originalId":original,"title":"題","name":"名","category":"lore",
+               "contextMode":"mentioned","body":"{}","tags":"[]"}),
+    ))?;
+    request["linkReceiptId"] = receipt["receiptId"].clone();
+    create(db, serde_json::from_value(request)?)?;
+    if strip_unsaved {
+        run(
+            db,
+            "UPDATE trash_link_snapshots
+                SET rows_json=json_remove(rows_json,'$.unsaved','$.journal_mark')",
+        )?;
+    }
+    restore(db, restore_request("item"))
+}
+
+fn not_saved(result: &TrashBinRestoreResult) -> Vec<(String, usize)> {
+    result
+        .skipped_links
+        .iter()
+        .filter(|row| row.reason == "notSaved")
+        .map(|row| (row.kind.clone(), row.count))
+        .collect()
+}
+
+fn rows(rows: &[(&str, usize)]) -> Vec<(String, usize)> {
+    rows.iter()
+        .map(|(kind, count)| ((*kind).to_owned(), *count))
+        .collect()
+}
+
+const SCENE: &str = "
+    INSERT INTO tree_nodes(id,project_id,node_type) VALUES ('s','default-project','scene');
+    INSERT INTO codex_entries(id,project_id,type,name) VALUES
+      ('a','default-project','lore','a'),('b','default-project','lore','b');";
+
+const SCENE_LINKS: &str = "
+    INSERT INTO scene_codex_pins(scene_id,entry_id,created_at)
+      VALUES ('s','a','2026-12-26'),('s','b','2026-12-26');
+    INSERT INTO snippets(id,project_id,title,content,scene_id)
+      VALUES ('n','default-project','n','{}','s');
+    INSERT INTO chat_sessions(id,project_id,node_id) VALUES ('c','default-project','s');
+    INSERT INTO content_versions(id,entity_type,entity_id,content,version_number)
+      VALUES ('v','scene','s','{}',1);";
+
+#[test]
+fn 場面の控えない紐づけは種類と実数で知らせる() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SCENE)?;
+    run(&db, SCENE_LINKS)?;
+    let result = deleted_and_restored(
+        &db,
+        "scene",
+        "s",
+        "DELETE FROM tree_nodes WHERE id='s'",
+        false,
+    )?;
+    assert_eq!(
+        not_saved(&result),
+        rows(&[
+            ("chatSession", 1),
+            ("scenePin", 2),
+            ("snippetScene", 1),
+            ("versions", 1)
+        ])
+    );
+    assert!(result.broken_links.is_empty(), "{:?}", result.broken_links);
+    Ok(())
+}
+
+#[test]
+fn 紐づけの無い場面は何も知らせない() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SCENE)?;
+    let result = deleted_and_restored(
+        &db,
+        "scene",
+        "s",
+        "DELETE FROM tree_nodes WHERE id='s'",
+        false,
+    )?;
+    assert!(result.skipped_links.is_empty());
+    assert!(result.broken_links.is_empty(), "{:?}", result.broken_links);
+    Ok(())
+}
+
+#[test]
+fn 件数を持たない控えは紐づけを保存していないと知らせる() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SCENE)?;
+    run(&db, SCENE_LINKS)?;
+    let result = deleted_and_restored(
+        &db,
+        "scene",
+        "s",
+        "DELETE FROM tree_nodes WHERE id='s'",
+        true,
+    )?;
+    assert!(not_saved(&result).is_empty());
+    assert_eq!(result.broken_links, ["linksNotSaved"]);
+    Ok(())
+}
+
+#[test]
+fn 項目の控えない参照は実数で知らせる() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SCENE)?;
+    run(
+        &db,
+        "UPDATE tree_nodes SET pov_character_id='a', location_id='a' WHERE id='s';
+         UPDATE codex_entries SET parent_id='a' WHERE id='b';
+         INSERT INTO events(id,project_id,title,ordinal,primary_codex_id) VALUES
+           ('e1','default-project','1','a0','a'),('e2','default-project','2','a1','a');",
+    )?;
+    let result = deleted_and_restored(
+        &db,
+        "codex-entry",
+        "a",
+        "DELETE FROM codex_entries WHERE id='a'",
+        false,
+    )?;
+    assert_eq!(
+        not_saved(&result),
+        rows(&[
+            ("childEntry", 1),
+            ("eventPrimary", 2),
+            ("location", 1),
+            ("povCharacter", 1)
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+fn 伏線の持ち物は削除の履歴の件数で知らせる() -> anyhow::Result<()> {
+    for (setups, journal) in [(2, true), (0, true), (0, false)] {
+        let db = test_db();
+        run(
+            &db,
+            "INSERT INTO tree_nodes(id,project_id,node_type) VALUES ('s','default-project','scene');
+             INSERT INTO foreshadows(id,project_id,title,intent,created_at,updated_at)
+               VALUES ('f','default-project','伏線','狙い',0,0);",
+        )?;
+        for index in 0..setups {
+            run(
+                &db,
+                &format!(
+                    "INSERT INTO foreshadow_setups(id,foreshadow_id,scene_id,from_pos,to_pos,kind,semantic_key,created_at,updated_at)
+                       VALUES ('u{index}','f','s',{index},{index}+1,'designated_existing','key{index}',0,0)"
+                ),
+            )?;
+        }
+        if journal {
+            crate::foreshadow::delete(
+                &db,
+                crate::foreshadow::ForeshadowDeletePayload {
+                    id: "f".into(),
+                    project_id: PROJECT.into(),
+                    base_version: 0,
+                    context: Default::default(),
+                },
+            )?;
+        } else {
+            run(&db, "DELETE FROM foreshadows WHERE id='f'")?;
+        }
+        create(
+            &db,
+            structure_payload(
+                "item",
+                "foreshadow",
+                json!({"originalId":"f","projectId":PROJECT,"title":"伏線","intent":"狙い"}),
+            ),
+        )?;
+        let result = restore(&db, restore_request("item"))?;
+        let expected: &[(&str, usize)] = if setups > 0 { &[("setups", 2)] } else { &[] };
+        assert_eq!(not_saved(&result), rows(expected), "{setups} {journal}");
+        let broken: &[&str] = if journal { &[] } else { &["linksNotSaved"] };
+        assert_eq!(result.broken_links, broken, "{setups} {journal}");
+    }
+    Ok(())
+}
