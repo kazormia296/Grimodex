@@ -272,17 +272,35 @@ fn check_review(
     }
     let mut documents = HashMap::new();
     for row in rows(e, "evidenceSet")? {
-        closed(
-            row,
-            &[
-                "evidenceRef",
-                "documentRef",
-                "quote",
-                "quoteDigest",
-                "sourceKey",
-                "revisionToken",
-            ],
-        )?;
+        ensure!(
+            row.get("fromPos").is_none() == row.get("toPos").is_none(),
+            ENVELOPE
+        );
+        if let (Some(start), Some(end)) = (row.get("fromPos"), row.get("toPos")) {
+            let start = start.as_u64().ok_or_else(|| anyhow!(ENVELOPE))?;
+            let end = end.as_u64().ok_or_else(|| anyhow!(ENVELOPE))?;
+            ensure!(start < end, ENVELOPE);
+            let key = text(row, "sourceKey")?;
+            let scene_id = key.strip_prefix("project:scene:").ok_or_else(|| anyhow!(ENVELOPE))?;
+            let storage: String = conn.query_row(
+                "SELECT content FROM tree_nodes WHERE id=?1 AND project_id=(SELECT project_id FROM narrative_extraction_runs WHERE id=?2) AND node_type='scene' AND (context_mode IS NULL OR context_mode <> 'hidden')",
+                [scene_id, run],
+                |r| r.get(0),
+            )?;
+            ensure!(canonical_quote_matches(&storage, start, end, text(row, "quote")?), ENVELOPE);
+        }
+        let mut evidence_fields = vec![
+            "evidenceRef",
+            "documentRef",
+            "quote",
+            "quoteDigest",
+            "sourceKey",
+            "revisionToken",
+        ];
+        if row.get("fromPos").is_some() {
+            evidence_fields.extend(["fromPos", "toPos"]);
+        }
+        closed(row, &evidence_fields)?;
         let id = text(row, "evidenceRef")?;
         ensure!(
             id != "ev:stub" && basis.contains(text(row, "sourceKey")?),
@@ -317,6 +335,66 @@ fn check_review(
         }
     }
     Ok(())
+}
+
+fn canonical_quote_matches(storage: &str, start: u64, end: u64, quote: &str) -> bool {
+    let Some(canonical) = try_scene_canonical_text(storage) else { return false };
+    let mut utf16 = 0_u64;
+    let mut byte_start = None;
+    let mut byte_end = None;
+    for (byte, ch) in canonical.char_indices() {
+        if utf16 == start { byte_start = Some(byte); }
+        if utf16 == end { byte_end = Some(byte); }
+        utf16 += ch.len_utf16() as u64;
+    }
+    if utf16 == start { byte_start = Some(canonical.len()); }
+    if utf16 == end { byte_end = Some(canonical.len()); }
+    let (Some(a), Some(b)) = (byte_start, byte_end) else { return false };
+    if a >= b { return false; }
+    let selected = &canonical[a..b];
+    if selected.contains('\n') || selected != quote { return false; }
+    let Ok(document) = serde_json::from_str::<Value>(storage) else { return false };
+    let mut ruby_bases = Vec::new();
+    collect_ruby_bases(&document, &mut ruby_bases);
+    ruby_bases.into_iter().all(|base| {
+        if base.is_empty() { return false; }
+        canonical.match_indices(&base).all(|(byte, _)| {
+            let ruby_start = canonical[..byte].encode_utf16().count() as u64;
+            let ruby_end = ruby_start + base.encode_utf16().count() as u64;
+            !(ruby_start < start && start < ruby_end || ruby_start < end && end < ruby_end)
+        })
+    })
+}
+
+fn collect_ruby_bases(value: &Value, output: &mut Vec<String>) {
+    if value.get("type").and_then(Value::as_str) == Some("ruby") {
+        if let Some(base) = value.get("attrs").and_then(|attrs| attrs.get("base")).and_then(Value::as_str) {
+            output.push(base.replace("\r\n", "\n").replace('\r', "\n"));
+        }
+    }
+    match value {
+        Value::Array(values) => values.iter().for_each(|value| collect_ruby_bases(value, output)),
+        Value::Object(values) => values.values().for_each(|value| collect_ruby_bases(value, output)),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::items_after_test_module)]
+mod position_tests {
+    use super::canonical_quote_matches;
+
+    #[test]
+    fn utf16_positions_match_and_reject_surrogate_splits_and_paragraph_crossings() {
+        let emoji = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"a😀b"}]}]}"#;
+        assert!(canonical_quote_matches(emoji, 1, 3, "😀"));
+        assert!(!canonical_quote_matches(emoji, 2, 3, ""));
+        let paragraphs = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"one"}]},{"type":"paragraph","content":[{"type":"text","text":"two"}]}]}"#;
+        assert!(!canonical_quote_matches(paragraphs, 1, 6, "ne\ntw"));
+        let ruby = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"ruby","attrs":{"base":"漢字","reading":"かんじ"}}]}]}"#;
+        assert!(canonical_quote_matches(ruby, 0, 2, "漢字"));
+        assert!(!canonical_quote_matches(ruby, 0, 1, "漢"));
+    }
 }
 
 fn cited_scene_digest(conn: &Connection, project: &str, id: &str) -> Result<String> {

@@ -455,6 +455,29 @@ fn revision_requires_explicit_binding_matching_kind_and_same_root() {
 }
 
 #[test]
+fn optional_positions_validate_quote_and_legacy_envelopes_still_save() {
+    let legacy_db = database(PLOT);
+    assert!(save(&legacy_db, set(PLOT)).is_ok(), "old envelope without positions remains accepted");
+    let db = database(PLOT);
+    sql(&db, "UPDATE tree_nodes SET content='{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"private quote\"}]}]}' WHERE id='a'");
+    let mut data = set(PLOT);
+    env(&mut data)["evidenceSet"][0]["fromPos"] = json!(0);
+    env(&mut data)["evidenceSet"][0]["toPos"] = json!(13);
+    assert!(save(&db, data).is_ok());
+}
+
+#[test]
+fn optional_positions_reject_a_mismatched_quote() {
+    let db = database(PLOT);
+    sql(&db, "UPDATE tree_nodes SET content='{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"private quote\"}]}]}' WHERE id='a'");
+    let mut data = set(PLOT);
+    env(&mut data)["evidenceSet"][0]["fromPos"] = json!(0);
+    env(&mut data)["evidenceSet"][0]["toPos"] = json!(13);
+    env(&mut data)["evidenceSet"][0]["quote"] = json!("wrong quote");
+    assert_eq!(save(&db, data).unwrap_err().to_string(), ENV);
+}
+
+#[test]
 fn revision_rechecks_replaced_quotes_and_schema() {
     let db = database(PLOT);
     let saved = save(&db, set(PLOT)).unwrap();

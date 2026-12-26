@@ -114,6 +114,8 @@ describe("buildD4ReviewEnvelope", () => {
         documentRef: anchor.documentRef,
         quote: anchor.quote,
         quoteDigest: anchor.quoteDigest,
+        fromPos: anchor.canonicalRange.start,
+        toPos: anchor.canonicalRange.end,
         sourceKey: "project:scene:a",
         revisionToken: `v7@${updatedAt}`,
       })),
