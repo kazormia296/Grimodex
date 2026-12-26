@@ -13,6 +13,7 @@ import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { flushAllAutoSaves } from "@/hooks/useAutoSave";
+import { attachNativeMutationMetadata } from "@/lib/nativeMutationMetadata";
 import i18next from "@/lib/i18n";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { makeNodeData } from "@/test-utils/nodeFixture";
@@ -295,7 +296,12 @@ it("D6: 平文の編集は入力をそのまま版 3 で 1 回保存し、履歴
   showPhases(phase);
   const save = vi.spyOn(usePhaseStore.getState(), "updatePhase");
   const patch = { summaryOverride: " Q " };
-  vi.mocked(updatePhase).mockResolvedValue({ ...phase, ...patch, version: 4 });
+  vi.mocked(updatePhase).mockResolvedValue(
+    attachNativeMutationMetadata(
+      { ...phase, ...patch, version: 4 },
+      { maintenanceTransactionId: "phase-update" },
+    ),
+  );
   render(details());
   expect(field()).toHaveValue("P");
   fireEvent.change(field(), { target: { value: patch.summaryOverride } });
