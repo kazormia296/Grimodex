@@ -979,6 +979,26 @@ fn tree_order_redo_refuses_a_move_after_undo() -> anyhow::Result<()> {
 }
 
 #[test]
+fn tree_order_redo_refuses_a_move_to_the_original_key_after_undo() -> anyhow::Result<()> {
+    let UndoneMove {
+        db, plan, receipt, ..
+    } = undo_move_to_an_occupied_key()?;
+    archive(&db, "second", json!("now"), "2026-08-13T01:00:05Z")?;
+    place(&db, "new", "chapter", "a1");
+    let row = db.with_conn(|conn| select_tree_node(conn, "p1", "new"))?;
+    assert_eq!(row["parentId"], "chapter");
+    assert_eq!(row["sortOrder"], "a1");
+    let sql = "SELECT * FROM tree_nodes ORDER BY id";
+    let before = rows(&db, sql);
+    let error = apply_ai_tree_plan(&db, redo_plan(plan, &receipt))
+        .unwrap_err()
+        .to_string();
+    assert!(error.starts_with(PLACEMENT_CONFLICT), "{error}");
+    assert_eq!(rows(&db, sql), before);
+    Ok(())
+}
+
+#[test]
 fn tree_order_redo_without_a_recorded_undo_key_checks_the_original_key() -> anyhow::Result<()> {
     let UndoneMove {
         db, plan, receipt, ..
