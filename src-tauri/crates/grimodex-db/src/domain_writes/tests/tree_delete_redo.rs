@@ -1,11 +1,19 @@
 use super::tree_create_undo::save_body;
-use super::{fixture, tree_create_payload, tree_delete_payload};
+use super::{fixture, tree_create_payload, tree_delete_payload, tree_patch_payload};
+use crate::canonical_feed_snapshots::object_key_identity;
 use crate::domain_writes::{
-    tree_node_create, tree_node_delete, TreeNodeCreatePayload, TreeNodeDeletePayload,
+    tree_node_create, tree_node_delete, tree_node_patch, TreeNodeCreatePayload,
+    TreeNodeDeletePayload,
 };
-use crate::narrative_extraction::change_feed::NarrativeChangeOrigin;
+use crate::narrative_extraction::change_feed::{narrative_object_key, NarrativeChangeOrigin};
+use crate::narrative_extraction::{
+    read_narrative_scene_scope, update_narrative_scene_scope, NarrativeSceneScopeUpdatePayload,
+    NarrativeSceneScopeUpdateV1,
+};
 use crate::Database;
-use serde_json::Value;
+use grimodex_core::narrative_scene_scope::NarrativeScopeConstraintV1;
+use rusqlite::OptionalExtension;
+use serde_json::{json, Value};
 
 fn create(db: &Database, id: &str, kind: &str, order: &str, parent: Option<&str>) {
     tree_node_create(db, tree_create_payload(id, kind, order, parent)).unwrap();
@@ -197,4 +205,270 @@ fn redo_is_not_refused_when_the_same_text_was_only_saved_again() {
         .unwrap();
     save_body(&db, "s", version, RESAVED);
     redo(&db, &deleted).unwrap();
+}
+
+fn patch(
+    db: &Database,
+    id: &str,
+    updated_at: &str,
+    patch: serde_json::Value,
+) -> anyhow::Result<Value> {
+    tree_node_patch(
+        db,
+        tree_patch_payload(id, patch.as_object().unwrap().clone(), None, updated_at),
+    )
+}
+
+/// 範囲の画面と同じ書き手で、場面の範囲を保存する。
+fn save_scope(db: &Database, id: &str, tag: &str) {
+    let binding = db
+        .with_read_transaction(|conn| read_narrative_scene_scope(conn, "p1", id))
+        .unwrap()
+        .binding;
+    let mut material_constraint = binding.material_constraint;
+    material_constraint.timeline = NarrativeScopeConstraintV1::Unresolved {
+        reason: tag.to_owned(),
+    };
+    update_narrative_scene_scope(
+        db,
+        NarrativeSceneScopeUpdatePayload {
+            project_id: "p1".to_owned(),
+            scene_id: id.to_owned(),
+            request_id: format!("scope-{id}-{tag}-request"),
+            session_id: "tree-session".to_owned(),
+            event_uid: format!("scope-{id}-{tag}-event"),
+            base_version: binding.version,
+            updated_at: "2026-01-02T12:00:00Z".to_owned(),
+            scope: NarrativeSceneScopeUpdateV1 {
+                schema_version: binding.schema_version,
+                compatibility_marker: binding.compatibility_marker,
+                query_identity: binding.query_identity,
+                material_constraint,
+                knowledge_holder: binding.knowledge_holder,
+                audience: binding.audience,
+            },
+        },
+    )
+    .unwrap();
+}
+
+fn scope_identity(id: &str) -> String {
+    object_key_identity(&narrative_object_key("scene_scope", id)).unwrap()
+}
+
+fn scope_head(db: &Database, id: &str) -> Option<(String, i64)> {
+    db.with_conn(|conn| {
+        Ok(conn
+            .query_row(
+                "SELECT after_digest, canonical_sequence
+                   FROM narrative_change_object_heads
+                  WHERE project_id = 'p1' AND object_identity = ?1",
+                [scope_identity(id)],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    })
+    .unwrap()
+}
+
+fn scope_event_count(db: &Database, id: &str) -> i64 {
+    db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT count(*) FROM narrative_change_events
+              WHERE project_id = 'p1'
+                AND json_extract(object_key_json, '$.kind') = 'scene-scope'
+                AND json_extract(object_key_json, '$.sceneId') = ?1",
+            [id],
+            |row| row.get(0),
+        )?)
+    })
+    .unwrap()
+}
+
+fn undo_delete(db: &Database, deleted: &Value, id: &str, order: &str, parent: Option<&str>) {
+    tree_node_create(
+        db,
+        replay_of(
+            deleted,
+            NarrativeChangeOrigin::Undo,
+            tree_create_payload(id, "scene", order, parent),
+        ),
+    )
+    .unwrap();
+}
+
+/// フォルダと、そこへ移して範囲の事象を持った場面を作る。
+fn moved_scene() -> Database {
+    let db = fixture();
+    create(&db, "dir", "folder", "z1", None);
+    create(&db, "s", "scene", "a0", None);
+    patch(
+        &db,
+        "s",
+        "2026-01-02T00:00:00Z",
+        json!({"parentId": "dir", "sortOrder": "a1"}),
+    )
+    .unwrap();
+    assert!(scope_head(&db, "s").is_some());
+    db
+}
+
+/// 範囲を変えた場面は、削除の取り消しの後も範囲を書き換えられる。
+#[test]
+fn tree_delete_undo_keeps_a_scene_scope_write_accepted() {
+    let db = moved_scene();
+    let deleted = tree_node_delete(&db, tree_delete_payload("s")).unwrap();
+    undo_delete(&db, &deleted, "s", "a1", Some("dir"));
+    patch(&db, "s", "2026-01-03T00:00:00Z", json!({"sortOrder": "a2"})).unwrap();
+    patch(&db, "s", "2026-01-04T00:00:00Z", json!({"sortOrder": "a3"})).unwrap();
+}
+
+/// 範囲を保存した場面は、削除の取り消しの後も範囲の保存と移動ができる。
+#[test]
+fn tree_delete_undo_keeps_a_scene_scope_save_accepted() {
+    let db = fixture();
+    create(&db, "s", "scene", "a0", None);
+    save_scope(&db, "s", "first");
+    assert!(scope_head(&db, "s").is_some());
+    let deleted = tree_node_delete(&db, tree_delete_payload("s")).unwrap();
+    undo_delete(&db, &deleted, "s", "a0", None);
+    save_scope(&db, "s", "second");
+    patch(&db, "s", "2026-01-03T00:00:00Z", json!({"sortOrder": "a2"})).unwrap();
+}
+
+/// 保管と解除で範囲を進めた場面も、削除の取り消しの後に範囲を書き換えられる。
+#[test]
+fn tree_delete_undo_after_unarchive_keeps_a_scene_scope_write_accepted() {
+    let db = fixture();
+    create(&db, "dir", "folder", "z1", None);
+    create(&db, "s", "scene", "a0", Some("dir"));
+    patch(
+        &db,
+        "s",
+        "2026-01-02T00:00:00Z",
+        json!({"archivedAt": "2026-01-02T00:00:00Z"}),
+    )
+    .unwrap();
+    let archived = scope_event_count(&db, "s");
+    patch(
+        &db,
+        "s",
+        "2026-01-03T00:00:00Z",
+        json!({"archivedAt": null, "parentId": "dir"}),
+    )
+    .unwrap();
+    assert_eq!(scope_event_count(&db, "s"), archived + 1);
+    let deleted = tree_node_delete(&db, tree_delete_payload("s")).unwrap();
+    undo_delete(&db, &deleted, "s", "a0", Some("dir"));
+    patch(&db, "s", "2026-01-04T00:00:00Z", json!({"sortOrder": "a2"})).unwrap();
+}
+
+/// やり直しの後にもう一度取り消しても、範囲の書込みが続く。
+#[test]
+fn tree_delete_redo_and_second_undo_keep_a_scene_scope_write_accepted() {
+    let db = moved_scene();
+    let deleted = tree_node_delete(&db, tree_delete_payload("s")).unwrap();
+    undo_delete(&db, &deleted, "s", "a1", Some("dir"));
+    tree_node_delete(
+        &db,
+        replay_of(
+            &deleted,
+            NarrativeChangeOrigin::Redo,
+            tree_delete_payload("s"),
+        ),
+    )
+    .unwrap();
+    let mut again = replay_of(
+        &deleted,
+        NarrativeChangeOrigin::Undo,
+        tree_create_payload("s", "scene", "a1", Some("dir")),
+    );
+    again.request_id.push_str("-again");
+    again.event_uid.push_str("-again");
+    tree_node_create(&db, again).unwrap();
+    patch(&db, "s", "2026-01-03T00:00:00Z", json!({"sortOrder": "a2"})).unwrap();
+}
+
+#[test]
+fn tree_delete_undo_adds_scope_events_only_to_the_recreated_scene() {
+    let db = moved_scene();
+    create(&db, "kept", "scene", "a4", None);
+    patch(
+        &db,
+        "kept",
+        "2026-01-02T01:00:00Z",
+        json!({"sortOrder": "a5"}),
+    )
+    .unwrap();
+    create(&db, "plain", "scene", "a6", None);
+    let kept = (scope_head(&db, "kept"), scope_event_count(&db, "kept"));
+
+    for (id, order, parent) in [("s", "a1", Some("dir")), ("plain", "a6", None)] {
+        let deleted = tree_node_delete(&db, tree_delete_payload(id)).unwrap();
+        undo_delete(&db, &deleted, id, order, parent);
+    }
+
+    assert_eq!(
+        (scope_head(&db, "kept"), scope_event_count(&db, "kept")),
+        kept
+    );
+    assert_eq!(scope_event_count(&db, "plain"), 0);
+    patch(
+        &db,
+        "kept",
+        "2026-01-03T00:00:00Z",
+        json!({"sortOrder": "a7"}),
+    )
+    .unwrap();
+    patch(
+        &db,
+        "plain",
+        "2026-01-03T01:00:00Z",
+        json!({"sortOrder": "a8"}),
+    )
+    .unwrap();
+}
+
+/// 作成の取り消しとやり直しの後も、範囲の書込みが続く。
+#[test]
+fn tree_create_redo_keeps_a_scene_scope_write_accepted() {
+    let db = fixture();
+    create(&db, "dir", "folder", "z1", None);
+    let created =
+        tree_node_create(&db, tree_create_payload("s", "scene", "a0", Some("dir"))).unwrap();
+    patch(
+        &db,
+        "dir",
+        "2026-01-02T00:00:00Z",
+        json!({"sortOrder": "z2"}),
+    )
+    .unwrap();
+    save_scope(&db, "s", "first");
+    assert!(scope_head(&db, "s").is_some());
+    tree_node_delete(
+        &db,
+        replay_of(
+            &created["__writeReceipt"],
+            NarrativeChangeOrigin::Undo,
+            tree_delete_payload("s"),
+        ),
+    )
+    .unwrap();
+    tree_node_create(
+        &db,
+        replay_of(
+            &created["__writeReceipt"],
+            NarrativeChangeOrigin::Redo,
+            tree_create_payload("s", "scene", "a0", Some("dir")),
+        ),
+    )
+    .unwrap();
+    patch(
+        &db,
+        "dir",
+        "2026-01-03T00:00:00Z",
+        json!({"sortOrder": "z3"}),
+    )
+    .unwrap();
+    save_scope(&db, "s", "second");
 }

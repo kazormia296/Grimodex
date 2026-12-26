@@ -99,3 +99,48 @@ export function matchExistingPlotThread(
     })),
   };
 }
+
+/** resolved も照合候補であり、作者が結びを確定したことは表さない。 */
+export function matchPlotThreadForReview(
+  input: MatchExistingPlotThreadInput,
+  catalog: readonly ExistingPlotThreadCatalogRecord[],
+): PlotThreadExistingResolution {
+  const name = normalizeName(input.nameSuggestion);
+  const provenance = new Set(input.provenanceKeys);
+  const documents = new Set(input.markerDocumentRefs);
+  const strong: Extract<
+    PlotThreadExistingResolution,
+    { status: "resolved" }
+  >[] = [];
+
+  for (const record of catalog) {
+    if (record.applicationProvenanceKeys?.some((key) => provenance.has(key))) {
+      strong.push({
+        status: "resolved",
+        ref: record.ref,
+        method: "application-provenance",
+      });
+    } else if (
+      record.coreKind === input.coreKind &&
+      normalizeName(record.name) === name &&
+      record.markerDocumentRefs.some((ref) => documents.has(ref))
+    ) {
+      strong.push({
+        status: "resolved",
+        ref: record.ref,
+        method: "core-and-marker-overlap",
+      });
+    }
+  }
+
+  if (strong.length === 0) return matchExistingPlotThread(input, catalog);
+  if (strong.length === 1) return strong[0];
+  return {
+    status: "ambiguous",
+    candidates: strong.map(({ ref, method }) => ({
+      ref,
+      score: 1,
+      reasons: [method],
+    })),
+  };
+}

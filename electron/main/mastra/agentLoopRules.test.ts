@@ -5,9 +5,12 @@ import {
   ASK_USER_TOOL_NAME,
   DEFAULT_MAX_TOOL_CALLS,
   DEFAULT_MAX_USER_QUESTIONS,
+  RESEARCH_SUBAGENT_MAX_CALLS,
   TOOL_RESULT_TOKEN_CAP_RATIO,
   createAgentLoopRuleState,
   deriveAgentMaxSteps,
+  deriveResearchSubagentMaxToolCalls,
+  deriveResearchSubagentTokenBudget,
   formatToolResult,
   getAgentLimitReason,
   insertLimitMessage,
@@ -47,6 +50,63 @@ describe("agentLoopRules module boundary", () => {
         return importsShared && declaration.importClause?.isTypeOnly === true;
       }),
     ).toBe(true);
+  });
+});
+
+describe("research subagent limits", () => {
+  it("matches the chat limits and ratios", () => {
+    expect({
+      minTokenBudget: deriveResearchSubagentTokenBudget(0),
+      tokenBudgetRatio: deriveResearchSubagentTokenBudget(10_000) / 10_000,
+      minToolCalls: deriveResearchSubagentMaxToolCalls(0),
+      maxCallsPerTurn: RESEARCH_SUBAGENT_MAX_CALLS,
+      resultTokenCapRatio: TOOL_RESULT_TOKEN_CAP_RATIO,
+    }).toEqual({
+      minTokenBudget: 2_000,
+      tokenBudgetRatio: 0.5,
+      minToolCalls: 3,
+      maxCallsPerTurn: 4,
+      resultTokenCapRatio: 0.25,
+    });
+  });
+
+  it.each([
+    [0, 2_000],
+    [1, 2_000],
+    [3_999, 2_000],
+    [4_000, 2_000],
+    [4_001, 2_000],
+    [4_002, 2_001],
+    [4_003, 2_001],
+    [10_000, 5_000],
+    [1_000_000, 500_000],
+  ])("parent token budget %i gives %i tokens", (parent, expected) => {
+    expect(deriveResearchSubagentTokenBudget(parent)).toBe(expected);
+  });
+
+  it.each([
+    [0, 3],
+    [1, 3],
+    [5, 3],
+    [6, 3],
+    [7, 3],
+    [9, 4],
+    [10, 5],
+  ])("parent tool limit %i allows %i calls", (parent, expected) => {
+    expect(deriveResearchSubagentMaxToolCalls(parent)).toBe(expected);
+  });
+
+  it("caps a tool result at 500 tokens for a budget of 2003", () => {
+    const budget = deriveResearchSubagentTokenBudget(4_006);
+    expect(budget).toBe(2_003);
+    const result = formatToolResult(
+      { text: "a".repeat(501), summary: "unused" },
+      budget,
+      (text) => text.length,
+    );
+    expect(result.content).toBe(
+      `${"a".repeat(500)}...[truncated: 元 501 tokens]`,
+    );
   });
 });
 

@@ -51,7 +51,9 @@ const snap: CodexSnapshot = {
   aliases: ["アリー"],
   summary: "15歳。",
   contentPlain: "町に住む。",
-  details: [{ name: "年齢", value: "15", fieldType: "text" }],
+  details: [
+    { definitionId: "def-年齢", name: "年齢", value: "15", fieldType: "text" },
+  ],
 };
 
 const sourceRevision = {
@@ -62,6 +64,7 @@ const sourceRevision = {
 
 const built = {
   snapshot: snap,
+  includedDetails: new Map([["def-年齢", "年齢"]]),
   projectId: "p1",
   entryType: "character",
   entryName: snap.name,

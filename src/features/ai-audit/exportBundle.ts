@@ -108,6 +108,7 @@ export interface AiAuditBundleManifest {
     readonly id: string;
     readonly title: string;
   };
+  readonly contentScopeNotice: string;
   readonly sections: {
     readonly currentRemainingAiContent: {
       readonly scope: "body-text-only";
@@ -806,6 +807,14 @@ Logical AI path usage is compared against \`AI_PATHS\`. Deployed runtime routes 
 Project chain: ${project.highWaterSequence} events, high-water ${project.highWaterHash}, verify=${project.verify.ok}.
 Workspace chain: ${workspace.highWaterSequence} events, high-water ${workspace.highWaterHash}, verify=${workspace.verify.ok}.${project.exportedTailHash || workspace.exportedTailHash ? "\nWhere exportedTailHash is present, the ZIP copy omits OpenAI reasoning ciphertext and has its own hash chain. highWaterHash and verify refer to the original database chain." : ""}
 
+## Content scope: read before sharing
+
+This ZIP also includes the full text of material the AI has never touched and of material kept private from the AI. Selection by AI origin does not apply to these files. The text mainly appears in these places, and it can also appear in other files:
+- Semantic-search index (text split into chunks): \`legacy-evidence/scene_chunks.jsonl\`, \`legacy-evidence/codex_chunks.jsonl\`, \`legacy-evidence/event_chunks.jsonl\`.
+- Edit records (typed text, titles, names, and before and after values): \`legacy-evidence/change_events.jsonl\`.
+- AI processing records (the text read while building the local search index and reranker candidate text): \`ledger/project-events.jsonl\`.
+Rows in these files do not say whether their text was private. Text from before an edit, and text deleted later, can remain in the edit records and the ledger.
+
 ## 3. Selected surviving legacy evidence
 
 The \`legacy-evidence/\` directory contains a deliberately selected set of surviving project-scoped rows from pre-ledger and parallel persistence. Selection uses explicit AI fields, canonical ownership joins, structured authorship marks, assistant-message links, tracked-write surfaces, or semantic-index ownership. It is not a full database archive and does not claim complete coverage before the forward ledger existed. It does not fabricate or reconstruct missing prompts, responses, execution attempts, or terminal outcomes. Deleted rows and AI activity that was never persisted cannot be recovered. Some rows may duplicate evidence also present in the forward ledger.
@@ -1031,6 +1040,8 @@ export async function buildAiAuditBundle(
         : "No renderer frozen-read proof was supplied to this low-level bundle assembly call. This is not a native multi-table database snapshot and does not exclude concurrent application or external-process writes.",
     },
     project: { id: projectId, title: authorship.projectTitle },
+    contentScopeNotice:
+      "This ZIP also includes the full text of material the AI has never touched and of material kept private from the AI. It appears in the semantic-search index, edit records, and AI processing records, including reranker candidate text. Titles and names are included too.",
     sections: {
       currentRemainingAiContent: {
         scope: "body-text-only",

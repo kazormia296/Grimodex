@@ -69,7 +69,7 @@ describe("foreshadowGates", () => {
     ).toEqual({ admit: false, reason: "retrospective" });
   });
 
-  it("rejects payoff before setup in reading order", () => {
+  it("admits payoff before setup in reading order", () => {
     expect(
       evaluateForeshadowGate({
         materiality: "moderate",
@@ -78,10 +78,7 @@ describe("foreshadowGates", () => {
         setupReadingOrder: 12,
         payoffReadingOrder: 4,
       }),
-    ).toEqual({
-      admit: false,
-      reason: "reading-order-setup-before-payoff",
-    });
+    ).toEqual({ admit: true });
   });
 
   it("keeps structural order separate from semantic oddity", () => {

@@ -13,6 +13,7 @@ import {
   SEV_TEXT_CLASS,
   catLastRunIso,
   isConsistencyComplete,
+  isLatestRunComplete,
   relativeTimeLabel,
 } from "./catalog";
 import {
@@ -25,7 +26,10 @@ import { runCategoryCheck } from "./issueActions";
 import { useIsCatRunning } from "./useCatRunning";
 import type { EffectLastRuns } from "./useEffectLastRuns";
 
-type RunHistory = Pick<EffectLastRuns, "lastRuns" | "consistencyRuns">;
+type RunHistory = Pick<
+  EffectLastRuns,
+  "lastRuns" | "consistencyRuns" | "impactRuns"
+>;
 
 /**
  * 観点ダッシュボード（デザイン 1c / 2a）: 8 観点タイルのグリッド
@@ -35,8 +39,7 @@ type RunHistory = Pick<EffectLastRuns, "lastRuns" | "consistencyRuns">;
  */
 export function DashboardStage({
   open,
-  lastRuns,
-  consistencyRuns,
+  ...history
 }: RunHistory & { open: UnifiedIssue[] }) {
   const { t } = useTranslation();
   const byCat = useMemo(() => {
@@ -64,8 +67,7 @@ export function DashboardStage({
             key={cat}
             cat={cat}
             issues={byCat.get(cat) ?? []}
-            lastRuns={lastRuns}
-            consistencyRuns={consistencyRuns}
+            {...history}
           />
         ))}
       </div>
@@ -78,6 +80,7 @@ function Tile({
   issues,
   lastRuns,
   consistencyRuns,
+  impactRuns,
 }: RunHistory & { cat: IssueCat; issues: UnifiedIssue[] }) {
   const { t } = useTranslation();
   const scope = useResolvedKouetsuScope();
@@ -94,9 +97,11 @@ function Tile({
   const active = catFilter === cat;
 
   const incomplete =
-    cat === "consistency" &&
     n === 0 &&
-    (running || !isConsistencyComplete(consistencyRuns, scope, activeSceneId));
+    ((cat === "consistency" &&
+      (running ||
+        !isConsistencyComplete(consistencyRuns, scope, activeSceneId))) ||
+      (cat === "impact" && (running || !isLatestRunComplete(impactRuns))));
   const lastIso = incomplete ? null : catLastRunIso(cat, lastRuns);
   const corner =
     cat === "linter"
