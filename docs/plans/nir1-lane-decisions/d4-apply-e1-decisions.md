@@ -35,6 +35,7 @@
 | DR-D4E1-15 | 依存の token は、他の kind と同じ「版@日時」の形にする。cycle を回し、本文が同じなら fresh、本文が変われば stale を両方確かめる。 | 指摘 2。sha256 の登録は、他の kind と違い、stale の判定を誤らせる。 |
 | DR-D4E1-16 | 呼び手の operation は引数から外す。変換の入力は承認済みの版だけ。変異の試験は拒否の理由（code）まで確かめ、検査を消すと落ちること。 | 指摘 3・5。DR-D4E1-7 の再確認。 |
 | DR-D4E1-17 | 固定例の生成は、node の直接の script ではなく、本体の vitest の一時的な試験 file（commit しない）で、製品の拡張から schema を作って値を出す。拡張が起動しない時は、位置に関係する node の定義だけを製品から import する（定義を写さない）。 | v4 の停止（temporal-polyfill の解決）の後の方法の変更。製品の定義をそのまま使うため、DR-D4E1-13 の意図（Rust の換算で作らない）を保つ。 |
+| DR-D4E1-18 | 位置を確実に数えられる node は、doc／paragraph／heading／codeBlock／sceneBeat／blockquote／bulletList／orderedList／listItem／generatedProseBlock、text／hardBreak／ruby／mention／image、および既存の水平線・sceneBreak に限る。未知の inline または block node は位置を推定せず、D4 適用を `NEX_PROPOSAL_PAYLOAD_MISMATCH` で拒む。 | 未知 node の ProseMirror 境界サイズ・子の意味が定義されていないため。 |
 
 ## 検証の受入れ
 

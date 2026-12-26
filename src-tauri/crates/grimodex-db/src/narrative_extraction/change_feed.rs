@@ -738,6 +738,9 @@ fn normalize_canonical_fragment_at<E>(
     )
 }
 
+const UNMAPPABLE_PROJECTION_SEGMENT: (u64, u64, u64, u64) =
+    (u64::MAX, u64::MAX, u64::MAX, u64::MAX);
+
 fn record_projection_segment(
     segments: &mut Vec<(u64, u64, u64, u64)>,
     canonical_from: u64,
@@ -821,6 +824,8 @@ fn append_canonical_inline_text<E>(
                         child, offset, pm_offset, segments, ranges, emit, check,
                     )?;
                 }
+            } else {
+                segments.push(UNMAPPABLE_PROJECTION_SEGMENT);
             }
         }
     }
@@ -914,6 +919,7 @@ fn collect_canonical_blocks<E>(
         }
         _ => {
             let before = *blocks;
+            let node_type = node.get("type").and_then(Value::as_str);
             if let Some(children) = node.get("content").and_then(Value::as_array) {
                 for child in children {
                     ranges.extend(collect_canonical_blocks(
@@ -927,6 +933,30 @@ fn collect_canonical_blocks<E>(
                 begin_canonical_block(blocks, offset, pm_offset, segments, emit)?;
                 *pm_offset += 1;
                 record_projection_segment(segments, canonical_from, *offset, pm_from, *pm_offset);
+            }
+            if !matches!(
+                node_type,
+                Some(
+                    "blockquote"
+                        | "bulletList"
+                        | "orderedList"
+                        | "listItem"
+                        | "generatedProseBlock"
+                )
+            ) && !matches!(
+                node_type,
+                Some(
+                    "paragraph"
+                        | "heading"
+                        | "codeBlock"
+                        | "sceneBeat"
+                        | "horizontalRule"
+                        | "sceneBreak"
+                        | "image"
+                        | "doc"
+                )
+            ) {
+                segments.push(UNMAPPABLE_PROJECTION_SEGMENT);
             }
         }
     }
@@ -1795,6 +1825,12 @@ pub(super) struct SceneProjection {
 
 impl SceneProjection {
     pub(super) fn canonical_range_to_prosemirror(&self, from: u64, to: u64) -> Option<(u64, u64)> {
+        if self
+            .position_segments
+            .contains(&UNMAPPABLE_PROJECTION_SEGMENT)
+        {
+            return None;
+        }
         let map = |offset: u64| {
             self.position_segments.iter().find_map(
                 |&(canonical_from, canonical_to, pm_from, pm_to)| {
@@ -4856,6 +4892,22 @@ mod tests {
         )
         .expect("CRLF scene projection");
         assert_eq!(crlf.canonical_range_to_prosemirror(2, 3), Some((4, 5)));
+    }
+
+    #[test]
+    fn canonical_projection_refuses_unrecognized_nodes_for_position_mapping() {
+        for storage in [
+            r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"widget"}]}]}"#,
+            r#"{"type":"doc","content":[{"type":"widget"}]}"#,
+        ] {
+            let projection =
+                try_scene_projection(storage).expect("canonical text remains readable");
+            assert_eq!(
+                projection.canonical_range_to_prosemirror(0, 1),
+                None,
+                "unknown node must not be assigned a guessed position"
+            );
+        }
     }
 
     #[test]
