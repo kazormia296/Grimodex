@@ -1932,6 +1932,41 @@ fn approval_borrowed_provisional_date_keeps_app_provisional_origin() {
 }
 
 #[test]
+fn approval_borrowed_typed_event_date_keeps_origin_null() {
+    let db = migrated_db();
+    insert_scene(&db, "undated", 0);
+    let mut typed = event_create_payload("typed", "Typed", "undated", 0);
+    typed["startTime"] = json!(17);
+    typed["startGranularity"] = json!("day");
+    typed["precision"] = json!("exact");
+    let borrowed = event_create_payload("borrowed", "Borrowed", "undated", 0);
+    let payloads = [typed, borrowed];
+    let pairs = seed_approved_proposals(&db, "run-borrowed-typed", "set-borrowed-typed", &payloads);
+    let ops = pairs
+        .into_iter()
+        .zip(payloads)
+        .map(|((p, r), op)| (p, r, op))
+        .collect();
+    prepare_and_apply(
+        &db,
+        build_prepare(
+            "req-borrowed-typed",
+            "digest-borrowed-typed",
+            "set-borrowed-typed",
+            "run-borrowed-typed",
+            ops,
+        ),
+    );
+
+    assert_eq!(approved_event_date_origin(&db, "typed"), None);
+    assert_eq!(
+        approved_event_date(&db, "borrowed"),
+        json!([17, null, "day", null, null, "none", "unknown"])
+    );
+    assert_eq!(approved_event_date_origin(&db, "borrowed"), None);
+}
+
+#[test]
 fn approval_uses_the_first_evidence_scenes_anchor_before_the_provisional_day() {
     let db = migrated_db();
     insert_scene(&db, "scene-1", 0);
