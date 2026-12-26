@@ -1,3 +1,5 @@
+import i18next from "@/lib/i18n";
+
 type UnreadableProposal = { proposalId: string; code: string };
 type Locale = "ja" | "en";
 
@@ -8,43 +10,11 @@ export type UnreadableProposalRow = {
   discardConfirmation: string;
 };
 
-const reasons: Record<string, Record<Locale, string>> = {
-  NEX_D4_UNREADABLE_PAYLOAD: {
-    ja: "本文が読めないため、開けません。",
-    en: "Its content cannot be read, so it cannot be opened.",
-  },
-  NEX_D4_UNREADABLE_ENVELOPE_MISSING: {
-    ja: "付帯情報が無いため、開けません。",
-    en: "Its metadata is missing, so it cannot be opened.",
-  },
-  NEX_D4_UNREADABLE_ENVELOPE_BROKEN: {
-    ja: "付帯情報が壊れているため、開けません。",
-    en: "Its metadata is damaged, so it cannot be opened.",
-  },
-  NEX_D4_UNREADABLE_REVISION: {
-    ja: "版が見つからないため、開けません。",
-    en: "Its revision cannot be found, so it cannot be opened.",
-  },
-};
-
-const fallbackReason: Record<Locale, string> = {
-  ja: "理由を確かめられませんでした。",
-  en: "The reason could not be confirmed.",
-};
-
-const discardText: Record<
-  Locale,
-  Pick<UnreadableProposalRow, "discardLabel" | "discardConfirmation">
-> = {
-  ja: {
-    discardLabel: "この提案を破棄",
-    discardConfirmation: "この提案を破棄します。元に戻せません。",
-  },
-  en: {
-    discardLabel: "Discard this proposal",
-    discardConfirmation:
-      "This proposal will be discarded. This cannot be undone.",
-  },
+const reasonKeys: Record<string, string> = {
+  NEX_D4_UNREADABLE_PAYLOAD: "payload",
+  NEX_D4_UNREADABLE_ENVELOPE_MISSING: "envelopeMissing",
+  NEX_D4_UNREADABLE_ENVELOPE_BROKEN: "envelopeBroken",
+  NEX_D4_UNREADABLE_REVISION: "revision",
 };
 
 export function buildUnreadableProposalRows(
@@ -55,8 +25,18 @@ export function buildUnreadableProposalRows(
     count: unreadable.length,
     rows: unreadable.map(({ proposalId, code }) => ({
       proposalId,
-      reason: reasons[code]?.[locale] ?? fallbackReason[locale],
-      ...discardText[locale],
+      reason: i18next.t(
+        `narrativeMaintenance.unreadableProposal.reasons.${reasonKeys[code] ?? "fallback"}`,
+        { lng: locale },
+      ),
+      discardLabel: i18next.t(
+        "narrativeMaintenance.unreadableProposal.discardLabel",
+        { lng: locale },
+      ),
+      discardConfirmation: i18next.t(
+        "narrativeMaintenance.unreadableProposal.discardConfirmation",
+        { lng: locale },
+      ),
     })),
   };
 }

@@ -1,4 +1,7 @@
 import { describe, expect, it } from "vitest";
+import jaLocale from "@/locales/ja.json";
+import enLocale from "@/locales/en.json";
+import { ensureLocale } from "@/lib/i18n";
 import { buildUnreadableProposalRows } from "./d4UnreadableProposalRows";
 
 describe("buildUnreadableProposalRows", () => {
@@ -9,7 +12,8 @@ describe("buildUnreadableProposalRows", () => {
     });
   });
 
-  it("maps each known code to its Japanese and English reason", () => {
+  it("maps each known code to its Japanese and English reason", async () => {
+    await ensureLocale("en");
     const unreadable = [
       { proposalId: "payload", code: "NEX_D4_UNREADABLE_PAYLOAD" },
       { proposalId: "missing", code: "NEX_D4_UNREADABLE_ENVELOPE_MISSING" },
@@ -19,18 +23,46 @@ describe("buildUnreadableProposalRows", () => {
     const ja = buildUnreadableProposalRows(unreadable, "ja");
     const en = buildUnreadableProposalRows(unreadable, "en");
 
-    expect(ja.rows.map((row) => row.reason)).toEqual([
+    const expectedJaReasons = [
       "本文が読めないため、開けません。",
       "付帯情報が無いため、開けません。",
       "付帯情報が壊れているため、開けません。",
       "版が見つからないため、開けません。",
-    ]);
-    expect(en.rows.map((row) => row.reason)).toEqual([
+    ];
+    const expectedEnReasons = [
       "Its content cannot be read, so it cannot be opened.",
       "Its metadata is missing, so it cannot be opened.",
       "Its metadata is damaged, so it cannot be opened.",
       "Its revision cannot be found, so it cannot be opened.",
-    ]);
+    ];
+    expect(jaLocale.narrativeMaintenance.unreadableProposal.reasons).toEqual({
+      payload: expectedJaReasons[0],
+      envelopeMissing: expectedJaReasons[1],
+      envelopeBroken: expectedJaReasons[2],
+      revision: expectedJaReasons[3],
+      fallback: "理由を確かめられませんでした。",
+    });
+    expect(enLocale.narrativeMaintenance.unreadableProposal.reasons).toEqual({
+      payload: expectedEnReasons[0],
+      envelopeMissing: expectedEnReasons[1],
+      envelopeBroken: expectedEnReasons[2],
+      revision: expectedEnReasons[3],
+      fallback: "The reason could not be confirmed.",
+    });
+    expect(ja.rows.map((row) => row.reason)).toEqual(expectedJaReasons);
+    expect(en.rows.map((row) => row.reason)).toEqual(expectedEnReasons);
+    expect(jaLocale.narrativeMaintenance.unreadableProposal.discardLabel).toBe(
+      "この提案を破棄",
+    );
+    expect(
+      jaLocale.narrativeMaintenance.unreadableProposal.discardConfirmation,
+    ).toBe("この提案を破棄します。元に戻せません。");
+    expect(enLocale.narrativeMaintenance.unreadableProposal.discardLabel).toBe(
+      "Discard this proposal",
+    );
+    expect(
+      enLocale.narrativeMaintenance.unreadableProposal.discardConfirmation,
+    ).toBe("This proposal will be discarded. This cannot be undone.");
   });
 
   it("shows a fallback reason for an unknown code", () => {
