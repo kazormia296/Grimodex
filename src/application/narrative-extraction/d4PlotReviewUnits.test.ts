@@ -7,6 +7,7 @@ import type {
   NarrativeSourceView,
 } from "@/features/narrative-extraction/source/types";
 import { parsePlotReviewResponse } from "@/features/plot-threads/extraction/plotReviewInput";
+import { buildD4PlotReviewPayload } from "./d4PlotReviewPayload";
 import { buildD4PlotReviewUnits } from "./d4PlotReviewUnits";
 
 const hooks = vi.hoisted(() => ({
@@ -281,6 +282,24 @@ describe("buildD4PlotReviewUnits", () => {
         (marker) => marker.payload.evidenceAnchorIds,
       ),
     ).toEqual(item.anchors.map((anchor) => anchor.id).reverse());
+  });
+
+  it("非材料の展開を未採用として理由付きで返し、payload には保存しない", async () => {
+    const result = await build([
+      candidate([
+        { ...first, materiality: "minor", centrality: "secondary" },
+        first,
+        second,
+      ]),
+    ]);
+    expect(result.unadopted).toContainEqual({
+      stage: "signals",
+      reason: "non-material-development",
+      index: 0,
+    });
+    const saved = buildD4PlotReviewPayload(result.items[0].unit);
+    expect(saved.ok && saved.payload.markers).toHaveLength(2);
+    expect(JSON.stringify(saved)).not.toContain("unadopted");
   });
 
   it("marker に使わない解決済み根拠も保持する", async () => {

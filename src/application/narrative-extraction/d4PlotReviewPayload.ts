@@ -130,7 +130,7 @@ export function buildD4PlotReviewPayload(
             afterCount: markerRefs.length,
           });
         }
-        if (markerRefs.length === 0) continue;
+        if (originalRefs.length > 0 && markerRefs.length === 0) continue;
         for (const ref of markerRefs) usedMarkerRefs.add(ref);
         existing = { status: "same-scene-different-phase", markerRefs };
         break;

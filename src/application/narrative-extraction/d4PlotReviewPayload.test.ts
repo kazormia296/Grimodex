@@ -93,30 +93,32 @@ const expectedMarkers = [
 ];
 
 describe("buildD4PlotReviewPayload", () => {
+  it("uses the four fixture cases", () => {
+    expect(fixtures).toHaveLength(4);
+  });
+
   it.each(fixtures)("reports marker losses for $name", (fixture) => {
-    const source = unit(fixture.name === "no losses" ? first : bound);
-    const withThirdMarker =
-      fixture.name === "dropped and shrunk"
-        ? ({
-            ...source,
-            markerProposals: [
-              ...source.markerProposals,
-              {
-                ...source.markerProposals[1],
-                payload: {
-                  ...source.markerProposals[1].payload,
-                  documentRef: "s3",
-                  phaseType: "climax" as const,
-                },
+    const source = unit(fixture.thread === "new" ? first : bound);
+    const withExtraMarker = fixture.extraMarker
+      ? ({
+          ...source,
+          markerProposals: [
+            ...source.markerProposals,
+            {
+              ...source.markerProposals[1],
+              payload: {
+                ...source.markerProposals[1].payload,
+                documentRef: "s3",
+                phaseType: "climax" as const,
               },
-            ],
-          } as PlotReviewUnit)
-        : source;
+            },
+          ],
+        } as PlotReviewUnit)
+      : source;
     const result = buildD4PlotReviewPayload({
-      ...withThirdMarker,
-      blocked:
-        fixture.name === "shrunk refs" || fixture.name === "dropped and shrunk",
-      markerProposals: withThirdMarker.markerProposals.map(
+      ...withExtraMarker,
+      blocked: fixture.blocked,
+      markerProposals: withExtraMarker.markerProposals.map(
         (proposal, index) => {
           const state = fixture.markerStates[index];
           const existing =
@@ -135,50 +137,21 @@ describe("buildD4PlotReviewPayload", () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.payload).toStrictEqual(fixture.savedPayload);
-    const expectedDrops =
-      fixture.name === "dropped marker"
-        ? [
-            {
-              documentRef: "s1",
-              phaseType: "develop",
-              ref: "M1",
-              reason: "duplicate-marker",
-              index: 1,
-            },
-          ]
-        : fixture.name === "shrunk refs"
-          ? [
-              {
-                documentRef: "s1",
-                phaseType: "develop",
-                ref: "M2",
-                reason: "duplicate-marker",
-                index: 1,
-                beforeCount: 2,
-                afterCount: 1,
-              },
-            ]
-          : fixture.name === "dropped and shrunk"
-            ? [
-                {
-                  documentRef: "s1",
-                  phaseType: "develop",
-                  ref: "M1",
-                  reason: "duplicate-marker",
-                  index: 1,
-                },
-                {
-                  documentRef: "s3",
-                  phaseType: "climax",
-                  ref: "M1",
-                  reason: "duplicate-marker",
-                  index: 2,
-                  beforeCount: 2,
-                  afterCount: 1,
-                },
-              ]
-            : [];
-    expect(result.drops).toStrictEqual(expectedDrops);
+    expect(result.drops).toStrictEqual(fixture.expectedDrops);
+  });
+  it("keeps a marker with no original refs", () => {
+    const source = unit(bound, (documentRef) =>
+      documentRef === "s2"
+        ? { status: "same-scene-different-phase", markerRefs: [] }
+        : { status: "absent" },
+    );
+    const result = buildD4PlotReviewPayload(source);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.drops).toEqual([]);
+    expect(
+      result.payload.markers.map(({ documentRef }) => documentRef),
+    ).toEqual(["s2", "s1"]);
   });
   it("builds the explicit persistence shape", () => {
     expect(buildD4PlotReviewPayload(unit())).toStrictEqual({
