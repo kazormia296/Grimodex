@@ -237,6 +237,34 @@ describe("solveTemporalGraph", () => {
     expect(result.conflicts[0]?.constraintIds).toContain("z-b-late");
   });
 
+  it("continues across the component when the focused touched subset is satisfiable", () => {
+    const result = solveTemporalGraph(
+      graph(
+        [node("tn:a"), node("tn:b")],
+        [
+          absoluteDay("a1", "tn:a", 10),
+          absoluteDay("a2", "tn:a", 11),
+          {
+            id: "link",
+            kind: "relative-offset",
+            left: { nodeId: "tn:b", endpoint: "point" },
+            right: { nodeId: "tn:a", endpoint: "point" },
+            offset: { min: 0, max: 0, unit: "day", arithmetic: "fixed" },
+            authority: "explicit-story-text",
+            strictness: "hard",
+            sourceIds: ["obs:link"],
+            fingerprint,
+          },
+          absoluteDay("touched", "tn:b", 20),
+        ],
+      ),
+      { recentlyTouchedConstraintIds: ["touched"] },
+    );
+    expect(result.conflicts).toHaveLength(1);
+    expect(result.conflicts[0]?.constraintIds).toEqual(["a1", "a2", "link"]);
+    expect(result.conflicts[0]?.nodeIds).toEqual(["tn:a"]);
+  });
+
   it("keeps reporting the other conflicts of a touched component", () => {
     const result = solveTemporalGraph(
       graph(
@@ -262,7 +290,7 @@ describe("solveTemporalGraph", () => {
       { recentlyTouchedConstraintIds: ["a1"] },
     );
     expect(result.conflicts).toHaveLength(2);
-    expect(result.conflicts[1]?.constraintIds).toEqual(["z1", "z2"]);
+    expect(result.conflicts[1]?.constraintIds).toEqual(["link", "z1", "z2"]);
     expect(result.hasMoreConflicts).toBe(false);
   });
 
@@ -599,6 +627,44 @@ describe("solveTemporalGraph", () => {
     expect(result.hasMoreConflicts).toBe(true);
   });
 
+  it.each([
+    { nodeCount: 3, relativeCount: 1 },
+    { nodeCount: 4, relativeCount: 3 },
+    { nodeCount: 20, relativeCount: 3 },
+  ])(
+    "detects remaining outside-node constraints with $nodeCount nodes and $relativeCount removed relatives",
+    ({ nodeCount, relativeCount }) => {
+      const nodes = Array.from({ length: nodeCount }, (_, i) =>
+        node(`tn:bridge-${i}`),
+      );
+      const constraints: TemporalConstraint[] = [
+        absoluteDay("bridge-a1", nodes[0]!.id, 10),
+        absoluteDay("bridge-a2", nodes[0]!.id, 11),
+        ...nodes
+          .slice(1)
+          .map((item, i) => absoluteDay(`bridge-${i}`, item.id, i)),
+        ...nodes.slice(1, relativeCount + 1).map((item, i) => ({
+          id: `bridge-link-${i}`,
+          kind: "relative-offset" as const,
+          left: { nodeId: item.id, endpoint: "point" as const },
+          right: { nodeId: nodes[0]!.id, endpoint: "point" as const },
+          offset: {
+            min: 0,
+            max: 0,
+            unit: "day" as const,
+            arithmetic: "fixed" as const,
+          },
+          authority: "explicit-story-text" as const,
+          strictness: "hard" as const,
+          sourceIds: [`obs:bridge-${i}`],
+          fingerprint,
+        })),
+      ];
+      const result = solveTemporalGraph(graph(nodes, constraints));
+      expect(result.hasMoreConflicts).toBe(true);
+    },
+  );
+
   it("bounds conflict extraction for 64 and 256 independent components", () => {
     for (const count of [64, 256]) {
       const nodes = Array.from({ length: count }, (_, i) =>
@@ -663,7 +729,7 @@ describe("solveTemporalGraph", () => {
     ];
     const result = solveTemporalGraph(graph(nodes, constraints));
     expect(result.conflicts).toHaveLength(1);
-    expect(result.hasMoreConflicts).toBe(false);
+    expect(result.hasMoreConflicts).toBe(true);
   });
 
   it("keeps soft constraints out of hardResolution conflicts", () => {
