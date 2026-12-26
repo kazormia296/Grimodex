@@ -11061,16 +11061,6 @@ impl Backend {
 
     /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
     #[napi(ts_return_type = "Promise<string>")]
-    pub fn memory_message_write(
-        &self,
-        env: Env,
-        payload: serde_json::Value,
-    ) -> Result<napi::JsObject> {
-        run_memory_payload(env, &self.state, payload, memory::message_write)
-    }
-
-    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
-    #[napi(ts_return_type = "Promise<string>")]
     pub fn memory_message_delete(
         &self,
         env: Env,
