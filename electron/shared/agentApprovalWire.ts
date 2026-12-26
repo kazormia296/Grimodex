@@ -162,6 +162,7 @@ export type AgentApprovalFieldName =
   | "note"
   | "kind"
   | "precision"
+  | "dateOrigin"
   | "primaryCodexId"
   | "locationCodexId"
   | "startTime"
