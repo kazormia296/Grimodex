@@ -355,6 +355,7 @@ export function solveTemporalGraph(
   });
 
   const conflicts: TemporalSolverResult["conflicts"][number][] = [];
+  let solveRetries = 0;
   let hasMoreConflicts = false;
   // 全体が解けるなら食い違いは無いので、まとまりごとの解き直しはしない。
   for (const component of hard.ok ? [] : components) {
@@ -362,63 +363,23 @@ export function solveTemporalGraph(
       touched.has(constraint.id),
     );
     let remaining = component;
-    let solveRetries = 0;
     while (remaining.length > 0) {
-      const touchedNodeIds = new Set(
-        remaining
-          .filter((constraint) => touched.has(constraint.id))
-          .flatMap((constraint) => constraintNodeIds(constraint)),
-      );
-      const focusedConstraints =
-        componentIsTouched && solveRetries === 0
-          ? remaining.filter((constraint) =>
-              constraintNodeIds(constraint).every((id) =>
-                touchedNodeIds.has(id),
-              ),
-            )
-          : [];
-      const candidateGraph = (constraints: readonly TemporalConstraint[]) => {
-        const nodeIds = new Set(
-          constraints.flatMap((constraint) => constraintNodeIds(constraint)),
-        );
-        return {
+      // 解き直しはこのまとまりの node だけで足りる（全 node を渡すと node の数に比例して遅くなる）。
+      const nodeIds = new Set(remaining.flatMap(constraintNodeIds));
+      const candidate = solveOnce(
+        {
           ...graph,
           nodes: graph.nodes.filter((node) => nodeIds.has(node.id)),
-          constraints,
-        };
-      };
-      const candidate = solveOnce(
-        candidateGraph(
-          focusedConstraints.length > 0 ? focusedConstraints : remaining,
-        ),
+          constraints: remaining,
+        },
         false,
         weekLengthDays,
-        componentIsTouched
-          ? component
-              .filter((constraint) => touched.has(constraint.id))
-              .map((constraint) => constraint.id)
-          : [],
       );
-      if (candidate.ok) {
-        if (focusedConstraints.length > 0) {
-          solveRetries += 1;
-          continue;
-        }
-        break;
-      }
+      if (candidate.ok) break;
       const conflict = candidate.conflicts[0]!;
       const ids = new Set(conflict.constraintIds);
       const reduced = remaining.filter((constraint) => !ids.has(constraint.id));
       if (reduced.length === remaining.length) break;
-      const removedNonAbsoluteConstraint = remaining.some(
-        (constraint) =>
-          ids.has(constraint.id) && constraint.kind !== "absolute-window",
-      );
-      const remainingOutsideConflict = reduced.some((constraint) =>
-        constraintNodeIds(constraint).some(
-          (nodeId) => !conflict.nodeIds.includes(nodeId),
-        ),
-      );
       if (
         solveRetries >= MAX_CONFLICT_SOLVE_RETRIES ||
         (conflicts.length >= maxIterations && !componentIsTouched)
@@ -429,10 +390,8 @@ export function solveTemporalGraph(
       conflicts.push(conflict);
       remaining = reduced;
       solveRetries += 1;
-      if (removedNonAbsoluteConstraint && remainingOutsideConflict) {
-        hasMoreConflicts = true;
-      }
     }
+    if (hasMoreConflicts) break;
   }
   hasMoreConflicts ||= conflicts.length > maxIterations;
   const orderedConflicts = [...conflicts].sort(
