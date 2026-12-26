@@ -202,10 +202,10 @@ describe("runImpactReview", () => {
       ...snap,
       details: [{ name: "年齢", value: "12", fieldType: "text" }],
     });
-    dbWhere.mockResolvedValue([
-      { sceneId: "live-scene", content: "{}", archivedAt: null },
+    const archivedCandidateRows = [
+      { id: "live-scene", content: "{}", archivedAt: null },
       {
-        sceneId: "archived-scene",
+        id: "archived-scene",
         content: JSON.stringify({
           type: "doc",
           content: [
@@ -229,7 +229,8 @@ describe("runImpactReview", () => {
         archivedAt: "2025-01-01T00:00:00.000Z",
       },
       { id: "live-scene", content: "{}" },
-    ]);
+    ];
+    dbWhere.mockResolvedValue(archivedCandidateRows);
     narrowingDeps.semanticSearch.mockResolvedValue([]);
     narrowingDeps.invoke.mockImplementation(async (_command, args) =>
       args.scope === "scenes"
