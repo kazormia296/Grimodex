@@ -67,7 +67,9 @@
             "relation",
             "event",
             "phase",
-            "state-change"
+            "state-change",
+            "plot-thread",
+            "foreshadow"
           ]
         },
         "keyTemplate": {

@@ -51,7 +51,9 @@ const snap: CodexSnapshot = {
   aliases: ["アリー"],
   summary: "15歳。",
   contentPlain: "町に住む。",
-  details: [{ name: "年齢", value: "15", fieldType: "text" }],
+  details: [
+    { definitionId: "def-年齢", name: "年齢", value: "15", fieldType: "text" },
+  ],
 };
 
 const sourceRevision = {
@@ -60,17 +62,22 @@ const sourceRevision = {
   expected_seq: "10",
 };
 
+const built = {
+  snapshot: snap,
+  includedDetails: new Map([["def-年齢", "年齢"]]),
+  projectId: "p1",
+  entryType: "character",
+  entryName: snap.name,
+  sourceRevision,
+  contextMode: "mentioned",
+  hasRestrictedPhases: false,
+  summaryUnreadable: false,
+  unreadablePhaseSummaryIds: new Set<string>(),
+};
+
 beforeEach(() => {
   vi.clearAllMocks();
-  vi.mocked(buildCodexSnapshot).mockResolvedValue({
-    snapshot: snap,
-    projectId: "p1",
-    entryType: "character",
-    entryName: "アリス",
-    sourceRevision,
-    contextMode: "mentioned",
-    hasRestrictedPhases: false,
-  });
+  vi.mocked(buildCodexSnapshot).mockResolvedValue(built);
 });
 
 describe("runImpactReview", () => {
@@ -161,13 +168,8 @@ describe("runImpactReview", () => {
       summary: summaryDocFromPlain("テストの概要\n二行目"),
     };
     vi.mocked(buildCodexSnapshot).mockResolvedValue({
+      ...built,
       snapshot: current,
-      projectId: "p1",
-      entryType: "character",
-      entryName: snap.name,
-      sourceRevision,
-      contextMode: "mentioned",
-      hasRestrictedPhases: false,
     });
     vi.mocked(getBaseline).mockResolvedValue({
       ...current,
@@ -254,21 +256,12 @@ describe("runImpactReview", () => {
   });
 
   it("aborts before dispatch when beforeStart observes a changed final snapshot", async () => {
-    const initial = {
-      snapshot: snap,
-      projectId: "p1",
-      entryType: "character",
-      entryName: "アリス",
-      sourceRevision,
-      contextMode: "mentioned",
-      hasRestrictedPhases: false,
-    };
     const changed = {
-      ...initial,
+      ...built,
       snapshot: { ...snap, summary: "16歳。" },
     };
     vi.mocked(buildCodexSnapshot)
-      .mockResolvedValueOnce(initial)
+      .mockResolvedValueOnce(built)
       .mockResolvedValueOnce(changed);
     vi.mocked(getBaseline).mockResolvedValue({
       ...snap,
@@ -303,19 +296,10 @@ describe("runImpactReview", () => {
       ...sourceRevision,
       expected_seq: "11",
     };
-    const initial = {
-      snapshot: snap,
-      projectId: "p1",
-      entryType: "character",
-      entryName: "アリス",
-      sourceRevision,
-      contextMode: "mentioned",
-      hasRestrictedPhases: false,
-    };
     vi.mocked(buildCodexSnapshot)
-      .mockResolvedValueOnce(initial)
+      .mockResolvedValueOnce(built)
       .mockResolvedValueOnce({
-        ...initial,
+        ...built,
         sourceRevision: changedRevision,
       });
     vi.mocked(getBaseline).mockResolvedValue({

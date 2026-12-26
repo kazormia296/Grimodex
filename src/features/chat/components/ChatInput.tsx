@@ -26,7 +26,7 @@ import { useTranslation } from "react-i18next";
 import { useEditor, EditorContent, useEditorState } from "@tiptap/react";
 import type { ChainedCommands, Editor } from "@tiptap/core";
 import { Button } from "@/components/ui/button";
-import { useAiSettingsStore } from "../store";
+import { notifyAiSaveFailure, useAiSettingsStore } from "../store";
 import { useChatStore } from "../chatStore";
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import {
@@ -483,7 +483,7 @@ export function ChatInput({
   );
 
   const handleStop = () => {
-    stopGeneration();
+    stopGeneration("author_stop", "author_button");
   };
 
   const editor = useEditor({
@@ -750,11 +750,11 @@ export function ChatInput({
         binaryPath: "",
         model: "",
       };
-      await saveSettings({
+      const saved = await saveSettings({
         ...aiSettings,
         cli: { ...cli, model: model.id },
-      });
-      setModelOpen(false);
+      }).catch(notifyAiSaveFailure);
+      if (saved) setModelOpen(false);
       return;
     }
     // OpenAI 互換は provider が同じでも「どのエンドポイントのモデルか」で送信先が変わる。
@@ -794,14 +794,16 @@ export function ChatInput({
     await saveSettings({
       ...aiSettings,
       thinkingEnabled: !aiSettings.thinkingEnabled,
-    });
+    }).catch(notifyAiSaveFailure);
   };
 
   const handleChangeReasoningEffort = async (
     value: ReasoningEffortValue | null,
   ) => {
     if (!aiSettings) return;
-    await saveSettings({ ...aiSettings, reasoningEffortOverride: value });
+    await saveSettings({ ...aiSettings, reasoningEffortOverride: value }).catch(
+      notifyAiSaveFailure,
+    );
   };
 
   // @メンション選択: エントリを入力 doc に挿入するだけにする。
@@ -1301,7 +1303,7 @@ export function ChatInput({
                 variant="destructive"
                 size="icon"
                 onClick={() => {
-                  stopGeneration();
+                  stopGeneration("author_stop", "author_button");
                   editor?.commands.focus();
                 }}
                 aria-label={t("chat.stopAriaLabel")}

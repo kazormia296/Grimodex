@@ -1,4 +1,6 @@
 import { CHRONICLE_EVENT_DATE_REQUIRED } from "@/../electron/shared/chronicleEventDate";
+import { deleteAuthorityRefusalText } from "@/../electron/shared/agentDeleteRefusalText";
+import i18next from "@/lib/i18n";
 import { countTokens } from "../contextBuilder";
 import {
   agentCreateEvent,
@@ -12,6 +14,7 @@ import {
   type AgentEventCreateInput,
   type TrackedWriteOpts,
 } from "@/features/agent-writes/event";
+import { isVersionConflictError } from "@/lib/versionConflict";
 import { toolFailureScreenText } from "./toolFailureScreenText";
 import { UNSUPPORTED_EVENT_SECRET_ERROR } from "./toolWriteInputError";
 import {
@@ -28,6 +31,7 @@ import {
 } from "./chronicleToolCache";
 import type { ToolResult } from "./agentTypes";
 import type { ChatToolRunContext } from "./chatTurnToolScope";
+import { agentToolLoopOf, type AgentToolLoop } from "./toolTurnCache";
 
 type ToolReturn = Omit<ToolResult, "toolCallId">;
 
@@ -84,6 +88,45 @@ function strArray(v: unknown): string[] {
 function optNum(v: unknown): number | null {
   return typeof v === "number" ? v : null;
 }
+/**
+ * 出来事の詳細の読みを AI に案内する。全部の欄が渡らなかった詳細は、同じ読みを勧めない。
+ * id は AI が渡した値のまま。
+ */
+const readDetailFirst = (
+  name: string,
+  eventId: string,
+  loop: AgentToolLoop,
+): ToolReturn =>
+  fail(
+    name,
+    loop.wasDetailCut(eventId)
+      ? `Event '${eventId}' is too long to read in full in this turn: its note and participants cannot be changed and it cannot be deleted here. The author can change participants or delete it in the app; a model with a larger context window can read it in full. Its title, kind and start date can still be changed (if that fails, read list_events again, filtered by this event's kind).`
+      : `Read event '${eventId}' with get_event_detail before changing its note or participants, or deleting it.`,
+  );
+/** ループの中では、版が合わない失敗も詳細の読みへ案内する。 */
+const failEventWrite = (
+  name: string,
+  eventId: string,
+  loop: AgentToolLoop | undefined,
+  e: unknown,
+): ToolReturn =>
+  loop && isVersionConflictError(e)
+    ? readDetailFirst(name, eventId, loop)
+    : failFrom(name, e);
+
+/** 一覧だけを渡した出来事でも更新できる引数。ほかは詳細の読みが要る。 */
+const LIST_UPDATE_FIELDS = new Set([
+  "eventId",
+  "baseVersion",
+  "title",
+  "kind",
+  "primaryCodexId",
+  "startTime",
+  "startMinute",
+  "startGranularity",
+  "precision",
+]);
+
 /** 現在の project にある出来事なら対象。別 project・存在しない id は見つからない。 */
 async function visibleEventForWrite(eventId: string): Promise<EventRow | null> {
   const projectId = useTreeStore.getState().projectId;
@@ -179,11 +222,23 @@ export async function createEventTool(
       sceneIds: strArray(params["sceneIds"]),
     };
     const options = agentWriteOptions(requestId, authorization, context);
-    const ev = authorization
-      ? await agentCreateEvent(input, options)
+    const createOptions = authorization
+      ? options
       : options.turnGuard
-        ? await agentCreateEvent(input, { turnGuard: options.turnGuard })
+        ? { turnGuard: options.turnGuard }
+        : undefined;
+    const loop = agentToolLoopOf(params);
+    let createdVersion: number | undefined;
+    const ev = loop
+      ? await agentCreateEvent(input, createOptions, (version) => {
+          createdVersion = version;
+        })
+      : createOptions
+        ? await agentCreateEvent(input, createOptions)
         : await agentCreateEvent(input);
+    if (createdVersion != null) {
+      loop?.noteWritten(ev.id, createdVersion);
+    }
     return ok(
       "create_event",
       { id: ev.id, title: ev.title },
@@ -237,56 +292,69 @@ export async function updateEventTool(
   if (!requestId?.trim()) {
     return fail("update_event", "request identity is required");
   }
+  const loop = agentToolLoopOf(params);
   try {
-    await agentUpdateEvent(
-      {
-        eventId,
-        baseVersion: visibleEvent.version,
-        title: params["title"] ? str(params["title"]) : undefined,
-        note: params["note"] !== undefined ? str(params["note"]) : undefined,
-        kind:
-          params["kind"] !== undefined ? coerceKind(params["kind"]) : undefined,
-        primaryCodexId: params["primaryCodexId"]
-          ? str(params["primaryCodexId"])
+    const input = {
+      eventId,
+      baseVersion: loop?.versionFor(eventId) ?? visibleEvent.version,
+      title: params["title"] ? str(params["title"]) : undefined,
+      note: params["note"] !== undefined ? str(params["note"]) : undefined,
+      kind:
+        params["kind"] !== undefined ? coerceKind(params["kind"]) : undefined,
+      primaryCodexId: params["primaryCodexId"]
+        ? str(params["primaryCodexId"])
+        : undefined,
+      locationCodexId: params["locationCodexId"]
+        ? str(params["locationCodexId"])
+        : undefined,
+      startTime:
+        params["startTime"] !== undefined
+          ? (params["startTime"] as number)
           : undefined,
-        locationCodexId: params["locationCodexId"]
-          ? str(params["locationCodexId"])
+      endTime:
+        params["endTime"] !== undefined ? optNum(params["endTime"]) : undefined,
+      startMinute:
+        params["startMinute"] !== undefined
+          ? optNum(params["startMinute"])
           : undefined,
-        startTime:
-          params["startTime"] !== undefined
-            ? (params["startTime"] as number)
-            : undefined,
-        endTime:
-          params["endTime"] !== undefined
-            ? optNum(params["endTime"])
-            : undefined,
-        startMinute:
-          params["startMinute"] !== undefined
-            ? optNum(params["startMinute"])
-            : undefined,
-        endMinute:
-          params["endMinute"] !== undefined
-            ? optNum(params["endMinute"])
-            : undefined,
-        startGranularity:
-          params["startGranularity"] !== undefined
-            ? coerceGranularity(params["startGranularity"])
-            : undefined,
-        endGranularity:
-          params["endGranularity"] !== undefined
-            ? coerceGranularity(params["endGranularity"])
-            : undefined,
-        precision,
-        revealSceneId:
-          params["revealSceneId"] !== undefined
-            ? str(params["revealSceneId"])
-            : undefined,
-      },
+      endMinute:
+        params["endMinute"] !== undefined
+          ? optNum(params["endMinute"])
+          : undefined,
+      startGranularity:
+        params["startGranularity"] !== undefined
+          ? coerceGranularity(params["startGranularity"])
+          : undefined,
+      endGranularity:
+        params["endGranularity"] !== undefined
+          ? coerceGranularity(params["endGranularity"])
+          : undefined,
+      precision,
+      revealSceneId:
+        params["revealSceneId"] !== undefined
+          ? str(params["revealSceneId"])
+          : undefined,
+    };
+    const needsDetail = Object.entries(input).some(
+      ([field, value]) => value !== undefined && !LIST_UPDATE_FIELDS.has(field),
+    );
+    if (needsDetail && loop) {
+      const fullVersion = loop.fullVersionFor(eventId);
+      if (fullVersion === undefined) {
+        return readDetailFirst("update_event", eventId, loop);
+      }
+      input.baseVersion = fullVersion;
+    }
+    const result = await agentUpdateEvent(
+      input,
       agentWriteOptions(requestId, authorization, context),
     );
+    if (result?.version != null) {
+      loop?.noteWritten(eventId, result.version, input.baseVersion);
+    }
     return ok("update_event", { id: eventId }, `Updated event ${eventId}`);
   } catch (e) {
-    return failFrom("update_event", e);
+    return failEventWrite("update_event", eventId, loop, e);
   } finally {
     invalidateChronicleToolCache();
   }
@@ -306,20 +374,24 @@ export async function deleteEventTool(
   if (!requestId?.trim()) {
     return fail("delete_event", "request identity is required");
   }
+  const loop = agentToolLoopOf(params);
+  const fullVersion = loop?.fullVersionFor(eventId);
+  if (loop && fullVersion === undefined) {
+    return readDetailFirst("delete_event", eventId, loop);
+  }
   try {
     await agentDeleteEvent(eventId, {
-      baseVersion: visibleEvent.version,
+      baseVersion: fullVersion ?? visibleEvent.version,
       ...agentWriteOptions(requestId, authorization, context),
     });
+    loop?.forget(eventId);
     return ok("delete_event", { id: eventId }, `Deleted event ${eventId}`);
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
-    return failFrom(
-      "delete_event",
-      message.includes("EVENT_AUTHOR_REVEAL_DELETE_DENIED")
-        ? "This event sets an author reveal scene, so it cannot be deleted by the assistant or an external connection. The author can delete it in the chronicle screen."
-        : e,
-    );
+    const refusal = deleteAuthorityRefusalText(message, i18next.language);
+    return refusal
+      ? failFrom("delete_event", refusal)
+      : failEventWrite("delete_event", eventId, loop, e);
   } finally {
     invalidateChronicleToolCache();
   }
@@ -407,19 +479,28 @@ export async function setEventParticipantsTool(
   if (!requestId?.trim()) {
     return fail("set_event_participants", "request identity is required");
   }
+  const loop = agentToolLoopOf(params);
+  const fullVersion = loop?.fullVersionFor(eventId);
+  if (loop && fullVersion === undefined) {
+    return readDetailFirst("set_event_participants", eventId, loop);
+  }
   try {
     const codexIds = strArray(params["codexEntryIds"]);
-    await agentSetEventParticipants(eventId, codexIds, {
-      baseVersion: visibleEvent.version,
+    const baseVersion = fullVersion ?? visibleEvent.version;
+    const result = await agentSetEventParticipants(eventId, codexIds, {
+      baseVersion,
       ...agentWriteOptions(requestId, authorization, context),
     });
+    if (result?.version != null) {
+      loop?.noteWritten(eventId, result.version, baseVersion);
+    }
     return ok(
       "set_event_participants",
       { eventId, count: codexIds.length },
       `Set ${codexIds.length} participant(s)`,
     );
   } catch (e) {
-    return failFrom("set_event_participants", e);
+    return failEventWrite("set_event_participants", eventId, loop, e);
   } finally {
     invalidateChronicleToolCache();
   }

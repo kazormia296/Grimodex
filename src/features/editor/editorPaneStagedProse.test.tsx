@@ -6,6 +6,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { Editor, type TiptapEditorHTMLElement } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
@@ -32,8 +33,15 @@ import {
   isReproposalPriorityHeld,
 } from "@/features/agent-writes/reproposalPriority";
 import { DEFAULT_AI_POLICY } from "@/features/ai-policy/types";
+import { createCodexMatcher } from "@/features/codex/codexMatcher";
+import { useCodexStore } from "@/features/codex/codexStore";
+import { useCodexHighlightStore } from "./codexHighlightStore";
 import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import {
+  processExternalEventsForTest,
+  stopExternalWriteFeed,
+} from "@/features/concurrency/externalWriteFeed";
 import { treeDocumentKey } from "./document/treeDocumentStorage";
 import { useProjectStore } from "@/features/project/projectStore";
 import {
@@ -77,6 +85,7 @@ import {
 import * as registry from "./editorSaveRegistry";
 import { useEditorSessionStore } from "./editorSessionStore";
 import { STAGED_PROSE_COMMITTED } from "./inlineAi/stagedProsePreview";
+import { readInlineAiCodexSources } from "./inlineAi/inlineAiBodySources";
 import { INLINE_AI_COMMANDS } from "./inlineAi/inlineAiCommands";
 import { useInlineAiStore } from "./inlineAi/inlineAiStore";
 import {
@@ -144,10 +153,10 @@ vi.mock("@/features/timelapse/recorder", async (importOriginal) => {
 vi.mock("./inlineAi/inlineAiApi", () => ({
   generateInlineAi: async (
     _command: unknown,
-    _context: unknown,
+    context: unknown,
     onChunk: (chunk: string) => void,
   ) => {
-    harness.generate();
+    harness.generate(context);
     onChunk("白い鳥が");
     onChunk("飛び立った。");
     return { stopReason: "end", model: "test-model", promptText: "" };
@@ -201,6 +210,11 @@ vi.mock("@/features/editor/SceneMetaPanel", () => ({
 }));
 
 const SCENE = "scene-manual-apply";
+vi.mock("@/application/externalWrites/externalWriteProjectors", () => ({
+  getExternalWriteProjectors: () => ({}),
+}));
+
+const OTHER_SCENE = "scene-garden";
 const PROJECT = "project-1";
 const STAGING = "proposal-1";
 const AUTO_ID = "proposal-mcp";
@@ -298,6 +312,13 @@ let manualAutoRequests: Pick<
 let autoGate: ReturnType<typeof deferred> | null;
 let bodyReadGate: ReturnType<typeof deferred> | null;
 let loseAutoReply: boolean;
+// 版を見る試験だけが配列にする。null の時は版の読み書きに応えない（今までどおり）。
+let revisions: { content: string; snapshotType: string }[] | null;
+let revisionFault: boolean;
+let revisionGate: ReturnType<typeof deferred> | null;
+/** 場面の行の未配置ビートの列。 */
+let storedBeats: string;
+let bodyReadFault: boolean;
 
 async function applyExternalRow(payload: SaveSceneBodyBundlePayload) {
   const { origin, baseVersion } = payload;
@@ -338,6 +359,11 @@ function installBridge() {
   vi.stubGlobal("grimodex", {
     shell: "electron",
     invoke: async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "codex_rebuild_matcher") return success("matcher");
+      if (cmd === "codex_match_text") {
+        const match = createCodexMatcher(useCodexStore.getState().entries);
+        return success(match(String(args?.text)));
+      }
       if (
         cmd === "agent_accept_prose_stage" ||
         cmd === "agent_discard_prose_stage"
@@ -461,8 +487,33 @@ function installBridge() {
           dbTransactionCount: 1,
         });
       }
+      if (cmd === "revision_create" && revisions) {
+        const { content, snapshotType } = args?.payload as {
+          content: string;
+          snapshotType: string;
+        };
+        expect(args?.payload).toMatchObject({
+          projectId: PROJECT,
+          entityType: "scene",
+          entityId: SCENE,
+        });
+        if (revisionGate) await revisionGate.promise;
+        if (revisionFault) return failure("revision write failed");
+        const created = revisions.at(-1)?.content !== content;
+        if (created) revisions.push({ content, snapshotType });
+        return success({
+          created,
+          id: `revision-${revisions.length}`,
+          versionNumber: revisions.length,
+          createdAt: DATE,
+        });
+      }
       if (cmd === "db_execute") {
         const { sql, params } = args as { sql: string; params: unknown[] };
+        if (sql.includes('from "content_versions"') && revisions) {
+          const latest = revisions.at(-1);
+          return success({ rows: latest ? [[latest.content]] : [] });
+        }
         if (params.includes(DEFERRAL_KEY)) {
           if (sql.startsWith('insert into "project_settings"')) {
             expect(params.slice(0, 3)).toEqual([PROJECT, DEFERRAL_KEY, "1"]);
@@ -487,21 +538,35 @@ function installBridge() {
             });
           }
         }
+        if (sql.includes('from "codex_entries"')) {
+          const rows = useCodexStore
+            .getState()
+            .entries.filter(({ id }) => params.includes(id))
+            .map(({ id, summary, contextMode }) => [id, summary, contextMode]);
+          return success({ rows });
+        }
         if (sql.includes('from "prose_staging"')) {
-          expect(params).toEqual([PROJECT, SCENE, "proposed", 1]);
+          if (params[1] === OTHER_SCENE) return success({ rows: [] });
+          const byId = params.length === 5 && params[3] === "proposed";
+          if (byId) {
+            expect(params.slice(1)).toEqual([PROJECT, SCENE, "proposed", 1]);
+            if (params[0] !== STAGING && params[0] !== "new-proposal")
+              return success({ rows: [] });
+          } else expect(params).toEqual([PROJECT, SCENE, "proposed", 1]);
+          const incoming = byId && params[0] === "new-proposal";
           await proposalGate.promise;
           const rows =
             staging === "proposed"
               ? [
                   {
-                    id: STAGING,
+                    id: incoming ? "new-proposal" : STAGING,
                     projectId: PROJECT,
                     sceneId: SCENE,
                     proposedContent: JSON.stringify({
                       mode,
                       replaceFrom: mode === "replace" ? 1 : undefined,
                       replaceTo: mode === "replace" ? replaceTo : undefined,
-                      text: PROPOSAL,
+                      text: incoming ? "新着の提案。" : PROPOSAL,
                     }),
                     baseVersion: 0,
                     status: staging,
@@ -539,6 +604,12 @@ function installBridge() {
                 : [["foreshadow-1", foreshadowVersion]],
           });
         }
+        if (
+          params[0] === OTHER_SCENE &&
+          sql.startsWith('select "content", "unplaced_beats_doc"')
+        ) {
+          return success({ rows: [[paragraph(AUTO_TEXT), "[]", PROJECT, 0]] });
+        }
         if (sql.includes('from "tree_nodes"') && params[0] === SCENE) {
           if (sql.startsWith('select "version" from')) {
             // 競合の帯の「保持」は場面の ID だけで版を読む。
@@ -555,11 +626,12 @@ function installBridge() {
             bodyReads++;
             const { content, version } = body;
             if (bodyReads === 1 && bodyReadGate) await bodyReadGate.promise;
+            if (bodyReadFault) return failure("body read failed");
             return success({
               rows: [
                 {
                   content,
-                  unplacedBeatsDoc: "[]",
+                  unplacedBeatsDoc: storedBeats,
                   projectId: PROJECT,
                   version,
                 },
@@ -576,7 +648,7 @@ function installBridge() {
                 {
                   version: body.version,
                   content: body.content,
-                  unplacedBeatsDoc: "[]",
+                  unplacedBeatsDoc: storedBeats,
                   sourceUri: null,
                   updatedAt: body.updatedAt,
                 },
@@ -605,12 +677,13 @@ function installBridge() {
       }
       if (cmd === "list_annotations_for_scene")
         return success({ annotations: [] });
+      if (cmd === "lint_text")
+        return success({ diagnostics: [], warnings: [], computed_at: 0 });
       if (
         [
           "editor_sticky_list",
           "foreshadow_load_anchors_for_scene",
           "lint_ignore_list_scene",
-          "lint_text",
         ].includes(cmd)
       )
         return success([]);
@@ -739,6 +812,10 @@ beforeEach(() => {
   manualAutoRequests = [];
   autoGate = bodyReadGate = null;
   loseAutoReply = false;
+  revisions = revisionGate = null;
+  revisionFault = false;
+  storedBeats = "[]";
+  bodyReadFault = false;
   mode = "insert";
   acceptFault = saveFault = "none";
   bodySaveGate = null;
@@ -825,9 +902,11 @@ afterEach(async () => {
     revertGate?.release();
     autoGate?.release();
     bodyReadGate?.release();
+    revisionGate?.release();
     await awaitAllPendingSceneWrites().catch(() => {});
   });
   resetRenderer();
+  useCodexStore.setState({ entries: [], completionTargets: [] });
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -1495,14 +1574,15 @@ describe("作者の本文提案の取り消し", () => {
       },
     );
 
-    it("別 ID に交替してから届いた旧通知で新 pending を上書きしない", async () => {
+    it("別 ID に交替した後の旧通知では新しい提案を保ち、先に届いた提案を一度表示する", async () => {
       await undoAndWait();
       const next = { sceneId: "other", stagingId: "other", mode, text: "次" };
       act(() => state().enqueue(next));
       await act(async () => revertGate!.release());
       expect(state().lastReleaseReason).toBe("superseded");
-      expect(state().pending).toBe(next);
-      expect(shown).toEqual([]);
+      expect(state().queue.other?.[0] ?? state().pending).toBe(next);
+      expect(staging).toBe("proposed");
+      expect(shown).toEqual([STAGING]);
       act(() => state().clear());
       checkExit();
     });
@@ -1547,17 +1627,32 @@ describe("作者の本文提案の取り消し", () => {
       checkExit();
     });
 
-    it("再読中に別の生成が始まっても pending は idle で一度表示する", async () => {
+    it("再読中に別の生成が始まったら列の先頭で待ち、idle で同じ提案を一度表示する", async () => {
       const { release } = await undoAndWait();
       const { gate } = pauseRead(2);
       await act(async () => revertGate!.release());
       act(() => useInlineAiStore.setState({ status: "generating" }));
+      const received: PendingProseProposal[] = [];
+      const stop = useProseStagingStore.subscribe(({ pending }) => {
+        if (pending) received.push(pending);
+      });
       await act(async () => gate.release());
+      stop();
       expect(release).toHaveBeenCalledExactlyOnceWith("suppressed");
-      expect(state().pending?.stagingId).toBe(STAGING);
+      const original = received[0];
+      expect(original.stagingId).toBe(STAGING);
+      expect(original.receipt).toBeDefined();
+      expect(state().pending).toBeNull();
+      expect(state().queue[SCENE][0]).toBe(original);
       expect(shown).toEqual([]);
+      const capture = vi.spyOn(
+        await import("./inlineAi/applyStagedProse"),
+        "captureStagedProse",
+      );
       await act(async () => useInlineAiStore.getState().reset());
       expect(shown).toEqual([STAGING]);
+      expect(capture.mock.calls[0][1]).toBe(original);
+      expect(capture.mock.calls[0][1].receipt).toBe(original.receipt);
       checkExit();
     });
 
@@ -2114,8 +2209,8 @@ describe("本文提案を『あとで』にする", () => {
       mode: "insert",
     });
 
-  it("保存完了まで差分を保持し、本文を戻してからは新着だけを出す", async () => {
-    await start();
+  it("保存完了まで差分を保持し、開き直すと新着より先に延期した提案を出す", async () => {
+    const view = await start();
     const readsBefore = proposalReads;
     act(() => enqueue("already-queued"));
     const gate = deferred();
@@ -2138,8 +2233,44 @@ describe("本文提案を『あとで』にする", () => {
     await act(async () => enqueue(STAGING));
     expect(diff()).toBeNull();
     expect(useProseStagingStore.getState().pending).toBeNull();
-    await act(async () => enqueue("new-proposal", "新着の提案。"));
-    expect(diff()).toBe("新着の提案。");
+    try {
+      await act(() =>
+        processExternalEventsForTest(
+          [
+            {
+              id: 1,
+              eventUid: "proposal",
+              projectId: PROJECT,
+              sceneId: SCENE,
+              domain: "prose",
+              opType: "prose.propose",
+              entityType: "prose_staging",
+              entityId: "new-proposal",
+              payload: "{}",
+              sessionId: "external",
+              sequence: 1,
+              timestamp: 1,
+              prevHash: "0",
+              hash: "1",
+            },
+          ],
+          PROJECT,
+        ),
+      );
+    } finally {
+      stopExternalWriteFeed();
+    }
+    expect(diff()).toBeNull();
+    const { pending, queue } = useProseStagingStore.getState();
+    expect(pending).toBeNull();
+    expect(queue?.[SCENE]?.map((p) => p.stagingId)).toEqual([
+      STAGING,
+      "already-queued",
+      "new-proposal",
+    ]);
+    view.unmount();
+    render(<Workspace />);
+    await waitFor(() => expect(diff()).toBe(PROPOSAL));
   });
 
   it("印があっても場面を開き直すと同じ提案を表示する", async () => {
@@ -2164,6 +2295,31 @@ describe("本文提案を『あとで』にする", () => {
 });
 
 describe("作者の本文提案の反映", () => {
+  it("提供文の下書きを採用すると生成ブロックに印が付く", async () => {
+    render(<Workspace />);
+    let pos: number;
+    const block = () =>
+      useEditorStore.getState().editor!.state.doc.nodeAt(pos)!;
+    await openScene(ORIGINAL, true, () => {
+      const ed = useEditorStore.getState().editor!;
+      ed.commands.insertContentAt(ed.state.doc.content.size, {
+        type: "sceneBeat",
+        attrs: { id: "beat-1", beatType: "free" },
+        content: [{ type: "text", text: "ビート" }],
+      });
+      pos = ensureGeneratedBlock(ed, "beat-1")!.blockPos;
+      ed.commands.setTextSelection(pos + 2);
+      expect(block().attrs.modified).toBe(false);
+    });
+    expect(block().textContent).toBe(PROPOSAL);
+    expect(block().attrs.modified).toBe(false);
+    await apply();
+    await waitFor(() => expect(diff()).toBeNull());
+    expect(staging).toBe("accepted");
+    expect(block().textContent).toBe(PROPOSAL);
+    expect(block().attrs.modified).toBe(true);
+  });
+
   // 反映の保存が書いた列と保存の結果の版を、Grid の書込みの基点にする（W10a-1 の R6）。
   it("反映の保存が成功したら、書いた列と保存の結果の版を基点にする", async () => {
     await start();
@@ -2982,6 +3138,398 @@ describe("作者の本文提案の反映", () => {
   }, 20_000);
 });
 
+// 読込みか保存の時と同じ本文に打って戻した画面は、帯の「保持」で打っていないに数える。
+describe("打って戻した場面の帯の「保持」", () => {
+  const OUTSIDE = "外で書いた文。";
+  const editor = () => useEditorStore.getState().editor!;
+  const conflicts = () => useExternalWriteStore.getState().conflicts;
+  const shownJson = () => JSON.stringify(editor().getJSON());
+  const manualRevisions = () =>
+    revisions!
+      .filter(({ snapshotType }) => snapshotType === "manual")
+      .map(({ content }) => content);
+  const end = () => editor().state.doc.content.size - 1;
+  const typeChar = () =>
+    act(() => {
+      editor().commands.insertContentAt(end(), "字");
+    });
+  const eraseChar = () =>
+    act(() => {
+      editor().commands.deleteRange({ from: end() - 1, to: end() });
+    });
+  const writeOutside = () => {
+    body = { ...body, content: paragraph(OUTSIDE), version: body.version + 1 };
+  };
+  const showBanner = () =>
+    act(() => {
+      useExternalWriteStore.getState().pushConflict({
+        documentKey: treeDocumentKey(SCENE),
+        sceneId: SCENE,
+        domain: "editor",
+        opType: "scene.update",
+        entityId: SCENE,
+      });
+    });
+  const keepButton = () =>
+    screen.getByRole("button", { name: i18next.t("externalWrite.keepMine") });
+  const keep = () =>
+    act(async () => {
+      fireEvent.click(keepButton());
+    });
+  const reloaded = () =>
+    waitFor(() => {
+      expect(editorBody()?.textContent).toBe(OUTSIDE);
+      expect(conflicts()).toHaveLength(0);
+    });
+
+  beforeEach(() => {
+    harness.autoSaveDelay = 60_000;
+    staging = null;
+    revisions = [];
+  });
+
+  async function openAndTypeThenErase() {
+    render(<Workspace />);
+    await openScene(ORIGINAL, false);
+    await typeChar();
+    await eraseChar();
+    expect(editorBody()?.textContent).toBe(ORIGINAL);
+  }
+
+  it("打って戻した画面は、画面の文を版に 1 つ残して外の本文を読み直し、保存しない", async () => {
+    await openAndTypeThenErase();
+    const shown = shownJson();
+    writeOutside();
+    await showBanner();
+    bodyReads = 0;
+    bodyReadGate = deferred();
+    await keep();
+    // 読込みが終わるまで帯は残る。
+    expect(conflicts()).toHaveLength(1);
+    await act(async () => bodyReadGate!.release());
+    await reloaded();
+    await act(flushAllAutoSaves);
+    expect(saves).toHaveLength(0);
+    expect(body.content).toBe(paragraph(OUTSIDE));
+    expect(manualRevisions()).toEqual([shown]);
+    expect(
+      useEditorSessionStore.getState().isDocumentDirty(treeDocumentKey(SCENE)),
+    ).toBe(false);
+  }, 20_000);
+
+  it("自動保存が外の版で拒まれた後も、打って戻した画面は読み直す", async () => {
+    harness.autoSaveDelay = 50;
+    render(<Workspace />);
+    await openScene(ORIGINAL, false);
+    writeOutside();
+    await typeChar();
+    await eraseChar();
+    await waitFor(() =>
+      expect(saves).toEqual([
+        expect.objectContaining({ result: "version conflict" }),
+      ]),
+    );
+    const shown = shownJson();
+    await showBanner();
+    await keep();
+    await reloaded();
+    expect(manualRevisions()).toEqual([shown]);
+    expect(body.content).toBe(paragraph(OUTSIDE));
+  }, 20_000);
+
+  it("保存した本文へ打って戻した画面も、打っていないに数える", async () => {
+    await openAndTypeThenErase();
+    await typeChar();
+    await act(flushAllAutoSaves);
+    await typeChar();
+    await eraseChar();
+    const shown = shownJson();
+    writeOutside();
+    await showBanner();
+    await keep();
+    await reloaded();
+    expect(manualRevisions()).toEqual([shown]);
+  }, 20_000);
+
+  it("保存で伏線の版が画面へ入った後も、打って戻した画面は打っていないに数える", async () => {
+    const markVersions = () => {
+      const found: unknown[] = [];
+      editor().state.doc.descendants((node) => {
+        for (const mark of node.marks) {
+          if (mark.type.name === "foreshadowPayoff")
+            found.push(mark.attrs.baseVersion);
+        }
+      });
+      return found;
+    };
+    foreshadowVersion = 3;
+    await openAndTypeThenErase();
+    await typeChar();
+    savedForeshadows = [{ id: "foreshadow-1", version: 4 }];
+    // 保存を 1 回だけ通す。版の取込みが予約する追従の保存は、まだ走っていない。
+    await act(() => registry.saveDocument(treeDocumentKey(SCENE)));
+    expect(saves).toEqual([expect.objectContaining({ result: "saved" })]);
+    await waitFor(() => expect(markVersions()).toEqual([4]));
+    await typeChar();
+    await eraseChar();
+    const shown = shownJson();
+    writeOutside();
+    await showBanner();
+    await keep();
+    await reloaded();
+    expect(manualRevisions()).toEqual([shown]);
+  }, 20_000);
+
+  it("打ったままの画面は、今までどおり打った文を保存する", async () => {
+    render(<Workspace />);
+    await openScene(ORIGINAL, false);
+    await typeChar();
+    writeOutside();
+    await showBanner();
+    await keep();
+    expect(conflicts()).toHaveLength(0);
+    await act(flushAllAutoSaves);
+    expect(body.content).toContain(`${ORIGINAL}字`);
+    expect(manualRevisions()).toEqual([]);
+  }, 20_000);
+
+  it("打った分を保存した後に読込み時の本文へ戻した画面は、打った後の扱いのままにする", async () => {
+    render(<Workspace />);
+    await openScene(ORIGINAL, false);
+    await typeChar();
+    await act(flushAllAutoSaves);
+    await eraseChar();
+    writeOutside();
+    await showBanner();
+    await keep();
+    await act(flushAllAutoSaves);
+    expect(body.content).toContain(ORIGINAL);
+    expect(body.content).not.toContain(OUTSIDE);
+    expect(manualRevisions()).toEqual([]);
+  }, 20_000);
+
+  it("版を残せない時は読み直さず、帯と画面の文を残す", async () => {
+    await openAndTypeThenErase();
+    revisionFault = true;
+    writeOutside();
+    await showBanner();
+    await keep();
+    await waitFor(() => expect(harness.toastError).toHaveBeenCalled());
+    expect(conflicts()).toHaveLength(1);
+    expect(editorBody()?.textContent).toBe(ORIGINAL);
+    expect(body.content).toBe(paragraph(OUTSIDE));
+  }, 20_000);
+
+  it("最新の版が画面と同じ文なら、版を増やさずに読み直す", async () => {
+    await openAndTypeThenErase();
+    const latest = { content: shownJson(), snapshotType: "auto" };
+    revisions = [latest];
+    writeOutside();
+    await showBanner();
+    await keep();
+    await reloaded();
+    expect(revisions).toEqual([latest]);
+  }, 20_000);
+
+  it("読み直しに失敗した時は帯を残し、画面の文を保存しない", async () => {
+    await openAndTypeThenErase();
+    const shown = shownJson();
+    writeOutside();
+    await showBanner();
+    bodyReads = 0;
+    bodyReadFault = true;
+    await keep();
+    await waitFor(() => expect(bodyReads).toBeGreaterThan(0));
+    await act(flushAllAutoSaves);
+    expect(conflicts()).toHaveLength(1);
+    expect(editorBody()?.textContent).toBe(ORIGINAL);
+    expect(manualRevisions()).toEqual([shown]);
+    expect(saves).toHaveLength(0);
+    expect(body.content).toBe(paragraph(OUTSIDE));
+  }, 20_000);
+
+  it("版を書く間に打った文は残し、読み直さない", async () => {
+    await openAndTypeThenErase();
+    revisionGate = deferred();
+    writeOutside();
+    await showBanner();
+    bodyReads = 0;
+    await keep();
+    await typeChar();
+    await act(async () => revisionGate!.release());
+    await waitFor(() => expect(keepButton()).toBeEnabled());
+    expect(editorBody()?.textContent).toBe(`${ORIGINAL}字`);
+    expect(conflicts()).toHaveLength(1);
+    expect(bodyReads).toBe(0);
+  }, 20_000);
+
+  it("未配置ビートのある場面も、ビートを変えていなければ読み直す", async () => {
+    storedBeats = JSON.stringify([
+      {
+        id: "beat-stored",
+        beatType: "free",
+        pov: null,
+        collapsed: false,
+        content: [{ type: "text", text: "ビート" }],
+      },
+    ]);
+    await openAndTypeThenErase();
+    writeOutside();
+    await showBanner();
+    await keep();
+    await reloaded();
+    expect(useUnplacedBeatsStore.getState().getBeats(SCENE)).toHaveLength(1);
+  }, 20_000);
+
+  it("未配置ビートも変えた画面は、打った後の扱いのままにする", async () => {
+    await openAndTypeThenErase();
+    act(() => {
+      useUnplacedBeatsStore.getState().addBeat(SCENE, {
+        id: "beat-new",
+        beatType: "free",
+        pov: null,
+        collapsed: false,
+        content: [],
+      });
+    });
+    writeOutside();
+    await showBanner();
+    await keep();
+    expect(conflicts()).toHaveLength(0);
+    expect(manualRevisions()).toEqual([]);
+  }, 20_000);
+
+  it("日本語の変換中は、打った後の扱いのままにする", async () => {
+    await openAndTypeThenErase();
+    vi.spyOn(editor().view, "composing", "get").mockReturnValue(true);
+    writeOutside();
+    await showBanner();
+    await keep();
+    expect(conflicts()).toHaveLength(0);
+    expect(manualRevisions()).toEqual([]);
+  }, 20_000);
+
+  // 読み直しは同じ場面の全画面に効くので、相手の未保存の文がある時はしない。
+  it.each(["保持の前", "版を書く間"] as const)(
+    "分割の相手に未保存の文がある時は読み直さず、相手の文を残す（相手が打つのは%s）",
+    async (timing) => {
+      const peerText = "相手の文。";
+      const paneBody = (i: number) =>
+        screen
+          .getByTestId(`pane-${i}`)
+          .querySelector<TiptapEditorHTMLElement>(".tiptap.ProseMirror")!;
+      const paneEnd = (i: number) =>
+        paneBody(i).editor!.state.doc.content.size - 1;
+      const typeIn = (i: number, text: string) =>
+        act(() => {
+          paneBody(i).editor!.commands.insertContentAt(paneEnd(i), text);
+        });
+      const paneKeep = () =>
+        within(screen.getByTestId("pane-0")).getByRole("button", {
+          name: i18next.t("externalWrite.keepMine"),
+        });
+      // 写しは描画の枠でまとめて届き、読み直しは非同期なので、少し待つ。
+      const later = () => new Promise((resolve) => setTimeout(resolve, 100));
+      const tab = {
+        nodeId: SCENE,
+        contentType: "scene",
+        isPreview: false,
+      } as const;
+      vi.spyOn(tabGroups, "repairTabGroups").mockImplementation(
+        (_, next) => next,
+      );
+      useTabStore.setState({
+        tabs: [tab],
+        activeTabId: SCENE,
+        secondaryTabs: [tab],
+        secondaryActiveTabId: SCENE,
+        secondaryGroupOpen: true,
+        activeGroupIndex: 0,
+      });
+      render(
+        <>
+          {([0, 1] as const).map((i) => (
+            <div key={i} data-testid={`pane-${i}`}>
+              <EditorPane
+                nodeId={SCENE}
+                groupIndex={i}
+                contentType="scene"
+                inputProjectionAuthority="workspace"
+                onFocus={() => {}}
+              />
+            </div>
+          ))}
+        </>,
+      );
+      await waitFor(() => {
+        for (const i of [0, 1]) {
+          expect(paneBody(i).textContent).toBe(ORIGINAL);
+          expect(paneBody(i).getAttribute("contenteditable")).toBe("true");
+        }
+      });
+      await act(async () => proposalGate.release());
+
+      await typeIn(0, "字");
+      await waitFor(() =>
+        expect(paneBody(1).textContent).toBe(`${ORIGINAL}字`),
+      );
+      const eraseInA = () =>
+        act(() => {
+          paneBody(0).editor!.commands.deleteRange({
+            from: paneEnd(0) - 1,
+            to: paneEnd(0),
+          });
+        });
+      let peerShown = `${ORIGINAL}字${peerText}`;
+      if (timing === "保持の前") {
+        await typeIn(1, peerText);
+        await act(later);
+        await eraseInA();
+      } else {
+        await eraseInA();
+        await waitFor(() => expect(paneBody(1).textContent).toBe(ORIGINAL));
+        peerShown = `${ORIGINAL}${peerText}`;
+        revisionGate = deferred();
+      }
+      expect(paneBody(0).textContent).toBe(ORIGINAL);
+      expect(
+        useEditorSessionStore.getState().dirtyEditorInstances[
+          encodeDocumentKey(treeDocumentKey(SCENE))
+        ]?.size,
+      ).toBe(timing === "保持の前" ? 2 : 1);
+
+      writeOutside();
+      await showBanner();
+      bodyReads = 0;
+      await act(async () => {
+        fireEvent.click(paneKeep());
+      });
+      if (timing === "版を書く間") {
+        await typeIn(1, peerText);
+        await act(async () => revisionGate!.release());
+      }
+      await act(later);
+
+      expect(paneBody(1).textContent).toBe(peerShown);
+      expect(bodyReads).toBe(0);
+      if (timing === "保持の前") {
+        // 従来の保持：画面の文を残す。版は作らない。
+        expect(conflicts()).toHaveLength(0);
+        expect(manualRevisions()).toEqual([]);
+        // 保持の保存の後も、相手の文は画面に残る（相手の保存は版が古いので拒まれる）。
+        await act(() => flushAllAutoSaves().catch(() => {}));
+        expect(body.content).not.toContain(OUTSIDE);
+        expect(paneBody(1).textContent).toBe(peerShown);
+      } else {
+        // 版の後の 2 回目の判定：読み直さず、帯を残す。
+        expect(conflicts()).toHaveLength(1);
+        expect(paneKeep()).toBeEnabled();
+      }
+    },
+    20_000,
+  );
+});
+
 describe("確定の後の取り消し", () => {
   const editor = () => useEditorStore.getState().editor!;
   const stored = () => editor().schema.nodeFromJSON(JSON.parse(body.content));
@@ -3191,6 +3739,165 @@ describe("確定の後の取り消し", () => {
       expectBody(before);
       await step("undo");
       expect(editor().state.doc.textContent).toBe(ORIGINAL);
+    },
+    20_000,
+  );
+
+  it.each([
+    ["コマンド", "continue"],
+    ["パレット", "tone"],
+  ] as const)(
+    "照合で止まった生成の再試行は、%s から始めた時も文脈を組み直す",
+    async (entry, id) => {
+      staging = null;
+      harness.generate.mockImplementationOnce(() => {
+        throw Object.assign(new Error("照合"), {
+          aiVisibilityUnconfirmed: true,
+        });
+      });
+      render(<Workspace />);
+      await openScene(ORIGINAL, false, type);
+      if (entry === "パレット")
+        act(() => {
+          editor().commands.setTextSelection({ from: 1, to: 3 });
+        });
+      await settle();
+      const command = INLINE_AI_COMMANDS.find((item) => item.id === id)!;
+      act(() => {
+        editor().view.dom.dispatchEvent(
+          new CustomEvent("inlineai:slash-command", {
+            detail: { command },
+            bubbles: true,
+          }),
+        );
+      });
+      if (entry === "パレット") {
+        const input = await screen.findByPlaceholderText(
+          i18next.t("inlineAi.additionalPrompt"),
+        );
+        fireEvent.change(input, { target: { value: "丁寧に" } });
+        fireEvent.keyDown(input, { key: "Enter" });
+      }
+      await waitFor(() =>
+        expect(useInlineAiStore.getState().errorKind).toBe(
+          "ai-visibility-unconfirmed",
+        ),
+      );
+      fireEvent.click(screen.getByRole("button", { name: /↺/ }));
+      await waitFor(() => expect(harness.generate).toHaveBeenCalledTimes(2));
+      const [[first], [second]] = harness.generate.mock.calls;
+      expect(second).not.toBe(first);
+      expect(second).toEqual(first);
+      if (entry === "パレット") expect(second).toMatchObject({ arg: "丁寧に" });
+      await waitFor(() => expect(diff()).toBe(PROPOSAL));
+    },
+    20_000,
+  );
+
+  it.each([
+    ["コマンド", "continue"],
+    ["パレット", "tone"],
+  ] as const)(
+    "別の画面を触った後の再試行は、%s から始めた時も最初の送信で検出した項目で組み直す",
+    async (entry, id) => {
+      staging = null;
+      const nodes = [scene, { ...scene, id: OTHER_SCENE, title: "庭の場面" }];
+      useTreeStore.setState({ nodes, scenes: nodes });
+      const entries = [
+        { id: "window", name: "窓", summary: "北向きの窓" },
+        { id: "garden", name: "庭", summary: "バラの庭" },
+      ].map((item) => ({
+        ...item,
+        projectId: PROJECT,
+        type: "location",
+        contextMode: "mentioned",
+        parentId: null,
+        aliases: null,
+        excludedAliases: null,
+        content: "{}",
+        icon: null,
+        readings: null,
+        tagsCache: null,
+        childrenBudget: "compact",
+        sourceChatMessageId: null,
+        notes: null,
+        version: 0,
+        createdAt: DATE,
+        updatedAt: DATE,
+      }));
+      useCodexStore.setState({ entries, completionTargets: entries });
+      render(<Workspace />);
+      await openScene(ORIGINAL, false);
+      act(() =>
+        useTabStore.setState({
+          secondaryTabs: [
+            { nodeId: OTHER_SCENE, contentType: "scene", isPreview: false },
+          ],
+          secondaryActiveTabId: OTHER_SCENE,
+          secondaryGroupOpen: true,
+        }),
+      );
+      const other = render(
+        <EditorPane
+          nodeId={OTHER_SCENE}
+          groupIndex={1}
+          contentType="scene"
+          onFocus={() => useTabStore.getState().setActiveGroup(1)}
+        />,
+      );
+      const peer = () =>
+        other.container.querySelector<HTMLElement>(".tiptap.ProseMirror")!;
+      const matched = () => useCodexHighlightStore.getState().matchedEntryIds;
+      await waitFor(() => {
+        expect(peer().textContent).toBe(AUTO_TEXT);
+        expect(peer().getAttribute("contenteditable")).toBe("true");
+        expect(matched()).toEqual(["window"]);
+      });
+      harness.generate.mockImplementationOnce(() => {
+        throw Object.assign(new Error("照合"), {
+          aiVisibilityUnconfirmed: true,
+        });
+      });
+      if (entry === "パレット")
+        act(() => {
+          editor().commands.setTextSelection({ from: 1, to: 3 });
+        });
+      const command = INLINE_AI_COMMANDS.find((item) => item.id === id)!;
+      act(() => {
+        editorBody()!.dispatchEvent(
+          new CustomEvent("inlineai:slash-command", {
+            detail: { command },
+            bubbles: true,
+          }),
+        );
+      });
+      if (entry === "パレット") {
+        const input = await screen.findByPlaceholderText(
+          i18next.t("inlineAi.additionalPrompt"),
+        );
+        fireEvent.keyDown(input, { key: "Enter" });
+      }
+      await waitFor(() =>
+        expect(useInlineAiStore.getState().errorKind).toBe(
+          "ai-visibility-unconfirmed",
+        ),
+      );
+      expect(harness.generate.mock.calls[0][0].codexSummaries).toContain(
+        "北向きの窓",
+      );
+      act(() => peer().focus());
+      await waitFor(() => expect(matched()).toEqual(["garden"]));
+      fireEvent.click(screen.getByRole("button", { name: /↺/ }));
+      await waitFor(() => expect(harness.generate).toHaveBeenCalledTimes(2));
+      const [[first], [second]] = harness.generate.mock.calls;
+      expect(second.codexSummaries).toContain("北向きの窓");
+      expect(second.codexSummaries).not.toContain("バラの庭");
+      expect(second).toEqual(first);
+      expect(readInlineAiCodexSources(second)).toMatchObject({
+        matchedCodexIds: ["window"],
+        sceneId: SCENE,
+        projectId: PROJECT,
+      });
     },
     20_000,
   );

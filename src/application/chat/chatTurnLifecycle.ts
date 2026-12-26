@@ -157,6 +157,9 @@ export function captureRouteIsEligible(
     commandInstruction === undefined &&
     options?.overrideAgentMode === undefined &&
     !options?._replaceAssistantMessageId &&
+    // 保存済みの行を使い続ける回は capture しない（capture は行を新しく作る）。
+    !options?._sourceUserMessage &&
+    !options?.relationPath &&
     !options?.mentionedSceneIds?.length &&
     !options?.mentionedCodexIds?.length,
   );
@@ -497,7 +500,10 @@ export function createChatTurnLifecycle(
     };
   };
 
-  const stopGeneration = (cause: ChatStopCause = "author_stop"): void => {
+  const stopGeneration = (
+    cause: ChatStopCause = "author_stop",
+    origin?: "author_button",
+  ): void => {
     stopGenerationVersion += 1;
     // A send may still be waiting for Ollama metadata before placeholders are
     // published. Invalidate that claim so Stop (or a new authority) can recover
@@ -517,6 +523,8 @@ export function createChatTurnLifecycle(
       getCurrentProjectId();
     if (stoppedControl) {
       if (!stoppedControl.abortController.signal.aborted) {
+        if (origin === "author_button")
+          stoppedControl.authorStopRequested = true;
         stoppedControl.stopCause ??= CHAT_STOP_CAUSES.includes(cause)
           ? cause
           : "author_stop";

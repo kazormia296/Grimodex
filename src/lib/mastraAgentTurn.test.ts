@@ -8,6 +8,7 @@ import {
   MASTRA_AGENT_TURN_CANCEL_COMMAND,
   MASTRA_AGENT_TURN_REFUSAL_REASONS,
   MASTRA_AGENT_TURN_START_COMMAND,
+  parseMastraAgentTurnProgressPayload,
   type MastraAgentTurnStartRequest,
 } from "@/../electron/shared/mastraAgentTurnWire";
 import { MASTRA_AGENT_TURN_PROGRESS_EVENT } from "@/../electron/shared/ipcContract";
@@ -44,6 +45,7 @@ const REQUEST: MastraAgentTurnStartRequest = {
   projectId: "project-1",
   currentSceneId: "scene-1",
   chatMessageId: "message-1",
+  userMessageId: "user-1",
   messages: [{ role: "user", content: "SECRET-CHAT-TEXT" }],
   route: {
     provider: "anthropic",
@@ -321,6 +323,29 @@ describe("listenMastraAgentTurnProgress", () => {
     );
     return { handlers, remove };
   }
+
+  const reply = (sequence: number) => ({
+    ...progressPayload(sequence),
+    event: { kind: "response-text", text: `part ${sequence}` },
+  });
+
+  it("does not deliver reply text after a skipped sequence", async () => {
+    const { handlers } = captureListener();
+    const callback = vi.fn();
+    await listenMastraAgentTurnProgress(TURN_ID, callback);
+    for (const sequence of [1, 3, 2]) handlers[0](reply(sequence));
+    expect(callback).toHaveBeenCalledExactlyOnceWith(reply(1));
+  });
+
+  it("delivers a reply-text event that the progress check rejects on its own", async () => {
+    const { handlers } = captureListener();
+    const callback = vi.fn();
+    await listenMastraAgentTurnProgress(TURN_ID, callback);
+    const payload = reply(1);
+    expect(parseMastraAgentTurnProgressPayload(payload).ok).toBe(false);
+    handlers[0](payload);
+    expect(callback).toHaveBeenCalledExactlyOnceWith(payload);
+  });
 
   it("parses payloads and ignores malformed events and other turns", async () => {
     const { handlers } = captureListener();

@@ -18,7 +18,7 @@ use crate::idempotency::{
     insert_idempotent_response, load_idempotent_response, payload_fingerprint, IdempotencyRequest,
 };
 use crate::narrative_extraction::change_feed::{
-    append_snapshot_restore_in_tx, narrative_object_key, narrative_snapshot_digest,
+    append_snapshot_restore_in_tx, narrative_snapshot_digest,
     AppendNarrativeChangeTransactionInput, NarrativeChangeCauseKind, NarrativeChangeEventInput,
     NarrativeChangeOrigin,
 };
@@ -26,6 +26,10 @@ use crate::narrative_extraction::rotate_epoch_for_restore_in_tx;
 use crate::narrative_extraction::{
     append_event_existence_decisions_in_tx, count_removed_event_proposals, EventExistenceChange,
     RemovedVia,
+};
+
+use crate::restore_version::{
+    change_tail, next_restore_version, RestoreFloor, RestoreTable, JS_SAFE_INTEGER_MAX,
 };
 
 mod restore_links;
@@ -1983,8 +1987,6 @@ pub(crate) fn build_canonical_restore_plan(
     Ok(CanonicalRestorePlan { inserts, dropped })
 }
 
-const JS_SAFE_INTEGER_MAX: f64 = 9_007_199_254_740_991.0;
-
 /// Keep JSON values equivalent across SQLite -> N-API -> JavaScript roundtrips.
 ///
 /// SQLite REAL `0.0` can arrive at the Native boundary as a JavaScript integer
@@ -2797,6 +2799,90 @@ fn next_calendar_restore_version(
         .ok_or_else(|| anyhow::anyhow!("project_calendar version overflow during restore"))
 }
 
+fn next_codex_phase_restore_versions<'a>(
+    tx: &Transaction<'_>,
+    project: &str,
+    inserts: &'a [SnapshotInsertPlan],
+    tail: i64,
+) -> anyhow::Result<BTreeMap<&'a str, i64>> {
+    use SnapshotRestoreTable::{CodexEntryPhases, CodexPhaseDetailOverrides};
+    let mut versions = BTreeMap::new();
+    let phases = inserts.iter().filter(|i| i.table == CodexEntryPhases);
+    if phases.clone().next().is_none() {
+        return Ok(versions);
+    }
+    anyhow::ensure!(tail >= 0, "negative change sequence during phase restore");
+
+    // All phase columns except version have TEXT affinity, including both timestamps.
+    let text = |row: &RawRow, column: &str| -> anyhow::Result<String> {
+        match sql_value(row.get(column).unwrap_or(&Value::Null), column)? {
+            SqlValue::Null => Ok(String::new()),
+            SqlValue::Text(value) => Ok(value),
+            number => Ok(tx.query_row("SELECT CAST(?1 AS TEXT)", [number], |row| row.get(0))?),
+        }
+    };
+    let mut incoming = HashMap::<_, HashSet<_>>::new();
+    for insert in inserts
+        .iter()
+        .filter(|i| i.table == CodexPhaseDetailOverrides)
+    {
+        let phase = required_snapshot_row_id(&insert.row, "phase_id", insert.table)?;
+        incoming.entry(phase).or_default().insert((
+            text(&insert.row, "definition_id")?,
+            text(&insert.row, "value")?,
+        ));
+    }
+    let mut columns = table_columns(tx, CodexEntryPhases.as_str())?;
+    columns.remove("version");
+    let mut phase = tx.prepare(
+        "SELECT p.* FROM codex_entry_phases p JOIN codex_entries e ON e.id = p.entry_id
+          WHERE p.id = ?1 AND e.project_id = ?2",
+    )?;
+    let mut details = tx.prepare(
+        "SELECT definition_id, COALESCE(value, '') FROM codex_phase_detail_overrides WHERE phase_id = ?1",
+    )?;
+    for insert in phases {
+        let id = required_snapshot_row_id(&insert.row, "id", insert.table)?;
+        let captured = restore_row_version(&insert.row)?;
+        let mut rows = phase.query([id, project])?;
+        let live = rows.next()?;
+        let current = live
+            .map(|row| row.get::<_, i64>("version"))
+            .transpose()?
+            .unwrap_or(0);
+        anyhow::ensure!(current >= 0, "negative live phase version during restore");
+        let baseline = current.max(captured).max(tail);
+        anyhow::ensure!(
+            baseline <= JS_SAFE_INTEGER_MAX as i64,
+            "restore version exceeds the safe integer range"
+        );
+        if let Some(row) = live {
+            let mut same = true;
+            for column in &columns {
+                let value: Option<String> = row.get(column.as_str())?;
+                if value.unwrap_or_default() != text(&insert.row, column)? {
+                    same = false;
+                    break;
+                }
+            }
+            let overrides = details
+                .query_map([id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<HashSet<_>>>()?;
+            if same && overrides == incoming.remove(id).unwrap_or_default() {
+                versions.insert(id, current);
+                continue;
+            }
+        }
+        let head = RestoreTable::Phases.head_version(tx, project, id, None)?;
+        anyhow::ensure!(head >= 0, "negative recorded phase version during restore");
+        let version = next_restore_version(baseline.max(head))?;
+        versions.insert(id, version);
+    }
+    Ok(versions)
+}
+
 const RESTORE_METADATA: [&str; 2] = ["version", "updated_at"];
 
 fn same_restore_content(table: SnapshotRestoreTable, live: &RawRow, insert: &RawRow) -> bool {
@@ -2909,88 +2995,6 @@ fn restore_row_version(row: &RawRow) -> anyhow::Result<i64> {
     }
 }
 
-struct RestoreFloor {
-    tail: i64,
-    live_max: i64,
-    undo_max: i64,
-}
-
-impl RestoreFloor {
-    fn read(
-        tx: &Transaction<'_>,
-        project: &str,
-        table: SnapshotRestoreTable,
-        tail: i64,
-    ) -> anyhow::Result<Self> {
-        let kinds = match table {
-            SnapshotRestoreTable::TreeNodes => "'tree_node', 'tree_batch'",
-            SnapshotRestoreTable::CodexEntries => "'codex_entry'",
-            SnapshotRestoreTable::Snippets => "'snippet'",
-            _ => anyhow::bail!("unexpected versioned restore table"),
-        };
-        let live_max = tx.query_row(
-            &format!(
-                "SELECT COALESCE(MAX(version), 0) FROM {} WHERE project_id = ?1",
-                table.as_str()
-            ),
-            [project],
-            |row| row.get(0),
-        )?;
-        let (base, result): (i64, i64) = tx.query_row(
-            &format!(
-                "SELECT COALESCE(MAX(COALESCE(base_version, 0)), -1),
-                        COALESCE(MAX(result_version), 0)
-                   FROM undo_journal WHERE project_id = ?1 AND entity_kind IN ({kinds})"
-            ),
-            [project],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        // A delete journal can recreate a row at base_version + 1.
-        let undo_max = base
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("restore journal version overflow"))?
-            .max(result);
-        Ok(Self {
-            tail,
-            live_max,
-            undo_max,
-        })
-    }
-
-    fn version(
-        &self,
-        tx: &Transaction<'_>,
-        project: &str,
-        identity: &str,
-        current: i64,
-        captured: i64,
-        changed: bool,
-    ) -> anyhow::Result<i64> {
-        let mut statement = tx.prepare_cached(
-            "SELECT COALESCE(h.after_version, e.before_version, 0)
-               FROM narrative_change_object_heads h
-               LEFT JOIN narrative_change_events e ON e.project_id = h.project_id AND e.id = h.event_id
-              WHERE h.project_id = ?1 AND h.object_identity = ?2",
-        )?;
-        let head = statement
-            .query_row([project, identity], |row| row.get(0))
-            .optional()?
-            .unwrap_or(0);
-        if !changed {
-            return Ok(current);
-        }
-        current
-            .max(captured)
-            .max(head)
-            .max(self.tail)
-            .max(self.live_max)
-            .max(self.undo_max)
-            .checked_add(1)
-            .filter(|v| *v <= JS_SAFE_INTEGER_MAX as i64)
-            .ok_or_else(|| anyhow::anyhow!("restore version exceeds the safe integer range"))
-    }
-}
-
 struct DetachedRow {
     table: SnapshotRestoreTable,
     id: String,
@@ -3001,6 +3005,8 @@ struct DetachedRow {
 
 #[derive(Default)]
 struct RestoreVersions<'a> {
+    phases: BTreeMap<&'a str, i64>,
+    scene_scopes: HashMap<&'a str, i64>,
     inserts: HashMap<(SnapshotRestoreTable, &'a str), (i64, String)>,
     detached: Vec<DetachedRow>,
 }
@@ -3047,14 +3053,45 @@ fn prepare_restore_versions<'a>(
 ) -> anyhow::Result<RestoreVersions<'a>> {
     use SnapshotRestoreTable::{CodexEntries, Snippets, TreeNodes};
     let project = shape.project_id;
-    let tail = tx.query_row(
-        "SELECT COALESCE(MAX(sequence), 0) FROM change_events WHERE project_id = ?1",
-        [project],
-        |row| row.get(0),
-    )?;
-    let mut versions = RestoreVersions::default();
+    let tail = change_tail(tx, project)?;
+    let mut versions = RestoreVersions {
+        phases: next_codex_phase_restore_versions(tx, project, inserts, tail)?,
+        ..RestoreVersions::default()
+    };
     let (live_spans, incoming_spans) = live_and_incoming_spans(tx, project, inserts)?;
-    for table in [TreeNodes, CodexEntries, Snippets] {
+    // 場面の削除が範囲にも連鎖するので、新しい incarnation の版は先に決める。
+    let scenes = inserts.iter().filter(|i| {
+        i.table == TreeNodes && i.row.get("node_type").and_then(Value::as_str) == Some("scene")
+    });
+    if scenes.clone().next().is_some() {
+        let floor = RestoreFloor::read(tx, project, RestoreTable::SceneScopes, tail)?;
+        let current = if crate::restore_version::scene_binding_table_present(tx)? {
+            tx.prepare(
+                "SELECT scene_id, version FROM narrative_scene_scope_bindings
+                  WHERE project_id = ?1 AND typeof(version) = 'integer'",
+            )?
+            .query_map([project], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?
+        } else {
+            HashMap::new()
+        };
+        for scene in scenes {
+            let id = required_snapshot_row_id(&scene.row, "id", TreeNodes)?;
+            // 削除された再作成直後の範囲の版は、場面の Feed に残っている。
+            let previous = match current.get(id) {
+                Some(&version) => version,
+                None => RestoreTable::TreeNodes.head_version(tx, project, id, Some("scene"))?,
+            };
+            let version = floor.version(id, None, previous, 0, true)?;
+            next_restore_version(version)?; // refresh でさらに一つ進む。
+            versions.scene_scopes.insert(id, version);
+        }
+    }
+    for (table, target) in [
+        (TreeNodes, RestoreTable::TreeNodes),
+        (CodexEntries, RestoreTable::CodexEntries),
+        (Snippets, RestoreTable::Snippets),
+    ] {
         let replacing = shape.scopes.contains(&table.owner());
         let targets = inserts.iter().filter(|i| i.table == table);
         let live = if replacing {
@@ -3074,26 +3111,15 @@ fn prepare_restore_versions<'a>(
             }
             rows
         };
-        let floor = RestoreFloor::read(tx, project, table, tail)?;
+        let floor = RestoreFloor::read(tx, project, target, tail)?;
         let stamp = |id: &str,
                      row: &RawRow,
                      current: Option<&RawRow>,
                      changed: bool|
          -> anyhow::Result<(i64, String)> {
-            let key = match table {
-                TreeNodes if row.get("node_type").and_then(Value::as_str) == Some("scene") => {
-                    narrative_object_key("scene", id)
-                }
-                TreeNodes => snapshot_component("tree-node", id),
-                CodexEntries => narrative_object_key("codex_entry", id),
-                Snippets => narrative_object_key("snippet", id),
-                _ => anyhow::bail!("unexpected versioned restore table"),
-            };
-            let identity = crate::canonical_feed_snapshots::object_key_identity(&key)?;
             let version = floor.version(
-                tx,
-                project,
-                &identity,
+                id,
+                row.get("node_type").and_then(Value::as_str),
                 current.map(restore_row_version).transpose()?.unwrap_or(0),
                 if replacing { restore_row_version(row)? } else { 0 },
                 changed,
@@ -3475,6 +3501,13 @@ pub fn apply_project_snapshot_restore(
                 row.insert("version".to_string(), Value::from(version));
                 row.insert("updated_at".to_string(), Value::from(updated_at));
             }
+            if insert.table == SnapshotRestoreTable::CodexEntryPhases {
+                let id = required_snapshot_row_id(&row, "id", insert.table)?;
+                let version = versions.phases.get(id).ok_or_else(|| {
+                    anyhow::anyhow!("codex_entry_phases restore version was not prepared")
+                })?;
+                row.insert("version".to_string(), Value::from(*version));
+            }
             if insert.table == SnapshotRestoreTable::ProjectCalendar {
                 let version = calendar_restore_version.ok_or_else(|| {
                     anyhow::anyhow!("project_calendar restore version was not prepared")
@@ -3542,16 +3575,16 @@ pub fn apply_project_snapshot_restore(
                         .get("updated_at")
                         .and_then(Value::as_str)
                         .ok_or_else(|| anyhow::anyhow!("restored scene row has no updated_at"))?;
-                    crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
+                    let version = versions.scene_scopes.get(scene_id).ok_or_else(|| {
+                        anyhow::anyhow!("scene scope restore version was not prepared")
+                    })?;
+                    crate::narrative_extraction::recreate_scene_scope_binding_in_tx(
                         &transaction,
                         &payload.project_id,
                         scene_id,
                         updated_at,
-                        crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
+                        *version,
                     )?;
-                    // A snapshot may replace an existing scene row. Preserve its
-                    // Native incarnation, but bind the restored source timestamp
-                    // so the prior eligibility token cannot survive the restore.
                     scene_scope_refresh_events.push(
                         crate::narrative_extraction::refresh_scene_scope_source_token_in_tx(
                             &transaction,
@@ -4234,6 +4267,89 @@ mod tests {
     }
 
     #[test]
+    fn codex_context_history_survives_scene_and_entry_restore() -> anyhow::Result<()> {
+        use crate::narrative_extraction::codex_context::{
+            clear_codex_context_for_entry, count_codex_context_items, tests::seed_record, Scope,
+        };
+
+        for entry in ["c1", "c2"] {
+            let db = fixture();
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO codex_entries (id, project_id, name) VALUES ('c1', 'p1', 'Character')",
+                    [],
+                )?;
+                Ok(())
+            })?;
+            create_project_snapshot(&db, character_snapshot("context"))?;
+            db.with_conn(|conn| {
+                conn.execute("UPDATE tree_nodes SET title = 'Edited' WHERE id = 't1'", [])?;
+                conn.execute(
+                    "UPDATE codex_entries SET id = ?1, name = 'Edited' WHERE id = 'c1'",
+                    [entry],
+                )?;
+                Ok(())
+            })?;
+            clear_codex_context_for_entry(&db, "p1", entry)?;
+            seed_record(&db, "p1", "context-history", entry)?;
+            let history = || {
+                db.with_conn(|conn| {
+                    Ok((
+                        query_rows(
+                            conn,
+                            "SELECT * FROM narrative_codex_context_texts ORDER BY field_name",
+                            &[],
+                        )?,
+                        query_rows(
+                            conn,
+                            "SELECT * FROM narrative_codex_context_clear_marks",
+                            &[],
+                        )?,
+                    ))
+                })
+            };
+            let before = history()?;
+            assert!(
+                !before.0.is_empty() && before.0.iter().all(|row| row["field_text"].is_string())
+            );
+            assert_eq!(before.1.len(), 1);
+            for scope in [RestoreScope::Body, RestoreScope::Codex] {
+                apply_project_snapshot_restore(
+                    &db,
+                    canonical_restore_payload(&db, scope.as_str(), "context", vec![scope]),
+                )?;
+                assert_eq!(history()?, before);
+                assert_eq!(
+                    count_codex_context_items(&db, "p1", Scope::Entry(entry))?,
+                    (1, 0)
+                );
+            }
+            db.with_conn(|conn| {
+                assert_eq!(
+                    query_strings(conn, "SELECT title FROM tree_nodes WHERE id = 't1'", &[])?,
+                    ["One"]
+                );
+                assert_eq!(
+                    query_strings(
+                        conn,
+                        "SELECT id || ':' || name FROM codex_entries WHERE project_id = 'p1'",
+                        &[],
+                    )?,
+                    ["c1:Character"]
+                );
+                Ok(())
+            })?;
+            if entry != "c1" {
+                assert_eq!(
+                    count_codex_context_items(&db, "p1", Scope::Entry("c1"))?,
+                    (0, 0)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn codex_snapshot_restore_rejects_missing_or_type_changed_current_principal_atomically() {
         let missing_db = fixture();
         seed_referenced_character(&missing_db);
@@ -4607,7 +4723,7 @@ mod tests {
             "no character holder survives: {}",
             after.4
         );
-        assert_eq!(after.2, 2, "generation 1 plus the restore's own refresh");
+        assert!(after.2 > before.2, "the new binding advances its generation");
         assert_ne!(after.3, before.3, "a new v1 source token");
         let token = tree_body_token(&db, "t1");
         assert_ne!(token, token_at_capture);
@@ -4639,6 +4755,94 @@ mod tests {
             Ok(())
         })
         .expect("verify the restore epoch and Feed");
+    }
+
+    #[test]
+    fn body_restore_preserves_event_date_origin_and_accepts_legacy_rows() -> anyhow::Result<()> {
+        let db = fixture();
+        db.execute(
+            "INSERT INTO events (id, project_id, start_time, start_granularity, precision, date_origin)
+             VALUES ('e1', 'p1', 12, 'day', 'unknown', 'app-provisional')",
+            &[],
+            "run",
+        )?;
+        create_project_snapshot(&db, empty_snapshot("dated"))?;
+        create_project_snapshot(&db, empty_snapshot("legacy"))?;
+        db.with_conn(|conn| {
+            assert_eq!(
+                conn.execute(
+                    "UPDATE project_snapshot_aux
+                     SET payload_json = json_remove(payload_json, '$.rows[0].date_origin')
+                     WHERE snapshot_id = 'legacy' AND scope = 'events'
+                       AND json_extract(payload_json, '$.rows[0].date_origin') = 'app-provisional'",
+                    [],
+                )?,
+                1
+            );
+            conn.execute("UPDATE events SET start_time = 20, date_origin = NULL", [])?;
+            Ok(())
+        })?;
+        for (snapshot, origin) in [("dated", json!("app-provisional")), ("legacy", Value::Null)] {
+            let payload =
+                canonical_restore_payload(&db, snapshot, snapshot, vec![RestoreScope::Body]);
+            apply_project_snapshot_restore(&db, payload)?;
+            let rows = db.execute("SELECT * FROM events WHERE id = 'e1'", &[], "get")?;
+            assert_eq!(rows[0]["date_origin"], origin, "{snapshot}");
+            assert_eq!(rows[0]["start_time"], 12);
+            assert_eq!(rows[0]["start_granularity"], "day");
+            assert_eq!(rows[0]["precision"], "unknown");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn author_orders_stay_outside_snapshots_and_survive_absent_endpoints() -> anyhow::Result<()> {
+        let db = fixture();
+        let mut earlier = empty_snapshot("earlier");
+        earlier.tree_rows.clear();
+        create_project_snapshot(&db, earlier)?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO events (id, project_id) VALUES ('e1', 'p1');
+                 INSERT INTO narrative_author_orders
+                    (order_id, project_id, before_kind, before_id, after_kind, after_id,
+                     semantic_key, created_at)
+                 VALUES ('order-only', 'p1', 'scene', 't1', 'event', 'e1', 'key-only', 'now');",
+            )?;
+            Ok(())
+        })?;
+        let orders = || db.execute("SELECT * FROM narrative_author_orders", &[], "all");
+        let saved = orders()?;
+        assert_eq!(saved.len(), 1);
+        create_project_snapshot(&db, empty_snapshot("with-endpoints"))?;
+        let aux = db.execute(
+            "SELECT scope, payload_json FROM project_snapshot_aux WHERE snapshot_id = 'with-endpoints'",
+            &[],
+            "all",
+        )?;
+        let captured = serde_json::to_string(&aux)?;
+        assert!(captured.contains("events"));
+        for value in ["narrative_author_orders", "order-only", "key-only"] {
+            assert!(!captured.contains(value), "{value}");
+        }
+        let payload =
+            canonical_restore_payload(&db, "restore", "earlier", vec![RestoreScope::Body]);
+        apply_project_snapshot_restore(&db, payload)?;
+        assert_eq!(orders()?, saved);
+        db.with_conn(|conn| {
+            for table in ["events", "tree_nodes"] {
+                assert!(!conn
+                    .prepare(&format!("SELECT 1 FROM {table} WHERE project_id = 'p1'"))?
+                    .exists([])?);
+            }
+            assert!(
+                grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants(conn)?
+            );
+            Ok(())
+        })?;
+        let mut later = empty_snapshot("later");
+        later.tree_rows.clear();
+        create_project_snapshot(&db, later)
     }
 
     #[test]

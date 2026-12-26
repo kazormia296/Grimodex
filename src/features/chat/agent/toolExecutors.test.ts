@@ -211,7 +211,7 @@ beforeEach(() => {
 
 afterEach(() => {
   setCurrentWorkspaceIdentity(null);
-  useProseStagingStore.getState().clear();
+  useProseStagingStore.setState(useProseStagingStore.getInitialState(), true);
 });
 
 describe("executeTool — main authorization for protected writes", () => {
@@ -341,7 +341,10 @@ describe("executeTool — propose_scene_body staging", () => {
         agentAuthorityCapability: "cap-1",
       }),
     );
-    expect(useProseStagingStore.getState().pending).toMatchObject({
+    expect(useProseStagingStore.getState().pending).toBeNull();
+    expect(
+      useProseStagingStore.getState().queue?.["scene-1"]?.[0],
+    ).toMatchObject({
       stagingId: "stage-1",
       sceneId: "scene-1",
       text: "New prose",
@@ -373,9 +376,10 @@ describe("executeTool — propose_scene_body staging", () => {
       });
       expect(result.error).toBeUndefined();
       expect(mockAgentProposeSceneBody).toHaveBeenCalledOnce();
+      expect(useProseStagingStore.getState().pending).toBeNull();
       for (const proposal of [
         mockAgentProposeSceneBody.mock.calls[0]![0],
-        useProseStagingStore.getState().pending,
+        useProseStagingStore.getState().queue?.["scene-1"]?.[0],
       ]) {
         expect(proposal.mode).toBe(expected);
         expect(proposal.replaceFrom).toBeUndefined();

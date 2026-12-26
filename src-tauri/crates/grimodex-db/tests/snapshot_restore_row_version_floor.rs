@@ -147,7 +147,16 @@ fn restore_request(
     scopes: &[RestoreScope],
     request_id: String,
 ) -> anyhow::Result<bool> {
-    let ctx = project_snapshot_restore_context(db, "p".into(), "S".into(), scopes.to_vec())?;
+    restore_named(db, scopes, request_id, "S")
+}
+
+fn restore_named(
+    db: &Database,
+    scopes: &[RestoreScope],
+    request_id: String,
+    snapshot_id: &str,
+) -> anyhow::Result<bool> {
+    let ctx = project_snapshot_restore_context(db, "p".into(), snapshot_id.into(), scopes.to_vec())?;
     let mut inserts = vec![];
     for (scope, table, key, records, defaults) in [
         (
@@ -221,7 +230,7 @@ fn restore_request(
             request_id,
             session_id: "session".into(),
             project_id: "p".into(),
-            snapshot_id: "S".into(),
+            snapshot_id: snapshot_id.into(),
             scopes: scopes.to_vec(),
             inserts,
         },
@@ -749,6 +758,262 @@ fn delete_node(db: &Database, id: &str) {
         .unwrap(),
     )
     .unwrap();
+}
+
+fn scope_version(db: &Database) -> i64 {
+    get(
+        db,
+        "SELECT version FROM narrative_scene_scope_bindings WHERE scene_id='s'",
+        [],
+    )
+}
+
+fn save_scope(db: &Database, base: i64) -> anyhow::Result<Value> {
+    write_scope(db, base, "unknown")
+}
+
+fn write_scope(db: &Database, base: i64, marker: &str) -> anyhow::Result<Value> {
+    use grimodex_db::narrative_extraction::{
+        read_narrative_scene_scope, update_narrative_scene_scope, NarrativeSceneScopeUpdatePayload,
+        NarrativeSceneScopeUpdateV1,
+    };
+    let b = db.with_conn(|c| Ok(read_narrative_scene_scope(c, "p", "s")?.binding))?;
+    update_narrative_scene_scope(db, NarrativeSceneScopeUpdatePayload {
+        project_id: "p".into(),
+        scene_id: "s".into(),
+        session_id: "session".into(),
+        request_id: uuid::Uuid::new_v4().to_string(),
+        event_uid: uuid::Uuid::new_v4().to_string(),
+        base_version: base,
+        updated_at: chrono::Utc::now().to_rfc3339(),
+        scope: NarrativeSceneScopeUpdateV1 {
+            schema_version: 1,
+            compatibility_marker: from_value(json!(marker))?,
+            query_identity: b.query_identity,
+            material_constraint: b.material_constraint,
+            knowledge_holder: b.knowledge_holder,
+            audience: b.audience,
+        },
+    })
+}
+
+#[test]
+fn recreate_scope_on_body_restore_rejects_the_previous_binding() -> anyhow::Result<()> {
+    let db = database();
+    create_scene(&db, "s");
+    assert_eq!(scope_version(&db), 1);
+    snapshot(&db);
+    restore(&db, &[Body])?;
+    let before = scope_version(&db);
+    restore(&db, &[Body])?;
+    assert!(scope_version(&db) > before);
+    assert!(save_scope(&db, before)
+        .unwrap_err()
+        .to_string()
+        .contains("NEX_SCENE_SCOPE_VERSION_MISMATCH"));
+    Ok(())
+}
+
+fn scene_after_restore() -> anyhow::Result<(Database, Value)> {
+    let db = database();
+    create_project_snapshot(&db, CreateProjectSnapshotPayload {
+        project_id: "p".into(), snapshot_id: "empty".into(), name: "Empty".into(),
+        description: None, created_at: "2026-08-23T00:00:00Z".into(), tree_rows: vec![],
+        codex_rows: vec![], snippet_rows: vec![], version_ids: vec![],
+    })?;
+    create_scene(&db, "s");
+    for base in 0..3 {
+        save_body(&db, "s", base, &format!("body {base}"))?;
+    }
+    snapshot(&db);
+    let receipt = domain_writes::tree_node_delete(&db, from_value(json!({
+        "projectId":"p","sessionId":"session","requestId":"delete-s",
+        "eventUid":"uid-delete-s","origin":"human","nodeId":"s"
+    }))?)?;
+    restore(&db, &[Body])?;
+    Ok((db, receipt))
+}
+
+fn undo_scene(db: &Database, receipt: &Value) -> anyhow::Result<i64> {
+    let request = uuid::Uuid::new_v4().to_string();
+    let reply = domain_writes::tree_node_create(db, from_value(json!({
+        "projectId":"p","sessionId":"session","requestId":request,"eventUid":format!("uid-{request}"),
+        "origin":"undo","originalTransactionId":receipt["maintenanceTransactionId"],
+        "undoJournalId":receipt["undoJournalId"],"id":"s","nodeType":"scene",
+        "title":"A","sortOrder":"a0","content":doc("body 2")
+    }))?)?;
+    assert_eq!(reply["version"], version(db, TREE, "s"));
+    Ok(reply["version"].as_i64().unwrap())
+}
+
+#[test]
+fn recreate_scene_respects_the_restore_boundary() -> anyhow::Result<()> {
+    let (db, receipt) = scene_after_restore()?;
+    let scene = version(&db, TREE, "s");
+    let scope = scope_version(&db);
+    restore_named(&db, &[Body], "restore-empty".into(), "empty")?;
+    let error = undo_scene(&db, &receipt).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("NARRATIVE_CHANGE_FEED_REPLAY_SUPERSEDED_BY_RESTORE"));
+    assert!(save_body(&db, "s", scene, "other").is_err());
+    assert!(save_scope(&db, scope).is_err());
+    absent(&db, TREE, "s");
+    assert!(rows(&db, "SELECT * FROM narrative_scene_scope_bindings").is_empty());
+    Ok(())
+}
+
+fn delete_scene(db: &Database) -> anyhow::Result<Value> {
+    domain_writes::tree_node_delete(db, from_value(json!({
+        "projectId":"p","sessionId":"session","requestId":"delete-again",
+        "eventUid":"uid-delete-again","origin":"human","nodeId":"s"
+    }))?)
+}
+
+#[test]
+fn recreate_scene_after_restore_rejects_the_other_window() -> anyhow::Result<()> {
+    let (db, _) = scene_after_restore()?;
+    let stale = version(&db, TREE, "s");
+    let scope = scope_version(&db);
+    let receipt = delete_scene(&db)?;
+    let recreated = undo_scene(&db, &receipt)?;
+    for base in recreated..stale.max(recreated + 1) {
+        save_body(&db, "s", base, &format!("saved {base}"))?;
+    }
+    let saved = || rows(&db, "SELECT version,content FROM tree_nodes WHERE id='s'");
+    let before = saved();
+    let result = save_body(&db, "s", stale, "other");
+    assert!(recreated > stale, "{recreated} <= {stale}; save: {result:?}");
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("scene content conflict"));
+    assert_eq!(saved(), before);
+    assert!(scope_version(&db) > scope);
+    assert!(save_scope(&db, scope)
+        .unwrap_err()
+        .to_string()
+        .contains("NEX_SCENE_SCOPE_VERSION_MISMATCH"));
+    Ok(())
+}
+
+#[test]
+fn recreate_scope_advances_on_every_undo_after_repeated_body_restores() -> anyhow::Result<()> {
+    let db = database();
+    create_scene(&db, "s");
+    save_body(&db, "s", 0, "body 2")?;
+    snapshot(&db);
+    for _ in 0..4 {
+        restore(&db, &[Body])?;
+    }
+    let mut previous = scope_version(&db);
+    let receipt = delete_scene(&db)?;
+    for index in 0..3 {
+        undo_scene(&db, &receipt)?;
+        assert!(scope_version(&db) > previous);
+        previous = scope_version(&db);
+        domain_writes::tree_node_delete(
+            &db,
+            from_value(json!({
+                "projectId":"p", "sessionId":"session", "nodeId":"s", "origin":"redo",
+                "requestId":format!("redo-{index}"), "eventUid":format!("uid-redo-{index}"),
+                "originalTransactionId":receipt["maintenanceTransactionId"],
+                "undoJournalId":receipt["undoJournalId"]
+            }))?,
+        )?;
+    }
+    restore(&db, &[Body])?;
+    assert!(scope_version(&db) > previous);
+    Ok(())
+}
+
+#[test]
+fn recreate_scope_after_two_restores_rejects_the_other_window() -> anyhow::Result<()> {
+    let (db, _) = scene_after_restore()?;
+    save_scope(&db, scope_version(&db))?;
+    let stale = scope_version(&db);
+    restore_named(&db, &[Body], "restore-empty".into(), "empty")?;
+    restore(&db, &[Body])?;
+    let recreated = scope_version(&db);
+    for base in recreated..stale.max(recreated + 1) {
+        write_scope(&db, base, "explicit")?;
+    }
+    let saved = || rows(&db, "SELECT * FROM narrative_scene_scope_bindings WHERE scene_id='s'");
+    let before = saved();
+    assert_eq!(before[0]["compatibility_marker"], "explicit");
+    let result = save_scope(&db, stale);
+    assert!(recreated > stale, "{recreated} <= {stale}; save: {result:?}");
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("NEX_SCENE_SCOPE_VERSION_MISMATCH"));
+    assert_eq!(saved(), before);
+    Ok(())
+}
+
+#[test]
+fn recreate_scene_with_other_non_integer_versions_accepts_a_new_scope() -> anyhow::Result<()> {
+    let db = database();
+    create_scene(&db, "other");
+    create_scene(&db, "s");
+    let receipt = delete_scene(&db)?;
+    sql(&db, "UPDATE tree_nodes SET version='invalid' WHERE id='other'", []);
+    sql(&db, "UPDATE narrative_scene_scope_bindings SET version='invalid' WHERE scene_id='other'", []);
+    assert!(undo_scene(&db, &receipt)? > 0);
+    let written = scope_version(&db);
+    assert!(written > 1);
+    write_scope(&db, written, "explicit")?;
+    assert_eq!(scope_version(&db), written + 1);
+    Ok(())
+}
+
+#[test]
+fn recreate_scene_accepts_a_scope_save() -> anyhow::Result<()> {
+    let db = database();
+    create_scene(&db, "s");
+    write_scope(&db, 1, "explicit")?;
+    let receipt = delete_scene(&db)?;
+    undo_scene(&db, &receipt)?;
+    let written = scope_version(&db);
+    write_scope(&db, written, "explicit")?;
+    assert_eq!(scope_version(&db), written + 1);
+    Ok(())
+}
+
+#[test]
+fn recreate_scene_accepts_staging_revert_and_revision_writes() -> anyhow::Result<()> {
+    use grimodex_db::revision_restore::{restore_scene_revision, RestoreSceneRevisionPayload};
+    use grimodex_db::scene_body::{
+        apply_prose_stage_with_scene_body, revert_prose_stage_with_scene_body, ApplyProseStagePayload,
+    };
+    let db = database();
+    create_scene(&db, "s");
+    let receipt = delete_scene(&db)?;
+    let written = undo_scene(&db, &receipt)?;
+    agent_writes::agent_propose_scene_body_impl(&db, from_value(json!({
+        "projectId":"p","sessionId":"session","sceneId":"s","stagingId":"proposal",
+        "mode":"append","proposedContent":"proposal","sourceSurface":"chat"
+    }))?)?;
+    let base: i64 = get(&db, "SELECT base_version FROM prose_staging WHERE id='proposal'", []);
+    assert_eq!(base, written);
+    let stage = |base, text| ApplyProseStagePayload {
+        staging_id: "proposal".into(),
+        body: body_payload("s", base, text),
+    };
+    let applied = apply_prose_stage_with_scene_body(&db, stage(base, "proposal"))?;
+    let revision = create_revision(&db, CreateRevisionRequest {
+        project_id: "p".into(), entity_id: "s".into(), entity_type: from_value(json!("scene"))?,
+        content: doc("proposal"), snapshot_type: RevisionSnapshotType::Manual,
+    })?;
+    let reverted = revert_prose_stage_with_scene_body(&db, stage(applied.content_version, "body 2"))?;
+    let restored = restore_scene_revision(&db, RestoreSceneRevisionPayload {
+        request_id: "revision".into(), session_id: "session".into(), project_id: "p".into(),
+        entity_type: "scene".into(), entity_id: "s".into(), revision_id: revision.id,
+        content: doc("proposal"), current_content: doc("body 2"), expected_version: reverted.content_version,
+        char_count: 8, placed_beat_preview: None,
+    })?;
+    assert_eq!(restored.version, written + 3);
+    Ok(())
 }
 
 fn unique_max(bounds: [i64; 4], index: usize, expected: i64) {

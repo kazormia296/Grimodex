@@ -7,6 +7,7 @@ import {
   listEventParticipantsForProject,
   listEventRelations,
   getProjectCalendar,
+  type EventRow,
 } from "@/features/chronicle/api";
 import type { ChronicleStateReadContext } from "@/../electron/shared/readDomain/core/chronicleReadExecutors";
 import { countTokens } from "../contextBuilder";
@@ -26,6 +27,7 @@ import {
  */
 export function createLegacyChronicleReadContext(
   currentSceneId?: string | null,
+  onEvents?: (events: readonly EventRow[]) => void,
 ): ChronicleStateReadContext {
   const getTreeState = (tree = useTreeStore.getState()) =>
     currentSceneId === undefined
@@ -61,7 +63,13 @@ export function createLegacyChronicleReadContext(
     countTokens: (text) => countTokens(text),
     getUiLanguage: () => (i18next.language === "en" ? "en" : "ja"),
     chronicle: {
-      getEvents: (projectId) => getSharedEvents(projectId),
+      getEvents: onEvents
+        ? async (projectId) => {
+            const events = await getSharedEvents(projectId);
+            onEvents(events);
+            return events;
+          }
+        : (projectId) => getSharedEvents(projectId),
       getSceneEvents: (projectId) => getSharedSceneEvents(projectId),
       async listHiddenNoteIds(projectId) {
         const saved = await listNodes(projectId);

@@ -8,6 +8,7 @@ import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { generateInlineAi } from "./inlineAiApi";
+import { setInlineAiCodexSources } from "./inlineAiBodySources";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import {
   bindInlineAiPrompt,
@@ -32,6 +33,9 @@ vi.mock("@/features/ai-usage/recordAiUsage", () => ({
   recordAiUsage: vi.fn(),
 }));
 vi.mock("@/lib/tauri", { spy: true });
+vi.mock("@/features/codex/api", () => ({
+  getCodexEntry: async () => ({ contextMode: "always" }),
+}));
 
 const BASE = { kind: "codex", id: "entry", phaseId: null } as const;
 const RESPONSE = { ok: true, value: undefined };
@@ -65,12 +69,15 @@ describe.each([
           mode: "insert",
           needsSelection: false,
         },
-        {
-          projectTitle: "作品",
-          sceneTitle: "項目",
-          sceneText: "本文",
-          codexSummaries: "",
-        },
+        setInlineAiCodexSources(
+          {
+            projectTitle: "作品",
+            sceneTitle: "項目",
+            sceneText: "本文",
+            codexSummaries: "",
+          },
+          { summaries: new Map() },
+        ),
         vi.fn(),
         signal,
         "ja",
@@ -82,8 +89,10 @@ describe.each([
     abortable: false,
     start: () =>
       new Promise<void>((resolve, reject) => {
+        const message = { role: "user", content: "本文" };
+        setInlineAiCodexSources(message, { summaries: new Map() });
         void sendInlineAiStream(
-          bindInlineAiPrompt([{ role: "user", content: "本文" }], BASE),
+          bindInlineAiPrompt([message], BASE),
           { projectId: "project", pathId: "ab_inline" },
           {
             onTextDelta: vi.fn(),

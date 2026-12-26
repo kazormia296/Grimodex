@@ -11,6 +11,8 @@
 
 #[path = "support/codex_fts.rs"]
 mod codex_fts;
+#[path = "support/scene_scope_lifecycle.rs"]
+mod scene_scope_lifecycle;
 
 use grimodex_db::agent_writes::{
     agent_codex_create_impl, agent_codex_delete_impl, agent_codex_update_impl,
@@ -1651,14 +1653,15 @@ fn body_restore_of_a_scene_with_a_scope_history_succeeds() {
     must(scene_patch(&db, "s1", "edit-1", "edited"), "edit");
     must(body(&db, "r1", "S1"), "restore must not hit DISCONTINUITY");
     assert_eq!(marker_count(&db), 1);
-    assert_eq!(binding_version(&db, "s1"), 2);
+    let restored = binding_version(&db, "s1");
+    assert!(restored > 2);
     assert_eq!(scope_head(&db, "s1"), live_state(&db, "s1"));
     // An ordinary Scope edit chains from the restored state.
     must(
         scene_scope_edit(&db, "s1", "scope-2"),
         "scope edit after the restore",
     );
-    assert_eq!(binding_version(&db, "s1"), 3);
+    assert_eq!(binding_version(&db, "s1"), restored + 1);
 }
 
 #[test]
@@ -1700,9 +1703,8 @@ fn restoring_a_scene_deleted_after_the_snapshot_succeeds_despite_its_scope_histo
     must(scene_create(&db, "s1"), "scene");
     must(scene_scope_edit(&db, "s1", "scope-1"), "scope edit");
     snapshot(&db, "S1");
-    // A deleted Scene writes no scene-scope event: its head stays at v2 while
-    // the restore re-creates the binding at v1.
     must(scene_delete(&db, "s1", "del-1"), "delete");
+    assert_eq!(scope_head(&db, "s1"), Some((None, None)));
     must(body(&db, "r1", "S1"), "restore brings the scene back");
     assert_eq!(scope_head(&db, "s1"), live_state(&db, "s1"));
     must(

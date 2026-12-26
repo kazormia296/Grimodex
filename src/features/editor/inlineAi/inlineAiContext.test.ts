@@ -3,6 +3,11 @@ import { EditorState } from "@tiptap/pm/state";
 import { schema } from "prosemirror-schema-basic";
 import { TextSelection } from "@tiptap/pm/state";
 import type { Editor } from "@tiptap/core";
+import {
+  readableSummaries,
+  unreadableMark,
+  unreadableSummary,
+} from "@/../electron/shared/summaryTestCases";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 
 import { buildInlineAiContext } from "./inlineAiContext";
@@ -49,6 +54,36 @@ describe("buildInlineAiContext", () => {
     });
     expect(ctx.selectedText).toBe("hello");
     expect(ctx.cursorContext).toBeUndefined();
+  });
+
+  function lines(...summaries: (string | null)[]) {
+    const codexEntries = summaries.map((summary, i) => ({
+      id: String(i),
+      name: String(i),
+      summary,
+    }));
+    return buildInlineAiContext({
+      editor: editorLike("x", 1, 1),
+      projectTitle: "P",
+      sceneTitle: "S",
+      matchedCodexIds: codexEntries.map((e) => e.id),
+      codexEntries,
+    }).codexSummaries;
+  }
+
+  it("行内 AI は印を全文で数え、上限に入る行だけを渡す", () => {
+    const first = "a".repeat(2970);
+    const long = unreadableSummary.replace("TEXT-7Q2-TAIL", "x".repeat(40));
+    const short = unreadableSummary.replace("TEXT-7Q2-TAIL", "x");
+    expect(lines(first, short, "later")).toBe(
+      `- 0: ${first}\n- 1: ${unreadableMark}`,
+    );
+    expect(lines(first, long)).toBe(`- 0: ${first}\n- 1: ${unreadableMark}`);
+    expect(lines("a".repeat(2985), short)).toBe(`- 0: ${"a".repeat(2985)}`);
+  });
+
+  it.each(readableSummaries)("行内 AI の概要行: $name", ({ stored, plain }) => {
+    expect(lines(stored)).toBe(plain?.trim() ? `- 0: ${plain.trim()}` : "");
   });
 
   it("projects matched codex entries into a summary list", () => {

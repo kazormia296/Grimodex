@@ -161,7 +161,10 @@ export {
   ChatTurnPersistenceError,
   createRetryableCompletedTurnPersistence,
 } from "./chatTurnPersistence";
-export { createTurnRecovery } from "./chatTurnRecovery";
+export {
+  createAuthorStopToolRecords,
+  createTurnRecovery,
+} from "./chatTurnRecovery";
 
 // 出典用の assistant 行の予約（書き込み tool の直前に作り、完了時に更新する）。
 export {
@@ -172,6 +175,14 @@ export {
 } from "./chatAssistantRowReservation";
 
 export { isTruncatedStopReason };
+export {
+  markFailedReply,
+  mentionedScenesMetadata,
+  replaceReplyRow,
+  retryOptions,
+  userRowApi,
+  withTurnRows,
+} from "./chatTurnUserRow";
 
 /**
  * Agent の turn の後に出す「続行」の理由。上限で打ち切られた turn には出し、

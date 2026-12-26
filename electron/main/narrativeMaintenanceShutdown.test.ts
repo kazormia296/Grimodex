@@ -1,8 +1,11 @@
-import { describe, expect, it, vi } from "vitest";
+import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   createNarrativeMaintenanceQuitFinalizer,
   type NarrativeMaintenanceQuitEvent,
+  waitForAllWindowsClosed,
 } from "./narrativeMaintenanceShutdown.js";
 
 function event(): NarrativeMaintenanceQuitEvent {
@@ -17,7 +20,8 @@ describe("narrative maintenance quit finalizer", () => {
     const exit = vi.fn();
     const finalizer = createNarrativeMaintenanceQuitFinalizer({
       dispose,
-      complete,
+      complete: { complete },
+      waitForAllWindowsClosed: async () => {},
       quit,
       exit,
     });
@@ -43,7 +47,8 @@ describe("narrative maintenance quit finalizer", () => {
     const error = vi.fn();
     const finalizer = createNarrativeMaintenanceQuitFinalizer({
       dispose,
-      complete,
+      complete: { complete },
+      waitForAllWindowsClosed: async () => {},
       quit,
       exit,
       error,
@@ -66,7 +71,8 @@ describe("narrative maintenance quit finalizer", () => {
     const exit = vi.fn();
     const finalizer = createNarrativeMaintenanceQuitFinalizer({
       dispose,
-      complete: vi.fn(),
+      complete: {},
+      waitForAllWindowsClosed: async () => {},
       quit,
       exit,
       error,
@@ -87,7 +93,8 @@ describe("narrative maintenance quit finalizer", () => {
     );
     const finalizer = createNarrativeMaintenanceQuitFinalizer({
       dispose,
-      complete: vi.fn(),
+      complete: {},
+      waitForAllWindowsClosed: async () => {},
       quit: vi.fn(),
       exit: vi.fn(),
     });
@@ -107,7 +114,8 @@ describe("narrative maintenance quit finalizer", () => {
     const error = vi.fn();
     const finalizer = createNarrativeMaintenanceQuitFinalizer({
       dispose,
-      complete,
+      complete: { complete },
+      waitForAllWindowsClosed: () => new Promise<void>(() => {}),
       quit,
       exit,
       error,
@@ -123,6 +131,161 @@ describe("narrative maintenance quit finalizer", () => {
     expect(error).toHaveBeenCalled();
   });
 
+  describe("独立の後始末の期限", () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("30 秒で未完了の名前だけを一行に記録し、確認してから一度だけ exit する", async () => {
+      let release!: () => void;
+      const pending = new Promise<void>((resolve) => (release = resolve));
+      const confirmFatalExit = vi.fn().mockResolvedValue("exit");
+      const exit = vi.fn();
+      const quit = vi.fn();
+      const error = vi.fn();
+      const finalizer = createNarrativeMaintenanceQuitFinalizer({
+        dispose: vi.fn(),
+        complete: {
+          freshness: () => pending,
+          done: vi.fn(),
+          failed: () => {
+            throw new Error("private");
+          },
+          externalMount: () => pending,
+        },
+        waitForAllWindowsClosed: async () => {},
+        confirmFatalExit,
+        error,
+        quit,
+        exit,
+      });
+      const flight = finalizer(event());
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(confirmFatalExit).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(confirmFatalExit).toHaveBeenCalledOnce();
+      expect(confirmFatalExit).toHaveBeenCalledBefore(exit);
+      expect(exit).toHaveBeenCalledExactlyOnceWith(1);
+      expect(error).toHaveBeenCalledExactlyOnceWith(
+        "NEX_INDEPENDENT_SHUTDOWN_TIMEOUT: freshness,externalMount",
+      );
+      release();
+      await flight;
+      await vi.advanceTimersByTimeAsync(30_000);
+      await finalizer(event());
+      expect(confirmFatalExit).toHaveBeenCalledOnce();
+      expect(exit).toHaveBeenCalledOnce();
+      expect(quit).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("主窓の保存中も、主窓が閉じてパネルだけが残っても数えない", async () => {
+      const main = new EventEmitter();
+      const panel = new EventEmitter();
+      const windows = new Set([main]);
+      const exit = vi.fn();
+      const cleanup = vi.fn(() => new Promise<void>(() => {}));
+      const finalizer = createNarrativeMaintenanceQuitFinalizer({
+        dispose: vi.fn(),
+        complete: { cleanup },
+        waitForAllWindowsClosed: (signal) =>
+          waitForAllWindowsClosed(() => [...windows], signal),
+        quit: vi.fn(),
+        exit,
+      });
+      const flight = finalizer(event());
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(cleanup).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+      windows.add(panel);
+      windows.delete(main);
+      main.emit("closed");
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(vi.getTimerCount()).toBe(0);
+      windows.delete(panel);
+      panel.emit("closed");
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(exit).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(exit).toHaveBeenCalledExactlyOnceWith(1);
+      await flight;
+    });
+
+    it("独立の後始末が済んだ後に全窓が閉じても timer を張らない", async () => {
+      let closed!: () => void;
+      const windows = new Promise<void>((resolve) => (closed = resolve));
+      const quit = vi.fn();
+      const finalizer = createNarrativeMaintenanceQuitFinalizer({
+        dispose: vi.fn(),
+        complete: { cleanup: vi.fn() },
+        waitForAllWindowsClosed: () => windows,
+        quit,
+        exit: vi.fn(),
+      });
+      await finalizer(event());
+      expect(quit).toHaveBeenCalledOnce();
+      closed();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("stay で監視を外し、次の終了では窓を数え直す。正常完了なら期限を解除する", async () => {
+      const panel = new EventEmitter();
+      const windows = new Set([panel]);
+      const count = vi.fn(() => [...windows]);
+      const confirmFatalExit = vi.fn().mockResolvedValue("stay");
+      let release!: () => void;
+      const cleanup = vi
+        .fn()
+        .mockResolvedValueOnce(undefined)
+        .mockImplementationOnce(
+          () => new Promise<void>((resolve) => (release = resolve)),
+        );
+      const quit = vi.fn();
+      const exit = vi.fn();
+      const finalizer = createNarrativeMaintenanceQuitFinalizer({
+        dispose: vi.fn().mockRejectedValueOnce(new Error("failed")),
+        maxAttempts: 1,
+        complete: { cleanup },
+        waitForAllWindowsClosed: (signal) =>
+          waitForAllWindowsClosed(count, signal),
+        confirmFatalExit,
+        quit,
+        exit,
+      });
+      await finalizer(event());
+      expect(panel.listenerCount("closed")).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(confirmFatalExit).toHaveBeenCalledOnce();
+      const flight = finalizer(event());
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(count).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+      windows.clear();
+      panel.emit("closed");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(vi.getTimerCount()).toBe(1);
+      release();
+      await flight;
+      expect(vi.getTimerCount()).toBe(0);
+      expect(quit).toHaveBeenCalledOnce();
+      expect(exit).not.toHaveBeenCalled();
+      expect(confirmFatalExit).toHaveBeenCalledOnce();
+    });
+
+    it("index.ts は試行ごとに renderer と全 BrowserWindow の閉鎖を待つ", () => {
+      const index = readFileSync(new URL("./index.ts", import.meta.url), "utf8")
+        .replace(/\/\/.*$/gm, "")
+        .replace(/\s+/g, " ");
+      expect(index).toContain(
+        "waitForAllWindowsClosed: async (signal) => { await Promise.all([ rendererTeardown, waitForAllWindowsClosed(() => BrowserWindow.getAllWindows(), signal), ]); },",
+      );
+    });
+  });
+
   describe("confirmFatalExit (PUB-G #36)", () => {
     const failing = () =>
       vi.fn().mockRejectedValue(new Error("cleanup failed"));
@@ -136,7 +299,8 @@ describe("narrative maintenance quit finalizer", () => {
       const exit = vi.fn(() => order.push("exit"));
       const finalizer = createNarrativeMaintenanceQuitFinalizer({
         dispose: failing(),
-        complete: vi.fn(),
+        complete: {},
+        waitForAllWindowsClosed: async () => {},
         quit: vi.fn(),
         exit,
         confirmFatalExit,
@@ -159,7 +323,8 @@ describe("narrative maintenance quit finalizer", () => {
         .mockResolvedValueOnce("exit");
       const finalizer = createNarrativeMaintenanceQuitFinalizer({
         dispose,
-        complete: vi.fn(),
+        complete: {},
+        waitForAllWindowsClosed: async () => {},
         quit,
         exit,
         confirmFatalExit,
@@ -193,7 +358,8 @@ describe("narrative maintenance quit finalizer", () => {
       );
       const finalizer = createNarrativeMaintenanceQuitFinalizer({
         dispose: failing(),
-        complete: vi.fn(),
+        complete: {},
+        waitForAllWindowsClosed: async () => {},
         quit,
         exit,
         confirmFatalExit,
@@ -224,7 +390,8 @@ describe("narrative maintenance quit finalizer", () => {
           disposeCalls += 1;
           return Promise.reject(new Error("cleanup failed"));
         },
-        complete: vi.fn(),
+        complete: {},
+        waitForAllWindowsClosed: async () => {},
         quit: vi.fn(),
         exit,
         confirmFatalExit: () =>
@@ -248,7 +415,8 @@ describe("narrative maintenance quit finalizer", () => {
       const error = vi.fn();
       const finalizer = createNarrativeMaintenanceQuitFinalizer({
         dispose: failing(),
-        complete: vi.fn(),
+        complete: {},
+        waitForAllWindowsClosed: async () => {},
         quit: vi.fn(),
         exit,
         error,
@@ -268,7 +436,8 @@ describe("narrative maintenance quit finalizer", () => {
       const quit = vi.fn();
       const finalizer = createNarrativeMaintenanceQuitFinalizer({
         dispose: vi.fn().mockResolvedValue(undefined),
-        complete: vi.fn(),
+        complete: {},
+        waitForAllWindowsClosed: async () => {},
         quit,
         exit: vi.fn(),
         confirmFatalExit,
@@ -285,7 +454,10 @@ describe("narrative maintenance quit finalizer", () => {
       const exit = vi.fn();
       const finalizer = createNarrativeMaintenanceQuitFinalizer({
         dispose: vi.fn().mockResolvedValue(undefined),
-        complete: vi.fn().mockRejectedValue(new Error("cleanup failed")),
+        complete: {
+          cleanup: vi.fn().mockRejectedValue(new Error("cleanup failed")),
+        },
+        waitForAllWindowsClosed: async () => {},
         quit: vi.fn(),
         exit,
         confirmFatalExit,

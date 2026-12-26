@@ -9,7 +9,10 @@ import { isAgentRunResumeResponse } from "../shared/agentRunResumeWire.js";
 import { buildSceneTimeIndex } from "../shared/readDomain/features/codex/context/sceneTimeIndex.js";
 import { ReadFailure } from "./agentRunInterrupted.js";
 import type { AgentRunLedgerEntry } from "./agentRunRecorderPort.js";
-import { assembleBatchResume } from "./agentRunResumeAssemble.js";
+import {
+  assembleBatchResume,
+  judgeBatchSources,
+} from "./agentRunResumeAssemble.js";
 import * as resumeContent from "./agentRunResumeContent.js";
 import * as toolKinds from "./agentRunToolKind.js";
 
@@ -154,7 +157,14 @@ function fixture() {
   } satisfies Input;
   const readCurrent = vi.fn<Deps["readCurrent"]>().mockResolvedValue({
     kind: "ok",
-    now,
+    now: {
+      ...now,
+      entries: [
+        entryNow,
+        { ...entryNow, id: "target" },
+        { ...entryNow, id: createdId },
+      ],
+    },
     current: new Map([["tree_node:scene", "1"]]),
   });
   const interactionState = vi
@@ -171,6 +181,75 @@ function fixture() {
 }
 
 afterEach(() => vi.restoreAllMocks());
+
+it.each([
+  ["U2 注入・応答なし", "注入", false, false],
+  ["U2 注入・応答あり", "注入", true, false],
+  ["U2 根拠だけ・後の出力あり", "根拠", true, false],
+  ["U2 根拠だけ・後の出力なし", "根拠", false, false],
+  ["U2 露出だけ・後の出力あり", "露出", true, false],
+  ["U2 露出だけ・後の出力なし", "露出", false, false],
+  ["U4 非公開の記録を優先", "注入", true, true],
+] as const)("%s：記録なしの項目", async (_, source, later, hidden) => {
+  const { deps, input } = fixture();
+  const { checkpoint, ledger } = input;
+  checkpoint.phase = "awaiting_response";
+  if (source === "注入") {
+    checkpoint.injection = {
+      items: hidden
+        ? [exposedEntry, { ...exposedEntry, entryId: "hidden" }]
+        : [exposedEntry],
+      unrecorded: false,
+    };
+    if (!later) {
+      checkpoint.conversation = [];
+      checkpoint.counters.totalCalls = 0;
+      ledger.length = 0;
+    }
+  } else {
+    if (!later) {
+      checkpoint.conversation = [];
+      ledger.length = 0;
+    }
+    checkpoint.conversation.unshift({
+      executionId: "read",
+      text: "",
+      thinkingBlocks: [],
+      toolUseIds: ["read"],
+      results: [
+        saved(
+          "read",
+          source === "根拠"
+            ? { basis: [codexBasis], exposure: [] }
+            : { exposure: [exposedEntry] },
+        ),
+      ],
+    });
+    ledger.unshift(ledgerRow("read", "get_codex_entry", "read"));
+    checkpoint.counters.totalCalls = ledger.length;
+  }
+  deps.readCurrent.mockResolvedValue({
+    kind: "ok",
+    now: {
+      ...now,
+      entries: [],
+      trashedHiddenEntryIds: new Set(hidden ? ["hidden"] : []),
+    },
+    current: new Map([
+      ["tree_node:scene", "1"],
+      ["codex_entry:entry", null],
+    ]),
+    missingWithoutRecord: new Set(["entry"]),
+  });
+  const assembled = await assembleBatchResume(deps, input);
+  if (later)
+    expect(assembled).toEqual({
+      kind: "stop",
+      reason: hidden ? "blocked_hidden" : "unverifiable",
+      markHidden: hidden,
+    });
+  else expect(assembled.kind).toBe("ok");
+});
 
 it.each([
   {
@@ -265,10 +344,14 @@ it.each([
     reads: [1, 0],
     // 先行する部品も未知の道具を拒むため、組み立て役の防御を単独で検証する。
     setup: () => {
-      vi.spyOn(resumeContent, "collectBasisStrips").mockReturnValueOnce({
-        toolCallIds: [],
-        unverifiable: false,
-      });
+      vi.spyOn(resumeContent, "collectResumeReads").mockReturnValueOnce([
+        {
+          toolUseId: "call",
+          basis: [sceneBasis],
+          unknownSource: false,
+          hasLaterOutput: false,
+        },
+      ]);
       vi.spyOn(toolKinds, "agentRunToolKind").mockReturnValueOnce(undefined);
     },
   },
@@ -311,6 +394,35 @@ it.each([
   expect(state.deps.readCurrent).toHaveBeenCalledTimes(reads[0]);
   expect(state.deps.readInteractionStates).toHaveBeenCalledTimes(reads[1]);
 });
+
+it.each(["always", "hidden"])(
+  "道具のない最終応答も、注入した項目の現在の公開設定で判定する（%s）",
+  async (contextMode) => {
+    const { deps, input } = fixture();
+    const { checkpoint } = input;
+    checkpoint.phase = "terminal";
+    checkpoint.injection = { items: [exposedEntry], unrecorded: false };
+    checkpoint.conversation[0].toolUseIds = [];
+    checkpoint.conversation[0].results = [];
+    deps.readCurrent.mockResolvedValue({
+      kind: "ok",
+      now: { ...now, entries: [{ ...entryNow, contextMode }] },
+      current: new Map(),
+    });
+    await expect(
+      judgeBatchSources(
+        deps.readCurrent,
+        { projectId: input.projectId, checkpoint, ledger: [] },
+        deps.readInteractionStates,
+      ),
+    ).resolves.toMatchObject(
+      contextMode === "hidden"
+        ? { kind: "stop", reason: "blocked_hidden" }
+        : { kind: "ok", strippedToolCallIds: [] },
+    );
+    expect(deps.readCurrent).toHaveBeenCalledOnce();
+  },
+);
 
 it.each(["update_foreshadow", "ask_user", "run_app_command"])(
   "read 以外の %s の非空露出は、現在版を読まず結果ごと拒む",
@@ -619,6 +731,93 @@ it.each(["rejected", "superseded"] as const)(
   },
 );
 
+it.each(["rejected", "superseded"] as const)(
+  "応答途中の %s を固定文にしても、後続の Codex 読み取りには露出を要求する",
+  async (approval) => {
+    const { input, deps, interactionState } = fixture();
+    const [turn] = input.checkpoint.conversation;
+    turn.toolUseIds.push("read");
+    turn.results = [saved("call")];
+    input.ledger = [
+      {
+        ...ledgerRow("call", "update_codex_entry"),
+        canonicalArgs: { id: entryNow.id },
+        executionState: "failed",
+      },
+      ledgerRow("read", "get_codex_entry"),
+    ];
+    interactionState.mockImplementation((id) =>
+      id === "call" ? approval : "none",
+    );
+    const summary = input.fixedTexts[`fixed_${approval}`];
+    const result = await assembleBatchResume(deps, input);
+    if (result.kind !== "ok") throw new Error(result.reason);
+    expect(result.batch.turns[0].results).toStrictEqual([
+      {
+        toolUseId: "call",
+        content: `Error: ${summary}`,
+        summary,
+        isError: true,
+        tokensUsed: 0,
+      },
+    ]);
+    expect(deps.readInteractionStates).toHaveBeenCalledOnce();
+    expect(result.adoptedCreateIds).toEqual([]);
+    turn.results.push({ ...saved("read"), isError: true });
+    input.checkpoint.counters.totalCalls = 2;
+    await expect(assembleBatchResume(deps, input)).resolves.toMatchObject({
+      kind: "stop",
+      reason: "records_incomplete",
+    });
+  },
+);
+
+it.each(["rejected", "superseded"] as const)(
+  "承認が %s の Codex 更新は保存結果があっても対象の可視を確かめる",
+  async (approval) => {
+    const { input, deps, interactionState } = fixture();
+    input.checkpoint.phase = "awaiting_response";
+    input.checkpoint.conversation[0].results = [saved("call")];
+    input.ledger[0] = {
+      ...ledgerRow("call", "update_codex_entry"),
+      canonicalArgs: { id: entryNow.id },
+      executionState: "failed",
+    };
+    interactionState.mockReturnValue(approval);
+    for (const [entries, reason] of [
+      [[{ ...entryNow, contextMode: "hidden" }], "blocked_hidden"],
+      [[], "unverifiable"],
+    ] as const) {
+      deps.readCurrent.mockResolvedValueOnce({
+        kind: "ok",
+        now: { ...now, entries },
+        current: new Map(),
+      });
+      await expect(assembleBatchResume(deps, input)).resolves.toEqual({
+        kind: "stop",
+        reason,
+        markHidden: reason === "blocked_hidden",
+      });
+    }
+  },
+);
+
+it("対象 ID を読めない却下済みの Codex 更新は結果未着でも断る", async () => {
+  const { input, deps, interactionState } = fixture();
+  input.checkpoint.conversation[0].results = [];
+  input.ledger[0] = {
+    ...ledgerRow("call", "update_codex_entry"),
+    canonicalArgs: {},
+  };
+  interactionState.mockReturnValue("rejected");
+  await expect(assembleBatchResume(deps, input)).resolves.toEqual({
+    kind: "stop",
+    reason: "unverifiable",
+    markHidden: false,
+  });
+  expect(deps.readCurrent).not.toHaveBeenCalled();
+});
+
 const updateReceipt = {
   toolUseId: "call",
   content: JSON.stringify({ id: "target" }),
@@ -676,7 +875,9 @@ for (const history of [false, true]) {
             }
           : saved,
       ]);
-      expect(deps.readCurrent).not.toHaveBeenCalled();
+      expect(
+        deps.readCurrent.mock.calls[0][0].exposure.updateTargetIds,
+      ).toEqual(["target"]);
     },
   );
 
@@ -749,7 +950,14 @@ for (const history of [false, true]) {
             : "unverifiable_result",
         markHidden: false,
       });
-      expect(deps.readCurrent).not.toHaveBeenCalled();
+      const skip = [
+        "非空露出",
+        "basis",
+        "common.error",
+        "別 execution",
+        "空 ID",
+      ].includes(mode);
+      expect(deps.readCurrent).toHaveBeenCalledTimes(skip ? 0 : 1);
     },
   );
 }

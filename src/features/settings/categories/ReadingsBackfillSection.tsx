@@ -8,9 +8,12 @@ import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import {
+  getCodexEntry,
   listCodexEntriesForReadings,
   updateCodexEntry,
+  type CodexEntry,
 } from "@/features/codex/api";
+import { announceOwnWrite } from "@/features/codex/announceOwnWrite";
 import { parseAliases } from "@/features/codex/codexMatcher";
 import {
   parseReadings,
@@ -27,14 +30,50 @@ import {
 import { listCodexTypes } from "@/features/codex/typeApi";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { isCodexContextModeHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
+import { returnedWrittenVersionOf } from "@/features/codex/writtenVersion";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { isJapaneseProjectLanguage } from "@/features/ime/language";
 
 interface WorkItem {
   id: string;
   category: string;
-  surfaces: string[]; // 読み未設定の漢字表記
-  readings: ReadingMap; // 既存読み (非破壊マージ用)
+  surfaces: string[]; // 読み未設定の漢字表記（保存の前に読み直す）
+}
+
+/** 推定の読み 1 つ（表記と読み）。 */
+interface EstimatedReading {
+  surface: string;
+  yomi: string;
+}
+
+/** 1 項目の保存の結果。件数は読みの数（表記の数）。 */
+interface EntrySave {
+  /** 書込みを呼んだか（書けたかどうかとは別。書けた後の画面の読み直しに使う）。 */
+  attempted: boolean;
+  /** 書けた読みの数。 */
+  written: number;
+  /** 保存できなかった読みの数（版の不一致と保存の失敗だけ）。 */
+  failed: number;
+  /** 書けたかどうかを確かめられなかった読みの数。件数には入れず、成功の文も出さない。 */
+  unconfirmed: number;
+  /** 書けた行の版（書込みが版を返した時だけ）と、書けた後の行。 */
+  version?: number;
+  row?: CodexEntry;
+}
+
+/** 件数にも入れず、書きもしない項目（消えた・AI に秘匿・既に読みがある・名前が変わった）の結果。 */
+const SKIPPED: EntrySave = {
+  attempted: false,
+  written: 0,
+  failed: 0,
+  unconfirmed: 0,
+};
+
+/** 書けた項目。詳細欄へ知らせる時に使う。 */
+interface SavedEntry {
+  id: string;
+  version: number;
+  row?: CodexEntry;
 }
 
 function chunk<T>(items: T[], size: number): T[][] {
@@ -42,6 +81,173 @@ function chunk<T>(items: T[], size: number): T[][] {
   for (let i = 0; i < items.length; i += size)
     out.push(items.slice(i, i + size));
   return out;
+}
+
+/**
+ * 1 項目の推定の読みを保存する。保存の直前に項目を読み直し、今の読みの空の表記にだけ足す。
+ * 読んだ版を baseVersion で渡すので、読んだ後に別の書込みがあれば版が合わず、保存できなかった分に数える。
+ * 読んだ後に AI へ秘匿された項目と消えた項目は書かず、件数にも入れない。
+ */
+async function saveEstimatedReadings(
+  projectId: string,
+  id: string,
+  list: ReadonlyArray<EstimatedReading>,
+): Promise<EntrySave> {
+  let base: CodexEntry;
+  try {
+    const fresh = await getCodexEntry(projectId, id);
+    if (!fresh || isCodexContextModeHiddenFromAi(fresh.contextMode))
+      return SKIPPED;
+    // 送信前と同じ判定。判定に失敗したら書かない（fail-closed）。
+    if ((await listYomiHiddenIds([id], projectId)).has(id)) return SKIPPED;
+    base = fresh;
+  } catch (err) {
+    debugLog.error("ReadingsBackfill", "read failed", errorDetail(err));
+    // 読めなかった項目は、書けたかどうかを確かめられない。件数には入れず、成功の文も出さない。
+    return {
+      attempted: false,
+      written: 0,
+      failed: 0,
+      unconfirmed: list.length,
+    };
+  }
+  const next = parseReadings(base.readings);
+  // 読んだ時点の名前・別名の表記にだけ足す（改名や別名の削除の後の表記には足さない）。
+  const surfaces = new Set(
+    surfacesForEntry(base.name, parseAliases(base.aliases)),
+  );
+  const added: EstimatedReading[] = [];
+  for (const { surface, yomi } of list) {
+    if (!surfaces.has(surface) || (next[surface]?.length ?? 0)) continue;
+    next[surface] = [yomi];
+    added.push({ surface, yomi });
+  }
+  if (added.length === 0) return SKIPPED;
+  return writeEstimatedReadings(projectId, id, base.version, next, added);
+}
+
+/**
+ * 読みを一度書く。戻り値が無い（0 行マッチ = 項目が消えた）時は件数に入れない。
+ * 応答が失敗しても書込みは済んでいたことがあるので、行を読み直して確かめてから数える。
+ */
+async function writeEstimatedReadings(
+  projectId: string,
+  id: string,
+  baseVersion: number,
+  next: ReadingMap,
+  added: ReadonlyArray<EstimatedReading>,
+): Promise<EntrySave> {
+  let saved: Awaited<ReturnType<typeof updateCodexEntry>>;
+  try {
+    saved = await updateCodexEntry(
+      projectId,
+      id,
+      { readings: serializeReadings(next) },
+      { baseVersion },
+    );
+  } catch (err) {
+    debugLog.error("ReadingsBackfill", "save failed", errorDetail(err));
+    return confirmAfterFailedWrite(projectId, id, baseVersion, added);
+  }
+  // 戻り値 undefined = 0 行マッチ (実行中に対象が削除された等) = 未永続化。
+  // written には数えない。
+  if (!saved) return { attempted: true, written: 0, failed: 0, unconfirmed: 0 };
+  const version = returnedWrittenVersionOf(saved);
+  return {
+    attempted: true,
+    written: added.length,
+    failed: 0,
+    unconfirmed: 0,
+    version: version === baseVersion + 1 ? version : undefined,
+    row: saved,
+  };
+}
+
+/**
+ * 書込みの応答が失敗した後、行を読み直して、この書込みが版を一つ進め、送った読みが入っているかを確かめる。
+ * 入っていれば書けた分として数える（書込みの後の読み直しだけが失敗した時）。版が合わない・読みが入らない時は、
+ * 版の不一致か保存の失敗なので、保存できなかった分に数える。読み直せない時は、書けたかどうかが分からない。
+ * 保存できなかった件数には入れず、成功の文も出さない（unconfirmed）。
+ */
+async function confirmAfterFailedWrite(
+  projectId: string,
+  id: string,
+  baseVersion: number,
+  added: ReadonlyArray<EstimatedReading>,
+): Promise<EntrySave> {
+  let after: CodexEntry | undefined;
+  try {
+    after = await getCodexEntry(projectId, id);
+  } catch (err) {
+    debugLog.error("ReadingsBackfill", "confirm failed", errorDetail(err));
+    return {
+      attempted: true,
+      written: 0,
+      failed: 0,
+      unconfirmed: added.length,
+    };
+  }
+  // 読み直すと項目が無い時は、書けた分にも保存できなかった分にも数えない。
+  if (!after) return { attempted: true, written: 0, failed: 0, unconfirmed: 0 };
+  const stored = parseReadings(after.readings);
+  if (
+    after.version === baseVersion + 1 &&
+    added.every(({ surface, yomi }) => stored[surface]?.[0] === yomi)
+  ) {
+    return {
+      attempted: true,
+      written: added.length,
+      failed: 0,
+      unconfirmed: 0,
+      version: after.version,
+      row: after,
+    };
+  }
+  return { attempted: true, written: 0, failed: added.length, unconfirmed: 0 };
+}
+
+/**
+ * 開いている Codex パネルへ、書けた分を映す。entries を読み直し、選択中エントリを新しいオブジェクトへ張り替えるのに加えて、
+ * 書けた行ごとに版を知らせる。詳細欄は知らせを受けると、読んだ版を照合の基準に
+ * 進めて表示の読みを入れ替えるので、知らせるのは、表示の行の版が書いた版と一致する時だけにする。
+ * 一致しない時は知らせず、詳細欄は版の照合で保存を拒む側に残る（古い表示のまま保存はしない）。
+ */
+async function reloadPanelAfterWrite(
+  projectId: string,
+  saved: ReadonlyArray<SavedEntry>,
+): Promise<void> {
+  try {
+    // 進行中の読み（書込みの前の一覧）に相乗りせず、書込みの後の一覧を読む。読んでいる間に
+    // プロジェクトが変われば、その結果は捨てられる。絞り込みの扱いは既存のまま。
+    await useCodexStore.getState().loadEntries({
+      afterWrite: () => getCurrentProjectId() === projectId,
+    });
+    const s2 = useCodexStore.getState();
+    const sel = s2.selectedEntry;
+    if (sel) {
+      // 一覧の行と書込みが返した行は、読み直しの後の別の書込みより古いことがある。版が新しい行を残す
+      // （同じ版なら一覧の行）。絞り込みで一覧に無い行は、書込みが返した行を候補にする。
+      let next: CodexEntry = sel;
+      const written = saved.find((s) => s.id === sel.id)?.row;
+      const inList = s2.entries.find((e) => e.id === sel.id);
+      for (const candidate of [written, inList]) {
+        if (candidate && candidate.version >= next.version) next = candidate;
+      }
+      // 表示の行だけを更新し、削除の起点は自分の保存通知で進める。
+      if (next !== sel) s2.updateShownSelectedEntry(next);
+    }
+  } catch (err) {
+    debugLog.error("ReadingsBackfill", "reload failed", errorDetail(err));
+  }
+  const now = useCodexStore.getState();
+  for (const { id, version } of saved) {
+    // 詳細欄が受ける行（選択中の行。無ければ一覧の行）の版が、書いた版と一致する時だけ知らせる。
+    const shown =
+      now.selectedEntry?.id === id
+        ? now.selectedEntry
+        : now.entries.find((e) => e.id === id);
+    if (shown?.version === version) announceOwnWrite("codex", id, version);
+  }
 }
 
 /**
@@ -70,6 +276,14 @@ export function ReadingsBackfillSection() {
     if (blockIfPolicyOff("knowledgeWrite") || blockIfUnlicensed()) return;
     setRunning(true);
     setProgress({ done: 0, total: 0 });
+    // 件数は読みの数。書けた分と、保存できなかった分（版の不一致と保存の失敗だけ）を数える。
+    const totals = {
+      written: 0,
+      failed: 0,
+      unconfirmed: 0,
+      attempted: false,
+      saved: [] as SavedEntry[],
+    };
     try {
       const [entries, types] = await Promise.all([
         listCodexEntriesForReadings(projectId),
@@ -91,7 +305,6 @@ export function ReadingsBackfillSection() {
             id: e.id,
             category: labelBySlug.get(e.type) ?? e.type,
             surfaces: need,
-            readings,
           });
         }
       }
@@ -117,62 +330,69 @@ export function ReadingsBackfillSection() {
       }
       setProgress({ done: 0, total: work.length });
 
-      let written = 0;
-      for (const batch of chunk(work, YOMI_MAX_ENTRIES)) {
-        const byId = new Map(batch.map((w) => [w.id, w]));
-        const results = await inferReadings(
-          batch.map((w) => ({
-            id: w.id,
-            category: w.category,
-            surfaces: w.surfaces,
-          })),
-        );
-        // 推定結果を各エントリの既存読みへ非破壊マージして保存。
-        for (const [id, list] of results) {
-          const w = byId.get(id);
-          if (!w || list.length === 0) continue;
-          const next = { ...w.readings };
-          let added = 0;
-          for (const { surface, yomi } of list) {
-            if (!(next[surface]?.length ?? 0)) {
-              next[surface] = [yomi];
-              added++;
+      try {
+        for (const batch of chunk(work, YOMI_MAX_ENTRIES)) {
+          const byId = new Map(batch.map((w) => [w.id, w]));
+          const results = await inferReadings(
+            batch.map((w) => ({
+              id: w.id,
+              category: w.category,
+              surfaces: w.surfaces,
+            })),
+          );
+          // 推定結果を各エントリの既存読みへ、空の表記にだけ足して保存する。
+          // 保存の直前に項目を読み直し、読んだ版を baseVersion で渡す。
+          for (const [id, list] of results) {
+            if (!byId.has(id) || list.length === 0) continue;
+            const result = await saveEstimatedReadings(projectId, id, list);
+            totals.written += result.written;
+            totals.failed += result.failed;
+            totals.unconfirmed += result.unconfirmed;
+            if (result.attempted) totals.attempted = true;
+            if (result.written > 0 && result.version !== undefined) {
+              totals.saved.push({
+                id,
+                version: result.version,
+                row: result.row,
+              });
             }
           }
-          if (added === 0) continue;
-          try {
-            // 戻り値 undefined = 0 行マッチ (実行中に対象が削除された等) = 未永続化。
-            // written に数えると成功トーストが過大報告になる (レビュー指摘)。
-            const saved = await updateCodexEntry(projectId, id, {
-              readings: serializeReadings(next),
-            });
-            if (saved) written += added;
-          } catch (err) {
-            debugLog.error("ReadingsBackfill", "save failed", errorDetail(err));
-          }
+          setProgress((p) => ({ ...p, done: p.done + batch.length }));
         }
-        setProgress((p) => ({ ...p, done: p.done + batch.length }));
-      }
-
-      // 開いている Codex パネルへ反映: entries 再読込後、選択中エントリを新しい
-      // オブジェクトへ張り替える。張り替えないと詳細ペインが stale な readings を
-      // 表示し、続く手動読み編集が blind-write でバックフィル分を消す (レビュー指摘)。
-      const store = useCodexStore.getState();
-      // entries はパネルの表示・検索状態により空/部分集合でも、completionTargets は
-      // 自動ルビが読む全件キャッシュ。実書き込み後は表示有無に関係なく再同期する。
-      if (written > 0) {
-        await store.loadEntries();
-        const s2 = useCodexStore.getState();
-        const sel = s2.selectedEntry;
-        if (sel) {
-          const fresh = s2.entries.find((e) => e.id === sel.id);
-          if (fresh) s2.setSelectedEntry(fresh);
+      } finally {
+        // 途中で止まっても、保存できた分は画面に映す。書込みを試みたなら、書けなかった時も読み直す。
+        if (totals.attempted) {
+          await reloadPanelAfterWrite(projectId, totals.saved);
         }
       }
-      toast.success(t("codex.readings.backfillDone", { count: written }));
+      // 全部書けた時は今の文のまま。書けなかった読み（版の不一致・保存の失敗）がある時は、その件数を出す。
+      // 書けたかどうか確かめられなかった読みがあれば、成功の文は出さない。書けた分が無い時は、件数を入れない失敗の文。
+      if (totals.failed === 0 && totals.unconfirmed === 0) {
+        toast.success(
+          t("codex.readings.backfillDone", { count: totals.written }),
+        );
+      } else if (totals.written === 0) {
+        toast.error(t("codex.readings.backfillFailed"));
+      } else if (totals.unconfirmed === 0) {
+        toast.warning(
+          t("codex.readings.backfillPartial", {
+            count: totals.written,
+            failed: totals.failed,
+          }),
+        );
+      } else {
+        toast.error(
+          t("codex.readings.backfillInterrupted", { count: totals.written }),
+        );
+      }
     } catch (err) {
       debugLog.error("ReadingsBackfill", "run failed", errorDetail(err));
-      toast.error(t("codex.readings.backfillFailed"));
+      // 途中で失敗した時は、それまでに書けた件数を出す。書けた分が無ければ、件数を入れない失敗の文。
+      toast.error(
+        totals.written > 0
+          ? t("codex.readings.backfillInterrupted", { count: totals.written })
+          : t("codex.readings.backfillFailed"),
+      );
     } finally {
       setRunning(false);
     }

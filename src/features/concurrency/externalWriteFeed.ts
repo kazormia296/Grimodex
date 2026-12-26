@@ -29,9 +29,11 @@ import { getExternalWriteProjectors } from "@/application/externalWrites/externa
 import { reloadExternalLists } from "./externalWriteListReloads";
 import { isD2aEgressDenied, isIpcLifecycleCancellation } from "@/lib/tauri";
 import {
+  clearHistoryForRestore,
   fetchExternalRows,
   noteDeniedPoll,
-  resetDeniedPolls,
+  resetFeedReadState,
+  type ChangeEventRow,
 } from "./externalWriteFeedRead";
 import {
   parseChangePayload,
@@ -88,8 +90,6 @@ interface FeedAuthority {
 
 let pollInFlightToken: symbol | null = null;
 
-type ChangeEventRow = typeof changeEvents.$inferSelect;
-
 function captureFeedAuthority(): FeedAuthority | null {
   return state.projectId
     ? { projectId: state.projectId, generation: state.generation }
@@ -118,7 +118,6 @@ function invalidateHistoryForEntity(
   entityId: string | null,
 ): void {
   if (!entityId) return;
-  const history = useGlobalHistoryStore.getState();
   // Best-effort: external write on a tracked entity invalidates fragile closures.
   const kind =
     entityType === "codex_entry"
@@ -131,7 +130,7 @@ function invalidateHistoryForEntity(
             ? "chronicle"
             : null;
   if (!kind) return;
-  history.invalidateForEntity(kind, entityId);
+  useGlobalHistoryStore.getState().invalidateForEntity(kind, entityId);
 }
 
 type ChronicleBulkEventKind =
@@ -329,6 +328,7 @@ async function fanOut(
   isAuthoritative: () => boolean,
 ): Promise<void> {
   if (!isAuthoritative()) return;
+  clearHistoryForRestore(events);
   const projectors = getExternalWriteProjectors();
   const domains = new Set(events.map((e) => e.domain));
   const bulkTargets = new Map<ChangeEventRow, ChronicleBulkChangeTargets>();
@@ -336,7 +336,6 @@ async function fanOut(
     const targets = parseChronicleBulkChangeTargets(event);
     if (targets) bulkTargets.set(event, targets);
   }
-
   if (
     domains.has("grid") ||
     [...bulkTargets.values()].some((targets) => targets.sceneIds.size > 0)
@@ -345,7 +344,8 @@ async function fanOut(
     if (!isAuthoritative()) return;
   }
   if (domains.has("codex")) {
-    await useCodexStore.getState().loadEntries();
+    const options = { afterWrite: isAuthoritative, propagateError: true };
+    await useCodexStore.getState().loadEntries({ ...options, forFeed: true });
     if (!isAuthoritative()) return;
     scheduleImeExportRefresh(projectId);
   }
@@ -417,7 +417,7 @@ async function fanOut(
         }
       }
       if (!isAuthoritative()) return;
-      if (!consumed) useProseStagingStore.getState().enqueue(proposal);
+      if (!consumed) useProseStagingStore.getState().enqueueArrival(proposal);
     } catch {
       // ignore load failures; user can reopen scene to retry
     }
@@ -556,7 +556,7 @@ export async function startExternalWriteFeed(projectId: string): Promise<void> {
 /** Stop polling (project switch / workspace close). */
 export function stopExternalWriteFeed(): void {
   state.generation += 1;
-  resetDeniedPolls();
+  resetFeedReadState();
   // The transport read cannot be aborted, but relinquishing this ownership
   // token lets the replacement feed poll immediately. The old tick's finally
   // block cannot clear a newer tick's token.

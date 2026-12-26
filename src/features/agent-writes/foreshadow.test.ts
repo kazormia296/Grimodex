@@ -8,6 +8,7 @@ const h = vi.hoisted(() => ({
   items: [] as Array<Record<string, unknown>>,
   getForeshadow: vi.fn(),
   push: vi.fn(),
+  discard: vi.fn(),
   isReplaying: false,
   applyUndoJournal: vi.fn().mockResolvedValue(undefined),
   reloadAfterCommit: vi.fn().mockResolvedValue(undefined),
@@ -31,13 +32,18 @@ vi.mock("@/features/foreshadow/api", () => ({
 }));
 vi.mock("@/features/foreshadow/foreshadowStore", () => ({
   reloadForeshadowsAfterCommit: h.reloadAfterCommit,
+  foreshadowReplayVersions: () => undefined,
   useForeshadowStore: {
     getState: () => ({ load: h.load, items: h.items }),
   },
 }));
 vi.mock("@/store/globalHistoryStore", () => ({
   useGlobalHistoryStore: {
-    getState: () => ({ isReplaying: h.isReplaying, push: h.push }),
+    getState: () => ({
+      isReplaying: h.isReplaying,
+      push: h.push,
+      discard: h.discard,
+    }),
   },
 }));
 vi.mock("./undoJournal", () => ({
@@ -71,6 +77,9 @@ const storedItem = {
 };
 
 beforeEach(() => {
+  // 実の段は積めた時に true を返し、その段を外せる。試験をまたいで呼び出しを持ち越さない。
+  h.push.mockReset().mockReturnValue(true);
+  h.discard.mockReset();
   h.getForeshadow
     .mockReset()
     .mockImplementation(
@@ -134,7 +143,9 @@ describe("projectMastraForeshadowWrite", () => {
     });
     await project();
     expect(h.reloadAfterCommit).toHaveBeenCalledTimes(1);
-    expect(h.push).not.toHaveBeenCalled();
+    // 応答の直後に積んだ段は、権限が失われたので、積んだ段だけを外す。
+    expect(h.push).toHaveBeenCalledTimes(1);
+    expect(h.discard).toHaveBeenCalledExactlyOnceWith(h.push.mock.calls[0][0]);
   });
 
   it.each([
@@ -156,12 +167,16 @@ describe("projectMastraForeshadowWrite", () => {
           () => true,
         ),
       ).rejects.toThrow("not found after reload");
-      expect(h.push).not.toHaveBeenCalled();
+      // 応答の直後に積んだ段は、行が無いと分かったので外す。
+      expect(h.push).toHaveBeenCalledTimes(1);
+      expect(h.discard).toHaveBeenCalledExactlyOnceWith(
+        h.push.mock.calls[0][0],
+      );
       expect(h.invoke).not.toHaveBeenCalled();
     },
   );
 
-  it("registers the same committed operation after its first reload failed", async () => {
+  it("registers the committed operation before the reload, keeps it when the reload fails, and does not record a retry twice", async () => {
     h.reloadAfterCommit.mockRejectedValueOnce(new Error("read failed"));
     const receive = () =>
       projectMastraForeshadowWrite(
@@ -172,9 +187,14 @@ describe("projectMastraForeshadowWrite", () => {
         () => true,
       );
     await expect(receive()).rejects.toThrow("read failed");
-    expect(h.push).not.toHaveBeenCalled();
-    await receive();
+    // 読みが失敗しても、応答の直後に積んだ確定した記録は残す。
     expect(h.push).toHaveBeenCalledTimes(1);
+    expect(h.discard).not.toHaveBeenCalled();
+    // 同じ操作の再試行は、積んだ段があるので二度積まない。
+    h.push.mockReturnValueOnce(false);
+    await receive();
+    expect(h.push).toHaveBeenCalledTimes(2);
+    expect(h.discard).not.toHaveBeenCalled();
     expect(h.invoke).not.toHaveBeenCalled();
   });
 });
@@ -295,6 +315,27 @@ describe("agentCreateForeshadow", () => {
     expect(h.applyUndoJournal).toHaveBeenCalledWith("j1", "redo");
   });
 
+  it("keeps the AI step before a manual step recorded while the store reloads", async () => {
+    h.load.mockImplementationOnce(async () => {
+      h.push({
+        kind: "codex",
+        label: "手の変更",
+        operationId: "manual-during-read",
+        undo: async () => {},
+        redo: async () => {},
+      });
+    });
+    await agentCreateForeshadow({
+      requestId: "agent-tool:order-read",
+      foreshadowId: "f1",
+      title: "刻印の謎",
+    });
+    expect(h.push.mock.calls.map(([command]) => command.operationId)).toEqual([
+      "j1",
+      "manual-during-read",
+    ]);
+  });
+
   it("does not push history while replaying", async () => {
     h.isReplaying = true;
     await agentCreateForeshadow({
@@ -342,7 +383,9 @@ describe("agentCreateForeshadow", () => {
     await expect(
       agentCreateForeshadow({ requestId: "create", title: "New" }),
     ).resolves.toMatchObject({ id: "f1", title: "New" });
-    expect(h.push).not.toHaveBeenCalled();
+    // 応答の直後に積んだ段は、読みで別作品と分かったので外す。
+    expect(h.push).toHaveBeenCalledTimes(1);
+    expect(h.discard).toHaveBeenCalledExactlyOnceWith(h.push.mock.calls[0][0]);
   });
 
   it("行がなければ作成した ID を返し、記録しない", async () => {
@@ -353,7 +396,9 @@ describe("agentCreateForeshadow", () => {
         title: "ghost",
       }),
     ).resolves.toMatchObject({ id: "f1", title: "ghost" });
-    expect(h.push).not.toHaveBeenCalled();
+    // 応答の直後に積んだ段は、行が無いと分かったので外す。
+    expect(h.push).toHaveBeenCalledTimes(1);
+    expect(h.discard).toHaveBeenCalledExactlyOnceWith(h.push.mock.calls[0][0]);
   });
 });
 
@@ -408,7 +453,8 @@ describe("agentUpdateForeshadow", () => {
       changeEventUid: "uid-1",
     });
     expect(h.getForeshadow).toHaveBeenCalledExactlyOnceWith("f1");
-    expect(h.push).not.toHaveBeenCalled();
+    expect(h.push).toHaveBeenCalledTimes(1);
+    expect(h.discard).toHaveBeenCalledExactlyOnceWith(h.push.mock.calls[0][0]);
   });
 
   it("別作品の行は返り値に使わず、入力と確定した ID と版だけを返す", async () => {
@@ -431,7 +477,30 @@ describe("agentUpdateForeshadow", () => {
       changeEventUid: "uid-1",
     });
     expect(h.getForeshadow).toHaveBeenCalledExactlyOnceWith("f1");
-    expect(h.push).not.toHaveBeenCalled();
+    expect(h.push).toHaveBeenCalledTimes(1);
+    expect(h.discard).toHaveBeenCalledExactlyOnceWith(h.push.mock.calls[0][0]);
+  });
+
+  it("keeps the AI step before a manual step recorded while the store reloads", async () => {
+    h.load.mockImplementationOnce(async () => {
+      h.push({
+        kind: "codex",
+        label: "手の変更",
+        operationId: "manual-during-read",
+        undo: async () => {},
+        redo: async () => {},
+      });
+    });
+    await agentUpdateForeshadow({
+      requestId: "update-order-read",
+      foreshadowId: "f1",
+      baseVersion: 1,
+      title: "改題",
+    });
+    expect(h.push.mock.calls.map(([command]) => command.operationId)).toEqual([
+      "j1",
+      "manual-during-read",
+    ]);
   });
 
   it("is gated by knowledgeWrite", async () => {

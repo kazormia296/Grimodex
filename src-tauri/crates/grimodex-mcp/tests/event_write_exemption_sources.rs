@@ -77,6 +77,38 @@ fn event_write_exemption_construction_is_limited_to_startup_and_the_update_write
     assert!(native.contains("agent_event_update_with_request_impl(db,payload,None,None)"));
     assert!(native.contains("Some(context),None,AI_AUTHOR_EVENT_UPDATE_APPROVAL_ENABLED,"));
 
+    // The public preview and both writer entry points pass the same flag as their last argument.
+    let section = |source: &str, start: &str, end: &str| {
+        let (_, after) = source.split_once(start).unwrap();
+        let (section, _) = after.split_once(end).unwrap();
+        section.split_whitespace().collect::<String>()
+    };
+    let preview = fs::read_to_string(
+        workspace.join("src-tauri/crates/grimodex-db/src/agent_event_update_preview.rs"),
+    )
+    .unwrap();
+    let approval_flag = "AI_AUTHOR_EVENT_UPDATE_APPROVAL_ENABLED";
+    for entry in [
+        section(
+            &preview,
+            "pub fn agent_event_update_preview(",
+            "fn agent_event_update_preview_gated(",
+        ),
+        section(
+            &writer,
+            "pub fn agent_event_update_with_request_impl(",
+            "pub fn agent_event_update_with_authority_impl(",
+        ),
+        section(
+            &writer,
+            "pub fn agent_event_update_with_authority_impl(",
+            "struct CurrentChronicleRange {",
+        ),
+    ] {
+        assert_eq!(entry.matches(approval_flag).count(), 1, "{entry}");
+        assert!(entry.contains(&format!("{approval_flag},)")), "{entry}");
+    }
+
     let chronicle =
         fs::read_to_string(workspace.join("src-tauri/crates/grimodex-mcp/src/tools/chronicle.rs"))
             .unwrap();

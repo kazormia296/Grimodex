@@ -29,6 +29,7 @@ export interface ImpactChange {
 }
 
 export interface CodexSnapshotDetail {
+  definitionId?: string;
   name: string;
   value: string;
   fieldType?: string;
@@ -93,6 +94,10 @@ function cmp(s: string): string {
   return s.replace(/\s+/g, "").normalize("NFKC");
 }
 
+/** computeCodexDiff が同じと扱う 2 つの値か。 */
+export const sameDiffText = (a: string, b: string): boolean =>
+  cmp(a) === cmp(b);
+
 function cap(s: string): string {
   return s.length > FIELD_VALUE_CAP ? s.slice(0, FIELD_VALUE_CAP) + "…" : s;
 }
@@ -105,6 +110,7 @@ function cap(s: string): string {
 export function computeCodexDiff(
   baseline: CodexSnapshot | null,
   current: CodexSnapshot,
+  phaseSummaryIds?: Map<ImpactChange, string>,
 ): ImpactChange[] {
   const b = baseline ?? EMPTY_SNAPSHOT;
   const changes: ImpactChange[] = [];
@@ -174,7 +180,7 @@ export function computeCodexDiff(
   // phases: phaseId をキーに union 比較。フェーズ別の summary/content/detail
   // オーバーライド（null=ベース継承）を base と同じ規則で diff する。base 説明を
   // フェーズ上書きしていた場合の編集はここで拾う（base のみ見ると取りこぼす）。
-  diffPhases(b.phases ?? [], current.phases ?? [], changes);
+  diffPhases(b.phases ?? [], current.phases ?? [], changes, phaseSummaryIds);
 
   return changes;
 }
@@ -184,6 +190,7 @@ function diffPhases(
   bPhases: PhaseSnapshot[],
   curPhases: PhaseSnapshot[],
   changes: ImpactChange[],
+  phaseSummaryIds?: Map<ImpactChange, string>,
 ): void {
   const bById = new Map(bPhases.map((p) => [p.phaseId, p]));
   const curById = new Map(curPhases.map((p) => [p.phaseId, p]));
@@ -205,13 +212,15 @@ function diffPhases(
     const oldSummary = summaryPlain(bp?.summary ?? "");
     const newSummary = summaryPlain(cp?.summary ?? "");
     if (cmp(oldSummary) !== cmp(newSummary)) {
-      changes.push({
+      const change: ImpactChange = {
         field: "phase_summary",
         name: null,
         phase: label,
         old: cap(oldSummary),
         new: cap(newSummary),
-      });
+      };
+      changes.push(change);
+      phaseSummaryIds?.set(change, phaseId);
     }
 
     const oldContent = bp?.contentPlain ?? "";

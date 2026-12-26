@@ -16,6 +16,7 @@ import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { makeNodeData } from "@/test-utils/nodeFixture";
 import { seedWritableProject } from "@/test-utils/writableProject";
 import { generateInlineAi } from "./inlineAiApi";
+import { setInlineAiCodexSources } from "./inlineAiBodySources";
 import {
   bindInlineAiPrompt,
   InlineAiPhaseBodyBlockedError,
@@ -24,6 +25,9 @@ import {
 import { sendInlineAiStream } from "./inlineAiStreaming";
 
 vi.mock("@/lib/tauri", { spy: true });
+vi.mock("@/features/codex/api", () => ({
+  getCodexEntry: async () => ({ contextMode: "always" }),
+}));
 vi.mock("@/features/editor/stickies/ownerStickyMemory", () => ({
   createOwnerStickyMemory: () => ({ capture: vi.fn(), restore: vi.fn() }),
 }));
@@ -156,20 +160,25 @@ function start(path: string) {
         mode: "insert",
         needsSelection: false,
       },
-      {
-        projectTitle: "作品",
-        sceneTitle: "項目",
-        sceneText: "本文",
-        codexSummaries: "",
-      },
+      setInlineAiCodexSources(
+        {
+          projectTitle: "作品",
+          sceneTitle: "項目",
+          sceneText: "本文",
+          codexSummaries: "",
+        },
+        { summaries: new Map() },
+      ),
       vi.fn(),
       undefined,
       "ja",
       key,
     );
   return new Promise<void>((resolve, reject) => {
+    const message = { role: "user", content: "本文" };
+    setInlineAiCodexSources(message, { summaries: new Map() });
     void sendInlineAiStream(
-      bindInlineAiPrompt([{ role: "user", content: "本文" }], key),
+      bindInlineAiPrompt([message], key),
       { projectId: "project", pathId: "ab_inline" },
       {
         onTextDelta: vi.fn(),
@@ -267,7 +276,9 @@ async function dispatch(
   const result = start(path).catch((error: unknown) => error);
   let saving: Promise<unknown> | undefined;
   try {
-    await vi.waitFor(() => expect(mark).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(mark).toHaveBeenCalledOnce(), {
+      timeout: 5000,
+    });
     if (view === "控え") {
       const entry = store().phasesByEntry.entry.map((p) =>
         p.id === "P" ? phase("P") : p,

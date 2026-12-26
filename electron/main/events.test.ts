@@ -792,6 +792,70 @@ describe("NIR-1 Graph readiness notification (CP-3a)", () => {
 });
 
 describe("Mastra agent turn progress sender", () => {
+  it("sends reply text only to the captured window", () => {
+    const owner = makeWindow(1);
+    const other = makeWindow(2);
+    allWindows.push(other, owner);
+    const sender = { id: owner.webContents.id };
+    const progress = createMastraAgentTurnProgressSender(
+      sender,
+      PROGRESS_TURN_ID,
+    );
+    sender.id = other.webContents.id;
+    progress.send({ kind: "response-text", text: "" });
+    for (const text of ["A", "B"])
+      progress.send({ kind: "response-text", text });
+    expect(owner.webContents.send.mock.calls).toEqual(
+      ["A", "B"].map((text, index) => [
+        IPC.event,
+        "mastra:agent-turn-progress",
+        {
+          turnId: PROGRESS_TURN_ID,
+          sequence: index + 1,
+          event: { kind: "response-text", text },
+        },
+      ]),
+    );
+    expect(other.webContents.send).not.toHaveBeenCalled();
+  });
+
+  it("writes no reply text to the console when the window is unavailable", () => {
+    const owner = makeWindow(1);
+    allWindows.push(owner);
+    owner.webContents.send.mockImplementation(() => {
+      throw new Error("destroyed");
+    });
+    const logs = (["log", "info", "warn", "error"] as const).map((method) =>
+      vi.spyOn(console, method).mockImplementation(() => {}),
+    );
+    const progress = createMastraAgentTurnProgressSender(
+      owner.webContents,
+      PROGRESS_TURN_ID,
+    );
+    const text = "private-reply-marker";
+    progress.send({ kind: "response-text", text });
+    expect(owner.webContents.send).toHaveBeenCalledOnce();
+    for (const log of logs)
+      expect(JSON.stringify(log.mock.calls)).not.toContain(text);
+  });
+
+  it("does not broadcast agent turn progress", () => {
+    allWindows.push(makeWindow(1), makeWindow(2));
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    broadcastMainEvent("mastra:agent-turn-progress", {
+      turnId: PROGRESS_TURN_ID,
+      sequence: 1,
+      event: { kind: "response-text", text: "A" },
+    });
+    broadcastMainEvent("updater:download-progress", { downloaded: 1 });
+    for (const win of allWindows)
+      expect(win.webContents.send).toHaveBeenCalledExactlyOnceWith(
+        IPC.event,
+        "updater:download-progress",
+        { downloaded: 1 },
+      );
+  });
+
   it("binds the captured sender and emits consecutive sequences to that window only", () => {
     const owner = makeWindow(21);
     const other = makeWindow(22);

@@ -17,12 +17,15 @@ import { toast } from "sonner";
 import { isLicenseRestrictedError } from "@/features/license/gate";
 import { useCurrentProjectId } from "@/features/project/projectStore";
 import { useCodexStore } from "./codexStore";
+import { getCodexEntry } from "./api";
+import { announceOwnWrite } from "./announceOwnWrite";
 import type { CodexCandidate } from "./candidateExtractor";
 import { activeCandidates, candidateKey } from "./codexCandidates";
 import { judgeCandidates, type CandidateJudgment } from "./candidateJudgment";
 import { parseAliases } from "./codexMatcher";
 import { isRelationalTerm } from "./extraction/relationalTerms";
 import { rootCause } from "@/lib/debugLog";
+import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
 import { isCodexStructureExtractionReviewEnabled } from "./codexStructureExtractionFlag";
 import { useCodexCandidateHostStore } from "./codexCandidateHostStore";
 import { useCodexCandidateDismissalActions } from "./useCodexCandidateDismissalActions";
@@ -134,6 +137,8 @@ export function CodexCandidatesReport() {
   // 別名登録 (fix): AI が「既存エントリ X の別名」と判定した候補を、新規作成せず
   // X の aliases に追記する。対象が見つからない (判定が外れた/対象が削除された) 場合は
   // 新規作成にフォールバック。重複追記は正規化キー (NFC/大小揺れ含む) で防ぐ。
+  // 一覧は外の書込みより遅れうるので、保存の直前に対象を読み直し、読み直した別名に足して、
+  // 読んだ版で書く。版が合わない時は update が既存の編集競合の表示を出す。
   const handleRegisterAlias = useCallback(
     async (c: CodexCandidate) => {
       const judgment = judgments.get(candidateKey(c.surface));
@@ -145,15 +150,28 @@ export function CodexCandidatesReport() {
         return;
       }
       try {
-        const aliases = parseAliases(target.aliases);
+        const fresh = await getCodexEntry(projectId, target.id);
+        if (!fresh) {
+          await handleCreateEntry(c);
+          return;
+        }
+        const aliases = parseAliases(fresh.aliases);
         const key = candidateKey(c.surface);
         const dup =
-          candidateKey(target.name ?? "") === key ||
+          candidateKey(fresh.name ?? "") === key ||
           aliases.some((a) => candidateKey(a) === key);
         if (!dup) {
-          await update(target.id, {
-            aliases: JSON.stringify([...aliases, c.surface]),
-          });
+          const outcome = await trackPendingEditorWrite(
+            update(
+              fresh.id,
+              { aliases: JSON.stringify([...aliases, c.surface]) },
+              { baseVersion: fresh.version, baseRow: fresh },
+            ),
+          );
+          // baseVersion を渡すと store は構造の書込みの知らせを出さないので、ここで出す。
+          if (outcome.persisted) {
+            announceOwnWrite("codex", fresh.id, outcome.version);
+          }
         }
         useCodexStore.getState().requestSelectEntry(target.id);
       } catch (e) {
@@ -165,7 +183,7 @@ export function CodexCandidatesReport() {
         }
       }
     },
-    [entries, judgments, update, handleCreateEntry, t],
+    [entries, judgments, projectId, update, handleCreateEntry, t],
   );
 
   if (visible.length === 0 && hiddenActiveCount === 0) return null;

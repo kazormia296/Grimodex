@@ -519,7 +519,9 @@ export const MAIN_EVENT_CHANNEL_ALLOWLIST = [
   AGENT_APPROVAL_CHANGED_EVENT,
   MASTRA_AGENT_TURN_QUESTION_EVENT,
   MASTRA_AGENT_WRITE_COMPLETED_EVENT,
-  // Mastra agent turn progress is a numeric / identifier-only main event.
+  // Mastra agent turn progress goes from Main to the window that started the
+  // turn. Only `response-text` carries reply text; the rest is numeric /
+  // identifier-only.
   MASTRA_AGENT_TURN_PROGRESS_EVENT,
   // electron-updater の byte progress（Phase 4）
   "updater:download-progress",
@@ -738,6 +740,45 @@ export interface IdentityCorrectionExtractionApplyItemInput {
   };
 }
 
+export interface DeletedCodexPhase {
+  id: string;
+  entryId: string;
+  anchorNodeId: string | null;
+  label: string;
+  summaryOverride: string | null;
+  contentOverride: string | null;
+  contextModeOverride: string | null;
+  createdAt: string;
+  updatedAt: string;
+  version: number;
+  detailOverrides: { definitionId: string; value: string | null }[];
+}
+
+/** codex_delete の応答。控えは削除を実行した時だけ添える。 */
+export interface CodexDeleteResult {
+  entityId: string;
+  version: number;
+  changeEventUid: string;
+  maintenanceTransactionId: string;
+  undoJournalId: string;
+  deletedPhases?: DeletedCodexPhase[];
+  deletedStickiesUnreadable?: boolean;
+  deletedStickies?: {
+    id: string;
+    projectId: string;
+    documentKey: { kind: "codex"; id: string; phaseId: string | null };
+    body: string;
+    paletteId: string;
+    colorSlot: number;
+    inlineOffset: number;
+    blockOffset: number;
+    zIndex: number;
+    version: number;
+    createdAt: string;
+    updatedAt: string;
+  }[];
+}
+
 /** Identity correction fields on Codex Entity rows in the Native review bundle. */
 export interface CodexEntityIdentityReviewFlags {
   /** The canonical name from the proposal's first revision. */
@@ -940,6 +981,8 @@ export interface NapiBackendLike {
     projectId: string,
     eventId: string,
   ): Promise<string>;
+  chronicleAiEventList?(projectId: string): Promise<string>;
+  authorDeclarationSummary?(projectId: string): Promise<string>;
   eventSetParticipants?(payload: unknown): Promise<string>;
   projectCalendarUpsert?(payload: unknown): Promise<string>;
   authorshipReplaceLane?(payload: unknown): Promise<void>;
@@ -1285,6 +1328,10 @@ export interface NapiBackendLike {
     payload: unknown,
     workspaceBinding: unknown,
   ): Promise<string>;
+  nir1EntityRelationBulkReviewList?(
+    payload: unknown,
+    callerIdentity?: string,
+  ): Promise<string>;
   /** Cold reader for an explicitly human-approved typed Revision. */
   nir1EntityRelationRevisionRead?(
     payload: unknown,
@@ -1307,6 +1354,10 @@ export interface NapiBackendLike {
   ): Promise<string>;
   /** Dedicated Native target-aware typed review restore reader. */
   nir1EntityRelationRevisionRestore?(
+    payload: unknown,
+    callerIdentity?: string,
+  ): Promise<string>;
+  chronicleTemporalInputsRead?(
     payload: unknown,
     callerIdentity?: string,
   ): Promise<string>;
@@ -4594,6 +4645,15 @@ function requireEditorStickyCreatePayload(args: CommandArgs): CommandArgs {
   const payload = requireRecord(args, "payload", command);
   if (Object.hasOwn(payload, "id")) {
     requireNonEmptyString(payload, "id", command);
+  }
+  if (Object.hasOwn(payload, "previousVersion")) {
+    requireIntegerInRange(
+      payload,
+      "previousVersion",
+      0,
+      Number.MAX_SAFE_INTEGER - 1,
+      command,
+    );
   }
   for (const key of ["projectId", "documentKey", "body", "paletteId"]) {
     requireNonEmptyString(payload, key, command);
@@ -8608,6 +8668,83 @@ function requireChatAgentIrSelectRequest(args: CommandArgs) {
   };
 }
 
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === "string";
+}
+
+function isDeletedCodexPhase(value: unknown): value is DeletedCodexPhase {
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return false;
+  const row = value as Partial<DeletedCodexPhase>;
+  return (
+    typeof row.id === "string" &&
+    typeof row.entryId === "string" &&
+    isNullableString(row.anchorNodeId) &&
+    typeof row.label === "string" &&
+    isNullableString(row.summaryOverride) &&
+    isNullableString(row.contentOverride) &&
+    isNullableString(row.contextModeOverride) &&
+    typeof row.createdAt === "string" &&
+    typeof row.updatedAt === "string" &&
+    Number.isSafeInteger(row.version) &&
+    Array.isArray(row.detailOverrides) &&
+    row.detailOverrides.every(
+      (detail) =>
+        typeof detail?.definitionId === "string" &&
+        isNullableString(detail.value),
+    )
+  );
+}
+
+type DeletedCodexSticky = NonNullable<
+  CodexDeleteResult["deletedStickies"]
+>[number];
+
+function isDeletedCodexSticky(value: unknown): value is DeletedCodexSticky {
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return false;
+  const row = value as Partial<DeletedCodexSticky>;
+  return (
+    typeof row.id === "string" &&
+    typeof row.projectId === "string" &&
+    row.documentKey?.kind === "codex" &&
+    typeof row.documentKey.id === "string" &&
+    isNullableString(row.documentKey.phaseId) &&
+    typeof row.body === "string" &&
+    typeof row.paletteId === "string" &&
+    Number.isSafeInteger(row.colorSlot) &&
+    Number.isFinite(row.inlineOffset) &&
+    Number.isFinite(row.blockOffset) &&
+    Number.isSafeInteger(row.zIndex) &&
+    Number.isSafeInteger(row.version) &&
+    typeof row.createdAt === "string" &&
+    typeof row.updatedAt === "string"
+  );
+}
+
+function parseCodexDeleteResponse(json: string): unknown {
+  const value = parseWire(json);
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return value;
+  const receipt = value as Record<string, unknown>;
+  const { deletedPhases, deletedStickies, deletedStickiesUnreadable } = receipt;
+  if (
+    !Array.isArray(deletedPhases) ||
+    !deletedPhases.every(isDeletedCodexPhase)
+  ) {
+    delete receipt.deletedPhases;
+  }
+  if (
+    !Array.isArray(deletedStickies) ||
+    !deletedStickies.every(isDeletedCodexSticky)
+  ) {
+    delete receipt.deletedStickies;
+  }
+  if (typeof deletedStickiesUnreadable !== "boolean")
+    delete receipt.deletedStickiesUnreadable;
+  return receipt;
+}
+
 function isRelatedRuleScene(value: unknown): value is RelatedRuleScene {
   if (typeof value !== "object" || value === null || Array.isArray(value))
     return false;
@@ -8795,6 +8932,32 @@ function requireNir1ChangeReviewReadRequest(args: CommandArgs): CommandArgs {
     expectedWorkspacePath: args.expectedWorkspacePath,
     projectId: args.projectId,
     revisionId: args.revisionId,
+  };
+}
+
+function requireNir1EntityRelationBulkReviewList(
+  args: CommandArgs,
+): CommandArgs {
+  const command = "nir1_entity_relation_bulk_review_list";
+  requireExactKeys(
+    args,
+    ["expectedWorkspacePath", "projectId", "cursor", "limit"],
+    command,
+  );
+  const exact = (key: string) => {
+    const value = requireNonEmptyString(args, key, command);
+    if (/^[\s\u0085]|[\s\u0085]$/u.test(value)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: expected an exact string`,
+      );
+    }
+    return value;
+  };
+  return {
+    expectedWorkspacePath: exact("expectedWorkspacePath"),
+    projectId: exact("projectId"),
+    cursor: args.cursor === null ? null : exact("cursor"),
+    limit: requireIntegerInRange(args, "limit", 1, 50, command),
   };
 }
 
@@ -9077,6 +9240,107 @@ function requireNir1PackingRequest(args: CommandArgs): CommandArgs {
     return base;
   });
   return { budgetTokens, items };
+}
+
+function requireChronicleTemporalInputsRequest(args: CommandArgs): CommandArgs {
+  const command = "chronicle_temporal_inputs_read";
+  requireExactKeys(
+    args,
+    ["expectedWorkspacePath", "projectId", "callerIdentity"],
+    command,
+  );
+  return {
+    expectedWorkspacePath: requireNonEmptyString(
+      args,
+      "expectedWorkspacePath",
+      command,
+    ),
+    projectId: requireNonEmptyString(args, "projectId", command),
+  };
+}
+
+function requireChronicleTemporalInputsResponse(value: unknown): unknown {
+  type Check = (v: unknown) => boolean;
+  const text: Check = (v) => typeof v === "string";
+  const nullable =
+    (check: Check): Check =>
+    (v) =>
+      v === null || check(v);
+  const list =
+    (check: Check): Check =>
+    (v) =>
+      Array.isArray(v) && v.every(check);
+  const record = (fields: Record<string, Check>): Check => {
+    const entries = Object.entries(fields);
+    return (v) =>
+      typeof v === "object" &&
+      v !== null &&
+      !Array.isArray(v) &&
+      Object.keys(v).length === entries.length &&
+      entries.every(
+        ([key, check]) =>
+          Object.hasOwn(v, key) && check((v as CommandArgs)[key]),
+      );
+  };
+  const any = record({ kind: (v) => v === "any" });
+  const exact = record({ kind: (v) => v === "exact", ref: text });
+  const unresolved = record({ kind: (v) => v === "unresolved", reason: text });
+  const axis: Check = (v) => any(v) || exact(v) || unresolved(v);
+  const time = nullable(Number.isSafeInteger);
+  const revision = { version: Number.isSafeInteger, updatedAt: text };
+  const valid = record({
+    projectId: text,
+    scenes: list(
+      record({
+        sceneId: text,
+        storyTimeOrder: nullable(text),
+        chronicleStartTime: time,
+        chronicleStartMinute: time,
+        chronicleStartGranularity: text,
+        chronicleEndTime: time,
+        chronicleEndMinute: time,
+        chronicleEndGranularity: text,
+        chroniclePrecision: text,
+        queryIdentity: nullable(
+          record({ timeline: axis, worldline: axis, narrativeLayer: axis }),
+        ),
+        ...revision,
+      }),
+    ),
+    events: list(
+      record({
+        eventId: text,
+        ordinal: text,
+        precision: text,
+        linkedSceneIds: list(text),
+        startTime: time,
+        startMinute: time,
+        startGranularity: text,
+        endTime: time,
+        endMinute: time,
+        endGranularity: text,
+        createdAt: text,
+        ...revision,
+      }),
+    ),
+    calendar: nullable(
+      record({
+        daysPerYear: Number.isSafeInteger,
+        seasonBoundaries: text,
+        startYear: Number.isSafeInteger,
+        months: text,
+        weekdayNames: text,
+        weekdayStartIndex: Number.isSafeInteger,
+        leapRule: text,
+        ageReckoning: text,
+        reform: text,
+        ...revision,
+      }),
+    ),
+  });
+  if (!valid(value))
+    throw new Error("invalid chronicle_temporal_inputs_read response");
+  return value;
 }
 
 function requireSceneScopeReadRequest(args: CommandArgs): CommandArgs {
@@ -11023,6 +11287,94 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         ),
       ),
   },
+  // 年表の AI 抽出を通って取り込まれた出来事の一覧（監査 ZIP 用の作者本人の読み取り）。読み取りだけ。
+  chronicle_ai_event_list: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.chronicleAiEventList,
+          "chronicleAiEventList",
+        )(requireStateId(a, "projectId", "chronicle_ai_event_list")),
+      ),
+  },
+  author_declaration_summary: {
+    run: async (b, a) => {
+      const command = "author_declaration_summary";
+      const projectId = requireStateId(a, "projectId", command);
+      const read = requireNapiMethod(
+        b,
+        b.authorDeclarationSummary,
+        "authorDeclarationSummary",
+      );
+      try {
+        const value = requireRecord(
+          { result: parseWire(await read(projectId)) },
+          "result",
+          command,
+        );
+        const reasons = requireRecord(value, "notComparableByReason", command);
+        const counts = <K extends string>(
+          record: CommandArgs,
+          keys: K[],
+        ): record is CommandArgs & Record<K, number> =>
+          keys.every((key) => {
+            const n = record[key];
+            return typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+          });
+        if (
+          Object.keys(value).length === 17 &&
+          Object.keys(reasons).length === 6 &&
+          counts(value, [
+            "notHandMade",
+            "undeterminable",
+            "notCounted",
+            "fieldsUndeterminable",
+            "matchedConfirmed",
+            "matchedNotConfirmed",
+            "textSame",
+            "titleOnlyDiffers",
+            "noteOnlyDiffers",
+            "titleAndNoteDiffer",
+            "textNotComparable",
+            "titleCompared",
+            "noteCompared",
+            "candidatePending",
+            "notComparable",
+            "declarationOnly",
+          ]) &&
+          counts(reasons, [
+            "sceneNotInScope",
+            "runNotCompleted",
+            "sceneNotInSnapshot",
+            "bodyVersionMismatch",
+            "unknown",
+            "noBoundScene",
+          ])
+        ) {
+          // 各値が安全な整数でも、合計はその範囲を超えうる。
+          const title = BigInt(value.titleOnlyDiffers);
+          const note = BigInt(value.noteOnlyDiffers);
+          const both = BigInt(value.titleAndNoteDiffer);
+          const comparable = BigInt(value.textSame) + title + note + both;
+          const total = comparable + BigInt(value.textNotComparable);
+          if (
+            total ===
+              BigInt(value.matchedConfirmed) +
+                BigInt(value.matchedNotConfirmed) &&
+            title + both <= value.titleCompared &&
+            note + both <= value.noteCompared &&
+            value.titleCompared <= comparable &&
+            value.noteCompared <= comparable
+          )
+            return value;
+        }
+      } catch {
+        // Native の例外と不正な応答は同じ固定の失敗にする。
+      }
+      throw new Error("AUTHOR_DECLARATION_SUMMARY_FAILED");
+    },
+  },
   event_set_participants: {
     run: async (b, a) =>
       parseWire(
@@ -12081,6 +12433,20 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         ),
       ),
   },
+  nir1_entity_relation_bulk_review_list: {
+    run: async (b, a) =>
+      parseWire(
+        await callPublicationEntry1(
+          requireNapiMethod(
+            b,
+            b.nir1EntityRelationBulkReviewList,
+            "nir1EntityRelationBulkReviewList",
+          ),
+          requireNir1EntityRelationBulkReviewList(a),
+          callerIdentityWire(a),
+        ),
+      ),
+  },
   nir1_entity_relation_revision_read: {
     run: async (b, a) =>
       parseWire(
@@ -12134,6 +12500,22 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           ),
           requireNir1EntityRelationRevisionRestoreRequest(a),
           callerIdentityWire(a),
+        ),
+      ),
+  },
+  chronicle_temporal_inputs_read: {
+    run: async (b, a) =>
+      requireChronicleTemporalInputsResponse(
+        parseWire(
+          await callPublicationEntry1(
+            requireNapiMethod(
+              b,
+              b.chronicleTemporalInputsRead,
+              "chronicleTemporalInputsRead",
+            ),
+            requireChronicleTemporalInputsRequest(a),
+            callerIdentityWire(a),
+          ),
         ),
       ),
   },
@@ -13001,7 +13383,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   },
   codex_delete: {
     run: async (b, a) =>
-      parseWire(
+      parseCodexDeleteResponse(
         await requireNapiMethod(
           b,
           b.codexDelete,
@@ -14360,7 +14742,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         "send_agent_message",
       );
       const audit = requireNativeAiAuditContext(a, "send_agent_message");
-      const assertResumeEndpoint = d.prepareLegacyAgentSend?.(audit);
+      const resumeGate = d.prepareLegacyAgentSend?.(audit);
       const sendAgentMessage = requireNapiMethod(
         b,
         b.sendAgentMessage,
@@ -14373,7 +14755,8 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         "send_agent_message",
         true,
       );
-      assertResumeEndpoint?.(settings, a);
+      if (resumeGate?.reread) await resumeGate.reread();
+      resumeGate?.assertCurrent(settings, a);
       const response = parseWire(await sendAgentMessage(a, settings, apiKey));
       let authorityArgs = a;
       if (d.recordLegacyAgentResponse) {
@@ -14798,9 +15181,12 @@ export interface DispatchDeps {
    * 呼出元以外のZustand storeにも即時反映するために使う。
    */
   broadcast?: (channel: string, payload: unknown) => void;
-  prepareLegacyAgentSend?: (
-    audit: CommandArgs,
-  ) => ((settings: unknown, args: CommandArgs) => void) | undefined;
+  prepareLegacyAgentSend?: (audit: CommandArgs) =>
+    | {
+        reread?: () => Promise<void>;
+        assertCurrent(settings: unknown, args: CommandArgs): void;
+      }
+    | undefined;
   /** Only the legacy send records before Main considers issuing tool capabilities. */
   recordLegacyAgentResponse?: (
     args: CommandArgs,

@@ -95,6 +95,7 @@ vi.mock("@/features/ai-audit/api", () => ({
 
 import { sendAgentMessage, sendChatMessageStream } from "./chatApi";
 import { startChatMessageStream } from "./chatStreamTransport";
+import { sendCliChatStream } from "./cliApi";
 import { DEFAULT_AI_SETTINGS } from "./types";
 import { useAiSettingsStore } from "./store";
 import { debugLog } from "@/lib/debugLog";
@@ -387,6 +388,94 @@ describe("chat and Agent audit contracts", () => {
     });
     expect(cancelMock).not.toHaveBeenCalled();
     expect(failMock).not.toHaveBeenCalled();
+  });
+
+  describe.each([
+    ["chat_stream_non_agent", "send_chat_message_stream"],
+    ["cli_chat_stream", "send_cli_chat_stream"],
+    ["chat_agent_main", "send_agent_message"],
+  ] as const)("関係の道の監査（%s）", (pathId, command) => {
+    const withPath = "system\n<codex_entries>甲と乙は友人。</codex_entries>";
+    const messages = (system: string) => [
+      { role: "system" as const, content: system },
+      { role: "user" as const, content: "質問" },
+    ];
+    const cli = pathId === "cli_chat_stream";
+    const send = (system: string) => {
+      const context = {
+        projectId: "project-1",
+        pathId,
+        operationId: "turn-stream",
+      };
+      const callbacks = {
+        onTextDelta: vi.fn(),
+        onThinkingDelta: vi.fn(),
+        onDone: vi.fn(),
+        onError: vi.fn(),
+      };
+      if (cli)
+        return sendCliChatStream(
+          { cli: "codex", prompt: `${system}\n質問` },
+          context,
+          callbacks,
+        );
+      if (pathId === "chat_agent_main")
+        return sendAgentMessage(messages(system), [], context);
+      return sendChatMessageStream(
+        messages(system),
+        undefined,
+        callbacks,
+        context,
+      );
+    };
+
+    it("道を添えた回も監査の開始に失敗したら送信しない", async () => {
+      beginMock.mockRejectedValueOnce(new Error("audit unavailable"));
+      await expect(send(withPath)).rejects.toThrow("audit unavailable");
+      expect(beginMock).toHaveBeenCalledOnce();
+      expect(dispatchMock).not.toHaveBeenCalled();
+      expect(invokeMock).not.toHaveBeenCalled();
+    });
+
+    it("道を添えた回と外した回の監査には、送った文だけを残す", async () => {
+      for (const [index, system] of [withPath, "system"].entries()) {
+        await send(system);
+        const context = { systemCacheSegments: null, systemVolatileTail: null };
+        const prompt = `${system}\n質問`;
+        expect(invokeMock).toHaveBeenLastCalledWith(
+          command,
+          expect.objectContaining(
+            cli
+              ? { payload: { cli: "codex", prompt } }
+              : { messages: messages(system), ...context },
+          ),
+        );
+        const [audit] = beginMock.mock.calls[index];
+        expect(audit.request).toEqual(
+          expect.objectContaining(
+            cli
+              ? { messages: [{ role: "user", content: prompt }] }
+              : { messages: messages(system), modelVisibleContext: context },
+          ),
+        );
+        expect(JSON.stringify(audit)).not.toMatch(
+          /丙|entry-[abc]|resendDropped|relationPath|notice14|送り直しには/,
+        );
+        if (system !== withPath)
+          expect(JSON.stringify(audit)).not.toMatch(/甲|乙/);
+        if (pathId !== "chat_agent_main") {
+          listeners.get(cli ? "cli:stream-done" : "chat:stream-done")?.({
+            streamId: "execution",
+            stop_reason: "end_turn",
+          });
+        }
+        await vi.waitFor(() =>
+          expect(completeMock).toHaveBeenCalledTimes(index + 1),
+        );
+      }
+      expect(beginMock).toHaveBeenCalledTimes(2);
+      expect(invokeMock).toHaveBeenCalledTimes(2);
+    });
   });
 
   it("AI audit path: chat_stream_non_agent", async () => {

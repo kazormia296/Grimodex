@@ -21,6 +21,7 @@ import {
   AGENT_RUN_STATUSES,
   parseAgentRunErrorCode,
 } from "../shared/agentRunTypes.js";
+import type { NapiBackendLike } from "../shared/ipcContract.js";
 import { hasAgentRunCheckpointV1State } from "./agentRunCheckpoint.js";
 import { AGENT_RUN_TAKEOVER_STALE_SECS } from "./agentRunHeartbeat.js";
 import {
@@ -270,12 +271,22 @@ function fixed(
   return { kind: "fixed", code };
 }
 
+type PartialBackend = Pick<
+  NapiBackendLike,
+  "dbExecute" | "agentRunReadInteractions"
+>;
+type PartialCandidate = Extract<
+  Awaited<ReturnType<typeof readInterruptedOrigin>>,
+  { checkpoint: unknown }
+>;
+
 type Plan =
   | {
       next: "discard";
       user: InterruptedUserMessage | null;
       // 部分保存の assistant 行の参照。無ければ null（DR-A3R-12）。
       assistant: InterruptedMessageRef | null;
+      candidate?: PartialCandidate;
     }
   | {
       next: "finish_replay";
@@ -310,6 +321,29 @@ type ResumeChecks = {
     row: RunView,
   ): Promise<boolean>;
 };
+
+export function timedRunReader(
+  checkCurrent: () => void,
+  deadlineAt = performance.now() + READ_DEADLINE_MS,
+) {
+  const check = () => {
+    checkCurrent();
+    if (performance.now() >= deadlineAt) return unavailable();
+  };
+  const read = async (start: () => Promise<string>): Promise<unknown> => {
+    check();
+    try {
+      const raw = await raceDeadline(start(), deadlineAt - performance.now());
+      check();
+      if (raw === TIMED_OUT || typeof raw !== "string") return unavailable();
+      return JSON.parse(raw) as unknown;
+    } catch (error) {
+      check();
+      throw error;
+    }
+  };
+  return { check, read };
+}
 
 export function readyRead<T extends MastraAgentTurnInvokeContext>(
   command:
@@ -358,22 +392,7 @@ export function readyRead<T extends MastraAgentTurnInvokeContext>(
       port.assertCloseAdmission();
     else if (!port.isCurrent()) throw new ReadFailure("refused");
   };
-  const check = () => {
-    checkCurrent();
-    if (performance.now() >= deadlineAt) return unavailable();
-  };
-  const read = async (start: () => Promise<string>): Promise<unknown> => {
-    check();
-    try {
-      const raw = await raceDeadline(start(), deadlineAt - performance.now());
-      check();
-      if (raw === TIMED_OUT || typeof raw !== "string") return unavailable();
-      return JSON.parse(raw) as unknown;
-    } catch (error) {
-      check();
-      throw error;
-    }
-  };
+  const { check, read } = timedRunReader(checkCurrent, deadlineAt);
   const native = (method: Parameters<RunScope["read"]>[0], payload: unknown) =>
     read(() => port.read(method, payload));
   const readView = async (runId: string) => {
@@ -628,6 +647,13 @@ async function classify(
         : {
             next: "discard",
             user,
+            candidate:
+              checkpoint?.checkpoint &&
+              row.resumable &&
+              !evidence.assistantMessageComplete &&
+              !checkpoint.beforeResponse
+                ? checkpoint
+                : undefined,
             assistant: assistantPartial
               ? (checkpoint?.origin?.assistant ?? null)
               : null,
@@ -852,11 +878,52 @@ export async function readInterruptedStatus(
   }
 }
 
+async function partialReply(
+  reader: Reader,
+  request: Target,
+  plan: Plan,
+  backend?: PartialBackend,
+) {
+  if (!backend || plan.next !== "discard" || !plan.candidate) return;
+  const { candidate } = plan;
+  // 全体の期限内に、判定できなくても依頼文の保存と終端の照合に進めるようにする。
+  const timeoutMs = 2_500;
+  const deadline = performance.now() + timeoutMs;
+  const check = () => {
+    reader.check();
+    if (performance.now() >= deadline) unavailable();
+  };
+  try {
+    const result = await raceDeadline(
+      import("./agentRunPartialReply.js").then(({ readPartialReply }) =>
+        readPartialReply(reader, backend, request, candidate, check),
+      ),
+      timeoutMs,
+    );
+    if (result !== TIMED_OUT) return result;
+  } catch (error) {
+    const { status } = failureValue(error, true);
+    if (status === "refused" || status === "conflict")
+      throw new ReadFailure(status);
+    if (
+      error instanceof Error &&
+      [
+        "AGENT_RUN_QUIESCING",
+        "AGENT_RUN_WORKSPACE_CHANGED",
+        "AGENT_RUN_NOT_RECORDING",
+      ].includes(error.message)
+    )
+      throw error;
+  }
+  reader.check();
+}
+
 export async function readInterruptedContent(
   request: Target,
   lifecycle: AgentRunLifecycle,
   getContext: Context,
   gate: CallerGate | undefined,
+  backend?: PartialBackend,
 ): Promise<Content> {
   try {
     const reader = readyRead(
@@ -869,6 +936,10 @@ export async function readInterruptedContent(
     const { view: row } = await reader.readView(request.runId);
     if (row.version !== request.expectedVersion) return { status: "conflict" };
     const state = await classify(reader, request, row);
+    const reply =
+      state?.plan && state.plan !== "unavailable"
+        ? await partialReply(reader, request, state.plan, backend)
+        : undefined;
     await checkUnchanged(reader, row);
     reader.check();
     if (!state) return { status: "conflict" };
@@ -879,6 +950,14 @@ export async function readInterruptedContent(
         reason: { kind: "fixed", code: "waiting_for_recovery" },
       };
     const { plan } = state;
+    if (reply && plan.user)
+      return {
+        status: "found",
+        next: "discard",
+        scope: "user_and_assistant",
+        userMessage: plan.user,
+        assistantMessage: reply,
+      };
     const message = preservationContent(plan);
     return plan.next === "discard"
       ? {
@@ -904,6 +983,7 @@ export async function closeInterruptedAfterPreserve(
   lifecycle: AgentRunLifecycle,
   getContext: Context,
   gate: CallerGate | undefined,
+  backend?: PartialBackend,
 ): Promise<Close> {
   const blocked = {
     status: "conflict",
@@ -941,16 +1021,27 @@ export async function closeInterruptedAfterPreserve(
                   ? { originUserCreatedAt: plan.user.createdAt }
                   : {}),
               };
-        const {
-          userMessageComplete,
-          assistantMessageComplete,
-          historyCutAllowed,
-        } = await readPersistence(reader, request, row, historyCut);
-        const { scope } = preservationContent(plan);
+        let saved = await readPersistence(reader, request, row, historyCut);
+        const needsReplyCheck =
+          !historyCut &&
+          !replay &&
+          backend &&
+          plan.candidate &&
+          saved.userMessageComplete &&
+          !saved.assistantContentPresent;
+        const reply = needsReplyCheck
+          ? await partialReply(reader, request, plan, backend)
+          : undefined;
+        if (needsReplyCheck) {
+          await checkUnchanged(reader, row);
+          saved = await readPersistence(reader, request, row);
+        }
         const preserved = replay
-          ? userMessageComplete && assistantMessageComplete
-          : scope === "none" || userMessageComplete;
-        const mayClose = historyCut ? historyCutAllowed : preserved;
+          ? saved.userMessageComplete && saved.assistantMessageComplete
+          : !plan.user ||
+            (saved.userMessageComplete &&
+              (!reply || saved.assistantContentPresent));
+        const mayClose = historyCut ? saved.historyCutAllowed : preserved;
         if (historyCut || !mayClose) await checkUnchanged(reader, row);
         if (!mayClose) return { status: "needs_preserve" };
 

@@ -176,7 +176,13 @@ export function SnippetPanel() {
         title: t("snippets.newSnippet"),
         content: "",
       });
-      setSelectedSnippet(created);
+      const row =
+        "readBack" in created
+          ? useSnippetStore
+              .getState()
+              .entries.find((entry) => entry.id === created.id)
+          : created;
+      if (row) setSelectedSnippet(row);
     } catch {
       // error toast shown by store
     }
@@ -220,7 +226,13 @@ export function SnippetPanel() {
             title: text.slice(0, 40).trim() || t("snippets.clipboard"),
             content: text,
           });
-          setSelectedSnippet(created);
+          const row =
+            "readBack" in created
+              ? useSnippetStore
+                  .getState()
+                  .entries.find((entry) => entry.id === created.id)
+              : created;
+          if (row) setSelectedSnippet(row);
         } catch {
           // clipboard permission denied - silently ignore
         }
@@ -349,7 +361,7 @@ export function SnippetPanel() {
         sourceChatMessageId?: string | null;
       },
     ) => {
-      e.dataTransfer.setData("text/plain", snippet.content);
+      e.dataTransfer.setData("text/plain", exportPlainText(snippet.content));
       e.dataTransfer.setData(
         "application/x-grimodex-snippet",
         JSON.stringify({

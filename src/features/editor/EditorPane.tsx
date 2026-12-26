@@ -105,6 +105,7 @@ import type { InlineAiCommand } from "@/features/editor/inlineAi/inlineAiTypes";
 import { resolvePhoneEditorGroup } from "@/features/editor/phoneEditorGroup";
 import { useTabStore } from "@/features/editor/tabStore";
 import { useRequestedEditorFocus } from "@/features/editor/useRequestedEditorFocus";
+import { revealJumpTarget } from "./revealJumpTarget";
 import { createSplitLineage } from "./document/splitLineage";
 import { shouldPromptSynopsis } from "@/features/editor/synopsisSuggestion";
 import { useSynopsisSuggestionStore } from "@/features/editor/synopsisSuggestionStore";
@@ -144,6 +145,9 @@ import {
 } from "@/features/editor/document/saveErrors";
 import { useEditorPaneSave } from "./useEditorPaneSave";
 import { useEditorPaneTipTap } from "./useEditorPaneTipTap";
+import { useEditorPaneFocusHandoff } from "./useEditorPaneFocusHandoff";
+import { useEditorPanePhaseCopy } from "./useEditorPanePhaseCopy";
+import { phaseStructureKey, pendingPhaseCopy } from "./phaseBodyCopy";
 import {
   useEditorPaneDocumentLoad,
   type EditorCursorState,
@@ -239,7 +243,6 @@ export function EditorPane({
   // -scrollLeft when vertical) — see editorLayout.getLogicalScrollOffset.
   const savedEditorStateRef = useRef<Map<string, EditorCursorState>>(new Map());
   // Pending cursor/scroll restore for lazy application on next editor focus.
-  // Set when the scene switch was triggered from the Scenes panel (no focus steal).
   // Cleared either when consumed by onFocus or when a new scene starts loading.
   // scrollOffset=null は「無効（縦横トグルで軸が変わった等）— スクロールは
   // 復元しない」。0 を無効値に使うと onFocus 復元が先頭へのジャンプになる。
@@ -312,19 +315,7 @@ export function EditorPane({
   const codexPhases = usePhaseStore((s) =>
     isCodexMode ? (s.phasesByEntry[nodeId] ?? null) : null,
   );
-  // Content/summary edits do not require a full editor reload, but structural
-  // changes can change the active write target at the same scene. Keep the
-  // dependency narrow so create/delete/re-anchor reruns resolution without an
-  // autosave feedback loop on every phase body update.
-  const codexPhaseStructureKey =
-    codexPhases === null
-      ? "unloaded"
-      : codexPhases
-          .map(
-            (phase) =>
-              `${phase.id}\u0000${phase.anchorNodeId ?? ""}\u0000${phase.createdAt}`,
-          )
-          .join("\u0001");
+  const codexPhaseStructureKey = phaseStructureKey(codexPhases);
   const phaseResolutionSceneId = useTreeStore((s) =>
     isCodexMode ? s.activeSceneId : null,
   );
@@ -709,7 +700,16 @@ export function EditorPane({
     documentLeaseKey,
     loadedFenceProjectId,
   );
-  const editorWritable = inputProjectionReady && !editorReadOnly;
+  const phaseCopyNotice = useEditorPanePhaseCopy(
+    editor,
+    editorReadOnly || readOnly ? null : documentLeaseKey,
+    isDocumentCurrent,
+    editorInstanceIdRef.current,
+    documentSession,
+    schedule,
+  );
+  const copyLocked = pendingPhaseCopy(documentLeaseKey);
+  const editorWritable = inputProjectionReady && !editorReadOnly && !copyLocked;
   editorWritableRef.current = editorWritable;
   /** Editor handle safe for PM view access (plugins, dom listeners, dispatch). */
   const mountedEditor =
@@ -890,11 +890,7 @@ export function EditorPane({
     };
   }, [mountedEditor]);
 
-  // Register the primary editor in global store (for ChatPanel inserts).
-  // The right group of a split registers into its own slot.
-  // Standalone mounts (Codex panel wide mode, identified by phaseIdOverride)
-  // are NOT the primary scene editor and must not claim this slot — otherwise
-  // two groupIndex=0 panes fight over it and chat inserts misroute.
+  // 広い Codex はグループ 0 を共用するが、チャットの挿入先にもタブの焦点要求の受け手にもしない。
   const setGlobalEditor = useEditorStore((s) => s.setEditor);
   const setRightEditor = useEditorStore((s) => s.setRightEditor);
   useLayoutEffect(() => {
@@ -953,15 +949,14 @@ export function EditorPane({
       pendingCursorRestoreRef.current = null;
       const docSize = editor.state.doc.content.size;
       if (consumed.toPos > docSize) {
-        editor.chain().focus().scrollIntoView().run();
+        revealJumpTarget(editor);
         return;
       }
       editor
         .chain()
-        .focus()
         .setTextSelection({ from: consumed.fromPos, to: consumed.toPos })
-        .scrollIntoView()
         .run();
+      revealJumpTarget(editor);
     };
     consumePendingJump();
     const unsubscribe = useForeshadowNavStore.subscribe((state, prev) => {
@@ -980,18 +975,14 @@ export function EditorPane({
       pendingCursorRestoreRef.current = null;
       const range = findChunkInDoc(editor.state.doc, consumed.chunkText);
       if (!range) {
-        editor.chain().focus().run();
+        revealJumpTarget(editor);
         return;
       }
       const docSize = editor.state.doc.content.size;
       const from = Math.min(range.from, Math.max(0, docSize - 1));
       const to = Math.min(range.to, Math.max(0, docSize - 1));
-      editor
-        .chain()
-        .focus()
-        .setTextSelection({ from, to })
-        .scrollIntoView()
-        .run();
+      editor.chain().setTextSelection({ from, to }).run();
+      revealJumpTarget(editor);
     },
     [editor],
   );
@@ -1027,12 +1018,15 @@ export function EditorPane({
     },
   });
 
-  const focusLoadedEditor = useCallback(() => {
-    editorRef.current?.chain().focus().run();
-  }, []);
+  const focusLoadedEditor = useEditorPaneFocusHandoff(
+    editorRef,
+    inputProjectionAuthority === "workspace" ? writableMountedEditor : null,
+    groupIndex,
+  );
   useRequestedEditorFocus({
     groupIndex,
     ready:
+      phaseIdOverride === undefined &&
       !isSceneContentLoading &&
       prevSceneIdRef.current === nodeId &&
       (!phoneWorkspace ||
@@ -1297,7 +1291,7 @@ export function EditorPane({
     schedule,
   });
   const {
-    generate,
+    retryableRun,
     retry,
     showProvidedText,
     acceptWithStaging,
@@ -1387,10 +1381,10 @@ export function EditorPane({
           inputProjectionReadyRef.current &&
           editorWritableRef.current &&
           inputProjectionKeyRef.current === snapshot.projectionKey,
-        run: (context) => generate(cmd, context),
+        run: retryableRun(cmd),
       });
     },
-    [dbNativeEditor, nodeId, generate],
+    [dbNativeEditor, nodeId, retryableRun],
   );
 
   // Listen for slash-command events dispatched by SlashCommandExtension
@@ -1591,10 +1585,10 @@ export function EditorPane({
           inputProjectionReadyRef.current &&
           editorWritableRef.current &&
           inputProjectionKeyRef.current === snapshot.projectionKey,
-        run: (context) => generate(command, context),
+        run: retryableRun(command),
       });
     },
-    [editor, generate, nodeId],
+    [editor, retryableRun, nodeId],
   );
 
   const handlePaletteSubmitAb = useCallback(
@@ -1785,6 +1779,7 @@ export function EditorPane({
           isLockedByPeerDiff={isLockedByPeerDiff}
           onReloadExternalEdit={handleReloadExternalEdit}
         />
+        {phaseCopyNotice}
         <EditorPaneViewport
           isPanelVisible={!phoneWorkspace && isPanelVisible}
           sceneMetaPanelWidth={sceneMetaPanelWidth}

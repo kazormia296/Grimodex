@@ -5,6 +5,7 @@
  */
 
 import { db } from "@/db/client";
+import { unreadableSummaryMark } from "@/../electron/shared/summaryReadSafety";
 import { treeNodes } from "@/db/schema";
 import { and, eq, inArray } from "drizzle-orm";
 import { prosemirrorToText } from "@/lib/prosemirror";
@@ -50,7 +51,8 @@ import {
   currentHasRestrictedPhases as resolveCurrentHasRestrictedPhases,
   effectiveRestrictedPhaseIds,
   evaluateImpactGate,
-  redactRestrictedPhases,
+  impactDiffSnapshots,
+  lacksDefinitionIds,
 } from "./impactGate";
 
 /** Rust の process_impact_review_scene が読む per-scene 差分ペイロード（契約固定）。 */
@@ -110,7 +112,7 @@ function sortDetails(
   );
 }
 
-/** Order-insensitive fingerprint of every source value used by this run. */
+/** Order-insensitive fingerprint of source values and rules that affect this run. */
 function impactSourceFingerprint(source: CodexSnapshotResult): string {
   const snapshot = source.snapshot;
   return stableStringify({
@@ -119,6 +121,13 @@ function impactSourceFingerprint(source: CodexSnapshotResult): string {
     entryName: source.entryName,
     contextMode: source.contextMode,
     hasRestrictedPhases: source.hasRestrictedPhases,
+    includedDetails: [...source.includedDetails].sort((a, b) =>
+      compareText(a[0], b[0]),
+    ),
+    summaryUnreadable: source.summaryUnreadable,
+    unreadablePhaseSummaryIds: [...source.unreadablePhaseSummaryIds].sort(
+      compareText,
+    ),
     snapshot: {
       ...snapshot,
       aliases: [...snapshot.aliases].sort(compareText),
@@ -137,6 +146,24 @@ function impactSourceFingerprint(source: CodexSnapshotResult): string {
         compareText,
       ),
     },
+  });
+}
+
+function changesForAi(
+  changes: ImpactChange[],
+  phaseSummaryIds: ReadonlyMap<ImpactChange, string>,
+  built: CodexSnapshotResult,
+  lang: string,
+): ImpactChange[] {
+  const mark = unreadableSummaryMark(lang);
+  return changes.map((change) => {
+    const phaseId = phaseSummaryIds.get(change);
+    const unreadable =
+      (change.field === "summary" && built.summaryUnreadable) ||
+      (phaseId !== undefined && built.unreadablePhaseSummaryIds.has(phaseId));
+    return unreadable
+      ? { ...change, old: change.old && mark, new: change.new && mark }
+      : change;
   });
 }
 
@@ -422,11 +449,12 @@ export async function runImpactReview(
 
   const restrictedPhaseIds = effectiveRestrictedPhaseIds(baseline, snapshot);
 
-  const safeBaseline = redactRestrictedPhases(baseline, restrictedPhaseIds);
-  const safeSnapshot = redactRestrictedPhases(
+  const { safeBaseline, safeSnapshot } = impactDiffSnapshots(
+    baseline,
     snapshot,
     restrictedPhaseIds,
-  ) as CodexSnapshot;
+    built.includedDetails,
+  );
   const localChanges = computeCodexDiff(safeBaseline, safeSnapshot);
 
   if (localChanges.length === 0) {
@@ -435,7 +463,8 @@ export async function runImpactReview(
     if (
       (restrictedPhaseIds.size > 0 ||
         (baseline?.restrictedPhaseIds?.length ?? 0) > 0 ||
-        (baseline?.visibleDeletedPhaseIds?.length ?? 0) > 0) &&
+        (baseline?.visibleDeletedPhaseIds?.length ?? 0) > 0 ||
+        lacksDefinitionIds(baseline)) &&
       evaluateImpactGate({
         contextMode,
         currentHasRestrictedPhases,
@@ -478,7 +507,12 @@ export async function runImpactReview(
     safeBaseline,
     safeSnapshot,
   );
-  const changes = computeCodexDiff(filtered.baseline, filtered.current);
+  const phaseSummaryIds = new Map<ImpactChange, string>();
+  const changes = computeCodexDiff(
+    filtered.baseline,
+    filtered.current,
+    phaseSummaryIds,
+  );
   const changeSummary = summarizeChanges(changes);
   if (changes.length === 0) {
     return {
@@ -549,13 +583,14 @@ export async function runImpactReview(
     };
   }
 
+  const lang = getCurrentProjectLanguage();
   const diffPayload: ImpactDiffPayload = {
     change_id: changeId,
     entry_id: entryId,
     entry_name: entryName,
     entry_type: entryType,
     change_summary: changeSummary,
-    changes,
+    changes: changesForAi(changes, phaseSummaryIds, built, lang),
   };
   const codexPayloadJson = JSON.stringify(diffPayload);
 
@@ -576,7 +611,6 @@ export async function runImpactReview(
     };
   }
 
-  const lang = getCurrentProjectLanguage();
   const ov = resolveRoleSendOverride("post_effect_impact_review");
   const model =
     ov.model ?? useAiSettingsStore.getState().settings?.model ?? "gpt-4o-mini";

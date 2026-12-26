@@ -8,9 +8,9 @@
  * - `list_post_effect_runs` は status フィルタを持たず started_at 降順で
  *   返す（src-tauri/src/commands/post_effect.rs）ため、effect ごとに
  *   RUN_FETCH_LIMIT 件を取得し、最初の status === "completed" の
- *   completedAt を採用する。
+ *   completedAt を採用する。整合性と影響はタイルの完了判定用に未完了の行も返す。
  * - 再取得トリガ（fullCheck 完了・個別 run done 等）は呼び出し側が
- *   refresh() を呼ぶ責務。**フック内でのイベント購読はしない**。
+ *   refresh() を呼ぶ責務。影響の失敗時は再取得まで古い完了判定だけを消す。
  * - projectId（useTreeStore）が空の間は何もしない。
  * - 失敗した effect は throw せず undefined のまま残す（部分成功を許容）。
  * - アンマウント後は setState しない（cancelled フラグ）。
@@ -18,7 +18,11 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { listPostEffectRuns } from "@/features/post-effect/api";
-import type { PostEffectType } from "@/features/post-effect/types";
+import { usePostEffectRunStore } from "@/features/post-effect/runStore";
+import type {
+  PostEffectRun,
+  PostEffectType,
+} from "@/features/post-effect/types";
 import { useTreeStore } from "@/features/tree/treeStore";
 
 /**
@@ -45,6 +49,8 @@ export type EffectLastRunMap = Partial<Record<PostEffectType, string>>;
 
 export interface EffectLastRuns {
   lastRuns: EffectLastRunMap;
+  consistencyRuns: PostEffectRun[];
+  impactRuns: PostEffectRun[];
   refresh: () => void;
   loading: boolean;
 }
@@ -52,6 +58,8 @@ export interface EffectLastRuns {
 export function useEffectLastRuns(): EffectLastRuns {
   const projectId = useTreeStore((s) => s.projectId);
   const [lastRuns, setLastRuns] = useState<EffectLastRunMap>({});
+  const [consistencyRuns, setConsistencyRuns] = useState<PostEffectRun[]>([]);
+  const [impactRuns, setImpactRuns] = useState<PostEffectRun[]>([]);
   const [loading, setLoading] = useState(false);
   // refresh() でインクリメントして effect を再発火させる。
   const [nonce, setNonce] = useState(0);
@@ -59,6 +67,22 @@ export function useEffectLastRuns(): EffectLastRuns {
   useEffect(() => {
     if (!projectId) return;
     let cancelled = false;
+    // 終端から refresh のデバウンスが明けるまで、取得中の古い結果も使わない。
+    let impactInvalidated = false;
+    const unsubscribe = usePostEffectRunStore.subscribe(({ runs }, prev) => {
+      for (const run of Object.values(runs)) {
+        if (
+          run.projectId === projectId &&
+          run.effectType === "impact_review" &&
+          !prev.runs[run.runId]?.outcome &&
+          (run.outcome?.kind === "error" ||
+            (run.outcome?.kind === "done" && run.outcome.summary))
+        ) {
+          impactInvalidated = true;
+          setImpactRuns([]);
+        }
+      }
+    });
     setLoading(true);
     void Promise.all(
       EFFECT_LAST_RUN_TARGETS.map(async (effectType) => {
@@ -71,27 +95,43 @@ export function useEffectLastRuns(): EffectLastRuns {
           const done = runs.find(
             (r) => r.status === "completed" && r.completedAt != null,
           );
-          return [effectType, done?.completedAt ?? undefined] as const;
+          return [effectType, done?.completedAt ?? undefined, runs] as const;
         } catch {
           // 失敗した effect は undefined のまま（他 effect の結果は活かす）。
-          return [effectType, undefined] as const;
+          return [effectType, undefined, []] as const;
         }
       }),
     ).then((entries) => {
       if (cancelled) return;
       const next: EffectLastRunMap = {};
-      for (const [effectType, completedAt] of entries) {
+      const consistency: PostEffectRun[] = [];
+      for (const [effectType, completedAt, runs] of entries) {
         if (completedAt !== undefined) next[effectType] = completedAt;
+        if (effectType === "impact_review" && !impactInvalidated)
+          setImpactRuns([...runs]);
+        if (
+          effectType === "consistency" ||
+          effectType === "intra_scene_consistency"
+        )
+          consistency.push(...runs);
       }
       setLastRuns(next);
+      setConsistencyRuns(consistency);
       setLoading(false);
     });
     return () => {
       cancelled = true;
+      unsubscribe();
     };
   }, [projectId, nonce]);
 
   const refresh = useCallback(() => setNonce((n) => n + 1), []);
 
-  return { lastRuns, refresh, loading };
+  return {
+    lastRuns,
+    consistencyRuns,
+    impactRuns: impactRuns[0]?.projectId === projectId ? impactRuns : [],
+    refresh,
+    loading,
+  };
 }

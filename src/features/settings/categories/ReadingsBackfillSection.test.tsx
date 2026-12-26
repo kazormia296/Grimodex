@@ -9,18 +9,24 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ReadingsBackfillSection } from "./ReadingsBackfillSection";
 import {
+  getCodexEntry,
   listCodexEntriesForReadings,
   updateCodexEntry,
 } from "@/features/codex/api";
 import { inferReadings } from "@/features/codex/codexYomi";
 import { listCodexTypes } from "@/features/codex/typeApi";
+import { attachWrittenVersion } from "@/features/codex/writtenVersion";
+import { announceOwnWrite } from "@/features/codex/announceOwnWrite";
+import { toast } from "sonner";
 
 const { storeState } = vi.hoisted(() => ({
   storeState: {
     entries: [] as unknown[],
-    loadEntries: vi.fn<() => Promise<void>>(),
-    selectedEntry: null as { id: string } | null,
+    loadEntries:
+      vi.fn<(options?: { afterWrite?: () => boolean }) => Promise<void>>(),
+    selectedEntry: null as { id: string; version: number } | null,
     setSelectedEntry: vi.fn(),
+    updateShownSelectedEntry: vi.fn(),
   },
 }));
 
@@ -29,7 +35,7 @@ vi.mock("react-i18next", () => ({
 }));
 
 vi.mock("sonner", () => ({
-  toast: { info: vi.fn(), success: vi.fn(), error: vi.fn() },
+  toast: { info: vi.fn(), success: vi.fn(), warning: vi.fn(), error: vi.fn() },
 }));
 
 vi.mock("@/features/project/projectStore", () => ({
@@ -47,6 +53,7 @@ vi.mock("@/features/settings/settingsStore", () => ({
 }));
 
 vi.mock("@/features/codex/api", () => ({
+  getCodexEntry: vi.fn(),
   listCodexEntriesForReadings: vi.fn(),
   updateCodexEntry: vi.fn(),
 }));
@@ -59,6 +66,10 @@ vi.mock("@/features/codex/codexYomi", () => ({
 
 vi.mock("@/features/codex/typeApi", () => ({
   listCodexTypes: vi.fn(),
+}));
+
+vi.mock("@/features/codex/announceOwnWrite", () => ({
+  announceOwnWrite: vi.fn(),
 }));
 
 vi.mock("@/features/codex/codexStore", () => ({
@@ -88,6 +99,14 @@ describe("ReadingsBackfillSection", () => {
       new Map([["entry-1", [{ surface: "刹那", yomi: "せつな" }]]]),
     );
     vi.mocked(updateCodexEntry).mockResolvedValue({ id: "entry-1" } as never);
+    vi.mocked(getCodexEntry).mockResolvedValue({
+      id: "entry-1",
+      name: "刹那",
+      aliases: null,
+      readings: null,
+      contextMode: "mentioned",
+      version: 3,
+    } as never);
   });
 
   afterEach(() => cleanup());
@@ -98,7 +117,120 @@ describe("ReadingsBackfillSection", () => {
     fireEvent.click(screen.getByTestId("readings-backfill-run"));
 
     await waitFor(() => expect(updateCodexEntry).toHaveBeenCalledTimes(1));
+    // 保存は、保存の直前に読み直した版（3）を baseVersion で渡す。
+    expect(vi.mocked(updateCodexEntry).mock.calls[0]?.[3]).toEqual({
+      baseVersion: 3,
+    });
     expect(storeState.entries).toEqual([]);
     expect(storeState.loadEntries).toHaveBeenCalledTimes(1);
+  });
+
+  it("書き込み後の読み直しは、進行中の一覧に相乗りせず、書いた後の一覧を読む（絞り込みの扱いは保つ）", async () => {
+    render(<ReadingsBackfillSection />);
+
+    fireEvent.click(screen.getByTestId("readings-backfill-run"));
+
+    await waitFor(() =>
+      expect(storeState.loadEntries).toHaveBeenCalledTimes(1),
+    );
+    const options = storeState.loadEntries.mock.calls[0]?.[0];
+    // 書込みの後の一覧を読む口（afterWrite）を渡す。読んでいる間に項目が変わったら、読んだ結果は捨てられる。
+    expect(options?.afterWrite?.()).toBe(true);
+  });
+
+  it("書いた後の読み取りが失敗した読みは、保存できなかった件数に数えず、成功の文は出さない", async () => {
+    vi.mocked(listCodexEntriesForReadings).mockResolvedValue([
+      {
+        id: "entry-1",
+        type: "character",
+        name: "刹那",
+        aliases: null,
+        readings: null,
+        contextMode: "mentioned",
+      },
+      {
+        id: "entry-2",
+        type: "character",
+        name: "霧雨",
+        aliases: null,
+        readings: null,
+        contextMode: "mentioned",
+      },
+    ] as never);
+    vi.mocked(inferReadings).mockResolvedValue(
+      new Map([
+        ["entry-1", [{ surface: "刹那", yomi: "せつな" }]],
+        ["entry-2", [{ surface: "霧雨", yomi: "きりさめ" }]],
+      ]),
+    );
+    // entry-2 は、保存の応答が失敗し、その後の読み直し（二回目の読み）も失敗する。
+    const reads = new Map<string, number>();
+    vi.mocked(getCodexEntry).mockImplementation(async (_projectId, id) => {
+      const n = (reads.get(id) ?? 0) + 1;
+      reads.set(id, n);
+      if (id === "entry-2" && n === 2) throw new Error("read failed");
+      return {
+        id,
+        name: id === "entry-1" ? "刹那" : "霧雨",
+        aliases: null,
+        readings: null,
+        contextMode: "mentioned",
+        version: 3,
+      } as never;
+    });
+    vi.mocked(updateCodexEntry).mockImplementation(async (_projectId, id) => {
+      if (id === "entry-2") throw new Error("save failed");
+      return attachWrittenVersion({ id, version: 4 }, 4) as never;
+    });
+
+    render(<ReadingsBackfillSection />);
+    fireEvent.click(screen.getByTestId("readings-backfill-run"));
+
+    // 書けた 1 件は映すが、確かめられなかった 1 件は保存できなかった件数に入れず、成功の文も出さない。
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    expect(toast.error).toHaveBeenCalledWith(
+      "codex.readings.backfillInterrupted",
+    );
+    expect(toast.warning).not.toHaveBeenCalled();
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it("保存の直前と連続する版だけを知らせる", async () => {
+    const saved = attachWrittenVersion({ id: "entry-1", version: 5 }, 5);
+    storeState.entries = [saved];
+    vi.mocked(updateCodexEntry).mockResolvedValue(saved as never);
+    render(<ReadingsBackfillSection />);
+    fireEvent.click(screen.getByTestId("readings-backfill-run"));
+
+    await waitFor(() => expect(toast.success).toHaveBeenCalled());
+    expect(vi.mocked(updateCodexEntry).mock.calls[0]?.[3]).toEqual({
+      baseVersion: 3,
+    });
+    expect(announceOwnWrite).not.toHaveBeenCalled();
+  });
+
+  it("選択中の行が絞り込みの外にあっても、版が新しい選択中の行を残す", async () => {
+    storeState.selectedEntry = { id: "entry-1", version: 5 };
+    vi.mocked(updateCodexEntry).mockResolvedValue(
+      attachWrittenVersion(
+        {
+          id: "entry-1",
+          name: "刹那",
+          aliases: null,
+          readings: "{}",
+          version: 4,
+        },
+        4,
+      ) as never,
+    );
+
+    render(<ReadingsBackfillSection />);
+    fireEvent.click(screen.getByTestId("readings-backfill-run"));
+
+    await waitFor(() => expect(toast.success).toHaveBeenCalled());
+    expect(storeState.updateShownSelectedEntry).not.toHaveBeenCalled();
+    expect(storeState.setSelectedEntry).not.toHaveBeenCalledWith(
+      expect.objectContaining({ version: 4 }),
+    );
   });
 });

@@ -1927,6 +1927,117 @@ fn approval_uses_the_first_evidence_scenes_anchor_before_the_provisional_day() {
 }
 
 #[test]
+fn apply_commit_records_event_fields_and_dependencies() -> anyhow::Result<()> {
+    let db = migrated_db();
+    db.with_conn(|conn| {
+        let markers: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM schema_data_migrations
+             WHERE migration_id = 'narrative-c2-canonical-freshness-v1'",
+            [],
+            |row| row.get(0),
+        )?;
+        if markers == 0 {
+            conn.execute(
+                "INSERT INTO schema_data_migrations (migration_id, contract_version, applied_at)
+                 VALUES ('narrative-c2-canonical-freshness-v1', 1, '2026-12-23T00:00:00.000Z')",
+                [],
+            )?;
+        }
+        let epochs: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM narrative_semantic_epochs WHERE project_id = 'project-1'",
+            [],
+            |row| row.get(0),
+        )?;
+        if epochs == 0 {
+            conn.execute(
+                "INSERT INTO narrative_semantic_epochs (id, project_id, epoch_number, reason, created_at)
+                 VALUES ('epoch-event-fields', 'project-1', 0, 'initial', '2026-12-23T00:00:00.000Z')",
+                [],
+            )?;
+        }
+        conn.execute(
+            "INSERT INTO codex_entries (id, project_id, type, name, version, created_at, updated_at)
+             VALUES ('person-1', 'project-1', 'character', 'Person', 0, 't', 't'),
+                    ('place-1', 'project-1', 'location', 'Port', 0, 't', 't'),
+                    ('place-2', 'project-1', 'location', 'Park', 0, 't', 't')",
+            [],
+        )?;
+        Ok(())
+    })?;
+    insert_scene(&db, "scene-1", 0);
+    let events = [("event-a", "place-1"), ("event-b", "place-2")];
+    let payloads = events.map(|(id, place)| {
+        let mut event = event_create_payload(id, id, "scene-1", 0);
+        event["primaryCodexId"] = json!("person-1");
+        event["locationCodexId"] = json!(place);
+        event["startTime"] = json!(15);
+        event["endTime"] = json!(16);
+        event["startGranularity"] = json!("day");
+        event["endGranularity"] = json!("day");
+        event["precision"] = json!("exact");
+        event
+    });
+    let pairs = seed_approved_proposals(&db, "run-fields", "set-fields", &payloads);
+    let edge_count = |kind: &str| {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM narrative_dependency_edges
+                 WHERE consumer_kind = ?1 AND project_id = 'project-1'",
+                [kind],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+    };
+    // test_envelope は各 revision に一つの sourceBasis を持つ。
+    assert_eq!(edge_count("proposal-revision")?, payloads.len() as i64);
+
+    let ops = pairs
+        .into_iter()
+        .zip(payloads)
+        .map(|((p, r), op)| (p, r, op))
+        .collect();
+    let prepare = build_prepare(
+        "req-fields",
+        "digest-fields",
+        "set-fields",
+        "run-fields",
+        ops,
+    );
+    // sourceBasis と readSet は同じスナップショットを指すので、適用ごとに一辺。
+    let expected_edges = prepare.applications.len() as i64;
+    assert_eq!(prepare_and_apply(&db, prepare)["status"], "applied");
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, primary_codex_id, location_codex_id, start_time, end_time,
+                    start_granularity, end_granularity, precision
+             FROM events WHERE project_id = 'project-1' ORDER BY id",
+        )?;
+        let mut rows = stmt.query([])?;
+        for (id, place) in events {
+            let row = rows.next()?.expect("applied event");
+            assert_eq!(row.get::<_, String>("id")?, id);
+            assert_eq!(
+                row.get::<_, Option<String>>("primary_codex_id")?.as_deref(),
+                Some("person-1")
+            );
+            assert_eq!(
+                row.get::<_, Option<String>>("location_codex_id")?.as_deref(),
+                Some(place)
+            );
+            assert_eq!(row.get::<_, Option<i64>>("start_time")?, Some(15));
+            assert_eq!(row.get::<_, Option<i64>>("end_time")?, Some(16));
+            assert_eq!(row.get::<_, String>("start_granularity")?, "day");
+            assert_eq!(row.get::<_, String>("end_granularity")?, "day");
+            assert_eq!(row.get::<_, String>("precision")?, "exact");
+        }
+        assert!(rows.next()?.is_none());
+        Ok(())
+    })?;
+    assert_eq!(edge_count("application")?, expected_edges);
+    Ok(())
+}
+
+#[test]
 fn apply_commit_creates_three_events_atomically() {
     let db = migrated_db();
     insert_scene(&db, "scene-1", 3);
@@ -6549,6 +6660,66 @@ fn apply_commit_rejects_revision_payload_mismatch() {
 }
 
 #[test]
+fn chronicle_lists_surface_filter_and_unfiltered_compatibility() {
+    let db = migrated_db();
+    insert_scene(&db, "scene-1", 0);
+    let chronicle_payloads = [event_create_payload("event-chronicle", "Chronicle", "scene-1", 0)];
+    seed_approved_proposals(
+        &db,
+        "run-chronicle-list",
+        "set-chronicle-list",
+        &chronicle_payloads,
+    );
+    let d4_payloads = [event_create_payload("event-d4", "D4", "scene-1", 0)];
+    seed_approved_proposals(&db, "run-d4-list", "set-d4-list", &d4_payloads);
+    db.execute(
+        "UPDATE narrative_extraction_runs SET surface_path_id = 'd4.review' WHERE id = ?",
+        &[Value::String("run-d4-list".to_string())],
+        "run",
+    )
+    .expect("set D4 surface");
+
+    let list = |surface_path_id| {
+        narrative_extraction::narrative_extraction_list_resumable_runs(
+            &db,
+            ListResumableRunsPayload {
+                project_id: "project-1".to_string(),
+                surface_path_id,
+                limit: Some(20),
+            },
+        )
+        .expect("list resumable runs")
+    };
+    let chronicle_runs = list(Some("chronicle.extract".to_string()));
+    let chronicle_ids: Vec<&str> = chronicle_runs
+        .as_array()
+        .expect("chronicle array")
+        .iter()
+        .map(|row| row["runId"].as_str().expect("run id"))
+        .collect();
+    assert!(chronicle_ids.contains(&"run-chronicle-list"));
+    assert!(!chronicle_ids.contains(&"run-d4-list"));
+
+    let all_runs = narrative_extraction::narrative_extraction_list_resumable_runs(
+        &db,
+        ListResumableRunsPayload {
+            project_id: "project-1".to_string(),
+            surface_path_id: None,
+            limit: Some(20),
+        },
+    )
+    .expect("list all resumable runs");
+    let all_ids: Vec<&str> = all_runs
+        .as_array()
+        .expect("unfiltered array")
+        .iter()
+        .map(|row| row["runId"].as_str().expect("run id"))
+        .collect();
+    assert!(all_ids.contains(&"run-chronicle-list"));
+    assert!(all_ids.contains(&"run-d4-list"));
+}
+
+#[test]
 fn list_resumable_runs_excludes_applied_completed_runs() {
     let db = migrated_db();
     insert_scene(&db, "scene-1", 0);
@@ -7775,6 +7946,34 @@ mod commit_undo_after_restore {
             db,
             "SELECT COUNT(*) FROM events WHERE project_id = 'project-1'",
         )
+    }
+
+    #[test]
+    fn commit_redo_restores_event_date_origin() -> anyhow::Result<()> {
+        let db = prepared_db();
+        let applied = apply_current_chronicle_event(&db, "origin-run", "event", "Event");
+        let commit = applied["commitId"].as_str().unwrap();
+        let journal = applied["journalId"].as_str().unwrap();
+        undo(&db, commit, "origin-undo")?;
+        assert_eq!(event_count(&db), 0);
+        db.with_conn(|conn| {
+            assert_eq!(
+                conn.execute(
+                    "UPDATE narrative_commit_journals SET after_json = json_set(after_json,
+                        '$.entities[0].snapshot.eventData.dateOrigin', 'app-provisional')
+                     WHERE id = ?1 AND json_extract(after_json, '$.entities[0].entityId') = 'event'",
+                    [journal],
+                )?,
+                1
+            );
+            Ok(())
+        })?;
+        redo(&db, commit, "origin-redo")?;
+        assert_eq!(
+            scalar(&db, "SELECT COUNT(*) FROM events WHERE id = 'event' AND date_origin = 'app-provisional'"),
+            1
+        );
+        Ok(())
     }
 
     #[test]

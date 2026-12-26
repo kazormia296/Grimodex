@@ -60,7 +60,9 @@ describe("narrative maintenance Change Feed schema (SCHEMA 22)", () => {
     // Keep this exact guard so each bump revisits the assertions below.
     // SCHEMA 55 は Codex の自前 FTS と dirty 表を追加する。
     // SCHEMA 56 は Native 専用の状態履歴と写しを追加する。
-    expect(contractJson.schemaVersion).toBe(56);
+    // SCHEMA 57 は Native 専用の Codex 文脈の文と消去の印を追加する。
+    // SCHEMA 58 は出来事の日付の由来と、時間軸が未確定の組を追加する。
+    expect(contractJson.schemaVersion).toBe(58);
     expect(
       contractJson.tables.narrative_change_transactions.columns
         .source_change_event_uid,

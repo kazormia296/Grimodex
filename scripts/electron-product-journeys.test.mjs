@@ -5998,6 +5998,100 @@ test("product journey harness closes Electron when firstWindow fails", async (t)
   ]);
 });
 
+test("journey close timeout only includes framed close-veto lines from this launch", async (t) => {
+  const stderr = new EventEmitter();
+  const childProcess = childProcessStub({ stderr });
+  const veto = "[close-veto] event=reply-late phase=request elapsedMs=1843";
+  const { harness, app, page } = createActiveLaneHarness({
+    childProcess,
+    closeApp: (app, page, phase, options) =>
+      closeElectronAppWithDiagnostics(app, page, phase, {
+        ...options,
+        timeoutMs: 5,
+        processExitGraceMs: 5,
+      }),
+  });
+  t.after(() => harness.dispose({ success: true }));
+  app.close = async () => {
+    stderr.emit("data", "[close-veto] event=issued\n");
+    stderr.emit("end");
+    childProcess.exitCode = 0;
+    childProcess.emit("exit");
+  };
+  await harness.launch("write");
+  await harness.close(app, page, "write");
+  childProcess.exitCode = null;
+  await harness.launch("restart");
+  app.close = () => {
+    stderr.emit("data", "unrelated\n[close-ve");
+    stderr.emit("data", `to] event=dialog-open\n${veto}\nother\n`);
+    return new Promise(() => {});
+  };
+  try {
+    await assert.rejects(harness.close(app, page, "restart"), (error) => {
+      const prefix = "restart app close timed out: ";
+      assert.ok(error.message.startsWith(prefix));
+      assert.deepEqual(
+        JSON.parse(error.message.slice(prefix.length)).closeVetoLines,
+        ["[close-veto] event=dialog-open", veto],
+      );
+      return true;
+    });
+  } finally {
+    stderr.emit("end");
+    childProcess.exitCode = 0;
+    childProcess.emit("exit");
+  }
+});
+
+for (const skip of [true, false]) {
+  test(`journey pre-close screenshot records ${skip ? "skipped" : "timeout"} without blocking close`, async (t) => {
+    const key = "GRIMODEX_PRODUCT_JOURNEY_SKIP_PRE_CLOSE_SCREENSHOT";
+    const { env } = globalThis.process;
+    const previous = env[key];
+    if (skip) env[key] = "1";
+    else delete env[key];
+    t.after(() => {
+      if (previous === undefined) delete env[key];
+      else env[key] = previous;
+    });
+    const artifactRoot = await mkdtemp(path.join(os.tmpdir(), "pre-close-"));
+    const events = [];
+    const { harness, app, page } = createActiveLaneHarness({
+      artifactRoot,
+      childProcess: childProcessStub(),
+      closeApp: async () => events.push("close"),
+    });
+    t.after(async () => {
+      await harness.dispose({ success: true });
+      await rm(artifactRoot, { recursive: true, force: true });
+    });
+    page.screenshot = () => {
+      events.push("screenshot");
+      return new Promise(() => {});
+    };
+    await harness.launch("restart");
+    await harness.close(app, page, "restart");
+    assert.deepEqual(events, skip ? ["close"] : ["screenshot", "close"]);
+    await harness.captureFailureArtifact("restart");
+    const timeline = JSON.parse(
+      await readFile(
+        path.join(
+          artifactRoot,
+          "restart/runtime/diagnostics/authority-timeline.json",
+        ),
+        "utf8",
+      ),
+    );
+    const shots = timeline.filter((e) => e.event === "pre-close-screenshot");
+    assert.equal(shots.length, 1);
+    assert.equal(shots[0].phase, "restart");
+    assert.equal(shots[0].status, skip ? "skipped" : "timeout");
+    assert.equal(shots[0].completedWithinTimeout, false);
+    assert.ok(Number.isFinite(shots[0].elapsedMs));
+  });
+}
+
 test("product journey harness retains the renderer screenshot before close", async (t) => {
   const artifactRoot = await mkdtemp(
     path.join(os.tmpdir(), "grimodex-product-artifacts-"),
@@ -6075,6 +6169,11 @@ test("product journey harness retains the renderer screenshot before close", asy
       "utf8",
     ),
   );
+  const shots = timeline.filter((e) => e.event === "pre-close-screenshot");
+  assert.equal(shots.length, 1);
+  assert.equal(shots[0].status, "completed");
+  assert.equal(shots[0].completedWithinTimeout, true);
+  assert.ok(shots[0].elapsedMs >= 0);
   assert.ok(
     timeline.some(
       (event) =>
@@ -6578,7 +6677,7 @@ test("expired default Ubuntu Xvfb allowances leave every error unallowed", async
   });
   t.after(() => rm(harness.tmpRoot, { recursive: true, force: true }));
 
-  assert.equal(MAIN_PROCESS_NOISE_ALLOWLIST.length, 4);
+  assert.equal(MAIN_PROCESS_NOISE_ALLOWLIST.length, 5);
   assert.ok(
     MAIN_PROCESS_NOISE_ALLOWLIST.every(
       (allowance) =>
@@ -6612,6 +6711,107 @@ test("expired default Ubuntu Xvfb allowances leave every error unallowed", async
     })),
     mainMessages.map((message) => ({ phase: "configure", message })),
   );
+});
+
+test("GTK dialog handler line is allowed only up to the dialogs opened in the same phase", async (t) => {
+  const phase = "chronicle-extract-edit-approve-apply-reopen/reopen";
+  const allowance = MAIN_PROCESS_NOISE_ALLOWLIST.find(
+    ({ id }) => id === "electron-gtk-message-box-handler",
+  );
+  assert.equal(allowance.expiresOn, "2027-03-31");
+  assert.match(allowance.reason, /Electron 43\.8\.3 の GTK の確認窓/);
+  assert.deepEqual(
+    MAIN_PROCESS_NOISE_ALLOWLIST.filter(({ phases }) =>
+      phases.includes(phase),
+    ).map(({ id }) => id),
+    [allowance.id],
+  );
+  const opened =
+    "[close-veto] event=dialog-open requestId=1 phase=request elapsedMs=2001\n";
+  const gtk =
+    "[1263732:1224/110607.474256:ERROR:content/browser/browser_main_loop.cc:276] GLib-GObject: ../glib/gobject/gsignal.c:2723: instance '0x3dc000b50c0' has no handler with id '3414'\n";
+  const otherBuild =
+    "[77:0101/000000.000001:ERROR:content/browser/browser_main_loop.cc:9] GLib-GObject: gsignal.c:2685: instance '0x55d0a1b2c3d4' has no handler with id '7'\n";
+  for (const { name, earlier, lines, unallowed } of [
+    {
+      name: "one line per opened dialog",
+      lines: [opened, gtk, opened, otherBuild],
+      unallowed: [],
+    },
+    {
+      name: "dialog opened after the close was issued",
+      lines: [
+        "[close-veto] event=dialog-open requestId=1 elapsedMs=1500\n",
+        gtk,
+      ],
+      unallowed: [],
+    },
+    { name: "no opened dialog", lines: [gtk], unallowed: [gtk] },
+    {
+      name: "dialog opened in another phase",
+      earlier: [opened],
+      lines: [gtk],
+      unallowed: [gtk],
+    },
+    {
+      name: "more lines than opened dialogs",
+      lines: [opened, gtk, otherBuild],
+      unallowed: [otherBuild],
+    },
+  ].map((entry) => ({ earlier: [], ...entry }))) {
+    await t.test(name, async (t) => {
+      t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-24") });
+      const artifactRoot = await mkdtemp(
+        path.join(os.tmpdir(), "gtk-dialog-boundary-"),
+      );
+      t.after(() => rm(artifactRoot, { recursive: true, force: true }));
+      let mainStderr;
+      const page = {
+        isClosed: () => false,
+        on: () => undefined,
+        waitForFunction: async () => undefined,
+        screenshot: async () => undefined,
+      };
+      const harness = createProductJourneyHarness({
+        artifactRoot,
+        mainCjs: "/tmp/fake-main.cjs",
+        electronBin: "/tmp/fake-electron",
+        electronLauncher: {
+          launch: async () => {
+            mainStderr = new EventEmitter();
+            const stderr = mainStderr;
+            return {
+              firstWindow: async () => page,
+              process: () => childProcessStub({ stderr }),
+            };
+          },
+        },
+        closeApp: async () => {
+          mainStderr.emit("end");
+        },
+      });
+      t.after(() => rm(harness.tmpRoot, { recursive: true, force: true }));
+      for (const [launchPhase, messages] of [
+        ["configure", earlier],
+        [phase, lines],
+      ]) {
+        const launched = await harness.launch(launchPhase);
+        for (const message of messages) mainStderr.emit("data", message);
+        await harness.close(launched.app, launched.page, launchPhase);
+      }
+
+      const error = await harness.finalizeDiagnostics().then(
+        () => null,
+        (cause) => cause,
+      );
+      assert.deepEqual(
+        (error?.diagnostics.unallowedMainErrors ?? []).map(
+          ({ message }) => message,
+        ),
+        unallowed,
+      );
+    });
+  }
 });
 
 test("restore reload ProduceSkia warning has no allowance in any phase", async (t) => {

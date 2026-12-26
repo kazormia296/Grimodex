@@ -146,6 +146,39 @@ describe("captureSceneDeletion", () => {
     expect(options).toEqual({ tempId: "tmp-1" });
   });
 
+  it.each(['[ {"content":null} ]', "[null]"])(
+    "本文が空でも未配置ビートの配列 %s を控える",
+    (beats) => {
+      captureSceneDeletion({
+        projectId: "p",
+        node: makeNode(),
+        content: "",
+        beats,
+        folderHintName: null,
+        tempId: "beats-only",
+      });
+      expect(enqueueSpy.mock.calls[0]?.[0].payload).toMatchObject({
+        body: "{}",
+        beats,
+      });
+    },
+  );
+
+  it.each(["[]", "not-json", "{}", "null"])(
+    "本文が空で未配置ビートが %s なら記録を見送る",
+    (beats) => {
+      captureSceneDeletion({
+        projectId: "p",
+        node: makeNode(),
+        content: "{}",
+        beats,
+        folderHintName: null,
+        tempId: "empty",
+      });
+      expect(enqueueSpy).not.toHaveBeenCalled();
+    },
+  );
+
   it("title が空のときは body プレビューを previewText に使う", () => {
     const content = JSON.stringify({
       type: "doc",
@@ -189,12 +222,28 @@ describe("captureCodexDeletion", () => {
   it("空段落の概要と空の本文ならゴミ箱に入れない", () => {
     captureCodexDeletion({
       projectId: "p",
-      entry: makeCodex({ summary: summaryDocFromPlain(""), content: "{}" }),
+      entry: makeCodex({
+        summary: summaryDocFromPlain(""),
+        content: "{}",
+        readings: "{}",
+      }),
       categoryLabel: null,
       iconName: null,
       tempId: "tmp-cx",
     });
     expect(enqueueSpy).not.toHaveBeenCalled();
+  });
+
+  it("概要と本文が空でも読みがあれば記録する", () => {
+    const readings = '{"ミレー":["みれー"]}';
+    captureCodexDeletion({
+      projectId: "p",
+      entry: makeCodex({ summary: null, readings }),
+      categoryLabel: null,
+      iconName: null,
+      tempId: "tmp-cx",
+    });
+    expect(enqueueSpy.mock.calls[0]?.[0].payload).toMatchObject({ readings });
   });
 
   it("概要のラベルは平文にし、payload には保存値を残す", () => {
@@ -644,6 +693,7 @@ describe("ゴミ箱の記録に Codex のフェーズを残す", () => {
     ];
     captureCodexDeletion({ ...base, entry: makeCodex(), phases });
     expect(payloadOf().phases).toStrictEqual(phases);
+    expect(payloadOf()).not.toHaveProperty("stickiesUnreadable");
     expect(payloadOf()).not.toHaveProperty("phasesUnreadable");
   });
 
@@ -678,6 +728,19 @@ describe("ゴミ箱の記録に Codex のフェーズを残す", () => {
     captureCodexDeletion({ ...base, entry: blank(), phases: "unreadable" });
     expect(enqueueSpy).toHaveBeenCalledTimes(1);
     expect(payloadOf().phasesUnreadable).toBe(true);
+  });
+
+  it("付箋の読み取り不可の印だけでも記録する", () => {
+    captureCodexDeletion({
+      ...base,
+      entry: blank(),
+      phases: [],
+      stickies: [],
+      stickiesUnreadable: true,
+    });
+    expect(enqueueSpy).toHaveBeenCalledTimes(1);
+    expect(payloadOf().stickiesUnreadable).toBe(true);
+    expect(payloadOf()).not.toHaveProperty("stickies");
   });
 
   it("本文と概要が空で、フェーズが 0 件なら保存しない（今まで通り）", () => {

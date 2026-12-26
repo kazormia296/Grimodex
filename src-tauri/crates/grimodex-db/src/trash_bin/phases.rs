@@ -68,6 +68,9 @@ pub(super) fn restore_in_tx(
     payload: &Value,
     broken_links: &mut Vec<String>,
 ) -> anyhow::Result<Vec<NarrativeChangeEventInput>> {
+    if payload.get("stickiesUnreadable").and_then(Value::as_bool) == Some(true) {
+        add_broken_link(broken_links, "stickies");
+    }
     let Some(phases) = payload.get("phases").and_then(Value::as_array) else {
         return Ok(Vec::new());
     };

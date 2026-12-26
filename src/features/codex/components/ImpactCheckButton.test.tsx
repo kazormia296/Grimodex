@@ -73,7 +73,7 @@ const baseline: CodexSnapshot = {
   aliases: [],
   summary: "15歳。",
   contentPlain: "町に住む。",
-  details: [{ name: "年齢", value: "15" }],
+  details: [{ definitionId: "def-年齢", name: "年齢", value: "15" }],
   phases: [],
 };
 
@@ -83,6 +83,7 @@ function built(
 ) {
   return {
     snapshot,
+    includedDetails: new Map([["def-年齢", "年齢"]]),
     projectId: "p1",
     entryType: "character",
     entryName: snapshot.name,
@@ -94,6 +95,8 @@ function built(
     // CodexSnapshotResult は contextMode・hasRestrictedPhases が必須（#1048）。既定は公開・制限なし。
     contextMode: "mentioned",
     hasRestrictedPhases: false,
+    summaryUnreadable: false,
+    unreadablePhaseSummaryIds: new Set<string>(),
     ...extra,
   };
 }
@@ -101,7 +104,7 @@ function built(
 const twoChanges: CodexSnapshot = {
   ...baseline,
   summary: "17歳。",
-  details: [{ name: "年齢", value: "17" }],
+  details: [{ definitionId: "def-年齢", name: "年齢", value: "17" }],
 };
 
 function arrange(

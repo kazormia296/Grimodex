@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { renderHook, act, cleanup, waitFor } from "@testing-library/react";
+import { usePostEffectRunStore } from "@/features/post-effect/runStore";
 import type { PostEffectRun } from "@/features/post-effect/types";
 
 // api をモックして IPC を切り離す。
@@ -49,6 +50,7 @@ function mockOneCompletedPerEffect(): void {
 beforeEach(() => {
   vi.clearAllMocks();
   useTreeStore.setState({ projectId: "p1" });
+  usePostEffectRunStore.setState({ runs: {} });
 });
 
 afterEach(() => cleanup());
@@ -73,6 +75,85 @@ describe("useEffectLastRuns", () => {
     }
     // 生のまま 8 キー（consistency 系を畳まない）
     expect(Object.keys(result.current.lastRuns)).toHaveLength(8);
+  });
+
+  it("整合性の失敗行も返し、最終完了日時は完了行から選ぶ", async () => {
+    const done = makeRun({ effectType: "consistency" });
+    const failed = makeRun({
+      id: "run-2",
+      effectType: "consistency",
+      status: "failed",
+      startedAt: "2026-07-06T00:02:00.000Z",
+      completedAt: "2026-07-06T00:03:00.000Z",
+    });
+    const intra = makeRun({
+      id: "run-3",
+      effectType: "intra_scene_consistency",
+    });
+    listPostEffectRuns.mockImplementation(async ({ effectType }) => {
+      if (effectType === "consistency") return [failed, done];
+      if (effectType === "intra_scene_consistency") return [intra];
+      return [makeRun({ effectType })];
+    });
+    const { result } = renderHook(() => useEffectLastRuns());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.consistencyRuns).toEqual([failed, done, intra]);
+    expect(result.current.lastRuns.consistency).toBe(done.completedAt);
+    expect(listPostEffectRuns).toHaveBeenCalledTimes(8);
+  });
+
+  it("影響の部分失敗もタイルに返し、最終完了日時は変えない", async () => {
+    const done = makeRun({ effectType: "impact_review" });
+    const failed = makeRun({
+      id: "run-2",
+      effectType: "impact_review",
+      status: "failed",
+      startedAt: "2026-07-06T00:02:00.000Z",
+      completedAt: "2026-07-06T00:03:00.000Z",
+    });
+    listPostEffectRuns.mockImplementation(async ({ effectType }) =>
+      effectType === "impact_review" ? [failed, done] : [],
+    );
+    const { result } = renderHook(() => useEffectLastRuns());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.impactRuns).toEqual([failed, done]);
+    expect(result.current.lastRuns.impact_review).toBe(done.completedAt);
+    expect(result.current.consistencyRuns).toEqual([]);
+  });
+
+  it("部分失敗から履歴の再取得まで古い影響の完了行を戻さない", async () => {
+    mockOneCompletedPerEffect();
+    const { result } = renderHook(() => useEffectLastRuns());
+    await waitFor(() => expect(result.current.impactRuns).toHaveLength(1));
+    // 失敗前に開始した再取得が、終端の通知より遅く返る。
+    act(() => result.current.refresh());
+    const store = usePostEffectRunStore.getState();
+    act(() => {
+      store.begin({
+        runId: "impact-2",
+        projectId: "p1",
+        effectType: "impact_review",
+        scopeType: "project",
+        scopeTargetId: null,
+      });
+      store.complete("impact-2", 0, "1/2");
+    });
+    expect(result.current.impactRuns).toEqual([]);
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.impactRuns).toEqual([]);
+    expect(listPostEffectRuns).toHaveBeenCalledTimes(16);
+    act(() => result.current.refresh());
+    await waitFor(() => expect(result.current.impactRuns).toHaveLength(1));
+  });
+
+  it("入力鍵が null の整合性チェックも完了日時を表示する", async () => {
+    const run = makeRun({ effectType: "consistency", inputHash: null });
+    listPostEffectRuns.mockImplementation(async ({ effectType }) =>
+      effectType === "consistency" ? [run] : [],
+    );
+    const { result } = renderHook(() => useEffectLastRuns());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.lastRuns.consistency).toBe(run.completedAt);
   });
 
   it("completed 以外が混ざる配列では最初の completed の completedAt を選ぶ", async () => {

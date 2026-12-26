@@ -66,6 +66,19 @@ function entries(backend, workspace) {
       backend.nir1EvidenceQualify(
         ...withIdentity(["owner-1", "navigation-1"], identity),
       ),
+    nir1_entity_relation_bulk_review_list: (identity) =>
+      backend.nir1EntityRelationBulkReviewList(
+        ...withIdentity(
+          [
+            workspaceRequest(workspace, {
+              projectId: "no-project",
+              cursor: null,
+              limit: 1,
+            }),
+          ],
+          identity,
+        ),
+      ),
     nir1_entity_relation_revision_read: (identity) =>
       backend.nir1EntityRelationRevisionRead(
         ...withIdentity(
@@ -111,6 +124,13 @@ function entries(backend, workspace) {
               entityId: "no-entity",
             }),
           ],
+          identity,
+        ),
+      ),
+    chronicle_temporal_inputs_read: (identity) =>
+      backend.chronicleTemporalInputsRead(
+        ...withIdentity(
+          [workspaceRequest(workspace, { projectId: "no-project" })],
           identity,
         ),
       ),
@@ -176,10 +196,12 @@ const COMMANDS = [
   "related_scenes_continue",
   "related_scenes_graph_continue",
   "nir1_evidence_qualify",
+  "nir1_entity_relation_bulk_review_list",
   "nir1_entity_relation_revision_read",
   "nir1_entity_relation_approved_codex_filter",
   "nir1_entity_relation_revision_read_current",
   "nir1_entity_relation_revision_restore",
+  "chronicle_temporal_inputs_read",
   "narrative_scene_scope_read",
   "narrative_scene_scope_update",
   "narrative_scene_scope_registry_update",
@@ -307,6 +329,79 @@ test("restricted: the registered identity of the active workspace is admitted", 
   }
 });
 
+test("制限中は登録された作業場の年表の入力だけを読める", async () => {
+  const rig = await restrictedRig("chronicle");
+  try {
+    const projectId = "default-project";
+    const sceneId = "scene";
+    const created = JSON.parse(
+      await rig.backend.treeNodeCreate({
+        requestId: "create",
+        sessionId: "session",
+        eventUid: "event",
+        origin: "human",
+        authorityRoute: "human-direct",
+        caller: "manual-wrapper",
+        controls: [
+          "runtime-policy",
+          "actor-context",
+          "typed-writer",
+          "occ",
+          "change-event",
+          "change-feed",
+        ],
+        provenance: null,
+        writesAuthorityProtectedField: false,
+        originalTransactionId: null,
+        undoJournalId: null,
+        id: sceneId,
+        projectId,
+        parentId: null,
+        nodeType: "scene",
+        title: "Scene",
+        sortOrder: "a0",
+      }),
+    );
+    const request = workspaceRequest(rig.workspace, { projectId });
+    const scope = JSON.parse(
+      await rig.backend.narrativeSceneScopeRead(
+        { ...request, sceneId },
+        rig.wire,
+      ),
+    );
+    const read = (args) =>
+      rig.backend.chronicleTemporalInputsRead(args, rig.wire);
+    assert.deepEqual(JSON.parse(await read(request)), {
+      projectId,
+      calendar: null,
+      events: [],
+      scenes: [
+        {
+          sceneId,
+          storyTimeOrder: null,
+          queryIdentity: scope.binding.queryIdentity,
+          chronicleStartTime: null,
+          chronicleStartMinute: null,
+          chronicleStartGranularity: "none",
+          chronicleEndTime: null,
+          chronicleEndMinute: null,
+          chronicleEndGranularity: "none",
+          chroniclePrecision: "exact",
+          version: created.version,
+          updatedAt: created.updatedAt,
+        },
+      ],
+    });
+    await assert.rejects(
+      read({ ...request, expectedWorkspacePath: rig.root }),
+      /NEX_CHRONICLE_WORKSPACE_AUTHORITY_CHANGED/,
+    );
+    await assert.rejects(read({ ...request, sceneId }), /unknown field/);
+  } finally {
+    await rig.close();
+  }
+});
+
 test("restricted: a refusal names no owner, ticket or identity", async () => {
   const rig = await restrictedRig("leak");
   try {
@@ -353,6 +448,45 @@ test("restricted: a workspace switch revokes the identity before the next call",
         ),
         DENIED,
         command,
+      );
+    }
+  } finally {
+    await rig.close();
+  }
+});
+
+test("relation review pages require exact fields and the active workspace", async () => {
+  const rig = await restrictedRig("review-page");
+  try {
+    const other = join(rig.root, "other");
+    mkdirSync(other);
+    const request = workspaceRequest(rig.workspace, {
+      projectId: "default-project",
+      cursor: null,
+      limit: 50,
+    });
+    await assert.rejects(
+      rig.backend.nir1EntityRelationBulkReviewList(
+        workspaceRequest(rig.workspace, {
+          projectId: "default-project",
+          limit: 1,
+        }),
+        rig.wire,
+      ),
+    );
+    for (const override of [
+      { extra: true },
+      { projectId: " " },
+      { cursor: "" },
+      { limit: 0 },
+      { limit: 51 },
+      { expectedWorkspacePath: other },
+    ]) {
+      await assert.rejects(
+        rig.backend.nir1EntityRelationBulkReviewList(
+          { ...request, ...override },
+          rig.wire,
+        ),
       );
     }
   } finally {

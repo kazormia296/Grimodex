@@ -86,7 +86,10 @@ vi.mock("./api", () => ({
 
 // 付箋の読み戻し自体は ownerStickyMemory.test.ts。ここでは呼ぶ順序だけを見る。
 const stickyMemory = vi.hoisted(() => ({
-  capture: vi.fn(async (_id: string, _keys: unknown) => undefined),
+  capture: vi.fn(async (_id: string, keys: unknown) => {
+    await keys;
+  }),
+  rememberDeleted: vi.fn(),
   restore: vi.fn(async (_id: string, _remap?: unknown) => undefined),
   captured: vi.fn((_id: string): unknown[] => []),
 }));
@@ -97,16 +100,18 @@ vi.mock(
     createOwnerStickyMemory: () => stickyMemory,
   }),
 );
-vi.mock("./codexStickyKeys", () => ({
-  codexStickyKeys: vi.fn(async (id: string) => [
-    { kind: "codex", id, phaseId: null },
-  ]),
+const stickyKeys = vi.hoisted(() =>
+  vi.fn(
+    async (id: string): Promise<unknown> => [
+      { kind: "codex", id, phaseId: null },
+    ],
+  ),
+);
+vi.mock("./codexStickyKeys", () => ({ codexStickyKeys: stickyKeys }));
+const readCodexPhasesForTrash = vi.hoisted(() => vi.fn());
+vi.mock("@/features/trash-bin/codexPhaseSnapshot", () => ({
+  readCodexPhasesForTrash,
 }));
-// フェーズの読み取り自体は codexPhaseSnapshot.test.ts。ここでは呼ぶ順序と渡し先だけを見る。
-const phaseSnapshot = vi.hoisted(() => ({
-  readCodexPhasesForTrash: vi.fn(async (_id: string): Promise<unknown> => []),
-}));
-vi.mock("@/features/trash-bin/codexPhaseSnapshot", () => phaseSnapshot);
 vi.mock("@/features/trash-bin/captureHooks", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("@/features/trash-bin/captureHooks")>();
@@ -593,7 +598,35 @@ describe("codexStore", () => {
   });
 
   describe("update", () => {
+    it("一覧の行から続けて変更すると保存した版で次の変更を送る", async () => {
+      const first = { ...mockEntry, version: 4 };
+      useCodexStore.setState({ entries: [first] });
+      mockUpdateCodexEntry
+        .mockResolvedValueOnce({ ...first, name: "改名", version: 5 })
+        .mockResolvedValueOnce({ ...first, name: "再改名", version: 6 });
+      const { update } = useCodexStore.getState();
+      expect(await update(first.id, { name: "改名" })).toEqual({
+        persisted: true,
+        version: 5,
+      });
+      expect(await update(first.id, { name: "再改名" })).toEqual({
+        persisted: true,
+        version: 6,
+      });
+      expect(
+        mockUpdateCodexEntry.mock.calls.map((call) => call[3]?.baseVersion),
+      ).toEqual([4, 5]);
+    });
+
+    it("行と指定版がなければ更新しない", async () => {
+      expect(
+        await useCodexStore.getState().update(mockEntry.id, { name: "改名" }),
+      ).toEqual({ persisted: false });
+      expect(mockUpdateCodexEntry).not.toHaveBeenCalled();
+    });
+
     it("calls updateCodexEntry with the given data", async () => {
+      useCodexStore.setState({ entries: [mockEntry] });
       const updated = { ...mockEntry, name: "アリス改" };
       mockUpdateCodexEntry.mockResolvedValue(updated);
 
@@ -605,6 +638,7 @@ describe("codexStore", () => {
         {
           name: "アリス改",
         },
+        { baseVersion: mockEntry.version },
       );
     });
 
@@ -738,13 +772,16 @@ describe("codexStore", () => {
     it("keeps a filtered-out selected entry current after a structural edit", async () => {
       useCodexStore.setState({
         entries: [],
-        selectedEntry: mockEntry,
+        selectedEntry: { ...mockEntry, version: 8 },
       });
-      const updated = { ...mockEntry, type: "location" };
+      const updated = { ...mockEntry, type: "location", version: 9 };
       mockUpdateCodexEntry.mockResolvedValue(updated);
 
       await useCodexStore.getState().update("codex-1", { type: "location" });
 
+      expect(mockUpdateCodexEntry.mock.lastCall?.[3]).toEqual({
+        baseVersion: 8,
+      });
       expect(useCodexStore.getState().entries).toEqual([]);
       expect(useCodexStore.getState().selectedEntry).toEqual(updated);
     });
@@ -767,6 +804,7 @@ describe("codexStore", () => {
     it("基本設定の露出モードだけを変更しても作品全体の補完候補に反映する", async () => {
       useCodexStore.setState({
         completionTargets: [completionTarget(mockEntry)],
+        selectedEntry: mockEntry,
       });
       const updated = { ...mockEntry, contextMode: "hidden" };
       mockUpdateCodexEntry.mockResolvedValue(updated);
@@ -781,6 +819,7 @@ describe("codexStore", () => {
         {
           contextMode: "hidden",
         },
+        { baseVersion: mockEntry.version },
       );
       expect(useCodexStore.getState().completionTargets[0]).toHaveProperty(
         "contextMode",
@@ -789,6 +828,7 @@ describe("codexStore", () => {
     });
 
     it("supports updating content field", async () => {
+      useCodexStore.setState({ entries: [mockEntry] });
       const updated = { ...mockEntry, content: '{"type":"doc","content":[]}' };
       mockUpdateCodexEntry.mockResolvedValue(updated);
 
@@ -802,10 +842,12 @@ describe("codexStore", () => {
         {
           content: '{"type":"doc","content":[]}',
         },
+        { baseVersion: mockEntry.version },
       );
     });
 
     it("supports updating aliases field", async () => {
+      useCodexStore.setState({ entries: [mockEntry] });
       const updated = { ...mockEntry, aliases: '["エララ","the apprentice"]' };
       mockUpdateCodexEntry.mockResolvedValue(updated);
 
@@ -819,6 +861,7 @@ describe("codexStore", () => {
         {
           aliases: '["エララ","the apprentice"]',
         },
+        { baseVersion: mockEntry.version },
       );
     });
   });
@@ -882,6 +925,57 @@ describe("codexStore", () => {
         saveEntry(mockEntry.id, { type: "location" }, seen),
       ).resolves.toEqual({ status: "failed" });
       expect(mockGetCodexEntry).not.toHaveBeenCalled();
+      expect(mockUpdateCodexEntry).not.toHaveBeenCalled();
+    });
+
+    const markedSummary = (source: string) =>
+      JSON.stringify({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              {
+                type: "text",
+                text: "甲乙",
+                marks: [{ type: "authorship", attrs: { source } }],
+              },
+            ],
+          },
+        ],
+      });
+    const latestRow = {
+      ...mockEntry,
+      version: 5,
+      summary: markedSummary("ai"),
+    };
+
+    it("保持では、本文が同じで出典の印だけが違う文書の概要も書く", async () => {
+      const summary = markedSummary("human");
+      mockGetCodexEntry.mockResolvedValueOnce(latestRow);
+      mockUpdateCodexEntry.mockResolvedValueOnce({
+        ...latestRow,
+        summary,
+        version: 6,
+      });
+      await saveEntry(mockEntry.id, { summary }, latestRow, true);
+      expect(mockUpdateCodexEntry).toHaveBeenCalledWith(
+        "default-project",
+        mockEntry.id,
+        { summary },
+        { baseVersion: 5, preexistingDraft: true },
+      );
+    });
+
+    it("保持では、平文だけの下書きが保存先と同じ本文なら、印の違いと見ずに書かない", async () => {
+      mockGetCodexEntry.mockResolvedValueOnce(latestRow);
+      const { version, type, summary } = latestRow;
+      await expect(
+        saveEntry(mockEntry.id, { summary: "甲乙" }, latestRow, true),
+      ).resolves.toEqual({
+        status: "saved",
+        seen: { version, type, summary },
+      });
       expect(mockUpdateCodexEntry).not.toHaveBeenCalled();
     });
 
@@ -1557,7 +1651,7 @@ describe("codexStore", () => {
       await useCodexStore.getState().update("codex-1", { name: "B" });
 
       let releasePhases!: (phases: unknown) => void;
-      phaseSnapshot.readCodexPhasesForTrash.mockImplementationOnce(
+      stickyKeys.mockImplementationOnce(
         () => new Promise((resolve) => (releasePhases = resolve)),
       );
       mockDeleteCodexEntry.mockImplementationOnce(async () => {
@@ -1567,9 +1661,7 @@ describe("codexStore", () => {
       mockListCodexEntries.mockResolvedValueOnce([]);
       const removing = useCodexStore.getState().remove("codex-1");
       await vi.waitFor(() =>
-        expect(phaseSnapshot.readCodexPhasesForTrash).toHaveBeenCalledWith(
-          "codex-1",
-        ),
+        expect(stickyKeys).toHaveBeenCalledWith("codex-1"),
       );
 
       await replay("undo");
@@ -1842,6 +1934,7 @@ describe("codexStore", () => {
       expect(mockDeleteCodexEntry).toHaveBeenCalledWith(
         "default-project",
         "codex-1",
+        { baseVersion: mockEntry.version },
       );
     });
   });
@@ -1927,31 +2020,45 @@ describe("codexStore", () => {
   });
 
   describe("phases kept for the Trash record", () => {
-    it("reads the phases before the delete and passes them to the Trash record", async () => {
-      const phases = [{ id: "phase-1", contextModeOverride: "hidden" }];
-      phaseSnapshot.readCodexPhasesForTrash.mockResolvedValueOnce(phases);
+    it("付箋の対象を先に調べ、削除時の段階をゴミ箱に渡す", async () => {
+      const phases = [
+        {
+          id: "phase-1",
+          entryId: mockEntry.id,
+          anchorNodeId: null,
+          label: "後半",
+          summaryOverride: null,
+          contentOverride: null,
+          contextModeOverride: "hidden",
+          createdAt: mockEntry.createdAt,
+          updatedAt: mockEntry.updatedAt,
+          version: 2,
+          detailOverrides: [],
+        },
+      ];
       useCodexStore.setState({ entries: [mockEntry] });
-      mockDeleteCodexEntry.mockResolvedValue(TEST_WRITE_RECEIPT);
+      mockDeleteCodexEntry.mockResolvedValue({
+        ...TEST_WRITE_RECEIPT,
+        deletedPhases: phases,
+      });
       mockListCodexEntries.mockResolvedValue([]);
 
       await useCodexStore.getState().remove("codex-1");
 
-      expect(phaseSnapshot.readCodexPhasesForTrash).toHaveBeenCalledWith(
-        "codex-1",
-      );
-      // 削除してからでは、フェーズ（hidden を含む）は CASCADE で消えている。
-      expect(order(phaseSnapshot.readCodexPhasesForTrash)).toBeLessThan(
-        order(mockDeleteCodexEntry),
-      );
+      expect(stickyKeys).toHaveBeenCalledWith("codex-1");
+      expect(order(stickyKeys)).toBeLessThan(order(mockDeleteCodexEntry));
+      expect(readCodexPhasesForTrash).not.toHaveBeenCalled();
       expect(captureCodexDeletion).toHaveBeenLastCalledWith(
         expect.objectContaining({ phases }),
       );
     });
 
     it("passes 'unreadable' through, so the record can restore the entry as hidden", async () => {
-      phaseSnapshot.readCodexPhasesForTrash.mockResolvedValueOnce("unreadable");
       useCodexStore.setState({ entries: [mockEntry] });
-      mockDeleteCodexEntry.mockResolvedValue(TEST_WRITE_RECEIPT);
+      mockDeleteCodexEntry.mockResolvedValue({
+        ...TEST_WRITE_RECEIPT,
+        deletedPhases: "unreadable",
+      });
       mockListCodexEntries.mockResolvedValue([]);
 
       await useCodexStore.getState().remove("codex-1");
@@ -1970,7 +2077,8 @@ describe("codexStore", () => {
 
         await useCodexStore.getState().remove("codex-1");
 
-        expect(phaseSnapshot.readCodexPhasesForTrash).not.toHaveBeenCalled();
+        expect(stickyKeys).not.toHaveBeenCalled();
+        expect(readCodexPhasesForTrash).not.toHaveBeenCalled();
         expect(captureCodexDeletion).not.toHaveBeenCalled();
       } finally {
         useGlobalHistoryStore.setState({ isReplaying: false });

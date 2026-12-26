@@ -764,6 +764,8 @@ describe("useChatStore", () => {
     __resetDynamicModelCapsForTests();
     vi.clearAllMocks();
     mockListAiModels.mockResolvedValue([]);
+    // 再生成の保存は、元の user 行が DB にあるかを一覧で確かめる。
+    mockListMessages.mockResolvedValue([]);
     setCurrentImeWorkspaceIdentity({
       path: "/workspace/chat-store-test",
       openRevision: 1,
@@ -2471,6 +2473,7 @@ describe("useChatStore", () => {
         expect(useChatStore.getState().messages).toEqual([msg1, msg2]);
         expect(sendMessage).toHaveBeenCalledWith("こんにちは", undefined, {
           _replaceAssistantMessageId: msg2.id,
+          _sourceUserMessage: msg1,
         });
         expect(chatApi.deleteMessage).not.toHaveBeenCalled();
       } finally {
@@ -8501,6 +8504,108 @@ describe("useChatStore", () => {
         );
         mockStreamResponse("新しい回答");
       };
+
+      const writeRow: ChatMessage = {
+        ...makeMessage("assistant", "", "stopped-write"),
+        metadata: JSON.stringify({
+          stopped: true,
+          tool_calls: [
+            {
+              name: "update_event",
+              params: { title: "変更" },
+              resultSummary: "成功",
+              tokensUsed: 5,
+            },
+          ],
+        }),
+      };
+
+      it("本文なしの書込み行は通常送信と要約の入力・候補を変えない", async ({
+        onTestFinished,
+      }) => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        onTestFinished(() => {
+          vi.useRealTimers();
+        });
+        for (const include of [false, true]) {
+          setupSummarizationTurn();
+          if (include) {
+            const messages = [...useChatStore.getState().messages];
+            messages.splice(1, 0, writeRow);
+            useChatStore.setState({
+              messages: [...messages, { ...writeRow, id: "recent-write" }],
+            });
+          }
+          await useChatStore.getState().sendMessage("新しい質問");
+        }
+        for (const calls of [
+          mockSendChatMessageStream.mock.calls,
+          vi.mocked(chatApi.sendChatMessageWithThinking).mock.calls,
+          vi.mocked(chatApi.markMessagesSummarized).mock.calls,
+        ]) {
+          expect(calls).toHaveLength(2);
+          expect(calls[1][0]).toEqual(calls[0][0]);
+        }
+      });
+
+      it("本文なしの書込み行は Agent の送信を変えない", async () => {
+        for (const include of [false, true]) {
+          setupAgentTurn();
+          useChatStore.setState({
+            messages: [...leftoverRows(), ...(include ? [writeRow] : [])],
+          });
+          mockSendAgentMessage.mockResolvedValueOnce({
+            blocks: [{ type: "text", content: "応答" }],
+            stopReason: "end_turn",
+          });
+          await useChatStore.getState().sendMessage("次の質問");
+        }
+        expect(mockSendAgentMessage).toHaveBeenCalledTimes(2);
+        expect(mockSendAgentMessage.mock.calls[1][0]).toEqual(
+          mockSendAgentMessage.mock.calls[0][0],
+        );
+      });
+
+      it("本文なしの書込み行は Codex の初期履歴とリビジョンを変えない", async ({
+        onTestFinished,
+      }) => {
+        const { settings } = useAiSettingsStore.getState();
+        onTestFinished(() => useAiSettingsStore.setState({ settings }));
+        useAiSettingsStore.setState({
+          settings: {
+            ...DEFAULT_AI_SETTINGS,
+            provider: "cli",
+            model: "gpt-5",
+            cli: {
+              kind: "codex",
+              binaryPath: "/usr/bin/codex",
+              model: "gpt-5",
+              codexTransport: "app-server",
+            },
+          },
+        });
+        mockSendCodexAppTurn.mockImplementation(async (_payload, callbacks) => {
+          callbacks.onTextDelta("応答");
+          callbacks.onDone({ stopReason: "completed" });
+          return () => {};
+        });
+        const history = [makeMessage("user", "前の依頼")];
+        for (const include of [false, true]) {
+          useChatStore.setState({
+            sessions: [session1],
+            activeSessionId: session1.id,
+            agentMode: false,
+            ragEnabled: false,
+            messages: include ? [...history, writeRow] : history,
+          });
+          await useChatStore.getState().sendMessage("次の質問");
+        }
+        expect(mockSendCodexAppTurn).toHaveBeenCalledTimes(2);
+        const [[first], [second]] = mockSendCodexAppTurn.mock.calls;
+        expect(first.bootstrapHistory).toContain("前の依頼");
+        expect(second.bootstrapHistory).toEqual(first.bootstrapHistory);
+        expect(second.historyRevision).toBe(first.historyRevision);
+      });
 
       it("does not send the left rows but keeps the summary marker after summarization (normal path)", async () => {
         setupSummarizationTurn();

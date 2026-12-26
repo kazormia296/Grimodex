@@ -1,6 +1,5 @@
 import * as codexApi from "@/features/codex/api";
 import {
-  findEffectiveOverridePhase,
   resolveApplicablePhases,
   resolvePhaseEditState,
 } from "@/features/codex/context/resolveApplicablePhases";
@@ -66,7 +65,7 @@ export async function loadCodexDocument(
   await services.loadPhasesForEntry(binding.id);
   const phases = services.getPhasesForEntry(binding.id);
   let phaseContentOverride: string | null = null;
-  let codexContentSourcePhaseId: string | null | undefined;
+  let contentSource: (typeof phases)[number] | null | undefined;
   let resolvedPhaseId: string | null = null;
   let loadedVersion = entry.version;
 
@@ -86,12 +85,12 @@ export async function loadCodexDocument(
         mode: context.resolutionMode,
         anchor: { kind: "phase", phaseId: targetPhase.id },
       });
-      phaseContentOverride = resolvePhaseEditState(resolution, {
+      const editState = resolvePhaseEditState(resolution, {
         summary: entry.summary ?? null,
         content: entry.content ?? "{}",
-      }).content;
-      codexContentSourcePhaseId =
-        findEffectiveOverridePhase(resolution, "contentOverride")?.id ?? null;
+      });
+      phaseContentOverride = editState.content;
+      contentSource = editState.contentSource;
       resolvedPhaseId = targetPhase.id;
       loadedVersion = (targetPhase as { version?: number }).version ?? 0;
     }
@@ -107,8 +106,7 @@ export async function loadCodexDocument(
         summary: entry.summary ?? null,
         content: entry.content ?? "{}",
       });
-      codexContentSourcePhaseId =
-        findEffectiveOverridePhase(resolution, "contentOverride")?.id ?? null;
+      contentSource = editState.contentSource;
       if (editState.targetPhase) {
         phaseContentOverride = editState.content;
         resolvedPhaseId = editState.targetPhase.id;
@@ -126,8 +124,11 @@ export async function loadCodexDocument(
   return {
     binding: { ...binding, phaseId: resolvedPhaseId, loadedVersion },
     content,
-    ...(codexContentSourcePhaseId === undefined
+    ...(contentSource === undefined
       ? {}
-      : { codexContentSourcePhaseId }),
+      : { codexContentSourcePhaseId: contentSource?.id ?? null }),
+    ...(resolvedPhaseId &&
+      contentSource?.contextModeOverride === "hidden" &&
+      contentSource.id !== resolvedPhaseId && { needsPhaseCopyChoice: true }),
   };
 }

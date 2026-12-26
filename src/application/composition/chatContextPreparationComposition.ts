@@ -57,6 +57,7 @@ import {
 } from "@/features/chat/context/sources/sceneContextSource";
 import {
   createNonSceneContextSourceDeps,
+  nonSceneTemporalAnchor,
   type NonSceneContextSourceDeps,
 } from "@/features/chat/context/sources/nonSceneContextSource";
 import type { ChatContextPlan } from "@/features/chat/context/types";
@@ -92,7 +93,11 @@ import {
   canExposeResolvedCodexIdentity,
   isCodexContextModeHiddenFromAi,
 } from "@/features/codex/context/codexVisibilityPolicy";
-import { usePhaseStore } from "@/features/codex/phaseStore";
+import {
+  hasUnverifiedPhaseList,
+  usePhaseStore,
+} from "@/features/codex/phaseStore";
+import { capturePhaseExclusionCheck } from "@/features/codex/phaseExclusion";
 import {
   computeGlobalSceneOrder,
   type SceneTimeIndex,
@@ -105,6 +110,7 @@ import {
   type UnplacedBeat,
 } from "@/features/editor/beat/unplacedBeatsStore";
 import { buildPendingBeatsSection } from "@/features/editor/beat/pendingBeatsContext";
+import { visiblePendingBeatNames } from "@/features/editor/beat/visiblePendingBeatNames";
 import { useMapStore } from "@/features/map/mapStore";
 import {
   getMapBoard,
@@ -143,6 +149,22 @@ import {
 } from "@/features/foreshadow/api";
 import { listNodeLabels } from "@/features/labels/labelApi";
 import { getAgentControlPrompts } from "@/prompts/index";
+import { checkRelationPathForChat } from "@/features/chat/relationPath/checkRelationPathForChat";
+import {
+  entryExclusionGeneration,
+  isEntryExclusionPending,
+  isEntryUnverified,
+} from "@/features/codex/entryExclusion";
+import {
+  insertRelationPathBlock,
+  relationPathBlock,
+} from "@/features/chat/relationPath/insertRelationPathBlock";
+import {
+  sameRelationPathTarget,
+  useRelationPathAttachmentStore,
+} from "@/features/chat/relationPath/relationPathAttachmentStore";
+import { RelationPathSendError } from "@/features/chat/relationPath/relationPathSendError";
+import { isCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 
 const PLOT_THREAD_MAX_MARKERS = 24;
 
@@ -876,6 +898,7 @@ function appendProjectGroupedParts(
 }
 
 async function buildAggregatedScene(input: {
+  projectId: string;
   anchorId: string;
   anchorTitle: string;
   descendants: TreeNodeData[];
@@ -1042,12 +1065,21 @@ async function buildAggregatedScene(input: {
         } catch {
           unplacedBeats = [];
         }
-        const section = buildPendingBeatsSection({
+        const pendingSource = {
           sceneDocJson: sceneDocument,
           unplacedBeats,
-          resolveCharacterName,
           currentBeatId: null,
           scenePovCharacterId: scene.povCharacterId ?? null,
+        };
+        const mentionNames = await visiblePendingBeatNames(
+          pendingSource,
+          allEntries,
+          { projectId: input.projectId, sceneId: scene.id },
+        );
+        const section = buildPendingBeatsSection({
+          ...pendingSource,
+          resolveCharacterName,
+          resolveMentionName: (id) => mentionNames.get(id) ?? null,
         });
         if (section) beatSectionBySceneId.set(scene.id, section);
       }
@@ -1587,10 +1619,12 @@ function createProductionNonSceneSourceDeps(
       );
     },
     getSnippet,
-    buildAggregatedScene:
-      AGENT_RUN_NOTIFY_ENABLED && exposure
-        ? (input) => buildAggregatedScene({ ...input, exposure })
-        : buildAggregatedScene,
+    buildAggregatedScene: (input) =>
+      buildAggregatedScene(
+        AGENT_RUN_NOTIFY_ENABLED && exposure
+          ? { ...input, projectId: request.projectId, exposure }
+          : { ...input, projectId: request.projectId },
+      ),
     listPinnedCodex: chatApi.listPinnedCodexEntries,
     listPinnedSnippets: chatApi.listPinnedSnippetEntries,
     listContextDetails: listContextDetailsByEntryIds,
@@ -1754,52 +1788,283 @@ function trackInjection(): TrackedInjection {
   return tracked;
 }
 
+async function prepareWithRelationPath(
+  input: ChatContextPreparationInput,
+  captured: Exclude<CapturedPreparationSnapshot, { kind: "public-web" }>,
+) {
+  const path = input.relationPath!;
+  const { id, target, resend } = path;
+  const block = relationPathBlock(path.shownText);
+  const phaseUnsettled = capturePhaseExclusionCheck();
+  const phaseIds = new Set(
+    path.entryIds.flatMap((entryId) =>
+      (usePhaseStore.getState().phasesByEntry[entryId] ?? []).map(
+        ({ id: phaseId }) => phaseId,
+      ),
+    ),
+  );
+  const unsettled = () => {
+    const { phasesByEntry } = usePhaseStore.getState();
+    const currentPhaseIds = path.entryIds.flatMap((entryId) =>
+      (phasesByEntry[entryId] ?? []).map(({ id: phaseId }) => phaseId),
+    );
+    currentPhaseIds.forEach((phaseId) => phaseIds.add(phaseId));
+    return (
+      hasUnverifiedPhaseList(path.entryIds) ||
+      path.entryIds.some(
+        (entryId) =>
+          isEntryExclusionPending(entryId) || isEntryUnverified(entryId),
+      ) ||
+      [...phaseIds].some(phaseUnsettled)
+    );
+  };
+  const pending = unsettled();
+  const generations = path.entryIds.map(entryExclusionGeneration);
+  await ensureTokenizer();
+  const tokens = countTokens(block);
+  const budget = {
+    ...input.budget,
+    inputOverheadTokens: (input.budget.inputOverheadTokens ?? 0) + tokens,
+  };
+  const prepared = await prepareCaptured({ ...input, budget }, captured);
+  const {
+    workspaceIdentity,
+    projectId,
+    activeSceneId,
+    chatScope,
+    scopeAnchorId,
+    sessionId,
+  } = input;
+  const current = () =>
+    isCurrentWorkspaceIdentity({
+      path: target.workspacePath,
+      openRevision: target.workspaceOpenRevision,
+    });
+  // 未定で始めた送信は、自分で作成した会話だけを使える。
+  const { createdSessionId, preparedId, token } = input.pathSend ?? {};
+  const bound =
+    target.sessionId === null && createdSessionId && preparedId === id
+      ? { ...target, sessionId: createdSessionId }
+      : target;
+  const destination = workspaceIdentity &&
+    current() && {
+      workspacePath: workspaceIdentity.workspaceKey,
+      workspaceOpenRevision: workspaceIdentity.workspaceOpenRevision,
+      projectId,
+      activeSceneId,
+      chatScope,
+      scopeAnchorId,
+      sessionId,
+    };
+  const selection = useRelationPathAttachmentStore.getState();
+  if (!destination || !sameRelationPathTarget(bound, destination)) {
+    // 会話だけが未定のまま残った道は、既存の会話へ引き継がずに外す。
+    if (
+      destination &&
+      sessionId &&
+      bound.sessionId === null &&
+      sameRelationPathTarget(bound, { ...destination, sessionId: null }) &&
+      token !== undefined &&
+      selection.preparationToken === token &&
+      selection.attachment?.id === id &&
+      sameRelationPathTarget(selection.attachment.target, bound)
+    ) {
+      selection.reject(token, "missing");
+      throw new RelationPathSendError(true);
+    }
+    debugLog.warn("relation-path", "target");
+    throw new RelationPathSendError();
+  }
+  const check = await checkRelationPathForChat({
+    projectId,
+    anchor:
+      captured.kind === "scene"
+        ? { kind: "scene", sceneId: captured.captured.source.sceneId }
+        : nonSceneTemporalAnchor({
+            scope: captured.captured.scope,
+            activeSceneId,
+          }),
+    temporalResolution:
+      captured.kind === "scene"
+        ? captured.captured.source.temporalResolution
+        : captured.captured.temporalResolution,
+    entryIds: path.entryIds,
+    shown: path,
+    phaseUnsettled,
+  });
+  if (!current()) {
+    debugLog.warn("relation-path", "workspace");
+    throw new RelationPathSendError();
+  }
+  const state = useRelationPathAttachmentStore.getState();
+  const stopUnconfirmed = () => {
+    const notified = token !== undefined && state.rejectPendingExclusion(token);
+    throw new RelationPathSendError(notified);
+  };
+  const exclusionStarted = generations.some(
+    (generation, i) =>
+      generation !== entryExclusionGeneration(path.entryIds[i]),
+  );
+  // 外した後に何も選んでいなければ、途中の入れ替えより取り消しを優先する。
+  const cancelled = state.removedRetryToken === token && !state.attachment;
+  const replaced =
+    (!cancelled && state.replacementRetryToken === token) ||
+    (state.attachment && state.attachment.id !== id);
+  if (
+    pending ||
+    unsettled() ||
+    exclusionStarted ||
+    (check.kind === "unavailable" && (check.exclusionPending || replaced))
+  )
+    stopUnconfirmed();
+  // 入れ替えでは今回の印を保つ。明示的な取り消しや読込中の除外は古い確認より優先する。
+  if (
+    resend &&
+    (state.removedRetryToken === token || check.kind !== "unavailable") &&
+    (check.kind !== "ok" || state.preparationToken !== token)
+  ) {
+    // 確認より前に作った文脈にも、後から除外された項目が含まれ得る。
+    const rebuilt = await prepareCaptured(input, captured);
+    if (!current()) {
+      debugLog.warn("relation-path", "workspace");
+      throw new RelationPathSendError();
+    }
+    if (
+      unsettled() ||
+      generations.some(
+        (generation, i) =>
+          generation !== entryExclusionGeneration(path.entryIds[i]),
+      )
+    )
+      stopUnconfirmed();
+    if (token !== undefined) state.record(token, "resendDropped");
+    return rebuilt;
+  }
+  if (check.kind === "ok") {
+    let result;
+    try {
+      result = insertRelationPathBlock(prepared, block, tokens, check.lang);
+    } catch {
+      debugLog.warn("relation-path", "insert");
+      const notified =
+        token !== undefined && state.reject(token, "unavailable", resend);
+      throw new RelationPathSendError(notified);
+    }
+    if (token !== undefined) state.record(token, "included");
+    return result;
+  }
+  const notified =
+    token !== undefined &&
+    state.reject(token, check.kind === "changed" ? check : check.kind, resend);
+  throw new RelationPathSendError(notified);
+}
+
 export const chatContextPreparationComposition: ChatContextPreparationPort = {
+  capturePendingRelationPathBinding() {
+    const previousId = useRelationPathAttachmentStore.getState().attachment?.id;
+    return (sessionId, source) => {
+      const state = useRelationPathAttachmentStore.getState();
+      if (state.attachment?.id !== previousId)
+        state.bindCreatedSession(null, sessionId, source);
+    };
+  },
+  beginRelationPathSend(id, attempt) {
+    const state = useRelationPathAttachmentStore.getState();
+    const token = state.begin(id, attempt.acceptedId === id);
+    if (token === undefined) return;
+    // 再試行だけが前回の準備の ID を持つ。作品の確認を待つ間も取り消せる。
+    if (attempt.preparedId === id) state.startRetryCheck(token);
+    attempt.token = token;
+    attempt.preparedId = id;
+    return {
+      bindCreatedSession: (sessionId, source) => {
+        if (
+          useRelationPathAttachmentStore.getState().preparationToken !==
+            token ||
+          !state.target ||
+          !sameRelationPathTarget(state.target, source)
+        )
+          return;
+        attempt.createdSessionId = sessionId;
+        state.bindCreatedSession(token, sessionId, source);
+      },
+      accept: () => {
+        const current = useRelationPathAttachmentStore.getState();
+        if (current.preparationToken !== token) return;
+        if (current.includedToken === token) attempt.acceptedId = id;
+        else if (!attempt.acceptedId) delete attempt.preparedId;
+        state.accept(token);
+      },
+      finish: () => state.finish(token),
+    };
+  },
   capture: capturePreparationSnapshot,
   prepare(input, snapshot) {
     const captured = resolveCapturedSnapshot(input, snapshot);
-    if (captured.kind === "public-web") {
-      return preparePublicWebContext(input, captured.authority);
+    if (input.purpose === "send" && input.relationPath) {
+      const { token, preparedId } = input.pathSend ?? {};
+      const state = useRelationPathAttachmentStore.getState();
+      // 受付済みでも、待機中に外した道や入れ替えた道には今回の印がない。
+      if (
+        preparedId !== input.relationPath.id ||
+        token !== state.preparationToken
+      )
+        return prepareCaptured(input, captured);
+      const web = captured.kind === "public-web";
+      if (!web && input.route?.transport !== "codex-app-server")
+        return prepareWithRelationPath(input, captured);
+      if (token !== undefined)
+        state.record(token, web ? "webSearch" : "codexTransport");
     }
-    const exposure =
-      AGENT_RUN_NOTIFY_ENABLED && input.purpose === "send"
-        ? trackInjection()
-        : undefined;
-    const prepared =
-      captured.kind === "scene"
-        ? prepareCapturedScene(
-            input,
-            captured.captured,
-            captured.authority,
-            exposure,
-          )
-        : prepareCapturedNonScene(
-            input,
-            captured.captured,
-            captured.authority,
-            exposure,
-          );
-    if (AGENT_RUN_NOTIFY_ENABLED && exposure) {
-      return prepared.then(async (result) => {
-        try {
-          const { collectInjectionExposure } =
-            await import("@/features/chat/context/agentRunInjectionExposure");
-          return {
-            ...result,
-            injectionExposure: collectInjectionExposure(
-              exposure.evidence,
-              exposure.lastRender,
-            ),
-          };
-        } catch {
-          return {
-            ...result,
-            injectionExposure: { items: [], unrecorded: true },
-          };
-        }
-      });
-    }
-    return prepared;
+    return prepareCaptured(input, captured);
   },
   isAuthorityCurrent,
 };
+
+function prepareCaptured(
+  input: ChatContextPreparationInput,
+  captured: CapturedPreparationSnapshot,
+): Promise<PreparedChatContext> {
+  if (captured.kind === "public-web") {
+    return preparePublicWebContext(input, captured.authority);
+  }
+  const exposure =
+    AGENT_RUN_NOTIFY_ENABLED && input.purpose === "send"
+      ? trackInjection()
+      : undefined;
+  const prepared =
+    captured.kind === "scene"
+      ? prepareCapturedScene(
+          input,
+          captured.captured,
+          captured.authority,
+          exposure,
+        )
+      : prepareCapturedNonScene(
+          input,
+          captured.captured,
+          captured.authority,
+          exposure,
+        );
+  if (AGENT_RUN_NOTIFY_ENABLED && exposure) {
+    return prepared.then(async (result) => {
+      try {
+        const { collectInjectionExposure } =
+          await import("@/features/chat/context/agentRunInjectionExposure");
+        return {
+          ...result,
+          injectionExposure: collectInjectionExposure(
+            exposure.evidence,
+            exposure.lastRender,
+          ),
+        };
+      } catch {
+        return {
+          ...result,
+          injectionExposure: { items: [], unrecorded: true },
+        };
+      }
+    });
+  }
+  return prepared;
+}

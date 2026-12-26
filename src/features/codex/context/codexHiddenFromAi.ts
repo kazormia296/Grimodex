@@ -1,4 +1,9 @@
 import { and, eq, inArray } from "drizzle-orm";
+import {
+  isValidResumePhase,
+  isValidSceneTimeIndex,
+} from "@/../electron/shared/agentRunResumeJudge";
+import { resumeLatestHiddenIds } from "@/../electron/shared/agentRunResumeLatest";
 import type { ChronicleCodexVisibility } from "@/../electron/shared/mastraRead/ports";
 import { db } from "@/db/client";
 import { codexEntries } from "@/db/schema";
@@ -192,6 +197,63 @@ export async function listCodexIdsHiddenFromAi(input: {
   return (await resolveCodexForAi(input)).hidden;
 }
 
+/** 対象なしの会話を再開する時だけ、場面の判定に加えて使う。 */
+export async function listResumeLatestHiddenIds({
+  entryIds,
+  projectId,
+}: {
+  entryIds: readonly string[];
+  projectId: string;
+}): Promise<Set<string>> {
+  const ids = [...new Set(entryIds)];
+  if (!ids.length) return new Set();
+  const { projectEpoch } = usePhaseStore.getState();
+  const rows = await db
+    .select({
+      id: codexEntries.id,
+      summary: codexEntries.summary,
+      contextMode: codexEntries.contextMode,
+    })
+    .from(codexEntries)
+    .where(
+      and(eq(codexEntries.projectId, projectId), inArray(codexEntries.id, ids)),
+    );
+  const found = new Set(rows.map((row) => row.id));
+  if (
+    found.size !== rows.length ||
+    rows.some(
+      (row) =>
+        typeof row.id !== "string" ||
+        !row.id.trim() ||
+        typeof row.contextMode !== "string" ||
+        (row.summary !== null && typeof row.summary !== "string"),
+    )
+  )
+    throw new TypeError();
+  const phases = await listPhasesByEntryIds([...found]);
+  const state = usePhaseStore.getState();
+  const resolution = resolveAiPhaseMode(readAiPhaseModeValue(state));
+  if (state.projectEpoch !== projectEpoch || resolution.kind !== "resolved")
+    return new Set(ids);
+  if (
+    !isValidSceneTimeIndex(state.sceneTimeIndex) ||
+    !Array.isArray(phases) ||
+    phases.some(
+      (phase) => !isValidResumePhase(phase) || !found.has(phase.entryId),
+    ) ||
+    new Set(phases.map((phase) => phase.id)).size !== phases.length
+  )
+    throw new TypeError();
+  const hidden = resumeLatestHiddenIds(
+    rows.map((row) => ({ ...row, content: "" })),
+    phases,
+    state.sceneTimeIndex,
+    resolution.mode,
+  );
+  for (const id of ids) if (!found.has(id)) hidden.add(id);
+  return hidden;
+}
+
 /** Chronicle の出力に残った参照用に、同じ判定で読んだ版も返す。 */
 export async function listCodexIdsHiddenFromAiWithEvidence(
   input: Pick<CodexAiRequest, "entryIds" | "sceneId"> & { projectId: string },
@@ -240,6 +302,7 @@ export async function visibleCodexForAi(
 ): Promise<{
   ids: string[];
   summaries: Map<string, string | null>;
+  unreadable?: Set<string>;
   /** 渡してよいもののうち、Phase 解決後の mode が suppress の id（呼び側が必要なら除く）。 */
   suppressed: Set<string>;
 }> {
@@ -252,11 +315,20 @@ export async function visibleCodexForAi(
     });
     const summaries = new Map<string, string | null>();
     const suppressed = new Set<string>();
+    const unreadable = new Set<string>();
     for (const [id, text] of texts) {
-      if (text.released) summaries.set(id, text.summary);
+      if (text.released) {
+        summaries.set(id, text.summary);
+        if (text.summaryUnreadable) unreadable.add(id);
+      }
       if (text.mode === "suppress") suppressed.add(id);
     }
-    return { ids: ids.filter((id) => !hidden.has(id)), summaries, suppressed };
+    return {
+      ids: ids.filter((id) => !hidden.has(id)),
+      summaries,
+      suppressed,
+      ...(unreadable.size > 0 && { unreadable }),
+    };
   } catch (error) {
     debugLog.warn(
       "codex-hidden",

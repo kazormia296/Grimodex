@@ -6,6 +6,7 @@ import {
 import { runChatOllamaPreflight } from "./chatOllamaPreflight";
 import type { ChatStoreActionPorts } from "./chatStoreActionPorts";
 import type { ChatContextTurnSeed, ChatState } from "./chatStoreTypes";
+import { replacementCreatedAt, type SourceUserRow } from "./chatTurnUserRow";
 import {
   resolveChatTurnRoutePolicy,
   type AgentPreflightAuthority,
@@ -108,8 +109,12 @@ interface ChatTurnPreflightRuntimePorts {
 }
 
 export interface ChatTurnPreflightOptions {
+  relationPath?: ChatContextTurnSeed["relationPath"];
+  _pathSend?: ChatContextTurnSeed["pathSend"];
+  _rateLimitRetry?: number;
   overrideAgentMode?: boolean;
   _replaceAssistantMessageId?: string;
+  _sourceUserMessage?: SourceUserRow;
 }
 
 export interface ChatTurnPreflightInput {
@@ -259,11 +264,16 @@ export function createChatTurnPreflight(
         releaseSendPreflightClaim();
         return null;
       }
-      const initialMessages = replacementAssistantMessageId
-        ? capturedMessages.filter(
-            (message) => message.id !== replacementAssistantMessageId,
-          )
-        : capturedMessages;
+      // 使い続ける元の user 行は、履歴から外してこの回の user 行として 1 回だけ渡す。
+      const source = options?._sourceUserMessage;
+      const initialMessages =
+        replacementAssistantMessageId || source
+          ? capturedMessages.filter(
+              (message) =>
+                message.id !== replacementAssistantMessageId &&
+                message.id !== source?.id,
+            )
+          : capturedMessages;
 
       // A new send invalidates the previous turn's continuation.
       if (get().agentContinuation) set({ agentContinuation: null });
@@ -516,6 +526,13 @@ export function createChatTurnPreflight(
         const contextStateAtTurnStart = get();
         const preparationSeed: ChatContextTurnSeed = {
           projectId: turnProjectId,
+          ...(options?.relationPath && {
+            pathSend: options._pathSend,
+            relationPath: {
+              ...options.relationPath,
+              resend: (options._rateLimitRetry ?? 0) >= 1,
+            },
+          }),
           ...(turnWorkspaceIdentity
             ? {
                 workspaceIdentity: {
@@ -566,18 +583,23 @@ export function createChatTurnPreflight(
         const userCreatedAt = nextMessageCreatedAt();
         const assistantCreatedAt = nextMessageCreatedAt();
         const userMsg: ChatMessage = {
-          id: runtime.randomUuid(),
+          id: source?.id ?? runtime.randomUuid(),
           sessionId,
           role: "user",
           content,
-          createdAt: userCreatedAt,
+          createdAt: source?.createdAt ?? userCreatedAt,
+          ...(source?.metadata ? { metadata: source.metadata } : {}),
         };
         const assistantMsg: ChatMessage = {
           id: runtime.randomUuid(),
           sessionId,
           role: "assistant",
           content: "",
-          createdAt: assistantCreatedAt,
+          createdAt:
+            replacementCreatedAt(
+              capturedMessages,
+              replacementAssistantMessageId,
+            ) ?? assistantCreatedAt,
         };
 
         return Object.freeze({
