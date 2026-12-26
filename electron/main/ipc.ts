@@ -2118,6 +2118,16 @@ export function bindRendererAuthorityForIpc(
     // main boundary so the strict route is complete before dispatch.
     boundPayload.undoJournalId = randomUUID();
   }
+  if (
+    cmd === "codex_mutate" &&
+    route === "history-replay" &&
+    (payload.origin === "undo" || payload.origin === "redo") &&
+    ["phase.create", "phase.update", "phase.delete"].includes(
+      String(payload.operation),
+    )
+  ) {
+    boundPayload.undoJournalId = randomUUID();
+  }
   if (cmd === "ai_tree_plan_apply" && payload.redo === true) {
     boundPayload.origin = "redo";
   }

@@ -413,6 +413,7 @@ describe("D2a profile egress gate", () => {
       }),
     ).not.toThrow();
     for (const command of [
+      "nir1_entity_relation_bulk_review_list",
       "nir1_entity_relation_revision_read",
       "nir1_entity_relation_revision_read_current",
       "nir1_entity_relation_revision_restore",
@@ -1127,6 +1128,7 @@ describe("D2a profile egress gate", () => {
     ["lint_ignore_list", {}],
     ["lint_ignore_list_scene", {}],
     ["lint_term_dictionary_list", {}],
+    ["nir1_entity_relation_bulk_review_list", {}],
     ["nir1_entity_relation_revision_read", {}],
     ["nir1_entity_relation_revision_read_current", {}],
     ["nir1_entity_relation_revision_restore", {}],

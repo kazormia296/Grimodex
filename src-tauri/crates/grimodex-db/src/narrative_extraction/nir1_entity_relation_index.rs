@@ -40,6 +40,8 @@ use super::nir1_entity_relation::{
     read_nir1_entity_relation_revision_current_for_graph_index, Nir1EntityRelationRevision,
     RegistrationProjectReads,
 };
+#[cfg(feature = "nir1-c-query-test-seam")]
+use super::project_scope_authority::registered_scope::RegisteredScope;
 use super::publish_runtime::publish_complete_runless_graph_freshness_in_tx;
 use super::semantic_epoch::get_current_epoch;
 use super::source_revision::ForegroundValidationControl;
@@ -675,12 +677,32 @@ pub(crate) fn read_eligibility_source_with_control(
 
 /// `registration_a2_limit` is `Some` only for the worker's registration. B's
 /// build, publish, Verify and Rebuild pass `None` and behave as before.
+#[cfg(test)]
 pub(crate) fn read_eligibility_source_with_control_and_scratch(
     conn: &mut Connection,
     project: &str,
     control: &mut dyn GraphWorkControl,
     scratch_scope: &mut dyn FnMut(&mut dyn FnMut()) -> bool,
     registration_a2_limit: Option<usize>,
+) -> Result<GraphEligibilitySource> {
+    read_registration_source(
+        conn,
+        project,
+        control,
+        scratch_scope,
+        registration_a2_limit,
+        #[cfg(feature = "nir1-c-query-test-seam")]
+        None,
+    )
+}
+
+fn read_registration_source(
+    conn: &mut Connection,
+    project: &str,
+    control: &mut dyn GraphWorkControl,
+    scratch_scope: &mut dyn FnMut(&mut dyn FnMut()) -> bool,
+    registration_a2_limit: Option<usize>,
+    #[cfg(feature = "nir1-c-query-test-seam")] scope_copy: Option<&mut Option<RegisteredScope>>,
 ) -> Result<GraphEligibilitySource> {
     with_capacity_scope(conn, None, control, |conn, _, control| {
         read_eligibility_source_counted(
@@ -693,6 +715,8 @@ pub(crate) fn read_eligibility_source_with_control_and_scratch(
                 registration_a2_limit,
                 ..SourceCapacity::default()
             },
+            #[cfg(feature = "nir1-c-query-test-seam")]
+            scope_copy,
         )
     })
 }
@@ -794,6 +818,8 @@ fn read_eligibility_source_bounded(
         control,
         None,
         &mut SourceCapacity::default(),
+        #[cfg(feature = "nir1-c-query-test-seam")]
+        None,
     )
 }
 
@@ -1247,6 +1273,7 @@ fn read_eligibility_source_counted(
     mut control: Option<&mut dyn GraphWorkControl>,
     mut scratch_scope: Option<ScratchScopeCallback<'_>>,
     capacity: &mut SourceCapacity,
+    #[cfg(feature = "nir1-c-query-test-seam")] scope_copy: Option<&mut Option<RegisteredScope>>,
 ) -> Result<GraphEligibilitySource> {
     ensure!(
         !conn.is_autocommit(),
@@ -1490,6 +1517,16 @@ fn read_eligibility_source_counted(
     // Nothing below reads a Revision, so the statements and the shared reads end
     // here (the statements hold only their compiled programs once reset).
     drop(statements);
+    #[cfg(feature = "nir1-c-query-test-seam")]
+    if let Some(slot) = scope_copy {
+        // Outside S, before its memo drops. Never trigger a new read here.
+        if let Some(read) = registration_reads
+            .as_ref()
+            .and_then(RegistrationProjectReads::loaded_scope)
+        {
+            *slot = RegisteredScope::capture(read)?;
+        }
+    }
     drop(registration_reads);
     if let Some(admission) = admission {
         admission.ensure_current(conn)?;
@@ -2129,7 +2166,16 @@ pub(crate) fn source_capacity_usage(conn: &mut Connection, project: &str) -> Res
         None,
         &mut ForegroundValidationControl,
         |conn, _, control| {
-            read_eligibility_source_counted(conn, project, None, Some(control), None, &mut usage)
+            read_eligibility_source_counted(
+                conn,
+                project,
+                None,
+                Some(control),
+                None,
+                &mut usage,
+                #[cfg(feature = "nir1-c-query-test-seam")]
+                None,
+            )
         },
     )?;
     Ok((usage.input_bytes, usage.roster_bytes))
@@ -2765,7 +2811,16 @@ pub(crate) fn is_complete_registered_with_control(
         operation();
         true
     };
-    is_complete_registered_with_scratch(conn, project, key, control, &mut current_heap, None)
+    is_complete_registered_with_scratch(
+        conn,
+        project,
+        key,
+        control,
+        &mut current_heap,
+        None,
+        #[cfg(feature = "nir1-c-query-test-seam")]
+        None,
+    )
 }
 
 /// Worker variant whose callback scopes temporary source-page and comparison allocations.
@@ -2778,6 +2833,7 @@ pub(crate) fn is_complete_registered_with_scratch(
     control: &mut dyn GraphWorkControl,
     scratch_scope: &mut dyn FnMut(&mut dyn FnMut()) -> bool,
     registration_a2_limit: Option<usize>,
+    #[cfg(feature = "nir1-c-query-test-seam")] scope_copy: Option<&mut Option<RegisteredScope>>,
 ) -> Result<bool> {
     if conn.is_autocommit() {
         let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
@@ -2788,6 +2844,8 @@ pub(crate) fn is_complete_registered_with_scratch(
             control,
             scratch_scope,
             registration_a2_limit,
+            #[cfg(feature = "nir1-c-query-test-seam")]
+            scope_copy,
         );
     }
     with_capacity_scope(conn, None, control, |conn, _, control| {
@@ -2798,6 +2856,8 @@ pub(crate) fn is_complete_registered_with_scratch(
             control,
             scratch_scope,
             registration_a2_limit,
+            #[cfg(feature = "nir1-c-query-test-seam")]
+            scope_copy,
         )
     })
 }
@@ -2809,6 +2869,7 @@ fn is_complete_registered_with_control_unmetered(
     control: &mut dyn GraphWorkControl,
     scratch_scope: &mut dyn FnMut(&mut dyn FnMut()) -> bool,
     registration_a2_limit: Option<usize>,
+    #[cfg(feature = "nir1-c-query-test-seam")] scope_copy: Option<&mut Option<RegisteredScope>>,
 ) -> Result<bool> {
     if key != INDEX_KEY {
         return Ok(false);
@@ -2822,6 +2883,8 @@ fn is_complete_registered_with_control_unmetered(
             control,
             scratch_scope,
             registration_a2_limit,
+            #[cfg(feature = "nir1-c-query-test-seam")]
+            scope_copy,
         );
     }
     control.check(GraphWorkStage::CompleteRegistration)?;
@@ -2834,12 +2897,14 @@ fn is_complete_registered_with_control_unmetered(
         return Ok(false);
     };
     control.check(GraphWorkStage::Source)?;
-    let source = read_eligibility_source_with_control_and_scratch(
+    let source = read_registration_source(
         conn,
         project,
         control,
         scratch_scope,
         registration_a2_limit,
+        #[cfg(feature = "nir1-c-query-test-seam")]
+        scope_copy,
     )?;
     if binding.source_digest != source.digest {
         return Ok(false);

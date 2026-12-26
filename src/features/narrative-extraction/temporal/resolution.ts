@@ -47,6 +47,7 @@ export interface TemporalSolverResult {
   readonly suggestedResolution: readonly ResolvedTemporalNode[];
   readonly violatedSoftConstraintIds: readonly string[];
   readonly conflicts: readonly TemporalConflict[];
+  readonly hasMoreConflicts: boolean;
 }
 
 export const MINUTES_PER_DAY = 24 * 60;

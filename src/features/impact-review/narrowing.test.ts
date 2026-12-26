@@ -145,18 +145,78 @@ describe("fuseSceneCandidates", () => {
 });
 
 describe("narrowCandidateScenes", () => {
-  it("returns semantic-linked scenes even when dense and sparse both miss", async () => {
+  it("returns archived FTS matches separately from live candidates", async () => {
+    h.invoke.mockImplementation(async (_command, args) =>
+      args.scope === "scenes"
+        ? [{ sourceType: "scene", id: "archived-scene" }]
+        : [],
+    );
+
+    const out = await narrowCandidateScenes("project-1", "entry-1", "", [
+      "term",
+    ]);
+
+    expect(out).toHaveLength(0);
+    expect(out.excludedArchivedSceneIds).toEqual(["archived-scene"]);
+  });
+
+  it("excludes an archived scene matched by an explicit Codex link", async () => {
+    h.dbWhere.mockResolvedValue([
+      {
+        sceneId: "archived-linked-scene",
+        content: JSON.stringify({
+          type: "doc",
+          content: [
+            {
+              type: "paragraph",
+              content: [
+                {
+                  type: "text",
+                  text: "アリス",
+                  marks: [
+                    {
+                      type: "codexSemanticLink",
+                      attrs: { entryId: "entry-1", label: "アリス" },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        }),
+        archivedAt: "2025-01-01T00:00:00.000Z",
+      },
+    ]);
+
+    const out = await narrowCandidateScenes("project-1", "entry-1", "", []);
+
+    expect(out).toHaveLength(0);
+    expect(out.excludedArchivedSceneIds).toEqual(["archived-linked-scene"]);
+  });
+
+  it("searches live scenes and returns semantic-linked scenes when other arms miss", async () => {
     h.dbWhere.mockResolvedValue([{ sceneId: "semantic-scene" }]);
 
-    const out = await narrowCandidateScenes("project-1", "entry-1", "", [], {
-      limit: 1,
-    });
+    const out = await narrowCandidateScenes(
+      "project-1",
+      "entry-1",
+      "",
+      ["term"],
+      { limit: 1 },
+    );
 
-    expect(out).toEqual([
+    expect(h.invoke).toHaveBeenCalledWith("fts_search", {
+      projectId: "project-1",
+      query: "term",
+      scope: "scenes_live",
+      limit: 40,
+    });
+    expect(out).toHaveLength(1);
+    expect(out[0]).toEqual(
       expect.objectContaining({
         sceneId: "semantic-scene",
         matchedBy: ["semantic"],
       }),
-    ]);
+    );
   });
 });

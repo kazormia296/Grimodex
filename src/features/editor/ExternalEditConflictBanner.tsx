@@ -19,7 +19,8 @@ interface Props {
   nodeId: string;
   documentKey?: DocumentKey | null;
   editorInstanceId?: EditorInstanceId;
-  onKeepMine?: () => void | Promise<void>;
+  /** false を返すと帯を残す（本文の読み直しを頼んだ時は、読込みの成功が帯を外す）。 */
+  onKeepMine?: () => void | Promise<void | false>;
   onReload?: () => void | Promise<void>;
 }
 
@@ -73,8 +74,7 @@ export function ExternalEditConflictBanner({
     if (guardInlineAiPending()) return;
     setResolving(true);
     try {
-      await onKeepMine?.();
-      shiftConflict(document);
+      if ((await onKeepMine?.()) !== false) shiftConflict(document);
     } catch (error) {
       notifyResolveFailure(error);
     } finally {

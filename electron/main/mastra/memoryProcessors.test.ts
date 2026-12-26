@@ -566,7 +566,17 @@ describe("Mastra memory processors", () => {
       const plain = assistantMessage("plain", []);
       Reflect.deleteProperty(plain.content, "parts");
       plain.content.content = "Next turn.";
-      const messages = [mixed, checkpoint, legacy, legacyResult, plain];
+      const reason = {
+        type: "reasoning" as const,
+        reasoning: "synthetic-private-reason",
+        details: [],
+      };
+      mixed.content.parts.push(reason);
+      const prose = assistantMessage("prose", [
+        reason,
+        { type: "text", text: "Visible." },
+      ]);
+      const messages = [mixed, checkpoint, legacy, legacyResult, plain, prose];
       const original = structuredClone(messages);
       const stop = new Error("captured observer request");
       using stream = vi
@@ -578,6 +588,7 @@ describe("Mastra memory processors", () => {
       expect(stream).toHaveBeenCalledTimes(1);
       const request = JSON.stringify(stream.mock.calls[0]![0]);
       expect(request).toMatch(/Opening prose\..*Closing prose\..*Next turn\./s);
+      expect(request).toContain("Visible.");
       if (filterEnabled) {
         expect(request).not.toMatch(/synthetic-private-|synthetic_lookup/);
         expect(messages).toStrictEqual(original);
@@ -603,6 +614,7 @@ describe("Mastra memory processors", () => {
     const engine = await new Memory(config).omEngine;
     if (!engine) throw new Error("expected an observer");
     const onlyTools = assistantMessage("step", [
+      { type: "reasoning", reasoning: "reason-only", details: [] },
       { type: "step-start" },
       toolResult("one", "synthetic-private-checkpoint"),
     ]);

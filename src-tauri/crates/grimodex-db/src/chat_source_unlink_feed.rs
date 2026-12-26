@@ -27,7 +27,9 @@ pub(crate) enum DoomedMessages<'a> {
         session_id: &'a str,
         message_ids: Vec<&'a str>,
     },
+    #[cfg(any(test, feature = "native-current-human-capture"))]
     Session(&'a str),
+    #[cfg(any(test, feature = "native-current-human-capture"))]
     Project(&'a str),
 }
 
@@ -72,10 +74,12 @@ pub(crate) fn collect(
               WHERE session_id = ?1 AND id IN (SELECT value FROM json_each(?2))",
             vec![session_id.to_string(), serde_json::to_string(&message_ids)?],
         ),
+        #[cfg(any(test, feature = "native-current-human-capture"))]
         DoomedMessages::Session(session_id) => (
             "SELECT id FROM chat_messages WHERE session_id = ?1",
             vec![session_id.to_string()],
         ),
+        #[cfg(any(test, feature = "native-current-human-capture"))]
         DoomedMessages::Project(project_id) => (
             "SELECT message.id FROM chat_messages message
                JOIN chat_sessions session ON session.id = message.session_id
