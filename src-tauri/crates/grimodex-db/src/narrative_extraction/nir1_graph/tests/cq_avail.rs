@@ -979,7 +979,10 @@ fn qualified_revisions_that_disagree_on_an_entity_refuse_the_whole_graph() -> Re
         .expect("the fixture Revision holds Alice");
     alice.evidence[0].quote = "Ali".into();
     alice.evidence[0].end_utf16 = alice.evidence[0].start_utf16 + 3;
-    crate::narrative_extraction::nir1_entity_relation::tests::rebind_scope_tokens(db, &mut payload)?;
+    crate::narrative_extraction::nir1_entity_relation::tests::rebind_scope_tokens(
+        db,
+        &mut payload,
+    )?;
     let created = create_nir1_entity_relation_revision(db, payload)?;
     approve_typed_revision(db, "nir1-run", &created)?;
     publish_graph_index(&fixture.authority)?;
@@ -1321,7 +1324,13 @@ fn shared_reads_return_the_response_of_reading_per_revision_on_every_shape() -> 
     // variant for the shapes that fix those too.
     let expected: usize = shapes()
         .iter()
-        .map(|shape| if shape.all_requests { request_variants().len() } else { 1 })
+        .map(|shape| {
+            if shape.all_requests {
+                request_variants().len()
+            } else {
+                1
+            }
+        })
         .sum::<usize>()
         * 2;
     for shape in shapes() {
@@ -1414,11 +1423,18 @@ fn project_reads_of(
     Ok((revisions, counts))
 }
 
+// The test seam takes the Scope authority from the registration's copy, so
+// the query reads none of it again. The product query has no such copy and
+// reads it (`a_registered_query_reads_the_project_authority_without_the_copy`).
+#[cfg(feature = "nir1-c-query-test-seam")]
 #[test]
 fn a_registered_query_reads_no_project_authority() -> Result<()> {
     use project_read_probe::Read;
     let novel = novel_fixture(10, 5, ReviewMode::Scene)?;
-    let (revisions, reads) = project_reads_of(&novel.fixture, "m1", false)?;
+    let (revisions, reads) =
+        crate::narrative_extraction::nir1_graph::with_query_reads_from_registered_scope(|| {
+            project_reads_of(&novel.fixture, "m1", false)
+        })?;
     assert!(revisions >= 8);
     assert_eq!(
         reads,
@@ -1428,6 +1444,19 @@ fn a_registered_query_reads_no_project_authority() -> Result<()> {
             (Read::QueryViewpoint, 1),
         ])
     );
+    Ok(())
+}
+
+#[test]
+fn a_registered_query_reads_the_project_authority_without_the_copy() -> Result<()> {
+    use project_read_probe::Read;
+    let novel = novel_fixture(10, 5, ReviewMode::Scene)?;
+    let (revisions, reads) = project_reads_of(&novel.fixture, "m1", false)?;
+    assert!(revisions >= 8);
+    assert_eq!(reads[&Read::AuthorityTree], 1);
+    assert_eq!(reads[&Read::ScopeExtension], 1);
+    assert_eq!(reads[&Read::RegistryFull], 1);
+    assert_eq!(reads[&Read::RegistryRow], 1);
     Ok(())
 }
 
@@ -1594,7 +1623,10 @@ fn budget_fixture(total: usize, decoys: usize) -> Result<Fixture> {
             entity.scope.reading = exact_scene("a3-source");
             entity.scope.phase = "draft".into();
         }
-        crate::narrative_extraction::nir1_entity_relation::tests::rebind_scope_tokens(db, &mut payload)?;
+        crate::narrative_extraction::nir1_entity_relation::tests::rebind_scope_tokens(
+            db,
+            &mut payload,
+        )?;
         let created = create_nir1_entity_relation_revision(db, payload)?;
         approve_typed_revision(db, "nir1-run", &created)?;
     }
@@ -2772,7 +2804,13 @@ fn assert_four_revisions_floor(floor: usize, legacy: bool) -> Result<()> {
     let at = query(floor)?;
     assert_eq!(at.status, "available", "{floor}: {:?}", at.reason);
     let over = query(floor + 1)?;
-    assert_eq!(over.status, "unavailable", "{}: {:?}", floor + 1, over.reason);
+    assert_eq!(
+        over.status,
+        "unavailable",
+        "{}: {:?}",
+        floor + 1,
+        over.reason
+    );
     assert!(over.graph.is_none());
     assert_eq!(over.reason.as_deref(), Some(PEAK_LEDGER_REFUSAL));
     Ok(())
@@ -3185,7 +3223,11 @@ fn shared_bytes_equal_what_the_reads_return_on_a_product_project() -> Result<()>
             ("narrative_scene_scope_bindings", "audience_json", 3),
             ("narrative_scene_scope_bindings", "compatibility_marker", 1),
             ("narrative_scene_scope_bindings", "knowledge_holder_json", 3),
-            ("narrative_scene_scope_bindings", "material_constraint_json", 1),
+            (
+                "narrative_scene_scope_bindings",
+                "material_constraint_json",
+                1
+            ),
             ("narrative_scene_scope_bindings", "project_id", 3),
             ("narrative_scene_scope_bindings", "query_identity_json", 1),
             ("narrative_scene_scope_bindings", "scene_id", 2),
@@ -3368,7 +3410,10 @@ fn measure_the_shared_preflight_steps() -> Result<()> {
                 run()
             };
             conn.progress_handler(1, None::<fn() -> bool>)?;
-            Ok((counter.load(std::sync::atomic::Ordering::Relaxed), admission?.bytes))
+            Ok((
+                counter.load(std::sync::atomic::Ordering::Relaxed),
+                admission?.bytes,
+            ))
         };
         let (now, now_bytes) = steps(false)?;
         let (before, before_bytes) = steps(true)?;

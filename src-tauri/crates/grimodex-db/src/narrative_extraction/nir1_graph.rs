@@ -78,18 +78,19 @@ pub(crate) use self::input::{A2SqlObservation, A3SqlObservation};
 use self::memory::{RetainedLedger, RetainedPart};
 #[cfg(feature = "native-current-human-capture")]
 pub use self::related_scenes_requalification::{
-    requalify_graph_for_related_scenes, requalify_graph_only_click, with_graph_requalification_read,
-    GraphClickPath, GraphOnlyBudget, GraphOnlyRow, GraphPathAttachment, GraphPathEdge,
-    GraphPathEntity, GraphPathEvidence, GraphRequalification, GraphRequalificationDrop,
-    GraphRequalificationInput, QualifiedGraphForRelatedScenes, ATTACHMENT_TEXT_MAX_BYTES,
-    GRAPH_ONLY_VM_STEPS,
+    requalify_graph_for_related_scenes, requalify_graph_only_click,
+    with_graph_requalification_read, GraphClickPath, GraphOnlyBudget, GraphOnlyRow,
+    GraphPathAttachment, GraphPathEdge, GraphPathEntity, GraphPathEvidence, GraphRequalification,
+    GraphRequalificationDrop, GraphRequalificationInput, QualifiedGraphForRelatedScenes,
+    ATTACHMENT_TEXT_MAX_BYTES, GRAPH_ONLY_VM_STEPS,
 };
 #[cfg(feature = "native-current-human-capture")]
 pub use self::scene_disclosure::{
-    evaluate_graph_only_append, evaluate_graph_only_scene, requalify_graph_only_scene_disclosure, AppendSlot, EligibleGraphScene, GraphDisclosureQuery,
-    GraphDisclosureWorkspace, GraphOnlyCandidate, GraphOnlyClick, GraphOnlyScan,
-    GraphOnlyScanInput, GraphOnlySceneBinding, GraphOnlySceneDisclosure, GraphPathRevalidator,
-    GraphSceneRange, GraphSceneRevalidationRefused, NotAppended, COMMON_SLOT_RAW_LIMIT,
+    evaluate_graph_only_append, evaluate_graph_only_scene, requalify_graph_only_scene_disclosure,
+    AppendSlot, EligibleGraphScene, GraphDisclosureQuery, GraphDisclosureWorkspace,
+    GraphOnlyCandidate, GraphOnlyClick, GraphOnlyScan, GraphOnlyScanInput, GraphOnlySceneBinding,
+    GraphOnlySceneDisclosure, GraphPathRevalidator, GraphSceneRange, GraphSceneRevalidationRefused,
+    NotAppended, COMMON_SLOT_RAW_LIMIT,
 };
 use self::scenes::{SceneJoinBudget, ScenePinLocator};
 use self::worker_frame::{
@@ -173,6 +174,48 @@ pub(in crate::narrative_extraction) fn archived_in_chain(
 // is a fail-closed guard, not an allocator measurement or a completion claim.
 const TRANSIENT_JSON_MULTIPLIER: usize = 8;
 const TRANSIENT_BYTES_PER_ROW: usize = 4 * 1024;
+
+#[cfg(feature = "nir1-c-query-test-seam")]
+thread_local! {
+    /// Test seam only: a query takes the live Scope authority from the
+    /// registration's copy instead of reading it again. Nothing sets it outside
+    /// `with_query_reads_from_registered_scope`, so the product query reads as before.
+    static QUERY_READS_FROM_REGISTERED_SCOPE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Run `operation` with the query reading the Scope authority from the
+/// registration's copy (test seam only; see `QUERY_READS_FROM_REGISTERED_SCOPE`).
+#[cfg(feature = "nir1-c-query-test-seam")]
+pub(crate) fn with_query_reads_from_registered_scope<T>(operation: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            QUERY_READS_FROM_REGISTERED_SCOPE.with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore = Restore(QUERY_READS_FROM_REGISTERED_SCOPE.with(|flag| flag.replace(true)));
+    operation()
+}
+
+/// The registration's copy of the Scope authority, decoded, when the test seam
+/// asks for it for this project. `None` otherwise.
+#[cfg(feature = "nir1-c-query-test-seam")]
+fn copy_scope_for_query(
+    registration: &Registration,
+    project_id: &str,
+) -> Result<Option<crate::narrative_extraction::project_scope_authority::LiveProjectScopeRead>> {
+    if !QUERY_READS_FROM_REGISTERED_SCOPE.with(std::cell::Cell::get)
+        || registration.project != project_id
+    {
+        return Ok(None);
+    }
+    registration
+        .scope_copy
+        .as_ref()
+        .map(RegisteredScope::decode)
+        .transpose()
+}
 
 #[cfg(test)]
 thread_local! {
@@ -746,7 +789,8 @@ impl Nir1GraphReader {
                     scratch_scope,
                     Some(input::REVISION_A2_BYTES),
                     #[cfg(feature = "nir1-c-query-test-seam")]
-                    matches!(self.connection, ReaderConnection::Borrowed).then_some(&mut scope_copy),
+                    matches!(self.connection, ReaderConnection::Borrowed)
+                        .then_some(&mut scope_copy),
                 )? {
                     return Ok(None);
                 }
@@ -1082,6 +1126,12 @@ impl Nir1GraphReader {
         }
         let identity = registration.identity.clone();
         let expected_seal = registration.seal.clone();
+        #[cfg(feature = "nir1-c-query-test-seam")]
+        let mut preloaded_scope = copy_scope_for_query(registration, &request.project_id)?;
+        #[cfg(not(feature = "nir1-c-query-test-seam"))]
+        let mut preloaded_scope: Option<
+            crate::narrative_extraction::project_scope_authority::LiveProjectScopeRead,
+        > = None;
         let budget = CapacityBudget::new(sql_steps, deadline);
         let owner_stopped = Arc::new(AtomicBool::new(false));
         let (external_stop, external_deadline, finalization_signal, external_progress) =
@@ -1172,6 +1222,7 @@ impl Nir1GraphReader {
                     control,
                     &mut _observation,
                     worker_path,
+                    preloaded_scope.take(),
                 )
             },
         );
@@ -1894,6 +1945,9 @@ fn query_in_snapshot(
     control: &mut dyn GraphWorkControl,
     _observation: &mut Option<&mut StageObservation>,
     worker_path: bool,
+    mut preloaded_scope: Option<
+        crate::narrative_extraction::project_scope_authority::LiveProjectScopeRead,
+    >,
 ) -> Result<Nir1GraphResponse> {
     let mut usage = QueryUsage::default();
     usage.admit(
@@ -2115,11 +2169,19 @@ fn query_in_snapshot(
                     #[cfg(feature = "nir1-material-diagnostics")]
                     let a3_started = _observation.as_ref().map(|_| Instant::now());
                     if first_project_reads {
-                        project_reads = Some(Nir1ProjectReads::load(
-                            conn,
-                            &request.project_id,
-                            &request.query_scene_id,
-                        )?);
+                        project_reads = Some(match preloaded_scope.take() {
+                            Some(preloaded) => Nir1ProjectReads::load_from(
+                                conn,
+                                &request.project_id,
+                                &request.query_scene_id,
+                                Some(preloaded),
+                            )?,
+                            None => Nir1ProjectReads::load(
+                                conn,
+                                &request.project_id,
+                                &request.query_scene_id,
+                            )?,
+                        });
                     }
                     let reads = project_reads
                         .as_ref()
