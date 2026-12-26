@@ -201,6 +201,18 @@ impl Nir1ProjectReads {
     /// Read the shared set. The caller owns a read transaction and has
     /// admitted the rows and bytes of this set against its budget.
     pub(crate) fn load(conn: &Connection, project_id: &str, query_scene_id: &str) -> Result<Self> {
+        Self::load_from(conn, project_id, query_scene_id, None)
+    }
+
+    /// [`Self::load`], with the live Scope authority taken from `preloaded`
+    /// when given. Only the test seam passes one (a registration's copy); the
+    /// product always passes `None` and reads the authority as before.
+    pub(crate) fn load_from(
+        conn: &Connection,
+        project_id: &str,
+        query_scene_id: &str,
+        preloaded: Option<LiveProjectScopeRead>,
+    ) -> Result<Self> {
         anyhow::ensure!(
             !conn.is_autocommit(),
             "NIR1_ENTITY_RELATION_A3_REQUIRES_READ_TRANSACTION"
@@ -212,11 +224,14 @@ impl Nir1ProjectReads {
         check_active_work(conn)?;
         let epoch = super::read_current_epoch(conn, project_id)?;
         check_active_work(conn)?;
-        let loaded = load_live_project_scope_authority_with_scene_bindings(
-            conn,
-            project_id,
-            &format!("project:scope-authority:{project_id}"),
-        );
+        let loaded = match preloaded {
+            Some(read) => Ok(read),
+            None => load_live_project_scope_authority_with_scene_bindings(
+                conn,
+                project_id,
+                &format!("project:scope-authority:{project_id}"),
+            ),
+        };
         let (authority, scene_bindings) = match loaded {
             Ok(read) => (Some(read.authority), read.scene_bindings),
             Err(error) if is_validation_terminated(&error) => return Err(error),
@@ -340,6 +355,11 @@ impl<'p> RegistrationProjectReads<'p> {
         }
         let read = super::read_current_epoch(conn, self.project_id)?;
         Ok(self.epoch.get_or_init(|| read))
+    }
+
+    #[cfg(feature = "nir1-c-query-test-seam")]
+    pub(crate) fn loaded_scope(&self) -> Option<&LiveProjectScopeRead> {
+        self.scope.get()
     }
 
     /// The live Scope authority and the validated Scene bindings.
