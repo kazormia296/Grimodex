@@ -799,7 +799,6 @@ mod tests {
             &[
                 ("/title", false),
                 ("/startGranularity", true),
-                ("/dateOrigin", true),
             ],
         );
         assert_eq!(result["touchedFields"], fields_for("author", &["/title"]));

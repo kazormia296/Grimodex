@@ -118,8 +118,12 @@ export function buildAgentApprovalEventCreateCard(
       chars += valueChars(after);
       fields.push({ field, before: null, after });
     }
-    // Native は dateOrigin 以外の 15 欄を必ず返す。
-    if (seen.size !== 15 || fields.length === 0) return unsupported;
+    // Native は dateOrigin 以外の欄を必ず返す。欠けたカードは開始日などを黙って落とす。
+    const missingRequired = Object.keys(FIELD_KINDS).some(
+      (field) =>
+        field !== "dateOrigin" && !seen.has(field as AgentApprovalFieldName),
+    );
+    if (missingRequired || fields.length === 0) return unsupported;
     if (tooManyParticipants || chars > AGENT_APPROVAL_CARD_MAX_CHARS)
       return { kind: "refused", reason: "request_too_large" };
     return {

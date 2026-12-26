@@ -9880,8 +9880,8 @@ fn derive_event_update_fields(
 }
 
 /// 由来の欄の書込み。`None` は書かない、`Some(None)` は NULL、`Some(Some(v))` は v。
-fn date_origin_write(date_changed: bool, repaired: bool) -> Option<Option<&'static str>> {
-    if repaired {
+fn date_origin_write(date_changed: bool, provisional_repair: bool) -> Option<Option<&'static str>> {
+    if provisional_repair {
         Some(Some("app-provisional"))
     } else if date_changed {
         Some(None)
@@ -10090,7 +10090,7 @@ fn derive_event_update_fields_with_snapshot(
     if let Some(stored) = stored {
         if let Some(origin) = date_origin_write(
             date_changed_for_origin(&canonical_start, &canonical_end, current, payload),
-            repair.is_some(),
+            matches!(repair, Some(crate::chronicle_date_migration::DateRepair::Provisional(_))),
         ) {
             let after = origin.map_or(Value::Null, |value| Value::String(value.to_string()));
             if stored.get("dateOrigin").cloned().unwrap_or(Value::Null) != after {
@@ -10672,7 +10672,7 @@ fn agent_event_update_with_request_and_authority_impl(
 
             match date_origin_write(
                 date_changed_for_origin(&canonical_start, &canonical_end, &current, &payload),
-                repair.is_some(),
+                matches!(repair, Some(crate::chronicle_date_migration::DateRepair::Provisional(_))),
             ) {
                 Some(Some(origin)) => sets.push(format!("date_origin = '{origin}'")),
                 Some(None) => sets.push("date_origin = NULL".to_string()),
