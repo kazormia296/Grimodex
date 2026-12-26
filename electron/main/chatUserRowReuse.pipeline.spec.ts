@@ -80,6 +80,7 @@ const chatApiPath = vi.hoisted(() => "@/features/chat/chatApi");
 vi.mock(chatApiPath, async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   generateSessionTitle: async () => null,
+  updateSessionTitleIfAutomatic: async () => false,
   sendChatMessageStream: async (
     messages: Payload[],
     _params: unknown,
