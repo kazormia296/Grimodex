@@ -1715,6 +1715,9 @@ export interface NapiBackendLike {
   ): Promise<string>;
   narrativeExtractionGetRunReviewBundle(payload: unknown): Promise<string>;
   narrativeExtractionAppendRevision(payload: unknown): Promise<string>;
+  narrativeExtractionDiscardUnreadableD4Proposal?(
+    payload: unknown,
+  ): Promise<string>;
   narrativeExtractionAppendDecision(payload: unknown): Promise<string>;
   narrativeExtractionAppendHumanDecision(payload: unknown): Promise<string>;
   narrativeExtractionChronicleBulkApprove(payload: unknown): Promise<string>;
@@ -1911,6 +1914,21 @@ function requireString(args: CommandArgs, key: string, cmd: string): string {
     );
   }
   return value;
+}
+
+function requireD4DiscardProposalArgs(args: CommandArgs): CommandArgs {
+  const command = "narrative_extraction_discard_unreadable_d4_proposal";
+  const keys = Object.keys(args).sort();
+  if (keys.join(",") !== "projectId,proposalId") {
+    throw new Error(`invalid args for command \`${command}\``);
+  }
+  for (const key of keys) {
+    const value = requireString(args, key, command);
+    if (value.trim().length === 0 || value.length > 512) {
+      throw new Error(`invalid args \`${key}\` for command \`${command}\``);
+    }
+  }
+  return { projectId: args.projectId, proposalId: args.proposalId };
 }
 
 function requireCanonicalPositiveDecimalString(
@@ -13925,6 +13943,16 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         await b.narrativeExtractionAppendRevision(
           requirePresent(a, "payload", "narrative_extraction_append_revision"),
         ),
+      ),
+  },
+  narrative_extraction_discard_unreadable_d4_proposal: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeExtractionDiscardUnreadableD4Proposal,
+          "narrativeExtractionDiscardUnreadableD4Proposal",
+        )(requireD4DiscardProposalArgs(a)),
       ),
   },
   narrative_extraction_append_decision: {

@@ -1225,6 +1225,7 @@ export declare class Backend {
   narrativeExtractionCreateHumanDerivedRevision(payload: any): Promise<string>
   narrativeExtractionGetRunReviewBundle(payload: any): Promise<string>
   narrativeExtractionAppendRevision(payload: any): Promise<string>
+  narrativeExtractionDiscardUnreadableD4Proposal(payload: any): Promise<string>
   identityCorrectionExtractionApply(payload: any): Promise<string>
   identityCorrectionRuleReapply(payload: any): Promise<string>
   narrativeExtractionAppendDecision(payload: any): Promise<string>
