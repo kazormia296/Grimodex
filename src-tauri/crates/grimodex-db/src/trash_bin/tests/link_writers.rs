@@ -623,3 +623,42 @@ fn 一括編集の履歴に配列や文字列の行があっても本文と参�
     restore_beside_row("chronicle_bulk", "[1]")?;
     restore_beside_row("chronicle_bulk", "\"文字\"")
 }
+
+fn edit_reveal(db: &Database, scene: &str) -> anyhow::Result<Value> {
+    let base: i64 = one(db, "SELECT version FROM events WHERE id='e'")?;
+    crate::agent_writes::agent_event_update_impl(
+        db,
+        serde_json::from_value(json!({
+            "projectId": PROJECT, "sessionId": "session", "surface": "manual",
+            "eventId": "e", "baseVersion": base, "revealSceneId": scene
+        }))?,
+    )
+}
+
+#[test]
+fn 削除後の開示の編集を往復しても戻した開示が残る() -> anyhow::Result<()> {
+    let db = test_db();
+    run(
+        &db,
+        "INSERT INTO tree_nodes(id,project_id,node_type) VALUES
+           ('old-scene','default-project','scene'),('next','default-project','scene');
+         INSERT INTO events(id,project_id,title,ordinal,reveal_scene_id)
+           VALUES('e','default-project','出来事','a0','old-scene');",
+    )?;
+    let receipt = capture(&db, "scene", "old-scene")?;
+    run(&db, "DELETE FROM tree_nodes WHERE id='old-scene'")?;
+    let mut request = serde_json::to_value(scene_structure_payload("item"))?;
+    request["linkReceiptId"] = receipt["receiptId"].clone();
+    create(&db, serde_json::from_value(request)?)?;
+    let moved = edit_reveal(&db, "next")?;
+    replay(&db, &moved, "undo")?;
+
+    let new_id = restore(&db, restore_request("item"))?.new_id;
+    let reveal = "SELECT ifnull(reveal_scene_id,'') FROM events WHERE id='e'";
+    assert_eq!(one::<String>(&db, reveal)?, new_id);
+    replay(&db, &moved, "redo")?;
+    assert_eq!(one::<String>(&db, reveal)?, "next");
+    replay(&db, &moved, "undo")?;
+    assert_eq!(one::<String>(&db, reveal)?, new_id);
+    Ok(())
+}

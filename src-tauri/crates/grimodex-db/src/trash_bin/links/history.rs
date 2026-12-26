@@ -112,7 +112,8 @@ fn patch_bulk(
 
 /// 1 つの操作の前後の写しを直し、直した側を返す。原本が無い時は、元の番号を戻した番号に替える。
 /// 原本が残る時の参加は、原本を名指す側に戻した番号を足す。
-/// 空の値は、削除の後の操作で、前後のどちらもその値を持たない時だけ埋める。
+/// 削除の後の操作では、参加は前後のどちらも戻した番号を持たない時に足し、
+/// 開示は空の側を戻した値で埋める。
 fn patch(
     sides: [Option<&mut Value>; 2],
     (original, id): (&str, &str),
@@ -168,15 +169,13 @@ fn patch(
                     .and_then(Value::as_object_mut)
             });
             for key in *keys {
-                let fill = after_deletion
-                    && sides
-                        .iter()
-                        .flatten()
-                        .all(|data| data.get(*key).is_none_or(Value::is_null));
                 for (data, changed) in sides.iter_mut().zip(&mut changed) {
                     let Some(data) = data else {
                         continue;
                     };
+                    // 前と後は別々に見る。作者が開示を空にした編集も、やり直すと戻した値に
+                    // なる。空の側を埋める方を取り、この形は変えない。
+                    let fill = after_deletion && data.get(*key).is_none_or(Value::is_null);
                     if fill
                         || replaced
                             .is_some_and(|old| data.get(*key).is_some_and(|value| value == old))
