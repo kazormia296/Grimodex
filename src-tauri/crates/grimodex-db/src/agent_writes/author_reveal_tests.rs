@@ -726,6 +726,10 @@ src-tauri/crates/grimodex-db/src/trash_bin/links.rs:"SELECT id AS event_id FROM 
 src-tauri/crates/grimodex-db/src/trash_bin/links/apply.rs:"@",
 src-tauri/crates/grimodex-db/src/trash_bin/tests/link_writers.rs:INSERT INTO events(id,project_id,title,reveal_scene_id,@) VALUES
 src-tauri/crates/grimodex-db/src/trash_bin/tests/link_writers.rs:AND @='restored-scene:item'"
+src-tauri/crates/grimodex-db/src/trash_bin/tests/link_writers.rs:run(&db, "UPDATE events SET @='old-scene'")?;
+src-tauri/crates/grimodex-db/src/trash_bin/tests/link_writers.rs:let reveal = "SELECT ifnull(@,'') || '/' || ifnull(reveal_scene_id,'')
+src-tauri/crates/grimodex-db/src/trash_bin/tests/link_writers.rs:"UPDATE events SET reveal_scene_id='old-scene', @='old-scene'",
+src-tauri/crates/grimodex-db/src/trash_bin/tests/link_writers.rs:let reveal = "SELECT reveal_scene_id || '/' || @ FROM events WHERE id='e'";
 src-tauri/crates/grimodex-db/src/trash_bin/tests/links.rs:INSERT INTO events(id,project_id,reveal_scene_id,@) VALUES
 src-tauri/crates/grimodex-db/src/trash_bin/tests/links.rs:UPDATE events SET @='next' WHERE id='other';
 src-tauri/crates/grimodex-db/src/trash_bin/tests/links.rs:"SELECT reveal_scene_id,@ FROM events ORDER BY id",
