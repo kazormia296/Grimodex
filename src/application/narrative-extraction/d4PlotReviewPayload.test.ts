@@ -139,7 +139,7 @@ describe("buildD4PlotReviewPayload", () => {
     expect(result.payload).toStrictEqual(fixture.savedPayload);
     expect(result.drops).toStrictEqual(fixture.expectedDrops);
   });
-  it("keeps a marker with no original refs", () => {
+  it("omits a marker with no refs so the payload has no empty markerRefs", () => {
     const source = unit(bound, (documentRef) =>
       documentRef === "s2"
         ? { status: "same-scene-different-phase", markerRefs: [] }
@@ -151,7 +151,14 @@ describe("buildD4PlotReviewPayload", () => {
     expect(result.drops).toEqual([]);
     expect(
       result.payload.markers.map(({ documentRef }) => documentRef),
-    ).toEqual(["s2", "s1"]);
+    ).toEqual(["s1"]);
+    expect(
+      result.payload.markers.some(
+        (marker) =>
+          marker.existing.status === "same-scene-different-phase" &&
+          marker.existing.markerRefs.length === 0,
+      ),
+    ).toBe(false);
   });
   it("builds the explicit persistence shape", () => {
     expect(buildD4PlotReviewPayload(unit())).toStrictEqual({
