@@ -42,6 +42,7 @@ import {
   readAiPhaseModeValue,
   resolveAiPhaseMode,
 } from "@/features/codex/context/aiPhaseResolution";
+import { resolveApplicablePhases } from "@/features/codex/context/resolveApplicablePhases";
 import {
   filterImpactReferenceDetails,
   resolveVisibleImpactReferences,
@@ -167,6 +168,54 @@ function changesForAi(
   });
 }
 
+function payloadsForScenes(
+  scenes: readonly { scene_id: string; scene_text: string }[],
+  entryId: string,
+  entryName: string,
+  entryType: string,
+  changeId: string,
+  changes: ImpactChange[],
+  phaseIdsByChange: ReadonlyMap<ImpactChange, string>,
+  built: CodexSnapshotResult,
+  lang: string,
+): ImpactScenePayload[] {
+  const state = usePhaseStore.getState();
+  const mode = resolveAiPhaseMode(readAiPhaseModeValue(state));
+  return scenes.map((scene) => {
+    const applicableIds = new Set(
+      mode.kind === "resolved"
+        ? resolveApplicablePhases({
+            phases: state.phasesByEntry[entryId] ?? [],
+            index: state.sceneTimeIndex,
+            mode: mode.mode,
+            anchor: { kind: "scene", sceneId: scene.scene_id },
+          }).applicablePhases.map((phase) => phase.id)
+        : [],
+    );
+    const sceneChanges = changesForAi(
+      changes.filter((change) => {
+        const phaseId = phaseIdsByChange.get(change);
+        return phaseId === undefined || applicableIds.has(phaseId);
+      }),
+      phaseIdsByChange,
+      built,
+      lang,
+    );
+    const payload: ImpactDiffPayload = {
+      change_id: changeId,
+      entry_id: entryId,
+      entry_name: entryName,
+      entry_type: entryType,
+      change_summary: summarizeChanges(sceneChanges),
+      changes: sceneChanges,
+    };
+    return {
+      ...scene,
+      codex_payload_json: JSON.stringify(payload),
+    };
+  });
+}
+
 function baselineHashExpectation(
   baseline: CodexSnapshot | null,
 ): BaselineHashExpectation {
@@ -253,6 +302,10 @@ interface ImpactSceneSource {
   scene_text: string;
 }
 
+interface ImpactScenePayload extends ImpactSceneSource {
+  codex_payload_json: string;
+}
+
 async function getCandidateSceneSources(
   projectId: string,
   candidates: SceneCandidate[],
@@ -270,17 +323,19 @@ async function getCandidateSceneSources(
 }
 
 function sameSceneSourceSet(
-  expected: readonly ImpactSceneSource[],
-  actual: readonly ImpactSceneSource[],
+  expected: readonly ImpactScenePayload[],
+  actual: readonly ImpactScenePayload[],
 ): boolean {
   if (expected.length !== actual.length) return false;
-  const actualById = new Map(
-    actual.map((scene) => [scene.scene_id, scene.scene_text]),
-  );
-  if (actualById.size !== actual.length) return false;
-  return expected.every(
-    (scene) => actualById.get(scene.scene_id) === scene.scene_text,
-  );
+  const actualByScene = new Map(actual.map((scene) => [scene.scene_id, scene]));
+  if (actualByScene.size !== actual.length) return false;
+  return expected.every((scene) => {
+    const current = actualByScene.get(scene.scene_id);
+    return (
+      current?.scene_text === scene.scene_text &&
+      current.codex_payload_json === scene.codex_payload_json
+    );
+  });
 }
 
 function baselineIsCurrent(
@@ -312,7 +367,13 @@ interface ImpactInputValidation {
   mentionTerms: string[];
   referenceIds: readonly string[];
   visibleReferences: ReadonlySet<string>;
-  expectedScenes: readonly ImpactSceneSource[];
+  expectedScenes: readonly ImpactScenePayload[];
+  entryName: string;
+  entryType: string;
+  changeId: string;
+  changes: ImpactChange[];
+  phaseIdsByChange: ReadonlyMap<ImpactChange, string>;
+  lang: string;
 }
 
 async function captureValidatedImpactInputs({
@@ -326,6 +387,12 @@ async function captureValidatedImpactInputs({
   referenceIds,
   visibleReferences,
   expectedScenes,
+  entryName,
+  entryType,
+  changeId,
+  changes,
+  phaseIdsByChange,
+  lang,
 }: ImpactInputValidation): Promise<SqliteSourceRevisionGuard | null> {
   // Capture the revision first. The backend (or guarded baseline write) rejects
   // any mutation that races the baseline/candidate/text reads below.
@@ -369,9 +436,20 @@ async function captureValidatedImpactInputs({
     mentionTerms,
     { limit: CANDIDATE_LIMIT },
   );
-  const latestScenes = await getCandidateSceneSources(
+  const latestSceneSources = await getCandidateSceneSources(
     projectId,
     latestCandidates,
+  );
+  const latestScenes = payloadsForScenes(
+    latestSceneSources,
+    entryId,
+    entryName,
+    entryType,
+    changeId,
+    changes,
+    phaseIdsByChange,
+    latest,
+    lang,
   );
   return hasKnownPhaseMode() && sameSceneSourceSet(expectedScenes, latestScenes)
     ? latest.sourceRevision
@@ -529,6 +607,7 @@ export async function runImpactReview(
     .filter((s) => s.trim() !== "")
     .join("。");
   const mentionTerms = [entryName, ...snapshot.aliases];
+  const lang = getCurrentProjectLanguage();
   const validationContext = {
     entryId,
     projectId,
@@ -539,9 +618,15 @@ export async function runImpactReview(
     mentionTerms,
     referenceIds: filtered.referenceIds,
     visibleReferences: filtered.visibleReferences,
+    entryName,
+    entryType,
+    changeId,
+    changes,
+    phaseIdsByChange: phaseSummaryIds,
+    lang,
   };
   const advanceBaselineIfInputsCurrent = async (
-    expectedScenes: readonly ImpactSceneSource[],
+    expectedScenes: readonly ImpactScenePayload[],
   ): Promise<boolean> => {
     const sourceGuard = await captureValidatedImpactInputs({
       ...validationContext,
@@ -583,23 +668,18 @@ export async function runImpactReview(
     };
   }
 
-  const lang = getCurrentProjectLanguage();
-  const diffPayload: ImpactDiffPayload = {
-    change_id: changeId,
-    entry_id: entryId,
-    entry_name: entryName,
-    entry_type: entryType,
-    change_summary: changeSummary,
-    changes: changesForAi(changes, phaseSummaryIds, built, lang),
-  };
-  const codexPayloadJson = JSON.stringify(diffPayload);
-
   const sceneSources = await getCandidateSceneSources(projectId, candidates);
-  const scenes = sceneSources.map((scene) => ({
-    scene_id: scene.scene_id,
-    codex_payload_json: codexPayloadJson,
-    scene_text: scene.scene_text,
-  }));
+  const scenes = payloadsForScenes(
+    sceneSources,
+    entryId,
+    entryName,
+    entryType,
+    changeId,
+    changes,
+    phaseSummaryIds,
+    built,
+    lang,
+  );
 
   if (scenes.length === 0) {
     const advanced = await advanceBaselineIfInputsCurrent([]);
@@ -622,7 +702,7 @@ export async function runImpactReview(
     effectType: "impact_review",
     provider: ov.provider,
     endpointId: ov.endpointId,
-    codex: diffPayload,
+    codex: scenes.map((scene) => scene.codex_payload_json),
     scene: scenes.map((s) => normalizeText(s.scene_text)).join("|"),
     scope: `impact:${entryId}:${changeId}`,
   });

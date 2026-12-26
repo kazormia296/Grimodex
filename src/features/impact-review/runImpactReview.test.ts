@@ -45,6 +45,9 @@ import { buildCodexSnapshot } from "./snapshot";
 import { getBaseline, saveBaseline } from "./baseline";
 import { narrowCandidateScenes } from "./narrowing";
 import { runPostEffectMulti } from "@/features/post-effect/api";
+import { usePhaseStore } from "@/features/codex/phaseStore";
+import { resolveApplicablePhases } from "@/features/codex/context/resolveApplicablePhases";
+import type { CodexEntryPhase } from "@/features/codex/phaseApi";
 
 const snap: CodexSnapshot = {
   name: "アリス",
@@ -77,10 +80,143 @@ const built = {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  usePhaseStore.setState({
+    phasesByEntry: {},
+    sceneTimeIndex: {
+      readingOrder: new Map(),
+      explicitStoryOrder: new Map(),
+      inheritedStoryOrder: new Map(),
+      liveSceneCount: 0,
+      scheduledSceneCount: 0,
+      revision: 0,
+    },
+    resolutionMode: "reading",
+  });
   vi.mocked(buildCodexSnapshot).mockResolvedValue(built);
+  vi.mocked(narrowCandidateScenes).mockResolvedValue([]);
+  vi.mocked(runPostEffectMulti).mockResolvedValue({
+    runId: "r1",
+    cleanup: () => {},
+  });
 });
 
 describe("runImpactReview", () => {
+  it("builds each scene payload from the phases resolved at that scene", async () => {
+    const phases = [
+      {
+        id: "p1",
+        entryId: "e1",
+        anchorNodeId: "s1",
+        createdAt: "2026-01-01T00:00:00Z",
+      },
+      {
+        id: "p2",
+        entryId: "e1",
+        anchorNodeId: "s2",
+        createdAt: "2026-01-02T00:00:00Z",
+      },
+    ] as CodexEntryPhase[];
+    const index = {
+      readingOrder: new Map([
+        ["s1", 0],
+        ["s2", 1],
+      ]),
+      explicitStoryOrder: new Map<string, string>(),
+      inheritedStoryOrder: new Map<string, string>(),
+      liveSceneCount: 2,
+      scheduledSceneCount: 0,
+      revision: 1,
+    };
+    usePhaseStore.setState({
+      phasesByEntry: { e1: phases },
+      sceneTimeIndex: index,
+      resolutionMode: "reading",
+    });
+    const current = {
+      ...snap,
+      phases: [
+        {
+          phaseId: "p1",
+          label: "前段階",
+          summary: null,
+          contentPlain: "前段階の変更",
+          details: [],
+        },
+        {
+          phaseId: "p2",
+          label: "後段階",
+          summary: null,
+          contentPlain: "後の変更",
+          details: [],
+        },
+      ],
+    };
+    vi.mocked(buildCodexSnapshot).mockResolvedValue({
+      ...built,
+      snapshot: current,
+    });
+    vi.mocked(narrowCandidateScenes).mockResolvedValue([
+      { sceneId: "s1", score: 1, matchedBy: ["dense"] },
+      { sceneId: "s2", score: 1, matchedBy: ["dense"] },
+    ]);
+    vi.mocked(runPostEffectMulti).mockResolvedValue({
+      runId: "r1",
+      cleanup: () => {},
+    });
+    vi.mocked(getBaseline).mockResolvedValue({
+      ...snap,
+      phases: [
+        {
+          phaseId: "p1",
+          label: "前段階",
+          summary: null,
+          contentPlain: "前の前段階",
+          details: [],
+        },
+        {
+          phaseId: "p2",
+          label: "後段階",
+          summary: null,
+          contentPlain: "前の内容",
+          details: [],
+        },
+      ],
+    });
+
+    await runImpactReview("e1");
+
+    const request = vi.mocked(runPostEffectMulti).mock.calls[0][0];
+    const payloadByScene = new Map(
+      request.scenes.map((scene) => [
+        scene.scene_id,
+        JSON.parse(scene.codex_payload_json) as {
+          change_id: string;
+          change_summary: string;
+          changes: Array<{ phase?: string; new: string }>;
+        },
+      ]),
+    );
+    const resolvedIds = (sceneId: string) =>
+      resolveApplicablePhases({
+        phases,
+        index,
+        mode: "reading",
+        anchor: { kind: "scene", sceneId },
+      }).applicablePhases.map((phase) => phase.id);
+    expect(resolvedIds("s1")).toEqual(["p1"]);
+    expect(resolvedIds("s2")).toEqual(["p1", "p2"]);
+    expect(
+      payloadByScene.get("s1")?.changes.map((change) => change.phase),
+    ).toEqual(["前段階"]);
+    expect(
+      payloadByScene.get("s2")?.changes.map((change) => change.phase),
+    ).toEqual(["前段階", "後段階"]);
+    expect(payloadByScene.get("s1")?.change_summary).toContain("前段階");
+    expect(payloadByScene.get("s1")?.change_summary).not.toContain("後段階");
+    expect(payloadByScene.get("s1")?.change_id).toBe(
+      payloadByScene.get("s2")?.change_id,
+    );
+  });
   it("returns no-change and does NOT run when baseline equals current", async () => {
     vi.mocked(getBaseline).mockResolvedValue({ ...snap });
     const res = await runImpactReview("e1");
