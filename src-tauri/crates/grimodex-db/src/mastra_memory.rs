@@ -1236,6 +1236,25 @@ fn message_value(conn: &Connection, message_id: &str) -> Result<Option<Value>> {
     stored_message(conn, message_id, None)
 }
 
+/// 行に保存された部品の本文（読めない時は None）。
+fn stored_parts_text(conn: &Connection, message_id: &str) -> Result<Option<String>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT parts_json FROM mastra_message_parts WHERE message_id = ?1",
+            params![message_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(raw
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .map(|content| text_content(&content)))
+}
+
+/// 行の部品が、行の本文と一致して保存されているか。
+fn stored_parts_match(conn: &Connection, message_id: &str, body: &str) -> Result<bool> {
+    Ok(stored_parts_text(conn, message_id)?.as_deref() == Some(body))
+}
+
 fn stored_message(
     conn: &Connection,
     message_id: &str,
@@ -1511,14 +1530,34 @@ fn write_message(
         *refused += 1;
         return Ok(None);
     }
+    let mut author_body: Option<String> = None;
     let previous = if let Some((session_id, role)) = &existing {
         if session_id != &message.thread_id || role != &message.role {
             return refuse(MemoryRefusal::ScopeMismatch);
         }
-        let incoming = (!captured).then_some(&message.content);
-        let Some(current) = stored_message(conn, &message.id, incoming)? else {
+        let Some(current) = stored_message(conn, &message.id, None)? else {
             return Ok(None);
         };
+        if !captured {
+            let row_body = text_content(&current["content"]);
+            let incoming_body = text_content(&message.content);
+            if incoming_body != row_body && !stored_parts_match(conn, &message.id, &row_body)? {
+                // 部品が画面の本文と合わず、本文も違う。完了の文を採るのは、途中で止めた
+                // 返答の続きの時だけ（assistant、空でない本文、部品がまだ無い行）。
+                // それ以外で作者が本文を直していた行は、本文を画面のまま残し、
+                // 部品と metadata だけを書く。空の本文と user の行は従来どおり飛ばす。
+                let continues = message.role == "assistant"
+                    && !row_body.is_empty()
+                    && stored_parts_text(conn, &message.id)?.is_none()
+                    && incoming_body.starts_with(&row_body);
+                if !continues {
+                    if row_body.is_empty() || message.role != "assistant" {
+                        return Ok(None);
+                    }
+                    author_body = Some(row_body);
+                }
+            }
+        }
         Some(current)
     } else {
         None
@@ -1598,7 +1637,7 @@ fn write_message(
                 message.id,
                 message.thread_id,
                 message.role,
-                body,
+                author_body.clone().unwrap_or_else(|| body.clone()),
                 metadata,
                 created_at
             ],

@@ -97,8 +97,9 @@ for (const [language, original, revised] of [
           ],
         }),
       );
-    // A row without stored parts keeps the text the author sees.
-    assert.deepEqual((await save(parts)).messages, []);
+    // A row without stored parts keeps the text the author sees; the parts and
+    // metadata of the save are still written.
+    assert.equal((await save(parts)).messages.length, 1);
     assert.deepEqual(await message(), [{ rowid, content: original }]);
     assert.deepEqual(await matches(original), expected, "text kept");
     // Saving the same text stores the parts, and later saves may revise them.
