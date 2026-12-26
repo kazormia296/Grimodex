@@ -9,7 +9,7 @@ export interface MoveTreeNodePorts {
   persist(
     id: string,
     patch: { parentId: string | null; sortOrder: string },
-  ): Promise<{ updatedAt?: string } | void>;
+  ): Promise<{ sortOrder?: string; updatedAt?: string } | void>;
   recomputeSceneOrder(nodes: readonly TreeNodeData[]): void;
   isReplaying(): boolean;
   pushHistory(command: HistoryCommand): void;
@@ -83,15 +83,18 @@ async function moveTreeNodeWithAuthority(
   const sortOrder = nextSortOrder(nodes, id, newParentId, afterId);
   const apply = (
     parentId: string | null,
-    nextSortOrderValue: string,
-    updatedAt?: string,
+    requestedSortOrder: string,
+    persisted?: { sortOrder?: string; updatedAt?: string } | void,
   ) => {
+    // The DB may store a different key than the requested one; show the stored.
+    const storedSortOrder = persisted?.sortOrder ?? requestedSortOrder;
+    const updatedAt = persisted?.updatedAt;
     const next = ports.getNodes().map((candidate) =>
       candidate.id === id
         ? {
             ...candidate,
             parentId,
-            sortOrder: nextSortOrderValue,
+            sortOrder: storedSortOrder,
             ...(updatedAt === undefined ? {} : { updatedAt }),
           }
         : candidate,
@@ -127,7 +130,7 @@ async function moveTreeNodeWithAuthority(
             parentId: oldParentId,
             sortOrder: oldSortOrder,
           });
-          apply(oldParentId, oldSortOrder, persisted?.updatedAt);
+          apply(oldParentId, oldSortOrder, persisted);
         } finally {
           navigationAuthority.release();
         }
@@ -140,7 +143,7 @@ async function moveTreeNodeWithAuthority(
             parentId: newParentId,
             sortOrder,
           });
-          apply(newParentId, sortOrder, persisted?.updatedAt);
+          apply(newParentId, sortOrder, persisted);
         } finally {
           navigationAuthority.release();
         }
@@ -154,5 +157,5 @@ async function moveTreeNodeWithAuthority(
     parentId: newParentId,
     sortOrder,
   });
-  apply(newParentId, sortOrder, persisted?.updatedAt);
+  apply(newParentId, sortOrder, persisted);
 }

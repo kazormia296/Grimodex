@@ -152,6 +152,30 @@ describe("moveNode parentId persistence", () => {
     expect("parentId" in data).toBe(true);
   });
 
+  it("shows the sortOrder returned by api.updateNode after move, undo and redo", async () => {
+    const shown = () =>
+      useTreeStore.getState().nodes.find((node) => node.id === "ch2")
+        ?.sortOrder;
+    const returns = (sortOrder: string) =>
+      updateNode.mockResolvedValueOnce({
+        sortOrder,
+        updatedAt: "2026-01-02T00:00:00Z",
+      } as Awaited<ReturnType<typeof api.updateNode>>);
+
+    returns("a0V");
+    await useTreeStore.getState().moveNode("ch2", "P", undefined);
+    expect(shown()).toBe("a0V");
+
+    const command = useGlobalHistoryStore.getState().past.at(-1)!;
+    returns("a1V");
+    await command.undo();
+    expect(shown()).toBe("a1V");
+
+    returns("a2V");
+    await command.redo();
+    expect(shown()).toBe("a2V");
+  });
+
   it("recomputes Phase scene time after move undo and redo", async () => {
     await useTreeStore.getState().moveNode("ch1", null, "P");
     const command = useGlobalHistoryStore.getState().past.at(-1);

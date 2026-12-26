@@ -81,15 +81,10 @@ describe("moveTreeNode", () => {
   });
 
   // 保存側は、希望する値が同じ親で使われていれば、次に大きい値との間の値で保存する。
-  // store は希望した値を持つので、同じ値の行が残る間は保存した並びと異なる。
-  it.each([
-    ["z", ["a", "m", "z", "tail", "next"]],
-    ["a", ["z", "m", "a", "tail", "next"]],
-    ["m", ["z", "a", "m", "tail", "next"]],
-    ["tail", ["z", "a", "m", "tail", "next"]],
-  ])(
-    "stores the undone %s after the rows sharing its former value",
-    async (id, undone) => {
+  // store は保存された値を並びに使う。
+  it.each(["z", "a", "m", "tail"])(
+    "orders %s as stored after move, undo and redo",
+    async (id) => {
       const initial = [
         node("z", "a1"),
         node("a", "a1"),
@@ -108,10 +103,11 @@ describe("moveTreeNode", () => {
           .sort(cmpKeys);
         const wanted = patch.sortOrder;
         const next = used.find((key) => cmpKeys(key, wanted) > 0) ?? null;
-        saved.set(
-          target,
-          used.includes(wanted) ? generateKeyBetween(wanted, next) : wanted,
-        );
+        const sortOrder = used.includes(wanted)
+          ? generateKeyBetween(wanted, next)
+          : wanted;
+        saved.set(target, sortOrder);
+        return { sortOrder };
       });
       const order = () =>
         [...ports.currentNodes]
@@ -119,17 +115,20 @@ describe("moveTreeNode", () => {
           .map((entry) => entry.id);
       const storedOrder = () =>
         [...saved].sort((a, b) => cmpKeys(a[1], b[1])).map(([key]) => key);
+      const shown = () =>
+        ports.currentNodes.find((entry) => entry.id === id)!.sortOrder;
       const original = order();
       await moveTreeNode(id, null, undefined, ports);
       const moved = order();
       expect(moved).toEqual([...original.filter((item) => item !== id), id]);
       expect(storedOrder()).toEqual(moved);
       await ports.history[0]!.undo();
-      expect(order()).toEqual(original);
-      expect(storedOrder()).toEqual(undone);
+      expect(order()).toEqual(storedOrder());
+      expect(shown()).toBe(saved.get(id));
       await ports.history[0]!.redo();
       expect(order()).toEqual(moved);
       expect(storedOrder()).toEqual(moved);
+      expect(shown()).toBe(saved.get(id));
     },
   );
 

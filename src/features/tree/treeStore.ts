@@ -2261,7 +2261,13 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       applyNodes: (nodes) => set({ nodes, scenes: computeScenes(nodes) }),
       persist: async (nodeId, patch) => {
         const persisted = await api.updateNode(nodeId, patch);
-        return persisted ? { updatedAt: persisted.updatedAt } : undefined;
+        if (!persisted) return undefined;
+        return {
+          updatedAt: persisted.updatedAt,
+          ...(typeof persisted.sortOrder === "string"
+            ? { sortOrder: persisted.sortOrder }
+            : {}),
+        };
       },
       recomputeSceneOrder: recomputeCodexSceneOrder,
       isReplaying: () => useGlobalHistoryStore.getState().isReplaying,
