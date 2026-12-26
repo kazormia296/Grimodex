@@ -21,7 +21,7 @@ pub(super) fn mark(conn: &Connection, project: &str) -> rusqlite::Result<Option<
     .optional()
 }
 
-/// `ids` は元の番号と戻した番号。`mark` が無い控えでは、元の番号の置き換えだけをする。
+/// `ids` は元の番号と戻した番号。`mark` が無い控えでは、削除の後を見分けて埋めることはしない。
 /// `survives` は原本が残っている場合。原本の名指しは替えず、戻した番号を足すだけにする。
 /// 読めない行は、その行の取り消しがもともとできないので飛ばす。
 pub(super) fn carry(

@@ -27,7 +27,7 @@ struct Owner<'a> {
     kind: &'a str,
     original: &'a str,
     id: &'a str,
-    /// 削除の後の履歴を見分ける目印。無い控えでは、値の置き換えだけをする。
+    /// 削除の後の履歴を見分ける目印。無い控えでは、削除の後を見分けて埋めない。
     journal_mark: Option<Option<&'a str>>,
 }
 
