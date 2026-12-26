@@ -453,6 +453,33 @@ fn mount_detach_placement_patch_and_stickies_share_one_transaction() {
     .unwrap();
 }
 
+/// 5 欄の形は配置の値をそのまま書く。同じ親の行と同じ鍵でも調整しない。
+#[test]
+fn mount_detach_placement_writes_a_key_that_a_sibling_has() {
+    let db = mounted("A");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO tree_nodes(id, project_id, node_type, sort_order)
+             VALUES ('beside', 'p1', 'folder', 'a5')",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    apply(&db, placement("moved")).unwrap();
+    db.with_conn(|conn| {
+        for id in ["moved", "beside"] {
+            let row = select_tree_node(conn, "p1", id)?;
+            for key in ["parentId", "archivedAt"] {
+                assert_eq!(row[key], Value::Null, "{id}.{key}");
+            }
+            assert_eq!(row["sortOrder"], "a5", "{id}");
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
 #[test]
 fn mount_detach_setting_trigger_aborts_rows_history_feed_and_receipt() {
     let db = mounted("A");
