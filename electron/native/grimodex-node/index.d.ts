@@ -860,6 +860,8 @@ export declare class Backend {
    * cannot leave a resumable Run without a typed Revision.
    */
   nir1EntityRelationRevisionPrepare(payload: any, workspaceBinding: any): Promise<string>
+  /** Read one relation review page from the pinned workspace snapshot. */
+  nir1EntityRelationBulkReviewList(payload: any, callerIdentity?: string | undefined | null): Promise<string>
   /**
    * Re-open one typed NIR-1 Revision from the currently pinned workspace.
    * The workspace path is an authority check only; the project and
