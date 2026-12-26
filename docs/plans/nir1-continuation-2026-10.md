@@ -1082,3 +1082,5 @@ integrator の運用の記録で、契約の確認でも規則の変更でもな
 - 2026-12-06 追記（**DR-JF-14**。パネル別窓は主窓の作品に付いて行く。利用者の回答は問 115、版の前の必須。記録先 [journey-flake-decisions.md](nir1-lane-decisions/journey-flake-decisions.md)）: 別窓の `open_workspace` は Native に渡さず Main が答え、主窓の切替の前に別窓を普通に閉じて後で開き直す。新しい IPC command・保存・送信先・schema は無い。閉じられなかった別窓が launcher になる点は残る制限。
 - 2026-12-09 追記（**DR-JF-15**。閉じない別窓がある時は、Native の前に切替と復元を中止する。DR-JF-14 の判断 4 を改める。統合の決定、版の前の必須。記録先 [journey-flake-decisions.md](nir1-lane-decisions/journey-flake-decisions.md)）: 残った別窓の書き込みが入れ替わった DB に向くのを防ぐ。新しい IPC command・保存・送信先・schema は無い。
 - 2026-12-23 追記（**DR-JF-16**。idle checkpoint の途中で Feed が進んだら、旧 Run を競合の失敗で閉じ、予約を解いて通常の批へ進み、cycle を止めない。DR-JF-9 の「非 idle に限る」を、この型に限って改める。NIR-1 の freshness／lifecycle の委任の範囲。記録先 [journey-flake-decisions.md](nir1-lane-decisions/journey-flake-decisions.md)）: 公開の前の Feed の前進だけを型で表し、再開の側で旧 Run を閉じ、予約を解く。新しい IPC command・保存・送信先・schema は無い。
+
+- 2026-12-27：D4 適用 E-1 の判断（DR-D4E1-1〜6）。記録先は [d4-apply-e1-decisions.md](nir1-lane-decisions/d4-apply-e1-decisions.md)。承認済み D4 候補から伏線の create-new への取込みの範囲、主の決め方、拒否条件、二度目と途中失敗、呼び手なし。承認の拒否（NEX_D4_LINKS_APPROVAL_UNSUPPORTED）は残す。
