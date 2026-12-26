@@ -392,7 +392,10 @@ pub(crate) fn apply_event_metadata_patch_in_tx(
             validate_range(payload)?;
         }
     }
-    let date_origin_assignment = if repair.is_some() {
+    let date_origin_assignment = if matches!(
+        repair,
+        Some(crate::chronicle_date_migration::DateRepair::Provisional(_))
+    ) {
         ", date_origin = 'app-provisional'"
     } else if !payload.matches_dates(&before_snapshot)
         || payload.precision != before_snapshot["precision"].as_str().unwrap_or("exact")
@@ -884,6 +887,29 @@ pub(crate) fn ensure_calendar_version(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn event_granularity_repair_keeps_date_origin_empty() -> anyhow::Result<()> {
+    let db = crate::Database::new(std::path::Path::new(":memory:"))?;
+    db.migrate()?;
+    db.with_conn(|conn| {
+        let project: String = conn.query_row("SELECT id FROM projects LIMIT 1", [], |r| r.get(0))?;
+        conn.execute(
+            "INSERT INTO events (id, project_id, start_time, start_granularity, precision, date_origin)
+             VALUES ('event', ?1, 5, 'none', 'exact', NULL)",
+            [&project],
+        )?;
+        let payload = parse_event_metadata_patch_payload(&serde_json::json!({
+            "eventId": "event", "baseVersion": 0, "startTime": 5, "startGranularity": "day"
+        }))?;
+        apply_event_metadata_patch_in_tx(conn, &project, &payload, "t1", None)?;
+        let origin: Option<String> = conn.query_row(
+            "SELECT date_origin FROM events WHERE id = 'event'", [], |row| row.get(0))?;
+        assert_eq!(origin, None);
+        Ok(())
+    })
 }
 
 #[cfg(test)]

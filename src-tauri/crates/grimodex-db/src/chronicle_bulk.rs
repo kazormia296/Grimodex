@@ -1782,13 +1782,43 @@ pub fn agent_chronicle_bulk_mutate_with_authority_impl(
                     end_minute: range.end.minute,
                     end_granularity: range.end.granularity.into(),
                     precision: Some(repair.precision().unwrap_or(&record.precision).into()),
-                    date_origin: record.date_origin.clone(),
+                    date_origin: match repair {
+                        crate::chronicle_date_migration::DateRepair::Provisional(_) => {
+                            Some("app-provisional".into())
+                        }
+                        crate::chronicle_date_migration::DateRepair::StartGranularity(_) => {
+                            record.date_origin.clone()
+                        }
+                    },
                 };
                 for (state, value) in [(old, previous), (new, assigned)] {
                     match &mut state.fields {
                         Some(BulkEventFields::Lane { date, .. }) => *date = Some(value),
                         Some(BulkEventFields::Date { date, .. }) => *date = value,
                         None => anyhow::bail!("missing bulk fields for date assignment"),
+                    }
+                }
+            }
+
+            for state in &mut after.events {
+                let Some(record) = event_records.get(&state.event_id) else {
+                    continue;
+                };
+                let date = match &mut state.fields {
+                    Some(BulkEventFields::Date { date, .. }) => Some(date),
+                    Some(BulkEventFields::Lane { date, .. }) => date.as_mut(),
+                    None => None,
+                };
+                if let Some(date) = date {
+                    let changed = date.start_time != record.start_time
+                        || date.start_minute != record.start_minute
+                        || date.start_granularity != record.start_granularity
+                        || date.end_time != record.end_time
+                        || date.end_minute != record.end_minute
+                        || date.end_granularity != record.end_granularity
+                        || date.precision.as_deref() != Some(record.precision.as_str());
+                    if changed && date.date_origin == record.date_origin {
+                        date.date_origin = None;
                     }
                 }
             }
@@ -3227,6 +3257,19 @@ mod tests {
             Ok(())
         })?;
         let journal = result["undoJournalId"].as_str().unwrap();
+        let after_json: String = db.with_conn(|conn| {
+            Ok::<_, anyhow::Error>(conn.query_row(
+                "SELECT after_json FROM undo_journal WHERE id = ?1",
+                [journal],
+                |row| row.get(0),
+            )?)
+        })?;
+        let after_json: Value = serde_json::from_str(&after_json)?;
+        let edited_after = after_json["events"]
+            .as_array()
+            .and_then(|events| events.iter().find(|event| event["eventId"] == edited))
+            .expect("edited event in after journal");
+        assert_eq!(edited_after["fields"]["dateOrigin"], Value::Null);
         for (direction, expected) in [
             ("undo", Some("app-provisional")),
             ("redo", None),
@@ -3301,6 +3344,23 @@ mod tests {
         let after_snapshot = db
             .with_conn(|conn| collect_event_snapshot(conn, &event_id))
             .expect("legacy after snapshot");
+        assert_eq!(after_snapshot["eventData"]["dateOrigin"], "app-provisional");
+        let journal_after: String = db
+            .with_conn(|conn| {
+                Ok::<_, anyhow::Error>(conn.query_row(
+                    "SELECT after_json FROM undo_journal WHERE id = ?1",
+                    [result["undoJournalId"].as_str().expect("journal id")],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("read journal after");
+        let journal_after: Value =
+            serde_json::from_str(&journal_after).expect("parse journal after");
+        let repaired = journal_after["events"]
+            .as_array()
+            .and_then(|events| events.iter().find(|event| event["eventId"] == event_id))
+            .expect("repaired event journal state");
+        assert_eq!(repaired["fields"]["date"]["dateOrigin"], "app-provisional");
 
         let legacy_before = ChronicleBulkSnapshot {
             events: vec![BulkEventState {
@@ -3397,9 +3457,10 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
             assert_eq!(redone, (Some(22), "day".to_string(), 4));
-            assert!(collect_event_snapshot(conn, &event_id)?["eventData"]
-                .get("dateOrigin")
-                .is_none());
+            assert_eq!(
+                collect_event_snapshot(conn, &event_id)?["eventData"]["dateOrigin"],
+                "app-provisional"
+            );
             Ok(())
         })
         .expect("verify legacy redo");
