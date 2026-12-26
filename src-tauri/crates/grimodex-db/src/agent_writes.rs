@@ -10543,7 +10543,7 @@ fn agent_event_update_with_request_and_authority_impl(
             let result_version = base_version + 1;
 
             let EventUpdateFields {
-                sets,
+                mut sets,
                 params: field_params,
                 param_idx,
                 fields,
@@ -10628,6 +10628,18 @@ fn agent_event_update_with_request_and_authority_impl(
                 )?;
             }
 
+            let date_changed = canonical_start.day != current.start_time
+                || canonical_start.minute != current.start_minute
+                || canonical_start.granularity != current.start_granularity
+                || canonical_end.day != current.end_time
+                || canonical_end.minute != current.end_minute
+                || canonical_end.granularity != current.end_granularity
+                || payload.precision.as_ref().is_some_and(|value| value != &current.precision);
+            if repair.is_some() {
+                sets.push("date_origin = 'app-provisional'".to_string());
+            } else if date_changed {
+                sets.push("date_origin = NULL".to_string());
+            }
             let sql = format!(
                 "UPDATE events SET {} WHERE id = ?{param_idx} AND project_id = ?{} AND version = ?{}",
                 sets.join(", "),
@@ -24627,6 +24639,34 @@ pub(crate) mod tests {
             agent_undo_journal_impl(&db, undo_payload(&project, journal, "undo"))?;
             assert_eq!(event_date_origin(&db, &event)?.as_deref(), origin);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn event_date_edits_clear_origin_only_when_values_change() -> anyhow::Result<()> {
+        let db = test_db();
+        let project = insert_project(&db);
+        let event = insert_event_with_origin(&db, &project, Some("app-provisional"))?;
+
+        let mut update = empty_update(&project, &event);
+        update.start_time = Some(3);
+        agent_event_update_with_request_impl(&db, update, Some("date-origin-date"), None)?;
+        assert_eq!(event_date_origin(&db, &event)?, None);
+
+        let event = insert_event_with_origin(&db, &project, Some("app-provisional"))?;
+        let mut update = empty_update(&project, &event);
+        update.precision = Some("approx".into());
+        agent_event_update_with_request_impl(&db, update, Some("date-origin-precision"), None)?;
+        assert_eq!(event_date_origin(&db, &event)?, None);
+
+        let event = insert_event_with_origin(&db, &project, Some("app-provisional"))?;
+        let mut update = empty_update(&project, &event);
+        update.start_time = Some(0);
+        agent_event_update_with_request_impl(&db, update, Some("date-origin-same"), None)?;
+        assert_eq!(
+            event_date_origin(&db, &event)?.as_deref(),
+            Some("app-provisional")
+        );
         Ok(())
     }
 

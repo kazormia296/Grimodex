@@ -392,21 +392,32 @@ pub(crate) fn apply_event_metadata_patch_in_tx(
             validate_range(payload)?;
         }
     }
+    let date_origin_assignment = if repair.is_some() {
+        ", date_origin = 'app-provisional'"
+    } else if !payload.matches_dates(&before_snapshot)
+        || payload.precision != before_snapshot["precision"].as_str().unwrap_or("exact")
+    {
+        ", date_origin = NULL"
+    } else {
+        ""
+    };
     let next_version = live_version
         .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("event version overflow"))?;
     let updated = conn.execute(
-        "UPDATE events
+        &format!(
+            "UPDATE events
             SET start_time = ?1,
                 start_minute = ?2,
                 start_granularity = ?3,
                 end_time = ?4,
                 end_minute = ?5,
                 end_granularity = ?6,
-                precision = ?7,
+                precision = ?7{date_origin_assignment},
                 version = ?8,
                 updated_at = ?9
-          WHERE id = ?10 AND version = ?11",
+          WHERE id = ?10 AND version = ?11"
+        ),
         params![
             patch.start_time,
             patch.start_minute,
@@ -892,7 +903,7 @@ fn event_chronicle_patch_restores_captured_date_origin() -> anyhow::Result<()> {
         }))?;
         let patch = apply_event_metadata_patch_in_tx(conn, &project, &payload, "t1", None)?;
         assert_eq!(patch.before_snapshot["dateOrigin"], "app-provisional");
-        assert_eq!(patch.after_snapshot["dateOrigin"], "app-provisional");
+        assert!(patch.after_snapshot.get("dateOrigin").is_none());
         conn.execute("UPDATE events SET date_origin = NULL WHERE id = 'event'", [])?;
         let legacy = collect_event_chronicle_snapshot(conn, "event")?;
         assert!(legacy.get("dateOrigin").is_none());

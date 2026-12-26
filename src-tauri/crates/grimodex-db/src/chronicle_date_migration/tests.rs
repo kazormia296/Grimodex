@@ -91,6 +91,7 @@ fn orders_per_project_and_only_writes_dates_and_write_clock() -> Result<()> {
             "end_minute",
             "end_granularity",
             "start_time",
+            "date_origin",
             "start_minute",
             "start_granularity",
             "precision"
@@ -101,7 +102,8 @@ fn orders_per_project_and_only_writes_dates_and_write_clock() -> Result<()> {
              (id='dated' AND start_granularity='day' AND precision='approx' AND end_time=120 AND end_granularity='none')
           OR (id='minute' AND start_granularity='time' AND start_minute=15 AND precision='exact')
           OR (id='first' AND start_granularity='day' AND start_minute IS NULL AND precision='unknown'
-                    AND end_time IS NULL AND end_minute IS NULL AND end_granularity='none')",
+                    AND end_time IS NULL AND end_minute IS NULL AND end_granularity='none'
+                    AND date_origin='app-provisional')",
         [], |r|r.get::<_,i64>(0))?,3);
     assert_eq!(original, snapshot(&conn, metadata)?);
     assert_eq!(original_end, snapshot(&conn, legacy_end)?);

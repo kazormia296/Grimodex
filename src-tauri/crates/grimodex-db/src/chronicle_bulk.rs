@@ -1034,10 +1034,37 @@ fn update_event_to_fields(
 ) -> anyhow::Result<i64> {
     let next = checked_next_version(expected_version)?;
     // A repaired lane carries its date on both journal sides; old lane journals omit it.
-    let (date, lane, updated_at) = match &*target {
-        BulkEventFields::Date {
-            date, updated_at, ..
-        } => (Some(date), None, updated_at),
+    let (date, lane, updated_at, target_date_origin) = match &*target {
+        BulkEventFields::Date { date, updated_at, .. } => {
+            let date_changed: bool = conn.query_row(
+                "SELECT start_time IS NOT ?1 OR start_minute IS NOT ?2
+                        OR end_time IS NOT ?3 OR end_minute IS NOT ?4
+                        OR start_granularity != ?5 OR end_granularity != ?6
+                   FROM events WHERE id = ?7 AND project_id = ?8",
+                rusqlite::params![
+                    date.start_time,
+                    date.start_minute,
+                    date.end_time,
+                    date.end_minute,
+                    date.start_granularity,
+                    date.end_granularity,
+                    event_id,
+                    project_id,
+                ],
+                |row| row.get(0),
+            )?;
+            let current_date_origin: Option<String> = conn.query_row(
+                "SELECT date_origin FROM events WHERE id = ?1 AND project_id = ?2",
+                rusqlite::params![event_id, project_id],
+                |row| row.get(0),
+            )?;
+            let target_date_origin = if date_changed && date.date_origin == current_date_origin {
+                None
+            } else {
+                date.date_origin.clone()
+            };
+            (Some(date), None, updated_at, target_date_origin)
+        }
         BulkEventFields::Lane {
             date,
             primary_codex_id,
@@ -1048,6 +1075,7 @@ fn update_event_to_fields(
             date.as_ref(),
             Some((primary_codex_id.as_deref(), lane_group.as_deref())),
             updated_at,
+            date.as_ref().and_then(|date| date.date_origin.clone()),
         ),
     };
     let (primary, group) = lane.unwrap_or_default();
@@ -1061,7 +1089,7 @@ fn update_event_to_fields(
               WHERE id = ?14 AND project_id = ?15 AND version = ?16",
             rusqlite::params![date.start_time, date.start_minute, date.start_granularity,
                 date.end_time, date.end_minute, date.end_granularity, date.precision,
-                lane.is_some(), primary, group, updated_at, next, date.date_origin, event_id, project_id, expected_version],
+                lane.is_some(), primary, group, updated_at, next, target_date_origin, event_id, project_id, expected_version],
         )?
     } else {
         conn.execute(
@@ -3189,17 +3217,20 @@ mod tests {
                 ],
             },
         )?;
-        let journal = result["undoJournalId"].as_str().unwrap();
         db.with_conn(|conn| {
-            assert_eq!(conn.execute(
-                "UPDATE undo_journal SET before_json = json_remove(before_json, '$.events[1].fields.dateOrigin')
-                 WHERE id = ?1 AND json_extract(before_json, '$.events[1].fields.dateOrigin') = 'app-provisional'
-                   AND json_extract(after_json, '$.events[1].fields.dateOrigin') = 'app-provisional'",
-                [journal],
-            )?, 1);
+            let origin: Option<String> = conn.query_row(
+                "SELECT date_origin FROM events WHERE id = ?1",
+                [&edited],
+                |row| row.get(0),
+            )?;
+            assert_eq!(origin, None);
             Ok(())
         })?;
-        for (direction, expected) in [("undo", None), ("redo", Some("app-provisional"))] {
+        let journal = result["undoJournalId"].as_str().unwrap();
+        for (direction, expected) in [
+            ("undo", Some("app-provisional")),
+            ("redo", None),
+        ] {
             crate::agent_writes::agent_undo_journal_impl(
                 &db,
                 crate::agent_writes::AgentUndoJournalPayload {

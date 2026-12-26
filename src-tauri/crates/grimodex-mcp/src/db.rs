@@ -3091,6 +3091,10 @@ pub fn chronicle_update_event(
         }
         let result_version = base_version + 1;
         let before = collect_event_snapshot(conn, event_id)?.to_string();
+        let date_changed = canonical_start.day != current.start_time
+            || canonical_start.minute != current.start_minute
+            || canonical_end.day != current.end_time
+            || canonical_end.minute != current.end_minute;
 
         let mut sets: Vec<String> = vec!["updated_at = ?".to_string(), "version = ?".to_string()];
         let mut vals: Vec<V> = vec![V::Text(now.clone()), V::Integer(result_version)];
@@ -3119,6 +3123,9 @@ pub fn chronicle_update_event(
             sets.push("location_codex_id = ?".into());
             vals.push(V::Text(v.to_string()));
             fields.push("locationCodexId");
+        }
+        if date_changed {
+            sets.push("date_origin = NULL".into());
         }
         if touches_chronicle_date || repair.is_some() {
             if canonical_start.day != current.start_time {
@@ -6134,6 +6141,42 @@ pub(crate) mod tests {
             assert_eq!(owners, (6, 1));
             Ok(())
         }).unwrap();
+    }
+
+    #[test]
+    fn test_chronicle_update_date_clears_origin() {
+        let db = grimodex_db::Database::new(std::path::Path::new(":memory:")).unwrap();
+        db.migrate().unwrap();
+        db.with_conn(|conn| {
+            insert_project(conn, "p1", "Novel");
+            let created = chronicle_create_event(
+                conn,
+                chronicle_create_input("dated", Some(10), None, "day", None, None, "none"),
+            )?;
+            conn.execute(
+                "UPDATE events SET date_origin = 'app-provisional' WHERE id = ?1",
+                params![created.entity_id],
+            )?;
+            chronicle_update_event(
+                conn,
+                "p1",
+                "sess",
+                &created.entity_id,
+                1,
+                ChroniclePatch {
+                    start_time: Some(11),
+                    ..ChroniclePatch::default()
+                },
+            )?;
+            let origin: Option<String> = conn.query_row(
+                "SELECT date_origin FROM events WHERE id = ?1",
+                params![created.entity_id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(origin, None);
+            Ok::<_, anyhow::Error>(())
+        })
+        .unwrap();
     }
 
     #[test]
