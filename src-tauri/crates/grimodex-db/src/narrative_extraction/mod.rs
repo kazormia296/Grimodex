@@ -3,6 +3,8 @@
 pub(crate) mod application_contributions;
 mod attention;
 pub mod author_declaration_reconcile;
+pub mod author_declaration_summary;
+pub mod author_declaration_text_diff;
 mod bulk_approval;
 mod reapproval;
 mod redecidable_proposals;
@@ -16,6 +18,7 @@ mod c2zc_canonical_cutover;
 #[cfg(feature = "c2zc-fixture-builder")]
 pub mod c2zc_restore_fixture;
 pub mod change_feed;
+pub mod chronicle_ai_event_list;
 mod chronicle_approval_date;
 mod chronicle_duplicate_recheck;
 mod chronicle_event_hints;
@@ -23,6 +26,8 @@ pub mod chronicle_event_origin;
 mod chronicle_operations;
 pub(crate) use chronicle_operations::next_project_event_ordinal;
 mod codex_carryover;
+#[cfg_attr(not(test), allow(dead_code))] // 送信と抽出画面にはまだ接続しない内部経路。
+pub(crate) mod codex_context;
 pub use codex_carryover::{
     narrative_extraction_codex_carryover_source, CodexCarryoverSourcePayload,
     CodexCarryoverSourceResult,
@@ -35,6 +40,8 @@ mod commit;
 mod consumer_identity;
 mod contribution_target_state;
 mod cursor_reservation;
+mod d4_identity;
+mod d4_save_check;
 pub mod declaration_storage;
 mod dependency_edges;
 mod detail_operations;
@@ -154,6 +161,7 @@ pub use repository::{
 pub(crate) use scene_scope::backfill_scene_scope_storage_in_tx;
 pub(crate) use scene_scope::ensure_scene_scope_binding_in_tx;
 pub(crate) use scene_scope::ensure_scope_registry_in_tx;
+pub(crate) use scene_scope::recreate_scene_scope_binding_in_tx;
 pub(crate) use scene_scope::refresh_scene_scope_source_token_for_scene_in_tx;
 pub(crate) use scene_scope::refresh_scene_scope_source_token_in_tx;
 pub(crate) use scene_scope::refresh_scene_scope_source_tokens_in_tx;
@@ -165,13 +173,18 @@ pub(crate) use scene_scope::{
     ensure_character_snapshot_restore_allowed_in_tx,
     invalidate_character_references_with_events_in_tx, scene_ids_with_pov_character_in_tx,
 };
+#[cfg(any(test, feature = "workspace-maintenance-test-support"))]
+pub use scene_scope::temporal_read_race_for_test;
 pub use scene_scope::{
-    read_narrative_scene_scope, update_narrative_scene_scope,
-    update_narrative_scene_scope_registry, NarrativeSceneScopeReadV1,
+    read_chronicle_temporal_inputs, read_narrative_scene_scope, update_narrative_scene_scope,
+    update_narrative_scene_scope_registry, ChronicleTemporalInputsV1, NarrativeSceneScopeReadV1,
     NarrativeSceneScopeRegistryUpdatePayload, NarrativeSceneScopeUpdatePayload,
     NarrativeSceneScopeUpdateV1,
 };
-pub(crate) use scene_scope::{scene_scope_init_for_create, SceneCreateLineage, SceneScopeInit};
+pub(crate) use scene_scope::{
+    scene_scope_create_event_in_tx, scene_scope_delete_event_in_tx, scene_scope_init_for_create,
+    SceneCreateLineage, SceneScopeInit,
+};
 pub(crate) use scene_scope_default::write_main_line_project_default_in_tx;
 pub use scene_scope_default::{
     read_narrative_scope_project_default, update_narrative_scope_project_default,

@@ -3,8 +3,8 @@ use grimodex_core::workspace_schema::{
     codex_fts_has_entry_id, has_current_schema_checkpoint_invariants, has_v53_common_invariants,
     has_v54_schema_checkpoint_invariants, has_v55_codex_fts, has_v55_schema_checkpoint_invariants,
     has_author_reveal_scene_column, has_v56_checkpoint_invariants_without_author_column,
-    CODEX_FTS_DIRTY_TRIGGERS,
-    LEGACY_CODEX_FTS_TRIGGERS, STRUCTURE_HEALTH_V54_DDL,
+    has_v57_checkpoint_invariants, CODEX_FTS_DIRTY_TRIGGERS, LEGACY_CODEX_FTS_TRIGGERS,
+    STRUCTURE_HEALTH_V54_DDL,
 };
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
 use std::time::Duration;
@@ -535,13 +535,14 @@ impl Database {
             current <= SCHEMA_VERSION,
             "workspace schema version {current} is newer than supported version {SCHEMA_VERSION}"
         );
+        // context_mode が無い版 56 と復元候補は、差分移行でなく全移行で列を補う。
+        let has_context_mode = || {
+            conn.prepare("SELECT 1 FROM pragma_table_info('tree_nodes') WHERE name='context_mode'")?
+                .exists([])
+        };
         if current == SCHEMA_VERSION
             && has_current_schema_checkpoint_invariants(&conn)?
-            // 復元候補では checkpoint の対象外の列のうち context_mode を確認し、欠けていれば全移行で補う。
-            && (!force_full
-                || conn
-                    .prepare("SELECT 1 FROM pragma_table_info('tree_nodes') WHERE name='context_mode'")?
-                    .exists([])?)
+            && (!force_full || has_context_mode()?)
         {
             Self::recover_interrupted_post_effect_runs(&conn)?;
             return Ok(());
@@ -549,6 +550,7 @@ impl Database {
 
         if !force_full
             && current == grimodex_core::PREVIOUS_COMPATIBLE_SCHEMA_VERSION
+            && has_context_mode()?
             && grimodex_core::workspace_schema::is_previous_workspace_schema_write_compatible(
                 &conn,
             )?
@@ -572,12 +574,15 @@ impl Database {
             }
         }
 
-        // 版 56 の腕は、述語 has_v56_checkpoint_invariants_without_author_column と同じ版 56 に固定している。
-        // SCHEMA_VERSION を上げる時は、この腕と述語を見直す。
-        if (current == 55 && has_v55_schema_checkpoint_invariants(&conn)?)
+        if (current == 56
+            && has_context_mode()?
+            && has_v56_checkpoint_invariants_without_author_column(&conn)?)
+            || (current == 57 && has_context_mode()? && has_v57_checkpoint_invariants(&conn)?)
+            || (current == 55 && has_v55_schema_checkpoint_invariants(&conn)?)
             || (current == 54 && has_v54_schema_checkpoint_invariants(&conn)?)
             || (current == 53 && has_v53_common_invariants(&conn)?)
             || (current == SCHEMA_VERSION
+                && has_context_mode()?
                 && has_v56_checkpoint_invariants_without_author_column(&conn)?
                 && !has_author_reveal_scene_column(&conn)?)
         {
@@ -2647,6 +2652,7 @@ impl Database {
                                    CHECK(end_granularity IN ('none','season','year','month','day','time')),
                 precision        TEXT NOT NULL DEFAULT 'exact'
                                    CHECK(precision IN ('exact','approx','unknown')),
+                date_origin TEXT NULL CHECK (date_origin IS NULL OR date_origin = 'app-provisional'),
                 kind             TEXT NOT NULL DEFAULT 'generic'
                                    CHECK(kind IN ('generic','birth','death')),
                 secret           INTEGER NOT NULL DEFAULT 0,
@@ -5081,6 +5087,14 @@ impl Database {
             crate::codex_fts::rebuild_codex_fts(conn)?;
         }
         conn.execute_batch(grimodex_core::codex_state_storage::CODEX_STATE_V56_DDL)?;
+        conn.execute_batch(grimodex_core::workspace_schema::NARRATIVE_CODEX_CONTEXT_V57_DDL)?;
+        conn.execute_batch(grimodex_core::workspace_schema::NARRATIVE_AUTHOR_ORDERS_V58_DDL)?;
+        Self::add_column_if_missing(
+            conn,
+            "events",
+            "date_origin",
+            "TEXT NULL CHECK (date_origin IS NULL OR date_origin = 'app-provisional')",
+        )?;
         Self::add_column_if_missing(
             conn,
             "events",
@@ -11064,6 +11078,52 @@ pub(crate) fn drop_clock_trigger_for_full_migration(conn: &Connection) -> anyhow
 }
 
 #[cfg(test)]
+pub(crate) fn table_digests_for_test(
+    conn: &Connection,
+) -> anyhow::Result<std::collections::BTreeMap<String, [u8; 32]>> {
+    table_digests(conn, false)
+}
+
+#[cfg(test)]
+fn table_digests(
+    conn: &Connection,
+    omit_author_column: bool,
+) -> anyhow::Result<std::collections::BTreeMap<String, [u8; 32]>> {
+    projected_digests(conn, |table, name| {
+        !(omit_author_column && table == "events" && name == "author_reveal_scene_id")
+    })
+}
+
+#[cfg(test)]
+fn projected_digests(
+    conn: &Connection,
+    include: impl Fn(&str, &str) -> bool,
+) -> anyhow::Result<std::collections::BTreeMap<String, [u8; 32]>> {
+    use grimodex_core::write_clock::quote_identifier;
+    use sha2::{Digest, Sha256};
+    let mut result = std::collections::BTreeMap::new();
+    let mut tables = conn.prepare("SELECT name FROM sqlite_master WHERE type='table'")?;
+    for table in tables.query_map([], |row| row.get::<_, String>(0))? {
+        let table = table?;
+        let mut stmt = conn.prepare(&format!("SELECT * FROM {}", quote_identifier(&table)))?;
+        let mut digest = Sha256::new();
+        let columns = stmt
+            .column_names()
+            .enumerate()
+            .filter_map(|(i, name)| include(&table, name).then_some(i))
+            .collect::<Vec<_>>();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            for &i in &columns {
+                digest.update(format!("{:?}\n", row.get_ref(i)?));
+            }
+        }
+        result.insert(table, digest.finalize().into());
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
 pub(crate) fn strip_author_column_for_test(conn: &Connection) -> anyhow::Result<()> {
     conn.execute_batch("ALTER TABLE events DROP COLUMN author_reveal_scene_id;")?;
     Ok(())
@@ -11088,6 +11148,9 @@ mod tests {
         Arc,
     };
     use std::time::{Duration, Instant};
+
+    mod author_orders;
+    mod codex_context;
 
     fn sqlite_schema_objects(conn: &Connection) -> anyhow::Result<Vec<(String, String)>> {
         let mut stmt =
@@ -11116,7 +11179,7 @@ mod tests {
     fn assert_empty_v56(conn: &Connection) -> anyhow::Result<()> {
         assert_eq!(
             conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))?,
-            56
+            grimodex_core::SCHEMA_VERSION
         );
         assert!(has_current_schema_checkpoint_invariants(conn)?);
         for table in ["codex_state_changes", "codex_state_captures"] {
@@ -11167,10 +11230,10 @@ mod tests {
     #[test]
     fn a_version_56_db_without_the_author_column_takes_the_differential_upgrade(
     ) -> anyhow::Result<()> {
-        fn assert_untouched(conn: &Connection) -> anyhow::Result<()> {
+        fn assert_untouched(conn: &Connection, version: i32) -> anyhow::Result<()> {
             assert_eq!(
                 conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))?,
-                56
+                version
             );
             let (mode, payoffs, role): (Option<String>, i64, String) = conn.query_row(
                 "SELECT context_mode,
@@ -11193,6 +11256,7 @@ mod tests {
             db.migrate()?;
             db.with_conn(|conn| {
                 strip_author_column_for_test(conn)?;
+                codex_context::strip_context_tables(conn)?;
                 conn.execute_batch(
                     "INSERT INTO projects (id) VALUES ('p');
                      INSERT INTO tree_nodes (id, project_id, node_type, sort_order, context_mode)
@@ -11206,11 +11270,11 @@ mod tests {
                 )?;
                 assert!(has_v56_checkpoint_invariants_without_author_column(conn)?);
                 assert!(!has_current_schema_checkpoint_invariants(conn)?);
-                assert_untouched(conn)
+                assert_untouched(conn, 56)
             })?;
             migrate(&db)?;
             db.with_conn(|conn| {
-                assert_untouched(conn)?;
+                assert_untouched(conn, grimodex_core::SCHEMA_VERSION)?;
                 assert!(has_current_schema_checkpoint_invariants(conn)?);
                 Ok(())
             })?;
@@ -11540,7 +11604,7 @@ mod tests {
                             Failure::Stamp,
                             AuthAction::Pragma {
                                 pragma_name: "user_version",
-                                pragma_value: Some("56"),
+                                pragma_value: Some("58"),
                             },
                         ) => Authorization::Deny,
                         _ => Authorization::Allow,

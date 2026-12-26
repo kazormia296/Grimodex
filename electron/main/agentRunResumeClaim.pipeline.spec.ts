@@ -14,6 +14,11 @@ import {
   parseAgentApprovalBeginResult,
   parseAgentApprovalGetResult,
 } from "../shared/agentApprovalChannel.js";
+import {
+  buildAiAuditBeginEvents,
+  buildAiAuditCancelledEvents,
+  buildAiAuditDispatchedEvent,
+} from "../shared/aiAuditEvents.js";
 import { AGENT_RUN_CHECKPOINT_COMMAND } from "../shared/agentRunCheckpointWire.js";
 import { AGENT_RUN_FIXED_TEXT_LOCALES } from "../shared/agentRunFixedTextLocales.js";
 import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
@@ -96,6 +101,9 @@ type NativeBackend = NapiBackendLike &
   Required<
     Pick<
       NapiBackendLike,
+      | "codexCreate"
+      | "codexUpdate"
+      | "codexMutate"
       | "seedSampleWorkspace"
       | "openWorkspace"
       | "shutdownWorkspaceLifecycle"
@@ -397,6 +405,8 @@ async function openRunFixture({
   responseSource,
   aiOwnedTitle = false,
   sceneId = null,
+  activeSceneId = sceneId,
+  releaseAt,
   writeOnly = false,
 }: {
   withLedger?: boolean;
@@ -409,6 +419,8 @@ async function openRunFixture({
   /** AI が書ける伏線にする。既存の値がある項目は、権限の行が無いと人の項目として拒まれる。 */
   aiOwnedTitle?: boolean;
   sceneId?: string | null;
+  activeSceneId?: string | null;
+  releaseAt?: string;
   /** 書き込み 1 件だけの応答にする（固定の結果だけで応答が揃う）。 */
   writeOnly?: boolean;
 } = {}) {
@@ -502,7 +514,7 @@ async function openRunFixture({
       userCreatedAt: "2026-12-03T03:00:00.000Z",
       assistantCreatedAt: "2026-12-03T03:00:00.001Z",
       turn: {
-        activeSceneId: sceneId,
+        activeSceneId,
         effectiveSceneId: sceneId,
         mentionedSceneIds: [],
         mentionedCodexIds: [],
@@ -517,7 +529,16 @@ async function openRunFixture({
     recorder.recordCheckpointCut(turn, {
       kind: "injection",
       items: exposeEntry
-        ? [{ entryId, entryVersion: 1, appliedPhases: [], released: false }]
+        ? [
+            {
+              entryId,
+              entryVersion: 1,
+              appliedPhases: releaseAt
+                ? [{ phaseId: "public", phaseVersion: 1 }]
+                : [],
+              released: !!releaseAt,
+            },
+          ]
         : [],
       unrecorded,
     }),
@@ -1106,6 +1127,207 @@ it.each([
     });
     // 計数の前に落ちた回は、理由を問わず止まる側（計数が結果に追いつくまでの一瞬）。
     expect(second.kind).toBe(sendCounters ? "candidate" : "stop");
+  },
+);
+
+it.each(["空の cut", "組み直し前", "組み直し後", "応答前の監査 cancel"])(
+  "再開の送信前に中断：%s で abandoned に戻した回をもう一度 claim できる",
+  async (when) => {
+    const beforeResponse = when === "応答前の監査 cancel";
+    const rebuild = when === "組み直し前" || when === "組み直し後";
+    const f = await openFixture({
+      withLedger: !beforeResponse,
+      writeOnly: rebuild,
+    });
+    const { operationId, projectId, expectedWorkspacePath, expectedVersion } =
+      f.request;
+    const scope = { operationId, projectId, expectedWorkspacePath };
+    await fixtureSql(f.file, {
+      sql: "INSERT INTO codex_entries (id, project_id, context_mode, version) VALUES ('first', ?, 'always', 1), ('second', ?, 'always', 1)",
+      params: [projectId, projectId],
+    });
+    await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
+      ok: true,
+      value: { status: "claimed", version: expectedVersion + 1 },
+    });
+    await expect(acknowledgeFixtureResume(f, f.request)).resolves.toEqual(
+      recorded,
+    );
+    const injection = (id?: string) =>
+      expect(
+        f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
+          ...scope,
+          cut: {
+            kind: "injection",
+            items: id
+              ? [
+                  {
+                    entryId: id,
+                    entryVersion: 1,
+                    appliedPhases: [],
+                    released: false,
+                  },
+                ]
+              : [],
+            unrecorded: false,
+            generation: expectedVersion + 1,
+          },
+        }),
+      ).resolves.toEqual(recorded);
+    if (when === "空の cut") await injection();
+    else await injection("first");
+    if (rebuild) {
+      const { counters } = JSON.parse(
+        (await f.snapshot()).run.checkpoint!,
+      ) as AgentRunCheckpointV1;
+      await expect(
+        f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
+          ...scope,
+          cut: { kind: "counters", counters: { ...counters, totalCalls: 1 } },
+        }),
+      ).resolves.toEqual(recorded);
+      if (when === "組み直し後") await injection("second");
+      const saved = JSON.parse(
+        (await f.snapshot()).run.checkpoint!,
+      ) as AgentRunCheckpointV1;
+      expect(saved.injection?.items.map(({ entryId }) => entryId)).toEqual(
+        when === "組み直し後" ? ["first", "second"] : ["first"],
+      );
+    }
+    if (beforeResponse) {
+      const audit = {
+        operationId,
+        executionId: "first-attempt",
+        parentExecutionId: null,
+        pathId: "chat_agent_main",
+        appVersion: "test",
+      };
+      const now = Date.now();
+      await expect(
+        f.invoke("ai_audit_append_batch", {
+          projectId,
+          expectedWorkspacePath,
+          events: [
+            ...buildAiAuditBeginEvents(audit, { request: selection }, now),
+            buildAiAuditDispatchedEvent(audit, {}, now),
+            ...buildAiAuditCancelledEvents(
+              audit,
+              { value: "send-authority-lost", redactions: [] },
+              {},
+              now,
+            ),
+          ],
+        }),
+      ).resolves.toMatchObject({ ok: true });
+    }
+    await expect(
+      f.invoke(AGENT_RUN_NOTIFY_COMMAND, {
+        ...scope,
+        event: "closed",
+        word: "abandoned",
+      }),
+    ).resolves.toEqual(recorded);
+    await expect(f.invoke(interruptedStatus, f.scope)).resolves.toMatchObject({
+      ok: true,
+      value: {
+        status: "found",
+        runStatus: "interrupted",
+        version: expectedVersion + 2,
+        phase: "resumable",
+        resumable: true,
+        resumeKind: beforeResponse ? "before_response" : "batch_resume",
+      },
+    });
+    await expect(
+      f.invoke(resume, {
+        ...f.request,
+        expectedVersion: expectedVersion + 2,
+        operationId: "second-resume",
+        requestId: "second-request",
+      }),
+    ).resolves.toMatchObject({
+      ok: true,
+      value: { status: "claimed", version: expectedVersion + 3 },
+    });
+  },
+);
+
+it.each([
+  ["組み直しに含まない", true],
+  ["組み直しに含み送信前に中断", false],
+  ["空の通知の直後に中断", true],
+  ["前の回で送信済み", false],
+] as const)(
+  "保留のある再開で中断後に項目を非公開：%s（再開可=%s）",
+  async (when, resumable) => {
+    const exposeEntry = when === "前の回で送信済み";
+    const f = await openFixture({ exposeEntry });
+    const { operationId, projectId, expectedWorkspacePath, expectedVersion } =
+      f.request;
+    if (!exposeEntry)
+      await fixtureSql(f.file, {
+        sql: "INSERT INTO codex_entries (id, project_id, context_mode, version) VALUES (?, ?, 'always', 1)",
+        params: [entryId, projectId],
+      });
+    const generation = expectedVersion + 1;
+    await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
+      ok: true,
+      value: {
+        status: "claimed",
+        version: generation,
+        bundle: { batch: { phase: "batch" } },
+      },
+    });
+    await expect(acknowledgeFixtureResume(f, f.request)).resolves.toEqual(
+      recorded,
+    );
+    const inject = (include: boolean) =>
+      f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
+        operationId,
+        projectId,
+        expectedWorkspacePath,
+        cut: {
+          kind: "injection",
+          items: include
+            ? [{ entryId, entryVersion: 1, appliedPhases: [], released: false }]
+            : [],
+          unrecorded: false,
+          generation,
+        },
+      });
+    await expect(inject(false)).resolves.toEqual(recorded);
+    if (when !== "空の通知の直後に中断")
+      await expect(
+        inject(when === "組み直しに含み送信前に中断"),
+      ).resolves.toEqual(recorded);
+    await expect(
+      f.recorder.interruptSender(f.sender.id, "renderer_lost"),
+    ).resolves.toEqual([]);
+    await hideEntry(f, entryId);
+    const request = {
+      ...f.request,
+      expectedVersion: generation + 1,
+      operationId: "second-resume",
+      requestId: "second-request",
+    };
+    await expect(f.invoke(interruptedStatus, f.scope)).resolves.toMatchObject({
+      ok: true,
+      value: {
+        status: "found",
+        phase: resumable ? "resumable" : "not_resumable",
+        resumable,
+      },
+    });
+    if (resumable)
+      await expect(f.invoke(resume, request)).resolves.toMatchObject({
+        ok: true,
+        value: { status: "claimed" },
+      });
+    else
+      await expect(f.readCandidate(request)).resolves.toMatchObject({
+        kind: "stop",
+        reason: "blocked_hidden",
+      });
   },
 );
 
@@ -2040,6 +2262,15 @@ it.each([
   },
 );
 
+const askTool = {
+  id: "ask",
+  name: "ask_user",
+  input: {
+    questions: [
+      { question: "続けますか？", kind: "single", options: ["はい", "いいえ"] },
+    ],
+  },
+};
 const codexRead = {
   id: "read",
   name: "get_codex_entry",
@@ -2051,9 +2282,26 @@ const readResult = {
   isError: false,
 };
 
-async function codexSendFixture(
-  next: "承認" | "子" | "送信" | "メモ" | "更新",
+async function prepareCodexResume(
+  next: "承認" | "子" | "送信" | "メモ" | "改名失敗" | "更新" | "質問",
   read?: "項目" | "段階" | "strip" | "検索" | "場面" | "詳細" | "調査",
+  {
+    exposeEntry = false,
+    otherRead,
+    deletion,
+    definition,
+    activeSceneId,
+    releaseAt,
+    sessionTarget,
+  }: {
+    activeSceneId?: string | null;
+    releaseAt?: string;
+    sessionTarget?: "章" | "スニペット" | "Codex" | "削除したCodex" | "複数";
+    exposeEntry?: boolean;
+    definition?: "対象" | "別の型" | "除外済み";
+    otherRead?: "後の応答" | "並列";
+    deletion?: "記録なし" | "公開" | "公開（Native 時刻）" | "再削除";
+  } = {},
 ) {
   const sceneId = read ? "read-scene" : null;
   const parent =
@@ -2061,7 +2309,10 @@ async function codexSendFixture(
   const live = await openRunFixture({
     responseSource: "approval",
     aiOwnedTitle: true,
-    sceneId,
+    sceneId: activeSceneId === undefined ? sceneId : null,
+    activeSceneId,
+    releaseAt,
+    exposeEntry,
   });
   const { projectId } = live.scope;
   const released = read === "段階";
@@ -2071,18 +2322,20 @@ async function codexSendFixture(
   });
   if (sceneId) {
     // 引数は親だけ。結果に含まれた子の読みを照合する。
+    const child = {
+      sql: "INSERT INTO codex_entries (id, project_id, parent_id, context_mode, version) VALUES (?, ?, ?, ?, 1)",
+      params: [entryId, projectId, parent, released ? "hidden" : "always"],
+    };
     await fixtureSql(
       live.file,
-      {
-        sql: "INSERT INTO codex_entries (id, project_id, parent_id, context_mode, version) VALUES (?, ?, ?, ?, 1)",
-        params: [entryId, projectId, parent, released ? "hidden" : "always"],
-      },
+      // 注入する項目は openRunFixture で作成済み。
+      ...(exposeEntry ? [] : [child]),
       {
         sql: "UPDATE projects SET phase_resolution_mode = 'reading' WHERE id = ?",
         params: [projectId],
       },
       {
-        sql: "INSERT INTO tree_nodes (id, project_id, node_type, title, version) VALUES (?, ?, 'scene', '場面', 1)",
+        sql: "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order, version) VALUES (?, ?, 'scene', '場面', 'a0', 1)",
         params: [sceneId, projectId],
       },
     );
@@ -2105,6 +2358,73 @@ async function codexSendFixture(
         params: [entryId, sceneId, entryId, sceneId],
       });
   }
+  if (activeSceneId !== undefined) {
+    await fixtureSql(
+      live.file,
+      {
+        sql: "UPDATE projects SET phase_resolution_mode = 'reading' WHERE id = ?",
+        params: [projectId],
+      },
+      {
+        sql: `INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order, version) VALUES
+        ('earlier', ?, 'scene', '前', 'b1', 1), ('origin', ?, 'scene', '控え', 'b2', 1), ('later', ?, 'scene', '後', 'b4', 1), ('chapter', ?, 'folder', '章', 'b5', 1)`,
+        params: [projectId, projectId, projectId, projectId],
+      },
+      {
+        sql: "INSERT INTO snippets (id, project_id, title) VALUES ('snippet', ?, '断片')",
+        params: [projectId],
+      },
+      {
+        sql: "INSERT INTO codex_entries (id, project_id, context_mode, version) VALUES ('anchor', ?, 'always', 1), ('future', ?, 'hidden', 1)",
+        params: [projectId, projectId],
+      },
+      {
+        sql: "INSERT INTO codex_entry_phases (id, entry_id, anchor_node_id, label, context_mode_override, version) VALUES ('future-public', 'future', 'later', '公開', 'always', 1)",
+        params: [],
+      },
+    );
+    if (releaseAt)
+      await fixtureSql(
+        live.file,
+        {
+          sql: "UPDATE codex_entries SET context_mode = 'hidden' WHERE id = ?",
+          params: [entryId],
+        },
+        {
+          sql: "INSERT INTO codex_entry_phases (id, entry_id, anchor_node_id, label, context_mode_override, version) VALUES ('public', ?, ?, '公開', 'always', 1)",
+          params: [entryId, releaseAt],
+        },
+      );
+    else if (exposeEntry) await fixtureSql(live.file, laterHidden);
+    if (sessionTarget) {
+      const target = {
+        章: "node_id = 'chapter'",
+        スニペット: "snippet_anchor_id = 'snippet'",
+        Codex: "codex_anchor_id = 'anchor'",
+        削除したCodex: "codex_anchor_id = 'anchor'",
+        複数: "node_id = 'chapter', snippet_anchor_id = 'snippet'",
+      }[sessionTarget];
+      await fixtureSql(live.file, {
+        sql: `UPDATE chat_sessions SET ${target} WHERE id = ?`,
+        params: [live.scope.chatSessionId],
+      });
+      if (sessionTarget === "削除したCodex") {
+        await fixtureSql(live.file, {
+          sql: "DELETE FROM codex_entries WHERE id = 'anchor'",
+          params: [],
+        });
+        expect(
+          await fixtureSql(live.file, {
+            sql: "SELECT node_id, codex_anchor_id, snippet_anchor_id FROM chat_sessions WHERE id = ?",
+            params: [live.scope.chatSessionId],
+            mode: "get",
+          }),
+        ).toEqual([
+          { node_id: null, codex_anchor_id: null, snippet_anchor_id: null },
+        ]);
+      }
+    }
+  }
   const research = {
     id: "child",
     name: "run_research",
@@ -2118,7 +2438,7 @@ async function codexSendFixture(
       ops: [{ op: "rename", nodeId: "note", title: "改名" }],
     },
   };
-  if (next === "メモ")
+  if (next === "メモ" || next === "改名失敗")
     await fixtureSql(live.file, {
       sql: "INSERT INTO tree_nodes (id, project_id, node_type, title) VALUES ('note', ?, 'note', 'メモ')",
       params: [projectId],
@@ -2127,7 +2447,9 @@ async function codexSendFixture(
     承認: [writeTool],
     更新: [updateTool],
     子: [research],
+    質問: [askTool],
     メモ: [rename],
+    改名失敗: [rename],
     送信: [],
   };
   const first = !read
@@ -2139,8 +2461,32 @@ async function codexSendFixture(
         : read === "調査"
           ? { ...research, id: "read" }
           : { ...codexRead, input: { id: parent } };
-  const tools = [first, ...remaining[next]];
+  const second = { ...readTool, id: "read2", input: { sceneId } };
+  const tools = [
+    ...(next === "改名失敗" ? [] : [first]),
+    ...remaining[next],
+    ...(otherRead === "並列" ? [second] : []),
+  ];
   await sendFixtureResponse(live, tools);
+  if (next === "改名失敗") {
+    const call = { executionId, toolCallId: rename.id };
+    await approveFixtureWrite(live, call);
+    await live.native.agentRunUpdateToolCall({
+      ...call,
+      runId: live.runId,
+      executionState: "failed",
+    });
+    await expect(
+      live.recorder.recordCheckpointCut(live.turn, {
+        kind: "tool_result",
+        toolUseId: rename.id,
+        content: `Error: ${fixedTexts.executionFailed}`,
+        summary: fixedTexts.executionFailed,
+        isError: true,
+        tokensUsed: 0,
+      }),
+    ).resolves.toBe("recorded");
+  }
   if (read) {
     const basis = [
       ...[parent, entryId].map((sourceId) => ({
@@ -2204,16 +2550,40 @@ async function codexSendFixture(
       }),
     ).resolves.toBe("recorded");
   }
-  if (read && next === "送信") {
+  if ((read && next === "送信") || next === "改名失敗") {
     const { counters } = JSON.parse(
       (await live.snapshot()).run.checkpoint!,
     ) as AgentRunCheckpointV1;
-    await expect(
-      live.recorder.recordCheckpointCut(live.turn, {
-        kind: "counters",
-        counters: { ...counters, totalCalls: 1 },
-      }),
-    ).resolves.toBe("recorded");
+    const count = (totalCalls: number) =>
+      expect(
+        live.recorder.recordCheckpointCut(live.turn, {
+          kind: "counters",
+          counters: { ...counters, totalCalls },
+        }),
+      ).resolves.toBe("recorded");
+    if (otherRead !== "並列") await count(1);
+    if (otherRead) {
+      if (otherRead === "後の応答")
+        await sendFixtureResponse(live, [second], {
+          responseId: "response2",
+          parentExecutionId: executionId,
+        });
+      await expect(
+        live.recorder.recordCheckpointCut(live.turn, {
+          kind: "tool_result",
+          toolUseId: second.id,
+          content: "場面",
+          isError: false,
+          summary: "場面",
+          tokensUsed: 1,
+          exposure: [],
+          basis: [
+            { sourceKind: "tree_node", sourceId: sceneId!, version: "1" },
+          ],
+        }),
+      ).resolves.toBe("recorded");
+      await count(2);
+    }
   }
   const call = next === "更新" ? updateCall : writeCall;
   const pending =
@@ -2231,29 +2601,29 @@ async function codexSendFixture(
       sql: "UPDATE codex_entries SET version = 2 WHERE id = ?",
       params: [entryId],
     });
-  const claimed = await f.invoke(resume, f.request);
+  if (definition) {
+    await createDefinition(
+      f,
+      "injected",
+      definition === "別の型" ? "lore" : "character",
+    );
+    if (definition === "除外済み") await changeDefinition(f, "除外");
+  }
+  if (deletion === "再削除") await deleteAgain(f, "非公開");
+  else if (deletion === "公開（Native 時刻）")
+    await deleteEntry(f, "always", true, 1, null);
+  else if (deletion) await deleteEntry(f, "always", deletion === "公開");
+  return { f, tools, research, second };
+}
+
+async function claimCodexSend(f: Fixture, request: Request) {
+  const claimed = await f.invoke(resume, request);
   expect(claimed).toMatchObject({ value: { status: "claimed" } });
-  await expect(acknowledgeFixtureResume(f, f.request)).resolves.toEqual(
-    recorded,
-  );
-  const { operationId, expectedWorkspacePath } = f.request;
+  await expect(acknowledgeFixtureResume(f, request)).resolves.toEqual(recorded);
+  const { projectId, operationId, expectedWorkspacePath } = request;
   const checkpoint = JSON.parse(
     (await f.snapshot()).run.checkpoint!,
   ) as AgentRunCheckpointV1;
-  const messages: unknown[] = [
-    { role: "assistant", content: "", toolUses: tools },
-  ];
-  if (read) {
-    const { toolUseId, content, isError } =
-      checkpoint.conversation[0].results[0];
-    if (read === "strip" || read === "検索" || read === "調査")
-      expect({ content, isError }).toEqual({
-        content: `Error: ${fixedTexts.staleResult}`,
-        isError: true,
-      });
-    else expect({ toolUseId, content, isError }).toEqual(readResult);
-    messages.push({ role: "tool_result", toolUseId, content, isError });
-  }
   const cut = (cut: unknown) =>
     f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
       projectId,
@@ -2266,9 +2636,66 @@ async function codexSendFixture(
       kind: "injection",
       items: [],
       unrecorded: false,
-      generation: f.request.expectedVersion + 1,
+      generation: request.expectedVersion + 1,
     }),
   ).resolves.toEqual(recorded);
+  return { claimed, checkpoint, cut };
+}
+
+async function codexSendFixture(
+  ...args: Parameters<typeof prepareCodexResume>
+) {
+  return claimPreparedCodexSend(await prepareCodexResume(...args), ...args);
+}
+
+async function claimPreparedCodexSend(
+  {
+    f,
+    tools,
+    research,
+    second,
+  }: Awaited<ReturnType<typeof prepareCodexResume>>,
+  ...args: Parameters<typeof prepareCodexResume>
+) {
+  const [next, read, { otherRead, deletion } = {}] = args;
+  const { claimed, checkpoint, cut } = await claimCodexSend(f, f.request);
+  const { projectId, expectedWorkspacePath } = f.request;
+  const messages: unknown[] = [
+    { role: "assistant", content: "", toolUses: tools },
+  ];
+  if (read || next === "改名失敗") {
+    const { toolUseId, content, isError } =
+      checkpoint.conversation[0].results[0];
+    if (deletion || read === "strip" || read === "検索" || read === "調査")
+      expect({ content, isError }).toEqual({
+        content: `Error: ${fixedTexts.staleResult}`,
+        isError: true,
+      });
+    else if (next === "改名失敗")
+      expect({ toolUseId, content, isError }).toEqual({
+        toolUseId: "rename",
+        content: `Error: ${fixedTexts.executionFailed}`,
+        isError: true,
+      });
+    else expect({ toolUseId, content, isError }).toEqual(readResult);
+    messages.push({ role: "tool_result", toolUseId, content, isError });
+    if (otherRead) {
+      if (otherRead === "後の応答")
+        messages.push({ role: "assistant", content: "", toolUses: [second] });
+      const result = checkpoint.conversation.at(-1)!.results.at(-1)!;
+      expect(result).toMatchObject({
+        toolUseId: second.id,
+        content: "場面",
+        isError: false,
+      });
+      messages.push({
+        role: "tool_result",
+        toolUseId: second.id,
+        content: result.content,
+        isError: result.isError,
+      });
+    }
+  }
   if (!read && next === "送信")
     await expect(
       cut({
@@ -2284,7 +2711,7 @@ async function codexSendFixture(
   const send = vi
     .spyOn(f.native, "sendAgentMessage")
     .mockResolvedValue(JSON.stringify({ blocks: [] }));
-  const invokeSend = (id = "next") =>
+  const invokeSend = (id = "next", operationId = f.request.operationId) =>
     f.invoke("send_agent_message", {
       ...selection,
       messages:
@@ -2298,12 +2725,294 @@ async function codexSendFixture(
         expectedWorkspacePath,
         operationId,
         executionId: id,
-        parentExecutionId: id === "second" ? "next" : executionId,
+        parentExecutionId:
+          id === "second"
+            ? "next"
+            : otherRead === "後の応答"
+              ? "response2"
+              : executionId,
         pathId: next === "子" ? RESEARCH_PATH_ID : "chat_agent_main",
       },
     });
   return { f, hide, send, invokeSend, cut, messages, claimed };
 }
+
+it("未承認の Codex 更新を未実行にして再中断した回を破棄し、同じ会話で次の依頼を送る", async () => {
+  const { f, claimed, send } = await codexSendFixture("送信");
+  const result = { toolUseId: updateTool.id, summary: fixedTexts.notExecuted };
+  expect(claimed).toMatchObject({
+    value: { bundle: { batch: { turns: [{ results: [result] }] } } },
+  });
+  await expect(
+    f.recorder.interruptSender(f.sender.id, "renderer_lost"),
+  ).resolves.toEqual([]);
+  const expectedVersion = (await f.snapshot()).run.version;
+  await expect(
+    f.readCandidate(f.resumeRequest(expectedVersion)),
+  ).resolves.toMatchObject({ kind: "stop", reason: "records_incomplete" });
+  await expect(f.invoke(interruptedStatus, f.scope)).resolves.toMatchObject({
+    value: { phase: "not_resumable", resumable: false },
+  });
+  await discardAndSendNext(f, expectedVersion);
+  expect(send).toHaveBeenCalledOnce();
+});
+
+async function discardAndSendNext(f: Fixture, expectedVersion: number) {
+  await fixtureSql(f.file, {
+    sql: "INSERT INTO chat_messages (id,session_id,role,content,created_at) VALUES (?,?,'user','依頼',?)",
+    params: [
+      f.turn.userMessageId,
+      f.scope.chatSessionId,
+      "2026-12-03T03:00:00.000Z",
+    ],
+  });
+  await expect(
+    f.invoke(AGENT_RUN_RESUME_COMMANDS.closeAfterPreserve, {
+      ...f.scope,
+      runId: f.runId,
+      expectedVersion,
+      operationId: "discard",
+    }),
+  ).resolves.toEqual({ ok: true, value: { status: "discarded" } });
+  await expect(f.invoke(interruptedStatus, f.scope)).resolves.toEqual({
+    ok: true,
+    value: { status: "none" },
+  });
+  const operationId = "next-turn";
+  const assistantMessageId = "next-assistant";
+  await expect(
+    f.invoke(AGENT_RUN_NOTIFY_COMMAND, {
+      ...f.scope,
+      ...selection,
+      operationId,
+      event: "start",
+      userMessageId: "next-user",
+      assistantMessageId,
+      userMessage: "次の依頼",
+      w0: {
+        userCreatedAt: "2026-12-03T03:01:00.000Z",
+        assistantCreatedAt: "2026-12-03T03:01:00.001Z",
+        turn: {
+          activeSceneId: null,
+          effectiveSceneId: null,
+          mentionedSceneIds: [],
+          mentionedCodexIds: [],
+          commandInstruction: null,
+        },
+        limits: { tokenBudget: 19200, maxToolCalls: 12, maxUserQuestions: 8 },
+      },
+    }),
+  ).resolves.toEqual(recorded);
+  await expect(
+    f.invoke("send_agent_message", {
+      ...selection,
+      messages: [{ role: "user", content: "次の依頼" }],
+      tools: [],
+      chatMessageId: assistantMessageId,
+      auditContext: {
+        projectId: f.scope.projectId,
+        expectedWorkspacePath: f.workspace,
+        operationId,
+        executionId: "next-response",
+        parentExecutionId: null,
+        pathId: "chat_agent_main",
+      },
+    }),
+  ).resolves.toMatchObject({ ok: true });
+}
+
+const laterHidden = {
+  sql: "INSERT INTO codex_entry_phases (id, entry_id, anchor_node_id, label, context_mode_override, version) VALUES ('private', ?, 'later', '非公開', 'hidden', 1)",
+  params: [entryId],
+};
+const originInjection = {
+  activeSceneId: "origin",
+  exposeEntry: true,
+  releaseAt: "origin",
+};
+
+it("作品全体：控えで公開の注入だけを照合し、後で公開の別項目があっても送る", async () => {
+  const { send, invokeSend } = await codexSendFixture(
+    "送信",
+    undefined,
+    originInjection,
+  );
+  expect((await invokeSend()).ok).toBe(true);
+  expect(send).toHaveBeenCalledOnce();
+});
+
+it.each(["作品全体", "削除したCodex"] as const)(
+  "対象なし（%s）：後で非公開の注入は破棄できる状態で止める",
+  async (target) => {
+    const { f } = await prepareCodexResume("送信", undefined, {
+      activeSceneId: "origin",
+      exposeEntry: true,
+      sessionTarget: target === "作品全体" ? undefined : target,
+    });
+    const send = vi.spyOn(f.native, "sendAgentMessage");
+    await expect(f.readCandidate(f.request)).resolves.toMatchObject({
+      kind: "stop",
+      reason: "blocked_hidden",
+    });
+    await expect(f.invoke(interruptedStatus, f.scope)).resolves.toMatchObject({
+      value: { phase: "not_resumable", resumable: false },
+    });
+    await expectNoClaim(f, f.request, true);
+    await expect(f.invoke(interruptedStatus, f.scope)).resolves.toMatchObject({
+      value: {
+        phase: "not_resumable",
+        reason: { kind: "not_resumable", code: "hidden_source_read" },
+      },
+    });
+    expect(send).not.toHaveBeenCalled();
+  },
+);
+
+it("作品全体：最後に非公開の項目の照合で止まった回を破棄し、同じ会話で次の依頼を送る", async () => {
+  const { f } = await prepareCodexResume("送信", undefined, {
+    activeSceneId: "origin",
+    exposeEntry: true,
+  });
+  const send = vi
+    .spyOn(f.native, "sendAgentMessage")
+    .mockResolvedValue(JSON.stringify({ blocks: [] }));
+  await expectNoClaim(f, f.request, true);
+  await expect(f.invoke(interruptedStatus, f.scope)).resolves.toMatchObject({
+    value: {
+      phase: "not_resumable",
+      reason: { kind: "not_resumable", code: "hidden_source_read" },
+    },
+  });
+  expect(send).not.toHaveBeenCalled();
+  await discardAndSendNext(f, f.request.expectedVersion);
+  expect(send).toHaveBeenCalledOnce();
+  expect(send.mock.calls[0][0]).toHaveProperty("messages", [
+    { role: "user", content: "次の依頼" },
+  ]);
+});
+
+it.each(["章", "スニペット"] as const)(
+  "%s：後で非公開でも控えで公開なら送る",
+  async (sessionTarget) => {
+    const { send, invokeSend } = await codexSendFixture("送信", undefined, {
+      activeSceneId: "origin",
+      exposeEntry: true,
+      sessionTarget,
+    });
+    expect((await invokeSend()).ok).toBe(true);
+    expect(send).toHaveBeenCalledOnce();
+  },
+);
+
+it.each(["Codex", "場面なし", "後で初めて公開"] as const)(
+  "%s：照合の起点で非公開の注入は止める",
+  async (kind) => {
+    const { f } = await prepareCodexResume("送信", undefined, {
+      ...originInjection,
+      activeSceneId: kind === "場面なし" ? null : "origin",
+      sessionTarget: kind === "Codex" ? kind : undefined,
+      releaseAt: kind === "後で初めて公開" ? "later" : "origin",
+    });
+    await expectNoClaim(f, f.request, true);
+  },
+);
+
+it("会話の対象が複数なら非公開の印を付けずに照合を中止する", async () => {
+  const { f } = await prepareCodexResume("送信", undefined, {
+    ...originInjection,
+    sessionTarget: "複数",
+  });
+  const send = vi.spyOn(f.native, "sendAgentMessage");
+  const claim = vi.spyOn(f.native, "agentRunClaim");
+  await expect(f.invoke(resume, f.request)).resolves.toEqual({
+    ok: true,
+    value: { status: "unavailable" },
+  });
+  expect(claim).not.toHaveBeenCalled();
+  expect(await f.snapshot()).toEqual(f.before);
+  expect(send).not.toHaveBeenCalled();
+});
+
+it.each(["項目", "段階"] as const)(
+  "作品全体：版と段階が同じ道具の読みをそのまま送る（%s）",
+  async (read) => {
+    const { send, invokeSend, messages } = await codexSendFixture(
+      "送信",
+      read,
+      {
+        activeSceneId: "origin",
+      },
+    );
+    expect((await invokeSend()).ok).toBe(true);
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0][0]).toHaveProperty("messages", messages);
+  },
+);
+
+const anchorChanges = [
+  [
+    "公開を外す",
+    "UPDATE codex_entry_phases SET context_mode_override = 'hidden' WHERE id = 'public'",
+  ],
+  ["段階削除", "DELETE FROM codex_entry_phases WHERE id = 'public'"],
+  ["控えの場面を削除", "DELETE FROM tree_nodes WHERE id = 'origin'"],
+  [
+    "控えの場面を archive",
+    "UPDATE tree_nodes SET archived_at = '2026-12-01T00:00:00Z' WHERE id = 'origin'",
+  ],
+  [
+    "公開より前へ移動",
+    "UPDATE tree_nodes SET sort_order = 'b0' WHERE id = 'origin'",
+  ],
+  [
+    "公開のまま移動",
+    "UPDATE tree_nodes SET sort_order = 'b3' WHERE id = 'origin'",
+  ],
+] as const;
+for (const timing of ["claim 前", "claim 後"]) {
+  it.each(anchorChanges)(
+    `${timing}の%s：控えの公開が続く時だけ送る`,
+    async (kind, sql) => {
+      const options = {
+        ...originInjection,
+        releaseAt: kind.endsWith("移動") ? "earlier" : "origin",
+      };
+      const change = { sql, params: [] };
+      const allowed = kind === "公開のまま移動";
+      const prepared = await prepareCodexResume("送信", undefined, options);
+      if (timing === "claim 前") {
+        await fixtureSql(prepared.f.file, change);
+        if (!allowed)
+          return expectNoClaim(prepared.f, prepared.f.request, true);
+      }
+      const { f, send, invokeSend } = await claimPreparedCodexSend(
+        prepared,
+        "送信",
+      );
+      if (timing === "claim 後") await fixtureSql(f.file, change);
+      expect((await invokeSend()).ok).toBe(allowed);
+      expect(send).toHaveBeenCalledTimes(allowed ? 1 : 0);
+      if (!allowed)
+        expect((await f.snapshot()).run).toMatchObject({
+          not_resumable_reason: "hidden_source_read",
+        });
+    },
+  );
+}
+
+it("作品全体：claim 後に後の非公開を追加したら送らない", async () => {
+  const { f, send, invokeSend } = await codexSendFixture(
+    "送信",
+    undefined,
+    originInjection,
+  );
+  await fixtureSql(f.file, laterHidden);
+  expect((await invokeSend()).ok).toBe(false);
+  expect(send).not.toHaveBeenCalled();
+  expect((await f.snapshot()).run).toMatchObject({
+    not_resumable_reason: "hidden_source_read",
+  });
+});
 
 it.each([
   [
@@ -2342,6 +3051,80 @@ it.each([
     });
   }
 });
+
+it.each(["非公開", "欄の除外", "不変"])(
+  "保存済みの読みと ask_user の再開：質問待ちの間に%s",
+  async (change) => {
+    const { f, send, invokeSend, cut, messages, claimed } =
+      await codexSendFixture("質問", "詳細");
+    expect(claimed).toMatchObject({
+      value: {
+        bundle: {
+          batch: {
+            phase: "batch",
+            turns: [
+              {
+                toolUses: [codexRead, askTool],
+                results: [readResult],
+              },
+            ],
+          },
+        },
+      },
+    });
+    // 再開した質問は画面で待ち、question の cut は発行しない。
+    const waiting = (await f.snapshot()).run;
+    expect(waiting.status).toBe("running");
+    const { counters } = JSON.parse(
+      waiting.checkpoint!,
+    ) as AgentRunCheckpointV1;
+    if (change === "非公開") await hideEntry(f, entryId);
+    if (change === "欄の除外")
+      await fixtureSql(f.file, {
+        sql: "UPDATE codex_detail_definitions SET include_in_context = 0 WHERE id = 'def'",
+        params: [],
+      });
+    expect((await f.snapshot()).run.status).toBe("running");
+    const answer = { toolUseId: askTool.id, content: "はい", isError: false };
+    await expect(
+      cut({ kind: "tool_result", ...answer, summary: "回答", tokensUsed: 1 }),
+    ).resolves.toEqual(recorded);
+    messages.push({ role: "tool_result", ...answer });
+    await expect(
+      cut({
+        kind: "counters",
+        counters: {
+          ...counters,
+          totalCalls: 1,
+          userQuestionCalls: 1,
+          totalTokens: 2,
+        },
+      }),
+    ).resolves.toEqual(recorded);
+    await expect(
+      cut({
+        kind: "injection",
+        items: [],
+        unrecorded: false,
+        generation: f.request.expectedVersion + 1,
+      }),
+    ).resolves.toEqual(recorded);
+    expect(send).not.toHaveBeenCalled();
+    const result = await invokeSend();
+    if (change === "不変") {
+      expect(result.ok).toBe(true);
+      expect(send).toHaveBeenCalledOnce();
+      expect(send.mock.calls[0][0]).toHaveProperty("messages", messages);
+    } else {
+      expect(result.ok).toBe(false);
+      expect(send).not.toHaveBeenCalled();
+      expect((await f.snapshot()).run).toMatchObject({
+        status: "interrupted",
+        not_resumable_reason: change === "非公開" ? "hidden_source_read" : null,
+      });
+    }
+  },
+);
 
 it.each(["確定版", "作者の更新", "非公開", "受領なし", "受領不正"])(
   "Codex 読んだ項目の更新を再開後に承認：%s",
@@ -2522,6 +3305,605 @@ it.each(["Codex", "メモ"])(
       status: "interrupted",
       not_resumable_reason: "hidden_source_read",
     });
+  },
+);
+
+function gateWrite(f: Fixture, requestId: string) {
+  return {
+    projectId: f.scope.projectId,
+    requestId,
+    eventUid: requestId,
+    sessionId: "writer-session",
+    authoritySessionId: "fixture",
+    origin: "human",
+    surface: "manual",
+    authorityRoute: "human-direct",
+    caller: "human-ui",
+    controls: [
+      "runtime-policy",
+      "actor-context",
+      "typed-writer",
+      "occ",
+      "change-event",
+      "change-feed",
+    ],
+    baseVersion: 1,
+  };
+}
+
+function hideNote(f: Fixture) {
+  return f.native.treeNodePatch({
+    ...gateWrite(f, "note"),
+    nodeId: "note",
+    baseVersion: null,
+    bumpVersion: false,
+    patch: { contextMode: "hidden" },
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+function hideEntry(f: Fixture, id: string) {
+  return f.native.codexUpdate({
+    ...gateWrite(f, "hide"),
+    entryId: id,
+    contextMode: "hidden",
+    canonicalPayload: { fields: ["contextMode"] },
+  });
+}
+
+async function deleteEntry(
+  f: Fixture,
+  mode: "hidden" | "always",
+  record: boolean,
+  baseVersion = 1,
+  deletedAt: string | null = new Date(Date.now() + 60_000).toISOString(),
+  requestId = "delete",
+) {
+  if (mode === "hidden") await hideEntry(f, entryId);
+  await f.native.agentCodexDelete({
+    ...gateWrite(f, requestId),
+    entryId,
+    baseVersion: mode === "hidden" ? 2 : baseVersion,
+    canonicalPayload: { entryId },
+  });
+  if (record)
+    await f.native.trashBinCreate({
+      projectId: f.scope.projectId,
+      kind: "object",
+      subKind: "codex-entry",
+      previewText: "項目",
+      charCount: 2,
+      isInteresting: false,
+      ...(deletedAt === null ? {} : { deletedAt }),
+      payload: JSON.stringify({ originalId: entryId, contextMode: mode }),
+    });
+}
+
+async function deleteAgain(
+  f: Fixture,
+  change: "非公開" | "公開" | "event なし" | "以前は非公開",
+) {
+  const hidden = change === "以前は非公開";
+  await deleteEntry(
+    f,
+    hidden ? "hidden" : "always",
+    true,
+    1,
+    new Date(
+      Date.now() + (change === "event なし" ? 60_000 : -60_000),
+    ).toISOString(),
+  );
+  await f.native.codexCreate({
+    ...gateWrite(f, "recreate"),
+    baseVersion: null,
+    entryId,
+    typeSlug: "character",
+    name: "項目",
+    contextMode: "always",
+    authorshipSpans: [],
+    canonicalPayload: { type: "character", name: "項目", parentId: null },
+  });
+  if (change === "event なし")
+    await fixtureSql(f.file, {
+      sql: "DELETE FROM codex_entries WHERE id = ?",
+      params: [entryId],
+    });
+  else
+    await deleteEntry(
+      f,
+      change === "非公開" ? "hidden" : "always",
+      hidden,
+      1,
+      undefined,
+      "again",
+    );
+}
+
+it.each(["非公開", "公開", "event なし", "道具の後に出力"] as const)(
+  "再削除：%s で今の記録がなければ候補・照会・claim を止める",
+  async (change) => {
+    const tool = change === "道具の後に出力";
+    const f = tool
+      ? (await prepareCodexResume("送信", "項目", { otherRead: "後の応答" })).f
+      : await openFixture({ exposeEntry: true });
+    await deleteAgain(f, tool ? "非公開" : change);
+    await expect(f.readCandidate(f.request)).resolves.toEqual({
+      kind: "stop",
+      reason: "unverifiable",
+      markHidden: false,
+    });
+    await expect(f.route(interruptedStatus, f.scope)).resolves.toMatchObject({
+      ok: true,
+      value: { status: "found", phase: "not_resumable", resumable: false },
+    });
+    await expectNoClaim(f);
+    expect((await f.snapshot()).run).toMatchObject({
+      not_resumable_reason: null,
+    });
+  },
+);
+
+it("再削除：以前は非公開なら今の公開記録があっても非公開で止める", async () => {
+  const f = await openFixture({ exposeEntry: true });
+  await deleteAgain(f, "以前は非公開");
+  await expect(f.readCandidate(f.request)).resolves.toMatchObject({
+    kind: "stop",
+    reason: "blocked_hidden",
+    markHidden: true,
+  });
+  await expectNoClaim(f, f.request, true);
+});
+
+it("再削除：道具の後に出力がなければ固定文だけを送る", async () => {
+  const { claimed, send, invokeSend } = await codexSendFixture("送信", "項目", {
+    deletion: "再削除",
+  });
+  expect(JSON.stringify(claimed)).not.toContain(readResult.content);
+  await expect(invokeSend()).resolves.toMatchObject({ ok: true });
+  expect(send).toHaveBeenCalledOnce();
+  expect(send.mock.calls[0][0]).toHaveProperty(
+    "messages.1.content",
+    `Error: ${fixedTexts.staleResult}`,
+  );
+});
+
+it.each(["B1 注入", "B2 道具の読み"])(
+  "%s：後の出力があり記録なしなら候補・照会・claim を止める",
+  async (which) => {
+    const f =
+      which === "B1 注入"
+        ? await openFixture({ exposeEntry: true })
+        : (await prepareCodexResume("送信", "項目", { otherRead: "後の応答" }))
+            .f;
+    await deleteEntry(f, "always", false);
+    await expect(f.readCandidate(f.request)).resolves.toEqual({
+      kind: "stop",
+      reason: "unverifiable",
+      markHidden: false,
+    });
+    await expect(f.route(interruptedStatus, f.scope)).resolves.toMatchObject({
+      ok: true,
+      value: { status: "found", phase: "not_resumable", resumable: false },
+    });
+    await expectNoClaim(f);
+    expect((await f.snapshot()).run).toMatchObject({
+      not_resumable_reason: null,
+    });
+  },
+);
+
+function createDefinition(f: Fixture, definitionId: string, typeSlug: string) {
+  return f.native.codexMutate({
+    ...gateWrite(f, definitionId),
+    operation: "detail.definition.create",
+    definitionId,
+    typeSlug,
+    name: definitionId,
+    includeInContext: 1,
+  });
+}
+
+function changeDefinition(f: Fixture, change: "除外" | "削除" | "改名") {
+  return f.native.codexMutate({
+    ...gateWrite(f, "change"),
+    definitionId: "injected",
+    baseVersion: 0,
+    operation:
+      change === "削除"
+        ? "detail.definition.delete"
+        : "detail.definition.update",
+    ...(change === "改名" ? { name: "別名" } : { includeInContext: 0 }),
+  });
+}
+
+it.each([
+  "除外",
+  "削除",
+  "不変",
+  "除外済み",
+  "改名",
+  "追加",
+  "別の型",
+] as const)("注入の送信前照合：欄の定義・%s", async (change) => {
+  const { f, send, invokeSend } = await codexSendFixture("送信", undefined, {
+    exposeEntry: true,
+    definition: change === "別の型" || change === "除外済み" ? change : "対象",
+  });
+  if (change === "追加") await createDefinition(f, "another", "character");
+  else if (change === "別の型") await changeDefinition(f, "除外");
+  else if (change !== "不変" && change !== "除外済み")
+    await changeDefinition(f, change);
+  const result = await invokeSend();
+  if (change === "除外" || change === "削除") {
+    expect(send).not.toHaveBeenCalled();
+    expect(result.ok).toBe(false);
+    expect((await f.snapshot()).run).toMatchObject({
+      status: "interrupted",
+      not_resumable_reason: null,
+    });
+  } else {
+    expect(result.ok).toBe(true);
+    expect(send).toHaveBeenCalledOnce();
+  }
+});
+
+it.each(["B3 注入", "B4 固定文の読み"])(
+  "%s：claim 後に記録なしで削除したら送らない",
+  async (which) => {
+    const { f, send, invokeSend } =
+      which === "B3 注入"
+        ? await codexSendFixture("送信", undefined, { exposeEntry: true })
+        : await codexSendFixture("送信", "strip", { otherRead: "後の応答" });
+    await deleteEntry(f, "always", false, which === "B4 固定文の読み" ? 2 : 1);
+    const result = await invokeSend();
+    expect(send.mock.calls).toHaveLength(0);
+    expect(result.ok).toBe(false);
+    expect((await f.snapshot()).run).toMatchObject({
+      status: "interrupted",
+      not_resumable_reason: null,
+    });
+  },
+);
+
+it("注入の送信前照合：claim 後の公開記録のある削除は送らない", async () => {
+  const { f, send, invokeSend } = await codexSendFixture("送信", undefined, {
+    exposeEntry: true,
+  });
+  await deleteEntry(f, "always", true);
+  await expect(invokeSend()).resolves.toMatchObject({ ok: false });
+  expect(send).not.toHaveBeenCalled();
+  expect((await f.snapshot()).run).toMatchObject({
+    status: "interrupted",
+    not_resumable_reason: null,
+  });
+});
+
+it.each(["欄の除外", "欄の削除", "公開記録つきの項目の削除"] as const)(
+  "注入の送信前照合：%sで中断した回を再び claim して送れる",
+  async (change) => {
+    const deleteItem = change === "公開記録つきの項目の削除";
+    const { f, send, invokeSend, messages } = await codexSendFixture(
+      "送信",
+      "場面",
+      { exposeEntry: true, definition: deleteItem ? undefined : "対象" },
+    );
+    if (deleteItem) await deleteEntry(f, "always", true);
+    else await changeDefinition(f, change === "欄の除外" ? "除外" : "削除");
+    await expect(invokeSend()).resolves.toMatchObject({ ok: false });
+    expect(send).not.toHaveBeenCalled();
+    const { run } = await f.snapshot();
+    expect(run).toMatchObject({
+      status: "interrupted",
+      resumable: 1,
+      not_resumable_reason: null,
+    });
+
+    const request = {
+      ...f.resumeRequest(run.version),
+      operationId: "second-resume",
+      requestId: "second-request",
+    };
+    const { claimed } = await claimCodexSend(f, request);
+    expect(claimed).toMatchObject({
+      ok: true,
+      value: {
+        status: "claimed",
+        runId: f.runId,
+        version: run.version + 1,
+        bundle: { batch: { turns: [{ executionId, results: [readResult] }] } },
+      },
+    });
+    await expect(
+      invokeSend("retry", request.operationId),
+    ).resolves.toMatchObject({ ok: true });
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0][0]).toHaveProperty("messages", messages);
+  },
+);
+
+it("注入の項目を Native が付けた削除時刻の公開記録で再開して送れる", async () => {
+  const { f, send, invokeSend } = await codexSendFixture("送信", undefined, {
+    exposeEntry: true,
+    deletion: "公開（Native 時刻）",
+  });
+  const [row] = await fixtureSql<{ deleted_at: string }[]>(f.file, {
+    sql: `SELECT deleted_at FROM trash_items
+          WHERE project_id = ? AND json_extract(payload, '$.originalId') = ?`,
+    params: [f.scope.projectId, entryId],
+    mode: "get",
+  });
+  expect(row).toMatchObject({ deleted_at: expect.stringMatching(/\S/) });
+  await expect(invokeSend()).resolves.toMatchObject({ ok: true });
+  expect(send).toHaveBeenCalledOnce();
+});
+
+it("B5 応答前の注入は記録なしで削除しても組み直して送れる", async () => {
+  const f = await openFixture({ withLedger: false, exposeEntry: true });
+  await deleteEntry(f, "always", false);
+  await sendBeforeResponse(f);
+});
+
+it("再削除：応答前の注入は組み直して送れる", async () => {
+  const f = await openFixture({ withLedger: false, exposeEntry: true });
+  await deleteAgain(f, "非公開");
+  await sendBeforeResponse(f);
+});
+
+async function sendBeforeResponse(f: Fixture) {
+  await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
+    value: { status: "claimed" },
+  });
+  await expect(acknowledgeFixtureResume(f, f.request)).resolves.toEqual(
+    recorded,
+  );
+  const { projectId, expectedWorkspacePath, operationId } = f.request;
+  const send = vi
+    .spyOn(f.native, "sendAgentMessage")
+    .mockResolvedValue(JSON.stringify({ blocks: [] }));
+  await expect(
+    f.invoke("send_agent_message", {
+      ...selection,
+      messages: [{ role: "user", content: "依頼" }],
+      tools: [],
+      chatMessageId: f.turn.assistantMessageId,
+      auditContext: {
+        projectId,
+        expectedWorkspacePath,
+        operationId,
+        executionId: "first",
+        parentExecutionId: null,
+        pathId: "chat_agent_main",
+      },
+    }),
+  ).resolves.toMatchObject({ ok: true });
+  expect(send).toHaveBeenCalledOnce();
+}
+
+it.each(["B6 並列のみ・記録なし", "B7 注入・公開", "B7 後の応答あり・公開"])(
+  "%s：削除後も再開して送れる",
+  async (which) => {
+    const { send, invokeSend } =
+      which === "B7 注入・公開"
+        ? await codexSendFixture("送信", undefined, {
+            exposeEntry: true,
+            deletion: "公開",
+          })
+        : await codexSendFixture(
+            "送信",
+            "項目",
+            which.startsWith("B6")
+              ? { otherRead: "並列", deletion: "記録なし" }
+              : { otherRead: "後の応答", deletion: "公開" },
+          );
+    await expect(invokeSend()).resolves.toMatchObject({ ok: true });
+    expect(send).toHaveBeenCalledOnce();
+  },
+);
+
+function afterSelect(
+  f: Fixture,
+  matches: (sql: string) => boolean,
+  write: () => Promise<unknown>,
+) {
+  const db = f.native.dbExecute.bind(f.native);
+  let started = false;
+  let completed = false;
+  let failure: unknown;
+  vi.spyOn(f.native, "dbExecute").mockImplementation(async (...args) => {
+    const result = await db(...args);
+    if (!started && matches(args[0])) {
+      started = true;
+      try {
+        await write();
+        completed = true;
+      } catch (error) {
+        failure = error;
+        throw error;
+      }
+    }
+    return result;
+  });
+  return () => {
+    if (failure) throw failure;
+    expect(completed).toBe(true);
+  };
+}
+
+it.each(["項目", "段階", "メモ", "最後の存在確認"] as const)(
+  "送信前の印：%s の直後に非公開になれば送らない",
+  async (which) => {
+    const { f, send, invokeSend } = await codexSendFixture(
+      which === "メモ" ? "メモ" : "送信",
+      which === "段階" ? "段階" : undefined,
+    );
+    let existenceReads = 0;
+    const check = afterSelect(
+      f,
+      (sql) => {
+        if (which === "メモ")
+          return (
+            sql.includes("FROM tree_nodes") && sql.includes("context_mode")
+          );
+        if (which === "段階") return sql.includes("summary_override_present");
+        if (which === "最後の存在確認")
+          return (
+            sql.includes("FROM codex_entries") &&
+            !sql.includes("summary_present") &&
+            ++existenceReads === 2
+          );
+        return sql.includes("summary_present");
+      },
+      () => {
+        if (which === "メモ") return hideNote(f);
+        if (which === "段階")
+          return f.native.codexMutate({
+            ...gateWrite(f, "phase"),
+            operation: "phase.update",
+            phaseId: "detail",
+            contextModeOverride: "hidden",
+          });
+        return hideEntry(f, updateTool.input.id);
+      },
+    );
+    const result = await invokeSend();
+    check();
+    expect(send).not.toHaveBeenCalled();
+    expect(result.ok).toBe(false);
+    expect((await f.snapshot()).run).toMatchObject({
+      status: "interrupted",
+      not_resumable_reason: "hidden_source_read",
+    });
+  },
+);
+
+it("送信前の照合中に項目が非公開になり別の項目が消えたら、非公開の印を付けて中断する", async () => {
+  const { f, send, invokeSend } = await codexSendFixture("送信", undefined, {
+    exposeEntry: true,
+  });
+  const check = afterSelect(
+    f,
+    (sql) => sql.includes("summary_present"),
+    async () => {
+      await hideEntry(f, updateTool.input.id);
+      await deleteEntry(f, "always", false);
+    },
+  );
+  const result = await invokeSend();
+  check();
+  expect(send).not.toHaveBeenCalled();
+  expect(result.ok).toBe(false);
+  expect((await f.snapshot()).run).toMatchObject({
+    status: "interrupted",
+    not_resumable_reason: "hidden_source_read",
+  });
+});
+
+it("改名に失敗したメモが送信前の照合中に非公開になって消えたら送らない", async () => {
+  const { f, send, invokeSend } = await codexSendFixture("改名失敗");
+  const check = afterSelect(
+    f,
+    (sql) => sql.includes("FROM tree_nodes") && sql.includes("context_mode"),
+    async () => {
+      await hideNote(f);
+      await f.native.treeNodeDelete({
+        ...gateWrite(f, "delete-note"),
+        nodeId: "note",
+        baseVersion: null,
+      });
+    },
+  );
+  const result = await invokeSend();
+  check();
+  expect(send).not.toHaveBeenCalled();
+  expect(result.ok).toBe(false);
+  expect((await f.snapshot()).run).toMatchObject({
+    status: "interrupted",
+    not_resumable_reason: null,
+  });
+});
+
+it.each([
+  "非公開の記録を消す",
+  "非公開にして削除",
+  "公開の記録を消す",
+  "公開のまま削除",
+])("送信前の印：%s と印なしで中断する", async (which) => {
+  const { f, send, invokeSend } = await codexSendFixture("送信", undefined, {
+    exposeEntry: true,
+  });
+  const clear = which.endsWith("記録を消す");
+  const mode = which.startsWith("非公開") ? "hidden" : "always";
+  if (clear) await deleteEntry(f, mode, true);
+  const check = afterSelect(
+    f,
+    (sql) =>
+      which === "公開の記録を消す"
+        ? sql.includes("FROM trash_items") && !sql.includes("ORDER BY")
+        : sql.includes("summary_present"),
+    () =>
+      clear
+        ? f.native.trashBinClearAll(f.scope.projectId)
+        : deleteEntry(f, mode, mode === "always"),
+  );
+  const result = await invokeSend();
+  check();
+  expect(send).not.toHaveBeenCalled();
+  expect(result.ok).toBe(false);
+  expect((await f.snapshot()).run).toMatchObject({
+    status: "interrupted",
+    not_resumable_reason: null,
+  });
+});
+
+it.each([
+  ["一度", 2],
+  ["毎回", 4],
+  ["期限超過", 2],
+] as const)(
+  "送信前の印：無関係な保存（%s）で読み直す",
+  async (which, expected) => {
+    const { f, send, invokeSend } = await codexSendFixture("送信", "項目");
+    const db = f.native.dbExecute.bind(f.native);
+    const now =
+      which === "期限超過"
+        ? vi.spyOn(performance, "now").mockReturnValue(performance.now())
+        : undefined;
+    onTestFinished(() => now?.mockRestore());
+    let reads = 0;
+    let writes = 0;
+    vi.spyOn(f.native, "dbExecute").mockImplementation(async (...args) => {
+      const result = await db(...args);
+      if (
+        args[0].includes("summary_present") &&
+        (++reads === 1 || which !== "一度")
+      ) {
+        await f.native.treeNodePatch({
+          ...gateWrite(f, `save-${reads}`),
+          nodeId: "read-scene",
+          baseVersion: reads,
+          bumpVersion: true,
+          patch: { title: `保存${reads}` },
+          updatedAt: new Date().toISOString(),
+        });
+        writes++;
+        now?.mockReturnValue(performance.now() + 3_000);
+      }
+      return result;
+    });
+    const result = await invokeSend();
+    expect(writes).toBe(which === "一度" ? 1 : expected);
+    expect(reads).toBe(expected);
+    if (which === "一度") {
+      expect(result.ok).toBe(true);
+      expect(send).toHaveBeenCalledOnce();
+    } else {
+      expect(send).not.toHaveBeenCalled();
+      expect(result.ok).toBe(false);
+      expect((await f.snapshot()).run).toMatchObject({
+        status: "interrupted",
+        not_resumable_reason: null,
+      });
+    }
   },
 );
 
@@ -2999,7 +4381,7 @@ it.each([
               : [],
           },
         }),
-      ).resolves.toEqual(recorded);
+      ).resolves.toEqual(invalidExposure ? unrecordedAck : recorded);
     const pending = saved
       ? live.invoke(AGENT_APPROVAL_BEGIN_COMMAND, writeCall)
       : undefined;

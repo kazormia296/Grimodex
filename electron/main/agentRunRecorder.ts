@@ -58,6 +58,7 @@ import {
 import type { ResumeSendTargets } from "./agentRunResumeAssemble.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
 import { resolveAgentRunBinding } from "./agentRunStartBinding.js";
+import { forgetReturnedMastraRun } from "./mastraRunRegistry.js";
 
 type RunBackend = Required<
   Pick<
@@ -946,14 +947,14 @@ export function createAgentRunRecorder({
     previousStep: number,
     build: () => ReturnType<typeof buildAgentRunCutCheckpoint>,
     batch: AgentRunCheckpointBatch | undefined,
-  ): Promise<boolean | "injection_generation_mismatch"> {
+  ): Promise<boolean | "unchanged" | "injection_generation_mismatch"> {
     const { runId, status } = run.state;
     let expectedStatus = status;
     const step = previousStep + 1;
     try {
       const next = build();
       if (next === "injection_generation_mismatch") return next;
-      if (next === null) return false;
+      if (next === null) return "unchanged";
       // 切れ目が一つでも欠けたら、後続の切れ目で上書きしない。
       const adoptedCreateIds = run.checkpoint?.adoptedCreateIds;
       run.checkpoint = undefined;
@@ -1171,8 +1172,10 @@ export function createAgentRunRecorder({
 
   function forgetAll() {
     heartbeat?.stop();
-    for (const run of workspace.runs.values())
+    for (const run of workspace.runs.values()) {
       clearTimeout(run.resumeAck?.timer);
+      if (run.mastraMemoryTurn) forgetReturnedMastraRun(run.binding);
+    }
     workspace.operations.clear();
     workspace.runs.clear();
     workspace.executions.clear();
@@ -2090,9 +2093,9 @@ export function createAgentRunRecorder({
                 buildAgentRunCutCheckpoint(current.value, current.batch, cut),
               current.batch,
             );
-            return result === "injection_generation_mismatch"
-              ? "unrecorded"
-              : "recorded";
+            return result === true || result === "unchanged"
+              ? "recorded"
+              : "unrecorded";
           },
           "unchecked",
         );

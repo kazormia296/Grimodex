@@ -2,10 +2,12 @@ import {
   useState,
   useEffect,
   useLayoutEffect,
+  useImperativeHandle,
   useRef,
   useCallback,
   useMemo,
 } from "react";
+import { shallow } from "zustand/shallow";
 import i18next from "i18next";
 import { toast } from "sonner";
 import {
@@ -31,6 +33,10 @@ import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRe
 import { useAutoSave } from "@/hooks/useAutoSave";
 import { useCompositionActivity } from "@/hooks/useCompositionActivity";
 import { useCodexStore } from "../codexStore";
+import {
+  clearEntryContextModeUnsaved,
+  markEntryContextModeUnsaved,
+} from "../entryExclusion";
 import { parseAliases } from "../codexMatcher";
 import {
   deriveReading,
@@ -101,8 +107,17 @@ import {
   registerDetailBodySave,
 } from "@/features/editor/centerBodyClaims";
 import { createCodexDraftBase, useCodexFieldDraft } from "./codexDraftRestore";
-import { summaryDisplay } from "@/../electron/shared/summaryDocument";
+import {
+  summaryDisplay,
+  summaryLF,
+} from "@/../electron/shared/summaryDocument";
 import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
+import {
+  registerEntryCopySource,
+  withoutMatchedKeys,
+  type EntryCopySource,
+  type UnsentCopyFields,
+} from "../entryCopySources";
 import type { QuiescenceProviderFlushOptions } from "@/lib/quiescenceProviders";
 import {
   openOwnSaveCapture,
@@ -183,6 +198,7 @@ function getTabs() {
 
 interface CodexDetailContentProps {
   entry: CodexEntry;
+  matchesDetail?: React.Ref<(row: CodexEntry) => boolean>;
   onDelete: (id: string) => void;
   onBack?: () => void;
   initialTab?: string;
@@ -199,6 +215,7 @@ interface CodexDetailContentProps {
 
 export function CodexDetailContent({
   entry,
+  matchesDetail,
   onDelete,
   onBack,
   initialTab = "details",
@@ -580,6 +597,12 @@ export function CodexDetailContent({
   /** 読み直しの適用で取り消す自動保存。hook は下で作るので ref 経由。 */
   const cancelTextSavesRef = useRef<() => void>(() => {});
   const hasUnsavedDraftRef = useRef<() => boolean>(() => false);
+  const copySourceRef = useRef<Required<EntryCopySource>>({
+    read: () => ({}),
+    flush: async () => {},
+    summaryEdited: () => false,
+    restoredDraft: () => false,
+  });
   const readChangedReadingDraft = useCallback(() => {
     const readingDraft = readingDraftRef.current;
     if (
@@ -780,6 +803,35 @@ export function CodexDetailContent({
     [draftBase, enqueueVersionedWrite, entry.id, entry.projectId, updateText],
   );
 
+  const shownReadingsRef = useRef(readings);
+  shownReadingsRef.current = readings;
+  // DB の行と同じになった欄は、保存待ちと未保存の印から外す。
+  const dropMatchedPending = useCallback(() => {
+    if (queuedWritesRef.current > 0) return;
+    const state = useCodexStore.getState();
+    const row =
+      state.selectedEntry?.id === entry.id
+        ? state.selectedEntry
+        : state.entries.find((item) => item.id === entry.id);
+    if (!row) return;
+    const next = withoutMatchedKeys(pendingStructuralPatchRef.current, row, {
+      name: shownNameRef.current,
+      readingsMatch:
+        serializeReadings(shownReadingsRef.current) ===
+        serializeReadings(parseReadings(row.readings)),
+    });
+    if (next === pendingStructuralPatchRef.current) return;
+    pendingStructuralPatchRef.current = next;
+    if (
+      Object.keys(next).every((key) => key === "tagsCache") &&
+      !hasUnsavedDraftRef.current()
+    ) {
+      useEditorSessionStore
+        .getState()
+        .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
+    }
+  }, [documentKey, entry.id]);
+
   const persistStructuralPatch = useCallback(
     (data: Parameters<typeof update>[1]) => {
       const patch = { ...data };
@@ -810,6 +862,11 @@ export function CodexDetailContent({
           patch.tagsCache = latestTagsCacheRef.current ?? patch.tagsCache;
         }
         const outcome = await update(entry.id, patch, { baseVersion });
+        // AI への指定が保存されなかった項目は、写しの元にしない（画面は新しい指定、DB は前の値）。
+        if (patch.contextMode !== undefined) {
+          if (outcome.persisted) clearEntryContextModeUnsaved(entry.id);
+          else markEntryContextModeUnsaved(entry.id);
+        }
         if (outcome.persisted) {
           if (typeof patch.name === "string") savedNameRef.current = patch.name;
           if (typeof patch.readings === "string") {
@@ -826,9 +883,30 @@ export function CodexDetailContent({
         }
         return outcome;
       }, writesBody);
+      void write.then(dropMatchedPending, dropMatchedPending);
       return trackPendingEditorWrite(write);
     },
-    [draftBase, enqueueVersionedWrite, entry.id, markDirty, update],
+    [
+      draftBase,
+      dropMatchedPending,
+      enqueueVersionedWrite,
+      entry.id,
+      markDirty,
+      update,
+    ],
+  );
+
+  useEffect(
+    () => dropMatchedPending(),
+    [
+      dropMatchedPending,
+      entry.name,
+      entry.type,
+      entry.aliases,
+      entry.excludedAliases,
+      entry.childrenBudget,
+      entry.readings,
+    ],
   );
 
   // A store refresh for the same id is commonly caused by one field finishing
@@ -1266,6 +1344,44 @@ export function CodexDetailContent({
     cancelContentSave();
     cancelNotesSave();
   };
+  copySourceRef.current = {
+    read: () => {
+      const pending = pendingStructuralPatchRef.current;
+      const unsent: Record<string, unknown> = {};
+      for (const key of [
+        "type",
+        "name",
+        "aliases",
+        "excludedAliases",
+        "childrenBudget",
+      ] as const) {
+        if (pending[key] !== undefined) unsent[key] = pending[key];
+      }
+      const typed = nameDraftRef.current?.value.trim();
+      if (typed && typed !== savedNameRef.current) unsent.name = typed;
+      if (
+        summaryAutoSave.status() !== "clean" &&
+        !draftBase.same("summary", summaryRef.current)
+      ) {
+        unsent.summary = summaryLF(summaryRef.current);
+      }
+      return unsent as UnsentCopyFields;
+    },
+    flush: () => flushSummarySave({ editorStaysOpen: true }),
+    summaryEdited: () => draftBase.edited.has("summary"),
+    restoredDraft: () => draftBase.restored.has("summary"),
+  };
+  useEffect(
+    () =>
+      registerEntryCopySource(entry.id, {
+        read: () => copySourceRef.current.read(),
+        flush: () => copySourceRef.current.flush(),
+        summaryEdited: () => copySourceRef.current.summaryEdited(),
+        restoredDraft: () => copySourceRef.current.restoredDraft(),
+      }),
+    [entry.id],
+  );
+
   hasUnsavedDraftRef.current = () =>
     (
       [
@@ -1405,6 +1521,8 @@ export function CodexDetailContent({
       } catch (e) {
         console.error("[codexRename] prepare failed", e);
       }
+    } else {
+      dropMatchedPending();
     }
   };
 
@@ -1647,6 +1765,31 @@ export function CodexDetailContent({
     childrenBudget,
     icon,
   };
+
+  // 選び直す時点の欄の値を、一覧の行と同じ表示形式で照合する。
+  useImperativeHandle(
+    matchesDetail,
+    () => (row: CodexEntry) =>
+      !bodyWriteBlocked &&
+      !isReloading &&
+      !hasExternalConflict &&
+      !readChangedReadingDraft() &&
+      shallow(
+        {
+          ...draftEntry,
+          summary: summaryRef.current,
+          content: contentRef.current,
+          notes: notesRef.current,
+        },
+        {
+          ...row,
+          summary: summaryDisplay(row.summary),
+          content: row.content === "{}" ? "" : row.content,
+          notes: row.notes === "{}" ? "" : (row.notes ?? ""),
+          readings: row.readings ?? "{}",
+        },
+      ),
+  );
 
   const leadingAction = onBack ? (
     <button

@@ -13,7 +13,10 @@ use rmcp::{tool, tool_handler, tool_router, ErrorData};
 use rusqlite::Connection;
 
 use crate::profile_gate::{self, AdmissionDenied, ProfilePaths};
+use crate::reply_lease::ReplySlot;
 use crate::tools;
+
+pub(crate) mod thin_server;
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +85,10 @@ pub(crate) const D2A_EGRESS_DENIED_MARKER: &str = "D2A_EGRESS_DENIED:";
 /// that an internal error occurred.
 pub(crate) fn internal_err(e: impl std::fmt::Display) -> ErrorData {
     tracing::error!("grimodex-mcp internal error: {e}");
+    if crate::dev_entry_enabled() {
+        // 仮の文
+        crate::write_fixed_stderr_line("grimodex-mcp: internal error");
+    }
     ErrorData::internal_error("internal error".to_string(), None)
 }
 
@@ -682,7 +689,7 @@ impl rmcp::ServerHandler for GrimodexServer {
         request: CallToolRequestParams,
         context: RequestContext<rmcp::RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let _lease = match profile_gate::admit(self.profile_paths.as_ref()) {
+        let lease = match profile_gate::admit(self.profile_paths.as_ref()) {
             Ok(lease) => lease,
             Err(denied) => {
                 if let AdmissionDenied::Profile(reason) = denied {
@@ -691,8 +698,16 @@ impl rmcp::ServerHandler for GrimodexServer {
                 return deny_unadmitted_call().map(CallToolResponse::from);
             }
         };
+        let slot = context.extensions.get::<ReplySlot>().cloned();
+        if let Some(slot) = &slot {
+            slot.mark_executed();
+        }
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        Self::tool_router().call(tcc).await
+        let result = Self::tool_router().call(tcc).await;
+        if let Some(slot) = slot {
+            slot.finish(lease);
+        }
+        result
     }
 
     fn get_info(&self) -> ServerConfig {
@@ -1172,6 +1187,19 @@ mod tool_route_tests {
     }
 
     #[tokio::test]
+    async fn direct_call_releases_the_profile() {
+        let (root, db_path) = test_database();
+        let paths = profile_paths(&root, "client");
+        let profile = paths.user_data.clone();
+        let server = fixture_server(&db_path, false).with_profile_paths(Some(paths));
+        let calls = [("get_project".to_owned(), Arguments::new())];
+        let outcomes = call_tool_requests(server, calls).await;
+        assert!(outcomes[0].1.is_ok());
+        try_acquire_exclusive(&profile).expect("profile available after the call");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn readonly_server_refuses_every_write_tool_through_the_router() {
         let (root, db_path) = test_database();
         let before = database_snapshot(&db_path);
@@ -1257,6 +1285,21 @@ mod tool_route_tests {
             names.iter().all(|name| !name.contains("structure_health")),
             "no standalone MCP tool may expose the structure-health decision path"
         );
+    }
+
+    #[test]
+    fn temporal_inputs_are_not_mcp_tools() {
+        let tools = GrimodexServer::tool_router().list_all();
+        for name in PROFILE_TOOL_LEDGER
+            .iter()
+            .map(|(name, _)| *name)
+            .chain(tools.iter().map(|tool| tool.name.as_ref()))
+        {
+            assert!(
+                !name.contains("chronicle_temporal") && !name.contains("temporal_inputs"),
+                "{name}"
+            );
+        }
     }
 
     #[test]

@@ -10,12 +10,15 @@ import {
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import i18next from "@/lib/i18n";
+import { instantEpochMilliseconds } from "@/lib/time";
 import { codexChipLabel } from "@/features/post-effect/annotationMeta";
 import type {
+  PostEffectRun,
   PostEffectType,
   TypoCategory,
 } from "@/features/post-effect/types";
 import type { FullCheckStepId } from "../fullCheckStore";
+import type { KouetsuScope } from "../kouetsuStore";
 import type { IssueCat, IssueMeta, IssueSev } from "./issueModel";
 import { formatRelativeTime } from "./relativeTime";
 import type { EffectLastRunMap } from "./useEffectLastRuns";
@@ -200,6 +203,46 @@ export function relativeTimeLabel(iso: string, now: Date): string | null {
     case "date":
       return rt.label;
   }
+}
+
+/** 同じ秒に始まった最新の行はすべて完了しているときだけ完了とする。 */
+export function isLatestRunComplete(runs: readonly PostEffectRun[]): boolean {
+  let latest = -Infinity;
+  let completed = false;
+  for (const run of runs) {
+    const ms = instantEpochMilliseconds(run.startedAt);
+    if (ms === null) return false;
+    const second = Math.floor(ms / 1000);
+    if (second < latest) continue;
+    completed = (second > latest || completed) && run.status === "completed";
+    latest = second;
+  }
+  return completed;
+}
+
+/** 選択範囲で両方の実行が完了したか。 */
+export function isConsistencyComplete(
+  runs: readonly PostEffectRun[],
+  scope: KouetsuScope,
+  activeSceneId: string,
+): boolean {
+  if (scope.type === "scene" && !activeSceneId) return false;
+  const targetId =
+    scope.type === "project"
+      ? null
+      : scope.type === "folder"
+        ? scope.anchorId
+        : activeSceneId;
+  return CAT_EFFECTS.consistency.every((effect) =>
+    isLatestRunComplete(
+      runs.filter(
+        (run) =>
+          run.effectType === effect &&
+          run.scopeType === scope.type &&
+          run.scopeTargetId === targetId,
+      ),
+    ),
+  );
 }
 
 /**

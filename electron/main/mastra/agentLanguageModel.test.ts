@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import type { LanguageModel } from "ai";
 import type { MastraModelConfig } from "@mastra/core/llm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 // env の固定の前に Mastra が読む値の対照用（固定で除かれることを確かめる）。load の前に置く。
 process.env.OPENAI_API_KEY = "sk-test-dummy-openai";
@@ -355,6 +355,8 @@ describe("境界（注入だけ・未配線）", () => {
       ],
       "mastraAgentLoader.ts": ["./mastra/agentRuntime.js"],
       "mastraTurnReadBindings.ts": ["./mastra/agentRuntime.js"],
+      // 回の登録は、曖昧な結果の理由の型だけを読む（下で型だけであることを固定する）。
+      "mastraRunRegistry.ts": ["./mastra/agentAuditSink.js"],
     };
     const found: Record<string, string[]> = {};
     for (const file of files) {
@@ -366,7 +368,10 @@ describe("境界（注入だけ・未配線）", () => {
         /^import\s+(type\s+)?[^;]*?from\s+"([^"]*\/mastra\/[^"]+)";/gms,
       )) {
         const isType = match[1] !== undefined;
-        if (/agentRuntime|agentWire/.test(match[2]!)) {
+        if (
+          /agentRuntime|agentWire/.test(match[2]!) ||
+          path.basename(file) === "mastraRunRegistry.ts"
+        ) {
           expect(isType, `${file}: ${match[2]}`).toBe(true);
         }
         expect(match[2], file).not.toMatch(/agentLanguageModel/);
@@ -660,6 +665,40 @@ describe("audit の順序と 1 回ずつ", () => {
     expect(h.audit.count("fail")).toBe(0);
   });
 
+  const withPath = "system\n<codex_entries>甲と乙は友人。</codex_entries>";
+  const prompt = (system: string): CallOptions["prompt"] => [
+    { role: "system", content: system },
+    { role: "user", content: [{ type: "text", text: "質問" }] },
+  ];
+
+  it("道を添えた回と外した回の監査には、送った文だけを残す", async () => {
+    const h = harness([endStep()]);
+    for (const system of [withPath, "system"]) {
+      await h.model.doGenerate({
+        prompt: prompt(system),
+        providerOptions: providerOptions(),
+      });
+      const {
+        auditContext: _audit,
+        chatMessageId: _id,
+        ...sent
+      } = h.sends.at(-1)!;
+      expect(sent.messages).toEqual([
+        { role: "system", content: system },
+        { role: "user", content: "質問" },
+      ]);
+      const begin = h.audit.events.findLast((event) => event.type === "begin");
+      expect(begin).toEqual({ type: "begin", request: sent });
+      expect(JSON.stringify(begin)).not.toMatch(
+        /丙|entry-[abc]|resendDropped|relationPath|notice14|送り直しには/,
+      );
+      if (system !== withPath)
+        expect(JSON.stringify(begin)).not.toMatch(/甲|乙/);
+    }
+    expect(h.audit.count("begin")).toBe(2);
+    expect(h.sends).toHaveLength(2);
+  });
+
   it("begin が失敗したら send しない", async () => {
     const h = harness([endStep()]);
     const failing = {
@@ -668,17 +707,19 @@ describe("audit の順序と 1 回ずつ", () => {
         throw new Error("begin boom");
       },
     };
+    const send = vi.fn(async () => endStep());
     const { model } = createAgentLanguageModel({
       originalTools: TOOLS,
       audit: failing,
-      send: async () => endStep(),
+      send,
     });
     await expect(
       model.doGenerate({
-        prompt: [{ role: "user", content: [{ type: "text", text: "x" }] }],
+        prompt: prompt(withPath),
         providerOptions: providerOptions(),
       }),
     ).rejects.toMatchObject({ kind: "audit-failed" });
+    expect(send).not.toHaveBeenCalled();
   });
 
   it("complete が失敗したら投げる（成功扱いにしない）。signal は send に届く", async () => {

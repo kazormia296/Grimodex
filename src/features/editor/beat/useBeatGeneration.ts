@@ -8,7 +8,10 @@ import {
   documentKeyForEditor,
   type DocumentKey,
 } from "../document/documentKey";
-import { addInlineAiBodySources } from "../inlineAi/inlineAiBodySources";
+import {
+  addInlineAiBodySources,
+  setInlineAiCodexSources,
+} from "../inlineAi/inlineAiBodySources";
 import {
   bindInlineAiPrompt,
   canReadInlineAiBodySources,
@@ -51,7 +54,11 @@ import { useUnplacedBeatsStore } from "./unplacedBeatsStore";
 import { buildPendingBeatsSection } from "./pendingBeatsContext";
 import { inferMentionRoles } from "./inferMentionRoles";
 import { extractBeatMentions } from "./extractBeatMentions";
-import { extractBeatTextFromNode } from "./listPlacedBeats";
+import { extractBeatTextFromNode, mentionToText } from "./listPlacedBeats";
+import {
+  codexMentionText,
+  isCodexMentionAttrs,
+} from "@/features/codex/context/codexMentionText";
 import { useRoleSuggestionsStore } from "./roleSuggestionsStore";
 import type { RoleSuggestionEntry } from "./roleSuggestionsStore";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -180,12 +187,13 @@ async function runRoleInference(
   if (!generatedProse.trim()) return;
 
   const allowed = new Set(visible.ids);
-  const codexEntries = useCodexStore.getState().entries;
+  // 名前は全件の一覧から引く（絞り込みの結果の entries には無い項目も、見せてよければ名前を出す）。
+  const nameTargets = useCodexStore.getState().completionTargets;
   const mentions = readMentions()
     .filter((m) => allowed.has(m.codexId))
     .map((m) => ({
       codexId: m.codexId,
-      name: codexEntries.find((e) => e.id === m.codexId)?.name ?? m.codexId,
+      name: nameTargets.find((t) => t.id === m.codexId)?.name ?? m.codexId,
       currentRole: m.role,
     }));
 
@@ -210,9 +218,19 @@ async function runRoleInference(
     !requestCurrent()
   )
     return;
+  // 指示文の言及は、見せてよい項目の今の名前だけを出す。それ以外（非公開・確かめられない）は空文字。
+  const allowedNames = new Map(
+    nameTargets
+      .filter((target) => allowed.has(target.id))
+      .map((target) => [target.id, target.name] as const),
+  );
   const suggestions = await inferMentionRoles(
     {
-      beatInstructions: extractBeatTextFromNode(source.beat),
+      beatInstructions: extractBeatTextFromNode(source.beat, (attrs) =>
+        isCodexMentionAttrs(attrs)
+          ? codexMentionText(String(attrs?.id ?? ""), allowedNames)
+          : mentionToText(attrs),
+      ),
       generatedProse,
       mentions,
       auditAuthority,
@@ -384,13 +402,15 @@ export function useBeatGeneration(
         return;
       }
       const ctx = result.ctx;
-      const { instructions, beatType, node, codexEntries } = ctx;
+      const { instructions, beatType, node } = ctx;
 
       // C-2: Build "pending beats" section if injection is enabled.
       const injectEnabled = useSettingsStore
         .getState()
         .getBoolean("beat.injectIntoContext", true);
       let pendingBeatsSection: string | undefined;
+      // 予定ビートの言及で今の名前を出したもの。送信の直前の照合に加える。
+      let pendingNamedMentionIds: string[] = [];
       if (injectEnabled) {
         const input = {
           sceneDocJson: doc.toJSON(),
@@ -399,29 +419,43 @@ export function useBeatGeneration(
           scenePovCharacterId: node?.povCharacterId ?? null,
         };
         const povIds = new Set<string>();
+        const mentionIds = new Set<string>();
         pendingBeatsSection = buildPendingBeatsSection({
           ...input,
           resolveCharacterName: (id) => {
             povIds.add(id);
             return null;
           },
+          resolveMentionName: (id) => {
+            mentionIds.add(id);
+            return null;
+          },
         });
-        if (povIds.size > 0) {
-          const visible = await visibleCodexForAi([...povIds], {
+        const codexIds = [...new Set([...povIds, ...mentionIds])];
+        if (codexIds.length > 0) {
+          const visible = await visibleCodexForAi(codexIds, {
             projectId: auditAuthority.projectId,
             sceneId,
           });
           if (!isActive() || editor.isDestroyed) return;
-          if (visible.ids.length > 0) {
-            const allowed = new Set(visible.ids);
-            pendingBeatsSection = buildPendingBeatsSection({
-              ...input,
-              resolveCharacterName: (id) =>
-                allowed.has(id)
-                  ? (codexEntries.find((e) => e.id === id)?.name ?? null)
-                  : null,
-            });
-          }
+          const allowed = new Set(visible.ids);
+          // 名前は全件の一覧から、判定を通った項目の今の名前だけを引く。
+          const targets = useCodexStore.getState().completionTargets;
+          const nameOf = (id: string) =>
+            allowed.has(id)
+              ? (targets.find((t) => t.id === id)?.name ?? null)
+              : null;
+          const namedMentionIds = new Set<string>();
+          pendingBeatsSection = buildPendingBeatsSection({
+            ...input,
+            resolveCharacterName: nameOf,
+            resolveMentionName: (id) => {
+              const name = nameOf(id);
+              if (name) namedMentionIds.add(id);
+              return name;
+            },
+          });
+          pendingNamedMentionIds = [...namedMentionIds];
         }
       }
 
@@ -453,6 +487,21 @@ export function useBeatGeneration(
       const sourceKey = documentKey ?? documentKeyForEditor("scene", sceneId);
       const messages = buildBeatMessages(promptInput);
       addInlineAiBodySources(messages[0], bodySources);
+      // 指示・予定ビートで今の名前を出した言及は、送信の直前に見せてよいままかを確かめる。
+      const namedIds = [
+        ...new Set([
+          ...(ctx.codexSources?.mentionIds ?? []),
+          ...pendingNamedMentionIds,
+        ]),
+      ];
+      if (namedIds.length > 0)
+        setInlineAiCodexSources(messages[0], {
+          summaries: ctx.codexSources?.summaries ?? new Map<string, string>(),
+          released: ctx.codexSources?.released,
+          mentionIds: namedIds,
+          projectId: auditAuthority.projectId,
+          sceneId,
+        });
       bindInlineAiPrompt(messages, sourceKey);
 
       if (!current() || isInlineAiPhaseBodyBlocked(documentKey)) return;

@@ -39,7 +39,12 @@ import {
  */
 export function IssuesInbox() {
   const { open, dismissed, refresh } = useUnifiedIssues();
-  const { lastRuns, refresh: refreshLastRuns } = useEffectLastRuns();
+  const {
+    lastRuns,
+    consistencyRuns,
+    impactRuns,
+    refresh: refreshLastRuns,
+  } = useEffectLastRuns();
   const containerRef = useRef<HTMLDivElement>(null);
   const coexist = useStageCoexist(containerRef);
 
@@ -159,7 +164,14 @@ export function IssuesInbox() {
   return (
     <div ref={containerRef} className="flex h-full flex-col overflow-hidden">
       <TriageHeader />
-      {showDashboard && <DashboardStage open={open} lastRuns={lastRuns} />}
+      {showDashboard && (
+        <DashboardStage
+          open={open}
+          lastRuns={lastRuns}
+          consistencyRuns={consistencyRuns}
+          impactRuns={impactRuns}
+        />
+      )}
       {selectedIssue && (
         <TriageCard
           issue={selectedIssue}

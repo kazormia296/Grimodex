@@ -108,6 +108,8 @@ const { mockUpsertOverride, mockDeleteOverride, phaseStoreState } = vi.hoisted(
 );
 
 vi.mock("@/features/codex/phaseStore", () => ({
+  clearUnverifiedPhaseList: () => undefined,
+  hasUnverifiedPhaseList: () => false,
   usePhaseStore: Object.assign(
     vi.fn((sel: (s: unknown) => unknown) =>
       sel({
@@ -384,6 +386,10 @@ describe("DetailsSection", () => {
     const textDef = () => makeDefinition("def-1", "種族", "text");
     const baseValue = () => makeValueWithDef("def-1", "種族", "text", "人間");
     const PHASE = { id: "ph1", label: "第二幕", version: 1 };
+    const inherited = (contextModeOverride: string | null) => {
+      const source = { id: "origin", contextModeOverride };
+      return new Map([["def-1", { value: "吸血鬼", source }]]);
+    };
 
     it("shows resolved values read-only in preview mode", async () => {
       mockListDefs.mockResolvedValue([textDef()]);
@@ -476,15 +482,13 @@ describe("DetailsSection", () => {
         <DetailsSection
           entry={mockEntry}
           activePhase={activePhase}
-          activeResolvedDetailValues={new Map([["def-1", "吸血鬼"]])}
+          activeResolvedDetailValues={inherited(null)}
         />,
       );
 
-      const inherited = await screen.findByTestId(
-        "detail-field-inherited-def-1",
-      );
-      expect(inherited).toHaveTextContent("吸血鬼");
-      expect(inherited).toHaveTextContent("Base: 人間");
+      const field = await screen.findByTestId("detail-field-inherited-def-1");
+      expect(field).toHaveTextContent("吸血鬼");
+      expect(field).toHaveTextContent("Base: 人間");
       expect(
         screen.queryByTestId("codex-content-editor"),
       ).not.toBeInTheDocument();
@@ -496,6 +500,60 @@ describe("DetailsSection", () => {
         "吸血鬼",
         { baseVersion: 3 },
       );
+    });
+
+    const inheritedField = (target = PHASE) => (
+      <DetailsSection
+        entry={{ ...mockEntry, contextMode: "hidden" }}
+        activePhase={target}
+        activeResolvedDetailValues={inherited("hidden")}
+      />
+    );
+
+    it.each([
+      ["写す", "吸血鬼"],
+      ["写さず、空から書く", ""],
+      ["やめる", undefined],
+    ] as const)(
+      "非公開の時期の詳細を引き継ぐ前に選ぶ：%s",
+      async (action, value) => {
+        mockListDefs.mockResolvedValue([textDef()]);
+        const view = render(inheritedField());
+        fireEvent.click(
+          await screen.findByTestId("detail-field-override-add-def-1"),
+        );
+        expect(mockUpsertOverride).not.toHaveBeenCalled();
+        expect(
+          screen.getByText("この内容は、AI に見せない時期に書いたものです"),
+        ).toBeVisible();
+        fireEvent.click(screen.getByRole("button", { name: action }));
+        view.unmount();
+        expect(mockUpsertOverride.mock.calls).toEqual(
+          value === undefined
+            ? []
+            : [["ph1", "def-1", value, { baseVersion: 1 }]],
+        );
+      },
+    );
+
+    it("null の詳細も上書きとして扱い、消してからは再び選ぶ", async () => {
+      mockListDefs.mockResolvedValue([textDef()]);
+      phaseStoreState.detailOverrides = {
+        ph1: [{ phaseId: "ph1", definitionId: "def-1", value: null }],
+      };
+      const view = render(inheritedField());
+      expect(
+        await screen.findByTestId("detail-field-override-input-def-1"),
+      ).toHaveValue("");
+      fireEvent.click(screen.getByTestId("detail-field-override-remove-def-1"));
+      expect(mockDeleteOverride).toHaveBeenCalledOnce();
+      phaseStoreState.detailOverrides = {};
+      view.rerender(inheritedField());
+      fireEvent.click(screen.getByTestId("detail-field-override-add-def-1"));
+      expect(screen.getByRole("button", { name: "写す" })).toBeVisible();
+      view.rerender(inheritedField({ ...PHASE, id: "ph2" }));
+      expect(screen.queryByRole("button", { name: "写す" })).toBeNull();
+      expect(mockUpsertOverride).not.toHaveBeenCalled();
     });
 
     it("edits an existing phase override instead of the base value", async () => {

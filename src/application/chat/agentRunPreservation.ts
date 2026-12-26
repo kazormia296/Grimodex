@@ -1,6 +1,7 @@
 import type {
   AgentRunInterruptedStatus,
   AgentRunResumeRequests,
+  InterruptedSaveScope,
 } from "@/../electron/shared/agentRunResumeWire";
 import { addMessage, listMessages } from "@/features/chat/chatApi";
 import { isRetryCompatibleMetadata } from "@/features/chat/chatMessageRetryCompat";
@@ -11,12 +12,33 @@ import {
   invokeAgentRunInterruptedContent,
   invokeAgentRunInterruptedStatus,
 } from "@/lib/agentRunResumeApi";
-import { clearAssistantResuming } from "./chatAgentResumeBatch";
+import {
+  clearAssistantResuming,
+  isPartialAssistant,
+} from "./chatAgentResumeBatch";
+import { parseMetadataRecord } from "./chatMessageMetadata";
+
+function replyOptions(stored: ChatMessage | undefined, content: string) {
+  if (!stored || !isPartialAssistant(stored.metadata))
+    return { metadata: JSON.stringify({ stopped: true }) };
+  if (content === stored.content || !content.startsWith(stored.content)) return;
+  const metadata = parseMetadataRecord(stored.metadata);
+  delete metadata.resuming;
+  delete metadata.stop_reason;
+  return {
+    replacePartialAssistant: true,
+    model: stored.model ?? undefined,
+    tokensIn: stored.tokensIn ?? undefined,
+    tokensOut: stored.tokensOut ?? undefined,
+    metadata: JSON.stringify({ ...metadata, stopped: true }),
+  };
+}
 
 export async function preserveInterruptedRun(input: {
   request: AgentRunResumeRequests["agent_run_interrupted_status"];
   run: AgentRunInterruptedStatus;
   confirmed: boolean;
+  confirmedScope?: InterruptedSaveScope;
   historyCutMessageId?: string;
   canEdit?: () => Promise<boolean>;
   prepareDraft?: () => boolean;
@@ -28,6 +50,7 @@ export async function preserveInterruptedRun(input: {
   showMessages: (
     messages: ChatMessage[] | undefined,
     saved: ChatMessage[],
+    userOnly?: { id: string; discarded: boolean },
   ) => void;
 }): Promise<boolean | "cut_not_allowed" | "cut_conflict" | undefined> {
   const {
@@ -46,12 +69,39 @@ export async function preserveInterruptedRun(input: {
   const replay = run.phase === "waiting_for_save_replay";
   const saved: ChatMessage[] = [];
   let writeAttempted = false;
-  let pendingUser:
-    | {
-        event: ReturnType<typeof reserveChatMessageAdds>;
-        matches: (message: ChatMessage) => boolean;
-      }
-    | undefined;
+  let userOnlyId: string | undefined;
+  let discarded = false;
+  let storedMessages: ChatMessage[] | undefined;
+  const reserve = (
+    role: "user" | "assistant",
+    {
+      id,
+      content,
+      createdAt,
+    }: Pick<ChatMessage, "id" | "content" | "createdAt">,
+    metadata?: string,
+    model?: string,
+  ) => ({
+    role,
+    event: reserveChatMessageAdds([
+      {
+        projectId: request.projectId,
+        sessionId,
+        messageId: id,
+        role,
+        text: content,
+        createdAt,
+        ...(model ? { model } : {}),
+      },
+    ]),
+    matches: (message: ChatMessage) =>
+      message.id === id &&
+      message.role === role &&
+      message.content === content &&
+      message.createdAt === createdAt &&
+      isRetryCompatibleMetadata(metadata ?? null, message.metadata ?? null),
+  });
+  let pending: ReturnType<typeof reserve> | undefined;
   try {
     const status = await invokeAgentRunInterruptedStatus(request);
     if (
@@ -92,7 +142,8 @@ export async function preserveInterruptedRun(input: {
       typeof plan !== "object" ||
       plan.status !== "found" ||
       plan.next !== (replay ? "finish_replay" : "discard") ||
-      (plan.scope === "user_only") !== status.contentAvailable ||
+      (plan.scope !== "none") !== status.contentAvailable ||
+      (confirmed && !replay && plan.scope !== input.confirmedScope) ||
       !canWrite()
     )
       return false;
@@ -106,27 +157,7 @@ export async function preserveInterruptedRun(input: {
           : undefined;
       if (!status.userMessageComplete) {
         // 新しい行は書込み前に Chronicle の順序を予約する。
-        pendingUser = {
-          event: reserveChatMessageAdds([
-            {
-              projectId: request.projectId,
-              sessionId,
-              messageId: id,
-              role: "user",
-              text: content,
-              createdAt,
-            },
-          ]),
-          matches: (message) =>
-            message.id === id &&
-            message.role === "user" &&
-            message.content === content &&
-            message.createdAt === createdAt &&
-            isRetryCompatibleMetadata(
-              metadata ?? null,
-              message.metadata ?? null,
-            ),
-        };
+        pending = reserve("user", userMessage, metadata);
       }
       writeAttempted = true;
       saved.push(
@@ -137,12 +168,13 @@ export async function preserveInterruptedRun(input: {
           ...(metadata ? { metadata } : {}),
         }),
       );
-      pendingUser?.event.commit();
-      pendingUser = undefined;
+      pending?.event.commit();
+      pending = undefined;
     }
 
+    if (!canWrite()) return false;
+    let clearId: string | undefined;
     if (plan.next === "finish_replay") {
-      if (!canWrite()) return false;
       // 通常の停止保存でも、本文が空の assistant は Chronicle に予約しない。
       writeAttempted = true;
       saved.push(
@@ -153,6 +185,37 @@ export async function preserveInterruptedRun(input: {
           replaceReservedAssistant: true,
         }),
       );
+    } else if (plan.scope === "user_and_assistant") {
+      const { id, content, createdAt } = plan.assistantMessage;
+      const stored = (await listMessages(sessionId)).find(
+        (row) => row.id === id,
+      );
+      if (!canWrite()) return false;
+      const options = replyOptions(stored, content);
+      if (options) {
+        pending = reserve(
+          "assistant",
+          plan.assistantMessage,
+          options.metadata,
+          stored?.model ?? undefined,
+        );
+        saved.push(
+          await addMessage(sessionId, "assistant", content, {
+            id,
+            createdAt,
+            recordTimelapse: false,
+            replaceReservedAssistant: true,
+            ...options,
+          }),
+        );
+        pending.event.commit();
+        pending = undefined;
+      } else clearId = id;
+    } else {
+      clearId = plan.assistantMessage?.id;
+      // 画面だけの返答と保存済みの行を区別できるまで閉じない。
+      if (plan.scope === "user_only")
+        storedMessages = await listMessages(sessionId);
     }
 
     if (!canWrite()) return false;
@@ -160,12 +223,10 @@ export async function preserveInterruptedRun(input: {
       ...identity,
       operationId: crypto.randomUUID(),
     });
-    if (
-      result === "discarded" &&
-      plan.next === "discard" &&
-      plan.assistantMessage &&
-      canWrite()
-    ) {
+    discarded = result === "discarded";
+    if (plan.next === "discard" && plan.scope === "user_only")
+      userOnlyId = plan.userMessage.id;
+    if (discarded && clearId && canWrite()) {
       writeAttempted = true;
       await clearAssistantResuming(
         {
@@ -173,36 +234,43 @@ export async function preserveInterruptedRun(input: {
           projectId: request.projectId,
           sessionId,
         },
-        plan.assistantMessage.id,
+        clearId,
+      );
+      storedMessages = await listMessages(sessionId).catch(
+        () => storedMessages,
       );
     }
     return result === (replay ? "finished" : "discarded");
   } finally {
     try {
-      // 終端の再確認で対象の回が消える前に、保存済みの行を反映する。
-      if (writeAttempted && canWrite()) {
-        const messages = await listMessages(sessionId).catch(() => undefined);
+      // 応答を失った場合も、状態を読み直す前に画面だけの返答を特定する。
+      if (userOnlyId) {
+        showMessages(storedMessages, saved, { id: userOnlyId, discarded });
+      } else if (writeAttempted && canWrite()) {
+        const messages =
+          storedMessages ??
+          (await listMessages(sessionId).catch(() => undefined));
         if (canWrite()) showMessages(messages, saved);
       }
       const status = await refresh();
-      // INSERT 後のセッション更新だけが失敗した場合も、確定した依頼文は記録する。
+      // セッション更新だけが失敗した場合も、保存を確認できた行は記録する。
       if (
-        pendingUser &&
+        pending &&
         canConfirmSavedUser() &&
         typeof status === "object" &&
         status.runId === run.runId &&
         status.version === run.version &&
-        status.userMessageComplete &&
+        (pending.role === "assistant" || status.userMessageComplete) &&
         (await listMessages(sessionId).catch(() => undefined))?.some(
-          pendingUser.matches,
+          pending.matches,
         ) &&
         canConfirmSavedUser()
       ) {
-        pendingUser.event.commit();
-        pendingUser = undefined;
+        pending.event.commit();
+        pending = undefined;
       }
     } finally {
-      pendingUser?.event.discard();
+      pending?.event.discard();
     }
   }
 }

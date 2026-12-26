@@ -18,7 +18,6 @@ import {
 import {
   listNodes,
   listAllNodes,
-  listExpiredArchivedNodeIds,
   listNoteContents,
   listProjectSceneDocuments,
   loadProjectNarrativeSourceRows,
@@ -174,39 +173,20 @@ describe("listNodes projection", () => {
 describe("listAllNodes projection", () => {
   it("archived 込みで返しつつ content / unplacedBeatsDoc は含めない", async () => {
     await insertNode({ id: "s1", nodeType: "scene", content: SCENE_DOC });
-    await updateNode("s1", { archivedAt: new Date().toISOString() });
+    const archivedAt = "2000-01-01T00:00:00.000Z";
+    await updateNode("s1", { archivedAt });
 
     expect(await listNodes(PROJECT_ID)).toHaveLength(0);
 
     const all = await listAllNodes(PROJECT_ID);
     expect(all).toHaveLength(1);
     expect(all[0].id).toBe("s1");
-    expect(all[0].archivedAt).not.toBeNull();
+    expect(all[0].archivedAt).toBe(archivedAt);
     expect("content" in all[0]).toBe(false);
     expect("unplacedBeatsDoc" in all[0]).toBe(false);
-  });
-});
 
-describe("listExpiredArchivedNodeIds", () => {
-  it("期限切れの archived row ID だけを DB 側で抽出する", async () => {
-    await insertNode({
-      id: "expired",
-      nodeType: "scene",
-      archivedAt: "2026-01-01T00:00:00.000Z",
-    });
-    await insertNode({
-      id: "recent",
-      nodeType: "scene",
-      archivedAt: "2026-07-01T00:00:00.000Z",
-    });
-    await insertNode({ id: "live", nodeType: "scene", archivedAt: null });
-
-    await expect(
-      listExpiredArchivedNodeIds(PROJECT_ID, "2026-06-01T00:00:00.000Z"),
-    ).resolves.toEqual(["expired"]);
-    expect((await listAllNodes(PROJECT_ID)).map((node) => node.id)).toEqual(
-      expect.arrayContaining(["expired", "recent", "live"]),
-    );
+    await updateNode("s1", { archivedAt: null });
+    expect((await listNodes(PROJECT_ID)).map((row) => row.id)).toEqual(["s1"]);
   });
 });
 

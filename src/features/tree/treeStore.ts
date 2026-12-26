@@ -1,3 +1,4 @@
+import { readableJsonArray } from "@/lib/serdeJson";
 import { create } from "zustand";
 import { shallow } from "zustand/shallow";
 import { toast } from "sonner";
@@ -18,6 +19,7 @@ import {
   guardInlineAiPending,
   isInlineAiPending,
 } from "@/features/editor/inlineAi/pendingGuard";
+import { debugLog } from "@/lib/debugLog";
 import { markStart, markEnd } from "@/lib/perfLog";
 import {
   useGlobalHistoryStore,
@@ -44,6 +46,7 @@ import {
   type DeleteNodeOptions,
 } from "./deleteConfirmGate";
 import { moveTreeNode } from "@/application/tree/moveTreeNode";
+import { notifyTreePlacementFailure } from "@/application/tree/treePlacement";
 import { createTreeNode } from "@/application/tree/createTreeNode";
 import {
   deleteTreeSubtree,
@@ -75,6 +78,7 @@ import type { NodeType, SceneStatus, TreeNodeData } from "./types";
 import {
   isChatSceneTransitionBlocked,
   tryAcquireTreeCreationLease,
+  tryAcquireTreeMoveLease,
   tryAcquireTreeNavigationLease,
 } from "@/lib/chatNavigationGuard";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
@@ -112,10 +116,12 @@ async function withTreeCreationAuthority<T>(
   }
 }
 
-function tryAcquireTreeNavigationAuthority() {
+function tryAcquireTreeNavigationAuthority(
+  acquire = tryAcquireTreeNavigationLease,
+) {
   const topology = tryAcquireTreeTopologyMutationLease();
   if (!topology) return null;
-  const navigation = tryAcquireTreeNavigationLease();
+  const navigation = acquire();
   if (!navigation) {
     topology.release();
     return null;
@@ -820,7 +826,7 @@ interface TreeState {
   updateIntent: (id: string, intent: string) => Promise<void>;
   setStatus: (id: string, status: SceneStatus) => Promise<void>;
   moveNode: (
-    id: string,
+    id: string | readonly string[],
     newParentId: string | null,
     afterId: string | null | undefined,
   ) => Promise<void>;
@@ -1669,6 +1675,20 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
             restoreSource = false;
           }
         }
+        const restoreState = snapshot && { ...snapshot.restoreState };
+        // Native が読めない値は作成ごと断られるので、読める形にして渡す。
+        for (const key of [
+          "unplacedBeatsDoc",
+          "unplacedBeatPreview",
+        ] as const) {
+          const raw = restoreState?.[key];
+          if (typeof raw !== "string") continue;
+          const readable = readableJsonArray(raw);
+          if (readable === raw) continue;
+          if (readable === null) delete restoreState![key];
+          else restoreState![key] = readable;
+          debugLog.warn("tree", `undo ${key} not restorable as is`, node.id);
+        }
         const created = await api.createNode(
           {
             id: node.id,
@@ -1693,7 +1713,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           },
           {
             writeContext: api.historyWriteContext("undo", forwardReceipt),
-            ...(snapshot ? { restoreState: snapshot.restoreState } : {}),
+            ...(restoreState ? { restoreState } : {}),
           },
         );
         // The re-created row has a new OCC token, and a POV or place whose
@@ -2255,8 +2275,12 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
   },
 
   async moveNode(id, newParentId, afterId) {
+    const projectId = get().projectId;
     await moveTreeNode(id, newParentId, afterId, {
-      tryAcquireNavigationAuthority: tryAcquireTreeNavigationAuthority,
+      tryAcquireNavigationAuthority: () =>
+        get().projectId === projectId
+          ? tryAcquireTreeNavigationAuthority(tryAcquireTreeMoveLease)
+          : null,
       getNodes: () => get().nodes,
       applyNodes: (nodes) => set({ nodes, scenes: computeScenes(nodes) }),
       persist: async (nodeId, patch) => {
@@ -2272,9 +2296,8 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       recomputeSceneOrder: recomputeCodexSceneOrder,
       isReplaying: () => useGlobalHistoryStore.getState().isReplaying,
       pushHistory: (command) => useGlobalHistoryStore.getState().push(command),
-      recordChange: () => {},
       movedLabel: i18next.t("tree.undo.moved"),
-    });
+    }).catch(notifyTreePlacementFailure);
   },
 
   setCharCount(id, count) {

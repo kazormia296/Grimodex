@@ -4,10 +4,63 @@ import { describe, expect, it, vi } from "vitest";
 import {
   discardDetachedDrafts,
   holdDetachedDraft,
+  latestDetachedDraft,
   takeDetachedDraft,
   useDetachedDraft,
 } from "./detachedDrafts";
 import type { AutoSaveStatus } from "./useAutoSave";
+
+describe("預かった下書きの選択", () => {
+  const makeSource = (
+    key: string,
+    status: () => AutoSaveStatus,
+    flush: () => Promise<void>,
+  ) => {
+    const source = {
+      read: () => ({ value: "draft", base: "base" }),
+      status,
+      flush,
+      cancel: vi.fn(),
+    };
+    holdDetachedDraft(key, source);
+    return source;
+  };
+  it("保存済みの下書きは見つからない", () => {
+    makeSource(
+      "settle-clean",
+      () => "clean",
+      vi.fn(async () => {}),
+    );
+    expect(latestDetachedDraft("settle-clean")).toBeUndefined();
+  });
+  it("最後に預かった下書きを選ぶ", () => {
+    let status: AutoSaveStatus = "unsaved";
+    const flush = vi.fn(async () => {
+      status = "clean";
+    });
+    makeSource("settle-unsaved", () => status, flush);
+    makeSource(
+      "settle-unsaved",
+      () => "unsaved",
+      vi.fn(async () => {}),
+    );
+    expect(latestDetachedDraft("settle-unsaved")?.read().value).toBe("draft");
+    expect(flush).not.toHaveBeenCalled();
+  });
+  it("新しい下書きが保存済みなら古い下書きは選ばない", () => {
+    makeSource(
+      "settle-reject",
+      () => "unsaved",
+      vi.fn(async () => {}),
+    );
+    makeSource(
+      "settle-reject",
+      () => "clean",
+      vi.fn(async () => {}),
+    );
+    expect(latestDetachedDraft("settle-reject")).toBeUndefined();
+  });
+});
 
 describe("useDetachedDraft", () => {
   it("実行中の保存が書かずに成功で返っても（帯で止まった欄）、下書きを移す", async () => {

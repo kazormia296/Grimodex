@@ -63,6 +63,7 @@ const EVENT_ROW = {
   start_granularity: "day",
   end_granularity: "none",
   precision: "exact",
+  date_origin: "app-provisional",
   kind: "generic",
   secret: 1,
   reveal_scene_id: null,
@@ -155,6 +156,9 @@ describe("readEvents (the renderer's read)", () => {
     const rows = await readEvents(createCoreReadDb(a.client), "p1");
     await readEventsFailClosed(createCoreReadDb(b.client), "p1");
     expect(a.captured[0]!.sql).toBe(b.captured[0]!.sql);
+    expect(selectColumns(a.captured[0]!.sql)).toContain("date_origin");
+    expect(rows[0]).not.toHaveProperty("dateOrigin");
+    expect(rows[0]).not.toHaveProperty("date_origin");
     expect(rows.map((r) => [r.id, r.secret])).toEqual([
       ["ev-1", true],
       ["ev-2", false],

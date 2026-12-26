@@ -6677,7 +6677,7 @@ test("expired default Ubuntu Xvfb allowances leave every error unallowed", async
   });
   t.after(() => rm(harness.tmpRoot, { recursive: true, force: true }));
 
-  assert.equal(MAIN_PROCESS_NOISE_ALLOWLIST.length, 4);
+  assert.equal(MAIN_PROCESS_NOISE_ALLOWLIST.length, 5);
   assert.ok(
     MAIN_PROCESS_NOISE_ALLOWLIST.every(
       (allowance) =>
@@ -6711,6 +6711,107 @@ test("expired default Ubuntu Xvfb allowances leave every error unallowed", async
     })),
     mainMessages.map((message) => ({ phase: "configure", message })),
   );
+});
+
+test("GTK dialog handler line is allowed only up to the dialogs opened in the same phase", async (t) => {
+  const phase = "chronicle-extract-edit-approve-apply-reopen/reopen";
+  const allowance = MAIN_PROCESS_NOISE_ALLOWLIST.find(
+    ({ id }) => id === "electron-gtk-message-box-handler",
+  );
+  assert.equal(allowance.expiresOn, "2027-03-31");
+  assert.match(allowance.reason, /Electron 43\.8\.3 の GTK の確認窓/);
+  assert.deepEqual(
+    MAIN_PROCESS_NOISE_ALLOWLIST.filter(({ phases }) =>
+      phases.includes(phase),
+    ).map(({ id }) => id),
+    [allowance.id],
+  );
+  const opened =
+    "[close-veto] event=dialog-open requestId=1 phase=request elapsedMs=2001\n";
+  const gtk =
+    "[1263732:1224/110607.474256:ERROR:content/browser/browser_main_loop.cc:276] GLib-GObject: ../glib/gobject/gsignal.c:2723: instance '0x3dc000b50c0' has no handler with id '3414'\n";
+  const otherBuild =
+    "[77:0101/000000.000001:ERROR:content/browser/browser_main_loop.cc:9] GLib-GObject: gsignal.c:2685: instance '0x55d0a1b2c3d4' has no handler with id '7'\n";
+  for (const { name, earlier, lines, unallowed } of [
+    {
+      name: "one line per opened dialog",
+      lines: [opened, gtk, opened, otherBuild],
+      unallowed: [],
+    },
+    {
+      name: "dialog opened after the close was issued",
+      lines: [
+        "[close-veto] event=dialog-open requestId=1 elapsedMs=1500\n",
+        gtk,
+      ],
+      unallowed: [],
+    },
+    { name: "no opened dialog", lines: [gtk], unallowed: [gtk] },
+    {
+      name: "dialog opened in another phase",
+      earlier: [opened],
+      lines: [gtk],
+      unallowed: [gtk],
+    },
+    {
+      name: "more lines than opened dialogs",
+      lines: [opened, gtk, otherBuild],
+      unallowed: [otherBuild],
+    },
+  ].map((entry) => ({ earlier: [], ...entry }))) {
+    await t.test(name, async (t) => {
+      t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-24") });
+      const artifactRoot = await mkdtemp(
+        path.join(os.tmpdir(), "gtk-dialog-boundary-"),
+      );
+      t.after(() => rm(artifactRoot, { recursive: true, force: true }));
+      let mainStderr;
+      const page = {
+        isClosed: () => false,
+        on: () => undefined,
+        waitForFunction: async () => undefined,
+        screenshot: async () => undefined,
+      };
+      const harness = createProductJourneyHarness({
+        artifactRoot,
+        mainCjs: "/tmp/fake-main.cjs",
+        electronBin: "/tmp/fake-electron",
+        electronLauncher: {
+          launch: async () => {
+            mainStderr = new EventEmitter();
+            const stderr = mainStderr;
+            return {
+              firstWindow: async () => page,
+              process: () => childProcessStub({ stderr }),
+            };
+          },
+        },
+        closeApp: async () => {
+          mainStderr.emit("end");
+        },
+      });
+      t.after(() => rm(harness.tmpRoot, { recursive: true, force: true }));
+      for (const [launchPhase, messages] of [
+        ["configure", earlier],
+        [phase, lines],
+      ]) {
+        const launched = await harness.launch(launchPhase);
+        for (const message of messages) mainStderr.emit("data", message);
+        await harness.close(launched.app, launched.page, launchPhase);
+      }
+
+      const error = await harness.finalizeDiagnostics().then(
+        () => null,
+        (cause) => cause,
+      );
+      assert.deepEqual(
+        (error?.diagnostics.unallowedMainErrors ?? []).map(
+          ({ message }) => message,
+        ),
+        unallowed,
+      );
+    });
+  }
 });
 
 test("restore reload ProduceSkia warning has no allowance in any phase", async (t) => {

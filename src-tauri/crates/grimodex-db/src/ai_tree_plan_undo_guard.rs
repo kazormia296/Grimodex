@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Database, UndoAiTreePlanPayload, TREE_NODE_ROW_SELECT};
+use super::{snapshot_id, Database, TREE_NODE_ROW_SELECT};
 
 pub(super) const CONTENT_ADDED: &str = "AI_TREE_PLAN_UNDO_CONTENT_ADDED: version conflict: ";
 
@@ -33,15 +33,51 @@ pub(super) fn select_created_nodes(
 }
 
 #[derive(Deserialize)]
-struct AfterSnapshot {
-    created: Vec<serde_json::Map<String, Value>>,
+pub(super) struct AfterSnapshot {
+    created: Vec<Value>,
+    pub updated: Vec<Value>,
     #[serde(default, rename = "writtenSortOrder")]
-    written_sort_order: BTreeMap<String, String>,
+    pub written_sort_order: BTreeMap<String, String>,
+}
+
+pub(super) const PLACEMENT_CONFLICT: &str = "AI_TREE_PLAN_PLACEMENT_CONFLICT:";
+
+// snapshot は plan の位置を持つので、別の鍵で書いた行は実際に書いた鍵と照合する。
+fn ensure_placement(
+    id: &str,
+    current: &Value,
+    expected: &Value,
+    written_order: Option<&String>,
+) -> anyhow::Result<()> {
+    let same_order = match written_order {
+        Some(order) => current.get("sortOrder").and_then(Value::as_str) == Some(order.as_str()),
+        None => current.get("sortOrder") == expected.get("sortOrder"),
+    };
+    anyhow::ensure!(
+        current.get("parentId") == expected.get("parentId") && same_order,
+        "{PLACEMENT_CONFLICT} node '{id}' changed placement"
+    );
+    Ok(())
+}
+
+pub(super) fn ensure_updated_placements(
+    before: &BTreeMap<String, Value>,
+    expected: &[Value],
+    written_sort_order: &BTreeMap<String, String>,
+) -> anyhow::Result<()> {
+    for snapshot in expected {
+        let id = snapshot_id(snapshot, "AI tree plan placement")?;
+        let current = before
+            .get(id)
+            .ok_or_else(|| anyhow::anyhow!("{PLACEMENT_CONFLICT} node '{id}' is missing"))?;
+        ensure_placement(id, current, snapshot, written_sort_order.get(id))?;
+    }
+    Ok(())
 }
 
 pub(super) fn ensure_no_added_content(
     conn: &Connection,
-    payload: &UndoAiTreePlanPayload,
+    original: &AfterSnapshot,
     created_ids: &[String],
     created_ids_json: &str,
     expected_versions: &BTreeMap<&str, i64>,
@@ -50,21 +86,23 @@ pub(super) fn ensure_no_added_content(
     if created_ids.is_empty() {
         return Ok(());
     }
-    let after_json: String = conn.query_row(
-        "SELECT after_json FROM undo_journal WHERE id = ?1 AND project_id = ?2",
-        params![payload.undo_journal_id, payload.project_id],
-        |row| row.get(0),
-    )?;
-    let original: AfterSnapshot = serde_json::from_str(&after_json)?;
     let original_by_id: BTreeMap<_, _> = original
         .created
         .iter()
         .filter_map(|snapshot| Some((snapshot.get("id")?.as_str()?, snapshot)))
         .collect();
 
+    // 配置の違いは履歴に残せるよう、内容の照合より先に全件確かめる。
+    let written_orders = &original.written_sort_order;
+    for id in created_ids {
+        if let (Some(current), Some(original)) = (before.get(id), original_by_id.get(id.as_str())) {
+            ensure_placement(id, current, original, written_orders.get(id))?;
+        }
+    }
+
     // Restoring existing nodes changes which children would be deleted, but leaves created rows intact.
     for id in created_ids {
-        let Some(current) = before.get(id).and_then(Value::as_object) else {
+        let Some(current) = before.get(id) else {
             anyhow::bail!("{CONTENT_ADDED}created node '{id}' is missing");
         };
         anyhow::ensure!(
@@ -76,8 +114,11 @@ pub(super) fn ensure_no_added_content(
         let Some(original) = original_by_id.get(id.as_str()) else {
             anyhow::bail!("{CONTENT_ADDED}created node '{id}' has no journal snapshot");
         };
+        let fields = current
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("{CONTENT_ADDED}invalid created node '{id}'"))?;
         anyhow::ensure!(
-            current.iter().all(|(field, value)| {
+            fields.iter().all(|(field, value)| {
                 if field == "sortOrder" {
                     if let Some(order) = written_order {
                         return value.as_str() == Some(order.as_str());

@@ -77,6 +77,8 @@ export type ChatContextTurnSeed = Pick<
   ChatContextPreparationInput,
   | "projectId"
   | "workspaceIdentity"
+  | "relationPath"
+  | "pathSend"
   | "effectiveSceneId"
   | "activeSceneId"
   | "activeProjectId"
@@ -333,6 +335,8 @@ export interface ChatState {
       /** 429 リトライの内部カウンタ（外部呼び出しでは指定しない）。
        * 上限は MAX_RATE_LIMIT_RETRIES。 */
       _rateLimitRetry?: number;
+      relationPath?: ChatContextPreparationInput["relationPath"];
+      _pathSend?: ChatContextPreparationInput["pathSend"];
       _retryTurn?: { current(): boolean; saved(): void; aborted(): void };
       /** Internal UI handshake fired exactly when this draft is accepted. */
       _onAccepted?: () => void;

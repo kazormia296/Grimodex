@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { CheckCircle2, Loader2, Sparkles } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useLintProjectStore } from "@/features/lint/lintProjectStore";
+import { useTreeStore } from "@/features/tree/treeStore";
 import { useKouetsuStore } from "../kouetsuStore";
 import { useResolvedKouetsuScope } from "../useResolvedKouetsuScope";
 import {
@@ -11,6 +12,8 @@ import {
   SEV_LABEL_KEY,
   SEV_TEXT_CLASS,
   catLastRunIso,
+  isConsistencyComplete,
+  isLatestRunComplete,
   relativeTimeLabel,
 } from "./catalog";
 import {
@@ -21,7 +24,12 @@ import {
 } from "./issueModel";
 import { runCategoryCheck } from "./issueActions";
 import { useIsCatRunning } from "./useCatRunning";
-import type { EffectLastRunMap } from "./useEffectLastRuns";
+import type { EffectLastRuns } from "./useEffectLastRuns";
+
+type RunHistory = Pick<
+  EffectLastRuns,
+  "lastRuns" | "consistencyRuns" | "impactRuns"
+>;
 
 /**
  * 観点ダッシュボード（デザイン 1c / 2a）: 8 観点タイルのグリッド
@@ -31,11 +39,8 @@ import type { EffectLastRunMap } from "./useEffectLastRuns";
  */
 export function DashboardStage({
   open,
-  lastRuns,
-}: {
-  open: UnifiedIssue[];
-  lastRuns: EffectLastRunMap;
-}) {
+  ...history
+}: RunHistory & { open: UnifiedIssue[] }) {
   const { t } = useTranslation();
   const byCat = useMemo(() => {
     const map = new Map<IssueCat, UnifiedIssue[]>();
@@ -62,7 +67,7 @@ export function DashboardStage({
             key={cat}
             cat={cat}
             issues={byCat.get(cat) ?? []}
-            lastRuns={lastRuns}
+            {...history}
           />
         ))}
       </div>
@@ -74,13 +79,12 @@ function Tile({
   cat,
   issues,
   lastRuns,
-}: {
-  cat: IssueCat;
-  issues: UnifiedIssue[];
-  lastRuns: EffectLastRunMap;
-}) {
+  consistencyRuns,
+  impactRuns,
+}: RunHistory & { cat: IssueCat; issues: UnifiedIssue[] }) {
   const { t } = useTranslation();
   const scope = useResolvedKouetsuScope();
+  const activeSceneId = useTreeStore((s) => s.activeSceneId);
   const catFilter = useKouetsuStore((s) => s.catFilter);
   const setCatFilter = useKouetsuStore((s) => s.setCatFilter);
   const running = useIsCatRunning(cat);
@@ -92,7 +96,13 @@ function Tile({
   const worst = issues[0]?.sev ?? null; // issues は重要度ソート済み
   const active = catFilter === cat;
 
-  const lastIso = catLastRunIso(cat, lastRuns);
+  const incomplete =
+    n === 0 &&
+    ((cat === "consistency" &&
+      (running ||
+        !isConsistencyComplete(consistencyRuns, scope, activeSceneId))) ||
+      (cat === "impact" && (running || !isLatestRunComplete(impactRuns))));
+  const lastIso = incomplete ? null : catLastRunIso(cat, lastRuns);
   const corner =
     cat === "linter"
       ? t("kouetsu.triage.auto")

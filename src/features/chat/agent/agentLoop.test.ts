@@ -173,6 +173,90 @@ describe("runAgentLoop", () => {
     expect(sendToLLM).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    { keep: true, error: undefined, count: 1 },
+    { keep: true, error: "失敗", count: 0 },
+    { keep: true, error: "", count: 0 },
+    { keep: false, error: undefined, count: 0 },
+  ])(
+    "停止後の道具: keep=$keep error=$error → 記録 $count 件",
+    async ({ keep, error, count }) => {
+      const name = "update_event";
+      let stopped = false;
+      const sendToLLM = vi.fn(async () => toolUseResponse(name));
+      const onCheckpoint = vi.fn();
+      const onToolComplete = vi.fn();
+      const result = await runAgentLoop(
+        baseOptions({
+          tools: [tool(name)],
+          sendToLLM,
+          shouldAbort: () => stopped,
+          keepsAfterStop: (toolName) => keep && toolName === name,
+          executeTool: async () => {
+            stopped = true;
+            return toolResult({ name, error });
+          },
+          onCheckpoint,
+          onToolComplete,
+        }),
+      );
+      expect(result.stoppedReason).toBe("aborted");
+      expect(sendToLLM).toHaveBeenCalledOnce();
+      expect(onCheckpoint).not.toHaveBeenCalled();
+      expect(result.toolCallRecords).toHaveLength(count);
+      expect(onToolComplete).toHaveBeenCalledTimes(count);
+      if (count) {
+        expect(result.toolCallRecords[0]).toEqual({
+          name,
+          params: {},
+          resultSummary: "ok",
+          tokensUsed: 5,
+        });
+        expect(onToolComplete).toHaveBeenCalledWith(
+          result.toolCallRecords[0],
+          true,
+        );
+      }
+    },
+  );
+
+  it.each([
+    { declared: true, error: undefined, timing: false },
+    { declared: true, error: "", timing: undefined },
+    { declared: true, error: "失敗", timing: undefined },
+    { declared: false, error: undefined, timing: undefined },
+  ])(
+    "停止前の成功だけ時点を伝える（宣言=$declared、エラー=$error）",
+    async ({ declared, error, timing }) => {
+      const name = "update_event";
+      const onToolComplete = vi.fn();
+      const executeTool = vi.fn(async () => toolResult({ name, error }));
+      const result = await runAgentLoop(
+        baseOptions({
+          tools: declared ? [tool(name)] : [],
+          sendToLLM: vi
+            .fn()
+            .mockResolvedValueOnce(toolUseResponse(name))
+            .mockResolvedValueOnce(endResponse()),
+          keepsAfterStop: () => true,
+          onToolComplete,
+          executeTool,
+        }),
+      );
+      expect(executeTool).toHaveBeenCalledTimes(declared ? 1 : 0);
+      expect(onToolComplete).toHaveBeenCalledOnce();
+      expect(onToolComplete.mock.calls[0][1]).toBe(timing);
+      expect(result.toolCallRecords[0]).toEqual({
+        name,
+        params: {},
+        resultSummary: declared
+          ? "ok"
+          : `Tool not available this turn: ${name}`,
+        tokensUsed: declared ? 5 : 0,
+      });
+    },
+  );
+
   it("does not start a new turn when aborted between turns", async () => {
     let aborted = false;
     const sendToLLM = vi

@@ -14,11 +14,13 @@ const { mockRecomputeSceneOrder } = vi.hoisted(() => ({
 vi.mock("./api", () => ({
   listNodes: vi.fn().mockResolvedValue([]),
   createNode: vi.fn().mockResolvedValue(undefined),
-  updateNode: vi.fn().mockResolvedValue(undefined),
+  updateNode: vi.fn().mockResolvedValue({ updatedAt: "saved" }),
   deleteNode: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock("@/features/codex/phaseStore", () => ({
+  clearUnverifiedPhaseList: () => undefined,
+  hasUnverifiedPhaseList: () => false,
   usePhaseStore: {
     getState: () => ({ recomputeSceneOrder: mockRecomputeSceneOrder }),
   },
@@ -117,13 +119,15 @@ describe("moveNode parentId persistence", () => {
   it("does not admit a new topology move during a narrative snapshot", async () => {
     const lease = acquireQuiescenceLease("narrative-snapshot");
 
-    await useTreeStore.getState().moveNode("ch2", "P", undefined);
+    const pending = useTreeStore.getState().moveNode("ch2", "P", undefined);
 
     expect(updateNode).not.toHaveBeenCalled();
     expect(
       useTreeStore.getState().nodes.find((node) => node.id === "ch2"),
     ).toMatchObject({ parentId: null, sortOrder: "a1" });
     lease.release();
+    await pending;
+    expect(updateNode).toHaveBeenCalledOnce();
   });
 
   it("undo of move-to-root restores parentId to the original folder (not undefined)", async () => {

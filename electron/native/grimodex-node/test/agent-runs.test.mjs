@@ -59,14 +59,22 @@ function tempRoot() {
 // 同じ file を開閉すると POSIX の lock が外れ、WAL の共有メモリが切り詰められて SIGBUS で
 // 落ちる。直接の読みは別のプロセスで行う。
 function readStoredAuditExecutionIds(root, runId) {
+  return readStoredJson(
+    root,
+    runId,
+    "SELECT audit_execution_ids AS value FROM agent_runs WHERE run_id = ?",
+  );
+}
+
+function readStoredJson(root, runId, query) {
   const script = `
     const { DatabaseSync } = require("node:sqlite");
     const db = new DatabaseSync(process.argv[1], { readOnly: true });
     const row = db
-      .prepare("SELECT audit_execution_ids FROM agent_runs WHERE run_id = ?")
+      .prepare(process.argv[3])
       .get(process.argv[2]);
     db.close();
-    process.stdout.write(row.audit_execution_ids);
+    process.stdout.write(row.value);
   `;
   const stored = execFileSync(
     process.execPath,
@@ -76,6 +84,7 @@ function readStoredAuditExecutionIds(root, runId) {
       script,
       join(root, "workspace", "grimodex.db"),
       runId,
+      query,
     ],
     { encoding: "utf8" },
   );
@@ -762,6 +771,176 @@ const stepReceipt = {
   stepNumber: 1,
   sdkMessageId: memoryStep.sdkMessageId,
 };
+
+const incrementalRun = {
+  ...memoryRun,
+  originAssistantMessageId: memoryStep.sdkMessageId,
+  initialCheckpoint: {
+    checkpoint: {
+      format: "mastra-resume-1",
+      origin: {
+        request: "private-request",
+        activeSceneId: null,
+        effectiveSceneId: "scene",
+        language: "ja",
+        limits: { tokenBudget: 20000, maxToolCalls: 12, maxUserQuestions: 8 },
+        injectedItems: [],
+      },
+    },
+    digest: "input-digest",
+  },
+};
+const opening = {
+  ...stepKey,
+  sdkMessageId: memoryStep.sdkMessageId,
+  calls: [
+    { toolCallId: "call-read", toolName: "get_scene", args: { id: "scene" } },
+  ],
+  response: {
+    blocks: [
+      {
+        type: "thinking",
+        content: "private-thinking",
+        signature: "private-signature",
+      },
+      { type: "text", content: "partial\ud800" },
+      { type: "tool_use", id: "call-read" },
+    ],
+  },
+  counts: { tokensUsed: 7, limitNoticeSend: null },
+};
+const filling = {
+  ...stepKey,
+  toolCallId: "call-read",
+  result: "private-result\udfff",
+  exposure: [],
+  sourceBasis: memoryStep.calls[0].sourceBasis,
+  counts: { tokensUsed: 10, limitNoticeSend: 2 },
+};
+
+test("N-API: 起点から段を開く・埋める・閉じる。単独サロゲートの再送も同じ行になる", async (t) => {
+  const root = tempRoot();
+  const backend = await openWorkspace(t, root);
+  await backend.agentRunStart(incrementalRun);
+  assert.equal(JSON.parse(await backend.memoryStepOpenRead(stepKey)), null);
+  for (const input of [opening, opening, filling, filling]) {
+    const receipt =
+      input === opening
+        ? await backend.memoryStepOpen(input)
+        : await backend.memoryStepFill(input);
+    assert.deepEqual(JSON.parse(receipt), stepReceipt);
+  }
+  assert.equal(JSON.parse(await backend.memoryStepRead(stepKey)), null);
+  const expected = {
+    ...memoryStep,
+    response: {
+      blocks: [
+        opening.response.blocks[0],
+        { type: "text", content: "partial\ufffd" },
+        opening.response.blocks[2],
+      ],
+    },
+    calls: [
+      {
+        ...memoryStep.calls[0],
+        result: "private-result\ufffd",
+        exposure: [],
+        state: "result",
+      },
+    ],
+  };
+  assert.deepEqual(
+    JSON.parse(await backend.memoryStepOpenRead(stepKey)),
+    expected,
+  );
+  assert.deepEqual(
+    JSON.parse(await backend.memoryStepClose(stepKey)),
+    stepReceipt,
+  );
+  assert.deepEqual(JSON.parse(await backend.memoryStepRead(stepKey)), expected);
+  const rows = readStoredJson(
+    root,
+    runId,
+    "SELECT json_group_array(json(parts_json)) AS value FROM mastra_message_parts WHERE run_id = ?",
+  );
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].response.blocks[1].content, "partial\ufffd");
+  assert.equal(rows[0].parts[0].toolInvocation.result, "private-result\ufffd");
+  assert.equal(
+    JSON.parse(await backend.memoryStepOpenRead({ ...stepKey, stepNumber: 2 })),
+    null,
+  );
+});
+
+test("N-API: 型違いの拒否は依頼文・考え・結果を含まない固定 code だけ", async (t) => {
+  const backend = await openWorkspace(t);
+  const invalid = structuredClone(incrementalRun);
+  invalid.initialCheckpoint.checkpoint.origin.limits.tokenBudget =
+    "private-request";
+  await assert.rejects(backend.agentRunStart(invalid), (error) => {
+    assert.match(error.message, /AGENT_RUN_CHECKPOINT_INVALID/);
+    return !error.message.includes("private-request");
+  });
+  await backend.agentRunStart(incrementalRun);
+  for (const [method, payload] of [
+    [
+      "memoryStepOpen",
+      { ...opening, response: { blocks: [{ type: "private-thinking" }] } },
+    ],
+    ["memoryStepFill", { ...filling, exposure: "private-result" }],
+    ["memoryStepClose", { ...stepKey, owner: "private-request" }],
+    ["memoryStepOpenRead", { ...stepKey, stepNumber: "private-result" }],
+    ["memoryStepRead", { ...stepKey, stepNumber: "private-request" }],
+    [
+      "memoryStepPersist",
+      {
+        ...memoryStep,
+        calls: [{ ...memoryStep.calls[0], exposure: "private-result" }],
+      },
+    ],
+  ]) {
+    await assert.rejects(backend[method](payload), (error) => {
+      assert.match(error.message, /MASTRA_STEP_PAYLOAD_INVALID/);
+      assert.doesNotMatch(error.message, /private-|unknown field|invalid type/);
+      return true;
+    });
+  }
+});
+
+test("N-API: 今の形の読みは format 2 のまま、新しい欄は一括保存できない", async (t) => {
+  const backend = await openWorkspace(t);
+  await backend.agentRunStart(memoryRun);
+  for (const payload of [
+    { ...memoryStep, response: opening.response },
+    { ...memoryStep, calls: [{ ...memoryStep.calls[0], exposure: [] }] },
+    { ...memoryStep, calls: [{ ...memoryStep.calls[0], state: "result" }] },
+  ]) {
+    await assert.rejects(backend.memoryStepPersist(payload), /MASTRA_STEP_/);
+  }
+  await backend.memoryStepPersist(memoryStep);
+  assert.equal(
+    await backend.memoryStepRead(stepKey),
+    JSON.stringify(memoryStep),
+  );
+});
+
+test("N-API: 別 process の持ち主は未完の段を読めない", async (t) => {
+  const root = tempRoot();
+  const observer = await openWorkspace(t, root);
+  await withOwnerProcess(
+    root,
+    "memoryStepOpen",
+    opening,
+    async (receipt) => {
+      assert.deepEqual(receipt, stepReceipt);
+      await assert.rejects(
+        observer.memoryStepOpenRead(stepKey),
+        /AGENT_RUN_OWNER_MISMATCH/,
+      );
+    },
+    incrementalRun,
+  );
+});
 
 test("Mastra step reads and writes use the Native AgentRun owner and exact turn", async (t) => {
   const backend = await openWorkspace(t);

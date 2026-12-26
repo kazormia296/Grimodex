@@ -668,7 +668,7 @@ manifest の read は 26 本。`READ_ONLY_EXECUTORS` は 24 本†（`toolExecut
 
 ### DR-MP4-22 `run_research`（技術判断）
 
-- DR-MP3-3 どおり MP-4 では移さない。main の tool 集合（M4）に含めない。
+- DR-MP3-3 どおり MP-4 では移さない。main の tool 集合（M4）に含めない。 注：[調べ役の判断記録](mastra-research-subagent-decisions.md) の決定に従い、`run_research` は Mastra に移す。
 - renderer は毎 turn 44 本を宣言するので、「使う turn を legacy に落とす」は宣言集合では判定できない（DR-MP4-19）。MP-4 の間は旗 L が閉で、Mastra に届くのは journey だけ。
 - 旗 L を開ける（MP-13）までに、全 tool の扱いを決める。子の tool 集合は `get_ui_state` と help 2 本を含む。将来移すなら、子 loop の予算の導出（親/2、`max(3, …)`、下限 2,000、1 turn に 4 回まで）と audit の `agent_research_subagent` を rules module のパラメータにする（U-4(e)、MP-6 の決定待ち）。
 - 代案：MP-4 で子 loop も移す：DR-MP3-3（移さない）に反し、子の tool 集合（`get_ui_state`・help 2 本を含む）が RPC を要る。退けた。
@@ -1192,6 +1192,10 @@ DR-MP4-36（#1027）の 4 (b)(f) が「別 lane」として持ち越した残件
 7. **legacy との同値。** 実装の変更は型の必須化と既定値の除去だけで、①の特性試験（実装を変える前の状態で通した）と既存の `runImpactReview.test.ts` の期待（無変更）が②の後も通る。`started` の request 全体（payload の文字列・`input_hash`・`source_guard`）を固定したので、AI に送る内容が 1 byte も変わらない根拠になる。golden・実 addon の spec・browser 試験は不要（renderer の純 TS。影響確認を覆う golden は無く、`vi.mock` で `impact-review`・`snapshot` を差し替える `*.browser.test.tsx` は無い。差し替えるのは `runImpactReview.test.ts`・`runImpactReview.visibility.test.ts`〔`./snapshot`〕と `CodexDetailContent.test.tsx`〔`./ConsistencyTab`。export は不変〕だけ）。
 8. **未確認と、grep の範囲での解消。** (1) `post_effect_annotations` の `change_summary`・`entry_name`（公開中の値）を後から別の AI 経路が読むか：grep の範囲では読み手が無い（`chat/agent/`・`grimodex-mcp`・`readDomain` に無い。残るのは Kouetsu の表示・`ai-audit`・project snapshot の復元）。動的な組み立ては見ていないので、確実とは言わない。(2) 検索の dense クエリ（`semanticSearch`）が外部の embedding provider へ出るか：`semantic-search/api.ts` はローカルの native への invoke で、外部 provider の呼び出しは見つからない（Rust 側の embedding の実装は読んでいない）。新しい送信先ではない。(3) Rust の `process_impact_review_scene` の呼び手は 2 箇所（単発 `lib.rs:4398`、multi `:5396`）。単発は IPC が拒否する（`ipcContract.ts` の impact_review の拒否）ので通るのは multi だけで、どちらも payload は TS が組んだ `codex_payload_json` をそのまま使う。(4) **設計判断（確認済みではない）**：公開中に baseline へ入った旧値は、hidden → 編集 → 解除の後に old として送られる。作者が一度公開と印した値なので DR-MP4-41 の向き（今 hidden のものを渡さない）と衝突しないと判断した。baseline を進めるのは非制限のときだけなので、hidden 中の本文は old にならない。
 9. **gate・検証（実行した範囲と、していない範囲）。** gate の追従は無い：新しい source module を足さず、`impact-map` に `src/features/impact-review/` の rule は無く（unmatched は全 suite の default）、新しい試験 file の登録は要らない（`impact-map.test.mjs`・`ci-change-scope.test.mjs` 104 件 pass）。AI 指示・prompt・policy・eval の変更なし。**`verify:quality`・Quick・全体の vitest は回していない**（親が回す）。
+
+#### DR-MP4-44 追補：影響確認の再送（統合の決定 2026-12-24。利用者の確認ではない）
+
+通常欄・Phase 欄は、開始時と各場面の送信直前に、定義 ID・項目の種類・欄名を開始時と照合し、両時点で「含める」の場合だけ送る。同じ欄名の開始時の「含める」定義は、種類を問わず、すべて今も同じ定義のまま「含める」であることも確かめる。対象外を含む部分失敗・中止・実行中は、指摘が 0 件でも影響タイルに「影響なし」を出さない。
 
 ### DR-MP4-45 standalone MCP の Codex の詳細（get_codex_entry）は、hidden の Phase の分を phases に返さない（lane D。技術判断＋ユーザー決定 2026-11-23〔案 b〕・2026-11-23〔Q-D1・Q-D2〕）
 
@@ -1917,11 +1921,11 @@ Q4・C-6（DR-MP4-52）の回答を受けて、4c-1 を次の PR 列に分ける
 | 8 | W2 | 進捗の新しい typed main→renderer event channel（新しい IPC。`ipcContract.ts`・preload・renderer の受信口。呼び手なし） | W1 |
 | 9 | T | `agentToolAdapter.ts` と `agentRuntime.ts` の結線（allowlist を M4 の 21 名へ、実行時の名前照合、導出した `maxSteps`） | R2-b・W2 |
 
-**(1) `parentExecutionId` は `null` のまま。** 計画書の「sink の `begin` に親 `executionId`」は採らない。sink は turn 内で 1 つの `operationId` を持ち、send ごとに新しい `executionId` を作るので、複数 send は同じ operation の複数 execution として記録できる。親子の意味を audit に足すと保存の意味の変更に当たり（Rust 側の reader は未確認）、確認が要る。要らないので足さない。
+**(1) 送信の `parentExecutionId`。** [調べ役の判断記録](mastra-research-subagent-decisions.md) に従い、調べ役の最初の行には親の送信の `executionId` を、以後の行には調べ役の直前の送信の `executionId` を付けて鎖にする。親の本体の行では、親の側の別の作業が入るまで `parentExecutionId` は `null` のままとする。
 
 **(2) 継ぎ目の形（R2-a。DR-MP4-28 の案 A の実装）。** 順序は `buildAuditRequest → prepareSend → audit.begin → buildWireArgs（同じ prepared request）→ dispatched → send → audit.complete → observeResponse → Mastra へ返す`。`request.prepared` と wire は全 send で bytes 一致する（4c-1a で実測した send の位置での変形のずれを避ける）。`prepareSend` が throw した send は audit の行を残さない。closure は runTurn の引数で渡し、runtime の生成時には持たせない（DR-MP3-28）。両 closure は**同期専用**で、戻りが Promise なら `TypeError`（fail-closed）。`observeResponse` には複製を deep readonly で渡す（audit 済みの応答を書き換えさせない）。`observeResponse` の同期の throw は turn を失敗にする（audit の complete は残る。規則側の失敗を成功扱いにしない）。
 
-**(3) send の間の user-stop。** 既存の cancel エラーでなく、**`stoppedReason: "aborted"` と途中の text を持つ集約結果**として返す。legacy の `runAgentLoop` が同じ形を返し、Q4 (d)（結果と進捗の wire。Stop 時の途中 text）に含まれるため。進行中の Native send は切らない。
+**(3) send の間の user-stop。** 既存の cancel エラーでなく、**`stoppedReason: "aborted"` と途中の text を持つ集約結果**として返す。legacy の `runAgentLoop` が同じ形を返し、Q4 (d)（結果と進捗の wire。Stop 時の途中 text）に含まれるため。進行中の Native send は切らない。 注：調べ役についてはこの扱いを改め、[調べ役の判断記録](mastra-research-subagent-decisions.md) に従って、停止時に進行中の Native send もすぐ切れる形にしてからつなぐ。
 
 **(4) 窓超過の型付きエラーの運び方（Q4 (d) の解釈。ユーザーが異議を述べたら変える）。** main が `ContextWindowExceededError` を throw すると、今の経路は `message` だけが renderer へ届く（`usage`・`overflowTokens` が落ちる）ので、renderer が legacy と同じ ContextBar の更新を出せない。新しい IPC は足さず、R2-b の結果 wire の終端 variant と W2 の進捗 event に `usage`・`overflowTokens`・`cacheDowngradeReason` を載せる。新しい authority・保存範囲は無い。
 

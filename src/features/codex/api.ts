@@ -1,3 +1,7 @@
+import type {
+  CodexDeleteResult,
+  DeletedCodexPhase,
+} from "@/../electron/shared/ipcContract";
 import { summaryDisplay } from "@/../electron/shared/summaryDocument";
 import { db } from "@/db/client";
 import {
@@ -741,6 +745,9 @@ export async function deleteCodexEntry(
 ): Promise<
   | (CanonicalWriteReceipt & {
       deletedEntry?: CodexEntry;
+      deletedPhases?: DeletedCodexPhase[] | "unreadable";
+      deletedStickies?: CodexDeleteResult["deletedStickies"];
+      deletedStickiesUnreadable?: boolean;
       deletedContextMode?: string;
       deletedReadings?: string | null;
     })
@@ -752,10 +759,12 @@ export async function deleteCodexEntry(
     const remove = async () => {
       chatPersistenceDeletionGuard.assertDeletionAllowed();
       const existing = await getCodexEntry(projectId, id);
+      // 通常削除で対象が既に無ければ、書かずに一覧だけ同期する。
+      if (!existing && !opts?.writeContext) return undefined;
       const baseVersion = opts?.baseVersion ?? existing?.version;
       if (baseVersion === undefined) return undefined;
       const writeContext = opts?.writeContext ?? createCanonicalWriteContext();
-      const result = await invoke<NativeCodexWriteResult>("codex_delete", {
+      const result = await invoke<CodexDeleteResult>("codex_delete", {
         payload: {
           ...writeContext,
           canonicalPayload: {
@@ -770,7 +779,22 @@ export async function deleteCodexEntry(
       });
       notifyCodexAnchorDeletedIfRegistered(id);
       scheduleImeExportRefresh(projectId);
+      const phases = result.deletedPhases;
       return {
+        deletedPhases:
+          Array.isArray(phases) &&
+          phases.every(
+            (phase) =>
+              phase?.entryId === id &&
+              typeof phase.id === "string" &&
+              (phase.contextModeOverride === null ||
+                typeof phase.contextModeOverride === "string") &&
+              Array.isArray(phase.detailOverrides),
+          )
+            ? phases
+            : ("unreadable" as const),
+        deletedStickies: result.deletedStickies,
+        deletedStickiesUnreadable: result.deletedStickiesUnreadable,
         ...(existing?.version === baseVersion
           ? {
               deletedEntry: existing,

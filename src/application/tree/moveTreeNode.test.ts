@@ -41,17 +41,16 @@ function harness(nodes: TreeNodeData[]): MoveTreeNodePorts & {
     applyNodes: (next) => {
       state.nodes = next;
     },
-    persist: vi.fn().mockResolvedValue(undefined),
+    persist: vi.fn().mockResolvedValue({ updatedAt: "saved" }),
     recomputeSceneOrder: vi.fn(),
     isReplaying: () => false,
     pushHistory: (command) => history.push(command),
-    recordChange: vi.fn(),
     movedLabel: "moved",
   };
 }
 
 describe("moveTreeNode", () => {
-  it("applies an optimistic move and preserves undo/redo ordering", async () => {
+  it("移動を確定し、取り消しとやり直しの順を保つ", async () => {
     const ports = harness([node("a", "a0"), node("b", "a1")]);
 
     await moveTreeNode("b", null, null, ports);
@@ -144,11 +143,11 @@ describe("moveTreeNode", () => {
     );
   });
 
-  it("does not apply an optimistic topology change without navigation authority", async () => {
+  it("変更枠を取れなければ配置を保つ", async () => {
     const ports = harness([node("a", "a0"), node("b", "a1")]);
     ports.tryAcquireNavigationAuthority = () => null;
 
-    await moveTreeNode("b", null, null, ports);
+    await expect(moveTreeNode("b", null, null, ports)).rejects.toThrow();
 
     expect(ports.persist).not.toHaveBeenCalled();
     expect(

@@ -1,6 +1,24 @@
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import { cmpKeys, generateKeyBetween } from "@/features/tree/fractionalIndex";
+import { isUnknownIpcOutcomeError } from "@/lib/ipcOutcome";
+import { isVersionConflictError } from "@/lib/versionConflict";
 import type { HistoryCommand } from "@/store/globalHistoryStore";
+import {
+  canScheduleQuiescenceMutation,
+  isOnlyNarrativeSnapshotPending,
+  waitForQuiescenceMutationAdmission,
+} from "@/application/lifecycle/quiescenceLease";
+import {
+  capturePlacementScope,
+  pendingPlacementRefresh,
+  runTreePlacement,
+  TreePlacementRefused,
+} from "./treePlacement";
+
+interface Placement {
+  parentId: string | null;
+  sortOrder: string;
+}
 
 export interface MoveTreeNodePorts {
   tryAcquireNavigationAuthority(): { release(): void } | null;
@@ -8,17 +26,11 @@ export interface MoveTreeNodePorts {
   applyNodes(nodes: TreeNodeData[]): void;
   persist(
     id: string,
-    patch: { parentId: string | null; sortOrder: string },
-  ): Promise<{ sortOrder?: string; updatedAt?: string } | void>;
+    patch: Placement,
+  ): Promise<{ sortOrder?: string; updatedAt?: string } | undefined>;
   recomputeSceneOrder(nodes: readonly TreeNodeData[]): void;
   isReplaying(): boolean;
   pushHistory(command: HistoryCommand): void;
-  recordChange(input: {
-    entityType: string;
-    entityId: string;
-    sceneId: string | null;
-    payload: Record<string, unknown>;
-  }): void;
   movedLabel: string;
 }
 
@@ -40,122 +52,140 @@ function nextSortOrder(
   }
 
   const index = siblings.findIndex((node) => node.id === afterId);
-  if (index === -1) {
-    return generateKeyBetween(siblings.at(-1)?.sortOrder ?? null, null);
-  }
+  if (index === -1) throw new TreePlacementRefused();
   return generateKeyBetween(
     siblings[index]!.sortOrder,
     siblings[index + 1]?.sortOrder ?? null,
   );
 }
 
-/**
- * Move a tree node while keeping optimistic state, phase invalidation, change
- * event capture, and undo/redo as one application-level workflow.
- */
-export async function moveTreeNode(
-  id: string,
-  newParentId: string | null,
-  afterId: string | null | undefined,
-  ports: MoveTreeNodePorts,
-): Promise<void> {
-  const navigationAuthority = ports.tryAcquireNavigationAuthority();
-  if (!navigationAuthority) return;
+async function waitForSnapshot(): Promise<void> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1000);
   try {
-    await moveTreeNodeWithAuthority(id, newParentId, afterId, ports);
+    const admitted = await waitForQuiescenceMutationAdmission(
+      controller.signal,
+      {
+        narrativeOnly: true,
+      },
+    );
+    if (!admitted) throw new TreePlacementRefused();
   } finally {
-    navigationAuthority.release();
+    clearTimeout(timer);
   }
 }
 
-async function moveTreeNodeWithAuthority(
+async function moveOne(
   id: string,
-  newParentId: string | null,
-  afterId: string | null | undefined,
+  parentId: string | null,
+  anchor: string | null | undefined,
   ports: MoveTreeNodePorts,
-): Promise<void> {
-  const nodes = [...ports.getNodes()];
+  current: () => boolean,
+) {
+  const nodes = ports.getNodes();
   const node = nodes.find((candidate) => candidate.id === id);
-  if (!node) return;
-
-  const oldParentId = node.parentId;
-  const oldSortOrder = node.sortOrder;
-  const sortOrder = nextSortOrder(nodes, id, newParentId, afterId);
-  const apply = (
-    parentId: string | null,
-    requestedSortOrder: string,
-    persisted?: { sortOrder?: string; updatedAt?: string } | void,
-  ) => {
-    // The DB may store a different key than the requested one; show the stored.
-    const storedSortOrder = persisted?.sortOrder ?? requestedSortOrder;
-    const updatedAt = persisted?.updatedAt;
-    const next = ports.getNodes().map((candidate) =>
-      candidate.id === id
+  if (!node || !current()) throw new TreePlacementRefused();
+  const before = { parentId: node.parentId, sortOrder: node.sortOrder };
+  const after = {
+    parentId,
+    sortOrder: nextSortOrder(nodes, id, parentId, anchor),
+  };
+  const saveIfPresent = async (placement: Placement) => {
+    if (!current()) throw new TreePlacementRefused();
+    const live = ports.getNodes();
+    const target = placement.parentId;
+    const validParent =
+      target === null ||
+      live.some(
+        (n) =>
+          n.id === target &&
+          n.nodeType === "folder" &&
+          n.projectId === node.projectId,
+      );
+    const present = live.some(
+      (n) => n.id === id && n.projectId === node.projectId,
+    );
+    if (!present || !validParent) return false;
+    const persisted = await ports.persist(id, placement);
+    if (!current()) throw new TreePlacementRefused();
+    if (!persisted) return false;
+    // 道具の公開判定にも使うため、確定した順だけを反映する。
+    const next = ports.getNodes().map((n) =>
+      n.id === id
         ? {
-            ...candidate,
-            parentId,
-            sortOrder: storedSortOrder,
-            ...(updatedAt === undefined ? {} : { updatedAt }),
+            ...n,
+            ...placement,
+            // 保存側が希望と違う鍵で書いた時は、保存された値を使う。
+            sortOrder: persisted.sortOrder ?? placement.sortOrder,
+            updatedAt: persisted.updatedAt ?? n.updatedAt,
           }
-        : candidate,
+        : n,
     );
     ports.applyNodes(next);
     ports.recomputeSceneOrder(next);
+    return true;
   };
-
-  // Optimistic state is intentionally applied before the DB round-trip.
-  apply(newParentId, sortOrder);
-  ports.recordChange({
-    entityType: node.nodeType,
+  const replay = async (placement: Placement) => {
+    const lease = ports.tryAcquireNavigationAuthority();
+    if (!lease) throw new TreePlacementRefused();
+    try {
+      const refresh = pendingPlacementRefresh();
+      if (refresh) await refresh();
+      if (await saveIfPresent(placement)) return;
+    } catch (cause) {
+      if (isVersionConflictError(cause) || isUnknownIpcOutcomeError(cause)) {
+        throw cause;
+      }
+      throw new TreePlacementRefused("Tree move refused", { cause });
+    } finally {
+      lease.release();
+    }
+    // 配置の前提が失われた時は、本文の衝突を表示せず段の除外だけを知らせる。
+    throw Object.assign(
+      new Error("version conflict: tree move target missing"),
+      {
+        historyConflictSurfaceSkipped: true,
+      },
+    );
+  };
+  if (!(await saveIfPresent(after))) throw new TreePlacementRefused();
+  ports.pushHistory({
+    kind: "scenes",
+    treeMove: true,
+    label: ports.movedLabel,
     entityId: id,
-    sceneId: node.nodeType === "scene" ? id : null,
-    payload: {
-      parentBefore: oldParentId,
-      parentAfter: newParentId,
-      sortBefore: oldSortOrder,
-      sortAfter: sortOrder,
-    },
+    undo: () => replay(before),
+    redo: () => replay(after),
   });
+}
 
-  if (!ports.isReplaying()) {
-    ports.pushHistory({
-      kind: "scenes",
-      label: ports.movedLabel,
-      entityId: id,
-      async undo() {
-        const navigationAuthority = ports.tryAcquireNavigationAuthority();
-        if (!navigationAuthority) return;
-        try {
-          const persisted = await ports.persist(id, {
-            parentId: oldParentId,
-            sortOrder: oldSortOrder,
-          });
-          apply(oldParentId, oldSortOrder, persisted);
-        } finally {
-          navigationAuthority.release();
-        }
-      },
-      async redo() {
-        const navigationAuthority = ports.tryAcquireNavigationAuthority();
-        if (!navigationAuthority) return;
-        try {
-          const persisted = await ports.persist(id, {
-            parentId: newParentId,
-            sortOrder,
-          });
-          apply(newParentId, sortOrder, persisted);
-        } finally {
-          navigationAuthority.release();
-        }
-      },
-    });
+export async function moveTreeNode(
+  selection: string | readonly string[],
+  parentId: string | null,
+  afterId: string | null | undefined,
+  ports: MoveTreeNodePorts,
+): Promise<void> {
+  const ids = typeof selection === "string" ? [selection] : [...selection];
+  if (!ids.length) return;
+  if (!canScheduleQuiescenceMutation() && !isOnlyNarrativeSnapshotPending()) {
+    throw new TreePlacementRefused();
   }
-
-  // Keep null as null: undefined would make Drizzle omit parent_id and break
-  // moves to the project root.
-  const persisted = await ports.persist(id, {
-    parentId: newParentId,
-    sortOrder,
+  const current = capturePlacementScope();
+  await runTreePlacement("move", async () => {
+    if (isOnlyNarrativeSnapshotPending()) await waitForSnapshot();
+    if (!current() || ports.isReplaying()) throw new TreePlacementRefused();
+    const authority = ports.tryAcquireNavigationAuthority();
+    if (!authority) throw new TreePlacementRefused();
+    try {
+      const refresh = pendingPlacementRefresh();
+      if (refresh) await refresh();
+      let anchor = afterId;
+      for (const id of ids) {
+        await moveOne(id, parentId, anchor, ports, current);
+        if (anchor !== undefined) anchor = id;
+      }
+    } finally {
+      authority.release();
+    }
   });
-  apply(newParentId, sortOrder, persisted);
 }
