@@ -67,6 +67,23 @@ const self = {
 const japaneseName = "長い名前".repeat(8);
 const unbrokenName = "A".repeat(80);
 
+// 英字の単語ごとに、文字が 1 行に収まっている（矩形の上端がそろう）ことを見る。
+function expectWholeWords(root: HTMLElement) {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let checked = 0;
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    for (const match of (node.textContent ?? "").matchAll(/[A-Za-z]+/g)) {
+      const range = document.createRange();
+      range.setStart(node, match.index);
+      range.setEnd(node, match.index + match[0].length);
+      const tops = [...range.getClientRects()].map((r) => Math.round(r.top));
+      expect([match[0], new Set(tops).size]).toEqual([match[0], 1]);
+      checked += 1;
+    }
+  }
+  expect(checked).toBeGreaterThan(0);
+}
+
 describe("つながり小窓のブラウザ配置", () => {
   it("幅 720 px と 1200 px で長い名前と除外札が小窓に収まる", async () => {
     const hidden = {
@@ -147,6 +164,43 @@ describe("つながり小窓のブラウザ配置", () => {
     expect(list.left).toBeGreaterThanOrEqual(dialog.left);
     expect(list.right).toBeLessThanOrEqual(dialog.right);
     view.unmount();
+  });
+  it("英語の名前を単語の途中で折らない", async () => {
+    await page.viewport(720, 800);
+    const me = { ...self, name: "Minato Haibara" } as CodexEntry;
+    const other = { ...self, id: "other", name: "Yui Shiramine" } as CodexEntry;
+    const keeper = {
+      ...self,
+      id: "keeper",
+      name: "Aldridge, the aging record keeper of the third northern observatory",
+    } as CodexEntry;
+    store.entries = [me, other, keeper];
+    store.listRelations.mockResolvedValue([
+      {
+        id: "a",
+        fromCodexId: "self",
+        toCodexId: "keeper",
+        directionality: "directed",
+        relationType: "acquaintance",
+        label: "acquaintance",
+      },
+      {
+        id: "b",
+        fromCodexId: "keeper",
+        toCodexId: "other",
+        directionality: "directed",
+        relationType: "acquaintance",
+        label: "acquaintance",
+      },
+    ]);
+    render(<ConnectionsDialog entry={me} open onOpenChange={() => {}} />);
+    fireEvent.change(screen.getByRole("textbox", { name: "相手の項目" }), {
+      target: { value: "Yui" },
+    });
+    expectWholeWords(screen.getByRole("dialog"));
+    fireEvent.click(screen.getByRole("button", { name: /Yui Shiramine/ }));
+    await screen.findByText("間に 1 項目");
+    expectWholeWords(screen.getByRole("dialog"));
   });
   it("入口は本物の viewport 判定で 720 px 未満には出ない", async () => {
     await page.viewport(719, 800);

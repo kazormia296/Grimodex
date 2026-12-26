@@ -91,12 +91,12 @@ export function ConnectionsDialog({
             {t("codex.connections.title")}
           </DialogTitle>
           <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-md bg-muted px-3 py-2">
-            <span className="min-w-0 flex-1 break-all">
+            <span className="min-w-0 break-words">
               {t("codex.connections.thisEntry", { name: entry.name })}
             </span>
             {other && (
               <>
-                <span className="min-w-0 flex-1 break-all">
+                <span className="min-w-0 break-words">
                   {t("codex.connections.otherEntry", { name: other.name })}
                 </span>
                 <button
@@ -137,7 +137,7 @@ export function ConnectionsDialog({
                         <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-xs">
                           {kindLabel(candidate.type)}
                         </span>
-                        <span className="min-w-0 flex-1 break-all">
+                        <span className="min-w-0 flex-1 break-words">
                           {candidate.name}
                         </span>
                         {excludedEntryIds.has(candidate.id) && (
