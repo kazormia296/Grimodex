@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import {
   mkdirSync,
   mkdtempSync,
@@ -58,6 +59,7 @@ vi.mock("@/features/layout/multiwindow/panelWindow", async (original) => ({
 }));
 vi.mock("@/features/timelapse/recorder", () => ({
   getRecorderSessionId: () => sessionId,
+  isRecorderEnabled: () => false,
   recordChangeEvent: vi.fn(),
   acquireTimelapseReplacementFence: () => ({
     commit: vi.fn(),
@@ -164,10 +166,8 @@ beforeAll(async () => {
   const route = (command: string, args: Record<string, unknown> = {}) =>
     handler(event, command, args);
   ok(await route("open_workspace", { path: workspacePath }));
-  vi.stubGlobal(
-    "window",
-    Object.assign(new EventTarget(), { grimodex: { invoke: route } }),
-  );
+  // happy-dom の window は globalThis なので、DOM を残したまま IPC だけを差し込む。
+  vi.stubGlobal("grimodex", { invoke: route });
   const { default: i18next } = await import("i18next");
   await i18next.init({ lng: "ja", fallbackLng: false, resources: {} });
 });
