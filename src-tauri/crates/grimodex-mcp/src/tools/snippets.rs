@@ -9,6 +9,7 @@ use crate::convert::prosemirror_to_markdown;
 use crate::db;
 use crate::sanitize;
 use crate::server::{internal_err, GrimodexServer};
+use crate::tools::mention_spans::{read_tag, strip_mentions};
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListSnippetsParams {
@@ -107,106 +108,17 @@ fn tag_end(raw: &str) -> Option<usize> {
     None
 }
 
-// 「<」の直後から、末尾で切れた span 名と属性の途中を判定する。
-fn is_cut_span(raw: &str) -> bool {
-    let name = raw.strip_prefix('/').unwrap_or(raw).as_bytes();
-    let n = name.len().min(4);
-    name[..n].eq_ignore_ascii_case(&b"span"[..n])
-        && name
-            .get(n)
-            .is_none_or(|b| b.is_ascii_whitespace() || *b == b'/')
+pub(crate) fn snippet_mention_secrets(raw: &str) -> Vec<String> {
+    strip_mentions(raw).secrets
 }
 
-fn is_mention(tag: &str) -> bool {
-    let mut i = tag.trim_start_matches('/').find(char::is_whitespace).unwrap_or(tag.len());
-    let bytes = tag.as_bytes();
-    while i < bytes.len() {
-        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) { i += 1; }
-        let start = i;
-        while bytes.get(i).is_some_and(|b| !b.is_ascii_whitespace() && !matches!(*b, b'=' | b'/' | b'>')) { i += 1; }
-        if i == start { i += 1; continue; }
-        let key = tag[start..i].to_ascii_lowercase();
-        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) { i += 1; }
-        if bytes.get(i) != Some(&b'=') { continue; }
-        i += 1;
-        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) { i += 1; }
-        let quote = bytes.get(i).copied().filter(|b| matches!(b, b'\'' | b'"'));
-        if quote.is_some() { i += 1; }
-        let start_value = i;
-        if let Some(quote) = quote {
-            while bytes.get(i).is_some_and(|b| *b != quote && *b != b'<' && *b != b'\n' && *b != b'\r') { i += 1; }
-        } else {
-            while bytes.get(i).is_some_and(|b| !b.is_ascii_whitespace() && *b != b'>') { i += 1; }
-        }
-        if key == "data-type" && tag[start_value..i].eq_ignore_ascii_case("mention") { return true; }
-        if quote.is_some() && bytes.get(i) == quote.as_ref() { i += 1; }
-    }
-    false
-}
-
-pub(crate) fn snippet_mention_secrets(mut raw: &str) -> Vec<String> {
-    let mut secrets = Vec::new();
-    while let Some(at) = raw.find('<') {
-        raw = &raw[at + 1..];
-        let Some(end) = tag_end(raw) else {
-            if is_cut_span(raw) && is_mention(raw) {
-                let end = raw.find(['<', '\r', '\n']).unwrap_or(raw.len());
-                secrets.push(raw[..end].to_string());
-                raw = &raw[end..];
-                continue;
-            }
-            continue;
-        };
-        let tag = &raw[..end];
-        let closing = tag.starts_with('/');
-        if !closing
-            && tag
-                .split_ascii_whitespace()
-                .next()
-                .is_some_and(|name| name.eq_ignore_ascii_case("span"))
-            && is_mention(tag)
-        {
-            let bytes = tag.as_bytes();
-            let mut i = tag.find(char::is_whitespace).unwrap_or(tag.len());
-            while i < bytes.len() {
-                while bytes.get(i).is_some_and(u8::is_ascii_whitespace) { i += 1; }
-                while bytes.get(i).is_some_and(|b| !matches!(*b, b'=' | b'/' | b'>') && !b.is_ascii_whitespace()) { i += 1; }
-                while bytes.get(i).is_some_and(u8::is_ascii_whitespace) { i += 1; }
-                if bytes.get(i) != Some(&b'=') { i += 1; continue; }
-                i += 1;
-                while bytes.get(i).is_some_and(u8::is_ascii_whitespace) { i += 1; }
-                let quote = bytes.get(i).copied().filter(|b| *b == 39 || *b == b'"');
-                if quote.is_some() { i += 1; }
-                let start = i;
-                if let Some(q) = quote {
-                    while bytes.get(i).is_some_and(|b| *b != q) { i += 1; }
-                } else {
-                    while bytes.get(i).is_some_and(|b| !b.is_ascii_whitespace() && *b != b'>') { i += 1; }
-                }
-                if i > start { secrets.push(tag[start..i].to_string()); }
-                if quote.is_some() && bytes.get(i) == quote.as_ref() { i += 1; }
-            }
-            if tag.split_ascii_whitespace().next().is_some_and(|name| name.eq_ignore_ascii_case("span")) && is_mention(tag) {
-                let after = end + 1;
-                if let Some(close) = raw[after..].to_ascii_lowercase().find("</span") {
-                    secrets.push(raw[after..after + close].to_string());
-                } else {
-                    let boundary = raw[after..].find(['<', '\r', '\n']).map_or(raw.len(), |n| after + n);
-                    secrets.push(raw[after..boundary].to_string());
-                }
-            }
-        }
-        raw = &raw[end + 1..];
-    }
-    secrets
-}
-
-fn snippet_html_text(mut raw: &str) -> String {
+fn snippet_html_text(html: &str) -> String {
+    let stripped = strip_mentions(html).html;
+    let mut raw = stripped.as_str();
     let mut text = String::new();
-    let mut mention_depth = 0usize;
     let mut skip_until = None;
     while !raw.is_empty() {
-        let visible = mention_depth == 0 && skip_until.is_none();
+        let visible = skip_until.is_none();
         if let Some(after_amp) = raw.strip_prefix('&') {
             if visible {
                 if let Some((ch, rest)) = reference(after_amp) {
@@ -220,14 +132,6 @@ fn snippet_html_text(mut raw: &str) -> String {
             continue;
         }
         if !raw.starts_with('<') {
-            if mention_depth > 0 {
-                if let Some(n) = raw.find(['\r', '\n']) {
-                    text.push(raw.as_bytes()[n] as char);
-                    raw = &raw[n + 1..];
-                    mention_depth = 0;
-                    continue;
-                }
-            }
             let n = raw.find(['<', '&']).unwrap_or(raw.len());
             if visible {
                 text.push_str(&raw[..n]);
@@ -242,6 +146,7 @@ fn snippet_html_text(mut raw: &str) -> String {
             raw = rest;
             continue;
         }
+        let tagged = raw;
         raw = &raw[1..];
         let closing = raw.starts_with('/');
         if !closing
@@ -253,22 +158,12 @@ fn snippet_html_text(mut raw: &str) -> String {
             }
             continue;
         }
-        let Some(end) = tag_end(raw) else {
-            if is_cut_span(raw) {
-                if is_mention(raw) {
-                    let boundary = raw.find(['<', '\r', '\n']).unwrap_or(raw.len());
-                    let mut end = boundary;
-                    if raw[boundary..].get(..5).is_some_and(|head| head.eq_ignore_ascii_case("<span")) {
-                        if let Some(close) = raw[boundary + 5..].to_ascii_lowercase().find("</span") {
-                            let close_start = boundary + 5 + close;
-                            end = raw[close_start..].find('>').map_or(raw.len(), |n| close_start + n + 1);
-                        }
-                    }
-                    raw = &raw[end..];
-                    continue;
-                }
-                break;
-            }
+        // span は言及の読み取りと同じ終わりを使う。
+        let end = read_tag(tagged, 0)
+            .filter(|tag| tag.name == "span")
+            .map(|tag| tag.end - 1)
+            .or_else(|| tag_end(raw));
+        let Some(end) = end else {
             if visible {
                 text.push('<');
             }
@@ -313,27 +208,9 @@ fn snippet_html_text(mut raw: &str) -> String {
             }
             skip_until = None;
         }
-        if mention_depth > 0 {
-            if block_end {
-                mention_depth = 0;
-                if !text.ends_with('\n') {
-                    text.push('\n');
-                }
-                continue;
-            }
-            if name == "span" {
-                if closing {
-                    mention_depth -= 1;
-                } else {
-                    mention_depth += 1;
-                }
-            }
-            continue;
-        }
         let scene_break = !closing && name == "div" && tag.contains("scene-break");
         if !closing {
             match name {
-                "span" if is_mention(tag) => mention_depth = 1,
                 "rt" | "rp" => skip_until = Some("ruby"),
                 "script" => skip_until = Some("script"),
                 "style" => skip_until = Some("style"),
@@ -577,7 +454,13 @@ mod tests {
             let input = format!("outside-{index}-before{fragment}{secret}{closing}outside-{index}-after");
             let output = snippet_html_text(&input);
             assert!(!output.contains(&secret), "private name {index}");
-            assert!(output.contains(&format!("outside-{index}-beforeoutside-{index}-after")), "outside text {index}: {output}");
+            // 開始タグを読めない言及は末尾まで除くので、後ろの文は残らない。
+            let expected = if fragment.ends_with("<span>") {
+                format!("outside-{index}-before")
+            } else {
+                format!("outside-{index}-beforeoutside-{index}-after")
+            };
+            assert_eq!(output, expected, "outside text {index}");
         }
     }
 
@@ -604,6 +487,37 @@ mod tests {
         let text = snippet_html_text(malformed);
         assert_eq!(text, "x<y=\"a \n");
         assert!(!text.contains("旧名") && !text.contains("secret"));
+    }
+
+    #[test]
+    fn snippet_html_hides_unreadable_mention_to_the_end() {
+        for tail in [
+            r#"<span class="a">秘密"#,
+            "<b>秘密</b>",
+            "</span>秘密</span>",
+        ] {
+            let html = format!(r#"<p>前<span data-type="mention" data-id="h" {tail}</p><p>次</p>"#);
+            assert_eq!(snippet_html_text(&html), "前", "{tail}");
+            let secrets = snippet_mention_secrets(&html);
+            assert!(secrets.iter().any(|s| s.contains("秘密")), "{tail}");
+        }
+    }
+
+    #[test]
+    fn snippet_html_keeps_text_between_closed_mention_and_newline() {
+        let html = "<p>前<span data-type=\"mention\" data-id=\"h\">名</span>後ろ\n次</p>";
+        assert_eq!(snippet_html_text(html), "前後ろ\n次\n");
+    }
+
+    #[test]
+    fn snippet_mention_secrets_include_every_written_word() {
+        for html in [
+            r#"<span data-type="mention" data-id="h" data-label="x" data-label="秘密">名</span>"#,
+            r#"<span data-type="mention" data-id="h" 秘密>名</span>"#,
+        ] {
+            let secrets = snippet_mention_secrets(html);
+            assert!(secrets.iter().any(|s| s.contains("秘密")), "{html}");
+        }
     }
 
     #[tokio::test]

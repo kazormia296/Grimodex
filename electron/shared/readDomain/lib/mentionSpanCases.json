@@ -17,7 +17,7 @@
     "hidden": {
       "h": "secret-name"
     },
-    "rust_expected": "\n"
+    "rust_expected": ""
   },
   {
     "input": "<p>HP<MAX <span class=\"a\">x</span></p>",
@@ -98,5 +98,75 @@
       "h": "secret-name"
     },
     "rust_expected": "\nnext text\n"
+  },
+  {
+    "input": "<p>前<span data-type=\"mention\" data-id=\"h\" <b>秘密</b>後</p><p>次</p>",
+    "expected": "<p>前",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "前"
+  },
+  {
+    "input": "<p>前<span data-type=\"mention\" data-id=\"h\" </span>秘密</span>後</p>",
+    "expected": "<p>前",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "前"
+  },
+  {
+    "input": "<p>前<span data-type=\"mention\" data-id=\"h\" <span class=\"a\">秘</span>密</span>後</p>",
+    "expected": "<p>前",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "前"
+  },
+  {
+    "input": "<p>前<span data-type=\"mention\" data-id=\"h\" /><em>秘密</em></span>後</p>",
+    "expected": "<p>前後</p>",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "前後\n"
+  },
+  {
+    "input": "<p>前<span data-type=\"mention\" data-id=\"h\">名</span>後ろ\n次</p>",
+    "expected": "<p>前後ろ\n次</p>",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "前後ろ\n次\n"
+  },
+  {
+    "input": "<p>前<span data-type=\"mention\" data-id=\"h\">伏\n秘密</span>後</p>",
+    "expected": "<p>前後</p>",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "前後\n"
+  },
+  {
+    "input": "<p>前<span class=\"a\" <b>中</b>後</p>",
+    "expected": "<p>前<b>中</b>後</p>",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "前中後\n"
+  },
+  {
+    "input": "<p><span data-label=\"a<span>秘密\" data-type=\"mention\" data-id=\"h\">名</span>後</p>",
+    "expected": "<p>後</p>",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "後\n"
+  },
+  {
+    "input": "<p><span data-type=\"mention\" data-id=\"h\">伏<!-- </span> -->秘密</span>後</p>",
+    "expected": "<p>後</p>",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "後\n"
+  },
+  {
+    "input": "<h2><span data-type=\"mention\" data-id=\"h\">秘密</h2><p>後</p>",
+    "expected": "<h2></h2><p>後</p>",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "\n後\n"
   }
 ]

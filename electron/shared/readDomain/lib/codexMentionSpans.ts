@@ -167,8 +167,11 @@ function mentionEndFinder(html: string): (from: number) => MentionEnd {
     for (; i < html.length; i += 1) {
       if (html[i] === "\n" || html[i] === "\r") {
         // 改行がまだ無い span は、後から開いた側にまとまっている。
-        for (let k = open.length - 1; k >= 0 && open[k]!.cut < 0; k -= 1) {
-          if (brokenAt < open[k]!.from) open[k]!.cut = i;
+        // 壊れた言及より前に開いた span は末尾まで隠すので、そこで遡りを止める。
+        for (let k = open.length - 1; k >= 0; k -= 1) {
+          const span = open[k]!;
+          if (span.cut >= 0 || brokenAt >= span.from) break;
+          span.cut = i;
         }
         continue;
       }
