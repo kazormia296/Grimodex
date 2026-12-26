@@ -5150,7 +5150,7 @@ fn validate_ai_tree_redo_plan_in_tx(
     kind: &str,
     creates: &[AiTreePlanCreateInput],
     updates: &[AiTreePlanUpdateInput],
-) -> anyhow::Result<Vec<Value>> {
+) -> anyhow::Result<(Vec<Value>, BTreeMap<String, String>)> {
     let expected_op_type = match kind {
         "scaffold" => "tree.aiScaffold",
         "reorganize" => "tree.aiReorganize",
@@ -5313,7 +5313,12 @@ fn validate_ai_tree_redo_plan_in_tx(
             );
         }
     }
-    Ok(journal.updated_before)
+    // 直前の Undo が別の鍵で書いた行は、その鍵を現在の位置として照合する。
+    let restored_sort_order = match after_object.get("restoredSortOrder") {
+        Some(value) => serde_json::from_value(value.clone())?,
+        None => BTreeMap::new(),
+    };
+    Ok((journal.updated_before, restored_sort_order))
 }
 
 fn ai_tree_placement_error(error: anyhow::Error) -> anyhow::Error {
@@ -6410,6 +6415,7 @@ pub fn apply_ai_tree_plan(db: &Database, payload: ApplyAiTreePlanPayload) -> any
             return Ok(response);
         }
         let mut redo_placements = Vec::new();
+        let mut restored_sort_order = BTreeMap::new();
         if let (Some(original_transaction_id), Some(undo_journal_id)) = (
             payload.original_transaction_id.as_deref(),
             payload.undo_journal_id.as_deref(),
@@ -6421,7 +6427,7 @@ pub fn apply_ai_tree_plan(db: &Database, payload: ApplyAiTreePlanPayload) -> any
                 undo_journal_id,
             )?;
             if payload.redo {
-                redo_placements = validate_ai_tree_redo_plan_in_tx(
+                (redo_placements, restored_sort_order) = validate_ai_tree_redo_plan_in_tx(
                     &tx,
                     &payload.project_id,
                     undo_journal_id,
@@ -6496,7 +6502,7 @@ pub fn apply_ai_tree_plan(db: &Database, payload: ApplyAiTreePlanPayload) -> any
         ai_tree_plan_undo_guard::ensure_updated_placements(
             &before,
             &redo_placements,
-            &BTreeMap::new(),
+            &restored_sort_order,
         )?;
         let mut before_live_scene_subtree_counts = BTreeMap::<String, i64>::new();
         for (id, snapshot) in &before {
@@ -7110,6 +7116,13 @@ pub fn undo_ai_tree_plan(db: &Database, payload: UndoAiTreePlanPayload) -> anyho
             }
             after.insert(id.to_string(), restored_row);
         }
+        // Redo の配置の照合用。鍵を変えなかった時は空にして、前の Undo の値を残さない。
+        let changed = tx.execute(
+            "UPDATE undo_journal SET after_json = json_set(after_json, '$.restoredSortOrder', json(?1))
+              WHERE id = ?2 AND project_id = ?3",
+            params![serde_json::to_string(&written)?, payload.undo_journal_id, payload.project_id],
+        )?;
+        anyhow::ensure!(changed == 1, "AI tree plan undo journal is missing");
         ensure_ai_tree_ancestry(&tx, &payload.project_id, &after)?;
         ai_tree_plan_undo_guard::ensure_no_added_content(
             &tx,
@@ -8309,11 +8322,6 @@ mod tests {
     #[test]
     fn ai_tree_plan_is_atomic_idempotent_ordered_and_preserves_undo_redo_lineage() {
         let db = fixture();
-        // root と moved の同じ鍵を分ける（同じ鍵の位置へ戻す取り消しは、空き鍵へずれる）。
-        db.with_conn(|conn| {
-            Ok(conn.execute_batch("UPDATE tree_nodes SET sort_order = 'a2' WHERE id = 'root'")?)
-        })
-        .expect("separate fixture sort orders");
         seed_ai_tree_authority(&db, "moved");
         let payload = ai_tree_payload("ai-tree-forward-request");
         let forward = apply_ai_tree_plan(&db, payload.clone()).expect("apply AI tree plan");

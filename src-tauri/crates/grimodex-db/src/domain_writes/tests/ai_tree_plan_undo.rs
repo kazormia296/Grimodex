@@ -114,10 +114,6 @@ fn scaffold_with_scene() -> ApplyAiTreePlanPayload {
 #[test]
 fn ai_tree_plan_undo_accepts_untouched_scaffold_and_restores_moved_and_renamed_scene() {
     let db = fixture();
-    run_sql(
-        &db,
-        "UPDATE tree_nodes SET sort_order = 'a2' WHERE id = 'root'",
-    );
     let receipt = apply_ai_tree_plan(&db, scaffold_with_scene()).unwrap();
     run_sql(
         &db,
@@ -141,12 +137,15 @@ fn ai_tree_plan_undo_accepts_untouched_scaffold_and_restores_moved_and_renamed_s
     let receipt = apply_ai_tree_plan(&db, ai_tree_payload("move-and-rename")).unwrap();
     undo_ai_tree_plan(&db, undo_payload(&receipt, "undo-move-and-rename")).unwrap();
     assert!(rows(&db, "SELECT id FROM tree_nodes WHERE id = 'ai-folder'").is_empty());
+    // root が元の鍵 a0 を持つので、取り消しは空いた鍵へ戻す。
+    let mut expected = original;
+    expected[0].insert("sort_order".to_owned(), json!("a0V"));
     assert_eq!(
         rows(
             &db,
             "SELECT parent_id, sort_order, title FROM tree_nodes WHERE id = 'moved'"
         ),
-        original,
+        expected,
     );
 }
 
@@ -324,27 +323,19 @@ fn redo_plan(mut plan: ApplyAiTreePlanPayload, receipt: &Value) -> ApplyAiTreePl
 #[test]
 fn ai_tree_plan_history_checks_placement_and_accepts_matching_order() {
     let db = fixture();
-    // root と moved の同じ鍵を分ける（同じ鍵の位置へ戻す書込みは、空き鍵へずれる）。
-    run_sql(
-        &db,
-        "UPDATE tree_nodes SET sort_order = 'a3' WHERE id = 'root'",
-    );
     let plan = rename_plan(&db);
     let receipt = apply_ai_tree_plan(&db, plan.clone()).unwrap();
     let undo = undo_payload(&receipt, "undo-rename");
-    place(&db, "moved", "created-parent", "a0");
-    assert_refused_unchanged(&db, undo.clone(), PLACEMENT_CONFLICT, "moved", "SELECT 1");
-    let patch = json!({ "parentId": null, "sortOrder": "a0" });
-    tree_node_patch(
+    // root と同じ鍵の位置は画面の経路では書けないので、移動もその逆も直接書く。
+    run_sql(
         &db,
-        tree_patch_payload(
-            "moved",
-            serde_json::from_value(patch).unwrap(),
-            None,
-            "2026-08-13T01:00:20Z",
-        ),
-    )
-    .unwrap();
+        "UPDATE tree_nodes SET parent_id = 'created-parent' WHERE id = 'moved'",
+    );
+    assert_refused_unchanged(&db, undo.clone(), PLACEMENT_CONFLICT, "moved", "SELECT 1");
+    run_sql(
+        &db,
+        "UPDATE tree_nodes SET parent_id = NULL WHERE id = 'moved'",
+    );
     undo_ai_tree_plan(&db, undo).unwrap();
     let redo = redo_plan(plan, &receipt);
     let patch = json!({ "sortOrder": "a2" });
@@ -878,6 +869,124 @@ fn tree_order_replays_movement_with_a_distinct_sibling_key() -> anyhow::Result<(
     Ok(())
 }
 
+/// 末尾の場面を保管し、同じ鍵で作った場面を AI が移し、保管を解いてから取り消す。
+struct UndoneMove {
+    db: Database,
+    plan: ApplyAiTreePlanPayload,
+    receipt: Value,
+    undone: Value,
+    applied: Vec<serde_json::Map<String, Value>>,
+}
+
+const POSITIONS: &str = "SELECT id, parent_id, sort_order FROM tree_nodes ORDER BY id";
+
+// 時刻は requestId に入るので、呼ぶたびに変える。
+fn archive(db: &Database, id: &str, at: Value, time: &str) -> anyhow::Result<()> {
+    let patch = serde_json::from_value(json!({ "archivedAt": at }))?;
+    tree_node_patch(db, tree_patch_payload(id, patch, None, time))?;
+    Ok(())
+}
+
+fn undo_move_to_an_occupied_key() -> anyhow::Result<UndoneMove> {
+    let db = tree_sort_order::project()?;
+    archive(&db, "second", json!("now"), "2026-08-13T00:00:30Z")?;
+    tree_node_create(
+        &db,
+        tree_create_payload("new", "scene", "a1", Some("chapter")),
+    )?;
+    seed_ai_tree_authority(&db, "new");
+    let mut plan = ai_tree_payload("move");
+    plan.creates.clear();
+    plan.updates = vec![movement("new", "later", "a1")];
+    plan.ops = Some(vec![
+        json!({"op":"move", "nodeId":"new", "newParentRef":"later", "pos":{}}),
+    ]);
+    let receipt = apply_ai_tree_plan(&db, plan.clone())?;
+    archive(&db, "second", Value::Null, "2026-08-13T01:00:30Z")?;
+    let applied = rows(&db, POSITIONS);
+    let undone = undo_ai_tree_plan(&db, undo_payload(&receipt, "undo"))?;
+    let row = db.with_conn(|conn| select_tree_node(conn, "p1", "new"))?;
+    assert_eq!(row["parentId"], "chapter");
+    assert_ne!(row["sortOrder"], "a1");
+    Ok(UndoneMove {
+        db,
+        plan,
+        receipt,
+        undone,
+        applied,
+    })
+}
+
+#[test]
+fn tree_order_redo_accepts_the_key_written_by_undo() -> anyhow::Result<()> {
+    let UndoneMove {
+        db,
+        plan,
+        receipt,
+        undone,
+        applied,
+    } = undo_move_to_an_occupied_key()?;
+    let redone = apply_ai_tree_plan(&db, redo_plan(plan.clone(), &receipt))?;
+    assert_eq!(rows(&db, POSITIONS), applied);
+    assert_eq!(
+        redone["versions"][0]["version"].as_i64(),
+        undone["versions"][0]["version"]
+            .as_i64()
+            .map(|version| version + 1)
+    );
+
+    // 次の取り消しが鍵を変えない場合は、前の取り消しの鍵を残さない。
+    archive(&db, "second", json!("now"), "2026-08-13T01:02:30Z")?;
+    let mut again = undo_payload(&receipt, "undo-again");
+    again.expected_versions = serde_json::from_value(redone["versions"].clone())?;
+    let undone = undo_ai_tree_plan(&db, again)?;
+    let row = db.with_conn(|conn| select_tree_node(conn, "p1", "new"))?;
+    assert_eq!(row["sortOrder"], "a1");
+    let mut redo = redo_plan(plan, &receipt);
+    redo.request_id = "redo-again".to_owned();
+    redo.updates[0].base_version = undone["versions"][0]["version"].as_i64().unwrap();
+    apply_ai_tree_plan(&db, redo)?;
+    let row = db.with_conn(|conn| select_tree_node(conn, "p1", "new"))?;
+    assert_eq!(row["parentId"], "later");
+    assert_eq!(row["sortOrder"], "a1");
+    Ok(())
+}
+
+#[test]
+fn tree_order_redo_refuses_a_move_after_undo() -> anyhow::Result<()> {
+    for (parent, key) in [("chapter", "a3"), ("later", "a2")] {
+        let UndoneMove {
+            db, plan, receipt, ..
+        } = undo_move_to_an_occupied_key()?;
+        place(&db, "new", parent, key);
+        let sql = "SELECT * FROM tree_nodes ORDER BY id";
+        let before = rows(&db, sql);
+        let error = apply_ai_tree_plan(&db, redo_plan(plan, &receipt))
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with(PLACEMENT_CONFLICT), "{error}");
+        assert_eq!(rows(&db, sql), before);
+    }
+    Ok(())
+}
+
+#[test]
+fn tree_order_redo_without_a_recorded_undo_key_checks_the_original_key() -> anyhow::Result<()> {
+    let UndoneMove {
+        db, plan, receipt, ..
+    } = undo_move_to_an_occupied_key()?;
+    run_sql(
+        &db,
+        "UPDATE undo_journal SET after_json = json_remove(after_json, '$.restoredSortOrder')
+          WHERE id = 'move'",
+    );
+    let error = apply_ai_tree_plan(&db, redo_plan(plan, &receipt))
+        .unwrap_err()
+        .to_string();
+    assert!(error.starts_with(PLACEMENT_CONFLICT), "{error}");
+    Ok(())
+}
+
 #[test]
 fn tree_order_checks_plan_version_and_position_on_reopen() -> anyhow::Result<()> {
     let ws = tree_order_open::Workspace::new()?;
@@ -906,6 +1015,7 @@ fn tree_order_checks_plan_version_and_position_on_reopen() -> anyhow::Result<()>
         assert_ne!(row["sortOrder"], "a0");
         // 配置の照合は、版と内容の照合より先に拒否する。
         assert_refused_unchanged(db, undo.clone(), PLACEMENT_CONFLICT, "created", "SELECT 1");
+        let stale = undo.clone();
         undo.expected_versions[0].version = row["version"].as_i64().unwrap();
         run_sql(
             db,
@@ -913,6 +1023,18 @@ fn tree_order_checks_plan_version_and_position_on_reopen() -> anyhow::Result<()>
                 (SELECT version FROM tree_nodes WHERE id = 'created')) WHERE id = 'plan'",
         );
         assert_refused_unchanged(db, undo, PLACEMENT_CONFLICT, "created", "SELECT 1");
+        // 鍵が記録と同じで版だけが違う場合は、版の照合で拒否する。
+        run_sql(
+            db,
+            "UPDATE tree_nodes SET sort_order = 'a0' WHERE id = 'created'",
+        );
+        assert_refused_unchanged(
+            db,
+            stale,
+            ai_tree_plan_undo_guard::CONTENT_ADDED,
+            "changed version",
+            "SELECT 1",
+        );
         Ok(())
     })
 }
