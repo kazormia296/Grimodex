@@ -10,6 +10,7 @@
 |---|---|---|
 | DR-D4E1-1 | 取り込みは、承認済みの D4 候補から、既存の `foreshadow.aggregate` の create-new の operation へ、D4 専用の変換で渡す。既存の伏線への追加はしない（次の版）。 | 承認の主体は人の承認（human decision）だけとする。自動承認の候補は取り込まない（範囲外。統合へ確認）。承認の拒否（`NEX_D4_LINKS_APPROVAL_UNSUPPORTED`）は残す。 |
 | DR-D4E1-7 | 適用の経路は、既存の準備・適用の IPC（`narrative_extraction_prepare_commit` 系。人の renderer 経路で、現在は年表と Codex が使う）に、D4 の分岐として届く。AI・MCP の道具には、この IPC は無い（`electron/main` の道具の表で確認）。 | 変換の入力は、承認済みの版から Rust が決定的に作る。呼び手が渡す operation は受けない（一致を要求する形でも、受けない形でも、ここでは受けない形を採る）。kind の検査の分岐は、D4 の run・kind・schema の三つの組だけに限る（欄の有無では分けない）。 |
+| DR-D4E1-9 | 製品の経路から D4 の適用に届くか：届かない。D4 の提案（foreshadow.thread.review）を作る製品の呼び手が無く（resolveD4Candidates・buildD4ReviewEnvelope・runPlotReviewExtractionCore は定義と試験だけ、origin/master で確認）、links の無い D4 提案も製品では作られない。D4 の抽出を製品につなぐ本で、この答えを見直す。 | 承認の拒否（NEX_D4_LINKS_APPROVAL_UNSUPPORTED）は残す。 |
 | DR-D4E1-8 | 位置の扱い：封筒に位置の 2 数（本 B）がある時は、検証だけをする（探さない）。位置が無い封筒（旧い封筒、段落またぎ）は拒む。 | 位置の単位（UTF-16）が `CreatePayload` の要る単位と同じかを、実装の前に確かめる。違えば換算を入れる前に止めて知らせる。 |
 | DR-D4E1-2 | 取り込める候補の範囲：create-new、`blocked=false`、`confirmed=false`、setup の attribution は ai、role などは既定値。重要度は作らない。 | 範囲外の候補は、適用の前に拒む。 |
 | DR-D4E1-3 | 主の回収は、run の scope の場面順で最初のものにする。writer は主が 2 件以上なら拒む（本 A、既存）。 | 主の決め方は変換の側。writer は契約を変えない。 |
