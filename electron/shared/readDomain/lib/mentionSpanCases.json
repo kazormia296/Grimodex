@@ -12,7 +12,7 @@
   },
   {
     "input": "<p><span data-type=\"mention\" data-id=\"h\" <span class=\"a\">@secret-name</span></p>",
-    "expected": "<p></p>",
+    "expected": "<p>",
     "names": {},
     "hidden": {
       "h": "secret-name"

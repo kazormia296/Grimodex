@@ -55,7 +55,7 @@ it("keeps generated outside text and removes generated private names", () => {
       build: (name: string) =>
         `<span data-type="mention" data-id="h" <span>${name}</span>`,
       kept: "",
-      tail: true,
+      tail: false,
     },
     {
       build: (name: string) =>
@@ -189,9 +189,30 @@ it("属性値に < を含む言及は、どこで切っても名前を残さな�
 it.each([
   ['<span data-type="mention" data-id="h" <span class="a">秘密', "前[null]"],
   ['<span data-type="mention" data-id="h"><em>秘密</em>', "前[null]"],
+  ['<span data-type="mention" data-id="h" <b>秘密</b>後', "前[null]"],
+  ['<span data-type="mention" data-id="h" <b>秘密</b>', "前[null]"],
+  ['<span data-type="mention" data-id="h" </span>秘密</span>後', "前[null]"],
   [
-    '<span data-type="mention" data-id="h"><span data-x="<span ">内</span>秘密</span>',
+    '<span data-type="mention" data-id="h" <span class="a">秘密</span>残り</span>後',
     "前[null]",
+  ],
+  ['<span data-type="mention" data-label="秘密\n</p>後', "前[null]"],
+  [
+    '<span data-id="h"\ndata-type="mention" <b>秘密</b></p><p>後</p>',
+    "前[null]",
+  ],
+  ['<span data-label="a<span>b" data-type="mention" <b>秘密</b>後', "前[null]"],
+  [
+    '<span data-type="mention" data-label="x <span class="a">秘密</span>後',
+    "前[null]",
+  ],
+  [
+    '<span data-type="mention" data-id="h">秘密<span data-type="mention" <b></span>残り</span>後',
+    "前[null]",
+  ],
+  [
+    '<span data-type="mention" data-id="h"><span data-x="<span ">内</span>秘密</span>後',
+    "前[h]後",
   ],
   ['<span data-type="mention" data-id="h">伏\n秘密</span>', "前[h]"],
 ])("壊れた言及や改行を含む言及の名前を残さない: %j", (tail, expected) => {
@@ -211,4 +232,35 @@ it("空の言及から空文字の候補を作らない", () => {
   ]) {
     expect(mentionSearchSecrets(raw), raw).not.toContain("");
   }
+});
+
+it.each([
+  [
+    '<span data-label="a<span>秘密" data-type="mention" data-id="h">名</span>後',
+    "[h]後",
+  ],
+  [
+    '<span data-type="mention" data-id="h">伏<!-- </span> -->秘密</span>後',
+    "[h]後",
+  ],
+  ['<span data-type="mention" data-id="h">秘密</span>後\n次', "[h]後\n次"],
+  [
+    '<span data-type="other" data-type="mention">本文</span>後',
+    '<span data-type="other" data-type="mention">本文</span>後',
+  ],
+  ['<span data-type="mention" data-id="h" /><em>秘密</em></span>後', "[h]後"],
+  [
+    '<span data-type="mention" data-id="h">秘密</h2><p>後</p>',
+    "[null]</h2><p>後</p>",
+  ],
+])("読める言及は閉じタグまでを扱い、後ろを残す: %j", (raw, expected) => {
+  expect(replaceMentionSpansInHtml(raw, (id) => `[${id}]`)).toBe(expected);
+});
+
+it("上書きされた属性の値と見慣れない属性名も照合の候補にする", () => {
+  const raw =
+    '<span data-type="mention" data-id="h" data-label="甲" data-label="乙" 丙>名</span>';
+  expect(mentionSearchSecrets(raw)).toEqual(
+    expect.arrayContaining(["甲", "乙", "丙", "名"]),
+  );
 });

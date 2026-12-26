@@ -3,6 +3,8 @@ interface ParsedTag {
   name: string;
   closing: boolean;
   attrs: Map<string, string>;
+  /** 書かれた順の全部の属性。重複した名前の 2 つ目以降も持つ。 */
+  written: [string, string][];
 }
 
 function readTag(html: string, at: number): ParsedTag | null {
@@ -19,15 +21,16 @@ function readTag(html: string, at: number): ParsedTag | null {
     return null;
   const name = html.slice(start, i).toLowerCase();
   const attrs = new Map<string, string>();
+  const written: [string, string][] = [];
+  const tag = (end: number) => ({ end, name, closing, attrs, written });
   if (closing) {
     while (/\s/.test(html[i] ?? "")) i += 1;
-    return html[i] === ">" ? { end: i, name, closing, attrs } : null;
+    return html[i] === ">" ? tag(i) : null;
   }
   while (i < html.length) {
     while (/\s/.test(html[i] ?? "")) i += 1;
-    if (html[i] === ">") return { end: i, name, closing, attrs };
-    if (html[i] === "/" && html[i + 1] === ">")
-      return { end: i + 1, name, closing, attrs };
+    if (html[i] === ">") return tag(i);
+    if (html[i] === "/" && html[i + 1] === ">") return tag(i + 1);
     const keyStart = i;
     if (html[i] === "<") return null;
     while (i < html.length && !/[\s=/>]/.test(html[i]!)) i += 1;
@@ -41,28 +44,31 @@ function readTag(html: string, at: number): ParsedTag | null {
       const quote = html[i] === '"' || html[i] === "'" ? html[i++] : "";
       const valueStart = i;
       if (quote) {
-        while (i < html.length && html[i] !== quote) {
-          if (
-            html.slice(i, i + 5).toLowerCase() === "<span" &&
-            /[\s/>]/.test(html[i + 5] ?? "")
-          )
-            return null;
-          i += 1;
-        }
-        if (i >= html.length) return null;
+        i = html.indexOf(quote, i);
+        if (i < 0) return null;
         value = html.slice(valueStart, i++);
+        // `<` を含む値の引用符の直後が区切りでなければ、後ろのタグを飲んでいる。
+        if (value.includes("<") && !/[\s/>]/.test(html[i] ?? "")) return null;
       } else {
         while (i < html.length && !/[\s>]/.test(html[i]!)) i += 1;
         value = html.slice(valueStart, i);
       }
     }
-    attrs.set(key, value);
+    written.push([key, value]);
+    // HTML と同じく、重複した属性は先の値を使う。
+    if (!attrs.has(key)) attrs.set(key, value);
   }
   return null;
 }
 
 const BLOCK_TAGS = new Set([
   "p",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
   "div",
   "li",
   "blockquote",
@@ -89,7 +95,31 @@ function isBrokenSpan(html: string, at: number): boolean {
 }
 
 /**
- * 壊れた span として隠す範囲の終わり。次の `<`・改行・段落末まで。
+ * 開始タグが読めない言及か。引用符の外の次の span の開始までに言及の印があるかを見る。
+ */
+function isBrokenMention(html: string, at: number): boolean {
+  let quote = "";
+  let previous = "";
+  let end = at + 1;
+  for (; end < html.length; end += 1) {
+    const char = html[end]!;
+    if (quote) {
+      if (char !== quote) continue;
+      quote = "";
+    } else if (char === "<" && /^<span[\s/>]/i.test(html.slice(end, end + 6))) {
+      break;
+    } else if ((char === '"' || char === "'") && previous === "=") {
+      quote = char;
+    }
+    if (!/\s/.test(char)) previous = char;
+  }
+  return /^<span[\s\S]*?[\s/"']data-type\s*=\s*["']?mention(?![\w-])/i.test(
+    html.slice(at, end),
+  );
+}
+
+/**
+ * 言及でない壊れた span として除く範囲の終わり。次の `<`・改行・段落末まで。
  * 属性値の引用符の中の `<` は名前の一部であり得るので、span の開始と段落末だけで止める。
  */
 function brokenSpanEnd(html: string, at: number): number {
@@ -115,37 +145,87 @@ function brokenSpanEnd(html: string, at: number): number {
   return html.length;
 }
 
+interface MentionEnd {
+  close: { start: number; end: number } | null;
+  cut: number;
+}
+
 /**
  * 言及の閉じタグを段落内で探す。無ければ `cut`（最初の改行か段落末）までを隠す。
+ * 中に開始タグが読めない言及があれば末尾まで隠す。
+ * 中で開く span の結果も同じ走査で求め、同じ範囲を読み直さない。
  */
-function findMentionEnd(
-  html: string,
-  from: number,
-): { close: { start: number; end: number } | null; cut: number } {
-  let depth = 1;
-  let cut = -1;
-  let i = from;
-  for (; i < html.length; i += 1) {
-    if (html[i] === "\n" || html[i] === "\r") {
-      if (cut < 0) cut = i;
-      continue;
+function mentionEndFinder(html: string): (from: number) => MentionEnd {
+  const found = new Map<number, MentionEnd>();
+  let commentCloses = true;
+  return (from) => {
+    const known = found.get(from);
+    if (known) return known;
+    const open = [{ from, cut: -1 }];
+    let brokenAt = -1;
+    let i = from;
+    for (; i < html.length; i += 1) {
+      if (html[i] === "\n" || html[i] === "\r") {
+        // 改行がまだ無い span は、後から開いた側にまとまっている。
+        for (let k = open.length - 1; k >= 0 && open[k]!.cut < 0; k -= 1) {
+          if (brokenAt < open[k]!.from) open[k]!.cut = i;
+        }
+        continue;
+      }
+      if (html[i] !== "<") continue;
+      if (commentCloses && html.startsWith("<!--", i)) {
+        const end = html.indexOf("-->", i + 2);
+        if (end >= 0) {
+          i = end + 2;
+          continue;
+        }
+        commentCloses = false;
+      }
+      const tag = readTag(html, i);
+      if (!tag) {
+        // 壊れた内側の span も深さに数え、外側を早く閉じない。
+        if (/^<span[\s/]/i.test(html.slice(i, i + 6))) {
+          if (isBrokenMention(html, i)) brokenAt = i;
+          open.push({ from: i + 1, cut: -1 });
+        }
+        continue;
+      }
+      if (isBlockEnd(tag)) break;
+      if (tag.name === "span") {
+        if (!tag.closing) {
+          open.push({ from: tag.end + 1, cut: -1 });
+        } else {
+          const span = open.pop()!;
+          found.set(
+            span.from,
+            brokenAt >= span.from
+              ? { close: null, cut: html.length }
+              : { close: { start: i, end: tag.end }, cut: i },
+          );
+          if (!open.length) return found.get(from)!;
+        }
+      }
+      i = tag.end;
     }
-    if (html[i] !== "<") continue;
-    const tag = readTag(html, i);
-    if (!tag) {
-      // 壊れた内側の span も深さに数え、外側を早く閉じない。
-      if (/^<span[\s/]/i.test(html.slice(i, i + 6))) depth += 1;
-      continue;
+    const end = Math.min(i, html.length);
+    for (const span of open) {
+      const cut =
+        span.cut >= 0 ? span.cut : brokenAt >= span.from ? html.length : end;
+      found.set(span.from, { close: null, cut });
     }
-    if (isBlockEnd(tag)) break;
-    if (tag.name === "span") {
-      depth += tag.closing ? -1 : 1;
-      if (depth === 0) return { close: { start: i, end: tag.end }, cut: i };
-    }
-    i = tag.end;
-  }
-  return { close: null, cut: cut < 0 ? Math.min(i, html.length) : cut };
+    return found.get(from)!;
+  };
 }
+
+/** 言及の照合に使わない、編集画面が書く属性の名前。 */
+const MARKUP_ATTRS = new Set([
+  "class",
+  "data-type",
+  "data-id",
+  "data-label",
+  "data-kind",
+  "data-mention-suggestion-char",
+]);
 
 export function escapeHtmlText(text: string): string {
   return text
@@ -184,6 +264,7 @@ export function replaceMentionSpansInHtml(
   onHidden?: (value: string) => void,
 ): string {
   const dropped: boolean[] = [];
+  const findMentionEnd = mentionEndFinder(html);
   let output = "";
   let from = 0;
   const replace = (start: number, end: number, text: string) => {
@@ -193,39 +274,28 @@ export function replaceMentionSpansInHtml(
   for (let i = 0; i < html.length; i += 1) {
     if (html[i] !== "<") continue;
     const tag = readTag(html, i);
-    let bodyStart: number;
-    let id: string | null = null;
-    let codex = true;
     if (!tag) {
       if (!isBrokenSpan(html, i)) {
         if (options?.escapeTextLt) replace(i, i + 1, "&lt;");
         continue;
       }
-      const end = brokenSpanEnd(html, i);
-      const fragment = html.slice(i, end);
-      onHidden?.(fragment);
-      const mention =
-        /^<span[\s\S]*?[\s/"']data-type\s*=\s*["']?mention(?![\w-])/i.test(
-          fragment,
-        );
-      const nested = mention ? readTag(html, end) : null;
-      if (nested?.name !== "span" || nested.closing) {
-        replace(i, end, mention ? mentionText(null) : "");
-        i = end - 1;
-        continue;
+      if (isBrokenMention(html, i)) {
+        // 言及の終わりを決められないため、ここから末尾まで隠す。
+        onHidden?.(html.slice(i));
+        replace(i, html.length, mentionText(null));
+        break;
       }
-      for (const value of nested.attrs.values()) onHidden?.(value);
-      bodyStart = nested.end + 1;
-    } else if (
-      tag.name === "span" &&
-      !tag.closing &&
-      tag.attrs.get("data-type") === "mention"
+      const end = brokenSpanEnd(html, i);
+      onHidden?.(html.slice(i, end));
+      replace(i, end, "");
+      i = end - 1;
+      continue;
+    }
+    if (
+      tag.name !== "span" ||
+      tag.closing ||
+      tag.attrs.get("data-type") !== "mention"
     ) {
-      for (const value of tag.attrs.values()) onHidden?.(value);
-      bodyStart = tag.end + 1;
-      id = tag.attrs.get("data-id") || null;
-      codex = (tag.attrs.get("data-kind") ?? "codex") === "codex";
-    } else {
       if (tag.name === "span" && !tag.closing) {
         const drop =
           !!options?.dropSemanticLinks &&
@@ -238,7 +308,14 @@ export function replaceMentionSpansInHtml(
       i = tag.end;
       continue;
     }
-    const { close, cut } = findMentionEnd(html, bodyStart);
+    for (const [key, value] of tag.written) {
+      if (!MARKUP_ATTRS.has(key)) onHidden?.(key);
+      onHidden?.(value);
+    }
+    const bodyStart = tag.end + 1;
+    const id = tag.attrs.get("data-id") || null;
+    const codex = (tag.attrs.get("data-kind") ?? "codex") === "codex";
+    const { close, cut } = findMentionEnd(bodyStart);
     onHidden?.(html.slice(bodyStart, cut));
     const end = close ? close.end + 1 : cut;
     if (!close) replace(i, end, mentionText(null));
