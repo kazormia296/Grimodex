@@ -20,6 +20,13 @@ import schemaContract from "@/db/generated/schema-contract.json";
 import protectedWriterPolicy from "../../policies/narrative/protected-writers.json";
 import { CHRONICLE_EVENT_DATE_REQUIRED } from "@/../electron/shared/chronicleEventDate";
 import { nextEventOrdinal } from "@/features/chronicle/chronicleTime";
+import { parseSourceUri } from "@/features/external-mount/sourceUri";
+import {
+  cmpKeys,
+  generateKeyBetween,
+  generateNKeysBetween,
+} from "@/features/tree/fractionalIndex";
+import { instantFrom } from "./time";
 import {
   resolveActiveOpenaiCompatibleEndpoint,
   type AiProvider,
@@ -24741,19 +24748,21 @@ export async function createBrowserMock(
     capturedTail: { sequence: number; hash: string };
   }
 
-  async function prepareBrowserTrackedChangeEvent(input: {
-    eventUid: string;
-    projectId: string;
-    sceneId: string | null;
-    domain: string;
-    opType: string;
-    entityType: string | null;
-    entityId: string | null;
-    payload: string;
-    sessionId: string;
-    timestamp: number;
-  }): Promise<PreparedBrowserTrackedChangeEvent> {
-    const capturedTail = readTimelapseTail(input.projectId);
+  async function prepareBrowserTrackedChangeEvent(
+    input: {
+      eventUid: string;
+      projectId: string;
+      sceneId: string | null;
+      domain: string;
+      opType: string;
+      entityType: string | null;
+      entityId: string | null;
+      payload: string;
+      sessionId: string;
+      timestamp: number;
+    },
+    capturedTail = readTimelapseTail(input.projectId),
+  ): Promise<PreparedBrowserTrackedChangeEvent> {
     const sequence = capturedTail.sequence + 1;
     const hash = bytesToHex(
       await computeEventHash({
@@ -27299,6 +27308,87 @@ export async function createBrowserMock(
     });
   }
 
+  function browserMountOrder(
+    projectId: string,
+    rootId: string,
+    markerId: string,
+  ) {
+    const rows = queryAll(
+      `SELECT id, parent_id, sort_order, id=? AS marker,
+              id<>? AND instr(source_uri,?)=1 AS member
+         FROM tree_nodes WHERE project_id=? ORDER BY rowid`,
+      [markerId, markerId, `external-root://${rootId}/`, projectId],
+    );
+    const groups = new Map<SqlValue, typeof rows>();
+    for (const row of rows) {
+      const group = groups.get(row.parent_id) ?? [];
+      group.push(row);
+      groups.set(row.parent_id, group);
+    }
+    const order: [string, string][] = [];
+    for (const siblings of groups.values()) {
+      // 印の章は、同じ親の別の項目と同じ鍵の時だけ採番し直す。
+      const marker = siblings.find((row) => row.marker);
+      if (
+        marker &&
+        siblings.some(
+          (row) =>
+            !row.marker && !row.member && row.sort_order === marker.sort_order,
+        )
+      )
+        marker.member = 1;
+      if (!siblings.some((row) => row.member)) continue;
+      siblings.sort((a, b) =>
+        cmpKeys(String(a.sort_order), String(b.sort_order)),
+      );
+      let left: string | null = null;
+      const pending: string[] = [];
+      const assign = (right: string | null) => {
+        if (right !== null && left === right) return;
+        const keys = generateNKeysBetween(left, right, pending.length);
+        pending.forEach((id, i) => order.push([id, keys[i]]));
+        pending.length = 0;
+        left = right;
+      };
+      for (const row of siblings) {
+        if (row.member) pending.push(String(row.id));
+        else {
+          const key = String(row.sort_order);
+          if (!/^[A-Za-z0-9]+$/.test(key)) continue;
+          try {
+            generateKeyBetween(key, null);
+          } catch {
+            // ファイル名や旧形式のキーは区間の境界にはしない。
+            continue;
+          }
+          assign(key);
+        }
+      }
+      assign(null);
+    }
+    return order;
+  }
+
+  function removeBrowserMountSetting(projectId: string, rootId: string) {
+    const setting = queryOne(
+      "SELECT value FROM project_settings WHERE project_id=? AND key='external.roots'",
+      [projectId],
+    );
+    const roots: unknown = JSON.parse(String(setting?.value));
+    if (!Array.isArray(roots)) throw new Error("Invalid external roots");
+    const remaining = roots.filter(
+      (root) => !isRecord(root) || root.id !== rootId,
+    );
+    if (remaining.length === roots.length)
+      throw new Error("Mount not registered");
+    db.run(
+      "UPDATE project_settings SET value=? WHERE project_id=? AND key='external.roots'",
+      [JSON.stringify(remaining), projectId],
+    );
+    if (db.getRowsModified() !== 1)
+      throw new Error("Mount setting not updated");
+  }
+
   async function handleCanonicalTreeNodePatch(
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
@@ -27378,7 +27468,46 @@ export async function createBrowserMock(
         throw new Error(`${command}: ${key} must be a string or null`);
       }
     }
-    const journalId = identity.undoJournalId ?? identity.requestId;
+    // sourceUri を null にする patch は 2 形だけ。解除は結び付きの 3 欄、
+    // 印の章でない行の通常の書込みは配置を足した 5 欄。どちらも結び付きの
+    // 3 欄は null に限り、sourceUri の空文字は受け付けない。
+    if (patch.sourceUri === "") throw new Error("Invalid mount detach patch");
+    const clearsSource = patch.sourceUri === null;
+    const detach =
+      clearsSource &&
+      Object.keys(patch).every((key) =>
+        ["sourceUri", "sourceMtime", "archivedAt"].includes(key),
+      );
+    if (
+      detach &&
+      (identity.origin !== "human" ||
+        payload.authorityRoute !== "human-direct" ||
+        Object.keys(patch).length !== 3 ||
+        patch.sourceMtime !== null ||
+        patch.archivedAt !== null ||
+        payload.bumpVersion ||
+        payload.baseVersion !== undefined ||
+        payload.changeEvent !== undefined ||
+        payload.sourceDomain !== undefined ||
+        payload.opType !== undefined)
+    )
+      throw new Error("Invalid mount detach patch");
+    const unbindPlacement = clearsSource && !detach;
+    if (
+      unbindPlacement &&
+      (identity.origin !== "human" ||
+        payload.authorityRoute !== "human-direct" ||
+        Object.keys(patch).length !== 5 ||
+        !["parentId", "sortOrder"].every((key) => Object.hasOwn(patch, key)) ||
+        patch.sourceMtime !== null ||
+        patch.archivedAt !== null ||
+        payload.bumpVersion ||
+        payload.baseVersion !== undefined ||
+        payload.changeEvent !== undefined ||
+        payload.sourceDomain !== undefined ||
+        payload.opType !== undefined)
+    )
+      throw new Error("Invalid mount detach patch");
     return withAppendLedgerLock(async () => {
       const requestHash = await browserCanonicalWriteFingerprint(
         command,
@@ -27403,35 +27532,117 @@ export async function createBrowserMock(
         : payload.changeEvent
           ? "scene.content_update"
           : "tree.node.patch";
-      const timestamp =
-        isRecord(payload.changeEvent) &&
-        typeof payload.changeEvent.timestamp === "number"
-          ? payload.changeEvent.timestamp
-          : Date.parse(updatedAt) || Date.now();
-      const preparedEvent = await prepareBrowserTrackedChangeEvent({
-        eventUid: identity.eventUid,
-        projectId: identity.projectId,
-        sceneId: before.nodeType === "scene" ? nodeId : null,
-        domain: isRestore
-          ? "revision"
-          : payload.changeEvent
-            ? "editor"
-            : "tree",
-        opType: sourceDomain,
-        entityType: payload.changeEvent ? "tree_batch" : "tree_node",
-        entityId: nodeId,
-        payload: JSON.stringify(
-          payload.canonicalPayload ?? {
-            fields: Object.keys(patch).sort(),
-            before,
-            after: patch,
+      const source =
+        clearsSource && typeof before.sourceUri === "string"
+          ? parseSourceUri(before.sourceUri)
+          : null;
+      const isMarker =
+        before.nodeType === "folder" && source?.relPath === ".mount";
+      if (detach && !isMarker) throw new Error("Mount folder not found");
+      // 印の章の結び付きは、解除の形でだけ外せる。
+      if (!detach && isMarker) throw new Error("Invalid mount detach patch");
+      const memberOrder = () =>
+        detach && source
+          ? browserMountOrder(identity.projectId, source.rootId, nodeId)
+          : [];
+      const prepare = async (
+        id: string,
+        row: Record<string, unknown>,
+        writer: BrowserCanonicalWriteIdentity,
+        tail?: PreparedBrowserTrackedChangeEvent,
+        sortOrder?: string,
+      ) => {
+        const changes = sortOrder ? { ...patch, sortOrder } : patch;
+        let at = updatedAt;
+        if (detach && row.nodeType === "scene") {
+          const current = instantFrom(String(row.updatedAt));
+          const requested = instantFrom(at);
+          if (!requested) throw new Error("Invalid updatedAt");
+          if (
+            current &&
+            current.epochNanoseconds >= requested.epochNanoseconds
+          ) {
+            at = current.add({ nanoseconds: 1 }).toString();
+          }
+        }
+        const fields = Object.keys(changes).sort();
+        const audit = detach
+          ? {
+              fields,
+              before: Object.fromEntries(fields.map((key) => [key, row[key]])),
+              after: changes,
+            }
+          : (payload.canonicalPayload ?? { fields, before: row, after: patch });
+        const preparedEvent = await prepareBrowserTrackedChangeEvent(
+          {
+            eventUid: writer.eventUid,
+            projectId: writer.projectId,
+            sceneId: row.nodeType === "scene" ? id : null,
+            domain: isRestore
+              ? "revision"
+              : payload.changeEvent
+                ? "editor"
+                : "tree",
+            opType: sourceDomain,
+            entityType: payload.changeEvent ? "tree_batch" : "tree_node",
+            entityId: id,
+            payload: JSON.stringify(audit),
+            sessionId: writer.sessionId,
+            timestamp:
+              isRecord(payload.changeEvent) &&
+              typeof payload.changeEvent.timestamp === "number"
+                ? payload.changeEvent.timestamp
+                : Date.parse(at) || Date.now(),
           },
-        ),
-        sessionId: identity.sessionId,
-        timestamp,
-      });
-      db.run("BEGIN IMMEDIATE");
-      try {
+          tail && { sequence: tail.sequence, hash: tail.hash },
+        );
+        return {
+          nodeId: id,
+          before: row,
+          identity: writer,
+          updatedAt: at,
+          patch: changes,
+          preparedEvent,
+        };
+      };
+      // ハッシュ計算中は取引を開かず、確定時に対象の集合と各行を再照合する。
+      const order = memberOrder();
+      const marker = await prepare(
+        nodeId,
+        before,
+        identity,
+        undefined,
+        order.find(([id]) => id === nodeId)?.[1],
+      );
+      const members = [];
+      let tail = marker.preparedEvent;
+      for (const [id, sortOrder] of order) {
+        if (id === nodeId) continue;
+        const row = browserTreeNodeRow(id, identity.projectId);
+        if (!row) throw new Error("Mount member not found");
+        const member = await prepare(
+          id,
+          row,
+          {
+            ...identity,
+            requestId: crypto.randomUUID(),
+            eventUid: crypto.randomUUID(),
+          },
+          tail,
+          sortOrder,
+        );
+        members.push(member);
+        tail = member.preparedEvent;
+      }
+      const apply = ({
+        nodeId,
+        before,
+        identity,
+        updatedAt,
+        patch,
+        preparedEvent,
+      }: typeof marker) => {
+        const journalId = identity.undoJournalId ?? identity.requestId;
         const current = browserTreeNodeRow(nodeId, identity.projectId);
         if (!current || JSON.stringify(current) !== JSON.stringify(before)) {
           throw new Error(`tree node '${nodeId}' changed before patch`);
@@ -27556,11 +27767,37 @@ export async function createBrowserMock(
             },
           ],
         });
-        const response = browserTreeWriteResponse(row, {
+        return browserTreeWriteResponse(row, {
           changeEventUid: identity.eventUid,
           maintenanceTransactionId,
           undoJournalId: journalId,
         });
+      };
+      db.run("BEGIN IMMEDIATE");
+      try {
+        if (source && JSON.stringify(order) !== JSON.stringify(memberOrder())) {
+          throw new Error("Mount members changed before patch");
+        }
+        const response = apply(marker);
+        const stickyKeys = new Map<string, string>();
+        const moveFileStickies = (stickyNodeId: string) => {
+          const id = encodeURIComponent(stickyNodeId);
+          const from = `tree:file:${id}`;
+          const to = `tree:database:${id}`;
+          db.run(
+            `UPDATE editor_stickies SET document_key=?
+            WHERE project_id=? AND tree_node_id=? AND document_key=?`,
+            [to, identity.projectId, stickyNodeId, from],
+          );
+          stickyKeys.set(from, to);
+        };
+        if (unbindPlacement) moveFileStickies(nodeId);
+        for (const member of members) {
+          apply(member);
+          moveFileStickies(member.nodeId);
+        }
+        if (detach && source)
+          removeBrowserMountSetting(identity.projectId, source.rootId);
         insertBrowserCanonicalWriteReceipt({
           domain: command,
           identity,
@@ -27569,6 +27806,11 @@ export async function createBrowserMock(
           now: updatedAt,
         });
         db.run("COMMIT");
+        for (const sticky of editorStickyRows.values()) {
+          const key = stickyKeys.get(sticky.documentKey);
+          if (key && sticky.projectId === identity.projectId)
+            sticky.documentKey = key;
+        }
         options.onDatabaseDirty?.();
         return response;
       } catch (error) {
