@@ -361,6 +361,8 @@ pub struct StartPostEffectRunArgs {
     endpoint_id_override: Option<String>,
     prompt_version: String,
     input_hash: String,
+    #[serde(default)]
+    source_guard: Option<SqliteSourceRevisionGuard>,
     /// JSON array of CodexPayloadEntry (consistency のみ; intra では空 JSON array を渡す)
     codex_payload_json: String,
     scene_text: String,
@@ -6349,6 +6351,12 @@ where
         )
         .into());
     }
+    if args.source_guard.is_some() {
+        return Err(anyhow::anyhow!(
+            "source_guard is only supported for impact_review or multi consistency"
+        )
+        .into());
+    }
     let supported = matches!(
         effect_type,
         "consistency"
@@ -6713,8 +6721,13 @@ where
     if effect_type == "impact_review" && args.source_guard.is_none() {
         return Err(anyhow::anyhow!("source_guard is required for impact_review").into());
     }
-    if effect_type != "impact_review" && args.source_guard.is_some() {
-        return Err(anyhow::anyhow!("source_guard is only supported for impact_review").into());
+    let guarded_consistency_scope = effect_type == "consistency"
+        && matches!(args.scope_type.as_str(), "folder" | "project");
+    if effect_type != "impact_review" && !guarded_consistency_scope && args.source_guard.is_some() {
+        return Err(anyhow::anyhow!(
+            "source_guard is only supported for impact_review or multi consistency"
+        )
+        .into());
     }
     if effect_type == "impact_review" && args.prompt_version != IMPACT_REVIEW_PROMPT_VERSION {
         tracing::warn!(
@@ -6730,8 +6743,8 @@ where
     // AI開始のいずれよりも前に同期rejectする。
     ensure_multi_scenes_belong_to_project(&runtime, &args.project_id, &args.scenes)?;
 
-    // 影響確認の基準は source_guard の照合より先に揃える。
-    let impact_baseline = if effect_type == "impact_review" {
+    // Guarded post-effect inputs are read before source_guard acceptance.
+    let impact_baseline = if args.source_guard.is_some() {
         read_codex_visibility(&runtime, &args.project_id)
     } else {
         Ok(CodexVisibility::default())
@@ -7170,6 +7183,7 @@ mod runtime_contract_tests {
             endpoint_id_override: None,
             prompt_version: REVIEW_PROMPT_VERSION.to_string(),
             input_hash: input_hash.to_string(),
+            source_guard: None,
             codex_payload_json: "[]".to_string(),
             scene_text: "本文".to_string(),
             system_prompt: "review".to_string(),
@@ -7482,7 +7496,121 @@ mod runtime_contract_tests {
 
         assert!(error
             .to_string()
-            .contains("only supported for impact_review"));
+            .contains("only supported for impact_review or multi consistency"));
+        assert_eq!(run_count(&runtime), 0);
+        assert_eq!(ai.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn source_guard_is_accepted_for_project_consistency_multi_run() {
+        let runtime = current_schema_runtime();
+        let mut args = multi_args("scene-own");
+        args.effect_type = "consistency".to_string();
+        args.scope_type = "project".to_string();
+        args.source_guard = Some(source_guard(runtime.db.db()));
+
+        let outcome = ensure_post_effect_run(
+            &runtime,
+            PROJECT,
+            "consistency",
+            "project",
+            None,
+            "audit-model",
+            "consistency_v1.4",
+            "consistency-guard-match",
+            args.source_guard.as_ref(),
+        )
+        .expect("matching consistency guard is accepted");
+
+        assert!(matches!(outcome, EnsureRunOutcome::Created(_)));
+        assert_eq!(run_count(&runtime), 1);
+    }
+
+    #[tokio::test]
+    async fn source_guard_is_accepted_for_folder_consistency_multi_run() {
+        let runtime = current_schema_runtime();
+        let mut args = multi_args("scene-own");
+        args.effect_type = "consistency".to_string();
+        args.scope_type = "folder".to_string();
+        args.scope_target_id = Some("scene-own".to_string());
+        args.source_guard = Some(source_guard(runtime.db.db()));
+
+        let outcome = ensure_post_effect_run(
+            &runtime,
+            PROJECT,
+            "consistency",
+            "folder",
+            args.scope_target_id.as_deref(),
+            "audit-model",
+            "consistency_v1.4",
+            "folder-consistency-guard-match",
+            args.source_guard.as_ref(),
+        )
+        .expect("matching folder consistency guard is accepted");
+
+        assert!(matches!(outcome, EnsureRunOutcome::Created(_)));
+        assert_eq!(run_count(&runtime), 1);
+    }
+
+    #[tokio::test]
+    async fn source_guard_is_rejected_for_single_consistency_run() {
+        let runtime = current_schema_runtime();
+        let ai = FakeAi::default();
+        let mut args = single_args("scene-own", "single-guard");
+        args.effect_type = "consistency".to_string();
+        args.source_guard = Some(source_guard(runtime.db.db()));
+
+        let error = start_post_effect_run(runtime.clone(), ai.clone(), args)
+            .await
+            .expect_err("single consistency cannot use a source guard");
+
+        assert!(error.to_string().contains("only supported"));
+        assert_eq!(run_count(&runtime), 0);
+        assert_eq!(ai.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn stale_source_guard_rejects_project_consistency_before_run_creation() {
+        let runtime = current_schema_runtime();
+        let ai = FakeAi::default();
+        let guard = source_guard(runtime.db.db());
+        runtime
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE projects SET title = 'changed' WHERE id = ?",
+                    &[Value::String(PROJECT.to_string())],
+                    "run",
+                )?;
+                Ok(())
+            })
+            .expect("mutate source");
+        let mut args = multi_args("scene-own");
+        args.effect_type = "consistency".to_string();
+        args.source_guard = Some(guard);
+
+        let error = start_post_effect_run_multi(runtime.clone(), ai.clone(), args)
+            .await
+            .expect_err("stale project consistency guard must be rejected");
+
+        assert!(error.to_string().contains(IMPACT_SOURCE_CHANGED_MARKER));
+        assert_eq!(run_count(&runtime), 0);
+        assert_eq!(ai.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn source_guard_is_rejected_for_scene_consistency_multi_run() {
+        let runtime = current_schema_runtime();
+        let ai = FakeAi::default();
+        let mut args = multi_args("scene-own");
+        args.effect_type = "consistency".to_string();
+        args.scope_type = "scene".to_string();
+        args.source_guard = Some(source_guard(runtime.db.db()));
+
+        let error = start_post_effect_run_multi(runtime.clone(), ai.clone(), args)
+            .await
+            .expect_err("scene consistency cannot use a source guard");
+
+        assert!(error.to_string().contains("only supported"));
         assert_eq!(run_count(&runtime), 0);
         assert_eq!(ai.calls.load(Ordering::SeqCst), 0);
     }

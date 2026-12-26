@@ -14350,6 +14350,26 @@ describe("Post-effect Phase 3d コマンド", () => {
     ).toHaveLength(1);
   });
 
+  it("start_post_effect_run は consistency source_guard を native 呼出し前に拒否する", async () => {
+    const { backend, methods } = makeBackend();
+    const env = await dispatchInvoke(
+      "start_post_effect_run",
+      startArgs({
+        ...singleArgs,
+        effect_type: "consistency",
+        source_guard: {
+          kind: "sqlite_write_clock_v1",
+          expected_lineage: "5c469be051e34f31a95e0bf457806c56",
+          expected_seq: "42",
+        },
+      }),
+      { backend, shell: noShell, secrets: secrets(null) },
+    );
+
+    expect(env.ok).toBe(false);
+    expect(methods.startPostEffectRun).not.toHaveBeenCalled();
+  });
+
   it("start_post_effect_run は Native へ渡す caller identity を outer main binding から再投影する", async () => {
     const { backend, methods } = makeBackend();
     const issued = {
@@ -14415,32 +14435,35 @@ describe("Post-effect Phase 3d コマンド", () => {
     ).toHaveLength(1);
   });
 
-  it("start_post_effect_run_multi は Impact Review の SQLite source_guard をそのまま保持する", async () => {
-    const { backend, methods } = makeBackend();
-    const guardedArgs = {
-      ...multiArgs,
-      effect_type: "impact_review",
-      source_guard: {
-        kind: "sqlite_write_clock_v1",
-        expected_lineage: "5c469be051e34f31a95e0bf457806c56",
-        expected_seq: "42",
-      },
-    };
+  it.each(["impact_review", "consistency"] as const)(
+    "start_post_effect_run_multi は %s の SQLite source_guard をそのまま保持する",
+    async (effectType) => {
+      const { backend, methods } = makeBackend();
+      const guardedArgs = {
+        ...multiArgs,
+        effect_type: effectType,
+        source_guard: {
+          kind: "sqlite_write_clock_v1",
+          expected_lineage: "5c469be051e34f31a95e0bf457806c56",
+          expected_seq: "42",
+        },
+      };
 
-    const env = await dispatchInvoke(
-      "start_post_effect_run_multi",
-      startArgs(guardedArgs),
-      { backend, shell: noShell, secrets: secrets(null) },
-    );
+      const env = await dispatchInvoke(
+        "start_post_effect_run_multi",
+        startArgs(guardedArgs),
+        { backend, shell: noShell, secrets: secrets(null) },
+      );
 
-    expect(env.ok).toBe(true);
-    expect(methods.startPostEffectRunMulti).toHaveBeenCalledWith(
-      scopedNativeArgs(guardedArgs),
-      expect.any(Object),
-      null,
-      null,
-    );
-  });
+      expect(env.ok).toBe(true);
+      expect(methods.startPostEffectRunMulti).toHaveBeenCalledWith(
+        scopedNativeArgs(guardedArgs),
+        expect.any(Object),
+        null,
+        null,
+      );
+    },
+  );
 
   it.each([
     ["missing", undefined, "impact_review"],

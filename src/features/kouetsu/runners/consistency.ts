@@ -8,12 +8,15 @@
  */
 
 import { d2aFailureText } from "@/lib/d2aFailureText";
+import i18next from "i18next";
 import { loadPostEffectPrompts } from "@/prompts/index";
 import { resolveRoleSendOverride } from "@/features/chat/modelRouting";
 import { appendKouetsuGuidance } from "@/features/post-effect/customInstruction";
+import type { StartPostEffectRunMultiRequest } from "@/features/post-effect/types";
 import { flushPendingSceneSaves } from "@/features/post-effect/api";
 import {
   buildMultiPayload,
+  getSqliteSourceRevision,
   buildConsistencyPayload,
   buildIntraPayload,
   CONSISTENCY_PROMPT_VERSION,
@@ -32,6 +35,13 @@ import {
   type KouetsuRunOutcome,
   type KouetsuRunScope,
 } from "./shared";
+
+class ConsistencySourceChangedError extends Error {
+  constructor() {
+    super(i18next.t("codex.impactCheck.sourceChanged"));
+    this.name = "ConsistencySourceChangedError";
+  }
+}
 
 export interface ConsistencyRunResult {
   codex: KouetsuRunOutcome;
@@ -152,26 +162,46 @@ export async function runConsistencyCheck(
       isCodex ? codexRoute : undefined,
     );
     if (payload.scenes.length === 0) return SKIPPED;
-    return launchMulti(
-      {
-        project_id: projectId,
-        effect_type: effect,
-        scope_type: scopeType,
-        scope_target_id: scopeTargetId,
-        model: effModel,
-        ...(isCodex ? codexOverrides : {}),
-        prompt_version: isCodex
-          ? CONSISTENCY_PROMPT_VERSION
-          : INTRA_CONSISTENCY_PROMPT_VERSION,
-        input_hash: payload.inputHash,
-        scenes: payload.scenes,
-        system_prompt: appendKouetsuGuidance(
-          isCodex ? catalog.consistencySystem : catalog.intraSystem,
+    const request: StartPostEffectRunMultiRequest = {
+      project_id: projectId,
+      effect_type: effect,
+      scope_type: scopeType,
+      scope_target_id: scopeTargetId,
+      model: effModel,
+      ...(isCodex ? codexOverrides : {}),
+      prompt_version: isCodex
+        ? CONSISTENCY_PROMPT_VERSION
+        : INTRA_CONSISTENCY_PROMPT_VERSION,
+      input_hash: payload.inputHash,
+      scenes: payload.scenes,
+      system_prompt: appendKouetsuGuidance(
+        isCodex ? catalog.consistencySystem : catalog.intraSystem,
+        customKouetsu,
+      ),
+    };
+    if (!isCodex) return launchMulti(request, hooks);
+    return launchMulti(request, {
+      ...hooks,
+      beforeStart: async () => {
+        await hooks?.beforeStart?.();
+        const sourceRevision = await getSqliteSourceRevision();
+        const finalPayload = await buildMultiPayload(
+          projectId,
+          scopeType,
+          scopeTargetId,
+          effModel,
+          effect,
           customKouetsu,
-        ),
+          codexRoute,
+        );
+        if (
+          JSON.stringify(finalPayload.scenes) !== JSON.stringify(payload.scenes)
+        ) {
+          throw new ConsistencySourceChangedError();
+        }
+        request.source_guard = sourceRevision;
       },
-      hooks,
-    );
+    });
   };
 
   const [codex, intra] = await Promise.all([
