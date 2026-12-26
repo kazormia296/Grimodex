@@ -14,11 +14,18 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { CodexSnapshot } from "./diff";
 import type { CodexSnapshotResult } from "./snapshot";
+import { usePhaseStore } from "@/features/codex/phaseStore";
 
 // --- module mocks ---------------------------------------------------------
 vi.mock("./snapshot", () => ({ buildCodexSnapshot: vi.fn() }));
 vi.mock("./baseline", () => ({ getBaseline: vi.fn(), saveBaseline: vi.fn() }));
 vi.mock("./narrowing", () => ({ narrowCandidateScenes: vi.fn() }));
+vi.mock("@/features/codex/phaseApi", () => ({
+  listPhasesByEntry: vi.fn(
+    async (entryId: string) =>
+      usePhaseStore.getState().phasesByEntry[entryId] ?? [],
+  ),
+}));
 vi.mock("@/features/codex/context/codexHiddenFromAi", () => ({
   visibleCodexForAi: vi.fn(),
 }));
@@ -354,7 +361,7 @@ describe("非制限の run（AI に渡る payload の固定）", () => {
       endpoint_id_override: null,
       prompt_version: "impact_review_v1.1",
       input_hash:
-        "3d9e7c18ac75a685886549e14febdc22d937a4255b4c74350019f3fc54cae3eb",
+        "d6b09054579427a4bd195286ed49c188324ff177a4dd5935a9ececd858581083",
       source_guard: sourceRevision,
       scenes: [
         {

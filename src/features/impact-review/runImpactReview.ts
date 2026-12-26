@@ -37,6 +37,7 @@ import {
 import { buildCodexSnapshot, type CodexSnapshotResult } from "./snapshot";
 import { getBaseline, saveBaseline } from "./baseline";
 import { narrowCandidateScenes, type SceneCandidate } from "./narrowing";
+import { listPhasesByEntry } from "@/features/codex/phaseApi";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import {
   readAiPhaseModeValue,
@@ -168,7 +169,7 @@ function changesForAi(
   });
 }
 
-function payloadsForScenes(
+async function payloadsForScenes(
   scenes: readonly { scene_id: string; scene_text: string }[],
   entryId: string,
   entryName: string,
@@ -178,29 +179,49 @@ function payloadsForScenes(
   phaseIdsByChange: ReadonlyMap<ImpactChange, string>,
   built: CodexSnapshotResult,
   lang: string,
-): ImpactScenePayload[] {
+): Promise<ImpactScenePayload[]> {
+  const phases = await listPhasesByEntry(entryId);
   const state = usePhaseStore.getState();
   const mode = resolveAiPhaseMode(readAiPhaseModeValue(state));
-  return scenes.map((scene) => {
+  const positionedPhaseIds = new Set(
+    phases
+      .filter(
+        (phase) =>
+          phase.anchorNodeId !== null &&
+          state.sceneTimeIndex.readingOrder.has(phase.anchorNodeId),
+      )
+      .map((phase) => phase.id),
+  );
+  return scenes.flatMap((scene) => {
     const applicableIds = new Set(
       mode.kind === "resolved"
-        ? resolveApplicablePhases({
-            phases: state.phasesByEntry[entryId] ?? [],
-            index: state.sceneTimeIndex,
-            mode: mode.mode,
-            anchor: { kind: "scene", sceneId: scene.scene_id },
-          }).applicablePhases.map((phase) => phase.id)
+        ? [
+            ...resolveApplicablePhases({
+              phases,
+              index: state.sceneTimeIndex,
+              mode: mode.mode,
+              anchor: { kind: "scene", sceneId: scene.scene_id },
+            }).applicablePhases.map((phase) => phase.id),
+            ...phases
+              .filter((phase) => phase.anchorNodeId === null)
+              .map((phase) => phase.id),
+          ]
         : [],
     );
     const sceneChanges = changesForAi(
       changes.filter((change) => {
         const phaseId = phaseIdsByChange.get(change);
-        return phaseId === undefined || applicableIds.has(phaseId);
+        return (
+          phaseId === undefined ||
+          !positionedPhaseIds.has(phaseId) ||
+          applicableIds.has(phaseId)
+        );
       }),
       phaseIdsByChange,
       built,
       lang,
     );
+    if (sceneChanges.length === 0) return [];
     const payload: ImpactDiffPayload = {
       change_id: changeId,
       entry_id: entryId,
@@ -440,7 +461,7 @@ async function captureValidatedImpactInputs({
     projectId,
     latestCandidates,
   );
-  const latestScenes = payloadsForScenes(
+  const latestScenes = await payloadsForScenes(
     latestSceneSources,
     entryId,
     entryName,
@@ -568,8 +589,7 @@ export async function runImpactReview(
   // a hidden/suppressed Codex body to an AI provider. Do not advance the local
   // baseline here: if the author later exposes the entry, the pending change
   // should still be reviewed.
-  // Impact review is not yet phase-resolved per candidate scene, so the
-  // presence of even one restricted phase also fails closed for the whole run.
+  // Restricted phases still fail closed for the whole run, even though visible changes are resolved per scene.
   const gate = evaluateImpactGate({ contextMode, currentHasRestrictedPhases });
   if (gate.reason !== null || !hasKnownPhaseMode()) {
     return {
@@ -669,7 +689,7 @@ export async function runImpactReview(
   }
 
   const sceneSources = await getCandidateSceneSources(projectId, candidates);
-  const scenes = payloadsForScenes(
+  const scenes = await payloadsForScenes(
     sceneSources,
     entryId,
     entryName,

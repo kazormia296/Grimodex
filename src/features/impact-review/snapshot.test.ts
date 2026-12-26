@@ -8,6 +8,7 @@ import { computeCodexDiff, type CodexSnapshot } from "./diff";
 import { deriveImpactPending } from "./impactPending";
 import { narrowCandidateScenes } from "./narrowing";
 import { runImpactReview } from "./runImpactReview";
+import { usePhaseStore } from "@/features/codex/phaseStore";
 
 const { mockInvoke } = vi.hoisted(() => ({
   mockInvoke: vi.fn(),
@@ -15,6 +16,12 @@ const { mockInvoke } = vi.hoisted(() => ({
 
 vi.mock("@/lib/tauri", () => ({ invoke: mockInvoke }));
 vi.mock("./narrowing", () => ({ narrowCandidateScenes: vi.fn() }));
+vi.mock("@/features/codex/phaseApi", () => ({
+  listPhasesByEntry: vi.fn(
+    async (entryId: string) =>
+      usePhaseStore.getState().phasesByEntry[entryId] ?? [],
+  ),
+}));
 vi.mock("@/features/post-effect/api", () => ({ runPostEffectMulti: vi.fn() }));
 vi.mock("@/features/post-effect/consistencyPayloadBuilder", () => ({
   IMPACT_REVIEW_PROMPT_VERSION: "impact_review_v1.1",
@@ -250,8 +257,8 @@ describe("概要の保存値から影響度レビューの送信まで", () => {
           model: "m",
           promptVersion: "impact_review_v1.1",
           effectType: "impact_review",
-          codex: payload,
-          scene: "場面",
+          codex: req.scenes.map((scene) => scene.codex_payload_json),
+          scene: req.scenes.map((scene) => scene.scene_text).join("|"),
           scope: "impact:e:0b36861d",
         }),
       );
