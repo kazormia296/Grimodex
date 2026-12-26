@@ -2637,6 +2637,15 @@ fn ensure_component_project_scope(
                 snapshot_id,
             )?
         }
+        // A review proposal. It is review metadata, not a Source.
+        "narrative-proposal" => component_owner(
+            conn,
+            "SELECT sets.project_id
+               FROM narrative_proposals proposal
+               JOIN narrative_proposal_sets sets ON sets.id = proposal.proposal_set_id
+              WHERE proposal.id = ?1",
+            persisted_id,
+        )?,
         other => anyhow::bail!(
             "componentId kind '{other}' is not registered for Native Change Feed authority"
         ),
@@ -2664,6 +2673,7 @@ fn event_may_reference_deleted_component(component_kind: &str) -> bool {
         component_kind,
         "tree-node"
             | "tree_node"
+            | "narrative-proposal"
             | "snippet"
             | "codex-detail-definition"
             | "codex-tag"
