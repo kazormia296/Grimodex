@@ -857,7 +857,7 @@ Events with unknown application runtime version (project/workspace): ${project.c
 
 \`${manifest.sections.chronicleAiExtractionEvents.file}\` (rows: ${manifest.sections.chronicleAiExtractionEvents.rowCount}). This list shows the events that were imported through the Chronicle's AI extraction. It also includes content that was edited by hand before import. Events made by extraction in earlier versions (up to 2.0.10) are not included.
 
-Each row holds only the event ID (empty when the stored value is not in the ID format Grimodex generates), the kind, the date and time it was imported, and whether that import was undone. Extraction that did not use AI, or that has no record of whether it did, is left out. Remaining limitation: the list does not identify events that were later retracted by a compensating record, or deleted by the author or an AI, so they can still appear as not undone.
+Each row holds only the event ID (empty when the stored value is not in the ID format Grimodex generates), the kind, the date and time it was imported, and whether that import was undone. Remaining limitation: the list does not identify events that were later retracted by a compensating record, or deleted by the author or an AI, so they can still appear as not undone.
 
 ## Scope and limitations
 
