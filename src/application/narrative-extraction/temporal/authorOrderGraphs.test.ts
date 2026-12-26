@@ -466,6 +466,7 @@ it("marks provisional event dates only when the dates determine an order", async
   expect(overlap.results).toMatchObject([
     { basis: "none", kind: "undetermined" },
   ]);
+  expect(solveTemporalGraph(overlap.axes[0].graph).conflicts).toEqual([]);
   expect(overlap.annotations).toEqual([]);
   expect(overlap.undetermined).toEqual([]);
 });
