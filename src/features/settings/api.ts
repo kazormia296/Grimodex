@@ -138,6 +138,14 @@ export async function setProjectSetting(
       target: [projectSettings.projectId, projectSettings.key],
       set: { value },
     });
+  recordProjectSettingChange(projectId, key, value);
+}
+
+export function recordProjectSettingChange(
+  projectId: string,
+  key: string,
+  value: string,
+): void {
   if (isRecordableProjectSettingKey(key)) {
     recordChangeEvent({
       domain: "settings",

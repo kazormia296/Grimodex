@@ -160,6 +160,60 @@ describe("autoApplyProseProposal — append", () => {
     );
   });
 
+  it("taskList と画像のある場面に追記しても、元の node と attrs は同じ", async () => {
+    const image = {
+      src: "data:image/png;base64,AAAA",
+      alt: "地図",
+      title: "港の地図",
+    };
+    const item = (checked: boolean, text: string) => ({
+      type: "taskItem",
+      attrs: { checked },
+      content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+    });
+    const original = {
+      type: "doc",
+      content: [
+        {
+          type: "taskList",
+          content: [item(true, "荷造り"), item(false, "出発")],
+        },
+        {
+          type: "paragraph",
+          content: [
+            { type: "text", text: "前" },
+            { type: "image", attrs: image },
+            { type: "text", text: "後" },
+          ],
+        },
+      ],
+    };
+    h.state.sceneContent = JSON.stringify(original);
+
+    await expect(autoApplyProseProposal(proposal())).resolves.toEqual({
+      applied: true,
+    });
+
+    expect(h.persistSceneBody).toHaveBeenCalledTimes(1);
+    const [, doc] = h.persistSceneBody.mock.calls[0];
+    expect(() => doc.check()).not.toThrow();
+    const checked: boolean[] = [];
+    const images: unknown[] = [];
+    doc.descendants((node) => {
+      if (node.type.name === "taskItem") checked.push(node.attrs.checked);
+      if (node.type.name === "image") images.push(node.attrs);
+    });
+    expect(checked).toEqual([true, false]);
+    expect(images).toEqual([expect.objectContaining(image)]);
+    const before = doc.type.schema.nodeFromJSON(original);
+    expect(doc.childCount).toBe(before.childCount + 1);
+    before.forEach((node, _offset, index) => {
+      expect(doc.child(index).eq(node)).toBe(true);
+    });
+    expect(doc.lastChild?.textContent).toBe("World");
+    expect(aiMarkedText(doc)).toBe("World");
+  });
+
   it("does not persist replay steps when the proposal is skipped", async () => {
     h.state.sceneContent = '{"foo":"bar"}'; // unparseable → abort
     await autoApplyProseProposal(proposal());

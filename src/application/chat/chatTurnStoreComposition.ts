@@ -43,6 +43,7 @@ import {
 } from "./chatTurnStoreActions";
 import type { ChatState } from "./chatStoreTypes";
 import { createChatRateLimitRetry } from "./chatRateLimitRetry";
+import { afterEditDeletion } from "./chatPendingEditDeletion";
 import { AGENT_RUN_NOTIFY_ENABLED } from "./agentRunNotifyAvailability";
 import {
   checkAgentRunEntry,
@@ -127,7 +128,10 @@ export function createConfiguredChatTurnStoreActions(
       options?: AgentRunSendOptions,
     ) => {
       if (!options?._rateLimitRetry && content.trim()) retry.cancel();
-      return send(content, instruction, options);
+      // 「編集して送る」の削除が終わるまで送らない。失敗したら受け付けない。
+      return afterEditDeletion(ports.get, () =>
+        send(content, instruction, options),
+      );
     },
   });
   if (AGENT_RUN_NOTIFY_ENABLED) {

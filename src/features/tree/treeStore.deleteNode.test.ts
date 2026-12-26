@@ -2,6 +2,7 @@ import { captureSceneDeletion } from "@/features/trash-bin/captureHooks";
 import { debugLog } from "@/lib/debugLog";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "./api";
+import { useExternalRootStore } from "@/features/external-mount/externalRootStore";
 import {
   toDatabaseTreeKey,
   treeStickyKeys,
@@ -26,6 +27,7 @@ import {
   _resetQuiescenceLeasesForTests,
   acquireQuiescenceLease,
 } from "@/application/lifecycle/quiescenceLease";
+import { cmpKeys } from "./fractionalIndex";
 
 const { mockRecomputeSceneOrder } = vi.hoisted(() => ({
   mockRecomputeSceneOrder: vi.fn(),
@@ -402,6 +404,9 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
   };
 
   beforeEach(() => {
+    useExternalRootStore
+      .getState()
+      .setRoots([{ id: "r", path: "/r", label: "r" }]);
     vi.mocked(api.createNode).mockImplementation((node) =>
       Promise.resolve(node as never),
     );
@@ -544,6 +549,204 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
       "sourceUri",
     );
     vi.mocked(api.findNodeIdBySourceUri).mockResolvedValue(null);
+  });
+
+  it("解除後の取り消しは本文だけを普通の場面として復元する", async () => {
+    useTreeStore.setState({ nodes: [{ ...sceneNode, sortOrder: "a.md" }] });
+    await useTreeStore.getState().deleteNode(sceneNode.id);
+    useExternalRootStore.getState().setRoots([]);
+    await useGlobalHistoryStore.getState().past.at(-1)!.undo();
+    const input = vi.mocked(api.createNode).mock.calls.at(-1)![0];
+    expect(input).not.toHaveProperty("sourceUri");
+    expect(input).not.toHaveProperty("sourceMtime");
+    expect(input).toMatchObject({ content: "scene-body", sortOrder: "a0" });
+    expect(useTreeStore.getState().nodes[0]).toMatchObject({
+      sourceUri: null,
+      sourceMtime: null,
+      sortOrder: "a0",
+    });
+  });
+
+  it("部分木の取り消しでは解除後の同じ親の場面に別々の並び値を付ける", async () => {
+    const folder = { ...baseNode, id: "parent" };
+    const first = { ...sceneNode, parentId: folder.id, sortOrder: "a.md" };
+    const second = {
+      ...first,
+      id: "scene-b",
+      sortOrder: "b.md",
+      sourceUri: "external-root://r/b.md",
+    };
+    const local = { ...first, id: "local", sourceUri: null, sortOrder: "a0" };
+    useTreeStore.setState({ nodes: [folder, first, second, local] });
+    vi.mocked(api.loadTreeNodeRestoreSnapshot).mockImplementation(async (id) =>
+      id === second.id
+        ? { ...snapshots[first.id], sourceUri: second.sourceUri }
+        : (snapshots[id] ?? null),
+    );
+    await useTreeStore.getState().deleteNode(folder.id);
+    useExternalRootStore.getState().setRoots([]);
+    await useGlobalHistoryStore.getState().past.at(-1)!.undo();
+    expect(
+      useTreeStore
+        .getState()
+        .nodes.filter((n) => n.parentId === folder.id)
+        .map((n) => n.sortOrder)
+        .sort(),
+    ).toEqual(["Zz", "a0", "a1"]);
+    const keyOf = (id: string) =>
+      useTreeStore.getState().nodes.find((n) => n.id === id)!.sortOrder;
+    expect([keyOf(first.id), keyOf(local.id), keyOf(second.id)]).toEqual([
+      "Zz",
+      "a0",
+      "a1",
+    ]);
+  });
+
+  it("解除後の取り消しは章の中を元の鍵の順に並べる", async () => {
+    const chapter = { ...baseNode, id: "chapter" };
+    const child = (
+      id: string,
+      nodeType: "folder" | "scene",
+      sortOrder: string,
+      parentId = chapter.id,
+    ) => ({
+      ...baseNode,
+      id,
+      nodeType,
+      sortOrder,
+      parentId,
+      sourceUri: `external-root://r/${id}`,
+    });
+    const local = {
+      ...child("local", "scene", "a0V"),
+      sourceUri: null,
+    };
+    // 取得順は名前の順と違う。
+    const nodes = [
+      chapter,
+      child("sub2", "folder", "a1"),
+      child("c", "scene", "c.md"),
+      child("y", "scene", "y.md", "sub1"),
+      child("a", "scene", "a.md"),
+      child("sub1", "folder", "a0"),
+      local,
+      child("x", "scene", "x.md", "sub1"),
+      child("b", "scene", "b.md"),
+    ];
+    useTreeStore.setState({ nodes });
+    vi.mocked(api.loadTreeNodeRestoreSnapshot).mockResolvedValue(null);
+    await useTreeStore.getState().deleteNode(chapter.id);
+    useExternalRootStore.getState().setRoots([]);
+    vi.mocked(api.createNode).mockClear();
+    await useGlobalHistoryStore.getState().past.at(-1)!.undo();
+    const created = new Map(
+      vi
+        .mocked(api.createNode)
+        .mock.calls.map(([input]) => [input.id, input.sortOrder!]),
+    );
+    const order = (parentId: string) =>
+      useTreeStore
+        .getState()
+        .nodes.filter((n) => n.parentId === parentId)
+        .sort((l, r) => cmpKeys(l.sortOrder, r.sortOrder))
+        .map((n) => {
+          expect(n.sortOrder).toBe(created.get(n.id));
+          expect(n.sortOrder).toMatch(/^[A-Za-z0-9]+$/);
+          return n.id;
+        });
+    expect(order(chapter.id)).toEqual(["a", "sub1", "local", "sub2", "b", "c"]);
+    expect(order("sub1")).toEqual(["x", "y"]);
+    expect([created.get("sub1"), created.get("sub2")]).toEqual(["a0", "a1"]);
+    expect(created.get("local")).toBe("a0V");
+  });
+
+  it("取り消しで今の兄弟と同じ鍵は元の位置の鍵に付け直す", async () => {
+    const folder = { ...sceneNode, id: "folder", nodeType: "folder" as const };
+    const plain = { ...baseNode, nodeType: "scene" as const, sourceUri: null };
+    const first = { ...plain, id: "first", sortOrder: "a0" };
+    const second = { ...plain, id: "second", sortOrder: "a1" };
+    useTreeStore.setState({
+      nodes: [{ ...folder, sortOrder: "a2", sourceUri: null }, first, second],
+    });
+    vi.mocked(api.loadTreeNodeRestoreSnapshot).mockResolvedValue(null);
+    await useTreeStore.getState().deleteNode(second.id);
+    useTreeStore.setState((state) => ({
+      nodes: [...state.nodes, { ...plain, id: "later", sortOrder: "a1" }],
+    }));
+    await useGlobalHistoryStore.getState().past.at(-1)!.undo();
+    expect(
+      useTreeStore
+        .getState()
+        .nodes.filter((n) => n.parentId === null)
+        .sort((l, r) => cmpKeys(l.sortOrder, r.sortOrder))
+        .map((n) => n.id),
+    ).toEqual(["first", "second", "later", "folder"]);
+    const keys = useTreeStore.getState().nodes.map((n) => n.sortOrder);
+    expect(new Set(keys).size).toBe(keys.length);
+  });
+
+  it("外部フォルダと関係のない削除の取り消しは、使えない形の鍵もそのまま戻す", async () => {
+    const plain = { ...baseNode, nodeType: "scene" as const, sourceUri: null };
+    useTreeStore.setState({
+      nodes: [
+        { ...plain, id: "first", sortOrder: "a0" },
+        { ...plain, id: "legacy", sortOrder: "z0" },
+      ],
+    });
+    vi.mocked(api.loadTreeNodeRestoreSnapshot).mockResolvedValue(null);
+    await useTreeStore.getState().deleteNode("legacy");
+    vi.mocked(api.createNode).mockClear();
+    await useGlobalHistoryStore.getState().past.at(-1)!.undo();
+    expect(vi.mocked(api.createNode).mock.calls.at(-1)![0].sortOrder).toBe(
+      "z0",
+    );
+  });
+
+  it("取り消しの再試行は、残りの項目を今の兄弟に合わせて採番する", async () => {
+    const plain = { ...baseNode, nodeType: "scene" as const, sourceUri: null };
+    const folder = { ...baseNode, id: "folder", sourceUri: null };
+    const child = { ...plain, parentId: folder.id };
+    useTreeStore.setState({
+      nodes: [
+        folder,
+        { ...child, id: "first", sortOrder: "a0" },
+        { ...child, id: "second", sortOrder: "a1" },
+      ],
+    });
+    vi.mocked(api.loadTreeNodeRestoreSnapshot).mockResolvedValue(null);
+    await useTreeStore.getState().deleteNode(folder.id);
+    const create = vi.mocked(api.createNode).getMockImplementation()!;
+    let failOnce = true;
+    vi.mocked(api.createNode).mockImplementation((input, ...rest) => {
+      if (input.id === "second" && failOnce) {
+        failOnce = false;
+        return Promise.reject(new Error("busy"));
+      }
+      return create(input, ...rest);
+    });
+    const command = useGlobalHistoryStore.getState().past.at(-1)!;
+    await expect(command.undo()).rejects.toThrow("busy");
+    useTreeStore.setState((state) => ({
+      nodes: [...state.nodes, { ...child, id: "later", sortOrder: "a1" }],
+    }));
+    await command.undo();
+    const children = useTreeStore
+      .getState()
+      .nodes.filter((n) => n.parentId === folder.id)
+      .sort((l, r) => cmpKeys(l.sortOrder, r.sortOrder));
+    expect(children.map((n) => n.id)).toEqual(["first", "second", "later"]);
+    expect(new Set(children.map((n) => n.sortOrder)).size).toBe(3);
+  });
+
+  it("同じファイルを別の場面が使っていても通常の並び値で復元する", async () => {
+    const sibling = { ...sceneNode, id: "other", sortOrder: "az.md" };
+    useTreeStore.setState({ nodes: [sceneNode, sibling] });
+    await useTreeStore.getState().deleteNode(sceneNode.id);
+    vi.mocked(api.findNodeIdBySourceUri).mockResolvedValueOnce(sibling.id);
+    await useGlobalHistoryStore.getState().past.at(-1)!.undo();
+    expect(vi.mocked(api.createNode).mock.calls.at(-1)![0].sortOrder).toBe(
+      "a0",
+    );
   });
 
   it("mirrors the link that went into the row, not an older one the store held", async () => {

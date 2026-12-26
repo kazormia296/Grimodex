@@ -236,7 +236,7 @@ fn write_position(
         })),
     };
     let hash = prepare_tree_node_patch(&payload, None)?;
-    let written = tree_node_patch_in_tx(
+    let written = apply_tree_node_patch_in_tx(
         tx,
         &payload,
         &hash,

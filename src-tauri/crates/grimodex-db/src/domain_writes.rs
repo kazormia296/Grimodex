@@ -4340,6 +4340,124 @@ pub fn tree_node_patch_with_authority(
     tree_node_patch_with_expected_fields(db, payload, renderer_context, None)
 }
 
+fn detached_mount_order(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    root_id: &str,
+    marker_id: &str,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let mut statement = conn.prepare(
+        "SELECT parent_id, id, sort_order,
+                id <> ?3 AND instr(coalesce(source_uri,''), ?2) = 1
+         FROM tree_nodes WHERE project_id = ?1 ORDER BY rowid",
+    )?;
+    let mut rows = statement.query(params![
+        project_id,
+        format!("external-root://{root_id}/"),
+        marker_id
+    ])?;
+    let mut groups = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let parent: Option<String> = row.get(0)?;
+        let id: String = row.get(1)?;
+        let key: String = row.get(2)?;
+        let member: bool = row.get(3)?;
+        groups
+            .entry(parent)
+            .or_insert_with(Vec::new)
+            .push((id, key, member));
+    }
+    let mut order = Vec::new();
+    for mut siblings in groups.into_values() {
+        // 印の章は、同じ親の別の項目と同じ鍵の時だけ採番し直す。
+        if let Some(marker) = siblings.iter().position(|row| row.0 == marker_id) {
+            let key = &siblings[marker].1;
+            let shared = siblings
+                .iter()
+                .any(|row| row.0 != marker_id && !row.2 && &row.1 == key);
+            siblings[marker].2 = shared;
+        }
+        if !siblings.iter().any(|row| row.2) {
+            continue;
+        }
+        // cmpKeys と同じ UTF-16 順。同値は取得順を保ち、通常の兄弟の間だけを採番する。
+        siblings.sort_by(|a, b| a.1.encode_utf16().cmp(b.1.encode_utf16()));
+        let mut left = None;
+        let mut pending = Vec::new();
+        for (id, key, member) in siblings {
+            if member {
+                pending.push(id);
+            } else if validate_order_key(&key).is_ok() && left.as_ref() != Some(&key) {
+                let keys = generate_n_keys_between(left.as_deref(), Some(&key), pending.len())?;
+                order.extend(pending.drain(..).zip(keys));
+                left = Some(key);
+            }
+        }
+        let keys = generate_n_keys_between(left.as_deref(), None, pending.len())?;
+        order.extend(pending.into_iter().zip(keys));
+    }
+    Ok(order)
+}
+
+/// 行が外部フォルダの印の章なら、その root の id を返す。
+fn mount_marker_root(row: &Value) -> Option<&str> {
+    row["sourceUri"]
+        .as_str()
+        .and_then(|uri| uri.strip_prefix("external-root://"))
+        .and_then(|path| path.strip_suffix("/.mount"))
+        .filter(|id| !id.is_empty() && !id.contains('/') && row["nodeType"] == "folder")
+}
+
+fn remove_mount_setting_in_tx(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    root_id: &str,
+) -> anyhow::Result<()> {
+    let raw: String = conn.query_row(
+        "SELECT value FROM project_settings WHERE project_id = ?1 AND key = 'external.roots'",
+        [project_id],
+        |row| row.get(0),
+    )?;
+    let mut roots: Vec<Value> = serde_json::from_str(&raw)?;
+    let count = roots.len();
+    roots.retain(|root| root.get("id").and_then(Value::as_str) != Some(root_id));
+    anyhow::ensure!(roots.len() < count, "Mount not registered");
+    let changed = conn.execute(
+        "UPDATE project_settings SET value = ?2 WHERE project_id = ?1 AND key = 'external.roots'",
+        params![project_id, serde_json::to_string(&roots)?],
+    )?;
+    anyhow::ensure!(changed == 1, "Mount setting not updated");
+    Ok(())
+}
+
+/// 結び付きを外した行の付箋を、DB の本文の鍵へ付け替える。
+fn move_file_stickies_in_tx(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    node_id: &str,
+) -> anyhow::Result<()> {
+    let encoded = crate::editor_stickies::encode_component(node_id);
+    conn.execute(
+        "UPDATE editor_stickies SET document_key = 'tree:database:' || ?3
+         WHERE project_id = ?1 AND tree_node_id = ?2 AND document_key = 'tree:file:' || ?3",
+        params![project_id, node_id, encoded],
+    )?;
+    Ok(())
+}
+
+fn clears_source_uri(payload: &TreeNodePatchPayload) -> bool {
+    payload.patch.get("sourceUri") == Some(&Value::Null)
+}
+
+/// 解除の形は、結び付きの 3 欄だけの patch。
+fn is_mount_detach(payload: &TreeNodePatchPayload) -> bool {
+    clears_source_uri(payload)
+        && payload
+            .patch
+            .keys()
+            .all(|key| matches!(key.as_str(), "sourceUri" | "sourceMtime" | "archivedAt"))
+}
+
 /// Expected fields are a precondition for new requests, outside the replay fingerprint.
 pub fn tree_node_patch_with_expected_fields(
     db: &Database,
@@ -4350,7 +4468,7 @@ pub fn tree_node_patch_with_expected_fields(
     let hash = prepare_tree_node_patch(&payload, renderer_context.as_ref())?;
     db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |tx| {
-            tree_node_patch_in_tx(
+            apply_tree_node_patch_in_tx(
                 tx,
                 &payload,
                 &hash,
@@ -4406,6 +4524,43 @@ fn prepare_tree_node_patch(
         anyhow::ensure!(
             context.undo_journal_id == payload.undo_journal_id,
             "tree node patch undoJournalId does not match canonical authority context"
+        );
+    }
+    // sourceUri を null にする patch は 2 形だけ。解除は結び付きの 3 欄、
+    // 印の章でない行の通常の書込みは配置を足した 5 欄。どちらも結び付きの
+    // 3 欄は null に限り、sourceUri の空文字は受け付けない。
+    anyhow::ensure!(
+        payload.patch.get("sourceUri").and_then(Value::as_str) != Some(""),
+        "Invalid mount detach patch"
+    );
+    let detach = is_mount_detach(payload);
+    if detach {
+        anyhow::ensure!(
+            renderer_context
+                .as_ref()
+                .is_some_and(|context| context.authority_route == "human-direct")
+                && payload.patch.len() == 3
+                && payload.patch.get("sourceMtime") == Some(&Value::Null)
+                && payload.patch.get("archivedAt") == Some(&Value::Null)
+                && !payload.bump_version
+                && payload.base_version.is_none(),
+            "Invalid mount detach patch"
+        );
+    }
+    if clears_source_uri(payload) && !detach {
+        anyhow::ensure!(
+            renderer_context
+                .as_ref()
+                .is_some_and(|context| context.authority_route == "human-direct")
+                && payload.patch.len() == 5
+                && ["parentId", "sortOrder"]
+                    .iter()
+                    .all(|key| payload.patch.contains_key(*key))
+                && payload.patch.get("sourceMtime") == Some(&Value::Null)
+                && payload.patch.get("archivedAt") == Some(&Value::Null)
+                && !payload.bump_version
+                && payload.base_version.is_none(),
+            "Invalid mount detach patch"
         );
     }
     let columns = TREE_NODE_PATCH_COLUMNS;
@@ -4471,13 +4626,18 @@ fn prepare_tree_node_patch(
     canonical_write_payload_fingerprint("tree_node_patch", &fingerprint_payload)
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum TreePatchMode {
+    /// 通常の書込み。重なる鍵は同じ親の空いた鍵に置く。
     Request,
+    /// 解除の形。鍵は `detached_mount_order` の値を書く。
+    MountDetach,
+    /// 配置を足して結び付きを外す形。鍵は呼び手の値を書く。
+    MountUnbind,
     OrderMaintenance,
 }
 
-fn tree_node_patch_in_tx(
+fn apply_tree_node_patch_in_tx(
     tx: &rusqlite::Connection,
     payload: &TreeNodePatchPayload,
     request_hash: &str,
@@ -4485,19 +4645,11 @@ fn tree_node_patch_in_tx(
     expected_fields: Option<&serde_json::Map<String, Value>>,
     mode: TreePatchMode,
 ) -> anyhow::Result<Value> {
-    let is_restore = payload.origin == NarrativeChangeOrigin::Restore;
     let idempotency_request = IdempotencyRequest {
         domain: "tree_node_patch",
         request_id: Some(&payload.request_id),
         payload_hash: request_hash,
         conflict_marker: "TREE_NODE_PATCH_REQUEST_CONFLICT",
-    };
-    let source_domain = if is_restore {
-        "content.restore"
-    } else if payload.change_event.is_some() {
-        "scene.content_update"
-    } else {
-        "tree.node.patch"
     };
     if let Some(response) = load_idempotent_response(tx, &idempotency_request)? {
         return Ok(response);
@@ -4524,6 +4676,79 @@ fn tree_node_patch_in_tx(
     if let Some(expected_fields) = expected_fields {
         crate::tree_patch_expectations::check(&payload.node_id, &before, expected_fields)?;
     }
+    let clears_source = clears_source_uri(payload);
+    let detach = is_mount_detach(payload);
+    let marker_root = mount_marker_root(&before).map(str::to_owned);
+    let root_id = if detach {
+        Some(marker_root.ok_or_else(|| anyhow::anyhow!("Mount folder not found"))?)
+    } else {
+        // 印の章の結び付きは、解除の形でだけ外せる。
+        anyhow::ensure!(
+            !clears_source || marker_root.is_none(),
+            "Invalid mount detach patch"
+        );
+        None
+    };
+    let order = match root_id.as_deref() {
+        Some(root_id) => detached_mount_order(tx, &payload.project_id, root_id, &payload.node_id)?,
+        None => Vec::new(),
+    };
+    // 印の新しい鍵は、印の 1 回の書込みに含める。
+    let (marker_key, members): (Vec<_>, Vec<_>) = order
+        .into_iter()
+        .partition(|(id, _)| *id == payload.node_id);
+    let mut first = payload.clone();
+    if let Some((_, key)) = marker_key.into_iter().next() {
+        first.patch.insert("sortOrder".into(), Value::String(key));
+    }
+    let row_mode = if detach {
+        TreePatchMode::MountDetach
+    } else if clears_source {
+        TreePatchMode::MountUnbind
+    } else {
+        mode
+    };
+    let response = tree_node_patch_in_tx(tx, &first, before, renderer_context, row_mode)?;
+    if row_mode == TreePatchMode::MountUnbind {
+        move_file_stickies_in_tx(tx, &payload.project_id, &payload.node_id)?;
+    }
+    if let Some(root_id) = root_id {
+        // 残りも通常の履歴・通知・版の処理を通す。
+        let mut member = payload.clone();
+        for (id, key) in members {
+            let before = select_tree_node(tx, &payload.project_id, &id)?;
+            member.patch.insert("sortOrder".into(), Value::String(key));
+            member.node_id = id;
+            member.request_id = uuid::Uuid::new_v4().to_string();
+            member.event_uid = uuid::Uuid::new_v4().to_string();
+            tree_node_patch_in_tx(tx, &member, before, renderer_context, row_mode)?;
+            move_file_stickies_in_tx(tx, &member.project_id, &member.node_id)?;
+        }
+        remove_mount_setting_in_tx(tx, &payload.project_id, &root_id)?;
+    }
+    if row_mode != TreePatchMode::OrderMaintenance {
+        insert_idempotent_response(tx, &idempotency_request, &payload.project_id, &response)?;
+    }
+    Ok(response)
+}
+
+/// 検査を済ませた 1 行を書き、履歴と通知を残す。
+/// `OrderMaintenance` は書いた行を、ほかは書込みの応答を返す。
+fn tree_node_patch_in_tx(
+    tx: &rusqlite::Connection,
+    payload: &TreeNodePatchPayload,
+    before: Value,
+    renderer_context: Option<&RendererCanonicalWriteContext>,
+    mode: TreePatchMode,
+) -> anyhow::Result<Value> {
+    let is_restore = payload.origin == NarrativeChangeOrigin::Restore;
+    let source_domain = if is_restore {
+        "content.restore"
+    } else if payload.change_event.is_some() {
+        "scene.content_update"
+    } else {
+        "tree.node.patch"
+    };
     // T guarantee: a Scene rewrite that does not advance `version` must leave
     // `updated_at` strictly later (as an instant) than the row's current
     // value, so the body Source token `v{version}@{updated_at}` never
@@ -4623,7 +4848,11 @@ fn tree_node_patch_in_tx(
         .iter()
         .any(|&key| patch.get(key).is_some_and(|value| value != &before[key]));
     let mut adjusted_order = false;
-    if placement_changed
+    // 解除の行の鍵は、解除の経路で決めた値をそのまま書く。
+    if matches!(
+        mode,
+        TreePatchMode::Request | TreePatchMode::OrderMaintenance
+    ) && placement_changed
         && patch
             .get("archivedAt")
             .unwrap_or(&before["archivedAt"])
@@ -4748,7 +4977,7 @@ fn tree_node_patch_in_tx(
                 .get("version")
                 .and_then(Value::as_i64)
                 .ok_or_else(|| anyhow::anyhow!("tree node row has no version"))?;
-            if mode == TreePatchMode::Request {
+            if mode != TreePatchMode::OrderMaintenance {
                 crate::narrative_extraction::record_human_field_write(
                     tx,
                     &payload.project_id,
@@ -4826,13 +5055,27 @@ fn tree_node_patch_in_tx(
                 &effective_updated_at,
             )?;
     }
-    let mut canonical_payload = payload.canonical_payload.clone().unwrap_or_else(|| {
+    let mut canonical_payload = if mode == TreePatchMode::MountDetach {
+        let mut fields: Vec<_> = patch.keys().cloned().collect();
+        fields.sort();
+        let previous: serde_json::Map<_, _> = fields
+            .iter()
+            .map(|key| (key.clone(), before[key].clone()))
+            .collect();
         json!({
-            "fields": patch.keys().collect::<Vec<_>>(),
-            "before": before,
-            "after": row,
+            "fields": fields,
+            "before": previous,
+            "after": &*patch,
         })
-    });
+    } else {
+        payload.canonical_payload.clone().unwrap_or_else(|| {
+            json!({
+                "fields": patch.keys().collect::<Vec<_>>(),
+                "before": before,
+                "after": row,
+            })
+        })
+    };
     if adjusted_order {
         if !canonical_payload.is_object() {
             canonical_payload = json!({});
@@ -4853,7 +5096,7 @@ fn tree_node_patch_in_tx(
         .undo_journal_id
         .as_deref()
         .unwrap_or(&payload.request_id);
-    if mode == TreePatchMode::Request
+    if mode != TreePatchMode::OrderMaintenance
         && !matches!(
             payload.origin,
             NarrativeChangeOrigin::Undo | NarrativeChangeOrigin::Redo
@@ -4920,7 +5163,7 @@ fn tree_node_patch_in_tx(
             events: feed_events,
             origin: payload.origin,
             original_transaction_id: payload.original_transaction_id.as_deref(),
-            undo_journal_id: (mode == TreePatchMode::Request).then_some(journal_id),
+            undo_journal_id: (mode != TreePatchMode::OrderMaintenance).then_some(journal_id),
         },
     )?;
     if append_body_snapshot {
@@ -4937,14 +5180,12 @@ fn tree_node_patch_in_tx(
     if mode == TreePatchMode::OrderMaintenance {
         return Ok(row);
     }
-    let response = tree_write_response(
+    Ok(tree_write_response(
         row,
         &payload.event_uid,
         &append.narrative.transaction_id,
         journal_id,
-    );
-    insert_idempotent_response(tx, &idempotency_request, &payload.project_id, &response)?;
-    Ok(response)
+    ))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -7315,6 +7556,7 @@ mod tests {
     use super::*;
 
     mod ai_tree_plan_undo;
+    mod mount_detach;
     mod sticky_recreate;
     mod tree_create_undo;
     mod tree_delete_redo;
