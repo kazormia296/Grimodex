@@ -36,6 +36,11 @@ function createTestDb() {
   );
 }
 
+it("maps_the_nullable_event_date_origin", () => {
+  expect(schema.events.dateOrigin.name).toBe("date_origin");
+  expect(schema.events.dateOrigin.notNull).toBe(false);
+});
+
 describe("projects schema", () => {
   it("has the correct table name", () => {
     expect(getTableName(projects)).toBe("projects");

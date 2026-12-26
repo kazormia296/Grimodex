@@ -928,6 +928,57 @@ describe("codexStore", () => {
       expect(mockUpdateCodexEntry).not.toHaveBeenCalled();
     });
 
+    const markedSummary = (source: string) =>
+      JSON.stringify({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              {
+                type: "text",
+                text: "甲乙",
+                marks: [{ type: "authorship", attrs: { source } }],
+              },
+            ],
+          },
+        ],
+      });
+    const latestRow = {
+      ...mockEntry,
+      version: 5,
+      summary: markedSummary("ai"),
+    };
+
+    it("保持では、本文が同じで出典の印だけが違う文書の概要も書く", async () => {
+      const summary = markedSummary("human");
+      mockGetCodexEntry.mockResolvedValueOnce(latestRow);
+      mockUpdateCodexEntry.mockResolvedValueOnce({
+        ...latestRow,
+        summary,
+        version: 6,
+      });
+      await saveEntry(mockEntry.id, { summary }, latestRow, true);
+      expect(mockUpdateCodexEntry).toHaveBeenCalledWith(
+        "default-project",
+        mockEntry.id,
+        { summary },
+        { baseVersion: 5, preexistingDraft: true },
+      );
+    });
+
+    it("保持では、平文だけの下書きが保存先と同じ本文なら、印の違いと見ずに書かない", async () => {
+      mockGetCodexEntry.mockResolvedValueOnce(latestRow);
+      const { version, type, summary } = latestRow;
+      await expect(
+        saveEntry(mockEntry.id, { summary: "甲乙" }, latestRow, true),
+      ).resolves.toEqual({
+        status: "saved",
+        seen: { version, type, summary },
+      });
+      expect(mockUpdateCodexEntry).not.toHaveBeenCalled();
+    });
+
     it("type と summary を単一 OCC 更新し、全キャッシュ・履歴・summary diff を同期する", async () => {
       const before = { ...mockEntry, version: 7, summary: "古い要約" };
       const updated = {

@@ -40,6 +40,7 @@ import {
 } from "@/features/codex/phaseProjection";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { cmpKeys, generateKeyBetween } from "./fractionalIndex";
+import { hasRegisteredSourceRoot } from "@/features/external-mount/api";
 import {
   APPROVED_BY_GATE,
   requestDeleteConfirm,
@@ -1656,7 +1657,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
         hasPendingOrFailedAutoSaveForEntity("tree", nodeId),
       hasChangedStickies: (nodeId) =>
         stickies.changedSinceCapture(nodeId, treeStickyKeys(nodeId)),
-      restorePersisted: async (node, content, snapshot) => {
+      restorePersisted: async (node, content, snapshot, plannedSortOrder) => {
         // The external-file link comes back only while no other node points at
         // the same file: a reconcile between the delete and the Undo makes a
         // node for a file that has none, and two Scenes on one file are refused
@@ -1670,11 +1671,17 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
                 node.projectId,
                 snapshot.sourceUri,
                 node.id,
-              )) === null;
+              )) === null && hasRegisteredSourceRoot(snapshot.sourceUri);
           } catch {
             restoreSource = false;
           }
         }
+        const detached =
+          !restoreSource && (snapshot?.sourceUri ?? node.sourceUri) != null;
+        // ファイルと結び直す項目は、ファイル名の並び値のまま戻す。
+        const sortOrder = restoreSource
+          ? node.sortOrder
+          : (plannedSortOrder ?? node.sortOrder);
         const restoreState = snapshot && { ...snapshot.restoreState };
         // Native が読めない値は作成ごと断られるので、読める形にして渡す。
         for (const key of [
@@ -1697,7 +1704,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
             nodeType: node.nodeType,
             title: node.title,
             synopsis: node.synopsis ?? undefined,
-            sortOrder: node.sortOrder,
+            sortOrder,
             status: node.status ?? undefined,
             // A note's body comes from the database row read before the
             // delete; the store's copy is the value from when the note was
@@ -1727,10 +1734,11 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           // delete; the store's node may be older.
           fields.sourceUri = snapshot.sourceUri;
           fields.sourceMtime = snapshot.sourceMtime ?? null;
-        } else if ((snapshot?.sourceUri ?? node.sourceUri) != null) {
+        } else if (detached) {
           fields.sourceUri = null;
           fields.sourceMtime = null;
         }
+        if (sortOrder !== node.sortOrder) fields.sortOrder = sortOrder;
         if (typeof created?.version === "number") {
           fields.version = created.version;
         }

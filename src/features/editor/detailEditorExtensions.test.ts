@@ -64,7 +64,7 @@ const DETAIL_KEPT_EXTENSIONS = [
 
 /** EditorPane と同じ組み立て（mention の候補の popup つき）。 */
 const centralExtensions = () =>
-  getEditorExtensions({ setMentionPopup: () => {} });
+  getEditorExtensions({ scene: false, setMentionPopup: () => {} });
 
 function schemaShape(schema: Schema) {
   const attrs = (spec: { attrs?: Record<string, { default?: unknown }> }) =>

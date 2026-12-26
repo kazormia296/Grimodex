@@ -1560,17 +1560,41 @@ fn a_child_undo_continues_the_feed_the_delete_wrote() {
           WHERE feed_tx.cause_kind = 'undo'
             AND event.mutation_kind = 'create'
             AND event.before_version IS NULL
-            AND event.after_version IS NOT NULL",
+            AND event.after_version IS NOT NULL
+            AND json_extract(event.object_key_json, '$.kind') <> 'scene-scope'",
     );
     assert_eq!(undo_creates, 5, "an event per node, none with a before");
+    let undo_scopes = count(
+        &tree.db,
+        "SELECT COUNT(*)
+           FROM narrative_change_transactions feed_tx
+           JOIN narrative_change_events event ON event.transaction_id = feed_tx.id
+          WHERE feed_tx.cause_kind = 'undo'
+            AND event.mutation_kind = 'create'
+            AND json_extract(event.object_key_json, '$.kind') = 'scene-scope'",
+    );
     let deleted_events = count(
         &tree.db,
         "SELECT COUNT(*)
            FROM narrative_change_transactions feed_tx
            JOIN narrative_change_events event ON event.transaction_id = feed_tx.id
-          WHERE feed_tx.cause_kind = 'forward' AND feed_tx.request_id = 'delete-folder-a'",
+          WHERE feed_tx.cause_kind = 'forward' AND feed_tx.request_id = 'delete-folder-a'
+            AND json_extract(event.object_key_json, '$.kind') <> 'scene-scope'",
     );
     assert_eq!(deleted_events, 5, "the delete wrote an event per node");
+    let deleted_scopes = count(
+        &tree.db,
+        "SELECT COUNT(*)
+           FROM narrative_change_transactions feed_tx
+           JOIN narrative_change_events event ON event.transaction_id = feed_tx.id
+          WHERE feed_tx.cause_kind = 'forward' AND feed_tx.request_id = 'delete-folder-a'
+            AND json_extract(event.object_key_json, '$.kind') = 'scene-scope'",
+    );
+    assert_eq!(
+        (deleted_scopes, undo_scopes),
+        (2, 2),
+        "each scene with a scope record gets a delete and a create event"
+    );
 }
 
 /// T7（測定。通常は走らせない）：大きい章の undo の時間。debug build の値で、閾値の assert は置かない。

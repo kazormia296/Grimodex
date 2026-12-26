@@ -85,7 +85,8 @@ const REPO_ROOT = path.resolve(
 // v55 は Codex の自前 FTS と dirty 表を追加する。公開経路は増えない。
 // v56 は Native 専用の Codex 状態履歴と写しを追加する。公開経路は増えない。
 // v57 は Native 専用の Codex 文脈の文の表と消去の印の表を追加する。公開経路は増えない。
-export const EXPECTED_SCHEMA_VERSION = 57;
+// v58 は出来事の日付の由来と、時間軸が未確定の組を記録する Native 専用の表を追加する。
+export const EXPECTED_SCHEMA_VERSION = 58;
 
 // The manifest may add narrower roots as the architecture evolves, but it
 // may not remove the roots that currently contain semantic interpreters,

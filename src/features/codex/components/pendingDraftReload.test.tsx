@@ -8,6 +8,7 @@ import {
   screen,
 } from "@testing-library/react";
 import type { Editor } from "@tiptap/core";
+import { summaryDisplay } from "@/../electron/shared/summaryDocument";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { acquireQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
@@ -40,6 +41,11 @@ import {
 import { usePhaseStore } from "../phaseStore";
 import { attachWrittenVersion } from "../writtenVersion";
 import { CodexDetailContent } from "./CodexDetailContent";
+import {
+  isSummaryEditorDom,
+  replaceSummary,
+  summaryText,
+} from "./summaryField.testSupport";
 import { assertPhaseStillBased } from "./phaseDraftRestore";
 
 // 外れた段階の欄が預けた下書きは module に残るので、試験の終わりに捨てる。
@@ -141,10 +147,10 @@ function detail(tab = "details", center: "none" | "mounted" = "none") {
 }
 
 function richText() {
-  const dom = screen
-    .getByTestId("codex-detail-content")
-    .querySelector(".ProseMirror");
-  expect(dom).not.toBeNull();
+  const dom = Array.from(
+    screen.getByTestId("codex-detail-content").querySelectorAll(".ProseMirror"),
+  ).find((el) => !isSummaryEditorDom(el));
+  expect(dom).toBeDefined();
   return (dom as HTMLElement & { editor: Editor }).editor;
 }
 
@@ -214,12 +220,12 @@ describe("項目の詳細欄の保存待ち", () => {
     "要約だけ保存した後も $label が保存されるまで dirty を残す",
     async ({ field, tab }) => {
       const view = render(detail());
-      change(summary(), "手元の要約");
+      replaceSummary(summary(), "手元の要約");
       view.rerender(detail(tab));
       replaceRichText("手元の文");
 
       await advance(1000);
-      expect(persisted.summary).toBe("手元の要約");
+      expect(summaryDisplay(persisted.summary)).toBe("手元の要約");
       expect(persisted[field]).toBe(initial[field]);
       expect(isDirty()).toBe(true);
 
@@ -275,19 +281,19 @@ describe("項目の詳細欄の保存待ち", () => {
 
     await bump(entryKey);
     expect(readEntry).toHaveBeenCalledTimes(1);
-    expect(summary()).toHaveValue(initial.summary);
+    expect(summaryText(summary())).toBe(initial.summary);
     expect(screen.getByTestId(conflictTestId)).toBeVisible();
     expect(writeText).not.toHaveBeenCalled();
     fireEvent.compositionEnd(summary());
 
     await clickReload();
-    expect(summary()).toHaveValue("外の要約");
+    expect(summaryText(summary())).toBe("外の要約");
     expect(screen.queryByTestId(conflictTestId)).toBeNull();
   });
 
   it("要約を保存した後のメモの変換中も、自動読み直しで差し替えず帯を出す", async () => {
     const view = render(detail());
-    change(summary(), "手元の要約");
+    replaceSummary(summary(), "手元の要約");
     await advance(1000);
     view.rerender(detail("research"));
     const shown = richText().getText();
@@ -305,7 +311,7 @@ describe("項目の詳細欄の保存待ち", () => {
 
   it("中央が本文を持つ間に保持で要約を書き切ったら dirty を消す", async () => {
     render(detail("details", "mounted"));
-    change(summary(), "手元の要約");
+    replaceSummary(summary(), "手元の要約");
     expect(isDirty()).toBe(true);
     persisted = { ...persisted, content: doc("中央の本文"), version: 2 };
     act(() => {
@@ -322,7 +328,7 @@ describe("項目の詳細欄の保存待ち", () => {
       fireEvent.click(screen.getByTestId("external-edit-keep"));
     });
     expect(writeText).toHaveBeenCalledTimes(1);
-    expect(persisted.summary).toBe("手元の要約");
+    expect(summaryDisplay(persisted.summary)).toBe("手元の要約");
     expect(persisted.content).toBe(doc("中央の本文"));
     expect(screen.queryByTestId(conflictTestId)).toBeNull();
     expect(isDirty()).toBe(false);
@@ -629,7 +635,10 @@ describe("段階の詳細欄の読み直し", () => {
           ...data,
           version: persistedPhase.version + 1,
         };
-        return persistedPhase;
+        return attachWrittenVersion(
+          { ...persistedPhase },
+          persistedPhase.version,
+        );
       });
     });
     const externalWrite = () => {

@@ -1,12 +1,12 @@
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import type { Snippet } from "@/features/snippets/api";
-import { prosemirrorToText } from "@/lib/prosemirror";
+import { exportPlainText } from "@/features/export/exportPlainText";
 
 export function SnippetCardBody({ snippet }: { snippet: Snippet }) {
   const { t } = useTranslation();
   const plainText = useMemo(
-    () => prosemirrorToText(snippet.content),
+    () => exportPlainText(snippet.content),
     [snippet.content],
   );
   return (

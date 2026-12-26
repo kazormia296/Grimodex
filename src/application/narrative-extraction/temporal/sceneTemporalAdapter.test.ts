@@ -4,6 +4,7 @@ import {
   hasLoneSurrogate,
 } from "@/features/narrative-extraction/source/digest";
 import { adaptSceneTemporalRows } from "./sceneTemporalAdapter";
+import { compileConstraints } from "@/features/narrative-extraction/temporal/solver/compileConstraints";
 
 const queryIdentity = {
   timeline: { kind: "exact", ref: "timeline:main" },
@@ -119,6 +120,46 @@ describe("adaptSceneTemporalRows", () => {
       },
     ]);
   });
+
+  it.each(["approx", "unknown"] as const)(
+    "does not constrain Scene dates with %s precision",
+    async (chroniclePrecision) => {
+      const result = await adaptSceneTemporalRows({
+        projectId: "project-1",
+        calendar: {
+          calendarRef: "calendar:project-1",
+          calendarDigest:
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        },
+        rows: [
+          {
+            projectId: "project-1",
+            sceneId: "scene-1",
+            queryIdentity,
+            documentRef: "D000001",
+            version: 7,
+            updatedAt: "2026-08-10T01:02:03.000Z",
+            chronicleStartTime: 5,
+            chronicleStartMinute: null,
+            chronicleStartGranularity: "day",
+            chronicleEndTime: null,
+            chronicleEndMinute: null,
+            chronicleEndGranularity: "none",
+            chroniclePrecision,
+          },
+        ],
+      });
+
+      expect(result.constraints).toHaveLength(1);
+      expect(result.constraints[0]?.kind).toBe("absolute-window");
+      expect(
+        compileConstraints(result.nodes, result.constraints, {
+          weekLengthDays: null,
+          includeSoft: false,
+        }).absolutes,
+      ).toEqual([]);
+    },
+  );
 
   it("keeps an undated Scene as an unknown node without inventing a constraint", async () => {
     const result = await adaptSceneTemporalRows({

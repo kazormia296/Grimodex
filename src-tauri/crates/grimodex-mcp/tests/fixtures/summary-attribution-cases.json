@@ -1,0 +1,358 @@
+{
+  "schemaVersion": 1,
+  "cases": [
+    {
+      "id": "marks-without-summary-row",
+      "note": "画面の AI が作った項目の形。概要の行は無く、概要の印に実モデル名がある。",
+      "entries": [
+        {
+          "id": "E1",
+          "contextMode": "mentioned",
+          "summary": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"ABCDE\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"gpt-test\"}}]}]}]}"
+        }
+      ],
+      "phases": [],
+      "spans": [],
+      "expected": {
+        "ai": 5,
+        "mcpSpans": 1
+      }
+    },
+    {
+      "id": "summary-sentinel-row-with-marks",
+      "note": "番兵の行がある旧い形。印がある概要は印を数え、番兵の行は重ねない。",
+      "entries": [
+        {
+          "id": "E1",
+          "contextMode": "mentioned",
+          "summary": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"ABCDE\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"gpt-test\"}}]}]}]}"
+        }
+      ],
+      "phases": [],
+      "spans": [
+        {
+          "entryId": "E1",
+          "phaseId": null,
+          "source": "ai",
+          "model": "__lane_summary__",
+          "fromPos": 0,
+          "toPos": 3
+        }
+      ],
+      "expected": {
+        "ai": 5,
+        "mcpSpans": 1
+      }
+    },
+    {
+      "id": "model-named-row-with-marks",
+      "note": "モデル名の行は本文の行と区別しないので、印に足して数える（本文の行と、概要の分をモデル名で記録した既存の行）。",
+      "entries": [
+        {
+          "id": "E1",
+          "contextMode": "mentioned",
+          "summary": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"ABCDE\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"gpt-test\"}}]}]}]}"
+        }
+      ],
+      "phases": [],
+      "spans": [
+        {
+          "entryId": "E1",
+          "phaseId": null,
+          "source": "ai",
+          "model": "gpt-test",
+          "fromPos": 0,
+          "toPos": 3
+        }
+      ],
+      "expected": {
+        "ai": 8,
+        "mcpSpans": 2
+      }
+    },
+    {
+      "id": "summary-sentinel-row-on-plain-summary",
+      "note": "平文の概要は行を数える。",
+      "entries": [
+        {
+          "id": "E1",
+          "contextMode": "mentioned",
+          "summary": "ABCDE"
+        }
+      ],
+      "phases": [],
+      "spans": [
+        {
+          "entryId": "E1",
+          "phaseId": null,
+          "source": "ai",
+          "model": "__lane_summary__",
+          "fromPos": 0,
+          "toPos": 3
+        }
+      ],
+      "expected": {
+        "ai": 3,
+        "mcpSpans": 1
+      }
+    },
+    {
+      "id": "model-named-row-on-plain-summary",
+      "note": "平文の概要の、モデル名の行がある既存の項目は行を数える。",
+      "entries": [
+        {
+          "id": "E1",
+          "contextMode": "mentioned",
+          "summary": "ABCDE"
+        }
+      ],
+      "phases": [],
+      "spans": [
+        {
+          "entryId": "E1",
+          "phaseId": null,
+          "source": "ai",
+          "model": "gpt-test",
+          "fromPos": 0,
+          "toPos": 3
+        }
+      ],
+      "expected": {
+        "ai": 3,
+        "mcpSpans": 1
+      }
+    },
+    {
+      "id": "unmarked-document-with-sentinel-row",
+      "note": "出典の印が 1 つも無い文書の概要は行を数える。",
+      "entries": [
+        {
+          "id": "E1",
+          "contextMode": "mentioned",
+          "summary": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"ABCDE\"}]}]}"
+        }
+      ],
+      "phases": [],
+      "spans": [
+        {
+          "entryId": "E1",
+          "phaseId": null,
+          "source": "ai",
+          "model": "__lane_summary__",
+          "fromPos": 0,
+          "toPos": 3
+        }
+      ],
+      "expected": {
+        "ai": 3,
+        "mcpSpans": 1
+      }
+    },
+    {
+      "id": "partly-marked-document-with-sentinel-row",
+      "note": "印が一部でもある文書は、印の AI の文字を数える。",
+      "entries": [
+        {
+          "id": "E1",
+          "contextMode": "mentioned",
+          "summary": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"AB\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"gpt-test\"}}]},{\"type\":\"text\",\"text\":\"CD\"}]}]}"
+        }
+      ],
+      "phases": [],
+      "spans": [
+        {
+          "entryId": "E1",
+          "phaseId": null,
+          "source": "ai",
+          "model": "__lane_summary__",
+          "fromPos": 0,
+          "toPos": 4
+        }
+      ],
+      "expected": {
+        "ai": 2,
+        "mcpSpans": 1
+      }
+    },
+    {
+      "id": "human-and-unknown-marks-with-sentinel-rows",
+      "note": "人・不明の印だけの文書も、番兵の行より印を優先する。",
+      "entries": [
+        {
+          "id": "E1",
+          "contextMode": "mentioned",
+          "summary": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"HI\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"human\"}}]}]}]}"
+        },
+        {
+          "id": "E2",
+          "contextMode": "mentioned",
+          "summary": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"??\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"unknown\"}}]}]}]}"
+        }
+      ],
+      "phases": [],
+      "spans": [
+        {
+          "entryId": "E1",
+          "phaseId": null,
+          "source": "ai",
+          "model": "__lane_summary__",
+          "fromPos": 0,
+          "toPos": 2
+        },
+        {
+          "entryId": "E2",
+          "phaseId": null,
+          "source": "ai",
+          "model": "__lane_summary__",
+          "fromPos": 0,
+          "toPos": 2
+        }
+      ],
+      "expected": {
+        "ai": 0,
+        "mcpSpans": 0
+      }
+    },
+    {
+      "id": "utf16-units-across-paragraphs",
+      "note": "UTF-16 の長さで数え、段落の区切りは数えない。",
+      "entries": [
+        {
+          "id": "E1",
+          "contextMode": "mentioned",
+          "summary": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"AB😀\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"gpt-test\"}}]}]},{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"C\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"gpt-test\"}}]}]}]}"
+        }
+      ],
+      "phases": [],
+      "spans": [],
+      "expected": {
+        "ai": 5,
+        "mcpSpans": 1
+      }
+    },
+    {
+      "id": "non-document-json-with-sentinel-rows",
+      "note": "文書でない値の概要は行を数える。",
+      "entries": [
+        {
+          "id": "E1",
+          "contextMode": "mentioned",
+          "summary": "{}"
+        },
+        {
+          "id": "E2",
+          "contextMode": "mentioned",
+          "summary": "\"doc\""
+        },
+        {
+          "id": "E3",
+          "contextMode": "mentioned",
+          "summary": "{"
+        }
+      ],
+      "phases": [],
+      "spans": [
+        {
+          "entryId": "E1",
+          "phaseId": null,
+          "source": "ai",
+          "model": "__lane_summary__",
+          "fromPos": 0,
+          "toPos": 1
+        },
+        {
+          "entryId": "E2",
+          "phaseId": null,
+          "source": "ai",
+          "model": "__lane_summary__",
+          "fromPos": 0,
+          "toPos": 1
+        },
+        {
+          "entryId": "E3",
+          "phaseId": null,
+          "source": "ai",
+          "model": "__lane_summary__",
+          "fromPos": 0,
+          "toPos": 1
+        }
+      ],
+      "expected": {
+        "ai": 3,
+        "mcpSpans": 3
+      }
+    },
+    {
+      "id": "phase-summary-marks-and-phase-row",
+      "note": "段階の概要は印を数える。段階の行は、番兵の model でもそのまま数える。",
+      "entries": [
+        {
+          "id": "E1",
+          "contextMode": "mentioned",
+          "summary": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"AB\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"gpt-test\"}}]}]}]}"
+        }
+      ],
+      "phases": [
+        {
+          "id": "P1",
+          "entryId": "E1",
+          "contextModeOverride": null,
+          "summaryOverride": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"RST\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"gpt-test\"}}]}]}]}"
+        }
+      ],
+      "spans": [
+        {
+          "entryId": "E1",
+          "phaseId": "P1",
+          "source": "ai",
+          "model": "__lane_summary__",
+          "fromPos": 0,
+          "toPos": 4
+        }
+      ],
+      "expected": {
+        "ai": 9,
+        "mcpSpans": 3
+      }
+    },
+    {
+      "id": "hidden-entry-and-hidden-phase",
+      "note": "非表示の項目と段階は、画面では数え、MCP は除く（既知の違い）。ai は両方が数える分、screenHiddenAi は画面だけが数える分。",
+      "entries": [
+        {
+          "id": "E1",
+          "contextMode": "mentioned",
+          "summary": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"AB\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"gpt-test\"}}]}]}]}"
+        },
+        {
+          "id": "E2",
+          "contextMode": "hidden",
+          "summary": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"WX\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"gpt-test\"}}]}]}]}"
+        }
+      ],
+      "phases": [
+        {
+          "id": "P1",
+          "entryId": "E1",
+          "contextModeOverride": "hidden",
+          "summaryOverride": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"UV\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"gpt-test\"}}]}]}]}"
+        }
+      ],
+      "spans": [
+        {
+          "entryId": "E2",
+          "phaseId": null,
+          "source": "ai",
+          "model": "__lane_summary__",
+          "fromPos": 0,
+          "toPos": 3
+        }
+      ],
+      "expected": {
+        "ai": 2,
+        "screenHiddenAi": 4,
+        "mcpSpans": 1
+      }
+    }
+  ]
+}

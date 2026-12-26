@@ -78,6 +78,7 @@ const AUDIT_EXPORT_SAFE_READ_COMMANDS = new Set([
   "db_execute",
   "ai_audit_read_snapshot",
   "ai_audit_verify",
+  "chronicle_ai_event_list",
 ]);
 
 function runQueuedItem<T>(item: QueueItem<T>): Promise<void> {

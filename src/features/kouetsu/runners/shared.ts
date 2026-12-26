@@ -80,7 +80,7 @@ export function commonParams() {
   return {
     projectId: useTreeStore.getState().projectId,
     lang: getCurrentProjectLanguage(),
-    model: useAiSettingsStore.getState().settings?.model ?? "gpt-4o-mini",
+    model: useAiSettingsStore.getState().settings?.model ?? "",
     customKouetsu: useSettingsStore
       .getState()
       .get("aiPrompt.custom.kouetsu", ""),

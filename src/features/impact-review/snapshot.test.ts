@@ -58,7 +58,7 @@ interface SnapshotProxyRow {
   phaseDetailName: string | null;
   phaseDetailValue: string | null;
   fieldType: string | null;
-  includedDetailNames: string | null;
+  includedDetails: string | null;
 }
 
 const proxyColumns: Array<keyof SnapshotProxyRow> = [
@@ -84,7 +84,7 @@ const proxyColumns: Array<keyof SnapshotProxyRow> = [
   "phaseDetailName",
   "phaseDetailValue",
   "fieldType",
-  "includedDetailNames",
+  "includedDetails",
 ];
 
 function proxyRow(
@@ -402,9 +402,9 @@ describe("buildCodexSnapshot", () => {
     ]);
   });
 
-  it.each([null, "{", "{}", '["年齢",null]'])(
-    "欄名の一覧が %j なら空集合として扱う",
-    async (includedDetailNames) => {
+  it.each([null, "{", "[]", '{"a":null}'])(
+    "欄の定義データが %j なら空の Map として扱う",
+    async (includedDetails) => {
       mockInvoke.mockResolvedValueOnce({
         rows: [
           proxyRow({
@@ -416,13 +416,13 @@ describe("buildCodexSnapshot", () => {
             contextMode: "mentioned",
             sourceLineage: "lineage",
             sourceSeq: "1",
-            includedDetailNames,
+            includedDetails,
           }),
         ],
       });
-      expect(
-        (await buildCodexSnapshot("entry-1"))?.includedDetailNames,
-      ).toEqual(new Set());
+      expect((await buildCodexSnapshot("entry-1"))?.includedDetails).toEqual(
+        new Map(),
+      );
     },
   );
 
@@ -478,7 +478,7 @@ describe("buildCodexSnapshot", () => {
           contextMode: "mentioned",
           sourceLineage: "5c469be051e34f31a95e0bf457806c56",
           sourceSeq: "42",
-          includedDetailNames: '["年齢","役職"]',
+          includedDetails: '{"detail-age":"年齢","detail-role":"役職"}',
         }),
         proxyRow({
           kind: "detail",
@@ -546,7 +546,10 @@ describe("buildCodexSnapshot", () => {
       },
       contextMode: "mentioned",
       hasRestrictedPhases: true,
-      includedDetailNames: new Set(["年齢", "役職"]),
+      includedDetails: new Map([
+        ["detail-age", "年齢"],
+        ["detail-role", "役職"],
+      ]),
       summaryUnreadable: false,
       unreadablePhaseSummaryIds: new Set(),
       snapshot: {
@@ -554,7 +557,14 @@ describe("buildCodexSnapshot", () => {
         aliases: ["アリー"],
         summary: "主人公。",
         contentPlain: "町に住んでいる。",
-        details: [{ name: "年齢", value: "15", fieldType: "text" }],
+        details: [
+          {
+            definitionId: "detail-age",
+            name: "年齢",
+            value: "15",
+            fieldType: "text",
+          },
+        ],
         phases: [
           {
             phaseId: "phase-secret",
@@ -563,6 +573,7 @@ describe("buildCodexSnapshot", () => {
             contentPlain: null,
             details: [
               {
+                definitionId: "detail-role",
                 name: "役職",
                 value: "reference-id",
                 fieldType: "codex_reference",

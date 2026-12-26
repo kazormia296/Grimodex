@@ -118,10 +118,27 @@ export function dispatchAgentRunInvoke(
               : undefined,
           ),
       ),
-      [interruptedContent]: handler(interruptedContent, readInterruptedContent),
+      [interruptedContent]: handler(
+        interruptedContent,
+        (request, lifecycle, context, gate) =>
+          readInterruptedContent(
+            request,
+            lifecycle,
+            context,
+            gate,
+            backend ?? undefined,
+          ),
+      ),
       [closeAfterPreserve]: handler(
         closeAfterPreserve,
-        closeInterruptedAfterPreserve,
+        (request, lifecycle, context, gate) =>
+          closeInterruptedAfterPreserve(
+            request,
+            lifecycle,
+            context,
+            gate,
+            backend ?? undefined,
+          ),
       ),
       [resume]: handler(resume, (request, lifecycle, context, gate) =>
         resumeDeps

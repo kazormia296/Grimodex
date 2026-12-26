@@ -981,6 +981,7 @@ export interface NapiBackendLike {
     projectId: string,
     eventId: string,
   ): Promise<string>;
+  chronicleAiEventList?(projectId: string): Promise<string>;
   authorDeclarationSummary?(projectId: string): Promise<string>;
   eventSetParticipants?(payload: unknown): Promise<string>;
   projectCalendarUpsert?(payload: unknown): Promise<string>;
@@ -1326,6 +1327,10 @@ export interface NapiBackendLike {
   nir1EntityRelationRevisionPrepare?(
     payload: unknown,
     workspaceBinding: unknown,
+  ): Promise<string>;
+  nir1EntityRelationBulkReviewList?(
+    payload: unknown,
+    callerIdentity?: string,
   ): Promise<string>;
   /** Cold reader for an explicitly human-approved typed Revision. */
   nir1EntityRelationRevisionRead?(
@@ -8930,6 +8935,32 @@ function requireNir1ChangeReviewReadRequest(args: CommandArgs): CommandArgs {
   };
 }
 
+function requireNir1EntityRelationBulkReviewList(
+  args: CommandArgs,
+): CommandArgs {
+  const command = "nir1_entity_relation_bulk_review_list";
+  requireExactKeys(
+    args,
+    ["expectedWorkspacePath", "projectId", "cursor", "limit"],
+    command,
+  );
+  const exact = (key: string) => {
+    const value = requireNonEmptyString(args, key, command);
+    if (/^[\s\u0085]|[\s\u0085]$/u.test(value)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: expected an exact string`,
+      );
+    }
+    return value;
+  };
+  return {
+    expectedWorkspacePath: exact("expectedWorkspacePath"),
+    projectId: exact("projectId"),
+    cursor: args.cursor === null ? null : exact("cursor"),
+    limit: requireIntegerInRange(args, "limit", 1, 50, command),
+  };
+}
+
 function requireNir1EntityRelationRevisionReadRequest(
   args: CommandArgs,
 ): CommandArgs {
@@ -11256,6 +11287,17 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         ),
       ),
   },
+  // 年表の AI 抽出を通って取り込まれた出来事の一覧（監査 ZIP 用の作者本人の読み取り）。読み取りだけ。
+  chronicle_ai_event_list: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.chronicleAiEventList,
+          "chronicleAiEventList",
+        )(requireStateId(a, "projectId", "chronicle_ai_event_list")),
+      ),
+  },
   author_declaration_summary: {
     run: async (b, a) => {
       const command = "author_declaration_summary";
@@ -12387,6 +12429,20 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         await callPublicationEntry1(
           requireNapiMethod(b, b.nir1ChangeReviewRead, "nir1ChangeReviewRead"),
           requireNir1ChangeReviewReadRequest(a),
+          callerIdentityWire(a),
+        ),
+      ),
+  },
+  nir1_entity_relation_bulk_review_list: {
+    run: async (b, a) =>
+      parseWire(
+        await callPublicationEntry1(
+          requireNapiMethod(
+            b,
+            b.nir1EntityRelationBulkReviewList,
+            "nir1EntityRelationBulkReviewList",
+          ),
+          requireNir1EntityRelationBulkReviewList(a),
           callerIdentityWire(a),
         ),
       ),

@@ -2914,6 +2914,12 @@ export function createMastraTurnOwner(
                 chatSessionId: turn.chatSessionId,
                 authorWorkingMemoryEnabled: settings.workingMemory,
                 ...(summary ? { summary } : {}),
+                getSaveRun: () => {
+                  const runId = memoryRunId ?? turn.recordingStarted?.runId;
+                  return runId === undefined
+                    ? undefined
+                    : { runId, turnId: turn.turnId };
+                },
                 ...(memoryRunId && !options.runRecording
                   ? { durableRun: { runId: memoryRunId, turnId: turn.turnId } }
                   : {}),
