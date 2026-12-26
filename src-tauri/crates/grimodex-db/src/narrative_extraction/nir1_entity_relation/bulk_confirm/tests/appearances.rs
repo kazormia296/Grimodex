@@ -20,13 +20,13 @@ fn body(db: &Database, text: &str, linked: bool, bytes: usize) -> Result<()> {
     };
     let mut doc = json!({"type":"doc", "content":[{"type":"paragraph", "content":[
         {"type":"text","text":text,"marks":marks},
-        {"type":"text","text":"body-only-434"}
+        {"type":"text","text":"body-only-txt"}
     ]}]})
     .to_string();
     doc.extend(std::iter::repeat_n(' ', bytes.saturating_sub(doc.len())));
     db.with_conn(|c| {
         c.execute(
-            "UPDATE tree_nodes SET content=?1, title='title-only-434' WHERE id='nir1'",
+            "UPDATE tree_nodes SET content=?1, title='title-only-txt' WHERE id='nir1'",
             [doc],
         )?;
         Ok(())
@@ -265,17 +265,17 @@ fn body_checks_are_read_only_and_never_publish_the_document() -> Result<()> {
         let page =
             super::super::read_nir1_entity_relation_bulk_review_list(conn, PROJECT, None, 1)?;
         assert_eq!(page["rows"][0]["initialScene"]["sceneId"], "nir1");
-        for marker in ["body-only-434", "title-only-434"] {
+        for marker in ["body-only-txt", "title-only-txt"] {
             assert!(!page.to_string().contains(marker));
         }
         let error = super::super::read_nir1_entity_relation_bulk_review_list(
             conn,
             PROJECT,
-            Some("body-only-434"),
+            Some("body-only-txt"),
             1,
         )
         .unwrap_err();
-        assert!(!format!("{error:#}").contains("body-only-434"));
+        assert!(!format!("{error:#}").contains("body-only-txt"));
         assert_eq!(conn.total_changes(), before);
         Ok(())
     })

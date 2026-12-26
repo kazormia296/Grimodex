@@ -337,6 +337,13 @@ impl Review {
     }
 }
 
+/// What the change feed holds for one Scope generation of a Scene.
+#[derive(Default)]
+struct Generation {
+    records: HashSet<String>,
+    changes: Vec<(Value, Vec<String>)>,
+}
+
 /// Find approvals whose Scope became unavailable solely through recorded tree placement edits.
 pub(super) fn moved_revisions(
     conn: &Connection,
@@ -412,33 +419,34 @@ pub(super) fn moved_revisions(
         .values()
         .map(|(scene, _, _)| scene.as_str())
         .collect();
+    // A Scope record without a tree change still counts towards its generation.
     let mut query = conn.prepare_cached(
-        "SELECT json_extract(s.object_key_json,'$.sceneId'), s.after_version,
+        "SELECT json_extract(s.object_key_json,'$.sceneId'), s.after_version, s.id,
                 t.object_key_json, t.changed_paths_json
            FROM narrative_change_events s
-           JOIN narrative_change_events t
+           LEFT JOIN narrative_change_events t
              ON t.project_id=s.project_id AND t.transaction_id=s.transaction_id
+            AND json_extract(t.object_key_json,'$.kind') IN ('scene','component')
           WHERE s.project_id=?1
             AND json_extract(s.object_key_json,'$.kind')='scene-scope'
-            AND json_extract(s.object_key_json,'$.sceneId') IN (SELECT value FROM json_each(?2))
-            AND json_extract(t.object_key_json,'$.kind') IN ('scene','component')",
+            AND json_extract(s.object_key_json,'$.sceneId') IN (SELECT value FROM json_each(?2))",
     )?;
     let mut rows = query.query(params![project, serde_json::to_string(&scenes)?])?;
-    let mut events = HashMap::<String, HashMap<i64, Vec<(Value, Vec<String>)>>>::new();
+    let mut events = HashMap::<String, HashMap<i64, Generation>>::new();
     while let Some(row) = rows.next()? {
         let scene: String = row.get(0)?;
         let Some(version) = row.get::<_, Option<i64>>(1)? else {
             continue;
         };
-        let key: Value = serde_json::from_str(&row.get::<_, String>(2)?).unwrap_or(Value::Null);
+        let recorded = events.entry(scene).or_default().entry(version).or_default();
+        recorded.records.insert(row.get(2)?);
+        let Some(key) = row.get::<_, Option<String>>(3)? else {
+            continue;
+        };
+        let key: Value = serde_json::from_str(&key).unwrap_or(Value::Null);
         let paths: Vec<String> =
-            serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or_default();
-        events
-            .entry(scene)
-            .or_default()
-            .entry(version)
-            .or_default()
-            .push((key, paths));
+            serde_json::from_str(&row.get::<_, String>(4)?).unwrap_or_default();
+        recorded.changes.push((key, paths));
     }
 
     let mut moved = HashSet::new();
@@ -461,10 +469,16 @@ pub(super) fn moved_revisions(
             continue;
         };
         let explained = (generation + 1..=current).all(|version| {
-            let Some(version_events) = scene_events.get(&version) else {
+            let Some(recorded) = scene_events.get(&version) else {
                 return false;
             };
-            let placements: Vec<_> = version_events
+            // A Scene created again under its old id restarts at generation 1.
+            // With two records it is unknown which change this generation was.
+            if recorded.records.len() != 1 {
+                return false;
+            }
+            let placements: Vec<_> = recorded
+                .changes
                 .iter()
                 .filter(|(key, _)| {
                     let target = match key["kind"].as_str() {

@@ -209,6 +209,20 @@ fn source_edits_and_restore_keep_the_approved_id_but_require_review() -> Result<
     Ok(())
 }
 
+/// A restore advances the Semantic Epoch, so the approval reports another
+/// reason and a later move does not count as the only change.
+#[test]
+fn a_move_after_a_restore_stays_unverifiable() -> Result<()> {
+    let db = fixture()?;
+    approve(&db, "a3-source", &["nir1-edge"])?;
+    restore(&db)?;
+    change(&db, "a3-source", "sortOrder", json!("b1"), "move")?;
+    let item = row(&db)?;
+    assert_eq!(item["status"], "needsReview");
+    assert_eq!(item["staleReason"], "unverifiable");
+    Ok(())
+}
+
 #[test]
 fn latest_human_approval_must_resolve_to_one_scene() -> Result<()> {
     let db = fixture()?;

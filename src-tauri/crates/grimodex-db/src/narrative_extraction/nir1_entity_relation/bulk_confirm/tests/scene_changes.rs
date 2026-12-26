@@ -6,6 +6,7 @@ use crate::narrative_extraction::{
     change_feed::NarrativeChangeOrigin, read_narrative_scene_scope, update_narrative_scene_scope,
     NarrativeSceneScopeUpdatePayload, NarrativeSceneScopeUpdateV1,
 };
+use grimodex_core::narrative_scene_scope::NarrativeSceneScopeBindingV1;
 
 fn delete(db: &Database, id: &str) -> Result<Value> {
     let result = tree_node_delete(
@@ -25,20 +26,29 @@ fn delete(db: &Database, id: &str) -> Result<Value> {
     Ok(result.get("__writeReceipt").cloned().unwrap_or(result))
 }
 
-fn undo(db: &Database, id: &str, receipt: Value, parent: Option<&str>) -> Result<()> {
+/// Creates the node again under its old id: as the undo of a delete when a
+/// receipt is given, otherwise as a new forward creation.
+fn create(db: &Database, id: &str, receipt: Option<Value>, parent: Option<&str>) -> Result<()> {
+    let undone = |key: &str| {
+        receipt
+            .as_ref()
+            .map(|receipt| receipt[key].as_str().unwrap().to_owned())
+    };
     tree_node_create(
         db,
         TreeNodeCreatePayload {
             id: id.into(),
             project_id: PROJECT.into(),
-            request_id: format!("undo-{id}"),
+            request_id: format!("create-{id}"),
             session_id: "session".into(),
-            event_uid: format!("event-undo-{id}"),
-            origin: NarrativeChangeOrigin::Undo,
-            original_transaction_id: Some(
-                receipt["maintenanceTransactionId"].as_str().unwrap().into(),
-            ),
-            undo_journal_id: Some(receipt["undoJournalId"].as_str().unwrap().into()),
+            event_uid: format!("event-create-{id}"),
+            origin: if receipt.is_some() {
+                NarrativeChangeOrigin::Undo
+            } else {
+                NarrativeChangeOrigin::Human
+            },
+            original_transaction_id: undone("maintenanceTransactionId"),
+            undo_journal_id: undone("undoJournalId"),
             parent_id: parent.map(String::from),
             node_type: if parent.is_some() { "scene" } else { "folder" }.into(),
             title: id.into(),
@@ -91,6 +101,41 @@ fn recorded_placement(db: &Database) -> Result<Vec<(String, String)>> {
     })
 }
 
+fn scope_binding(db: &Database, scene: &str) -> Result<NarrativeSceneScopeBindingV1> {
+    db.with_read_transaction(|c| Ok(read_narrative_scene_scope(c, PROJECT, scene)?.binding))
+}
+
+/// Saves the constraints of `saved` on the Scene, which advances its Scope
+/// generation without a tree change.
+fn save_scope(
+    db: &Database,
+    scene: &str,
+    tag: &str,
+    saved: NarrativeSceneScopeBindingV1,
+) -> Result<()> {
+    update_narrative_scene_scope(
+        db,
+        NarrativeSceneScopeUpdatePayload {
+            project_id: PROJECT.into(),
+            scene_id: scene.into(),
+            request_id: format!("update-{tag}"),
+            session_id: "session".into(),
+            event_uid: format!("scope-event-{tag}"),
+            base_version: scope_binding(db, scene)?.version,
+            updated_at: "2026-12-23T00:00:00.000Z".into(),
+            scope: NarrativeSceneScopeUpdateV1 {
+                schema_version: 1,
+                compatibility_marker: saved.compatibility_marker,
+                query_identity: saved.query_identity,
+                material_constraint: saved.material_constraint,
+                knowledge_holder: saved.knowledge_holder,
+                audience: saved.audience,
+            },
+        },
+    )?;
+    Ok(())
+}
+
 #[test]
 fn undo_and_explicit_scope_do_not_restore_an_approval() -> Result<()> {
     for chapter in [false, true] {
@@ -98,43 +143,62 @@ fn undo_and_explicit_scope_do_not_restore_an_approval() -> Result<()> {
         sql(&db, "UPDATE scene_codex_pins SET scene_id='nir1'")?;
         let rev = approve(&db, "a3-source", &["nir1-edge"])?;
         assert!(disclosed(&db, &rev, "nir1")?);
-        let binding = |scene| {
-            db.with_read_transaction(|c| Ok(read_narrative_scene_scope(c, PROJECT, scene)?.binding))
-        };
-        let saved = binding("a3-source")?;
+        let saved = scope_binding(&db, "a3-source")?;
         let receipt = delete(&db, "a3-source")?;
         let folder = chapter.then(|| delete(&db, "chapter")).transpose()?;
         retired(&db, &rev)?;
         assert_eq!(initial(&db)?, Value::Null);
         if let Some(receipt) = folder {
-            undo(&db, "chapter", receipt, None)?;
+            create(&db, "chapter", Some(receipt), None)?;
         }
-        undo(&db, "a3-source", receipt, Some("chapter"))?;
+        create(&db, "a3-source", Some(receipt), Some("chapter"))?;
         retired(&db, &rev)?;
         assert_eq!(row(&db)?["initialScene"]["scopeUnset"], true);
-        update_narrative_scene_scope(
-            &db,
-            NarrativeSceneScopeUpdatePayload {
-                project_id: PROJECT.into(),
-                scene_id: "a3-source".into(),
-                request_id: "update".into(),
-                session_id: "session".into(),
-                event_uid: "scope-event".into(),
-                base_version: binding("a3-source")?.version,
-                updated_at: "2026-12-23T00:00:00.000Z".into(),
-                scope: NarrativeSceneScopeUpdateV1 {
-                    schema_version: 1,
-                    compatibility_marker: saved.compatibility_marker,
-                    query_identity: saved.query_identity,
-                    material_constraint: saved.material_constraint,
-                    knowledge_holder: saved.knowledge_holder,
-                    audience: saved.audience,
-                },
-            },
-        )?;
+        save_scope(&db, "a3-source", "explicit", saved)?;
         retired(&db, &rev)?;
         assert_eq!(row(&db)?["initialScene"]["scopeUnset"], false);
     }
+    Ok(())
+}
+
+/// A Scene created again under the same id starts its Scope generation at 1
+/// again, so the change feed holds two records for one generation. The earlier
+/// move must not explain a later change that is not a move.
+#[test]
+fn a_recreated_scene_does_not_borrow_an_earlier_move() -> Result<()> {
+    let db = fixture()?;
+    change(&db, "a3-source", "sortOrder", json!("b1"), "earlier-move")?;
+    let moved_generation = scope_binding(&db, "a3-source")?.version;
+    delete(&db, "a3-source")?;
+    create(&db, "a3-source", None, Some("chapter"))?;
+    let save = |tag: &str| -> Result<()> {
+        save_scope(&db, "a3-source", tag, scope_binding(&db, "a3-source")?)
+    };
+    // Approve one generation before the one the earlier move was recorded at.
+    for step in 1..moved_generation - 1 {
+        save(&format!("before-{step}"))?;
+    }
+    run_incremental_freshness_cycle(&db)?;
+    let revision = approve(&db, "a3-source", &["nir1-edge"])?;
+    assert_eq!(row(&db)?["status"], "confirmed");
+    save("after")?;
+    assert_eq!(scope_binding(&db, "a3-source")?.version, moved_generation);
+    let records: i64 = db.with_conn(|c| {
+        Ok(c.query_row(
+            "SELECT COUNT(*) FROM narrative_change_events
+              WHERE json_extract(object_key_json,'$.kind')='scene-scope'
+                AND json_extract(object_key_json,'$.sceneId')='a3-source'
+                AND after_version=?1",
+            [moved_generation],
+            |row| row.get(0),
+        )?)
+    })?;
+    assert_eq!(records, 2, "records of generation {moved_generation}");
+    assert_eq!(
+        unavailable_reason(&db, &revision)?,
+        "source-revision-changed"
+    );
+    assert_eq!(row(&db)?["staleReason"], "unverifiable");
     Ok(())
 }
 
