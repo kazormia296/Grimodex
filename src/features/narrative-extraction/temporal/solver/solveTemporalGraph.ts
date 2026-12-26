@@ -357,7 +357,8 @@ export function solveTemporalGraph(
   const conflicts: TemporalSolverResult["conflicts"][number][] = [];
   let solveRetries = 0;
   let hasMoreConflicts = false;
-  for (const component of components) {
+  // 全体が解けるなら食い違いは無いので、まとまりごとの解き直しはしない。
+  for (const component of hard.ok ? [] : components) {
     const componentIsTouched = component.some((constraint) =>
       touched.has(constraint.id),
     );
