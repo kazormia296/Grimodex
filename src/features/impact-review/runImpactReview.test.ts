@@ -160,6 +160,7 @@ describe("runImpactReview", () => {
     });
     const current = {
       ...snap,
+      summary: "現在の基本概要",
       phases: [
         {
           phaseId: "p1",
@@ -191,6 +192,7 @@ describe("runImpactReview", () => {
     });
     vi.mocked(getBaseline).mockResolvedValue({
       ...snap,
+      summary: "以前の基本概要",
       phases: [
         {
           phaseId: "p1",
@@ -259,6 +261,12 @@ describe("runImpactReview", () => {
     expect(JSON.stringify(payloadByScene.get("s2"))).not.toContain(
       "前段階の変更",
     );
+    expect(payloadByScene.get("s1")?.changes).not.toContainEqual(
+      expect.objectContaining({ field: "summary", new: "現在の基本概要" }),
+    );
+    expect(payloadByScene.get("s2")?.changes).not.toContainEqual(
+      expect.objectContaining({ field: "summary", new: "現在の基本概要" }),
+    );
     expect(payloadByScene.get("s1")?.change_summary).toContain("前段階");
     expect(payloadByScene.get("s1")?.change_summary).not.toContain("後段階");
     expect(payloadByScene.get("s2")?.change_summary).toContain("前段階");
@@ -267,6 +275,26 @@ describe("runImpactReview", () => {
       payloadByScene.get("s2")?.change_id,
     );
   });
+  it("sends a basic summary change to scenes with no phase summary override", async () => {
+    vi.mocked(getBaseline).mockResolvedValue({ ...snap, summary: "以前の基本概要" });
+    vi.mocked(narrowCandidateScenes).mockResolvedValue([
+      { sceneId: "s1", score: 1, matchedBy: ["dense"] },
+    ]);
+
+    const result = await runImpactReview("e1");
+
+    expect(result.status).toBe("started");
+    const payload = JSON.parse(
+      vi.mocked(runPostEffectMulti).mock.calls[0][0].scenes[0].codex_payload_json,
+    );
+    expect(payload.changes).toContainEqual({
+      field: "summary",
+      name: null,
+      old: "以前の基本概要",
+      new: snap.summary,
+    });
+  });
+
   it("returns no-change and does NOT run when baseline equals current", async () => {
     vi.mocked(getBaseline).mockResolvedValue({ ...snap });
     const res = await runImpactReview("e1");

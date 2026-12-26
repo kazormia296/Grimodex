@@ -216,18 +216,11 @@ async function payloadsForScenes(
     const sceneChanges = changesForAi(
       changes.filter((change) => {
         const phaseId = phaseIdsByChange.get(change);
-        if (phaseId === undefined || !positionedPhaseIds.has(phaseId)) {
-          return true;
-        }
-        if (!applicableIds.has(phaseId)) return false;
-        const phaseIndex = applicablePhases.findIndex(
-          (phase) => phase.id === phaseId,
-        );
-        return !applicablePhases.slice(phaseIndex + 1).some((phase) => {
-          if (change.field === "phase_summary") {
+        const isOverridden = (phase: (typeof applicablePhases)[number]) => {
+          if (change.field === "summary" || change.field === "phase_summary") {
             return phase.summaryOverride != null;
           }
-          if (change.field === "phase_content") {
+          if (change.field === "content" || change.field === "phase_content") {
             return phase.contentOverride != null;
           }
           const definitionId = [...built.includedDetails].find(
@@ -238,7 +231,16 @@ async function payloadsForScenes(
               (detail) =>
                 detail.definitionId === definitionId && detail.value != null,
             );
-        });
+        };
+        if (phaseId === undefined) {
+          return !applicablePhases.some(isOverridden);
+        }
+        if (!positionedPhaseIds.has(phaseId)) return true;
+        if (!applicableIds.has(phaseId)) return false;
+        const phaseIndex = applicablePhases.findIndex(
+          (phase) => phase.id === phaseId,
+        );
+        return !applicablePhases.slice(phaseIndex + 1).some(isOverridden);
       }),
       phaseIdsByChange,
       built,
