@@ -2460,6 +2460,7 @@ describe("Codex App Server manager", () => {
       },
     });
     expect(starts[1].params).not.toHaveProperty("config");
+    expect(starts[1].params).toMatchObject({ approvalsReviewer: "user" });
     await manager.dispose();
   });
 
