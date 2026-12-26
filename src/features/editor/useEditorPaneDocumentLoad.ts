@@ -667,6 +667,13 @@ export function useEditorPaneDocumentLoad({
               });
             });
           }
+          // 下書きを戻す前の、読んだ本文の画面の形を控える（帯の「保持」が使う）。
+          if (sceneBodyBaselineRef.current) {
+            sceneBodyBaselineRef.current = {
+              ...sceneBodyBaselineRef.current,
+              shownDoc: editor!.state.doc,
+            };
+          }
 
           // Publish the canonical binding only after every awaited setup step
           // has finished. Publishing it before sidecar loading lets the shared

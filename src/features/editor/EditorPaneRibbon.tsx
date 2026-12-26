@@ -32,7 +32,7 @@ interface EditorPaneRibbonProps {
   chronicleEventTitle: string;
   documentKey: DocumentKey | null;
   editorInstanceId: EditorInstanceId;
-  onKeepExternalEdit?: () => void | Promise<void>;
+  onKeepExternalEdit?: () => void | Promise<void | false>;
   onReloadExternalEdit?: () => void | Promise<void>;
   /** 同じ本文のもう片側が AI の差分を出していて、この画面は読むだけ。 */
   isLockedByPeerDiff?: boolean;

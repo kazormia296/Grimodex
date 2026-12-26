@@ -28633,6 +28633,9 @@ export async function createBrowserMock(
         return (await handleAiAuditReadSnapshot(args)) as T;
       case "ai_audit_verify":
         return (await handleAiAuditVerify(args)) as T;
+      // The browser mock keeps no narrative apply records, so the audit list is empty.
+      case "chronicle_ai_event_list":
+        return [] as T;
       case "lint_ignore_list":
         return handleLintIgnoreList(args) as T;
       case "lint_ignore_list_scene":

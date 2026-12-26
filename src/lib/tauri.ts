@@ -314,6 +314,7 @@ const READ_ONLY_COMMAND_TIMEOUTS = new Map<string, number>([
   ["fts_search", IPC_TIMEOUT_MS],
   ["nir1_evidence_qualify", IPC_TIMEOUT_MS],
   ["nir1_pack_context", IPC_TIMEOUT_MS],
+  ["nir1_entity_relation_bulk_review_list", IPC_TIMEOUT_MS],
   ["nir1_entity_relation_revision_read", IPC_TIMEOUT_MS],
   ["nir1_entity_relation_approved_codex_filter", IPC_TIMEOUT_MS],
   ["nir1_entity_relation_revision_read_current", IPC_TIMEOUT_MS],
@@ -379,6 +380,7 @@ const DERIVED_INDEX_COMMANDS = new Set([
 const AUDIT_EXPORT_READ_COMMANDS = new Set([
   "ai_audit_read_snapshot",
   "ai_audit_verify",
+  "chronicle_ai_event_list",
 ]);
 
 function sqlCodeOnly(sql: string): string | null {
