@@ -705,8 +705,32 @@ fn normalize_canonical_fragment<E>(
     Ok(())
 }
 
+fn emit_canonical_piece<E>(
+    piece: &str,
+    offset: &mut u64,
+    emit: &mut dyn FnMut(&str) -> Result<(), E>,
+) -> Result<(), E> {
+    *offset += piece.encode_utf16().count() as u64;
+    emit(piece)
+}
+
+fn normalize_canonical_fragment_at<E>(
+    value: &str,
+    offset: &mut u64,
+    emit: &mut dyn FnMut(&str) -> Result<(), E>,
+    check: &mut dyn FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    normalize_canonical_fragment(
+        value,
+        &mut |piece| emit_canonical_piece(piece, offset, emit),
+        check,
+    )
+}
+
 fn append_canonical_inline_text<E>(
     node: &Value,
+    offset: &mut u64,
+    ranges: &mut Vec<(u64, u64)>,
     emit: &mut dyn FnMut(&str) -> Result<(), E>,
     check: &mut dyn FnMut() -> Result<(), E>,
 ) -> Result<(), E> {
@@ -714,18 +738,20 @@ fn append_canonical_inline_text<E>(
     match node.get("type").and_then(Value::as_str) {
         Some("text") => {
             if let Some(text) = node.get("text").and_then(Value::as_str) {
-                normalize_canonical_fragment(text, emit, check)?;
+                normalize_canonical_fragment_at(text, offset, emit, check)?;
             }
         }
-        Some("hardBreak") => emit("\n")?,
+        Some("hardBreak") => emit_canonical_piece("\n", offset, emit)?,
         Some("ruby") => {
+            let start = *offset;
             if let Some(base) = node
                 .get("attrs")
                 .and_then(|attrs| attrs.get("base"))
                 .and_then(Value::as_str)
             {
-                normalize_canonical_fragment(base, emit, check)?;
+                normalize_canonical_fragment_at(base, offset, emit, check)?;
             }
+            ranges.push((start, *offset));
         }
         Some("mention") => {
             let label = node
@@ -738,14 +764,14 @@ fn append_canonical_inline_text<E>(
                         .and_then(Value::as_str)
                 })
                 .unwrap_or_default();
-            emit("@")?;
-            normalize_canonical_fragment(label, emit, check)?;
+            emit_canonical_piece("@", offset, emit)?;
+            normalize_canonical_fragment_at(label, offset, emit, check)?;
         }
-        Some("image") => emit("\u{fffc}")?,
+        Some("image") => emit_canonical_piece("\u{fffc}", offset, emit)?,
         _ => {
             if let Some(children) = node.get("content").and_then(Value::as_array) {
                 for child in children {
-                    append_canonical_inline_text(child, emit, check)?;
+                    append_canonical_inline_text(child, offset, ranges, emit, check)?;
                 }
             }
         }
@@ -755,10 +781,11 @@ fn append_canonical_inline_text<E>(
 
 fn begin_canonical_block<E>(
     blocks: &mut usize,
+    offset: &mut u64,
     emit: &mut dyn FnMut(&str) -> Result<(), E>,
 ) -> Result<(), E> {
     if *blocks > 0 {
-        emit("\n")?;
+        emit_canonical_piece("\n", offset, emit)?;
     }
     *blocks += 1;
     Ok(())
@@ -767,48 +794,50 @@ fn begin_canonical_block<E>(
 fn collect_canonical_blocks<E>(
     node: &Value,
     blocks: &mut usize,
+    offset: &mut u64,
     emit: &mut dyn FnMut(&str) -> Result<(), E>,
     check: &mut dyn FnMut() -> Result<(), E>,
-) -> Result<(), E> {
+) -> Result<Vec<(u64, u64)>, E> {
     check()?;
-    let node_type = node.get("type").and_then(Value::as_str);
-    match node_type {
+    let mut ranges = Vec::new();
+    match node.get("type").and_then(Value::as_str) {
         Some("doc") => {
             if let Some(children) = node.get("content").and_then(Value::as_array) {
                 for child in children {
-                    collect_canonical_blocks(child, blocks, emit, check)?;
+                    ranges.extend(collect_canonical_blocks(
+                        child, blocks, offset, emit, check,
+                    )?);
                 }
             }
         }
         Some("paragraph") | Some("heading") | Some("codeBlock") | Some("sceneBeat") => {
-            begin_canonical_block(blocks, emit)?;
+            begin_canonical_block(blocks, offset, emit)?;
             if let Some(children) = node.get("content").and_then(Value::as_array) {
                 for child in children {
-                    append_canonical_inline_text(child, emit, check)?;
+                    append_canonical_inline_text(child, offset, &mut ranges, emit, check)?;
                 }
             }
         }
-        Some("horizontalRule") | Some("sceneBreak") => begin_canonical_block(blocks, emit)?,
+        Some("horizontalRule") | Some("sceneBreak") => begin_canonical_block(blocks, offset, emit)?,
         Some("image") => {
-            begin_canonical_block(blocks, emit)?;
-            emit("\u{fffc}")?;
+            begin_canonical_block(blocks, offset, emit)?;
+            emit_canonical_piece("\u{fffc}", offset, emit)?;
         }
         _ => {
             let before = *blocks;
             if let Some(children) = node.get("content").and_then(Value::as_array) {
                 for child in children {
-                    collect_canonical_blocks(child, blocks, emit, check)?;
+                    ranges.extend(collect_canonical_blocks(
+                        child, blocks, offset, emit, check,
+                    )?);
                 }
             }
-            // This mirrors collectBlocks in the TypeScript serializer: a
-            // valid empty block container is represented by an empty block so
-            // synthetic boundaries remain deterministic.
             if *blocks == before {
-                begin_canonical_block(blocks, emit)?;
+                begin_canonical_block(blocks, offset, emit)?;
             }
         }
     }
-    Ok(())
+    Ok(ranges)
 }
 
 /// A request-local projection produced while the JSON visitor walks one node.
@@ -1673,8 +1702,9 @@ pub(super) struct SceneProjection {
 pub(super) fn try_scene_projection(storage: &str) -> Option<SceneProjection> {
     let document = serde_json::from_str::<Value>(storage).ok()?;
     let mut text = String::new();
-    let result: Result<(), std::convert::Infallible> = collect_canonical_blocks(
+    let result = collect_canonical_blocks::<std::convert::Infallible>(
         &document,
+        &mut 0,
         &mut 0,
         &mut |piece| {
             text.push_str(piece);
@@ -1683,97 +1713,9 @@ pub(super) fn try_scene_projection(storage: &str) -> Option<SceneProjection> {
         &mut || Ok(()),
     );
     match result {
-        Ok(()) => Some(SceneProjection {
-            ruby_ranges: collect_projection_ruby_ranges(&document),
-            text,
-        }),
+        Ok(ruby_ranges) => Some(SceneProjection { ruby_ranges, text }),
         Err(never) => match never {},
     }
-}
-
-fn canonical_fragment(value: &str) -> String {
-    value.replace("\r\n", "\n").replace('\r', "\n")
-}
-
-fn collect_projection_ruby_ranges(document: &Value) -> Vec<(u64, u64)> {
-    fn visit(value: &Value, blocks: &mut usize, offset: &mut u64, ranges: &mut Vec<(u64, u64)>) {
-        let node_type = value.get("type").and_then(Value::as_str);
-        match node_type {
-            Some("doc") => children(value, blocks, offset, ranges),
-            Some("paragraph") | Some("heading") | Some("codeBlock") | Some("sceneBeat") => {
-                begin(blocks, offset);
-                if let Some(items) = value.get("content").and_then(Value::as_array) {
-                    for item in items {
-                        inline(item, offset, ranges);
-                    }
-                }
-            }
-            Some("horizontalRule") | Some("sceneBreak") => begin(blocks, offset),
-            Some("image") => {
-                begin(blocks, offset);
-                *offset += 1;
-            }
-            _ => {
-                let before = *blocks;
-                children(value, blocks, offset, ranges);
-                if *blocks == before {
-                    begin(blocks, offset);
-                }
-            }
-        }
-    }
-    fn begin(blocks: &mut usize, offset: &mut u64) {
-        if *blocks > 0 {
-            *offset += 1;
-        }
-        *blocks += 1;
-    }
-    fn children(value: &Value, blocks: &mut usize, offset: &mut u64, ranges: &mut Vec<(u64, u64)>) {
-        if let Some(items) = value.get("content").and_then(Value::as_array) {
-            for item in items {
-                visit(item, blocks, offset, ranges);
-            }
-        }
-    }
-    fn inline(value: &Value, offset: &mut u64, ranges: &mut Vec<(u64, u64)>) {
-        match value.get("type").and_then(Value::as_str) {
-            Some("text") => {
-                if let Some(text) = value.get("text").and_then(Value::as_str) {
-                    *offset += canonical_fragment(text).encode_utf16().count() as u64;
-                }
-            }
-            Some("ruby") => {
-                let base = value
-                    .get("attrs")
-                    .and_then(|attrs| attrs.get("base"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let start = *offset;
-                *offset += canonical_fragment(base).encode_utf16().count() as u64;
-                ranges.push((start, *offset));
-            }
-            Some("hardBreak") | Some("image") => *offset += 1,
-            Some("mention") => {
-                let attrs = value.get("attrs");
-                let label = attrs
-                    .and_then(|a| a.get("label"))
-                    .and_then(Value::as_str)
-                    .or_else(|| attrs.and_then(|a| a.get("id")).and_then(Value::as_str))
-                    .unwrap_or("");
-                *offset += 1 + canonical_fragment(label).encode_utf16().count() as u64;
-            }
-            _ => {
-                if let Some(items) = value.get("content").and_then(Value::as_array) {
-                    for item in items {
-                        inline(item, offset, ranges);
-                    }
-                }
-            }
-        }
-    }
-    let mut ranges = Vec::new();
-    visit(document, &mut 0, &mut 0, &mut ranges);
-    ranges
 }
 
 fn sha256_digest(value: &[u8]) -> String {
