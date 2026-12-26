@@ -28,10 +28,14 @@ vi.mock("../components/ChildrenBudgetSelector", () => ({
 vi.mock("../components/CodexTypedRelationsSection", () => ({
   CodexTypedRelationsSection: () => <div>関係欄</div>,
 }));
+// 呼ぶたびに新しい配列を返すと、entries に依存する effect が描き直しを繰り返すので固定する。
+const codexState = vi.hoisted(() => ({
+  entries: [] as CodexEntry[],
+  types: [] as [],
+}));
 vi.mock("../codexStore", () => ({
-  useCodexStore: (
-    selector: (s: { entries: CodexEntry[]; types: [] }) => unknown,
-  ) => selector({ entries: [], types: [] }),
+  useCodexStore: (selector: (s: typeof codexState) => unknown) =>
+    selector(codexState),
 }));
 
 import { RelationsTab } from "../components/RelationsTab";
