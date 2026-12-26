@@ -7645,6 +7645,7 @@ pub(crate) fn collect_event_snapshot(
     conn: &rusqlite::Connection,
     event_id: &str,
 ) -> anyhow::Result<Value> {
+    // 全移行の履歴照合は列追加より先。SQLite は同名の先頭列を使うので旧版だけ末尾の NULL を読む。
     let event_json: String = conn.query_row(
         "SELECT json_object(
             'id', id, 'projectId', project_id, 'title', title, 'note', note,
@@ -7657,19 +7658,19 @@ pub(crate) fn collect_event_snapshot(
             'endGranularity', end_granularity, 'precision', precision, 'kind', kind,
             'secret', secret, 'revealSceneId', reveal_scene_id,
             'authorRevealSceneId', author_reveal_scene_id,
+            'dateOrigin', date_origin,
             'version', version,
             'createdAt', created_at, 'updatedAt', updated_at
-         ) FROM events WHERE id = ?1",
+         ) FROM (SELECT events.*, NULL AS date_origin FROM events WHERE id = ?1)",
         rusqlite::params![event_id],
         |row| row.get(0),
     )?;
     let mut event_data: serde_json::Map<String, Value> = serde_json::from_str(&event_json)?;
     // 未設定なら列追加前の journal と同じ鍵・並びを保つ。
-    if event_data
-        .get("authorRevealSceneId")
-        .is_some_and(Value::is_null)
-    {
-        event_data.shift_remove("authorRevealSceneId");
+    for key in ["authorRevealSceneId", "dateOrigin"] {
+        if event_data.get(key).is_some_and(Value::is_null) {
+            event_data.shift_remove(key);
+        }
     }
 
     let participants = {
@@ -8235,8 +8236,8 @@ pub(crate) fn apply_event_snapshot(
          (id, project_id, title, note, ordinal, primary_codex_id, lane_group, location_codex_id,
           start_time, end_time, start_minute, end_minute, start_granularity,
           end_granularity, precision, kind, secret, reveal_scene_id,
-          created_at, updated_at, detail, version, author_reveal_scene_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+          created_at, updated_at, detail, version, author_reveal_scene_id, date_origin)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
          ON CONFLICT(id) DO UPDATE SET
             title = excluded.title, note = excluded.note, detail = excluded.detail,
             ordinal = excluded.ordinal,
@@ -8250,6 +8251,7 @@ pub(crate) fn apply_event_snapshot(
             precision = excluded.precision, kind = excluded.kind,
             secret = excluded.secret, reveal_scene_id = excluded.reveal_scene_id,
             author_reveal_scene_id = excluded.author_reveal_scene_id,
+            date_origin = excluded.date_origin,
             updated_at = excluded.updated_at, version = excluded.version",
         rusqlite::params![
             id,
@@ -8275,6 +8277,7 @@ pub(crate) fn apply_event_snapshot(
             ed["detail"].as_str(),
             restored_version,
             author_reveal_scene_id,
+            ed["dateOrigin"].as_str(),
         ],
     )?;
 
@@ -24562,6 +24565,98 @@ pub(crate) mod tests {
         assert_eq!(event_count(&db, &main_id), 0, "redo delete removes again");
         assert_eq!(relation_count(&db, &main_id, &other_id), 0);
         assert_eq!(relation_count(&db, &other_id, &main_id), 0);
+    }
+
+    fn insert_event_with_origin(
+        db: &Database,
+        project: &str,
+        origin: Option<&str>,
+    ) -> anyhow::Result<String> {
+        let event = uuid::Uuid::new_v4().to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO events (id, project_id, title, start_time, start_granularity, date_origin, version)
+                 VALUES (?1, ?2, 'tracked', 0, 'day', ?3, 1)",
+                (&event, project, origin),
+            )?;
+            Ok(event)
+        })
+    }
+
+    fn event_date_origin(db: &Database, event_id: &str) -> anyhow::Result<Option<String>> {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT date_origin FROM events WHERE id = ?1",
+                [event_id],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
+    #[test]
+    fn event_delete_undo_restores_date_origin_and_accepts_legacy_records() -> anyhow::Result<()> {
+        let db = test_db();
+        let project = insert_project(&db);
+        for origin in [Some("app-provisional"), None] {
+            let event = insert_event_with_origin(&db, &project, origin)?;
+            let deleted = agent_event_delete_impl(
+                &db,
+                AgentEventIdPayload {
+                    project_id: project.clone(),
+                    session_id: "sess".into(),
+                    surface: None,
+                    event_id: event.clone(),
+                    base_version: 1,
+                    expected: None,
+                },
+            )?;
+            let journal = deleted["undoJournalId"].as_str().unwrap();
+            db.with_conn(|conn| {
+                let before: String = conn.query_row(
+                    "SELECT before_json FROM undo_journal WHERE id = ?1",
+                    [journal],
+                    |r| r.get(0),
+                )?;
+                let snap: Value = serde_json::from_str(&before)?;
+                assert_eq!(
+                    snap["eventData"].get("dateOrigin"),
+                    origin.map(Value::from).as_ref()
+                );
+                Ok(())
+            })?;
+            agent_undo_journal_impl(&db, undo_payload(&project, journal, "undo"))?;
+            assert_eq!(event_date_origin(&db, &event)?.as_deref(), origin);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn event_update_replays_date_origin_from_each_journal_side() -> anyhow::Result<()> {
+        let db = test_db();
+        let project = insert_project(&db);
+        let event = insert_event_with_origin(&db, &project, Some("app-provisional"))?;
+        let mut update = empty_update(&project, &event);
+        update.note = Some("AI note".into());
+        let receipt =
+            agent_event_update_with_request_impl(&db, update, Some("update-origin"), None)?;
+        let journal = receipt["undoJournalId"].as_str().unwrap();
+        db.with_conn(|conn| {
+            assert_eq!(conn.execute(
+                "UPDATE undo_journal SET before_json = json_remove(before_json, '$.eventData.dateOrigin')
+                 WHERE id = ?1 AND json_extract(before_json, '$.eventData.dateOrigin') = 'app-provisional'
+                   AND json_extract(after_json, '$.eventData.dateOrigin') = 'app-provisional'",
+                [journal],
+            )?, 1);
+            Ok(())
+        })?;
+        agent_undo_journal_impl(&db, undo_payload(&project, journal, "undo"))?;
+        assert_eq!(event_date_origin(&db, &event)?, None);
+        agent_undo_journal_impl(&db, undo_payload(&project, journal, "redo"))?;
+        assert_eq!(
+            event_date_origin(&db, &event)?.as_deref(),
+            Some("app-provisional")
+        );
+        Ok(())
     }
 
     #[test]
