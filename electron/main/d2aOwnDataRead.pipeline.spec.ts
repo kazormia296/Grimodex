@@ -840,6 +840,14 @@ function readCalls(ws: Workspace): ReadCall[] {
       args: { projectId: ws.projectId, eventId: OWN_APPLIED_EVENT_ID },
     },
     {
+      // 年表の AI 抽出の一覧（監査 ZIP 用）。この spec の取り込みの run は executionMode を持たず、
+      // サンプル作品の出来事は取り込み記録が無いので、空の一覧が成功として返る。
+      name: "chronicle AI event list (no AI run)",
+      cmd: "chronicle_ai_event_list",
+      args: { projectId: ws.projectId },
+      expectValue: [],
+    },
+    {
       name: "author declaration counts",
       cmd: "author_declaration_summary",
       args: { projectId: ws.projectId },

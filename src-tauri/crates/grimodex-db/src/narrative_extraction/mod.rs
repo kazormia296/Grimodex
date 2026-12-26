@@ -18,6 +18,7 @@ mod c2zc_canonical_cutover;
 #[cfg(feature = "c2zc-fixture-builder")]
 pub mod c2zc_restore_fixture;
 pub mod change_feed;
+pub mod chronicle_ai_event_list;
 mod chronicle_approval_date;
 mod chronicle_duplicate_recheck;
 mod chronicle_event_hints;
