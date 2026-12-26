@@ -1105,10 +1105,10 @@ fn approved_unlinked_d4_candidate_prepares_and_applies_derived_foreshadow_create
         "hypothesisId":"foreshadow-thread:1", "title":TITLE, "intent":null,
         "mechanism":null, "secret":false,
         "setups":[{"setupId":stable_id("d4-setup", "s"),"sceneId":"a",
-            "fromPos":0,"toPos":13,"role":"plant","kind":"designated_existing",
+            "fromPos":1,"toPos":14,"role":"plant","kind":"designated_existing",
             "aiStrength":null,"rationale":null}],
         "payoffs":[{"payoffId":stable_id("d4-payoff", "p"),"sceneId":"b",
-            "fromPos":0,"toPos":13,"role":"payoff","confirmed":false,"primary":true,
+            "fromPos":1,"toPos":14,"role":"payoff","confirmed":false,"primary":true,
             "rationale":null}],
         "supportEdges":[], "codexEntryIds":[]
     });
@@ -1139,6 +1139,19 @@ fn approved_unlinked_d4_candidate_prepares_and_applies_derived_foreshadow_create
         nx::narrative_extraction_prepare_commit(&db, plan.clone())
     });
     decide(&db, &saved, true, "approved").unwrap();
+    sql(
+        &db,
+        "INSERT INTO tree_nodes(id,project_id,node_type,title,content,version,updated_at,archived_at)
+         VALUES ('archived-parent','p','folder','Folder','{}',1,'2026-08-19T00:00:01.000Z','2026-08-20T00:00:00.000Z');
+         UPDATE tree_nodes SET parent_id='archived-parent' WHERE id='a';",
+    );
+    reject(&db, "NEX_SOURCE_MISSING", || {
+        nx::narrative_extraction_prepare_commit(&db, plan.clone())
+    });
+    sql(
+        &db,
+        "UPDATE tree_nodes SET archived_at=NULL WHERE id='archived-parent';",
+    );
     let prepared = nx::narrative_extraction_prepare_commit(&db, plan.clone()).unwrap();
     let applied = nx::narrative_extraction_apply_commit(
         &db,
@@ -1152,6 +1165,30 @@ fn approved_unlinked_d4_candidate_prepares_and_applies_derived_foreshadow_create
     )
     .unwrap();
     assert_eq!(applied["status"], "applied");
+    let (_, sealed_envelope) = stored(&db, &saved);
+    let expected_token = sealed_envelope["citedSceneDigests"]["project:scene:a"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let _ = nx::run_incremental_freshness_cycle(&db).unwrap();
+    db.with_conn(|conn| {
+        let read_set: String = conn.query_row(
+            "SELECT edge.read_set_json
+               FROM narrative_dependency_edges edge
+               JOIN narrative_proposal_applications application
+                 ON application.id = edge.consumer_key
+              WHERE application.proposal_id='prop'
+                AND edge.source_object_identity='project:scene:a'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            serde_json::from_str::<Value>(&read_set)?,
+            json!([expected_token])
+        );
+        Ok(())
+    })
+    .unwrap();
     db.with_conn(|conn| {
         let (roots, setups, payoffs, attribution): (i64, i64, i64, String) = conn.query_row(
             "SELECT (SELECT count(*) FROM foreshadows),
@@ -1165,6 +1202,107 @@ fn approved_unlinked_d4_candidate_prepares_and_applies_derived_foreshadow_create
             (roots, setups, payoffs, attribution.as_str()),
             (1, 1, 1, "ai")
         );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn d4_apply_rejects_overlapping_candidates_before_writing() {
+    let db = database(FORESHADOW);
+    add_beat(&db, "a");
+    let mut input = set(FORESHADOW);
+    let mut candidate = foreshadow();
+    let mut duplicate = candidate["setups"][0].clone();
+    duplicate["setupSignalId"] = json!("s2");
+    candidate["setups"] = json!([candidate["setups"][0].clone(), duplicate]);
+    candidate["payoffs"] = json!([]);
+    candidate["links"] = json!([]);
+    candidate["noPayoffFound"] = json!(true);
+    input.proposals[0].payload_json = candidate;
+    env(&mut input)["evidenceSet"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|row| row["sourceKey"] == "project:scene:a");
+    env(&mut input)["evidenceSet"][0]["fromPos"] = json!(0);
+    env(&mut input)["evidenceSet"][0]["toPos"] = json!(13);
+    let saved = save(&db, input).unwrap();
+    decide(&db, &saved, true, "approved").unwrap();
+    let policy = load_narrative_runtime_policy_from_db(&db).unwrap();
+    set_narrative_runtime_policy(
+        &db,
+        SetNarrativeRuntimePolicyInput {
+            expected_version: policy.version,
+            runtime_mode: "manual-apply".into(),
+            maintenance_enabled: false,
+            generic_import_enabled: false,
+            background_ai_enabled: false,
+        },
+    )
+    .unwrap();
+    let id = |prefix: &str, signal: &str| {
+        let digest = Sha256::digest(format!("prop\0{signal}").as_bytes());
+        format!("{prefix}-{}", hex::encode(&digest[..16]))
+    };
+    let revision_id = saved["revisionId"].as_str().unwrap().to_owned();
+    let plan = PrepareCommitPayload {
+        project_id: "p".into(),
+        run_id: "r".into(),
+        proposal_set_id: "set".into(),
+        request_id: "d4-overlap-request".into(),
+        plan_digest: "d4-overlap-plan".into(),
+        session_id: "d4-overlap-session".into(),
+        surface: Some("narrative-extraction".into()),
+        operations: vec![CommitOperation {
+            kind: "foreshadow.aggregate.create".into(),
+            payload: json!({
+                "foreshadowId":id("d4-foreshadow", "foreshadow-thread:1"),
+                "hypothesisId":"foreshadow-thread:1", "title":TITLE, "intent":null,
+                "mechanism":null, "secret":false,
+                "setups":[
+                    {"setupId":id("d4-setup", "s"),"sceneId":"a","fromPos":1,"toPos":14,
+                     "role":"plant","kind":"designated_existing","aiStrength":null,"rationale":null},
+                    {"setupId":id("d4-setup", "s2"),"sceneId":"a","fromPos":1,"toPos":14,
+                     "role":"plant","kind":"designated_existing","aiStrength":null,"rationale":null}
+                ],
+                "payoffs":[], "supportEdges":[], "codexEntryIds":[]
+            }),
+            proposal_id: "prop".into(),
+            revision_id: revision_id.clone(),
+        }],
+        applications: vec![CommitApplicationRef {
+            proposal_id: "prop".into(),
+            revision_id,
+        }],
+        expected_tail_ordinal: None,
+        entity_bindings: vec![],
+        expected_calendar_version: None,
+    };
+    sql(
+        &db,
+        "UPDATE narrative_extraction_runs SET surface_path_id='other' WHERE id='r'",
+    );
+    assert!(nx::narrative_extraction_prepare_commit(&db, plan.clone()).is_err());
+    sql(
+        &db,
+        "UPDATE narrative_extraction_runs SET surface_path_id='d4.review' WHERE id='r'",
+    );
+    sql(
+        &db,
+        "UPDATE narrative_proposals SET kind='plot.thread.review' WHERE id='prop'",
+    );
+    assert!(nx::narrative_extraction_prepare_commit(&db, plan.clone()).is_err());
+    sql(
+        &db,
+        "UPDATE narrative_proposals SET kind='foreshadow.thread.review' WHERE id='prop'",
+    );
+    reject(&db, "NEX_FORESHADOW_SETUP_OVERLAP", || {
+        nx::narrative_extraction_prepare_commit(&db, plan.clone())
+    });
+    db.with_conn(|conn| {
+        let count: i64 =
+            conn.query_row("SELECT count(*) FROM foreshadows", [], |row| row.get(0))?;
+        assert_eq!(count, 0);
         Ok(())
     })
     .unwrap();
@@ -1209,7 +1347,7 @@ fn d4_apply_ignores_unquoted_scene_body_edits_but_keeps_cited_scene_fresh() {
         kind: "foreshadow.aggregate.create".into(),
         payload: json!({"foreshadowId":digest_id("d4-foreshadow", "foreshadow-thread:1"),
             "hypothesisId":"foreshadow-thread:1","title":TITLE,"intent":null,"mechanism":null,"secret":false,
-            "setups":[{"setupId":digest_id("d4-setup", "s"),"sceneId":"a","fromPos":0,"toPos":13,
+            "setups":[{"setupId":digest_id("d4-setup", "s"),"sceneId":"a","fromPos":1,"toPos":14,
                 "role":"plant","kind":"designated_existing","aiStrength":null,"rationale":null}],
             "payoffs":[],"supportEdges":[],"codexEntryIds":[]}),
         proposal_id: proposal_id.into(),
@@ -1277,7 +1415,7 @@ fn d4_apply_ignores_unquoted_scene_body_edits_but_keeps_cited_scene_fresh() {
             kind: "foreshadow.aggregate.create".into(),
             payload: json!({"foreshadowId":digest_id("d4-foreshadow", "foreshadow-thread:1"),
                 "hypothesisId":"foreshadow-thread:1","title":TITLE,"intent":null,"mechanism":null,"secret":false,
-                "setups":[{"setupId":digest_id("d4-setup", "s"),"sceneId":"a","fromPos":0,"toPos":13,
+                "setups":[{"setupId":digest_id("d4-setup", "s"),"sceneId":"a","fromPos":1,"toPos":14,
                     "role":"plant","kind":"designated_existing","aiStrength":null,"rationale":null}],
                 "payoffs":[],"supportEdges":[],"codexEntryIds":[]}),
             proposal_id: proposal_id.into(),

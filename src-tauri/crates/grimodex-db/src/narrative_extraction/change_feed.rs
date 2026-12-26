@@ -672,7 +672,7 @@ const CANONICAL_STREAM_MAX_DEPTH: usize = 32;
 
 fn normalize_canonical_fragment<E>(
     value: &str,
-    emit: &mut dyn FnMut(&str) -> Result<(), E>,
+    emit: &mut dyn FnMut(&str, usize) -> Result<(), E>,
     check: &mut dyn FnMut() -> Result<(), E>,
 ) -> Result<(), E> {
     let mut start = 0;
@@ -692,14 +692,16 @@ fn normalize_canonical_fragment<E>(
         }
         let mut piece = &value[start..end];
         while let Some(cr) = piece.find('\r') {
-            emit(&piece[..cr])?;
-            emit("\n")?;
+            let prefix = &piece[..cr];
+            emit(prefix, prefix.encode_utf16().count())?;
             piece = &piece[cr + 1..];
-            if let Some(rest) = piece.strip_prefix('\n') {
-                piece = rest;
+            let crlf = piece.starts_with('\n');
+            emit("\n", if crlf { 2 } else { 1 })?;
+            if crlf {
+                piece = &piece[1..];
             }
         }
-        emit(piece)?;
+        emit(piece, piece.encode_utf16().count())?;
         start = end;
     }
     Ok(())
@@ -717,19 +719,40 @@ fn emit_canonical_piece<E>(
 fn normalize_canonical_fragment_at<E>(
     value: &str,
     offset: &mut u64,
+    pm_offset: &mut u64,
+    segments: &mut Vec<(u64, u64, u64, u64)>,
     emit: &mut dyn FnMut(&str) -> Result<(), E>,
     check: &mut dyn FnMut() -> Result<(), E>,
 ) -> Result<(), E> {
     normalize_canonical_fragment(
         value,
-        &mut |piece| emit_canonical_piece(piece, offset, emit),
+        &mut |piece, pm_units| {
+            let canonical_from = *offset;
+            let pm_from = *pm_offset;
+            emit_canonical_piece(piece, offset, emit)?;
+            *pm_offset += pm_units as u64;
+            record_projection_segment(segments, canonical_from, *offset, pm_from, *pm_offset);
+            Ok(())
+        },
         check,
     )
+}
+
+fn record_projection_segment(
+    segments: &mut Vec<(u64, u64, u64, u64)>,
+    canonical_from: u64,
+    canonical_to: u64,
+    pm_from: u64,
+    pm_to: u64,
+) {
+    segments.push((canonical_from, canonical_to, pm_from, pm_to));
 }
 
 fn append_canonical_inline_text<E>(
     node: &Value,
     offset: &mut u64,
+    pm_offset: &mut u64,
+    segments: &mut Vec<(u64, u64, u64, u64)>,
     ranges: &mut Vec<(u64, u64)>,
     emit: &mut dyn FnMut(&str) -> Result<(), E>,
     check: &mut dyn FnMut() -> Result<(), E>,
@@ -738,22 +761,36 @@ fn append_canonical_inline_text<E>(
     match node.get("type").and_then(Value::as_str) {
         Some("text") => {
             if let Some(text) = node.get("text").and_then(Value::as_str) {
-                normalize_canonical_fragment_at(text, offset, emit, check)?;
+                normalize_canonical_fragment_at(text, offset, pm_offset, segments, emit, check)?;
             }
         }
-        Some("hardBreak") => emit_canonical_piece("\n", offset, emit)?,
+        Some("hardBreak") => {
+            let canonical_from = *offset;
+            let pm_from = *pm_offset;
+            emit_canonical_piece("\n", offset, emit)?;
+            *pm_offset += 1;
+            record_projection_segment(segments, canonical_from, *offset, pm_from, *pm_offset);
+        }
         Some("ruby") => {
-            let start = *offset;
+            let canonical_from = *offset;
+            let pm_from = *pm_offset;
+            let segment_count = segments.len();
             if let Some(base) = node
                 .get("attrs")
                 .and_then(|attrs| attrs.get("base"))
                 .and_then(Value::as_str)
             {
-                normalize_canonical_fragment_at(base, offset, emit, check)?;
+                normalize_canonical_fragment_at(base, offset, pm_offset, segments, emit, check)?;
             }
-            ranges.push((start, *offset));
+            segments.truncate(segment_count);
+            *pm_offset = pm_from + 1;
+            record_projection_segment(segments, canonical_from, *offset, pm_from, *pm_offset);
+            ranges.push((canonical_from, *offset));
         }
         Some("mention") => {
+            let canonical_from = *offset;
+            let pm_from = *pm_offset;
+            let segment_count = segments.len();
             let label = node
                 .get("attrs")
                 .and_then(|attrs| attrs.get("label"))
@@ -765,13 +802,24 @@ fn append_canonical_inline_text<E>(
                 })
                 .unwrap_or_default();
             emit_canonical_piece("@", offset, emit)?;
-            normalize_canonical_fragment_at(label, offset, emit, check)?;
+            normalize_canonical_fragment_at(label, offset, pm_offset, segments, emit, check)?;
+            segments.truncate(segment_count);
+            *pm_offset = pm_from + 1;
+            record_projection_segment(segments, canonical_from, *offset, pm_from, *pm_offset);
         }
-        Some("image") => emit_canonical_piece("\u{fffc}", offset, emit)?,
+        Some("image") => {
+            let canonical_from = *offset;
+            let pm_from = *pm_offset;
+            emit_canonical_piece("\u{fffc}", offset, emit)?;
+            *pm_offset += 1;
+            record_projection_segment(segments, canonical_from, *offset, pm_from, *pm_offset);
+        }
         _ => {
             if let Some(children) = node.get("content").and_then(Value::as_array) {
                 for child in children {
-                    append_canonical_inline_text(child, offset, ranges, emit, check)?;
+                    append_canonical_inline_text(
+                        child, offset, pm_offset, segments, ranges, emit, check,
+                    )?;
                 }
             }
         }
@@ -782,10 +830,16 @@ fn append_canonical_inline_text<E>(
 fn begin_canonical_block<E>(
     blocks: &mut usize,
     offset: &mut u64,
+    pm_offset: &mut u64,
+    segments: &mut Vec<(u64, u64, u64, u64)>,
     emit: &mut dyn FnMut(&str) -> Result<(), E>,
 ) -> Result<(), E> {
     if *blocks > 0 {
+        let canonical_from = *offset;
+        let pm_from = *pm_offset;
         emit_canonical_piece("\n", offset, emit)?;
+        *pm_offset += 1;
+        record_projection_segment(segments, canonical_from, *offset, pm_from, *pm_offset);
     }
     *blocks += 1;
     Ok(())
@@ -795,6 +849,8 @@ fn collect_canonical_blocks<E>(
     node: &Value,
     blocks: &mut usize,
     offset: &mut u64,
+    pm_offset: &mut u64,
+    segments: &mut Vec<(u64, u64, u64, u64)>,
     emit: &mut dyn FnMut(&str) -> Result<(), E>,
     check: &mut dyn FnMut() -> Result<(), E>,
 ) -> Result<Vec<(u64, u64)>, E> {
@@ -805,35 +861,78 @@ fn collect_canonical_blocks<E>(
             if let Some(children) = node.get("content").and_then(Value::as_array) {
                 for child in children {
                     ranges.extend(collect_canonical_blocks(
-                        child, blocks, offset, emit, check,
+                        child, blocks, offset, pm_offset, segments, emit, check,
                     )?);
                 }
             }
         }
         Some("paragraph") | Some("heading") | Some("codeBlock") | Some("sceneBeat") => {
-            begin_canonical_block(blocks, offset, emit)?;
-            if let Some(children) = node.get("content").and_then(Value::as_array) {
-                for child in children {
-                    append_canonical_inline_text(child, offset, &mut ranges, emit, check)?;
+            let prior_blocks = *blocks;
+            begin_canonical_block(blocks, offset, pm_offset, segments, emit)?;
+            let pm_start = *pm_offset;
+            *pm_offset += 1;
+            if prior_blocks > 0 {
+                // The same canonical separator covers the closing/opening ProseMirror positions.
+                if let Some(segment) = segments.last_mut() {
+                    segment.2 = pm_start.saturating_sub(1);
+                    segment.3 = *pm_offset;
                 }
             }
+            if let Some(children) = node.get("content").and_then(Value::as_array) {
+                for child in children {
+                    append_canonical_inline_text(
+                        child,
+                        offset,
+                        pm_offset,
+                        segments,
+                        &mut ranges,
+                        emit,
+                        check,
+                    )?;
+                }
+            }
+            *pm_offset += 1;
         }
-        Some("horizontalRule") | Some("sceneBreak") => begin_canonical_block(blocks, offset, emit)?,
-        Some("image") => {
-            begin_canonical_block(blocks, offset, emit)?;
-            emit_canonical_piece("\u{fffc}", offset, emit)?;
+        Some("horizontalRule") | Some("sceneBreak") | Some("image") => {
+            let prior_blocks = *blocks;
+            begin_canonical_block(blocks, offset, pm_offset, segments, emit)?;
+            let canonical_from = if prior_blocks == 0 {
+                *offset
+            } else {
+                offset.saturating_sub(1)
+            };
+            let pm_from = if prior_blocks == 0 {
+                *pm_offset
+            } else {
+                pm_offset.saturating_sub(1)
+            };
+            if node.get("type").and_then(Value::as_str) == Some("image") {
+                emit_canonical_piece("\u{fffc}", offset, emit)?;
+            }
+            *pm_offset += 1;
+            if node.get("type").and_then(Value::as_str) == Some("image") {
+                record_projection_segment(segments, canonical_from, *offset, pm_from, *pm_offset);
+            } else if prior_blocks > 0 {
+                if let Some(segment) = segments.last_mut() {
+                    segment.3 = *pm_offset;
+                }
+            }
         }
         _ => {
             let before = *blocks;
             if let Some(children) = node.get("content").and_then(Value::as_array) {
                 for child in children {
                     ranges.extend(collect_canonical_blocks(
-                        child, blocks, offset, emit, check,
+                        child, blocks, offset, pm_offset, segments, emit, check,
                     )?);
                 }
             }
             if *blocks == before {
-                begin_canonical_block(blocks, offset, emit)?;
+                let canonical_from = *offset;
+                let pm_from = *pm_offset;
+                begin_canonical_block(blocks, offset, pm_offset, segments, emit)?;
+                *pm_offset += 1;
+                record_projection_segment(segments, canonical_from, *offset, pm_from, *pm_offset);
             }
         }
     }
@@ -1697,15 +1796,43 @@ pub(super) fn try_scene_canonical_text(storage: &str) -> Option<String> {
 pub(super) struct SceneProjection {
     pub(super) text: String,
     pub(super) ruby_ranges: Vec<(u64, u64)>,
+    position_segments: Vec<(u64, u64, u64, u64)>,
+}
+
+impl SceneProjection {
+    pub(super) fn canonical_range_to_prosemirror(&self, from: u64, to: u64) -> Option<(u64, u64)> {
+        let map = |offset: u64| {
+            self.position_segments.iter().find_map(
+                |&(canonical_from, canonical_to, pm_from, pm_to)| {
+                    if offset == canonical_from {
+                        Some(pm_from)
+                    } else if offset == canonical_to {
+                        Some(pm_to)
+                    } else if canonical_from < offset
+                        && offset < canonical_to
+                        && canonical_to - canonical_from == pm_to - pm_from
+                    {
+                        Some(pm_from + offset - canonical_from)
+                    } else {
+                        None
+                    }
+                },
+            )
+        };
+        Some((map(from)?, map(to)?))
+    }
 }
 
 pub(super) fn try_scene_projection(storage: &str) -> Option<SceneProjection> {
     let document = serde_json::from_str::<Value>(storage).ok()?;
     let mut text = String::new();
+    let mut position_segments = Vec::new();
     let result = collect_canonical_blocks::<std::convert::Infallible>(
         &document,
         &mut 0,
         &mut 0,
+        &mut 0,
+        &mut position_segments,
         &mut |piece| {
             text.push_str(piece);
             Ok(())
@@ -1713,7 +1840,11 @@ pub(super) fn try_scene_projection(storage: &str) -> Option<SceneProjection> {
         &mut || Ok(()),
     );
     match result {
-        Ok(ruby_ranges) => Some(SceneProjection { ruby_ranges, text }),
+        Ok(ruby_ranges) => Some(SceneProjection {
+            ruby_ranges,
+            text,
+            position_segments,
+        }),
         Err(never) => match never {},
     }
 }
@@ -4691,6 +4822,46 @@ mod tests {
             sha256_digest(scene_canonical_text(storage).as_bytes()),
             "sha256:8d6b1c5c0baf1760f2a718d303754a7f310026610dae49a09221f1a8819e5579"
         );
+    }
+
+    #[test]
+    fn canonical_projection_maps_special_nodes_to_tiptap_positions_in_one_walk() {
+        let storage = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"A"},{"type":"ruby","attrs":{"base":"漢字"}},{"type":"mention","attrs":{"label":"M"}},{"type":"image"},{"type":"hardBreak"},{"type":"text","text":"😀"}]},{"type":"paragraph","content":[{"type":"text","text":"Z"}]}]}"#;
+        let projection = try_scene_projection(storage).expect("scene projection");
+        assert_eq!(projection.text, "A漢字@M\u{fffc}\n😀\nZ");
+        assert_eq!(
+            projection.canonical_range_to_prosemirror(0, 1),
+            Some((1, 2))
+        );
+        assert_eq!(
+            projection.canonical_range_to_prosemirror(1, 3),
+            Some((2, 3))
+        );
+        assert_eq!(
+            projection.canonical_range_to_prosemirror(3, 5),
+            Some((3, 4))
+        );
+        assert_eq!(
+            projection.canonical_range_to_prosemirror(5, 6),
+            Some((4, 5))
+        );
+        assert_eq!(
+            projection.canonical_range_to_prosemirror(6, 7),
+            Some((5, 6))
+        );
+        assert_eq!(
+            projection.canonical_range_to_prosemirror(7, 9),
+            Some((6, 8))
+        );
+        assert_eq!(
+            projection.canonical_range_to_prosemirror(10, 11),
+            Some((11, 12))
+        );
+        let crlf = try_scene_projection(
+            r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"a\r\nb"}]}]}"#,
+        )
+        .expect("CRLF scene projection");
+        assert_eq!(crlf.canonical_range_to_prosemirror(2, 3), Some((4, 5)));
     }
 
     #[test]

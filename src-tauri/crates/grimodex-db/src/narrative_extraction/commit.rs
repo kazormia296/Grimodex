@@ -19,8 +19,8 @@ use super::c2zc_canonical_cutover::{
 };
 use super::change_feed::{
     append_narrative_change_transaction_in_tx, journal_op_kind_wrote_nothing,
-    try_scene_canonical_text, AppendNarrativeChangeTransactionInput, NarrativeChangeCauseKind,
-    NarrativeChangeOrigin, JOURNAL_OP_KIND_BIND,
+    try_scene_canonical_text, try_scene_projection, AppendNarrativeChangeTransactionInput,
+    NarrativeChangeCauseKind, NarrativeChangeOrigin, JOURNAL_OP_KIND_BIND,
 };
 use super::chronicle_duplicate_recheck::{LiveChronicleTitles, DUPLICATE_REVIEW_REQUIRED};
 use super::chronicle_operations::{
@@ -2920,16 +2920,50 @@ fn compile_d4_foreshadow_create(
             from >= 0 && to > from,
             "NEX_PROPOSAL_PAYLOAD_MISMATCH: invalid D4 evidence position"
         );
-        let live: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tree_nodes WHERE id=?1 AND project_id=?2
-              AND node_type='scene' AND archived_at IS NULL
-              AND (context_mode IS NULL OR context_mode <> 'hidden'))",
-            params![source, project_id],
-            |row| row.get(0),
-        )?;
-        anyhow::ensure!(live, "NEX_SOURCE_MISSING: cited D4 scene is unavailable");
+        let live = crate::domain_writes::is_live_scene(conn, project_id, source)?;
+        let storage: Option<String> = conn
+            .query_row(
+                "SELECT content FROM tree_nodes WHERE id=?1 AND project_id=?2
+                  AND node_type='scene' AND (context_mode IS NULL OR context_mode <> 'hidden')",
+                params![source, project_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let storage = storage
+            .filter(|_| live)
+            .ok_or_else(|| anyhow::anyhow!("NEX_SOURCE_MISSING: cited D4 scene is unavailable"))?;
+        let source_key = format!("project:scene:{source}");
+        let expected_digest = envelope["citedSceneDigests"][&source_key]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("NEX_READ_SET_DRIFT: cited scene digest is missing"))?;
+        let current_digest = format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(
+                try_scene_canonical_text(&storage).ok_or_else(|| anyhow::anyhow!(
+                    "NEX_READ_SET_DRIFT: cited scene body is unreadable"
+                ))?
+            ))
+        );
         anyhow::ensure!(
-            evidence.insert(anchor, (source, from, to)).is_none(),
+            current_digest == expected_digest,
+            "NEX_SOURCE_BASIS_STALE: cited source '{}' body changed",
+            source_key
+        );
+        let projection = try_scene_projection(&storage)
+            .ok_or_else(|| anyhow::anyhow!("NEX_READ_SET_DRIFT: cited scene body is unreadable"))?;
+        let (from, to) = projection
+            .canonical_range_to_prosemirror(from as u64, to as u64)
+            .ok_or_else(|| {
+                anyhow::anyhow!("NEX_PROPOSAL_PAYLOAD_MISMATCH: D4 position is not mappable")
+            })?;
+        anyhow::ensure!(
+            from < to,
+            "NEX_PROPOSAL_PAYLOAD_MISMATCH: invalid mapped D4 evidence position"
+        );
+        anyhow::ensure!(
+            evidence
+                .insert(anchor, (source, from as i64, to as i64))
+                .is_none(),
             "NEX_PROPOSAL_PAYLOAD_MISMATCH: duplicate D4 evidence"
         );
     }
@@ -3010,7 +3044,7 @@ fn compile_d4_foreshadow_create(
         edges.push(json!({"setupId":setup,"payoffId":payoff,
             "bridgeKind":item["bridgeKind"].as_str().unwrap_or("unspecified"),"explanation":null}));
     }
-    for (index, setup) in setups.iter().enumerate() {
+    for setup in &setups {
         let overlap: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM foreshadow_setups WHERE scene_id=?1
               AND from_pos < ?3 AND to_pos > ?2)",
@@ -3025,15 +3059,18 @@ fn compile_d4_foreshadow_create(
             !overlap,
             "NEX_FORESHADOW_SETUP_OVERLAP: D4 setup overlaps an existing setup"
         );
+    }
+    let candidates = setups.iter().chain(payoffs.iter()).collect::<Vec<_>>();
+    for (index, candidate) in candidates.iter().enumerate() {
         anyhow::ensure!(
-            setups[..index].iter().all(|previous| {
-                previous["sceneId"] != setup["sceneId"]
+            candidates[..index].iter().all(|previous| {
+                previous["sceneId"] != candidate["sceneId"]
                     || previous["fromPos"].as_i64().unwrap_or_default()
-                        >= setup["toPos"].as_i64().unwrap_or_default()
-                    || setup["fromPos"].as_i64().unwrap_or_default()
+                        >= candidate["toPos"].as_i64().unwrap_or_default()
+                    || candidate["fromPos"].as_i64().unwrap_or_default()
                         >= previous["toPos"].as_i64().unwrap_or_default()
             }),
-            "NEX_FORESHADOW_SETUP_OVERLAP: D4 setups overlap each other"
+            "NEX_FORESHADOW_SETUP_OVERLAP: D4 candidates overlap each other"
         );
     }
     let intent = if proposal
