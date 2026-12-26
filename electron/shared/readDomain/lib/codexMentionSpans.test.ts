@@ -18,16 +18,14 @@ const cases = JSON.parse(
   readFileSync(new URL("./mentionSpanCases.json", import.meta.url), "utf8"),
 ) as { input: string; expected: string; names: Record<string, string> }[];
 
-it("reads the shared mention span cases", () => {
-  for (const testCase of cases) {
+it.each(cases)(
+  "reads the shared mention span case: $input",
+  ({ input, expected, names }) => {
     expect(
-      replaceMentionSpansInHtml(testCase.input, (id) =>
-        id ? (testCase.names[id] ?? "") : "",
-      ),
-      testCase.input,
-    ).toBe(testCase.expected);
-  }
-});
+      replaceMentionSpansInHtml(input, (id) => (id ? (names[id] ?? "") : "")),
+    ).toBe(expected);
+  },
+);
 
 it("keeps generated outside text and removes generated private names", () => {
   let seed = 0x51f15e;
@@ -263,4 +261,49 @@ it("上書きされた属性の値と見慣れない属性名も照合の候補�
   expect(mentionSearchSecrets(raw)).toEqual(
     expect.arrayContaining(["甲", "乙", "丙", "名"]),
   );
+});
+
+it("data-kind が scene の言及は中の言及を判定し、未知の kind は番号を使わない", () => {
+  const scenes =
+    '<span data-type="mention" data-kind="scene" data-id="s">@場面<span data-type="mention" data-id="h">秘密</span></span>';
+  const unknown =
+    '<span data-type="mention" data-kind="Scene" data-id="u">秘密</span>';
+  const raw = `${scenes}${unknown}後`;
+  expect(mentionIdsInHtml(raw)).toEqual(["h"]);
+  expect(replaceMentionSpansInHtml(raw, (id) => `[${id}]`)).toBe(
+    '<span data-type="mention" data-kind="scene" data-id="s">@場面[h]</span>[null]後',
+  );
+  const secrets = mentionSearchSecrets(raw);
+  expect(secrets).toContain("秘密");
+  expect(secrets.some((value) => value.includes("@場面"))).toBe(false);
+});
+
+const PERF_BYTES = 200_000;
+const repeated = (unit: string) =>
+  unit.repeat(Math.ceil(PERF_BYTES / unit.length));
+const elapsed = (run: () => unknown) => {
+  const start = performance.now();
+  run();
+  return performance.now() - start;
+};
+
+it("閉じタグの形の繰り返しを 1 秒以内に読む", () => {
+  const raw = `前${repeated("</span ")}`;
+  let output = "";
+  expect(
+    elapsed(() => {
+      output = replaceMentionSpansInHtml(raw, () => "");
+    }),
+  ).toBeLessThan(1000);
+  expect(output).toBe("前");
+});
+
+it("属性名や値の途中の < の繰り返しを 1 秒以内に読む", () => {
+  for (const unit of ["<a b", '<b x=" y', "<span b", "<a x=y"]) {
+    const raw = repeated(unit);
+    expect(
+      elapsed(() => replaceMentionSpansInHtml(raw, () => "")),
+      unit,
+    ).toBeLessThan(1000);
+  }
 });

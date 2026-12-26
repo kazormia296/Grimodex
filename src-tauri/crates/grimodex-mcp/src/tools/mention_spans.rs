@@ -11,6 +11,8 @@ pub(crate) struct Tag {
     closing: bool,
     /// 書かれた順の全部の属性。名前は小文字。
     attrs: Vec<(String, String)>,
+    /// 属性名か引用符なしの値に引用符が混ざっている。
+    stray_quote: bool,
 }
 
 impl Tag {
@@ -82,18 +84,20 @@ pub(crate) fn read_tag(html: &str, at: usize) -> Option<Tag> {
     }
     let name = html[start..i].to_ascii_lowercase();
     let mut attrs = Vec::new();
-    let tag = |end, attrs| {
+    let mut stray_quote = false;
+    let tag = |end, attrs, stray_quote| {
         Some(Tag {
             end,
             name,
             closing,
             attrs,
+            stray_quote,
         })
     };
     if closing {
         i = skip_spaces(html, i);
         return if bytes.get(i) == Some(&b'>') {
-            tag(i, attrs)
+            tag(i, attrs, false)
         } else {
             None
         };
@@ -101,19 +105,23 @@ pub(crate) fn read_tag(html: &str, at: usize) -> Option<Tag> {
     while i < bytes.len() {
         i = skip_spaces(html, i);
         match bytes.get(i) {
-            Some(b'>') => return tag(i, attrs),
-            Some(b'/') if bytes.get(i + 1) == Some(&b'>') => return tag(i + 1, attrs),
-            Some(b'<') => return None,
+            Some(b'>') => return tag(i, attrs, stray_quote),
+            Some(b'/') if bytes.get(i + 1) == Some(&b'>') => return tag(i + 1, attrs, stray_quote),
             _ => {}
         }
         let key_start = i;
-        while i < bytes.len() && !matches!(bytes[i], b'=' | b'/' | b'>') && !is_space_at(html, i) {
+        while i < bytes.len()
+            && !matches!(bytes[i], b'=' | b'/' | b'<' | b'>')
+            && !is_space_at(html, i)
+        {
             i += char_len(html, i);
         }
-        if i == key_start {
+        // 引用符の外の `<` で打ち切る。先まで読むと、繰り返しで二乗の時間になる。
+        if i == key_start || bytes.get(i) == Some(&b'<') {
             return None;
         }
         let key = html[key_start..i].to_lowercase();
+        stray_quote |= key.contains(['"', '\'']);
         i = skip_spaces(html, i);
         let mut value = "";
         if bytes.get(i) == Some(&b'=') {
@@ -129,10 +137,14 @@ pub(crate) fn read_tag(html: &str, at: usize) -> Option<Tag> {
                 }
             } else {
                 let value_start = i;
-                while i < bytes.len() && bytes[i] != b'>' && !is_space_at(html, i) {
+                while i < bytes.len() && !matches!(bytes[i], b'<' | b'>') && !is_space_at(html, i) {
                     i += char_len(html, i);
                 }
+                if bytes.get(i) == Some(&b'<') {
+                    return None;
+                }
                 value = &html[value_start..i];
+                stray_quote |= value.contains(['"', '\'']);
             }
         }
         attrs.push((key, value.to_string()));
@@ -237,6 +249,10 @@ impl Quote {
 
 /// 開始タグが読めない言及か。引用符の外の次の span の開始までに言及の印があるかを見る。
 fn is_broken_mention(html: &str, at: usize) -> bool {
+    // 閉じタグは言及の開始にならない。
+    if html.as_bytes().get(at + 1) == Some(&b'/') {
+        return false;
+    }
     let mut quote = Quote::default();
     let mut end = html.len();
     for (n, c) in html[at + 1..].char_indices() {
@@ -248,6 +264,12 @@ fn is_broken_mention(html: &str, at: usize) -> bool {
         quote.step(c);
     }
     has_mention_mark(&html[at..end])
+}
+
+/// タグを読む。引用符が混ざった span の開始タグに言及の印があれば、読めないタグにする。
+fn read_span_aware_tag(html: &str, at: usize) -> Option<Tag> {
+    read_tag(html, at)
+        .filter(|tag| !(tag.stray_quote && tag.name == "span" && is_broken_mention(html, at)))
 }
 
 /// 言及でない壊れた span として除く範囲の終わり。次の `<`・改行・段落末まで。
@@ -319,7 +341,7 @@ impl MentionEnds<'_> {
                 }
                 self.comment_closes = false;
             }
-            let Some(tag) = read_tag(html, i) else {
+            let Some(tag) = read_span_aware_tag(html, i) else {
                 // 壊れた内側の span も深さに数え、外側を早く閉じない。
                 if starts_ignore_case(&html[i..], "<span") && is_broken_span(&html[i..]) {
                     if is_broken_mention(html, i) {
@@ -370,6 +392,7 @@ impl MentionEnds<'_> {
 }
 
 /// 言及を丸ごと除く。MCP は名前を解決しないので、後には何も置かない。
+/// 閉じた場面の言及は残し、中の言及を除く。
 pub(crate) fn strip_mentions(html: &str) -> Stripped {
     let mut ends = MentionEnds {
         html,
@@ -382,7 +405,7 @@ pub(crate) fn strip_mentions(html: &str) -> Stripped {
     let mut i = 0;
     while let Some(n) = html[i..].find('<') {
         let at = i + n;
-        let Some(tag) = read_tag(html, at) else {
+        let Some(tag) = read_span_aware_tag(html, at) else {
             if !is_broken_span(&html[at..]) {
                 i = at + 1;
                 continue;
@@ -419,6 +442,12 @@ pub(crate) fn strip_mentions(html: &str) -> Stripped {
         }
         let body = tag.end + 1;
         let (cut, end) = ends.find(body);
+        // 閉じた言及だけは `end` が `cut` より後になる。
+        if end > cut && tag.attr("data-kind") == Some("scene") {
+            // 場面名は伏せる対象でない。中へ進み、中の言及も同じ規則で除く。
+            i = body;
+            continue;
+        }
         secrets.push(html[body..cut].to_string());
         text.push_str(&html[from..at]);
         from = end;

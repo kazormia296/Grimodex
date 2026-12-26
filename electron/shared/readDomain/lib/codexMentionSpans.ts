@@ -5,6 +5,8 @@ interface ParsedTag {
   attrs: Map<string, string>;
   /** 書かれた順の全部の属性。重複した名前の 2 つ目以降も持つ。 */
   written: [string, string][];
+  /** 属性名か引用符なしの値に引用符が混ざっている。 */
+  strayQuote: boolean;
 }
 
 function readTag(html: string, at: number): ParsedTag | null {
@@ -22,7 +24,15 @@ function readTag(html: string, at: number): ParsedTag | null {
   const name = html.slice(start, i).toLowerCase();
   const attrs = new Map<string, string>();
   const written: [string, string][] = [];
-  const tag = (end: number) => ({ end, name, closing, attrs, written });
+  let strayQuote = false;
+  const tag = (end: number) => ({
+    end,
+    name,
+    closing,
+    attrs,
+    written,
+    strayQuote,
+  });
   if (closing) {
     while (/\s/.test(html[i] ?? "")) i += 1;
     return html[i] === ">" ? tag(i) : null;
@@ -32,10 +42,11 @@ function readTag(html: string, at: number): ParsedTag | null {
     if (html[i] === ">") return tag(i);
     if (html[i] === "/" && html[i + 1] === ">") return tag(i + 1);
     const keyStart = i;
-    if (html[i] === "<") return null;
-    while (i < html.length && !/[\s=/>]/.test(html[i]!)) i += 1;
-    if (i === keyStart) return null;
+    while (i < html.length && !/[\s=/<>]/.test(html[i]!)) i += 1;
+    // 引用符の外の `<` で打ち切る。先まで読むと、繰り返しで二乗の時間になる。
+    if (i === keyStart || html[i] === "<") return null;
     const key = html.slice(keyStart, i).toLowerCase();
+    strayQuote ||= /["']/.test(key);
     while (/\s/.test(html[i] ?? "")) i += 1;
     let value = "";
     if (html[i] === "=") {
@@ -50,8 +61,10 @@ function readTag(html: string, at: number): ParsedTag | null {
         // `<` を含む値の引用符の直後が区切りでなければ、後ろのタグを飲んでいる。
         if (value.includes("<") && !/[\s/>]/.test(html[i] ?? "")) return null;
       } else {
-        while (i < html.length && !/[\s>]/.test(html[i]!)) i += 1;
+        while (i < html.length && !/[\s<>]/.test(html[i]!)) i += 1;
+        if (html[i] === "<") return null;
         value = html.slice(valueStart, i);
+        strayQuote ||= /["']/.test(value);
       }
     }
     written.push([key, value]);
@@ -98,6 +111,8 @@ function isBrokenSpan(html: string, at: number): boolean {
  * 開始タグが読めない言及か。引用符の外の次の span の開始までに言及の印があるかを見る。
  */
 function isBrokenMention(html: string, at: number): boolean {
+  // 閉じタグは言及の開始にならない。
+  if (html[at + 1] === "/") return false;
   let quote = "";
   let previous = "";
   let end = at + 1;
@@ -116,6 +131,16 @@ function isBrokenMention(html: string, at: number): boolean {
   return /^<span[\s\S]*?[\s/"']data-type\s*=\s*["']?mention(?![\w-])/i.test(
     html.slice(at, end),
   );
+}
+
+/**
+ * タグを読む。引用符が混ざった span の開始タグに言及の印があれば、読めないタグにする。
+ */
+function readSpanAwareTag(html: string, at: number): ParsedTag | null {
+  const tag = readTag(html, at);
+  return tag?.strayQuote && tag.name === "span" && isBrokenMention(html, at)
+    ? null
+    : tag;
 }
 
 /**
@@ -184,7 +209,7 @@ function mentionEndFinder(html: string): (from: number) => MentionEnd {
         }
         commentCloses = false;
       }
-      const tag = readTag(html, i);
+      const tag = readSpanAwareTag(html, i);
       if (!tag) {
         // 壊れた内側の span も深さに数え、外側を早く閉じない。
         if (/^<span[\s/]/i.test(html.slice(i, i + 6))) {
@@ -276,7 +301,7 @@ export function replaceMentionSpansInHtml(
   };
   for (let i = 0; i < html.length; i += 1) {
     if (html[i] !== "<") continue;
-    const tag = readTag(html, i);
+    const tag = readSpanAwareTag(html, i);
     if (!tag) {
       if (!isBrokenSpan(html, i)) {
         if (options?.escapeTextLt) replace(i, i + 1, "&lt;");
@@ -297,7 +322,7 @@ export function replaceMentionSpansInHtml(
     if (
       tag.name !== "span" ||
       tag.closing ||
-      tag.attrs.get("data-type") !== "mention"
+      tag.attrs.get("data-type")?.toLowerCase() !== "mention"
     ) {
       if (tag.name === "span" && !tag.closing) {
         const drop =
@@ -317,12 +342,18 @@ export function replaceMentionSpansInHtml(
     }
     const bodyStart = tag.end + 1;
     const id = tag.attrs.get("data-id") || null;
-    const codex = (tag.attrs.get("data-kind") ?? "codex") === "codex";
+    const kind = tag.attrs.get("data-kind") ?? "codex";
     const { close, cut } = findMentionEnd(bodyStart);
+    if (close && kind === "scene") {
+      // 場面名は伏せる対象でない。中へ進み、中の言及も同じ規則で判定する。
+      dropped.push(false);
+      i = tag.end;
+      continue;
+    }
     onHidden?.(html.slice(bodyStart, cut));
     const end = close ? close.end + 1 : cut;
-    if (!close) replace(i, end, mentionText(null));
-    else if (codex) replace(i, end, mentionText(id));
+    // 閉じていない言及と未知の kind は、番号を使わない。
+    replace(i, end, mentionText(close && kind === "codex" ? id : null));
     i = end - 1;
   }
   return output + html.slice(from);

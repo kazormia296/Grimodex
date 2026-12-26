@@ -430,7 +430,12 @@ mod tests {
         ))
         .expect("shared mention cases are valid");
         for case in cases {
-            assert_eq!(snippet_html_text(&case.input), case.rust_expected, "{}", case.input);
+            assert_eq!(
+                snippet_html_text(&case.input),
+                case.rust_expected,
+                "{}",
+                case.input
+            );
         }
     }
 
@@ -451,7 +456,8 @@ mod tests {
             let secret = format!("secret-{index}-{seed:x}");
             let fragment = fragments[(seed as usize) % fragments.len()];
             let closing = if index % 3 == 0 { "</SPAN>" } else { "</span>" };
-            let input = format!("outside-{index}-before{fragment}{secret}{closing}outside-{index}-after");
+            let input =
+                format!("outside-{index}-before{fragment}{secret}{closing}outside-{index}-after");
             let output = snippet_html_text(&input);
             assert!(!output.contains(&secret), "private name {index}");
             // 開始タグを読めない言及は末尾まで除くので、後ろの文は残らない。
@@ -500,6 +506,67 @@ mod tests {
             assert_eq!(snippet_html_text(&html), "前", "{tail}");
             let secrets = snippet_mention_secrets(&html);
             assert!(secrets.iter().any(|s| s.contains("秘密")), "{tail}");
+        }
+    }
+
+    #[test]
+    fn snippet_html_hides_mention_with_stray_quote() {
+        for open in [
+            r#"<span data-type="mention data-id="h">"#,
+            r#"<span data-label="甲 data-type="mention" data-id="h">"#,
+            "<span data-type='mention data-id='h'>",
+            r#"<span data-id="h data-type="mention">"#,
+            r#"<span data-type=mention" data-id="h">"#,
+        ] {
+            let html = format!("<p>前{open}秘密</span>後</p>");
+            assert_eq!(snippet_html_text(&html), "前", "{open}");
+        }
+    }
+
+    #[test]
+    fn snippet_html_reads_mention_type_in_any_case() {
+        let html = r#"<p>前<span data-type="Mention" data-id="h">秘密</span>後</p>"#;
+        assert_eq!(snippet_html_text(html), "前後\n");
+    }
+
+    #[test]
+    fn snippet_html_keeps_scene_mention_and_judges_inner_mentions() {
+        let html = concat!(
+            r#"<p>前<span data-type="mention" data-kind="scene" data-id="s">@場面"#,
+            r#"<span data-type="mention" data-id="h">秘密</span></span>後</p>"#,
+        );
+        assert_eq!(snippet_html_text(html), "前@場面後\n");
+        let secrets = snippet_mention_secrets(html);
+        assert!(secrets.iter().any(|s| s == "秘密"));
+        assert!(!secrets.iter().any(|s| s.contains("@場面")));
+    }
+
+    const PERF_BYTES: usize = 200_000;
+
+    fn repeated(unit: &str) -> String {
+        unit.repeat(PERF_BYTES.div_ceil(unit.len()))
+    }
+
+    #[test]
+    fn snippet_html_reads_repeated_closing_shapes_in_time() {
+        let html = format!("<p>前{}", repeated("</span "));
+        let start = std::time::Instant::now();
+        let text = snippet_html_text(&html);
+        assert!(start.elapsed().as_secs_f64() < 1.0, "{:?}", start.elapsed());
+        assert_eq!(text, "前");
+    }
+
+    #[test]
+    fn snippet_html_reads_repeated_lt_in_attributes_in_time() {
+        for unit in ["<a b", r#"<b x=" y"#, "<span b", "<a x=y"] {
+            let html = repeated(unit);
+            let start = std::time::Instant::now();
+            snippet_html_text(&html);
+            assert!(
+                start.elapsed().as_secs_f64() < 1.0,
+                "{unit}: {:?}",
+                start.elapsed()
+            );
         }
     }
 
@@ -624,7 +691,7 @@ mod tests {
             content("doc"),
             prosemirror_to_markdown(&serde_json::from_str(doc).unwrap())
         );
-        assert_eq!(content("html"), "@手書き散文@人物\n前");
+        assert_eq!(content("html"), "@手書き@場面散文@人物\n前");
         let saved: String = server
             .conn
             .lock()
