@@ -419,6 +419,10 @@ function fakeBackend(overrides: Partial<NapiBackendLike> = {}): {
       "chronicleEventRecordComparison",
       Promise.resolve("null"),
     ) as never,
+    chronicleAiEventList: record(
+      "chronicleAiEventList",
+      Promise.resolve("[]"),
+    ) as never,
     codexStateHistoryList: record(
       "codexStateHistoryList",
       Promise.resolve('{"items":[],"nextCursor":null}'),
@@ -8278,6 +8282,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "chat_reindex_all",
       "chat_session_delete",
       "chat_session_rename",
+      "chronicle_ai_event_list",
       "chronicle_bulk_mutate",
       "chronicle_event_record_comparison",
       "chronicle_temporal_inputs_read",
@@ -8432,6 +8437,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "narrative_structure_health_list",
       "nir1_change_review_read",
       "nir1_entity_relation_approved_codex_filter",
+      "nir1_entity_relation_bulk_review_list",
       "nir1_entity_relation_revision_create",
       "nir1_entity_relation_revision_prepare",
       "nir1_entity_relation_revision_read",
@@ -9664,6 +9670,29 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       error: `${IPC_BACKEND_UNAVAILABLE_MARKER} native method chronicleEventRecordComparison`,
     });
     expect(calls).toEqual([]);
+  });
+
+  it("chronicle_ai_event_list は projectId を写像し、一覧を parse して返す", async () => {
+    const { backend, calls } = fakeBackend();
+    const env = await dispatchInvoke(
+      "chronicle_ai_event_list",
+      { projectId: "p1" },
+      { backend, shell: noShell },
+    );
+    expect(env).toEqual({ ok: true, value: [] });
+    expect(calls).toEqual([{ method: "chronicleAiEventList", args: ["p1"] }]);
+  });
+
+  it("chronicle_ai_event_list は id の規則に合わない projectId を native へ渡さず拒否する", async () => {
+    for (const args of [{}, { projectId: "" }, { projectId: " p1" }]) {
+      const { backend, calls } = fakeBackend();
+      const env = await dispatchInvoke("chronicle_ai_event_list", args, {
+        backend,
+        shell: noShell,
+      });
+      expect(env, JSON.stringify(args)).toMatchObject({ ok: false });
+      expect(calls, JSON.stringify(args)).toEqual([]);
+    }
   });
 
   it("extract_codex_candidates は projectId + minCount を写像し候補を parse する", async () => {
@@ -15009,6 +15038,67 @@ describe("NIR-1 two-result command boundary", () => {
         shell: {},
       },
     );
+  });
+
+  it("validates the workspace, cursor and bounds of a relation review page", async () => {
+    const command = "nir1_entity_relation_bulk_review_list";
+    const request = {
+      expectedWorkspacePath: "/workspace",
+      projectId: "p",
+      cursor: null,
+      limit: 50,
+    };
+    const list = vi.fn().mockResolvedValue('{"rows":[]}');
+    const backend = {
+      nir1EntityRelationBulkReviewList: list,
+    } as unknown as NapiBackendLike;
+    for (const override of [
+      { extra: true },
+      { projectId: "" },
+      { projectId: " p" },
+      { expectedWorkspacePath: "" },
+      { expectedWorkspacePath: "/workspace " },
+      { cursor: undefined },
+      { cursor: "" },
+      { cursor: "x " },
+      { cursor: 1 },
+      { limit: 0 },
+      { limit: 51 },
+      { limit: 1.1 },
+      { limit: "1" },
+    ]) {
+      const reply = await dispatchInvoke(
+        command,
+        { ...request, ...override },
+        { backend, shell: {} },
+      );
+      expect(reply).toMatchObject({
+        ok: false,
+        error: expect.stringContaining("invalid args"),
+      });
+    }
+    expect(list).not.toHaveBeenCalled();
+    for (const args of [request, { ...request, cursor: "page-2", limit: 1 }]) {
+      expect(
+        await dispatchInvoke(command, args, { backend, shell: {} }),
+      ).toEqual({
+        ok: true,
+        value: { rows: [] },
+      });
+      expect(list).toHaveBeenLastCalledWith(args);
+    }
+    expect(
+      await dispatchInvoke(command, request, { backend: null, shell: {} }),
+    ).toEqual({
+      ok: false,
+      error: `IPC_BACKEND_UNAVAILABLE: ${command}`,
+      errorInfo: {
+        code: "IPC_BACKEND_UNAVAILABLE",
+        message: `IPC_BACKEND_UNAVAILABLE: ${command}`,
+        outcome: "failed",
+        retryable: false,
+      },
+    });
   });
 
   describe("nir1_entity_relation_approved_codex_filter", () => {

@@ -78,6 +78,7 @@ export type ChatContextTurnSeed = Pick<
   | "projectId"
   | "workspaceIdentity"
   | "relationPath"
+  | "pathSend"
   | "effectiveSceneId"
   | "activeSceneId"
   | "activeProjectId"
@@ -331,10 +332,13 @@ export interface ChatState {
       mentionedCodexIds?: string[];
       /** 再生成時に、新回答の永続化成功後だけ置換削除する旧回答ID。 */
       _replaceAssistantMessageId?: string;
+      /** 送り直し・再生成で使い続ける元の user 行。 */
+      _sourceUserMessage?: import("./chatTurnUserRow").SourceUserRow;
       /** 429 リトライの内部カウンタ（外部呼び出しでは指定しない）。
        * 上限は MAX_RATE_LIMIT_RETRIES。 */
       _rateLimitRetry?: number;
       relationPath?: ChatContextPreparationInput["relationPath"];
+      _pathSend?: ChatContextPreparationInput["pathSend"];
       _retryTurn?: { current(): boolean; saved(): void; aborted(): void };
       /** Internal UI handshake fired exactly when this draft is accepted. */
       _onAccepted?: () => void;

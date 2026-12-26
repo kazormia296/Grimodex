@@ -1,7 +1,7 @@
 import { useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { Check, CheckCircle } from "lucide-react";
-import { useAiSettingsStore } from "@/features/chat/store";
+import { notifyAiSaveFailure, useAiSettingsStore } from "@/features/chat/store";
 import type { AiProvider } from "@/features/chat/types";
 import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
 import {
@@ -74,6 +74,17 @@ export function AiProviderStep({ onSetupLater }: AiProviderStepProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasApiKey, settings?.provider]);
 
+  async function saveChoice(updated: typeof localSettings) {
+    setLocalSettings(updated);
+    const saved = await saveSettings(updated).catch(notifyAiSaveFailure);
+    if (!saved) {
+      const current =
+        useAiSettingsStore.getState().settings ?? DEFAULT_AI_SETTINGS;
+      setLocalSettings((shown) => (shown === updated ? current : shown));
+    }
+    return saved;
+  }
+
   async function handleModelChange(modelId: string) {
     // model と apiVariant を同時に永続化する(詳細は ChatInput.handleSelectModel
     // コメント参照)。provider 込みの resolveModelApiVariant を使い、OpenAI/互換で
@@ -89,8 +100,7 @@ export function AiProviderStep({ onSetupLater }: AiProviderStepProps) {
       model: modelId,
       modelApiVariant: apiVariant ?? null,
     };
-    setLocalSettings(updated);
-    await saveSettings(updated);
+    await saveChoice(updated);
   }
 
   async function handleProviderChange(provider: AiProvider) {
@@ -109,14 +119,13 @@ export function AiProviderStep({ onSetupLater }: AiProviderStepProps) {
               ? null
               : localSettings.modelApiVariant,
     };
-    setLocalSettings(updated);
-    await saveSettings(updated);
-    await loadSettings();
+    if (await saveChoice(updated)) await loadSettings();
+    else setApiKeyInput("");
   }
 
   async function handleSaveKey() {
     if (!apiKeyInput.trim()) return;
-    await saveApiKey(apiKeyInput.trim());
+    if (!(await saveApiKey(apiKeyInput.trim()))) return;
     setApiKeyInput("");
     loadModels();
   }

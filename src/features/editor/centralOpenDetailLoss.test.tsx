@@ -25,6 +25,12 @@ import type { ReactNode } from "react";
 import { getTableColumns } from "drizzle-orm";
 import i18next from "i18next";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { summaryDisplay } from "@/../electron/shared/summaryDocument";
+import {
+  isSummaryEditable,
+  replaceSummary,
+  summaryText,
+} from "@/features/codex/components/summaryField.testSupport";
 
 /** 帯の「自分の版を残す」の届き先の観測。登録に通し番号を振る。 */
 const keepMine = vi.hoisted(() => ({
@@ -309,7 +315,11 @@ function installBridge() {
         const reply = h.holdReply;
         h.holdReply = null;
         if (reply) await reply;
-        return { ok: true, value: null };
+        // 返事には、実際の書込みと同じく、この書込みが作った版を添える。
+        return {
+          ok: true,
+          value: { entityId: phaseId, version: version + 1 },
+        };
       }
       if (cmd === "timelapse_append_batch") {
         return { ok: true, value: { tailSequence: 1 } };
@@ -548,13 +558,11 @@ async function type(editor: TiptapEditor, text: string) {
 }
 
 function changeSummary(view: View, value: string) {
-  const field = view.container.querySelector(
+  const field = view.container.querySelector<HTMLElement>(
     '[data-testid="codex-detail-summary"]',
-  ) as HTMLTextAreaElement;
-  expect(field.readOnly).toBe(false);
-  act(() => {
-    fireEvent.change(field, { target: { value } });
-  });
+  )!;
+  expect(isSummaryEditable(field)).toBe(true);
+  replaceSummary(field, value);
 }
 
 const bodySaves = () => h.saves.filter((s) => s.fields.includes("content"));
@@ -761,7 +769,9 @@ describe(
           "start.[K1][K3]",
         ]);
         expect(dbBody(d.a)).toBe("start.[K1][K3]");
-        expect(h.rows.get(d.a)!.summary).toBe(withSummary ? "meta" : "");
+        expect(summaryDisplay(h.rows.get(d.a)!.summary as string)).toBe(
+          withSummary ? "meta" : "",
+        );
         expect(h.saves.every((s) => s.ok)).toBe(true);
         expect(h.toasts).toEqual([]);
       },
@@ -1696,11 +1706,11 @@ describe(
 
     const shown = (view: View, field: RestoreField) => {
       if (field === "summary") {
-        return (
-          view.container.querySelector(
+        return summaryText(
+          view.container.querySelector<HTMLElement>(
             '[data-testid="codex-detail-summary"]',
-          ) as HTMLTextAreaElement
-        ).value;
+          )!,
+        );
       }
       const editor = field === "content" ? bodyEditor(view) : noteEditor(view);
       return editor!.state.doc.textContent;
@@ -1708,7 +1718,7 @@ describe(
 
     const stored = (id: string, field: RestoreField) => {
       const value = (h.rows.get(id)![field] as string | undefined) ?? "";
-      if (field === "summary") return value;
+      if (field === "summary") return summaryDisplay(value);
       return value ? plainText(value) : "";
     };
 
@@ -4045,11 +4055,11 @@ describe(
 
 describe("帯の「DB から再読み込み」と下書き", () => {
   const summaryOf = (view: View) =>
-    (
-      view.container.querySelector(
+    summaryText(
+      view.container.querySelector<HTMLElement>(
         '[data-testid="codex-detail-summary"]',
-      ) as HTMLTextAreaElement
-    ).value;
+      )!,
+    );
   const pressReload = async (view: View) => {
     const button = view.container.querySelector(
       '[data-testid="external-edit-reload"]',
@@ -4647,7 +4657,7 @@ describe("帯の「DB から再読み込み」と下書き", () => {
     await act(async () => flushAllAutoSaves({ preexistingDraft: true }));
     expect(h.rows.get(d.a)).toEqual({
       ...outside,
-      summary: "外の要約＋打鍵",
+      summary: pmDoc("外の要約＋打鍵"),
       version: 2,
     });
     expect(h.saves).toMatchObject([{ fields: ["summary"], base: 1, ok: true }]);
@@ -4747,7 +4757,9 @@ describe("帯の「DB から再読み込み」と下書き", () => {
         await act(async () => read.open());
       }
       expect(summaryOf(detail)).toBe("次の項目の要約");
-      expect(h.rows.get(d.b)!.summary).toBe("次の項目の要約");
+      expect(summaryDisplay(h.rows.get(d.b)!.summary as string)).toBe(
+        "次の項目の要約",
+      );
       expect(h.rows.get(d.a)!.summary).toBe("外の要約");
       expect(useExternalWriteStore.getState().conflicts).toEqual([]);
     },
@@ -5019,7 +5031,9 @@ describe("帯の「DB から再読み込み」と下書き", () => {
     });
     await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
     reads.fail = false;
-    expect(h.rows.get(d.a)!.summary).toBe("手元の要約");
+    expect(summaryDisplay(h.rows.get(d.a)!.summary as string)).toBe(
+      "手元の要約",
+    );
     expect(
       detail.container.querySelector('[data-testid="external-edit-conflict"]'),
     ).toBeNull();

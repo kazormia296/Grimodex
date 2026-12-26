@@ -1,3 +1,7 @@
+import {
+  StoredImage,
+  StoredNodeClipboard,
+} from "@/features/editor/storedNodeClipboard";
 import StarterKit from "@tiptap/starter-kit";
 import { Extension, Node, type Extensions } from "@tiptap/core";
 import { Plugin } from "@tiptap/pm/state";
@@ -89,6 +93,8 @@ export function createUnplacedBeatExtensions(
     ForeshadowPayoffMark,
     ForeshadowPasteRule,
     AnnotationMark,
+    StoredImage,
+    StoredNodeClipboard,
     UnplacedBeatAttribution,
     createCodexMentionExtension(setMentionPopup),
     BracketInstructionDecoration,

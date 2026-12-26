@@ -25,6 +25,7 @@ import { judgeCandidates, type CandidateJudgment } from "./candidateJudgment";
 import { parseAliases } from "./codexMatcher";
 import { isRelationalTerm } from "./extraction/relationalTerms";
 import { rootCause } from "@/lib/debugLog";
+import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
 import { isCodexStructureExtractionReviewEnabled } from "./codexStructureExtractionFlag";
 import { useCodexCandidateHostStore } from "./codexCandidateHostStore";
 import { useCodexCandidateDismissalActions } from "./useCodexCandidateDismissalActions";
@@ -160,10 +161,12 @@ export function CodexCandidatesReport() {
           candidateKey(fresh.name ?? "") === key ||
           aliases.some((a) => candidateKey(a) === key);
         if (!dup) {
-          const outcome = await update(
-            fresh.id,
-            { aliases: JSON.stringify([...aliases, c.surface]) },
-            { baseVersion: fresh.version, baseRow: fresh },
+          const outcome = await trackPendingEditorWrite(
+            update(
+              fresh.id,
+              { aliases: JSON.stringify([...aliases, c.surface]) },
+              { baseVersion: fresh.version, baseRow: fresh },
+            ),
           );
           // baseVersion を渡すと store は構造の書込みの知らせを出さないので、ここで出す。
           if (outcome.persisted) {

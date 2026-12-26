@@ -14,6 +14,8 @@ import { closeMockServer as closeServer, startMockServer } from "./mock-http.mjs
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import process from "node:process";
+import { clearTimeout, setTimeout } from "node:timers";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { placeRestrictedProfile } from "./profile-activation-helper.mjs";
@@ -331,6 +333,29 @@ test("Impact source guard は cache より先に同一connection revisionを原�
     const { backend, events, workspace } = makeBackend();
     await backend.openWorkspace(workspace);
     await insertScene(backend, "impact-guard-scene");
+    await backend.codexCreate({
+      requestId: "impact-guard-entry",
+      sessionId: "impact-guard-session",
+      eventUid: "impact-guard-event",
+      origin: "human",
+      authorityRoute: "human-direct",
+      caller: "manual-wrapper",
+      controls: [
+        "runtime-policy",
+        "actor-context",
+        "typed-writer",
+        "occ",
+        "change-event",
+        "change-feed",
+      ],
+      projectId: "default-project",
+      entryId: "entry-1",
+      typeSlug: "character",
+      name: "アリス",
+      surface: "manual",
+      authorshipSpans: [],
+      canonicalPayload: { type: "character", name: "アリス", parentId: null },
+    });
 
     const seedGuard = await readSourceGuard(backend);
     const seeded = JSON.parse(

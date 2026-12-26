@@ -2,6 +2,7 @@ import { create } from "zustand";
 import type {
   AgentRunInterruptedStatus,
   AgentRunResumeRequests,
+  InterruptedSaveScope,
 } from "@/../electron/shared/agentRunResumeWire";
 import {
   canScheduleQuiescenceMutation,
@@ -19,6 +20,7 @@ import type { ChatTurnStorePorts } from "./chatStoreActionPorts";
 import type { ChatTurnRuntime } from "./chatTurnRuntime";
 import type { ChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
 import type { AgentRunHistoryCut } from "./agentRunInterruptionEntry";
+import { listMessages } from "@/features/chat/chatApi";
 import { isWriteRestrictedByLicense } from "@/features/license/gate";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { invokeAgentRunInterruptedStatus } from "@/lib/agentRunResumeApi";
@@ -49,6 +51,7 @@ interface AgentRunInterruptionState {
   saving: boolean;
   resuming: ReadonlyMap<string, ResumingRun>;
   refresh: () => Promise<InterruptionStatus | undefined> | undefined;
+  hasPendingDiscard: (key: string) => boolean;
   isIdle: () => boolean;
   resume: (
     selection: InterruptedConversation,
@@ -59,6 +62,7 @@ interface AgentRunInterruptionState {
     run: AgentRunInterruptedStatus,
     targetIsCurrent?: () => boolean,
     cut?: AgentRunHistoryCut,
+    confirmedScope?: InterruptedSaveScope,
   ) => Promise<
     | boolean
     | "profile_restricted"
@@ -75,6 +79,7 @@ export const useAgentRunInterruptionStore = create<AgentRunInterruptionState>(
     saving: false,
     resuming: new Map(),
     refresh: () => undefined,
+    hasPendingDiscard: () => false,
     isIdle: () => false,
     resume: async () => {},
     retrySave: async () => undefined,
@@ -109,6 +114,7 @@ export function observeInterruptedRuns(
   let workspace = getCurrentWorkspaceIdentity();
   let inFlight: Promise<InterruptionStatus | undefined> | null = null;
   let stopReplay: (() => void) | undefined;
+  const pendingDiscards = new Map<string, { runId: string; replyId: string }>();
 
   function refresh(): Promise<InterruptionStatus | undefined> | undefined {
     const { selection } = useAgentRunInterruptionStore.getState();
@@ -122,12 +128,41 @@ export function observeInterruptedRuns(
       return;
     if (inFlight) return inFlight;
     const read = invokeAgentRunInterruptedStatus(selection.request).then(
-      (result) => {
+      async (result) => {
         if (inFlight !== read) return;
-        inFlight = null;
-        if (getLoadedProjectId() !== selection.request.projectId) return;
         const status =
           result === "none" || typeof result === "object" ? result : "unknown";
+        const pending = pendingDiscards.get(selection.key);
+        // 会話に未終了の回は一つ。別の回が見えた場合も、元の回はもうない。
+        const stored =
+          pending &&
+          isSameConversation(selection) &&
+          (status === "none" ||
+            (typeof status === "object" && status.runId !== pending.runId))
+            ? await listMessages(selection.request.chatSessionId).catch(
+                () => undefined,
+              )
+            : undefined;
+        if (inFlight !== read) return;
+        inFlight = null;
+        if (!isSameConversation(selection)) return;
+        if (
+          pending &&
+          stored &&
+          pendingDiscards.get(selection.key) === pending
+        ) {
+          pendingDiscards.delete(selection.key);
+          // 待っている間に保存されていれば、その行だけを DB の内容に戻す。
+          const saved = stored.find(({ id }) => id === pending.replyId);
+          const { messages } = get();
+          if (messages.some(({ id }) => id === pending.replyId)) {
+            set({
+              messages: messages.flatMap((row) =>
+                row.id === pending.replyId ? (saved ?? []) : row,
+              ),
+            });
+          }
+        }
         useAgentRunInterruptionStore.setState(({ byConversation }) => ({
           // 同じ回が再び見つかっても、前に開いた依頼文は開き直さない。
           selection: typeof status === "object" ? selection : { ...selection },
@@ -143,16 +178,19 @@ export function observeInterruptedRuns(
   const isIdle = () =>
     !turnRuntime.hasPendingTurns() && !turnRuntime.coordinator.current();
 
+  const isSameConversation = (selection: InterruptedConversation) =>
+    isCurrentWorkspaceIdentity(selection.workspace) &&
+    getLoadedProjectId() === selection.request.projectId &&
+    get().activeSessionId === selection.request.chatSessionId &&
+    !get().isLoadingMessages;
+
   useAgentRunInterruptionStore.setState({
     refresh,
+    hasPendingDiscard: (key) => pendingDiscards.has(key),
     isIdle,
     async resume(selection, run) {
       if (!resumePorts) return;
-      const sameConversation = () =>
-        isCurrentWorkspaceIdentity(selection.workspace) &&
-        getLoadedProjectId() === selection.request.projectId &&
-        get().activeSessionId === selection.request.chatSessionId &&
-        !get().isLoadingMessages;
+      const sameConversation = () => isSameConversation(selection);
       const canClaim = () =>
         sameConversation() &&
         !isWriteRestrictedByLicense() &&
@@ -238,13 +276,10 @@ export function observeInterruptedRuns(
         });
       }
     },
-    async retrySave(selection, run, targetIsCurrent, cut) {
+    async retrySave(selection, run, targetIsCurrent, cut, confirmedScope) {
       const isCurrent = () =>
         useAgentRunInterruptionStore.getState().selection === selection &&
-        isCurrentWorkspaceIdentity(selection.workspace) &&
-        getLoadedProjectId() === selection.request.projectId &&
-        get().activeSessionId === selection.request.chatSessionId &&
-        !get().isLoadingMessages;
+        isSameConversation(selection);
       let stopped = false;
       const getCurrentRun = () => {
         if (
@@ -321,17 +356,36 @@ export function observeInterruptedRuns(
             canEdit: cut?.canEdit,
             prepareDraft: cut?.prepareDraft,
             confirmed: targetIsCurrent !== undefined,
+            confirmedScope,
             canWrite,
             canConfirmSavedUser: () => getCurrentRun() !== undefined,
             refresh: refreshCurrent,
-            showMessages: (storedMessages, saved) => {
+            showMessages: (storedMessages, saved, userOnly) => {
+              if (!isSameConversation(selection)) return;
               // この操作が保存した行だけを、確認した削除範囲に追加する。
               const persisted = cut ? saved : (storedMessages ?? saved);
               if (!storedMessages && saved.length === 0) return;
-              const storedIds = new Set(persisted.map(({ id }) => id));
+              const replacedIds = new Set(persisted.map(({ id }) => id));
+              const displayed = get().messages;
+              if (userOnly) {
+                const reply = displayed.find(
+                  ({ role }, index) =>
+                    role === "assistant" &&
+                    displayed[index - 1]?.id === userOnly.id,
+                );
+                if (userOnly.discarded) {
+                  pendingDiscards.delete(selection.key);
+                  if (reply) replacedIds.add(reply.id);
+                } else if (reply && !replacedIds.has(reply.id)) {
+                  pendingDiscards.set(selection.key, {
+                    runId: run.runId,
+                    replyId: reply.id,
+                  });
+                }
+              }
               const messages = [
                 ...persisted,
-                ...get().messages.filter(({ id }) => !storedIds.has(id)),
+                ...displayed.filter(({ id }) => !replacedIds.has(id)),
               ].sort((left, right) =>
                 left.createdAt < right.createdAt
                   ? -1
@@ -409,6 +463,7 @@ export function observeInterruptedRuns(
       return;
     workspace = next;
     inFlight = null;
+    pendingDiscards.clear();
     useAgentRunInterruptionStore.setState({
       selection: null,
       byConversation: new Map(),

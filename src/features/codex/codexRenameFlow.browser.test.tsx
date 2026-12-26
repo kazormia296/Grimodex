@@ -13,6 +13,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { userEvent } from "vitest/browser";
+import {
+  summaryDisplay,
+  summaryDocFromPlain,
+} from "@/../electron/shared/summaryDocument";
+import {
+  focusSummaryEnd,
+  summaryText,
+  isSummaryEditorDom,
+} from "./components/summaryField.testSupport";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { getTableColumns } from "drizzle-orm";
 import i18next from "i18next";
@@ -433,7 +442,8 @@ async function setup(width: number, options: SetupOptions = {}) {
     );
   const inDetail = (e: TiptapEditor) =>
     !!e.view.dom.closest('[data-testid="codex-detail-panel"]');
-  const detail = () => editors().find(inDetail);
+  const detail = () =>
+    editors().find((e) => inDetail(e) && !isSummaryEditorDom(e.view.dom));
   const central = () => editors().find((e) => !inDetail(e));
   const detailVisible = () =>
     !!detail() && detail()!.view.dom.getClientRects().length > 0;
@@ -465,8 +475,7 @@ async function setup(width: number, options: SetupOptions = {}) {
   };
   const nameField = () =>
     view.getByTestId("codex-detail-name") as HTMLTextAreaElement;
-  const summaryField = () =>
-    view.getByTestId("codex-detail-summary") as HTMLTextAreaElement;
+  const summaryField = () => view.getByTestId("codex-detail-summary");
 
   return {
     view,
@@ -608,6 +617,64 @@ async function withCentralAutoSaveDelay(ms: string, run: () => Promise<void>) {
 }
 
 const T = 90_000;
+
+it.each(["適用", "取り消し", "やり直し", "編集中の取り消し"])(
+  "改名後の概要の表示と次の保存（%s）",
+  async (stage) => {
+    const s = await setup(NARROW, {
+      summary: `${OLD} met`,
+      notes: `note ${OLD}`,
+    });
+    const writes = () =>
+      h.log.filter((e) => e.ev === "codex_update" && e.summary !== undefined);
+    const banner = () => s.view.queryByTestId("external-edit-conflict");
+    const check = async (name: string) => {
+      const expected = `${name} met`;
+      await waitFor(() => expect(summaryText(s.summaryField())).toBe(expected));
+      expect(summaryDisplay(h.row!.summary as string)).toBe(expected);
+      expect(banner()).toBeNull();
+      expect(writes()).toHaveLength(0);
+    };
+    const append = async () => {
+      focusSummaryEnd(s.summaryField());
+      await userEvent.keyboard("X");
+    };
+    await s.detailReady(`start. ${OLD}`);
+    await commitName(s, NEW);
+    expect(await waitDialog(8_000), logOf()).toBe(true);
+    expect(await pressApply(), logOf()).toBe(true);
+    await check(NEW);
+    if (stage !== "適用") {
+      if (stage === "編集中の取り消し") await append();
+      await act(async () => {
+        await useGlobalHistoryStore.getState().undo();
+      });
+      if (stage === "編集中の取り消し") {
+        await waitFor(() => expect(banner()).toBeVisible());
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+        expect(summaryText(s.summaryField())).toBe(`${NEW} metX`);
+        expect(writes()).toHaveLength(0);
+        await userEvent.click(s.view.getByTestId("external-edit-reload"));
+      }
+      await check(OLD);
+      if (stage === "やり直し") {
+        await act(async () => {
+          await useGlobalHistoryStore.getState().redo();
+        });
+        await check(NEW);
+      }
+    }
+    const next = summaryDisplay(h.row!.summary as string) + "X";
+    await append();
+    await waitFor(
+      () => expect(summaryDisplay(h.row!.summary as string)).toBe(next),
+      { timeout: 8000 },
+    );
+    expect(writes().map((e) => e.summary)).toEqual([summaryDocFromPlain(next)]);
+    expect(banner()).toBeNull();
+  },
+  T,
+);
 
 describe("改名の波及の後の保存", () => {
   it(
@@ -764,7 +831,8 @@ describe("改名の波及の後の保存", () => {
         const spies = spyToasts();
         const s = await setup(WIDE);
         await s.centralReady(`start. ${OLD}`);
-        await userEvent.type(s.summaryField(), `${OLD} met`);
+        focusSummaryEnd(s.summaryField());
+        await userEvent.keyboard(`${OLD} met`);
         await s.typeAtEnd(s.central()!, " (C)");
         await commitName(s, NEW);
         expect(await waitDialog(8_000), logOf()).toBe(true);
@@ -776,18 +844,21 @@ describe("改名の波及の後の保存", () => {
             expect(s.central()!.state.doc.textContent).toBe(
               `start. ${NEW} (C)`,
             );
-            expect(s.summaryField().value).toBe(`${NEW} met`);
+            expect(summaryText(s.summaryField())).toBe(`${NEW} met`);
           },
           { timeout: 8_000 },
         );
-        expect(h.row!.summary).toBe(`${NEW} met`);
+        expect(summaryDisplay(h.row!.summary as string)).toBe(`${NEW} met`);
         expect(dbText(), logOf()).toBe(`start. ${NEW} (C)`);
         expect(h.row!.name).toBe(NEW);
 
-        await userEvent.type(s.summaryField(), " X");
+        focusSummaryEnd(s.summaryField());
+        await userEvent.keyboard(" X");
         await s.typeAtEnd(s.central()!, " (Q)");
         await expectDb(`start. ${NEW} (C) (Q)`);
-        await waitFor(() => expect(h.row!.summary).toBe(`${NEW} met X`));
+        await waitFor(() =>
+          expect(summaryDisplay(h.row!.summary as string)).toBe(`${NEW} met X`),
+        );
         expectCleanRun(spies);
       });
     },
