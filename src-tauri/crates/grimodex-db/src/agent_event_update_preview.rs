@@ -484,18 +484,22 @@ mod tests {
         let before = before.0["eventData"].as_object().unwrap();
         let after = after["eventData"].as_object().unwrap();
         // The plan excludes only the writer bookkeeping columns version and updatedAt.
+        // A key the before-snapshot omits (a NULL column, e.g. dateOrigin) counts as null.
+        let null = Value::Null;
         let changed = after
             .iter()
             .filter(|(key, value)| {
-                !matches!(key.as_str(), "version" | "updatedAt") && before[*key] != **value
+                !matches!(key.as_str(), "version" | "updatedAt")
+                    && *before.get(*key).unwrap_or(&null) != **value
             })
             .count();
-        assert_eq!(planned.len(), changed);
+        let changed_keys: Vec<&String> = after.iter().filter(|(key, value)| !matches!(key.as_str(), "version" | "updatedAt") && *before.get(*key).unwrap_or(&null) != **value).map(|(key, _)| key).collect();
+        assert_eq!(planned.len(), changed, "changed keys: {changed_keys:?}, planned: {planned:?}");
         for field in planned {
             let key = &field["path"].as_str().unwrap()[1..];
-            assert_eq!(field["before"], before[key], "{key}");
+            assert_eq!(field["before"], *before.get(key).unwrap_or(&null), "{key}");
             assert_eq!(field["after"], after[key], "{key}");
-            assert_ne!(before[key], after[key], "{key}");
+            assert_ne!(*before.get(key).unwrap_or(&null), after[key], "{key}");
         }
         result
     }

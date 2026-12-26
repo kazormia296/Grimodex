@@ -163,7 +163,7 @@ fn skips_unexpected_rows_and_leaves_them_unchanged() -> Result<()> {
         ]
     );
     assert_eq!(report.changed.len(), 3);
-    assert_eq!(report.changed[0].changed_columns, ["start_time"]);
+    assert_eq!(report.changed[0].changed_columns, ["start_time", "date_origin"]);
     assert_eq!(day(&conn, "ok")?, 91);
     // The out-of-range day of `huge` is not counted as the latest day.
     assert_eq!(day(&conn, "x")?, 11);
