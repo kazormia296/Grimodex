@@ -4,7 +4,7 @@ import {
   PROTECTED_TOOLS,
   writeGrantFailure,
 } from "@/features/chat/agent/toolWriteAuthorization";
-import { AGENT_TOOL_MANIFEST } from "@/features/chat/agent/toolManifest";
+import { AGENT_TOOL_MANIFEST } from "../../features/chat/agent/toolManifest";
 import {
   getResearchSubagentTools,
   RESEARCH_SUBAGENT_TOOL,
