@@ -4028,6 +4028,7 @@ pub(crate) mod tests {
                 secret INTEGER NOT NULL DEFAULT 0,
                 reveal_scene_id TEXT,
                 author_reveal_scene_id TEXT,
+                date_origin TEXT NULL CHECK (date_origin IS NULL OR date_origin = 'app-provisional'),
                 version INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -6204,7 +6205,6 @@ pub(crate) mod tests {
     fn chronicle_update_clears_origin_for_changed_granularity_or_precision() -> anyhow::Result<()> {
         let conn = make_simple_db();
         insert_project(&conn, "p1", "Novel");
-        conn.execute("ALTER TABLE events ADD COLUMN date_origin TEXT", [])?;
         let created = chronicle_create_event(
             &conn,
             chronicle_create_input("dated", Some(10), None, "day", None, None, "none"),
