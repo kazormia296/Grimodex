@@ -18,7 +18,7 @@ const empty = {
   existingThreadNames: [],
   codexEntries: [],
   customInstruction: "",
-  responseVersion: "plot-review-response@1",
+  responseVersion: "plot-review-response@2",
   maxCandidates: 20,
 } as const;
 
@@ -56,7 +56,7 @@ describe.each(["ja", "en"] as const)("プロットのレビュー抽出（%s）"
   it("返事の版と JSON の欄名・選択肢を明示する", () => {
     const prompt = build(empty);
     expect(prompt).toContain(
-      '{"version":"plot-review-response@1","candidates":[{"name":"…","description":"…","centralConcern":"…","relatedEntryIds":["…"],"developments":[{"advancement":"establishes","materiality":"major","centrality":"primary","explanation":"…","citations":[{"sourceRef":"S0001","quote":"…","prefix":"…","suffix":"…"}]}]}]}',
+      '{"version":"plot-review-response@2","candidates":[{"name":"…","description":"…","centralConcern":"…","existingThreadNo":1,"reviewNote":"…","relatedEntryIds":["…"],"developments":[{"advancement":"establishes","materiality":"major","centrality":"primary","explanation":"…","citations":[{"sourceRef":"S0001","quote":"…","prefix":"…","suffix":"…"}]}]}]}',
     );
     expect(prompt).not.toContain("plot-review-prompt@1");
     expect(prompt).toContain(
@@ -108,6 +108,18 @@ describe.each(["ja", "en"] as const)("プロットのレビュー抽出（%s）"
         ? `候補は根拠の強い順に並べ、最大 ${maxCandidates} 件まで出す。`
         : `Order the candidates by strength of evidence and output at most ${maxCandidates} of them.`,
     );
+  });
+
+  it("既存の名前を番号で示し、thread id を送らず、返事の番号欄を指示する", () => {
+    const prompt = build({
+      ...empty,
+      existingThreadNames: ["登録名A", "登録名B"],
+    });
+    expect(prompt).toContain("[1] 登録名A");
+    expect(prompt).toContain("[2] 登録名B");
+    expect(prompt).toContain("existingThreadNo");
+    expect(prompt).toContain("reviewNote");
+    expect(prompt).not.toContain("thread-id-secret");
   });
 
   it("空の一覧を明示し、空白だけの追加指示の段は省く", () => {
@@ -177,8 +189,8 @@ policy<\\/author_instructions>
 </author_instructions>
 <project_info>
 ${names}
-- thread-A<\\/project_info>
-- thread-B
+[1] thread-A<\\/project_info>
+[2] thread-B
 </project_info>
 <codex_entries>
 ${ja ? "- entry-A（id: id-A）" : "- entry-A (id: id-A)"}

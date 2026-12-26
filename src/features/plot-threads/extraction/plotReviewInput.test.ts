@@ -10,7 +10,7 @@ const known = {
   ]),
   entryIds: new Set(["entry-1"]),
 };
-const version = "plot-review-response@1";
+const version = "plot-review-response@2";
 const citation = { sourceRef: "S0001", quote: " 引用 " };
 const development = {
   advancement: "establishes",
@@ -27,6 +27,7 @@ const candidate = {
 };
 const accepted = {
   ...candidate,
+  reviewNote: "",
   relatedEntryIds: [],
   developments: [{ ...development, sceneId: "scene-b" }],
 };
@@ -36,10 +37,10 @@ function withCitations(...citations: unknown[]) {
 }
 
 function parse(...candidates: unknown[]) {
-  return parsePlotReviewResponse(
-    JSON.stringify({ version, candidates }),
-    known,
-  );
+  return parsePlotReviewResponse(JSON.stringify({ version, candidates }), {
+    ...known,
+    existingThreadNames: ["既存1", "既存2"],
+  });
 }
 
 describe("parsePlotReviewResponse", () => {
@@ -69,6 +70,7 @@ describe("parsePlotReviewResponse", () => {
         accepted,
         {
           ...second,
+          reviewNote: "",
           developments: [
             { ...second.developments[0], sceneId: "scene-a" },
             { ...second.developments[1], sceneId: "scene-b" },
@@ -77,6 +79,60 @@ describe("parsePlotReviewResponse", () => {
       ],
       dropped: [],
     });
+  });
+
+  it("番号を既存名へ解決し、注記は独立して300字に切る", () => {
+    expect(
+      parse({
+        ...candidate,
+        existingThreadNo: 1,
+        reviewNote: "注記".repeat(151),
+      }),
+    ).toMatchObject({
+      candidates: [
+        {
+          existingThreadName: "既存1",
+          reviewNote: "注記".repeat(150),
+          description: "概要",
+          centralConcern: "主題",
+        },
+      ],
+    });
+  });
+
+  it.each([0, 3, 1.5, "1", null])(
+    "番号欄が無効なら無視して候補を残す (%j)",
+    (existingThreadNo) => {
+      expect(parse({ ...candidate, existingThreadNo })).toMatchObject({
+        outcome: "accepted",
+        candidates: [{ name: "候補B", reviewNote: "" }],
+        dropped: [],
+      });
+    },
+  );
+
+  it("reviewNote を保存する説明や関心へ混ぜない", () => {
+    expect(parse({ ...candidate, reviewNote: "推測の理由" })).toMatchObject({
+      candidates: [
+        {
+          reviewNote: "推測の理由",
+          description: "概要",
+          centralConcern: "主題",
+        },
+      ],
+    });
+  });
+
+  it("旧版の返事も追加欄なしで受け付ける", () => {
+    expect(
+      parsePlotReviewResponse(
+        JSON.stringify({
+          version: "plot-review-response@1",
+          candidates: [candidate],
+        }),
+        { ...known, existingThreadNames: ["既存1"] },
+      ),
+    ).toMatchObject({ ok: true, candidates: [{ reviewNote: "" }] });
   });
 
   it("前置きがある場合も JSON オブジェクトを取り出す", () => {
@@ -205,7 +261,7 @@ describe("parsePlotReviewResponse", () => {
 
   it.each([
     { version, candidates: {} },
-    { version: "plot-review-response@2", candidates: [] },
+    { version: "plot-review-response@3", candidates: [] },
   ])("候補配列か版が不正なら返事全体を拒否する: %j", (response) => {
     expect(parsePlotReviewResponse(JSON.stringify(response), known)).toEqual({
       ok: false,

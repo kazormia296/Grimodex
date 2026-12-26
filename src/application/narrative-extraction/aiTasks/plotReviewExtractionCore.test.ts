@@ -470,6 +470,23 @@ describe("D4 plot review extraction prep", () => {
     expect(JSON.stringify(promptState.calls)).not.toContain("OUTSIDE-TYPE");
   });
 
+  it("resolves an existing-thread number against the request-local names", async () => {
+    const result = await runReply(
+      [{ ...candidate, existingThreadNo: 1, reviewNote: "理由" }],
+      { existingThreadNames: ["既存スレッド", "別スレッド"] },
+    );
+    expect(result).toMatchObject({
+      candidates: [
+        {
+          existingThreadName: "既存スレッド",
+          reviewNote: "理由",
+          description: "Description",
+          centralConcern: "Concern",
+        },
+      ],
+    });
+  });
+
   it("keeps the parser outcomes and counts the rows that were dropped", async () => {
     expect(await runReply([])).toMatchObject({
       ok: true,

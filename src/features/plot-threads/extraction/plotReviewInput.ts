@@ -14,6 +14,8 @@ export interface PlotReviewCandidate {
   readonly name: string;
   readonly description: string;
   readonly centralConcern: string;
+  readonly existingThreadName?: string;
+  readonly reviewNote?: string;
   readonly relatedEntryIds: readonly string[];
   readonly developments: readonly PlotReviewDevelopment[];
 }
@@ -95,7 +97,11 @@ function parseDevelopment(row: unknown, { sources }: Known) {
   return { sceneId, ...kinds, explanation, citations };
 }
 
-function parseCandidate(row: unknown, known: Known) {
+function parseCandidate(
+  row: unknown,
+  known: Known,
+  existingThreadNames: readonly string[],
+) {
   if (!isRow(row)) return "invalid-candidate";
   const { name, description, centralConcern, relatedEntryIds = [] } = row;
   if (!isString(name) || !isString(description) || !isString(centralConcern))
@@ -112,7 +118,25 @@ function parseCandidate(row: unknown, known: Known) {
     if (typeof development === "string") return development;
     developments.push(development);
   }
-  return { name, description, centralConcern, relatedEntryIds, developments };
+  const existingThreadNo = row.existingThreadNo;
+  const existingThreadName =
+    Number.isInteger(existingThreadNo) &&
+    (existingThreadNo as number) >= 1 &&
+    (existingThreadNo as number) <= existingThreadNames.length
+      ? existingThreadNames[(existingThreadNo as number) - 1]
+      : undefined;
+  const reviewNote = isString(row.reviewNote)
+    ? row.reviewNote.slice(0, 300)
+    : "";
+  return {
+    name,
+    description,
+    centralConcern,
+    ...(existingThreadName !== undefined && { existingThreadName }),
+    reviewNote,
+    relatedEntryIds,
+    developments,
+  };
 }
 
 function parseJson(text: string | null): unknown {
@@ -130,14 +154,16 @@ function hasBraceAfter(text: string, json: string) {
 
 export function parsePlotReviewResponse(
   responseText: string,
-  known: Known,
+  known: Known & { readonly existingThreadNames?: readonly string[] },
 ): PlotReviewParseResult {
   const text = responseText.trim();
   const json = extractJsonObject(text);
   const row = parseJson(responseText) ?? parseJson(json);
   if (!isRow(row)) return { ok: false, reason: "invalid-json" };
   if (
-    row.version !== "plot-review-response@1" ||
+    !["plot-review-response@1", "plot-review-response@2"].includes(
+      row.version as string,
+    ) ||
     !Array.isArray(row.candidates)
   )
     return { ok: false, reason: "invalid-shape" };
@@ -147,7 +173,7 @@ export function parsePlotReviewResponse(
   const candidates: PlotReviewCandidate[] = [];
   const dropped: { index: number; reason: PlotReviewDropReason }[] = [];
   for (const [index, raw] of row.candidates.entries()) {
-    const result = parseCandidate(raw, known);
+    const result = parseCandidate(raw, known, known.existingThreadNames ?? []);
     if (typeof result === "string") dropped.push({ index, reason: result });
     else candidates.push(result);
   }
