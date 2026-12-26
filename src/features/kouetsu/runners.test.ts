@@ -410,6 +410,52 @@ describe("runConsistencyCheck", () => {
     expect(out.intra).toEqual({ ok: true, blocked: true });
   });
 
+  it("multi consistency の受理通知後に intra を起動する", async () => {
+    const events: string[] = [];
+    let finishCodex!: () => void;
+    h.runPostEffectMulti.mockImplementation(async (req, callbacks) => {
+      const effect = (req as { effect_type: string }).effect_type;
+      if (effect === "consistency") {
+        finishCodex = () =>
+          callbacks?.onDone?.({
+            run_id: "r1",
+            annotation_count: 0,
+            from_cache: false,
+          });
+      } else {
+        expect(events).toContain("accepted:r1");
+        finishCodex();
+        callbacks?.onDone?.({
+          run_id: "r2",
+          annotation_count: 0,
+          from_cache: false,
+        });
+      }
+      return {
+        runId: effect === "consistency" ? "r1" : "r2",
+        cleanup: () => {},
+      };
+    });
+
+    const out = await runConsistencyCheck(
+      { type: "project" },
+      { onRunStarted: (runId) => events.push(`accepted:${runId}`) },
+    );
+
+    expect(out.intra.ok).toBe(true);
+    expect(h.runPostEffectMulti).toHaveBeenCalledTimes(2);
+  });
+
+  it("multi consistency の受理拒否時は intra を起動しない", async () => {
+    h.runPostEffectMulti.mockRejectedValue(new Error("IMPACT_SOURCE_CHANGED"));
+
+    const out = await runConsistencyCheck({ type: "project" });
+
+    expect(out.codex).toMatchObject({ ok: false, sourceChanged: true });
+    expect(out.intra).toEqual({ ok: true, skipped: true });
+    expect(h.runPostEffectMulti).toHaveBeenCalledTimes(1);
+  });
+
   it("multi consistency は beforeStart で最終 payload の source_guard を渡す", async () => {
     const sourceRevision = {
       kind: "sqlite_write_clock_v1" as const,
@@ -451,10 +497,6 @@ describe("runConsistencyCheck", () => {
         inputHash: "h",
       })
       .mockResolvedValueOnce({
-        scenes: [{ scene_id: "s1", codex_payload_json: "[]", scene_text: "t" }],
-        inputHash: "h",
-      })
-      .mockResolvedValueOnce({
         scenes: [
           { scene_id: "s1", codex_payload_json: "[]", scene_text: "changed" },
         ],
@@ -463,12 +505,7 @@ describe("runConsistencyCheck", () => {
       });
     h.runPostEffectMulti.mockImplementation(async (_req, callbacks) => {
       await callbacks?.beforeStart?.();
-      callbacks?.onDone?.({
-        run_id: "r1",
-        annotation_count: 0,
-        from_cache: false,
-      });
-      return { runId: "r1", cleanup: () => {} };
+      throw new Error("consistency request rejected before acceptance");
     });
 
     const out = await runConsistencyCheck({ type: "project" });
@@ -478,7 +515,7 @@ describe("runConsistencyCheck", () => {
       expect(out.codex.sourceChanged).toBe(true);
       expect(out.codex.error).toContain("もう一度お試しください");
     }
-    expect(h.runPostEffectMulti).toHaveBeenCalledTimes(2);
+    expect(h.runPostEffectMulti).toHaveBeenCalledTimes(1);
   });
 
   it("beforeStart 後の書込みによる backend guard 拒否を source-changed として返す", async () => {

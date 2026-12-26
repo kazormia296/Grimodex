@@ -6743,7 +6743,7 @@ where
     // AI開始のいずれよりも前に同期rejectする。
     ensure_multi_scenes_belong_to_project(&runtime, &args.project_id, &args.scenes)?;
 
-    // Guarded post-effect inputs are read before source_guard acceptance.
+    // impact_review uses this pre-acceptance snapshot; consistency rereads it in run_multi_task.
     let impact_baseline = if args.source_guard.is_some() {
         read_codex_visibility(&runtime, &args.project_id)
     } else {
@@ -7503,6 +7503,23 @@ mod runtime_contract_tests {
 
     #[tokio::test]
     async fn source_guard_is_accepted_for_project_consistency_multi_run() {
+        let runtime = current_schema_runtime();
+        let ai = FakeAi::default();
+        let mut args = multi_args("scene-own");
+        args.effect_type = "consistency".to_string();
+        args.scope_type = "project".to_string();
+        args.source_guard = Some(source_guard(runtime.db.db()));
+
+        let started = start_post_effect_run_multi(runtime.clone(), ai, args)
+            .await
+            .expect("multi consistency accepts matching source guard");
+
+        assert!(!started.run_id.is_empty());
+        assert_eq!(run_count(&runtime), 1);
+    }
+
+    #[test]
+    fn source_guard_is_accepted_for_project_consistency_multi_run_via_ensure() {
         let runtime = current_schema_runtime();
         let mut args = multi_args("scene-own");
         args.effect_type = "consistency".to_string();
