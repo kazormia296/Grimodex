@@ -1308,6 +1308,10 @@ fn merge_row_metadata(
     let was_author_stop = is_author_stop(&merged);
     if let Some(Value::Object(extra)) = incoming {
         for (key, value) in extra {
+            // 作者の停止の行は、完了の metadata が停止の印や中断の印を書き換えない。
+            if was_author_stop && matches!(key.as_str(), "stop_reason" | "stopped" | "resuming" | "finalized") {
+                continue;
+            }
             merged.insert(key.clone(), value.clone());
         }
     }
