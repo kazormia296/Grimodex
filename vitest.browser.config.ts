@@ -52,7 +52,7 @@ export default defineConfig({
     },
   },
   optimizeDeps: {
-    include: ["@tanstack/react-virtual"],
+    include: ["@tanstack/react-virtual", "react-dom/client"],
   },
   test: {
     name: "browser",
