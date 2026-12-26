@@ -11,11 +11,11 @@ pub(super) enum Restored<'a> {
     Reveal(&'a [&'a str]),
 }
 
-/// 控えを作る時点の最後の履歴。
-pub(super) fn mark(conn: &Connection) -> rusqlite::Result<Option<String>> {
+/// 控えを作る時点の、この作品の最後の履歴。
+pub(super) fn mark(conn: &Connection, project: &str) -> rusqlite::Result<Option<String>> {
     conn.query_row(
-        "SELECT id FROM undo_journal ORDER BY rowid DESC LIMIT 1",
-        [],
+        "SELECT id FROM undo_journal WHERE project_id=?1 ORDER BY rowid DESC LIMIT 1",
+        [project],
         |row| row.get(0),
     )
     .optional()

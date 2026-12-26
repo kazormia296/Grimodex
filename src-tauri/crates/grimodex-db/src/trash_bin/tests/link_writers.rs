@@ -531,3 +531,28 @@ fn 原本が残る復元は原本の参加の履歴をそのままにする() ->
     assert_eq!(kept, "x");
     Ok(())
 }
+
+#[test]
+fn 別の作品を消した後の復元でも削除後の編集の往復で戻した参加が残る() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SETUP)?;
+    edit_participants(&db, &["x"])?;
+    // 控えを作る時点で、全体の最後の履歴は別の作品の行。
+    run(
+        &db,
+        "INSERT INTO projects(id,title) VALUES('other','他');
+         INSERT INTO undo_journal(id,project_id,surface,entity_kind,entity_id,op_kind,
+           base_version,result_version)
+         VALUES('other-last','other','manual','event','z','update',0,0);",
+    )?;
+    let receipt = capture(&db, "codex-entry", "x")?;
+    delete_entry(&db)?;
+    record_codex(&db, &receipt)?;
+    let added = edit_participants(&db, &["y"])?;
+    run(&db, "DELETE FROM projects WHERE id='other'")?;
+    let new_id = restore(&db, restore_request("item"))?.new_id;
+
+    replay(&db, &added, "undo")?;
+    assert_eq!(participants(&db)?, new_id);
+    Ok(())
+}

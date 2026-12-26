@@ -222,7 +222,7 @@ pub(crate) fn capture(
     }
     snapshot.check_project(conn, project)?;
     snapshot.unsaved = Some(unsaved::count(conn, kind, original)?);
-    snapshot.journal_mark = history::mark(conn)?;
+    snapshot.journal_mark = history::mark(conn, project)?;
     // 同じ履歴で再削除した後は、以前の控えをゴミ箱専用にする。
     conn.execute(
         "UPDATE trash_link_snapshots SET journal_id=NULL
