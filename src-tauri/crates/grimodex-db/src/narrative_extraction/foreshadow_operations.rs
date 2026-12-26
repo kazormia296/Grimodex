@@ -715,6 +715,23 @@ pub(crate) fn apply_patch(
         &payload.foreshadow_id,
         payload.base_version,
     )?;
+    if payload.add_payoffs.iter().any(|payoff| payoff.primary) {
+        let existing_primary_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM foreshadow_payoffs
+              WHERE foreshadow_id = ?1 AND is_primary = 1",
+            params![payload.foreshadow_id],
+            |row| row.get(0),
+        )?;
+        let added_primary_count = payload
+            .add_payoffs
+            .iter()
+            .filter(|payoff| payoff.primary)
+            .count() as i64;
+        anyhow::ensure!(
+            existing_primary_count + added_primary_count <= 1,
+            "foreshadow aggregate has multiple primary payoffs"
+        );
+    }
     validate_items(
         conn,
         project_id,
