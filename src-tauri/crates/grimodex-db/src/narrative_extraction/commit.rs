@@ -17,7 +17,7 @@ use super::c2zc_canonical_cutover::{
     is_generic_freshness_canonical, write_application_dependencies_in_tx,
 };
 use super::change_feed::{
-    append_narrative_change_transaction_in_tx,
+    append_narrative_change_transaction_in_tx, try_scene_canonical_text,
     journal_op_kind_wrote_nothing, AppendNarrativeChangeTransactionInput, NarrativeChangeCauseKind,
     NarrativeChangeOrigin, JOURNAL_OP_KIND_BIND,
 };
@@ -537,6 +537,9 @@ fn build_source_contract(
 
         let persisted_source_basis = load_source_basis_rows(validation.connection(), revision_id)?;
         ensure_source_basis_storage_matches(&validated.source_basis, &persisted_source_basis)?;
+        let relax_d4 = d4_foreshadow_cited_digests(
+            validation.connection(), run_id, proposal_id, revision_id, &envelope,
+        )?;
         revision_rows.push(json!({
             "proposalId": proposal_id,
             "revisionId": revision_id,
@@ -544,6 +547,26 @@ fn build_source_contract(
         }));
 
         for source in &persisted_source_basis {
+            if let Some(digests) = relax_d4.as_ref() {
+                let Some(expected_digest) = digests.get(&source.source_key) else {
+                    continue;
+                };
+                let current_digest = d4_scene_body_digest(validation.connection(), project_id, &source.source_key)?;
+                anyhow::ensure!(
+                    current_digest == *expected_digest,
+                    "NEX_SOURCE_BASIS_STALE: cited source '{}' body changed",
+                    source.source_key
+                );
+                source_rows.push(json!({
+                    "proposalId": proposal_id,
+                    "revisionId": revision_id,
+                    "ordinal": source.ordinal,
+                    "sourceKind": source.source_kind,
+                    "sourceKey": source.source_key,
+                    "revisionToken": current_digest,
+                }));
+                continue;
+            }
             let current = resolve_source_revision_with_validation_context(
                 &mut validation,
                 project_id,
@@ -605,6 +628,23 @@ fn build_source_contract(
                 .and_then(Value::as_str)
                 .map(Ok)
                 .unwrap_or_else(|| source_kind_for_read_set(kind))?;
+            if let Some(digests) = relax_d4.as_ref() {
+                let Some(expected_digest) = digests.get(input_ref) else {
+                    continue;
+                };
+                let current_digest = d4_scene_body_digest(validation.connection(), project_id, input_ref)?;
+                anyhow::ensure!(
+                    current_digest == *expected_digest,
+                    "NEX_READ_SET_STALE: cited source '{}' body changed",
+                    input_ref
+                );
+                read_rows.push(json!({
+                    "proposalId": proposal_id, "revisionId": revision_id,
+                    "inputRef": input_ref, "kind": kind,
+                    "revisionToken": current_digest,
+                }));
+                continue;
+            }
             let current = resolve_source_revision_with_validation_context(
                 &mut validation,
                 project_id,
@@ -642,6 +682,65 @@ fn build_source_contract(
         aggregate_source_basis_digest: digest_contract_value(&Value::Array(source_rows)),
         aggregate_read_set_digest: digest_contract_value(&Value::Array(read_rows)),
     })
+}
+
+fn d4_foreshadow_cited_digests(
+    conn: &Connection,
+    run_id: &str,
+    proposal_id: &str,
+    revision_id: &str,
+    envelope: &Value,
+) -> anyhow::Result<Option<HashMap<String, String>>> {
+    let is_d4_foreshadow: bool = conn.query_row(
+        "SELECT r.surface_path_id = 'd4.review'
+                  AND p.kind = 'foreshadow.thread.review'
+                  AND json_extract(reconciliation_envelope_json, '$.proposalSchemaId') = 'narrative.foreshadow.review'
+                  AND json_extract(reconciliation_envelope_json, '$.proposalSchemaVersion') = '1'
+                  AND json_extract(reconciliation_envelope_json, '$.schemaVersion') = 1
+           FROM narrative_proposals p
+           JOIN narrative_proposal_revisions v ON v.proposal_id = p.id AND v.id = ?3
+           JOIN narrative_extraction_runs r ON r.id = ?1
+          WHERE p.id = ?2",
+        params![run_id, proposal_id, revision_id],
+        |row| row.get(0),
+    )?;
+    if !is_d4_foreshadow || envelope.get("citedSceneDigests").is_none() {
+        return Ok(None);
+    }
+    let digests = envelope["citedSceneDigests"]
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("NEX_READ_SET_DRIFT: citedSceneDigests is invalid"))?
+        .iter()
+        .map(|(key, value)| {
+            value
+                .as_str()
+                .map(|digest| (key.clone(), digest.to_owned()))
+                .ok_or_else(|| {
+                    anyhow::anyhow!("NEX_READ_SET_DRIFT: cited scene digest is invalid")
+                })
+        })
+        .collect::<anyhow::Result<HashMap<_, _>>>()?;
+    Ok(Some(digests))
+}
+
+fn d4_scene_body_digest(
+    conn: &Connection,
+    project_id: &str,
+    source_key: &str,
+) -> anyhow::Result<String> {
+    let id = source_key
+        .strip_prefix("project:scene:")
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("NEX_READ_SET_DRIFT: cited scene key is invalid"))?;
+    let storage: String = conn.query_row(
+        "SELECT content FROM tree_nodes WHERE id = ?1 AND project_id = ?2
+           AND node_type = 'scene' AND (context_mode IS NULL OR context_mode <> 'hidden')",
+        params![id, project_id],
+        |row| row.get(0),
+    )?;
+    let body = try_scene_canonical_text(&storage)
+        .ok_or_else(|| anyhow::anyhow!("NEX_READ_SET_DRIFT: cited scene body is unreadable"))?;
+    Ok(format!("sha256:{}", hex::encode(Sha256::digest(body))))
 }
 
 fn ensure_source_basis_storage_matches(
@@ -1678,6 +1777,14 @@ pub fn narrative_extraction_apply_commit_with_control(
                     |row| row.get(0),
                 )?;
                 let envelope: Value = serde_json::from_str(&envelope_json)?;
+                let relax_d4 = d4_foreshadow_cited_digests(
+                    conn,
+                    &payload.run_id,
+                    &application.proposal_id,
+                    &application.revision_id,
+                    &envelope,
+                )?;
+                let mut source_basis = source_basis;
                 let read_set = if envelope_schema_version(&envelope) == Some(2) {
                     let owner: &mut dyn GraphWorkControl = lifecycle_control
                         .as_deref_mut()
@@ -1703,6 +1810,21 @@ pub fn narrative_extraction_apply_commit_with_control(
                     )?
                 } else {
                     load_read_set_rows(&envelope)?
+                };
+                let (source_basis, read_set) = if let Some(digests) = relax_d4 {
+                    source_basis.retain(|source| digests.contains_key(&source.source_key));
+                    let source_basis = source_basis.into_iter().map(|mut source| {
+                        source.revision_token = digests[&source.source_key].clone();
+                        source
+                    }).collect::<Vec<_>>();
+                    let read_set = read_set.into_iter().filter_map(|mut source| {
+                        let digest = digests.get(&source.source_key)?;
+                        source.revision_token = digest.clone();
+                        Some(source)
+                    }).collect::<Vec<_>>();
+                    (source_basis, read_set)
+                } else {
+                    (source_basis, read_set)
                 };
                 let source_rows = source_basis.into_iter().chain(read_set).collect::<Vec<_>>();
                 let generic_freshness_canonical = is_generic_freshness_canonical(conn)?;
