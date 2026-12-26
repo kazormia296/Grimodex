@@ -165,6 +165,25 @@ describe("SnippetContextMenu", () => {
     );
   });
 
+  it("uses document JSON text as the foreshadow intent", async () => {
+    const content = JSON.stringify({
+      type: "doc",
+      content: ["一行目", "二行目"].map((text) => ({
+        type: "paragraph",
+        content: [{ type: "text", text }],
+      })),
+    });
+    render(
+      <SnippetContextMenu snippet={fakeSnippet({ content })} {...baseProps} />,
+    );
+    await userEvent.click(
+      screen.getByTestId("snippet-context-register-foreshadow"),
+    );
+    expect(screen.getByTestId("foreshadow-intent-input")).toHaveValue(
+      "一行目\n二行目",
+    );
+  });
+
   it("limits foreshadow intent to 200 plain-text characters", async () => {
     render(
       <SnippetContextMenu
