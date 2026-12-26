@@ -45,7 +45,8 @@ fn live_groups(conn: &Connection) -> anyhow::Result<Groups> {
     let mut candidates = conn.prepare(DUPLICATES)?;
     let mut rows = candidates.query([])?;
     let mut check = conn.prepare(
-        "SELECT COUNT(*), COUNT(*) FILTER (WHERE node_type = 'folder') FROM tree_nodes
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE node_type = 'folder'), COUNT(source_uri)
+         FROM tree_nodes
          WHERE project_id = ?1 AND parent_id IS ?2 AND sort_order = ?3 AND archived_at IS NULL",
     )?;
     let mut groups = Groups::new();
@@ -53,11 +54,12 @@ fn live_groups(conn: &Connection) -> anyhow::Result<Groups> {
         let project: String = row.get(0)?;
         let parent: Option<String> = row.get(1)?;
         let key: String = row.get(2)?;
-        let (count, folders): (i64, i64) = check
+        let (count, folders, linked): (i64, i64, i64) = check
             .query_row(params![project, parent, key], |row| {
-                Ok((row.get(0)?, row.get(1)?))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })?;
-        if count > 1 {
+        // ファイルと結び付いた行を含む組は、鍵をファイル名の並び値のままにする。
+        if count > 1 && linked == 0 {
             let group = groups.entry((project, parent)).or_default();
             group.updates += usize::try_from(count - 1)?;
             group.has_folder |= folders > 0;

@@ -423,6 +423,58 @@ fn commits_sibling_orders_per_project() -> anyhow::Result<()> {
     })
 }
 
+/// ファイルと結び付いた行を含む組は、鍵をファイル名の並び値のままにする。
+#[test]
+fn keeps_the_keys_of_groups_with_file_linked_rows() -> anyhow::Result<()> {
+    let ws = Workspace::new()?;
+    let before = ws.db(|db| {
+        seed(db, "low", "scene", None, "a0", RFC)?;
+        // 大文字小文字だけが違う 2 つの名前は、同じ並び値になる。
+        for (id, key, file) in [
+            ("plain-1", "a1", None),
+            ("plain-2", "a1", None),
+            ("mixed-1", "a2", Some("c.md")),
+            ("mixed-2", "a2", None),
+            ("upper", "b.md", Some("B.md")),
+            ("lower", "b.md", Some("b.md")),
+        ] {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO tree_nodes
+                       (id, project_id, node_type, sort_order, source_uri, content)
+                     VALUES (?1, ?2, 'scene', ?3, ?4, '{\"type\":\"doc\"}')",
+                    params![
+                        id,
+                        PROJECT,
+                        key,
+                        file.map(|name| format!("external-root://A/{name}"))
+                    ],
+                )?;
+                Ok(())
+            })?;
+            seed_head(db, PROJECT, id, "scene", RFC)?;
+        }
+        tree(db)
+    })?;
+    ws.open()?;
+    ws.db(|db| {
+        let after = tree(db)?;
+        assert_eq!(after.len(), before.len());
+        let changed = before
+            .iter()
+            .zip(&after)
+            .filter(|(old, new)| old != new)
+            .map(|(old, _)| old["id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        // 結び付きのない組は、1 行に別の鍵が決まる。
+        assert!(
+            matches!(changed[..], ["plain-1" | "plain-2"]),
+            "{changed:?}"
+        );
+        Ok(())
+    })
+}
+
 fn seed_parents(db: &Database) -> anyhow::Result<()> {
     for (folder, order) in [("a", "a0"), ("b", "a1"), ("c", "a2")] {
         seed(db, folder, "folder", None, order, RFC)?;
