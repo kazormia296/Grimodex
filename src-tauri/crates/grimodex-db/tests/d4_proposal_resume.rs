@@ -7,6 +7,8 @@ use grimodex_db::narrative_extraction::{
 use grimodex_db::Database;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::path::Path;
 
 const NOW: &str = "2026-08-19T00:00:01.000Z";
 const TITLE: &str = "private title";
@@ -15,6 +17,8 @@ const INCONSISTENT: &str = "NEX_D4_RESUME_REVISION_INCONSISTENT";
 const UNREADABLE_REVISION: &str = "NEX_D4_UNREADABLE_REVISION";
 const ENVELOPE_MISSING: &str = "NEX_D4_UNREADABLE_ENVELOPE_MISSING";
 const ENVELOPE_BROKEN: &str = "NEX_D4_UNREADABLE_ENVELOPE_BROKEN";
+const UNREADABLE_PAYLOAD: &str = "NEX_D4_UNREADABLE_PAYLOAD";
+const PAYLOAD_INVALID: &str = "NEX_D4_SAVE_PAYLOAD_INVALID";
 
 fn fixture(surface: &str) -> Database {
     let db = test_support::current_schema_memory().unwrap();
@@ -206,7 +210,7 @@ fn rows_of(db: &Database) -> [i64; 4] {
 }
 
 fn discard(db: &Database, proposal_id: &str) -> anyhow::Result<Value> {
-    nx::narrative_extraction_discard_unreadable_d4_proposal(db, proposal_id.into())
+    nx::narrative_extraction_discard_unreadable_d4_proposal(db, "p".into(), proposal_id.into())
 }
 
 fn refused(db: &Database, proposal_id: &str, code: &str) {
@@ -430,4 +434,180 @@ fn d4_discard_of_a_broken_pointer_keeps_the_healthy_proposal() {
         assert_eq!(after["unreadable"], json!([]), "{pointer}");
         assert_eq!(rows_of(&db)[..2], [1, 1], "{pointer}");
     }
+}
+
+/// 解析できない、または object でない版の本文。
+const BROKEN_BODIES: [&str; 7] = [
+    "payload_json = '{broken'",
+    "payload_json = 'null'",
+    "payload_json = '[]'",
+    "payload_json = '\"text\"'",
+    "payload_json = CAST(x'ff' AS TEXT)",
+    "payload_json = x'7b7d'",
+    r#"payload_json = '{"a":"\ud800"}'"#,
+];
+
+#[test]
+fn d4_resume_lists_a_broken_body_as_unreadable_and_discards_it() {
+    for assignment in BROKEN_BODIES {
+        let db = fixture("d4.review");
+        save(&db);
+        let healthy = bundle(&db).unwrap()["proposals"][1].clone();
+        break_current_revision(&db, assignment);
+
+        let result = bundle(&db).unwrap_or_else(|error| panic!("{assignment}: {error:#}"));
+        assert_eq!(
+            result["proposals"].as_array().unwrap(),
+            std::slice::from_ref(&healthy),
+            "{assignment}"
+        );
+        assert_eq!(
+            result["unreadable"],
+            unreadable_prop(UNREADABLE_PAYLOAD),
+            "{assignment}"
+        );
+
+        assert_eq!(
+            discard(&db, "prop").unwrap(),
+            json!({"proposalId": "prop", "code": UNREADABLE_PAYLOAD}),
+            "{assignment}"
+        );
+        let after = bundle(&db).unwrap();
+        assert_eq!(
+            after["proposals"].as_array().unwrap(),
+            &[healthy],
+            "{assignment}"
+        );
+        assert_eq!(after["unreadable"], json!([]), "{assignment}");
+    }
+}
+
+#[test]
+fn d4_broken_body_is_refused_by_approval_and_revision() {
+    for assignment in BROKEN_BODIES {
+        let db = fixture("d4.review");
+        let saved =
+            nx::narrative_extraction_save_proposal_set(&db, input()).unwrap()["proposals"].clone();
+        let (first, second) = (&saved[0], &saved[1]);
+        break_current_revision(&db, assignment);
+        let revision = first["revisionId"].as_str().unwrap();
+        let rows = rows_of(&db);
+        let records = record_counts(&db);
+        let refused = |result: anyhow::Result<Value>| {
+            let error = format!("{:#}", result.expect_err(assignment));
+            assert!(error.contains(PAYLOAD_INVALID), "{assignment}: {error}");
+            assert!(!error.contains(TITLE) && !error.contains(QUOTE), "{error}");
+            assert_eq!(rows_of(&db), rows, "{assignment}");
+            assert_eq!(record_counts(&db), records, "{assignment}");
+        };
+        let decision = |proposal: &str, revision: &str| {
+            serde_json::from_value(json!({
+                "runId":"r", "projectId":"p", "proposalId":proposal,
+                "revisionId":revision, "decision":"approved",
+            }))
+            .unwrap()
+        };
+        refused(nx::narrative_extraction_append_human_decision(
+            &db,
+            decision("prop", revision),
+        ));
+        refused(nx::narrative_extraction_append_decision(
+            &db,
+            decision("prop", revision),
+        ));
+        let revised = json!({"runId":"r", "projectId":"p", "proposalId":"prop", "payloadJson":body(),
+            "expectedCurrentRevisionId":revision,
+            "inheritReconciliationEnvelope":{"parentRevisionId":revision,
+                "expectedEnvelopeDigest":first["reconciliationEnvelopeDigest"]}});
+        refused(nx::narrative_extraction_append_revision(
+            &db,
+            serde_json::from_value(revised.clone()).unwrap(),
+        ));
+        let mut approve = revised;
+        approve["decision"] = json!("approved");
+        refused(nx::narrative_extraction_revise_and_decide_as_human(
+            &db,
+            serde_json::from_value(approve).unwrap(),
+        ));
+        // 対照：同じ束の健全な提案は、同じ手順で承認できる。
+        nx::narrative_extraction_append_human_decision(
+            &db,
+            decision("prop2", second["revisionId"].as_str().unwrap()),
+        )
+        .unwrap_or_else(|error| panic!("{assignment}: {error:#}"));
+    }
+}
+
+#[test]
+fn d4_discard_refuses_a_proposal_of_another_project() {
+    let db = fixture("d4.review");
+    save(&db);
+    break_current_revision(&db, "payload_json = '{broken'");
+    corrupt(&db, "INSERT INTO projects(id,title) VALUES ('q','Q')");
+    let (rows, records) = (rows_of(&db), record_counts(&db));
+    for project in ["q", "missing", ""] {
+        let error = nx::narrative_extraction_discard_unreadable_d4_proposal(
+            &db,
+            project.into(),
+            "prop".into(),
+        )
+        .expect_err(project);
+        assert!(
+            error.to_string().contains("NEX_D4_DISCARD_TARGET_INVALID"),
+            "{project}: {error:#}"
+        );
+        assert_eq!(rows_of(&db), rows, "{project}");
+        assert_eq!(record_counts(&db), records, "{project}");
+    }
+}
+
+/// 破棄は人の操作の口で、起源を Human と記録する。自動の経路から呼ばれないよう、
+/// 製品の source で名前が現れる場所を固定する。呼び手を足す時は、人の操作かを確かめてから直す。
+#[test]
+fn d4_discard_is_called_only_from_this_entry() {
+    fn walk(dir: &Path, root: &Path, found: &mut BTreeMap<String, usize>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, root, found);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                let hits = std::fs::read_to_string(&path)
+                    .unwrap()
+                    .matches("discard_unreadable_d4_proposal")
+                    .count();
+                if hits > 0 {
+                    let relative = path
+                        .strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned();
+                    found.insert(relative, hits);
+                }
+            }
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let mut sources = vec![
+        root.join("src-tauri/src"),
+        root.join("electron/native/grimodex-node/src"),
+    ];
+    for entry in std::fs::read_dir(root.join("src-tauri/crates")).unwrap() {
+        let source = entry.unwrap().path().join("src");
+        if source.is_dir() {
+            sources.push(source);
+        }
+    }
+    let mut found = BTreeMap::new();
+    for source in sources {
+        walk(&source, &root, &mut found);
+    }
+    let base = "src-tauri/crates/grimodex-db/src/narrative_extraction";
+    // mod.rs は公開の名前と、その中の呼び出し。repository.rs は書き手の定義。
+    assert_eq!(
+        found,
+        BTreeMap::from([
+            (format!("{base}/mod.rs"), 2),
+            (format!("{base}/repository.rs"), 1),
+        ])
+    );
 }

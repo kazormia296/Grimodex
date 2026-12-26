@@ -816,11 +816,16 @@ pub fn narrative_extraction_get_run_review_bundle(
 
 /// Removes one D4 proposal that can no longer be read. Whether it is
 /// unreadable is judged again inside the write transaction.
+///
+/// Human operation only: it records a Human origin, so no automated path (AI,
+/// MCP, background work) may call it. The caller is pinned by
+/// `d4_discard_is_called_only_from_this_entry`.
 pub fn narrative_extraction_discard_unreadable_d4_proposal(
     db: &Database,
+    project_id: String,
     proposal_id: String,
 ) -> anyhow::Result<Value> {
-    repository::discard_unreadable_d4_proposal(db, proposal_id)
+    repository::discard_unreadable_d4_proposal(db, project_id, proposal_id)
 }
 
 pub fn narrative_extraction_append_revision(

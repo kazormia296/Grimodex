@@ -5070,6 +5070,7 @@ pub fn get_run_review_bundle(
                 if d4_run {
                     let code = d4_revision_unreadable_code(
                         row.get("revision_found")?,
+                        row.get_ref("payload_json")?,
                         row.get_ref("reconciliation_envelope_json")?,
                     );
                     if let Some(code) = code {
@@ -5244,12 +5245,16 @@ fn stored_json(value: ValueRef<'_>) -> Option<Value> {
 /// the discard writer both judge with this one function.
 fn d4_revision_unreadable_code(
     revision_found: bool,
+    body: ValueRef<'_>,
     envelope: ValueRef<'_>,
 ) -> Option<&'static str> {
     const MISSING: &str = "NEX_D4_UNREADABLE_ENVELOPE_MISSING";
     const BROKEN: &str = "NEX_D4_UNREADABLE_ENVELOPE_BROKEN";
     if !revision_found {
         return Some("NEX_D4_UNREADABLE_REVISION");
+    }
+    if super::d4_save_check::readable_body(body).is_none() {
+        return Some("NEX_D4_UNREADABLE_PAYLOAD");
     }
     match envelope {
         ValueRef::Null => Some(MISSING),
@@ -5265,6 +5270,7 @@ fn d4_revision_unreadable_code(
 /// inside this transaction; an earlier bundle read is never trusted.
 pub(super) fn discard_unreadable_d4_proposal(
     db: &Database,
+    requested_project_id: String,
     proposal_id: String,
 ) -> anyhow::Result<Value> {
     db.with_conn_mut(|conn| {
@@ -5285,6 +5291,10 @@ pub(super) fn discard_unreadable_d4_proposal(
             let Some((project_id, run_id)) = owner else {
                 anyhow::bail!("NEX_D4_DISCARD_TARGET_INVALID: proposalId");
             };
+            anyhow::ensure!(
+                project_id == requested_project_id,
+                "NEX_D4_DISCARD_TARGET_INVALID: proposalId"
+            );
             // Other surfaces store proposals without an envelope by design.
             anyhow::ensure!(
                 super::d4_save_check::review_run(conn, &run_id)?,
@@ -5298,13 +5308,19 @@ pub(super) fn discard_unreadable_d4_proposal(
             )?;
             anyhow::ensure!(!applied, "NEX_D4_DISCARD_APPLIED: proposalId");
             let code = conn.query_row(
-                "SELECT r.id IS NOT NULL, r.reconciliation_envelope_json
+                "SELECT r.id IS NOT NULL, r.payload_json, r.reconciliation_envelope_json
                    FROM narrative_proposals p
                    LEFT JOIN narrative_proposal_revisions r
                           ON r.id = p.current_revision_id AND r.proposal_id = p.id
                   WHERE p.id = ?1",
                 [&proposal_id],
-                |row| Ok(d4_revision_unreadable_code(row.get(0)?, row.get_ref(1)?)),
+                |row| {
+                    Ok(d4_revision_unreadable_code(
+                        row.get(0)?,
+                        row.get_ref(1)?,
+                        row.get_ref(2)?,
+                    ))
+                },
             )?;
             let Some(code) = code else {
                 anyhow::bail!("NEX_D4_DISCARD_NOT_UNREADABLE: proposalId");
