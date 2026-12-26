@@ -145,6 +145,21 @@ describe("fuseSceneCandidates", () => {
 });
 
 describe("narrowCandidateScenes", () => {
+  it("returns archived FTS matches separately from live candidates", async () => {
+    h.invoke.mockImplementation(async (_command, args) =>
+      args.scope === "scenes"
+        ? [{ sourceType: "scene", id: "archived-scene" }]
+        : [],
+    );
+
+    const out = await narrowCandidateScenes("project-1", "entry-1", "", [
+      "term",
+    ]);
+
+    expect(out).toHaveLength(0);
+    expect(out.excludedArchivedSceneIds).toEqual(["archived-scene"]);
+  });
+
   it("searches live scenes and returns semantic-linked scenes when other arms miss", async () => {
     h.dbWhere.mockResolvedValue([{ sceneId: "semantic-scene" }]);
 
@@ -162,11 +177,12 @@ describe("narrowCandidateScenes", () => {
       scope: "scenes_live",
       limit: 40,
     });
-    expect(out).toEqual([
+    expect(out).toHaveLength(1);
+    expect(out[0]).toEqual(
       expect.objectContaining({
         sceneId: "semantic-scene",
         matchedBy: ["semantic"],
       }),
-    ]);
+    );
   });
 });

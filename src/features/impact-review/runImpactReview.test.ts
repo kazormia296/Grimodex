@@ -128,19 +128,17 @@ describe("runImpactReview", () => {
     );
   });
 
-  it("keeps pending changes when a candidate scene is archived", async () => {
-    const previous = {
+  it("keeps pending changes when live and excluded archived candidates coexist", async () => {
+    vi.mocked(getBaseline).mockResolvedValue({
       ...snap,
       details: [{ name: "年齢", value: "12", fieldType: "text" }],
-    };
-    vi.mocked(getBaseline).mockResolvedValue(previous);
-    vi.mocked(narrowCandidateScenes).mockResolvedValue([
-      { sceneId: "s1", score: 1, matchedBy: ["dense"] },
-      { sceneId: "s2", score: 0.5, matchedBy: ["sparse"] },
-    ]);
-    dbWhere
-      .mockResolvedValueOnce([{ id: "s1", content: "{}" }])
-      .mockResolvedValueOnce([{ id: "s2", content: "{}" }]);
+    });
+    const candidates = [
+      { sceneId: "s1", score: 1, matchedBy: ["dense"] as const },
+    ] as Awaited<ReturnType<typeof narrowCandidateScenes>>;
+    candidates.excludedArchivedSceneIds = ["s2"];
+    vi.mocked(narrowCandidateScenes).mockResolvedValue(candidates);
+    dbWhere.mockResolvedValueOnce([{ id: "s1", content: "{}" }]);
     vi.mocked(runPostEffectMulti).mockResolvedValue({
       runId: "r1",
       cleanup: () => {},
@@ -152,6 +150,47 @@ describe("runImpactReview", () => {
     expect(request.scenes.map((scene) => scene.scene_id)).toEqual(["s1"]);
     await callbacks.onDone?.({ run_id: "r1", annotation_count: 0 });
 
+    expect(saveBaseline).not.toHaveBeenCalled();
+    expect(await readImpactPending("e1")).toEqual({
+      state: "pending",
+      changeCount: 1,
+    });
+  });
+
+  it("keeps pending changes when only excluded archived candidates match", async () => {
+    vi.mocked(getBaseline).mockResolvedValue({
+      ...snap,
+      details: [{ name: "年齢", value: "12", fieldType: "text" }],
+    });
+    const candidates = [] as Awaited<ReturnType<typeof narrowCandidateScenes>>;
+    candidates.excludedArchivedSceneIds = ["archived-scene"];
+    vi.mocked(narrowCandidateScenes).mockResolvedValue(candidates);
+
+    const result = await runImpactReview("e1");
+
+    expect(result.status).toBe("no-candidates");
+    expect(saveBaseline).not.toHaveBeenCalled();
+    expect(await readImpactPending("e1")).toEqual({
+      state: "pending",
+      changeCount: 1,
+    });
+  });
+
+  it("keeps pending changes when every returned scene is archived", async () => {
+    vi.mocked(getBaseline).mockResolvedValue({
+      ...snap,
+      details: [{ name: "年齢", value: "12", fieldType: "text" }],
+    });
+    vi.mocked(narrowCandidateScenes).mockResolvedValue([
+      { sceneId: "archived-scene", score: 1, matchedBy: ["dense"] },
+    ]);
+    dbWhere
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ id: "archived-scene", content: "{}" }]);
+
+    const result = await runImpactReview("e1");
+
+    expect(result.status).toBe("no-candidates");
     expect(saveBaseline).not.toHaveBeenCalled();
     expect(await readImpactPending("e1")).toEqual({
       state: "pending",

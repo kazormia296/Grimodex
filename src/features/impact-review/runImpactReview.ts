@@ -587,8 +587,19 @@ export async function runImpactReview(
     mentionTerms,
     { limit: CANDIDATE_LIMIT },
   );
+  const excludedArchivedSceneIds = new Set(
+    candidates.excludedArchivedSceneIds ?? [],
+  );
 
   if (candidates.length === 0) {
+    if (excludedArchivedSceneIds.size > 0) {
+      return {
+        status: "no-candidates",
+        changeCount: changes.length,
+        changeSummary,
+        candidateSceneCount: 0,
+      };
+    }
     // Candidate membership is a source input too: a semantic mark can be added
     // without changing Codex values. Re-run it and make the baseline write use
     // the same SQLite revision as one atomic statement.
@@ -621,7 +632,7 @@ export async function runImpactReview(
   }));
 
   if (scenes.length === 0) {
-    if (archivedSceneIds.size > 0) {
+    if (archivedSceneIds.size > 0 || excludedArchivedSceneIds.size > 0) {
       return {
         status: "no-candidates",
         changeCount: changes.length,
@@ -696,11 +707,13 @@ export async function runImpactReview(
         // 部分失敗 (summary あり = 一部シーンが未解析) では前進させない:
         // ここで進めると computeCodexDiff が次回 'no-change' になり、失敗した
         // シーンはこの変更について二度と再チェックされなくなる。据え置けば
-        // 再実行で全候補シーンが同じ差分で再チェックされる。
+        // 再実行で同じ差分が再チェックされる。
+        // 除外候補がある run では baseline を据え置く。
         if (
           !e.summary &&
           !currentHasRestrictedPhases &&
-          archivedSceneIds.size === 0
+          archivedSceneIds.size === 0 &&
+          excludedArchivedSceneIds.size === 0
         ) {
           try {
             await advanceBaselineIfInputsCurrent(request.scenes);
