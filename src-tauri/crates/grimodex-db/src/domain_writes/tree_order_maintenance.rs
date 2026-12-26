@@ -45,7 +45,8 @@ fn live_groups(conn: &Connection) -> anyhow::Result<Groups> {
     let mut candidates = conn.prepare(DUPLICATES)?;
     let mut rows = candidates.query([])?;
     let mut check = conn.prepare(
-        "SELECT COUNT(*), COUNT(*) FILTER (WHERE node_type = 'folder'), COUNT(source_uri)
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE node_type = 'folder'),
+             COUNT(*) FILTER (WHERE node_type = 'scene' AND source_uri IS NOT NULL)
          FROM tree_nodes
          WHERE project_id = ?1 AND parent_id IS ?2 AND sort_order = ?3 AND archived_at IS NULL",
     )?;
@@ -58,7 +59,7 @@ fn live_groups(conn: &Connection) -> anyhow::Result<Groups> {
             .query_row(params![project, parent, key], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })?;
-        // ファイルと結び付いた行を含む組は、鍵をファイル名の並び値のままにする。
+        // ファイルと結び付いた場面を含む組は、鍵をファイル名の並び値のままにする。
         if count > 1 && linked == 0 {
             let group = groups.entry((project, parent)).or_default();
             group.updates += usize::try_from(count - 1)?;

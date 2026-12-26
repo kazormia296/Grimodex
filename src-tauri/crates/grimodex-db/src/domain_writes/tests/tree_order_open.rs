@@ -423,13 +423,12 @@ fn commits_sibling_orders_per_project() -> anyhow::Result<()> {
     })
 }
 
-/// ファイルと結び付いた行を含む組は、鍵をファイル名の並び値のままにする。
+/// ファイルと結び付いた場面を含む組は、鍵をファイル名の並び値のままにする。
 #[test]
 fn keeps_the_keys_of_groups_with_file_linked_rows() -> anyhow::Result<()> {
     let ws = Workspace::new()?;
-    let before = ws.db(|db| {
+    let (before, order) = ws.db(|db| {
         seed(db, "low", "scene", None, "a0", RFC)?;
-        // 大文字小文字だけが違う 2 つの名前は、同じ並び値になる。
         for (id, key, file) in [
             ("plain-1", "a1", None),
             ("plain-2", "a1", None),
@@ -454,10 +453,10 @@ fn keeps_the_keys_of_groups_with_file_linked_rows() -> anyhow::Result<()> {
             })?;
             seed_head(db, PROJECT, id, "scene", RFC)?;
         }
-        tree(db)
+        Ok((tree(db)?, screen(db)?))
     })?;
     ws.open()?;
-    ws.db(|db| {
+    let first = ws.db(|db| {
         let after = tree(db)?;
         assert_eq!(after.len(), before.len());
         let changed = before
@@ -471,6 +470,53 @@ fn keeps_the_keys_of_groups_with_file_linked_rows() -> anyhow::Result<()> {
             matches!(changed[..], ["plain-1" | "plain-2"]),
             "{changed:?}"
         );
+        assert_eq!(screen(db)?, order);
+        snapshot(db)
+    })?;
+    ws.open()?;
+    ws.db(|db| {
+        assert_eq!(snapshot(db)?, first);
+        Ok(())
+    })
+}
+
+/// 結び付いた場面を含まない組は、外部フォルダの章があっても別の鍵が決まる。
+#[test]
+fn assigns_keys_to_groups_with_a_linked_folder_and_no_linked_scene() -> anyhow::Result<()> {
+    let ws = Workspace::new()?;
+    let (before, order) = ws.db(|db| {
+        seed(db, "low", "scene", None, "a0", RFC)?;
+        // 置く順を id の順にそろえる。
+        seed(db, "chapter", "folder", None, "a1", RFC)?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO tree_nodes
+                   (id, project_id, node_type, sort_order, story_time_order, source_uri, content)
+                 VALUES ('mount', ?1, 'folder', 'a1', 'mount', 'external-root://A/.mount',
+                         '{\"type\":\"doc\"}')",
+                [PROJECT],
+            )?;
+            Ok(())
+        })?;
+        seed_head(db, PROJECT, "mount", "folder", RFC)?;
+        Ok((tree(db)?, screen(db)?))
+    })?;
+    ws.open()?;
+    let first = ws.db(|db| {
+        let changed = before
+            .iter()
+            .zip(&tree(db)?)
+            .filter(|(old, new)| old != new)
+            .map(|(old, _)| old["id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(matches!(changed[..], ["chapter" | "mount"]), "{changed:?}");
+        assert!(unsettled(db)?.is_empty());
+        assert_eq!(screen(db)?, order);
+        snapshot(db)
+    })?;
+    ws.open()?;
+    ws.db(|db| {
+        assert_eq!(snapshot(db)?, first);
         Ok(())
     })
 }
