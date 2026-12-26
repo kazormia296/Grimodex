@@ -1075,12 +1075,14 @@ it("1 台帳のある回を再開し、同じ世代の注入と計数が届け�
   });
 });
 
-it("再開中に再中断した batch は、二度目の ACK と注入を受けて続行できる", async () => {
+it("再開中に再中断した batch は、計数が届いた後なら、二度目の ACK と注入を受けて続行できる", async () => {
   const f = await interruptFixture(await openRunFixture({ writeOnly: true }));
   const { operationId, projectId, expectedWorkspacePath, expectedVersion } =
     f.request;
   const scope = { operationId, projectId, expectedWorkspacePath };
   const firstRequest = f.request;
+  const candidate = await f.readCandidate(f.request);
+  if (candidate.kind !== "candidate") throw new Error(candidate.reason);
   await expect(f.invoke(resume, firstRequest)).resolves.toMatchObject({
     ok: true,
     value: { status: "claimed", version: expectedVersion + 1 },
@@ -1096,6 +1098,16 @@ it("再開中に再中断した batch は、二度目の ACK と注入を受け�
         items: [],
         unrecorded: false,
         generation: expectedVersion + 1,
+      },
+    }),
+  ).resolves.toEqual(recorded);
+  // 計数の checkpoint が届いてから再中断する（届く前の再開は既存の試験で拒否を確かめる）。
+  await expect(
+    f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
+      ...scope,
+      cut: {
+        kind: "counters",
+        counters: { ...candidate.adopted.counters, totalCalls: 1 },
       },
     }),
   ).resolves.toEqual(recorded);
@@ -1119,18 +1131,97 @@ it("再開中に再中断した batch は、二度目の ACK と注入を受け�
   await expect(
     f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
       ...scope,
+      operationId: "second-resume",
       cut: {
         kind: "injection",
         items: [],
-        unrecorded: false,
         generation: interrupted.run.version + 1,
+        unrecorded: true,
       },
     }),
   ).resolves.toEqual(recorded);
   expect(JSON.parse((await f.snapshot()).run.checkpoint!).injection).toEqual({
     items: [],
-    unrecorded: false,
+    unrecorded: true,
   });
+});
+
+it("二度目の claim の後、注入して計数の前に落ちた回は、三度目の再開を拒む", async () => {
+  // 注入の分が計数されないまま次の再開が通ると、予算の数え落ちになるため、拒む側を確かめる。
+  const f = await interruptFixture(await openRunFixture({ writeOnly: true }));
+  const { operationId, projectId, expectedWorkspacePath, expectedVersion } =
+    f.request;
+  const scope = { operationId, projectId, expectedWorkspacePath };
+  const candidate = await f.readCandidate(f.request);
+  if (candidate.kind !== "candidate") throw new Error(candidate.reason);
+  await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
+    ok: true,
+    value: { status: "claimed", version: expectedVersion + 1 },
+  });
+  await expect(acknowledgeFixtureResume(f, f.request)).resolves.toEqual(
+    recorded,
+  );
+  await expect(
+    f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
+      ...scope,
+      cut: {
+        kind: "injection",
+        items: [],
+        unrecorded: false,
+        generation: expectedVersion + 1,
+      },
+    }),
+  ).resolves.toEqual(recorded);
+  await expect(
+    f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
+      ...scope,
+      cut: {
+        kind: "counters",
+        counters: { ...candidate.adopted.counters, totalCalls: 1 },
+      },
+    }),
+  ).resolves.toEqual(recorded);
+  await expect(
+    f.recorder.interruptSender(f.sender.id, "renderer_lost"),
+  ).resolves.toEqual([]);
+  const interrupted = await f.snapshot();
+  const secondRequest = {
+    ...f.request,
+    expectedVersion: interrupted.run.version,
+    operationId: "second-resume",
+    requestId: "second-request",
+  };
+  await expect(f.invoke(resume, secondRequest)).resolves.toMatchObject({
+    ok: true,
+    value: { status: "claimed", version: interrupted.run.version + 1 },
+  });
+  await expect(acknowledgeFixtureResume(f, secondRequest)).resolves.toEqual(
+    recorded,
+  );
+  // 二度目の注入の分（計数されていない）を書いてから、計数の前に落とす。
+  await expect(
+    f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
+      ...scope,
+      operationId: "second-resume",
+      operationId: "second-resume",
+      cut: {
+        kind: "injection",
+        items: [],
+        generation: interrupted.run.version + 1,
+        unrecorded: true,
+      },
+    }),
+  ).resolves.toEqual(recorded);
+  await expect(
+    f.recorder.interruptSender(f.sender.id, "renderer_lost"),
+  ).resolves.toEqual([]);
+  const third = await f.readCandidate({
+    ...f.request,
+    expectedVersion: (await f.snapshot()).run.version,
+    operationId: "third-resume",
+    requestId: "third-request",
+  });
+  expect(third.kind).toBe("stop");
 });
 
 it.each([
