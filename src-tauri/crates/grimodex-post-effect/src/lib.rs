@@ -7553,7 +7553,7 @@ mod runtime_contract_tests {
     }
 
     #[tokio::test]
-    async fn source_guard_is_rejected_for_single_consistency_run() {
+    async fn source_guard_behavior_for_single_consistency_run() {
         let runtime = current_schema_runtime();
         let ai = FakeAi::default();
         let mut args = single_args("scene-own", "single-guard");
