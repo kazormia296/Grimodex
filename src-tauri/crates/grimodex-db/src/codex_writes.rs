@@ -1065,7 +1065,7 @@ fn relation_delete(
 }
 
 /// 画面の Undo／Redo が段階を作り直す時は、直近の削除で消した版より大きい版を求める。
-/// 直近の記録が削除でない時と、消した版が分からない時も断る。
+/// 直近の記録が削除でない時と、消した版が分からないか負の時も断る。
 fn require_version_above_deleted_phase(
     conn: &Connection,
     project_id: &str,
@@ -1090,7 +1090,10 @@ fn require_version_above_deleted_phase(
         .flatten();
     let requested = optional_i64(fields, "version")?;
     anyhow::ensure!(
-        matches!((requested, deleted_version), (Some(next), Some(deleted)) if next > deleted),
+        matches!(
+            (requested, deleted_version),
+            (Some(next), Some(deleted)) if next > deleted && deleted >= 0
+        ),
         "phase '{phase_id}' version conflict"
     );
     Ok(())
@@ -3461,6 +3464,13 @@ mod tests {
                 delete_at("phase-same", &same_restored["version"]),
                 &same_delete,
             ),
+            // 更新の Redo（復元の前の版）
+            (
+                NarrativeChangeOrigin::Redo,
+                "phase.update",
+                json!({"phaseId": "phase-kept", "baseVersion": 1, "summaryOverride": "春の章"}),
+                &kept_update,
+            ),
         ]
         .map(|(origin, operation, fields, root)| {
             replay_outcome(
@@ -3468,7 +3478,7 @@ mod tests {
                 typed_replay(mutation("p1", operation, fields), origin, root),
             )
         });
-        assert_eq!(outcomes, [SUPERSEDED_BY_RESTORE; 5]);
+        assert_eq!(outcomes, [SUPERSEDED_BY_RESTORE; 6]);
         assert_eq!(phase_replay_state(&db), before);
     }
 
@@ -3620,6 +3630,51 @@ mod tests {
                 "phase 'phase-max' version conflict",
             ]
         );
+        assert_eq!(phase_replay_state(&db), before);
+    }
+
+    #[test]
+    fn typed_phase_recreate_is_refused_with_a_negative_delete_record() {
+        let db = test_db();
+        let create = json!({
+            "phaseId": "phase-negative", "entryId": "e1", "label": "Start", "detailOverrides": [],
+        });
+        screen_write(&db, mutation("p1", "phase.create", create.clone())).expect("create phase");
+        let deleted = screen_write(
+            &db,
+            mutation(
+                "p1",
+                "phase.delete",
+                json!({"phaseId": "phase-negative", "expectedVersion": 0}),
+            ),
+        )
+        .expect("delete phase");
+        let root = transaction_id(&deleted);
+        let rewritten = db
+            .with_conn(|conn| {
+                Ok(conn.execute(
+                    "UPDATE narrative_change_events SET before_version = -1
+                      WHERE project_id = 'p1' AND mutation_kind = 'delete'
+                        AND json_extract(object_key_json, '$.phaseId') = 'phase-negative'",
+                    [],
+                )?)
+            })
+            .expect("rewrite the delete record");
+        assert_eq!(rewritten, 1);
+
+        // 壊れた負の版は、それより大きい版を送っても断る。
+        let before = phase_replay_state(&db);
+        let outcomes = [0, 5].map(|version| {
+            let mut fields = create.clone();
+            fields["version"] = json!(version);
+            let payload = typed_replay(
+                mutation("p1", "phase.create", fields),
+                NarrativeChangeOrigin::Undo,
+                &root,
+            );
+            replay_outcome(&db, payload)
+        });
+        assert_eq!(outcomes, ["phase 'phase-negative' version conflict"; 2]);
         assert_eq!(phase_replay_state(&db), before);
     }
 
