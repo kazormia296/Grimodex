@@ -25,7 +25,7 @@ const empty = {
 beforeAll(() => ensurePromptsForLanguage("en"));
 
 it("指示文と返事の版を区別する", () => {
-  expect(PLOT_REVIEW_PROMPT_VERSION).toBe("plot-review-prompt@1");
+  expect(PLOT_REVIEW_PROMPT_VERSION).toBe("plot-review-prompt@2");
   expect(PLOT_REVIEW_RESPONSE_VERSION).toBe(empty.responseVersion);
 });
 
@@ -58,7 +58,7 @@ describe.each(["ja", "en"] as const)("プロットのレビュー抽出（%s）"
     expect(prompt).toContain(
       '{"version":"plot-review-response@2","candidates":[{"name":"…","description":"…","centralConcern":"…","existingThreadNo":1,"reviewNote":"…","relatedEntryIds":["…"],"developments":[{"advancement":"establishes","materiality":"major","centrality":"primary","explanation":"…","citations":[{"sourceRef":"S0001","quote":"…","prefix":"…","suffix":"…"}]}]}]}',
     );
-    expect(prompt).not.toContain("plot-review-prompt@1");
+    expect(prompt).not.toContain("plot-review-prompt@2");
     expect(prompt).toContain(
       "establishes, progresses, complicates, escalates, redirects, reveals, reverses, confronts, resolves, reopens",
     );
@@ -84,6 +84,8 @@ describe.each(["ja", "en"] as const)("プロットのレビュー抽出（%s）"
           "位置（番号・範囲・オフセット）は出力しない。",
           '確信できない候補と、根拠のない候補は出さない。候補がなければ "candidates" を空の列にする。',
           "<project_info> の既存の名前と似た候補は挙げてよい。「同じかどうか」は断定せず、決めるのは作者である。",
+          "説明（name・description・centralConcern・explanation）と reviewNote は、この指示文の言語で書く。引用（quote）は本文の言語のまま写す。",
+          "似た既存名がある時は existingThreadNo に一覧の番号を入れる。同一とは断定しない。",
           "設定を参照するとき（relatedEntryIds）は、<codex_entries> で見せた id だけを使う。見せていない id を作らない。",
           "渡されていない内容を推測しない。",
           "出力は JSON だけ。欄名は下の形のとおりに、一字も変えない。",
@@ -95,6 +97,8 @@ describe.each(["ja", "en"] as const)("プロットのレビュー抽出（%s）"
           "Do not output positions (numbers, ranges, offsets).",
           'Do not output candidates you are not confident about, and do not output candidates without evidence. If there are no candidates, return "candidates" as an empty array.',
           "A candidate may resemble an existing name in <project_info>. You may list it. Do not decide whether it is the same; the author decides.",
+          "Write explanations (name, description, centralConcern, explanation) and reviewNote in the language of this instruction. Copy quotes in the language of the body.",
+          "When a candidate resembles an existing name, put its list number in existingThreadNo. Do not claim they are the same.",
           "When you refer to Codex entries (relatedEntryIds), use only the ids shown inside <codex_entries>. Do not invent ids.",
           "Do not guess at content that was not given to you.",
           "Output only JSON. Keep the field names exactly as in the shape below.",
@@ -110,7 +114,7 @@ describe.each(["ja", "en"] as const)("プロットのレビュー抽出（%s）"
     );
   });
 
-  it("既存の名前を番号で示し、thread id を送らず、返事の番号欄を指示する", () => {
+  it("既存の名前を番号で示し、返事の番号欄を指示する", () => {
     const prompt = build({
       ...empty,
       existingThreadNames: ["登録名A", "登録名B"],
@@ -119,7 +123,6 @@ describe.each(["ja", "en"] as const)("プロットのレビュー抽出（%s）"
     expect(prompt).toContain("[2] 登録名B");
     expect(prompt).toContain("existingThreadNo");
     expect(prompt).toContain("reviewNote");
-    expect(prompt).not.toContain("thread-id-secret");
   });
 
   it("空の一覧を明示し、空白だけの追加指示の段は省く", () => {

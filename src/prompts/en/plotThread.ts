@@ -99,10 +99,10 @@ Read the reference data enclosed in the tags below (scene prose, existing names,
 9. A candidate may resemble an existing name in <${project}>. You may list it. Do not decide whether it is the same; the author decides.
 10. When you refer to Codex entries (relatedEntryIds), use only the ids shown inside <${codex}>. Do not invent ids.
 11. The scenes and entries you are given were chosen within the send limit. Do not guess at content that was not given to you.
-12. Write explanations (name, description, centralConcern, explanation) in the language of this instruction. Copy quotes in the language of the body.
+12. Write explanations (name, description, centralConcern, explanation) and reviewNote in the language of this instruction. Copy quotes in the language of the body.
 13. Omit any field that does not apply (existingThreadNo, reviewNote, relatedEntryIds, prefix, suffix). Do not write "(optional)".
 14. Output only JSON. Keep the field names exactly as in the shape below.
-15. When a candidate matches an existing name, put its list number in existingThreadNo. If unsure, omit it.
+15. When a candidate resembles an existing name, put its list number in existingThreadNo. Do not claim they are the same.
 16. Put the reason for an inference in reviewNote, not in description or centralConcern.
 
 [JSON shape] (version must be ${version})

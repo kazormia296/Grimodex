@@ -100,6 +100,22 @@ describe("parsePlotReviewResponse", () => {
     });
   });
 
+  it("reviewNote を code point 単位で 300 文字に切り、絵文字を分割しない", () => {
+    const note = `${"a".repeat(299)}😀b`;
+    const parsed = parse({ ...candidate, reviewNote: note });
+    const reviewNote = parsed.ok ? parsed.candidates[0]?.reviewNote : undefined;
+    expect(Array.from(reviewNote ?? "")).toHaveLength(300);
+    expect(reviewNote).toBe(`${"a".repeat(299)}😀`);
+    expect(
+      Array.from(reviewNote ?? "").some((character) => {
+        const codePoint = character.charCodeAt(0);
+        return (
+          character.length === 1 && codePoint >= 0xd800 && codePoint <= 0xdfff
+        );
+      }),
+    ).toBe(false);
+  });
+
   it.each([0, 3, 1.5, "1", null])(
     "番号欄が無効なら無視して候補を残す (%j)",
     (existingThreadNo) => {

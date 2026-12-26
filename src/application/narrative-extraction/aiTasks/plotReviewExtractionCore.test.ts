@@ -586,6 +586,15 @@ describe("D4 plot review extraction prep", () => {
     }
   });
 
+  it("does not send scene thread ids in the prompt", async () => {
+    const d = deps();
+    await runPlotReviewExtractionCore(
+      input({ scenes: [{ ...scene, sceneId: "thread-id-secret" }] }),
+      d as never,
+    );
+    expect(sentInstructions(d.send)[0]).not.toContain("thread-id-secret");
+  });
+
   it("loads the English prompts before the recheck and builds the prompt after them", async () => {
     const d = deps({
       recheck: vi.fn(async () => {

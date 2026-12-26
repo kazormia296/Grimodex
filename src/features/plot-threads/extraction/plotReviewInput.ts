@@ -126,7 +126,7 @@ function parseCandidate(
       ? existingThreadNames[(existingThreadNo as number) - 1]
       : undefined;
   const reviewNote = isString(row.reviewNote)
-    ? row.reviewNote.slice(0, 300)
+    ? Array.from(row.reviewNote).slice(0, 300).join("")
     : "";
   return {
     name,
