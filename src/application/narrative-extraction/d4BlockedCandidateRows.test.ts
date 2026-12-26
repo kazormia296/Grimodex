@@ -80,6 +80,7 @@ describe("buildBlockedCandidateRow", () => {
           ? "保留の理由を確かめられませんでした。元の候補をもう一度確認してください。"
           : "The reason for the hold could not be confirmed. Please review the original candidate again.",
       );
+      expect(row?.line).toBe("");
       expect(`${row?.heading} ${row?.line} ${row?.detail}`).not.toMatch(
         /衝突|conflict/i,
       );
