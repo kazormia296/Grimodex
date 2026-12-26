@@ -33,15 +33,28 @@ pub(super) fn carry(
     survives: bool,
     restored: &Restored<'_>,
 ) -> anyhow::Result<()> {
-    // 削除の後の履歴は、目印より後の行。目印の行が無ければ、足さない。
+    // 削除の後の履歴は、目印より後の行。目印の行が無いのは期限の掃除の後なので、残る行を後とする。
     let after: Option<i64> = match mark {
         Some(Some(id)) => conn
             .query_row("SELECT rowid FROM undo_journal WHERE id=?1", [id], |r| {
                 r.get(0)
             })
-            .optional()?,
+            .optional()?
+            .or(Some(0)),
         Some(None) => Some(0),
         None => None,
+    };
+    // 戻した番号を同じ役で並べる相手。原本が残る時は原本、無い時は同じ原本の先の写し。
+    let peers = match restored {
+        Restored::Participant(_) if !survives => conn
+            .prepare(
+                "SELECT new_id FROM trash_restored_ids
+                  WHERE project_id=?1 AND kind='codex-entry' AND original_id=?2
+                  ORDER BY rowid DESC",
+            )?
+            .query_map([project, ids.0], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?,
+        _ => vec![ids.0.to_owned()],
     };
     let text = |value: ValueRef<'_>| value.as_str().ok().map(str::to_owned);
     let rows = conn
@@ -63,12 +76,21 @@ pub(super) fn carry(
         let after_deletion = after.is_some_and(|after| row > after);
         let mut sides = raw.map(|raw| raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()));
         let changed = if kind == "chronicle_bulk" {
-            patch_bulk(&mut sides, event, ids, after_deletion, survives, restored)
+            patch_bulk(
+                &mut sides,
+                event,
+                ids,
+                &peers,
+                after_deletion,
+                survives,
+                restored,
+            )
         } else {
             let [before, after] = &mut sides;
             patch(
                 [before.as_mut(), after.as_mut()],
                 ids,
+                &peers,
                 after_deletion,
                 survives,
                 restored,
@@ -95,6 +117,7 @@ fn patch_bulk(
     sides: &mut [Option<Value>; 2],
     event: &str,
     ids: (&str, &str),
+    peers: &[String],
     after_deletion: bool,
     survives: bool,
     restored: &Restored<'_>,
@@ -107,16 +130,24 @@ fn patch_bulk(
             .find(|state| state["eventId"] == event)
             .and_then(|state| state.get_mut("snapshot"))
     });
-    patch([before, after], ids, after_deletion, survives, restored)
+    patch(
+        [before, after],
+        ids,
+        peers,
+        after_deletion,
+        survives,
+        restored,
+    )
 }
 
 /// 1 つの操作の前後の写しを直し、直した側を返す。原本が無い時は、元の番号を戻した番号に替える。
-/// 原本が残る時の参加は、原本を名指す側に戻した番号を足す。
+/// 参加は、`peers` を名指す側にも同じ役で戻した番号を足す。
 /// 削除の後の操作では、参加は前後のどちらも戻した番号を持たない時に足し、
 /// 開示は空の側を戻した値で埋める。
 fn patch(
     sides: [Option<&mut Value>; 2],
     (original, id): (&str, &str),
+    peers: &[String],
     after_deletion: bool,
     survives: bool,
     restored: &Restored<'_>,
@@ -146,10 +177,10 @@ fn patch(
                     who["codexEntryId"] = json!(id);
                     *changed = true;
                 }
-                // 原本が残る時は、原本を名指す側に、同じ役で戻した番号を足す。
-                let copied = rows
+                // 原本か先の写しを名指す側に、同じ役で戻した番号を足す。
+                let copied = peers
                     .iter()
-                    .find(|who| survives && who["codexEntryId"] == original)
+                    .find_map(|peer| rows.iter().find(|who| who["codexEntryId"] == peer.as_str()))
                     .map(|who| who["role"].clone());
                 let added = if fill { Some(json!(role)) } else { copied };
                 if let Some(role) =

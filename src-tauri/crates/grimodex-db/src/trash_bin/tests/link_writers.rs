@@ -15,8 +15,12 @@ fn capture(db: &Database, kind: &str, original: &str) -> anyhow::Result<Value> {
 }
 
 fn record_codex(db: &Database, receipt: &Value) -> anyhow::Result<()> {
+    record_codex_as(db, "item", receipt)
+}
+
+fn record_codex_as(db: &Database, item: &str, receipt: &Value) -> anyhow::Result<()> {
     let payload = structure_payload(
-        "item",
+        item,
         "codex-entry",
         json!({
             "originalId":"x", "title":"メモ", "category":"lore", "name":"項目",
@@ -660,5 +664,434 @@ fn 削除後の開示の編集を往復しても戻した開示が残る() -> an
     assert_eq!(one::<String>(&db, reveal)?, "next");
     replay(&db, &moved, "undo")?;
     assert_eq!(one::<String>(&db, reveal)?, new_id);
+    Ok(())
+}
+
+fn record_scene(db: &Database, receipt: &Value) -> anyhow::Result<()> {
+    let mut request = serde_json::to_value(scene_structure_payload("item"))?;
+    request["linkReceiptId"] = receipt["receiptId"].clone();
+    create(db, serde_json::from_value(request)?)?;
+    Ok(())
+}
+
+/// 参加者の番号を、`participants` と同じ並びの文字列にする。
+fn listed(ids: &[&str]) -> String {
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids.join(",")
+}
+
+/// `roles` と同じ並びの文字列にする。
+fn listed_roles(rows: &[(&str, &str)]) -> String {
+    let mut rows = rows.to_vec();
+    rows.sort_unstable();
+    rows.iter()
+        .map(|(id, role)| format!("{id}:{role}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// 控えの目印の行だけを消す。
+fn delete_mark_row(db: &Database) -> anyhow::Result<()> {
+    let deleted = db.with_conn(|conn| {
+        Ok(conn.execute(
+            "DELETE FROM undo_journal WHERE id IN
+               (SELECT json_extract(rows_json,'$.journal_mark') FROM trash_link_snapshots)",
+            [],
+        )?)
+    })?;
+    assert_eq!(deleted, 1);
+    Ok(())
+}
+
+#[test]
+fn 目印の行が無くても削除後の編集の往復で戻した参加が残る() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SETUP)?;
+    edit_participants(&db, &["x"])?;
+    let receipt = capture(&db, "codex-entry", "x")?;
+    delete_entry(&db)?;
+    record_codex(&db, &receipt)?;
+    let added = edit_participants(&db, &["y"])?;
+    delete_mark_row(&db)?;
+    let new_id = restore(&db, restore_request("item"))?.new_id;
+    let both = listed(&[&new_id, "y"]);
+
+    replay(&db, &added, "undo")?;
+    assert_eq!(participants(&db)?, new_id);
+    replay(&db, &added, "redo")?;
+    assert_eq!(participants(&db)?, both);
+    replay(&db, &added, "undo")?;
+    assert_eq!(participants(&db)?, new_id);
+    Ok(())
+}
+
+const TWO_SCENES: &str = "
+    INSERT INTO tree_nodes(id,project_id,node_type) VALUES
+      ('old-scene','default-project','scene'),('next','default-project','scene');
+    INSERT INTO events(id,project_id,title,ordinal) VALUES('e','default-project','出来事','a0');";
+
+#[test]
+fn 目印の行が無くても削除後の編集の往復で戻した開示が残る() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, TWO_SCENES)?;
+    // 目印になる行は、この出来事の変更の記録に関わらないものにする。
+    run(
+        &db,
+        "UPDATE events SET reveal_scene_id='old-scene';
+         INSERT INTO undo_journal(id,project_id,surface,entity_kind,entity_id,op_kind,
+           base_version,result_version)
+         VALUES('mark','default-project','manual','event','z','update',0,0);",
+    )?;
+    let receipt = capture(&db, "scene", "old-scene")?;
+    run(&db, "DELETE FROM tree_nodes WHERE id='old-scene'")?;
+    record_scene(&db, &receipt)?;
+    let moved = edit_reveal(&db, "next")?;
+    replay(&db, &moved, "undo")?;
+    delete_mark_row(&db)?;
+    let new_id = restore(&db, restore_request("item"))?.new_id;
+    let reveal = "SELECT ifnull(reveal_scene_id,'') FROM events WHERE id='e'";
+
+    replay(&db, &moved, "redo")?;
+    assert_eq!(one::<String>(&db, reveal)?, "next");
+    replay(&db, &moved, "undo")?;
+    assert_eq!(one::<String>(&db, reveal)?, new_id);
+    Ok(())
+}
+
+/// 目印の行が無い控えは、残る行を全部目印より後として扱う。期限が古い順である前提を固定する。
+#[test]
+fn 期限の掃除で目印の行が無くなった時は目印以前の行も残らない() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SETUP)?;
+    edit_title(&db, "目印より前")?;
+    edit_participants(&db, &["x"])?;
+    let receipt = capture(&db, "codex-entry", "x")?;
+    let mark: i64 = one(
+        &db,
+        "SELECT j.rowid FROM undo_journal j JOIN trash_link_snapshots s
+           ON j.id=json_extract(s.rows_json,'$.journal_mark')",
+    )?;
+    run(
+        &db,
+        "UPDATE undo_journal SET created_at=datetime('now','-91 days')",
+    )?;
+    delete_entry(&db)?;
+    record_codex(&db, &receipt)?;
+    let added = edit_participants(&db, &["y"])?;
+
+    db.prune_old_logs_for_workspace_maintenance(90)?;
+    let older = format!("SELECT count(*) FROM undo_journal WHERE rowid<={mark}");
+    assert_eq!(one::<i64>(&db, &older)?, 0);
+
+    let new_id = restore(&db, restore_request("item"))?.new_id;
+    replay(&db, &added, "undo")?;
+    assert_eq!(participants(&db)?, new_id);
+    Ok(())
+}
+
+/// 1 回目の削除を取り消してから参加を編集し、もう一度削除して、2 件の記録を順に復元する。
+fn two_records_then_replay(order: [&str; 2]) -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SETUP)?;
+    let joined = edit_roles(&db, &[("x", "旧")])?;
+    let recast = edit_roles(&db, &[("x", "語り手")])?;
+
+    let context = |fields: Value| {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut value = json!({
+            "requestId": id, "eventUid": id, "projectId": PROJECT, "sessionId": "session",
+            "surface": "manual"
+        });
+        for (key, field) in fields.as_object().expect("fields") {
+            value[key] = field.clone();
+        }
+        value
+    };
+    let authority = |value: &Value| {
+        serde_json::from_value::<crate::agent_writes::RendererCanonicalWriteContext>(value.clone())
+    };
+    let base: i64 = one(&db, "SELECT version FROM codex_entries WHERE id='x'")?;
+    let remove = context(json!({
+        "origin": "human", "authorityRoute": "human-direct", "caller": "human-ui",
+        "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event",
+                     "change-feed"],
+        "entryId": "x", "baseVersion": base, "collectLinks": true
+    }));
+    let deleted = crate::agent_writes::renderer_codex_delete_wire_impl(
+        &db,
+        serde_json::from_value(remove.clone())?,
+        authority(&remove)?,
+    )?;
+    let receipt = &deleted["linkSnapshot"];
+    record_codex(&db, receipt)?;
+    let recreate = context(json!({
+        "origin": "undo", "authorityRoute": "history-replay", "caller": "history-controller",
+        "controls": ["original-transaction","journal-lineage","typed-writer","occ",
+                     "change-event","change-feed"],
+        "originalTransactionId": deleted["maintenanceTransactionId"],
+        "undoJournalId": deleted["undoJournalId"],
+        "entryId": "x", "typeSlug": "lore", "name": "項目", "authorshipSpans": [],
+        "linkReceiptId": receipt["receiptId"]
+    }));
+    crate::agent_writes::renderer_codex_create_wire_impl(
+        &db,
+        serde_json::from_value(recreate.clone())?,
+        authority(&recreate)?,
+    )?;
+    assert_eq!(roles(&db)?, "x:語り手");
+
+    let added = edit_roles(&db, &[("x", "語り手"), ("y", "相手役")])?;
+    let receipt = capture(&db, "codex-entry", "x")?;
+    delete_entry(&db)?;
+    record_codex_as(&db, "item2", &receipt)?;
+
+    let first = restore(&db, restore_request(order[0]))?.new_id;
+    let second = restore(&db, restore_request(order[1]))?.new_id;
+    let copies = |role| listed_roles(&[(&first, role), (&second, role)]);
+    let with_peer = listed_roles(&[(&first, "語り手"), (&second, "語り手"), ("y", "相手役")]);
+    assert_eq!(roles(&db)?, with_peer);
+
+    replay(&db, &added, "undo")?;
+    assert_eq!(roles(&db)?, copies("語り手"));
+    replay(&db, &recast, "undo")?;
+    assert_eq!(roles(&db)?, copies("旧"));
+    replay(&db, &joined, "undo")?;
+    assert_eq!(roles(&db)?, "");
+    replay(&db, &joined, "redo")?;
+    assert_eq!(roles(&db)?, copies("旧"));
+    replay(&db, &recast, "redo")?;
+    assert_eq!(roles(&db)?, copies("語り手"));
+    replay(&db, &added, "redo")?;
+    assert_eq!(roles(&db)?, with_peer);
+    Ok(())
+}
+
+#[test]
+fn 同じ項目の記録を削除の順に復元すると両方の写しが履歴に入る() -> anyhow::Result<()> {
+    two_records_then_replay(["item", "item2"])
+}
+
+#[test]
+fn 同じ項目の記録を逆の順に復元しても両方の写しが履歴に入る() -> anyhow::Result<()> {
+    two_records_then_replay(["item2", "item"])
+}
+
+fn bulk_delete_event(db: &Database) -> anyhow::Result<Value> {
+    let base: i64 = one(db, "SELECT version FROM events WHERE id='e'")?;
+    crate::chronicle_bulk::agent_chronicle_bulk_mutate_impl(
+        db,
+        serde_json::from_value(json!({
+            "requestId": uuid::Uuid::new_v4().to_string(), "projectId": PROJECT,
+            "sessionId": "session", "surface": "manual",
+            "operations": [{"kind": "eventDelete", "eventId": "e", "baseVersion": base}]
+        }))?,
+    )
+    .and_then(|result| Ok(serde_json::to_value(result)?))
+}
+
+fn table_rows(db: &Database, table: &str) -> anyhow::Result<Vec<Value>> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(super::super::links::read_row(row).expect("readable row"));
+        }
+        Ok(out)
+    })
+}
+
+/// 参加と版の欄を除いた写し。
+fn without_participants_and_versions(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for key in ["participants", "version", "lastVersion"] {
+                map.remove(key);
+            }
+            map.values_mut().for_each(without_participants_and_versions);
+        }
+        Value::Array(rows) => rows.iter_mut().for_each(without_participants_and_versions),
+        _ => {}
+    }
+}
+
+#[test]
+fn 復元が履歴で変えるのは参加と版だけで変更の記録の既存の行は変えない() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SETUP)?;
+    run(
+        &db,
+        r#"UPDATE events SET note='覚え書き', detail='{"type":"doc"}' WHERE id='e'"#,
+    )?;
+    edit_participants(&db, &["x"])?;
+    edit_title(&db, "改題")?;
+    let receipt = capture(&db, "codex-entry", "x")?;
+    delete_entry(&db)?;
+    record_codex(&db, &receipt)?;
+    edit_participants(&db, &["y"])?;
+    let removed = bulk_delete_event(&db)?;
+    replay(&db, &removed, "undo")?;
+    let journal = table_rows(&db, "undo_journal")?;
+    let changes = table_rows(&db, "change_events")?;
+    assert!(!changes.is_empty());
+
+    restore(&db, restore_request("item"))?;
+
+    let journal_after = table_rows(&db, "undo_journal")?;
+    assert_eq!(journal.len(), journal_after.len());
+    let changes_after = table_rows(&db, "change_events")?;
+    assert_eq!(changes_after[..changes.len()], changes[..]);
+    let mut touched = std::collections::BTreeSet::new();
+    for (mut before, mut after) in journal.into_iter().zip(journal_after) {
+        for column in ["before_json", "after_json"] {
+            let parse = |row: &Value| {
+                row[column]
+                    .as_str()
+                    .map(serde_json::from_str::<Value>)
+                    .transpose()
+            };
+            let (old, new) = (parse(&before)?, parse(&after)?);
+            let kind = before["entity_kind"].as_str().expect("kind").to_owned();
+            let people = |side: &Option<Value>| {
+                side.as_ref().map(|side| {
+                    let side = if kind == "chronicle_bulk" {
+                        &side["events"][0]["snapshot"]
+                    } else {
+                        side
+                    };
+                    side["participants"].clone()
+                })
+            };
+            if people(&old) != people(&new) {
+                touched.insert(kind);
+            }
+            let [old, new] = [old, new].map(|side| {
+                side.map(|mut side| {
+                    without_participants_and_versions(&mut side);
+                    side
+                })
+            });
+            assert_eq!(old, new, "{column} {}", before["id"]);
+        }
+        for row in [&mut before, &mut after] {
+            let row = row.as_object_mut().expect("row");
+            for column in [
+                "before_json",
+                "after_json",
+                "base_version",
+                "result_version",
+            ] {
+                row.remove(column);
+            }
+        }
+        assert_eq!(before, after);
+    }
+    assert_eq!(
+        touched.into_iter().collect::<Vec<_>>(),
+        ["chronicle_bulk", "event"]
+    );
+    Ok(())
+}
+
+#[test]
+fn 作者が開示を空にした編集のやり直しは戻した値になる() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, TWO_SCENES)?;
+    run(&db, "UPDATE events SET reveal_scene_id='old-scene'")?;
+    let receipt = capture(&db, "scene", "old-scene")?;
+    run(&db, "DELETE FROM tree_nodes WHERE id='old-scene'")?;
+    record_scene(&db, &receipt)?;
+    edit_reveal(&db, "next")?;
+    let cleared = edit_reveal(&db, "")?;
+    let new_id = restore(&db, restore_request("item"))?.new_id;
+    let reveal = "SELECT ifnull(reveal_scene_id,'') FROM events WHERE id='e'";
+    assert_eq!(one::<String>(&db, reveal)?, new_id);
+
+    replay(&db, &cleared, "undo")?;
+    assert_eq!(one::<String>(&db, reveal)?, "next");
+    replay(&db, &cleared, "redo")?;
+    assert_eq!(one::<String>(&db, reveal)?, new_id);
+    Ok(())
+}
+
+fn edit_author_reveal(db: &Database, scene: &str) -> anyhow::Result<Value> {
+    let base: i64 = one(db, "SELECT version FROM events WHERE id='e'")?;
+    let request = uuid::Uuid::new_v4().to_string();
+    crate::agent_writes::agent_event_update_with_authority_impl(
+        db,
+        serde_json::from_value(json!({
+            "projectId": PROJECT, "sessionId": "session", "surface": "manual",
+            "eventId": "e", "baseVersion": base, "authorRevealSceneId": scene
+        }))?,
+        serde_json::from_value(json!({
+            "requestId": request, "eventUid": request,
+            "origin": "human", "authorityRoute": "human-direct", "caller": "human-ui",
+            "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event",
+                         "change-feed"]
+        }))?,
+    )
+}
+
+#[test]
+fn 削除後の作者の開示の編集を往復しても戻した開示が残る() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, TWO_SCENES)?;
+    run(&db, "UPDATE events SET author_reveal_scene_id='old-scene'")?;
+    let receipt = capture(&db, "scene", "old-scene")?;
+    run(&db, "DELETE FROM tree_nodes WHERE id='old-scene'")?;
+    record_scene(&db, &receipt)?;
+    let moved = edit_author_reveal(&db, "next")?;
+    replay(&db, &moved, "undo")?;
+
+    let new_id = restore(&db, restore_request("item"))?.new_id;
+    let reveal = "SELECT ifnull(author_reveal_scene_id,'') || '/' || ifnull(reveal_scene_id,'')
+                    FROM events WHERE id='e'";
+    assert_eq!(one::<String>(&db, reveal)?, format!("{new_id}/"));
+    replay(&db, &moved, "redo")?;
+    assert_eq!(one::<String>(&db, reveal)?, "next/");
+    replay(&db, &moved, "undo")?;
+    assert_eq!(one::<String>(&db, reveal)?, format!("{new_id}/"));
+    Ok(())
+}
+
+#[test]
+fn 一括編集の写しにも戻した参加が入る() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SETUP)?;
+    edit_participants(&db, &["x"])?;
+    let receipt = capture(&db, "codex-entry", "x")?;
+    delete_entry(&db)?;
+    record_codex(&db, &receipt)?;
+    let removed = bulk_delete_event(&db)?;
+    replay(&db, &removed, "undo")?;
+    let new_id = restore(&db, restore_request("item"))?.new_id;
+
+    replay(&db, &removed, "redo")?;
+    assert_eq!(one::<i64>(&db, "SELECT count(*) FROM events")?, 0);
+    replay(&db, &removed, "undo")?;
+    assert_eq!(participants(&db)?, new_id);
+    Ok(())
+}
+
+#[test]
+fn 一括編集の写しにも戻した開示が入る() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, TWO_SCENES)?;
+    run(
+        &db,
+        "UPDATE events SET reveal_scene_id='old-scene', author_reveal_scene_id='old-scene'",
+    )?;
+    let receipt = capture(&db, "scene", "old-scene")?;
+    run(&db, "DELETE FROM tree_nodes WHERE id='old-scene'")?;
+    record_scene(&db, &receipt)?;
+    let removed = bulk_delete_event(&db)?;
+    replay(&db, &removed, "undo")?;
+    let new_id = restore(&db, restore_request("item"))?.new_id;
+
+    replay(&db, &removed, "redo")?;
+    replay(&db, &removed, "undo")?;
+    let reveal = "SELECT reveal_scene_id || '/' || author_reveal_scene_id FROM events WHERE id='e'";
+    assert_eq!(one::<String>(&db, reveal)?, format!("{new_id}/{new_id}"));
     Ok(())
 }
