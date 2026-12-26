@@ -18,14 +18,16 @@ use crate::Database;
 
 mod commit_evidence;
 mod mastra_steps;
+mod message_cleanup;
 pub use commit_evidence::{read_tool_commit_evidence, ToolCommitEvidence};
 #[cfg(any(test, feature = "native-current-human-capture"))]
-pub(crate) use mastra_steps::record_written_message;
+pub(crate) use mastra_steps::{allows_new_message, record_written_message};
 pub use mastra_steps::{
     close_mastra_step, fill_mastra_step, open_mastra_step, persist_mastra_step, read_mastra_step,
     read_open_mastra_step, MastraStepCall, MastraStepFill, MastraStepOpen, MastraStepRead,
     MastraStepReceipt, MastraStepWrite,
 };
+pub(crate) use message_cleanup::retry_discarded;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ActiveStatus {
@@ -129,6 +131,8 @@ impl NotResumableReason {
 
 #[derive(Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct RunState {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub message_cleanup_incomplete: bool,
     pub run_id: String,
     pub version: i64,
     pub status: String,
@@ -140,6 +144,7 @@ impl RunState {
             run_id: run_id.into(),
             version,
             status: status.into(),
+            message_cleanup_incomplete: false,
         }
     }
 }
@@ -321,6 +326,7 @@ fn read_owned_state(conn: &Connection, run_id: &str) -> Result<Option<(String, R
                 Ok((
                     row.get(0)?,
                     RunState {
+                        message_cleanup_incomplete: false,
                         run_id: run_id.into(),
                         version: row.get(1)?,
                         status: row.get(2)?,
@@ -1110,6 +1116,8 @@ fn finish_finalizing_in_tx(
     owner: &str,
     version: i64,
 ) -> Result<RunState> {
+    let message_cleanup_incomplete =
+        message_cleanup::finish(tx, run_id, false)? != message_cleanup::Outcome::Complete;
     let status = tx
         .query_row(
             "UPDATE agent_runs SET status=finalizing_target_status,
@@ -1124,7 +1132,10 @@ fn finish_finalizing_in_tx(
         .optional()?;
     let status = require_match(tx, run_id, owner, status)?;
     clear_terminal_payloads(tx, run_id)?;
-    Ok(RunState::new(run_id, version + 1, &status))
+    Ok(RunState {
+        message_cleanup_incomplete,
+        ..RunState::new(run_id, version + 1, &status)
+    })
 }
 
 pub fn finish_finalizing(
@@ -1161,20 +1172,34 @@ fn finish_without_messages_in_tx(
     outcome: TerminalOutcome,
 ) -> Result<RunState> {
     let (status, reason) = outcome.sql();
+    let cleanup = message_cleanup::finish(tx, run_id, status == "discarded")?;
     require_cas(
         tx,
         run_id,
         owner,
         tx.execute(
             "UPDATE agent_runs SET status=?1,terminal_reason=?2,
-                checkpoint=NULL,checkpoint_digest=NULL,checkpoint_step=0,tool_call_ledger='[]',
+                checkpoint=CASE WHEN ?7 THEN checkpoint END,
+                checkpoint_digest=CASE WHEN ?7 THEN checkpoint_digest END,
+                checkpoint_step=0,tool_call_ledger='[]',
                 version=version+1,activity_at=datetime('now'),updated_at=datetime('now')
           WHERE run_id=?3 AND execution_owner=?4 AND status=?5 AND version=?6",
-            params![status, reason, run_id, owner, expected, version],
+            params![
+                status,
+                reason,
+                run_id,
+                owner,
+                expected,
+                version,
+                cleanup == message_cleanup::Outcome::Retry
+            ],
         )?,
     )?;
     clear_terminal_payloads(tx, run_id)?;
-    Ok(RunState::new(run_id, version + 1, status))
+    Ok(RunState {
+        message_cleanup_incomplete: cleanup != message_cleanup::Outcome::Complete,
+        ..RunState::new(run_id, version + 1, status)
+    })
 }
 
 pub fn discard_run(db: &Database, run_id: &str, owner: &str, version: i64) -> Result<RunState> {
@@ -2263,9 +2288,14 @@ pub struct FinalizingEvidence<'a> {
 #[derive(Debug, Eq, PartialEq)]
 pub enum RecoveryOutcome {
     Interrupted,
-    Finalized { status: String },
+    Finalized {
+        status: String,
+        message_cleanup_incomplete: bool,
+    },
     NeedsStopMessageReplay,
-    Skipped { reason: &'static str },
+    Skipped {
+        reason: &'static str,
+    },
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -2287,6 +2317,7 @@ fn recover_run_in_tx(
         run_id,
         version,
         status,
+        ..
     } = run;
     let (version, outcome) = match (status.as_str(), evidence) {
         ("finalizing", None) => (
@@ -2303,6 +2334,7 @@ fn recover_run_in_tx(
                 finished.version,
                 RecoveryOutcome::Finalized {
                     status: finished.status,
+                    message_cleanup_incomplete: finished.message_cleanup_incomplete,
                 },
             )
         }
@@ -2392,6 +2424,7 @@ pub fn recover_owner(
             let rows = stmt.query_map(params![owner, min_activity_age_secs], |row| {
                 Ok((
                     RunState {
+                        message_cleanup_incomplete: false,
                         run_id: row.get(0)?,
                         version: row.get(1)?,
                         status: row.get(2)?,
@@ -2491,6 +2524,10 @@ pub fn scrub_snapshot_copy(path: &Path) -> Result<()> {
 }
 
 pub(crate) fn scrub_snapshot_copy_on_connection(conn: &mut Connection) -> Result<bool> {
+    scrub_copy(conn, true)
+}
+
+pub(crate) fn scrub_copy(conn: &mut Connection, clean_messages: bool) -> Result<bool> {
     let exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_runs')",
         [],
@@ -2499,8 +2536,22 @@ pub(crate) fn scrub_snapshot_copy_on_connection(conn: &mut Connection) -> Result
     if !exists {
         return Ok(false);
     }
+    // 匿名の写しでも、出典の解除だけを巻き戻せるようにする。
+    let disposable = clean_messages
+        && conn.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))? == "off";
+    if disposable {
+        conn.pragma_update(None, "journal_mode", "MEMORY")?;
+    }
     conn.pragma_update(None, "secure_delete", "ON")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let before = tx.total_changes();
+    let pending = if clean_messages {
+        message_cleanup::scrub_copy(&tx)?
+    } else {
+        Default::default()
+    };
+    let messages_changed = tx.total_changes() != before;
     let runs = tx.execute(
         "UPDATE agent_runs SET checkpoint=NULL,checkpoint_step=0,checkpoint_digest=NULL,
                 tool_call_ledger='[]',
@@ -2517,6 +2568,10 @@ pub(crate) fn scrub_snapshot_copy_on_connection(conn: &mut Connection) -> Result
                       OR resumable != 0 OR not_resumable_reason IS NOT 'restored_from_copy'))",
         [],
     )?;
+    // 写しにも、破棄済みの空行を取り除くための ID だけを引き継ぐ。
+    for (run, ids) in pending.discarded {
+        mastra_steps::retain_message_ids(&tx, &run, ids)?;
+    }
     let interactions = tx.execute(
         "UPDATE agent_run_interactions SET request='',resolution='',target_basis=NULL
           WHERE request != '' OR resolution IS NOT '' OR target_basis IS NOT NULL",
@@ -2540,6 +2595,20 @@ pub(crate) fn scrub_snapshot_copy_on_connection(conn: &mut Connection) -> Result
     } else {
         0
     };
+    // 本文を空にした行が残る回は、写しでは破棄した回にして記憶の履歴から外す。
+    // 途中の行を消した後に状態を変える。
+    for (run, ids) in pending.emptied {
+        tx.execute(CLEAR_TERMINAL_INTERACTIONS_SQL, [&run])?;
+        tx.execute(
+            "UPDATE agent_runs SET status='discarded',terminal_reason='discarded_by_author'
+              WHERE run_id=?1",
+            [&run],
+        )?;
+        mastra_steps::retain_message_ids(&tx, &run, ids)?;
+    }
     tx.commit()?;
-    Ok(runs != 0 || interactions != 0 || steps != 0)
+    if disposable {
+        conn.pragma_update(None, "journal_mode", "OFF")?;
+    }
+    Ok(messages_changed || runs != 0 || interactions != 0 || steps != 0)
 }
