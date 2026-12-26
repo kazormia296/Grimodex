@@ -9879,6 +9879,33 @@ fn derive_event_update_fields(
     )
 }
 
+/// 由来の欄の書込み。`None` は書かない、`Some(None)` は NULL、`Some(Some(v))` は v。
+fn date_origin_write(date_changed: bool, repaired: bool) -> Option<Option<&'static str>> {
+    if repaired {
+        Some(Some("app-provisional"))
+    } else if date_changed {
+        Some(None)
+    } else {
+        None
+    }
+}
+
+/// 開始・終了・精度のどれかが現在値と違うか（由来の欄の判定に使う）。
+fn date_changed_for_origin(
+    canonical_start: &ChronicleTimestamp<'_>,
+    canonical_end: &ChronicleTimestamp<'_>,
+    current: &CurrentChronicleRange,
+    payload: &AgentEventUpdatePayload,
+) -> bool {
+    canonical_start.day != current.start_time
+        || canonical_start.minute != current.start_minute
+        || canonical_start.granularity != current.start_granularity
+        || canonical_end.day != current.end_time
+        || canonical_end.minute != current.end_minute
+        || canonical_end.granularity != current.end_granularity
+        || payload.precision.as_ref().is_some_and(|value| value != &current.precision)
+}
+
 fn derive_event_update_fields_with_snapshot(
     payload: &AgentEventUpdatePayload,
     current: &CurrentChronicleRange,
@@ -10050,7 +10077,7 @@ fn derive_event_update_fields_with_snapshot(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     // Date repairs still write these values after removing them from authority checks.
-    let planned = if stored.is_some() {
+    let mut planned: Vec<(String, Value)> = if stored.is_some() {
         authority_paths
             .iter()
             .cloned()
@@ -10059,6 +10086,18 @@ fn derive_event_update_fields_with_snapshot(
     } else {
         Vec::new()
     };
+    // 由来の欄は書込みと同じ判定で計画に入れる。印が変わらない更新では入れない。
+    if let Some(stored) = stored {
+        if let Some(origin) = date_origin_write(
+            date_changed_for_origin(&canonical_start, &canonical_end, current, payload),
+            repair.is_some(),
+        ) {
+            let after = origin.map_or(Value::Null, |value| Value::String(value.to_string()));
+            if stored.get("dateOrigin").cloned().unwrap_or(Value::Null) != after {
+                planned.push(("/dateOrigin".to_string(), after));
+            }
+        }
+    }
     if repair.is_some() {
         let is_authority_path =
             |path: &String| !crate::narrative_extraction::TEMPORAL_FIELD_PATHS.contains(&path.as_str());
@@ -10631,17 +10670,13 @@ fn agent_event_update_with_request_and_authority_impl(
                 )?;
             }
 
-            let date_changed = canonical_start.day != current.start_time
-                || canonical_start.minute != current.start_minute
-                || canonical_start.granularity != current.start_granularity
-                || canonical_end.day != current.end_time
-                || canonical_end.minute != current.end_minute
-                || canonical_end.granularity != current.end_granularity
-                || payload.precision.as_ref().is_some_and(|value| value != &current.precision);
-            if repair.is_some() {
-                sets.push("date_origin = 'app-provisional'".to_string());
-            } else if date_changed {
-                sets.push("date_origin = NULL".to_string());
+            match date_origin_write(
+                date_changed_for_origin(&canonical_start, &canonical_end, &current, &payload),
+                repair.is_some(),
+            ) {
+                Some(Some(origin)) => sets.push(format!("date_origin = '{origin}'")),
+                Some(None) => sets.push("date_origin = NULL".to_string()),
+                None => {}
             }
             let sql = format!(
                 "UPDATE events SET {} WHERE id = ?{param_idx} AND project_id = ?{} AND version = ?{}",
