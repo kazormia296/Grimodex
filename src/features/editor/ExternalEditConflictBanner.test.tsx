@@ -98,7 +98,7 @@ describe("ExternalEditConflictBanner の競合の説明", () => {
   });
 });
 
-function renderBanner(onKeepMine: () => Promise<void>) {
+function renderBanner(onKeepMine: () => Promise<void | false>) {
   act(() => {
     useExternalWriteStore.getState().pushConflict({
       sceneId: "node-1",
@@ -141,5 +141,14 @@ describe("ExternalEditConflictBanner の失敗 toast", () => {
     });
     expect(toast.error).toHaveBeenCalledTimes(1);
     expect(vi.mocked(toast.error).mock.calls[0]?.[0]).toContain("boom");
+  });
+
+  it("保持が false を返すと帯を残し、ボタンをまた押せる", async () => {
+    renderBanner(() => Promise.resolve(false));
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("external-edit-keep"));
+    });
+    expect(useExternalWriteStore.getState().conflicts).toHaveLength(1);
+    expect(screen.getByTestId("external-edit-keep")).toBeEnabled();
   });
 });

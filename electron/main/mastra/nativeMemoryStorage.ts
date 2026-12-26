@@ -277,6 +277,9 @@ export class NativeMemoryStorage extends MemoryStorage {
       readonly onUnavailable: () => void;
     },
     private readonly providerIdsBySdkId?: Map<string, string>,
+    private readonly getSaveRun?: () =>
+      | { runId: string; turnId: string }
+      | undefined,
   ) {
     super();
   }
@@ -436,6 +439,7 @@ export class NativeMemoryStorage extends MemoryStorage {
     >(
       await this.backend.memoryMessageWrite({
         operation: "save",
+        ...this.getSaveRun?.(),
         messages: args.messages.map((message) => {
           const isInjected = (
             message as typeof message & { isInjected?: boolean }

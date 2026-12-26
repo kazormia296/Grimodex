@@ -213,6 +213,17 @@ type TreeTextUpdate = (typeof treeTextFields)[number][1];
 type BodyKey = { kind: "tree"; id: string; storage: "database" };
 
 interface RendererModules {
+  "@/features/external-mount/mountManager": {
+    removeExternalMount(rootId: string): Promise<void>;
+  };
+  "@/features/external-mount/externalRootStore": {
+    useExternalRootStore: {
+      setState(state: {
+        roots: Array<{ id: string; path: string; label: string }>;
+        missingRoots: Array<{ id: string; path: string; label: string }>;
+      }): void;
+    };
+  };
   "@/runtime/workspaceIdentity": {
     setCurrentWorkspaceIdentity: typeof setCurrentWorkspaceIdentity;
   };
@@ -220,6 +231,14 @@ interface RendererModules {
     publishCurrentProjectId: typeof publishCurrentProjectId;
   };
   "@/features/tree/api": TreeApiShape;
+  "@/features/settings/api": {
+    setProjectSetting(
+      projectId: string,
+      key: string,
+      value: string,
+    ): Promise<void>;
+    getProjectSetting(projectId: string, key: string): Promise<string | null>;
+  };
   "@/features/tree/deleteConfirmGate": {
     registerDeleteConfirmGate: (
       gate: (request: {
@@ -626,6 +645,159 @@ const withoutToken = (r: Record<string, unknown>): Record<string, unknown> => {
   return copy;
 };
 
+it("印への直接操作だけで章と場面の紐付けと登録を一緒に外す", async () => {
+  const w = await workspace();
+  const api = await treeApi();
+  const settings = await renderer("@/features/settings/api");
+  const projectId = w.projectId;
+  const folder = crypto.randomUUID();
+  const scene = crypto.randomUUID();
+  const roots = JSON.stringify([{ id: "A" }, { id: "AB" }]);
+  await settings.setProjectSetting(projectId, "external.roots", roots);
+  await api.createNode({
+    id: folder,
+    projectId,
+    nodeType: "folder",
+    sortOrder: "a0",
+    title: "A",
+    sourceUri: "external-root://A/.mount",
+  });
+  await api.createNode({
+    id: scene,
+    projectId,
+    nodeType: "scene",
+    parentId: folder,
+    sortOrder: "01.md",
+    title: "Scene",
+    sourceUri: "external-root://A/01.md",
+  });
+  const stickyApi = await renderer(
+    "@/features/editor/stickies/editorStickyApi",
+  );
+  const fileKey = { kind: "tree", id: scene, storage: "file" } as const;
+  const sticky = await stickyApi.createEditorSticky({
+    projectId,
+    documentKey: fileKey,
+    body: '{"type":"doc","content":[{"type":"paragraph"}]}',
+    paletteId: "post-it-playful",
+    colorSlot: 1,
+    inlineOffset: 20,
+    blockOffset: 30,
+    zIndex: 2,
+  });
+  const patch = { sourceUri: null, sourceMtime: null, archivedAt: null };
+  await expect(
+    api.updateNode(folder, { ...patch, title: "B" }),
+  ).rejects.toThrow();
+  const agent = await w.rig.route("tree_node_patch", {
+    payload: {
+      projectId,
+      nodeId: folder,
+      patch,
+      bumpVersion: false,
+      updatedAt: new Date().toISOString(),
+      requestId: crypto.randomUUID(),
+      sessionId: "t-session",
+      eventUid: crypto.randomUUID(),
+      origin: "ai-apply",
+      authorityRoute: "interactive-agent-command",
+      caller: "agent-tool",
+      controls: [],
+      originalTransactionId: null,
+      undoJournalId: null,
+    },
+  });
+  expect(agent.ok).toBe(false);
+  expect(await settings.getProjectSetting(projectId, "external.roots")).toBe(
+    roots,
+  );
+  await api.updateNode(folder, patch);
+  expect((await row(w, folder)).source_uri).toBeNull();
+  expect.soft(await row(w, scene)).toMatchObject({
+    parent_id: folder,
+    source_uri: null,
+    sort_order: "a0",
+  });
+  const dbKey = { ...fileKey, storage: "database" } as const;
+  expect
+    .soft(await stickyApi.listEditorStickies(projectId, fileKey))
+    .toEqual([]);
+  expect(await stickyApi.listEditorStickies(projectId, dbKey)).toEqual([
+    { ...sticky, documentKey: dbKey },
+  ]);
+  expect(await settings.getProjectSetting(projectId, "external.roots")).toBe(
+    '[{"id":"AB"}]',
+  );
+});
+
+it("印の章がない解除は、移した先の順のまま普通の場面にし、用意した章を残さない", async () => {
+  const w = await workspace();
+  const api = await treeApi();
+  const settings = await renderer("@/features/settings/api");
+  const mount = await renderer("@/features/external-mount/mountManager");
+  const { useExternalRootStore } = await renderer(
+    "@/features/external-mount/externalRootStore",
+  );
+  const projectId = w.projectId;
+  const root = { id: "moved", path: "/not-there", label: "原稿" };
+  await settings.setProjectSetting(
+    projectId,
+    "external.roots",
+    JSON.stringify([root]),
+  );
+  const [dest, before, scene, after] = Array.from({ length: 4 }, () =>
+    crypto.randomUUID(),
+  );
+  await api.createNode({
+    id: dest,
+    projectId,
+    nodeType: "folder",
+    sortOrder: "a5",
+    title: "移した先",
+  });
+  for (const [id, sortOrder, sourceUri] of [
+    [before, "a1", null],
+    [scene, "a2", "external-root://moved/01.md"],
+    [after, "a3", null],
+  ] as const) {
+    await api.createNode({
+      id: id!,
+      projectId,
+      nodeType: "scene",
+      parentId: dest,
+      sortOrder,
+      title: sortOrder,
+      sourceUri,
+    });
+  }
+  const count = async () =>
+    (
+      await w.rows("SELECT id FROM tree_nodes WHERE project_id = ?", [
+        projectId,
+      ])
+    ).length;
+  const rowsBefore = await count();
+  // ディスクに見つからない登録（監視の世代がない）の解除。
+  useExternalRootStore.setState({ roots: [root], missingRoots: [root] });
+
+  await mount.removeExternalMount(root.id);
+
+  expect(await count()).toBe(rowsBefore);
+  expect(await row(w, scene!)).toMatchObject({
+    parent_id: dest,
+    source_uri: null,
+    source_mtime: null,
+  });
+  const children = await w.rows<{ id: string }>(
+    "SELECT id FROM tree_nodes WHERE parent_id = ? ORDER BY sort_order",
+    [dest],
+  );
+  expect(children.map((child) => child.id)).toEqual([before, scene, after]);
+  expect(await settings.getProjectSetting(projectId, "external.roots")).toBe(
+    "[]",
+  );
+});
+
 describe("tree text history against the current Native row", () => {
   async function setup(initial: string | null = "A", sourceUri?: string) {
     const w = await workspace();
@@ -849,7 +1021,11 @@ async function undoLikeTheStore(
   w: Workspace,
   id: string,
   deleted: Deleted,
-  overrides: { restoreState?: Record<string, unknown> } = {},
+  overrides: {
+    restoreState?: Record<string, unknown>;
+    /** A key decided again, and the file link left off. */
+    unlinkedSortOrder?: string;
+  } = {},
 ): Promise<Record<string, unknown>> {
   const api = await treeApi();
   const b = deleted.before;
@@ -862,11 +1038,15 @@ async function undoLikeTheStore(
       nodeType: b.node_type,
       title: b.title,
       synopsis: (b.synopsis as string | null) ?? undefined,
-      sortOrder: b.sort_order,
+      sortOrder: overrides.unlinkedSortOrder ?? b.sort_order,
       status: (b.status as string | null) ?? undefined,
       content: snapshot.content,
-      ...(snapshot.sourceUri ? { sourceUri: snapshot.sourceUri } : {}),
-      ...(snapshot.sourceMtime ? { sourceMtime: snapshot.sourceMtime } : {}),
+      ...(snapshot.sourceUri && overrides.unlinkedSortOrder === undefined
+        ? { sourceUri: snapshot.sourceUri }
+        : {}),
+      ...(snapshot.sourceMtime && overrides.unlinkedSortOrder === undefined
+        ? { sourceMtime: snapshot.sourceMtime }
+        : {}),
     },
     {
       writeContext: api.historyWriteContext("undo", deleted.receipt),
@@ -959,6 +1139,18 @@ describe("DR-UND-1: the Undo of a delete restores the row (real router, real Nat
     expect(withoutToken(await row(w, "undo-note-1"))).toEqual(
       withoutToken(deleted.before),
     );
+  });
+
+  it("an Undo that leaves the file link off writes the key decided for it", async () => {
+    const w = await workspace();
+    await makeScene(w, "undo-scene-key");
+    const deleted = await deleteLikeTheStore(w, "undo-scene-key");
+    await undoLikeTheStore(w, "undo-scene-key", deleted, {
+      unlinkedSortOrder: "a0V",
+    });
+    const after = await row(w, "undo-scene-key");
+    expect(after).toMatchObject({ sort_order: "a0V", source_uri: null });
+    expect(after.story_time_order).toBe("b3");
   });
 
   it("(3) a Codex entry that vanished while the node was gone becomes NULL", async () => {

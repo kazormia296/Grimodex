@@ -5,7 +5,7 @@ use grimodex_core::narrative_d4::{
     validate_d4_foreshadow_review_payload, validate_d4_plot_review_payload,
     D4_REVIEW_SCHEMA_VERSION,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, types::ValueRef, Connection, OptionalExtension};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -46,6 +46,17 @@ pub(super) fn is_review_envelope(envelope: &Value) -> bool {
         envelope["proposalSchemaId"].as_str(),
         Some(PLOT_SCHEMA | FORESHADOW_SCHEMA)
     )
+}
+
+/// D4 の版の本文は JSON の object。解析できない物は読めない本文とする。
+/// 再開の一覧、破棄、承認、版の追加が、この 1 つで判定する。
+pub(super) fn readable_body(value: ValueRef<'_>) -> Option<Value> {
+    match value {
+        ValueRef::Text(bytes) => serde_json::from_slice(bytes)
+            .ok()
+            .filter(Value::is_object),
+        _ => None,
+    }
 }
 
 pub(super) fn review_run(conn: &Connection, run: &str) -> Result<bool> {
@@ -155,14 +166,16 @@ pub(super) fn check_revision(
                 READ
             );
         }
-        let root: Option<String> = conn.query_row(
-            "SELECT json_extract(payload_json, '$.thread.threadHypothesisId')
+        let current = conn.query_row(
+            "SELECT payload_json
                FROM narrative_proposal_revisions WHERE id = ?1 AND proposal_id = ?2",
             [&input.expected_current_revision_id, &input.proposal_id],
-            |r| r.get(0),
+            |r| Ok(readable_body(r.get_ref(0)?)),
         )?;
+        let current = current.ok_or_else(|| anyhow!(PAYLOAD))?;
         ensure!(
-            root.as_deref() == input.payload_json["thread"]["threadHypothesisId"].as_str(),
+            current["thread"]["threadHypothesisId"].as_str()
+                == input.payload_json["thread"]["threadHypothesisId"].as_str(),
             "NEX_D4_SAVE_ROOT_CHANGED: threadHypothesisId"
         );
     }
@@ -568,16 +581,16 @@ pub(super) fn check_approval(
     if !review {
         return check_keys(false, &set, &kind, None);
     }
-    let (body, raw, digest): (String, Option<String>, Option<String>) = conn.query_row(
+    let (body, raw, digest): (Option<Value>, Option<String>, Option<String>) = conn.query_row(
         "SELECT payload_json, reconciliation_envelope_json, reconciliation_envelope_digest
            FROM narrative_proposal_revisions WHERE id = ?1 AND proposal_id = ?2",
         [&input.revision_id, &input.proposal_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((readable_body(r.get_ref(0)?), r.get(1)?, r.get(2)?)),
     )?;
+    let body = body.ok_or_else(|| anyhow!(PAYLOAD))?;
     let envelope = raw.as_deref().and_then(|s| serde_json::from_str(s).ok());
     check_keys(true, &set, &kind, envelope.as_ref())?;
     if kind == FORESHADOW {
-        let body: Value = serde_json::from_str(&body).map_err(|_| anyhow!(PAYLOAD))?;
         ensure!(
             body["links"].as_array().is_some_and(Vec::is_empty),
             "NEX_D4_LINKS_APPROVAL_UNSUPPORTED: links"

@@ -254,7 +254,7 @@ const OWN_DATA_READ_COMMANDS = [
  * return (`publication_guard.rs`) and a Main completion check.  Related Scenes
  * R/IR, the Graph wait/settle (`related_scenes_graph_continue`, CP-3a; one
  * command carries both) and Evidence navigation (4) and the A2 review reads
- * (3).  Unrestricted passes them unchecked.  `related_scenes_release` and
+ * (4).  Unrestricted passes them unchecked.  `related_scenes_release` and
  * `related_scenes_release_owner` carry no plaintext and stay `internal`.  The
  * Graph itself stays closed by Native's own gate (PUB-G), not by this ledger.
  *
@@ -274,6 +274,7 @@ const NIR1_PUBLICATION_COMMANDS = [
   "related_scenes_graph_continue",
   "nir1_evidence_qualify",
   // A2 review reads
+  "nir1_entity_relation_bulk_review_list",
   "nir1_entity_relation_revision_read",
   "nir1_entity_relation_revision_read_current",
   "nir1_entity_relation_revision_restore",
