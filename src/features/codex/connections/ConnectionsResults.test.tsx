@@ -52,6 +52,7 @@ const base = {
     ],
   ]),
   excludedEntryIds: new Set<string>(),
+  unverifiedEntryIds: new Set<string>(),
 };
 const path: RelationPath = {
   entryIds: ["a", "b", "c"],
@@ -96,6 +97,7 @@ describe("ConnectionsResults", () => {
         entryNames={entryNames}
         relationDetails={base.relationDetails}
         excludedEntryIds={base.excludedEntryIds}
+        unverifiedEntryIds={base.unverifiedEntryIds}
       />,
     );
     expect(container.textContent).toContain("cutoffPaths:20");

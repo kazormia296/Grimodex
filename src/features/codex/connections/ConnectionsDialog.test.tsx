@@ -307,6 +307,36 @@ describe("相手の項目を選ぶ小窓", () => {
     );
     expect(await screen.findByText("（AI から除外）")).toBeTruthy();
   });
+  it("除外の確認に失敗した項目は、確かめられない札と AI に渡せない文を出す", async () => {
+    holder.entries = [self, entry("other", "ミナ")];
+    holder.listRelations.mockResolvedValue([
+      {
+        id: "link",
+        fromCodexId: "self",
+        toCodexId: "other",
+        relationType: "知人",
+        label: "知人",
+        directionality: "directed",
+      },
+    ]);
+    holder.resolveHidden.mockRejectedValue(new Error("phase read failed"));
+    const user = userEvent.setup();
+    open();
+    await user.type(
+      screen.getByRole("textbox", { name: "相手の項目" }),
+      "ミナ",
+    );
+    const candidate = screen.getByRole("button", { name: /ミナ/ });
+    expect(await within(candidate).findByText("確かめられません")).toBeTruthy();
+    await user.click(candidate);
+    const path = within(
+      (await screen.findByText("直接つながっている")).closest("li")!,
+    );
+    expect(path.getAllByText("確かめられません")).toHaveLength(2);
+    expect(
+      path.getByText("除外の確認ができないため、この項目は AI に渡せません。"),
+    ).toBeTruthy();
+  });
   it("関係が変わったら読み直す", async () => {
     holder.entries = [self, entry("other", "ミナ")];
     let changed = () => {};

@@ -17,6 +17,7 @@ interface ConnectionsResultsProps {
   readonly entryNames: ReadonlyMap<string, string>;
   readonly relationDetails: ReadonlyMap<string, RelationDetails>;
   readonly excludedEntryIds: ReadonlySet<string>;
+  readonly unverifiedEntryIds: ReadonlySet<string>;
 }
 
 export function ConnectionsResults({
@@ -24,6 +25,7 @@ export function ConnectionsResults({
   entryNames,
   relationDetails,
   excludedEntryIds,
+  unverifiedEntryIds,
 }: ConnectionsResultsProps) {
   const { t, i18n } = useTranslation();
   if (result.kind === "searching")
@@ -90,6 +92,9 @@ export function ConnectionsResults({
           const hasExcludedEntry = path.entryIds.some((id) =>
             excludedEntryIds.has(id),
           );
+          const hasUnverifiedEntry = path.entryIds.some((id) =>
+            unverifiedEntryIds.has(id),
+          );
           return (
             <li
               key={`${path.entryIds.join("-")}-${pathIndex}`}
@@ -137,12 +142,22 @@ export function ConnectionsResults({
                         {t("codex.connections.excludedTag")}
                       </span>
                     )}
+                    {unverifiedEntryIds.has(id) && (
+                      <span className="ml-1 whitespace-nowrap rounded bg-amber-500/15 px-1 py-0.5 text-xs text-amber-700 dark:text-amber-300">
+                        {t("codex.connections.cannotVerifyTag")}
+                      </span>
+                    )}
                   </span>
                 ))}
               </div>
               {hasExcludedEntry && (
                 <p className="border-t border-border pt-2 text-xs leading-5 text-muted-foreground">
                   {t("chat.relationPath.notice8")}
+                </p>
+              )}
+              {hasUnverifiedEntry && (
+                <p className="border-t border-border pt-2 text-xs leading-5 text-amber-700 dark:text-amber-300">
+                  {t("codex.connections.cannotVerifyNotice")}
                 </p>
               )}
             </li>

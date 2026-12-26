@@ -20,6 +20,11 @@ const copy = {
   ],
   pickChange: ["選び直す", "Change"],
   excludedTag: ["（AI から除外）", "(Exclude from AI)"],
+  cannotVerifyTag: ["確かめられません", "Can't verify"],
+  cannotVerifyNotice: [
+    "除外の確認ができないため、この項目は AI に渡せません。",
+    "This item can't be sent to AI because its exclusion status couldn't be checked.",
+  ],
   kindCharacter: ["人物", "Character"],
   kindLocation: ["場所", "Location"],
   kindItem: ["物", "Item"],

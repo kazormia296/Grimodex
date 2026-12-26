@@ -39,6 +39,12 @@ export function useConnectionsLookup({
   const [resultExcludedEntryIds, setResultExcludedEntryIds] = useState<
     ReadonlySet<string>
   >(new Set());
+  // 除外の確認に失敗し、AI に渡せるか分からない項目。設定で除外の項目は含めない。
+  const [candidateUnverifiedEntryIds, setCandidateUnverifiedEntryIds] =
+    useState<ReadonlySet<string>>(new Set());
+  const [resultUnverifiedEntryIds, setResultUnverifiedEntryIds] = useState<
+    ReadonlySet<string>
+  >(new Set());
   const [relationDetails, setRelationDetails] = useState<
     ReadonlyMap<
       string,
@@ -78,13 +84,18 @@ export function useConnectionsLookup({
         .map(({ id }) => id),
     );
     setCandidateExcludedEntryIds(fallback);
+    setCandidateUnverifiedEntryIds(new Set());
     let current = true;
     void resolveConnectionsHiddenEntryIds(entry.projectId, ids)
       .then((hidden) => {
         if (current) setCandidateExcludedEntryIds(hidden);
       })
       .catch(() => {
-        if (current) setCandidateExcludedEntryIds(fallback);
+        if (!current) return;
+        setCandidateExcludedEntryIds(fallback);
+        setCandidateUnverifiedEntryIds(
+          new Set(ids.filter((id) => !fallback.has(id))),
+        );
       });
     return () => {
       current = false;
@@ -145,6 +156,7 @@ export function useConnectionsLookup({
                 ? [...new Set(found.paths.flatMap((path) => path.entryIds))]
                 : [];
             let hidden: ReadonlySet<string>;
+            let unverified: ReadonlySet<string> = new Set();
             try {
               hidden = await resolveConnectionsHiddenEntryIds(
                 entry.projectId,
@@ -160,12 +172,14 @@ export function useConnectionsLookup({
                   )
                   .map(({ id }) => id),
               );
+              unverified = new Set(ids.filter((id) => !hidden.has(id)));
             }
             if (active && requestRef.current === request) {
               setRelationDetails(
                 new Map(validRelations.map((row) => [row.id, row])),
               );
               setResultExcludedEntryIds(hidden);
+              setResultUnverifiedEntryIds(unverified);
               setResult(found);
             }
           } catch {
@@ -189,6 +203,8 @@ export function useConnectionsLookup({
     result,
     candidateExcludedEntryIds,
     resultExcludedEntryIds,
+    candidateUnverifiedEntryIds,
+    resultUnverifiedEntryIds,
     relationDetails,
   };
 }

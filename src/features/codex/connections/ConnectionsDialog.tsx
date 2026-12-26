@@ -40,6 +40,8 @@ export function ConnectionsDialog({
     result,
     candidateExcludedEntryIds,
     resultExcludedEntryIds,
+    candidateUnverifiedEntryIds,
+    resultUnverifiedEntryIds,
     relationDetails,
   } = useConnectionsLookup({
     entry,
@@ -92,6 +94,7 @@ export function ConnectionsDialog({
       entryNames={new Map(entries.map(({ id, name }) => [id, name]))}
       relationDetails={relationDetails}
       excludedEntryIds={resultExcludedEntryIds}
+      unverifiedEntryIds={resultUnverifiedEntryIds}
     />
   );
 
@@ -158,6 +161,11 @@ export function ConnectionsDialog({
                         {candidateExcludedEntryIds.has(candidate.id) && (
                           <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-xs text-muted-foreground">
                             {t("codex.connections.excludedTag")}
+                          </span>
+                        )}
+                        {candidateUnverifiedEntryIds.has(candidate.id) && (
+                          <span className="shrink-0 rounded bg-amber-500/15 px-1 py-0.5 text-xs text-amber-700 dark:text-amber-300">
+                            {t("codex.connections.cannotVerifyTag")}
                           </span>
                         )}
                       </button>
