@@ -814,6 +814,15 @@ pub fn narrative_extraction_get_run_review_bundle(
     repository::get_run_review_bundle(db, payload.run_id, payload.project_id)
 }
 
+/// Removes one D4 proposal that can no longer be read. Whether it is
+/// unreadable is judged again inside the write transaction.
+pub fn narrative_extraction_discard_unreadable_d4_proposal(
+    db: &Database,
+    proposal_id: String,
+) -> anyhow::Result<Value> {
+    repository::discard_unreadable_d4_proposal(db, proposal_id)
+}
+
 pub fn narrative_extraction_append_revision(
     db: &Database,
     payload: AppendRevisionPayload,

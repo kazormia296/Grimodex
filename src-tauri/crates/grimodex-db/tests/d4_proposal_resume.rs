@@ -12,6 +12,9 @@ const NOW: &str = "2026-08-19T00:00:01.000Z";
 const TITLE: &str = "private title";
 const QUOTE: &str = "private quote";
 const INCONSISTENT: &str = "NEX_D4_RESUME_REVISION_INCONSISTENT";
+const UNREADABLE_REVISION: &str = "NEX_D4_UNREADABLE_REVISION";
+const ENVELOPE_MISSING: &str = "NEX_D4_UNREADABLE_ENVELOPE_MISSING";
+const ENVELOPE_BROKEN: &str = "NEX_D4_UNREADABLE_ENVELOPE_BROKEN";
 
 fn fixture(surface: &str) -> Database {
     let db = test_support::current_schema_memory().unwrap();
@@ -154,9 +157,277 @@ fn d4_resume_reads_current_revision_and_fails_closed_on_inconsistent_pointers() 
         if update.contains("stale payload") {
             assert_ne!(bundle(&db).unwrap()["proposals"][0]["payloadJson"], "stale payload");
         } else {
-            let error = format!("{:#}", bundle(&db).unwrap_err());
-            assert!(error.contains(INCONSISTENT), "{error}");
-            assert!(!error.contains(TITLE) && !error.contains(QUOTE), "{error}");
+            let result = bundle(&db).unwrap();
+            assert_eq!(listed_ids(&result), ["prop2"], "{update}");
+            assert_eq!(result["unreadable"], unreadable_prop(UNREADABLE_REVISION), "{update}");
+            let text = result["unreadable"].to_string();
+            assert!(!text.contains(TITLE) && !text.contains(QUOTE), "{text}");
         }
+    }
+}
+
+/// 版の行の封筒は trigger で固定されているので、壊れた行は試験の中だけ trigger を外して作る。
+fn break_current_revision(db: &Database, assignment: &str) {
+    corrupt(db, &format!(
+        "DROP TRIGGER IF EXISTS narrative_revision_envelope_immutable_update;
+         UPDATE narrative_proposal_revisions SET {assignment}
+          WHERE id = (SELECT current_revision_id FROM narrative_proposals WHERE id = 'prop');"
+    ));
+}
+
+fn listed_ids(result: &Value) -> Vec<String> {
+    result["proposals"].as_array().unwrap().iter()
+        .map(|p| p["proposalId"].as_str().unwrap().to_owned()).collect()
+}
+
+fn unreadable_prop(code: &str) -> Value {
+    json!([{"proposalId": "prop", "code": code}])
+}
+
+fn count(db: &Database, table: &str) -> i64 {
+    db.with_conn(|conn| {
+        Ok(conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))?)
+    }).unwrap()
+}
+
+fn record_counts(db: &Database) -> [i64; 3] {
+    ["change_events", "narrative_change_transactions", "narrative_change_events"]
+        .map(|table| count(db, table))
+}
+
+fn rows_of(db: &Database) -> [i64; 4] {
+    [
+        "narrative_proposals",
+        "narrative_proposal_revisions",
+        "narrative_proposal_decisions",
+        "narrative_revision_source_basis",
+    ]
+    .map(|table| count(db, table))
+}
+
+fn discard(db: &Database, proposal_id: &str) -> anyhow::Result<Value> {
+    nx::narrative_extraction_discard_unreadable_d4_proposal(db, proposal_id.into())
+}
+
+fn refused(db: &Database, proposal_id: &str, code: &str) {
+    let (rows, records, content) = (rows_of(db), record_counts(db), snapshot(db));
+    let error = format!("{:#}", discard(db, proposal_id).unwrap_err());
+    assert!(error.contains(code), "{proposal_id}: {error}");
+    assert!(!error.contains(TITLE) && !error.contains(QUOTE), "{error}");
+    assert_eq!(rows_of(db), rows, "{proposal_id}");
+    assert_eq!(record_counts(db), records, "{proposal_id}");
+    assert_eq!(snapshot(db), content, "{proposal_id}");
+}
+
+fn decide(db: &Database, proposal_id: &str, revision_id: &str, decision: &str) -> anyhow::Result<Value> {
+    nx::narrative_extraction_append_decision(db, serde_json::from_value(json!({
+        "runId":"r", "projectId":"p", "proposalId":proposal_id,
+        "revisionId":revision_id, "decision":decision,
+    }))?)
+}
+
+#[test]
+fn d4_resume_returns_healthy_proposals_and_lists_unreadable_ones() {
+    let db = fixture("d4.review");
+    save(&db);
+    let healthy = bundle(&db).unwrap();
+    assert_eq!(listed_ids(&healthy), ["prop", "prop2"]);
+    assert_eq!(healthy["unreadable"], json!([]));
+
+    break_current_revision(&db, "reconciliation_envelope_json = '{broken'");
+    let result = bundle(&db).unwrap();
+    assert_eq!(listed_ids(&result), ["prop2"]);
+    assert_eq!(result["proposals"][0], healthy["proposals"][1]);
+    assert_eq!(result["unreadable"], unreadable_prop(ENVELOPE_BROKEN));
+}
+
+#[test]
+fn d4_resume_fails_as_a_whole_when_the_counts_do_not_add_up() {
+    let db = fixture("d4.review");
+    save(&db);
+    // id が NULL の行は束の件数に入るが、健全にも読めない側にも id で並べられない。
+    corrupt(&db, "INSERT INTO narrative_proposals
+        (id,proposal_set_id,proposal_key,kind,payload_json,created_at,updated_at)
+        VALUES (NULL,'set','key3','plot.thread.review','{}','now','now')");
+    let error = format!("{:#}", bundle(&db).unwrap_err());
+    assert!(error.contains(INCONSISTENT), "{error}");
+}
+
+#[test]
+fn d4_resume_lists_broken_or_null_records_as_unreadable() {
+    for (assignment, code) in [
+        ("reconciliation_envelope_json = NULL", ENVELOPE_MISSING),
+        ("reconciliation_envelope_json = 'null'", ENVELOPE_MISSING),
+        ("reconciliation_envelope_json = '{broken'", ENVELOPE_BROKEN),
+        ("reconciliation_envelope_json = '[]'", ENVELOPE_BROKEN),
+        ("reconciliation_envelope_json = CAST(x'ff' AS TEXT)", ENVELOPE_BROKEN),
+        (r#"reconciliation_envelope_json = '{"a":"\ud800"}'"#, ENVELOPE_BROKEN),
+    ] {
+        let db = fixture("d4.review");
+        save(&db);
+        break_current_revision(&db, assignment);
+        let result = bundle(&db).unwrap_or_else(|error| panic!("{assignment}: {error:#}"));
+        assert_eq!(listed_ids(&result), ["prop2"], "{assignment}");
+        assert_eq!(result["unreadable"], unreadable_prop(code), "{assignment}");
+    }
+}
+
+#[test]
+fn d4_discard_removes_an_unreadable_proposal_by_id() {
+    let db = fixture("d4.review");
+    let saved = save(&db);
+    let first_revision = saved["revisionId"].as_str().unwrap().to_owned();
+    decide(&db, "prop", &first_revision, "deferred").unwrap();
+    revise(&db, &saved);
+    let healthy = bundle(&db).unwrap()["proposals"][1].clone();
+    break_current_revision(&db, "reconciliation_envelope_json = NULL");
+
+    let result = discard(&db, "prop").unwrap();
+    assert_eq!(result, json!({"proposalId": "prop", "code": ENVELOPE_MISSING}));
+    let after = bundle(&db).unwrap();
+    assert_eq!(listed_ids(&after), ["prop2"]);
+    assert_eq!(after["proposals"][0], healthy);
+    assert_eq!(after["unreadable"], json!([]));
+    // 版・決定・根拠の行と、版が持っていた依存の行を残さない。
+    assert_eq!(rows_of(&db)[..3], [1, 1, 0]);
+    db.with_conn(|conn| {
+        for sql in [
+            "SELECT COUNT(*) FROM narrative_revision_source_basis
+              WHERE revision_id NOT IN (SELECT id FROM narrative_proposal_revisions)",
+            "SELECT COUNT(*) FROM narrative_dependency_edges
+              WHERE consumer_kind = 'proposal-revision'
+                AND consumer_key NOT IN (SELECT id FROM narrative_proposal_revisions)",
+            "SELECT COUNT(*) FROM narrative_consumer_freshness
+              WHERE consumer_kind = 'proposal-revision'
+                AND consumer_key NOT IN (SELECT id FROM narrative_proposal_revisions)",
+            "SELECT COUNT(*) FROM narrative_dependency_declaration_heads
+              WHERE consumer_kind = 'proposal-revision'
+                AND consumer_key NOT IN (SELECT id FROM narrative_proposal_revisions)",
+            "SELECT COUNT(*) FROM narrative_dependency_declaration_sets
+              WHERE consumer_kind = 'proposal-revision'
+                AND consumer_key NOT IN (SELECT id FROM narrative_proposal_revisions)",
+        ] {
+            assert_eq!(conn.query_row::<i64, _, _>(sql, [], |row| row.get(0))?, 0, "{sql}");
+        }
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn d4_discard_refuses_readable_foreign_and_applied_targets() {
+    let db = fixture("d4.review");
+    save(&db);
+    refused(&db, "prop", "NEX_D4_DISCARD_NOT_UNREADABLE");
+    refused(&db, "prop2", "NEX_D4_DISCARD_NOT_UNREADABLE");
+    refused(&db, "missing", "NEX_D4_DISCARD_TARGET_INVALID");
+
+    // 適用の記録がある提案は、読めなくても消さない。
+    break_current_revision(&db, "reconciliation_envelope_json = NULL");
+    corrupt(&db, "INSERT INTO narrative_proposal_applications
+        (id,commit_id,proposal_id,revision_id,applied_entity_kind,applied_entity_id,created_at)
+        SELECT 'application','commit',id,current_revision_id,'plot-thread','t','now'
+          FROM narrative_proposals WHERE id='prop'");
+    refused(&db, "prop", "NEX_D4_DISCARD_APPLIED");
+
+    // 旧 run の提案は封筒が無くても正しい形なので、この口の対象にしない。
+    let db = fixture("plot.extract");
+    let mut legacy = input();
+    legacy.set_kind = "plot.extract.review@1".into();
+    legacy.proposals[0].kind = "plot.thread.create".into();
+    legacy.proposals.truncate(1);
+    legacy.proposals[0].reconciliation_envelope = None;
+    nx::narrative_extraction_save_proposal_set(&db, legacy).unwrap();
+    refused(&db, "prop", "NEX_D4_DISCARD_TARGET_INVALID");
+    assert!(bundle(&db).unwrap().get("unreadable").is_none());
+}
+
+#[test]
+fn d4_unreadable_proposal_still_cannot_be_approved() {
+    for assignment in [
+        "reconciliation_envelope_json = NULL",
+        "reconciliation_envelope_json = '{broken'",
+        "reconciliation_envelope_json = '[]'",
+    ] {
+        let db = fixture("d4.review");
+        let saved = save(&db);
+        break_current_revision(&db, assignment);
+        let revision = saved["revisionId"].as_str().unwrap();
+        assert!(decide(&db, "prop", revision, "approved").is_err(), "{assignment}");
+        assert!(
+            nx::narrative_extraction_revise_and_decide(&db, serde_json::from_value(json!({
+                "runId":"r", "projectId":"p", "proposalId":"prop", "payloadJson":body(),
+                "expectedCurrentRevisionId":revision, "decision":"approved",
+                "inheritReconciliationEnvelope":{"parentRevisionId":revision,
+                    "expectedEnvelopeDigest":saved["reconciliationEnvelopeDigest"]},
+            })).unwrap()).is_err(),
+            "{assignment}"
+        );
+        // 適用は承認の決定が無ければ始められない。
+        assert_eq!(count(&db, "narrative_proposal_decisions"), 0, "{assignment}");
+        assert_eq!(count(&db, "narrative_proposal_revisions"), 2, "{assignment}");
+    }
+}
+
+#[test]
+fn d4_discard_records_once_and_rechecks_readability_in_its_transaction() {
+    let db = fixture("d4.review");
+    save(&db);
+    let original: String = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT reconciliation_envelope_json FROM narrative_proposal_revisions
+              WHERE proposal_id='prop'", [], |row| row.get(0))?)
+    }).unwrap();
+    break_current_revision(&db, "reconciliation_envelope_json = NULL");
+    assert_eq!(bundle(&db).unwrap()["unreadable"], unreadable_prop(ENVELOPE_MISSING));
+    // 一覧を読んだ後に読める形へ戻った提案は、消さない。
+    break_current_revision(&db, &format!(
+        "reconciliation_envelope_json = '{}'", original.replace('\'', "''")
+    ));
+    refused(&db, "prop", "NEX_D4_DISCARD_NOT_UNREADABLE");
+
+    break_current_revision(&db, "reconciliation_envelope_json = NULL");
+    let before = record_counts(&db);
+    discard(&db, "prop").unwrap();
+    assert_eq!(record_counts(&db), before.map(|n| n + 1));
+    db.with_conn(|conn| {
+        let row: (String, String, String, String) = conn.query_row(
+            "SELECT c.op_type, c.entity_id, e.object_key_json, e.mutation_kind
+               FROM narrative_change_events e
+               JOIN change_events c ON c.event_uid = e.canonical_change_event_uid",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?;
+        assert_eq!(row.0, "narrative.proposal.discard-unreadable");
+        assert_eq!(row.1, "prop");
+        assert_eq!(serde_json::from_str::<Value>(&row.2)?,
+            json!({"kind": "component", "componentId": "narrative-proposal:prop"}));
+        assert_eq!(row.3, "delete");
+        let payload: String = conn.query_row(
+            "SELECT payload FROM change_events WHERE op_type = 'narrative.proposal.discard-unreadable'",
+            [], |row| row.get(0))?;
+        assert!(!payload.contains(TITLE) && !payload.contains(QUOTE), "{payload}");
+        Ok(())
+    }).unwrap();
+    refused(&db, "prop", "NEX_D4_DISCARD_TARGET_INVALID");
+}
+
+#[test]
+fn d4_discard_of_a_broken_pointer_keeps_the_healthy_proposal() {
+    // 版の指し先が無い提案と、健全な提案の版を指してしまった提案の 2 通り。
+    for pointer in [
+        "'missing-revision'",
+        "(SELECT current_revision_id FROM narrative_proposals WHERE id='prop2')",
+    ] {
+        let db = fixture("d4.review");
+        save(&db);
+        let healthy = bundle(&db).unwrap()["proposals"][1].clone();
+        corrupt(&db, &format!(
+            "UPDATE narrative_proposals SET current_revision_id={pointer} WHERE id='prop'"
+        ));
+
+        let result = discard(&db, "prop").unwrap();
+        assert_eq!(result, json!({"proposalId": "prop", "code": UNREADABLE_REVISION}), "{pointer}");
+        let after = bundle(&db).unwrap();
+        assert_eq!(after["proposals"].as_array().unwrap(), &[healthy], "{pointer}");
+        assert_eq!(after["unreadable"], json!([]), "{pointer}");
+        assert_eq!(rows_of(&db)[..2], [1, 1], "{pointer}");
     }
 }
