@@ -22,7 +22,7 @@ function createMentionText() {
 
 const inline = new Set(["text", "hardBreak", "ruby", "mention"]);
 
-/** 断片コピーと地図 JSON 専用。平文は改行コードも変えず、保存 HTML と doc だけを変換する。 */
+/** 断片の本文を平文にする（コピー・札・ドラッグ・地図）。平文は改行コードも変えず、保存 HTML と doc だけを変換する。 */
 export function exportPlainText(raw: string, liveDoc?: JSONContent): string {
   const doc =
     liveDoc ??

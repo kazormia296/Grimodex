@@ -709,6 +709,16 @@ fn array_at<'a>(value: &'a Value, pointer: &str) -> Result<&'a Vec<Value>> {
 }
 
 #[cfg(test)]
+pub(super) fn verified_run_artifacts_for_test(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<Vec<VerifiedArtifact>> {
+    let scan = scan_run_artifacts(conn, run_id)?;
+    assert!(scan.abort.is_none() && scan.issues.is_empty());
+    Ok(scan.artifacts)
+}
+
+#[cfg(test)]
 #[path = "material_roster/multi_window_tests.rs"]
 mod multi_window_tests;
 

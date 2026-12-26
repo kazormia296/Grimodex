@@ -160,6 +160,8 @@ struct BulkDateFields {
     end_granularity: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     precision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    date_origin: Option<String>,
 }
 
 impl BulkEventFields {
@@ -188,6 +190,7 @@ struct BulkEventRecord {
     end_minute: Option<i64>,
     end_granularity: String,
     precision: String,
+    date_origin: Option<String>,
     updated_at: String,
     version: i64,
 }
@@ -785,7 +788,7 @@ fn load_event_records(
             "SELECT id, primary_codex_id, lane_group,
                     start_time, start_minute, start_granularity,
                     end_time, end_minute, end_granularity,
-                    updated_at, version, precision
+                    updated_at, version, precision, date_origin
                FROM events
               WHERE project_id = ? AND id IN ({placeholders})"
         );
@@ -808,6 +811,7 @@ fn load_event_records(
                     updated_at: row.get(9)?,
                     version: row.get(10)?,
                     precision: row.get(11)?,
+                    date_origin: row.get(12)?,
                 })
             },
         )?;
@@ -906,6 +910,7 @@ impl BulkEventRecord {
             end_minute: self.end_minute,
             end_granularity: self.end_granularity.clone(),
             precision: None,
+            date_origin: self.date_origin.clone(),
         }
     }
 }
@@ -1051,11 +1056,12 @@ fn update_event_to_fields(
             "UPDATE events SET start_time = ?1, start_minute = ?2, start_granularity = ?3,
                 end_time = ?4, end_minute = ?5, end_granularity = ?6, precision = COALESCE(?7, precision),
                 primary_codex_id = CASE WHEN ?8 THEN ?9 ELSE primary_codex_id END,
-                lane_group = CASE WHEN ?8 THEN ?10 ELSE lane_group END, updated_at = ?11, version = ?12
-              WHERE id = ?13 AND project_id = ?14 AND version = ?15",
+                lane_group = CASE WHEN ?8 THEN ?10 ELSE lane_group END, updated_at = ?11, version = ?12,
+                date_origin = ?13
+              WHERE id = ?14 AND project_id = ?15 AND version = ?16",
             rusqlite::params![date.start_time, date.start_minute, date.start_granularity,
                 date.end_time, date.end_minute, date.end_granularity, date.precision,
-                lane.is_some(), primary, group, updated_at, next, event_id, project_id, expected_version],
+                lane.is_some(), primary, group, updated_at, next, date.date_origin, event_id, project_id, expected_version],
         )?
     } else {
         conn.execute(
@@ -1748,6 +1754,7 @@ pub fn agent_chronicle_bulk_mutate_with_authority_impl(
                     end_minute: range.end.minute,
                     end_granularity: range.end.granularity.into(),
                     precision: Some(repair.precision().unwrap_or(&record.precision).into()),
+                    date_origin: record.date_origin.clone(),
                 };
                 for (state, value) in [(old, previous), (new, assigned)] {
                     match &mut state.fields {
@@ -3156,13 +3163,82 @@ mod tests {
     }
 
     #[test]
+    fn bulk_replays_date_origin_for_date_edits_and_deleted_events() -> anyhow::Result<()> {
+        let db = test_db();
+        let (project, _, deleted, edited, _) = setup(&db);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE events SET date_origin = 'app-provisional' WHERE project_id = ?1",
+                [&project],
+            )?;
+            Ok(())
+        })?;
+        let result = agent_chronicle_bulk_mutate_impl(
+            &db,
+            AgentChronicleBulkPayload {
+                request_id: "bulk-dates".into(),
+                project_id: project.clone(),
+                session_id: "session".into(),
+                surface: Some("manual".into()),
+                operations: vec![
+                    ChronicleBulkOperation::EventDelete {
+                        event_id: deleted.clone(),
+                        base_version: 1,
+                    },
+                    set_event_day(edited.clone(), 1),
+                ],
+            },
+        )?;
+        let journal = result["undoJournalId"].as_str().unwrap();
+        db.with_conn(|conn| {
+            assert_eq!(conn.execute(
+                "UPDATE undo_journal SET before_json = json_remove(before_json, '$.events[1].fields.dateOrigin')
+                 WHERE id = ?1 AND json_extract(before_json, '$.events[1].fields.dateOrigin') = 'app-provisional'
+                   AND json_extract(after_json, '$.events[1].fields.dateOrigin') = 'app-provisional'",
+                [journal],
+            )?, 1);
+            Ok(())
+        })?;
+        for (direction, expected) in [("undo", None), ("redo", Some("app-provisional"))] {
+            crate::agent_writes::agent_undo_journal_impl(
+                &db,
+                crate::agent_writes::AgentUndoJournalPayload {
+                    request_id: format!("bulk-dates-{direction}"),
+                    project_id: project.clone(),
+                    session_id: "session".into(),
+                    journal_id: journal.into(),
+                    direction: direction.into(),
+                    authority_route: "history-replay".into(),
+                    origin: direction.into(),
+                    caller: "undo-redo-command".into(),
+                    controls: history_replay_controls(),
+                },
+            )?;
+            db.with_conn(|conn| {
+                let origin = |id: &str| {
+                    conn.query_row("SELECT date_origin FROM events WHERE id = ?1", [id], |r| {
+                        r.get::<_, Option<String>>(0)
+                    })
+                };
+                assert_eq!(origin(&edited)?.as_deref(), expected);
+                if direction == "undo" {
+                    assert_eq!(origin(&deleted)?.as_deref(), Some("app-provisional"));
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn legacy_full_event_update_journal_remains_replayable() {
         // N4a では EventSetLane が開始日 22 を日単位で補う。redo はその記録値を復元する。
         let db = test_db();
         let (project_id, codex_id, _event_delete_id, event_id, _scene_id) = setup(&db);
-        let before_snapshot = db
+        let mut before_snapshot = db
             .with_conn(|conn| collect_event_snapshot(conn, &event_id))
             .expect("legacy before snapshot");
+        before_snapshot["eventData"]["dateOrigin"] = json!("app-provisional");
         // 過去の「日付をまとめて消す」操作が残した状態を作る。変更の記録がまだ無い時点で
         // 日時なしにし、その後で日付に触れない操作を追跡して journal を得る。
         db.with_conn(|conn| {
@@ -3257,6 +3333,10 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
             assert_eq!(restored, (Some(20), "time".to_string(), 3));
+            assert_eq!(
+                collect_event_snapshot(conn, &event_id)?["eventData"]["dateOrigin"],
+                "app-provisional"
+            );
             Ok(())
         })
         .expect("verify legacy replay");
@@ -3286,6 +3366,9 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
             assert_eq!(redone, (Some(22), "day".to_string(), 4));
+            assert!(collect_event_snapshot(conn, &event_id)?["eventData"]
+                .get("dateOrigin")
+                .is_none());
             Ok(())
         })
         .expect("verify legacy redo");

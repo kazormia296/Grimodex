@@ -759,6 +759,8 @@ export async function deleteCodexEntry(
     const remove = async () => {
       chatPersistenceDeletionGuard.assertDeletionAllowed();
       const existing = await getCodexEntry(projectId, id);
+      // 通常削除で対象が既に無ければ、書かずに一覧だけ同期する。
+      if (!existing && !opts?.writeContext) return undefined;
       const baseVersion = opts?.baseVersion ?? existing?.version;
       if (baseVersion === undefined) return undefined;
       const writeContext = opts?.writeContext ?? createCanonicalWriteContext();
