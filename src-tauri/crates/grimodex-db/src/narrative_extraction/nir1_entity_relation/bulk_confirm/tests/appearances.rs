@@ -158,6 +158,17 @@ fn ambiguity_yields_to_other_reasons() -> Result<()> {
     sql(&db, "INSERT INTO codex_entries(id,project_id,type,name,aliases,excluded_aliases) VALUES ('other-bob','default-project','character','Other','[\"Bob\"]',NULL)")?;
     body(&db, "Alice", false, 8 * 1024 * 1024 + 1)?;
     assert_eq!(row(&db)?["initialSceneReason"], "bodyLimit");
+
+    // The same Entry is ambiguous and also over the limit or unreadable.
+    let db = mentions()?;
+    sql(&db, "INSERT INTO codex_entries(id,project_id,type,name,aliases,excluded_aliases) VALUES ('other-bob','default-project','character','Other','[\"Bob\"]',NULL)")?;
+    body(&db, "Bob", false, 8 * 1024 * 1024 + 1)?;
+    assert_eq!(row(&db)?["initialSceneReason"], "bodyLimit");
+
+    sql(&db, "UPDATE codex_entries SET aliases='not-json' WHERE id='nir1-bob';
+        UPDATE codex_entries SET name='Bob', aliases=NULL WHERE id='other-bob';")?;
+    body(&db, "Bob", false, 0)?;
+    assert_eq!(row(&db)?["initialSceneReason"], "missingNameRecord");
     Ok(())
 }
 
