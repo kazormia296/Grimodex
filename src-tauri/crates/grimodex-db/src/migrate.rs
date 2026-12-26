@@ -3,8 +3,8 @@ use grimodex_core::workspace_schema::{
     codex_fts_has_entry_id, has_current_schema_checkpoint_invariants, has_v53_common_invariants,
     has_v54_schema_checkpoint_invariants, has_v55_codex_fts, has_v55_schema_checkpoint_invariants,
     has_author_reveal_scene_column, has_v56_checkpoint_invariants_without_author_column,
-    CODEX_FTS_DIRTY_TRIGGERS,
-    LEGACY_CODEX_FTS_TRIGGERS, STRUCTURE_HEALTH_V54_DDL,
+    has_v57_checkpoint_invariants, CODEX_FTS_DIRTY_TRIGGERS, LEGACY_CODEX_FTS_TRIGGERS,
+    STRUCTURE_HEALTH_V54_DDL,
 };
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
 use std::time::Duration;
@@ -592,6 +592,7 @@ impl Database {
         if (current == 56
             && has_context_mode()?
             && has_v56_checkpoint_invariants_without_author_column(&conn)?)
+            || (current == 57 && has_context_mode()? && has_v57_checkpoint_invariants(&conn)?)
             || (current == 55 && has_v55_schema_checkpoint_invariants(&conn)?)
             || (current == 54 && has_v54_schema_checkpoint_invariants(&conn)?)
             || (current == 53 && has_v53_common_invariants(&conn)?)
@@ -2666,6 +2667,7 @@ impl Database {
                                    CHECK(end_granularity IN ('none','season','year','month','day','time')),
                 precision        TEXT NOT NULL DEFAULT 'exact'
                                    CHECK(precision IN ('exact','approx','unknown')),
+                date_origin TEXT NULL CHECK (date_origin IS NULL OR date_origin = 'app-provisional'),
                 kind             TEXT NOT NULL DEFAULT 'generic'
                                    CHECK(kind IN ('generic','birth','death')),
                 secret           INTEGER NOT NULL DEFAULT 0,
@@ -5101,6 +5103,13 @@ impl Database {
         }
         conn.execute_batch(grimodex_core::codex_state_storage::CODEX_STATE_V56_DDL)?;
         conn.execute_batch(grimodex_core::workspace_schema::NARRATIVE_CODEX_CONTEXT_V57_DDL)?;
+        conn.execute_batch(grimodex_core::workspace_schema::NARRATIVE_AUTHOR_ORDERS_V58_DDL)?;
+        Self::add_column_if_missing(
+            conn,
+            "events",
+            "date_origin",
+            "TEXT NULL CHECK (date_origin IS NULL OR date_origin = 'app-provisional')",
+        )?;
         Self::add_column_if_missing(
             conn,
             "events",
@@ -11095,6 +11104,16 @@ fn table_digests(
     conn: &Connection,
     omit_author_column: bool,
 ) -> anyhow::Result<std::collections::BTreeMap<String, [u8; 32]>> {
+    projected_digests(conn, |table, name| {
+        !(omit_author_column && table == "events" && name == "author_reveal_scene_id")
+    })
+}
+
+#[cfg(test)]
+fn projected_digests(
+    conn: &Connection,
+    include: impl Fn(&str, &str) -> bool,
+) -> anyhow::Result<std::collections::BTreeMap<String, [u8; 32]>> {
     use grimodex_core::write_clock::quote_identifier;
     use sha2::{Digest, Sha256};
     let mut result = std::collections::BTreeMap::new();
@@ -11106,10 +11125,7 @@ fn table_digests(
         let columns = stmt
             .column_names()
             .enumerate()
-            .filter_map(|(i, name)| {
-                (!(omit_author_column && table == "events" && name == "author_reveal_scene_id"))
-                    .then_some(i)
-            })
+            .filter_map(|(i, name)| include(&table, name).then_some(i))
             .collect::<Vec<_>>();
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -11148,6 +11164,7 @@ mod tests {
     };
     use std::time::{Duration, Instant};
 
+    mod author_orders;
     mod codex_context;
 
     fn sqlite_schema_objects(conn: &Connection) -> anyhow::Result<Vec<(String, String)>> {
@@ -11602,7 +11619,7 @@ mod tests {
                             Failure::Stamp,
                             AuthAction::Pragma {
                                 pragma_name: "user_version",
-                                pragma_value: Some("57"),
+                                pragma_value: Some("58"),
                             },
                         ) => Authorization::Deny,
                         _ => Authorization::Allow,

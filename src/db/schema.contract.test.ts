@@ -58,6 +58,7 @@ const RUST_ONLY_TABLES = new Set([
   "session_work_task_links",
   "narrative_structure_health_findings",
   "narrative_structure_health_changes",
+  "narrative_author_orders",
   "narrative_codex_context_texts",
   "narrative_codex_context_clear_marks",
   "codex_state_changes",
