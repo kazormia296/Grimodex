@@ -1144,15 +1144,63 @@ mod tests {
         #[test]
         fn phase_summaries_are_stored_as_unmarked_documents() {
             for (sql, language) in [(SEED_V2_EXTRA, "ja"), (SEED_V2_EXTRA_EN, "en")] {
-                let (db, seed) = seed_test_database(
-                    if language == "ja" { SEED_V2 } else { SEED_V2_EN },
-                    sql,
-                    language,
-                );
+                let src = if language == "ja" {
+                    SEED_V2
+                } else {
+                    SEED_V2_EN
+                };
+                let entry_id = parse_seed(src).codex_entries[0].id.clone();
+                let multiline = "first line\n\n😀 second line\n\n\nlast line";
+                let padded = "  \n\n\u{3000}前後の空白 😀  \n \n";
+                let doc_plain = "document line\n\n😀 next";
+                let doc = summary_doc_from_plain(doc_plain);
+                let inputs = [
+                    ("synthetic-null", None),
+                    ("synthetic-empty", Some("")),
+                    ("synthetic-doc", Some(doc.as_str())),
+                    ("synthetic-multiline", Some(multiline)),
+                    ("synthetic-padded", Some(padded)),
+                ];
+                let mut extra_sql = sql.to_string();
+                for (id, input) in inputs {
+                    let literal = input.map_or("NULL".into(), |value| {
+                        format!("'{}'", value.replace('\'', "''"))
+                    });
+                    extra_sql.push_str(&format!(
+                        "\nINSERT INTO codex_entry_phases (id, entry_id, summary_override) VALUES ('{id}', '{entry_id}', {literal});"
+                    ));
+                }
+                let (db, seed) = seed_test_database(src, &extra_sql, language);
                 db.with_conn(|conn| {
+                    for (id, input) in inputs {
+                        let stored: Option<String> = conn.query_row(
+                            "SELECT summary_override FROM codex_entry_phases WHERE id = ?1",
+                            [id],
+                            |row| row.get(0),
+                        )?;
+                        let expected_plain = if id == "synthetic-doc" {
+                            Some(doc_plain)
+                        } else {
+                            input
+                        };
+                        assert_eq!(
+                            stored.as_deref().map(summary_plain).as_deref(),
+                            expected_plain,
+                            "{language}: {id}"
+                        );
+                        let expected_stored = expected_plain.map(|plain| {
+                            if plain.is_empty() {
+                                String::new()
+                            } else {
+                                summary_doc_from_plain(plain)
+                            }
+                        });
+                        assert_eq!(stored, expected_stored, "{language}: {id}");
+                    }
                     let mut statement = conn.prepare(
                         "SELECT id, summary_override FROM codex_entry_phases
-                         WHERE summary_override IS NOT NULL AND summary_override <> ''",
+                         WHERE summary_override IS NOT NULL AND summary_override <> ''
+                           AND id NOT LIKE 'synthetic-%'",
                     )?;
                     let rows = statement.query_map([], |row| {
                         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -1160,7 +1208,11 @@ mod tests {
                     let mut count = 0;
                     for row in rows {
                         let (id, summary) = row?;
-                        assert_eq!(summary, summary_doc_from_plain(&summary_plain(&summary)), "{language}: {id}");
+                        assert_eq!(
+                            summary,
+                            summary_doc_from_plain(&summary_plain(&summary)),
+                            "{language}: {id}"
+                        );
                         count += 1;
                     }
                     assert!(count > 0, "{language}: no non-empty phase summaries");
@@ -1202,6 +1254,22 @@ mod tests {
                      WHERE ce.project_id = 'default-project' LIMIT 1",
                     [],
                 )?;
+                // 正規化されると byte が変わる形の文書（空白とキー順が保存形と違う）。
+                conn.execute(
+                    "INSERT INTO codex_entry_phases (id, entry_id, anchor_node_id, label, summary_override,
+                        content_override, context_mode_override, created_at, updated_at, version)
+                     VALUES ('other-doc-phase', 'other-entry', NULL, 'other label', ?1,
+                        'other content', 'suppress', 'fixed-created', 'fixed-time', 11)",
+                    [r#"{ "type": "doc", "content": [ { "type": "paragraph", "content": [ { "type": "text", "text": "other phase doc" } ] } ] }"#],
+                )?;
+                let other_rows = || -> rusqlite::Result<Vec<Vec<rusqlite::types::Value>>> {
+                    let mut statement = conn.prepare("SELECT * FROM codex_entry_phases WHERE entry_id = 'other-entry' ORDER BY id")?;
+                    let columns = statement.column_count();
+                    let rows = statement.query_map([], |row| (0..columns).map(|index| row.get(index)).collect())?;
+                    rows.collect()
+                };
+                let other_before = other_rows()?;
+                assert_eq!(other_before.len(), 2);
                 conn.execute_batch(
                     "CREATE TEMP TABLE updated_phase_ids (id TEXT);
                      CREATE TEMP TRIGGER reject_same_phase_summary BEFORE UPDATE OF summary_override ON codex_entry_phases
@@ -1218,6 +1286,7 @@ mod tests {
                     rows.collect::<rusqlite::Result<_>>()?
                 };
                 assert_eq!(updated_ids, vec!["seed-plain-phase"]);
+                assert_eq!(other_rows()?, other_before);
                 let phase_doc: String = conn.query_row(
                     "SELECT summary_override FROM codex_entry_phases WHERE id = 'seed-plain-phase'",
                     [],
