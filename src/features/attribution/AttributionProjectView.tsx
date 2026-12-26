@@ -285,6 +285,9 @@ export function AttributionProjectView() {
           </span>
         )}
       </div>
+      <p className="text-xs text-muted-foreground">
+        {t("attribution.exportAiAuditBundleContentScope")}
+      </p>
 
       {auditExportNotice && (
         <p

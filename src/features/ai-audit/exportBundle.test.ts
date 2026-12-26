@@ -297,6 +297,36 @@ describe("AI audit bundle export", () => {
     expect(
       executionSummary.pathRegistryCoverage.observedUnregisteredPathIds,
     ).toEqual(["review.comment", "synopsis.generate"]);
+    const contentScopeNotice =
+      "This ZIP also includes the full text of material the AI has never touched and of material kept private from the AI.";
+    const readme = strFromU8(archive["README.md"]);
+    expect(manifest.contentScopeNotice).toContain(contentScopeNotice);
+    expect(manifest.contentScopeNotice).toContain("semantic-search index");
+    expect(manifest.contentScopeNotice).toContain("edit records");
+    expect(manifest.contentScopeNotice).toContain("AI processing records");
+    expect(readme).toContain(contentScopeNotice);
+    expect(readme).toContain("Semantic-search index");
+    expect(readme).toContain("Edit records");
+    expect(readme).toContain("AI processing records");
+    expect(readme).toContain("reranker candidate text");
+    expect(en.attribution.exportAiAuditBundleContentScope).toContain(
+      "material the AI has never touched and of material kept private from the AI",
+    );
+    expect(en.attribution.exportAiAuditBundleTitle).toContain(
+      "semantic-search index, the edit records, and the AI processing records",
+    );
+    expect(en.attribution.exportAiAuditBundleTitle).toContain(
+      "Titles and names are included too.",
+    );
+    expect(ja.attribution.exportAiAuditBundleContentScope).toBe(
+      "AI使用証拠監査ZIP には、AI が触れていない資料や、AI に非公開の資料の本文も入ります。",
+    );
+    expect(ja.attribution.exportAiAuditBundleTitle).toContain(
+      "意味検索の索引、編集の記録、AI の処理の記録",
+    );
+    expect(ja.attribution.exportAiAuditBundleTitle).toContain(
+      "題名や名前も含みます。",
+    );
     expect(strFromU8(archive["README.md"])).toContain(
       "including executions whose output was not inserted into the manuscript",
     );
@@ -306,7 +336,13 @@ describe("AI audit bundle export", () => {
     expect(strFromU8(archive["README.md"])).toContain(
       "not a full database archive",
     );
-    expect(strFromU8(archive["README.md"])).toContain("content_versions");
+    expect(readme).toContain(
+      "Semantic-index artifacts preserve the stored source/chunk text, model ID",
+    );
+    expect(readme).toContain(
+      "successful outputs are preserved verbatim, so secrets supplied",
+    );
+    expect(readme).toContain("content_versions");
     expect(strFromU8(archive["README.md"])).toContain("project_snapshot_*");
     expect(strFromU8(archive["README.md"])).toContain("state_snapshots");
     expect(strFromU8(archive["README.md"])).toContain(

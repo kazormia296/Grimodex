@@ -1,3 +1,4 @@
+mod chronicle_reads;
 mod tree_reads;
 
 use super::tool_route_tests::{
