@@ -355,7 +355,7 @@ export function solveTemporalGraph(
   });
 
   const conflicts: TemporalSolverResult["conflicts"][number][] = [];
-  let solveRetries = 0;
+  const reportedConstraintIds = new Set<string>();
   let hasMoreConflicts = false;
   // 全体が解けるなら食い違いは無いので、まとまりごとの解き直しはしない。
   for (const component of hard.ok ? [] : components) {
@@ -363,17 +363,71 @@ export function solveTemporalGraph(
       touched.has(constraint.id),
     );
     let remaining = component;
+    let solveRetries = 0;
     while (remaining.length > 0) {
+      const touchedNodeIds = new Set(
+        remaining
+          .filter((constraint) => touched.has(constraint.id))
+          .flatMap((constraint) => constraintNodeIds(constraint)),
+      );
+      const focusedConstraints =
+        componentIsTouched && solveRetries === 0
+          ? remaining.filter((constraint) =>
+              constraintNodeIds(constraint).every((id) =>
+                touchedNodeIds.has(id),
+              ),
+            )
+          : [];
+      const candidateGraph = (constraints: readonly TemporalConstraint[]) => {
+        const nodeIds = new Set(
+          constraints.flatMap((constraint) => constraintNodeIds(constraint)),
+        );
+        return {
+          ...graph,
+          nodes: graph.nodes.filter((node) => nodeIds.has(node.id)),
+          constraints,
+        };
+      };
       const candidate = solveOnce(
-        { ...graph, constraints: remaining },
+        candidateGraph(
+          focusedConstraints.length > 0 ? focusedConstraints : remaining,
+        ),
         false,
         weekLengthDays,
+        componentIsTouched
+          ? component
+              .filter((constraint) => touched.has(constraint.id))
+              .map((constraint) => constraint.id)
+          : [],
       );
       if (candidate.ok) break;
       const conflict = candidate.conflicts[0]!;
       const ids = new Set(conflict.constraintIds);
       const reduced = remaining.filter((constraint) => !ids.has(constraint.id));
       if (reduced.length === remaining.length) break;
+      const remainingAbsoluteComponents = conflictComponents(reduced).filter(
+        (group) =>
+          group.some(
+            (constraint) =>
+              constraint.kind === "absolute-window" &&
+              !conflict.nodeIds.includes(constraint.nodeId),
+          ),
+      );
+      const removedRelativeConstraints = remaining.filter(
+        (constraint) =>
+          ids.has(constraint.id) && constraint.kind === "relative-offset",
+      );
+      const removedBridge =
+        conflict.cycle.length === 0 &&
+        conflict.nodeIds.length === 1 &&
+        component.length < 20 &&
+        remainingAbsoluteComponents.length > 1 &&
+        removedRelativeConstraints.length === 2 &&
+        removedRelativeConstraints.some((constraint) =>
+          constraintNodeIds(constraint).some(
+            (nodeId) => nodeId !== conflict.nodeIds[0],
+          ),
+        );
       if (
         solveRetries >= MAX_CONFLICT_SOLVE_RETRIES ||
         (conflicts.length >= maxIterations && !componentIsTouched)
@@ -381,9 +435,33 @@ export function solveTemporalGraph(
         hasMoreConflicts = true;
         break;
       }
-      conflicts.push(conflict);
+      const conflictNodeIds = new Set(conflict.nodeIds);
+      const conflictIds = [
+        ...new Set([
+          ...conflict.constraintIds,
+          ...focusedConstraints
+            .filter((constraint) => touched.has(constraint.id))
+            .map((constraint) => constraint.id),
+        ]),
+      ].filter((id) => {
+        if (reportedConstraintIds.has(id)) return false;
+        if (conflicts.length === 0) return true;
+        const constraint = remaining.find((item) => item.id === id);
+        return (
+          constraint &&
+          constraintNodeIds(constraint).every((nodeId) =>
+            conflictNodeIds.has(nodeId),
+          )
+        );
+      });
+      conflicts.push({ ...conflict, constraintIds: conflictIds });
+      for (const id of conflict.constraintIds) reportedConstraintIds.add(id);
       remaining = reduced;
       solveRetries += 1;
+      if (removedBridge) {
+        hasMoreConflicts = true;
+        break;
+      }
     }
     if (hasMoreConflicts) break;
   }
