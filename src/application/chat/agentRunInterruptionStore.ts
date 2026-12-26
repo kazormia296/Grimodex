@@ -2,6 +2,7 @@ import { create } from "zustand";
 import type {
   AgentRunInterruptedStatus,
   AgentRunResumeRequests,
+  InterruptedUnavailableStatus,
   InterruptedSaveScope,
 } from "@/../electron/shared/agentRunResumeWire";
 import {
@@ -36,6 +37,7 @@ type InterruptionStatus =
   | "unknown"
   | "none"
   | "mastra_active"
+  | InterruptedUnavailableStatus
   | AgentRunInterruptedStatus;
 
 export interface InterruptedConversation {
@@ -263,6 +265,7 @@ export function observeInterruptedRuns(
           if (
             result === "resume_unknown" &&
             (typeof status !== "object" ||
+              !("phase" in status) ||
               status.phase === "waiting_for_recovery")
           ) {
             // main の引き渡し期限が過ぎた後に、同じ選択を一度だけ読み直す。
@@ -309,6 +312,7 @@ export function observeInterruptedRuns(
           .byConversation.get(selection.key);
         if (
           typeof current === "object" &&
+          "runId" in current &&
           current.runId === run.runId &&
           current.version === run.version
         )
@@ -317,7 +321,9 @@ export function observeInterruptedRuns(
       const canWrite = () => {
         const current = getCurrentRun();
         return (
-          current?.phase === run.phase &&
+          current !== undefined &&
+          "phase" in current &&
+          current.phase === run.phase &&
           current.contentAvailable === run.contentAvailable &&
           (!cut || current.userMessageComplete === run.userMessageComplete) &&
           (targetIsCurrent?.() ?? true) &&
@@ -523,6 +529,7 @@ export function isSelectedInterruptedRun(
     isCurrentWorkspaceIdentity(selection.workspace) &&
     getLoadedProjectId() === selection.request.projectId &&
     typeof current === "object" &&
+    "phase" in current &&
     current.runId === runId &&
     current.version === version &&
     current.contentAvailable &&

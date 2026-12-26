@@ -254,8 +254,15 @@ afterEach(() => {
 });
 
 function respond(
-  current = run,
-  closeResult = current.phase === "waiting_for_save_replay"
+  current:
+    | AgentRunInterruptedStatus
+    | {
+        status: "unavailable" | "mastra_active";
+        runId?: string;
+        version?: number;
+      } = run,
+  closeResult = "phase" in current &&
+  current.phase === "waiting_for_save_replay"
     ? "finished"
     : "discarded",
   plan?: object,
@@ -271,10 +278,16 @@ function respond(
       if (plan) return plan;
       return {
         status: "found",
-        scope: current.contentAvailable ? "user_only" : "none",
-        userMessage: current.contentAvailable ? userMessage : null,
+        scope:
+          "contentAvailable" in current && current.contentAvailable
+            ? "user_only"
+            : "none",
+        userMessage:
+          "contentAvailable" in current && current.contentAvailable
+            ? userMessage
+            : null,
         assistantMessage: null,
-        ...(current.phase === "waiting_for_save_replay"
+        ...("phase" in current && current.phase === "waiting_for_save_replay"
           ? { next: "finish_replay", stoppedAssistant }
           : { next: "discard" }),
       };
@@ -676,6 +689,48 @@ it.each(["返答の書込み", "セッション更新", "破棄"])(
     }
   },
 );
+
+it("参照付きの読めない回は帯から破棄でき、返された参照で閉じる", async () => {
+  respond({ status: "unavailable", runId: "run-unreadable", version: 9 });
+  const { chat } = await setup();
+  const { useAgentRunInterruptionStore } =
+    await import("./agentRunInterruptionStore");
+  await waitFor(() =>
+    expect([
+      ...useAgentRunInterruptionStore.getState().byConversation.values(),
+    ]).toContainEqual({
+      status: "unavailable",
+      runId: "run-unreadable",
+      version: 9,
+    }),
+  );
+  vi.doMock("@/features/chat/chatStore", () => ({ useChatStore: chat }));
+  const { default: InterruptedRunBar } =
+    await import("@/features/chat/components/InterruptedRunBar");
+  render(<InterruptedRunBar />);
+  fireEvent.click(await screen.findByRole("button", { name: "破棄" }));
+  fireEvent.click(await screen.findByTestId("agent-run-discard-accept"));
+  await waitFor(() =>
+    expect(mocks.invoke).toHaveBeenCalledWith(close, {
+      ...request,
+      runId: "run-unreadable",
+      expectedVersion: 9,
+      operationId: expect.any(String),
+    }),
+  );
+});
+
+it.each([
+  ["参照なし", { status: "unavailable" }],
+  ["駆動中", { status: "mastra_active", runId: "run-active", version: 4 }],
+] as const)("%sの読めない状態は破棄操作を表示しない", async (_label, state) => {
+  respond(state);
+  await setup();
+  const { default: InterruptedRunBar } =
+    await import("@/features/chat/components/InterruptedRunBar");
+  render(<InterruptedRunBar />);
+  expect(screen.queryByRole("button", { name: "破棄" })).toBeNull();
+});
 
 it("非公開の項目の照合で止まった回を帯から破棄すると、同じ会話で次の依頼を送れる", async () => {
   respond({

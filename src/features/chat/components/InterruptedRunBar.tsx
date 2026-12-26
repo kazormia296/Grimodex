@@ -8,7 +8,10 @@ import {
   type InterruptedConversation,
 } from "@/application/chat/agentRunInterruptionStore";
 import { useLicenseWriteRestricted } from "@/features/license/gate";
-import { useInterruptedRun } from "../useInterruptedRun";
+import {
+  isDiscardableUnreadableRun,
+  useInterruptedRun,
+} from "../useInterruptedRun";
 import { checkAgentRunEntry } from "@/application/chat/agentRunInterruptionEntry";
 import { useChatStore } from "../chatStore";
 
@@ -43,6 +46,40 @@ export default function InterruptedRunBar() {
   );
   if (!interruption) return null;
   const { run, selection, isResuming } = interruption;
+  if (isDiscardableUnreadableRun(run)) {
+    return (
+      <section
+        role="region"
+        className="min-w-0 shrink-0 border-t border-border bg-muted/30 px-4 py-2 text-sm"
+      >
+        <h3 className="font-medium">{t("agentRunInterrupt.title")}</h3>
+        <p className="text-muted-foreground">
+          {t("agentRunInterrupt.unreadableDiscard")}
+        </p>
+        <button
+          type="button"
+          disabled={saving}
+          className="mt-1 text-xs underline disabled:opacity-50"
+          onClick={() => {
+            void checkAgentRunEntry("discard", useChatStore.getState, () => {
+              const state = useAgentRunInterruptionStore.getState();
+              const current = state.byConversation.get(selection.key);
+              return (
+                state.selection === selection &&
+                typeof current === "object" &&
+                "runId" in current &&
+                current.runId === run.runId &&
+                "version" in current &&
+                current.version === run.version
+              );
+            });
+          }}
+        >
+          {t("agentRunInterrupt.discard")}
+        </button>
+      </section>
+    );
+  }
   const canResume = run.phase === "resumable";
   const restrictedKey = JSON.stringify([selection.key, run.runId]);
   const waitingForSave = run.phase === "waiting_for_save_replay";
@@ -154,6 +191,8 @@ export default function InterruptedRunBar() {
               return (
                 state.selection === selection &&
                 typeof current === "object" &&
+                "runId" in current &&
+                "version" in current &&
                 current.runId === run.runId &&
                 current.version === run.version
               );

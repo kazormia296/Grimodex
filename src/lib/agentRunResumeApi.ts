@@ -31,7 +31,10 @@ async function invokeResumeCommand<C extends AgentRunResumeCommand>(
         return (
           response.status === "found" ||
           response.status === "claimed" ||
-          "reason" in response
+          "reason" in response ||
+          ((response.status === "unavailable" ||
+            response.status === "mastra_active") &&
+            "runId" in response)
             ? response
             : response.status
         ) as ResumeResult<C>;

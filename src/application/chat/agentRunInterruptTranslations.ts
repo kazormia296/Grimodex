@@ -70,6 +70,9 @@ const translations = {
       rewriteUnavailable:
         "中断が残ると、破棄するか新しい依頼をするまで、その会話で書き換えが使えません。",
       stateUnavailable: "再開に必要な記録を確認できませんでした。",
+      // 利用者確認前の文言案。
+      unreadableDiscard:
+        "回の状態を確認できません。破棄することはできます。（仮）",
       showRequest: "依頼文を表示",
       hideRequest: "依頼文を閉じる",
       loadingRequest: "依頼文を読み込んでいます…",
@@ -173,6 +176,9 @@ const translations = {
         "While an interrupted run remains, rewriting is unavailable in this conversation until you discard it or make a new request.",
       stateUnavailable:
         "The information needed to resume could not be verified.",
+      // 利用者確認前の文言案。
+      unreadableDiscard:
+        "The run state could not be verified. You can discard it. (Provisional)",
       showRequest: "Show request",
       hideRequest: "Hide request",
       loadingRequest: "Loading the request…",
