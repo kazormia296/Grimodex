@@ -216,7 +216,7 @@ const OWN_DATA_READ_COMMANDS = [
   // Trash and snapshot-restore context (2)
   "trash_bin_list",
   "project_snapshot_restore_context",
-  // AI records (7; chronicle_ai_event_list is the audit export's list, read only)
+  // AI records (7; chronicle_ai_event_list is DR-AAEX-2, read only, the audit export's list)
   "ai_audit_read_snapshot",
   "ai_audit_verify",
   "chronicle_ai_event_list",

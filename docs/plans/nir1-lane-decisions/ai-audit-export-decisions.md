@@ -62,3 +62,17 @@ export 中に実行を止める・待つ要求ではない。export の凍結（
 - 実行中の AI が無いとき：今までどおり書き出せる（既存の順序の試験の確認を、待ちから確認に直す）。
 - UI：断りのとき `attribution.aiAudit.aiRunning` を status で出し、ZIP を組まず download しない。
 - 文言：`ja.json`／`en.json` の同じ key があり、locale の検査が通る。
+
+## DR-AAEX-2（決定）
+
+AI 監査 ZIP に、年表の AI 抽出で取り込まれた出来事の一覧を足す。
+
+- 利用者の回答（2026-12-26）：一覧を作る。
+- 読むもの：絞り込みにだけ使うのは、抽出の実行の記録の executionMode と、commit の取り消し状態（status）の 2 つ。ZIP に入れるのは、出来事の番号・種類・日時と、取り消し済みか（1 値）。
+- 番号は、Native が発行する出来事の id の形式（小文字・ハイフン付きの UUID v4）に合う時だけ出す。合わない時は空にする。
+- 日時は適用の記録の作成時刻（applications.created_at）とする。commit の完了時刻は undo・redo で上書きされるため使わない。
+- 外へ送らない：一覧は ZIP の中だけに書く。作品の題・本文・spec・payload・受け取りの記録は、読みの中で使っても返さない。
+- 一覧に入らない物：AI を使わずに抽出した run（executionMode が "deterministic-fallback"）、鍵の無い旧い run（executionMode を判別できない）、chronicle.extract 以外の run の出来事、補償の application。公開版 2.0.10 までの抽出は commit を作らず直接書くため一覧に出ない。この点は ZIP の説明に書く。
+- 読み口：own-data-read に 1 つ足す。新しい区分は作らない。profile_egress_policy の 3 表と authorizer は変えない。
+- 残る制限：補償と、作者・AI が後で削除した出来事は、取り消し済みとして一覧に残らない（一覧からは判別できない）。
+- この決定の ID（DR-AAEX-2）を、台帳の draftRef に使う。
