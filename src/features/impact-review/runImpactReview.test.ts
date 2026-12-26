@@ -130,12 +130,15 @@ describe("runImpactReview", () => {
         id: "p1",
         entryId: "e1",
         anchorNodeId: "s1",
+        summaryOverride: "前段階の要約",
+        contentOverride: "前段階の変更",
         createdAt: "2026-01-01T00:00:00Z",
       },
       {
         id: "p2",
         entryId: "e1",
         anchorNodeId: "s2",
+        contentOverride: "後の変更",
         createdAt: "2026-01-02T00:00:00Z",
       },
     ] as CodexEntryPhase[];

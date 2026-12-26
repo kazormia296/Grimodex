@@ -184,6 +184,7 @@ async function payloadsForScenes(
 ): Promise<ImpactScenePayload[]> {
   const phases = await listPhasesByEntry(entryId);
   const state = usePhaseStore.getState();
+  const detailOverrides = state.detailOverrides;
   const mode = resolveAiPhaseMode(readAiPhaseModeValue(state));
   const positionedPhaseIds = new Set(
     phases
@@ -193,9 +194,6 @@ async function payloadsForScenes(
           state.sceneTimeIndex.readingOrder.has(phase.anchorNodeId),
       )
       .map((phase) => phase.id),
-  );
-  const snapshotPhases = new Map(
-    (built.snapshot.phases ?? []).map((phase) => [phase.phaseId, phase]),
   );
   return scenes.flatMap((scene) => {
     const applicablePhases =
@@ -226,15 +224,20 @@ async function payloadsForScenes(
           (phase) => phase.id === phaseId,
         );
         return !applicablePhases.slice(phaseIndex + 1).some((phase) => {
-          const later = snapshotPhases.get(phase.id);
-          if (!later) return false;
           if (change.field === "phase_summary") {
-            return later.summary !== null;
+            return phase.summaryOverride != null;
           }
           if (change.field === "phase_content") {
-            return later.contentPlain !== null;
+            return phase.contentOverride != null;
           }
-          return later.details.some((detail) => detail.name === change.name);
+          const definitionId = [...built.includedDetails].find(
+            ([, name]) => name === change.name,
+          )?.[0];
+          return definitionId !== undefined &&
+            (detailOverrides[phase.id] ?? []).some(
+              (detail) =>
+                detail.definitionId === definitionId && detail.value != null,
+            );
         });
       }),
       phaseIdsByChange,
