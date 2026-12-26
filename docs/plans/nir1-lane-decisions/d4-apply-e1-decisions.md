@@ -26,6 +26,15 @@
 | DR-D4E1-11 | 換算は、本文を作る走査（change_feed.rs collect_canonical_blocks）と同じ 1 本の再帰で、canonical offset と ProseMirror 位置を同時に出す。別の数え方は書かない。適用の取引の中で毎回、位置の検査（変換と照合）を走らせる。 | 追補 1 と DR-D4E1-5 の必須条件。期待値は、ルビ・mention・image・複数段落・hardBreak・絵文字の固定の例（画面側の TipTap の位置と一致）で固定する。作れない形があれば止める。 |
 | DR-D4E1-12 | 依存の token は、他の kind が適用後に登録している形に合わせる。直後の再評価で stale にならない試験を足す。同じ計画内の重なりと、親フォルダの archived は、承認側と同じ判定にする。 | 指摘 4・6・低。IPC の形は変えない。変える必要が出たら止める。 |
 
+## v4 の判断（2026-12-27、統合の承認。投入前の記録）
+
+| ID | 判断 | 根拠・範囲 |
+|---|---|---|
+| DR-D4E1-13 | 位置の固定例は Rust の実装から作らない。実物の prosemirror-model（製品と同じ schema。repo の依存を使う。worktree に依存を入れず、Grimodex 本体の node_modules を一時的に参照する）で node の script が出した値を固定する。入れ子（引用・箇条書き・番号・generatedProseBlock）と 3 block 以上を含める。 | 指摘 1。Rust の換算を Rust で確かめると、同じ誤りを固定する。 |
+| DR-D4E1-14 | 正しく数えられない node の型がある場合は、推定せず適用を拒否する。その型と理由を、この判断文書に書く。 | 統合の条件(1)。 |
+| DR-D4E1-15 | 依存の token は、他の kind と同じ「版@日時」の形にする。cycle を回し、本文が同じなら fresh、本文が変われば stale を両方確かめる。 | 指摘 2。sha256 の登録は、他の kind と違い、stale の判定を誤らせる。 |
+| DR-D4E1-16 | 呼び手の operation は引数から外す。変換の入力は承認済みの版だけ。変異の試験は拒否の理由（code）まで確かめ、検査を消すと落ちること。 | 指摘 3・5。DR-D4E1-7 の再確認。 |
+
 ## 検証の受入れ
 
 - 本 C の未達の試験（R2 の prepare・apply、digest の一致、旧封筒、他の kind、run・kind・schema の変異）を、適用の経路を通る形で書く。
