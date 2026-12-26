@@ -172,25 +172,37 @@ fn p3_a_ready_worker_prepared_before_the_release_is_retired_unqueried() {
     ticket.finish(GraphTicketUse::Used);
 }
 
-/// P3 (another key): a READY of another project is taken over only under the
-/// rekey rule; within the rebuild interval of its last demand it is busy.
 #[test]
-fn p3_a_ready_of_another_key_is_taken_over_only_under_the_rekey_rule() {
-    let fixture = ProductFixture::new();
-    fixture
-        .state
-        .nir1_graph
-        .set_config_for_test(GraphOwnerConfig {
-            rebuild_min_interval: Duration::from_millis(200),
-            ..fast_config()
-        });
-    fixture.warm();
+fn p3_another_key_is_busy_inside_the_window_then_ready_retires() {
+    let fixture = ready_with_window(WINDOW);
+    lock(&fixture.state.nir1_graph.shared.slot)
+        .session
+        .as_mut()
+        .unwrap()
+        .last_demand = Instant::now();
     assert!(matches!(
         begin_deferred_for(&fixture, "other-project"),
         GraphBegin::Unavailable(GraphUnavailable::Busy)
     ));
     assert_eq!(fixture.kind(), GraphSlotKind::Ready);
-    thread::sleep(Duration::from_millis(220));
+    wait_until("retirement after Busy", || {
+        fixture.kind() == GraphSlotKind::Empty
+    });
+    assert_eq!(fixture.plan.retires.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn p3_a_ready_of_another_key_is_taken_over_only_under_the_rekey_rule() {
+    let fixture = ready_with_window(WINDOW);
+    wait_until("outside the rebuild window", || {
+        lock(&fixture.state.nir1_graph.shared.slot)
+            .session
+            .as_ref()
+            .unwrap()
+            .last_demand
+            .elapsed()
+            >= WINDOW
+    });
     let ticket = pending(begin_deferred_for(&fixture, "other-project"));
     assert_eq!(fixture.kind(), GraphSlotKind::Deferred);
     // The owner counts the retirement once the worker's `retire` returned.

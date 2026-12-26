@@ -488,3 +488,5 @@ fn load_live_project_scope_read(
 
 #[cfg(test)]
 mod reading_order_tests;
+#[cfg(any(test, feature = "nir1-c-query-test-seam"))]
+pub(crate) mod registered_scope;
