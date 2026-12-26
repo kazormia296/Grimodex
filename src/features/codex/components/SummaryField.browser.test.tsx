@@ -487,8 +487,9 @@ it.each(["", "甲", "甲\n乙\n丙\n丁\n戊", "字".repeat(200)])(
       textIndent: "0px",
       margin: "0px",
     });
-    expect(original.parentElement!.nextElementSibling!.clientHeight).toBe(
-      original.parentElement!.clientHeight,
+    // 欄そのものの枠の高さで比べる（入れ物の高さは baseline の隙間を含むので比べない）。
+    expect(field().getBoundingClientRect().height).toBe(
+      original.getBoundingClientRect().height,
     );
     if (!value)
       expect(
