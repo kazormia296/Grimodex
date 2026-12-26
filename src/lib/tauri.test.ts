@@ -84,6 +84,9 @@ describe("invoke wrapper", () => {
       await expect(tauri.invoke("ai_audit_verify")).resolves.toEqual({
         command: "ai_audit_verify",
       });
+      await expect(tauri.invoke("chronicle_ai_event_list")).resolves.toEqual({
+        command: "chronicle_ai_event_list",
+      });
       await expect(tauri.invoke("semantic_search")).rejects.toThrow(
         "IPC_READ_CANCELLED",
       );
@@ -99,7 +102,7 @@ describe("invoke wrapper", () => {
       await expect(tauri.invoke("save_scene")).rejects.toThrow(
         "IPC_MUTATION_CANCELLED",
       );
-      expect(mockInvoke).toHaveBeenCalledTimes(3);
+      expect(mockInvoke).toHaveBeenCalledTimes(4);
     } finally {
       releaseSafeReads();
       releaseMutation();

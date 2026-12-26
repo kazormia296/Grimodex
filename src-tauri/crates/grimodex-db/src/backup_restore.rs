@@ -3633,6 +3633,100 @@ mod tests {
     }
 
     #[test]
+    fn backup_preflight_keeps_event_date_origin_and_author_orders() {
+        let (dir, state) = fixture("author-orders");
+        let backup = dir.join("backups/grimodex-20200101-000000.db");
+        with_db_state(&state, |db| {
+            db.with_conn(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO projects (id, title) VALUES ('p', 'Project');
+                     INSERT INTO events (id, project_id, start_time, start_granularity, precision, date_origin)
+                     VALUES ('e', 'p', 8, 'day', 'unknown', 'app-provisional');
+                     INSERT INTO narrative_author_orders
+                        (order_id, project_id, before_kind, before_id, after_kind, after_id,
+                         semantic_key, created_at)
+                     VALUES ('pair', 'p', 'scene', 's', 'event', 'e', 'key', 'now');",
+                )?;
+                Ok(())
+            })
+        })
+        .expect("seed event and order");
+        backup_active(&state, &backup);
+        with_db_state(&state, |db| {
+            db.execute("DELETE FROM projects WHERE id = 'p'", &[], "run")
+        })
+        .expect("delete live project");
+        preflight_candidate(&backup).expect("preflight copied database");
+        let copy = rusqlite::Connection::open(&backup).expect("open candidate");
+        assert!(copy
+            .prepare(
+                "SELECT 1 FROM events e JOIN narrative_author_orders o ON o.project_id = e.project_id
+                 WHERE e.id = 'e' AND e.date_origin = 'app-provisional' AND e.start_time = 8
+                   AND e.precision = 'unknown' AND e.start_granularity = 'day'
+                   AND o.order_id = 'pair' AND o.before_id = 's' AND o.after_id = 'e'
+                   AND o.semantic_key = 'key' AND o.saved_mark = 'undetermined'",
+            )
+            .unwrap()
+            .exists([])
+            .unwrap());
+        drop(copy);
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn restore_rejects_incomplete_author_orders_or_context_before_live_replacement() {
+        let (dir, state) = fixture("incomplete-storage");
+        set_marker(&state, "live");
+        let live = dir.join("grimodex.db");
+        let version = || {
+            with_db_state(&state, |db| {
+                db.with_conn(|conn| {
+                    Ok(conn.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))?)
+                })
+            })
+            .expect("live schema version")
+        };
+        for (name, damage) in [
+            (
+                "grimodex-20200101-000000.db",
+                "ALTER TABLE narrative_author_orders DROP COLUMN row_version",
+            ),
+            (
+                "grimodex-20200101-000001.db",
+                "DROP TABLE narrative_author_orders;
+                 ALTER TABLE events DROP COLUMN date_origin;
+                 ALTER TABLE narrative_codex_context_texts DROP COLUMN field_digest;
+                 PRAGMA user_version = 57",
+            ),
+        ] {
+            let backup = dir.join("backups").join(name);
+            backup_active(&state, &backup);
+            rusqlite::Connection::open(&backup)
+                .unwrap()
+                .execute_batch(damage)
+                .unwrap();
+            let before = crate::migration_supervisor::digest_sha256_file(&live).unwrap();
+            let before_version = version();
+            let error = restore_backup_core(&state, name, || panic!("unexpected replacement"))
+                .expect_err("preflight must refuse incomplete storage");
+            assert!(
+                error.to_string().contains("現在のアプリで開けません"),
+                "{error}"
+            );
+            assert_eq!(
+                crate::migration_supervisor::digest_sha256_file(&live).unwrap(),
+                before
+            );
+            assert_eq!(version(), before_version);
+            assert_eq!(marker(&state), "live");
+            assert_no_internal_restore_files(&dir);
+        }
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn migration_incompatible_backup_is_rejected_before_live_replacement() {
         let (dir, state) = fixture("incompatible");
         set_marker(&state, "live");

@@ -1547,6 +1547,7 @@ export const events = sqliteTable(
     endGranularity: text("end_granularity").notNull().default("none"),
     // 'exact' | 'approx' | 'unknown'（CHECK は SQL 側）。日付の確度。
     precision: text("precision").notNull().default("exact"),
+    dateOrigin: text("date_origin"),
     // 'generic' | 'birth' | 'death'。birth は年齢計算の基準点。
     kind: text("kind").notNull().default("generic"),
     // AI 秘匿（伏線 foreshadows.secret と同 idiom・reveal アンカー方式）。

@@ -22,6 +22,12 @@ import {
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { getTableColumns } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi, onTestFinished } from "vitest";
+import { summaryDisplay } from "@/../electron/shared/summaryDocument";
+import {
+  isSummaryEditable,
+  replaceSummary,
+  summaryText,
+} from "@/features/codex/components/summaryField.testSupport";
 
 /** 帯の「自分の版を残す」の届き先の観測。登録に通し番号を振る。 */
 const keepMine = vi.hoisted(() => ({
@@ -479,16 +485,14 @@ async function type(editor: TiptapEditor, text: string) {
 }
 
 const summaryField = (view: View) =>
-  view.container.querySelector(
+  view.container.querySelector<HTMLElement>(
     '[data-testid="codex-detail-summary"]',
-  ) as HTMLTextAreaElement;
+  )!;
 
 function changeSummary(view: View, value: string) {
   const field = summaryField(view);
-  expect(field.readOnly).toBe(false);
-  act(() => {
-    fireEvent.change(field, { target: { value } });
-  });
+  expect(isSummaryEditable(field)).toBe(true);
+  replaceSummary(field, value);
 }
 
 const bodySaves = () => h.saves.filter((s) => s.fields.includes("content"));
@@ -638,7 +642,7 @@ describe("版通知の受け手: 項目", () => {
     await sleep(100);
     expect(h.rows.get(d.a)!.summary).toBe("外の要約");
     expect(dbBody(d.a)).toContain("中央の追記");
-    expect(summaryField(detail).value).toBe("詳細欄の要約");
+    expect(summaryText(summaryField(detail))).toBe("詳細欄の要約");
   }, 30_000);
 
   it("A2 外の要約は、未編集の詳細欄が後で要約を保存しても残る", async () => {
@@ -656,7 +660,7 @@ describe("版通知の受け手: 項目", () => {
     );
     await sleep(100);
     expect(h.rows.get(d.a)!.summary).toBe("外の要約");
-    expect(summaryField(detail).value).toBe("詳細欄の要約");
+    expect(summaryText(summaryField(detail))).toBe("詳細欄の要約");
   }, 30_000);
 
   it("A5 書込みと読み直しの間に入った外の要約は、次の保存で上書きされない", async () => {
@@ -682,7 +686,7 @@ describe("版通知の受け手: 項目", () => {
     });
     await sleep(100);
     expect(h.rows.get(d.a)!.summary).toBe("外の要約");
-    expect(summaryField(detail).value).toBe("二回目");
+    expect(summaryText(summaryField(detail))).toBe("二回目");
   }, 30_000);
 
   it("B1 本文と要約の保存を交互に2往復できる", async () => {
@@ -693,9 +697,15 @@ describe("版通知の受け手: 項目", () => {
       await type(tab.editor, `中央${i}`);
       await saveScene(d.a);
       changeSummary(detail, `要約${i}`);
-      await waitFor(() => expect(h.rows.get(d.a)!.summary).toBe(`要約${i}`), {
-        timeout: 8_000,
-      });
+      await waitFor(
+        () =>
+          expect(summaryDisplay(h.rows.get(d.a)!.summary as string)).toBe(
+            `要約${i}`,
+          ),
+        {
+          timeout: 8_000,
+        },
+      );
     }
     expect(h.saves.filter((s) => s.ok).length).toBeGreaterThanOrEqual(4);
     expect(h.toasts).toHaveLength(0);
@@ -732,9 +742,15 @@ describe("面の外の親の付け外し", () => {
     await saveScene(d.a);
     expect(dbBody(d.a)).toContain("後の本文");
     changeSummary(detail, "後の要約");
-    await waitFor(() => expect(h.rows.get(d.a)!.summary).toBe("後の要約"), {
-      timeout: 8_000,
-    });
+    await waitFor(
+      () =>
+        expect(summaryDisplay(h.rows.get(d.a)!.summary as string)).toBe(
+          "後の要約",
+        ),
+      {
+        timeout: 8_000,
+      },
+    );
     expect(h.toasts).toHaveLength(0);
   }, 30_000);
 });
@@ -771,9 +787,15 @@ describe("競合の帯の「保持」: 項目の詳細欄の本文の欄", () =>
     external(d.a, { content: pmDoc("外の本文"), notes: pmDoc("外のメモ") });
     await conflict(d.a, d.key);
     await keep(detail);
-    await waitFor(() => expect(h.rows.get(d.a)!.summary).toBe("手元の要約"), {
-      timeout: 8_000,
-    });
+    await waitFor(
+      () =>
+        expect(summaryDisplay(h.rows.get(d.a)!.summary as string)).toBe(
+          "手元の要約",
+        ),
+      {
+        timeout: 8_000,
+      },
+    );
     await sleep(2_500);
     expect(dbBody(d.a)).toBe("外の本文");
     expect(plainText(h.rows.get(d.a)!.notes as string)).toBe("外のメモ");
@@ -796,9 +818,15 @@ describe("競合の帯の「保持」: 項目の詳細欄の本文の欄", () =>
     await waitFor(() => expect(banners()).toBe(1), { timeout: 8_000 });
     expect(h.rows.get(d.a)!.summary).toBe("外の要約");
     await keep(detail);
-    await waitFor(() => expect(h.rows.get(d.a)!.summary).toBe("後の要約"), {
-      timeout: 8_000,
-    });
+    await waitFor(
+      () =>
+        expect(summaryDisplay(h.rows.get(d.a)!.summary as string)).toBe(
+          "後の要約",
+        ),
+      {
+        timeout: 8_000,
+      },
+    );
   }, 30_000);
 
   it("空の本文の項目は、打たずに保持を 2 回しても外の本文を残す", async () => {
@@ -824,9 +852,15 @@ describe("競合の帯の「保持」: 項目の詳細欄の本文の欄", () =>
     external(d.a, { notes: pmDoc("外のメモ") });
     await conflict(d.a, d.key);
     await keep(detail);
-    await waitFor(() => expect(h.rows.get(d.a)!.summary).toBe("手元の要約"), {
-      timeout: 8_000,
-    });
+    await waitFor(
+      () =>
+        expect(summaryDisplay(h.rows.get(d.a)!.summary as string)).toBe(
+          "手元の要約",
+        ),
+      {
+        timeout: 8_000,
+      },
+    );
     await sleep(2_500);
     expect(plainText(h.rows.get(d.a)!.notes as string)).toBe("外のメモ");
     expect(written("notes")).toHaveLength(0);

@@ -21,6 +21,11 @@ import i18next from "i18next";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { summaryDisplay } from "@/../electron/shared/summaryDocument";
+import {
+  replaceSummary,
+  summaryText,
+} from "@/features/codex/components/summaryField.testSupport";
 
 const PROJECT_ID = "project-1";
 
@@ -500,18 +505,22 @@ async function type(editor: TiptapEditor, text: string) {
 
 /** 詳細欄の本文を運ばない保存を起こす。 */
 function changeField(d: Doc, detail: Detail, value: string, shown?: string) {
-  const el =
-    d.kind === "codex"
-      ? detail.view.getByTestId("codex-detail-summary")
-      : detail.view.getByDisplayValue(
-          shown ?? (d.kind === "snippet" ? "S" : "E"),
-        );
+  if (d.kind === "codex")
+    return replaceSummary(
+      detail.view.getByTestId("codex-detail-summary"),
+      value,
+    );
+  const el = detail.view.getByDisplayValue(
+    shown ?? (d.kind === "snippet" ? "S" : "E"),
+  );
   act(() => {
     fireEvent.change(el, { target: { value } });
   });
 }
 const field = (d: Doc) =>
-  h.row![d.kind === "codex" ? "summary" : "title"] as string;
+  d.kind === "codex"
+    ? summaryDisplay(h.row!.summary as string)
+    : (h.row!.title as string);
 
 const waitField = (d: Doc, value: string) =>
   waitFor(() => expect(field(d)).toBe(value), { timeout: 8_000 });
@@ -532,8 +541,7 @@ async function renameByBlur(detail: Detail, name: string) {
 /** 詳細欄の欄に今入っている値。 */
 function shownField(d: Doc, detail: Detail, value: string) {
   return d.kind === "codex"
-    ? (detail.view.getByTestId("codex-detail-summary") as HTMLTextAreaElement)
-        .value
+    ? summaryText(detail.view.getByTestId("codex-detail-summary"))
     : (detail.view.getByDisplayValue(value) as HTMLInputElement).value;
 }
 

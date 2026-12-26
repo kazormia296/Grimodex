@@ -8776,6 +8776,7 @@ describe("NIR-1 router sender binding", () => {
     registerIpcRouter(
       {
         nir1EntityRelationRevisionRead: typedRead,
+        nir1EntityRelationBulkReviewList: typedRead,
       } as unknown as NapiBackendLike,
       {},
       undefined,
@@ -8817,6 +8818,26 @@ describe("NIR-1 router sender binding", () => {
       "nir1_entity_relation_revision_read",
       expect.objectContaining({ callerIdentity: identity }),
     );
+    const command = "nir1_entity_relation_bulk_review_list";
+    const page = {
+      expectedWorkspacePath: "/workspace-1",
+      projectId: "project-1",
+      cursor: null,
+      limit: 50,
+    };
+    expect(
+      await invokeHandler()({ sender: { id: 42 } }, command, page),
+    ).toEqual(envelope);
+    expect(typedRead).toHaveBeenLastCalledWith(page, JSON.stringify(identity));
+    for (const check of [
+      profileEgress.assertInvoke,
+      assertPlaintextPublication,
+    ]) {
+      expect(check).toHaveBeenCalledWith(
+        command,
+        expect.objectContaining({ callerIdentity: identity }),
+      );
+    }
   });
 
   it("runs typed prepare and target/current typed reads through D2a at both boundaries", async () => {

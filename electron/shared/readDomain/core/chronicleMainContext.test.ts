@@ -6,6 +6,7 @@
 // lifetime, the active scene). Relative imports only.
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it, vi } from "vitest";
@@ -195,6 +196,73 @@ const listIds = async (m: ReturnType<typeof makeMain>) =>
       events: Array<{ id: string }>;
     }
   ).events.map((e) => e.id);
+
+it("keeps_event_origin_snapshot_and_author_orders_out_of_chronicle_reads", async () => {
+  const contract = new URL(
+    "../../../../src/db/generated/schema-contract.json",
+    import.meta.url,
+  );
+  const { tables } = JSON.parse(readFileSync(contract, "utf8")) as {
+    tables: Record<string, { createSql: string }>;
+  };
+  const sqlite = new DatabaseSync(":memory:", {
+    enableForeignKeyConstraints: false,
+  });
+  try {
+    for (const name of [
+      "events",
+      "scene_events",
+      "event_relations",
+      "event_participants",
+      "project_calendar",
+      "narrative_temporal_nodes",
+      "narrative_temporal_constraints",
+      "narrative_author_orders",
+      "project_snapshot_aux",
+    ]) {
+      sqlite.exec(tables[name]!.createSql);
+    }
+    sqlite.exec(`
+      CREATE TABLE codex_entries (id TEXT, project_id TEXT, name TEXT, version INTEGER);
+      INSERT INTO events (id, project_id, title, start_time, start_granularity, date_origin)
+        VALUES ('e1', 'p1', 'dated-event', 5, 'day', 'app-provisional');
+      INSERT INTO project_snapshot_aux (snapshot_id, scope, payload_json)
+        VALUES ('snapshot', 'events', '{"rows":[{"id":"e1","date_origin":"app-provisional"}]}');
+      INSERT INTO narrative_author_orders
+        (order_id, project_id, before_kind, before_id, after_kind, after_id, semantic_key, created_at)
+        VALUES ('private-order', 'p1', 'event', 'e1', 'scene', 's1', 'private-key', 't');
+      INSERT INTO narrative_temporal_nodes
+        (id, project_id, subject_kind, subject_json, semantic_key, fingerprint, created_at, updated_at)
+        VALUES ('private-left', 'p1', 'scene', '{"sceneId":"s2"}', 'private-a', 'a', 't', 't'),
+               ('private-right', 'p1', 'event', '{"eventId":"e1"}', 'private-b', 'b', 't', 't');
+      INSERT INTO narrative_temporal_constraints
+        (id, project_id, kind, authority, strictness, semantic_key, fingerprint, payload_json, created_at, updated_at)
+        VALUES ('private-constraint', 'p1', 'interval-relation', 'user-confirmed', 'hard', 'private-before', 'c',
+          '{"leftNodeId":"private-left","relation":"before","rightNodeId":"private-right"}', 't', 't');
+    `);
+    const client: CoreReadDbClient = async (sql, params) => {
+      expect(checkReadSql(sql, MAIN_READ_TABLE_SET).ok).toBe(true);
+      const rows = sqlite.prepare(sql).all(...(params as never[]));
+      return { rows: rows.map((row) => Object.values(row)) };
+    };
+    const m = makeMain(client, turnOf("p1", ROWS, "s3"));
+    const events = await m.ctx.chronicle.getEvents("p1");
+    expect(events[0]).not.toHaveProperty("dateOrigin");
+    for (const result of [
+      events,
+      await m.executors.list_events({}),
+      await m.executors.get_event_detail({ eventId: "e1" }),
+    ]) {
+      const output = JSON.stringify(result);
+      expect(output).toContain("dated-event");
+      expect(output).not.toMatch(
+        /date_origin|dateOrigin|app-provisional|narrative_author_orders|narrative_temporal_constraints|project_snapshot_aux|private-|undetermined|user-confirmed/u,
+      );
+    }
+  } finally {
+    sqlite.close();
+  }
+});
 
 describe("the turn's tree state", () => {
   it("is one fixed object: the turn's project, the nodes of the turn's tree select (same reference each time), the turn's current scene", () => {

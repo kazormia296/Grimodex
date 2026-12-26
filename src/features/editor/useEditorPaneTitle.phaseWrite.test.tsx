@@ -27,6 +27,7 @@ import {
   type CodexSqliteFixture,
 } from "@/test-utils/__fixtures__/codexSqliteFixture";
 import { useEditorPaneTitle } from "./useEditorPaneTitle";
+import { captureEntryCopy } from "@/features/codex/entryCopySources";
 
 const PROJECT = "project-phase-title-write";
 const ENTRY = "entry-1";
@@ -133,6 +134,32 @@ describe("段階表示の題名の保存", () => {
     } finally {
       unregisterPersistedBindingHandler(key, peer, handler);
     }
+  });
+
+  it("題名の保存が通らない間は、打った名前が保存前の行と違う", async () => {
+    await useCodexStore.getState().loadEntries();
+    const view = renderPhaseTitle("A");
+    const previousUpdate = useCodexStore.getState().update;
+    useCodexStore.setState({
+      update: vi.fn(async () => ({ persisted: false, version: 0 })),
+    });
+    act(() => view.result.current.handleTitleEditStart());
+    act(() => view.result.current.setTitleDraft("新しい名前"));
+    await act(async () => {
+      await view.result.current.handleTitleSave().catch(() => undefined);
+    });
+    const row = useCodexStore
+      .getState()
+      .entries.find((entry) => entry.id === ENTRY)!;
+    const differs = async () => {
+      const copy = captureEntryCopy(ENTRY);
+      await copy.flush(async () => undefined);
+      return copy.differs(row);
+    };
+    await expect(differs()).resolves.toBe(true);
+    act(() => view.result.current.handleTitleCancel());
+    await expect(differs()).resolves.toBe(false);
+    useCodexStore.setState({ update: previousUpdate });
   });
 
   it("読み直しに失敗したら、保存せず、既存の失敗の表示を出す", async () => {

@@ -63,11 +63,11 @@ const fn read_open(name: &'static str) -> ProfileEgressTable {
     }
 }
 
-/// The table ledger: `closed` and `read-open` tables, enumerated by
+/// The table ledger: 53 `closed` and 58 `read-open` tables, enumerated by
 /// name (never by prefix).  FTS shadow tables carry the class of their
 /// content table because they hold the same plaintext.
 pub const PROFILE_EGRESS_TABLES: &[ProfileEgressTable] = &[
-    // closed
+    // closed (53)
     closed("agent_run_interactions"),
     closed("agent_runs"),
     closed("chronicle_date_migration_events"),
@@ -75,6 +75,7 @@ pub const PROFILE_EGRESS_TABLES: &[ProfileEgressTable] = &[
     closed(grimodex_core::codex_state_storage::CODEX_STATE_CHANGES),
     closed("narrative_apply_commits"),
     closed("narrative_apply_operations"),
+    closed("narrative_author_orders"),
     closed("narrative_codex_context_texts"),
     closed("narrative_codex_context_clear_marks"),
     closed("narrative_commit_journals"),
@@ -303,7 +304,7 @@ mod tests {
             .map(|table| table.name)
             .collect::<BTreeSet<_>>();
         assert_eq!(all.len(), PROFILE_EGRESS_TABLES.len(), "duplicate table");
-        assert_eq!(PROFILE_EGRESS_TABLES.len(), 110);
+        assert_eq!(PROFILE_EGRESS_TABLES.len(), 111);
         // K3/2 "表の台帳" plus the six closed MP-7 tables (32), plus the five
         // closed ERM tables (SCHEMA 48 / DR-M3-39; typed readers/writers only,
         // author-approved new storage), plus the CED/1 migration ledger and the
@@ -312,7 +313,7 @@ mod tests {
         // v54 の構造の健全性、v56 の状態履歴と写しで closed に各 2 表を追加。
         // v57 では Codex 文脈の文と消去の印も closed に分類する。
         // ゴミ箱の控えと対応表、保留も閉じた区分に含める。
-        assert_eq!(names_of(ProfileEgressTableClass::Closed).len(), 52);
+        assert_eq!(names_of(ProfileEgressTableClass::Closed).len(), 53);
         assert_eq!(names_of(ProfileEgressTableClass::ReadOpen).len(), 58);
         for table in PROFILE_EGRESS_TABLES {
             assert_eq!(table.name, table.name.to_ascii_lowercase());
@@ -335,6 +336,7 @@ mod tests {
             "identity_lineage_reference_assignments",
             "narrative_apply_commits",
             "narrative_apply_operations",
+            "narrative_author_orders",
             "narrative_codex_context_texts",
             "narrative_codex_context_clear_marks",
             "narrative_commit_journals",
@@ -492,7 +494,7 @@ mod tests {
     fn status_policy_is_version_three_with_three_separate_sets() {
         let policy = sql_policy_for_status();
         assert_eq!(policy.version, 3);
-        assert_eq!(policy.closed_tables.len(), 52);
+        assert_eq!(policy.closed_tables.len(), 53);
         assert_eq!(policy.read_open_tables.len(), 58);
         assert_eq!(policy.read_open_columns.len(), 2);
         let closed = policy.closed_tables.iter().collect::<BTreeSet<_>>();

@@ -66,6 +66,19 @@ function entries(backend, workspace) {
       backend.nir1EvidenceQualify(
         ...withIdentity(["owner-1", "navigation-1"], identity),
       ),
+    nir1_entity_relation_bulk_review_list: (identity) =>
+      backend.nir1EntityRelationBulkReviewList(
+        ...withIdentity(
+          [
+            workspaceRequest(workspace, {
+              projectId: "no-project",
+              cursor: null,
+              limit: 1,
+            }),
+          ],
+          identity,
+        ),
+      ),
     nir1_entity_relation_revision_read: (identity) =>
       backend.nir1EntityRelationRevisionRead(
         ...withIdentity(
@@ -183,6 +196,7 @@ const COMMANDS = [
   "related_scenes_continue",
   "related_scenes_graph_continue",
   "nir1_evidence_qualify",
+  "nir1_entity_relation_bulk_review_list",
   "nir1_entity_relation_revision_read",
   "nir1_entity_relation_approved_codex_filter",
   "nir1_entity_relation_revision_read_current",
@@ -434,6 +448,45 @@ test("restricted: a workspace switch revokes the identity before the next call",
         ),
         DENIED,
         command,
+      );
+    }
+  } finally {
+    await rig.close();
+  }
+});
+
+test("relation review pages require exact fields and the active workspace", async () => {
+  const rig = await restrictedRig("review-page");
+  try {
+    const other = join(rig.root, "other");
+    mkdirSync(other);
+    const request = workspaceRequest(rig.workspace, {
+      projectId: "default-project",
+      cursor: null,
+      limit: 50,
+    });
+    await assert.rejects(
+      rig.backend.nir1EntityRelationBulkReviewList(
+        workspaceRequest(rig.workspace, {
+          projectId: "default-project",
+          limit: 1,
+        }),
+        rig.wire,
+      ),
+    );
+    for (const override of [
+      { extra: true },
+      { projectId: " " },
+      { cursor: "" },
+      { limit: 0 },
+      { limit: 51 },
+      { expectedWorkspacePath: other },
+    ]) {
+      await assert.rejects(
+        rig.backend.nir1EntityRelationBulkReviewList(
+          { ...request, ...override },
+          rig.wire,
+        ),
       );
     }
   } finally {

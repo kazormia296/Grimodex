@@ -1,5 +1,12 @@
 // @vitest-environment happy-dom
 import { type ComponentProps, useState } from "react";
+import { summaryDraftFromPlain, summaryDraftFromStored } from "./summaryDraft";
+import {
+  appendSummary,
+  replaceSummary,
+  summaryText,
+  undoSummary,
+} from "./summaryField.testSupport";
 import {
   afterEach,
   beforeEach,
@@ -245,10 +252,9 @@ const markedSummary = JSON.stringify({
   ],
 });
 
-function editAndRevert(field: HTMLTextAreaElement) {
-  const initial = field.value;
-  fireEvent.change(field, { target: { value: `${initial}甲` } });
-  fireEvent.change(field, { target: { value: initial } });
+function editAndRevert(field: HTMLElement) {
+  appendSummary(field, "甲");
+  undoSummary(field);
 }
 
 const workspace = { path: "/a", openRevision: 1 };
@@ -256,7 +262,15 @@ const summaryOwner = { projectId: entry.projectId, workspace };
 function DetailsTab(
   props: Omit<ComponentProps<typeof DetailFields>, "summaryOwner">,
 ) {
-  return <DetailFields {...props} summaryOwner={summaryOwner} />;
+  return (
+    <DetailFields
+      {...props}
+      summaryOwner={summaryOwner}
+      onGeneratedSummary={(value) =>
+        props.onSummaryChange(summaryDraftFromPlain(value))
+      }
+    />
+  );
 }
 
 function renderSummary(row: CodexEntry, text: string, readOnly = false) {
@@ -341,7 +355,7 @@ describe("DetailsTab Base の概要生成", () => {
     "詳細欄で空の文書を開いても生成ボタンとヒントを出さない (readOnly=%s)",
     (readOnly) => {
       renderSummary(base, "", readOnly);
-      expect(screen.getByTestId("codex-detail-summary")).toHaveValue("");
+      expect(summaryText(screen.getByTestId("codex-detail-summary"))).toBe("");
       expect(screen.queryByTestId(buttonId)).toBeNull();
       expect(screen.queryByText(hint())).toBeNull();
     },
@@ -350,8 +364,8 @@ describe("DetailsTab Base の概要生成", () => {
   it("文のある概要を消すとすぐ生成ボタンとヒントを出す", () => {
     renderSummary(base, "概要");
     const field = screen.getByTestId("codex-detail-summary");
-    expect(field).toHaveValue("概要");
-    fireEvent.change(field, { target: { value: "" } });
+    expect(summaryText(field)).toBe("概要");
+    replaceSummary(field, "");
     discardAllAutoSaves();
     expect(screen.getByTestId(buttonId)).toBeEnabled();
     expect(screen.getByText(hint())).toBeVisible();
@@ -373,14 +387,13 @@ describe("DetailsTab Base の概要生成", () => {
       );
       rerender(<CodexDetailContent {...props} center="none" />);
       expect(await screen.findByText(content)).toBeVisible();
-      expect(screen.getByTestId("codex-detail-summary")).toHaveValue("");
+      expect(summaryText(screen.getByTestId("codex-detail-summary"))).toBe("");
       expect.soft(screen.queryAllByTestId(buttonId)).toHaveLength(count);
       expect.soft(screen.queryAllByText(hint())).toHaveLength(count);
     },
   );
 
-  // 出典の保持は保存側。それまでは文書形の概要を打って戻すと出典が落ちる（利用者が了承した制限、問245）
-  it("Base の入力を保存前に戻すと表示した平文を 1 回送る", async ({
+  it("Base の入力を保存前に戻すと出典を残した正規形を 1 回送る", async ({
     onTestFinished,
   }) => {
     const { updateText } = useCodexStore.getState();
@@ -396,17 +409,15 @@ describe("DetailsTab Base の概要生成", () => {
         onDelete={vi.fn()}
       />,
     );
-    const field = screen.getByTestId<HTMLTextAreaElement>(
-      "codex-detail-summary",
-    );
+    const field = screen.getByTestId("codex-detail-summary");
     editAndRevert(field);
     await act(async () => {
       await flushAllAutoSaves();
     });
-    expect(field).toHaveValue('{"type":"doc"}');
+    expect(summaryText(field)).toBe('{"type":"doc"}');
     expect(write).toHaveBeenCalledExactlyOnceWith(
       entry.id,
-      { summary: '{"type":"doc"}' },
+      { summary: summaryDraftFromStored(markedSummary) },
       expect.anything(),
     );
   });
@@ -597,7 +608,9 @@ describe("DetailsTab Base の概要生成", () => {
     render(<Tab />);
     fireEvent.click(screen.getByTestId(buttonId));
     await waitFor(() =>
-      expect(screen.getByTestId("codex-detail-summary")).toHaveValue("概要"),
+      expect(summaryText(screen.getByTestId("codex-detail-summary"))).toBe(
+        "概要",
+      ),
     );
   });
 
@@ -611,9 +624,9 @@ describe("DetailsTab Base の概要生成", () => {
     render(<Tab />);
     fireEvent.click(screen.getByTestId(buttonId));
     const summary = screen.getByTestId("codex-detail-summary");
-    fireEvent.change(summary, { target: { value: "手入力" } });
+    replaceSummary(summary, "手入力");
     expect(screen.queryByTestId(buttonId)).toBeNull();
-    fireEvent.change(summary, { target: { value: "" } });
+    replaceSummary(summary, "");
     const button = screen.getByTestId(buttonId);
     expect(button).toBeDisabled();
     fireEvent.click(button);
@@ -672,7 +685,9 @@ describe("DetailsTab Phase preview", () => {
     );
     setCurrentWorkspaceIdentity({ path: "/b", openRevision: 2 });
     fireEvent.click(screen.getByTestId("codex-generate-summary"));
-    await waitFor(() => expect(onSummaryChange).toHaveBeenCalledWith("概要"));
+    await waitFor(() =>
+      expect(onSummaryChange).toHaveBeenCalledWith(summaryDocFromPlain("概要")),
+    );
     expect(generate).toHaveBeenCalledWith(
       entry.name,
       "本文",
@@ -955,7 +970,7 @@ describe("DetailsTab Phase preview", () => {
       <DetailsTab
         entry={{ ...entry, summary: summaryDocFromPlain(plain) }}
         draftContextModeRef={{ current: entry.contextMode }}
-        summary={plain}
+        summary={summaryDraftFromPlain(plain)}
         onSummaryChange={vi.fn()}
         onContentChange={vi.fn()}
       />,
