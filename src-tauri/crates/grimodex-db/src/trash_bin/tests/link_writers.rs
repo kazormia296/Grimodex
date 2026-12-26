@@ -556,3 +556,46 @@ fn 別の作品を消した後の復元でも削除後の編集の往復で戻�
     assert_eq!(participants(&db)?, new_id);
     Ok(())
 }
+
+/// 形の違う行を 1 行置いて復元し、本文と参加が戻り、その行はそのままであることを確かめる。
+fn restore_beside_row(kind: &str, raw: &str) -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SETUP)?;
+    edit_participants(&db, &["x"])?;
+    let receipt = capture(&db, "codex-entry", "x")?;
+    delete_entry(&db)?;
+    record_codex(&db, &receipt)?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO undo_journal(id,project_id,surface,entity_kind,entity_id,op_kind,
+               before_json,after_json,base_version,result_version)
+             VALUES('odd','default-project','manual',?1,'e','update',?2,?2,0,0)",
+            [kind, raw],
+        )?;
+        Ok(())
+    })?;
+
+    let result = restore(&db, restore_request("item"))?;
+    let new_id = result.new_id;
+    let body = format!("SELECT count(*) FROM codex_entries WHERE id='{new_id}'");
+    assert_eq!(one::<i64>(&db, &body)?, 1, "{kind} {raw}");
+    assert_eq!(participants(&db)?, new_id, "{kind} {raw}");
+    let kept: String = one(
+        &db,
+        "SELECT before_json || after_json FROM undo_journal WHERE id='odd'",
+    )?;
+    assert_eq!(kept, format!("{raw}{raw}"));
+    Ok(())
+}
+
+#[test]
+fn 出来事の履歴に配列や文字列の行があっても本文と参加を復元する() -> anyhow::Result<()> {
+    restore_beside_row("event", "[1]")?;
+    restore_beside_row("event", "\"文字\"")
+}
+
+#[test]
+fn 一括編集の履歴に配列や文字列の行があっても本文と参加を復元する() -> anyhow::Result<()> {
+    restore_beside_row("chronicle_bulk", "[1]")?;
+    restore_beside_row("chronicle_bulk", "\"文字\"")
+}

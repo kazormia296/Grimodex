@@ -101,7 +101,7 @@ fn patch_bulk(
 ) -> [bool; 2] {
     let [before, after] = sides.each_mut().map(|side| {
         side.as_mut()
-            .and_then(|side| side["events"].as_array_mut())
+            .and_then(|side| side.get_mut("events")?.as_array_mut())
             .into_iter()
             .flatten()
             .find(|state| state["eventId"] == event)
@@ -133,7 +133,8 @@ fn patch(
                         .is_some_and(|rows| rows.iter().any(names))
                 });
             for (side, changed) in sides.into_iter().zip(&mut changed) {
-                let Some(rows) = side.and_then(|side| side["participants"].as_array_mut()) else {
+                let Some(rows) = side.and_then(|side| side.get_mut("participants")?.as_array_mut())
+                else {
                     continue;
                 };
                 for who in rows
