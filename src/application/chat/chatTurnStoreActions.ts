@@ -62,6 +62,7 @@ import {
   streamAssistantMetadata,
   sendableHistory,
   turnErrorText,
+  failedReplyMetadata,
   replaceReplyRow,
   userRowApi,
   withTurnRows,
@@ -1930,21 +1931,20 @@ export function createChatTurnStoreActions(
               if (turnStreamCleanup) {
                 turnRuntime.clearStreamCleanupIf(turnStreamCleanup);
               }
-              if (sendControl.transport === "codex-app-server") {
-                const runtimeMetadata = {
-                  runtime: "codex-app-server",
-                  runtime_error: message,
-                  ...(codexThreadId ? { codex_thread_id: codexThreadId } : {}),
-                  ...(codexTurnId ? { codex_turn_id: codexTurnId } : {}),
-                };
+              // 画面に残る途中の返答へ印を付ける。印があれば、次の再生成や送信で
+              // この返答だけが依頼文なしで AI に届くことはない。
+              const failed = failedReplyMetadata(
+                sendControl.transport,
+                reusesUserRow,
+                message,
+                { threadId: codexThreadId, turnId: codexTurnId },
+              );
+              if (failed) {
                 set((s) => ({
-                  messages: s.messages.map((messageItem) =>
-                    messageItem.id === assistantMsg.id
-                      ? {
-                          ...messageItem,
-                          metadata: JSON.stringify(runtimeMetadata),
-                        }
-                      : messageItem,
+                  messages: s.messages.map((item) =>
+                    item.id === assistantMsg.id
+                      ? { ...item, metadata: failed }
+                      : item,
                   ),
                 }));
               }

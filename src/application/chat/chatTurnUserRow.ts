@@ -68,6 +68,26 @@ export function retryOptions<T extends object>(
     : options;
 }
 
+/**
+ * 失敗した回の返答の行の metadata。Codex App の回と、元の user 行を使う回に付ける
+ * （それ以外は null）。`runtime_error` の行は、直前が user でなければ送る履歴に入らない。
+ */
+export function failedReplyMetadata(
+  transport: string,
+  reusesUserRow: boolean,
+  message: string,
+  codex: { threadId?: string; turnId?: string },
+): string | null {
+  const isCodex = transport === "codex-app-server";
+  if (!isCodex && !reusesUserRow) return null;
+  return JSON.stringify({
+    ...(isCodex ? { runtime: "codex-app-server" } : {}),
+    runtime_error: message,
+    ...(codex.threadId ? { codex_thread_id: codex.threadId } : {}),
+    ...(codex.turnId ? { codex_turn_id: codex.turnId } : {}),
+  });
+}
+
 /** 置き換えた返答の位置へ、新しい返答の行を移す。 */
 export function replaceReplyRow(
   rows: readonly ChatMessage[],

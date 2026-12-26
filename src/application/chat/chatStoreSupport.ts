@@ -176,6 +176,7 @@ export {
 
 export { isTruncatedStopReason };
 export {
+  failedReplyMetadata,
   mentionedScenesMetadata,
   replaceReplyRow,
   retryOptions,

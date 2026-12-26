@@ -512,6 +512,53 @@ describe("再生成は元の user 行を使い続ける", () => {
     ]);
   });
 
+  it.each([
+    ["openai", "再生成"],
+    ["openai", "送信"],
+    ["cli", "再生成"],
+    ["cli", "送信"],
+  ])(
+    "返答の途中の失敗の行に印が付き、次の本文に入らない（%s の%s）",
+    async (provider, next) => {
+      const f = await fixture();
+      if (provider === "cli") {
+        f.useAiSettingsStore.setState({
+          settings: {
+            ...f.useAiSettingsStore.getState().settings,
+            provider: "cli",
+            model: "",
+            cli: { kind: "claude", binaryPath: "", model: "" },
+          },
+        });
+      }
+      await f.send("依頼文A");
+      await f.waitDb(["user:依頼文A", "assistant:返答1"]);
+      llm.next.push((callbacks) => {
+        (callbacks as Callbacks).onTextDelta("途中まで");
+        (callbacks as Callbacks).onError("boom");
+      });
+      await f.regenerate(f.replyTo("依頼文A").id);
+      const partial = (f.chat().messages as any[]).find(
+        (m) => m.content === "途中まで",
+      );
+      if (next === "再生成") await f.regenerate(f.replyTo("依頼文A").id);
+      else await f.send("依頼文B");
+
+      expect(llm.calls).toHaveLength(3);
+      const payload = llm.calls.at(-1);
+      expect(occurrences(payload, "途中まで")).toBe(0);
+      expect(occurrences(payload, "依頼文A")).toBe(1);
+      if (provider === "openai") {
+        expect(
+          payload?.map((m) => m.role).filter((role) => role !== "system"),
+        ).toEqual(next === "再生成" ? ["user"] : ["user", "assistant", "user"]);
+      }
+      expect(JSON.parse(partial.metadata ?? "null")).toEqual({
+        runtime_error: "boom",
+      });
+    },
+  );
+
   it("自動の送り直しでも user 行は 1 つ", async () => {
     const f = await fixture();
     await f.send("依頼文A");
