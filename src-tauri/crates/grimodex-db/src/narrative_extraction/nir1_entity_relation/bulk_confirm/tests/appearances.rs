@@ -165,8 +165,11 @@ fn ambiguity_yields_to_other_reasons() -> Result<()> {
     body(&db, "Bob", false, 8 * 1024 * 1024 + 1)?;
     assert_eq!(row(&db)?["initialSceneReason"], "bodyLimit");
 
-    sql(&db, "UPDATE codex_entries SET aliases='not-json' WHERE id='nir1-bob';
-        UPDATE codex_entries SET name='Bob', aliases=NULL WHERE id='other-bob';")?;
+    sql(
+        &db,
+        "UPDATE codex_entries SET aliases='not-json' WHERE id='nir1-bob';
+        UPDATE codex_entries SET name='Bob', aliases=NULL WHERE id='other-bob';",
+    )?;
     body(&db, "Bob", false, 0)?;
     assert_eq!(row(&db)?["initialSceneReason"], "missingNameRecord");
     Ok(())
