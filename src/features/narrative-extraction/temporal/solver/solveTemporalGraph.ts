@@ -10,7 +10,11 @@ import { calendarConstraintPass } from "./calendarConstraintPass";
 
 export interface SolveTemporalGraphOptions {
   readonly weekLengthDays?: number | null;
+  readonly recentlyTouchedConstraintIds?: readonly string[];
+  readonly maxConflictIterations?: number;
 }
+
+const DEFAULT_MAX_CONFLICT_ITERATIONS = 8;
 
 function weekLengthFromGraph(graph: TemporalConstraintGraph): number | null {
   const names = graph.calendar?.weekdayNames;
@@ -140,6 +144,7 @@ function solveOnce(
   graph: TemporalConstraintGraph,
   includeSoft: boolean,
   weekLengthDays: number | null,
+  priorityConstraintIds: readonly string[] = [],
 ): {
   resolutions: ResolvedTemporalNode[];
   conflicts: TemporalSolverResult["conflicts"];
@@ -154,6 +159,7 @@ function solveOnce(
   const compiled = compileConstraints(graph.nodes, pass.expanded, {
     weekLengthDays,
     includeSoft,
+    priorityConstraintIds,
   });
   const propagated = propagateDomains({
     variables: compiled.variables,
@@ -240,6 +246,19 @@ function solveOnce(
   };
 }
 
+function constraintNodeIds(constraint: TemporalConstraint): TemporalNodeId[] {
+  switch (constraint.kind) {
+    case "absolute-window":
+    case "duration":
+    case "symbolic":
+      return [constraint.nodeId];
+    case "relative-offset":
+      return [constraint.left.nodeId, constraint.right.nodeId];
+    case "interval-relation":
+      return [constraint.leftNodeId, constraint.rightNodeId];
+  }
+}
+
 function involvesNode(
   constraint: TemporalConstraint,
   nodeIds: readonly TemporalNodeId[],
@@ -272,7 +291,126 @@ export function solveTemporalGraph(
       ? options.weekLengthDays
       : weekLengthFromGraph(graph);
 
-  const hard = solveOnce(graph, false, weekLengthDays);
+  const hardConstraints = [...graph.constraints];
+  const conflicts: TemporalSolverResult["conflicts"][number][] = [];
+  const requestedIterations = options.maxConflictIterations;
+  const maxIterations = Math.min(
+    graph.constraints.length,
+    Number.isFinite(requestedIterations)
+      ? Math.max(1, Math.floor(requestedIterations!))
+      : DEFAULT_MAX_CONFLICT_ITERATIONS,
+  );
+  let hard: ReturnType<typeof solveOnce>;
+  const touched = new Set(options.recentlyTouchedConstraintIds ?? []);
+  if (touched.size > 0) {
+    const connectedNodes = new Set<TemporalNodeId>();
+    let changed = true;
+    for (const constraint of hardConstraints) {
+      if (touched.has(constraint.id)) {
+        for (const id of constraintNodeIds(constraint)) connectedNodes.add(id);
+      }
+    }
+    while (changed) {
+      changed = false;
+      for (const constraint of hardConstraints) {
+        const ids = constraintNodeIds(constraint);
+        if (ids.some((id) => connectedNodes.has(id))) {
+          for (const id of ids) {
+            if (!connectedNodes.has(id)) {
+              connectedNodes.add(id);
+              changed = true;
+            }
+          }
+        }
+      }
+    }
+    const prioritizedConstraints = hardConstraints.filter((constraint) =>
+      touched.has(constraint.id),
+    );
+    if (prioritizedConstraints.length > 0) {
+      const componentConstraints = hardConstraints.filter((constraint) =>
+        constraintNodeIds(constraint).some((id) => connectedNodes.has(id)),
+      );
+      hard = solveOnce(
+        { ...graph, constraints: componentConstraints },
+        false,
+        weekLengthDays,
+        options.recentlyTouchedConstraintIds,
+      );
+      if (!hard.ok) {
+        conflicts.push(...hard.conflicts);
+        const ids = new Set(
+          hard.conflicts.flatMap((conflict) => conflict.constraintIds),
+        );
+        hardConstraints.splice(
+          0,
+          hardConstraints.length,
+          ...hardConstraints.filter((c) => !ids.has(c.id)),
+        );
+        hard = solveOnce(
+          { ...graph, constraints: hardConstraints },
+          false,
+          weekLengthDays,
+        );
+      } else {
+        hard = solveOnce(
+          { ...graph, constraints: hardConstraints },
+          false,
+          weekLengthDays,
+        );
+      }
+    } else {
+      hard = solveOnce(
+        { ...graph, constraints: hardConstraints },
+        false,
+        weekLengthDays,
+      );
+    }
+  } else {
+    hard = solveOnce(
+      { ...graph, constraints: hardConstraints },
+      false,
+      weekLengthDays,
+    );
+  }
+  while (!hard.ok && conflicts.length < maxIterations) {
+    conflicts.push(...hard.conflicts);
+    const conflictingIds = new Set(
+      hard.conflicts.flatMap((c) => c.constraintIds),
+    );
+    const nextConstraints = hardConstraints.filter(
+      (c) => !conflictingIds.has(c.id),
+    );
+    if (nextConstraints.length === hardConstraints.length) break;
+    hardConstraints.splice(0, hardConstraints.length, ...nextConstraints);
+    hard = solveOnce(
+      { ...graph, constraints: hardConstraints },
+      false,
+      weekLengthDays,
+      options.recentlyTouchedConstraintIds,
+    );
+  }
+  const hasMoreConflicts = !hard.ok;
+  const contradictoryNodes = new Set(
+    conflicts.flatMap((conflict) => conflict.nodeIds),
+  );
+  if (contradictoryNodes.size > 0) {
+    hard = {
+      ...hard,
+      resolutions: hard.resolutions.map((resolution) =>
+        contradictoryNodes.has(resolution.nodeId)
+          ? {
+              ...resolution,
+              resolution: "contradictory",
+              actualStart: { earliest: null, latest: null },
+              actualEnd: null,
+              duration: null,
+              uncertaintyReason: ["conflict"],
+            }
+          : resolution,
+      ),
+    };
+  }
   const soft = solveOnce(graph, true, weekLengthDays);
 
   const softIds = graph.constraints
@@ -292,7 +430,8 @@ export function solveTemporalGraph(
     hardResolution: hard.resolutions,
     suggestedResolution: soft.resolutions,
     violatedSoftConstraintIds,
-    conflicts: hard.conflicts,
+    conflicts,
+    hasMoreConflicts,
   };
 }
 
