@@ -410,6 +410,51 @@ fn full_migration_preserves_aggregate_payoff_with_explicit_key() -> anyhow::Resu
 }
 
 #[test]
+fn foreshadow_aggregate_rejects_multiple_primary_payoffs() {
+    let db = migrated_db();
+    seed_scene(&db, "scene-1", "Scene One");
+    seed_scene(&db, "scene-2", "Scene Two");
+    let mut create = aggregate_create("fs-multiple-primary", "foreshadow-thread:multiple-primary");
+    let mut second = create["payoffs"][0].clone();
+    second["payoffId"] = json!("po-2");
+    second["sceneId"] = json!("scene-1");
+    create["payoffs"].as_array_mut().unwrap().push(second);
+
+    let items = [("foreshadow.aggregate.create", create)];
+    let pairs = seed_approved_proposals(&db, "run-fs-multiple-primary", "set-fs-multiple-primary", &items);
+    let err = {
+        enable_manual_apply(&db);
+        let prepare = build_prepare(
+            "req-fs-multiple-primary",
+            "digest-fs-multiple-primary",
+            "set-fs-multiple-primary",
+            "run-fs-multiple-primary",
+            zip_ops(&pairs, &items),
+        );
+        let prepared = narrative_extraction::narrative_extraction_prepare_commit(&db, prepare)
+            .expect("prepare");
+        narrative_extraction::narrative_extraction_apply_commit(
+            &db,
+            ApplyCommitPayload {
+                project_id: "project-1".to_string(),
+                prepared_commit_id: prepared["preparedCommitId"].as_str().unwrap().to_string(),
+                request_id: "req-fs-multiple-primary".to_string(),
+                session_id: "sess-foreshadow".to_string(),
+                expected_version: prepared["version"].as_i64(),
+            },
+        )
+        .expect_err("multiple primary payoffs should be rejected")
+    };
+    assert!(err.to_string().contains("foreshadow aggregate has multiple primary payoffs"));
+    db.with_conn(|conn| {
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM foreshadows", [], |r| r.get(0))?;
+        assert_eq!(count, 0);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn payoff_failure_rolls_back_foreshadow_root() {
     let db = migrated_db();
     seed_scene(&db, "scene-1", "Scene One");

@@ -330,6 +330,10 @@ fn validate_items(
         !setups.is_empty() || !payoffs.is_empty(),
         "foreshadow aggregate requires at least one setup or payoff"
     );
+    anyhow::ensure!(
+        payoffs.iter().filter(|payoff| payoff.primary).count() <= 1,
+        "foreshadow aggregate has multiple primary payoffs"
+    );
 
     for setup in setups {
         anyhow::ensure!(
