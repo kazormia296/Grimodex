@@ -143,9 +143,7 @@ impl<'a> Run<'a> {
         // 内容か出典の印が変わる行の版は進み、変わらない行の版は同じ。
         let version = before["version"].as_i64().unwrap();
         let changed = ["content", "summary", "name"].iter().any(|field| before[*field] != target.root[*field])
-            || spans_before != target.spans
-            // 控えに無い列は、復元で空になる。
-            || !before["sourceChatMessageId"].is_null();
+            || spans_before != target.spans;
         if changed {
             assert!(applied);
             assert!(self.version() > version, "{} <= {version}", self.version());
@@ -156,6 +154,8 @@ impl<'a> Run<'a> {
             assert_eq!(root[field], target.root[field], "{field}");
         }
         assert_eq!(self.spans(), target.spans);
+        // 今ある項目の会話への結び付きは、今の値のまま。
+        assert_eq!(root["sourceChatMessageId"], before["sourceChatMessageId"]);
     }
 
     fn ai(&self, id: &str, time: &str, fields: Value) -> Value {

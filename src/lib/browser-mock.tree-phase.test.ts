@@ -73,6 +73,247 @@ describe("browser mock typed Tree writes", () => {
 
   afterEach(() => mock.close());
 
+  it("印への直接操作だけで同じ作品の同じ URI の行・設定・履歴をまとめて確定する", async () => {
+    const projectId = "default-project";
+    const root = "external-root://A%_/";
+    const now = "2026-12-24T01:00:00.000Z";
+    await mock.invoke("db_execute_batch", {
+      statements: [
+        {
+          sql: `INSERT INTO project_settings(project_id,key,value) VALUES (?, 'external.roots', ?)`,
+          params: [projectId, "[]"],
+          method: "run",
+        },
+        {
+          sql: `INSERT INTO tree_nodes(id,project_id,node_type,source_uri,source_mtime,archived_at,updated_at,sort_order) VALUES
+            ('mark',?1,'folder',?2,'t',NULL,?5,'a0'), ('old',?1,'scene',?3,'t','a',?5,'page.md'),
+            ('other',?1,'folder',?4,'t',NULL,?5,'z0')`,
+          params: [
+            projectId,
+            `${root}.mount`,
+            `${root}%_.md`,
+            "external-root://AB/.mount",
+            now,
+          ],
+          method: "run",
+        },
+      ],
+    });
+    const patch = { sourceUri: null, sourceMtime: null, archivedAt: null };
+    const request = {
+      projectId,
+      requestId: "detach",
+      origin: "human",
+      authorityRoute: "human-direct",
+      nodeId: "mark",
+      updatedAt: now,
+      bumpVersion: false,
+      patch,
+    };
+    const send = (extra = {}) =>
+      mock.invoke("tree_node_patch", { payload: { ...request, ...extra } });
+    await mock.invoke("editor_sticky_create", {
+      payload: { projectId, id: "memo", documentKey: "tree:file:old" },
+    });
+    const stickies = (documentKey: string) =>
+      mock.invoke("editor_sticky_list", { projectId, documentKey });
+    await expect(send()).rejects.toThrow("Mount not registered");
+    expect(await stickies("tree:file:old")).toMatchObject([{ id: "memo" }]);
+    expect(await rows(mock, "SELECT id FROM undo_journal")).toEqual([]);
+    expect(await rows(mock, "SELECT id FROM change_events")).toEqual([]);
+    await mock.invoke("db_execute", {
+      sql: "UPDATE project_settings SET value=? WHERE project_id=? AND key='external.roots'",
+      params: [JSON.stringify([{ id: "A%_" }, { id: "AB" }]), projectId],
+      method: "run",
+    });
+    const invalid = "Invalid mount detach patch";
+    const notFound = "Mount folder not found";
+    const five = { ...patch, parentId: null, sortOrder: "a5" };
+    const without = (key: keyof typeof five) =>
+      Object.fromEntries(
+        Object.entries(five).filter(([field]) => field !== key),
+      );
+    for (const [extra, message] of [
+      [{ patch: { ...patch, title: "other" } }, invalid],
+      [{ patch: { sourceUri: null } }, invalid],
+      [{ nodeId: "old", patch: { sourceUri: null } }, invalid],
+      [{ patch: five }, invalid],
+      [{ nodeId: "old", patch: { ...five, title: "other" } }, invalid],
+      [{ nodeId: "old", patch: without("parentId") }, invalid],
+      [{ nodeId: "old", patch: without("sortOrder") }, invalid],
+      [{ nodeId: "old", patch: without("archivedAt") }, invalid],
+      [{ nodeId: "old", patch: without("sourceMtime") }, invalid],
+      [{ nodeId: "old", patch: five, bumpVersion: true }, invalid],
+      [{ nodeId: "old", patch: five, baseVersion: 0 }, invalid],
+      [
+        {
+          nodeId: "old",
+          patch: five,
+          origin: "import",
+          authorityRoute: "import-apply",
+        },
+        invalid,
+      ],
+      [{ nodeId: "old" }, notFound],
+    ] as const) {
+      await expect(send(extra)).rejects.toThrow(message);
+    }
+    await expect(
+      send({ origin: "ai-apply", authorityRoute: "interactive-agent-command" }),
+    ).rejects.toThrow();
+    const response = await send();
+    expect(await send()).toEqual(response);
+    expect(await stickies("tree:file:old")).toEqual([]);
+    expect(await stickies("tree:database:old")).toMatchObject([{ id: "memo" }]);
+    expect(
+      await rows(
+        mock,
+        "SELECT id FROM tree_nodes WHERE source_uri IS NULL AND source_mtime IS NULL AND archived_at IS NULL AND id IN ('mark','old') ORDER BY id",
+      ),
+    ).toEqual([{ id: "mark" }, { id: "old" }]);
+    expect(
+      await rows(
+        mock,
+        "SELECT updated_at, sort_order FROM tree_nodes WHERE id='old'",
+      ),
+    ).toEqual([
+      { updated_at: "2026-12-24T01:00:00.000000001Z", sort_order: "a1" },
+    ]);
+    expect(
+      await rows(mock, "SELECT source_uri FROM tree_nodes WHERE id='other'"),
+    ).toEqual([{ source_uri: "external-root://AB/.mount" }]);
+    expect(
+      await rows(
+        mock,
+        "SELECT value FROM project_settings WHERE key='external.roots'",
+      ),
+    ).toEqual([{ value: '[{"id":"AB"}]' }]);
+    expect(
+      await rows(
+        mock,
+        `SELECT c.entity_id FROM change_events c JOIN undo_journal j ON j.change_event_uid=c.event_uid
+      JOIN narrative_change_transactions t ON t.source_change_event_uid=c.event_uid WHERE c.op_type='tree.node.patch' ORDER BY c.entity_id`,
+      ),
+    ).toEqual([{ entity_id: "mark" }, { entity_id: "old" }]);
+
+    // 印の章でない行は、配置を足した 5 欄なら通常の書込みになる。
+    await send({
+      requestId: "keep",
+      nodeId: "old",
+      patch: { ...patch, parentId: null, sortOrder: "a5" },
+    });
+    expect(
+      await rows(
+        mock,
+        "SELECT parent_id, sort_order, source_uri, archived_at FROM tree_nodes WHERE id='old'",
+      ),
+    ).toEqual([
+      {
+        parent_id: null,
+        sort_order: "a5",
+        source_uri: null,
+        archived_at: null,
+      },
+    ]);
+  });
+
+  it("moves file stickies on a placement patch and keeps the mount registered", async () => {
+    const projectId = "default-project";
+    const now = "2026-12-24T01:00:00.000Z";
+    const settings = '[{"id":"r1"}]';
+    await mock.invoke("db_execute_batch", {
+      statements: [
+        {
+          sql: `INSERT INTO project_settings(project_id,key,value) VALUES (?, 'external.roots', ?)`,
+          params: [projectId, settings],
+          method: "run",
+        },
+        {
+          sql: `INSERT INTO tree_nodes(id,project_id,node_type,source_uri,source_mtime,archived_at,updated_at,sort_order) VALUES
+            ('kept',?1,'scene','external-root://r1/a.md','t','a',?2,'a.md')`,
+          params: [projectId, now],
+          method: "run",
+        },
+      ],
+    });
+    await mock.invoke("editor_sticky_create", {
+      payload: { projectId, id: "note", documentKey: "tree:file:kept" },
+    });
+    const stickies = (documentKey: string) =>
+      mock.invoke("editor_sticky_list", { projectId, documentKey });
+
+    await mock.invoke("tree_node_patch", {
+      payload: {
+        projectId,
+        requestId: "keep-scene",
+        origin: "human",
+        authorityRoute: "human-direct",
+        nodeId: "kept",
+        updatedAt: now,
+        bumpVersion: false,
+        patch: {
+          parentId: null,
+          sortOrder: "a5",
+          archivedAt: null,
+          sourceUri: null,
+          sourceMtime: null,
+        },
+      },
+    });
+
+    expect(await stickies("tree:file:kept")).toEqual([]);
+    expect(await stickies("tree:database:kept")).toMatchObject([
+      { id: "note" },
+    ]);
+    expect(
+      await rows(
+        mock,
+        "SELECT value FROM project_settings WHERE key='external.roots'",
+      ),
+    ).toEqual([{ value: settings }]);
+  });
+
+  it.each([
+    ["archivedAt", "2026-12-24T01:00:00.000Z"],
+    ["sourceMtime", "t"],
+    ["sourceUri", ""],
+  ])("refuses a %s value in a placement patch", async (field, value) => {
+    const projectId = "default-project";
+    const now = "2026-12-24T01:00:00.000Z";
+    await mock.invoke("db_execute", {
+      sql: `INSERT INTO tree_nodes(id,project_id,node_type,source_uri,source_mtime,archived_at,updated_at,sort_order) VALUES
+        ('kept',?,'scene','external-root://r1/a.md','t','a',?,'a.md')`,
+      params: [projectId, now],
+      method: "run",
+    });
+    const row = () => rows(mock, "SELECT * FROM tree_nodes WHERE id='kept'");
+    const before = await row();
+
+    await expect(
+      mock.invoke("tree_node_patch", {
+        payload: {
+          projectId,
+          requestId: "keep-value",
+          origin: "human",
+          authorityRoute: "human-direct",
+          nodeId: "kept",
+          updatedAt: now,
+          bumpVersion: false,
+          patch: {
+            parentId: null,
+            sortOrder: "a5",
+            archivedAt: null,
+            sourceUri: null,
+            sourceMtime: null,
+            [field]: value,
+          },
+        },
+      }),
+    ).rejects.toThrow("Invalid mount detach patch");
+
+    expect(await row()).toEqual(before);
+  });
+
   it("persists create sortOrder and rejects stale patches before dirty/readback", async () => {
     const created = await mock.invoke<Record<string, unknown>>(
       "tree_node_create",
