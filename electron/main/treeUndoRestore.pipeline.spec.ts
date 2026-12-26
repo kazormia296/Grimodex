@@ -1958,7 +1958,8 @@ describe("ゴミ箱から付箋と未配置ビートを復元する", () => {
           const restored = [];
           for (const id of scenes) {
             const result = await restoreFromTrash(w.projectId, id);
-            expect(result.brokenLinks).toContain("linksNotSaved");
+            // 開示は控えから復元し、控えない紐づけは無い。章が無いことだけを知らせる。
+            expect(result.brokenLinks).toEqual(["folder"]);
             restored.push({
               reveal_scene_id: result.newId,
               author_reveal_scene_id: result.newId,
@@ -2158,7 +2159,7 @@ describe("ゴミ箱から付箋と未配置ビートを復元する", () => {
       pov_character_id: w.codexId,
       location_id: w.codexId,
     });
-    expect(brokenLinks).toEqual(["linksNotSaved"]);
+    expect(brokenLinks).toEqual([]);
     const api = await treeApi();
     await api.updateNode(newId, { title: "変更後" });
     expect((await row(w, newId)).title).toBe("変更後");
@@ -2249,7 +2250,7 @@ describe("ゴミ箱から付箋と未配置ビートを復元する", () => {
       read.mockRestore();
     }
     const { newId, brokenLinks } = await restoreFromTrash(w.projectId, id);
-    expect(brokenLinks).toEqual(["chronicle", "aliases", "linksNotSaved"]);
+    expect(brokenLinks).toEqual(["chronicle", "aliases"]);
     expect(await row(w, newId)).toMatchObject({
       chronicle_start_time: null,
       aliases: "[]",
@@ -2272,7 +2273,7 @@ describe("ゴミ箱から付箋と未配置ビートを復元する", () => {
     }
     expect(await row(w, scene)).toEqual({});
     const { newId, brokenLinks } = await restoreFromTrash(w.projectId, scene);
-    expect(brokenLinks).toEqual(["chronicle", "aliases", "linksNotSaved"]);
+    expect(brokenLinks).toEqual(["chronicle", "aliases"]);
     expect(await row(w, newId)).toMatchObject({
       intent: "狙い",
       chronicle_start_time: null,
@@ -2297,19 +2298,28 @@ describe("ゴミ箱から付箋と未配置ビートを復元する", () => {
     }
     await deleteInTree(w, id);
     const { newId, brokenLinks } = await restoreFromTrash(w.projectId, id);
-    expect(brokenLinks).toEqual(["chronicle", "linksNotSaved"]);
+    expect(brokenLinks).toEqual(["chronicle"]);
     expect(await row(w, newId)).toMatchObject({
       chronicle_start_time: null,
       chronicle_start_granularity: "none",
     });
   });
 
-  it("場面パネルへの復元で紐づけの控えについて一度だけ知らせる", async () => {
+  it("場面パネルへの復元で、紐づけの控えが無い記録は一度だけ知らせる", async () => {
     const { w, store, trash } = await prepare();
     const id = "trash-drop";
     await sceneWithBeats(w, id, beats);
     await deleteInTree(w, id);
     await store.flushPendingTrashItemsStrict();
+    // 控えを持たない記録の形にする。
+    const db = await openSqliteInChildProcess(w.dbPath);
+    try {
+      await db
+        .prepare("DELETE FROM trash_link_snapshots WHERE original_id = ?")
+        .run(id);
+    } finally {
+      await db.close();
+    }
     const item = (await trash.listTrashItems(w.projectId)).find(
       ({ payload }) => "originalId" in payload && payload.originalId === id,
     )!;
