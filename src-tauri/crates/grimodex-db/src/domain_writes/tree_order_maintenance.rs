@@ -65,7 +65,7 @@ fn live_groups(conn: &Connection) -> anyhow::Result<Groups> {
         }
     }
     {
-        // 既存の確定記録を使い、まだ手を付けていない親、前回の確定が古い親を先に回す。
+        // 既存の確定記録を使い、まだ確定していない親、前回の確定が古い親を先に回す。
         let mut latest = conn.prepare(
             "SELECT MAX((SELECT c.id FROM change_events c
                JOIN narrative_change_transactions t ON t.project_id=c.project_id
