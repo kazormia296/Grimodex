@@ -284,6 +284,10 @@ export function compileConstraints(
           });
           continue;
         }
+        if (constraint.resolved.precision !== "exact") {
+          skippedConstraintIds.push(constraint.id);
+          continue;
+        }
         const bounds = resolutionBounds(
           constraint.resolved,
           constraint.endpoint,

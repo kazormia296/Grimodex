@@ -49,6 +49,7 @@ function absoluteDay(
   id: string,
   nodeId: TemporalNode["id"],
   day: number,
+  precision: "exact" | "approx" | "unknown" = "exact",
 ): TemporalConstraint {
   return {
     id,
@@ -61,7 +62,7 @@ function absoluteDay(
       year: 1,
       day,
       granularity: "day",
-      precision: "exact",
+      precision,
     },
     resolved: {
       calendarRef: "CAL001",
@@ -71,7 +72,7 @@ function absoluteDay(
       startMinute: null,
       endMinute: null,
       granularity: "day",
-      precision: "exact",
+      precision,
     },
     authority: "user-metadata",
     strictness: "hard",
@@ -93,6 +94,85 @@ describe("solveTemporalGraph", () => {
     );
     expect(result.conflicts).toEqual([]);
     expect(result.hasMoreConflicts).toBe(false);
+  });
+
+  it.each(["approx", "unknown"] as const)(
+    "does not use %s absolute dates as contradiction evidence",
+    (precision) => {
+      const result = solveTemporalGraph(
+        graph(
+          [node("tn:a"), node("tn:b")],
+          [
+            absoluteDay("c1", "tn:a", 5, precision),
+            absoluteDay("c2", "tn:b", 4),
+            {
+              id: "c3",
+              kind: "interval-relation",
+              leftNodeId: "tn:a",
+              rightNodeId: "tn:b",
+              relation: "before",
+              authority: "explicit-story-text",
+              strictness: "hard",
+              sourceIds: ["obs:3"],
+              fingerprint,
+            },
+          ],
+        ),
+      );
+      expect(result.conflicts).toEqual([]);
+    },
+  );
+
+  it("still detects contradictory exact dates", () => {
+    const result = solveTemporalGraph(
+      graph(
+        [node("tn:a"), node("tn:b")],
+        [
+          absoluteDay("c1", "tn:a", 5),
+          absoluteDay("c2", "tn:b", 4),
+          {
+            id: "c3",
+            kind: "interval-relation",
+            leftNodeId: "tn:a",
+            rightNodeId: "tn:b",
+            relation: "before",
+            authority: "explicit-story-text",
+            strictness: "hard",
+            sourceIds: ["obs:3"],
+            fingerprint,
+          },
+        ],
+      ),
+    );
+    expect(result.conflicts.length).toBeGreaterThan(0);
+  });
+
+  it("retains an authored ordering cycle with approximate dates", () => {
+    const nodes = [node("tn:a"), node("tn:b"), node("tn:c")];
+    const relation = (
+      id: string,
+      leftNodeId: TemporalNode["id"],
+      rightNodeId: TemporalNode["id"],
+    ) => ({
+      id,
+      kind: "interval-relation" as const,
+      leftNodeId,
+      rightNodeId,
+      relation: "before" as const,
+      authority: "explicit-story-text" as const,
+      strictness: "hard" as const,
+      sourceIds: [id],
+      fingerprint,
+    });
+    const result = solveTemporalGraph(
+      graph(nodes, [
+        absoluteDay("date-a", "tn:a", 3, "approx"),
+        relation("ab", "tn:a", "tn:b"),
+        relation("bc", "tn:b", "tn:c"),
+        relation("ca", "tn:c", "tn:a"),
+      ]),
+    );
+    expect(result.conflicts.length).toBeGreaterThan(0);
   });
 
   it("propagates a relative day offset", () => {
