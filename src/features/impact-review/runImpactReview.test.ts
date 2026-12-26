@@ -161,7 +161,7 @@ describe("runImpactReview", () => {
         {
           phaseId: "p1",
           label: "前段階",
-          summary: null,
+          summary: "前段階の要約",
           contentPlain: "前段階の変更",
           details: [],
         },
@@ -192,7 +192,7 @@ describe("runImpactReview", () => {
         {
           phaseId: "p1",
           label: "前段階",
-          summary: null,
+          summary: "以前の要約",
           contentPlain: "前の前段階",
           details: [],
         },
@@ -215,7 +215,12 @@ describe("runImpactReview", () => {
         JSON.parse(scene.codex_payload_json) as {
           change_id: string;
           change_summary: string;
-          changes: Array<{ phase?: string; new: string }>;
+          changes: Array<{
+            field: string;
+            name: string | null;
+            phase?: string;
+            new: string;
+          }>;
         },
       ]),
     );
@@ -229,13 +234,32 @@ describe("runImpactReview", () => {
     expect(resolvedIds("s1")).toEqual(["p1"]);
     expect(resolvedIds("s2")).toEqual(["p1", "p2"]);
     expect(
-      payloadByScene.get("s1")?.changes.map((change) => change.phase),
-    ).toEqual(["前段階"]);
+      payloadByScene.get("s1")?.changes.map((change) => [
+        change.phase,
+        change.field,
+        change.new,
+      ]),
+    ).toEqual([
+      ["前段階", "phase_summary", "前段階の要約"],
+      ["前段階", "phase_content", "前段階の変更"],
+    ]);
     expect(
-      payloadByScene.get("s2")?.changes.map((change) => change.phase),
-    ).toEqual(["前段階", "後段階"]);
+      payloadByScene.get("s2")?.changes.map((change) => [
+        change.phase,
+        change.field,
+        change.new,
+      ]),
+    ).toEqual([
+      ["前段階", "phase_summary", "前段階の要約"],
+      ["後段階", "phase_content", "後の変更"],
+    ]);
+    expect(JSON.stringify(payloadByScene.get("s2"))).not.toContain(
+      "前段階の変更",
+    );
     expect(payloadByScene.get("s1")?.change_summary).toContain("前段階");
     expect(payloadByScene.get("s1")?.change_summary).not.toContain("後段階");
+    expect(payloadByScene.get("s2")?.change_summary).toContain("前段階");
+    expect(payloadByScene.get("s2")?.change_summary).toContain("後段階");
     expect(payloadByScene.get("s1")?.change_id).toBe(
       payloadByScene.get("s2")?.change_id,
     );

@@ -194,30 +194,48 @@ async function payloadsForScenes(
       )
       .map((phase) => phase.id),
   );
+  const snapshotPhases = new Map(
+    (built.snapshot.phases ?? []).map((phase) => [phase.phaseId, phase]),
+  );
   return scenes.flatMap((scene) => {
-    const applicableIds = new Set(
+    const applicablePhases =
       mode.kind === "resolved"
-        ? [
-            ...resolveApplicablePhases({
-              phases,
-              index: state.sceneTimeIndex,
-              mode: mode.mode,
-              anchor: { kind: "scene", sceneId: scene.scene_id },
-            }).applicablePhases.map((phase) => phase.id),
-            ...phases
-              .filter((phase) => phase.anchorNodeId === null)
-              .map((phase) => phase.id),
-          ]
-        : [],
-    );
+        ? resolveApplicablePhases({
+            phases,
+            index: state.sceneTimeIndex,
+            mode: mode.mode,
+            anchor: { kind: "scene", sceneId: scene.scene_id },
+          }).applicablePhases
+        : [];
+    const applicableIds = new Set([
+      ...applicablePhases.map((phase) => phase.id),
+      ...(mode.kind === "resolved"
+        ? phases
+            .filter((phase) => phase.anchorNodeId === null)
+            .map((phase) => phase.id)
+        : []),
+    ]);
     const sceneChanges = changesForAi(
       changes.filter((change) => {
         const phaseId = phaseIdsByChange.get(change);
-        return (
-          phaseId === undefined ||
-          !positionedPhaseIds.has(phaseId) ||
-          applicableIds.has(phaseId)
+        if (phaseId === undefined || !positionedPhaseIds.has(phaseId)) {
+          return true;
+        }
+        if (!applicableIds.has(phaseId)) return false;
+        const phaseIndex = applicablePhases.findIndex(
+          (phase) => phase.id === phaseId,
         );
+        return !applicablePhases.slice(phaseIndex + 1).some((phase) => {
+          const later = snapshotPhases.get(phase.id);
+          if (!later) return false;
+          if (change.field === "phase_summary") {
+            return later.summary !== null;
+          }
+          if (change.field === "phase_content") {
+            return later.contentPlain !== null;
+          }
+          return later.details.some((detail) => detail.name === change.name);
+        });
       }),
       phaseIdsByChange,
       built,
