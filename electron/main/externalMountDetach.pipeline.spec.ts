@@ -489,7 +489,26 @@ it("起動時に登録できないフォルダは、本文を DB に残して解
   ok(await route("external_mount_unregister", { rootId: m.rootId }));
   const elsewhere = `${m.folder}-elsewhere`;
   renameSync(m.folder, elsewhere);
-  await renderer.mount.initializeExternalMounts();
+  // わざと起こす登録の不成立の log は、この呼出しの間だけ受けて中身を確かめる。
+  const consoleError = vi
+    .spyOn(console, "error")
+    .mockImplementation(() => undefined);
+  const consoleWarn = vi
+    .spyOn(console, "warn")
+    .mockImplementation(() => undefined);
+  try {
+    await renderer.mount.initializeExternalMounts();
+    expect(consoleError.mock.calls).toEqual([
+      [
+        `[ExternalMount] register failed: ${m.folder}`,
+        expect.stringContaining(`mount path is not a directory: ${m.folder}`),
+      ],
+    ]);
+    expect(consoleWarn).not.toHaveBeenCalled();
+  } finally {
+    consoleError.mockRestore();
+    consoleWarn.mockRestore();
+  }
   expect(
     renderer.store.useExternalRootStore
       .getState()
