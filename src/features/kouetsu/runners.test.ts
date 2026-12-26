@@ -419,7 +419,8 @@ describe("runConsistencyCheck", () => {
         annotation_count: 0,
         from_cache: effect === "consistency",
       });
-      if (effect === "consistency") await new Promise((resolve) => setTimeout(resolve, 0));
+      if (effect === "consistency")
+        await new Promise((resolve) => setTimeout(resolve, 0));
       return {
         runId: effect === "consistency" ? "r1" : "r2",
         cleanup: () => {},
