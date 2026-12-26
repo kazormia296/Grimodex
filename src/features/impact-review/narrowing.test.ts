@@ -160,6 +160,40 @@ describe("narrowCandidateScenes", () => {
     expect(out.excludedArchivedSceneIds).toEqual(["archived-scene"]);
   });
 
+  it("excludes an archived scene matched by an explicit Codex link", async () => {
+    h.dbWhere.mockResolvedValue([
+      {
+        sceneId: "archived-linked-scene",
+        content: JSON.stringify({
+          type: "doc",
+          content: [
+            {
+              type: "paragraph",
+              content: [
+                {
+                  type: "text",
+                  text: "アリス",
+                  marks: [
+                    {
+                      type: "codexSemanticLink",
+                      attrs: { entryId: "entry-1", label: "アリス" },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        }),
+        archivedAt: "2025-01-01T00:00:00.000Z",
+      },
+    ]);
+
+    const out = await narrowCandidateScenes("project-1", "entry-1", "", []);
+
+    expect(out).toHaveLength(0);
+    expect(out.excludedArchivedSceneIds).toEqual(["archived-linked-scene"]);
+  });
+
   it("searches live scenes and returns semantic-linked scenes when other arms miss", async () => {
     h.dbWhere.mockResolvedValue([{ sceneId: "semantic-scene" }]);
 

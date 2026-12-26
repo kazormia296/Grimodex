@@ -191,6 +191,68 @@ describe("runImpactReview", () => {
     });
   });
 
+  it("keeps pending changes after a real narrowing run finds live and archived candidates", async () => {
+    vi.mocked(getBaseline).mockResolvedValue({
+      ...snap,
+      details: [{ name: "年齢", value: "12", fieldType: "text" }],
+    });
+    dbWhere.mockResolvedValue([
+      { sceneId: "live-scene", content: "{}", archivedAt: null },
+      {
+        sceneId: "archived-scene",
+        content: JSON.stringify({
+          type: "doc",
+          content: [
+            {
+              type: "paragraph",
+              content: [
+                {
+                  type: "text",
+                  text: "アリス",
+                  marks: [
+                    {
+                      type: "codexSemanticLink",
+                      attrs: { entryId: "e1", label: "アリス" },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        }),
+        archivedAt: "2025-01-01T00:00:00.000Z",
+      },
+      { id: "live-scene", content: "{}" },
+    ]);
+    narrowingDeps.semanticSearch.mockResolvedValue([]);
+    narrowingDeps.invoke.mockImplementation(async (_command, args) =>
+      args.scope === "scenes"
+        ? [{ sourceType: "scene", id: "archived-scene" }]
+        : args.scope === "scenes_live"
+          ? [{ sourceType: "scene", id: "live-scene" }]
+          : [],
+    );
+    const { narrowCandidateScenes: actualNarrow } =
+      await vi.importActual<typeof import("./narrowing")>("./narrowing");
+    vi.mocked(narrowCandidateScenes).mockImplementation(actualNarrow);
+    vi.mocked(runPostEffectMulti).mockResolvedValue({
+      runId: "r1",
+      cleanup: () => {},
+    });
+
+    const result = await runImpactReview("e1");
+
+    expect(result.status).toBe("started");
+    const [, callbacks] = vi.mocked(runPostEffectMulti).mock.calls[0];
+    await callbacks.onDone?.({ run_id: "r1", annotation_count: 0 });
+
+    expect(saveBaseline).not.toHaveBeenCalled();
+    expect(await readImpactPending("e1")).toEqual({
+      state: "pending",
+      changeCount: 1,
+    });
+  });
+
   it("keeps pending changes when every returned scene is archived", async () => {
     vi.mocked(getBaseline).mockResolvedValue({
       ...snap,
