@@ -44,9 +44,9 @@ const SNIPPET_CANDIDATE_LIMIT = 50;
 const SEARCH_SNIPPETS_LIMIT = 10;
 const SNIPPET_SEARCH_LIMIT_NOTE =
   "Only the top candidates are checked, so a snippet may exist even if it is not listed.";
-/** 注記は、候補が上限に届き、調べていない候補があり得る時だけ付ける。 */
-const snippetSearchSummary = (count: number, atCandidateLimit = false) =>
-  `${count} snippets found${atCandidateLimit ? `. ${SNIPPET_SEARCH_LIMIT_NOTE}` : ""}`;
+/** 注記は、確かめなかった候補があり得る時だけ付ける。 */
+const snippetSearchSummary = (count: number, mayHaveUnchecked = false) =>
+  `${count} snippets found${mayHaveUnchecked ? `. ${SNIPPET_SEARCH_LIMIT_NOTE}` : ""}`;
 
 export async function searchScenes(
   ctx: CoreReadContext,
@@ -266,7 +266,9 @@ export async function searchSnippets(
       }),
     );
   const content = [];
+  let checked = 0;
   for (const { id, title, tagsCache, content: body } of rows) {
+    checked += 1;
     const tags = parseTagsCacheNames(tagsCache);
     let visibleMatch = matches(title) || tags.some(matches);
     const preview = snippetBodyExcerpt(body, tokens, mentionText, (text) => {
@@ -281,7 +283,11 @@ export async function searchSnippets(
   return {
     name: "search_snippets",
     content,
-    summary: snippetSearchSummary(content.length, atCandidateLimit),
+    // 返す件数で打ち切って行が残った時と、取得が上限に届いた時。
+    summary: snippetSearchSummary(
+      content.length,
+      checked < rows.length || atCandidateLimit,
+    ),
     tokensUsed: ctx.countTokens(json),
   };
 }

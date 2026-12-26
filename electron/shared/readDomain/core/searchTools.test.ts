@@ -324,6 +324,18 @@ describe("search_snippets", () => {
     },
   );
 
+  it.each([
+    ["老魔術師", 11, 11],
+    ["老魔", 11, 11],
+    ["老魔術師", 49, 49],
+  ])(
+    "10 件で打ち切って確かめていない候補が残る時は注記を付ける: %s 候補 %i 件",
+    async (query, candidates, visible) => {
+      const result = await searchWith(query, candidates, visible);
+      expect(result.summary).toBe(`10 snippets found. ${note}`);
+    },
+  );
+
   it.each(["旧名札", "旧名"])(
     "候補の先頭に言及だけの行があっても、検索順の先頭10件と件数は同じ: %s",
     async (query) => {
@@ -364,7 +376,7 @@ describe("search_snippets", () => {
           expect(await executors.search_snippets({ query })).toEqual({
             name: "search_snippets",
             content,
-            summary: "10 snippets found",
+            summary: `10 snippets found. ${note}`,
             tokensUsed: JSON.stringify(content).length,
           });
         }
