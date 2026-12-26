@@ -62,7 +62,7 @@ import {
   streamAssistantMetadata,
   sendableHistory,
   turnErrorText,
-  failedReplyMetadata,
+  markFailedReply,
   replaceReplyRow,
   userRowApi,
   withTurnRows,
@@ -1321,6 +1321,15 @@ export function createChatTurnStoreActions(
           }
           const { msg, fixed, kind } = chatFailure(e);
           if (!transportStarted) removeOwnedTurnMessages();
+          // 保存の失敗は返答が届いた後なので、印を付けない。
+          if (!(e instanceof ChatTurnPersistenceError))
+            markFailedReply(
+              set,
+              assistantMsg.id,
+              sendControl.transport,
+              reusesUserRow,
+              msg,
+            );
           await assistantRow.finalizeAfterFailure(
             e,
             msg,
@@ -1931,23 +1940,14 @@ export function createChatTurnStoreActions(
               if (turnStreamCleanup) {
                 turnRuntime.clearStreamCleanupIf(turnStreamCleanup);
               }
-              // 画面に残る途中の返答へ印を付ける。印があれば、次の再生成や送信で
-              // この返答だけが依頼文なしで AI に届くことはない。
-              const failed = failedReplyMetadata(
+              markFailedReply(
+                set,
+                assistantMsg.id,
                 sendControl.transport,
                 reusesUserRow,
                 message,
                 { threadId: codexThreadId, turnId: codexTurnId },
               );
-              if (failed) {
-                set((s) => ({
-                  messages: s.messages.map((item) =>
-                    item.id === assistantMsg.id
-                      ? { ...item, metadata: failed }
-                      : item,
-                  ),
-                }));
-              }
               reject(new Error(message));
             },
           };

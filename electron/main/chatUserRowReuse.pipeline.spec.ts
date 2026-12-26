@@ -28,6 +28,8 @@ const llm = vi.hoisted(() => ({
   calls: [] as { role: string; content: unknown }[][],
   // 次の通信のふるまい。無ければ、その場で返答を完了する。
   next: [] as ((callbacks: unknown, reply: string) => void)[],
+  // agent mode の次の通信の応答。無ければ、その場で返答を完了する。
+  agentNext: [] as (() => unknown)[],
 }));
 const toasts = vi.hoisted(() => [] as string[]);
 
@@ -81,6 +83,8 @@ vi.mock(chatApiPath, async (importOriginal) => ({
     llm.calls.push(
       messages.map((m) => ({ role: m.role, content: m.content })) as never,
     );
+    const behavior = llm.agentNext.shift();
+    if (behavior) return behavior();
     return {
       blocks: [{ type: "text", content: `返答${llm.calls.length}` }],
       stopReason: "end_turn",
@@ -133,6 +137,7 @@ const WAIT = { timeout: 30_000 };
 async function fixture() {
   llm.calls.length = 0;
   llm.next.length = 0;
+  llm.agentNext.length = 0;
   toasts.length = 0;
   ipc.handle.mockClear();
   const require = createRequire(path.join(W, "package.json"));
@@ -555,6 +560,48 @@ describe("再生成は元の user 行を使い続ける", () => {
       }
       expect(JSON.parse(partial.metadata ?? "null")).toEqual({
         runtime_error: "boom",
+      });
+    },
+  );
+
+  it.each(["再生成", "送信"])(
+    "agent mode の返答の途中の失敗の行に印が付き、次の本文に入らない（次の%s）",
+    async (next) => {
+      const f = await fixture();
+      await f.send("依頼文A");
+      await f.waitDb(["user:依頼文A", "assistant:返答1"]);
+      // 本文を返して道具を呼び、次の通信で失敗する。
+      llm.agentNext.push(
+        () => ({
+          blocks: [
+            { type: "text", content: "途中まで" },
+            { type: "tool_use", id: "tool-1", name: "no_such_tool", input: {} },
+          ],
+          stopReason: "tool_use",
+        }),
+        () => {
+          throw new Error("boom");
+        },
+      );
+      await f.regenerate(f.replyTo("依頼文A").id, { withAgentMode: true });
+      expect(llm.calls).toHaveLength(3);
+      const partial = (f.chat().messages as any[]).find(
+        (m) => m.content === "途中まで",
+      );
+      expect(partial).toBeDefined();
+      if (next === "再生成") await f.regenerate(f.replyTo("依頼文A").id);
+      else await f.send("依頼文B");
+
+      expect(llm.calls).toHaveLength(4);
+      const payload = llm.calls.at(-1);
+      expect(occurrences(payload, "途中まで")).toBe(0);
+      expect(occurrences(payload, "依頼文A")).toBe(1);
+      expect(
+        payload?.map((m) => m.role).filter((role) => role !== "system"),
+      ).toEqual(next === "再生成" ? ["user"] : ["user", "assistant", "user"]);
+      expect(JSON.parse(partial.metadata ?? "null")).toMatchObject({
+        runtime_error: "boom",
+        tool_calls: [{ name: "no_such_tool" }],
       });
     },
   );
