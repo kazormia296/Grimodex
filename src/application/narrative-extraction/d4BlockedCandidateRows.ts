@@ -10,6 +10,7 @@ type Locale = keyof typeof translations;
 
 export function buildBlockedCandidateRow(input: {
   blocked: boolean;
+  cause: "conflict" | "other";
   conflictingCount: number | null;
   locale: Locale;
 }): { heading: string; line: string; detail: string } | null {
@@ -17,6 +18,7 @@ export function buildBlockedCandidateRow(input: {
 
   const text = translations[input.locale];
   const detail =
+    input.cause === "conflict" &&
     input.conflictingCount !== null &&
     Number.isInteger(input.conflictingCount) &&
     input.conflictingCount >= 1

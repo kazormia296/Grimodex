@@ -6,6 +6,7 @@ describe("buildBlockedCandidateRow", () => {
     expect(
       buildBlockedCandidateRow({
         blocked: false,
+        cause: "conflict",
         conflictingCount: 2,
         locale: "ja",
       }),
@@ -17,7 +18,12 @@ describe("buildBlockedCandidateRow", () => {
     ["en", "Conflicting references: 2"],
   ] as const)("includes the count in %s", (locale, expected) => {
     expect(
-      buildBlockedCandidateRow({ blocked: true, conflictingCount: 2, locale }),
+      buildBlockedCandidateRow({
+        blocked: true,
+        cause: "conflict",
+        conflictingCount: 2,
+        locale,
+      }),
     ).toMatchObject({
       heading:
         locale === "ja"
@@ -37,6 +43,7 @@ describe("buildBlockedCandidateRow", () => {
       expect(
         buildBlockedCandidateRow({
           blocked: true,
+          cause: "conflict",
           conflictingCount,
           locale: "ja",
         }),
@@ -47,6 +54,7 @@ describe("buildBlockedCandidateRow", () => {
       expect(
         buildBlockedCandidateRow({
           blocked: true,
+          cause: "conflict",
           conflictingCount,
           locale: "en",
         }),
@@ -54,6 +62,27 @@ describe("buildBlockedCandidateRow", () => {
         detail:
           "The reason for the hold could not be confirmed. Please review the original candidate again.",
       });
+    },
+  );
+
+  it.each(["ja", "en"] as const)(
+    "does not describe a conflict for other causes in %s",
+    (locale) => {
+      const row = buildBlockedCandidateRow({
+        blocked: true,
+        cause: "other",
+        conflictingCount: 2,
+        locale,
+      });
+
+      expect(row?.detail).toBe(
+        locale === "ja"
+          ? "保留の理由を確かめられませんでした。元の候補をもう一度確認してください。"
+          : "The reason for the hold could not be confirmed. Please review the original candidate again.",
+      );
+      expect(`${row?.heading} ${row?.line} ${row?.detail}`).not.toMatch(
+        /衝突|conflict/i,
+      );
     },
   );
 });
