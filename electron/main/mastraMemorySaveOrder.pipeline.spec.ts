@@ -400,6 +400,35 @@ async function verifyWrites(f: Fixture) {
   }
 }
 
+/**
+ * Mastra は処理器が失敗すると `Processor workflow … failed with status: failed — <理由>` を
+ * console.error に出す。この spec は失敗を仕込む試験があるため、期待した理由の log だけを受けて、
+ * 理由と回数を断言する。それ以外の log は、そのまま出す。
+ */
+const processorFailureLog =
+  /Processor workflow \S+ failed with status: failed — ([^;\n]+)/;
+function watchProcessorFailureLogs(expected: string | undefined): {
+  reasons: string[];
+} {
+  const reasons: string[] = [];
+  const original = console.error;
+  const spy = vi
+    .spyOn(console, "error")
+    .mockImplementation((...args: unknown[]) => {
+      const text = args
+        .map((arg) =>
+          arg instanceof Error ? `${arg.name}: ${arg.message}` : String(arg),
+        )
+        .join(" ");
+      const hit = processorFailureLog.exec(text);
+      if (hit && expected && hit[1].trim().startsWith(expected))
+        reasons.push(hit[1].trim());
+      else original.apply(console, args);
+    });
+  onTestFinished(() => spy.mockRestore());
+  return { reasons };
+}
+
 it.each([
   "complete",
   "tool",
@@ -412,6 +441,13 @@ it.each([
   "observe",
 ])("保存と終端の順 %s", async (mode) => {
   const f = await fixture();
+  const logs = watchProcessorFailureLogs(
+    mode === "storage"
+      ? "storage"
+      : ["start-stop", "send-stop", "save-stop", "follow-stop"].includes(mode)
+        ? "MASTRA_AGENT_TURN_CANCELLED"
+        : undefined,
+  );
   const stop = () => f.owner.cancel(f.context, { turnId: f.request.turnId });
   if (mode === "provider") f.send.mockRejectedValueOnce(new Error("provider"));
   if (mode === "storage") f.before.mockRejectedValueOnce(new Error("storage"));
@@ -525,6 +561,13 @@ it.each([
   }
   await new Promise((resolve) => setTimeout(resolve, 50));
   expect(f.counts()).toEqual(expected);
+  // 仕込んだ失敗の理由の log は、1 回の失敗につき 2 回受ける。
+  expect(logs.reasons).toHaveLength(
+    mode === "storage" ||
+      ["start-stop", "send-stop", "save-stop", "follow-stop"].includes(mode)
+      ? 2
+      : 0,
+  );
 });
 
 it.each(["ask_user", "propose_scene_body"] as const)(
@@ -721,6 +764,11 @@ it.each([
   "user_stop",
 ] as const)("実行状態で新規行を選ぶ %s", async (state) => {
   const f = await fixture();
+  const logs = watchProcessorFailureLogs(
+    state === "interrupted" || state === "discarded"
+      ? "ADAPTER_CLOSED"
+      : "MASTRA_MEMORY_RUN_MISMATCH",
+  );
   const entered = deferred<Write>();
   const release = deferred<void>();
   f.before.mockImplementationOnce(async (write) => {
@@ -808,4 +856,6 @@ it.each([
     }
     await absent();
   }
+  // 保存を止めている間に終端が来て、その後で保存を放す試験。処理器の失敗は 2 回受ける。
+  expect(logs.reasons).toHaveLength(2);
 });
