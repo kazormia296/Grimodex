@@ -44,22 +44,24 @@ pub(super) fn carry(
         Some(None) => Some(0),
         None => None,
     };
-    // 戻した番号を同じ役で並べる相手。原本が残る時は原本、無い時は同じ原本の先の写し。
+    // 戻した番号を同じ役で並べる相手と、相手にする履歴の時刻の上限。原本が残る時は原本。
+    // 無い時は同じ原本の先の写しで、その写しを戻すより前の履歴でだけ相手にする。
     let peers = match restored {
         Restored::Participant(_) if !survives => conn
             .prepare(
-                "SELECT new_id FROM trash_restored_ids
+                "SELECT new_id, ifnull(julianday(created_at), 0) FROM trash_restored_ids
                   WHERE project_id=?1 AND kind='codex-entry' AND original_id=?2
                   ORDER BY rowid DESC",
             )?
-            .query_map([project, ids.0], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<String>>>()?,
-        _ => vec![ids.0.to_owned()],
+            .query_map([project, ids.0], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(String, f64)>>>()?,
+        _ => vec![(ids.0.to_owned(), f64::MAX)],
     };
     let text = |value: ValueRef<'_>| value.as_str().ok().map(str::to_owned);
     let rows = conn
         .prepare(
-            "SELECT id, entity_kind, before_json, after_json, rowid FROM undo_journal
+            "SELECT id, entity_kind, before_json, after_json, rowid, julianday(created_at)
+               FROM undo_journal
               WHERE project_id=?1
                 AND ((entity_kind='event' AND entity_id=?2) OR entity_kind='chronicle_bulk')",
         )?
@@ -69,18 +71,25 @@ pub(super) fn carry(
                 row.get::<_, String>(1)?,
                 [text(row.get_ref(2)?), text(row.get_ref(3)?)],
                 row.get::<_, i64>(4)?,
+                row.get::<_, Option<f64>>(5)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (journal, kind, raw, row) in rows {
+    for (journal, kind, raw, row, created) in rows {
         let after_deletion = after.is_some_and(|after| row > after);
+        // 履歴の時刻は秒までなので、写しを戻した秒の行は前とする。
+        let row_peers = peers
+            .iter()
+            .filter(|(_, until)| created.unwrap_or(f64::MAX) <= *until)
+            .map(|(peer, _)| peer.clone())
+            .collect::<Vec<_>>();
         let mut sides = raw.map(|raw| raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()));
         let changed = if kind == "chronicle_bulk" {
             patch_bulk(
                 &mut sides,
                 event,
                 ids,
-                &peers,
+                &row_peers,
                 after_deletion,
                 survives,
                 restored,
@@ -90,7 +99,7 @@ pub(super) fn carry(
             patch(
                 [before.as_mut(), after.as_mut()],
                 ids,
-                &peers,
+                &row_peers,
                 after_deletion,
                 survives,
                 restored,

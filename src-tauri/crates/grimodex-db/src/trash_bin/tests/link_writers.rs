@@ -759,7 +759,7 @@ fn 目印の行が無くても削除後の編集の往復で戻した開示が�
     Ok(())
 }
 
-/// 目印の行が無い控えは、残る行を全部目印より後として扱う。期限が古い順である前提を固定する。
+/// 目印の行が無い控えは、残る行を全部目印より後として扱う。期限切れが 256 件以下の時を固定する。
 #[test]
 fn 期限の掃除で目印の行が無くなった時は目印以前の行も残らない() -> anyhow::Result<()> {
     let db = test_db();
@@ -790,13 +790,8 @@ fn 期限の掃除で目印の行が無くなった時は目印以前の行も�
     Ok(())
 }
 
-/// 1 回目の削除を取り消してから参加を編集し、もう一度削除して、2 件の記録を順に復元する。
-fn two_records_then_replay(order: [&str; 2]) -> anyhow::Result<()> {
-    let db = test_db();
-    run(&db, SETUP)?;
-    let joined = edit_roles(&db, &[("x", "旧")])?;
-    let recast = edit_roles(&db, &[("x", "語り手")])?;
-
+/// 項目 x を削除して取り消す。削除の控えは記録に残す。
+fn delete_and_undo_entry(db: &Database) -> anyhow::Result<()> {
     let context = |fields: Value| {
         let id = uuid::Uuid::new_v4().to_string();
         let mut value = json!({
@@ -811,7 +806,7 @@ fn two_records_then_replay(order: [&str; 2]) -> anyhow::Result<()> {
     let authority = |value: &Value| {
         serde_json::from_value::<crate::agent_writes::RendererCanonicalWriteContext>(value.clone())
     };
-    let base: i64 = one(&db, "SELECT version FROM codex_entries WHERE id='x'")?;
+    let base: i64 = one(db, "SELECT version FROM codex_entries WHERE id='x'")?;
     let remove = context(json!({
         "origin": "human", "authorityRoute": "human-direct", "caller": "human-ui",
         "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event",
@@ -819,12 +814,12 @@ fn two_records_then_replay(order: [&str; 2]) -> anyhow::Result<()> {
         "entryId": "x", "baseVersion": base, "collectLinks": true
     }));
     let deleted = crate::agent_writes::renderer_codex_delete_wire_impl(
-        &db,
+        db,
         serde_json::from_value(remove.clone())?,
         authority(&remove)?,
     )?;
     let receipt = &deleted["linkSnapshot"];
-    record_codex(&db, receipt)?;
+    record_codex(db, receipt)?;
     let recreate = context(json!({
         "origin": "undo", "authorityRoute": "history-replay", "caller": "history-controller",
         "controls": ["original-transaction","journal-lineage","typed-writer","occ",
@@ -835,10 +830,21 @@ fn two_records_then_replay(order: [&str; 2]) -> anyhow::Result<()> {
         "linkReceiptId": receipt["receiptId"]
     }));
     crate::agent_writes::renderer_codex_create_wire_impl(
-        &db,
+        db,
         serde_json::from_value(recreate.clone())?,
         authority(&recreate)?,
     )?;
+    Ok(())
+}
+
+/// 1 回目の削除を取り消してから参加を編集し、もう一度削除して、2 件の記録を順に復元する。
+fn two_records_then_replay(order: [&str; 2]) -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SETUP)?;
+    let joined = edit_roles(&db, &[("x", "旧")])?;
+    let recast = edit_roles(&db, &[("x", "語り手")])?;
+
+    delete_and_undo_entry(&db)?;
     assert_eq!(roles(&db)?, "x:語り手");
 
     let added = edit_roles(&db, &[("x", "語り手"), ("y", "相手役")])?;
@@ -1093,5 +1099,37 @@ fn 一括編集の写しにも戻した開示が入る() -> anyhow::Result<()> {
     replay(&db, &removed, "undo")?;
     let reveal = "SELECT reveal_scene_id || '/' || author_reveal_scene_id FROM events WHERE id='e'";
     assert_eq!(one::<String>(&db, reveal)?, format!("{new_id}/{new_id}"));
+    Ok(())
+}
+
+#[test]
+fn 写しの後の編集で写しだけを名指す側には次の写しを足さない() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SETUP)?;
+    delete_and_undo_entry(&db)?;
+    let first = restore(&db, restore_request("item"))?.new_id;
+    // 履歴の時刻は秒までなので、ここまでの順を時刻でも離す。
+    run(
+        &db,
+        "UPDATE undo_journal SET created_at=datetime('now','-2 hours');
+         UPDATE trash_restored_ids SET created_at=datetime('now','-1 hour');",
+    )?;
+    let only = edit_participants(&db, &[&first])?;
+    let joined = edit_participants(&db, &[&first, "x"])?;
+    let receipt = capture(&db, "codex-entry", "x")?;
+    delete_entry(&db)?;
+    record_codex_as(&db, "item2", &receipt)?;
+    let second = restore(&db, restore_request("item2"))?.new_id;
+    let both = listed(&[&first, &second]);
+    assert_eq!(participants(&db)?, both);
+
+    replay(&db, &joined, "undo")?;
+    assert_eq!(participants(&db)?, first);
+    replay(&db, &only, "undo")?;
+    assert_eq!(participants(&db)?, "");
+    replay(&db, &only, "redo")?;
+    assert_eq!(participants(&db)?, first);
+    replay(&db, &joined, "redo")?;
+    assert_eq!(participants(&db)?, both);
     Ok(())
 }
