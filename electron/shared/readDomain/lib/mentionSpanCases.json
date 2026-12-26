@@ -280,5 +280,117 @@
     "names": {},
     "hidden": {},
     "rust_expected": "前"
+  },
+  {
+    "input": "<p>前<span data-type=\"mention data-id=\">秘密</span>後</p>",
+    "expected": "<p>前",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "前"
+  },
+  {
+    "input": "<p>前<span data-label=\"甲data-type=\"mention\" data-id=\"h\">秘密</span>後</p>",
+    "expected": "<p>前",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "前"
+  },
+  {
+    "input": "<p>前<span data-type=\"mention data-id=h\">秘密</span>後</p>",
+    "expected": "<p>前",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "前"
+  },
+  {
+    "input": "<p>前<span data-type=\"mention data-id=\"h>秘密</span>後</p>",
+    "expected": "<p>前",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "前"
+  },
+  {
+    "input": "<p>前<span data-type=\"mentiondata-id=\"h\">秘密</span>後</p>",
+    "expected": "<p>前",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "前"
+  },
+  {
+    "input": "<p>前<span data-type=\"\"mention\">秘密</span>後</p>",
+    "expected": "<p>前",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "前"
+  },
+  {
+    "input": "<p>前<span data-type\"mention\">秘密</span>後</p>",
+    "expected": "<p>前",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "前"
+  },
+  {
+    "input": "<p>前<span data-type=mention data-id=h>秘密</span>後</p>",
+    "expected": "<p>前",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "前"
+  },
+  {
+    "input": "<p>前<span data-label=\"甲data-type=\"mention data-id=\"h\">秘密</span>後</p>",
+    "expected": "<p>前",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "前"
+  },
+  {
+    "input": "<p>前<span data-label=\"甲 data-type=\" mention data-id=\"h\">秘密</span>後</p>",
+    "expected": "<p>前",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "前"
+  },
+  {
+    "input": "<p>前<span x=a=\" y=\"<span \" data-type=\"mention data-id=\">秘密</span>後</p>",
+    "expected": "<p>前",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "前"
+  },
+  {
+    "input": "<p>前<span data-label=\"甲data-type=\"mention\" data-id=\"h\" <b>秘密</b>後</p>",
+    "expected": "<p>前",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "前"
+  },
+  {
+    "input": "<p>前<span data-type=\"mention\" data-kind=\"scene\">場面<span data-type=\"mention data-id=\">秘密</span></span>後</p>",
+    "expected": "<p>前",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "前"
+  },
+  {
+    "input": "<p>前<span data-type=\"mention\" data-id=\"h\">秘密</span>後</p>",
+    "expected": "<p>前後</p>",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "前後\n"
+  },
+  {
+    "input": "<p>前<span class=\"a\" data-type=\"mention\" data-id=\"h\">秘密</span>後</p>",
+    "expected": "<p>前後</p>",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "前後\n"
+  },
+  {
+    "input": "<p>前<span data-type=\"scene\" data-label=\"mention\">場面<span data-type=\"mention\" data-id=\"h\">秘密</span></span>後</p>",
+    "expected": "<p>前<span data-type=\"scene\" data-label=\"mention\">場面</span>後</p>",
+    "names": {},
+    "hidden": {},
+    "rust_expected": "前場面後\n"
   }
 ]

@@ -13,6 +13,10 @@ pub(crate) struct Tag {
     attrs: Vec<(String, String)>,
     /// 属性名や、囲みのない値が、引用符を含む。
     stray_quote: bool,
+    /// 引用符で囲まない値がある。
+    unquoted: bool,
+    /// 値の無い属性か、値の引用符に空白なしで続く属性がある。
+    loose: bool,
 }
 
 impl Tag {
@@ -85,19 +89,24 @@ pub(crate) fn read_tag(html: &str, at: usize) -> Option<Tag> {
     let name = html[start..i].to_ascii_lowercase();
     let mut attrs = Vec::new();
     let mut stray_quote = false;
-    let tag = |end, attrs, stray_quote| {
+    let mut unquoted = false;
+    let mut loose = false;
+    let mut quoted_end = None;
+    let tag = |end, attrs, stray_quote, unquoted, loose| {
         Some(Tag {
             end,
             name,
             closing,
             attrs,
             stray_quote,
+            unquoted,
+            loose,
         })
     };
     if closing {
         i = skip_spaces(html, i);
         return if bytes.get(i) == Some(&b'>') {
-            tag(i, attrs, false)
+            tag(i, attrs, false, false, false)
         } else {
             None
         };
@@ -105,8 +114,10 @@ pub(crate) fn read_tag(html: &str, at: usize) -> Option<Tag> {
     while i < bytes.len() {
         i = skip_spaces(html, i);
         match bytes.get(i) {
-            Some(b'>') => return tag(i, attrs, stray_quote),
-            Some(b'/') if bytes.get(i + 1) == Some(&b'>') => return tag(i + 1, attrs, stray_quote),
+            Some(b'>') => return tag(i, attrs, stray_quote, unquoted, loose),
+            Some(b'/') if bytes.get(i + 1) == Some(&b'>') => {
+                return tag(i + 1, attrs, stray_quote, unquoted, loose)
+            }
             _ => {}
         }
         let key_start = i;
@@ -122,6 +133,7 @@ pub(crate) fn read_tag(html: &str, at: usize) -> Option<Tag> {
         }
         let key = html[key_start..i].to_lowercase();
         stray_quote |= key.contains(['"', '\'']);
+        loose |= quoted_end == Some(key_start);
         i = skip_spaces(html, i);
         let mut value = "";
         if bytes.get(i) == Some(&b'=') {
@@ -131,6 +143,7 @@ pub(crate) fn read_tag(html: &str, at: usize) -> Option<Tag> {
                 i = value_start + html[value_start..].find(char::from(quote))?;
                 value = &html[value_start..i];
                 i += 1;
+                quoted_end = Some(i);
                 // `<` を含む値の引用符の直後が区切りでなければ、後ろのタグを飲んでいる。
                 if value.contains('<') && !ends_name(html, i) {
                     return None;
@@ -145,7 +158,10 @@ pub(crate) fn read_tag(html: &str, at: usize) -> Option<Tag> {
                 }
                 value = &html[value_start..i];
                 stray_quote |= value.contains(['"', '\'']);
+                unquoted = true;
             }
+        } else {
+            loose = true;
         }
         attrs.push((key, value.to_string()));
     }
@@ -247,12 +263,8 @@ impl Quote {
     }
 }
 
-/// 開始タグが読めない言及か。引用符の外の次の span の開始までに言及の印があるかを見る。
-fn is_broken_mention(html: &str, at: usize) -> bool {
-    // 閉じタグは言及の開始にならない。
-    if html.as_bytes().get(at + 1) == Some(&b'/') {
-        return false;
-    }
+/// 引用符の外の次の span の開始まで。開始タグの終わりを決められない時の範囲。
+fn span_fragment(html: &str, at: usize) -> &str {
     let mut quote = Quote::default();
     let mut end = html.len();
     for (n, c) in html[at + 1..].char_indices() {
@@ -263,13 +275,54 @@ fn is_broken_mention(html: &str, at: usize) -> bool {
         }
         quote.step(c);
     }
-    has_mention_mark(&html[at..end])
+    &html[at..end]
 }
 
-/// タグを読む。引用符が混ざった span の開始タグに言及の印があれば、読めないタグにする。
-fn read_span_aware_tag(html: &str, at: usize) -> Option<Tag> {
-    read_tag(html, at)
-        .filter(|tag| !(tag.stray_quote && tag.name == "span" && is_broken_mention(html, at)))
+fn has_mention_word(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("mention")
+}
+
+/// 開始タグが読めない言及か。範囲に mention の字があれば言及と扱う。
+fn is_broken_mention(html: &str, at: usize) -> bool {
+    // 閉じタグは言及の開始にならない。
+    html.as_bytes().get(at + 1) != Some(&b'/') && has_mention_word(span_fragment(html, at))
+}
+
+/// 読めた span の開始タグのうち、言及として扱えないもの。壊れた言及にする。
+/// タグの中に mention の字があれば、属性は `名前="値"` を空白で区切った形だけを認め、
+/// `data-type` はちょうど mention か知っている値に限る。
+/// `data-type` がちょうど mention の時は、値の無い属性と詰めて書いた属性を認める。
+fn is_rejected_span(html: &str, at: usize, tag: &Tag) -> bool {
+    if tag.closing || tag.name != "span" {
+        return false;
+    }
+    // 引用符が混ざると、属性の外に言及の印が出ることがある。
+    if tag.stray_quote && has_mention_mark(span_fragment(html, at)) {
+        return true;
+    }
+    if !has_mention_word(&html[at..=tag.end]) {
+        return false;
+    }
+    if tag.stray_quote || tag.unquoted {
+        return true;
+    }
+    let types: Vec<String> = tag
+        .attrs
+        .iter()
+        .filter(|(name, _)| name == "data-type")
+        .map(|(_, value)| value.to_ascii_lowercase())
+        .collect();
+    if types
+        .iter()
+        .any(|value| value != "mention" && value.contains("mention"))
+    {
+        return true;
+    }
+    !types.iter().any(|value| value == "mention")
+        && (tag.loose
+            || types
+                .iter()
+                .any(|value| !matches!(value.as_str(), "mention" | "scene")))
 }
 
 /// 言及でない壊れた span として除く範囲の終わり。次の `<`・改行・段落末まで。
@@ -341,10 +394,14 @@ impl MentionEnds<'_> {
                 }
                 self.comment_closes = false;
             }
-            let Some(tag) = read_span_aware_tag(html, i) else {
+            let read = read_tag(html, i);
+            let rejected = read
+                .as_ref()
+                .is_some_and(|tag| is_rejected_span(html, i, tag));
+            let Some(tag) = read.filter(|_| !rejected) else {
                 // 壊れた内側の span も深さに数え、外側を早く閉じない。
                 if starts_ignore_case(&html[i..], "<span") && is_broken_span(&html[i..]) {
-                    if is_broken_mention(html, i) {
+                    if rejected || is_broken_mention(html, i) {
                         broken_at = Some(i);
                     }
                     open.push(OpenSpan {
@@ -405,13 +462,17 @@ pub(crate) fn strip_mentions(html: &str) -> Stripped {
     let mut i = 0;
     while let Some(n) = html[i..].find('<') {
         let at = i + n;
-        let Some(tag) = read_span_aware_tag(html, at) else {
+        let read = read_tag(html, at);
+        let rejected = read
+            .as_ref()
+            .is_some_and(|tag| is_rejected_span(html, at, tag));
+        let Some(tag) = read.filter(|_| !rejected) else {
             if !is_broken_span(&html[at..]) {
                 i = at + 1;
                 continue;
             }
             text.push_str(&html[from..at]);
-            if is_broken_mention(html, at) {
+            if rejected || is_broken_mention(html, at) {
                 // 言及の終わりを決められないため、ここから末尾まで除く。
                 secrets.push(html[at..].to_string());
                 from = html.len();

@@ -7,6 +7,10 @@ interface ParsedTag {
   written: [string, string][];
   /** 属性名や、囲みのない値が、引用符を含む。 */
   strayQuote: boolean;
+  /** 引用符で囲まない値がある。 */
+  unquoted: boolean;
+  /** 値の無い属性か、値の引用符に空白なしで続く属性がある。 */
+  loose: boolean;
 }
 
 function readTag(html: string, at: number): ParsedTag | null {
@@ -25,6 +29,9 @@ function readTag(html: string, at: number): ParsedTag | null {
   const attrs = new Map<string, string>();
   const written: [string, string][] = [];
   let strayQuote = false;
+  let unquoted = false;
+  let loose = false;
+  let quotedEnd = -1;
   const tag = (end: number) => ({
     end,
     name,
@@ -32,6 +39,8 @@ function readTag(html: string, at: number): ParsedTag | null {
     attrs,
     written,
     strayQuote,
+    unquoted,
+    loose,
   });
   if (closing) {
     while (/\s/.test(html[i] ?? "")) i += 1;
@@ -47,6 +56,7 @@ function readTag(html: string, at: number): ParsedTag | null {
     if (i === keyStart || html[i] === "<") return null;
     const key = html.slice(keyStart, i).toLowerCase();
     strayQuote ||= /["']/.test(key);
+    loose ||= keyStart === quotedEnd;
     while (/\s/.test(html[i] ?? "")) i += 1;
     let value = "";
     if (html[i] === "=") {
@@ -58,6 +68,7 @@ function readTag(html: string, at: number): ParsedTag | null {
         i = html.indexOf(quote, i);
         if (i < 0) return null;
         value = html.slice(valueStart, i++);
+        quotedEnd = i;
         // `<` を含む値の引用符の直後が区切りでなければ、後ろのタグを飲んでいる。
         if (value.includes("<") && !/[\s/>]/.test(html[i] ?? "")) return null;
       } else {
@@ -65,7 +76,10 @@ function readTag(html: string, at: number): ParsedTag | null {
         if (html[i] === "<") return null;
         value = html.slice(valueStart, i);
         strayQuote ||= /["']/.test(value);
+        unquoted = true;
       }
+    } else {
+      loose = true;
     }
     written.push([key, value]);
     // HTML と同じく、重複した属性は先の値を使う。
@@ -107,12 +121,8 @@ function isBrokenSpan(html: string, at: number): boolean {
   );
 }
 
-/**
- * 開始タグが読めない言及か。引用符の外の次の span の開始までに言及の印があるかを見る。
- */
-function isBrokenMention(html: string, at: number): boolean {
-  // 閉じタグは言及の開始にならない。
-  if (html[at + 1] === "/") return false;
+/** 引用符の外の次の span の開始まで。開始タグの終わりを決められない時の範囲。 */
+function spanFragment(html: string, at: number): string {
   let quote = "";
   let previous = "";
   let end = at + 1;
@@ -128,19 +138,45 @@ function isBrokenMention(html: string, at: number): boolean {
     }
     if (!/\s/.test(char)) previous = char;
   }
-  return /^<span[\s\S]*?[\s/"']data-type\s*=\s*["']?mention(?![\w-])/i.test(
-    html.slice(at, end),
-  );
+  return html.slice(at, end);
 }
 
+/** 開始タグが読めない言及か。範囲に mention の字があれば言及と扱う。 */
+function isBrokenMention(html: string, at: number): boolean {
+  // 閉じタグは言及の開始にならない。
+  return html[at + 1] !== "/" && /mention/i.test(spanFragment(html, at));
+}
+
+/** `data-type` の値として知っているもの。 */
+const DATA_TYPES = new Set(["mention", "scene"]);
+
 /**
- * タグを読む。引用符が混ざった span の開始タグに言及の印があれば、読めないタグにする。
+ * 読めた span の開始タグのうち、言及として扱えないもの。壊れた言及にする。
+ * タグの中に mention の字があれば、属性は `名前="値"` を空白で区切った形だけを認め、
+ * `data-type` はちょうど mention か知っている値に限る。
+ * `data-type` がちょうど mention の時は、値の無い属性と詰めて書いた属性を認める。
  */
-function readSpanAwareTag(html: string, at: number): ParsedTag | null {
-  const tag = readTag(html, at);
-  return tag?.strayQuote && tag.name === "span" && isBrokenMention(html, at)
-    ? null
-    : tag;
+function isRejectedSpan(html: string, at: number, tag: ParsedTag): boolean {
+  if (tag.closing || tag.name !== "span") return false;
+  // 引用符が混ざると、属性の外に言及の印が出ることがある。
+  if (
+    tag.strayQuote &&
+    /^<span[\s\S]*?[\s/"']data-type\s*=\s*["']?mention(?![\w-])/i.test(
+      spanFragment(html, at),
+    )
+  )
+    return true;
+  if (!/mention/i.test(html.slice(at, tag.end + 1))) return false;
+  if (tag.strayQuote || tag.unquoted) return true;
+  const types = tag.written
+    .filter(([key]) => key === "data-type")
+    .map(([, value]) => value.toLowerCase());
+  if (types.some((type) => type !== "mention" && type.includes("mention")))
+    return true;
+  return (
+    !types.includes("mention") &&
+    (tag.loose || types.some((type) => !DATA_TYPES.has(type)))
+  );
 }
 
 /**
@@ -209,11 +245,12 @@ function mentionEndFinder(html: string): (from: number) => MentionEnd {
         }
         commentCloses = false;
       }
-      const tag = readSpanAwareTag(html, i);
-      if (!tag) {
+      const tag = readTag(html, i);
+      const rejected = !!tag && isRejectedSpan(html, i, tag);
+      if (!tag || rejected) {
         // 壊れた内側の span も深さに数え、外側を早く閉じない。
         if (/^<span[\s/]/i.test(html.slice(i, i + 6))) {
-          if (isBrokenMention(html, i)) brokenAt = i;
+          if (rejected || isBrokenMention(html, i)) brokenAt = i;
           open.push({ from: i + 1, cut: -1 });
         }
         continue;
@@ -301,13 +338,14 @@ export function replaceMentionSpansInHtml(
   };
   for (let i = 0; i < html.length; i += 1) {
     if (html[i] !== "<") continue;
-    const tag = readSpanAwareTag(html, i);
-    if (!tag) {
+    const tag = readTag(html, i);
+    const rejected = !!tag && isRejectedSpan(html, i, tag);
+    if (!tag || rejected) {
       if (!isBrokenSpan(html, i)) {
         if (options?.escapeTextLt) replace(i, i + 1, "&lt;");
         continue;
       }
-      if (isBrokenMention(html, i)) {
+      if (rejected || isBrokenMention(html, i)) {
         // 言及の終わりを決められないため、ここから末尾まで隠す。
         onHidden?.(html.slice(i));
         replace(i, html.length, mentionText(null));
