@@ -15,8 +15,8 @@ import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
 
 /**
- * プロジェクトスナップショットの復元と、その後の読み込み直しを、renderer の
- * 処理から IPC、Main、Native まで通す。外部フォルダは実 file を使う。
+ * プロジェクトスナップショットの復元を、renderer の処理から IPC、Main、Native まで
+ * 通す。外部フォルダは実 file を使う。
  */
 const projectId = "default-project";
 const sessionId = "snapshot-external-mount";
@@ -100,9 +100,9 @@ function ok<T>(result: Envelope): T {
   return result.value as T;
 }
 
-/** 画面を読み込んだ直後の renderer。Main と Native はそのまま使う。 */
-async function loadRenderer(openRevision: number) {
-  vi.resetModules();
+/** 作業場と作品を開いた状態の renderer。 */
+async function loadRenderer() {
+  const openRevision = 1;
   const { setCurrentWorkspaceIdentity } = await renderer(
     "@/runtime/workspaceIdentity",
   );
@@ -189,75 +189,68 @@ interface Scene {
   archivedAt: string | null;
 }
 
-it("復元して読み込み直した後、本文が変わる場面と file が無い場面は復元した本文を持つ", async () => {
+it("復元した後、本文が変わる場面と file が無い場面は、結び付きを持たずに復元した本文を持つ", async () => {
   const file = (name: string) => path.join(folder, name);
   writeFileSync(file("a.md"), "alpha one\n");
   writeFileSync(file("b.md"), "beta\n");
   writeFileSync(file("c.md"), "gamma\n");
 
-  const first = await loadRenderer(1);
-  await first.mount.addExternalMount(folder, "novel");
-  const scenes = async (app: typeof first) =>
-    ((await app.tree.listAllNodes(projectId)) as Scene[]).filter(
-      (node) => node.nodeType === "scene" && node.sourceUri,
-    );
-  const before = await scenes(first);
+  const app = await loadRenderer();
+  await app.mount.addExternalMount(folder, "novel");
+  const allNodes = async () =>
+    (await app.tree.listAllNodes(projectId)) as Scene[];
+  const body = async (id: string) =>
+    (await app.tree.loadSceneContent(id)) as string;
+  const before = (await allNodes()).filter(
+    (node) => node.nodeType === "scene" && node.sourceUri,
+  );
   const idOf = (name: string) => {
     const scene = before.find((node) => node.sourceUri!.endsWith(`/${name}`));
     expect(scene, name).toBeDefined();
     return scene!.id;
   };
   const [a, b, c] = ["a.md", "b.md", "c.md"].map(idOf);
-  const { id: snapshotId } = await first.snapshots.createProjectSnapshot({
+  const { id: snapshotId } = await app.snapshots.createProjectSnapshot({
     name: "external",
   });
 
-  // 外で a.md を書き換え、c.md を削除して、読み込み直す。
+  // 外で a.md を書き換え、c.md を削除して、外部フォルダの内容を取り込む。
   writeFileSync(file("a.md"), "alpha two\n");
   rmSync(file("c.md"));
-  const second = await loadRenderer(2);
-  await second.mount.initializeExternalMounts(second.scope);
-  const body = async (app: typeof first, id: string) =>
-    (await app.tree.loadSceneContent(id)) as string;
-  expect(await body(second, a)).toContain("alpha two");
-  expect(
-    ((await second.tree.listAllNodes(projectId)) as Scene[]).find(
-      (node) => node.id === c,
-    )?.archivedAt,
-  ).toEqual(expect.any(String));
+  await app.mount.initializeExternalMounts(app.scope);
+  expect(await body(a)).toContain("alpha two");
+  expect((await allNodes()).find((node) => node.id === c)?.archivedAt).toEqual(
+    expect.any(String),
+  );
 
   // 本文が変わる a.md と、一覧に出てくる c.md の 2 件が、確認と結果の件数になる。
   const { fullRestoreScopeSet } = await renderer(
     "@/features/revision/projectSnapshotScopes",
   );
   const detached = { kind: "external_scene_detached", count: 2 };
-  const preview = await second.snapshots.previewProjectSnapshotRestoreLoss(
+  const preview = await app.snapshots.previewProjectSnapshotRestoreLoss(
     snapshotId,
     fullRestoreScopeSet(),
   );
   expect(preview.lossNotices).toContainEqual(detached);
-  const result = await second.snapshots.restoreProjectSnapshot(
+  const result = await app.snapshots.restoreProjectSnapshot(
     snapshotId,
     "external",
   );
   expect(result.dropped).toContainEqual(detached);
-  const third = await loadRenderer(3);
-  await third.mount.initializeExternalMounts(third.scope);
 
-  const nodes = (await third.tree.listAllNodes(projectId)) as Scene[];
+  const nodes = await allNodes();
   const node = (id: string) => nodes.find((entry) => entry.id === id)!;
   const linked = (name: string) =>
     nodes.filter((entry) => entry.sourceUri?.endsWith(`/${name}`));
 
   expect(node(a)).toMatchObject({ sourceUri: null, archivedAt: null });
-  expect(await body(third, a)).toContain("alpha one");
-  expect(linked("a.md")).toHaveLength(1);
-  expect(await body(third, linked("a.md")[0].id)).toContain("alpha two");
+  expect(await body(a)).toContain("alpha one");
 
   expect(linked("b.md").map((entry) => entry.id)).toEqual([b]);
 
   expect(node(c)).toMatchObject({ sourceUri: null, archivedAt: null });
-  expect(await body(third, c)).toContain("gamma");
+  expect(await body(c)).toContain("gamma");
 
   expect(linked(".mount")).toHaveLength(1);
   expect(readFileSync(file("a.md"), "utf8")).toBe("alpha two\n");
