@@ -404,14 +404,23 @@ fn same_body(current: &RawRow, restored: &RawRow) -> bool {
 /// now, active afterwards) goes without it, and one that stays out of the list
 /// keeps it. An active live row keeps it when it is a folder or already holds
 /// the same body.
-fn detaches_link(current: Option<&RawRow>, restored: &RawRow, registered: bool) -> bool {
+///
+/// An active live row that is not a folder and whose body changes also drops the
+/// captured `archived_at`: without a link, an archived row is in no list.
+fn detaches_link(current: Option<&RawRow>, restored: &mut RawRow, registered: bool) -> bool {
+    if current.is_some_and(|current| {
+        !is_archived(current) && !is_folder(restored) && !same_body(current, restored)
+    }) {
+        restored.insert("archived_at".to_owned(), Value::Null);
+        return true;
+    }
     if !registered {
         return true;
     }
     match current {
         None => !is_archived(restored),
         Some(current) if is_archived(current) => !is_archived(restored),
-        Some(current) => !is_folder(restored) && !same_body(current, restored),
+        Some(_) => false,
     }
 }
 
@@ -444,7 +453,8 @@ fn clear_link(row: &mut RawRow) {
     row.insert("source_mtime".to_owned(), Value::Null);
 }
 
-/// Sets the link of every restored Tree row. Expects `archived_at` to be final.
+/// Sets the link of every restored Tree row. Expects `archived_at` to hold the
+/// value taken for the restore; `detaches_link` may clear it.
 /// Returns how many Scenes had a link to take and are restored without it.
 /// Folders are not counted.
 fn resolve_links(
@@ -470,7 +480,7 @@ fn resolve_links(
         if insert.row.get("node_type").and_then(Value::as_str) == Some("scene") {
             linked_scenes.push(index);
         }
-        if detaches_link(current, &insert.row, registered) {
+        if detaches_link(current, &mut insert.row, registered) {
             clear_link(&mut insert.row);
         }
     }

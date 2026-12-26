@@ -4755,6 +4755,14 @@ mod tests {
                 )
             })?;
             assert_eq!(inserts[0].row["source_uri"], json!(kept), "case {index}");
+            // Only an active Scene whose body changes drops the captured mark.
+            let drops_mark =
+                node_type == "scene" && matches!(live, Some((None, body)) if body == LINKED_BODY);
+            assert_eq!(
+                inserts[0].row["archived_at"],
+                json!(captured_archived.filter(|_| !drops_mark)),
+                "case {index}"
+            );
             assert_eq!(
                 inserts[0].row["source_mtime"].is_null(),
                 kept.is_none(),
@@ -4924,6 +4932,105 @@ mod tests {
             )?;
             assert_eq!(rows[0]["source_uri"], Value::Null);
             assert_eq!(rows[1]["source_uri"], json!("external-root://r/a.md"));
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// The captured row is archived, the live row is active and its body differs:
+    /// the Scene loses the link and is restored as a plain active Scene. The
+    /// root being registered does not matter.
+    #[test]
+    fn entity_settings_link_detached_active_scene_stays_listed() -> anyhow::Result<()> {
+        for uri in ["external-root://r/a.md", "external-root://other/a.md"] {
+            let db = fixture();
+            register_root(&db, "r");
+            set_link(&db, "t1", Some(uri), Some("2026-12-24T00:00:00Z"));
+            create_project_snapshot(&db, empty_snapshot("s-listed"))?;
+            set_link(&db, "t1", Some(uri), None);
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE tree_nodes SET content = ?1 WHERE id = 't1'",
+                    [LINKED_BODY],
+                )?;
+                Ok(())
+            })?;
+            apply_project_snapshot_restore(
+                &db,
+                canonical_restore_payload(
+                    &db,
+                    "restore-listed",
+                    "s-listed",
+                    vec![RestoreScope::Body],
+                ),
+            )?;
+            db.with_conn(|conn| {
+                let rows = query_rows(
+                    conn,
+                    "SELECT content, source_uri, source_mtime, archived_at
+                       FROM tree_nodes WHERE id = 't1'",
+                    &[],
+                )?;
+                assert_eq!(rows[0]["content"], json!("{}"), "{uri}");
+                assert_eq!(rows[0]["source_uri"], Value::Null, "{uri}");
+                assert_eq!(rows[0]["source_mtime"], Value::Null, "{uri}");
+                assert_eq!(rows[0]["archived_at"], Value::Null, "{uri}");
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The rows that a later rescan of the folder starts from: a Scene that keeps
+    /// its link is active, under the registered root, with the restored body, and
+    /// a Scene restored without its link is active with no link to scan.
+    #[test]
+    fn entity_settings_link_restored_rows_are_active() -> anyhow::Result<()> {
+        const KEPT: &str = "external-root://r/a.md";
+        let db = fixture();
+        register_root(&db, "r");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order)
+                 VALUES ('t3', 'p1', 'scene', 'Two', 'b')",
+                [],
+            )?;
+            Ok(())
+        })?;
+        set_link(&db, "t1", Some(KEPT), None);
+        set_link(&db, "t3", Some("external-root://r/b.md"), None);
+        let mut snapshot = empty_snapshot("s-active");
+        let mut second = snapshot.tree_rows[0].clone();
+        second.insert("node_id".to_owned(), json!("t3"));
+        second.insert("sort_order".to_owned(), json!("b"));
+        snapshot.tree_rows.push(second);
+        create_project_snapshot(&db, snapshot)?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET content = ?1 WHERE id = 't3'",
+                [LINKED_BODY],
+            )?;
+            Ok(())
+        })?;
+        apply_project_snapshot_restore(
+            &db,
+            canonical_restore_payload(&db, "restore-active", "s-active", vec![RestoreScope::Body]),
+        )?;
+        db.with_conn(|conn| {
+            let rows = query_rows(
+                conn,
+                "SELECT id, content, source_uri, source_mtime, archived_at
+                   FROM tree_nodes WHERE project_id = 'p1' ORDER BY id",
+                &[],
+            )?;
+            for row in &rows {
+                assert_eq!(row["content"], json!("{}"), "{}", row["id"]);
+                assert_eq!(row["archived_at"], Value::Null, "{}", row["id"]);
+            }
+            assert_eq!(rows[0]["source_uri"], json!(KEPT));
+            assert_eq!(rows[0]["source_mtime"], json!("1"));
+            assert_eq!(rows[1]["source_uri"], Value::Null);
+            assert_eq!(rows[1]["source_mtime"], Value::Null);
             Ok(())
         })?;
         Ok(())
