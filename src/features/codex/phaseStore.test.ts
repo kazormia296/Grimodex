@@ -283,6 +283,40 @@ describe("phaseStore", () => {
     });
   });
 
+  describe("受領がない更新・削除", () => {
+    it("更新は一覧を反映し、履歴を積まない", async () => {
+      usePhaseStore.setState({
+        phasesByEntry: { [mockPhase.entryId]: [mockPhase] },
+      });
+      mockUpdatePhase.mockResolvedValue({ ...mockPhase, label: "更新" });
+
+      await usePhaseStore
+        .getState()
+        .updatePhase(mockPhase.id, { label: "更新" });
+
+      expect(usePhaseStore.getState().phasesByEntry[mockPhase.entryId]).toEqual(
+        [{ ...mockPhase, label: "更新" }],
+      );
+      expect(useGlobalHistoryStore.getState().past).toHaveLength(0);
+    });
+
+    it("削除は一覧を更新し、履歴を積まない", async () => {
+      usePhaseStore.setState({
+        phasesByEntry: { [mockPhase.entryId]: [mockPhase] },
+      });
+      vi.mocked(phaseApi.deletePhaseWithReceipt).mockResolvedValueOnce({
+        deleted: true,
+      });
+
+      await usePhaseStore.getState().deletePhase(mockPhase.id);
+
+      expect(usePhaseStore.getState().phasesByEntry[mockPhase.entryId]).toEqual(
+        [],
+      );
+      expect(useGlobalHistoryStore.getState().past).toHaveLength(0);
+    });
+  });
+
   describe("createPhase", () => {
     it("受領がない作成は一覧と通知を反映し、履歴を積まない", async () => {
       const errorSpy = vi.spyOn(debugLog, "error");

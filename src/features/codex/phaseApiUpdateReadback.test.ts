@@ -131,12 +131,12 @@ it("再生の更新 payload は来歴と request identity を渡し、journal id
   expect(payload).not.toHaveProperty("undoJournalId");
 });
 
-it("通常の version conflict は conflict error に cause を付けない", async () => {
+it("通常の version conflict は conflict error に cause を付ける", async () => {
   const conflict = new Error("version conflict");
   invoke.mockRejectedValueOnce(conflict);
   const error = await save().catch((cause: unknown) => cause);
   expect(error).toMatchObject({ name: "PhaseVersionConflictError" });
-  expect((error as Error).cause).toBeUndefined();
+  expect((error as Error).cause).toBe(conflict);
 });
 
 it("確定しなかった失敗（codex_mutate の reject）は、通知（notify）を 0 回、今と同じ例外（同じ参照）で失敗する", async () => {

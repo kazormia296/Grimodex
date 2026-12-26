@@ -225,8 +225,14 @@ function installBridge(kind: Kind) {
         const held = h.holdReply;
         h.holdReply = null;
         if (held) await held;
-        // Rust と同じく、書いた版を返す。
-        return { ok: true, value: { version: version + 1 } };
+        // Rust と同じく、書いた版と履歴の受領を返す。
+        return {
+          ok: true,
+          value: {
+            version: version + 1,
+            maintenanceTransactionId: `phase-tx-${version}`,
+          },
+        };
       }
       if (command.test(cmd)) {
         const payload = args!.payload!;

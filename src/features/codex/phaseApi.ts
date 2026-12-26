@@ -433,10 +433,7 @@ async function updatePhaseWrite(
         });
       } catch (error) {
         if (String(error).toLowerCase().includes("version conflict")) {
-          throw new PhaseVersionConflictError(
-            id,
-            opts.replay ? error : undefined,
-          );
+          throw new PhaseVersionConflictError(id, error);
         }
         throw error;
       }

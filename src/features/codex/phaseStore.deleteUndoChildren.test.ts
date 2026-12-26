@@ -133,6 +133,25 @@ import { PhaseVersionConflictError } from "./phaseOcc";
 import { usePhaseStore } from "./phaseStore";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 
+const defaultCreateEditorSticky = vi
+  .mocked(createEditorSticky)
+  .getMockImplementation()!;
+const defaultListEditorStickies = vi
+  .mocked(listEditorStickies)
+  .getMockImplementation()!;
+const defaultPhaseApiImplementations = {
+  createPhase: vi.mocked(phaseApi.createPhase).getMockImplementation()!,
+  patchPhaseAggregate: vi
+    .mocked(phaseApi.patchPhaseAggregate)
+    .getMockImplementation()!,
+  filterOverridesWithDefinition: vi
+    .mocked(phaseApi.filterOverridesWithDefinition)
+    .getMockImplementation()!,
+  deletePhase: vi.mocked(phaseApi.deletePhase).getMockImplementation()!,
+  deletePhaseWithReceipt: vi
+    .mocked(phaseApi.deletePhaseWithReceipt)
+    .getMockImplementation()!,
+};
 const history = () => useGlobalHistoryStore.getState();
 const stickyIds = () => [...db.stickies.keys()].sort();
 const addSticky = (id: string, key = "entry-1/phase-1") =>
@@ -158,11 +177,35 @@ function seedPhase() {
 }
 
 beforeEach(() => {
+  vi.mocked(createEditorSticky)
+    .mockReset()
+    .mockImplementation(defaultCreateEditorSticky);
+  vi.mocked(listEditorStickies)
+    .mockReset()
+    .mockImplementation(defaultListEditorStickies);
+  vi.mocked(phaseApi.createPhase)
+    .mockReset()
+    .mockImplementation(defaultPhaseApiImplementations.createPhase);
+  vi.mocked(phaseApi.patchPhaseAggregate)
+    .mockReset()
+    .mockImplementation(defaultPhaseApiImplementations.patchPhaseAggregate);
+  vi.mocked(phaseApi.filterOverridesWithDefinition)
+    .mockReset()
+    .mockImplementation(
+      defaultPhaseApiImplementations.filterOverridesWithDefinition,
+    );
+  vi.mocked(phaseApi.deletePhase)
+    .mockReset()
+    .mockImplementation(defaultPhaseApiImplementations.deletePhase);
+  vi.mocked(phaseApi.deletePhaseWithReceipt)
+    .mockReset()
+    .mockImplementation(defaultPhaseApiImplementations.deletePhaseWithReceipt);
   db.definitions.clear();
   db.overrides.clear();
   db.phases.clear();
   db.stickies.clear();
   history().clear();
+  usePhaseStore.getState().resetForProject();
   usePhaseStore.setState({ phasesByEntry: {}, detailOverrides: {} });
 });
 

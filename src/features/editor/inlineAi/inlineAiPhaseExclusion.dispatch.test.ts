@@ -271,9 +271,20 @@ async function dispatch(
     if (route === "競合") throw new PhaseVersionConflictError(id);
     return { ...phase(id), ...patch, version: 3 };
   });
+  vi.mocked(api.createPhase).mockImplementationOnce(async (data) => {
+    await wait();
+    return attachNativeMutationMetadata(
+      { ...phase(data.id), ...data, version: 3 },
+      { maintenanceTransactionId: "phase-create" },
+    );
+  });
   vi.mocked(api.deletePhase).mockImplementationOnce(async () => {
     await wait();
     return true;
+  });
+  vi.mocked(api.deletePhaseWithReceipt).mockImplementationOnce(async () => {
+    await wait();
+    return { deleted: true, maintenanceTransactionId: "phase-delete" };
   });
   vi.spyOn(api, "patchPhaseAggregate").mockImplementation(async () => {
     await wait();
