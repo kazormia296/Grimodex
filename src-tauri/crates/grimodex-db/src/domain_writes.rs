@@ -4481,7 +4481,12 @@ pub fn tree_node_patch_with_expected_fields(
         );
     }
     // sourceUri を null にする patch は 2 形だけ。解除は結び付きの 3 欄、
-    // 印の章でない行の通常の書込みは配置を足した 5 欄。
+    // 印の章でない行の通常の書込みは配置を足した 5 欄。どちらも結び付きの
+    // 3 欄は null に限り、sourceUri の空文字は受け付けない。
+    anyhow::ensure!(
+        payload.patch.get("sourceUri").and_then(Value::as_str) != Some(""),
+        "Invalid mount detach patch"
+    );
     let clears_source = payload.patch.get("sourceUri") == Some(&Value::Null);
     let detach = clears_source
         && payload
@@ -4508,9 +4513,11 @@ pub fn tree_node_patch_with_expected_fields(
                 .as_ref()
                 .is_some_and(|context| context.authority_route == "human-direct")
                 && payload.patch.len() == 5
-                && ["parentId", "sortOrder", "archivedAt", "sourceMtime"]
+                && ["parentId", "sortOrder"]
                     .iter()
                     .all(|key| payload.patch.contains_key(*key))
+                && payload.patch.get("sourceMtime") == Some(&Value::Null)
+                && payload.patch.get("archivedAt") == Some(&Value::Null)
                 && !payload.bump_version
                 && payload.base_version.is_none(),
             "Invalid mount detach patch"

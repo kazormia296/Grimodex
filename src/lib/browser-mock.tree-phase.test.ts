@@ -273,6 +273,47 @@ describe("browser mock typed Tree writes", () => {
     ).toEqual([{ value: settings }]);
   });
 
+  it.each([
+    ["archivedAt", "2026-12-24T01:00:00.000Z"],
+    ["sourceMtime", "t"],
+    ["sourceUri", ""],
+  ])("refuses a %s value in a placement patch", async (field, value) => {
+    const projectId = "default-project";
+    const now = "2026-12-24T01:00:00.000Z";
+    await mock.invoke("db_execute", {
+      sql: `INSERT INTO tree_nodes(id,project_id,node_type,source_uri,source_mtime,archived_at,updated_at,sort_order) VALUES
+        ('kept',?,'scene','external-root://r1/a.md','t','a',?,'a.md')`,
+      params: [projectId, now],
+      method: "run",
+    });
+    const row = () => rows(mock, "SELECT * FROM tree_nodes WHERE id='kept'");
+    const before = await row();
+
+    await expect(
+      mock.invoke("tree_node_patch", {
+        payload: {
+          projectId,
+          requestId: "keep-value",
+          origin: "human",
+          authorityRoute: "human-direct",
+          nodeId: "kept",
+          updatedAt: now,
+          bumpVersion: false,
+          patch: {
+            parentId: null,
+            sortOrder: "a5",
+            archivedAt: null,
+            sourceUri: null,
+            sourceMtime: null,
+            [field]: value,
+          },
+        },
+      }),
+    ).rejects.toThrow("Invalid mount detach patch");
+
+    expect(await row()).toEqual(before);
+  });
+
   it("persists create sortOrder and rejects stale patches before dirty/readback", async () => {
     const created = await mock.invoke<Record<string, unknown>>(
       "tree_node_create",

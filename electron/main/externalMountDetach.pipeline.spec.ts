@@ -646,3 +646,29 @@ it("印の章でない行では、配置の 5 欄のほかの形を断り、行�
   expect(await node(m.sceneId)).toEqual(before);
   expect(await registration(m.rootId)).toEqual(REGISTERED);
 });
+
+it.each([
+  ["archivedAt", "2026-12-24T01:00:00.000Z"],
+  ["sourceMtime", "2026-12-24T01:00:00.000Z"],
+  ["sourceUri", ""],
+])(
+  "配置の 5 欄で %s に値を入れた形を断り、行と登録を保つ",
+  async (field, value) => {
+    const m = await mountFolder(`refused-value-${field}`);
+    const before = await node(m.sceneId);
+
+    await expect(
+      renderer.tree.updateNode(m.sceneId, {
+        parentId: null,
+        sortOrder: "a7",
+        archivedAt: null,
+        sourceUri: null,
+        sourceMtime: null,
+        [field]: value,
+      }),
+    ).rejects.toThrow("Invalid mount detach patch");
+
+    expect(await node(m.sceneId)).toEqual(before);
+    expect(await registration(m.rootId)).toEqual(REGISTERED);
+  },
+);

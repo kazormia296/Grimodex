@@ -27462,7 +27462,9 @@ export async function createBrowserMock(
       }
     }
     // sourceUri を null にする patch は 2 形だけ。解除は結び付きの 3 欄、
-    // 印の章でない行の通常の書込みは配置を足した 5 欄。
+    // 印の章でない行の通常の書込みは配置を足した 5 欄。どちらも結び付きの
+    // 3 欄は null に限り、sourceUri の空文字は受け付けない。
+    if (patch.sourceUri === "") throw new Error("Invalid mount detach patch");
     const clearsSource = patch.sourceUri === null;
     const detach =
       clearsSource &&
@@ -27489,9 +27491,9 @@ export async function createBrowserMock(
       (identity.origin !== "human" ||
         payload.authorityRoute !== "human-direct" ||
         Object.keys(patch).length !== 5 ||
-        !["parentId", "sortOrder", "archivedAt", "sourceMtime"].every((key) =>
-          Object.hasOwn(patch, key),
-        ) ||
+        !["parentId", "sortOrder"].every((key) => Object.hasOwn(patch, key)) ||
+        patch.sourceMtime !== null ||
+        patch.archivedAt !== null ||
         payload.bumpVersion ||
         payload.baseVersion !== undefined ||
         payload.changeEvent !== undefined ||

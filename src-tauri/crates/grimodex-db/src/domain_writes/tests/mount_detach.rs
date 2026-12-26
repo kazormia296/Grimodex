@@ -506,3 +506,49 @@ fn mount_detach_setting_trigger_aborts_rows_history_feed_and_receipt() {
     .unwrap();
     apply(&db, detach()).unwrap();
 }
+
+/// 5 欄の形でも、結び付きの欄は null に限る。
+fn assert_placement_value_refused(key: &str, value: &str) {
+    let db = mounted("A");
+    let row = || {
+        db.with_conn(|conn| select_tree_node(conn, "p1", "moved"))
+            .unwrap()
+    };
+    let before = row();
+    let mut payload = placement("moved");
+    payload.patch.insert(key.into(), json!(value));
+    assert_refused(key, apply(&db, payload), INVALID);
+    assert_eq!(row(), before);
+}
+
+#[test]
+fn mount_detach_placement_refuses_an_archived_at_value() {
+    assert_placement_value_refused("archivedAt", NOW);
+}
+
+#[test]
+fn mount_detach_placement_refuses_a_source_mtime_value() {
+    assert_placement_value_refused("sourceMtime", "time");
+}
+
+#[test]
+fn mount_detach_placement_refuses_an_empty_source_uri() {
+    assert_placement_value_refused("sourceUri", "");
+}
+
+#[test]
+fn mount_detach_refuses_an_empty_source_uri_in_any_shape() {
+    let db = mounted("A");
+    for node in ["moved", "root"] {
+        let row = || {
+            db.with_conn(|conn| select_tree_node(conn, "p1", node))
+                .unwrap()
+        };
+        let before = row();
+        let mut bare = placement(node);
+        bare.patch.retain(|key, _| key == "sourceUri");
+        bare.patch.insert("sourceUri".into(), json!(""));
+        assert_refused(node, apply(&db, bare), INVALID);
+        assert_eq!(row(), before);
+    }
+}
