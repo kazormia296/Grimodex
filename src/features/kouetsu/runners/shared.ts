@@ -155,12 +155,22 @@ export function launchMulti(
   hooks?: KouetsuRunHooks,
 ): Promise<KouetsuRunOutcome> {
   return new Promise((resolve) => {
+    let started = false;
+    let terminal: KouetsuRunOutcome | undefined;
+    const finish = (outcome: KouetsuRunOutcome) => {
+      if (started) resolve(outcome);
+      else terminal = outcome;
+    };
     runPostEffectMulti(req, {
       beforeStart: hooks?.beforeStart,
-      onDone: (e) => resolve(normalizeDone(e)),
-      onError: (e) => resolve(postEffectFailure(e.error)),
+      onDone: (e) => finish(normalizeDone(e)),
+      onError: (e) => finish(postEffectFailure(e.error)),
     })
-      .then(({ runId }) => hooks?.onRunStarted?.(runId))
+      .then(({ runId }) => {
+        started = true;
+        hooks?.onRunStarted?.(runId);
+        if (terminal) resolve(terminal);
+      })
       .catch((err) => resolve(postEffectFailure(err)));
   });
 }

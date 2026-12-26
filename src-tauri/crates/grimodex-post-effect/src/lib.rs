@@ -434,8 +434,7 @@ pub struct StartPostEffectRunMultiArgs {
     endpoint_id_override: Option<String>,
     prompt_version: String,
     input_hash: String,
-    /// Snapshot guard. Required for Impact Review and rejected for every other
-    /// multi-run effect.
+    /// Snapshot guard. Required for Impact Review and accepted for project/folder consistency.
     #[serde(default)]
     source_guard: Option<SqliteSourceRevisionGuard>,
     scenes: Vec<ScenePayload>,
@@ -5531,11 +5530,7 @@ async fn run_multi_task<R, A>(
     );
 
     let mut filtered = false;
-    let baseline = if effect_type == "consistency" {
-        read_codex_visibility(&runtime, &project_id)
-    } else {
-        impact_baseline
-    };
+    let baseline = impact_baseline;
     let mut scene_iter = scenes.into_iter().enumerate();
     while let Some((idx, scene)) = scene_iter.next() {
         if runtime.is_aborted(&run_id) {
@@ -6743,8 +6738,8 @@ where
     // AI開始のいずれよりも前に同期rejectする。
     ensure_multi_scenes_belong_to_project(&runtime, &args.project_id, &args.scenes)?;
 
-    // impact_review uses this pre-acceptance snapshot; consistency rereads it in run_multi_task.
-    let impact_baseline = if args.source_guard.is_some() {
+    // Capture visibility before acceptance for guarded consistency and impact review.
+    let impact_baseline = if args.source_guard.is_some() || effect_type == "consistency" {
         read_codex_visibility(&runtime, &args.project_id)
     } else {
         Ok(CodexVisibility::default())
@@ -7552,20 +7547,12 @@ mod runtime_contract_tests {
         args.scope_target_id = Some("scene-own".to_string());
         args.source_guard = Some(source_guard(runtime.db.db()));
 
-        let outcome = ensure_post_effect_run(
-            &runtime,
-            PROJECT,
-            "consistency",
-            "folder",
-            args.scope_target_id.as_deref(),
-            "audit-model",
-            "consistency_v1.4",
-            "folder-consistency-guard-match",
-            args.source_guard.as_ref(),
-        )
-        .expect("matching folder consistency guard is accepted");
+        args.input_hash = "folder-consistency-guard-match".to_string();
+        let started = start_post_effect_run_multi(runtime.clone(), FakeAi::default(), args)
+            .await
+            .expect("matching folder consistency guard is accepted through multi start");
 
-        assert!(matches!(outcome, EnsureRunOutcome::Created(_)));
+        assert!(!started.run_id.is_empty());
         assert_eq!(run_count(&runtime), 1);
     }
 
@@ -7803,7 +7790,7 @@ mod runtime_contract_tests {
             "consistency".into(),
             None,
             RoleProviderOverride::default(),
-            Ok(CodexVisibility::default()),
+            read_codex_visibility(runtime, PROJECT),
         )
         .await;
         Arc::try_unwrap(sent).unwrap().into_inner().unwrap()
