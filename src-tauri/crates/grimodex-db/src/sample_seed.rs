@@ -1117,9 +1117,15 @@ mod tests {
                             normalize_summary_for_storage(value, &SummaryOrigin::Unmarked, None)
                         });
                         assert!(stored == expected, "{language}: {}", entry.id);
-                        if let Some(input) = entry.summary.as_deref().filter(|value| !value.is_empty()) {
+                        if let Some(input) =
+                            entry.summary.as_deref().filter(|value| !value.is_empty())
+                        {
                             let stored = stored.as_deref().expect("non-empty summary stored");
-                            assert!(summary_plain(stored) == summary_plain(input), "{language}: {}", entry.id);
+                            assert!(
+                                summary_plain(stored) == summary_plain(input),
+                                "{language}: {}",
+                                entry.id
+                            );
                             let indexed: String = conn.query_row(
                                 "SELECT summary FROM codex_fts WHERE entry_id = ?1",
                                 [&entry.id],
@@ -1254,7 +1260,7 @@ mod tests {
                      WHERE ce.project_id = 'default-project' LIMIT 1",
                     [],
                 )?;
-                // 正規化されると byte が変わる形の文書（空白とキー順が保存形と違う）。
+                // 正規化されると byte が変わる形の文書（空白が保存形と違う）。
                 conn.execute(
                     "INSERT INTO codex_entry_phases (id, entry_id, anchor_node_id, label, summary_override,
                         content_override, context_mode_override, created_at, updated_at, version)
@@ -1329,27 +1335,57 @@ mod tests {
                     let _ = std::fs::remove_dir_all(&self.0);
                 }
             }
-            let root = std::env::temp_dir().join(format!("sample-seed-summary-{}", uuid::Uuid::new_v4()));
+            let root =
+                std::env::temp_dir().join(format!("sample-seed-summary-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&root).unwrap();
             let _root = TempRoot(root.clone());
             let settings_path = root.join("global-settings.json");
-            crate::workspace::write_global_settings(&settings_path, &crate::workspace::GlobalSettings::default()).unwrap();
-            let settings = GlobalSettingsPath { path: settings_path.clone(), write_lock: std::sync::Mutex::new(()) };
+            crate::workspace::write_global_settings(
+                &settings_path,
+                &crate::workspace::GlobalSettings::default(),
+            )
+            .unwrap();
+            let settings = GlobalSettingsPath {
+                path: settings_path.clone(),
+                write_lock: std::sync::Mutex::new(()),
+            };
             let bundle = select_seed("en");
             seed_workspace_from_bundle(&settings, bundle, FULL_AI_POLICY).unwrap();
             let before_settings = std::fs::read(&settings_path).unwrap();
-            let before_generations = std::fs::read_dir(&root).unwrap().filter_map(Result::ok)
-                .filter(|entry| entry.file_name().to_string_lossy().starts_with("sample-workspace-")).count();
+            let before_generations = std::fs::read_dir(&root)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("sample-workspace-")
+                })
+                .count();
             let extra_sql = format!(
                 "{}\nCREATE TEMP TRIGGER fail_phase_summary BEFORE UPDATE OF summary_override ON codex_entry_phases BEGIN SELECT RAISE(ABORT, 'seed phase normalization failure'); END;",
                 bundle.extra_sql,
             );
-            let failing_bundle = SeedBundle { extra_sql: Box::leak(extra_sql.into_boxed_str()), ..bundle };
-            let error = seed_workspace_from_bundle(&settings, failing_bundle, FULL_AI_POLICY).unwrap_err();
-            assert!(error.to_string().contains("seed phase normalization failure"));
+            let failing_bundle = SeedBundle {
+                extra_sql: Box::leak(extra_sql.into_boxed_str()),
+                ..bundle
+            };
+            let error =
+                seed_workspace_from_bundle(&settings, failing_bundle, FULL_AI_POLICY).unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("seed phase normalization failure"));
             assert_eq!(std::fs::read(&settings_path).unwrap(), before_settings);
-            let after_generations = std::fs::read_dir(&root).unwrap().filter_map(Result::ok)
-                .filter(|entry| entry.file_name().to_string_lossy().starts_with("sample-workspace-")).count();
+            let after_generations = std::fs::read_dir(&root)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("sample-workspace-")
+                })
+                .count();
             assert_eq!(after_generations, before_generations);
             seed_workspace_from_bundle(&settings, bundle, FULL_AI_POLICY).unwrap();
         }
