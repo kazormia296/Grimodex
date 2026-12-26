@@ -2,6 +2,8 @@ import { strFromU8, unzipSync } from "fflate";
 import { describe, expect, it, vi } from "vitest";
 
 import packageJson from "../../../package.json";
+import en from "@/locales/en.json";
+import ja from "@/locales/ja.json";
 import type { ProjectAuthorshipReport } from "@/features/attribution/projectAuthorship";
 import type { ProvenanceDisclosureReport } from "@/features/attribution/provenance";
 import {
@@ -164,6 +166,7 @@ describe("AI audit bundle export", () => {
       buildLegacyEvidence: vi.fn(async (projectId) =>
         legacyEvidenceFixture(projectId),
       ),
+      readChronicleAiEvents: vi.fn(async () => []),
     };
 
     const result = await buildAiAuditBundle("project-1", {
@@ -294,6 +297,36 @@ describe("AI audit bundle export", () => {
     expect(
       executionSummary.pathRegistryCoverage.observedUnregisteredPathIds,
     ).toEqual(["review.comment", "synopsis.generate"]);
+    const contentScopeNotice =
+      "This ZIP also includes the full text of material the AI has never touched and of material kept private from the AI.";
+    const readme = strFromU8(archive["README.md"]);
+    expect(manifest.contentScopeNotice).toContain(contentScopeNotice);
+    expect(manifest.contentScopeNotice).toContain("semantic-search index");
+    expect(manifest.contentScopeNotice).toContain("edit records");
+    expect(manifest.contentScopeNotice).toContain("AI processing records");
+    expect(readme).toContain(contentScopeNotice);
+    expect(readme).toContain("Semantic-search index");
+    expect(readme).toContain("Edit records");
+    expect(readme).toContain("AI processing records");
+    expect(readme).toContain("reranker candidate text");
+    expect(en.attribution.exportAiAuditBundleContentScope).toContain(
+      "material the AI has never touched and of material kept private from the AI",
+    );
+    expect(en.attribution.exportAiAuditBundleTitle).toContain(
+      "semantic-search index, the edit records, and the AI processing records",
+    );
+    expect(en.attribution.exportAiAuditBundleTitle).toContain(
+      "Titles and names are included too.",
+    );
+    expect(ja.attribution.exportAiAuditBundleContentScope).toBe(
+      "AI使用証拠監査ZIP には、AI が触れていない資料や、AI に非公開の資料の本文も入ります。",
+    );
+    expect(ja.attribution.exportAiAuditBundleTitle).toContain(
+      "意味検索の索引、編集の記録、AI の処理の記録",
+    );
+    expect(ja.attribution.exportAiAuditBundleTitle).toContain(
+      "題名や名前も含みます。",
+    );
     expect(strFromU8(archive["README.md"])).toContain(
       "including executions whose output was not inserted into the manuscript",
     );
@@ -303,7 +336,13 @@ describe("AI audit bundle export", () => {
     expect(strFromU8(archive["README.md"])).toContain(
       "not a full database archive",
     );
-    expect(strFromU8(archive["README.md"])).toContain("content_versions");
+    expect(readme).toContain(
+      "Semantic-index artifacts preserve the stored source/chunk text, model ID",
+    );
+    expect(readme).toContain(
+      "successful outputs are preserved verbatim, so secrets supplied",
+    );
+    expect(readme).toContain("content_versions");
     expect(strFromU8(archive["README.md"])).toContain("project_snapshot_*");
     expect(strFromU8(archive["README.md"])).toContain("state_snapshots");
     expect(strFromU8(archive["README.md"])).toContain(
@@ -463,6 +502,7 @@ describe("AI audit bundle export", () => {
       buildLegacyEvidence: vi.fn(async (projectId) =>
         legacyEvidenceFixture(projectId),
       ),
+      readChronicleAiEvents: vi.fn(async () => []),
     };
   }
 
@@ -604,6 +644,111 @@ describe("AI audit bundle export", () => {
         byte.toString(16).padStart(2, "0"),
       ).join(""),
     );
+  });
+
+  const chronicleFile = "reports/chronicle-ai-extraction-events.json";
+
+  it("年表の AI 抽出の一覧を、件数と取り消しの印つきで 4 項目だけ入れる", async () => {
+    const native = "6f9619ff-8b86-4d01-b42d-00cf4fc964ff";
+    const row = { kind: "event", appliedAt: "2026-08-01T00:00:00.000Z" };
+    const result = await buildAiAuditBundle("project-1", {
+      dependencies: {
+        ...emptyDependencies(),
+        readChronicleAiEvents: vi.fn(async () => [
+          { ...row, eventId: native, undone: false },
+          { ...row, eventId: native, undone: true },
+          {
+            ...row,
+            eventId: "PRIVATE-TITLE",
+            undone: false,
+            title: "PRIVATE-TITLE",
+            payload_json: '{"note":"PRIVATE-PAYLOAD"}',
+          },
+        ]),
+      },
+    });
+    const archive = unzipSync(result.bytes);
+
+    expect(JSON.parse(strFromU8(archive[chronicleFile]))).toEqual({
+      statement: ja.attribution.aiAudit.chronicleAiEventsStatement,
+      events: [
+        { ...row, eventId: native, undone: false },
+        { ...row, eventId: native, undone: true },
+        { ...row, eventId: "", undone: false },
+      ],
+    });
+    expect(result.manifest.sections.chronicleAiExtractionEvents).toMatchObject({
+      file: chronicleFile,
+      rowCount: 3,
+    });
+    expect(result.manifest.files[chronicleFile]).toBeDefined();
+    const readme = strFromU8(archive["README.md"]);
+    expect(readme).toContain(en.attribution.aiAudit.chronicleAiEventsStatement);
+    expect(readme).toContain(`\`${chronicleFile}\` (rows: 3)`);
+    expect(readme).toContain("Remaining limitation:");
+    const everything = Object.values(archive)
+      .map((bytes) => strFromU8(bytes))
+      .join("\n");
+    expect(everything).not.toContain("PRIVATE-TITLE");
+    expect(everything).not.toContain("PRIVATE-PAYLOAD");
+  });
+
+  it("年表の一覧の番号は、小文字の UUID v4 の形だけを出し、ほかは空にして件数に数える", async () => {
+    const native = "6f9619ff-8b86-4d01-b42d-00cf4fc964ff";
+    const eventIds = [
+      native,
+      "6f9619ff-8b86-1d01-b42d-00cf4fc964ff", // v1
+      "6f9619ff-8b86-7d01-b42d-00cf4fc964ff", // v7
+      native.toUpperCase(),
+      "",
+      ` ${native}`,
+      `${native} `,
+    ];
+    const result = await buildAiAuditBundle("project-1", {
+      dependencies: {
+        ...emptyDependencies(),
+        readChronicleAiEvents: vi.fn(async () =>
+          eventIds.map((eventId) => ({
+            eventId,
+            kind: "event",
+            appliedAt: "2026-08-01T00:00:00.000Z",
+            undone: false,
+          })),
+        ),
+      },
+    });
+    const archive = unzipSync(result.bytes);
+    const { events } = JSON.parse(strFromU8(archive[chronicleFile])) as {
+      events: { eventId: string }[];
+    };
+
+    expect(events.map((event) => event.eventId)).toEqual([
+      native,
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+    ]);
+    const manifest = JSON.parse(
+      strFromU8(archive["manifest.json"]),
+    ) as AiAuditBundleManifest;
+    expect(manifest.sections.chronicleAiExtractionEvents.rowCount).toBe(7);
+    expect(strFromU8(archive["README.md"])).toContain(
+      `\`${chronicleFile}\` (rows: 7)`,
+    );
+  });
+
+  it("年表の一覧の読み取りが想定外の形なら、書き出しを止める", async () => {
+    await expect(
+      buildAiAuditBundle("project-1", {
+        dependencies: {
+          ...emptyDependencies(),
+          readChronicleAiEvents: vi.fn(async () => ({ events: [] })),
+        },
+      }),
+    ).rejects.toThrow("chronicle_ai_event_list: unexpected shape");
   });
 
   it("records the renderer frozen-read proof without claiming a native atomic snapshot", async () => {

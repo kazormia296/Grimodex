@@ -73,7 +73,7 @@ const baseline: CodexSnapshot = {
   aliases: [],
   summary: "15歳。",
   contentPlain: "町に住む。",
-  details: [{ name: "年齢", value: "15" }],
+  details: [{ definitionId: "def-年齢", name: "年齢", value: "15" }],
   phases: [],
 };
 
@@ -83,7 +83,7 @@ function built(
 ) {
   return {
     snapshot,
-    includedDetailNames: new Set(["年齢"]),
+    includedDetails: new Map([["def-年齢", "年齢"]]),
     projectId: "p1",
     entryType: "character",
     entryName: snapshot.name,
@@ -104,7 +104,7 @@ function built(
 const twoChanges: CodexSnapshot = {
   ...baseline,
   summary: "17歳。",
-  details: [{ name: "年齢", value: "17" }],
+  details: [{ definitionId: "def-年齢", name: "年齢", value: "17" }],
 };
 
 function arrange(

@@ -6,6 +6,11 @@ import {
   sha256AuditHex,
 } from "@/lib/aiAuditHash";
 import { exportedAuditPayload } from "./exportReasoning";
+import i18next from "@/lib/i18n";
+import {
+  readChronicleAiEvents,
+  toChronicleAiEventRows,
+} from "./chronicleAiEvents";
 
 import {
   buildProjectAuthorshipReport,
@@ -49,6 +54,7 @@ import {
 
 export const AI_AUDIT_BUNDLE_SCHEMA = "grimodex/ai-use-audit-bundle/v1";
 export const AI_AUDIT_EXPORT_PAGE_SIZE = 1_000;
+const CHRONICLE_AI_EVENTS_FILE = "reports/chronicle-ai-extraction-events.json";
 
 interface ChainArtifact {
   readonly scopeId: string;
@@ -108,6 +114,7 @@ export interface AiAuditBundleManifest {
     readonly id: string;
     readonly title: string;
   };
+  readonly contentScopeNotice: string;
   readonly sections: {
     readonly currentRemainingAiContent: {
       readonly scope: "body-text-only";
@@ -119,6 +126,11 @@ export interface AiAuditBundleManifest {
       readonly projectLedgerFile: string;
       readonly workspaceLedgerFile: string;
       readonly executionSummaryFile: string;
+      readonly note: string;
+    };
+    readonly chronicleAiExtractionEvents: {
+      readonly file: string;
+      readonly rowCount: number;
       readonly note: string;
     };
     readonly selectedSurvivingLegacyEvidence: {
@@ -228,6 +240,7 @@ export interface AiAuditBundleDependencies {
     projectId: string,
     options: { readonly assertWorkspaceUnchanged: () => void },
   ): Promise<LegacyEvidenceCollection>;
+  readChronicleAiEvents(projectId: string): Promise<unknown>;
   snapshotWorkspacePath?(): string;
   assertWorkspaceUnchanged?(expectedWorkspacePath: string): void;
 }
@@ -244,6 +257,7 @@ const DEFAULT_DEPENDENCIES: AiAuditBundleDependencies = {
     }),
   buildLegacyEvidence: (projectId, options) =>
     loadLegacyEvidence(projectId, options),
+  readChronicleAiEvents,
   snapshotWorkspacePath: snapshotAiAuditWorkspacePath,
   assertWorkspaceUnchanged: assertAiAuditWorkspacePath,
 };
@@ -806,6 +820,14 @@ Logical AI path usage is compared against \`AI_PATHS\`. Deployed runtime routes 
 Project chain: ${project.highWaterSequence} events, high-water ${project.highWaterHash}, verify=${project.verify.ok}.
 Workspace chain: ${workspace.highWaterSequence} events, high-water ${workspace.highWaterHash}, verify=${workspace.verify.ok}.${project.exportedTailHash || workspace.exportedTailHash ? "\nWhere exportedTailHash is present, the ZIP copy omits OpenAI reasoning ciphertext and has its own hash chain. highWaterHash and verify refer to the original database chain." : ""}
 
+## Content scope: read before sharing
+
+This ZIP also includes the full text of material the AI has never touched and of material kept private from the AI. Selection by AI origin does not apply to these files. The text mainly appears in these places, and it can also appear in other files:
+- Semantic-search index (text split into chunks): \`legacy-evidence/scene_chunks.jsonl\`, \`legacy-evidence/codex_chunks.jsonl\`, \`legacy-evidence/event_chunks.jsonl\`.
+- Edit records (typed text, titles, names, and before and after values): \`legacy-evidence/change_events.jsonl\`.
+- AI processing records (the text read while building the local search index and reranker candidate text): \`ledger/project-events.jsonl\`.
+Rows in these files do not say whether their text was private. Text from before an edit, and text deleted later, can remain in the edit records and the ledger.
+
 ## 3. Selected surviving legacy evidence
 
 The \`legacy-evidence/\` directory contains a deliberately selected set of surviving project-scoped rows from pre-ledger and parallel persistence. Selection uses explicit AI fields, canonical ownership joins, structured authorship marks, assistant-message links, tracked-write surfaces, or semantic-index ownership. It is not a full database archive and does not claim complete coverage before the forward ledger existed. It does not fabricate or reconstruct missing prompts, responses, execution attempts, or terminal outcomes. Deleted rows and AI activity that was never persisted cannot be recovered. Some rows may duplicate evidence also present in the forward ledger.
@@ -839,6 +861,12 @@ Project retry evidence: execution.retrying events=${project.coverage.executionRe
 Project post-terminal lifecycle anomalies: events=${project.coverage.postTerminalEventCount}; executions=${project.coverage.postTerminalExecutionCount}; transport-attempt events=${project.coverage.postTerminalTransportAttemptCount}.
 Workspace post-terminal lifecycle anomalies: events=${workspace.coverage.postTerminalEventCount}; executions=${workspace.coverage.postTerminalExecutionCount}; transport-attempt events=${workspace.coverage.postTerminalTransportAttemptCount}.
 Events with unknown application runtime version (project/workspace): ${project.coverage.unknownAppVersionEventCount}/${workspace.coverage.unknownAppVersionEventCount}. An unknown value is retained truthfully when a native recorder cannot safely obtain the Electron application version; it is not replaced with a component or crate version.
+
+## 4. Events from the Chronicle's AI extraction
+
+\`${manifest.sections.chronicleAiExtractionEvents.file}\` (rows: ${manifest.sections.chronicleAiExtractionEvents.rowCount}). This list shows the events that were imported through the Chronicle's AI extraction. It also includes content that was edited by hand before import. Events made by extraction in earlier versions (up to 2.0.10) are not included.
+
+Each row holds only the event ID (empty when the stored value is not in the ID format Grimodex generates), the kind, the date and time it was imported, and whether that import was undone. Remaining limitation: the list does not identify events that were later retracted by a compensating record, or deleted by the author or an AI, so they can still appear as not undone.
 
 ## Scope and limitations
 
@@ -988,6 +1016,10 @@ export async function buildAiAuditBundle(
   assertWorkspaceUnchanged();
   assertLegacyEvidenceContract(legacyEvidence, projectId);
   assertWorkspaceUnchanged();
+  const chronicleAiEvents = toChronicleAiEventRows(
+    await dependencies.readChronicleAiEvents(projectId),
+  );
+  assertWorkspaceUnchanged();
   const projectChain = await loadChain(
     projectId,
     dependencies,
@@ -1031,6 +1063,8 @@ export async function buildAiAuditBundle(
         : "No renderer frozen-read proof was supplied to this low-level bundle assembly call. This is not a native multi-table database snapshot and does not exclude concurrent application or external-process writes.",
     },
     project: { id: projectId, title: authorship.projectTitle },
+    contentScopeNotice:
+      "This ZIP also includes the full text of material the AI has never touched and of material kept private from the AI. It appears in the semantic-search index, edit records, and AI processing records, including reranker candidate text. Titles and names are included too.",
     sections: {
       currentRemainingAiContent: {
         scope: "body-text-only",
@@ -1043,6 +1077,11 @@ export async function buildAiAuditBundle(
         workspaceLedgerFile: "ledger/workspace-events.jsonl",
         executionSummaryFile: "reports/execution-summary.json",
         note: "Forward execution ledger includes observed AI work after auditing became available, even when it did not directly produce manuscript prose; it is not a prior-history backfill.",
+      },
+      chronicleAiExtractionEvents: {
+        file: CHRONICLE_AI_EVENTS_FILE,
+        rowCount: chronicleAiEvents.length,
+        note: "Events imported through the Chronicle's AI extraction, with undone imports kept and marked. Events made by extraction in versions up to 2.0.10 are not included.",
       },
       selectedSurvivingLegacyEvidence: {
         directory: "legacy-evidence/",
@@ -1119,6 +1158,12 @@ export async function buildAiAuditBundle(
     "README.md": strToU8(readme(baseManifest)),
     "ledger/project-events.jsonl": strToU8(projectEventsJsonl),
     "ledger/workspace-events.jsonl": strToU8(workspaceEventsJsonl),
+    [CHRONICLE_AI_EVENTS_FILE]: strToU8(
+      stableJson({
+        statement: i18next.t("attribution.aiAudit.chronicleAiEventsStatement"),
+        events: chronicleAiEvents,
+      }),
+    ),
     "reports/authorship-report.json": strToU8(stableJson(authorship)),
     "reports/provenance-disclosure.json": strToU8(stableJson(provenance)),
     "reports/execution-summary.json": strToU8(

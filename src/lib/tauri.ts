@@ -379,6 +379,7 @@ const DERIVED_INDEX_COMMANDS = new Set([
 const AUDIT_EXPORT_READ_COMMANDS = new Set([
   "ai_audit_read_snapshot",
   "ai_audit_verify",
+  "chronicle_ai_event_list",
 ]);
 
 function sqlCodeOnly(sql: string): string | null {

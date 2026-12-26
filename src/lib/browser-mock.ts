@@ -177,6 +177,7 @@ const RUST_ONLY_BROWSER_TABLES = new Set([
   "session_work_task_links",
   "narrative_structure_health_findings",
   "narrative_structure_health_changes",
+  "narrative_author_orders",
   "narrative_codex_context_clear_marks",
   "narrative_codex_context_texts",
   "codex_state_changes",
@@ -1612,6 +1613,7 @@ function migrateBrowserAiAuditLedger(db: Database): boolean {
 }
 
 const BROWSER_DOMAIN_MIGRATION_TABLES = [
+  "events",
   "scene_events",
   "plot_threads",
   "plot_thread_scene_links",
@@ -1624,6 +1626,11 @@ const BROWSER_DOMAIN_MIGRATION_TABLES = [
 ] as const;
 
 const BROWSER_DOMAIN_MIGRATION_COLUMNS = [
+  [
+    "events",
+    "date_origin",
+    "TEXT NULL CHECK (date_origin IS NULL OR date_origin = 'app-provisional')",
+  ],
   ["scene_events", "incarnation_token", "TEXT NOT NULL DEFAULT ''"],
   ["plot_threads", "version", "INTEGER NOT NULL DEFAULT 0"],
   ["plot_thread_scene_links", "version", "INTEGER NOT NULL DEFAULT 0"],
@@ -28868,6 +28875,9 @@ export async function createBrowserMock(
         return (await handleAiAuditReadSnapshot(args)) as T;
       case "ai_audit_verify":
         return (await handleAiAuditVerify(args)) as T;
+      // The browser mock keeps no narrative apply records, so the audit list is empty.
+      case "chronicle_ai_event_list":
+        return [] as T;
       case "lint_ignore_list":
         return handleLintIgnoreList(args) as T;
       case "lint_ignore_list_scene":

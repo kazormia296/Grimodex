@@ -11530,6 +11530,23 @@ impl Backend {
         .await
     }
 
+    /// 年表の AI 抽出を通って取り込まれた出来事の一覧（AI 使用証拠監査 ZIP 用の作者本人の読み取り）。
+    /// 読み取り取引の中で読み、書き込みの経路を持たない。返すのは番号・種類・日時・取り消し済みかだけ。
+    #[napi]
+    pub async fn chronicle_ai_event_list(&self, project_id: String) -> Result<String> {
+        use grimodex_db::narrative_extraction::chronicle_ai_event_list as list;
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            with_db_state(&state.ws, |db| {
+                let events = db.with_read_transaction(|conn| {
+                    Ok(list::chronicle_ai_event_list(conn, &project_id)?)
+                })?;
+                Ok(serde_json::to_string(&events)?)
+            })
+        })
+        .await
+    }
+
     #[napi]
     pub async fn author_declaration_summary(&self, project_id: String) -> Result<String> {
         use grimodex_db::narrative_extraction::author_declaration_summary::{summary, READ_FAILED};
