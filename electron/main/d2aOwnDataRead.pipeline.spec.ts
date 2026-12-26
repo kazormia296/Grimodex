@@ -1243,14 +1243,21 @@ it("publishes a relation review page through the router and Native before and af
     excludedRelationCount: expect.any(Number),
     skippedNameRecordCount: expect.any(Number),
   });
-  expect(page.rows).toHaveLength(1);
-  expect(page.rows[0].relationId).toBe("bulk-visible-relation");
+  // 件数は固定。sample 作品の関係 9 件は seed 由来で、一覧の対象に入る。
+  expect(page.rows).toHaveLength(10);
+  const visible = page.rows.find(
+    (row) => row.relationId === "bulk-visible-relation",
+  );
+  expect(visible).toBeDefined();
+  expect(
+    page.rows.some((row) => row.relationId === "bulk-hidden-relation"),
+  ).toBe(false);
   expect(page.excludedRelationCount).toBe(1);
   expect(page.skippedNameRecordCount).toBe(0);
   expect(page.affectedRelations).toEqual([]);
   expect(page.excludedByRevision).toEqual([]);
   expect(page.nextCursor).toBeNull();
-  expect(page.rows[0].initialScene?.sceneId).toBe(sceneId);
+  expect(visible?.initialScene?.sceneId).toBe(sceneId);
   expect(JSON.stringify(page)).not.toContain(bodyMarker);
   expect(JSON.stringify(page)).not.toContain(titleMarker);
   for (const row of page.rows) {
