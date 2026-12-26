@@ -90,9 +90,8 @@ function persistedSchema(kind: PersistedProseMirrorSchema): Schema {
     fileBackedSchema ??= getSchema(getFileBackedEditorExtensions());
     return fileBackedSchema;
   }
-  // 抽出の database 側は、解除した場面向けの node（taskList・image）を足さない。
   databaseSchema ??= getSchema(
-    getEditorExtensions({ scene: false, setMentionPopup: () => {} }),
+    getEditorExtensions({ setMentionPopup: () => {} }),
   );
   return databaseSchema;
 }
