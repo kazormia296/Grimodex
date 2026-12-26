@@ -6,6 +6,7 @@ import type { TreeNodeData } from "@/features/tree/types";
 import type { CodexEntry } from "./api";
 import * as phaseApi from "./phaseApi";
 import { attachWrittenVersion, writtenVersionOf } from "./writtenVersion";
+import { getNativeMutationMetadata } from "@/lib/nativeMutationMetadata";
 import { isCodexContextModeHiddenFromAi } from "./context/codexVisibilityPolicy";
 import {
   beginPhaseCreationExclusion,
@@ -157,12 +158,13 @@ function markPhaseListUnverified(entryId: string): void {
 async function createStoredPhase(
   epoch: number,
   data: Parameters<typeof phaseApi.createPhase>[0],
+  options?: Parameters<typeof phaseApi.createPhase>[1],
 ): Promise<CodexEntryPhase> {
   const { entryId } = data;
   invalidatePhaseEntryLoads(entryId);
   let phase: CodexEntryPhase;
   try {
-    phase = await phaseApi.createPhase(data);
+    phase = await phaseApi.createPhase(data, options);
   } catch (error) {
     if (
       error instanceof PhaseEntryWriteUnverifiedError &&
@@ -515,7 +517,18 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
     }
 
     if (!useGlobalHistoryStore.getState().isReplaying) {
+      const originalTransactionId =
+        getNativeMutationMetadata(phase)?.maintenanceTransactionId;
+      if (!originalTransactionId) {
+        debugLog.error(
+          "PhaseStore",
+          "createPhase",
+          "missing maintenance transaction id",
+        );
+        return phase;
+      }
       const cap = {
+        originalTransactionId,
         phase: { ...phase },
         projectEpoch: epoch,
         // 読み直した行でなく、作成が書いた版。直後の外の変更を取り消しで消さない。
@@ -545,6 +558,10 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
             );
             await phaseApi.deletePhase(cap.phase.id, {
               expectedVersion: cap.deleteVersion,
+              replay: {
+                origin: "undo",
+                originalTransactionId: cap.originalTransactionId,
+              },
             });
             if (get().projectEpoch !== cap.projectEpoch) return;
             invalidatePhaseEntryLoads(cap.phase.entryId);
@@ -568,21 +585,30 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
           if (get().projectEpoch !== cap.projectEpoch) return;
           const finish = beginPhaseCreationExclusion(cap.phase.entryId);
           try {
-            const restored = await createStoredPhase(cap.projectEpoch, {
-              id: cap.phase.id,
-              entryId: cap.phase.entryId,
-              anchorNodeId: cap.phase.anchorNodeId ?? null,
-              label: cap.phase.label,
-              summaryOverride: cap.phase.summaryOverride ?? null,
-              contentOverride: cap.phase.contentOverride ?? null,
-              contextModeOverride: cap.phase.contextModeOverride ?? null,
-              // Re-creation must never reuse the pre-delete OCC token. A stale
-              // editor that loaded the Phase before undo would otherwise pass
-              // CAS after redo (ABA).
-              version: cap.deleteVersion + 1,
-              createdAt: cap.phase.createdAt,
-              updatedAt: cap.phase.updatedAt,
-            });
+            const restored = await createStoredPhase(
+              cap.projectEpoch,
+              {
+                id: cap.phase.id,
+                entryId: cap.phase.entryId,
+                anchorNodeId: cap.phase.anchorNodeId ?? null,
+                label: cap.phase.label,
+                summaryOverride: cap.phase.summaryOverride ?? null,
+                contentOverride: cap.phase.contentOverride ?? null,
+                contextModeOverride: cap.phase.contextModeOverride ?? null,
+                // Re-creation must never reuse the pre-delete OCC token. A stale
+                // editor that loaded the Phase before undo would otherwise pass
+                // CAS after redo (ABA).
+                version: cap.deleteVersion + 1,
+                createdAt: cap.phase.createdAt,
+                updatedAt: cap.phase.updatedAt,
+              },
+              {
+                replay: {
+                  origin: "redo",
+                  originalTransactionId: cap.originalTransactionId,
+                },
+              },
+            );
             if (get().projectEpoch !== cap.projectEpoch) return;
             cap.deleteVersion = writtenVersionOf(restored);
             advancePhaseHistoryVersion(
@@ -703,6 +729,16 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
 
       if (!before) return updated;
       if (useGlobalHistoryStore.getState().isReplaying) return updated;
+      const originalTransactionId =
+        getNativeMutationMetadata(updated)?.maintenanceTransactionId;
+      if (!originalTransactionId) {
+        debugLog.error(
+          "PhaseStore",
+          "updatePhase",
+          "missing maintenance transaction id",
+        );
+        return updated;
+      }
 
       const undoPatch: Parameters<typeof phaseApi.updatePhase>[1] = {};
       const restoreField = <K extends keyof typeof undoPatch>(key: K) => {
@@ -712,6 +748,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
       };
       (Object.keys(data) as (keyof typeof data)[]).forEach(restoreField);
       const cap = {
+        originalTransactionId,
         id,
         before: { ...before },
         undoPatch,
@@ -770,6 +807,10 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
             try {
               restored = await phaseApi.updatePhase(cap.id, cap.undoPatch, {
                 baseVersion,
+                replay: {
+                  origin: "undo",
+                  originalTransactionId: cap.originalTransactionId,
+                },
               });
             } catch (error) {
               return reflectUnverifiedReplay(error, cap.undoPatch, baseVersion);
@@ -817,6 +858,10 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
             try {
               reapplied = await phaseApi.updatePhase(cap.id, cap.redoPatch, {
                 baseVersion,
+                replay: {
+                  origin: "redo",
+                  originalTransactionId: cap.originalTransactionId,
+                },
               });
             } catch (error) {
               return reflectUnverifiedReplay(error, cap.redoPatch, baseVersion);
@@ -880,11 +925,14 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
       invalidatePhaseEntryLoads(entryId);
 
       let deleted: boolean;
+      let maintenanceTransactionId: string | undefined;
       try {
-        deleted = await phaseApi.deletePhase(
+        const result = await phaseApi.deletePhaseWithReceipt(
           id,
           beforePhase ? { expectedVersion: beforePhase.version } : undefined,
         );
+        deleted = result.deleted;
+        maintenanceTransactionId = result.maintenanceTransactionId;
       } catch (error) {
         if (error instanceof PhaseVersionConflictError) {
           toast.error(i18next.t("phase.editConflict"));
@@ -919,8 +967,17 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
 
       if (!beforePhase || !stickies) return;
       if (useGlobalHistoryStore.getState().isReplaying) return;
+      if (!maintenanceTransactionId) {
+        debugLog.error(
+          "PhaseStore",
+          "deletePhase",
+          "missing maintenance transaction id",
+        );
+        return;
+      }
 
       const cap = {
+        originalTransactionId: maintenanceTransactionId,
         stickies,
         phase: { ...beforePhase },
         overrides: beforeOverrides.map((ov) => ({ ...ov })),
@@ -941,26 +998,35 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
           if (get().projectEpoch !== cap.projectEpoch) return;
           const finish = beginPhaseCreationExclusion(cap.phase.entryId);
           try {
-            let restored = await createStoredPhase(cap.projectEpoch, {
-              id: cap.phase.id,
-              entryId: cap.phase.entryId,
-              anchorNodeId: cap.phase.anchorNodeId ?? null,
-              label: cap.phase.label,
-              summaryOverride: cap.phase.summaryOverride ?? null,
-              contentOverride: cap.phase.contentOverride ?? null,
-              contextModeOverride: cap.phase.contextModeOverride ?? null,
-              // Use the most recently deleted token, not the original snapshot.
-              // Every delete→restore cycle advances monotonically and rejects
-              // editors whose session predates the deletion.
-              version:
-                (cap.redoDeleteVersion ??
-                  resolvePhaseHistoryVersion(
-                    cap.phase.id,
-                    cap.logicalVersion,
-                  )) + 1,
-              createdAt: cap.phase.createdAt,
-              updatedAt: cap.phase.updatedAt,
-            });
+            let restored = await createStoredPhase(
+              cap.projectEpoch,
+              {
+                id: cap.phase.id,
+                entryId: cap.phase.entryId,
+                anchorNodeId: cap.phase.anchorNodeId ?? null,
+                label: cap.phase.label,
+                summaryOverride: cap.phase.summaryOverride ?? null,
+                contentOverride: cap.phase.contentOverride ?? null,
+                contextModeOverride: cap.phase.contextModeOverride ?? null,
+                // Use the most recently deleted token, not the original snapshot.
+                // Every delete→restore cycle advances monotonically and rejects
+                // editors whose session predates the deletion.
+                version:
+                  (cap.redoDeleteVersion ??
+                    resolvePhaseHistoryVersion(
+                      cap.phase.id,
+                      cap.logicalVersion,
+                    )) + 1,
+                createdAt: cap.phase.createdAt,
+                updatedAt: cap.phase.updatedAt,
+              },
+              {
+                replay: {
+                  origin: "undo",
+                  originalTransactionId: cap.originalTransactionId,
+                },
+              },
+            );
             if (get().projectEpoch !== cap.projectEpoch) return;
             const createdVersion = writtenVersionOf(restored);
             // 作り直した直後に外が書いていたら、履歴の版をそれ以上進めず、後の Redo を拒ませる。
@@ -1053,6 +1119,10 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
             );
             await phaseApi.deletePhase(cap.phase.id, {
               expectedVersion: cap.redoDeleteVersion,
+              replay: {
+                origin: "redo",
+                originalTransactionId: cap.originalTransactionId,
+              },
             });
             if (get().projectEpoch !== cap.projectEpoch) return;
             invalidatePhaseEntryLoads(cap.phase.entryId);

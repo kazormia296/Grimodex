@@ -3,6 +3,10 @@ import { drizzle } from "drizzle-orm/sqlite-proxy";
 import * as schema from "@/db/schema";
 import { codexEntryPhases, codexPhaseDetailOverrides } from "@/db/schema";
 import { eq, and, inArray } from "drizzle-orm";
+import {
+  attachNativeMutationMetadata,
+  getNativeMutationMetadata,
+} from "@/lib/nativeMutationMetadata";
 
 function createQueryCapture() {
   const queries: { sql: string; params: unknown[]; method: string }[] = [];
@@ -17,6 +21,16 @@ function createQueryCapture() {
 }
 
 describe("phaseApi query generation", () => {
+  it("createPhase の返り行に来歴を添え、enumerable copy には伝えない", () => {
+    const phase = attachNativeMutationMetadata(
+      { id: "phase-1" },
+      { maintenanceTransactionId: "root-tx" },
+    );
+    expect(getNativeMutationMetadata(phase)?.maintenanceTransactionId).toBe(
+      "root-tx",
+    );
+    expect(getNativeMutationMetadata({ ...phase })).toBeUndefined();
+  });
   describe("phases", () => {
     it("listPhasesByEntry: entryIdフィルタとcreated_at昇順を検証", async () => {
       const { db, queries } = createQueryCapture();

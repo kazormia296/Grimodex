@@ -10,6 +10,8 @@ import {
 import { eq, inArray } from "drizzle-orm";
 import { invoke } from "@/lib/tauri";
 import { attachWrittenVersion } from "./writtenVersion";
+import { attachNativeMutationMetadata } from "@/lib/nativeMutationMetadata";
+import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import {
   clearImpactBaselinePhaseDeletion,
   markImpactBaselinePhasesRestricted,
@@ -144,7 +146,14 @@ function trackStageWrite<T>(
     (value) =>
       settleStageWrite(
         token,
-        value === undefined || value === false ? "none" : "saved",
+        value === undefined ||
+          value === false ||
+          (typeof value === "object" &&
+            value !== null &&
+            "deleted" in value &&
+            value.deleted === false)
+          ? "none"
+          : "saved",
       ),
     (error: unknown) =>
       settleStageWrite(
@@ -196,6 +205,19 @@ export async function waitEntryStageWrites(entryId: string): Promise<boolean> {
   return !entriesWithFailedStageWrite.has(entryId);
 }
 
+type PhaseReplay = { origin: "undo" | "redo"; originalTransactionId: string };
+
+function createPhaseReplayContext(replay: PhaseReplay) {
+  const requestId = crypto.randomUUID();
+  return {
+    requestId,
+    sessionId: getRecorderSessionId(),
+    eventUid: requestId,
+    origin: replay.origin,
+    originalTransactionId: replay.originalTransactionId,
+  };
+}
+
 export function createPhase(
   data: CreatePhaseData,
   options?: Parameters<typeof createPhaseWrite>[1],
@@ -212,6 +234,7 @@ async function createPhaseWrite(
     writeContext?: CanonicalWriteContext;
     /** Only the scan import passes this (see `runScanStagingMutation`). */
     scanStagingImport?: boolean;
+    replay?: PhaseReplay;
   } = {},
 ): Promise<CodexEntryPhase> {
   let projectId = await resolveEntryProjectId(data.entryId);
@@ -238,13 +261,21 @@ async function createPhaseWrite(
       await markImpactBaselinePhasesRestricted(data.entryId);
     }
     const createdAt = data.createdAt ?? new Date().toISOString();
-    let written: { version?: number } | null | undefined;
+    let written:
+      | { version?: number; maintenanceTransactionId?: string }
+      | null
+      | undefined;
     try {
-      written = await invoke<{ version?: number } | null>("codex_mutate", {
+      written = await invoke<{
+        version?: number;
+        maintenanceTransactionId?: string;
+      } | null>("codex_mutate", {
         payload: {
           operation: "phase.create",
           projectId,
-          ...(options.writeContext ?? createCanonicalWriteContext()),
+          ...(options.replay
+            ? createPhaseReplayContext(options.replay)
+            : (options.writeContext ?? createCanonicalWriteContext())),
           surface: "manual",
           phaseId: data.id,
           entryId: data.entryId,
@@ -261,7 +292,13 @@ async function createPhaseWrite(
       });
     } catch (error) {
       const existing = await getPhase(data.id).catch(() => undefined);
-      if (existing) throw new PhaseVersionConflictError(data.id);
+      if (
+        options.replay
+          ? String(error).toLowerCase().includes("version conflict")
+          : Boolean(existing)
+      ) {
+        throw new PhaseVersionConflictError(data.id, error);
+      }
       throw error;
     }
     let created: CodexEntryPhase | undefined;
@@ -283,7 +320,10 @@ async function createPhaseWrite(
         () => {},
       );
     }
-    return attachWrittenVersion(created, written?.version);
+    return attachNativeMutationMetadata(
+      attachWrittenVersion(created, written?.version),
+      written,
+    );
   });
   if (outcome instanceof PhaseEntryUnverifiedMarker) throw outcome.error;
   return outcome;
@@ -297,7 +337,11 @@ class PhaseEntryUnverifiedMarker {
 export function updatePhase(
   id: string,
   data: UpdatePhaseData,
-  opts: { baseVersion: number; preexistingDraft?: boolean },
+  opts: {
+    baseVersion: number;
+    preexistingDraft?: boolean;
+    replay?: PhaseReplay;
+  },
 ): Promise<CodexEntryPhase | undefined> {
   const token: StageWriteToken = {};
   return trackStageWrite(token, updatePhaseWrite(token, id, data, opts));
@@ -318,7 +362,11 @@ async function updatePhaseWrite(
   token: StageWriteToken,
   id: string,
   data: UpdatePhaseData,
-  opts: { baseVersion: number; preexistingDraft?: boolean },
+  opts: {
+    baseVersion: number;
+    preexistingDraft?: boolean;
+    replay?: PhaseReplay;
+  },
 ): Promise<CodexEntryPhase | undefined> {
   const changesContextMode = Object.prototype.hasOwnProperty.call(
     data,
@@ -347,13 +395,21 @@ async function updatePhaseWrite(
         // null is inherited and therefore not proof of visibility.
         await markImpactBaselinePhasesRestricted(current.entryId);
       }
-      let written: { version?: number } | null | undefined;
+      let written:
+        | { version?: number; maintenanceTransactionId?: string }
+        | null
+        | undefined;
       try {
-        written = await invoke<{ version?: number } | null>("codex_mutate", {
+        written = await invoke<{
+          version?: number;
+          maintenanceTransactionId?: string;
+        } | null>("codex_mutate", {
           payload: {
             operation: "phase.update",
             projectId,
-            ...createCanonicalWriteContext(),
+            ...(opts.replay
+              ? createPhaseReplayContext(opts.replay)
+              : createCanonicalWriteContext()),
             surface: "manual",
             phaseId: id,
             baseVersion: opts.baseVersion,
@@ -397,7 +453,10 @@ async function updatePhaseWrite(
           () => {},
         );
       }
-      return attachWrittenVersion(updated, written?.version);
+      return attachNativeMutationMetadata(
+        attachWrittenVersion(updated, written?.version),
+        written,
+      );
     },
     {
       ...(opts.preexistingDraft ? { preexistingDraft: true } : {}),
@@ -410,8 +469,15 @@ async function updatePhaseWrite(
 
 export function deletePhase(
   id: string,
-  opts?: { expectedVersion?: number },
+  opts?: { expectedVersion?: number; replay?: PhaseReplay },
 ): Promise<boolean> {
+  return deletePhaseWithReceipt(id, opts).then((result) => result.deleted);
+}
+
+export function deletePhaseWithReceipt(
+  id: string,
+  opts?: { expectedVersion?: number; replay?: PhaseReplay },
+): Promise<{ deleted: boolean; maintenanceTransactionId?: string }> {
   const token: StageWriteToken = {};
   return trackStageWrite(token, deletePhaseWrite(token, id, opts));
 }
@@ -419,17 +485,18 @@ export function deletePhase(
 async function deletePhaseWrite(
   token: StageWriteToken,
   id: string,
-  opts?: { expectedVersion?: number },
-): Promise<boolean> {
+  opts?: { expectedVersion?: number; replay?: PhaseReplay },
+): Promise<{ deleted: boolean; maintenanceTransactionId?: string }> {
   const phase = await getPhase(id);
   if (!phase) {
     if (opts?.expectedVersion !== undefined) {
       throw new PhaseVersionConflictError(id);
     }
-    return false;
+    return { deleted: false };
   }
   token.entryId = phase.entryId;
   if (
+    !opts?.replay &&
     opts?.expectedVersion !== undefined &&
     phase.version !== opts.expectedVersion
   ) {
@@ -445,22 +512,32 @@ async function deletePhaseWrite(
     await markImpactBaselinePhasesRestricted(phase.entryId);
   }
   const projectId = await resolveEntryProjectId(phase.entryId);
-  if (!projectId) return false;
+  if (!projectId) return { deleted: false };
   return runOrdinaryTimelapseMutation(projectId, async () => {
+    let written: { maintenanceTransactionId?: string } | null | undefined;
     try {
-      await invoke("codex_mutate", {
-        payload: {
-          operation: "phase.delete",
-          projectId,
-          ...createCanonicalWriteContext(),
-          surface: "manual",
-          phaseId: id,
-          expectedVersion: opts?.expectedVersion ?? null,
+      written = await invoke<{ maintenanceTransactionId?: string } | null>(
+        "codex_mutate",
+        {
+          payload: {
+            operation: "phase.delete",
+            projectId,
+            ...(opts?.replay
+              ? createPhaseReplayContext(opts.replay)
+              : createCanonicalWriteContext()),
+            surface: "manual",
+            phaseId: id,
+            expectedVersion: opts?.expectedVersion ?? null,
+          },
         },
-      });
+      );
     } catch (error) {
-      if (opts?.expectedVersion !== undefined) {
-        throw new PhaseVersionConflictError(id);
+      if (
+        opts?.expectedVersion !== undefined &&
+        (!opts.replay ||
+          String(error).toLowerCase().includes("version conflict"))
+      ) {
+        throw new PhaseVersionConflictError(id, error);
       }
       throw error;
     }
@@ -473,7 +550,12 @@ async function deletePhaseWrite(
         true,
       ).catch(() => {});
     }
-    return true;
+    return {
+      deleted: true,
+      ...(typeof written?.maintenanceTransactionId === "string"
+        ? { maintenanceTransactionId: written.maintenanceTransactionId }
+        : {}),
+    };
   });
 }
 
