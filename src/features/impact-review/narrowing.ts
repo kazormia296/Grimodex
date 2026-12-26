@@ -8,7 +8,7 @@ import { semanticSearch } from "@/features/semantic-search/api";
 import { invoke } from "@/lib/tauri";
 import { db } from "@/db/client";
 import { treeNodes } from "@/db/schema";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { getCodexSemanticLinkEntryIds } from "@/features/codex/semanticLinks";
 import {
   DEFAULT_IMPACT_INFERRED_LIMIT,
@@ -43,7 +43,11 @@ async function semanticLinkedSceneIds(
     .select({ sceneId: treeNodes.id, content: treeNodes.content })
     .from(treeNodes)
     .where(
-      and(eq(treeNodes.projectId, projectId), eq(treeNodes.nodeType, "scene")),
+      and(
+        eq(treeNodes.projectId, projectId),
+        eq(treeNodes.nodeType, "scene"),
+        isNull(treeNodes.archivedAt),
+      ),
     );
   return rows
     .filter(
@@ -74,7 +78,7 @@ async function sparseSceneSearch(
   const rows = await invoke<FtsSceneRow[]>("fts_search", {
     projectId,
     query,
-    scope: "scenes",
+    scope: "scenes_live",
     limit,
   }).catch(() => [] as FtsSceneRow[]);
   return rows.filter((r) => r.sourceType === "scene").map((r) => r.id);

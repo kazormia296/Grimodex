@@ -7,7 +7,7 @@
 import { db } from "@/db/client";
 import { unreadableSummaryMark } from "@/../electron/shared/summaryReadSafety";
 import { treeNodes } from "@/db/schema";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull } from "drizzle-orm";
 import { prosemirrorToText } from "@/lib/prosemirror";
 import {
   runPostEffectMulti,
@@ -229,9 +229,10 @@ function emptyBaselineWithRestrictionMetadata(
 async function getScenePlainTexts(
   projectId: string,
   sceneIds: string[],
-): Promise<Map<string, string>> {
+): Promise<{ texts: Map<string, string>; archivedSceneIds: Set<string> }> {
   const texts = new Map<string, string>();
-  if (sceneIds.length === 0) return texts;
+  const archivedSceneIds = new Set<string>();
+  if (sceneIds.length === 0) return { texts, archivedSceneIds };
   const rows = await db
     .select({ id: treeNodes.id, content: treeNodes.content })
     .from(treeNodes)
@@ -239,13 +240,29 @@ async function getScenePlainTexts(
       and(
         eq(treeNodes.projectId, projectId),
         eq(treeNodes.nodeType, "scene"),
+        isNull(treeNodes.archivedAt),
         inArray(treeNodes.id, sceneIds),
       ),
     );
   for (const row of rows) {
     texts.set(row.id, prosemirrorToText(row.content ?? "{}"));
   }
-  return texts;
+  const missingSceneIds = sceneIds.filter((id) => !texts.has(id));
+  if (missingSceneIds.length > 0) {
+    const archivedRows = await db
+      .select({ id: treeNodes.id })
+      .from(treeNodes)
+      .where(
+        and(
+          eq(treeNodes.projectId, projectId),
+          eq(treeNodes.nodeType, "scene"),
+          isNotNull(treeNodes.archivedAt),
+          inArray(treeNodes.id, missingSceneIds),
+        ),
+      );
+    for (const row of archivedRows) archivedSceneIds.add(row.id);
+  }
+  return { texts, archivedSceneIds };
 }
 
 interface ImpactSceneSource {
@@ -256,17 +273,18 @@ interface ImpactSceneSource {
 async function getCandidateSceneSources(
   projectId: string,
   candidates: SceneCandidate[],
-): Promise<ImpactSceneSource[]> {
-  const texts = await getScenePlainTexts(
+): Promise<{ sources: ImpactSceneSource[]; archivedSceneIds: Set<string> }> {
+  const { texts, archivedSceneIds } = await getScenePlainTexts(
     projectId,
     candidates.map((candidate) => candidate.sceneId),
   );
-  return candidates.flatMap((candidate) => {
+  const sources = candidates.flatMap((candidate) => {
     const sceneText = texts.get(candidate.sceneId) ?? "";
     return sceneText.trim() === ""
       ? []
       : [{ scene_id: candidate.sceneId, scene_text: sceneText }];
   });
+  return { sources, archivedSceneIds };
 }
 
 function sameSceneSourceSet(
@@ -369,7 +387,7 @@ async function captureValidatedImpactInputs({
     mentionTerms,
     { limit: CANDIDATE_LIMIT },
   );
-  const latestScenes = await getCandidateSceneSources(
+  const { sources: latestScenes } = await getCandidateSceneSources(
     projectId,
     latestCandidates,
   );
@@ -594,7 +612,8 @@ export async function runImpactReview(
   };
   const codexPayloadJson = JSON.stringify(diffPayload);
 
-  const sceneSources = await getCandidateSceneSources(projectId, candidates);
+  const { sources: sceneSources, archivedSceneIds } =
+    await getCandidateSceneSources(projectId, candidates);
   const scenes = sceneSources.map((scene) => ({
     scene_id: scene.scene_id,
     codex_payload_json: codexPayloadJson,
@@ -602,6 +621,14 @@ export async function runImpactReview(
   }));
 
   if (scenes.length === 0) {
+    if (archivedSceneIds.size > 0) {
+      return {
+        status: "no-candidates",
+        changeCount: changes.length,
+        changeSummary,
+        candidateSceneCount: 0,
+      };
+    }
     const advanced = await advanceBaselineIfInputsCurrent([]);
     return {
       status: advanced ? "no-candidates" : "source-changed",
@@ -670,7 +697,11 @@ export async function runImpactReview(
         // ここで進めると computeCodexDiff が次回 'no-change' になり、失敗した
         // シーンはこの変更について二度と再チェックされなくなる。据え置けば
         // 再実行で全候補シーンが同じ差分で再チェックされる。
-        if (!e.summary && !currentHasRestrictedPhases) {
+        if (
+          !e.summary &&
+          !currentHasRestrictedPhases &&
+          archivedSceneIds.size === 0
+        ) {
           try {
             await advanceBaselineIfInputsCurrent(request.scenes);
           } catch {

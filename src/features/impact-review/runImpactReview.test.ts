@@ -41,6 +41,7 @@ vi.mock("@/db/client", () => ({
 }));
 
 import { runImpactReview } from "./runImpactReview";
+import { readImpactPending } from "./readImpactPending";
 import { buildCodexSnapshot } from "./snapshot";
 import { getBaseline, saveBaseline } from "./baseline";
 import { narrowCandidateScenes } from "./narrowing";
@@ -125,6 +126,37 @@ describe("runImpactReview", () => {
       ["アリス", "アリー"],
       { limit: 30 },
     );
+  });
+
+  it("keeps pending changes when a candidate scene is archived", async () => {
+    const previous = {
+      ...snap,
+      details: [{ name: "年齢", value: "12", fieldType: "text" }],
+    };
+    vi.mocked(getBaseline).mockResolvedValue(previous);
+    vi.mocked(narrowCandidateScenes).mockResolvedValue([
+      { sceneId: "s1", score: 1, matchedBy: ["dense"] },
+      { sceneId: "s2", score: 0.5, matchedBy: ["sparse"] },
+    ]);
+    dbWhere
+      .mockResolvedValueOnce([{ id: "s1", content: "{}" }])
+      .mockResolvedValueOnce([{ id: "s2", content: "{}" }]);
+    vi.mocked(runPostEffectMulti).mockResolvedValue({
+      runId: "r1",
+      cleanup: () => {},
+    });
+
+    const result = await runImpactReview("e1");
+    expect(result.status).toBe("started");
+    const [request, callbacks] = vi.mocked(runPostEffectMulti).mock.calls[0];
+    expect(request.scenes.map((scene) => scene.scene_id)).toEqual(["s1"]);
+    await callbacks.onDone?.({ run_id: "r1", annotation_count: 0 });
+
+    expect(saveBaseline).not.toHaveBeenCalled();
+    expect(await readImpactPending("e1")).toEqual({
+      state: "pending",
+      changeCount: 1,
+    });
   });
 
   it("starts a run with impact_review payload when candidates exist", async () => {
