@@ -8,6 +8,7 @@ import path from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { AGENT_APPROVAL_PROTECTED_TOOL_NAMES } from "../shared/agentApprovalChannel.js";
 import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
+import { AGENT_RUN_RESUME_COMMANDS } from "../shared/agentRunResumeWire.js";
 import {
   IPC,
   type CommandArgs,
@@ -40,6 +41,8 @@ import type {
   AgentAuditRequest,
   AgentWireResponse,
 } from "./mastra/agentWire.js";
+import { MemoryRuntimeOwner } from "./mastra/memoryRuntimeOwner.js";
+import type { NativeMemoryBackend } from "./mastra/napiMemoryBackend.js";
 import { createMastraTurnOwner } from "./mastraTurnOwner.js";
 import {
   createProfileEgressGate,
@@ -72,6 +75,7 @@ vi.mock("./windows.js", async (original) => ({
 
 type Recorder = ReturnType<typeof createAgentRunRecorder>;
 type Native = NapiBackendLike &
+  NativeMemoryBackend &
   Parameters<typeof createAgentRunRecorder>[0]["backend"] &
   Required<
     Pick<
@@ -112,6 +116,7 @@ async function fixture(
     appData: string;
     request: MastraAgentTurnStartRequest;
   },
+  saves?: { refusedNewMessages: number; failedMessages: number }[],
 ) {
   const root = reopen
     ? path.dirname(reopen.appData)
@@ -230,8 +235,13 @@ async function fixture(
   const record = recorder && vi.spyOn(recorder, "recordResponse");
   const secrets = { resolveApiKeyForRequest: () => "fixture" };
   const issue = vi.fn(issueAgentAuthorityCapabilitiesForSender);
+  const memoryTurns: boolean[] = [];
   const owner = createMastraTurnOwner({
     ...("recordingState" in recording && { runRecording: recording }),
+    ...(saves && {
+      memoryOwner: new MemoryRuntimeOwner(backend),
+      memoryRunRecorder: recorder,
+    }),
     open: true,
     backend,
     profile,
@@ -255,6 +265,13 @@ async function fixture(
       createMastraAgentRuntime: () => ({
         async runTurn(input) {
           expect(input.memory?.durableRun).toBeUndefined();
+          memoryTurns.push(!!input.memory);
+          if (saves && input.memory) {
+            expect(
+              (await runs()).filter((row) => row.status === "running"),
+            ).toMatchObject([{ chat_session_id: request.chatSessionId }]);
+            for (const outcome of saves) input.memory!.onSaveOutcome!(outcome);
+          }
           const count = replies.length || 1;
           for (let sendIndex = 0; sendIndex < count; sendIndex++) {
             const ctx = { sendIndex, previous: null };
@@ -387,6 +404,7 @@ async function fixture(
     factory,
     send,
     issue,
+    memoryTurns,
     start,
     record,
     rows,
@@ -472,13 +490,20 @@ it.each([false, true])(
         },
       }),
     ).toMatchObject({ ok: true });
-    expect(
-      await f.run({
-        ...f.request,
-        turnId: randomUUID(),
-        route: { ...f.request.route, webSearch: { enabled: true } },
-      }),
-    ).toMatchObject({ ok: true, value: { status: "completed" } });
+    const route = { ...f.request.route, webSearch: { enabled: true } };
+    if (enabled) {
+      // 記録対象外の検索でも、先の回の保存中に同じ会話を使えない。
+      expect(await f.run({ ...nextTurn(f), route })).toMatchObject({
+        ok: false,
+      });
+      expect(f.send).toHaveBeenCalledOnce();
+    }
+    const webChat = randomUUID();
+    await f.insertChat(webChat);
+    expect(await f.run({ ...nextTurn(f, webChat), route })).toMatchObject({
+      ok: true,
+      value: { status: "completed" },
+    });
     const identity = f.profile.issueCallerIdentity(f.sender.id);
     const noWorkspace = { ...identity, workspaceId: "" };
     vi.spyOn(f.profile, "isIssuedCallerIdentity").mockReturnValueOnce(true);
@@ -622,13 +647,121 @@ it.each([false, true])(
   },
 );
 
-it("完了の通知を記録した回は窓を閉じても版が同じ", async () => {
+it("二つの窓から同じ会話を始めても先の回だけを送り、別の会話は通す", async () => {
   const f = await fixture();
-  const interrupt = vi.spyOn(f.recorder!, "interrupt");
-  await f.run();
-  expect(f.sender.listenerCount("destroyed")).toBe(1);
+  const otherChat = randomUUID();
+  await f.insertChat(otherChat);
+  const held = deferred<string>();
+  const entered = deferred<void>();
+  f.send.mockImplementationOnce(() => {
+    entered.resolve();
+    return held.promise;
+  });
+  const first = f.run();
+  await Promise.race([entered.promise, first]);
+  expect(f.send).toHaveBeenCalledOnce();
+  expect(await f.run(nextTurn(f))).toMatchObject({ ok: false });
+  const sender = Object.assign(new EventEmitter(), {
+    id: 8,
+    isDestroyed: () => false,
+    send: vi.fn(),
+  });
+  ipc.window.mockReturnValue(
+    Object.assign(new EventEmitter(), {
+      id: 2,
+      webContents: sender,
+      isDestroyed: () => false,
+    }),
+  );
+  const peer = (chatSessionId: string) =>
+    f.invoke({ sender }, MASTRA_AGENT_TURN_START_COMMAND, {
+      ...f.request,
+      turnId: randomUUID(),
+      chatMessageId: randomUUID(),
+      userMessageId: randomUUID(),
+      chatSessionId,
+    });
+  try {
+    // refused なら画面が旧経路で再送するため、エラーで止める。
+    expect(await peer(f.request.chatSessionId)).toMatchObject({ ok: false });
+    expect(f.send).toHaveBeenCalledOnce();
+    expect(await peer(otherChat)).toMatchObject({
+      ok: true,
+      value: { status: "completed" },
+    });
+  } finally {
+    held.resolve(JSON.stringify(response(write)));
+    await first;
+  }
+  expect(await first).toMatchObject({
+    ok: true,
+    value: { status: "completed" },
+  });
+  // 返却済みでも元の窓が保存中の回は奪わない。
+  expect(await peer(f.request.chatSessionId)).toMatchObject({ ok: false });
+  expect(f.send).toHaveBeenCalledTimes(2);
+  expect(await f.runs()).toMatchObject([
+    { chat_session_id: f.request.chatSessionId, status: "running" },
+    { chat_session_id: otherChat, status: "running" },
+  ]);
+});
+
+it.each([
+  [0, 0, "completed", "completed"],
+  [1, 0, "failed", "record_failed"],
+  [0, 1, "failed", "record_failed"],
+] as const)(
+  "記憶の保存結果（拒否 %i 件・失敗 %i 件）を画面からの完了通知に反映する",
+  async (refusedNewMessages, failedMessages, status, terminal_reason) => {
+    const f = await fixture(true, [response(write)], false, undefined, [
+      { refusedNewMessages, failedMessages },
+      { refusedNewMessages: 0, failedMessages: 0 },
+    ]);
+    expect(await f.run()).toMatchObject({
+      ok: true,
+      value: { status: "completed" },
+    });
+    expect(f.start).toHaveBeenCalledOnce();
+    expect(f.send).toHaveBeenCalledOnce();
+    await notifyCompleted(f);
+    expect(await f.runs()).toMatchObject([{ status, terminal_reason }]);
+    expect(isMastraRunRegistered(f.key)).toBe(false);
+  },
+);
+
+it("記憶の開始待ちの完了通知は受けず、保存拒否後の closed も完了にしない", async () => {
+  const f = await fixture(true, [response(write)], false, undefined, [
+    { refusedNewMessages: 1, failedMessages: 0 },
+  ]);
+  const closed = () =>
+    f.invoke({ sender: f.sender }, AGENT_RUN_NOTIFY_COMMAND, {
+      operationId: f.key.operationId,
+      projectId: f.request.projectId,
+      expectedWorkspacePath: f.workspace,
+      event: "closed",
+      word: "limit_tokens",
+    });
+  const early = deferred<Envelope>();
+  f.start!.mockImplementationOnce(async (input) => {
+    const result = await f.startRun!(input);
+    early.resolve(await closed());
+    return result;
+  });
+  const result = await f.run();
+  expect(await early.promise).toEqual({
+    ok: true,
+    value: { status: "unrecorded" },
+  });
+  expect(result).toMatchObject({ ok: true, value: { status: "completed" } });
+  expect(await closed()).toEqual({ ok: true, value: { status: "recorded" } });
+  expect(await f.runs()).toMatchObject([
+    { status: "failed", terminal_reason: "record_failed" },
+  ]);
+});
+
+async function notifyCompleted(f: Fixture, turn = f.request) {
   const scope = {
-    operationId: f.key.operationId,
+    operationId: turn.turnId,
     projectId: f.request.projectId,
     expectedWorkspacePath: f.workspace,
   };
@@ -637,7 +770,7 @@ it("完了の通知を記録した回は窓を閉じても版が同じ", async (
       ...scope,
       event: "finalizing",
       word: "completed",
-      assistantMessageId: f.request.chatMessageId,
+      assistantMessageId: turn.chatMessageId,
     },
     { ...scope, event: "finalized" },
   ]) {
@@ -648,6 +781,115 @@ it("完了の通知を記録した回は窓を閉じても版が同じ", async (
       value: { status: "recorded" },
     });
   }
+}
+
+it.each(["success", "failure", "never"] as const)(
+  "6 秒後の終端通知が %s でも、窓を閉じずに次の送信へ進める",
+  async (outcome) => {
+    const f = await fixture();
+    await f.run();
+    const original = (await f.runs())[0]!;
+    const scope = {
+      operationId: f.request.turnId,
+      projectId: f.request.projectId,
+      expectedWorkspacePath: f.workspace,
+    };
+    expect(
+      await f.invoke({ sender: f.sender }, AGENT_RUN_NOTIFY_COMMAND, {
+        ...scope,
+        event: "finalizing",
+        word: "completed",
+        assistantMessageId: f.request.chatMessageId,
+      }),
+    ).toEqual({ ok: true, value: { status: "recorded" } });
+    const finish = f.recorder!.finishFinalizing.bind(f.recorder);
+    const delayedFinish = vi
+      .spyOn(f.recorder!, "finishFinalizing")
+      .mockImplementation(async (key) => {
+        if (outcome === "never") return await new Promise<never>(() => {});
+        await new Promise<void>((resolve) => setTimeout(resolve, 6_100));
+        const result = await finish(key);
+        if (outcome === "failure") throw new Error("AGENT_RUN_TERMINAL");
+        return result;
+      });
+    const terminal = f.invoke({ sender: f.sender }, AGENT_RUN_NOTIFY_COMMAND, {
+      ...scope,
+      event: "finalized",
+    });
+    await expect(terminal).resolves.toEqual({
+      ok: true,
+      value: { status: "unrecorded" },
+    });
+    await new Promise<void>((resolve) => setTimeout(resolve, 1_200));
+    delayedFinish.mockRestore();
+
+    const next = nextTurn(f);
+    if (outcome === "never") {
+      expect(await f.run(next)).toMatchObject({ ok: false });
+      expect(await f.runs()).toMatchObject([
+        { run_id: original.run_id, status: "finalizing" },
+      ]);
+      // Main の sender 終了経路で中断を記録し、時間だけでは owner を外さない。
+      f.sender.emit("destroyed");
+      await expect
+        .poll(async () => (await f.runs())[0]?.status)
+        .toBe("interrupted");
+      const status = await f.invoke(
+        { sender: f.sender },
+        AGENT_RUN_RESUME_COMMANDS.interruptedStatus,
+        {
+          projectId: f.request.projectId,
+          chatSessionId: f.request.chatSessionId,
+          expectedWorkspacePath: f.workspace,
+        },
+      );
+      expect(status).toMatchObject({
+        ok: true,
+        value: {
+          status: "found",
+          originRoute: "mastra",
+          runId: original.run_id,
+        },
+      });
+      const statusValue = (
+        status as { value: { runId: string; version: number } }
+      ).value;
+      expect(
+        await f.invoke(
+          { sender: f.sender },
+          AGENT_RUN_RESUME_COMMANDS.closeAfterPreserve,
+          {
+            projectId: f.request.projectId,
+            chatSessionId: f.request.chatSessionId,
+            expectedWorkspacePath: f.workspace,
+            runId: statusValue.runId,
+            expectedVersion: statusValue.version,
+            operationId: randomUUID(),
+          },
+        ),
+      ).toMatchObject({ ok: true, value: { status: "discarded" } });
+    }
+    const nextResult = await f.run(next);
+    expect(nextResult).toMatchObject({
+      ok: true,
+      value: { status: "completed" },
+    });
+    await notifyCompleted(f, next);
+    const rows = await f.runs();
+    expect(rows).toHaveLength(2);
+    expect(
+      rows.find(({ run_id }) => run_id === original.run_id)?.status,
+    ).toMatch(/^(completed|failed|cancelled|discarded)$/u);
+    expect(f.send).toHaveBeenCalledTimes(2);
+  },
+);
+
+it("完了の通知を記録した回は窓を閉じても版が同じ", async () => {
+  const f = await fixture();
+  const interrupt = vi.spyOn(f.recorder!, "interrupt");
+  await f.run();
+  expect(f.sender.listenerCount("destroyed")).toBe(1);
+  await notifyCompleted(f);
   const completed = await f.runs();
   expect(completed).toMatchObject([{ status: "completed" }]);
   expect(isMastraRunRegistered(f.key)).toBe(false);
@@ -890,7 +1132,10 @@ async function expectBlocked(f: Fixture, chatSessionId: string) {
   await expect(f.native.agentRunStart(nativePayload(next))).rejects.toThrow(
     "AGENT_RUN_UNFINISHED_SESSION_EXISTS",
   );
-  expect(await f.recorder!.start(next)).toEqual({ kind: "unrecorded" });
+  expect(await f.recorder!.start(next)).toEqual({
+    kind: "unrecorded",
+    cause: "conversation_busy",
+  });
   expect(await f.legacySend(next.operationId)).toEqual({
     ok: true,
     value: response(write),
@@ -955,11 +1200,22 @@ it("会話の未完了状態ごとに Native と旧経路の開始結果を照�
     const prior = await f.runs();
     expect(prior.at(-1)).toMatchObject({ status });
     await expectBlocked(f, status);
+    if (status === "waiting_user" || status === "waiting_approval") {
+      f.issue.mockClear();
+      expect(await f.run(nextTurn(f, status))).toMatchObject({
+        ok: true,
+        value: { status: "completed" },
+      });
+      expect(f.issue).not.toHaveBeenCalled();
+    }
     expect(await f.runs()).toEqual(prior);
   }
   f.nativeStart.mockRejectedValueOnce(new Error("AGENT_RUN_READ_FAILED"));
   const unavailable = f.turn(f.request.chatSessionId);
-  expect(await recorder.start(unavailable)).toEqual({ kind: "unrecorded" });
+  expect(await recorder.start(unavailable)).toEqual({
+    kind: "unrecorded",
+    cause: "other",
+  });
   expect(await f.legacySend(unavailable.operationId)).toEqual({
     ok: true,
     value: response(write),
@@ -988,6 +1244,234 @@ it("会話の未完了状態ごとに Native と旧経路の開始結果を照�
     ok: true,
     value: { agentAuthorityCapabilities: { [write.id]: expect.any(Object) } },
   });
+});
+
+function nextTurn(f: Fixture, chatSessionId = f.request.chatSessionId) {
+  return {
+    ...f.request,
+    turnId: randomUUID(),
+    userMessageId: randomUUID(),
+    chatMessageId: randomUUID(),
+    chatSessionId,
+  };
+}
+
+it.each(["保存前", "段を保存", "控え破損"])(
+  "中断した Mastra の回（%s）は記憶なしで返信し、帯から破棄した後は記憶ありで続ける",
+  async (saved) => {
+    const f = await fixture(true, [], false, undefined, []);
+    const { projectId, chatSessionId } = f.request;
+    const scope = {
+      projectId,
+      chatSessionId,
+      expectedWorkspacePath: f.workspace,
+    };
+    const prior = {
+      ...f.turn(chatSessionId),
+      route: "mastra" as const,
+      mastraMemoryTurn: true,
+    };
+    const started = await f.recorder!.start(prior);
+    if (started.kind !== "recorded") throw new Error("Missing fixture run");
+    if (saved !== "保存前") {
+      await f.native.memoryStepPersist({
+        runId: started.runId,
+        projectId,
+        chatSessionId,
+        turnId: prior.operationId,
+        stepNumber: 1,
+        sdkMessageId: prior.assistantMessageId,
+        calls: [
+          {
+            toolCallId: "read",
+            toolName: "get_scene",
+            args: { id: "private" },
+            result: "private",
+          },
+        ],
+      });
+      expect(await f.runs()).toMatchObject([{ checkpoint_step: 1 }]);
+    }
+    const state = await f.recorder!.interrupt(prior, "renderer_lost");
+    expect(state?.status).toBe("interrupted");
+    if (saved === "控え破損") {
+      await f.db
+        .prepare("UPDATE agent_runs SET checkpoint='broken' WHERE run_id=?")
+        .run(started.runId);
+    }
+    const { interruptedStatus, interruptedContent, closeAfterPreserve } =
+      AGENT_RUN_RESUME_COMMANDS;
+    const status = () =>
+      f.invoke({ sender: f.sender }, interruptedStatus, scope);
+    const before = await status();
+    expect(before).toMatchObject({
+      ok: true,
+      value: {
+        status: "found",
+        originRoute: "mastra",
+        phase: "not_resumable",
+        runId: started.runId,
+        version: state!.version,
+        resumable: false,
+        contentAvailable: false,
+      },
+    });
+    const interrupted = await f.runs();
+    const next = nextTurn(f);
+    expect(await f.run(next)).toMatchObject({
+      ok: true,
+      value: { status: "completed" },
+    });
+    expect(await f.start!.mock.results.at(-1)!.value).toEqual({
+      kind: "unrecorded",
+      cause: "conversation_busy",
+    });
+    expect(f.memoryTurns).toEqual([false]);
+    expect(f.issue).not.toHaveBeenCalled();
+    expect(f.send).toHaveBeenCalledOnce();
+    expect(f.send.mock.calls[0]![0]).toMatchObject({
+      tools: [],
+      auditContext: { operationId: next.turnId, projectId },
+    });
+    // 読取専用でも、画面が返答を保存するまでは次の送信を受けない。
+    expect(await f.run(nextTurn(f))).toMatchObject({ ok: false });
+    expect(f.send).toHaveBeenCalledOnce();
+    await notifyCompleted(f, next);
+    expect(await f.runs()).toEqual(interrupted);
+    expect(await status()).toEqual(before);
+    expect(
+      await f.invoke({ sender: f.sender }, interruptedContent, {
+        ...scope,
+        runId: state!.runId,
+        expectedVersion: state!.version,
+      }),
+    ).toEqual({
+      ok: true,
+      value: {
+        status: "found",
+        next: "discard",
+        scope: "none",
+        userMessage: null,
+        assistantMessage: null,
+      },
+    });
+    expect(
+      await f.invoke({ sender: f.sender }, closeAfterPreserve, {
+        ...scope,
+        runId: state!.runId,
+        expectedVersion: state!.version,
+        operationId: randomUUID(),
+      }),
+    ).toMatchObject({ ok: true, value: { status: "discarded" } });
+    expect(await f.run(nextTurn(f))).toMatchObject({
+      ok: true,
+      value: { status: "completed" },
+    });
+    expect(f.send).toHaveBeenCalledTimes(2);
+    expect(f.memoryTurns).toEqual([false, true]);
+    expect(await f.runs()).toMatchObject([
+      { status: "discarded" },
+      { status: "running" },
+    ]);
+  },
+);
+
+it("Mastra の起点を照合できない会話でも、破棄せずに記憶なしで返信する", async () => {
+  const f = await fixture(true, [], false, undefined, []);
+  const { projectId, chatSessionId } = f.request;
+  const prior = {
+    ...f.turn(chatSessionId),
+    route: "mastra" as const,
+    mastraMemoryTurn: true,
+  };
+  await f.recorder!.start(prior);
+  const state = await f.recorder!.interrupt(prior, "renderer_lost");
+  await f.db
+    .prepare(
+      "UPDATE agent_runs SET origin_assistant_message_id=NULL WHERE run_id=?",
+    )
+    .run(state!.runId);
+  const interrupted = await f.runs();
+  expect(
+    await f.invoke(
+      { sender: f.sender },
+      AGENT_RUN_RESUME_COMMANDS.closeAfterPreserve,
+      {
+        projectId,
+        chatSessionId,
+        expectedWorkspacePath: f.workspace,
+        runId: state!.runId,
+        expectedVersion: state!.version,
+        operationId: randomUUID(),
+      },
+    ),
+  ).toMatchObject({ ok: true, value: { status: "unavailable" } });
+  expect(await f.run()).toMatchObject({
+    ok: true,
+    value: { status: "completed" },
+  });
+  expect(f.memoryTurns).toEqual([false]);
+  expect(f.issue).not.toHaveBeenCalled();
+  await notifyCompleted(f);
+  expect(await f.runs()).toEqual(interrupted);
+});
+
+it("同じ窓でも保存中は断り、作品切替の放棄通知後は次の最初の送信を読取専用で通す", async () => {
+  const f = await fixture();
+  expect(await f.run()).toMatchObject({ ok: true });
+  expect(await f.run(nextTurn(f))).toMatchObject({ ok: false });
+  expect(f.send).toHaveBeenCalledOnce();
+  expect(await f.runs()).toMatchObject([{ status: "running" }]);
+  expect(
+    await f.invoke({ sender: f.sender }, AGENT_RUN_NOTIFY_COMMAND, {
+      operationId: f.key.operationId,
+      projectId: f.request.projectId,
+      expectedWorkspacePath: f.workspace,
+      event: "closed",
+      word: "abandoned",
+    }),
+  ).toEqual({ ok: true, value: { status: "recorded" } });
+  f.issue.mockClear();
+  expect(await f.run(nextTurn(f))).toMatchObject({
+    ok: true,
+    value: { status: "completed" },
+  });
+  expect(f.send).toHaveBeenCalledTimes(2);
+  expect(f.issue).not.toHaveBeenCalled();
+  expect(await f.runs()).toMatchObject([{ status: "interrupted" }]);
+});
+
+it("失敗した回を閉じられなければ次の開始前に元の理由で閉じ直す", async () => {
+  const f = await fixture();
+  f.send.mockRejectedValueOnce(new Error("provider failed"));
+  const close = vi.spyOn(f.recorder!, "finishWithoutMessages");
+  for (let i = 0; i < 3; i++) close.mockRejectedValueOnce(new Error("busy"));
+  expect(await f.run()).toMatchObject({ ok: false });
+  expect(await f.runs()).toMatchObject([{ status: "running" }]);
+  expect(await f.run(nextTurn(f))).toMatchObject({
+    ok: true,
+    value: { status: "completed" },
+  });
+  expect(close).toHaveBeenCalledTimes(4);
+  expect(isMastraRunRegistered(f.key)).toBe(false);
+  expect(await f.runs()).toMatchObject([
+    { status: "failed", terminal_reason: "provider_error" },
+    { status: "running" },
+  ]);
+});
+
+it("窓の受付表にない未終了の回も Native の拒否で送信を止める", async () => {
+  const f = await fixture();
+  await f.native.agentRunStart(nativePayload(f.turn(f.request.chatSessionId)));
+  expect(await f.run()).toMatchObject({ ok: false });
+  expect(await f.start!.mock.results[0]!.value).toEqual({
+    kind: "unrecorded",
+    cause: "conversation_busy",
+  });
+  expect(f.send).not.toHaveBeenCalled();
+  expect(await f.runs()).toMatchObject([
+    { route: "legacy", status: "running" },
+  ]);
 });
 
 it("別の持ち主が残した実行中の Mastra の行を回収する", async () => {
@@ -1106,6 +1590,19 @@ it("前の起動のロックと活動時刻の両方を確かめて実行中の�
   await close();
   expect(await recover(86400)).toEqual([{ outcome: "recovered", results: [] }]);
   await refused();
+  // 前の持ち主が残した running と finalizing は回収前でも読みと応答を続ける。
+  const before = await reopened.runs();
+  reopened.issue.mockClear();
+  for (const row of [active, finishing]) {
+    expect(
+      await reopened.run(nextTurn(reopened, row.chatSessionId)),
+    ).toMatchObject({
+      ok: true,
+      value: { status: "completed" },
+    });
+  }
+  expect(reopened.issue).not.toHaveBeenCalled();
+  expect(await reopened.runs()).toEqual(before);
   const recovered = await recover(0);
   expect(recovered).toMatchObject([{ outcome: "recovered" }]);
   expect(

@@ -1266,6 +1266,39 @@ test("Mastra step reads and writes use the Native AgentRun owner and exact turn"
   );
 });
 
+test("中断した Mastra の保存済みの段は破棄用の起点だけを返す", async (t) => {
+  const backend = await openWorkspace(t);
+  await backend.agentRunStart(incrementalRun);
+  await backend.memoryStepOpen(opening);
+  await backend.memoryStepFill(filling);
+  await backend.memoryStepClose(stepKey);
+  await backend.agentRunInterrupt({
+    runId,
+    expectedStatus: "running",
+    version: 0,
+    reason: "renderer_lost",
+  });
+  assert.deepEqual(
+    JSON.parse(await backend.agentRunReadResumeState({ runId })),
+    {
+      ...runState(1, "interrupted"),
+      ownedByCaller: true,
+      checkpointStep: 1,
+      checkpointDigest: null,
+      checkpoint: null,
+      ledger: [],
+      originOnly: {
+        route: "mastra",
+        projectId,
+        chatSessionId,
+        turnId: memoryRun.turnId,
+        originUserMessageId,
+        originAssistantMessageId: incrementalRun.originAssistantMessageId,
+      },
+    },
+  );
+});
+
 test("a second process cannot read or overwrite the live owner's Mastra step", async (t) => {
   const root = tempRoot();
   const observer = await openWorkspace(t, root);
