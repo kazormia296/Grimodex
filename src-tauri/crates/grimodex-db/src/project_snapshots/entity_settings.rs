@@ -464,7 +464,8 @@ fn clear_mark_without_link(current: Option<&RawRow>, restored: &mut RawRow) {
 }
 
 /// Sets the link of every restored Tree row. Expects `archived_at` to hold the
-/// value taken for the restore; `detaches_link` may clear it.
+/// value taken for the restore; `detaches_link` and `clear_mark_without_link`
+/// may clear it.
 /// Returns how many Scenes had a link to take and are restored without it.
 /// Folders are not counted.
 fn resolve_links(

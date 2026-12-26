@@ -12,7 +12,7 @@
 //     read-open の読取を拒否する。
 //
 // 実 Native の addon が要るので `vitest.electron-native.config.ts` だけが拾う。
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -429,7 +429,7 @@ async function applyChronicleEvent(
   expect(done.status, "the approved proposal is applied").toBe("applied");
 }
 
-/** Sample workspace + a chat session with messages, written while unrestricted. */
+/** Sample workspace, visible/hidden relation fixtures, and a chat session. */
 async function seedWorkspace(rig: Rig): Promise<Workspace> {
   const seeded = ok<{ path: string; projectId: string }>(
     await rig.route("seed_sample_workspace", {
@@ -455,6 +455,94 @@ async function seedWorkspace(rig: Rig): Promise<Workspace> {
   }
   const run = (sql: string, params: unknown[]) =>
     rig.route("db_execute", { sql, params, method: "run" });
+  const writerContext = (writesAuthorityProtectedField = false) => ({
+    requestId: randomUUID(),
+    sessionId: "pubg-graph-bulk-read-pipeline",
+    eventUid: randomUUID(),
+    origin: "human",
+    authorityRoute: "human-direct",
+    caller: "human-ui",
+    controls: [
+      "runtime-policy",
+      "actor-context",
+      "typed-writer",
+      "occ",
+      "change-event",
+      "change-feed",
+      ...(writesAuthorityProtectedField ? ["field-authority"] : []),
+    ],
+    provenance: null,
+    writesAuthorityProtectedField,
+    originalTransactionId: null,
+    undoJournalId: null,
+  });
+  const createEntry = async (
+    entryId: string,
+    name: string,
+    contextMode: string,
+  ) => {
+    ok(
+      await rig.route("codex_create", {
+        payload: {
+          ...writerContext(),
+          projectId: seeded.projectId,
+          entryId,
+          typeSlug: "character",
+          name,
+          surface: "manual",
+          authorshipSpans: [],
+          canonicalPayload: { type: "character", name, parentId: null },
+        },
+      }),
+    );
+    const version = ok<{ rows: Array<{ version: number }> }>(
+      await rig.route("db_execute", {
+        sql: "SELECT version FROM codex_entries WHERE project_id=? AND id=?",
+        params: [seeded.projectId, entryId],
+        method: "all",
+      }),
+    ).rows[0]!.version;
+    ok(
+      await rig.route("codex_update", {
+        payload: {
+          ...writerContext(true),
+          projectId: seeded.projectId,
+          entryId,
+          baseVersion: version,
+          contextMode,
+        },
+      }),
+    );
+  };
+  for (const [id, name, contextMode] of [
+    ["bulk-visible-a", "Visible A", "always"],
+    ["bulk-visible-b", "Visible B", "always"],
+    ["bulk-hidden", "Hidden endpoint", "hidden"],
+  ]) {
+    await createEntry(id, name, contextMode);
+  }
+  for (const [id, toId] of [
+    ["bulk-visible-relation", "bulk-visible-b"],
+    ["bulk-hidden-relation", "bulk-hidden"],
+  ]) {
+    ok(
+      await rig.route("codex_mutate", {
+        payload: {
+          ...writerContext(),
+          projectId: seeded.projectId,
+          operation: "relation.create",
+          surface: "manual",
+          relationId: id,
+          fromCodexId: "bulk-visible-a",
+          toCodexId: toId,
+          relationType: "custom",
+          directionality: "directed",
+          label: "related",
+          inverseLabel: null,
+        },
+      }),
+    );
+  }
   ok(
     await run("INSERT INTO chat_sessions(id, project_id) VALUES (?, ?)", [
       "own-session",
@@ -750,6 +838,14 @@ function readCalls(ws: Workspace): ReadCall[] {
       name: "chronicle record comparison (applied record)",
       cmd: "chronicle_event_record_comparison",
       args: { projectId: ws.projectId, eventId: OWN_APPLIED_EVENT_ID },
+    },
+    {
+      // 年表の AI 抽出の一覧（監査 ZIP 用）。この spec の取り込みの run は executionMode を持たず、
+      // サンプル作品の出来事は取り込み記録が無いので、空の一覧が成功として返る。
+      name: "chronicle AI event list (no AI run)",
+      cmd: "chronicle_ai_event_list",
+      args: { projectId: ws.projectId },
+      expectValue: [],
     },
     {
       name: "author declaration counts",
@@ -1061,6 +1157,136 @@ function leavesNoCredential(envelope: Envelope): void {
   expect(JSON.stringify(envelope)).not.toContain(CREDENTIAL_SENTINEL);
   expect(JSON.stringify(envelope).toLowerCase()).not.toContain("bearer ");
 }
+
+it("publishes a relation review page through the router and Native before and after activation", async () => {
+  const rig = await startMain(newAppData());
+  const ws = await seedWorkspace(rig);
+  const bodyMarker = "BulkReviewBodyMarker_X8";
+  const titleMarker = "BulkReviewTitleMarker_Q4";
+  const sceneId = randomUUID();
+  const title = titleMarker;
+  const content = JSON.stringify({
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [{ type: "text", text: `Visible A Visible B ${bodyMarker}` }],
+      },
+    ],
+  });
+  ok(
+    await rig.route("tree_node_create", {
+      payload: {
+        projectId: ws.projectId,
+        sessionId: "session",
+        requestId: randomUUID(),
+        eventUid: randomUUID(),
+        origin: "human",
+        authorityRoute: "human-direct",
+        caller: "human-ui",
+        controls: [
+          "runtime-policy",
+          "actor-context",
+          "typed-writer",
+          "occ",
+          "change-event",
+          "change-feed",
+        ],
+        provenance: null,
+        writesAuthorityProtectedField: false,
+        originalTransactionId: null,
+        undoJournalId: null,
+        id: sceneId,
+        nodeType: "scene",
+        title,
+        sortOrder: "z9",
+        content,
+        canonicalPayload: { parentId: null, sortOrder: "z9", title },
+      },
+    }),
+  );
+  for (const entryId of ["bulk-visible-a", "bulk-visible-b"]) {
+    ok(
+      await rig.route("db_execute", {
+        sql: "INSERT INTO scene_codex_mentions (scene_id, codex_entry_id, source, role) VALUES (?, ?, 'body', 'mentioned')",
+        params: [sceneId, entryId],
+        method: "run",
+      }),
+    );
+  }
+  const stored = ok<{ rows: { content: string; title: string }[] }>(
+    await rig.route("db_execute", {
+      sql: "SELECT content, title FROM tree_nodes WHERE id = ?",
+      params: [sceneId],
+      method: "all",
+    }),
+  ).rows[0];
+  expect(stored.content).toContain(bodyMarker);
+  expect(stored.title).toContain(titleMarker);
+  const list = () =>
+    rig.route("nir1_entity_relation_bulk_review_list", {
+      expectedWorkspacePath: ws.path,
+      projectId: ws.projectId,
+      cursor: null,
+      limit: 50,
+    });
+  const page = ok<{
+    rows: { relationId: string; initialScene: { sceneId: string } | null }[];
+    excludedRelationCount: number;
+    skippedNameRecordCount: number;
+    affectedRelations: unknown[];
+    excludedByRevision: unknown[];
+    nextCursor: string | null;
+  }>(await list());
+  expect(page).toMatchObject({
+    rows: expect.any(Array),
+    excludedRelationCount: expect.any(Number),
+    skippedNameRecordCount: expect.any(Number),
+  });
+  // 件数は固定。sample 作品の関係 9 件は seed 由来で、一覧の対象に入る。
+  expect(page.rows).toHaveLength(10);
+  const visible = page.rows.find(
+    (row) => row.relationId === "bulk-visible-relation",
+  );
+  expect(visible).toBeDefined();
+  expect(
+    page.rows.some((row) => row.relationId === "bulk-hidden-relation"),
+  ).toBe(false);
+  expect(page.excludedRelationCount).toBe(1);
+  expect(page.skippedNameRecordCount).toBe(0);
+  expect(page.affectedRelations).toEqual([]);
+  expect(page.excludedByRevision).toEqual([]);
+  expect(page.nextCursor).toBeNull();
+  expect(visible?.initialScene?.sceneId).toBe(sceneId);
+  expect(JSON.stringify(page)).not.toContain(bodyMarker);
+  expect(JSON.stringify(page)).not.toContain(titleMarker);
+  for (const row of page.rows) {
+    expect(Object.keys(row).sort()).toEqual([
+      "approvedRevisionIds",
+      "currentScenes",
+      "directionality",
+      "earlierApprovedSceneId",
+      "from",
+      "initialScene",
+      "initialSceneReason",
+      "inverseLabel",
+      "label",
+      "relationId",
+      "relationType",
+      "staleReason",
+      "status",
+      "to",
+      "updatedAt",
+      "version",
+    ]);
+  }
+  expect(JSON.stringify(page)).not.toContain('"title"');
+  expect(JSON.stringify(page)).not.toContain('"content"');
+  expect(JSON.stringify(page)).not.toContain("bulk-hidden-relation");
+  expect(JSON.stringify(page)).not.toContain("Hidden endpoint");
+  await rig.activate();
+  expect(ok(await list())).toEqual(page);
+});
 
 describe("own-data-read through the real router, gate and Native", () => {
   it("the test fixture policy is exactly what Native publishes", async () => {

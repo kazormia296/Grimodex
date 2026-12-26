@@ -4981,8 +4981,8 @@ mod tests {
         Ok(())
     }
 
-    /// A Scene shown now with no link: a captured mark would leave it archived
-    /// and listed nowhere, so the restore keeps it active.
+    /// A Scene shown now with no link keeps its listing: the restore does not
+    /// set the archive mark on it.
     #[test]
     fn entity_settings_link_unlinked_shown_scene_stays_listed() -> anyhow::Result<()> {
         const AT: &str = "2026-12-24T00:00:00Z";

@@ -1,14 +1,18 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { FolderOpen, Plus, Trash2 } from "lucide-react";
+import { FolderOpen, Plus, Unplug } from "lucide-react";
+import { toast } from "sonner";
 import {
   Dialog,
   DialogContent,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { listAllNodes } from "@/features/tree/api";
 import { useExternalRootStore } from "../externalRootStore";
 import { removeExternalMount } from "../mountManager";
+import { parseSourceUri } from "../sourceUri";
 import { AddMountDialog } from "./AddMountDialog";
 import type { ExternalRoot } from "../types";
 
@@ -25,13 +29,48 @@ export function MountListDialog({ open, onClose }: MountListDialogProps) {
   const [confirmRemove, setConfirmRemove] = useState<ExternalRoot | null>(null);
   const [removing, setRemoving] = useState(false);
 
-  async function handleRemoveConfirm() {
+  // null は読み込み中。読み終わるまで解除を始めない。
+  const [hasArchived, setHasArchived] = useState<boolean | null>(null);
+  const unreachable = missingRoots.some((r) => r.id === confirmRemove?.id);
+
+  useEffect(() => {
+    setHasArchived(null);
     if (!confirmRemove) return;
+    let active = true;
+    void (async () => {
+      try {
+        const projectId = getCurrentProjectId();
+        const nodes = projectId ? await listAllNodes(projectId) : [];
+        if (!active) return;
+        setHasArchived(
+          nodes.some(
+            (node) =>
+              node.nodeType === "scene" &&
+              node.archivedAt != null &&
+              node.sourceUri != null &&
+              parseSourceUri(node.sourceUri)?.rootId === confirmRemove.id,
+          ),
+        );
+      } catch {
+        if (!active) return;
+        toast.error(t("common.error"));
+        setConfirmRemove(null);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [confirmRemove, t]);
+
+  async function handleRemoveConfirm() {
+    if (!confirmRemove || removing) return;
     setRemoving(true);
     try {
       await removeExternalMount(confirmRemove.id);
-      setConfirmRemove(null);
+    } catch {
+      toast.error(t("common.error"));
     } finally {
+      setConfirmRemove(null);
       setRemoving(false);
     }
   }
@@ -61,11 +100,11 @@ export function MountListDialog({ open, onClose }: MountListDialogProps) {
                 </div>
                 <button
                   type="button"
-                  className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-destructive"
+                  className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
                   aria-label={t("externalMount.remove")}
                   onClick={() => setConfirmRemove(root)}
                 >
-                  <Trash2 className="h-4 w-4" />
+                  <Unplug className="h-4 w-4" />
                 </button>
               </li>
             ))}
@@ -90,7 +129,7 @@ export function MountListDialog({ open, onClose }: MountListDialogProps) {
           </button>
         </DialogContent>
       </Dialog>
-      {confirmRemove && (
+      {confirmRemove && roots.includes(confirmRemove) && (
         <Dialog
           open
           onOpenChange={(v) => {
@@ -102,10 +141,18 @@ export function MountListDialog({ open, onClose }: MountListDialogProps) {
               <DialogTitle>{t("externalMount.removeConfirmTitle")}</DialogTitle>
             </DialogHeader>
             <p className="text-sm text-muted-foreground">
-              {t("externalMount.removeConfirmBody", {
-                label: confirmRemove.label,
-              })}
+              {t(
+                unreachable
+                  ? "externalMount.removeConfirmBodyUnreachable"
+                  : "externalMount.removeConfirmBody",
+                { label: confirmRemove.label },
+              )}
             </p>
+            {hasArchived && (
+              <p className="text-sm text-muted-foreground">
+                {t("externalMount.removeConfirmArchived")}
+              </p>
+            )}
             <div className="flex justify-end gap-2">
               <button
                 type="button"
@@ -117,9 +164,9 @@ export function MountListDialog({ open, onClose }: MountListDialogProps) {
               </button>
               <button
                 type="button"
-                className="rounded bg-destructive px-3 py-1.5 text-sm text-destructive-foreground hover:bg-destructive/90 disabled:opacity-50"
+                className="rounded bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
                 onClick={() => void handleRemoveConfirm()}
-                disabled={removing}
+                disabled={removing || hasArchived === null}
               >
                 {t("externalMount.removeConfirmAction")}
               </button>

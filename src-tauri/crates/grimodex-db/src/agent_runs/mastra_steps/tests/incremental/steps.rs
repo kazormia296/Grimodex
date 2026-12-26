@@ -51,7 +51,10 @@ fn 壊れた行のcheckpointは記憶の行も段も書かず終端で消す() {
     );
     let raw = body(&db, 1);
     rejected(fill(&db, filling(1)), "MASTRA_CHECKPOINT_INVALID");
-    rejected(save(&db, "not-saved", "user"), "MASTRA_CHECKPOINT_INVALID");
+    rejected(
+        save_owned(&db, "not-saved", "user"),
+        "MASTRA_CHECKPOINT_INVALID",
+    );
     assert_eq!(scalar::<i64>(&db, "SELECT count(*) FROM chat_messages"), 0);
     assert_eq!(body(&db, 1), raw);
     assert!(scalar::<String>(&db, "SELECT checkpoint FROM agent_runs").contains("D800"));
@@ -264,10 +267,13 @@ fn 上限ちょうどと一超過の依頼文と項目と版とcheckpoint() {
         )?)
     })
     .unwrap();
-    rejected(save(&db, "over", "user"), "MASTRA_CHECKPOINT_TOO_LARGE");
+    rejected(
+        save_owned(&db, "over", "user"),
+        "MASTRA_CHECKPOINT_TOO_LARGE",
+    );
     assert_eq!(scalar::<i64>(&db, "SELECT count(*) FROM chat_messages"), 0);
     assert_eq!(checkpoint(&db), cp);
-    save(&db, "fit", "user").unwrap();
+    save_owned(&db, "fit", "user").unwrap();
     assert_eq!(
         checkpoint(&db).to_string().len(),
         runs::MAX_CHECKPOINT_BYTES
@@ -335,7 +341,7 @@ fn both(db: &Database) {
 #[test]
 fn 開く埋める閉じる順序と再送は段と数を二度変えない() {
     let db = started();
-    save(&db, "copy", "user").unwrap();
+    save_owned(&db, "copy", "user").unwrap();
     assert!(read_open(&db, 1).unwrap().is_none());
     for result in [open(&db, opening(2)), fill(&db, filling(2)), close(&db, 2)] {
         rejected(result, "MASTRA_STEP_NUMBER_MISMATCH");
@@ -466,14 +472,18 @@ fn 開く埋める閉じるには同じ持ち主と旗と実行中の回と返�
     ] {
         denied("owner", other);
     }
+    let mut recorded = Vec::new();
     for status in ["waiting_approval", "waiting_user", "interrupted"] {
         execute(
             &db,
-            &format!("UPDATE agent_runs SET status='{status}' WHERE run_id='m'"),
+            &format!("UPDATE agent_runs SET status='{status}',origin_assistant_message_id='{status}' WHERE run_id='m'"),
         );
         denied("owner", key(1));
         save(&db, status, "assistant").unwrap();
-        assert!(checkpoint(&db).get("writtenMessageIds").is_none());
+        if status != "interrupted" {
+            recorded.push(status);
+        }
+        assert_eq!(checkpoint(&db)["writtenMessageIds"], json!(recorded));
     }
     runs::discard_run(&db, "m", "owner", 0).unwrap();
     denied("owner", key(1));
@@ -537,7 +547,7 @@ fn 返事が終われば消える完了失敗停止回収破棄置き換え() {
     for path in ["complete", "fail", "stop", "recover", "discard", "replace"] {
         let db = started();
         both(&db);
-        save(&db, "copy", "user").unwrap();
+        save_owned(&db, "copy", "user").unwrap();
         match path {
             "discard" | "replace" => {
                 runs::interrupt_run(

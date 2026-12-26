@@ -19,8 +19,8 @@
 //! receives counts. The Electron Native entry checks the caller identity and
 //! the workspace before calling in here.
 
-mod observations;
-pub(crate) use observations::clear_thread_observations;
+pub(crate) use crate::chat_observations::clear_thread_observations;
+use crate::chat_observations::delete_session_messages;
 
 use crate::chat_source_unlink_feed::DoomedMessages;
 use std::collections::BTreeSet;
@@ -229,33 +229,6 @@ fn project_has_pending_attempt(conn: &Connection, project_id: &str) -> Result<bo
         params![project_id],
         |row| row.get::<_, bool>(0),
     )?)
-}
-
-/// The writer has checked scope and pending generation for every affected thread.
-fn delete_session_messages<T: AsRef<str>>(
-    conn: &Connection,
-    session_id: &str,
-    message_ids: &[T],
-) -> Result<usize> {
-    if !message_ids.is_empty() {
-        observations::purge_if_affected(conn, session_id, message_ids)?;
-    }
-    let unlink = crate::chat_source_unlink_feed::collect(
-        conn,
-        DoomedMessages::Listed {
-            session_id,
-            message_ids: message_ids.iter().map(AsRef::as_ref).collect(),
-        },
-    )?;
-    let mut deleted = 0;
-    for id in message_ids {
-        deleted += conn.execute(
-            "DELETE FROM chat_messages WHERE id = ?1 AND session_id = ?2",
-            params![id.as_ref(), session_id],
-        )?;
-    }
-    unlink.append(conn)?;
-    Ok(deleted)
 }
 
 /// Delete the named messages of one session (K3/2 row 4). Ids absent from
