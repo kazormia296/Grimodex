@@ -284,12 +284,17 @@ pub(crate) fn collect_event_chronicle_snapshot(
             'endMinute', end_minute,
             'endGranularity', end_granularity,
             'precision', precision,
+            'dateOrigin', date_origin,
             'version', version
          ) FROM events WHERE id = ?1",
         params![event_id],
         |row| row.get(0),
     )?;
-    serde_json::from_str(&raw).map_err(Into::into)
+    let mut snapshot: serde_json::Map<String, Value> = serde_json::from_str(&raw)?;
+    if snapshot.get("dateOrigin").is_some_and(Value::is_null) {
+        snapshot.shift_remove("dateOrigin");
+    }
+    Ok(Value::Object(snapshot))
 }
 
 impl TemporalChronicleMetadataPatchPayload {
@@ -458,9 +463,10 @@ pub(crate) fn restore_event_chronicle_patch(
                 end_minute = ?5,
                 end_granularity = ?6,
                 precision = ?7,
-                version = ?8,
-                updated_at = ?9
-          WHERE id = ?10 AND version = ?11",
+                date_origin = ?8,
+                version = ?9,
+                updated_at = ?10
+          WHERE id = ?11 AND version = ?12",
         params![
             before_snapshot.get("startTime").and_then(Value::as_i64),
             before_snapshot.get("startMinute").and_then(Value::as_i64),
@@ -478,6 +484,7 @@ pub(crate) fn restore_event_chronicle_patch(
                 .get("precision")
                 .and_then(Value::as_str)
                 .unwrap_or("exact"),
+            before_snapshot.get("dateOrigin").and_then(Value::as_str),
             next_version,
             now,
             event_id,
@@ -866,4 +873,36 @@ pub(crate) fn ensure_calendar_version(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn event_chronicle_patch_restores_captured_date_origin() -> anyhow::Result<()> {
+    let db = crate::Database::new(std::path::Path::new(":memory:"))?;
+    db.migrate()?;
+    db.with_conn(|conn| {
+        let project: String = conn.query_row("SELECT id FROM projects LIMIT 1", [], |r| r.get(0))?;
+        conn.execute(
+            "INSERT INTO events (id, project_id, start_time, start_granularity, precision, date_origin)
+             VALUES ('event', ?1, 5, 'day', 'unknown', 'app-provisional')",
+            [&project],
+        )?;
+        let payload = parse_event_metadata_patch_payload(&serde_json::json!({
+            "eventId": "event", "baseVersion": 0, "startTime": 9, "startGranularity": "day"
+        }))?;
+        let patch = apply_event_metadata_patch_in_tx(conn, &project, &payload, "t1", None)?;
+        assert_eq!(patch.before_snapshot["dateOrigin"], "app-provisional");
+        assert_eq!(patch.after_snapshot["dateOrigin"], "app-provisional");
+        conn.execute("UPDATE events SET date_origin = NULL WHERE id = 'event'", [])?;
+        let legacy = collect_event_chronicle_snapshot(conn, "event")?;
+        assert!(legacy.get("dateOrigin").is_none());
+        let version = restore_event_chronicle_patch(conn, "event", &patch.before_snapshot, patch.version, "t2")?;
+        let restored = collect_event_chronicle_snapshot(conn, "event")?;
+        assert_eq!(restored["startTime"], 5);
+        assert_eq!(restored["precision"], "unknown");
+        assert_eq!(restored["dateOrigin"], "app-provisional");
+        restore_event_chronicle_patch(conn, "event", &legacy, version, "t3")?;
+        assert!(collect_event_chronicle_snapshot(conn, "event")?.get("dateOrigin").is_none());
+        Ok(())
+    })
 }

@@ -2227,6 +2227,65 @@ fn nex_summary_record_refuses_undo_after_restore_and_later_edit_of_a_fill_and_ke
     );
 }
 
+type RecordLiveRow = (String, i64, i64, String, Option<String>, Option<String>);
+
+fn record_live_rows_with_ids(db: &Database) -> Vec<RecordLiveRow> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, from_pos, to_pos, source, model, timestamp FROM authorship_spans
+              WHERE codex_entry_id = ?1 AND phase_id IS NULL AND detail_value_id IS NULL
+              ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map([RECORD_ENTRY], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    })
+    .expect("read live summary rows with ids")
+}
+
+#[test]
+fn nex_summary_record_feed_discontinuity_keeps_the_current_summary_row() {
+    let (db, commit, current) = edited_fill_after_restore();
+    record_insert_row(&db, "kept-row", RECORD_LATER);
+    record_edit_journal(&db, &commit, |entity| {
+        entity["version"] = json!(current);
+        entity["snapshot"]["authorshipSpans"] = json!([{
+            "fromPos": 0,
+            "toPos": 2,
+            "source": "ai",
+            "model": "__lane_summary__",
+            "chatMsgId": null,
+            "traceId": null,
+            "timestamp": RECORD_LATER,
+            "scope": "base"
+        }]);
+    });
+    let before_snapshot = &record_journal_entity(&db, &commit)["beforeSnapshot"]["authorshipSpans"];
+    let before_times = before_snapshot.as_array().expect("authorship span array");
+    assert!(before_times
+        .iter()
+        .all(|row| row["timestamp"] != RECORD_LATER));
+    let before = record_live_rows_with_ids(&db);
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].0, "kept-row");
+    assert_refused(
+        record_undo(&db, &commit, "record-undo-keeps-row"),
+        &["NARRATIVE_CHANGE_FEED_DISCONTINUITY"],
+        "undo with a current summary row after a feed discontinuity",
+    );
+    assert_eq!(record_live_rows_with_ids(&db), before);
+}
+
 #[test]
 fn envelope_revise_and_decide_prepare_apply_succeeds() {
     let db = migrated_db();
