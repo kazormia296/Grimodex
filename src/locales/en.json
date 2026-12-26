@@ -4677,7 +4677,8 @@
     "aiAudit": {
       "aiRunning": "An AI run is in progress, so the export was not started. Export again after it finishes.",
       "verificationFailed": "The audit ZIP was exported, but hash-chain verification failed. Review its README and manifest.",
-      "exportFailed": "The AI use audit ZIP could not be exported."
+      "exportFailed": "The AI use audit ZIP could not be exported.",
+      "chronicleAiEventsStatement": "This list shows the events that were imported through the Chronicle's AI extraction. It also includes content that was edited by hand before import. Events made by extraction in earlier versions (up to 2.0.10) are not included."
     },
     "knowledgeAiChars": "Codex/Snippet AI: {{chars}} chars",
     "aiUsageLocations": "AI usage locations",
@@ -5404,8 +5405,10 @@
     "keepLocal": "Keep my edits",
     "reload": "Reload from file",
     "removeConfirmTitle": "Remove mount?",
-    "removeConfirmBody": "Removing \"{{label}}\" will permanently delete linked scenes and annotation data (attribution, foreshadowing, etc.). Markdown files on disk are not deleted.",
-    "removeConfirmAction": "Remove and delete",
+    "removeConfirmBody": "Disconnect \"{{label}}\". Its scenes stay in the app as ordinary scenes, detached from the folder. Edits not yet written are saved to their files first. Disconnecting does not delete any file.",
+    "removeConfirmBodyUnreachable": "Disconnect \"{{label}}\". Its scenes stay in the app as ordinary scenes, detached from the folder. The folder can't be reached, so its files won't be updated before disconnecting. The text stays in the app, but the files may be out of date. Disconnecting does not delete any file.",
+    "removeConfirmArchived": "Archived scenes (such as those whose files were deleted) will also appear in the list.",
+    "removeConfirmAction": "Disconnect",
     "addTitle": "Add External MD Root",
     "path": "Folder path",
     "pathPlaceholder": "/path/to/novel",
@@ -5415,6 +5418,7 @@
     "toast": {
       "mounted": "Mounted {{label}}",
       "removed": "External mount removed",
+      "unsavedScenes": "Some scenes could not finish saving to their files, so the folder was not disconnected. If a file conflict is waiting, resolve it, then try again.",
       "fileDeletedExternally": "File was deleted externally",
       "renamed": "Renamed to {{title}}",
       "reconcileFailed": "Failed to sync \"{{label}}\"",

@@ -10,6 +10,7 @@ import type { Editor } from "@tiptap/core";
 import type { CodexEntry } from "../api";
 import { buildSceneTimeIndex } from "../context/sceneTimeIndex";
 import { DetailsTab } from "./DetailsTab";
+import { summaryDraftFromPlain } from "./summaryDraft";
 import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
@@ -236,7 +237,7 @@ function inheritedFields() {
       entry={{ ...entry, contextMode: "hidden" }}
       summaryOwner={{ projectId: entry.projectId, workspace: null }}
       draftContextModeRef={{ current: "hidden" }}
-      summary="base"
+      summary={summaryDraftFromPlain("base")}
       onSummaryChange={vi.fn()}
       onContentChange={vi.fn()}
     />

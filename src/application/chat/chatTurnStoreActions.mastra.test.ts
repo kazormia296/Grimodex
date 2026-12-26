@@ -1542,20 +1542,30 @@ describe("Mastra の道具だけの返答の保存", () => {
       expect(toolCallRecords).toEqual([]);
     });
 
-    it.each([false, true])(
-      "停止ボタンで止めた回の途中の本文は、次の送信の履歴に入る: 再生成 %s",
-      async (regenerate) => {
-        await failAfterReply(stopButton, regenerate);
-        expectStoppedReply();
-        respond({ toolCallRecords: [] });
-        await useChatStore.getState().sendMessage("second");
-        expect(mastraMocks.start.mock.calls[1]![0].messages.slice(-3)).toEqual([
-          { role: "user", content: regenerate ? user.content : "first" },
-          { role: "assistant", content: "A" },
-          { role: "user", content: "second" },
-        ]);
-      },
-    );
+    async function historyAfterStop(regenerate: boolean) {
+      await failAfterReply(stopButton, regenerate);
+      expectStoppedReply();
+      respond({ toolCallRecords: [] });
+      await useChatStore.getState().sendMessage("second");
+      return mastraMocks.start.mock.calls[1]![0].messages.slice(-3);
+    }
+
+    it("停止ボタンで止めた回の途中の本文は、次の送信の履歴に入る", async () => {
+      expect(await historyAfterStop(false)).toEqual([
+        { role: "user", content: "first" },
+        { role: "assistant", content: "A" },
+        { role: "user", content: "second" },
+      ]);
+    });
+
+    // 依頼文の行は 1 つなので、元の返答と並ぶ途中の返答は、開き直した後と同じく送らない。
+    it("停止ボタンで止めた再生成が元の返答を置き換えない回は、次の送信に元の返答が入る", async () => {
+      expect(await historyAfterStop(true)).toEqual([
+        { role: "user", content: user.content },
+        { role: "assistant", content: original.content },
+        { role: "user", content: "second" },
+      ]);
+    });
 
     it.each([true, false])(
       "場面の切替で止めた回が失敗しても、途中の本文は残らない（印が無い）: 失敗 %s",
