@@ -360,7 +360,110 @@ fn attribution_v2_fixes_the_answers_for_the_four_edge_inputs() {
         assert_eq!(r["totals"]["ai"], ai, "{body}");
         assert_eq!(r["totals"]["unmarked"], unmarked, "{body}");
         assert_eq!(r["totals"]["chars"], ai + unmarked, "{body}");
+        if body == "{これは本文}" {
+            assert_eq!(r["byScene"], json!([uncounted_row("s")]), "{body}");
+        }
     }
+}
+
+fn uncounted_row(id: &str) -> Value {
+    json!({"sceneId":id,"sceneTitle":id,"uncounted":true,"human":null,"ai":null,"unknown":null,"unmarked":null,"total":null})
+}
+
+#[test]
+fn attribution_v2_does_not_count_unreadable_values_of_hidden_items() {
+    let unreadable = r#"{"type":"doc""#;
+    let conn = make_simple_db();
+    insert_project(&conn, "p1", "Novel");
+    insert_scene(&conn, "visible", "p1", "visible", "draft");
+    conn.execute(
+        "UPDATE tree_nodes SET content=?1 WHERE id='visible'",
+        [unreadable],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO tree_nodes (id,project_id,node_type,title,context_mode,content) VALUES ('h','p1','note','secret-note','hidden',?1),('u','p1','note','secret-note','future-mode',?1)",
+        [unreadable],
+    )
+    .unwrap();
+    for (id, mode) in [
+        ("vis", "mentioned"),
+        ("bh", "hidden"),
+        ("bu", "future-mode"),
+        ("ou", "mentioned"),
+    ] {
+        insert_codex_entry(&conn, id, "p1", "secret-name", "character");
+        conn.execute(
+            "UPDATE codex_entries SET context_mode=?1 WHERE id=?2",
+            [mode, id],
+        )
+        .unwrap();
+        if id != "vis" {
+            conn.execute(
+                "UPDATE codex_entries SET content=?1,summary=?1 WHERE id=?2",
+                [unreadable, id],
+            )
+            .unwrap();
+        }
+    }
+    for (id, entry, mode) in [
+        ("vh", "vis", "hidden"),
+        ("bp", "bh", "always"),
+        ("op", "ou", "future-mode"),
+    ] {
+        conn.execute(
+            "INSERT INTO codex_entry_phases (id,entry_id,label,context_mode_override,content_override,summary_override) VALUES (?1,?2,'phase',?3,?4,?4)",
+            [id, entry, mode, unreadable],
+        )
+        .unwrap();
+    }
+    let r = report(&conn, "p1", None);
+    assert_eq!(r["uncountedRows"], 1);
+    assert_eq!(r["byScene"], json!([uncounted_row("visible")]));
+    assert!(!r.to_string().contains("secret"));
+    for id in ["h", "u"] {
+        assert_eq!(
+            report(&conn, "p1", Some(id)),
+            report(&conn, "p1", Some("missing")),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn attribution_v2_does_not_count_unreadable_values_of_other_projects() {
+    let unreadable = r#"{"type":"doc""#;
+    let conn = make_simple_db();
+    insert_project(&conn, "p1", "One");
+    insert_project(&conn, "p2", "Two");
+    insert_scene(&conn, "mine", "p1", "mine", "draft");
+    insert_scene(&conn, "theirs", "p2", "other-project", "draft");
+    conn.execute("UPDATE tree_nodes SET content=?1", [unreadable])
+        .unwrap();
+    insert_codex_entry(&conn, "e", "p2", "other-project", "character");
+    conn.execute(
+        "UPDATE codex_entries SET content=?1,summary=?1 WHERE id='e'",
+        [unreadable],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO codex_entry_phases (id,entry_id,label,content_override,summary_override) VALUES ('ph','e','other-project',?1,?1)",
+        [unreadable],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO snippets (id,project_id,title,content) VALUES ('sn','p2','other-project',?1)",
+        [unreadable],
+    )
+    .unwrap();
+    let r = report(&conn, "p1", None);
+    assert_eq!(r["uncountedRows"], 1);
+    assert_eq!(r["byScene"], json!([uncounted_row("mine")]));
+    assert!(!r.to_string().contains("other-project"));
+    assert_eq!(
+        report(&conn, "p1", Some("theirs")),
+        report(&conn, "p1", Some("missing"))
+    );
 }
 
 #[test]
@@ -422,6 +525,7 @@ fn attribution_v2_counts_unreadable_values_apart_from_totals() {
     let broken = report(&conn, "p1", Some("broken"));
     assert_eq!(broken["uncountedRows"], 1);
     assert_eq!(broken["totals"], z());
+    assert_eq!(broken["byScene"], json!([]));
 }
 
 #[test]

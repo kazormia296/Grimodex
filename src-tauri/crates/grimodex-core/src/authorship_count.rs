@@ -211,6 +211,16 @@ mod tests {
             "../tests/fixtures/authorship_count_cases.json"
         ))
         .expect("valid authorship count fixture");
+        let unreadable: Vec<&str> = fixture["cases"]
+            .as_array()
+            .expect("cases array")
+            .iter()
+            .filter(|case| {
+                try_count_json_or_plain(case["value"].as_str().expect("case input")).is_none()
+            })
+            .map(|case| case["name"].as_str().expect("case name"))
+            .collect();
+        assert_eq!(unreadable, ["plain-invalid-json"]);
         for case in fixture["cases"].as_array().expect("cases array") {
             let name = case["name"].as_str().expect("case name");
             let text = case["value"].as_str().expect("case input");
