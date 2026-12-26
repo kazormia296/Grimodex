@@ -171,11 +171,7 @@ describe("createReadExecutors", () => {
     ["get_scene_timeline_neighbors", "sceneId", "No sceneId provided"],
     ["get_thread_scenes", "threadId", "No threadId provided"],
     ["search_scenes", "query", "0 scenes found"],
-    [
-      "search_snippets",
-      "query",
-      "0 snippets found. Only the top candidates are checked, so a snippet may exist even if it is not listed.",
-    ],
+    ["search_snippets", "query", "0 snippets found"],
     ["get_foreshadow_detail", "id", "No id provided"],
   ] as const)(
     "%s: an empty %s is answered before the project is looked at",

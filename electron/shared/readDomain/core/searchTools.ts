@@ -44,8 +44,9 @@ const SNIPPET_CANDIDATE_LIMIT = 50;
 const SEARCH_SNIPPETS_LIMIT = 10;
 const SNIPPET_SEARCH_LIMIT_NOTE =
   "Only the top candidates are checked, so a snippet may exist even if it is not listed.";
-const snippetSearchSummary = (count: number) =>
-  `${count} snippets found${count < SEARCH_SNIPPETS_LIMIT ? `. ${SNIPPET_SEARCH_LIMIT_NOTE}` : ""}`;
+/** 注記は、候補が上限に届き、調べていない候補があり得る時だけ付ける。 */
+const snippetSearchSummary = (count: number, atCandidateLimit = false) =>
+  `${count} snippets found${atCandidateLimit ? `. ${SNIPPET_SEARCH_LIMIT_NOTE}` : ""}`;
 
 export async function searchScenes(
   ctx: CoreReadContext,
@@ -185,6 +186,7 @@ export async function searchSnippets(
     tagsCache: string | null;
     content: string;
   }>;
+  let atCandidateLimit: boolean;
   if (allTrigramFriendly) {
     const hitIds = ftsHitIds(
       await ctx.native.fts({
@@ -195,6 +197,7 @@ export async function searchSnippets(
       }),
       "snippet",
     );
+    atCandidateLimit = hitIds.length >= SNIPPET_CANDIDATE_LIMIT;
     if (hitIds.length === 0) {
       rows = [];
     } else {
@@ -236,6 +239,7 @@ export async function searchSnippets(
         ),
       )
       .limit(SNIPPET_CANDIDATE_LIMIT);
+    atCandidateLimit = rows.length >= SNIPPET_CANDIDATE_LIMIT;
   }
 
   const mentionText = await readMentionText(
@@ -255,7 +259,10 @@ export async function searchSnippets(
         const foldedSecret = secret.toLowerCase();
         const foldedToken = token.toLowerCase();
         const prefix = [...foldedToken].slice(0, 4).join("");
-        return likeContains(secret, token) || (prefix.length >= 4 && foldedSecret.includes(prefix));
+        return (
+          likeContains(secret, token) ||
+          (prefix.length >= 4 && foldedSecret.includes(prefix))
+        );
       }),
     );
   const content = [];
@@ -274,7 +281,7 @@ export async function searchSnippets(
   return {
     name: "search_snippets",
     content,
-    summary: snippetSearchSummary(content.length),
+    summary: snippetSearchSummary(content.length, atCandidateLimit),
     tokensUsed: ctx.countTokens(json),
   };
 }
