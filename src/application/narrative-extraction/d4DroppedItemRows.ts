@@ -1,7 +1,10 @@
 import i18next from "@/lib/i18n";
 import type { D4PlotPayloadResult } from "./d4PlotReviewPayload";
 
-type DroppedItems = Extract<D4PlotPayloadResult, { readonly ok: true }>["drops"];
+type DroppedItems = Extract<
+  D4PlotPayloadResult,
+  { readonly ok: true }
+>["drops"];
 
 export interface DroppedItemRow {
   readonly sceneName: string | null;
@@ -31,12 +34,18 @@ export function buildDroppedItemRows(
             ),
           }
         : {
-            reasonJa: i18next.t("plotThread.reviewExtract.dropped.unknownReason", {
-              lng: "ja",
-            }),
-            reasonEn: i18next.t("plotThread.reviewExtract.dropped.unknownReason", {
-              lng: "en",
-            }),
+            reasonJa: i18next.t(
+              "plotThread.reviewExtract.dropped.unknownReason",
+              {
+                lng: "ja",
+              },
+            ),
+            reasonEn: i18next.t(
+              "plotThread.reviewExtract.dropped.unknownReason",
+              {
+                lng: "en",
+              },
+            ),
           };
     return {
       sceneName,

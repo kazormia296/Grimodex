@@ -57,12 +57,18 @@ describe("buildDroppedItemRows", () => {
       {
         sceneName: "駅前",
         sceneNameUnavailable: null,
-        reasonJa: i18next.t("plotThread.reviewExtract.dropped.duplicateMarker", {
-          lng: "ja",
-        }),
-        reasonEn: i18next.t("plotThread.reviewExtract.dropped.duplicateMarker", {
-          lng: "en",
-        }),
+        reasonJa: i18next.t(
+          "plotThread.reviewExtract.dropped.duplicateMarker",
+          {
+            lng: "ja",
+          },
+        ),
+        reasonEn: i18next.t(
+          "plotThread.reviewExtract.dropped.duplicateMarker",
+          {
+            lng: "en",
+          },
+        ),
         beforeCount: 3,
         afterCount: 2,
       },
@@ -76,12 +82,18 @@ describe("buildDroppedItemRows", () => {
         sceneNameUnavailable: i18next.t(
           "plotThread.reviewExtract.dropped.sceneUnavailable",
         ),
-        reasonJa: i18next.t("plotThread.reviewExtract.dropped.duplicateMarker", {
-          lng: "ja",
-        }),
-        reasonEn: i18next.t("plotThread.reviewExtract.dropped.duplicateMarker", {
-          lng: "en",
-        }),
+        reasonJa: i18next.t(
+          "plotThread.reviewExtract.dropped.duplicateMarker",
+          {
+            lng: "ja",
+          },
+        ),
+        reasonEn: i18next.t(
+          "plotThread.reviewExtract.dropped.duplicateMarker",
+          {
+            lng: "en",
+          },
+        ),
         beforeCount: 3,
         afterCount: 2,
       },
@@ -104,6 +116,8 @@ describe("buildDroppedItemRows", () => {
   });
 
   it("returns one row for every drop", () => {
-    expect(buildDroppedItemRows([drop, drop, drop], sceneNameOf)).toHaveLength(3);
+    expect(buildDroppedItemRows([drop, drop, drop], sceneNameOf)).toHaveLength(
+      3,
+    );
   });
 });
