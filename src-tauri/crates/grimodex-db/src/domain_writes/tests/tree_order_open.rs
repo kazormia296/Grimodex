@@ -595,6 +595,8 @@ fn resumes_from_the_first_unfinished_parent_on_next_open() -> anyhow::Result<()>
         rows(db, "SELECT parent_id, COUNT(*) AS n FROM tree_nodes WHERE version=2 GROUP BY parent_id ORDER BY parent_id")
     };
     tree_order_maintenance::EXPIRE_AFTER_WRITES.set(Some(3));
+    // 同順位の親の先頭を固定する。
+    tree_order_maintenance::ROTATE_BY.set(Some(0));
     ws.open()?;
     let first = ws.db(changed)?;
     assert_eq!(
@@ -771,6 +773,26 @@ fn keeps_committed_order_when_a_later_parent_reaches_the_deadline() -> anyhow::R
 }
 
 #[test]
+fn keeps_the_tree_when_the_deadline_passes_before_commit() -> anyhow::Result<()> {
+    let ws = Workspace::new()?;
+    seed_keys(&ws, &["a1", "a1"])?;
+    let before = ws.db(snapshot)?;
+    let path = ws.path.join("ws/grimodex.db");
+    let repair = |seconds| {
+        let limit = std::time::Duration::from_secs(seconds);
+        ws.db(|db| tree_order_maintenance::repair_with_budget(db, &path, limit))
+    };
+    // 書込みと照合が済んだ後、COMMIT の前で期限を過ぎさせる。
+    tree_order_maintenance::EXPIRE_BEFORE_COMMIT.set(true);
+    repair(5)?;
+    assert!(!tree_order_maintenance::EXPIRE_BEFORE_COMMIT.get());
+    assert_eq!(ws.db(snapshot)?, before);
+    repair(60)?;
+    assert_ne!(ws.db(snapshot)?, before);
+    Ok(())
+}
+
+#[test]
 fn assigns_keys_within_adjacent_intervals() -> anyhow::Result<()> {
     for (keys, changed) in [
         (&["a1", "a1", "a11", "a11", "a110"][..], &[1, 2][..]),
@@ -903,5 +925,130 @@ fn opens_without_waiting_for_the_write_lock() -> anyhow::Result<()> {
     writer.execute_batch("ROLLBACK")?;
     ws.open()?;
     assert_ne!(ws.db(snapshot)?, before);
+    Ok(())
+}
+
+/// 同じ親に同じ鍵の行が残っている id。
+fn unsettled(db: &Database) -> anyhow::Result<Vec<Value>> {
+    Ok(rows(
+        db,
+        "SELECT id FROM tree_nodes n WHERE archived_at IS NULL AND EXISTS (
+             SELECT 1 FROM tree_nodes o WHERE o.project_id = n.project_id
+                AND o.parent_id IS n.parent_id AND o.sort_order = n.sort_order
+                AND o.archived_at IS NULL AND o.id != n.id)
+         ORDER BY id",
+    )?
+    .into_iter()
+    .map(|row| row["id"].clone())
+    .collect())
+}
+
+#[test]
+fn skips_only_the_tie_group_holding_an_oversized_row() -> anyhow::Result<()> {
+    // 後ろ側の区間へ置く形と、次の鍵との間が無く前側の区間へ置く形。
+    for (bound, left) in [
+        (None, &["g1", "g2", "g3-big"][..]),
+        (Some("a10"), &["g3-big", "g4"]),
+    ] {
+        let ws = Workspace::new()?;
+        ws.db(|db| {
+            seed(db, "low", "scene", None, "a0", RFC)?;
+            // 同じ鍵の行は id の順に並ぶ。
+            for (id, kind) in [
+                ("g1", "scene"),
+                ("g2", "scene"),
+                ("g3-big", "folder"),
+                ("g4", "scene"),
+            ] {
+                seed(db, id, kind, None, "a1", RFC)?;
+            }
+            if let Some(key) = bound {
+                seed(db, "bound", "scene", None, key, RFC)?;
+            }
+            for id in ["t", "u"] {
+                seed(db, id, "scene", None, "a2", RFC)?;
+            }
+            // 配下の場面が 399 を超えるフォルダは、一行で 500ms の見積りを超える。
+            db.with_conn(|conn| {
+                Ok(conn.execute_batch(
+                    "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<400)
+                     INSERT INTO tree_nodes (id, project_id, parent_id, node_type, sort_order)
+                     SELECT 'inner-' || i, 'default-project', 'g3-big', 'scene', printf('s%04d', i)
+                     FROM n",
+                )?)
+            })
+        })?;
+        let original = ws.db(screen)?;
+        let mut expected = vec!["low", "g1", "g2", "g3-big", "g4"];
+        expected.extend(bound.map(|_| "bound"));
+        expected.extend(["t", "u"]);
+        assert_eq!(original, expected);
+        for _ in 0..10 {
+            ws.open()?;
+            assert_eq!(ws.db(screen)?, original);
+            if ws.db(unsettled)? == left {
+                break;
+            }
+        }
+        assert_eq!(ws.db(unsettled)?, left, "{bound:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn continues_a_single_parent_past_one_batch_while_time_remains() -> anyhow::Result<()> {
+    let ws = Workspace::new()?;
+    ws.db(|db| {
+        db.with_conn(|conn| {
+            Ok(conn.execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<120)
+                 INSERT INTO tree_nodes (id, project_id, node_type, sort_order)
+                 SELECT 'note-' || i, 'default-project', 'note', 'a1' FROM n",
+            )?)
+        })
+    })?;
+    let original = ws.db(screen)?;
+    let path = ws.path.join("ws/grimodex.db");
+    // 実時間に左右されないよう、期限と見積りの上限を広げて呼ぶ。
+    ws.db(|db| {
+        tree_order_maintenance::repair_with_budget(db, &path, std::time::Duration::from_secs(60))
+    })?;
+    assert_eq!(ws.db(screen)?, original);
+    assert_eq!(ws.db(unsettled)?, Vec::<Value>::new());
+    Ok(())
+}
+
+#[test]
+fn advances_an_equal_parent_past_one_that_reaches_the_deadline() -> anyhow::Result<()> {
+    let ws = Workspace::new()?;
+    ws.db(|db| {
+        for (folder, order) in [("a-stuck", "a0"), ("b-ok", "a1")] {
+            seed(db, folder, "folder", None, order, RFC)?;
+            for i in 0..2 {
+                let id = format!("{folder}-{i}");
+                seed(db, &id, "scene", Some(folder), "a1", RFC)?;
+            }
+        }
+        db.with_conn(|conn| {
+            Ok(conn.execute_batch(
+                "CREATE TRIGGER stuck BEFORE UPDATE OF sort_order ON tree_nodes
+                 WHEN NEW.parent_id = 'a-stuck' BEGIN
+                     SELECT sum(i) FROM (WITH RECURSIVE n(i) AS
+                        (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000000) SELECT i FROM n);
+                 END",
+            )?)
+        })
+    })?;
+    let original = ws.db(screen)?;
+    let stuck = [json!("a-stuck-0"), json!("a-stuck-1")];
+    // 同順位の親の先頭は開くたびに入れ替わる。
+    for _ in 0..30 {
+        ws.open()?;
+        assert_eq!(ws.db(screen)?, original);
+        if ws.db(unsettled)? == stuck {
+            break;
+        }
+    }
+    assert_eq!(ws.db(unsettled)?, stuck);
     Ok(())
 }

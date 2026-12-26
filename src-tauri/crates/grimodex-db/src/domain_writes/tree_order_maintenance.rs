@@ -255,6 +255,8 @@ fn write_position(
 thread_local! {
     pub(super) static EXPIRE_AFTER_WRITES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     pub(super) static LIST_IDS_BEFORE_WRITE: std::cell::Cell<Option<Vec<String>>> = const { std::cell::Cell::new(None) };
+    pub(super) static ROTATE_BY: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    pub(super) static EXPIRE_BEFORE_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[derive(Clone, Copy)]
@@ -333,8 +335,13 @@ fn repair_in_tx(
     let changes = plan_siblings(&before.siblings, targets, &mut skipped, budget)?;
     let batch_start = budget.spent_us;
     let mut assignment = Assignment::Completed(skipped);
+    // 鍵の組の途中を飛ばすと順序が変わるため、入らない行があれば組の残りをまとめて飛ばす。
+    let mut blocked_key = None;
     for (node, key) in changes {
         budget.check()?;
+        if blocked_key == Some(&node.key) {
+            continue;
+        }
         if budget.spent_us - batch_start >= BATCH_US || budget.full() {
             assignment = Assignment::Partial;
             break;
@@ -344,8 +351,14 @@ fn repair_in_tx(
             cost += live_scene_subtree_count(tx, project, &node.id)? as u128 * DESCENDANT_US;
         }
         if !budget.fits(cost, reserve) {
+            // 配下が多く一行で見積りの上限を超えるフォルダは、この組に残る。
             assignment = Assignment::Partial;
-            break;
+            // 最小の行も入らなければ、確定分の照合に時間を残して打ち切る。
+            if !budget.fits(NODE_US, reserve) {
+                break;
+            }
+            blocked_key = Some(&node.key);
+            continue;
         }
         write_position(tx, session, project, node, &key)?;
         budget.spent_us += cost;
@@ -391,10 +404,18 @@ pub(super) fn repair_with_budget(
     if groups.is_empty() {
         return Ok(());
     }
-    let session = uuid::Uuid::new_v4().to_string();
+    let session = uuid::Uuid::new_v4();
+    let turn = session.as_u128() as usize;
+    #[cfg(test)]
+    let turn = ROTATE_BY.take().unwrap_or(turn);
+    let session = session.to_string();
     let mut skipped = 0;
     let mut failed = 0;
+    let mut deferred = 0;
     let mut groups: Vec<_> = groups.into_iter().collect();
+    // 安定ソートの前に回し、同順位の親は開くたびに先頭を入れ替える。
+    let start = turn % groups.len();
+    groups.rotate_left(start);
     groups.sort_by_key(|(_, group)| {
         // 一行だけで予算を使い切る親より、ほかの親に先に番を回す。
         let heavy = group.max_row_us > budget.limit_us;
@@ -403,12 +424,10 @@ pub(super) fn repair_with_budget(
     let mut groups = std::collections::VecDeque::from(groups);
     let maintenance = Database::new_for_workspace_maintenance(path)?;
     maintenance.with_conn_mut(|conn| {
-        let mut attempts_left = groups.len();
-        while !budget.full() && attempts_left > 0 {
+        while !budget.full() {
             let Some(((project, parent), group)) = groups.pop_front() else {
                 break;
             };
-            attempts_left -= 1;
             let mut batch = budget;
             let result = with_immediate_transaction(conn, |tx| {
                 let assignment = timed(tx, budget.deadline, |tx| {
@@ -421,15 +440,24 @@ pub(super) fn repair_with_budget(
                         &mut batch,
                     )
                 })?;
+                #[cfg(test)]
+                if EXPIRE_BEFORE_COMMIT.take() {
+                    std::thread::sleep(budget.deadline.saturating_duration_since(Instant::now()));
+                }
                 budget.check()?;
                 Ok(assignment)
             });
             match result {
                 Ok(assignment) => {
+                    let wrote = batch.spent_us > budget.spent_us;
                     budget = batch;
                     match assignment {
                         Assignment::Completed(count) => skipped += count,
-                        Assignment::Partial => groups.push_back(((project, parent), group)),
+                        // 書けた親だけを列へ戻すので、行が減る間だけ回り続ける。
+                        Assignment::Partial if wrote => {
+                            groups.push_back(((project, parent), group))
+                        }
+                        Assignment::Partial => deferred += 1,
                     }
                 }
                 Err(_) if budget.expired() => {
@@ -445,9 +473,10 @@ pub(super) fn repair_with_budget(
         }
         Ok(())
     })?;
-    if !groups.is_empty() {
+    let remaining = groups.len() + deferred;
+    if remaining > 0 {
         tracing::warn!(
-            remaining = groups.len(),
+            remaining,
             "workspace tree order maintenance deferred parents"
         );
     }
