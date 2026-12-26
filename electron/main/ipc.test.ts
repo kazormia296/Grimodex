@@ -6562,6 +6562,77 @@ describe("registerIpcRouter fail-soft logging", () => {
     });
   });
 
+  it.each(["phase.create", "phase.update", "phase.delete"])(
+    "assigns a Main-owned undo journal id to codex_mutate %s replay",
+    (operation) => {
+      const bound = bindRendererAuthorityForIpc("codex_mutate", {
+        payload: {
+          projectId: "p1",
+          requestId: `phase-${operation}-undo`,
+          eventUid: `phase-${operation}-event`,
+          origin: "undo",
+          operation,
+          undoJournalId: "renderer-forged-id",
+        },
+      });
+      const payload = bound.payload as {
+        undoJournalId?: string;
+        authorityRoute?: string;
+      };
+
+      expect(payload.undoJournalId).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+      );
+      expect(payload.undoJournalId).not.toBe("renderer-forged-id");
+      expect(payload.authorityRoute).toBe("history-replay");
+    },
+  );
+
+  it("assigns a Main-owned journal id to redo replay and preserves its original transaction", () => {
+    const bound = bindRendererAuthorityForIpc("codex_mutate", {
+      payload: {
+        projectId: "p1",
+        requestId: "phase-redo",
+        eventUid: "phase-redo-event",
+        origin: "redo",
+        operation: "phase.create",
+        originalTransactionId: "original-phase-transaction",
+      },
+    });
+    const payload = bound.payload as {
+      undoJournalId?: string;
+      originalTransactionId?: string;
+      origin?: string;
+    };
+    expect(payload.origin).toBe("redo");
+    expect(payload.undoJournalId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(payload.originalTransactionId).toBe("original-phase-transaction");
+  });
+
+  it.each([
+    { origin: "human", operation: "phase.delete" },
+    { origin: "restore", operation: "phase.delete" },
+    { origin: "undo", operation: "phase.aggregate" },
+    { origin: "undo", operation: "entry.update" },
+  ])(
+    "does not assign a journal id to codex_mutate $origin/$operation",
+    ({ origin, operation }) => {
+      const bound = bindRendererAuthorityForIpc("codex_mutate", {
+        payload: {
+          projectId: "p1",
+          requestId: `phase-${origin}-${operation}`,
+          eventUid: `phase-${origin}-${operation}-event`,
+          origin,
+          operation,
+        },
+      });
+
+      expect(
+        (bound.payload as { undoJournalId?: unknown }).undoJournalId,
+      ).toBeNull();
+    },
+  );
+
   it("binds undo journal replay to the Main-owned history actor and direction", () => {
     const bound = bindRendererAuthorityForIpc("agent_apply_undo_journal", {
       payload: {
