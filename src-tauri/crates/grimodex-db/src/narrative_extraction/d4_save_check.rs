@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::{
-    change_feed::try_scene_canonical_text,
+    change_feed::{try_scene_canonical_text, try_scene_projection},
     consumer_identity::PROPOSAL_REVISION_CONSUMER_KIND,
     dependency_edges::find_edges_by_consumer,
     evaluator::EvidenceFreshness,
@@ -373,9 +373,10 @@ fn check_review(
 }
 
 fn canonical_quote_matches(storage: &str, start: u64, end: u64, quote: &str) -> bool {
-    let Some(canonical) = try_scene_canonical_text(storage) else {
+    let Some(projection) = try_scene_projection(storage) else {
         return false;
     };
+    let canonical = projection.text;
     let mut utf16 = 0_u64;
     let mut byte_start = None;
     let mut byte_end = None;
@@ -404,112 +405,19 @@ fn canonical_quote_matches(storage: &str, start: u64, end: u64, quote: &str) -> 
     if selected.contains('\n') || selected != quote {
         return false;
     }
-    let Ok(document) = serde_json::from_str::<Value>(storage) else {
-        return false;
-    };
-    let mut ruby_ranges = Vec::new();
-    let mut offset = 0;
-    let mut blocks = 0;
-    collect_ruby_ranges(&document, &mut blocks, &mut offset, &mut ruby_ranges);
-    ruby_ranges.into_iter().all(|(ruby_start, ruby_end)| {
-        !(ruby_start < start && start < ruby_end || ruby_start < end && end < ruby_end)
-    })
-}
-
-fn collect_ruby_ranges(
-    value: &Value,
-    blocks: &mut usize,
-    offset: &mut u64,
-    output: &mut Vec<(u64, u64)>,
-) {
-    match value.get("type").and_then(Value::as_str) {
-        Some("doc") => collect_child_content(value, blocks, offset, output),
-        Some("paragraph") | Some("heading") | Some("codeBlock") | Some("sceneBeat") => {
-            begin_ruby_block(blocks, offset);
-            collect_ruby_inline_children(value, offset, output);
-        }
-        Some("horizontalRule") | Some("sceneBreak") => begin_ruby_block(blocks, offset),
-        Some("image") => {
-            begin_ruby_block(blocks, offset);
-            *offset += 1;
-        }
-        _ => {
-            let before = *blocks;
-            collect_child_content(value, blocks, offset, output);
-            if *blocks == before {
-                begin_ruby_block(blocks, offset);
-            }
-        }
-    }
-}
-
-fn begin_ruby_block(blocks: &mut usize, offset: &mut u64) {
-    if *blocks > 0 {
-        *offset += 1;
-    }
-    *blocks += 1;
-}
-
-fn collect_ruby_inline(value: &Value, offset: &mut u64, output: &mut Vec<(u64, u64)>) {
-    match value.get("type").and_then(Value::as_str) {
-        Some("text") => {
-            if let Some(text) = value.get("text").and_then(Value::as_str) {
-                *offset += canonical_fragment(text).encode_utf16().count() as u64;
-            }
-        }
-        Some("ruby") => {
-            let base = value
-                .get("attrs")
-                .and_then(|attrs| attrs.get("base"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let start = *offset;
-            *offset += canonical_fragment(base).encode_utf16().count() as u64;
-            output.push((start, *offset));
-        }
-        Some("hardBreak") | Some("image") => *offset += 1,
-        Some("mention") => {
-            let attrs = value.get("attrs");
-            let label = attrs
-                .and_then(|attrs| attrs.get("label"))
-                .and_then(Value::as_str)
-                .or_else(|| attrs.and_then(|attrs| attrs.get("id")).and_then(Value::as_str))
-                .unwrap_or("");
-            *offset += 1 + canonical_fragment(label).encode_utf16().count() as u64;
-        }
-        _ => collect_ruby_inline_children(value, offset, output),
-    }
-}
-
-fn collect_ruby_inline_children(value: &Value, offset: &mut u64, output: &mut Vec<(u64, u64)>) {
-    if let Some(children) = value.get("content").and_then(Value::as_array) {
-        for child in children {
-            collect_ruby_inline(child, offset, output);
-        }
-    }
-}
-
-fn collect_child_content(
-    value: &Value,
-    blocks: &mut usize,
-    offset: &mut u64,
-    output: &mut Vec<(u64, u64)>,
-) {
-    if let Some(children) = value.get("content").and_then(Value::as_array) {
-        for child in children {
-            collect_ruby_ranges(child, blocks, offset, output);
-        }
-    }
-}
-
-fn canonical_fragment(value: &str) -> String {
-    value.replace("\r\n", "\n").replace('\r', "\n")
+    projection
+        .ruby_ranges
+        .into_iter()
+        .all(|(ruby_start, ruby_end)| {
+            !(ruby_start < start && start < ruby_end || ruby_start < end && end < ruby_end)
+        })
 }
 
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod position_tests {
     use super::canonical_quote_matches;
+    use crate::narrative_extraction::change_feed::try_scene_projection;
 
     #[test]
     fn utf16_positions_match_and_reject_surrogate_splits_and_paragraph_crossings() {
@@ -526,6 +434,8 @@ mod position_tests {
     #[test]
     fn ruby_ranges_follow_node_positions_including_empty_and_repeated_bases() {
         let ruby = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"あ"},{"type":"ruby","attrs":{"base":"ああ","reading":""}},{"type":"text","text":"あ"},{"type":"ruby","attrs":{"base":"","reading":""}}]}]}"#;
+        let projection = try_scene_projection(ruby).expect("scene projection");
+        assert_eq!(projection.ruby_ranges, [(1, 3), (4, 4)]);
         assert!(canonical_quote_matches(ruby, 0, 1, "あ"));
         assert!(!canonical_quote_matches(ruby, 1, 2, "あ"));
         assert!(canonical_quote_matches(ruby, 3, 4, "あ"));
@@ -534,10 +444,14 @@ mod position_tests {
     #[test]
     fn ruby_ranges_follow_canonical_blocks_and_inline_placeholders() {
         let after_empty_paragraph = r#"{"type":"doc","content":[{"type":"paragraph","content":[]},{"type":"heading","content":[{"type":"mention","attrs":{"label":"M"}},{"type":"image"},{"type":"ruby","attrs":{"base":"漢字"}}]}]}"#;
+        let projection = try_scene_projection(after_empty_paragraph).expect("scene projection");
+        assert_eq!(projection.ruby_ranges, [(4, 6)]);
         assert!(canonical_quote_matches(after_empty_paragraph, 4, 6, "漢字"));
         assert!(!canonical_quote_matches(after_empty_paragraph, 4, 5, "漢"));
 
         let after_special_blocks = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x"}]},{"type":"sceneBeat","content":[{"type":"ruby","attrs":{"base":"漢字"}}]},{"type":"sceneBreak"},{"type":"paragraph","content":[{"type":"ruby","attrs":{"base":"語句"}}]}]}"#;
+        let projection = try_scene_projection(after_special_blocks).expect("scene projection");
+        assert_eq!(projection.ruby_ranges, [(2, 4), (6, 8)]);
         assert!(canonical_quote_matches(after_special_blocks, 2, 4, "漢字"));
         assert!(canonical_quote_matches(after_special_blocks, 6, 8, "語句"));
     }

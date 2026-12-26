@@ -1662,21 +1662,118 @@ pub(crate) fn scene_canonical_text(storage: &str) -> String {
 
 /// Quote verification must not search the legacy storage fallback.
 pub(super) fn try_scene_canonical_text(storage: &str) -> Option<String> {
+    try_scene_projection(storage).map(|projection| projection.text)
+}
+
+pub(super) struct SceneProjection {
+    pub(super) text: String,
+    pub(super) ruby_ranges: Vec<(u64, u64)>,
+}
+
+pub(super) fn try_scene_projection(storage: &str) -> Option<SceneProjection> {
     let document = serde_json::from_str::<Value>(storage).ok()?;
-    let mut output = String::new();
+    let mut text = String::new();
     let result: Result<(), std::convert::Infallible> = collect_canonical_blocks(
         &document,
         &mut 0,
         &mut |piece| {
-            output.push_str(piece);
+            text.push_str(piece);
             Ok(())
         },
         &mut || Ok(()),
     );
     match result {
-        Ok(()) => Some(output),
+        Ok(()) => Some(SceneProjection {
+            ruby_ranges: collect_projection_ruby_ranges(&document),
+            text,
+        }),
         Err(never) => match never {},
     }
+}
+
+fn canonical_fragment(value: &str) -> String {
+    value.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn collect_projection_ruby_ranges(document: &Value) -> Vec<(u64, u64)> {
+    fn visit(value: &Value, blocks: &mut usize, offset: &mut u64, ranges: &mut Vec<(u64, u64)>) {
+        let node_type = value.get("type").and_then(Value::as_str);
+        match node_type {
+            Some("doc") => children(value, blocks, offset, ranges),
+            Some("paragraph") | Some("heading") | Some("codeBlock") | Some("sceneBeat") => {
+                begin(blocks, offset);
+                if let Some(items) = value.get("content").and_then(Value::as_array) {
+                    for item in items {
+                        inline(item, offset, ranges);
+                    }
+                }
+            }
+            Some("horizontalRule") | Some("sceneBreak") => begin(blocks, offset),
+            Some("image") => {
+                begin(blocks, offset);
+                *offset += 1;
+            }
+            _ => {
+                let before = *blocks;
+                children(value, blocks, offset, ranges);
+                if *blocks == before {
+                    begin(blocks, offset);
+                }
+            }
+        }
+    }
+    fn begin(blocks: &mut usize, offset: &mut u64) {
+        if *blocks > 0 {
+            *offset += 1;
+        }
+        *blocks += 1;
+    }
+    fn children(value: &Value, blocks: &mut usize, offset: &mut u64, ranges: &mut Vec<(u64, u64)>) {
+        if let Some(items) = value.get("content").and_then(Value::as_array) {
+            for item in items {
+                visit(item, blocks, offset, ranges);
+            }
+        }
+    }
+    fn inline(value: &Value, offset: &mut u64, ranges: &mut Vec<(u64, u64)>) {
+        match value.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(text) = value.get("text").and_then(Value::as_str) {
+                    *offset += canonical_fragment(text).encode_utf16().count() as u64;
+                }
+            }
+            Some("ruby") => {
+                let base = value
+                    .get("attrs")
+                    .and_then(|attrs| attrs.get("base"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let start = *offset;
+                *offset += canonical_fragment(base).encode_utf16().count() as u64;
+                ranges.push((start, *offset));
+            }
+            Some("hardBreak") | Some("image") => *offset += 1,
+            Some("mention") => {
+                let attrs = value.get("attrs");
+                let label = attrs
+                    .and_then(|a| a.get("label"))
+                    .and_then(Value::as_str)
+                    .or_else(|| attrs.and_then(|a| a.get("id")).and_then(Value::as_str))
+                    .unwrap_or("");
+                *offset += 1 + canonical_fragment(label).encode_utf16().count() as u64;
+            }
+            _ => {
+                if let Some(items) = value.get("content").and_then(Value::as_array) {
+                    for item in items {
+                        inline(item, offset, ranges);
+                    }
+                }
+            }
+        }
+    }
+    let mut ranges = Vec::new();
+    visit(document, &mut 0, &mut 0, &mut ranges);
+    ranges
 }
 
 fn sha256_digest(value: &[u8]) -> String {
@@ -4643,6 +4740,15 @@ mod tests {
         assert_eq!(undo["newStorageDigest"], forward["oldStorageDigest"]);
         assert_eq!(undo["oldCanonicalDigest"], forward["newCanonicalDigest"]);
         assert_eq!(undo["newCanonicalDigest"], forward["oldCanonicalDigest"]);
+    }
+
+    #[test]
+    fn scene_canonical_digest_is_stable_for_all_supported_block_and_inline_nodes() {
+        let storage = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"A\r\nB"}]},{"type":"paragraph","content":[]},{"type":"heading","content":[{"type":"ruby","attrs":{"base":"漢😀"}},{"type":"mention","attrs":{"label":"名"}},{"type":"image"}]},{"type":"sceneBeat","content":[{"type":"text","text":"beat"}]},{"type":"sceneBreak"}]}"#;
+        assert_eq!(
+            sha256_digest(scene_canonical_text(storage).as_bytes()),
+            "sha256:8d6b1c5c0baf1760f2a718d303754a7f310026610dae49a09221f1a8819e5579"
+        );
     }
 
     #[test]
