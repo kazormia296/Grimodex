@@ -11,11 +11,22 @@ import { buildNarrativeSourceView } from "@/features/narrative-extraction/source
 
 const updatedAt = "2026-12-23T01:00:00Z";
 const sceneText = "雨が降る。鍵を拾う。扉を開ける。風が吹く。";
+type TestPmNode = {
+  readonly type: string;
+  readonly text?: string;
+  readonly content?: readonly TestPmNode[];
+};
 
 async function makeSnapshot({
   text = sceneText,
   version = 7,
   firstNodeId = "z",
+  secondContent,
+}: {
+  readonly text?: string;
+  readonly version?: number;
+  readonly firstNodeId?: string;
+  readonly secondContent?: readonly TestPmNode[];
 } = {}) {
   const result = await buildNarrativeCorpusSnapshot({
     snapshotId: "snapshot-1",
@@ -30,9 +41,10 @@ async function makeSnapshot({
       orderIndex: index,
       proseMirrorJson: JSON.stringify({
         type: "doc",
-        content: [
-          { type: "paragraph", content: [{ type: "text", text: body }] },
-        ],
+        content:
+          secondContent && index === 1
+            ? secondContent
+            : [{ type: "paragraph", content: [{ type: "text", text: body }] }],
       }),
       origin: {
         kind: "project-node",
@@ -184,6 +196,54 @@ describe("buildD4ReviewEnvelope", () => {
     await expect(
       buildD4ReviewEnvelope({ ...input, anchors: [] }),
     ).rejects.toThrow(/without proposal evidence/);
+  });
+
+  it("段落・hardBreak をまたぐ引用は位置欄なしで受理する", async () => {
+    const snapshot = await makeSnapshot({
+      secondContent: [
+        { type: "paragraph", content: [{ type: "text", text: "第一段" }] },
+        { type: "paragraph", content: [{ type: "text", text: "第二段" }] },
+        {
+          type: "paragraph",
+          content: [
+            { type: "text", text: "前" },
+            { type: "hardBreak" },
+            { type: "text", text: "後" },
+          ],
+        },
+      ],
+    });
+    const document = snapshot.documents[1]!;
+    const view = await buildNarrativeSourceView({
+      ref: "view-cross-line",
+      document,
+      documentRange: { start: 0, end: document.canonical.text.length },
+    });
+    const anchors = [];
+    for (const [id, quote] of [
+      ["ev-paragraph", "一段\n第二"],
+      ["ev-break", "前\n後"],
+    ]) {
+      const result = await resolveEvidenceReference(
+        { sourceRef: view.ref, quote },
+        { snapshot, sourceViews: [view], createAnchorId: () => id },
+      );
+      expect(result.status).toBe("resolved");
+      if (result.status !== "resolved") return;
+      anchors.push(result.anchor);
+    }
+    const envelope = await buildD4ReviewEnvelope({
+      runId: "run-1",
+      taskId: "task-1",
+      proposalSchemaId: "narrative.test",
+      snapshot,
+      anchors,
+    });
+    expect(envelope.evidenceSet).toHaveLength(2);
+    for (const evidence of envelope.evidenceSet) {
+      expect(evidence).not.toHaveProperty("fromPos");
+      expect(evidence).not.toHaveProperty("toPos");
+    }
   });
 
   it("引用の digest が違えば拒否する", async () => {

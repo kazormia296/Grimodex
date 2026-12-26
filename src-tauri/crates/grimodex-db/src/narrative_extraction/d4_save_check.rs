@@ -52,9 +52,7 @@ pub(super) fn is_review_envelope(envelope: &Value) -> bool {
 /// 再開の一覧、破棄、承認、版の追加が、この 1 つで判定する。
 pub(super) fn readable_body(value: ValueRef<'_>) -> Option<Value> {
     match value {
-        ValueRef::Text(bytes) => serde_json::from_slice(bytes)
-            .ok()
-            .filter(Value::is_object),
+        ValueRef::Text(bytes) => serde_json::from_slice(bytes).ok().filter(Value::is_object),
         _ => None,
     }
 }
@@ -128,6 +126,40 @@ pub(super) fn envelope_error(kind: &str, error: anyhow::Error) -> anyhow::Error 
     } else {
         error
     }
+}
+
+pub(super) fn check_seed_identity(conn: &Connection, run: &str, seed: &ProposalSeed) -> Result<()> {
+    if !matches!(seed.kind.as_str(), PLOT | FORESHADOW) {
+        return Ok(());
+    }
+    let domain = if seed.kind == PLOT {
+        "plot-thread"
+    } else {
+        "foreshadow"
+    };
+    let task = if seed.kind == PLOT {
+        PLOT_TASK
+    } else {
+        FORESHADOW_TASK
+    };
+    let matches: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM narrative_extraction_runs r
+           JOIN narrative_extraction_tasks t ON t.run_id = r.id
+          WHERE r.id = ?1 AND json_extract(r.spec_json, '$.domain') = ?2
+            AND t.id = ?3 AND t.task_kind = ?4)",
+        [
+            run,
+            domain,
+            seed.reconciliation_envelope
+                .as_ref()
+                .and_then(|envelope| envelope["taskId"].as_str())
+                .unwrap_or(""),
+            task,
+        ],
+        |r| r.get(0),
+    )?;
+    ensure!(matches, KEY);
+    Ok(())
 }
 
 pub(super) fn check_seed(conn: &Connection, run: &str, seed: &ProposalSeed) -> Result<()> {
@@ -281,13 +313,18 @@ fn check_review(
             let end = end.as_u64().ok_or_else(|| anyhow!(ENVELOPE))?;
             ensure!(start < end, ENVELOPE);
             let key = text(row, "sourceKey")?;
-            let scene_id = key.strip_prefix("project:scene:").ok_or_else(|| anyhow!(ENVELOPE))?;
+            let scene_id = key
+                .strip_prefix("project:scene:")
+                .ok_or_else(|| anyhow!(ENVELOPE))?;
             let storage: String = conn.query_row(
                 "SELECT content FROM tree_nodes WHERE id=?1 AND project_id=(SELECT project_id FROM narrative_extraction_runs WHERE id=?2) AND node_type='scene' AND (context_mode IS NULL OR context_mode <> 'hidden')",
                 [scene_id, run],
                 |r| r.get(0),
             )?;
-            ensure!(canonical_quote_matches(&storage, start, end, text(row, "quote")?), ENVELOPE);
+            ensure!(
+                canonical_quote_matches(&storage, start, end, text(row, "quote")?),
+                ENVELOPE
+            );
         }
         let mut evidence_fields = vec![
             "evidenceRef",
@@ -338,44 +375,84 @@ fn check_review(
 }
 
 fn canonical_quote_matches(storage: &str, start: u64, end: u64, quote: &str) -> bool {
-    let Some(canonical) = try_scene_canonical_text(storage) else { return false };
+    let Some(canonical) = try_scene_canonical_text(storage) else {
+        return false;
+    };
     let mut utf16 = 0_u64;
     let mut byte_start = None;
     let mut byte_end = None;
     for (byte, ch) in canonical.char_indices() {
-        if utf16 == start { byte_start = Some(byte); }
-        if utf16 == end { byte_end = Some(byte); }
+        if utf16 == start {
+            byte_start = Some(byte);
+        }
+        if utf16 == end {
+            byte_end = Some(byte);
+        }
         utf16 += ch.len_utf16() as u64;
     }
-    if utf16 == start { byte_start = Some(canonical.len()); }
-    if utf16 == end { byte_end = Some(canonical.len()); }
-    let (Some(a), Some(b)) = (byte_start, byte_end) else { return false };
-    if a >= b { return false; }
+    if utf16 == start {
+        byte_start = Some(canonical.len());
+    }
+    if utf16 == end {
+        byte_end = Some(canonical.len());
+    }
+    let (Some(a), Some(b)) = (byte_start, byte_end) else {
+        return false;
+    };
+    if a >= b {
+        return false;
+    }
     let selected = &canonical[a..b];
-    if selected.contains('\n') || selected != quote { return false; }
-    let Ok(document) = serde_json::from_str::<Value>(storage) else { return false };
-    let mut ruby_bases = Vec::new();
-    collect_ruby_bases(&document, &mut ruby_bases);
-    ruby_bases.into_iter().all(|base| {
-        if base.is_empty() { return false; }
-        canonical.match_indices(&base).all(|(byte, _)| {
-            let ruby_start = canonical[..byte].encode_utf16().count() as u64;
-            let ruby_end = ruby_start + base.encode_utf16().count() as u64;
-            !(ruby_start < start && start < ruby_end || ruby_start < end && end < ruby_end)
-        })
+    if selected.contains('\n') || selected != quote {
+        return false;
+    }
+    let Ok(document) = serde_json::from_str::<Value>(storage) else {
+        return false;
+    };
+    let mut ruby_ranges = Vec::new();
+    let mut offset = 0;
+    collect_ruby_ranges(&document, &mut offset, &mut ruby_ranges);
+    ruby_ranges.into_iter().all(|(ruby_start, ruby_end)| {
+        !(ruby_start < start && start < ruby_end || ruby_start < end && end < ruby_end)
     })
 }
 
-fn collect_ruby_bases(value: &Value, output: &mut Vec<String>) {
-    if value.get("type").and_then(Value::as_str) == Some("ruby") {
-        if let Some(base) = value.get("attrs").and_then(|attrs| attrs.get("base")).and_then(Value::as_str) {
-            output.push(base.replace("\r\n", "\n").replace('\r', "\n"));
+fn collect_ruby_ranges(value: &Value, offset: &mut u64, output: &mut Vec<(u64, u64)>) {
+    let Some(kind) = value.get("type").and_then(Value::as_str) else {
+        return;
+    };
+    match kind {
+        "text" => {
+            if let Some(text) = value.get("text").and_then(Value::as_str) {
+                *offset += text.encode_utf16().count() as u64;
+            }
         }
+        "ruby" => {
+            let base = value
+                .get("attrs")
+                .and_then(|attrs| attrs.get("base"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let length = base.encode_utf16().count() as u64;
+            output.push((*offset, *offset + length));
+            *offset += length;
+        }
+        "hardBreak" => *offset += 1,
+        "paragraph" => {
+            if *offset > 0 {
+                *offset += 1;
+            }
+            collect_child_content(value, offset, output);
+        }
+        _ => collect_child_content(value, offset, output),
     }
-    match value {
-        Value::Array(values) => values.iter().for_each(|value| collect_ruby_bases(value, output)),
-        Value::Object(values) => values.values().for_each(|value| collect_ruby_bases(value, output)),
-        _ => {}
+}
+
+fn collect_child_content(value: &Value, offset: &mut u64, output: &mut Vec<(u64, u64)>) {
+    if let Some(children) = value.get("content").and_then(Value::as_array) {
+        for child in children {
+            collect_ruby_ranges(child, offset, output);
+        }
     }
 }
 
@@ -394,6 +471,14 @@ mod position_tests {
         let ruby = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"ruby","attrs":{"base":"漢字","reading":"かんじ"}}]}]}"#;
         assert!(canonical_quote_matches(ruby, 0, 2, "漢字"));
         assert!(!canonical_quote_matches(ruby, 0, 1, "漢"));
+    }
+
+    #[test]
+    fn ruby_ranges_follow_node_positions_including_empty_and_repeated_bases() {
+        let ruby = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"あ"},{"type":"ruby","attrs":{"base":"ああ","reading":""}},{"type":"text","text":"あ"},{"type":"ruby","attrs":{"base":"","reading":""}}]}]}"#;
+        assert!(canonical_quote_matches(ruby, 0, 1, "あ"));
+        assert!(!canonical_quote_matches(ruby, 1, 2, "あ"));
+        assert!(canonical_quote_matches(ruby, 3, 4, "あ"));
     }
 }
 

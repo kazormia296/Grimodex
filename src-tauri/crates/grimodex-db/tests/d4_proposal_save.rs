@@ -467,13 +467,16 @@ fn optional_positions_validate_quote_and_legacy_envelopes_still_save() {
 }
 
 #[test]
-fn optional_positions_reject_a_mismatched_quote() {
+fn optional_positions_reject_a_correct_quote_at_the_wrong_position() {
     let db = database(PLOT);
     sql(&db, "UPDATE tree_nodes SET content='{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"private quote\"}]}]}' WHERE id='a'");
     let mut data = set(PLOT);
-    env(&mut data)["evidenceSet"][0]["fromPos"] = json!(0);
-    env(&mut data)["evidenceSet"][0]["toPos"] = json!(13);
-    env(&mut data)["evidenceSet"][0]["quote"] = json!("wrong quote");
+    env(&mut data)["evidenceSet"][0]["fromPos"] = json!(1);
+    env(&mut data)["evidenceSet"][0]["toPos"] = json!(14);
+    assert_eq!(env(&mut data)["evidenceSet"][0]["quote"], json!(QUOTE));
+    assert_eq!(env(&mut data)["evidenceSet"][0]["quoteDigest"], json!(format!(
+        "sha256:{}", hex::encode(Sha256::digest(QUOTE))
+    )));
     assert_eq!(save(&db, data).unwrap_err().to_string(), ENV);
 }
 
@@ -697,6 +700,21 @@ fn client_cannot_supply_the_digest_of_a_future_body_on_save_or_replacement() {
     });
     sql(&db, CHANGE_BODY);
     reject(&db, STALE, || decide(&db, &saved, true, "approved"));
+}
+
+#[test]
+fn positioned_evidence_checks_source_freshness_before_its_position() {
+    for (change, code) in [
+        (CHANGE_BODY, STALE),
+        ("DELETE FROM tree_nodes WHERE id='a'", "NEX_SOURCE_MISSING"),
+    ] {
+        let db = database(PLOT);
+        let mut input = set(PLOT);
+        env(&mut input)["evidenceSet"][0]["fromPos"] = json!(0);
+        env(&mut input)["evidenceSet"][0]["toPos"] = json!(QUOTE.encode_utf16().count());
+        sql(&db, change);
+        reject(&db, code, || save(&db, input.clone()));
+    }
 }
 
 #[test]

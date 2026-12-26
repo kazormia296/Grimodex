@@ -5688,7 +5688,7 @@ fn insert_proposal_seed(
     let payload_json = serde_json::to_string(&seed.payload_json)?;
     let revision_id = Uuid::new_v4().to_string();
     let created_at = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-    super::d4_save_check::check_seed(conn, run_id, seed)?;
+    super::d4_save_check::check_seed_identity(conn, run_id, seed)?;
     let mut validated_envelope = validate_reconciliation_envelope(
         conn,
         project_id,
@@ -5741,6 +5741,7 @@ fn insert_proposal_seed(
             validation_owner,
         )?;
     }
+    super::d4_save_check::check_seed(conn, run_id, seed)?;
     ensure_patch_phase_in_project(conn, project_id, &seed.kind, &seed.payload_json)?;
     let origin_kind = if validated_envelope.is_some() {
         ORIGIN_ENVELOPED
