@@ -7050,6 +7050,12 @@
   "narrativeMaintenance": {
     "title": "Structure health",
     "shortLabel": "Health",
+    "blockedCandidate": {
+      "heading": "This candidate is on hold",
+      "line": "References in this candidate conflict with other candidates. It stays on hold until you decide.",
+      "count": "Conflicting references: {{count}}",
+      "unknown": "The reason for the hold could not be confirmed. Please review the original candidate again."
+    },
     "openPreview": "Structure health (preview)",
     "previewNote": "Shows the state as of when you opened this. Nothing is fixed automatically, and AI is not used. A decision is recorded only when you press a button.",
     "modeLabel": "Mode",
