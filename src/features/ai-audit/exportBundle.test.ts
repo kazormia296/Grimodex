@@ -657,6 +657,53 @@ describe("AI audit bundle export", () => {
     expect(everything).not.toContain("PRIVATE-PAYLOAD");
   });
 
+  it("年表の一覧の番号は、小文字の UUID v4 の形だけを出し、ほかは空にして件数に数える", async () => {
+    const native = "6f9619ff-8b86-4d01-b42d-00cf4fc964ff";
+    const eventIds = [
+      native,
+      "6f9619ff-8b86-1d01-b42d-00cf4fc964ff", // v1
+      "6f9619ff-8b86-7d01-b42d-00cf4fc964ff", // v7
+      native.toUpperCase(),
+      "",
+      ` ${native}`,
+      `${native} `,
+    ];
+    const result = await buildAiAuditBundle("project-1", {
+      dependencies: {
+        ...emptyDependencies(),
+        readChronicleAiEvents: vi.fn(async () =>
+          eventIds.map((eventId) => ({
+            eventId,
+            kind: "event",
+            appliedAt: "2026-08-01T00:00:00.000Z",
+            undone: false,
+          })),
+        ),
+      },
+    });
+    const archive = unzipSync(result.bytes);
+    const { events } = JSON.parse(strFromU8(archive[chronicleFile])) as {
+      events: { eventId: string }[];
+    };
+
+    expect(events.map((event) => event.eventId)).toEqual([
+      native,
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+    ]);
+    const manifest = JSON.parse(
+      strFromU8(archive["manifest.json"]),
+    ) as AiAuditBundleManifest;
+    expect(manifest.sections.chronicleAiExtractionEvents.rowCount).toBe(7);
+    expect(strFromU8(archive["README.md"])).toContain(
+      `\`${chronicleFile}\` (rows: 7)`,
+    );
+  });
+
   it("年表の一覧の読み取りが想定外の形なら、書き出しを止める", async () => {
     await expect(
       buildAiAuditBundle("project-1", {
