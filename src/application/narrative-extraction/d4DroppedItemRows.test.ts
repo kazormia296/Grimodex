@@ -89,7 +89,10 @@ describe("buildDroppedItemRows", () => {
   });
 
   it("shows a fixed reason for unknown reason strings", () => {
-    const unknown = { ...drop, reason: "future-reason" } as Drops[number];
+    const unknown = {
+      ...drop,
+      reason: "future-reason",
+    } as unknown as Drops[number];
     expect(buildDroppedItemRows([unknown], sceneNameOf)[0]).toMatchObject({
       reasonJa: i18next.t("plotThread.reviewExtract.dropped.unknownReason", {
         lng: "ja",

@@ -21,12 +21,14 @@ export function buildDroppedItemRows(
     const reason =
       drop.reason === "duplicate-marker"
         ? {
-            reasonJa: i18next.t("plotThread.reviewExtract.dropped.duplicateMarker", {
-              lng: "ja",
-            }),
-            reasonEn: i18next.t("plotThread.reviewExtract.dropped.duplicateMarker", {
-              lng: "en",
-            }),
+            reasonJa: i18next.t(
+              "plotThread.reviewExtract.dropped.duplicateMarker",
+              { lng: "ja" },
+            ),
+            reasonEn: i18next.t(
+              "plotThread.reviewExtract.dropped.duplicateMarker",
+              { lng: "en" },
+            ),
           }
         : {
             reasonJa: i18next.t("plotThread.reviewExtract.dropped.unknownReason", {
