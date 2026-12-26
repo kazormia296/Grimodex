@@ -15,6 +15,7 @@ export interface SolveTemporalGraphOptions {
 }
 
 const DEFAULT_MAX_CONFLICT_ITERATIONS = 8;
+const MAX_CONFLICT_SOLVE_RETRIES = 16;
 
 function weekLengthFromGraph(graph: TemporalConstraintGraph): number | null {
   const names = graph.calendar?.weekdayNames;
@@ -265,6 +266,56 @@ function involvesNode(
   }
 }
 
+function constraintNodeIds(constraint: TemporalConstraint): TemporalNodeId[] {
+  switch (constraint.kind) {
+    case "absolute-window":
+    case "duration":
+    case "symbolic":
+      return [constraint.nodeId];
+    case "relative-offset":
+      return [constraint.left.nodeId, constraint.right.nodeId];
+    case "interval-relation":
+      return [constraint.leftNodeId, constraint.rightNodeId];
+  }
+}
+
+function conflictComponents(
+  constraints: readonly TemporalConstraint[],
+): TemporalConstraint[][] {
+  const parent = new Map<TemporalNodeId, TemporalNodeId>();
+  const root = (id: TemporalNodeId): TemporalNodeId => {
+    const current = parent.get(id);
+    if (!current) {
+      parent.set(id, id);
+      return id;
+    }
+    if (current === id) return id;
+    const top = root(current);
+    parent.set(id, top);
+    return top;
+  };
+  for (const constraint of constraints) {
+    const [first, ...rest] = constraintNodeIds(constraint);
+    if (!first) continue;
+    for (const id of rest) {
+      const firstRoot = root(first);
+      const idRoot = root(id);
+      if (firstRoot !== idRoot) parent.set(idRoot, firstRoot);
+    }
+    root(first);
+  }
+  const groups = new Map<TemporalNodeId, TemporalConstraint[]>();
+  for (const constraint of constraints) {
+    const id = constraintNodeIds(constraint)[0];
+    if (!id) continue;
+    const key = root(id);
+    const group = groups.get(key) ?? [];
+    group.push(constraint);
+    groups.set(key, group);
+  }
+  return [...groups.values()];
+}
+
 /**
  * Deterministic Temporal Constraint Solver.
  * hardResolution uses hard constraints only; suggestedResolution adds soft.
@@ -282,41 +333,80 @@ export function solveTemporalGraph(
   const extractionConstraints = graph.constraints.filter(
     (constraint) => constraint.strictness === "hard",
   );
-  const conflicts: TemporalSolverResult["conflicts"][number][] = [];
   const requestedIterations = options.maxConflictIterations;
   const maxIterations = Number.isFinite(requestedIterations)
     ? Math.max(1, Math.floor(requestedIterations!))
     : DEFAULT_MAX_CONFLICT_ITERATIONS;
   const touched = new Set(options.recentlyTouchedConstraintIds ?? []);
-  let remaining = extractionConstraints;
-  for (let iteration = 0; iteration < extractionConstraints.length; iteration += 1) {
-    const candidate = solveOnce(
-      { ...graph, constraints: remaining },
-      false,
-      weekLengthDays,
+  const components = conflictComponents(extractionConstraints);
+  const baseConflict = hard.conflicts[0];
+  components.sort((a, b) => {
+    const aBase = Boolean(
+      baseConflict &&
+      a.some((c) => baseConflict.nodeIds.some((id) => involvesNode(c, [id]))),
     );
-    if (candidate.ok) break;
-    const conflict = candidate.conflicts[0]!;
-    const ids = new Set(conflict.constraintIds);
-    const reduced = remaining.filter((constraint) => !ids.has(constraint.id));
-    if (reduced.length === remaining.length) break;
-    conflicts.push(conflict);
-    remaining = reduced;
+    const bBase = Boolean(
+      baseConflict &&
+      b.some((c) => baseConflict.nodeIds.some((id) => involvesNode(c, [id]))),
+    );
+    const aTouched = a.some((constraint) => touched.has(constraint.id));
+    const bTouched = b.some((constraint) => touched.has(constraint.id));
+    return Number(bTouched) - Number(aTouched) || Number(bBase) - Number(aBase);
+  });
+
+  const conflicts: TemporalSolverResult["conflicts"][number][] = [];
+  let solveRetries = 0;
+  let hasMoreConflicts = false;
+  for (const component of components) {
+    const componentIsTouched = component.some((constraint) =>
+      touched.has(constraint.id),
+    );
+    let foundTouchedConflict = false;
+    let remaining = component;
+    while (remaining.length > 0) {
+      const candidate = solveOnce(
+        { ...graph, constraints: remaining },
+        false,
+        weekLengthDays,
+      );
+      if (candidate.ok) break;
+      const conflict = candidate.conflicts[0]!;
+      const ids = new Set(conflict.constraintIds);
+      const reduced = remaining.filter((constraint) => !ids.has(constraint.id));
+      if (reduced.length === remaining.length) break;
+      if (
+        solveRetries >= MAX_CONFLICT_SOLVE_RETRIES ||
+        (conflicts.length >= maxIterations && !componentIsTouched)
+      ) {
+        hasMoreConflicts = true;
+        break;
+      }
+      conflicts.push(conflict);
+      remaining = reduced;
+      solveRetries += 1;
+      foundTouchedConflict ||= conflict.constraintIds.some((id) =>
+        touched.has(id),
+      );
+      if (componentIsTouched && foundTouchedConflict) break;
+    }
+    if (hasMoreConflicts) break;
   }
+  hasMoreConflicts ||= conflicts.length > maxIterations;
   const orderedConflicts = [...conflicts].sort(
     (a, b) =>
       Number(b.constraintIds.some((id) => touched.has(id))) -
       Number(a.constraintIds.some((id) => touched.has(id))),
   );
-  const hasMoreConflicts = orderedConflicts.length > maxIterations;
-  const duplicateIds = new Map<string, number>();
-  const uniqueConflicts = orderedConflicts.slice(0, maxIterations).map((conflict) => {
-    const count = duplicateIds.get(conflict.conflictId) ?? 0;
-    duplicateIds.set(conflict.conflictId, count + 1);
-    return count === 0
-      ? conflict
-      : { ...conflict, conflictId: `${conflict.conflictId}:${count + 1}` };
-  });
+  const uniqueIds = new Map<string, number>();
+  const uniqueConflicts = orderedConflicts
+    .slice(0, maxIterations)
+    .map((conflict) => {
+      const count = uniqueIds.get(conflict.conflictId) ?? 0;
+      uniqueIds.set(conflict.conflictId, count + 1);
+      return count === 0
+        ? conflict
+        : { ...conflict, conflictId: `${conflict.conflictId}:${count + 1}` };
+    });
   const soft = solveOnce(graph, true, weekLengthDays);
 
   const softIds = graph.constraints
