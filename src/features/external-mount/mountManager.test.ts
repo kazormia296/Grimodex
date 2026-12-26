@@ -497,6 +497,56 @@ describe("addExternalMount", () => {
     uuidSpy.mockRestore();
   });
 
+  it("syncs a file into its linked scene only, beside a scene with no source", async () => {
+    vi.clearAllMocks();
+    const rootId =
+      "root-unlinked" as `${string}-${string}-${string}-${string}-${string}`;
+    const uuidSpy = vi.spyOn(crypto, "randomUUID").mockReturnValue(rootId);
+    const markdown = "Body from the file.";
+
+    mockListAllNodes.mockResolvedValue([
+      node({
+        id: "mount-folder",
+        nodeType: "folder",
+        sourceUri: buildMountFolderUri(rootId),
+      }),
+      node({
+        id: "scene-unlinked",
+        sourceUri: null,
+        parentId: "mount-folder",
+      }),
+      node({
+        id: "scene-linked",
+        sourceUri: buildSourceUri(rootId, "chapter/01.md"),
+        parentId: "mount-folder",
+      }),
+    ]);
+    mockRegisterMount.mockResolvedValue({
+      dirs: [],
+      files: [
+        {
+          relPath: "chapter/01.md",
+          content: markdown,
+          mtime: "2026-05-24T12:00:00.000Z",
+          contentHash: await contentHash(markdown),
+        },
+      ],
+    });
+    mockReadExternalFile.mockResolvedValue(markdown);
+
+    await addExternalMount("/mnt/novel", "Novel");
+
+    const saved = mockSaveSceneContent.mock.calls.map((call) => call[0]);
+    expect(saved).toContain("scene-linked");
+    expect(saved).not.toContain("scene-unlinked");
+    expect(mockUpdateNode).not.toHaveBeenCalledWith(
+      "scene-unlinked",
+      expect.anything(),
+    );
+
+    uuidSpy.mockRestore();
+  });
+
   it("unregisters a native watcher when its add scope is superseded", async () => {
     let releaseRegister!: (scan: { files: []; dirs: [] }) => void;
     mockRegisterMount.mockImplementationOnce(
