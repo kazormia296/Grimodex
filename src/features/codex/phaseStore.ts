@@ -6,7 +6,10 @@ import type { TreeNodeData } from "@/features/tree/types";
 import type { CodexEntry } from "./api";
 import * as phaseApi from "./phaseApi";
 import { attachWrittenVersion, writtenVersionOf } from "./writtenVersion";
-import { getNativeMutationMetadata } from "@/lib/nativeMutationMetadata";
+import {
+  attachNativeMutationMetadata,
+  getNativeMutationMetadata,
+} from "@/lib/nativeMutationMetadata";
 import { isCodexContextModeHiddenFromAi } from "./context/codexVisibilityPolicy";
 import {
   beginPhaseCreationExclusion,
@@ -416,7 +419,11 @@ function unverifiedRow(
   if (baseVersion === before.version && typeof error.version === "number") {
     row.version = error.version;
   }
-  return attachWrittenVersion(row, error.version);
+  const withVersion = attachWrittenVersion(row, error.version);
+  return attachNativeMutationMetadata(
+    withVersion,
+    getNativeMutationMetadata(error),
+  );
 }
 
 export const usePhaseStore = create<PhaseState>()((set, get) => ({

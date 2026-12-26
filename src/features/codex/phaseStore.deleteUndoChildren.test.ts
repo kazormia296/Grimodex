@@ -49,12 +49,37 @@ vi.mock("@/features/concurrency/documentWriteNotification", () => ({
 vi.mock("./phaseApi", async () => {
   const { attachWrittenVersion } = await import("./writtenVersion");
   const { PhaseVersionConflictError } = await import("./phaseOcc");
+  const { attachNativeMutationMetadata } =
+    await import("@/lib/nativeMutationMetadata");
+  const deletePhase = vi.fn(
+    async (id: string, opts?: { expectedVersion?: number }) => {
+      const current = db.phases.get(id) as
+        | { entryId: string; version: number }
+        | undefined;
+      if (!current) return false;
+      if (
+        opts?.expectedVersion !== undefined &&
+        opts.expectedVersion !== current.version
+      ) {
+        throw new PhaseVersionConflictError(id);
+      }
+      const row = current;
+      db.phases.delete(id);
+      for (const [stickyId, sticky] of db.stickies) {
+        if (sticky.key === `${row.entryId}/${id}`) db.stickies.delete(stickyId);
+      }
+      return true;
+    },
+  );
   return {
     createPhase: vi.fn(async (data: { id: string; version?: number }) => {
       if (db.phases.has(data.id)) throw new PhaseVersionConflictError(data.id);
       const row = { ...data, version: data.version ?? 0 };
       db.phases.set(data.id, row);
-      return attachWrittenVersion({ ...row }, row.version);
+      return attachNativeMutationMetadata(
+        attachWrittenVersion({ ...row }, row.version),
+        { maintenanceTransactionId: "phase-create" },
+      );
     }),
     patchPhaseAggregate: vi.fn(
       async (input: {
@@ -88,15 +113,13 @@ vi.mock("./phaseApi", async () => {
       async (overrides: { definitionId: string }[]) =>
         overrides.filter((item) => db.definitions.has(item.definitionId)),
     ),
-    deletePhase: vi.fn(async (id: string) => {
-      const row = db.phases.get(id) as { entryId: string } | undefined;
-      if (!row) return false;
-      db.phases.delete(id);
-      for (const [stickyId, sticky] of db.stickies) {
-        if (sticky.key === `${row.entryId}/${id}`) db.stickies.delete(stickyId);
-      }
-      return true;
-    }),
+    deletePhase,
+    deletePhaseWithReceipt: vi.fn(
+      async (id: string, opts?: { expectedVersion?: number }) => ({
+        deleted: await deletePhase(id, opts),
+        maintenanceTransactionId: "phase-delete",
+      }),
+    ),
   };
 });
 

@@ -6588,6 +6588,27 @@ describe("registerIpcRouter fail-soft logging", () => {
     },
   );
 
+  it("assigns a Main-owned journal id to redo replay and preserves its original transaction", () => {
+    const bound = bindRendererAuthorityForIpc("codex_mutate", {
+      payload: {
+        projectId: "p1",
+        requestId: "phase-redo",
+        eventUid: "phase-redo-event",
+        origin: "redo",
+        operation: "phase.create",
+        originalTransactionId: "original-phase-transaction",
+      },
+    });
+    const payload = bound.payload as {
+      undoJournalId?: string;
+      originalTransactionId?: string;
+      origin?: string;
+    };
+    expect(payload.origin).toBe("redo");
+    expect(payload.undoJournalId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(payload.originalTransactionId).toBe("original-phase-transaction");
+  });
+
   it.each([
     { origin: "human", operation: "phase.delete" },
     { origin: "restore", operation: "phase.delete" },

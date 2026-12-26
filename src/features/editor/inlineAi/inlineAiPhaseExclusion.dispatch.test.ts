@@ -7,6 +7,7 @@ import { useAiSettingsStore } from "@/features/chat/store";
 import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
 import { useCodexStore } from "@/features/codex/codexStore";
 import * as api from "@/features/codex/phaseApi";
+import { attachNativeMutationMetadata } from "@/lib/nativeMutationMetadata";
 import { isPhaseExclusionPending } from "@/features/codex/phaseExclusion";
 import { PhaseVersionConflictError } from "@/features/codex/phaseOcc";
 import { usePhaseStore } from "@/features/codex/phaseStore";
@@ -114,13 +115,26 @@ beforeEach(() => {
   );
   recordLoadedPhaseBodySource(key, "S");
   vi.spyOn(api, "getPhase").mockImplementation(async (id) => phase(id));
-  vi.spyOn(api, "createPhase").mockResolvedValue(phase("S"));
+  vi.spyOn(api, "createPhase").mockResolvedValue(
+    attachNativeMutationMetadata(phase("S"), {
+      maintenanceTransactionId: "phase-create",
+    }),
+  );
   vi.spyOn(api, "deletePhase").mockResolvedValue(true);
-  vi.spyOn(api, "updatePhase").mockImplementation(async (id, patch, opts) => ({
-    ...phase(id),
-    ...patch,
-    version: opts.baseVersion + 1,
-  }));
+  vi.spyOn(api, "deletePhaseWithReceipt").mockResolvedValue({
+    deleted: true,
+    maintenanceTransactionId: "phase-delete",
+  });
+  vi.spyOn(api, "updatePhase").mockImplementation(async (id, patch, opts) =>
+    attachNativeMutationMetadata(
+      {
+        ...phase(id),
+        ...patch,
+        version: opts.baseVersion + 1,
+      },
+      { maintenanceTransactionId: "phase-update" },
+    ),
+  );
   vi.stubGlobal("grimodex", {
     shell: "electron",
     listen(event: string, handler: (payload: unknown) => void) {

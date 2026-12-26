@@ -297,7 +297,10 @@ async function createPhaseWrite(
           ? String(error).toLowerCase().includes("version conflict")
           : Boolean(existing)
       ) {
-        throw new PhaseVersionConflictError(data.id, error);
+        throw new PhaseVersionConflictError(
+          data.id,
+          options.replay ? error : undefined,
+        );
       }
       throw error;
     }
@@ -430,7 +433,10 @@ async function updatePhaseWrite(
         });
       } catch (error) {
         if (String(error).toLowerCase().includes("version conflict")) {
-          throw new PhaseVersionConflictError(id, error);
+          throw new PhaseVersionConflictError(
+            id,
+            opts.replay ? error : undefined,
+          );
         }
         throw error;
       }
@@ -442,7 +448,10 @@ async function updatePhaseWrite(
           updated = await getPhase(id);
         } catch {
           return new PhaseEntryUnverifiedMarker(
-            new PhaseEntryWriteUnverifiedError(id, written?.version, cause),
+            attachNativeMutationMetadata(
+              new PhaseEntryWriteUnverifiedError(id, written?.version, cause),
+              written,
+            ),
           );
         }
       }
@@ -537,7 +546,10 @@ async function deletePhaseWrite(
         (!opts.replay ||
           String(error).toLowerCase().includes("version conflict"))
       ) {
-        throw new PhaseVersionConflictError(id, error);
+        throw new PhaseVersionConflictError(
+          id,
+          opts.replay ? error : undefined,
+        );
       }
       throw error;
     }
