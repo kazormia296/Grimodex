@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { moveTreeNode, type MoveTreeNodePorts } from "./moveTreeNode";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import type { HistoryCommand } from "@/store/globalHistoryStore";
-import { cmpKeys } from "@/features/tree/fractionalIndex";
+import { cmpKeys, generateKeyBetween } from "@/features/tree/fractionalIndex";
 
 function node(id: string, sortOrder: string): TreeNodeData {
   return {
@@ -80,28 +80,56 @@ describe("moveTreeNode", () => {
     ).toBe(-1);
   });
 
-  it.each(["z", "a", "m", "tail"])(
-    "restores the visible position of %s during a partial reassignment",
-    async (id) => {
-      const ports = harness([
+  // 保存側は、希望する値が同じ親で使われていれば、次に大きい値との間の値で保存する。
+  // store は希望した値を持つので、同じ値の行が残る間は保存した並びと異なる。
+  it.each([
+    ["z", ["a", "m", "z", "tail", "next"]],
+    ["a", ["z", "m", "a", "tail", "next"]],
+    ["m", ["z", "a", "m", "tail", "next"]],
+    ["tail", ["z", "a", "m", "tail", "next"]],
+  ])(
+    "stores the undone %s after the rows sharing its former value",
+    async (id, undone) => {
+      const initial = [
         node("z", "a1"),
         node("a", "a1"),
         node("m", "a1"),
         node("tail", "a1V"),
         node("next", "a2"),
-      ]);
+      ];
+      const ports = harness(initial);
+      const saved = new Map(
+        initial.map((entry) => [entry.id, entry.sortOrder]),
+      );
+      vi.mocked(ports.persist).mockImplementation(async (target, patch) => {
+        const used = [...saved]
+          .filter(([other]) => other !== target)
+          .map(([, key]) => key)
+          .sort(cmpKeys);
+        const wanted = patch.sortOrder;
+        const next = used.find((key) => cmpKeys(key, wanted) > 0) ?? null;
+        saved.set(
+          target,
+          used.includes(wanted) ? generateKeyBetween(wanted, next) : wanted,
+        );
+      });
       const order = () =>
         [...ports.currentNodes]
           .sort((a, b) => cmpKeys(a.sortOrder, b.sortOrder))
           .map((entry) => entry.id);
+      const storedOrder = () =>
+        [...saved].sort((a, b) => cmpKeys(a[1], b[1])).map(([key]) => key);
       const original = order();
       await moveTreeNode(id, null, undefined, ports);
       const moved = order();
       expect(moved).toEqual([...original.filter((item) => item !== id), id]);
+      expect(storedOrder()).toEqual(moved);
       await ports.history[0]!.undo();
       expect(order()).toEqual(original);
+      expect(storedOrder()).toEqual(undone);
       await ports.history[0]!.redo();
       expect(order()).toEqual(moved);
+      expect(storedOrder()).toEqual(moved);
     },
   );
 

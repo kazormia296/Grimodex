@@ -554,9 +554,11 @@ fn replays_moves_on_each_side_of_a_partial_assignment() -> anyhow::Result<()> {
                 let next = db.with_conn(|conn| select_tree_node(conn, PROJECT, &original[3]))?;
                 assert!("a1" < assigned && assigned < next["sortOrder"].as_str().unwrap());
             }
-            if index >= 2 {
-                assert_eq!(screen(db)?, original);
-            }
+            // 同じ鍵の行が残る間、その鍵を指定した行は組の後ろに並ぶ。
+            let mut expected = original.clone();
+            let node = expected.remove(index);
+            expected.insert(if index < 3 { 2 } else { 3 }, node);
+            assert_eq!(screen(db)?, expected);
             place(2, "a3")?;
             assert_eq!(screen(db)?, moved);
             Ok(())
