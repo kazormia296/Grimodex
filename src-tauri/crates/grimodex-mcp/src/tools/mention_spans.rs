@@ -11,7 +11,7 @@ pub(crate) struct Tag {
     closing: bool,
     /// 書かれた順の全部の属性。名前は小文字。
     attrs: Vec<(String, String)>,
-    /// 属性名か引用符なしの値に引用符が混ざっている。
+    /// 属性名や、囲みのない値が、引用符を含む。
     stray_quote: bool,
 }
 

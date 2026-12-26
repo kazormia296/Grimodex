@@ -5,7 +5,7 @@ interface ParsedTag {
   attrs: Map<string, string>;
   /** 書かれた順の全部の属性。重複した名前の 2 つ目以降も持つ。 */
   written: [string, string][];
-  /** 属性名か引用符なしの値に引用符が混ざっている。 */
+  /** 属性名や、囲みのない値が、引用符を含む。 */
   strayQuote: boolean;
 }
 
