@@ -56,6 +56,12 @@ vi.mock("@/features/semantic-search/scheduler", () => ({
 vi.mock("@/features/ai-usage/recordAiUsage", () => ({
   recordAiUsage: async () => {},
 }));
+// トークナイザの読込は、この試験の対象ではないので省く（数え方は本物のまま）。
+// 読込に失敗すると警告が出て、試験の出力に「failed」が入る（main-pipeline-specs の照合に当たる）。
+vi.mock("@/features/chat/contextBuilder", async (original) => ({
+  ...(await original<Record<string, unknown>>()),
+  ensureTokenizer: async () => {},
+}));
 // 通信だけを差し替える。保存・削除・読込の chatApi は本物。
 function transport(messages: Payload[], callbacks: Callbacks) {
   llm.calls.push(
