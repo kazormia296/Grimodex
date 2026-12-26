@@ -6274,6 +6274,11 @@
       "title": "プロットスレッド候補レビュー",
       "hint": "AI が提案したプロットスレッド候補をレビューします（プレビュー機能）。",
       "empty": "レビュー待ちの提案はまだありません。",
+      "dropped": {
+        "duplicateMarker": "同じ場面の参照を 1 つにまとめた",
+        "unknownReason": "理由を確かめられませんでした",
+        "sceneUnavailable": "場面を確かめられない"
+      },
       "markerCount": "マーカー {{n}} 件",
       "blocked": "要確認",
       "binding": {

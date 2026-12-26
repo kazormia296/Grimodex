@@ -1,10 +1,11 @@
+import i18next from "@/lib/i18n";
 import type { D4PlotPayloadResult } from "./d4PlotReviewPayload";
 
 type DroppedItems = Extract<D4PlotPayloadResult, { readonly ok: true }>["drops"];
 
 export interface DroppedItemRow {
   readonly sceneName: string | null;
-  readonly sceneNameUnavailable: "場面を確かめられない" | null;
+  readonly sceneNameUnavailable: string | null;
   readonly reasonJa: string;
   readonly reasonEn: string;
   readonly beforeCount?: number;
@@ -20,16 +21,27 @@ export function buildDroppedItemRows(
     const reason =
       drop.reason === "duplicate-marker"
         ? {
-            reasonJa: "同じ場面の参照を 1 つにまとめた",
-            reasonEn: "Merged duplicate references in this scene",
+            reasonJa: i18next.t("plotThread.reviewExtract.dropped.duplicateMarker", {
+              lng: "ja",
+            }),
+            reasonEn: i18next.t("plotThread.reviewExtract.dropped.duplicateMarker", {
+              lng: "en",
+            }),
           }
         : {
-            reasonJa: "理由を確かめられませんでした",
-            reasonEn: "The reason could not be confirmed",
+            reasonJa: i18next.t("plotThread.reviewExtract.dropped.unknownReason", {
+              lng: "ja",
+            }),
+            reasonEn: i18next.t("plotThread.reviewExtract.dropped.unknownReason", {
+              lng: "en",
+            }),
           };
     return {
       sceneName,
-      sceneNameUnavailable: sceneName === null ? "場面を確かめられない" : null,
+      sceneNameUnavailable:
+        sceneName === null
+          ? i18next.t("plotThread.reviewExtract.dropped.sceneUnavailable")
+          : null,
       ...reason,
       ...(drop.beforeCount !== undefined && { beforeCount: drop.beforeCount }),
       ...(drop.afterCount !== undefined && { afterCount: drop.afterCount }),
