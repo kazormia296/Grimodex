@@ -25,7 +25,7 @@ export function ConnectionsResults({
   relationDetails,
   excludedEntryIds,
 }: ConnectionsResultsProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   if (result.kind === "searching")
     return <p role="status">{t("codex.connections.searching")}</p>;
   if (result.kind === "read_error")
@@ -34,15 +34,20 @@ export function ConnectionsResults({
     return <p>{t("chat.relationPath.notice9")}</p>;
   if (result.kind === "not_connected")
     return (
-      <div>
+      <div className="min-w-0 space-y-1">
         <p>{t("codex.connections.notConnected")}</p>
-        <p>{t("codex.connections.notConnectedHint")}</p>
+        <p className="text-xs text-muted-foreground">
+          {t("codex.connections.notConnectedHint")}
+        </p>
       </div>
     );
   if (result.kind === "filter_zero") return null;
   if (result.kind === "no_path_within_limit")
     return (
-      <p>
+      <p
+        lang={i18n.language}
+        className="min-w-0 break-words [&:lang(ja)]:text-balance [&:lang(ja)]:break-keep"
+      >
         {t("codex.connections.tooFar", {
           min: 6,
           max: 5,
@@ -54,21 +59,32 @@ export function ConnectionsResults({
     result.kind === "cutoff_paths" || result.kind === "cutoff_expansions";
   const paths = result.paths;
   return (
-    <section className="min-w-0">
-      {cutoff ? (
-        <>
-          <h3>{t("codex.connections.cutoffHeading")}</h3>
+    <section className="min-w-0 space-y-3">
+      <div className="space-y-1">
+        <h3 className="font-medium">
+          {cutoff
+            ? t("codex.connections.cutoffHeading")
+            : t("codex.connections.listHeading")}
+        </h3>
+        {cutoff && (
           <p>
             {result.kind === "cutoff_paths"
               ? t("codex.connections.cutoffPaths", { limit: 20 })
               : t("codex.connections.cutoffExpansions")}
           </p>
-        </>
-      ) : (
-        <h3>{t("codex.connections.listHeading")}</h3>
-      )}
-      <p>{t("codex.connections.depthNote", { max: 5 })}</p>
-      {paths.length > 0 && <p>{t("codex.connections.arrowNote")}</p>}
+        )}
+        <p
+          lang={i18n.language}
+          className="break-words text-xs leading-5 text-muted-foreground [&:lang(ja)]:break-keep"
+        >
+          {t("codex.connections.depthNote", { max: 5 })}
+        </p>
+        {paths.length > 0 && (
+          <p className="text-xs leading-5 text-muted-foreground">
+            {t("codex.connections.arrowNote")}
+          </p>
+        )}
+      </div>
       <ul className="min-w-0 space-y-2">
         {paths.map((path, pathIndex) => {
           const hasExcludedEntry = path.entryIds.some((id) =>
@@ -77,16 +93,16 @@ export function ConnectionsResults({
           return (
             <li
               key={`${path.entryIds.join("-")}-${pathIndex}`}
-              className="min-w-0 break-words"
+              className="min-w-0 space-y-2 break-words rounded-md border border-border p-3"
             >
-              <p>
+              <p className="text-xs font-medium text-muted-foreground">
                 {path.hops.length === 1
                   ? t("codex.connections.direct")
                   : t("codex.connections.between", {
                       count: path.hops.length - 1,
                     })}
               </p>
-              <div className="min-w-0 break-words">
+              <div className="min-w-0 text-sm leading-6">
                 {path.entryIds.map((id, index) => (
                   <span key={`${id}-${index}`}>
                     {index > 0 &&
@@ -105,21 +121,30 @@ export function ConnectionsResults({
                           details?.relationType ||
                           relation.relationId;
                         return (
-                          <span key={relation.relationId}>
+                          <span
+                            key={relation.relationId}
+                            className="text-xs text-muted-foreground"
+                          >
                             {t("codex.connections.link", { arrow, label })}
                           </span>
                         );
                       })}
-                    <span>{entryNames.get(id) ?? id}</span>
+                    <span className="font-medium">
+                      {entryNames.get(id) ?? id}
+                    </span>
                     {excludedEntryIds.has(id) && (
-                      <span className="ml-1 shrink-0">
+                      <span className="ml-1 whitespace-nowrap rounded bg-muted px-1 py-0.5 text-xs text-muted-foreground">
                         {t("codex.connections.excludedTag")}
                       </span>
                     )}
                   </span>
                 ))}
               </div>
-              {hasExcludedEntry && <p>{t("chat.relationPath.notice8")}</p>}
+              {hasExcludedEntry && (
+                <p className="border-t border-border pt-2 text-xs leading-5 text-muted-foreground">
+                  {t("chat.relationPath.notice8")}
+                </p>
+              )}
             </li>
           );
         })}

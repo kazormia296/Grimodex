@@ -6,6 +6,7 @@ import { ConnectionsResults } from "./ConnectionsResults";
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
+    i18n: { language: "ja" },
     t: (key: string, values?: Record<string, string | number>) => {
       if (key === "codex.connections.link" && values)
         return ` ${values.arrow} (${values.label}) ${values.arrow} `;

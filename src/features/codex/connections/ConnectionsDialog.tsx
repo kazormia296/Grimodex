@@ -79,6 +79,16 @@ export function ConnectionsDialog({
       : (types.find((item) => item.slug === type)?.label ?? type);
   };
   const sameQuery = query.toLowerCase() === entry.name.toLowerCase();
+  // 調べている間の文は注記の上に、結果は見出し部の外に置く。
+  const searching = !result || result.kind === "searching";
+  const results = other && (
+    <ConnectionsResults
+      result={result ?? { kind: "searching" }}
+      entryNames={new Map(entries.map(({ id, name }) => [id, name]))}
+      relationDetails={relationDetails}
+      excludedEntryIds={excludedEntryIds}
+    />
+  );
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -112,7 +122,7 @@ export function ConnectionsDialog({
               </>
             )}
           </div>
-          {!other ? (
+          {!other && (
             <div className="space-y-2">
               <label className="block space-y-1">
                 <span>{t("codex.connections.otherEntryLabel")}</span>
@@ -158,18 +168,13 @@ export function ConnectionsDialog({
                 </p>
               )}
             </div>
-          ) : (
-            <ConnectionsResults
-              result={result ?? { kind: "searching" }}
-              entryNames={new Map(entries.map(({ id, name }) => [id, name]))}
-              relationDetails={relationDetails}
-              excludedEntryIds={excludedEntryIds}
-            />
           )}
+          {searching && results}
           <DialogDescription className="leading-5">
             {t("chat.relationPath.timing")}
           </DialogDescription>
         </DialogHeader>
+        {!searching && results}
       </DialogContent>
     </Dialog>
   );
