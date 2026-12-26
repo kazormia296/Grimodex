@@ -1101,7 +1101,7 @@ async function detachMount(
   let recorded = false;
   let failure: { error: unknown; value: string | null } | undefined;
   try {
-    // 利用できないと示した root にも登録が残ることがあるので、解除は常に試す。
+    // 利用できないと示した root でも登録が残っている場合に備え、解除は常に試す。
     try {
       await mountApi.unregisterMount(rootId);
     } catch (error) {

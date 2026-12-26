@@ -13,7 +13,7 @@ const doc = markdownToPmJson(
 const editors: Editor[] = [];
 
 afterEach(() => {
-  // TipTap はドラッグ元の editor を window の dragend まで覚えている。
+  // TipTap は window の dragend が来るまで、ドラッグ元の editor を保持する。
   window.dispatchEvent(new DragEvent("dragend"));
   for (const editor of editors.splice(0)) {
     editor.view.dom.remove();

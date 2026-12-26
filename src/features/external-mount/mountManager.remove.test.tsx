@@ -79,8 +79,7 @@ const file = {
 };
 const uri = buildSourceUri(root.id, file.relPath);
 const pm = (text: string) => JSON.stringify(markdownToPmJson(text));
-const unsaved =
-  "ファイルへの書き出しを終えられないシーンがあるため、解除しませんでした。外部の変更との競合が出ていれば、どちらを残すか選んでから、もう一度お試しください。";
+const unsaved = i18next.t("externalMount.toast.unsavedScenes");
 let sceneId: string;
 
 beforeEach(async () => {
@@ -248,7 +247,7 @@ async function startOffline() {
   vi.clearAllMocks();
 }
 
-it("起動時に見つからなかったフォルダも保存済みなら解除する", async () => {
+it("起動時に不在だったフォルダも保存済みなら解除する", async () => {
   await startOffline();
   await removeExternalMount(root.id);
   expect(useExternalRootStore.getState().missingRoots).toEqual([]);
@@ -999,8 +998,9 @@ async function openRemoveConfirm() {
   return action;
 }
 
-const confirmBody =
-  "『原稿』のマウントを解除します。シーンはフォルダから切り離した普通のシーンとして残ります。ファイルに書き出していない編集は、先に書き出します。解除でファイルが削除されることはありません。";
+const confirmBody = i18next.t("externalMount.removeConfirmBody", {
+  label: "原稿",
+});
 const archivedNote =
   "アーカイブされていたシーン（ファイルが外で削除された物など）も、一覧に出ます。";
 
@@ -1036,7 +1036,9 @@ it("接続できないフォルダの確認画面は、書き出さないこと�
   await openRemoveConfirm();
   expect(
     screen.getByText(
-      "『原稿』のマウントを解除します。シーンはフォルダから切り離した普通のシーンとして残ります。フォルダに接続できないため、ファイルには書き出さずに解除します。本文はアプリに残りますが、ファイルは古いままになることがあります。解除でファイルが削除されることはありません。",
+      i18next.t("externalMount.removeConfirmBodyUnreachable", {
+        label: "原稿",
+      }),
     ),
   ).toBeTruthy();
 });
