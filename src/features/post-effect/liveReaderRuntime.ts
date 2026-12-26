@@ -411,7 +411,7 @@ export function attachLiveReaderComments({
     const override = resolveLiveReaderModelOverride(
       useSettingsStore.getState(),
     );
-    const model = override.model ?? settings.model ?? "gpt-4o-mini";
+    const model = override.model ?? settings.model ?? "";
     const customInstruction = useSettingsStore
       .getState()
       .get("aiPrompt.custom.kouetsu", "");
