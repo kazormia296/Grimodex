@@ -166,6 +166,7 @@ describe("AI audit bundle export", () => {
       buildLegacyEvidence: vi.fn(async (projectId) =>
         legacyEvidenceFixture(projectId),
       ),
+      readChronicleAiEvents: vi.fn(async () => []),
     };
 
     const result = await buildAiAuditBundle("project-1", {
@@ -501,6 +502,7 @@ describe("AI audit bundle export", () => {
       buildLegacyEvidence: vi.fn(async (projectId) =>
         legacyEvidenceFixture(projectId),
       ),
+      readChronicleAiEvents: vi.fn(async () => []),
     };
   }
 
@@ -642,6 +644,111 @@ describe("AI audit bundle export", () => {
         byte.toString(16).padStart(2, "0"),
       ).join(""),
     );
+  });
+
+  const chronicleFile = "reports/chronicle-ai-extraction-events.json";
+
+  it("年表の AI 抽出の一覧を、件数と取り消しの印つきで 4 項目だけ入れる", async () => {
+    const native = "6f9619ff-8b86-4d01-b42d-00cf4fc964ff";
+    const row = { kind: "event", appliedAt: "2026-08-01T00:00:00.000Z" };
+    const result = await buildAiAuditBundle("project-1", {
+      dependencies: {
+        ...emptyDependencies(),
+        readChronicleAiEvents: vi.fn(async () => [
+          { ...row, eventId: native, undone: false },
+          { ...row, eventId: native, undone: true },
+          {
+            ...row,
+            eventId: "PRIVATE-TITLE",
+            undone: false,
+            title: "PRIVATE-TITLE",
+            payload_json: '{"note":"PRIVATE-PAYLOAD"}',
+          },
+        ]),
+      },
+    });
+    const archive = unzipSync(result.bytes);
+
+    expect(JSON.parse(strFromU8(archive[chronicleFile]))).toEqual({
+      statement: ja.attribution.aiAudit.chronicleAiEventsStatement,
+      events: [
+        { ...row, eventId: native, undone: false },
+        { ...row, eventId: native, undone: true },
+        { ...row, eventId: "", undone: false },
+      ],
+    });
+    expect(result.manifest.sections.chronicleAiExtractionEvents).toMatchObject({
+      file: chronicleFile,
+      rowCount: 3,
+    });
+    expect(result.manifest.files[chronicleFile]).toBeDefined();
+    const readme = strFromU8(archive["README.md"]);
+    expect(readme).toContain(en.attribution.aiAudit.chronicleAiEventsStatement);
+    expect(readme).toContain(`\`${chronicleFile}\` (rows: 3)`);
+    expect(readme).toContain("Remaining limitation:");
+    const everything = Object.values(archive)
+      .map((bytes) => strFromU8(bytes))
+      .join("\n");
+    expect(everything).not.toContain("PRIVATE-TITLE");
+    expect(everything).not.toContain("PRIVATE-PAYLOAD");
+  });
+
+  it("年表の一覧の番号は、小文字の UUID v4 の形だけを出し、ほかは空にして件数に数える", async () => {
+    const native = "6f9619ff-8b86-4d01-b42d-00cf4fc964ff";
+    const eventIds = [
+      native,
+      "6f9619ff-8b86-1d01-b42d-00cf4fc964ff", // v1
+      "6f9619ff-8b86-7d01-b42d-00cf4fc964ff", // v7
+      native.toUpperCase(),
+      "",
+      ` ${native}`,
+      `${native} `,
+    ];
+    const result = await buildAiAuditBundle("project-1", {
+      dependencies: {
+        ...emptyDependencies(),
+        readChronicleAiEvents: vi.fn(async () =>
+          eventIds.map((eventId) => ({
+            eventId,
+            kind: "event",
+            appliedAt: "2026-08-01T00:00:00.000Z",
+            undone: false,
+          })),
+        ),
+      },
+    });
+    const archive = unzipSync(result.bytes);
+    const { events } = JSON.parse(strFromU8(archive[chronicleFile])) as {
+      events: { eventId: string }[];
+    };
+
+    expect(events.map((event) => event.eventId)).toEqual([
+      native,
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+    ]);
+    const manifest = JSON.parse(
+      strFromU8(archive["manifest.json"]),
+    ) as AiAuditBundleManifest;
+    expect(manifest.sections.chronicleAiExtractionEvents.rowCount).toBe(7);
+    expect(strFromU8(archive["README.md"])).toContain(
+      `\`${chronicleFile}\` (rows: 7)`,
+    );
+  });
+
+  it("年表の一覧の読み取りが想定外の形なら、書き出しを止める", async () => {
+    await expect(
+      buildAiAuditBundle("project-1", {
+        dependencies: {
+          ...emptyDependencies(),
+          readChronicleAiEvents: vi.fn(async () => ({ events: [] })),
+        },
+      }),
+    ).rejects.toThrow("chronicle_ai_event_list: unexpected shape");
   });
 
   it("records the renderer frozen-read proof without claiming a native atomic snapshot", async () => {

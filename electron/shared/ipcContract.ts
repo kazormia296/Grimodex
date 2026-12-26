@@ -981,6 +981,7 @@ export interface NapiBackendLike {
     projectId: string,
     eventId: string,
   ): Promise<string>;
+  chronicleAiEventList?(projectId: string): Promise<string>;
   authorDeclarationSummary?(projectId: string): Promise<string>;
   eventSetParticipants?(payload: unknown): Promise<string>;
   projectCalendarUpsert?(payload: unknown): Promise<string>;
@@ -11254,6 +11255,17 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           requireStateId(a, "projectId", "chronicle_event_record_comparison"),
           requireStateId(a, "eventId", "chronicle_event_record_comparison"),
         ),
+      ),
+  },
+  // 年表の AI 抽出を通って取り込まれた出来事の一覧（監査 ZIP 用の作者本人の読み取り）。読み取りだけ。
+  chronicle_ai_event_list: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.chronicleAiEventList,
+          "chronicleAiEventList",
+        )(requireStateId(a, "projectId", "chronicle_ai_event_list")),
       ),
   },
   author_declaration_summary: {

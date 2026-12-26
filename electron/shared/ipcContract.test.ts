@@ -419,6 +419,10 @@ function fakeBackend(overrides: Partial<NapiBackendLike> = {}): {
       "chronicleEventRecordComparison",
       Promise.resolve("null"),
     ) as never,
+    chronicleAiEventList: record(
+      "chronicleAiEventList",
+      Promise.resolve("[]"),
+    ) as never,
     codexStateHistoryList: record(
       "codexStateHistoryList",
       Promise.resolve('{"items":[],"nextCursor":null}'),
@@ -8278,6 +8282,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "chat_reindex_all",
       "chat_session_delete",
       "chat_session_rename",
+      "chronicle_ai_event_list",
       "chronicle_bulk_mutate",
       "chronicle_event_record_comparison",
       "chronicle_temporal_inputs_read",
@@ -9664,6 +9669,29 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       error: `${IPC_BACKEND_UNAVAILABLE_MARKER} native method chronicleEventRecordComparison`,
     });
     expect(calls).toEqual([]);
+  });
+
+  it("chronicle_ai_event_list は projectId を写像し、一覧を parse して返す", async () => {
+    const { backend, calls } = fakeBackend();
+    const env = await dispatchInvoke(
+      "chronicle_ai_event_list",
+      { projectId: "p1" },
+      { backend, shell: noShell },
+    );
+    expect(env).toEqual({ ok: true, value: [] });
+    expect(calls).toEqual([{ method: "chronicleAiEventList", args: ["p1"] }]);
+  });
+
+  it("chronicle_ai_event_list は id の規則に合わない projectId を native へ渡さず拒否する", async () => {
+    for (const args of [{}, { projectId: "" }, { projectId: " p1" }]) {
+      const { backend, calls } = fakeBackend();
+      const env = await dispatchInvoke("chronicle_ai_event_list", args, {
+        backend,
+        shell: noShell,
+      });
+      expect(env, JSON.stringify(args)).toMatchObject({ ok: false });
+      expect(calls, JSON.stringify(args)).toEqual([]);
+    }
   });
 
   it("extract_codex_candidates は projectId + minCount を写像し候補を parse する", async () => {
