@@ -1505,7 +1505,7 @@ describe("T-a runtime tool adapter", () => {
         messages: { id: string }[];
       }) => {
         for (const row of messages) history.set(row.id, row);
-        return JSON.stringify(messages);
+        return JSON.stringify({ messages });
       },
       memoryMessageRead: async () =>
         JSON.stringify({
@@ -1541,7 +1541,9 @@ describe("T-a runtime tool adapter", () => {
       );
     const path = "ソラとヒナは友人。";
     await run(`system\n<codex_entries>${path}</codex_entries>`, "最初の質問");
-    await run("system", "次の質問");
+    await expect(run("system", "次の質問")).resolves.toEqual({
+      memorySaved: true,
+    });
     expect(sent).toHaveLength(2);
     expect(JSON.stringify(sent[0])).toContain(path);
     expect(JSON.stringify(sent[1].messages)).toContain("最初の質問");
@@ -1550,7 +1552,8 @@ describe("T-a runtime tool adapter", () => {
 
   it("U2c: memory turns keep provider IDs in storage, sends and audit", async () => {
     const memoryMessageWrite = vi.fn(
-      async ({ messages }: { messages: unknown[] }) => JSON.stringify(messages),
+      async ({ messages }: { messages: unknown[] }) =>
+        JSON.stringify({ messages }),
     );
     const memory = new MemoryRuntimeOwner({
       memoryMessageWrite,
