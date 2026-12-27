@@ -14,7 +14,6 @@ import type {
 } from "./agentApprovalRuns.js";
 import type { createAgentApprovalWaits } from "./agentApprovalWaits.js";
 import type { ProductAgentRunRecording } from "./agentRunRecordingFactory.js";
-import type { AgentWireResponse } from "./mastra/agentWire.js";
 
 export interface MastraApprovalPorts {
   runs: Pick<
@@ -49,16 +48,18 @@ export function createMastraApproval(
   let admitted = false;
 
   async function observe(
-    response: AgentWireResponse,
+    toolUses: readonly {
+      id: string;
+      name: string;
+      input: Record<string, unknown>;
+    }[],
     executionId: string,
     model: string | null,
   ) {
     held.clear();
     if (!recorder || !owner.senderIsCurrent()) return;
-    const calls = response.blocks.flatMap((block) =>
-      block.type === "tool_use" && MASTRA_APPROVAL_TOOLS.has(block.name)
-        ? [block]
-        : [],
+    const calls = toolUses.filter((block) =>
+      MASTRA_APPROVAL_TOOLS.has(block.name),
     );
     if (!calls.length) return;
     const run = recorder.resolveRun({ senderId, projectId, executionId });

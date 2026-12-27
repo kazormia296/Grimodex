@@ -1486,7 +1486,13 @@ export function createMastraTurnOwner(
       if (turn.recordingRefused) return response;
       if (turn.approval) {
         await turn.approval
-          .observe(response, args.auditContext.executionId, args.model ?? null)
+          .observe(
+            response.blocks.flatMap((block) =>
+              block.type === "tool_use" ? [block] : [],
+            ),
+            args.auditContext.executionId,
+            args.model ?? null,
+          )
           .catch(() => undefined);
         assertActionLive(turn);
       }
