@@ -647,7 +647,7 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
   - renderer は未保存の編集を保存してから提案時の `base_version` と場面の版を 1 回照合し、不一致なら手動確認に回す。Electron の自動適用（`agent_apply_prose_stage`）では、同じ作品・場面の行が未確定で「あとで」の印がないことを先に確かめ、本文を組み立てた時に読んだ版を条件に、本文の保存と提案の確定（`accepted`、`prose.accept`）を同じ取引で行う。照合後に版の競合で拒まれた時は本文を読み直して当て直す（初回を含め 3 回まで。autoApplyProse.ts:113・208-225・296-346、sceneBodyBundleApi.ts:66-75、[DR-PAA-1〜4](prose-apply-atomic-draft.md)）。
 - 残る制限：
   1. 記録の旗が開いた時、**免除により Mastra の追記提案も既存の opt-in の自動反映の対象に加わる**。許可の 1 回限りが破れて増えた行も、`ai.autoAcceptBodyProposals` と `bodyWrite` が有効な作品を開いた時に未確定で「あとで」の印がなく、版などの条件を満たせば、個別の手動承認なしで本文に反映され得る。同じ場面の同じ版に対する提案を順に処理する場合、先の適用で版が進むと後の行は版が合わない。
-  2. 台帳の外なので、Mastra の 2 道具には consumed／committed の行が残らない（再開しないので使い道が無い）。
+  2. 台帳の外なので、Mastra の 2 道具には consumed／committed の行が残らない（再開しないので使い道が無い。2026-12-28 追記：途中で止まった返事の続きだけは Mastra の回でも再開するが、承認の許可は再開しない。この行は変えない）。
   3. この DR は Mastra の経路そのものを開けるものではない（旗 L、`mastraTurnReadBindings`、露出の記録は別。項目 5・7）。
 - 旗が閉じている間の挙動：不変。`createAgentLedgerSettle` は記録の旗が開いた時だけ作られ（ipc.ts:2121）、記録が無効なら `ledger` は `undefined` で `assertAdmitted` は呼ばれない。Mastra の許可は Mastra の経路が開いた時だけ発行される。
 - 保存の範囲・信頼境界：新しい欄・schema・IPC・契約・送信先は無い。`ConsumedCapability` に `issuer?: "mastra"` を型として足すだけ（main の内部）。信頼の表：`issuer` を書く＝main の `issueWriteCapabilities`（index.ts）だけ／持つ＝main の `agentAuthorityCapabilities` の record／読む＝台帳の `bindCapability`。画面・AI・MCP は書けず、読めない。
