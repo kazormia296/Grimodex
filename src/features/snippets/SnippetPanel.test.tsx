@@ -537,6 +537,25 @@ describe("SnippetPanel", () => {
     );
   });
 
+  it("exports document JSON as plain text on drag", () => {
+    const content = JSON.stringify({
+      type: "doc",
+      content: ["一行目", "二行目"].map((text) => ({
+        type: "paragraph",
+        content: [{ type: "text", text }],
+      })),
+    });
+    useSnippetStore.setState({
+      entries: [fakeSnippet({ id: "snippet-1", content })],
+    });
+    render(<SnippetPanel />);
+    const setData = vi.fn();
+    const dragEvent = new Event("dragstart", { bubbles: true });
+    Object.defineProperty(dragEvent, "dataTransfer", { value: { setData } });
+    screen.getByTestId("snippet-item-snippet-1").dispatchEvent(dragEvent);
+    expect(setData).toHaveBeenCalledWith("text/plain", "一行目\n二行目");
+  });
+
   it("sets dataTransfer on drag start", () => {
     useSnippetStore.setState({
       entries: [fakeSnippet({ id: "snippet-1", content: "ドラッグ内容" })],
