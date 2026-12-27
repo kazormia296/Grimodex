@@ -994,7 +994,10 @@ function emptySummary() {
 
 function startGeneration() {
   emptySummary();
-  const view = render(detail());
+  return { view: render(detail()), ...requestGeneration() };
+}
+
+function requestGeneration() {
   let resolve!: (value: string) => void;
   generate.mockReturnValueOnce(
     new Promise((done) => {
@@ -1006,7 +1009,6 @@ function startGeneration() {
   const canSend = generate.mock.calls[0][3]!;
   expect(canSend()).toBe(true);
   return {
-    view,
     canSend,
     finish: async (value = "生成") => {
       await act(async () => resolve(value));
@@ -1014,6 +1016,91 @@ function startGeneration() {
     },
   };
 }
+
+function clearAndGenerate() {
+  act(() => useCodexStore.setState({ completionTargets: [row] }));
+  replaceSummary(field(), "");
+  expect(writes).toEqual([]);
+  return requestGeneration();
+}
+
+it("概要を消してすぐ生成し、自分の保存後に届いた応答を AI の印つきで一度保存する", async () => {
+  render(detail());
+  const { canSend, finish } = clearAndGenerate();
+  await tick(1000);
+  expect(writes).toEqual([""]);
+  expect(row.summary).toBe("");
+  expect.soft(canSend()).toBe(true);
+  const ai = generatedAttrs();
+  await finish();
+  expect(summaryText(field())).toBe("生成");
+  expect(summaryMarks(field())).toEqual([{ from: 0, to: 2, attrs: ai }]);
+  expect(writes).toEqual(["", doc(text("生成", ai))]);
+});
+
+it("本文の保存で別の画面が消した概要を読み込んでも生成応答を捨てる", async () => {
+  render(detail());
+  typeInBody();
+  await tick(1500);
+  const { canSend, finish } = clearAndGenerate();
+  row = { ...row, summary: "" };
+  await tick(500);
+  expect(bodies).toHaveLength(1);
+  expect(writes).toEqual([]);
+  expect(useCodexStore.getState().selectedEntry?.summary).toBe("");
+  expect(canSend()).toBe(false);
+  await finish();
+  expect(summaryText(field())).toBe("");
+  expect(writes).toEqual([""]);
+});
+
+it("別の項目の概要が保存されても、外で変わった概要への生成応答を捨てる", async () => {
+  const current = row;
+  row = { ...row, id: "other" };
+  useCodexStore.setState({ entries: [current, row] });
+  const other = render(detail());
+  replaceSummary(field(), "");
+  other.rerender(detail("research"));
+  await tick(500);
+  const pending = row;
+  row = current;
+  render(detail());
+  const { canSend, finish } = clearAndGenerate();
+  const changed = { ...current, summary: "" };
+  act(() =>
+    useCodexStore.setState({
+      entries: [changed, pending],
+      selectedEntry: changed,
+    }),
+  );
+  row = pending;
+  await tick(500);
+  expect(writes).toEqual([""]);
+  expect(useCodexStore.getState().entries[1]).toMatchObject({
+    id: "other",
+    summary: "",
+  });
+  row = changed;
+  expect(canSend()).toBe(false);
+  await finish();
+  expect(summaryText(field())).toBe("");
+  expect(writes).toEqual(["", ""]);
+});
+
+it("自分の概要の保存が失敗したら、外で変わった概要への生成応答を捨てる", async () => {
+  render(detail());
+  const { canSend, finish } = clearAndGenerate();
+  failed = true;
+  await tick(1000);
+  expect(writes).toEqual([""]);
+  expect(row.summary).toBe(marked);
+  expect(hasAnyPendingOrFailedAutoSave()).toBe(true);
+  act(() => emptySummary());
+  expect(canSend()).toBe(false);
+  await finish();
+  expect(summaryText(field())).toBe("");
+  expect(writes).toEqual([""]);
+});
 
 it.each(["閉じる", "項目の切替"])(
   "生成中に詳細を外す（%s）と保存しない",

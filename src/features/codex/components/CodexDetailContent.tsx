@@ -360,6 +360,13 @@ export function CodexDetailContent({
     deferred?: boolean;
   } | null>(null);
   const summaryGeneration = useRef(0);
+  const pendingSummaryEdit = useRef<{
+    generation: number;
+    saved?: {
+      listed: CodexEntry["summary"] | undefined;
+      selected: CodexEntry["summary"] | undefined;
+    };
+  } | null>(null);
   // 親の離脱・項目の切替・読取専用への移行で、待機中の要求を失効させる。
   useLayoutEffect(() => {
     return () => {
@@ -1002,12 +1009,16 @@ export function CodexDetailContent({
   const summaryAutoSave = useAutoSave(
     useCallback(
       async (context?: QuiescenceProviderFlushOptions) => {
-        await persistTextPatch(
-          {
-            summary: summaryRef.current,
-          },
-          context,
-        );
+        const edit = pendingSummaryEdit.current;
+        const summary = summaryRef.current;
+        await persistTextPatch({ summary }, context);
+        if (edit?.generation !== summaryGeneration.current) return;
+        pendingSummaryEdit.current = null;
+        // 保存後の行には別の書込みも混ざり得るので、この欄が送った値だけを使う。
+        const { saved } = edit;
+        if (!saved) return;
+        if (saved.listed !== undefined) saved.listed = summary;
+        if (saved.selected !== undefined) saved.selected = summary;
       },
       [persistTextPatch],
     ),
@@ -1791,6 +1802,7 @@ export function CodexDetailContent({
 
   const handleSummaryChange = (value: SummaryDraft) => {
     summaryGeneration.current += 1;
+    pendingSummaryEdit.current = { generation: summaryGeneration.current };
     handleSummaryReadState(value, true);
     reloadEditGenerationRef.current += 1;
     setSummary(value);
@@ -1835,6 +1847,8 @@ export function CodexDetailContent({
       );
     };
     if (!canSend()) return null;
+    const edit = pendingSummaryEdit.current;
+    if (edit?.generation === generation) edit.saved = saved;
     return {
       canSend,
       receive(generated: string) {
