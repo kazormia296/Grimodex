@@ -12,6 +12,10 @@ import {
 } from "@/db/schema";
 import { eq, and } from "drizzle-orm";
 import { listCodexEntries } from "@/features/codex/api";
+import * as codex from "@/features/codex/api";
+import { importCodexEntries } from "@/features/import/importApi";
+import { createScanImportOperations } from "@/features/import/scan/scanImportOperations";
+import { restoreCodexEntry } from "@/features/trash-bin/restorers/codex";
 import { seedCodexTypesFromProject } from "./seedCodexTypes";
 import { PROJECT_ID } from "./constants";
 import { createBrowserMock } from "@/lib/browser-mock";
@@ -77,10 +81,115 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   publishCurrentProjectId(null);
 });
 
 describe("seedCodexTypesFromProject", () => {
+  it.each([null, "", '{"type": "doc"}'])(
+    "複写と復元は文字列の概要だけを保存値として渡す（%j）",
+    async (summary) => {
+      const create = vi.spyOn(codex, "createCodexEntry");
+      await db.insert(codexEntries).values({
+        id: "source",
+        projectId: SOURCE,
+        type: "character",
+        name: "項目",
+        content: "{}",
+        summary,
+      });
+      await seedCodexTypesFromProject(SOURCE, TARGET, ["character"]);
+      await restoreCodexEntry(
+        {
+          id: "trash",
+          projectId: TARGET,
+          kind: "structure-item",
+          subKind: "codex-entry",
+          originSceneId: null,
+          originCodexId: null,
+          previewText: "",
+          previewMeta: null,
+          charCount: 0,
+          isInteresting: false,
+          deletedAt: "2026-01-01",
+          payload: {
+            originalId: "entry",
+            category: "character",
+            name: "復元",
+            body: "{}",
+            summary,
+            aliases: null,
+            excludedAliases: null,
+            icon: null,
+            notes: null,
+            contextMode: "mentioned",
+            childrenBudget: "compact",
+            parentId: null,
+            fields: [],
+            links: [],
+            imageRefs: [],
+          },
+        },
+        { projectId: TARGET },
+      );
+      expect(create).toHaveBeenCalledTimes(2);
+      for (const [data, opts] of create.mock.calls) {
+        expect(data.summary ?? null).toBe(summary);
+        expect(data).not.toHaveProperty("summaryForm");
+        if (summary === null)
+          expect(opts ?? {}).not.toHaveProperty("summaryForm");
+        else expect(opts?.summaryForm).toBe("stored");
+      }
+    },
+  );
+
+  it("通常の取込みと原稿の取込みは保存値の指定を付けない", async () => {
+    const create = vi.spyOn(codex, "createCodexEntry");
+    const update = vi.spyOn(codex, "updateCodexEntry");
+    const entry = {
+      id: "entry",
+      type: "character" as const,
+      name: "人物",
+      summary: '{"type":"doc"}',
+      aliases: [],
+    };
+    await importCodexEntries([
+      {
+        ...entry,
+        ncId: "source",
+        content: "{}",
+        contextMode: "mentioned",
+        tagsCache: "[]",
+      },
+    ]);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledTimes(1);
+    const created = await create.mock.results[0].value;
+    create.mockResolvedValueOnce(created);
+    update.mockResolvedValueOnce(created);
+    await createScanImportOperations().importCodexEntries(TARGET, [
+      {
+        ...entry,
+        id: "scan",
+        sourceEntityId: "source",
+        parentId: entry.id,
+        evidence: [],
+        confidence: 1,
+      },
+    ]);
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(create.mock.calls[1][0].summary).toBe(entry.summary);
+    for (const [data, opts] of create.mock.calls) {
+      expect(data).not.toHaveProperty("summaryForm");
+      expect(opts).not.toHaveProperty("summaryForm");
+    }
+    for (const [, , data, opts] of update.mock.calls) {
+      expect(data).not.toHaveProperty("summaryForm");
+      expect(opts).not.toHaveProperty("summaryForm");
+    }
+  });
+
   it("copies entries and detail values for selected types with remapped ids", async () => {
     await db.insert(codexDetailDefinitions).values({
       id: "def-age",

@@ -474,6 +474,25 @@ describe("codexStore", () => {
       expect(result).toEqual(mockEntry);
     });
 
+    it("保存値からの作成をやり直すときは概要の指定を渡さない", async () => {
+      const summary = pmDoc("文D");
+      mockCreateCodexEntry.mockResolvedValue({ ...mockEntry, summary });
+      mockDeleteCodexEntry.mockResolvedValue(TEST_WRITE_RECEIPT);
+      await useCodexStore
+        .getState()
+        .create(
+          { type: "character", name: mockEntry.name, summary },
+          { summaryForm: "stored" },
+        );
+      await useGlobalHistoryStore.getState().undo();
+      await useGlobalHistoryStore.getState().redo();
+      expect(mockCreateCodexEntry).toHaveBeenCalledTimes(2);
+      const [data, opts] = mockCreateCodexEntry.mock.calls[1];
+      expect(data.summary).toBe(summary);
+      expect(data).not.toHaveProperty("summaryForm");
+      expect(opts).not.toHaveProperty("summaryForm");
+    });
+
     it("adds entry immediately to store without triggering isLoading cycle", async () => {
       mockCreateCodexEntry.mockResolvedValue(mockEntry);
 
@@ -949,6 +968,29 @@ describe("codexStore", () => {
       version: 5,
       summary: markedSummary("ai"),
     };
+
+    it.each([
+      [pmDoc("文D"), pmDoc("文D"), true],
+      [markedSummary("ai"), pmDoc("文D"), true],
+      [pmDoc("文D"), "文D", false],
+    ] as const)(
+      "平文の入力は概要の表示と比べる（%#）",
+      async (stored, summary, changed) => {
+        const seen = { ...mockEntry, summary: stored };
+        mockUpdateCodexEntry.mockResolvedValueOnce({
+          ...seen,
+          summary,
+          version: 2,
+        });
+        await saveEntry(mockEntry.id, { summary }, seen);
+        expect(mockUpdateCodexEntry).toHaveBeenCalledTimes(changed ? 1 : 0);
+        if (changed) {
+          const [, , data, options] = mockUpdateCodexEntry.mock.calls[0];
+          expect(data).toEqual({ summary });
+          expect(options).not.toHaveProperty("summaryForm");
+        }
+      },
+    );
 
     it("保持では、本文が同じで出典の印だけが違う文書の概要も書く", async () => {
       const summary = markedSummary("human");

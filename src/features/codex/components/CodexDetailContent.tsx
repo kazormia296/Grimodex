@@ -830,6 +830,10 @@ export function CodexDetailContent({
             }
             const result = await updateText(entry.id, data, {
               baseVersion,
+              ...(typeof data.summary === "string" &&
+              isEditableSummaryDraft(data.summary)
+                ? { summaryForm: "stored" }
+                : {}),
               ...(data.content !== undefined && timelapseDocumentRef.current
                 ? { timelapseDocument: timelapseDocumentRef.current }
                 : {}),

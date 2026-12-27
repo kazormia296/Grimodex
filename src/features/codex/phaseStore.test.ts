@@ -1,4 +1,5 @@
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { usePhaseStore } from "./phaseStore";
 import { PhaseVersionConflictError } from "./phaseOcc";
 import { attachWrittenVersion } from "./writtenVersion";
@@ -396,6 +397,26 @@ describe("phaseStore", () => {
         [],
       );
     });
+
+    it.each([summaryDocFromPlain("文D"), '{"type": "doc"}'])(
+      "作成のやり直しは段階の概要の保存値をそのまま送る（%#）",
+      async (summaryOverride) => {
+        mockCreatePhase.mockResolvedValue(
+          withReceipt({ ...mockPhase, summaryOverride }),
+        );
+        mockDeletePhase.mockResolvedValue(true);
+        await usePhaseStore.getState().createPhase({
+          entryId: mockPhase.entryId,
+          label: mockPhase.label,
+          summaryOverride: "入力",
+        });
+        await useGlobalHistoryStore.getState().undo();
+        await useGlobalHistoryStore.getState().redo();
+        expect(mockCreatePhase.mock.calls[1][0].summaryOverride).toBe(
+          summaryOverride,
+        );
+      },
+    );
 
     it("redo で元の createdAt と updatedAt を復元する", async () => {
       mockCreatePhase

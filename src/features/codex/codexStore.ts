@@ -251,6 +251,7 @@ interface CodexState {
           | "sourceChatMessageId"
         >
       >,
+    options?: { summaryForm?: "stored" },
   ) => Promise<CodexEntry>;
   /**
    * Structural / deliberate user edits. Pushes a history entry.
@@ -298,6 +299,7 @@ interface CodexState {
     id: string,
     data: TextPatch,
     options?: {
+      summaryForm?: "stored";
       baseVersion?: number;
       timelapseDocument?: TimelapseDocumentRef;
       preexistingDraft?: boolean;
@@ -866,7 +868,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     }
   },
 
-  create: async (data) => {
+  create: async (data, options) => {
     if (blockIfUnlicensed()) throw new Error(LICENSE_WRITE_RESTRICTED_ERROR);
     const authority = captureMutationAuthority(
       getCurrentProjectId(),
@@ -875,13 +877,12 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     const { projectId } = authority;
     try {
       const id = crypto.randomUUID();
-      const outcome = await runAuthoritativeMutation(authority, () =>
-        createCodexEntry({
-          id,
-          projectId,
-          ...data,
-        }),
-      );
+      const outcome = await runAuthoritativeMutation(authority, () => {
+        const input = { id, projectId, ...data };
+        return options && Object.hasOwn(options, "summaryForm")
+          ? createCodexEntry(input, { summaryForm: options.summaryForm })
+          : createCodexEntry(input);
+      });
       if (outcome.status === "stale" || !outcome.value) {
         throw new CodexCreateAuthorityChangedError();
       }
@@ -1184,12 +1185,10 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         }
         const typeChanged =
           patch.type !== undefined && patch.type !== seen.type;
-        // 保持では下書きを保存先の本文（平文）と比べる。携帯の下書きは出典の印を
-        // 持たないので、印の違いだけでは書かない。文書の形の値は本文と一致しないので書く。
+        // 携帯の下書きは平文なので、出典の印の違いだけでは書かない。
         const summaryChanged =
           patch.summary !== undefined &&
-          patch.summary !==
-            (keep ? summaryDisplay(seen.summary) : (seen.summary ?? ""));
+          patch.summary !== summaryDisplay(seen.summary);
         if (keep && !summaryChanged) delete patch.summary;
         if (!typeChanged && !summaryChanged) {
           return { status: "saved", seen } as const;
@@ -1436,6 +1435,9 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       // 先に書いていれば衝突として弾かれ、本文を黙って上書きしない。
       updated = await updateCodexEntry(getCurrentProjectId(), id, data, {
         baseVersion: options?.baseVersion ?? before?.version ?? 0,
+        ...(options && Object.hasOwn(options, "summaryForm")
+          ? { summaryForm: options.summaryForm }
+          : {}),
         ...(options?.timelapseDocument
           ? { timelapseDocument: options.timelapseDocument }
           : {}),

@@ -14,7 +14,10 @@ import {
   vi,
 } from "vitest";
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
-import { summaryPlain } from "../shared/summaryDocument.js";
+import {
+  summaryDocFromPlain,
+  summaryPlain,
+} from "../shared/summaryDocument.js";
 import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 
 type Handler = (
@@ -335,12 +338,39 @@ it("undoes a Codex creation after redoing it", async () => {
   await expectLabel("codex_entries", id, null);
 });
 
-it("概要の下書きを保存し、文字と出典を同じ下書きに読み戻せる", async () => {
-  const { summaryDraftFromPlain, summaryDraftFromStored } = await renderer(
-    "@/features/codex/components/summaryDraft",
+async function createStoredSummary(
+  summary: string,
+  origin: "human" | "import",
+) {
+  const { createCanonicalWriteContext } = await renderer(
+    "@/features/native-writes/writeContext",
   );
-  const { useCodexStore } = await renderer("@/features/codex/codexStore");
-  const id = await createCodex("Summary", "初期値");
+  const entryId = crypto.randomUUID();
+  const payload = {
+    ...createCanonicalWriteContext(origin),
+    entryId,
+    projectId,
+    surface: "manual",
+    typeSlug: "character",
+    name: `Summary ${entryId}`,
+    authorshipSpans: [],
+    summary,
+    summaryForm: "stored",
+  };
+  ok(await route("codex_create", { payload }));
+  const [row] = await query<{ summary: string }>(
+    "SELECT summary FROM codex_entries WHERE id = ?",
+    [entryId],
+  );
+  return row.summary;
+}
+
+it("保存値を指定して作成した項目の概要を同じ形で読み戻せる", async () => {
+  const document = summaryDocFromPlain("文D");
+  expect(await createStoredSummary(document, "human")).toBe(document);
+});
+
+function markedSummary() {
   const attrs = {
     source: "ai",
     timestamp: "10:00",
@@ -352,7 +382,7 @@ it("概要の下書きを保存し、文字と出典を同じ下書きに読み�
     manualOverride: true,
     originalLength: 2,
   };
-  const marked = JSON.stringify({
+  return JSON.stringify({
     type: "doc",
     content: [
       {
@@ -367,6 +397,23 @@ it("概要の下書きを保存し、文字と出典を同じ下書きに読み�
       },
     ],
   });
+}
+
+it("項目の複製と別の作品からの複写で概要の出典が残る", async () => {
+  const source = await createStoredSummary(markedSummary(), "human");
+  expect(source).toBe(markedSummary());
+  for (const origin of ["human", "import"] as const) {
+    expect(await createStoredSummary(source, origin)).toBe(source);
+  }
+});
+
+it("概要の下書きを保存し、文字と出典を同じ下書きに読み戻せる", async () => {
+  const { summaryDraftFromPlain, summaryDraftFromStored } = await renderer(
+    "@/features/codex/components/summaryDraft",
+  );
+  const { useCodexStore } = await renderer("@/features/codex/codexStore");
+  const id = await createCodex("Summary", "初期値");
+  const marked = markedSummary();
   for (const [draft, expected] of [
     [summaryDraftFromPlain(""), ""],
     [summaryDraftFromStored(marked), "概要"],
@@ -376,7 +423,9 @@ it("概要の下書きを保存し、文字と出典を同じ下書きに読み�
     [summaryDraftFromStored(marked), "概要"],
   ]) {
     expect(
-      await useCodexStore.getState().updateText(id, { summary: draft }),
+      await useCodexStore
+        .getState()
+        .updateText(id, { summary: draft }, { summaryForm: "stored" }),
     ).toMatchObject({ persisted: true });
     const [{ summary }] = await query<{ summary: string }>(
       "SELECT summary FROM codex_entries WHERE id = ?",
@@ -415,7 +464,9 @@ it("生成した概要を保存し、全段落の AI の出典を同じ属性で
     })),
   });
   expect(
-    await useCodexStore.getState().updateText(id, { summary: draft }),
+    await useCodexStore
+      .getState()
+      .updateText(id, { summary: draft }, { summaryForm: "stored" }),
   ).toMatchObject({ persisted: true });
   const [{ summary }] = await query<{ summary: string }>(
     "SELECT summary FROM codex_entries WHERE id = ?",
@@ -433,7 +484,7 @@ it("restores the stored summary even when replay sends display text", async () =
   const read = () =>
     query("SELECT summary FROM codex_entries WHERE id = ?", [id]);
   expect(
-    await codex().update(id, { summary: raw }, { baseVersion: 1 }),
+    await codex().update(id, { summary: "概要" }, { baseVersion: 1 }),
   ).toMatchObject({ persisted: true });
   // 別プロセスで旧形式の生値を項目と履歴の両方に置く。
   const fixture = await openSqliteInChildProcess(

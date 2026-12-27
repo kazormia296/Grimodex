@@ -1124,19 +1124,44 @@ describe("CodexManagementPanel", () => {
         await duplicate();
         expect(getCodexEntry).toHaveBeenCalledWith(source.projectId, source.id);
         expect(listPhasesByEntry).toHaveBeenCalledWith(source.id);
-        expect(mockCreateCodexEntry).toHaveBeenCalledExactlyOnceWith({
-          id: expect.any(String),
-          projectId: source.projectId,
-          type: source.type,
-          name: "アリス改 (copy)",
-          summary: source.summary,
-          aliases: source.aliases,
-          excludedAliases: source.excludedAliases,
-          contextMode: "hidden",
-          childrenBudget: "none",
-        });
+        expect(mockCreateCodexEntry).toHaveBeenCalledExactlyOnceWith(
+          {
+            id: expect.any(String),
+            projectId: source.projectId,
+            type: source.type,
+            name: "アリス改 (copy)",
+            summary: source.summary,
+            aliases: source.aliases,
+            excludedAliases: source.excludedAliases,
+            contextMode: "hidden",
+            childrenBudget: "none",
+          },
+          { summaryForm: "stored" },
+        );
       },
     );
+
+    it.each([null, ""])("複製の概要が %j のときの指定", async (summary) => {
+      vi.mocked(getCodexEntry).mockResolvedValueOnce({ ...source, summary });
+      await duplicate();
+      const [data, opts] = mockCreateCodexEntry.mock.calls[0];
+      expect(data.summary).toBe(summary ?? undefined);
+      expect(data).not.toHaveProperty("summaryForm");
+      if (summary === null)
+        expect(opts ?? {}).not.toHaveProperty("summaryForm");
+      else expect(opts?.summaryForm).toBe("stored");
+    });
+
+    it("複製の作成が拒まれたら、一覧に加えず作成失敗を知らせる", async () => {
+      mockCreateCodexEntry.mockRejectedValueOnce(new Error("rejected"));
+      await duplicate();
+      await waitFor(() =>
+        expect(mockToastError).toHaveBeenCalledWith(
+          i18next.t("codex.store.createFailed"),
+        ),
+      );
+      expect(useCodexStore.getState().entries).toEqual([mockEntries[0]]);
+    });
 
     it("項目を読めない場合は作らない", async () => {
       vi.mocked(getCodexEntry).mockRejectedValueOnce(new Error());

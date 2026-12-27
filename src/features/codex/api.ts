@@ -2,7 +2,10 @@ import type {
   CodexDeleteResult,
   DeletedCodexPhase,
 } from "@/../electron/shared/ipcContract";
-import { summaryDisplay } from "@/../electron/shared/summaryDocument";
+import {
+  summaryDisplay,
+  summaryLF,
+} from "@/../electron/shared/summaryDocument";
 import { db } from "@/db/client";
 import {
   codexEntries,
@@ -324,6 +327,7 @@ export async function createCodexEntry(
       >
     >,
   opts?: {
+    summaryForm?: "stored";
     suppressImeExport?: boolean;
     writeContext?: CanonicalWriteContext;
     /** Only the scan import passes this (see `runScanStagingMutation`). */
@@ -346,6 +350,9 @@ export async function createCodexEntry(
         typeSlug: data.type,
         name: data.name,
         summary: data.summary ?? null,
+        ...(opts && Object.hasOwn(opts, "summaryForm")
+          ? { summaryForm: opts.summaryForm }
+          : {}),
         content: data.content ?? null,
         aliases: data.aliases ?? null,
         excludedAliases: data.excludedAliases ?? null,
@@ -417,6 +424,7 @@ type CodexEntryUpdateData = Partial<
 function codexUpdateCanonicalPayload(
   current: CodexEntry,
   data: CodexEntryUpdateData,
+  hasSummaryForm: boolean,
 ): { fields: string[]; diffs?: Record<string, BodyDiff> } {
   const fields = Object.keys(data).sort();
   const diffs: Record<string, BodyDiff> = {};
@@ -427,7 +435,9 @@ function codexUpdateCanonicalPayload(
   if (data.summary !== undefined) {
     const diff = computeBodyDiff(
       summaryDisplay(current.summary),
-      summaryDisplay(data.summary),
+      hasSummaryForm
+        ? summaryDisplay(data.summary)
+        : summaryLF(data.summary ?? ""),
     );
     if (diff) diffs.summary = diff;
   }
@@ -435,6 +445,7 @@ function codexUpdateCanonicalPayload(
 }
 
 interface CodexEntryUpdateOptions {
+  summaryForm?: "stored";
   baseVersion?: number;
   suppressImeExport?: boolean;
   writeContext?: CanonicalWriteContext;
@@ -497,12 +508,19 @@ async function commitCodexEntryUpdate(
   }
   const baseVersion = opts?.baseVersion ?? current.version;
   const writeContext = opts?.writeContext ?? createCanonicalWriteContext();
+  const hasSummaryForm =
+    opts !== undefined && Object.hasOwn(opts, "summaryForm");
   let result: NativeCodexWriteResult;
   try {
     result = await invoke<NativeCodexWriteResult>("codex_update", {
       payload: {
         ...writeContext,
-        canonicalPayload: codexUpdateCanonicalPayload(current, data),
+        canonicalPayload: codexUpdateCanonicalPayload(
+          current,
+          data,
+          hasSummaryForm,
+        ),
+        ...(hasSummaryForm ? { summaryForm: opts.summaryForm } : {}),
         projectId,
         surface: "manual",
         entryId: id,
@@ -513,6 +531,7 @@ async function commitCodexEntryUpdate(
         ...(data.summary !== undefined
           ? {
               summary:
+                hasSummaryForm ||
                 writeContext.authorityRoute === "history-replay"
                   ? data.summary
                   : nativeNullable(data.summary),
