@@ -74,7 +74,12 @@ fn 壊れた控えでは同じ会話の返答の番号と種別が合う行だ�
         let keep = rows(&db, if delete { "id<>'new'" } else { "1" });
         let state = runs::discard_run_reply_only(&db, run().run_id, "owner", 1).unwrap();
         assert_eq!(state.status, "discarded");
+        assert!(!state.message_cleanup_incomplete);
         assert_eq!(rows(&db, "1"), keep);
+        assert!(scalar::<bool>(
+            &db,
+            "SELECT content='ordinary' FROM chat_messages WHERE id='origin-user'"
+        ));
         assert!(scalar::<bool>(
             &db,
             "SELECT checkpoint IS NULL FROM agent_runs"
@@ -115,10 +120,8 @@ fn 返答を空にしたら番号だけを控えて移行時に再試行する()
             json!({"turnId":"turn","lastStep":0,"writtenMessageIds":["new"]})
         );
         if broken {
-            // 破棄済みで読めない控えが既にあっても、次の移行で再試行できる。
-            execute(&db, "UPDATE agent_runs SET checkpoint='broken'");
-            db.migrate().unwrap();
-            assert_eq!(checkpoint(&db)["writtenMessageIds"], json!(["new"]));
+            // 自動の再試行は読めない控えを残す（#2144 の保証）。専用の破棄の経路は、消せない時に読める控えを書く。
+            migrate_with_broken_checkpoint(&db);
         }
         execute(&db, "DROP TRIGGER refusal");
         db.migrate().unwrap();
@@ -127,6 +130,106 @@ fn 返答を空にしたら番号だけを控えて移行時に再試行する()
             &db,
             "SELECT checkpoint IS NULL FROM agent_runs"
         ));
+    }
+}
+
+fn migrate_with_broken_checkpoint(db: &Database) {
+    let readable = checkpoint(db);
+    execute(db, "UPDATE agent_runs SET checkpoint='broken'");
+    db.migrate().unwrap();
+    assert!(scalar::<bool>(
+        db,
+        "SELECT checkpoint='broken' FROM agent_runs"
+    ));
+    db.lock()
+        .unwrap()
+        .execute(
+            "UPDATE agent_runs SET checkpoint=?1",
+            [readable.to_string()],
+        )
+        .unwrap();
+}
+
+#[test]
+fn 読めない控えの再試行は起点の返答もほかの空行も残す() {
+    let db = history();
+    save_reply(&db, "s", "another", Some(run().run_id));
+    execute(
+        &db,
+        "DELETE FROM mastra_message_parts WHERE message_id IN ('new','another');
+         UPDATE chat_messages SET content='',metadata=NULL WHERE id IN ('new','another');
+         UPDATE agent_runs SET status='discarded',terminal_reason='discarded_by_author',
+            origin_assistant_message_id='new'",
+    );
+    let empty = "id IN ('new','another')";
+    let before = rows(&db, empty);
+    migrate_with_broken_checkpoint(&db);
+    assert_eq!(rows(&db, empty), before);
+    db.migrate().unwrap();
+    assert_eq!(rows(&db, empty), "[]");
+}
+
+fn fail_checkpoint_read(db: &Database, code: i32) {
+    use rusqlite::{ffi, functions::FunctionFlags, Error};
+    let conn = db.lock().unwrap();
+    // 控えの SELECT だけが読む列で SQLite にエラーを返す。書き込み先は通常の表のまま。
+    conn.create_scalar_function(
+        "fail_read",
+        1,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        move |_| Err::<String, _>(Error::SqliteFailure(ffi::Error::new(code), None)),
+    )
+    .unwrap();
+    conn.execute_batch(
+        "ALTER TABLE agent_runs RENAME COLUMN turn_id TO stored_turn;
+        ALTER TABLE agent_runs ADD COLUMN turn_id TEXT AS (fail_read(stored_turn)) VIRTUAL;",
+    )
+    .unwrap();
+    let error = conn
+        .query_row("SELECT turn_id FROM agent_runs", [], |_| Ok(()))
+        .unwrap_err();
+    assert_eq!(error.sqlite_error().unwrap().extended_code, code);
+}
+
+#[test]
+fn 控えの読み取りで取引が終了したら再試行も専用の破棄も書き込まない() {
+    for code in [rusqlite::ffi::SQLITE_IOERR, rusqlite::ffi::SQLITE_NOMEM] {
+        for (retry, has_reply) in [(true, true), (true, false), (false, true)] {
+            let db = history();
+            interrupt(&db);
+            execute(
+                &db,
+                "DELETE FROM mastra_message_parts WHERE message_id='new';
+                 UPDATE chat_messages SET content='',metadata=NULL WHERE id='new';
+                 UPDATE agent_runs SET updated_at='2000-01-01'",
+            );
+            if has_reply {
+                execute(
+                    &db,
+                    "UPDATE agent_runs SET origin_assistant_message_id='new'",
+                );
+            }
+            if retry {
+                execute(&db, "UPDATE agent_runs SET status='discarded',terminal_reason='discarded_by_author'");
+            }
+            let state = || {
+                scalar::<String>(&db,
+                "SELECT json_array(status,version,updated_at,checkpoint,checkpoint_step,checkpoint_digest)
+                 FROM agent_runs")
+            };
+            let before = state();
+            fail_checkpoint_read(&db, code);
+            let error = if retry {
+                immediate(&db, runs::retry_discarded).unwrap_err()
+            } else {
+                runs::discard_run_reply_only(&db, run().run_id, "owner", 1).unwrap_err()
+            };
+            assert_ne!(rows(&db, "id='new'"), "[]");
+            assert_eq!(state(), before);
+            assert_eq!(error.to_string(), "AGENT_RUN_CLEANUP_TRANSACTION_ENDED");
+        }
     }
 }
 

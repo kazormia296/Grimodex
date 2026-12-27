@@ -2,7 +2,7 @@
 use super::mastra_steps::{retain_message_ids, written_message_ids};
 use super::PARTIAL_REPLY_SQL;
 use crate::chat_observations::{delete_session_messages, purge_if_affected};
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
@@ -165,15 +165,10 @@ impl MemoryRun {
 }
 
 /// 回が書いた行のうち、本文と部品を空にして残っている行。
-struct EmptiedRows {
-    ids: Vec<String>,
-    reply_only: bool,
-}
-
-fn emptied_rows(tx: &Transaction<'_>, run: &MemoryRun) -> Result<Option<EmptiedRows>> {
-    let (ids, reply_only) = match written_message_ids(tx, &run.id) {
-        Some(ids) => (ids, false),
-        None => (run.reply_ids(tx)?, true),
+fn emptied_rows(tx: &Transaction<'_>, run: &MemoryRun) -> Result<Option<Vec<String>>> {
+    let Some(ids) = written_message_ids(tx, &run.id) else {
+        ensure!(!tx.is_autocommit(), "AGENT_RUN_CLEANUP_TRANSACTION_ENDED");
+        return Ok(None);
     };
     let mut pending = tx.prepare(
         "SELECT 1 FROM chat_messages m WHERE m.id=?1 AND m.session_id=?2 AND m.content=''
@@ -185,14 +180,7 @@ fn emptied_rows(tx: &Transaction<'_>, run: &MemoryRun) -> Result<Option<EmptiedR
             present.push(id);
         }
     }
-    // 控えが読めず、空にした返答も特定できなければ、控えを残して次回に回す。
-    if reply_only && present.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(EmptiedRows {
-        ids: present,
-        reply_only,
-    }))
+    Ok(Some(present))
 }
 
 fn pending_rows(tx: &Transaction<'_>) -> Result<Vec<(MemoryRun, Vec<String>)>> {
@@ -206,7 +194,7 @@ fn pending_rows(tx: &Transaction<'_>) -> Result<Vec<(MemoryRun, Vec<String>)>> {
     let mut rows = Vec::new();
     for run in runs {
         if let Some(present) = emptied_rows(tx, &run)? {
-            rows.push((run, present.ids));
+            rows.push((run, present));
         }
     }
     Ok(rows)
@@ -243,10 +231,7 @@ fn retry_run(tx: &Transaction<'_>, rowid: i64) -> Result<Option<&'static str>> {
     let Some(present) = emptied_rows(tx, &run)? else {
         return Ok(Some("unreadable_checkpoint"));
     };
-    if !present.ids.is_empty() && !try_delete(tx, &run.session, &present.ids)? {
-        if present.reply_only {
-            run.retry_reply(tx, present.ids)?;
-        }
+    if !present.is_empty() && !try_delete(tx, &run.session, &present)? {
         return Ok(Some("source_unlink_deferred"));
     }
     run.clear_checkpoint(tx)?;
@@ -270,13 +255,11 @@ pub(crate) fn retry_discarded(tx: &Transaction<'_>) -> Result<()> {
         let reason = match retry_run(tx, rowid) {
             Ok(reason) => reason,
             Err(error) if tx.is_autocommit() => return Err(error),
-            Err(error) => {
-                tx.execute_batch("ROLLBACK TO discarded_run")?;
-                Some(cleanup_failure_kind(&error))
-            }
+            Err(error) => Some(cleanup_failure_kind(&error)),
         };
         if let Some(reason) = reason {
-            // 削除の保留時は try_delete が削除だけを戻しており、返答番号の控えは残す。
+            // 取引が終了していればここで止まり、取引外では書かない。
+            tx.execute_batch("ROLLBACK TO discarded_run")?;
             tracing::warn!(rowid, reason, "discarded run cleanup deferred");
             // 同じ回だけで上限を使い続けないよう、残った回を後ろに回す。
             if tx.execute(
@@ -319,6 +302,7 @@ pub(super) fn finish(
         };
         return run.clean_listed(tx, ids, mode);
     }
+    ensure!(!tx.is_autocommit(), "AGENT_RUN_CLEANUP_TRANSACTION_ENDED");
     if reply_only {
         return run.clean_listed(tx, run.reply_ids(tx)?, Cleanup::DiscardReplyOnly { memory });
     }
@@ -472,9 +456,7 @@ pub(super) fn scrub_copy(tx: &Transaction<'_>) -> Result<CopyRows> {
         if row.get::<_, bool>(3)? {
             if let Some(ids) = written_message_ids(tx, &run.id) {
                 if run.clean_listed(tx, ids, Cleanup::Copy)? == Outcome::Retry {
-                    let ids = emptied_rows(tx, &run)?
-                        .map(|rows| rows.ids)
-                        .unwrap_or_default();
+                    let ids = emptied_rows(tx, &run)?.unwrap_or_default();
                     emptied.push((run.id, ids));
                 }
             } else {
