@@ -1,8 +1,7 @@
 /**
  * adapter の方針（Mastra 移行 MP-2）：対象 provider、usage の会計、stopReason の写像、再試行しない固定、error。
  *
- * - 対象は Anthropic・OpenAI・OpenRouter の 3 つ（U-6）。それ以外は明示のエラーで、
- *   turn 単位で legacy に落とす判断は呼び手（MP-3 の owner）が持つ。
+ * - 通常の turn と要約は 3 提供元。未配線の 1 往復だけ 7 提供元を扱う。
  * - 再試行しない（GDX-POLICY-001：副作用を盲目的に再試行しない）。
  */
 import type { AgentWireResponse } from "./agentWire.js";
@@ -112,7 +111,25 @@ export function isSupportedAgentProvider(
   return AGENT_SUPPORTED_PROVIDERS.some((name) => name === provider);
 }
 
-/** 対象外（ollama、openai-compatible、sakana、ai-novelist、cli、未解決の null）なら投げる。送信・audit の前に呼ぶ。 */
+const ROUND_TRIP_PROVIDERS = [
+  ...AGENT_SUPPORTED_PROVIDERS,
+  "ollama",
+  "openai-compatible",
+  "sakana",
+  "ai-novelist",
+] as const;
+export type RoundTripProvider = (typeof ROUND_TRIP_PROVIDERS)[number];
+
+export function assertRoundTripProvider(provider: unknown): RoundTripProvider {
+  const supported = ROUND_TRIP_PROVIDERS.find((name) => name === provider);
+  if (supported) return supported;
+  throw new AgentModelError(
+    "unsupported-provider",
+    `Mastra round trip does not support provider ${JSON.stringify(provider)}`,
+  );
+}
+
+/** 通常の turn と要約では送信・audit の前に対象外を拒否する。 */
 export function assertSupportedAgentProvider(
   provider: unknown,
 ): AgentSupportedProvider {
@@ -155,7 +172,7 @@ const nonNegative = (value: number | null | undefined): number | undefined =>
  *   `prompt_tokens` に含まれるかは未確認。Rust の試験データは含む形だが、実機では確かめていない）。台帳・audit は生の値を使う。
  */
 export function wireToAgentUsage(
-  provider: AgentSupportedProvider,
+  provider: RoundTripProvider,
   response: Pick<
     AgentWireResponse,
     "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens"

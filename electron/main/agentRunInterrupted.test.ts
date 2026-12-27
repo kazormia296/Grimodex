@@ -273,6 +273,123 @@ it("行の内容が読めない同じ会話の回には Native の参照を添�
   await expect(f.invoke()).resolves.toEqual(
     value("unavailable", { runId: view.runId, version: view.version }),
   );
+  await expect(f.close()).resolves.toEqual(value("unavailable"));
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+});
+
+it.each([
+  "未保存",
+  "起点なし",
+  "読取失敗",
+  "保存判定なし",
+  "再照合で未保存",
+  "再照合で失敗",
+])("控えが読めず依頼文が%sなら閉じない", async (kind) => {
+  const f = fixture(kind === "起点なし" ? { originUserMessageId: null } : {});
+  f.backend.agentRunReadResumeState.mockRejectedValue(
+    new Error("AGENT_RUN_CHECKPOINT_INVALID"),
+  );
+  const read = f.backend.agentRunReadTurnPersistence;
+  if (kind === "読取失敗") read.mockRejectedValue(new Error("read failed"));
+  if (kind === "保存判定なし") read.mockResolvedValue("{}");
+  if (kind.startsWith("再照合")) {
+    f.persistence(true);
+    await expect
+      .soft(f.invoke())
+      .resolves.toMatchObject(value("found", { canDiscardUnreadable: true }));
+    read.mockResolvedValueOnce(
+      JSON.stringify({
+        userMessageComplete: true,
+        assistantMessageComplete: false,
+        assistantContentPresent: false,
+      }),
+    );
+    if (kind === "再照合で失敗")
+      read.mockRejectedValue(new Error("read failed"));
+    else f.persistence(false);
+  } else {
+    await expect.soft(f.invoke()).resolves.toMatchObject(value("unavailable"));
+  }
+  await expect(f.close()).resolves.toEqual(value("unavailable"));
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+  expect(f.backend.agentRunFinishFinalizing).not.toHaveBeenCalled();
+});
+
+it("読めない回の破棄は参照を照合し本文のない専用結果を返す", async () => {
+  const f = fixture();
+  f.persistence(true);
+  f.backend.agentRunReadResumeState.mockRejectedValue(
+    new Error("AGENT_RUN_CHECKPOINT_INVALID"),
+  );
+  const response = await f.close();
+  expect(response).toEqual(value("discarded_unreadable"));
+  expect(f.backend.agentRunDiscard).toHaveBeenCalledExactlyOnceWith({
+    runId: view.runId,
+    version: view.version,
+    replyOnly: true,
+  });
+  expect(JSON.stringify(response)).not.toContain(user.content);
+});
+
+it("読めない回は履歴の切り直しで閉じない", async () => {
+  const f = fixture();
+  f.persistence(true);
+  f.backend.agentRunReadResumeState.mockRejectedValue(
+    new Error("AGENT_RUN_CHECKPOINT_INVALID"),
+  );
+  await expect(
+    f.close({ ...closeRequest, historyCutMessageId: user.id }),
+  ).resolves.toEqual(value("unavailable"));
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+});
+
+it.each([
+  { ownedByCaller: true },
+  { version: view.version + 1 },
+  { runId: view.turnId },
+])("読めない回の再照合で %o なら破棄しない", async (changes) => {
+  const f = fixture();
+  f.persistence(true);
+  f.backend.agentRunReadResumeState.mockRejectedValue(
+    new Error("AGENT_RUN_CHECKPOINT_INVALID"),
+  );
+  f.backend.agentRunGetRunView
+    .mockResolvedValueOnce(JSON.stringify(view))
+    .mockResolvedValue(JSON.stringify({ ...view, ...changes }));
+  await expect(f.close()).resolves.toEqual(value("conflict"));
+  expect(f.backend.agentRunReadResumeState).toHaveBeenCalledOnce();
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+});
+
+it("所有中の読めない回には破棄を提示しない", async () => {
+  const f = fixture({ ownedByCaller: true });
+  f.persistence(true);
+  f.backend.agentRunReadResumeState.mockRejectedValue(
+    new Error("AGENT_RUN_CHECKPOINT_INVALID"),
+  );
+  await expect(f.invoke()).resolves.toEqual(
+    value("unavailable", { runId: view.runId, version: view.version }),
+  );
+  await expect(f.close()).resolves.toEqual(value("conflict"));
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+});
+
+it("駆動中の読めない回は破棄しない", async () => {
+  const f = fixture();
+  f.persistence(true);
+  f.backend.agentRunReadResumeState.mockRejectedValue(
+    new Error("AGENT_RUN_CHECKPOINT_INVALID"),
+  );
+  const open = f.recorder.openInterruptedRun.bind(f.recorder);
+  vi.spyOn(f.recorder, "openInterruptedRun").mockImplementation(() => ({
+    ...open(),
+    isDriving: () => true,
+  }));
+  await expect(f.invoke()).resolves.toEqual(
+    value("unavailable", { runId: view.runId, version: view.version }),
+  );
+  await expect(f.close()).resolves.toEqual(value("conflict"));
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
 });
 
 it("会話の一致を確認できない場合は参照を返さない", async () => {
@@ -1180,7 +1297,41 @@ it.each([
   );
 });
 
-// 本文があるかもしれないのに起点を確かめられない行は、破棄の範囲を決めない。
+it.each([
+  {
+    ...checkpoint,
+    origin: { ...checkpoint.origin, user: { ...user, id: "other" } },
+  },
+  { ...checkpoint, route: null },
+  { ...checkpoint, v: "1" },
+])(
+  "控えの中身が不正なら、会話で依頼文を確認できた場合だけ破棄できる (%#)",
+  async (payload) => {
+    const f = fixture();
+    f.backend.agentRunReadResumeState.mockResolvedValue(
+      JSON.stringify({ ...f.readState, checkpoint: payload }),
+    );
+    const reference = { runId: view.runId, version: view.version };
+    await expect(f.invoke()).resolves.toEqual(value("unavailable", reference));
+    await expect(f.close()).resolves.toEqual(value("unavailable"));
+    expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+    f.persistence(true);
+    await expect(f.invoke()).resolves.toMatchObject(
+      value("found", {
+        ...reference,
+        canDiscardUnreadable: true,
+        contentAvailable: false,
+      }),
+    );
+    await expect(f.close()).resolves.toEqual(value("discarded_unreadable"));
+    expect(f.backend.agentRunDiscard).toHaveBeenCalledExactlyOnceWith({
+      ...reference,
+      replyOnly: true,
+    });
+  },
+);
+
+// 控えの起点も会話の依頼文も確かめられない場合は破棄しない。
 it.each([
   [
     "既知版で作者の起点 ID が違う",
@@ -1855,8 +2006,9 @@ it("同じ path の workspace を recorder が切り替えたら本文を読ま�
   expect(f.backend.agentRunReadResumeState).not.toHaveBeenCalled();
 });
 
-it("台帳の破損で起点を読めなければ再開不可と表示し保存計画も破棄も拒む", async () => {
+it("台帳の破損で起点を読めない回は返信だけを対象に破棄する", async () => {
   const f = fixture({ ledgerEntryCount: 1 });
+  f.persistence(true);
   f.backend.agentRunReadResumeState.mockRejectedValue(
     new Error("AGENT_RUN_CHECKPOINT_INVALID"),
   );
@@ -1864,14 +2016,19 @@ it("台帳の破損で起点を読めなければ再開不可と表示し保存�
     value("found", {
       phase: "not_resumable",
       contentAvailable: false,
+      canDiscardUnreadable: true,
       reason: { kind: "fixed", code: "checkpoint_invalid" },
     }),
   );
   await expect
     .soft(f.invoke(contentCommand, target))
     .resolves.toEqual(value("unavailable"));
-  await expect.soft(f.close()).resolves.toEqual(value("unavailable"));
-  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+  await expect(f.close()).resolves.toEqual(value("discarded_unreadable"));
+  expect(f.backend.agentRunDiscard).toHaveBeenCalledExactlyOnceWith({
+    runId: view.runId,
+    version: view.version,
+    replyOnly: true,
+  });
   expect(f.backend.agentRunFinishFinalizing).not.toHaveBeenCalled();
 });
 

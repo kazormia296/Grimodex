@@ -377,6 +377,30 @@ import {
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import * as projectApi from "@/features/project/api";
 const mockSendChatMessageStream = vi.mocked(chatApi.sendChatMessageStream);
+
+async function pastSceneHit(score: number) {
+  const { loadSceneContents } = await import("@/features/tree/api");
+  const sceneId = "other-scene";
+  const chunkText = "関連する過去の抜粋";
+  const content = JSON.stringify({
+    type: "doc",
+    content: [
+      { type: "paragraph", content: [{ type: "text", text: chunkText }] },
+    ],
+  });
+  vi.mocked(loadSceneContents).mockResolvedValueOnce(
+    new Map([[sceneId, content]]),
+  );
+  return {
+    sceneId,
+    sceneTitle: "過去シーン",
+    chunkText,
+    charStart: 0,
+    charEnd: [...chunkText].length,
+    score,
+    dialogueRatio: 0,
+  };
+}
 const mockListAiModels = vi.mocked(aiApi.listAiModels);
 const mockSendCodexAppTurn = vi.mocked(codexAppApi.sendCodexAppTurn);
 const mockAdvanceCodexHistoryRevision = vi.mocked(
@@ -11825,17 +11849,7 @@ describe("useChatStore", () => {
       vi.mocked(loadSceneContent).mockResolvedValue(
         "これは長いシーン本文" as never,
       );
-      mockSearch.mockResolvedValueOnce([
-        {
-          sceneId: "other-scene",
-          sceneTitle: "過去シーン",
-          chunkText: "関連する過去の抜粋",
-          charStart: 0,
-          charEnd: 10,
-          score: 0.9,
-          dialogueRatio: 0,
-        },
-      ] as never);
+      mockSearch.mockResolvedValueOnce([await pastSceneHit(0.9)]);
       mockBuildSystemPrompt.mockReturnValue({
         prompt: "COPY SYS",
         totalTokens: 1,
@@ -12876,17 +12890,7 @@ describe("useChatStore", () => {
         id: "scene-1",
         title: "テストシーン",
       } as never);
-      mockSearch.mockResolvedValueOnce([
-        {
-          sceneId: "other-scene",
-          sceneTitle: "過去シーン",
-          chunkText: "関連する過去の抜粋",
-          charStart: 0,
-          charEnd: 10,
-          score: 0.92,
-          dialogueRatio: 0,
-        },
-      ] as never);
+      mockSearch.mockResolvedValueOnce([await pastSceneHit(0.92)]);
       mockBuildSystemPrompt.mockReturnValue({
         prompt: "PREVIEW PROMPT",
         totalTokens: 7,

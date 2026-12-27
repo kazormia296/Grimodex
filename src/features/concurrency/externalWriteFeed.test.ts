@@ -213,6 +213,25 @@ describe("externalWriteFeed fan-out", () => {
     expect(h.notifyCodexRelationsChanged).toHaveBeenCalledWith("p1");
   });
 
+  it("無効になった tick では関係の読み直しを通知しない", async () => {
+    h.loadCodex.mockImplementationOnce(async () => {
+      stopExternalWriteFeed();
+    });
+
+    await processExternalEventsForTest(
+      [
+        ev({
+          domain: "codex",
+          opType: "relation.create",
+          entityType: "codex_relation",
+        }),
+      ],
+      "p1",
+    );
+
+    expect(h.notifyCodexRelationsChanged).not.toHaveBeenCalled();
+  });
+
   it("Codex の読込みに通知の有効性を渡す", async () => {
     await processExternalEventsForTest([ev({ domain: "codex" })], "p1");
     expect(h.loadCodex).toHaveBeenCalledWith({

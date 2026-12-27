@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { X } from "lucide-react";
 import { toast } from "sonner";
@@ -43,6 +43,7 @@ export function CodexTypedRelationsSection({
   const { t } = useTranslation();
   const entries = useCodexStore((s) => s.entries);
   const [relations, setRelations] = useState<CodexRelationRow[]>([]);
+  const reloadId = useRef(0);
 
   const [targetId, setTargetId] = useState("");
   const [direction, setDirection] = useState<"outgoing" | "incoming">(
@@ -54,8 +55,9 @@ export function CodexTypedRelationsSection({
   const [reviewOpen, setReviewOpen] = useState(false);
 
   const reload = useCallback(async () => {
+    const requestId = ++reloadId.current;
     const rows = await listCodexRelationsForEntry(entry.id);
-    setRelations(rows);
+    if (requestId === reloadId.current) setRelations(rows);
   }, [entry.id]);
 
   useEffect(() => {
