@@ -729,7 +729,7 @@ pub(crate) fn apply_patch(
             .count() as i64;
         anyhow::ensure!(
             existing_primary_count + added_primary_count <= 1,
-            "foreshadow aggregate has multiple primary payoffs"
+            "NEX_FORESHADOW_PRIMARY_PAYOFF_INVALID: foreshadow aggregate has multiple primary payoffs"
         );
     }
     validate_items(
