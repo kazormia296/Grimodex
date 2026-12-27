@@ -5,10 +5,9 @@ type DroppedItems = Extract<
   { readonly ok: true }
 >["drops"];
 
-/**
- * 画面で出す行。文そのものは持たず、i18n の鍵を持つ。
- * 文は表示する時に、その時の言語で `t(key)` して出す（言語を指定して先に引くと、
- * 英語の辞書が読み込まれていない時に日本語へ戻るため）。
+/*
+ * Row for display. Holds i18n keys, not texts; the text is looked up at render time
+ * in the current language.
  */
 export interface DroppedItemRow {
   readonly sceneName: string | null;
@@ -20,11 +19,10 @@ export interface DroppedItemRow {
 
 const KEY_PREFIX = "plotThread.reviewExtract.dropped";
 
-/**
- * 上流の理由を、画面の鍵へ写す。
- * 「同じ場面の参照を 1 つにまとめた」は duplicate-marker だけ。
- * empty-refs と create-new-existing-marker には、確認済みの専用の文が無いため、
- * 既存の「理由を確かめられませんでした」へ写す（専用の文が要るかは利用者に伺う）。
+/*
+ * Maps an upstream drop reason to a display key. Only duplicate-marker has its own text.
+ * empty-refs and create-new-existing-marker use the existing fallback key until a
+ * dedicated text is decided.
  */
 export function droppedReasonKey(
   reason: DroppedItems[number]["reason"],
