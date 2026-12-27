@@ -17,7 +17,7 @@
 
 ## 3. 判断案
 
-- **DR-MP9-1 保存境界（2026-12-27 決定）。** M turn では、main が保存応答の `saved.messages` で今回の SDK の user 行と返答の両方を ID で確認できたときだけ、完了結果の `memorySaved` を `true` にする。画面は `true` のときだけ完了時の行と prompt の保存を省く。印がない場合と `false` の場合は従来どおり画面が保存する。例外として、本体の保存に失敗した返答も画面が従来の会話履歴に残す。画面は `mastra_message_parts` を書かないため、この完了処理で返答が新しい記憶に入ることはない。従来の会話履歴の読み取りは変えない。
+- **DR-MP9-1 保存境界（2026-12-27 決定）。** M turn の `memorySaved` は、本体が今回の返答を保存したことだけを示す。main は保存応答の `saved.messages` で SDK の返答 ID を確認する。作者の行には画面の予約 ID を使う。画面は印が `true` でも同じ会話の user 行を予約 ID で確認し、なければ保存する。`true` のときだけ返答と prompt の保存を省く。印がない場合と `false` の場合は従来どおり画面が返答と prompt を保存する。本体の保存に失敗した返答も従来の会話履歴に残る。画面は `mastra_message_parts` を書かないため、この完了処理で返答が新しい記憶に入ることはない。
   - 旗 M を開ける前に、画面の予約 ID と DB の返答 ID の不一致を解消する。出典と削除に影響し得るため、必須とする。
 - **DR-MP9-3 検証。** M を閉じたまま入口 journey から最小の 2 turn 保存・再読込を試し、legacy の挙動を維持する。M は開かない。
 - **DR-MP9-4 要約。** M turn の要約は Mastra OM（`mastra_observational_memory`）に移し、観察・反映（reflection）で thread の記憶を更新する。OM の設定は MP-8 adapter の provider／model 設定に合わせ、現行の窓・予算制約内で扱う。同じ会話の旧要約を重ねて注入せず、作者向けの要約表示も OM の内容を元にする。M turn では要約の旧保存・読込を止め、記録先が Mastra に変わる。legacy は MP-14 まで従来どおり。

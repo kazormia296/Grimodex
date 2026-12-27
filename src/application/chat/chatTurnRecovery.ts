@@ -157,6 +157,7 @@ export function createTurnRecovery(input: {
     | "addMessage"
     | "generateSessionTitle"
     | "getSessionForProject"
+    | "listMessages"
     | "saveMessagePrompt"
     | "updateSessionTitleIfAutomatic"
   >;
@@ -799,17 +800,25 @@ export function createTurnRecovery(input: {
         turn.sessionId &&
         turn.lastMessage?.role === "assistant" &&
         (replacesAssistant || turn.hasMastraToolCalls || writeOnly);
-      const persistRows = shouldPersistChatTurnInRenderer(turn.memorySaved);
+      const persistReply = shouldPersistChatTurnInRenderer(turn.memorySaved);
       const retry = createRetryableCompletedTurnPersistence({
         persistUser: async () => {
-          if (!persistRows || !turn.sessionId) return;
-          await chatApi.addMessage(turn.sessionId, "user", content, {
-            id: userMessage.id,
-            createdAt: userMessage.createdAt,
-            recordTimelapse: false,
-            ...(turn.userMetadata ? { metadata: turn.userMetadata } : {}),
-          });
-          if (turn.promptSnapshot) {
+          if (!turn.sessionId) return;
+          // 印は返答だけのもの。本体が作った user 行は作成時刻が画面と異なる。
+          const userStored =
+            turn.memorySaved !== undefined &&
+            (await chatApi.listMessages(turn.sessionId)).some(
+              (row) => row.id === userMessage.id && row.role === "user",
+            );
+          if (!userStored) {
+            await chatApi.addMessage(turn.sessionId, "user", content, {
+              id: userMessage.id,
+              createdAt: userMessage.createdAt,
+              recordTimelapse: false,
+              ...(turn.userMetadata ? { metadata: turn.userMetadata } : {}),
+            });
+          }
+          if (persistReply && turn.promptSnapshot) {
             // Cache/plain のうち最後の Agent iteration が実際に送った
             // system representation を、user行の確定後に保存する。
             void chatApi
@@ -830,7 +839,7 @@ export function createTurnRecovery(input: {
               );
           }
         },
-        ...(persistRows && savesAssistant
+        ...(persistReply && savesAssistant
           ? {
               persistAssistant: async () => {
                 await turn.assistantRow.persist(

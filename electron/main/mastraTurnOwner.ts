@@ -3168,8 +3168,14 @@ export function createMastraTurnOwner(
             }
             turn.memorySaved = false;
             let saveThrew = false;
+            // splitMessages が確認した末尾の user だけを、画面の予約 ID で SDK に渡す。
+            const current = {
+              ...split.messages.at(-1)!,
+              id: request.userMessageId,
+            };
             const generation = runtime.runTurn({
               ...runtimeInput,
+              messages: [current],
               memory: {
                 backend: scopedBackend,
                 onSaveOutcome: ({ refusedNewMessages, failedMessages }) => {
