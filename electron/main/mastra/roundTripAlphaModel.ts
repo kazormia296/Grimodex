@@ -1,34 +1,16 @@
-import { createAgentLanguageModel } from "./agentLanguageModel.js";
-import {
-  AgentModelError,
-  assertSupportedAgentProvider,
-} from "./agentModelPolicy.js";
 import type { AgentAuditSink, AgentSend, AgentWireArgs } from "./agentWire.js";
+import {
+  createRoundTripLanguageModel,
+  type RoundTripOptions,
+  type RoundTripRequest,
+} from "./roundTripContextModel.js";
 
-type ChatOptions = Pick<
-  AgentWireArgs,
-  | "thinking"
-  | "effort"
-  | "reasoningEnabled"
-  | "reasoningEffort"
-  | "model"
-  | "provider"
-  | "apiVariant"
-  | "endpointId"
-  | "requestMaxOutputTokens"
-> &
-  Partial<
-    Pick<
-      AgentWireArgs,
-      "systemCacheSegments" | "systemVolatileTail" | "expectedOllamaEndpoint"
-    >
-  > & { streamId?: string };
+type ChatArgs = RoundTripOptions &
+  Pick<AgentWireArgs, "messages" | "auditContext">;
 
-type ChatArgs = ChatOptions & Pick<AgentWireArgs, "messages" | "auditContext">;
-
-/** 未配線。履歴は model の prompt、監査相関は begin の結果だけから受け取る。 */
+/** 未配線。元の履歴があるときは SDK による結合を送信に反映しない。 */
 export function createRoundTripAlphaModel(options: {
-  request: ChatOptions;
+  request: RoundTripOptions & Partial<Pick<RoundTripRequest, "messages">>;
   settingsProvider: string | null;
   audit: AgentAuditSink;
   send: (
@@ -37,63 +19,35 @@ export function createRoundTripAlphaModel(options: {
   ) => ReturnType<AgentSend>;
 }) {
   const { request } = options;
-  const provider = assertSupportedAgentProvider(
-    request.provider ?? options.settingsProvider,
-  );
-  let sent = false;
-  return createAgentLanguageModel({
-    originalTools: [],
-    audit: options.audit,
-    fixedRequestOptions: {
-      route: {
-        provider,
-        model: request.model,
-        apiVariant: request.apiVariant,
-        endpointId: request.endpointId,
-        expectedOllamaEndpoint: request.expectedOllamaEndpoint ?? null,
-        thinking: request.thinking,
-        effort: request.effort,
-        reasoningEnabled: request.reasoningEnabled,
-        reasoningEffort: request.reasoningEffort,
-        requestMaxOutputTokens: request.requestMaxOutputTokens,
-        webSearch: null,
-      },
-      systemCacheSegments: request.systemCacheSegments ?? null,
-      systemVolatileTail: request.systemVolatileTail ?? null,
-    },
-    assertSendAllowed() {
-      if (sent)
-        throw new AgentModelError("unsupported-request", "single call only");
-      sent = true;
-    },
+  return createRoundTripLanguageModel({
+    ...options,
     send(args, context) {
-      // 逐次・inline の提供元未指定と、単発・inline の key 不在を区別する。
+      const required = {
+        messages: args.messages,
+        provider: request.provider === null ? null : args.provider,
+        model: args.model,
+        endpointId: args.endpointId,
+        auditContext: args.auditContext,
+      };
+      const fields = {
+        ...required,
+        thinking: args.thinking,
+        effort: args.effort,
+        reasoningEnabled: args.reasoningEnabled,
+        reasoningEffort: args.reasoningEffort,
+        apiVariant: args.apiVariant,
+        systemCacheSegments: args.systemCacheSegments,
+        systemVolatileTail: args.systemVolatileTail,
+        expectedOllamaEndpoint: args.expectedOllamaEndpoint,
+        requestMaxOutputTokens: args.requestMaxOutputTokens,
+        streamId: request.streamId,
+      } satisfies ChatArgs;
+      // 元の key 順と省略を保つ。履歴と監査相関は呼び手の設定にない場合も必要。
+      const entries = Object.keys(request)
+        .filter((key): key is keyof typeof fields => Object.hasOwn(fields, key))
+        .map((key) => [key, fields[key]]);
       return options.send(
-        {
-          messages: args.messages,
-          thinking: args.thinking,
-          effort: args.effort,
-          reasoningEnabled: args.reasoningEnabled,
-          reasoningEffort: args.reasoningEffort,
-          provider: request.provider === null ? null : args.provider,
-          model: args.model,
-          apiVariant: args.apiVariant,
-          endpointId: args.endpointId,
-          ...("systemCacheSegments" in request && {
-            systemCacheSegments: args.systemCacheSegments,
-          }),
-          ...("systemVolatileTail" in request && {
-            systemVolatileTail: args.systemVolatileTail,
-          }),
-          ...("expectedOllamaEndpoint" in request && {
-            expectedOllamaEndpoint: args.expectedOllamaEndpoint,
-          }),
-          ...(args.requestMaxOutputTokens !== undefined && {
-            requestMaxOutputTokens: args.requestMaxOutputTokens,
-          }),
-          ...(request.streamId !== undefined && { streamId: request.streamId }),
-          auditContext: args.auditContext,
-        },
+        { ...Object.fromEntries(entries), ...required },
         context,
       );
     },

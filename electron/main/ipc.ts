@@ -45,7 +45,7 @@ import {
 import { classifyWorkspaceSwitchOutcome } from "./workspaceSwitchOutcome.js";
 import { classifyAiPolicy } from "../shared/aiPolicy/classifyAiPolicy.js";
 import { MAIN_READ_CALLER_TIMEOUT_MS } from "../shared/ipcCallerTimeouts.js";
-import { runNativeRead } from "./mastraRead/nativeCall.js";
+import { runNativeRead, type MainReadHooks } from "./mastraRead/nativeCall.js";
 import {
   hasMastraAgentTurnForbiddenKey,
   isMastraAgentTurnCommand,
@@ -313,8 +313,9 @@ export interface AgentAuthorityCapabilityGrant {
 const AGENT_AUTHORITY_CAPABILITY_TTL_MS = 5 * 60 * 1000;
 const agentAuthorityCapabilities = new Map<
   string,
-  AgentAuthorityCapabilityRecord
+  AgentAuthorityCapabilityRecord & { turnHooks?: MainReadHooks }
 >();
+const mastraOwners = new WeakMap<NapiBackendLike, MastraTurnOwner>();
 
 export const AGENT_TOOL_COMMANDS: Readonly<
   Record<string, { command: string; policy: AgentAuthorityPolicy }>
@@ -704,6 +705,18 @@ async function policyAllowsAgentTool(
   if (column === UNREADABLE_POLICY_ROW) return false;
   const { toggles } = classifyAiPolicy(column);
   return toggles[policy] && (!requireBodyWrite || toggles.bodyWrite);
+}
+
+function delegatedTurnIsLive(token: string): boolean {
+  const record = agentAuthorityCapabilities.get(token);
+  if (record?.issuer !== "mastra") return true;
+  if (!record.turnHooks?.assertLive) return false;
+  try {
+    record.turnHooks.assertLive();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Check the approved grant's axes from the same policy row, before one-shot consumption. */
@@ -1516,6 +1529,12 @@ export async function issueAgentAuthorityCapabilitiesForSender(
 
   pruneAgentAuthorityCapabilities();
   const issued = new Map<string, AgentAuthorityCapabilityGrant>();
+  // 同じ turnId の次の回ではなく、読取り前の発行元に検査を固定する。
+  const turnId = args.auditContext.operationId;
+  const turnHooks =
+    issuer === "mastra" && typeof turnId === "string"
+      ? mastraOwners.get(backend)?.readHooks(turnId)
+      : undefined;
   for (const block of responseBlocks(response)) {
     if (block.type !== "tool_use") continue;
     const toolCallId = block.id;
@@ -1575,8 +1594,17 @@ export async function issueAgentAuthorityCapabilitiesForSender(
     ) {
       continue;
     }
-    if (deferActivation) deferActivation(() => prepared.activate(ledgerCall));
-    else prepared.activate(ledgerCall);
+    const activate = () => {
+      prepared.activate(ledgerCall);
+      if (turnHooks && toolName === "apply_ai_tree_plan") {
+        const record = agentAuthorityCapabilities.get(
+          prepared.grant.capability,
+        );
+        if (record) record.turnHooks = turnHooks;
+      }
+    };
+    if (deferActivation) deferActivation(activate);
+    else activate();
     issued.set(toolCallId, prepared.grant);
   }
   if (issued.size === 0 || !isRecord(response)) return response;
@@ -2244,6 +2272,7 @@ export function registerIpcRouter(
 ): void {
   const legacyApprovalEnabled =
     agentApprovalWiring?.legacyApprovalEnabled === true;
+  if (backend && mastraTurnOwner) mastraOwners.set(backend, mastraTurnOwner);
   // 監視の登録が途中で投げた窓は、再読込を見落とし得るので、以後の承認も預からない。
   const unwatchableSenders = new WeakSet<object>();
   const agentLedgerSettle = legacyRunRecording.enabled
@@ -2428,16 +2457,22 @@ export function registerIpcRouter(
             profileEgress?.assertInvoke(cmd, { callerIdentity });
           },
         );
-        if (policy && (!(await policy) || !approvalOwnerIsCurrent())) {
-          // Revoke even if the policy read succeeded after its window or workspace ended.
+        if (policy) {
+          const token = isRecord(rawArgs.payload)
+            ? rawArgs.payload.agentAuthorityCapability
+            : undefined;
           if (
-            isRecord(rawArgs.payload) &&
-            typeof rawArgs.payload.agentAuthorityCapability === "string"
-          )
-            agentAuthorityCapabilities.delete(
-              rawArgs.payload.agentAuthorityCapability,
-            );
-          return { ok: false, error: "AGENT_TOOL_POLICY_DENIED" };
+            !(await policy) ||
+            !approvalOwnerIsCurrent() ||
+            (mastraTurnOwner &&
+              cmd === "ai_tree_plan_apply" &&
+              typeof token === "string" &&
+              !delegatedTurnIsLive(token))
+          ) {
+            if (typeof token === "string")
+              agentAuthorityCapabilities.delete(token);
+            return { ok: false, error: "AGENT_TOOL_POLICY_DENIED" };
+          }
         }
         const ledger = agentLedgerSettle?.beginInvoke(
           cmd,

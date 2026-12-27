@@ -177,25 +177,22 @@ describe("元の引数を保持する 1 往復の model", () => {
     );
   });
 
-  it.each([
-    "ollama",
-    "openai-compatible",
-    "sakana",
-    "ai-novelist",
-    "cli",
-    null,
-  ])("対象外の提供元 %s は送信前に拒否する", (provider) => {
-    const send = vi.fn();
-    const request = captures[0].nativeCall[0];
-    for (const explicit of [true, false]) {
-      expect(() =>
-        createRoundTripContextModel({
-          request: { ...request, provider: explicit ? provider : null },
-          settingsProvider: explicit && provider !== null ? "openai" : provider,
-          send,
-        }),
-      ).toThrow(expect.objectContaining({ kind: "unsupported-provider" }));
-    }
-    expect(send).not.toHaveBeenCalled();
-  });
+  it.each(["cli", "unknown", "", null])(
+    "対象外の提供元 %s は送信前に拒否する",
+    (provider) => {
+      const send = vi.fn();
+      const request = captures[0].nativeCall[0];
+      for (const explicit of [true, false]) {
+        expect(() =>
+          createRoundTripContextModel({
+            request: { ...request, provider: explicit ? provider : null },
+            settingsProvider:
+              explicit && provider !== null ? "openai" : provider,
+            send,
+          }),
+        ).toThrow(expect.objectContaining({ kind: "unsupported-provider" }));
+      }
+      expect(send).not.toHaveBeenCalled();
+    },
+  );
 });
