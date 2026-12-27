@@ -1731,19 +1731,21 @@ fn d4_apply_unquoted_scene_edit_keeps_token_fresh() {
 
     let assert_fresh = || {
         db.with_conn(|conn| {
-            let (tokens, freshness): (String, String) = conn.query_row(
-                "SELECT edge.read_set_json, f.evidence_freshness
+            let (tokens, edge_freshness, freshness): (String, String, String) = conn.query_row(
+                "SELECT edge.read_set_json, state.evidence_freshness, f.evidence_freshness
                    FROM narrative_proposal_applications a
                    JOIN narrative_proposals p ON p.id=a.proposal_id AND p.current_revision_id=a.revision_id
                    JOIN narrative_proposal_decisions d ON d.proposal_id=p.id AND d.revision_id=a.revision_id
                    JOIN narrative_dependency_edges edge ON edge.consumer_kind='application' AND edge.consumer_key=a.id
+                   JOIN narrative_dependency_edge_states state ON state.edge_id=edge.id
                    JOIN narrative_consumer_freshness f ON f.consumer_kind='application' AND f.consumer_key=a.id
                   WHERE p.id='prop' AND p.status='approved' AND a.revision_id=?1
                     AND d.decision='approved' AND d.actor_kind='human'
                     AND edge.source_object_identity='project:scene:a'",
                 [&revision_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
+            assert_eq!(edge_freshness, "fresh");
             assert_eq!(
                 serde_json::from_str::<Value>(&tokens)?,
                 json!([format!("v1@{NOW}")])
