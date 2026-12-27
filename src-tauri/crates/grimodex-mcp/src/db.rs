@@ -747,22 +747,41 @@ fn fts_tokens(raw: &str) -> impl Iterator<Item = &str> {
     raw.split_whitespace().filter(|t| t.chars().count() >= 3)
 }
 
-fn snippet_private_hit(raw: &str, query: &str, like_mode: bool) -> bool {
-    let query = query.trim_matches('%');
-    let tokens = if like_mode {
-        query.split_whitespace().collect::<Vec<_>>()
-    } else {
-        fts_tokens(query).collect::<Vec<_>>()
-    };
+// likeContains と同じく、SQLite の LIKE '%token%'（ESCAPE 指定なし）を
+// % で区切り、各部分を前から順に探す。NUL で切れたパターンには末尾の % がない。
+fn snippet_like_contains(text: &str, token: &str) -> bool {
+    let mut rest = text.split('\0').next().unwrap_or_default().chars();
+    let (pattern, anchored) = token
+        .split_once('\0')
+        .map_or((token, false), |(s, _)| (s, true));
+    let mut runs = pattern.split('%').peekable();
+    while let Some(run) = runs.next() {
+        loop {
+            let mut end = rest.clone();
+            let matched = run.chars().all(|pattern_char| {
+                end.next()
+                    .is_some_and(|ch| pattern_char == '_' || ch.eq_ignore_ascii_case(&pattern_char))
+            });
+            if matched && (!anchored || runs.peek().is_some() || end.as_str().is_empty()) {
+                rest = end;
+                break;
+            }
+            if rest.next().is_none() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn snippet_private_hit(raw: &str, query: &str) -> bool {
     crate::tools::snippets::snippet_mention_secrets(raw)
         .iter()
         .any(|secret| {
-            let folded = secret.to_lowercase();
-            tokens.iter().any(|token| {
-                let needle = token.to_lowercase();
-                let prefix = needle.chars().take(4).collect::<String>();
-                folded.contains(&needle)
-                    || (prefix.chars().count() >= 4 && folded.contains(&prefix))
+            query.split_whitespace().any(|token| {
+                let prefix = token.to_lowercase().chars().take(4).collect::<String>();
+                snippet_like_contains(secret, token)
+                    || (prefix.chars().count() >= 4 && secret.to_lowercase().contains(&prefix))
             })
         })
 }
@@ -785,11 +804,10 @@ fn register_snippet_search(conn: &Connection) -> rusqlite::Result<()> {
         let hit = fts_tokens(&query).any(|token| text.contains(&token.to_lowercase()));
         Ok(hit)
     })?;
-    conn.create_scalar_function("grimodex_snippet_private_hit", 3, flags, |ctx| {
+    conn.create_scalar_function("grimodex_snippet_private_hit", 2, flags, |ctx| {
         let raw = ctx.get::<String>(0)?;
         let query = ctx.get::<String>(1)?;
-        let like_mode = ctx.get::<bool>(2)?;
-        Ok(snippet_private_hit(&raw, &query, like_mode))
+        Ok(snippet_private_hit(&raw, &query))
     })
 }
 
@@ -911,13 +929,12 @@ pub fn search_fts(
     if scope == "all" || scope == "snippets" {
         register_snippet_search(conn)?;
         // 元の候補と順位を保ち、一覧と同じ本文・題・タグ名で絞ってから件数を決める。
-        let (source, candidate, order, pattern, term) = if use_like {
+        let (source, candidate, order, pattern) = if use_like {
             (
                 "snippets s",
                 "(s.title LIKE ?2 OR s.content LIKE ?2)",
                 "",
                 &like_pattern,
-                like_pattern.as_str(),
             )
         } else {
             (
@@ -925,12 +942,11 @@ pub fn search_fts(
                 "snippets_fts MATCH ?2",
                 "ORDER BY rank",
                 &match_expr,
-                query,
             )
         };
         let matches = |field: &str| {
             if use_like {
-                format!("{field} LIKE ?4")
+                format!("{field} LIKE ?2")
             } else {
                 format!("grimodex_snippet_fts_hit({field}, ?4)")
             }
@@ -949,10 +965,10 @@ pub fn search_fts(
                AND ({title} OR {body} OR EXISTS (
                  SELECT 1 FROM json_each(CASE WHEN json_valid(s.tags_cache) THEN s.tags_cache END) t
                  WHERE typeof(t.key) = 'integer' AND {tag}
-               ) OR NOT grimodex_snippet_private_hit(s.content, ?4, ?5))
+               ) OR NOT grimodex_snippet_private_hit(s.content, ?4))
              {order} LIMIT ?3"
         ))?;
-        let rows = stmt.query_map(params![project_id, pattern, lim, term, use_like], |row| {
+        let rows = stmt.query_map(params![project_id, pattern, lim, query], |row| {
             Ok(SearchResult {
                 source_type: "snippet".to_string(),
                 id: row.get(0)?,
@@ -5166,11 +5182,59 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn snippet_like_contains_agrees_with_sqlite() {
+        let conn = Connection::open_in_memory().unwrap();
+        for (text, token) in [
+            ("a😀B", "A_b"),
+            ("a\nb", "a_b"),
+            ("ab", "a_b"),
+            ("a😀bc", "a%_c"),
+            ("abc", "ab%bc"),
+            ("É", "é"),
+            (r"a\b", r"\_"),
+            ("_", r"\_"),
+            ("ab\0c", "c"),
+            ("xab", "ab\0ignored"),
+            ("xabx", "ab\0ignored"),
+        ] {
+            let pattern = format!("%{token}%");
+            let hit: bool = conn
+                .query_row("SELECT ?1 LIKE ?2", [text, &pattern], |row| row.get(0))
+                .unwrap();
+            assert_eq!(snippet_like_contains(text, token), hit, "{pattern:?}");
+        }
+    }
+
+    #[test]
+    fn search_snippets_matches_private_mentions_like_sqlite() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        let raw = r#"<span data-type="mention" data-id="h" data-label="旧名札">@旧名札</span>"#;
+        conn.execute(
+            "INSERT INTO snippets (id, project_id, title, content) VALUES ('sn', 'p1', '題', ?1)",
+            [format!("<p>{raw}</p>")],
+        )
+        .unwrap();
+        for (query, matches) in [
+            ("旧_", true),
+            ("_札", true),
+            ("旧%", true),
+            ("%札", true),
+            ("闇_", false),
+            (r"\_", false),
+        ] {
+            let hits = search_fts(&conn, "p1", query, "snippets", 10).unwrap();
+            assert!(hits.is_empty(), "{query}");
+            assert_eq!(snippet_private_hit(raw, query), matches, "{query}");
+        }
+    }
+
+    #[test]
     fn snippet_private_hit_checks_substrings_and_four_character_prefixes() {
         let raw = r#"<span data-type="mention" data-id="h">needle-tail</span>"#;
-        assert!(snippet_private_hit(raw, "needless", false));
-        assert!(snippet_private_hit(raw, "%needless%", true));
-        assert!(snippet_private_hit(raw, "nee", false));
+        assert!(snippet_private_hit(raw, "needless"));
+        assert!(snippet_private_hit(raw, "n%il"));
+        assert!(snippet_private_hit(raw, "nee"));
     }
 
     #[test]

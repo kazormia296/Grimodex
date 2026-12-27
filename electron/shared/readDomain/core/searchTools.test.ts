@@ -458,6 +458,29 @@ describe("search_snippets", () => {
     },
   );
 
+  it.each([
+    ["旧_", true],
+    ["_札", true],
+    ["旧%", true],
+    ["%札", true],
+    ["闇_", false],
+    ["\\_", false],
+  ] as const)(
+    "非表示の言及だけを含む候補を LIKE で照合する: %s",
+    async (query, matches) => {
+      const raw =
+        '<p><span data-type="mention" data-id="h" data-label="旧名札">@旧名札</span></p>';
+      const { executors } = makeCtx({
+        answers: { snippets: [["sn", "題", null, raw]] },
+      });
+      // SQL で候補にならない語も渡して、後段の照合だけを確かめる。
+      const result = await executors.search_snippets({ query });
+      expect(result.content).toEqual(
+        matches ? [] : [{ id: "sn", title: "題", tags: [], preview: "" }],
+      );
+    },
+  );
+
   it("候補を可視文字、非表示語の先頭4字、FTS差分の順で照合する", async () => {
     const rows = [
       [
