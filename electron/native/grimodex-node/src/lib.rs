@@ -6013,6 +6013,7 @@ impl NativeAiEffectiveRequestConfiguration {
                 .map(str::to_string);
         let fusion = if matches!(params.provider, grimodex_ai::AiProvider::OpenRouter)
             && params.model == "openrouter/fusion"
+            && params.fusion.is_some()
         {
             let enabled = params.fusion.is_some_and(|fusion| fusion.enabled);
             let analysis_models = if enabled {
@@ -6480,6 +6481,28 @@ fn sanitize_native_ai_diagnostic(error: &anyhow::Error) -> String {
 
 fn native_ai_error_to_napi(error: anyhow::Error) -> Error {
     Error::from_reason(sanitize_native_ai_diagnostic(&error))
+}
+
+const CONNECTION_TEST_PATH: &str = "ai_connection_test";
+
+fn configure_single_shot(path: &str, params: &mut grimodex_ai::ChatParams<'_>) -> bool {
+    if path != CONNECTION_TEST_PATH {
+        return false;
+    }
+    grimodex_ai::configure_connection_test(params);
+    true
+}
+
+// 接続確認では指定した提供元を設定に反映してから variant を解決する。
+fn connection_settings(
+    mut settings: grimodex_ai::AiSettings,
+    provider: grimodex_ai::AiProvider,
+    model: String,
+    endpoint_id: Option<&str>,
+) -> grimodex_ai::AiSettings {
+    settings.provider = provider;
+    settings.model = model;
+    grimodex_ai::apply_provider_override(settings, None, None, endpoint_id)
 }
 
 /// `send_chat_message` / `send_chat_message_stream` の FE 引数 (camelCase)。
@@ -18296,12 +18319,23 @@ impl Backend {
             pin_chat_audit_workspace(&self.state, &audit_context).map_err(app_err_to_napi)?;
         let settings: grimodex_ai::AiSettings =
             from_wire("settings", settings).map_err(app_err_to_napi)?;
-        let settings_for_call = grimodex_ai::apply_provider_override(
-            settings,
-            req.model.as_deref(),
-            req.provider,
-            req.endpoint_id.as_deref(),
-        );
+        let settings_for_call = if audit_context.path_id == CONNECTION_TEST_PATH {
+            connection_settings(
+                settings,
+                req.provider
+                    .ok_or_else(|| Error::from_reason("missing provider"))?,
+                req.model
+                    .ok_or_else(|| Error::from_reason("missing model"))?,
+                req.endpoint_id.as_deref(),
+            )
+        } else {
+            grimodex_ai::apply_provider_override(
+                settings,
+                req.model.as_deref(),
+                req.provider,
+                req.endpoint_id.as_deref(),
+            )
+        };
         grimodex_ai::validate_expected_ollama_endpoint(
             &settings_for_call.provider,
             &settings_for_call.ollama_endpoint,
@@ -18364,6 +18398,7 @@ impl Backend {
             None,
         );
         params.request_max_output_tokens = req.request_max_output_tokens;
+        let connection_test = configure_single_shot(&audit_context.path_id, &mut params);
         attach_native_ai_http_observer(
             &mut params,
             &settings_for_call,
@@ -18385,6 +18420,8 @@ impl Backend {
                     _ = changes.changed() => anyhow::bail!("MASTRA_MEMORY_CONSENT_REQUIRED"),
                     response = grimodex_ai::send_background_memory_chat(&params, &msgs) => response,
                 }
+            } else if connection_test {
+                grimodex_ai::send_connection_chat(&params, &msgs).await
             } else {
                 grimodex_ai::send_chat(&params, &msgs).await
             }
@@ -18794,8 +18831,7 @@ impl Backend {
             .map_err(|e| Error::from_reason(format!("failed to serialize AI models: {e}")))
     }
 
-    /// 最小リクエストでAI接続を確認する。variant解決はテスト対象providerを設定へ
-    /// 反映してから行い、OpenAI互換endpointの既定variantを正しく選ぶ。
+    /// 旧 N-API との互換用に一版だけ保持。製品の接続確認は Main から send_chat_message を使う。
     #[napi]
     pub async fn test_ai_connection(
         &self,
@@ -18808,15 +18844,12 @@ impl Backend {
         let audit_context = req.audit_context.clone();
         let audit_workspace =
             pin_native_ai_audit_workspace(&self.state, &audit_context).map_err(app_err_to_napi)?;
-        let mut settings: grimodex_ai::AiSettings =
-            from_wire("settings", settings).map_err(app_err_to_napi)?;
-        settings.provider = req.provider.clone();
-        settings.model = req.model.clone();
-        if let Some(endpoint_id) = req.endpoint_id.as_deref().filter(|id| !id.is_empty()) {
-            if settings.has_openai_compatible_endpoint(endpoint_id) {
-                settings.active_openai_compatible_endpoint_id = Some(endpoint_id.to_string());
-            }
-        }
+        let settings = connection_settings(
+            from_wire("settings", settings).map_err(app_err_to_napi)?,
+            req.provider.clone(),
+            req.model.clone(),
+            req.endpoint_id.as_deref(),
+        );
         let variant =
             grimodex_ai::resolve_api_variant(req.api_variant.as_deref(), &settings, &req.model);
         let route = NativeAiHttpAuditRoute {
@@ -18923,6 +18956,77 @@ mod native_ai_http_audit_tests {
             extra_body: None,
             openrouter_provider_pin: None,
             fusion: None,
+        }
+    }
+
+    #[test]
+    fn connection_test_keeps_the_selected_variant_and_endpoint() {
+        let mut settings = grimodex_ai::AiSettings {
+            model_api_variant: Some("responses".into()),
+            ..Default::default()
+        };
+        settings.openai_compatible_endpoints = serde_json::from_value(serde_json::json!([
+            {"id":"first", "label":"First", "baseUrl":"http://127.0.0.1:1"},
+            {"id":"other", "label":"Other", "baseUrl":"http://127.0.0.1:2", "apiVariant":"v1"}
+        ]))
+        .unwrap();
+        settings.active_openai_compatible_endpoint_id = Some("first".into());
+        let openai = connection_settings(
+            settings,
+            grimodex_ai::AiProvider::OpenAI,
+            "probe".into(),
+            None,
+        );
+        assert_eq!(
+            grimodex_ai::resolve_api_variant(None, &openai, &openai.model).as_deref(),
+            Some("responses")
+        );
+        let compatible = connection_settings(
+            openai,
+            grimodex_ai::AiProvider::OpenaiCompatible,
+            "probe".into(),
+            Some("other"),
+        );
+        assert_eq!(
+            compatible.endpoints().openai_compat_custom,
+            "http://127.0.0.1:2"
+        );
+        assert_eq!(
+            grimodex_ai::resolve_api_variant(None, &compatible, &compatible.model).as_deref(),
+            Some("v1")
+        );
+    }
+
+    #[test]
+    fn connection_test_only_disables_ai_novelist_retry_for_its_audit_path() {
+        let settings = grimodex_ai::AiSettings {
+            provider: grimodex_ai::AiProvider::AiNovelist,
+            model: "spiko".into(),
+            ..Default::default()
+        };
+        for (path, retry) in [("ai_connection_test", false), ("chat_nonstream", true)] {
+            let mut params = grimodex_ai::build_chat_params(
+                &settings,
+                "fixture",
+                Some(serde_json::json!({"multilingualmode":true})),
+                grimodex_ai::should_retry_429(&settings),
+                grimodex_ai::AiNovelistMode::Chat,
+                Some("legacy".into()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            params.request_max_output_tokens = Some(32);
+            let probe = configure_single_shot(path, &mut params);
+            assert_eq!(probe, !retry);
+            let audit = NativeAiEffectiveRequestConfiguration::from_params(&params);
+            assert_eq!(audit.retry_429, retry);
+            assert_eq!(audit.extra_body.is_some(), retry);
+            assert_eq!(audit.request_max_output_tokens, 32);
         }
     }
 

@@ -2403,6 +2403,7 @@ async fn send_chat_ainoverist(
     client: &reqwest::Client,
     params: &ChatParams<'_>,
     messages: &[(&str, &str)],
+    connection_test: bool,
 ) -> anyhow::Result<ChatResponse> {
     let url = params.provider.base_url(params.endpoints);
     if url.is_empty() {
@@ -2410,6 +2411,28 @@ async fn send_chat_ainoverist(
             "AI のべりすと: base URL が設定されていません"
         ));
     }
+    let result = post_ainoverist_chat(client.post(url), params, messages).await?;
+    let response = parse_ainoverist_response(&result);
+    if connection_test {
+        let text = response.ok().and_then(|response| {
+            response.blocks.into_iter().find_map(|block| match block {
+                ResponseBlock::Text { content } => Some(content),
+                _ => None,
+            })
+        });
+        return Ok(connection_reply(
+            text.as_deref()
+                .unwrap_or("Connection successful (empty response)"),
+        ));
+    }
+    response
+}
+
+async fn post_ainoverist_chat(
+    request: reqwest::RequestBuilder,
+    params: &ChatParams<'_>,
+    messages: &[(&str, &str)],
+) -> anyhow::Result<serde_json::Value> {
     let mut body = match params.ai_novelist_mode {
         AiNovelistMode::Chat => {
             build_ainoverist_chat_body(params.model, messages, &params.extra_body)
@@ -2424,8 +2447,7 @@ async fn send_chat_ainoverist(
     };
     body[key] = serde_json::json!(effective_request_max_output_tokens(params));
 
-    let req = client
-        .post(&url)
+    let req = request
         .header("content-type", "application/json")
         .header("Authorization", format!("Bearer {}", params.api_key))
         .json(&body);
@@ -2438,8 +2460,7 @@ async fn send_chat_ainoverist(
     )
     .await?
     .error_for_status()?;
-    let result: serde_json::Value = resp.json().await?;
-    parse_ainoverist_response(&result)
+    Ok(resp.json().await?)
 }
 
 /// `<think>…</think>` ブロックをすべて除去して前後の空白をトリムする。
@@ -3021,7 +3042,43 @@ pub async fn send_chat(
     messages: &[(&str, &str)],
 ) -> anyhow::Result<ChatResponse> {
     let client = ai_http_client()?;
-    send_chat_using(&client, params, messages).await
+    send_chat_using(&client, params, messages, false).await
+}
+
+/// 接続テストでは通常の会話用の設定を送らない。監査の取り付け前に適用する。
+pub fn configure_connection_test(params: &mut ChatParams<'_>) {
+    params.retry_429 = false;
+    params.extra_body = None;
+    params.openrouter_provider_pin = None;
+    params.fusion = None;
+    params.resolved_tool_protocol = ResolvedToolProtocol::Native;
+}
+
+pub async fn send_connection_chat(
+    params: &ChatParams<'_>,
+    messages: &[(&str, &str)],
+) -> anyhow::Result<ChatResponse> {
+    anyhow::ensure!(
+        !params.retry_429 && matches!(messages, [("user", _)]),
+        "invalid connection test"
+    );
+    send_chat_using(&ai_http_client()?, params, messages, true).await
+}
+
+// 接続確認は HTTP 成功かつ JSON なら本文がなくても成功。Responses は専用の判定を使う。
+fn connection_reply(text: &str) -> ChatResponse {
+    ChatResponse {
+        blocks: vec![ResponseBlock::Text {
+            content: text.to_owned(),
+        }],
+        stop_reason: "end_turn".into(),
+        input_tokens: None,
+        output_tokens: None,
+        cache_read_tokens: None,
+        cache_write_tokens: None,
+        citations: Vec::new(),
+        cost: None,
+    }
 }
 
 /// Background memory may contact only the disclosed endpoint and may submit
@@ -3036,19 +3093,20 @@ pub async fn send_background_memory_chat(
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .build()?;
-    send_chat_using(&client, params, messages).await
+    send_chat_using(&client, params, messages, false).await
 }
 
 async fn send_chat_using(
     client: &reqwest::Client,
     params: &ChatParams<'_>,
     messages: &[(&str, &str)],
+    connection_test: bool,
 ) -> anyhow::Result<ChatResponse> {
     log_ai_route("send_chat", params, 0);
 
     // AI のべりすと legacy は独自フォーマット。v1 は OpenAI 互換分岐へ合流。
     if matches!(params.provider, AiProvider::AiNovelist) && !is_ainoverist_v1(params) {
-        return send_chat_ainoverist(client, params, messages).await;
+        return send_chat_ainoverist(client, params, messages, connection_test).await;
     }
 
     // OpenAI Responses API (/v1/responses) 経路。OpenAI 直 / 互換 gateway で
@@ -3071,6 +3129,13 @@ async fn send_chat_using(
             )
             .await?;
             let result: serde_json::Value = resp.json().await?;
+            if connection_test {
+                return Ok(connection_reply(
+                    result["content"][0]["text"]
+                        .as_str()
+                        .unwrap_or("Connection successful"),
+                ));
+            }
             parse_anthropic_response(&result)
         }
         _ => {
@@ -3123,6 +3188,13 @@ async fn send_chat_using(
             .await?
             .error_for_status()?;
             let result: serde_json::Value = resp.json().await?;
+            if connection_test {
+                return Ok(connection_reply(
+                    result["choices"][0]["message"]["content"]
+                        .as_str()
+                        .unwrap_or("Connection successful"),
+                ));
+            }
             // 非 tools chat: ToolUse は生成しない (allowed 空)。Hermes 時のみ本文タグを strip。
             parse_openai_response(
                 &result,
@@ -5049,7 +5121,7 @@ pub async fn send_chat_stream(
         }
         let response = tokio::select! {
             biased;
-            response = send_chat_ainoverist(&client, params, messages) => response?,
+            response = send_chat_ainoverist(&client, params, messages, false) => response?,
             _ = wait_for_stream_abort(abort_flag.as_ref()) => {
                 emit_stopped();
                 return Ok(());
@@ -9754,6 +9826,122 @@ mod tests {
         fn attempt_finished(&self, attempt: &HttpAttemptFinished) -> anyhow::Result<()> {
             self.recording.attempt_finished(attempt)
         }
+    }
+
+    #[tokio::test]
+    async fn connection_test_ai_novelist_sends_once_on_429() -> anyhow::Result<()> {
+        let settings = AiSettings {
+            provider: AiProvider::AiNovelist,
+            model: "spiko".into(),
+            ..Default::default()
+        };
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        for probe in [true, false] {
+            let mut params = build_chat_params(
+                &settings,
+                "fixture",
+                None,
+                should_retry_429(&settings),
+                AiNovelistMode::Chat,
+                Some("legacy".into()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            if probe {
+                configure_connection_test(&mut params);
+            }
+            let observer = Arc::new(RecordingHttpRetryObserver::default());
+            params.http_retry_observer = Some(observer.clone());
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+            let request = client.post(format!("http://{}", listener.local_addr()?));
+            let server = async {
+                for _ in 0..if probe { 1 } else { 4 } {
+                    let (mut socket, _) = listener.accept().await?;
+                    read_test_http_request(&mut socket).await?;
+                    write_test_http_response(
+                        &mut socket,
+                        "429 Too Many Requests",
+                        &[("Retry-After", "0")],
+                        "{}",
+                    )
+                    .await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let messages = [("user", "probe")];
+            let send = post_ainoverist_chat(request, &params, &messages);
+            let (result, served) =
+                tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(send, server) })
+                    .await?;
+            served?;
+            assert!(result.unwrap_err().to_string().contains("429"));
+            assert_eq!(
+                observer.started_snapshot()?.len(),
+                if probe { 1 } else { 4 }
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn connection_test_accepts_json_except_responses_error() -> anyhow::Result<()> {
+        for (variant, body, success) in [
+            (None, "{}", true),
+            (None, "not-json", false),
+            (Some("responses"), "{}", true),
+            (Some("responses"), r#"{"error":{"message":"busy"}}"#, false),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+            let mut settings = AiSettings {
+                provider: AiProvider::OpenaiCompatible,
+                ..Default::default()
+            };
+            settings.openai_compatible.base_url = format!("http://{}/v1", listener.local_addr()?);
+            let mut params = build_chat_params(
+                &settings,
+                "",
+                None,
+                false,
+                AiNovelistMode::Chat,
+                variant.map(str::to_owned),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            configure_connection_test(&mut params);
+            let server = async {
+                let (mut socket, _) = listener.accept().await?;
+                let (path, _) = read_test_http_request(&mut socket).await?;
+                assert_eq!(
+                    path,
+                    if variant.is_some() {
+                        "/v1/responses"
+                    } else {
+                        "/v1/chat/completions"
+                    }
+                );
+                write_test_http_response(&mut socket, "200 OK", &[], body).await
+            };
+            let send = send_connection_chat(&params, &[("user", "probe")]);
+            let (result, served) =
+                tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(send, server) })
+                    .await?;
+            served?;
+            assert_eq!(result.is_ok(), success);
+            if !success && variant.is_some() {
+                assert_eq!(result.unwrap_err().to_string(), "Responses API error: busy");
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

@@ -36,6 +36,10 @@ import {
 import type { LegacyAgentApprovalHold } from "./agentApprovalLegacyHold.js";
 import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
 import { isMastraRunRegistered } from "./mastraRunRegistry.js";
+import {
+  connectionTestBackend,
+  isConnectionTest,
+} from "./mastraConnectionTest.js";
 import type { AgentRunLifecycle } from "./agentRunLifecycleRoute.js";
 import {
   createAgentRunSwitchCoordinator,
@@ -2367,6 +2371,12 @@ export function registerIpcRouter(
             error: "IPC_INVALID_REQUEST: command name must be a string",
           };
         }
+        if (cmd === "send_chat_message" && isConnectionTest(args)) {
+          return {
+            ok: false,
+            error: "AI_CONNECTION_TEST_MAIN_TRANSPORT_REQUIRED",
+          };
+        }
         // Background memory transport is Main-owned. The same Native transport
         // remains available to Main's model adapter through dispatchInvoke.
         if (
@@ -2697,7 +2707,12 @@ export function registerIpcRouter(
             // 台帳の有無や分岐によらず、Native の直前で確かめる。
             assertStillApproved();
             return await dispatchInvoke(cmd, args, {
-              backend: sceneWrite ? sceneWrite.wrap(backend) : backend,
+              backend:
+                cmd === "test_ai_connection" && backend
+                  ? connectionTestBackend(backend)
+                  : sceneWrite
+                    ? sceneWrite.wrap(backend)
+                    : backend,
               shell: {
                 ...buildShellCommandHandlers(win),
                 ...injectedHandlers,

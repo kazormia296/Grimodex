@@ -23,7 +23,10 @@ import { createRequire } from "node:module";
 import path from "node:path";
 
 import { applyMastraEnvPin } from "./mastraEnv.js";
-import type { MastraAgentRuntimeModule } from "./mastra/agentRuntime.js";
+import type {
+  generateConnectionTest,
+  MastraAgentRuntimeModule,
+} from "./mastra/agentRuntime.js";
 
 /** The third bundle's file name, next to main.cjs. */
 const BUNDLE_FILE = "mastra-agent.cjs";
@@ -69,6 +72,34 @@ function isRuntimeModule(value: unknown): value is MastraAgentRuntimeModule {
   );
 }
 
+function readBundle(
+  options: Omit<MastraAgentLoaderOptions, "isOpen">,
+): unknown {
+  (options.applyEnv ?? applyMastraEnvPin)();
+  const file = path.join(options.bundleDir ?? __dirname, BUNDLE_FILE);
+  const read = options.requireModule ?? createRequire(__filename);
+  return read(file);
+}
+
+// 接続テスト専用。Agent turn の gate や runtime 本体を呼び手に公開しない。
+export const runMastraConnectionTest: typeof generateConnectionTest = (
+  provider,
+  send,
+) => {
+  const bundle = readBundle({});
+  if (
+    !isRuntimeModule(bundle) ||
+    !("generateConnectionTest" in bundle) ||
+    typeof bundle.generateConnectionTest !== "function"
+  ) {
+    throw new MastraAgentLoadError(
+      "invalid-module",
+      "missing connection test model",
+    );
+  }
+  return bundle.generateConnectionTest(provider, send);
+};
+
 export function createMastraAgentLoader(
   options: MastraAgentLoaderOptions,
 ): MastraAgentLoader {
@@ -86,12 +117,7 @@ export function createMastraAgentLoader(
     }
     try {
       // Immediately before the load, never earlier (DR-MP3-9, DR-MP3-16).
-      (options.applyEnv ?? applyMastraEnvPin)();
-      const file = path.join(options.bundleDir ?? __dirname, BUNDLE_FILE);
-      const read =
-        options.requireModule ??
-        ((target: string): unknown => createRequire(__filename)(target));
-      const loadedModule = read(file);
+      const loadedModule = readBundle(options);
       if (!isRuntimeModule(loadedModule)) {
         throw new MastraAgentLoadError(
           "invalid-module",
