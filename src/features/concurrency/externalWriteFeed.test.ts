@@ -6,6 +6,7 @@ import { HISTORY_DROPPED_TOAST_ID } from "./notifyHistoryDropped";
 const h = vi.hoisted(() => ({
   reloadTree: vi.fn().mockResolvedValue(undefined),
   loadCodex: vi.fn().mockResolvedValue(undefined),
+  notifyCodexRelationsChanged: vi.fn(),
   loadSnippets: vi.fn().mockResolvedValue(undefined),
   loadForeshadows: vi.fn().mockResolvedValue(undefined),
   bumpChronicle: vi.fn(),
@@ -50,6 +51,10 @@ vi.mock("@/features/tree/treeStore", () => ({
       nodes: [{ id: "scene-file", sourceUri: "external-root://root/a.md" }],
     }),
   },
+}));
+
+vi.mock("@/features/codex/codexRelationEvents", () => ({
+  notifyCodexRelationsChanged: h.notifyCodexRelationsChanged,
 }));
 
 vi.mock("@/features/codex/codexStore", () => ({
@@ -174,6 +179,7 @@ describe("externalWriteFeed fan-out", () => {
     });
     h.reloadTree.mockClear();
     h.loadCodex.mockClear();
+    h.notifyCodexRelationsChanged.mockClear();
     h.loadSnippets.mockClear();
     h.loadForeshadows.mockClear();
     h.bumpChronicle.mockClear();
@@ -189,6 +195,22 @@ describe("externalWriteFeed fan-out", () => {
   it("reloads codex store on codex domain events", async () => {
     await processExternalEventsForTest([ev({ domain: "codex" })], "p1");
     expect(h.loadCodex).toHaveBeenCalledTimes(1);
+  });
+
+  it("notifies relation reload for codex relation change rows", async () => {
+    await processExternalEventsForTest(
+      [
+        ev({
+          domain: "codex",
+          opType: "relation.create",
+          entityType: "codex_relation",
+        }),
+      ],
+      "p1",
+    );
+    expect(h.loadCodex).toHaveBeenCalledOnce();
+    expect(h.notifyCodexRelationsChanged).toHaveBeenCalledOnce();
+    expect(h.notifyCodexRelationsChanged).toHaveBeenCalledWith("p1");
   });
 
   it("Codex の読込みに通知の有効性を渡す", async () => {

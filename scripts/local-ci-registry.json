@@ -171,6 +171,7 @@
           "command": "pnpm",
           "args": ["exec", "tsc", "--noEmit"],
           "id": "frontend.typecheck",
+          "env": { "NODE_OPTIONS": "--max-old-space-size=6144" },
           "after": ["bootstrap.workspace-build"]
         },
         {
