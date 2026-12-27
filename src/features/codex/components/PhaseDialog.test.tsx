@@ -2,6 +2,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { PhaseDialog } from "./PhaseDialog";
+import { readUiState } from "@/help/uiState";
 
 const mockCreatePhase = vi.fn().mockResolvedValue(undefined);
 const mockUpdatePhase = vi.fn().mockResolvedValue({});
@@ -54,7 +55,10 @@ describe("PhaseDialog: AI 露出設定が主役化されている", () => {
     expect(dialog).toHaveAttribute("aria-modal", "true");
     expect(dialog).toContainElement(heading);
     fireEvent.click(screen.getByRole("checkbox", { name: "概要" }));
-    expect(screen.getByTestId("phase-dialog-summary")).toBeInTheDocument();
+    const summary = screen.getByTestId("phase-dialog-summary");
+    expect(summary).toBeInTheDocument();
+    summary.focus();
+    expect(readUiState().focusedPanel?.id).not.toBe("editor");
   });
 
   it("AI 露出のセクションが Override fields より前に登場する", () => {
