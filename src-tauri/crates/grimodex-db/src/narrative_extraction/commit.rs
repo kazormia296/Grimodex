@@ -726,6 +726,25 @@ fn d4_foreshadow_cited_digests(
     Ok(Some(digests))
 }
 
+fn d4_scene_revision_token(
+    conn: &Connection,
+    project_id: &str,
+    source_key: &str,
+) -> anyhow::Result<String> {
+    let id = source_key
+        .strip_prefix("project:scene:")
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("NEX_READ_SET_DRIFT: cited scene key is invalid"))?;
+    let (version, updated_at): (i64, String) = conn.query_row(
+        "SELECT version, updated_at FROM tree_nodes
+          WHERE id = ?1 AND project_id = ?2 AND node_type = 'scene'
+            AND (context_mode IS NULL OR context_mode <> 'hidden')",
+        params![id, project_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(format!("v{version}@{updated_at}"))
+}
+
 fn d4_scene_body_digest(
     conn: &Connection,
     project_id: &str,
@@ -1812,15 +1831,27 @@ pub fn narrative_extraction_apply_commit_with_control(
                 };
                 let (source_basis, read_set) = if let Some(digests) = relax_d4 {
                     source_basis.retain(|source| digests.contains_key(&source.source_key));
-                    let source_basis = source_basis.into_iter().map(|mut source| {
-                        source.revision_token = digests[&source.source_key].clone();
-                        source
-                    }).collect::<Vec<_>>();
-                    let read_set = read_set.into_iter().filter_map(|mut source| {
-                        let digest = digests.get(&source.source_key)?;
-                        source.revision_token = digest.clone();
-                        Some(source)
-                    }).collect::<Vec<_>>();
+                    let source_basis = source_basis
+                        .into_iter()
+                        .map(|mut source| {
+                            source.revision_token = d4_scene_revision_token(
+                                conn,
+                                &payload.project_id,
+                                &source.source_key,
+                            )?;
+                            Ok(source)
+                        })
+                        .collect::<anyhow::Result<Vec<_>>>()?;
+                    let read_set = read_set.into_iter().filter(|source| {
+                        digests.contains_key(&source.source_key)
+                    }).map(|mut source| {
+                        source.revision_token = d4_scene_revision_token(
+                            conn,
+                            &payload.project_id,
+                            &source.source_key,
+                        )?;
+                        Ok(source)
+                    }).collect::<anyhow::Result<Vec<_>>>()?;
                     (source_basis, read_set)
                 } else {
                     (source_basis, read_set)

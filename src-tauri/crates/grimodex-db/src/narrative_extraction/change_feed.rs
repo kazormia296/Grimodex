@@ -4895,6 +4895,34 @@ mod tests {
     }
 
     #[test]
+    fn canonical_projection_matches_product_tiptap_nested_position_fixture() {
+        let storage = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"A😀"}]},{"type":"blockquote","content":[{"type":"paragraph","content":[{"type":"text","text":"引"},{"type":"ruby","attrs":{"base":"用","annotation":"よ"}},{"type":"hardBreak"},{"type":"text","text":"文"}]},{"type":"bulletList","content":[{"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"箇条"}]}]}]},{"type":"orderedList","attrs":{"start":2},"content":[{"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"番号"}]}]}]}]},{"type":"generatedProseBlock","attrs":{"beatId":"fixture"},"content":[{"type":"paragraph","content":[{"type":"text","text":"生成"}]}]},{"type":"paragraph","content":[{"type":"text","text":"言及"},{"type":"mention","attrs":{"id":"codex:fixture","label":"人物"}},{"type":"text","text":"末"}]}]}"#;
+        let projection = try_scene_projection(storage).expect("product schema fixture");
+        assert_eq!(
+            projection.text,
+            "A😀\n引用\n文\n箇条\n番号\n生成\n言及@人物末"
+        );
+        for (from, to, expected) in [
+            (0, 3, (1, 4)),
+            (4, 5, (7, 8)),
+            (5, 6, (8, 9)),
+            (6, 7, (9, 10)),
+            (7, 8, (10, 11)),
+            (9, 11, (15, 17)),
+            (12, 14, (23, 25)),
+            (15, 17, (31, 33)),
+            (18, 20, (36, 38)),
+            (20, 23, (38, 39)),
+            (23, 24, (39, 40)),
+        ] {
+            assert_eq!(
+                projection.canonical_range_to_prosemirror(from, to),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
     fn canonical_projection_refuses_unrecognized_nodes_for_position_mapping() {
         for storage in [
             r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"widget"}]}]}"#,

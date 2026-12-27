@@ -23,6 +23,7 @@ const TITLE: &str = "private title";
 const PLOT: &str = "plot-thread";
 const FORESHADOW: &str = "foreshadow";
 const NOW: &str = "2026-08-19T00:00:01.000Z";
+const UNKNOWN_NODE_CONTENT: &str = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"private quote"},{"type":"customInline"}]},{"type":"sceneBeat","content":[{"type":"text","text":"beat"}]}]}"#;
 
 fn sql(db: &Database, statement: &str) {
     db.with_conn(|conn| Ok(conn.execute_batch(statement)?))
@@ -867,6 +868,59 @@ fn consume_scene_changes(db: &Database) {
     assert!(!batch.has_more);
 }
 
+fn consume_scene_changes_after_existing(db: &Database) {
+    let base = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COALESCE(MAX(sequence), 0) FROM change_events WHERE project_id='p'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )? + 1)
+        })
+        .unwrap();
+    for (scene, sequence, before, after) in [("a", base, 1, 2), ("b", base + 1, 2, 3)] {
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET version=?1,updated_at=?2,content=?3 WHERE id=?4",
+                rusqlite::params![
+                    after,
+                    "2026-08-20T00:00:00.000Z",
+                    r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"changed"}]}]}"#,
+                    scene,
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        sql(
+            db,
+            &format!(
+                r#"
+                INSERT INTO change_events(event_uid,project_id,scene_id,domain,op_type,entity_type,entity_id,
+                    payload,session_id,sequence,timestamp,prev_hash,hash)
+                VALUES ('d4-uid{sequence}','p','{scene}','scene','scene.update','scene','{scene}',
+                    '{{}}','d4-session',{sequence},1787078400000,'prev','d4-hash{sequence}');
+                INSERT INTO narrative_change_transactions(id,project_id,request_id,source_domain,source_change_event_uid,
+                    source_change_event_sequence,cause_kind,origin,application_ids_json,payload_digest,created_at)
+                VALUES ('d4-tx{sequence}','p','d4-req{sequence}','scene.update','d4-uid{sequence}',{sequence},'forward','human','[]','sha256:test','{NOW}');
+                INSERT INTO narrative_change_events(id,project_id,transaction_id,canonical_change_event_uid,canonical_sequence,
+                    event_ordinal,object_key_json,change_kind,mutation_kind,before_version,before_digest,after_version,
+                    after_digest,changed_paths_json,text_impact_json,occurred_at)
+                VALUES ('d4-event{sequence}','p','d4-tx{sequence}','d4-uid{sequence}',{sequence},0,'{{"kind":"scene","sceneId":"{scene}"}}',
+                    'content','update',{before},'sha256:before',{after},'sha256:after','["/content"]',
+                    '{{"normalizerVersion":"gdx-canonical-text/1"}}','{NOW}');"#
+            ),
+        );
+    }
+    let nx::IncrementalFreshnessCycleOutcome::Processed(batch) =
+        nx::run_incremental_freshness_cycle(db).unwrap()
+    else {
+        panic!("D4 scene changes were not processed");
+    };
+    assert_eq!(batch.through_sequence_inclusive, base + 1);
+    assert!(!batch.has_more);
+}
+
 fn assert_stale(db: &Database, revision: &Value, expected: &str) {
     db.with_conn(|conn| {
         assert_eq!(nx::count_stale_proposals(conn, "p", NOW)?, 1);
@@ -1152,6 +1206,18 @@ fn approved_unlinked_d4_candidate_prepares_and_applies_derived_foreshadow_create
         &db,
         "UPDATE tree_nodes SET archived_at=NULL WHERE id='archived-parent';",
     );
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE tree_nodes SET content=?1 WHERE id='a'",
+            [UNKNOWN_NODE_CONTENT],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    reject(&db, "NEX_PROPOSAL_PAYLOAD_MISMATCH", || {
+        nx::narrative_extraction_prepare_commit(&db, plan.clone())
+    });
+    add_beat(&db, "a");
     let prepared = nx::narrative_extraction_prepare_commit(&db, plan.clone()).unwrap();
     let applied = nx::narrative_extraction_apply_commit(
         &db,
@@ -1170,7 +1236,11 @@ fn approved_unlinked_d4_candidate_prepares_and_applies_derived_foreshadow_create
         .as_str()
         .unwrap()
         .to_owned();
-    let _ = nx::run_incremental_freshness_cycle(&db).unwrap();
+    let cycle = nx::run_incremental_freshness_cycle(&db).unwrap();
+    assert!(matches!(
+        cycle,
+        nx::IncrementalFreshnessCycleOutcome::Processed(_)
+    ));
     db.with_conn(|conn| {
         let read_set: String = conn.query_row(
             "SELECT edge.read_set_json
@@ -1184,8 +1254,34 @@ fn approved_unlinked_d4_candidate_prepares_and_applies_derived_foreshadow_create
         )?;
         assert_eq!(
             serde_json::from_str::<Value>(&read_set)?,
-            json!([expected_token])
+            json!([format!("v1@{NOW}")])
         );
+        assert_ne!(expected_token, format!("v1@{NOW}"));
+        let freshness: String = conn.query_row(
+            "SELECT state.evidence_freshness FROM narrative_dependency_edge_states state
+               JOIN narrative_dependency_edges edge ON edge.id=state.edge_id
+              WHERE edge.consumer_kind='application' AND edge.consumer_key IN
+                (SELECT id FROM narrative_proposal_applications WHERE proposal_id='prop')
+                AND edge.source_object_identity='project:scene:a'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(freshness, "fresh");
+        Ok(())
+    })
+    .unwrap();
+    consume_scene_changes_after_existing(&db);
+    db.with_conn(|conn| {
+        let freshness: String = conn.query_row(
+            "SELECT state.evidence_freshness FROM narrative_dependency_edge_states state
+               JOIN narrative_dependency_edges edge ON edge.id=state.edge_id
+              WHERE edge.consumer_kind='application' AND edge.consumer_key IN
+                (SELECT id FROM narrative_proposal_applications WHERE proposal_id='prop')
+                AND edge.source_object_identity='project:scene:a'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(freshness, "stale");
         Ok(())
     })
     .unwrap();
@@ -1205,6 +1301,102 @@ fn approved_unlinked_d4_candidate_prepares_and_applies_derived_foreshadow_create
         Ok(())
     })
     .unwrap();
+}
+
+#[test]
+fn d4_apply_rejects_unknown_node_in_apply_with_payload_mismatch_code() {
+    let db = database(FORESHADOW);
+    add_beat(&db, "a");
+    add_beat(&db, "b");
+    let mut input = set(FORESHADOW);
+    input.proposals[0].payload_json["links"] = json!([]);
+    input.proposals[0].payload_json["payoffs"] = json!([]);
+    input.proposals[0].payload_json["noPayoffFound"] = json!(true);
+    env(&mut input)["evidenceSet"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|row| row["sourceKey"] == "project:scene:a");
+    for evidence in env(&mut input)["evidenceSet"].as_array_mut().unwrap() {
+        evidence["fromPos"] = json!(0);
+        evidence["toPos"] = json!(13);
+    }
+    let saved = save(&db, input).unwrap();
+    decide(&db, &saved, true, "approved").unwrap();
+    let policy = load_narrative_runtime_policy_from_db(&db).unwrap();
+    set_narrative_runtime_policy(
+        &db,
+        SetNarrativeRuntimePolicyInput {
+            expected_version: policy.version,
+            runtime_mode: "manual-apply".into(),
+            maintenance_enabled: false,
+            generic_import_enabled: false,
+            background_ai_enabled: false,
+        },
+    )
+    .unwrap();
+    let id = |prefix: &str, signal: &str| {
+        let digest = Sha256::digest(format!("prop\0{signal}").as_bytes());
+        format!("{prefix}-{}", hex::encode(&digest[..16]))
+    };
+    let revision_id = saved["revisionId"].as_str().unwrap().to_owned();
+    let plan = PrepareCommitPayload {
+        project_id: "p".into(),
+        run_id: "r".into(),
+        proposal_set_id: "set".into(),
+        request_id: "d4-unknown-apply-request".into(),
+        plan_digest: "d4-unknown-apply-plan".into(),
+        session_id: "d4-unknown-apply-session".into(),
+        surface: Some("narrative-extraction".into()),
+        operations: vec![CommitOperation {
+            kind: "foreshadow.aggregate.create".into(),
+            payload: json!({
+                "foreshadowId":id("d4-foreshadow", "foreshadow-thread:1"),
+                "hypothesisId":"foreshadow-thread:1", "title":TITLE, "intent":null,
+                "mechanism":null, "secret":false,
+                "setups":[{"setupId":id("d4-setup", "s"),"sceneId":"a","fromPos":1,"toPos":14,
+                    "role":"plant","kind":"designated_existing","aiStrength":null,"rationale":null}],
+                "payoffs":[],"supportEdges":[],"codexEntryIds":[]
+            }),
+            proposal_id: "prop".into(),
+            revision_id: revision_id.clone(),
+        }],
+        applications: vec![CommitApplicationRef {
+            proposal_id: "prop".into(),
+            revision_id,
+        }],
+        expected_tail_ordinal: None,
+        entity_bindings: vec![],
+        expected_calendar_version: None,
+    };
+    let prepared = nx::narrative_extraction_prepare_commit(&db, plan.clone()).unwrap();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE tree_nodes SET content=?1 WHERE id='a'",
+            [UNKNOWN_NODE_CONTENT],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    reject(&db, "NEX_PROPOSAL_PAYLOAD_MISMATCH", || {
+        nx::narrative_extraction_apply_commit(
+            &db,
+            ApplyCommitPayload {
+                project_id: "p".into(),
+                prepared_commit_id: prepared["preparedCommitId"].as_str().unwrap().into(),
+                request_id: plan.request_id.clone(),
+                session_id: plan.session_id.clone(),
+                expected_version: prepared["version"].as_i64(),
+            },
+        )
+    });
+}
+
+#[test]
+fn d4_schema_mutation_is_rejected_with_save_key_code() {
+    let db = database(FORESHADOW);
+    let mut input = set(FORESHADOW);
+    env(&mut input)["proposalSchemaId"] = json!("narrative.foreshadow.other");
+    reject(&db, KEY, || save(&db, input));
 }
 
 #[test]
@@ -1282,7 +1474,9 @@ fn d4_apply_rejects_overlapping_candidates_before_writing() {
         &db,
         "UPDATE narrative_extraction_runs SET surface_path_id='other' WHERE id='r'",
     );
-    assert!(nx::narrative_extraction_prepare_commit(&db, plan.clone()).is_err());
+    reject(&db, "NEX_PROPOSAL_KIND_MISMATCH", || {
+        nx::narrative_extraction_prepare_commit(&db, plan.clone())
+    });
     sql(
         &db,
         "UPDATE narrative_extraction_runs SET surface_path_id='d4.review' WHERE id='r'",
@@ -1291,7 +1485,9 @@ fn d4_apply_rejects_overlapping_candidates_before_writing() {
         &db,
         "UPDATE narrative_proposals SET kind='plot.thread.review' WHERE id='prop'",
     );
-    assert!(nx::narrative_extraction_prepare_commit(&db, plan.clone()).is_err());
+    reject(&db, "NEX_PROPOSAL_KIND_MISMATCH", || {
+        nx::narrative_extraction_prepare_commit(&db, plan.clone())
+    });
     sql(
         &db,
         "UPDATE narrative_proposals SET kind='foreshadow.thread.review' WHERE id='prop'",
