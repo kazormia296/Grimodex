@@ -479,6 +479,122 @@ describe("search_snippets", () => {
     },
   );
 
+  it.each(["旧名札", "別人名"])(
+    "札を %s に替えても候補を変えず、リンクをまたぐ短い語を拾う",
+    async (label) => {
+      const sqlite = new DatabaseSync(":memory:");
+      try {
+        sqlite.exec(`CREATE TABLE snippets (
+          id TEXT PRIMARY KEY, project_id TEXT, title TEXT, tags_cache TEXT, content TEXT
+        )`);
+        sqlite.exec(`CREATE TABLE projects (id TEXT PRIMARY KEY, language TEXT);
+          INSERT INTO projects VALUES ('p1', 'ja')`);
+        const insert = sqlite.prepare(
+          "INSERT INTO snippets VALUES (?, 'p1', '題', NULL, ?)",
+        );
+        insert.run(
+          "link",
+          `<p><span data-codex-entry-label="${label}">文章です</span></p>`,
+        );
+        const { executors } = makeCtx({
+          read: async (sql, params) => ({
+            rows: sqlite
+              .prepare(sql)
+              .all(...(params as SQLInputValue[]))
+              .map(Object.values),
+          }),
+          fts: async () => [{ sourceType: "snippet", id: "link" }],
+        });
+        const search = (query: string) => executors.search_snippets({ query });
+        for (const query of [
+          "旧名札 %",
+          "旧名札 文",
+          "旧名札 ___",
+          "旧名札",
+          "旧名",
+          '札"',
+          '"旧名札',
+        ]) {
+          expect(await search(query)).toMatchObject({
+            content: [],
+            summary: "0 snippets found",
+          });
+        }
+        expect((await search("文章です")).content).toMatchObject([
+          { id: "link" },
+        ]);
+        insert.run(
+          "split",
+          `<p>文<span data-codex-entry-label="${label}">章</span></p>`,
+        );
+        expect((await search("文章")).content).toMatchObject([
+          { id: "link" },
+          { id: "split" },
+        ]);
+      } finally {
+        sqlite.close();
+      }
+    },
+  );
+
+  it.each(["別人名", "needle".repeat(20)])(
+    "札にかかわらず可視索引の順と件数を保つ: %s",
+    async (label) => {
+      const { executors } = makeCtx({
+        fts: async () => [
+          { sourceType: "snippet", id: "a" },
+          { sourceType: "snippet", id: "b" },
+        ],
+        answers: {
+          snippets: [
+            [
+              "b",
+              "題",
+              null,
+              `<p><span data-codex-entry-label="${label}">needle</span></p>`,
+            ],
+            [
+              "a",
+              "題",
+              null,
+              '<p><span data-codex-entry-label="別人名">needle</span></p>',
+            ],
+          ],
+        },
+      });
+      expect(
+        await executors.search_snippets({ query: "needle" }),
+      ).toMatchObject({
+        content: [{ id: "a" }, { id: "b" }],
+        summary: "2 snippets found",
+      });
+    },
+  );
+
+  it.each(["Ann", "runs"])(
+    "英語の可視索引で running に一致した runs を残す: %s",
+    async (label) => {
+      const { executors } = makeCtx({
+        fts: async () => [{ sourceType: "snippet", id: "link" }],
+        answers: {
+          projects: [["en"]],
+          snippets: [
+            [
+              "link",
+              "Title",
+              null,
+              `<p>She was <span data-codex-entry-label="${label}">running</span>.</p>`,
+            ],
+          ],
+        },
+      });
+      expect(await executors.search_snippets({ query: "runs" })).toMatchObject({
+        content: [{ id: "link", preview: "She was running." }],
+        summary: "1 snippets found",
+      });
+    },
+  );
+
   it.each(snippetSearchCases.mentions as [string, string, string, boolean][])(
     "言及 %s を除いた題・タグ・本文だけを照合する: %s / %s",
     async (label, query, visible, matches) => {
@@ -747,6 +863,7 @@ describe("search_snippets", () => {
       "p1",
       ...["魔法", "描写"].flatMap((t) => [`%${t}%`, `%${t}%`, `%${t}%`]),
       "%<span%mention%",
+      "%<span%data-codex-entry-label%",
     ]);
   });
 

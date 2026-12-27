@@ -1,7 +1,7 @@
 import { and, eq, inArray, isNull, like, or } from "drizzle-orm";
 
 import type { CoreReadContext } from "../../mastraRead/ports.js";
-import { snippets, treeNodes } from "../db/schema.js";
+import { projects, snippets, treeNodes } from "../db/schema.js";
 import { codepointLength, tokenizeFtsQuery } from "../lib/fts.js";
 import {
   isStoredBodyHtml,
@@ -180,8 +180,9 @@ export async function searchSnippets(
 
   // `snippets_fts` is a trigram index: a short token falls back to LIKE-OR.
   const tokens = tokenizeFtsQuery(query);
+  const longTokens = tokens.filter((t) => codepointLength(t) >= 3);
   const allTrigramFriendly =
-    tokens.length > 0 && tokens.every((t) => codepointLength(t) >= 3);
+    longTokens.length > 0 && longTokens.length === tokens.length;
 
   let rows: Array<{
     id: string;
@@ -238,8 +239,9 @@ export async function searchSnippets(
               snippets.content,
               snippets.tagsCache,
             ]),
-            // 言及を除いて初めて隣り合う文字も調べる。
+            // 言及や意味リンクのタグを除いて初めて隣り合う文字も調べる。
             like(snippets.content, "%<span%mention%"),
+            like(snippets.content, "%<span%data-codex-entry-label%"),
           ),
         ),
       );
@@ -250,14 +252,33 @@ export async function searchSnippets(
       likeContains(text, token, codepointLength(token) >= 3),
     );
   const selected = [];
+  let english: boolean | undefined;
   for (const { id, title, tagsCache, content: body } of rows) {
+    const labeled =
+      isStoredBodyHtml(body) && /\sdata-codex-entry-label\s*=/i.test(body);
     const text =
-      snippetSearchText(body) ??
-      (isStoredBodyHtml(body) && /\sdata-codex-entry-label\s*=/i.test(body)
-        ? storedBodyPreviewText(body)
-        : null);
+      snippetSearchText(body) ?? (labeled ? storedBodyPreviewText(body) : null);
     const tags = parseTagsCacheNames(tagsCache);
-    if (text !== null) {
+    if (labeled && text !== null && longTokens.length) {
+      // MATCH と同じく短い語は除き、% と _ は文字どおりに扱う。
+      const fields = [title, ...tags, text].map((field) => field.toLowerCase());
+      if (
+        !longTokens.some((t) =>
+          fields.some((field) => field.includes(t.toLowerCase())),
+        )
+      ) {
+        if (!allTrigramFriendly) continue;
+        // 英語の Native 候補は可視索引の porter 一致。部分一致で落とさない。
+        if (english === undefined) {
+          const [project] = await db
+            .select({ language: projects.language })
+            .from(projects)
+            .where(eq(projects.id, projectId));
+          english = /^en/i.test(project?.language ?? "");
+        }
+        if (!english) continue;
+      }
+    } else if (text !== null) {
       if (!matches(title) && !tags.some(matches) && !matches(text)) continue;
     } else if (
       !allTrigramFriendly &&
