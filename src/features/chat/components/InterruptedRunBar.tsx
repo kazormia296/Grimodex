@@ -8,10 +8,8 @@ import {
   type InterruptedConversation,
 } from "@/application/chat/agentRunInterruptionStore";
 import { useLicenseWriteRestricted } from "@/features/license/gate";
-import {
-  isDiscardableUnreadableRun,
-  useInterruptedRun,
-} from "../useInterruptedRun";
+import { canDiscardUnreadableRun } from "@/lib/agentRunResumeApi";
+import { useInterruptedRun } from "../useInterruptedRun";
 import { checkAgentRunEntry } from "@/application/chat/agentRunInterruptionEntry";
 import { useChatStore } from "../chatStore";
 
@@ -46,7 +44,7 @@ export default function InterruptedRunBar() {
   );
   if (!interruption) return null;
   const { run, selection, isResuming } = interruption;
-  if (isDiscardableUnreadableRun(run)) {
+  if (canDiscardUnreadableRun(run)) {
     return (
       <section
         role="region"
@@ -66,10 +64,8 @@ export default function InterruptedRunBar() {
               const current = state.byConversation.get(selection.key);
               return (
                 state.selection === selection &&
-                typeof current === "object" &&
-                "runId" in current &&
+                canDiscardUnreadableRun(current) &&
                 current.runId === run.runId &&
-                "version" in current &&
                 current.version === run.version
               );
             });

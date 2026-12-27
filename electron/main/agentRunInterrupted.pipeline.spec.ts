@@ -339,6 +339,13 @@ describe("実 Native と main IPC での中断回の保存と破棄", () => {
         )
         .run(randomUUID(), runId);
       expect(changed.changes).toBe(1);
+      await expect(invoke(interruptedStatus, scope)).resolves.toMatchObject(
+        ok({
+          status: "found",
+          canDiscardUnreadable: true,
+          userMessageComplete: true,
+        }),
+      );
       const response = await invoke(closeAfterPreserve, {
         ...scope,
         runId,
@@ -357,6 +364,83 @@ describe("実 Native と main IPC での中断回の保存と破棄", () => {
       await db.close();
     }
   });
+
+  it.each(["未保存", "読取失敗"])(
+    "控えが壊れ依頼文が%sなら控えと会話をそのまま保つ",
+    async (kind) => {
+      const { invoke, scope, recorder, runId, notification, native } =
+        await startRun(true);
+      if (kind === "読取失敗")
+        await saveUserMessage(invoke, scope.chatSessionId);
+      const partial = "途中の返答";
+      await saveAssistantMessage(invoke, scope.chatSessionId, partial);
+      await expect(
+        invoke(AGENT_RUN_NOTIFY_COMMAND, {
+          ...notification,
+          event: "closed",
+          word: "project_switch",
+        } satisfies AgentRunNotifyRequest),
+      ).resolves.toEqual(ok({ status: "recorded" }));
+      recorder.forgetAll();
+      const db = await openSqliteInChildProcess(
+        path.join(scope.expectedWorkspacePath, "grimodex.db"),
+      );
+      try {
+        await db
+          .prepare(
+            "UPDATE agent_runs SET checkpoint=checkpoint || '!', execution_owner=? WHERE run_id=?",
+          )
+          .run(randomUUID(), runId);
+        const runs = () =>
+          db
+            .prepare(
+              "SELECT status, version, checkpoint FROM agent_runs WHERE run_id=?",
+            )
+            .all(runId);
+        const messages = () =>
+          db
+            .prepare(
+              "SELECT id, content FROM chat_messages WHERE session_id=? ORDER BY created_at",
+            )
+            .all(scope.chatSessionId);
+        const before = await runs();
+        expect(before).toEqual([
+          {
+            status: "interrupted",
+            version: 1,
+            checkpoint: expect.stringContaining(userMessage.content),
+          },
+        ]);
+        const rows = await messages();
+        expect(rows).toEqual([
+          { id: earlierMessage.id, content: earlierMessage.content },
+          ...(kind === "読取失敗"
+            ? [{ id: userMessage.id, content: userMessage.content }]
+            : []),
+          { id: assistantMessage.id, content: partial },
+        ]);
+        if (kind === "読取失敗")
+          vi.spyOn(native, "agentRunReadTurnPersistence").mockRejectedValue(
+            new Error("read failed"),
+          );
+        await expect(invoke(interruptedStatus, scope)).resolves.toMatchObject(
+          ok({ status: "unavailable" }),
+        );
+        await expect(
+          invoke(closeAfterPreserve, {
+            ...scope,
+            runId,
+            expectedVersion: 1,
+            operationId,
+          }),
+        ).resolves.toEqual(ok({ status: "unavailable" }));
+        expect(await runs()).toEqual(before);
+        expect(await messages()).toEqual(rows);
+      } finally {
+        await db.close();
+      }
+    },
+  );
 
   it.each(["道具の途中", "質問待ち"])(
     "%s で中断した応答を会話に残して途中経過を消す",

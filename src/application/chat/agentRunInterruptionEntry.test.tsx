@@ -691,10 +691,22 @@ it.each(["返答の書込み", "セッション更新", "破棄"])(
   },
 );
 
+const discardable: AgentRunInterruptedStatus = {
+  ...run,
+  version: 9,
+  phase: "not_resumable",
+  resumable: false,
+  resumeKind: null,
+  contentAvailable: false,
+  userMessageComplete: true,
+  canDiscardUnreadable: true,
+  reason: { kind: "fixed", code: "checkpoint_invalid" },
+};
+
 it.each(["discarded", "discarded_unreadable"])(
   "読めない回の破棄が %s なら成功し状態を再読込する",
   async (result) => {
-    respond({ status: "unavailable", runId: run.runId, version: 9 }, result);
+    respond(discardable, result);
     const { start } = await setup();
     const decision = start("discard");
     fireEvent.click(await screen.findByTestId("agent-run-discard-accept"));
@@ -704,7 +716,8 @@ it.each(["discarded", "discarded_unreadable"])(
 );
 
 it("参照付きの読めない回は帯から破棄でき、返された参照で閉じる", async () => {
-  respond({ status: "unavailable", runId: "run-unreadable", version: 9 });
+  const runId = crypto.randomUUID();
+  respond({ ...discardable, runId });
   const { chat } = await setup();
   const { useAgentRunInterruptionStore } =
     await import("./agentRunInterruptionStore");
@@ -713,7 +726,7 @@ it("参照付きの読めない回は帯から破棄でき、返された参照�
       ...useAgentRunInterruptionStore.getState().byConversation.values(),
     ]).toContainEqual({
       status: "unavailable",
-      runId: "run-unreadable",
+      runId,
       version: 9,
     }),
   );
@@ -726,7 +739,7 @@ it("参照付きの読めない回は帯から破棄でき、返された参照�
   await waitFor(() =>
     expect(mocks.invoke).toHaveBeenCalledWith(close, {
       ...request,
-      runId: "run-unreadable",
+      runId,
       expectedVersion: 9,
       operationId: expect.any(String),
     }),
@@ -734,10 +747,7 @@ it("参照付きの読めない回は帯から破棄でき、返された参照�
 });
 
 it("読めない回の破棄確認は依頼文を残し、専用応答後に閉じる", async () => {
-  respond(
-    { status: "unavailable", runId: run.runId, version: 9 },
-    "discarded_unreadable",
-  );
+  respond(discardable, "discarded_unreadable");
   const { chat } = await setup();
   vi.doMock("@/features/chat/chatStore", () => ({ useChatStore: chat }));
   const { default: InterruptedRunBar } =
@@ -761,14 +771,22 @@ it("読めない回の破棄確認は依頼文を残し、専用応答後に閉�
 
 it.each([
   ["参照なし", { status: "unavailable" }],
+  ["記録の読取失敗", { status: "unavailable", runId: run.runId, version: 9 }],
   ["駆動中", { status: "mastra_active", runId: "run-active", version: 4 }],
 ] as const)("%sの読めない状態は破棄操作を表示しない", async (_label, state) => {
   respond(state);
-  await setup();
+  const { start } = await setup();
+  const { useAgentRunInterruptionStore } =
+    await import("./agentRunInterruptionStore");
+  await waitFor(() =>
+    expect(useAgentRunInterruptionStore.getState().byConversation.size).toBe(1),
+  );
   const { default: InterruptedRunBar } =
     await import("@/features/chat/components/InterruptedRunBar");
   render(<InterruptedRunBar />);
   expect(screen.queryByRole("button", { name: "破棄" })).toBeNull();
+  await expect(start("discard")).resolves.toBe(false);
+  expect(mocks.invoke).not.toHaveBeenCalledWith(close, expect.anything());
 });
 
 it("非公開の項目の照合で止まった回を帯から破棄すると、同じ会話で次の依頼を送れる", async () => {

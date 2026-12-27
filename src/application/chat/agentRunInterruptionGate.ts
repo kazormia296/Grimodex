@@ -6,6 +6,7 @@ import type {
   InterruptedSaveScope,
 } from "@/../electron/shared/agentRunResumeWire";
 import {
+  canDiscardUnreadableRun,
   invokeAgentRunCloseAfterPreserve,
   invokeAgentRunInterruptedContent,
   invokeAgentRunInterruptedStatus,
@@ -25,27 +26,11 @@ import {
   isInterruptedRunBusy,
   useAgentRunInterruptionStore,
 } from "./agentRunInterruptionStore";
+export { canDiscardUnreadableRun };
 export { observeInterruptedRuns } from "./agentRunInterruptionStore";
 
 let checking = false;
 let checkingDeletion = false;
-
-export function canDiscardUnreadableRun(
-  status: unknown,
-): status is { status: "unavailable"; runId: string; version: number } {
-  return (
-    typeof status === "object" &&
-    status !== null &&
-    "status" in status &&
-    status.status === "unavailable" &&
-    "runId" in status &&
-    typeof status.runId === "string" &&
-    "version" in status &&
-    typeof status.version === "number" &&
-    Number.isSafeInteger(status.version) &&
-    status.version >= 0
-  );
-}
 
 export function checkSelectedRun(
   entry: AgentRunEntry,

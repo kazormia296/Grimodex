@@ -32,9 +32,7 @@ async function invokeResumeCommand<C extends AgentRunResumeCommand>(
           response.status === "found" ||
           response.status === "claimed" ||
           "reason" in response ||
-          ((response.status === "unavailable" ||
-            response.status === "mastra_active") &&
-            "runId" in response)
+          (response.status === "mastra_active" && "runId" in response)
             ? response
             : response.status
         ) as ResumeResult<C>;
@@ -47,10 +45,42 @@ async function invokeResumeCommand<C extends AgentRunResumeCommand>(
   return "not_recording";
 }
 
-export function invokeAgentRunInterruptedStatus(
+type DiscardableUnreadableRun = {
+  status: "unavailable";
+  runId: string;
+  version: number;
+  phase?: never;
+};
+
+export function canDiscardUnreadableRun(
+  status: unknown,
+): status is DiscardableUnreadableRun {
+  return (
+    typeof status === "object" &&
+    status !== null &&
+    "status" in status &&
+    status.status === "unavailable" &&
+    "runId" in status &&
+    typeof status.runId === "string" &&
+    "version" in status &&
+    typeof status.version === "number" &&
+    Number.isSafeInteger(status.version) &&
+    status.version >= 0
+  );
+}
+
+export async function invokeAgentRunInterruptedStatus(
   request: AgentRunResumeRequests[typeof interruptedStatus],
-) {
-  return invokeResumeCommand(interruptedStatus, request);
+): Promise<ResumeResult<typeof interruptedStatus> | DiscardableUnreadableRun> {
+  const result = await invokeResumeCommand(interruptedStatus, request);
+  // 読取失敗時の参照ではなく、main が破棄を認めた回だけを帯へ渡す。
+  if (typeof result === "object" && result.canDiscardUnreadable)
+    return {
+      status: "unavailable",
+      runId: result.runId,
+      version: result.version,
+    };
+  return result;
 }
 
 export function invokeAgentRunInterruptedContent(

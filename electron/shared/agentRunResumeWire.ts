@@ -129,6 +129,7 @@ export type AgentRunInterruptedStatus = {
   contentAvailable: boolean;
   savedPendingDiscard: boolean;
   userMessageComplete: boolean;
+  canDiscardUnreadable?: true;
   reason: InterruptedReason | null;
 };
 
@@ -339,6 +340,7 @@ function isStatusResult(value: Record<string, unknown>): boolean {
       "contentAvailable",
       "savedPendingDiscard",
       "userMessageComplete",
+      ...(value.canDiscardUnreadable === true ? ["canDiscardUnreadable"] : []),
       "reason",
     ]) &&
     isBoundedId(value.runId) &&
@@ -365,6 +367,12 @@ function isStatusResult(value: Record<string, unknown>): boolean {
     value.savedPendingDiscard === (value.phase === "saved_pending_discard") &&
     typeof value.contentAvailable === "boolean" &&
     typeof value.userMessageComplete === "boolean" &&
+    (value.canDiscardUnreadable === undefined ||
+      (value.canDiscardUnreadable === true &&
+        value.runStatus === "interrupted" &&
+        !resumable &&
+        value.contentAvailable === false &&
+        value.userMessageComplete)) &&
     (value.reason === null || isInterruptedReason(value.reason))
   );
 }

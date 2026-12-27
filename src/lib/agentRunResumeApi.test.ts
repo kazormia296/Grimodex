@@ -168,6 +168,41 @@ it("各読み取りの成功と失敗をコマンド別に受け取る", async (
   }
 });
 
+it("確認済みの控えだけを破棄用の参照にする", async () => {
+  mocks.enabled = true;
+  const status = {
+    ...foundStatus,
+    phase: "not_resumable",
+    resumable: false,
+    resumeKind: null,
+    contentAvailable: false,
+    userMessageComplete: true,
+    canDiscardUnreadable: true,
+    reason: { kind: "fixed", code: "checkpoint_invalid" },
+  };
+  const reference = {
+    status: "unavailable",
+    runId: status.runId,
+    version: status.version,
+  };
+  mocks.invoke.mockResolvedValueOnce(status).mockResolvedValueOnce(reference);
+  await expect(invokeAgentRunInterruptedStatus(scope)).resolves.toEqual(
+    reference,
+  );
+  await expect(invokeAgentRunInterruptedStatus(scope)).resolves.toBe(
+    "unavailable",
+  );
+  for (const change of [
+    { userMessageComplete: false },
+    { canDiscardUnreadable: "true" },
+    { contentAvailable: true },
+    { phase: "resumable", resumable: true, resumeKind: "before_response" },
+  ]) {
+    mocks.invoke.mockResolvedValueOnce({ ...status, ...change });
+    await expect(invokeAgentRunInterruptedStatus(scope)).resolves.toBe("error");
+  }
+});
+
 it("close の固定応答と回収待ちの理由を受け取る", async () => {
   mocks.enabled = true;
   for (const status of [
