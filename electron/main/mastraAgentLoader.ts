@@ -79,7 +79,9 @@ function readBundle(options: MastraAgentLoaderOptions): unknown {
   }
   (options.applyEnv ?? applyMastraEnvPin)();
   const file = path.join(options.bundleDir ?? __dirname, BUNDLE_FILE);
-  const read = options.requireModule ?? createRequire(__filename);
+  const read =
+    options.requireModule ??
+    ((target: string): unknown => createRequire(__filename)(target));
   return read(file);
 }
 
