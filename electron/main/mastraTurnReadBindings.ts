@@ -136,12 +136,12 @@ export async function createTurnReadBindings(
       ...createReadExecutors({
         visibleCodexNames: async (projectId, ids) => {
           try {
+            const rows = await ctx.chronicle.getCodexNameRows(projectId);
             const hidden = await listHiddenCodexIds(codexEntry, {
               projectId,
               entryIds: ids,
               sceneId: turn.inputs.currentSceneId,
             });
-            const rows = await ctx.chronicle.getCodexNameRows(projectId);
             const requested = new Set(ids);
             const names = new Map<string, string>();
             for (const { id, name } of rows) {
