@@ -409,6 +409,7 @@
   - **2026-12-24 追記。** 旗 M の回では「MP-9 の message への参照（`turn_id`、最後の段）と、未解決の 1 件だけ」という制限を改める。checkpoint には開始時の起点、各段で更新する `counts`（`tokensUsed`・`limitNoticeSend`）、記憶が新規作成した会話行の ID（`writtenMessageIds`）も持たせる。保存する項目と寿命は [DR-MP9-9 の改訂・追記](mastra-mp9-decisions.md#dr-mp9-9) を参照。
   - source の印は、MP-9 の parts が持つ（Mastra の担当）。
 - MP-9 と再入の実証が済むまでは、Mastra の Run は `resumable` を偽で記録する。
+  - **2026-12-28 追記（利用者の回答、2026-12-28）。** 途中で止まった Mastra の返事は、アプリの再起動の後も続けられるようにする。この追記は「返事の続き」だけを対象にし、承認待ちからの出し直し、保留中の問い合わせ、その回答は今のまま閉じる（復元しない）。質問・画面の操作・本文の提案の途中で止まった回は、今と同じく続けられない。段と台帳の正本は MP-9 と A3 の記録が持つ（[再入の決定](mastra-reentry-decisions.md)）。
 - W12 と DR-MP5-11 の改訂は、Mastra の担当の PR で行う。
 
 ### DR-A3-9 live の保留を伸ばさない

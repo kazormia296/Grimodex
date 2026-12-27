@@ -160,6 +160,7 @@ export type MastraTurnResult =
   | {
       kind: "completed";
       result: AgentLoopResult;
+      memorySaved?: boolean;
       outputTruncatedForContinuation: boolean;
     }
   | { kind: "fallback" }
@@ -630,6 +631,7 @@ export function createMastraTurnAttempt(
         return {
           kind: "completed",
           result,
+          memorySaved: outcome.memorySaved,
           // Preserve the existing eligibility for the Continue action.
           outputTruncatedForContinuation:
             outcome.response.stopReason === "max_tokens",
