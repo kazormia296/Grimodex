@@ -77,8 +77,12 @@ describe("buildDroppedItemRows", () => {
 
   it("every key exists in both the Japanese and the English dictionaries", () => {
     for (const key of Object.values(KEYS)) {
-      expect(i18next.exists(key, { lng: "ja" })).toBe(true);
-      expect(i18next.exists(key, { lng: "en" })).toBe(true);
+      expect(i18next.getResource("ja", "translation", key)).toEqual(
+        expect.any(String),
+      );
+      expect(i18next.getResource("en", "translation", key)).toEqual(
+        expect.any(String),
+      );
     }
   });
 

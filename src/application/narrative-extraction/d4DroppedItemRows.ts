@@ -29,9 +29,17 @@ const KEY_PREFIX = "plotThread.reviewExtract.dropped";
 export function droppedReasonKey(
   reason: DroppedItems[number]["reason"],
 ): string {
-  return reason === "duplicate-marker"
-    ? `${KEY_PREFIX}.duplicateMarker`
-    : `${KEY_PREFIX}.unknownReason`;
+  switch (reason) {
+    case "duplicate-marker":
+      return `${KEY_PREFIX}.duplicateMarker`;
+    case "empty-refs":
+    case "create-new-existing-marker":
+      return `${KEY_PREFIX}.unknownReason`;
+    default: {
+      const unhandled: never = reason;
+      throw new Error(`unhandled D4 drop reason: ${String(unhandled)}`);
+    }
+  }
 }
 
 export function buildDroppedItemRows(
