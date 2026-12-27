@@ -692,7 +692,7 @@ it.each(["返答の書込み", "セッション更新", "破棄"])(
 
 it("参照付きの読めない回は依頼文を残す確認後に破棄できる", async () => {
   respond(
-    { status: "unavailable", runId: "run-unreadable", version: 9 },
+    { status: "unavailable", runId: run.runId, version: 9 },
     "discarded_unreadable",
   );
   const { chat } = await setup();
@@ -703,7 +703,7 @@ it("参照付きの読めない回は依頼文を残す確認後に破棄でき�
       ...useAgentRunInterruptionStore.getState().byConversation.values(),
     ]).toContainEqual({
       status: "unavailable",
-      runId: "run-unreadable",
+      runId: run.runId,
       version: 9,
     }),
   );
@@ -720,7 +720,7 @@ it("参照付きの読めない回は依頼文を残す確認後に破棄でき�
   await waitFor(() =>
     expect(mocks.invoke).toHaveBeenCalledWith(close, {
       ...request,
-      runId: "run-unreadable",
+      runId: run.runId,
       expectedVersion: 9,
       operationId: expect.any(String),
     }),
