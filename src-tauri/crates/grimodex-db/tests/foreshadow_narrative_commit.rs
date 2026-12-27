@@ -342,6 +342,94 @@ fn foreshadow_aggregate_create_is_atomic() {
             (root_count, setup_count, payoff_count, edge_count),
             (1, 1, 1, 1)
         );
+        let attribution: String = conn.query_row(
+            "SELECT attribution FROM foreshadow_setups WHERE id='su-1'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(attribution, "human");
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn non_d4_aggregate_create_overlap_behavior_matches_master() {
+    let db = migrated_db();
+    seed_scene(&db, "scene-1", "Scene One");
+    seed_scene(&db, "scene-2", "Scene Two");
+    let mut second = aggregate_create("fs-2", "foreshadow-thread:second");
+    second["setups"][0]["setupId"] = json!("su-2");
+    second["setups"][0]["semanticKey"] = json!("second-plant");
+    second["payoffs"][0]["payoffId"] = json!("po-2");
+    second["supportEdges"][0]["setupId"] = json!("su-2");
+    second["supportEdges"][0]["payoffId"] = json!("po-2");
+    let kind = "foreshadow.aggregate.create";
+    let items = [
+        (kind, aggregate_create("fs-1", "foreshadow-thread:first")),
+        (kind, second),
+    ];
+    let pairs = seed_approved_proposals(&db, "run-fs", "set-fs", &items);
+    let applied = prepare_and_apply(
+        &db,
+        build_prepare("req", "digest", "set-fs", "run-fs", zip_ops(&pairs, &items)),
+    );
+    assert_eq!(applied["status"], "applied");
+    db.with_conn(|conn| {
+        for table in [
+            "foreshadows",
+            "foreshadow_setups",
+            "foreshadow_payoffs",
+            "foreshadow_setup_payoff_links",
+        ] {
+            let rows: i64 =
+                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })?;
+            assert_eq!(rows, 2, "{table}");
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn aggregate_create_rejects_multiple_primary_payoffs_atomically() {
+    let db = migrated_db();
+    seed_scene(&db, "scene-1", "Scene One");
+    seed_scene(&db, "scene-2", "Scene Two");
+    let mut create = aggregate_create("fs-two-primary", "foreshadow-thread:two-primary");
+    create["payoffs"].as_array_mut().unwrap().push(json!({
+        "payoffId":"po-2", "sceneId":"scene-1", "fromPos":12, "toPos":18,
+        "role":"final", "confirmed":false, "primary":true
+    }));
+    let items = [("foreshadow.aggregate.create", create)];
+    let pairs = seed_approved_proposals(&db, "run-two-primary", "set-two-primary", &items);
+    enable_manual_apply(&db);
+    let prepare = build_prepare(
+        "req-two-primary",
+        "digest-two-primary",
+        "set-two-primary",
+        "run-two-primary",
+        zip_ops(&pairs, &items),
+    );
+    let prepared = narrative_extraction::narrative_extraction_prepare_commit(&db, prepare)
+        .expect("prepare operation");
+    let err = narrative_extraction::narrative_extraction_apply_commit(
+        &db,
+        ApplyCommitPayload {
+            project_id: "project-1".to_string(),
+            prepared_commit_id: prepared["preparedCommitId"].as_str().unwrap().to_string(),
+            request_id: "req-two-primary".to_string(),
+            session_id: "sess-foreshadow".to_string(),
+            expected_version: prepared["version"].as_i64(),
+        },
+    )
+    .expect_err("two primary payoffs must be rejected");
+    assert!(format!("{err:#}").contains("NEX_FORESHADOW_PRIMARY_PAYOFF_INVALID"));
+    db.with_conn(|conn| {
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM foreshadows", [], |r| r.get(0))?;
+        assert_eq!(count, 0);
         Ok(())
     })
     .unwrap();
