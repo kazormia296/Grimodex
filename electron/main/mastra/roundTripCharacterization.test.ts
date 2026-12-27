@@ -110,7 +110,10 @@ describe.each(["generate", "stream"] as const)("Agent.%s", (method) => {
       instructions === undefined
         ? new Agent(config as typeof config & { instructions: string })
         : new Agent({ ...config, instructions });
-    const messages = structuredClone(test.messages);
+    // Mastra の入力型へ渡す。中身は作り直さず、型だけを合わせる（試験の形は test.messages のまま）。
+    const messages = structuredClone(test.messages) as Parameters<
+      InstanceType<typeof Agent>["generate"]
+    >[0];
     if (test.expected === "invalid system") {
       const request =
         method === "generate"
