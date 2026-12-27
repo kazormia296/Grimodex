@@ -2214,6 +2214,7 @@ export function createMastraTurnOwner(
       maxToolCalls: request.loop.maxToolCalls,
       maxUserQuestions: request.loop.maxUserQuestions,
     });
+    let limitReplyReceived = false;
     let finalText = "";
     let tokensIn: number | null = null;
     let tokensOut: number | null = null;
@@ -2991,6 +2992,7 @@ export function createMastraTurnOwner(
           return preparedRequest;
         },
         observeResponse: (response) => {
+          if (loopState.limitMessageInserted) limitReplyReceived = true;
           if (response.stopReason === "tool_use") turnReadBindings?.clear();
           const responseText = response.blocks
             .filter((block) => block.type === "text")
@@ -3224,7 +3226,8 @@ export function createMastraTurnOwner(
               if (
                 !saveThrew ||
                 !turn.completed ||
-                turn.completed.response.stopReason === "tool_use"
+                (turn.completed.response.stopReason === "tool_use" &&
+                  !limitReplyReceived)
               )
                 throw error;
               assertActionLive(turn);

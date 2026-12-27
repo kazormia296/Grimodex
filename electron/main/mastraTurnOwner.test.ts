@@ -4494,6 +4494,94 @@ describe("M4 read bindings (T-b)", () => {
     },
   );
 
+  it("上限後の応答の保存が例外でも確定した返答を画面に渡す", async () => {
+    const request = startRequest(TURN_A, {
+      tools: ["get_scene"],
+      loop: { ...startRequest(TURN_A).loop, maxToolCalls: 1 },
+    });
+    const memoryMessageWrite = vi.fn(async () => {
+      throw new Error("save failed");
+    });
+    const reply = responseWith("tool_use", "final reply", ["get_scene"]);
+    const observeLimitResponse = vi.fn();
+    const h = harness({
+      memoryOwner: new MemoryRuntimeOwner({
+        memoryResourceRead: async () => '{"id":"resource"}',
+        memoryThreadRead: async () =>
+          JSON.stringify({ id: request.chatSessionId, resourceId: "resource" }),
+        memoryMessageRead: async () =>
+          '{"messages":[],"page":0,"perPage":10,"hasMore":false,"total":0}',
+        memoryStepPersist: async (step: MemoryStepInput) =>
+          JSON.stringify(step),
+        memoryMessageWrite,
+      } as unknown as NativeMemoryBackend),
+      memoryRunRecorder: admittedMemoryRun,
+      responses: [responseWith("tool_use", "", ["get_scene"]), reply],
+      runTurn: async (input) => {
+        const { createMastraAgentRuntime } =
+          await import("./mastra/agentRuntime.js");
+        await createMastraAgentRuntime().runTurn({
+          ...input,
+          observeResponse(response) {
+            if (input.memory?.isLimitResponse?.())
+              observeLimitResponse(response);
+            input.observeResponse?.(response);
+          },
+        });
+      },
+    });
+    const result = completed(
+      await h.owner.start(h.newContext().context, request),
+    );
+    expect(memoryMessageWrite).toHaveBeenCalledOnce();
+    expect(observeLimitResponse).toHaveBeenCalledExactlyOnceWith({
+      stopReason: "end_turn",
+      blocks: [{ type: "text", content: "final reply" }],
+    });
+    expect(progressDeliveries.at(-1)?.[2]).toMatchObject({
+      event: { kind: "response-text", text: "final reply" },
+    });
+    expect(result.response).toEqual(reply);
+    expect(result.memorySaved).toBe(false);
+    expect(result.loopResult).toMatchObject({
+      stoppedReason: "limit_calls",
+      finalText: "final reply",
+    });
+  });
+
+  it("上限後の送信が失敗した時は直前の応答で完了しない", async () => {
+    const { runRecording, recorder } = recording();
+    const h = harness({
+      runRecording,
+      memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
+      responses: [responseWith("tool_use", "途中", ["get_scene"])],
+      sendError: (index) =>
+        index === 2 ? new Error("provider 500") : undefined,
+      runTurn: async (input) => {
+        input.memory!.onSaveOutcome!({
+          refusedNewMessages: 0,
+          failedMessages: 1,
+        });
+        await driveOwnerLoop(input);
+      },
+    });
+    const request = startRequest(TURN_A, {
+      tools: ["get_scene"],
+      loop: { ...startRequest(TURN_A).loop, maxToolCalls: 1 },
+    });
+    await expect(
+      h.owner.start(h.newContext().context, request),
+    ).rejects.toThrow("provider 500");
+    expect(h.sends[1]?.args.messages.at(-1)).toEqual({
+      role: "user",
+      content: "calls",
+    });
+    expect(recorder.finishWithoutMessages).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(),
+      "provider_error",
+    );
+  });
+
   it.each([
     { text: "", rule: "本文が無い時は思考を残さない" },
     { text: "final reply", rule: "本文がある時は思考を残す" },
