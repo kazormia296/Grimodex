@@ -1680,6 +1680,84 @@ fn d4_apply_rejects_missing_positions_and_unavailable_cited_scenes() {
     }
 }
 
+fn prepare_d4_citing_only_a() -> (Database, ApplyCommitPayload, String) {
+    let mut input = set(FORESHADOW);
+    input.proposals[0].payload_json["payoffs"] = json!([]);
+    input.proposals[0].payload_json["noPayoffFound"] = json!(true);
+    env(&mut input)["evidenceSet"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|row| row["sourceKey"] == "project:scene:a");
+    let (db, plan) = d4_apply_fixture(input, "d4-citing-only-a", true);
+    let prepared = nx::narrative_extraction_prepare_commit(&db, plan.clone()).unwrap();
+    let apply = ApplyCommitPayload {
+        project_id: plan.project_id,
+        prepared_commit_id: prepared["preparedCommitId"].as_str().unwrap().into(),
+        request_id: plan.request_id,
+        session_id: plan.session_id,
+        expected_version: prepared["version"].as_i64(),
+    };
+    (db, apply, plan.applications[0].revision_id.clone())
+}
+
+#[test]
+fn d4_apply_rejects_hidden_or_deleted_cited_scene() {
+    for mutation in [
+        "UPDATE tree_nodes SET context_mode='hidden'",
+        "DELETE FROM tree_nodes",
+    ] {
+        let (db, apply, _) = prepare_d4_citing_only_a();
+        sql(&db, &format!("{mutation} WHERE id='a'"));
+        reject(&db, "NEX_SOURCE_MISSING", || {
+            nx::narrative_extraction_apply_commit(&db, apply)
+        });
+
+        let (db, apply, _) = prepare_d4_citing_only_a();
+        sql(&db, &format!("{mutation} WHERE id='b'"));
+        let applied = nx::narrative_extraction_apply_commit(&db, apply).unwrap();
+        assert_eq!(applied["status"], "applied");
+    }
+}
+
+#[test]
+fn d4_apply_unquoted_scene_edit_keeps_token_fresh() {
+    let (db, apply, revision_id) = prepare_d4_citing_only_a();
+    let applied = nx::narrative_extraction_apply_commit(&db, apply).unwrap();
+    assert_eq!(applied["status"], "applied");
+    assert!(matches!(
+        nx::run_incremental_freshness_cycle(&db).unwrap(),
+        nx::IncrementalFreshnessCycleOutcome::Processed(_)
+    ));
+
+    let assert_fresh = || {
+        db.with_conn(|conn| {
+            let (tokens, freshness): (String, String) = conn.query_row(
+                "SELECT edge.read_set_json, f.evidence_freshness
+                   FROM narrative_proposal_applications a
+                   JOIN narrative_proposals p ON p.id=a.proposal_id AND p.current_revision_id=a.revision_id
+                   JOIN narrative_proposal_decisions d ON d.proposal_id=p.id AND d.revision_id=a.revision_id
+                   JOIN narrative_dependency_edges edge ON edge.consumer_kind='application' AND edge.consumer_key=a.id
+                   JOIN narrative_consumer_freshness f ON f.consumer_kind='application' AND f.consumer_key=a.id
+                  WHERE p.id='prop' AND p.status='approved' AND a.revision_id=?1
+                    AND d.decision='approved' AND d.actor_kind='human'
+                    AND edge.source_object_identity='project:scene:a'",
+                [&revision_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(
+                serde_json::from_str::<Value>(&tokens)?,
+                json!([format!("v1@{NOW}")])
+            );
+            assert_eq!(freshness, "fresh");
+            Ok(())
+        })
+        .unwrap();
+    };
+    assert_fresh();
+    consume_single_scene_change(&db, "b");
+    assert_fresh();
+}
+
 #[test]
 fn d4_apply_schema_mutation_is_rejected_before_prepare() {
     let (db, plan) = d4_apply_fixture(set(FORESHADOW), "d4-schema-apply", true);
