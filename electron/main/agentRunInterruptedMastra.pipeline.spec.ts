@@ -179,21 +179,29 @@ it("Mastra の中断後、再開拒否を読んでも回の行と控えは変わ
       first.userMessageId,
       JSON.stringify({ format: 2, parts: [{ type: "text", text: "控え" }] }),
     );
-  await f.db
-    .prepare(
-      "INSERT INTO mastra_message_parts(run_id, project_id, chat_session_id, step_number, sdk_message_id, parts_json) VALUES (?, ?, ?, ?, ?, ?)",
-    )
-    .run(
-      target.runId,
-      scope.projectId,
-      scope.chatSessionId,
-      1,
-      "sdk-message",
-      JSON.stringify({ format: 2, parts: [{ type: "text", text: "下書き" }] }),
-    );
+  const step = {
+    ...target,
+    turnId: first.operationId,
+    stepNumber: 1,
+  };
+  await f.native.memory_step_open!({
+    ...step,
+    sdkMessageId: first.assistantMessageId,
+    calls: [],
+    response: { blocks: [{ type: "text", content: "下書き" }] },
+  });
+  await f.native.memory_step_close!(step);
 
-  await recorder.interrupt(first, "renderer_lost");
   const before = { runs: await f.runs(), related: await f.related() };
+  await recorder.interrupt(first, "renderer_lost");
+  await expect(
+    f.native.agentRunClaim!({
+      runId: target.runId,
+      expectedVersion: 1,
+      requestId: randomUUID(),
+      gate: { kind: "allowed" },
+    }),
+  ).rejects.toThrow("AGENT_RUN_NOT_RESUMABLE");
   expect(
     await invoke(resume, {
       ...target,
@@ -206,6 +214,7 @@ it("Mastra の中断後、再開拒否を読んでも回の行と控えは変わ
       originRoute: "mastra",
       resumable: false,
       resumeKind: null,
+      reason: { kind: "not_resumable", code: "route_unsupported" },
     }),
   );
   expect(await invoke(interruptedContent, target)).toMatchObject(
