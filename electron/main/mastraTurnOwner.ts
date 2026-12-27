@@ -2880,6 +2880,8 @@ export function createMastraTurnOwner(
           const limitReason = getAgentLimitReason(loopState);
           if (limitReason !== null && !loopState.limitMessageInserted) {
             loopState = insertLimitMessage(loopState);
+            // 定義は送信に残すが、送信準備が失敗しても実行は許可しない。
+            declaredToolNames.clear();
             messages = [
               ...messages,
               {
@@ -2891,11 +2893,9 @@ export function createMastraTurnOwner(
               },
             ];
           }
-          const restrictedTools = loopState.limitMessageInserted
-            ? []
-            : turn.readOnlyContinuation
-              ? readToolDefinitions
-              : undefined;
+          const restrictedTools = turn.readOnlyContinuation
+            ? readToolDefinitions
+            : undefined;
           const preparedRequest: AgentAuditRequest = {
             ...auditRequest,
             messages,
@@ -2953,9 +2953,11 @@ export function createMastraTurnOwner(
               finalized.transport.systemCacheSegments ?? null;
             preparedRequest.systemVolatileTail =
               finalized.transport.systemVolatileTail ?? null;
-            declaredToolNames = new Set(
-              preparedRequest.tools?.map(({ name }) => name) ?? [],
-            );
+            if (!loopState.limitMessageInserted) {
+              declaredToolNames = new Set(
+                preparedRequest.tools?.map(({ name }) => name) ?? [],
+              );
+            }
             preparedSendProgress = {
               sendIndex: ctx.sendIndex,
               overflow,
@@ -2973,6 +2975,7 @@ export function createMastraTurnOwner(
               !lifecycle ||
               ctx.sendIndex !== 0 ||
               turn.recordingRefused ||
+              loopState.limitMessageInserted ||
               restrictedTools ||
               toolDefinitions.length === readToolDefinitions.length ||
               returnedMastraRuns(memoryRunKey).length > 0 ||

@@ -4318,7 +4318,7 @@ describe("M4 read bindings (T-b)", () => {
     );
   });
 
-  it("rejects a tool at the execution boundary after the owner's limit removes its declaration", async () => {
+  it("rejects tool calls after the limit even though the request still lists the tools", async () => {
     const responses: AgentWireResponse[] = [
       {
         blocks: [
@@ -4334,6 +4334,12 @@ describe("M4 read bindings (T-b)", () => {
             name: "get_scene",
             input: {},
           },
+          {
+            type: "tool_use",
+            id: "after-limit-search",
+            name: "search_events",
+            input: {},
+          },
         ],
         stopReason: "tool_use",
       },
@@ -4346,9 +4352,15 @@ describe("M4 read bindings (T-b)", () => {
           ({ name }) => name === "get_scene",
         );
         if (!binding) throw new Error("get_scene binding missing");
+        const search = input.bindings?.find(
+          ({ name }) => name === "search_events",
+        );
+        if (!search) throw new Error("search_events binding missing");
         const execution = vi.spyOn(binding, "execute");
+        const afterLimit = vi.spyOn(search, "execute");
         await driveCoreReadOwnerLoop(input, true);
         expect(execution).toHaveBeenCalledTimes(1);
+        expect(afterLimit).not.toHaveBeenCalled();
       },
     });
     const { context } = h.newContext();
@@ -4356,23 +4368,29 @@ describe("M4 read bindings (T-b)", () => {
       await h.owner.start(
         context,
         startRequest(TURN_A, {
-          tools: ["get_scene"],
+          tools: ["get_scene", "search_events"],
           loop: { ...startRequest(TURN_A).loop, maxToolCalls: 1 },
         }),
       ),
     );
 
     expect(result.loopResult?.stoppedReason).toBe("limit_calls");
-    expect(
-      h.sends[2]?.args.messages.filter(
-        (message) => message.role === "tool_result",
-      ),
-    ).toContainEqual({
-      role: "tool_result",
-      toolUseId: "after-limit-call",
-      content: "Error: Tool not available this turn: get_scene",
-      isError: true,
-    });
+    expect(h.sends[0]?.args.tools?.map(({ name }) => name)).toEqual([
+      "get_scene",
+      "search_events",
+    ]);
+    expect(h.sends[1]?.args.tools).toEqual(h.sends[0]?.args.tools);
+    for (const [toolUseId, name] of [
+      ["after-limit-call", "get_scene"],
+      ["after-limit-search", "search_events"],
+    ]) {
+      expect(h.sends[2]?.args.messages).toContainEqual({
+        role: "tool_result",
+        toolUseId,
+        content: `Error: Tool not available this turn: ${name}`,
+        isError: true,
+      });
+    }
   });
 
   it("short-circuits a fully injected entry with the legacy handler result", async () => {
@@ -4841,7 +4859,7 @@ describe("loop results (R2-b2)", () => {
     }
   });
 
-  it("adds control once, then keeps later sends tool-free", async () => {
+  it("adds control once and keeps the same tool definitions on later sends", async () => {
     const declaredTools: AgentAuditRequest["tools"] = [
       {
         name: "get_scene",
@@ -4888,8 +4906,8 @@ describe("loop results (R2-b2)", () => {
             (message) => message.role === "user" && message.content === "calls",
           ),
         ).toHaveLength(1);
-        expect(second.prepared.tools).toEqual([]);
-        expect(h.sends[1]?.args).not.toHaveProperty("tools");
+        expect(second.prepared.tools).toEqual(declaredTools);
+        expect(h.sends[1]?.args.tools).toEqual(declaredTools);
         messages = second.prepared.messages.slice(1);
 
         const third = await sendPreparedRequest(
@@ -4902,7 +4920,8 @@ describe("loop results (R2-b2)", () => {
             (message) => message.role === "user" && message.content === "calls",
           ),
         ).toHaveLength(1);
-        expect(third.prepared.tools).toEqual([]);
+        expect(third.prepared.tools).toEqual(declaredTools);
+        expect(h.sends[2]?.args.tools).toEqual(declaredTools);
       },
     });
     const { context } = h.newContext();
@@ -4917,6 +4936,35 @@ describe("loop results (R2-b2)", () => {
     );
     expect(result.loopResult?.stoppedReason).toBe("limit_calls");
     expect(h.sends).toHaveLength(3);
+  });
+
+  it("closes execution even if preparing the limit message exceeds the context window", async () => {
+    const h = harness({
+      responses: [responseWith("tool_use", "first", ["get_scene"])],
+      runTurn: async (input) => {
+        await sendPreparedRequest(input, auditRequestFor(input), 0);
+        expect(input.isToolDeclared?.("get_scene")).toBe(true);
+        const next = auditRequestFor(input, [
+          ...input.messages,
+          { role: "assistant", content: "x".repeat(8000) },
+        ]);
+        try {
+          await sendPreparedRequest(input, next, 1);
+        } finally {
+          expect(input.isToolDeclared?.("get_scene")).toBe(false);
+        }
+      },
+    });
+    const { context } = h.newContext();
+    const result = await h.owner.start(
+      context,
+      startRequest(TURN_A, {
+        tools: ["get_scene"],
+        loop: { ...startRequest(TURN_A).loop, maxToolCalls: 1 },
+      }),
+    );
+    expect(result.status).toBe("context-window-exceeded");
+    expect(h.sends).toHaveLength(1);
   });
 
   it("reports a limit reached by the final response even when the runtime ends without another send", async () => {

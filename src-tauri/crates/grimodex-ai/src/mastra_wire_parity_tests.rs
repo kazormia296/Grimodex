@@ -254,13 +254,19 @@ fn request_head(
 /// napi `send_agent_message` と同じ変換で `ChatParams` を作り、実際の送信関数を呼んで最終 body を取る。
 /// settings はダミー（provider は route から、model は args の override が無ければ既定値）。
 async fn capture_wire(route: Route, args: &serde_json::Value) -> anyhow::Result<Wire> {
-    capture_request(route, args, None).await
+    capture_request(route, args, SendPath::Agent).await
+}
+
+enum SendPath<'a> {
+    Agent,
+    Chat(&'a [(&'a str, &'a str)]),
+    ChatWithTools(&'a [AgentToolDef]),
 }
 
 async fn capture_request(
     route: Route,
     args: &serde_json::Value,
-    direct_messages: Option<&[(&str, &str)]>,
+    path: SendPath<'_>,
 ) -> anyhow::Result<Wire> {
     let req: WireArgs = serde_json::from_value(args.clone())?;
 
@@ -305,9 +311,10 @@ async fn capture_request(
     let observer = Arc::new(StopBeforeSendObserver::default());
     params.http_retry_observer = Some(observer.clone());
 
-    let outcome = match direct_messages {
-        Some(messages) => send_chat(&params, messages).await,
-        None => send_agent_chat(&params, &req.messages, req.tools.as_deref()).await,
+    let outcome = match path {
+        SendPath::Agent => send_agent_chat(&params, &req.messages, req.tools.as_deref()).await,
+        SendPath::Chat(messages) => send_chat(&params, messages).await,
+        SendPath::ChatWithTools(tools) => send_chat_with_tools(&params, &req.messages, tools).await,
     };
     let error = match outcome {
         Ok(_) => anyhow::bail!("送信前に止まらなかった（observer が効いていない）"),
@@ -391,7 +398,7 @@ async fn mastra_without_tools_matches_direct_chat_body_bytes() -> anyhow::Result
                 .iter()
                 .map(|(role, content)| json!({"role":role, "content":content}))
                 .collect();
-            let direct = capture_request(settings_route, &args, Some(&messages)).await?;
+            let direct = capture_request(settings_route, &args, SendPath::Chat(&messages)).await?;
             let mastra = capture_wire(settings_route, &args).await?;
             args["tools"] = json!([]);
             let legacy = capture_wire(settings_route, &args).await?;
@@ -409,6 +416,35 @@ async fn mastra_without_tools_matches_direct_chat_body_bytes() -> anyhow::Result
         }
     }
     assert!(differences.is_empty(), "{}", differences.join("\n"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn mastra_after_limit_matches_direct_chat_with_tools_bytes() -> anyhow::Result<()> {
+    use serde_json::{json, Value};
+
+    for route in Route::ALL {
+        let mut args = sample_args(route, SAMPLE_INPUT, SAMPLE_SCHEMA);
+        args["messages"].as_array_mut().unwrap().push(json!({
+            "role":"user", "content":"calls"
+        }));
+        // 履歴で使った道具だけでなく未使用の定義も含めて比べる。
+        args["tools"].as_array_mut().unwrap().push(json!({
+            "name":"get_scene", "description":"read", "inputSchema":{"type":"object"}
+        }));
+        let tools: Vec<AgentToolDef> = serde_json::from_value(args["tools"].clone())?;
+        let direct = capture_request(route, &args, SendPath::ChatWithTools(&tools)).await?;
+        let mastra = capture_wire(route, &args).await?;
+        let body: Value = serde_json::from_str(&mastra.body)?;
+        assert_eq!(
+            body["tools"].as_array().unwrap().len(),
+            2,
+            "{}",
+            route.name()
+        );
+        compare_wires(&direct, &mastra)
+            .unwrap_or_else(|message| panic!("{}: {message}", route.name()));
+    }
     Ok(())
 }
 
