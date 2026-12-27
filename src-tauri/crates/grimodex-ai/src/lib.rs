@@ -2398,6 +2398,10 @@ fn build_ainoverist_chat_body(
     body
 }
 
+// 固定 URL の代わりに、この試験の future 内だけループバックへ送る。
+#[cfg(any(test, feature = "local-memory-measurement"))]
+tokio::task_local! { pub static AINOVERIST_MOCK_PORT: u16; }
+
 /// AI のべりすと用リクエストを構築・送信し、ChatResponse に変換する。
 async fn send_chat_ainoverist(
     client: &reqwest::Client,
@@ -2411,21 +2415,29 @@ async fn send_chat_ainoverist(
             "AI のべりすと: base URL が設定されていません"
         ));
     }
-    let result = post_ainoverist_chat(client.post(url), params, messages).await?;
-    let response = parse_ainoverist_response(&result);
+    let request = client.post(url);
+    #[cfg(any(test, feature = "local-memory-measurement"))]
+    let request = match AINOVERIST_MOCK_PORT.try_with(|port| *port) {
+        Ok(port) => reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?
+            .post(format!("http://127.0.0.1:{port}/api")),
+        Err(_) => request,
+    };
+    let result = post_ainoverist_chat(request, params, messages).await?;
+    let response = parse_ainoverist_response(&result)?;
     if connection_test {
-        let text = response.ok().and_then(|response| {
-            response.blocks.into_iter().find_map(|block| match block {
-                ResponseBlock::Text { content } => Some(content),
-                _ => None,
-            })
+        let text = response.blocks.into_iter().find_map(|block| match block {
+            ResponseBlock::Text { content } => Some(content),
+            _ => None,
         });
         return Ok(connection_reply(
             text.as_deref()
                 .unwrap_or("Connection successful (empty response)"),
         ));
     }
-    response
+    Ok(response)
 }
 
 async fn post_ainoverist_chat(
@@ -3065,7 +3077,7 @@ pub async fn send_connection_chat(
     send_chat_using(&ai_http_client()?, params, messages, true).await
 }
 
-// 接続確認は HTTP 成功かつ JSON なら本文がなくても成功。Responses は専用の判定を使う。
+// 接続確認は提供元ごとの応答判定を通れば、本文がなくても成功。
 fn connection_reply(text: &str) -> ChatResponse {
     ChatResponse {
         blocks: vec![ResponseBlock::Text {
@@ -9826,6 +9838,81 @@ mod tests {
         fn attempt_finished(&self, attempt: &HttpAttemptFinished) -> anyhow::Result<()> {
             self.recording.attempt_finished(attempt)
         }
+    }
+
+    async fn legacy_connection_reply(body: &str) -> anyhow::Result<ChatResponse> {
+        let settings = AiSettings {
+            provider: AiProvider::AiNovelist,
+            model: "spiko".into(),
+            ..Default::default()
+        };
+        let mut params = build_chat_params(
+            &settings,
+            "fixture",
+            None,
+            should_retry_429(&settings),
+            AiNovelistMode::Chat,
+            Some("legacy".into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        configure_connection_test(&mut params);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let server = async {
+            let (mut socket, _) = listener.accept().await?;
+            read_test_http_request(&mut socket).await?;
+            write_test_http_response(&mut socket, "200 OK", &[], body).await
+        };
+        let send = AINOVERIST_MOCK_PORT.scope(
+            listener.local_addr()?.port(),
+            send_connection_chat(&params, &[("user", "probe")]),
+        );
+        let (result, served) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(send, server) })
+                .await?;
+        served?;
+        result
+    }
+
+    #[tokio::test]
+    async fn connection_test_ai_novelist_rejects_empty_object() {
+        let error = legacy_connection_reply("{}").await.unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("data フィールドが見つかりません"));
+    }
+
+    #[tokio::test]
+    async fn connection_test_ai_novelist_rejects_error_on_http_success() {
+        let error = legacy_connection_reply(r#"{"error":"busy"}"#)
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("data フィールドが見つかりません"));
+    }
+
+    #[tokio::test]
+    async fn connection_test_ai_novelist_checks_data_before_fallback() -> anyhow::Result<()> {
+        let error = legacy_connection_reply(r#"{"data":null}"#)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("data フィールドの形状が不正"));
+        for (body, expected) in [
+            (r#"{"data":["ok"]}"#, "ok"),
+            (r#"{"data":""}"#, "Connection successful (empty response)"),
+        ] {
+            let reply = legacy_connection_reply(body).await?;
+            assert!(
+                matches!(reply.blocks.as_slice(), [ResponseBlock::Text { content }] if content == expected)
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]

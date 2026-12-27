@@ -19030,6 +19030,110 @@ mod native_ai_http_audit_tests {
         }
     }
 
+    async fn serve_ai_novelist_429(
+        listener: &tokio::net::TcpListener,
+        attempts: &mut usize,
+    ) -> anyhow::Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        loop {
+            let (mut socket, _) = listener.accept().await?;
+            let mut reader = BufReader::new(&mut socket);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                anyhow::ensure!(
+                    reader.read_line(&mut headers).await? > 0,
+                    "incomplete HTTP request"
+                );
+            }
+            assert!(headers.starts_with("POST /api "));
+            let length = headers
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+                .expect("Content-Length")
+                .1
+                .trim()
+                .parse::<usize>()?;
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).await?;
+            *attempts += 1;
+            socket
+                .write_all(
+                    b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\n\
+                      Content-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                .await?;
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_test_send_chat_message_ai_novelist_429() -> anyhow::Result<()> {
+        use grimodex_db::state::WorkspaceAuthority;
+        use serde_json::json;
+
+        let root = std::env::temp_dir().join(format!("grimodex-chat-{}", uuid::Uuid::new_v4()));
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace)?;
+        let database = Database::new(&workspace.join("grimodex.db"))?;
+        database.migrate()?;
+        let authority = WorkspaceAuthority::from_database_for_test(database, workspace.clone())?;
+        let backend = Backend {
+            state: Arc::new(AppState::new(
+                &root.to_string_lossy(),
+                &root.to_string_lossy(),
+            )?),
+        };
+        install_test_workspace(&backend.state, authority);
+        for (path, expected) in [("ai_connection_test", 1), ("chat_nonstream", 4)] {
+            let args = json!({
+                "provider": "ai-novelist", "model": "spiko", "apiVariant": "legacy",
+                "requestMaxOutputTokens": 32, "messages": [{"role":"user", "content":"probe"}],
+                "auditContext": {
+                    "expectedWorkspacePath": workspace, "operationId": "operation",
+                    "executionId": format!("execution-{path}"), "pathId": path,
+                },
+            });
+            let context = serde_json::from_value(args["auditContext"].clone())?;
+            let events = [
+                "execution.started",
+                "request.prepared",
+                "request.dispatched",
+            ]
+            .map(|kind| {
+                let payload = if kind == "request.prepared" {
+                    json!({"captureState":"complete", "credentialsExcluded":true,
+                        "request":{"messages":args["messages"]}})
+                } else {
+                    json!({"captureState":"complete"})
+                };
+                native_ai_transport_event(&context, 0, kind, kind, 1, payload)
+            });
+            active_workspace_snapshot(&backend.state.ws)?
+                .db()
+                .append_ai_audit_events_for_scope(None, &events)?;
+
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+            let settings = serde_json::to_value(grimodex_ai::AiSettings::default())?;
+            let send = grimodex_ai::AINOVERIST_MOCK_PORT.scope(
+                listener.local_addr()?.port(),
+                backend.send_chat_message(args, settings, String::new()),
+            );
+            let mut attempts = 0;
+            let result = tokio::select! {
+                result = send => result,
+                served = serve_ai_novelist_429(&listener, &mut attempts) => return served,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("{path} timed out"),
+            };
+            let error = result.unwrap_err();
+            assert!(error.reason.contains("429"), "{path}: {error}");
+            assert_eq!(attempts, expected, "{path}");
+        }
+        drop(backend);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     #[test]
     fn native_http_observer_persists_correlated_transport_attempt_sequence() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!(
