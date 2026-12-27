@@ -589,10 +589,10 @@ pub fn get_codex_entry_full(
     let mut stmt = conn.prepare(
         "SELECT t.name FROM codex_tags t
          JOIN codex_entry_tags et ON et.tag_id = t.id
-         WHERE et.entry_id = ?1 ORDER BY t.name",
+         WHERE et.entry_id = ?1 AND t.project_id = ?2 ORDER BY t.name",
     )?;
     let tags: Vec<String> = stmt
-        .query_map(params![entry_id], |row| row.get(0))?
+        .query_map(params![entry_id, project_id], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<_>>>()
         .context("tags query failed")?;
 
@@ -603,10 +603,11 @@ pub fn get_codex_entry_full(
                 e.created_at, e.updated_at, e.version
          FROM codex_entries e
          LEFT JOIN codex_types ct ON ct.project_id = e.project_id AND ct.slug = e.type
-         WHERE e.parent_id = ?1 AND {CODEX_VISIBLE_WITHOUT_SCENE} ORDER BY e.name"
+         WHERE e.parent_id = ?1 AND e.project_id = ?2 AND {CODEX_VISIBLE_WITHOUT_SCENE}
+         ORDER BY e.name"
     ))?;
     let children: Vec<CodexEntrySummary> = stmt
-        .query_map(params![entry_id], map_codex_summary)?
+        .query_map(params![entry_id, project_id], map_codex_summary)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .context("children query failed")?;
 
@@ -4572,6 +4573,36 @@ pub(crate) mod tests {
         assert!(entry.detail_values.is_empty());
         assert!(entry.phases.is_empty());
         assert!(entry.tags.is_empty());
+    }
+
+    #[test]
+    fn test_get_codex_entry_full_scopes_children_to_project() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel A");
+        insert_project(&conn, "p2", "Novel B");
+        insert_codex_entry(&conn, "e1", "p1", "Alice", "character");
+        conn.execute(
+            "INSERT INTO codex_entries (id, project_id, parent_id, name) VALUES
+             ('e2', 'p1', 'e1', 'Bob'), ('e3', 'p2', 'e1', 'Carol')",
+            [],
+        )
+        .unwrap();
+
+        let entry = get_codex_entry_full(&conn, "p1", "e1").unwrap();
+        assert_eq!(codex_ids(&entry.children), ["e2"]);
+    }
+
+    #[test]
+    fn test_get_codex_entry_full_scopes_tags_to_project() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel A");
+        insert_project(&conn, "p2", "Novel B");
+        insert_codex_entry(&conn, "e1", "p1", "Alice", "character");
+        link_tag(&conn, "p1", "e1", "main");
+        link_tag(&conn, "p2", "e1", "guest");
+
+        let entry = get_codex_entry_full(&conn, "p1", "e1").unwrap();
+        assert_eq!(entry.tags, ["main"]);
     }
 
     #[test]
