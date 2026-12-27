@@ -26,6 +26,7 @@ import {
 } from "@/features/native-writes/writeContext";
 import { runOrdinaryTimelapseMutation } from "@/features/timelapse/bodyWriteMode";
 import { runScanStagingMutation } from "@/features/concurrency/mutationAuthority";
+import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 
 export type { CodexEntryPhase, CodexPhaseDetailOverride };
 
@@ -603,6 +604,7 @@ export type PatchPhaseAggregateInput = {
   contextMode?: string | null;
   /** Exact-after override collection (missing definitions are deleted). */
   detailOverrides: readonly PhaseDetailOverrideExactAfter[];
+  replay?: PhaseReplay;
 };
 
 export type PatchPhaseAggregateResult = {
@@ -625,6 +627,47 @@ async function patchPhaseAggregateWrite(
   token: StageWriteToken,
   input: PatchPhaseAggregateInput,
 ): Promise<PatchPhaseAggregateResult> {
+  if (input.replay) {
+    const replay = input.replay;
+    const projectId = getCurrentProjectId();
+    return runOrdinaryTimelapseMutation(
+      projectId,
+      async () => {
+        const written = await invoke<{
+          maintenanceTransactionId?: string;
+        } | null>("codex_mutate", {
+          payload: {
+            operation: "phase.aggregate",
+            projectId,
+            ...createPhaseReplayContext(replay),
+            surface: "manual",
+            phaseId: input.phaseId,
+            baseVersion: -1,
+            ...(input.label !== undefined ? { label: input.label } : {}),
+            ...(Object.prototype.hasOwnProperty.call(input, "anchorNodeId")
+              ? { anchorNodeId: input.anchorNodeId }
+              : {}),
+            ...(Object.prototype.hasOwnProperty.call(input, "summary")
+              ? { summaryOverride: input.summary ?? null }
+              : {}),
+            ...(Object.prototype.hasOwnProperty.call(input, "content")
+              ? { contentOverride: input.content ?? null }
+              : {}),
+            ...(Object.prototype.hasOwnProperty.call(input, "contextMode")
+              ? { contextModeOverride: input.contextMode ?? null }
+              : {}),
+            detailOverrides: input.detailOverrides,
+          },
+        });
+        const phase = await getPhase(input.phaseId);
+        if (!phase) throw new PhaseVersionConflictError(input.phaseId);
+        const overrides = await listDetailOverridesByPhase(input.phaseId);
+        return attachNativeMutationMetadata({ phase, overrides }, written);
+      },
+      input.preexistingDraft ? { preexistingDraft: true } : undefined,
+    );
+  }
+
   let current = await getPhase(input.phaseId);
   if (!current) {
     throw new Error(`Phase '${input.phaseId}' not found`);
@@ -667,31 +710,35 @@ async function patchPhaseAggregateWrite(
       await markImpactBaselinePhasesRestricted(currentPhase.entryId);
     }
 
+    let written: { maintenanceTransactionId?: string } | null | undefined;
     try {
-      await invoke("codex_mutate", {
-        payload: {
-          operation: "phase.aggregate",
-          projectId,
-          ...createCanonicalWriteContext(),
-          surface: "manual",
-          phaseId: input.phaseId,
-          baseVersion: input.baseVersion,
-          ...(input.label !== undefined ? { label: input.label } : {}),
-          ...(Object.prototype.hasOwnProperty.call(input, "anchorNodeId")
-            ? { anchorNodeId: input.anchorNodeId }
-            : {}),
-          ...(Object.prototype.hasOwnProperty.call(input, "summary")
-            ? { summaryOverride: input.summary ?? null }
-            : {}),
-          ...(Object.prototype.hasOwnProperty.call(input, "content")
-            ? { contentOverride: input.content ?? null }
-            : {}),
-          ...(Object.prototype.hasOwnProperty.call(input, "contextMode")
-            ? { contextModeOverride: input.contextMode ?? null }
-            : {}),
-          detailOverrides: input.detailOverrides,
+      written = await invoke<{ maintenanceTransactionId?: string } | null>(
+        "codex_mutate",
+        {
+          payload: {
+            operation: "phase.aggregate",
+            projectId,
+            ...createCanonicalWriteContext(),
+            surface: "manual",
+            phaseId: input.phaseId,
+            baseVersion: input.baseVersion,
+            ...(input.label !== undefined ? { label: input.label } : {}),
+            ...(Object.prototype.hasOwnProperty.call(input, "anchorNodeId")
+              ? { anchorNodeId: input.anchorNodeId }
+              : {}),
+            ...(Object.prototype.hasOwnProperty.call(input, "summary")
+              ? { summaryOverride: input.summary ?? null }
+              : {}),
+            ...(Object.prototype.hasOwnProperty.call(input, "content")
+              ? { contentOverride: input.content ?? null }
+              : {}),
+            ...(Object.prototype.hasOwnProperty.call(input, "contextMode")
+              ? { contextModeOverride: input.contextMode ?? null }
+              : {}),
+            detailOverrides: input.detailOverrides,
+          },
         },
-      });
+      );
     } catch (error) {
       const message = String(error);
       if (
@@ -714,7 +761,7 @@ async function patchPhaseAggregateWrite(
       );
     }
 
-    return { phase, overrides };
+    return attachNativeMutationMetadata({ phase, overrides }, written);
   };
   return runOrdinaryTimelapseMutation(
     projectId,
