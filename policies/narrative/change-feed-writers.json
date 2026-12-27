@@ -2835,12 +2835,23 @@
           "change-feed"
         ]
       },
-      "reason": "Removes one D4 review proposal whose current revision can no longer be read, after judging that again inside the write transaction. Applied proposals are refused. The canonical event and the feed row carry IDs and a fixed reason code only. No renderer, IPC or MCP route reaches this writer yet.",
+      "reason": "Removes one D4 review proposal whose current revision can no longer be read, after judging that again inside the write transaction. Applied proposals are refused. The canonical event and the feed row carry IDs and a fixed reason code only. Electron IPC and N-API routes reach this writer; the renderer UI does not call them yet.",
       "implementation": {
         "module": "src-tauri/crates/grimodex-db/src/narrative_extraction/repository.rs",
         "symbol": "discard_unreadable_d4_proposal"
       },
-      "routes": [],
+      "routes": [
+        {
+          "surface": "electron-ipc",
+          "name": "narrative_extraction_discard_unreadable_d4_proposal",
+          "module": "electron/shared/ipcContract.ts"
+        },
+        {
+          "surface": "napi",
+          "name": "narrative_extraction_discard_unreadable_d4_proposal",
+          "module": "electron/native/grimodex-node/src/lib.rs"
+        }
+      ],
       "writerIds": ["narrative.authority"],
       "scope": "project",
       "requiredIdentities": [

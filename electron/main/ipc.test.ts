@@ -10688,6 +10688,33 @@ describe("get_model_capability_snapshot（PR-C2、読み取り専用の typed IP
   });
 });
 
+describe("開けない D4 提案の破棄: Human 専用の呼び口", () => {
+  const command = "narrative_extraction_discard_unreadable_d4_proposal";
+  const args = { projectId: "project-a", proposalId: "proposal-a" };
+
+  it("direct args を保持し、AI tool の command / allowlist に含めない", () => {
+    expect(bindRendererAuthorityForIpc(command, args)).toEqual(args);
+    expect(
+      Object.values(AGENT_TOOL_COMMANDS).map((item) => item.command),
+    ).not.toContain(command);
+    expect(MASTRA_AGENT_TOOL_ALLOWLIST).not.toContain(command);
+  });
+
+  it.each([
+    { projectId: "project-a", proposalId: "" },
+    { projectId: 1, proposalId: "proposal-a" },
+  ])("main は不正な ID を Native 前に拒む: %j", async (invalid) => {
+    const discard = vi.fn(async () => "{}");
+    registerIpcRouter({
+      narrativeExtractionDiscardUnreadableD4Proposal: discard,
+    } as unknown as NapiBackendLike);
+    await expect(
+      invokeHandler()({ sender: { id: 911 } }, command, invalid),
+    ).resolves.toMatchObject({ ok: false });
+    expect(discard).not.toHaveBeenCalled();
+  });
+});
+
 describe("structure health decision: human-direct route only (A1)", () => {
   const command = "narrative_structure_health_decide";
   const fields = {
