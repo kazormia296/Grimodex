@@ -44,9 +44,21 @@ fn 壊れた控えでは同じ会話の返答の番号と種別が合う行だ�
             r#"metadata='{"stop_reason":"approval_timeout"}'"#,
             true,
         ),
-        ("new", "content=''", true),
-        ("old-user", "content=''", false),
-        ("neighbor", "content=''", false),
+        ("new", "content='',metadata=NULL", true),
+        ("new", r#"content='',metadata='{"resuming":true}'"#, true),
+        (
+            "new",
+            r#"content='',metadata='{"runtime_error":"down"}'"#,
+            false,
+        ),
+        (
+            "new",
+            r#"content='',metadata='{"tool_calls":[{"name":"create_snippet"}]}'"#,
+            false,
+        ),
+        ("new", r#"content='',metadata='{"stopped":true}'"#, false),
+        ("old-user", "content='',metadata=NULL", false),
+        ("neighbor", "content='',metadata=NULL", false),
     ] {
         let db = history();
         save(&db, "origin-user", "user").unwrap();
@@ -96,7 +108,7 @@ fn 返答を空にしたら番号だけを控えて移行時に再試行する()
         assert!(state.message_cleanup_incomplete);
         assert!(scalar::<bool>(
             &db,
-            "SELECT content='' FROM chat_messages WHERE id='new'"
+            "SELECT content='' AND metadata IS NULL FROM chat_messages WHERE id='new'"
         ));
         assert_eq!(
             checkpoint(&db),

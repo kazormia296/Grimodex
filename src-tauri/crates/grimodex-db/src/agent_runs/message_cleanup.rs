@@ -59,7 +59,7 @@ impl MemoryRun {
         let reply = tx.query_row(
             &format!("SELECT m.id FROM agent_runs r JOIN chat_messages m ON m.id=r.origin_assistant_message_id
              WHERE r.run_id=?1 AND m.session_id=r.chat_session_id AND m.role='assistant'
-               AND (m.content='' OR {PARTIAL_REPLY_SQL})"),
+               AND ((m.content='' AND m.metadata IS NULL) OR {PARTIAL_REPLY_SQL})"),
             [&self.id],
             |row| row.get(0),
         ).optional()?;
