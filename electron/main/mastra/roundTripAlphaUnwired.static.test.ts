@@ -29,6 +29,8 @@ it("import・再 export・動的 import・require を検出する", () => {
 });
 
 it("専用の試験以外から 1 往復の model を読み込まない", () => {
+  // Windows の区切り（\\）と POSIX の区切り（/）の差を、比べる前に揃える。
+  const normalize = (file: string) => file.replace(/\\/g, "/");
   const root = path.resolve(import.meta.dirname, "../../..");
   const files = ts.sys.readDirectory(
     root,
@@ -44,11 +46,15 @@ it("専用の試験以外から 1 往復の model を読み込まない", () => 
       "electron/preload/**/*",
       "src/**/*",
     ],
-  );
+  ).map(normalize);
   expect(files).toContain(
-    path.join(import.meta.dirname, "roundTripAlphaModel.ts"),
+    normalize(path.join(import.meta.dirname, "roundTripAlphaModel.ts")),
   );
   expect(
-    files.filter((file) => referencesAlpha(fs.readFileSync(file, "utf8"))),
+    files.filter(
+      (file) =>
+        !file.endsWith("electron/main/mastra/roundTripAlphaModel.test.ts") &&
+        referencesAlpha(fs.readFileSync(file, "utf8")),
+    ),
   ).toEqual([]);
 });
