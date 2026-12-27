@@ -536,7 +536,7 @@ pub fn get_codex_entry_full(
         "SELECT d.name, d.field_type, v.value
          FROM codex_detail_values v
          JOIN codex_entries e ON e.id = v.entry_id AND e.project_id = ?2
-         JOIN codex_detail_definitions d ON d.id = v.definition_id AND d.type_slug = e.type
+         JOIN codex_detail_definitions d ON d.id = v.definition_id AND d.type_slug = e.type AND d.project_id = e.project_id
          WHERE v.entry_id = ?1 AND d.include_in_context = 1
            AND (d.field_type != 'codex_reference'
                 OR EXISTS (
