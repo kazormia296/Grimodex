@@ -93,7 +93,9 @@ function mockBackend(): NapiMemoryBackendLike & NapiMemoryVectorBackendLike {
 describe("Mastra Memory flag M seam", () => {
   beforeEach(() => {
     mocks.configs.length = 0;
-    mocks.generate.mockClear();
+    mocks.generate
+      .mockClear()
+      .mockResolvedValue({ response: { dbMessages: [] } });
   });
 
   it("leaves Agent memory unset while flag M is closed", async () => {
@@ -112,13 +114,14 @@ describe("Mastra Memory flag M seam", () => {
   });
 
   it("uses the Native adapters when flag M is open", async () => {
-    await new MemoryRuntimeOwner(mockBackend()).withTurn(
+    const result = await new MemoryRuntimeOwner(mockBackend()).withTurn(
       () => {},
       (backend) =>
         createMastraAgentRuntime().runTurn(
           turn({ backend, projectId: "p1", chatSessionId: "s1" }),
         ),
     );
+    expect(result).toEqual({ memorySaved: false });
 
     const memory = mocks.configs[0]?.memory;
     expect(memory).toBeInstanceOf(Memory);

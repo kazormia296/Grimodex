@@ -970,7 +970,7 @@ export function createChatTurnStoreActions(
             });
           });
           let agentLoopResult!: Awaited<ReturnType<typeof runAgentLoop>>;
-          let outputTruncatedForContinuation: boolean | undefined;
+          let completion = null;
           try {
             const mastraResult = mastraTurnAttempt
               ? await mastraTurnAttempt.run({
@@ -1036,9 +1036,8 @@ export function createChatTurnStoreActions(
             if (mastraResult?.kind === "cancelled") return;
             if (mastraResult?.kind === "completed") {
               mastraReturned = true;
+              completion = mastraResult;
               agentLoopResult = mastraResult.result;
-              outputTruncatedForContinuation =
-                mastraResult.outputTruncatedForContinuation;
             } else {
               if (options?._mastraOnly && unsafeFallback)
                 throw new Error(fallbackRefusalText);
@@ -1166,7 +1165,7 @@ export function createChatTurnStoreActions(
           const reason = agentContinuationReason(
             {
               outputTruncated:
-                outputTruncatedForContinuation ?? outputTruncated,
+                completion?.outputTruncatedForContinuation ?? outputTruncated,
               stoppedReason: agentLoopResult.stoppedReason,
             },
             agentModeForThisSend &&
@@ -1241,6 +1240,7 @@ export function createChatTurnStoreActions(
               : lastMsg;
           // 表示先から消えた返信の復元は保存用。使用量と題名には表示中の行を使う。
           await recovery.persistAgentTurn({
+            memorySaved: completion?.memorySaved,
             mastraWord: mastraTurnAdmitted
               ? mastraStopWord(stoppedAgentTurnCanFinalize, sendControl)
               : undefined,

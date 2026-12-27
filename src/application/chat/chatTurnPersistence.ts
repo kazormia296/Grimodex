@@ -16,11 +16,10 @@ interface CompletedTurnPersistenceSteps {
   finalize?: () => Promise<void>;
 }
 
-/** M turns are persisted by the main adapter; legacy turns stay renderer-owned. */
 export function shouldPersistChatTurnInRenderer(
-  isMastraMemoryTurn: boolean,
+  memorySaved?: boolean,
 ): boolean {
-  return !isMastraMemoryTurn;
+  return memorySaved !== true;
 }
 
 /**

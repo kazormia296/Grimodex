@@ -212,7 +212,9 @@ export interface MastraAgentRuntime {
    * 1 turn を回す。旗 M の入力がなければ memory 無しの Agent を作り、adapter の model で `generate` を 1 回呼ぶ。
    * 応答の本体は呼び手が audit の complete で受ける（生の `AgentWireResponse`。Mastra の text は使わない）。
    */
-  runTurn(input: MastraAgentTurnInput): Promise<void>;
+  runTurn(
+    input: MastraAgentTurnInput,
+  ): Promise<void | { memorySaved: boolean }>;
 }
 
 /** `require` した module の形（loader が検査する）。 */
@@ -257,6 +259,23 @@ function createMastraLogger(sink: MastraAgentLogSink): MastraLogger {
   } as unknown as MastraLogger;
 }
 
+// 履歴の読取りや保存要求だけでは、今回の返答を保存した証拠にならない。
+class TurnMemoryStorage extends NativeMemoryStorage {
+  readonly savedReplyIds = new Set<string>();
+
+  override async saveMessages(
+    args: Parameters<NativeMemoryStorage["saveMessages"]>[0],
+  ) {
+    const saved = await super.saveMessages(args);
+    // 同じ ID を再保存した場合は最後の応答を使う。
+    for (const message of args.messages) this.savedReplyIds.delete(message.id);
+    for (const message of saved.messages) {
+      if (message.role === "assistant") this.savedReplyIds.add(message.id);
+    }
+    return saved;
+  }
+}
+
 /** M4 turn tools の Agent を作る。workspace・skills・mcp・browser は渡さない。 */
 async function createAgent(
   model: ConstructorParameters<typeof Agent>[0]["model"],
@@ -279,9 +298,10 @@ async function createAgent(
   };
   let threadOptions: { memory?: { thread: string; resource: string } } = {};
   let authorMemoryContext: string | undefined;
+  let storage: TurnMemoryStorage | undefined;
   if (memoryInput) {
     const { backend, projectId, chatSessionId } = memoryInput;
-    const storage = new NativeMemoryStorage(
+    storage = new TurnMemoryStorage(
       backend,
       projectId,
       assertMessagesCanBeSaved,
@@ -293,6 +313,7 @@ async function createAgent(
         : undefined,
       providerIdsBySdkId,
       memoryInput.getSaveRun,
+      memoryInput.onSaveOutcome,
     );
     const resource = await storage.getProjectResource();
     const thread =
@@ -358,7 +379,7 @@ async function createAgent(
   }
   const agent = new Agent(config);
   agent.__setLogger(logger);
-  return { agent, threadOptions, authorMemoryContext };
+  return { agent, threadOptions, authorMemoryContext, storage };
 }
 
 function prepareMemorySystem(request: AgentAuditRequest, instructions: string) {
@@ -578,15 +599,16 @@ function createRuntime(
         // Mastra reads the previous turns from the bound thread.
         messages = [current];
       }
-      const { agent, threadOptions, authorMemoryContext } = await createAgent(
-        model,
-        input.instructions,
-        logger,
-        providerIdsBySdkId,
-        tools,
-        input.memory,
-        steps?.assertReady,
-      );
+      const { agent, threadOptions, authorMemoryContext, storage } =
+        await createAgent(
+          model,
+          input.instructions,
+          logger,
+          providerIdsBySdkId,
+          tools,
+          input.memory,
+          steps?.assertReady,
+        );
       const instructionsWithMemory = authorMemoryContext
         ? [input.instructions, authorMemoryContext].join("\n\n")
         : input.instructions;
@@ -604,7 +626,7 @@ function createRuntime(
             ? { role: "user", content: message.content }
             : { role: "assistant", content: message.content },
       );
-      await agent.generate(
+      const result = await agent.generate(
         history ? [...prompt, ...history.messages] : prompt,
         {
           ...AGENT_CALL_OPTIONS,
@@ -630,6 +652,15 @@ function createRuntime(
         },
       );
       steps?.assertReady();
+      if (storage) {
+        const reply = result.response.dbMessages?.at(-1);
+        return {
+          memorySaved:
+            reply?.role === "assistant" &&
+            !!reply.id &&
+            storage.savedReplyIds.has(reply.id),
+        };
+      }
     },
   };
 }
