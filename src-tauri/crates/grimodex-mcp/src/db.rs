@@ -4611,6 +4611,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn get_codex_entry_full_omits_parent_from_another_project() {
+        let conn = make_simple_db();
+        conn.execute_batch(
+            "INSERT INTO codex_entries (id, project_id, parent_id) VALUES
+                ('parent', 'p2', NULL), ('child', 'p1', 'parent');",
+        )
+        .unwrap();
+
+        let child = get_codex_entry_full(&conn, "p1", "child").unwrap();
+        assert_eq!(child.summary.parent_id, None);
+    }
+
+    #[test]
+    fn get_codex_entry_full_limits_entry_and_child_tags_to_project() {
+        let conn = make_simple_db();
+        conn.execute_batch(
+            r#"INSERT INTO codex_entries (id, project_id, parent_id) VALUES
+                ('entry', 'p1', NULL), ('child', 'p1', 'entry'), ('other', 'p2', 'entry');
+               INSERT INTO codex_tags (id, project_id, name, color) VALUES
+                ('a', 'p1', 'local', 'blue'), ('b', 'p2', 'foreign', NULL);
+               INSERT INTO codex_entry_tags (entry_id, tag_id) VALUES
+                ('entry', 'a'), ('entry', 'b'), ('child', 'b'), ('other', 'b');
+               UPDATE codex_entries SET tags_cache = '[{"name":"foreign","color":null}]';
+               UPDATE codex_entries SET tags_cache =
+                '[{"name":"local","color":"blue"},{"name":"foreign","color":null}]'
+                WHERE id = 'entry';"#,
+        )
+        .unwrap();
+
+        let entry = get_codex_entry_full(&conn, "p1", "entry").unwrap();
+        assert_eq!(
+            entry.summary.tags_cache.as_deref(),
+            Some(r#"[{"name":"local","color":"blue"}]"#)
+        );
+        assert_eq!(codex_ids(&entry.children), ["child"]);
+        assert_eq!(entry.children[0].tags_cache.as_deref(), Some("[]"));
+        assert_eq!(entry.tags, ["local"]);
+    }
+
+    #[test]
     fn test_get_codex_entry_full_filters_details_by_include_in_context() {
         // チャット注入・アプリ内 Agent ツール (toolExecutors) と同じく
         // include_in_context=1 の detail のみ返す（外部 MCP だけ全件返す非対称の解消）
