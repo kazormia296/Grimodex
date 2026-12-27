@@ -1,6 +1,12 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import {
+  act,
+  render,
+  screen,
+  fireEvent,
+  waitFor,
+} from "@testing-library/react";
 import type { CodexEntry } from "../api";
 import type { CodexRelationRow } from "../codexRelationApi";
 
@@ -95,6 +101,79 @@ describe("CodexTypedRelationsSection", () => {
 
     notifyCodexRelationsChanged("p1");
     expect(listForEntryMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("作品が変わったら前の作品の購読を外す", async () => {
+    const otherProjectEntry = { ...self, projectId: "p2" };
+    const { rerender, unmount } = render(
+      <CodexTypedRelationsSection entry={self} />,
+    );
+    await waitFor(() => expect(listForEntryMock).toHaveBeenCalledTimes(1));
+
+    rerender(<CodexTypedRelationsSection entry={otherProjectEntry} />);
+    await waitFor(() => expect(listForEntryMock).toHaveBeenCalledTimes(2));
+
+    act(() => notifyCodexRelationsChanged("p1"));
+    expect(listForEntryMock).toHaveBeenCalledTimes(2);
+    act(() => notifyCodexRelationsChanged("p2"));
+    expect(listForEntryMock).toHaveBeenCalledTimes(3);
+
+    unmount();
+    act(() => notifyCodexRelationsChanged("p2"));
+    expect(listForEntryMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not let an older reload overwrite a newer result", async () => {
+    let resolveOld!: (rows: CodexRelationRow[]) => void;
+    let resolveNew!: (rows: CodexRelationRow[]) => void;
+    listForEntryMock
+      .mockResolvedValueOnce([])
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveOld = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveNew = resolve;
+          }),
+      );
+    render(<CodexTypedRelationsSection entry={self} />);
+    await waitFor(() => expect(listForEntryMock).toHaveBeenCalledTimes(1));
+
+    act(() => notifyCodexRelationsChanged("p1"));
+    act(() => notifyCodexRelationsChanged("p1"));
+    await waitFor(() => expect(listForEntryMock).toHaveBeenCalledTimes(3));
+    await act(async () => {
+      resolveNew([
+        {
+          id: "new",
+          projectId: "p1",
+          fromCodexId: "e1",
+          toCodexId: "e2",
+          relationType: "friend",
+          label: "新しい結果",
+        },
+      ] as CodexRelationRow[]);
+    });
+    expect(await screen.findByText("新しい結果")).toBeInTheDocument();
+
+    await act(async () => {
+      resolveOld([
+        {
+          id: "old",
+          projectId: "p1",
+          fromCodexId: "e1",
+          toCodexId: "e2",
+          relationType: "friend",
+          label: "古い結果",
+        },
+      ] as CodexRelationRow[]);
+    });
+    expect(screen.getByText("新しい結果")).toBeInTheDocument();
+    expect(screen.queryByText("古い結果")).not.toBeInTheDocument();
   });
 
   it("keeps a stable direct-review launcher on an existing relation row", async () => {
