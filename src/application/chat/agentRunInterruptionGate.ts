@@ -124,7 +124,11 @@ export function checkSelectedRun(
         store.getState().selection?.request === selection.request
       );
     }
-    if (typeof run !== "object" || !("phase" in run)) {
+    if (
+      typeof run !== "object" ||
+      !("phase" in run) ||
+      run.phase === "waiting_for_recovery"
+    ) {
       const unavailable =
         typeof run === "object" && run.status === "unavailable";
       const unverified = typeof run !== "object" || unavailable;
@@ -148,8 +152,6 @@ export function checkSelectedRun(
       return await passKnownStatus(run);
     }
     const interruptedRun = run as AgentRunInterruptedStatus;
-    if (interruptedRun.phase === "waiting_for_recovery")
-      return entry !== "discard";
     if (!sameSelection() || !isIdle() || isBusy()) return false;
 
     const matchesRun = () => {
