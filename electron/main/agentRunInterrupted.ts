@@ -1098,7 +1098,11 @@ export async function closeInterruptedAfterPreserve(
         if (row.version !== expectedVersion) return { status: "conflict" };
         const state = await classify(reader, request, row);
         const plan = state?.plan;
-        if (plan === "unavailable" && state?.unreadableCheckpoint) {
+        if (
+          plan === "unavailable" &&
+          state?.unreadableCheckpoint &&
+          historyCutMessageId === undefined
+        ) {
           const raw = await reader.native("agentRunGetRunView", { runId });
           if (
             !isRecord(raw) ||

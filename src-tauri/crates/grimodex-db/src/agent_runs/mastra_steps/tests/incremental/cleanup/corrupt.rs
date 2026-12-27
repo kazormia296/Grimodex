@@ -1,6 +1,109 @@
 use super::*;
 
 #[test]
+fn 返答の番号がなくても読める控えで破棄と完了と置き換えができる() {
+    for path in ["discard", "complete", "replace"] {
+        let db = history();
+        execute(
+            &db,
+            "UPDATE agent_runs SET origin_assistant_message_id=NULL",
+        );
+        let state = if path == "complete" {
+            let expected = without_reasoning(&db, "new");
+            let state = finish_run_without_messages(
+                &db,
+                run().run_id,
+                "owner",
+                0,
+                TerminalOutcome::Completed,
+            )
+            .unwrap();
+            assert_eq!(state.status, "completed");
+            assert_eq!(parts(&db, "new"), expected);
+            state
+        } else {
+            interrupt(&db);
+            let state = discard(&db, path == "replace").unwrap();
+            assert_eq!(state.status, "discarded");
+            assert_eq!(rows(&db, "id='new'"), "[]");
+            state
+        };
+        assert!(!state.message_cleanup_incomplete);
+    }
+}
+
+#[test]
+fn 壊れた控えでは同じ会話の返答の番号と種別が合う行だけを破棄する() {
+    for (id, delete) in [("new", true), ("old-user", false), ("neighbor", false)] {
+        let db = history();
+        save(&db, "origin-user", "user").unwrap();
+        interrupt(&db);
+        execute(
+            &db,
+            &format!(
+                "UPDATE agent_runs SET checkpoint='broken',origin_assistant_message_id='{id}'"
+            ),
+        );
+        assert!(written_message_ids(&db.lock().unwrap(), run().run_id).is_none());
+        let keep = rows(&db, if delete { "id<>'new'" } else { "1" });
+        let state = runs::discard_run_reply_only(&db, run().run_id, "owner", 1).unwrap();
+        assert_eq!(state.status, "discarded");
+        assert_eq!(rows(&db, "1"), keep);
+        assert!(scalar::<bool>(
+            &db,
+            "SELECT checkpoint IS NULL FROM agent_runs"
+        ));
+    }
+}
+
+#[test]
+fn 返答を空にしたら番号だけを控えて移行時に再試行する() {
+    for broken in [true, false] {
+        let db = history();
+        interrupt(&db);
+        if broken {
+            execute(
+                &db,
+                "UPDATE agent_runs SET checkpoint='broken',origin_assistant_message_id='new'",
+            );
+        } else {
+            execute(
+                &db,
+                "UPDATE agent_runs SET origin_assistant_message_id=NULL",
+            );
+        }
+        execute(
+            &db,
+            "CREATE TRIGGER refusal BEFORE DELETE ON chat_messages BEGIN
+             SELECT RAISE(ABORT,'NARRATIVE_CHANGE_FEED_DISCONTINUITY:fixture'); END;",
+        );
+        let state = runs::discard_run_reply_only(&db, run().run_id, "owner", 1).unwrap();
+        assert!(state.message_cleanup_incomplete);
+        assert!(scalar::<bool>(
+            &db,
+            "SELECT content='' FROM chat_messages WHERE id='new'"
+        ));
+        assert_eq!(
+            checkpoint(&db),
+            json!({"turnId":"turn","lastStep":0,"writtenMessageIds":["new"]})
+        );
+        if broken {
+            // 破棄済みで読めない控えが既にあっても、次の移行で再試行できる。
+            execute(&db, "UPDATE agent_runs SET checkpoint='broken'");
+            db.migrate().unwrap();
+            assert_eq!(checkpoint(&db)["writtenMessageIds"], json!(["new"]));
+        }
+        execute(&db, "DROP TRIGGER refusal");
+        db.migrate().unwrap();
+        assert_eq!(rows(&db, "id='new'"), "[]");
+        assert!(scalar::<bool>(
+            &db,
+            "SELECT checkpoint IS NULL FROM agent_runs"
+        ));
+    }
+}
+
+#[test]
 fn 破棄と置き換えは控えが読めなければ行を保ち結果で知らせる() {
     for raw in [
         "'private-invalid'",

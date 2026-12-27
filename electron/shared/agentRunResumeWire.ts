@@ -571,7 +571,14 @@ export function isAgentRunResumeResponse<C extends AgentRunResumeCommand>(
   if (command === closeAfterPreserve)
     return (
       (isAgentRunReadWord(
-        ["discarded", "finished", "needs_preserve", "conflict", "unavailable"],
+        [
+          "discarded",
+          "discarded_unreadable",
+          "finished",
+          "needs_preserve",
+          "conflict",
+          "unavailable",
+        ],
         value.status,
       ) &&
         exactKeys(value, ["status"])) ||

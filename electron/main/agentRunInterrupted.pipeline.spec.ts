@@ -23,6 +23,7 @@ import { createAgentRunRecorder } from "./agentRunRecorder.js";
 import { agentToolInputDigest } from "./agentToolInputDigest.js";
 import { registerIpcRouter } from "./ipc.js";
 import { createProfileEgressGate } from "./profileEgress.js";
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 
 const ipc = vi.hoisted(() => ({
   getWindow: vi.fn(),
@@ -315,6 +316,48 @@ async function startRun(historyCut = false) {
 }
 
 describe("実 Native と main IPC での中断回の保存と破棄", () => {
+  it("旧経路の控えが読めない場合は保存済みの依頼文だけを残す", async () => {
+    const { invoke, scope, recorder, runId, notification } = await startRun();
+    await saveUserMessage(invoke, scope.chatSessionId);
+    const partial = "途中の返答";
+    await saveAssistantMessage(invoke, scope.chatSessionId, partial);
+    await expect(
+      invoke(AGENT_RUN_NOTIFY_COMMAND, {
+        ...notification,
+        event: "closed",
+        word: "project_switch",
+      } satisfies AgentRunNotifyRequest),
+    ).resolves.toEqual(ok({ status: "recorded" }));
+    recorder.forgetAll();
+    const db = await openSqliteInChildProcess(
+      path.join(scope.expectedWorkspacePath, "grimodex.db"),
+    );
+    try {
+      const changed = await db
+        .prepare(
+          "UPDATE agent_runs SET checkpoint='broken', execution_owner=? WHERE run_id=? AND route='legacy'",
+        )
+        .run(randomUUID(), runId);
+      expect(changed.changes).toBe(1);
+      const response = await invoke(closeAfterPreserve, {
+        ...scope,
+        runId,
+        expectedVersion: 1,
+        operationId,
+      });
+      expect(response).toEqual(ok({ status: "discarded_unreadable" }));
+      expect(JSON.stringify(response)).not.toContain(userMessage.content);
+      expect(JSON.stringify(response)).not.toContain(partial);
+      expect(
+        await db
+          .prepare("SELECT id, content FROM chat_messages WHERE session_id=?")
+          .all(scope.chatSessionId),
+      ).toEqual([{ id: userMessage.id, content: userMessage.content }]);
+    } finally {
+      await db.close();
+    }
+  });
+
   it.each(["道具の途中", "質問待ち"])(
     "%s で中断した応答を会話に残して途中経過を消す",
     async (kind) => {

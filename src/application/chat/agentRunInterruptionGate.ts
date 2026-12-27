@@ -129,9 +129,14 @@ export function checkSelectedRun(
         expectedVersion: run.version,
         operationId: crypto.randomUUID(),
       });
-      if (result !== "discarded_unreadable") return false;
+      if (result !== "discarded" && result !== "discarded_unreadable")
+        return false;
+      // none の再読込では selection が作り直されるが、同じ選択の request は保たれる。
       await store.getState().refresh();
-      return sameSelection();
+      return (
+        canProceed() &&
+        store.getState().selection?.request === selection.request
+      );
     }
     if (typeof run !== "object" || !("phase" in run)) {
       if (

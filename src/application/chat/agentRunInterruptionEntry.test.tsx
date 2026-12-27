@@ -271,7 +271,8 @@ function respond(
   mocks.invoke.mockReset().mockImplementation(async (command) => {
     if (command === status) return discarded ? { status: "none" } : current;
     if (command === close) {
-      discarded = closeResult === "discarded";
+      discarded =
+        closeResult === "discarded" || closeResult === "discarded_unreadable";
       return { status: closeResult };
     }
     if (command === content) {
@@ -687,6 +688,18 @@ it.each(["返答の書込み", "セッション更新", "破棄"])(
     } finally {
       reserve.mockRestore();
     }
+  },
+);
+
+it.each(["discarded", "discarded_unreadable"])(
+  "読めない回の破棄が %s なら成功し状態を再読込する",
+  async (result) => {
+    respond({ status: "unavailable", runId: run.runId, version: 9 }, result);
+    const { start } = await setup();
+    const decision = start("discard");
+    fireEvent.click(await screen.findByTestId("agent-run-discard-accept"));
+    await expect(decision).resolves.toBe(true);
+    expect(mocks.invoke).toHaveBeenLastCalledWith(status, request);
   },
 );
 

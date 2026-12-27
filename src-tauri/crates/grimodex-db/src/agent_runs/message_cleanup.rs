@@ -28,7 +28,7 @@ fn try_delete(tx: &Transaction<'_>, session: &str, ids: &[String]) -> Result<boo
 enum Cleanup {
     Finish,
     Discard,
-    DiscardReplyOnly,
+    DiscardReplyOnly { memory: bool },
     Copy,
 }
 
@@ -43,7 +43,6 @@ struct MemoryRun {
     id: String,
     session: String,
     origin: String,
-    assistant: String,
 }
 
 impl MemoryRun {
@@ -52,8 +51,35 @@ impl MemoryRun {
             id: row.get(0)?,
             session: row.get(1)?,
             origin: row.get(2)?,
-            assistant: row.get(3)?,
         })
+    }
+
+    fn reply_ids(&self, tx: &Transaction<'_>) -> Result<Vec<String>> {
+        let reply = tx.query_row(
+            "SELECT m.id FROM agent_runs r JOIN chat_messages m ON m.id=r.origin_assistant_message_id
+             WHERE r.run_id=?1 AND m.session_id=r.chat_session_id AND m.role='assistant'",
+            [&self.id],
+            |row| row.get(0),
+        ).optional()?;
+        Ok(reply.into_iter().collect())
+    }
+
+    fn clear_checkpoint(&self, tx: &Transaction<'_>) -> Result<()> {
+        tx.execute(
+            "UPDATE agent_runs SET checkpoint=NULL,checkpoint_digest=NULL,checkpoint_step=0 WHERE run_id=?1",
+            [&self.id],
+        )?;
+        Ok(())
+    }
+
+    // 壊れた控えの内容を使わず、空にした返答の番号だけで再試行する。
+    fn retry_reply(&self, tx: &Transaction<'_>, ids: Vec<String>) -> Result<Outcome> {
+        self.clear_checkpoint(tx)?;
+        match retain_message_ids(tx, &self.id, ids) {
+            Ok(()) => Ok(Outcome::Retry),
+            Err(e) if e.to_string() == "MASTRA_CHECKPOINT_TOO_LARGE" => Ok(Outcome::Incomplete),
+            Err(e) => Err(e),
+        }
     }
 
     fn clean_listed(
@@ -104,8 +130,11 @@ impl MemoryRun {
                 [id],
             )?;
         }
-        if matches!(mode, Cleanup::Discard) {
-            retain_message_ids(tx, &self.id, present)?;
+        match mode {
+            Cleanup::Discard => retain_message_ids(tx, &self.id, present)?,
+            Cleanup::DiscardReplyOnly { memory: false } => return Ok(Outcome::Incomplete),
+            Cleanup::DiscardReplyOnly { memory: true } => return self.retry_reply(tx, present),
+            Cleanup::Copy | Cleanup::Finish => (),
         }
         Ok(Outcome::Retry)
     }
@@ -138,7 +167,11 @@ fn emptied_rows(tx: &Transaction<'_>, run: &MemoryRun) -> Result<Vec<String>> {
            AND NOT EXISTS(SELECT 1 FROM mastra_message_parts WHERE message_id=m.id)",
     )?;
     let mut present = Vec::new();
-    for id in written_message_ids(tx, &run.id).unwrap_or_default() {
+    let ids = match written_message_ids(tx, &run.id) {
+        Some(ids) => ids,
+        None => run.reply_ids(tx)?,
+    };
+    for id in ids {
         if id != run.origin && pending.exists(params![id, run.session])? {
             present.push(id);
         }
@@ -148,7 +181,7 @@ fn emptied_rows(tx: &Transaction<'_>, run: &MemoryRun) -> Result<Vec<String>> {
 
 fn pending_rows(tx: &Transaction<'_>) -> Result<Vec<(MemoryRun, Vec<String>)>> {
     let mut stmt = tx.prepare(
-        "SELECT run_id,chat_session_id,origin_user_message_id,origin_assistant_message_id FROM agent_runs
+        "SELECT run_id,chat_session_id,origin_user_message_id FROM agent_runs
          WHERE status='discarded' AND checkpoint IS NOT NULL AND route='mastra' AND mastra_memory_turn=1",
     )?;
     let runs = stmt
@@ -156,9 +189,6 @@ fn pending_rows(tx: &Transaction<'_>) -> Result<Vec<(MemoryRun, Vec<String>)>> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut rows = Vec::new();
     for run in runs {
-        if written_message_ids(tx, &run.id).is_none() {
-            continue;
-        }
         let present = emptied_rows(tx, &run)?;
         rows.push((run, present));
     }
@@ -168,7 +198,9 @@ fn pending_rows(tx: &Transaction<'_>) -> Result<Vec<(MemoryRun, Vec<String>)>> {
 pub(crate) fn retry_discarded(tx: &Transaction<'_>) -> Result<()> {
     for (run, present) in pending_rows(tx)? {
         if present.is_empty() || try_delete(tx, &run.session, &present)? {
-            tx.execute("UPDATE agent_runs SET checkpoint=NULL,checkpoint_digest=NULL,checkpoint_step=0 WHERE run_id=?1", [run.id])?;
+            run.clear_checkpoint(tx)?;
+        } else if written_message_ids(tx, &run.id).is_none() {
+            run.retry_reply(tx, present)?;
         }
     }
     Ok(())
@@ -185,19 +217,17 @@ pub(super) fn finish(
     }
     let run = tx
         .query_row(
-            "SELECT run_id,chat_session_id,origin_user_message_id,origin_assistant_message_id FROM agent_runs
-         WHERE run_id=?1 AND route='mastra' AND mastra_memory_turn=1",
-            [run_id],
-            MemoryRun::read,
+            "SELECT run_id,chat_session_id,origin_user_message_id,route='mastra' FROM agent_runs
+             WHERE run_id=?1 AND ((route='mastra' AND mastra_memory_turn=1) OR (?2 AND route='legacy'))",
+            params![run_id, reply_only],
+            |row| Ok((MemoryRun::read(row)?, row.get::<_, bool>(3)?)),
         )
         .optional()?;
-    let Some(run) = run else {
+    let Some((run, memory)) = run else {
         return Ok(Outcome::Complete);
     };
-    if let Some(ids) = written_message_ids(tx, run_id) {
-        let mode = if reply_only {
-            Cleanup::DiscardReplyOnly
-        } else if discard {
+    if let Some(ids) = memory.then(|| written_message_ids(tx, run_id)).flatten() {
+        let mode = if discard {
             Cleanup::Discard
         } else {
             Cleanup::Finish
@@ -205,7 +235,7 @@ pub(super) fn finish(
         return run.clean_listed(tx, ids, mode);
     }
     if reply_only {
-        return run.clean_listed(tx, vec![run.assistant.clone()], Cleanup::DiscardReplyOnly);
+        return run.clean_listed(tx, run.reply_ids(tx)?, Cleanup::DiscardReplyOnly { memory });
     }
     let Some(protected) = run.protected_ids(tx)? else {
         return Ok(Outcome::Incomplete);

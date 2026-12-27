@@ -172,6 +172,7 @@ it("close の固定応答と回収待ちの理由を受け取る", async () => {
   mocks.enabled = true;
   for (const status of [
     "discarded",
+    "discarded_unreadable",
     "finished",
     "needs_preserve",
     "conflict",
@@ -199,6 +200,7 @@ it("close で不正な理由や余分な欄を拒み、再開には close の語
     },
     { status: "finished", reason: "waiting_for_recovery" },
     { status: "discarded", extra: "余分な欄" },
+    { status: "discarded_unreadable", content: "本文" },
   ]) {
     mocks.invoke.mockResolvedValueOnce(response);
     await expect(invokeAgentRunCloseAfterPreserve(operation)).resolves.toBe(
