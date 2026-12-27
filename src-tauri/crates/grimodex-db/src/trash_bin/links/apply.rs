@@ -148,9 +148,7 @@ pub(super) fn write(
                 outcome.skip(name, UNREADABLE, 1);
                 continue;
             }
-            if let Some(reason) =
-                owner.insert(name, row, index, &mut reveals, &mut outcome.events)?
-            {
+            if let Some(reason) = owner.insert(name, row, index, &mut reveals, &mut outcome)? {
                 outcome.skip(name, reason, 1);
             }
         }
@@ -162,6 +160,7 @@ pub(super) fn write(
                 outcome.skip(name, UNREADABLE, 1);
             }
         } else {
+            outcome.wrote_links = true;
             owner.carry(event, &history::Restored::Reveal(&keys))?;
         }
     }
@@ -354,7 +353,7 @@ impl Owner<'_> {
         row: &Value,
         index: usize,
         reveals: &mut Reveals,
-        events: &mut Vec<NarrativeChangeEventInput>,
+        outcome: &mut Outcome,
     ) -> anyhow::Result<Skip> {
         let conn = self.conn;
         let id = self.id;
@@ -393,7 +392,8 @@ impl Owner<'_> {
                         .entry(event.to_owned())
                         .or_default()
                         .push((name, key));
-                    1
+                    // 開示は出来事ごとにまとめて書いた時に印を付ける。
+                    return Ok(None);
                 } else {
                     0
                 }
@@ -555,7 +555,7 @@ impl Owner<'_> {
                 )?);
                 if inserted > 0 {
                     let after = canonical_codex_detail_snapshot(conn, project, id, def)?;
-                    events.push(restored_cascade_event(
+                    outcome.events.push(restored_cascade_event(
                         json!({"kind":"codex-detail-value","valueId":value_id}),
                         &after,
                         "metadata",
@@ -660,7 +660,7 @@ impl Owner<'_> {
                 );
                 if inserted > 0 {
                     let after = canonical_codex_relation_snapshot(conn, project, &relation_id)?;
-                    events.push(restored_cascade_event(
+                    outcome.events.push(restored_cascade_event(
                         json!({"kind":"codex-relation","relationId":relation_id}),
                         &after,
                         "association",
@@ -671,6 +671,7 @@ impl Owner<'_> {
             }
             _ => return invalid,
         };
+        outcome.wrote_links |= changed > 0;
         Ok((changed == 0).then_some(OCCUPIED))
     }
 

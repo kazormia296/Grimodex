@@ -953,6 +953,7 @@ pub const TRASH_LINK_TABLES: [(&str, &str); 3] = [
         new_id TEXT NOT NULL,
         created_at TEXT NOT NULL,
         receipt_id TEXT,
+        wrote_links INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (project_id, kind, new_id)
     )",
     ),

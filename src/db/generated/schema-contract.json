@@ -16322,6 +16322,13 @@
           "notNull": false,
           "default": null,
           "primaryKey": 0
+        },
+        "wrote_links": {
+          "ordinal": 6,
+          "declaredType": "INTEGER",
+          "notNull": true,
+          "default": "0",
+          "primaryKey": 0
         }
       },
       "foreignKeys": [
@@ -16337,7 +16344,7 @@
         }
       ],
       "uniqueConstraints": [],
-      "createSql": "CREATE TABLE trash_restored_ids ( project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, kind TEXT NOT NULL, original_id TEXT NOT NULL, new_id TEXT NOT NULL, created_at TEXT NOT NULL, receipt_id TEXT, PRIMARY KEY (project_id, kind, new_id) )"
+      "createSql": "CREATE TABLE trash_restored_ids ( project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, kind TEXT NOT NULL, original_id TEXT NOT NULL, new_id TEXT NOT NULL, created_at TEXT NOT NULL, receipt_id TEXT, wrote_links INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (project_id, kind, new_id) )"
     },
     "tree_node_labels": {
       "kind": "table",

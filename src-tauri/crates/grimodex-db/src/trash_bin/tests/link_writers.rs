@@ -885,6 +885,62 @@ fn codex_delete_タイプ変更前の値は取り消しで戻しゴミ箱では�
 }
 
 #[test]
+fn codex_delete_本文だけの項目を復元して取り消しても知らせない() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SETUP)?;
+    let body = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"本文"}]}]}"#;
+    db.with_conn(|conn| {
+        conn.execute("UPDATE codex_entries SET content=?1 WHERE id='x'", [body])?;
+        Ok(())
+    })?;
+    let undone = undo_entry_after(&db, "lore", |receipt| {
+        assert_eq!(receipt["count"], 0);
+        let mut item = structure_payload(
+            "item",
+            "codex-entry",
+            json!({"originalId":"x", "name":"項目", "category":"lore", "body":body, "contextMode":"hidden"}),
+        );
+        item.link_receipt_id = receipt["receiptId"].as_str().map(str::to_owned);
+        create(&db, item)?;
+        let copy = restore(&db, restore_request("item"))?;
+        assert!(copy.skipped_links.is_empty());
+        Ok(())
+    })?;
+    assert_eq!(undone["linksExpired"], false);
+    assert_eq!(undone["skippedLinks"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn codex_delete_全件を見送って復元して取り消しても知らせない() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SETUP)?;
+    run(
+        &db,
+        "INSERT INTO event_participants VALUES('e','x','参加');
+         UPDATE codex_detail_definitions SET type_slug='character' WHERE id='d';
+         INSERT INTO codex_detail_values(id,entry_id,definition_id,value) VALUES('v','x','d','内容');",
+    )?;
+    let undone = undo_entry_after(&db, "lore", |receipt| {
+        assert_eq!(receipt["count"], 2);
+        record_codex(&db, receipt)?;
+        run(&db, "DELETE FROM events WHERE id='e'")?;
+        let copy = restore(&db, restore_request("item"))?;
+        assert_eq!(
+            serde_json::to_value(copy.skipped_links)?,
+            json!([
+                {"kind":"detail","reason":"mismatch","count":1},
+                {"kind":"participant","reason":"missing","count":1}
+            ])
+        );
+        Ok(())
+    })?;
+    assert_eq!(undone["linksExpired"], false);
+    assert_eq!(undone["skippedLinks"], json!([]));
+    Ok(())
+}
+
+#[test]
 fn codex_delete_ゴミ箱から復元して取り消すと写しの紐づけを一度知らせる() -> anyhow::Result<()> {
     let db = test_db();
     run(&db, SETUP)?;

@@ -32,6 +32,7 @@ struct Snapshot {
 
 #[derive(Default)]
 pub(crate) struct Outcome {
+    wrote_links: bool,
     pub events: Vec<NarrativeChangeEventInput>,
     pub skipped: Vec<SkippedLink>,
     pub expired: bool,
@@ -451,18 +452,20 @@ pub(crate) fn undo(
         )
         .optional()?;
     let Some((raw, unbound, expired)) = row else {
-        let consumed: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM trash_restored_ids
-            WHERE project_id=?1 AND kind=?2 AND original_id=?3 AND receipt_id=?4)",
-            params![project, kind, original, receipt],
-            |r| r.get(0),
-        )?;
+        let wrote_links = conn
+            .query_row(
+                "SELECT wrote_links FROM trash_restored_ids
+                 WHERE project_id=?1 AND kind=?2 AND original_id=?3 AND receipt_id=?4",
+                params![project, kind, original, receipt],
+                |r| r.get(0),
+            )
+            .optional()?;
         let mut outcome = Outcome::default();
-        if consumed {
+        match wrote_links {
             // 種類ごとの控えは復元時に消えるため、写しに付いた控え 1 件として知らせる。
-            outcome.skip("unknown", "notRestored", 1);
-        } else {
-            outcome.expired = true;
+            Some(true) => outcome.skip("unknown", "notRestored", 1),
+            Some(false) => (),
+            None => outcome.expired = true,
         }
         return Ok(outcome);
     };
@@ -532,15 +535,17 @@ pub(super) fn restore(
         })
         .transpose()?;
     conn.execute(
-        "INSERT INTO trash_restored_ids (project_id,kind,original_id,new_id,created_at,receipt_id)
-        VALUES (?1,?2,?3,?4,?5,?6)",
+        "INSERT INTO trash_restored_ids
+         (project_id,kind,original_id,new_id,created_at,receipt_id,wrote_links)
+         VALUES (?1,?2,?3,?4,?5,?6,?7)",
         params![
             project,
             kind,
             original,
             new_id,
             Utc::now().to_rfc3339(),
-            row.map(|(receipt, _)| receipt)
+            row.map(|(receipt, _)| receipt),
+            outcome.as_ref().is_some_and(|links| links.wrote_links)
         ],
     )?;
     Ok(outcome)
