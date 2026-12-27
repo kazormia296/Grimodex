@@ -12,36 +12,50 @@ import {
 let unsubscribe: (() => void) | undefined;
 export function listenForMastraApprovals() {
   if (unsubscribe) return unsubscribe;
-  const latest = new Map<string, { conversationId: string }>();
+  type Receipt = {
+    conversationId: string;
+    timer?: ReturnType<typeof setTimeout>;
+  };
+  const latest = new Map<string, Receipt>();
   const stop = onAgentApprovalChanged(
-    async ({ projectId, interactionId, conversationId }) => {
-      const chat = conversationId ?? latest.get(interactionId)?.conversationId;
+    ({ projectId, interactionId, conversationId }) => {
+      const previous = latest.get(interactionId);
+      const chat = conversationId ?? previous?.conversationId;
       if (!chat) return;
-      const receipt = { conversationId: chat };
+      clearTimeout(previous?.timer);
+      const receipt: Receipt = { conversationId: chat };
       latest.set(interactionId, receipt);
-      const result = await getAgentApproval({ projectId, interactionId }).catch(
-        () => null,
-      );
-      if (latest.get(interactionId) !== receipt) return;
-      if (
-        result?.kind === "awaiting" &&
-        result.interactionId === interactionId
-      ) {
-        setPendingAgentApproval({
+      const read = async () => {
+        const result = await getAgentApproval({
           projectId,
           interactionId,
-          conversationId: chat,
-        });
-      } else {
-        latest.delete(interactionId);
-        forgetAgentApproval(interactionId);
-        clearPendingAgentApproval(chat, interactionId);
-      }
+        }).catch(() => null);
+        if (latest.get(interactionId) !== receipt) return;
+        if (!result) {
+          // 通信失敗は決着ではない。従来の関門と同じ間隔で読み直す。
+          receipt.timer = setTimeout(read, 3_000);
+        } else if (
+          result.kind === "awaiting" &&
+          result.interactionId === interactionId
+        ) {
+          setPendingAgentApproval({
+            projectId,
+            interactionId,
+            conversationId: chat,
+          });
+        } else {
+          latest.delete(interactionId);
+          forgetAgentApproval(interactionId);
+          clearPendingAgentApproval(chat, interactionId);
+        }
+      };
+      void read();
     },
   );
   unsubscribe = () => {
     stop();
     for (const [id, receipt] of latest) {
+      clearTimeout(receipt.timer);
       forgetAgentApproval(id);
       clearPendingAgentApproval(receipt.conversationId, id);
     }
