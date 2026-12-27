@@ -44,6 +44,19 @@ describe("PhaseDialog: AI 露出設定が主役化されている", () => {
     vi.clearAllMocks();
   });
 
+  it("ダイアログの役割と見出し名を持ち、概要欄を識別できる", () => {
+    render(<PhaseDialog entryId="entry-1" phase={null} onClose={() => {}} />);
+
+    const heading = screen.getByRole("heading", { name: /フェーズ|phase/i });
+    const dialog = screen.getByRole("dialog", {
+      name: heading.textContent ?? "",
+    });
+    expect(dialog).toHaveAttribute("aria-modal", "true");
+    expect(dialog).toContainElement(heading);
+    fireEvent.click(screen.getByRole("checkbox", { name: "概要" }));
+    expect(screen.getByTestId("phase-dialog-summary")).toBeInTheDocument();
+  });
+
   it("AI 露出のセクションが Override fields より前に登場する", () => {
     render(<PhaseDialog entryId="entry-1" phase={null} onClose={() => {}} />);
 

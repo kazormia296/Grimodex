@@ -1314,6 +1314,7 @@ export function DetailsTab({
             {summaryGate.events && <PhaseCopyHint onClick={summaryGate.ask} />}
             <textarea
               ref={summaryRef}
+              data-testid="codex-phase-summary"
               key={`${activePhaseId}:${summaryGate.locked}:${summaryRestore}`}
               {...summaryGate.events}
               readOnly={readOnly || summaryGate.locked}
