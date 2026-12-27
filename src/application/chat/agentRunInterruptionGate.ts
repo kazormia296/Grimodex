@@ -125,7 +125,9 @@ export function checkSelectedRun(
       );
     }
     if (typeof run !== "object" || !("phase" in run)) {
-      const unverified = typeof run !== "object" || discardable;
+      const unavailable =
+        typeof run === "object" && run.status === "unavailable";
+      const unverified = typeof run !== "object" || unavailable;
       if (
         !cut &&
         run !== "none" &&
@@ -137,7 +139,7 @@ export function checkSelectedRun(
         requireMastra();
         return true;
       }
-      if (!cut) return !discardable && entry !== "discard";
+      if (!cut) return !unavailable && entry !== "discard";
       if (run !== "none" && unverified) {
         ensureAgentRunInterruptTranslations();
         toast.error(i18next.t("agentRunInterrupt.historyCutUnverified"));
@@ -286,6 +288,14 @@ export async function interruptedDeletionNote(
         expectedWorkspacePath: workspace.path,
       });
       if (!isCurrent()) return null;
+      if (
+        typeof status === "object" &&
+        status.status === "unavailable" &&
+        !canDiscardUnreadableRun(status)
+      ) {
+        note = "deleteNoticeUnverified";
+        continue;
+      }
       if (
         typeof status === "object" &&
         status.phase !== "waiting_for_recovery"

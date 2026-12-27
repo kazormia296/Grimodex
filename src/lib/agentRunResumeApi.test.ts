@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import {
+  canDiscardUnreadableRun,
   invokeAgentRunInterruptedContent,
   invokeAgentRunInterruptedStatus,
   invokeAgentRunCloseAfterPreserve,
@@ -186,12 +187,12 @@ it("確認済みの控えだけを破棄用の参照にする", async () => {
     version: status.version,
   };
   mocks.invoke.mockResolvedValueOnce(status).mockResolvedValueOnce(reference);
-  await expect(invokeAgentRunInterruptedStatus(scope)).resolves.toEqual(
-    reference,
-  );
-  await expect(invokeAgentRunInterruptedStatus(scope)).resolves.toBe(
-    "unavailable",
-  );
+  const confirmed = await invokeAgentRunInterruptedStatus(scope);
+  expect(confirmed).toEqual({ ...reference, canDiscardUnreadable: true });
+  expect(canDiscardUnreadableRun(confirmed)).toBe(true);
+  const unverified = await invokeAgentRunInterruptedStatus(scope);
+  expect(unverified).toEqual(reference);
+  expect(canDiscardUnreadableRun(unverified)).toBe(false);
   for (const change of [
     { userMessageComplete: false },
     { canDiscardUnreadable: "true" },

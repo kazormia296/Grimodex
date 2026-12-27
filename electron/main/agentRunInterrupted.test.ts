@@ -367,7 +367,9 @@ it("所有中の読めない回には破棄を提示しない", async () => {
   f.backend.agentRunReadResumeState.mockRejectedValue(
     new Error("AGENT_RUN_CHECKPOINT_INVALID"),
   );
-  await expect(f.invoke()).resolves.toEqual(value("unavailable"));
+  await expect(f.invoke()).resolves.toEqual(
+    value("unavailable", { runId: view.runId, version: view.version }),
+  );
   await expect(f.close()).resolves.toEqual(value("conflict"));
   expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
 });
@@ -383,7 +385,9 @@ it("駆動中の読めない回は破棄しない", async () => {
     ...open(),
     isDriving: () => true,
   }));
-  await expect(f.invoke()).resolves.toEqual(value("unavailable"));
+  await expect(f.invoke()).resolves.toEqual(
+    value("unavailable", { runId: view.runId, version: view.version }),
+  );
   await expect(f.close()).resolves.toEqual(value("conflict"));
   expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
 });
@@ -1293,7 +1297,41 @@ it.each([
   );
 });
 
-// 本文があるかもしれないのに起点を確かめられない行は、破棄の範囲を決めない。
+it.each([
+  {
+    ...checkpoint,
+    origin: { ...checkpoint.origin, user: { ...user, id: "other" } },
+  },
+  { ...checkpoint, route: null },
+  { ...checkpoint, v: "1" },
+])(
+  "控えの中身が不正なら、会話で依頼文を確認できた場合だけ破棄できる (%#)",
+  async (payload) => {
+    const f = fixture();
+    f.backend.agentRunReadResumeState.mockResolvedValue(
+      JSON.stringify({ ...f.readState, checkpoint: payload }),
+    );
+    const reference = { runId: view.runId, version: view.version };
+    await expect(f.invoke()).resolves.toEqual(value("unavailable", reference));
+    await expect(f.close()).resolves.toEqual(value("unavailable"));
+    expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+    f.persistence(true);
+    await expect(f.invoke()).resolves.toMatchObject(
+      value("found", {
+        ...reference,
+        canDiscardUnreadable: true,
+        contentAvailable: false,
+      }),
+    );
+    await expect(f.close()).resolves.toEqual(value("discarded_unreadable"));
+    expect(f.backend.agentRunDiscard).toHaveBeenCalledExactlyOnceWith({
+      ...reference,
+      replyOnly: true,
+    });
+  },
+);
+
+// 控えの起点も会話の依頼文も確かめられない場合は破棄しない。
 it.each([
   [
     "既知版で作者の起点 ID が違う",

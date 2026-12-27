@@ -34,14 +34,28 @@ fn 返答の番号がなくても読める控えで破棄と完了と置き換�
 
 #[test]
 fn 壊れた控えでは同じ会話の返答の番号と種別が合う行だけを破棄する() {
-    for (id, delete) in [("new", true), ("old-user", false), ("neighbor", false)] {
+    for (id, update, delete) in [
+        ("new", "metadata=NULL", false),
+        ("new", "metadata='invalid'", false),
+        ("new", r#"metadata='{"stopped":true}'"#, false),
+        ("new", r#"metadata='{"resuming":true}'"#, true),
+        (
+            "new",
+            r#"metadata='{"stop_reason":"approval_timeout"}'"#,
+            true,
+        ),
+        ("new", "content=''", true),
+        ("old-user", "content=''", false),
+        ("neighbor", "content=''", false),
+    ] {
         let db = history();
         save(&db, "origin-user", "user").unwrap();
         interrupt(&db);
         execute(
             &db,
             &format!(
-                "UPDATE agent_runs SET checkpoint='broken',origin_assistant_message_id='{id}'"
+                "UPDATE chat_messages SET {update} WHERE id='{id}';
+                 UPDATE agent_runs SET checkpoint='broken',origin_assistant_message_id='{id}'"
             ),
         );
         assert!(written_message_ids(&db.lock().unwrap(), run().run_id).is_none());
@@ -64,7 +78,8 @@ fn 返答を空にしたら番号だけを控えて移行時に再試行する()
         if broken {
             execute(
                 &db,
-                "UPDATE agent_runs SET checkpoint='broken',origin_assistant_message_id='new'",
+                r#"UPDATE chat_messages SET metadata='{"resuming":true}' WHERE id='new';
+                   UPDATE agent_runs SET checkpoint='broken',origin_assistant_message_id='new'"#,
             );
         } else {
             execute(

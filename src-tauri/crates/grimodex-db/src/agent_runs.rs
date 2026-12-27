@@ -933,6 +933,12 @@ pub struct TurnPersistence {
     pub history_cut_allowed: Option<bool>,
 }
 
+// 保存状態の確認と、控えを使えない回の破棄で同じ印を見る。
+const PARTIAL_REPLY_SQL: &str = "CASE WHEN json_valid(m.metadata) THEN COALESCE(
+    json_extract(m.metadata,'$.stop_reason') = 'approval_timeout'
+    OR json_extract(m.metadata,'$.resuming') = 1, 0
+) ELSE 0 END";
+
 pub fn read_turn_persistence(
     db: &Database,
     request: TurnPersistenceRequest,
@@ -940,14 +946,10 @@ pub fn read_turn_persistence(
     // 履歴の文字列順と時刻の前後が一致する場合だけ、別の発言を起点より前と認める。
     db.with_conn(|conn| {
         Ok(conn.query_row(
-            "WITH scoped_session AS (
+            &format!("WITH scoped_session AS (
                  SELECT id FROM chat_sessions WHERE project_id=?1 AND id=?2
              ), scoped_assistant AS (
-                 SELECT m.content, m.metadata,
-                        CASE WHEN json_valid(m.metadata) THEN COALESCE(
-                            json_extract(m.metadata,'$.stop_reason') = 'approval_timeout'
-                            OR json_extract(m.metadata,'$.resuming') = 1, 0
-                        ) ELSE 0 END AS partial
+                 SELECT m.content, m.metadata, {PARTIAL_REPLY_SQL} AS partial
                  FROM chat_messages m JOIN scoped_session s ON s.id=m.session_id
                  WHERE m.id=?4 AND m.role='assistant'
              )
@@ -977,7 +979,7 @@ pub fn read_turn_persistence(
                        AND (unixepoch(cut.created_at) <> unixepoch(origin.created_at)
                            OR (instr(cut.created_at, '.') > 0 AND instr(origin.created_at, '.') > 0))
                    ))
-             ) END",
+             ) END"),
             params![
                 request.project_id,
                 request.chat_session_id,

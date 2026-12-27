@@ -327,7 +327,6 @@ type Classification = {
   userMessageComplete: boolean | null;
   plan: Plan | "unavailable" | null;
   recoveryBlocked?: true;
-  unreadableCheckpoint?: true;
 };
 
 type ResumeChecks = {
@@ -508,7 +507,7 @@ export function hasSavedAssistantMessage(
   return saved.assistantMessageComplete || saved.assistantPartial;
 }
 
-// 本文があるかもしれないのに起点を確かめられない行。範囲を決めず、何も破棄させない。
+// 控えの起点を使わず、回の記録と会話の行だけで破棄の可否を判定する。
 // Mastra の途中の控えは復元せず、回の起点を照合して scope=none で閉じる。
 const unverifiedOrigin = {
   originUnavailable: true,
@@ -527,7 +526,7 @@ export async function readInterruptedOrigin(reader: Reader, row: RunView) {
   } catch (error) {
     // legacy の台帳が壊れていても、依頼文を確認できないまま消さない。
     if (nativeErrorCode(error) === "AGENT_RUN_CHECKPOINT_INVALID")
-      return { ...unverifiedOrigin, unreadableCheckpoint: true };
+      return { ...unverifiedOrigin };
     throw error;
   }
   if (
@@ -695,8 +694,6 @@ async function classify(
     phase,
     reason,
     userMessageComplete,
-    unreadableCheckpoint:
-      checkpoint && "unreadableCheckpoint" in checkpoint ? true : undefined,
     plan:
       checkpoint && "originUnavailable" in checkpoint
         ? "unavailable"
@@ -809,7 +806,7 @@ function canDiscardUnreadable(
   state: Classification,
 ) {
   return (
-    state.unreadableCheckpoint === true &&
+    state.plan === "unavailable" &&
     state.userMessageComplete === true &&
     row.status === "interrupted" &&
     !row.ownedByCaller &&
@@ -835,7 +832,7 @@ async function projectStatus(
   if (terminal(row.status)) return unavailable();
   const unreadable = state.plan === "unavailable";
   if (unreadable && !canDiscardUnreadable(reader, row, state))
-    return { status: "unavailable" };
+    return { status: "unavailable", runId: row.runId, version: row.version };
   return {
     status: "found",
     ...(unreadable ? { canDiscardUnreadable: true } : {}),
@@ -1115,13 +1112,9 @@ export async function closeInterruptedAfterPreserve(
         const { view: row } = await reader.readView(runId);
         if (row.version !== expectedVersion) return { status: "conflict" };
         const state = await classify(reader, request, row);
-        const plan = state?.plan;
-        if (
-          plan === "unavailable" &&
-          state?.unreadableCheckpoint &&
-          historyCutMessageId === undefined
-        ) {
-          if (!state.userMessageComplete) return { status: "unavailable" };
+        if (state?.plan === "unavailable") {
+          if (historyCutMessageId !== undefined || !state.userMessageComplete)
+            return { status: "unavailable" };
           const raw = await reader.native("agentRunGetRunView", { runId });
           if (
             !isRecord(raw) ||
@@ -1152,7 +1145,7 @@ export async function closeInterruptedAfterPreserve(
             ? { status: "discarded_unreadable" }
             : { status: "conflict" };
         }
-        if (plan === "unavailable") return { status: "unavailable" };
+        const plan = state?.plan;
         if (!plan)
           return state?.recoveryBlocked ? blocked : { status: "conflict" };
 

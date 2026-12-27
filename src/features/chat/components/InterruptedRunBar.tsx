@@ -44,7 +44,8 @@ export default function InterruptedRunBar() {
   );
   if (!interruption) return null;
   const { run, selection, isResuming } = interruption;
-  if (canDiscardUnreadableRun(run)) {
+  if (!("phase" in run)) {
+    const discardable = canDiscardUnreadableRun(run);
     return (
       <section
         role="region"
@@ -52,13 +53,21 @@ export default function InterruptedRunBar() {
       >
         <h3 className="font-medium">{t("agentRunInterrupt.title")}</h3>
         <p className="text-muted-foreground">
-          {t("agentRunInterrupt.unreadableDiscard")}
+          {t(
+            discardable
+              ? "agentRunInterrupt.unreadableDiscard"
+              : "agentRunInterrupt.stateUnavailable",
+          )}
         </p>
         <button
           type="button"
           disabled={saving}
           className="mt-1 text-xs underline disabled:opacity-50"
           onClick={() => {
+            if (!discardable) {
+              void useAgentRunInterruptionStore.getState().refresh();
+              return;
+            }
             void checkAgentRunEntry("discard", useChatStore.getState, () => {
               const state = useAgentRunInterruptionStore.getState();
               const current = state.byConversation.get(selection.key);
@@ -71,7 +80,7 @@ export default function InterruptedRunBar() {
             });
           }}
         >
-          {t("agentRunInterrupt.discard")}
+          {t(discardable ? "agentRunInterrupt.discard" : "common.retry")}
         </button>
       </section>
     );

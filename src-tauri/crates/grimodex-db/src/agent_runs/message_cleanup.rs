@@ -1,5 +1,6 @@
 //! 会話の行の処理は控えの消去と同じ取引に含める。
 use super::mastra_steps::{retain_message_ids, written_message_ids};
+use super::PARTIAL_REPLY_SQL;
 use crate::chat_observations::{delete_session_messages, purge_if_affected};
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension, Transaction};
@@ -56,8 +57,9 @@ impl MemoryRun {
 
     fn reply_ids(&self, tx: &Transaction<'_>) -> Result<Vec<String>> {
         let reply = tx.query_row(
-            "SELECT m.id FROM agent_runs r JOIN chat_messages m ON m.id=r.origin_assistant_message_id
-             WHERE r.run_id=?1 AND m.session_id=r.chat_session_id AND m.role='assistant'",
+            &format!("SELECT m.id FROM agent_runs r JOIN chat_messages m ON m.id=r.origin_assistant_message_id
+             WHERE r.run_id=?1 AND m.session_id=r.chat_session_id AND m.role='assistant'
+               AND (m.content='' OR {PARTIAL_REPLY_SQL})"),
             [&self.id],
             |row| row.get(0),
         ).optional()?;

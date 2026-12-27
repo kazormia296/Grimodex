@@ -1,5 +1,4 @@
 import { useAgentRunInterruptionStore } from "@/application/chat/agentRunInterruptionStore";
-import { canDiscardUnreadableRun } from "@/lib/agentRunResumeApi";
 
 export function useInterruptedRun() {
   const selection = useAgentRunInterruptionStore((state) => state.selection);
@@ -11,7 +10,7 @@ export function useInterruptedRun() {
   );
   if (resuming) return { ...resuming, isResuming: true };
   if (!selection || typeof status !== "object") return null;
-  if (canDiscardUnreadableRun(status))
+  if (status.status === "unavailable" && "runId" in status)
     return { selection, run: status, isResuming: false };
   if (!("phase" in status) || status.phase === "waiting_for_recovery")
     return null;
