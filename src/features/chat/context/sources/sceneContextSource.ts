@@ -55,9 +55,9 @@ import {
 } from "@/features/trash-bin/snippetBodyReader";
 import {
   intentForAi,
+  mentionIdsInHtml,
   visibleMentionNames,
-} from "@/features/codex/context/codexMentionText";
-import { mentionIdsInHtml } from "@/../electron/shared/readDomain/lib/codexMentionSpans";
+} from "@/features/codex/context/codexMentionAi";
 import type {
   PinnedCodexEntryWithData,
   PinnedSnippetEntryWithData,

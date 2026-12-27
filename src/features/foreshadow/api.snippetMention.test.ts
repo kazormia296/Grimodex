@@ -4,7 +4,15 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { db } from "@/db/client";
 
-const h = vi.hoisted(() => ({ send: vi.fn(), visible: vi.fn() }));
+const h = vi.hoisted(() => ({
+  send: vi.fn(),
+  visible: vi.fn(),
+  spansLoaded: false,
+}));
+vi.mock("@/../electron/shared/readDomain/lib/codexMentionSpans", (load) => {
+  h.spansLoaded = true;
+  return load();
+});
 vi.mock("@/features/chat/chatApi", () => ({
   sendChatMessageWithThinking: h.send,
 }));
@@ -15,6 +23,11 @@ vi.mock("@/features/codex/context/codexHiddenFromAi", () => ({
   visibleCodexForAi: h.visible,
 }));
 vi.mock("@/features/project/api", () => ({ getProject: async () => null }));
+
+const spansLoadedWithApi = h.spansLoaded;
+it("伏線 API の読込みだけでは HTML の言及を解析するモジュールを読まない", () => {
+  expect(spansLoadedWithApi).toBe(false);
+});
 
 const intent =
   "@手書き" +
@@ -58,6 +71,7 @@ it("提案は回収の場面で intent を読む", async () => {
     relatedCodex: [],
   };
   await proposePastSetups(req);
+  expect(h.spansLoaded).toBe(true);
   check(["pay"]);
   expect(req.intent).toBe(intent);
 });

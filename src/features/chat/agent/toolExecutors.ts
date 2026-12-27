@@ -29,7 +29,7 @@ import {
   type CoreReadContext,
 } from "@/../electron/shared/mastraRead/ports";
 import { countTokens } from "../contextBuilder";
-import { visibleMentionNames } from "@/features/codex/context/codexMentionText";
+import { visibleMentionNames } from "@/features/codex/context/codexMentionAi";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";

@@ -22,7 +22,7 @@ import {
   readSnippetBodyForAi,
   readSnippetMentionIdsForAi,
 } from "@/features/trash-bin/snippetBodyReader";
-import { visibleMentionNames } from "@/features/codex/context/codexMentionText";
+import { visibleMentionNames } from "@/features/codex/context/codexMentionAi";
 import { fetchProjectContext } from "@/features/project/contextAtoms";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { isCodexContextModeHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";

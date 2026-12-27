@@ -3,7 +3,7 @@
  * 静的に読むので、中央の拡張を使う `snippetBodyText` を直接 import すると循環する。
  * 起動時（main.tsx の `installSnippetBodyReader`）に登録する。
  */
-import { isStoredBodyHtml } from "@/../electron/shared/readDomain/lib/storedBodyText";
+import { isStoredBodyHtml } from "@/../electron/shared/readDomain/lib/storedBodyHtml";
 import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
 import { tiptapContentFromDb } from "@/lib/prosemirror";
 

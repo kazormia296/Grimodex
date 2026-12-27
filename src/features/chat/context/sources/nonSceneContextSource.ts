@@ -43,7 +43,7 @@ import {
   readSnippetBodyForAi,
   readSnippetMentionIdsForAi,
 } from "@/features/trash-bin/snippetBodyReader";
-import { visibleMentionNames } from "@/features/codex/context/codexMentionText";
+import { visibleMentionNames } from "@/features/codex/context/codexMentionAi";
 import type {
   PinnedCodexEntryWithData,
   PinnedSnippetEntryWithData,

@@ -6,11 +6,6 @@ import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { findMentionedEntriesAsync } from "@/features/codex/rustMatcher";
-import { mentionIdsInHtml } from "@/../electron/shared/readDomain/lib/codexMentionSpans";
-import {
-  intentForAi,
-  visibleMentionNames,
-} from "@/features/codex/context/codexMentionText";
 import { visibleCodexForAi } from "@/features/codex/context/codexHiddenFromAi";
 import { isNoteHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
 import { summaryLineForAi } from "@/../electron/shared/summaryReadSafety";
@@ -132,10 +127,6 @@ export function foreshadowMutationIdentity(
 
 /** Max chars of a scene-prefix excerpt used when `foreshadows.notes` is empty. */
 const SETUP_EXCERPT_FALLBACK_MAX_CHARS = 200;
-
-function getForeshadowCustomInstruction(): string {
-  return useSettingsStore.getState().get("aiPrompt.custom.foreshadow", "");
-}
 
 /**
  * ネイティブ backend（Tauri / Electron）で走っているか。true なら invoke が
@@ -1308,14 +1299,7 @@ function isValidCandidate(candidate: unknown): candidate is ProposedSetup {
   );
 }
 
-function intentNames(ids: string[], sceneIds: (string | null)[]) {
-  return visibleMentionNames(
-    ids,
-    useCodexStore.getState().entries,
-    useTreeStore.getState().projectId,
-    sceneIds,
-  );
-}
+const loadPromptInputs = () => import("./aiPromptInputs");
 
 export async function proposePastSetups(
   req: ProposeRequest,
@@ -1332,31 +1316,10 @@ export async function proposePastSetups(
   const _lang = _project?.language ?? "ja";
   if (englishPromptsPending(_lang)) await ensurePromptsForLanguage(_lang);
 
-  const sceneSummary = req.pastScenes
-    .slice(0, 30)
-    .map(
-      (scene) =>
-        `- sceneId=${scene.sceneId}, title=${scene.title}, order=${scene.orderIndex}\n  excerpt: ${scene.excerpt}`,
-    )
-    .join("\n");
-  const codexSummary = req.relatedCodex
-    .slice(0, 20)
-    .map((entry) => `- ${entry.name}: ${entry.summary}`)
-    .join("\n");
-
+  const { proposalInput } = await loadPromptInputs();
   const prompt = getPromptCatalog(
     _lang,
-  ).foreshadow.buildProposePastSetupsPrompt({
-    intent: intentForAi(
-      req.intent,
-      await intentNames(mentionIdsInHtml(req.intent), [req.payoffSceneId]),
-    ),
-    payoffSceneId: req.payoffSceneId,
-    payoffExcerpt: req.payoffExcerpt,
-    sceneSummary,
-    codexSummary,
-    customInstruction: getForeshadowCustomInstruction(),
-  });
+  ).foreshadow.buildProposePastSetupsPrompt(await proposalInput(req));
 
   const ovPropose = resolveRoleSendOverride("foreshadow_propose_past_setups");
   const response = await sendChatMessageWithThinking(
@@ -1399,22 +1362,6 @@ export interface EvaluateStrengthRequest {
   foreshadowIntent: string;
 }
 
-async function setupIntentNames(req: EvaluateStrengthRequest) {
-  const ids = mentionIdsInHtml(req.foreshadowIntent);
-  if (ids.length) {
-    try {
-      const [setup] = await db
-        .select({ sceneId: foreshadowSetups.sceneId })
-        .from(foreshadowSetups)
-        .where(eq(foreshadowSetups.id, req.setupId));
-      if (setup) return intentNames(ids, [setup.sceneId || null]);
-    } catch {
-      // 設置の場面が確認できない時は名前を付けない。
-    }
-  }
-  return new Map<string, string>();
-}
-
 export async function evaluateSetupStrength(
   req: EvaluateStrengthRequest,
 ): Promise<AiEvaluation | null> {
@@ -1427,16 +1374,10 @@ export async function evaluateSetupStrength(
   }
   if (englishPromptsPending(_project?.language ?? "ja"))
     await ensurePromptsForLanguage(_project?.language ?? "ja");
+  const { strengthInput } = await loadPromptInputs();
   const prompt = getPromptCatalog(
     _project?.language ?? "ja",
-  ).foreshadow.buildEvaluateSetupStrengthPrompt({
-    foreshadowIntent: intentForAi(
-      req.foreshadowIntent,
-      await setupIntentNames(req),
-    ),
-    setupExcerpt: req.setupExcerpt,
-    customInstruction: getForeshadowCustomInstruction(),
-  });
+  ).foreshadow.buildEvaluateSetupStrengthPrompt(await strengthInput(req));
 
   const ovEval = resolveRoleSendOverride("foreshadow_evaluate_setup_strength");
   const response = await sendChatMessageWithThinking(
@@ -1526,40 +1467,10 @@ export async function auditChapter(
   const nonEmptyScenes = req.scenes.filter((s) => s.bodyText.trim().length > 0);
   if (nonEmptyScenes.length === 0) return [];
 
-  const sceneTexts = nonEmptyScenes
-    .map(
-      (s) =>
-        `--- sceneId=${s.sceneId}, title=${s.title}, order=${s.orderIndex} ---\n${s.bodyText}`,
-    )
-    .join("\n\n");
-
-  const names = await intentNames(
-    req.existingForeshadows.flatMap((f) => mentionIdsInHtml(f.intent ?? "")),
-    req.scenes.map((s) => s.sceneId),
-  );
-  const existingList =
-    req.existingForeshadows.length > 0
-      ? req.existingForeshadows
-          .map(
-            (f) =>
-              `- id=${f.id}, title=${f.title}, intent=${intentForAi(f.intent ?? "(未設定)", names)}`,
-          )
-          .join("\n")
-      : "(なし)";
-
-  const codexList =
-    req.relatedCodex.length > 0
-      ? req.relatedCodex.map((e) => `- ${e.name}: ${e.summary}`).join("\n")
-      : "(なし)";
-
+  const { auditInput } = await loadPromptInputs();
   const prompt = getPromptCatalog(
     _auditLang,
-  ).foreshadow.buildAuditChapterPrompt({
-    existingList,
-    codexList,
-    sceneTexts,
-    customInstruction: getForeshadowCustomInstruction(),
-  });
+  ).foreshadow.buildAuditChapterPrompt(await auditInput(req, nonEmptyScenes));
 
   const ovAudit = resolveRoleSendOverride("foreshadow_audit_chapter");
   const response = await sendChatMessageWithThinking(
