@@ -49,7 +49,7 @@ MP-3 は tool 0・1 step の骨格だった。MP-4 は、main の loop が tool 
 | 2 | U-7 は (D) 混合。データ read 約 21 本は核を共有 module に出し、main から既存の `backend.dbExecute` と既存の Native の typed 呼出しで同じ SQL を発行（新しい N-API なし）。`get_ui_state`・`ask_user` は MP-5 の RPC。help 2 本は設計で決める。MP-4 の間は main の tool が 44 本そろわない | DR-MP4-3〜11、19 |
 | 3 | U-4(f) は DR-MP3-3 どおり IR を開ける lane へ延期。MP-4 でも chat IR は閉。main の tool に IR を呼ぶ executor が無いことを静的試験で固定する（`chatAgentIr.test.ts:162`†、`:193`† の拡張）。plan・threat-model の記載を揃える（文言は「IR を開ける lane まで閉〔MP-4 を含む〕」） | DR-MP4-21、第 9 節 |
 | 回答 1 | `currentSceneId` は `string \| null`。空文字は null に写す。null は legacy どおり年表の secret を「隠す」側（`toolExecutors.ts:549-553`†、`chronicleSecrecy.ts:77`†）。`projectId`・`currentSceneId`・`chatMessageId` は start で 1 回束ね、turn 中は変えない。実在の照合はしない | DR-MP4-1。C-1 は解消 |
-| 回答 2 | 4a は 3 欄だけで先に進める。4c の wire（tool の名前、予算と制御 message、窓・出力予約・fallback の system、結果と進捗、C-6 で必要なら `fullyInjectedIds`）は、設計がそろってから 1 回にまとめて別に伺う。契約変更は計 2 回（4a の 3 欄と 4c-1 の wire 一式） | 第 5 節、Q4 |
+| 回答 2 | 4a は 3 欄だけで先に進める。4c の wire（tool の名前、予算と制御 message、窓・出力予約・fallback の system、結果と進捗、C-6 で必要なら `fullyInjectedIds`）は、設計がそろってから 1 回にまとめて別に伺う。契約変更は計 3 回（4a の 3 欄、`projectLoaded` の追補、4c-1 の wire 一式） | 第 5 節、Q4 |
 | 回答 3 | main の DB 直読みは JS の防御で行い、脅威モデルに追記する。防御：送信前の SELECT 検査、marker の事後検出、表の allowlist と IR 非参照の静的試験、read の前後の `assertLive`、caller の timeout（legacy と同じ既存の定数を共有 module に出す。`db_execute`・`fts_search` は 10 秒〔`src/lib/tauri.ts:19`†、`:238`†、`:362-389`†〕、semantic 2 本は 5 分〔`:268-270`†〕）、W の行。残るリスク：unrestricted では Native に read-only の強制が無い。脅威モデル（確定文書）に T13・D16・W11・残るリスクの行と改訂の記録を足した（**反映済み**） | DR-MP4-4、5、第 9.2 節。C-4 は解消 |
 
 ### 1.4 範囲外
@@ -59,9 +59,8 @@ Context Creator、live harness、`browser-mock.ts`、packaged の検査（MP-13�
 
 ## 2. 信頼境界
 
-- **renderer が得る権限**：新しい IPC は無い（start・cancel は MP-3 の既存）。新しい契約は、**4a の start request の 3 欄（承認済み。回答 1）**と、
-  **4c-1 の wire 一式（未承認。Q4）**の計 2 回だけ（回答 2）。
-  後から足した作品の確定の印 `projectLoaded` を含めて 4 欄は renderer の自己申告。main は形式を検査し、作品の実在・所属は確かめない。
+- **renderer が得る権限**：新しい IPC は無い（start・cancel は MP-3 の既存）。新しい契約は、**4a の start request の 3 欄（承認済み。回答 1）**、**`projectLoaded` の追補**、**4c-1 の wire 一式（未承認。Q4）**の計 3 回。
+  4 欄は renderer の自己申告。main は形式を検査し、作品の実在・所属は確かめない。`default-project` は、作品 0 件の DB に migrate が作る行であり、どの作業場の DB にも在る唯一の作品 id。UUID の作品と違い、Native の外部キーは後ろ盾にならない。残る守りは、送信直前の権限の再確認（`chatTurnMastraEngine.ts` の送信前の確認）と、切替中に Main が返す busy。renderer の申告を Main が信じる形になった。
 - **新しい契約の候補（未承認。Q4 に一括）**：tools の wire の形（名前の list だけを推奨）、結果と進捗の wire、loop 規則の入力（予算・上限・制御 message 3 本・UI 言語）、
   step ごとの payload 確定の入力（窓・出力予約・fallback の system など）、C-6 で必要なら `fullyInjectedIds`。
   cancel の lane は新しい契約にせず、既存の契約の範囲で決めた（DR-MP4-27）。決めるのは 4c-1 の前。
@@ -180,7 +179,7 @@ GDX-PRECHECK-001 の項目（entry、admission closure、pending-start、handle 
 
 - 決定（2026-11-21）：`projectId`・`currentSceneId`・`chatMessageId` を start request に足す。START_KEYS を 7 から 10 にする。
 - 回答 1（2026-11-21 午後）：`currentSceneId` は `string | null`。空文字は null に写す。実在の照合はしない。
-- 追補：4 欄目の `projectLoaded` は必須の boolean。renderer の preflight で `turnProjectId` を決めるのと同じ同期区間に、`projectPublication.projectId` が非 null で `turnProjectId` と一致し、捕捉した作業場の identity が非 null で現在のものと一致するときだけ真にする。読み込み状態の名前では判定せず、start の組立時にも読み直さない。
+- 追補（2026-12-28、問740 A（利用者の回答。統合経由））：4 欄目の `projectLoaded` は必須の boolean。renderer の preflight で `turnProjectId` を決めるのと同じ同期区間に、`projectPublication.projectId` が非 null で `turnProjectId` と一致し、捕捉した作業場の identity が非 null で現在のものと一致するときだけ真にする。読み込み状態の名前では判定せず、start の組立時にも読み直さない。
 - 検査（形式だけ）：
   - `projectId`、`chatMessageId`：非空・trim 済み・200 字以下（既存の `isTrimmedId`。`mastraAgentTurnWire.ts:338-345`†。上限は既存の `MASTRA_AGENT_TURN_ID_UTF16_MAX`＝200†（`:83`）の再利用で新設ではない）。
     Native の要件（非空・前後空白なし。`ai_audit.rs:767-777`†）に対して**同等以上**にする。JS と Rust の `trim` の空白集合は違う（K-19）。
@@ -1280,7 +1279,7 @@ DR-MP4-43 項 6 (f) の「生成を始めた後に別の board へ切り替え�
 ## 5. PR の分け方
 
 旗 L は全 PR で閉のまま。各 PR は独立に merge でき、独立に戻せる。確認待ちの項目を後ろの PR に寄せる。
-**4c は 4c-1（main 側）と 4c-2（renderer 側）に分ける**（改訂 2。Opus のレビューの提案を採る）。契約変更は計 2 回：4a の 3 欄（承認済み）と 4c-1 の wire 一式（Q4）。4c-2 は新しい契約を作らない。
+**4c は 4c-1（main 側）と 4c-2（renderer 側）に分ける**（改訂 2。Opus のレビューの提案を採る）。契約変更は計 3 回：4a の 3 欄（承認済み）、`projectLoaded` の追補、4c-1 の wire 一式（Q4）。4c-2 は新しい契約を作らない。
 **脅威モデルは確定文書**（`mastra-migration-threat-model.md:3`†。変更は新しい確認を要する）なので、
 脅威モデルへ書くのは (i) ユーザーが決めた事実（決定 3）と、(ii) ユーザーが回答した確認の内容（回答 3。**反映済み**）だけにする。未回答の判断（Q5 など）は書かない。
 
