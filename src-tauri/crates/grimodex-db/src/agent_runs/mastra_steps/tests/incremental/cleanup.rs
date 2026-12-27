@@ -298,8 +298,18 @@ fn 読めない回の破棄は依頼文を残し途中の返答だけを消す()
     assert_eq!(state.status, "discarded");
     assert!(!state.message_cleanup_incomplete);
     assert_eq!(
-        scalar::<String>(&db, "SELECT content FROM chat_messages WHERE id='origin-user'"),
-        "ordinary"
+        scalar::<String>(
+            &db,
+            "SELECT json_array(role,content) FROM chat_messages WHERE id='origin-user'"
+        ),
+        r#"["user","ordinary"]"#
+    );
+    assert_eq!(
+        scalar::<i64>(
+            &db,
+            "SELECT count(*) FROM chat_messages WHERE id='origin-user'"
+        ),
+        1
     );
     assert_eq!(
         scalar::<i64>(&db, "SELECT count(*) FROM chat_messages WHERE id='new'"),

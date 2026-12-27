@@ -690,11 +690,8 @@ it.each(["返答の書込み", "セッション更新", "破棄"])(
   },
 );
 
-it("参照付きの読めない回は依頼文を残す確認後に破棄できる", async () => {
-  respond(
-    { status: "unavailable", runId: run.runId, version: 9 },
-    "discarded_unreadable",
-  );
+it("参照付きの読めない回は帯から破棄でき、返された参照で閉じる", async () => {
+  respond({ status: "unavailable", runId: "run-unreadable", version: 9 });
   const { chat } = await setup();
   const { useAgentRunInterruptionStore } =
     await import("./agentRunInterruptionStore");
@@ -703,10 +700,32 @@ it("参照付きの読めない回は依頼文を残す確認後に破棄でき�
       ...useAgentRunInterruptionStore.getState().byConversation.values(),
     ]).toContainEqual({
       status: "unavailable",
-      runId: run.runId,
+      runId: "run-unreadable",
       version: 9,
     }),
   );
+  vi.doMock("@/features/chat/chatStore", () => ({ useChatStore: chat }));
+  const { default: InterruptedRunBar } =
+    await import("@/features/chat/components/InterruptedRunBar");
+  render(<InterruptedRunBar />);
+  fireEvent.click(await screen.findByRole("button", { name: "破棄" }));
+  fireEvent.click(await screen.findByTestId("agent-run-discard-accept"));
+  await waitFor(() =>
+    expect(mocks.invoke).toHaveBeenCalledWith(close, {
+      ...request,
+      runId: "run-unreadable",
+      expectedVersion: 9,
+      operationId: expect.any(String),
+    }),
+  );
+});
+
+it("読めない回の破棄確認は依頼文を残し、専用応答後に閉じる", async () => {
+  respond(
+    { status: "unavailable", runId: run.runId, version: 9 },
+    "discarded_unreadable",
+  );
+  const { chat } = await setup();
   vi.doMock("@/features/chat/chatStore", () => ({ useChatStore: chat }));
   const { default: InterruptedRunBar } =
     await import("@/features/chat/components/InterruptedRunBar");
