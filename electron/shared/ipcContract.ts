@@ -7927,7 +7927,7 @@ function isCanonicalU64Decimal(value: unknown): value is string {
   );
 }
 
-/** Validate the Impact-only SQLite revision guard without changing nested keys. */
+/** Validate the post-effect SQLite revision guard without changing nested keys. */
 function validateOptionalSqliteSourceGuard(
   args: CommandArgs,
   cmd: string,
@@ -7941,9 +7941,12 @@ function validateOptionalSqliteSourceGuard(
     }
     return;
   }
-  if (args.effect_type !== "impact_review") {
+  if (
+    args.effect_type !== "impact_review" &&
+    args.effect_type !== "consistency"
+  ) {
     throw new Error(
-      `invalid args \`source_guard\` for command \`${cmd}\`: only impact_review may use a source guard`,
+      `invalid args \`source_guard\` for command \`${cmd}\`: only impact_review or consistency may use a source guard`,
     );
   }
   const guard = requireRecord(args, "source_guard", cmd);
@@ -14438,6 +14441,11 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
       if (args.effect_type === "impact_review") {
         throw new Error(
           "invalid args `effect_type` for command `start_post_effect_run`: impact_review requires start_post_effect_run_multi with source_guard",
+        );
+      }
+      if (args.source_guard !== undefined) {
+        throw new Error(
+          "invalid args `source_guard` for command `start_post_effect_run`: only multi consistency may use a source guard",
         );
       }
       const startPostEffectRun = requireNapiMethod(
