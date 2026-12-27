@@ -2116,7 +2116,14 @@ mod tests {
         operation: &str,
         origin: NarrativeChangeOrigin,
     ) -> (Database, AgentCodexMutationPayload) {
-        let db = test_db();
+        prepare_phase_replay(test_db(), operation, origin)
+    }
+
+    fn prepare_phase_replay(
+        db: Database,
+        operation: &str,
+        origin: NarrativeChangeOrigin,
+    ) -> (Database, AgentCodexMutationPayload) {
         let create = json!({
             "phaseId": "phase-route", "entryId": "e1", "label": "Start",
             "summaryOverride": "Before", "detailOverrides": [],
@@ -2450,6 +2457,77 @@ mod tests {
                 history_write(&db, replay).expect("both keys were sent");
             }
         }
+    }
+
+    fn assert_replay_conflicts_after_phase_delete(after_restore: bool) {
+        use NarrativeChangeOrigin::{Redo, Undo};
+        for operation in ["phase.update", "phase.aggregate"] {
+            for origin in [Undo, Redo] {
+                let db = if after_restore {
+                    let db = phase_db_for_restore();
+                    restore_another_entry(&db);
+                    db
+                } else {
+                    test_db()
+                };
+                let (db, mut replay) = prepare_phase_replay(db, operation, origin);
+                let version = replay.fields["baseVersion"]
+                    .as_i64()
+                    .expect("phase version");
+                forward_id(
+                    &db,
+                    "p1",
+                    "phase.delete",
+                    json!({"phaseId": "phase-route", "expectedVersion": version}),
+                );
+                let before = phase_replay_state(&db);
+                assert!(before.0.is_empty());
+                for base in [version, -1] {
+                    replay.fields.insert("baseVersion".into(), json!(base));
+                    let outcome = replay_outcome(&db, replay.clone());
+                    assert_eq!(phase_replay_state(&db), before);
+                    assert_eq!(
+                        outcome, "phase version conflict",
+                        "{operation} {origin:?} {base}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn phase_replay_conflicts_after_human_delete() {
+        assert_replay_conflicts_after_phase_delete(false);
+    }
+
+    #[test]
+    fn phase_replay_conflicts_after_human_delete_when_restore_precedes_edit() {
+        assert_replay_conflicts_after_phase_delete(true);
+    }
+
+    #[test]
+    fn human_phase_patches_distinguish_missing_row_version_and_definition() {
+        let db = test_db();
+        let check = |base, expected| {
+            let before = phase_replay_state(&db);
+            for operation in ["phase.update", "phase.aggregate"] {
+                let fields =
+                    detail_patch(base, &json!([{"definitionId": "missing", "value": "v"}]));
+                let error =
+                    screen_write(&db, mutation("p1", operation, fields)).expect_err(operation);
+                assert_eq!(error.to_string(), expected, "{operation}");
+                assert_eq!(phase_replay_state(&db), before);
+            }
+        };
+        check(0, "Query returned no rows");
+        forward_id(
+            &db,
+            "p1",
+            "phase.create",
+            json!({"phaseId": "phase", "entryId": "e1"}),
+        );
+        check(-1, "phase version conflict");
+        check(0, "detail definition 'missing' is not in project 'p1'");
     }
 
     #[test]
@@ -3387,14 +3465,7 @@ mod tests {
         history_write(&db, other).expect("the named transaction is a valid lineage");
     }
 
-    #[test]
-    fn typed_phase_replay_rejects_changes_older_than_a_restore() {
-        use crate::narrative_extraction::change_feed::restore_fixture_tests::restore_marker_count;
-        use crate::project_snapshots::{
-            apply_project_snapshot_restore, build_canonical_restore_plan, create_project_snapshot,
-            ApplyProjectSnapshotRestorePayload, CreateProjectSnapshotPayload, RestoreScope,
-        };
-
+    fn phase_db_for_restore() -> Database {
         let db = test_db();
         db.with_conn(|conn| {
             crate::narrative_extraction::create_epoch_in_tx(conn, "p1", "manual-rebuild", None)?;
@@ -3407,6 +3478,78 @@ mod tests {
             Ok(())
         })
         .expect("prepare restore");
+        db
+    }
+
+    fn restore_another_entry(db: &Database) {
+        use crate::narrative_extraction::change_feed::restore_fixture_tests::restore_marker_count;
+        use crate::project_snapshots::{
+            apply_project_snapshot_restore, build_canonical_restore_plan, create_project_snapshot,
+            ApplyProjectSnapshotRestorePayload, CreateProjectSnapshotPayload, RestoreScope,
+        };
+
+        let count = || {
+            db.with_conn(|conn| Ok(restore_marker_count(conn, "p1")?))
+                .expect("markers")
+        };
+        let before = count();
+        let codex_rows = db
+            .execute(
+                "SELECT 'saved' AS snapshot_id, id AS entry_id, type, name, parent_id, aliases,
+                        excluded_aliases, summary, icon, context_mode, children_budget, notes,
+                        NULL AS body_version_id, created_at, updated_at
+                   FROM codex_entries WHERE project_id = 'p1'",
+                &[],
+                "all",
+            )
+            .expect("capture codex rows");
+        create_project_snapshot(
+            db,
+            CreateProjectSnapshotPayload {
+                project_id: "p1".into(),
+                snapshot_id: "saved".into(),
+                name: "saved".into(),
+                description: None,
+                created_at: "2026-08-23T00:00:00Z".into(),
+                tree_rows: vec![],
+                codex_rows,
+                snippet_rows: vec![],
+                version_ids: vec![],
+            },
+        )
+        .expect("create snapshot");
+        // 段階は変えず、別の項目だけを変えてから戻す。
+        db.execute(
+            "UPDATE codex_entries SET name = 'Renamed' WHERE id = 'e3'",
+            &[],
+            "run",
+        )
+        .expect("change another entry");
+        let inserts = db
+            .with_conn(|conn| {
+                let scopes = std::collections::HashSet::from([RestoreScope::Codex]);
+                Ok(build_canonical_restore_plan(conn, "p1", "saved", &scopes)?.inserts)
+            })
+            .expect("restore plan");
+        let restored = apply_project_snapshot_restore(
+            db,
+            ApplyProjectSnapshotRestorePayload {
+                project_id: "p1".into(),
+                snapshot_id: "saved".into(),
+                session_id: "session".into(),
+                request_id: "restore".into(),
+                scopes: vec![RestoreScope::Codex],
+                inserts,
+            },
+        )
+        .expect("restore");
+        assert!(!restored.no_op);
+        assert_eq!(count(), before + 1);
+    }
+
+    #[test]
+    fn typed_phase_replay_rejects_changes_older_than_a_restore() {
+        let db = phase_db_for_restore();
         let create = json!({
             "phaseId": "phase-stale", "entryId": "e1", "label": "Start",
             "summaryOverride": "V0", "detailOverrides": [],
@@ -3437,63 +3580,7 @@ mod tests {
             &second_root,
         )
         .expect("undo before the restore");
-
-        let codex_rows = db
-            .execute(
-                "SELECT 'saved' AS snapshot_id, id AS entry_id, type, name, parent_id, aliases,
-                        excluded_aliases, summary, icon, context_mode, children_budget, notes,
-                        NULL AS body_version_id, created_at, updated_at
-                   FROM codex_entries WHERE project_id = 'p1'",
-                &[],
-                "all",
-            )
-            .expect("capture codex rows");
-        create_project_snapshot(
-            &db,
-            CreateProjectSnapshotPayload {
-                project_id: "p1".into(),
-                snapshot_id: "saved".into(),
-                name: "saved".into(),
-                description: None,
-                created_at: "2026-08-23T00:00:00Z".into(),
-                tree_rows: vec![],
-                codex_rows,
-                snippet_rows: vec![],
-                version_ids: vec![],
-            },
-        )
-        .expect("create snapshot");
-        // 段階は変えず、別の項目だけを変えてから戻す。
-        db.execute(
-            "UPDATE codex_entries SET name = 'Renamed' WHERE id = 'e3'",
-            &[],
-            "run",
-        )
-        .expect("change another entry");
-        let inserts = db
-            .with_conn(|conn| {
-                let scopes = std::collections::HashSet::from([RestoreScope::Codex]);
-                Ok(build_canonical_restore_plan(conn, "p1", "saved", &scopes)?.inserts)
-            })
-            .expect("restore plan");
-        let restored = apply_project_snapshot_restore(
-            &db,
-            ApplyProjectSnapshotRestorePayload {
-                project_id: "p1".into(),
-                snapshot_id: "saved".into(),
-                session_id: "session".into(),
-                request_id: "restore".into(),
-                scopes: vec![RestoreScope::Codex],
-                inserts,
-            },
-        )
-        .expect("restore");
-        assert!(!restored.no_op);
-        db.with_conn(|conn| {
-            assert_eq!(restore_marker_count(conn, "p1")?, 1);
-            Ok(())
-        })
-        .expect("restore marker");
+        restore_another_entry(&db);
 
         let before = phase_replay_state(&db);
         assert_eq!(
