@@ -216,7 +216,7 @@ export function resolveCodexState(
       return (
         orderDiff ||
         compareInstantValues(a.createdAt, b.createdAt) ||
-        a.id.localeCompare(b.id)
+        (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
       );
     });
 
