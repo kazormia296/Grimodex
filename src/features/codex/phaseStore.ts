@@ -5,7 +5,11 @@ import { debugLog, errorDetail } from "@/lib/debugLog";
 import type { TreeNodeData } from "@/features/tree/types";
 import type { CodexEntry } from "./api";
 import * as phaseApi from "./phaseApi";
-import { attachWrittenVersion, writtenVersionOf } from "./writtenVersion";
+import {
+  attachWrittenVersion,
+  returnedWrittenVersionOf,
+  writtenVersionOf,
+} from "./writtenVersion";
 import {
   attachNativeMutationMetadata,
   getNativeMutationMetadata,
@@ -156,6 +160,14 @@ function invalidatePhaseEntryLoads(entryId: string | undefined): void {
 function markPhaseListUnverified(entryId: string): void {
   invalidatePhaseEntryLoads(entryId);
   unverifiedPhaseLists.add(entryId);
+}
+
+/** null は確認済みの継承、undefined は書いた版の概要を確認できなかった時。 */
+function storedSummaryOf(phase: CodexEntryPhase): string | null | undefined {
+  const version = returnedWrittenVersionOf(phase);
+  return version !== undefined && phase.version === version
+    ? phase.summaryOverride
+    : undefined;
 }
 
 async function createStoredPhase(
@@ -611,6 +623,8 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         );
         return phase;
       }
+      const hasSummary = "summaryOverride" in data;
+      const summaryOverride = hasSummary ? storedSummaryOf(phase) : null;
       const cap = {
         originalTransactionId,
         phase: { ...phase },
@@ -667,6 +681,9 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         },
         async redo() {
           if (get().projectEpoch !== cap.projectEpoch) return;
+          if (summaryOverride === undefined) {
+            throw new PhaseVersionConflictError(cap.phase.id);
+          }
           const finish = beginPhaseCreationExclusion(cap.phase.entryId);
           try {
             const restored = await createStoredPhase(
@@ -676,7 +693,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
                 entryId: cap.phase.entryId,
                 anchorNodeId: cap.phase.anchorNodeId ?? null,
                 label: cap.phase.label,
-                summaryOverride: cap.phase.summaryOverride ?? null,
+                summaryOverride,
                 contentOverride: cap.phase.contentOverride ?? null,
                 contextModeOverride: cap.phase.contextModeOverride ?? null,
                 // Re-creation must never reuse the pre-delete OCC token. A stale
@@ -687,6 +704,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
                 updatedAt: cap.phase.updatedAt,
               },
               {
+                ...(hasSummary ? { storedSummaryForm: true } : {}),
                 replay: {
                   origin: "redo",
                   originalTransactionId: cap.originalTransactionId,
@@ -837,12 +855,19 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         undoPatch[key] = previous ?? (null as (typeof undoPatch)[K]);
       };
       (Object.keys(data) as (keyof typeof data)[]).forEach(restoreField);
+      const redoPatch = { ...data };
+      const hasSummary = "summaryOverride" in redoPatch;
+      if (hasSummary) {
+        redoPatch.summaryOverride = verified
+          ? storedSummaryOf(updated)
+          : undefined;
+      }
       const cap = {
         originalTransactionId,
         id,
         before: { ...before },
         undoPatch,
-        redoPatch: { ...data },
+        redoPatch,
         projectEpoch: epoch,
         logicalBaseVersion: before.version,
         // 読み直した行でなく、この書込みが作った版。間の外の変更を戻さない。
@@ -935,22 +960,29 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         },
         async redo() {
           if (get().projectEpoch !== cap.projectEpoch) return;
-          const finish = mayHideEntryInScene(
-            findStoredPhase(get().phasesByEntry, cap.id),
-            cap.redoPatch,
-          )
+          const baseVersion = resolvePhaseHistoryVersion(
+            cap.id,
+            cap.logicalBaseVersion,
+          );
+          const current = get().phasesByEntry[cap.before.entryId]?.find(
+            (phase) => phase.id === cap.id,
+          );
+          if (
+            (hasSummary && cap.redoPatch.summaryOverride === undefined) ||
+            (current && current.version !== baseVersion)
+          ) {
+            throw new PhaseVersionConflictError(cap.id);
+          }
+          const finish = mayHideEntryInScene(current, cap.redoPatch)
             ? beginPhaseExclusion(cap.id)
             : undefined;
           try {
             invalidatePhaseEntryLoads(cap.before.entryId);
-            const baseVersion = resolvePhaseHistoryVersion(
-              cap.id,
-              cap.logicalBaseVersion,
-            );
             let reapplied;
             try {
               reapplied = await phaseApi.updatePhase(cap.id, cap.redoPatch, {
                 baseVersion,
+                ...(hasSummary ? { storedSummaryForm: true } : {}),
                 replay: {
                   origin: "redo",
                   originalTransactionId: cap.originalTransactionId,
