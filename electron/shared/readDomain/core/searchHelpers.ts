@@ -1,7 +1,35 @@
 import { like, or, type AnyColumn, type SQL } from "drizzle-orm";
 
 import { prosemirrorToText } from "../lib/prosemirror.js";
-import { storedBodyPreviewText } from "../lib/storedBodyText.js";
+import {
+  isStoredBodyHtml,
+  storedBodyPreviewText,
+} from "../lib/storedBodyText.js";
+import {
+  escapeHtmlText,
+  mentionIdsInHtml,
+  replaceMentionSpansInHtml,
+} from "../lib/codexMentionSpans.js";
+import type { CoreReadContext } from "../../mastraRead/ports.js";
+
+/** 検索結果・伏線一覧それぞれの全行をまとめて判定する。 */
+export async function readMentionText(
+  ctx: CoreReadContext,
+  projectId: string,
+  texts: readonly string[],
+): Promise<(id: string | null) => string> {
+  const ids = [...new Set(texts.flatMap(mentionIdsInHtml))];
+  if (!ids.length || !ctx.visibleCodexNames) return () => "";
+  try {
+    const names = await ctx.visibleCodexNames(projectId, ids);
+    return (id) => {
+      const name = id && names.get(id);
+      return name ? `@${name}` : "";
+    };
+  } catch {
+    return () => "";
+  }
+}
 
 /**
  * The helpers the search tools of the shared core use (Mastra migration MP-4b,
@@ -59,12 +87,36 @@ export function plainTextExcerpt(content: unknown, tokens: string[]): string {
 /**
  * The same excerpt of a snippet body, which is stored as a doc JSON, a plain text or an
  * HTML (`storedBodyPreviewText` reads each; a doc JSON gives what `plainTextExcerpt` gives).
- * Only `search_snippets` reads a body this way: `search_scenes` keeps `plainTextExcerpt`.
  */
-export function snippetBodyExcerpt(content: unknown, tokens: string[]): string {
-  const raw = typeof content === "string" ? content : "";
-  if (!raw) return "";
-  return cutExcerpt(storedBodyPreviewText(raw), tokens);
+export function snippetBodyExcerpt(
+  content: unknown,
+  tokens: string[],
+  mentionText?: (id: string | null) => string,
+): string {
+  let body = typeof content === "string" ? content : "";
+  if (mentionText && isStoredBodyHtml(body)) {
+    body = replaceMentionSpansInHtml(
+      body,
+      (id) => escapeHtmlText(mentionText(id)),
+      { escapeTextLt: true },
+    );
+  }
+  return cutExcerpt(storedBodyPreviewText(body), tokens);
+}
+
+/** 名前を解決する前に、言及を丸ごと除いた全文で判定する。場面の言及は残す。 */
+export function snippetSearchText(body: string): string | null {
+  if (!isStoredBodyHtml(body)) return null;
+  let removed = false;
+  const html = replaceMentionSpansInHtml(
+    body,
+    () => {
+      removed = true;
+      return "";
+    },
+    { escapeTextLt: true },
+  );
+  return removed ? storedBodyPreviewText(html) : null;
 }
 
 /** The white space folded, then cut to `EXCERPT_MAX_CHARS` around the first token that is found. */
@@ -107,8 +159,13 @@ export function buildLikeOrCondition(
 }
 
 /** SQLite LIKE '%token%': ASCII case folding and wildcards over Unicode code points. */
-export function likeContains(text: string, token: string): boolean {
-  const fold = (s: string) => s.replace(/[A-Z]/gu, (c) => c.toLowerCase());
+export function likeContains(
+  text: string,
+  token: string,
+  unicode = false,
+): boolean {
+  const fold = (s: string) =>
+    unicode ? s.toLowerCase() : s.replace(/[A-Z]/gu, (c) => c.toLowerCase());
   const [haystack = ""] = fold(text).split("\0", 1);
   const [needle = "", nul] = fold(token).split("\0", 2);
   // Match the runs between % in order to avoid backtracking across wildcards.
