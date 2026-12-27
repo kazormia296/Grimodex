@@ -3186,6 +3186,7 @@ export function createMastraTurnOwner(
               ...runtimeInput,
               memory: {
                 backend: scopedBackend,
+                isLimitResponse: () => loopState.limitMessageInserted,
                 onSaveOutcome: ({ refusedNewMessages, failedMessages }) => {
                   if (refusedNewMessages > 0 || failedMessages > 0)
                     turn.memorySaveFailed = true;

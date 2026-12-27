@@ -142,6 +142,7 @@ import { createMastraAgentTools } from "./mastra/agentToolAdapter.js";
 import { runNativeRead } from "./mastraRead/nativeCall.js";
 import { MemoryRuntimeOwner } from "./mastra/memoryRuntimeOwner.js";
 import type {
+  MemoryStepInput,
   NativeMemoryBackend,
   ScopedMemoryBackend,
 } from "./mastra/napiMemoryBackend.js";
@@ -4400,6 +4401,98 @@ describe("M4 read bindings (T-b)", () => {
     ];
     expect(h.types()).toEqual([...audit, ...audit]);
   });
+
+  it.each([
+    { durable: true, stopReason: "tool_use" },
+    { durable: false, stopReason: "tool_use" },
+    { durable: true, stopReason: "end_turn" },
+    { durable: false, stopReason: "end_turn" },
+  ])(
+    "keeps the $stopReason reply text in memory after the tool limit (durable=$durable)",
+    async ({ durable, stopReason }) => {
+      const request = startRequest(TURN_A, {
+        tools: ["get_scene"],
+        loop: { ...startRequest(TURN_A).loop, maxToolCalls: 1 },
+      });
+      const memoryStepPersist = vi.fn(async (step: MemoryStepInput) =>
+        JSON.stringify(step),
+      );
+      const memoryMessageWrite = vi.fn(
+        async ({
+          messages,
+        }: {
+          messages: { role: string; content: { parts: unknown[] } }[];
+        }) => JSON.stringify({ messages }),
+      );
+      const memoryOwner = new MemoryRuntimeOwner({
+        memoryResourceRead: async () => '{"id":"resource"}',
+        memoryThreadRead: async () =>
+          JSON.stringify({ id: request.chatSessionId, resourceId: "resource" }),
+        memoryMessageRead: async () =>
+          '{"messages":[],"page":0,"perPage":10,"hasMore":false,"total":0}',
+        memoryMessageWrite,
+        memoryStepPersist,
+      } as unknown as NativeMemoryBackend);
+      const execute = vi.fn(async () => ({
+        text: "result",
+        summary: "result",
+        tokensUsed: 1,
+      }));
+      const reply = responseWith(
+        stopReason,
+        "final reply",
+        stopReason === "tool_use" ? ["get_scene"] : [],
+      );
+      const h = harness({
+        memoryOwner,
+        ...(durable
+          ? { memoryRunRecorder: admittedMemoryRun }
+          : { runRecording: recording().runRecording }),
+        responses: [responseWith("tool_use", "", ["get_scene"]), reply],
+        runTurn: async (input) => {
+          expect(Boolean(input.memory?.durableRun)).toBe(durable);
+          const { createMastraAgentRuntime } =
+            await import("./mastra/agentRuntime.js");
+          await createMastraAgentRuntime().runTurn({
+            ...input,
+            bindings: input.bindings?.map((binding) => ({
+              ...binding,
+              execute,
+            })),
+          });
+          expect(input.isToolDeclared?.("get_scene")).toBe(false);
+        },
+      });
+      const result = completed(
+        await h.owner.start(h.newContext().context, request),
+      );
+      expect(result.response).toEqual(reply);
+      expect(result.loopResult).toMatchObject({
+        stoppedReason: "limit_calls",
+        finalText: "final reply",
+      });
+      expect(h.sends).toHaveLength(2);
+      expect(h.sends[1]?.args.messages.at(-1)).toEqual({
+        role: "user",
+        content: "calls",
+      });
+      expect(execute).toHaveBeenCalledOnce();
+      expect(memoryStepPersist).toHaveBeenCalledTimes(durable ? 1 : 0);
+      expect(memoryMessageWrite).toHaveBeenCalledOnce();
+      const [{ messages }] = memoryMessageWrite.mock.calls[0]!;
+      const parts = messages.flatMap(({ role, content }) =>
+        role === "assistant" ? content.parts : [],
+      );
+      expect(parts).toMatchObject([
+        {
+          type: "tool-invocation",
+          toolInvocation: { state: "result", result: "result" },
+        },
+        { type: "step-start" },
+        { type: "text", text: "final reply" },
+      ]);
+    },
+  );
 
   it("short-circuits a fully injected entry with the legacy handler result", async () => {
     const content = alreadyInjectedCodexEntryContent("injected-entry");
