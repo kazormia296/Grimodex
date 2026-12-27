@@ -141,8 +141,8 @@ async function setup(preview: unknown, saved = false) {
   };
 }
 
-async function openCard(saved: boolean) {
-  const f = await setup(allow, saved);
+async function openCard(saved: boolean, preview: unknown = allow) {
+  const f = await setup(preview, saved);
   const { exchange, request, port, runId, ledgerEntry } = f;
   let completion;
   if (saved) {
@@ -177,6 +177,40 @@ async function openCard(saved: boolean) {
 
 describe("update_event", () => {
   afterEach(() => vi.restoreAllMocks());
+
+  it("更新の旗が開いていると、作者の各欄の今の文と新しい文をカードに出す", async () => {
+    const f = await openCard(false, {
+      ...allow,
+      classification: "needs-approval",
+      updateApprovalEnabled: true,
+      approvalFields: allow.touchedFields,
+      plannedState: {
+        fields: [
+          allow.plannedState.fields[0],
+          { path: "/note", before: "元のメモ", after: modelInput.note },
+        ],
+      },
+    });
+    expect(f.exchange.getAwaiting(f.answer)?.card).toMatchObject({
+      fields: [
+        {
+          field: "title",
+          before: { kind: "text", text: allow.eventTitle },
+          after: { kind: "text", text: modelInput.title },
+        },
+        {
+          field: "note",
+          before: { kind: "text", text: "元のメモ" },
+          after: { kind: "text", text: modelInput.note },
+        },
+      ],
+    });
+    expect(f.exchange.resolve({ ...f.answer, decision: "rejected" })).toBe(
+      "accepted",
+    );
+    await expect(f.completion).resolves.toEqual({ kind: "rejected" });
+    expect(f.prepare).not.toHaveBeenCalled();
+  });
 
   it("項目が true の承認の要る下見は、承認の値を準備に渡す", async () => {
     const approvalFields = [{ eventId: modelInput.eventId, path: "/title" }];

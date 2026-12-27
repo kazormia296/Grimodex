@@ -39,9 +39,9 @@ use super::legacy_backfill::LEGACY_BACKFILL_FIELD_PATH;
 pub(crate) const CONSUMER_ID: &str = "contribution-target-state";
 
 /// One Feed event, reduced to what this projection needs.
-struct OutOfBandEdit {
-    canonical_sequence: i64,
-    target_object_identity: String,
+pub(crate) struct OutOfBandEdit {
+    pub(crate) canonical_sequence: i64,
+    pub(crate) target_object_identity: String,
     changed_paths: Vec<String>,
     /// `true` when the object itself went away, which is `missing` rather
     /// than `modified`: there is no field left to have been edited.
@@ -87,7 +87,7 @@ fn paths_overlap(event_path: &str, field_path: &str) -> bool {
 }
 
 /// Reads the Feed events this projection has not yet accounted for.
-fn pending_edits(
+pub(crate) fn pending_edits(
     conn: &Connection,
     project_id: &str,
     from_exclusive: i64,

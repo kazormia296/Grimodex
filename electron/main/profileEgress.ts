@@ -172,7 +172,7 @@ export type D2aRoute =
 
 /**
  * `own-data-read` (K3/2): typed reads of the author's own data that publish
- * nothing outside the profile.  53 commands, each checked by K3/2 to have no
+ * nothing outside the profile.  54 commands, each checked by K3/2 to have no
  * write in its function body.  A command belongs here, in `DENIED_COMMANDS`,
  * in `INTERNAL_COMMANDS`, in the license ledger or in the typed-result
  * ledger, never two; adding or removing a command here needs a new draftRef.
@@ -246,6 +246,9 @@ const OWN_DATA_READ_COMMANDS = [
   // Structure health reads (2; DR-M3-70, read only)
   "narrative_structure_health_list",
   "narrative_structure_health_detail",
+  // Codex relation extraction record (1; read only, relation ids)
+  // 2026-12-27 に利用者が確認：抽出の記録がある関係の番号だけを作者の画面が読む。
+  "codex_relation_extraction_record_ids",
 ] as const satisfies readonly (keyof typeof NAPI_COMMANDS)[];
 
 /**
