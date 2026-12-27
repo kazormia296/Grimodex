@@ -129,18 +129,21 @@ impl MemoryRun {
 }
 
 /// 回が書いた行のうち、本文と部品を空にして残っている行。
-fn emptied_rows(tx: &Transaction<'_>, run: &MemoryRun) -> Result<Vec<String>> {
+fn emptied_rows(tx: &Transaction<'_>, run: &MemoryRun) -> Result<Option<Vec<String>>> {
+    let Some(ids) = written_message_ids(tx, &run.id) else {
+        return Ok(None);
+    };
     let mut pending = tx.prepare(
         "SELECT 1 FROM chat_messages m WHERE m.id=?1 AND m.session_id=?2 AND m.content=''
            AND NOT EXISTS(SELECT 1 FROM mastra_message_parts WHERE message_id=m.id)",
     )?;
     let mut present = Vec::new();
-    for id in written_message_ids(tx, &run.id).unwrap_or_default() {
+    for id in ids {
         if id != run.origin && pending.exists(params![id, run.session])? {
             present.push(id);
         }
     }
-    Ok(present)
+    Ok(Some(present))
 }
 
 fn pending_rows(tx: &Transaction<'_>) -> Result<Vec<(MemoryRun, Vec<String>)>> {
@@ -153,20 +156,86 @@ fn pending_rows(tx: &Transaction<'_>) -> Result<Vec<(MemoryRun, Vec<String>)>> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut rows = Vec::new();
     for run in runs {
-        if written_message_ids(tx, &run.id).is_none() {
-            continue;
+        if let Some(present) = emptied_rows(tx, &run)? {
+            rows.push((run, present));
         }
-        let present = emptied_rows(tx, &run)?;
-        rows.push((run, present));
     }
     Ok(rows)
 }
 
+// SQLite のエラー文や列の値は記録しない。
+pub(crate) fn cleanup_failure_kind(error: &anyhow::Error) -> &'static str {
+    use rusqlite::{Error, ErrorCode};
+    match error.downcast_ref::<Error>() {
+        Some(Error::SqliteFailure(failure, _)) => match failure.code {
+            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => "busy",
+            ErrorCode::ReadOnly => "read_only",
+            ErrorCode::DiskFull => "disk_full",
+            ErrorCode::SystemIoFailure => "io",
+            ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase => "corrupt",
+            ErrorCode::ConstraintViolation => "constraint",
+            _ => "sqlite",
+        },
+        Some(
+            Error::InvalidColumnType(..)
+            | Error::FromSqlConversionFailure(..)
+            | Error::Utf8Error(..),
+        ) => "invalid_value",
+        _ => "other",
+    }
+}
+
+fn retry_run(tx: &Transaction<'_>, rowid: i64) -> Result<Option<&'static str>> {
+    let run = tx.query_row(
+        "SELECT run_id,chat_session_id,origin_user_message_id FROM agent_runs WHERE rowid=?1",
+        [rowid],
+        MemoryRun::read,
+    )?;
+    let Some(present) = emptied_rows(tx, &run)? else {
+        return Ok(Some("unreadable_checkpoint"));
+    };
+    if !present.is_empty() && !try_delete(tx, &run.session, &present)? {
+        return Ok(Some("source_unlink_deferred"));
+    }
+    tx.execute(
+        "UPDATE agent_runs SET checkpoint=NULL,checkpoint_digest=NULL,checkpoint_step=0 WHERE run_id=?1",
+        [run.id],
+    )?;
+    Ok(None)
+}
+
+const RETRY_RUNS_PER_PASS: i64 = 32;
+
 pub(crate) fn retry_discarded(tx: &Transaction<'_>) -> Result<()> {
-    for (run, present) in pending_rows(tx)? {
-        if present.is_empty() || try_delete(tx, &run.session, &present)? {
-            tx.execute("UPDATE agent_runs SET checkpoint=NULL,checkpoint_digest=NULL,checkpoint_step=0 WHERE run_id=?1", [run.id])?;
+    // 値の読み取りも回ごとに区切るため、先に行番号だけを確定する。
+    let mut stmt = tx.prepare(
+        "SELECT rowid FROM agent_runs
+         WHERE status='discarded' AND checkpoint IS NOT NULL AND route='mastra' AND mastra_memory_turn=1
+         ORDER BY updated_at,rowid LIMIT ?1",
+    )?;
+    let rows = stmt
+        .query_map([RETRY_RUNS_PER_PASS], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for rowid in rows {
+        tx.execute_batch("SAVEPOINT discarded_run")?;
+        let reason = match retry_run(tx, rowid) {
+            Ok(reason) => reason,
+            Err(error) if tx.is_autocommit() => return Err(error),
+            Err(error) => Some(cleanup_failure_kind(&error)),
+        };
+        if let Some(reason) = reason {
+            // 取引全体が戻っていればここで止まり、取引外では書かない。
+            tx.execute_batch("ROLLBACK TO discarded_run")?;
+            tracing::warn!(rowid, reason, "discarded run cleanup deferred");
+            // 同じ回だけで上限を使い続けないよう、残った回を後ろに回す。
+            if tx.execute(
+                "UPDATE agent_runs SET updated_at=datetime('now') WHERE rowid=?1 AND checkpoint IS NOT NULL",
+                [rowid],
+            ).is_err() {
+                tx.execute_batch("ROLLBACK TO discarded_run")?;
+            }
         }
+        tx.execute_batch("RELEASE discarded_run")?;
     }
     Ok(())
 }
@@ -344,7 +413,7 @@ pub(super) fn scrub_copy(tx: &Transaction<'_>) -> Result<CopyRows> {
         if row.get::<_, bool>(3)? {
             if let Some(ids) = written_message_ids(tx, &run.id) {
                 if run.clean_listed(tx, ids, Cleanup::Copy)? == Outcome::Retry {
-                    let ids = emptied_rows(tx, &run)?;
+                    let ids = emptied_rows(tx, &run)?.unwrap_or_default();
                     emptied.push((run.id, ids));
                 }
             } else {
