@@ -1409,7 +1409,9 @@ export function createMastraTurnOwner(
       assertActionLive(turn);
       // Native does not take the caller identity here: a legacy permit, and the
       // identity was checked just above (DR-MP3-5). Never forwarded.
-      const { callerIdentity: _identity, ...nativeArgs } = args;
+      const { callerIdentity: _identity, tools, ...request } = args;
+      // Native は従来の Agent が明示する [] と Mastra の省略を区別する。
+      const nativeArgs = tools.length ? { ...request, tools } : request;
       const send = backend.sendAgentMessage;
       if (typeof send !== "function") {
         throw new Error("IPC_BACKEND_UNAVAILABLE: sendAgentMessage");
