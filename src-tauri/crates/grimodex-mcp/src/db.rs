@@ -495,7 +495,7 @@ pub fn get_codex_entry_full(
 ) -> Result<CodexEntryFull> {
     // 本体と子の応答には、保存済みのキャッシュのうち同じ作品のリンクで確認できるタグだけを残す。
     const PROJECT_TAGS: &str = "CASE WHEN e.tags_cache IS NOT NULL THEN (
-        SELECT json_group_array(json_object('name', t.name, 'color', t.color))
+        SELECT json_group_array(json_object('name', t.name, 'color', t.color) ORDER BY t.name, t.id)
         FROM codex_entry_tags et
         JOIN codex_tags t ON t.id = et.tag_id AND t.project_id = e.project_id
         WHERE et.entry_id = e.id AND EXISTS (
@@ -601,7 +601,7 @@ pub fn get_codex_entry_full(
     let mut stmt = conn.prepare(
         "SELECT t.name FROM codex_tags t
          JOIN codex_entry_tags et ON et.tag_id = t.id
-         WHERE et.entry_id = ?1 AND t.project_id = ?2 ORDER BY t.name",
+         WHERE et.entry_id = ?1 AND t.project_id = ?2 ORDER BY t.name, t.id",
     )?;
     let tags: Vec<String> = stmt
         .query_map(params![entry_id, project_id], |row| row.get(0))?
@@ -4670,6 +4670,85 @@ pub(crate) mod tests {
         let child = get_codex_entry_full(&conn, "p1", "child").unwrap();
         assert_eq!(child.tags, ["local"]);
         assert_eq!(child.summary.tags_cache.as_deref(), Some("[]"));
+    }
+
+    #[test]
+    fn get_codex_entry_full_orders_tags_by_name_then_id() {
+        let conn = make_simple_db();
+        conn.execute_batch(
+            r#"INSERT INTO codex_entries (id, project_id, tags_cache) VALUES
+                ('entry', 'p1', '[{"name":"z","color":"red"},{"name":"a","color":"green"},{"name":"a","color":"blue"}]');
+               INSERT INTO codex_tags (id, project_id, name, color) VALUES
+                ('1', 'p1', 'z', 'red'), ('3', 'p1', 'a', 'green'), ('2', 'p1', 'a', 'blue');
+               INSERT INTO codex_entry_tags (entry_id, tag_id) VALUES
+                ('entry', '1'), ('entry', '3'), ('entry', '2');"#,
+        )
+        .unwrap();
+
+        let entry = get_codex_entry_full(&conn, "p1", "entry").unwrap();
+        assert_eq!(entry.tags, ["a", "a", "z"]);
+        assert_eq!(
+            entry.summary.tags_cache.as_deref(),
+            Some(
+                r#"[{"name":"a","color":"blue"},{"name":"a","color":"green"},{"name":"z","color":"red"}]"#
+            )
+        );
+    }
+
+    #[test]
+    fn get_codex_entry_full_matches_null_tag_color() {
+        let conn = make_simple_db();
+        conn.execute_batch(
+            r#"INSERT INTO codex_entries (id, project_id, tags_cache) VALUES
+                ('entry', 'p1', '[{"name":"local","color":null}]');
+               INSERT INTO codex_tags (id, project_id, name, color) VALUES ('a', 'p1', 'local', NULL);
+               INSERT INTO codex_entry_tags (entry_id, tag_id) VALUES ('entry', 'a');"#,
+        )
+        .unwrap();
+
+        let entry = get_codex_entry_full(&conn, "p1", "entry").unwrap();
+        assert_eq!(entry.tags, ["local"]);
+        assert_eq!(
+            entry.summary.tags_cache.as_deref(),
+            Some(r#"[{"name":"local","color":null}]"#)
+        );
+    }
+
+    #[test]
+    fn get_codex_entry_full_keeps_child_tags_from_same_project() {
+        let conn = make_simple_db();
+        conn.execute_batch(
+            r#"INSERT INTO codex_entries (id, project_id, parent_id, tags_cache) VALUES
+                ('parent', 'p1', NULL, NULL), ('child', 'p1', 'parent', '[{"name":"local","color":"blue"}]');
+               INSERT INTO codex_tags (id, project_id, name, color) VALUES ('a', 'p1', 'local', 'blue');
+               INSERT INTO codex_entry_tags (entry_id, tag_id) VALUES ('child', 'a');"#,
+        )
+        .unwrap();
+
+        let parent = get_codex_entry_full(&conn, "p1", "parent").unwrap();
+        let child = get_codex_entry_full(&conn, "p1", "child").unwrap();
+        let expected = Some(r#"[{"name":"local","color":"blue"}]"#);
+        assert_eq!(parent.children[0].tags_cache.as_deref(), expected);
+        assert_eq!(child.summary.tags_cache.as_deref(), expected);
+        assert_eq!(child.tags, ["local"]);
+    }
+
+    #[test]
+    fn get_codex_entry_full_keeps_linked_tags_with_null_or_invalid_cache() {
+        let conn = make_simple_db();
+        conn.execute_batch(
+            "INSERT INTO codex_entries (id, project_id, tags_cache) VALUES
+                ('missing', 'p1', NULL), ('invalid', 'p1', '{');
+             INSERT INTO codex_tags (id, project_id, name) VALUES ('a', 'p1', 'local');
+             INSERT INTO codex_entry_tags (entry_id, tag_id) VALUES ('missing', 'a'), ('invalid', 'a');",
+        )
+        .unwrap();
+
+        for (id, expected) in [("missing", None), ("invalid", Some("[]"))] {
+            let entry = get_codex_entry_full(&conn, "p1", id).unwrap();
+            assert_eq!(entry.summary.tags_cache.as_deref(), expected);
+            assert_eq!(entry.tags, ["local"]);
+        }
     }
 
     #[test]
