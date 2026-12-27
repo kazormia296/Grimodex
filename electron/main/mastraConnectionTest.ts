@@ -29,6 +29,7 @@ export function connectionTestBackend(
     ) {
       throw new Error("AI_CONNECTION_TEST_AUDIT_REQUIRED");
     }
+    if (legacy) return legacy(args, settings, apiKey);
     const route = {
       provider: args.provider,
       model: args.model,
@@ -37,7 +38,6 @@ export function connectionTestBackend(
       auditContext: args.auditContext,
       callerIdentity: args.callerIdentity,
     };
-    if (legacy) return legacy(route, settings, apiKey);
     const generate = loadMastraConnectionTest(open);
     return generate(route.provider, ({ messages, requestMaxOutputTokens }) =>
       backend.sendChatMessage(

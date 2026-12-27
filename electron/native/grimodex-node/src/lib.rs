@@ -18831,7 +18831,7 @@ impl Backend {
             .map_err(|e| Error::from_reason(format!("failed to serialize AI models: {e}")))
     }
 
-    /// 旧 N-API との互換用に一版だけ保持。製品の接続確認は Main から send_chat_message を使う。
+    /// 起動時に門が閉じている場合（配布物を含む）の接続確認に使う。門が開いている場合は使わない。
     #[napi]
     pub async fn test_ai_connection(
         &self,
