@@ -17,7 +17,8 @@
 
 ## 3. 判断案
 
-- **DR-MP9-1 保存境界（2026-12-27 決定）。** M turn では、main が保存応答の `saved.messages` に今回の SDK の返答 ID を確認できたときだけ、完了結果の `memorySaved` を `true` にする。画面は `true` のときだけ完了時の行と prompt の保存を省く。印がない場合と `false` の場合は従来どおり画面が保存する。例外として、本体の保存に失敗した返答も画面が従来の会話履歴に残す。画面は `mastra_message_parts` を書かないため、この完了処理で返答が新しい記憶に入ることはない。従来の会話履歴の読み取りは変えない。
+- **DR-MP9-1 保存境界（2026-12-27 決定）。** M turn では、main が保存応答の `saved.messages` で今回の SDK の user 行と返答の両方を ID で確認できたときだけ、完了結果の `memorySaved` を `true` にする。画面は `true` のときだけ完了時の行と prompt の保存を省く。印がない場合と `false` の場合は従来どおり画面が保存する。例外として、本体の保存に失敗した返答も画面が従来の会話履歴に残す。画面は `mastra_message_parts` を書かないため、この完了処理で返答が新しい記憶に入ることはない。従来の会話履歴の読み取りは変えない。
+  - 旗 M を開ける前に、画面の予約 ID と DB の返答 ID の不一致を解消する。出典と削除に影響し得るため、必須とする。
 - **DR-MP9-3 検証。** M を閉じたまま入口 journey から最小の 2 turn 保存・再読込を試し、legacy の挙動を維持する。M は開かない。
 - **DR-MP9-4 要約。** M turn の要約は Mastra OM（`mastra_observational_memory`）に移し、観察・反映（reflection）で thread の記憶を更新する。OM の設定は MP-8 adapter の provider／model 設定に合わせ、現行の窓・予算制約内で扱う。同じ会話の旧要約を重ねて注入せず、作者向けの要約表示も OM の内容を元にする。M turn では要約の旧保存・読込を止め、記録先が Mastra に変わる。legacy は MP-14 まで従来どおり。
 - **DR-MP9-5 関連する過去会話。** M turn は Mastra semantic recall を使い、現行 chatRecall と同じ対象範囲の別会話だけを検索する（現在の thread や対象外の会話へ範囲を広げない）。検索結果は system／context の volatile tail に渡す。作者からは自動参照が続くが、検索元と選ばれる結果が変わる。M turn は旧検索と `chat_message_chunks` を読まず、Mastra memory vectors を使う。legacy の索引・検索は MP-14 まで残す。

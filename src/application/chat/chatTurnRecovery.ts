@@ -843,11 +843,14 @@ export function createTurnRecovery(input: {
                     metadata,
                   },
                 );
-                if (replacesAssistant) await turn.commitAssistantReplacement();
               },
             }
           : {}),
-        finalize: turn.finalize,
+        finalize: async () => {
+          if (savesAssistant && replacesAssistant)
+            await turn.commitAssistantReplacement();
+          await turn.finalize();
+        },
       });
       const assistantMessage =
         turn.lastMessage?.role === "assistant" &&

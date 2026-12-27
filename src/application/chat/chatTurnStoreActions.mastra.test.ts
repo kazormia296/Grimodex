@@ -1992,6 +1992,14 @@ describe("Mastra の道具だけの返答の保存", () => {
     },
   );
 
+  it("本体が保存した再生成でも、画面は行を保存せず旧返答を消す", async () => {
+    respond({ finalText: "new reply", toolCallRecords: [] }, undefined, true);
+    await send(true);
+    expect(lastReply().content).toBe("new reply");
+    expect(chatApi.addMessage).not.toHaveBeenCalled();
+    expect(chatApi.deleteMessage).toHaveBeenCalledExactlyOnceWith(original.id);
+  });
+
   it.each(["", "new reply"])(
     "再生成した本文が「%s」のとき、本文がある場合だけ旧返答を消す",
     async (finalText) => {
