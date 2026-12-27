@@ -291,13 +291,14 @@ impl Owner<'_> {
     }
 
     fn peer(&self, table: &str, id: &str) -> anyhow::Result<Skip> {
+        let check_type = table == "codex_detail_definitions" && self.id != self.original;
         let check = match table {
             "tree_nodes" => "project_id=?2 AND node_type='scene'",
-            "codex_detail_definitions" => "project_id=?2 AND type_slug=(SELECT type FROM codex_entries WHERE id=?3 AND project_id=?2)",
+            _ if check_type => "project_id=?2 AND type_slug=(SELECT type FROM codex_entries WHERE id=?3 AND project_id=?2)",
             _ => "project_id=?2",
         };
         let sql = format!("SELECT {check} FROM {table} WHERE id=?1");
-        let matches = if table == "codex_detail_definitions" {
+        let matches = if check_type {
             self.conn
                 .query_row(&sql, [id, self.project, self.id], |r| r.get::<_, bool>(0))
                 .optional()?

@@ -2868,6 +2868,7 @@
       "updateFailed": "Codexエントリの更新に失敗しました",
       "editConflict": "この項目は別のウィンドウで更新されたため保存できませんでした。最新を読み込んでから編集し直してください。",
       "deleteFailed": "Codexエントリの削除に失敗しました",
+      "deleteSnapshotUnavailable": "ゴミ箱の記録を読み取れないため、削除を元に戻せません",
       "filterFailed": "フィルタの適用に失敗しました",
       "agentHistoryCreate": "Agent: Codex作成",
       "agentHistoryUpdate": "Agent: Codex更新"
@@ -3775,6 +3776,7 @@
     "brokenLinkWarning": "復元しましたが一部のリンクが切れています",
     "linksNotSaved": "この記録は紐づけを保存していないため、紐づけは戻りません",
     "linksExpired": "紐づけの保存期限を過ぎていたため戻せません",
+    "linksOnCopy": "紐づけはゴミ箱から復元した写しの側に付いています",
     "linkCount": "{{kind}} {{count}} 件",
     "linkSeparator": "、",
     "linkKinds": {

@@ -1255,10 +1255,11 @@ fn 項目の復元と取り消しの後に出来事と伏線と関係と詳細�
             }),
         );
         let deleted = renderer_codex_delete_wire_impl(&db, dto(fields.clone()), context.clone())?;
-        assert_eq!(
-            renderer_codex_delete_wire_impl(&db, dto(fields), context)?,
-            deleted
-        );
+        // ゴミ箱に記録する前の再送は、空の段階・付箋を返さない。
+        assert!(renderer_codex_delete_wire_impl(&db, dto(fields), context)
+            .unwrap_err()
+            .to_string()
+            .contains("CODEX_DELETE_SNAPSHOT_UNAVAILABLE"));
         let receipt = &deleted["linkSnapshot"];
         assert_eq!(receipt["count"], 4);
         let entry = if undo {

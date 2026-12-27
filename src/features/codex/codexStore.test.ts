@@ -1978,6 +1978,26 @@ describe("codexStore", () => {
     },
   );
 
+  it("削除の再送で控えが読めなければ知らせて取り消しを登録しない", async () => {
+    const { toast } = await import("sonner");
+    const { default: i18next } = await import("@/lib/i18n");
+    const error = vi.spyOn(toast, "error").mockImplementation(() => 0);
+    try {
+      useCodexStore.setState({ entries: [mockEntry] });
+      mockDeleteCodexEntry.mockRejectedValueOnce(
+        new Error("CODEX_DELETE_SNAPSHOT_UNAVAILABLE: cannot undo deletion"),
+      );
+      const before = useGlobalHistoryStore.getState().past.length;
+      expect(await useCodexStore.getState().remove("codex-1")).toBe(false);
+      expect(useGlobalHistoryStore.getState().past).toHaveLength(before);
+      expect(error).toHaveBeenCalledExactlyOnceWith(
+        i18next.t("codex.store.deleteSnapshotUnavailable"),
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
   it("削除をやり直した時は今回の控えを取り消しに使う", async () => {
     useCodexStore.setState({ entries: [mockEntry] });
     mockCreateCodexEntry.mockResolvedValue(mockEntry);

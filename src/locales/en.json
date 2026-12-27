@@ -2886,6 +2886,7 @@
       "updateFailed": "Failed to update Codex entry",
       "editConflict": "Couldn't save: this entry was updated in another window. Reload the latest version and edit again.",
       "deleteFailed": "Failed to delete Codex entry",
+      "deleteSnapshotUnavailable": "This deletion can’t be undone because the Trash record could not be read.",
       "filterFailed": "Failed to apply filter",
       "agentHistoryCreate": "Agent: Create Codex",
       "agentHistoryUpdate": "Agent: Update Codex"
@@ -3809,6 +3810,7 @@
     "brokenLinkWarning": "Restored, but some links are broken",
     "linksNotSaved": "Links were not saved in this record, so they will not be restored.",
     "linksExpired": "The links could not be restored because their retention period has expired.",
+    "linksOnCopy": "The links are on the copy restored from the Trash.",
     "linkCount": "{{kind}}: {{count}}",
     "linkSeparator": ", ",
     "linkKinds": {

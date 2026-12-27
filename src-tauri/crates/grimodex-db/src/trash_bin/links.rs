@@ -298,6 +298,95 @@ pub(super) fn bind(
     Ok(())
 }
 
+/// 再送時は同じ削除に結んだゴミ箱の記録だけを使う。未記録・復元済みは空の控えではない。
+pub(crate) fn codex_delete_snapshot(
+    conn: &Connection,
+    project: &str,
+    entry: &str,
+    response: &Value,
+) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
+    let receipt = super::required_string(&response["linkSnapshot"], "receiptId")?;
+    let (raw, deleted_at): (String, String) = conn.query_row(
+        "SELECT t.payload, t.deleted_at FROM trash_link_snapshots s
+           JOIN trash_items t ON t.id=s.item_id AND t.project_id=s.project_id
+          WHERE s.receipt_id=?1 AND s.project_id=?2 AND s.original_id=?3 AND s.journal_id=?4
+            AND s.kind='codex-entry' AND t.kind='structure-item' AND t.sub_kind=s.kind",
+        params![receipt, project, entry, response["undoJournalId"].as_str()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let mut payload: Value = serde_json::from_str(&raw)?;
+    anyhow::ensure!(
+        payload["originalId"] == entry
+            && ["phasesUnreadable", "stickiesUnreadable"]
+                .iter()
+                .all(|key| { matches!(payload.get(key), None | Some(Value::Bool(false))) }),
+        "Incomplete Codex trash record"
+    );
+    let mut stickies = Vec::new();
+    let mut collect = |owner: &mut Value, phase: Option<&str>| -> anyhow::Result<()> {
+        let Some(notes) = owner.as_object_mut().and_then(|o| o.remove("stickies")) else {
+            return Ok(());
+        };
+        let Value::Array(notes) = notes else {
+            anyhow::bail!("Invalid Codex stickies");
+        };
+        for note in notes {
+            // ゴミ箱に元の付箋の番号・版・日時はない。写しの復元とは別の番号を削除ごとに割り当てる。
+            let sticky =
+                super::restored_sticky_payload(&note, receipt, stickies.len(), project, "")
+                    .ok_or_else(|| anyhow::anyhow!("Invalid Codex sticky"))?;
+            crate::editor_stickies::validate_create_content(&sticky)?;
+            anyhow::ensure!(
+                safe_integer(sticky.color_slot) && safe_integer(sticky.z_index),
+                "Invalid sticky position"
+            );
+            stickies.push(json!({
+                "id": sticky.id, "projectId": project, "version": 0,
+                "createdAt": deleted_at, "updatedAt": deleted_at,
+                "documentKey": {"kind":"codex", "id":entry, "phaseId":phase},
+                "body": sticky.body, "paletteId": sticky.palette_id, "colorSlot": sticky.color_slot,
+                "inlineOffset": sticky.inline_offset, "blockOffset": sticky.block_offset, "zIndex": sticky.z_index
+            }));
+        }
+        Ok(())
+    };
+    collect(&mut payload, None)?;
+    let Value::Array(mut phases) = payload["phases"].take() else {
+        anyhow::bail!("Missing Codex phases");
+    };
+    for phase in &mut phases {
+        let id = super::required_string(phase, "id")?.to_owned();
+        // IPC が一覧全体を取り除かないよう、1 件でも読めなければ再送を断る。
+        let nullable =
+            |value: Option<&Value>| matches!(value, Some(Value::Null | Value::String(_)));
+        anyhow::ensure!(
+            phase["entryId"] == entry
+                && phase["version"].as_i64().is_some_and(safe_integer)
+                && ["label", "createdAt", "updatedAt"]
+                    .iter()
+                    .all(|k| phase[k].is_string())
+                && [
+                    "anchorNodeId",
+                    "summaryOverride",
+                    "contentOverride",
+                    "contextModeOverride"
+                ]
+                .iter()
+                .all(|k| nullable(phase.get(k)))
+                && phase["detailOverrides"].as_array().is_some_and(|rows| rows
+                    .iter()
+                    .all(|row| { row["definitionId"].is_string() && nullable(row.get("value")) })),
+            "Invalid Codex phase"
+        );
+        collect(phase, Some(&id))?;
+    }
+    Ok((phases, stickies))
+}
+
+fn safe_integer(n: i64) -> bool {
+    n.unsigned_abs() < (1 << 53)
+}
+
 fn snapshot_json(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<String> {
     // 保存形式が違う場合も JSON の検査で読めない控えとして扱う。
     Ok(row.get_ref(index)?.as_str().unwrap_or_default().to_owned())
@@ -368,10 +457,14 @@ pub(crate) fn undo(
             params![project, kind, original, receipt],
             |r| r.get(0),
         )?;
-        return Ok(Outcome {
-            expired: !consumed,
-            ..Outcome::default()
-        });
+        let mut outcome = Outcome::default();
+        if consumed {
+            // 種類ごとの控えは復元時に消えるため、写しに付いた控え 1 件として知らせる。
+            outcome.skip("unknown", "notRestored", 1);
+        } else {
+            outcome.expired = true;
+        }
+        return Ok(outcome);
     };
     let outcome = if unbound && expired != Some(false) {
         Outcome {

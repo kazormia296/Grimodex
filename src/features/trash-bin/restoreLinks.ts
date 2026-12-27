@@ -55,10 +55,19 @@ export async function afterLinkRestore(
   result: LinkRestoreResult,
 ): Promise<void> {
   if (getCurrentProjectId() !== projectId) return;
-  const message = skippedLinkMessage(result.skippedLinks ?? []);
-  if (result.linksExpired || message) {
+  // 種類を問わず写しに付いた控えは、紐づけの件数には含めない。
+  const skipped = result.skippedLinks ?? [];
+  const other = skipped.filter(
+    ({ kind, reason }) => kind !== "unknown" || reason !== "notRestored",
+  );
+  const onCopy = other.length !== skipped.length;
+  if (result.linksExpired || onCopy || other.length) {
     toast.warning(
-      [result.linksExpired && i18next.t("trashBin.linksExpired"), message]
+      [
+        result.linksExpired && i18next.t("trashBin.linksExpired"),
+        onCopy && i18next.t("trashBin.linksOnCopy"),
+        skippedLinkMessage(other),
+      ]
         .filter(Boolean)
         .join("\n"),
       LINE_BREAKS,

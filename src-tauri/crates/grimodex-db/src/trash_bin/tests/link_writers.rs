@@ -792,6 +792,15 @@ fn 期限の掃除で目印の行が無くなった時は目印以前の行も�
 
 /// 項目 x を削除して取り消す。削除の控えは記録に残す。
 fn delete_and_undo_entry(db: &Database) -> anyhow::Result<()> {
+    undo_entry_after(db, "lore", |receipt| record_codex(db, receipt))?;
+    Ok(())
+}
+
+fn undo_entry_after(
+    db: &Database,
+    kind: &str,
+    after_delete: impl FnOnce(&Value) -> anyhow::Result<()>,
+) -> anyhow::Result<Value> {
     let context = |fields: Value| {
         let id = uuid::Uuid::new_v4().to_string();
         let mut value = json!({
@@ -819,21 +828,78 @@ fn delete_and_undo_entry(db: &Database) -> anyhow::Result<()> {
         authority(&remove)?,
     )?;
     let receipt = &deleted["linkSnapshot"];
-    record_codex(db, receipt)?;
+    after_delete(receipt)?;
     let recreate = context(json!({
         "origin": "undo", "authorityRoute": "history-replay", "caller": "history-controller",
         "controls": ["original-transaction","journal-lineage","typed-writer","occ",
                      "change-event","change-feed"],
         "originalTransactionId": deleted["maintenanceTransactionId"],
         "undoJournalId": deleted["undoJournalId"],
-        "entryId": "x", "typeSlug": "lore", "name": "項目", "authorshipSpans": [],
+        "entryId": "x", "typeSlug": kind, "name": "項目", "authorshipSpans": [],
         "linkReceiptId": receipt["receiptId"]
     }));
     crate::agent_writes::renderer_codex_create_wire_impl(
         db,
         serde_json::from_value(recreate.clone())?,
         authority(&recreate)?,
+    )
+}
+
+#[test]
+fn codex_delete_タイプ変更前の値は取り消しで戻しゴミ箱では知らせる() -> anyhow::Result<()> {
+    let db = test_db();
+    run(
+        &db,
+        "INSERT INTO codex_entries(id,project_id,type,name)
+                VALUES('x','default-project','character','項目');
+              INSERT INTO codex_detail_definitions(id,project_id,type_slug,name)
+                VALUES('d','default-project','character','定義');
+              INSERT INTO codex_detail_values(id,entry_id,definition_id,value,version)
+                VALUES('v','x','d','内容',2);
+              UPDATE codex_entries SET type='location' WHERE id='x';",
     )?;
+    let undone = undo_entry_after(&db, "location", |receipt| {
+        let mut item = structure_payload(
+            "item",
+            "codex-entry",
+            json!({
+                "originalId":"x", "name":"項目", "category":"location", "contextMode":"hidden"
+            }),
+        );
+        item.link_receipt_id = receipt["receiptId"].as_str().map(str::to_owned);
+        create(&db, item)?;
+        Ok(())
+    })?;
+    assert_eq!(undone["skippedLinks"], json!([]));
+    assert_eq!(one::<i64>(&db, "SELECT count(*) FROM codex_detail_values WHERE entry_id='x' AND value='内容' AND version=2")?, 1);
+    let copy = restore(&db, restore_request("item"))?;
+    assert_eq!(
+        serde_json::to_value(copy.skipped_links)?,
+        json!([{"kind":"detail","reason":"mismatch","count":1}])
+    );
+    assert_eq!(
+        one::<i64>(&db, "SELECT count(*) FROM codex_detail_values")?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn codex_delete_ゴミ箱から復元して取り消すと写しの紐づけを一度知らせる() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SETUP)?;
+    run(&db, "INSERT INTO event_participants VALUES('e','x','参加')")?;
+    let undone = undo_entry_after(&db, "lore", |receipt| {
+        record_codex(&db, receipt)?;
+        let copy = restore(&db, restore_request("item"))?;
+        assert_eq!(participants(&db)?, copy.new_id);
+        Ok(())
+    })?;
+    assert_eq!(undone["linksExpired"], false);
+    assert_eq!(
+        undone["skippedLinks"],
+        json!([{"kind":"unknown","reason":"notRestored","count":1}])
+    );
     Ok(())
 }
 

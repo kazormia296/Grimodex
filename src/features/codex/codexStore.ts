@@ -420,6 +420,18 @@ function recordWrite(id: string) {
   entryCounts.set(id, entryCount(id) + 1);
 }
 
+function notifyMissingDeleteSnapshot(error: unknown): boolean {
+  if (!String(error).includes("CODEX_DELETE_SNAPSHOT_UNAVAILABLE:"))
+    return false;
+  toast.error(i18next.t("codex.store.deleteSnapshotUnavailable"));
+  return true;
+}
+
+function rethrowDeleteError(error: unknown): never {
+  notifyMissingDeleteSnapshot(error);
+  throw error;
+}
+
 function recordDeletion(
   id: string,
   authority: MutationAuthority,
@@ -921,7 +933,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
                   writeContext: undoWrite.acquire(),
                   baseVersion: captured.version,
                 },
-              );
+              ).catch(rethrowDeleteError);
               recordDeletion(captured.id, authority, deleted);
               if (deleted?.deletedStickies) {
                 stickies.rememberDeleted(
@@ -1523,7 +1535,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         if (isVersionConflictError(e)) {
           codexEditConflictHandler(id);
         } else {
-          toast.error(i18next.t("codex.store.deleteFailed"));
+          if (!notifyMissingDeleteSnapshot(e))
+            toast.error(i18next.t("codex.store.deleteFailed"));
           debugLog.error("CodexStore", "remove failed", errorDetail(e));
         }
         return false;
@@ -1615,7 +1628,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
                   writeContext: redoWrite.acquire(),
                   collectLinks: true,
                 },
-              );
+              ).catch(rethrowDeleteError);
               linkReceiptId = deleted?.linkSnapshot?.receiptId;
               recordDeletion(captured.id, authority, deleted);
               if (deleted?.deletedStickies) {

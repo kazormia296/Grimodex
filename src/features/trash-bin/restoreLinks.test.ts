@@ -167,6 +167,17 @@ describe("ゴミ箱の復元結果", () => {
     ]);
   });
 
+  it("ゴミ箱から復元した後の取り消しでは写しに付いたことを一度だけ知らせる", async () => {
+    await afterLinkRestore("p", {
+      linksExpired: false,
+      skippedLinks: [{ kind: "unknown", reason: "notRestored", count: 1 }],
+    });
+    expect(toast.warning).toHaveBeenCalledExactlyOnceWith(
+      "紐づけはゴミ箱から復元した写しの側に付いています",
+      LINE_BREAKS,
+    );
+  });
+
   it("取り消しの時に保存期限を知らせる", async () => {
     await afterLinkRestore("p", { linksExpired: true });
     expect(toast.warning).toHaveBeenCalledExactlyOnceWith(
