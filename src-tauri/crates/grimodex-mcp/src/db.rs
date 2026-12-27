@@ -754,14 +754,17 @@ fn snippet_private_hit(raw: &str, query: &str, like_mode: bool) -> bool {
     } else {
         fts_tokens(query).collect::<Vec<_>>()
     };
-    crate::tools::snippets::snippet_mention_secrets(raw).iter().any(|secret| {
-        let folded = secret.to_lowercase();
-        tokens.iter().any(|token| {
-            let needle = token.to_lowercase();
-            let prefix = needle.chars().take(4).collect::<String>();
-            folded.contains(&needle) || (prefix.chars().count() >= 4 && folded.contains(&prefix))
+    crate::tools::snippets::snippet_mention_secrets(raw)
+        .iter()
+        .any(|secret| {
+            let folded = secret.to_lowercase();
+            tokens.iter().any(|token| {
+                let needle = token.to_lowercase();
+                let prefix = needle.chars().take(4).collect::<String>();
+                folded.contains(&needle)
+                    || (prefix.chars().count() >= 4 && folded.contains(&prefix))
+            })
         })
-    })
 }
 
 fn register_snippet_search(conn: &Connection) -> rusqlite::Result<()> {
@@ -5188,7 +5191,10 @@ pub(crate) mod tests {
         )
         .unwrap();
         let hits = search_fts(&conn, "p1", "needle", "snippets", 10).unwrap();
-        assert_eq!(hits.iter().map(|hit| hit.id.as_str()).collect::<Vec<_>>(), ["visible"]);
+        assert_eq!(
+            hits.iter().map(|hit| hit.id.as_str()).collect::<Vec<_>>(),
+            ["visible"]
+        );
     }
 
     #[test]
@@ -5200,7 +5206,8 @@ pub(crate) mod tests {
              ('bad', 'p1', '題', '本文', '[{\"name\":\"\\ud800\"},{\"name\":\"旧名札\"}]'),
              ('good', 'p1', '題', '本文', '[{\"name\":\"旧名札\"}]')",
             [],
-        ).unwrap();
+        )
+        .unwrap();
         conn.execute_batch(
             "CREATE VIRTUAL TABLE snippets_fts USING fts5(title, content, tags_cache, tokenize='trigram');
              INSERT INTO snippets_fts(rowid, title, content, tags_cache)
