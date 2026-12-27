@@ -58,7 +58,7 @@ export function buildPlotReviewExtractionPromptEn(
     ? `<${AUTHOR_POLICY_TAG}>\n${escapeReservedTags(custom)}\n</${AUTHOR_POLICY_TAG}>\n`
     : "";
   const names = params.existingThreadNames
-    .map((name) => `- ${name}`)
+    .map((name, index) => `[${index + 1}] ${name}`)
     .join("\n");
   const entries = params.codexEntries
     .map(({ name, id, summary, content, details }) => {
@@ -99,12 +99,14 @@ Read the reference data enclosed in the tags below (scene prose, existing names,
 9. A candidate may resemble an existing name in <${project}>. You may list it. Do not decide whether it is the same; the author decides.
 10. When you refer to Codex entries (relatedEntryIds), use only the ids shown inside <${codex}>. Do not invent ids.
 11. The scenes and entries you are given were chosen within the send limit. Do not guess at content that was not given to you.
-12. Write explanations (name, description, centralConcern, explanation) in the language of this instruction. Copy quotes in the language of the body.
-13. Omit any field that does not apply (relatedEntryIds, prefix, suffix). Do not write "(optional)".
+12. Write explanations (name, description, centralConcern, explanation) and reviewNote in the language of this instruction. Copy quotes in the language of the body.
+13. Omit any field that does not apply (existingThreadNo, reviewNote, relatedEntryIds, prefix, suffix). Do not write "(optional)".
 14. Output only JSON. Keep the field names exactly as in the shape below.
+15. When a candidate resembles an existing name, put its list number in existingThreadNo. Do not claim they are the same.
+16. Put the reason for an inference in reviewNote, not in description or centralConcern.
 
 [JSON shape] (version must be ${version})
-{"version":${version},"candidates":[{"name":"…","description":"…","centralConcern":"…","relatedEntryIds":["…"],"developments":[{"advancement":"establishes","materiality":"major","centrality":"primary","explanation":"…","citations":[{"sourceRef":"S0001","quote":"…","prefix":"…","suffix":"…"}]}]}]}
+{"version":${version},"candidates":[{"name":"…","description":"…","centralConcern":"…","existingThreadNo":1,"reviewNote":"…","relatedEntryIds":["…"],"developments":[{"advancement":"establishes","materiality":"major","centrality":"primary","explanation":"…","citations":[{"sourceRef":"S0001","quote":"…","prefix":"…","suffix":"…"}]}]}]}
 - advancement must be one of: establishes, progresses, complicates, escalates, redirects, reveals, reverses, confronts, resolves, reopens
 - materiality must be major, moderate, or minor. centrality must be primary or secondary.
 - developments and citations must each contain at least one item.
