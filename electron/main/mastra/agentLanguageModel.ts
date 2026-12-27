@@ -1045,10 +1045,15 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
     };
     // 監査には元の応答を使い、記憶の段と SDK では実行しない道具を待たず本文で閉じる。
     if (raw.stopReason === "tool_use" && options.isLimitResponse?.()) {
+      const hasText = raw.blocks.some(
+        (block) => block.type === "text" && block.content.length > 0,
+      );
       raw = {
         ...forAudit,
         stopReason: "end_turn",
-        blocks: raw.blocks.filter((block) => block.type !== "tool_use"),
+        blocks: hasText
+          ? raw.blocks.filter((block) => block.type !== "tool_use")
+          : [],
       };
     }
     if (options.observeResponse) {
