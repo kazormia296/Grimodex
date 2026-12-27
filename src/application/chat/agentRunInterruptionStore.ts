@@ -32,7 +32,11 @@ import {
   type WorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
 
-type InterruptionStatus = "unknown" | "none" | AgentRunInterruptedStatus;
+type InterruptionStatus =
+  | "unknown"
+  | "none"
+  | "mastra_active"
+  | AgentRunInterruptedStatus;
 
 export interface InterruptedConversation {
   key: string;
@@ -131,7 +135,11 @@ export function observeInterruptedRuns(
       async (result) => {
         if (inFlight !== read) return;
         const status =
-          result === "none" || typeof result === "object" ? result : "unknown";
+          result === "none" ||
+          result === "mastra_active" ||
+          typeof result === "object"
+            ? result
+            : "unknown";
         const pending = pendingDiscards.get(selection.key);
         // 会話に未終了の回は一つ。別の回が見えた場合も、元の回はもうない。
         const stored =

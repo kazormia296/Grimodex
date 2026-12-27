@@ -67,6 +67,8 @@ const translations = {
       // 利用者確認前の文言案。
       resumeRouteUnsupported:
         "現在の AI 接続方法では、この返答を再開できません。",
+      rewriteUnavailable:
+        "中断が残ると、破棄するか新しい依頼をするまで、その会話で書き換えが使えません。",
       stateUnavailable: "再開に必要な記録を確認できませんでした。",
       showRequest: "依頼文を表示",
       hideRequest: "依頼文を閉じる",
@@ -167,6 +169,8 @@ const translations = {
       // 利用者確認前の文言案。
       resumeRouteUnsupported:
         "The current AI connection does not support resuming this response.",
+      rewriteUnavailable:
+        "While an interrupted run remains, rewriting is unavailable in this conversation until you discard it or make a new request.",
       stateUnavailable:
         "The information needed to resume could not be verified.",
       showRequest: "Show request",

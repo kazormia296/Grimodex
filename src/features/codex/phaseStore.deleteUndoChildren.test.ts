@@ -49,12 +49,37 @@ vi.mock("@/features/concurrency/documentWriteNotification", () => ({
 vi.mock("./phaseApi", async () => {
   const { attachWrittenVersion } = await import("./writtenVersion");
   const { PhaseVersionConflictError } = await import("./phaseOcc");
+  const { attachNativeMutationMetadata } =
+    await import("@/lib/nativeMutationMetadata");
+  const deletePhase = vi.fn(
+    async (id: string, opts?: { expectedVersion?: number }) => {
+      const current = db.phases.get(id) as
+        | { entryId: string; version: number }
+        | undefined;
+      if (!current) return false;
+      if (
+        opts?.expectedVersion !== undefined &&
+        opts.expectedVersion !== current.version
+      ) {
+        throw new PhaseVersionConflictError(id);
+      }
+      const row = current;
+      db.phases.delete(id);
+      for (const [stickyId, sticky] of db.stickies) {
+        if (sticky.key === `${row.entryId}/${id}`) db.stickies.delete(stickyId);
+      }
+      return true;
+    },
+  );
   return {
     createPhase: vi.fn(async (data: { id: string; version?: number }) => {
       if (db.phases.has(data.id)) throw new PhaseVersionConflictError(data.id);
       const row = { ...data, version: data.version ?? 0 };
       db.phases.set(data.id, row);
-      return attachWrittenVersion({ ...row }, row.version);
+      return attachNativeMutationMetadata(
+        attachWrittenVersion({ ...row }, row.version),
+        { maintenanceTransactionId: "phase-create" },
+      );
     }),
     patchPhaseAggregate: vi.fn(
       async (input: {
@@ -88,15 +113,13 @@ vi.mock("./phaseApi", async () => {
       async (overrides: { definitionId: string }[]) =>
         overrides.filter((item) => db.definitions.has(item.definitionId)),
     ),
-    deletePhase: vi.fn(async (id: string) => {
-      const row = db.phases.get(id) as { entryId: string } | undefined;
-      if (!row) return false;
-      db.phases.delete(id);
-      for (const [stickyId, sticky] of db.stickies) {
-        if (sticky.key === `${row.entryId}/${id}`) db.stickies.delete(stickyId);
-      }
-      return true;
-    }),
+    deletePhase,
+    deletePhaseWithReceipt: vi.fn(
+      async (id: string, opts?: { expectedVersion?: number }) => ({
+        deleted: await deletePhase(id, opts),
+        maintenanceTransactionId: "phase-delete",
+      }),
+    ),
   };
 });
 
@@ -110,6 +133,25 @@ import { PhaseVersionConflictError } from "./phaseOcc";
 import { usePhaseStore } from "./phaseStore";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 
+const defaultCreateEditorSticky = vi
+  .mocked(createEditorSticky)
+  .getMockImplementation()!;
+const defaultListEditorStickies = vi
+  .mocked(listEditorStickies)
+  .getMockImplementation()!;
+const defaultPhaseApiImplementations = {
+  createPhase: vi.mocked(phaseApi.createPhase).getMockImplementation()!,
+  patchPhaseAggregate: vi
+    .mocked(phaseApi.patchPhaseAggregate)
+    .getMockImplementation()!,
+  filterOverridesWithDefinition: vi
+    .mocked(phaseApi.filterOverridesWithDefinition)
+    .getMockImplementation()!,
+  deletePhase: vi.mocked(phaseApi.deletePhase).getMockImplementation()!,
+  deletePhaseWithReceipt: vi
+    .mocked(phaseApi.deletePhaseWithReceipt)
+    .getMockImplementation()!,
+};
 const history = () => useGlobalHistoryStore.getState();
 const stickyIds = () => [...db.stickies.keys()].sort();
 const addSticky = (id: string, key = "entry-1/phase-1") =>
@@ -135,11 +177,35 @@ function seedPhase() {
 }
 
 beforeEach(() => {
+  vi.mocked(createEditorSticky)
+    .mockReset()
+    .mockImplementation(defaultCreateEditorSticky);
+  vi.mocked(listEditorStickies)
+    .mockReset()
+    .mockImplementation(defaultListEditorStickies);
+  vi.mocked(phaseApi.createPhase)
+    .mockReset()
+    .mockImplementation(defaultPhaseApiImplementations.createPhase);
+  vi.mocked(phaseApi.patchPhaseAggregate)
+    .mockReset()
+    .mockImplementation(defaultPhaseApiImplementations.patchPhaseAggregate);
+  vi.mocked(phaseApi.filterOverridesWithDefinition)
+    .mockReset()
+    .mockImplementation(
+      defaultPhaseApiImplementations.filterOverridesWithDefinition,
+    );
+  vi.mocked(phaseApi.deletePhase)
+    .mockReset()
+    .mockImplementation(defaultPhaseApiImplementations.deletePhase);
+  vi.mocked(phaseApi.deletePhaseWithReceipt)
+    .mockReset()
+    .mockImplementation(defaultPhaseApiImplementations.deletePhaseWithReceipt);
   db.definitions.clear();
   db.overrides.clear();
   db.phases.clear();
   db.stickies.clear();
   history().clear();
+  usePhaseStore.getState().resetForProject();
   usePhaseStore.setState({ phasesByEntry: {}, detailOverrides: {} });
 });
 

@@ -150,6 +150,10 @@ export interface MastraAgentTurnInput {
       readonly observer: MastraSummaryRoleInput;
       readonly reflector: MastraSummaryRoleInput;
     };
+    readonly onSaveOutcome?: (outcome: {
+      refusedNewMessages: number;
+      failedMessages: number;
+    }) => void;
     readonly onHistoryUnavailable?: () => void;
   };
   /** renderer が解決した route（`AgentRoute` と同形）。 */

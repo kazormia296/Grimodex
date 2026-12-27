@@ -121,6 +121,7 @@ export type AgentRunInterruptedStatus = {
   runId: string;
   version: number;
   runStatus: (typeof INTERRUPTED_RUN_STATUSES)[number];
+  originRoute?: "mastra";
   phase: (typeof INTERRUPTED_PHASES)[number];
   waitingFor: (typeof INTERRUPTED_PENDING_KINDS)[number] | null;
   resumable: boolean;
@@ -130,6 +131,14 @@ export type AgentRunInterruptedStatus = {
   userMessageComplete: boolean;
   reason: InterruptedReason | null;
 };
+
+export type InterruptedUnavailableStatus =
+  | { status: "unavailable" | "mastra_active" }
+  | {
+      status: "unavailable" | "mastra_active";
+      runId: string;
+      version: number;
+    };
 
 export type InterruptedSaveScope = "none" | "user_only" | "user_and_assistant";
 export type InterruptedMessageRef = { id: string; createdAt: string };
@@ -212,6 +221,7 @@ export type AgentRunResumeResponses = {
   [interruptedStatus]:
     | InterruptedReadFailure
     | { status: "none" }
+    | InterruptedUnavailableStatus
     | AgentRunInterruptedStatus;
   [interruptedContent]:
     | InterruptedReadFailure
@@ -320,6 +330,7 @@ function isStatusResult(value: Record<string, unknown>): boolean {
       "runId",
       "version",
       "runStatus",
+      ...(value.originRoute === "mastra" ? ["originRoute"] : []),
       "phase",
       "waitingFor",
       "resumable",
@@ -332,6 +343,10 @@ function isStatusResult(value: Record<string, unknown>): boolean {
     isBoundedId(value.runId) &&
     isAgentRunReadVersion(value.version) &&
     isAgentRunReadWord(INTERRUPTED_RUN_STATUSES, value.runStatus) &&
+    (value.originRoute === undefined ||
+      (value.runStatus === "interrupted" &&
+        !resumable &&
+        value.contentAvailable === false)) &&
     isAgentRunReadWord(INTERRUPTED_PHASES, value.phase) &&
     (value.runStatus === "interrupted"
       ? !recovery && !replay
@@ -579,10 +594,24 @@ export function isAgentRunResumeResponse<C extends AgentRunResumeCommand>(
       value.reason.kind === "fixed" &&
       value.reason.code === "waiting_for_recovery"
     );
+  if (
+    value.status === "none" &&
+    command === interruptedStatus &&
+    exactKeys(value, ["status"])
+  )
+    return true;
+  if (
+    (value.status === "unavailable" || value.status === "mastra_active") &&
+    command === interruptedStatus
+  )
+    return (
+      exactKeys(value, ["status"]) ||
+      (exactKeys(value, ["status", "runId", "version"]) &&
+        isBoundedId(value.runId) &&
+        isAgentRunReadVersion(value.version))
+    );
   return (
-    (value.status === "conflict" ||
-      value.status === "unavailable" ||
-      (command === interruptedStatus && value.status === "none")) &&
+    (value.status === "conflict" || value.status === "unavailable") &&
     exactKeys(value, ["status"])
   );
 }

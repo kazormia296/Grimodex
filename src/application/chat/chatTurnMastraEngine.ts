@@ -8,7 +8,10 @@ import {
   type SettingProposal,
   type ToolCallRecord,
 } from "@/features/chat/agent/agentTypes";
-import type { M4ReadToolName } from "@/../electron/shared/agentReadToolDefinitions";
+import {
+  M4_READ_TOOL_NAMES,
+  type M4ReadToolName,
+} from "@/../electron/shared/agentReadToolDefinitions";
 import type { MastraUiToolName } from "@/../electron/shared/mastraUiToolDefinitions";
 import type {
   MastraAgentTurnProgressUsage,
@@ -23,27 +26,7 @@ import type { ChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
 import { parseMetadataRecord } from "./chatMessageMetadata";
 
 const MASTRA_MAIN_TOOL_NAMES = [
-  "search_codex",
-  "search_events",
-  "list_codex_by_type",
-  "get_codex_entry",
-  "list_codex_tags",
-  "search_codex_by_tags",
-  "find_related_entries",
-  "list_chapters",
-  "get_scene",
-  "search_scenes",
-  "list_plot_threads",
-  "get_thread_scenes",
-  "search_snippets",
-  "get_chapter_summaries",
-  "list_open_foreshadows",
-  "get_foreshadow_detail",
-  "get_scene_timeline_neighbors",
-  "list_events",
-  "get_event_detail",
-  "get_character_timeline",
-  "get_chronicle_state",
+  ...M4_READ_TOOL_NAMES,
   "ask_user",
   "run_app_command",
   "apply_layout_preset",
@@ -263,11 +246,16 @@ function toAgentLoopResult(
   ).map((record) => {
     const { settingProposal, ...fields } = record;
     const proposal = toSettingProposal(settingProposal);
+    const { resultSummary } = fields;
+    // 読取結果の冒頭は作品内の名前にもなる。読取の失敗は既知の定型文だけで判定する。
+    const failed = M4_READ_TOOL_NAMES.some((name) => name === record.name)
+      ? isAgentReadFailureMessage(resultSummary)
+      : /^(?:Error: )?[A-Z][A-Z0-9]+(?:_[A-Z0-9]+)+(?::|$)/.test(resultSummary);
     return {
       ...fields,
-      resultSummary: isAgentReadFailureMessage(record.resultSummary)
+      resultSummary: failed
         ? `Error: ${i18next.t("common.error")}`
-        : record.resultSummary,
+        : resultSummary,
       params: { ...record.params },
       ...(proposal ? { settingProposal: proposal } : {}),
     };
