@@ -20,7 +20,7 @@ export async function searchSnippets(query: string): Promise<Snippet[]> {
   const hits = await invoke<SparseSearchHit[]>("fts_search", {
     projectId,
     query: trimmed,
-    scope: "snippets",
+    scope: "snippets_ui",
     limit: 50,
   });
   const hitIds = hits
