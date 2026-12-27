@@ -1203,7 +1203,6 @@ it("二度目の claim の後、注入して計数の前に落ちた回は、三
     f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
       ...scope,
       operationId: "second-resume",
-      operationId: "second-resume",
       cut: {
         kind: "injection",
         items: [],
