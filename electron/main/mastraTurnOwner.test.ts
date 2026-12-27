@@ -2939,7 +2939,6 @@ describe("start: the turn's route and result", () => {
     expect(h.sends[0]?.settings).toEqual({ provider: "anthropic" });
     // Native does not get the caller identity (a legacy permit); the audit context is Main's.
     expect(h.sends[0]?.args).not.toHaveProperty("callerIdentity");
-    expect(h.sends[0]?.args).not.toHaveProperty("tools");
     expect(h.sends[0]?.args.auditContext).toMatchObject({
       expectedWorkspacePath: WORKSPACE,
       // The send names the scope the rows were appended to: Native's dispatch

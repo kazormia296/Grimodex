@@ -4250,41 +4250,6 @@ pub async fn send_chat_with_tools(
     messages: &[AgentMessage],
     tools: &[AgentToolDef],
 ) -> anyhow::Result<ChatResponse> {
-    send_agent_chat(params, messages, Some(tools)).await
-}
-
-/// 未指定だけを None とし、明示された null は従来どおり不正な配列として扱う。
-pub fn deserialize_agent_tools<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Vec<AgentToolDef>>, D::Error> {
-    Vec::deserialize(deserializer).map(Some)
-}
-
-/// Mastra は空の定義を省略する。従来の Agent が明示する空配列とは区別する。
-pub async fn send_agent_chat(
-    params: &ChatParams<'_>,
-    messages: &[AgentMessage],
-    definitions: Option<&[AgentToolDef]>,
-) -> anyhow::Result<ChatResponse> {
-    anyhow::ensure!(
-        definitions.is_some()
-            || matches!(
-                params.provider,
-                AiProvider::Anthropic | AiProvider::OpenAI | AiProvider::OpenRouter
-            ),
-        "tools are required for this provider"
-    );
-    let tools = definitions.unwrap_or_default();
-    // Web 検索の追加後に判定し、他のキーの順序を保つ。
-    let omit_empty_tools = |body: &mut serde_json::Value| {
-        if definitions.is_none() {
-            if let Some(fields) = body.as_object_mut() {
-                fields.retain(|key, value| {
-                    key != "tools" || !value.as_array().is_some_and(Vec::is_empty)
-                });
-            }
-        }
-    };
     let client = ai_http_client()?;
     log_ai_route("send_chat_with_tools", params, tools.len());
 
@@ -4308,8 +4273,7 @@ pub async fn send_agent_chat(
 
     match params.provider {
         AiProvider::Anthropic => {
-            let mut body = build_anthropic_agent_body(params, messages, tools);
-            omit_empty_tools(&mut body);
+            let body = build_anthropic_agent_body(params, messages, tools);
 
             let resp = anthropic_send(
                 anthropic_request(&client, params, &body),
@@ -4486,7 +4450,6 @@ pub async fn send_agent_chat(
                 params.provider,
                 params.web_search.as_ref(),
             );
-            omit_empty_tools(&mut body);
 
             // 観測性: GRIMODEX_AI_WIRE_LOG=1 のとき request/response 本文を tracing で出す
             // (本文に小説テキストを含むため既定では出さない)。エラー時は body をエラーへ

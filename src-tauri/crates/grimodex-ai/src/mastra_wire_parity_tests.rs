@@ -4,7 +4,7 @@
 //! 方法:
 //! - args（N-API `send_agent_message` の args の JSON）から、napi と同じ変換
 //!   （`apply_provider_override` → `resolve_api_variant` → `build_chat_params`）で `ChatParams` を作る。
-//! - `send_agent_chat` と `send_chat` の最終 body を `HttpRetryObserver::request_prepared` で捕まえ、
+//! - 実際の `send_chat_with_tools` を呼び、`HttpRetryObserver::request_prepared` で最終 body を捕まえ、
 //!   Err を返して送信前に止める（`attempt_started` 以降に進まない＝接続は起きない）。
 //!   Anthropic・Chat Completions・Responses の 3 経路は、いずれも `send_with_429_retry` の
 //!   最初でこの callback を呼ぶ。
@@ -133,8 +133,7 @@ impl Route {
 #[serde(rename_all = "camelCase")]
 struct WireArgs {
     messages: Vec<AgentMessage>,
-    #[serde(default, deserialize_with = "deserialize_agent_tools")]
-    tools: Option<Vec<AgentToolDef>>,
+    tools: Vec<AgentToolDef>,
     thinking: Option<ThinkingConfig>,
     effort: Option<String>,
     reasoning_enabled: Option<bool>,
@@ -254,19 +253,6 @@ fn request_head(
 /// napi `send_agent_message` と同じ変換で `ChatParams` を作り、実際の送信関数を呼んで最終 body を取る。
 /// settings はダミー（provider は route から、model は args の override が無ければ既定値）。
 async fn capture_wire(route: Route, args: &serde_json::Value) -> anyhow::Result<Wire> {
-    capture_request(route, args, SendPath::Agent).await
-}
-
-enum SendPath<'a> {
-    Agent,
-    Chat(&'a [(&'a str, &'a str)]),
-}
-
-async fn capture_request(
-    route: Route,
-    args: &serde_json::Value,
-    path: SendPath<'_>,
-) -> anyhow::Result<Wire> {
     let req: WireArgs = serde_json::from_value(args.clone())?;
 
     let settings = AiSettings {
@@ -310,10 +296,7 @@ async fn capture_request(
     let observer = Arc::new(StopBeforeSendObserver::default());
     params.http_retry_observer = Some(observer.clone());
 
-    let outcome = match path {
-        SendPath::Agent => send_agent_chat(&params, &req.messages, req.tools.as_deref()).await,
-        SendPath::Chat(messages) => send_chat(&params, messages).await,
-    };
+    let outcome = send_chat_with_tools(&params, &req.messages, &req.tools).await;
     let error = match outcome {
         Ok(_) => anyhow::bail!("送信前に止まらなかった（observer が効いていない）"),
         Err(error) => error,
@@ -355,66 +338,6 @@ async fn capture_request(
         headers,
         effective,
     })
-}
-
-#[tokio::test]
-async fn mastra_without_tools_matches_direct_chat_body_bytes() -> anyhow::Result<()> {
-    use serde_json::json;
-
-    let messages = [("system", "system"), ("user", "input")];
-    let mut differences = Vec::new();
-    for (route, model) in [
-        (Route::Anthropic, "claude-sonnet-4-6"),
-        (Route::OpenaiChat, "gpt-5.1"),
-        (Route::OpenrouterChat, "openai/gpt-5.1"),
-    ] {
-        let thinking = if route == Route::Anthropic {
-            json!({"thinking":{"type":"adaptive", "effort":"high"}})
-        } else {
-            json!({"reasoningEnabled":true, "reasoningEffort":"high"})
-        };
-        let other = if route == Route::Anthropic {
-            Route::OpenaiChat
-        } else {
-            Route::Anthropic
-        };
-        for (shape, settings_route, mut args) in [
-            ("plain", route, json!({})),
-            ("thinking", route, thinking),
-            (
-                "output_limit",
-                route,
-                json!({"requestMaxOutputTokens":1234}),
-            ),
-            (
-                "ab_override",
-                other,
-                json!({"provider":route.provider(), "model":model}),
-            ),
-        ] {
-            args["messages"] = messages
-                .iter()
-                .map(|(role, content)| json!({"role":role, "content":content}))
-                .collect();
-            let direct = capture_request(settings_route, &args, SendPath::Chat(&messages)).await?;
-            let mastra = capture_wire(settings_route, &args).await?;
-            args["tools"] = json!([]);
-            let legacy = capture_wire(settings_route, &args).await?;
-            let label = format!("{}/{shape}", route.name());
-            println!("legacy {label} chat={} agent={}", direct.body, legacy.body);
-            assert!(legacy.body.contains(r#""tools":[]"#), "{label}");
-            assert!(!direct.body.contains(r#""tools":"#), "{label}");
-            route.check_effective(&mastra.effective).unwrap();
-            if mastra.body != direct.body {
-                differences.push(format!(
-                    "{label}: {}",
-                    first_difference(&direct.body, &mastra.body)
-                ));
-            }
-        }
-    }
-    assert!(differences.is_empty(), "{}", differences.join("\n"));
-    Ok(())
 }
 
 // 直呼びの request_prepared で確認した形。送信側の変換を使わず、キーと道具の順も固定する。
@@ -537,45 +460,6 @@ async fn mastra_after_limit_matches_direct_chat_with_tools_bytes() -> anyhow::Re
     Ok(())
 }
 
-#[tokio::test]
-async fn omitted_tools_reject_unsupported_mastra_provider() {
-    let args = serde_json::json!({"provider":"ollama", "messages":[]});
-    let error = capture_wire(Route::Anthropic, &args).await.err().unwrap();
-    assert!(error
-        .to_string()
-        .contains("tools are required for this provider"));
-}
-
-#[tokio::test]
-async fn omitted_tools_preserve_server_search_and_responses_bodies() -> anyhow::Result<()> {
-    use serde_json::{json, Value};
-
-    for route in [
-        Route::Anthropic,
-        Route::OpenrouterChat,
-        Route::OpenaiResponses,
-        Route::OpenrouterResponses,
-    ] {
-        let mut args = json!({"messages":[{"role":"user", "content":"input"}]});
-        let search = matches!(route, Route::Anthropic | Route::OpenrouterChat);
-        if search {
-            args["webSearch"] = json!({"enabled":true, "agentic":true});
-        } else {
-            args["apiVariant"] = json!("responses");
-        }
-        let mastra = capture_wire(route, &args).await?;
-        args["tools"] = json!([]);
-        let legacy = capture_wire(route, &args).await?;
-        assert_eq!(mastra.body, legacy.body);
-        let body: Value = serde_json::from_str(&mastra.body)?;
-        if search {
-            assert_eq!(body["tools"].as_array().unwrap().len(), 1);
-        } else {
-            assert!(body.get("tools").is_none());
-        }
-    }
-    Ok(())
-}
 
 #[tokio::test]
 async fn responses_replays_all_reasoning_in_parallel_call_order() -> anyhow::Result<()> {

@@ -1411,9 +1411,6 @@ export function createMastraTurnOwner(
       // Native does not take the caller identity here: a legacy permit, and the
       // identity was checked just above (DR-MP3-5). Never forwarded.
       const { callerIdentity: _identity, ...nativeArgs } = args;
-      // Native は従来の Agent が明示する [] と Mastra の省略を区別する。
-      const { tools: _tools, ...withoutTools } = nativeArgs;
-      const sendArgs = nativeArgs.tools.length ? nativeArgs : withoutTools;
       const send = backend.sendAgentMessage;
       if (typeof send !== "function") {
         throw new Error("IPC_BACKEND_UNAVAILABLE: sendAgentMessage");
@@ -1427,7 +1424,7 @@ export function createMastraTurnOwner(
       announceSendAccepted();
       // The slot is held until Native's own settle, whoever stopped waiting.
       const raw = await trackNativeSend(turn, () =>
-        send.call(backend, sendArgs, settings, apiKey),
+        send.call(backend, nativeArgs, settings, apiKey),
       );
       const response = JSON.parse(raw) as AgentWireResponse;
       // D65: the whole response is known here, before any of its calls runs. A

@@ -82,7 +82,6 @@ use napi::threadsafe_function::ThreadSafeCallContext;
 use napi::JsFunction;
 use napi_derive::napi;
 
-use grimodex_ai::deserialize_agent_tools;
 use grimodex_core::codex_matching::{CachedMatcher, CodexMatch, MatchEntry};
 use grimodex_db::agent_writes;
 use grimodex_db::ai_audit::{sanitize_diagnostic_credentials, AppendAiAuditEvent};
@@ -6533,8 +6532,7 @@ struct InlineAiRequest {
 #[serde(rename_all = "camelCase")]
 struct AgentRequest {
     messages: Vec<grimodex_ai::AgentMessage>,
-    #[serde(default, deserialize_with = "deserialize_agent_tools")]
-    tools: Option<Vec<grimodex_ai::AgentToolDef>>,
+    tools: Vec<grimodex_ai::AgentToolDef>,
     thinking: Option<grimodex_ai::ThinkingConfig>,
     effort: Option<String>,
     reasoning_enabled: Option<bool>,
@@ -18654,7 +18652,7 @@ impl Backend {
     }
 
     /// Tool Use 対応の Agent 送信。tool protocol 解決・Hermes/native の安全ゲートを
-    /// 含む `grimodex_ai::send_agent_chat` をTauriと共用する。
+    /// 含む `grimodex_ai::send_chat_with_tools` をTauriと共用する。
     #[napi]
     pub async fn send_agent_message(
         &self,
@@ -18734,10 +18732,10 @@ impl Backend {
                         .map_err(|error| Error::from_reason(format!("{error:#}")))?;
                     return Err(Error::from_reason("AI_REQUEST_STOPPED_BY_USER".to_string()));
                 }
-                result = dispatch.until_cancelled(grimodex_ai::send_agent_chat(
+                result = dispatch.until_cancelled(grimodex_ai::send_chat_with_tools(
                     &params,
                     &req.messages,
-                    req.tools.as_deref(),
+                    &req.tools,
                 )) => {
                     result.map_err(|error| Error::from_reason(format!("{error:#}")))?
                         .map_err(native_ai_error_to_napi)?
