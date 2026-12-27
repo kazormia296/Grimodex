@@ -66,7 +66,7 @@ describe("lexicalSearchProvider", () => {
     expect(invoke).toHaveBeenCalledWith("fts_search", {
       projectId: "default-project",
       query: "hello",
-      scope: "all",
+      scope: "all_ui",
       limit: 25,
     });
   });

@@ -1,3 +1,5 @@
+// @vitest-environment happy-dom
+import { installSnippetBodyReader } from "@/features/trash-bin/snippetBodyText";
 import { readFileSync, readdirSync } from "node:fs";
 import { join, relative } from "node:path";
 import {
@@ -413,6 +415,59 @@ describe("L1 入口と判定：seed・Spotlight の hidden（実物の判定・�
       expect(sent).not.toContain(gone.name);
       expect(sent).not.toContain(gone.summary);
     }
+  });
+
+  it("場面なしの言及と地図の判定は、どちらも不明な Phase override の項目を閉じる", async () => {
+    await put(E.phaseHidden);
+    await put(E.open);
+    await putPhase(E.phaseHidden.id, "phase-unknown", "hidden");
+    const ids = [E.phaseHidden.id, E.open.id];
+    const phases = await phaseApi.listPhasesByEntryIds(ids);
+    vi.spyOn(phaseApi, "listPhasesByEntryIds").mockResolvedValue(
+      phases.map((phase) => ({
+        ...phase,
+        contextModeOverride: "unknown" as typeof phase.contextModeOverride,
+      })),
+    );
+
+    const visible = await hiddenFromAi.visibleCodexForAi(ids, {
+      projectId: P1,
+      sceneId: null,
+    });
+    const closed = await anyPhase.listCodexIdsClosedForAiWithoutScene({
+      projectId: P1,
+      entryIds: ids,
+    });
+    expect(visible.ids).toEqual([E.open.id]);
+    expect(closed).toEqual(new Set([E.phaseHidden.id]));
+
+    installSnippetBodyReader();
+    setCodexStore([storeEntry(E.phaseHidden), storeEntry(E.open)]);
+    const content =
+      "<p>@手書き" +
+      ids
+        .map(
+          (id) =>
+            `<span data-type="mention" data-id="${id}" data-label="旧名">@旧名</span>`,
+        )
+        .join("") +
+      "</p>";
+    useSnippetStore.setState({
+      entries: [{ id: "sn", title: "題", content }],
+    } as never);
+    useChatStore.setState({ activeSessionId: null });
+    const seeds = collectAiBranchSeeds(nodesOf("snippet:sn"), [], []);
+    const generate = generateSpy();
+    await run(seeds);
+    expect(firstCall(generate)[2]).toEqual([
+      { type: "snippet", title: "題", body: `@手書き@${E.open.name}` },
+    ]);
+    h.send.mockClear();
+    vi.mocked(phaseApi.listPhasesByEntryIds).mockRejectedValue(new Error("DB"));
+    await expect(run(seeds)).rejects.toBeInstanceOf(
+      AiBranchHiddenCheckFailedError,
+    );
+    expect(h.send).not.toHaveBeenCalled();
   });
 
   it("H2（listCodexIdsHiddenFromAi）が空を返しても、不明な Phase override の項目は落ちる", async () => {

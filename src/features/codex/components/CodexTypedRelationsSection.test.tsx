@@ -41,6 +41,7 @@ vi.mock("../CodexEntityRelationReviewDialog", () => ({
 
 import { toast } from "sonner";
 import { CodexTypedRelationsSection } from "./CodexTypedRelationsSection";
+import { notifyCodexRelationsChanged } from "../codexRelationEvents";
 
 function entry(id: string, name: string): CodexEntry {
   return {
@@ -81,6 +82,19 @@ describe("CodexTypedRelationsSection", () => {
       screen.getByTestId("codex-typed-relation-label"),
     ).toBeInTheDocument();
     expect(screen.getByTestId("codex-typed-relation-add")).toBeInTheDocument();
+  });
+
+  it("does not reload relations for notifications from another project", async () => {
+    render(<CodexTypedRelationsSection entry={self} />);
+    await waitFor(() => expect(listForEntryMock).toHaveBeenCalledTimes(1));
+
+    notifyCodexRelationsChanged("p2");
+    await Promise.resolve();
+
+    expect(listForEntryMock).toHaveBeenCalledTimes(1);
+
+    notifyCodexRelationsChanged("p1");
+    expect(listForEntryMock).toHaveBeenCalledTimes(2);
   });
 
   it("keeps a stable direct-review launcher on an existing relation row", async () => {
