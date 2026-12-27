@@ -263,6 +263,21 @@ fn 別の回の控えの読み取りで取引が終了したら破棄を記録�
 }
 
 #[test]
+fn 控えの読み取りで取引が終了したら写しに書き込まない() {
+    for code in [rusqlite::ffi::SQLITE_IOERR, rusqlite::ffi::SQLITE_NOMEM] {
+        let db = history();
+        interrupt(&db);
+        let before = cleanup_state(&db);
+        fail_checkpoint_read(&db, "m", code);
+        let error = db
+            .with_conn_mut(runs::scrub_snapshot_copy_on_connection)
+            .unwrap_err();
+        assert!(cleanup_state(&db) == before);
+        assert!(error.to_string() == "AGENT_RUN_CLEANUP_TRANSACTION_ENDED");
+    }
+}
+
+#[test]
 fn 破棄と置き換えは控えが読めなければ行を保ち結果で知らせる() {
     for raw in [
         "'private-invalid'",

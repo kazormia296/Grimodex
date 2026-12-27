@@ -461,6 +461,7 @@ pub(super) fn scrub_copy(tx: &Transaction<'_>) -> Result<CopyRows> {
                     emptied.push((run.id, ids));
                 }
             } else {
+                ensure!(!tx.is_autocommit(), "AGENT_RUN_CLEANUP_TRANSACTION_ENDED");
                 *strip = true;
             }
         }
