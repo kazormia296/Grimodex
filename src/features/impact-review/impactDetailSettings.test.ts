@@ -108,8 +108,19 @@ async function arrange(phase = false) {
       id: crypto.randomUUID(),
       entryId,
       label: "後編",
+      anchorNodeId: "scene-1",
     });
     await usePhaseStore.getState().loadPhasesForEntry(entryId);
+    usePhaseStore.setState({
+      sceneTimeIndex: {
+        readingOrder: new Map([["scene-1", 0]]),
+        explicitStoryOrder: new Map(),
+        inheritedStoryOrder: new Map(),
+        liveSceneCount: 1,
+        scheduledSceneCount: 0,
+        revision: 1,
+      },
+    });
     await usePhaseStore
       .getState()
       .upsertDetailOverride(row.id, id, value, { throwOnConflict: true });
@@ -260,7 +271,7 @@ it("時期の欄でも、今の値と違う基準の値を比べない", async (
   expect(payload().changes).toEqual([
     { field: "phase_detail", name, phase: "後編", old: "", new: "new-value" },
   ]);
-  expect(JSON.stringify(start.mock.calls[0][0])).not.toContain(value);
+  expect(JSON.stringify(start.mock.calls)).not.toContain(value);
   for (const [, , query] of narrow.mock.calls)
     expect(query).not.toContain(value);
   const [phase] = await listPhasesByEntry(entryId);

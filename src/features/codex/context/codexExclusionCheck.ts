@@ -1,8 +1,16 @@
 import { summaryLineForAi } from "@/../electron/shared/summaryReadSafety";
 import i18next from "@/lib/i18n";
 import { useCodexStore } from "../codexStore";
-import { isEntryExclusionPending, isEntryUnverified } from "../entryExclusion";
-import { isPhaseExclusionPending, isPhaseUnverified } from "../phaseExclusion";
+import {
+  entryExclusionGeneration,
+  isEntryExclusionPending,
+  isEntryUnverified,
+} from "../entryExclusion";
+import {
+  capturePhaseExclusionCheck,
+  isPhaseExclusionPending,
+  isPhaseUnverified,
+} from "../phaseExclusion";
 import { hasUnverifiedPhaseList, usePhaseStore } from "../phaseStore";
 import { readAiPhaseModeValue, resolveAiPhaseMode } from "./aiPhaseResolution";
 import { visibleCodexForAi } from "./codexHiddenFromAi";
@@ -12,6 +20,44 @@ import {
   type CodexContextInclusionReason,
   resolveCodexContextExposure,
 } from "./codexVisibilityPolicy";
+
+/** Captures the same exclusion boundary used by sending and relation-path reads. */
+export function createEntryExclusionWatch(entryIds: readonly string[]) {
+  const phaseUnsettled = capturePhaseExclusionCheck();
+  const phaseIds = new Set(
+    entryIds.flatMap((entryId) =>
+      (usePhaseStore.getState().phasesByEntry[entryId] ?? []).map(
+        ({ id }) => id,
+      ),
+    ),
+  );
+  const generations = entryIds.map(entryExclusionGeneration);
+  return {
+    /** 作った時点で控えた、時期の番号 1 件の判定。 */
+    phaseUnsettled,
+    unsettled(extraPhaseIds: readonly string[] = []) {
+      const { phasesByEntry } = usePhaseStore.getState();
+      entryIds.forEach((entryId) =>
+        (phasesByEntry[entryId] ?? []).forEach(({ id }) => phaseIds.add(id)),
+      );
+      extraPhaseIds.forEach((id) => phaseIds.add(id));
+      return (
+        hasUnverifiedPhaseList(entryIds) ||
+        entryIds.some(
+          (id) => isEntryExclusionPending(id) || isEntryUnverified(id),
+        ) ||
+        [...phaseIds].some(
+          (id) => phaseUnsettled(id) || isPhaseExclusionPending(id),
+        )
+      );
+    },
+    changed() {
+      return entryIds.some(
+        (id, index) => generations[index] !== entryExclusionGeneration(id),
+      );
+    },
+  };
+}
 
 const inclusionReasons = Object.keys({
   always: true,

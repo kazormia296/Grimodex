@@ -11,7 +11,7 @@
  * 中央が本文を書き、詳細欄の本文欄は隠れる）と狭い（詳細欄が本文を書く）の両方を見る。
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, waitFor } from "@testing-library/react";
+import { act, cleanup, render, waitFor, within } from "@testing-library/react";
 import { userEvent } from "vitest/browser";
 import {
   summaryDisplay,
@@ -19,6 +19,7 @@ import {
 } from "@/../electron/shared/summaryDocument";
 import {
   focusSummaryEnd,
+  isSummaryEditable,
   summaryText,
   isSummaryEditorDom,
 } from "./components/summaryField.testSupport";
@@ -30,6 +31,7 @@ import { toast } from "sonner";
 const h = vi.hoisted(() => ({
   editors: [] as unknown[],
   row: null as null | Record<string, unknown>,
+  other: null as null | Record<string, unknown>,
   /** native の IPC に届いた書込みの記録（失敗は ok:false）。 */
   log: [] as Record<string, unknown>[],
   seq: 0,
@@ -168,6 +170,7 @@ function renameFake(
   payload: {
     projectId: string;
     entryId?: string;
+    eventSummary?: string;
     updates: RenameUpdate[];
     eventUid: string;
     undoJournalId: string | null;
@@ -177,19 +180,23 @@ function renameFake(
   const summary = {
     updates: payload.updates.map((u) => ({
       kind: u.kind,
+      refId: u.refId,
       base: u.baseVersion,
     })),
+    applied: payload.eventSummary && JSON.parse(payload.eventSummary).applied,
     dbVersion,
   };
   try {
-    const draft: Record<string, unknown> = { ...h.row };
+    const drafts = new Map([[h.row!.id, { ...h.row! }]]);
+    if (h.other) drafts.set(h.other.id, { ...h.other });
     const aggregate = new Map<string, { initial: number; current: number }>();
     const versions: unknown[] = Array(payload.updates.length);
     const ordered = payload.updates
       .map((update, index) => ({ index, update, key: renameSortKey(update) }))
       .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
     for (const { index, update } of ordered) {
-      if (update.refId !== h.row!.id) {
+      const draft = drafts.get(update.refId);
+      if (!draft) {
         throw new Error(
           `CODEX_RENAME_VERSION_MISMATCH: target '${update.refId}' is missing, outside project '${payload.projectId}'`,
         );
@@ -228,8 +235,9 @@ function renameFake(
         baseVersion: expected,
       };
     }
-    h.row = draft;
-    ev(cmd, { ...summary, ok: true, finalVersion: draft.version });
+    h.row = drafts.get(h.row!.id)!;
+    if (h.other) h.other = drafts.get(h.other.id)!;
+    ev(cmd, { ...summary, ok: true, finalVersion: h.row.version });
     h.seq += 1;
     return {
       ok: true,
@@ -260,7 +268,11 @@ function installBridge() {
     listen: async () => () => {},
     invoke: async (
       cmd: string,
-      args?: { sql?: string; payload?: Record<string, unknown> },
+      args?: {
+        sql?: string;
+        params?: unknown[];
+        payload?: Record<string, unknown>;
+      },
     ) => {
       if (cmd === "db_execute") {
         const sql = args?.sql ?? "";
@@ -268,13 +280,21 @@ function installBridge() {
           return { ok: true, value: { rows: [{ project_id: PROJECT_ID }] } };
         }
         if (/from "codex_entries"/.test(sql) && h.row) {
-          // 全列を読む問い合わせ（足場と同じ）。
+          const entries = h.other ? [h.row, h.other] : [h.row];
           if (columns.every(([, column]) => sql.includes(`"${column.name}"`))) {
-            const row: Record<string, unknown> = {};
-            for (const [key, column] of columns) {
-              row[column.name] = key in h.row ? h.row[key] : null;
-            }
-            return { ok: true, value: { rows: [row] } };
+            const rows = entries
+              .filter(
+                (entry) =>
+                  !sql.includes('"id" = ?') || args?.params?.includes(entry.id),
+              )
+              .map((entry) => {
+                const row: Record<string, unknown> = {};
+                for (const [key, column] of columns) {
+                  row[column.name] = entry[key] ?? null;
+                }
+                return row;
+              });
+            return { ok: true, value: { rows } };
           }
           // 列を絞った問い合わせ（listCodexEntriesForRename／listCodexMatchTargets）。
           // select 句の列の順どおりの object を返す（client.ts は Object.values で位置対応）。
@@ -287,12 +307,15 @@ function installBridge() {
             const names = [...head[1]!.matchAll(/"([a-z_]+)"(?!\.)/g)].map(
               (m) => m[1]!,
             );
-            const row: Record<string, unknown> = {};
-            for (const name of names) {
-              const key = columnKeyByName.get(name);
-              row[name] = key && key in h.row ? h.row[key] : null;
-            }
-            return { ok: true, value: { rows: [row] } };
+            const rows = entries.map((entry) => {
+              const row: Record<string, unknown> = {};
+              for (const name of names) {
+                const key = columnKeyByName.get(name);
+                row[name] = key && key in entry ? entry[key] : null;
+              }
+              return row;
+            });
+            return { ok: true, value: { rows } };
           }
         }
         return { ok: true, value: { rows: [] } };
@@ -381,6 +404,7 @@ interface SetupOptions {
   name?: string;
   content?: string;
   summary?: string;
+  otherSummary?: string;
   /** メモの文（doc で包んで保存する）。省略は null。 */
   notes?: string;
 }
@@ -410,6 +434,15 @@ async function setup(width: number, options: SetupOptions = {}) {
     updatedAt: stamp,
   };
   h.row = row;
+  h.other =
+    options.otherSummary === undefined
+      ? null
+      : {
+          ...row,
+          id: `${row.id}-other`,
+          name: "Other",
+          summary: options.otherSummary,
+        };
   h.editors.length = 0;
   h.log.length = 0;
   h.loads = 0;
@@ -425,7 +458,7 @@ async function setup(width: number, options: SetupOptions = {}) {
   useTreeStore.setState({ projectId: PROJECT_ID, activeSceneId: undefined });
   useRenamePropagationStore.getState().close();
   useCodexStore.setState({
-    entries: [row as unknown as CodexEntry],
+    entries: (h.other ? [row, h.other] : [row]) as unknown as CodexEntry[],
     selectedEntry: row as unknown as CodexEntry,
   });
 
@@ -672,6 +705,155 @@ it.each(["適用", "取り消し", "やり直し", "編集中の取り消し"])(
     );
     expect(writes().map((e) => e.summary)).toEqual([summaryDocFromPlain(next)]);
     expect(banner()).toBeNull();
+  },
+  T,
+);
+
+const savedSummary = `{ "type": "doc", "content": [
+  { "type": "paragraph", "content": [
+    { "type": "text", "text": "😀 Al", "marks": [{ "type": "authorship", "attrs": { "source": "ai", "originalLength": 9007199254740993 } }] },
+    { "text": "ice / Alice", "type": "text", "marks": [{ "type": "authorship", "attrs": { "source": "human", "originalLength": 1.0 } }] },
+    { "type": "hardBreak" },
+    { "type": "text", "text": "Alice" }
+  ] },
+  { "type": "paragraph" },
+  { "type": "paragraph", "content": [{ "type": "text", "text": "Alice の友人", "marks": [{ "type": "authorship", "attrs": { "source": "unknown" } }] }] }
+] }`;
+const renamedSummary =
+  '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"😀 ","marks":[{"type":"authorship","attrs":{"source":"ai","originalLength":9007199254740993}}]},{"type":"text","text":"Bobby"},{"text":" / ","type":"text","marks":[{"type":"authorship","attrs":{"source":"human","originalLength":1.0}}]},{"type":"text","text":"Bobby"},{"type":"hardBreak"},{"type":"text","text":"Bobby"}]},{"type":"paragraph"},{"type":"paragraph","content":[{"type":"text","text":"Alice の友人","marks":[{"type":"authorship","attrs":{"source":"unknown"}}]}]}]}';
+
+async function openRename(s: Setup, count: number) {
+  await commitName(s, NEW);
+  expect(await waitDialog(8_000), logOf()).toBe(true);
+  const dialog = within(await s.view.findByRole("dialog"));
+  const apply = await dialog.findByRole("button", {
+    name: i18next.t("codex.rename.applyButton", { count }),
+  });
+  const checked = dialog.getAllByRole("checkbox", { checked: true });
+  expect(checked).toHaveLength(count);
+  return { apply, checked };
+}
+
+it.each(["読み取り専用", "編集可能"])(
+  "改名の後、概要の欄の文と保存値が一致する（%s）",
+  async (mode) => {
+    const spies = spyToasts();
+    const editable = mode === "編集可能";
+    const numbers = (value: string) =>
+      editable
+        ? value.replace("9007199254740993", "5").replace("1.0", "1")
+        : value;
+    const saved = numbers(savedSummary);
+    const renamed = numbers(renamedSummary);
+    const s = await setup(NARROW, { content: "start.", summary: saved });
+    await s.detailReady("start.");
+    const { checked } = await openRename(s, 4);
+    await userEvent.click(checked[3]!);
+    expect(await pressApply(), logOf()).toBe(true);
+    const next = "😀 Bobby / Bobby\nBobby\n\nAlice の友人";
+    const check = async (raw: string, text: string) => {
+      expect(h.row!.summary).toBe(raw);
+      await waitFor(() => expect(summaryText(s.summaryField())).toBe(text));
+      expect(isSummaryEditable(s.summaryField())).toBe(editable);
+    };
+    await check(renamed, next);
+    await act(async () => {
+      await useGlobalHistoryStore.getState().undo();
+    });
+    await check(saved, "😀 Alice / Alice\nAlice\n\nAlice の友人");
+    await act(async () => {
+      await useGlobalHistoryStore.getState().redo();
+    });
+    await check(renamed, next);
+    if (editable) {
+      focusSummaryEnd(s.summaryField());
+      await userEvent.keyboard("X");
+      await waitFor(
+        () => expect(summaryDisplay(h.row!.summary as string)).toBe(`${next}X`),
+        { timeout: 8_000 },
+      );
+    }
+    expectCleanRun(spies);
+  },
+  T,
+);
+
+it(
+  "段落でない親の概要は値と版を保ち、別の概要だけを改名する",
+  async () => {
+    const spies = spyToasts();
+    const held =
+      '{"type":"doc","content":[{"type":"x","content":[{"type":"text","text":"x Alice y"}]}]}';
+    const s = await setup(NARROW, {
+      content: "start.",
+      summary: held,
+      otherSummary: savedSummary,
+    });
+    await s.detailReady("start.");
+    const { checked } = await openRename(s, 5);
+    await userEvent.click(checked[4]!);
+    const version = h.row!.version;
+    expect(h.row).toMatchObject({ name: NEW, summary: held });
+    expect(await pressApply(), logOf()).toBe(true);
+    expect(renameApplyCalls()).toMatchObject([
+      {
+        applied: 3,
+        updates: [{ kind: "codex-summary", refId: h.other!.id }],
+      },
+    ]);
+    const notice = i18next.t("codex.rename.summaryLeftUnchanged", {
+      titles: NEW,
+    });
+    expect(notice).toContain(NEW);
+    const check = (value: string) => {
+      expect(h.row).toMatchObject({ summary: held, version });
+      expect(h.other!.summary).toBe(value);
+      expect(errorToasts(spies)).toEqual([[notice]]);
+    };
+    check(renamedSummary);
+    await act(async () => {
+      await useGlobalHistoryStore.getState().undo();
+    });
+    check(savedSummary);
+    await act(async () => {
+      await useGlobalHistoryStore.getState().redo();
+    });
+    check(renamedSummary);
+    expect(rejectedWrites()).toEqual([]);
+  },
+  T,
+);
+
+it(
+  "数を元の表記で書けない時は、送る前に止まる",
+  async () => {
+    const spies = spyToasts();
+    const summary =
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Alice / "},{"type":"text","text":"memo","marks":[{"type":"authorship","attrs":{"source":"ai","originalLength":1.0000000000000001}}]}]}]}';
+    const s = await setup(NARROW, { summary });
+    await s.detailReady(`start. ${OLD}`);
+    const content = h.row!.content;
+    const { apply } = await openRename(s, 2);
+    expect(h.row!.name).toBe(NEW);
+    const history = useGlobalHistoryStore.getState().past.length;
+    const json = JSON as { rawJSON?: unknown };
+    const raw = json.rawJSON;
+    try {
+      json.rawJSON = undefined;
+      await userEvent.click(apply);
+      await waitFor(() =>
+        expect(useRenamePropagationStore.getState().isApplying).toBe(false),
+      );
+    } finally {
+      json.rawJSON = raw;
+    }
+    expect(renameApplyCalls()).toHaveLength(0);
+    expect(h.row).toMatchObject({ name: NEW, summary, content });
+    expect(useGlobalHistoryStore.getState().past).toHaveLength(history);
+    expect(s.view.getByRole("dialog")).toBeVisible();
+    expect(errorToasts(spies)).toEqual([
+      [i18next.t("codex.rename.applyFailed")],
+    ]);
   },
   T,
 );

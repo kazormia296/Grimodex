@@ -981,6 +981,7 @@ export interface NapiBackendLike {
     projectId: string,
     eventId: string,
   ): Promise<string>;
+  codexRelationExtractionRecordIds?(projectId: string): Promise<string>;
   chronicleAiEventList?(projectId: string): Promise<string>;
   authorDeclarationSummary?(projectId: string): Promise<string>;
   eventSetParticipants?(payload: unknown): Promise<string>;
@@ -11288,6 +11289,23 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         )(
           requireNonEmptyString(a, "projectId", "event_get_version"),
           requireNonEmptyString(a, "eventId", "event_get_version"),
+        ),
+      ),
+  },
+  // Codex 関係の抽出の記録がある関係の番号だけを返す（作者本人の作品内の読み取り、番号のみ）。
+  codex_relation_extraction_record_ids: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.codexRelationExtractionRecordIds,
+          "codexRelationExtractionRecordIds",
+        )(
+          requireStateId(
+            a,
+            "projectId",
+            "codex_relation_extraction_record_ids",
+          ),
         ),
       ),
   },

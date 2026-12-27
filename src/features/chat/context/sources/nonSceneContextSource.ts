@@ -53,6 +53,7 @@ import {
   type ProjectContext,
 } from "../../contextBuilder";
 import type { NonSceneTurnContextRequest } from "../turnContextRequest";
+import type { ChatScope } from "@/features/chat/chatScope";
 import { CHAT_APPROVED_CODEX_RANK_ENABLED } from "../approvedCodexRankAvailability";
 import { loadApprovedCodexRanker } from "../approvedCodexRankReader";
 import type { ContextDiagnostic } from "../contextPlannerDeps";
@@ -537,6 +538,31 @@ async function buildResolvedCodexScopeBlocks(input: {
   }));
 
   return { selectedPinned, relatedMentioned, relationExpanded };
+}
+
+export function scopeForInput(input: {
+  threadFocus: { threadId: string; title: string } | null;
+  chatScope: ChatScope;
+  scopeAnchorId: string | null;
+}): NonSceneTurnContextRequest["scope"] {
+  if (input.threadFocus) {
+    return {
+      kind: "thread",
+      threadId: input.threadFocus.threadId,
+      title: input.threadFocus.title,
+    };
+  }
+  if (input.chatScope === "folder" && input.scopeAnchorId) {
+    return { kind: "folder", folderId: input.scopeAnchorId };
+  }
+  if (input.chatScope === "project") return { kind: "project" };
+  if (input.chatScope === "codex" && input.scopeAnchorId) {
+    return { kind: "codex", entryId: input.scopeAnchorId };
+  }
+  if (input.chatScope === "snippet" && input.scopeAnchorId) {
+    return { kind: "snippet", snippetId: input.scopeAnchorId };
+  }
+  return { kind: "global" };
 }
 
 /**
