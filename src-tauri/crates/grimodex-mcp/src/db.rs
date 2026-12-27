@@ -493,6 +493,17 @@ pub fn get_codex_entry_full(
     project_id: &str,
     entry_id: &str,
 ) -> Result<CodexEntryFull> {
+    // 本体と子の応答には、保存済みのキャッシュのうち同じ作品のリンクで確認できるタグだけを残す。
+    const PROJECT_TAGS: &str = "CASE WHEN e.tags_cache IS NOT NULL THEN (
+        SELECT json_group_array(json_object('name', t.name, 'color', t.color))
+        FROM codex_entry_tags et
+        JOIN codex_tags t ON t.id = et.tag_id AND t.project_id = e.project_id
+        WHERE et.entry_id = e.id AND EXISTS (
+            SELECT 1 FROM json_each(CASE WHEN json_valid(e.tags_cache) THEN e.tags_cache END) cached
+            WHERE cached.type = 'object' AND cached.value ->> 'name' = t.name
+              AND cached.value ->> 'color' IS t.color
+        )
+    ) END";
     let parent_visible = codex_visible_without_scene_for("parent");
     // Main entry。`e.project_id` でスコープしないと、別プロジェクトの entry_id を
     // 渡すだけでクロスプロジェクト読み取りができてしまう。ここで早期 return する
@@ -502,12 +513,13 @@ pub fn get_codex_entry_full(
             &format!(
                 "SELECT e.id, e.project_id, parent.id AS parent_id,
                         COALESCE(ct.slug, e.type) as type_slug, e.name, e.aliases,
-                        e.summary, e.tags_cache, e.context_mode, e.created_at, e.updated_at,
+                        e.summary, {PROJECT_TAGS}, e.context_mode, e.created_at, e.updated_at,
                         e.content, e.notes, e.icon, e.children_budget, e.source_chat_message_id,
                         e.version
                  FROM codex_entries e
                  LEFT JOIN codex_types ct ON ct.project_id = e.project_id AND ct.slug = e.type
-                 LEFT JOIN codex_entries parent ON parent.id = e.parent_id AND {parent_visible}
+                 LEFT JOIN codex_entries parent ON parent.id = e.parent_id
+                     AND parent.project_id = e.project_id AND {parent_visible}
                  WHERE e.id = ?1 AND e.project_id = ?2 AND {CODEX_BASE_VISIBLE}"
             ),
             params![entry_id, project_id],
@@ -589,24 +601,25 @@ pub fn get_codex_entry_full(
     let mut stmt = conn.prepare(
         "SELECT t.name FROM codex_tags t
          JOIN codex_entry_tags et ON et.tag_id = t.id
-         WHERE et.entry_id = ?1 ORDER BY t.name",
+         WHERE et.entry_id = ?1 AND t.project_id = ?2 ORDER BY t.name",
     )?;
     let tags: Vec<String> = stmt
-        .query_map(params![entry_id], |row| row.get(0))?
+        .query_map(params![entry_id, project_id], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<_>>>()
         .context("tags query failed")?;
 
     // Children
     let mut stmt = conn.prepare(&format!(
         "SELECT e.id, e.project_id, e.parent_id, COALESCE(ct.slug, e.type),
-                e.name, e.aliases, e.summary, e.tags_cache, e.context_mode,
+                e.name, e.aliases, e.summary, {PROJECT_TAGS}, e.context_mode,
                 e.created_at, e.updated_at, e.version
          FROM codex_entries e
          LEFT JOIN codex_types ct ON ct.project_id = e.project_id AND ct.slug = e.type
-         WHERE e.parent_id = ?1 AND {CODEX_VISIBLE_WITHOUT_SCENE} ORDER BY e.name"
+         WHERE e.parent_id = ?1 AND e.project_id = ?2 AND {CODEX_VISIBLE_WITHOUT_SCENE}
+         ORDER BY e.name"
     ))?;
     let children: Vec<CodexEntrySummary> = stmt
-        .query_map(params![entry_id], map_codex_summary)?
+        .query_map(params![entry_id, project_id], map_codex_summary)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .context("children query failed")?;
 
@@ -4648,6 +4661,15 @@ pub(crate) mod tests {
         assert_eq!(codex_ids(&entry.children), ["child"]);
         assert_eq!(entry.children[0].tags_cache.as_deref(), Some("[]"));
         assert_eq!(entry.tags, ["local"]);
+
+        conn.execute_batch(
+            "DELETE FROM codex_entry_tags WHERE tag_id = 'b';
+             INSERT INTO codex_entry_tags (entry_id, tag_id) VALUES ('child', 'a');",
+        )
+        .unwrap();
+        let child = get_codex_entry_full(&conn, "p1", "child").unwrap();
+        assert_eq!(child.tags, ["local"]);
+        assert_eq!(child.summary.tags_cache.as_deref(), Some("[]"));
     }
 
     #[test]
