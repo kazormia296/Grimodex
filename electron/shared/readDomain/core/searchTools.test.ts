@@ -459,7 +459,10 @@ describe("search_snippets", () => {
     },
   );
 
-  it.each(snippetSearchCases.semanticLinks as [string, string, boolean][])(
+  it.each([
+    ...snippetSearchCases.semanticLinks,
+    ...snippetSearchCases.semanticLinksTs,
+  ] as [string, string, boolean][])(
     "意味リンクの本文を照合する: %s / %s",
     async (query, text, matches) => {
       const body = `<p><span data-codex-semantic-link="" data-codex-entry-label="旧名札">${text}</span></p>`;
@@ -508,8 +511,12 @@ describe("search_snippets", () => {
         const search = (query: string) => executors.search_snippets({ query });
         for (const query of [
           "旧名札 %",
-          "旧名札 文",
+          "旧名札 _",
+          "旧名札 \\",
           "旧名札 ___",
+          "%",
+          "_",
+          "\\",
           "旧名札",
           "旧名",
           '札"',
@@ -520,9 +527,12 @@ describe("search_snippets", () => {
             summary: "0 snippets found",
           });
         }
-        expect((await search("文章です")).content).toMatchObject([
-          { id: "link" },
-        ]);
+        for (const query of ["文章です", "旧名札 文"]) {
+          expect(await search(query)).toMatchObject({
+            content: [{ id: "link", preview: "文章です" }],
+            summary: "1 snippets found",
+          });
+        }
         insert.run(
           "split",
           `<p>文<span data-codex-entry-label="${label}">章</span></p>`,
@@ -531,9 +541,49 @@ describe("search_snippets", () => {
           { id: "link" },
           { id: "split" },
         ]);
+        insert.run(
+          "literal",
+          `<p><span data-codex-entry-label="${label}">%_\\</span></p>`,
+        );
+        for (const query of ["旧名札 %", "旧名札 _", "旧名札 \\"]) {
+          expect((await search(query)).content).toMatchObject([
+            { id: "literal" },
+          ]);
+        }
       } finally {
         sqlite.close();
       }
+    },
+  );
+
+  it.each([
+    ["ja", "魔法使い 文", "X", "文章です"],
+    ["ja", "魔法使い 文", "魔法使い", "文章です"],
+    ["en", "runs to", "Ann", "She was running to the door."],
+    ["en", "runs to", "runs", "She was running to the door."],
+  ])(
+    "%s の混在検索 %s は札 %s ではなく表示中の短い語を拾う",
+    async (language, query, label, preview) => {
+      const body =
+        language === "ja"
+          ? `<p><span data-codex-entry-label="${label}">文章です</span></p>`
+          : `<p>She was <span data-codex-entry-label="${label}">running</span> to the door.</p>`;
+      const rows = [
+        [
+          "hidden",
+          "題",
+          null,
+          `<p><span data-codex-entry-label="${query}">別</span></p>`,
+        ],
+        ["link", "題", null, body],
+      ];
+      const { executors } = makeCtx({
+        answers: { projects: [[language]], snippets: rows },
+      });
+      expect(await executors.search_snippets({ query })).toMatchObject({
+        content: [{ id: "link", preview }],
+        summary: "1 snippets found",
+      });
     },
   );
 

@@ -5216,12 +5216,17 @@ pub(crate) mod tests {
         struct Cases {
             mentions: Vec<(String, String, String, bool)>,
             semantic_links: Vec<(String, String, bool)>,
+            semantic_links_rust: Vec<(String, String, bool)>,
         }
         let cases: Cases = serde_json::from_str(include_str!(
             "../../../../electron/shared/readDomain/core/snippetSearchCases.json"
         ))
         .unwrap();
-        for (query, text, matches) in cases.semantic_links {
+        for (query, text, matches) in cases
+            .semantic_links
+            .into_iter()
+            .chain(cases.semantic_links_rust)
+        {
             conn.execute_batch("DELETE FROM snippets; DELETE FROM snippets_fts")
                 .unwrap();
             let body = format!(

@@ -26,7 +26,6 @@
   ],
   "semanticLinks": [
     ["旧名札 %", "文章です", false],
-    ["旧名札 文", "文章です", false],
     ["旧名札 ___", "文章です", false],
     ["旧名札", "文", false],
     ["旧名", "文", false],
@@ -35,5 +34,7 @@
     ["文", "文", true],
     ["本文中", "本文中", true],
     ["旧名札", "旧名札", true]
-  ]
+  ],
+  "semanticLinksTs": [["旧名札 文", "文章です", true]],
+  "semanticLinksRust": [["旧名札 文", "文章です", false]]
 }

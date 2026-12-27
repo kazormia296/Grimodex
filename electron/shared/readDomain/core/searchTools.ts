@@ -180,9 +180,8 @@ export async function searchSnippets(
 
   // `snippets_fts` is a trigram index: a short token falls back to LIKE-OR.
   const tokens = tokenizeFtsQuery(query);
-  const longTokens = tokens.filter((t) => codepointLength(t) >= 3);
   const allTrigramFriendly =
-    longTokens.length > 0 && longTokens.length === tokens.length;
+    tokens.length > 0 && tokens.every((t) => codepointLength(t) >= 3);
 
   let rows: Array<{
     id: string;
@@ -259,11 +258,11 @@ export async function searchSnippets(
     const text =
       snippetSearchText(body) ?? (labeled ? storedBodyPreviewText(body) : null);
     const tags = parseTagsCacheNames(tagsCache);
-    if (labeled && text !== null && longTokens.length) {
-      // MATCH と同じく短い語は除き、% と _ は文字どおりに扱う。
+    if (labeled && text !== null) {
+      // LIKE の候補も、短い語を含めて表示文字に文字どおり照合する。
       const fields = [title, ...tags, text].map((field) => field.toLowerCase());
       if (
-        !longTokens.some((t) =>
+        !tokens.some((t) =>
           fields.some((field) => field.includes(t.toLowerCase())),
         )
       ) {

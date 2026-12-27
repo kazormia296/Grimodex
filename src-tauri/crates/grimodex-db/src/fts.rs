@@ -1421,6 +1421,7 @@ mod tests {
                 for query in [
                     "旧名札 %",
                     "旧名札 文",
+                    "魔法使い 文",
                     "旧名札 ___",
                     "旧名札",
                     "旧名",
@@ -1464,16 +1465,18 @@ mod tests {
         db.with_conn(|conn| {
             conn.execute_batch(
                 r#"INSERT INTO snippets (id, project_id, title, content) VALUES
-                   ('a', 'lp', 'Title', '<p>She was <span data-codex-entry-label="Ann">running</span>.</p>'),
-                   ('b', 'lp', 'Title', '<p><span data-codex-entry-label="running">Ann</span></p>'),
-                   ('a2', 'other', 'Title', '<p>She was <span data-codex-entry-label="runs">running</span>.</p>');"#,
+                   ('a', 'lp', 'Title', '<p>She was <span data-codex-entry-label="Ann">running</span> to the door.</p>'),
+                   ('b', 'lp', 'Title', '<p><span data-codex-entry-label="running">Ann</span> to the door.</p>'),
+                   ('a2', 'other', 'Title', '<p>She was <span data-codex-entry-label="runs">running</span> to the door.</p>');"#,
             )?;
             Ok(())
         }).unwrap();
         for scope in ["snippets_ui", "all_ui", "snippets", "all"] {
-            let search = |project| ids(&db.search_fts(project, "runs", scope, 50).unwrap());
-            assert_eq!(search("lp"), ["a"], "{scope}");
-            assert_eq!(search("other"), ["a2"], "{scope}");
+            for query in ["runs", "runs to"] {
+                let search = |project| ids(&db.search_fts(project, query, scope, 50).unwrap());
+                assert_eq!(search("lp"), ["a"], "{scope}: {query}");
+                assert_eq!(search("other"), ["a2"], "{scope}: {query}");
+            }
         }
     }
 
