@@ -5206,11 +5206,32 @@ pub(crate) mod tests {
         let conn = make_simple_db();
         insert_project(&conn, "p1", "Novel");
         conn.execute_batch("CREATE VIRTUAL TABLE snippets_fts USING fts5(title, content, tags_cache, tokenize='trigram')").unwrap();
-        let cases: Vec<(String, String, String, bool)> = serde_json::from_str(include_str!(
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Cases {
+            mentions: Vec<(String, String, String, bool)>,
+            semantic_links: Vec<(String, String, bool)>,
+        }
+        let cases: Cases = serde_json::from_str(include_str!(
             "../../../../electron/shared/readDomain/core/snippetSearchCases.json"
         ))
         .unwrap();
-        for (label, query, visible, matches) in cases {
+        for (query, text, matches) in cases.semantic_links {
+            conn.execute_batch("DELETE FROM snippets; DELETE FROM snippets_fts")
+                .unwrap();
+            let body = format!(
+                r#"<p><span data-codex-semantic-link="" data-codex-entry-label="旧名札">{text}</span></p>"#
+            );
+            conn.execute(
+                "INSERT INTO snippets (id, project_id, title, content) VALUES ('link', 'p1', '題', ?1)",
+                [body],
+            )
+            .unwrap();
+            conn.execute_batch("INSERT INTO snippets_fts(rowid, title, content, tags_cache) SELECT rowid, title, content, tags_cache FROM snippets").unwrap();
+            let hits = search_fts(&conn, "p1", &query, "snippets", 50).unwrap();
+            assert_eq!(hits.len(), usize::from(matches), "{query}: {text}");
+        }
+        for (label, query, visible, matches) in cases.mentions {
             conn.execute_batch("DELETE FROM snippets; DELETE FROM snippets_fts")
                 .unwrap();
             let span = format!(

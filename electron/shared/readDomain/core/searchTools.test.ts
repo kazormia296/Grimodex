@@ -459,7 +459,27 @@ describe("search_snippets", () => {
     },
   );
 
-  it.each(snippetSearchCases as [string, string, string, boolean][])(
+  it.each(snippetSearchCases.semanticLinks as [string, string, boolean][])(
+    "意味リンクの本文を照合する: %s / %s",
+    async (query, text, matches) => {
+      const body = `<p><span data-codex-semantic-link="" data-codex-entry-label="旧名札">${text}</span></p>`;
+      const rows = [
+        ["link", "題", null, body],
+        ["plain", "題", null, `<p>${query}</p>`],
+      ];
+      const { executors } = makeCtx({
+        fts: async () => rows.map(([id]) => ({ sourceType: "snippet", id })),
+        answers: { snippets: rows },
+      });
+      const result = await executors.search_snippets({ query });
+      const plain = { id: "plain", preview: query };
+      expect(result.content).toMatchObject(
+        matches ? [{ id: "link", preview: text }, plain] : [plain],
+      );
+    },
+  );
+
+  it.each(snippetSearchCases.mentions as [string, string, string, boolean][])(
     "言及 %s を除いた題・タグ・本文だけを照合する: %s / %s",
     async (label, query, visible, matches) => {
       const span = `<span data-type="mention" data-id="h" data-label="${label}">@${label}</span>`;

@@ -1341,6 +1341,29 @@ mod tests {
     }
 
     #[test]
+    fn snippet_search_matches_semantic_link_text() {
+        let db = current_schema_memory().unwrap();
+        seed_scene_search(&db, "ja", "unrelated");
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                r#"INSERT INTO snippets (id, project_id, title, content) VALUES
+                   ('link', 'lp', '題', '<p><span data-codex-semantic-link="" data-codex-entry-label="旧名札">文</span></p>'),
+                   ('long', 'lp', '題', '<p><span data-codex-entry-label="旧名札">本文中</span></p>'),
+                   ('plain', 'lp', '題', '<p>旧名札</p>');"#,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        for scope in ["snippets", "snippets_ui", "all", "all_ui"] {
+            let search = |query| ids(&db.search_fts("lp", query, scope, 50).unwrap());
+            assert_eq!(search("旧名札"), ["plain"], "{scope}");
+            assert_eq!(search("旧名"), ["plain"], "{scope}");
+            assert_eq!(sorted(search("文")), ["link", "long"], "{scope}");
+            assert_eq!(search("本文中"), ["long"], "{scope}");
+        }
+    }
+
+    #[test]
     fn snippet_search_filters_before_limit_and_ranks_without_mentions() {
         let db = current_schema_memory().unwrap();
         seed_scene_search(&db, "ja", "needle");
