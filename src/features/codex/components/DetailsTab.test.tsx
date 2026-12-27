@@ -266,9 +266,10 @@ function DetailsTab(
     <DetailFields
       {...props}
       summaryOwner={summaryOwner}
-      onGeneratedSummary={(value) =>
-        props.onSummaryChange(summaryDraftFromPlain(value))
-      }
+      prepareSummaryGeneration={(canSend) => ({
+        canSend,
+        receive: (value) => props.onSummaryChange(summaryDraftFromPlain(value)),
+      })}
     />
   );
 }
