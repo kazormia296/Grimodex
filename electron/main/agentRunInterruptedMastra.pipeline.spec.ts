@@ -26,10 +26,12 @@ type Native = NapiBackendLike &
       | "openWorkspace"
       | "shutdownWorkspaceLifecycle"
       | "agentRunStart"
-      | "memoryStepOpen"
-      | "memoryStepClose"
     >
-  >;
+  > & {
+    memoryStepOpen(payload: unknown): Promise<string>;
+    memoryStepFill(payload: unknown): Promise<string>;
+    memoryStepClose(payload: unknown): Promise<string>;
+  };
 const addon = path.resolve(
   __dirname,
   "../native/grimodex-node/grimodex-node.node",
@@ -188,13 +190,26 @@ it("Mastra の中断後、再開拒否を読んでも回の行と控えは変わ
     turnId: first.operationId,
     stepNumber: 1,
   };
-  await f.native.memoryStepOpen!({
+  await f.native.memoryStepOpen({
     ...stepKey,
     sdkMessageId: first.assistantMessageId,
-    calls: [],
-    response: { blocks: [{ type: "text", content: "下書き" }] },
+    calls: [
+      { toolCallId: "call-read", toolName: "get_scene", args: { id: "scene" } },
+    ],
+    response: {
+      blocks: [
+        { type: "text", content: "下書き" },
+        { type: "tool_use", id: "call-read" },
+      ],
+    },
   });
-  await f.native.memoryStepClose!(stepKey);
+  await f.native.memoryStepFill({
+    ...stepKey,
+    toolCallId: "call-read",
+    result: "結果",
+    exposure: [],
+  });
+  await f.native.memoryStepClose(stepKey);
 
   const before = { runs: await f.runs(), related: await f.related() };
   await recorder.interrupt(first, "renderer_lost");
