@@ -1118,6 +1118,7 @@ pub fn narrative_extraction_apply_commit_with_control(
                 })
                 .and_then(|value| serde_json::from_value(value).map_err(Into::into))?;
             let sealed_plan: PrepareCommitPayload = serde_json::from_value(sealed_plan_value)?;
+            let sealed_run_id = sealed_plan.run_id.clone();
             require_narrative_apply_allowed(conn)?;
             let validation_ctx = CommitPlanValidationContext {
                 expected_calendar_version: sealed_plan.expected_calendar_version,
@@ -1665,6 +1666,7 @@ pub fn narrative_extraction_apply_commit_with_control(
                             &payload.project_id,
                             &foreshadow_payload,
                             &now,
+                            is_d4_foreshadow_revision(conn, &sealed_run_id, &op.proposal_id, &op.revision_id)?,
                         )?;
                         commit_map.insert_foreshadow_binding(ForeshadowBinding {
                             hypothesis_id: foreshadow_payload.hypothesis_id.clone(),
@@ -1687,6 +1689,7 @@ pub fn narrative_extraction_apply_commit_with_control(
                             &payload.project_id,
                             &foreshadow_payload,
                             &now,
+                            is_d4_foreshadow_revision(conn, &sealed_run_id, &op.proposal_id, &op.revision_id)?,
                         )?;
                         commit_map.insert_foreshadow_binding(ForeshadowBinding {
                             hypothesis_id: foreshadow_payload.hypothesis_id.clone(),

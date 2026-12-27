@@ -347,7 +347,7 @@ fn foreshadow_aggregate_create_is_atomic() {
             [],
             |row| row.get(0),
         )?;
-        assert_eq!(attribution, "ai");
+        assert_eq!(attribution, "human");
         Ok(())
     })
     .unwrap();
