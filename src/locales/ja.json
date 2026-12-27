@@ -4640,7 +4640,8 @@
     "aiAudit": {
       "aiRunning": "AIの実行中なので、書き出せません。終わってからもう一度書き出してください。",
       "verificationFailed": "監査ZIPは書き出しましたが、ハッシュチェーンの整合性確認に失敗しました。ZIP内のREADMEとmanifestを確認してください。",
-      "exportFailed": "AI使用監査ZIPを書き出せませんでした。"
+      "exportFailed": "AI使用監査ZIPを書き出せませんでした。",
+      "chronicleAiEventsStatement": "この一覧は、年表の AI 抽出を通って取り込まれた出来事を示します。取り込む前に手で直した内容も含みます。以前の版（2.0.10 まで）の抽出で作った出来事は入りません。"
     },
     "knowledgeAiChars": "Codex/Snippet AI: {{chars}}字",
     "aiUsageLocations": "AI 使用箇所",
@@ -5365,8 +5366,10 @@
     "keepLocal": "編集中の内容を保持",
     "reload": "ファイルから再読み込み",
     "removeConfirmTitle": "マウントを解除しますか？",
-    "removeConfirmBody": "「{{label}}」のマウントを解除すると、関連するシーンと注釈データ（帰属・伏線など）が完全に削除されます。ディスク上の Markdown ファイル自体は削除されません。",
-    "removeConfirmAction": "解除して削除",
+    "removeConfirmBody": "『{{label}}』のマウントを解除します。シーンはフォルダから切り離した普通のシーンとして残ります。ファイルに書き出していない編集は、先に書き出します。解除でファイルが削除されることはありません。",
+    "removeConfirmBodyUnreachable": "『{{label}}』のマウントを解除します。シーンはフォルダから切り離した普通のシーンとして残ります。フォルダに接続できないため、ファイルには書き出さずに解除します。本文はアプリに残りますが、ファイルは古いままになることがあります。解除でファイルが削除されることはありません。",
+    "removeConfirmArchived": "アーカイブされていたシーン（ファイルが外で削除された物など）も、一覧に出ます。",
+    "removeConfirmAction": "マウントを解除",
     "addTitle": "外部 MD ルートを追加",
     "path": "フォルダパス",
     "pathPlaceholder": "/path/to/novel",
@@ -5376,6 +5379,7 @@
     "toast": {
       "mounted": "「{{label}}」をマウントしました",
       "removed": "外部マウントを解除しました",
+      "unsavedScenes": "ファイルへの書き出しを終えられないシーンがあるため、解除しませんでした。外部の変更との競合が出ていれば、どちらを残すか選んでから、もう一度お試しください。",
       "fileDeletedExternally": "ファイルが外部で削除されました",
       "renamed": "「{{title}}」にリネームされました",
       "reconcileFailed": "「{{label}}」の同期に失敗しました",
@@ -6275,6 +6279,13 @@
       "title": "プロットスレッド候補レビュー",
       "hint": "AI が提案したプロットスレッド候補をレビューします（プレビュー機能）。",
       "empty": "レビュー待ちの提案はまだありません。",
+      "dropped": {
+        "duplicateMarker": "同じ場面の参照を 1 つにまとめた",
+        "unknownReason": "理由を確かめられませんでした",
+        "sceneUnavailable": "場面を確かめられない",
+        "emptyRefs": "根拠の参照が空のため、この候補を外しました。",
+        "createNewExistingMarker": "同じ印が既にあるため、新しく作らず外しました。"
+      },
       "markerCount": "マーカー {{n}} 件",
       "blocked": "要確認",
       "binding": {
@@ -6457,6 +6468,7 @@
     "startTime": "開始",
     "endTime": "終了",
     "precisionLabel": "日付の確度",
+    "dateOriginLabel": "日付の由来",
     "sceneDate": "作中日付",
     "primaryCodex": "主人物",
     "none": "なし",
@@ -6629,6 +6641,9 @@
       "exact": "確定",
       "approx": "おおよそ",
       "unknown": "不明"
+    },
+    "dateOrigin": {
+      "provisional": "アプリが仮に入れた日付"
     },
     "a11yLoaded": "年表を読み込みました（{{count}}件）",
     "a11yZoomLevel": "ズーム: {{unit}}単位"
@@ -6877,10 +6892,27 @@
   "narrativeMaintenance": {
     "title": "構造の健全性",
     "shortLabel": "健全性",
+    "blockedCandidate": {
+      "heading": "この候補は止めています",
+      "line": "この候補の参照が、ほかの候補と衝突し、作者が決めるまで保留されています。",
+      "count": "衝突した参照：{{count}} 件",
+      "unknown": "保留の理由を確かめられませんでした。元の候補をもう一度確認してください。"
+    },
     "openPreview": "構造の健全性（プレビュー）",
     "previewNote": "開いたときの作品の状態を数えて見せます。自動では何も直さず、AI は使いません。判断は、押したときだけ記録されます。",
     "modeLabel": "モード",
     "principles": "この画面は作品の本文や設定を変えません。再解析はせず、注意への判断を記録するだけです。",
+    "unreadableProposal": {
+      "reasons": {
+        "payload": "本文が読めないため、開けません。",
+        "envelopeMissing": "付帯情報が無いため、開けません。",
+        "envelopeBroken": "付帯情報が壊れているため、開けません。",
+        "revision": "版が見つからないため、開けません。",
+        "fallback": "理由を確かめられませんでした。"
+      },
+      "discardLabel": "この提案を破棄",
+      "discardConfirmation": "この提案を破棄します。元に戻せません。"
+    },
     "inbox": {
       "loading": "数えています…",
       "noProject": "作品が読み込まれていないため、数えられません。",

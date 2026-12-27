@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
+import type { ChronicleCalendar } from "@/features/chronicle/chronicleTime";
 import {
   digestStableJson,
   hasLoneSurrogate,
 } from "@/features/narrative-extraction/source/digest";
 import { adaptSceneTemporalRows } from "./sceneTemporalAdapter";
+import { compileConstraints } from "@/features/narrative-extraction/temporal/solver/compileConstraints";
 
 const queryIdentity = {
   timeline: { kind: "exact", ref: "timeline:main" },
@@ -12,6 +14,48 @@ const queryIdentity = {
 } as const;
 
 describe("adaptSceneTemporalRows", () => {
+  it("resolves period-granularity Scene dates with the same calendar spans", async () => {
+    const calendar: ChronicleCalendar = {
+      startYear: 1,
+      daysPerYear: 365,
+      months: [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31].map(
+        (days, i) => ({
+          name: String(i + 1),
+          days,
+        }),
+      ),
+      seasonBoundaries: [{ name: "spring", startDayOfYear: 60 }],
+    };
+    const result = await adaptSceneTemporalRows({
+      projectId: "project-1",
+      calendar: {
+        calendarRef: "calendar:project-1",
+        calendarDigest:
+          "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      },
+      chronicleCalendar: calendar,
+      rows: [
+        {
+          projectId: "project-1",
+          sceneId: "scene-period",
+          queryIdentity,
+          documentRef: "D000001",
+          version: 1,
+          updatedAt: "2026-08-10T01:02:03.000Z",
+          chronicleStartTime: 65,
+          chronicleStartMinute: null,
+          chronicleStartGranularity: "month",
+          chronicleEndTime: null,
+          chronicleEndMinute: null,
+          chronicleEndGranularity: "none",
+          chroniclePrecision: "exact",
+        },
+      ],
+    });
+    expect(result.constraints[0]?.resolved).toEqual(
+      expect.objectContaining({ startDay: 59, endDay: 89 }),
+    );
+  });
   it("places scene nodes on the supplied timeline", async () => {
     const timeline = { kind: "alternate", key: "route-a" } as const;
     const result = await adaptSceneTemporalRows({
@@ -119,6 +163,46 @@ describe("adaptSceneTemporalRows", () => {
       },
     ]);
   });
+
+  it.each(["approx", "unknown"] as const)(
+    "does not constrain Scene dates with %s precision",
+    async (chroniclePrecision) => {
+      const result = await adaptSceneTemporalRows({
+        projectId: "project-1",
+        calendar: {
+          calendarRef: "calendar:project-1",
+          calendarDigest:
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        },
+        rows: [
+          {
+            projectId: "project-1",
+            sceneId: "scene-1",
+            queryIdentity,
+            documentRef: "D000001",
+            version: 7,
+            updatedAt: "2026-08-10T01:02:03.000Z",
+            chronicleStartTime: 5,
+            chronicleStartMinute: null,
+            chronicleStartGranularity: "day",
+            chronicleEndTime: null,
+            chronicleEndMinute: null,
+            chronicleEndGranularity: "none",
+            chroniclePrecision,
+          },
+        ],
+      });
+
+      expect(result.constraints).toHaveLength(1);
+      expect(result.constraints[0]?.kind).toBe("absolute-window");
+      expect(
+        compileConstraints(result.nodes, result.constraints, {
+          weekLengthDays: null,
+          includeSoft: false,
+        }).absolutes,
+      ).toEqual([]);
+    },
+  );
 
   it("keeps an undated Scene as an unknown node without inventing a constraint", async () => {
     const result = await adaptSceneTemporalRows({

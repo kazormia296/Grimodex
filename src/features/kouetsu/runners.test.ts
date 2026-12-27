@@ -15,6 +15,7 @@ const h = vi.hoisted(() => ({
   blockIfUnlicensed: vi.fn(() => false),
   getSceneIdsForScope: vi.fn(() => ["s1"]),
   buildMultiPayload: vi.fn(),
+  getSqliteSourceRevision: vi.fn(),
   buildConsistencyPayload: vi.fn(),
   buildIntraPayload: vi.fn(),
   buildTypoPayload: vi.fn(),
@@ -38,6 +39,7 @@ const h = vi.hoisted(() => ({
       endpointId: undefined,
     }),
   ),
+  aiSettings: { model: "m" } as { model?: string } | undefined,
   nodes: [{ id: "s1", nodeType: "scene", parentId: null }] as {
     id: string;
     nodeType: string;
@@ -64,7 +66,7 @@ vi.mock("@/features/tree/treeStore", () => {
   };
 });
 vi.mock("@/features/chat/store", () => ({
-  useAiSettingsStore: { getState: () => ({ settings: { model: "m" } }) },
+  useAiSettingsStore: { getState: () => ({ settings: h.aiSettings }) },
 }));
 vi.mock("@/features/settings/settingsStore", () => ({
   useSettingsStore: {
@@ -99,6 +101,7 @@ vi.mock("@/features/post-effect/storyContext", () => ({
 }));
 vi.mock("@/features/post-effect/consistencyPayloadBuilder", () => ({
   buildMultiPayload: h.buildMultiPayload,
+  getSqliteSourceRevision: h.getSqliteSourceRevision,
   buildConsistencyPayload: h.buildConsistencyPayload,
   buildIntraPayload: h.buildIntraPayload,
   getSceneIdsForScope: h.getSceneIdsForScope,
@@ -175,6 +178,7 @@ function singleDone(e: { annotation_count?: number; from_cache?: boolean }) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  h.aiSettings = { model: "m" };
   h.getNode.mockResolvedValue(undefined);
   h.blockIfPolicyOff.mockReturnValue(false);
   h.blockIfUnlicensed.mockReturnValue(false);
@@ -189,6 +193,11 @@ beforeEach(() => {
   h.buildMultiPayload.mockResolvedValue({
     scenes: [{ scene_id: "s1", codex_payload_json: "[]", scene_text: "t" }],
     inputHash: "h",
+  });
+  h.getSqliteSourceRevision.mockResolvedValue({
+    kind: "sqlite_write_clock_v1",
+    expected_lineage: "5c469be051e34f31a95e0bf457806c56",
+    expected_seq: "42",
   });
   h.buildTypoPayload.mockResolvedValue({ sceneText: "t", inputHash: "h" });
   h.buildReviewPayload.mockResolvedValue({ sceneText: "t", inputHash: "h" });
@@ -205,6 +214,14 @@ beforeEach(() => {
     sceneText: "t",
     inputHash: "h",
   });
+});
+
+it("uses an empty model before settings load and keeps the saved model", async () => {
+  const { commonParams } = await import("./runners/shared");
+  h.aiSettings = undefined;
+  expect(commonParams().model).toBe("");
+  h.aiSettings = { model: "saved-model" };
+  expect(commonParams().model).toBe("saved-model");
 });
 
 it.each([
@@ -391,6 +408,128 @@ describe("runConsistencyCheck", () => {
     const out = await runConsistencyCheck({ type: "project" });
     expect(out.codex).toEqual({ ok: true, blocked: true });
     expect(out.intra).toEqual({ ok: true, blocked: true });
+  });
+
+  it("multi consistency は開始前の終端通知が先でも受理後に intra を起動する", async () => {
+    const events: string[] = [];
+    h.runPostEffectMulti.mockImplementation(async (req, callbacks) => {
+      const effect = (req as { effect_type: string }).effect_type;
+      callbacks?.onDone?.({
+        run_id: effect === "consistency" ? "r1" : "r2",
+        annotation_count: 0,
+        from_cache: effect === "consistency",
+      });
+      if (effect === "consistency")
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      return {
+        runId: effect === "consistency" ? "r1" : "r2",
+        cleanup: () => {},
+      };
+    });
+
+    const out = await runConsistencyCheck(
+      { type: "project" },
+      { onRunStarted: (runId) => events.push(`accepted:${runId}`) },
+    );
+
+    expect(out.intra.ok).toBe(true);
+    expect(events).toContain("accepted:r1");
+    expect(h.runPostEffectMulti).toHaveBeenCalledTimes(2);
+  });
+
+  it("multi consistency の受理拒否時は intra を起動しない", async () => {
+    h.runPostEffectMulti.mockRejectedValue(new Error("IMPACT_SOURCE_CHANGED"));
+
+    const out = await runConsistencyCheck({ type: "project" });
+
+    expect(out.codex).toMatchObject({ ok: false, sourceChanged: true });
+    expect(out.intra).toEqual({ ok: true, skipped: true });
+    expect(h.runPostEffectMulti).toHaveBeenCalledTimes(1);
+  });
+
+  it("multi consistency は beforeStart で最終 payload の source_guard を渡す", async () => {
+    const sourceRevision = {
+      kind: "sqlite_write_clock_v1" as const,
+      expected_lineage: "5c469be051e34f31a95e0bf457806c56",
+      expected_seq: "42",
+    };
+    h.buildMultiPayload.mockResolvedValue({
+      scenes: [{ scene_id: "s1", codex_payload_json: "[]", scene_text: "t" }],
+      inputHash: "h",
+      sourceRevision,
+    });
+    h.runPostEffectMulti.mockImplementation(async (_req, callbacks) => {
+      await callbacks?.beforeStart?.();
+      callbacks?.onDone?.({
+        run_id: "r1",
+        annotation_count: 0,
+        from_cache: false,
+      });
+      return { runId: "r1", cleanup: () => {} };
+    });
+
+    await runConsistencyCheck({ type: "project" });
+
+    const guarded = h.runPostEffectMulti.mock.calls.find(
+      ([req]) => (req as { effect_type: string }).effect_type === "consistency",
+    )?.[0] as { source_guard?: typeof sourceRevision } | undefined;
+    expect(guarded?.source_guard).toEqual(sourceRevision);
+  });
+
+  it("beforeStart 後の payload 変更は source-changed として launch しない", async () => {
+    const sourceRevision = {
+      kind: "sqlite_write_clock_v1" as const,
+      expected_lineage: "5c469be051e34f31a95e0bf457806c56",
+      expected_seq: "42",
+    };
+    h.buildMultiPayload
+      .mockResolvedValueOnce({
+        scenes: [{ scene_id: "s1", codex_payload_json: "[]", scene_text: "t" }],
+        inputHash: "h",
+      })
+      .mockResolvedValueOnce({
+        scenes: [
+          { scene_id: "s1", codex_payload_json: "[]", scene_text: "changed" },
+        ],
+        inputHash: "h2",
+        sourceRevision,
+      });
+    h.runPostEffectMulti.mockImplementation(async (_req, callbacks) => {
+      await callbacks?.beforeStart?.();
+      throw new Error("consistency request rejected before acceptance");
+    });
+
+    const out = await runConsistencyCheck({ type: "project" });
+
+    expect(out.codex.ok).toBe(false);
+    if (!out.codex.ok) {
+      expect(out.codex.sourceChanged).toBe(true);
+      expect(out.codex.error).toContain("もう一度お試しください");
+    }
+    expect(h.runPostEffectMulti).toHaveBeenCalledTimes(1);
+  });
+
+  it("beforeStart 後の書込みによる backend guard 拒否では intra を起動しない", async () => {
+    h.runPostEffectMulti.mockImplementation(async (req, callbacks) => {
+      if ((req as { effect_type: string }).effect_type === "consistency") {
+        await callbacks?.beforeStart?.();
+        throw new Error("IMPACT_SOURCE_CHANGED");
+      }
+      callbacks?.onDone?.({
+        run_id: "r1",
+        annotation_count: 0,
+        from_cache: false,
+      });
+      return { runId: "r1", cleanup: () => {} };
+    });
+
+    const out = await runConsistencyCheck({ type: "project" });
+
+    expect(out.codex).toMatchObject({ ok: false, sourceChanged: true });
+    if (!out.codex.ok)
+      expect(out.codex.error).toContain("もう一度お試しください");
+    expect(out.intra).toEqual({ ok: true, skipped: true });
+    expect(h.runPostEffectMulti).toHaveBeenCalledTimes(1);
   });
 
   it("scene は consistency/intra を単発 run で起動する", async () => {

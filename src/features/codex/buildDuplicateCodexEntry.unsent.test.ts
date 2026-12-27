@@ -1,10 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { holdDetachedDraft } from "@/hooks/detachedDrafts";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import type { AutoSaveStatus } from "@/hooks/useAutoSave";
 import {
   registerExternalEditConflict,
   unregisterExternalEditConflict,
 } from "@/lib/externalEditConflictRegistry";
+import {
+  summaryDraftFromPlain,
+  summaryDraftFromStored,
+} from "./components/summaryDraft";
 import {
   registerEntryCopySource,
   type EntryCopySource,
@@ -64,7 +69,7 @@ const fixture = () => ({
   projectId: "project",
   type: "character",
   name: "元の名前",
-  summary: "概要",
+  summary: summaryDocFromPlain("概要"),
   aliases: [],
   excludedAliases: [],
   contextMode: "mentioned",
@@ -97,7 +102,7 @@ function deferred() {
 function holdSummary(
   value: string,
   {
-    base = "概要",
+    base = summaryDraftFromStored(summaryDocFromPlain("概要")),
     status = "unsaved" as AutoSaveStatus,
     save = async () => {},
   } = {},
@@ -216,11 +221,13 @@ describe("項目の複製", () => {
       flush: async () => {},
       summaryEdited: () => true,
     });
-    await expect(build()).resolves.toMatchObject({ summary: "概要" });
+    await expect(build()).resolves.toMatchObject({
+      summary: summaryDocFromPlain("概要"),
+    });
     expect(flush).not.toHaveBeenCalled();
   });
   it("欄が無い時は、新しい下書きだけ送り直す", async () => {
-    let stored = "概要";
+    let stored = summaryDocFromPlain("概要");
     getCodexEntry.mockImplementation(async () => ({
       ...fixture(),
       summary: stored,
@@ -228,12 +235,31 @@ describe("項目の複製", () => {
     const older = holdSummary("古い下書き");
     const newer = holdSummary("新しい下書き", {
       save: async () => {
-        stored = "新しい下書き";
+        stored = summaryDocFromPlain("新しい下書き");
       },
     });
-    await expect(build()).resolves.toMatchObject({ summary: "新しい下書き" });
+    await expect(build()).resolves.toMatchObject({
+      summary: summaryDocFromPlain("新しい下書き"),
+    });
     expect(older).not.toHaveBeenCalled();
     expect(newer).toHaveBeenCalledOnce();
+  });
+  it("文書の形の土台と保存が同じなら、預かりを送る（平文に直して比べない）", async () => {
+    let stored = summaryDocFromPlain("概要");
+    getCodexEntry.mockImplementation(async () => ({
+      ...fixture(),
+      summary: stored,
+    }));
+    const flush = holdSummary(summaryDraftFromPlain("預かり"), {
+      base: summaryDraftFromStored(stored),
+      save: async () => {
+        stored = summaryDocFromPlain("預かり");
+      },
+    });
+    await expect(build()).resolves.toMatchObject({
+      summary: summaryDocFromPlain("預かり"),
+    });
+    expect(flush).toHaveBeenCalledOnce();
   });
   it("送り直しが失敗すれば断る", async () => {
     const flush = holdSummary("預かりの下書き", {
@@ -261,7 +287,9 @@ describe("項目の複製", () => {
     await later();
     expect(flush).not.toHaveBeenCalled();
     saving.resolve();
-    await expect(copy).resolves.toMatchObject({ summary: "概要" });
+    await expect(copy).resolves.toMatchObject({
+      summary: summaryDocFromPlain("概要"),
+    });
     expect(flush).toHaveBeenCalledOnce();
   });
 

@@ -1,5 +1,6 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { updatePhase } from "./phaseApi";
+import { getNativeMutationMetadata } from "@/lib/nativeMutationMetadata";
 import {
   isPhaseUnverified,
   PhaseEntryWriteUnverifiedError,
@@ -54,7 +55,10 @@ beforeEach(() => {
   visible.mockResolvedValue(undefined);
   invoke.mockImplementation(async () => {
     read.mockClear();
-    return { version: written.version };
+    return {
+      version: written.version,
+      maintenanceTransactionId: "committed-update",
+    };
   });
 });
 
@@ -76,6 +80,9 @@ it("確定後の読み直しが 2 回とも失敗した時は、版を持つ型�
   expect(error).toBeInstanceOf(PhaseEntryWriteUnverifiedError);
   expect(error).toMatchObject({ id: before.id, version: written.version });
   expect((error as Error).cause).toBe(first);
+  expect(
+    getNativeMutationMetadata(error as object)?.maintenanceTransactionId,
+  ).toBe("committed-update");
 });
 
 it("読み直しの 1 回目だけ失敗し、再試行で行が返る時は、通常の結果を返す（印は付かない）", async () => {
@@ -98,6 +105,38 @@ it("確定後の読み直しが 2 回とも失敗した時、通知（notify）�
   const error = await failBoth();
   expect.soft(notify).toHaveBeenCalledOnce();
   expect(error).toBeInstanceOf(PhaseEntryWriteUnverifiedError);
+});
+
+it("再生の更新 payload は来歴と request identity を渡し、journal id は渡さない", async () => {
+  read.mockResolvedValueOnce([before]);
+  invoke.mockImplementationOnce(async () => {
+    read.mockResolvedValueOnce([written]);
+    return { version: written.version, maintenanceTransactionId: "redo-tx" };
+  });
+  await updatePhase(
+    before.id,
+    { contextModeOverride: "always" },
+    {
+      baseVersion: before.version,
+      replay: { origin: "redo", originalTransactionId: "root-tx" },
+    },
+  );
+  const payload = invoke.mock.calls[0]?.[1].payload;
+  expect(payload).toMatchObject({
+    origin: "redo",
+    originalTransactionId: "root-tx",
+  });
+  expect(payload.requestId).toEqual(expect.any(String));
+  expect(payload.eventUid).toBe(payload.requestId);
+  expect(payload).not.toHaveProperty("undoJournalId");
+});
+
+it("通常の version conflict は conflict error に cause を付ける", async () => {
+  const conflict = new Error("version conflict");
+  invoke.mockRejectedValueOnce(conflict);
+  const error = await save().catch((cause: unknown) => cause);
+  expect(error).toMatchObject({ name: "PhaseVersionConflictError" });
+  expect((error as Error).cause).toBe(conflict);
 });
 
 it("確定しなかった失敗（codex_mutate の reject）は、通知（notify）を 0 回、今と同じ例外（同じ参照）で失敗する", async () => {

@@ -2660,6 +2660,7 @@ describe("AgentRun recorder", () => {
     const { recorder, backend } = fixture();
     expect(await recorder.start({ ...turn, mastraMemoryTurn: true })).toEqual({
       kind: "unrecorded",
+      cause: "other",
     });
     expect(backend.agentRunStart).not.toHaveBeenCalled();
     const key = { ...turn, operationId: "admitted" };
@@ -2681,6 +2682,31 @@ describe("AgentRun recorder", () => {
     }
     await recorder.interrupt(key, "renderer_lost");
     expect(recorder.resolveMastraMemoryRun(key)).toBeUndefined();
+  });
+
+  it("同じ版の中断が確定した後だけ会話を空きとし、開始・再開待ちも駆動中にする", async () => {
+    const { recorder } = fixture();
+    const port = recorder.openInterruptedRun();
+    const driving = (version = 1) =>
+      port.isDriving("run-1", turn.chatSessionId, undefined, version);
+    const start = recorder.start(turn);
+    expect(driving()).toBe(true);
+    await start;
+    expect(driving()).toBe(true);
+    const interrupt = recorder.interrupt(turn, "renderer_lost");
+    expect(driving()).toBe(true);
+    await interrupt;
+    expect(driving()).toBe(false);
+    expect(driving(2)).toBe(true);
+    expect(port.isDriving("run-1", turn.chatSessionId, turn.operationId)).toBe(
+      true,
+    );
+    const pending = defer();
+    const resume = port.enqueueResume("run-1", () => pending.promise);
+    expect(driving()).toBe(true);
+    pending.release();
+    await resume;
+    expect(driving()).toBe(false);
   });
 
   it("withholds the M Run while a state change is pending or its receipt is unknown", async () => {
@@ -2921,6 +2947,7 @@ describe("AgentRun recorder", () => {
 
     expect(await recorder.start(checkpointTurn)).toEqual({
       kind: "unrecorded",
+      cause: "other",
     });
     expect(backend.agentRunStart).toHaveBeenCalledOnce();
     expect(backend.agentRunFinishFinalizing).toHaveBeenCalledOnce();
@@ -2947,6 +2974,7 @@ describe("AgentRun recorder", () => {
     expect(await recorder.start(input)).toEqual(started);
     expect(await recorder.start({ ...input, [field]: value })).toEqual({
       kind: "unrecorded",
+      cause: "other",
     });
     expect(await recorder.start(input)).toEqual(started);
     expect(backend.agentRunStart).toHaveBeenCalledTimes(1);
@@ -2969,6 +2997,7 @@ describe("AgentRun recorder", () => {
       expect(await recorder.start(input)).toEqual(recorded);
       expect(await recorder.start({ ...input, userMessage: retry })).toEqual({
         kind: "unrecorded",
+        cause: "other",
       });
       expect(await recorder.start(input)).toEqual(recorded);
       expect(backend.agentRunStart).toHaveBeenCalledTimes(1);
@@ -3022,6 +3051,7 @@ describe("AgentRun recorder", () => {
       expect(await recorder.start(checkpointTurn)).toEqual(recorded);
       expect(await recorder.start({ ...checkpointTurn, ...patch })).toEqual({
         kind: "unrecorded",
+        cause: "other",
       });
       expect(await recorder.start(checkpointTurn)).toEqual(recorded);
       expect(backend.agentRunStart).toHaveBeenCalledOnce();
@@ -3063,7 +3093,7 @@ describe("AgentRun recorder", () => {
         ...input,
         userMessage: userMessage + "a",
       }),
-    ).toEqual({ kind: "unrecorded" });
+    ).toEqual({ kind: "unrecorded", cause: "other" });
     for (const method of Object.values(oversized.backend)) {
       expect(method).not.toHaveBeenCalled();
     }
@@ -3076,6 +3106,7 @@ describe("AgentRun recorder", () => {
     const { backend, recorder } = fixture();
     expect(await recorder.start({ ...checkpointTurn, ...patch })).toEqual({
       kind: "unrecorded",
+      cause: "other",
     });
     for (const method of Object.values(backend)) {
       expect(method).not.toHaveBeenCalled();
@@ -3106,13 +3137,33 @@ describe("AgentRun recorder", () => {
     });
   });
 
+  it.each([
+    ["AGENT_RUN_UNFINISHED_SESSION_EXISTS", "conversation_busy"],
+    ["database or disk is full", "write_failed"],
+    ["attempt to write a readonly database", "write_failed"],
+    ["AGENT_RUN_OWNER_MISMATCH", "other"],
+    ["unexpected failure", "other"],
+  ])(
+    "Native の開始拒否 %s は同時の呼出しと再通知で同じ理由を返す",
+    async (message, cause) => {
+      const { backend, recorder } = fixture();
+      backend.agentRunStart.mockRejectedValueOnce(new Error(message));
+      const expected = { kind: "unrecorded", cause };
+      expect(
+        await Promise.all([recorder.start(turn), recorder.start(turn)]),
+      ).toEqual([expected, expected]);
+      expect(await recorder.start(turn)).toEqual(expected);
+      expect(backend.agentRunStart).toHaveBeenCalledOnce();
+    },
+  );
+
   it("refuses a legacy fallback during a pending Mastra start", async () => {
     const { backend, recorder } = fixture();
     const mastra = recorder.start({ ...turn, route: "mastra" });
     const legacy = recorder.start(turn);
     expect(await Promise.all([mastra, legacy])).toEqual([
       { kind: "recorded", runId: "run-1" },
-      { kind: "unrecorded" },
+      { kind: "unrecorded", cause: "other" },
     ]);
     expect(backend.agentRunStart).toHaveBeenCalledTimes(1);
   });
@@ -4369,7 +4420,7 @@ describe("AgentRun recorder", () => {
         expect(late).toEqual({ kind: "recorded", runId: "run-2" });
         expect(rows.get("run-2")?.status).toBe("running");
       } else {
-        expect(late).toEqual({ kind: "unrecorded" });
+        expect(late).toEqual({ kind: "unrecorded", cause: "other" });
         expect(rows.has("run-2")).toBe(false);
       }
     },
@@ -4409,7 +4460,7 @@ describe("AgentRun recorder", () => {
         operationId: "late",
         chatSessionId: "late",
       }),
-    ).toEqual({ kind: "unrecorded" });
+    ).toEqual({ kind: "unrecorded", cause: "other" });
     expect(await recorder.recordResponse(response)).toBe("failed");
     expect(recorder.resolveRun(resolveInput)).toEqual({ kind: "unrecorded" });
     await expect(recorder.appendToolCalls(runId, [])).rejects.toThrow(refused);
@@ -4496,7 +4547,7 @@ describe("AgentRun recorder", () => {
       // Native counts interrupted Runs as unfinished and requires supersede.
       expect(
         await recorder.start({ ...turn, operationId: "next-turn" }),
-      ).toEqual({ kind: "unrecorded" });
+      ).toEqual({ kind: "unrecorded", cause: "conversation_busy" });
       expect(warn).toHaveBeenCalledWith(
         "run-2 AGENT_RUN_UNFINISHED_SESSION_EXISTS",
       );

@@ -4,6 +4,7 @@ import type { HistoryCommand } from "@/store/globalHistoryStore";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import type { TreeNodeRestoreSnapshot } from "@/features/tree/api";
 import { debugLog, rootCause } from "@/lib/debugLog";
+import { planRestoreSortOrders } from "./restoreSortOrders";
 
 const REDO_CONTENT_CHANGED = "TREE_DELETE_REDO_CONTENT_CHANGED:";
 
@@ -67,6 +68,7 @@ export interface DeleteTreeSubtreePorts {
     node: TreeNodeData,
     content?: string,
     snapshot?: TreeNodeRestoreSnapshot,
+    sortOrder?: string,
   ): Promise<TreeRestoredFields | void>;
   applyNodes(nodes: TreeNodeData[], activeSceneId: string): void;
   recomputeSceneOrder(nodes: readonly TreeNodeData[]): void;
@@ -105,6 +107,7 @@ export type TreeRestoredFields = Partial<
     | "locationId"
     | "sourceUri"
     | "sourceMtime"
+    | "sortOrder"
   >
 >;
 
@@ -238,6 +241,8 @@ async function deleteTreeSubtreeWithAuthority(
   }
 
   if (trackHistory) await captureSnapshots(deletedNodes, false);
+  // 削除の直前の並び。Undo が並び値を付け直す時に、元の位置を決める。
+  let orderBefore: readonly TreeNodeData[] = nodes;
 
   try {
     await ports.deletePersisted(id);
@@ -348,14 +353,37 @@ async function deleteTreeSubtreeWithAuthority(
           if (ports.cancelTrash(tempId) === true) outOfTrash.add(nodeId);
         }
         try {
+          // 再試行でも、まだ戻していない項目を今の兄弟に合わせて計画する。
+          const sortOrders = planRestoreSortOrders(
+            orderBefore,
+            undoNodes
+              .filter((node) => !restoredIds.has(node.id))
+              .map((node) => ({
+                ...node,
+                sourceUri:
+                  restoreSnapshots[node.id]?.sourceUri ?? node.sourceUri,
+              })),
+            ports.getNodes(),
+          );
           for (const node of parentsFirst(undoNodes)) {
             if (restoredIds.has(node.id)) continue;
             const content =
               node.nodeType === "scene" ? contentSnapshots[node.id] : undefined;
             const snapshot = restoreSnapshots[node.id];
-            const fields = snapshot
-              ? await ports.restorePersisted(node, content, snapshot)
-              : await ports.restorePersisted(node, content);
+            const sortOrder = sortOrders.get(node.id);
+            let fields: TreeRestoredFields | void;
+            if (sortOrder !== undefined && sortOrder !== node.sortOrder) {
+              fields = await ports.restorePersisted(
+                node,
+                content,
+                snapshot,
+                sortOrder,
+              );
+            } else {
+              fields = snapshot
+                ? await ports.restorePersisted(node, content, snapshot)
+                : await ports.restorePersisted(node, content);
+            }
             if (fields) restoredFields.set(node.id, fields);
             restoredIds.add(node.id);
           }
@@ -437,6 +465,7 @@ async function deleteTreeSubtreeWithAuthority(
         }
         try {
           await ports.deletePersisted(id);
+          orderBefore = current;
         } catch (error) {
           const message = rootCause(error);
           if (message.includes(REDO_CONTENT_CHANGED)) {

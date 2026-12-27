@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createBrowserMock } from "@/lib/browser-mock";
 import {
@@ -1277,5 +1279,101 @@ describe("legacy AI evidence collection", () => {
       }),
     ).rejects.toThrow("AI audit workspace changed during export");
     expect(source.readTable).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("年表の AI 抽出の一覧（Native の読み取りの SQL）", () => {
+  // Native が include_str! で使う SQL そのものを、必要な列だけの表で確かめる。
+  const sql = readFileSync(
+    path.resolve(
+      __dirname,
+      "../../../src-tauri/crates/grimodex-db/src/narrative_extraction/chronicle_ai_event_list.sql",
+    ),
+    "utf8",
+  );
+
+  function list(projectId: string): Record<string, unknown>[] {
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+    const db = new DatabaseSync(":memory:");
+    try {
+      db.exec(`
+        CREATE TABLE narrative_extraction_runs
+          (id TEXT, project_id TEXT, surface_path_id TEXT, spec_json TEXT);
+        CREATE TABLE narrative_apply_commits
+          (id TEXT, project_id TEXT, run_id TEXT, status TEXT,
+           receipt_json TEXT, error_message TEXT, request_id TEXT);
+        CREATE TABLE narrative_proposal_applications
+          (id TEXT, commit_id TEXT, applied_entity_kind TEXT,
+           applied_entity_id TEXT, created_at TEXT, application_kind TEXT,
+           compensates_application_id TEXT);
+      `);
+      const run = db.prepare(
+        "INSERT INTO narrative_extraction_runs VALUES (?, ?, ?, ?)",
+      );
+      const commit = db.prepare(
+        "INSERT INTO narrative_apply_commits VALUES (?, ?, ?, ?, 'PRIVATE-RECEIPT', NULL, 'PRIVATE-REQUEST')",
+      );
+      const application = db.prepare(
+        "INSERT INTO narrative_proposal_applications VALUES (?, ?, ?, ?, ?, ?, NULL)",
+      );
+      let order = 0;
+      // 1 つの run と commit と適用の行を足す。適用の id と出来事の id は name にする。
+      const add = (
+        name: string,
+        {
+          spec = '{"executionMode":"ai","title":"PRIVATE-TITLE"}',
+          surface = "chronicle.extract",
+          status = "applied",
+          project = "p",
+          entityKind = "event",
+          applicationKind = "normal",
+        } = {},
+      ) => {
+        order += 1;
+        run.run(name, project, surface, spec);
+        commit.run(name, project, name, status);
+        application.run(
+          name,
+          name,
+          entityKind,
+          name,
+          String(order).padStart(2, "0"),
+          applicationKind,
+        );
+      };
+      add("applied");
+      add("redone", { status: "redone" });
+      add("undone", { status: "undone" });
+      add("prepared", { status: "prepared" });
+      add("failed", { status: "failed" });
+      add("invalidated", { status: "invalidated" });
+      add("fallback", {
+        spec: '{"executionMode":"deterministic-fallback"}',
+      });
+      add("no-mode", { spec: '{"domain":"chronicle"}' });
+      add("broken-spec", { spec: "not json" });
+      add("other-surface", { surface: "codex.extract" });
+      add("other-project", { project: "q" });
+      add("not-event", { entityKind: "codex_entry" });
+      add("compensation", { applicationKind: "compensation" });
+      return db.prepare(sql).all(projectId) as Record<string, unknown>[];
+    } finally {
+      db.close();
+    }
+  }
+
+  it("AI の run だけを、取り消し済みの印つきで 3 列だけ読む", () => {
+    const rows = list("p").map((row) => Object.values(row));
+    expect(rows).toEqual([
+      ["applied", "01", 0],
+      ["redone", "02", 0],
+      ["undone", "03", 1],
+    ]);
+  });
+
+  it("別の作品の行は読まない", () => {
+    expect(list("q").map((row) => Object.values(row)[0])).toEqual([
+      "other-project",
+    ]);
   });
 });

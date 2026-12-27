@@ -49,6 +49,7 @@ function absoluteDay(
   id: string,
   nodeId: TemporalNode["id"],
   day: number,
+  precision: "exact" | "approx" | "unknown" = "exact",
 ): TemporalConstraint {
   return {
     id,
@@ -61,7 +62,7 @@ function absoluteDay(
       year: 1,
       day,
       granularity: "day",
-      precision: "exact",
+      precision,
     },
     resolved: {
       calendarRef: "CAL001",
@@ -71,7 +72,7 @@ function absoluteDay(
       startMinute: null,
       endMinute: null,
       granularity: "day",
-      precision: "exact",
+      precision,
     },
     authority: "user-metadata",
     strictness: "hard",
@@ -92,6 +93,86 @@ describe("solveTemporalGraph", () => {
       dayToEpochMinute(10, MINUTES_PER_DAY - 1),
     );
     expect(result.conflicts).toEqual([]);
+    expect(result.hasMoreConflicts).toBe(false);
+  });
+
+  it.each(["approx", "unknown"] as const)(
+    "does not use %s absolute dates as contradiction evidence",
+    (precision) => {
+      const result = solveTemporalGraph(
+        graph(
+          [node("tn:a"), node("tn:b")],
+          [
+            absoluteDay("c1", "tn:a", 5, precision),
+            absoluteDay("c2", "tn:b", 4),
+            {
+              id: "c3",
+              kind: "interval-relation",
+              leftNodeId: "tn:a",
+              rightNodeId: "tn:b",
+              relation: "before",
+              authority: "explicit-story-text",
+              strictness: "hard",
+              sourceIds: ["obs:3"],
+              fingerprint,
+            },
+          ],
+        ),
+      );
+      expect(result.conflicts).toEqual([]);
+    },
+  );
+
+  it("still detects contradictory exact dates", () => {
+    const result = solveTemporalGraph(
+      graph(
+        [node("tn:a"), node("tn:b")],
+        [
+          absoluteDay("c1", "tn:a", 5),
+          absoluteDay("c2", "tn:b", 4),
+          {
+            id: "c3",
+            kind: "interval-relation",
+            leftNodeId: "tn:a",
+            rightNodeId: "tn:b",
+            relation: "before",
+            authority: "explicit-story-text",
+            strictness: "hard",
+            sourceIds: ["obs:3"],
+            fingerprint,
+          },
+        ],
+      ),
+    );
+    expect(result.conflicts.length).toBeGreaterThan(0);
+  });
+
+  it("retains an authored ordering cycle with approximate dates", () => {
+    const nodes = [node("tn:a"), node("tn:b"), node("tn:c")];
+    const relation = (
+      id: string,
+      leftNodeId: TemporalNode["id"],
+      rightNodeId: TemporalNode["id"],
+    ) => ({
+      id,
+      kind: "interval-relation" as const,
+      leftNodeId,
+      rightNodeId,
+      relation: "before" as const,
+      authority: "explicit-story-text" as const,
+      strictness: "hard" as const,
+      sourceIds: [id],
+      fingerprint,
+    });
+    const result = solveTemporalGraph(
+      graph(nodes, [
+        absoluteDay("date-a", "tn:a", 3, "approx"),
+        relation("ab", "tn:a", "tn:b"),
+        relation("bc", "tn:b", "tn:c"),
+        relation("ca", "tn:c", "tn:a"),
+      ]),
+    );
+    expect(result.conflicts.length).toBeGreaterThan(0);
   });
 
   it("propagates a relative day offset", () => {
@@ -173,6 +254,424 @@ describe("solveTemporalGraph", () => {
     );
     expect(result.conflicts.length).toBeGreaterThan(0);
     expect(result.conflicts[0]?.constraintIds.length).toBeGreaterThan(0);
+  });
+
+  it("returns disjoint conflicts without sharing registrations", () => {
+    const result = solveTemporalGraph(
+      graph(
+        [node("tn:a"), node("tn:b")],
+        [
+          absoluteDay("a-early", "tn:a", 10),
+          absoluteDay("a-late", "tn:a", 11),
+          absoluteDay("b-early", "tn:b", 20),
+          absoluteDay("b-late", "tn:b", 21),
+        ],
+      ),
+    );
+    expect(result.conflicts).toHaveLength(2);
+    const firstIds = new Set(result.conflicts[0]?.constraintIds);
+    expect(
+      result.conflicts[1]?.constraintIds.every((id) => !firstIds.has(id)),
+    ).toBe(true);
+  });
+
+  it("extracts one conflict when separate inconsistent cycles share a registration", () => {
+    const shared: TemporalConstraint = {
+      id: "shared",
+      kind: "relative-offset",
+      left: { nodeId: "tn:b", endpoint: "point" },
+      right: { nodeId: "tn:a", endpoint: "point" },
+      offset: { min: 0, max: 0, unit: "day", arithmetic: "fixed" },
+      authority: "explicit-story-text",
+      strictness: "hard",
+      sourceIds: ["obs:shared"],
+      fingerprint,
+    };
+    const result = solveTemporalGraph(
+      graph(
+        [node("tn:a"), node("tn:b")],
+        [
+          shared,
+          absoluteDay("a-day", "tn:a", 10),
+          absoluteDay("b-day", "tn:b", 20),
+        ],
+      ),
+    );
+    expect(result.conflicts).toHaveLength(1);
+    expect(result.conflicts[0]?.constraintIds).toContain("shared");
+  });
+
+  it("prioritizes a conflict containing a recently touched registration", () => {
+    const result = solveTemporalGraph(
+      graph(
+        [node("tn:a"), node("tn:b")],
+        [
+          absoluteDay("a-early", "tn:a", 10),
+          absoluteDay("a-late", "tn:a", 11),
+          absoluteDay("z-b-early", "tn:b", 20),
+          absoluteDay("z-b-late", "tn:b", 21),
+        ],
+      ),
+      { recentlyTouchedConstraintIds: ["z-b-late"] },
+    );
+    expect(result.conflicts[0]?.constraintIds).toContain("z-b-late");
+  });
+
+  it("keeps reporting the other conflicts of a touched component", () => {
+    const result = solveTemporalGraph(
+      graph(
+        [node("tn:a"), node("tn:b")],
+        [
+          absoluteDay("a1", "tn:a", 10),
+          absoluteDay("a2", "tn:a", 11),
+          {
+            id: "link",
+            kind: "relative-offset",
+            left: { nodeId: "tn:b", endpoint: "point" },
+            right: { nodeId: "tn:a", endpoint: "point" },
+            offset: { min: 0, max: 0, unit: "day", arithmetic: "fixed" },
+            authority: "explicit-story-text",
+            strictness: "hard",
+            sourceIds: ["obs:link"],
+            fingerprint,
+          },
+          absoluteDay("z1", "tn:b", 20),
+          absoluteDay("z2", "tn:b", 21),
+        ],
+      ),
+      { recentlyTouchedConstraintIds: ["a1"] },
+    );
+    expect(result.conflicts).toHaveLength(2);
+    expect(result.conflicts[1]?.constraintIds).toEqual(["z1", "z2"]);
+    expect(result.hasMoreConflicts).toBe(false);
+  });
+
+  it("prioritizes touched conflicts across independent components", () => {
+    const result = solveTemporalGraph(
+      graph(
+        [node("tn:a"), node("tn:b"), node("tn:c")],
+        [
+          absoluteDay("a1", "tn:a", 10),
+          absoluteDay("a2", "tn:a", 11),
+          absoluteDay("b1", "tn:b", 10),
+          absoluteDay("b2", "tn:b", 11),
+          absoluteDay("c1", "tn:c", 10),
+          absoluteDay("c2", "tn:c", 11),
+        ],
+      ),
+      { recentlyTouchedConstraintIds: ["b2", "c2"], maxConflictIterations: 1 },
+    );
+    expect(result.conflicts[0]?.constraintIds).toContain("b2");
+  });
+
+  it("prioritizes a later touched conflict in the same connected component", () => {
+    const result = solveTemporalGraph(
+      graph(
+        [node("tn:a"), node("tn:b")],
+        [
+          absoluteDay("a1", "tn:a", 10),
+          absoluteDay("a2", "tn:a", 11),
+          absoluteDay("b1", "tn:b", 20),
+          absoluteDay("b2", "tn:b", 21),
+          {
+            id: "link",
+            kind: "relative-offset",
+            left: { nodeId: "tn:b", endpoint: "point" },
+            right: { nodeId: "tn:a", endpoint: "point" },
+            offset: { min: 0, max: 0, unit: "day", arithmetic: "fixed" },
+            authority: "explicit-story-text",
+            strictness: "hard",
+            sourceIds: ["obs:link"],
+            fingerprint,
+          },
+        ],
+      ),
+      { recentlyTouchedConstraintIds: ["b2"], maxConflictIterations: 1 },
+    );
+    expect(result.conflicts[0]?.constraintIds).toContain("b2");
+  });
+
+  it("keeps the base violated-soft ordering when hard constraints conflict", () => {
+    const constraints = [
+      absoluteDay("a1", "tn:a", 10),
+      { ...absoluteDay("s1", "tn:a", 11), strictness: "soft" as const },
+      { ...absoluteDay("s2", "tn:b", 5), strictness: "soft" as const },
+    ];
+    expect(
+      solveTemporalGraph(graph([node("tn:a"), node("tn:b")], constraints))
+        .violatedSoftConstraintIds,
+    ).toEqual(["s1", "s2"]);
+  });
+
+  it("reports the soft registration conflicting with duplicate hard dates", () => {
+    const constraints = [
+      absoluteDay("a1", "tn:a", 10),
+      absoluteDay("a2", "tn:a", 11),
+      { ...absoluteDay("s", "tn:a", 12), strictness: "soft" as const },
+    ];
+    expect(
+      solveTemporalGraph(graph([node("tn:a")], constraints))
+        .violatedSoftConstraintIds,
+    ).toEqual(["s"]);
+  });
+
+  it("orders all touched conflict components before untouched components", () => {
+    const constraints: TemporalConstraint[] = [
+      absoluteDay("a1", "tn:a", 10),
+      absoluteDay("a2", "tn:a", 11),
+      {
+        id: "link",
+        kind: "relative-offset" as const,
+        left: { nodeId: "tn:b", endpoint: "point" as const },
+        right: { nodeId: "tn:a", endpoint: "point" as const },
+        offset: {
+          min: 0,
+          max: 0,
+          unit: "day" as const,
+          arithmetic: "fixed" as const,
+        },
+        authority: "explicit-story-text" as const,
+        strictness: "hard" as const,
+        sourceIds: ["obs:link"],
+        fingerprint,
+      },
+      absoluteDay("z1", "tn:b", 20),
+      absoluteDay("z2", "tn:b", 21),
+      absoluteDay("c1", "tn:c", 10),
+      absoluteDay("c2", "tn:c", 11),
+    ];
+    const result = solveTemporalGraph(
+      graph([node("tn:a"), node("tn:b"), node("tn:c")], constraints),
+      { recentlyTouchedConstraintIds: ["z2", "c2"], maxConflictIterations: 2 },
+    );
+    expect(result.conflicts.map((conflict) => conflict.nodeIds)).toEqual([
+      ["tn:b"],
+      ["tn:c"],
+    ]);
+    expect(result.hasMoreConflicts).toBe(true);
+  });
+
+  it("prioritizes touched independent and linked conflicts stably", () => {
+    const constraints: TemporalConstraint[] = [
+      absoluteDay("p1", "tn:p", 10),
+      absoluteDay("p2", "tn:p", 11),
+      absoluteDay("a1", "tn:a", 10),
+      absoluteDay("a2", "tn:a", 11),
+      {
+        id: "link",
+        kind: "relative-offset" as const,
+        left: { nodeId: "tn:b", endpoint: "point" as const },
+        right: { nodeId: "tn:a", endpoint: "point" as const },
+        offset: {
+          min: 0,
+          max: 0,
+          unit: "day" as const,
+          arithmetic: "fixed" as const,
+        },
+        authority: "explicit-story-text" as const,
+        strictness: "hard" as const,
+        sourceIds: ["obs:link"],
+        fingerprint,
+      },
+      absoluteDay("z1", "tn:b", 20),
+      absoluteDay("z2", "tn:b", 21),
+    ];
+    const result = solveTemporalGraph(
+      graph([node("tn:p"), node("tn:a"), node("tn:b")], constraints),
+      { recentlyTouchedConstraintIds: ["p2", "z2"] },
+    );
+    expect(
+      result.conflicts.slice(0, 2).flatMap((conflict) => conflict.nodeIds),
+    ).toEqual(["tn:b", "tn:p"]);
+    expect(result.conflicts[2]?.nodeIds).toEqual(["tn:a"]);
+  });
+
+  it("keeps the base solution and metadata regardless of conflict extraction", () => {
+    const constraints: TemporalConstraint[] = [
+      absoluteDay("a1", "tn:a", 10),
+      absoluteDay("a2", "tn:a", 11),
+      absoluteDay("b", "tn:b", 1),
+      {
+        id: "o",
+        kind: "relative-offset",
+        left: { nodeId: "tn:z", endpoint: "point" },
+        right: { nodeId: "tn:b", endpoint: "point" },
+        offset: { min: 1, max: 1, unit: "day", arithmetic: "fixed" },
+        authority: "explicit-story-text",
+        strictness: "hard",
+        sourceIds: ["obs:o"],
+        fingerprint,
+      },
+      {
+        id: "s",
+        kind: "relative-offset",
+        left: { nodeId: "tn:z", endpoint: "point" },
+        right: { nodeId: "tn:b", endpoint: "point" },
+        offset: { min: 5, max: 5, unit: "day", arithmetic: "fixed" },
+        authority: "model-inferred",
+        strictness: "soft",
+        sourceIds: ["obs:s"],
+        fingerprint,
+      },
+    ];
+    const input = graph(
+      [node("tn:a"), node("tn:b"), node("tn:z")],
+      constraints,
+    );
+    const baseline = solveTemporalGraph(input);
+    const extracted = solveTemporalGraph(input, {
+      recentlyTouchedConstraintIds: ["a2"],
+    });
+    expect(extracted.hardResolution).toEqual(baseline.hardResolution);
+    expect(extracted.suggestedResolution).toEqual(baseline.suggestedResolution);
+    expect(extracted.violatedSoftConstraintIds).toEqual(["s"]);
+    expect(
+      baseline.hardResolution.find((item) => item.nodeId === "tn:a")
+        ?.derivationConstraintIds,
+    ).toEqual(["a1", "a2"]);
+    expect(
+      extracted.hardResolution.find((item) => item.nodeId === "tn:a")
+        ?.derivationConstraintIds,
+    ).toEqual(["a1", "a2"]);
+  });
+
+  it("extracts a three-registration conflict as one conflict", () => {
+    const result = solveTemporalGraph(
+      graph(
+        [node("tn:a")],
+        [
+          absoluteDay("a1", "tn:a", 10),
+          absoluteDay("a2", "tn:a", 11),
+          absoluteDay("a3", "tn:a", 12),
+        ],
+      ),
+      { maxConflictIterations: 1 },
+    );
+    expect(result.conflicts).toHaveLength(1);
+    expect(result.hasMoreConflicts).toBe(false);
+  });
+
+  it("does not report more conflicts at an exact extraction limit", () => {
+    const one = solveTemporalGraph(
+      graph(
+        [node("tn:a")],
+        [absoluteDay("a1", "tn:a", 10), absoluteDay("a2", "tn:a", 11)],
+      ),
+      { maxConflictIterations: 1 },
+    );
+    const defaultLimit = solveTemporalGraph(
+      graph(
+        [node("tn:a")],
+        [absoluteDay("a1", "tn:a", 10), absoluteDay("a2", "tn:a", 11)],
+      ),
+    );
+    expect(one.hasMoreConflicts).toBe(false);
+    expect(defaultLimit.hasMoreConflicts).toBe(false);
+  });
+
+  it("assigns distinct ids to multiple extracted conflicts", () => {
+    const result = solveTemporalGraph(
+      graph(
+        [node("tn:a"), node("tn:b")],
+        [
+          absoluteDay("a1", "tn:a", 10),
+          absoluteDay("a2", "tn:a", 11),
+          absoluteDay("b1", "tn:b", 20),
+          absoluteDay("b2", "tn:b", 21),
+        ],
+      ),
+    );
+    expect(
+      new Set(result.conflicts.map((conflict) => conflict.conflictId)).size,
+    ).toBe(result.conflicts.length);
+  });
+
+  it("signals that conflicts remain when the iteration limit is reached", () => {
+    const nodes = Array.from({ length: 3 }, (_, i) => node(`tn:${i}`));
+    const constraints = nodes.flatMap((item, i) => [
+      absoluteDay(`c${i}-early`, item.id, i * 10),
+      absoluteDay(`c${i}-late`, item.id, i * 10 + 1),
+    ]);
+    const result = solveTemporalGraph(graph(nodes, constraints), {
+      maxConflictIterations: 1,
+    });
+    expect(result.conflicts).toHaveLength(1);
+    expect(result.hasMoreConflicts).toBe(true);
+  });
+
+  it("bounds extraction for an expanded set of 64 conflicts", () => {
+    const nodes = Array.from({ length: 64 }, (_, i) =>
+      node(`tn:expanded-${i}`),
+    );
+    const constraints = nodes.flatMap((item, i) => [
+      absoluteDay(`expanded-${i}-early`, item.id, i * 10),
+      absoluteDay(`expanded-${i}-late`, item.id, i * 10 + 1),
+    ]);
+    const result = solveTemporalGraph(graph(nodes, constraints));
+    expect(result.conflicts).toHaveLength(8);
+    expect(result.hasMoreConflicts).toBe(true);
+  });
+
+  it("stays fast when one conflict sits among many solvable components", () => {
+    const nodes = Array.from({ length: 201 }, (_, i) => node(`tn:solo-${i}`));
+    const constraints = [
+      ...nodes.map((item, i) => absoluteDay(`c-${i}`, item.id, 10)),
+      absoluteDay("c-other", "tn:solo-0", 11),
+    ];
+    const result = solveTemporalGraph(graph(nodes, constraints));
+    expect(result.conflicts.map((c) => [...c.constraintIds])).toEqual([
+      ["c-0", "c-other"],
+    ]);
+    expect(result.hasMoreConflicts).toBe(false);
+  }, 5_000);
+
+  it("bounds conflict extraction for 64 and 256 independent components", () => {
+    for (const count of [64, 256]) {
+      const nodes = Array.from({ length: count }, (_, i) =>
+        node(`tn:independent-${i}`),
+      );
+      const constraints = nodes.flatMap((item, i) => [
+        absoluteDay(`independent-${i}-early`, item.id, i * 10),
+        absoluteDay(`independent-${i}-late`, item.id, i * 10 + 1),
+      ]);
+      const result = solveTemporalGraph(graph(nodes, constraints));
+      expect(result.conflicts).toHaveLength(8);
+      expect(result.hasMoreConflicts).toBe(true);
+      expect(result.conflicts[0]?.nodeIds).toEqual(["tn:independent-0"]);
+    }
+  });
+
+  it("bounds re-solving inside one 512-constraint component", () => {
+    const nodes = Array.from({ length: 256 }, (_, i) => node(`tn:chain-${i}`));
+    const constraints: TemporalConstraint[] = [
+      absoluteDay("chain-start", "tn:chain-0", 0),
+      ...Array.from({ length: 510 }, (_, i) => ({
+        id: `chain-link-${i}`,
+        kind: "relative-offset" as const,
+        left: {
+          nodeId: `tn:chain-${i + 1}` as TemporalNode["id"],
+          endpoint: "point" as const,
+        },
+        right: {
+          nodeId: `tn:chain-${i}` as TemporalNode["id"],
+          endpoint: "point" as const,
+        },
+        offset: {
+          min: 0,
+          max: 0,
+          unit: "day" as const,
+          arithmetic: "fixed" as const,
+        },
+        authority: "explicit-story-text" as const,
+        strictness: "hard" as const,
+        sourceIds: [`obs:chain-${i}`],
+        fingerprint,
+      })),
+      absoluteDay("chain-end", "tn:chain-255", 1),
+    ];
+    const result = solveTemporalGraph(graph(nodes, constraints));
+    expect(result.conflicts).toHaveLength(1);
+    expect(result.hasMoreConflicts).toBe(false);
   });
 
   it("keeps soft constraints out of hardResolution conflicts", () => {

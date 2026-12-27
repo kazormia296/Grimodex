@@ -14,6 +14,11 @@ import { toast } from "sonner";
 import { CodexManagementPanel } from "./CodexManagementPanel";
 import { ReadingsBackfillSection } from "@/features/settings/categories/ReadingsBackfillSection";
 import { useCodexStore } from "./codexStore";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
+import {
+  replaceSummary,
+  summaryText,
+} from "./components/summaryField.testSupport";
 import { listCodexMatchTargets, type CodexEntry } from "./api";
 import {
   clearEntryUnverified,
@@ -26,7 +31,8 @@ import {
   getCurrentWorkspaceIdentity,
   setCurrentWorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
-import { flushAllAutoSaves } from "@/hooks/useAutoSave";
+import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
+import { discardDetachedDrafts } from "@/hooks/detachedDrafts";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { useTabStore } from "@/features/editor/tabStore";
@@ -535,7 +541,9 @@ it.each([
     },
   ]);
   expect(useCodexStore.getState().selectedEntry?.readings).toBe(row.readings);
-  expect(screen.getByTestId("codex-detail-summary")).toHaveValue("主人公");
+  expect(summaryText(screen.getByTestId("codex-detail-summary"))).toBe(
+    "主人公",
+  );
   await userEvent.click(screen.getByTestId("codex-detail-delete"));
   await userEvent.click(confirm());
   expect(
@@ -558,7 +566,9 @@ it("同じ項目の選び直しでは表示中の要約の版で削除を照合�
   row = { ...row, summary: "外の要約", version: 5 };
   await act(() => useCodexStore.getState().loadEntries());
   await userEvent.click(await card());
-  expect(screen.getByTestId("codex-detail-summary")).toHaveValue("主人公");
+  expect(summaryText(screen.getByTestId("codex-detail-summary"))).toBe(
+    "主人公",
+  );
   await userEvent.click(screen.getByTestId("codex-detail-delete"));
   await userEvent.click(confirm());
   expect(invokeMock).toHaveBeenCalledWith("codex_delete", {
@@ -576,12 +586,14 @@ it("開き直した詳細欄の要約と選び直した行を照合する", asyn
   await act(async () => {
     render(<CodexManagementPanel />);
   });
-  expect(screen.getByTestId("codex-detail-summary")).toHaveValue(row.summary);
+  expect(summaryText(screen.getByTestId("codex-detail-summary"))).toBe(
+    row.summary,
+  );
   row = entryRow(NEW_NAME, 6);
   await act(() => useCodexStore.getState().loadEntries());
   expect(await card()).toHaveTextContent("主人公");
   await userEvent.click(await card());
-  expect(screen.getByTestId("codex-detail-summary")).toHaveValue(
+  expect(summaryText(screen.getByTestId("codex-detail-summary"))).toBe(
     "開き直した要約",
   );
   expect(useCodexStore.getState().selectedActionBase?.version).toBe(4);
@@ -606,6 +618,50 @@ it("中央で本文を開いている間の選び直しは選択時の版を保�
   } finally {
     act(() => claim.release());
   }
+});
+
+it("概要のある項目を版の違う行で選び直すと、その版で削除を照合する", async () => {
+  await selectCurrent();
+  row = entryRow("外の名前", 5);
+  await act(() => useCodexStore.getState().loadEntries());
+  await userEvent.click(await card());
+  expect(useCodexStore.getState().selectedActionBase?.version).toBe(5);
+  await userEvent.click(screen.getByTestId("codex-detail-delete"));
+  await userEvent.click(confirm());
+  expect(invokeMock).toHaveBeenCalledWith("codex_delete", {
+    payload: expect.objectContaining({ baseVersion: 5 }),
+  });
+  expect(exists).toBe(false);
+});
+
+it("打った概要がある間の選び直しは、下書きと選択時の版を保つ", async ({
+  onTestFinished,
+}) => {
+  // 保存できなかった下書きは詳細欄が預かるので、次の試験へ持ち越さない。
+  onTestFinished(() => {
+    discardDetachedDrafts(`codex:${ENTRY_ID}:summary`);
+    discardAllAutoSaves();
+  });
+  await selectCurrent();
+  replaceSummary(screen.getByTestId("codex-detail-summary"), "打った概要");
+  row = entryRow("外の名前", 5);
+  await act(() => useCodexStore.getState().loadEntries());
+  await userEvent.click(await card());
+  expect(useCodexStore.getState().selectedActionBase?.version).toBe(4);
+  expect(summaryText(screen.getByTestId("codex-detail-summary"))).toBe(
+    "打った概要",
+  );
+  await act(() => flushAllAutoSaves().catch(() => {}));
+  expect(writes()).toMatchObject([
+    { baseVersion: 4, summary: summaryDocFromPlain("打った概要") },
+  ]);
+  expect(toast.error).toHaveBeenCalledWith(
+    i18next.t("codex.store.editConflict"),
+  );
+  expect(row.summary).toBe("主人公");
+  expect(summaryText(screen.getByTestId("codex-detail-summary"))).toBe(
+    "打った概要",
+  );
 });
 
 it("選び直した未確認の項目を一覧と照合行で再確認する", async () => {
@@ -644,9 +700,7 @@ it("名前の入力中に同じ項目を開く要求では選択時の版を保�
 
 it("要約の保存が返した版で削除を照合する", async () => {
   await selectCurrent();
-  fireEvent.change(screen.getByTestId("codex-detail-summary"), {
-    target: { value: "入力中" },
-  });
+  replaceSummary(screen.getByTestId("codex-detail-summary"), "入力中");
   const invoke = invokeMock.getMockImplementation()!;
   invokeMock.mockImplementation(async (command, args) => {
     const result = await invoke(command, args);
@@ -654,7 +708,9 @@ it("要約の保存が返した版で削除を照合する", async () => {
     return result;
   });
   await act(() => flushAllAutoSaves());
-  expect(writes()).toMatchObject([{ summary: "入力中", baseVersion: 4 }]);
+  expect(writes()).toMatchObject([
+    { summary: summaryDocFromPlain("入力中"), baseVersion: 4 },
+  ]);
   expect(useCodexStore.getState().entries[0].version).toBe(6);
   await userEvent.click(screen.getByTestId("codex-detail-delete"));
   await userEvent.click(confirm());
@@ -704,7 +760,7 @@ it("自分の要約を残して新しい名前と親を表示する", async () =
   render(<CodexManagementPanel />);
   await userEvent.click(await card());
   const summary = screen.getByTestId("codex-detail-summary");
-  fireEvent.change(summary, { target: { value: "自分の要約" } });
+  replaceSummary(summary, "自分の要約");
   row = { ...entryRow("外の名前", 5), parentId: parent.id };
   act(() =>
     useExternalWriteStore.getState().pushConflict({
@@ -717,8 +773,12 @@ it("自分の要約を残して新しい名前と親を表示する", async () =
   );
   await userEvent.click(screen.getByTestId("external-edit-keep"));
   await act(() => flushAllAutoSaves());
-  expect(writes()).toMatchObject([{ baseVersion: 5, summary: "自分の要約" }]);
-  expect(summary).toHaveValue("自分の要約");
+  expect(writes()).toMatchObject([
+    { baseVersion: 5, summary: summaryDocFromPlain("自分の要約") },
+  ]);
+  expect(summaryText(screen.getByTestId("codex-detail-summary"))).toBe(
+    "自分の要約",
+  );
   expect(screen.getByTestId("codex-detail-name")).toHaveValue(row.name);
   await userEvent.click(screen.getByTestId("detail-tab-relations"));
   expect(
@@ -775,14 +835,12 @@ it.each([
   await selectCurrent();
   if (field === "notes")
     await userEvent.click(screen.getByTestId("detail-tab-research"));
-  fireEvent.change(
-    screen.getByTestId(
-      field === "summary" ? "codex-detail-summary" : "draft-editor",
-    ),
-    {
+  if (field === "summary")
+    replaceSummary(screen.getByTestId("codex-detail-summary"), "編集");
+  else
+    fireEvent.change(screen.getByTestId("draft-editor"), {
       target: { value: "編集" },
-    },
-  );
+    });
   if (action === "改名") startRename();
   else if (action === "削除")
     fireEvent.click(screen.getByTestId("codex-detail-delete"));
@@ -798,7 +856,12 @@ it.each([
   }
   expect(writes()).toEqual([]);
   await act(() => flushAllAutoSaves());
-  expect(writes()).toMatchObject([{ baseVersion: 4, [field]: "編集" }]);
+  expect(writes()).toMatchObject([
+    {
+      baseVersion: 4,
+      [field]: field === "summary" ? summaryDocFromPlain("編集") : "編集",
+    },
+  ]);
   if (action === "削除") {
     await userEvent.click(confirm());
     expect(invokeMock).toHaveBeenCalledWith("codex_delete", {
@@ -821,9 +884,7 @@ it.each([
 
 it("要約と本文を続けて保存した後の外部更新は改名時に競合を知らせる", async () => {
   await selectCurrent();
-  fireEvent.change(screen.getByTestId("codex-detail-summary"), {
-    target: { value: "要約" },
-  });
+  replaceSummary(screen.getByTestId("codex-detail-summary"), "要約");
   fireEvent.change(screen.getByTestId("draft-editor"), {
     target: { value: "本文" },
   });

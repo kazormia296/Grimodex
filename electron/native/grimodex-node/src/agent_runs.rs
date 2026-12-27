@@ -13,6 +13,7 @@ use grimodex_db::agent_runs::{
     RunRoute, RunStart, RunState, RunStatus, TerminalOutcome, ToolCallUpdate, ToolCommitEvidence,
     UnfinishedRun,
 };
+use grimodex_db::mastra_memory::{message_write_with_owner, MessageWriteCommand};
 use grimodex_db::Database;
 use napi::{Env, JsObject, Result};
 use napi_derive::napi;
@@ -580,6 +581,8 @@ struct RecoverFinalizingPayload {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RunStateWire {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    message_cleanup_incomplete: bool,
     run_id: String,
     version: i64,
     status: String,
@@ -591,6 +594,7 @@ impl From<RunState> for RunStateWire {
             run_id: state.run_id,
             version: state.version,
             status: state.status,
+            message_cleanup_incomplete: state.message_cleanup_incomplete,
         }
     }
 }
@@ -634,9 +638,18 @@ struct PendingApprovalWire {
 #[serde(remote = "RecoveryOutcome", tag = "outcome", rename_all = "snake_case")]
 enum RecoveryOutcomeWire {
     Interrupted,
-    Finalized { status: String },
+    Finalized {
+        status: String,
+        #[serde(
+            rename = "messageCleanupIncomplete",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        message_cleanup_incomplete: bool,
+    },
     NeedsStopMessageReplay,
-    Skipped { reason: &'static str },
+    Skipped {
+        reason: &'static str,
+    },
 }
 
 #[derive(Serialize)]
@@ -772,6 +785,33 @@ fn step_payload<T: DeserializeOwned + Serialize>(payload: Value) -> anyhow::Resu
 
 #[napi]
 impl Backend {
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_message_write(&self, env: Env, payload: Value) -> Result<JsObject> {
+        let state = Arc::clone(&self.state);
+        env.spawn_future(pending_memory_work(
+            &self.state,
+            move || from_wire("payload", payload),
+            move |workspace, request| {
+                let owner = match &request {
+                    MessageWriteCommand::Save {
+                        run_id: Some(_), ..
+                    } => WorkspaceOwner::current(&state.agent_run_owner, workspace.path())?,
+                    _ => None,
+                };
+                let result = message_write_with_owner(
+                    workspace.db(),
+                    request,
+                    owner.as_ref().map(|owner| owner.id.as_str()),
+                )?;
+                if let Some(count) = result.get("refusedNewMessages").and_then(Value::as_u64) {
+                    eprintln!("Mastra memory: refused new messages: {count}");
+                }
+                Ok(result)
+            },
+        ))
+    }
+
     #[napi(ts_return_type = "Promise<string>")]
     pub fn memory_step_open(&self, env: Env, payload: Value) -> Result<JsObject> {
         self.agent_run_operation(env, payload, |db, owner, input| {
@@ -908,13 +948,15 @@ impl Backend {
                 input.min_activity_age_secs,
             )?;
             Ok(match result.outcome {
-                RecoveryOutcome::Finalized { status } => {
-                    FinishFinalizingWire::Finished(RunStateWire {
-                        run_id: result.run_id,
-                        version: result.version,
-                        status,
-                    })
-                }
+                RecoveryOutcome::Finalized {
+                    status,
+                    message_cleanup_incomplete,
+                } => FinishFinalizingWire::Finished(RunStateWire {
+                    run_id: result.run_id,
+                    version: result.version,
+                    status,
+                    message_cleanup_incomplete,
+                }),
                 _ => FinishFinalizingWire::Recovery(result.into()),
             })
         })
@@ -1270,7 +1312,11 @@ impl Backend {
         ts_args_type = "payload: { runId: string; executionId: string; toolCallId: string }",
         ts_return_type = "Promise<'committed' | 'not_found' | 'unknown'>"
     )]
-    pub fn agent_run_read_tool_commit_evidence(&self, env: Env, payload: Value) -> Result<JsObject> {
+    pub fn agent_run_read_tool_commit_evidence(
+        &self,
+        env: Env,
+        payload: Value,
+    ) -> Result<JsObject> {
         let state = Arc::clone(&self.state);
         let work = pending_workspace_work(
             &self.state,
@@ -1281,7 +1327,8 @@ impl Backend {
                 from_wire::<ReadToolCommitEvidencePayload>("payload", payload)
             },
             move |workspace, input| {
-                let Some(owner) = WorkspaceOwner::current(&state.agent_run_owner, workspace.path())?
+                let Some(owner) =
+                    WorkspaceOwner::current(&state.agent_run_owner, workspace.path())?
                 else {
                     return Ok(ToolCommitEvidence::Unknown);
                 };
@@ -1295,7 +1342,11 @@ impl Backend {
             },
         );
         env.spawn_future(async move {
-            Ok(work.await.unwrap_or(ToolCommitEvidence::Unknown).as_str().to_owned())
+            Ok(work
+                .await
+                .unwrap_or(ToolCommitEvidence::Unknown)
+                .as_str()
+                .to_owned())
         })
     }
 
