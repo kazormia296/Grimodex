@@ -411,7 +411,10 @@ describe("非制限の run（AI に渡る payload の固定）", () => {
         ] as CodexEntryPhase[],
       },
       sceneTimeIndex: {
-        readingOrder: new Map([["s1", 0], ["s2", 1]]),
+        readingOrder: new Map([
+          ["s1", 0],
+          ["s2", 1],
+        ]),
         explicitStoryOrder: new Map(),
         inheritedStoryOrder: new Map(),
         liveSceneCount: 2,
@@ -422,27 +425,47 @@ describe("非制限の run（AI に渡る payload の固定）", () => {
     });
     vi.mocked(getBaseline).mockResolvedValue({
       ...baseSnap,
-      phases: [{
-        phaseId: "p1", label: "前段", summary: "古い要約",
-        contentPlain: "古い説明", details: [],
-      }],
+      phases: [
+        {
+          phaseId: "p1",
+          label: "前段",
+          summary: "古い要約",
+          contentPlain: "古い説明",
+          details: [],
+        },
+      ],
     });
-    vi.mocked(buildCodexSnapshot).mockResolvedValue(built({
-      snapshot: {
-        ...baseSnap,
-        phases: [{
-          phaseId: "p1", label: "前段", summary: "前段の要約",
-          contentPlain: "前段の説明", details: [],
-        }],
-      },
-    }));
+    vi.mocked(buildCodexSnapshot).mockResolvedValue(
+      built({
+        snapshot: {
+          ...baseSnap,
+          phases: [
+            {
+              phaseId: "p1",
+              label: "前段",
+              summary: "前段の要約",
+              contentPlain: "前段の説明",
+              details: [],
+            },
+          ],
+        },
+      }),
+    );
 
     await runImpactReview("e1");
 
-    expect(JSON.parse(requestOf().scenes.find((scene) => scene.scene_id === "s2")!.codex_payload_json).changes).toEqual([
+    expect(
+      JSON.parse(
+        requestOf().scenes.find((scene) => scene.scene_id === "s2")!
+          .codex_payload_json,
+      ).changes,
+    ).toEqual([
       {
-        field: "phase_content", name: null, phase: "前段",
-        old: "古い説明", new: "前段の説明",
+        field: "phase_content",
+        name: null,
+        phase: "前段",
+        old: "古い説明",
+        new: "前段の説明",
       },
     ]);
   });
@@ -451,15 +474,28 @@ describe("非制限の run（AI に渡る payload の固定）", () => {
     usePhaseStore.setState({
       phasesByEntry: {
         e1: [
-          { id: "p1", entryId: "e1", anchorNodeId: "s1", createdAt: "2026-01-01T00:00:00Z" },
-          { id: "p2", entryId: "e1", anchorNodeId: "s2", createdAt: "2026-01-02T00:00:00Z" },
+          {
+            id: "p1",
+            entryId: "e1",
+            anchorNodeId: "s1",
+            createdAt: "2026-01-01T00:00:00Z",
+          },
+          {
+            id: "p2",
+            entryId: "e1",
+            anchorNodeId: "s2",
+            createdAt: "2026-01-02T00:00:00Z",
+          },
         ] as CodexEntryPhase[],
       },
       detailOverrides: {
         p2: [{ phaseId: "p2", definitionId: "def-年齢", value: "" }],
       },
       sceneTimeIndex: {
-        readingOrder: new Map([["s1", 0], ["s2", 1]]),
+        readingOrder: new Map([
+          ["s1", 0],
+          ["s2", 1],
+        ]),
         explicitStoryOrder: new Map(),
         inheritedStoryOrder: new Map(),
         liveSceneCount: 2,
@@ -470,20 +506,36 @@ describe("非制限の run（AI に渡る payload の固定）", () => {
     });
     vi.mocked(getBaseline).mockResolvedValue({
       ...baseSnap,
-      phases: [{
-        phaseId: "p1", label: "前段", summary: null, contentPlain: null,
-        details: [{ definitionId: "def-年齢", name: "年齢", value: "古い値" }],
-      }],
+      phases: [
+        {
+          phaseId: "p1",
+          label: "前段",
+          summary: null,
+          contentPlain: null,
+          details: [
+            { definitionId: "def-年齢", name: "年齢", value: "古い値" },
+          ],
+        },
+      ],
     });
-    vi.mocked(buildCodexSnapshot).mockResolvedValue(built({
-      snapshot: {
-        ...baseSnap,
-        phases: [{
-          phaseId: "p1", label: "前段", summary: null, contentPlain: null,
-          details: [{ definitionId: "def-年齢", name: "年齢", value: "新しい値" }],
-        }],
-      },
-    }));
+    vi.mocked(buildCodexSnapshot).mockResolvedValue(
+      built({
+        snapshot: {
+          ...baseSnap,
+          phases: [
+            {
+              phaseId: "p1",
+              label: "前段",
+              summary: null,
+              contentPlain: null,
+              details: [
+                { definitionId: "def-年齢", name: "年齢", value: "新しい値" },
+              ],
+            },
+          ],
+        },
+      }),
+    );
 
     await runImpactReview("e1");
 
@@ -495,19 +547,28 @@ describe("非制限の run（AI に渡る payload の固定）", () => {
       phasesByEntry: {
         e1: [
           {
-            id: "p1", entryId: "e1", anchorNodeId: "s1",
-            summaryOverride: "前段の要約", contentOverride: "前段の説明",
+            id: "p1",
+            entryId: "e1",
+            anchorNodeId: "s1",
+            summaryOverride: "前段の要約",
+            contentOverride: "前段の説明",
             createdAt: "2026-01-01T00:00:00Z",
           },
           {
-            id: "p2", entryId: "e1", anchorNodeId: "s2",
-            summaryOverride: "後段の要約", contentOverride: null,
+            id: "p2",
+            entryId: "e1",
+            anchorNodeId: "s2",
+            summaryOverride: "後段の要約",
+            contentOverride: null,
             createdAt: "2026-01-02T00:00:00Z",
           },
         ] as CodexEntryPhase[],
       },
       sceneTimeIndex: {
-        readingOrder: new Map([["s1", 0], ["s2", 1]]),
+        readingOrder: new Map([
+          ["s1", 0],
+          ["s2", 1],
+        ]),
         explicitStoryOrder: new Map(),
         inheritedStoryOrder: new Map(),
         liveSceneCount: 2,
@@ -518,37 +579,61 @@ describe("非制限の run（AI に渡る payload の固定）", () => {
     });
     vi.mocked(getBaseline).mockResolvedValue({
       ...baseSnap,
-      phases: [{
-        phaseId: "p1", label: "前段", summary: "古い要約",
-        contentPlain: "古い説明", details: [],
-      }],
+      phases: [
+        {
+          phaseId: "p1",
+          label: "前段",
+          summary: "古い要約",
+          contentPlain: "古い説明",
+          details: [],
+        },
+      ],
     });
-    vi.mocked(buildCodexSnapshot).mockResolvedValue(built({
-      snapshot: {
-        ...baseSnap,
-        phases: [
-          {
-            phaseId: "p1", label: "前段", summary: "前段の要約",
-            contentPlain: "前段の説明", details: [],
-          },
-          {
-            phaseId: "p2", label: "後段", summary: "後段の要約",
-            contentPlain: null, details: [],
-          },
-        ],
-      },
-    }));
+    vi.mocked(buildCodexSnapshot).mockResolvedValue(
+      built({
+        snapshot: {
+          ...baseSnap,
+          phases: [
+            {
+              phaseId: "p1",
+              label: "前段",
+              summary: "前段の要約",
+              contentPlain: "前段の説明",
+              details: [],
+            },
+            {
+              phaseId: "p2",
+              label: "後段",
+              summary: "後段の要約",
+              contentPlain: null,
+              details: [],
+            },
+          ],
+        },
+      }),
+    );
 
     await runImpactReview("e1");
 
-    expect(JSON.parse(requestOf().scenes.find((scene) => scene.scene_id === "s2")!.codex_payload_json).changes).toEqual([
+    expect(
+      JSON.parse(
+        requestOf().scenes.find((scene) => scene.scene_id === "s2")!
+          .codex_payload_json,
+      ).changes,
+    ).toEqual([
       {
-        field: "phase_content", name: null, phase: "前段",
-        old: "古い説明", new: "前段の説明",
+        field: "phase_content",
+        name: null,
+        phase: "前段",
+        old: "古い説明",
+        new: "前段の説明",
       },
       {
-        field: "phase_summary", name: null, phase: "後段",
-        old: "", new: "後段の要約",
+        field: "phase_summary",
+        name: null,
+        phase: "後段",
+        old: "",
+        new: "後段の要約",
       },
     ]);
   });
