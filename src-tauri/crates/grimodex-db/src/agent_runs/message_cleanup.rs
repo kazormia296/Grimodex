@@ -154,6 +154,7 @@ impl MemoryRun {
         let mut protected = HashSet::new();
         while let Some(row) = rows.next()? {
             let Some(ids) = written_message_ids(tx, &row.get::<_, String>(0)?) else {
+                ensure!(!tx.is_autocommit(), "AGENT_RUN_CLEANUP_TRANSACTION_ENDED");
                 return Ok(None);
             };
             protected.extend(ids);

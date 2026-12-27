@@ -169,28 +169,47 @@ fn 読めない控えの再試行は起点の返答もほかの空行も残す()
     assert_eq!(rows(&db, empty), "[]");
 }
 
-fn fail_checkpoint_read(db: &Database, code: i32) {
+fn fail_checkpoint_read(db: &Database, target: &'static str, code: i32) {
     use rusqlite::{ffi, functions::FunctionFlags, Error};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let conn = db.lock().unwrap();
-    // 控えの SELECT だけが読む列で SQLite にエラーを返す。書き込み先は通常の表のまま。
+    // UPDATE も仮想列を評価するため、仕掛けの確認と直後の控えの読み取りだけを失敗させる。
+    let reads = AtomicUsize::new(0);
     conn.create_scalar_function(
         "fail_read",
-        1,
+        2,
         FunctionFlags::SQLITE_UTF8
             | FunctionFlags::SQLITE_DETERMINISTIC
             | FunctionFlags::SQLITE_INNOCUOUS,
-        move |_| Err::<String, _>(Error::SqliteFailure(ffi::Error::new(code), None)),
+        move |ctx| {
+            if ctx.get::<String>(0)? == target && reads.fetch_add(1, Ordering::Relaxed) < 2 {
+                return Err(Error::SqliteFailure(ffi::Error::new(code), None));
+            }
+            ctx.get::<String>(1)
+        },
     )
     .unwrap();
     conn.execute_batch(
         "ALTER TABLE agent_runs RENAME COLUMN turn_id TO stored_turn;
-        ALTER TABLE agent_runs ADD COLUMN turn_id TEXT AS (fail_read(stored_turn)) VIRTUAL;",
+        ALTER TABLE agent_runs ADD COLUMN turn_id TEXT AS (fail_read(run_id,stored_turn)) VIRTUAL;",
     )
     .unwrap();
     let error = conn
-        .query_row("SELECT turn_id FROM agent_runs", [], |_| Ok(()))
+        .query_row(
+            "SELECT turn_id FROM agent_runs WHERE run_id=?1",
+            [target],
+            |_| Ok(()),
+        )
         .unwrap_err();
     assert_eq!(error.sqlite_error().unwrap().extended_code, code);
+}
+
+fn cleanup_state(db: &Database) -> String {
+    scalar(
+        db,
+        "SELECT json_group_array(json_array(run_id,turn_id,status,terminal_reason,version,updated_at,
+         checkpoint,checkpoint_step,checkpoint_digest) ORDER BY run_id) FROM agent_runs",
+    )
 }
 
 #[test]
@@ -214,22 +233,32 @@ fn 控えの読み取りで取引が終了したら再試行も専用の破棄�
             if retry {
                 execute(&db, "UPDATE agent_runs SET status='discarded',terminal_reason='discarded_by_author'");
             }
-            let state = || {
-                scalar::<String>(&db,
-                "SELECT json_array(status,version,updated_at,checkpoint,checkpoint_step,checkpoint_digest)
-                 FROM agent_runs")
-            };
-            let before = state();
-            fail_checkpoint_read(&db, code);
+            let before = cleanup_state(&db);
+            fail_checkpoint_read(&db, "m", code);
             let error = if retry {
                 immediate(&db, runs::retry_discarded).unwrap_err()
             } else {
                 runs::discard_run_reply_only(&db, run().run_id, "owner", 1).unwrap_err()
             };
             assert_ne!(rows(&db, "id='new'"), "[]");
-            assert_eq!(state(), before);
+            assert_eq!(cleanup_state(&db), before);
             assert_eq!(error.to_string(), "AGENT_RUN_CLEANUP_TRANSACTION_ENDED");
         }
+    }
+}
+
+#[test]
+fn 別の回の控えの読み取りで取引が終了したら破棄を記録しない() {
+    for code in [rusqlite::ffi::SQLITE_IOERR, rusqlite::ffi::SQLITE_NOMEM] {
+        let db = with_second_run("running", false);
+        let before = cleanup_state(&db);
+        let messages = rows(&db, "1");
+        fail_checkpoint_read(&db, "second", code);
+        let error = discard(&db, false).unwrap_err();
+        // COMMIT の失敗だけでは、取引の外で破棄と控えの消去が確定した場合と区別できない。
+        assert_eq!(cleanup_state(&db), before);
+        assert_eq!(rows(&db, "1"), messages);
+        assert_eq!(error.to_string(), "AGENT_RUN_CLEANUP_TRANSACTION_ENDED");
     }
 }
 
