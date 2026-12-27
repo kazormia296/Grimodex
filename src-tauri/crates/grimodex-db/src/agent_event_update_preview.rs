@@ -369,6 +369,62 @@ mod tests {
         assert_eq!(event_update_state(&db, "author"), before);
     }
 
+    fn mixed_update() -> (Database, AgentEventUpdatePayload, AgentEventUpdateApproval) {
+        let db = fixture();
+        seed(
+            &db,
+            "UPDATE narrative_field_authority SET owner_kind = 'human'
+             WHERE entity_id = 'ai' AND field_path = '/title'",
+        );
+        let before = event_update_state(&db, "ai");
+        let patch = json!({"title": "New title", "note": "New note", "baseVersion": 3});
+        let result = agent_event_update_preview_gated(
+            &db,
+            json!({"projectId": "p", "eventId": "ai", "payload": patch}),
+            true,
+        );
+        let preview = serde_json::to_value(result).expect("preview");
+        assert_eq!(preview["updateApprovalEnabled"], true);
+        assert_eq!(preview["approvalFields"], fields_for("ai", &["/title"]));
+        assert_eq!(event_update_state(&db, "ai"), before);
+        (db, writer_payload("ai", 3, patch), approval("ai", &preview))
+    }
+
+    #[test]
+    fn open_gate_mixed_update_changes_neither_field_nor_version_without_approval() {
+        let (db, mut payload, approved) = mixed_update();
+        let before = event_update_state(&db, "ai");
+        let error = write_event_update_for_preview_test(&db, payload.clone(), "preview-test", true)
+            .expect_err("the author's title requires approval");
+        assert!(error.to_string().contains("touches a human-owned field"));
+        assert_eq!(event_update_state(&db, "ai"), before);
+
+        payload.human_approval = Some(approved);
+        write_event_update_for_preview_test(&db, payload, "preview-test", true)
+            .expect("approve both changes together");
+        let after = event_update_state(&db, "ai").0;
+        assert_eq!(after["eventData"]["title"], "New title");
+        assert_eq!(after["eventData"]["note"], "New note");
+        assert_eq!(after["eventData"]["version"], 4);
+    }
+
+    #[test]
+    fn open_gate_mixed_update_preserves_author_edits_after_approval() {
+        for edit in [
+            "UPDATE events SET title = 'Edited', version = version + 1 WHERE id = 'ai'",
+            "UPDATE events SET title = 'Edited' WHERE id = 'ai'",
+        ] {
+            let (db, mut payload, approved) = mixed_update();
+            payload.human_approval = Some(approved);
+            seed(&db, edit);
+            let edited = event_update_state(&db, "ai");
+            let error = write_event_update_for_preview_test(&db, payload, "preview-test", true)
+                .expect_err("approval predates the author's edit");
+            assert!(error.to_string().contains("NEX_APPROVAL_STALE"), "{error}");
+            assert_eq!(event_update_state(&db, "ai"), edited);
+        }
+    }
+
     fn fields_for(event: &str, paths: &[&str]) -> Value {
         json!(paths
             .iter()

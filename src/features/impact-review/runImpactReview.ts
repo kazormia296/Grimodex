@@ -37,11 +37,16 @@ import {
 import { buildCodexSnapshot, type CodexSnapshotResult } from "./snapshot";
 import { getBaseline, saveBaseline } from "./baseline";
 import { narrowCandidateScenes, type SceneCandidate } from "./narrowing";
+import {
+  listDetailOverridesByPhaseIds,
+  listPhasesByEntry,
+} from "@/features/codex/phaseApi";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import {
   readAiPhaseModeValue,
   resolveAiPhaseMode,
 } from "@/features/codex/context/aiPhaseResolution";
+import { resolveApplicablePhases } from "@/features/codex/context/resolveApplicablePhases";
 import {
   filterImpactReferenceDetails,
   resolveVisibleImpactReferences,
@@ -160,10 +165,114 @@ function changesForAi(
     const phaseId = phaseSummaryIds.get(change);
     const unreadable =
       (change.field === "summary" && built.summaryUnreadable) ||
-      (phaseId !== undefined && built.unreadablePhaseSummaryIds.has(phaseId));
+      (change.field === "phase_summary" &&
+        phaseId !== undefined &&
+        built.unreadablePhaseSummaryIds.has(phaseId));
     return unreadable
       ? { ...change, old: change.old && mark, new: change.new && mark }
       : change;
+  });
+}
+
+async function payloadsForScenes(
+  scenes: readonly { scene_id: string; scene_text: string }[],
+  entryId: string,
+  entryName: string,
+  entryType: string,
+  changeId: string,
+  changes: ImpactChange[],
+  phaseIdsByChange: ReadonlyMap<ImpactChange, string>,
+  built: CodexSnapshotResult,
+  lang: string,
+): Promise<ImpactScenePayload[]> {
+  const phases = await listPhasesByEntry(entryId);
+  const detailOverrides = await listDetailOverridesByPhaseIds(
+    phases.map((phase) => phase.id),
+  );
+  const detailOverridePhaseIds = new Map<string, Set<string>>();
+  for (const override of detailOverrides) {
+    if (override.value === undefined) continue;
+    const definitions =
+      detailOverridePhaseIds.get(override.phaseId) ?? new Set();
+    definitions.add(override.definitionId);
+    detailOverridePhaseIds.set(override.phaseId, definitions);
+  }
+  const state = usePhaseStore.getState();
+  const mode = resolveAiPhaseMode(readAiPhaseModeValue(state));
+  const existingPhaseIds = new Set(phases.map((phase) => phase.id));
+  const positionedPhaseIds = new Set(
+    phases
+      .filter(
+        (phase) =>
+          phase.anchorNodeId !== null &&
+          state.sceneTimeIndex.readingOrder.has(phase.anchorNodeId),
+      )
+      .map((phase) => phase.id),
+  );
+  return scenes.flatMap((scene) => {
+    const applicablePhases =
+      mode.kind === "resolved"
+        ? resolveApplicablePhases({
+            phases,
+            index: state.sceneTimeIndex,
+            mode: mode.mode,
+            anchor: { kind: "scene", sceneId: scene.scene_id },
+          }).applicablePhases
+        : [];
+    const applicableIds = new Set([
+      ...applicablePhases.map((phase) => phase.id),
+      ...(mode.kind === "resolved"
+        ? phases
+            .filter((phase) => phase.anchorNodeId === null)
+            .map((phase) => phase.id)
+        : []),
+    ]);
+    const sceneChanges = changesForAi(
+      changes.filter((change) => {
+        const phaseId = phaseIdsByChange.get(change);
+        const isOverridden = (phase: (typeof applicablePhases)[number]) => {
+          if (change.field === "summary" || change.field === "phase_summary") {
+            return phase.summaryOverride != null;
+          }
+          if (change.field === "content" || change.field === "phase_content") {
+            return phase.contentOverride != null;
+          }
+          const definitionId = [...built.includedDetails].find(
+            ([, name]) => name === change.name,
+          )?.[0];
+          return (
+            definitionId !== undefined &&
+            (detailOverridePhaseIds.get(phase.id)?.has(definitionId) ?? false)
+          );
+        };
+        if (phaseId === undefined) {
+          return !applicablePhases.some(isOverridden);
+        }
+        if (!existingPhaseIds.has(phaseId)) return true;
+        if (!positionedPhaseIds.has(phaseId)) return false;
+        if (!applicableIds.has(phaseId)) return false;
+        const phaseIndex = applicablePhases.findIndex(
+          (phase) => phase.id === phaseId,
+        );
+        return !applicablePhases.slice(phaseIndex + 1).some(isOverridden);
+      }),
+      phaseIdsByChange,
+      built,
+      lang,
+    );
+    if (sceneChanges.length === 0) return [];
+    const payload: ImpactDiffPayload = {
+      change_id: changeId,
+      entry_id: entryId,
+      entry_name: entryName,
+      entry_type: entryType,
+      change_summary: summarizeChanges(sceneChanges),
+      changes: sceneChanges,
+    };
+    return {
+      ...scene,
+      codex_payload_json: JSON.stringify(payload),
+    };
   });
 }
 
@@ -270,6 +379,10 @@ interface ImpactSceneSource {
   scene_text: string;
 }
 
+interface ImpactScenePayload extends ImpactSceneSource {
+  codex_payload_json: string;
+}
+
 async function getCandidateSceneSources(
   projectId: string,
   candidates: SceneCandidate[],
@@ -288,17 +401,19 @@ async function getCandidateSceneSources(
 }
 
 function sameSceneSourceSet(
-  expected: readonly ImpactSceneSource[],
-  actual: readonly ImpactSceneSource[],
+  expected: readonly ImpactScenePayload[],
+  actual: readonly ImpactScenePayload[],
 ): boolean {
   if (expected.length !== actual.length) return false;
-  const actualById = new Map(
-    actual.map((scene) => [scene.scene_id, scene.scene_text]),
-  );
-  if (actualById.size !== actual.length) return false;
-  return expected.every(
-    (scene) => actualById.get(scene.scene_id) === scene.scene_text,
-  );
+  const actualByScene = new Map(actual.map((scene) => [scene.scene_id, scene]));
+  if (actualByScene.size !== actual.length) return false;
+  return expected.every((scene) => {
+    const current = actualByScene.get(scene.scene_id);
+    return (
+      current?.scene_text === scene.scene_text &&
+      current.codex_payload_json === scene.codex_payload_json
+    );
+  });
 }
 
 function baselineIsCurrent(
@@ -330,7 +445,13 @@ interface ImpactInputValidation {
   mentionTerms: string[];
   referenceIds: readonly string[];
   visibleReferences: ReadonlySet<string>;
-  expectedScenes: readonly ImpactSceneSource[];
+  expectedScenes: readonly ImpactScenePayload[];
+  entryName: string;
+  entryType: string;
+  changeId: string;
+  changes: ImpactChange[];
+  phaseIdsByChange: ReadonlyMap<ImpactChange, string>;
+  lang: string;
 }
 
 async function captureValidatedImpactInputs({
@@ -344,6 +465,12 @@ async function captureValidatedImpactInputs({
   referenceIds,
   visibleReferences,
   expectedScenes,
+  entryName,
+  entryType,
+  changeId,
+  changes,
+  phaseIdsByChange,
+  lang,
 }: ImpactInputValidation): Promise<SqliteSourceRevisionGuard | null> {
   // Capture the revision first. The backend (or guarded baseline write) rejects
   // any mutation that races the baseline/candidate/text reads below.
@@ -387,9 +514,20 @@ async function captureValidatedImpactInputs({
     mentionTerms,
     { limit: CANDIDATE_LIMIT },
   );
-  const { sources: latestScenes } = await getCandidateSceneSources(
+  const { sources: latestSceneSources } = await getCandidateSceneSources(
     projectId,
     latestCandidates,
+  );
+  const latestScenes = await payloadsForScenes(
+    latestSceneSources,
+    entryId,
+    entryName,
+    entryType,
+    changeId,
+    changes,
+    phaseIdsByChange,
+    latest,
+    lang,
   );
   return hasKnownPhaseMode() && sameSceneSourceSet(expectedScenes, latestScenes)
     ? latest.sourceRevision
@@ -508,8 +646,7 @@ export async function runImpactReview(
   // a hidden/suppressed Codex body to an AI provider. Do not advance the local
   // baseline here: if the author later exposes the entry, the pending change
   // should still be reviewed.
-  // Impact review is not yet phase-resolved per candidate scene, so the
-  // presence of even one restricted phase also fails closed for the whole run.
+  // Restricted phases still fail closed for the whole run, even though visible changes are resolved per scene.
   const gate = evaluateImpactGate({ contextMode, currentHasRestrictedPhases });
   if (gate.reason !== null || !hasKnownPhaseMode()) {
     return {
@@ -547,6 +684,7 @@ export async function runImpactReview(
     .filter((s) => s.trim() !== "")
     .join("。");
   const mentionTerms = [entryName, ...snapshot.aliases];
+  const lang = getCurrentProjectLanguage();
   const validationContext = {
     entryId,
     projectId,
@@ -557,9 +695,15 @@ export async function runImpactReview(
     mentionTerms,
     referenceIds: filtered.referenceIds,
     visibleReferences: filtered.visibleReferences,
+    entryName,
+    entryType,
+    changeId,
+    changes,
+    phaseIdsByChange: phaseSummaryIds,
+    lang,
   };
   const advanceBaselineIfInputsCurrent = async (
-    expectedScenes: readonly ImpactSceneSource[],
+    expectedScenes: readonly ImpactScenePayload[],
   ): Promise<boolean> => {
     const sourceGuard = await captureValidatedImpactInputs({
       ...validationContext,
@@ -612,24 +756,19 @@ export async function runImpactReview(
     };
   }
 
-  const lang = getCurrentProjectLanguage();
-  const diffPayload: ImpactDiffPayload = {
-    change_id: changeId,
-    entry_id: entryId,
-    entry_name: entryName,
-    entry_type: entryType,
-    change_summary: changeSummary,
-    changes: changesForAi(changes, phaseSummaryIds, built, lang),
-  };
-  const codexPayloadJson = JSON.stringify(diffPayload);
-
   const { sources: sceneSources, archivedSceneIds } =
     await getCandidateSceneSources(projectId, candidates);
-  const scenes = sceneSources.map((scene) => ({
-    scene_id: scene.scene_id,
-    codex_payload_json: codexPayloadJson,
-    scene_text: scene.scene_text,
-  }));
+  const scenes = await payloadsForScenes(
+    sceneSources,
+    entryId,
+    entryName,
+    entryType,
+    changeId,
+    changes,
+    phaseSummaryIds,
+    built,
+    lang,
+  );
 
   if (scenes.length === 0) {
     if (archivedSceneIds.size > 0 || excludedArchivedSceneIds.size > 0) {
@@ -659,7 +798,7 @@ export async function runImpactReview(
     effectType: "impact_review",
     provider: ov.provider,
     endpointId: ov.endpointId,
-    codex: diffPayload,
+    codex: scenes.map((scene) => scene.codex_payload_json),
     scene: scenes.map((s) => normalizeText(s.scene_text)).join("|"),
     scope: `impact:${entryId}:${changeId}`,
   });

@@ -11499,6 +11499,25 @@ impl Backend {
         .await
     }
 
+    /// Read only relation IDs with an unchanged extraction contribution.
+    #[napi]
+    pub async fn codex_relation_extraction_record_ids(
+        &self,
+        project_id: String,
+    ) -> Result<String> {
+        use grimodex_db::narrative_extraction::codex_relation_extraction_record::codex_relation_extraction_record_ids;
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            with_db_state(&state.ws, |db| {
+                let ids = db.with_read_transaction(|conn| {
+                    codex_relation_extraction_record_ids(conn, &project_id)
+                })?;
+                Ok(serde_json::to_string(&ids)?)
+            })
+        })
+        .await
+    }
+
     /// 年表の出来事の取り込み記録と今の出来事を比べる（作者本人の作品内の読み取り、DR-SRA1-S6-9）。
     /// 読み取り取引の中で比べ、書き込みの経路を持たない。結果が無い時は null を返す。
     #[napi]

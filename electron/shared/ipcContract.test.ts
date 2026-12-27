@@ -419,6 +419,10 @@ function fakeBackend(overrides: Partial<NapiBackendLike> = {}): {
       "chronicleEventRecordComparison",
       Promise.resolve("null"),
     ) as never,
+    codexRelationExtractionRecordIds: record(
+      "codexRelationExtractionRecordIds",
+      Promise.resolve("[]"),
+    ) as never,
     chronicleAiEventList: record(
       "chronicleAiEventList",
       Promise.resolve("[]"),
@@ -8294,6 +8298,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "codex_mutate",
       "codex_rebuild_matcher",
       "codex_reindex_all",
+      "codex_relation_extraction_record_ids",
       "codex_rename_apply",
       "codex_rename_undo",
       "codex_semantic_search",
@@ -9583,6 +9588,39 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       ok: false,
       error: `${IPC_BACKEND_UNAVAILABLE_MARKER} native method codexStateHistoryList`,
     });
+    expect(calls).toEqual([]);
+  });
+
+  it("codex_relation_extraction_record_ids は projectId を写像し番号の配列を返す", async () => {
+    const { backend, calls } = fakeBackend();
+    const env = await dispatchInvoke(
+      "codex_relation_extraction_record_ids",
+      { projectId: "p1" },
+      { backend, shell: noShell },
+    );
+    expect(env).toEqual({ ok: true, value: [] });
+    expect(calls).toEqual([
+      { method: "codexRelationExtractionRecordIds", args: ["p1"] },
+    ]);
+  });
+
+  it("codex_relation_extraction_record_ids は不正な projectId と backend 不在を拒否する", async () => {
+    const { backend, calls } = fakeBackend();
+    const invalid = await dispatchInvoke(
+      "codex_relation_extraction_record_ids",
+      { projectId: " " },
+      { backend, shell: noShell },
+    );
+    const unavailable = await dispatchInvoke(
+      "codex_relation_extraction_record_ids",
+      { projectId: "p1" },
+      {
+        backend: { ...backend, codexRelationExtractionRecordIds: undefined },
+        shell: noShell,
+      },
+    );
+    expect(invalid).toMatchObject({ ok: false });
+    expect(unavailable).toMatchObject({ ok: false });
     expect(calls).toEqual([]);
   });
 

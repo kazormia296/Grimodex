@@ -26,6 +26,13 @@ const FEATURE_TRANSLATIONS: ReadonlyArray<{
       ).ensureStateHistoryTranslations(),
   },
   {
+    file: "features/codex/connections/connectionsTranslations.ts",
+    install: async () =>
+      (
+        await import("@/features/codex/connections/connectionsTranslations")
+      ).ensureConnectionsTranslations(),
+  },
+  {
     file: "features/editor/beat/gridBeatWriteNoticeI18n.ts",
     install: async () =>
       (

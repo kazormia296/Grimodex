@@ -23,6 +23,7 @@ mod chronicle_approval_date;
 mod chronicle_duplicate_recheck;
 mod chronicle_event_hints;
 pub mod chronicle_event_origin;
+pub mod codex_relation_extraction_record;
 mod chronicle_operations;
 pub(crate) use chronicle_operations::next_project_event_ordinal;
 mod codex_carryover;
