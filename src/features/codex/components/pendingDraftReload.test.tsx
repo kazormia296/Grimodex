@@ -39,6 +39,7 @@ import {
   type CodexEntryPhase,
 } from "../phaseApi";
 import { usePhaseStore } from "../phaseStore";
+import { attachNativeMutationMetadata } from "@/lib/nativeMutationMetadata";
 import { attachWrittenVersion } from "../writtenVersion";
 import { CodexDetailContent } from "./CodexDetailContent";
 import {
@@ -635,9 +636,9 @@ describe("段階の詳細欄の読み直し", () => {
           ...data,
           version: persistedPhase.version + 1,
         };
-        return attachWrittenVersion(
-          { ...persistedPhase },
-          persistedPhase.version,
+        return attachNativeMutationMetadata(
+          attachWrittenVersion({ ...persistedPhase }, persistedPhase.version),
+          { maintenanceTransactionId: `phase-${persistedPhase.version}` },
         );
       });
     });

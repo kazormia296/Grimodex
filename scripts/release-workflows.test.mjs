@@ -796,7 +796,7 @@ describe("release workflow boundary", () => {
     // rmcp >= 3.9, not excepted.
     assert.deepEqual(
       shared.filter((pkg) => pkg.name === "rmcp").map((pkg) => pkg.version),
-      ["3.9.0"],
+      ["3.17.0"],
     );
     assert.equal(
       native.some((pkg) => pkg.name === "rmcp"),

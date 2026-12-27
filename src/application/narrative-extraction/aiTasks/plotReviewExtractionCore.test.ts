@@ -470,6 +470,23 @@ describe("D4 plot review extraction prep", () => {
     expect(JSON.stringify(promptState.calls)).not.toContain("OUTSIDE-TYPE");
   });
 
+  it("resolves an existing-thread number against the request-local names", async () => {
+    const result = await runReply(
+      [{ ...candidate, existingThreadNo: 1, reviewNote: "理由" }],
+      { existingThreadNames: ["既存スレッド", "別スレッド"] },
+    );
+    expect(result).toMatchObject({
+      candidates: [
+        {
+          existingThreadName: "既存スレッド",
+          reviewNote: "理由",
+          description: "Description",
+          centralConcern: "Concern",
+        },
+      ],
+    });
+  });
+
   it("keeps the parser outcomes and counts the rows that were dropped", async () => {
     expect(await runReply([])).toMatchObject({
       ok: true,
@@ -567,6 +584,15 @@ describe("D4 plot review extraction prep", () => {
         ),
       ).toMatchObject({ ok: true, outcome: "no-candidates" });
     }
+  });
+
+  it("does not send scene thread ids in the prompt", async () => {
+    const d = deps();
+    await runPlotReviewExtractionCore(
+      input({ scenes: [{ ...scene, sceneId: "thread-id-secret" }] }),
+      d as never,
+    );
+    expect(sentInstructions(d.send)[0]).not.toContain("thread-id-secret");
   });
 
   it("loads the English prompts before the recheck and builds the prompt after them", async () => {

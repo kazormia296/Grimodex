@@ -229,7 +229,7 @@ test("the first audit read waits for this path's open to hydrate, and for nothin
   assert.match(source, /harness\.readLifecycleTrace\(page\)/);
   assert.match(
     source,
-    /waitForAuditRows\(harness, gate\.page, workspace,\s*\{\s*marksBaseline,\s*traceBaseline,?\s*\}\)/u,
+    /await waitForAuditRows\(harness, gate\.page, workspace\)/u,
   );
 });
 
@@ -808,26 +808,7 @@ test("the gate run rethrows its own failure when the close fails too", async () 
   assert.deepEqual(timeouts, []);
 });
 
-test("the journey's own open waits for the app's open of this workspace to hydrate, before its baseline", () => {
-  const source = read("electron/scripts/mastra-agent-turn-product-journey.mjs");
-  const wait = source.search(
-    /await waitForStartupOpenHydrated\(\s*harness,\s*gate\.page,\s*workspace,\s*\{\s*report:\s*hydrateSampling,?\s*\}\s*,?\s*\)/u,
-  );
-  const baseline = source.indexOf(
-    "const marksBaseline = await withinProbeBudget(",
-  );
-  const open = source.indexOf(
-    'await invoke("open_workspace", { path: workspace });',
-  );
-  assert.ok(wait > 0);
-  assert.ok(wait < baseline && baseline < open);
-  assert.match(
-    source,
-    /waitForAuditRows\(harness, gate\.page, workspace,\s*\{\s*marksBaseline,\s*traceBaseline,?\s*\}\)/u,
-  );
-});
-
-test("the journey waits for the app's feed start to settle after its open hydrates, and before its open", () => {
+test("the journey waits for the startup open and feed to settle without opening the workspace again", () => {
   const source = read("electron/scripts/mastra-agent-turn-product-journey.mjs");
   const hydrated = source.search(
     /await waitForStartupOpenHydrated\(\s*harness,\s*gate\.page,\s*workspace,\s*\{\s*report:\s*hydrateSampling,?\s*\}\s*,?\s*\)/u,
@@ -835,17 +816,17 @@ test("the journey waits for the app's feed start to settle after its open hydrat
   const settled = source.search(
     /await waitForExternalWriteFeedSettled\(\s*harness,\s*gate\.page,\s*\{\s*report:\s*feedSampling,?\s*\}\s*,?\s*\)/u,
   );
-  const baseline = source.indexOf(
-    "const marksBaseline = await withinProbeBudget(",
+  const audit = source.indexOf(
+    "await waitForAuditRows(harness, gate.page, workspace)",
   );
-  const open = source.indexOf(
-    'await invoke("open_workspace", { path: workspace });',
+  assert.ok(hydrated > 0 && hydrated < settled && settled < audit);
+  assert.doesNotMatch(
+    source,
+    /invoke\(["']open_workspace["'],\s*\{\s*path:\s*workspace\s*\}\)/u,
   );
-  assert.ok(hydrated > 0 && hydrated < settled);
-  assert.ok(settled < baseline && baseline < open);
 });
 
-test("the before-open timing log carries the time since the settle and the wait's sampling counts", () => {
+test("the startup-open timing log carries the time since the settle and the wait's sampling counts", () => {
   const source = read("electron/scripts/mastra-agent-turn-product-journey.mjs");
   assert.match(source, /sinceSettledMs=\$\{sinceSettled\}/u);
   assert.match(source, /samples=\$\{report\.samples\}/u);

@@ -257,6 +257,7 @@ async function exerciseTerminal(
     secrets: { resolveApiKeyForRequest: () => "synthetic" },
     appVersion: "0.0.0-test",
     memoryOwner: new MemoryRuntimeOwner(backend),
+    memoryRunRecorder: { resolveMastraMemoryRun: () => "trusted-run" },
     loadRuntime: async () => ({
       createMastraAgentRuntime: () => ({
         async runTurn(input) {

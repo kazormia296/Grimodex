@@ -75,6 +75,13 @@ export default function InterruptedRunBar() {
         {t("agentRunInterrupt.title")}
       </h3>
       <p className="text-muted-foreground">{t(message)}</p>
+      {run.phase === "not_resumable" &&
+        run.reason?.kind === "not_resumable" &&
+        run.reason.code === "route_unsupported" && (
+          <p className="text-muted-foreground">
+            {t("agentRunInterrupt.rewriteUnavailable")}
+          </p>
+        )}
       {canResume && licenseRestricted && (
         <p id={licenseReasonId} className="text-muted-foreground">
           {t("agentRunInterrupt.reason.license_restricted")}

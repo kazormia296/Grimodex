@@ -48,10 +48,15 @@ vi.mock("../../src/features/chat/contextBuilder", () => ({
   ensureTokenizer: async () => undefined,
   countTokens: (text: string) => text.length,
 }));
-vi.mock("../../src/features/chat/agent/toolTurnCache.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../src/features/chat/agent/toolTurnCache.js")>()),
-  beginAgentToolTurn: () => undefined,
-}));
+vi.mock(
+  "../../src/features/chat/agent/toolTurnCache.js",
+  async (importOriginal) => ({
+    ...(await importOriginal<
+      typeof import("../../src/features/chat/agent/toolTurnCache.js")
+    >()),
+    beginAgentToolTurn: () => undefined,
+  }),
+);
 vi.mock("../shared/mastraAgentTurnWire.js", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("../shared/mastraAgentTurnWire.js")>();
@@ -1098,6 +1103,7 @@ type Recorder = ReturnType<
   typeof import("./agentRunRecorder.js").createAgentRunRecorder
 >;
 const recorded = { kind: "recorded", runId: "test-run" } as const;
+const admittedMemoryRun = { resolveMastraMemoryRun: () => "trusted-run" };
 function recording() {
   const recorder = {
     start: vi.fn<Recorder["start"]>().mockResolvedValue(recorded),
@@ -1263,19 +1269,17 @@ describe("Mastra の回の記録", () => {
   );
 
   it.each([
-    "unrecorded",
+    "write_failed",
     "not_recording",
-    "throw",
     "missing settings",
     "invalid model",
   ] as const)(
     "記録の開始（recorder.start）が成立しない回は読みと応答だけを続ける: %s",
     async (kind) => {
       const { runRecording, recorder } = recording();
-      if (kind === "throw")
-        recorder.start.mockRejectedValue(new Error("unavailable"));
-      if (kind === "not_recording" || kind === "unrecorded")
-        recorder.start.mockResolvedValue({ kind });
+      if (kind === "write_failed")
+        recorder.start.mockResolvedValue({ kind: "unrecorded", cause: kind });
+      if (kind === "not_recording") recorder.start.mockResolvedValue({ kind });
       const h = writes(
         runRecording,
         kind === "missing settings" ? { getSettings: () => "null" } : {},
@@ -1292,6 +1296,450 @@ describe("Mastra の回の記録", () => {
       expect(recorder.recordResponse).not.toHaveBeenCalled();
     },
   );
+
+  function busyRecording(row: unknown, driving = false) {
+    const { runRecording, recorder } = recording();
+    recorder.start.mockResolvedValue({
+      kind: "unrecorded",
+      cause: "conversation_busy",
+    });
+    const read = vi.fn(async () => JSON.stringify(row));
+    const isCurrent = vi.fn(() => true);
+    Object.assign(recorder, {
+      openInterruptedRun: () => ({ read, isCurrent, isDriving: () => driving }),
+    });
+    return { runRecording, recorder, read, isCurrent };
+  }
+
+  const prior = {
+    runId: "prior",
+    version: 1,
+    projectId: PROJECT_ID,
+    chatSessionId: startRequest(TURN_A).chatSessionId,
+    ownedByCaller: true,
+    status: "interrupted",
+  };
+
+  it.each([
+    ["running", false, true],
+    ["finalizing", false, false],
+    ["interrupted", true, true],
+    ["interrupted", true, false],
+    ["waiting_user", true, true],
+    ["waiting_approval", false, false],
+  ] as const)(
+    "動いていない %s（現所有者: %s、記憶あり: %s）は履歴と読み取りの道具だけで続ける",
+    async (status, ownedByCaller, memory) => {
+      const { runRecording, recorder, read } = busyRecording({
+        ...prior,
+        status,
+        ownedByCaller,
+      });
+      const h = writes(runRecording, {
+        ...(memory && {
+          memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
+          memoryRunRecorder: Object.assign(recorder, {
+            resolveMastraMemoryRun: () => undefined,
+          }),
+        }),
+        sessionPlanToolsOpen: true,
+        responses: [tools(readName)],
+        runTurn: async (input) => {
+          expect(input.memory).toBeUndefined();
+          if (memory) {
+            expect(input.bindings?.map(({ name }) => name)).toEqual([readName]);
+            expect(input.toolDefinitions?.map(({ name }) => name)).toEqual([
+              readName,
+            ]);
+          }
+          await driveCoreReadOwnerLoop(input);
+          expect(input.isToolDeclared?.(writeName)).toBe(false);
+        },
+      });
+      const request = startRequest(TURN_A, {
+        tools: [writeName, readName, "ask_user"],
+        loop: { ...h.request.loop, contextWindow: 32000 },
+        messages: [
+          { role: "system", content: "You write." },
+          { role: "user", content: "First." },
+          { role: "assistant", content: "Earlier." },
+          { role: "user", content: "Continue." },
+        ],
+      });
+      const result = completed(
+        await h.owner.start(h.newContext().context, request),
+      );
+      expect(result.loopResult?.finalText).toBe("ok");
+      expect(h.sends).toHaveLength(2);
+      expect(h.sends[0]!.args.messages).toEqual(request.messages);
+      for (const { args } of h.sends)
+        expect(args.tools.map(({ name }) => name)).toEqual([readName]);
+      const audits = h.appended
+        .flatMap(({ events }) => events)
+        .filter(({ eventType }) => eventType === "request.prepared");
+      expect(audits).toHaveLength(2);
+      expect(JSON.stringify(audits)).toContain(readName);
+      expect(JSON.stringify(audits)).not.toContain(writeName);
+      expect(h.read).toHaveBeenCalledOnce();
+      expect(h.issue).not.toHaveBeenCalled();
+      expect(h.write).not.toHaveBeenCalled();
+      expect(recorder.start).toHaveBeenCalledOnce();
+      expect(recorder.recordResponse).not.toHaveBeenCalled();
+      expect(
+        registry.isMastraRunRegistered(recorder.start.mock.calls[0]![0]),
+      ).toBe(false);
+      expect(read).toHaveBeenCalledExactlyOnceWith(
+        "agentRunGetUnfinishedForSession",
+        {
+          chatSessionId: prior.chatSessionId,
+        },
+      );
+    },
+  );
+
+  it("画面が受け取れない読取専用の応答を保存待ちにしない", async () => {
+    const { runRecording } = busyRecording(prior);
+    const h = writes(runRecording, {
+      responses: [responseWith("end_turn", "reply", [], { cost: -1 })],
+    });
+    const { context, sender } = h.newContext(35);
+    await expect(h.owner.start(context, h.request)).rejects.toThrow(
+      "MASTRA_AGENT_TURN_FAILED",
+    );
+    expect(
+      registry.isMastraRunSaving({ senderId: sender.id, operationId: TURN_A }),
+    ).toBe(false);
+    const next = startRequest(uuid(), { chatSessionId: prior.chatSessionId });
+    completed(await h.owner.start(h.newContext(36).context, next));
+    expect(h.sends).toHaveLength(2);
+  });
+
+  it.each(["destroyed", "workspace"])(
+    "読取専用の返却後も保存中は別窓を止め、%s で元の回に触れずに外す",
+    async (cause) => {
+      const { runRecording, recorder } = busyRecording(prior);
+      const h = harness({ runRecording });
+      const { context, sender, identity } = h.newContext(31);
+      completed(await h.owner.start(context, startRequest(TURN_A)));
+      const other = h.newContext(32);
+      const next = startRequest(uuid(), { chatSessionId: prior.chatSessionId });
+      await expect(h.owner.start(other.context, next)).rejects.toThrow(
+        "MASTRA_AGENT_TURN_FAILED",
+      );
+      expect(recorder.start).toHaveBeenCalledOnce();
+      expect(h.sends).toHaveLength(1);
+      if (cause === "workspace") {
+        h.issued.delete(identity);
+        h.owner.handleBackendEvent("workspace:opened", {});
+      } else sender.emit("destroyed");
+      expect(sender.eventNames()).toEqual([]);
+      completed(await h.owner.start(other.context, next));
+      expect(h.sends).toHaveLength(2);
+      expect(recorder.interrupt).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["interrupted", "running", "none"])(
+    "書込み道具だけで上限超過する時は残りを照合できた会話だけ読み取りで送る: %s",
+    async (status) => {
+      const { runRecording, recorder } = busyRecording(
+        status === "none" ? null : { ...prior, status },
+      );
+      const h = writes(runRecording, {
+        sessionPlanToolsOpen: true,
+        responses: [tools(readName)],
+      });
+      const { context, sender } = h.newContext(34);
+      onTestFinished(() => {
+        sender.emit("destroyed");
+      });
+      const result = await h.owner.start(context, {
+        ...h.request,
+        tools: [...h.request.tools, "ask_user"],
+      });
+      expect(recorder.start).not.toHaveBeenCalled();
+      if (status !== "interrupted") {
+        expect(result.status).toBe("context-window-exceeded");
+        expect(h.sends).toHaveLength(0);
+        expect(h.appended).toHaveLength(0);
+        return;
+      }
+      completed(result);
+      expect(h.sends).toHaveLength(2);
+      for (const { args } of h.sends)
+        expect(args.tools.map(({ name }) => name)).toEqual([readName]);
+      expect(h.read).toHaveBeenCalledOnce();
+      expect(h.issue).not.toHaveBeenCalled();
+      expect(h.write).not.toHaveBeenCalled();
+      expect(
+        registry.isMastraRunSaving({ senderId: 34, operationId: TURN_A }),
+      ).toBe(true);
+    },
+  );
+
+  it("残りの回で宣言外の書換えが返っても実行せず、次の送信も読み取りだけにする", async () => {
+    const { runRecording } = busyRecording(prior);
+    const h = writes(runRecording);
+    completed(await h.owner.start(h.newContext().context, h.request));
+    expect(h.sends[1]!.args.messages).toContainEqual(
+      expect.objectContaining({
+        role: "tool_result",
+        isError: true,
+        content: expect.stringContaining("Tool not available this turn"),
+      }),
+    );
+    expect(h.sends[1]!.args.tools.map(({ name }) => name)).toEqual([readName]);
+    expect(h.read).toHaveBeenCalledOnce();
+    expect(h.write).not.toHaveBeenCalled();
+    expect(h.issue).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    null,
+    { status: "running" },
+    { status: "running", ownedByCaller: false },
+    { status: "finalizing" },
+    { status: "interrupted" },
+    { status: "waiting_approval" },
+    { status: "unknown" },
+    { ownedByCaller: undefined },
+    { projectId: "other" },
+    { chatSessionId: "other" },
+    { runId: "" },
+    { version: -1 },
+  ])(
+    "実行中または未終了の行を判別できない場合は監査開始より前に断る: %j",
+    async (changes) => {
+      const { runRecording } = busyRecording(
+        changes && { ...prior, ...changes },
+        true,
+      );
+      const h = writes(runRecording);
+      await expect(
+        h.owner.start(h.newContext().context, h.request),
+      ).rejects.toThrow("MASTRA_AGENT_TURN_FAILED");
+      expect(h.appended).toHaveLength(0);
+      expect(h.sends).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    ["running", false],
+    ["finalizing", false],
+    ["waiting_user", true],
+    ["interrupted", true],
+  ] as const)(
+    "記憶ありでも現所有者の %s（駆動中: %s）は記憶にも送信にも進まない",
+    async (status, driving) => {
+      const { runRecording } = busyRecording({ ...prior, status }, driving);
+      const runTurn = vi.fn();
+      const h = harness({
+        runRecording,
+        memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
+        runTurn,
+      });
+      await expect(
+        h.owner.start(h.newContext().context, startRequest(TURN_A)),
+      ).rejects.toThrow("MASTRA_AGENT_TURN_FAILED");
+      expect(runTurn).not.toHaveBeenCalled();
+      expect(h.appended).toHaveLength(0);
+      expect(h.sends).toHaveLength(0);
+    },
+  );
+
+  it.each(["read failed", "switched"])(
+    "競合の照合中に %s なら送らない",
+    async (failure) => {
+      const { runRecording, read, isCurrent } = busyRecording(prior);
+      if (failure === "read failed")
+        read.mockRejectedValue(new Error("private"));
+      else isCurrent.mockReturnValue(false);
+      const h = writes(runRecording);
+      await expect(
+        h.owner.start(h.newContext().context, h.request),
+      ).rejects.toThrow("MASTRA_AGENT_TURN_FAILED");
+      expect(h.appended).toHaveLength(0);
+      expect(h.sends).toHaveLength(0);
+    },
+  );
+
+  it.each(["conversation_busy", "other", "missing", "throw"] as const)(
+    "記憶なしでも開始理由が %s なら送信せず旧経路にも渡さない",
+    async (cause) => {
+      const { runRecording, recorder } = recording();
+      if (cause === "throw")
+        recorder.start.mockRejectedValue(new Error("unavailable"));
+      else if (cause === "missing")
+        recorder.start.mockResolvedValue({ kind: "unrecorded" } as never);
+      else recorder.start.mockResolvedValue({ kind: "unrecorded", cause });
+      const h = writes(runRecording);
+      await expect(
+        h.owner.start(h.newContext().context, h.request),
+      ).rejects.toThrow();
+      expect(recorder.start).toHaveBeenCalledOnce();
+      expect(h.sends).toHaveLength(0);
+      expect(h.write).not.toHaveBeenCalled();
+      expect(h.read).not.toHaveBeenCalled();
+      expect(h.appended).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    "write_failed",
+    "conversation_busy",
+    "other",
+    "not_recording",
+    "unavailable",
+    "absent",
+    "throw",
+    "missing",
+  ] as const)(
+    "記憶ありで開始できない時は最初の保存も送信も行わない: %s",
+    async (cause) => {
+      const { runRecording, recorder } = recording();
+      if (cause === "throw")
+        recorder.start.mockRejectedValue(new Error("unavailable"));
+      else if (cause === "missing")
+        recorder.start.mockResolvedValue({ kind: "unrecorded" } as never);
+      else if (cause === "not_recording")
+        recorder.start.mockResolvedValue({ kind: cause });
+      else if (cause !== "absent" && cause !== "unavailable")
+        recorder.start.mockResolvedValue({ kind: "unrecorded", cause });
+      const write = vi.fn(async () => "{}");
+      const h = harness({
+        runRecording:
+          cause === "absent"
+            ? undefined
+            : cause === "unavailable"
+              ? { ...runRecording, recordingState: "unavailable" }
+              : runRecording,
+        memoryOwner: new MemoryRuntimeOwner({
+          memoryMessageWrite: write,
+        } as unknown as NativeMemoryBackend),
+        beforeModel: async (input) => {
+          await input.memory!.backend.memoryMessageWrite({});
+        },
+      });
+      const { context } = h.newContext();
+      await expect(
+        h.owner.start(context, startRequest(TURN_A)),
+      ).rejects.toThrow();
+      expect(
+        registry.isMastraRunRegistered({
+          senderId: context.sender.id,
+          operationId: TURN_A,
+        }),
+      ).toBe(false);
+      expect(write).not.toHaveBeenCalled();
+      expect(h.sends).toHaveLength(0);
+      expect(h.appended).toHaveLength(0);
+    },
+  );
+
+  it("記憶の保存失敗があっても AI 側で失敗した回は provider_error で閉じる", async () => {
+    const { runRecording, recorder } = recording();
+    const h = harness({
+      runRecording,
+      memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
+      beforeModel: async (input) => {
+        input.memory!.onSaveOutcome!({
+          refusedNewMessages: 0,
+          failedMessages: 1,
+        });
+      },
+      sendError: () => new Error("provider 500"),
+    });
+    await expect(
+      h.owner.start(h.newContext().context, startRequest(TURN_A)),
+    ).rejects.toThrow("provider 500");
+    expect(recorder.finishWithoutMessages).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(),
+      "provider_error",
+    );
+  });
+
+  it("記憶の書込みより前に方針と記録開始を確認し、送信直前も方針を確かめる", async () => {
+    const { runRecording, recorder } = recording();
+    const order: string[] = [];
+    recorder.start.mockImplementation(async () => {
+      order.push("start");
+      return recorded;
+    });
+    const h = harness({
+      runRecording,
+      policyDbExecute: async () => {
+        order.push("policy");
+        return readAnswer([{ ai_policy: FULL_AI_POLICY_JSON }]);
+      },
+      memoryOwner: new MemoryRuntimeOwner({
+        memoryMessageWrite: async () => {
+          order.push("write");
+          return "{}";
+        },
+      } as unknown as NativeMemoryBackend),
+      beforeModel: async (input) => {
+        await input.memory!.backend.memoryMessageWrite({});
+      },
+    });
+    completed(
+      await h.owner.start(h.newContext().context, startRequest(TURN_A)),
+    );
+    expect(order).toEqual(["policy", "start", "write", "policy"]);
+    expect(h.sends).toHaveLength(1);
+    expect(recorder.start.mock.calls[0]![0]).toMatchObject(
+      resolveAgentRunBinding(h.sends[0]!.settings, h.sends[0]!.args)!,
+    );
+  });
+
+  it("記憶ありでも方針により送れない回は開始しない", async () => {
+    const { runRecording, recorder } = recording();
+    const runTurn = vi.fn();
+    const h = harness({
+      runRecording,
+      memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
+      policyDbExecute: async () =>
+        readAnswer([
+          {
+            ai_policy: JSON.stringify({
+              preset: "full",
+              toggles: { chat: false },
+            }),
+          },
+        ]),
+      runTurn,
+    });
+    await expect(
+      h.owner.start(h.newContext().context, startRequest(TURN_A)),
+    ).rejects.toThrow(/CANCELLED|POLICY/);
+    expect(recorder.start).not.toHaveBeenCalled();
+    expect(runTurn).not.toHaveBeenCalled();
+    expect(h.sends).toHaveLength(0);
+  });
+
+  it("記憶の開始待ちに窓を閉じたら遅れた開始を一度だけ中断し、記憶に触れない", async () => {
+    const { runRecording, recorder } = recording();
+    const pending = deferred<typeof recorded>();
+    recorder.start.mockReturnValue(pending.promise);
+    const beforeModel = vi.fn();
+    const h = harness({
+      runRecording,
+      memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
+      beforeModel,
+    });
+    const { context, sender } = h.newContext();
+    const result = h.owner.start(context, startRequest(TURN_A));
+    await vi.waitFor(() => expect(recorder.start).toHaveBeenCalledOnce());
+    sender.emit("destroyed");
+    await expect(result).rejects.toThrow("sender-gone");
+    pending.resolve(recorded);
+    await flush();
+    expect(recorder.interrupt).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(),
+      "renderer_lost",
+    );
+    expect(beforeModel).not.toHaveBeenCalled();
+    expect(h.sends).toHaveLength(0);
+  });
 
   it.each(AGENT_APPROVAL_PROTECTED_TOOL_NAMES)(
     "記録できない回の %s は書き込まない",
@@ -1316,6 +1764,7 @@ describe("Mastra の回の記録", () => {
     await vi.waitFor(() => expect(recorder.start).toHaveBeenCalledOnce());
     expect(h.sends).toHaveLength(0);
     expect(progressDeliveries).toHaveLength(0);
+    expect(h.appended).toHaveLength(0);
     pending.resolve(recorded);
     completed(await result);
     expect(h.sends).toHaveLength(1);
@@ -1360,7 +1809,8 @@ describe("Mastra の回の記録", () => {
         beforeModel: async (input) => {
           expect(input.memory).toBeDefined();
           expect(input.memory).not.toHaveProperty("durableRun");
-          expect(recorder.start).not.toHaveBeenCalled();
+          expect(recorder.start).toHaveBeenCalledOnce();
+          expect(lookup).toHaveReturnedWith(recorded.runId);
         },
         issueWriteCapabilities: async (_, __, response) => {
           if (!live) current = undefined;
@@ -1631,7 +2081,7 @@ describe("Mastra の回の記録", () => {
     expect(recorder.interrupt).not.toHaveBeenCalled();
   });
 
-  it("次の開始前に同じ窓・作品・会話の返却済みの回だけを閉じる", async () => {
+  it("同じ窓でも返却後の保存中は同じ会話の次の開始も片付けも断る", async () => {
     const { h, context, key, recorder, start, registered } = recordedTurn();
     completed(await start());
     const chatSessionId = startRequest(TURN_A).chatSessionId;
@@ -1644,30 +2094,23 @@ describe("Mastra の回の記録", () => {
     completed(await h.owner.start(context, startRequest(other.operationId)));
     expect(recorder.interrupt).not.toHaveBeenCalled();
     recorder.start.mockClear();
-    completed(
-      await h.owner.start(
-        context,
-        startRequest(next.operationId, { chatSessionId }),
-      ),
-    );
-    expect(recorder.interrupt).toHaveBeenCalledExactlyOnceWith(
-      { ...key, projectId: PROJECT_ID },
-      "renderer_lost",
-    );
-    expect(recorder.start).toHaveBeenCalledOnce();
-    expect(recorder.interrupt).toHaveBeenCalledBefore(recorder.start);
-    expect(registered()).toBe(false);
+    await expect(
+      h.owner.start(context, startRequest(next.operationId, { chatSessionId })),
+    ).rejects.toThrow("MASTRA_AGENT_TURN_FAILED");
+    expect(recorder.interrupt).not.toHaveBeenCalled();
+    expect(recorder.start).not.toHaveBeenCalled();
+    expect(registered()).toBe(true);
     expect(registry.isMastraRunRegistered(other)).toBe(true);
   });
 
   it.each([true, false])(
-    "片付けが三回失敗したら開始せず、書込みだけを断る（書込み: %s）",
+    "片付けが三回失敗したら開始せず、送信も断る（書込み: %s）",
     async (write) => {
       const { runRecording, recorder } = recording();
       const h = writes(runRecording, {
         responses: write ? [tools(writeName)] : [],
       });
-      const { context } = h.newContext(41);
+      const { context, sender } = h.newContext(41);
       const key = {
         senderId: context.sender.id,
         operationId: "prior",
@@ -1676,34 +2119,35 @@ describe("Mastra の回の記録", () => {
       };
       registry.registerMastraRun(key);
       registry.watchReturnedMastraRun(key, context, vi.fn());
+      sender.emit("render-process-gone");
       onTestFinished(() => registry.forgetMastraRun(key));
       recorder.interrupt.mockRejectedValue(new Error("busy"));
-      const result = completed(await h.owner.start(context, h.request));
+      await expect(h.owner.start(context, h.request)).rejects.toThrow();
       expect(recorder.interrupt).toHaveBeenCalledTimes(3);
       expect(registry.isMastraRunRegistered(key)).toBe(true);
       expect(recorder.start).not.toHaveBeenCalled();
       expect(h.write).not.toHaveBeenCalled();
-      expect(
-        result.loopResult?.toolCallRecords.map((call) => call.resultSummary),
-      ).toEqual(write ? [registry.MASTRA_WRITE_REFUSED_SUMMARY] : []);
+      expect(h.sends).toHaveLength(0);
     },
   );
 
   it("片付けで保留中の中断を共有し、六秒で開始を断る", async () => {
     vi.useFakeTimers();
-    const { h, context, recorder, start, registered } = recordedTurn();
+    const { h, context, sender, recorder, start, registered } = recordedTurn();
     completed(await start());
     const pending = deferred<Awaited<ReturnType<Recorder["interrupt"]>>>();
     recorder.interrupt.mockReturnValue(pending.promise);
+    sender.emit("render-process-gone");
     const done = vi.fn();
     const next = startRequest(TURN_A.slice(0, -1) + "b", {
       chatSessionId: startRequest(TURN_A).chatSessionId,
     });
-    const sending = h.owner.start(context, next).then(done);
+    const sending = h.owner.start(context, next).catch(done);
     await vi.advanceTimersByTimeAsync(5_999);
     expect(done).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
     await sending;
+    expect(done).toHaveBeenCalledWith(expect.any(Error));
     expect(recorder.start).toHaveBeenCalledOnce();
     expect(recorder.interrupt).toHaveBeenCalledOnce();
     expect(registered()).toBe(true);
@@ -1795,6 +2239,39 @@ describe("Mastra の回の記録", () => {
     const call = [expect.objectContaining(key), "renderer_lost"];
     expect(recorder.interrupt.mock.calls).toEqual([call, call]);
     expect(h.logs).toEqual(["MASTRA_RUN_INTERRUPT_FAILED"]);
+    expect(registered()).toBe(false);
+  });
+
+  it("窓の終了で中断できなかった回を別窓の次の開始前に元の鍵で閉じる", async () => {
+    const { h, recorder, key, sender, start, registered } = recordedTurn({
+      native: "hold",
+    });
+    for (let i = 0; i < 3; i++)
+      recorder.interrupt.mockRejectedValueOnce(new Error("busy"));
+    const result = start();
+    await vi.waitFor(() => expect(h.nativeSends).toHaveLength(1));
+    sender.emit("destroyed");
+    await expect(result).rejects.toThrow("sender-gone");
+    h.nativeSends[0]!.resolve(JSON.stringify(RESPONSE));
+    expect(registered()).toBe(true);
+    recorder.start.mockClear();
+    const next = h.owner.start(
+      h.newContext(38).context,
+      startRequest(uuid(), {
+        chatSessionId: startRequest(TURN_A).chatSessionId,
+      }),
+    );
+    await vi.waitFor(() => expect(h.nativeSends).toHaveLength(2));
+    h.nativeSends[1]!.resolve(JSON.stringify(RESPONSE));
+    completed(await next);
+    expect(recorder.interrupt).toHaveBeenCalledTimes(4);
+    expect(recorder.interrupt).toHaveBeenLastCalledWith(
+      expect.objectContaining(key),
+      "renderer_lost",
+    );
+    expect(recorder.interrupt.mock.invocationCallOrder.at(-1)).toBeLessThan(
+      recorder.start.mock.invocationCallOrder[0]!,
+    );
     expect(registered()).toBe(false);
   });
 
@@ -1975,6 +2452,7 @@ describe("Mastra の回の記録", () => {
         return { runId: recorded.runId, status: "interrupted", version: 1 };
       });
       if (kind === "throw") pending.reject(new Error("failed"));
+      else if (kind === "unrecorded") pending.resolve({ kind, cause: "other" });
       else pending.resolve(kind === "recorded" ? recorded : { kind });
       await flush();
       expect(recorder.interrupt).toHaveBeenCalledTimes(
@@ -2087,7 +2565,7 @@ describe("Mastra の回の記録", () => {
   );
 
   it.each(["refused", "overflow", "audit"])(
-    "送信前に終わる回は記録しない: %s",
+    "送信前の拒否・上限超過は開始せず、監査失敗は開始した回を閉じる: %s",
     async (why) => {
       const { runRecording, recorder } = recording();
       const h = harness({ open: why !== "refused", runRecording });
@@ -2102,12 +2580,19 @@ describe("Mastra の回の記録", () => {
             }
           : request,
       );
-      if (why === "audit") await expect(result).rejects.toThrow();
-      else
+      if (why === "audit") {
+        await expect(result).rejects.toThrow();
+        expect(recorder.start).toHaveBeenCalledOnce();
+        expect(recorder.finishWithoutMessages).toHaveBeenCalledOnce();
+        expect(
+          registry.isMastraRunRegistered(recorder.start.mock.calls[0]![0]),
+        ).toBe(false);
+      } else {
         expect((await result).status).toBe(
           why === "refused" ? "refused" : "context-window-exceeded",
         );
-      expect(recorder.start).not.toHaveBeenCalled();
+        expect(recorder.start).not.toHaveBeenCalled();
+      }
       expect(h.sends).toHaveLength(0);
       expect(h.appended).toHaveLength(0);
     },
@@ -2131,7 +2616,11 @@ describe("Mastra の回の記録", () => {
     "送信失敗の文は登録と書込みの有無で決める: %s, %s, %s",
     async (registered, dispatched, expected) => {
       const { runRecording, recorder } = recording();
-      if (!registered) recorder.start.mockResolvedValue({ kind: "unrecorded" });
+      if (!registered)
+        recorder.start.mockResolvedValue({
+          kind: "unrecorded",
+          cause: "write_failed",
+        });
       const h = writes(!registered && dispatched ? undefined : runRecording, {
         responses: [tools(writeName)],
         sendError: (index) =>
@@ -5016,7 +5505,11 @@ describe("restricted: the egress participant (DR-MP3-11)", () => {
       () => {},
       (backend) => backend.memoryMessageWrite({}),
     );
-    const h = harness({ native: "hold", memoryOwner });
+    const h = harness({
+      native: "hold",
+      memoryOwner,
+      memoryRunRecorder: admittedMemoryRun,
+    });
     const c = h.newContext();
     const started = h.owner.start(c.context, startRequest(TURN_A));
     started.catch(() => undefined);
@@ -5513,6 +6006,7 @@ describe("workspace lifecycle with the optional M participant", () => {
       const native = deferred<string>();
       const write = vi.fn(() => native.promise);
       const h = harness({
+        memoryRunRecorder: admittedMemoryRun,
         memoryOwner: new MemoryRuntimeOwner({
           memoryMessageWrite: write,
         } as unknown as NativeMemoryBackend),
@@ -5833,6 +6327,7 @@ describe("workspace lifecycle with the optional M participant", () => {
       const lateRead = deferred<unknown>();
       const h = harness({
         memoryOwner,
+        memoryRunRecorder: admittedMemoryRun,
         runTurn: async (input) => {
           const memory = input.memory!;
           started.resolve(memory.backend);
@@ -5892,6 +6387,7 @@ describe("workspace lifecycle with the optional M participant", () => {
     const h = harness({
       native: "immediate",
       memoryOwner,
+      memoryRunRecorder: admittedMemoryRun,
       runTurn: async (input) => {
         void input
           .memory!.backend.memoryThreadRead({})
@@ -5925,6 +6421,7 @@ describe("workspace lifecycle with the optional M participant", () => {
     } as unknown as NativeMemoryBackend);
     const h = harness({
       memoryOwner,
+      memoryRunRecorder: admittedMemoryRun,
       runTurn: async (input) => {
         ready.resolve();
         await proceed.promise;
@@ -5954,6 +6451,7 @@ describe("workspace lifecycle with the optional M participant", () => {
     } as unknown as NativeMemoryBackend);
     const h = harness({
       memoryOwner,
+      memoryRunRecorder: admittedMemoryRun,
       native: "immediate",
       runTurn: async (input) => {
         await input.memory!.backend.memoryResourceRead({});
@@ -10292,6 +10790,46 @@ describe("the session-plan tools: the flag, the presentation, the bindings (D35,
       summary: "staged",
       tokensUsed: 1,
     },
+  });
+
+  it("記録なしで続く回は計画も書き換えない", async () => {
+    const sessionWorkMain = planNative("ready");
+    const observed = newObserved();
+    const { recorder, runRecording } = recording();
+    recorder.start.mockResolvedValue({
+      kind: "unrecorded",
+      cause: "write_failed",
+    });
+    const h = harness({
+      ...proposalWiring(),
+      runRecording,
+      sessionPlanToolsOpen: true,
+      sessionPlanProposal: linkPort,
+      nativeWriterMethods: { sessionWorkMain } as never,
+      responses: [
+        callsResponse([
+          {
+            id: "update",
+            name: "update_session_plan",
+            input: {
+              action: "set_task_status",
+              taskId: "task-1",
+              expectedTaskVersion: 1,
+              status: "in_progress",
+            },
+          },
+        ]),
+        END_RESPONSE,
+      ],
+      runTurn: scriptedRun(observed),
+    });
+    completed(
+      await h.owner.start(h.newContext().context, startRequest(TURN_A)),
+    );
+    expect(sessionWorkMain).not.toHaveBeenCalled();
+    expect(observed.errors).toEqual([
+      { id: "update", message: registry.MASTRA_WRITE_REFUSED },
+    ]);
   });
 
   it("(a) with the flag open, reads, sets a task in progress, links the proposal pending before delivery, and settles it proposed (D35, D62)", async () => {

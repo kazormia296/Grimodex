@@ -45,7 +45,7 @@ export async function preserveInterruptedRun(input: {
   canWrite: () => boolean;
   canConfirmSavedUser: () => boolean;
   refresh: () => Promise<
-    AgentRunInterruptedStatus | "none" | "unknown" | undefined
+    AgentRunInterruptedStatus | "none" | "unknown" | "mastra_active" | undefined
   >;
   showMessages: (
     messages: ChatMessage[] | undefined,
