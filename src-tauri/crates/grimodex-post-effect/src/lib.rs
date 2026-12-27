@@ -11,10 +11,11 @@ use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 use uuid::Uuid;
 
 use grimodex_ai::{AiProvider, AiSettings};
@@ -5829,22 +5830,22 @@ const POST_EFFECT_SCENE_LIMIT: usize = 4;
 // 子タスクを切り離さず、親の中で最大 4 件の future を完了順に回収する。
 // 全件が待機中で空き枠があれば None を返し、次の 1 件を受け入れる。
 async fn poll_scene_buffer<F: Future>(
-    active: &mut Vec<(usize, Pin<Box<F>>)>,
+    active: &mut Vec<(usize, Instant, Pin<Box<F>>)>,
     more: bool,
-) -> Option<(usize, std::thread::Result<F::Output>)> {
+) -> Option<(usize, Instant, std::thread::Result<F::Output>)> {
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::task::Poll;
 
     std::future::poll_fn(|cx| {
         // 追加した scene は必ずその場で開始する。未 poll の予約は残さない。
-        for (slot, (_, call)) in active.iter_mut().enumerate().rev() {
+        for (slot, (_, _, call)) in active.iter_mut().enumerate().rev() {
             let outcome = match catch_unwind(AssertUnwindSafe(|| call.as_mut().poll(cx))) {
                 Ok(Poll::Pending) => continue,
                 Ok(Poll::Ready(result)) => Ok(result),
                 Err(panic) => Err(panic),
             };
-            let (idx, _) = active.swap_remove(slot);
-            return Poll::Ready(Some((idx, outcome)));
+            let (idx, started, _) = active.swap_remove(slot);
+            return Poll::Ready(Some((idx, started, outcome)));
         }
         if active.is_empty() || (more && active.len() < POST_EFFECT_SCENE_LIMIT) {
             Poll::Ready(None)
@@ -5909,12 +5910,21 @@ async fn call_multi_scene(
     };
     let audit_error = |error| SceneResult::Stop(format!("AI監査ログの保存に失敗しました: {error}"));
     if text.trim().is_empty() {
+        tracing::info!(
+            %run_id, idx = idx + 1, total, scene_id = %id,
+            "[post_effect] skipping empty scene"
+        );
         return Ok(match skip("empty_scene") {
             Ok(()) => SceneResult::Empty,
             Err(error) => audit_error(error),
         });
     }
 
+    tracing::info!(
+        %run_id, idx = idx + 1, total, scene_id = %id,
+        scene_text_len = text.chars().count(),
+        "[post_effect] processing scene START"
+    );
     // 枠を得てから読み直し、DB の確認中に届いた中断も送信前に反映する。
     let replacement = match effect_type {
         "consistency" => {
@@ -6064,12 +6074,13 @@ async fn run_multi_task<R, A>(
 
     let mut filtered = false;
     let mut active = Vec::with_capacity(POST_EFFECT_SCENE_LIMIT);
-    let mut completed = Vec::new();
-    let mut next = 0;
+    let mut completed = BTreeMap::new();
+    let mut next_dispatch = 0;
+    let mut next_save = 0;
     let mut stop = None;
     loop {
-        let more = stop.is_none() && next < total;
-        let Some((idx, outcome)) = poll_scene_buffer(&mut active, more).await else {
+        let more = stop.is_none() && next_dispatch < total;
+        let Some((idx, started, outcome)) = poll_scene_buffer(&mut active, more).await else {
             if !more {
                 break;
             }
@@ -6083,42 +6094,47 @@ async fn run_multi_task<R, A>(
                 &run_id,
                 &project_id,
                 &effect_type,
-                &scenes[next],
+                &scenes[next_dispatch],
                 &system_prompt,
                 model_override.as_deref(),
                 &prov,
                 &impact_baseline,
-                next,
+                next_dispatch,
                 total,
             );
-            active.push((next, Box::pin(call)));
-            next += 1;
+            active.push((next_dispatch, Instant::now(), Box::pin(call)));
+            next_dispatch += 1;
             continue;
         };
 
-        let result = outcome.unwrap_or_else(|_| {
-            Ok(SceneResult::Stop(
-                "post-effect multi タスクが panic しました".into(),
-            ))
+        let result = outcome.unwrap_or_else(|payload| {
+            let detail = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("Box<dyn Any>");
+            tracing::error!(%run_id, idx = idx + 1, scene_id = %scenes[idx].scene_id,
+                error = detail, "[post_effect] processing scene panicked");
+            Ok(SceneResult::Stop(format!(
+                "post-effect multi タスクが panic しました: {detail}"
+            )))
         });
-        match result {
+        match &result {
             Ok(SceneResult::Cancelled) => {
                 // 初回 poll の送信前に中断したこの scene も未開始に含める。
-                next = idx;
+                next_dispatch = idx;
                 stop = Some(ABORTED_MESSAGE.to_owned());
             }
             Ok(SceneResult::Stop(message)) => {
-                stop.get_or_insert(message);
+                stop.get_or_insert_with(|| message.clone());
             }
-            other => completed.push((idx, other)),
+            _ => {}
         }
-        // 送信中の scene がなくなった時点で、そこまでの結果を直列に保存する。
-        // 即時応答なら次の開始前に保存でき、中断・監査失敗でも回収を先に終える。
-        if !active.is_empty() {
-            continue;
-        }
-        completed.sort_unstable_by_key(|(idx, _)| *idx);
-        for (idx, result) in completed.drain(..) {
+        // 回収のたびに連続した先頭だけを保存する。空・失敗・停止も順番を進める。
+        completed.insert(idx, (started, result));
+        while let Some((started, result)) = completed.remove(&next_save) {
+            let idx = next_save;
+            next_save += 1;
             let id = &scenes[idx].scene_id;
             let text = &scenes[idx].scene_text;
             let (rt, run, project) = (&runtime, run_id.as_str(), project_id.as_str());
@@ -6146,21 +6162,33 @@ async fn run_multi_task<R, A>(
                 Err(error) => Err(error),
             };
             attempted += 1;
+            let elapsed_ms = started.elapsed().as_millis();
             match saved {
-                Ok(n) => total_count += n,
+                Ok(n) => {
+                    tracing::info!(
+                        %run_id, idx = idx + 1, scene_id = %id, annotation_count = n, elapsed_ms,
+                        "[post_effect] processing scene OK"
+                    );
+                    total_count += n;
+                }
                 Err(error) => {
-                    tracing::error!(%run_id, scene_id = %id, %error, "[post_effect] processing scene FAILED");
+                    tracing::error!(
+                        %run_id, idx = idx + 1, scene_id = %id, elapsed_ms, %error,
+                        "[post_effect] processing scene FAILED (continuing with remaining scenes)"
+                    );
                     failures.push((id.clone(), error.to_string()));
                 }
             }
         }
     }
 
-    if runtime.is_aborted(&run_id) {
+    // 全件成功後の中断フラグでは失敗にしない。DB で確定した中断は終端 CAS が扱う。
+    let all_succeeded = stop.is_none() && failures.is_empty();
+    if runtime.is_aborted(&run_id) && !all_succeeded {
         stop = Some(ABORTED_MESSAGE.to_owned());
     }
     if let Some(message) = stop {
-        for scene in &scenes[next..] {
+        for scene in &scenes[next_dispatch..] {
             if let Err(error) = append_post_effect_scene_non_execution(
                 &runtime,
                 &run_id,
@@ -7231,6 +7259,7 @@ where
         })
         .await;
         if let Err(join_err) = join {
+            tracing::error!(run_id = %rid_clone, error = %join_err, "[post_effect] run_multi_task join failed");
             let msg = if join_err.is_panic() {
                 format!("post-effect multi タスクが panic しました: {join_err}")
             } else {
@@ -7294,6 +7323,7 @@ mod runtime_contract_tests {
 
     #[derive(Clone)]
     struct FakeRuntime {
+        after_db: Option<fn(&Self)>,
         db: PinnedWorkspaceDb,
         events: Arc<Mutex<Vec<(String, Value)>>>,
         aborts: PostEffectAbortRegistry,
@@ -7312,7 +7342,11 @@ mod runtime_contract_tests {
         where
             F: FnOnce(&Database) -> anyhow::Result<T>,
         {
-            Ok(f(&self.db)?)
+            let result = f(&self.db)?;
+            if let Some(after_db) = self.after_db {
+                after_db(self);
+            }
+            Ok(result)
         }
 
         fn emit(&self, channel: &str, payload: Value) {
@@ -7514,6 +7548,7 @@ mod runtime_contract_tests {
     fn runtime() -> FakeRuntime {
         let db = seeded_db();
         FakeRuntime {
+            after_db: None,
             db,
             events: Arc::new(Mutex::new(Vec::new())),
             aborts: PostEffectAbortRegistry::new(),
@@ -7523,6 +7558,7 @@ mod runtime_contract_tests {
     fn current_schema_runtime() -> FakeRuntime {
         let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
         FakeRuntime {
+            after_db: None,
             db: seed_and_pin_database(db),
             events: Arc::new(Mutex::new(Vec::new())),
             aborts: PostEffectAbortRegistry::new(),
@@ -8287,7 +8323,16 @@ mod runtime_contract_tests {
 
         impl Run {
             fn start(effect: &str, count: usize, setup: &str, empty_second: bool) -> Self {
-                let runtime = detail_runtime();
+                Self::start_with(detail_runtime(), effect, count, setup, empty_second)
+            }
+
+            fn start_with(
+                runtime: FakeRuntime,
+                effect: &str,
+                count: usize,
+                setup: &str,
+                empty_second: bool,
+            ) -> Self {
                 consistency_sql(
                     &runtime.db,
                     "INSERT INTO tree_nodes (id, project_id, node_type, sort_order) VALUES
@@ -8381,6 +8426,92 @@ mod runtime_contract_tests {
                     .map(|e| e.payload["sceneId"].as_str().unwrap().into())
                     .collect()
             }
+        }
+
+        #[tokio::test]
+        async fn saves_ready_prefix_while_later_scenes_are_in_flight() {
+            let mut run = Run::start("impact_review", 6, "", false);
+            let first = run.next(IDS[0]).await;
+            let second = run.next(IDS[1]).await;
+            let third = run.next(IDS[2]).await;
+            let fourth = run.next(IDS[3]).await;
+            // 次の枠が開いた時点で、親が直前の応答を回収済みと分かる。
+            second.finish(Ok(())).await;
+            let fifth = run.next(IDS[4]).await;
+            assert!(run.saved().is_empty());
+            first.finish(Ok(())).await;
+            let sixth = run.next(IDS[5]).await;
+            assert_eq!(run.saved(), IDS[..2]);
+            for call in [sixth, fifth, fourth, third] {
+                call.finish(Ok(())).await;
+            }
+            run.join().await;
+            assert_eq!(run.saved(), IDS);
+        }
+
+        #[tokio::test]
+        async fn abort_after_last_save_keeps_completed_run() {
+            let mut runtime = detail_runtime();
+            runtime.after_db = Some(|rt| {
+                let saved: bool = rt.db.with_conn(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM post_effect_annotations WHERE run_id = 'pair')",
+                        [],
+                        |row| row.get(0),
+                    )?)
+                }).unwrap();
+                if saved && db_run_status(&rt.db, "pair").as_deref() == Some("running") {
+                    rt.aborts.request("pair");
+                }
+            });
+            let mut run = Run::start_with(runtime, "impact_review", 1, "", false);
+            run.next(IDS[0]).await.finish(Ok(())).await;
+            run.join().await;
+            assert!(run.runtime.is_aborted("pair"));
+            assert_eq!(run_status(&run.runtime, "pair"), "completed");
+            assert_eq!(
+                event_channels(&run.runtime).last().unwrap(),
+                "post_effect:done"
+            );
+        }
+
+        #[tokio::test]
+        async fn abort_after_visibility_read_prevents_dispatch() {
+            let mut runtime = detail_runtime();
+            runtime.after_db = Some(|rt| {
+                // 開始通知後、最初の DB 操作は送信直前の公開設定の読み直し。
+                if event_channels(rt) == ["post_effect:progress"] {
+                    rt.aborts.request("pair");
+                }
+            });
+            let mut run = Run::start_with(runtime, "impact_review", 1, "", false);
+            run.join().await;
+            assert_eq!(run.peak.load(Ordering::SeqCst), 0);
+            assert_eq!(run.audited("execution.cancelled"), [IDS[0]]);
+        }
+
+        #[tokio::test]
+        async fn unstarted_empty_scene_is_cancelled_not_skipped() {
+            let runtime = detail_runtime();
+            runtime.aborts.request("pair");
+            let mut run = Run::start_with(runtime, "impact_review", 2, "", true);
+            run.join().await;
+            assert_eq!(run.audited("execution.cancelled"), IDS[..2]);
+            assert!(run.audited("execution.skipped").is_empty());
+        }
+
+        #[tokio::test]
+        async fn panic_payload_reaches_terminal_error() {
+            let mut run = Run::start("impact_review", 2, "", false);
+            let first = run.next(IDS[0]).await;
+            run.next(IDS[1]).await.finish(Ok(())).await;
+            drop(first.reply);
+            run.join().await;
+            assert_eq!(run.saved(), [IDS[1]]);
+            let row = pair_row(&run.runtime);
+            assert!(row["errorMessage"].as_str().unwrap().contains("RecvError"));
+            let events = run.runtime.events.lock().unwrap();
+            assert_eq!(events.last().unwrap().1["error"], row["errorMessage"]);
         }
 
         #[tokio::test]
@@ -9496,6 +9627,7 @@ mod runtime_contract_tests {
             WorkspaceAuthority::from_database_for_test(db, path.parent().unwrap().to_path_buf())
                 .expect("authority");
         let runtime = FakeRuntime {
+            after_db: None,
             db: Arc::clone(&db),
             events: Arc::new(Mutex::new(Vec::new())),
             aborts: PostEffectAbortRegistry::new(),
