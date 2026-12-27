@@ -271,7 +271,8 @@ class TurnMemoryStorage extends NativeMemoryStorage {
     const saved = await super.saveMessages(args);
     // 同じ ID を再保存した場合は最後の応答を使う。
     for (const message of args.messages) this.savedReplyIds.delete(message.id);
-    for (const message of saved.messages) {
+    // 記録の無い応答は保存を確かめられないので、返答は保存済みとして数えない（印は false のまま）。
+    for (const message of Array.isArray(saved.messages) ? saved.messages : []) {
       if (message.role === "assistant") this.savedReplyIds.add(message.id);
     }
     return saved;
@@ -709,7 +710,8 @@ function createRuntime(
       );
       steps?.assertReady();
       if (storage) {
-        const reply = result.response.dbMessages?.at(-1);
+        // 応答の形が無い時は確かめられないので、印は false（画面が保存する）。
+        const reply = result?.response?.dbMessages?.at(-1);
         return {
           memorySaved:
             reply?.role === "assistant" &&
