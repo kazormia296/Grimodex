@@ -608,6 +608,7 @@ fn d4_discard_is_called_only_from_this_entry() {
         BTreeMap::from([
             (format!("{base}/mod.rs"), 2),
             (format!("{base}/repository.rs"), 1),
+            ("electron/native/grimodex-node/src/lib.rs".to_owned(), 2),
         ])
     );
 }

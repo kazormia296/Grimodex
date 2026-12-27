@@ -16951,6 +16951,38 @@ impl Backend {
     }
 
     #[napi]
+    pub async fn narrative_extraction_discard_unreadable_d4_proposal(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        let project_id = payload
+            .get("projectId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.trim().is_empty() && value.len() <= 512)
+            .ok_or_else(|| Error::from_reason("invalid projectId"))?
+            .to_owned();
+        let proposal_id = payload
+            .get("proposalId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.trim().is_empty() && value.len() <= 512)
+            .ok_or_else(|| Error::from_reason("invalid proposalId"))?
+            .to_owned();
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            with_db_state(&state.ws, |db| {
+                Ok(serde_json::to_string(
+                    &narrative_extraction::narrative_extraction_discard_unreadable_d4_proposal(
+                        db,
+                        project_id,
+                        proposal_id,
+                    )?,
+                )?)
+            })
+        })
+        .await
+    }
+
+    #[napi]
     pub async fn identity_correction_extraction_apply(
         &self,
         payload: serde_json::Value,
