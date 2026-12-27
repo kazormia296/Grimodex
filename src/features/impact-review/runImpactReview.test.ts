@@ -10,11 +10,22 @@ const narrowingDeps = vi.hoisted(() => ({
   invoke: vi.fn(),
 }));
 vi.mock("./narrowing", () => ({ narrowCandidateScenes: vi.fn() }));
+const detailOverrideRows = vi.hoisted(() => ({
+  list: vi.fn(
+    async (_ids: string[]) =>
+      [] as Array<{
+        phaseId: string;
+        definitionId: string;
+        value: string | null;
+      }>,
+  ),
+}));
 vi.mock("@/features/codex/phaseApi", () => ({
   listPhasesByEntry: vi.fn(
     async (entryId: string) =>
       usePhaseStore.getState().phasesByEntry[entryId] ?? [],
   ),
+  listDetailOverridesByPhaseIds: detailOverrideRows.list,
 }));
 vi.mock("@/features/semantic-search/api", () => ({
   semanticSearch: narrowingDeps.semanticSearch,
@@ -96,8 +107,11 @@ const built = {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  detailOverrideRows.list.mockReset();
+  detailOverrideRows.list.mockResolvedValue([]);
   usePhaseStore.setState({
     phasesByEntry: {},
+    detailOverrides: {},
     sceneTimeIndex: {
       readingOrder: new Map(),
       explicitStoryOrder: new Map(),
@@ -304,10 +318,7 @@ describe("runImpactReview", () => {
     };
     usePhaseStore.setState({
       phasesByEntry: { e1: phases },
-      detailOverrides: {
-        p1: [{ phaseId: "p1", definitionId: "def-年齢", value: null }],
-        p2: [{ phaseId: "p2", definitionId: "def-年齢", value: "" }],
-      },
+      detailOverrides: {},
       sceneTimeIndex: index,
       resolutionMode: "reading",
     });
@@ -376,6 +387,10 @@ describe("runImpactReview", () => {
         },
       ],
     });
+    detailOverrideRows.list.mockResolvedValue([
+      { phaseId: "p1", definitionId: "def-年齢", value: null },
+      { phaseId: "p2", definitionId: "def-年齢", value: "" },
+    ]);
     vi.mocked(narrowCandidateScenes).mockResolvedValue(
       ["s0", "s1", "s2"].map((sceneId) => ({
         sceneId,
@@ -413,6 +428,123 @@ describe("runImpactReview", () => {
     expect(hasBasicChange("s1", "detail")).toBe(false);
     expect(hasBasicChange("s2", "content")).toBe(false);
     expect(hasBasicChange("s2", "detail")).toBe(false);
+    expect(detailOverrideRows.list).toHaveBeenCalledWith(["p1", "p2"]);
+  });
+
+  it.each(["reading", "story", "auto"] as const)(
+    "does not send changes from existing phases without a live position (%s)",
+    async (resolutionMode) => {
+      const phases = [
+        {
+          id: "null-anchor",
+          entryId: "e1",
+          anchorNodeId: null,
+          summaryOverride: null,
+          contentOverride: "new null-anchor value",
+          createdAt: "2026-01-01T00:00:00Z",
+        },
+        {
+          id: "archived",
+          entryId: "e1",
+          anchorNodeId: "archived-scene",
+          summaryOverride: null,
+          contentOverride: "new archived value",
+          createdAt: "2026-01-02T00:00:00Z",
+        },
+      ] as CodexEntryPhase[];
+      usePhaseStore.setState({
+        phasesByEntry: { e1: phases },
+        sceneTimeIndex: {
+          readingOrder: new Map([["s1", 0]]),
+          explicitStoryOrder: new Map(),
+          inheritedStoryOrder: new Map(),
+          liveSceneCount: 1,
+          scheduledSceneCount: 0,
+          revision: 1,
+        },
+        resolutionMode,
+      });
+      vi.mocked(buildCodexSnapshot).mockResolvedValue({
+        ...built,
+        snapshot: {
+          ...snap,
+          phases: phases.map((phase) => ({
+            phaseId: phase.id,
+            label: phase.id,
+            summary: null,
+            contentPlain: phase.contentOverride ?? "",
+            details: [],
+          })),
+        },
+      });
+      vi.mocked(getBaseline).mockResolvedValue({
+        ...snap,
+        phases: phases.map((phase) => ({
+          phaseId: phase.id,
+          label: phase.id,
+          summary: null,
+          contentPlain: "old value",
+          details: [],
+        })),
+      });
+      vi.mocked(narrowCandidateScenes).mockResolvedValue([
+        { sceneId: "s1", score: 1, matchedBy: ["dense"] },
+      ]);
+
+      const result = await runImpactReview("e1");
+
+      expect(result.status).toBe("no-candidates");
+      expect(runPostEffectMulti).not.toHaveBeenCalled();
+      expect(saveBaseline).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps sending a change for a deleted phase", async () => {
+    vi.mocked(buildCodexSnapshot).mockResolvedValue({
+      ...built,
+      snapshot: {
+        ...snap,
+        phases: [
+          {
+            phaseId: "deleted",
+            label: "削除済み",
+            summary: "new deleted-phase value",
+            contentPlain: null,
+            details: [],
+          },
+        ],
+      },
+    });
+    vi.mocked(getBaseline).mockResolvedValue({
+      ...snap,
+      phases: [
+        {
+          phaseId: "deleted",
+          label: "削除済み",
+          summary: "old deleted-phase value",
+          contentPlain: null,
+          details: [],
+        },
+      ],
+    });
+    vi.mocked(narrowCandidateScenes).mockResolvedValue([
+      { sceneId: "s1", score: 1, matchedBy: ["dense"] },
+    ]);
+
+    const result = await runImpactReview("e1");
+
+    expect(result.status).toBe("started");
+    const payload = JSON.parse(
+      vi.mocked(runPostEffectMulti).mock.calls[0][0].scenes[0]
+        .codex_payload_json,
+    );
+    expect(payload.changes).toContainEqual(
+      expect.objectContaining({
+        field: "phase_summary",
+        phase: "削除済み",
+        new: "new deleted-phase value",
+      }),
+    );
   });
 
   it("sends a basic summary change to scenes with no phase summary override", async () => {

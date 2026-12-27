@@ -26,6 +26,11 @@ vi.mock("@/features/codex/phaseApi", () => ({
     async (entryId: string) =>
       usePhaseStore.getState().phasesByEntry[entryId] ?? [],
   ),
+  listDetailOverridesByPhaseIds: vi.fn(async (phaseIds: string[]) =>
+    phaseIds.flatMap(
+      (phaseId) => usePhaseStore.getState().detailOverrides[phaseId] ?? [],
+    ),
+  ),
 }));
 vi.mock("@/features/codex/context/codexHiddenFromAi", () => ({
   visibleCodexForAi: vi.fn(),

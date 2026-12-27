@@ -37,7 +37,10 @@ import {
 import { buildCodexSnapshot, type CodexSnapshotResult } from "./snapshot";
 import { getBaseline, saveBaseline } from "./baseline";
 import { narrowCandidateScenes, type SceneCandidate } from "./narrowing";
-import { listPhasesByEntry } from "@/features/codex/phaseApi";
+import {
+  listDetailOverridesByPhaseIds,
+  listPhasesByEntry,
+} from "@/features/codex/phaseApi";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import {
   readAiPhaseModeValue,
@@ -183,9 +186,20 @@ async function payloadsForScenes(
   lang: string,
 ): Promise<ImpactScenePayload[]> {
   const phases = await listPhasesByEntry(entryId);
+  const detailOverrides = await listDetailOverridesByPhaseIds(
+    phases.map((phase) => phase.id),
+  );
+  const detailOverridePhaseIds = new Map<string, Set<string>>();
+  for (const override of detailOverrides) {
+    if (override.value === undefined) continue;
+    const definitions =
+      detailOverridePhaseIds.get(override.phaseId) ?? new Set();
+    definitions.add(override.definitionId);
+    detailOverridePhaseIds.set(override.phaseId, definitions);
+  }
   const state = usePhaseStore.getState();
-  const detailOverrides = state.detailOverrides;
   const mode = resolveAiPhaseMode(readAiPhaseModeValue(state));
+  const existingPhaseIds = new Set(phases.map((phase) => phase.id));
   const positionedPhaseIds = new Set(
     phases
       .filter(
@@ -228,17 +242,14 @@ async function payloadsForScenes(
           )?.[0];
           return (
             definitionId !== undefined &&
-            (detailOverrides[phase.id] ?? []).some(
-              (detail) =>
-                detail.definitionId === definitionId &&
-                detail.value !== undefined,
-            )
+            (detailOverridePhaseIds.get(phase.id)?.has(definitionId) ?? false)
           );
         };
         if (phaseId === undefined) {
           return !applicablePhases.some(isOverridden);
         }
-        if (!positionedPhaseIds.has(phaseId)) return true;
+        if (!existingPhaseIds.has(phaseId)) return true;
+        if (!positionedPhaseIds.has(phaseId)) return false;
         if (!applicableIds.has(phaseId)) return false;
         const phaseIndex = applicablePhases.findIndex(
           (phase) => phase.id === phaseId,
@@ -760,17 +771,8 @@ export async function runImpactReview(
   );
 
   if (scenes.length === 0) {
-    if (archivedSceneIds.size > 0 || excludedArchivedSceneIds.size > 0) {
-      return {
-        status: "no-candidates",
-        changeCount: changes.length,
-        changeSummary,
-        candidateSceneCount: 0,
-      };
-    }
-    const advanced = await advanceBaselineIfInputsCurrent([]);
     return {
-      status: advanced ? "no-candidates" : "source-changed",
+      status: "no-candidates",
       changeCount: changes.length,
       changeSummary,
       candidateSceneCount: 0,

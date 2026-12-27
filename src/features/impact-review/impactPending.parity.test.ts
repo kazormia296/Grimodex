@@ -17,6 +17,7 @@ vi.mock("./baseline", () => ({ getBaseline: vi.fn(), saveBaseline: vi.fn() }));
 vi.mock("./narrowing", () => ({ narrowCandidateScenes: vi.fn() }));
 vi.mock("@/features/codex/phaseApi", () => ({
   listPhasesByEntry: vi.fn().mockResolvedValue([]),
+  listDetailOverridesByPhaseIds: vi.fn().mockResolvedValue([]),
 }));
 vi.mock("@/features/post-effect/api", () => ({ runPostEffectMulti: vi.fn() }));
 vi.mock("@/features/post-effect/consistencyPayloadBuilder", () => ({

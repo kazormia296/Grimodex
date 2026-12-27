@@ -21,6 +21,7 @@ vi.mock("@/features/codex/phaseApi", () => ({
     async (entryId: string) =>
       usePhaseStore.getState().phasesByEntry[entryId] ?? [],
   ),
+  listDetailOverridesByPhaseIds: vi.fn().mockResolvedValue([]),
 }));
 vi.mock("@/features/post-effect/api", () => ({ runPostEffectMulti: vi.fn() }));
 vi.mock("@/features/post-effect/consistencyPayloadBuilder", () => ({
