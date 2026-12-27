@@ -29,9 +29,6 @@ import { createProfileEgressGate } from "./profileEgress.js";
 import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 
 vi.mock("electron", () => ({ BrowserWindow: {}, dialog: {}, ipcMain: {} }));
-vi.mock("@/features/semantic-search/scheduler", () => ({
-  scheduleChatIndex: vi.fn(),
-}));
 
 beforeAll(async () => {
   await loadMastraForTest();
@@ -65,75 +62,6 @@ type Write = {
     content: unknown;
   }[];
 };
-
-// 画面の完了処理と Drizzle は本物を使い、DB の橋だけを一時 workspace に向ける。
-async function persistInRenderer(
-  native: Native,
-  request: MastraAgentTurnStartRequest,
-  memorySaved: boolean | undefined,
-  answer: string,
-) {
-  vi.stubGlobal("window", {
-    grimodex: {
-      listen: () => () => {},
-      invoke: async (
-        command: string,
-        args: { sql: string; params: unknown; method: string },
-      ) => {
-        if (command !== "db_execute") throw new Error(command);
-        const { sql, params, method } = args;
-        return {
-          ok: true,
-          value: JSON.parse(await native.dbExecute(sql, params, method)),
-        };
-      },
-    },
-  });
-  onTestFinished(() => {
-    vi.unstubAllGlobals();
-  });
-  const apiPath = "@/features/chat/chatApi";
-  const recoveryPath = "@/application/chat/chatTurnRecovery";
-  const chatApi = await import(/* @vite-ignore */ apiPath);
-  const { createTurnRecovery } = await import(/* @vite-ignore */ recoveryPath);
-  const { chatSessionId: sessionId, userMessageId, chatMessageId } = request;
-  const content = request.messages.at(-1)!.content;
-  const createdAt = "2026-01-01T00:00:00.000Z";
-  const recovery = createTurnRecovery({
-    runtime: {
-      persistCompletedTurn: ({ retry }: { retry: () => Promise<void> }) =>
-        retry(),
-    },
-    chatApi,
-    content,
-    userMessage: {
-      id: userMessageId,
-      sessionId,
-      role: "user",
-      content,
-      createdAt,
-    },
-  });
-  await recovery.persistAgentTurn({
-    sessionId,
-    memorySaved,
-    lastMessage: {
-      id: chatMessageId,
-      sessionId,
-      role: "assistant",
-      content: answer,
-    },
-    assistantRow: {
-      persist: () =>
-        chatApi.addMessage(sessionId, "assistant", answer, {
-          id: chatMessageId,
-          recordTimelapse: false,
-        }),
-    },
-    commitAssistantReplacement: vi.fn(),
-    finalize: vi.fn(),
-  });
-}
 
 async function fixture(open = true) {
   const root = await mkdtemp(path.join(os.tmpdir(), "memory-order-"));
@@ -353,14 +281,7 @@ async function fixture(open = true) {
     status = word === "completed" ? "completed" : "cancelled",
   ) => {
     const completed = result?.status === "completed" ? result : undefined;
-    if (completed && word === "completed")
-      await persistInRenderer(
-        native,
-        args,
-        completed.memorySaved,
-        completed.loopResult?.finalText ?? "response",
-      );
-    else if (!completed?.memorySaved)
+    if (!completed?.memorySaved)
       await native.dbExecute(
         "INSERT INTO chat_messages(id,session_id,role,content) VALUES (?,?,'assistant',?)",
         [
@@ -848,47 +769,6 @@ it("閉じた入口では記憶と記録器を呼ばない", async () => {
   expect(f.start).not.toHaveBeenCalled();
   expect(f.send).not.toHaveBeenCalled();
 });
-
-it.each(["both", "reply-only", "user-only", "neither"])(
-  "画面の完了後に予約 ID の作者の本文と返答が一行ずつ残る（本体の保存: %s）",
-  async (mode) => {
-    const f = await fixture();
-    const { userMessageId, chatSessionId, messages } = f.request;
-    const savesUser = mode === "both" || mode === "user-only";
-    const savesReply = mode === "both" || mode === "reply-only";
-    f.before.mockImplementationOnce(async (write) => {
-      write.messages = write.messages!.filter((m) =>
-        m.role === "user" ? savesUser : savesReply,
-      );
-    });
-    const result = await f.generate();
-    expect(result).toMatchObject({
-      status: "completed",
-      memorySaved: savesReply,
-    });
-    expect(JSON.stringify(f.send.mock.calls)).not.toContain(userMessageId);
-    if (savesUser)
-      expect(await f.row(userMessageId)).toMatchObject({
-        role: "user",
-        content: messages.at(-1)!.content,
-      });
-    else expect(await f.row(userMessageId)).toBeUndefined();
-    await f.finish(f.request, f.context, "completed", result);
-    const rows = await f.db
-      .prepare(
-        "SELECT id,role,content FROM chat_messages WHERE session_id=? ORDER BY role",
-      )
-      .all(chatSessionId);
-    expect(rows).toEqual([
-      {
-        id: savesReply ? expect.any(String) : f.request.chatMessageId,
-        role: "assistant",
-        content: "response",
-      },
-      { id: userMessageId, role: "user", content: messages.at(-1)!.content },
-    ]);
-  },
-);
 
 it("保存件数が同じでも今回の返答 ID が返らなければ画面が保存する", async () => {
   const f = await fixture();

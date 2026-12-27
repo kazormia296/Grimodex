@@ -583,7 +583,6 @@ describe("Mastra の道具だけの返答の保存", () => {
     });
     vi.spyOn(chatApi, "getSessionForProject").mockResolvedValue(session);
     vi.spyOn(chatApi, "listSummaries").mockResolvedValue([]);
-    vi.spyOn(chatApi, "listMessages").mockResolvedValue([user]);
     vi.spyOn(chatApi, "deleteMessage").mockResolvedValue(undefined);
     vi.spyOn(chatApi, "addMessage").mockImplementation(
       async (sessionId, role, content, extra) => ({
@@ -854,9 +853,8 @@ describe("Mastra の道具だけの返答の保存", () => {
   }
 
   it.each([true, false, undefined])(
-    "作者の行がなければ保存し、本体が保存した返答と prompt だけを省く（memorySaved=%s）",
+    "完了時は本体が返答を保存した場合だけ画面の保存を省く（memorySaved=%s）",
     async (memorySaved) => {
-      vi.spyOn(chatApi, "listMessages").mockResolvedValue([]);
       vi.spyOn(chatApi, "saveMessagePrompt").mockResolvedValue(undefined);
       respond(
         { finalText: "answer", toolCallRecords: [] },
@@ -866,14 +864,7 @@ describe("Mastra の道具だけの返答の保存", () => {
       await send();
       expect(lastReply().content).toBe("answer");
       if (memorySaved) {
-        expect(chatApi.addMessage).toHaveBeenCalledExactlyOnceWith(
-          session.id,
-          "user",
-          "first",
-          expect.objectContaining({
-            id: mastraMocks.start.mock.calls[0]![0].userMessageId,
-          }),
-        );
+        expect(chatApi.addMessage).not.toHaveBeenCalled();
         expect(chatApi.saveMessagePrompt).not.toHaveBeenCalled();
       } else {
         expect(
@@ -885,26 +876,6 @@ describe("Mastra の道具だけの返答の保存", () => {
           ["assistant", "answer"],
         ]);
       }
-    },
-  );
-
-  it.each([true, false])(
-    "本体に同じ ID の作者の行があれば書き直さない（memorySaved=%s）",
-    async (memorySaved) => {
-      vi.spyOn(chatApi, "listMessages").mockImplementation(async () => [
-        { ...user, id: mastraMocks.start.mock.calls[0]![0].userMessageId },
-      ]);
-      vi.spyOn(chatApi, "saveMessagePrompt").mockResolvedValue(undefined);
-      respond(
-        { finalText: "answer", toolCallRecords: [] },
-        undefined,
-        memorySaved,
-      );
-      await send();
-      expect(chatApi.listMessages).toHaveBeenCalledWith(session.id);
-      expect(
-        vi.mocked(chatApi.addMessage).mock.calls.map(([, role]) => role),
-      ).toEqual(memorySaved ? [] : ["assistant"]);
     },
   );
 

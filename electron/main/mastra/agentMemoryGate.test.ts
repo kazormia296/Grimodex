@@ -93,9 +93,7 @@ function mockBackend(): NapiMemoryBackendLike & NapiMemoryVectorBackendLike {
 describe("Mastra Memory flag M seam", () => {
   beforeEach(() => {
     mocks.configs.length = 0;
-    mocks.generate
-      .mockClear()
-      .mockResolvedValue({ response: { dbMessages: [] } });
+    mocks.generate.mockClear();
   });
 
   it("leaves Agent memory unset while flag M is closed", async () => {
@@ -114,16 +112,13 @@ describe("Mastra Memory flag M seam", () => {
   });
 
   it("uses the Native adapters when flag M is open", async () => {
-    const current = { id: "reserved", role: "user" as const, content: "hello" };
-    const result = await new MemoryRuntimeOwner(mockBackend()).withTurn(
+    await new MemoryRuntimeOwner(mockBackend()).withTurn(
       () => {},
       (backend) =>
-        createMastraAgentRuntime().runTurn({
-          ...turn({ backend, projectId: "p1", chatSessionId: "s1" }),
-          messages: [current],
-        }),
+        createMastraAgentRuntime().runTurn(
+          turn({ backend, projectId: "p1", chatSessionId: "s1" }),
+        ),
     );
-    expect(result).toEqual({ memorySaved: false });
 
     const memory = mocks.configs[0]?.memory;
     expect(memory).toBeInstanceOf(Memory);
@@ -139,7 +134,7 @@ describe("Mastra Memory flag M seam", () => {
     );
     expect((memory as Memory).vector).toBeInstanceOf(NativeMemoryVector);
     expect(mocks.generate).toHaveBeenCalledWith(
-      [current],
+      [{ role: "user", content: "hello" }],
       expect.objectContaining({ memory: { thread: "s1", resource: "r1" } }),
     );
   });

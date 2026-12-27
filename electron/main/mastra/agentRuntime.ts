@@ -620,9 +620,11 @@ function createRuntime(
           : input.systemVolatileTail;
       assertAgentToolsAllowed(Object.keys(await agent.listTools()));
       if (input.memory) input.signal.throwIfAborted();
-      // M turn は SDK が保存に使う user の予約 ID を落とさない。
-      const prompt: ModelMessage[] = messages.map((message) =>
-        memory ? message : { role: message.role, content: message.content },
+      const prompt = messages.map(
+        (message): ModelMessage =>
+          message.role === "user"
+            ? { role: "user", content: message.content }
+            : { role: "assistant", content: message.content },
       );
       const result = await agent.generate(
         history ? [...prompt, ...history.messages] : prompt,

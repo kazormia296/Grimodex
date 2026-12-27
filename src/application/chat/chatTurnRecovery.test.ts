@@ -55,7 +55,6 @@ describe("createTurnRecovery", () => {
         generateSessionTitle: vi.fn(),
         saveMessagePrompt: vi.fn(),
         updateSessionTitleIfAutomatic: vi.fn(),
-        listMessages: vi.fn(),
       },
       get: () => ({ sessions: [] }) as unknown as ChatState,
       set: vi.fn(),
@@ -156,7 +155,6 @@ function setupAgentRunRecovery(
     generateSessionTitle: vi.fn(),
     saveMessagePrompt: vi.fn(),
     updateSessionTitleIfAutomatic: vi.fn(),
-    listMessages: vi.fn(),
   };
   const get = vi.fn(
     () =>
@@ -302,7 +300,6 @@ describe("CLI の識別子で失敗した保存済みの回", () => {
         generateSessionTitle: vi.fn(),
         saveMessagePrompt: vi.fn(),
         updateSessionTitleIfAutomatic: vi.fn(),
-        listMessages: vi.fn(),
       },
       get: () =>
         ({
