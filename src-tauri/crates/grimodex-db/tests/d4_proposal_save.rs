@@ -1218,19 +1218,38 @@ fn approved_unlinked_d4_candidate_prepares_and_applies_derived_foreshadow_create
         nx::narrative_extraction_prepare_commit(&db, plan.clone())
     });
     add_beat(&db, "a");
+    let mut mutated_operation = plan.clone();
+    mutated_operation.operations[0].payload["title"] = json!("tampered");
+    reject(&db, "NEX_PROPOSAL_PAYLOAD_MISMATCH", || {
+        nx::narrative_extraction_prepare_commit(&db, mutated_operation)
+    });
     let prepared = nx::narrative_extraction_prepare_commit(&db, plan.clone()).unwrap();
     let applied = nx::narrative_extraction_apply_commit(
         &db,
         ApplyCommitPayload {
             project_id: "p".into(),
             prepared_commit_id: prepared["preparedCommitId"].as_str().unwrap().into(),
-            request_id: plan.request_id,
-            session_id: plan.session_id,
+            request_id: plan.request_id.clone(),
+            session_id: plan.session_id.clone(),
             expected_version: prepared["version"].as_i64(),
         },
     )
     .unwrap();
     assert_eq!(applied["status"], "applied");
+    let counts_after_apply = counts(&db);
+    let replay = nx::narrative_extraction_apply_commit(
+        &db,
+        ApplyCommitPayload {
+            project_id: "p".into(),
+            prepared_commit_id: prepared["preparedCommitId"].as_str().unwrap().into(),
+            request_id: plan.request_id.clone(),
+            session_id: plan.session_id.clone(),
+            expected_version: prepared["version"].as_i64(),
+        },
+    )
+    .unwrap();
+    assert_eq!(replay["idempotentReplay"], true);
+    assert_eq!(counts(&db), counts_after_apply);
     let (_, sealed_envelope) = stored(&db, &saved);
     let expected_token = sealed_envelope["citedSceneDigests"]["project:scene:a"]
         .as_str()
@@ -1486,7 +1505,7 @@ fn d4_apply_allows_hidden_or_deleted_unquoted_scenes() {
 }
 
 #[test]
-fn d4_apply_rejects_overlapping_candidates_before_writing() {
+fn d4_apply_rejects_same_plan_cross_proposal_and_author_overlaps_before_writing() {
     let db = database(FORESHADOW);
     add_beat(&db, "a");
     let mut input = set(FORESHADOW);
@@ -1581,10 +1600,45 @@ fn d4_apply_rejects_overlapping_candidates_before_writing() {
     reject(&db, "NEX_FORESHADOW_SETUP_OVERLAP", || {
         nx::narrative_extraction_prepare_commit(&db, plan.clone())
     });
+    let mut cross_proposal_plan = plan.clone();
+    let first_setup = cross_proposal_plan.operations[0].payload["setups"][0].clone();
+    let mut second_setup = first_setup.clone();
+    second_setup["setupId"] = json!(id("d4-setup", "s2"));
+    cross_proposal_plan.operations[0].payload["setups"] = json!([first_setup]);
+    let mut second_operation = cross_proposal_plan.operations[0].clone();
+    second_operation.proposal_id = "prop-2".into();
+    second_operation.revision_id = "revision-2".into();
+    second_operation.payload["setups"] = json!([second_setup]);
+    cross_proposal_plan.operations.push(second_operation);
+    reject(&db, "NEX_FORESHADOW_SETUP_OVERLAP", || {
+        nx::narrative_extraction_prepare_commit(&db, cross_proposal_plan)
+    });
+    sql(
+        &db,
+        "INSERT INTO foreshadows
+           (id, project_id, title, intent, notes, payoff_scene_id, payoff_from_pos,
+            payoff_to_pos, payoff_confirmed, abandoned, secret, load_bearing, mechanism,
+            version, codex_link_dirty_at, created_at, updated_at)
+         VALUES ('author-f', 'p', 'Existing', 'intent', 'notes', NULL, NULL, NULL,
+                 0, 0, 0, 'critical', 'misdirection', 0, 77, 1, 1);
+         INSERT INTO foreshadow_setups
+           (id, foreshadow_id, scene_id, from_pos, to_pos, kind, role, strength,
+            ai_strength, ai_reasoning, attribution, ai_rationale, last_evaluated_at,
+            is_orphan, evidence_anchor_id, semantic_key, created_at, updated_at)
+         VALUES ('author-setup', 'author-f', 'a', 2, 5, 'designated_existing',
+                 'primary', 'strong', NULL, NULL, 'human', NULL, NULL, 0,
+                 'author-evidence', 'author-key', 1, 1);",
+    );
+    let mut author_overlap_plan = plan.clone();
+    author_overlap_plan.operations[0].payload["setups"] =
+        json!([author_overlap_plan.operations[0].payload["setups"][0].clone()]);
+    reject(&db, "NEX_FORESHADOW_SETUP_OVERLAP", || {
+        nx::narrative_extraction_prepare_commit(&db, author_overlap_plan)
+    });
     db.with_conn(|conn| {
         let count: i64 =
             conn.query_row("SELECT count(*) FROM foreshadows", [], |row| row.get(0))?;
-        assert_eq!(count, 0);
+        assert_eq!(count, 1);
         Ok(())
     })
     .unwrap();

@@ -2442,6 +2442,38 @@ fn validate_commit_plan(
 
     let current_chronicle = current_chronicle_run_spec_for_run(conn, ctx.project_id, ctx.run_id)?;
     let mut chronicle_document_authority = None;
+    let mut d4_ranges: Vec<(String, i64, i64, String)> = Vec::new();
+    for op in ctx
+        .operations
+        .iter()
+        .filter(|op| op.kind == "foreshadow.aggregate.create")
+    {
+        for field in ["setups", "payoffs"] {
+            if let Some(items) = op.payload.get(field).and_then(Value::as_array) {
+                for item in items {
+                    let (Some(scene), Some(from), Some(to)) = (
+                        item.get("sceneId").and_then(Value::as_str),
+                        item.get("fromPos").and_then(Value::as_i64),
+                        item.get("toPos").and_then(Value::as_i64),
+                    ) else {
+                        continue;
+                    };
+                    anyhow::ensure!(
+                        d4_ranges.iter().all(
+                            |(prior_scene, prior_from, prior_to, prior_proposal)| {
+                                prior_proposal == &op.proposal_id
+                                    || prior_scene != scene
+                                    || *prior_to <= from
+                                    || to <= *prior_from
+                            },
+                        ),
+                        "NEX_FORESHADOW_SETUP_OVERLAP: D4 candidates overlap each other"
+                    );
+                    d4_ranges.push((scene.to_owned(), from, to, op.proposal_id.clone()));
+                }
+            }
+        }
+    }
 
     let has_chronicle = ctx.operations.iter().any(|op| is_chronicle_op(&op.kind));
     if has_chronicle {
@@ -3078,7 +3110,7 @@ fn compile_d4_foreshadow_create(
     for setup in &setups {
         let overlap: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM foreshadow_setups WHERE scene_id=?1
-              AND from_pos < ?3 AND to_pos > ?2)",
+              AND is_orphan=0 AND from_pos < ?3 AND to_pos > ?2)",
             params![
                 setup["sceneId"].as_str(),
                 setup["fromPos"].as_i64(),

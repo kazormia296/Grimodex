@@ -817,17 +817,7 @@ fn append_canonical_inline_text<E>(
             *pm_offset += 1;
             record_projection_segment(segments, canonical_from, *offset, pm_from, *pm_offset);
         }
-        _ => {
-            if let Some(children) = node.get("content").and_then(Value::as_array) {
-                for child in children {
-                    append_canonical_inline_text(
-                        child, offset, pm_offset, segments, ranges, emit, check,
-                    )?;
-                }
-            } else {
-                segments.push(UNMAPPABLE_PROJECTION_SEGMENT);
-            }
-        }
+        _ => segments.push(UNMAPPABLE_PROJECTION_SEGMENT),
     }
     Ok(())
 }
@@ -908,7 +898,9 @@ fn collect_canonical_blocks<E>(
             if node.get("type").and_then(Value::as_str) == Some("image") {
                 emit_canonical_piece("\u{fffc}", offset, emit)?;
             }
-            *pm_offset += 1;
+            if prior_blocks == 0 {
+                *pm_offset += 1;
+            }
             if node.get("type").and_then(Value::as_str) == Some("image") {
                 record_projection_segment(segments, canonical_from, *offset, pm_from, *pm_offset);
             } else if prior_blocks > 0 {
@@ -930,6 +922,10 @@ fn collect_canonical_blocks<E>(
                         | "generatedProseBlock"
                 )
             );
+            if !is_positioned_container {
+                segments.push(UNMAPPABLE_PROJECTION_SEGMENT);
+                return Ok(ranges);
+            }
             if is_positioned_container {
                 *pm_offset += 1;
             }
@@ -4932,10 +4928,40 @@ mod tests {
     }
 
     #[test]
+    fn canonical_projection_maps_single_and_consecutive_block_separators() {
+        for (storage, canonical_range, pm_range) in [
+            (
+                r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x"}]},{"type":"sceneBreak"},{"type":"paragraph","content":[{"type":"text","text":"y"}]}]}"#,
+                (3, 4),
+                (5, 6),
+            ),
+            (
+                r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x"}]},{"type":"sceneBreak"},{"type":"sceneBreak"},{"type":"paragraph","content":[{"type":"text","text":"y"}]}]}"#,
+                (4, 5),
+                (6, 7),
+            ),
+            (
+                r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x"}]},{"type":"image"},{"type":"paragraph","content":[{"type":"text","text":"y"}]}]}"#,
+                (4, 5),
+                (5, 6),
+            ),
+        ] {
+            let projection = try_scene_projection(storage).expect("scene projection");
+            assert_eq!(
+                projection.canonical_range_to_prosemirror(canonical_range.0, canonical_range.1),
+                Some(pm_range),
+                "storage: {storage}"
+            );
+        }
+    }
+
+    #[test]
     fn canonical_projection_refuses_unrecognized_nodes_for_position_mapping() {
         for storage in [
             r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"widget"}]}]}"#,
+            r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"widget","content":[{"type":"text","text":"nested"}]}]}]}"#,
             r#"{"type":"doc","content":[{"type":"widget"}]}"#,
+            r#"{"type":"doc","content":[{"type":"widget","content":[{"type":"paragraph","content":[{"type":"text","text":"nested"}]}]}]}"#,
         ] {
             let projection =
                 try_scene_projection(storage).expect("canonical text remains readable");
