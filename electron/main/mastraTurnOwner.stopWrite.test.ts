@@ -1,5 +1,10 @@
+import { ipcMain } from "electron";
 import { expect, it, vi } from "vitest";
-import { MASTRA_AGENT_TURN_TOTAL_TEXT_UTF16_MAX } from "../shared/mastraAgentTurnWire.js";
+import { IPC } from "../shared/ipcContract.js";
+import {
+  MASTRA_AGENT_TURN_TOTAL_TEXT_UTF16_MAX,
+  type MastraAgentTurnQuestionPayload,
+} from "../shared/mastraAgentTurnWire.js";
 import { deferred } from "../test-fixtures/deferred.js";
 import { nativeSqlPolicyV3 } from "./d2aSqlPolicyFixture.js";
 import { createProfileEgressGate } from "./profileEgress.js";
@@ -12,7 +17,17 @@ import {
 import {
   agentAuthorityRequestId,
   consumeAndBindAgentAuthorityCapability,
+  registerIpcRouter,
 } from "./ipc.js";
+
+vi.mock("electron", () => ({
+  BrowserWindow: { fromWebContents: () => null },
+  ipcMain: { handle: vi.fn() },
+}));
+vi.mock("./shellCommands.js", () => ({
+  buildShellCommandHandlers: () => ({}),
+  registerShellBridgeHandlers: vi.fn(),
+}));
 
 const treeRow = { tempId: "tmp:s", nodeType: "scene", title: "test" };
 const tree = {
@@ -359,36 +374,100 @@ it.each([
   },
 );
 
+function treePayload(question: MastraAgentTurnQuestionPayload) {
+  const { toolCallId, authorization } = question;
+  const { executionId, chatMessageId, mainOwnedProvenanceId, capability } =
+    authorization!;
+  return {
+    ...question.args,
+    projectId,
+    requestId: agentAuthorityRequestId({
+      toolName: tree.name,
+      projectId,
+      executionId,
+      toolCallId,
+    }),
+    origin: "ai-apply",
+    toolCallId,
+    executionId,
+    chatMessageId,
+    mainOwnedProvenanceId,
+    agentAuthorityCapability: capability,
+    creates: [
+      { ...treeRow, id: "s", parentId: null, sortOrder: "a0", synopsis: null },
+    ],
+    updates: [],
+  };
+}
+
+it.each([true, false])(
+  "apply_ai_tree_plan の委譲は有効な turn だけで書き込む（Stop: %s）",
+  async (stop) => {
+    const h = fixture([tree]);
+    const writer = vi.fn(async () => JSON.stringify({ versions: [] }));
+    h.backend.aiTreePlanApply = writer;
+    const handle = vi.mocked(ipcMain.handle).mockClear();
+    registerIpcRouter(
+      h.backend,
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      h.owner,
+    );
+    const invoke = handle.mock.calls.find(
+      ([channel]) => channel === IPC.invoke,
+    )![1];
+    const started = h.run();
+    const payload = {
+      ...treePayload(await h.question),
+      sessionId: "writer",
+      redo: false,
+      updatedAt: "2026-12-04T00:00:00.000Z",
+    };
+    const policy = deferred<string>();
+    const read = vi.fn(() => policy.promise);
+    h.backend.dbExecute = read;
+    try {
+      const result = invoke(
+        { sender: h.context.sender } as Parameters<typeof invoke>[0],
+        "ai_tree_plan_apply",
+        { payload },
+      );
+      expect(read).toHaveBeenCalledOnce();
+      if (stop) expect(h.stop()).toBe(true);
+      policy.resolve(h.policyRow(true));
+      const response = await result;
+      expect(writer).toHaveBeenCalledTimes(stop ? 0 : 1);
+      expect(response).toMatchObject(
+        stop ? { ok: false, error: "AGENT_TOOL_POLICY_DENIED" } : { ok: true },
+      );
+    } finally {
+      policy.resolve("{}");
+      h.stop();
+      await started;
+    }
+  },
+);
+
 it.each(["before", "after", "none"])(
   "S4/U5: renderer write result (Stop: %s)",
   async (when) => {
     const h = fixture([tree]);
     const started = h.run();
     const question = await h.question;
-    const { toolCallId, authorization } = question;
-    const { executionId, chatMessageId, mainOwnedProvenanceId, capability } =
-      authorization!;
-    const requestId = agentAuthorityRequestId({
-      toolName: tree.name,
-      projectId,
-      executionId,
-      toolCallId,
-    });
+    const { toolCallId } = question;
     const bound = await consumeAndBindAgentAuthorityCapability(
       "ai_tree_plan_apply",
-      {
-        ...question.args,
-        projectId,
-        requestId,
-        origin: "ai-apply",
-        toolCallId,
-        executionId,
-        chatMessageId,
-        mainOwnedProvenanceId,
-        agentAuthorityCapability: capability,
-        creates: [{ ...treeRow, id: "s", parentId: null, sortOrder: "a0" }],
-        updates: [],
-      },
+      treePayload(question),
       h.context.sender.id,
       h.backend,
       h.context.callerIdentity,
