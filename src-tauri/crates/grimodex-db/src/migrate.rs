@@ -510,16 +510,31 @@ impl Database {
     }
 
     pub fn migrate(&self) -> anyhow::Result<()> {
-        self.migrate_impl(false)
+        self.migrate_impl(false)?;
+        self.retry_discarded_messages()
+    }
+
+    fn retry_discarded_messages(&self) -> anyhow::Result<()> {
+        let mut conn = self.lock_conn()?;
+        if conn
+            .prepare(
+                "SELECT 1 FROM agent_runs WHERE status='discarded' AND checkpoint IS NOT NULL",
+            )?
+            .exists([])?
+        {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            crate::agent_runs::retry_discarded(&tx)?;
+            tx.commit()?;
+        }
+        Ok(())
     }
 
     /// Open-time operational recovery for a DB that already satisfies the
     /// current schema checkpoint. Must not run schema DDL — Gate A requires
     /// upgrades to go through the shadow migration supervisor instead.
     pub(crate) fn recover_open_time_state_without_schema_ddl(&self) -> anyhow::Result<()> {
-        let conn = self.lock_conn()?;
-        Self::recover_interrupted_post_effect_runs(&conn)?;
-        Ok(())
+        Self::recover_interrupted_post_effect_runs(&*self.lock_conn()?)?;
+        self.retry_discarded_messages()
     }
 
     /// 復元の検査では、現行の版に揃った DB は通常の移行と同じく早期終了する。
@@ -2720,6 +2735,13 @@ impl Database {
         )?;
         // 出来事の詳細（リッチテキスト = ProseMirror JSON）。既存 DB へは素 ALTER で追加。
         Self::add_column_if_missing(&conn, "events", "detail", "TEXT")?;
+        // 承認で仮の日付を使った由来（既定 NULL）。補完の日付の書込みより前に欄を揃える。
+        Self::add_column_if_missing(
+            &conn,
+            "events",
+            "date_origin",
+            "TEXT NULL CHECK (date_origin IS NULL OR date_origin = 'app-provisional')",
+        )?;
 
         // 出来事への参加 codex（多対多）。主参加は events.primary_codex_id。
         // src/db/schema.ts の eventParticipants とミラー。

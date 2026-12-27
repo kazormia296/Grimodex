@@ -11061,16 +11061,6 @@ impl Backend {
 
     /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
     #[napi(ts_return_type = "Promise<string>")]
-    pub fn memory_message_write(
-        &self,
-        env: Env,
-        payload: serde_json::Value,
-    ) -> Result<napi::JsObject> {
-        run_memory_payload(env, &self.state, payload, memory::message_write)
-    }
-
-    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
-    #[napi(ts_return_type = "Promise<string>")]
     pub fn memory_message_delete(
         &self,
         env: Env,
@@ -16957,6 +16947,38 @@ impl Backend {
             payload,
             narrative_extraction::narrative_extraction_append_revision_with_control,
         )
+        .await
+    }
+
+    #[napi]
+    pub async fn narrative_extraction_discard_unreadable_d4_proposal(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        let project_id = payload
+            .get("projectId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.trim().is_empty() && value.len() <= 512)
+            .ok_or_else(|| Error::from_reason("invalid projectId"))?
+            .to_owned();
+        let proposal_id = payload
+            .get("proposalId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.trim().is_empty() && value.len() <= 512)
+            .ok_or_else(|| Error::from_reason("invalid proposalId"))?
+            .to_owned();
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            with_db_state(&state.ws, |db| {
+                Ok(serde_json::to_string(
+                    &narrative_extraction::narrative_extraction_discard_unreadable_d4_proposal(
+                        db,
+                        project_id,
+                        proposal_id,
+                    )?,
+                )?)
+            })
+        })
         .await
     }
 

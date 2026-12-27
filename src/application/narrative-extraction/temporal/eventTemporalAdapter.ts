@@ -1,4 +1,5 @@
 import type { EventPrecision } from "@/db/schema";
+import type { ChronicleCalendar } from "@/features/chronicle/chronicleTime";
 import type { TemporalTimelineRef } from "@/features/narrative-extraction/temporal/timeline";
 import { digestStableJson } from "@/features/narrative-extraction/source/digest";
 import type {
@@ -68,6 +69,7 @@ export interface EventTemporalProjectionContext {
 export interface AdaptEventTemporalRowsInput {
   readonly projectId: string;
   readonly calendar: AdapterCalendarIdentity | null;
+  readonly chronicleCalendar?: ChronicleCalendar | null;
   readonly rows: readonly EventTemporalDomainRow[];
   readonly timeline?: TemporalTimelineRef;
   readonly projection?: EventTemporalProjectionContext;
@@ -270,29 +272,29 @@ export async function adaptEventTemporalRows(
     if (projection.folded) continue;
 
     const precision = row.precision as EventPrecision;
-    constraints.push(
-      await makeAbsoluteConstraint({
-        id: `virtual:event:${encodeURIComponent(row.eventId)}:start`,
+    const startConstraint = await makeAbsoluteConstraint({
+      id: `virtual:event:${encodeURIComponent(row.eventId)}:start`,
+      nodeId,
+      endpoint: hasEnd ? "start" : "point",
+      value: start,
+      precision,
+      calendar: snapshot.calendar as AdapterCalendarIdentity,
+      chronicleCalendar: snapshot.chronicleCalendar ?? null,
+      authority: projection.authority,
+    });
+    if (startConstraint) constraints.push(startConstraint);
+    if (hasEnd) {
+      const endConstraint = await makeAbsoluteConstraint({
+        id: `virtual:event:${encodeURIComponent(row.eventId)}:end`,
         nodeId,
-        endpoint: hasEnd ? "start" : "point",
-        value: start,
+        endpoint: "end",
+        value: end,
         precision,
         calendar: snapshot.calendar as AdapterCalendarIdentity,
+        chronicleCalendar: snapshot.chronicleCalendar ?? null,
         authority: projection.authority,
-      }),
-    );
-    if (hasEnd) {
-      constraints.push(
-        await makeAbsoluteConstraint({
-          id: `virtual:event:${encodeURIComponent(row.eventId)}:end`,
-          nodeId,
-          endpoint: "end",
-          value: end,
-          precision,
-          calendar: snapshot.calendar as AdapterCalendarIdentity,
-          authority: projection.authority,
-        }),
-      );
+      });
+      if (endConstraint) constraints.push(endConstraint);
       if (
         row.precision === "exact" &&
         start.granularity === end.granularity &&

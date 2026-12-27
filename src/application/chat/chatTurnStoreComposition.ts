@@ -224,6 +224,9 @@ export function createConfiguredChatTurnStoreActions(
             : "send",
         ports.get,
         targetIsCurrent,
+        () => {
+          sendOptions._mastraOnly = true;
+        },
       );
       // 確認待ちには送信の admission を取らない。
       return decision === true

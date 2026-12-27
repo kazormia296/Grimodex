@@ -1,3 +1,5 @@
+import type { AgentRunNotifyRequest } from "../shared/agentRunLifecycleWire.js";
+import type { AgentRunTerminalReason } from "../shared/agentRunTypes.js";
 import type { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type { AgentRunState } from "./agentRunRecorderPort.js";
 import type { MainAgentAmbiguousCause } from "./mastra/agentAuditSink.js";
@@ -24,12 +26,32 @@ const closedStatuses = new Set<AgentRunState["status"]>([
 ]);
 // The legacy route checks the operation, independently of the turn's attachment.
 const registered = new Map<string, Closing | null>();
+const memorySaves = new Map<string, "pending" | "failed">();
 const operationKey = ({ senderId, operationId }: RunKey) =>
   JSON.stringify([senderId, operationId]);
 
-export function registerMastraRun(key: RunKey): void {
+export function registerMastraRun(key: RunKey, usesMemory = false): void {
   const id = operationKey(key);
-  if (!registered.has(id)) registered.set(id, null);
+  if (registered.has(id)) return;
+  registered.set(id, null);
+  if (usesMemory) memorySaves.set(id, "pending");
+}
+
+// These Native targets all set status=completed, even when the reply was truncated.
+export function mastraTerminalTarget(
+  key: RunKey,
+  target: AgentRunTerminalReason,
+) {
+  if (
+    target !== "completed" &&
+    target !== "limit_tokens" &&
+    target !== "output_truncated" &&
+    target !== "context_window_exceeded"
+  )
+    return target;
+  const saves = memorySaves.get(operationKey(key));
+  if (saves === "pending") throw new Error("MASTRA_MEMORY_SAVE_PENDING");
+  return saves === "failed" ? "record_failed" : target;
 }
 
 export function isMastraRunRegistered(key: RunKey): boolean {
@@ -82,19 +104,52 @@ export function listenForSenderExit(
   };
 }
 
-const returned = new Map<string, ReturnedKey>();
+export interface MastraCloseTarget {
+  forcedCause: MainAgentAmbiguousCause | null;
+  quitting: boolean;
+  reason: AgentRunTerminalReason;
+}
+
+// 読取専用の継続は画面の保存だけを待つ。永続 Run の登録・中断・閉じ直しはしない。
+interface ReadOnlySave {
+  identity: unknown;
+  profile: { isIssuedCallerIdentity(identity: unknown): boolean };
+  assistantMessageId: string;
+  finalizing?: boolean;
+}
+
+// 返却しなかった回も、閉じた証拠を得るまでは鍵と元の終端だけを残す。
+const returned = new Map<
+  string,
+  ReturnedKey & { close?: MastraCloseTarget; readOnlySave?: ReadOnlySave }
+>();
 const watches = new Map<number, { ids: Set<string>; unwatch(): void }>();
 
+export function rememberMastraClose(
+  { senderId, operationId, projectId, chatSessionId }: ReturnedKey,
+  close: MastraCloseTarget,
+) {
+  const id = operationKey({ senderId, operationId });
+  if (registered.has(id))
+    returned.set(id, {
+      senderId,
+      operationId,
+      projectId,
+      chatSessionId,
+      close,
+    });
+}
+
+export function isMastraRunSaving(key: RunKey): boolean {
+  return watches.get(key.senderId)?.ids.has(operationKey(key)) === true;
+}
+
 export function returnedMastraRuns({
-  senderId,
   projectId,
   chatSessionId,
-}: Omit<ReturnedKey, "operationId">) {
+}: Pick<ReturnedKey, "projectId" | "chatSessionId">) {
   return [...returned.values()].filter(
-    (row) =>
-      row.senderId === senderId &&
-      row.projectId === projectId &&
-      row.chatSessionId === chatSessionId,
+    (row) => row.projectId === projectId && row.chatSessionId === chatSessionId,
   );
 }
 
@@ -102,10 +157,20 @@ export function watchReturnedMastraRun(
   { senderId, operationId, projectId, chatSessionId }: ReturnedKey,
   context: SenderContext,
   interrupt: (key: RunKey & { projectId: string }) => void,
+  memorySaveFailed = false,
+  readOnlySave?: ReadOnlySave,
 ): void {
   const id = operationKey({ senderId, operationId });
-  if (!registered.has(id)) return;
-  returned.set(id, { senderId, operationId, projectId, chatSessionId });
+  if (!registered.has(id) && !readOnlySave) return;
+  if (memorySaveFailed) memorySaves.set(id, "failed");
+  else memorySaves.delete(id);
+  returned.set(id, {
+    senderId,
+    operationId,
+    projectId,
+    chatSessionId,
+    ...(readOnlySave && { readOnlySave }),
+  });
   const current = watches.get(senderId);
   if (current) {
     current.ids.add(id);
@@ -118,7 +183,8 @@ export function watchReturnedMastraRun(
     unwatch();
     for (const rowId of ids) {
       const row = returned.get(rowId);
-      if (row)
+      if (row?.readOnlySave) returned.delete(rowId);
+      else if (row)
         interrupt({
           senderId,
           operationId: row.operationId,
@@ -129,13 +195,48 @@ export function watchReturnedMastraRun(
   watches.set(senderId, { ids, unwatch });
 }
 
+export function notifyReadOnlyMastraSave(
+  key: RunKey,
+  identity: unknown,
+  request: AgentRunNotifyRequest,
+): "recorded" | "unrecorded" | undefined {
+  const row = returned.get(operationKey(key));
+  if (!row?.readOnlySave) return;
+  const save = row.readOnlySave;
+  if (save.identity !== identity || row.projectId !== request.projectId)
+    return "unrecorded";
+  if (request.event === "finalizing") {
+    if (request.assistantMessageId !== save.assistantMessageId)
+      return "unrecorded";
+    save.finalizing = true;
+  } else if (
+    request.event === "closed" ||
+    (request.event === "finalized" && save.finalizing)
+  ) {
+    forgetMastraRun(key);
+  } else return "unrecorded";
+  return "recorded";
+}
+
+export function forgetStaleReadOnlyMastraSaves(): void {
+  for (const row of returned.values()) {
+    const save = row.readOnlySave;
+    if (save && !save.profile.isIssuedCallerIdentity(save.identity))
+      forgetMastraRun(row);
+  }
+}
+
 export function forgetReturnedMastraRun(key: RunKey): void {
-  if (returned.has(operationKey(key))) forgetMastraRun(key);
+  const id = operationKey(key);
+  // 作業場が替われば閉じ直せないが、未確定の操作に旧経路の許可は出さない。
+  if (returned.get(id)?.close) returned.delete(id);
+  else if (returned.has(id)) forgetMastraRun(key);
 }
 
 export function forgetMastraRun(key: RunKey): void {
   const id = operationKey(key);
   registered.delete(id);
+  memorySaves.delete(id);
   if (!returned.delete(id)) return;
   const watch = watches.get(key.senderId);
   if (watch?.ids.delete(id) && !watch.ids.size) {

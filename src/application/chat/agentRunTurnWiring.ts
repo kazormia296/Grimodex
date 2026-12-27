@@ -50,7 +50,10 @@ type TurnAgentRun = AgentRunTurnHooks & {
     tools: { irCounts(): CheckpointCounts[2] },
   ): (cut: AgentLoopCut) => void;
   terminalWordForLoop: typeof terminalWordForAgentLoop;
-  abandoned(cause?: ChatStopCause): Promise<void> | undefined;
+  abandoned(
+    cause?: ChatStopCause,
+    mastraReturned?: boolean,
+  ): Promise<void> | undefined;
   closeUnconfirmed(cause?: ChatStopCause): Promise<void>;
 };
 
@@ -146,10 +149,24 @@ export function createTurnAgentRunFactory(notify: typeof notifyAgentRun) {
       finalized: () => hooks?.finalized() ?? noop(),
       closed: (word) => hooks?.closed(word) ?? noop(),
       terminalWordForLoop: terminalWordForAgentLoop,
-      abandoned: (cause) =>
-        hooks?.closed(
+      abandoned: (cause, mastraReturned) => {
+        // Mastra の開始は main 側。保存に進まない回も切替前の束縛で閉じる。
+        if (mastraReturned) {
+          return notifier
+            .adopt({
+              mastra: true,
+              operationId,
+              projectId,
+              chatSessionId,
+              assistantMessageId: turn.preflight.assistantMsg.id,
+              expectedWorkspacePath: workspacePath,
+            })
+            .closed("abandoned");
+        }
+        return hooks?.closed(
           terminalWordForStop(cause === "author_stop" ? undefined : cause),
-        ),
+        );
+      },
       closeUnconfirmed: (cause) => hooks?.closeUnconfirmed(cause) ?? noop(),
     };
   };

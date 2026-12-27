@@ -349,6 +349,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_scene_includes_task_text_and_prose_next_to_an_image() {
+        let server = make_writable_server(None);
+        let doc = serde_json::json!({"type":"doc", "content":[
+            {"type":"taskList", "content":[
+                {"type":"taskItem", "attrs":{"checked":true}, "content":[
+                    {"type":"paragraph", "content":[{"type":"text", "text":"原稿"}]}
+                ]}
+            ]},
+            {"type":"paragraph", "content":[
+                {"type":"image", "attrs":{"src":"page.png"}}, {"type":"text", "text":"挿絵"}
+            ]}
+        ]});
+        server
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE tree_nodes SET content=?1 WHERE id='s1'",
+                [doc.to_string()],
+            )
+            .unwrap();
+        let result = read_scene(
+            &server,
+            ReadSceneParams {
+                scene_id: Some("s1".into()),
+                title: None,
+            },
+        )
+        .await
+        .unwrap();
+        let value = serde_json::to_value(result).unwrap();
+        let scenes: serde_json::Value =
+            serde_json::from_str(value["content"][0]["text"].as_str().unwrap()).unwrap();
+        let body = scenes[0]["content"].as_str().unwrap();
+        assert!(body.contains("原稿") && body.contains("挿絵"), "{body}");
+    }
+
+    #[tokio::test]
     async fn read_scenes_batch_by_parent_id_returns_live_children_of_an_archived_folder() {
         // 行単位の規則：archived の folder の下の live の場面 s4 は読める（a-s2 は archived で出ない）。
         let conn = make_simple_db();

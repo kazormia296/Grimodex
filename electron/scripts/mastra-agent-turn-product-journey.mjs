@@ -718,9 +718,7 @@ export function createMastraAgentTurnJourney({ configureWorkspace }) {
       try {
         const invoke = (command, args) =>
           harness.invokeOk(gate.page, command, args);
-        // The app's own open of this workspace starts at launch. The journey's open below is
-        // a same-path reopen, and an overlapping one can fail the app's open (WORKSPACE_SWITCHING),
-        // so the journey waits for the app's open first.
+        // The app's own open of this workspace starts at launch, so wait for it rather than opening again.
         const hydrateBegan = Date.now();
         const hydrateSampling = {};
         await waitForStartupOpenHydrated(harness, gate.page, workspace, {
@@ -734,39 +732,20 @@ export function createMastraAgentTurnJourney({ configureWorkspace }) {
           hydrateSampling,
         );
         // The app's feed start for this open reads its cursor after the open has hydrated.
-        // The journey's own open waits until that start has settled, so it does not begin
-        // while the start is in flight.
+        // Wait until that start settles before checking the startup open's audit state.
         const feedWaitBegan = Date.now();
         const feedSampling = {};
         await waitForExternalWriteFeedSettled(harness, gate.page, {
           report: feedSampling,
         });
         const feedWaitedMs = Date.now() - feedWaitBegan;
-        // The mark count before the open: the switch's quiescence is read from the marks after it.
-        const marksBaseline = await withinProbeBudget(
-          () => readJourneyMarkNames(gate.page),
-          null,
-        ).then((names) => (names === null ? null : names.length));
         await logFeedStartTiming(
           gate.page,
-          "before-open",
+          "startup-open-settled",
           feedWaitedMs,
           feedSampling,
         );
-        // The transitions this path already has: the open's own switch is not among them.
-        const traceBaseline = await withinProbeBudget(
-          () => readWorkspaceTransitionIds(harness, gate.page, workspace),
-          null,
-        );
-        // Bind the main-trusted workspace (the identity carries it after Native's event).
-        await invoke("open_workspace", { path: workspace });
-        assert.deepEqual(
-          await waitForAuditRows(harness, gate.page, workspace, {
-            marksBaseline,
-            traceBaseline,
-          }),
-          [],
-        );
+        assert.deepEqual(await waitForAuditRows(harness, gate.page, workspace), []);
 
         // Refusals: typed, and nothing is written.
         assertRefusal(
