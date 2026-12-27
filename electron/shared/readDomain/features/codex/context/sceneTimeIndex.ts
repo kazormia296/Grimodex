@@ -59,7 +59,9 @@ export function buildReadingOrder(nodes: TreeNodeData[]): Map<string, number> {
   }
   for (const children of childrenByParent.values()) {
     children.sort(
-      (a, b) => cmpKeys(a.sortOrder, b.sortOrder) || a.id.localeCompare(b.id),
+      (a, b) =>
+        cmpKeys(a.sortOrder, b.sortOrder) ||
+        (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
     );
   }
 
