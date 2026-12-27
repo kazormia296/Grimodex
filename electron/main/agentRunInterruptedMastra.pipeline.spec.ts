@@ -159,6 +159,62 @@ async function fixture() {
   };
 }
 
+it("Mastra の中断後、再開拒否を読んでも回の行と控えは変わらない", async () => {
+  const f = await fixture();
+  const { first, recorder, target, scope, invoke } = f;
+  const save = f.db.prepare(
+    "INSERT INTO chat_messages(id, session_id, role, content) VALUES (?, ?, ?, ?)",
+  );
+  await save.run(
+    first.userMessageId,
+    first.chatSessionId,
+    "user",
+    "保存済みの依頼",
+  );
+  await f.db
+    .prepare(
+      "INSERT INTO mastra_message_parts(message_id, parts_json) VALUES (?, ?)",
+    )
+    .run(
+      first.userMessageId,
+      JSON.stringify({ format: 2, parts: [{ type: "text", text: "控え" }] }),
+    );
+  await f.db
+    .prepare(
+      "INSERT INTO mastra_message_parts(run_id, project_id, chat_session_id, step_number, sdk_message_id, parts_json) VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .run(
+      target.runId,
+      scope.projectId,
+      scope.chatSessionId,
+      1,
+      "sdk-message",
+      JSON.stringify({ format: 2, parts: [{ type: "text", text: "下書き" }] }),
+    );
+
+  await recorder.interrupt(first, "renderer_lost");
+  const before = { runs: await f.runs(), related: await f.related() };
+  expect(
+    await invoke(resume, {
+      ...target,
+      requestId: randomUUID(),
+      operationId: randomUUID(),
+    }),
+  ).toEqual(result("not_resumable"));
+  expect(await invoke(interruptedStatus, scope)).toMatchObject(
+    result("found", {
+      originRoute: "mastra",
+      resumable: false,
+      resumeKind: null,
+    }),
+  );
+  expect(await invoke(interruptedContent, target)).toMatchObject(
+    result("found", { next: "discard", scope: "none" }),
+  );
+  expect({ runs: await f.runs(), related: await f.related() }).toEqual(before);
+  expect(before.related[2]).toHaveLength(2);
+});
+
 it.each([null, "app_shutdown", "renderer_lost"] as const)(
   "Mastra の中断を破棄して同じ会話で次の記録を開始する (保存済み: %s)",
   async (saved) => {
