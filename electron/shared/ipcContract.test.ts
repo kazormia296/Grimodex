@@ -8397,6 +8397,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "narrative_extraction_codex_carryover_source",
       "narrative_extraction_create_human_derived_revision",
       "narrative_extraction_create_run",
+      "narrative_extraction_discard_unreadable_d4_proposal",
       "narrative_extraction_fail_task",
       "narrative_extraction_finish_task",
       "narrative_extraction_get_commit_status",
@@ -16324,4 +16325,48 @@ describe("作者の開示の場面（authorRevealSceneId）の IPC 拒否", () =
       expect(backend.agentEventUpdate).not.toHaveBeenCalled();
     },
   );
+});
+
+describe("開けない D4 提案の破棄 IPC 契約", () => {
+  it("projectId と proposalId のみを Native に渡し、結果印だけを返す", async () => {
+    const discard = vi.fn(async () =>
+      JSON.stringify({
+        proposalId: "proposal-1",
+        code: "NEX_D4_UNREADABLE_ENVELOPE_MISSING",
+      }),
+    );
+    const backend = {
+      narrativeExtractionDiscardUnreadableD4Proposal: discard,
+    } as unknown as NapiBackendLike;
+    await expect(
+      NAPI_COMMANDS.narrative_extraction_discard_unreadable_d4_proposal.run(
+        backend,
+        { projectId: "project-1", proposalId: "proposal-1" },
+        {} as never,
+      ),
+    ).resolves.toEqual({
+      proposalId: "proposal-1",
+      code: "NEX_D4_UNREADABLE_ENVELOPE_MISSING",
+    });
+    expect(discard).toHaveBeenCalledWith({
+      projectId: "project-1",
+      proposalId: "proposal-1",
+    });
+  });
+
+  it.each([
+    { projectId: "project-1", proposalId: "" },
+    { projectId: 1, proposalId: "proposal-1" },
+    { projectId: "project-1", proposalId: "proposal-1", extra: true },
+  ])("拒否する不正引数: %j", async (args) => {
+    const discard = vi.fn(async () => "{}");
+    await expect(
+      NAPI_COMMANDS.narrative_extraction_discard_unreadable_d4_proposal.run(
+        { narrativeExtractionDiscardUnreadableD4Proposal: discard } as never,
+        args,
+        {} as never,
+      ),
+    ).rejects.toThrow();
+    expect(discard).not.toHaveBeenCalled();
+  });
 });

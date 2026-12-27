@@ -70,6 +70,7 @@ describe("the recording flag of main and the notify flag of the renderer", () =>
       /export const AGENT_RUN_NOTIFY_ENABLED = (true|false) as const;/g,
     );
 
-    expect(main).toBe(renderer);
+    expect(main).toBe("false");
+    expect(renderer).toBe("false");
   });
 });

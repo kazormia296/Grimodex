@@ -6593,6 +6593,7 @@
     "startTime": "Start",
     "endTime": "End",
     "precisionLabel": "Date precision",
+    "dateOriginLabel": "Date origin",
     "sceneDate": "Story date",
     "primaryCodex": "Main",
     "none": "None",
@@ -6765,6 +6766,9 @@
       "exact": "Exact",
       "approx": "Approx",
       "unknown": "Unknown"
+    },
+    "dateOrigin": {
+      "provisional": "Provisional date added by the app"
     },
     "a11yLoaded": "Chronicle loaded ({{count}} events)",
     "a11yZoomLevel": "Zoom: {{unit}} scale",
@@ -7050,10 +7054,27 @@
   "narrativeMaintenance": {
     "title": "Structure health",
     "shortLabel": "Health",
+    "blockedCandidate": {
+      "heading": "This candidate is on hold",
+      "line": "References in this candidate conflict with other candidates. It stays on hold until you decide.",
+      "count": "Conflicting references: {{count}}",
+      "unknown": "The reason for the hold could not be confirmed. Please review the original candidate again."
+    },
     "openPreview": "Structure health (preview)",
     "previewNote": "Shows the state as of when you opened this. Nothing is fixed automatically, and AI is not used. A decision is recorded only when you press a button.",
     "modeLabel": "Mode",
     "principles": "This screen does not change the work's text or settings. It does not re-analyze; it only records your decisions on attention items.",
+    "unreadableProposal": {
+      "reasons": {
+        "payload": "Its content cannot be read, so it cannot be opened.",
+        "envelopeMissing": "Its metadata is missing, so it cannot be opened.",
+        "envelopeBroken": "Its metadata is damaged, so it cannot be opened.",
+        "revision": "Its revision cannot be found, so it cannot be opened.",
+        "fallback": "The reason could not be confirmed."
+      },
+      "discardLabel": "Discard this proposal",
+      "discardConfirmation": "This proposal will be discarded. This cannot be undone."
+    },
     "inbox": {
       "loading": "Counting…",
       "noProject": "No project is loaded, so nothing can be counted.",

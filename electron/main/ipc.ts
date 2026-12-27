@@ -222,6 +222,7 @@ const RENDERER_CHRONICLE_COMMANDS = new Set([
 const HUMAN_ONLY_CANONICAL_WRITER_COMMANDS = new Set([
   // 構造の健全性の判断（保留・確認済み・却下・再開）。人の操作の経路だけを通す。
   "narrative_structure_health_decide",
+  "narrative_extraction_discard_unreadable_d4_proposal",
   // entity_tags_set stays in this set so that an origin without a route is
   // still blanked (bound) below; authorityRouteForRendererCommand gives it
   // import-apply as well, before the human-only branch.
@@ -413,6 +414,7 @@ const RELATED_SCENES_MUTATION_WAKE_COMMANDS = new Set([
   "nir1_entity_relation_revision_prepare",
   "narrative_extraction_create_human_derived_revision",
   "narrative_extraction_append_revision",
+  "narrative_extraction_discard_unreadable_d4_proposal",
   "identity_correction_extraction_apply",
   "identity_correction_rule_reapply",
   "narrative_extraction_append_decision",
@@ -1877,6 +1879,13 @@ function authorityRouteForRendererCommand(
     return payload.origin === "human" ? "human-direct" : undefined;
   }
 
+  if (
+    cmd === "narrative_extraction_discard_unreadable_d4_proposal" &&
+    HUMAN_ONLY_CANONICAL_WRITER_COMMANDS.has(cmd)
+  ) {
+    return "human-direct";
+  }
+
   if (HUMAN_ONLY_CANONICAL_WRITER_COMMANDS.has(cmd)) {
     return payload.origin === "human" ? "human-direct" : undefined;
   }
@@ -1914,6 +1923,7 @@ function commandRequiresRendererAuthority(cmd: string): boolean {
     CODEX_RENDERER_COMMANDS.has(cmd) ||
     RENDERER_CHRONICLE_COMMANDS.has(cmd) ||
     HUMAN_ONLY_CANONICAL_WRITER_COMMANDS.has(cmd) ||
+    cmd === "narrative_extraction_discard_unreadable_d4_proposal" ||
     IDENTITY_CORRECTION_RULE_WRITER_COMMANDS.has(cmd) ||
     AGENT_AUTHORITY_COMMANDS.has(cmd) ||
     HISTORY_REPLAY_COMMANDS.has(cmd) ||
@@ -1961,7 +1971,9 @@ export function bindRendererAuthorityForIpc(
   legacyApprovalEnabled = false,
 ): CommandArgs {
   if (cmd.startsWith("plot_thread_")) return bindPlotHistoryLineage(cmd, args);
-  const directPayloadCommand = cmd === "foreshadow_setup_create_ai";
+  const directPayloadCommand =
+    cmd === "foreshadow_setup_create_ai" ||
+    cmd === "narrative_extraction_discard_unreadable_d4_proposal";
   const payloadKey =
     cmd === "foreshadow_update" || cmd === "foreshadow_update_setup"
       ? "patch"
@@ -1987,6 +1999,9 @@ export function bindRendererAuthorityForIpc(
     return directPayloadCommand
       ? invalidPayload
       : { ...args, [payloadKey]: invalidPayload };
+  }
+  if (cmd === "narrative_extraction_discard_unreadable_d4_proposal") {
+    return args;
   }
   let payloadForBinding = payload;
   if (typeof senderId === "number" && Number.isInteger(senderId)) {
@@ -2101,6 +2116,16 @@ export function bindRendererAuthorityForIpc(
     // Typed Foreshadow inverses (for example create -> delete) may allocate
     // their new journal inside Native. Reserve an opaque lineage id at the
     // main boundary so the strict route is complete before dispatch.
+    boundPayload.undoJournalId = randomUUID();
+  }
+  if (
+    cmd === "codex_mutate" &&
+    route === "history-replay" &&
+    (payload.origin === "undo" || payload.origin === "redo") &&
+    ["phase.create", "phase.update", "phase.delete"].includes(
+      String(payload.operation),
+    )
+  ) {
     boundPayload.undoJournalId = randomUUID();
   }
   if (cmd === "ai_tree_plan_apply" && payload.redo === true) {
@@ -2365,6 +2390,22 @@ export function registerIpcRouter(
             ? extraShellHandlers(win)
             : extraShellHandlers;
         const rawArgs = isRecord(args) ? args : {};
+        if (cmd === "narrative_extraction_discard_unreadable_d4_proposal") {
+          const keys = Object.keys(rawArgs).sort();
+          if (
+            keys.join(",") !== "projectId,proposalId" ||
+            !isNonEmptyTrimmedString(rawArgs.projectId) ||
+            rawArgs.projectId.length > 512 ||
+            !isNonEmptyTrimmedString(rawArgs.proposalId) ||
+            rawArgs.proposalId.length > 512
+          ) {
+            return {
+              ok: false,
+              error:
+                "invalid args for narrative_extraction_discard_unreadable_d4_proposal",
+            };
+          }
+        }
         const callerIdentity = profileEgress?.issueCallerIdentity(
           event.sender.id,
         );
