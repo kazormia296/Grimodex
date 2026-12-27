@@ -27,7 +27,7 @@ pub use mastra_steps::{
     read_open_mastra_step, MastraStepCall, MastraStepFill, MastraStepOpen, MastraStepRead,
     MastraStepReceipt, MastraStepWrite,
 };
-pub(crate) use message_cleanup::retry_discarded;
+pub(crate) use message_cleanup::{cleanup_failure_kind, retry_discarded};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ActiveStatus {

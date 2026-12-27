@@ -1,4 +1,5 @@
 mod corrupt;
+mod open;
 
 use super::*;
 use crate::chat_typed_writes::{self as chat, DeleteMessagesRequest};
