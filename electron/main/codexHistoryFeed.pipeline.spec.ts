@@ -390,6 +390,41 @@ it("概要の下書きを保存し、文字と出典を同じ下書きに読み�
   }
 });
 
+it("生成した概要を保存し、全段落の AI の出典を同じ属性で読み戻せる", async () => {
+  const { summaryDraftFromStored } = await renderer(
+    "@/features/codex/components/summaryDraft",
+  );
+  const { useCodexStore } = await renderer("@/features/codex/codexStore");
+  const id = await createCodex("Generated summary");
+  const attrs = {
+    source: "ai",
+    timestamp: "2026-01-01T00:00:00.000Z",
+    model: null,
+    chatMessageId: null,
+    traceId: null,
+    toolName: null,
+    toolVersion: null,
+    manualOverride: false,
+    originalLength: null,
+  };
+  const draft = JSON.stringify({
+    type: "doc",
+    content: ["甲", "乙"].map((text) => ({
+      type: "paragraph",
+      content: [{ type: "text", text, marks: [{ type: "authorship", attrs }] }],
+    })),
+  });
+  expect(
+    await useCodexStore.getState().updateText(id, { summary: draft }),
+  ).toMatchObject({ persisted: true });
+  const [{ summary }] = await query<{ summary: string }>(
+    "SELECT summary FROM codex_entries WHERE id = ?",
+    [id],
+  );
+  expect(summaryPlain(summary)).toBe("甲\n乙");
+  expect(summaryDraftFromStored(summary)).toBe(draft);
+});
+
 it("restores the stored summary even when replay sends display text", async () => {
   const raw = `{ "type": "doc", "content": [
     {"type":"paragraph","content":[{"type":"text","text":"概要"}]}
