@@ -8,6 +8,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { userEvent } from "vitest/browser";
+import { isSummaryEditorDom } from "./components/summaryField.testSupport";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { getTableColumns } from "drizzle-orm";
 
@@ -200,7 +201,8 @@ async function setup(width: number) {
     );
   const inDetail = (e: TiptapEditor) =>
     !!e.view.dom.closest('[data-testid="codex-detail-panel"]');
-  const detail = () => editors().find(inDetail);
+  const detail = () =>
+    editors().find((e) => inDetail(e) && !isSummaryEditorDom(e.view.dom));
   const central = () => editors().find((e) => !inDetail(e));
   const detailVisible = () =>
     !!detail() && detail()!.view.dom.getClientRects().length > 0;

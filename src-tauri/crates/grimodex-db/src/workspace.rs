@@ -207,6 +207,11 @@ pub fn is_existing_workspace(path: &Path) -> bool {
     path.join("grimodex.db").exists()
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_META_REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Initialize workspace metadata in `.grimodex/workspace.json`.
 /// If metadata already exists, reads and returns it.
 /// Otherwise, creates new metadata with the given UUID and timestamp.
@@ -230,7 +235,13 @@ pub fn ensure_workspace_meta(
         created_at: now.to_string(),
     };
     let json = serde_json::to_string_pretty(&meta)?;
-    std::fs::write(&meta_path, json)?;
+    grimodex_core::atomic_file::write_atomic_with(&meta_path, json.as_bytes(), |from, to| {
+        #[cfg(test)]
+        if FAIL_META_REPLACE.replace(false) {
+            return Err(std::io::Error::other("replace"));
+        }
+        std::fs::rename(from, to)
+    })?;
     Ok(meta)
 }
 
@@ -611,6 +622,21 @@ mod tests {
     // --- ensure_workspace_meta ---
 
     #[test]
+    fn ensure_workspace_meta_replace_error_leaves_directory_empty() {
+        let dir = temp_dir(&format!("meta_replace_{}", std::process::id()));
+        cleanup(&dir);
+        FAIL_META_REPLACE.set(true);
+        let result = ensure_workspace_meta(&dir, "new-id", "2026-03-31T00:00:00Z");
+        let empty = fs::read_dir(dir.join(".grimodex"))
+            .expect("meta dir")
+            .next()
+            .is_none();
+        cleanup(&dir);
+        assert!(result.is_err());
+        assert!(empty);
+    }
+
+    #[test]
     fn test_ensure_workspace_meta_creates_new() {
         let dir = temp_dir("ws_meta_new");
         cleanup(&dir);
@@ -622,7 +648,10 @@ mod tests {
         assert_eq!(meta.created_at, "2026-03-31T00:00:00Z");
 
         let meta_path = dir.join(".grimodex").join("workspace.json");
-        assert!(meta_path.exists());
+        assert_eq!(
+            fs::read(meta_path).expect("metadata"),
+            serde_json::to_vec_pretty(&meta).expect("json")
+        );
 
         cleanup(&dir);
     }
@@ -638,14 +667,13 @@ mod tests {
             id: "existing-uuid".to_string(),
             created_at: "2026-01-01T00:00:00Z".to_string(),
         };
-        fs::write(
-            meta_dir.join("workspace.json"),
-            serde_json::to_string(&existing).unwrap(),
-        )
-        .ok();
+        let path = meta_dir.join("workspace.json");
+        let bytes = serde_json::to_vec(&existing).expect("json");
+        fs::write(&path, &bytes).expect("existing metadata");
 
         let meta =
             ensure_workspace_meta(&dir, "new-uuid-ignored", "2026-03-31T00:00:00Z").expect("read");
+        assert_eq!(fs::read(path).expect("metadata"), bytes);
         assert_eq!(meta.id, "existing-uuid");
         assert_eq!(meta.created_at, "2026-01-01T00:00:00Z");
 

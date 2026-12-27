@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -104,7 +105,7 @@ const projectId = "default-project";
 let root: string | undefined;
 let backend: NapiBackendLike | undefined;
 let route: Route;
-let bridge: { invoke: Route };
+let bridge: { invoke: Route; listen: () => () => void };
 let history: () => {
   past: unknown[];
   future: unknown[];
@@ -131,7 +132,7 @@ let codex: () => {
     patch: { name: string } | { summary: string },
     options: { baseVersion: number },
   ) => Promise<{ persisted: boolean }>;
-  remove: (id: string) => Promise<void>;
+  remove: (id: string) => Promise<boolean>;
   loadEntries: () => Promise<void>;
   saveTypeAndSummary: (
     id: string,
@@ -188,11 +189,9 @@ beforeAll(async () => {
 
   const workspacePath = path.join(root, "workspace");
   ok(await route("open_workspace", { path: workspacePath }));
-  bridge = { invoke: route };
-  vi.stubGlobal(
-    "window",
-    Object.assign(new EventTarget(), { grimodex: bridge }),
-  );
+  // この試験は窓の間の通知を受けない。購読は解除の関数だけを返す。
+  bridge = { invoke: route, listen: () => () => {} };
+  vi.stubGlobal("grimodex", bridge);
   const { default: i18next } = await import("i18next");
   await i18next.init({ lng: "ja", fallbackLng: false, resources: {} });
 
@@ -334,6 +333,61 @@ it("undoes a Codex creation after redoing it", async () => {
   await expectLabel("codex_entries", id, "Created again");
   await history().undo();
   await expectLabel("codex_entries", id, null);
+});
+
+it("概要の下書きを保存し、文字と出典を同じ下書きに読み戻せる", async () => {
+  const { summaryDraftFromPlain, summaryDraftFromStored } = await renderer(
+    "@/features/codex/components/summaryDraft",
+  );
+  const { useCodexStore } = await renderer("@/features/codex/codexStore");
+  const id = await createCodex("Summary", "初期値");
+  const attrs = {
+    source: "ai",
+    timestamp: "10:00",
+    model: "123",
+    chatMessageId: "message",
+    traceId: "trace",
+    toolName: "tool",
+    toolVersion: "1.0",
+    manualOverride: true,
+    originalLength: 2,
+  };
+  const marked = JSON.stringify({
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          {
+            type: "text",
+            text: "概要",
+            marks: [{ type: "authorship", attrs }],
+          },
+        ],
+      },
+    ],
+  });
+  for (const [draft, expected] of [
+    [summaryDraftFromPlain(""), ""],
+    [summaryDraftFromStored(marked), "概要"],
+    [summaryDraftFromPlain('{"type":"doc"}'), '{"type":"doc"}'],
+    [summaryDraftFromPlain("\ud800"), "�"],
+    [summaryDraftFromPlain(marked), marked],
+    [summaryDraftFromStored(marked), "概要"],
+  ]) {
+    expect(
+      await useCodexStore.getState().updateText(id, { summary: draft }),
+    ).toMatchObject({ persisted: true });
+    const [{ summary }] = await query<{ summary: string }>(
+      "SELECT summary FROM codex_entries WHERE id = ?",
+      [id],
+    );
+    expect(summaryPlain(summary)).toBe(expected);
+    expect(summaryDraftFromStored(summary)).toBe(draft);
+    if (expected === "概要")
+      expect(JSON.parse(summary)).toEqual(JSON.parse(marked));
+    if (!expected) expect(summary).toBe("");
+  }
 });
 
 it("restores the stored summary even when replay sends display text", async () => {
@@ -627,4 +681,44 @@ it("keeps a Codex entry that gained a child when its creation is undone", async 
   await saveCodex(child, "Kept child renamed");
   await codex().remove(child);
   await expectLabel("codex_entries", child, null);
+});
+
+it("古い一覧で改名欄を無変更で確定しても保存済みの名前と版を保つ", async () => {
+  const { createElement } = await renderer("react");
+  const { act, fireEvent, render, within } = await renderer(
+    "@testing-library/react/pure",
+  );
+  const { CodexManagementPanel } = await renderer(
+    "@/features/codex/CodexManagementPanel",
+  );
+  const { updateCodexEntry } = await renderer("@/features/codex/api");
+  const id = await createCodex("一覧の名前");
+  const view = render(createElement(CodexManagementPanel));
+  const invoke = vi.spyOn(bridge, "invoke");
+  try {
+    const list = within(view.getByTestId("codex-list-panel"));
+    const card = await list.findByTestId(`codex-entry-${id}`);
+    const saved = await updateCodexEntry(
+      projectId,
+      id,
+      { name: "保存済みの名前" },
+      { baseVersion: 1 },
+    );
+    expect(saved.version).toBe(2);
+    invoke.mockClear();
+    fireEvent.contextMenu(card);
+    fireEvent.click(view.getByTestId("entry-context-menu-rename"));
+    const input = list.getByDisplayValue("一覧の名前");
+    await act(async () => {
+      fireEvent.keyDown(input, { key: "Enter" });
+    });
+    expect(list.queryByDisplayValue("一覧の名前")).toBeNull();
+    expect(
+      await query("SELECT name, version FROM codex_entries WHERE id = ?", [id]),
+    ).toEqual([{ name: "保存済みの名前", version: 2 }]);
+    expect(invoke).not.toHaveBeenCalledWith("codex_update", expect.anything());
+  } finally {
+    view.unmount();
+    invoke.mockRestore();
+  }
 });

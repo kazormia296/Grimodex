@@ -1,4 +1,5 @@
 use futures::{StreamExt, TryStreamExt};
+use grimodex_core::atomic_file::write_with_temp_permission_fallback;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -1510,13 +1511,24 @@ pub fn read_ai_settings(path: &Path) -> AiSettings {
     settings
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_SETTINGS_REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Write AI settings to the given file path.
 pub fn write_ai_settings(path: &Path, settings: &AiSettings) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_string_pretty(settings)?;
-    std::fs::write(path, json)?;
+    write_with_temp_permission_fallback(path, json.as_bytes(), |from, to| {
+        #[cfg(test)]
+        if FAIL_SETTINGS_REPLACE.replace(false) {
+            return Err(std::io::Error::other("replace"));
+        }
+        std::fs::rename(from, to)
+    })?;
     Ok(())
 }
 
@@ -3314,6 +3326,10 @@ fn parse_anthropic_response(result: &serde_json::Value) -> anyhow::Result<ChatRe
         .as_str()
         .unwrap_or("end_turn")
         .to_string();
+    anyhow::ensure!(
+        stop_reason != "schema_enforcement_failed",
+        "Anthropic schema enforcement failed"
+    );
     let mut blocks = Vec::new();
     let mut citations: Vec<Citation> = Vec::new();
 
@@ -4953,17 +4969,24 @@ pub(crate) fn reject_provider_stream_failure_before_terminal(
     }
 }
 
-fn observe_anthropic_terminal_marker(event: &serde_json::Value, stop_reason: &mut String) -> bool {
+fn observe_anthropic_terminal_marker(
+    event: &serde_json::Value,
+    stop_reason: &mut String,
+) -> anyhow::Result<bool> {
     match event["type"].as_str() {
-        Some("message_delta") => event["delta"]["stop_reason"]
-            .as_str()
-            .map(|reason| {
-                *stop_reason = reason.to_string();
-                true
-            })
-            .unwrap_or(false),
-        Some("message_stop") => true,
-        _ => false,
+        Some("message_delta") => {
+            let Some(reason) = event["delta"]["stop_reason"].as_str() else {
+                return Ok(false);
+            };
+            anyhow::ensure!(
+                reason != "schema_enforcement_failed",
+                "Anthropic schema enforcement failed"
+            );
+            *stop_reason = reason.to_string();
+            Ok(true)
+        }
+        Some("message_stop") => Ok(true),
+        _ => Ok(false),
     }
 }
 
@@ -5143,7 +5166,7 @@ pub async fn send_chat_stream(
                                 continue;
                             };
                             if !provider_terminal_observed
-                                && observe_anthropic_terminal_marker(&json, &mut stop_reason)
+                                && observe_anthropic_terminal_marker(&json, &mut stop_reason)?
                             {
                                 provider_terminal_observed = true;
                             }
@@ -6623,6 +6646,91 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    struct SettingsFile(PathBuf);
+
+    impl SettingsFile {
+        fn existing(name: &str) -> std::io::Result<Self> {
+            let dir = temp_path(&format!("{name}_{}", std::process::id()));
+            fs::create_dir(&dir)?;
+            let file = Self(dir.join("ai-settings.json"));
+            fs::write(&file.0, b"original")?;
+            Ok(file)
+        }
+
+        fn assert_no_tmp(&self) -> std::io::Result<()> {
+            for entry in fs::read_dir(self.0.parent().expect("parent"))? {
+                assert!(!entry?.file_name().to_string_lossy().ends_with(".tmp"));
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for SettingsFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(self.0.parent().expect("parent"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saves_ai_settings_in_read_only_directory() -> anyhow::Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let file = SettingsFile::existing("read_only_directory")?;
+        let parent = file.0.parent().expect("parent");
+        let meta = fs::metadata(parent)?;
+        if meta.uid() == 0 {
+            return Ok(());
+        }
+        let settings = AiSettings::default();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o500))?;
+        let result = write_ai_settings(&file.0, &settings);
+        fs::set_permissions(parent, meta.permissions())?;
+        result?;
+        assert_eq!(fs::read(&file.0)?, serde_json::to_vec_pretty(&settings)?);
+        file.assert_no_tmp()?;
+        Ok(())
+    }
+
+    #[test]
+    fn replace_error_preserves_original_bytes() -> anyhow::Result<()> {
+        let file = SettingsFile::existing("replace_error")?;
+        FAIL_SETTINGS_REPLACE.set(true);
+        assert!(write_ai_settings(&file.0, &AiSettings::default()).is_err());
+        assert_eq!(fs::read(&file.0)?, b"original");
+        file.assert_no_tmp()?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_reader_keeps_original_bytes() -> anyhow::Result<()> {
+        use std::io::Read;
+        let file = SettingsFile::existing("open_reader")?;
+        let mut reader = fs::File::open(&file.0)?;
+        let settings = AiSettings::default();
+        write_ai_settings(&file.0, &settings)?;
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"original");
+        assert_eq!(fs::read(&file.0)?, serde_json::to_vec_pretty(&settings)?);
+        Ok(())
+    }
+
+    #[test]
+    fn replaces_existing_settings_twice() -> anyhow::Result<()> {
+        let file = SettingsFile::existing("replace_twice")?;
+        for version in [2, 3] {
+            let settings = AiSettings {
+                model: format!("model-{version}"),
+                ..AiSettings::default()
+            };
+            write_ai_settings(&file.0, &settings)?;
+            assert_eq!(fs::read(&file.0)?, serde_json::to_vec_pretty(&settings)?);
+        }
+        file.assert_no_tmp()?;
+        Ok(())
+    }
+
     #[test]
     fn test_read_ai_settings_missing_returns_default() {
         let path = temp_path("settings_missing").join("nonexistent.json");
@@ -7996,6 +8104,25 @@ mod tests {
             ResponseBlock::Text { content } => assert_eq!(content, "こんにちは！"),
             _ => panic!("expected Text"),
         }
+    }
+
+    #[test]
+    fn test_parse_anthropic_response_stop_reason_compatibility() {
+        for reason in ["end_turn", "tool_use", "max_tokens", "stop_sequence", "other"] {
+            let response = parse_anthropic_response(&serde_json::json!({
+                "stop_reason": reason,
+                "content": [{ "type": "tool_use", "id": "tool-1", "name": "lookup", "input": {} }]
+            }))
+            .unwrap();
+            assert_eq!(response.stop_reason, reason);
+            assert!(matches!(response.blocks.as_slice(), [ResponseBlock::ToolUse { .. }]));
+        }
+
+        let result = parse_anthropic_response(&serde_json::json!({
+            "stop_reason": "schema_enforcement_failed",
+            "content": [{ "type": "tool_use", "id": "tool-1", "name": "lookup", "input": {} }]
+        }));
+        assert!(result.is_err());
     }
 
     #[test]
@@ -9930,7 +10057,7 @@ mod tests {
             "delta": { "stop_reason": "max_tokens" },
             "usage": { "output_tokens": 8 }
         });
-        assert!(observe_anthropic_terminal_marker(&marker, &mut stop_reason));
+        assert!(observe_anthropic_terminal_marker(&marker, &mut stop_reason)?);
         assert_eq!(stop_reason, "max_tokens");
 
         let aborted = resolve_provider_stream_item::<Vec<u8>, std::io::Error>(
@@ -9952,6 +10079,27 @@ mod tests {
         )?;
         assert!(transport_error.is_none());
         assert_eq!(stop_reason, "max_tokens");
+        Ok(())
+    }
+
+    #[test]
+    fn anthropic_schema_enforcement_failure_is_not_a_terminal_success() -> anyhow::Result<()> {
+        let mut stop_reason = "end_turn".to_string();
+        let failure = serde_json::json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": "schema_enforcement_failed" }
+        });
+        assert!(observe_anthropic_terminal_marker(&failure, &mut stop_reason).is_err());
+        assert_eq!(stop_reason, "end_turn");
+
+        for reason in ["end_turn", "tool_use", "max_tokens", "stop_sequence", "other"] {
+            let event = serde_json::json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": reason }
+            });
+            assert!(observe_anthropic_terminal_marker(&event, &mut stop_reason)?);
+            assert_eq!(stop_reason, reason);
+        }
         Ok(())
     }
 

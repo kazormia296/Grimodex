@@ -1,7 +1,11 @@
 import { toast } from "sonner";
 import { subscribeQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
 import { listSessions } from "@/features/chat/chatApi";
-import { invokeAgentRunInterruptedStatus } from "@/lib/agentRunResumeApi";
+import type { InterruptedSaveScope } from "@/../electron/shared/agentRunResumeWire";
+import {
+  invokeAgentRunInterruptedContent,
+  invokeAgentRunInterruptedStatus,
+} from "@/lib/agentRunResumeApi";
 import i18next from "@/lib/i18n";
 import {
   confirmAgentRunDiscard,
@@ -27,6 +31,7 @@ export function checkSelectedRun(
   { isCurrent, projectId, sessionId, workspace }: AgentRunEntryAuthority,
   targetIsCurrent: () => boolean,
   cut?: AgentRunHistoryCut,
+  requireMastra?: () => void,
 ): true | Promise<boolean> {
   const store = useAgentRunInterruptionStore;
   const { selection, byConversation, isIdle } = store.getState();
@@ -54,7 +59,9 @@ export function checkSelectedRun(
   ) {
     return Promise.resolve(false);
   }
-  const cached = byConversation.get(selection.key);
+  const cached = store.getState().hasPendingDiscard(selection.key)
+    ? undefined
+    : byConversation.get(selection.key);
   const passKnownStatus = (status: typeof cached) => {
     const selected = store.getState().selection;
     return pass(
@@ -65,7 +72,10 @@ export function checkSelectedRun(
   };
   const waitingForRecovery =
     typeof cached === "object" && cached.phase === "waiting_for_recovery";
-  if (cached === "none" || (waitingForRecovery && !cut))
+  if (
+    (cached === "none" && !requireMastra) ||
+    (waitingForRecovery && !cut && !requireMastra)
+  )
     return passKnownStatus(cached);
 
   const sameSelection = () =>
@@ -80,6 +90,16 @@ export function checkSelectedRun(
       return false;
     if (run === undefined && !sameSelection()) return false;
     if (typeof run !== "object" || run.phase === "waiting_for_recovery") {
+      if (
+        !cut &&
+        run !== "none" &&
+        (typeof run !== "object" || run.originRoute === "mastra") &&
+        requireMastra &&
+        (entry === "send" || entry === "continue" || entry === "regenerate")
+      ) {
+        requireMastra();
+        return true;
+      }
       if (!cut) return entry !== "discard";
       if (run !== "none" && typeof run !== "object") {
         ensureAgentRunInterruptTranslations();
@@ -98,15 +118,53 @@ export function checkSelectedRun(
         current.runId === run.runId &&
         current.version === run.version &&
         current.phase === run.phase &&
+        current.originRoute === run.originRoute &&
         current.contentAvailable === run.contentAvailable &&
         (!cut || current.userMessageComplete === run.userMessageComplete)
       );
     };
+    // 追記では中断行を閉じない。送信の可否と記憶の切り離しは main が判定する。
+    if (
+      requireMastra &&
+      run.originRoute === "mastra" &&
+      (entry === "send" || entry === "continue" || entry === "regenerate")
+    ) {
+      if (!matchesRun()) return false;
+      requireMastra();
+      return true;
+    }
     const savingStoppedTurn = run.phase === "waiting_for_save_replay";
+    let confirmedScope: InterruptedSaveScope | undefined;
+    let keepsReply = false;
+    if (!cut && !savingStoppedTurn) {
+      const plan = await invokeAgentRunInterruptedContent({
+        ...selection.request,
+        runId: run.runId,
+        expectedVersion: run.version,
+      });
+      if (!matchesRun() || !isIdle() || isBusy()) return false;
+      if (
+        typeof plan !== "object" ||
+        plan.status !== "found" ||
+        plan.next !== "discard" ||
+        (plan.scope !== "none") !== run.contentAvailable
+      ) {
+        ensureAgentRunInterruptTranslations();
+        toast.error(i18next.t("agentRunInterrupt.requestUnavailable"));
+        return false;
+      }
+      confirmedScope = plan.scope;
+      keepsReply =
+        plan.scope === "user_and_assistant" ||
+        run.savedPendingDiscard ||
+        plan.assistantMessage !== null;
+    }
     const confirm = confirmAgentRunDiscard({
       entry,
       savingStoppedTurn,
       savesRequest: run.contentAvailable,
+      keepsReply,
+      losesResume: run.resumable || run.phase === "blocked",
       ...(cut && !savingStoppedTurn
         ? { losesRequest: run.userMessageComplete !== true }
         : {}),
@@ -129,7 +187,7 @@ export function checkSelectedRun(
     if (cut && (!matchesRun() || !isIdle())) return false;
     const result = await store
       .getState()
-      .retrySave(selection, run, canProceed, cut);
+      .retrySave(selection, run, canProceed, cut, confirmedScope);
     if (
       result === "profile_restricted" ||
       result === false ||

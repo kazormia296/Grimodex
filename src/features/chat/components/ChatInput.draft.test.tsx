@@ -11,6 +11,9 @@ import type { MutableRefObject } from "react";
 import type { Editor } from "@tiptap/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAiSettingsStore } from "../store";
+import { DEFAULT_AI_SETTINGS } from "../types";
+import * as api from "../api";
+import i18next from "@/lib/i18n";
 import { useChatStore } from "../chatStore";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { prepareDiscard } from "@/lib/closePreparation";
@@ -91,6 +94,39 @@ describe("ChatInput の書きかけの保存", () => {
     vi.restoreAllMocks();
     vi.useRealTimers();
     setCurrentWorkspaceIdentity(null);
+  });
+
+  it("思考モードを保存し直しても入力中の文は残る", async () => {
+    const notice = vi.spyOn(toast, "error").mockReturnValue(1);
+    const save = vi
+      .spyOn(api, "saveAiSettings")
+      .mockRejectedValueOnce(new Error())
+      .mockResolvedValueOnce(null);
+    useAiSettingsStore.setState({
+      settings: {
+        ...DEFAULT_AI_SETTINGS,
+        provider: "anthropic",
+        model: "claude-opus-4-5",
+        thinkingEnabled: false,
+      },
+    });
+    const { editor } = renderInput(async () => false);
+    act(() => {
+      editor().commands.insertContent("入力中");
+    });
+    const toggle = screen.getByRole("button", {
+      name: i18next.t("chat.thinkingMode"),
+    });
+    await act(async () => fireEvent.click(toggle));
+    expect(notice).toHaveBeenCalledExactlyOnceWith(
+      i18next.t("common.saveFailed"),
+    );
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+    await act(async () => fireEvent.click(toggle));
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    expect(editor().getText()).toBe("入力中");
+    expect(notice).toHaveBeenCalledOnce();
   });
 
   async function typeAndSend(onSend: () => Promise<boolean>) {

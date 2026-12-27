@@ -7645,6 +7645,7 @@ pub(crate) fn collect_event_snapshot(
     conn: &rusqlite::Connection,
     event_id: &str,
 ) -> anyhow::Result<Value> {
+    // 欄の追加は履歴照合より前（全移行の早い段）。SQLite は同名の先頭列を使うので、旧版でも NULL の列を読む。
     let event_json: String = conn.query_row(
         "SELECT json_object(
             'id', id, 'projectId', project_id, 'title', title, 'note', note,
@@ -7657,19 +7658,19 @@ pub(crate) fn collect_event_snapshot(
             'endGranularity', end_granularity, 'precision', precision, 'kind', kind,
             'secret', secret, 'revealSceneId', reveal_scene_id,
             'authorRevealSceneId', author_reveal_scene_id,
+            'dateOrigin', date_origin,
             'version', version,
             'createdAt', created_at, 'updatedAt', updated_at
-         ) FROM events WHERE id = ?1",
+         ) FROM (SELECT events.*, NULL AS date_origin FROM events WHERE id = ?1)",
         rusqlite::params![event_id],
         |row| row.get(0),
     )?;
     let mut event_data: serde_json::Map<String, Value> = serde_json::from_str(&event_json)?;
     // 未設定なら列追加前の journal と同じ鍵・並びを保つ。
-    if event_data
-        .get("authorRevealSceneId")
-        .is_some_and(Value::is_null)
-    {
-        event_data.shift_remove("authorRevealSceneId");
+    for key in ["authorRevealSceneId", "dateOrigin"] {
+        if event_data.get(key).is_some_and(Value::is_null) {
+            event_data.shift_remove(key);
+        }
     }
 
     let participants = {
@@ -8235,8 +8236,8 @@ pub(crate) fn apply_event_snapshot(
          (id, project_id, title, note, ordinal, primary_codex_id, lane_group, location_codex_id,
           start_time, end_time, start_minute, end_minute, start_granularity,
           end_granularity, precision, kind, secret, reveal_scene_id,
-          created_at, updated_at, detail, version, author_reveal_scene_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+          created_at, updated_at, detail, version, author_reveal_scene_id, date_origin)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
          ON CONFLICT(id) DO UPDATE SET
             title = excluded.title, note = excluded.note, detail = excluded.detail,
             ordinal = excluded.ordinal,
@@ -8250,6 +8251,7 @@ pub(crate) fn apply_event_snapshot(
             precision = excluded.precision, kind = excluded.kind,
             secret = excluded.secret, reveal_scene_id = excluded.reveal_scene_id,
             author_reveal_scene_id = excluded.author_reveal_scene_id,
+            date_origin = excluded.date_origin,
             updated_at = excluded.updated_at, version = excluded.version",
         rusqlite::params![
             id,
@@ -8275,6 +8277,7 @@ pub(crate) fn apply_event_snapshot(
             ed["detail"].as_str(),
             restored_version,
             author_reveal_scene_id,
+            ed["dateOrigin"].as_str(),
         ],
     )?;
 
@@ -9455,6 +9458,7 @@ pub(crate) struct EventCreateTxInput<'a> {
     pub start_granularity: &'a str,
     pub end_granularity: &'a str,
     pub precision: &'a str,
+    pub date_origin: Option<&'a str>,
     pub kind: &'a str,
     pub secret: bool,
     pub reveal_scene_id: Option<&'a str>,
@@ -9521,8 +9525,8 @@ pub(crate) fn apply_event_create_in_tx(
          (id, project_id, title, note, detail, ordinal, primary_codex_id,
           location_codex_id, start_time, end_time, start_minute, end_minute,
           start_granularity, end_granularity, precision, kind,
-          secret, reveal_scene_id, lane_group, created_at, updated_at, version)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?20, 1)",
+          secret, reveal_scene_id, lane_group, created_at, updated_at, version, date_origin)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?20, 1, ?21)",
         rusqlite::params![
             input.event_id,
             input.project_id,
@@ -9544,6 +9548,7 @@ pub(crate) fn apply_event_create_in_tx(
             input.reveal_scene_id,
             input.lane_group,
             input.now,
+            input.date_origin,
         ],
     )?;
 
@@ -9710,6 +9715,7 @@ pub fn agent_event_create_with_authority_impl(
                     start_granularity: &start_granularity,
                     end_granularity: &end_granularity,
                     precision: &precision,
+                    date_origin: None,
                     kind: &kind,
                     secret: false,
                     reveal_scene_id: reveal_scene_id.as_deref(),
@@ -9871,6 +9877,33 @@ fn derive_event_update_fields(
         repair,
         None,
     )
+}
+
+/// 由来の欄の書込み。`None` は書かない、`Some(None)` は NULL、`Some(Some(v))` は v。
+fn date_origin_write(date_changed: bool, provisional_repair: bool) -> Option<Option<&'static str>> {
+    if provisional_repair {
+        Some(Some("app-provisional"))
+    } else if date_changed {
+        Some(None)
+    } else {
+        None
+    }
+}
+
+/// 開始・終了・精度のどれかが現在値と違うか（由来の欄の判定に使う）。
+fn date_changed_for_origin(
+    canonical_start: &ChronicleTimestamp<'_>,
+    canonical_end: &ChronicleTimestamp<'_>,
+    current: &CurrentChronicleRange,
+    payload: &AgentEventUpdatePayload,
+) -> bool {
+    canonical_start.day != current.start_time
+        || canonical_start.minute != current.start_minute
+        || canonical_start.granularity != current.start_granularity
+        || canonical_end.day != current.end_time
+        || canonical_end.minute != current.end_minute
+        || canonical_end.granularity != current.end_granularity
+        || payload.precision.as_ref().is_some_and(|value| value != &current.precision)
 }
 
 fn derive_event_update_fields_with_snapshot(
@@ -10044,7 +10077,7 @@ fn derive_event_update_fields_with_snapshot(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     // Date repairs still write these values after removing them from authority checks.
-    let planned = if stored.is_some() {
+    let mut planned: Vec<(String, Value)> = if stored.is_some() {
         authority_paths
             .iter()
             .cloned()
@@ -10053,6 +10086,18 @@ fn derive_event_update_fields_with_snapshot(
     } else {
         Vec::new()
     };
+    // 由来の欄は書込みと同じ判定で計画に入れる。印が変わらない更新では入れない。
+    if let Some(stored) = stored {
+        if let Some(origin) = date_origin_write(
+            date_changed_for_origin(&canonical_start, &canonical_end, current, payload),
+            matches!(repair, Some(crate::chronicle_date_migration::DateRepair::Provisional(_))),
+        ) {
+            let after = origin.map_or(Value::Null, |value| Value::String(value.to_string()));
+            if stored.get("dateOrigin").cloned().unwrap_or(Value::Null) != after {
+                planned.push(("/dateOrigin".to_string(), after));
+            }
+        }
+    }
     if repair.is_some() {
         let is_authority_path =
             |path: &String| !crate::narrative_extraction::TEMPORAL_FIELD_PATHS.contains(&path.as_str());
@@ -10540,7 +10585,7 @@ fn agent_event_update_with_request_and_authority_impl(
             let result_version = base_version + 1;
 
             let EventUpdateFields {
-                sets,
+                mut sets,
                 params: field_params,
                 param_idx,
                 fields,
@@ -10625,6 +10670,14 @@ fn agent_event_update_with_request_and_authority_impl(
                 )?;
             }
 
+            match date_origin_write(
+                date_changed_for_origin(&canonical_start, &canonical_end, &current, &payload),
+                matches!(repair, Some(crate::chronicle_date_migration::DateRepair::Provisional(_))),
+            ) {
+                Some(Some(origin)) => sets.push(format!("date_origin = '{origin}'")),
+                Some(None) => sets.push("date_origin = NULL".to_string()),
+                None => {}
+            }
             let sql = format!(
                 "UPDATE events SET {} WHERE id = ?{param_idx} AND project_id = ?{} AND version = ?{}",
                 sets.join(", "),
@@ -24564,6 +24617,126 @@ pub(crate) mod tests {
         assert_eq!(relation_count(&db, &other_id, &main_id), 0);
     }
 
+    fn insert_event_with_origin(
+        db: &Database,
+        project: &str,
+        origin: Option<&str>,
+    ) -> anyhow::Result<String> {
+        let event = uuid::Uuid::new_v4().to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO events (id, project_id, title, start_time, start_granularity, date_origin, version)
+                 VALUES (?1, ?2, 'tracked', 0, 'day', ?3, 1)",
+                (&event, project, origin),
+            )?;
+            Ok(event)
+        })
+    }
+
+    fn event_date_origin(db: &Database, event_id: &str) -> anyhow::Result<Option<String>> {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT date_origin FROM events WHERE id = ?1",
+                [event_id],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
+    #[test]
+    fn event_delete_undo_restores_date_origin_and_accepts_legacy_records() -> anyhow::Result<()> {
+        let db = test_db();
+        let project = insert_project(&db);
+        for origin in [Some("app-provisional"), None] {
+            let event = insert_event_with_origin(&db, &project, origin)?;
+            let deleted = agent_event_delete_impl(
+                &db,
+                AgentEventIdPayload {
+                    project_id: project.clone(),
+                    session_id: "sess".into(),
+                    surface: None,
+                    event_id: event.clone(),
+                    base_version: 1,
+                    expected: None,
+                },
+            )?;
+            let journal = deleted["undoJournalId"].as_str().unwrap();
+            db.with_conn(|conn| {
+                let before: String = conn.query_row(
+                    "SELECT before_json FROM undo_journal WHERE id = ?1",
+                    [journal],
+                    |r| r.get(0),
+                )?;
+                let snap: Value = serde_json::from_str(&before)?;
+                assert_eq!(
+                    snap["eventData"].get("dateOrigin"),
+                    origin.map(Value::from).as_ref()
+                );
+                Ok(())
+            })?;
+            agent_undo_journal_impl(&db, undo_payload(&project, journal, "undo"))?;
+            assert_eq!(event_date_origin(&db, &event)?.as_deref(), origin);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn event_date_edits_clear_origin_only_when_values_change() -> anyhow::Result<()> {
+        let db = test_db();
+        let project = insert_project(&db);
+        let event = insert_event_with_origin(&db, &project, Some("app-provisional"))?;
+
+        let mut update = empty_update(&project, &event);
+        update.start_time = Some(3);
+        agent_event_update_with_request_impl(&db, update, Some("date-origin-date"), None)?;
+        assert_eq!(event_date_origin(&db, &event)?, None);
+
+        let event = insert_event_with_origin(&db, &project, Some("app-provisional"))?;
+        let mut update = empty_update(&project, &event);
+        update.precision = Some("approx".into());
+        agent_event_update_with_request_impl(&db, update, Some("date-origin-precision"), None)?;
+        assert_eq!(event_date_origin(&db, &event)?, None);
+
+        let event = insert_event_with_origin(&db, &project, Some("app-provisional"))?;
+        let mut update = empty_update(&project, &event);
+        update.start_time = Some(0);
+        agent_event_update_with_request_impl(&db, update, Some("date-origin-same"), None)?;
+        assert_eq!(
+            event_date_origin(&db, &event)?.as_deref(),
+            Some("app-provisional")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn event_update_replays_date_origin_from_each_journal_side() -> anyhow::Result<()> {
+        let db = test_db();
+        let project = insert_project(&db);
+        let event = insert_event_with_origin(&db, &project, Some("app-provisional"))?;
+        let mut update = empty_update(&project, &event);
+        update.note = Some("AI note".into());
+        let receipt =
+            agent_event_update_with_request_impl(&db, update, Some("update-origin"), None)?;
+        let journal = receipt["undoJournalId"].as_str().unwrap();
+        db.with_conn(|conn| {
+            assert_eq!(conn.execute(
+                "UPDATE undo_journal SET before_json = json_remove(before_json, '$.eventData.dateOrigin')
+                 WHERE id = ?1 AND json_extract(before_json, '$.eventData.dateOrigin') = 'app-provisional'
+                   AND json_extract(after_json, '$.eventData.dateOrigin') = 'app-provisional'",
+                [journal],
+            )?, 1);
+            Ok(())
+        })?;
+        agent_undo_journal_impl(&db, undo_payload(&project, journal, "undo"))?;
+        assert_eq!(event_date_origin(&db, &event)?, None);
+        agent_undo_journal_impl(&db, undo_payload(&project, journal, "redo"))?;
+        assert_eq!(
+            event_date_origin(&db, &event)?.as_deref(),
+            Some("app-provisional")
+        );
+        Ok(())
+    }
+
     #[test]
     fn event_delete_undo_redo_uses_fresh_versions_and_rejects_stale_editor() {
         let db = test_db();
@@ -26566,6 +26739,82 @@ pub(crate) mod tests {
             Ok(())
         })
         .expect("read accepted aliases");
+    }
+
+    #[test]
+    fn codex_rename_undo_after_parent_or_chat_deletion() -> anyhow::Result<()> {
+        use NarrativeChangeOrigin::{Human, Undo};
+
+        for delete_parent in [true, false] {
+            let db = test_db();
+            let project = insert_project(&db);
+            codex_history_renderer_create(&db, &project, "parent", Human, None)?;
+            insert_legacy_codex_row(
+                &db,
+                &project,
+                "child",
+                "元の名前",
+                Some(r#"["別名"]"#),
+                Some(r#"["除外"]"#),
+            );
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO chat_sessions (id, project_id) VALUES ('chat', ?1)",
+                    [&project],
+                )?;
+                conn.execute_batch(
+                    r#"INSERT INTO chat_messages (id, session_id, role, content)
+                       VALUES ('message', 'chat', 'assistant', '');
+                       UPDATE codex_entries SET parent_id = 'parent',
+                         source_chat_message_id = 'message', readings = '{"別名":["べつめい"]}'
+                       WHERE id = 'child';"#,
+                )?;
+                Ok(())
+            })?;
+            let rename = |version, name: &str, origin, receipt: Option<&Value>| {
+                let mut patch =
+                    alias_shape_update_payload(&project, "child", version, Some(name), None, None);
+                patch.surface = Some("manual".to_string());
+                renderer_codex_update_wire_impl(
+                    &db,
+                    RendererCodexUpdateWire {
+                        payload: patch,
+                        require_scan_staging: false,
+                    },
+                    codex_history_renderer_context(&db, origin, receipt),
+                )
+            };
+            let read = || db.with_conn(|conn| collect_codex_entry_snapshot(conn, "child"));
+            let mut expected = read()?;
+            let receipt = rename(1, "改名後", Human, None)?;
+            if delete_parent {
+                codex_history_renderer_delete(&db, &project, "parent", 1, Human, None)?;
+            } else {
+                crate::chat_typed_writes::delete_session(
+                    &db,
+                    crate::chat_typed_writes::DeleteSessionRequest {
+                        project_id: project.clone(),
+                        session_id: "chat".to_string(),
+                    },
+                )?;
+            }
+            let link = if delete_parent {
+                "parentId"
+            } else {
+                "sourceChatMessageId"
+            };
+            assert!(expected[link].is_string());
+            expected[link] = Value::Null;
+            expected["name"] = json!("改名後");
+            expected["version"] = json!(2);
+            assert_eq!(read()?, expected, "{link}");
+            rename(2, "元の名前", Undo, Some(&receipt))
+                .unwrap_or_else(|err| panic!("{link}: {err:#}"));
+            expected["name"] = json!("元の名前");
+            expected["version"] = json!(3);
+            assert_eq!(read()?, expected, "{link}");
+        }
+        Ok(())
     }
 
     #[test]

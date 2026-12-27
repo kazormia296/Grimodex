@@ -1,7 +1,9 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { createElement } from "react";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { act, render, screen, fireEvent } from "@testing-library/react";
+import { toast } from "sonner";
+import * as treeApi from "@/features/tree/api";
 
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
@@ -10,6 +12,9 @@ import { useCursorSettingsStore } from "./cursorSettingsStore";
 import { useEditorStore } from "./editorStore";
 import { useTabStore } from "./tabStore";
 import { SceneMetaChipRow } from "./SceneMetaChipRow";
+import { ScenePropertyGrid } from "./sceneMeta/ScenePropertyGrid";
+
+vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
@@ -84,7 +89,9 @@ beforeEach(() => {
   useCodexStore.setState({
     entries: [
       { id: "c1", name: "千早", type: "character" },
+      { id: "c2", name: "累", type: "character" },
       { id: "l1", name: "廃社", type: "location" },
+      { id: "l2", name: "駅", type: "location" },
     ],
   } as never);
   seedScene();
@@ -168,6 +175,68 @@ describe("SceneMetaChipRow の表示条件", () => {
 
     render(<SceneMetaChipRow groupIndex={1} />);
     expect(screen.getByTestId("scene-meta-chip-row")).toBeTruthy();
+  });
+});
+
+function ActiveSceneGrid() {
+  const node = useTreeStore((s) => s.nodes[0]);
+  return <ScenePropertyGrid node={node} />;
+}
+
+describe.each([
+  { surface: "チップ行", View: SceneMetaChipRow },
+  { surface: "詳細パネル", View: ActiveSceneGrid },
+])("$surface の保存", ({ View }) => {
+  beforeEach(() => {
+    vi.mocked(toast.error).mockClear();
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function select(from: string, to: string) {
+    render(<View />);
+    fireEvent.click(screen.getByText(from));
+    const option = await screen.findByText(to);
+    await act(async () => {
+      fireEvent.click(option);
+    });
+    expect(screen.queryByTestId("codex-ref-picker")).toBeNull();
+  }
+
+  describe.each([
+    { field: "視点", from: "千早", to: "累", patch: { povCharacterId: "c2" } },
+    { field: "場所", from: "廃社", to: "駅", patch: { locationId: "l2" } },
+  ])("$field", ({ from, to, patch }) => {
+    it("保存に失敗すると元の値を保ち、1回だけ通知する", async () => {
+      const save = vi
+        .spyOn(treeApi, "updateNode")
+        .mockRejectedValue(new Error());
+      await select(from, to);
+      expect(save).toHaveBeenCalledWith("s1", patch);
+      expect(screen.getByText(from)).toBeTruthy();
+      expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+        "mobileWorkspace.scenes.actionFailed",
+      );
+    });
+
+    it("保存に成功すると通知せずに表示を更新する", async () => {
+      vi.spyOn(treeApi, "updateNode").mockResolvedValue(undefined);
+      await select(from, to);
+      expect(screen.getByText(to)).toBeTruthy();
+      expect(toast.error).not.toHaveBeenCalled();
+    });
+  });
+
+  it("作業場が隔離されているときは専用の案内だけを出す", async () => {
+    vi.spyOn(treeApi, "updateNode").mockRejectedValue({
+      code: "WORKSPACE_QUARANTINED",
+    });
+    await select("千早", "累");
+    expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+      expect.any(String),
+      expect.objectContaining({ id: "autosave-workspace-quarantined" }),
+    );
   });
 });
 

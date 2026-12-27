@@ -15,6 +15,10 @@ import { computeCodexDiff, type CodexSnapshot } from "./diff";
 vi.mock("./snapshot", () => ({ buildCodexSnapshot: vi.fn() }));
 vi.mock("./baseline", () => ({ getBaseline: vi.fn(), saveBaseline: vi.fn() }));
 vi.mock("./narrowing", () => ({ narrowCandidateScenes: vi.fn() }));
+vi.mock("@/features/codex/phaseApi", () => ({
+  listPhasesByEntry: vi.fn().mockResolvedValue([]),
+  listDetailOverridesByPhaseIds: vi.fn().mockResolvedValue([]),
+}));
 vi.mock("@/features/post-effect/api", () => ({ runPostEffectMulti: vi.fn() }));
 vi.mock("@/features/post-effect/consistencyPayloadBuilder", () => ({
   IMPACT_REVIEW_PROMPT_VERSION: "impact_review_v1.1",
@@ -53,7 +57,9 @@ const base: CodexSnapshot = {
   aliases: ["アリー"],
   summary: "15歳。",
   contentPlain: "町に住む。",
-  details: [{ name: "年齢", value: "15", fieldType: "text" }],
+  details: [
+    { definitionId: "def-年齢", name: "年齢", value: "15", fieldType: "text" },
+  ],
   phases: [],
   visibilityProvenanceVersion: 1,
   allPhaseIds: [],
@@ -73,7 +79,9 @@ const withPhase: CodexSnapshot = {
 };
 const aged = (s: CodexSnapshot): CodexSnapshot => ({
   ...s,
-  details: [{ name: "年齢", value: "17", fieldType: "text" }],
+  details: [
+    { definitionId: "def-年齢", name: "年齢", value: "17", fieldType: "text" },
+  ],
 });
 const legacyWithPhase = (() => {
   const s: CodexSnapshot = { ...base, phases: [phase] };
@@ -238,6 +246,7 @@ beforeEach(() => {
 function arrange(c: Case) {
   const built = {
     snapshot: c.snapshot,
+    includedDetails: new Map([["def-年齢", "年齢"]]),
     projectId: "p1",
     entryType: "character",
     entryName: "アリス",

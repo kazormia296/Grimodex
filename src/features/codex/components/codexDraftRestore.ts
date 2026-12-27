@@ -4,16 +4,14 @@
  */
 import i18next from "i18next";
 import { toast } from "sonner";
-import {
-  summaryDisplay,
-  summaryLF,
-} from "@/../electron/shared/summaryDocument";
+import { summaryDraftFromStored } from "./summaryDraft";
 import { useDetachedDraft } from "@/hooks/detachedDrafts";
 import {
   AlreadyNotifiedSaveError,
   type useAutoSave,
 } from "@/hooks/useAutoSave";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { canonicalStoredBody } from "@/features/editor/document/storedBodyCompare";
 import {
   detailDraftKey,
   type DetailDraftSource,
@@ -26,17 +24,27 @@ const FIELDS: readonly CodexTextField[] = ["summary", "content", "notes"];
 
 type Texts = Partial<Record<CodexTextField, string | null>>;
 
-/** 送った概要は文書に見えても平文。本文とメモの `{}` は空。 */
+/** 送った概要は下書きのまま。本文とメモの `{}` は空。 */
 function sentText(data: Texts, field: CodexTextField): string {
   const raw = data[field] ?? "";
-  if (field === "summary") return summaryLF(raw);
+  if (field === "summary") return raw;
   return raw === "{}" ? "" : raw;
 }
 
 function storedText(row: Texts, field: CodexTextField): string {
   return field === "summary"
-    ? summaryDisplay(row.summary)
+    ? summaryDraftFromStored(row.summary)
     : sentText(row, field);
+}
+
+/**
+ * 本文とメモの欄は doc の JSON を返す。保存が平文（CRLF を含む）や空、AI・MCP の形でも、
+ * 打って戻した欄を手元の変更に数えないように、比べる時だけ共通の判定（storedBodyCompare）
+ * で同じ形にそろえる。保存する文は変えない。
+ */
+function comparable(field: CodexTextField, text: string): string {
+  if (field === "summary") return text;
+  return canonicalStoredBody(text);
 }
 
 export interface CodexDraftBase {
@@ -85,9 +93,7 @@ export function createCodexDraftBase(
       }
     },
     same(field, value) {
-      return (
-        base.saved[field] === (field === "summary" ? summaryLF(value) : value)
-      );
+      return comparable(field, base.saved[field]) === comparable(field, value);
     },
     // 版は項目全体で進むので、欄の値で比べる（DR-M4G-23）。
     async assertStillBased(data) {
@@ -99,9 +105,10 @@ export function createCodexDraftBase(
       const moved =
         !latest ||
         fields.some((field) => {
-          const stored = storedText(latest, field);
+          const stored = comparable(field, storedText(latest, field));
           return (
-            stored !== base.saved[field] && stored !== sentText(data, field)
+            stored !== comparable(field, base.saved[field]) &&
+            stored !== comparable(field, sentText(data, field))
           );
         });
       if (!moved) return;

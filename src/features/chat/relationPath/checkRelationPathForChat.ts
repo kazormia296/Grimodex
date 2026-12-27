@@ -15,6 +15,7 @@ import type {
   SceneTimeIndex,
   TemporalAnchor,
 } from "@/features/codex/phaseResolver";
+import { capturePhaseExclusionCheck } from "@/features/codex/phaseExclusion";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { listCodexTypes } from "@/features/codex/typeApi";
 import { fetchProjectContext } from "@/features/project/contextAtoms";
@@ -50,7 +51,8 @@ export function rebuildRelationPath(
 type Shown = Pick<ChatRelationPathAttachment, "shownText" | "shownDecisions">;
 export type PathCheck =
   | (Shown & { kind: "ok" | "changed"; lang: "ja" | "en" })
-  | { kind: "missing" | "hidden" | "unavailable" };
+  | { kind: "missing" | "hidden" }
+  | { kind: "unavailable"; exclusionPending?: true };
 
 export async function checkRelationPathForChat({
   projectId,
@@ -58,6 +60,7 @@ export async function checkRelationPathForChat({
   temporalResolution,
   entryIds,
   shown,
+  phaseUnsettled: phaseUnsettledBeforeCheck,
 }: {
   projectId: string;
   anchor: TemporalAnchor;
@@ -69,6 +72,7 @@ export async function checkRelationPathForChat({
   entryIds: readonly string[];
   /** 画面で見せた判定も、送信時と同じ anchor で解決したものを比較する。 */
   shown: Shown | null;
+  phaseUnsettled?: (id: string) => boolean;
 }): Promise<PathCheck> {
   let stage = "relations";
   const unavailable = () => {
@@ -77,6 +81,8 @@ export async function checkRelationPathForChat({
   };
   try {
     const { projectEpoch } = usePhaseStore.getState();
+    const phaseUnsettled =
+      phaseUnsettledBeforeCheck ?? capturePhaseExclusionCheck();
     const rows = await listCodexRelations(projectId);
     const relations = rows.map((row) => {
       const { directionality } = row;
@@ -107,6 +113,8 @@ export async function checkRelationPathForChat({
     if (entryIds.some((id) => !entryNames.has(id))) return { kind: "missing" };
     stage = "phases";
     const phases = await listPhasesByEntryIds([...entryNames.keys()]);
+    if (phases.some(({ id }) => phaseUnsettled(id)))
+      return { kind: "unavailable", exclusionPending: true };
     stage = "visibility";
     if (usePhaseStore.getState().projectEpoch !== projectEpoch)
       return unavailable();

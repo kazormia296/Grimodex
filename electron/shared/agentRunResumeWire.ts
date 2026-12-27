@@ -13,6 +13,7 @@ import {
   type AgentRunStartW0,
 } from "./agentRunLifecycleWire.js";
 import {
+  AGENT_RUN_CHECKPOINT_MAX_BYTES,
   AGENT_RUN_LEDGER_MAX_ENTRIES,
   AGENT_RUN_START_LIMIT_CEILINGS,
   AGENT_RUN_USER_MESSAGE_MAX_BYTES,
@@ -120,6 +121,7 @@ export type AgentRunInterruptedStatus = {
   runId: string;
   version: number;
   runStatus: (typeof INTERRUPTED_RUN_STATUSES)[number];
+  originRoute?: "mastra";
   phase: (typeof INTERRUPTED_PHASES)[number];
   waitingFor: (typeof INTERRUPTED_PENDING_KINDS)[number] | null;
   resumable: boolean;
@@ -130,15 +132,21 @@ export type AgentRunInterruptedStatus = {
   reason: InterruptedReason | null;
 };
 
+export type InterruptedUnavailableStatus =
+  | { status: "unavailable" | "mastra_active" }
+  | {
+      status: "unavailable" | "mastra_active";
+      runId: string;
+      version: number;
+    };
+
 export type InterruptedSaveScope = "none" | "user_only" | "user_and_assistant";
 export type InterruptedMessageRef = { id: string; createdAt: string };
 export type InterruptedUserMessage = InterruptedMessageRef & {
   content: string;
   mentionedSceneIds: string[];
 };
-export type AgentRunInterruptedContent = {
-  status: "found";
-} & (
+type InterruptedRequestContent = (
   | { scope: Extract<InterruptedSaveScope, "none">; userMessage: null }
   | {
       scope: Extract<InterruptedSaveScope, "user_only">;
@@ -157,6 +165,16 @@ export type AgentRunInterruptedContent = {
         stoppedAssistant: InterruptedMessageRef;
       }
   );
+
+export type AgentRunInterruptedContent = { status: "found" } & (
+  | InterruptedRequestContent
+  | {
+      next: "discard";
+      scope: "user_and_assistant";
+      userMessage: InterruptedUserMessage;
+      assistantMessage: InterruptedMessageRef & { content: string };
+    }
+);
 
 type InterruptedReadFailure = {
   status: AgentRunResumeShellResponse["status"] | "conflict" | "unavailable";
@@ -203,6 +221,7 @@ export type AgentRunResumeResponses = {
   [interruptedStatus]:
     | InterruptedReadFailure
     | { status: "none" }
+    | InterruptedUnavailableStatus
     | AgentRunInterruptedStatus;
   [interruptedContent]:
     | InterruptedReadFailure
@@ -311,6 +330,7 @@ function isStatusResult(value: Record<string, unknown>): boolean {
       "runId",
       "version",
       "runStatus",
+      ...(value.originRoute === "mastra" ? ["originRoute"] : []),
       "phase",
       "waitingFor",
       "resumable",
@@ -323,6 +343,10 @@ function isStatusResult(value: Record<string, unknown>): boolean {
     isBoundedId(value.runId) &&
     isAgentRunReadVersion(value.version) &&
     isAgentRunReadWord(INTERRUPTED_RUN_STATUSES, value.runStatus) &&
+    (value.originRoute === undefined ||
+      (value.runStatus === "interrupted" &&
+        !resumable &&
+        value.contentAvailable === false)) &&
     isAgentRunReadWord(INTERRUPTED_PHASES, value.phase) &&
     (value.runStatus === "interrupted"
       ? !recovery && !replay
@@ -344,6 +368,13 @@ function isStatusResult(value: Record<string, unknown>): boolean {
   );
 }
 
+export function isPartialReplyText(value: unknown): value is string {
+  return (
+    isBoundedText(value, AGENT_RUN_CHECKPOINT_MAX_BYTES) &&
+    value.trim().length > 0
+  );
+}
+
 function isContentResult(value: Record<string, unknown>): boolean {
   const keys = ["status", "scope", "next", "userMessage", "assistantMessage"];
   if (value.next === "finish_replay") {
@@ -356,16 +387,22 @@ function isContentResult(value: Record<string, unknown>): boolean {
       return false;
   } else if (value.next !== "discard") return false;
 
+  const { assistantMessage, scope } = value;
+  const both = scope === "user_and_assistant";
   return (
     exactKeys(value, keys) &&
-    (value.assistantMessage === null ||
-      (value.next === "discard" &&
-        isAgentRunReadRecord(value.assistantMessage) &&
-        exactKeys(value.assistantMessage, ["id", "createdAt"]) &&
-        projectInterruptedMessageRef(value.assistantMessage) !== undefined)) &&
-    (value.scope === "none"
+    (assistantMessage === null
+      ? !both
+      : value.next === "discard" &&
+        isAgentRunReadRecord(assistantMessage) &&
+        projectInterruptedMessageRef(assistantMessage) !== undefined &&
+        (both
+          ? exactKeys(assistantMessage, ["id", "createdAt", "content"]) &&
+            isPartialReplyText(assistantMessage.content)
+          : exactKeys(assistantMessage, ["id", "createdAt"]))) &&
+    (scope === "none"
       ? value.userMessage === null
-      : value.scope === "user_only" &&
+      : (scope === "user_only" || both) &&
         isAgentRunReadRecord(value.userMessage) &&
         exactKeys(value.userMessage, [
           "id",
@@ -557,10 +594,24 @@ export function isAgentRunResumeResponse<C extends AgentRunResumeCommand>(
       value.reason.kind === "fixed" &&
       value.reason.code === "waiting_for_recovery"
     );
+  if (
+    value.status === "none" &&
+    command === interruptedStatus &&
+    exactKeys(value, ["status"])
+  )
+    return true;
+  if (
+    (value.status === "unavailable" || value.status === "mastra_active") &&
+    command === interruptedStatus
+  )
+    return (
+      exactKeys(value, ["status"]) ||
+      (exactKeys(value, ["status", "runId", "version"]) &&
+        isBoundedId(value.runId) &&
+        isAgentRunReadVersion(value.version))
+    );
   return (
-    (value.status === "conflict" ||
-      value.status === "unavailable" ||
-      (command === interruptedStatus && value.status === "none")) &&
+    (value.status === "conflict" || value.status === "unavailable") &&
     exactKeys(value, ["status"])
   );
 }

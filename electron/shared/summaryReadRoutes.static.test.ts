@@ -403,7 +403,7 @@ it("B6 の送信差分には現在の概要の判定と段階 ID を渡す", () 
     "utf8",
   );
   expect(source).toMatch(
-    /const diffPayload: ImpactDiffPayload = \{[^}]*changes:\s*changesForAi\(\s*changes,\s*phaseSummaryIds,\s*built,\s*lang,?\s*\)/u,
+    /const sceneChanges = changesForAi\(\s*changes\.filter\([\s\S]*?\),\s*phaseIdsByChange,\s*built,\s*lang,?\s*\)/u,
   );
 });
 

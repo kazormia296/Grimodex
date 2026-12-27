@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 
 const h = vi.hoisted(() => ({
+  phases: vi.fn(async () => [] as unknown[]),
   rows: [] as Array<{
     id: string;
     summary: string | null;
@@ -10,7 +11,7 @@ const h = vi.hoisted(() => ({
 }));
 
 vi.mock("@/features/codex/phaseApi", () => ({
-  listPhasesByEntryIds: async () => [],
+  listPhasesByEntryIds: h.phases,
 }));
 vi.mock("@/db/client", async () => {
   const { codexEntries } = await import("@/db/schema");
@@ -39,6 +40,7 @@ vi.mock("@/db/client", async () => {
 import {
   dropCodexHiddenFromAi,
   listCodexIdsHiddenFromAi,
+  listResumeLatestHiddenIds,
   resolveCodexForAi,
   visibleCodexIdsForAi,
 } from "./codexHiddenFromAi";
@@ -54,6 +56,86 @@ describe("isCodexContextModeHiddenFromAi", () => {
     expect(isCodexContextModeHiddenFromAi("suppress")).toBe(false);
     expect(isCodexContextModeHiddenFromAi("mentioned")).toBe(false);
     expect(isCodexContextModeHiddenFromAi("always")).toBe(false);
+  });
+});
+
+describe("listResumeLatestHiddenIds", () => {
+  const input = { projectId: "project", entryIds: ["m", "gone"] };
+  beforeEach(() => {
+    h.rows = [{ id: "m", summary: null, contextMode: "always" }];
+    const previous = usePhaseStore.getState();
+    usePhaseStore.setState({
+      resolutionMode: "reading",
+      projectResolutionModeMissing: false,
+      sceneTimeIndex: {
+        ...previous.sceneTimeIndex,
+        readingOrder: new Map([
+          ["origin", 0],
+          ["later", 1],
+        ]),
+        liveSceneCount: 2,
+      },
+    });
+    return () => usePhaseStore.setState(previous);
+  });
+  it("後で非公開の項目は控えの AI 判定では公開、再開の latest では行なしと共に非公開", async () => {
+    const phases = [
+      {
+        id: "p",
+        entryId: "m",
+        anchorNodeId: "later",
+        contextModeOverride: "hidden",
+        summaryOverride: null,
+        contentOverride: null,
+        createdAt: "2026-12-01T00:00:00Z",
+        version: 1,
+      },
+    ];
+    h.phases.mockResolvedValueOnce(phases).mockResolvedValueOnce(phases);
+    expect(
+      await listCodexIdsHiddenFromAi({ ...input, sceneId: "origin" }),
+    ).toEqual(new Set(["gone"]));
+    expect(await listResumeLatestHiddenIds(input)).toEqual(
+      new Set(input.entryIds),
+    );
+  });
+  it.each(["mode 未解決", "作品切替"])(
+    "%s ならすべて非公開",
+    async (reason) => {
+      if (reason === "mode 未解決")
+        usePhaseStore.setState({ projectResolutionModeMissing: true });
+      else
+        h.phases.mockImplementationOnce(async () => {
+          usePhaseStore.setState((state) => ({
+            projectEpoch: state.projectEpoch + 1,
+          }));
+          return [];
+        });
+      expect(await listResumeLatestHiddenIds(input)).toEqual(
+        new Set(input.entryIds),
+      );
+    },
+  );
+  it.each(["段階", "場面順"])(
+    "%s の形を確かめられなければ失敗を返す",
+    async (kind) => {
+      if (kind === "段階")
+        h.phases.mockResolvedValueOnce([
+          { entryId: "m", anchorNodeId: "later" },
+        ]);
+      else
+        usePhaseStore.setState(({ sceneTimeIndex }) => ({
+          sceneTimeIndex: {
+            ...sceneTimeIndex,
+            readingOrder: new Map([["origin", -1]]),
+          },
+        }));
+      await expect(listResumeLatestHiddenIds(input)).rejects.toThrow();
+    },
+  );
+  it("段階を読めない時は失敗を返す", async () => {
+    h.phases.mockRejectedValueOnce(new Error("未確認"));
+    await expect(listResumeLatestHiddenIds(input)).rejects.toThrow("未確認");
   });
 });
 

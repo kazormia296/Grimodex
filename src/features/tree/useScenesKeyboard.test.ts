@@ -109,13 +109,27 @@ describe("useScenesKeyboard フォーカスバイパス（連続ナビゲーシ�
   });
 
   it("Enter は明示的に開くので従来どおりエディタへフォーカスを移す", () => {
+    const focusGroup = vi
+      .spyOn(useTabStore.getState(), "requestEditorFocus")
+      .mockImplementation(() => {});
     const args = makeArgs("s1");
     const { result } = renderHook(() => useScenesKeyboard(args));
     result.current(keyEvent("Enter"));
 
     expect(openPinned).toHaveBeenCalledWith("s1");
     expect(args.setActiveScene).toHaveBeenCalledWith("s1");
-    // Enter は「開いて編集」なのでフォーカス移動は正しい挙動。
-    expect(requestEditorFocus).toHaveBeenCalled();
+    expect(focusGroup).toHaveBeenCalledWith(0);
+    expect(requestEditorFocus).not.toHaveBeenCalled();
+  });
+
+  it("連続表示の Enter はパネルにフォーカスを移す", () => {
+    const { result } = renderHook(() => useScenesKeyboard(makeArgs("s1")));
+    useTabStore.setState({ isLinearMode: true });
+    try {
+      result.current(keyEvent("Enter"));
+      expect(requestEditorFocus).toHaveBeenCalledOnce();
+    } finally {
+      useTabStore.setState({ isLinearMode: false });
+    }
   });
 });

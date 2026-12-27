@@ -216,6 +216,8 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
 - 事実（Pub-G Gap の下調べ、Mastra が確認）：破棄の経路の計画は `assistantMessage: null`（`agentRunPreservation.ts`）で、`preserveInterruptedRun` は assistant 行に触れない。一方、Run の行（`RunView`）は `originUserMessageId` と `originAssistantMessageId` を持つ（`agentRunInterrupted.ts:406`。Native の `TurnPersistence` もこの id で行を読む）。
 - 決定（統合、2026-12-07）：**main の Run close が、計画に assistant 行の参照を入れる。** 行の特定を renderer の推測（「その会話の最新の部分保存の行」）に頼らない。担当は Mastra の main。第 8 節の 9b。Pub-G Gap の PR-2b（第 8 節の 9）が、この参照を使って `resuming` を外す。契約（行の metadata の限定的な書き換え）の追加は Pub-G Gap が統合を通して担当する。
 
+- 契約の追記：`agent_run_interrupted_content` の `next: "discard"` に限り、`scope: "user_and_assistant"` は `userMessage` と `assistantMessage: { id, createdAt, content }` を必須とする。返答本文は空白だけを認めず UTF-8 で 8 MiB 以下。この範囲以外では返答本文を返さず、`user_only` の `assistantMessage` は従来どおり部分保存行の参照または `null`。
+
 ### DR-A3R-13 `batch` の畳み込みと DR-A3R-11 の訂正（2026-12-07、6b の調査から）
 
 - 事実：loop の再開（`rebuildAgentLoopResume`、`runAgentLoop`）は、最後の途中バッチの `done` に無い道具を実行する。だから突き合わせの動作（`reconcileApprovalLedger`）をそのまま renderer に渡すと、却下済み・実行済みの書き換えが再実行の候補になる。`judgeResume` は、版の不一致を `strip`（その結果だけ外す）、露出済みの項目や適用 Phase の hidden 化を `blocked_hidden`（回全体を止める）と返す（`agentRunResumeJudge.ts:193-240`）。
@@ -704,3 +706,9 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
 
 - 非公開にした時に再開を止める対象に数える注入は、AI に送った、または送った可能性がある組み立ての分にする。
 - 保留の道具がある再開の 1 回目の注入の通知は、項目を載せない（DR-A3R-24 の到着の扱いは同じ）。
+
+### DR-A3R-37 会話の対象に応じた再開時の照合
+
+- 場面の会話はその場面、章とスニペットの会話は回の控えの場面で照合する。Codex の会話と控えに場面がない回は場面なしで照合する。
+- 控えの場面を使う再開のうち、`chat_sessions` の `node_id`・`codex_anchor_id`・`snippet_anchor_id` がすべて NULL の会話だけは、控えの場面で見えることに加え、起点を置ける段階を最後まで畳んだ作者向けの状態が非公開でないことも確かめる。作品全体の会話と対象を削除した会話を同じに扱う。判定できない時は送らない。
+- AI 向けの共通の判定は [DR-PHC-1](phase-hidden-content-only-decisions-2026-12.md) のまま、非公開の段階の中身だけを出さない。

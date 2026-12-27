@@ -30,7 +30,9 @@ beforeAll(async () => {
     .prepare("INSERT INTO projects (id, title) VALUES (?, 'Project')")
     .run(projectId);
   sqlite.exec(`ALTER TABLE events ADD COLUMN author_reveal_scene_id TEXT
-    REFERENCES tree_nodes(id) ON DELETE SET NULL`);
+    REFERENCES tree_nodes(id) ON DELETE SET NULL;
+  ALTER TABLE events ADD COLUMN date_origin TEXT
+    CHECK (date_origin IS NULL OR date_origin = 'app-provisional')`);
   const columns = sqlite.prepare("PRAGMA table_info(events)").all();
   expect(new Set(columns.map((c) => c.name))).toEqual(
     new Set(Object.values(getTableColumns(events)).map((c) => c.name)),

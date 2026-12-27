@@ -76,7 +76,7 @@ export function buildPlotReviewExtractionPromptJa(
     ? `<${AUTHOR_POLICY_TAG}>\n${escapeReservedTags(custom)}\n</${AUTHOR_POLICY_TAG}>\n`
     : "";
   const names = params.existingThreadNames
-    .map((name) => `- ${name}`)
+    .map((name, index) => `[${index + 1}] ${name}`)
     .join("\n");
   const entries = params.codexEntries
     .map(({ name, id, summary, content, details }) => {
@@ -117,12 +117,14 @@ export function buildPlotReviewExtractionPromptJa(
 9. <${project}> の既存の名前と似た候補は挙げてよい。「同じかどうか」は断定せず、決めるのは作者である。
 10. 設定を参照するとき（relatedEntryIds）は、<${codex}> で見せた id だけを使う。見せていない id を作らない。
 11. 渡された場面と設定は、送信の上限に収まるように選んである。渡されていない内容を推測しない。
-12. 説明（name・description・centralConcern・explanation）は、この指示文の言語で書く。引用（quote）は本文の言語のまま写す。
-13. 該当しない欄（relatedEntryIds・prefix・suffix）は欄ごと省く。"(省略可)" とは書かない。
+12. 説明（name・description・centralConcern・explanation）と reviewNote は、この指示文の言語で書く。引用（quote）は本文の言語のまま写す。
+13. 該当しない欄（existingThreadNo・reviewNote・relatedEntryIds・prefix・suffix）は欄ごと省く。"(省略可)" とは書かない。
 14. 出力は JSON だけ。欄名は下の形のとおりに、一字も変えない。
+15. 似た既存名がある時は existingThreadNo に一覧の番号を入れる。同一とは断定しない。
+16. 推測の理由は reviewNote に書き、description・centralConcern には書かない。
 
 JSON 形式（version は ${version}）:
-{"version":${version},"candidates":[{"name":"…","description":"…","centralConcern":"…","relatedEntryIds":["…"],"developments":[{"advancement":"establishes","materiality":"major","centrality":"primary","explanation":"…","citations":[{"sourceRef":"S0001","quote":"…","prefix":"…","suffix":"…"}]}]}]}
+{"version":${version},"candidates":[{"name":"…","description":"…","centralConcern":"…","existingThreadNo":1,"reviewNote":"…","relatedEntryIds":["…"],"developments":[{"advancement":"establishes","materiality":"major","centrality":"primary","explanation":"…","citations":[{"sourceRef":"S0001","quote":"…","prefix":"…","suffix":"…"}]}]}]}
 - advancement は次の 10 個のどれか：establishes, progresses, complicates, escalates, redirects, reveals, reverses, confronts, resolves, reopens
 - materiality は major・moderate・minor のどれか。centrality は primary・secondary のどれか。
 - developments と citations は、それぞれ 1 件以上。

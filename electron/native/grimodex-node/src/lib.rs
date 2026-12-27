@@ -5040,6 +5040,37 @@ where
     .map_err(|error| Error::from_reason(format!("{error:#}")))
 }
 
+fn closed_memory_embed_word(reason: &str) -> Option<&'static str> {
+    use grimodex_db::LifecycleError;
+
+    const WORDS: [&str; 13] = [
+        "MEMORY_EMBED_INVALID_COUNT",
+        "MEMORY_EMBED_INVALID_TEXT",
+        "MEMORY_EMBED_INVALID_LANGUAGE",
+        "MEMORY_EMBED_MODEL_UNAVAILABLE",
+        "MEMORY_EMBED_INFERENCE_FAILED",
+        "AI_AUDIT_DISPATCH_PRECONDITION_FAILED",
+        "AI_AUDIT_DURABILITY_RESTORE_FAILED",
+        "SEMANTIC_INDEX_WORKSPACE_CHANGED",
+        "WORKSPACE_SWITCHING",
+        "WORKSPACE_QUARANTINED",
+        "WORKSPACE_SAFE_MODE",
+        "No workspace is open",
+        "NEX_NATIVE_SHUTDOWN_REQUESTED",
+    ];
+    let prefix = reason.split_once(": ").map_or(reason, |(word, _)| word);
+    if let Some(word) = WORDS.into_iter().find(|word| *word == prefix) {
+        return Some(word);
+    }
+    if reason == LifecycleError::ActiveOperations.to_string() {
+        return Some("WORKSPACE_SWITCHING");
+    }
+    if reason == LifecycleError::WorkspaceQuarantined.to_string() {
+        return Some("WORKSPACE_QUARANTINED");
+    }
+    None
+}
+
 async fn run_scoped_semantic_wire<T, F>(
     state: Arc<AppState>,
     expected_workspace_path: String,
@@ -11030,16 +11061,6 @@ impl Backend {
 
     /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
     #[napi(ts_return_type = "Promise<string>")]
-    pub fn memory_message_write(
-        &self,
-        env: Env,
-        payload: serde_json::Value,
-    ) -> Result<napi::JsObject> {
-        run_memory_payload(env, &self.state, payload, memory::message_write)
-    }
-
-    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
-    #[napi(ts_return_type = "Promise<string>")]
     pub fn memory_message_delete(
         &self,
         env: Env,
@@ -11494,6 +11515,23 @@ impl Backend {
                     Ok(origin::chronicle_event_record_comparison(conn, &project_id, &event_id)?)
                 })?;
                 Ok(serde_json::to_string(&comparison)?)
+            })
+        })
+        .await
+    }
+
+    /// 年表の AI 抽出を通って取り込まれた出来事の一覧（AI 使用証拠監査 ZIP 用の作者本人の読み取り）。
+    /// 読み取り取引の中で読み、書き込みの経路を持たない。返すのは番号・種類・日時・取り消し済みかだけ。
+    #[napi]
+    pub async fn chronicle_ai_event_list(&self, project_id: String) -> Result<String> {
+        use grimodex_db::narrative_extraction::chronicle_ai_event_list as list;
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            with_db_state(&state.ws, |db| {
+                let events = db.with_read_transaction(|conn| {
+                    Ok(list::chronicle_ai_event_list(conn, &project_id)?)
+                })?;
+                Ok(serde_json::to_string(&events)?)
             })
         })
         .await
@@ -14229,6 +14267,44 @@ impl Backend {
         serde_json::to_string(&receipt).map_err(|error| Error::from_reason(error.to_string()))
     }
 
+    /// Read one relation review page from the pinned workspace snapshot.
+    #[napi]
+    pub async fn nir1_entity_relation_bulk_review_list(
+        &self,
+        payload: serde_json::Value,
+        caller_identity: Option<String>,
+    ) -> Result<String> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Request {
+            expected_workspace_path: String,
+            project_id: String,
+            #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+            cursor: Option<String>,
+            limit: usize,
+        }
+
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let guard = admit_publication_entry(&state, caller_identity)?;
+            let request: Request = from_wire("payload", payload)?;
+            let workspace = active_workspace_snapshot(&state.ws)?;
+            validate_narrative_extraction_workspace(&workspace, &request.expected_workspace_path)?;
+            let response = workspace.authority.db().with_read_transaction(|conn| {
+                narrative_extraction::read_nir1_entity_relation_bulk_review_list(
+                    conn,
+                    &request.project_id,
+                    request.cursor.as_deref(),
+                    request.limit,
+                )
+            })?;
+            let wire = serde_json::to_string(&response).map_err(anyhow::Error::from)?;
+            finish_publication_entry(&state, &guard)?;
+            Ok(wire)
+        })
+        .await
+    }
+
     /// Re-open one typed NIR-1 Revision from the currently pinned workspace.
     /// The workspace path is an authority check only; the project and
     /// Revision identities are rechecked inside the same read transaction.
@@ -14772,6 +14848,13 @@ impl Backend {
             },
         )
         .await
+        .map_err(|error| {
+            let word = closed_memory_embed_word(&error.reason).unwrap_or_else(|| {
+                eprintln!("memory embed failed: kind=other");
+                "MEMORY_EMBED_INFERENCE_FAILED"
+            });
+            Error::from_reason(word)
+        })
     }
 
     #[napi]
@@ -16864,6 +16947,38 @@ impl Backend {
             payload,
             narrative_extraction::narrative_extraction_append_revision_with_control,
         )
+        .await
+    }
+
+    #[napi]
+    pub async fn narrative_extraction_discard_unreadable_d4_proposal(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        let project_id = payload
+            .get("projectId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.trim().is_empty() && value.len() <= 512)
+            .ok_or_else(|| Error::from_reason("invalid projectId"))?
+            .to_owned();
+        let proposal_id = payload
+            .get("proposalId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.trim().is_empty() && value.len() <= 512)
+            .ok_or_else(|| Error::from_reason("invalid proposalId"))?
+            .to_owned();
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            with_db_state(&state.ws, |db| {
+                Ok(serde_json::to_string(
+                    &narrative_extraction::narrative_extraction_discard_unreadable_d4_proposal(
+                        db,
+                        project_id,
+                        proposal_id,
+                    )?,
+                )?)
+            })
+        })
         .await
     }
 
@@ -19844,6 +19959,57 @@ mod timelapse_genesis_baseline_tests {
         );
         drop(backend);
         let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod memory_embed_tests {
+    use super::*;
+    use grimodex_db::LifecycleError;
+
+    #[test]
+    fn memory_embed_word_maps_only_listed_words() {
+        for word in [
+            "MEMORY_EMBED_INVALID_COUNT",
+            "MEMORY_EMBED_INVALID_TEXT",
+            "MEMORY_EMBED_INVALID_LANGUAGE",
+            "MEMORY_EMBED_MODEL_UNAVAILABLE",
+            "MEMORY_EMBED_INFERENCE_FAILED",
+            "AI_AUDIT_DISPATCH_PRECONDITION_FAILED",
+            "AI_AUDIT_DURABILITY_RESTORE_FAILED",
+            "SEMANTIC_INDEX_WORKSPACE_CHANGED",
+            "WORKSPACE_SWITCHING",
+            "WORKSPACE_QUARANTINED",
+            "WORKSPACE_SAFE_MODE",
+            "No workspace is open",
+            "NEX_NATIVE_SHUTDOWN_REQUESTED",
+        ] {
+            assert_eq!(closed_memory_embed_word(word), Some(word));
+            assert_eq!(
+                closed_memory_embed_word(&format!("{word}: 詳細")),
+                Some(word)
+            );
+        }
+        for reason in [
+            "failed to load /models/test.onnx",
+            "other: WORKSPACE_SWITCHING",
+            "WORKSPACE_SWITCHING:detail",
+            "WORKSPACE_SWITCHING_EXTRA",
+            "",
+        ] {
+            assert_eq!(closed_memory_embed_word(reason), None);
+        }
+        assert_eq!(
+            closed_memory_embed_word(&LifecycleError::ActiveOperations.to_string()),
+            Some("WORKSPACE_SWITCHING")
+        );
+        assert_eq!(
+            closed_memory_embed_word(&LifecycleError::WorkspaceQuarantined.to_string()),
+            Some("WORKSPACE_QUARANTINED")
+        );
+        let closed = LifecycleError::Closed.to_string();
+        assert_eq!(closed_memory_embed_word(&closed), None);
+        assert_eq!(closed_memory_embed_word("unknown"), None);
     }
 }
 

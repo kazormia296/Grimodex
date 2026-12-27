@@ -32,14 +32,7 @@ import {
 } from "./chatTurnPayload";
 import { maybeRunSummarization } from "./chatSummarization";
 import { createAgentSendToLLM } from "./chatAgentSendToLLM";
-import {
-  createAskUserToolHandler,
-  createChatTurnToolContext,
-  createGuardedExecuteTool,
-  withUiOperationLimit,
-  createChatResearchSubagentHandler,
-  resolveResearchTransportOverride,
-} from "./chatAgentToolHandlers";
+import * as h from "./chatAgentToolHandlers";
 import {
   stopTurnForAuthorityChange,
   isCapturedProjectCurrent,
@@ -62,6 +55,12 @@ import {
   streamAssistantMetadata,
   sendableHistory,
   turnErrorText,
+  markFailedReply,
+  replaceReplyRow,
+  userRowApi,
+  withTurnRows,
+  mentionedScenesMetadata,
+  retryOptions,
 } from "./chatStoreSupport";
 import {
   AGENT_RUN_NOTIFY_ENABLED,
@@ -106,7 +105,9 @@ import {
 import {
   buildCodexBootstrapHistory,
   computeChatHistoryRevision,
-} from "@/features/chat/historyRevision";
+  createCompletedCodexBinding,
+  createNormalTurnFinalize,
+} from "./chatNormalTurnFinalize";
 import { createAgentTextBatcher } from "@/features/chat/agent/agentTextBatcher";
 import type { ToolCallRecord } from "@/features/chat/agent/agentTypes";
 import type {
@@ -120,7 +121,11 @@ import type {
   CodexAppItem,
   CodexAppStreamCallbacks,
 } from "@/features/chat/codexAppApi";
-import { resolveScopeSessionKey } from "@/features/chat/chatScope";
+import {
+  beginTurnSessionCreation,
+  isNotifiedCodexReadError,
+  withRelationPathPreparation,
+} from "./chatTurnRelationPath";
 import type { ChatEnglishPromptPort } from "./chatEnglishPrompts";
 import type { ChatTurnStorePorts } from "./chatStoreActionPorts";
 import type { ChatState } from "./chatStoreTypes";
@@ -135,6 +140,8 @@ import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenc
 import type { cliApi, codexAppApi } from "@/features/chat/lazyRuntimeApi";
 import { createChatTurnLifecycle } from "./chatTurnLifecycle";
 import type { CaptureCurrentChatInputSubmission } from "@/lib/tauri";
+
+const { hasUnsafeFallback, withUiOperationLimit } = h;
 
 export interface ChatTurnStoreActionCompositionPorts extends ChatTurnStorePorts {
   prepareChatTurn: (input: ChatTurnPreflightInput) => ChatTurnPreflightDecision;
@@ -217,7 +224,8 @@ export function createChatTurnStoreActions(
     errorDetail,
   });
   return {
-    sendMessage: async (content, commandInstruction, options) => {
+    sendMessage: withRelationPathPreparation(async (...args) => {
+      const [content, commandInstruction, options, begin] = args;
       if (!content.trim() || englishPrompts.guard()) return;
       if (options?._retryTurn && !options._retryTurn.current()) return;
       const sendStopGeneration = turnLifecycle.stopGenerationVersion();
@@ -277,6 +285,9 @@ export function createChatTurnStoreActions(
         chatModelEarly,
         xprov,
       } = preflight;
+      // 元の user 行を使い続ける回は、その行を足さず、外さず、書き直さない。
+      const reusesUserRow = Boolean(options?._sourceUserMessage);
+      const rowApi = userRowApi(chatApi, userMsg, options?._sourceUserMessage);
       const finalizeStreamingDraft =
         turnLifecycle.createStreamingDraftFinalizer(assistantMsg.id);
       const turnRequest = createTurnRequest({
@@ -293,13 +304,14 @@ export function createChatTurnStoreActions(
       const sendControl = createTurnControl({
         request: turnRequest,
         surface: useAgentPath ? "agent" : "chat",
-        userMessageId: userMsg.id,
+        userMessageId: reusesUserRow ? "" : userMsg.id, // 停止で外す行
         assistantMessageId: assistantMsg.id,
         transport:
           turnRoute?.transport ??
           (turnRoute?.provider === "cli" ? "cli-exec" : "http"),
       });
       if (!turnCoordinator.claim(sendControl)) return;
+      const pathSend = begin?.();
       // A turn that starts without a persisted session is allowed to adopt the
       // session it creates below. Any other session transition invalidates it.
       let turnSessionId = activeSessionId;
@@ -335,11 +347,9 @@ export function createChatTurnStoreActions(
         replacementMessageId: replacementAssistantMessageId,
         defaultMayReplace: capturedTurnAuthorityIsCurrent,
         deleteMessage: (messageId) => chatApi.deleteMessage(messageId),
-        removeFromView: (messageId) =>
-          set((state) => ({
-            messages: state.messages.filter(
-              (message) => message.id !== messageId,
-            ),
+        removeFromView: (id) =>
+          set((s) => ({
+            messages: replaceReplyRow(s.messages, id, assistantMsg.id),
           })),
         logFailure: (error) =>
           debugLog.error(
@@ -392,7 +402,7 @@ export function createChatTurnStoreActions(
           const messages = state.messages.filter(
             (message) =>
               message.id !== assistantMsg.id &&
-              (keepCapturedHuman || message.id !== userMsg.id),
+              (keepCapturedHuman || reusesUserRow || message.id !== userMsg.id),
           );
           if (
             keepCapturedHuman &&
@@ -438,7 +448,7 @@ export function createChatTurnStoreActions(
         captureTurn.preserveFailedCancellation(error, removeOwnedTurnMessages);
       // Guard concurrent sends before tokenizer initialization yields control.
       set({
-        messages: [...visiblePrevMessages, userMsg, assistantMsg],
+        messages: withTurnRows(visiblePrevMessages, userMsg, assistantMsg),
         streamingDraft: useAgentPath
           ? null
           : { messageId: assistantMsg.id, content: "" },
@@ -464,7 +474,6 @@ export function createChatTurnStoreActions(
       }
       if (cancelBeforeTransport()) return;
       turnRuntime.setActiveRoute(turnRoute);
-
       // Capture an owned scene Human before any protected-session read.
       const captureRouteEligible = turnLifecycle.captureRouteIsEligible({
         turnRoute,
@@ -504,7 +513,6 @@ export function createChatTurnStoreActions(
         );
         if (!mayContinue) return;
       }
-
       // Validate persisted ownership before reading session-scoped pins or summaries.
       if (turnSessionId) {
         try {
@@ -521,22 +529,18 @@ export function createChatTurnStoreActions(
         }
         if (cancelBeforeTransport()) return;
       }
-
-      // -----------------------------------------------------------------------
       // セッションが未作成の場合は自動作成 (P0-2)
-      // -----------------------------------------------------------------------
       let sessionIdForPersist = activeSessionId;
       if (!sessionIdForPersist) {
-        const { nodeId, codexAnchorId, snippetAnchorId } =
-          resolveScopeSessionKey(chatScope, effectiveSceneId, scopeAnchorId);
         try {
-          const session = await createSessionForCurrentRuntime(
-            turnProjectId,
-            "New session",
-            nodeId === null ? undefined : nodeId,
-            codexAnchorId,
-            snippetAnchorId,
+          // 除外の控えは作成を待つ前に取り、確かめた後の session に結び付ける。
+          const creation = beginTurnSessionCreation(
+            { set, createSessionForCurrentRuntime },
+            preflight,
+            Boolean(options?.relationPath),
+            pathSend,
           );
+          const session = await creation.created;
           if (cancelBeforeTransport()) return;
           if (session.projectId !== turnProjectId) {
             throw new Error("chat session project mismatch");
@@ -544,14 +548,7 @@ export function createChatTurnStoreActions(
           sessionIdForPersist = session.id;
           turnSessionId = session.id;
           sendControl.sessionId = session.id;
-          set((state) => ({
-            sessions: [session, ...state.sessions],
-            activeSessionId: session.id,
-            messages: state.messages.map((m) => ({
-              ...m,
-              sessionId: session.id,
-            })),
-          }));
+          creation.adopt(session);
         } catch (e) {
           debugLog.error("ChatStore", "auto-create session", errorDetail(e));
           failBeforeTransport(e);
@@ -564,6 +561,13 @@ export function createChatTurnStoreActions(
         if (retry) await retry;
         if (cancelBeforeTransport()) return;
       }
+      const tools =
+        agentModeForThisSend && useAgentPath ? turnAgentToolsSnapshot : [];
+
+      const unsafeFallback = hasUnsafeFallback(tools, turnRoute?.provider);
+      const fallbackRefusalText = i18next.t(
+        "agentRunInterrupt.rewriteUnavailable",
+      );
       const mastraTurnAttempt = useAgentPath
         ? await turnRuntime.tryMastraTurn({
             turnId: sendTurnId,
@@ -578,7 +582,10 @@ export function createChatTurnStoreActions(
             cancelBeforeTransport,
           })
         : null;
-      mastraTurnAdmitted = Boolean(mastraTurnAttempt);
+      const mastraAttempted = Boolean(mastraTurnAttempt);
+      if (options?._mastraOnly && !mastraAttempted && unsafeFallback)
+        return failBeforeTransport(new Error(fallbackRefusalText));
+      mastraTurnAdmitted = mastraAttempted;
       const agentRun = createTurnAgentRun({
         agentPath: useAgentPath && !publicWebSearchPath,
         operationId: sendTurnId,
@@ -593,8 +600,7 @@ export function createChatTurnStoreActions(
         keepsAfterStopAllowed: () =>
           !isAiFeatureBlockedByPolicy("chat") && !isWriteRestrictedByLicense(),
       });
-      // Scope changes clear the live session list while the captured turn still
-      // owns its persisted session and may need to finish its first title.
+      // 切替で一覧が消えても、送信時の会話には最初の題名を付ける場合がある。
       const recovery = createTurnRecovery({
         authorStop,
         runtime: turnRuntime,
@@ -602,8 +608,9 @@ export function createChatTurnStoreActions(
         workspaceIdentity: turnWorkspaceIdentity,
         projectId: turnProjectId,
         userMessage: userMsg,
+        userMessageAlreadySaved: reusesUserRow,
         content,
-        chatApi,
+        chatApi: rowApi,
         get,
         set,
         getSessionId: () => sessionIdForPersist,
@@ -643,6 +650,7 @@ export function createChatTurnStoreActions(
         let sentAgentContextLayers: LayerBreakdown[] = [];
         let sentAgentContextTokenCount: number | null = null;
         let currentAgentModel = "";
+        let mastraReturned = false;
         const assistantRow = createAssistantRowReservation({
           chatApi,
           getSessionId: () => sessionIdForPersist,
@@ -650,7 +658,8 @@ export function createChatTurnStoreActions(
           getMessages: () => get().messages,
           assertCurrent: assertTurnAuthority,
           writeGuards: [capturedWorkspaceIsCurrent, capturedProjectIsCurrent],
-          onAbandoned: () => agentRun?.abandoned(sendControl.stopCause),
+          onAbandoned: () =>
+            agentRun?.abandoned(sendControl.stopCause, mastraReturned),
           debugLog,
           errorDetail,
         });
@@ -659,9 +668,7 @@ export function createChatTurnStoreActions(
           isCurrentTurn() &&
           transportStarted &&
           (!mastraTurnAdmitted || capturedBindingIsCurrent());
-        // 送信の条件（モデルや接続先）だけが途中で変わった回。次の送信と tool は
-        // shouldAbortTurn が止め続ける。受け取った分は、同じ会話で AI の利用が
-        // 許されている間は保存する。Mastra の回は自分の判定のまま。
+        // 旧経路で送信条件だけが変わったら、次の送信と道具は止め、同じ会話で許される間は受信分を保存する。
         const mayStoreReceivedTurn = (): boolean =>
           !mastraTurnAdmitted &&
           transportStarted &&
@@ -701,7 +708,7 @@ export function createChatTurnStoreActions(
             getTokenCount: () => sentAgentContextTokenCount,
             getModel: () => currentAgentModel,
             route: turnRoute,
-            chatApi,
+            chatApi: rowApi,
             assistantRow,
             persistCompletedTurn,
             commitAssistantReplacement: commitAgentReplacement,
@@ -873,7 +880,7 @@ export function createChatTurnStoreActions(
           const agentControl = englishPrompts.agentControl(
             projectCtx?.language ?? "ja",
           );
-          const toolContext = createChatTurnToolContext({
+          const toolContext = h.createChatTurnToolContext({
             executeTool,
             executeReadOnlyTool,
             enabled: agentModeForThisSend,
@@ -885,7 +892,7 @@ export function createChatTurnStoreActions(
             toolAssertCurrent: "stop-only",
             assertTurnAuthority,
           });
-          const runResearchSubagent = createChatResearchSubagentHandler({
+          const runResearchSubagent = h.createChatResearchSubagentHandler({
             set,
             sendAgentMessage: chatApi.sendAgentMessage,
             research: toolContext.research,
@@ -896,7 +903,7 @@ export function createChatTurnStoreActions(
             signal: sendControl.abortController.signal,
             getParentAuditExecutionId: () => parentAuditExecutionId,
             resolveTransportOverride: () =>
-              resolveResearchTransportOverride(
+              h.resolveResearchTransportOverride(
                 turnRoute,
                 xprov,
                 agentRole,
@@ -919,14 +926,14 @@ export function createChatTurnStoreActions(
             systemPrompt: agentControl.researchSubagentSystem,
             limitMessage: agentControl.researchLimitMessage,
           });
-          const handleAskUserTool = createAskUserToolHandler({
+          const handleAskUserTool = h.createAskUserToolHandler({
             set,
             runtime: userQuestionRuntime,
             getSessionId: () => sessionIdForPersist ?? activeSessionId,
             dismissNote: agentControl.userDismissMessage,
             checkpoint: agentRun?.checkpoint,
           });
-          const guardedExecuteTool = createGuardedExecuteTool({
+          const guardedExecuteTool = h.createGuardedExecuteTool({
             executeTool: toolContext.executeTool,
             assertTurnAuthority,
             handleAskUserTool,
@@ -944,7 +951,6 @@ export function createChatTurnStoreActions(
             },
           });
           // client tool は private Agent だけ。Public RAG は tools=[] の Web 検索のみ。
-          const agentTools = agentModeForThisSend ? turnAgentToolsSnapshot : [];
           let parentInputTokenDrift = createInputTokenDriftTotals();
           const agentTextBatcher = createAgentTextBatcher((text) => {
             if (!isCurrentTurn() || authorStop.dropsPendingText()) return;
@@ -989,7 +995,7 @@ export function createChatTurnStoreActions(
                   userQuestionLimitMessage:
                     agentControl.userQuestionLimitMessage,
                   fallbackSystem: systemPromptForAgent,
-                  tools: agentTools,
+                  tools,
                   set,
                   userQuestionRuntime,
                   dismissNote: agentControl.userDismissMessage,
@@ -1029,14 +1035,18 @@ export function createChatTurnStoreActions(
               : null;
             if (mastraResult?.kind === "cancelled") return;
             if (mastraResult?.kind === "completed") {
+              mastraReturned = true;
               agentLoopResult = mastraResult.result;
               outputTruncatedForContinuation =
                 mastraResult.outputTruncatedForContinuation;
             } else {
+              if (options?._mastraOnly && unsafeFallback)
+                throw new Error(fallbackRefusalText);
+              mastraTurnAdmitted = false;
               const runWithUiLimit = withUiOperationLimit(guardedExecuteTool);
               agentLoopResult = await runAgentLoop({
                 messages: agentMsgs,
-                tools: agentTools,
+                tools,
                 tokenBudget,
                 maxToolCalls,
                 shouldAbort: shouldAbortTurn,
@@ -1211,12 +1221,7 @@ export function createChatTurnStoreActions(
           });
 
           turnCoordinator.transition(sendControl, "persisting");
-          const userMetadata =
-            options?.mentionedSceneIds && options.mentionedSceneIds.length > 0
-              ? JSON.stringify({
-                  mentioned_scene_ids: options.mentionedSceneIds,
-                })
-              : undefined;
+          const userMetadata = mentionedScenesMetadata(options);
           const lastMsg = get().messages.find(
             (message) => message.id === assistantMsg.id,
           );
@@ -1316,14 +1321,24 @@ export function createChatTurnStoreActions(
               return;
             }
           }
-          const { msg, fixed, kind } = chatFailure(e);
+          const { msg, fixed, kind } = chatFailure(e, mastraTurnAdmitted);
           if (!transportStarted) removeOwnedTurnMessages();
+          // 保存の失敗は返答が届いた後なので、印を付けない。
+          if (!(e instanceof ChatTurnPersistenceError))
+            markFailedReply(
+              set,
+              assistantMsg.id,
+              sendControl.transport,
+              reusesUserRow,
+              msg,
+            );
           await assistantRow.finalizeAfterFailure(
             e,
             msg,
             currentAgentModel,
             agentRun,
           );
+          if (isNotifiedCodexReadError(e)) return;
           if (kind === "context") toast.error(msg);
           else if (kind === "auth") {
             toast.error(i18next.t("chat.invalidApiKey"));
@@ -1369,9 +1384,7 @@ export function createChatTurnStoreActions(
         return;
       }
 
-      // -----------------------------------------------------------------------
       // Normal mode path (existing)
-      // -----------------------------------------------------------------------
       const cliInput = turnLifecycle.createCliInputRecovery(
         sendControl,
         options,
@@ -1382,7 +1395,7 @@ export function createChatTurnStoreActions(
           sendControl,
           content,
           commandInstruction,
-          options,
+          retryOptions(options, userMsg, captureTurn.committed),
         ));
       try {
         const projectCtx = await fetchRequiredProjectContext(turnProjectId);
@@ -1738,45 +1751,17 @@ export function createChatTurnStoreActions(
               // draft を一度だけ確定 messages へ移し、以後は通常 message として扱う。
               finalizeStreamingDraft(chatMetadata);
 
-              // A binding stores the history that existed before this turn. Once
-              // both messages are durable, advance it to the exact active-history
-              // projection that the next turn will hash. Synthetic local Stop and
-              // exec fallback deliberately leave the old revision in place, which
-              // forces a safe new thread on the next send.
-              const completedCodexBinding =
-                sendControl.transport === "codex-app-server" &&
-                info.stopReason !== "stopped" &&
-                codexHistoryRevision !== null &&
-                codexThreadId &&
-                codexTurnId &&
-                get().messages.some(
-                  (message) =>
-                    message.id === assistantMsg.id &&
-                    message.role === "assistant" &&
-                    message.content.length > 0,
-                )
-                  ? {
-                      threadId: codexThreadId,
-                      turnId: codexTurnId,
-                      expectedHistoryRevision: codexHistoryRevision,
-                      // Hash the exact pre-turn projection plus only the two
-                      // messages owned by this turn. A live-store mutation must
-                      // not become the revision of an already-running thread.
-                      nextHistoryRevision: computeChatHistoryRevision([
-                        ...priorHistoryMessages.map((message) => ({
-                          ...message,
-                        })),
-                        { ...userMsg },
-                        {
-                          ...assistantMsg,
-                          content:
-                            get().messages.find(
-                              (message) => message.id === assistantMsg.id,
-                            )?.content ?? "",
-                        },
-                      ]),
-                    }
-                  : null;
+              const completedCodexBinding = createCompletedCodexBinding({
+                transport: sendControl.transport,
+                stopReason: info.stopReason,
+                codexHistoryRevision,
+                codexThreadId,
+                codexTurnId,
+                get,
+                priorHistoryMessages,
+                userMsg,
+                assistantMsg,
+              });
 
               // Persist to DB
               const lastMsg = get().messages.find(
@@ -1785,13 +1770,7 @@ export function createChatTurnStoreActions(
                 ...assistantMsg,
                 content: observedResponseText,
               };
-              const userMetadata =
-                options?.mentionedSceneIds &&
-                options.mentionedSceneIds.length > 0
-                  ? JSON.stringify({
-                      mentioned_scene_ids: options.mentionedSceneIds,
-                    })
-                  : undefined;
+              const userMetadata = mentionedScenesMetadata(options);
               turnCoordinator.transition(sendControl, "persisting");
               const recoverableAssistant =
                 lastMsg?.role === "assistant" &&
@@ -1810,7 +1789,7 @@ export function createChatTurnStoreActions(
               const persistToDb = createRetryableCompletedTurnPersistence({
                 persistUser: async () => {
                   if (!sessionIdForPersist) return;
-                  await chatApi.addMessage(
+                  await rowApi.addMessage(
                     sessionIdForPersist,
                     "user",
                     content,
@@ -1866,121 +1845,29 @@ export function createChatTurnStoreActions(
                       },
                     }
                   : {}),
-                finalize: async () => {
-                  if (!sessionIdForPersist) return;
-                  if (completedCodexBinding) {
-                    try {
-                      const nextHistoryRevision =
-                        await completedCodexBinding.nextHistoryRevision;
-                      const liveHistoryRevision =
-                        await computeChatHistoryRevision(
-                          get().messages.map((message) => ({ ...message })),
-                        );
-                      if (liveHistoryRevision !== nextHistoryRevision) {
-                        debugLog.warn(
-                          "ChatStore",
-                          "skip Codex history revision after concurrent history mutation",
-                        );
-                      } else {
-                        await codexAppApi.advanceCodexHistoryRevision({
-                          projectId: turnProjectId,
-                          sessionId: sessionIdForPersist,
-                          grimodexTurnId: sendTurnId,
-                          codexThreadId: completedCodexBinding.threadId,
-                          codexTurnId: completedCodexBinding.turnId,
-                          expectedHistoryRevision:
-                            completedCodexBinding.expectedHistoryRevision,
-                          nextHistoryRevision,
-                        });
-                      }
-                    } catch (error: unknown) {
-                      // Persistence already succeeded. Keeping the old revision is
-                      // the fail-safe: the next send archives instead of resuming a
-                      // thread whose local history could be stale.
-                      debugLog.warn(
-                        "ChatStore",
-                        "advance Codex history revision",
-                        errorDetail(error),
-                      );
-                    }
-                  }
-
-                  const currentSession = get().sessions.find(
-                    (s) => s.id === sessionIdForPersist,
-                  );
-                  const titleEligible = currentSession
-                    ? currentSession.titleManual === 0
-                    : titleEligibleAtTurnStart;
-                  if (
-                    isFirstResponse &&
-                    titleEligible &&
-                    lastMsg?.role === "assistant" &&
-                    lastMsg.content
-                  ) {
-                    const titleGeneration = chatApi
-                      .generateSessionTitle(
-                        content,
-                        lastMsg.content,
-                        chatModel,
-                        projectCtx?.language ?? "ja",
-                        turnProjectId,
-                      )
-                      .then(async (title) => {
-                        if (!title) {
-                          title = content.slice(0, 30);
-                        }
-                        if (sessionIdForPersist) {
-                          const updated =
-                            await chatApi.updateSessionTitleIfAutomatic(
-                              sessionIdForPersist,
-                              title,
-                            );
-                          if (!updated) return;
-                          if (
-                            (await hasManualSessionTitle(
-                              sessionIdForPersist,
-                              turnProjectId,
-                            )) ||
-                            hasManualSessionTitleInStore(sessionIdForPersist)
-                          ) {
-                            return;
-                          }
-                          if (isCodexAppServer && turnWorkspaceIdentity) {
-                            void codexAppApi
-                              .setCodexSessionThreadName({
-                                projectId: turnProjectId,
-                                sessionId: sessionIdForPersist,
-                                expectedWorkspacePath:
-                                  turnWorkspaceIdentity.path,
-                                name: title,
-                              })
-                              .catch((error: unknown) =>
-                                debugLog.warn(
-                                  "ChatStore",
-                                  "sync Codex thread title",
-                                  errorDetail(error),
-                                ),
-                              );
-                          }
-                          set((state) => ({
-                            sessions: state.sessions.map((s) =>
-                              s.id === sessionIdForPersist
-                                ? { ...s, title }
-                                : s,
-                            ),
-                          }));
-                        }
-                      })
-                      .catch((e) => {
-                        const detail = errorDetail(e);
-                        const log = /IPC_\w+_CANCELLED/.test(detail)
-                          ? debugLog.warn // a lifecycle switch cancelled it
-                          : debugLog.error;
-                        log("ChatStore", "title generation", detail);
-                      });
-                    void turnRuntime.trackTurn(titleGeneration);
-                  }
-                },
+                finalize: createNormalTurnFinalize({
+                  sessionIdForPersist,
+                  completedCodexBinding,
+                  get,
+                  set,
+                  chatApi,
+                  codexAppApi,
+                  turnRuntime,
+                  turnProjectId,
+                  sendTurnId,
+                  titleEligibleAtTurnStart,
+                  isFirstResponse,
+                  lastMsg,
+                  content,
+                  chatModel,
+                  projectCtx,
+                  isCodexAppServer,
+                  turnWorkspaceIdentity,
+                  hasManualSessionTitle,
+                  hasManualSessionTitleInStore,
+                  debugLog,
+                  errorDetail,
+                }),
               });
 
               void persistCompletedTurn({
@@ -2053,24 +1940,14 @@ export function createChatTurnStoreActions(
               if (turnStreamCleanup) {
                 turnRuntime.clearStreamCleanupIf(turnStreamCleanup);
               }
-              if (sendControl.transport === "codex-app-server") {
-                const runtimeMetadata = {
-                  runtime: "codex-app-server",
-                  runtime_error: message,
-                  ...(codexThreadId ? { codex_thread_id: codexThreadId } : {}),
-                  ...(codexTurnId ? { codex_turn_id: codexTurnId } : {}),
-                };
-                set((s) => ({
-                  messages: s.messages.map((messageItem) =>
-                    messageItem.id === assistantMsg.id
-                      ? {
-                          ...messageItem,
-                          metadata: JSON.stringify(runtimeMetadata),
-                        }
-                      : messageItem,
-                  ),
-                }));
-              }
+              markFailedReply(
+                set,
+                assistantMsg.id,
+                sendControl.transport,
+                reusesUserRow,
+                message,
+                { threadId: codexThreadId, turnId: codexTurnId },
+              );
               reject(new Error(message));
             },
           };
@@ -2257,6 +2134,7 @@ export function createChatTurnStoreActions(
         if (transportStarted) finalizeStreamingDraft();
         if (!transportStarted || (kind !== "rate_limit" && cliInput.restore()))
           removeOwnedTurnMessages();
+        if (isNotifiedCodexReadError(e)) return;
         if (kind === "context") toast.error(msg);
         else if (kind === "auth") {
           toast.error(i18next.t("chat.invalidApiKey"), {
@@ -2276,7 +2154,11 @@ export function createChatTurnStoreActions(
         } else if (kind === "rate_limit") {
           toast.warning(i18next.t("chat.rateLimited"));
           const ticket = reserveRetry();
-          turnLifecycle.dropTurnRows(userMsg.id, assistantMsg.id);
+          const keepsUserRow = reusesUserRow || captureTurn.committed;
+          turnLifecycle.dropTurnRows(
+            keepsUserRow ? "" : userMsg.id,
+            assistantMsg.id,
+          );
           if (ticket.attempt > MAX_RATE_LIMIT_RETRIES || captureCleanupFailed) {
             ticket.cancel();
             set({ error: msg });
@@ -2320,7 +2202,7 @@ export function createChatTurnStoreActions(
           turnCoordinator.release(sendControl);
         }
       }
-    },
+    }),
 
     stopGeneration: turnLifecycle.stopGeneration,
   };

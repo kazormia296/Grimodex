@@ -1,5 +1,6 @@
 export const DEFAULT_MAX_TOOL_CALLS = 10;
 export const DEFAULT_MAX_USER_QUESTIONS = 8;
+export const RESEARCH_SUBAGENT_MAX_CALLS = 4;
 export const TOOL_RESULT_TOKEN_CAP_RATIO = 0.25;
 export const ASK_USER_TOOL_NAME = "ask_user";
 
@@ -31,6 +32,18 @@ export interface AgentControlMessages {
   readonly callLimitMessage: string;
   readonly tokenBudgetMessage: string;
   readonly userQuestionLimitMessage?: string;
+}
+
+export function deriveResearchSubagentTokenBudget(
+  parentTokenBudget: number,
+): number {
+  return Math.max(2_000, Math.floor(parentTokenBudget * 0.5));
+}
+
+export function deriveResearchSubagentMaxToolCalls(
+  parentMaxToolCalls: number,
+): number {
+  return Math.max(3, Math.floor(parentMaxToolCalls / 2));
 }
 
 export function createAgentLoopRuleState(input: {

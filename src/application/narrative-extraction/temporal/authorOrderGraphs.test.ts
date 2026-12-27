@@ -466,6 +466,7 @@ it("marks provisional event dates only when the dates determine an order", async
   expect(overlap.results).toMatchObject([
     { basis: "none", kind: "undetermined" },
   ]);
+  expect(solveTemporalGraph(overlap.axes[0].graph).conflicts).toEqual([]);
   expect(overlap.annotations).toEqual([]);
   expect(overlap.undetermined).toEqual([]);
 });
@@ -650,13 +651,34 @@ it.each([null, "b"])(
   },
 );
 
+it.each([
+  ["approx" as const, "approx" as const],
+  ["approx" as const, "exact" as const],
+  ["unknown" as const, "exact" as const],
+])(
+  "does not mark a date conflict for %s and %s precision",
+  async (beforePrecision, afterPrecision) => {
+    const rows = [
+      { ...points[0], precision: beforePrecision },
+      { ...points[1], precision: afterPrecision },
+    ];
+    const result = await compute({ pairs: [order], events: rows });
+    expect(result.results).toMatchObject([{ basis: "dates", kind: "after" }]);
+    expect(result.annotations.map(({ kind }) => kind)).toEqual([
+      "borrowed-time-axis",
+      ...(rows.some(({ precision }) => precision === "unknown")
+        ? ["unknown-precision"]
+        : []),
+    ]);
+  },
+);
+
 it("marks unknown precision without changing the order", async () => {
   const unsure = { ...points[1], precision: "unknown" };
   const result = await compute({ pairs: [order], events: [points[0], unsure] });
   expect(result.results).toMatchObject([{ basis: "dates", kind: "after" }]);
   expect(result.annotations.map(({ kind }) => kind)).toEqual([
     "borrowed-time-axis",
-    "date-conflict",
     "unknown-precision",
   ]);
   const scenePair = await compute({

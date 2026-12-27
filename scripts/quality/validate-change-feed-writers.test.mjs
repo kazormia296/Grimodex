@@ -147,6 +147,49 @@ describe("validate-change-feed-writers", () => {
     );
   });
 
+  it("pins the unreadable D4 discard route in the policy and route validator", () => {
+    const manifest = JSON.parse(
+      readFileSync(
+        path.join(REPO_ROOT, "policies/narrative/change-feed-writers.json"),
+        "utf8",
+      ),
+    );
+    const operation = manifest.operations.find(
+      ({ id }) => id === "narrative.proposal.discard-unreadable",
+    );
+    const command = "narrative_extraction_discard_unreadable_d4_proposal";
+    assert.deepEqual(
+      operation?.routes.map(({ surface, name }) => [surface, name]),
+      [
+        ["electron-ipc", command],
+        ["napi", command],
+      ],
+    );
+    assert.ok(
+      KNOWN_CHANGE_FEED_ROUTES.some(
+        (route) => route.surface === "electron-ipc" && route.name === command,
+      ),
+    );
+
+    const root = mkdtempSync(path.join(tmpdir(), "change-feed-writers-pin-"));
+    const manifestPath = path.join(root, "change-feed-writers.json");
+    operation.routes = operation.routes.filter(
+      (route) => route.surface !== "electron-ipc",
+    );
+    writeFileSync(manifestPath, JSON.stringify(manifest));
+    const missingPolicyRoute = validateChangeFeedWriters({
+      repoRoot: REPO_ROOT,
+      manifestPath,
+    });
+    assert.ok(
+      missingPolicyRoute.errors.some((error) =>
+        error.includes(`known route electron-ipc:${command} is not covered`),
+      ),
+    );
+
+    assert.deepEqual(validateChangeFeedWriters({ repoRoot: REPO_ROOT }).errors, []);
+  });
+
   it("accepts the bundled Gate C1 declaration and inventories every policy class", () => {
     const result = validateChangeFeedWriters({ repoRoot: REPO_ROOT });
     assert.deepEqual(result.errors, []);
@@ -247,6 +290,7 @@ describe("validate-change-feed-writers", () => {
         "narrative.extraction-attempt",
         "narrative.extraction-artifact",
         "narrative.stage-provenance",
+        "narrative.codex-context-text",
       ],
       "narrative.workflow.fail-task": [
         "narrative.extraction-task",

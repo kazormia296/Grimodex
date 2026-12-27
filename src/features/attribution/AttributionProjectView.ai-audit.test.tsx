@@ -1,28 +1,37 @@
 // @vitest-environment happy-dom
 
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const {
   buildBundle,
   captureIdentity,
   downloadBundle,
   frozenReadProof,
+  loadAdjust,
+  loadKnowledge,
+  treeState,
   runBoundary,
 } = vi.hoisted(() => ({
   buildBundle: vi.fn(),
   captureIdentity: vi.fn(),
   downloadBundle: vi.fn(),
   frozenReadProof: { testOnly: true },
+  loadAdjust: vi.fn(async () => ({})),
+  loadKnowledge: vi.fn(async () => ({})),
+  treeState: { nodes: [] as unknown[] },
   runBoundary: vi.fn(),
 }));
 
 vi.mock("react-i18next", () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({
+    t: (key: string, opts?: { count?: number }) =>
+      opts?.count === undefined ? key : `${key}:${opts.count}`,
+  }),
 }));
 vi.mock("@/features/tree/treeStore", () => ({
   useTreeStore: (selector: (state: unknown) => unknown) =>
-    selector({ nodes: [], setActiveScene: vi.fn() }),
+    selector({ nodes: treeState.nodes, setActiveScene: vi.fn() }),
 }));
 vi.mock("@/features/project/projectStore", () => ({
   useCurrentProjectId: () => "project-1",
@@ -33,7 +42,10 @@ vi.mock("./attributionStore", () => ({
 }));
 vi.mock("./projectStats", () => ({
   loadProjectAttributionStats: vi.fn(async () => ({})),
-  loadKnowledgeAttributionStats: vi.fn(async () => ({})),
+  loadKnowledgeAttributionStats: loadKnowledge,
+}));
+vi.mock("./knowledgeSummaryRead", () => ({
+  loadKnowledgeSummaryAdjust: loadAdjust,
 }));
 vi.mock("./projectAuthorship", () => ({
   buildProjectAuthorshipReport: vi.fn(),
@@ -81,6 +93,43 @@ describe("AttributionProjectView AI audit export", () => {
         integrityLimitations: { verificationFailed: false },
       },
     });
+  });
+
+  afterEach(() => {
+    treeState.nodes = [];
+    loadKnowledge.mockReset().mockResolvedValue({});
+    loadAdjust.mockReset().mockResolvedValue({});
+  });
+
+  it("shows the knowledge AI total including summary adjustments", async () => {
+    treeState.nodes = [
+      {
+        id: "scene-1",
+        nodeType: "scene",
+        title: "第1場面",
+        parentId: null,
+        sortOrder: 0,
+      },
+    ];
+    loadKnowledge.mockResolvedValue({
+      "codex:E1": {
+        lane: "codex",
+        entityId: "E1",
+        human: 0,
+        ai: 3,
+        unknown: 0,
+        unmarked: 0,
+        total: 3,
+        modelBreakdown: { "test-model": 3 },
+      },
+    });
+    loadAdjust.mockResolvedValue({
+      "codex:E1": { ai: 5, total: 5, modelBreakdown: { "test-model": 5 } },
+    });
+
+    render(<AttributionProjectView />);
+    await screen.findByText("attribution.knowledgeAiChars:8");
+    expect(loadAdjust).toHaveBeenCalledWith("project-1");
   });
 
   it("keeps the audit ZIP available and exports it when the project has no chapters", async () => {

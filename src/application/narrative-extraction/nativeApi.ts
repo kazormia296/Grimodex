@@ -364,6 +364,11 @@ export interface AppendRevisionResult {
   readonly status: NarrativeProposalStatus;
 }
 
+export interface DiscardUnreadableD4ProposalResult {
+  readonly proposalId: string;
+  readonly code: string;
+}
+
 export interface AppendDecisionPayload {
   readonly runId: string;
   readonly projectId: string;
@@ -859,6 +864,16 @@ export async function narrativeExtractionAppendRevision(
   return invoke<AppendRevisionResult>("narrative_extraction_append_revision", {
     payload,
   });
+}
+
+export async function narrativeExtractionDiscardUnreadableD4Proposal(
+  projectId: string,
+  proposalId: string,
+): Promise<DiscardUnreadableD4ProposalResult> {
+  return invoke<DiscardUnreadableD4ProposalResult>(
+    "narrative_extraction_discard_unreadable_d4_proposal",
+    { projectId, proposalId },
+  );
 }
 
 export async function narrativeExtractionAppendDecision(

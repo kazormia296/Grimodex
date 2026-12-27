@@ -42,6 +42,7 @@ export function IssuesInbox() {
   const {
     lastRuns,
     consistencyRuns,
+    impactRuns,
     refresh: refreshLastRuns,
   } = useEffectLastRuns();
   const containerRef = useRef<HTMLDivElement>(null);
@@ -168,6 +169,7 @@ export function IssuesInbox() {
           open={open}
           lastRuns={lastRuns}
           consistencyRuns={consistencyRuns}
+          impactRuns={impactRuns}
         />
       )}
       {selectedIssue && (

@@ -269,7 +269,7 @@ export function SceneMetaChipRow({ groupIndex }: { groupIndex?: 0 | 1 } = {}) {
         entries={characters}
         value={node.povCharacterId ?? null}
         onSelect={(id) =>
-          void useTreeStore.getState().updatePovCharacter(sceneId, id)
+          useTreeStore.getState().updatePovCharacter(sceneId, id)
         }
         dotColor={CHARACTER_DOT_COLOR}
       />
@@ -281,9 +281,7 @@ export function SceneMetaChipRow({ groupIndex }: { groupIndex?: 0 | 1 } = {}) {
         searchPlaceholder={t("editor.sceneDetail.searchLocation")}
         entries={locations}
         value={node.locationId ?? null}
-        onSelect={(id) =>
-          void useTreeStore.getState().updateLocation(sceneId, id)
-        }
+        onSelect={(id) => useTreeStore.getState().updateLocation(sceneId, id)}
         dotColor={LOCATION_DOT_COLOR}
       />
       <SceneDatePopover

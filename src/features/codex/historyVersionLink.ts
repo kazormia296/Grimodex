@@ -13,8 +13,7 @@ const links = new Map<string, { logical: number; actual: number }>();
 const keyOf = (projectId: string, entryId: string) =>
   JSON.stringify([projectId, entryId]);
 
-// 削除と復元の後の同じ ID の行は版の数が重なりうる。一度でも削除を始めた項目は、
-// この起動中は版の対応を使わない（削除の途中に終わる再生があっても結ばない）。
+// 削除が確定した項目は、この起動中は復元後も版の対応を使わない。
 const removed = new Set<string>();
 
 export function stopHistoryLinking(projectId: string, entryId: string): void {

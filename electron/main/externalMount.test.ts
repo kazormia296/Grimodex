@@ -204,6 +204,19 @@ describe("read / write / mtime", () => {
     expect(await manager.readFile("r", "a.md")).toBe("line1\nline2");
   });
 
+  it("解除した root の画像はディスクに残り、その登録では読めない", async () => {
+    const { manager } = build();
+    const dir = withFiles("image");
+    const file = path.join(dir, "page.png");
+    writeFileSync(file, "fixture");
+    await manager.register("r", dir, "R");
+    manager.unregister("r");
+    await expect(manager.readFile("r", "page.png")).rejects.toThrow(
+      /unknown external root/,
+    );
+    expect(readFileSync(file, "utf8")).toBe("fixture");
+  });
+
   it("未知 root は unknown external root", async () => {
     const { manager } = build();
     await expect(manager.readFile("nope", "a.md")).rejects.toThrow(
