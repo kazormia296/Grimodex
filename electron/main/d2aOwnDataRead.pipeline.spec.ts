@@ -840,6 +840,12 @@ function readCalls(ws: Workspace): ReadCall[] {
       args: { projectId: ws.projectId, eventId: OWN_APPLIED_EVENT_ID },
     },
     {
+      name: "relation extraction record IDs (no applied record)",
+      cmd: "codex_relation_extraction_record_ids",
+      args: { projectId: ws.projectId },
+      expectValue: [],
+    },
+    {
       // 年表の AI 抽出の一覧（監査 ZIP 用）。この spec の取り込みの run は executionMode を持たず、
       // サンプル作品の出来事は取り込み記録が無いので、空の一覧が成功として返る。
       name: "chronicle AI event list (no AI run)",
