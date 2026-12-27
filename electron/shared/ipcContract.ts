@@ -11292,9 +11292,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         ),
       ),
   },
-  // 年表の出来事の取り込み記録と今の出来事の比較（作者本人の作品内の読み取り、DR-SRA1-S6-9）。
-  // 読み取りだけ。projectId・eventId は、履歴の id と同じ規則（requireStateId）で main が検査し、
-  // 空白・制御文字・lone surrogate・256 バイト超を Native へ渡す前に拒む。
+  // Codex 関係の抽出の記録がある関係の番号だけを返す（作者本人の作品内の読み取り、番号のみ）。
   codex_relation_extraction_record_ids: {
     run: async (b, a) =>
       parseWire(
@@ -11311,6 +11309,9 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         ),
       ),
   },
+  // 年表の出来事の取り込み記録と今の出来事の比較（作者本人の作品内の読み取り、DR-SRA1-S6-9）。
+  // 読み取りだけ。projectId・eventId は、履歴の id と同じ規則（requireStateId）で main が検査し、
+  // 空白・制御文字・lone surrogate・256 バイト超を Native へ渡す前に拒む。
   chronicle_event_record_comparison: {
     run: async (b, a) =>
       parseWire(

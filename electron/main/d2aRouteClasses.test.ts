@@ -71,7 +71,7 @@ vi.mock("./windows.js", () => ({
 const { AGENT_TOOL_COMMANDS, bindRendererAuthorityForIpc, registerIpcRouter } =
   await import("./ipc.js");
 
-/** K3/2 "区分の構成": the 53 own-data-read commands, by group. */
+/** K3/2 "区分の構成": the 54 own-data-read commands, by group. */
 const OWN_DATA_READ_BY_GROUP = {
   search: [
     "fts_search",
