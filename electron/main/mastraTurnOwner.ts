@@ -516,6 +516,7 @@ interface Turn {
   recordingRefused: boolean;
   readOnlyContinuation?: boolean;
   memorySaveFailed: boolean;
+  memorySaved?: boolean;
   registryKey?: RegistryKey;
   returned: boolean;
   closeWord: "provider_error" | "context_window_exceeded";
@@ -1722,7 +1723,9 @@ export function createMastraTurnOwner(
         closeRowOnce,
         turn.memorySaveFailed,
       );
-    return result;
+    return result.status === "completed" && turn.memorySaved !== undefined
+      ? { ...result, memorySaved: turn.memorySaved }
+      : result;
   }
 
   async function requestUiTool(
@@ -3133,9 +3136,10 @@ export function createMastraTurnOwner(
       };
       const runTurn = async (input: MastraAgentTurnInput) => {
         try {
-          await runtime.runTurn(input);
+          return await runtime.runTurn(input);
         } catch (error) {
           if (error !== limitReached) throw error;
+          return undefined;
         }
       };
       const run = (() => {
@@ -3182,12 +3186,15 @@ export function createMastraTurnOwner(
                 bindings: turnReadBindings?.bindings ?? [],
               });
             }
-            await runTurn({
+            turn.memorySaved = false;
+            let saveThrew = false;
+            const generation = runTurn({
               ...runtimeInput,
               memory: {
                 backend: scopedBackend,
                 isLimitResponse: () => loopState.limitMessageInserted,
                 onSaveOutcome: ({ refusedNewMessages, failedMessages }) => {
+                  saveThrew = failedMessages > 0;
                   if (refusedNewMessages > 0 || failedMessages > 0)
                     turn.memorySaveFailed = true;
                 },
@@ -3212,6 +3219,18 @@ export function createMastraTurnOwner(
                   : {}),
               },
             });
+            const outcome = await generation.catch((error: unknown) => {
+              // 終端保存の例外でも、確定した返答は画面に渡して従来の場所に残す。
+              if (
+                !saveThrew ||
+                !turn.completed ||
+                turn.completed.response.stopReason === "tool_use"
+              )
+                throw error;
+              assertActionLive(turn);
+            });
+            turn.memorySaved =
+              outcome?.memorySaved === true && !turn.memorySaveFailed;
           },
           () => options.profile.isIssuedCallerIdentity(turn.identity),
           {

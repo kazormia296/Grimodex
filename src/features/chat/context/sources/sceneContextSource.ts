@@ -68,7 +68,9 @@ import {
   buildSemanticRecallQuery,
   buildSemanticRecallQueryParts,
   type SemanticRecallChunk,
+  type SemanticRecallHitTransform,
 } from "../../semanticRecall";
+import { resolveRecallMentions } from "../../semanticRecallMentions";
 import {
   resolveSemanticRerankerLanguage,
   type SemanticRerankerLanguage,
@@ -154,6 +156,7 @@ export interface SceneContextSourceDeps extends CodexContextReadDeps {
     query: string;
     excludeSceneIds: string[];
     hybrid: boolean;
+    transformHits?: SemanticRecallHitTransform;
     reranker?: {
       mode: "shadow" | "apply";
       requestId: string;
@@ -1359,6 +1362,15 @@ export async function collectSceneContext(
             deps.fetchSemanticRecall({
               projectId: request.projectId,
               query: semanticQuery,
+              transformHits: (hits) =>
+                resolveRecallMentions(hits, (ids) =>
+                  visibleMentionNames(
+                    ids,
+                    effectiveIndexEntries,
+                    request.projectId,
+                    [scene.id],
+                  ),
+                ),
               excludeSceneIds: [
                 scene.id,
                 ...request.mentionedSceneIds,
