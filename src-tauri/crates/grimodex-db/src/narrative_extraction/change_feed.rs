@@ -4928,6 +4928,29 @@ mod tests {
     }
 
     #[test]
+    fn canonical_projection_matches_fixed_product_schema_fixture_with_image_and_nested_blocks() {
+        let storage = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"A😀"}]},{"type":"blockquote","content":[{"type":"paragraph","content":[{"type":"text","text":"B"},{"type":"ruby","attrs":{"base":"漢","annotation":"かん"}},{"type":"mention","attrs":{"id":"entry-1","label":"人物","kind":"codex","role":"mentioned"}},{"type":"image","attrs":{"src":"stored://image-1"}},{"type":"hardBreak"},{"type":"text","text":"C"}]}]},{"type":"bulletList","content":[{"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"D"}]}]}]},{"type":"generatedProseBlock","content":[{"type":"paragraph","content":[{"type":"text","text":"E"}]}]}]}"#;
+        let projection = try_scene_projection(storage).expect("product schema fixture");
+        assert_eq!(projection.text, "A😀\nB漢@人物\u{fffc}\nC\nD\nE");
+        for (from, to, expected) in [
+            (0, 3, (1, 4)),
+            (4, 5, (7, 8)),
+            (5, 6, (8, 9)),
+            (6, 9, (9, 10)),
+            (9, 10, (10, 11)),
+            (10, 11, (11, 12)),
+            (11, 12, (12, 13)),
+            (13, 14, (18, 19)),
+            (15, 16, (24, 25)),
+        ] {
+            assert_eq!(
+                projection.canonical_range_to_prosemirror(from, to),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
     fn canonical_projection_maps_single_and_consecutive_block_separators() {
         for (storage, canonical_range, pm_range) in [
             (
