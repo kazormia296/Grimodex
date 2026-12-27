@@ -16,6 +16,7 @@ type ResumeResult<C extends AgentRunResumeCommand> =
       AgentRunResumeResponses[C],
       { status: "found" | "claimed" } | { reason: unknown }
     >
+  | (C extends typeof interruptedStatus ? UnavailableRun : never)
   | "not_recording"
   | "error";
 
@@ -31,7 +32,10 @@ async function invokeResumeCommand<C extends AgentRunResumeCommand>(
         return (
           response.status === "found" ||
           response.status === "claimed" ||
-          "reason" in response
+          "reason" in response ||
+          ((response.status === "mastra_active" ||
+            response.status === "unavailable") &&
+            "runId" in response)
             ? response
             : response.status
         ) as ResumeResult<C>;
@@ -44,10 +48,50 @@ async function invokeResumeCommand<C extends AgentRunResumeCommand>(
   return "not_recording";
 }
 
-export function invokeAgentRunInterruptedStatus(
+type UnavailableRun = {
+  status: "unavailable";
+  runId: string;
+  version: number;
+  canDiscardUnreadable?: true;
+  phase?: never;
+};
+
+export function canDiscardUnreadableRun(
+  status: unknown,
+): status is UnavailableRun & { canDiscardUnreadable: true } {
+  return (
+    typeof status === "object" &&
+    status !== null &&
+    "status" in status &&
+    status.status === "unavailable" &&
+    "canDiscardUnreadable" in status &&
+    status.canDiscardUnreadable === true &&
+    "runId" in status &&
+    typeof status.runId === "string" &&
+    "version" in status &&
+    typeof status.version === "number" &&
+    Number.isSafeInteger(status.version) &&
+    status.version >= 0
+  );
+}
+
+export async function invokeAgentRunInterruptedStatus(
   request: AgentRunResumeRequests[typeof interruptedStatus],
-) {
-  return invokeResumeCommand(interruptedStatus, request);
+): Promise<ResumeResult<typeof interruptedStatus>> {
+  const result = await invokeResumeCommand(interruptedStatus, request);
+  // 読取失敗時の参照と、main が破棄を認めた参照を区別する。
+  if (
+    typeof result === "object" &&
+    result.status === "found" &&
+    result.canDiscardUnreadable
+  )
+    return {
+      status: "unavailable",
+      canDiscardUnreadable: true,
+      runId: result.runId,
+      version: result.version,
+    };
+  return result;
 }
 
 export function invokeAgentRunInterruptedContent(

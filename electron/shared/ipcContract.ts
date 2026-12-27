@@ -12141,6 +12141,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
       return null;
     },
   },
+  // 画面専用の scope: snippets_ui は言及を含む断片を検索し、all_ui は all の断片だけを同じ扱いにする。
   fts_search: {
     run: async (b, a) =>
       parseWire(
