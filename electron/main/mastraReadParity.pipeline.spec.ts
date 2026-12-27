@@ -576,14 +576,14 @@ describe("the read core on Main's adapter over the real Native addon gives the r
           const call = ftsCalls[0]!;
           // The arguments are fixed here too, not taken on trust from the core:
           // the project of the case, the trimmed query, the tool's scope, and
-          // the limit (both tools take 10; scenes ask for the `scenes_live`
-          // scope, which leaves archived scenes out before its limit).
+          // the limit (scenes_live excludes archived scenes before its limit;
+          // snippets read more candidates before filtering down to 10).
           const params = golden.params as { query?: unknown };
           expect(call, `${label}: fts arguments`).toEqual({
             projectId: golden.world.projectId,
             query: String(params.query ?? "").trim(),
             scope: tool === "search_scenes" ? "scenes_live" : "snippets",
-            limit: 10,
+            limit: tool === "search_snippets" ? 50 : 10,
           });
           const sourceType = call.scope === "snippets" ? "snippet" : "scene";
           const direct = (await realReads.fts(call)) as Array<{
@@ -591,7 +591,7 @@ describe("the read core on Main's adapter over the real Native addon gives the r
             id: string;
           }>;
           // Native's own answer is the order, as it is: no archived scene is in
-          // it (the `scenes_live` scope), and no cut is needed (limit 10).
+          // it (the `scenes_live` scope), and these cases need no further cut.
           expect(
             direct.filter((hit) => ARCHIVED_SCENE_IDS.has(hit.id)),
             `${label}: Native's scenes_live leaves archived scenes out`,

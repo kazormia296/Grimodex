@@ -10,6 +10,24 @@ import {
 import { isNoteHiddenFromAi } from "../features/codex/context/codexVisibilityPolicy.js";
 import { requireCoreProjectId } from "./readContext.js";
 import type { CoreToolResult } from "./toolResult.js";
+import { readMentionText } from "./searchHelpers.js";
+import { replaceMentionSpansInHtml } from "../lib/codexMentionSpans.js";
+
+async function intentReader(
+  ctx: CoreReadContext,
+  projectId: string,
+  rows: readonly { intent: string | null }[],
+) {
+  const mentionText = await readMentionText(
+    ctx,
+    projectId,
+    rows.map((r) => r.intent ?? ""),
+  );
+  return (intent: string | null) =>
+    replaceMentionSpansInHtml(intent ?? "", mentionText, {
+      dropSemanticLinks: true,
+    });
+}
 
 /**
  * The foreshadow tools of the shared core (Mastra migration MP-4b, PR-5b):
@@ -49,12 +67,13 @@ export async function listOpenForeshadows(
     const rows = foreshadowsForListFromWire(
       await ctx.native.foreshadowListWithLabels({ projectId }),
     );
+    const readIntent = await intentReader(ctx, projectId, rows);
     const content = rows.map(
       ({ id, title, intent, loadBearing, setupCount, settled }) => {
         const row = {
           id,
           title,
-          intent: intent ?? "",
+          intent: readIntent(intent),
           loadBearing,
           setupCount,
         };
@@ -75,10 +94,11 @@ export async function listOpenForeshadows(
   const rows = openForeshadowsFromWire(
     await ctx.native.foreshadowOpen({ projectId }),
   );
+  const readIntent = await intentReader(ctx, projectId, rows);
   const content = rows.map((r) => ({
     id: r.id,
     title: r.title,
-    intent: r.intent ?? "",
+    intent: readIntent(r.intent),
     loadBearing: r.loadBearing,
     setupCount: r.setupCount,
   }));
@@ -173,10 +193,11 @@ export async function getForeshadowDetail(
       payoffScene = { id: row.id, title: row.title };
   }
 
+  const readIntent = await intentReader(ctx, projectId, [fs]);
   const content = {
     id: fs.id,
     title: fs.title,
-    intent: fs.intent ?? "",
+    intent: readIntent(fs.intent),
     notes: fs.notes ?? "",
     loadBearing: fs.loadBearing,
     payoffConfirmed: fs.payoffConfirmed,

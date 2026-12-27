@@ -1,16 +1,20 @@
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull, like, or } from "drizzle-orm";
 
 import type { CoreReadContext } from "../../mastraRead/ports.js";
 import { snippets, treeNodes } from "../db/schema.js";
 import { codepointLength, tokenizeFtsQuery } from "../lib/fts.js";
+import { isStoredBodyHtml } from "../lib/storedBodyText.js";
 import { requireCoreProjectId } from "./readContext.js";
 import {
   buildLikeOrCondition,
   ftsHitIds,
+  likeContains,
   orderByIds,
   parseTagsCacheNames,
   plainTextExcerpt,
+  readMentionText,
   snippetBodyExcerpt,
+  snippetSearchText,
 } from "./searchHelpers.js";
 import type { CoreToolResult } from "./toolResult.js";
 
@@ -35,8 +39,14 @@ import type { CoreToolResult } from "./toolResult.js";
  * its limit), so the top ten it answers are already live ones.
  */
 const SEARCH_SCENES_LIMIT = 10;
-/** What `search_snippets` asks `fts` for, and the most it returns. */
+/** Native FTS は言及を除いて照合した後に最大50件を返す。 */
+const SNIPPET_CANDIDATE_LIMIT = 50;
 const SEARCH_SNIPPETS_LIMIT = 10;
+const SNIPPET_SEARCH_LIMIT_NOTE =
+  "Only the top candidates are checked, so a snippet may exist even if it is not listed.";
+/** 注記は、確かめなかった候補があり得る時だけ付ける。 */
+const snippetSearchSummary = (count: number, mayHaveUnchecked = false) =>
+  `${count} snippets found${mayHaveUnchecked ? `. ${SNIPPET_SEARCH_LIMIT_NOTE}` : ""}`;
 
 export async function searchScenes(
   ctx: CoreReadContext,
@@ -158,7 +168,7 @@ export async function searchSnippets(
     return {
       name: "search_snippets",
       content: [],
-      summary: "0 snippets found",
+      summary: snippetSearchSummary(0),
       tokensUsed: 0,
     };
 
@@ -182,7 +192,7 @@ export async function searchSnippets(
         projectId,
         query,
         scope: "snippets",
-        limit: SEARCH_SNIPPETS_LIMIT,
+        limit: SNIPPET_CANDIDATE_LIMIT,
       }),
       "snippet",
     );
@@ -219,27 +229,63 @@ export async function searchSnippets(
       .where(
         and(
           eq(snippets.projectId, projectId),
-          buildLikeOrCondition(tokens.length > 0 ? tokens : [query], [
-            snippets.title,
-            snippets.content,
-            snippets.tagsCache,
-          ]),
+          or(
+            buildLikeOrCondition(tokens, [
+              snippets.title,
+              snippets.content,
+              snippets.tagsCache,
+            ]),
+            // 言及を除いて初めて隣り合う文字も調べる。
+            like(snippets.content, "%<span%mention%"),
+          ),
         ),
-      )
-      .limit(SEARCH_SNIPPETS_LIMIT);
+      );
   }
 
-  const content = rows.map((row) => ({
-    id: row.id,
-    title: row.title,
-    tags: parseTagsCacheNames(row.tagsCache),
-    preview: snippetBodyExcerpt(row.content, tokens),
+  const matches = (text: string) =>
+    tokens.some((token) =>
+      likeContains(text, token, codepointLength(token) >= 3),
+    );
+  const selected = [];
+  for (const { id, title, tagsCache, content: body } of rows) {
+    const text = snippetSearchText(body);
+    const tags = parseTagsCacheNames(tagsCache);
+    if (text !== null) {
+      if (!matches(title) && !tags.some(matches) && !matches(text)) continue;
+    } else if (
+      !allTrigramFriendly &&
+      !tokens.some((token) =>
+        [title, body, tagsCache ?? ""].some((field) =>
+          likeContains(field, token),
+        ),
+      )
+    ) {
+      // 広げた候補のうち、言及でなければ元の LIKE 条件だけを使う。
+      continue;
+    }
+    selected.push({ id, title, tags, body });
+    if (selected.length > SEARCH_SNIPPETS_LIMIT) break;
+  }
+  const page = selected.slice(0, SEARCH_SNIPPETS_LIMIT);
+  const mentionText = await readMentionText(
+    ctx,
+    projectId,
+    page.map((row) => row.body).filter(isStoredBodyHtml),
+  );
+  const content = page.map(({ id, title, tags, body }) => ({
+    id,
+    title,
+    tags,
+    preview: snippetBodyExcerpt(body, tokens, mentionText),
   }));
   const json = JSON.stringify(content);
   return {
     name: "search_snippets",
     content,
-    summary: `${content.length} snippets found`,
+    summary: snippetSearchSummary(
+      content.length,
+      selected.length > page.length,
+    ),
     tokensUsed: ctx.countTokens(json),
   };
 }
