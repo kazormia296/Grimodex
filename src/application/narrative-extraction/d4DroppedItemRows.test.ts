@@ -21,6 +21,8 @@ const sceneNameOf = (documentRef: string) =>
 
 const KEYS = {
   duplicate: "plotThread.reviewExtract.dropped.duplicateMarker",
+  emptyRefs: "plotThread.reviewExtract.dropped.emptyRefs",
+  createNew: "plotThread.reviewExtract.dropped.createNewExistingMarker",
   unknown: "plotThread.reviewExtract.dropped.unknownReason",
   sceneUnavailable: "plotThread.reviewExtract.dropped.sceneUnavailable",
 };
@@ -69,9 +71,9 @@ describe("buildDroppedItemRows", () => {
     expect("afterCount" in row).toBe(false);
   });
 
-  it("maps the two upstream reasons without a decided text to the existing fallback key", () => {
-    expect(droppedReasonKey("empty-refs")).toBe(KEYS.unknown);
-    expect(droppedReasonKey("create-new-existing-marker")).toBe(KEYS.unknown);
+  it("maps each upstream reason to its own key", () => {
+    expect(droppedReasonKey("empty-refs")).toBe(KEYS.emptyRefs);
+    expect(droppedReasonKey("create-new-existing-marker")).toBe(KEYS.createNew);
     expect(droppedReasonKey("duplicate-marker")).toBe(KEYS.duplicate);
   });
 
@@ -104,6 +106,18 @@ describe("buildDroppedItemRows", () => {
     );
     expect(i18next.t(KEYS.sceneUnavailable, { lng: "en" })).toBe(
       "Could not verify the scene",
+    );
+    expect(i18next.t(KEYS.emptyRefs, { lng: "ja" })).toBe(
+      "根拠の参照が空のため、この候補を外しました。",
+    );
+    expect(i18next.t(KEYS.emptyRefs, { lng: "en" })).toBe(
+      "This candidate was removed because it has no references.",
+    );
+    expect(i18next.t(KEYS.createNew, { lng: "ja" })).toBe(
+      "同じ印が既にあるため、新しく作らず外しました。",
+    );
+    expect(i18next.t(KEYS.createNew, { lng: "en" })).toBe(
+      "A matching marker already exists, so it was not created again.",
     );
   });
 });

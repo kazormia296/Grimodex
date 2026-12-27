@@ -6334,7 +6334,9 @@
       "dropped": {
         "duplicateMarker": "Merged duplicate references in this scene",
         "unknownReason": "The reason could not be confirmed",
-        "sceneUnavailable": "Could not verify the scene"
+        "sceneUnavailable": "Could not verify the scene",
+        "emptyRefs": "This candidate was removed because it has no references.",
+        "createNewExistingMarker": "A matching marker already exists, so it was not created again."
       },
       "markerCount": "{{n}} marker(s)",
       "blocked": "Needs review",

@@ -20,9 +20,7 @@ export interface DroppedItemRow {
 const KEY_PREFIX = "plotThread.reviewExtract.dropped";
 
 /*
- * Maps an upstream drop reason to a display key. Only duplicate-marker has its own text.
- * empty-refs and create-new-existing-marker use the existing fallback key until a
- * dedicated text is decided.
+ * Maps an upstream drop reason to a display key. Each reason has its own text.
  */
 export function droppedReasonKey(
   reason: DroppedItems[number]["reason"],
@@ -31,8 +29,9 @@ export function droppedReasonKey(
     case "duplicate-marker":
       return `${KEY_PREFIX}.duplicateMarker`;
     case "empty-refs":
+      return `${KEY_PREFIX}.emptyRefs`;
     case "create-new-existing-marker":
-      return `${KEY_PREFIX}.unknownReason`;
+      return `${KEY_PREFIX}.createNewExistingMarker`;
     default: {
       const unhandled: never = reason;
       throw new Error(`unhandled D4 drop reason: ${String(unhandled)}`);
