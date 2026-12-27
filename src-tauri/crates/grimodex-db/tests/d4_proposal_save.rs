@@ -1400,6 +1400,92 @@ fn d4_schema_mutation_is_rejected_with_save_key_code() {
 }
 
 #[test]
+fn d4_apply_allows_hidden_or_deleted_unquoted_scenes() {
+    for (case, mutation) in [
+        (
+            "hidden",
+            "UPDATE tree_nodes SET context_mode='hidden' WHERE id='b'",
+        ),
+        ("deleted", "DELETE FROM tree_nodes WHERE id='b'"),
+    ] {
+        let db = database(FORESHADOW);
+        add_beat(&db, "a");
+        let mut input = set(FORESHADOW);
+        input.proposals[0].payload_json["payoffs"] = json!([]);
+        input.proposals[0].payload_json["links"] = json!([]);
+        input.proposals[0].payload_json["noPayoffFound"] = json!(true);
+        env(&mut input)["evidenceSet"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|row| row["sourceKey"] == "project:scene:a");
+        env(&mut input)["evidenceSet"][0]["fromPos"] = json!(0);
+        env(&mut input)["evidenceSet"][0]["toPos"] = json!(13);
+        let saved = save(&db, input).unwrap();
+        decide(&db, &saved, true, "approved").unwrap();
+        let policy = load_narrative_runtime_policy_from_db(&db).unwrap();
+        set_narrative_runtime_policy(
+            &db,
+            SetNarrativeRuntimePolicyInput {
+                expected_version: policy.version,
+                runtime_mode: "manual-apply".into(),
+                maintenance_enabled: false,
+                generic_import_enabled: false,
+                background_ai_enabled: false,
+            },
+        )
+        .unwrap();
+        sql(&db, mutation);
+        let revision_id = saved["revisionId"].as_str().unwrap().to_owned();
+        let stable_id = |prefix: &str, signal: &str| {
+            let digest = Sha256::digest(format!("prop\0{signal}").as_bytes());
+            format!("{prefix}-{}", hex::encode(&digest[..16]))
+        };
+        let plan = PrepareCommitPayload {
+            project_id: "p".into(),
+            run_id: "r".into(),
+            proposal_set_id: "set".into(),
+            request_id: format!("d4-unquoted-{case}-request"),
+            plan_digest: format!("d4-unquoted-{case}-plan"),
+            session_id: format!("d4-unquoted-{case}-session"),
+            surface: Some("narrative-extraction".into()),
+            operations: vec![CommitOperation {
+                kind: "foreshadow.aggregate.create".into(),
+                payload: json!({
+                    "foreshadowId":stable_id("d4-foreshadow", "foreshadow-thread:1"),
+                    "hypothesisId":"foreshadow-thread:1", "title":TITLE, "intent":null,
+                    "mechanism":null, "secret":false,
+                    "setups":[{"setupId":stable_id("d4-setup", "s"),"sceneId":"a","fromPos":1,"toPos":14,
+                        "role":"plant","kind":"designated_existing","aiStrength":null,"rationale":null}],
+                    "payoffs":[],"supportEdges":[],"codexEntryIds":[]
+                }),
+                proposal_id: "prop".into(),
+                revision_id: revision_id.clone(),
+            }],
+            applications: vec![CommitApplicationRef {
+                proposal_id: "prop".into(),
+                revision_id,
+            }],
+            expected_tail_ordinal: None,
+            entity_bindings: vec![],
+            expected_calendar_version: None,
+        };
+        let prepared = nx::narrative_extraction_prepare_commit(&db, plan.clone()).unwrap();
+        let applied = nx::narrative_extraction_apply_commit(
+            &db,
+            ApplyCommitPayload {
+                project_id: "p".into(),
+                prepared_commit_id: prepared["preparedCommitId"].as_str().unwrap().into(),
+                request_id: plan.request_id,
+                session_id: plan.session_id,
+                expected_version: prepared["version"].as_i64(),
+            },
+        )
+        .unwrap();
+        assert_eq!(applied["status"], "applied");
+    }
+}
+
+#[test]
 fn d4_apply_rejects_overlapping_candidates_before_writing() {
     let db = database(FORESHADOW);
     add_beat(&db, "a");
