@@ -86,6 +86,7 @@ vi.mock("./events.js", async (importOriginal) => {
 
 import type { AiAuditEventInput } from "../shared/aiAuditEvents.js";
 import type { M4ReadToolName } from "../shared/agentReadToolDefinitions.js";
+import { approvalFixture, scaffold } from "./mastraApproval.testSupport.js";
 import { AGENT_APPROVAL_PROTECTED_TOOL_NAMES } from "../shared/agentApprovalChannel.js";
 import { createProductAgentRunRecording } from "./agentRunRecordingFactory.js";
 import { resolveAgentRunBinding } from "./agentRunStartBinding.js";
@@ -1205,6 +1206,13 @@ describe("Mastra の回の記録", () => {
   }
 
   async function expectReadOnly(h: ReturnType<typeof writes>) {
+    const notOpened = [
+      "delete_event",
+      "remove_event_relation",
+      "apply_ai_tree_plan",
+    ].includes(h.request.tools[0]!)
+      ? "承認を開けなかったため実行していません"
+      : undefined;
     const result = completed(
       await h.owner.start(h.newContext().context, h.request),
     );
@@ -1212,12 +1220,14 @@ describe("Mastra の回の記録", () => {
     expect(result.loopResult?.finalText).toBe("ok");
     expect(
       result.loopResult?.toolCallRecords.map((call) => call.resultSummary),
-    ).toEqual([registry.MASTRA_WRITE_REFUSED_SUMMARY, "read"]);
+    ).toEqual([notOpened ?? registry.MASTRA_WRITE_REFUSED_SUMMARY, "read"]);
     expect(
       h.sends[1]!.args.messages.filter(({ role }) => role === "tool_result"),
     ).toMatchObject([
       {
-        content: expect.stringContaining(registry.MASTRA_WRITE_REFUSED),
+        content: expect.stringContaining(
+          notOpened ?? registry.MASTRA_WRITE_REFUSED,
+        ),
         isError: true,
       },
       { content: "read result", isError: false },
@@ -3035,11 +3045,18 @@ describe("start: the turn's route and result", () => {
   });
 
   it("a closed gate loads nothing and writes nothing", async () => {
-    const h = harness({ open: false });
+    const { approval, send } = approvalFixture();
+    const h = harness({ open: false, approval });
     const { context } = h.newContext();
     expect(
-      refusalReason(await h.owner.start(context, startRequest(TURN_A))),
+      refusalReason(
+        await h.owner.start(
+          context,
+          startRequest(TURN_A, { tools: ["delete_event"] }),
+        ),
+      ),
     ).toBe("gate-closed");
+    expect(send).not.toHaveBeenCalled();
     expect(h.loads.count).toBe(0);
     expect(h.appended).toHaveLength(0);
   });
@@ -11608,6 +11625,7 @@ describe("MP-6 Main bindings for the tree plan and staged scene body", () => {
     };
     const h = harness({
       ...memory,
+      approval: approvalFixture().approval,
       responses: [response, { blocks: [], stopReason: "end_turn" }],
       issueWriteCapabilities: (
         senderId,
@@ -11716,7 +11734,7 @@ describe("MP-6 Main bindings for the tree plan and staged scene body", () => {
     const sendWriteCompleted = vi.fn(() => true);
     const { h, context, started, question } = await startWrite(
       "apply_ai_tree_plan",
-      { kind: "scaffold", ops: [{ op: "create" }] },
+      scaffold,
       sendWriteCompleted,
     );
     await h.owner.answer(context, {

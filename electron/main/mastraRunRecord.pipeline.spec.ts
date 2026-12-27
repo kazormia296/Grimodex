@@ -11,6 +11,7 @@ import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
 import { AGENT_RUN_RESUME_COMMANDS } from "../shared/agentRunResumeWire.js";
 import {
   IPC,
+  bindCanonicalAuthorityContext,
   type CommandArgs,
   type Envelope,
   type NapiBackendLike,
@@ -21,6 +22,12 @@ import {
 } from "../shared/mastraAgentTurnWire.js";
 import { createPerCodePointTokenizer } from "../shared/mastraRead/tokenizer.testSupport.js";
 import { createAgentApprovalRuns } from "./agentApprovalRuns.js";
+import { createAgentApprovalWaits } from "./agentApprovalWaits.js";
+import {
+  createAgentApprovalChangedHandler,
+  createAgentApprovalIpcWiring,
+} from "./agentApprovalWiring.js";
+import { AGENT_APPROVAL_WAIT_TIMEOUT_MS } from "./agentApprovalExchange.js";
 import type { createAgentRunRecorder } from "./agentRunRecorder.js";
 import {
   createProductAgentRunRecording,
@@ -215,12 +222,24 @@ async function fixture(
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
+  const waits = createAgentApprovalWaits();
+  const runsForApproval = createAgentApprovalRuns({
+    onChanged: (change) => changed(change),
+  });
+  const notification = vi.fn(
+    (_id: number, _channel: string, _payload: unknown) => true,
+  );
+  const changed = createAgentApprovalChangedHandler({
+    runs: runsForApproval,
+    waits,
+    send: notification,
+  });
   const factory = vi.fn(createProductAgentRunRecording);
   const recording: ProductAgentRunRecording = enabled
     ? factory({
         backend,
         profile,
-        approvalRuns: createAgentApprovalRuns({ onChanged: () => undefined }),
+        approvalRuns: runsForApproval,
         heartbeatIntervalMs: 0,
       })
     : {
@@ -238,6 +257,11 @@ async function fixture(
   const memoryTurns: boolean[] = [];
   const owner = createMastraTurnOwner({
     ...("recordingState" in recording && { runRecording: recording }),
+    approval: {
+      runs: runsForApproval,
+      waits,
+      recorder: recording.approvalRecorder,
+    },
     ...(saves && {
       memoryOwner: new MemoryRuntimeOwner(backend),
       memoryRunRecorder: recorder,
@@ -312,12 +336,15 @@ async function fixture(
             });
             input.observeResponse?.(reply);
             if (execute) {
-              const binding = input.bindings?.find(
-                ({ name }) => name === write.name,
+              const tool = reply.blocks.find(
+                (block) => block.type === "tool_use",
               );
-              if (!binding) throw new Error("Missing writer");
-              await binding.execute(write.input, {
-                toolCallId: write.id,
+              const binding = input.bindings?.find(
+                ({ name }) => name === tool?.name,
+              );
+              if (!tool || !binding) throw new Error("Missing writer");
+              await binding.execute(tool.input, {
+                toolCallId: tool.id,
                 signal: input.signal,
               });
             }
@@ -342,6 +369,9 @@ async function fixture(
     undefined,
     owner,
     legacy,
+    undefined,
+    undefined,
+    createAgentApprovalIpcWiring({ runs: runsForApproval, waits }),
   );
   const [, invoke] = ipc.handle.mock.calls.findLast(
     ([name]) => name === IPC.invoke,
@@ -394,6 +424,7 @@ async function fixture(
   return {
     native,
     nativeStart,
+    notification,
     startRun,
     profile,
     shutdown,
@@ -578,6 +609,101 @@ it("同じ呼び出し ID を含む応答を実行ごとに記録し、台帳の
   ).rejects.toThrow(/AGENT_RUN/);
   expect(await f.runs()).toEqual(saved);
 });
+
+it.each(["approved", "rejected", "timeout"])(
+  "Mastra の削除を実際の承認待ちから決着する: %s",
+  async (decision) => {
+    const eventId = randomUUID();
+    const f = await fixture(
+      true,
+      [response({ ...call("delete_event"), input: { eventId } })],
+      true,
+    );
+    const { projectId, chatSessionId } = f.request;
+    await f.native.agentEventCreate({
+      ...bindCanonicalAuthorityContext(
+        {
+          projectId,
+          requestId: randomUUID(),
+          sessionId: "writer",
+          executionId: randomUUID(),
+          mainOwnedProvenanceId: randomUUID(),
+        },
+        "interactive-agent-command",
+      ),
+      eventId,
+      title: "Event",
+      startTime: 0,
+    });
+    const exists = async () =>
+      (await f.rows("events")).some((row) => row.id === eventId);
+    if (decision === "timeout")
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const open = vi.spyOn(f.recorder!, "openApproval");
+    const started = f.run({ ...f.request, tools: ["delete_event"] });
+    try {
+      await vi.waitFor(() => expect(f.notification).toHaveBeenCalledOnce(), {
+        timeout: 10000,
+      });
+      const { interactionId } = f.notification.mock.calls[0]![2] as {
+        interactionId: string;
+      };
+      const scope = { projectId, interactionId };
+      expect(f.notification.mock.calls[0]![2]).toEqual({
+        ...scope,
+        conversationId: chatSessionId,
+      });
+      expect(
+        await f.invoke({ sender: f.sender }, "agent_approval_get", scope),
+      ).toMatchObject({
+        ok: true,
+        value: { kind: "awaiting", card: { toolName: "delete_event" } },
+      });
+      expect(await exists()).toBe(true);
+      const pending = await f.rows("agent_run_interactions");
+      expect(pending).toMatchObject([{ status: "pending" }]);
+      const [first] = open.mock.calls[0]!;
+      await expect(
+        f.native.agentRunOpenApproval({
+          ...first,
+          interactionId: randomUUID(),
+          expectedVersion: first.expectedVersion + 1,
+        }),
+      ).rejects.toThrow("AGENT_RUN_PENDING_INTERACTION_EXISTS");
+      expect(await f.run(nextTurn(f))).toMatchObject({
+        ok: false,
+        error: "MASTRA_AGENT_TURN_FAILED",
+      });
+      expect(f.send).toHaveBeenCalledOnce();
+      expect(await f.rows("agent_run_interactions")).toEqual(pending);
+      if (decision === "timeout")
+        await vi.advanceTimersByTimeAsync(AGENT_APPROVAL_WAIT_TIMEOUT_MS);
+      else
+        expect(
+          await f.invoke({ sender: f.sender }, "agent_approval_answer", {
+            ...scope,
+            decision,
+          }),
+        ).toMatchObject({ ok: true, value: "accepted" });
+      const result = await started;
+      if (decision === "approved")
+        expect(result).toMatchObject({
+          ok: true,
+          value: { status: "completed" },
+        });
+      expect(await exists()).toBe(decision !== "approved");
+      expect(await f.rows("agent_run_interactions")).toMatchObject([
+        { status: decision === "timeout" ? "pending" : "resolved" },
+      ]);
+      if (decision === "timeout")
+        expect(await f.runs()).toMatchObject([{ status: "interrupted" }]);
+    } finally {
+      vi.useRealTimers();
+      f.owner.forceStopForProfileEgress();
+      await started;
+    }
+  },
+);
 
 it("通常の書き込みを行い、同じ操作の旧経路では応答だけを受け取る", async () => {
   const f = await fixture(true, [response(write)], true);

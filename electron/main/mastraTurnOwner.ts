@@ -154,7 +154,15 @@ import {
 import type { MastraMemoryRunLookup } from "./agentRunRecorder.js";
 import type { ProductAgentRunRecording } from "./agentRunRecordingFactory.js";
 import { resolveAgentRunBinding } from "./agentRunStartBinding.js";
-import { AGENT_APPROVAL_PROTECTED_TOOLS } from "./agentApprovalProtectedTools.js";
+import {
+  AGENT_APPROVAL_PROTECTED_TOOLS,
+  MASTRA_APPROVAL_TOOLS,
+} from "./agentApprovalProtectedTools.js";
+import {
+  createMastraApproval,
+  mastraApprovalText,
+  type MastraApprovalPorts,
+} from "./mastraApproval.js";
 import { raceDeadline } from "./workspaceSwitchOutcome.js";
 import {
   closeRegistered,
@@ -337,6 +345,7 @@ export type MastraTurnBackend = NapiBackendLike;
 
 export interface MastraTurnOwnerOptions {
   readonly runRecording?: ProductAgentRunRecording;
+  readonly approval?: MastraApprovalPorts;
   /** Main's optional M journey participant. The app does not supply it while M is closed. */
   readonly memoryOwner?: MemoryRuntimeOwner;
   readonly memoryRunRecorder?: MastraMemoryRunLookup;
@@ -514,6 +523,7 @@ interface Turn {
   writeDispatched: boolean;
   recordingStarted?: { runId: string; modelId: string };
   recordingRefused: boolean;
+  approval?: ReturnType<typeof createMastraApproval>;
   readOnlyContinuation?: boolean;
   memorySaveFailed: boolean;
   memorySaved?: boolean;
@@ -829,6 +839,7 @@ export function createMastraTurnOwner(
     turn.writes.closeAll();
     if (turn.forcedTerminal !== null) return turn.forcedTerminal;
     turn.forcedCause = cause;
+    turn.approval?.close("interrupted");
     closeTurnQuestions(turn, new MastraTurnAborted(cause));
     turn.controller.abort();
     turn.rejectForced(new MastraTurnAborted(cause));
@@ -1471,6 +1482,12 @@ export function createMastraTurnOwner(
         assertActionLive(turn);
       }
       if (turn.recordingRefused) return response;
+      if (turn.approval) {
+        await turn.approval
+          .observe(response, args.auditContext.executionId, args.model ?? null)
+          .catch(() => undefined);
+        assertActionLive(turn);
+      }
       // Policy checks can outlive the turn. Publish the whole batch only while live.
       const pendingGrants: Array<() => void> = [];
       const withCapabilities = options.issueWriteCapabilities
@@ -2407,6 +2424,26 @@ export function createMastraTurnOwner(
             });
       let uiOperationAttempts = 0;
       const writeCapabilities = new Map<string, AgentWireCapabilityGrant>();
+      if (
+        options.approval &&
+        writeToolNames.some((name) => MASTRA_APPROVAL_TOOLS.has(name))
+      ) {
+        turn.approval = createMastraApproval(options.approval, {
+          backend,
+          profile: options.profile,
+          identity: turn.identity,
+          sender: turn.sender,
+          projectId: turn.projectId,
+          turnId: turn.turnId,
+          chatMessageId: turn.chatMessageId,
+          chatSessionId: turn.chatSessionId,
+          trackInFlight: readHooksOf(turn).trackInFlight,
+          senderIsCurrent: () =>
+            mayShowReplyText(turn) &&
+            !win.isDestroyed() &&
+            turn.identity.workspaceId === workspacePath,
+        });
+      }
       const uiToolBindings = uiToolNames.map((name) => {
         const definition = uiTools?.get(name);
         if (!definition) throw new Error("MASTRA_AGENT_UI_TOOL_MISSING");
@@ -2463,10 +2500,34 @@ export function createMastraTurnOwner(
             { toolCallId }: { toolCallId: string },
           ) => {
             assertActionLive(turn);
-            if (turn.recordingRefused) throw new Error(MASTRA_WRITE_REFUSED);
-            const key = toolCallKey(turn.handle?.executionId, toolCallId);
-            const grant = writeCapabilities.get(key);
+            const executionId = turn.handle?.executionId;
+            const key = toolCallKey(executionId, toolCallId);
+            const needsApproval = MASTRA_APPROVAL_TOOLS.has(name);
+            if (turn.recordingRefused && !needsApproval)
+              throw new Error(MASTRA_WRITE_REFUSED);
+            const exchange =
+              needsApproval && !turn.recordingRefused
+                ? await turn.approval
+                    ?.begin(name, executionId, toolCallId)
+                    .catch(() => undefined)
+                : undefined;
+            if (exchange?.result.kind === "timeout") {
+              turn.userStop = true;
+              turn.cancelObserved = true;
+              throw new MastraAgentLoopStopped();
+            }
+            const grant = needsApproval
+              ? exchange?.grant
+              : writeCapabilities.get(key);
             writeCapabilities.delete(key);
+            if (needsApproval) {
+              assertLive(turn);
+              if (!grant || !exchange?.stillApproved())
+                throw new Error(
+                  mastraApprovalText(request.loop.language, exchange?.result),
+                );
+              turn.assertCurrentMemoryRun?.();
+            }
             if (!grant || !options.issueWriteCapabilities) {
               throw new Error("MASTRA_AGENT_WRITE_CAPABILITY_MISSING");
             }
@@ -2711,6 +2772,10 @@ export function createMastraTurnOwner(
               throw new Error("MASTRA_AGENT_WRITE_CAPABILITY_INVALID");
             assertActionLive(turn);
             if (win.isDestroyed()) throw new MastraTurnAborted("sender-gone");
+            if (exchange && !exchange.stillApproved())
+              throw new Error(
+                mastraApprovalText(request.loop.language, exchange.result),
+              );
             const finishWrite = ticket.start();
             try {
               turn.writeDispatched = true;
@@ -3345,6 +3410,7 @@ export function createMastraTurnOwner(
       }
       throw endError(turn, error);
     } finally {
+      turn.approval?.close("finished");
       turn.writes.closeAll();
       closeTurnQuestions(turn, new MastraAgentLoopStopped());
       turn.finished = true;
@@ -3376,6 +3442,7 @@ export function createMastraTurnOwner(
     }
     // `user-stop`: no step begins after this (a send in flight is not cut).
     turn.userStop = true;
+    turn.approval?.close("stopped");
     closeTurnQuestions(turn, new MastraAgentLoopStopped());
     return { status: "ok", turnId: request.turnId, found: true };
   }

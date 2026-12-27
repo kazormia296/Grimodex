@@ -720,6 +720,11 @@ if (!gotSingleInstanceLock) {
       ...("recordingState" in agentRunRecording && {
         runRecording: agentRunRecording,
       }),
+      approval: {
+        runs: agentApprovalRuns,
+        waits: agentApprovalWaits,
+        recorder: agentRunRecording.approvalRecorder,
+      },
       backend,
       tokenizer: createMainO200kTokenizer(() =>
         resolveMainTokenizerAssetPaths({

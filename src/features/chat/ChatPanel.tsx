@@ -1,5 +1,9 @@
 import { d2aFailureText } from "@/lib/d2aFailureText";
 import { AGENT_APPROVAL_ENABLED } from "@/application/chat/agentApprovalAvailability";
+import {
+  getPendingAgentApproval,
+  subscribePendingAgentApproval,
+} from "@/application/chat/agentApprovalRegistry";
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import type { AgentRunSendOptions } from "@/application/chat/agentRunInterruptionEntry";
 import {
@@ -8,6 +12,7 @@ import {
   useState,
   useRef,
   useEffect,
+  useSyncExternalStore,
   useCallback,
   useMemo,
   type ReactNode,
@@ -404,6 +409,12 @@ function ChatMessageViewport({
     (state) => state.pendingUserQuestion,
   );
   const activeProjectId = useChatStore((state) => state.activeProjectId);
+  const hasApproval = useSyncExternalStore(
+    subscribePendingAgentApproval,
+    () =>
+      !!activeSessionId &&
+      getPendingAgentApproval(activeSessionId)?.projectId === activeProjectId,
+  );
   const resolveUserQuestion = useChatStore(
     (state) => state.resolveUserQuestion,
   );
@@ -513,12 +524,14 @@ function ChatMessageViewport({
                 onDecision={onCodexApprovalDecision}
               />
             )}
-            {AGENT_APPROVAL_ENABLED && activeSessionId && activeProjectId && (
-              <AgentApprovalSlot
-                conversationId={activeSessionId}
-                projectId={activeProjectId}
-              />
-            )}
+            {(AGENT_APPROVAL_ENABLED || hasApproval) &&
+              activeSessionId &&
+              activeProjectId && (
+                <AgentApprovalSlot
+                  conversationId={activeSessionId}
+                  projectId={activeProjectId}
+                />
+              )}
             {pendingUserQuestion &&
               pendingUserQuestion.sessionId === activeSessionId && (
                 <UserQuestionCard
@@ -591,6 +604,11 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
   const removeEntryFromAuto = useChatStore((s) => s.removeEntryFromAuto);
   const excludeEntryFromAuto = useChatStore((s) => s.excludeEntryFromAuto);
   const clearAutoExclusion = useChatStore((s) => s.clearAutoExclusion);
+  useEffect(() => {
+    void import("@/application/chat/mastraApprovalRegistration")
+      .then(({ listenForMastraApprovals }) => listenForMastraApprovals())
+      .catch(() => undefined);
+  }, []);
   const activeSessionId = useChatStore((s) => s.activeSessionId);
   const agentMode = useChatStore((s) => s.agentMode);
   const agentProgress = useChatStore((s) => s.agentProgress);

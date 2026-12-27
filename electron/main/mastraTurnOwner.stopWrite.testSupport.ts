@@ -69,7 +69,7 @@ export function fixture(
   overrides: Partial<
     Pick<
       MastraTurnOwnerOptions,
-      "memoryOwner" | "memoryRunRecorder" | "loadRuntime"
+      "memoryOwner" | "memoryRunRecorder" | "loadRuntime" | "approval"
     >
   > = {},
 ) {
