@@ -617,6 +617,7 @@ describe("Mastra の道具だけの返答の保存", () => {
   function respond(
     overrides: Partial<MastraAgentTurnLoopResult> = {},
     afterAccepted?: () => MastraAgentTurnStartOutcome | void,
+    memorySaved?: boolean,
   ) {
     const loopResult: MastraAgentTurnLoopResult = {
       ...loop,
@@ -661,6 +662,7 @@ describe("Mastra の道具だけの返答の保存", () => {
         executionId: "00000000-0000-4000-8000-000000000002",
         response: { blocks: [] },
         loopResult,
+        ...(memorySaved === undefined ? {} : { memorySaved }),
       } satisfies MastraAgentTurnStartOutcome;
     });
   }
@@ -849,6 +851,33 @@ describe("Mastra の道具だけの返答の保存", () => {
     useChatStore.setState({ messages: [user, original] });
     return useChatStore.getState().regenerate(original.id);
   }
+
+  it.each([true, false, undefined])(
+    "完了時は本体が返答を保存した場合だけ画面の保存を省く（memorySaved=%s）",
+    async (memorySaved) => {
+      vi.spyOn(chatApi, "saveMessagePrompt").mockResolvedValue(undefined);
+      respond(
+        { finalText: "answer", toolCallRecords: [] },
+        undefined,
+        memorySaved,
+      );
+      await send();
+      expect(lastReply().content).toBe("answer");
+      if (memorySaved) {
+        expect(chatApi.addMessage).not.toHaveBeenCalled();
+        expect(chatApi.saveMessagePrompt).not.toHaveBeenCalled();
+      } else {
+        expect(
+          vi
+            .mocked(chatApi.addMessage)
+            .mock.calls.map(([, role, text]) => [role, text]),
+        ).toEqual([
+          ["user", "first"],
+          ["assistant", "answer"],
+        ]);
+      }
+    },
+  );
 
   it("開始要求の利用者 ID は会話の行と同じで、モデルの履歴には含まない", async () => {
     await send();

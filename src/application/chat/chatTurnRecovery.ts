@@ -37,6 +37,7 @@ import {
 import {
   ChatTurnPersistenceError,
   createRetryableCompletedTurnPersistence,
+  shouldPersistChatTurnInRenderer,
 } from "./chatTurnPersistence";
 
 type ChatApi = typeof import("@/features/chat/chatApi");
@@ -212,6 +213,7 @@ export function createTurnRecovery(input: {
     outputTruncated: boolean;
     terminalWord?: ClosingWord;
     mastraWord?: ClosingWord;
+    memorySaved?: boolean;
     commitAssistantReplacement: () => Promise<void>;
     finalize: () => Promise<void>;
   }) => Promise<void>;
@@ -797,9 +799,10 @@ export function createTurnRecovery(input: {
         turn.sessionId &&
         turn.lastMessage?.role === "assistant" &&
         (replacesAssistant || turn.hasMastraToolCalls || writeOnly);
+      const persistRows = shouldPersistChatTurnInRenderer(turn.memorySaved);
       const retry = createRetryableCompletedTurnPersistence({
         persistUser: async () => {
-          if (!turn.sessionId) return;
+          if (!persistRows || !turn.sessionId) return;
           await chatApi.addMessage(turn.sessionId, "user", content, {
             id: userMessage.id,
             createdAt: userMessage.createdAt,
@@ -827,7 +830,7 @@ export function createTurnRecovery(input: {
               );
           }
         },
-        ...(savesAssistant
+        ...(persistRows && savesAssistant
           ? {
               persistAssistant: async () => {
                 await turn.assistantRow.persist(
