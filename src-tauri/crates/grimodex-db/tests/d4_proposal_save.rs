@@ -165,8 +165,10 @@ fn decide(db: &Database, saved: &Value, human: bool, decision: &str) -> anyhow::
     };
     append(
         db,
-        serde_json::from_value(json!({"projectId":"p","runId":"r","proposalId":"prop",
-        "revisionId":saved["revisionId"],"decision":decision}))?,
+        serde_json::from_value(json!({
+            "projectId":"p", "runId":"r", "proposalId":saved["proposalId"],
+            "revisionId":saved["revisionId"], "decision":decision
+        }))?,
     )
 }
 
@@ -662,19 +664,35 @@ fn d4_apply_fixture(
         );
         add_beat(&db, "c");
     }
-    if positioned {
-        for row in env(&mut input)["evidenceSet"].as_array_mut().unwrap() {
-            if row["fromPos"].is_null() && row["toPos"].is_null() {
-                row["fromPos"] = json!(0);
-                row["toPos"] = json!(13);
+    for seed in &mut input.proposals {
+        seed.payload_json["links"] = json!([]);
+        let envelope = seed.reconciliation_envelope.as_mut().unwrap();
+        if positioned {
+            for row in envelope["evidenceSet"].as_array_mut().unwrap() {
+                if row["fromPos"].is_null() && row["toPos"].is_null() {
+                    row["fromPos"] = json!(0);
+                    row["toPos"] = json!(13);
+                }
             }
         }
     }
-    input.proposals[0].payload_json["links"] = json!([]);
-    let proposal = input.proposals[0].payload_json.clone();
-    let evidence_set = env(&mut input)["evidenceSet"].clone();
-    let saved = save(&db, input).unwrap();
-    decide(&db, &saved, true, "approved").unwrap();
+    let saved = nx::narrative_extraction_save_proposal_set(&db, input.clone()).unwrap();
+    let mut operations = Vec::new();
+    let mut applications = Vec::new();
+    for (index, seed) in input.proposals.iter().enumerate() {
+        let revision = &saved["proposals"][index];
+        decide(&db, revision, true, "approved").unwrap();
+        let operation = d4_operation(
+            &seed.payload_json,
+            &seed.reconciliation_envelope.as_ref().unwrap()["evidenceSet"],
+            revision,
+        );
+        applications.push(CommitApplicationRef {
+            proposal_id: operation.proposal_id.clone(),
+            revision_id: operation.revision_id.clone(),
+        });
+        operations.push(operation);
+    }
     let policy = load_narrative_runtime_policy_from_db(&db).unwrap();
     set_narrative_runtime_policy(
         &db,
@@ -687,9 +705,29 @@ fn d4_apply_fixture(
         },
     )
     .unwrap();
-    let revision_id = saved["revisionId"].as_str().unwrap().to_owned();
+    (
+        db,
+        PrepareCommitPayload {
+            project_id: "p".into(),
+            run_id: "r".into(),
+            proposal_set_id: "set".into(),
+            request_id: request_id.into(),
+            plan_digest: format!("{request_id}-plan"),
+            session_id: format!("{request_id}-session"),
+            surface: Some("narrative-extraction".into()),
+            operations,
+            applications,
+            expected_tail_ordinal: None,
+            entity_bindings: vec![],
+            expected_calendar_version: None,
+        },
+    )
+}
+
+fn d4_operation(proposal: &Value, evidence_set: &Value, saved: &Value) -> CommitOperation {
+    let proposal_id = saved["proposalId"].as_str().unwrap();
     let id = |prefix: &str, signal: &str| {
-        let digest = Sha256::digest(format!("prop\0{signal}").as_bytes());
+        let digest = Sha256::digest(format!("{proposal_id}\0{signal}").as_bytes());
         format!("{prefix}-{}", hex::encode(&digest[..16]))
     };
     let evidence_position = |item: &Value| {
@@ -751,37 +789,18 @@ fn d4_apply_fixture(
             "bridgeKind":item["bridgeKind"].as_str().unwrap_or("unspecified"),"explanation":null})
         })
         .collect::<Vec<_>>();
-    let operation = CommitOperation {
+    let root = proposal["thread"]["threadHypothesisId"].as_str().unwrap();
+    CommitOperation {
         kind: "foreshadow.aggregate.create".into(),
         payload: json!({
-            "foreshadowId":id("d4-foreshadow", "foreshadow-thread:1"),
-            "hypothesisId":"foreshadow-thread:1", "title":TITLE, "intent":null,
+            "foreshadowId":id("d4-foreshadow", root),
+            "hypothesisId":root, "title":TITLE, "intent":null,
             "mechanism":null, "secret":false,
             "setups":setups,"payoffs":payoff_json,"supportEdges":support_edges,"codexEntryIds":[]
         }),
-        proposal_id: "prop".into(),
-        revision_id: revision_id.clone(),
-    };
-    (
-        db,
-        PrepareCommitPayload {
-            project_id: "p".into(),
-            run_id: "r".into(),
-            proposal_set_id: "set".into(),
-            request_id: request_id.into(),
-            plan_digest: format!("{request_id}-plan"),
-            session_id: format!("{request_id}-session"),
-            surface: Some("narrative-extraction".into()),
-            operations: vec![operation],
-            applications: vec![CommitApplicationRef {
-                proposal_id: "prop".into(),
-                revision_id,
-            }],
-            expected_tail_ordinal: None,
-            entity_bindings: vec![],
-            expected_calendar_version: None,
-        },
-    )
+        proposal_id: proposal_id.into(),
+        revision_id: saved["revisionId"].as_str().unwrap().into(),
+    }
 }
 
 #[test]
@@ -1388,12 +1407,7 @@ fn approved_unlinked_d4_candidate_prepares_and_applies_derived_foreshadow_create
         nx::narrative_extraction_prepare_commit(&db, plan.clone())
     });
     decide(&db, &saved, true, "approved").unwrap();
-    sql(
-        &db,
-        "INSERT INTO tree_nodes(id,project_id,node_type,title,content,version,updated_at,archived_at)
-         VALUES ('archived-parent','p','folder','Folder','{}',1,'2026-08-19T00:00:01.000Z','2026-08-20T00:00:00.000Z');
-         UPDATE tree_nodes SET parent_id='archived-parent' WHERE id='a';",
-    );
+    archive_parent_of_a(&db);
     reject(&db, "NEX_SOURCE_MISSING", || {
         nx::narrative_extraction_prepare_commit(&db, plan.clone())
     });
@@ -1680,7 +1694,7 @@ fn d4_apply_rejects_missing_positions_and_unavailable_cited_scenes() {
     }
 }
 
-fn prepare_d4_citing_only_a() -> (Database, ApplyCommitPayload, String) {
+fn d4_citing_only_a() -> SaveProposalSetPayload {
     let mut input = set(FORESHADOW);
     input.proposals[0].payload_json["payoffs"] = json!([]);
     input.proposals[0].payload_json["noPayoffFound"] = json!(true);
@@ -1688,7 +1702,11 @@ fn prepare_d4_citing_only_a() -> (Database, ApplyCommitPayload, String) {
         .as_array_mut()
         .unwrap()
         .retain(|row| row["sourceKey"] == "project:scene:a");
-    let (db, plan) = d4_apply_fixture(input, "d4-citing-only-a", true);
+    input
+}
+
+fn prepare_d4_citing_only_a() -> (Database, ApplyCommitPayload, String) {
+    let (db, plan) = d4_apply_fixture(d4_citing_only_a(), "d4-citing-only-a", true);
     let prepared = nx::narrative_extraction_prepare_commit(&db, plan.clone()).unwrap();
     let apply = ApplyCommitPayload {
         project_id: plan.project_id,
@@ -1698,6 +1716,24 @@ fn prepare_d4_citing_only_a() -> (Database, ApplyCommitPayload, String) {
         expected_version: prepared["version"].as_i64(),
     };
     (db, apply, plan.applications[0].revision_id.clone())
+}
+
+fn archive_parent_of_a(db: &Database) {
+    sql(
+        db,
+        "INSERT INTO tree_nodes(id,project_id,node_type,title,content,version,updated_at,archived_at)
+         VALUES ('archived-parent','p','folder','Folder','{}',1,'2026-08-19T00:00:01.000Z','2026-08-20T00:00:00.000Z');
+         UPDATE tree_nodes SET parent_id='archived-parent' WHERE id='a';",
+    );
+}
+
+#[test]
+fn d4_apply_rejects_archived_parent_scene() {
+    let (db, apply, _) = prepare_d4_citing_only_a();
+    archive_parent_of_a(&db);
+    reject(&db, "NEX_SOURCE_MISSING", || {
+        nx::narrative_extraction_apply_commit(&db, apply)
+    });
 }
 
 #[test]
@@ -1909,7 +1945,22 @@ fn d4_apply_allows_hidden_or_deleted_unquoted_scenes() {
 }
 
 #[test]
-fn d4_apply_rejects_same_plan_cross_proposal_and_author_overlaps_before_writing() {
+fn d4_apply_rejects_cross_proposal_overlap() {
+    let mut input = d4_citing_only_a();
+    let mut second = input.proposals[0].clone();
+    second.proposal_id = Some("prop-2".into());
+    second.proposal_key = "key-2".into();
+    second.payload_json["thread"]["threadHypothesisId"] = json!("foreshadow-thread:2");
+    second.payload_json["setups"][0]["threadHypothesisId"] = json!("foreshadow-thread:2");
+    input.proposals.push(second);
+    let (db, plan) = d4_apply_fixture(input, "d4-cross-overlap", true);
+    reject(&db, "NEX_FORESHADOW_SETUP_OVERLAP", || {
+        nx::narrative_extraction_prepare_commit(&db, plan)
+    });
+}
+
+#[test]
+fn d4_apply_rejects_same_proposal_and_author_overlaps_before_writing() {
     let db = database(FORESHADOW);
     add_beat(&db, "a");
     let mut input = set(FORESHADOW);
@@ -2003,19 +2054,6 @@ fn d4_apply_rejects_same_plan_cross_proposal_and_author_overlaps_before_writing(
     );
     reject(&db, "NEX_FORESHADOW_SETUP_OVERLAP", || {
         nx::narrative_extraction_prepare_commit(&db, plan.clone())
-    });
-    let mut cross_proposal_plan = plan.clone();
-    let first_setup = cross_proposal_plan.operations[0].payload["setups"][0].clone();
-    let mut second_setup = first_setup.clone();
-    second_setup["setupId"] = json!(id("d4-setup", "s2"));
-    cross_proposal_plan.operations[0].payload["setups"] = json!([first_setup]);
-    let mut second_operation = cross_proposal_plan.operations[0].clone();
-    second_operation.proposal_id = "prop-2".into();
-    second_operation.revision_id = "revision-2".into();
-    second_operation.payload["setups"] = json!([second_setup]);
-    cross_proposal_plan.operations.push(second_operation);
-    reject(&db, "NEX_FORESHADOW_SETUP_OVERLAP", || {
-        nx::narrative_extraction_prepare_commit(&db, cross_proposal_plan)
     });
     sql(
         &db,

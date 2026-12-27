@@ -817,7 +817,16 @@ fn append_canonical_inline_text<E>(
             *pm_offset += 1;
             record_projection_segment(segments, canonical_from, *offset, pm_from, *pm_offset);
         }
-        _ => segments.push(UNMAPPABLE_PROJECTION_SEGMENT),
+        _ => {
+            segments.push(UNMAPPABLE_PROJECTION_SEGMENT);
+            if let Some(children) = node.get("content").and_then(Value::as_array) {
+                for child in children {
+                    append_canonical_inline_text(
+                        child, offset, pm_offset, segments, ranges, emit, check,
+                    )?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -922,12 +931,10 @@ fn collect_canonical_blocks<E>(
                         | "generatedProseBlock"
                 )
             );
-            if !is_positioned_container {
-                segments.push(UNMAPPABLE_PROJECTION_SEGMENT);
-                return Ok(ranges);
-            }
             if is_positioned_container {
                 *pm_offset += 1;
+            } else {
+                segments.push(UNMAPPABLE_PROJECTION_SEGMENT);
             }
             if let Some(children) = node.get("content").and_then(Value::as_array) {
                 for child in children {
@@ -945,23 +952,6 @@ fn collect_canonical_blocks<E>(
             }
             if is_positioned_container {
                 *pm_offset += 1;
-            }
-            if !is_positioned_container
-                && !matches!(
-                    node_type,
-                    Some(
-                        "paragraph"
-                            | "heading"
-                            | "codeBlock"
-                            | "sceneBeat"
-                            | "horizontalRule"
-                            | "sceneBreak"
-                            | "image"
-                            | "doc"
-                    )
-                )
-            {
-                segments.push(UNMAPPABLE_PROJECTION_SEGMENT);
             }
         }
     }
@@ -4957,6 +4947,11 @@ mod tests {
     fn canonical_projection_maps_single_and_consecutive_block_separators() {
         for (storage, canonical_range, pm_range) in [
             (
+                r#"{"type":"doc","content":[{"type":"horizontalRule"},{"type":"paragraph","content":[{"type":"text","text":"y"}]}]}"#,
+                (1, 2),
+                (2, 3),
+            ),
+            (
                 r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x"}]},{"type":"sceneBreak"},{"type":"paragraph","content":[{"type":"text","text":"y"}]}]}"#,
                 (3, 4),
                 (5, 6),
@@ -4983,14 +4978,24 @@ mod tests {
 
     #[test]
     fn canonical_projection_refuses_unrecognized_nodes_for_position_mapping() {
-        for storage in [
-            r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"widget"}]}]}"#,
-            r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"widget","content":[{"type":"text","text":"nested"}]}]}]}"#,
-            r#"{"type":"doc","content":[{"type":"widget"}]}"#,
-            r#"{"type":"doc","content":[{"type":"widget","content":[{"type":"paragraph","content":[{"type":"text","text":"nested"}]}]}]}"#,
+        for (storage, text) in [
+            (
+                r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"widget"}]}]}"#,
+                "",
+            ),
+            (
+                r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"widget","content":[{"type":"text","text":"nested"}]}]}]}"#,
+                "nested",
+            ),
+            (r#"{"type":"doc","content":[{"type":"widget"}]}"#, ""),
+            (
+                r#"{"type":"doc","content":[{"type":"widget","content":[{"type":"paragraph","content":[{"type":"text","text":"nested"}]}]}]}"#,
+                "nested",
+            ),
         ] {
             let projection =
                 try_scene_projection(storage).expect("canonical text remains readable");
+            assert_eq!(projection.text, text);
             assert_eq!(
                 projection.canonical_range_to_prosemirror(0, 1),
                 None,
