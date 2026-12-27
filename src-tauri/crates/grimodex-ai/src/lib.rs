@@ -5840,9 +5840,6 @@ mod tests {
 
     fn cleanup(path: &Path) {
         fs::remove_file(path).ok();
-        if let Some(parent) = path.parent() {
-            fs::remove_dir(parent).ok();
-        }
     }
 
     #[test]

@@ -129,6 +129,7 @@ export type AgentRunInterruptedStatus = {
   contentAvailable: boolean;
   savedPendingDiscard: boolean;
   userMessageComplete: boolean;
+  canDiscardUnreadable?: true;
   reason: InterruptedReason | null;
 };
 
@@ -188,6 +189,7 @@ type CloseAfterPreserveResponse =
       status:
         | InterruptedReadFailure["status"]
         | "discarded"
+        | "discarded_unreadable"
         | "finished"
         | "needs_preserve";
     }
@@ -338,6 +340,7 @@ function isStatusResult(value: Record<string, unknown>): boolean {
       "contentAvailable",
       "savedPendingDiscard",
       "userMessageComplete",
+      ...(value.canDiscardUnreadable === true ? ["canDiscardUnreadable"] : []),
       "reason",
     ]) &&
     isBoundedId(value.runId) &&
@@ -364,6 +367,12 @@ function isStatusResult(value: Record<string, unknown>): boolean {
     value.savedPendingDiscard === (value.phase === "saved_pending_discard") &&
     typeof value.contentAvailable === "boolean" &&
     typeof value.userMessageComplete === "boolean" &&
+    (value.canDiscardUnreadable === undefined ||
+      (value.canDiscardUnreadable === true &&
+        value.runStatus === "interrupted" &&
+        !resumable &&
+        value.contentAvailable === false &&
+        value.userMessageComplete)) &&
     (value.reason === null || isInterruptedReason(value.reason))
   );
 }
@@ -570,7 +579,14 @@ export function isAgentRunResumeResponse<C extends AgentRunResumeCommand>(
   if (command === closeAfterPreserve)
     return (
       (isAgentRunReadWord(
-        ["discarded", "finished", "needs_preserve", "conflict", "unavailable"],
+        [
+          "discarded",
+          "discarded_unreadable",
+          "finished",
+          "needs_preserve",
+          "conflict",
+          "unavailable",
+        ],
         value.status,
       ) &&
         exactKeys(value, ["status"])) ||
