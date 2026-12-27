@@ -354,6 +354,46 @@ fn foreshadow_aggregate_create_is_atomic() {
 }
 
 #[test]
+fn non_d4_aggregate_create_overlap_behavior_matches_master() {
+    let db = migrated_db();
+    seed_scene(&db, "scene-1", "Scene One");
+    seed_scene(&db, "scene-2", "Scene Two");
+    let mut second = aggregate_create("fs-2", "foreshadow-thread:second");
+    second["setups"][0]["setupId"] = json!("su-2");
+    second["setups"][0]["semanticKey"] = json!("second-plant");
+    second["payoffs"][0]["payoffId"] = json!("po-2");
+    second["supportEdges"][0]["setupId"] = json!("su-2");
+    second["supportEdges"][0]["payoffId"] = json!("po-2");
+    let kind = "foreshadow.aggregate.create";
+    let items = [
+        (kind, aggregate_create("fs-1", "foreshadow-thread:first")),
+        (kind, second),
+    ];
+    let pairs = seed_approved_proposals(&db, "run-fs", "set-fs", &items);
+    let applied = prepare_and_apply(
+        &db,
+        build_prepare("req", "digest", "set-fs", "run-fs", zip_ops(&pairs, &items)),
+    );
+    assert_eq!(applied["status"], "applied");
+    db.with_conn(|conn| {
+        for table in [
+            "foreshadows",
+            "foreshadow_setups",
+            "foreshadow_payoffs",
+            "foreshadow_setup_payoff_links",
+        ] {
+            let rows: i64 =
+                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })?;
+            assert_eq!(rows, 2, "{table}");
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn aggregate_create_rejects_multiple_primary_payoffs_atomically() {
     let db = migrated_db();
     seed_scene(&db, "scene-1", "Scene One");

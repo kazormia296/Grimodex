@@ -689,6 +689,27 @@ fn build_source_contract(
     })
 }
 
+fn is_d4_foreshadow_revision(
+    conn: &Connection,
+    run_id: &str,
+    proposal_id: &str,
+    revision_id: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM narrative_proposals p
+            JOIN narrative_proposal_revisions v ON v.proposal_id = p.id AND v.id = ?3
+            JOIN narrative_extraction_runs r ON r.id = ?1
+           WHERE p.id = ?2 AND r.surface_path_id = 'd4.review'
+             AND p.kind = 'foreshadow.thread.review'
+             AND json_extract(v.reconciliation_envelope_json, '$.proposalSchemaId') = 'narrative.foreshadow.review'
+             AND json_extract(v.reconciliation_envelope_json, '$.proposalSchemaVersion') = '1'
+             AND json_extract(v.reconciliation_envelope_json, '$.schemaVersion') = 1)",
+        params![run_id, proposal_id, revision_id],
+        |row| row.get(0),
+    )
+}
+
 fn d4_foreshadow_cited_digests(
     conn: &Connection,
     run_id: &str,
@@ -696,20 +717,9 @@ fn d4_foreshadow_cited_digests(
     revision_id: &str,
     envelope: &Value,
 ) -> anyhow::Result<Option<HashMap<String, String>>> {
-    let is_d4_foreshadow: bool = conn.query_row(
-        "SELECT r.surface_path_id = 'd4.review'
-                  AND p.kind = 'foreshadow.thread.review'
-                  AND json_extract(reconciliation_envelope_json, '$.proposalSchemaId') = 'narrative.foreshadow.review'
-                  AND json_extract(reconciliation_envelope_json, '$.proposalSchemaVersion') = '1'
-                  AND json_extract(reconciliation_envelope_json, '$.schemaVersion') = 1
-           FROM narrative_proposals p
-           JOIN narrative_proposal_revisions v ON v.proposal_id = p.id AND v.id = ?3
-           JOIN narrative_extraction_runs r ON r.id = ?1
-          WHERE p.id = ?2",
-        params![run_id, proposal_id, revision_id],
-        |row| row.get(0),
-    )?;
-    if !is_d4_foreshadow || envelope.get("citedSceneDigests").is_none() {
+    if !is_d4_foreshadow_revision(conn, run_id, proposal_id, revision_id)?
+        || envelope.get("citedSceneDigests").is_none()
+    {
         return Ok(None);
     }
     let digests = envelope["citedSceneDigests"]
@@ -2446,8 +2456,11 @@ fn validate_commit_plan(
     for op in ctx
         .operations
         .iter()
-        .filter(|op| op.kind == "foreshadow.aggregate.create")
+        .filter(|op| op.kind == OP_KIND_FORESHADOW_AGGREGATE_CREATE)
     {
+        if !is_d4_foreshadow_revision(conn, ctx.run_id, &op.proposal_id, &op.revision_id)? {
+            continue;
+        }
         for field in ["setups", "payoffs"] {
             if let Some(items) = op.payload.get(field).and_then(Value::as_array) {
                 for item in items {
