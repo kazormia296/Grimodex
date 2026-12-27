@@ -77,9 +77,7 @@ export function usePseudoCommentRun({
     const projectId = useTreeStore.getState().projectId;
     const ov = resolveRoleSendOverride("post_effect_pseudo_comment");
     const model =
-      ov.model ??
-      useAiSettingsStore.getState().settings?.model ??
-      "gpt-4o-mini";
+      ov.model ?? useAiSettingsStore.getState().settings?.model ?? "";
     const customKouetsu = useSettingsStore
       .getState()
       .get("aiPrompt.custom.kouetsu", "");

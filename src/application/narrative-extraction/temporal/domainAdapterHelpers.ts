@@ -1,4 +1,5 @@
 import type { EventGranularity, EventPrecision } from "@/db/schema";
+import type { ChronicleCalendar } from "@/features/chronicle/chronicleTime";
 import type {
   AbsoluteWindowConstraint,
   TemporalConstraintAuthority,
@@ -11,6 +12,7 @@ import type {
 import type { CalendarResolution } from "@/features/narrative-extraction/temporal/resolution";
 import { digestStableJson } from "@/features/narrative-extraction/source/digest";
 import type { AdapterCalendarIdentity } from "./adapterTypes";
+import { startSpan } from "./eventDateSpan";
 
 const GRANULARITIES = new Set<EventGranularity>([
   "none",
@@ -92,12 +94,32 @@ function resolution(
   endpoint: DomainTemporalEndpoint,
   precision: EventPrecision,
   calendar: AdapterCalendarIdentity,
-): CalendarResolution {
+  chronicleCalendar: ChronicleCalendar | null,
+): CalendarResolution | null {
+  let startDay = endpoint.day as number;
+  let endDay = endpoint.day as number;
+  if (
+    endpoint.granularity === "month" ||
+    endpoint.granularity === "year" ||
+    endpoint.granularity === "season"
+  ) {
+    const span = startSpan(
+      {
+        startTime: endpoint.day,
+        startMinute: endpoint.minute,
+        startGranularity: endpoint.granularity,
+      },
+      chronicleCalendar,
+    );
+    if (!span) return null;
+    startDay = Math.floor(span.start / 1440);
+    endDay = Math.ceil(span.end / 1440) - 1;
+  }
   return {
     calendarRef: calendar.calendarRef,
     calendarDigest: calendar.calendarDigest,
-    startDay: endpoint.day as number,
-    endDay: endpoint.day as number,
+    startDay,
+    endDay,
     startMinute: endpoint.minute,
     endMinute: endpoint.minute,
     granularity: endpoint.granularity as Exclude<EventGranularity, "none">,
@@ -112,15 +134,23 @@ export async function makeAbsoluteConstraint(input: {
   readonly value: DomainTemporalEndpoint;
   readonly precision: EventPrecision;
   readonly calendar: AdapterCalendarIdentity;
+  readonly chronicleCalendar: ChronicleCalendar | null;
   readonly authority: TemporalConstraintAuthority;
-}): Promise<AbsoluteWindowConstraint> {
+}): Promise<AbsoluteWindowConstraint | null> {
+  const resolved = resolution(
+    input.value,
+    input.precision,
+    input.calendar,
+    input.chronicleCalendar,
+  );
+  if (!resolved) return null;
   const withoutFingerprint: Omit<AbsoluteWindowConstraint, "fingerprint"> = {
     id: input.id,
     kind: "absolute-window",
     nodeId: input.nodeId,
     endpoint: input.endpoint,
     literal: null,
-    resolved: resolution(input.value, input.precision, input.calendar),
+    resolved,
     authority: input.authority,
     strictness: "hard",
     sourceIds: [],

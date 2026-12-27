@@ -458,6 +458,58 @@ fn full_migration_preserves_aggregate_payoff_with_explicit_key() -> anyhow::Resu
 }
 
 #[test]
+fn foreshadow_aggregate_rejects_multiple_primary_payoffs() {
+    let db = migrated_db();
+    seed_scene(&db, "scene-1", "Scene One");
+    seed_scene(&db, "scene-2", "Scene Two");
+    let mut create = aggregate_create("fs-multiple-primary", "foreshadow-thread:multiple-primary");
+    let mut second = create["payoffs"][0].clone();
+    second["payoffId"] = json!("po-2");
+    second["sceneId"] = json!("scene-1");
+    create["payoffs"].as_array_mut().unwrap().push(second);
+
+    let items = [("foreshadow.aggregate.create", create)];
+    let pairs = seed_approved_proposals(
+        &db,
+        "run-fs-multiple-primary",
+        "set-fs-multiple-primary",
+        &items,
+    );
+    let err = {
+        enable_manual_apply(&db);
+        let prepare = build_prepare(
+            "req-fs-multiple-primary",
+            "digest-fs-multiple-primary",
+            "set-fs-multiple-primary",
+            "run-fs-multiple-primary",
+            zip_ops(&pairs, &items),
+        );
+        let prepared = narrative_extraction::narrative_extraction_prepare_commit(&db, prepare)
+            .expect("prepare");
+        narrative_extraction::narrative_extraction_apply_commit(
+            &db,
+            ApplyCommitPayload {
+                project_id: "project-1".to_string(),
+                prepared_commit_id: prepared["preparedCommitId"].as_str().unwrap().to_string(),
+                request_id: "req-fs-multiple-primary".to_string(),
+                session_id: "sess-foreshadow".to_string(),
+                expected_version: prepared["version"].as_i64(),
+            },
+        )
+        .expect_err("multiple primary payoffs should be rejected")
+    };
+    assert!(err
+        .to_string()
+        .contains("foreshadow aggregate has multiple primary payoffs"));
+    db.with_conn(|conn| {
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM foreshadows", [], |r| r.get(0))?;
+        assert_eq!(count, 0);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn payoff_failure_rolls_back_foreshadow_root() {
     let db = migrated_db();
     seed_scene(&db, "scene-1", "Scene One");
@@ -680,6 +732,113 @@ fn foreshadow_create_apply_undo_redo_restores_complete_aggregate() {
         Ok(())
     })
     .unwrap();
+}
+
+#[test]
+fn foreshadow_patch_rejects_second_primary_but_allows_other_payoffs() {
+    fn run_patch(
+        existing_primary: bool,
+        added_primary: bool,
+        add_second_existing_primary: bool,
+    ) -> anyhow::Result<()> {
+        let db = migrated_db();
+        seed_scene(&db, "scene-1", "Scene One");
+        seed_scene(&db, "scene-2", "Scene Two");
+        if add_second_existing_primary {
+            db.execute(
+                "INSERT INTO foreshadows (id, project_id, title, created_at, updated_at)
+                VALUES ('fs-primary-patch', 'project-1', 'Existing foreshadow', 0, 0)",
+                &[],
+                "run",
+            )?;
+            db.execute(
+                "INSERT INTO foreshadow_payoffs
+                (id, foreshadow_id, scene_id, from_pos, to_pos, role, confirmed, is_primary,
+                 attribution, semantic_key, created_at, updated_at)
+                VALUES ('po-existing-1', 'fs-primary-patch', 'scene-2', 0, 8, 'final', 1, 1,
+                        'human', 'existing-1', 't', 't'),
+                       ('po-existing-2', 'fs-primary-patch', 'scene-2', 10, 18, 'mid', 1, 1,
+                        'human', 'existing-2', 't', 't')",
+                &[],
+                "run",
+            )?;
+        } else {
+            let mut create =
+                aggregate_create("fs-primary-patch", "foreshadow-thread:primary-patch");
+            create["payoffs"][0]["primary"] = json!(existing_primary);
+            let create_items = [("foreshadow.aggregate.create", create)];
+            let create_pairs = seed_approved_proposals(
+                &db,
+                "run-primary-create",
+                "set-primary-create",
+                &create_items,
+            );
+            prepare_and_apply(
+                &db,
+                build_prepare(
+                    "req-primary-create",
+                    "digest-primary-create",
+                    "set-primary-create",
+                    "run-primary-create",
+                    zip_ops(&create_pairs, &create_items),
+                ),
+            );
+        }
+        let patch = json!({
+            "foreshadowId": "fs-primary-patch", "hypothesisId": "foreshadow-thread:primary-patch",
+            "baseVersion": 0, "intent": {"kind": "leave"}, "mechanism": {"kind": "leave"},
+            "addSetups": [], "addPayoffs": [{
+                "payoffId": "po-new", "sceneId": "scene-1", "fromPos": 20, "toPos": 25,
+                "role": "final", "confirmed": true, "primary": added_primary
+            }], "addSupportEdges": [], "addCodexEntryIds": []
+        });
+        let patch_items = [("foreshadow.aggregate.patch", patch)];
+        let patch_pairs =
+            seed_approved_proposals(&db, "run-primary-patch", "set-primary-patch", &patch_items);
+        enable_manual_apply(&db);
+        let prepare = build_prepare(
+            "req-primary-patch",
+            "digest-primary-patch",
+            "set-primary-patch",
+            "run-primary-patch",
+            zip_ops(&patch_pairs, &patch_items),
+        );
+        let prepared =
+            narrative_extraction::narrative_extraction_prepare_commit(&db, prepare.clone())?;
+        let result = narrative_extraction::narrative_extraction_apply_commit(
+            &db,
+            ApplyCommitPayload {
+                project_id: prepare.project_id,
+                prepared_commit_id: prepared["preparedCommitId"]
+                    .as_str()
+                    .expect("preparedCommitId")
+                    .to_string(),
+                request_id: prepare.request_id,
+                session_id: prepare.session_id,
+                expected_version: prepared["version"].as_i64(),
+            },
+        );
+        if existing_primary && added_primary {
+            let error = result.expect_err("adding a second primary payoff must fail");
+            anyhow::ensure!(error
+                .to_string()
+                .contains("foreshadow aggregate has multiple primary payoffs"));
+            let count: i64 = db.with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM foreshadow_payoffs WHERE foreshadow_id = 'fs-primary-patch' AND is_primary = 1", [], |row| row.get(0)
+                )?)
+            })?;
+            anyhow::ensure!(count == 1);
+        } else {
+            anyhow::ensure!(result?["status"] == "applied");
+        }
+        Ok(())
+    }
+
+    run_patch(true, true, false).expect("reject adding a second primary payoff");
+    run_patch(false, true, false).expect("allow the first primary payoff");
+    run_patch(true, false, true)
+        .expect("allow a non-primary patch even with multiple existing primaries");
 }
 
 #[test]
@@ -1010,7 +1169,7 @@ fn foreshadow_patch_redo_failure_rolls_back_root_and_all_children() {
                 "toPos": 50,
                 "role": "final",
                 "confirmed": true,
-                "primary": true
+                "primary": false
             }],
             "addSupportEdges": [{
                 "setupId": "su-redo-rollback",
