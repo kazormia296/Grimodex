@@ -2040,11 +2040,32 @@ pub fn renderer_codex_mutate_impl(
     agent_codex_mutate_internal(db, payload, Some(context))
 }
 
+fn validate_summary_form(payload: &AgentCodexMutationPayload) -> anyhow::Result<()> {
+    let Some(form) = payload.fields.get("summaryForm") else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        payload.origin == NarrativeChangeOrigin::Redo
+            && matches!(payload.operation.as_str(), "phase.create" | "phase.update"),
+        "summaryForm is only allowed when redoing phase.create or phase.update"
+    );
+    anyhow::ensure!(
+        form.as_str() == Some("stored")
+            && payload
+                .fields
+                .get("summaryOverride")
+                .is_some_and(Value::is_string),
+        "summaryForm must be stored and summaryOverride must be a string"
+    );
+    Ok(())
+}
+
 fn agent_codex_mutate_internal(
     db: &Database,
     payload: AgentCodexMutationPayload,
     renderer_context: Option<RendererCanonicalWriteContext>,
 ) -> anyhow::Result<Value> {
+    validate_summary_form(&payload)?;
     let operation = payload.operation.clone();
     let renderer_context = renderer_context.as_ref();
     match operation.as_str() {
