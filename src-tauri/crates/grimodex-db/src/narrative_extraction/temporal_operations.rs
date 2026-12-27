@@ -902,9 +902,21 @@ fn event_granularity_repair_keeps_date_origin_empty() -> anyhow::Result<()> {
             [&project],
         )?;
         let payload = parse_event_metadata_patch_payload(&serde_json::json!({
-            "eventId": "event", "baseVersion": 0, "startTime": 5, "startGranularity": "day"
+            "eventId": "event", "baseVersion": 0, "startTime": 5, "startGranularity": "none"
         }))?;
-        apply_event_metadata_patch_in_tx(conn, &project, &payload, "t1", None)?;
+        apply_event_metadata_patch_in_tx(
+            conn,
+            &project,
+            &payload,
+            "t1",
+            Some(crate::chronicle_date_migration::DateRepair::StartGranularity(
+                grimodex_core::chronicle_time::ChronicleTimestamp {
+                    day: Some(5),
+                    minute: None,
+                    granularity: "day",
+                },
+            )),
+        )?;
         let origin: Option<String> = conn.query_row(
             "SELECT date_origin FROM events WHERE id = 'event'", [], |row| row.get(0))?;
         assert_eq!(origin, None);
