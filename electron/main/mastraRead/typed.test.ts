@@ -100,6 +100,8 @@ describe("the five typed reads call their own Native method", () => {
 describe("a read that cannot be made safely is not sent (fail closed)", () => {
   it.each([
     "all",
+    "all_ui",
+    "snippets_ui",
     "",
     "Codex",
     "events",

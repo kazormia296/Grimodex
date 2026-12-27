@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import {
+  canDiscardUnreadableRun,
   invokeAgentRunInterruptedContent,
   invokeAgentRunInterruptedStatus,
   invokeAgentRunCloseAfterPreserve,
@@ -168,10 +169,46 @@ it("各読み取りの成功と失敗をコマンド別に受け取る", async (
   }
 });
 
+it("確認済みの控えだけを破棄用の参照にする", async () => {
+  mocks.enabled = true;
+  const status = {
+    ...foundStatus,
+    phase: "not_resumable",
+    resumable: false,
+    resumeKind: null,
+    contentAvailable: false,
+    userMessageComplete: true,
+    canDiscardUnreadable: true,
+    reason: { kind: "fixed", code: "checkpoint_invalid" },
+  };
+  const reference = {
+    status: "unavailable",
+    runId: status.runId,
+    version: status.version,
+  };
+  mocks.invoke.mockResolvedValueOnce(status).mockResolvedValueOnce(reference);
+  const confirmed = await invokeAgentRunInterruptedStatus(scope);
+  expect(confirmed).toEqual({ ...reference, canDiscardUnreadable: true });
+  expect(canDiscardUnreadableRun(confirmed)).toBe(true);
+  const unverified = await invokeAgentRunInterruptedStatus(scope);
+  expect(unverified).toEqual(reference);
+  expect(canDiscardUnreadableRun(unverified)).toBe(false);
+  for (const change of [
+    { userMessageComplete: false },
+    { canDiscardUnreadable: "true" },
+    { contentAvailable: true },
+    { phase: "resumable", resumable: true, resumeKind: "before_response" },
+  ]) {
+    mocks.invoke.mockResolvedValueOnce({ ...status, ...change });
+    await expect(invokeAgentRunInterruptedStatus(scope)).resolves.toBe("error");
+  }
+});
+
 it("close の固定応答と回収待ちの理由を受け取る", async () => {
   mocks.enabled = true;
   for (const status of [
     "discarded",
+    "discarded_unreadable",
     "finished",
     "needs_preserve",
     "conflict",
@@ -199,6 +236,7 @@ it("close で不正な理由や余分な欄を拒み、再開には close の語
     },
     { status: "finished", reason: "waiting_for_recovery" },
     { status: "discarded", extra: "余分な欄" },
+    { status: "discarded_unreadable", content: "本文" },
   ]) {
     mocks.invoke.mockResolvedValueOnce(response);
     await expect(invokeAgentRunCloseAfterPreserve(operation)).resolves.toBe(

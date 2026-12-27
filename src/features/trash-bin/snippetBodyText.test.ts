@@ -13,7 +13,17 @@ vi.mock(
   }),
 );
 
-import { snippetBodyText } from "./snippetBodyText";
+import { installSnippetBodyReader, snippetBodyText } from "./snippetBodyText";
+import {
+  readSnippetBodyForAi,
+  readSnippetMentionIdsForAi,
+} from "./snippetBodyReader";
+
+it("読み手の例外時は AI には保存文を渡さない", () => {
+  installSnippetBodyReader();
+  expect(readSnippetBodyForAi("<p>本文</p>", new Map())).toBe("");
+  expect(readSnippetMentionIdsForAi("<p>本文</p>")).toEqual([]);
+});
 
 describe("snippetBodyText", () => {
   it("読み手が例外を出しても、生の本文を返して退避を落とさない", () => {
