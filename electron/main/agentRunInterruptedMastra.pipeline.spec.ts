@@ -26,6 +26,8 @@ type Native = NapiBackendLike &
       | "openWorkspace"
       | "shutdownWorkspaceLifecycle"
       | "agentRunStart"
+      | "memoryStepOpen"
+      | "memoryStepClose"
     >
   >;
 const addon = path.resolve(
@@ -179,21 +181,35 @@ it("Mastra の中断後、再開拒否を読んでも回の行と控えは変わ
       first.userMessageId,
       JSON.stringify({ format: 2, parts: [{ type: "text", text: "控え" }] }),
     );
-  const step = {
-    ...target,
+  const stepKey = {
+    runId: target.runId,
+    projectId: target.projectId,
+    chatSessionId: target.chatSessionId,
     turnId: first.operationId,
     stepNumber: 1,
   };
-  await f.native.memory_step_open!({
-    ...step,
+  await f.native.memoryStepOpen!({
+    ...stepKey,
     sdkMessageId: first.assistantMessageId,
     calls: [],
     response: { blocks: [{ type: "text", content: "下書き" }] },
   });
-  await f.native.memory_step_close!(step);
+  await f.native.memoryStepClose!(stepKey);
 
   const before = { runs: await f.runs(), related: await f.related() };
   await recorder.interrupt(first, "renderer_lost");
+  const afterInterrupt = { runs: await f.runs(), related: await f.related() };
+  expect(afterInterrupt.related).toEqual(before.related);
+  expect(afterInterrupt.runs).toEqual(
+    before.runs.map((run) => ({
+      ...run,
+      status: "interrupted",
+      interrupt_reason: "renderer_lost",
+      version: 1,
+      activity_at: expect.any(String),
+      updated_at: expect.any(String),
+    })),
+  );
   await expect(
     f.native.agentRunClaim!({
       runId: target.runId,
@@ -220,7 +236,9 @@ it("Mastra の中断後、再開拒否を読んでも回の行と控えは変わ
   expect(await invoke(interruptedContent, target)).toMatchObject(
     result("found", { next: "discard", scope: "none" }),
   );
-  expect({ runs: await f.runs(), related: await f.related() }).toEqual(before);
+  expect({ runs: await f.runs(), related: await f.related() }).toEqual(
+    afterInterrupt,
+  );
   expect(before.related[2]).toHaveLength(2);
 });
 
