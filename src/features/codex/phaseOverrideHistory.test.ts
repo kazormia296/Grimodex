@@ -1,188 +1,201 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { usePhaseStore } from "./phaseStore";
 import { PhaseVersionConflictError } from "./phaseOcc";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { debugLog } from "@/lib/debugLog";
 import { buildSceneTimeIndex } from "./context/sceneTimeIndex";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import * as phaseApi from "./phaseApi";
 
-const db = vi.hoisted(() => ({
+const state = vi.hoisted(() => ({
   version: 0,
   value: "before" as string | null | undefined,
   receipt: true,
   fail: null as unknown,
-  writes: [] as { baseVersion: number; replay?: unknown }[],
+  writes: [] as { baseVersion: number; replay?: unknown; origin?: unknown }[],
+  reads: [] as (unknown[] | Error)[],
+  receiptCount: 0,
+}));
+const invoke = vi.hoisted(() => vi.fn());
+const takeRead = () => {
+  const result = state.reads.shift() ?? [];
+  return result instanceof Error
+    ? Promise.reject(result)
+    : Promise.resolve(result);
+};
+
+vi.mock("@/lib/tauri", () => ({
+  invoke: (...args: unknown[]) => invoke(...args),
+}));
+vi.mock("@/db/client", () => ({
+  db: {
+    select: () => ({
+      from: () => ({
+        where: () => ({
+          limit: () => takeRead(),
+          then: (
+            resolve: (value: unknown[]) => void,
+            reject: (reason: unknown) => void,
+          ) => takeRead().then(resolve, reject),
+        }),
+      }),
+    }),
+  },
 }));
 
-vi.mock("./phaseApi", async () => {
-  const { attachNativeMutationMetadata } =
-    await import("@/lib/nativeMutationMetadata");
-  return {
-    getPhase: vi.fn(async () => ({
-      id: "phase-1",
-      entryId: "entry-1",
-      version: db.version,
-      label: "phase",
-      anchorNodeId: null,
-      summaryOverride: null,
-      contentOverride: null,
-      contextModeOverride: null,
-      createdAt: "2026-01-01",
-      updatedAt: "2026-01-01",
-    })),
-    listDetailOverridesByPhaseIds: vi.fn(async () =>
-      db.value === undefined
-        ? []
-        : [{ phaseId: "phase-1", definitionId: "field", value: db.value }],
-    ),
-    patchPhaseAggregate: vi.fn(
-      async (input: {
-        baseVersion: number;
-        detailOverrides: { definitionId: string; value: string | null }[];
-        replay?: unknown;
-      }) => {
-        db.writes.push({
-          baseVersion: input.baseVersion,
-          replay: input.replay,
-        });
-        if (db.fail) throw db.fail;
-        if (input.baseVersion !== db.version)
-          throw new PhaseVersionConflictError("phase-1");
-        db.version++;
-        db.value = input.detailOverrides.find(
-          (r) => r.definitionId === "field",
-        )?.value;
-        const result = {
-          phase: {
-            id: "phase-1",
-            entryId: "entry-1",
-            version: db.version,
-            label: "phase",
-            anchorNodeId: null,
-            summaryOverride: null,
-            contentOverride: null,
-            contextModeOverride: null,
-            createdAt: "2026-01-01",
-            updatedAt: "2026-01-01",
-          },
-          overrides:
-            db.value === undefined
-              ? []
-              : [
-                  {
-                    phaseId: "phase-1",
-                    definitionId: "field",
-                    value: db.value,
-                  },
-                ],
-        };
-        return db.receipt
-          ? attachNativeMutationMetadata(result, {
-              maintenanceTransactionId: "root-id",
-            })
-          : result;
-      },
-    ),
-    listPhasesByEntry: vi.fn(async () => []),
-    listPhasesByEntryIds: vi.fn(async () => []),
-    createPhase: vi.fn(),
-    updatePhase: vi.fn(),
-    deletePhase: vi.fn(),
-    deletePhaseWithReceipt: vi.fn(),
-    upsertDetailOverride: vi.fn(),
-    deleteDetailOverride: vi.fn(),
-    filterOverridesWithDefinition: async (rows: unknown[]) => rows,
-  };
+const phase = (version: number) => ({
+  id: "phase-1",
+  entryId: "entry-1",
+  version,
+  label: "phase",
+  anchorNodeId: null,
+  summaryOverride: null,
+  contentOverride: null,
+  contextModeOverride: null,
+  createdAt: "2026-01-01",
+  updatedAt: "2026-01-01",
 });
+const patchPhaseAggregateSpy = vi.spyOn(phaseApi, "patchPhaseAggregate");
+const rows = (value: string | null | undefined) =>
+  value === undefined
+    ? []
+    : [{ phaseId: "phase-1", definitionId: "field", value }];
+
+function queueForward(value: string | null | undefined) {
+  state.reads.push([phase(state.version)], [{ projectId: "project-1" }]);
+  state.reads.push([phase(state.version + 1)], rows(value));
+}
+
+function queueReplay(value: string | null | undefined) {
+  state.reads.push([phase(state.version)], rows(state.value));
+  state.reads.push([phase(state.version + 1)], rows(value));
+}
+
+function addRecordedWrite(value: string | null) {
+  queueForward(value);
+  return usePhaseStore
+    .getState()
+    .upsertDetailOverride("phase-1", "field", value);
+}
 
 beforeEach(() => {
   vi.clearAllMocks();
-  db.version = 0;
-  db.value = "before";
-  db.receipt = true;
-  db.fail = null;
-  db.writes = [];
+  state.version = 0;
+  state.value = "before";
+  state.receipt = true;
+  state.fail = null;
+  state.writes = [];
+  state.reads = [];
+  state.receiptCount = 0;
+  invoke.mockImplementation(
+    async (_command: string, args: { payload: Record<string, unknown> }) => {
+      const payload = args.payload;
+      const replay = payload.origin === "undo" || payload.origin === "redo";
+      const baseVersion = Number(payload.baseVersion);
+      state.writes.push({
+        baseVersion,
+        origin: payload.origin,
+        ...(replay
+          ? {
+              replay: {
+                origin: payload.origin,
+                originalTransactionId: payload.originalTransactionId,
+              },
+            }
+          : {}),
+      });
+      if (state.fail) throw state.fail;
+      if (!replay && baseVersion !== state.version)
+        throw new Error("Phase version conflict");
+      state.version++;
+      const next = (
+        payload.detailOverrides as {
+          definitionId: string;
+          value: string | null;
+        }[]
+      ).find((row) => row.definitionId === "field");
+      state.value = next?.value;
+      state.receiptCount++;
+      return state.receipt
+        ? { maintenanceTransactionId: `txn-${state.receiptCount}` }
+        : null;
+    },
+  );
   useGlobalHistoryStore.getState().clear();
   usePhaseStore.getState().resetForProject();
   usePhaseStore.setState({
     projectEpoch: 0,
-    phasesByEntry: {
-      "entry-1": [
-        {
-          id: "phase-1",
-          entryId: "entry-1",
-          version: 0,
-          label: "phase",
-          anchorNodeId: null,
-          summaryOverride: null,
-          contentOverride: null,
-          contextModeOverride: null,
-          createdAt: "2026-01-01",
-          updatedAt: "2026-01-01",
-        },
-      ],
-    },
-    detailOverrides: {
-      "phase-1": [
-        { phaseId: "phase-1", definitionId: "field", value: "before" },
-      ],
-    },
+    phasesByEntry: { "entry-1": [phase(0)] },
+    detailOverrides: { "phase-1": rows("before") },
     globalSceneOrder: new Map(),
     sceneTimeIndex: buildSceneTimeIndex([]),
     resolvedStates: {},
     resolutionMode: "reading",
     cachedNodes: [],
   });
+  publishCurrentProjectId("project-1");
 });
 
+afterEach(() => publishCurrentProjectId(null));
+
 describe("独自項目の履歴来歴", () => {
-  it("再生を繰り返しても最初の受領 ID を引き継ぐ", async () => {
-    await usePhaseStore
-      .getState()
-      .upsertDetailOverride("phase-1", "field", "after");
+  it("追加・変更・削除の段を二周再生して最初の受領 ID を使う", async () => {
+    await addRecordedWrite("after");
+    await addRecordedWrite("changed");
+    await addRecordedWrite(null);
     for (let i = 0; i < 2; i++) {
-      await useGlobalHistoryStore.getState().undo();
-      await useGlobalHistoryStore.getState().redo();
+      for (let j = 0; j < 3; j++) {
+        const target = ["changed", "after", "before"][j];
+        queueReplay(target);
+        await useGlobalHistoryStore.getState().undo();
+        expect(useGlobalHistoryStore.getState().past.length).toBe(2 - j);
+        expect(useGlobalHistoryStore.getState().future.length).toBe(j + 1);
+      }
+      for (let j = 0; j < 3; j++) {
+        const target = ["after", "changed", null][j];
+        queueReplay(target);
+        await useGlobalHistoryStore.getState().redo();
+        expect(useGlobalHistoryStore.getState().past.length).toBe(1 + j);
+        expect(useGlobalHistoryStore.getState().future.length).toBe(2 - j);
+      }
     }
-    expect(db.writes.slice(1).map((w) => w.replay)).toEqual([
-      { origin: "undo", originalTransactionId: "root-id" },
-      { origin: "redo", originalTransactionId: "root-id" },
-      { origin: "undo", originalTransactionId: "root-id" },
-      { origin: "redo", originalTransactionId: "root-id" },
+    expect(state.writes.slice(3).map((write) => write.replay)).toEqual(
+      Array.from({ length: 12 }, (_, index) => ({
+        origin: index % 6 < 3 ? "undo" : "redo",
+        originalTransactionId: `txn-${
+          index % 6 < 3 ? 3 - (index % 3) : (index % 3) + 1
+        }`,
+      })),
+    );
+    expect(state.writes.slice(0, 3).map((write) => write.origin)).toEqual([
+      "human",
+      "human",
+      "human",
     ]);
-    expect(useGlobalHistoryStore.getState().past).toHaveLength(1);
+    expect(useGlobalHistoryStore.getState().past).toHaveLength(3);
     expect(useGlobalHistoryStore.getState().future).toHaveLength(0);
   });
 
-  it("受領が無ければ段と版別名を作らない", async () => {
-    db.receipt = false;
+  it("受領なしでは段と版別名を増やさず、前の段は競合で外れる", async () => {
     const error = vi.spyOn(debugLog, "error").mockImplementation(() => {});
-    await usePhaseStore
-      .getState()
-      .upsertDetailOverride("phase-1", "field", "after");
+    await addRecordedWrite("after");
+    state.receipt = false;
+    await addRecordedWrite("unreceived");
+    expect(useGlobalHistoryStore.getState().past).toHaveLength(1);
+    expect(error).toHaveBeenCalledTimes(1);
+    state.fail = new PhaseVersionConflictError("phase-1");
+    queueReplay("before");
+    await useGlobalHistoryStore.getState().undo();
     expect(useGlobalHistoryStore.getState().past).toHaveLength(0);
     expect(error).toHaveBeenCalledTimes(1);
     error.mockRestore();
   });
 
-  it("値が違う時は拒否用の版で送り、競合で履歴を外す", async () => {
-    await usePhaseStore
-      .getState()
-      .upsertDetailOverride("phase-1", "field", "after");
-    db.value = "external";
-    db.version++;
-    await useGlobalHistoryStore.getState().undo();
-    expect(db.writes.at(-1)?.baseVersion).toBe(-1);
-    expect(useGlobalHistoryStore.getState().past).toHaveLength(0);
-    expect(useGlobalHistoryStore.getState().future).toHaveLength(0);
-  });
-
   it.each(["REPLAY_SUPERSEDED_BY_RESTORE", "Change Feed lineage"])(
-    "再生の拒否 %s は履歴全体を消す",
+    "復元・来歴の拒否 %s は履歴全体を空にする",
     async (message) => {
-      await usePhaseStore
-        .getState()
-        .upsertDetailOverride("phase-1", "field", "after");
-      db.fail = new Error(message);
+      await addRecordedWrite("after");
+      state.fail = new Error(message);
       await expect(useGlobalHistoryStore.getState().undo()).rejects.toThrow(
         message,
       );
@@ -190,4 +203,81 @@ describe("独自項目の履歴来歴", () => {
       expect(useGlobalHistoryStore.getState().future).toHaveLength(0);
     },
   );
+
+  it("値が違う undo/redo は拒否用の版で送り、対象段だけ外す", async () => {
+    await addRecordedWrite("after");
+    state.value = "external";
+    state.version++;
+    state.fail = new PhaseVersionConflictError("phase-1");
+    queueReplay("before");
+    await useGlobalHistoryStore.getState().undo();
+    expect(state.writes.at(-1)?.baseVersion).toBe(-1);
+    expect(patchPhaseAggregateSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ baseVersion: -1 }),
+    );
+    expect(useGlobalHistoryStore.getState().past).toHaveLength(0);
+    expect(useGlobalHistoryStore.getState().future).toHaveLength(0);
+  });
+
+  it.each(["定義の失敗", "DB 読みの失敗"])(
+    "%s は記録して段を進める",
+    async (failure) => {
+      const error = vi.spyOn(debugLog, "error").mockImplementation(() => {});
+      await addRecordedWrite("after");
+      if (failure === "DB 読みの失敗") {
+        state.reads.push(new Error("DB read failed"));
+      } else {
+        state.fail = new Error("definition missing");
+        queueReplay("before");
+      }
+      await expect(
+        useGlobalHistoryStore.getState().undo(),
+      ).resolves.toBeUndefined();
+      expect(error).toHaveBeenCalledTimes(1);
+      expect(useGlobalHistoryStore.getState().past).toHaveLength(0);
+      expect(useGlobalHistoryStore.getState().future).toHaveLength(1);
+      error.mockRestore();
+    },
+  );
+
+  it("外部変更後の redo も拒否用の版で送り段を外す", async () => {
+    await addRecordedWrite("after");
+    queueReplay("before");
+    await useGlobalHistoryStore.getState().undo();
+    state.value = "external";
+    state.version++;
+    state.fail = new PhaseVersionConflictError("phase-1");
+    queueReplay("after");
+    await useGlobalHistoryStore.getState().redo();
+    expect(state.writes.at(-1)?.baseVersion).toBe(-1);
+    expect(patchPhaseAggregateSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ baseVersion: -1 }),
+    );
+    expect(useGlobalHistoryStore.getState().past).toHaveLength(0);
+    expect(useGlobalHistoryStore.getState().future).toHaveLength(0);
+  });
+
+  it("一回の保存で一段だけ積む", async () => {
+    await addRecordedWrite("after");
+    expect(useGlobalHistoryStore.getState().past).toHaveLength(1);
+  });
+
+  it("保存の返事を待つ間に作品が切り替われば段を積まない", async () => {
+    let finishWrite!: () => void;
+    const waiting = new Promise<void>((resolve) => {
+      finishWrite = resolve;
+    });
+    invoke.mockImplementationOnce(async () => {
+      await waiting;
+      return { maintenanceTransactionId: "late-id" };
+    });
+    queueForward("after");
+    const pending = usePhaseStore
+      .getState()
+      .upsertDetailOverride("phase-1", "field", "after");
+    usePhaseStore.getState().resetForProject();
+    finishWrite();
+    await pending;
+    expect(useGlobalHistoryStore.getState().past).toHaveLength(0);
+  });
 });
