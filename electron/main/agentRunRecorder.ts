@@ -148,7 +148,7 @@ interface InterruptedRunScope {
   ): void;
   close(
     input: { runId: string; version: number } & (
-      | { status: "discarded" }
+      | { status: "discarded"; discardReplyOnly?: boolean }
       | { status: "cancelled"; minActivityAgeSecs?: number }
     ),
   ): Promise<"discarded" | "finished">;
@@ -1666,8 +1666,13 @@ export function createAgentRunRecorder({
             ? backend.agentRunDiscard
             : backend.agentRunFinishFinalizing;
           if (!write) throw new Error("AGENT_RUN_CLOSE_UNAVAILABLE");
-          const payload =
-            discard || input.minActivityAgeSecs === undefined
+          const payload = discard
+            ? {
+                runId,
+                version,
+                ...(input.discardReplyOnly ? { replyOnly: true } : {}),
+              }
+            : input.minActivityAgeSecs === undefined
               ? { runId, version }
               : {
                   runId,

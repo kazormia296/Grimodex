@@ -91,9 +91,29 @@ pub fn list_project_plans(db: &Database, project_id: &str) -> Result<Vec<Session
         let mut stmt = conn.prepare(&format!(
             "{PLAN_SELECT} WHERE p.project_id = ?1 ORDER BY p.created_at, p.plan_id"
         ))?;
+        let is_decode_error = |error: &anyhow::Error| {
+            use rusqlite::Error as SqlError;
+            matches!(
+                error.downcast_ref::<SqlError>(),
+                Some(
+                    SqlError::FromSqlConversionFailure(..)
+                        | SqlError::InvalidColumnType(..)
+                        | SqlError::IntegralValueOutOfRange(..)
+                        | SqlError::Utf8Error(..)
+                )
+            )
+        };
         let mut plans = Vec::new();
-        for plan in stmt.query_map([project_id], plan_row)? {
-            plans.push(read_tasks_and_links(conn, plan?)?);
+        let mut rows = stmt.query([project_id])?;
+        while let Some(row) = rows.next()? {
+            let plan = plan_row(row)
+                .map_err(SessionWorkError::from)
+                .and_then(|plan| read_tasks_and_links(conn, plan));
+            match plan {
+                Ok(plan) => plans.push(plan),
+                Err(SessionWorkError::Database(error)) if is_decode_error(&error) => continue,
+                Err(error) => return Err(error.into()),
+            }
         }
         Ok(plans)
     })

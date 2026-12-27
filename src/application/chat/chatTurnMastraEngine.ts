@@ -76,6 +76,7 @@ interface EligibilityInput {
   provider: string | null | undefined;
   chatSessionId: string | null;
   projectId: string | null;
+  projectLoaded: boolean;
   tools: readonly string[];
   mainToolNames: readonly string[];
   gateClosedObserved: boolean;
@@ -90,6 +91,7 @@ export interface MastraTurnAdmissionInput {
   provider: string | null | undefined;
   chatSessionId: string | null;
   projectId: string | null;
+  projectLoaded: boolean;
   activeSceneId: string;
   tools: readonly Pick<AgentToolDefinition, "name">[];
   userMessage: ChatMessage;
@@ -102,6 +104,7 @@ export interface MastraTurnExecutionContext {
   turnId: string;
   chatSessionId: string;
   projectId: string;
+  projectLoaded: boolean;
   currentSceneId: string | null;
   chatMessageId: string;
   userMessageId: string;
@@ -160,6 +163,7 @@ export type MastraTurnResult =
   | {
       kind: "completed";
       result: AgentLoopResult;
+      memorySaved?: boolean;
       outputTruncatedForContinuation: boolean;
     }
   | { kind: "fallback" }
@@ -170,7 +174,7 @@ function shouldUse(input: EligibilityInput): boolean {
     !["anthropic", "openai", "openrouter"].includes(input.provider ?? "") ||
     !input.chatSessionId?.trim() ||
     !input.projectId ||
-    input.projectId === "default-project" ||
+    (input.projectId === "default-project" && !input.projectLoaded) ||
     input.gateClosedObserved ||
     input.pendingStart ||
     input.hasAttachments ||
@@ -306,6 +310,7 @@ export function createMastraTurnAttempt(
       provider: input.provider,
       chatSessionId: input.chatSessionId,
       projectId: input.projectId,
+      projectLoaded: input.projectLoaded,
       tools: input.tools.map((tool) => tool.name),
       mainToolNames: MASTRA_MAIN_TOOL_NAMES,
       gateClosedObserved,
@@ -472,6 +477,7 @@ export function createMastraTurnAttempt(
           turnId: input.turnId,
           chatSessionId: context.chatSessionId,
           projectId: context.projectId,
+          projectLoaded: context.projectLoaded,
           currentSceneId: context.currentSceneId,
           chatMessageId: context.chatMessageId,
           userMessageId: context.userMessageId,
@@ -630,6 +636,7 @@ export function createMastraTurnAttempt(
         return {
           kind: "completed",
           result,
+          memorySaved: outcome.memorySaved,
           // Preserve the existing eligibility for the Continue action.
           outputTruncatedForContinuation:
             outcome.response.stopReason === "max_tokens",

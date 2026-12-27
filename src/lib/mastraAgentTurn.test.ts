@@ -43,6 +43,7 @@ const REQUEST: MastraAgentTurnStartRequest = {
   chatSessionId: "session-1",
   writerSessionId: "writer-session-1",
   projectId: "project-1",
+  projectLoaded: true,
   currentSceneId: "scene-1",
   chatMessageId: "message-1",
   userMessageId: "user-1",
@@ -149,9 +150,11 @@ describe("startMastraAgentTurn", () => {
       executionId: "exec-1",
       response: { blocks: [], stopReason: "tool_use" },
       loopResult,
+      memorySaved: true,
     });
     await expect(startMastraAgentTurn(REQUEST)).resolves.toMatchObject({
       kind: "completed",
+      memorySaved: true,
       loopResult,
     });
   });

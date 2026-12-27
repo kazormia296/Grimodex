@@ -76,13 +76,26 @@ impl ThinServer {
     }
 
     fn open(&self) -> Result<(GrimodexServer, ManuallyDrop<WorkspaceLease>), OpenFailure> {
+        // Keep in sync with grimodex_db::workspace_lease::LOCK_FILE_NAME.
+        const LOCK_FILE_NAME: &str = ".grimodex-workspace.lock";
+        let path = self.workspace.join("grimodex.db");
+        // Avoid creating a missing work, but let the lease report existing lock state.
+        if !path.exists()
+            && self
+                .workspace
+                .join(LOCK_FILE_NAME)
+                .symlink_metadata()
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(OpenFailure::NoDatabaseFile);
+        }
         let workspace_lease =
             try_acquire_shared(&self.workspace).map_err(|error| match error.code() {
                 "WORKSPACE_MIGRATION_BUSY" => OpenFailure::MigrationBusy,
                 "WORKSPACE_LEASE_IO" => OpenFailure::LeaseIo,
                 _ => OpenFailure::Other,
             })?;
-        let path = self.workspace.join("grimodex.db");
+        // Recheck under the lease because open_connection can create a missing DB.
         if !path.exists() {
             return Err(OpenFailure::NoDatabaseFile);
         }
@@ -165,6 +178,7 @@ mod tests {
     use super::*;
     use crate::reply_lease::tests::{busy, Wire};
     use crate::server::tool_route_tests::{profile_paths, test_database};
+    use grimodex_db::migration_supervisor::{open_or_migrate_workspace_db, WorkspaceOpenDbOutcome};
     use grimodex_db::profile_lease::try_acquire_exclusive;
     use serde_json::{json, Value};
     use std::path::Path;
@@ -187,6 +201,36 @@ mod tests {
             None,
         );
         (root, server)
+    }
+
+    #[test]
+    fn open_does_not_create_a_missing_workspace() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&root).unwrap();
+        let workspace = root.join("missing");
+        let server = ThinServer::new(None, workspace.clone(), None, false, false, None);
+        assert!(matches!(server.open(), Err(OpenFailure::NoDatabaseFile)));
+        assert!(!workspace.exists());
+
+        assert!(matches!(
+            open_or_migrate_workspace_db(&workspace).unwrap(),
+            WorkspaceOpenDbOutcome::Ready { from_schema: 0, .. }
+        ));
+        let maintenance =
+            grimodex_db::workspace_lease::acquire_exclusive_for_migration(&workspace).unwrap();
+        assert!(matches!(server.open(), Err(OpenFailure::MigrationBusy)));
+        drop(maintenance);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn open_leaves_a_directory_without_a_database_empty() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&root).unwrap();
+        let server = ThinServer::new(None, root.clone(), None, false, false, None);
+        assert!(matches!(server.open(), Err(OpenFailure::NoDatabaseFile)));
+        assert!(std::fs::read_dir(&root).unwrap().next().is_none());
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[tokio::test]

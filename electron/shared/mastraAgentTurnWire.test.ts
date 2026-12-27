@@ -123,6 +123,7 @@ function start(overrides: Record<string, unknown> = {}) {
     chatSessionId: "session-1",
     writerSessionId: "writer-session-1",
     projectId: "project-1",
+    projectLoaded: true,
     currentSceneId: "scene-1",
     chatMessageId: "message-1",
     userMessageId: "user-1",
@@ -309,6 +310,7 @@ describe("parseMastraAgentTurnStartRequest", () => {
       "chatSessionId",
       "writerSessionId",
       "projectId",
+      "projectLoaded",
       "currentSceneId",
       "chatMessageId",
       "userMessageId",
@@ -446,8 +448,17 @@ describe("parseMastraAgentTurnStartRequest", () => {
     }
   });
 
-  it('does not refuse "default-project" in the parser: the owner does (a form check only)', () => {
+  it('leaves "default-project" admission to the owner', () => {
     expect(issueOf(start({ projectId: "default-project" }))).toBeNull();
+    expect(
+      issueOf(start({ projectId: "default-project", projectLoaded: false })),
+    ).toBeNull();
+  });
+
+  it("requires a boolean projectLoaded without coercion", () => {
+    for (const projectLoaded of [null, undefined, 0, 1, "true", {}, []]) {
+      expect(issueOf(start({ projectLoaded }))).toBe("project-loaded");
+    }
   });
 
   it("requires a trimmed, bounded, control-free, non-empty chatMessageId", () => {
@@ -495,7 +506,7 @@ describe("parseMastraAgentTurnStartRequest", () => {
     expect(issueOf(start({ userMessageId: "user-1" }))).toBeNull();
   });
 
-  it("the start request has fourteen exact required keys", () => {
+  it("the start request has fifteen exact required keys", () => {
     const wire = readFileSync(
       new URL("./mastraAgentTurnWire.ts", import.meta.url),
       "utf8",
@@ -503,7 +514,7 @@ describe("parseMastraAgentTurnStartRequest", () => {
     const keys = /const START_KEYS = \[([^\]]*)\]/u
       .exec(wire)?.[1]
       ?.match(/"([A-Za-z]+)"/gu);
-    expect(keys).toHaveLength(14);
+    expect(keys).toHaveLength(15);
     expect(Object.keys(start()).sort()).toEqual(
       keys?.map((key) => key.slice(1, -1)).sort(),
     );
@@ -1540,6 +1551,13 @@ describe("the results", () => {
       response: { blocks: [], stopReason: "end_turn" },
     };
     expect(parseMastraAgentTurnStartResult(completed)).toBe(completed);
+    for (const memorySaved of [false, true]) {
+      const result = { ...completed, memorySaved };
+      expect(parseMastraAgentTurnStartResult(result)).toBe(result);
+    }
+    expect(
+      parseMastraAgentTurnStartResult({ ...completed, memorySaved: 1 }),
+    ).toBeNull();
     const completedWithLoop = { ...completed, loopResult: loopResult() };
     expect(parseMastraAgentTurnStartResult(completedWithLoop)).toBe(
       completedWithLoop,

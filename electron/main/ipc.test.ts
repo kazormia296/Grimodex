@@ -2,7 +2,17 @@ import type {
   AgentAuthorityCapabilityGrant,
   LegacyRunRecording,
 } from "./ipc.js";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { EventEmitter } from "node:events";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { MASTRA_AGENT_TOOL_ALLOWLIST } from "./mastra/agentRuntime.js";
 import { readFileSync } from "node:fs";
 import { getSchema } from "@tiptap/core";
@@ -10826,4 +10836,310 @@ describe("structure health decision: what Native receives after Main binds (A4·
       untilMs: 1_000_000,
     });
   });
+});
+
+describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
+  let agentModel: typeof import("./mastra/agentModel.testSupport.js");
+  let turnOwner: typeof import("./mastraTurnOwner.js");
+  let tokenizer: typeof import("../shared/mastraRead/tokenizer.testSupport.js");
+  let wire: typeof import("../shared/mastraAgentTurnWire.js");
+  let guard: Awaited<
+    ReturnType<
+      typeof import("./mastra/agentModel.testSupport.js").loadMastraForTest
+    >
+  >["guard"];
+
+  beforeAll(async () => {
+    agentModel = await import("./mastra/agentModel.testSupport.js");
+    turnOwner = await import("./mastraTurnOwner.js");
+    tokenizer = await import("../shared/mastraRead/tokenizer.testSupport.js");
+    wire = await import("../shared/mastraAgentTurnWire.js");
+    ({ guard } = await agentModel.loadMastraForTest());
+  }, 30_000);
+  afterAll(() => {
+    guard.restore();
+    expect(guard.external()).toEqual([]);
+  });
+
+  const turnId = "00000000-0000-4000-8000-00000000000a";
+  const projectId = "test-project";
+  const treeRow = { tempId: "tmp:s", nodeType: "scene", title: "test" };
+  const tree = {
+    id: "tree-1",
+    name: "apply_ai_tree_plan" as const,
+    input: {
+      kind: "scaffold",
+      ops: [{ op: "create", ...treeRow, parentRef: null }],
+    },
+  };
+
+  function treePayload(
+    question: import("../shared/mastraAgentTurnWire.js").MastraAgentTurnQuestionPayload,
+  ) {
+    const { toolCallId, authorization } = question;
+    const { executionId, chatMessageId, mainOwnedProvenanceId, capability } =
+      authorization!;
+    return {
+      ...question.args,
+      projectId,
+      requestId: agentAuthorityRequestId({
+        toolName: tree.name,
+        projectId,
+        executionId,
+        toolCallId,
+      }),
+      origin: "ai-apply",
+      toolCallId,
+      executionId,
+      chatMessageId,
+      mainOwnedProvenanceId,
+      agentAuthorityCapability: capability,
+      creates: [
+        {
+          ...treeRow,
+          id: "s",
+          parentId: null,
+          sortOrder: "a0",
+          synopsis: null,
+        },
+      ],
+      updates: [],
+    };
+  }
+
+  function treeFixture() {
+    const callerIdentity = {
+      profileId: "profile",
+      callerId: "caller",
+      callerEpoch: 1,
+      senderId: 7,
+      workspaceId: "/fixture",
+      sessionId: "session",
+    };
+    const context = {
+      sender: Object.assign(new EventEmitter(), {
+        id: 7,
+        isDestroyed: (): boolean => false,
+      }),
+      win: Object.assign(new EventEmitter(), {
+        id: 70,
+        webContents: {},
+        isDestroyed: (): boolean => false,
+      }),
+      callerIdentity,
+    };
+    let sends = 0;
+    const delivery =
+      deferred<
+        import("../shared/mastraAgentTurnWire.js").MastraAgentTurnQuestionPayload
+      >();
+    const policyRow = (knowledgeWrite: boolean) =>
+      JSON.stringify({
+        __grimodexDbResultKind: "read",
+        rows: [
+          {
+            ai_policy: JSON.stringify({
+              preset: "full",
+              toggles: {
+                chat: true,
+                bodyWrite: true,
+                structureWrite: true,
+                knowledgeWrite,
+                analysis: true,
+              },
+            }),
+          },
+        ],
+      });
+    const backend = {
+      aiAuditAppendBatch: async () => "{}",
+      getAiSettings: async () => '{"provider":"anthropic"}',
+      dbExecute: async () => policyRow(true),
+      sendAgentMessage: async () => {
+        const call =
+          sends++ === 0
+            ? { id: tree.id, name: tree.name, input: tree.input }
+            : undefined;
+        return JSON.stringify(
+          call
+            ? {
+                blocks: [{ type: "tool_use", ...call }],
+                stopReason: "tool_use",
+              }
+            : {
+                blocks: [{ type: "text", content: "done" }],
+                stopReason: "end_turn",
+              },
+        );
+      },
+    } as unknown as NapiBackendLike;
+    const issueWriteCapabilities = vi.fn<
+      NonNullable<
+        Parameters<
+          typeof turnOwner.createMastraTurnOwner
+        >[0]["issueWriteCapabilities"]
+      >
+    >((sender, args, response, backend, identity, defer) =>
+      issueAgentAuthorityCapabilitiesForSender(
+        sender,
+        { ...args },
+        response,
+        backend,
+        identity as Parameters<
+          typeof issueAgentAuthorityCapabilitiesForSender
+        >[4],
+        defer,
+        { issuer: "mastra" },
+      ),
+    );
+    const profile = {
+      restricted: false,
+      unavailable: false,
+      activating: false,
+      isIssuedCallerIdentity: (identity: unknown) =>
+        identity === callerIdentity,
+    };
+    const bindWriteCapability = vi.fn(consumeAndBindAgentAuthorityCapability);
+    const owner = turnOwner.createMastraTurnOwner({
+      open: true,
+      backend,
+      appVersion: "test",
+      tokenizer: tokenizer.createPerCodePointTokenizer(),
+      secrets: { resolveApiKeyForRequest: () => "dummy" },
+      profile,
+      loadRuntime: () => import("./mastra/agentRuntime.js"),
+      issueWriteCapabilities,
+      agentAuthorityRequestId,
+      bindWriteCapability,
+      sendWriteCompleted: vi.fn(() => true),
+      sendQuestion: (_, question) => {
+        delivery.resolve(question);
+        return true;
+      },
+    });
+    function start() {
+      return owner.start(context, {
+        turnId,
+        projectId,
+        projectLoaded: true,
+        chatSessionId: "chat",
+        writerSessionId: "writer",
+        currentSceneId: "scene",
+        chatMessageId: "message",
+        userMessageId: "user",
+        messages: [
+          { role: "system", content: "system" },
+          { role: "user", content: "start" },
+        ],
+        route: {
+          provider: "anthropic",
+          model: "fixture",
+          endpointId: null,
+          apiVariant: null,
+          expectedOllamaEndpoint: null,
+          thinking: null,
+          effort: null,
+          reasoningEnabled: null,
+          reasoningEffort: null,
+          webSearch: null,
+        },
+        systemCacheSegments: null,
+        systemVolatileTail: null,
+        fullyInjectedIds: [],
+        tools: [tree.name],
+        loop: {
+          tokenBudget: 10000,
+          maxToolCalls: 10,
+          maxUserQuestions: 8,
+          contextWindow: 32000,
+          requestMaxOutputTokens: 4096,
+          language: "ja",
+          fallbackSystem: "system",
+          controlMessages: {
+            callLimitMessage: "calls",
+            tokenBudgetMessage: "tokens",
+            userQuestionLimitMessage: "questions",
+          },
+        },
+      });
+    }
+    async function run() {
+      const result = await start();
+      expect(wire.parseMastraAgentTurnStartResult(result)?.status).toBe(
+        "completed",
+      );
+      if (result.status !== "completed" || !result.loopResult)
+        throw new Error("missing loop result");
+      return result.loopResult;
+    }
+    function stop() {
+      const result = owner.cancel(context, { turnId });
+      return result.status === "ok" && result.found;
+    }
+    return {
+      backend,
+      policyRow,
+      run,
+      stop,
+      context,
+      owner,
+      question: delivery.promise,
+    };
+  }
+
+  it.each([true, false])(
+    "apply_ai_tree_plan の委譲は有効な turn だけで書き込む（Stop: %s）",
+    async (stop) => {
+      const h = treeFixture();
+      const writer = vi.fn(async () => JSON.stringify({ versions: [] }));
+      h.backend.aiTreePlanApply = writer;
+      registerIpcRouter(
+        h.backend,
+        {},
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        h.owner,
+      );
+      const started = h.run();
+      const payload = {
+        ...treePayload(await h.question),
+        sessionId: "writer",
+        redo: false,
+        updatedAt: "2026-12-04T00:00:00.000Z",
+      };
+      const policy = deferred<string>();
+      const read = vi.fn(() => policy.promise);
+      h.backend.dbExecute = read;
+      try {
+        const result = invokeHandler()(
+          { sender: h.context.sender },
+          "ai_tree_plan_apply",
+          { payload },
+        );
+        expect(read).toHaveBeenCalledOnce();
+        if (stop) expect(h.stop()).toBe(true);
+        policy.resolve(h.policyRow(true));
+        const response = await result;
+        expect(writer).toHaveBeenCalledTimes(stop ? 0 : 1);
+        expect(response).toMatchObject(
+          stop
+            ? { ok: false, error: "AGENT_TOOL_POLICY_DENIED" }
+            : { ok: true },
+        );
+      } finally {
+        policy.resolve("{}");
+        h.stop();
+        await started;
+      }
+    },
+  );
 });

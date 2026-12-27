@@ -142,6 +142,7 @@ import { createMastraAgentTools } from "./mastra/agentToolAdapter.js";
 import { runNativeRead } from "./mastraRead/nativeCall.js";
 import { MemoryRuntimeOwner } from "./mastra/memoryRuntimeOwner.js";
 import type {
+  MemoryStepInput,
   NativeMemoryBackend,
   ScopedMemoryBackend,
 } from "./mastra/napiMemoryBackend.js";
@@ -238,6 +239,7 @@ function startRequest(
     chatSessionId: `session-${turnId}`,
     writerSessionId: `writer-${turnId}`,
     projectId: PROJECT_ID,
+    projectLoaded: true,
     currentSceneId: "scene-1",
     chatMessageId: `message-${turnId}`,
     userMessageId: `user-${turnId}`,
@@ -2987,7 +2989,7 @@ describe("start: the turn's route and result", () => {
     }
   });
 
-  it("refuses the fallback project ID as unsupported: no runtime load, no row, no send, no slot", async () => {
+  it("refuses the unpublished default project as unsupported: no runtime load, no row, no send, no slot", async () => {
     const h = harness();
     const { context } = h.newContext();
     expect(MASTRA_TURN_FALLBACK_PROJECT_ID).toBe("default-project");
@@ -2995,7 +2997,10 @@ describe("start: the turn's route and result", () => {
       refusalReason(
         await h.owner.start(
           context,
-          startRequest(TURN_A, { projectId: MASTRA_TURN_FALLBACK_PROJECT_ID }),
+          startRequest(TURN_A, {
+            projectId: MASTRA_TURN_FALLBACK_PROJECT_ID,
+            projectLoaded: false,
+          }),
         ),
       ),
     ).toBe("unsupported");
@@ -3004,8 +3009,25 @@ describe("start: the turn's route and result", () => {
     expect(h.sends).toHaveLength(0);
     expect(h.owner.activeTurnCount()).toBe(0);
     expect(h.owner.slotsInUse()).toBe(0);
-    // The same turn with a real project is admitted.
-    completed(await h.owner.start(context, startRequest(TURN_A)));
+    // Non-default projects do not require the publication flag to be true.
+    completed(
+      await h.owner.start(
+        context,
+        startRequest(TURN_A, { projectLoaded: false }),
+      ),
+    );
+  });
+
+  it("admits the published default project and uses its audit chain", async () => {
+    const h = harness();
+    const projectId = MASTRA_TURN_FALLBACK_PROJECT_ID;
+    completed(
+      await h.owner.start(
+        h.newContext().context,
+        startRequest(TURN_A, { projectId, projectLoaded: true }),
+      ),
+    );
+    expect(h.appended[0]).toMatchObject({ projectId });
   });
 
   it("the fallback literal is the renderer's FALLBACK_PROJECT_ID", () => {
@@ -4317,7 +4339,7 @@ describe("M4 read bindings (T-b)", () => {
     );
   });
 
-  it("rejects a tool at the execution boundary after the owner's limit removes its declaration", async () => {
+  it("ends the turn on the first tool_use response after the limit without executing tools", async () => {
     const responses: AgentWireResponse[] = [
       {
         blocks: [
@@ -4333,10 +4355,15 @@ describe("M4 read bindings (T-b)", () => {
             name: "get_scene",
             input: {},
           },
+          {
+            type: "tool_use",
+            id: "after-limit-search",
+            name: "search_events",
+            input: {},
+          },
         ],
         stopReason: "tool_use",
       },
-      { blocks: [{ type: "text", content: "Done." }], stopReason: "end_turn" },
     ];
     const h = harness({
       responses,
@@ -4345,9 +4372,22 @@ describe("M4 read bindings (T-b)", () => {
           ({ name }) => name === "get_scene",
         );
         if (!binding) throw new Error("get_scene binding missing");
+        const search = input.bindings?.find(
+          ({ name }) => name === "search_events",
+        );
+        if (!search) throw new Error("search_events binding missing");
         const execution = vi.spyOn(binding, "execute");
-        await driveCoreReadOwnerLoop(input, true);
-        expect(execution).toHaveBeenCalledTimes(1);
+        const afterLimit = vi.spyOn(search, "execute");
+        const { createMastraAgentRuntime } =
+          await import("./mastra/agentRuntime.js");
+        try {
+          await createMastraAgentRuntime().runTurn(input);
+        } finally {
+          expect(execution).toHaveBeenCalledTimes(1);
+          expect(afterLimit).not.toHaveBeenCalled();
+          expect(input.isToolDeclared?.("get_scene")).toBe(false);
+          expect(input.isToolDeclared?.("search_events")).toBe(false);
+        }
       },
     });
     const { context } = h.newContext();
@@ -4355,24 +4395,354 @@ describe("M4 read bindings (T-b)", () => {
       await h.owner.start(
         context,
         startRequest(TURN_A, {
-          tools: ["get_scene"],
+          tools: ["get_scene", "search_events"],
           loop: { ...startRequest(TURN_A).loop, maxToolCalls: 1 },
         }),
       ),
     );
 
     expect(result.loopResult?.stoppedReason).toBe("limit_calls");
-    expect(
-      h.sends[2]?.args.messages.filter(
-        (message) => message.role === "tool_result",
-      ),
-    ).toContainEqual({
-      role: "tool_result",
-      toolUseId: "after-limit-call",
-      content: "Error: Tool not available this turn: get_scene",
-      isError: true,
+    expect(h.sends[0]?.args.tools?.map(({ name }) => name)).toEqual([
+      "get_scene",
+      "search_events",
+    ]);
+    expect(h.sends[1]?.args.tools).toEqual(h.sends[0]?.args.tools);
+    expect(h.sends).toHaveLength(2);
+    expect(h.sends[1]?.args.messages.at(-1)).toEqual({
+      role: "user",
+      content: "calls",
+    });
+    const audit = [
+      "execution.started",
+      "request.prepared",
+      "request.dispatched",
+      "response.completed",
+      "execution.succeeded",
+    ];
+    expect(h.types()).toEqual([...audit, ...audit]);
+  });
+
+  it.each([
+    { durable: true, stopReason: "tool_use" },
+    { durable: false, stopReason: "tool_use" },
+    { durable: true, stopReason: "end_turn" },
+    { durable: false, stopReason: "end_turn" },
+  ])(
+    "keeps the $stopReason reply text in memory after the tool limit (durable=$durable)",
+    async ({ durable, stopReason }) => {
+      const request = startRequest(TURN_A, {
+        tools: ["get_scene"],
+        loop: { ...startRequest(TURN_A).loop, maxToolCalls: 1 },
+      });
+      const memoryStepPersist = vi.fn(async (step: MemoryStepInput) =>
+        JSON.stringify(step),
+      );
+      const memoryMessageWrite = vi.fn(
+        async ({
+          messages,
+        }: {
+          messages: { role: string; content: { parts: unknown[] } }[];
+        }) => JSON.stringify({ messages }),
+      );
+      const memoryOwner = new MemoryRuntimeOwner({
+        memoryResourceRead: async () => '{"id":"resource"}',
+        memoryThreadRead: async () =>
+          JSON.stringify({ id: request.chatSessionId, resourceId: "resource" }),
+        memoryMessageRead: async () =>
+          '{"messages":[],"page":0,"perPage":10,"hasMore":false,"total":0}',
+        memoryMessageWrite,
+        memoryStepPersist,
+      } as unknown as NativeMemoryBackend);
+      const execute = vi.fn(async () => ({
+        text: "result",
+        summary: "result",
+        tokensUsed: 1,
+      }));
+      const reply = responseWith(
+        stopReason,
+        "final reply",
+        stopReason === "tool_use" ? ["get_scene"] : [],
+      );
+      const h = harness({
+        memoryOwner,
+        ...(durable
+          ? { memoryRunRecorder: admittedMemoryRun }
+          : { runRecording: recording().runRecording }),
+        responses: [responseWith("tool_use", "", ["get_scene"]), reply],
+        runTurn: async (input) => {
+          expect(Boolean(input.memory?.durableRun)).toBe(durable);
+          const { createMastraAgentRuntime } =
+            await import("./mastra/agentRuntime.js");
+          await createMastraAgentRuntime().runTurn({
+            ...input,
+            bindings: input.bindings?.map((binding) => ({
+              ...binding,
+              execute,
+            })),
+          });
+          expect(input.isToolDeclared?.("get_scene")).toBe(false);
+        },
+      });
+      const result = completed(
+        await h.owner.start(h.newContext().context, request),
+      );
+      expect(result.response).toEqual(reply);
+      expect(result.loopResult).toMatchObject({
+        stoppedReason: "limit_calls",
+        finalText: "final reply",
+      });
+      expect(h.sends).toHaveLength(2);
+      expect(h.sends[1]?.args.messages.at(-1)).toEqual({
+        role: "user",
+        content: "calls",
+      });
+      expect(execute).toHaveBeenCalledOnce();
+      expect(memoryStepPersist).toHaveBeenCalledTimes(durable ? 1 : 0);
+      expect(memoryMessageWrite).toHaveBeenCalledOnce();
+      const [{ messages }] = memoryMessageWrite.mock.calls[0]!;
+      const parts = messages.flatMap(({ role, content }) =>
+        role === "assistant" ? content.parts : [],
+      );
+      expect(parts).toMatchObject([
+        {
+          type: "tool-invocation",
+          toolInvocation: { state: "result", result: "result" },
+        },
+        { type: "step-start" },
+        { type: "text", text: "final reply" },
+      ]);
+    },
+  );
+
+  it("上限後の応答の保存が例外でも確定した返答を画面に渡す", async () => {
+    const request = startRequest(TURN_A, {
+      tools: ["get_scene"],
+      loop: { ...startRequest(TURN_A).loop, maxToolCalls: 1 },
+    });
+    const memoryMessageWrite = vi.fn(async () => {
+      throw new Error("save failed");
+    });
+    const reply = responseWith("tool_use", "final reply", ["get_scene"]);
+    const observeLimitResponse = vi.fn();
+    const h = harness({
+      memoryOwner: new MemoryRuntimeOwner({
+        memoryResourceRead: async () => '{"id":"resource"}',
+        memoryThreadRead: async () =>
+          JSON.stringify({ id: request.chatSessionId, resourceId: "resource" }),
+        memoryMessageRead: async () =>
+          '{"messages":[],"page":0,"perPage":10,"hasMore":false,"total":0}',
+        memoryStepPersist: async (step: MemoryStepInput) =>
+          JSON.stringify(step),
+        memoryMessageWrite,
+      } as unknown as NativeMemoryBackend),
+      memoryRunRecorder: admittedMemoryRun,
+      responses: [responseWith("tool_use", "", ["get_scene"]), reply],
+      runTurn: async (input) => {
+        const { createMastraAgentRuntime } =
+          await import("./mastra/agentRuntime.js");
+        await createMastraAgentRuntime().runTurn({
+          ...input,
+          observeResponse(response) {
+            if (input.memory?.isLimitResponse?.())
+              observeLimitResponse(response);
+            input.observeResponse?.(response);
+          },
+        });
+      },
+    });
+    const result = completed(
+      await h.owner.start(h.newContext().context, request),
+    );
+    expect(memoryMessageWrite).toHaveBeenCalledOnce();
+    expect(observeLimitResponse).toHaveBeenCalledExactlyOnceWith({
+      stopReason: "end_turn",
+      blocks: [{ type: "text", content: "final reply" }],
+    });
+    expect(progressDeliveries.at(-1)?.[2]).toMatchObject({
+      event: { kind: "response-text", text: "final reply" },
+    });
+    expect(result.response).toEqual(reply);
+    expect(result.memorySaved).toBe(false);
+    expect(result.loopResult).toMatchObject({
+      stoppedReason: "limit_calls",
+      finalText: "final reply",
     });
   });
+
+  it("上限後の送信が失敗した時は直前の応答で完了しない", async () => {
+    const { runRecording, recorder } = recording();
+    const h = harness({
+      runRecording,
+      memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
+      responses: [responseWith("tool_use", "途中", ["get_scene"])],
+      sendError: (index) =>
+        index === 2 ? new Error("provider 500") : undefined,
+      runTurn: async (input) => {
+        input.memory!.onSaveOutcome!({
+          refusedNewMessages: 0,
+          failedMessages: 1,
+        });
+        await driveOwnerLoop(input);
+      },
+    });
+    const request = startRequest(TURN_A, {
+      tools: ["get_scene"],
+      loop: { ...startRequest(TURN_A).loop, maxToolCalls: 1 },
+    });
+    await expect(
+      h.owner.start(h.newContext().context, request),
+    ).rejects.toThrow("provider 500");
+    expect(h.sends[1]?.args.messages.at(-1)).toEqual({
+      role: "user",
+      content: "calls",
+    });
+    expect(recorder.finishWithoutMessages).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(),
+      "provider_error",
+    );
+  });
+
+  it.each([
+    { text: "", rule: "本文が無い時は思考を残さない" },
+    { text: "final reply", rule: "本文がある時は思考を残す" },
+    {
+      text: "",
+      hasEmptyTextBlock: true,
+      rule: "空の本文では思考を残さない",
+    },
+    {
+      text: " ",
+      expectedAssistantText: "",
+      rule: "空白の本文では思考を残す",
+    },
+  ])(
+    "上限後の応答で$rule（記憶と次の送信）",
+    async ({
+      text,
+      expectedAssistantText = text,
+      hasEmptyTextBlock = false,
+    }) => {
+      const request = startRequest(TURN_A, {
+        tools: ["get_scene"],
+        loop: { ...startRequest(TURN_A).loop, maxToolCalls: 1 },
+      });
+      type SavedMessage = { content: { parts: { type: string }[] } };
+      let history: SavedMessage[] = [];
+      const memoryStepPersist = vi.fn(async (step: MemoryStepInput) =>
+        JSON.stringify(step),
+      );
+      const memoryOwner = new MemoryRuntimeOwner({
+        memoryResourceRead: async () => '{"id":"resource"}',
+        memoryThreadRead: async () =>
+          JSON.stringify({ id: request.chatSessionId, resourceId: "resource" }),
+        memoryMessageRead: async () =>
+          JSON.stringify({
+            messages: history,
+            page: 0,
+            perPage: 10,
+            hasMore: false,
+            total: history.length,
+          }),
+        memoryMessageWrite: async ({
+          messages,
+        }: {
+          messages: SavedMessage[];
+        }) => {
+          history = messages;
+          return JSON.stringify({ messages });
+        },
+        memoryStepPersist,
+      } as unknown as NativeMemoryBackend);
+      const thought = {
+        type: "thinking",
+        content: "thought",
+        signature: "sig",
+      } as const;
+      const reply = responseWith("tool_use", text, ["get_scene"]);
+      if (hasEmptyTextBlock) {
+        reply.blocks.unshift({ type: "text", content: "" });
+      }
+      reply.blocks.unshift(thought);
+      if (hasEmptyTextBlock || text) {
+        expect(reply.blocks).toContainEqual({ type: "text", content: text });
+      }
+      const observeLimitResponse = vi.fn();
+      const execute = vi.fn(async () => ({
+        text: "result",
+        summary: "result",
+        tokensUsed: 1,
+      }));
+      const h = harness({
+        memoryOwner,
+        memoryRunRecorder: admittedMemoryRun,
+        responses: [responseWith("tool_use", "", ["get_scene"]), reply],
+        runTurn: async (input) => {
+          const { createMastraAgentRuntime } =
+            await import("./mastra/agentRuntime.js");
+          await createMastraAgentRuntime().runTurn({
+            ...input,
+            bindings: input.bindings?.map((binding) => ({
+              ...binding,
+              execute,
+            })),
+            observeResponse(response) {
+              if (input.memory?.isLimitResponse?.()) {
+                expect(input.isToolDeclared?.("get_scene")).toBe(false);
+                expect(execute).toHaveBeenCalledOnce();
+                execute.mockClear();
+                observeLimitResponse(response);
+              }
+              input.observeResponse?.(response);
+            },
+          });
+        },
+      });
+      const { context } = h.newContext();
+      const result = completed(await h.owner.start(context, request));
+      expect(result.loopResult).toMatchObject({
+        stoppedReason: "limit_calls",
+        finalText: text,
+      });
+      expect(h.sends).toHaveLength(2);
+      expect(h.sends[1]!.args.messages.at(-1)).toEqual({
+        role: "user",
+        content: "calls",
+      });
+      expect(execute).not.toHaveBeenCalled();
+      expect(memoryStepPersist).toHaveBeenCalledOnce();
+      expect.soft(observeLimitResponse).toHaveBeenCalledExactlyOnceWith({
+        stopReason: "end_turn",
+        blocks: text ? [thought, { type: "text", content: text }] : [],
+      });
+      const parts = history.flatMap(({ content }) => content.parts);
+      expect
+        .soft(parts.filter((part) => part.type === "reasoning"))
+        .toMatchObject(text ? [{ reasoning: thought.content }] : []);
+
+      const next = startRequest(uuid(), {
+        chatSessionId: request.chatSessionId,
+        messages: [request.messages[0]!, { role: "user", content: "Next." }],
+      });
+      completed(await h.owner.start(context, next));
+      expect(h.sends).toHaveLength(3);
+      const messages = h.sends[2]!.args.messages;
+      const toolResult = messages.findIndex(
+        (message) => message.role === "tool_result",
+      );
+      expect(toolResult).toBeGreaterThanOrEqual(0);
+      const assistant = {
+        role: "assistant",
+        content: expectedAssistantText,
+        thinkingBlocks: [
+          { thinking: thought.content, signature: thought.signature },
+        ],
+      };
+      expect(messages.slice(toolResult + 1)).toEqual([
+        ...(text ? [assistant] : []),
+        { role: "user", content: "Next." },
+      ]);
+    },
+  );
 
   it("short-circuits a fully injected entry with the legacy handler result", async () => {
     const content = alreadyInjectedCodexEntryContent("injected-entry");
@@ -4840,7 +5210,7 @@ describe("loop results (R2-b2)", () => {
     }
   });
 
-  it("adds control once, then keeps later sends tool-free", async () => {
+  it("ends on text after the limit with one control and the same tool definitions", async () => {
     const declaredTools: AgentAuditRequest["tools"] = [
       {
         name: "get_scene",
@@ -4850,13 +5220,12 @@ describe("loop results (R2-b2)", () => {
     ];
     const responses = [
       responseWith("tool_use", "first", ["get_scene", "search_events"]),
-      responseWith("tool_use", "after control", ["get_scene"]),
       responseWith("end_turn", "last"),
     ];
     const h = harness({
       responses,
       runTurn: async (input) => {
-        let messages: AgentAuditRequest["messages"] = [...input.messages];
+        const messages: AgentAuditRequest["messages"] = [...input.messages];
         const request = {
           ...auditRequestFor(input, messages),
           tools: declaredTools,
@@ -4887,20 +5256,9 @@ describe("loop results (R2-b2)", () => {
             (message) => message.role === "user" && message.content === "calls",
           ),
         ).toHaveLength(1);
-        expect(second.prepared.tools).toEqual([]);
-        messages = second.prepared.messages.slice(1);
-
-        const third = await sendPreparedRequest(
-          input,
-          { ...auditRequestFor(input, messages), tools: declaredTools },
-          2,
-        );
-        expect(
-          third.prepared.messages.filter(
-            (message) => message.role === "user" && message.content === "calls",
-          ),
-        ).toHaveLength(1);
-        expect(third.prepared.tools).toEqual([]);
+        expect(second.prepared.tools).toEqual(declaredTools);
+        expect(h.sends[1]?.args.tools).toEqual(declaredTools);
+        expect(input.isToolDeclared?.("get_scene")).toBe(false);
       },
     });
     const { context } = h.newContext();
@@ -4913,8 +5271,40 @@ describe("loop results (R2-b2)", () => {
         }),
       ),
     );
-    expect(result.loopResult?.stoppedReason).toBe("limit_calls");
-    expect(h.sends).toHaveLength(3);
+    expect(result.loopResult).toMatchObject({
+      stoppedReason: "limit_calls",
+      finalText: "firstlast",
+    });
+    expect(h.sends).toHaveLength(2);
+  });
+
+  it("closes execution even if preparing the limit message exceeds the context window", async () => {
+    const h = harness({
+      responses: [responseWith("tool_use", "first", ["get_scene"])],
+      runTurn: async (input) => {
+        await sendPreparedRequest(input, auditRequestFor(input), 0);
+        expect(input.isToolDeclared?.("get_scene")).toBe(true);
+        const next = auditRequestFor(input, [
+          ...input.messages,
+          { role: "assistant", content: "x".repeat(8000) },
+        ]);
+        try {
+          await sendPreparedRequest(input, next, 1);
+        } finally {
+          expect(input.isToolDeclared?.("get_scene")).toBe(false);
+        }
+      },
+    });
+    const { context } = h.newContext();
+    const result = await h.owner.start(
+      context,
+      startRequest(TURN_A, {
+        tools: ["get_scene"],
+        loop: { ...startRequest(TURN_A).loop, maxToolCalls: 1 },
+      }),
+    );
+    expect(result.status).toBe("context-window-exceeded");
+    expect(h.sends).toHaveLength(1);
   });
 
   it("reports a limit reached by the final response even when the runtime ends without another send", async () => {
@@ -11278,18 +11668,22 @@ describe("the session-plan tools: the flag, the presentation, the bindings (D35,
       nativeWriterMethods: { sessionWorkMain } as never,
       responses: [
         callsResponse([setStatus("call-1")]),
-        callsResponse([setStatus("call-2")]),
-        callsResponse([setStatus("call-3")]),
-        END_RESPONSE,
+        // 同じ応答内の超過分は binding が拒否し、上限の案内後は binding に渡さない。
+        callsResponse([setStatus("call-2"), setStatus("call-3")]),
+        callsResponse([setStatus("call-4")]),
       ],
       runTurn: scriptedRun(observed),
     });
     const { context } = h.newContext();
-    await h.owner.start(
-      context,
-      startRequest(TURN_A, { loop: { maxToolCalls: 2 } as never }),
+    const result = completed(
+      await h.owner.start(
+        context,
+        startRequest(TURN_A, { loop: { maxToolCalls: 2 } as never }),
+      ),
     );
 
+    expect(result.loopResult?.stoppedReason).toBe("limit_calls");
+    expect(h.sends).toHaveLength(3);
     expect(
       sessionWorkMain.mock.calls.filter(
         ([payload]) => payload.op === "set_task_status_agent",
