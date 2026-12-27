@@ -1,4 +1,3 @@
-import i18next from "@/lib/i18n";
 import type { D4PlotPayloadResult } from "./d4PlotReviewPayload";
 
 type DroppedItems = Extract<
@@ -6,13 +5,33 @@ type DroppedItems = Extract<
   { readonly ok: true }
 >["drops"];
 
+/**
+ * 画面で出す行。文そのものは持たず、i18n の鍵を持つ。
+ * 文は表示する時に、その時の言語で `t(key)` して出す（言語を指定して先に引くと、
+ * 英語の辞書が読み込まれていない時に日本語へ戻るため）。
+ */
 export interface DroppedItemRow {
   readonly sceneName: string | null;
-  readonly sceneNameUnavailable: string | null;
-  readonly reasonJa: string;
-  readonly reasonEn: string;
+  readonly sceneUnavailableKey: string | null;
+  readonly reasonKey: string;
   readonly beforeCount?: number;
   readonly afterCount?: number;
+}
+
+const KEY_PREFIX = "plotThread.reviewExtract.dropped";
+
+/**
+ * 上流の理由を、画面の鍵へ写す。
+ * 「同じ場面の参照を 1 つにまとめた」は duplicate-marker だけ。
+ * empty-refs と create-new-existing-marker には、確認済みの専用の文が無いため、
+ * 既存の「理由を確かめられませんでした」へ写す（専用の文が要るかは利用者に伺う）。
+ */
+export function droppedReasonKey(
+  reason: DroppedItems[number]["reason"],
+): string {
+  return reason === "duplicate-marker"
+    ? `${KEY_PREFIX}.duplicateMarker`
+    : `${KEY_PREFIX}.unknownReason`;
 }
 
 export function buildDroppedItemRows(
@@ -21,39 +40,11 @@ export function buildDroppedItemRows(
 ): DroppedItemRow[] {
   return drops.map((drop) => {
     const sceneName = sceneNameOf(drop.documentRef);
-    const reason =
-      drop.reason === "duplicate-marker"
-        ? {
-            reasonJa: i18next.t(
-              "plotThread.reviewExtract.dropped.duplicateMarker",
-              { lng: "ja" },
-            ),
-            reasonEn: i18next.t(
-              "plotThread.reviewExtract.dropped.duplicateMarker",
-              { lng: "en" },
-            ),
-          }
-        : {
-            reasonJa: i18next.t(
-              "plotThread.reviewExtract.dropped.unknownReason",
-              {
-                lng: "ja",
-              },
-            ),
-            reasonEn: i18next.t(
-              "plotThread.reviewExtract.dropped.unknownReason",
-              {
-                lng: "en",
-              },
-            ),
-          };
     return {
       sceneName,
-      sceneNameUnavailable:
-        sceneName === null
-          ? i18next.t("plotThread.reviewExtract.dropped.sceneUnavailable")
-          : null,
-      ...reason,
+      sceneUnavailableKey:
+        sceneName === null ? `${KEY_PREFIX}.sceneUnavailable` : null,
+      reasonKey: droppedReasonKey(drop.reason),
       ...(drop.beforeCount !== undefined && { beforeCount: drop.beforeCount }),
       ...(drop.afterCount !== undefined && { afterCount: drop.afterCount }),
     };

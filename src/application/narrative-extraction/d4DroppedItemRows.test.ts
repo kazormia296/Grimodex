@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
 import i18next from "@/lib/i18n";
-import { buildDroppedItemRows } from "./d4DroppedItemRows";
+import { buildDroppedItemRows, droppedReasonKey } from "./d4DroppedItemRows";
 import type { D4PlotPayloadResult } from "./d4PlotReviewPayload";
 
 type Drops = Extract<D4PlotPayloadResult, { readonly ok: true }>["drops"];
@@ -19,105 +19,87 @@ const drop: Drops[number] = {
 const sceneNameOf = (documentRef: string) =>
   documentRef === "scene-1" ? "駅前" : null;
 
-describe("buildDroppedItemRows", () => {
-  it("keeps the dropped-row copy unchanged in the locales", () => {
-    expect(
-      i18next.t("plotThread.reviewExtract.dropped.duplicateMarker", {
-        lng: "ja",
-      }),
-    ).toBe("同じ場面の参照を 1 つにまとめた");
-    expect(
-      i18next.t("plotThread.reviewExtract.dropped.duplicateMarker", {
-        lng: "en",
-      }),
-    ).toBe("Merged duplicate references in this scene");
-    expect(
-      i18next.t("plotThread.reviewExtract.dropped.unknownReason", {
-        lng: "ja",
-      }),
-    ).toBe("理由を確かめられませんでした");
-    expect(
-      i18next.t("plotThread.reviewExtract.dropped.unknownReason", {
-        lng: "en",
-      }),
-    ).toBe("The reason could not be confirmed");
-    expect(
-      i18next.t("plotThread.reviewExtract.dropped.sceneUnavailable", {
-        lng: "ja",
-      }),
-    ).toBe("場面を確かめられない");
-  });
+const KEYS = {
+  duplicate: "plotThread.reviewExtract.dropped.duplicateMarker",
+  unknown: "plotThread.reviewExtract.dropped.unknownReason",
+  sceneUnavailable: "plotThread.reviewExtract.dropped.sceneUnavailable",
+};
 
+describe("buildDroppedItemRows", () => {
   it("returns no rows for no drops", () => {
     expect(buildDroppedItemRows([], sceneNameOf)).toStrictEqual([]);
   });
 
-  it("includes scene, bilingual reason, and counts", () => {
+  it("gives a row with the key of the duplicate-marker reason and the counts", () => {
     expect(buildDroppedItemRows([drop], sceneNameOf)).toStrictEqual([
       {
         sceneName: "駅前",
-        sceneNameUnavailable: null,
-        reasonJa: i18next.t(
-          "plotThread.reviewExtract.dropped.duplicateMarker",
-          {
-            lng: "ja",
-          },
-        ),
-        reasonEn: i18next.t(
-          "plotThread.reviewExtract.dropped.duplicateMarker",
-          {
-            lng: "en",
-          },
-        ),
+        sceneUnavailableKey: null,
+        reasonKey: KEYS.duplicate,
         beforeCount: 3,
         afterCount: 2,
       },
     ]);
   });
 
-  it("keeps the row when the scene name is unavailable", () => {
-    expect(buildDroppedItemRows([drop], () => null)).toStrictEqual([
-      {
-        sceneName: null,
-        sceneNameUnavailable: i18next.t(
-          "plotThread.reviewExtract.dropped.sceneUnavailable",
-        ),
-        reasonJa: i18next.t(
-          "plotThread.reviewExtract.dropped.duplicateMarker",
-          {
-            lng: "ja",
-          },
-        ),
-        reasonEn: i18next.t(
-          "plotThread.reviewExtract.dropped.duplicateMarker",
-          {
-            lng: "en",
-          },
-        ),
-        beforeCount: 3,
-        afterCount: 2,
-      },
-    ]);
-  });
-
-  it("shows a fixed reason for unknown reason strings", () => {
-    const unknown = {
-      ...drop,
-      reason: "future-reason",
-    } as unknown as Drops[number];
-    expect(buildDroppedItemRows([unknown], sceneNameOf)[0]).toMatchObject({
-      reasonJa: i18next.t("plotThread.reviewExtract.dropped.unknownReason", {
-        lng: "ja",
-      }),
-      reasonEn: i18next.t("plotThread.reviewExtract.dropped.unknownReason", {
-        lng: "en",
-      }),
+  it("gives the scene-unavailable key when the scene name is missing", () => {
+    expect(buildDroppedItemRows([drop], () => null)[0]).toStrictEqual({
+      sceneName: null,
+      sceneUnavailableKey: KEYS.sceneUnavailable,
+      reasonKey: KEYS.duplicate,
+      beforeCount: 3,
+      afterCount: 2,
     });
   });
 
-  it("returns one row for every drop", () => {
-    expect(buildDroppedItemRows([drop, drop, drop], sceneNameOf)).toHaveLength(
-      3,
+  it("omits the counts when the drop has none", () => {
+    const row = buildDroppedItemRows(
+      [
+        {
+          documentRef: "scene-1",
+          phaseType: "introduce",
+          ref: "",
+          reason: "empty-refs",
+          index: 0,
+        },
+      ],
+      sceneNameOf,
+    )[0];
+    expect("beforeCount" in row).toBe(false);
+    expect("afterCount" in row).toBe(false);
+  });
+
+  it("maps the two upstream reasons without a decided text to the existing fallback key", () => {
+    expect(droppedReasonKey("empty-refs")).toBe(KEYS.unknown);
+    expect(droppedReasonKey("create-new-existing-marker")).toBe(KEYS.unknown);
+    expect(droppedReasonKey("duplicate-marker")).toBe(KEYS.duplicate);
+  });
+
+  it("every key exists in both the Japanese and the English dictionaries", () => {
+    for (const key of Object.values(KEYS)) {
+      expect(i18next.exists(key, { lng: "ja" })).toBe(true);
+      expect(i18next.exists(key, { lng: "en" })).toBe(true);
+    }
+  });
+
+  it("keeps the approved copy in both languages", () => {
+    expect(i18next.t(KEYS.duplicate, { lng: "ja" })).toBe(
+      "同じ場面の参照を 1 つにまとめた",
+    );
+    expect(i18next.t(KEYS.duplicate, { lng: "en" })).toBe(
+      "Merged duplicate references in this scene",
+    );
+    expect(i18next.t(KEYS.unknown, { lng: "ja" })).toBe(
+      "理由を確かめられませんでした",
+    );
+    expect(i18next.t(KEYS.unknown, { lng: "en" })).toBe(
+      "The reason could not be confirmed",
+    );
+    expect(i18next.t(KEYS.sceneUnavailable, { lng: "ja" })).toBe(
+      "場面を確かめられない",
+    );
+    expect(i18next.t(KEYS.sceneUnavailable, { lng: "en" })).toBe(
+      "Could not verify the scene",
     );
   });
 });
