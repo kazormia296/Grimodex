@@ -920,6 +920,19 @@ fn collect_canonical_blocks<E>(
         _ => {
             let before = *blocks;
             let node_type = node.get("type").and_then(Value::as_str);
+            let is_positioned_container = matches!(
+                node_type,
+                Some(
+                    "blockquote"
+                        | "bulletList"
+                        | "orderedList"
+                        | "listItem"
+                        | "generatedProseBlock"
+                )
+            );
+            if is_positioned_container {
+                *pm_offset += 1;
+            }
             if let Some(children) = node.get("content").and_then(Value::as_array) {
                 for child in children {
                     ranges.extend(collect_canonical_blocks(
@@ -934,28 +947,24 @@ fn collect_canonical_blocks<E>(
                 *pm_offset += 1;
                 record_projection_segment(segments, canonical_from, *offset, pm_from, *pm_offset);
             }
-            if !matches!(
-                node_type,
-                Some(
-                    "blockquote"
-                        | "bulletList"
-                        | "orderedList"
-                        | "listItem"
-                        | "generatedProseBlock"
+            if is_positioned_container {
+                *pm_offset += 1;
+            }
+            if !is_positioned_container
+                && !matches!(
+                    node_type,
+                    Some(
+                        "paragraph"
+                            | "heading"
+                            | "codeBlock"
+                            | "sceneBeat"
+                            | "horizontalRule"
+                            | "sceneBreak"
+                            | "image"
+                            | "doc"
+                    )
                 )
-            ) && !matches!(
-                node_type,
-                Some(
-                    "paragraph"
-                        | "heading"
-                        | "codeBlock"
-                        | "sceneBeat"
-                        | "horizontalRule"
-                        | "sceneBreak"
-                        | "image"
-                        | "doc"
-                )
-            ) {
+            {
                 segments.push(UNMAPPABLE_PROJECTION_SEGMENT);
             }
         }
