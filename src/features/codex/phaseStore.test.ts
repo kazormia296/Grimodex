@@ -319,6 +319,11 @@ describe("phaseStore", () => {
   });
 
   describe("createPhase", () => {
+    const createdPhase = attachWrittenVersion(
+      withReceipt({ ...mockPhase }),
+      mockPhase.version,
+    );
+
     it("受領がない作成は一覧と通知を反映し、履歴を積まない", async () => {
       const errorSpy = vi.spyOn(debugLog, "error");
       mockCreatePhase.mockResolvedValue({ ...mockPhase });
@@ -379,7 +384,7 @@ describe("phaseStore", () => {
     it("再生の作成が来歴エラーなら、その error を投げて履歴を進めない", async () => {
       const failure = new Error("restoration provenance rejected");
       mockCreatePhase
-        .mockResolvedValueOnce(mockPhase)
+        .mockResolvedValueOnce(createdPhase)
         .mockRejectedValueOnce(failure);
       mockDeletePhase.mockResolvedValue(true);
       await usePhaseStore.getState().createPhase({
@@ -420,7 +425,7 @@ describe("phaseStore", () => {
 
     it("redo で元の createdAt と updatedAt を復元する", async () => {
       mockCreatePhase
-        .mockResolvedValueOnce(mockPhase)
+        .mockResolvedValueOnce(createdPhase)
         .mockImplementation(async (input) => ({
           ...mockPhase,
           id: input.id,
@@ -462,7 +467,7 @@ describe("phaseStore", () => {
 
     it("create と後続 update を跨ぐ undo/redo でも再作成 token を伝播する", async () => {
       mockCreatePhase
-        .mockResolvedValueOnce(mockPhase)
+        .mockResolvedValueOnce(createdPhase)
         .mockImplementation(async (input) => ({
           ...mockPhase,
           id: input.id,
@@ -804,7 +809,7 @@ describe("phaseStore", () => {
           ...patch,
           version: options.baseVersion + 1,
         });
-        return persisted;
+        return attachWrittenVersion(persisted, persisted.version);
       });
 
       await usePhaseStore.getState().updatePhase("phase-1", { label: "更新A" });
