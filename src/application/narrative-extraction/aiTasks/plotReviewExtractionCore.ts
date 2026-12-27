@@ -198,7 +198,11 @@ export async function runPlotReviewExtractionCore(
     input.scenes.map(({ sourceRef, sceneId }) => [sourceRef, sceneId]),
   );
   const entryIds = new Set(input.codexEntries.map(({ id }) => id));
-  const parsed = parsePlotReviewResponse(sent.body, { sources, entryIds });
+  const parsed = parsePlotReviewResponse(sent.body, {
+    sources,
+    entryIds,
+    existingThreadNames: input.existingThreadNames,
+  });
   if (!parsed.ok)
     return { ok: false, reason: "invalid-response", detail: parsed.reason };
   return {
