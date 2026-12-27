@@ -9,7 +9,7 @@
 | ID | 判断 | 信頼境界・範囲 |
 |---|---|---|
 | DR-D4E1-1 | 取り込みは、承認済みの D4 候補から、既存の `foreshadow.aggregate` の create-new の operation へ、D4 専用の変換で渡す。既存の伏線への追加はしない（次の版）。 | 承認の主体は人の承認（human decision）だけとする。自動承認の候補は取り込まない（範囲外。統合へ確認）。承認の拒否（`NEX_D4_LINKS_APPROVAL_UNSUPPORTED`）は残す。 |
-| DR-D4E1-7 | 適用の経路は、既存の準備・適用の IPC（`narrative_extraction_prepare_commit` 系。人の renderer 経路で、現在は年表と Codex が使う）に、D4 の分岐として届く。AI・MCP の道具には、この IPC は無い（`electron/main` の道具の表で確認）。 | 変換の入力は、承認済みの版から Rust が決定的に作る。呼び手が渡す operation は受けない（一致を要求する形でも、受けない形でも、ここでは受けない形を採る）。kind の検査の分岐は、D4 の run・kind・schema の三つの組だけに限る（欄の有無では分けない）。 |
+| DR-D4E1-7 | 適用の経路は、既存の準備・適用の IPC（`narrative_extraction_prepare_commit` 系。人の renderer 経路で、現在は年表と Codex が使う）に、D4 の分岐として届く。AI・MCP の道具には、この IPC は無い（`electron/main` の道具の表で確認）。 | 変換の入力は、承認済みの版から Rust が決定的に作る。呼び手が渡す operation は、承認された計画の payload の digest と一致する場合だけ受ける（一致しなければ書込みの前に拒否する）。改変した operation は拒否され、何も書かれないことを試験で固定する。kind の検査の分岐は、D4 の run・kind・schema の三つの組だけに限る（欄の有無では分けない）。 |
 | DR-D4E1-9 | 製品の経路から D4 の適用に届くか：届かない。D4 の提案（foreshadow.thread.review）を作る製品の呼び手が無く（resolveD4Candidates・buildD4ReviewEnvelope・runPlotReviewExtractionCore は定義と試験だけ、origin/master で確認）、links の無い D4 提案も製品では作られない。D4 の抽出を製品につなぐ本で、この答えを見直す。 | 承認の拒否（NEX_D4_LINKS_APPROVAL_UNSUPPORTED）は残す。 |
 | DR-D4E1-8 | 位置の扱い：封筒に位置の 2 数（本 B）がある時は、検証だけをする（探さない）。位置が無い封筒（旧い封筒、段落またぎ）は拒む。 | 位置の単位（UTF-16）が `CreatePayload` の要る単位と同じかを、実装の前に確かめる。違えば換算を入れる前に止めて知らせる。 |
 | DR-D4E1-2 | 取り込める候補の範囲：create-new、`blocked=false`、`confirmed=false`、setup の attribution は ai、role などは既定値。重要度は作らない。 | 範囲外の候補は、適用の前に拒む。 |
@@ -33,7 +33,7 @@
 | DR-D4E1-13 | 位置の固定例は Rust の実装から作らない。実物の prosemirror-model（製品と同じ schema。repo の依存を使う。worktree に依存を入れず、Grimodex 本体の node_modules を一時的に参照する）で node の script が出した値を固定する。入れ子（引用・箇条書き・番号・generatedProseBlock）と 3 block 以上を含める。 | 指摘 1。Rust の換算を Rust で確かめると、同じ誤りを固定する。 |
 | DR-D4E1-14 | 正しく数えられない node の型がある場合は、推定せず適用を拒否する。その型と理由を、この判断文書に書く。 | 統合の条件(1)。 |
 | DR-D4E1-15 | 依存の token は、他の kind と同じ「版@日時」の形にする。cycle を回し、本文が同じなら fresh、本文が変われば stale を両方確かめる。 | 指摘 2。sha256 の登録は、他の kind と違い、stale の判定を誤らせる。 |
-| DR-D4E1-16 | 呼び手の operation は引数から外す。変換の入力は承認済みの版だけ。変異の試験は拒否の理由（code）まで確かめ、検査を消すと落ちること。 | 指摘 3・5。DR-D4E1-7 の再確認。 |
+| DR-D4E1-16 | 呼び手の operation は、承認された計画の payload の digest と一致する場合だけ受ける（一致しなければ書込みの前に拒否）。改変した operation が拒否され、何も書かれないことを試験で固定する。変換の入力は承認済みの版だけ。変異の試験は拒否の理由（code）まで確かめ、検査を消すと落ちること。 | 指摘 3・5。統合の判断（DR-D4E1-7 の文の改め）。 |
 | DR-D4E1-17 | 固定例の生成は、node の直接の script ではなく、本体の vitest の一時的な試験 file（commit しない）で、製品の拡張から schema を作って値を出す。拡張が起動しない時は、位置に関係する node の定義だけを製品から import する（定義を写さない）。 | v4 の停止（temporal-polyfill の解決）の後の方法の変更。製品の定義をそのまま使うため、DR-D4E1-13 の意図（Rust の換算で作らない）を保つ。 |
 | DR-D4E1-18 | 位置を確実に数えられる node は、doc／paragraph／heading／codeBlock／sceneBeat／blockquote／bulletList／orderedList／listItem／generatedProseBlock、text／hardBreak／ruby／mention／image、および既存の水平線・sceneBreak に限る。未知の inline または block node は位置を推定せず、D4 適用を `NEX_PROPOSAL_PAYLOAD_MISMATCH` で拒む。 | 未知 node の ProseMirror 境界サイズ・子の意味が定義されていないため。 |
 
