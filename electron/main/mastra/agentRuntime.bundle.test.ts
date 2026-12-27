@@ -298,7 +298,8 @@ describe("the real Agent in the third bundle", () => {
       { role: "user", content: "Continue the scene." },
     ]);
     // Tool 0 and no identity on the wire.
-    expect(sent.tools).toEqual([]);
+    // 道具なしの送信は tools 欄を省く（直接呼び出しの body と同じ形）。
+    expect(sent).not.toHaveProperty("tools");
     expect(sent.provider).toBe("anthropic");
     expect(sent).not.toHaveProperty("callerIdentity");
     expect(r.rows.map((row) => row.eventType)).toEqual([
