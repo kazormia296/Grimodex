@@ -53,7 +53,7 @@ function api(card: Card): AgentApprovalCardApi {
   };
   return {
     get: vi.fn(async () => result),
-    answer: vi.fn(async () => "accepted"),
+    answer: vi.fn<AgentApprovalCardApi["answer"]>(async () => "accepted"),
     onChanged: vi.fn(() => () => undefined),
   };
 }
