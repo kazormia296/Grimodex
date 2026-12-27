@@ -685,10 +685,20 @@ fn record_manual_mutation_fields(
     }
 }
 
-/// 型つきの段階再生で、元の前進の取引が概要を送ったかを調べる。
+fn phase_replay_forward_operation(payload: &AgentCodexMutationPayload) -> Option<&'static str> {
+    use NarrativeChangeOrigin::{Redo, Undo};
+    match (payload.origin, payload.operation.as_str()) {
+        (Undo, "phase.create") | (Redo, "phase.delete") => Some("phase.delete"),
+        (Undo, "phase.delete") | (Redo, "phase.create") => Some("phase.create"),
+        (Undo | Redo, "phase.update" | "phase.aggregate") => Some("phase.update"),
+        _ => None,
+    }
+}
+
+/// 型つきの段階再生で、元の前進の取引が指定の項目を送ったかを調べる。
 /// 元の取引の event は、project と前進の event の UID で引き、
 /// `UNIQUE(project_id, canonical_change_event_uid, event_ordinal)` の索引に乗せる。
-const TYPED_PHASE_REPLAY_SUMMARY_SQL: &str = "SELECT 1
+const TYPED_PHASE_REPLAY_PATH_SQL: &str = "SELECT 1
    FROM narrative_change_transactions transaction_row
    JOIN narrative_change_events event_row
      ON event_row.project_id = transaction_row.project_id
@@ -700,7 +710,7 @@ const TYPED_PHASE_REPLAY_SUMMARY_SQL: &str = "SELECT 1
     AND json_extract(event_row.object_key_json, '$.phaseId') = ?3
     AND EXISTS (
         SELECT 1 FROM json_each(event_row.changed_paths_json) path
-         WHERE path.value = '/summaryOverride'
+         WHERE path.value = ?4
     )";
 
 fn run_mutation<F>(
@@ -745,14 +755,10 @@ where
                     && payload.undo_journal_id.is_none())),
         "undo/redo origin requires originalTransactionId and undoJournalId"
     );
-    let is_typed_phase_replay = is_replay
-        && matches!(
-            payload.operation.as_str(),
-            "phase.create" | "phase.update" | "phase.delete"
-        );
+    let forward_operation = phase_replay_forward_operation(&payload);
     let event_uid = payload.event_uid.clone();
     let request_id = payload.request_id.clone();
-    if is_typed_phase_replay {
+    if forward_operation.is_some() {
         payload.undo_journal_id = None;
     }
     let payload_hash = canonical_write_payload_fingerprint("agent_codex_mutate", &payload)?;
@@ -772,7 +778,7 @@ where
             if let Some(response) = load_idempotent_response(conn, &idempotency_request)? {
                 return Ok(response);
             }
-            if is_typed_phase_replay {
+            if let Some(expected_op_type) = forward_operation {
                 let original_transaction_id = payload
                     .original_transaction_id
                     .as_deref()
@@ -785,15 +791,6 @@ where
                     "codex",
                     &phase_id,
                 )?;
-                let expected_op_type = match (payload.origin, payload.operation.as_str()) {
-                    (NarrativeChangeOrigin::Undo, "phase.create") => "phase.delete",
-                    (NarrativeChangeOrigin::Undo, "phase.update")
-                    | (NarrativeChangeOrigin::Redo, "phase.update") => "phase.update",
-                    (NarrativeChangeOrigin::Undo, "phase.delete") => "phase.create",
-                    (NarrativeChangeOrigin::Redo, "phase.create") => "phase.create",
-                    (NarrativeChangeOrigin::Redo, "phase.delete") => "phase.delete",
-                    _ => unreachable!("typed phase replay operation was checked"),
-                };
                 let forward_sequence = conn
                     .query_row(
                         "SELECT transaction_row.source_change_event_sequence
@@ -818,21 +815,25 @@ where
                             "typed inverse Change Feed lineage does not match the forward phase operation"
                         )
                     })?;
-                if payload.operation == "phase.update"
-                    && payload.fields.contains_key("summaryOverride")
-                {
-                    let summary_was_changed = conn
-                        .query_row(
-                            TYPED_PHASE_REPLAY_SUMMARY_SQL,
-                            params![original_transaction_id, payload.project_id, phase_id],
-                            |row| row.get::<_, i64>(0),
-                        )
-                        .optional()?
-                        .is_some();
-                    anyhow::ensure!(
-                        summary_was_changed,
-                        "typed inverse Change Feed lineage does not include /summaryOverride"
-                    );
+                if expected_op_type == "phase.update" {
+                    for key in ["summaryOverride", "detailOverrides"] {
+                        if !payload.fields.contains_key(key) {
+                            continue;
+                        }
+                        let path = format!("/{key}");
+                        let changed = conn
+                            .query_row(
+                                TYPED_PHASE_REPLAY_PATH_SQL,
+                                params![original_transaction_id, payload.project_id, phase_id, path],
+                                |row| row.get::<_, i64>(0),
+                            )
+                            .optional()?
+                            .is_some();
+                        anyhow::ensure!(
+                            changed,
+                            "typed inverse Change Feed lineage does not include {path}"
+                        );
+                    }
                 }
                 // 復元より古い再生は、版や行の照合より先に断る。
                 anyhow::ensure!(
@@ -2264,17 +2265,22 @@ mod tests {
             check(1, &after)?;
             let authority = || {
                 db.with_conn(|conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT field_path, owner_kind, version, updated_at FROM narrative_field_authority
-                      WHERE project_id = 'p1' AND entity_kind = 'codex-phase' AND entity_id = 'phase'
-                      ORDER BY field_path",
-                )?;
-                let rows = stmt.query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?, row.get::<_, String>(3)?))
-                })?;
-                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-            })
+                    let mut stmt = conn.prepare(
+                        "SELECT field_path, owner_kind, version, updated_at
+                           FROM narrative_field_authority
+                          WHERE project_id = 'p1' AND entity_kind = 'codex-phase'
+                            AND entity_id = 'phase' ORDER BY field_path",
+                    )?;
+                    let rows = stmt.query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, String>(3)?,
+                        ))
+                    })?;
+                    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+                })
             };
             let human = authority()?;
             assert!(human
@@ -3594,12 +3600,13 @@ mod tests {
         // 行が多くても、元の取引の event は UNIQUE の索引で引く。
         db.with_conn(|conn| {
             let mut statement = conn.prepare(&format!(
-                "EXPLAIN QUERY PLAN {TYPED_PHASE_REPLAY_SUMMARY_SQL}"
+                "EXPLAIN QUERY PLAN {TYPED_PHASE_REPLAY_PATH_SQL}"
             ))?;
             let plan = statement
-                .query_map(params![summary_root, "p1", "phase-bulk"], |row| {
-                    row.get::<_, String>(3)
-                })?
+                .query_map(
+                    params![summary_root, "p1", "phase-bulk", "/summaryOverride"],
+                    |row| row.get::<_, String>(3),
+                )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             assert!(
                 plan.iter().any(|line| line.starts_with("SEARCH event_row ")
