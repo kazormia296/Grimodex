@@ -340,6 +340,126 @@ async fn capture_wire(route: Route, args: &serde_json::Value) -> anyhow::Result<
     })
 }
 
+// 直呼びの request_prepared で確認した形。送信側の変換を使わず、キーと道具の順も固定する。
+fn direct_after_limit_body(route: Route) -> serde_json::Value {
+    use serde_json::json;
+
+    let input = json!({"query":"scene", "limit":3, "kind":"character"});
+    let schema = json!({
+        "type":"object", "properties":{"query":{"type":"string"}, "limit":{"type":"number"}},
+        "required":["query"]
+    });
+    let cached = json!([
+        {"type":"text", "text":"segment-a", "cache_control":{"type":"ephemeral"}},
+        {"type":"text", "text":"segment-b", "cache_control":{"type":"ephemeral"}},
+        {"type":"text", "text":"volatile-tail"}
+    ]);
+    match route {
+        Route::Anthropic => json!({
+            "model":"claude-sonnet-4-6", "max_tokens":4096,
+            "messages":[
+                {"role":"user", "content":"hello"},
+                {"role":"assistant", "content":[
+                    {"type":"text", "text":"calling"},
+                    {"type":"tool_use", "id":"call_1", "name":"search_codex", "input":input}
+                ]},
+                {"role":"user", "content":[{"type":"tool_result", "tool_use_id":"call_1",
+                    "content":"result text", "is_error":false}]},
+                {"role":"user", "content":"calls"}
+            ],
+            "tools":[
+                {"name":"get_scene", "description":"read", "input_schema":{"type":"object"}},
+                {"name":"search_codex", "description":"search", "input_schema":schema}
+            ],
+            "system":cached, "thinking":{"type":"adaptive"}, "output_config":{"effort":"high"}
+        }),
+        Route::OpenaiResponses | Route::OpenrouterResponses => {
+            let openai = route == Route::OpenaiResponses;
+            let mut body = json!({
+                "model":if openai { "gpt-5.1" } else { "openai/gpt-5.1" },
+                "input":[
+                    {"role":"user", "content":"hello"},
+                    {"role":"assistant", "content":"calling"},
+                    {"type":"function_call", "call_id":"call_1", "name":"search_codex", "arguments":input.to_string()},
+                    {"type":"function_call_output", "call_id":"call_1", "output":"result text"},
+                    {"role":"user", "content":"calls"}
+                ],
+                "store":false, "instructions":"SYSTEM-FALLBACK",
+                "tools":[
+                    {"type":"function", "name":"get_scene", "description":"read", "parameters":{"type":"object"}},
+                    {"type":"function", "name":"search_codex", "description":"search", "parameters":schema}
+                ],
+                "include":["reasoning.encrypted_content"]
+            });
+            if openai {
+                body["reasoning"] = json!({"effort":"medium", "summary":"auto"});
+            }
+            body["max_output_tokens"] = json!(4096);
+            body
+        }
+        Route::OpenaiChat | Route::OpenrouterChat | Route::OpenrouterChatClaude => {
+            let (model, system) = match route {
+                Route::OpenaiChat => ("gpt-5.1", json!("SYSTEM-FALLBACK")),
+                Route::OpenrouterChat => ("google/gemini-2.5-pro", json!("SYSTEM-FALLBACK")),
+                _ => ("anthropic/claude-sonnet-4.5", cached),
+            };
+            let mut body = json!({
+                "model":model,
+                "messages":[
+                    {"role":"system", "content":system},
+                    {"role":"user", "content":"hello"},
+                    {"role":"assistant", "content":"calling", "tool_calls":[{
+                        "id":"call_1", "type":"function",
+                        "function":{"name":"search_codex", "arguments":input.to_string()}
+                    }]},
+                    {"role":"tool", "tool_call_id":"call_1", "content":"result text"},
+                    {"role":"user", "content":"calls"}
+                ],
+                "tools":[
+                    {"type":"function", "function":{
+                        "name":"search_codex", "description":"search", "parameters":schema
+                    }},
+                    {"type":"function", "function":{
+                        "name":"get_scene", "description":"read", "parameters":{"type":"object"}
+                    }}
+                ]
+            });
+            if route == Route::OpenaiChat {
+                body["max_completion_tokens"] = json!(4096);
+                body["reasoning_effort"] = json!("medium");
+            } else {
+                body["max_tokens"] = json!(4096);
+            }
+            body
+        }
+    }
+}
+
+#[tokio::test]
+async fn mastra_after_limit_matches_direct_chat_with_tools_bytes() -> anyhow::Result<()> {
+    use serde_json::json;
+
+    for route in Route::ALL {
+        let mut args = sample_args(route, SAMPLE_INPUT, SAMPLE_SCHEMA);
+        args["messages"].as_array_mut().unwrap().push(json!({
+            "role":"user", "content":"calls"
+        }));
+        // 履歴で使った道具だけでなく未使用の定義も含めて比べる。
+        args["tools"].as_array_mut().unwrap().push(json!({
+            "name":"get_scene", "description":"read", "inputSchema":{"type":"object"}
+        }));
+        let expected = serde_json::to_string(&direct_after_limit_body(route))?;
+        let mastra = capture_wire(route, &args).await?;
+        assert!(
+            mastra.body == expected,
+            "{}: {}",
+            route.name(),
+            first_difference(&expected, &mastra.body)
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn responses_replays_all_reasoning_in_parallel_call_order() -> anyhow::Result<()> {
     use serde_json::{json, Value};
@@ -755,6 +875,9 @@ async fn unread_args_do_not_change_wire_and_malformed_args_are_rejected() {
     let b = capture_wire(Route::Anthropic, &extra).await.unwrap();
     compare_wires(&a, &b).unwrap();
 
+    let mut null_tools = base.clone();
+    null_tools["tools"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<WireArgs>(null_tools).is_err());
     let mut args = base;
     args["messages"] = serde_json::json!("not an array");
     assert!(capture_wire(Route::Anthropic, &args).await.is_err());

@@ -145,6 +145,7 @@ export interface MastraAgentTurnInput {
     readonly chatSessionId: string;
     readonly getSaveRun?: () => { runId: string; turnId: string } | undefined;
     readonly durableRun?: { readonly runId: string; readonly turnId: string };
+    readonly isLimitResponse?: () => boolean;
     readonly authorWorkingMemoryEnabled?: boolean;
     readonly summary?: {
       readonly language: string;
@@ -639,6 +640,7 @@ function createRuntime(
               await input.assertSendAllowed?.(context);
             }
           : input.assertSendAllowed,
+        isLimitResponse: memory?.isLimitResponse,
         observeResponse: steps
           ? (response) => {
               steps.observeResponse(response);
