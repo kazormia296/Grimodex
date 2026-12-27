@@ -72,24 +72,23 @@ function isRuntimeModule(value: unknown): value is MastraAgentRuntimeModule {
   );
 }
 
-function readBundle(
-  options: Omit<MastraAgentLoaderOptions, "isOpen">,
-): unknown {
+function readBundle(options: MastraAgentLoaderOptions): unknown {
+  if (!options.isOpen()) {
+    throw new MastraAgentLoadError("gate-closed", "the Mastra gate is closed");
+  }
   (options.applyEnv ?? applyMastraEnvPin)();
   const file = path.join(options.bundleDir ?? __dirname, BUNDLE_FILE);
   const read = options.requireModule ?? createRequire(__filename);
   return read(file);
 }
 
-// 接続テスト専用。Agent turn の gate や runtime 本体を呼び手に公開しない。
-export const runMastraConnectionTest: typeof generateConnectionTest = (
-  provider,
-  send,
-) => {
-  const bundle = readBundle({});
+// 接続テストには起動時の判定を渡し、model の呼び口だけを返す。
+export function loadMastraConnectionTest(
+  open: boolean,
+): typeof generateConnectionTest {
+  const bundle = readBundle({ isOpen: () => open });
   if (
     !isRuntimeModule(bundle) ||
-    !("generateConnectionTest" in bundle) ||
     typeof bundle.generateConnectionTest !== "function"
   ) {
     throw new MastraAgentLoadError(
@@ -97,8 +96,8 @@ export const runMastraConnectionTest: typeof generateConnectionTest = (
       "missing connection test model",
     );
   }
-  return bundle.generateConnectionTest(provider, send);
-};
+  return bundle.generateConnectionTest;
+}
 
 export function createMastraAgentLoader(
   options: MastraAgentLoaderOptions,
@@ -109,12 +108,6 @@ export function createMastraAgentLoader(
   const doLoad = async (): Promise<MastraAgentRuntimeModule> => {
     // Yield once, so callers that arrive in the same turn share this load.
     await new Promise<void>((resolve) => setImmediate(resolve));
-    if (!options.isOpen()) {
-      throw new MastraAgentLoadError(
-        "gate-closed",
-        "the Mastra gate is closed",
-      );
-    }
     try {
       // Immediately before the load, never earlier (DR-MP3-9, DR-MP3-16).
       const loadedModule = readBundle(options);

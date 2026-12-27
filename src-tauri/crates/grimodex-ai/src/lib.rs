@@ -1794,8 +1794,10 @@ pub async fn test_connection_with_observer(
             // 接続確認用なので最小値で十分（length 必須）
             "length": 32,
         });
-        let request = client
-            .post(&url)
+        let request = client.post(&url);
+        #[cfg(test)]
+        let request = ainoverist_test_request(request)?;
+        let request = request
             .header("content-type", "application/json")
             .header("Authorization", format!("Bearer {api_key}"))
             .json(&body);
@@ -2402,6 +2404,20 @@ fn build_ainoverist_chat_body(
 #[cfg(any(test, feature = "local-memory-measurement"))]
 tokio::task_local! { pub static AINOVERIST_MOCK_PORT: u16; }
 
+#[cfg(any(test, feature = "local-memory-measurement"))]
+fn ainoverist_test_request(
+    request: reqwest::RequestBuilder,
+) -> reqwest::Result<reqwest::RequestBuilder> {
+    match AINOVERIST_MOCK_PORT.try_with(|port| *port) {
+        Ok(port) => Ok(reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?
+            .post(format!("http://127.0.0.1:{port}/api"))),
+        Err(_) => Ok(request),
+    }
+}
+
 /// AI のべりすと用リクエストを構築・送信し、ChatResponse に変換する。
 async fn send_chat_ainoverist(
     client: &reqwest::Client,
@@ -2417,14 +2433,7 @@ async fn send_chat_ainoverist(
     }
     let request = client.post(url);
     #[cfg(any(test, feature = "local-memory-measurement"))]
-    let request = match AINOVERIST_MOCK_PORT.try_with(|port| *port) {
-        Ok(port) => reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?
-            .post(format!("http://127.0.0.1:{port}/api")),
-        Err(_) => request,
-    };
+    let request = ainoverist_test_request(request)?;
     let result = post_ainoverist_chat(request, params, messages).await?;
     let response = parse_ainoverist_response(&result)?;
     if connection_test {
@@ -9838,6 +9847,46 @@ mod tests {
         fn attempt_finished(&self, attempt: &HttpAttemptFinished) -> anyhow::Result<()> {
             self.recording.attempt_finished(attempt)
         }
+    }
+
+    #[tokio::test]
+    async fn connection_test_fixed_ai_novelist_checks_http_success() -> anyhow::Result<()> {
+        let settings = AiSettings::default();
+        for (body, expected) in [
+            ("{}", None),
+            (r#"{"error":"busy"}"#, None),
+            (r#"{"data":["ok"]}"#, Some("ok")),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+            let server = async {
+                let (mut socket, _) = listener.accept().await?;
+                read_test_http_request(&mut socket).await?;
+                write_test_http_response(&mut socket, "200 OK", &[], body).await
+            };
+            let send = AINOVERIST_MOCK_PORT.scope(
+                listener.local_addr()?.port(),
+                test_connection_with_observer(
+                    &AiProvider::AiNovelist,
+                    "spiko",
+                    "fixture",
+                    settings.endpoints(),
+                    Some("legacy"),
+                    None,
+                ),
+            );
+            let (result, served) =
+                tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(send, server) })
+                    .await?;
+            served?;
+            match expected {
+                Some(text) => assert_eq!(result?, text),
+                None => assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("data フィールドが見つかりません")),
+            }
+        }
+        Ok(())
     }
 
     async fn legacy_connection_reply(body: &str) -> anyhow::Result<ChatResponse> {

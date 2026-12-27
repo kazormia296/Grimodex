@@ -257,6 +257,7 @@ export async function generateConnectionTest(
 
 /** `require` した module の形（loader が検査する）。 */
 export interface MastraAgentRuntimeModule {
+  readonly generateConnectionTest?: typeof generateConnectionTest;
   createMastraAgentRuntime(
     options?: MastraAgentRuntimeOptions,
   ): MastraAgentRuntime;

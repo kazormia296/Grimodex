@@ -1,6 +1,6 @@
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import { isRecord } from "./agentToolInputDigest.js";
-import { runMastraConnectionTest } from "./mastraAgentLoader.js";
+import { loadMastraConnectionTest } from "./mastraAgentLoader.js";
 
 export function isConnectionTest(args: unknown): boolean {
   return (
@@ -10,10 +10,13 @@ export function isConnectionTest(args: unknown): boolean {
   );
 }
 
-// 既存の IPC 検査と鍵解決を通し、旧 N-API へのフォールバックは持たない。
+// 起動時の判定を保持し、どちらも IPC 検査と鍵解決を通す。失敗時に経路を替えない。
 export function connectionTestBackend(
   backend: NapiBackendLike,
+  open: boolean,
 ): NapiBackendLike {
+  const legacy = open ? undefined : backend.testAiConnection?.bind(backend);
+  if (!open && !legacy) return backend;
   const test: NapiBackendLike["testAiConnection"] = async (
     args,
     settings,
@@ -26,31 +29,22 @@ export function connectionTestBackend(
     ) {
       throw new Error("AI_CONNECTION_TEST_AUDIT_REQUIRED");
     }
-    const {
-      provider,
-      model,
-      endpointId,
-      apiVariant,
-      auditContext,
-      callerIdentity,
-    } = args;
-    return runMastraConnectionTest(
-      provider,
-      ({ messages, requestMaxOutputTokens }) =>
-        backend.sendChatMessage(
-          {
-            provider,
-            model,
-            endpointId,
-            apiVariant,
-            auditContext,
-            callerIdentity,
-            messages,
-            requestMaxOutputTokens,
-          },
-          settings,
-          apiKey,
-        ),
+    const route = {
+      provider: args.provider,
+      model: args.model,
+      endpointId: args.endpointId,
+      apiVariant: args.apiVariant,
+      auditContext: args.auditContext,
+      callerIdentity: args.callerIdentity,
+    };
+    if (legacy) return legacy(route, settings, apiKey);
+    const generate = loadMastraConnectionTest(open);
+    return generate(route.provider, ({ messages, requestMaxOutputTokens }) =>
+      backend.sendChatMessage(
+        { ...route, messages, requestMaxOutputTokens },
+        settings,
+        apiKey,
+      ),
     );
   };
   return new Proxy(backend, {

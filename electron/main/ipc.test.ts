@@ -18,6 +18,8 @@ import {
   MASTRA_AGENT_TOOL_ALLOWLIST,
 } from "./mastra/agentRuntime.js";
 import * as mastraLoader from "./mastraAgentLoader.js";
+import * as mastraGate from "./mastraAgentTurnGate.js";
+import * as mastraEnv from "./mastraEnv.js";
 import { readFileSync } from "node:fs";
 import { getSchema } from "@tiptap/core";
 import { Node as ProseMirrorNode } from "@tiptap/pm/model";
@@ -9409,10 +9411,13 @@ describe("NIR-1 router sender binding", () => {
       endpointId: "selected",
       auditContext,
     };
-    function setup() {
-      vi.spyOn(mastraLoader, "runMastraConnectionTest").mockImplementation(
-        generateConnectionTest,
-      );
+    function setup(open = true) {
+      const gate = vi
+        .spyOn(mastraGate, "openMastraAgentTurnGate")
+        .mockReturnValueOnce(open)
+        .mockReturnValue(!open);
+      const load = vi.spyOn(mastraLoader, "loadMastraConnectionTest");
+      if (open) load.mockReturnValue(generateConnectionTest);
       const settings = {
         provider: "ollama",
         model: "default",
@@ -9434,8 +9439,43 @@ describe("NIR-1 router sender binding", () => {
       );
       const invoke = (data: unknown, command = "test_ai_connection") =>
         invokeHandler()({ sender: { id: 42 } }, command, data);
-      return { invoke, send, legacy, key, settings };
+      return { invoke, send, legacy, key, settings, gate, load };
     }
+
+    it("門が閉なら Mastra を読み込まず固定の接続テストを使う", async () => {
+      const pin = vi
+        .spyOn(mastraEnv, "applyMastraEnvPin")
+        .mockImplementation(() => {
+          throw new Error("unexpected env pin");
+        });
+      const { invoke, send, legacy, settings, gate, load } = setup(false);
+      for (let i = 0; i < 2; i++) {
+        expect(await invoke(args)).toEqual({ ok: true, value: "legacy" });
+      }
+      expect(gate).toHaveBeenCalledOnce();
+      expect(legacy).toHaveBeenCalledTimes(2);
+      expect(legacy).toHaveBeenCalledWith(args, settings, "fixture");
+      expect(send).not.toHaveBeenCalled();
+      expect(load).not.toHaveBeenCalled();
+      expect(pin).not.toHaveBeenCalled();
+    });
+
+    it("門が開なら読み込みに失敗しても固定の接続テストへ戻らない", async () => {
+      const { invoke, legacy, send, gate, load } = setup();
+      load.mockImplementationOnce(() => {
+        throw new Error("missing model");
+      });
+      expect(await invoke(args)).toMatchObject({ ok: false });
+      expect(send).not.toHaveBeenCalled();
+      expect(await invoke(args)).toEqual({
+        ok: true,
+        value: "Connection successful",
+      });
+      expect(load).toHaveBeenCalledWith(true);
+      expect(gate).toHaveBeenCalledOnce();
+      expect(send).toHaveBeenCalledOnce();
+      expect(legacy).not.toHaveBeenCalled();
+    });
 
     it.each([
       ["openai", 1024],

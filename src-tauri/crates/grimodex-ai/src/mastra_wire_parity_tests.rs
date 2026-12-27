@@ -341,6 +341,57 @@ async fn capture_wire(route: Route, args: &serde_json::Value) -> anyhow::Result<
 }
 
 #[tokio::test]
+async fn connection_test_fixed_wire_by_provider() -> anyhow::Result<()> {
+    use AiProvider::*;
+    let mut settings = AiSettings::default();
+    settings.openai_compatible.base_url = "http://127.0.0.1:1/v1".into();
+    let text = "Reply with exactly: Connection OK";
+    let messages = serde_json::json!([{"role":"user", "content":text}]);
+    for (provider, variant) in [
+        (Anthropic, None),
+        (OpenAI, None),
+        (Sakana, None),
+        (OpenRouter, None),
+        (Ollama, None),
+        (OpenaiCompatible, None),
+        (AiNovelist, Some("legacy")),
+        (AiNovelist, Some("v1")),
+        (OpenAI, Some("responses")),
+        (Sakana, Some("responses")),
+        (OpenRouter, Some("responses")),
+        (OpenaiCompatible, Some("responses")),
+    ] {
+        let observer = StopBeforeSendObserver::default();
+        let result = test_connection_with_observer(
+            &provider,
+            "probe",
+            DUMMY_API_KEY,
+            settings.endpoints(),
+            variant,
+            Some(&observer),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(observer.started.load(AtomicOrdering::SeqCst), 0);
+        let prepared = observer.prepared.lock().unwrap();
+        assert_eq!(prepared.len(), 1, "{provider:?} {variant:?}");
+        let expected = if variant == Some("legacy") {
+            serde_json::json!({"model":"probe", "text":text, "length":32})
+        } else if matches!(provider, OpenAI | Sakana) {
+            serde_json::json!({"model":"probe", "messages":messages, "max_completion_tokens":1024})
+        } else {
+            serde_json::json!({"model":"probe", "messages":messages, "max_tokens":32})
+        };
+        assert_eq!(
+            prepared[0].body.as_ref(),
+            Some(&expected),
+            "{provider:?} {variant:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn connection_test_single_shot_wire_by_provider() -> anyhow::Result<()> {
     use AiProvider::*;
     for (provider, variant, limit) in [

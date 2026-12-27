@@ -2319,6 +2319,8 @@ export function registerIpcRouter(
     profileEgress,
     owner: mastraTurnOwner,
   });
+  const connectionBackend =
+    backend && connectionTestBackend(backend, mastraAgentTurn.open);
   const relatedScenesReconciler = createRelatedScenesReconciler({
     reconcile: async (periodic) => {
       if (!backend?.relatedScenesReconcile)
@@ -2708,8 +2710,8 @@ export function registerIpcRouter(
             assertStillApproved();
             return await dispatchInvoke(cmd, args, {
               backend:
-                cmd === "test_ai_connection" && backend
-                  ? connectionTestBackend(backend)
+                cmd === "test_ai_connection"
+                  ? connectionBackend
                   : sceneWrite
                     ? sceneWrite.wrap(backend)
                     : backend,
