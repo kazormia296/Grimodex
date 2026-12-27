@@ -20,6 +20,7 @@ import {
   plainTextExcerpt,
 } from "./searchHelpers.js";
 import { treeNodes } from "../db/schema.js";
+import snippetSearchCases from "./snippetSearchCases.json" with { type: "json" };
 
 interface Captured {
   readonly sql: string;
@@ -301,6 +302,8 @@ describe("search_snippets", () => {
     ["老魔術師", 10, 10],
     ["老魔術師", 49, 2],
     ["老魔", 49, 2],
+    ["老魔術師", 50, 2],
+    ["老魔", 50, 2],
   ])(
     "確かめなかった候補が無い時は注記を付けない: %s 候補 %i 件",
     async (query, candidates, visible) => {
@@ -312,8 +315,6 @@ describe("search_snippets", () => {
   it.each([
     ["老魔術師", 50, 50],
     ["老魔", 50, 50],
-    ["老魔術師", 50, 2],
-    ["老魔", 50, 2],
   ])(
     "確かめなかった候補があり得る時は注記を付ける: %s 候補 %i 件",
     async (query, candidates, visible) => {
@@ -458,30 +459,62 @@ describe("search_snippets", () => {
     },
   );
 
-  it.each([
-    ["旧_", true],
-    ["_札", true],
-    ["旧%", true],
-    ["%札", true],
-    ["闇_", false],
-    ["\\_", false],
-  ] as const)(
-    "非表示の言及だけを含む候補を LIKE で照合する: %s",
-    async (query, matches) => {
-      const raw =
-        '<p><span data-type="mention" data-id="h" data-label="旧名札">@旧名札</span></p>';
+  it.each(snippetSearchCases as [string, string, string, boolean][])(
+    "言及 %s を除いた題・タグ・本文だけを照合する: %s / %s",
+    async (label, query, visible, matches) => {
+      const span = `<span data-type="mention" data-id="h" data-label="${label}">@${label}</span>`;
+      const rows = [
+        ["title", `題${visible}`, null, `<p>${span}</p>`],
+        ["tag", "題", JSON.stringify([{ name: visible }]), `<p>${span}</p>`],
+        ["body", "題", null, `<p>${span}${visible}</p>`],
+      ];
       const { executors } = makeCtx({
-        answers: { snippets: [["sn", "題", null, raw]] },
+        fts: async () => rows.map(([id]) => ({ sourceType: "snippet", id })),
+        answers: { snippets: rows },
       });
-      // SQL で候補にならない語も渡して、後段の照合だけを確かめる。
       const result = await executors.search_snippets({ query });
-      expect(result.content).toEqual(
-        matches ? [] : [{ id: "sn", title: "題", tags: [], preview: "" }],
+      expect(result.content).toMatchObject(
+        matches ? [{ id: "title" }, { id: "tag" }, { id: "body" }] : [],
       );
     },
   );
 
-  it("候補を可視文字、非表示語の先頭4字、FTS差分の順で照合する", async () => {
+  it("LIKE は言及だけに当たる50件を越えて見える行を順に返す", async () => {
+    const sqlite = new DatabaseSync(":memory:");
+    try {
+      sqlite.exec(`CREATE TABLE snippets (
+        id TEXT PRIMARY KEY, project_id TEXT, title TEXT, tags_cache TEXT, content TEXT
+      )`);
+      const insert = sqlite.prepare(
+        "INSERT INTO snippets VALUES (?, 'p1', '題', NULL, ?)",
+      );
+      for (const label of ["旧名札".repeat(10), "別"]) {
+        sqlite.exec("DELETE FROM snippets");
+        const span = `<span data-type="mention" data-id="h" data-label="${label}">@${label}</span>`;
+        for (let i = 0; i < 55; i++) insert.run(`m${i}`, `<p>${span}</p>`);
+        insert.run("first", `<p>旧${span}名</p>`);
+        insert.run("second", "旧名");
+        const { executors } = makeCtx({
+          read: async (sql, params) => ({
+            rows: sqlite
+              .prepare(sql)
+              .all(...(params as SQLInputValue[]))
+              .map(Object.values),
+          }),
+        });
+        const result = await executors.search_snippets({ query: "旧名" });
+        expect(result.content).toMatchObject([
+          { id: "first" },
+          { id: "second" },
+        ]);
+        expect(result.summary).toBe("2 snippets found");
+      }
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("言及を含む候補だけを見える文字で絞り、言及のない語幹一致は残す", async () => {
     const rows = [
       [
         "private",
@@ -528,11 +561,11 @@ describe("search_snippets", () => {
       fts: async () => [{ sourceType: "snippet", id: "cut" }],
       answers: {
         snippets: [
-          ["cut", "題", null, '<p>KEY<span data-type = "mention" data-id="k_y'],
+          ["cut", "題", null, '<p>KEY<span data-type = "mention" data-id="x_y'],
         ],
       },
     });
-    expect((await executors.search_snippets({ query: "k_y" })).content).toEqual(
+    expect((await executors.search_snippets({ query: "x_y" })).content).toEqual(
       [],
     );
     const visible = await executors.search_snippets({ query: "KEY" });
@@ -551,7 +584,7 @@ describe("search_snippets", () => {
     expect(result.summary).toBe("1 snippets found");
   });
 
-  it("切れた言及の属性も除き、FTS の _ は文字として照合する", async () => {
+  it("切れた言及の属性を除いた本文で FTS 候補にも _ を適用する", async () => {
     const { executors } = makeCtx({
       fts: async () => [{ sourceType: "snippet", id: "s1" }],
       answers: {
@@ -561,8 +594,8 @@ describe("search_snippets", () => {
       },
     });
     const result = await executors.search_snippets({ query: "k_y" });
-    expect(result.content).toEqual([]);
-    expect(result.summary).toBe("0 snippets found");
+    expect(result.content).toMatchObject([{ id: "s1", preview: "KEY" }]);
+    expect(result.summary).toBe("1 snippets found");
   });
 
   it.each(["旧名札 key", "旧名 k_y"])(
@@ -672,14 +705,14 @@ describe("search_snippets", () => {
     expect(result.summary).toBe("2 snippets found");
   });
 
-  it("a short token goes to LIKE-OR over title, content and tags (50 candidates, no fts)", async () => {
+  it("a short token goes to LIKE-OR over title, content and tags plus mention candidates (no early limit)", async () => {
     const { executors, fts, captured } = makeCtx();
     await executors.search_snippets({ query: "魔法 描写" });
     expect(fts).not.toHaveBeenCalled();
     expect(captured[0]!.params).toEqual([
       "p1",
       ...["魔法", "描写"].flatMap((t) => [`%${t}%`, `%${t}%`, `%${t}%`]),
-      50,
+      "%<span%mention%",
     ]);
   });
 

@@ -1,10 +1,9 @@
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull, like, or } from "drizzle-orm";
 
 import type { CoreReadContext } from "../../mastraRead/ports.js";
 import { snippets, treeNodes } from "../db/schema.js";
 import { codepointLength, tokenizeFtsQuery } from "../lib/fts.js";
 import { isStoredBodyHtml } from "../lib/storedBodyText.js";
-import { mentionSearchSecrets } from "../lib/codexMentionSpans.js";
 import { requireCoreProjectId } from "./readContext.js";
 import {
   buildLikeOrCondition,
@@ -15,6 +14,7 @@ import {
   plainTextExcerpt,
   readMentionText,
   snippetBodyExcerpt,
+  snippetSearchText,
 } from "./searchHelpers.js";
 import type { CoreToolResult } from "./toolResult.js";
 
@@ -39,7 +39,7 @@ import type { CoreToolResult } from "./toolResult.js";
  * its limit), so the top ten it answers are already live ones.
  */
 const SEARCH_SCENES_LIMIT = 10;
-/** Native FTS は最大50件。LIKE も同じ範囲を調べ、文字化の後に10件まで返す。 */
+/** Native FTS は言及を除いて照合した後に最大50件を返す。 */
 const SNIPPET_CANDIDATE_LIMIT = 50;
 const SEARCH_SNIPPETS_LIMIT = 10;
 const SNIPPET_SEARCH_LIMIT_NOTE =
@@ -186,7 +186,6 @@ export async function searchSnippets(
     tagsCache: string | null;
     content: string;
   }>;
-  let atCandidateLimit: boolean;
   if (allTrigramFriendly) {
     const hitIds = ftsHitIds(
       await ctx.native.fts({
@@ -197,7 +196,6 @@ export async function searchSnippets(
       }),
       "snippet",
     );
-    atCandidateLimit = hitIds.length >= SNIPPET_CANDIDATE_LIMIT;
     if (hitIds.length === 0) {
       rows = [];
     } else {
@@ -231,62 +229,62 @@ export async function searchSnippets(
       .where(
         and(
           eq(snippets.projectId, projectId),
-          buildLikeOrCondition(tokens.length > 0 ? tokens : [query], [
-            snippets.title,
-            snippets.content,
-            snippets.tagsCache,
-          ]),
+          or(
+            buildLikeOrCondition(tokens, [
+              snippets.title,
+              snippets.content,
+              snippets.tagsCache,
+            ]),
+            // 言及を除いて初めて隣り合う文字も調べる。
+            like(snippets.content, "%<span%mention%"),
+          ),
         ),
-      )
-      .limit(SNIPPET_CANDIDATE_LIMIT);
-    atCandidateLimit = rows.length >= SNIPPET_CANDIDATE_LIMIT;
+      );
   }
 
+  const matches = (text: string) =>
+    tokens.some((token) =>
+      likeContains(text, token, codepointLength(token) >= 3),
+    );
+  const selected = [];
+  for (const { id, title, tagsCache, content: body } of rows) {
+    const text = snippetSearchText(body);
+    const tags = parseTagsCacheNames(tagsCache);
+    if (text !== null) {
+      if (!matches(title) && !tags.some(matches) && !matches(text)) continue;
+    } else if (
+      !allTrigramFriendly &&
+      !tokens.some((token) =>
+        [title, body, tagsCache ?? ""].some((field) =>
+          likeContains(field, token),
+        ),
+      )
+    ) {
+      // 広げた候補のうち、言及でなければ元の LIKE 条件だけを使う。
+      continue;
+    }
+    selected.push({ id, title, tags, body });
+    if (selected.length > SEARCH_SNIPPETS_LIMIT) break;
+  }
+  const page = selected.slice(0, SEARCH_SNIPPETS_LIMIT);
   const mentionText = await readMentionText(
     ctx,
     projectId,
-    rows.map((row) => row.content).filter(isStoredBodyHtml),
+    page.map((row) => row.body).filter(isStoredBodyHtml),
   );
-  const matches = (text: string) => {
-    if (!allTrigramFriendly)
-      return tokens.some((token) => likeContains(text, token));
-    const folded = text.toLowerCase();
-    return tokens.some((token) => folded.includes(token.toLowerCase()));
-  };
-  const hiddenMatches = (body: string) =>
-    mentionSearchSecrets(body).some((secret) =>
-      tokens.some((token) => {
-        const foldedSecret = secret.toLowerCase();
-        const foldedToken = token.toLowerCase();
-        const prefix = [...foldedToken].slice(0, 4).join("");
-        return (
-          likeContains(secret, token) ||
-          (prefix.length >= 4 && foldedSecret.includes(prefix))
-        );
-      }),
-    );
-  const content = [];
-  let checked = 0;
-  for (const { id, title, tagsCache, content: body } of rows) {
-    checked += 1;
-    const tags = parseTagsCacheNames(tagsCache);
-    let visibleMatch = matches(title) || tags.some(matches);
-    const preview = snippetBodyExcerpt(body, tokens, mentionText, (text) => {
-      visibleMatch ||= matches(text);
-      return true;
-    });
-    if (preview === null || (!visibleMatch && hiddenMatches(body))) continue;
-    content.push({ id, title, tags, preview });
-    if (content.length === SEARCH_SNIPPETS_LIMIT) break;
-  }
+  const content = page.map(({ id, title, tags, body }) => ({
+    id,
+    title,
+    tags,
+    preview: snippetBodyExcerpt(body, tokens, mentionText),
+  }));
   const json = JSON.stringify(content);
   return {
     name: "search_snippets",
     content,
-    // 返す件数で打ち切って行が残った時と、取得が上限に届いた時。
     summary: snippetSearchSummary(
       content.length,
-      checked < rows.length || atCandidateLimit,
+      selected.length > page.length,
     ),
     tokensUsed: ctx.countTokens(json),
   };
