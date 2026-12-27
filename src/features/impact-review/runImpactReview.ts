@@ -771,8 +771,17 @@ export async function runImpactReview(
   );
 
   if (scenes.length === 0) {
+    if (archivedSceneIds.size > 0 || excludedArchivedSceneIds.size > 0) {
+      return {
+        status: "no-candidates",
+        changeCount: changes.length,
+        changeSummary,
+        candidateSceneCount: 0,
+      };
+    }
+    const advanced = await advanceBaselineIfInputsCurrent([]);
     return {
-      status: "no-candidates",
+      status: advanced ? "no-candidates" : "source-changed",
       changeCount: changes.length,
       changeSummary,
       candidateSceneCount: 0,

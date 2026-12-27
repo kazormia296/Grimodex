@@ -108,8 +108,19 @@ async function arrange(phase = false) {
       id: crypto.randomUUID(),
       entryId,
       label: "後編",
+      anchorNodeId: "scene-1",
     });
     await usePhaseStore.getState().loadPhasesForEntry(entryId);
+    usePhaseStore.setState({
+      sceneTimeIndex: {
+        readingOrder: new Map([["scene-1", 0]]),
+        explicitStoryOrder: new Map(),
+        inheritedStoryOrder: new Map(),
+        liveSceneCount: 1,
+        scheduledSceneCount: 0,
+        revision: 1,
+      },
+    });
     await usePhaseStore
       .getState()
       .upsertDetailOverride(row.id, id, value, { throwOnConflict: true });
@@ -256,8 +267,10 @@ it("時期の欄でも、今の値と違う基準の値を比べない", async (
   const { entryId, id, name } = await arrange(true);
   const definitionId = await changeKind(entryId, name);
   await setPhaseDetail(entryId, definitionId, "new-value");
-  expect((await runImpactReview(entryId)).status).toBe("no-candidates");
-  expect(start).not.toHaveBeenCalled();
+  expect((await runImpactReview(entryId)).status).toBe("started");
+  expect(payload().changes).toEqual([
+    { field: "phase_detail", name, phase: "後編", old: "", new: "new-value" },
+  ]);
   expect(JSON.stringify(start.mock.calls)).not.toContain(value);
   for (const [, , query] of narrow.mock.calls)
     expect(query).not.toContain(value);
@@ -383,8 +396,16 @@ it("種類を変えていない項目の時期詳細は、旧値を通常どお�
     includeInContext: 1,
   });
   await setPhaseDetail(entryId, id, "phase-after");
-  expect((await runImpactReview(entryId)).status).toBe("no-candidates");
-  expect(start).not.toHaveBeenCalled();
+  expect((await runImpactReview(entryId)).status).toBe("started");
+  expect(payload().changes).toEqual([
+    {
+      field: "phase_detail",
+      name,
+      phase: "後編",
+      old: value,
+      new: "phase-after",
+    },
+  ]);
 });
 
 it("実行中に関係ない欄を変えても送り直さない", async () => {
@@ -580,15 +601,24 @@ it("番号の無い基準の変更値を旧値にしない", async () => {
 });
 
 it("番号の無い基準の時期の欄の変更を拾い、旧値は空にする", async () => {
-  const { entryId, id, saved } = await arrange(true);
+  const { entryId, id, name, saved } = await arrange(true);
   await saveBaseline(projectId, entryId, withoutIds(saved));
   await setPhaseDetail(entryId, id, "phase-after");
   expect(await readImpactPending(entryId)).toEqual({
     state: "pending",
     changeCount: 1,
   });
-  expect((await runImpactReview(entryId)).status).toBe("no-candidates");
-  expect(start).not.toHaveBeenCalled();
+  expect((await runImpactReview(entryId)).status).toBe("started");
+  expect(payload().changes).toEqual([
+    {
+      field: "phase_detail",
+      name,
+      phase: "後編",
+      old: "",
+      new: "phase-after",
+    },
+  ]);
+  expectNotSent(value);
 });
 
 it.each([false, true])(
@@ -713,8 +743,17 @@ it("改名した時期の欄は今の欄名で比べる", async () => {
   const currentName = `名称-${crypto.randomUUID()}`;
   await update({ name: currentName });
   await setPhaseDetail(entryId, id, "phase-after");
-  expect((await runImpactReview(entryId)).status).toBe("no-candidates");
-  expect(start).not.toHaveBeenCalled();
+  expect((await runImpactReview(entryId)).status).toBe("started");
+  expect(payload().changes).toEqual([
+    {
+      field: "phase_detail",
+      name: currentName,
+      phase: "後編",
+      old: value,
+      new: "phase-after",
+    },
+  ]);
+  expectNotSent(id);
 });
 
 it("欄名だけを変えても差分にしない", async () => {

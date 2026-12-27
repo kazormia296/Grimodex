@@ -495,9 +495,67 @@ describe("runImpactReview", () => {
 
       expect(result.status).toBe("no-candidates");
       expect(runPostEffectMulti).not.toHaveBeenCalled();
-      expect(saveBaseline).not.toHaveBeenCalled();
+      expect(saveBaseline).toHaveBeenCalled();
     },
   );
+
+  it("does not send a phase change when its starting scene is missing", async () => {
+    const phase = {
+      id: "null-anchor",
+      entryId: "e1",
+      anchorNodeId: null,
+      summaryOverride: null,
+      contentOverride: "new value without a starting scene",
+      createdAt: "2026-01-01T00:00:00Z",
+    } as CodexEntryPhase;
+    usePhaseStore.setState({
+      phasesByEntry: { e1: [phase] },
+      sceneTimeIndex: {
+        readingOrder: new Map([["s1", 0]]),
+        explicitStoryOrder: new Map(),
+        inheritedStoryOrder: new Map(),
+        liveSceneCount: 1,
+        scheduledSceneCount: 0,
+        revision: 1,
+      },
+    });
+    vi.mocked(buildCodexSnapshot).mockResolvedValue({
+      ...built,
+      snapshot: {
+        ...snap,
+        phases: [
+          {
+            phaseId: phase.id,
+            label: phase.id,
+            summary: null,
+            contentPlain: phase.contentOverride,
+            details: [],
+          },
+        ],
+      },
+    });
+    vi.mocked(getBaseline).mockResolvedValue({
+      ...snap,
+      phases: [
+        {
+          phaseId: phase.id,
+          label: phase.id,
+          summary: null,
+          contentPlain: "old value",
+          details: [],
+        },
+      ],
+    });
+    vi.mocked(narrowCandidateScenes).mockResolvedValue([
+      { sceneId: "s1", score: 1, matchedBy: ["dense"] },
+    ]);
+
+    const result = await runImpactReview("e1");
+
+    expect(result.status).toBe("no-candidates");
+    expect(runPostEffectMulti).not.toHaveBeenCalled();
+    expect(saveBaseline).toHaveBeenCalled();
+  });
 
   it("keeps sending a change for a deleted phase", async () => {
     vi.mocked(buildCodexSnapshot).mockResolvedValue({
@@ -597,6 +655,42 @@ describe("runImpactReview", () => {
       undefined,
       sourceRevision,
     );
+  });
+
+  it("advances baseline when candidates yield no live scenes", async () => {
+    vi.mocked(getBaseline).mockResolvedValue({
+      ...snap,
+      details: [{ name: "年齢", value: "12", fieldType: "text" }],
+    });
+    vi.mocked(narrowCandidateScenes).mockResolvedValue([
+      { sceneId: "s1", score: 1, matchedBy: ["dense"] },
+    ]);
+    dbWhere.mockResolvedValue([]);
+
+    const result = await runImpactReview("e1");
+
+    expect(result.status).toBe("no-candidates");
+    expect(saveBaseline).toHaveBeenCalled();
+    expect(runPostEffectMulti).not.toHaveBeenCalled();
+  });
+
+  it("does not advance baseline when zero live scenes include archived candidates", async () => {
+    vi.mocked(getBaseline).mockResolvedValue({
+      ...snap,
+      details: [{ name: "年齢", value: "12", fieldType: "text" }],
+    });
+    vi.mocked(narrowCandidateScenes).mockResolvedValue([
+      { sceneId: "s1", score: 1, matchedBy: ["dense"] },
+    ]);
+    dbWhere
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ id: "s1", content: "{}" }]);
+
+    const result = await runImpactReview("e1");
+
+    expect(result.status).toBe("no-candidates");
+    expect(saveBaseline).not.toHaveBeenCalled();
+    expect(runPostEffectMulti).not.toHaveBeenCalled();
   });
 
   it("passes the changed entry id so narrowing can load semantic-linked scenes", async () => {
