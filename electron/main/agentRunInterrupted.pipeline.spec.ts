@@ -636,6 +636,47 @@ describe("実 Native と main IPC での中断回の保存と破棄", () => {
     );
   });
 
+  it("保存した依頼文は確認後も会話に残る", async () => {
+    const { invoke, scope, runId, notification } = await startRun();
+    const { chatSessionId } = scope;
+    await saveUserMessage(invoke, chatSessionId);
+    await saveAssistantMessage(invoke, chatSessionId, "調べます。");
+    await expect(
+      invoke(AGENT_RUN_NOTIFY_COMMAND, {
+        ...notification,
+        event: "closed",
+        word: "project_switch",
+      } satisfies AgentRunNotifyRequest),
+    ).resolves.toEqual(ok({ status: "recorded" }));
+
+    await expect(invoke(interruptedStatus, scope)).resolves.toMatchObject(
+      ok({
+        status: "found",
+        runId,
+        version: 1,
+        phase: "saved_pending_discard",
+        userMessageComplete: true,
+      }),
+    );
+    await expect(
+      invoke(closeAfterPreserve, {
+        ...scope,
+        runId,
+        expectedVersion: 1,
+        operationId,
+      }),
+    ).resolves.toEqual(ok({ status: "discarded" }));
+    await expect(
+      invoke("db_execute", {
+        sql: "SELECT id, content FROM chat_messages WHERE id = ?",
+        params: [userMessage.id],
+        method: "all",
+      }),
+    ).resolves.toEqual(
+      ok({ rows: [{ id: userMessage.id, content: userMessage.content }] }),
+    );
+  });
+
   it("記録の旗を閉じると中断回の3つの IPC が not_recording を返す", async () => {
     const { invoke, scope, runId } = await openFixture(false);
     const target = { ...scope, runId, expectedVersion: 1 };
