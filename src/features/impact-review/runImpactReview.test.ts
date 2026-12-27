@@ -239,21 +239,17 @@ describe("runImpactReview", () => {
     expect(resolvedIds("s1")).toEqual(["p1"]);
     expect(resolvedIds("s2")).toEqual(["p1", "p2"]);
     expect(
-      payloadByScene.get("s1")?.changes.map((change) => [
-        change.phase,
-        change.field,
-        change.new,
-      ]),
+      payloadByScene
+        .get("s1")
+        ?.changes.map((change) => [change.phase, change.field, change.new]),
     ).toEqual([
       ["前段階", "phase_summary", "前段階の要約"],
       ["前段階", "phase_content", "前段階の変更"],
     ]);
     expect(
-      payloadByScene.get("s2")?.changes.map((change) => [
-        change.phase,
-        change.field,
-        change.new,
-      ]),
+      payloadByScene
+        .get("s2")
+        ?.changes.map((change) => [change.phase, change.field, change.new]),
     ).toEqual([
       ["前段階", "phase_summary", "前段階の要約"],
       ["後段階", "phase_content", "後の変更"],
@@ -420,7 +416,10 @@ describe("runImpactReview", () => {
   });
 
   it("sends a basic summary change to scenes with no phase summary override", async () => {
-    vi.mocked(getBaseline).mockResolvedValue({ ...snap, summary: "以前の基本概要" });
+    vi.mocked(getBaseline).mockResolvedValue({
+      ...snap,
+      summary: "以前の基本概要",
+    });
     vi.mocked(narrowCandidateScenes).mockResolvedValue([
       { sceneId: "s1", score: 1, matchedBy: ["dense"] },
     ]);
@@ -429,7 +428,8 @@ describe("runImpactReview", () => {
 
     expect(result.status).toBe("started");
     const payload = JSON.parse(
-      vi.mocked(runPostEffectMulti).mock.calls[0][0].scenes[0].codex_payload_json,
+      vi.mocked(runPostEffectMulti).mock.calls[0][0].scenes[0]
+        .codex_payload_json,
     );
     expect(payload.changes).toContainEqual({
       field: "summary",
