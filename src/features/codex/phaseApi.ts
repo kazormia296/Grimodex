@@ -377,22 +377,18 @@ async function updatePhaseWrite(
     "contextModeOverride",
   );
   let current = await getPhase(id);
-  if (!current) return undefined;
-  token.entryId = current.entryId;
-  const projectId = (
-    await db
-      .select({ projectId: codexEntries.projectId })
-      .from(codexEntries)
-      .where(eq(codexEntries.id, current.entryId))
-      .limit(1)
-  )[0]?.projectId;
-  if (!projectId) return undefined;
+  const projectId =
+    (current && (await resolveEntryProjectId(current.entryId))) ??
+    (opts.replay ? getCurrentProjectId() : undefined);
+  if (!projectId || (!current && !opts.replay)) return undefined;
+  if (current) token.entryId = current.entryId;
   const outcome = await runOrdinaryTimelapseMutation(
     projectId,
     async () => {
       if (data.contentOverride !== undefined) {
         current = await getPhase(id);
-        if (!current) return undefined;
+        if (!current && !opts.replay) return undefined;
+        if (current) token.entryId = current.entryId;
       }
       const nextContextMode = data.contextModeOverride;
       if (current && changesContextMode && !isAiVisibleMode(nextContextMode)) {
@@ -416,7 +412,7 @@ async function updatePhaseWrite(
               : createCanonicalWriteContext()),
             surface: "manual",
             phaseId: id,
-            baseVersion: opts.baseVersion,
+            baseVersion: current ? opts.baseVersion : -1,
             ...(data.label !== undefined ? { label: data.label } : {}),
             ...(data.anchorNodeId !== undefined
               ? { anchorNodeId: data.anchorNodeId }
@@ -453,7 +449,10 @@ async function updatePhaseWrite(
           );
         }
       }
-      if (!updated) return undefined;
+      if (!updated) {
+        if (opts.replay) throw new PhaseVersionConflictError(id);
+        return undefined;
+      }
       if (changesContextMode && isAiVisibleMode(nextContextMode)) {
         // Post-write failure remains fail-closed: Impact will keep redacting.
         await markImpactBaselinePhaseVisible(updated.entryId, id).catch(

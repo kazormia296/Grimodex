@@ -109,10 +109,9 @@ beforeEach(() => {
         throw new Error("Phase version conflict");
       state.version++;
       const next = (
-        payload.detailOverrides as {
-          definitionId: string;
-          value: string | null;
-        }[]
+        (payload.detailOverrides as
+          | { definitionId: string; value: string | null }[]
+          | undefined) ?? []
       ).find((row) => row.definitionId === "field");
       state.value = next?.value;
       state.receiptCount++;
@@ -279,5 +278,79 @@ describe("独自項目の履歴来歴", () => {
     finishWrite();
     await pending;
     expect(useGlobalHistoryStore.getState().past).toHaveLength(0);
+  });
+
+  it.each(["REPLAY_SUPERSEDED_BY_RESTORE", "Phase version conflict"])(
+    "段が無い再生の拒否 %s は行を作らず版 -1 を送る",
+    async (message) => {
+      state.reads.push([]);
+      state.fail = new Error(message);
+      const result = await phaseApi
+        .updatePhase(
+          "phase-1",
+          { label: "restored" },
+          {
+            baseVersion: 3,
+            replay: { origin: "undo", originalTransactionId: "root" },
+          },
+        )
+        .catch((error: unknown) => error);
+      expect(state.writes).toEqual([
+        expect.objectContaining({ baseVersion: -1, origin: "undo" }),
+      ]);
+      expect(invoke).toHaveBeenCalledOnce();
+      if (message.includes("conflict")) {
+        expect(result).toBeInstanceOf(PhaseVersionConflictError);
+      } else {
+        expect(result).toMatchObject({ message });
+      }
+    },
+  );
+
+  it("再生の書込み後に行が無ければ競合として返す", async () => {
+    state.reads.push([]);
+    state.reads.push([]);
+    await expect(
+      phaseApi.updatePhase(
+        "phase-1",
+        { label: "restored" },
+        {
+          baseVersion: 3,
+          replay: { origin: "redo", originalTransactionId: "root" },
+        },
+      ),
+    ).rejects.toBeInstanceOf(PhaseVersionConflictError);
+    expect(state.writes[0]?.baseVersion).toBe(-1);
+  });
+
+  it("本文待ちの後に行が無くても再生を送る", async () => {
+    state.reads.push([phase(3)]);
+    state.reads.push([{ projectId: "project-1" }]);
+    state.reads.push([]);
+    state.reads.push([]);
+    await expect(
+      phaseApi.updatePhase(
+        "phase-1",
+        { contentOverride: "restored body" },
+        {
+          baseVersion: 3,
+          replay: { origin: "undo", originalTransactionId: "root" },
+        },
+      ),
+    ).rejects.toBeInstanceOf(PhaseVersionConflictError);
+    expect(state.writes[0]?.baseVersion).toBe(-1);
+    expect(invoke).toHaveBeenCalledOnce();
+  });
+
+  it("通常の更新は行が無ければ書かない", async () => {
+    state.reads.push([]);
+    await expect(
+      phaseApi.updatePhase(
+        "phase-1",
+        { label: "ordinary" },
+        { baseVersion: 3 },
+      ),
+    ).resolves.toBeUndefined();
+    expect(invoke).not.toHaveBeenCalled();
   });
 });
