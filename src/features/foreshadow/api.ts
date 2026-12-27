@@ -128,10 +128,6 @@ export function foreshadowMutationIdentity(
 /** Max chars of a scene-prefix excerpt used when `foreshadows.notes` is empty. */
 const SETUP_EXCERPT_FALLBACK_MAX_CHARS = 200;
 
-function getForeshadowCustomInstruction(): string {
-  return useSettingsStore.getState().get("aiPrompt.custom.foreshadow", "");
-}
-
 /**
  * ネイティブ backend（Tauri / Electron）で走っているか。true なら invoke が
  * ネイティブコマンドへルートし、false（ブラウザ/テスト）だけ renderer 直
@@ -1303,6 +1299,8 @@ function isValidCandidate(candidate: unknown): candidate is ProposedSetup {
   );
 }
 
+const loadPromptInputs = () => import("./aiPromptInputs");
+
 export async function proposePastSetups(
   req: ProposeRequest,
 ): Promise<ProposedSetup[]> {
@@ -1318,28 +1316,10 @@ export async function proposePastSetups(
   const _lang = _project?.language ?? "ja";
   if (englishPromptsPending(_lang)) await ensurePromptsForLanguage(_lang);
 
-  const sceneSummary = req.pastScenes
-    .slice(0, 30)
-    .map(
-      (scene) =>
-        `- sceneId=${scene.sceneId}, title=${scene.title}, order=${scene.orderIndex}\n  excerpt: ${scene.excerpt}`,
-    )
-    .join("\n");
-  const codexSummary = req.relatedCodex
-    .slice(0, 20)
-    .map((entry) => `- ${entry.name}: ${entry.summary}`)
-    .join("\n");
-
+  const { proposalInput } = await loadPromptInputs();
   const prompt = getPromptCatalog(
     _lang,
-  ).foreshadow.buildProposePastSetupsPrompt({
-    intent: req.intent,
-    payoffSceneId: req.payoffSceneId,
-    payoffExcerpt: req.payoffExcerpt,
-    sceneSummary,
-    codexSummary,
-    customInstruction: getForeshadowCustomInstruction(),
-  });
+  ).foreshadow.buildProposePastSetupsPrompt(await proposalInput(req));
 
   const ovPropose = resolveRoleSendOverride("foreshadow_propose_past_setups");
   const response = await sendChatMessageWithThinking(
@@ -1394,13 +1374,10 @@ export async function evaluateSetupStrength(
   }
   if (englishPromptsPending(_project?.language ?? "ja"))
     await ensurePromptsForLanguage(_project?.language ?? "ja");
+  const { strengthInput } = await loadPromptInputs();
   const prompt = getPromptCatalog(
     _project?.language ?? "ja",
-  ).foreshadow.buildEvaluateSetupStrengthPrompt({
-    foreshadowIntent: req.foreshadowIntent,
-    setupExcerpt: req.setupExcerpt,
-    customInstruction: getForeshadowCustomInstruction(),
-  });
+  ).foreshadow.buildEvaluateSetupStrengthPrompt(await strengthInput(req));
 
   const ovEval = resolveRoleSendOverride("foreshadow_evaluate_setup_strength");
   const response = await sendChatMessageWithThinking(
@@ -1490,36 +1467,10 @@ export async function auditChapter(
   const nonEmptyScenes = req.scenes.filter((s) => s.bodyText.trim().length > 0);
   if (nonEmptyScenes.length === 0) return [];
 
-  const sceneTexts = nonEmptyScenes
-    .map(
-      (s) =>
-        `--- sceneId=${s.sceneId}, title=${s.title}, order=${s.orderIndex} ---\n${s.bodyText}`,
-    )
-    .join("\n\n");
-
-  const existingList =
-    req.existingForeshadows.length > 0
-      ? req.existingForeshadows
-          .map(
-            (f) =>
-              `- id=${f.id}, title=${f.title}, intent=${f.intent ?? "(未設定)"}`,
-          )
-          .join("\n")
-      : "(なし)";
-
-  const codexList =
-    req.relatedCodex.length > 0
-      ? req.relatedCodex.map((e) => `- ${e.name}: ${e.summary}`).join("\n")
-      : "(なし)";
-
+  const { auditInput } = await loadPromptInputs();
   const prompt = getPromptCatalog(
     _auditLang,
-  ).foreshadow.buildAuditChapterPrompt({
-    existingList,
-    codexList,
-    sceneTexts,
-    customInstruction: getForeshadowCustomInstruction(),
-  });
+  ).foreshadow.buildAuditChapterPrompt(await auditInput(req, nonEmptyScenes));
 
   const ovAudit = resolveRoleSendOverride("foreshadow_audit_chapter");
   const response = await sendChatMessageWithThinking(

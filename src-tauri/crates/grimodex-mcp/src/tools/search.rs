@@ -50,3 +50,30 @@ pub async fn search_project(
         rmcp::model::ContentBlock::text(json),
     ]))
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn search_project_rejects_ui_scopes() {
+    let server = GrimodexServer::new(
+        rusqlite::Connection::open_in_memory().unwrap(),
+        "p".into(),
+        false,
+        true,
+        "search".into(),
+        grimodex_core::policy::ParsedAiPolicy::missing().toggles,
+    );
+    for scope in ["snippets_ui", "all_ui"] {
+        let error = search_project(
+            &server,
+            SearchProjectParams {
+                query: "needle".into(),
+                scope: Some(scope.into()),
+                limit: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(error.message.contains(scope));
+    }
+}
