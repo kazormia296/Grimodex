@@ -250,6 +250,7 @@ async function patchPhaseFields(input: {
   baseVersion: number;
   detailOverrides: phaseApi.PatchPhaseAggregateInput["detailOverrides"];
   preexistingDraft?: boolean;
+  replay?: phaseApi.PatchPhaseAggregateInput["replay"];
 }): Promise<phaseApi.PatchPhaseAggregateResult> {
   const result = await phaseApi.patchPhaseAggregate(input);
   const documentKey = {
@@ -288,12 +289,64 @@ function notifyPhaseDocumentWrite(
  * undefined は上書きなし（継承）で、null や空文字の行とは別。前提が違うか、書く前に版が
  * 進んでいれば衝突を投げ、段は履歴から外れる。他の失敗は今までどおり段を進める。
  */
+function recordDetailOverrideHistory(input: {
+  phaseId: string;
+  definitionId: string;
+  beforeValue: string | null | undefined;
+  afterValue: string | null | undefined;
+  entryId: string | undefined;
+  projectEpoch: number;
+  baseVersion: number;
+  result: phaseApi.PatchPhaseAggregateResult;
+  label: string;
+  operation: string;
+}): void {
+  if (useGlobalHistoryStore.getState().isReplaying) return;
+  const originalTransactionId = getNativeMutationMetadata(
+    input.result,
+  )?.maintenanceTransactionId;
+  if (!originalTransactionId) {
+    debugLog.error(
+      "PhaseStore",
+      input.operation,
+      "Missing native mutation receipt",
+    );
+    return;
+  }
+  trackRecordedFieldWrite(input.phaseId, input.baseVersion);
+  const step = {
+    phaseId: input.phaseId,
+    definitionId: input.definitionId,
+    entryId: input.entryId,
+    projectEpoch: input.projectEpoch,
+    originalTransactionId,
+  };
+  useGlobalHistoryStore.getState().push({
+    kind: "phase",
+    label: input.label,
+    undo: () =>
+      replayDetailOverride(
+        { ...step, origin: "undo" },
+        input.afterValue,
+        input.beforeValue,
+      ),
+    redo: () =>
+      replayDetailOverride(
+        { ...step, origin: "redo" },
+        input.beforeValue,
+        input.afterValue,
+      ),
+  });
+}
+
 async function replayDetailOverride(
   step: {
     phaseId: string;
     definitionId: string;
     entryId: string | undefined;
     projectEpoch: number;
+    originalTransactionId: string;
+    origin: "undo" | "redo";
   },
   expected: string | null | undefined,
   target: string | null | undefined,
@@ -306,9 +359,10 @@ async function replayDetailOverride(
     const phase = await phaseApi.getPhase(phaseId);
     const rows = await phaseApi.listDetailOverridesByPhaseIds([phaseId]);
     const row = rows.find((r) => r.definitionId === definitionId);
-    if (!phase || (row ? (row.value ?? null) : undefined) !== expected) {
-      throw new PhaseVersionConflictError(phaseId);
-    }
+    const baseVersion =
+      phase && (row ? (row.value ?? null) : undefined) === expected
+        ? phase.version
+        : -1;
     const next = rows
       .filter((r) => r.definitionId !== definitionId)
       .map((r) => ({ definitionId: r.definitionId, value: r.value ?? null }));
@@ -317,10 +371,14 @@ async function replayDetailOverride(
     invalidatePhaseEntryLoads(entryId);
     const patched = await patchPhaseFields({
       phaseId,
-      baseVersion: phase.version,
+      baseVersion,
       detailOverrides: next,
+      replay: {
+        origin: step.origin,
+        originalTransactionId: step.originalTransactionId,
+      },
     });
-    trackRecordedFieldWrite(phaseId, phase.version);
+    if (phase) trackRecordedFieldWrite(phaseId, phase.version);
     if (stale()) return;
     invalidatePhaseEntryLoads(entryId);
     usePhaseStore.setState((state) => ({
@@ -338,7 +396,11 @@ async function replayDetailOverride(
       },
     }));
   } catch (error) {
-    if (error instanceof PhaseVersionConflictError) throw error;
+    if (
+      error instanceof PhaseVersionConflictError ||
+      /REPLAY_SUPERSEDED_BY_RESTORE|Change Feed lineage/.test(String(error))
+    )
+      throw error;
     debugLog.error("PhaseStore", "replayDetailOverride", errorDetail(error));
   }
 }
@@ -1290,22 +1352,17 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
       };
     });
 
-    if (useGlobalHistoryStore.getState().isReplaying) return;
-    trackRecordedFieldWrite(phaseId, loadedVersion);
-
-    const cap = {
+    recordDetailOverrideHistory({
       phaseId,
       definitionId,
       beforeValue,
       afterValue: value,
       entryId,
       projectEpoch: epoch,
-    };
-    useGlobalHistoryStore.getState().push({
-      kind: "phase",
+      baseVersion: loadedVersion,
+      result,
       label: i18next.t("phase.history.detailOverrideUpdated"),
-      undo: () => replayDetailOverride(cap, cap.afterValue, cap.beforeValue),
-      redo: () => replayDetailOverride(cap, cap.beforeValue, cap.afterValue),
+      operation: "upsertDetailOverride",
     });
   },
 
@@ -1373,16 +1430,17 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
     });
 
     if (!beforeOverride) return;
-    if (useGlobalHistoryStore.getState().isReplaying) return;
-    trackRecordedFieldWrite(phaseId, loadedVersion);
-
-    const step = { phaseId, definitionId, entryId, projectEpoch: epoch };
-    const removed = beforeOverride.value ?? null;
-    useGlobalHistoryStore.getState().push({
-      kind: "phase",
+    recordDetailOverrideHistory({
+      phaseId,
+      definitionId,
+      beforeValue: beforeOverride.value ?? null,
+      afterValue: undefined,
+      entryId,
+      projectEpoch: epoch,
+      baseVersion: loadedVersion,
+      result,
       label: i18next.t("phase.history.detailOverrideDeleted"),
-      undo: () => replayDetailOverride(step, undefined, removed),
-      redo: () => replayDetailOverride(step, removed, undefined),
+      operation: "deleteDetailOverride",
     });
   },
 
