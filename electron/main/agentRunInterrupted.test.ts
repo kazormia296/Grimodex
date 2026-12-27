@@ -275,6 +275,36 @@ it("行の内容が読めない同じ会話の回には Native の参照を添�
   );
 });
 
+it("読めない回の破棄は参照を照合し本文のない専用結果を返す", async () => {
+  const f = fixture();
+  f.backend.agentRunReadResumeState.mockRejectedValue(
+    new Error("AGENT_RUN_CHECKPOINT_INVALID"),
+  );
+  await expect(f.close()).resolves.toEqual(value("discarded_unreadable"));
+  expect(f.backend.agentRunDiscard).toHaveBeenCalledExactlyOnceWith({
+    runId: view.runId,
+    version: view.version,
+    replyOnly: true,
+  });
+  expect(JSON.stringify(value("discarded_unreadable"))).not.toContain(
+    user.content,
+  );
+});
+
+it("駆動中の読めない回は破棄しない", async () => {
+  const f = fixture();
+  f.backend.agentRunReadResumeState.mockRejectedValue(
+    new Error("AGENT_RUN_CHECKPOINT_INVALID"),
+  );
+  const open = f.recorder.openInterruptedRun.bind(f.recorder);
+  vi.spyOn(f.recorder, "openInterruptedRun").mockImplementation(() => ({
+    ...open(),
+    isDriving: () => true,
+  }));
+  await expect(f.close()).resolves.toEqual(value("conflict"));
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+});
+
 it("会話の一致を確認できない場合は参照を返さない", async () => {
   const f = fixture();
   f.backend.agentRunGetUnfinishedForSession.mockResolvedValue(
@@ -1855,7 +1885,7 @@ it("同じ path の workspace を recorder が切り替えたら本文を読ま�
   expect(f.backend.agentRunReadResumeState).not.toHaveBeenCalled();
 });
 
-it("台帳の破損で起点を読めなければ再開不可と表示し保存計画も破棄も拒む", async () => {
+it("台帳の破損で起点を読めない回は返信だけを対象に破棄する", async () => {
   const f = fixture({ ledgerEntryCount: 1 });
   f.backend.agentRunReadResumeState.mockRejectedValue(
     new Error("AGENT_RUN_CHECKPOINT_INVALID"),
@@ -1870,8 +1900,12 @@ it("台帳の破損で起点を読めなければ再開不可と表示し保存�
   await expect
     .soft(f.invoke(contentCommand, target))
     .resolves.toEqual(value("unavailable"));
-  await expect.soft(f.close()).resolves.toEqual(value("unavailable"));
-  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+  await expect(f.close()).resolves.toEqual(value("discarded_unreadable"));
+  expect(f.backend.agentRunDiscard).toHaveBeenCalledExactlyOnceWith({
+    runId: view.runId,
+    version: view.version,
+    replyOnly: true,
+  });
   expect(f.backend.agentRunFinishFinalizing).not.toHaveBeenCalled();
 });
 

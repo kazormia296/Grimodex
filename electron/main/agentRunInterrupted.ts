@@ -327,6 +327,7 @@ type Classification = {
   userMessageComplete: boolean | null;
   plan: Plan | "unavailable" | null;
   recoveryBlocked?: true;
+  unreadableCheckpoint?: true;
 };
 
 type ResumeChecks = {
@@ -526,7 +527,7 @@ export async function readInterruptedOrigin(reader: Reader, row: RunView) {
   } catch (error) {
     // legacy の台帳が壊れていても、依頼文を確認できないまま消さない。
     if (nativeErrorCode(error) === "AGENT_RUN_CHECKPOINT_INVALID")
-      return { ...unverifiedOrigin };
+      return { ...unverifiedOrigin, unreadableCheckpoint: true };
     throw error;
   }
   if (
@@ -694,6 +695,8 @@ async function classify(
     phase,
     reason,
     userMessageComplete,
+    unreadableCheckpoint:
+      checkpoint && "unreadableCheckpoint" in checkpoint ? true : undefined,
     plan:
       checkpoint && "originUnavailable" in checkpoint
         ? "unavailable"
@@ -1095,6 +1098,31 @@ export async function closeInterruptedAfterPreserve(
         if (row.version !== expectedVersion) return { status: "conflict" };
         const state = await classify(reader, request, row);
         const plan = state?.plan;
+        if (plan === "unavailable" && state?.unreadableCheckpoint) {
+          const raw = await reader.native("agentRunGetRunView", { runId });
+          if (
+            !isRecord(raw) ||
+            raw.runId !== ref.runId ||
+            raw.version !== ref.version ||
+            raw.status !== "interrupted" ||
+            typeof raw.ownedByCaller !== "boolean" ||
+            !isBoundedId(raw.turnId) ||
+            raw.ownedByCaller ||
+            reader.port.isDriving(raw.runId, request.chatSessionId, raw.turnId)
+          )
+            return { status: "conflict" };
+          await checkUnchanged(reader, row);
+          reader.check();
+          const status = await reader.port.close({
+            runId,
+            version: row.version,
+            status: "discarded",
+            discardReplyOnly: true,
+          });
+          return status === "discarded"
+            ? { status: "discarded_unreadable" }
+            : { status: "conflict" };
+        }
         if (plan === "unavailable") return { status: "unavailable" };
         if (!plan)
           return state?.recoveryBlocked ? blocked : { status: "conflict" };

@@ -117,7 +117,7 @@ export function checkSelectedRun(
       const confirm = confirmAgentRunDiscard({
         entry,
         savingStoppedTurn: false,
-        savesRequest: false,
+        savesRequest: true,
         keepsReply: false,
         losesResume: true,
       });
@@ -129,7 +129,7 @@ export function checkSelectedRun(
         expectedVersion: run.version,
         operationId: crypto.randomUUID(),
       });
-      if (result !== "discarded") return false;
+      if (result !== "discarded_unreadable") return false;
       await store.getState().refresh();
       return sameSelection();
     }

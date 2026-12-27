@@ -289,6 +289,25 @@ fn 破棄と置き換えは起点と以前の行を保ち控えの行だけを�
 }
 
 #[test]
+fn 読めない回の破棄は依頼文を残し途中の返答だけを消す() {
+    let db = history();
+    save(&db, "origin-user", "user").unwrap();
+    interrupt(&db);
+
+    let state = runs::discard_run_reply_only(&db, "m", "owner", 1).unwrap();
+    assert_eq!(state.status, "discarded");
+    assert!(!state.message_cleanup_incomplete);
+    assert_eq!(
+        scalar::<String>(&db, "SELECT content FROM chat_messages WHERE id='origin-user'"),
+        "ordinary"
+    );
+    assert_eq!(
+        scalar::<i64>(&db, "SELECT count(*) FROM chat_messages WHERE id='new'"),
+        0
+    );
+}
+
+#[test]
 fn 終端は生成中でも削除し要約は元の行か判別不能の時だけ消す() {
     for source in [Some("old"), Some("new"), None] {
         let db = history();

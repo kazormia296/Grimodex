@@ -690,8 +690,11 @@ it.each(["返答の書込み", "セッション更新", "破棄"])(
   },
 );
 
-it("参照付きの読めない回は帯から破棄でき、返された参照で閉じる", async () => {
-  respond({ status: "unavailable", runId: "run-unreadable", version: 9 });
+it("参照付きの読めない回は依頼文を残す確認後に破棄できる", async () => {
+  respond(
+    { status: "unavailable", runId: "run-unreadable", version: 9 },
+    "discarded_unreadable",
+  );
   const { chat } = await setup();
   const { useAgentRunInterruptionStore } =
     await import("./agentRunInterruptionStore");
@@ -709,7 +712,11 @@ it("参照付きの読めない回は帯から破棄でき、返された参照�
     await import("@/features/chat/components/InterruptedRunBar");
   render(<InterruptedRunBar />);
   fireEvent.click(await screen.findByRole("button", { name: "破棄" }));
-  fireEvent.click(await screen.findByTestId("agent-run-discard-accept"));
+  const accept = await screen.findByTestId("agent-run-discard-accept");
+  expect(accept.closest('[role="dialog"]')?.textContent).toMatch(
+    /依頼文は会話に残します|Your request will remain/,
+  );
+  fireEvent.click(accept);
   await waitFor(() =>
     expect(mocks.invoke).toHaveBeenCalledWith(close, {
       ...request,

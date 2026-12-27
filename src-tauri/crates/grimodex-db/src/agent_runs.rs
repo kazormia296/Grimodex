@@ -1149,7 +1149,7 @@ fn finish_finalizing_in_tx(
     version: i64,
 ) -> Result<RunState> {
     let message_cleanup_incomplete =
-        message_cleanup::finish(tx, run_id, false)? != message_cleanup::Outcome::Complete;
+        message_cleanup::finish(tx, run_id, false, false)? != message_cleanup::Outcome::Complete;
     let status = tx
         .query_row(
             "UPDATE agent_runs SET status=finalizing_target_status,
@@ -1191,7 +1191,7 @@ pub fn finish_run_without_messages(
         "AGENT_RUN_INVALID_TERMINAL_TARGET"
     );
     immediate(db, |tx| {
-        finish_without_messages_in_tx(tx, run_id, owner, "running", version, outcome)
+        finish_without_messages_in_tx(tx, run_id, owner, "running", version, outcome, false)
     })
 }
 
@@ -1202,9 +1202,10 @@ fn finish_without_messages_in_tx(
     expected: &str,
     version: i64,
     outcome: TerminalOutcome,
+    reply_only: bool,
 ) -> Result<RunState> {
     let (status, reason) = outcome.sql();
-    let cleanup = message_cleanup::finish(tx, run_id, status == "discarded")?;
+    let cleanup = message_cleanup::finish(tx, run_id, status == "discarded", reply_only)?;
     require_cas(
         tx,
         run_id,
@@ -1243,6 +1244,26 @@ pub fn discard_run(db: &Database, run_id: &str, owner: &str, version: i64) -> Re
             "interrupted",
             version,
             TerminalOutcome::DiscardedByAuthor,
+            false,
+        )
+    })
+}
+
+pub fn discard_run_reply_only(
+    db: &Database,
+    run_id: &str,
+    owner: &str,
+    version: i64,
+) -> Result<RunState> {
+    immediate(db, |tx| {
+        finish_without_messages_in_tx(
+            tx,
+            run_id,
+            owner,
+            "interrupted",
+            version,
+            TerminalOutcome::DiscardedByAuthor,
+            true,
         )
     })
 }
@@ -1281,6 +1302,7 @@ pub fn start_superseding_run(
             "interrupted",
             old_version,
             TerminalOutcome::SupersededByNewTurn,
+            false,
         )?;
         insert_run(tx, new_run, &ResumeRoutes::Released)?;
         Ok(SupersedingRunResult {

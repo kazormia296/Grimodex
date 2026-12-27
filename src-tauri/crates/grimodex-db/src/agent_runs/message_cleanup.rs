@@ -28,6 +28,7 @@ fn try_delete(tx: &Transaction<'_>, session: &str, ids: &[String]) -> Result<boo
 enum Cleanup {
     Finish,
     Discard,
+    DiscardReplyOnly,
     Copy,
 }
 
@@ -42,6 +43,7 @@ struct MemoryRun {
     id: String,
     session: String,
     origin: String,
+    assistant: String,
 }
 
 impl MemoryRun {
@@ -50,6 +52,7 @@ impl MemoryRun {
             id: row.get(0)?,
             session: row.get(1)?,
             origin: row.get(2)?,
+            assistant: row.get(3)?,
         })
     }
 
@@ -145,7 +148,7 @@ fn emptied_rows(tx: &Transaction<'_>, run: &MemoryRun) -> Result<Vec<String>> {
 
 fn pending_rows(tx: &Transaction<'_>) -> Result<Vec<(MemoryRun, Vec<String>)>> {
     let mut stmt = tx.prepare(
-        "SELECT run_id,chat_session_id,origin_user_message_id FROM agent_runs
+        "SELECT run_id,chat_session_id,origin_user_message_id,origin_assistant_message_id FROM agent_runs
          WHERE status='discarded' AND checkpoint IS NOT NULL AND route='mastra' AND mastra_memory_turn=1",
     )?;
     let runs = stmt
@@ -171,13 +174,18 @@ pub(crate) fn retry_discarded(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn finish(tx: &Transaction<'_>, run_id: &str, discard: bool) -> Result<Outcome> {
+pub(super) fn finish(
+    tx: &Transaction<'_>,
+    run_id: &str,
+    discard: bool,
+    reply_only: bool,
+) -> Result<Outcome> {
     if discard {
         retry_discarded(tx)?;
     }
     let run = tx
         .query_row(
-            "SELECT run_id,chat_session_id,origin_user_message_id FROM agent_runs
+            "SELECT run_id,chat_session_id,origin_user_message_id,origin_assistant_message_id FROM agent_runs
          WHERE run_id=?1 AND route='mastra' AND mastra_memory_turn=1",
             [run_id],
             MemoryRun::read,
@@ -187,12 +195,17 @@ pub(super) fn finish(tx: &Transaction<'_>, run_id: &str, discard: bool) -> Resul
         return Ok(Outcome::Complete);
     };
     if let Some(ids) = written_message_ids(tx, run_id) {
-        let mode = if discard {
+        let mode = if reply_only {
+            Cleanup::DiscardReplyOnly
+        } else if discard {
             Cleanup::Discard
         } else {
             Cleanup::Finish
         };
         return run.clean_listed(tx, ids, mode);
+    }
+    if reply_only {
+        return run.clean_listed(tx, vec![run.assistant.clone()], Cleanup::DiscardReplyOnly);
     }
     let Some(protected) = run.protected_ids(tx)? else {
         return Ok(Outcome::Incomplete);

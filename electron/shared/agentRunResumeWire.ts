@@ -188,6 +188,7 @@ type CloseAfterPreserveResponse =
       status:
         | InterruptedReadFailure["status"]
         | "discarded"
+        | "discarded_unreadable"
         | "finished"
         | "needs_preserve";
     }
