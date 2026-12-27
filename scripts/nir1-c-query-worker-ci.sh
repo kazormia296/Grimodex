@@ -543,3 +543,5 @@ for lease_test in \
   a_killed_process_releases_its_lease; do
   grep -Eq "^test profile_lease::tests::${lease_test} \.\.\. ok\$" "$ignored_log"
 done
+
+cargo test --locked --release --manifest-path src-tauri/Cargo.toml -p grimodex-db --features nir1-c-query-test-seam --lib narrative_extraction::nir1_graph::tests::cq_avail::a_registered_query_reads_ -- --test-threads=1
