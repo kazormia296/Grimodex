@@ -385,7 +385,6 @@ export function createChatSessionStoreActions(
         // down a stream whose final persistence is still in flight.
         if (get().isStreaming) return;
         if (!isSessionMutationAuthorityCurrent(authority, get())) return;
-        get()._cancelPendingUserQuestion();
         runtime.resetRecallPromote();
         if (sessionId === null) {
           set({

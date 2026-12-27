@@ -47,6 +47,13 @@ export function createChatScopeStoreActions(
 ): ChatScopeActions {
   const { get, set, runtime } = ports;
 
+  // 表示を消しても、回答待ちは元の会話の回が所有する。
+  const clearedScopeView = () => ({
+    ...clearedSessionScopeState(),
+    scopeAnchor: null,
+    pendingUserQuestion: get().pendingUserQuestion,
+  });
+
   const blockDestructiveMutation = (
     allowAnchoredStreamSwitch = false,
   ): boolean => {
@@ -172,12 +179,10 @@ export function createChatScopeStoreActions(
       });
       if (boundaryChanged) {
         invalidateSessionScopeAuthority();
-        get()._cancelPendingUserQuestion();
         runtime.resetRecallPromote();
       }
       set({
-        ...(boundaryChanged ? clearedSessionScopeState() : {}),
-        ...(boundaryChanged ? { scopeAnchor: null } : {}),
+        ...(boundaryChanged ? clearedScopeView() : {}),
         chatScope: nextScope,
         scopeAnchorId: nextAnchorId,
         includeBodies: nextIncludeBodies,
@@ -220,18 +225,13 @@ export function createChatScopeStoreActions(
           return;
         }
         if (resetSceneScope) {
-          // An accepted turn owns immutable old-scope persistence payloads.
-          // Stop/finalize it before clearing the visible Scene projection; a
-          // failed write remains sticky in the recovery registry.
-          if (current.isStreaming) current.stopGeneration();
+          // 回答待ちでない通常のストリームは、以前の場面に確定してから表示を消す。
+          if (current.isStreaming && !current.pendingUserQuestion) {
+            current.stopGeneration();
+          }
           invalidateSessionScopeAuthority();
-          get()._cancelPendingUserQuestion();
           runtime.resetRecallPromote();
-          set({
-            ...clearedSessionScopeState(),
-            scopeAnchor: null,
-            activeSceneId: id,
-          });
+          set({ ...clearedScopeView(), activeSceneId: id });
           return;
         }
         set({ activeSceneId: id });
@@ -245,13 +245,8 @@ export function createChatScopeStoreActions(
       if (current.activeProjectId !== id) {
         if (blockDestructiveMutation()) return;
         invalidateSessionScopeAuthority();
-        get()._cancelPendingUserQuestion();
         runtime.resetRecallPromote();
-        set({
-          ...clearedSessionScopeState(),
-          scopeAnchor: null,
-          activeProjectId: id,
-        });
+        set({ ...clearedScopeView(), activeProjectId: id });
         return;
       }
       set({ activeProjectId: id });

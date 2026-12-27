@@ -352,7 +352,7 @@ async function setup() {
   const { createConfiguredChatTurnStoreActions } =
     await import("./chatTurnStoreComposition");
   const { createChatTurnRuntime } = await import("./chatTurnRuntime");
-  const { createChatUserQuestionRuntime } =
+  const { createChatUserQuestionRuntime, createChatUserQuestionStoreActions } =
     await import("./chatUserQuestionRuntime");
   const { registerChatContextPreparation } =
     await import("./chatContextPreparation");
@@ -398,8 +398,15 @@ async function setup() {
         inputPinnedEntryIds: [],
         excludedAutoEntryIds: [],
         sessionStableCodexIds: [],
-        _cancelPendingUserQuestion: () => {},
       }) as unknown as import("./chatStoreTypes").ChatState,
+  );
+  chat.setState(
+    createChatUserQuestionStoreActions({
+      get: chat.getState,
+      set: chat.setState,
+      runtime: question,
+      abortTurn: () => runtime.coordinator.abort(),
+    }),
   );
   const prepareChatTurn = vi.fn(() => null);
   const actions = createConfiguredChatTurnStoreActions({
@@ -2927,7 +2934,7 @@ async function waitForAnswer(approval = false, child = false) {
       ? decision.promise
       : invoke(command, request),
   );
-  const { resume, chat, question } = await setup();
+  const { resume, chat, question, runtime } = await setup();
   const task = resume!();
   await vi.waitFor(() => {
     expect(
@@ -2943,6 +2950,8 @@ async function waitForAnswer(approval = false, child = false) {
   expect(mocks.send).not.toHaveBeenCalled();
   return {
     chat,
+    runtime,
+    task,
     answer: () => {
       if (approval) decision.resolve({ kind: "rejected" });
       else
@@ -2966,6 +2975,21 @@ function expectDelivery(index: number, value: string, cache = true) {
   expect(tail).toBe(cache && value ? `末尾:${value}` : undefined);
   expect(audit.operationId).toBe(notificationRequests()[0]!.operationId);
 }
+
+it("再開中に権限を失うと回答待ちを解決して回を止める", async () => {
+  const { chat, runtime, task } = await waitForAnswer();
+  const turn = runtime.coordinator.current();
+  mocks.restricted = true;
+  const { useAiSettingsStore } = await import("@/features/chat/store");
+  useAiSettingsStore.setState({ chatModelOverride: null });
+
+  expect(turn?.aborted).toBe(true);
+  expect(chat.getState().pendingUserQuestion).toBeNull();
+  await task;
+  expect(runtime.coordinator.current()).toBeNull();
+  expect(mocks.send).not.toHaveBeenCalled();
+  expect(events()).toEqual(["resume_ack", "closed"]);
+});
 
 it("再開の注入：保留中に非公開にした項目はどちらの通知にも載せない", async () => {
   mocks.prepare.mockResolvedValueOnce(context("人物"));

@@ -262,9 +262,8 @@ export interface ChatState {
   resolveUserQuestion: (answer: AskUserContent) => void;
   /** Skip（回答せず棄却）。dismissed sentinel で解決する。 */
   dismissUserQuestion: () => void;
-  /** 内部: 全終了経路（Stop / セッション切替 / error）から pending を sentinel
-   * 解決し、awaiting 中のループを確実に unblock する単一ファネル。 */
-  _cancelPendingUserQuestion: () => void;
+  /** 内部: 待ちの質問を棄却結果で解決する。既定では先に回を止める。 */
+  _cancelPendingUserQuestion: (options?: { stopTurn: boolean }) => void;
 
   /**
    * Web 検索 (RAG)。🌐 トグル。ON のターンはプロバイダのサーバサイド検索を

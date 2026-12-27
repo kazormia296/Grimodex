@@ -59,10 +59,10 @@ export function createChatUserQuestionStoreActions(
       get().resolveUserQuestion({ answers: [], dismissed: true });
     },
 
-    _cancelPendingUserQuestion: () => {
+    _cancelPendingUserQuestion: (options) => {
       const pending = get().pendingUserQuestion;
       if (!pending) return;
-      ports.abortTurn();
+      if (options?.stopTurn !== false) ports.abortTurn();
       runtime.cancel(
         dismissedAskUserResult(pending.toolCallId, pending.dismissNote),
       );
