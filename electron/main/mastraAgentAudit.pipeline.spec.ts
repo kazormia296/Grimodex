@@ -1086,6 +1086,7 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
         provider: base.route.provider,
         chatSessionId,
         projectId,
+        projectLoaded: true,
         activeSceneId: "",
         tools: [],
         userMessage: { role: "user", content: "", metadata: null },
@@ -1121,6 +1122,7 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
         turnId,
         chatSessionId,
         projectId,
+        projectLoaded: true,
         currentSceneId: null,
         chatMessageId,
         userMessageId: base.userMessageId,
@@ -1295,18 +1297,20 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
     ).toMatchObject({ ended: "fallback", requests: 0 });
   });
 
-  const seedProject = async () => {
+  const seedProject = async (projectId: string = randomUUID()) => {
     const ids = {
-      projectId: randomUUID(),
+      projectId,
       chatSessionId: randomUUID(),
       chatMessageId: randomUUID(),
       turnId: randomUUID(),
     };
-    await db
-      .prepare(
-        "INSERT INTO projects(id, title, ai_policy) SELECT ?, ?, ai_policy FROM projects WHERE id=?",
-      )
-      .run(ids.projectId, "Synthetic project", sampleProjectId);
+    if (projectId !== sampleProjectId) {
+      await db
+        .prepare(
+          "INSERT INTO projects(id, title, ai_policy) SELECT ?, ?, ai_policy FROM projects WHERE id=?",
+        )
+        .run(projectId, "Synthetic project", sampleProjectId);
+    }
     await db
       .prepare("INSERT INTO chat_sessions(id, project_id) VALUES (?, ?)")
       .run(ids.chatSessionId, ids.projectId);
@@ -1389,6 +1393,15 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
         options.highWaterSequence,
       ),
     ) as { ok: boolean; brokenAtSequence: number | null };
+  it("確定した既定の作品の回を、その作業場の default-project の chain に記録する", async () => {
+    expect(sampleProjectId).toBe("default-project");
+    const ids = await seedProject(sampleProjectId);
+    await runTurn(ids);
+    const { events } = await readPage(sampleProjectId);
+    expect(events.some((row) => row.operationId === ids.turnId)).toBe(true);
+    expect(await verify(sampleProjectId)).toMatchObject({ ok: true });
+  });
+
   const checkPages = async (projectId: string, events: Row[]) => {
     const limit = Math.ceil(events.length / 2);
     const first = await readPage(projectId, { limit });

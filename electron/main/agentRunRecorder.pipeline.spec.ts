@@ -2869,7 +2869,7 @@ it.each(
   async ({ entry, toolName, scenario }) => {
     const fixture = await openFixture({
       route: entry === "Mastra" ? "mastra" : "legacy",
-      // Mastra の開始はサンプルの default-project を拒む。
+      // 確定した default-project も使えるが、ここでは試験ごとに作品を分ける。
       projectId: randomUUID(),
       toolInputDigest: agentToolInputDigest,
     });

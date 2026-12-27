@@ -206,6 +206,7 @@ function fixture(calls: Call[], options: FixtureOptions = {}) {
       turnId,
       projectId,
       chatSessionId: "chat",
+      projectLoaded: true,
       writerSessionId: "writer",
       currentSceneId: "scene",
       chatMessageId: "message",

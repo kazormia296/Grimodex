@@ -259,10 +259,8 @@ export function createChatTurnStoreActions(
         chatScope,
         scopeAnchorId,
         threadFocusOverride,
-        capturedRagEnabled,
         capturedMessages: visiblePrevMessages,
         initialMessages: prevMessages,
-        replacementAssistantMessageId,
         agentModeForThisSend,
         turnAgentToolsSnapshot,
         effectiveSceneId,
@@ -344,7 +342,7 @@ export function createChatTurnStoreActions(
           ? !shouldAbortTurn()
           : capturedBindingIsCurrent() && capturedChatAuthorityIsCurrent();
       const commitAssistantReplacement = createAssistantReplacement({
-        replacementMessageId: replacementAssistantMessageId,
+        replacementMessageId: preflight.replacementAssistantMessageId,
         defaultMayReplace: capturedTurnAuthorityIsCurrent,
         deleteMessage: (messageId) => chatApi.deleteMessage(messageId),
         removeFromView: (id) =>
@@ -484,7 +482,7 @@ export function createChatTurnStoreActions(
         scopeAnchorId,
         threadFocusOverride,
         useAgentPath,
-        capturedRagEnabled,
+        capturedRagEnabled: preflight.capturedRagEnabled,
         ragActive,
         publicWebSearchPath,
         commandInstruction,
@@ -574,6 +572,7 @@ export function createChatTurnStoreActions(
             provider: turnRoute?.provider,
             chatSessionId: sessionIdForPersist,
             projectId: turnProjectId,
+            projectLoaded: preflight.projectLoaded,
             activeSceneId,
             tools: turnAgentToolsSnapshot,
             userMessage: userMsg,
@@ -977,6 +976,7 @@ export function createChatTurnStoreActions(
                   turnId: sendTurnId,
                   chatSessionId: sessionIdForPersist,
                   projectId: turnProjectId,
+                  projectLoaded: preflight.projectLoaded,
                   currentSceneId: effectiveSceneId,
                   chatMessageId: assistantMsg.id,
                   userMessageId: userMsg.id,

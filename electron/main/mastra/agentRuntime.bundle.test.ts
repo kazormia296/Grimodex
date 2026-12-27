@@ -190,6 +190,7 @@ const request = (
   chatSessionId: "s1",
   writerSessionId: "writer-session-1",
   projectId: "project-1",
+  projectLoaded: true,
   currentSceneId: null,
   chatMessageId: "message-1",
   userMessageId: "user-1",

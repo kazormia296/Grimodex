@@ -239,6 +239,7 @@ function startRequest(
     chatSessionId: `session-${turnId}`,
     writerSessionId: `writer-${turnId}`,
     projectId: PROJECT_ID,
+    projectLoaded: true,
     currentSceneId: "scene-1",
     chatMessageId: `message-${turnId}`,
     userMessageId: `user-${turnId}`,
@@ -2997,7 +2998,7 @@ describe("start: the turn's route and result", () => {
     }
   });
 
-  it("refuses the fallback project ID as unsupported: no runtime load, no row, no send, no slot", async () => {
+  it("refuses the unpublished default project as unsupported: no runtime load, no row, no send, no slot", async () => {
     const h = harness();
     const { context } = h.newContext();
     expect(MASTRA_TURN_FALLBACK_PROJECT_ID).toBe("default-project");
@@ -3005,7 +3006,10 @@ describe("start: the turn's route and result", () => {
       refusalReason(
         await h.owner.start(
           context,
-          startRequest(TURN_A, { projectId: MASTRA_TURN_FALLBACK_PROJECT_ID }),
+          startRequest(TURN_A, {
+            projectId: MASTRA_TURN_FALLBACK_PROJECT_ID,
+            projectLoaded: false,
+          }),
         ),
       ),
     ).toBe("unsupported");
@@ -3014,8 +3018,25 @@ describe("start: the turn's route and result", () => {
     expect(h.sends).toHaveLength(0);
     expect(h.owner.activeTurnCount()).toBe(0);
     expect(h.owner.slotsInUse()).toBe(0);
-    // The same turn with a real project is admitted.
-    completed(await h.owner.start(context, startRequest(TURN_A)));
+    // Non-default projects do not require the publication flag to be true.
+    completed(
+      await h.owner.start(
+        context,
+        startRequest(TURN_A, { projectLoaded: false }),
+      ),
+    );
+  });
+
+  it("admits the published default project and uses its audit chain", async () => {
+    const h = harness();
+    const projectId = MASTRA_TURN_FALLBACK_PROJECT_ID;
+    completed(
+      await h.owner.start(
+        h.newContext().context,
+        startRequest(TURN_A, { projectId, projectLoaded: true }),
+      ),
+    );
+    expect(h.appended[0]).toMatchObject({ projectId });
   });
 
   it("the fallback literal is the renderer's FALLBACK_PROJECT_ID", () => {

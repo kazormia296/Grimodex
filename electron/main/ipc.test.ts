@@ -11061,6 +11061,7 @@ describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
       return owner.start(context, {
         turnId,
         projectId,
+        projectLoaded: true,
         chatSessionId: "chat",
         writerSessionId: "writer",
         currentSceneId: "scene",
