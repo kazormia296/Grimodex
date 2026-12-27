@@ -186,6 +186,7 @@ export function fixture(
     return owner.start(context, {
       turnId,
       projectId,
+      projectLoaded: true,
       chatSessionId: "chat",
       writerSessionId: "writer",
       currentSceneId: "scene",

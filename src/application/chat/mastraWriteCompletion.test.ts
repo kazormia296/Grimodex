@@ -56,6 +56,7 @@ vi.mock("@/features/agent-writes/snippet", () => ({
 const request: Omit<MastraAgentTurnStartRequest, "writerSessionId"> = {
   turnId: "8f14e45f-ceea-467e-a5d4-1b9c6d0e2f3a",
   projectId: "p",
+  projectLoaded: true,
   chatSessionId: "session",
   chatMessageId: "m",
   userMessageId: "user",
