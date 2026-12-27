@@ -5,6 +5,7 @@ import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { treeDocumentKey } from "@/features/editor/document/treeDocumentStorage";
 import { useCodexStore } from "@/features/codex/codexStore";
+import { notifyCodexRelationsChanged } from "@/features/codex/codexRelationEvents";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
@@ -347,6 +348,7 @@ async function fanOut(
     const options = { afterWrite: isAuthoritative, propagateError: true };
     await useCodexStore.getState().loadEntries({ ...options, forFeed: true });
     if (!isAuthoritative()) return;
+    notifyCodexRelationsChanged(projectId);
     scheduleImeExportRefresh(projectId);
   }
   if (domains.has("snippet")) {
