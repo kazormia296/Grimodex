@@ -740,13 +740,15 @@ describe("release workflow boundary", () => {
     assert.doesNotMatch(lockfile, /^ {2}http-cache-semantics@4\.[0-2]\./m);
   });
 
-  it("keeps the Rust audit exception list empty, libsqlite3-sys on the fixed bundled SQLite, and zip out of both Cargo.lock files", async () => {
+  it("scopes the Rust audit exception to zbus in the legacy shell, keeps libsqlite3-sys on the fixed bundled SQLite, and zip out of both Cargo.lock files", async () => {
     const config = await readFile(
       path.join(repoRoot, ".cargo/audit.toml"),
       "utf8",
     );
-    const ignored = [...config.matchAll(/^\s*"(RUSTSEC-\d{4}-\d{4})"/gm)].map(
-      (match) => match[1],
+    // Read every advisory ID in the settings, however it is quoted or placed.
+    const settings = config.replace(/#.*$/gm, "");
+    const ignored = [...settings.matchAll(/RUSTSEC-\d{4}-\d{4}/g)].map(
+      (match) => match[0],
     );
     const packagesOf = async (lockfile) =>
       (await readFile(path.join(repoRoot, lockfile), "utf8"))
@@ -762,21 +764,49 @@ describe("release workflow boundary", () => {
     const shared = await packagesOf("src-tauri/Cargo.lock");
     const native = await packagesOf("electron/native/grimodex-node/Cargo.lock");
 
-    // No exception is in force. RUSTSEC-2026-0459 (the bundled SQLite of
-    // libsqlite3-sys < 0.39) was excepted until rusqlite 0.41 (libsqlite3-sys
-    // 0.39.1, SQLite 3.54.1) landed (DR-DBC-4). The former zip 4.x exception
-    // (RUSTSEC-2026-0367..0369) was removed by dropping the legacy shell's
-    // tauri-plugin-updater `zip` feature. A further exception needs its own
-    // scope, reason and expiry assertions here.
-    assert.deepEqual(ignored, []);
-    assert.doesNotMatch(
-      config,
-      /expires-at/,
-      "no exception is in force, so no expiry line remains",
+    // The only exception: RUSTSEC-2026-0724 (zbus < 6.9.0), locked only for the
+    // frozen legacy Tauri shell and absent from the shipped Electron native
+    // graph. Earlier exceptions (libsqlite3-sys RUSTSEC-2026-0459, zip
+    // RUSTSEC-2026-0367..0369) were removed by updating or dropping the
+    // dependency. A further exception needs its own scope, reason and expiry
+    // assertions here.
+    assert.deepEqual(ignored, ["RUSTSEC-2026-0724"]);
+    const expiresAt = config.match(/^# expires-at: (\S+)$/m)?.[1];
+    assert.equal(expiresAt, "2027-01-18T00:00:00+09:00");
+    assert.ok(
+      Date.now() < Date.parse(expiresAt),
+      "the zbus audit exception has expired",
+    );
+    assert.deepEqual(
+      shared.filter((pkg) => pkg.name === "zbus").map((pkg) => pkg.version),
+      ["5.14.0"],
+    );
+    // Only the legacy shell reaches zbus, so the sidecars built from the same
+    // lock cannot pull it in without failing here.
+    for (const [name, parents] of [
+      ["zbus", ["notify-rust", "tauri-plugin-opener"]],
+      ["notify-rust", ["tauri-plugin-notification"]],
+      ["tauri-plugin-notification", ["grimodex"]],
+      ["tauri-plugin-opener", ["grimodex"]],
+    ]) {
+      assert.deepEqual(
+        shared
+          .filter((pkg) => pkg.dependencies.includes(name))
+          .map((pkg) => pkg.name)
+          .sort(),
+        parents,
+        `unexpected dependents of ${name}`,
+      );
+    }
+    assert.equal(
+      native.some((pkg) => pkg.name === "zbus"),
+      false,
     );
     for (const lock of [shared, native]) {
       assert.deepEqual(
-        lock.filter((pkg) => pkg.name === "libsqlite3-sys").map((pkg) => pkg.version),
+        lock
+          .filter((pkg) => pkg.name === "libsqlite3-sys")
+          .map((pkg) => pkg.version),
         ["0.39.1"],
       );
       assert.deepEqual(
