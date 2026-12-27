@@ -4318,7 +4318,7 @@ describe("M4 read bindings (T-b)", () => {
     );
   });
 
-  it("rejects tool calls after the limit even though the request still lists the tools", async () => {
+  it("ends the turn on the first tool_use response after the limit without executing tools", async () => {
     const responses: AgentWireResponse[] = [
       {
         blocks: [
@@ -4343,7 +4343,6 @@ describe("M4 read bindings (T-b)", () => {
         ],
         stopReason: "tool_use",
       },
-      { blocks: [{ type: "text", content: "Done." }], stopReason: "end_turn" },
     ];
     const h = harness({
       responses,
@@ -4358,9 +4357,16 @@ describe("M4 read bindings (T-b)", () => {
         if (!search) throw new Error("search_events binding missing");
         const execution = vi.spyOn(binding, "execute");
         const afterLimit = vi.spyOn(search, "execute");
-        await driveCoreReadOwnerLoop(input, true);
-        expect(execution).toHaveBeenCalledTimes(1);
-        expect(afterLimit).not.toHaveBeenCalled();
+        const { createMastraAgentRuntime } =
+          await import("./mastra/agentRuntime.js");
+        try {
+          await createMastraAgentRuntime().runTurn(input);
+        } finally {
+          expect(execution).toHaveBeenCalledTimes(1);
+          expect(afterLimit).not.toHaveBeenCalled();
+          expect(input.isToolDeclared?.("get_scene")).toBe(false);
+          expect(input.isToolDeclared?.("search_events")).toBe(false);
+        }
       },
     });
     const { context } = h.newContext();
@@ -4380,17 +4386,19 @@ describe("M4 read bindings (T-b)", () => {
       "search_events",
     ]);
     expect(h.sends[1]?.args.tools).toEqual(h.sends[0]?.args.tools);
-    for (const [toolUseId, name] of [
-      ["after-limit-call", "get_scene"],
-      ["after-limit-search", "search_events"],
-    ]) {
-      expect(h.sends[2]?.args.messages).toContainEqual({
-        role: "tool_result",
-        toolUseId,
-        content: `Error: Tool not available this turn: ${name}`,
-        isError: true,
-      });
-    }
+    expect(h.sends).toHaveLength(2);
+    expect(h.sends[1]?.args.messages.at(-1)).toEqual({
+      role: "user",
+      content: "calls",
+    });
+    const audit = [
+      "execution.started",
+      "request.prepared",
+      "request.dispatched",
+      "response.completed",
+      "execution.succeeded",
+    ];
+    expect(h.types()).toEqual([...audit, ...audit]);
   });
 
   it("short-circuits a fully injected entry with the legacy handler result", async () => {
@@ -4859,7 +4867,7 @@ describe("loop results (R2-b2)", () => {
     }
   });
 
-  it("adds control once and keeps the same tool definitions on later sends", async () => {
+  it("ends on text after the limit with one control and the same tool definitions", async () => {
     const declaredTools: AgentAuditRequest["tools"] = [
       {
         name: "get_scene",
@@ -4869,13 +4877,12 @@ describe("loop results (R2-b2)", () => {
     ];
     const responses = [
       responseWith("tool_use", "first", ["get_scene", "search_events"]),
-      responseWith("tool_use", "after control", ["get_scene"]),
       responseWith("end_turn", "last"),
     ];
     const h = harness({
       responses,
       runTurn: async (input) => {
-        let messages: AgentAuditRequest["messages"] = [...input.messages];
+        const messages: AgentAuditRequest["messages"] = [...input.messages];
         const request = {
           ...auditRequestFor(input, messages),
           tools: declaredTools,
@@ -4908,20 +4915,7 @@ describe("loop results (R2-b2)", () => {
         ).toHaveLength(1);
         expect(second.prepared.tools).toEqual(declaredTools);
         expect(h.sends[1]?.args.tools).toEqual(declaredTools);
-        messages = second.prepared.messages.slice(1);
-
-        const third = await sendPreparedRequest(
-          input,
-          { ...auditRequestFor(input, messages), tools: declaredTools },
-          2,
-        );
-        expect(
-          third.prepared.messages.filter(
-            (message) => message.role === "user" && message.content === "calls",
-          ),
-        ).toHaveLength(1);
-        expect(third.prepared.tools).toEqual(declaredTools);
-        expect(h.sends[2]?.args.tools).toEqual(declaredTools);
+        expect(input.isToolDeclared?.("get_scene")).toBe(false);
       },
     });
     const { context } = h.newContext();
@@ -4934,8 +4928,11 @@ describe("loop results (R2-b2)", () => {
         }),
       ),
     );
-    expect(result.loopResult?.stoppedReason).toBe("limit_calls");
-    expect(h.sends).toHaveLength(3);
+    expect(result.loopResult).toMatchObject({
+      stoppedReason: "limit_calls",
+      finalText: "firstlast",
+    });
+    expect(h.sends).toHaveLength(2);
   });
 
   it("closes execution even if preparing the limit message exceeds the context window", async () => {
@@ -11328,18 +11325,22 @@ describe("the session-plan tools: the flag, the presentation, the bindings (D35,
       nativeWriterMethods: { sessionWorkMain } as never,
       responses: [
         callsResponse([setStatus("call-1")]),
-        callsResponse([setStatus("call-2")]),
-        callsResponse([setStatus("call-3")]),
-        END_RESPONSE,
+        // 同じ応答内の超過分は binding が拒否し、上限の案内後は binding に渡さない。
+        callsResponse([setStatus("call-2"), setStatus("call-3")]),
+        callsResponse([setStatus("call-4")]),
       ],
       runTurn: scriptedRun(observed),
     });
     const { context } = h.newContext();
-    await h.owner.start(
-      context,
-      startRequest(TURN_A, { loop: { maxToolCalls: 2 } as never }),
+    const result = completed(
+      await h.owner.start(
+        context,
+        startRequest(TURN_A, { loop: { maxToolCalls: 2 } as never }),
+      ),
     );
 
+    expect(result.loopResult?.stoppedReason).toBe("limit_calls");
+    expect(h.sends).toHaveLength(3);
     expect(
       sessionWorkMain.mock.calls.filter(
         ([payload]) => payload.op === "set_task_status_agent",

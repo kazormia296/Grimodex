@@ -2796,6 +2796,7 @@ export function createMastraTurnOwner(
         ...sessionPlanBindings,
       ];
       let starting: Promise<void> | undefined;
+      const limitReached = new Error("Agent limit response received");
       const runtimeInput: MastraAgentTurnInput = {
         instructions: split.instructions,
         messages: split.messages,
@@ -3048,6 +3049,12 @@ export function createMastraTurnOwner(
               replyTextOpen = false;
             }
           }
+          // 監査と集計は完了済み。SDK が道具を実行して次の送信を始める前に閉じる。
+          if (
+            loopState.limitMessageInserted &&
+            response.stopReason === "tool_use"
+          )
+            throw limitReached;
         },
         onToolStart: ({ toolCallId, toolName }) => {
           const key = toolCallKey(turn.handle?.executionId, toolCallId);
@@ -3124,8 +3131,15 @@ export function createMastraTurnOwner(
         },
         signal: turn.controller.signal,
       };
+      const runTurn = async (input: MastraAgentTurnInput) => {
+        try {
+          await runtime.runTurn(input);
+        } catch (error) {
+          if (error !== limitReached) throw error;
+        }
+      };
       const run = (() => {
-        if (!options.memoryOwner) return runtime.runTurn(runtimeInput);
+        if (!options.memoryOwner) return runTurn(runtimeInput);
         return options.memoryOwner.withTurn(
           () => {
             assertReadLive(turn);
@@ -3162,13 +3176,13 @@ export function createMastraTurnOwner(
               assertScope();
             }
             if (turn.readOnlyContinuation) {
-              return runtime.runTurn({
+              return runTurn({
                 ...runtimeInput,
                 toolDefinitions: readToolDefinitions,
                 bindings: turnReadBindings?.bindings ?? [],
               });
             }
-            await runtime.runTurn({
+            await runTurn({
               ...runtimeInput,
               memory: {
                 backend: scopedBackend,
