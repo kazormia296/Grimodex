@@ -14,6 +14,7 @@ import {
   type ChatTurnRoutePolicy,
 } from "./chatTurnRouting";
 import { TURN_PAYLOAD_SAFETY_MARGIN_TOKENS } from "./chatTurnPayload";
+import { computeProjectLoaded } from "./projectLoadedMarker";
 import { resolveAgentPrivacyPlan } from "@/features/chat/agent/agentPrivacy";
 import type {
   AgentToolDefinition,
@@ -513,12 +514,13 @@ export function createChatTurnPreflight(
                 { role: "user", content },
               ]));
         const turnProjectId = activeProjectId ?? runtime.getCurrentProjectId();
-        // 作業場の切替中は、前の作品の確定情報が残ることがある。
-        const projectLoaded =
-          turnWorkspaceIdentity !== null &&
-          runtime.isWorkspaceCurrent(turnWorkspaceIdentity) &&
-          useProjectStore.getState().projectPublication.projectId ===
-            turnProjectId;
+        const projectLoaded = computeProjectLoaded({
+          turnWorkspaceIdentity,
+          isWorkspaceCurrent: (id) => runtime.isWorkspaceCurrent(id),
+          publishedProjectId:
+            useProjectStore.getState().projectPublication.projectId,
+          turnProjectId,
+        });
         const activeSessionAtTurnStart = activeSessionId
           ? initialSessions.find(
               (session: ChatSession) => session.id === activeSessionId,
