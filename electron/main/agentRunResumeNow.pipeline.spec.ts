@@ -1,22 +1,35 @@
+import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, expect, it } from "vitest";
+import { afterAll, expect, it, onTestFinished, vi } from "vitest";
 import {
   judgeResume,
   type ResumeExposure,
 } from "../shared/agentRunResumeJudge.js";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
+import { createAgentApprovalRuns } from "./agentApprovalRuns.js";
+import { createProductAgentRunRecording } from "./agentRunRecordingFactory.js";
+import { resumeInterruptedRun } from "./agentRunResume.js";
 import { readResumeCurrent } from "./agentRunResumeNow.js";
+import { resolveAgentRunBinding } from "./agentRunStartBinding.js";
 import { createProfileEgressGate } from "./profileEgress.js";
 import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
+
+const getWindow = vi.hoisted(() => vi.fn());
+vi.mock("./windows.js", () => ({ getWindow }));
 
 type NativeBackend = NapiBackendLike &
   Required<
     Pick<
       NapiBackendLike,
-      "seedSampleWorkspace" | "openWorkspace" | "shutdownWorkspaceLifecycle"
+      | "seedSampleWorkspace"
+      | "openWorkspace"
+      | "shutdownWorkspaceLifecycle"
+      | "agentRunReadTurnPersistence"
+      | "agentRunReadResumeState"
+      | "agentRunClaim"
     >
   >;
 
@@ -175,10 +188,101 @@ async function openFixture(seed: (db: FixtureDb) => void) {
   };
   return {
     file,
+    backend,
+    gate,
+    identity,
+    workspacePath,
     read: (input: Parameters<typeof readResumeCurrent>[1]) =>
       readResumeCurrent(deps, input),
   };
 }
+
+it("Native で本文が空の返答を保存した回の再開結果を claim 前に返す", async () => {
+  const scope = { projectId: ownProject, chatSessionId: "resume-chat" };
+  const ids = { userMessageId: "user", assistantMessageId: "assistant" };
+  const { file, backend, gate, identity, workspacePath } = await openFixture(
+    (db) => {
+      db.prepare("INSERT INTO projects (id) VALUES (?)").run(scope.projectId);
+      db.prepare(
+        "INSERT INTO chat_sessions (id, project_id, title) VALUES (?, ?, '')",
+      ).run(scope.chatSessionId, scope.projectId);
+    },
+  );
+  const recording = createProductAgentRunRecording({
+    backend,
+    profile: gate,
+    approvalRuns: createAgentApprovalRuns({ onChanged: vi.fn() }),
+  });
+  onTestFinished(() => recording.shutdown());
+  const { legacyRunRecording } = recording;
+  if (!legacyRunRecording.enabled || !legacyRunRecording.lifecycle)
+    throw new Error("記録器を起動できません");
+  const { lifecycle } = legacyRunRecording;
+  const selection = { provider: "openai", model: "fixture-model" };
+  const binding = resolveAgentRunBinding({}, selection);
+  if (!binding || binding.reason) throw new Error("接続先を解決できません");
+  const key = { senderId: identity.senderId, operationId: "original-turn" };
+  const started = await lifecycle.recorder.start({
+    ...scope,
+    ...ids,
+    ...key,
+    ...binding,
+    route: "legacy",
+    userMessage: privateText,
+    w0: {
+      userCreatedAt: "2026-12-07T10:00:00.000Z",
+      assistantCreatedAt: "2026-12-07T10:00:00.001Z",
+      turn: {
+        activeSceneId: null,
+        effectiveSceneId: null,
+        mentionedSceneIds: [],
+        mentionedCodexIds: [],
+        commandInstruction: null,
+      },
+      limits: { tokenBudget: 1000, maxToolCalls: 12, maxUserQuestions: 3 },
+    },
+  });
+  expect(started.kind).toBe("recorded");
+  const run = await lifecycle.recorder.interrupt(key, "renderer_lost");
+  if (run?.status !== "interrupted") throw new Error("回を中断できません");
+  await writeFixture(file, (db) => {
+    db.prepare(
+      "INSERT INTO chat_messages (id, session_id, role, content, metadata) VALUES (?, ?, 'assistant', '', '{}')",
+    ).run(ids.assistantMessageId, scope.chatSessionId);
+  });
+  const saved = vi.spyOn(backend, "agentRunReadTurnPersistence");
+  const readState = vi.spyOn(backend, "agentRunReadResumeState");
+  const claim = vi.spyOn(backend, "agentRunClaim");
+  const sender = Object.assign(new EventEmitter(), {
+    id: key.senderId,
+    isDestroyed: () => false,
+  });
+  const win = { id: 1, webContents: sender, isDestroyed: () => false };
+  getWindow.mockReturnValue(win);
+  const result = await resumeInterruptedRun(
+    {
+      ...scope,
+      ...selection,
+      expectedWorkspacePath: workspacePath,
+      runId: run.runId,
+      expectedVersion: run.version,
+      operationId: "resume-turn",
+      requestId: "resume-request",
+    },
+    lifecycle,
+    () => ({ sender, win, callerIdentity: identity }),
+    gate,
+    { backend, capabilities: new Map() },
+  );
+  expect(saved).toHaveBeenCalledExactlyOnceWith({ ...scope, ...ids });
+  expect(JSON.parse(await saved.mock.results[0]!.value)).toMatchObject({
+    assistantMessageComplete: true,
+    assistantContentPresent: false,
+  });
+  expect(readState).not.toHaveBeenCalled();
+  expect(claim).not.toHaveBeenCalled();
+  expect(result).toEqual({ status: "unavailable" });
+});
 
 const exposure: ResumeExposure = {
   anchorSceneId: sceneId,
