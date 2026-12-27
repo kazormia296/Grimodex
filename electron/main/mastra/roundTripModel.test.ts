@@ -190,6 +190,152 @@ describe("round trip model strict matching", () => {
     },
   );
 
+  it.each([
+    [
+      "異なる文の system が 2 つ",
+      [
+        { role: "system", content: "一" },
+        { role: "system", content: "二" },
+        { role: "user", content: "質問" },
+      ],
+      true,
+      1,
+    ],
+    [
+      "同じ文の system が 2 つ",
+      [
+        { role: "system", content: "指示" },
+        { role: "system", content: "指示" },
+        { role: "user", content: "質問" },
+      ],
+      false,
+      0,
+    ],
+    [
+      "system の直後が assistant",
+      [
+        { role: "system", content: "指示" },
+        { role: "assistant", content: "取り込んだ返答" },
+        { role: "user", content: "質問" },
+      ],
+      true,
+      1,
+    ],
+    [
+      "assistant が続く",
+      [
+        { role: "user", content: "質問" },
+        { role: "assistant", content: "一つ目" },
+        { role: "assistant", content: "二つ目" },
+      ],
+      true,
+      1,
+    ],
+    [
+      "空の assistant",
+      [
+        { role: "user", content: "質問" },
+        { role: "assistant", content: "" },
+      ],
+      true,
+      1,
+    ],
+  ] as const)("追加形: %s", async (_name, messages, matches, sendCount) => {
+    const send = vi.fn(async (value: typeof request) => {
+      expect(value).toBe(request);
+      return nativeResponse;
+    });
+    const model = createRoundTripModel({
+      messages,
+      request,
+      auditContext,
+      send,
+      sink: vi.fn((x) => x),
+    }).model;
+    const promptMessages =
+      _name === "同じ文の system が 2 つ"
+        ? [messages[0]!, messages[2]!]
+        : messages;
+    const call = model.doGenerate(options(promptMessages) as never);
+    if (matches) {
+      await expect(call).resolves.toMatchObject({
+        providerMetadata: { roundTrip: { response: nativeResponse } },
+      });
+    } else {
+      await expect(call).rejects.toThrow("prompt mismatch");
+    }
+    expect(send).toHaveBeenCalledTimes(sendCount);
+    if (matches) expect(send.mock.calls[0]?.[0]).toBe(request);
+  });
+
+  it.each([
+    [
+      "D",
+      {
+        messages: request.messages,
+        provider: "resolved-provider",
+        model: "resolved-model",
+      },
+    ],
+    [
+      "A",
+      {
+        messages: request.messages,
+        provider: "slot-provider",
+        model: "slot-model",
+      },
+    ],
+    [
+      "S",
+      {
+        messages: request.messages,
+        provider: null,
+        model: null,
+        systemCacheSegments: null,
+        systemVolatileTail: null,
+        expectedOllamaEndpoint: null,
+        streamId: "chat-stream-1",
+      },
+    ],
+    [
+      "I",
+      {
+        messages: request.messages,
+        provider: null,
+        model: null,
+        streamId: "inline-stream-1",
+      },
+    ],
+  ] as const)("入力引数の key と値を保持: %s", async (shape, input) => {
+    const send = vi.fn(async (value: typeof input) => {
+      expect(value).toBe(input);
+      return nativeResponse;
+    });
+    const model = createRoundTripModel({
+      messages: request.messages,
+      request: input,
+      auditContext,
+      send,
+      sink: vi.fn((x) => x),
+    }).model;
+    await model.doGenerate(options() as never);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]?.[0]).toBe(input);
+    if (shape === "D" || shape === "A") {
+      expect(input).not.toHaveProperty("systemCacheSegments");
+      expect(input).not.toHaveProperty("systemVolatileTail");
+      expect(input).not.toHaveProperty("expectedOllamaEndpoint");
+      expect(input).not.toHaveProperty("streamId");
+    } else if (shape === "S") {
+      expect(input).toHaveProperty("streamId", "chat-stream-1");
+    } else {
+      expect(input).not.toHaveProperty("systemCacheSegments");
+      expect(input).not.toHaveProperty("systemVolatileTail");
+      expect(input).not.toHaveProperty("expectedOllamaEndpoint");
+      expect(input).toHaveProperty("streamId", "inline-stream-1");
+    }
+  });
+
   it("Native の失敗を同じ値で呼び手へ返す", async () => {
     const failure = new Error("native failure");
     const send = vi.fn(async () => {
