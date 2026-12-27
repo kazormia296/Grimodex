@@ -37,6 +37,7 @@ import {
   parseWebSearchControls,
 } from "@/features/chat/webSearchConfig";
 import type { ImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
+import { useProjectStore } from "@/features/project/projectStore";
 import { getAgentControlPrompts } from "@/prompts/index";
 
 type ChatPreflightAiState = Pick<
@@ -146,6 +147,7 @@ export interface ChatTurnPreflightResult {
   readonly webSearchConfigAtTurnStart: WebSearchConfig | null;
   readonly contextInputOverheadTokens: number;
   readonly turnProjectId: string;
+  readonly projectLoaded: boolean;
   readonly preparationSeed: ChatContextTurnSeed;
   readonly preparationSnapshot: ChatContextPreparationSnapshot | undefined;
   readonly sessionId: string;
@@ -511,6 +513,12 @@ export function createChatTurnPreflight(
                 { role: "user", content },
               ]));
         const turnProjectId = activeProjectId ?? runtime.getCurrentProjectId();
+        // 作業場の切替中は、前の作品の確定情報が残ることがある。
+        const projectLoaded =
+          turnWorkspaceIdentity !== null &&
+          runtime.isWorkspaceCurrent(turnWorkspaceIdentity) &&
+          useProjectStore.getState().projectPublication.projectId ===
+            turnProjectId;
         const activeSessionAtTurnStart = activeSessionId
           ? initialSessions.find(
               (session: ChatSession) => session.id === activeSessionId,
@@ -625,6 +633,7 @@ export function createChatTurnPreflight(
           webSearchConfigAtTurnStart,
           contextInputOverheadTokens,
           turnProjectId,
+          projectLoaded,
           preparationSeed,
           preparationSnapshot,
           sessionId,
