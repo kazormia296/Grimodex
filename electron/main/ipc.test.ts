@@ -6609,10 +6609,66 @@ describe("registerIpcRouter fail-soft logging", () => {
     expect(payload.originalTransactionId).toBe("original-phase-transaction");
   });
 
+  it.each(["undo", "redo"])(
+    "独自項目の %s は元の取引を保ち、画面の指定によらず Main が一時 ID を発行する",
+    async (origin) => {
+      const codexMutate = vi.fn(async (_payload: unknown) => "{}");
+      const agentCodexMutate = vi.fn(async () => "{}");
+      registerIpcRouter({
+        codexMutate,
+        agentCodexMutate,
+      } as unknown as NapiBackendLike);
+      const payload = {
+        projectId: "p1",
+        requestId: `phase-details-${origin}`,
+        sessionId: "renderer-session",
+        eventUid: `phase-details-${origin}-event`,
+        operation: "phase.aggregate",
+        phaseId: "phase",
+        baseVersion: 1,
+        detailOverrides: [{ definitionId: "d1", value: null }],
+        origin,
+        originalTransactionId: "forward",
+      };
+      const dispatch = (command: string, input: unknown) =>
+        invokeHandler()({ sender: { id: 704 } }, command, { payload: input });
+      const supplied = { ...payload, undoJournalId: "renderer-id" };
+      const missing = await dispatch("codex_mutate", {
+        ...supplied,
+        originalTransactionId: undefined,
+      });
+      expect(missing).toMatchObject({
+        ok: false,
+        error: expect.stringContaining("originalTransactionId"),
+      });
+      expect((await dispatch("agent_codex_mutate", supplied)).ok).toBe(false);
+      expect(agentCodexMutate).not.toHaveBeenCalled();
+      expect(codexMutate).not.toHaveBeenCalled();
+
+      for (const input of [supplied, payload]) {
+        codexMutate.mockClear();
+        expect((await dispatch("codex_mutate", input)).ok).toBe(true);
+        expect(codexMutate).toHaveBeenCalledTimes(1);
+        expect(codexMutate.mock.calls[0][0]).toMatchObject({
+          origin,
+          originalTransactionId: "forward",
+          authorityRoute: "history-replay",
+          undoJournalId: expect.stringMatching(
+            /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+          ),
+        });
+      }
+    },
+  );
+
   it.each([
     { origin: "human", operation: "phase.delete" },
     { origin: "restore", operation: "phase.delete" },
-    { origin: "undo", operation: "phase.aggregate" },
+    { origin: "human", operation: "phase.aggregate" },
+    { origin: "undo", operation: "relation.create" },
+    { origin: "redo", operation: "detail.value.upsert" },
+    { origin: "undo", operation: "tag.create" },
+    { origin: "redo", operation: "type.create" },
     { origin: "undo", operation: "entry.update" },
   ])(
     "does not assign a journal id to codex_mutate $origin/$operation",
