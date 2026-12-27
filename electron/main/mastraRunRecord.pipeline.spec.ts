@@ -6,7 +6,11 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { AGENT_APPROVAL_PROTECTED_TOOL_NAMES } from "../shared/agentApprovalChannel.js";
+import {
+  AGENT_APPROVAL_ANSWER_COMMAND,
+  AGENT_APPROVAL_GET_COMMAND,
+  AGENT_APPROVAL_PROTECTED_TOOL_NAMES,
+} from "../shared/agentApprovalChannel.js";
 import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
 import { AGENT_RUN_RESUME_COMMANDS } from "../shared/agentRunResumeWire.js";
 import {
@@ -654,7 +658,7 @@ it.each(["approved", "rejected", "timeout"])(
         conversationId: chatSessionId,
       });
       expect(
-        await f.invoke({ sender: f.sender }, "agent_approval_get", scope),
+        await f.invoke({ sender: f.sender }, AGENT_APPROVAL_GET_COMMAND, scope),
       ).toMatchObject({
         ok: true,
         value: { kind: "awaiting", card: { toolName: "delete_event" } },
@@ -680,7 +684,7 @@ it.each(["approved", "rejected", "timeout"])(
         await vi.advanceTimersByTimeAsync(AGENT_APPROVAL_WAIT_TIMEOUT_MS);
       else
         expect(
-          await f.invoke({ sender: f.sender }, "agent_approval_answer", {
+          await f.invoke({ sender: f.sender }, AGENT_APPROVAL_ANSWER_COMMAND, {
             ...scope,
             decision,
           }),
