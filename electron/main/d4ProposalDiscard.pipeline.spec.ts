@@ -260,8 +260,7 @@ async function seedReadableD4Proposal() {
 
 describe("D4 discard crosses the real Main and Native boundary", () => {
   it("discards one unreadable proposal and removes it from the same review bundle", async () => {
-    const { route, api, seeded, runId, proposalId } =
-      await seedReadableD4Proposal();
+    const { api, seeded, runId, proposalId } = await seedReadableD4Proposal();
     const before = await api.narrativeExtractionGetRunReviewBundle({
       projectId: seeded.projectId,
       runId,
@@ -340,9 +339,9 @@ describe("D4 discard crosses the real Main and Native boundary", () => {
       projectId: seeded.projectId,
       runId,
     });
-    expect(bundle.proposals.map((item) => item.proposalId)).toEqual([
-      proposalId,
-    ]);
+    expect(
+      bundle.proposals.map((item: { proposalId: string }) => item.proposalId),
+    ).toEqual([proposalId]);
   });
 
   it("refuses to discard a proposal under a different project id", async () => {
@@ -388,8 +387,8 @@ describe("D4 discard crosses the real Main and Native boundary", () => {
       projectId: seeded.projectId,
       runId,
     });
-    expect(bundle.proposals.map((item) => item.proposalId)).toEqual([
-      proposalId,
-    ]);
+    expect(
+      bundle.proposals.map((item: { proposalId: string }) => item.proposalId),
+    ).toEqual([proposalId]);
   });
 });
