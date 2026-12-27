@@ -76,9 +76,17 @@ impl ThinServer {
     }
 
     fn open(&self) -> Result<(GrimodexServer, ManuallyDrop<WorkspaceLease>), OpenFailure> {
-        // Taking a lease creates the directory and lock file even for a missing work.
+        // Keep in sync with grimodex_db::workspace_lease::LOCK_FILE_NAME.
+        const LOCK_FILE_NAME: &str = ".grimodex-workspace.lock";
         let path = self.workspace.join("grimodex.db");
-        if !path.is_file() {
+        // Avoid creating a missing work, but let the lease report existing lock state.
+        if !path.exists()
+            && self
+                .workspace
+                .join(LOCK_FILE_NAME)
+                .symlink_metadata()
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+        {
             return Err(OpenFailure::NoDatabaseFile);
         }
         let workspace_lease =
