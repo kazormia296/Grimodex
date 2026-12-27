@@ -535,7 +535,8 @@ pub fn get_codex_entry_full(
     let mut stmt = conn.prepare(&format!(
         "SELECT d.name, d.field_type, v.value
          FROM codex_detail_values v
-         JOIN codex_detail_definitions d ON d.id = v.definition_id
+         JOIN codex_entries e ON e.id = v.entry_id AND e.project_id = ?2
+         JOIN codex_detail_definitions d ON d.id = v.definition_id AND d.type_slug = e.type AND d.project_id = e.project_id
          WHERE v.entry_id = ?1 AND d.include_in_context = 1
            AND (d.field_type != 'codex_reference'
                 OR EXISTS (
@@ -4598,6 +4599,45 @@ pub(crate) mod tests {
         let entry = get_codex_entry_full(&conn, "p1", "e1").unwrap();
         assert_eq!(entry.detail_values.len(), 1);
         assert_eq!(entry.detail_values[0].definition_name, "年齢");
+    }
+
+    #[tokio::test]
+    async fn get_codex_entry_returns_only_current_details_after_type_change() {
+        use crate::tools::codex::{get_codex_entry, GetCodexParams};
+
+        let server = seed_hidden_codex_counts();
+        server
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO codex_detail_definitions
+                    (id, project_id, type_slug, name, include_in_context) VALUES
+                    ('d1', 'p1', 'character', 'age', 1),
+                    ('d2', 'p1', 'location', 'population', 1);
+                 INSERT INTO codex_detail_values (id, entry_id, definition_id, value)
+                    VALUES ('v1', 'inherited', 'd1', '17');
+                 UPDATE codex_entries SET type = 'location' WHERE id = 'inherited';
+                 INSERT INTO codex_detail_values (id, entry_id, definition_id, value)
+                    VALUES ('v2', 'inherited', 'd2', '500');",
+            )
+            .unwrap();
+
+        let result = get_codex_entry(
+            &server,
+            GetCodexParams {
+                entry_id: Some("inherited".to_string()),
+                name: None,
+            },
+        )
+        .await
+        .unwrap();
+        let entries: Vec<CodexEntryFull> =
+            serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+        let details = &entries[0].detail_values;
+        assert_eq!(details.len(), 1, "{details:?}");
+        assert_eq!(details[0].definition_name, "population");
+        assert_eq!(details[0].value.as_deref(), Some("500"));
     }
 
     #[test]
