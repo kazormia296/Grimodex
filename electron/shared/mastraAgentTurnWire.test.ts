@@ -1540,6 +1540,13 @@ describe("the results", () => {
       response: { blocks: [], stopReason: "end_turn" },
     };
     expect(parseMastraAgentTurnStartResult(completed)).toBe(completed);
+    for (const memorySaved of [false, true]) {
+      const result = { ...completed, memorySaved };
+      expect(parseMastraAgentTurnStartResult(result)).toBe(result);
+    }
+    expect(
+      parseMastraAgentTurnStartResult({ ...completed, memorySaved: 1 }),
+    ).toBeNull();
     const completedWithLoop = { ...completed, loopResult: loopResult() };
     expect(parseMastraAgentTurnStartResult(completedWithLoop)).toBe(
       completedWithLoop,
