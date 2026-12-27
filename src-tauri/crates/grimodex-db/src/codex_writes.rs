@@ -1202,28 +1202,38 @@ fn phase_patch(
 ) -> anyhow::Result<(String, i64)> {
     let phase_id = required_string(&payload.fields, "phaseId")?;
     let base_version = required_i64(&payload.fields, "baseVersion")?;
-    let current: PhasePatchCurrentRow = conn.query_row(
-        // codex_entries にも version があるので、列は phase で修飾する（無修飾だと
-        // `ambiguous column name: version` で、通常のフェーズの更新が必ず失敗する）。
-        "SELECT phase.entry_id, phase.label, phase.anchor_node_id, phase.summary_override,
+    let current: Option<PhasePatchCurrentRow> = conn
+        .query_row(
+            // codex_entries にも version があるので、列は phase で修飾する（無修飾だと
+            // `ambiguous column name: version` で、通常のフェーズの更新が必ず失敗する）。
+            "SELECT phase.entry_id, phase.label, phase.anchor_node_id, phase.summary_override,
                     phase.content_override, phase.context_mode_override, phase.version
              FROM codex_entry_phases phase
              JOIN codex_entries entry ON entry.id = phase.entry_id
               AND entry.project_id = ?2
              WHERE phase.id = ?1",
-        params![phase_id, payload.project_id],
-        |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-            ))
-        },
-    )?;
+            params![phase_id, payload.project_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some(current) = current else {
+        let is_replay = matches!(
+            payload.origin,
+            NarrativeChangeOrigin::Undo | NarrativeChangeOrigin::Redo
+        );
+        anyhow::ensure!(!is_replay, "phase version conflict");
+        return Err(rusqlite::Error::QueryReturnedNoRows.into());
+    };
     anyhow::ensure!(current.6 == base_version, "phase version conflict");
     let label = if payload.fields.contains_key("label") {
         optional_string(&payload.fields, "label")?.unwrap_or_default()
