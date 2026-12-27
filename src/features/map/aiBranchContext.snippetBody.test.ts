@@ -8,10 +8,25 @@ import type { Node } from "@xyflow/react";
 const h = vi.hoisted(() => ({
   snippets: [] as Array<Record<string, unknown>>,
   pins: [] as Array<Record<string, unknown>>,
+  visible: vi.fn(),
+  closed: vi.fn(async () => new Set<string>()),
 }));
 
 vi.mock("@/features/codex/codexStore", () => ({
-  useCodexStore: { getState: () => ({ entries: [] }) },
+  useCodexStore: {
+    getState: () => ({
+      entries: [
+        { id: "v", name: "今の名" },
+        { id: "h", name: "秘名" },
+      ],
+    }),
+  },
+}));
+vi.mock("@/features/codex/context/codexHiddenFromAi", () => ({
+  visibleCodexForAi: h.visible,
+}));
+vi.mock("@/features/codex/context/codexHiddenAnyPhase", () => ({
+  listCodexIdsClosedForAiWithoutScene: h.closed,
 }));
 vi.mock("@/features/tree/treeStore", () => ({
   useTreeStore: { getState: () => ({ nodes: [] }) },
@@ -38,6 +53,7 @@ import { installSnippetBodyReader } from "@/features/trash-bin/snippetBodyText";
 import {
   collectAiBranchSeeds,
   fetchActiveSessionSpotlight,
+  prepareAiBranchSendContext,
 } from "./aiBranchContext";
 
 const JSON_BODY = JSON.stringify({
@@ -109,10 +125,49 @@ describe("AI Branch の断片の本文", () => {
             type: "snippet",
             title: "断片",
             body: form.body,
+            ...(form.name === "JSON" ? {} : { snippetRaw: form.raw }),
           });
           expect(seed?.body).not.toContain("<p>");
         },
       );
+
+      it("収集時は名前なし、送信時だけ可視の今の名、判定例外は名前なし", async () => {
+        const raw =
+          "<p>@手書き" +
+          ["v", "h", "missing"]
+            .map(
+              (id) =>
+                `<span data-type="mention" data-id="${id}" data-label="旧名">@旧名</span>`,
+            )
+            .join("") +
+          "</p>";
+        const seed = await path.read(raw);
+        expect(seed?.body).toBe("@手書き");
+        const prepare = async () => {
+          const { seeds, spotlight } = await prepareAiBranchSendContext({
+            projectId: "p",
+            seeds: h.pins.length ? [] : [seed!],
+          });
+          return [...seeds, ...spotlight];
+        };
+        h.visible.mockResolvedValueOnce({ ids: ["v", "missing"] });
+        expect(await prepare()).toEqual([
+          { type: "snippet", title: "断片", body: "@手書き@今の名" },
+        ]);
+        expect(h.visible).toHaveBeenCalledWith(["v", "h", "missing"], {
+          projectId: "p",
+          sceneId: null,
+        });
+        h.closed.mockResolvedValueOnce(new Set(["v"]));
+        h.visible.mockResolvedValueOnce({ ids: ["v"] });
+        expect(await prepare()).toEqual([
+          { type: "snippet", title: "断片", body: "@手書き" },
+        ]);
+        h.visible.mockRejectedValueOnce(new Error("DB"));
+        expect(await prepare()).toEqual([
+          { type: "snippet", title: "断片", body: "@手書き" },
+        ]);
+      });
 
       it.each(EMPTY_BODIES)(
         "空の本文 %j は例外を投げず、body なし",

@@ -1278,6 +1278,67 @@ describe("search result shaping — plain-text excerpts & tag names", () => {
     expect(row.excerpt).toBe("");
   });
 
+  it.each([true, false])(
+    "断片検索と伏線の言及に共有の名前を使う: 取得成功=%s",
+    async (success) => {
+      const cache = await import("./chronicleToolCache");
+      const visibility =
+        await import("@/features/codex/context/codexHiddenFromAi");
+      const visible = vi
+        .spyOn(visibility, "visibleCodexForAi")
+        .mockResolvedValue({
+          ids: ["v", "missing"],
+          summaries: new Map(),
+          suppressed: new Set(),
+        });
+      const names = vi.spyOn(cache, "getSharedCodexNameRows");
+      if (success)
+        names.mockResolvedValue([
+          { id: "v", name: "今の名", version: 1 },
+          { id: "h", name: "秘名", version: 1 },
+        ]);
+      else names.mockRejectedValue(new Error("DB"));
+      const intent =
+        "@手書き" +
+        ["v", "h", "missing"]
+          .map(
+            (id) =>
+              `<span data-label="旧名" data-type="mention" data-id="${id}">@旧名</span>`,
+          )
+          .join("");
+      mockDbRows.mockReturnValue([
+        { id: "n1", title: "題", content: `<p>${intent}</p>` },
+      ]);
+      mockReadOpenForeshadowWire.mockResolvedValue({
+        foreshadows: [
+          {
+            id: "f1",
+            title: "題",
+            intent,
+            load_bearing: "critical",
+            version: 0,
+            payoff_confirmed: 0,
+            abandoned: 0,
+            updated_at: 1,
+          },
+        ],
+        setups: [],
+      });
+      try {
+        const search = await executeTool("search_snippets", "c", {
+          query: "手",
+        });
+        const list = await executeTool("list_open_foreshadows", "c", {});
+        const text = success ? "@手書き@今の名" : "@手書き";
+        expect.soft(search.content).toMatchObject([{ preview: text }]);
+        expect(list.content).toMatchObject([{ intent: text }]);
+      } finally {
+        names.mockRestore();
+        visible.mockRestore();
+      }
+    },
+  );
+
   it("search_snippets returns tag names (string[]) and a plain-text preview", async () => {
     mockInvoke.mockResolvedValue([{ sourceType: "snippet", id: "n1" }]);
     mockDbRows.mockReturnValue([

@@ -149,9 +149,11 @@ describe("startMastraAgentTurn", () => {
       executionId: "exec-1",
       response: { blocks: [], stopReason: "tool_use" },
       loopResult,
+      memorySaved: true,
     });
     await expect(startMastraAgentTurn(REQUEST)).resolves.toMatchObject({
       kind: "completed",
+      memorySaved: true,
       loopResult,
     });
   });

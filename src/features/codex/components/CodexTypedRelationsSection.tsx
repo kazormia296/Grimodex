@@ -14,6 +14,7 @@ import {
 import { slugifyRelationType } from "../relationExpansion";
 import { getTypeLabel } from "@/features/chat/utils/typeLabels";
 import { CodexEntityRelationReviewDialog } from "../CodexEntityRelationReviewDialog";
+import { subscribeCodexRelationsChanged } from "../codexRelationEvents";
 
 interface CodexTypedRelationsSectionProps {
   entry: CodexEntry;
@@ -59,7 +60,10 @@ export function CodexTypedRelationsSection({
 
   useEffect(() => {
     void reload();
-  }, [reload]);
+    return subscribeCodexRelationsChanged(entry.projectId, () => {
+      void reload();
+    });
+  }, [entry.projectId, reload]);
 
   // Same-project entries excluding self, as relation targets.
   const targetOptions = useMemo(

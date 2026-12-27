@@ -459,6 +459,7 @@ export type MastraAgentTurnStartResult =
       readonly response: Readonly<Record<string, unknown>>;
       /** Present on R2-b2 results; absent on older completed answers. */
       readonly loopResult?: MastraAgentTurnLoopResult;
+      readonly memorySaved?: boolean;
     }
   | {
       readonly status: "context-window-exceeded";
@@ -1675,16 +1676,17 @@ export function parseMastraAgentTurnStartResult(
     const loopResult = hasLoopResult
       ? parseMastraAgentTurnLoopResult(entries.get("loopResult"))
       : null;
-    return (hasLoopResult
-      ? loopResult !== null &&
-        sameKeys(entries, [
-          "status",
-          "turnId",
-          "executionId",
-          "response",
-          "loopResult",
-        ])
-      : sameKeys(entries, ["status", "turnId", "executionId", "response"])) &&
+    const hasMemorySaved = entries.has("memorySaved");
+    return (!hasLoopResult || loopResult !== null) &&
+      (!hasMemorySaved || typeof entries.get("memorySaved") === "boolean") &&
+      sameKeys(entries, [
+        "status",
+        "turnId",
+        "executionId",
+        "response",
+        ...(hasLoopResult ? ["loopResult"] : []),
+        ...(hasMemorySaved ? ["memorySaved"] : []),
+      ]) &&
       isMastraAgentTurnId(entries.get("turnId")) &&
       isTrimmedId(entries.get("executionId")) &&
       plainEntries(response) !== null
