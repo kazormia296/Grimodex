@@ -206,55 +206,12 @@ impl Database {
         }
 
         if scope == "all" || scope == "snippets" {
-            if use_like {
-                let mut stmt = conn.prepare(
-                    "SELECT id, title, COALESCE(tags_cache, '')
-                     FROM snippets
-                     WHERE project_id = ?1 AND (title LIKE ?2 ESCAPE '\\' OR content LIKE ?2 ESCAPE '\\' OR tags_cache LIKE ?2 ESCAPE '\\')
-                     LIMIT ?3",
-                )?;
-                let rows = stmt.query_map(
-                    params_from_iter([project_id, like_pattern.as_str(), &lim.to_string()]),
-                    |row| {
-                        Ok(serde_json::json!({
-                            "sourceType": "snippet",
-                            "id": row.get::<_, String>(0)?,
-                            "title": row.get::<_, String>(1)?,
-                            "excerpt": row.get::<_, String>(2)?,
-                        }))
-                    },
-                )?;
-                for r in rows {
-                    results.push(r?);
-                }
-            } else {
-                let fts = if is_en {
-                    "snippets_fts_en"
-                } else {
-                    "snippets_fts"
-                };
-                let sql = format!(
-                    "SELECT s.id, s.title, COALESCE(s.tags_cache, '')
-                     FROM {fts}
-                     JOIN snippets s ON s.rowid = {fts}.rowid
-                     WHERE {fts} MATCH ?1 AND s.project_id = ?2
-                     ORDER BY rank LIMIT ?3"
-                );
-                let mut stmt = conn.prepare(&sql)?;
-                let rows = stmt.query_map(
-                    params_from_iter([match_query.as_str(), project_id, &lim.to_string()]),
-                    |row| {
-                        Ok(serde_json::json!({
-                            "sourceType": "snippet",
-                            "id": row.get::<_, String>(0)?,
-                            "title": row.get::<_, String>(1)?,
-                            "excerpt": row.get::<_, String>(2)?,
-                        }))
-                    },
-                )?;
-                for r in rows {
-                    results.push(r?);
-                }
+            for (id, title, excerpt) in
+                search_snippet_rows(&conn, project_id, query, lim, is_en, None)?
+            {
+                results.push(serde_json::json!({
+                    "sourceType": "snippet", "id": id, "title": title, "excerpt": excerpt,
+                }));
             }
         }
 
@@ -455,6 +412,403 @@ fn to_fts_match(raw: &str) -> String {
         .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
         .collect::<Vec<_>>()
         .join(" OR ")
+}
+
+// 保存 HTML だけを読む。属性内の > はタグを閉じず、読めない言及から先は使わない。
+fn snippet_tag(mut rest: &str) -> Option<(&str, bool, bool, &str)> {
+    let end = rest.find(|c: char| c.is_whitespace() || matches!(c, '>' | '/'))?;
+    let name = &rest[..end];
+    if name.is_empty() || name.contains('<') {
+        return None;
+    }
+    rest = &rest[end..];
+    let mut kind = None;
+    let mut ty = None;
+    loop {
+        rest = rest.trim_start();
+        if let Some(tail) = rest.strip_prefix('>').or_else(|| rest.strip_prefix("/>")) {
+            let mention = ty.is_some_and(|v: &str| v.eq_ignore_ascii_case("mention"));
+            return Some((name, mention, kind == Some("scene"), tail));
+        }
+        let end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '=' | '<' | '>' | '/' | '\'' | '"'))?;
+        if end == 0 {
+            return None;
+        }
+        let key = &rest[..end];
+        rest = rest[end..].trim_start();
+        let Some(value) = rest.strip_prefix('=') else {
+            if key.eq_ignore_ascii_case("mention") {
+                return None;
+            }
+            continue;
+        };
+        let value = value.trim_start();
+        let quote @ ('\'' | '"') = value.chars().next()? else {
+            return None;
+        };
+        let (value, tail) = value[1..].split_once(quote)?;
+        rest = tail;
+        if key.eq_ignore_ascii_case("data-type") {
+            if !value.eq_ignore_ascii_case("mention")
+                && value.to_ascii_lowercase().contains("mention")
+            {
+                return None;
+            }
+            ty.get_or_insert(value);
+        } else if key.eq_ignore_ascii_case("data-kind") {
+            kind.get_or_insert(value);
+        }
+    }
+}
+
+fn snippet_reference(value: &str) -> Option<char> {
+    match value {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        "nbsp" => Some('\u{a0}'),
+        _ => {
+            let digits = value.strip_prefix('#')?;
+            let (digits, radix) = digits
+                .strip_prefix(['x', 'X'])
+                .map_or((digits, 10), |s| (s, 16));
+            if digits.len() > 10 || digits.starts_with('+') {
+                return None;
+            }
+            let code = u64::from_str_radix(digits, radix).ok()?;
+            Some(
+                u32::try_from(code)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .filter(|c| *c != '\0')
+                    .unwrap_or(char::REPLACEMENT_CHARACTER),
+            )
+        }
+    }
+}
+
+// None は通常の索引をそのまま使う行。空文字も含め Some は必ず再照合する。
+fn snippet_search_text(mut html: &str) -> Option<String> {
+    let (start, _) = html.split_once([' ', '\t', '\r', '\n', '\x0c', '/', '>'])?;
+    if !matches!(
+        start,
+        "<p" | "<h1"
+            | "<h2"
+            | "<h3"
+            | "<h4"
+            | "<h5"
+            | "<h6"
+            | "<blockquote"
+            | "<ul"
+            | "<ol"
+            | "<pre"
+            | "<table"
+            | "<div"
+            | "<hr"
+    ) || !html.to_ascii_lowercase().contains("mention")
+    {
+        return None;
+    }
+    let mut text = String::new();
+    let mut depth = 0usize;
+    let mut hidden = false;
+    // 場面の言及も閉じていなければ除く。閉じるまで表示開始位置を覚える。
+    let mut spans = Vec::new();
+    let mut skip: Option<String> = None;
+    while !html.is_empty() {
+        let visible = depth == 0 && skip.is_none();
+        if let Some(rest) = html.strip_prefix("<!--") {
+            let Some((_, tail)) = rest.split_once("-->") else {
+                hidden = true;
+                break;
+            };
+            html = tail;
+        } else if let Some(rest) = html.strip_prefix('<') {
+            let closing = rest.starts_with('/');
+            let raw = rest.strip_prefix('/').unwrap_or(rest);
+            let Some((name, mention, scene, tail)) = snippet_tag(raw) else {
+                if raw.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("span")) {
+                    hidden = true;
+                    break;
+                }
+                if visible {
+                    text.push('<');
+                }
+                html = rest;
+                continue;
+            };
+            let name = name.to_ascii_lowercase();
+            let name = name.as_str();
+            let block = closing
+                && matches!(
+                    name,
+                    "p" | "h1"
+                        | "h2"
+                        | "h3"
+                        | "h4"
+                        | "h5"
+                        | "h6"
+                        | "li"
+                        | "blockquote"
+                        | "div"
+                        | "pre"
+                        | "tr"
+                        | "td"
+                        | "th"
+                );
+            if block {
+                if let Some(start) = spans.drain(..).flatten().next() {
+                    text.truncate(start);
+                    hidden = true;
+                }
+                depth = 0;
+            }
+            if name == "span" {
+                if closing && depth > 0 {
+                    depth -= 1;
+                } else if closing {
+                    spans.pop();
+                } else if depth != 0 || (mention && !scene) {
+                    hidden = true;
+                    depth += 1;
+                } else {
+                    spans.push((mention && scene).then_some(text.len()));
+                }
+            } else if depth == 0 {
+                if closing && skip.as_deref() == Some(name) {
+                    skip = None;
+                } else if skip.is_none() {
+                    let scene_break = name == "div"
+                        && !closing
+                        && raw[..raw.len() - tail.len()].contains("scene-break");
+                    if scene_break || (!closing && matches!(name, "rt" | "rp" | "script" | "style"))
+                    {
+                        skip = Some(name.to_string());
+                    }
+                    if (!closing && name == "br")
+                        || ((block || scene_break || name == "hr") && !text.ends_with('\n'))
+                    {
+                        text.push('\n');
+                    }
+                }
+            }
+            html = tail;
+        } else if let Some(rest) = html.strip_prefix('&') {
+            if visible {
+                if let Some(end) = rest.bytes().take(13).position(|b| b == b';') {
+                    if let Some(ch) = snippet_reference(&rest[..end]) {
+                        text.push(ch);
+                        html = &rest[end + 1..];
+                        continue;
+                    }
+                }
+                text.push('&');
+            }
+            html = rest;
+        } else {
+            let end = html.find(['<', '&']).unwrap_or(html.len());
+            if visible {
+                text.push_str(&html[..end]);
+            }
+            html = &html[end..];
+        }
+    }
+    if let Some(start) = spans.into_iter().flatten().next() {
+        text.truncate(start);
+        hidden = true;
+    }
+    hidden.then_some(text)
+}
+
+fn snippet_tag_names(cache: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<serde_json::Value>>(cache)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|tag| {
+            tag.as_str()
+                .or_else(|| tag.get("name")?.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+fn matches_snippet(
+    like: &mut rusqlite::Statement<'_>,
+    query: &str,
+    title: &str,
+    body: &str,
+    tags: &[String],
+) -> rusqlite::Result<bool> {
+    for token in query.split_whitespace() {
+        let unicode = token.chars().count() >= 3;
+        let pattern = if unicode {
+            format!("%{}%", token.to_lowercase())
+        } else {
+            format!("%{token}%")
+        };
+        for field in [title, body]
+            .into_iter()
+            .chain(tags.iter().map(String::as_str))
+        {
+            let folded;
+            let field = if unicode {
+                folded = field.to_lowercase();
+                &folded
+            } else {
+                field
+            };
+            if like.query_row([field, &pattern], |row| row.get::<_, bool>(0))? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+// 通常行の LIKE と属性の扱いは呼び出し側ごとの従来の条件を保つ。
+type OrdinarySnippetFilter = fn(&str, &str, &str, &[String]) -> bool;
+
+/// 言及を除いた文字列で照合し、順位を決めた後で上限を適用する。
+pub fn search_snippet_rows(
+    conn: &Connection,
+    project: &str,
+    query: &str,
+    limit: i64,
+    english: bool,
+    ordinary_filter: Option<OrdinarySnippetFilter>,
+) -> rusqlite::Result<Vec<(String, String, String)>> {
+    let expression = to_fts_match(query);
+    let short = expression.is_empty();
+    let snapshot = if conn.is_autocommit() {
+        Some(conn.unchecked_transaction()?)
+    } else {
+        None
+    };
+    let mut projected = false;
+    if !short {
+        let mut stmt = conn.prepare(
+            "SELECT content FROM snippets WHERE project_id = ?1 AND content LIKE '%<span%mention%'",
+        )?;
+        let mut possible = stmt.query([project])?;
+        while let Some(row) = possible.next()? {
+            if snippet_search_text(&row.get::<_, String>(0)?).is_some() {
+                projected = true;
+                break;
+            }
+        }
+    }
+    // BM25 は一致した行だけでなく索引全体の文書長と語の頻度にも依存する。
+    // 言及がある作品だけ、検索中のメモリに可視文字の索引を作る。元の DB は変更しない。
+    let index = if projected {
+        let memory = Connection::open_in_memory()?;
+        let tokenizer = if english {
+            "porter unicode61"
+        } else {
+            "trigram"
+        };
+        memory.execute_batch(&format!(
+            "PRAGMA temp_store=MEMORY; BEGIN;
+            CREATE VIRTUAL TABLE visible USING fts5(title, body, tags, content='', tokenize='{tokenizer}')"
+        ))?;
+        Some(memory)
+    } else {
+        None
+    };
+    let mut hits = Vec::new();
+    let mut pending = std::collections::BTreeMap::new();
+    let mut like = conn.prepare("SELECT ?1 LIKE ?2")?;
+    let mut insert = index
+        .as_ref()
+        .map(|db| {
+            db.prepare("INSERT INTO visible(rowid, title, body, tags) VALUES (?1, ?2, ?3, ?4)")
+        })
+        .transpose()?;
+    let fts = if english {
+        "snippets_fts_en"
+    } else {
+        "snippets_fts"
+    };
+    let (sql, pattern) = if short {
+        let (candidate, pattern) = if ordinary_filter.is_some() {
+            ("title LIKE ?2 OR content LIKE ?2", format!("%{query}%"))
+        } else {
+            let literal = query
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            ("title LIKE ?2 ESCAPE '\\' OR content LIKE ?2 ESCAPE '\\' OR tags_cache LIKE ?2 ESCAPE '\\'", format!("%{literal}%"))
+        };
+        (format!("SELECT id, title, content, COALESCE(tags_cache,''), COALESCE(({candidate}), 0) AS hit
+            FROM snippets WHERE project_id = ?1 AND (hit OR content LIKE '%<span%mention%')"), pattern)
+    } else if projected {
+        // 通常行の採否は元の索引の MATCH。メモリ上の索引は順位だけに使う。
+        (
+            format!(
+                "SELECT id, title, content, COALESCE(tags_cache,''),
+            rowid IN (SELECT rowid FROM {fts} WHERE {fts} MATCH ?2), rowid
+            FROM snippets WHERE project_id = ?1 ORDER BY rowid"
+            ),
+            expression.clone(),
+        )
+    } else {
+        (format!("SELECT s.id, s.title, s.content, COALESCE(s.tags_cache,''), 1 FROM {fts}
+            JOIN snippets s ON s.rowid = {fts}.rowid WHERE s.project_id = ?1 AND {fts} MATCH ?2 ORDER BY rank"), expression.clone())
+    };
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query([project, &pattern])?;
+    while let Some(row) = rows.next()? {
+        if !projected && hits.len() >= limit as usize {
+            break;
+        }
+        let title: String = row.get(1)?;
+        let raw: String = row.get(2)?;
+        let cache: String = row.get(3)?;
+        let text = snippet_search_text(&raw);
+        let tags = snippet_tag_names(&cache);
+        let keep = if let Some(body) = &text {
+            matches_snippet(&mut like, query, &title, body, &tags)?
+        } else {
+            row.get::<_, bool>(4)?
+                && ordinary_filter.is_none_or(|allow| allow(query, &title, &raw, &tags))
+        };
+        if let Some(insert) = &mut insert {
+            let names = text.as_ref().map(|_| tags.join("\n"));
+            let rowid: i64 = row.get(5)?;
+            insert.execute(rusqlite::params![
+                rowid,
+                title,
+                text.as_ref().unwrap_or(&raw),
+                names.as_ref().unwrap_or(&cache)
+            ])?;
+            if keep {
+                pending.insert(rowid, (row.get(0)?, title, cache));
+            }
+        } else if keep {
+            hits.push((row.get(0)?, title, cache));
+        }
+    }
+    if let Some(index) = &index {
+        let mut rank = index
+            .prepare("SELECT rowid FROM visible WHERE visible MATCH ?1 ORDER BY rank, rowid")?;
+        let mut scores = rank.query([expression])?;
+        while hits.len() < limit as usize {
+            let Some(score) = scores.next()? else { break };
+            if let Some(hit) = pending.remove(&score.get::<_, i64>(0)?) {
+                hits.push(hit);
+            }
+        }
+        // ワイルドカードなど、可視文字にだけ一致した行は同順位として挿入順に並べる。
+        hits.extend(pending.into_values().take(limit as usize - hits.len()));
+    }
+    drop(rows);
+    if let Some(snapshot) = snapshot {
+        snapshot.commit()?;
+    }
+    Ok(hits)
 }
 
 /// Repopulate the English FTS tables and refresh both Codex tokenizers.
@@ -915,6 +1269,100 @@ mod tests {
                 "{scope}",
             );
         }
+    }
+
+    #[test]
+    fn snippet_search_filters_before_limit_and_ranks_without_mentions() {
+        let db = current_schema_memory().unwrap();
+        seed_scene_search(&db, "ja", "needle");
+        db.with_conn(|conn| {
+            for id in ["c1", "c2"] {
+                conn.execute(
+                    "INSERT INTO codex_entries (id, project_id, type, name) VALUES (?1, 'lp', 'character', ?2)",
+                    [id, &format!("needle {id}")],
+                )?;
+            }
+            Ok(())
+        }).unwrap();
+        let search = |scope, query, limit| db.search_fts("lp", query, scope, limit).unwrap();
+        let others = |limit| {
+            search("all", "needle", limit)
+                .into_iter()
+                .filter(|row| row["sourceType"] != "snippet")
+                .collect::<Vec<_>>()
+        };
+        let before = [others(1), others(50)];
+        assert_eq!(before[0].len(), 2);
+        assert_eq!(before[1].len(), 7);
+        for label in ["needle".repeat(40), "別".into()] {
+            db.with_conn(|conn| {
+                conn.execute("DELETE FROM snippets WHERE project_id = 'lp'", [])?;
+                let span = format!(r#"<span data-type="mention" data-id="h" data-label="{label}">@{label}</span>"#);
+                let mut insert = conn.prepare("INSERT INTO snippets (id, project_id, title, content) VALUES (?1, 'lp', '題', ?2)")?;
+                for i in 0..55 {
+                    insert.execute([format!("m{i}"), format!("<p>{span}</p>")])?;
+                }
+                insert.execute(["a", &format!("<p>needle{span}</p>")])?;
+                insert.execute(["b", "<p>needle<span data-type=\"mention\">別</span></p>"])?;
+                Ok(())
+            }).unwrap();
+            for query in ["needle", "ne", "n__dle"] {
+                assert_eq!(ids(&search("snippets", query, 100)), ["a", "b"], "{query}");
+                assert_eq!(ids(&search("snippets", query, 1)), ["a"], "{query}");
+            }
+            assert_eq!([others(1), others(50)], before);
+        }
+    }
+
+    #[test]
+    fn snippet_search_omits_nested_and_incomplete_mentions() {
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../../electron/shared/readDomain/lib/mentionSpanCases.json"
+        ))
+        .unwrap();
+        for case in cases {
+            let raw = case["input"].as_str().unwrap();
+            if raw.contains("秘密") || raw.contains("@secret-name") || raw.contains("@場面</p>")
+            {
+                let text = super::snippet_search_text(raw).expect(raw);
+                assert!(
+                    !text.contains("秘密") && !text.contains("secret-name"),
+                    "{raw}"
+                );
+                assert!(
+                    !text.contains("@場面")
+                        || case["rust_expected"].as_str().unwrap().contains("@場面"),
+                    "{raw}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn snippet_search_keeps_ordinary_fts_hits_and_limit() {
+        let db = current_schema_memory().unwrap();
+        seed_scene_search(&db, "en", "unrelated");
+        db.with_conn(|conn| {
+            for i in 0..55 {
+                conn.execute(
+                    "INSERT INTO snippets (id, project_id, title, content) VALUES (?1, 'lp', 'Title', ?2)",
+                    rusqlite::params![format!("s{i}"), "running ".repeat(i + 1)],
+                )?;
+            }
+            Ok(())
+        }).unwrap();
+        let search = || ids(&db.search_fts("lp", "runs", "snippets", 100).unwrap());
+        let before = search();
+        assert_eq!(before.len(), 50);
+        assert_eq!(before[0], "s54");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO snippets (id, project_id, title, content) VALUES ('m', 'lp', 'Title', ?1)",
+                [r#"<p><span data-type="mention">runs</span>running</p>"#],
+            )?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(search(), before);
     }
 
     #[test]

@@ -774,41 +774,32 @@ fn snippet_like_contains(text: &str, token: &str) -> bool {
     true
 }
 
-fn snippet_private_hit(raw: &str, query: &str) -> bool {
-    crate::tools::snippets::snippet_mention_secrets(raw)
-        .iter()
-        .any(|secret| {
+// 言及のない行だけに適用する、従来の HTML 属性と語幹一致の扱い。
+fn keep_ordinary_snippet(query: &str, title: &str, raw: &str, tags: &[String]) -> bool {
+    if !raw.contains('<') {
+        return true;
+    }
+    let attributes = crate::tools::snippets::snippet_mention_secrets(raw);
+    if attributes.is_empty() {
+        return true;
+    }
+    let matches = |text: &str| {
+        if fts_tokens(query).next().is_none() {
+            return snippet_like_contains(text, query);
+        }
+        let folded = text.to_lowercase();
+        fts_tokens(query).any(|token| folded.contains(&token.to_lowercase()))
+    };
+    matches(title)
+        || tags.iter().any(|tag| matches(tag))
+        || matches(&crate::tools::snippets::snippet_text(raw.to_string()))
+        || !attributes.iter().any(|value| {
             query.split_whitespace().any(|token| {
                 let prefix = token.to_lowercase().chars().take(4).collect::<String>();
-                snippet_like_contains(secret, token)
-                    || (prefix.chars().count() >= 4 && secret.to_lowercase().contains(&prefix))
+                snippet_like_contains(value, token)
+                    || (prefix.chars().count() >= 4 && value.to_lowercase().contains(&prefix))
             })
         })
-}
-
-fn register_snippet_search(conn: &Connection) -> rusqlite::Result<()> {
-    use rusqlite::functions::FunctionFlags;
-    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
-    conn.create_scalar_function("grimodex_snippet_text", 1, flags, |ctx| {
-        Ok(crate::tools::snippets::snippet_text(ctx.get(0)?))
-    })?;
-    conn.create_scalar_function("grimodex_snippet_fts_hit", 2, flags, |ctx| {
-        let text = match ctx.get_raw(0) {
-            rusqlite::types::ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
-                Ok(text) => text.to_lowercase(),
-                Err(_) => return Ok(false),
-            },
-            _ => ctx.get::<String>(0)?.to_lowercase(),
-        };
-        let query = ctx.get::<String>(1)?;
-        let hit = fts_tokens(&query).any(|token| text.contains(&token.to_lowercase()));
-        Ok(hit)
-    })?;
-    conn.create_scalar_function("grimodex_snippet_private_hit", 2, flags, |ctx| {
-        let raw = ctx.get::<String>(0)?;
-        let query = ctx.get::<String>(1)?;
-        Ok(snippet_private_hit(&raw, &query))
-    })
 }
 
 pub fn search_fts(
@@ -927,58 +918,23 @@ pub fn search_fts(
     }
 
     if scope == "all" || scope == "snippets" {
-        register_snippet_search(conn)?;
-        // 元の候補と順位を保ち、一覧と同じ本文・題・タグ名で絞ってから件数を決める。
-        let (source, candidate, order, pattern) = if use_like {
-            (
-                "snippets s",
-                "(s.title LIKE ?2 OR s.content LIKE ?2)",
-                "",
-                &like_pattern,
-            )
-        } else {
-            (
-                "snippets_fts JOIN snippets s ON s.rowid = snippets_fts.rowid",
-                "snippets_fts MATCH ?2",
-                "ORDER BY rank",
-                &match_expr,
-            )
-        };
-        let matches = |field: &str| {
-            if use_like {
-                format!("{field} LIKE ?2")
-            } else {
-                format!("grimodex_snippet_fts_hit({field}, ?4)")
-            }
-        };
-        let title = matches("s.title");
-        let body = matches("grimodex_snippet_text(s.content)");
-        let tag = matches(
-            "CASE WHEN t.type = 'text' THEN t.value
-                  WHEN t.type = 'object' AND json_type(t.value, '$.name') = 'text'
-                  THEN json_extract(t.value, '$.name') ELSE '' END",
-        );
-        let mut stmt = conn.prepare(&format!(
-            "SELECT s.id, s.title, COALESCE(s.tags_cache, '')
-             FROM {source}
-             WHERE s.project_id = ?1 AND {candidate}
-               AND ({title} OR {body} OR EXISTS (
-                 SELECT 1 FROM json_each(CASE WHEN json_valid(s.tags_cache) THEN s.tags_cache END) t
-                 WHERE typeof(t.key) = 'integer' AND {tag}
-               ) OR NOT grimodex_snippet_private_hit(s.content, ?4))
-             {order} LIMIT ?3"
-        ))?;
-        let rows = stmt.query_map(params![project_id, pattern, lim, query], |row| {
-            Ok(SearchResult {
+        let rows = grimodex_db::fts::search_snippet_rows(
+            conn,
+            project_id,
+            query,
+            lim,
+            false,
+            Some(keep_ordinary_snippet),
+        )
+        .context("search snippets")?;
+        for (id, title, excerpt) in rows {
+            results.push(SearchResult {
                 source_type: "snippet".to_string(),
-                id: row.get(0)?,
-                title: row.get(1)?,
-                excerpt: row.get(2)?,
+                id,
+                title,
+                excerpt,
                 summary_unreadable: false,
-            })
-        })?;
-        for r in rows {
-            results.push(r.context("search snippets")?);
+            });
         }
     }
 
@@ -5206,6 +5162,91 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn search_snippets_matches_only_visible_fields() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        conn.execute_batch("CREATE VIRTUAL TABLE snippets_fts USING fts5(title, content, tags_cache, tokenize='trigram')").unwrap();
+        let cases: Vec<(String, String, String, bool)> = serde_json::from_str(include_str!(
+            "../../../../electron/shared/readDomain/core/snippetSearchCases.json"
+        ))
+        .unwrap();
+        for (label, query, visible, matches) in cases {
+            conn.execute_batch("DELETE FROM snippets; DELETE FROM snippets_fts")
+                .unwrap();
+            let span = format!(
+                r#"<span data-type="mention" data-id="h" data-label="{label}">@{label}</span>"#
+            );
+            for (id, title, tag, body) in [
+                ("title", visible.as_str(), "", ""),
+                ("tag", "", visible.as_str(), ""),
+                ("body", "", "", visible.as_str()),
+            ] {
+                conn.execute(
+                    "INSERT INTO snippets (id, project_id, title, content, tags_cache) VALUES (?1, 'p1', ?2, ?3, ?4)",
+                    params![id, format!("題{title}"), format!("<p>{span}{body}</p>"), serde_json::json!([{"name": tag}]).to_string()],
+                ).unwrap();
+            }
+            conn.execute_batch("INSERT INTO snippets_fts(rowid, title, content, tags_cache) SELECT rowid, title, content, tags_cache FROM snippets").unwrap();
+            let mut ids = search_fts(&conn, "p1", &query, "snippets", 50)
+                .unwrap()
+                .into_iter()
+                .map(|hit| hit.id)
+                .collect::<Vec<_>>();
+            ids.sort();
+            let expected = if matches {
+                vec!["body", "tag", "title"]
+            } else {
+                vec![]
+            };
+            assert_eq!(ids, expected, "{query}: {visible}");
+        }
+    }
+
+    #[test]
+    fn search_snippets_preserves_original_match_for_ordinary_rows() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        conn.execute_batch(
+            r#"INSERT INTO snippets (id, project_id, title, content) VALUES
+                ('ordinary', 'p1', '題', 'running'),
+                ('mention', 'p1', '題', '<p><span data-type="mention">runs</span></p>');
+               CREATE VIRTUAL TABLE snippets_fts USING fts5(title, content, tags_cache, tokenize='porter unicode61');
+               INSERT INTO snippets_fts(rowid, title, content, tags_cache)
+               SELECT rowid, title, content, tags_cache FROM snippets;"#,
+        )
+        .unwrap();
+        let hits = search_fts(&conn, "p1", "runs", "snippets", 1).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "ordinary");
+    }
+
+    #[test]
+    fn search_snippets_order_ignores_mention_length_and_frequency() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        conn.execute_batch("CREATE VIRTUAL TABLE snippets_fts USING fts5(title, content, tags_cache, tokenize='trigram')").unwrap();
+        for label in ["別".to_string(), "needle".repeat(20)] {
+            conn.execute_batch("DELETE FROM snippets; DELETE FROM snippets_fts")
+                .unwrap();
+            for (id, name) in [("a", "別"), ("b", &label)] {
+                let body = format!(
+                    r#"<p>needle<span data-type="mention" data-id="h" data-label="{name}">@{name}</span></p>"#
+                );
+                conn.execute("INSERT INTO snippets (id, project_id, title, content) VALUES (?1, 'p1', '題', ?2)", [id, &body]).unwrap();
+            }
+            conn.execute_batch("INSERT INTO snippets_fts(rowid, title, content, tags_cache) SELECT rowid, title, content, tags_cache FROM snippets").unwrap();
+            for limit in [1, 50] {
+                let ids = search_fts(&conn, "p1", "needle", "snippets", limit)
+                    .unwrap()
+                    .into_iter()
+                    .map(|hit| hit.id)
+                    .collect::<Vec<_>>();
+                assert_eq!(ids, ["a", "b"][..limit.min(2) as usize]);
+            }
+        }
+    }
+
+    #[test]
     fn search_snippets_matches_private_mentions_like_sqlite() {
         let conn = make_simple_db();
         insert_project(&conn, "p1", "Novel");
@@ -5215,30 +5256,23 @@ pub(crate) mod tests {
             [format!("<p>{raw}</p>")],
         )
         .unwrap();
-        for (query, matches) in [
-            ("旧_", true),
-            ("_札", true),
-            ("旧%", true),
-            ("%札", true),
-            ("闇_", false),
-            (r"\_", false),
-        ] {
+        for query in ["旧_", "_札", "旧%", "%札", "闇_", r"\_"] {
             let hits = search_fts(&conn, "p1", query, "snippets", 10).unwrap();
             assert!(hits.is_empty(), "{query}");
-            assert_eq!(snippet_private_hit(raw, query), matches, "{query}");
         }
     }
 
     #[test]
-    fn snippet_private_hit_checks_substrings_and_four_character_prefixes() {
-        let raw = r#"<span data-type="mention" data-id="h">needle-tail</span>"#;
-        assert!(snippet_private_hit(raw, "needless"));
-        assert!(snippet_private_hit(raw, "n%il"));
-        assert!(snippet_private_hit(raw, "nee"));
+    fn ordinary_snippet_preserves_attribute_and_stem_handling() {
+        let raw = r#"<p title="needle-tail">running</p>"#;
+        for query in ["needless", "n%il", "nee"] {
+            assert!(!keep_ordinary_snippet(query, "題", raw, &[]));
+        }
+        assert!(keep_ordinary_snippet("runs", "題", raw, &[]));
     }
 
     #[test]
-    fn search_snippets_uses_visible_first_then_private_attribute_check() {
+    fn search_snippets_accepts_a_matching_title_with_mentions() {
         let conn = make_simple_db();
         insert_project(&conn, "p1", "Novel");
         conn.execute(
