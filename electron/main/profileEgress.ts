@@ -531,6 +531,7 @@ const INTERNAL_COMMANDS = new Set([
   "narrative_extraction_append_decision",
   "narrative_extraction_append_human_decision",
   "narrative_extraction_append_revision",
+  "narrative_extraction_discard_unreadable_d4_proposal",
   "narrative_extraction_apply_commit",
   "narrative_extraction_cancel_run",
   "narrative_extraction_capture_workspace_binding",
