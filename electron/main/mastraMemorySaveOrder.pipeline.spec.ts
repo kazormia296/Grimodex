@@ -543,6 +543,7 @@ it.each([
   expect(f.send).toHaveBeenCalledTimes(
     tool ? 2 : mode === "start-stop" ? 0 : 1,
   );
+  if (mode === "start-stop") expect(f.writes).toHaveLength(0);
   const count =
     mode === "observe"
       ? 4
@@ -562,12 +563,39 @@ it.each([
   await new Promise((resolve) => setTimeout(resolve, 50));
   expect(f.counts()).toEqual(expected);
   // 仕込んだ失敗の理由の log は、1 回の失敗につき 2 回受ける。
+  // 開始の途中で止めた回は Mastra の実行に入らないので、処理器の失敗の log は出ない。
   expect(logs.reasons).toHaveLength(
     mode === "storage" ||
-      ["start-stop", "send-stop", "save-stop", "follow-stop"].includes(mode)
+      ["send-stop", "save-stop", "follow-stop"].includes(mode)
       ? 2
       : 0,
   );
+});
+
+it("開始の途中で止めた回の後も、同じ会話の次の回が始まって保存される", async () => {
+  const f = await fixture();
+  const stop = () => f.owner.cancel(f.context, { turnId: f.request.turnId });
+  f.start.mockImplementationOnce(async (input) => {
+    stop();
+    return f.native.agentRunStart(input);
+  });
+  await expect(f.generate()).rejects.toThrow("MASTRA_AGENT_TURN_CANCELLED");
+  expect((await f.run())?.status).toBe("cancelled");
+  expect(f.send).not.toHaveBeenCalled();
+  expect(f.writes).toHaveLength(0);
+  expect(f.counts()).toEqual([0, 0, 0]);
+  const next = {
+    ...f.request,
+    turnId: randomUUID(),
+    chatMessageId: randomUUID(),
+    userMessageId: randomUUID(),
+  };
+  await expect(f.generate(next)).resolves.toMatchObject({
+    status: "completed",
+  });
+  await f.finish(next);
+  expect(f.counts()).toEqual([1, 0, 1]);
+  expect(f.writes.map((w) => w.operation)).toEqual(["save"]);
 });
 
 it.each(["ask_user", "propose_scene_body"] as const)(

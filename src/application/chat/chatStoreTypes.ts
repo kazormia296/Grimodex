@@ -332,6 +332,8 @@ export interface ChatState {
       mentionedCodexIds?: string[];
       /** 再生成時に、新回答の永続化成功後だけ置換削除する旧回答ID。 */
       _replaceAssistantMessageId?: string;
+      /** 中断の帯を残す追記では、main の競合判定を経ない旧経路を使わない。 */
+      _mastraOnly?: boolean;
       /** 送り直し・再生成で使い続ける元の user 行。 */
       _sourceUserMessage?: import("./chatTurnUserRow").SourceUserRow;
       /** 429 リトライの内部カウンタ（外部呼び出しでは指定しない）。

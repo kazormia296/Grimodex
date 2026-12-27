@@ -1,0 +1,334 @@
+import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { AGENT_RUN_RESUME_COMMANDS } from "../shared/agentRunResumeWire.js";
+import type { NapiBackendLike } from "../shared/ipcContract.js";
+import { createAgentApprovalRuns } from "./agentApprovalRuns.js";
+import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
+import type { createAgentRunRecorder } from "./agentRunRecorder.js";
+import { createProductAgentRunRecording } from "./agentRunRecordingFactory.js";
+import { createProfileEgressGate } from "./profileEgress.js";
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
+
+const { getWindow } = vi.hoisted(() => ({ getWindow: vi.fn() }));
+vi.mock("electron", () => ({ dialog: {} }));
+vi.mock("./windows.js", () => ({ getWindow }));
+
+type Native = NapiBackendLike &
+  Required<
+    Pick<
+      NapiBackendLike,
+      | "seedSampleWorkspace"
+      | "openWorkspace"
+      | "shutdownWorkspaceLifecycle"
+      | "agentRunStart"
+    >
+  >;
+const addon = path.resolve(
+  __dirname,
+  "../native/grimodex-node/grimodex-node.node",
+);
+const { Backend } = createRequire(import.meta.url)(addon) as {
+  Backend: new (appData: string) => Native;
+};
+const { interruptedStatus, interruptedContent, closeAfterPreserve, resume } =
+  AGENT_RUN_RESUME_COMMANDS;
+const result = (status: string, fields = {}) => ({
+  ok: true,
+  value: { status, ...fields },
+});
+
+async function fixture() {
+  const root = await mkdtemp(
+    path.join(os.tmpdir(), "grimodex-mastra-discard-"),
+  );
+  const native = new Backend(root);
+  onTestFinished(async () => {
+    await native.shutdownWorkspaceLifecycle();
+    await rm(root, { recursive: true, force: true });
+  });
+  const { projectId, path: expectedWorkspacePath } = JSON.parse(
+    await native.seedSampleWorkspace(
+      "ja",
+      '{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}',
+    ),
+  ) as { projectId: string; path: string };
+  const profile = await createProfileEgressGate(native);
+  const opened = await native.openWorkspace(expectedWorkspacePath);
+  profile.observeWorkspaceOpenResult?.(opened, expectedWorkspacePath);
+  const recording = createProductAgentRunRecording({
+    backend: native,
+    profile,
+    approvalRuns: createAgentApprovalRuns({ onChanged: () => undefined }),
+    heartbeatIntervalMs: 0,
+  });
+  onTestFinished(() => recording.shutdown());
+  const config = recording.legacyRunRecording;
+  if (!config.enabled) throw new Error("記録を開始できません");
+  const recorder = config.recorder as ReturnType<typeof createAgentRunRecorder>;
+  const sender = Object.assign(new EventEmitter(), {
+    id: 7,
+    isDestroyed: () => false,
+  });
+  getWindow.mockReturnValue({ webContents: sender, isDestroyed: () => false });
+  const event = { sender } as Parameters<typeof dispatchAgentRunInvoke>[2];
+  const invoke = (command: string, args: unknown) =>
+    dispatchAgentRunInvoke(command, args, event, config, profile, {
+      backend: native,
+      capabilities: new Map(),
+    });
+  const db = await openSqliteInChildProcess(
+    path.join(expectedWorkspacePath, "grimodex.db"),
+  );
+  onTestFinished(() => db.close());
+  const rows = (table: string) =>
+    db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all();
+  const related = () =>
+    Promise.all(
+      ["chat_messages", "agent_run_interactions", "mastra_message_parts"].map(
+        rows,
+      ),
+    );
+  const runs = () => rows("agent_runs");
+  const scope = { projectId, expectedWorkspacePath, chatSessionId: "chat" };
+  for (const id of [scope.chatSessionId, "other"]) {
+    await db
+      .prepare(
+        "INSERT INTO chat_sessions(id, project_id, title) VALUES (?, ?, ?)",
+      )
+      .run(id, projectId, id);
+  }
+  const turn = (chatSessionId = scope.chatSessionId) => ({
+    projectId,
+    chatSessionId,
+    senderId: sender.id,
+    operationId: randomUUID(),
+    route: "mastra" as const,
+    mastraMemoryTurn: true,
+    userMessageId: randomUUID(),
+    assistantMessageId: randomUUID(),
+    providerId: "anthropic",
+    modelId: "fixture-model",
+    endpointHash: "fixture-hash",
+  });
+  const first = turn();
+  const started = await recorder.start(first);
+  if (started.kind !== "recorded") throw new Error("記録を作成できません");
+  const target = { ...scope, runId: started.runId, expectedVersion: 1 };
+  const close = (changes = {}) =>
+    invoke(closeAfterPreserve, {
+      ...target,
+      operationId: randomUUID(),
+      ...changes,
+    });
+  const blocked = async () => {
+    const next = turn();
+    await expect(
+      native.agentRunStart({
+        runId: randomUUID(),
+        projectId,
+        chatSessionId: next.chatSessionId,
+        turnId: next.operationId,
+        route: next.route,
+        mastraMemoryTurn: true,
+        originUserMessageId: next.userMessageId,
+        originAssistantMessageId: next.assistantMessageId,
+        modelProviderId: next.providerId,
+        modelId: next.modelId,
+        endpointHash: next.endpointHash,
+      }),
+    ).rejects.toThrow("AGENT_RUN_UNFINISHED_SESSION_EXISTS");
+  };
+  return {
+    native,
+    db,
+    recorder,
+    first,
+    turn,
+    scope,
+    target,
+    invoke,
+    close,
+    runs,
+    related,
+    blocked,
+  };
+}
+
+it.each([null, "app_shutdown", "renderer_lost"] as const)(
+  "Mastra の中断を破棄して同じ会話で次の記録を開始する (保存済み: %s)",
+  async (saved) => {
+    const f = await fixture();
+    const { first, recorder, target, scope, invoke } = f;
+    if (saved) {
+      const insert = f.db.prepare(
+        "INSERT INTO chat_messages(id, session_id, role, content) VALUES (?, ?, ?, ?)",
+      );
+      await insert.run(
+        first.userMessageId,
+        first.chatSessionId,
+        "user",
+        "依頼",
+      );
+      await insert.run(
+        first.assistantMessageId,
+        first.chatSessionId,
+        "assistant",
+        "返答",
+      );
+    }
+    await recorder.interrupt(first, saved ?? "renderer_lost");
+    expect(await f.runs()).toMatchObject([
+      {
+        run_id: target.runId,
+        route: "mastra",
+        status: "interrupted",
+        checkpoint_step: 0,
+        origin_assistant_message_id: first.assistantMessageId,
+        finalizing_target_status: null,
+      },
+    ]);
+    await f.blocked();
+    expect(await invoke(interruptedStatus, scope)).toMatchObject(
+      result("found", {
+        phase: saved ? "saved_pending_discard" : "not_resumable",
+        reason: saved
+          ? { kind: "interrupt", code: saved }
+          : { kind: "not_resumable", code: "route_unsupported" },
+        resumable: false,
+        resumeKind: null,
+      }),
+    );
+    expect(
+      await invoke(resume, {
+        ...target,
+        requestId: randomUUID(),
+        operationId: randomUUID(),
+      }),
+    ).toEqual(result("not_resumable"));
+    expect(await invoke(interruptedContent, target)).toEqual(
+      result("found", {
+        next: "discard",
+        scope: "none",
+        userMessage: null,
+        assistantMessage: null,
+      }),
+    );
+    const before = await f.related();
+    expect(await f.close()).toEqual(result("discarded"));
+    expect(await f.related()).toEqual(before);
+    expect(await f.runs()).toMatchObject([
+      {
+        run_id: target.runId,
+        status: "discarded",
+        terminal_reason: "discarded_by_author",
+        tool_call_ledger: "[]",
+        version: 2,
+      },
+    ]);
+    expect(await invoke(interruptedStatus, scope)).toEqual(result("none"));
+    const next = f.turn();
+    expect(next.operationId).not.toBe(first.operationId);
+    expect(await recorder.start(next)).toMatchObject({ kind: "recorded" });
+  },
+);
+
+it.each(["waiting_user", "finalizing"])(
+  "Mastra の %s がある会話では開始と破棄を拒む",
+  async (status) => {
+    const f = await fixture();
+    const { first, recorder } = f;
+    if (status === "finalizing") {
+      await recorder.beginFinalizing(
+        first,
+        "completed",
+        first.assistantMessageId,
+      );
+    } else {
+      const executionId = randomUUID();
+      const tool = {
+        id: "question",
+        name: "ask_user",
+        input: { question: "選択" },
+      };
+      expect(
+        await recorder.recordResponse({
+          ...first,
+          executionId,
+          chatMessageId: first.assistantMessageId,
+          model: first.modelId,
+          toolUses: [tool],
+        }),
+      ).toBe("recorded");
+      const [{ argsDigest }] = JSON.parse(
+        String((await f.runs())[0].tool_call_ledger),
+      );
+      await f.native.agentRunOpenQuestion!({
+        runId: f.target.runId,
+        expectedVersion: 0,
+        executionId,
+        toolCallId: tool.id,
+        argsDigest,
+        interactionId: randomUUID(),
+        request: "選択",
+      });
+      recorder.forgetAll();
+    }
+    const before = await f.runs();
+    expect(before).toMatchObject([
+      { status, version: f.target.expectedVersion },
+    ]);
+    const related = await f.related();
+    await f.blocked();
+    expect(await f.close()).toEqual(result("conflict"));
+    expect(await f.runs()).toEqual(before);
+    expect(await f.related()).toEqual(related);
+  },
+);
+
+it("Mastra の破棄は会話・プロジェクト・版・状態を照合し、別の会話の開始を妨げない", async () => {
+  const f = await fixture();
+  const { recorder, first } = f;
+  const unchanged = async (changes: object, status: string) => {
+    const before = await f.runs();
+    const related = await f.related();
+    expect(await f.close(changes)).toEqual(result(status));
+    expect(await f.runs()).toEqual(before);
+    expect(await f.related()).toEqual(related);
+  };
+  await f.blocked();
+  await unchanged({ expectedVersion: 0 }, "conflict");
+  expect(
+    await recorder.recordResponse({
+      ...first,
+      executionId: randomUUID(),
+      chatMessageId: first.assistantMessageId,
+      model: first.modelId,
+      toolUses: [
+        { id: "call", name: "create_foreshadow", input: { title: "試験" } },
+      ],
+    }),
+  ).toBe("recorded");
+  await recorder.interrupt(first, "renderer_lost");
+  expect((await f.runs())[0].tool_call_ledger).not.toBe("[]");
+  await unchanged({ chatSessionId: "other" }, "refused");
+  await unchanged({ projectId: "other" }, "refused");
+  await unchanged({ expectedVersion: 0 }, "conflict");
+  const other = f.turn("other");
+  const started = await recorder.start(other);
+  if (started.kind !== "recorded") throw new Error("別の会話を開始できません");
+  const completed = await recorder.finishWithoutMessages(other, "completed");
+  expect(completed).toMatchObject({ status: "completed" });
+  await unchanged(
+    {
+      runId: started.runId,
+      chatSessionId: "other",
+      expectedVersion: completed!.version,
+    },
+    "conflict",
+  );
+});

@@ -649,6 +649,18 @@ pub fn get_run_view(db: &Database, run_id: &str, caller: Option<&str>) -> Result
     })
 }
 
+// 破棄の照合には回の列だけを使う。壊れた控えや段の内容を復元しない。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MastraDiscardOrigin {
+    route: &'static str,
+    project_id: String,
+    chat_session_id: String,
+    turn_id: String,
+    origin_user_message_id: String,
+    origin_assistant_message_id: Option<String>,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResumeState {
@@ -660,6 +672,8 @@ pub struct ResumeState {
     checkpoint_digest: Option<String>,
     checkpoint: Option<Value>,
     ledger: Vec<LedgerEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin_only: Option<MastraDiscardOrigin>,
 }
 
 /// 他 owner の finalizing は、回収（recover_finalizing）で interrupted になってから読める。
@@ -667,7 +681,8 @@ pub fn read_resume_state(db: &Database, run_id: &str, caller: Option<&str>) -> R
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(
             "SELECT version,status,execution_owner,checkpoint_step,checkpoint_digest,route,
-                    not_resumable_reason,checkpoint,tool_call_ledger
+                    not_resumable_reason,checkpoint,tool_call_ledger,project_id,chat_session_id,
+                    turn_id,origin_user_message_id,origin_assistant_message_id
                FROM agent_runs WHERE run_id=?1",
         )?;
         let mut rows = stmt.query([run_id])?;
@@ -683,6 +698,18 @@ pub fn read_resume_state(db: &Database, run_id: &str, caller: Option<&str>) -> R
 
         let route: String = row.get(5)?;
         let reason: Option<String> = row.get(6)?;
+        let origin_only = if route == RunRoute::Mastra.sql() && status == "interrupted" {
+            Some(MastraDiscardOrigin {
+                route: RunRoute::Mastra.sql(),
+                project_id: row.get(9)?,
+                chat_session_id: row.get(10)?,
+                turn_id: row.get(11)?,
+                origin_user_message_id: row.get(12)?,
+                origin_assistant_message_id: row.get(13)?,
+            })
+        } else {
+            None
+        };
         let (checkpoint, ledger) =
             if route == RunRoute::Mastra.sql() || reason.as_deref() == Some("restored_from_copy") {
                 (None, Vec::new())
@@ -709,9 +736,14 @@ pub fn read_resume_state(db: &Database, run_id: &str, caller: Option<&str>) -> R
             status,
             owned_by_caller,
             checkpoint_step: row.get(3)?,
-            checkpoint_digest: row.get(4)?,
+            checkpoint_digest: if origin_only.is_some() {
+                None
+            } else {
+                row.get(4)?
+            },
             checkpoint,
             ledger,
+            origin_only,
         })
     })
 }
