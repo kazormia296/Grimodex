@@ -288,9 +288,13 @@ const stop = () =>
   act(async () => {
     getActiveTurnStopper()!.stop();
   });
+// vi.dynamicImportSettled() は、同じ module の読込みが重なると完了より先に戻ることがある
+// （前の予約の読込みが残っている所へ次の予約が読み込む場合）。予約時刻の前に読込みが
+// 終わるように、再送処理の module を直接待つ。読込みを失敗させる試験もあるので成否は問わない。
 const advance = (ms = 10_000) =>
   act(async () => {
     await vi.dynamicImportSettled();
+    await import("@/application/chat/chatRateLimitRetryRun").catch(() => {});
     await vi.advanceTimersByTimeAsync(ms);
   });
 const move = (activeSessionId: string, activeProjectId = "p") =>
