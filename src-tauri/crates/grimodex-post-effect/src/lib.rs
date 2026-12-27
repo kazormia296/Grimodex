@@ -2474,6 +2474,18 @@ fn find_overlapping_open_annotation(
 // consistency run
 // ---------------------------------------------------------------------------
 
+struct AnnotationCandidates {
+    detected_model: String,
+    deduped: Vec<Value>,
+}
+
+struct ConsistencyCandidates {
+    detected_model: String,
+    deduped: Vec<Value>,
+    name_map: HashMap<String, String>,
+    detail_names_by_entry: HashMap<String, HashSet<String>>,
+}
+
 /// consistency チェックを 1 シーン分実行し、挿入したアノテーション数を返す。
 /// 進捗イベントや run ステータス更新は呼び出し側が担当する。
 #[allow(clippy::too_many_arguments)]
@@ -2494,6 +2506,39 @@ where
     R: PostEffectRuntime,
     A: PostEffectAiClient,
 {
+    let candidates = call_and_parse_consistency_scene(
+        runtime,
+        ai,
+        run_id,
+        project_id,
+        scene_id,
+        codex_payload_json,
+        scene_text,
+        system_prompt,
+        model_override,
+        prov,
+        &on_stage,
+    )
+    .await?;
+    save_consistency_scene(
+        runtime, run_id, project_id, scene_id, scene_text, candidates, on_stage,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_and_parse_consistency_scene(
+    runtime: &impl PostEffectRuntime,
+    ai: &impl PostEffectAiClient,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    codex_payload_json: &str,
+    scene_text: &str,
+    system_prompt: &str,
+    model_override: Option<&str>,
+    prov: &RoleProviderOverride,
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<ConsistencyCandidates> {
     tracing::info!(
         run_id = run_id,
         scene_id = scene_id,
@@ -2603,8 +2648,8 @@ where
     // entry_id の検証: LLM が hallucinate した存在しない entry_id を捨てる。
     // (silent に DB へ入れると entry_name が空の不格好な annotation になる)
     let mut hallucinated: Vec<String> = Vec::new();
-    let validated: Vec<&Value> = violations
-        .iter()
+    let validated: Vec<Value> = violations
+        .into_iter()
         .filter(|v| {
             if violation_has_valid_entry_id(v, &name_map) {
                 return true;
@@ -2629,9 +2674,8 @@ where
     }
 
     let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let deduped: Vec<&Value> = validated
-        .iter()
-        .copied()
+    let deduped = validated
+        .into_iter()
         .filter(|v| {
             let entry_id = v["entry_id"].as_str().unwrap_or("");
             let source_field = v["source_field"].as_str().unwrap_or("");
@@ -2645,6 +2689,29 @@ where
         })
         .collect();
 
+    Ok(ConsistencyCandidates {
+        detected_model,
+        deduped,
+        name_map,
+        detail_names_by_entry,
+    })
+}
+
+fn save_consistency_scene(
+    runtime: &impl PostEffectRuntime,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    scene_text: &str,
+    candidates: ConsistencyCandidates,
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<usize> {
+    let ConsistencyCandidates {
+        detected_model,
+        deduped,
+        name_map,
+        detail_names_by_entry,
+    } = candidates;
     tracing::info!(
         run_id = run_id,
         scene_id = scene_id,
@@ -2951,6 +3018,33 @@ where
     R: PostEffectRuntime,
     A: PostEffectAiClient,
 {
+    let candidates = call_and_parse_intra_scene(
+        runtime,
+        ai,
+        run_id,
+        project_id,
+        scene_id,
+        scene_text,
+        system_prompt,
+        &on_stage,
+    )
+    .await?;
+    save_intra_scene(
+        runtime, run_id, project_id, scene_id, scene_text, candidates, on_stage,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_and_parse_intra_scene(
+    runtime: &impl PostEffectRuntime,
+    ai: &impl PostEffectAiClient,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    scene_text: &str,
+    system_prompt: &str,
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<AnnotationCandidates> {
     tracing::info!(
         run_id = run_id,
         scene_id = scene_id,
@@ -3027,8 +3121,8 @@ where
     );
 
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let deduped: Vec<&Value> = pairs
-        .iter()
+    let deduped = pairs
+        .into_iter()
         .filter(|p| {
             let a_t = strong_normalize(p["a"]["found_text"].as_str().unwrap_or(""));
             let b_t = strong_normalize(p["b"]["found_text"].as_str().unwrap_or(""));
@@ -3038,6 +3132,26 @@ where
             seen.insert(key)
         })
         .collect();
+
+    Ok(AnnotationCandidates {
+        detected_model,
+        deduped,
+    })
+}
+
+fn save_intra_scene(
+    runtime: &impl PostEffectRuntime,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    scene_text: &str,
+    candidates: AnnotationCandidates,
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<usize> {
+    let AnnotationCandidates {
+        detected_model,
+        deduped,
+    } = candidates;
 
     on_stage(0.7, "saving");
     let count: usize = runtime.with_db(|db| {
@@ -3251,6 +3365,33 @@ where
     R: PostEffectRuntime,
     A: PostEffectAiClient,
 {
+    let candidates = call_and_parse_typo_scene(
+        runtime,
+        ai,
+        run_id,
+        project_id,
+        scene_id,
+        scene_text,
+        system_prompt,
+        &on_stage,
+    )
+    .await?;
+    save_typo_scene(
+        runtime, run_id, project_id, scene_id, scene_text, candidates, on_stage,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_and_parse_typo_scene(
+    runtime: &impl PostEffectRuntime,
+    ai: &impl PostEffectAiClient,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    scene_text: &str,
+    system_prompt: &str,
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<AnnotationCandidates> {
     tracing::info!(
         run_id = run_id,
         scene_id = scene_id,
@@ -3328,8 +3469,8 @@ where
 
     // dedupe: 同じ scene 内で同じ (found_text + suggestion) を 1 件にまとめる
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let deduped: Vec<&Value> = issues
-        .iter()
+    let deduped = issues
+        .into_iter()
         .filter(|p| {
             let ft = strong_normalize(p["found_text"].as_str().unwrap_or(""));
             let sg = strong_normalize(p["suggestion"].as_str().unwrap_or(""));
@@ -3339,6 +3480,26 @@ where
             seen.insert(format!("{ft}|{sg}"))
         })
         .collect();
+
+    Ok(AnnotationCandidates {
+        detected_model,
+        deduped,
+    })
+}
+
+fn save_typo_scene(
+    runtime: &impl PostEffectRuntime,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    scene_text: &str,
+    candidates: AnnotationCandidates,
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<usize> {
+    let AnnotationCandidates {
+        detected_model,
+        deduped,
+    } = candidates;
 
     on_stage(0.7, "saving");
     let count: usize = runtime.with_db(|db| {
@@ -3516,6 +3677,37 @@ where
     R: PostEffectRuntime,
     A: PostEffectAiClient,
 {
+    let candidates = call_and_parse_review_scene(
+        runtime,
+        ai,
+        run_id,
+        project_id,
+        scene_id,
+        scene_text,
+        system_prompt,
+        model_override,
+        prov,
+        &on_stage,
+    )
+    .await?;
+    save_review_scene(
+        runtime, run_id, project_id, scene_id, scene_text, candidates, on_stage,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_and_parse_review_scene(
+    runtime: &impl PostEffectRuntime,
+    ai: &impl PostEffectAiClient,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    scene_text: &str,
+    system_prompt: &str,
+    model_override: Option<&str>,
+    prov: &RoleProviderOverride,
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<AnnotationCandidates> {
     tracing::info!(
         run_id = run_id,
         scene_id = scene_id,
@@ -3584,8 +3776,8 @@ where
 
     // dedupe: 同じ scene 内で同じ (title + found_text) を 1 件にまとめる
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let deduped: Vec<&Value> = findings
-        .iter()
+    let deduped = findings
+        .into_iter()
         .filter(|f| {
             let title = strong_normalize(f["title"].as_str().unwrap_or(""));
             let ft = strong_normalize(f["found_text"].as_str().unwrap_or(""));
@@ -3596,6 +3788,25 @@ where
         })
         .collect();
 
+    Ok(AnnotationCandidates {
+        detected_model,
+        deduped,
+    })
+}
+
+fn save_review_scene(
+    runtime: &impl PostEffectRuntime,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    scene_text: &str,
+    candidates: AnnotationCandidates,
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<usize> {
+    let AnnotationCandidates {
+        detected_model,
+        deduped,
+    } = candidates;
     on_stage(0.7, "saving");
     let count: usize = runtime.with_db(|db| {
         db.with_conn(|conn| {
@@ -3950,6 +4161,37 @@ where
     R: PostEffectRuntime,
     A: PostEffectAiClient,
 {
+    let candidates = call_and_parse_timeline_scene(
+        runtime,
+        ai,
+        run_id,
+        project_id,
+        scene_id,
+        scene_text,
+        system_prompt,
+        model_override,
+        prov,
+        &on_stage,
+    )
+    .await?;
+    save_timeline_scene(
+        runtime, run_id, project_id, scene_id, scene_text, candidates, on_stage,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_and_parse_timeline_scene(
+    runtime: &impl PostEffectRuntime,
+    ai: &impl PostEffectAiClient,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    scene_text: &str,
+    system_prompt: &str,
+    model_override: Option<&str>,
+    prov: &RoleProviderOverride,
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<AnnotationCandidates> {
     tracing::info!(
         run_id = run_id,
         scene_id = scene_id,
@@ -4017,8 +4259,8 @@ where
     );
 
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let deduped: Vec<&Value> = findings
-        .iter()
+    let deduped = findings
+        .into_iter()
         .filter(|f| {
             let title = strong_normalize(f["title"].as_str().unwrap_or(""));
             let ft = strong_normalize(f["found_text"].as_str().unwrap_or(""));
@@ -4028,6 +4270,26 @@ where
             seen.insert(format!("{title}|{ft}"))
         })
         .collect();
+
+    Ok(AnnotationCandidates {
+        detected_model,
+        deduped,
+    })
+}
+
+fn save_timeline_scene(
+    runtime: &impl PostEffectRuntime,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    scene_text: &str,
+    candidates: AnnotationCandidates,
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<usize> {
+    let AnnotationCandidates {
+        detected_model,
+        deduped,
+    } = candidates;
 
     on_stage(0.7, "saving");
     let count: usize = runtime.with_db(|db| {
@@ -4176,13 +4438,49 @@ where
     R: PostEffectRuntime,
     A: PostEffectAiClient,
 {
+    let candidates = call_and_parse_impact_review_scene(
+        runtime,
+        ai,
+        run_id,
+        project_id,
+        scene_id,
+        codex_payload_json,
+        scene_text,
+        system_prompt,
+        model_override,
+        prov,
+        &on_stage,
+    )
+    .await?;
+    save_impact_review_scene(
+        runtime, run_id, project_id, scene_id, scene_text, candidates, on_stage,
+    )
+}
+
+struct ImpactReviewCandidates {
+    detected_model: String,
+    deduped: Vec<Value>,
+    diff: Value,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_and_parse_impact_review_scene(
+    runtime: &impl PostEffectRuntime,
+    ai: &impl PostEffectAiClient,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    codex_payload_json: &str,
+    scene_text: &str,
+    system_prompt: &str,
+    model_override: Option<&str>,
+    prov: &RoleProviderOverride,
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<ImpactReviewCandidates> {
     // 差分ペイロードを寛容にデシリアライズ (欠落キーで hard-fail しない)。
-    // entry メタは annotation metadata に転記するため取り出す。
     let diff: Value = serde_json::from_str(codex_payload_json).unwrap_or(Value::Null);
     let change_id = diff["change_id"].as_str().unwrap_or("");
     let entry_id = diff["entry_id"].as_str().unwrap_or("");
-    let entry_name = diff["entry_name"].as_str().unwrap_or("");
-    let change_summary = diff["change_summary"].as_str().unwrap_or("");
 
     tracing::info!(
         run_id = run_id,
@@ -4262,8 +4560,8 @@ where
 
     // dedup: (change_id + strong_normalize(found_text))。空 found_text は除外。
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let deduped: Vec<&Value> = judgments
-        .iter()
+    let deduped = judgments
+        .into_iter()
         .filter(|j| {
             let ft = strong_normalize(j["found_text"].as_str().unwrap_or(""));
             if ft.is_empty() {
@@ -4272,6 +4570,32 @@ where
             seen.insert(format!("{}|{}", strong_normalize(change_id), ft))
         })
         .collect();
+
+    Ok(ImpactReviewCandidates {
+        detected_model,
+        deduped,
+        diff,
+    })
+}
+
+fn save_impact_review_scene(
+    runtime: &impl PostEffectRuntime,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    scene_text: &str,
+    candidates: ImpactReviewCandidates,
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<usize> {
+    let ImpactReviewCandidates {
+        detected_model,
+        deduped,
+        diff,
+    } = candidates;
+    let change_id = diff["change_id"].as_str().unwrap_or("");
+    let entry_id = diff["entry_id"].as_str().unwrap_or("");
+    let entry_name = diff["entry_name"].as_str().unwrap_or("");
+    let change_summary = diff["change_summary"].as_str().unwrap_or("");
 
     on_stage(0.7, "saving");
     let count: usize = runtime.with_db(|db| {
@@ -4881,6 +5205,31 @@ where
     R: PostEffectRuntime,
     A: PostEffectAiClient,
 {
+    let lenses = call_and_parse_meta_structure_scene(
+        runtime,
+        ai,
+        run_id,
+        project_id,
+        scene_id,
+        scene_text,
+        system_prompt,
+        &on_stage,
+    )
+    .await?;
+    save_meta_structure_scene(runtime, run_id, project_id, scene_id, lenses, on_stage)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_and_parse_meta_structure_scene(
+    runtime: &impl PostEffectRuntime,
+    ai: &impl PostEffectAiClient,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    scene_text: &str,
+    system_prompt: &str,
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<Vec<Value>> {
     tracing::info!(
         run_id = run_id,
         scene_id = scene_id,
@@ -4918,9 +5267,17 @@ where
         anyhow::anyhow!("LLM 出力のパース失敗: {e}")
     })?;
 
-    let lenses = extract_array_field(&parsed, "lenses")
-        .map_err(|e| anyhow::anyhow!("LLM 出力の構造が不正: {e}"))?;
+    extract_array_field(&parsed, "lenses").map_err(|e| anyhow::anyhow!("LLM 出力の構造が不正: {e}"))
+}
 
+fn save_meta_structure_scene(
+    runtime: &impl PostEffectRuntime,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    lenses: Vec<Value>,
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<usize> {
     on_stage(0.7, "saving");
     let count: usize = runtime.with_db(|db| {
         db.with_conn(|conn| {
@@ -8429,6 +8786,21 @@ mod runtime_contract_tests {
             IMPACT_DIFF,
             RENAME_PHASES,
             "ALTER TABLE saved_phases RENAME TO codex_entry_phases",
+            FIRST_LAST,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn impact_keeps_saved_judgment_across_a_failed_scene() {
+        // 最初の指摘が保存済みの場合だけ、最後のシーンの設定を復元する。
+        check_impact(
+            BASE_COLOR,
+            IMPACT_DIFF,
+            DISABLE_COLOR,
+            "UPDATE codex_detail_definitions SET include_in_context = 1 WHERE id = 'color'
+             AND EXISTS (SELECT 1 FROM post_effect_annotations
+                         WHERE scene_id = 'scene-own' AND text_snapshot = 'scene' AND content = '確認')",
             FIRST_LAST,
         )
         .await;
