@@ -4615,6 +4615,11 @@ describe("M4 read bindings (T-b)", () => {
       expectedAssistantText: "",
       rule: "空白の本文では思考を残す",
     },
+    {
+      text: "\n\n",
+      expectedAssistantText: "",
+      rule: "空白の本文では思考を残す（改行の場合）",
+    },
   ])(
     "上限後の応答で$rule（記憶と次の送信）",
     async ({
