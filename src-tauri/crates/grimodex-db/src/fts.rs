@@ -40,7 +40,8 @@ impl Database {
     }
 
     /// Full-text search across scenes, codex, and snippets.
-    /// `scope`: "all" | "scenes" | "scenes_live" | "codex" | "snippets" | "chat" | "chat_history"
+    /// `scope`: "all" | "all_ui" | "scenes" | "scenes_live" | "codex" | "snippets" | "snippets_ui" | "chat" | "chat_history"
+    /// 画面用の "snippets_ui" と "all_ui" だけ、断片の言及も照合と順位に含める。
     /// "scenes_live" は "scenes" と同じ検索で、`archived_at` が付いた場面だけを SQL の
     /// WHERE で除く（`LIMIT` の前に効くので、archived が rank の上位でも live の上位
     /// `limit` 件が返る）。core の `search_scenes` と、renderer の意味検索と組み合わせる
@@ -58,6 +59,11 @@ impl Database {
         scope: &str,
         limit: u32,
     ) -> anyhow::Result<Vec<serde_json::Value>> {
+        let (scope, include_snippet_mentions) = match scope {
+            "snippets_ui" => ("snippets", true),
+            "all_ui" => ("all", true),
+            _ => (scope, false),
+        };
         let conn = self.lock_conn()?;
         let codex_use_like = (scope == "all" || scope == "codex")
             && crate::codex_fts::flush_codex_fts_dirty(&conn).is_err();
@@ -206,9 +212,38 @@ impl Database {
         }
 
         if scope == "all" || scope == "snippets" {
-            for (id, title, excerpt) in
+            let rows = if include_snippet_mentions {
+                let (sql, pattern) = if use_like {
+                    (
+                        "SELECT id, title, COALESCE(tags_cache, '') FROM snippets
+                         WHERE project_id = ?1 AND (title LIKE ?2 ESCAPE '\\' OR content LIKE ?2 ESCAPE '\\'
+                           OR tags_cache LIKE ?2 ESCAPE '\\') LIMIT ?3".to_owned(),
+                        &like_pattern,
+                    )
+                } else {
+                    let fts = if is_en {
+                        "snippets_fts_en"
+                    } else {
+                        "snippets_fts"
+                    };
+                    (
+                        format!(
+                            "SELECT s.id, s.title, COALESCE(s.tags_cache, '') FROM {fts}
+                             JOIN snippets s ON s.rowid = {fts}.rowid
+                             WHERE s.project_id = ?1 AND {fts} MATCH ?2 ORDER BY rank LIMIT ?3"
+                        ),
+                        &match_query,
+                    )
+                };
+                let mut stmt = conn.prepare(&sql)?;
+                let hits = stmt.query_map(rusqlite::params![project_id, pattern, lim], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?;
+                hits.collect::<rusqlite::Result<Vec<_>>>()?
+            } else {
                 search_snippet_rows(&conn, project_id, query, lim, is_en, None)?
-            {
+            };
+            for (id, title, excerpt) in rows {
                 results.push(serde_json::json!({
                     "sourceType": "snippet", "id": id, "title": title, "excerpt": excerpt,
                 }));
@@ -1272,6 +1307,40 @@ mod tests {
     }
 
     #[test]
+    fn ui_scopes_match_mentions_only_in_the_snippet_branch() {
+        let db = current_schema_memory().unwrap();
+        seed_scene_search(&db, "ja", "needle");
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                r#"INSERT INTO codex_entries (id, project_id, type, name)
+                   VALUES ('c', 'lp', 'character', 'needle');
+                   INSERT INTO snippets (id, project_id, title, content) VALUES
+                   ('m', 'lp', '題', '<p><span data-type="mention">@needle</span></p>'),
+                   ('other-m', 'other', '題', '<p><span data-type="mention">@needle</span></p>');"#,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        for query in ["needle", "ne"] {
+            let search = |scope| db.search_fts("lp", query, scope, 50).unwrap();
+            let snippets = search("snippets_ui");
+            assert_eq!(ids(&snippets), ["m"]);
+            assert!(search("snippets").is_empty());
+            let mut expected = search("all");
+            assert_eq!(expected.len(), 6);
+            assert!(expected.iter().all(|row| row["sourceType"] != "snippet"));
+            expected.extend(snippets);
+            assert_eq!(search("all_ui"), expected);
+        }
+        for literal in ["%", "_"] {
+            assert!(db
+                .search_fts("lp", literal, "snippets_ui", 50)
+                .unwrap()
+                .is_empty());
+        }
+    }
+
+    #[test]
     fn snippet_search_filters_before_limit_and_ranks_without_mentions() {
         let db = current_schema_memory().unwrap();
         seed_scene_search(&db, "ja", "needle");
@@ -1355,6 +1424,12 @@ mod tests {
         let before = search();
         assert_eq!(before.len(), 50);
         assert_eq!(before[0], "s54");
+        for scope in ["snippets_ui", "all_ui"] {
+            for limit in [0, 1, 100] {
+                let rows = db.search_fts("lp", "runs", scope, limit).unwrap();
+                assert_eq!(ids(&rows), before[..limit.min(50) as usize]);
+            }
+        }
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO snippets (id, project_id, title, content) VALUES ('m', 'lp', 'Title', ?1)",

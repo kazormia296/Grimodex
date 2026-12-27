@@ -668,6 +668,20 @@ describe("search_snippets", () => {
     },
   );
 
+  it.each(["snippets_ui", "all_ui"])(
+    "ignores a caller-supplied %s scope",
+    async (scope) => {
+      const { executors, fts } = makeCtx();
+      await executors.search_snippets({ query: "needle", scope });
+      expect(fts).toHaveBeenCalledExactlyOnceWith({
+        projectId: "p1",
+        query: "needle",
+        scope: "snippets",
+        limit: 50,
+      });
+    },
+  );
+
   it("asks fts for up to 50 snippet candidates and returns the rows in fts order", async () => {
     const { executors, fts, captured } = makeCtx({
       fts: async () => [

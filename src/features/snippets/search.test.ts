@@ -53,7 +53,7 @@ describe("searchSnippets", () => {
     expect(mockInvoke).toHaveBeenCalledExactlyOnceWith("fts_search", {
       projectId: "default-project",
       query: "森の描写",
-      scope: "snippets",
+      scope: "snippets_ui",
       limit: 50,
     });
     expect(results).toEqual([fakeSnippet]);
