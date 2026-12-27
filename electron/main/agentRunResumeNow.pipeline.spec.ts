@@ -281,7 +281,8 @@ it("Native で本文が空の返答を保存した回の再開結果を claim �
   });
   expect(readState).not.toHaveBeenCalled();
   expect(claim).not.toHaveBeenCalled();
-  expect(result).toEqual({ status: "unavailable" });
+  // 保存済みの返答を確認できたため、状態不明ではなく再開不可が確定する。
+  expect(result).toEqual({ status: "not_resumable" });
 });
 
 const exposure: ResumeExposure = {
