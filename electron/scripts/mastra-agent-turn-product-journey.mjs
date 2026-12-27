@@ -40,6 +40,7 @@ export function startRequest(overrides = {}) {
     turnId: randomUUID(),
     chatSessionId: `journey-session-${randomUUID()}`,
     projectId: `journey-project-${randomUUID()}`,
+    projectLoaded: true,
     currentSceneId: null,
     chatMessageId: `journey-message-${randomUUID()}`,
     userMessageId: `journey-user-${randomUUID()}`,
@@ -781,12 +782,14 @@ export function createMastraAgentTurnJourney({ configureWorkspace }) {
           "start",
           "unsupported",
         );
-        // The fallback project ID names no project: Main's owner refuses it
-        // (MP-4a), a request that is otherwise valid.
+        // Before publication the default ID is a placeholder, not a project.
         assertRefusal(
           await invoke(
             START_COMMAND,
-            startRequest({ projectId: "default-project" }),
+            startRequest({
+              projectId: "default-project",
+              projectLoaded: false,
+            }),
           ),
           "start",
           "unsupported",

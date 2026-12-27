@@ -23,12 +23,15 @@ import { createRequire } from "node:module";
 import path from "node:path";
 
 import { applyMastraEnvPin } from "./mastraEnv.js";
-import type { MastraAgentRuntimeModule } from "./mastra/agentRuntime.js";
+import type {
+  MastraAgentRuntimeModule,
+  MastraRoundTripInput,
+} from "./mastra/agentRuntime.js";
 
 /** The third bundle's file name, next to main.cjs. */
 const BUNDLE_FILE = "mastra-agent.cjs";
 
-export type { MastraAgentRuntimeModule };
+export type { MastraAgentRuntimeModule, MastraRoundTripInput };
 
 export class MastraAgentLoadError extends Error {
   readonly code: "gate-closed" | "load-failed" | "invalid-module";
