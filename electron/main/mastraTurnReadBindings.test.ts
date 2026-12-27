@@ -1,14 +1,11 @@
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished } from "vitest";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import { createPerCodePointTokenizer } from "../shared/mastraRead/tokenizer.testSupport.js";
-import * as visibility from "../shared/readDomain/core/codexVisibility.js";
 import { createTurnReadBindings } from "./mastraTurnReadBindings.js";
 
-it("Main の検索はターンの場面で名前を絞り、判定の失敗時は名前を付けない", async () => {
-  const hidden = vi
-    .spyOn(visibility, "listHiddenCodexIds")
-    .mockResolvedValueOnce(new Set(["h"]))
-    .mockRejectedValueOnce(new Error("DB"));
+async function bindSnippetSearch() {
+  const state = { anchorOrder: "Zz", failNames: false, failVisibility: false };
+  const reads: unknown[] = [];
   const content =
     "<p>@手書き" +
     ["v", "h", "missing"]
@@ -20,30 +17,62 @@ it("Main の検索はターンの場面で名前を絞り、判定の失敗時�
     "</p>";
   const read = (rows: unknown[]) =>
     JSON.stringify({ __grimodexDbResultKind: "read", rows });
-  const dbExecute = async (sql: string) => {
-    if (sql.includes('from "tree_nodes"'))
+  const dbExecute: NapiBackendLike["dbExecute"] = async (sql, params) => {
+    if (sql.includes('from "projects"'))
+      return read([{ phase_resolution_mode: "reading" }]);
+    if (sql.includes('from "tree_nodes"')) {
+      const scene = {
+        id: "s",
+        parent_id: null,
+        node_type: "scene",
+        sort_order: "a0",
+        story_time_order: null,
+        archived_at: null,
+        title: "場面",
+        chronicle_start_time: null,
+        chronicle_start_minute: null,
+        chronicle_start_granularity: "minute",
+        chronicle_precision: "minute",
+        context_mode: "mentioned",
+      };
       return read([
-        {
-          id: "s",
-          parent_id: null,
-          node_type: "scene",
-          sort_order: "a0",
-          story_time_order: null,
-          archived_at: null,
-          title: "場面",
-          chronicle_start_time: null,
-          chronicle_start_minute: null,
-          chronicle_start_granularity: "minute",
-          chronicle_precision: "minute",
-        },
+        scene,
+        { ...scene, id: "anchor", sort_order: state.anchorOrder },
       ]);
+    }
     if (sql.includes('from "snippets"'))
       return read([{ id: "sn", title: "題", tags_cache: null, content }]);
-    if (sql.includes('from "codex_entries"'))
+    if (sql.includes('from "codex_entry_phases"'))
+      return read([
+        {
+          id: "phase",
+          entry_id: "v",
+          anchor_node_id: "anchor",
+          label: "phase",
+          summary_override: null,
+          content_override: null,
+          context_mode_override: "mentioned",
+          created_at: "2026-01-01",
+          updated_at: "2026-01-01",
+          version: 1,
+        },
+      ]);
+    if (sql.includes('from "codex_entries"')) {
+      if (sql.includes('"context_mode"')) {
+        reads.push(params);
+        if (state.failVisibility) throw new Error("visibility");
+        return read([
+          { id: "v", summary: null, context_mode: "hidden" },
+          { id: "h", summary: null, context_mode: "hidden" },
+        ]);
+      }
+      reads.push("names");
+      if (state.failNames) throw new Error("names");
       return read([
         { id: "v", name: "今の名", version: 0 },
         { id: "h", name: "秘名", version: 0 },
       ]);
+    }
     return read([]);
   };
   const { bindings, clear } = await createTurnReadBindings({
@@ -61,31 +90,42 @@ it("Main の検索はターンの場面で名前を絞り、判定の失敗時�
     toolDefinitions: [{ name: "search_snippets", description: "検索" }],
     resultTokenCap: 500,
   });
-  try {
-    for (const preview of ["@手書き@今の名", "@手書き"]) {
-      const result = await bindings[0]!.execute(
-        { query: "手" },
-        { toolCallId: "read", signal: new AbortController().signal },
-      );
-      expect(JSON.parse(result.text)).toMatchObject([{ preview }]);
-    }
-    hidden
-      .mockResolvedValueOnce(new Set(["h"]))
-      .mockRejectedValueOnce(new Error("DB"));
-    for (const query of ["旧名", "@旧名"]) {
-      const result = await bindings[0]!.execute(
-        { query },
-        { toolCallId: "read", signal: new AbortController().signal },
-      );
-      expect(result).toMatchObject({ text: "[]", summary: "0 snippets found" });
-    }
-    expect(hidden).toHaveBeenCalledWith(expect.anything(), {
-      projectId: "p",
-      sceneId: "s",
-      entryIds: ["v", "h", "missing"],
-    });
-  } finally {
-    clear();
-    hidden.mockRestore();
-  }
+  onTestFinished(clear);
+  const search = (query: string) =>
+    bindings[0]!.execute(
+      { query },
+      { toolCallId: "read", signal: new AbortController().signal },
+    );
+  const preview = async () => {
+    const rows: { preview: string }[] = JSON.parse((await search("手")).text);
+    return rows[0]?.preview;
+  };
+  return { state, reads, search, preview };
+}
+
+it("search_snippets は名前を読んでから呼出しごとの場面順で言及を絞る", async () => {
+  const { state, reads, preview } = await bindSnippetSearch();
+  expect(await preview()).toBe("@手書き@今の名");
+  state.anchorOrder = "a1";
+  expect(await preview()).toBe("@手書き");
+  const ids = ["p", "v", "h", "missing"];
+  expect(reads).toEqual(["names", ids, ids]);
+});
+
+it("search_snippets は名前の読みだけが失敗した時に言及を空文字にする", async () => {
+  const { state, reads, preview } = await bindSnippetSearch();
+  state.failNames = true;
+  expect(await preview()).toBe("@手書き");
+  expect(reads).toEqual(["names"]);
+  state.failNames = false;
+  expect(await preview()).toBe("@手書き@今の名");
+});
+
+it("Main の検索は判定の失敗時に名前を付けず、旧名だけの一致を返さない", async () => {
+  const { state, search, preview } = await bindSnippetSearch();
+  const empty = { text: "[]", summary: "0 snippets found" };
+  expect(await search("旧名")).toMatchObject(empty);
+  state.failVisibility = true;
+  expect(await preview()).toBe("@手書き");
+  expect(await search("@旧名")).toMatchObject(empty);
 });
