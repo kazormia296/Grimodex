@@ -4751,6 +4751,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
     fn test_get_codex_entry_full_scopes_children_to_project() {
         let conn = make_simple_db();
         insert_project(&conn, "p1", "Novel A");
