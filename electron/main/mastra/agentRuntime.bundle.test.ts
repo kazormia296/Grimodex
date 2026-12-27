@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { queryObjects } from "node:v8";
 
 import esbuild from "esbuild";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -24,7 +25,10 @@ import {
   SESSION_PLAN_UPDATE_TOOL_NAME,
 } from "../../shared/sessionPlanTools.js";
 import { createPerCodePointTokenizer } from "../../shared/mastraRead/tokenizer.testSupport.js";
-import { createMastraAgentLoader } from "../mastraAgentLoader.js";
+import {
+  createMastraAgentLoader,
+  type MastraRoundTripInput,
+} from "../mastraAgentLoader.js";
 import { createMastraEnvPin } from "../mastraEnv.js";
 import { createMastraTurnOwner } from "../mastraTurnOwner.js";
 import {
@@ -224,6 +228,98 @@ const request = (
   },
   tools: [],
   ...extra,
+});
+
+describe("1 往復の Agent", () => {
+  const signal = new AbortController().signal;
+  const reply = {
+    blocks: [{ type: "text" as const, content: "r1" }],
+    stopReason: "end_turn",
+  };
+
+  function input(mode: MastraRoundTripInput["mode"]): MastraRoundTripInput {
+    return {
+      mode,
+      signal,
+      settingsProvider: "openai",
+      request: {
+        messages: [{ role: "user", content: "u1" }],
+        provider: mode === "stream" ? null : "openai",
+        model: mode === "stream" ? null : "fixture-model",
+        ...(mode === "stream" && { streamId: "stream" }),
+        endpointId: null,
+        apiVariant: null,
+        thinking: null,
+        effort: null,
+        reasoningEnabled: null,
+        reasoningEffort: null,
+        auditContext: {
+          expectedWorkspacePath: "/workspace",
+          projectId: null,
+          operationId: "operation",
+          executionId: "execution",
+          parentExecutionId: null,
+          pathId: "fixture",
+        },
+      },
+      send: async () => reply,
+    };
+  }
+
+  async function exercise(mode: MastraRoundTripInput["mode"]) {
+    const runtime = await loader.load();
+    const { Agent } = runtime as typeof import("./agentRuntime.js");
+    const run = runtime.runRoundTrip;
+    expect.assert(run);
+    const first = input(mode);
+    const second = input(mode);
+    const failure = new Error("fixture");
+    const send = vi.fn(first.send).mockRejectedValueOnce(failure);
+    const call = vi.spyOn(Agent.prototype, mode);
+    try {
+      await expect(run({ ...first, send })).rejects.toBe(failure);
+      await expect(run({ ...second, send })).resolves.toBe(reply);
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send.mock.calls[0][0]).toBe(first.request);
+      expect(send.mock.calls[1][0]).toBe(second.request);
+      expect(call).toHaveBeenCalledTimes(2);
+      const [a, b] = call.mock.contexts;
+      expect(a).not.toBe(b);
+      for (const agent of [a, b]) {
+        expect.assert(agent instanceof Agent);
+        expect(agent.hasOwnMemory()).toBe(false);
+        expect(await agent.listTools()).toEqual({});
+      }
+    } finally {
+      call.mockRestore();
+    }
+    return Agent;
+  }
+
+  it.each(["generate", "stream"] as const)(
+    "%s は回ごとに道具と記憶のない Agent を作り、成功・失敗の後に保持しない",
+    async (mode) => {
+      const Agent = await exercise(mode);
+      // spy と SDK の microtask が持つ参照を外してから、bundle を保持したまま数える。
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(queryObjects(Agent, { format: "count" })).toBe(0);
+    },
+  );
+
+  it("送信前の中断では送らない", async () => {
+    const { runRoundTrip } = await loader.load();
+    expect.assert(runRoundTrip);
+    const controller = new AbortController();
+    const send = vi.fn();
+    const result = runRoundTrip({
+      ...input("generate"),
+      signal: controller.signal,
+      send,
+    });
+    controller.abort();
+    await expect(result).rejects.toBe(controller.signal.reason);
+    expect(send).not.toHaveBeenCalled();
+  });
 });
 
 describe("the real Agent in the third bundle", () => {
