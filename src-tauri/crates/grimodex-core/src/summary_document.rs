@@ -189,11 +189,29 @@ pub struct AiMarkAttrs<'a> {
 }
 
 pub enum SummaryOrigin<'a> {
+    Text,
     Unmarked,
     Ai(AiMarkAttrs<'a>),
 }
 
-/// 保存用に概要を正規化する。AI の入力は文書の形でも平文として扱う。
+fn document_storage(doc: &Value) -> String {
+    let normalized = normalize_document(doc);
+    if node_plain(&normalized).is_empty() {
+        String::new()
+    } else {
+        normalized.to_string()
+    }
+}
+
+/// 保存値の旧平文と空文字は許容し、文書は保存時のバイト列と照合する。
+pub fn is_valid_stored_summary(value: &str) -> bool {
+    match serde_json::from_str::<Value>(value) {
+        Ok(node) => node["type"] != "doc" || document_storage(&node) == value,
+        Err(_) => unrepresentable_root_type(value).as_deref() != Some("doc"),
+    }
+}
+
+/// 保存用に概要を正規化する。文字と AI の入力は文書の形でも平文として扱う。
 pub fn normalize_summary_for_storage(
     value: &str,
     origin: &SummaryOrigin<'_>,
@@ -205,19 +223,14 @@ pub fn normalize_summary_for_storage(
     if matches!(origin, SummaryOrigin::Unmarked) {
         if let Some(doc) = parse_summary_document(value) {
             // 平文が同じでも、入力文書の出典編集は残す。
-            let normalized = normalize_document(&doc);
-            return if node_plain(&normalized).is_empty() {
-                String::new()
-            } else {
-                normalized.to_string()
-            };
+            return document_storage(&doc);
         }
     }
     if let Some(current) = current.filter(|current| summary_plain(current) == value) {
         return current.to_owned();
     }
     match origin {
-        SummaryOrigin::Unmarked => summary_doc_from_plain(value),
+        SummaryOrigin::Unmarked | SummaryOrigin::Text => summary_doc_from_plain(value),
         SummaryOrigin::Ai(attrs) => {
             let model = attrs.model.filter(|model| {
                 !model

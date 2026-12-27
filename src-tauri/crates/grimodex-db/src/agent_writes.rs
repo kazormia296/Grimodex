@@ -15,7 +15,8 @@ use grimodex_core::chronicle_time::{
 };
 use grimodex_core::snapshots::codex_summary;
 use grimodex_core::summary_document::{
-    normalize_summary_for_storage, summary_plain, AiMarkAttrs, SummaryOrigin,
+    is_valid_stored_summary, normalize_summary_for_storage, summary_plain, AiMarkAttrs,
+    SummaryOrigin,
 };
 use grimodex_core::undo_journal::{
     advance_codex_replay_token, checked_codex_source, codex_journal_snapshot,
@@ -1713,12 +1714,16 @@ fn renderer_codex_request_hash<T: Serialize>(
     payload: &T,
     context: &RendererCanonicalWriteContext,
     tags: Option<&[String]>,
+    stored_summary: bool,
 ) -> anyhow::Result<String> {
     let mut payload = serde_json::to_value(payload)?;
     if let Some(object) = payload.as_object_mut() {
         object.remove("requestId");
         object.remove("sessionId");
         object.remove("timelapseDocStepCoverage");
+        if stored_summary {
+            object.insert("summaryForm".into(), json!("stored"));
+        }
     }
     let mut context = serde_json::to_value(context)?;
     if let Some(object) = context.as_object_mut() {
@@ -2146,12 +2151,54 @@ fn ensure_mcp_replay_surface(
 const LANE_SUMMARY_MODEL: &str = "__lane_summary__";
 const LANE_CONTENT_MODEL: &str = "__lane_content__";
 
+#[derive(Clone, Debug)]
+enum SummaryForm {
+    Stored,
+}
+
+// 欄の省略だけを None とし、明示された null は文字列として拒む。
+fn stored_summary_form<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<SummaryForm>, D::Error> {
+    match String::deserialize(deserializer)?.as_str() {
+        "stored" => Ok(Some(SummaryForm::Stored)),
+        _ => Err(serde::de::Error::custom("summaryForm must be stored")),
+    }
+}
+
 enum SummaryWriter {
     Ai,
     Unmarked,
+    Text,
 }
 
 impl SummaryWriter {
+    fn renderer(
+        form: Option<SummaryForm>,
+        summary: Option<&str>,
+        context: &RendererCanonicalWriteContext,
+        create: bool,
+        require_scan_staging: bool,
+    ) -> anyhow::Result<Self> {
+        let Some(SummaryForm::Stored) = form else {
+            return Ok(Self::Text);
+        };
+        anyhow::ensure!(
+            !(create && require_scan_staging)
+                && context.authority_route != "interactive-agent-command"
+                && !is_renderer_replay(Some(context)),
+            "summaryForm is not accepted for this write"
+        );
+        let value = summary.ok_or_else(|| anyhow::anyhow!("summaryForm requires summary"))?;
+        // 別作品からの複写だけは旧文書も作成時に正規化する。
+        let copy = create && context.origin == NarrativeChangeOrigin::Import;
+        anyhow::ensure!(
+            copy || is_valid_stored_summary(value),
+            "summaryForm requires a canonical document or legacy text"
+        );
+        Ok(Self::Unmarked)
+    }
+
     fn origin<'a>(
         &self,
         timestamp: &'a str,
@@ -2160,6 +2207,7 @@ impl SummaryWriter {
         trace_id: Option<&'a str>,
     ) -> SummaryOrigin<'a> {
         match self {
+            Self::Text => SummaryOrigin::Text,
             Self::Unmarked => SummaryOrigin::Unmarked,
             Self::Ai => SummaryOrigin::Ai(AiMarkAttrs {
                 timestamp,
@@ -2595,7 +2643,7 @@ pub(crate) fn apply_codex_entry_patch_in_tx(
     conn: &rusqlite::Connection,
     input: CodexEntryPatchTxInput<'_>,
 ) -> anyhow::Result<CodexEntryPatchTxResult> {
-    patch_codex_entry(conn, input, None, SummaryWriter::Unmarked)
+    patch_codex_entry(conn, input, None, SummaryWriter::Text)
 }
 
 fn ensure_alias_storage_shape(field: &str, raw: &str) -> anyhow::Result<()> {
@@ -3986,6 +4034,8 @@ pub fn renderer_codex_create_impl(
 pub struct RendererCodexCreateWire {
     #[serde(flatten)]
     pub payload: AgentCodexCreatePayload,
+    #[serde(default, deserialize_with = "stored_summary_form")]
+    summary_form: Option<SummaryForm>,
     #[serde(default)]
     pub require_scan_staging: bool,
 }
@@ -3997,13 +4047,20 @@ pub fn renderer_codex_create_wire_impl(
 ) -> anyhow::Result<Value> {
     let payload = wire.payload;
     validate_renderer_codex_identity(&payload.project_id, &payload.session_id, &context)?;
+    let writer = SummaryWriter::renderer(
+        wire.summary_form,
+        payload.summary.as_deref(),
+        &context,
+        true,
+        wire.require_scan_staging,
+    )?;
     agent_codex_create_internal(
         db,
         payload,
         None,
         Some(context),
         wire.require_scan_staging,
-        SummaryWriter::Unmarked,
+        writer,
     )
 }
 
@@ -4030,9 +4087,13 @@ fn agent_codex_create_internal(
     writer: SummaryWriter,
 ) -> anyhow::Result<Value> {
     let request_hash = match renderer_context.as_ref() {
-        Some(context) => {
-            renderer_codex_request_hash("renderer_agent_codex_create", &payload, context, tags)?
-        }
+        Some(context) => renderer_codex_request_hash(
+            "renderer_agent_codex_create",
+            &payload,
+            context,
+            tags,
+            matches!(writer, SummaryWriter::Unmarked),
+        )?,
         None => codex_create_request_hash(&payload, tags)?,
     };
     let legacy_entity_request = payload.request_id.is_none() && payload.entry_id.is_some();
@@ -4045,23 +4106,12 @@ fn agent_codex_create_internal(
         .map(|context| context.request_id.clone())
         .or_else(|| payload.request_id.clone())
         .or_else(|| payload.entry_id.clone());
-    let renderer_request_hash = renderer_context
-        .as_ref()
-        .map(|context| {
-            renderer_codex_request_hash("renderer_agent_codex_create", &payload, context, tags)
-        })
-        .transpose()?;
-    let renderer_request =
-        renderer_request_hash
-            .as_deref()
-            .map(|payload_hash| IdempotencyRequest {
-                domain: "renderer_agent_codex_create",
-                request_id: renderer_context
-                    .as_ref()
-                    .map(|context| context.request_id.as_str()),
-                payload_hash,
-                conflict_marker: "AGENT_CODEX_CREATE_IDEMPOTENCY_CONFLICT",
-            });
+    let renderer_request = renderer_context.as_ref().map(|context| IdempotencyRequest {
+        domain: "renderer_agent_codex_create",
+        request_id: Some(context.request_id.as_str()),
+        payload_hash: &request_hash,
+        conflict_marker: "AGENT_CODEX_CREATE_IDEMPOTENCY_CONFLICT",
+    });
     let entry_id = payload
         .entry_id
         .clone()
@@ -4349,6 +4399,8 @@ pub fn renderer_codex_update_impl(
 pub struct RendererCodexUpdateWire {
     #[serde(flatten)]
     pub payload: AgentCodexUpdatePayload,
+    #[serde(default, deserialize_with = "stored_summary_form")]
+    summary_form: Option<SummaryForm>,
     #[serde(default)]
     pub require_scan_staging: bool,
 }
@@ -4360,6 +4412,13 @@ pub fn renderer_codex_update_wire_impl(
 ) -> anyhow::Result<Value> {
     let payload = wire.payload;
     validate_renderer_codex_identity(&payload.project_id, &payload.session_id, &context)?;
+    let writer = SummaryWriter::renderer(
+        wire.summary_form,
+        payload.summary.as_deref(),
+        &context,
+        false,
+        wire.require_scan_staging,
+    )?;
     agent_codex_update_internal(
         db,
         payload,
@@ -4367,7 +4426,7 @@ pub fn renderer_codex_update_wire_impl(
         None,
         Some(context),
         wire.require_scan_staging,
-        SummaryWriter::Unmarked,
+        writer,
     )
 }
 
@@ -4390,6 +4449,7 @@ fn agent_codex_update_internal(
             &payload,
             context,
             tags,
+            matches!(writer, SummaryWriter::Unmarked),
         )?),
         None => request_id
             .map(|_| codex_update_request_hash(&payload, tags))
@@ -4790,7 +4850,13 @@ fn agent_codex_delete_internal(
     let request_hash = renderer_context
         .as_ref()
         .map(|context| {
-            renderer_codex_request_hash("renderer_agent_codex_delete", &payload, context, None)
+            renderer_codex_request_hash(
+                "renderer_agent_codex_delete",
+                &payload,
+                context,
+                None,
+                false,
+            )
         })
         .transpose()?;
     let idempotency_request = request_hash
@@ -12299,6 +12365,7 @@ pub fn agent_event_relation_mutate_with_authority_impl(
 #[cfg(test)]
 pub(crate) mod tests {
     mod snapshot_reach;
+    mod summary_form;
     mod summary_history;
 
     use super::*;
@@ -16121,6 +16188,7 @@ pub(crate) mod tests {
             &db,
             RendererCodexUpdateWire {
                 payload: undo,
+                summary_form: None,
                 require_scan_staging: false,
             },
             codex_history_renderer_context(&db, NarrativeChangeOrigin::Undo, Some(&updated)),
@@ -16212,6 +16280,7 @@ pub(crate) mod tests {
             &db,
             RendererCodexUpdateWire {
                 payload: undo,
+                summary_form: None,
                 require_scan_staging: false,
             },
             codex_history_renderer_context(&db, NarrativeChangeOrigin::Undo, Some(&updated)),
@@ -26779,6 +26848,7 @@ pub(crate) mod tests {
                     &db,
                     RendererCodexUpdateWire {
                         payload: patch,
+                        summary_form: None,
                         require_scan_staging: false,
                     },
                     codex_history_renderer_context(&db, origin, receipt),
