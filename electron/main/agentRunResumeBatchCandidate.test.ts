@@ -72,6 +72,8 @@ function fixture() {
   };
   const view: View = {
     runId: request.runId,
+    projectId: request.projectId,
+    chatSessionId: request.chatSessionId,
     version: 4,
     status: "interrupted",
     route: "legacy",

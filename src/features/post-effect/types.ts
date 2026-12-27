@@ -309,7 +309,11 @@ export type StartPostEffectRunMultiRequest = StartPostEffectRunMultiBase &
         source_guard: SqliteSourceRevisionGuard;
       }
     | {
-        effect_type: Exclude<PostEffectType, "impact_review">;
+        effect_type: "consistency";
+        source_guard?: SqliteSourceRevisionGuard;
+      }
+    | {
+        effect_type: Exclude<PostEffectType, "impact_review" | "consistency">;
         source_guard?: never;
       }
   );

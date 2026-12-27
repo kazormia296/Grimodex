@@ -567,6 +567,12 @@ struct Shared {
     /// owner thread with no lock of this owner held.
     #[cfg(test)]
     admit_hook_for_test: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    publish_hook_for_test: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    epoch_locked_for_test: AtomicBool,
+    #[cfg(test)]
+    waiting_for_test: AtomicBool,
     /// Test-only: runs in `serve_query` just before the profile gate is read
     /// (owner thread, no lock of this owner held).
     #[cfg(test)]
@@ -611,6 +617,12 @@ impl Shared {
             publication_open_for_eval: AtomicBool::new(false),
             #[cfg(test)]
             admit_hook_for_test: Mutex::new(None),
+            #[cfg(test)]
+            publish_hook_for_test: Mutex::new(None),
+            #[cfg(test)]
+            epoch_locked_for_test: AtomicBool::new(false),
+            #[cfg(test)]
+            waiting_for_test: AtomicBool::new(false),
             #[cfg(test)]
             query_hook_for_test: Mutex::new(None),
         }
@@ -790,8 +802,11 @@ impl Shared {
     }
 
     fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        self.edge_epoch.fetch_add(1, Ordering::SeqCst);
+        {
+            let _slot = lock(&self.slot);
+            self.closed.store(true, Ordering::SeqCst);
+            self.advance_epoch();
+        }
         // LP-GATE: no window outlives the owner; a waiting Freshness wakes.
         self.commit_gate.invalidate_all(true);
         {
@@ -1027,6 +1042,7 @@ struct Session {
     /// while the profile was unrestricted never answers a restricted caller.
     worker_caller_epoch: Option<u64>,
     last_demand: Instant,
+    retire_by: Option<Instant>,
     commands: SyncSender<Command>,
     join: Option<JoinHandle<()>>,
     pending_rekey: Option<PendingRekey>,
@@ -1036,6 +1052,16 @@ struct Session {
     /// announced once when the session ends (`session_main`). The held query's
     /// own answer is never added here.
     held: Option<Vec<String>>,
+}
+
+impl Session {
+    fn retire_after_window(&mut self, config: &GraphOwnerConfig) {
+        let deadline = self.last_demand + config.rebuild_min_interval;
+        if self.retire_by.is_none_or(|current| deadline < current) {
+            self.retire_by = Some(deadline);
+            let _ = self.commands.try_send(Command::Wake);
+        }
+    }
 }
 
 /// CQ-DEFER: remembers a demand that a held session made wait (distinct,
@@ -1090,6 +1116,7 @@ fn note_registration_wait(
 /// arrived. The rekeyed session's idle window runs from that demand.
 struct PendingRekey {
     key: GraphKey,
+    epoch: u64,
     demand_at: Instant,
 }
 
@@ -1326,30 +1353,45 @@ struct GraphEdgeObserver {
 
 impl WorkspaceLifecycleObserver for GraphEdgeObserver {
     fn on_lifecycle_edge(&self, edge: &LifecycleEdge) {
-        self.shared.edge_epoch.fetch_add(1, Ordering::SeqCst);
-        match edge {
-            LifecycleEdge::ReadyPublished { .. } => {
-                self.shared.ready_generation.fetch_add(1, Ordering::SeqCst);
+        self.shared.invalidate_edge(Some(edge));
+    }
+}
+
+impl Shared {
+    fn advance_epoch(&self) {
+        self.edge_epoch.fetch_add(1, Ordering::SeqCst);
+        #[cfg(test)]
+        self.epoch_locked_for_test
+            .store(self.slot.try_lock().is_err(), Ordering::SeqCst);
+    }
+
+    fn invalidate_edge(&self, edge: Option<&LifecycleEdge>) {
+        {
+            let _slot = lock(&self.slot);
+            self.advance_epoch();
+            match edge {
+                Some(LifecycleEdge::ReadyPublished { .. }) => {
+                    self.ready_generation.fetch_add(1, Ordering::SeqCst);
+                }
+                Some(LifecycleEdge::ShutdownRequested { .. }) => {
+                    self.closed.store(true, Ordering::SeqCst);
+                }
+                // A profile restriction advances only the epoch.
+                _ => {}
             }
-            LifecycleEdge::ShutdownRequested { .. } => {
-                self.shared.closed.store(true, Ordering::SeqCst);
-            }
-            // Transitions, unavailability and future edges retire by epoch only.
-            _ => {}
         }
         // LP-GATE: a window does not outlive its lifecycle epoch. The epoch
         // moved above, so a window opened from here on is refused too.
-        self.shared
-            .commit_gate
-            .invalidate_all(self.shared.closed.load(Ordering::SeqCst));
+        self.commit_gate
+            .invalidate_all(self.closed.load(Ordering::SeqCst));
         {
-            let slot = lock(&self.shared.slot);
+            let slot = lock(&self.slot);
             if let Some(session) = slot.session.as_ref() {
                 let _ = session.commands.try_send(Command::Wake);
             }
         }
         // A waiter of D-final compares the edge epoch it started with.
-        self.shared.signal_ready();
+        self.signal_ready();
     }
 }
 
@@ -1359,6 +1401,10 @@ pub(crate) struct Nir1GraphProductOwner {
 }
 
 impl Nir1GraphProductOwner {
+    pub(crate) fn retire_for_profile_restriction(&self) {
+        self.shared.invalidate_edge(None);
+    }
+
     pub(crate) fn new(core: &WorkspaceLifecycleCore) -> Self {
         let shared = Arc::new(Shared::new());
         let registered = core
@@ -1455,6 +1501,15 @@ impl Nir1GraphProductOwner {
         let config = shared.config();
         if let Some(cached) = shared.take_usable_cache(&cache_key, epoch, now, config.cache_ttl) {
             bump(&shared.diagnostics.cache_hits);
+            let mut slot = lock(&shared.slot);
+            if matches!(slot.phase, Phase::Ready) {
+                if let Some(session) = slot.session.as_mut() {
+                    if session.key.binding != binding || session.key.project_id != query.project_id
+                    {
+                        session.retire_after_window(&config);
+                    }
+                }
+            }
             return GraphBegin::Cached(cached);
         }
         let key = GraphKey {
@@ -2131,6 +2186,7 @@ impl Shared {
                     epoch,
                     worker_caller_epoch: None,
                     last_demand: now,
+                    retire_by: None,
                     commands,
                     join: Some(join),
                     pending_rekey: None,
@@ -2306,6 +2362,7 @@ impl Shared {
             && demand.now.saturating_duration_since(session.last_demand)
                 < config.rebuild_min_interval
         {
+            session.retire_after_window(config);
             #[cfg(feature = "nir1-graph-eval")]
             crate::nir1_graph_eval::note_busy_cause("other-key");
             return self.unserved(GraphUnavailable::Busy, &demand.key.project_id);
@@ -2319,6 +2376,7 @@ impl Shared {
         session.epoch = demand.epoch;
         session.last_demand = demand.now;
         session.pending_rekey = None;
+        session.retire_by = None;
         session.held = Some(Vec::new());
         let ticket = TicketShared::new(Arc::clone(self), demand.cache_key, demand.epoch, true);
         slot.phase = Phase::Deferred;
@@ -2354,7 +2412,10 @@ impl Shared {
                 crate::nir1_graph_eval::note_busy_cause("edge-before-query");
                 return self.unserved(GraphUnavailable::Busy, &demand.key.project_id);
             }
-            if session.worker_caller_epoch != Some(demand.cache_key.caller_epoch) {
+            // Use the time under the slot lock, not the earlier admission time.
+            if retirement_due(session.retire_by, Instant::now())
+                || session.worker_caller_epoch != Some(demand.cache_key.caller_epoch)
+            {
                 // K32R-2: the worker was made under another caller_epoch (an
                 // activation came after it). Retire it unqueried and rebuild
                 // through the rekey path (the same key, a cold worker). The
@@ -2363,12 +2424,14 @@ impl Shared {
                 // pinned set (K32R-5).
                 session.pending_rekey = Some(PendingRekey {
                     key: demand.key.clone(),
+                    epoch: demand.epoch,
                     demand_at: demand.now,
                 });
                 let _ = session.commands.try_send(Command::Retire);
                 slot.phase = Phase::Retiring;
                 return self.unserved(GraphUnavailable::Warming, &demand.key.project_id);
             }
+            session.retire_by = None;
             session.last_demand = demand.now;
             let cache_key = demand.cache_key;
             let ticket = TicketShared::new(Arc::clone(self), cache_key, demand.epoch, false);
@@ -2399,10 +2462,14 @@ impl Shared {
             {
                 session.pending_rekey = Some(PendingRekey {
                     key: demand.key,
+                    epoch: demand.epoch,
                     demand_at: demand.now,
                 });
                 let _ = session.commands.try_send(Command::Retire);
+                session.retire_by = None;
                 slot.phase = Phase::Retiring;
+            } else {
+                session.retire_after_window(config);
             }
             busy
         }
@@ -2638,8 +2705,21 @@ fn build_and_serve(
         Built::Ready => {}
         Built::Exit(_) => return Next::Exit,
     }
+    #[cfg(test)]
+    {
+        let hook = lock(&shared.publish_hook_for_test).take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
     {
         let mut slot = lock(&shared.slot);
+        if edge_or_closed(&shared, *epoch) {
+            // Releasing the participant may take Core, never under the slot.
+            drop(slot);
+            retire_current(guard);
+            return Next::Exit;
+        }
         slot.phase = Phase::Ready;
         slot.rebuild.consecutive_failures = 0;
         slot.rebuild.last_failure = None;
@@ -2896,6 +2976,7 @@ fn await_release(context: &SessionContext) -> Option<Released> {
                 slot.phase = Phase::Preparing;
                 if let Some(session) = slot.session.as_mut() {
                     session.key = held.key.clone();
+                    session.retire_by = None;
                     session.epoch = held.epoch;
                     session.last_demand = now;
                     session.pending_rekey = None;
@@ -3022,16 +3103,20 @@ fn rekey(shared: &Shared, guard: &mut SessionGuard, key: &mut GraphKey, epoch: &
         .and_then(|session| session.pending_rekey.take());
     match next {
         Some(pending) => {
+            if edge_or_closed(shared, pending.epoch) {
+                return false;
+            }
             let next = pending.key;
             if let Some(session) = slot.session.as_mut() {
                 session.key = next.clone();
-                session.epoch = shared.edge_epoch.load(Ordering::SeqCst);
+                session.epoch = pending.epoch;
                 session.last_demand = pending.demand_at;
+                session.retire_by = None;
             }
             slot.phase = Phase::Preparing;
             guard.binding = next.binding.clone();
             *key = next;
-            *epoch = shared.edge_epoch.load(Ordering::SeqCst);
+            *epoch = pending.epoch;
             true
         }
         None => false,
@@ -3084,6 +3169,10 @@ enum ServeNext {
     Exit,
 }
 
+fn retirement_due(deadline: Option<Instant>, now: Instant) -> bool {
+    deadline.is_some_and(|at| now >= at)
+}
+
 /// Serves demand while READY. The worker is queried at most once; after the
 /// query (or a stale verdict) it is retired and the session rebuilds.
 fn serve_until_retired(
@@ -3106,8 +3195,13 @@ fn serve_until_retired(
                 return Next::Rebuild;
             }
             let remaining = slot.session.as_ref().map_or(Duration::ZERO, |session| {
-                idle_deadline(&config, session.last_demand)
-                    .saturating_duration_since(Instant::now())
+                let mut deadline = idle_deadline(&config, session.last_demand);
+                if matches!(slot.phase, Phase::Ready) {
+                    if let Some(retire_by) = session.retire_by {
+                        deadline = deadline.min(retire_by);
+                    }
+                }
+                deadline.saturating_duration_since(Instant::now())
             });
             if remaining.is_zero() {
                 let rekey_asked = matches!(slot.phase, Phase::Retiring);
@@ -3124,6 +3218,8 @@ fn serve_until_retired(
             }
             remaining
         };
+        #[cfg(test)]
+        shared.waiting_for_test.store(true, Ordering::SeqCst);
         match context.receiver.recv_timeout(idle_remaining) {
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => {

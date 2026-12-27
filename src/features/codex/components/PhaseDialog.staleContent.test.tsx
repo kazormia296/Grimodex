@@ -99,7 +99,10 @@ function installDatabaseBoundary() {
               : {}),
             version: persistedPhase.version + 1,
           };
-          const written = { version: persistedPhase.version };
+          const written = {
+            version: persistedPhase.version,
+            maintenanceTransactionId: "phase-dialog-write",
+          };
           afterPhaseWrite?.();
           afterPhaseWrite = null;
           return { ok: true, value: written };

@@ -8,6 +8,7 @@ import {
   summaryLF,
 } from "@/../electron/shared/summaryDocument";
 import { hasExternalEditConflictForId } from "@/lib/externalEditConflictRegistry";
+import { summaryDraftFromStored } from "./components/summaryDraft";
 
 /** 画面にあって、保存できたと言えない、複製が写す欄の値。概要は平文。 */
 export type UnsentCopyFields = Partial<
@@ -74,7 +75,10 @@ export function captureEntryCopy(entryId: string) {
     }
     return editedAtPress
       ? undefined
-      : latestDetachedDraft<string>(key)?.read().value;
+      : (() => {
+          const held = latestDetachedDraft<string>(key);
+          return held ? summaryDisplay(held.read().value) : undefined;
+        })();
   };
   // ほかの欄は登録ごとに比べる（同じ欄の値が 2 か所から来る）。
   const fields = () =>
@@ -93,7 +97,8 @@ export function captureEntryCopy(entryId: string) {
       const held = latestDetachedDraft<string>(key);
       if (!held) return;
       const row = await readRow();
-      if (row && summaryDisplay(row.summary) !== held.read().base) return;
+      if (row && summaryDraftFromStored(row.summary) !== held.read().base)
+        return;
       await held.flush().catch(() => {});
     },
     differs(row: CodexEntry): boolean {

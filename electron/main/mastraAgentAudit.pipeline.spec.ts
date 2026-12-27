@@ -1536,6 +1536,7 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
         }),
         buildLegacyEvidence: async (id: string) =>
           createEmptyLegacyEvidenceCollection(id),
+        readChronicleAiEvents: async () => [],
       },
     });
     const files = unzipSync(built.bytes);

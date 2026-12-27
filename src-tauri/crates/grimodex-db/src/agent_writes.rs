@@ -7645,7 +7645,7 @@ pub(crate) fn collect_event_snapshot(
     conn: &rusqlite::Connection,
     event_id: &str,
 ) -> anyhow::Result<Value> {
-    // 全移行の履歴照合は列追加より先。SQLite は同名の先頭列を使うので旧版だけ末尾の NULL を読む。
+    // 欄の追加は履歴照合より前（全移行の早い段）。SQLite は同名の先頭列を使うので、旧版でも NULL の列を読む。
     let event_json: String = conn.query_row(
         "SELECT json_object(
             'id', id, 'projectId', project_id, 'title', title, 'note', note,
@@ -9458,6 +9458,7 @@ pub(crate) struct EventCreateTxInput<'a> {
     pub start_granularity: &'a str,
     pub end_granularity: &'a str,
     pub precision: &'a str,
+    pub date_origin: Option<&'a str>,
     pub kind: &'a str,
     pub secret: bool,
     pub reveal_scene_id: Option<&'a str>,
@@ -9524,8 +9525,8 @@ pub(crate) fn apply_event_create_in_tx(
          (id, project_id, title, note, detail, ordinal, primary_codex_id,
           location_codex_id, start_time, end_time, start_minute, end_minute,
           start_granularity, end_granularity, precision, kind,
-          secret, reveal_scene_id, lane_group, created_at, updated_at, version)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?20, 1)",
+          secret, reveal_scene_id, lane_group, created_at, updated_at, version, date_origin)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?20, 1, ?21)",
         rusqlite::params![
             input.event_id,
             input.project_id,
@@ -9547,6 +9548,7 @@ pub(crate) fn apply_event_create_in_tx(
             input.reveal_scene_id,
             input.lane_group,
             input.now,
+            input.date_origin,
         ],
     )?;
 
@@ -9713,6 +9715,7 @@ pub fn agent_event_create_with_authority_impl(
                     start_granularity: &start_granularity,
                     end_granularity: &end_granularity,
                     precision: &precision,
+                    date_origin: None,
                     kind: &kind,
                     secret: false,
                     reveal_scene_id: reveal_scene_id.as_deref(),
@@ -9874,6 +9877,33 @@ fn derive_event_update_fields(
         repair,
         None,
     )
+}
+
+/// 由来の欄の書込み。`None` は書かない、`Some(None)` は NULL、`Some(Some(v))` は v。
+fn date_origin_write(date_changed: bool, provisional_repair: bool) -> Option<Option<&'static str>> {
+    if provisional_repair {
+        Some(Some("app-provisional"))
+    } else if date_changed {
+        Some(None)
+    } else {
+        None
+    }
+}
+
+/// 開始・終了・精度のどれかが現在値と違うか（由来の欄の判定に使う）。
+fn date_changed_for_origin(
+    canonical_start: &ChronicleTimestamp<'_>,
+    canonical_end: &ChronicleTimestamp<'_>,
+    current: &CurrentChronicleRange,
+    payload: &AgentEventUpdatePayload,
+) -> bool {
+    canonical_start.day != current.start_time
+        || canonical_start.minute != current.start_minute
+        || canonical_start.granularity != current.start_granularity
+        || canonical_end.day != current.end_time
+        || canonical_end.minute != current.end_minute
+        || canonical_end.granularity != current.end_granularity
+        || payload.precision.as_ref().is_some_and(|value| value != &current.precision)
 }
 
 fn derive_event_update_fields_with_snapshot(
@@ -10047,7 +10077,7 @@ fn derive_event_update_fields_with_snapshot(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     // Date repairs still write these values after removing them from authority checks.
-    let planned = if stored.is_some() {
+    let mut planned: Vec<(String, Value)> = if stored.is_some() {
         authority_paths
             .iter()
             .cloned()
@@ -10056,6 +10086,18 @@ fn derive_event_update_fields_with_snapshot(
     } else {
         Vec::new()
     };
+    // 由来の欄は書込みと同じ判定で計画に入れる。印が変わらない更新では入れない。
+    if let Some(stored) = stored {
+        if let Some(origin) = date_origin_write(
+            date_changed_for_origin(&canonical_start, &canonical_end, current, payload),
+            matches!(repair, Some(crate::chronicle_date_migration::DateRepair::Provisional(_))),
+        ) {
+            let after = origin.map_or(Value::Null, |value| Value::String(value.to_string()));
+            if stored.get("dateOrigin").cloned().unwrap_or(Value::Null) != after {
+                planned.push(("/dateOrigin".to_string(), after));
+            }
+        }
+    }
     if repair.is_some() {
         let is_authority_path =
             |path: &String| !crate::narrative_extraction::TEMPORAL_FIELD_PATHS.contains(&path.as_str());
@@ -10543,7 +10585,7 @@ fn agent_event_update_with_request_and_authority_impl(
             let result_version = base_version + 1;
 
             let EventUpdateFields {
-                sets,
+                mut sets,
                 params: field_params,
                 param_idx,
                 fields,
@@ -10628,6 +10670,14 @@ fn agent_event_update_with_request_and_authority_impl(
                 )?;
             }
 
+            match date_origin_write(
+                date_changed_for_origin(&canonical_start, &canonical_end, &current, &payload),
+                matches!(repair, Some(crate::chronicle_date_migration::DateRepair::Provisional(_))),
+            ) {
+                Some(Some(origin)) => sets.push(format!("date_origin = '{origin}'")),
+                Some(None) => sets.push("date_origin = NULL".to_string()),
+                None => {}
+            }
             let sql = format!(
                 "UPDATE events SET {} WHERE id = ?{param_idx} AND project_id = ?{} AND version = ?{}",
                 sets.join(", "),
@@ -24627,6 +24677,34 @@ pub(crate) mod tests {
             agent_undo_journal_impl(&db, undo_payload(&project, journal, "undo"))?;
             assert_eq!(event_date_origin(&db, &event)?.as_deref(), origin);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn event_date_edits_clear_origin_only_when_values_change() -> anyhow::Result<()> {
+        let db = test_db();
+        let project = insert_project(&db);
+        let event = insert_event_with_origin(&db, &project, Some("app-provisional"))?;
+
+        let mut update = empty_update(&project, &event);
+        update.start_time = Some(3);
+        agent_event_update_with_request_impl(&db, update, Some("date-origin-date"), None)?;
+        assert_eq!(event_date_origin(&db, &event)?, None);
+
+        let event = insert_event_with_origin(&db, &project, Some("app-provisional"))?;
+        let mut update = empty_update(&project, &event);
+        update.precision = Some("approx".into());
+        agent_event_update_with_request_impl(&db, update, Some("date-origin-precision"), None)?;
+        assert_eq!(event_date_origin(&db, &event)?, None);
+
+        let event = insert_event_with_origin(&db, &project, Some("app-provisional"))?;
+        let mut update = empty_update(&project, &event);
+        update.start_time = Some(0);
+        agent_event_update_with_request_impl(&db, update, Some("date-origin-same"), None)?;
+        assert_eq!(
+            event_date_origin(&db, &event)?.as_deref(),
+            Some("app-provisional")
+        );
         Ok(())
     }
 

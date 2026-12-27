@@ -6562,6 +6562,77 @@ describe("registerIpcRouter fail-soft logging", () => {
     });
   });
 
+  it.each(["phase.create", "phase.update", "phase.delete"])(
+    "assigns a Main-owned undo journal id to codex_mutate %s replay",
+    (operation) => {
+      const bound = bindRendererAuthorityForIpc("codex_mutate", {
+        payload: {
+          projectId: "p1",
+          requestId: `phase-${operation}-undo`,
+          eventUid: `phase-${operation}-event`,
+          origin: "undo",
+          operation,
+          undoJournalId: "renderer-forged-id",
+        },
+      });
+      const payload = bound.payload as {
+        undoJournalId?: string;
+        authorityRoute?: string;
+      };
+
+      expect(payload.undoJournalId).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+      );
+      expect(payload.undoJournalId).not.toBe("renderer-forged-id");
+      expect(payload.authorityRoute).toBe("history-replay");
+    },
+  );
+
+  it("assigns a Main-owned journal id to redo replay and preserves its original transaction", () => {
+    const bound = bindRendererAuthorityForIpc("codex_mutate", {
+      payload: {
+        projectId: "p1",
+        requestId: "phase-redo",
+        eventUid: "phase-redo-event",
+        origin: "redo",
+        operation: "phase.create",
+        originalTransactionId: "original-phase-transaction",
+      },
+    });
+    const payload = bound.payload as {
+      undoJournalId?: string;
+      originalTransactionId?: string;
+      origin?: string;
+    };
+    expect(payload.origin).toBe("redo");
+    expect(payload.undoJournalId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(payload.originalTransactionId).toBe("original-phase-transaction");
+  });
+
+  it.each([
+    { origin: "human", operation: "phase.delete" },
+    { origin: "restore", operation: "phase.delete" },
+    { origin: "undo", operation: "phase.aggregate" },
+    { origin: "undo", operation: "entry.update" },
+  ])(
+    "does not assign a journal id to codex_mutate $origin/$operation",
+    ({ origin, operation }) => {
+      const bound = bindRendererAuthorityForIpc("codex_mutate", {
+        payload: {
+          projectId: "p1",
+          requestId: `phase-${origin}-${operation}`,
+          eventUid: `phase-${origin}-${operation}-event`,
+          origin,
+          operation,
+        },
+      });
+
+      expect(
+        (bound.payload as { undoJournalId?: unknown }).undoJournalId,
+      ).toBeNull();
+    },
+  );
+
   it("binds undo journal replay to the Main-owned history actor and direction", () => {
     const bound = bindRendererAuthorityForIpc("agent_apply_undo_journal", {
       payload: {
@@ -8776,6 +8847,7 @@ describe("NIR-1 router sender binding", () => {
     registerIpcRouter(
       {
         nir1EntityRelationRevisionRead: typedRead,
+        nir1EntityRelationBulkReviewList: typedRead,
       } as unknown as NapiBackendLike,
       {},
       undefined,
@@ -8817,6 +8889,26 @@ describe("NIR-1 router sender binding", () => {
       "nir1_entity_relation_revision_read",
       expect.objectContaining({ callerIdentity: identity }),
     );
+    const command = "nir1_entity_relation_bulk_review_list";
+    const page = {
+      expectedWorkspacePath: "/workspace-1",
+      projectId: "project-1",
+      cursor: null,
+      limit: 50,
+    };
+    expect(
+      await invokeHandler()({ sender: { id: 42 } }, command, page),
+    ).toEqual(envelope);
+    expect(typedRead).toHaveBeenLastCalledWith(page, JSON.stringify(identity));
+    for (const check of [
+      profileEgress.assertInvoke,
+      assertPlaintextPublication,
+    ]) {
+      expect(check).toHaveBeenCalledWith(
+        command,
+        expect.objectContaining({ callerIdentity: identity }),
+      );
+    }
   });
 
   it("runs typed prepare and target/current typed reads through D2a at both boundaries", async () => {
@@ -10593,6 +10685,33 @@ describe("get_model_capability_snapshot（PR-C2、読み取り専用の typed IP
     } finally {
       temp.cleanup();
     }
+  });
+});
+
+describe("開けない D4 提案の破棄: Human 専用の呼び口", () => {
+  const command = "narrative_extraction_discard_unreadable_d4_proposal";
+  const args = { projectId: "project-a", proposalId: "proposal-a" };
+
+  it("direct args を保持し、AI tool の command / allowlist に含めない", () => {
+    expect(bindRendererAuthorityForIpc(command, args)).toEqual(args);
+    expect(
+      Object.values(AGENT_TOOL_COMMANDS).map((item) => item.command),
+    ).not.toContain(command);
+    expect(MASTRA_AGENT_TOOL_ALLOWLIST).not.toContain(command);
+  });
+
+  it.each([
+    { projectId: "project-a", proposalId: "" },
+    { projectId: 1, proposalId: "proposal-a" },
+  ])("main は不正な ID を Native 前に拒む: %j", async (invalid) => {
+    const discard = vi.fn(async () => "{}");
+    registerIpcRouter({
+      narrativeExtractionDiscardUnreadableD4Proposal: discard,
+    } as unknown as NapiBackendLike);
+    await expect(
+      invokeHandler()({ sender: { id: 911 } }, command, invalid),
+    ).resolves.toMatchObject({ ok: false });
+    expect(discard).not.toHaveBeenCalled();
   });
 });
 

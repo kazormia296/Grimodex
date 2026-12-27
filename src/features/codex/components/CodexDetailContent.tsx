@@ -111,6 +111,12 @@ import {
   summaryDisplay,
   summaryLF,
 } from "@/../electron/shared/summaryDocument";
+import {
+  isEditableSummaryDraft,
+  summaryDraftFromPlain,
+  summaryDraftFromStored,
+  type SummaryDraft,
+} from "./summaryDraft";
 import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
 import {
   registerEntryCopySource,
@@ -133,9 +139,8 @@ function isBlankSummaryDoc(stored: CodexEntry["summary"]) {
 
 function isDetailCompositionTarget(target: Element) {
   return (
-    target.matches(
-      '[data-testid="codex-detail-name"], [data-testid="codex-detail-summary"]',
-    ) ||
+    target.matches('[data-testid="codex-detail-name"]') ||
+    target.closest('[data-testid="codex-detail-summary"]') !== null ||
     (target.closest('[data-testid="codex-content-editor"]') !== null &&
       !target.closest("[data-codex-phase-content]"))
   );
@@ -261,7 +266,9 @@ export function CodexDetailContent({
     entry.type as CodexEntryType,
   );
   const [name, setName] = useState(entry.name);
-  const [summary, setSummary] = useState(() => summaryDisplay(entry.summary));
+  const [summary, setSummary] = useState(() =>
+    summaryDraftFromStored(entry.summary),
+  );
   const [summaryFromBlankDoc, setSummaryFromBlankDoc] = useState(() =>
     isBlankSummaryDoc(entry.summary),
   );
@@ -309,6 +316,7 @@ export function CodexDetailContent({
   const [sourceSessionTitle, setSourceSessionTitle] = useState<string | null>(
     null,
   );
+  const [summaryReloadToken, setSummaryReloadToken] = useState(0);
   const [contentReloadToken, setContentReloadToken] = useState(0);
   const [bodyReloadToken, setBodyReloadToken] = useState(0);
   const [draftTokens, setDraftTokens] = useState({ content: 0, notes: 0 });
@@ -332,6 +340,13 @@ export function CodexDetailContent({
   } | null>(null);
   const [heldReadingSurface, setHeldReadingSurface] = useState<string>();
   const summaryRef = useRef(summary);
+  const summaryReadableRef = useRef<{
+    draft: SummaryDraft;
+    readable: boolean;
+    deferred?: boolean;
+  } | null>(null);
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
   const loadedVersionRef = useRef(entry.version);
   const writeTailRef = useRef<Promise<void>>(Promise.resolve());
   const queuedWritesRef = useRef(0);
@@ -440,8 +455,9 @@ export function CodexDetailContent({
       loadedVersionRef.current = latest.version;
       draftBase.load(latest);
       showStructural(latest, preserveName ? { name: true } : {});
-      summaryRef.current = summaryDisplay(latest.summary);
+      summaryRef.current = summaryDraftFromStored(latest.summary);
       setSummary(summaryRef.current);
+      setSummaryReloadToken((token) => token + 1);
       setSummaryFromBlankDoc(isBlankSummaryDoc(latest.summary));
       contentRef.current =
         !latest.content || latest.content === "{}" ? "" : latest.content;
@@ -773,6 +789,16 @@ export function CodexDetailContent({
         const outcome = await enqueueVersionedWrite(async (baseVersion) => {
           try {
             await draftBase.assertStillBased(data);
+            // 書込み列や土台の照合を待つ間にも、概要の欄は作り直される。
+            const read = summaryReadableRef.current;
+            if (
+              data.summary !== undefined &&
+              read?.draft === data.summary &&
+              !read.readable
+            ) {
+              read.deferred = true;
+              throw new AlreadyNotifiedSaveError("Summary is not readable");
+            }
             const result = await updateText(entry.id, data, {
               baseVersion,
               ...(data.content !== undefined && timelapseDocumentRef.current
@@ -969,9 +995,12 @@ export function CodexDetailContent({
     schedule: scheduleSummarySave,
     cancel: cancelSummarySave,
     pause: pauseSummarySave,
-    resume: resumeSummarySave,
+    resume: resumeSummary,
     flush: flushSummarySave,
   } = summaryAutoSave;
+  const resumeSummarySave = useCallback(() => {
+    if (summaryReadableRef.current?.readable !== false) resumeSummary();
+  }, [resumeSummary]);
 
   // Auto-save: content (2 second debounce)
   const contentAutoSave = useAutoSave(
@@ -1298,13 +1327,15 @@ export function CodexDetailContent({
       // 書くと版が進み、中央の保存が拒まれる。
       const summary = summaryRef.current;
       const notes = notesRef.current;
+      const saveSummary =
+        local.has("summary") && summaryReadableRef.current?.readable !== false;
       const texted = {
-        ...(local.has("summary") && { summary }),
+        ...(saveSummary && { summary }),
         ...(local.has("notes") && { notes }),
       };
       if (Object.keys(texted).length > 0) await persistTextPatch(texted);
       // 書けた分の予約だけを捨てる（失敗した時と、待つ間の入力は予約に残る）。
-      if (local.has("summary") && summaryRef.current === summary) {
+      if (saveSummary && summaryRef.current === summary) {
         cancelSummarySave();
       }
       if (local.has("notes") && notesRef.current === notes) cancelNotesSave();
@@ -1363,7 +1394,7 @@ export function CodexDetailContent({
         summaryAutoSave.status() !== "clean" &&
         !draftBase.same("summary", summaryRef.current)
       ) {
-        unsent.summary = summaryLF(summaryRef.current);
+        unsent.summary = summaryDisplay(summaryRef.current);
       }
       return unsent as UnsentCopyFields;
     },
@@ -1716,7 +1747,26 @@ export function CodexDetailContent({
     });
   };
 
-  const handleSummaryChange = (value: string) => {
+  const handleSummaryReadState = (draft: SummaryDraft, readable: boolean) => {
+    const previous = summaryReadableRef.current;
+    if (previous?.draft === draft && previous.readable === readable) return;
+    summaryReadableRef.current = { draft, readable };
+    if (!readable) {
+      pauseSummarySave();
+    } else if (previous?.readable === false) {
+      // 照合後に送らず止めた分にはタイマーが残っていない。
+      if (
+        previous.deferred &&
+        previous.draft === draft &&
+        summaryAutoSave.status() === "unsaved"
+      )
+        scheduleSummarySave();
+      if (!hasExternalConflict && !isReloading) resumeSummarySave();
+    }
+  };
+
+  const handleSummaryChange = (value: SummaryDraft) => {
+    handleSummaryReadState(value, true);
     reloadEditGenerationRef.current += 1;
     setSummary(value);
     setSummaryFromBlankDoc(false);
@@ -1724,6 +1774,21 @@ export function CodexDetailContent({
     draftBase.edited.add("summary");
     markDirty();
     scheduleSummarySave();
+  };
+
+  const handleGeneratedSummary = (generated: string) => {
+    const draft = summaryRef.current;
+    const read = summaryReadableRef.current;
+    if (
+      readOnlyRef.current ||
+      useCodexStore.getState().previewPhaseByEntry[entry.id] != null ||
+      !read?.readable ||
+      read.draft !== draft ||
+      !isEditableSummaryDraft(draft) ||
+      summaryDisplay(draft) === summaryLF(generated)
+    )
+      return;
+    handleSummaryChange(summaryDraftFromPlain(generated));
   };
 
   const handleContentChange = (
@@ -1766,7 +1831,7 @@ export function CodexDetailContent({
     icon,
   };
 
-  // 選び直す時点の欄の値を、一覧の行と同じ表示形式で照合する。
+  // 選び直す時点の欄の値を、一覧の行と同じ形にして照合する（概要は出典の印まで比べる）。
   useImperativeHandle(
     matchesDetail,
     () => (row: CodexEntry) =>
@@ -1783,7 +1848,7 @@ export function CodexDetailContent({
         },
         {
           ...row,
-          summary: summaryDisplay(row.summary),
+          summary: summaryDraftFromStored(row.summary),
           content: row.content === "{}" ? "" : row.content,
           notes: row.notes === "{}" ? "" : (row.notes ?? ""),
           readings: row.readings ?? "{}",
@@ -1941,8 +2006,11 @@ export function CodexDetailContent({
             summaryOwner={summaryOwner}
             draftContextModeRef={draftContextModeRef}
             summary={summary}
+            summaryReloadToken={summaryReloadToken}
             summaryFromBlankDoc={summaryFromBlankDoc}
             onSummaryChange={handleSummaryChange}
+            onSummaryReadState={handleSummaryReadState}
+            onGeneratedSummary={handleGeneratedSummary}
             onContentChange={handleContentChange}
             onExternalSync={(content) => {
               contentRef.current = content;
@@ -2001,7 +2069,10 @@ export function CodexDetailContent({
           />
         )}
         {activeTab === "timeline" && (
-          <TimelineTab entry={draftEntry} baseSummary={summary} />
+          <TimelineTab
+            entry={draftEntry}
+            baseSummary={summaryDisplay(summary)}
+          />
         )}
         {activeTab === "foreshadow" && (
           <ForeshadowTab codexEntryId={entry.id} />

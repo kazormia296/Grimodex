@@ -68,7 +68,8 @@ vi.mock("./windows.js", () => ({
   openPanelWindow: vi.fn(),
 }));
 
-const { registerIpcRouter } = await import("./ipc.js");
+const { AGENT_TOOL_COMMANDS, bindRendererAuthorityForIpc, registerIpcRouter } =
+  await import("./ipc.js");
 
 /** K3/2 "区分の構成": the 52 own-data-read commands, by group. */
 const OWN_DATA_READ_BY_GROUP = {
@@ -112,6 +113,7 @@ const OWN_DATA_READ_BY_GROUP = {
   aiRecords: [
     "ai_audit_read_snapshot",
     "ai_audit_verify",
+    "chronicle_ai_event_list",
     "list_post_effect_runs",
     "list_scene_lens_for_project",
     "list_annotations_for_scene",
@@ -209,6 +211,49 @@ const ACTIVATED_STATUS = JSON.stringify({
 const DENIED = (route: string) =>
   new RegExp(`^${D2A_EGRESS_DENIED_MARKER} ${route}:`);
 
+describe("D4 unreadable proposal discard is local-only", () => {
+  it("does not classify the write as egress or expose it as an AI tool", () => {
+    const command = "narrative_extraction_discard_unreadable_d4_proposal";
+    expect(route(command)).toBe("internal");
+    expect(
+      Object.values(AGENT_TOOL_COMMANDS).map(
+        (definition) => definition.command,
+      ),
+    ).not.toContain(command);
+    expect(
+      bindRendererAuthorityForIpc(command, {
+        projectId: "project-1",
+        proposalId: "proposal-1",
+      }),
+    ).toEqual({ projectId: "project-1", proposalId: "proposal-1" });
+  });
+
+  it.each([
+    { projectId: "project-1", proposalId: "" },
+    { projectId: 1, proposalId: "proposal-1" },
+  ])("Main rejects malformed IDs before Native: %j", async (args) => {
+    const command = "narrative_extraction_discard_unreadable_d4_proposal";
+    const discard = vi.fn(async () => "{}");
+    const dispatch = vi
+      .spyOn(NAPI_COMMANDS[command], "run")
+      .mockResolvedValue({});
+    try {
+      registerIpcRouter({
+        narrativeExtractionDiscardUnreadableD4Proposal: discard,
+      } as unknown as NapiBackendLike);
+      const handler = mocks.handlers.get(IPC.invoke);
+      if (!handler) throw new Error("grim:invoke handler was not registered");
+      await expect(
+        handler({ sender: { id: 17 } }, command, args),
+      ).resolves.toMatchObject({ ok: false });
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(discard).not.toHaveBeenCalled();
+    } finally {
+      dispatch.mockRestore();
+    }
+  });
+});
+
 describe("own-data-read ledger (K3/2 区分の構成)", () => {
   it("classifies identity correction rules list by command name", () => {
     const command = "identity_correction_rules_list";
@@ -242,15 +287,15 @@ describe("own-data-read ledger (K3/2 区分の構成)", () => {
     expect(route(command), command).toBe("own-data-read");
   });
 
-  it("holds exactly the 52 confirmed commands, each a real NAPI command", () => {
+  it("holds exactly the 53 confirmed commands, each a real NAPI command", () => {
     const ledgers = d2aRouteLedgersForTest();
-    expect(OWN_DATA_READ_COMMANDS).toHaveLength(52);
-    expect(new Set(OWN_DATA_READ_COMMANDS).size).toBe(52);
+    expect(OWN_DATA_READ_COMMANDS).toHaveLength(53);
+    expect(new Set(OWN_DATA_READ_COMMANDS).size).toBe(53);
     expect([...ledgers.ownDataRead].sort()).toEqual(
       [...OWN_DATA_READ_COMMANDS].sort(),
     );
     expect(Object.values(OWN_DATA_READ_BY_GROUP).map((g) => g.length)).toEqual([
-      7, 4, 9, 2, 2, 3, 2, 6, 13, 1, 1, 2,
+      7, 4, 9, 2, 2, 3, 2, 7, 13, 1, 1, 2,
     ]);
     for (const command of OWN_DATA_READ_COMMANDS) {
       expect(Object.hasOwn(NAPI_COMMANDS, command), command).toBe(true);
@@ -448,7 +493,7 @@ describe("own-data-read ledger (K3/2 区分の構成)", () => {
     }
   });
 
-  it("holds the seven NIR commands in nir1-publication and the six local generation commands in nir1-restricted-only", () => {
+  it("holds the eight NIR commands in nir1-publication and the six local generation commands in nir1-restricted-only", () => {
     const ledgers = d2aRouteLedgersForTest();
     expect([...ledgers.nir1Publication].sort()).toEqual(
       [
@@ -456,6 +501,7 @@ describe("own-data-read ledger (K3/2 区分の構成)", () => {
         "related_scenes_continue",
         "related_scenes_graph_continue",
         "nir1_evidence_qualify",
+        "nir1_entity_relation_bulk_review_list",
         "nir1_entity_relation_revision_read",
         "nir1_entity_relation_revision_read_current",
         "nir1_entity_relation_revision_restore",

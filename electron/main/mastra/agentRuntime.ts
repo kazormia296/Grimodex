@@ -142,6 +142,7 @@ export interface MastraAgentTurnInput {
     readonly backend: ScopedMemoryBackend;
     readonly projectId: string;
     readonly chatSessionId: string;
+    readonly getSaveRun?: () => { runId: string; turnId: string } | undefined;
     readonly durableRun?: { readonly runId: string; readonly turnId: string };
     readonly authorWorkingMemoryEnabled?: boolean;
     readonly summary?: {
@@ -149,6 +150,10 @@ export interface MastraAgentTurnInput {
       readonly observer: MastraSummaryRoleInput;
       readonly reflector: MastraSummaryRoleInput;
     };
+    readonly onSaveOutcome?: (outcome: {
+      refusedNewMessages: number;
+      failedMessages: number;
+    }) => void;
     readonly onHistoryUnavailable?: () => void;
   };
   /** renderer が解決した route（`AgentRoute` と同形）。 */
@@ -287,6 +292,7 @@ async function createAgent(
           }
         : undefined,
       providerIdsBySdkId,
+      memoryInput.getSaveRun,
     );
     const resource = await storage.getProjectResource();
     const thread =

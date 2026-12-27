@@ -241,6 +241,277 @@ async function syntheticSummaryEngine(
   return { om, model };
 }
 
+describe("記憶が受け取った行の ID", () => {
+  async function setup() {
+    const { backend, projectId } = await openSampleWorkspace();
+    const writer = new NativeMemoryStorage(backend, projectId);
+    const threadId = "history";
+    const resourceId = "resource";
+    const createdAt = new Date("2026-01-01T00:00:00Z");
+    await writer.saveResource({
+      resource: { id: resourceId, createdAt, updatedAt: createdAt },
+    });
+    for (const id of [threadId, "peer"])
+      await writer.saveThread({
+        thread: { id, resourceId, title: id, createdAt, updatedAt: createdAt },
+      });
+    const message = (id: string, index = 0) => ({
+      id,
+      threadId,
+      resourceId,
+      createdAt: new Date(createdAt.getTime() + index * 1000),
+      role: "assistant" as const,
+      content: {
+        format: 2 as const,
+        parts: [{ type: "text" as const, text: id }],
+      },
+    });
+    const write = vi.fn((input: unknown) => backend.memoryMessageWrite(input));
+    const read = vi.fn((input: unknown) => backend.memoryMessageRead(input));
+    const raw = new Proxy(backend, {
+      get(target, key) {
+        if (key === "memoryMessageWrite") return write;
+        if (key === "memoryMessageRead") return read;
+        const value = Reflect.get(target, key);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    return {
+      backend,
+      projectId,
+      writer,
+      threadId,
+      resourceId,
+      message,
+      write,
+      read,
+      raw,
+    };
+  }
+
+  it.each(["記録なし", "別の窓", "次の回"])(
+    "%s で既読・保存済みの行を入れ直さず、新しい行だけを追加する",
+    async (scenario) => {
+      const {
+        backend,
+        projectId,
+        writer,
+        threadId,
+        resourceId,
+        message,
+        write,
+        read,
+        raw,
+      } = await setup();
+      const start = async (runId: string) => {
+        const key = { runId, turnId: `turn-${runId}` };
+        await backend.agentRunStart!({
+          ...key,
+          projectId,
+          chatSessionId: threadId,
+          route: "mastra",
+          mastraMemoryTurn: true,
+          originUserMessageId: `user-${runId}`,
+          originAssistantMessageId: `assistant-${runId}`,
+          modelProviderId: "anthropic",
+          modelId: "fixture",
+          endpointHash: "fixture",
+        });
+        return key;
+      };
+      const first = scenario === "記録なし" ? undefined : await start("first");
+      const ids = ["list", "include", "byId", "update", "turnHistory"];
+      await writer.saveMessages({
+        messages: [{ ...message("foreign"), threadId: "peer" }],
+      });
+      await new NativeMemoryStorage(
+        backend,
+        projectId,
+        undefined,
+        undefined,
+        undefined,
+        () => first,
+      ).saveMessages({ messages: ids.map(message) });
+      await new MemoryRuntimeOwner(raw).withTurn(
+        () => undefined,
+        async (scoped) => {
+          let key = first;
+          const storage = new NativeMemoryStorage(
+            scoped,
+            projectId,
+            undefined,
+            { threadId, onUnavailable: vi.fn() },
+            undefined,
+            () => key,
+          );
+          const scope = { threadId, resourceId };
+          const listed = await storage.listMessages({ ...scope, perPage: 1 });
+          const included = await storage.listMessages({
+            ...scope,
+            perPage: 0,
+            include: [{ id: "include" }, { id: "foreign", threadId: "peer" }],
+          });
+          const selected = await storage.listMessagesById({
+            messageIds: ["byId"],
+          });
+          const updated = await storage.updateMessages({
+            messages: [message("update")],
+          });
+          const history = await storage.listMessages({
+            ...scope,
+            includeTotal: false,
+            perPage: 1,
+            orderBy: { field: "createdAt", direction: "DESC" },
+          });
+          const saved = await storage.saveMessages({
+            messages: [message("save")],
+          });
+          key = undefined;
+          const known = [
+            ...listed.messages,
+            ...included.messages,
+            ...selected.messages,
+            ...updated,
+            ...history.messages,
+            ...saved.messages,
+          ];
+          expect(known.map((m) => m.id)).toEqual([...ids, "save"]);
+          expect(
+            read.mock.calls.map(
+              ([input]) => (input as { operation: string }).operation,
+            ),
+          ).toEqual(["list", "list", "byId", "turnHistory"]);
+          await expect(
+            storage.saveMessages({ messages: [message("foreign")] }),
+          ).rejects.toThrow("scope-mismatch");
+          const remove = async () => {
+            if (scenario === "記録なし") {
+              await storage.deleteMessages(known.map((m) => m.id));
+            } else {
+              await backend.agentRunInterrupt!({
+                runId: "first",
+                expectedStatus: "running",
+                version: 0,
+                reason: "renderer_lost",
+              });
+              await backend.agentRunDiscard!({ runId: "first", version: 1 });
+            }
+            expect((await writer.listMessages(scope)).messages).toEqual([]);
+          };
+          if (scenario === "次の回") {
+            await remove();
+            key = await start("next");
+          }
+          const release = deferred<void>();
+          write.mockImplementationOnce(async (input) => {
+            await release.promise;
+            return backend.memoryMessageWrite(input);
+          });
+          const pending = storage.saveMessages({
+            messages: [...known, message("fresh")],
+          });
+          const [payload] = write.mock.calls.at(-1)! as [
+            {
+              messages: { id: string; previouslyStored?: boolean }[];
+            },
+          ];
+          expect(
+            payload.messages.map(({ id, previouslyStored }) => [
+              id,
+              previouslyStored,
+            ]),
+          ).toEqual([
+            ...known.map(({ id }) => [id, true]),
+            ["fresh", undefined],
+          ]);
+          if (!key) await remove();
+          release.resolve();
+          const result = await pending;
+          expect(result.messages.map((m) => m.id)).toEqual(["fresh"]);
+          if (scenario === "記録なし") {
+            expect(
+              (await storage.saveMessages({ messages: known })).messages,
+            ).toEqual([]);
+          }
+          expect(
+            (await writer.listMessages(scope)).messages.map((m) => m.id),
+          ).toEqual(["fresh"]);
+          if (key) expect(payload).toMatchObject(key);
+          else expect(payload).not.toHaveProperty("runId");
+        },
+      );
+    },
+  );
+
+  it.each(["byId", "list"])(
+    "観察の印を書き込むときに同じ実体で行を読み直す（%s）",
+    async (operation) => {
+      const {
+        raw,
+        projectId,
+        writer,
+        threadId,
+        resourceId,
+        message,
+        read,
+        write,
+        backend,
+      } = await setup();
+      const target = message("observed");
+      if (operation === "list") {
+        // SDK の日付範囲を Native の文字列表現で渡し、再読込に成功する場合を検査する。
+        read.mockImplementation((input) =>
+          backend.memoryMessageRead(JSON.parse(JSON.stringify(input))),
+        );
+      }
+      const { messages } = await writer.saveMessages({
+        messages: [target, { ...message("prompt", 1), role: "user" }],
+      });
+      const storage = new NativeMemoryStorage(raw, projectId);
+      const { om } = await syntheticSummaryEngine(
+        raw,
+        storage,
+        async () => "* 🟡 A note.",
+      );
+      await om.observe({
+        force: true,
+        threadId,
+        resourceId,
+        messages: operation === "list" ? messages.slice(1) : messages,
+      });
+      if (operation === "list") {
+        expect(read).toHaveBeenCalledWith(
+          expect.objectContaining({
+            operation,
+            threadId,
+            perPage: 20,
+            orderBy: { field: "createdAt", direction: "desc" },
+          }),
+        );
+        const index = read.mock.calls.findIndex(
+          ([input]) => (input as { operation: string }).operation === "list",
+        );
+        const listed = JSON.parse(await read.mock.results[index].value);
+        expect(listed.messages).toContainEqual(
+          expect.objectContaining({ id: target.id }),
+        );
+        await storage.saveMessages({ messages: [target] });
+      } else {
+        expect(read).toHaveBeenCalledWith({
+          operation,
+          messageIds: [target.id],
+        });
+      }
+      expect(write).toHaveBeenCalledWith({
+        operation: "save",
+        messages: [
+          expect.objectContaining({ id: "observed", previouslyStored: true }),
+        ],
+      });
+    },
+  );
+});
+
 describe("Mastra memory adapters against the real Native addon", () => {
   it("returns the requested neighbours and history page within their thread", async () => {
     const { backend, projectId } = await openSampleWorkspace();
@@ -1138,6 +1409,436 @@ describe("Mastra memory adapters against the real Native addon", () => {
       }),
     ).toBeNull();
   });
+
+  async function terminalFixture(recorded = true) {
+    const { createMastraAgentRuntime } =
+      await import("./mastra/agentRuntime.js");
+    const { fixtureAudit, route, tool } =
+      await import("../test-fixtures/mastraDurableStepProtocol.js");
+    const { backend, projectId, workspacePath } = await openSampleWorkspace();
+    const owner = new MemoryRuntimeOwner(backend);
+    const resourceId = "terminal-resource";
+    const threadId = "terminal-thread";
+    const runId = "terminal-run";
+    const getSaveRun = () => (recorded ? { runId, turnId: "turn" } : undefined);
+    const storage = new NativeMemoryStorage(
+      backend,
+      projectId,
+      undefined,
+      undefined,
+      undefined,
+      getSaveRun,
+    );
+    const now = new Date();
+    await storage.saveResource({
+      resource: { id: resourceId, createdAt: now, updatedAt: now },
+    });
+    await storage.saveThread({
+      thread: {
+        id: threadId,
+        resourceId,
+        title: threadId,
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    const db = await openSqliteInChildProcess(
+      path.join(workspacePath, "grimodex.db"),
+    );
+    const start = {
+      runId,
+      projectId,
+      chatSessionId: threadId,
+      turnId: "turn",
+      route: "mastra",
+      mastraMemoryTurn: true,
+      originUserMessageId: "author",
+      originAssistantMessageId: "reply",
+      modelProviderId: "fixture",
+      modelId: "fixture",
+      endpointHash: "endpoint",
+    };
+    const rows = () =>
+      db
+        .prepare(
+          `SELECT m.id,m.role,m.content,m.metadata,p.parts_json FROM chat_messages m LEFT JOIN mastra_message_parts p ON m.id=p.message_id WHERE session_id=? ORDER BY m.rowid`,
+        )
+        .all(threadId);
+    const requests: AgentWireArgs[] = [];
+    const summaryRole = {
+      admittedAtTurnStart: true,
+      route,
+      audit: fixtureAudit(projectId, "summary"),
+      assertSendAllowed: () => {},
+      send: async () => ({
+        stopReason: "end_turn" as const,
+        blocks: [
+          {
+            type: "text" as const,
+            content: "<observations>\n- Sample.\n</observations>",
+          },
+        ],
+      }),
+    };
+    const definition = {
+      ...tool,
+      inputSchema: { ...tool.inputSchema, required: [] },
+    };
+    const run = (content: string, onSend?: (index: number) => Promise<void>) =>
+      owner.withTurn(
+        () => {},
+        (scoped) =>
+          createMastraAgentRuntime().runTurn({
+            memory: {
+              backend: scoped,
+              projectId,
+              chatSessionId: threadId,
+              getSaveRun,
+              summary: {
+                language: "en",
+                observer: summaryRole,
+                reflector: summaryRole,
+              },
+            },
+            instructions: "system",
+            messages: [{ role: "user", content }],
+            route,
+            systemCacheSegments: null,
+            systemVolatileTail: null,
+            signal: new AbortController().signal,
+            audit: fixtureAudit(projectId, "terminal"),
+            toolDefinitions: [definition],
+            bindings: [
+              {
+                ...definition,
+                execute: async () => ({
+                  text: "result-token",
+                  summary: "",
+                  tokensUsed: 2,
+                }),
+              },
+            ],
+            countTokens: (text) => text.length,
+            tokenBudget: 500000,
+            send: async (request) => {
+              const index = requests.push(request);
+              await onSend?.(index);
+              return index === 1
+                ? {
+                    stopReason: "tool_use",
+                    blocks: [
+                      {
+                        type: "thinking",
+                        content: "reason-token",
+                        signature: "sig-token",
+                      },
+                      { type: "text", content: "prose-token" },
+                      {
+                        type: "tool_use",
+                        name: tool.name,
+                        id: "one",
+                        input: { id: "args-token" },
+                      },
+                      {
+                        type: "tool_use",
+                        name: tool.name,
+                        id: "two",
+                        input: {},
+                      },
+                    ],
+                  }
+                : {
+                    stopReason: "end_turn",
+                    blocks: [{ type: "text", content: "end-token" }],
+                  };
+            },
+          }),
+      );
+    const interrupt = () =>
+      backend.agentRunInterrupt!({
+        runId,
+        expectedStatus: "running",
+        version: 0,
+        reason: "renderer_lost",
+      });
+    const digest = `sha256:${createHash("sha256").update(JSON.stringify("result-token")).digest("hex")}`;
+    return {
+      backend,
+      db,
+      run,
+      start,
+      rows,
+      requests,
+      interrupt,
+      digest,
+      storage,
+      resourceId,
+      threadId,
+    };
+  }
+
+  it.each([false, true])(
+    "中断後の破棄は道具の結果を含む行を除く（起点あり=%s）",
+    async (origin) => {
+      const { backend, db, run, start, rows, interrupt, digest } =
+        await terminalFixture();
+      try {
+        if (origin)
+          await db
+            .prepare(
+              "INSERT INTO chat_messages(id,session_id,role,content) VALUES ('author',?,'user','request-token')",
+            )
+            .run(start.chatSessionId);
+        await backend.agentRunStart!(start);
+        await run("request-token", async (index) => {
+          if (index !== 2) return;
+          expect(JSON.stringify(await rows())).toContain(digest);
+          await interrupt();
+          throw new Error("interrupted");
+        }).catch((e: unknown) =>
+          expect(e).toMatchObject({ origin: new Error("interrupted") }),
+        );
+        const before = await rows();
+        const checkpoint = await db
+          .prepare("SELECT checkpoint FROM agent_runs WHERE run_id=?")
+          .get(start.runId);
+        const result = before.find((row) =>
+          String(row.parts_json).includes(digest),
+        );
+        expect(result).toBeDefined();
+        expect(
+          JSON.parse(String(checkpoint?.checkpoint)).writtenMessageIds,
+        ).toContain(result!.id);
+        for (const marker of ["reason-token", "prose-token", "args-token"])
+          expect(result!.parts_json).toContain(marker);
+        await backend.agentRunDiscard!({ runId: start.runId, version: 1 });
+        const after = await rows();
+        expect(after.map((row) => row.id)).not.toContain(result!.id);
+        expect(after.map((row) => row.content)).toEqual(
+          origin ? ["request-token"] : [],
+        );
+      } finally {
+        await db.close();
+      }
+    },
+  );
+
+  it("承認待ちの回と記録なしの窓の返答を区別する", async () => {
+    const { backend, db, run, start, rows, digest } =
+      await terminalFixture(false);
+    const { runId } = start;
+    try {
+      await db
+        .prepare(
+          "INSERT INTO chat_messages(id,session_id,role,content) VALUES ('reply',?,'assistant','screen')",
+        )
+        .run(start.chatSessionId);
+      await backend.agentRunStart!(start);
+      await run("request-token", async (index) => {
+        if (index !== 1) return;
+        const call = {
+          executionId: "exec",
+          toolCallId: "one",
+          argsDigest: "args",
+        };
+        await backend.agentRunAppendToolCalls!({
+          runId,
+          entries: [
+            {
+              ...call,
+              name: "get_scene",
+              canonicalArgs: {},
+              chatMessageId: "reply",
+              mainOwnedProvenanceId: "",
+              model: "fixture",
+              capabilityState: "not_issued",
+              executionState: "pending",
+            },
+          ],
+        });
+        await backend.agentRunOpenApproval!({
+          ...call,
+          runId,
+          expectedVersion: 0,
+          interactionId: "approval",
+          toolName: "get_scene",
+          request: "approve?",
+          targetBasis: [
+            { sourceKind: "codex", sourceId: "entry-1", version: "rev-1" },
+          ],
+        });
+      });
+      const messages = await rows();
+      expect(messages.find((m) => m.id === "reply")).toMatchObject({
+        content: "screen",
+        parts_json: null,
+      });
+      const checkpoint = await db
+        .prepare("SELECT checkpoint FROM agent_runs WHERE run_id=?")
+        .get(runId);
+      const id = messages.find((m) =>
+        String(m.parts_json).includes(digest),
+      )?.id;
+      expect(id).toBeDefined();
+      expect(checkpoint?.checkpoint).toBeNull();
+      await backend.agentRunInterrupt!({
+        runId,
+        expectedStatus: "waiting_approval",
+        version: 1,
+        reason: "renderer_lost",
+      });
+      await backend.agentRunDiscard!({ runId, version: 2 });
+      expect(await rows()).toEqual(messages);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("長い依頼文の破棄は起点の一行を保つ", async () => {
+    const { backend, db, run, start, rows, interrupt } =
+      await terminalFixture();
+    const request = "long-token ".repeat(18000);
+    try {
+      await backend.agentRunStart!(start);
+      await run(request, async () => {
+        expect((await rows()).some((row) => row.content === request)).toBe(
+          true,
+        );
+        await interrupt();
+        throw new Error("interrupted");
+      }).catch((e: unknown) =>
+        expect(e).toMatchObject({ origin: new Error("interrupted") }),
+      );
+      await db
+        .prepare(
+          "INSERT INTO chat_messages(id,session_id,role,content) VALUES ('author',?,'user',?)",
+        )
+        .run(start.chatSessionId, request);
+      const copies = async () =>
+        (await rows())
+          .filter((row) => row.content === request)
+          .map((row) => row.id);
+      expect(await copies()).toHaveLength(2);
+      await backend.agentRunDiscard!({ runId: start.runId, version: 1 });
+      expect(await copies()).toEqual(["author"]);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it.each(["completed", "record_failed", "user_stop", "invalid"])(
+    "終端後の履歴は本文と道具の対を保つ（%s）",
+    async (target) => {
+      const {
+        backend,
+        db,
+        run,
+        start,
+        rows,
+        requests,
+        digest,
+        storage,
+        threadId,
+        resourceId,
+      } = await terminalFixture();
+      const { runId } = start;
+      try {
+        await backend.agentRunStart!(start);
+        await run("request-token");
+        await storage.saveMessages({
+          messages: [
+            {
+              id: "thought",
+              threadId,
+              resourceId,
+              role: "assistant",
+              createdAt: new Date(),
+              content: {
+                format: 2,
+                parts: [
+                  { type: "reasoning", reasoning: "only-token", details: [] },
+                ],
+              },
+            },
+          ],
+        });
+        const before = await rows();
+        expect(JSON.stringify(before)).toContain("reason-token");
+        expect(JSON.stringify(before)).toContain(digest);
+        if (target === "invalid")
+          await db
+            .prepare(
+              "UPDATE agent_runs SET checkpoint_digest='invalid' WHERE run_id=?",
+            )
+            .run(runId);
+        if (target === "completed" || target === "invalid") {
+          await backend.agentRunBeginFinalizing!({
+            runId,
+            expectedStatus: "running",
+            version: 0,
+            target: "completed",
+            assistantMessageId: "reply",
+          });
+          await backend.agentRunFinishFinalizing!({ runId, version: 1 });
+        } else
+          await backend.agentRunFinishWithoutMessages!({
+            runId,
+            expectedVersion: 0,
+            target,
+          });
+        const after = await rows();
+        await run("continue");
+        const history = requests.at(-1)!.messages;
+        expect(JSON.stringify(history)).toContain("end-token");
+        expect(after).toEqual(
+          before.map((row) => {
+            const content = JSON.parse(String(row.parts_json));
+            content.parts = content.parts.filter(
+              (part: { type: string }) => part.type !== "reasoning",
+            );
+            delete content.reasoning;
+            return { ...row, parts_json: JSON.stringify(content) };
+          }),
+        );
+        expect(JSON.stringify([history, after])).not.toMatch(
+          /reason-token|only-token|sig-token/,
+        );
+        expect(JSON.stringify(history)).toContain("prose-token");
+        expect(
+          history.filter(
+            (m) => m.role === "assistant" && !m.content && !m.toolUses?.length,
+          ),
+        ).toEqual([]);
+        expect(
+          history.flatMap((m) =>
+            m.role === "tool_result"
+              ? [m.toolUseId]
+              : m.role === "assistant"
+                ? (m.toolUses ?? []).map((call) => `call:${call.id}`)
+                : [],
+          ),
+        ).toEqual(["call:one", "call:two", "one", "two"]);
+        expect(
+          history.flatMap((m) =>
+            m.role === "assistant" ? (m.toolUses ?? []) : [],
+          ),
+        ).toEqual([
+          { name: "get_scene", id: "one", input: { id: "args-token" } },
+          { name: "get_scene", id: "two", input: {} },
+        ]);
+        expect(
+          history
+            .filter((m) => m.role === "tool_result")
+            .map((m) => [m.toolUseId, m.content]),
+        ).toEqual([
+          ["one", digest],
+          ["two", digest],
+        ]);
+      } finally {
+        await db.close();
+      }
+    },
+  );
 
   async function reuseTurnFixture() {
     const { createMastraAgentRuntime } =

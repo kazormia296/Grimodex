@@ -106,7 +106,11 @@ export function createChatContinuationStoreActions(deps: {
         overrideAgentMode?: boolean;
         mentionedSceneIds?: string[];
         _replaceAssistantMessageId: string;
-      } = { _replaceAssistantMessageId: assistantMessageId };
+        _sourceUserMessage: typeof userMessage;
+      } = {
+        _replaceAssistantMessageId: assistantMessageId,
+        _sourceUserMessage: userMessage,
+      };
       if (options?.withAgentMode) sendOptions.overrideAgentMode = true;
       if (mentionedSceneIds) {
         sendOptions.mentionedSceneIds = mentionedSceneIds;

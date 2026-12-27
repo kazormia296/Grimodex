@@ -1,6 +1,6 @@
 /**
  * runners/consistency.ts — consistency(Codex) + intra_scene_consistency の起動。
- * 常に 2 effect を並行起動し {codex, intra} を返す（呼び出し側で集約トースト）。
+ * {codex, intra} を返す（呼び出し側で集約トースト）。scene は並行、multi は codex 成立後に intra を起動。
  * consistency のみ review ロール override 対象。intra は baseModel のまま。
  *
  * scene パスは片側の payload build 失敗を outcome (ok:false) へ畳み、もう片側の
@@ -8,12 +8,15 @@
  */
 
 import { d2aFailureText } from "@/lib/d2aFailureText";
+import i18next from "i18next";
 import { loadPostEffectPrompts } from "@/prompts/index";
 import { resolveRoleSendOverride } from "@/features/chat/modelRouting";
 import { appendKouetsuGuidance } from "@/features/post-effect/customInstruction";
+import type { StartPostEffectRunMultiRequest } from "@/features/post-effect/types";
 import { flushPendingSceneSaves } from "@/features/post-effect/api";
 import {
   buildMultiPayload,
+  getSqliteSourceRevision,
   buildConsistencyPayload,
   buildIntraPayload,
   CONSISTENCY_PROMPT_VERSION,
@@ -32,6 +35,13 @@ import {
   type KouetsuRunOutcome,
   type KouetsuRunScope,
 } from "./shared";
+
+class ConsistencySourceChangedError extends Error {
+  constructor() {
+    super(i18next.t("codex.impactCheck.sourceChanged"));
+    this.name = "ConsistencySourceChangedError";
+  }
+}
 
 export interface ConsistencyRunResult {
   codex: KouetsuRunOutcome;
@@ -139,6 +149,7 @@ export async function runConsistencyCheck(
 
   const runOne = async (
     effect: "consistency" | "intra_scene_consistency",
+    onAccepted?: () => void,
   ): Promise<KouetsuRunOutcome> => {
     const isCodex = effect === "consistency";
     const effModel = isCodex ? codexModel : model;
@@ -152,31 +163,65 @@ export async function runConsistencyCheck(
       isCodex ? codexRoute : undefined,
     );
     if (payload.scenes.length === 0) return SKIPPED;
-    return launchMulti(
-      {
-        project_id: projectId,
-        effect_type: effect,
-        scope_type: scopeType,
-        scope_target_id: scopeTargetId,
-        model: effModel,
-        ...(isCodex ? codexOverrides : {}),
-        prompt_version: isCodex
-          ? CONSISTENCY_PROMPT_VERSION
-          : INTRA_CONSISTENCY_PROMPT_VERSION,
-        input_hash: payload.inputHash,
-        scenes: payload.scenes,
-        system_prompt: appendKouetsuGuidance(
-          isCodex ? catalog.consistencySystem : catalog.intraSystem,
-          customKouetsu,
-        ),
+    const request: StartPostEffectRunMultiRequest = {
+      project_id: projectId,
+      effect_type: effect,
+      scope_type: scopeType,
+      scope_target_id: scopeTargetId,
+      model: effModel,
+      ...(isCodex ? codexOverrides : {}),
+      prompt_version: isCodex
+        ? CONSISTENCY_PROMPT_VERSION
+        : INTRA_CONSISTENCY_PROMPT_VERSION,
+      input_hash: payload.inputHash,
+      scenes: payload.scenes,
+      system_prompt: appendKouetsuGuidance(
+        isCodex ? catalog.consistencySystem : catalog.intraSystem,
+        customKouetsu,
+      ),
+    };
+    if (!isCodex) return launchMulti(request, hooks);
+    return launchMulti(request, {
+      ...hooks,
+      onRunStarted: (runId) => {
+        try {
+          hooks?.onRunStarted?.(runId);
+        } finally {
+          onAccepted?.();
+        }
       },
-      hooks,
-    );
+      beforeStart: async () => {
+        await hooks?.beforeStart?.();
+        const sourceRevision = await getSqliteSourceRevision();
+        const finalPayload = await buildMultiPayload(
+          projectId,
+          scopeType,
+          scopeTargetId,
+          effModel,
+          effect,
+          customKouetsu,
+          codexRoute,
+        );
+        if (
+          JSON.stringify(finalPayload.scenes) !== JSON.stringify(payload.scenes)
+        ) {
+          throw new ConsistencySourceChangedError();
+        }
+        request.source_guard = sourceRevision;
+      },
+    });
   };
 
-  const [codex, intra] = await Promise.all([
-    runOne("consistency"),
-    runOne("intra_scene_consistency"),
+  let markCodexAccepted!: () => void;
+  const codexAccepted = new Promise<void>((resolve) => {
+    markCodexAccepted = resolve;
+  });
+  const codexRun = runOne("consistency", markCodexAccepted);
+  const wasAccepted = await Promise.race([
+    codexAccepted.then(() => true),
+    codexRun.then(() => false),
   ]);
+  const intra = wasAccepted ? await runOne("intra_scene_consistency") : SKIPPED;
+  const codex = await codexRun;
   return { codex, intra, models };
 }

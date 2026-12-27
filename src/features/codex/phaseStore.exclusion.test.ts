@@ -28,9 +28,13 @@ import {
 } from "./phaseExclusion";
 import { PhaseVersionConflictError } from "./phaseOcc";
 import { writtenVersionOf } from "./writtenVersion";
+import { attachNativeMutationMetadata } from "@/lib/nativeMutationMetadata";
 import { usePhaseStore } from "./phaseStore";
 
-const capture = vi.hoisted(() => vi.fn());
+const { capture, deletePhaseMock } = vi.hoisted(() => ({
+  capture: vi.fn(),
+  deletePhaseMock: vi.fn(),
+}));
 vi.mock("@/features/editor/stickies/ownerStickyMemory", () => ({
   createOwnerStickyMemory: () => ({ capture, restore: vi.fn() }),
 }));
@@ -40,7 +44,12 @@ vi.mock("./phaseApi", () => ({
   listDetailOverridesByPhaseIds: vi.fn(),
   createPhase: vi.fn(),
   updatePhase: vi.fn(),
-  deletePhase: vi.fn(),
+  deletePhase: deletePhaseMock,
+  deletePhaseWithReceipt: vi.fn(async (...args: unknown[]) => ({
+    deleted: await deletePhaseMock(...args),
+    maintenanceTransactionId: "phase-delete",
+  })),
+
   patchPhaseAggregate: vi.fn(),
 }));
 
@@ -91,7 +100,12 @@ function show(phase = db, contentOverride: string | null = null) {
 function commit(base: number | undefined, patch: Partial<api.CodexEntryPhase>) {
   if (base !== db.version) throw new PhaseVersionConflictError(db.id);
   db = { ...db, ...patch, version: base + 1 };
-  return db;
+  return attachNativeMutationMetadata(
+    { ...db },
+    {
+      maintenanceTransactionId: "phase-update",
+    },
+  );
 }
 
 beforeEach(() => {
@@ -135,7 +149,12 @@ beforeEach(() => {
   vi.mocked(api.listDetailOverridesByPhaseIds).mockResolvedValue([]);
   vi.mocked(api.createPhase).mockImplementation(async (data) => {
     db = { ...db, version: data.version ?? 0 };
-    return db;
+    return attachNativeMutationMetadata(
+      { ...db },
+      {
+        maintenanceTransactionId: "phase-create",
+      },
+    );
   });
   vi.mocked(api.updatePhase).mockImplementation(async (_, patch, opts) => {
     if (!(await write())) return undefined;
@@ -234,7 +253,12 @@ it.each(["作成", "作成のやり直し", "削除の取り消し"])(
     vi.mocked(api.createPhase).mockImplementationOnce(async (data) => {
       entered.open();
       await hold.wait;
-      return { ...db, ...data };
+      return attachNativeMutationMetadata(
+        { ...db, ...data },
+        {
+          maintenanceTransactionId: "phase-create",
+        },
+      );
     });
     const done = start();
     await entered.wait;
@@ -429,10 +453,13 @@ function failReadback() {
       Object.entries(patch).filter(([, value]) => value !== undefined),
     );
     const written = commit(opts.baseVersion, fields);
-    throw new PhaseEntryWriteUnverifiedError(
-      id,
-      written.version,
-      new Error("読込失敗"),
+    throw attachNativeMutationMetadata(
+      new PhaseEntryWriteUnverifiedError(
+        id,
+        written.version,
+        new Error("読込失敗"),
+      ),
+      { maintenanceTransactionId: "committed-update" },
     );
   });
 }

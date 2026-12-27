@@ -226,13 +226,15 @@ function diffPhases(
     const oldContent = bp?.contentPlain ?? "";
     const newContent = cp?.contentPlain ?? "";
     if (cmp(oldContent) !== cmp(newContent)) {
-      changes.push({
+      const change: ImpactChange = {
         field: "phase_content",
         name: null,
         phase: label,
         old: cap(oldContent),
         new: cap(newContent),
-      });
+      };
+      changes.push(change);
+      phaseSummaryIds?.set(change, phaseId);
     }
 
     const bDetail = new Map((bp?.details ?? []).map((d) => [d.name, d.value]));
@@ -249,13 +251,15 @@ function diffPhases(
       const ov = bDetail.get(name) ?? "";
       const nv = cDetail.get(name) ?? "";
       if (cmp(ov) !== cmp(nv)) {
-        changes.push({
+        const change: ImpactChange = {
           field: "phase_detail",
           name,
           phase: label,
           old: ov,
           new: nv,
-        });
+        };
+        changes.push(change);
+        phaseSummaryIds?.set(change, phaseId);
       }
     }
   }

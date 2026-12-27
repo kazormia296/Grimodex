@@ -8,7 +8,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { createStore } from "zustand/vanilla";
 import type { AgentRunInterruptedStatus } from "@/../electron/shared/agentRunResumeWire";
 import type { ChatState } from "./chatStoreTypes";
@@ -129,6 +129,111 @@ beforeEach(() => {
   });
 });
 
+it("不明な状態は Mastra 限定で送信し、none のキャッシュも送信前に再確認する", async () => {
+  mocks.invoke.mockResolvedValue({ status: "unavailable" });
+  const { chat, captureAgentRunEntryAuthority } = await setup();
+  const { checkSelectedRun } = await import("./agentRunInterruptionGate");
+  const requireMastra = vi.fn();
+  const authority = captureAgentRunEntryAuthority(chat.getState);
+
+  await expect(
+    checkSelectedRun("send", authority, () => true, undefined, requireMastra),
+  ).resolves.toBe(true);
+  expect(requireMastra).toHaveBeenCalledOnce();
+  mocks.invoke.mockResolvedValue({ status: "none" });
+  await expect(
+    checkSelectedRun("send", authority, () => true, undefined, requireMastra),
+  ).resolves.toBe(true);
+  await expect(
+    checkSelectedRun("send", authority, () => true, undefined, requireMastra),
+  ).resolves.toBe(true);
+  mocks.invoke.mockResolvedValue({ status: "mastra_active" });
+  await expect(
+    checkSelectedRun("send", authority, () => true, undefined, requireMastra),
+  ).resolves.toBe(true);
+  expect(requireMastra).toHaveBeenCalledTimes(2);
+  expect(
+    mocks.invoke.mock.calls.filter(([command]) => command === status).length,
+  ).toBeGreaterThanOrEqual(4);
+});
+
+it("不明な状態の再生成は旧経路へ進めない", async () => {
+  mocks.invoke.mockResolvedValue({ status: "unavailable" });
+  const { chat, captureAgentRunEntryAuthority } = await setup();
+  const { checkSelectedRun } = await import("./agentRunInterruptionGate");
+  const requireMastra = vi.fn();
+  const authority = captureAgentRunEntryAuthority(chat.getState);
+  await expect(
+    checkSelectedRun(
+      "regenerate",
+      authority,
+      () => true,
+      undefined,
+      requireMastra,
+    ),
+  ).resolves.toBe(true);
+  expect(requireMastra).toHaveBeenCalledOnce();
+  mocks.invoke.mockResolvedValue({ status: "mastra_active" });
+  await expect(
+    checkSelectedRun(
+      "regenerate",
+      authority,
+      () => true,
+      undefined,
+      requireMastra,
+    ),
+  ).resolves.toBe(true);
+  expect(requireMastra).toHaveBeenCalledTimes(2);
+});
+
+it.each(["send", "continue", "regenerate"] as const)(
+  "旧経路の回収待ちを含む控えは %s を同期で通す",
+  async (entry) => {
+    const recovery: AgentRunInterruptedStatus = {
+      ...run,
+      phase: "waiting_for_recovery",
+      runStatus: "running",
+      resumable: false,
+      resumeKind: null,
+      contentAvailable: false,
+      reason: { kind: "fixed", code: "waiting_for_recovery" },
+    };
+    respond(recovery);
+    const { chat, checkAgentRunEntry } = await setup();
+    const requireMastra = vi.fn();
+    await expect(
+      Promise.resolve(
+        checkAgentRunEntry(entry, chat.getState, () => true, requireMastra),
+      ),
+    ).resolves.toBe(true);
+    expect(requireMastra).not.toHaveBeenCalled();
+    expect(screen.queryByRole("region")).toBeNull();
+    expect(mocks.addMessage).not.toHaveBeenCalled();
+  },
+);
+
+it("Mastra の回収待ちは Mastra 専用で送る", async () => {
+  const recovery: AgentRunInterruptedStatus = {
+    ...run,
+    originRoute: "mastra",
+    phase: "waiting_for_recovery",
+    runStatus: "running",
+    resumable: false,
+    resumeKind: null,
+    contentAvailable: false,
+    reason: { kind: "fixed", code: "waiting_for_recovery" },
+  };
+  respond(recovery);
+  const { chat, checkAgentRunEntry } = await setup();
+  const requireMastra = vi.fn();
+  await expect(
+    Promise.resolve(
+      checkAgentRunEntry("send", chat.getState, () => true, requireMastra),
+    ),
+  ).resolves.toBe(true);
+  expect(requireMastra).toHaveBeenCalledOnce();
+});
+
 it("中断がないと確認済みの会話は追加の IPC なしで同期で通る", async () => {
   mocks.invoke.mockResolvedValue({ status: "none" });
   const { start, operation, loadAgentRunInterruptionGate } = await setup();
@@ -166,8 +271,8 @@ function respond(
       if (plan) return plan;
       return {
         status: "found",
-        scope: "user_only",
-        userMessage,
+        scope: current.contentAvailable ? "user_only" : "none",
+        userMessage: current.contentAvailable ? userMessage : null,
         assistantMessage: null,
         ...(current.phase === "waiting_for_save_replay"
           ? { next: "finish_replay", stoppedAssistant }
@@ -602,6 +707,190 @@ it("非公開の項目の照合で止まった回を帯から破棄すると、�
   expect(start("send")).toBe(true);
   expect(operation).toHaveBeenCalledOnce();
 });
+
+const mastraRun: AgentRunInterruptedStatus = {
+  ...run,
+  originRoute: "mastra",
+  phase: "not_resumable",
+  reason: { kind: "not_resumable", code: "route_unsupported" },
+  resumable: false,
+  resumeKind: null,
+  contentAvailable: false,
+  userMessageComplete: true,
+};
+
+async function confirmOnce(key: "historyCut", accept: boolean) {
+  const { default: i18next } = await import("@/lib/i18n");
+  const button = await screen.findByTestId(
+    `agent-run-discard-${accept ? "accept" : "cancel"}`,
+  );
+  expect(screen.getByText(i18next.t(`agentRunInterrupt.${key}`))).toBeVisible();
+  expect(mocks.invoke.mock.calls.every(([cmd]) => cmd === status)).toBe(true);
+  fireEvent.click(button);
+}
+
+async function setupMastra(result = "discarded") {
+  respond(mastraRun, result);
+  const confirmation = await import("./agentRunDiscardConfirm");
+  const confirm = vi.spyOn(confirmation, "confirmAgentRunDiscard");
+  onTestFinished(() => confirm.mockRestore());
+  return { ...(await setup()), confirm };
+}
+
+it.each(["send", "continue"] as const)(
+  "Mastra の中断中も %s は確認や破棄をせず、読み直した帯に同じ回が残る",
+  async (entry) => {
+    const { chat, checkAgentRunEntry, confirm } = await setupMastra();
+    const { useAgentRunInterruptionStore } =
+      await import("./agentRunInterruptionStore");
+    const { getState } = useAgentRunInterruptionStore;
+    const requireMastra = vi.fn();
+    await expect(
+      Promise.resolve(
+        checkAgentRunEntry(entry, chat.getState, () => true, requireMastra),
+      ),
+    ).resolves.toBe(true);
+    expect(requireMastra).toHaveBeenCalledOnce();
+    expect(confirm).not.toHaveBeenCalled();
+    await getState().refresh();
+    expect(getState().byConversation.get(getState().selection!.key)).toEqual(
+      mastraRun,
+    );
+    expect(mocks.invoke.mock.calls.every(([cmd]) => cmd === status)).toBe(true);
+    expect(mocks.addMessage).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  ["取消", false, "discarded", 0],
+  ["競合", true, "conflict", 0],
+  ["破棄", true, "discarded", 1],
+] as const)(
+  "Mastra の中断の帯からの破棄を確認する (%s)",
+  async (_, accept, result, sent) => {
+    const { start, operation, confirm } = await setupMastra(result);
+    const decision = start("discard");
+    const button = await screen.findByTestId(
+      `agent-run-discard-${accept ? "accept" : "cancel"}`,
+    );
+    const { default: i18next } = await import("@/lib/i18n");
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveAccessibleName(
+      i18next.t("agentRunInterrupt.discardTitle"),
+    );
+    expect(dialog).toHaveTextContent(
+      i18next.t("agentRunInterrupt.discardNotice"),
+    );
+    // もともと再開できない回には、再開の説明も、残る内容の説明も出さない。
+    for (const key of [
+      "confirmDiscard.discard",
+      "keepsRequest",
+      "keepsReply",
+    ]) {
+      expect(dialog).not.toHaveTextContent(
+        i18next.t(`agentRunInterrupt.${key}`),
+      );
+    }
+    // 確認の前は、残る内容を知るための読みだけで、閉じない。
+    expect(mocks.invoke.mock.calls.filter(([cmd]) => cmd !== status)).toEqual([
+      [content, target],
+    ]);
+    fireEvent.click(button);
+    await expect(decision).resolves.toBe(Boolean(sent));
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(mocks.invoke.mock.calls.filter(([cmd]) => cmd !== status)).toEqual(
+      accept
+        ? [
+            [content, target],
+            [content, target],
+            [close, { ...target, operationId: expect.any(String) }],
+          ]
+        : [[content, target]],
+    );
+    expect(mocks.addMessage).not.toHaveBeenCalled();
+    expect(operation).toHaveBeenCalledTimes(sent);
+    if (sent) {
+      const closing = mocks.invoke.mock.calls.findIndex(
+        ([cmd]) => cmd === close,
+      );
+      expect(mocks.invoke.mock.invocationCallOrder[closing]).toBeLessThan(
+        operation.mock.invocationCallOrder[0],
+      );
+    }
+  },
+);
+
+it.each([false, true])(
+  "Mastra の中断確認後に指定した発言から履歴を切断する (承諾: %s)",
+  async (accept) => {
+    const { chat, confirm } = await setupMastra();
+    const { createChatPersistenceStoreActions } =
+      await import("./chatPersistenceStoreActions");
+    const deleteMessages = vi.fn();
+    const { deleteMessage } = createChatPersistenceStoreActions({
+      get: chat.getState,
+      set: chat.setState,
+      repository: {
+        addMessage: mocks.addMessage,
+        saveMessagePrompt: vi.fn(),
+        deleteMessages,
+      },
+      runtime: {
+        hasPendingCompletedTurnPersistence: () => false,
+        hasPendingCompletedTurnPersistenceForMessage: () => false,
+        notifyPendingCompletedTurnPersistence: vi.fn(),
+        notifySaveFailure: vi.fn(),
+        notifyDeleteFailure: vi.fn(),
+        reportError: vi.fn(),
+        reportWarning: vi.fn(),
+        parseMentionedSceneIds: vi.fn(),
+      },
+    });
+    const user = {
+      ...userMessage,
+      role: "user",
+      sessionId: request.chatSessionId,
+    } as const;
+    const messages = [
+      { ...user, id: "earlier" },
+      user,
+      {
+        ...user,
+        role: "assistant" as const,
+        id: stoppedAssistant.id,
+        content: "保存した返答",
+      },
+    ];
+    chat.setState({ messages });
+    const cut = deleteMessage(user.id);
+    await confirmOnce("historyCut", accept);
+    await cut;
+    expect(confirm).toHaveBeenCalledOnce();
+    const closes = mocks.invoke.mock.calls.filter(([cmd]) => cmd === close);
+    expect(closes).toHaveLength(Number(accept));
+    expect(deleteMessages).toHaveBeenCalledTimes(Number(accept));
+    expect(chat.getState().messages).toEqual(
+      accept ? messages.slice(0, 1) : messages,
+    );
+    if (accept) {
+      expect(closes[0][1]).toEqual({
+        ...target,
+        operationId: expect.any(String),
+        historyCutMessageId: user.id,
+      });
+      const closing = mocks.invoke.mock.calls.findIndex(
+        ([cmd]) => cmd === close,
+      );
+      expect(mocks.invoke.mock.invocationCallOrder[closing]).toBeLessThan(
+        deleteMessages.mock.invocationCallOrder[0],
+      );
+      expect(deleteMessages.mock.calls[0][0]).toEqual([
+        user.id,
+        stoppedAssistant.id,
+      ]);
+    }
+  },
+);
 
 it("入口の保存後に DB の発言を優先し、画面にだけある発言も時刻順に残す", async () => {
   const { chat, start } = await setup();
