@@ -925,6 +925,7 @@ pub fn search_fts(
             query,
             lim,
             false,
+            false,
             Some(keep_ordinary_snippet),
         )
         .context("search snippets")?;

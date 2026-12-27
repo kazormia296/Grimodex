@@ -212,37 +212,15 @@ impl Database {
         }
 
         if scope == "all" || scope == "snippets" {
-            let rows = if include_snippet_mentions {
-                let (sql, pattern) = if use_like {
-                    (
-                        "SELECT id, title, COALESCE(tags_cache, '') FROM snippets
-                         WHERE project_id = ?1 AND (title LIKE ?2 ESCAPE '\\' OR content LIKE ?2 ESCAPE '\\'
-                           OR tags_cache LIKE ?2 ESCAPE '\\') LIMIT ?3".to_owned(),
-                        &like_pattern,
-                    )
-                } else {
-                    let fts = if is_en {
-                        "snippets_fts_en"
-                    } else {
-                        "snippets_fts"
-                    };
-                    (
-                        format!(
-                            "SELECT s.id, s.title, COALESCE(s.tags_cache, '') FROM {fts}
-                             JOIN snippets s ON s.rowid = {fts}.rowid
-                             WHERE s.project_id = ?1 AND {fts} MATCH ?2 ORDER BY rank LIMIT ?3"
-                        ),
-                        &match_query,
-                    )
-                };
-                let mut stmt = conn.prepare(&sql)?;
-                let hits = stmt.query_map(rusqlite::params![project_id, pattern, lim], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                })?;
-                hits.collect::<rusqlite::Result<Vec<_>>>()?
-            } else {
-                search_snippet_rows(&conn, project_id, query, lim, is_en, None)?
-            };
+            let rows = search_snippet_rows(
+                &conn,
+                project_id,
+                query,
+                lim,
+                is_en,
+                include_snippet_mentions,
+                None,
+            )?;
             for (id, title, excerpt) in rows {
                 results.push(serde_json::json!({
                     "sourceType": "snippet", "id": id, "title": title, "excerpt": excerpt,
@@ -450,7 +428,7 @@ fn to_fts_match(raw: &str) -> String {
 }
 
 // 保存 HTML だけを読む。属性内の > はタグを閉じず、読めない言及から先は使わない。
-fn snippet_tag(mut rest: &str) -> Option<(&str, bool, bool, &str)> {
+fn snippet_tag(mut rest: &str) -> Option<(&str, bool, bool, bool, &str)> {
     let end = rest.find(|c: char| c.is_whitespace() || matches!(c, '>' | '/'))?;
     let name = &rest[..end];
     if name.is_empty() || name.contains('<') {
@@ -459,11 +437,12 @@ fn snippet_tag(mut rest: &str) -> Option<(&str, bool, bool, &str)> {
     rest = &rest[end..];
     let mut kind = None;
     let mut ty = None;
+    let mut labeled = false;
     loop {
         rest = rest.trim_start();
         if let Some(tail) = rest.strip_prefix('>').or_else(|| rest.strip_prefix("/>")) {
             let mention = ty.is_some_and(|v: &str| v.eq_ignore_ascii_case("mention"));
-            return Some((name, mention, kind == Some("scene"), tail));
+            return Some((name, mention, kind == Some("scene"), labeled, tail));
         }
         let end = rest
             .find(|c: char| c.is_whitespace() || matches!(c, '=' | '<' | '>' | '/' | '\'' | '"'))?;
@@ -493,6 +472,8 @@ fn snippet_tag(mut rest: &str) -> Option<(&str, bool, bool, &str)> {
             ty.get_or_insert(value);
         } else if key.eq_ignore_ascii_case("data-kind") {
             kind.get_or_insert(value);
+        } else if key.eq_ignore_ascii_case("data-codex-entry-label") {
+            labeled = true;
         }
     }
 }
@@ -526,7 +507,7 @@ fn snippet_reference(value: &str) -> Option<char> {
 }
 
 // None は通常の索引をそのまま使う行。空文字も含め Some は必ず再照合する。
-fn snippet_search_text(mut html: &str) -> Option<String> {
+fn snippet_search_text(mut html: &str, include_mentions: bool) -> Option<String> {
     let (start, _) = html.split_once([' ', '\t', '\r', '\n', '\x0c', '/', '>'])?;
     if !matches!(
         start,
@@ -543,7 +524,11 @@ fn snippet_search_text(mut html: &str) -> Option<String> {
             | "<table"
             | "<div"
             | "<hr"
-    ) || !html.to_ascii_lowercase().contains("mention")
+    ) {
+        return None;
+    }
+    let lower = html.to_ascii_lowercase();
+    if !lower.contains("data-codex-entry-label") && (include_mentions || !lower.contains("mention"))
     {
         return None;
     }
@@ -564,7 +549,7 @@ fn snippet_search_text(mut html: &str) -> Option<String> {
         } else if let Some(rest) = html.strip_prefix('<') {
             let closing = rest.starts_with('/');
             let raw = rest.strip_prefix('/').unwrap_or(rest);
-            let Some((name, mention, scene, tail)) = snippet_tag(raw) else {
+            let Some((name, mention, scene, labeled, tail)) = snippet_tag(raw) else {
                 if raw.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("span")) {
                     hidden = true;
                     break;
@@ -602,6 +587,8 @@ fn snippet_search_text(mut html: &str) -> Option<String> {
                 depth = 0;
             }
             if name == "span" {
+                hidden |= !closing && labeled;
+                let mention = mention && !include_mentions;
                 if closing && depth > 0 {
                     depth -= 1;
                 } else if closing {
@@ -707,13 +694,14 @@ fn matches_snippet(
 // 通常行の LIKE と属性の扱いは呼び出し側ごとの従来の条件を保つ。
 type OrdinarySnippetFilter = fn(&str, &str, &str, &[String]) -> bool;
 
-/// 言及を除いた文字列で照合し、順位を決めた後で上限を適用する。
+/// 意味リンクは表示文字で照合し、画面以外では言及を除いてから順位を決める。
 pub fn search_snippet_rows(
     conn: &Connection,
     project: &str,
     query: &str,
     limit: i64,
     english: bool,
+    include_mentions: bool,
     ordinary_filter: Option<OrdinarySnippetFilter>,
 ) -> rusqlite::Result<Vec<(String, String, String)>> {
     let expression = to_fts_match(query);
@@ -724,13 +712,13 @@ pub fn search_snippet_rows(
         None
     };
     let mut projected = false;
-    if !short {
+    if !short && !include_mentions {
         let mut stmt = conn.prepare(
             "SELECT content FROM snippets WHERE project_id = ?1 AND content LIKE '%<span%mention%'",
         )?;
         let mut possible = stmt.query([project])?;
         while let Some(row) = possible.next()? {
-            if snippet_search_text(&row.get::<_, String>(0)?).is_some() {
+            if snippet_search_text(&row.get::<_, String>(0)?, false).is_some() {
                 projected = true;
                 break;
             }
@@ -802,10 +790,19 @@ pub fn search_snippet_rows(
         let title: String = row.get(1)?;
         let raw: String = row.get(2)?;
         let cache: String = row.get(3)?;
-        let text = snippet_search_text(&raw);
+        let text = snippet_search_text(&raw, include_mentions);
         let tags = snippet_tag_names(&cache);
         let keep = if let Some(body) = &text {
-            matches_snippet(&mut like, query, &title, body, &tags)?
+            if include_mentions && short {
+                // 画面の短い検索語では % と _ も文字どおりに照合する。
+                let literal = query.to_ascii_lowercase();
+                [&title, body]
+                    .into_iter()
+                    .chain(&tags)
+                    .any(|field| field.to_ascii_lowercase().contains(&literal))
+            } else {
+                matches_snippet(&mut like, query, &title, body, &tags)?
+            }
         } else {
             row.get::<_, bool>(4)?
                 && ordinary_filter.is_none_or(|allow| allow(query, &title, &raw, &tags))
@@ -1349,7 +1346,8 @@ mod tests {
                 r#"INSERT INTO snippets (id, project_id, title, content) VALUES
                    ('link', 'lp', '題', '<p><span data-codex-semantic-link="" data-codex-entry-label="旧名札">文</span></p>'),
                    ('long', 'lp', '題', '<p><span data-codex-entry-label="旧名札">本文中</span></p>'),
-                   ('plain', 'lp', '題', '<p>旧名札</p>');"#,
+                   ('plain', 'lp', '題', '<p>旧名札</p>'),
+                   ('mixed', 'other', '題', '<p><span data-type="mention">@needle</span><span data-codex-entry-label="%_">別</span></p>');"#,
             )?;
             Ok(())
         })
@@ -1360,6 +1358,17 @@ mod tests {
             assert_eq!(search("旧名"), ["plain"], "{scope}");
             assert_eq!(sorted(search("文")), ["link", "long"], "{scope}");
             assert_eq!(search("本文中"), ["long"], "{scope}");
+            assert_eq!(
+                ids(&db.search_fts("lp", "旧名", scope, 1).unwrap()),
+                ["plain"]
+            );
+            let mixed = |query| ids(&db.search_fts("other", query, scope, 50).unwrap());
+            if scope.ends_with("_ui") {
+                assert_eq!(mixed("needle"), ["mixed"]);
+                assert!(mixed("%_").is_empty());
+            } else {
+                assert!(mixed("needle").is_empty());
+            }
         }
     }
 
@@ -1416,7 +1425,7 @@ mod tests {
             let raw = case["input"].as_str().unwrap();
             if raw.contains("秘密") || raw.contains("@secret-name") || raw.contains("@場面</p>")
             {
-                let text = super::snippet_search_text(raw).expect(raw);
+                let text = super::snippet_search_text(raw, false).expect(raw);
                 assert!(
                     !text.contains("秘密") && !text.contains("secret-name"),
                     "{raw}"

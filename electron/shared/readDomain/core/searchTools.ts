@@ -3,7 +3,10 @@ import { and, eq, inArray, isNull, like, or } from "drizzle-orm";
 import type { CoreReadContext } from "../../mastraRead/ports.js";
 import { snippets, treeNodes } from "../db/schema.js";
 import { codepointLength, tokenizeFtsQuery } from "../lib/fts.js";
-import { isStoredBodyHtml } from "../lib/storedBodyText.js";
+import {
+  isStoredBodyHtml,
+  storedBodyPreviewText,
+} from "../lib/storedBodyText.js";
 import { requireCoreProjectId } from "./readContext.js";
 import {
   buildLikeOrCondition,
@@ -248,7 +251,11 @@ export async function searchSnippets(
     );
   const selected = [];
   for (const { id, title, tagsCache, content: body } of rows) {
-    const text = snippetSearchText(body);
+    const text =
+      snippetSearchText(body) ??
+      (isStoredBodyHtml(body) && /\sdata-codex-entry-label\s*=/i.test(body)
+        ? storedBodyPreviewText(body)
+        : null);
     const tags = parseTagsCacheNames(tagsCache);
     if (text !== null) {
       if (!matches(title) && !tags.some(matches) && !matches(text)) continue;
@@ -260,7 +267,7 @@ export async function searchSnippets(
         ),
       )
     ) {
-      // 広げた候補のうち、言及でなければ元の LIKE 条件だけを使う。
+      // 通常の行には元の LIKE 条件だけを使う。
       continue;
     }
     selected.push({ id, title, tags, body });
