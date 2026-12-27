@@ -4,8 +4,6 @@ import { eq, desc } from "drizzle-orm";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { treeDocumentKey } from "@/features/editor/document/treeDocumentStorage";
-import { useCodexStore } from "@/features/codex/codexStore";
-import { notifyCodexRelationsChanged } from "@/features/codex/codexRelationEvents";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
@@ -28,6 +26,7 @@ import type { DocumentKey } from "@/features/editor/document/documentKey";
 import "./historyConflictSurface";
 import { getExternalWriteProjectors } from "@/application/externalWrites/externalWriteProjectors";
 import { reloadExternalLists } from "./externalWriteListReloads";
+import { fanOutCodexChanges } from "./externalWriteCodexFanOut";
 import { isD2aEgressDenied, isIpcLifecycleCancellation } from "@/lib/tauri";
 import {
   clearHistoryForRestore,
@@ -69,7 +68,6 @@ export function setProseProposalHandler(fn: ProseProposalHandler | null): void {
 // it is wired before any undo can run. Same leaf-DI rationale: globalHistoryStore
 // must not import the inline-AI layer directly.
 setHistoryReplayGuard(() => guardInlineAiPending());
-
 interface PollerState {
   projectId: string | null;
   cursor: number;
@@ -83,7 +81,6 @@ const state: PollerState = {
   timer: null,
   generation: 0,
 };
-
 interface FeedAuthority {
   projectId: string;
   generation: number;
@@ -345,11 +342,12 @@ async function fanOut(
     if (!isAuthoritative()) return;
   }
   if (domains.has("codex")) {
-    const options = { afterWrite: isAuthoritative, propagateError: true };
-    await useCodexStore.getState().loadEntries({ ...options, forFeed: true });
+    await fanOutCodexChanges(
+      projectId,
+      isAuthoritative,
+      scheduleImeExportRefresh,
+    );
     if (!isAuthoritative()) return;
-    notifyCodexRelationsChanged(projectId);
-    scheduleImeExportRefresh(projectId);
   }
   if (domains.has("snippet")) {
     await useSnippetStore.getState().loadEntries();
