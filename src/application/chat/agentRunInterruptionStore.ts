@@ -56,7 +56,9 @@ interface AgentRunInterruptionState {
   byConversation: ReadonlyMap<string, InterruptionStatus>;
   saving: boolean;
   resuming: ReadonlyMap<string, ResumingRun>;
-  refresh: () => Promise<InterruptionStatus | undefined> | undefined;
+  refresh: (
+    afterDiscard?: InterruptedConversation,
+  ) => Promise<InterruptionStatus | undefined> | undefined;
   hasPendingDiscard: (key: string) => boolean;
   isIdle: () => boolean;
   resume: (
@@ -122,17 +124,19 @@ export function observeInterruptedRuns(
   let stopReplay: (() => void) | undefined;
   const pendingDiscards = new Map<string, { runId: string; replyId: string }>();
 
-  function refresh(): Promise<InterruptionStatus | undefined> | undefined {
+  function refresh(afterDiscard?: InterruptedConversation) {
     const { selection } = useAgentRunInterruptionStore.getState();
     if (
       !selection ||
+      (afterDiscard && selection.request !== afterDiscard.request) ||
       getLoadedProjectId() !== selection.request.projectId ||
       get().isStreaming ||
       isQuiescenceLeaseActive() ||
       isRendererTeardownStarted()
     )
       return;
-    if (inFlight) return inFlight;
+    if (inFlight && !afterDiscard) return inFlight;
+    const displayed = afterDiscard && get().messages;
     const read = invokeAgentRunInterruptedStatus(selection.request).then(
       async (result) => {
         if (inFlight !== read) return;
@@ -144,11 +148,12 @@ export function observeInterruptedRuns(
             : "unknown";
         const pending = pendingDiscards.get(selection.key);
         // 会話に未終了の回は一つ。別の回が見えた場合も、元の回はもうない。
-        const stored =
+        const reconcilePending =
           pending &&
-          isSameConversation(selection) &&
           (status === "none" ||
-            (typeof status === "object" && status.runId !== pending.runId))
+            (typeof status === "object" && status.runId !== pending.runId));
+        const stored =
+          (afterDiscard || reconcilePending) && isSameConversation(selection)
             ? await listMessages(selection.request.chatSessionId).catch(
                 () => undefined,
               )
@@ -156,8 +161,10 @@ export function observeInterruptedRuns(
         if (inFlight !== read) return;
         inFlight = null;
         if (!isSameConversation(selection)) return;
+        // 控えを読めない回には返答の番号がないため、同じ表示の間だけ一覧を反映する。
+        if (stored && displayed === get().messages) set({ messages: stored });
         if (
-          pending &&
+          reconcilePending &&
           stored &&
           pendingDiscards.get(selection.key) === pending
         ) {

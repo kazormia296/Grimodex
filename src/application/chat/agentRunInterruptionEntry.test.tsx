@@ -703,17 +703,87 @@ const discardable: AgentRunInterruptedStatus = {
   reason: { kind: "fixed", code: "checkpoint_invalid" },
 };
 
+it("破棄できる読めない回では履歴を切り直さず、確認できない旨を知らせる", async () => {
+  respond(discardable);
+  const { chat, captureAgentRunEntryAuthority, runAgentRunHistoryCut } =
+    await setup();
+  const user = {
+    ...userMessage,
+    sessionId: request.chatSessionId,
+    role: "user",
+  } as const;
+  chat.setState({ messages: [user] });
+  const proceed = vi.fn(async () => chat.setState({ messages: [] }));
+  await runAgentRunHistoryCut(captureAgentRunEntryAuthority(chat.getState), {
+    messageId: user.id,
+    isCurrent: () => true,
+    onReplayMessages: vi.fn(),
+    proceed,
+  });
+  expect(proceed).not.toHaveBeenCalled();
+  expect(chat.getState().messages).toEqual([user]);
+  const { default: i18next } = await import("@/lib/i18n");
+  expect(mocks.notify).toHaveBeenCalledWith(
+    i18next.t("agentRunInterrupt.historyCutUnverified"),
+  );
+});
+
+it.each(["send", "continue", "regenerate"] as const)(
+  "破棄できる読めない回では %s を Mastra 限定にする",
+  async (entry) => {
+    respond(discardable);
+    const { chat, checkAgentRunEntry } = await setup();
+    const requireMastra = vi.fn();
+    expect(
+      await checkAgentRunEntry(entry, chat.getState, () => true, requireMastra),
+    ).toBe(true);
+    expect(requireMastra).toHaveBeenCalledOnce();
+    expect(await checkAgentRunEntry(entry, chat.getState)).toBe(false);
+  },
+);
+
+it.each(["deleteReply", "adopt"] as const)(
+  "破棄できる読めない回では %s を開始しない",
+  async (entry) => {
+    respond(discardable);
+    const { start, operation } = await setup();
+    expect(await start(entry)).toBe(false);
+    expect(operation).not.toHaveBeenCalled();
+  },
+);
+
 it.each(["discarded", "discarded_unreadable"])(
-  "読めない回の破棄が %s なら成功し状態を再読込する",
+  "読めない回の破棄が %s なら状態と会話の行を再読込する",
   async (result) => {
     respond(discardable, result);
-    const { start } = await setup();
+    const { chat, start } = await setup();
+    const sessionId = request.chatSessionId;
+    const user = { ...userMessage, sessionId, role: "user" } as const;
+    const reply = { ...partialReply, sessionId, role: "assistant" } as const;
+    chat.setState({ messages: [user, reply] });
+    mocks.listMessages.mockResolvedValue([user]);
     const decision = start("discard");
     fireEvent.click(await screen.findByTestId("agent-run-discard-accept"));
     await expect(decision).resolves.toBe(true);
     expect(mocks.invoke).toHaveBeenLastCalledWith(status, request);
+    expect(mocks.listMessages).toHaveBeenCalledWith(sessionId);
+    expect(chat.getState().messages).toEqual([user]);
   },
 );
+
+it("読めない回の破棄後に読み直した行を別の会話に反映しない", async () => {
+  respond(discardable, "discarded_unreadable");
+  const { chat, start } = await setup();
+  const other = { ...userMessage, sessionId: "chat-b", role: "user" } as const;
+  mocks.listMessages.mockImplementationOnce(async () => {
+    chat.setState({ activeSessionId: other.sessionId, messages: [other] });
+    return [];
+  });
+  const decision = start("discard");
+  fireEvent.click(await screen.findByTestId("agent-run-discard-accept"));
+  await expect(decision).resolves.toBe(false);
+  expect(chat.getState().messages).toEqual([other]);
+});
 
 it("参照付きの読めない回は帯から破棄でき、返された参照で閉じる", async () => {
   const runId = crypto.randomUUID();

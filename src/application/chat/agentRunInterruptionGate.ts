@@ -97,7 +97,8 @@ export function checkSelectedRun(
     if (!canProceed() || store.getState().selection?.key !== selection.key)
       return false;
     if (run === undefined && !sameSelection()) return false;
-    if (entry === "discard" && canDiscardUnreadableRun(run)) {
+    const discardable = canDiscardUnreadableRun(run);
+    if (entry === "discard" && discardable) {
       if (!sameSelection() || !isIdle() || isBusy()) return false;
       const confirm = confirmAgentRunDiscard({
         entry,
@@ -117,17 +118,18 @@ export function checkSelectedRun(
       if (result !== "discarded" && result !== "discarded_unreadable")
         return false;
       // none の再読込では selection が作り直されるが、同じ選択の request は保たれる。
-      await store.getState().refresh();
+      await store.getState().refresh(selection);
       return (
         canProceed() &&
         store.getState().selection?.request === selection.request
       );
     }
     if (typeof run !== "object" || !("phase" in run)) {
+      const unverified = typeof run !== "object" || discardable;
       if (
         !cut &&
         run !== "none" &&
-        (typeof run !== "object" ||
+        (unverified ||
           ("originRoute" in run && run.originRoute === "mastra")) &&
         requireMastra &&
         (entry === "send" || entry === "continue" || entry === "regenerate")
@@ -135,8 +137,8 @@ export function checkSelectedRun(
         requireMastra();
         return true;
       }
-      if (!cut) return entry !== "discard";
-      if (run !== "none" && typeof run !== "object") {
+      if (!cut) return !discardable && entry !== "discard";
+      if (run !== "none" && unverified) {
         ensureAgentRunInterruptTranslations();
         toast.error(i18next.t("agentRunInterrupt.historyCutUnverified"));
         return false;
