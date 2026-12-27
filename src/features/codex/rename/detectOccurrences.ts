@@ -26,7 +26,7 @@ export type RenameSourceKind =
   | "scene-body" // tree_nodes.content (ProseMirror JSON)
   | "node-title" // tree_nodes.title (plain)
   | "node-synopsis" // tree_nodes.synopsis (plain)
-  | "codex-summary" // codex_entries.summary projected to plain text (B0)
+  | "codex-summary" // codex_entries.summary (plain text or document, scanned as plain text)
   | "codex-content" // codex_entries.content (ProseMirror JSON)
   | "codex-notes" // codex_entries.notes (ProseMirror JSON)
   | "codex-detail" // codex_detail_values.value (plain, fieldType=text)
@@ -65,7 +65,7 @@ export interface RenameSourceText {
    * For PM-doc kinds: the original ProseMirror JSON string. The apply layer
    * reconstructs the doc from this and applies the flat-offset spans to it
    * (the doc is quiescent between detect and apply because the preview is modal).
-   * Undefined for plain-text writes, including B0 summary forward/Undo.
+   * For summaries: the stored value, used for document edits and Undo.
    */
   rawContent?: string;
 }

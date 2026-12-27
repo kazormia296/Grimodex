@@ -2,6 +2,7 @@ import { getSchema } from "@tiptap/core";
 import i18next from "@/lib/i18n";
 import { Node as ProseMirrorNode, type Schema } from "@tiptap/pm/model";
 import { eq } from "drizzle-orm";
+import { toast } from "sonner";
 import { db } from "@/db/client";
 import { codexDetailValues, codexDetailDefinitions } from "@/db/schema";
 import { invoke, IpcInvokeError } from "@/lib/tauri";
@@ -49,6 +50,7 @@ import { treeStorageOf } from "@/features/editor/document/treeDocumentStorage";
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { dropChangedSceneFiles, withSceneFiles } from "./renameSceneFiles";
 import { collectRenameWriteTargets } from "./renameWriteTargets";
+import { replaceSummaryText, SummaryHeldError } from "./replaceSummaryText";
 
 /**
  * Rename propagation engine (Item C apply layer).
@@ -181,7 +183,7 @@ export async function gatherRenameSources(
     }
   }
 
-  // B0: summary offsets, forward and Undo all use the same display text.
+  // 概要は表示文字で検出し、文書の置換と取り消しには保存値を使う。
   const entries = await listCodexEntriesForRename(projectId);
   for (const e of entries) {
     if (e.summary) {
@@ -191,6 +193,7 @@ export async function gatherRenameSources(
         baseVersion: e.version,
         refLabel: e.name,
         text: summaryPlain(e.summary),
+        rawContent: e.summary,
       });
     }
     for (const [kind, raw] of [
@@ -379,13 +382,32 @@ export async function applyRenamePropagation(
   // the propagated rename.
   const liveNew = new Map<string, { key: DocumentKey; content: object }>();
   const liveOld = new Map<string, { key: DocumentKey; content: object }>();
+  const heldSummaryTitles: string[] = [];
   let applied = 0;
 
   for (const { source, spans } of groups.values()) {
     let oldValue: string;
     let newValue: string;
 
-    if (PM_DOC_KINDS.has(source.kind) && source.rawContent) {
+    if (
+      source.kind === "codex-summary" &&
+      source.rawContent &&
+      source.rawContent !== source.text
+    ) {
+      oldValue = source.rawContent;
+      try {
+        const result = replaceSummaryText(oldValue, spans, newName);
+        if (result.applied === 0) continue;
+        newValue = result.value;
+        applied += result.applied;
+      } catch (error) {
+        if (!(error instanceof SummaryHeldError)) throw error;
+        heldSummaryTitles.push(
+          source.refId === entryId ? newName : source.refLabel,
+        );
+        continue;
+      }
+    } else if (PM_DOC_KINDS.has(source.kind) && source.rawContent) {
       oldValue = source.rawContent;
       const doc = ProseMirrorNode.fromJSON(
         schema,
@@ -425,7 +447,15 @@ export async function applyRenamePropagation(
     undoUpdates.push(buildRenameUndoUpdate(source, oldValue));
   }
 
-  if (forward.length === 0) return { applied: 0 };
+  const reportHeldSummaries = () => {
+    if (heldSummaryTitles.length === 0) return;
+    const titles = heldSummaryTitles.join(" / ");
+    toast.error(i18next.t("codex.rename.summaryLeftUnchanged", { titles }));
+  };
+  if (forward.length === 0) {
+    reportHeldSummaries();
+    return { applied: 0 };
+  }
 
   const resync = async (
     live: Map<string, { key: DocumentKey; content: object }>,
@@ -635,6 +665,7 @@ export async function applyRenamePropagation(
   const runUndo = () => withSceneFiles(forward, undoUpdates, commitUndo);
 
   await runForward();
+  reportHeldSummaries();
 
   if (!useGlobalHistoryStore.getState().isReplaying) {
     useGlobalHistoryStore.getState().push({
