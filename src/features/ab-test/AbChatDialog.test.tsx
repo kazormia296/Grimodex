@@ -89,7 +89,22 @@ vi.mock("@/features/tree/api", async (original) => ({
   ...(await original()),
   getNode: async () => ({ id: "scene", title: "場面" }),
   loadSceneContent: async () => "",
-  loadSceneContents: async () => new Map(),
+  // 想起した場面の抜粋は、保存された場面の本文と照合してから入る（semanticRecallMentions）。
+  loadSceneContents: async () =>
+    new Map([
+      [
+        "past",
+        JSON.stringify({
+          type: "doc",
+          content: [
+            {
+              type: "paragraph",
+              content: [{ type: "text", text: "想起した場面" }],
+            },
+          ],
+        }),
+      ],
+    ]),
 }));
 vi.mock("@/features/codex/typeApi", async (original) => ({
   ...(await original()),
@@ -131,6 +146,8 @@ vi.mock("@/features/semantic-search/api", async (original) => ({
       sceneId: "past",
       sceneTitle: "過去",
       chunkText: "想起した場面",
+      charStart: 0,
+      charEnd: 6,
       score: 1,
     },
   ],

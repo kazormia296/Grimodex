@@ -4751,6 +4751,35 @@ pub(crate) mod tests {
         }
     }
 
+    fn test_get_codex_entry_full_scopes_children_to_project() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel A");
+        insert_project(&conn, "p2", "Novel B");
+        insert_codex_entry(&conn, "e1", "p1", "Alice", "character");
+        conn.execute(
+            "INSERT INTO codex_entries (id, project_id, parent_id, name) VALUES
+             ('e2', 'p1', 'e1', 'Bob'), ('e3', 'p2', 'e1', 'Carol')",
+            [],
+        )
+        .unwrap();
+
+        let entry = get_codex_entry_full(&conn, "p1", "e1").unwrap();
+        assert_eq!(codex_ids(&entry.children), ["e2"]);
+    }
+
+    #[test]
+    fn test_get_codex_entry_full_scopes_tags_to_project() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel A");
+        insert_project(&conn, "p2", "Novel B");
+        insert_codex_entry(&conn, "e1", "p1", "Alice", "character");
+        link_tag(&conn, "p1", "e1", "main");
+        link_tag(&conn, "p2", "e1", "guest");
+
+        let entry = get_codex_entry_full(&conn, "p1", "e1").unwrap();
+        assert_eq!(entry.tags, ["main"]);
+    }
+
     #[test]
     fn test_get_codex_entry_full_filters_details_by_include_in_context() {
         // チャット注入・アプリ内 Agent ツール (toolExecutors) と同じく
