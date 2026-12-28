@@ -578,6 +578,24 @@ it.each(["route_unsupported", "restored_from_copy"] as const)(
 );
 
 it(
+  "Mastra の帯は依頼文が未保存なら先に破棄するよう案内する",
+  notifyOn,
+  async () => {
+    const { band, i18next } = await showMastraRun({
+      ...mastraRun,
+      originRoute: "mastra",
+      userMessageComplete: false,
+    });
+    await act(async () => {
+      await i18next.changeLanguage("ja");
+    });
+    expect(within(band).getByRole("button", { name: "破棄" })).toBeEnabled();
+    expect(band).toHaveTextContent(/先に[^。]*破棄/);
+    expect(band).not.toHaveTextContent("破棄するか新しい依頼");
+  },
+);
+
+it(
   "Mastra の起点を確認できず unavailable なら帯も案内も表示しない",
   notifyOn,
   async () => {
