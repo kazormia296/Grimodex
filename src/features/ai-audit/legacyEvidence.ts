@@ -1263,6 +1263,7 @@ const TRASH_RESTORE_ONLY_FIELDS = [
   "phases",
   "phasesUnreadable",
   "stickiesUnreadable",
+  "unplacedBeatsUnreadable",
   "readings",
 ] as const;
 
