@@ -41,7 +41,7 @@ const waitForDialogExit = () =>
 const click = (name: string) =>
   act(() => userEvent.click(screen.getByRole("button", { name })));
 
-// 両入口は未開通。欄は直接描画し、終了要求とダイアログの順は BootstrapHost に合わせる。
+// 欄は直接描画し、終了要求とダイアログの順は BootstrapHost に合わせる。
 function setup(initialText = "") {
   const save = vi.fn(async () => {});
   const onPopoverClose = vi.fn();
@@ -235,15 +235,39 @@ it.each(["Escape", "Enter"])(
 );
 
 it("欄の外でも Escape の繰り返しでは閉じず、押し直すと閉じる", async () => {
-  const { input, request } = setup();
+  const { input, request, save, onPopoverClose } = setup();
+  await type("abc");
   request.focus();
   expect(request).toHaveFocus();
   fireEvent.keyDown(request, { key: "Escape", repeat: true });
   expect(input).toBeInTheDocument();
   fireEvent.keyUp(request, { key: "Escape" });
+  expect(getBeatDraft("header")?.text).toBe("abc");
+  expect(shouldVetoBeforeUnload(true, null)).toBe(true);
   await type("{Escape}");
   expect(input).not.toBeInTheDocument();
+  expect(onPopoverClose).toHaveBeenCalledOnce();
+  expect(save).not.toHaveBeenCalled();
+  expect(getBeatDraft("header")).toBeUndefined();
+  expect(shouldVetoBeforeUnload(true, null)).toBe(false);
 });
+
+it.each(["欄内", "欄外"])(
+  "%s の keyCode 229 の Escape は稿を保つ",
+  async (where) => {
+    const { input, request, onPopoverClose } = setup();
+    await type("abc");
+    const target = where === "欄内" ? input : request;
+    target.focus();
+    expect(fireEvent.keyDown(target, { key: "Escape", keyCode: 229 })).toBe(
+      true,
+    );
+    expect(onPopoverClose).not.toHaveBeenCalled();
+    expect(input).toHaveValue("abc");
+    expect(getBeatDraft("header")?.text).toBe("abc");
+    expect(shouldVetoBeforeUnload(true, null)).toBe(true);
+  },
+);
 
 it.each(["Enter", "Space"])(
   "Tab で選んだキャンセルを %s で押しても欄を確定・取消しない",

@@ -66,7 +66,11 @@ export function SceneCellMenu({
       ? { label: `Pin to scene (@${entryName})`, action: onPin }
       : null,
     isRelationPin ? { label: "Remove association", action: onRemovePin } : null,
-    { label: `Add beat (with @${entryName})`, action: onAddBeat },
+    {
+      label: `Add beat (with @${entryName})`,
+      action: onAddBeat,
+      opensPopover: true,
+    },
     source
       ? {
           label: `Show source: ${t(`matrix.sources.${source}`)}`,
@@ -76,7 +80,7 @@ export function SceneCellMenu({
           },
         }
       : null,
-  ].filter(Boolean) as { label: string; action: () => void }[];
+  ].filter((item) => item !== null);
 
   return (
     <div
@@ -90,8 +94,10 @@ export function SceneCellMenu({
           type="button"
           className="block w-full px-3 py-1.5 text-left text-xs hover:bg-accent"
           onClick={() => {
+            // onClose は入力欄も閉じるので、開く項目だけ先に閉じる。
+            if (item.opensPopover) onClose();
             item.action();
-            onClose();
+            if (!item.opensPopover) onClose();
           }}
         >
           {item.label}
