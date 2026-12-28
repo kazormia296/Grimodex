@@ -105,6 +105,21 @@ describe("runKouetsuConsistencyIntra", () => {
     });
   });
 
+  it("completes intra when consistency accepts only empty scenes", async () => {
+    const result = await runKouetsuConsistencyIntra<string>({
+      scenes: [{ id: "blank", text: "  " }],
+      mode: "multi",
+      signal: new AbortController().signal,
+      send: async () => "ok",
+      save: saveNone,
+      isBodyChanged: noChange,
+    });
+    expect(result).toEqual({
+      consistency: { kind: "done", savedCount: 0 },
+      intra: { kind: "done", savedCount: 0 },
+    });
+  });
+
   it("checks empty scenes but excludes them from failure totals", async () => {
     const mixed = [scenes[0]!, { id: "blank", text: "" }];
     const checked: string[] = [];

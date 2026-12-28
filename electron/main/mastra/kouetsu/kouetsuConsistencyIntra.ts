@@ -175,7 +175,11 @@ export async function runKouetsuConsistencyIntra<T>(
   const consistencyRun = runEffect("consistency", input, markAccepted);
   const accepted = await Promise.race([
     acceptance.then(() => true),
-    consistencyRun.then(() => false),
+    consistencyRun.then(
+      (consistency) =>
+        consistency.kind === "done" &&
+        !input.scenes.some((scene) => scene.text.trim()),
+    ),
   ]);
   // 既存の経路と同じ
   const intraRun =
