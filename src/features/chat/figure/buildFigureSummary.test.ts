@@ -82,6 +82,12 @@ Links: 灰原 → 雪村 “疑っている”, 雪村 — 差出人不明の手
     { names: ["白\u00ad百合"], text: "白百合" },
     { names: ["白百合"], text: "白百\u{E0100}合" },
     { names: ["バラ"], text: "ﾊ\u200bﾞﾗ" },
+    { names: ["タナカ"], text: "タナカ \uff9e" },
+    { names: ["タナカ"], text: "タナカ\u200b\uff9e" },
+    { names: ["タナカ"], text: "タナカ \u3099" },
+    { names: ["タナカ"], text: "タナカ\u200b\u3099" },
+    { names: ["Zoe"], text: "Zoe \u0301" },
+    { names: ["Zoe"], text: "Zoe\u200b\u0301" },
     { names: [], text: "entry-1" },
     { names: [], text: "ＥＮＴＲＹ-\u200b 1" },
   ])("題・項目名・線の除外 ($names, $text)", ({ names, text }) => {
@@ -109,6 +115,18 @@ Links: 灰原 → 雪村 “疑っている”, 雪村 — 差出人不明の手
       buildFigureSummary(input, none, "ja"),
     );
     expect(buildFigureSummary(input, excluded, "ja")).toContain(input.title);
+  });
+
+  it("題の表記にかかわらず本文の除外 ID と許可した参照を区別する", () => {
+    const input = { ...figure, title: "Zoe \u0301" };
+    const allowed = { ...none, ids: new Set(["bara"]) };
+    expect(buildFigureSummary(input, allowed, "ja")).toBe(
+      buildFigureSummary(input, none, "ja"),
+    );
+    const excluded = { ...none, ids: new Set(["Zoe", "bara"]) };
+    const summary = buildFigureSummary(input, excluded, "ja");
+    expect(summary).toContain("灰原 (id: haibara)");
+    expect(summary).not.toContain("題:");
   });
 
   it("許可した ID の後も要約の末尾まで確認する", () => {

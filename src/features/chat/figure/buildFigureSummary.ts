@@ -6,7 +6,10 @@ import {
 const ignored = /[\p{White_Space}\p{Default_Ignorable_Code_Point}]/gu;
 
 function comparisonKey(text: string): string {
-  // 結合文字は空白等を除いてから正規化し、正規化で生じた空白も除く。
+  return text.normalize("NFKC").toLowerCase().toUpperCase();
+}
+
+function compactKey(text: string): string {
   return text
     .replace(ignored, "")
     .normalize("NFKC")
@@ -34,20 +37,29 @@ export function buildFigureSummary(
         candidates.push(node);
       }
     }
-    const nameKeys = names.map(comparisonKey).filter(Boolean);
-    const idKeys = [...excluded.ids].map(comparisonKey).filter(Boolean);
-    function containsExcluded(text: string, references: ReferenceRange[] = []) {
-      const key = comparisonKey(text);
-      if (nameKeys.some((name) => key.includes(name))) return true;
-      for (const id of idKeys) {
-        let at = key.indexOf(id);
-        while (at !== -1) {
-          // 許可した参照の中だけで完結する一致は、本文の ID と区別する。
-          const inReference = references.some(
-            ({ start, end }) => start <= at && at + id.length <= end,
-          );
-          if (!inReference) return true;
-          at = key.indexOf(id, at + 1);
+    const ids = [...excluded.ids];
+    const hasContent = (key: string) => key.replace(ignored, "") !== "";
+    // 許可した参照の範囲は、照合に使う鍵ごとに記録する。
+    const comparisons = [comparisonKey, compactKey].map((toKey) => ({
+      toKey,
+      nameKeys: names.map(toKey).filter(hasContent),
+      idKeys: ids.map(toKey).filter(hasContent),
+      references: [] as ReferenceRange[],
+    }));
+    function containsExcluded(text: string, inSummary = false) {
+      for (const { toKey, nameKeys, idKeys, references } of comparisons) {
+        const key = toKey(text);
+        if (nameKeys.some((name) => key.includes(name))) return true;
+        for (const id of idKeys) {
+          let at = key.indexOf(id);
+          while (at !== -1) {
+            if (!inSummary) return true;
+            const inReference = references.some(
+              ({ start, end }) => start <= at && at + id.length <= end,
+            );
+            if (!inReference) return true;
+            at = key.indexOf(id, at + 1);
+          }
         }
       }
       return false;
@@ -64,7 +76,6 @@ export function buildFigureSummary(
       lines.push(`${ja ? "題" : "Title"}: ${figure.title}`);
     }
     let base = `${lines.join("\n")}\n${ja ? "項目" : "Items"}: `;
-    const references: ReferenceRange[] = [];
     const visible = new Map<string, string>();
     for (const { key, name, codexId } of candidates) {
       if (containsExcluded(name)) continue;
@@ -73,9 +84,10 @@ export function buildFigureSummary(
       base += `${name} (`;
       if (codexId !== null) {
         const reference = `id: ${codexId}`;
-        if (idKeys.length) {
-          const start = comparisonKey(base).length;
-          const end = start + comparisonKey(reference).length;
+        for (const { toKey, idKeys, references } of comparisons) {
+          if (!idKeys.length) continue;
+          const start = toKey(base).length;
+          const end = start + toKey(reference).length;
           references.push({ start, end });
         }
         base += reference;
@@ -107,7 +119,7 @@ export function buildFigureSummary(
         ? `${base}\n${ja ? "線" : "Links"}: ${shown.join(separator)}`
         : base;
       if ([...summary].length <= CHAT_FIGURE_LIMITS.summaryChars) {
-        return containsExcluded(summary, references) ? null : summary;
+        return containsExcluded(summary, true) ? null : summary;
       }
     }
     return null;
