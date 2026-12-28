@@ -919,15 +919,14 @@ function trimFocusText(text: string, targetTokens: number): string {
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
     const candidate = `${chars.slice(0, mid).join("")}…`;
-    if (countTokens(candidate) <= targetTokens) {
-      lo = mid;
-    } else {
-      hi = mid - 1;
-    }
+    if (countTokens(candidate) <= targetTokens) lo = mid;
+    else hi = mid - 1;
   }
   if (lo === 0) return "";
   return `${chars.slice(0, lo).join("")}…`;
 }
+
+export class RequiredFocusBudgetError extends Error {}
 
 function trimRequiredFocus(
   text: string,
@@ -937,9 +936,10 @@ function trimRequiredFocus(
 ): string {
   if (countTokens(text) <= targetTokens) return text;
   const minimumTokens = countTokens(minimumText);
-  if (!minimumText.trim() || targetTokens < minimumTokens) {
-    throw new Error("required focus context exceeds the available budget");
-  }
+  if (!minimumText.trim() || targetTokens < minimumTokens)
+    throw new RequiredFocusBudgetError(
+      "required focus context exceeds the available budget",
+    );
   if (targetTokens === minimumTokens) return minimumText;
 
   const suffix = text.startsWith(minimumText)
