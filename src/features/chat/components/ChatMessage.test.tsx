@@ -189,7 +189,10 @@ vi.mock("@/features/codex/codexRelationApi", () => ({
 }));
 vi.mock("@/features/codex/codexStore", () => ({
   useCodexStore: (select: (state: unknown) => unknown) =>
-    select({ completionTargets: targets }),
+    select({
+      completionTargets: targets,
+      completionTargetsProjectId: "project",
+    }),
 }));
 vi.mock("@/features/editor/codexHighlightStore", () => ({
   useCodexHighlightStore: (select: (state: unknown) => unknown) =>
@@ -274,12 +277,14 @@ describe("ChatMessage — 関係図", () => {
       }),
     );
     await act(() => notifyCodexRelationsChanged("project"));
+    expect(screen.getByText(/chatFigure.aiRead/)).toBeTruthy();
+    expect(line.getAttribute("stroke-dasharray")).toBe("6 4");
     listRelations.mockRejectedValueOnce(new Error("unavailable"));
     await act(() => notifyCodexRelationsChanged("project"));
     await act(() => finish([relation]));
     expect(screen.queryByText(/chatFigure\.(aiRead|registered)/)).toBeNull();
     expect(screen.getByText(/現在名 → 相手: 友人/)).toBeTruthy();
-    expect(line.getAttribute("stroke-dasharray")).toBeNull();
+    expect(line.getAttribute("stroke-dasharray")).toBe("2 4");
   });
 });
 

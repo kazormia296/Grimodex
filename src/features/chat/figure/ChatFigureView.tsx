@@ -8,7 +8,7 @@ import "./chatFigureTranslations";
 
 interface ChatFigureViewProps {
   figure: ChatFigure;
-  entries: ReadonlyMap<string, { name: string; color: string }>;
+  entries: ReadonlyMap<string, { name: string; color: string }> | null;
   registered: readonly boolean[] | null;
   onOpenEntry(codexId: string): void;
 }
@@ -33,12 +33,13 @@ export function ChatFigureView({
   if (layout === null) return null;
   const textOpen = toggle?.figure === figure ? toggle.open : !layout;
   const openFor = ({ codexId }: ChatFigure["nodes"][number]) =>
-    codexId !== null && entries.has(codexId)
+    codexId !== null && entries?.has(codexId)
       ? () => onOpenEntry(codexId)
       : undefined;
   const nameFor = (node: ChatFigure["nodes"][number]) => {
     if (node.codexId === null)
       return `${node.name} — ${t("chatFigure.noEntry")}`;
+    if (!entries) return node.name;
     const name = entries.get(node.codexId)?.name;
     return typeof name === "string"
       ? name
@@ -70,6 +71,7 @@ export function ChatFigureView({
             </defs>
             {layout.routes.map(({ index, d }) => {
               const edge = figure.edges[index];
+              const matched = registered?.[index];
               return (
                 <path
                   key={index}
@@ -77,8 +79,9 @@ export function ChatFigureView({
                   fill="none"
                   stroke="currentColor"
                   strokeWidth="2"
+                  opacity={matched === undefined ? 0.55 : undefined}
                   strokeDasharray={
-                    registered && registered[index] !== true ? "6 4" : undefined
+                    matched === undefined ? "2 4" : matched ? undefined : "6 4"
                   }
                   markerEnd={
                     edge.direction === "forward"
@@ -99,6 +102,9 @@ export function ChatFigureView({
                     <polygon
                       transform={arrow}
                       points="81,-5 91,0 81,5"
+                      opacity={
+                        registered?.[index] === undefined ? 0.55 : undefined
+                      }
                       fill="currentColor"
                     />
                   )}
@@ -128,7 +134,7 @@ export function ChatFigureView({
                 color={
                   node.codexId === null
                     ? "currentColor"
-                    : (entries.get(node.codexId)?.color ?? "currentColor")
+                    : (entries?.get(node.codexId)?.color ?? "currentColor")
                 }
                 {...layout.points[index]}
                 onOpen={openFor(node)}

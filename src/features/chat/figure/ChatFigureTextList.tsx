@@ -41,7 +41,7 @@ export function ChatFigureTextList({
             {edge.direction === "forward" ? " → " : " — "}
             {nameFor(figure.nodes.find((node) => node.key === edge.to)!)}
             {edge.label && `: ${edge.label}`}
-            {registered &&
+            {registered?.[index] !== undefined &&
               `: ${
                 registered[index] === true
                   ? t("chatFigure.registered")

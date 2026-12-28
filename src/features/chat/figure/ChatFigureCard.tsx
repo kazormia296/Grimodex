@@ -17,34 +17,33 @@ import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
 import { ChatFigureView } from "./ChatFigureView";
 import { matchRegisteredRelations } from "./matchRegisteredRelations";
 
-function useRegisteredRelations(figure: ChatFigure | null, entryCount: number) {
-  const projectId = useSyncExternalStore(
-    subscribeCurrentProjectChange,
-    getLoadedProjectId,
-  );
+function useRegisteredRelations(
+  projectId: string | null,
+  figure: ChatFigure | null,
+  entryPresence: string | undefined,
+) {
+  const scope = useMemo(() => ({ projectId, figure }), [projectId, figure]);
   const [matches, setMatches] = useState<{
-    projectId: string;
-    figure: ChatFigure;
+    scope: typeof scope;
     registered: boolean[];
   } | null>(null);
 
   // 項目の削除・復元でも、そこにつながる線を照合し直す。
   useEffect(() => {
+    const { projectId, figure } = scope;
     if (!figure?.edges.length || !projectId) return;
     let generation = 0;
     const refresh = async () => {
       const current = ++generation;
-      setMatches(null);
       try {
         const rows = await listCodexRelations(projectId);
         if (current !== generation) return;
         setMatches({
-          projectId,
-          figure,
+          scope,
           registered: matchRegisteredRelations(figure, rows),
         });
       } catch {
-        // 照合できない間は図と一覧のどちらにも分類を出さない。
+        if (current === generation) setMatches(null);
       }
     };
     void refresh();
@@ -53,11 +52,9 @@ function useRegisteredRelations(figure: ChatFigure | null, entryCount: number) {
       generation++;
       unsubscribe();
     };
-  }, [figure, projectId, entryCount]);
+  }, [scope, entryPresence]);
 
-  return matches?.projectId === projectId && matches.figure === figure
-    ? matches.registered
-    : null;
+  return matches?.scope === scope ? matches.registered : null;
 }
 
 interface ChatFigureCardProps {
@@ -69,6 +66,13 @@ export default function ChatFigureCard({
 }: ChatFigureCardProps) {
   const { t } = useTranslation();
   const figure = useMemo(() => parseStoredChatFigure(stored), [stored]);
+  const projectId = useSyncExternalStore(
+    subscribeCurrentProjectChange,
+    getLoadedProjectId,
+  );
+  const ready = useCodexStore(
+    (s) => projectId !== null && s.completionTargetsProjectId === projectId,
+  );
   const targets = useCodexStore((s) => s.completionTargets);
   const colors = useCodexHighlightStore((s) => s.typeColorMap);
   const entries = useMemo(() => {
@@ -81,7 +85,10 @@ export default function ChatFigureCard({
     }
     return result;
   }, [figure, targets, colors]);
-  const registered = useRegisteredRelations(figure, entries.size);
+  const entryPresence = figure?.nodes
+    .map(({ codexId }) => codexId !== null && entries.has(codexId))
+    .join();
+  const registered = useRegisteredRelations(projectId, figure, entryPresence);
   if (!figure) return null;
 
   return (
@@ -92,7 +99,7 @@ export default function ChatFigureCard({
       </div>
       <ChatFigureView
         figure={figure}
-        entries={entries}
+        entries={ready ? entries : null}
         registered={registered}
         onOpenEntry={(id) => void requestOpenInCodex(id).catch(() => undefined)}
       />
