@@ -35,12 +35,12 @@ import {
   fetchExternalRows,
   isNarrativeCommit,
   isSceneRestore,
-  isUnaddressedWrite,
   mayRewriteDocument,
   noteDeniedPoll,
   notifyEditorDocument,
   resetFeedReadState,
   startUnseenWriteDelivery,
+  targetsOpenDocumentsOnly,
   type ChangeEventRow,
 } from "./externalWriteFeedRead";
 import {
@@ -292,25 +292,23 @@ function invalidateEventMetadataHistory(event: ChangeEventRow): void {
   }
 }
 
-/** 通常の宛先では届けられない行だけを、表示中の鍵と照合する。 */
+/** 表示中の鍵に通知し、通常の宛先への配信が不要なら true を返す。 */
 export function notifyOpenDocuments(
   event: ChangeEventRow,
   inlineAiPending: boolean,
   isAuthoritative: () => boolean,
+  reloaded?: Set<string>,
 ) {
-  const phase =
-    event.domain === "codex" &&
-    event.entityType === "phase" &&
-    ["phase.create", "phase.update", "phase.delete"].includes(event.opType);
-  const unaddressed = isUnaddressedWrite(event);
-  if (!phase && !unaddressed && !(isSceneRestore(event) && !event.sceneId))
-    return false;
+  const openOnly = targetsOpenDocumentsOnly(event);
+  if (!openOnly && event.entityType !== "codex_entry") return false;
   for (const { key, dirty } of openExternalWriteTargets()) {
     if (!isAuthoritative()) break;
-    if (mayRewriteDocument(event, key))
-      notifyEditorDocument(key, event, inlineAiPending || dirty);
+    // 項目の本文は通常の宛先に任せ、ここでは詳細値の下書きだけを拾う。
+    if (!openOnly && key.id === event.entityId) continue;
+    if (mayRewriteDocument(event, key, dirty))
+      notifyEditorDocument(key, event, inlineAiPending || dirty, reloaded);
   }
-  return true;
+  return openOnly;
 }
 
 async function fanOut(
@@ -329,6 +327,7 @@ async function fanOut(
   }
   if (
     domains.has("grid") ||
+    domains.has("tree") ||
     [...bulkTargets.values()].some((targets) => targets.sceneIds.size > 0)
   ) {
     await useTreeStore.getState().reloadTreeOrThrow(projectId);
@@ -351,12 +350,9 @@ async function fanOut(
     await projectors.reloadForeshadows(projectId);
     if (!isAuthoritative()) return;
   }
-  // 以下 3 ドメインは metadata 系（Rust agent_writes / MCP が記録する）。
-  // 従来 fanOut は grid/codex/snippet/foreshadow の 4 ドメインしか反映せず、
-  // 別プロセス（MCP 等）が年表(event)・プロット・ラベルを書いても UI が stale
-  // なままだった。各ドメインの再ロード権威に合わせて反映する。再ロードは
-  // application-owned projector boundary に委譲し、この transport が各 feature
-  // store を直接 import しないようにする。
+  // 別プロセス（MCP 等）での年表・プロット・ラベルの変更も反映する。
+  // 再ロードは application-owned projector boundary に委譲し、
+  // この transport が各 feature store を直接 import しないようにする。
   if (domains.has("event") || events.some(isNarrativeCommit)) {
     // Chronicle は revisionCounter を購読して listEvents を再クエリするため
     // bumpRevision が年表と場面の提案一覧の再ロードを起動する。
@@ -376,12 +372,13 @@ async function fanOut(
     (e) => e.sceneId != null && (e.domain === "editor" || isSceneRestore(e)),
   );
   const inlineAiPending = isInlineAiPending();
+  const reloaded = new Set<string>();
 
   for (const ev of editorEvents) {
     if (!isAuthoritative()) return;
-    const sceneId = ev.sceneId!;
+    const key = treeDocumentKey(ev.sceneId!);
     invalidateHistoryForEntity(ev.entityType, ev.entityId);
-    notifyEditorDocument(treeDocumentKey(sceneId), ev, inlineAiPending);
+    notifyEditorDocument(key, ev, inlineAiPending, reloaded);
   }
 
   for (const ev of events) {
@@ -443,12 +440,15 @@ async function fanOut(
     invalidateEventMetadataHistory(ev);
     const entryId = ev.entityType === "codex_entry" && ev.entityId;
     if (entryId) invalidateHistoryForEntity(ev.entityType, entryId);
-    if (notifyOpenDocuments(ev, inlineAiPending, isAuthoritative)) continue;
+    if (notifyOpenDocuments(ev, inlineAiPending, isAuthoritative, reloaded))
+      continue;
+    if (!isAuthoritative()) return;
     if (entryId) {
       notifyEditorDocument(
         { kind: "codex", id: entryId, phaseId: null },
         ev,
         inlineAiPending,
+        reloaded,
       );
     }
     if (ev.entityType === "snippet" && ev.entityId) {

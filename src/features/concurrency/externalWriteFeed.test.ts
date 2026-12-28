@@ -141,7 +141,10 @@ import {
   getExternalWriteCursorForTest,
 } from "./externalWriteFeed";
 import { registerExternalWriteProjectors } from "@/application/externalWrites/externalWriteProjectors";
-import { useExternalWriteStore } from "./externalWriteStore";
+import {
+  registerExternalWriteTarget,
+  useExternalWriteStore,
+} from "./externalWriteStore";
 import { holdConflict, KeepInterruptedError } from "./keepConflictHold";
 import { mayRewriteDocument } from "./externalWriteFeedRead";
 import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
@@ -245,6 +248,71 @@ describe("externalWriteFeed fan-out", () => {
         "p1",
       );
       expect(h.bumpChronicle).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("場面の題・概要の tree 行だけでも木を再読する", async () => {
+    await processExternalEventsForTest(
+      [
+        ev({
+          domain: "tree",
+          opType: "tree.node.patch",
+          entityType: "tree_node",
+          entityId: "s",
+          sceneId: "s",
+        }),
+      ],
+      "p1",
+    );
+    expect(h.reloadTree).toHaveBeenCalledExactlyOnceWith("p1");
+  });
+
+  it.each(["codex.renamePropagate", "codex.renameUndo"])(
+    "%s と宛先の行が重なっても文書の再読は一度だけ",
+    async (opType) => {
+      const keys = [
+        { kind: "tree", id: "s", storage: "database" },
+        { kind: "codex", id: "c", phaseId: null },
+        {
+          kind: "codex",
+          id: "detail-value:c:d",
+          phaseId: null,
+          draftOnly: true,
+        },
+      ] as const;
+      const close = keys.map((key) => registerExternalWriteTarget(key));
+      try {
+        await processExternalEventsForTest(
+          [
+            ev({
+              opType,
+              entityType:
+                opType === "codex.renameUndo" ? "codex_rename" : "codex_entry",
+              entityId: "c",
+            }),
+            ev({
+              sequence: 2,
+              opType: "entry.update",
+              entityType: "codex_entry",
+              entityId: "c",
+            }),
+            ev({
+              sequence: 3,
+              domain: "editor",
+              opType: "scene.content_update",
+              entityType: "tree_batch",
+              entityId: "s",
+              sceneId: "s",
+            }),
+          ],
+          "p1",
+        );
+        expect(useExternalWriteStore.getState().reloadNonce).toEqual(
+          Object.fromEntries(keys.map((key) => [encodeDocumentKey(key), 1])),
+        );
+      } finally {
+        close.forEach((dispose) => dispose());
+      }
     },
   );
 

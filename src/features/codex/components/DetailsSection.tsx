@@ -6,6 +6,7 @@ import {
   useRef,
 } from "react";
 import { useTranslation } from "react-i18next";
+import i18next from "@/lib/i18n";
 import { Bot, Settings, Plus, X, Layers, RotateCcw } from "lucide-react";
 import { toast } from "sonner";
 import { getCodexEntry, type CodexEntry } from "../api";
@@ -30,6 +31,8 @@ import { ManageFieldsDialog } from "./ManageFieldsDialog";
 import { usePhaseOverrideSave } from "./usePhaseOverrideSave";
 import { FormFieldSkeletonList } from "@/components/ui/skeleton-patterns";
 import { useProjectStore } from "@/features/project/projectStore";
+import { subscribeExternalWrites } from "@/features/concurrency/externalWriteListReloads";
+import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 
 import {
   useDetailValueSave,
@@ -490,7 +493,28 @@ function EntryDetailsSection({
   activeResolvedDetailValues = null,
 }: DetailsSectionProps) {
   const { t } = useTranslation();
+  const [loaded, setLoaded] = useState<CodexDetailDefinition[]>([]);
   const [definitions, setDefinitions] = useState<CodexDetailDefinition[]>([]);
+  const conflicts = useExternalWriteStore((s) => s.conflicts);
+  useLayoutEffect(() => {
+    // 削除・型変更で帯の所有者を外さない。解決した欄から最新の定義に戻す。
+    setDefinitions((previous) => {
+      if (!conflicts.length) return loaded;
+      const next = new Map(loaded.map((def) => [def.id, def]));
+      for (const def of previous) {
+        if (
+          conflicts.some(
+            ({ documentKey: key }) =>
+              key?.kind === "codex" &&
+              key.draftOnly &&
+              key.id === `detail-value:${entry.id}:${def.id}`,
+          )
+        )
+          next.set(def.id, def);
+      }
+      return [...next.values()];
+    });
+  }, [loaded, conflicts, entry.id]);
   const [valuesMap, setValuesMap] = useState<Map<string, string>>(new Map());
   const [valueVersions, setValueVersions] = useState(
     new Map<string, number | null>(),
@@ -516,27 +540,55 @@ function EntryDetailsSection({
     return override ? (override.value ?? null) : undefined;
   };
 
-  const load = useCallback(async () => {
-    setIsLoading(true);
-    const [defs, vals] = await Promise.all([
-      listDefinitionsByType(entry.projectId, entry.type),
-      listValuesByEntry(entry.id),
-    ]);
-    setDefinitions(defs);
-    const map = new Map<string, string>();
-    const versions = new Map<string, number>();
-    vals.forEach((v: DetailValueWithDefinition) => {
-      map.set(v.value.definitionId, v.value.value ?? "");
-      versions.set(v.value.definitionId, v.value.version);
-    });
-    setValuesMap(map);
-    setValueVersions(versions);
-    setIsLoading(false);
-  }, [entry.id, entry.projectId, entry.type]);
+  const latestLoad = useRef<symbol | null>(null);
+  const load = useCallback(
+    async (refresh = false) => {
+      const request = Symbol();
+      latestLoad.current = request;
+      if (!refresh) setIsLoading(true);
+      const result = await Promise.all([
+        listDefinitionsByType(entry.projectId, entry.type),
+        listValuesByEntry(entry.id),
+      ]).catch(() => null);
+      if (request !== latestLoad.current) return;
+      setIsLoading(false);
+      if (!result) {
+        toast.error(i18next.t("codex.store.loadFailed"));
+        return;
+      }
+      const [defs, vals] = result;
+      setLoaded(defs);
+      const map = new Map<string, string>();
+      const versions = new Map<string, number>();
+      vals.forEach((v: DetailValueWithDefinition) => {
+        map.set(v.value.definitionId, v.value.value ?? "");
+        versions.set(v.value.definitionId, v.value.version);
+      });
+      setValuesMap(map);
+      setValueVersions(versions);
+    },
+    [entry.id, entry.projectId, entry.type],
+  );
 
   useEffect(() => {
     void load();
-  }, [load]);
+    const unsubscribe = subscribeExternalWrites((events) => {
+      if (
+        events.some(
+          (row) =>
+            row.projectId === entry.projectId &&
+            row.domain === "codex" &&
+            (row.opType.startsWith("detail.definition.") ||
+              (row.entityType === "codex_entry" && row.entityId === entry.id)),
+        )
+      )
+        void load(true);
+    });
+    return () => {
+      latestLoad.current = null;
+      unsubscribe();
+    };
+  }, [load, entry.id, entry.projectId]);
 
   const handleToggleContext = async (def: CodexDetailDefinition) => {
     const newVal = def.includeInContext === 1 ? 0 : 1;
@@ -547,9 +599,7 @@ function EntryDetailsSection({
         { baseVersion: def.version },
       );
       if (!updated) return;
-      setDefinitions((prev) =>
-        prev.map((d) => (d.id === def.id ? updated : d)),
-      );
+      setLoaded((prev) => prev.map((d) => (d.id === def.id ? updated : d)));
     } catch (error) {
       if (error instanceof DetailDefinitionVersionConflictError) {
         toast.error(t("codex.detail.editConflict"));

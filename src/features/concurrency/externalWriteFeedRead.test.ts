@@ -141,7 +141,24 @@ it.each([
   expectDelivery([scene, entry, snippet], [phase, event, draft]);
 });
 
-it("書換え先の項目が分かる更新では他の文書に届けない", async () => {
+it.each(["detail.definition.update", "detail.definition.delete"])(
+  "%s だけなら該当する編集中の詳細値だけを守る",
+  async (op) => {
+    const dirty = detailDraftKey({ ...entry, id: "detail-value:b:d" });
+    const other = detailDraftKey({ ...entry, id: "detail-value:b:dd" });
+    close.push(registerExternalWriteTarget(dirty, () => true));
+    close.push(registerExternalWriteTarget(other, () => true));
+    await deliver("codex", op, "detail", "d");
+    expectDelivery([], [dirty]);
+  },
+);
+
+it("項目の更新はその本文と詳細値の下書きだけに届く", async () => {
+  const other = detailDraftKey({ ...entry, id: "detail-value:cc:d" });
+  const dirty = detailDraftKey({ ...entry, id: "detail-value:c:d2" });
+  close.push(registerExternalWriteTarget(other));
+  close.push(registerExternalWriteTarget({ ...draft, draftOnly: undefined }));
+  close.push(registerExternalWriteTarget(dirty, () => true));
   await deliver("codex", "entry.update", "codex_entry", entry.id);
-  expectDelivery([entry], []);
+  expectDelivery([entry, draft], [dirty]);
 });

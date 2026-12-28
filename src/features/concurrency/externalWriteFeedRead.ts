@@ -170,9 +170,19 @@ export function isSceneRestore(row: ExternalRowTarget) {
   return row.domain === "revision" && row.opType === "content.restore";
 }
 
+function changesDetailDefinition(row: ExternalRowTarget) {
+  return (
+    row.domain === "codex" &&
+    row.entityType === "detail" &&
+    (row.opType === "detail.definition.delete" ||
+      row.opType === "detail.definition.update")
+  );
+}
+
 export function mayRewriteDocument(
   row: ExternalRowTarget,
   document: DocumentKey,
+  dirty = true,
 ): boolean {
   if (isSceneRestore(row)) {
     const id =
@@ -188,9 +198,25 @@ export function mayRewriteDocument(
     case "tree":
       return row.sceneId === document.id && SCENE_BODY_DOMAINS.has(row.domain);
     case "codex":
-      return document.phaseId === null
-        ? row.entityType === "codex_entry" && row.entityId === document.id
-        : row.entityType === "phase" && row.entityId === document.phaseId;
+      if (document.phaseId !== null)
+        return row.entityType === "phase" && row.entityId === document.phaseId;
+      // 初回の入力中はまだ値がなく、定義が消えても項目の行は来ない。
+      if (changesDetailDefinition(row)) {
+        return (
+          dirty &&
+          !!document.draftOnly &&
+          !!row.entityId &&
+          document.id.startsWith("detail-value:") &&
+          document.id.endsWith(`:${row.entityId}`)
+        );
+      }
+      return (
+        row.entityType === "codex_entry" &&
+        (row.entityId === document.id ||
+          (!!document.draftOnly &&
+            !!row.entityId &&
+            document.id.startsWith(`detail-value:${row.entityId}:`)))
+      );
     case "snippet":
       return row.entityType === "snippet" && row.entityId === document.id;
     case "chronicle-event":
@@ -202,6 +228,7 @@ export function notifyEditorDocument(
   documentKey: DocumentKey,
   event: ChangeEventRow,
   hold: boolean,
+  reloaded?: Set<string>,
 ): void {
   // 「保持」の途中で先に届けた行は、poll が追いついた時に二度届けない。
   if (wasDeliveredDuringKeep(documentKey, event.sequence)) return;
@@ -219,8 +246,24 @@ export function notifyEditorDocument(
       entityId: event.entityId,
     });
   } else {
+    // 改名の元の行と宛先の行が同じ読取りに入っても、再読は一度で足りる。
+    const key = encodeDocumentKey(documentKey);
+    if (reloaded?.has(key)) return;
+    reloaded?.add(key);
     extStore.bumpReloadNonce(documentKey);
   }
+}
+
+/** 通常の宛先がなく、表示中の文書だけに届ける行。 */
+export function targetsOpenDocumentsOnly(event: ExternalRowTarget) {
+  return (
+    isUnaddressedWrite(event) ||
+    changesDetailDefinition(event) ||
+    (isSceneRestore(event) && !event.sceneId) ||
+    (event.domain === "codex" &&
+      event.entityType === "phase" &&
+      ["phase.create", "phase.update", "phase.delete"].includes(event.opType))
+  );
 }
 
 export function isUnaddressedWrite(event: ExternalRowTarget) {

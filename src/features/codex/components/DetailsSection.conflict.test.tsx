@@ -370,7 +370,12 @@ const expectedSaveFailure = expect.objectContaining({
   ]),
 });
 
-it("作品復元の通知で未編集の欄だけ読み直し、入力中の欄には帯を出す", async () => {
+async function deliverChange(
+  domain: string,
+  opType: string,
+  entityType: string,
+  entityId: string,
+) {
   registerExternalWriteProjectors({
     reloadForeshadows: vi.fn(),
     bumpChronicleRevision: vi.fn(),
@@ -378,10 +383,6 @@ it("作品復元の通知で未編集の欄だけ読み直し、入力中の欄�
     reloadLabels: vi.fn(),
     reloadProjects: vi.fn(),
   });
-  seedField(neighborId, "服装", 1);
-  await mountDetails();
-  typeDetail(local);
-  externalDetailWrite(remote, neighborId);
   await act(() =>
     processExternalEventsForTest(
       [
@@ -391,11 +392,11 @@ it("作品復元の通知で未編集の欄だけ読み直し、入力中の欄�
           timestamp: 1,
           projectId: entry.projectId,
           sessionId: "other",
-          eventUid: "restore",
-          domain: "revision",
-          opType: "project.snapshot.restore",
-          entityType: "project_snapshot",
-          entityId: "snapshot",
+          eventUid: opType,
+          domain,
+          opType,
+          entityType,
+          entityId,
           sceneId: null,
           payload: "{}",
           prevHash: "0",
@@ -404,6 +405,81 @@ it("作品復元の通知で未編集の欄だけ読み直し、入力中の欄�
       ],
       entry.projectId,
     ),
+  );
+}
+
+it("定義の作成は項目の行がなくても表示中の一覧に届く", async () => {
+  await mountDetails();
+  seedField(neighborId, "服装", 1);
+  await deliverChange(
+    "codex",
+    "detail.definition.create",
+    "detail",
+    neighborId,
+  );
+  expect(textEditor(neighborId).getText()).toBe(original);
+});
+
+it("項目の行で定義を再読し、入力を残したまま未編集の欄を更新する", async () => {
+  seedField(neighborId, "服装", 1);
+  await mountDetails();
+  typeDetail(local);
+  externalDetailWrite(remote, neighborId);
+  db.prepare("UPDATE codex_detail_definitions SET name = ? WHERE id = ?").run(
+    "服装の変更",
+    neighborId,
+  );
+  await deliverChange("codex", "entry.update", "codex_entry", entry.id);
+  expect(screen.getByText("服装の変更")).toBeInTheDocument();
+  expect(banner()).toBeInTheDocument();
+  expect(banner(neighborId)).toBeNull();
+  expect(textEditor(neighborId).getText()).toBe(remote);
+  await elapse();
+  expect(textEditor().getText()).toBe(local);
+  expect(mutate).not.toHaveBeenCalled();
+});
+
+it("初めて入力中の欄は定義の削除だけでも入力と帯を残す", async () => {
+  deleteDetail();
+  seedField(neighborId, "服装", 1);
+  await mountDetails("");
+  typeDetail(local);
+  db.prepare("DELETE FROM codex_detail_definitions WHERE id = ?").run(fieldId);
+  await deliverChange("codex", "detail.definition.delete", "detail", fieldId);
+  expect(textEditor().getText()).toBe(local);
+  expect(banner()).toBeInTheDocument();
+  expect(banner(neighborId)).toBeNull();
+  await elapse();
+  expect(mutate).not.toHaveBeenCalled();
+  await clickFieldAction(reloadId);
+  expect(screen.queryByTestId(`detail-field-${fieldId}`)).toBeNull();
+});
+
+it("定義を削除したら未編集の欄を外し、編集中の欄は帯と入力を残す", async () => {
+  seedField(neighborId, "服装", 1);
+  await mountDetails();
+  typeDetail(local);
+  db.exec(
+    "DELETE FROM codex_detail_values; DELETE FROM codex_detail_definitions",
+  );
+  await deliverChange("codex", "entry.update", "codex_entry", entry.id);
+  expect(screen.queryByTestId(`detail-field-${neighborId}`)).toBeNull();
+  expect(textEditor().getText()).toBe(local);
+  expect(banner()).toBeInTheDocument();
+  await clickFieldAction(reloadId);
+  expect(screen.getByTestId("details-section-empty")).toBeInTheDocument();
+});
+
+it("作品復元の通知で未編集の欄だけ読み直し、入力中の欄には帯を出す", async () => {
+  seedField(neighborId, "服装", 1);
+  await mountDetails();
+  typeDetail(local);
+  externalDetailWrite(remote, neighborId);
+  await deliverChange(
+    "revision",
+    "project.snapshot.restore",
+    "project_snapshot",
+    "snapshot",
   );
   expect(banner()).toBeInTheDocument();
   expect(banner(neighborId)).toBeNull();
