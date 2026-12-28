@@ -314,6 +314,91 @@ describe("single-shot send_agent_message", () => {
   });
 });
 
+describe("エディタ内の逐次切替", () => {
+  const request = {
+    streamId: args.auditContext.executionId,
+    messages: [
+      { role: "system", content: "要約" },
+      { role: "user", content: "前の依頼" },
+      { role: "assistant", content: "前の応答" },
+      { role: "user", content: "本文" },
+    ],
+    thinking: null,
+    effort: null,
+    reasoningEnabled: null,
+    reasoningEffort: null,
+    model: "inline-model",
+    apiVariant: "completion",
+    provider: "ai-novelist",
+    endpointId: null,
+    auditContext: { ...args.auditContext, pathId: "ab_inline" },
+  };
+
+  it.each([false, true])("門 %s で元の引数を一度だけ送る", async (open) => {
+    const native = vi
+      .fn<NonNullable<NapiBackendLike["sendInlineAiStream"]>>()
+      .mockResolvedValue(undefined);
+    const base = { sendInlineAiStream: native } as unknown as NapiBackendLike;
+    const run = vi.fn(runRoundTrip);
+    const routed = singleShotAgentBackend(base, open, run);
+    const settings = { provider: "openai" };
+    const original = structuredClone(request);
+    await routed.sendInlineAiStream!(request, settings, "fixture");
+    expect(run).toHaveBeenCalledTimes(open ? 1 : 0);
+    if (open) {
+      expect(run.mock.calls[0][0]).toMatchObject({
+        mode: "stream",
+        settingsProvider: "openai",
+        request: original,
+      });
+    } else {
+      expect(routed).toBe(base);
+    }
+    expect(native).toHaveBeenCalledExactlyOnceWith(
+      original,
+      settings,
+      "fixture",
+    );
+    expect(native.mock.calls[0][0]).toBe(request);
+  });
+
+  it("テキスト以外の履歴は SDK に渡さない", async () => {
+    const native = vi.fn(async () => undefined);
+    const run = vi.fn();
+    const routed = singleShotAgentBackend(
+      { sendInlineAiStream: native } as unknown as NapiBackendLike,
+      true,
+      run,
+    );
+    await expect(
+      routed.sendInlineAiStream!(
+        { ...request, messages: [{ ...request.messages[0], parts: [] }] },
+        {},
+        "fixture",
+      ),
+    ).rejects.toThrow("invalid messages for send_inline_ai_stream");
+    expect(run).not.toHaveBeenCalled();
+    expect(native).not.toHaveBeenCalled();
+  });
+
+  it("Native の失敗をそのまま返し、再送せず tap を解除する", async () => {
+    const error = new Error("inline failed");
+    const native = vi.fn().mockRejectedValue(error);
+    const run = vi.fn(runRoundTrip);
+    const routed = singleShotAgentBackend(
+      { sendInlineAiStream: native } as unknown as NapiBackendLike,
+      true,
+      run,
+    );
+    await expect(
+      routed.sendInlineAiStream!(request, {}, "fixture"),
+    ).rejects.toBe(error);
+    expect(run).toHaveBeenCalledOnce();
+    expect(native).toHaveBeenCalledOnce();
+    expect(mainRoundTripStreamTap.size()).toBe(0);
+  });
+});
+
 describe("会話の逐次切替", () => {
   const request = {
     streamId: "stream-1",
