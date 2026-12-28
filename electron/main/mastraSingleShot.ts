@@ -35,6 +35,7 @@ export function streamShotBackend(
       !args.messages.every(
         (message: unknown) =>
           isRecord(message) &&
+          Object.keys(message).length === 2 &&
           (message.role === "system" ||
             message.role === "user" ||
             message.role === "assistant") &&
@@ -90,6 +91,7 @@ export function singleShotBackend(
       !args.messages.every(
         (message: unknown) =>
           isRecord(message) &&
+          Object.keys(message).length === 2 &&
           (message.role === "system" ||
             message.role === "user" ||
             message.role === "assistant") &&

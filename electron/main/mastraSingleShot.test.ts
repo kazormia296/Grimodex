@@ -32,7 +32,7 @@ describe("単発の 1 往復の差し込みは生成時の引数だけ", () => {
 describe("会話の逐次切替", () => {
   const request = {
     streamId: "stream-1",
-    messages: [{ role: "user", content: "質問", metadata: "ignored" }],
+    messages: [{ role: "user", content: "質問" }],
   };
 
   it.each([false, true])("門 %s で Native の引数を保つ", async (open) => {
@@ -60,5 +60,28 @@ describe("会話の逐次切替", () => {
     expect(abort).toHaveBeenCalledExactlyOnceWith("stream-1");
     expect(run).toHaveBeenCalledTimes(open ? 1 : 0);
     expect(mainRoundTripStreamTap.size()).toBe(0);
+  });
+
+  it("逐次本文の余分な key を Native と逐次経路へ渡さない", async () => {
+    const native = vi.fn(async () => undefined);
+    const run = vi.fn();
+    const routed = streamShotBackend(
+      { sendChatMessageStream: native } as unknown as NapiBackendLike,
+      true,
+      run as never,
+    );
+
+    await expect(
+      routed.sendChatMessageStream(
+        {
+          streamId: "stream-1",
+          messages: [{ role: "user", content: "質問", parts: [] }],
+        },
+        {},
+        "key",
+      ),
+    ).rejects.toThrow("invalid messages for send_chat_message_stream");
+    expect(run).not.toHaveBeenCalled();
+    expect(native).not.toHaveBeenCalled();
   });
 });
