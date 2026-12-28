@@ -1,8 +1,14 @@
 // @vitest-environment happy-dom
-import { act, cleanup, renderHook } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+} from "@testing-library/react";
 import type { Editor } from "@tiptap/core";
 import { Schema } from "@tiptap/pm/model";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   _resetQuiescenceLeasesForTests,
   acquireQuiescenceLease,
@@ -10,6 +16,7 @@ import {
 import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
 import { acquireReproposalPriority } from "@/features/agent-writes/reproposalPriority";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { setUnseenWriteDelivery } from "@/features/concurrency/keepConflictHold";
 import {
   discardAllAutoSaves,
   flushAllAutoSaves,
@@ -46,8 +53,10 @@ import { useInlineAiStore } from "./inlineAi/inlineAiStore";
 import { resetPendingGuardThrottle } from "./inlineAi/pendingGuard";
 import { useAgentProseStaging } from "./inlineAi/useAgentProseStaging";
 import { createPaneSessionBinding } from "./sceneSession/paneSessionBinding";
+import { ExternalEditConflictBanner } from "./ExternalEditConflictBanner";
 import { useEditorPaneSave } from "./useEditorPaneSave";
 
+const sceneVersion = vi.hoisted(() => ({ read: async () => 1 }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), info: vi.fn() } }));
 vi.mock("@/lib/a11y/announcer", () => ({ announce: vi.fn() }));
 vi.mock("@/features/settings/hooks/useEditorSettings", () => ({
@@ -55,7 +64,7 @@ vi.mock("@/features/settings/hooks/useEditorSettings", () => ({
 }));
 vi.mock("@/features/tree/api", async (original) => ({
   ...(await original<typeof import("@/features/tree/api")>()),
-  getSceneVersion: async () => 1,
+  getSceneVersion: () => sceneVersion.read(),
 }));
 vi.mock("@/features/agent-writes/prose", () => ({
   loadLatestProposedProse: async () => null,
@@ -894,6 +903,65 @@ it("前倒しの保存が保留中に unmount しても、書込みは 1 回に�
   await advance();
   expect(row.text).toBe("甲");
   expect(write).toHaveBeenCalledTimes(1);
+});
+
+describe("帯の保持の途中に届く 2 件目（場面）", () => {
+  afterEach(() => {
+    setUnseenWriteDelivery(null);
+    sceneVersion.read = async () => 1;
+  });
+  const keep = async (save: ReturnType<typeof mount>["save"]) => {
+    const view = render(
+      <ExternalEditConflictBanner
+        nodeId={key.id}
+        documentKey={key}
+        onKeepMine={save.handleKeepExternalEdit}
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(view.getByTestId("external-edit-keep"));
+    });
+  };
+
+  it.each(["先", "後"])(
+    "版の読みの間に書かれたら保持を取りやめ、書かない（通知が%s）",
+    async (order) => {
+      const { save, edit, row } = mount();
+      edit();
+      conflict();
+      const kept = useExternalWriteStore.getState().conflicts;
+      let versionRead = false;
+      sceneVersion.read = async () => {
+        Object.assign(row, { version: 2, text: "2 件目" });
+        if (order === "先") conflict();
+        versionRead = true;
+        return row.version;
+      };
+      setUnseenWriteDelivery(() => async () => {
+        if (order === "後" && versionRead) conflict();
+      });
+      await keep(save);
+      await advance(delay * 2);
+      await act(async () => {
+        await direct().catch(() => {});
+      });
+      await advance(delay * 2);
+      expect(row.text).toBe("2 件目");
+      expect(useExternalWriteStore.getState().conflicts).toBe(kept);
+    },
+  );
+
+  it("2 件目が無ければ 1 回の保持で書き、帯を消す", async () => {
+    const { save, edit, row } = mount();
+    edit();
+    conflict();
+    row.version = 1;
+    setUnseenWriteDelivery(() => async () => {});
+    await keep(save);
+    await advance(delay * 2);
+    expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+    expect(row).toEqual({ version: 2, text: "甲" });
+  });
 });
 
 it("書くものがない面は「不要」を同期で返す", () => {
