@@ -285,6 +285,7 @@ fn row_without_a_head_gets_no_feed_rows() {
             )
             .optional()?;
         assert!(head.is_none());
+        assert_eq!(entry_a_content(c)?, "changed");
         Ok(())
     })
     .unwrap();
@@ -447,4 +448,197 @@ fn same_key_twice_is_one_event() {
         Ok(())
     })
     .unwrap();
+}
+
+fn entry_a_content(conn: &Connection) -> anyhow::Result<String> {
+    Ok(conn.query_row(
+        "SELECT content FROM codex_entries WHERE id='entry-a'",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+#[test]
+fn autocommit_connection_is_refused_before_writing() {
+    let db = db();
+    project(&db);
+    create_entry(&db, "entry-a");
+    let before = counts(&db);
+    db.with_conn(|conn| {
+        assert!(conn.is_autocommit());
+        let called = std::cell::Cell::new(false);
+        let err = write_and_append_feed_updates_in_tx(
+            conn,
+            PROJECT,
+            &[target("entry-a", &["/content"])],
+            &audit(),
+            |c| {
+                called.set(true);
+                update_content(c, "entry-a", "changed")
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "feed update must run inside the caller's transaction"
+        );
+        assert!(!called.get());
+        assert_eq!(entry_a_content(conn)?, CONTENT);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(counts(&db), before);
+}
+
+fn entry_a_head_id(db: &crate::Database) -> String {
+    db.with_conn(|conn| {
+        let identity = crate::canonical_feed_snapshots::object_key_identity(
+            &json!({"kind":"codex-entry", "entryId":"entry-a"}),
+        )?;
+        Ok(conn.query_row(
+            "SELECT event_id FROM narrative_change_object_heads
+             WHERE project_id = ?1 AND object_identity = ?2",
+            params![PROJECT, identity],
+            |row| row.get(0),
+        )?)
+    })
+    .unwrap()
+}
+
+fn apply_content_change(db: &crate::Database) {
+    let key = target("entry-a", &["/content"]);
+    assert_eq!(
+        apply(db, &[key], |c| update_content(c, "entry-a", "changed")).unwrap(),
+        1
+    );
+}
+
+fn update_entry_a_via_agent(db: &crate::Database) {
+    let next = crate::agent_writes::AgentCodexUpdatePayload {
+        project_id: PROJECT.into(),
+        session_id: "test-session".into(),
+        surface: None,
+        entry_id: "entry-a".into(),
+        base_version: db
+            .with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT version FROM codex_entries WHERE id='entry-a'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap(),
+        type_slug: None,
+        name: None,
+        summary: None,
+        content: Some("next".into()),
+        timelapse_doc_step_coverage: None,
+        aliases: None,
+        excluded_aliases: None,
+        readings: None,
+        tags_cache: None,
+        parent_id: None,
+        context_mode: None,
+        icon: None,
+        children_budget: None,
+        notes: None,
+        model: None,
+        chat_message_id: None,
+        trace_id: None,
+        authorship_spans: None,
+        authorship_span_lanes: None,
+    };
+    crate::agent_writes::agent_codex_update_impl(db, next).unwrap();
+}
+
+#[test]
+fn head_points_to_the_next_update_event() {
+    let db = db();
+    project(&db);
+    create_entry(&db, "entry-a");
+    apply_content_change(&db);
+    let appended_id = entry_a_head_id(&db);
+    update_entry_a_via_agent(&db);
+    let head_id = entry_a_head_id(&db);
+    assert_ne!(head_id, appended_id);
+    db.with_conn(|conn| {
+        let (latest_id, version, digest): (String, i64, String) = conn.query_row(
+            "SELECT id, before_version, before_digest FROM narrative_change_events
+             WHERE project_id = ?1 AND json_extract(object_key_json, '$.entryId') = 'entry-a'
+             ORDER BY canonical_sequence DESC, event_ordinal DESC LIMIT 1",
+            [PROJECT],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(head_id, latest_id);
+        let after: (i64, String) = conn.query_row(
+            "SELECT after_version, after_digest FROM narrative_change_events WHERE id = ?1",
+            [&appended_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!((version, digest), after);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn creation_event_row_is_unchanged_by_later_updates() {
+    let db = db();
+    project(&db);
+    create_entry(&db, "entry-a");
+    let creation_id = entry_a_head_id(&db);
+    let read_creation = || {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT * FROM narrative_change_events WHERE id = ?1",
+                [&creation_id],
+                |row| {
+                    let key: String = row.get("object_key_json")?;
+                    assert_eq!(
+                        serde_json::from_str::<Value>(&key).unwrap()["entryId"],
+                        "entry-a"
+                    );
+                    (0..row.as_ref().column_count())
+                        .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                },
+            )?)
+        })
+        .unwrap()
+    };
+    let original = read_creation();
+    apply_content_change(&db);
+    assert_eq!(read_creation(), original);
+    update_entry_a_via_agent(&db);
+    assert_eq!(read_creation(), original);
+}
+
+#[test]
+fn written_value_stays_visible_until_the_transaction_is_discarded() {
+    let db = db();
+    project(&db);
+    create_entry(&db, "entry-a");
+    db.with_conn(|conn| update_content(conn, "entry-a", "outside"))
+        .unwrap();
+    let before = counts(&db);
+    db.with_conn_mut(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let err = write_and_append_feed_updates_in_tx(
+            &tx,
+            PROJECT,
+            &[target("entry-a", &["/content"])],
+            &audit(),
+            |c| update_content(c, "entry-a", "different"),
+        )
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("does not continue from the feed head"));
+        assert_eq!(entry_a_content(&tx)?, "different");
+        drop(tx);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(db.with_conn(entry_a_content).unwrap(), "outside");
+    assert_eq!(counts(&db), before);
 }
