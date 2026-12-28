@@ -12,6 +12,7 @@ import {
   describe,
   expect,
   it,
+  onTestFinished,
   vi,
 } from "vitest";
 import {
@@ -11358,7 +11359,7 @@ describe("structure health decision: what Native receives after Main binds (A4·
   });
 });
 
-describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
+describe("Mastra の委譲（Stop の確認）", () => {
   let agentModel: typeof import("./mastra/agentModel.testSupport.js");
   let turnOwner: typeof import("./mastraTurnOwner.js");
   let tokenizer: typeof import("../shared/mastraRead/tokenizer.testSupport.js");
@@ -11393,17 +11394,28 @@ describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
     },
   };
 
-  function treePayload(
-    question: import("../shared/mastraAgentTurnWire.js").MastraAgentTurnQuestionPayload,
-  ) {
+  const body = {
+    id: "body-1",
+    name: "propose_scene_body" as const,
+    input: { sceneId: "scene", text: "本文", mode: "append" },
+  };
+  const bodyFields = {
+    sceneId: body.input.sceneId,
+    proposedContent: body.input.text,
+    mode: body.input.mode,
+  };
+
+  type Question =
+    import("../shared/mastraAgentTurnWire.js").MastraAgentTurnQuestionPayload;
+
+  function delegatedAuthority(question: Question) {
     const { toolCallId, authorization } = question;
     const { executionId, chatMessageId, mainOwnedProvenanceId, capability } =
       authorization!;
     return {
-      ...question.args,
       projectId,
       requestId: agentAuthorityRequestId({
-        toolName: tree.name,
+        toolName: question.toolName,
         projectId,
         executionId,
         toolCallId,
@@ -11414,6 +11426,13 @@ describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
       chatMessageId,
       mainOwnedProvenanceId,
       agentAuthorityCapability: capability,
+    };
+  }
+
+  function treePayload(question: Question) {
+    return {
+      ...question.args,
+      ...delegatedAuthority(question),
       creates: [
         {
           ...treeRow,
@@ -11427,7 +11446,7 @@ describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
     };
   }
 
-  function treeFixture() {
+  function delegatedFixture(tool: typeof tree | typeof body) {
     const callerIdentity = {
       profileId: "profile",
       callerId: "caller",
@@ -11449,10 +11468,7 @@ describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
       callerIdentity,
     };
     let sends = 0;
-    const delivery =
-      deferred<
-        import("../shared/mastraAgentTurnWire.js").MastraAgentTurnQuestionPayload
-      >();
+    const delivery = deferred<Question>();
     const policyRow = (knowledgeWrite: boolean) =>
       JSON.stringify({
         __grimodexDbResultKind: "read",
@@ -11476,10 +11492,7 @@ describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
       getAiSettings: async () => '{"provider":"anthropic"}',
       dbExecute: async () => policyRow(true),
       sendAgentMessage: async () => {
-        const call =
-          sends++ === 0
-            ? { id: tree.id, name: tree.name, input: tree.input }
-            : undefined;
+        const call = sends++ === 0 ? tool : undefined;
         return JSON.stringify(
           call
             ? {
@@ -11567,7 +11580,7 @@ describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
         systemCacheSegments: null,
         systemVolatileTail: null,
         fullyInjectedIds: [],
-        tools: [tree.name],
+        tools: [tool.name],
         loop: {
           tokenBudget: 10000,
           maxToolCalls: 10,
@@ -11597,39 +11610,224 @@ describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
       const result = owner.cancel(context, { turnId });
       return result.status === "ok" && result.found;
     }
+    registerIpcRouter(
+      backend,
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      owner,
+    );
     return {
       backend,
       policyRow,
       run,
       stop,
       context,
-      owner,
       question: delivery.promise,
     };
   }
 
+  async function delegatedTree() {
+    const h = treeFixture();
+    const writer = vi.fn(async () => JSON.stringify({ versions: [] }));
+    h.backend.aiTreePlanApply = writer;
+    registerIpcRouter(
+      h.backend,
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      h.owner,
+    );
+    const started = h.run();
+    onTestFinished(async () => {
+      if (h.stop()) await started;
+    });
+    const question = await Promise.race([
+      h.question,
+      started.then(() => {
+        throw new Error("委譲の前に回が終了しました");
+      }),
+    ]);
+    const payload = {
+      ...treePayload(question),
+      eventUid: "event",
+      originalTransactionId: null,
+      undoJournalId: null,
+      sessionId: "writer",
+      redo: false,
+      updatedAt: "2026-12-04T00:00:00.000Z",
+    };
+    const apply = () =>
+      invokeHandler()({ sender: h.context.sender }, "ai_tree_plan_apply", {
+        payload: structuredClone(payload),
+      });
+    const read = vi.spyOn(h.backend, "dbExecute");
+    return { ...h, started, question, apply, read, writer };
+  }
+
+  it.each(["workspace の切替", "送信元の終了"])(
+    "方針を待つ間に%sで委譲が中断されたら書き込まない",
+    async (reason) => {
+      const h = await delegatedTree();
+      const policy = deferred<string>();
+      h.read.mockReturnValueOnce(policy.promise);
+      const pending = h.apply();
+      try {
+        expect(h.read).toHaveBeenCalledOnce();
+        expect(h.writer).not.toHaveBeenCalled();
+        if (reason === "workspace の切替") {
+          const aborted = expect(h.started).rejects.toThrow("workspace-switch");
+          const lease = await h.owner.quiesceForWorkspaceSwitch();
+          await lease.resume(true);
+          await aborted;
+        } else {
+          const aborted = expect(h.started).rejects.toThrow("sender-gone");
+          h.context.sender.emit("destroyed");
+          await aborted;
+        }
+      } finally {
+        policy.resolve(h.policyRow(true));
+      }
+      expect(await pending).toMatchObject({ ok: false });
+      expect(h.writer).not.toHaveBeenCalled();
+    },
+  );
+
+  it("委譲の結果を受けて終了した回の許可では書き込まない", async () => {
+    const h = await delegatedTree();
+    const { requestId, toolCallId } = h.question;
+    const answer = await h.owner.answer(h.context, {
+      requestId,
+      result: {
+        toolCallId,
+        name: tree.name,
+        content: null,
+        summary: "validation failed",
+        error: "validation failed",
+        tokensUsed: 0,
+      },
+    });
+    expect(answer.status).toBe("accepted");
+    expect((await h.started).stoppedReason).toBe("completed");
+    expect(await h.apply()).toMatchObject({ ok: false });
+    expect(h.writer).not.toHaveBeenCalled();
+  });
+
+  it("同じ許可で同時に委譲しても一度だけ書き込む", async () => {
+    const h = await delegatedTree();
+    const policy = deferred<string>();
+    h.read.mockReturnValue(policy.promise);
+    const both = Promise.all([h.apply(), h.apply()]);
+    try {
+      expect(h.read).toHaveBeenCalledTimes(2);
+      expect(h.writer).not.toHaveBeenCalled();
+    } finally {
+      policy.resolve(h.policyRow(true));
+    }
+    expect((await both).map((response) => response.ok).sort()).toEqual([
+      false,
+      true,
+    ]);
+    expect(h.writer).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])(
+    "有効な回では一度だけ書き込む（書込み後の回答の方針確認に失敗: %s）",
+    async (fail) => {
+      const h = await delegatedTree();
+      expect(await h.apply()).toMatchObject({ ok: true });
+      expect(h.writer).toHaveBeenCalledOnce();
+      if (fail) h.read.mockRejectedValueOnce(new Error("policy unavailable"));
+      const { requestId, toolCallId } = h.question;
+      const answer = await h.owner.answer(h.context, {
+        requestId,
+        result: {
+          toolCallId,
+          name: tree.name,
+          content: { createdIds: ["s"], movedIds: [], renamedIds: [] },
+          undoId: "undo-tree",
+          summary: "applied",
+          tokensUsed: 1,
+        },
+      });
+      expect(answer.status).toBe("accepted");
+      const loop = await h.started;
+      expect(loop.stoppedReason).toBe(fail ? "aborted" : "completed");
+      expect(loop.toolCallRecords).toHaveLength(fail ? 0 : 1);
+      expect(await h.apply()).toMatchObject({ ok: false });
+      expect(h.writer).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([true, false])(
+    "propose_scene_body の委譲は有効な turn だけで書き込む（Stop: %s）",
+    async (stop) => {
+      const h = delegatedFixture(body);
+      const writer = vi.fn(async () => "{}");
+      h.backend.agentProposeSceneBody = writer;
+      const started = h.run();
+      try {
+        const payload = {
+          ...delegatedAuthority(await h.question),
+          ...bodyFields,
+        };
+        if (stop) expect(h.stop()).toBe(true);
+        const response = await invokeHandler()(
+          { sender: h.context.sender },
+          "agent_propose_scene_body",
+          { payload },
+        );
+        expect(writer).toHaveBeenCalledTimes(stop ? 0 : 1);
+        expect(response).toMatchObject(
+          stop
+            ? { ok: false, error: "AGENT_TOOL_POLICY_DENIED" }
+            : { ok: true },
+        );
+      } finally {
+        h.stop();
+        await started;
+      }
+    },
+  );
+
+  it("Mastra の owner がいても従来の許可で propose_scene_body を書き込める", async () => {
+    const grant = await issueAgentCapability(body.name, body.input, 7);
+    const h = delegatedFixture(body);
+    const writer = vi.fn(async () => "{}");
+    h.backend.agentProposeSceneBody = writer;
+    const response = await invokeHandler()(
+      { sender: h.context.sender },
+      "agent_propose_scene_body",
+      { payload: agentCapabilityPayload(grant, bodyFields) },
+    );
+    expect(response).toMatchObject({ ok: true });
+    expect(writer).toHaveBeenCalledOnce();
+  });
+
   it.each([true, false])(
     "apply_ai_tree_plan の委譲は有効な turn だけで書き込む（Stop: %s）",
     async (stop) => {
-      const h = treeFixture();
+      const h = delegatedFixture(tree);
       const writer = vi.fn(async () => JSON.stringify({ versions: [] }));
       h.backend.aiTreePlanApply = writer;
-      registerIpcRouter(
-        h.backend,
-        {},
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        h.owner,
-      );
       const started = h.run();
       const payload = {
         ...treePayload(await h.question),
