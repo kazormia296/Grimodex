@@ -52,7 +52,7 @@ type CompletedTurn = {
   assistantMessage?: ChatMessage;
   terminalWord?: FinalizingWord;
   closedWord?: ClosingWord;
-  mastraRun?: AgentRunTurnHooks;
+  mastra?: boolean;
 };
 
 function stoppedAgentMetadata(
@@ -296,7 +296,18 @@ export function createTurnRecovery(input: {
     agentRun,
   } = input;
   const persistCompletedTurn = async (turn: CompletedTurn): Promise<void> => {
-    const { terminalWord, closedWord, mastraRun } = turn;
+    const { terminalWord, closedWord } = turn;
+    const mastraRun =
+      AGENT_RUN_NOTIFY_ENABLED && turn.mastra && workspaceIdentity?.path
+        ? adoptTurnAgentRun({
+            mastra: true,
+            operationId: turnId,
+            projectId,
+            expectedWorkspacePath: workspaceIdentity.path,
+            chatSessionId: turn.sessionId,
+            assistantMessageId: input.assistantMessage.id,
+          })
+        : undefined;
     let mastraEnded = false;
     await runtime.persistCompletedTurn({
       turnId,
@@ -865,22 +876,11 @@ export function createTurnRecovery(input: {
               metadata,
             }
           : undefined;
-      const mastraRun =
-        AGENT_RUN_NOTIFY_ENABLED && turn.mastraWord && workspaceIdentity?.path
-          ? adoptTurnAgentRun({
-              mastra: true,
-              operationId: turnId,
-              projectId,
-              expectedWorkspacePath: workspaceIdentity.path,
-              chatSessionId: turn.sessionId,
-              assistantMessageId: input.assistantMessage.id,
-            })
-          : undefined;
       const word = turn.mastraWord ?? turn.terminalWord;
       return persistCompletedTurn({
         retry,
         sessionId: turn.sessionId,
-        mastraRun,
+        mastra: !!turn.mastraWord,
         ...(word &&
         isFinalizingWord(word) &&
         (savesAssistant || (!turn.mastraWord && word === "author_stop"))

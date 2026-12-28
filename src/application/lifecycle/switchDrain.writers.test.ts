@@ -16,7 +16,10 @@ import {
 } from "@/features/editor/pendingSynopsisSaves";
 import { createLoadedTimelapseDescriptor } from "@/features/editor/sceneEditorTransactionPipeline";
 import { readExternalFile } from "@/features/external-mount/api";
-import { forgetDiskContents } from "@/features/external-mount/diskContentBaseline";
+import {
+  forgetDiskContents,
+  rememberDiskContent,
+} from "@/features/external-mount/diskContentBaseline";
 import { useExternalRootStore } from "@/features/external-mount/externalRootStore";
 import { buildSourceUri } from "@/features/external-mount/sourceUri";
 import {
@@ -332,6 +335,7 @@ describe.each(["project-load", "workspace-open"] as const)("%s", (reason) => {
       content: afterJson,
     });
 
+    rememberDiskContent(scene.id, sourceUri, fileContent);
     scheduleWriteBack(scene.id, sourceUri, afterJson);
     expect(await readExternalFile(rootId, relPath)).toBe(`${beforeText}\n`);
     expect((await getNode(scene.id))?.sourceMtime).toBe(sourceMtime);

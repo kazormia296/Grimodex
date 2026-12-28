@@ -1212,6 +1212,7 @@ it("creates an event, updates it and sets its participants through approval gran
       fields: expect.arrayContaining([
         {
           field: "title",
+          owner: "ai",
           before: { kind: "text", text: initial.title },
           after: { kind: "text", text: edit.title },
         },

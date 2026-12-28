@@ -359,6 +359,8 @@ describe("境界（注入だけ・未配線）", () => {
       "mastraTurnReadBindings.ts": ["./mastra/agentRuntime.js"],
       // 回の登録は、曖昧な結果の理由の型だけを読む（下で型だけであることを固定する）。
       "mastraRunRegistry.ts": ["./mastra/agentAuditSink.js"],
+      // 段 5：送信の結果の型だけを読む（wire の型の import は型だけ。下の検査で固定）。
+      "mastraChatStream.ts": ["./mastra/agentWire.js"],
     };
     const found: Record<string, string[]> = {};
     for (const file of files) {

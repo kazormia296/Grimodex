@@ -20016,6 +20016,55 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn in_app_agent_cannot_clear_author_owned_primary() {
+        let db = test_db();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id, title) VALUES ('p1', 'Novel');
+                 INSERT INTO events (id, project_id, title, ordinal, kind, created_at, updated_at)
+                 VALUES ('author', 'p1', 'Event', 'a0', 'generic', datetime('now'), datetime('now'));",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        insert_legacy_codex_row(&db, "p1", "hero", "hero", None, None);
+        seed_mcp_event_authority(&db, "p1", "author", &["/primaryCodexId"]);
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "UPDATE events SET primary_codex_id = 'hero', start_time = 5,
+                     start_granularity = 'day' WHERE id = 'author';
+                 UPDATE narrative_field_authority SET owner_kind = 'human'
+                   WHERE entity_id = 'author' AND field_path = '/primaryCodexId';",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let error = agent_event_update_with_authority_impl(
+            &db,
+            serde_json::from_value(json!({
+                "projectId": "p1", "sessionId": "chat", "surface": "in-app-agent",
+                "eventId": "author", "baseVersion": 0, "primaryCodexId": "",
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "requestId": "chat-clear", "eventUid": "chat-change", "origin": "ai-apply",
+                "authorityRoute": "interactive-agent-command", "caller": "chat-tool-executor",
+                "controls": ["knowledge-write-policy", "stable-request-id", "agent-provenance",
+                    "field-authority", "typed-writer", "occ", "undo-journal", "change-event", "change-feed"],
+                "provenance": {"requestId": "chat-clear", "traceId": "chat-trace"},
+            }))
+            .unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("NEX_FIELD_AUTHORITY_DENIED"),
+            "{error}"
+        );
+        assert_eq!(event_primary_codex(&db, "author").as_deref(), Some("hero"));
+    }
+
+    #[test]
     fn event_update_legacy_date_repair_is_system_owned_and_excluded_from_approval() {
         let db = test_db();
         let project = insert_project(&db);

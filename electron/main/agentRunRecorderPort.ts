@@ -128,6 +128,7 @@ export type AgentRunResolution =
   | {
       readonly kind: "recorded";
       readonly runId: string;
+      readonly chatSessionId?: string;
       /** 解決した回と workspace が引き続き台帳更新を受け付けるか。 */
       isCurrent(): boolean;
       /**

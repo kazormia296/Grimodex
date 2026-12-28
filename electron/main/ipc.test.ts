@@ -2,7 +2,8 @@ import type {
   AgentAuthorityCapabilityGrant,
   LegacyRunRecording,
 } from "./ipc.js";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
+import { createServer } from "node:http";
 import { approvalFixture } from "./mastraApproval.testSupport.js";
 import {
   afterAll,
@@ -30,6 +31,7 @@ import StarterKit from "@tiptap/starter-kit";
 
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
 import { IPC, NAPI_COMMANDS, WireErrorValue } from "../shared/ipcContract.js";
+import { AI_REQUEST_STOPPED_BY_USER } from "../shared/aiRequestStop.js";
 import { wrapBackendForProductJourneyAi } from "./productJourneyAi.js";
 import {
   MAIN_EVENT_UPDATE_APPROVAL_SIDECAR,
@@ -1674,6 +1676,22 @@ describe("legacy の台帳更新", () => {
     ]);
   });
 
+  it("update_event は視点人物と場所の空文字を Native に渡し、欠落は拒む", async () => {
+    const refs = { primaryCodexId: "", locationCodexId: "" };
+    const modelInput = { eventId: "e", ...refs };
+    const f = fixture("update_event", modelInput, "agentEventUpdate");
+    const wire = { eventId: "e", baseVersion: 1 };
+    expect(await f.run(await f.send(), { ...wire, ...refs })).toMatchObject({
+      ok: true,
+    });
+    expect(f.native.mock.calls[0][0]).toMatchObject(refs);
+
+    const grant = await f.send();
+    expect(grant?.capability).toEqual(expect.any(String));
+    expect((await f.run(grant, wire)).ok).toBe(false);
+    expect(f.native).toHaveBeenCalledOnce();
+  });
+
   it.each([
     ["値を変えた", { precision: "approx" }, { precision: "exact" }],
     ["落とした", { precision: "approx" }, {}],
@@ -2564,6 +2582,7 @@ describe("承認の許可期限", () => {
         },
         {
           port,
+          acquireWait: () => () => undefined,
           onPending,
           setTimer: () => () => {},
           newId: () => interactionId,
@@ -2945,6 +2964,7 @@ describe("Agent approval capability exchange helpers", () => {
       },
       {
         port,
+        acquireWait: () => () => undefined,
         onPending,
         setTimer: () => () => {},
         newId: () => "approval-reissue",
@@ -3494,6 +3514,7 @@ describe("Agent approval capability exchange helpers", () => {
     const controller = new AbortController();
     const exchange = createAgentApprovalExchange({
       port,
+      acquireWait: () => () => undefined,
       isPolicyAllowed: () => true,
       inputDigest: (name, input) => agentToolInputDigest(name, input),
       readTarget: () => target,
@@ -3588,6 +3609,7 @@ describe("Agent approval capability exchange helpers", () => {
     ]);
     const secondExchange = createAgentApprovalExchange({
       port,
+      acquireWait: () => () => undefined,
       isPolicyAllowed: () => true,
       inputDigest: (name, input) => agentToolInputDigest(name, input),
       readTarget: () => target,
@@ -9437,6 +9459,136 @@ describe("NIR-1 router sender binding", () => {
     expect(JSON.stringify(envelope)).not.toContain("__grimodexDbResultKind");
   });
 
+  it("逐次経路は file 型 URL のある本文を Native に送らない", async () => {
+    let fetches = 0;
+    const server = createServer((_request, response) => {
+      fetches += 1;
+      response.end("fixture");
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const address = server.address();
+    if (!address || typeof address === "string")
+      throw new Error("server unavailable");
+    const nativeSend = vi.fn(async () => undefined);
+    registerIpcRouter(
+      {
+        getAiSettings: vi.fn(async () =>
+          JSON.stringify({ provider: "openai" }),
+        ),
+        sendChatMessageStream: nativeSend,
+      } as unknown as NapiBackendLike,
+      {},
+      { resolveApiKeyForRequest: vi.fn(() => "fixture") },
+      undefined,
+      { active: false },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { open: true, singleShotRoundTrip: vi.fn(runRoundTrip) } as never,
+    );
+
+    try {
+      const envelope = await invokeHandler()(
+        { sender: { id: 42 } },
+        "send_chat_message_stream",
+        {
+          streamId: "execution",
+          messages: [
+            {
+              role: "user",
+              content: "fixture",
+              parts: [
+                { type: "file", url: `http://127.0.0.1:${address.port}/file` },
+              ],
+            },
+          ],
+          auditContext: {
+            expectedWorkspacePath: "/workspace",
+            projectId: "project",
+            operationId: "operation",
+            executionId: "execution",
+            parentExecutionId: null,
+            pathId: "synopsis",
+          },
+        },
+      );
+
+      expect(envelope).toMatchObject({ ok: false });
+      expect(fetches).toBe(0);
+      expect(nativeSend).not.toHaveBeenCalled();
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      );
+    }
+  });
+
+  it.each([false, true])(
+    "逐次経路の門 %s に応じて Native へ送る",
+    async (open) => {
+      const nativeSend = vi.fn(async (_args: unknown) => undefined);
+      const roundTrip = vi.fn(
+        async (input: Parameters<typeof runRoundTrip>[0]) => {
+          const response = await input.send(input.request, {
+            signal: input.signal,
+          });
+          expect(response).toEqual({ blocks: [], stopReason: "end_turn" });
+        },
+      );
+      registerIpcRouter(
+        {
+          getAiSettings: vi.fn(async () =>
+            JSON.stringify({ provider: "openai" }),
+          ),
+          sendChatMessageStream: nativeSend,
+        } as unknown as NapiBackendLike,
+        {},
+        { resolveApiKeyForRequest: vi.fn(() => "fixture") },
+        undefined,
+        { active: false },
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { open, singleShotRoundTrip: roundTrip } as never,
+      );
+
+      const streamArgs = {
+        streamId: "execution",
+        messages: [{ role: "user", content: "fixture" }],
+        auditContext: {
+          expectedWorkspacePath: "/workspace",
+          projectId: "project",
+          operationId: "operation",
+          executionId: "execution",
+          parentExecutionId: null,
+          pathId: "synopsis",
+        },
+      };
+      const envelope = await invokeHandler()(
+        { sender: { id: 42 } },
+        "send_chat_message_stream",
+        streamArgs,
+      );
+
+      expect(envelope).toEqual({ ok: true, value: null });
+      expect(roundTrip).toHaveBeenCalledTimes(open ? 1 : 0);
+      expect(nativeSend).toHaveBeenCalledOnce();
+      expect(nativeSend.mock.calls[0]?.[0]).toEqual(streamArgs);
+    },
+  );
+
   describe("単発送信の 1 往復", () => {
     const args = {
       messages: [{ role: "user", content: "fixture" }],
@@ -9628,6 +9780,39 @@ describe("NIR-1 router sender binding", () => {
       expect(audit).not.toHaveBeenCalled();
     });
 
+    it("不正な message を Native へ送信しない", async () => {
+      let requests = 0;
+      const server = createServer((_request, response) => {
+        requests++;
+        response.end("not reached");
+      });
+      server.listen(0);
+      await once(server, "listening");
+      const address = server.address();
+      expect(address && typeof address !== "string").toBe(true);
+      const url = `http://127.0.0.1:${(address as { port: number }).port}/`;
+      const { invoke, send, run } = setup(true);
+      try {
+        for (const content of [
+          [{ type: "image", image: url }],
+          [{ type: "file", data: url, mediaType: "image/png" }],
+        ]) {
+          const result = await invoke({
+            ...args,
+            messages: [{ role: "user", content }],
+          });
+          expect(result).toMatchObject({ ok: false });
+        }
+        expect(send).not.toHaveBeenCalled();
+        expect(run).not.toHaveBeenCalled();
+        expect(requests).toBe(0);
+      } finally {
+        const closed = once(server, "close");
+        server.close();
+        await closed;
+      }
+    });
+
     it.each(["narrative_observation_extract", "narrative_event_synthesize"])(
       "%s は Mastra を通って一度だけ送る",
       async (pathId) => {
@@ -9723,6 +9908,204 @@ describe("NIR-1 router sender binding", () => {
       expect(run).not.toHaveBeenCalled();
       expect(send).not.toHaveBeenCalled();
     });
+
+    it("本文の型を確認し、余分な key を拒む", async () => {
+      const invalid = setup(true);
+      expect(
+        await invalid.invoke({
+          ...args,
+          messages: [{ role: "user", content: [] }],
+        }),
+      ).toMatchObject({ ok: false });
+      expect(invalid.run).not.toHaveBeenCalled();
+
+      const extraKey = setup(true);
+      expect(
+        await extraKey.invoke({
+          ...args,
+          messages: [{ role: "user", content: "text", parts: [] }],
+        }),
+      ).toMatchObject({ ok: false });
+      expect(extraKey.run).not.toHaveBeenCalled();
+      expect(extraKey.send).not.toHaveBeenCalled();
+    });
+
+    it("単発で file 型 URL のある本文を処理しない", async () => {
+      let fetches = 0;
+      const server = createServer((_request, response) => {
+        fetches += 1;
+        response.end("fixture");
+      });
+      await new Promise<void>((resolve) =>
+        server.listen(0, "127.0.0.1", resolve),
+      );
+      const address = server.address();
+      if (!address || typeof address === "string")
+        throw new Error("server unavailable");
+      const fixture = setup(true);
+      try {
+        const result = await fixture.invoke({
+          ...args,
+          messages: [
+            {
+              role: "user",
+              content: "text",
+              parts: [
+                { type: "file", url: `http://127.0.0.1:${address.port}/file` },
+              ],
+            },
+          ],
+        });
+        expect(result).toMatchObject({ ok: false });
+        expect(fetches).toBe(0);
+        expect(fixture.run).not.toHaveBeenCalled();
+        expect(fixture.send).not.toHaveBeenCalled();
+      } finally {
+        await new Promise<void>((resolve, reject) =>
+          server.close((error) => (error ? reject(error) : resolve())),
+        );
+      }
+    });
+  });
+
+  it("send_agent_message は開閉で送信先を選ぶ", async () => {
+    const settings = { provider: "openai", model: "fixture-model" };
+    const response = {
+      blocks: [{ type: "text", content: "answer" }],
+      stopReason: "end_turn",
+    };
+    const sendAgentMessage = vi
+      .fn<NonNullable<NapiBackendLike["sendAgentMessage"]>>()
+      .mockResolvedValue(JSON.stringify(response));
+    const gate = vi
+      .spyOn(mastraGate, "openMastraAgentTurnGate")
+      .mockReturnValueOnce(true)
+      .mockReturnValue(false);
+    const load = vi
+      .spyOn(mastraLoader, "loadMastraRoundTrip")
+      .mockReturnValue(runRoundTrip);
+    registerIpcRouter(
+      {
+        getAiSettings: async () => JSON.stringify(settings),
+        sendAgentMessage,
+      } as unknown as NapiBackendLike,
+      {},
+      { resolveApiKeyForRequest: () => "fixture" },
+    );
+    const request = {
+      messages: [
+        { role: "user", content: "context" },
+        {
+          role: "assistant",
+          content: "Searching.",
+          toolUses: [{ id: "call", name: "search_codex", input: {} }],
+        },
+        {
+          role: "tool_result",
+          toolUseId: "call",
+          content: "found",
+          isError: false,
+        },
+      ],
+      tools: [],
+      thinking: { type: "enabled", budget_tokens: 1024 },
+      provider: "openai",
+      model: "fixture-model",
+      auditContext: {
+        expectedWorkspacePath: "/workspace",
+        projectId: "project",
+        operationId: "operation",
+        executionId: "execution",
+        parentExecutionId: null,
+        pathId: "context_creator",
+      },
+    };
+    const invoke = invokeHandler();
+    const event = { sender: { id: 42 } };
+    expect(await invoke(event, "send_agent_message", request)).toMatchObject({
+      ok: true,
+      value: response,
+    });
+    expect(load).toHaveBeenCalledExactlyOnceWith(true);
+    expect(sendAgentMessage).toHaveBeenCalledOnce();
+    expect(sendAgentMessage.mock.calls[0]?.[0]).toMatchObject({
+      messages: request.messages,
+    });
+    gate.mockReturnValue(false);
+    registerIpcRouter(
+      {
+        getAiSettings: async () => JSON.stringify(settings),
+        sendAgentMessage,
+      } as unknown as NapiBackendLike,
+      {},
+      { resolveApiKeyForRequest: () => "fixture" },
+    );
+    const closedRequest = {
+      ...request,
+      messages: [{ role: "user", content: "closed" }],
+    };
+    expect(
+      await invokeHandler()(event, "send_agent_message", closedRequest),
+    ).toMatchObject({
+      ok: true,
+      value: response,
+    });
+    expect(load).toHaveBeenCalledOnce();
+    expect(sendAgentMessage.mock.calls[1]?.[0]).toBe(closedRequest);
+  });
+
+  it("IPC 経由の停止要求が実行中の送信へ届く", async () => {
+    const settings = { provider: "openai", model: "fixture-model" };
+    let signal: AbortSignal | undefined;
+    const run = vi.fn<typeof runRoundTrip>(({ signal: current }) => {
+      signal = current;
+      return new Promise((_, reject) =>
+        current.addEventListener("abort", () => reject(current.reason), {
+          once: true,
+        }),
+      );
+    });
+    vi.spyOn(mastraGate, "openMastraAgentTurnGate").mockReturnValue(true);
+    vi.spyOn(mastraLoader, "loadMastraRoundTrip").mockReturnValue(run);
+    const abortChatStream = vi.fn(async () => true);
+    const sendAgentMessage = vi.fn(async () => "{}");
+    registerIpcRouter(
+      {
+        getAiSettings: async () => JSON.stringify(settings),
+        sendAgentMessage,
+        abortChatStream,
+      } as unknown as NapiBackendLike,
+      {},
+      { resolveApiKeyForRequest: () => "fixture" },
+    );
+    const request = {
+      messages: [{ role: "user", content: "context" }],
+      tools: [],
+      provider: "openai",
+      model: "fixture-model",
+      auditContext: {
+        expectedWorkspacePath: "/workspace",
+        projectId: "project",
+        operationId: "operation",
+        executionId: "execution",
+        parentExecutionId: null,
+        pathId: "context_creator",
+      },
+    };
+    const invoke = invokeHandler();
+    const event = { sender: { id: 42 } };
+    const pending = invoke(event, "send_agent_message", request);
+    await vi.waitFor(() => expect(signal).toBeDefined());
+    expect(
+      await invoke(event, "abort_chat_stream", { streamId: "execution" }),
+    ).toMatchObject({ ok: true });
+    await expect(pending).resolves.toEqual({
+      ok: false,
+      error: AI_REQUEST_STOPPED_BY_USER,
+    });
+    expect(signal?.aborted).toBe(true);
+    expect(sendAgentMessage).not.toHaveBeenCalled();
+    expect(abortChatStream).toHaveBeenCalledWith("execution");
   });
 
   describe("接続テストの単発送信", () => {
@@ -11632,12 +12015,13 @@ describe("Mastra の委譲（Stop の確認）", () => {
       run,
       stop,
       context,
+      owner,
       question: delivery.promise,
     };
   }
 
   async function delegatedTree() {
-    const h = treeFixture();
+    const h = delegatedFixture(tree);
     const writer = vi.fn(async () => JSON.stringify({ versions: [] }));
     h.backend.aiTreePlanApply = writer;
     registerIpcRouter(
