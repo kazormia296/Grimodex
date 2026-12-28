@@ -37,6 +37,7 @@ import {
 } from "./agentToolAdapter.js";
 import { deriveAgentMaxSteps } from "./agentLoopRules.js";
 import { createRoundTripContextModel } from "./roundTripContextModel.js";
+import { toSdkMessages } from "./toSdkMessages.js";
 import {
   AGENT_CALL_OPTIONS,
   AGENT_NO_RETRY_CONFIG,
@@ -471,7 +472,7 @@ export async function runRoundTrip(
     new Map(),
   );
   signal.throwIfAborted();
-  const messages = structuredClone(request.messages);
+  const messages = toSdkMessages(request.messages);
   const options = { ...AGENT_CALL_OPTIONS, maxSteps: 1, abortSignal: signal };
   try {
     if (input.mode === "stream") {

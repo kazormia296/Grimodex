@@ -11,6 +11,7 @@ import {
 } from "@/lib/editorAnalysisScheduler";
 import { isIpcLifecycleCancellation } from "@/lib/tauri";
 import {
+  getCurrentWorkspaceIdentity,
   isCurrentWorkspaceIdentity,
   type WorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
@@ -39,6 +40,24 @@ const MAX_MATCHER_PASSES = 3;
 const CANCELLED_ATTEMPTS = 3;
 const failedScenes = new Set<string>();
 let running: ReturnType<typeof startOwnedRescan> | undefined;
+let reservation: AbortController | undefined;
+
+/** 走査中も予約は別に持ち、最後の項目読取りに間に合わなかった分を補う。 */
+export function scheduleMentionBackfillAfterCreate(projectId: string): void {
+  const workspace = getCurrentWorkspaceIdentity();
+  if (!workspace || projectId !== getCurrentProjectId()) return;
+  reservation?.abort();
+  const { controller } = startOwnedRescan(projectId, async ({ signal }) => {
+    await waitForTurn(signal, (finish) => {
+      const timer = setTimeout(finish, 2500);
+      return () => clearTimeout(timer);
+    });
+    if (running) await waitForScan(signal, running.promise);
+    if (reservation === controller) reservation = undefined;
+    if (!signal.aborted) void ensureMentionBackfillOnOpen(projectId, workspace);
+  });
+  reservation = controller;
+}
 
 function failureKey(
   owner: RescanOwner,
@@ -58,15 +77,26 @@ function hasDirtyDocuments(): boolean {
   return useEditorSessionStore.getState().dirtyDocumentIds.size !== 0;
 }
 
-function waitForEditorTurn(signal: AbortSignal): Promise<void> {
+// 静止と走査が同じ signal を購読するので、各待ちが自分の購読だけを外す。
+function waitForTurn(
+  signal: AbortSignal,
+  start: (finish: () => void) => (() => void) | void,
+): Promise<void> {
   return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
     const finish = () => {
-      unsubscribeDirty();
-      unsubscribeLease();
       signal.removeEventListener("abort", finish);
-      cancelEditorAnalysisTask(EDITOR_TASK_KEY);
+      cleanup?.();
       resolve();
     };
+    const cleanup = start(finish);
+    signal.addEventListener("abort", finish);
+  });
+}
+
+function waitForEditorTurn(signal: AbortSignal): Promise<void> {
+  if (!canScheduleQuiescenceMutation()) return Promise.resolve();
+  return waitForTurn(signal, (finish) => {
     const schedule = () => {
       if (hasDirtyDocuments()) return;
       scheduleEditorAnalysisTask({
@@ -85,9 +115,18 @@ function waitForEditorTurn(signal: AbortSignal): Promise<void> {
     const unsubscribeLease = subscribeQuiescenceLease((change) => {
       if (change.active) finish();
     });
-    signal.addEventListener("abort", finish, { once: true });
-    if (signal.aborted || !canScheduleQuiescenceMutation()) finish();
-    else schedule();
+    schedule();
+    return () => {
+      unsubscribeDirty();
+      unsubscribeLease();
+      cancelEditorAnalysisTask(EDITOR_TASK_KEY);
+    };
+  });
+}
+
+function waitForScan(signal: AbortSignal, pending: Promise<void>) {
+  return waitForTurn(signal, (finish) => {
+    void pending.then(finish);
   });
 }
 
@@ -97,14 +136,7 @@ async function waitForExplicitRescan(
   while (stillOwnsRescan(owner)) {
     const { generation, pending } = explicitRescanState();
     if (!pending) return generation;
-    await new Promise<void>((resolve) => {
-      const finish = () => {
-        owner.signal.removeEventListener("abort", finish);
-        resolve();
-      };
-      owner.signal.addEventListener("abort", finish, { once: true });
-      void pending.then(finish);
-    });
+    await waitForScan(owner.signal, pending);
   }
 }
 
@@ -118,9 +150,9 @@ async function runBackfill(owner: RescanOwner): Promise<void> {
       if (!isCurrent())
         throw new Error("自動走査の持ち主か項目の組が変わりました");
     };
-    const entries = await withRescanAdmission(owner, () =>
-      listCodexMatchTargets(owner.projectId),
-    );
+    const readEntries = () =>
+      withRescanAdmission(owner, () => listCodexMatchTargets(owner.projectId));
+    const entries = await readEntries();
     if (!isCurrent()) continue;
     if (!entries?.length) return;
     const fingerprint = await matcherHash(entries);
@@ -204,16 +236,14 @@ async function runBackfill(owner: RescanOwner): Promise<void> {
     await writeBatch();
     if (!stillOwnsRescan(owner)) return;
     if (!isCurrent()) continue;
-    const latest = await withRescanAdmission(owner, () =>
-      listCodexMatchTargets(owner.projectId),
-    );
+    const latest = await readEntries();
     if (!latest) return;
     const latestFingerprint = await matcherHash(latest);
     if (isCurrent() && latestFingerprint === fingerprint) return;
   }
 }
 
-/** 主窓で本文入力の準備を待った後、開いている作品の不足分を補う。 */
+/** 主窓の入力準備後、または項目を作成した窓で、開いている作品の不足分を補う。 */
 export function ensureMentionBackfillOnOpen(
   projectId: string,
   workspace: WorkspaceIdentity,
@@ -229,20 +259,14 @@ export function ensureMentionBackfillOnOpen(
   const previous = running;
   if (previous && stillOwnsRescan(previous.owner)) return previous.promise;
   previous?.controller.abort();
-  const run = startOwnedRescan(
+  running = startOwnedRescan(
     projectId,
-    async (owner) => {
-      // 前の持ち主が使った待ちと実行中の場面が終わってから、新しい持ち主が始める。
-      await previous?.promise;
-      await runBackfill(owner);
+    runBackfill,
+    previous?.promise,
+    (owner) => {
+      if (running?.owner === owner) running = undefined;
     },
     signal,
   );
-  const promise = run.promise
-    .catch(() => {})
-    .finally(() => {
-      if (running?.promise === promise) running = undefined;
-    });
-  running = { ...run, promise };
-  return promise;
+  return running.promise;
 }
