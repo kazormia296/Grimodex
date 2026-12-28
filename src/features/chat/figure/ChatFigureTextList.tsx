@@ -34,9 +34,10 @@ export function ChatFigureTextList({
       <ul>
         {figure.edges.map((edge, index) => (
           <li key={`${edge.from}-${edge.to}-${index}`}>
-            {nameFor(figure.nodes.find((node) => node.key === edge.from)!)} —{" "}
-            {edge.label} —{" "}
-            {nameFor(figure.nodes.find((node) => node.key === edge.to)!)}:{" "}
+            {nameFor(figure.nodes.find((node) => node.key === edge.from)!)}
+            {edge.direction === "forward" ? " → " : " — "}
+            {nameFor(figure.nodes.find((node) => node.key === edge.to)!)}
+            {edge.label && `: ${edge.label}`}:{" "}
             {registered[index] === true
               ? t("chatFigure.registered")
               : t("chatFigure.aiRead")}

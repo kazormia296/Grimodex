@@ -94,12 +94,7 @@ self.onmessage = (event: MessageEvent<WorkerInMessage>) => {
       .strength((l) => l.strength ?? 0.3)
       .distance(240);
 
-    let randomState = options.randomSeed >>> 0;
     const simulation = forceSimulation(simNodes)
-      .randomSource(() => {
-        randomState = (Math.imul(1664525, randomState) + 1013904223) >>> 0;
-        return randomState / 0x1_0000_0000;
-      })
       .force("link", linkForce)
       .force("charge", forceManyBody().strength(-300))
       .force("center", forceCenter(options.width / 2, options.height / 2))
