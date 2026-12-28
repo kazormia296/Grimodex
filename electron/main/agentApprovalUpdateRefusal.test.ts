@@ -104,6 +104,7 @@ async function setup(preview: unknown, saved = false) {
   ];
   const exchange = createAgentApprovalExchange({
     port,
+    acquireWait: () => () => undefined,
     isPolicyAllowed: () => true,
     inputDigest: agentToolInputDigest,
     readTarget: createAgentApprovalTargetReader({

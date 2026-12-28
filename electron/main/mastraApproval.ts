@@ -3,6 +3,7 @@ import {
   AGENT_APPROVAL_FIXED_TEXT_LOCALES,
   AGENT_RUN_FIXED_TEXT_LOCALES,
 } from "../shared/agentRunFixedTextLocales.js";
+import { AGENT_APPROVAL_LIMIT_TEXT } from "../shared/agentApprovalChannel.js";
 import type { AgentApprovalBeginResult } from "../shared/agentApprovalWire.js";
 import { buildAgentApprovalCard } from "./agentApprovalCardDispatch.js";
 import { AGENT_APPROVAL_OBSERVE_BUDGET_MS } from "./agentApprovalLegacyHold.js";
@@ -18,7 +19,7 @@ import type { ProductAgentRunRecording } from "./agentRunRecordingFactory.js";
 export interface MastraApprovalPorts {
   runs: Pick<
     ReturnType<typeof createAgentApprovalRuns>,
-    "holdForMain" | "beginFromMain" | "opened" | "close"
+    "holdForMain" | "beginFromMain" | "opened" | "close" | "acquireWait"
   >;
   waits: Pick<ReturnType<typeof createAgentApprovalWaits>, "register">;
   recorder: ProductAgentRunRecording["approvalRecorder"];
@@ -66,6 +67,7 @@ export function createMastraApproval(
     if (run.kind !== "recorded") return;
     const exchange = createMainAgentApprovalExchange(owner, {
       port: recorder,
+      acquireWait: runs.acquireWait,
       buildCard: buildAgentApprovalCard,
       newId: randomUUID,
       setTimer(ms, expire) {
@@ -168,6 +170,8 @@ export function mastraApprovalText(
   if (!result) return gate.notOpened;
   if (result.kind === "rejected") return fixed.rejected;
   if (result.kind === "refused") {
+    if (result.reason === "too_many_approvals")
+      return AGENT_APPROVAL_LIMIT_TEXT;
     if (result.reason === "request_too_large") return gate.tooLarge;
     if (result.reason !== "policy" && result.reason !== "input_unsupported")
       return gate.notOpened;
