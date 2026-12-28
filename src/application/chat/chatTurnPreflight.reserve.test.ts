@@ -228,6 +228,9 @@ describe("図の履歴の控え（chatTurnPreflight）", () => {
       });
       const snapshot = result?.preparationSnapshot?.value;
       expect(snapshot).toBeDefined();
+      if (kind === "対象" || kind === "新規会話")
+        expect(snapshot).toHaveProperty("showFigureAvailable", true);
+      else expect(snapshot).not.toHaveProperty("showFigureAvailable", true);
       if (kind === "対象") {
         expect(snapshot).toHaveProperty("figureHistory", {
           sessionId: reply.sessionId,

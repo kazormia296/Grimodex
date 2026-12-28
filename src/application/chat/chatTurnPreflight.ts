@@ -602,13 +602,15 @@ export function createChatTurnPreflight(
           !publicWebSearchPath &&
           useAgentPath &&
           agentModeForThisSend &&
-          activeSessionId &&
           turnAgentToolsSnapshot.some(({ name }) => name === SHOW_FIGURE)
         ) {
-          snapshotInput.figureHistory = captureFigureHistory(
-            activeSessionId,
-            initialMessages,
-          );
+          snapshotInput.showFigureAvailable = true;
+          if (activeSessionId) {
+            snapshotInput.figureHistory = captureFigureHistory(
+              activeSessionId,
+              initialMessages,
+            );
+          }
         }
         const preparationSnapshot =
           captureChatContextPreparationSnapshot(snapshotInput);

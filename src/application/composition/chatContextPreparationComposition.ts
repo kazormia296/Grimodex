@@ -557,6 +557,7 @@ async function prepareCapturedScene(
   input: ChatContextPreparationInput,
   captured: CapturedSceneContext,
   authority: ChatContextPreparationAuthority,
+  renderPrompt: typeof buildSystemPrompt,
   exposure?: TrackedInjection,
 ): Promise<PreparedChatContext> {
   const sceneId = input.effectiveSceneId;
@@ -630,9 +631,7 @@ async function prepareCapturedScene(
     request,
     {
       scene: createDefaultContextPlannerDeps({
-        ...(AGENT_RUN_NOTIFY_ENABLED && exposure
-          ? { renderPrompt: exposure.renderPrompt }
-          : {}),
+        renderPrompt,
         collectRequiredSceneContext: (sourceRequest) =>
           collectSceneContext(
             sourceRequest,
@@ -659,6 +658,7 @@ async function prepareCapturedNonScene(
   input: ChatContextPreparationInput,
   captured: CapturedNonSceneContext,
   authority: ChatContextPreparationAuthority,
+  renderPrompt: typeof buildSystemPrompt,
   exposure?: TrackedInjection,
 ): Promise<PreparedChatContext> {
   await assertSessionProject(input);
@@ -707,9 +707,7 @@ async function prepareCapturedNonScene(
     {
       nonScene: createNonSceneContextPlannerDeps({
         ensureTokenizer,
-        renderPrompt:
-          (AGENT_RUN_NOTIFY_ENABLED && exposure?.renderPrompt) ||
-          buildSystemPrompt,
+        renderPrompt,
         source: createProductionNonSceneSourceDeps(
           request,
           captured.temporalResolution,
@@ -1692,6 +1690,7 @@ function snapshotInput(
 ): ChatContextPreparationSnapshotInput {
   return {
     privacy: input.privacy,
+    showFigureAvailable: input.showFigureAvailable,
     projectId: input.projectId,
     effectiveSceneId: input.effectiveSceneId,
     activeSceneId: input.activeSceneId,
@@ -2085,18 +2084,29 @@ function prepareCaptured(
     AGENT_RUN_NOTIFY_ENABLED && input.purpose === "send"
       ? trackInjection()
       : undefined;
+  const render = exposure?.renderPrompt ?? buildSystemPrompt;
+  const renderPrompt: typeof buildSystemPrompt =
+    CHAT_FIGURES_OPEN &&
+    captured.input.showFigureAvailable &&
+    input.purpose === "send" &&
+    input.agentToolsAvailable &&
+    canShowFigure(input.route?.provider, input.route?.toolProtocol)
+      ? (args) => render({ ...args, showFigureAvailable: true })
+      : render;
   const prepared =
     captured.kind === "scene"
       ? prepareCapturedScene(
           input,
           captured.captured,
           captured.authority,
+          renderPrompt,
           exposure,
         )
       : prepareCapturedNonScene(
           input,
           captured.captured,
           captured.authority,
+          renderPrompt,
           exposure,
         );
   if (AGENT_RUN_NOTIFY_ENABLED && exposure) {

@@ -47,6 +47,8 @@ export interface ChatContextPreparationInput {
   sessionId: string | null;
   effectiveSceneId: string | null;
   figureResumeAnchor?: ResumeAnchor;
+  /** 今回の送信先に渡す道具に show_figure がある。 */
+  showFigureAvailable?: boolean;
   activeSceneId: string;
   activeProjectId: string | null;
   chatScope: ChatScope;
@@ -80,6 +82,7 @@ export interface ChatContextPreparationInput {
 export type ChatContextPreparationSnapshotInput = Pick<
   ChatContextPreparationInput,
   | "privacy"
+  | "showFigureAvailable"
   | "projectId"
   | "effectiveSceneId"
   | "activeSceneId"

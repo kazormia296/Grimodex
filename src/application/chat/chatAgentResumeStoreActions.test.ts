@@ -2744,6 +2744,25 @@ function nonSceneClaim(activeSceneId: string | null = "origin", batch = false) {
   );
 }
 
+it.each([true, false])(
+  "再開用の道具に合わせて図の指示を選ぶ（定義あり: %s）",
+  async (available) => {
+    mocks.figures = true;
+    const { resume, chat } = await setup();
+    chat.setState({
+      sessionAgentToolsSnapshot: [
+        {
+          name: available ? "show_figure" : "get_scene",
+          description: "道具",
+          inputSchema: { type: "object", properties: {}, required: [] },
+        },
+      ],
+    });
+    await resume!();
+    expect(mocks.prepare.mock.calls[0][0].showFigureAvailable).toBe(available);
+  },
+);
+
 it("対象なしの再開では図にも控えの場面と最後の状態の判定を渡す", async () => {
   mocks.figures = true;
   nonSceneClaim();
