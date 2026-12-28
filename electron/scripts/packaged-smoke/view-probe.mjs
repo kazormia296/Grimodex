@@ -44,7 +44,7 @@ export function viewPassed({ view, viewNetwork } = {}) {
 }
 
 // 以下の関数は CDP で親と子のそれぞれの main world で実行する。
-function mountView(base) {
+export function mountView(base) {
   if (!window.grimodex || location.host !== "bundle")
     throw new Error("本体の橋を確認できない");
   const html = `<meta http-equiv="refresh" content="0;url=${base}/refresh">
@@ -64,32 +64,57 @@ function mountView(base) {
   frame.id = "view-probe";
   frame.sandbox = "allow-scripts";
   frame.src = "app://view/";
+  // 本体の下に画面外の枠を作らず、ResizeObserver が動く表示領域で測る。
+  frame.style.cssText = "position:fixed;top:0;left:0";
   const signals = new Set();
+  const invalidSignalShapes = [];
   let invalidSignals = 0;
+  let renderSent = false;
+  let received = 0;
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(
-      () => reject(new Error("app://view render timeout")),
-      5000,
-    );
+    const timer = setTimeout(() => {
+      const detail = JSON.stringify(invalidSignalShapes);
+      reject(new Error(`app://view render timeout: ${detail}`));
+    }, 5000);
     function receive(event) {
       if (event.source !== frame.contentWindow) return;
+      received++;
       const d = event.data;
+      const record = d !== null && typeof d === "object" && !Array.isArray(d);
+      const keys = record ? Object.keys(d) : [];
       if (
+        !renderSent ||
         event.origin !== "null" ||
-        !d ||
-        Object.keys(d).length !== 2 ||
+        keys.length !== 2 ||
+        !keys.includes("type") ||
         !(
           (d.type === "height" &&
+            keys.includes("height") &&
             Number.isInteger(d.height) &&
-            d.height > 0 &&
+            (d.height > 0 || (received === 1 && d.height === 0)) &&
             d.height <= 600) ||
-          (d.type === "open-link" && d.url === `${base}/link`) ||
-          (d.type === "open-ref" && d.ref === "scene:1")
+          (d.type === "open-link" &&
+            keys.includes("url") &&
+            d.url === `${base}/link`) ||
+          (d.type === "open-ref" && keys.includes("ref") && d.ref === "scene:1")
         )
       ) {
         invalidSignals++;
+        if (invalidSignalShapes.length < 8) {
+          const name = (value) =>
+            typeof value === "string" && /^[\w.-]{1,40}$/.test(value)
+              ? value
+              : "<other>";
+          let type = typeof d;
+          if (record) type = name(d.type);
+          else if (d === null) type = "null";
+          else if (Array.isArray(d)) type = "array";
+          invalidSignalShapes.push({ type, keys: keys.slice(0, 8).map(name) });
+        }
         return;
       }
+      // 初回の計測はレイアウト前なら 0。描画完了には正の高さを必ず待つ。
+      if (d.type === "height" && d.height === 0) return;
       signals.add(d.type);
       if (d.type === "height") {
         clearTimeout(timer);
@@ -102,11 +127,18 @@ function mountView(base) {
       window.removeEventListener("message", receive);
       frame.remove();
       delete window.finishViewProbe;
-      return { signals: [...signals].sort(), invalidSignals };
+      return {
+        signals: [...signals].sort(),
+        invalidSignals,
+        ...(invalidSignals ? { invalidSignalShapes } : {}),
+      };
     };
     frame.addEventListener(
       "load",
-      () => frame.contentWindow.postMessage({ type: "render", html }, "*"),
+      () => {
+        frame.contentWindow.postMessage({ type: "render", html }, "*");
+        renderSent = true;
+      },
       { once: true },
     );
     document.body.append(frame);
