@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import { once } from "node:events";
+import { createServer } from "node:http";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { singleShotAgentBackend } from "./mastraSingleShot.js";
@@ -159,24 +161,36 @@ describe("single-shot send_agent_message", () => {
   });
 
   it("rejects an unapproved part before the single-shot Native send", async () => {
+    let requests = 0;
+    const server = createServer((_request, response) => {
+      requests++;
+      response.end("not reached");
+    });
+    server.listen(0);
+    await once(server, "listening");
+    const address = server.address();
+    expect(address && typeof address !== "string").toBe(true);
+    const url = `http://127.0.0.1:${(address as { port: number }).port}/`;
     const send = vi.fn(async () => wire);
     const request = {
       ...args,
-      messages: [
-        {
-          role: "assistant",
-          content: [{ type: "file", url: "http://127.0.0.1/" }],
-        },
-      ],
+      messages: [{ role: "assistant", content: [{ type: "file", url }] }],
     } as unknown as typeof args;
-    await expect(
-      singleShotAgentBackend(
-        backend(send),
-        true,
-        runRoundTrip,
-      ).sendAgentMessage?.(request, { provider: "provider-a" }, "key"),
-    ).rejects.toThrow("failed to deserialize args");
-    expect(send).not.toHaveBeenCalled();
+    try {
+      await expect(
+        singleShotAgentBackend(
+          backend(send),
+          true,
+          runRoundTrip,
+        ).sendAgentMessage?.(request, { provider: "provider-a" }, "key"),
+      ).rejects.toThrow("failed to deserialize args");
+      expect(send).not.toHaveBeenCalled();
+      expect(requests).toBe(0);
+    } finally {
+      const closed = once(server, "close");
+      server.close();
+      await closed;
+    }
   });
 
   it("aborts the round trip before it can dispatch another Native request", async () => {

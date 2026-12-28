@@ -2,7 +2,8 @@ import type {
   AgentAuthorityCapabilityGrant,
   LegacyRunRecording,
 } from "./ipc.js";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
+import { createServer } from "node:http";
 import { approvalFixture } from "./mastraApproval.testSupport.js";
 import {
   afterAll,
@@ -9625,6 +9626,34 @@ describe("NIR-1 router sender binding", () => {
       });
       expect(input.request.auditContext).toBe(data.auditContext);
       expect(audit).not.toHaveBeenCalled();
+    });
+
+    it("不正な message を Native へ送信しない", async () => {
+      let requests = 0;
+      const server = createServer((_request, response) => {
+        requests++;
+        response.end("not reached");
+      });
+      server.listen(0);
+      await once(server, "listening");
+      const address = server.address();
+      expect(address && typeof address !== "string").toBe(true);
+      const url = `http://127.0.0.1:${(address as { port: number }).port}/`;
+      const { invoke, send, run } = setup(true);
+      try {
+        const result = await invoke({
+          ...args,
+          messages: [{ role: "assistant", content: [{ type: "file", url }] }],
+        });
+        expect(result).toMatchObject({ ok: false });
+        expect(send).not.toHaveBeenCalled();
+        expect(run).not.toHaveBeenCalled();
+        expect(requests).toBe(0);
+      } finally {
+        const closed = once(server, "close");
+        server.close();
+        await closed;
+      }
     });
 
     it.each(["narrative_observation_extract", "narrative_event_synthesize"])(
