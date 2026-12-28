@@ -1,10 +1,30 @@
 import fs from "node:fs";
 import path from "node:path";
-import ts from "typescript";
-import { describe, expect, it } from "vitest";
-import { createRoundTripStreamTap } from "./roundTripStreamTap.js";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { NapiBackendLike } from "../shared/ipcContract.js";
+import { streamShotBackend } from "./mastraSingleShot.js";
+import {
+  createRoundTripStreamTap,
+  mainRoundTripStreamTap,
+  observeMainBackendEvent,
+} from "./roundTripStreamTap.js";
 
-const root = path.resolve(import.meta.dirname, "../..");
+const { windows } = vi.hoisted(() => ({
+  windows: [] as {
+    webContents: { send: ReturnType<typeof vi.fn> };
+    isDestroyed: () => boolean;
+  }[],
+}));
+vi.mock("electron", () => ({
+  ipcMain: { on: vi.fn() },
+  BrowserWindow: { getAllWindows: () => windows },
+}));
+const { registerEventBus } = await import("./events.js");
+
+beforeEach(() => {
+  windows.length = 0;
+  mainRoundTripStreamTap.clear();
+});
 
 describe("round trip stream tap", () => {
   it("dispatches matching stream events in arrival order and keeps streams separate", () => {
@@ -86,39 +106,92 @@ describe("round trip stream tap", () => {
     expect(tap.size()).toBe(0);
   });
 
-  it("does not reference the module from product files", () => {
-    const references: string[] = [];
-    const moduleName = "roundTripStreamTap";
-    function referencesTap(source: string): boolean {
-      return (
-        source.includes(moduleName) &&
-        ts
-          .preProcessFile(source, true, true)
-          .importedFiles.some(({ fileName }) => fileName.includes(moduleName))
-      );
-    }
-    function scan(dir: string): void {
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        const file = path.join(dir, entry.name);
-        if (entry.isDirectory()) {
-          if (entry.name !== "node_modules" && entry.name !== "target")
-            scan(file);
-        } else if (
-          /\.(?:ts|tsx|mts|cts)$/.test(file) &&
-          !/\.(?:test|spec|stories)\.tsx?$|\.d\.ts$/.test(file) &&
-          referencesTap(fs.readFileSync(file, "utf8"))
-        ) {
-          references.push(path.relative(root, file));
-        }
-      }
-    }
-    for (const dir of [
-      "electron/main",
-      "electron/shared",
-      "electron/preload",
-      "src",
-    ])
-      scan(path.join(root, dir));
-    expect(references).toEqual([]);
+  it("Native の事象が observer を通って窓と tap に届く", async () => {
+    const indexSource = fs.readFileSync(
+      path.join(import.meta.dirname, "index.ts"),
+      "utf8",
+    );
+    expect(indexSource).toMatch(
+      /^\s*observeMainBackendEvent\(channel, payload\);$/m,
+    );
+
+    const window = {
+      isDestroyed: () => false,
+      webContents: { send: vi.fn() },
+    };
+    windows.push(window);
+    let nativeObserver:
+      | ((channel: string, payload: unknown) => void)
+      | undefined;
+    const native = vi.fn(async () => {
+      nativeObserver?.("chat:stream-chunk", {
+        streamId: "stream-1",
+        delta: "a",
+      });
+      nativeObserver?.("chat:stream-done", { streamId: "stream-1" });
+      nativeObserver?.("chat:stream-error", {
+        streamId: "stream-1",
+        message: "e",
+      });
+    });
+    const backend = {
+      sendChatMessageStream: native,
+      onEvent: (observer: typeof nativeObserver) => {
+        nativeObserver = observer;
+      },
+    } as unknown as NapiBackendLike;
+    registerEventBus(backend, observeMainBackendEvent);
+
+    const run = vi.fn(
+      async (
+        input: Parameters<
+          NonNullable<Parameters<typeof streamShotBackend>[2]>
+        >[0],
+      ) => {
+        await input.send(input.request, { signal: input.signal });
+      },
+    );
+    const route = (open: boolean) => streamShotBackend(backend, open, run);
+    const request = {
+      streamId: "stream-1",
+      messages: [{ role: "user", content: "hello" }],
+    };
+    const tapObserver = vi.spyOn(mainRoundTripStreamTap, "handleBackendEvent");
+
+    await route(false).sendChatMessageStream(request, {}, "key");
+    expect(native).toHaveBeenCalledTimes(1);
+    expect(run).not.toHaveBeenCalled();
+    expect(tapObserver.mock.calls).toEqual([
+      ["chat:stream-chunk", { streamId: "stream-1", delta: "a" }],
+      ["chat:stream-done", { streamId: "stream-1" }],
+      ["chat:stream-error", { streamId: "stream-1", message: "e" }],
+    ]);
+    expect(
+      window.webContents.send.mock.calls.map((call) => [call[1], call[2]]),
+    ).toEqual([
+      ["chat:stream-chunk", { streamId: "stream-1", delta: "a" }],
+      ["chat:stream-done", { streamId: "stream-1" }],
+      ["chat:stream-error", { streamId: "stream-1", message: "e" }],
+    ]);
+    window.webContents.send.mockClear();
+    native.mockClear();
+    tapObserver.mockClear();
+
+    await route(true).sendChatMessageStream(request, {}, "key");
+    expect(native).toHaveBeenCalledTimes(1);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(tapObserver.mock.calls).toEqual([
+      ["chat:stream-chunk", { streamId: "stream-1", delta: "a" }],
+      ["chat:stream-done", { streamId: "stream-1" }],
+      ["chat:stream-error", { streamId: "stream-1", message: "e" }],
+    ]);
+    expect(
+      window.webContents.send.mock.calls.map((call) => [call[1], call[2]]),
+    ).toEqual([
+      ["chat:stream-chunk", { streamId: "stream-1", delta: "a" }],
+      ["chat:stream-done", { streamId: "stream-1" }],
+      ["chat:stream-error", { streamId: "stream-1", message: "e" }],
+    ]);
+    expect(mainRoundTripStreamTap.size()).toBe(0);
   });
 });
