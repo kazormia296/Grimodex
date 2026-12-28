@@ -1,4 +1,5 @@
 import type { NapiBackendLike } from "../shared/ipcContract.js";
+import { AI_REQUEST_STOPPED_BY_USER } from "../shared/aiRequestStop.js";
 import { isRecord } from "./agentToolInputDigest.js";
 import {
   loadMastraRoundTrip,
@@ -204,6 +205,7 @@ export function singleShotAgentBackend(
     const controller = new AbortController();
     controllers.set(executionId, controller);
     let wire: string | undefined;
+    let nativeFailure = false;
     try {
       await run({
         mode: "generate",
@@ -214,12 +216,25 @@ export function singleShotAgentBackend(
             ? settings.provider
             : null,
         async send(request) {
-          wire = await backend.sendAgentMessage!(request, settings, apiKey);
-          return JSON.parse(wire) as RoundTripSendResult;
+          try {
+            wire = await backend.sendAgentMessage!(request, settings, apiKey);
+            return JSON.parse(wire) as RoundTripSendResult;
+          } catch (error) {
+            nativeFailure = true;
+            throw error;
+          }
         },
       });
       if (wire === undefined) throw new Error("MASTRA_ROUND_TRIP_NOT_SENT");
+      if (controller.signal.aborted) {
+        throw new Error(AI_REQUEST_STOPPED_BY_USER);
+      }
       return wire;
+    } catch (error) {
+      if (controller.signal.aborted && !nativeFailure) {
+        throw new Error(AI_REQUEST_STOPPED_BY_USER, { cause: error });
+      }
+      throw error;
     } finally {
       if (controllers.get(executionId) === controller) {
         controllers.delete(executionId);

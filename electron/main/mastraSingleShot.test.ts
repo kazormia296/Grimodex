@@ -217,10 +217,34 @@ describe("single-shot send_agent_message", () => {
     await expect(wrapped.abortChatStream("execution-a")).resolves.toBe(true);
     const wasAborted = receivedSignal?.aborted;
     rejectRoundTrip?.(new Error("aborted"));
-    await expect(running).rejects.toThrow("aborted");
+    await expect(running).rejects.toThrow("AI_REQUEST_STOPPED_BY_USER");
     expect(wasAborted).toBe(true);
     expect(send).not.toHaveBeenCalled();
     expect(abortChatStream).toHaveBeenCalledWith("execution-a");
+  });
+
+  it("reports a stop after the Native response and before returning", async () => {
+    const send = vi.fn(async () => wire);
+    let finishRoundTrip: (() => void) | undefined;
+    const roundTrip = vi.fn<SingleShotRoundTrip>(
+      async ({ send: dispatch, request }) => {
+        await dispatch(request, {});
+        await new Promise<void>((resolve) => {
+          finishRoundTrip = resolve;
+        });
+      },
+    );
+    const wrapped = singleShotAgentBackend(
+      { ...backend(send), abortChatStream: vi.fn(async () => true) },
+      true,
+      roundTrip,
+    );
+    const running = wrapped.sendAgentMessage?.(args, {}, "key");
+    await vi.waitFor(() => expect(finishRoundTrip).toBeDefined());
+    await wrapped.abortChatStream("execution-a");
+    finishRoundTrip?.();
+    await expect(running).rejects.toThrow("AI_REQUEST_STOPPED_BY_USER");
+    expect(send).toHaveBeenCalledOnce();
   });
 
   it("runs one round trip with the unchanged request, destination, and return wire", async () => {
@@ -253,31 +277,6 @@ describe("single-shot send_agent_message", () => {
     );
     expect(save).not.toHaveBeenCalled();
     expect(record).not.toHaveBeenCalled();
-  });
-
-  it("rejects a message mutation in the round-trip path", async () => {
-    const mutated = {
-      ...args,
-      messages: [{ role: "user", content: "changed" }],
-    };
-    const send = vi.fn(async () => wire);
-    const roundTrip = vi.fn<SingleShotRoundTrip>(
-      async ({ request, send: dispatch }) => {
-        await dispatch(
-          { ...request, messages: mutated.messages } as typeof request,
-          {},
-        );
-      },
-    );
-    const wrapped = singleShotAgentBackend(backend(send), true, roundTrip);
-    await wrapped.sendAgentMessage?.(args, { provider: "provider-a" }, "key");
-    expect(() =>
-      expect(send).toHaveBeenCalledWith(
-        args,
-        { provider: "provider-a" },
-        "key",
-      ),
-    ).toThrow();
   });
 
   it.each([

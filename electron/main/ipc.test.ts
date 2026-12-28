@@ -30,6 +30,7 @@ import StarterKit from "@tiptap/starter-kit";
 
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
 import { IPC, NAPI_COMMANDS, WireErrorValue } from "../shared/ipcContract.js";
+import { AI_REQUEST_STOPPED_BY_USER } from "../shared/aiRequestStop.js";
 import { wrapBackendForProductJourneyAi } from "./productJourneyAi.js";
 import {
   MAIN_EVENT_UPDATE_APPROVAL_SIDECAR,
@@ -9853,10 +9854,11 @@ describe("NIR-1 router sender binding", () => {
     vi.spyOn(mastraGate, "openMastraAgentTurnGate").mockReturnValue(true);
     vi.spyOn(mastraLoader, "loadMastraRoundTrip").mockReturnValue(run);
     const abortChatStream = vi.fn(async () => true);
+    const sendAgentMessage = vi.fn(async () => "{}");
     registerIpcRouter(
       {
         getAiSettings: async () => JSON.stringify(settings),
-        sendAgentMessage: vi.fn(async () => "{}"),
+        sendAgentMessage,
         abortChatStream,
       } as unknown as NapiBackendLike,
       {},
@@ -9883,8 +9885,12 @@ describe("NIR-1 router sender binding", () => {
     expect(
       await invoke(event, "abort_chat_stream", { streamId: "execution" }),
     ).toMatchObject({ ok: true });
-    await expect(await pending).toMatchObject({ ok: false });
+    await expect(pending).resolves.toEqual({
+      ok: false,
+      error: AI_REQUEST_STOPPED_BY_USER,
+    });
     expect(signal?.aborted).toBe(true);
+    expect(sendAgentMessage).not.toHaveBeenCalled();
     expect(abortChatStream).toHaveBeenCalledWith("execution");
   });
 
