@@ -31,15 +31,16 @@ function loadShell() {
     .spyOn(child.parent, "postMessage")
     .mockImplementation(() => {});
   let resize: (() => void) | undefined;
+  const disconnect = vi.fn(() => {
+    resize = undefined;
+  });
   Object.defineProperty(child, "ResizeObserver", {
     value: class {
       constructor(private callback: () => void) {}
       observe() {
         resize = this.callback;
       }
-      disconnect() {
-        resize = undefined;
-      }
+      disconnect = disconnect;
     },
   });
   child.eval(VIEW_BRIDGE_JS);
@@ -55,7 +56,15 @@ function loadShell() {
   function render(html: string) {
     receive({ type: "render", html } satisfies ChatPageRender);
   }
-  return { child, doc, post, receive, render, resize: () => resize?.() };
+  return {
+    child,
+    doc,
+    post,
+    receive,
+    render,
+    resize: () => resize?.(),
+    disconnect,
+  };
 }
 
 describe("固定の殻", () => {
@@ -82,7 +91,7 @@ describe("固定の殻", () => {
     ["<style>body{min-height:100vh;padding:20px}</style><p>a</p>", 1, 40],
     ['<div style="height:120vh"></div>', 1.2, 0],
   ] as const)(
-    "親が高さを反映しても上限まで増え続けない: %s",
+    "親が高さを反映すると 600px で止まり、上限を再送しない: %s",
     (html, ratio, padding) => {
       const { doc, post, render, resize } = loadShell();
       // jsdom はレイアウトしないため、枠の高さから vh と上下の padding を計算する。
@@ -95,21 +104,76 @@ describe("固定の殻", () => {
         type: "height",
         height: viewport * ratio + padding,
       });
-      for (let i = 0; i < 10; i++) {
+      for (let i = 0; i < 20; i++) {
         const signal = post.mock.calls[i]?.[0] as
           | { height: number }
           | undefined;
         if (!signal) break;
-        viewport = Math.min(signal.height, 600);
+        expect(signal.height).toBeGreaterThan(viewport);
+        viewport = signal.height;
         resize();
       }
-      expect(viewport).toBeLessThan(600);
-      expect(post.mock.calls.length).toBeLessThan(10);
+      expect(viewport).toBe(600);
       post.mockClear();
+      viewport += 50;
+      resize();
+      expect(post).not.toHaveBeenCalled();
       render(html);
       expect(post).toHaveBeenCalledTimes(1);
     },
   );
+
+  it("details を繰り返し開閉しても閉じた高さに戻る", () => {
+    const { doc, post, render, resize } = loadShell();
+    Object.defineProperty(doc.body, "scrollHeight", {
+      get: () => (doc.querySelector("details[open]") ? 120 : 20),
+    });
+    render("<details><summary>見出し</summary>本文</details>");
+    for (let i = 0; i < 6; i++) {
+      doc.querySelector("summary")!.click();
+      resize();
+    }
+    expect(post.mock.calls.map(([data]) => data)).toEqual(
+      [20, 120, 20, 120, 20, 120, 20].map((height) => ({
+        type: "height",
+        height,
+      })),
+    );
+  });
+
+  it("幅が狭くなって折り返しが増えても高さを追従させる", () => {
+    const { doc, post, render, resize } = loadShell();
+    // jsdom では本文の行数を幅から模擬する。
+    let width = 300;
+    Object.defineProperty(doc.body, "scrollHeight", {
+      get: () => Math.ceil(300 / width) * 20,
+    });
+    render("<div>本文</div>");
+    for (width of [150, 100, 75, 60, 50]) resize();
+    expect(post).toHaveBeenLastCalledWith(
+      { type: "height", height: 120 },
+      "app://bundle",
+    );
+  });
+
+  it("高さが振動しても初回を含む 200 通知で止め、次の render で再開する", () => {
+    const { doc, post, render, resize, disconnect } = loadShell();
+    let height = 100;
+    Object.defineProperty(doc.body, "scrollHeight", { get: () => height });
+    render("<p>a</p>");
+    for (let i = 0; i < 210; i++) {
+      height = height === 100 ? 200 : 100;
+      resize();
+      resize();
+    }
+    expect(post).toHaveBeenCalledTimes(200);
+    expect(disconnect).not.toHaveBeenCalled();
+    post.mockClear();
+    render("<p>b</p>");
+    height = 250;
+    resize();
+    expect(post).toHaveBeenCalledTimes(2);
+  });
 
   it("body の上下 margin を高さに加え、同じ高さを再送しない", () => {
     const { doc, post, render, resize } = loadShell();
@@ -235,6 +299,14 @@ describe("親の受信検査", () => {
     origin: "null",
     data: { type: "height", height: 100 },
   };
+  it("高さは 600px まで受け取り、超えた値は拒む", () => {
+    const data = { type: "height", height: 600 };
+    expect(readChatPageSignal({ ...event, data }, source)).toEqual(data);
+    expect(
+      readChatPageSignal({ ...event, data: { ...data, height: 601 } }, source),
+    ).toBeNull();
+  });
+
   it("opaque origin だけでなく表示先の枠も照合する", () => {
     expect(readChatPageSignal(event, source)).toEqual(event.data);
     expect(readChatPageSignal(event, {})).toBeNull();

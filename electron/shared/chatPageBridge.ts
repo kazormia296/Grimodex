@@ -3,7 +3,8 @@ export const CHAT_PAGE_URL = "app://view/";
 export const CHAT_PAGE_SANDBOX = "allow-scripts";
 export const CHAT_PAGE_MAX_HTML = 1_000_000;
 export const CHAT_PAGE_MAX_URL = 2048;
-export const CHAT_PAGE_MAX_HEIGHT = 100_000;
+/** 親の表示と殻の高さ通知に共通の上限（px）。 */
+export const CHAT_PAGE_MAX_HEIGHT = 600;
 export const CHAT_PAGE_REF = /^(?:codex|scene):([1-9]\d{0,15})$/;
 
 export type ChatPageRender = { type: "render"; html: string };
@@ -14,7 +15,7 @@ export type ChatPageSignal =
 
 /**
  * 親側。origin が "null" だけでは別の枠も通るので、表示中の contentWindow を必ず照合する。
- * height は内容の測定値。親が枠に反映する表示の高さは 600px で切る。
+ * 殻で表示上限に丸めた高さだけを受け取り、上限を超える合図は拒む。
  */
 export function readChatPageSignal(
   event: { source: unknown; origin: string; data: unknown },

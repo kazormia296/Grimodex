@@ -19,15 +19,16 @@ export const VIEW_BRIDGE_JS = String.raw`(() => {
   let lastHeight, heightChanges;
 
   function measure() {
+    // 親の高さ変更で振動する場合も、監視は切らず次の render まで通知だけを止める。
+    if (heightChanges >= 200) return;
     const style = getComputedStyle(body);
     const margins = (parseFloat(style.marginTop) || 0) + (parseFloat(style.marginBottom) || 0);
     const total = Math.max(body.scrollHeight, body.offsetHeight) + margins;
     const height = Math.min(${CHAT_PAGE_MAX_HEIGHT}, Math.max(0, Math.ceil(total)));
     if (height === lastHeight) return;
     lastHeight = height;
+    heightChanges++;
     send({ type: "height", height });
-    // vh が親の高さ変更に追従し続けても、初回と遅延レイアウトの補正 3 回で止める。
-    if (++heightChanges === 4) observer.disconnect();
   }
 
   function validRef(node) {
