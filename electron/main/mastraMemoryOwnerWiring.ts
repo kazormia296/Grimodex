@@ -1,6 +1,5 @@
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import { MemoryRuntimeOwner } from "./mastra/memoryRuntimeOwner.js";
-import type { NativeMemoryBackend } from "./mastra/napiMemoryBackend.js";
 import type { MastraTurnOwnerOptions } from "./mastraTurnOwner.js";
 
 export function mastraMemoryOwnerWiring({
@@ -15,7 +14,7 @@ export function mastraMemoryOwnerWiring({
   if (!enabled || !open || backend === null) return {};
   return {
     memoryOwner: new MemoryRuntimeOwner(
-      backend as unknown as NativeMemoryBackend,
+      backend as unknown as ConstructorParameters<typeof MemoryRuntimeOwner>[0],
     ),
   };
 }
