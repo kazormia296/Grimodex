@@ -642,3 +642,34 @@ fn written_value_stays_visible_until_the_transaction_is_discarded() {
     assert_eq!(db.with_conn(entry_a_content).unwrap(), "outside");
     assert_eq!(counts(&db), before);
 }
+
+#[test]
+fn removed_target_row_is_an_error_and_discarding_restores_it() {
+    let db = db();
+    project(&db);
+    create_entry(&db, "entry-a");
+    create_entry(&db, "entry-b");
+    let before = counts(&db);
+    let state_before = entry_and_head_state(&db);
+    db.with_conn_mut(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let err = write_and_append_feed_updates_in_tx(
+            &tx,
+            PROJECT,
+            &[target("entry-a", &["/content"])],
+            &audit(),
+            |c| {
+                let removed = c.execute("DELETE FROM codex_entries WHERE id='entry-a'", [])?;
+                anyhow::ensure!(removed == 1);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("not found in project"));
+        drop(tx);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(counts(&db), before);
+    assert_eq!(entry_and_head_state(&db), state_before);
+}
