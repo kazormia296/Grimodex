@@ -275,6 +275,21 @@ describe("update/delete", () => {
     },
   );
 
+  it("update_event は作者の視点人物の解除を拒まれたら権限エラーを返す", async () => {
+    const denial =
+      "NEX_FIELD_AUTHORITY_DENIED: event update touches a human-owned field";
+    m.agentUpdateEvent.mockRejectedValueOnce(new Error(denial));
+    const result = await updateEventTool(
+      { eventId: "e1", primaryCodexId: "" },
+      "event-update-request",
+    );
+    expect(m.agentUpdateEvent).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ eventId: "e1", primaryCodexId: "" }),
+      { requestId: "event-update-request" },
+    );
+    expect(result.error).toBe(denial);
+  });
+
   it.each([
     [{ eventId: "e1", startTime: null }, CHRONICLE_EVENT_DATE_REQUIRED],
     [

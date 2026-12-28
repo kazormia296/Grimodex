@@ -10692,6 +10692,19 @@ describe("MP-5 main-owned question holds", () => {
         });
       },
     },
+    {
+      name: "update_event",
+      input: { eventId: "event-1", primaryCodexId: "", locationCodexId: "" },
+      method: "agentEventUpdate",
+      check: (payload: Record<string, unknown>) => {
+        expect(payload).toMatchObject({
+          eventId: "event-1",
+          primaryCodexId: "",
+          locationCodexId: "",
+          baseVersion: 3,
+        });
+      },
+    },
   ] as const)(
     "normalizes $name before capability binding and Native dispatch",
     async ({ name, input, method, check }) => {

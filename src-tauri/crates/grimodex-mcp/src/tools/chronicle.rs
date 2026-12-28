@@ -867,7 +867,7 @@ pub struct UpdateEventParams {
     )]
     #[schemars(with = "Option<String>")]
     pub kind: Option<Option<String>>,
-    /// Omit to leave unchanged or pass an empty string to clear. A value a person entered cannot be cleared.
+    /// Omit to leave unchanged or pass an empty string to clear. Author-entered values are kept on all-projects connections and can be cleared on write-enabled connections pinned to one project; explicit locks always hold.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -875,7 +875,7 @@ pub struct UpdateEventParams {
     )]
     #[schemars(with = "Option<String>")]
     pub primary_codex_id: Option<Option<String>>,
-    /// Omit to leave unchanged or pass an empty string to clear. A value a person entered cannot be cleared.
+    /// Omit to leave unchanged or pass an empty string to clear. Author-entered values are kept on all-projects connections and can be cleared on write-enabled connections pinned to one project; explicit locks always hold.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1759,7 +1759,7 @@ mod tests {
             json!(["request_id", "event_id", "base_version"])
         );
         let reference = json!({
-            "description": "Omit to leave unchanged or pass an empty string to clear. A value a person entered cannot be cleared.",
+            "description": "Omit to leave unchanged or pass an empty string to clear. Author-entered values are kept on all-projects connections and can be cleared on write-enabled connections pinned to one project; explicit locks always hold.",
             "type": ["string", "null"]
         });
         let expected = json!({
@@ -1803,7 +1803,7 @@ mod tests {
     #[test]
     fn event_update_schema_describes_clearing_refs() {
         let schema = serde_json::to_value(schemars::schema_for!(UpdateEventParams)).unwrap();
-        let expected = "Omit to leave unchanged or pass an empty string to clear. A value a person entered cannot be cleared.";
+        let expected = "Omit to leave unchanged or pass an empty string to clear. Author-entered values are kept on all-projects connections and can be cleared on write-enabled connections pinned to one project; explicit locks always hold.";
         for field in ["primary_codex_id", "location_codex_id"] {
             let description = schema["properties"][field]["description"].as_str();
             assert!(
@@ -3100,6 +3100,112 @@ mod tests {
             assert_eq!(snapshot["eventData"]["detail"], "rich-detail");
             assert_eq!(snapshot["eventData"]["laneGroup"], "lane-a");
         }
+    }
+
+    #[tokio::test]
+    async fn update_event_pinned_clears_ai_owned_primary_and_location() {
+        let server = make_server(false);
+        seed_event(&server, "p1", "e1", "Event", "a0");
+        seed_codex(&server, "p1", "hero");
+        seed_codex(&server, "p1", "place");
+        server
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "UPDATE events SET primary_codex_id = 'hero', location_codex_id = 'place',
+                     start_time = 5, start_granularity = 'day' WHERE id = 'e1';",
+            )
+            .unwrap();
+
+        update_event(
+            &server,
+            serde_json::from_value(serde_json::json!({
+                "request_id": "clear-refs", "event_id": "e1", "base_version": 0,
+                "primary_codex_id": "", "location_codex_id": "",
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            scalar(
+                &server,
+                "SELECT primary_codex_id IS NULL AND location_codex_id IS NULL
+                 FROM events WHERE id = ?1",
+                "e1"
+            ),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn update_event_pinned_can_clear_author_primary_but_in_app_agent_cannot() {
+        use serde_json::json;
+
+        let server = make_server(false);
+        seed_event(&server, "p1", "author", "Event", "a0");
+        seed_codex(&server, "p1", "hero");
+        server
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "UPDATE events SET primary_codex_id = 'hero', start_time = 5,
+                     start_granularity = 'day' WHERE id = 'author';
+                 UPDATE narrative_field_authority SET owner_kind = 'human'
+                   WHERE entity_id = 'author' AND field_path = '/primaryCodexId';",
+            )
+            .unwrap();
+
+        let error = grimodex_db::agent_writes::agent_event_update_with_authority_impl(
+            &server.conn,
+            serde_json::from_value(json!({
+                "projectId": "p1", "sessionId": "chat", "surface": "in-app-agent",
+                "eventId": "author", "baseVersion": 0, "primaryCodexId": "",
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "requestId": "chat-clear", "eventUid": "chat-change", "origin": "ai-apply",
+                "authorityRoute": "interactive-agent-command", "caller": "chat-tool-executor",
+                "controls": ["knowledge-write-policy", "stable-request-id", "agent-provenance",
+                    "field-authority", "typed-writer", "occ", "undo-journal", "change-event", "change-feed"],
+                "provenance": {"requestId": "chat-clear", "traceId": "chat-trace"},
+            }))
+            .unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("NEX_FIELD_AUTHORITY_DENIED"),
+            "{error}"
+        );
+        assert_eq!(
+            scalar(
+                &server,
+                "SELECT primary_codex_id = 'hero' FROM events WHERE id = ?1",
+                "author"
+            ),
+            1
+        );
+
+        update_event(
+            &server,
+            serde_json::from_value(json!({
+                "request_id": "clear-primary", "event_id": "author", "base_version": 0,
+                "primary_codex_id": "",
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            scalar(
+                &server,
+                "SELECT primary_codex_id IS NULL FROM events WHERE id = ?1",
+                "author"
+            ),
+            1
+        );
     }
 
     #[tokio::test]
