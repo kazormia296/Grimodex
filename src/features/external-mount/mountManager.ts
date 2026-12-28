@@ -90,7 +90,6 @@ import {
   acceptDiskContent,
   beginDiskScan,
   forgetDiskContents,
-  isCurrentDiskContent,
   isKnownDiskContent,
   moveDiskContent,
   rememberDiskContent,
@@ -2848,31 +2847,13 @@ export async function resolveReloadConflict(
       storage: "file",
     };
 
-    // runExclusiveDocumentMutation publishes the read-only lease
-    // synchronously but invokes its callback in a microtask behind every
-    // already-issued local save. Use that synchronous window to cancel live
-    // debounce drafts immediately, before they can become another save.
-    let initialWriteBackCancellation: Promise<void> = Promise.resolve();
-    const reload = runExclusiveDocumentMutation(
+    await runExclusiveDocumentMutation(
       documentKey,
       async ({ markAuthoritativeMutation }) => {
-        await initialWriteBackCancellation;
-        // A save already running when the user chose Reload can persist and
-        // schedule OUT after the first cancellation snapshot. Drain the DB
-        // chain, discard any failure/pending state it left on the live
-        // AutoSave, then cancel OUT again to a fixed point.
         await awaitPendingSceneContentWrite(sceneId);
-        discardAutoSavesForDocument(documentKey);
-        discardRegisteredDocumentDrafts(documentKey);
-        await cancelWriteBack(sceneId);
-        await awaitPendingSceneContentWrite(sceneId);
-        await cancelWriteBack(sceneId);
-
         const disk = await mountApi.readExternalFile(rootId, relPath);
-        if (
-          disk !== incomingContent &&
-          !isCurrentDiskContent(sceneId, uri, disk)
-        ) {
+        // 再読込で選んだのは競合画面の本文だけ。控えに戻っていても改めて確認する。
+        if (disk !== incomingContent) {
           const incomingMtime = await mountApi.getExternalFileMtime(
             rootId,
             relPath,
@@ -2886,6 +2867,12 @@ export async function resolveReloadConflict(
           }
           return;
         }
+        discardAutoSavesForDocument(documentKey);
+        discardRegisteredDocumentDrafts(documentKey);
+        // 先行する保存が追加した書き戻しも、本文を置き換える前に取り消す。
+        await cancelWriteBack(sceneId);
+        await awaitPendingSceneContentWrite(sceneId);
+        await cancelWriteBack(sceneId);
         useExternalRootStore.getState().mutePath(rootId, relPath);
         await mountApi.writeExternalFile(rootId, relPath, incomingContent);
         await applyExternalContent(
@@ -2902,10 +2889,6 @@ export async function resolveReloadConflict(
       },
       { didMutate: () => false },
     );
-    discardAutoSavesForDocument(documentKey);
-    discardRegisteredDocumentDrafts(documentKey);
-    initialWriteBackCancellation = cancelWriteBack(sceneId);
-    await reload;
     settle();
     return;
   }
