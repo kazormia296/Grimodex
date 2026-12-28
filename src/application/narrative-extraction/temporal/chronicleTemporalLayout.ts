@@ -270,6 +270,10 @@ export function buildChronicleTemporalLayout(
     return value;
   };
   for (const { id } of nodes) reverseVisit(id);
+  const displayStage = (id: string) =>
+    incoming.get(id)!.length === 0 && outgoing.get(id)!.length > 0
+      ? Math.min(...outgoing.get(id)!.map(({ to }) => depth.get(to)! - 1))
+      : depth.get(id)!;
   const sections: ChronicleTemporalLayoutSection[] = [];
   const storageEventIds: string[] = [];
   for (const { id, sourceId, kind, date, certainty } of nodes) {
@@ -292,9 +296,12 @@ export function buildChronicleTemporalLayout(
         for (const anchor of dateNodes) {
           const order = compareStartDates(anchor.date, date, input.calendar);
           if (order === "before")
-            earliestStage = Math.max(earliestStage, depth.get(anchor.id)! + 1);
+            earliestStage = Math.max(
+              earliestStage,
+              displayStage(anchor.id) + 1,
+            );
           if (order === "after")
-            latestStage = Math.min(latestStage, latest.get(anchor.id)! - 1);
+            latestStage = Math.min(latestStage, displayStage(anchor.id) - 1);
         }
         // 見込みだけで段を増やさず、間に空きがなければ隣接する段を帯にする。
         earliestStage = Math.min(earliestStage, maxDepth);
@@ -305,7 +312,7 @@ export function buildChronicleTemporalLayout(
     }
     const stage =
       before.length === 0 && after.length > 0
-        ? Math.min(...after.map(({ to }) => depth.get(to)! - 1))
+        ? displayStage(id)
         : earliestStage;
     sections.push({
       id: sourceId,
