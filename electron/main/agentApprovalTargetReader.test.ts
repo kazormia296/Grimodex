@@ -1967,6 +1967,7 @@ describe("createAgentApprovalTargetReader", () => {
         readonly mainOwnedProvenanceId: string;
       }> = {
         port,
+        acquireWait: () => () => undefined,
         isPolicyAllowed: () => true,
         inputDigest: () => "digest",
         readTarget,

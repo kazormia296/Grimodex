@@ -130,6 +130,7 @@ export interface CaptureSceneOpts {
   content: string;
   /** unplacedBeatsDoc — TreeNodeData には載っていないので呼び出し側で渡す。未指定なら "[]" */
   beats?: string;
+  unplacedBeatsUnreadable?: boolean;
   /** 親フォルダの表示名 (削除時点の値、Tree から解決して渡す) */
   folderHintName: string | null;
   tempId: string;
@@ -157,7 +158,14 @@ export function captureSceneDeletion(opts: CaptureSceneOpts): void {
   const bodyText = extractPlainText(content);
   const kept = stickyField(opts.stickies);
   // タイトルには既定名が入るため、本文・付箋・未配置ビートで判定する。
-  if (allBlank(bodyText) && !kept.stickies && !unplacedBeatCount(beats)) return;
+  if (
+    allBlank(bodyText) &&
+    !kept.stickies &&
+    !opts.unplacedBeatsUnreadable &&
+    !unplacedBeatCount(beats)
+  ) {
+    return;
+  }
   const bodyPreview = truncate(bodyText, BODY_PREVIEW_MAX);
   const previewText = truncate(node.title || bodyPreview, PREVIEW_TEXT_MAX);
 
@@ -167,6 +175,7 @@ export function captureSceneDeletion(opts: CaptureSceneOpts): void {
     // 本文が読めなかった時は空文字になる。空の本文でないと復元できない。
     body: content || "{}",
     beats: beats ?? "[]",
+    ...(opts.unplacedBeatsUnreadable ? { unplacedBeatsUnreadable: true } : {}),
     povCharacterId: node.povCharacterId ?? null,
     folderHintId: node.parentId ?? null,
     folderHintName,

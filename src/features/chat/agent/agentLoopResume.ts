@@ -1,3 +1,9 @@
+import {
+  chatToolRecordParams,
+  FIGURE_SHOWN,
+  hasRecordedFigure,
+  SHOW_FIGURE,
+} from "../../../../electron/shared/chatFigureTool";
 import type {
   AgentRunCheckpointCounters,
   AgentRunCheckpointCut,
@@ -159,7 +165,7 @@ export function rebuildAgentToolCallRecords(
         ? [
             {
               name,
-              params: input,
+              params: chatToolRecordParams(name, input),
               resultSummary: saved.summary,
               tokensUsed: saved.tokensUsed,
             },
@@ -199,6 +205,7 @@ export function rebuildAgentLoopResume({
   const messages: AgentMessagePayload[] = [];
   let { totalCalls, userQuestionCalls, totalTokens } = counters;
   let batch: AgentLoopResume["batch"];
+  const figureShown = hasRecordedFigure(toolCallRecords);
   for (const [
     index,
     { text, thinkingBlocks, toolUses, results },
@@ -231,14 +238,18 @@ export function rebuildAgentLoopResume({
     for (const { id, name } of toolUses) {
       const saved = savedResults.get(id);
       if (!saved) continue;
+      const result =
+        name === SHOW_FIGURE && !figureShown && saved.summary === FIGURE_SHOWN
+          ? { content: "Error: No diagram shown. Retry once.", isError: true }
+          : { content: saved.content, isError: saved.isError };
       if (done) {
         // 保存された計数は前のバッチまで。今回完了した分だけを加える。
         if (name === ASK_USER_TOOL) userQuestionCalls++;
         else totalCalls++;
         totalTokens += saved.tokensUsed;
-        done.set(id, { content: saved.content, isError: saved.isError });
+        done.set(id, result);
       } else {
-        messages.push(agentLoopToolResultMessage(id, saved));
+        messages.push(agentLoopToolResultMessage(id, result));
       }
     }
   }

@@ -461,6 +461,27 @@ it(
   },
 );
 
+it("Ollama で再開するときは送信より前のループに図を渡さない", async () => {
+  const { resume, chat } = await setup();
+  const { DEFAULT_AI_SETTINGS, useAiSettingsStore } =
+    await import("@/features/chat/store");
+  const { runAgentLoop } = await import("@/features/chat/agent/agentLoop");
+  useAiSettingsStore.setState({
+    settings: { ...DEFAULT_AI_SETTINGS, provider: "ollama", model: "llama3.1" },
+  });
+  const snapshot = ["get_scene", "show_figure"].map((name) => ({
+    name,
+    description: name,
+    inputSchema: { type: "object" as const, properties: {}, required: [] },
+  }));
+  chat.setState({ sessionAgentToolsSnapshot: snapshot });
+  await resume!();
+  expect(vi.mocked(runAgentLoop).mock.calls[0]?.[0].tools).toEqual([
+    snapshot[0],
+  ]);
+  expect(snapshot).toHaveLength(2);
+});
+
 it("ライセンス制限中は IPC を一度も呼ばない", async () => {
   const { resume } = await setup();
   mocks.invoke.mockClear();

@@ -142,6 +142,7 @@ import { AgentModelError } from "./mastra/agentModelPolicy.js";
 import { createMastraAgentTools } from "./mastra/agentToolAdapter.js";
 import { runNativeRead } from "./mastraRead/nativeCall.js";
 import { MemoryRuntimeOwner } from "./mastra/memoryRuntimeOwner.js";
+import { mastraMemoryOwnerWiring } from "./mastraMemoryOwnerWiring.js";
 import type {
   MemoryStepRead,
   NativeMemoryBackend,
@@ -366,6 +367,8 @@ function harness(
         | "authorMemorySettingsGet"
         | "mastraMemoryAuthorizeSend"
         | "mastraMemoryAppendAuditBatch"
+        | "sendChatMessageStream"
+        | "abortChatStream"
         | "sendChatMessage"
       >
     >;
@@ -2678,6 +2681,75 @@ describe("reply text progress", () => {
     );
   }
 
+  it.each([false, true])(
+    "Agent オフは回の中で Native の逐次通知を受ける（停止=%s）",
+    async (stop) => {
+      const abortChatStream = vi.fn(async () => true);
+      const started = deferred<AgentWireArgs & { streamId: string }>();
+      const settled = deferred<void>();
+      const h = harness({
+        sessionPlanToolsOpen: true,
+        nativeMemoryMethods: {
+          abortChatStream,
+          sendChatMessageStream: async (args) => {
+            started.resolve(args as AgentWireArgs & { streamId: string });
+            await settled.promise;
+          },
+        },
+      });
+      const { context, sender } = h.newContext();
+      const turn = h.owner.start(context, {
+        ...startRequest(TURN_A),
+        agentOff: true,
+      });
+      const args = await Promise.race([
+        started.promise,
+        turn.then(() => {
+          throw new Error("not started");
+        }),
+      ]);
+      const { streamId } = args;
+      expect(args.tools).toEqual([]);
+      expect(args.auditContext).toMatchObject({
+        executionId: streamId,
+        pathId: "chat_agent_main",
+      });
+      const chunk = (delta: string, id = streamId) =>
+        h.owner.handleBackendEvent("chat:stream-chunk", {
+          streamId: id,
+          block_type: "text",
+          delta,
+        });
+      chunk("別", "other");
+      chunk("甲");
+      expect(replies()).toEqual([
+        { windowId: sender.id, turnId: TURN_A, text: "甲" },
+      ]);
+      if (stop) {
+        h.owner.cancel(context, { turnId: TURN_A });
+        expect(abortChatStream).toHaveBeenCalledExactlyOnceWith(streamId);
+      }
+      chunk("乙");
+      settled.resolve();
+      await flush();
+      expect(h.owner.slotsInUse()).toBe(1);
+      h.owner.handleBackendEvent("chat:stream-done", {
+        streamId,
+        stop_reason: stop ? "stopped" : "end_turn",
+      });
+      if (stop)
+        await expect(turn).rejects.toThrow("MASTRA_AGENT_TURN_CANCELLED");
+      else expect(completed(await turn).loopResult?.finalText).toBe("甲乙");
+      chunk("遅着");
+      expect(replies().map(({ text }) => text)).toEqual(
+        stop ? ["甲"] : ["甲", "乙"],
+      );
+      expect(h.sends).toEqual([]);
+      expect(h.terminalsOf()).toHaveLength(1);
+      expect(h.owner.slotsInUse()).toBe(0);
+    },
+  );
+
   it("sends each response's text once, before its tools run, and the pieces add up to the final text", async () => {
     const h = harness({
       runTurn: driveOwnerLoop,
@@ -2930,6 +3002,40 @@ describe("reply text progress", () => {
 });
 
 describe("start: the turn's route and result", () => {
+  it("メモリの旗が閉じていれば通常の送信と監査だけを行う", async () => {
+    const memoryCall = vi.fn(async () => {
+      throw new Error("unexpected memory call");
+    });
+    const backend = new Proxy({} as NapiBackendLike, { get: () => memoryCall });
+    const inputs: MastraAgentTurnInput[] = [];
+    const h = harness({
+      open: true,
+      ...mastraMemoryOwnerWiring({ enabled: false, open: true, backend }),
+      nativeMemoryMethods: {
+        authorMemorySettingsGet: memoryCall,
+        mastraMemoryAuthorizeSend: memoryCall,
+        mastraMemoryAppendAuditBatch: memoryCall,
+      },
+      async beforeModel(input) {
+        inputs.push(input);
+      },
+    });
+    expect(h.owner.withObservationClear).toBeUndefined();
+    completed(
+      await h.owner.start(h.newContext().context, startRequest(TURN_A)),
+    );
+    expect(inputs.map((input) => input.memory)).toStrictEqual([undefined]);
+    expect(memoryCall).not.toHaveBeenCalled();
+    expect(h.sends).toHaveLength(1);
+    expect(h.types()).toEqual([
+      "execution.started",
+      "request.prepared",
+      "request.dispatched",
+      "response.completed",
+      "execution.succeeded",
+    ]);
+  });
+
   it("runs one turn: audit rows in order, the raw response and Main's execution ID come back, settings and key are resolved for the send", async () => {
     const h = harness();
     const { context, identity } = h.newContext();
@@ -5996,9 +6102,111 @@ describe("workspace lifecycle with the optional M participant", () => {
     });
   }
 
-  it.each(["missing", "revoked", "observer-only", "current"] as const)(
+  for (const name of ["observer", "reflector"] as const) {
+    it.each([
+      ["ollama", "qwen3", null],
+      ["openai-compatible", "test-model", null],
+      ["openai-compatible", "test-model", "responses"],
+      ["sakana", "fugu", null],
+      ["sakana", "fugu", "responses"],
+      ["ai-novelist", "spiko_ultra", "v1"],
+    ] as const)(
+      `記憶の ${name}：%s / %s / %s の Native 第1引数は従来の固定経路と一致する`,
+      async (provider, model, apiVariant) => {
+        const selection = {
+          provider,
+          model,
+          apiVariant,
+          endpointId: provider === "openai-compatible" ? "test-endpoint" : null,
+          expectedOllamaEndpoint:
+            provider === "ollama" ? "http://127.0.0.1:11434" : null,
+        };
+        const capture = async (legacy: boolean) => {
+          const request = startRequest(TURN_A);
+          // 製品の入口は広げず、検証後の Main の境界から試す。
+          if (!legacy) Object.assign(request.route, selection);
+          const authorize = vi.fn(async () => {});
+          const send = vi.fn(async (_args: unknown) =>
+            JSON.stringify(RESPONSE),
+          );
+          let id = 0;
+          const h = harness({
+            ...memoryRun(),
+            randomUUID: () =>
+              `00000000-0000-4000-8000-${String(++id).padStart(12, "0")}`,
+            getSettings: () =>
+              JSON.stringify({
+                provider: request.route.provider,
+                model: request.route.model,
+                openaiCompatibleEndpoints: [{ id: "test-endpoint" }],
+              }),
+            nativeMemoryMethods: {
+              authorMemorySettingsGet: async () =>
+                JSON.stringify({
+                  observationalMemory: true,
+                  semanticRecall: false,
+                  workingMemory: false,
+                  memoryModel: "",
+                }),
+              mastraMemoryAuthorizeSend: authorize,
+              mastraMemoryAppendAuditBatch: async () => '{"insertedCount":1}',
+              sendChatMessage: send,
+            },
+            async beforeModel(input) {
+              const role = input.memory?.summary?.[name];
+              if (!role) throw new Error("expected summary model");
+              if (legacy) {
+                await generateSummary(role, input.signal);
+                return;
+              }
+              const { createSummaryModel } =
+                await import("./mastra/agentRuntime.js");
+              await createSummaryModel(`memory_${name}`, role).doGenerate({
+                prompt: [
+                  {
+                    role: "user",
+                    content: [{ type: "text", text: "synthetic" }],
+                  },
+                ],
+                abortSignal: input.signal,
+              });
+            },
+          });
+          const { context, identity } = h.newContext();
+          completed(await h.owner.start(context, request));
+          expect(authorize).toHaveBeenCalledTimes(3);
+          expect(send).toHaveBeenCalledTimes(1);
+          const args = send.mock.calls[0]![0] as AgentWireArgs;
+          expect(args).toMatchObject({
+            callerIdentity: identity,
+            tools: [],
+            auditContext: { pathId: `memory_${name}` },
+          });
+          if (!legacy)
+            expect(authorize).toHaveBeenLastCalledWith(
+              `memory_${name}`,
+              selection,
+            );
+          return args;
+        };
+        const legacy = await capture(true);
+        expect(JSON.stringify(await capture(false))).toBe(
+          JSON.stringify({ ...legacy, ...selection }),
+        );
+      },
+    );
+  }
+
+  it.each([
+    "missing",
+    "revoked",
+    "observer-only",
+    "current",
+    "agent-off",
+  ] as const)(
     "admits scoped background sends only with current consent (%s)",
     async (consent) => {
+      const agentOff = consent === "agent-off";
       let allowed = consent !== "missing";
       const authorize = vi.fn(async (role: string) => {
         if (
@@ -6023,6 +6231,13 @@ describe("workspace lifecycle with the optional M participant", () => {
           mastraMemoryAuthorizeSend: authorize,
           mastraMemoryAppendAuditBatch: append,
           sendChatMessage: send,
+          abortChatStream: async () => true,
+          sendChatMessageStream: async (args) => {
+            h.owner.handleBackendEvent("chat:stream-done", {
+              streamId: (args as { streamId: string }).streamId,
+              stop_reason: "end_turn",
+            });
+          },
         },
         async beforeModel(input) {
           expect(input.memory?.authorWorkingMemoryEnabled).toBe(true);
@@ -6069,11 +6284,18 @@ describe("workspace lifecycle with the optional M participant", () => {
         },
       });
       const { context, identity } = h.newContext();
-      completed(await h.owner.start(context, startRequest(TURN_A)));
+      const request = startRequest(TURN_A, agentOff ? { agentOff: true } : {});
+      completed(await h.owner.start(context, request));
 
-      expect(h.sends).toHaveLength(1);
-      if (consent === "current" || consent === "observer-only") {
-        const expectedSends = consent === "current" ? 2 : 1;
+      expect(h.sends).toHaveLength(agentOff ? 0 : 1);
+      if (consent === "current" || consent === "observer-only" || agentOff) {
+        const expectedSends = consent === "observer-only" ? 1 : 2;
+        for (const call of send.mock.calls)
+          expect(call).toMatchObject([
+            expect.objectContaining({ provider: request.route.provider }),
+            expect.anything(),
+            expect.anything(),
+          ]);
         expect(append).toHaveBeenCalledTimes(3 * expectedSends);
         expect(send).toHaveBeenCalledTimes(expectedSends);
         expect(send).toHaveBeenCalledWith(
@@ -10559,6 +10781,86 @@ describe("MP-5 main-owned question holds", () => {
   );
 
   it.each([
+    ["startTime", "number"],
+    ["title", "string"],
+    ["note", "string"],
+    ["kind", "string"],
+    ["primaryCodexId", "string"],
+    ["locationCodexId", "string"],
+    ["endTime", "number"],
+    ["startMinute", "number"],
+    ["endMinute", "number"],
+    ["startGranularity", "string"],
+    ["endGranularity", "string"],
+    ["precision", "string"],
+    ["revealSceneId", "string"],
+  ])(
+    "update_event は %s が null なら他の変更も書かない",
+    async (field, type) => {
+      const name = "update_event";
+      const input = {
+        eventId: "event-1",
+        [field]: null,
+        [field === "title" ? "note" : "title"]: "変更",
+      };
+      const writer = vi.fn(async () =>
+        JSON.stringify({
+          entityId: input.eventId,
+          version: 4,
+          changeEventUid: "write-event",
+          undoJournalId: "write-undo",
+        }),
+      );
+      let failure: unknown;
+      const h = harness({
+        responses: [
+          {
+            blocks: [{ type: "tool_use", id: `call-${name}`, name, input }],
+            stopReason: "tool_use",
+          },
+        ],
+        nativeWriterMethods: {
+          agentEventUpdate: writer,
+          eventGetVersion: async () => "3",
+        },
+        readDbExecute: codexFixture("mentioned"),
+        issueWriteCapabilities: (senderId, args, result, backend, identity) =>
+          issueAgentAuthorityCapabilitiesForSender(
+            senderId,
+            args as never,
+            result,
+            backend,
+            identity as never,
+          ),
+        agentAuthorityRequestId,
+        bindWriteCapability: consumeAndBindAgentAuthorityCapability,
+        sendWriteCompleted: vi.fn(() => true),
+        runTurn: async (turn) => {
+          await sendPreparedRequest(turn, auditRequestFor(turn), 0);
+          const binding = turn.bindings?.find((item) => item.name === name);
+          if (!binding) throw new Error("write binding missing");
+          try {
+            await binding.execute(input, {
+              toolCallId: `call-${name}`,
+              signal: turn.signal,
+            });
+          } catch (error) {
+            failure = error;
+          }
+        },
+      });
+      const { context } = h.newContext();
+      await h.owner.start(context, startRequest(TURN_A, { tools: [name] }));
+      expect(failure).toEqual(
+        new Error(
+          `invalid args \`${field}\` for command \`agent_event_update\`: expected a ${type}`,
+        ),
+      );
+      expect(writer).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
     {
       name: "update_foreshadow",
       input: { id: "foreshadow-1", baseVersion: 4, title: "Revised" },
@@ -10608,6 +10910,19 @@ describe("MP-5 main-owned question holds", () => {
         expect(payload).toMatchObject({
           eventId: "event-1",
           title: "Arrival",
+          baseVersion: 3,
+        });
+      },
+    },
+    {
+      name: "update_event",
+      input: { eventId: "event-1", primaryCodexId: "", locationCodexId: "" },
+      method: "agentEventUpdate",
+      check: (payload: Record<string, unknown>) => {
+        expect(payload).toMatchObject({
+          eventId: "event-1",
+          primaryCodexId: "",
+          locationCodexId: "",
           baseVersion: 3,
         });
       },
