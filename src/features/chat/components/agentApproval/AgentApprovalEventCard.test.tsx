@@ -28,12 +28,18 @@ function eventUpdateCard(): Card {
     refLabels: new Map(),
     preview: {
       status: "preview",
-      classification: "allow",
-      approvalFields: [],
-      touchedFields: [{ eventId, path: "/title" }],
+      classification: "needs-approval",
+      approvalFields: [{ eventId, path: "/title" }],
+      touchedFields: [
+        { eventId, path: "/title" },
+        { eventId, path: "/note" },
+      ],
       eventTitle: beforeTitle,
       plannedState: {
-        fields: [{ path: "/title", before: beforeTitle, after: afterTitle }],
+        fields: [
+          { path: "/title", before: beforeTitle, after: afterTitle },
+          { path: "/note", before: null, after: "A note" },
+        ],
       },
     },
   });
@@ -112,8 +118,17 @@ describe("AgentApprovalCard event update", () => {
     expect(screen.getByTestId("approval-before-title")).toHaveTextContent(
       beforeTitle,
     );
-    expect(screen.getByTestId("approval-after-title")).toHaveTextContent(
-      afterTitle,
-    );
+    const protectedGroup = screen.getByRole("heading", {
+      name: "chat.agentApproval.owner.protected",
+    }).parentElement!;
+    const aiGroup = screen.getByRole("heading", {
+      name: "chat.agentApproval.owner.ai",
+    }).parentElement!;
+    expect(
+      within(protectedGroup).getByTestId("approval-after-title"),
+    ).toHaveTextContent(afterTitle);
+    expect(
+      within(aiGroup).getByTestId("approval-after-note"),
+    ).toHaveTextContent("A note");
   });
 });

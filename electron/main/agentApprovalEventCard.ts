@@ -54,13 +54,12 @@ export function readOwn(value: object, key: string | number): unknown {
   return undefined;
 }
 
-function validateEventIds(fields: unknown, eventId: string): void {
-  if (fields === undefined) return;
-  if (!Array.isArray(fields)) throw new Error("Expected preview field list");
-  for (let index = 0; index < fields.length; index++) {
-    const id = readOwn(readObject(readOwn(fields, index)), "eventId");
-    if (id !== undefined && id !== eventId)
-      throw new Error("Mismatched preview event ID");
+function readForDisplay<T>(read: () => T, strict = false): T | undefined {
+  try {
+    return read();
+  } catch (error) {
+    if (strict) throw error;
+    return undefined;
   }
 }
 
@@ -95,9 +94,6 @@ export function buildAgentApprovalEventUpdateCard(
     )
       return unsupported;
 
-    const approvalFields = readOwn(preview, "approvalFields");
-    validateEventIds(approvalFields, eventId);
-    validateEventIds(readOwn(preview, "touchedFields"), eventId);
     const label = readOwn(preview, "eventTitle");
     if (label !== null && typeof label !== "string") return unsupported;
 
@@ -107,45 +103,61 @@ export function buildAgentApprovalEventUpdateCard(
       return unsupported;
 
     const fields: AgentApprovalFieldChange[] = [];
-    const seen = new Set<AgentApprovalFieldName>();
+    const displayedPaths = new Set<string>();
     let chars = label?.length ?? 0;
     for (let index = 0; index < plannedFields.length; index++) {
       const change = readObject(readOwn(plannedFields, index));
       const path = readOwn(change, "path");
       if (typeof path !== "string" || !path.startsWith("/")) return unsupported;
       const field = path.slice(1) as keyof typeof FIELD_KINDS;
-      if (!Object.hasOwn(FIELD_KINDS, field) || seen.has(field))
+      if (!Object.hasOwn(FIELD_KINDS, field) || displayedPaths.has(path))
         return unsupported;
 
-      seen.add(field);
+      displayedPaths.add(path);
       const kind = FIELD_KINDS[field];
       const before = fieldValue(kind, readOwn(change, "before"), refLabels);
       const after = fieldValue(kind, readOwn(change, "after"), refLabels);
       chars += valueChars(before) + valueChars(after);
       fields.push({ field, before, after });
     }
-    // 空の一覧は全欄が AI。欠落・判別不能な一覧では全欄を保護側に示す。
-    let approvalPaths: Set<string> | undefined;
-    if (Array.isArray(approvalFields)) {
-      approvalPaths = new Set<string>();
-      const displayedPaths = new Set(fields.map(({ field }) => `/${field}`));
-      for (let index = 0; index < approvalFields.length; index++) {
-        const field = readObject(readOwn(approvalFields, index));
-        const path = readOwn(field, "path");
+    // 日付の補修など、変更予定にあっても触る欄にないものは保護側に示す。
+    const needsApproval = classification === "needs-approval";
+    const pathsFor = (key: "approvalFields" | "touchedFields") => {
+      const list = readForDisplay(() => readOwn(preview, key), needsApproval);
+      if (list === undefined) return;
+      if (!Array.isArray(list)) {
+        if (needsApproval) throw new Error("Expected preview field list");
+        return;
+      }
+      const paths = new Set<string>();
+      let readable = true;
+      for (let index = 0; index < list.length; index++) {
+        const entry = readForDisplay(() => {
+          const field = readObject(readOwn(list, index));
+          return { field, id: readOwn(field, "eventId") };
+        }, needsApproval);
+        if (entry?.id !== undefined && entry.id !== eventId)
+          throw new Error("Mismatched preview event ID");
+        const path =
+          entry && readForDisplay(() => readOwn(entry.field, "path"));
         if (
-          (classification === "needs-approval" &&
-            readOwn(field, "eventId") !== eventId) ||
+          (needsApproval &&
+            key === "approvalFields" &&
+            entry?.id !== eventId) ||
           typeof path !== "string" ||
           !displayedPaths.has(path)
         ) {
-          approvalPaths = undefined;
-          break;
+          // 一覧が読めなくても、後続のイベント ID の不一致は拒否する。
+          readable = false;
+        } else {
+          paths.add(path);
         }
-        approvalPaths.add(path);
       }
-    }
-    if (classification === "needs-approval" && !approvalPaths?.size)
-      return unsupported;
+      return readable ? paths : undefined;
+    };
+    const approvalPaths = pathsFor("approvalFields");
+    const touchedPaths = pathsFor("touchedFields");
+    if (needsApproval && !approvalPaths?.size) return unsupported;
     if (chars > AGENT_APPROVAL_CARD_MAX_CHARS)
       return { kind: "refused", reason: "request_too_large" };
     return {
@@ -157,7 +169,9 @@ export function buildAgentApprovalEventUpdateCard(
         fields: fields.map((change) => ({
           ...change,
           owner:
-            approvalPaths && !approvalPaths.has(`/${change.field}`)
+            approvalPaths &&
+            !approvalPaths.has(`/${change.field}`) &&
+            touchedPaths?.has(`/${change.field}`)
               ? "ai"
               : "protected",
         })),
