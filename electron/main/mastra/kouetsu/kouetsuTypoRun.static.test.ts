@@ -7,14 +7,52 @@ const repoRoot = path.resolve(import.meta.dirname, "../../../../");
 const runnerDir = path.join(repoRoot, "electron/main/mastra/kouetsu");
 
 function referencesRunner(source: string, fromFile: string) {
-  return ts
-    .preProcessFile(source, true, true)
-    .importedFiles.some(({ fileName }) => {
-      const resolved = path.resolve(path.dirname(fromFile), fileName);
-      return (
-        resolved === runnerDir || resolved.startsWith(`${runnerDir}${path.sep}`)
-      );
-    });
+  if (!source.includes("kouetsu")) return false;
+  const sourceFile = ts.createSourceFile(
+    fromFile,
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+  );
+  let found = false;
+  const checkSpecifier = (specifier: ts.Expression) => {
+    if (!ts.isStringLiteralLike(specifier)) return;
+    const resolved = path.resolve(path.dirname(fromFile), specifier.text);
+    if (
+      resolved === runnerDir ||
+      resolved.startsWith(`${runnerDir}${path.sep}`)
+    )
+      found = true;
+  };
+  const visit = (node: ts.Node) => {
+    if (
+      (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+      node.moduleSpecifier
+    ) {
+      checkSpecifier(node.moduleSpecifier);
+    } else if (
+      ts.isImportTypeNode(node) &&
+      ts.isLiteralTypeNode(node.argument)
+    ) {
+      checkSpecifier(node.argument.literal);
+    } else if (ts.isCallExpression(node)) {
+      if (
+        node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+        node.arguments.length === 1
+      ) {
+        checkSpecifier(node.arguments[0]!);
+      } else if (
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "require" &&
+        node.arguments.length === 1
+      ) {
+        checkSpecifier(node.arguments[0]!);
+      }
+    }
+    if (!found) ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return found;
 }
 
 it("detects imports that point into the runner directory", () => {
@@ -24,6 +62,7 @@ it("detects imports that point into the runner directory", () => {
     'export * from "../electron/main/mastra/kouetsu/kouetsuTypoRun.js";',
     "void import(`../electron/main/mastra/kouetsu/kouetsuTypoRun.js`);",
     'import type { Example } from "../electron/main/mastra/kouetsu/kouetsuTypoRun.js";',
+    'type Example = import("../electron/main/mastra/kouetsu/kouetsuTypoRun.js").Example;',
     'require("../electron/main/mastra/kouetsu/kouetsuTypoRun.js");',
   ]) {
     expect(referencesRunner(statement, fromFile)).toBe(true);

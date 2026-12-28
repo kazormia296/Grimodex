@@ -58,6 +58,42 @@ describe("runKouetsuTypo", () => {
     expect(result).toEqual({ kind: "done", savedCount: 5 });
   });
 
+  it("serializes saves in input order", async () => {
+    const firstSave = deferred<void>();
+    const saved: string[] = [];
+    let activeSaves = 0;
+    let maximumActiveSaves = 0;
+    const save = vi.fn(async (scene: Scene) => {
+      saved.push(scene.id);
+      activeSaves += 1;
+      maximumActiveSaves = Math.max(maximumActiveSaves, activeSaves);
+      if (scene.id === "1") await firstSave.promise;
+      activeSaves -= 1;
+    });
+    const secondSent = deferred<void>();
+    const run = runKouetsuTypo({
+      scenes: scenes.slice(0, 2),
+      mode: "multi",
+      signal: new AbortController().signal,
+      send: async (scene) => {
+        if (scene.id === "2") secondSent.resolve();
+        return scene.id;
+      },
+      save,
+    });
+
+    await vi.waitFor(() => expect(saved).toEqual(["1"]));
+    await secondSent.promise;
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(saved).toEqual(["1"]);
+    firstSave.resolve();
+
+    const result = await run;
+    expect(saved).toEqual(["1", "2"]);
+    expect(maximumActiveSaves).toBe(1);
+    expect(result).toEqual({ kind: "done", savedCount: 2 });
+  });
+
   it("saves successful scenes around a failed scene", async () => {
     const saved: string[] = [];
     const result = await runKouetsuTypo({
@@ -190,7 +226,7 @@ describe("runKouetsuTypo", () => {
       save: vi.fn(),
     });
     expect(send).not.toHaveBeenCalled();
-    expect(result.kind).toBe("cancelled");
+    expect(result).toEqual({ kind: "cancelled", savedCount: 0 });
   });
 
   it("keeps done when abort follows full completion", async () => {
@@ -205,7 +241,7 @@ describe("runKouetsuTypo", () => {
         controller.abort();
       },
     });
-    expect(result.kind).toBe("done");
+    expect(result).toEqual({ kind: "done", savedCount: 2 });
   });
 
   it("collects active sends after abort without starting more", async () => {
@@ -233,7 +269,7 @@ describe("runKouetsuTypo", () => {
     const result = await run;
     expect(sent).toEqual(["1", "2", "3"]);
     expect(saved).toEqual(["1", "2", "3"]);
-    expect(result.kind).toBe("done");
+    expect(result).toEqual({ kind: "done", savedCount: 3 });
   });
 
   it("returns cancelled when abort leaves unsent scenes", async () => {
@@ -242,7 +278,7 @@ describe("runKouetsuTypo", () => {
     const sent: string[] = [];
     const saved: string[] = [];
     const run = runKouetsuTypo({
-      scenes: scenes.slice(0, 5),
+      scenes: scenes.slice(0, 4),
       mode: "multi",
       signal: controller.signal,
       send: vi.fn(async (scene) => {
@@ -255,11 +291,14 @@ describe("runKouetsuTypo", () => {
     });
     await vi.waitFor(() => expect(sent).toHaveLength(4));
     controller.abort();
-    gates.forEach((gate, index) => gate.resolve(String(index + 1)));
+    gates.forEach((gate, index) => {
+      if (index === 1) gate.reject(new Error("bad"));
+      else gate.resolve(String(index + 1));
+    });
     const result = await run;
     expect(sent).toHaveLength(4);
-    expect(saved).toEqual(["1", "2", "3", "4"]);
-    expect(result.kind).toBe("cancelled");
+    expect(saved).toEqual(["1", "3", "4"]);
+    expect(result).toEqual({ kind: "cancelled", savedCount: 3 });
   });
 
   it("cancels when only a blank scene remains unstarted", async () => {
@@ -279,7 +318,7 @@ describe("runKouetsuTypo", () => {
     await vi.waitFor(() => expect(sent).toHaveLength(4));
     controller.abort();
     gates.forEach((gate, index) => gate.resolve(String(index + 1)));
-    expect((await run).kind).toBe("cancelled");
+    expect(await run).toEqual({ kind: "cancelled", savedCount: 4 });
   });
 
   it("cancels when an active send fails after abort", async () => {
@@ -302,7 +341,7 @@ describe("runKouetsuTypo", () => {
     gates[1]!.reject(new Error("bad"));
     gates[2]!.resolve("3");
     gates[3]!.resolve("4");
-    expect((await run).kind).toBe("cancelled");
+    expect(await run).toEqual({ kind: "cancelled", savedCount: 3 });
   });
 
   it("rethrows the original single-scene error", async () => {
