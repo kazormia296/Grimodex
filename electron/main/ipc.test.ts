@@ -2,7 +2,7 @@ import type {
   AgentAuthorityCapabilityGrant,
   LegacyRunRecording,
 } from "./ipc.js";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { createServer } from "node:http";
 import { approvalFixture } from "./mastraApproval.testSupport.js";
 import {
@@ -31,6 +31,7 @@ import StarterKit from "@tiptap/starter-kit";
 
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
 import { IPC, NAPI_COMMANDS, WireErrorValue } from "../shared/ipcContract.js";
+import { AI_REQUEST_STOPPED_BY_USER } from "../shared/aiRequestStop.js";
 import { wrapBackendForProductJourneyAi } from "./productJourneyAi.js";
 import {
   MAIN_EVENT_UPDATE_APPROVAL_SIDECAR,
@@ -9779,6 +9780,39 @@ describe("NIR-1 router sender binding", () => {
       expect(audit).not.toHaveBeenCalled();
     });
 
+    it("不正な message を Native へ送信しない", async () => {
+      let requests = 0;
+      const server = createServer((_request, response) => {
+        requests++;
+        response.end("not reached");
+      });
+      server.listen(0);
+      await once(server, "listening");
+      const address = server.address();
+      expect(address && typeof address !== "string").toBe(true);
+      const url = `http://127.0.0.1:${(address as { port: number }).port}/`;
+      const { invoke, send, run } = setup(true);
+      try {
+        for (const content of [
+          [{ type: "image", image: url }],
+          [{ type: "file", data: url, mediaType: "image/png" }],
+        ]) {
+          const result = await invoke({
+            ...args,
+            messages: [{ role: "user", content }],
+          });
+          expect(result).toMatchObject({ ok: false });
+        }
+        expect(send).not.toHaveBeenCalled();
+        expect(run).not.toHaveBeenCalled();
+        expect(requests).toBe(0);
+      } finally {
+        const closed = once(server, "close");
+        server.close();
+        await closed;
+      }
+    });
+
     it.each(["narrative_observation_extract", "narrative_event_synthesize"])(
       "%s は Mastra を通って一度だけ送る",
       async (pathId) => {
@@ -9863,6 +9897,18 @@ describe("NIR-1 router sender binding", () => {
       expect(send).not.toHaveBeenCalled();
     });
 
+    it.each([
+      { role: "user", content: [] },
+      { role: "user", content: "text", parts: [] },
+    ])("SDK にはテキスト形式の履歴だけを渡す: %o", async (message) => {
+      const { invoke, run, send } = setup(true);
+      expect(await invoke({ ...args, messages: [message] })).toMatchObject({
+        ok: false,
+      });
+      expect(run).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+    });
+
     it("本文の型を確認し、余分な key を拒む", async () => {
       const invalid = setup(true);
       expect(
@@ -9920,6 +9966,146 @@ describe("NIR-1 router sender binding", () => {
         );
       }
     });
+  });
+
+  it("send_agent_message は開閉で送信先を選ぶ", async () => {
+    const settings = { provider: "openai", model: "fixture-model" };
+    const response = {
+      blocks: [{ type: "text", content: "answer" }],
+      stopReason: "end_turn",
+    };
+    const sendAgentMessage = vi
+      .fn<NonNullable<NapiBackendLike["sendAgentMessage"]>>()
+      .mockResolvedValue(JSON.stringify(response));
+    const gate = vi
+      .spyOn(mastraGate, "openMastraAgentTurnGate")
+      .mockReturnValueOnce(true)
+      .mockReturnValue(false);
+    const load = vi
+      .spyOn(mastraLoader, "loadMastraRoundTrip")
+      .mockReturnValue(runRoundTrip);
+    registerIpcRouter(
+      {
+        getAiSettings: async () => JSON.stringify(settings),
+        sendAgentMessage,
+      } as unknown as NapiBackendLike,
+      {},
+      { resolveApiKeyForRequest: () => "fixture" },
+    );
+    const request = {
+      messages: [
+        { role: "user", content: "context" },
+        {
+          role: "assistant",
+          content: "Searching.",
+          toolUses: [{ id: "call", name: "search_codex", input: {} }],
+        },
+        {
+          role: "tool_result",
+          toolUseId: "call",
+          content: "found",
+          isError: false,
+        },
+      ],
+      tools: [],
+      thinking: { type: "enabled", budget_tokens: 1024 },
+      provider: "openai",
+      model: "fixture-model",
+      auditContext: {
+        expectedWorkspacePath: "/workspace",
+        projectId: "project",
+        operationId: "operation",
+        executionId: "execution",
+        parentExecutionId: null,
+        pathId: "context_creator",
+      },
+    };
+    const invoke = invokeHandler();
+    const event = { sender: { id: 42 } };
+    expect(await invoke(event, "send_agent_message", request)).toMatchObject({
+      ok: true,
+      value: response,
+    });
+    expect(load).toHaveBeenCalledExactlyOnceWith(true);
+    expect(sendAgentMessage).toHaveBeenCalledOnce();
+    expect(sendAgentMessage.mock.calls[0]?.[0]).toMatchObject({
+      messages: request.messages,
+    });
+    gate.mockReturnValue(false);
+    registerIpcRouter(
+      {
+        getAiSettings: async () => JSON.stringify(settings),
+        sendAgentMessage,
+      } as unknown as NapiBackendLike,
+      {},
+      { resolveApiKeyForRequest: () => "fixture" },
+    );
+    const closedRequest = {
+      ...request,
+      messages: [{ role: "user", content: "closed" }],
+    };
+    expect(
+      await invokeHandler()(event, "send_agent_message", closedRequest),
+    ).toMatchObject({
+      ok: true,
+      value: response,
+    });
+    expect(load).toHaveBeenCalledOnce();
+    expect(sendAgentMessage.mock.calls[1]?.[0]).toBe(closedRequest);
+  });
+
+  it("IPC 経由の停止要求が実行中の送信へ届く", async () => {
+    const settings = { provider: "openai", model: "fixture-model" };
+    let signal: AbortSignal | undefined;
+    const run = vi.fn<typeof runRoundTrip>(({ signal: current }) => {
+      signal = current;
+      return new Promise((_, reject) =>
+        current.addEventListener("abort", () => reject(current.reason), {
+          once: true,
+        }),
+      );
+    });
+    vi.spyOn(mastraGate, "openMastraAgentTurnGate").mockReturnValue(true);
+    vi.spyOn(mastraLoader, "loadMastraRoundTrip").mockReturnValue(run);
+    const abortChatStream = vi.fn(async () => true);
+    const sendAgentMessage = vi.fn(async () => "{}");
+    registerIpcRouter(
+      {
+        getAiSettings: async () => JSON.stringify(settings),
+        sendAgentMessage,
+        abortChatStream,
+      } as unknown as NapiBackendLike,
+      {},
+      { resolveApiKeyForRequest: () => "fixture" },
+    );
+    const request = {
+      messages: [{ role: "user", content: "context" }],
+      tools: [],
+      provider: "openai",
+      model: "fixture-model",
+      auditContext: {
+        expectedWorkspacePath: "/workspace",
+        projectId: "project",
+        operationId: "operation",
+        executionId: "execution",
+        parentExecutionId: null,
+        pathId: "context_creator",
+      },
+    };
+    const invoke = invokeHandler();
+    const event = { sender: { id: 42 } };
+    const pending = invoke(event, "send_agent_message", request);
+    await vi.waitFor(() => expect(signal).toBeDefined());
+    expect(
+      await invoke(event, "abort_chat_stream", { streamId: "execution" }),
+    ).toMatchObject({ ok: true });
+    await expect(pending).resolves.toEqual({
+      ok: false,
+      error: AI_REQUEST_STOPPED_BY_USER,
+    });
+    expect(signal?.aborted).toBe(true);
+    expect(sendAgentMessage).not.toHaveBeenCalled();
+    expect(abortChatStream).toHaveBeenCalledWith("execution");
   });
 
   describe("接続テストの単発送信", () => {

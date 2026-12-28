@@ -295,6 +295,54 @@ fn a_scene_or_chapter_move_and_its_inverse_both_require_review() -> Result<()> {
     Ok(())
 }
 
+fn sort_key(db: &Database, node: &str) -> Result<String> {
+    db.with_conn(|c| {
+        Ok(c.query_row(
+            "SELECT sort_order FROM tree_nodes WHERE id=?1",
+            [node],
+            |row| row.get(0),
+        )?)
+    })
+}
+
+/// A Scene or chapter that shares its key with an earlier sibling gets another
+/// key when the workspace opens. That is a move, so the approval needs review.
+#[test]
+fn a_key_assigned_on_open_to_a_scene_or_chapter_requires_review() -> Result<()> {
+    // `nir1` was inserted first, so it keeps the key it is given.
+    for (node, tie) in [
+        (
+            "a3-source",
+            "UPDATE tree_nodes SET parent_id='chapter', sort_order='a0' WHERE id='nir1'",
+        ),
+        (
+            "chapter",
+            "UPDATE tree_nodes SET sort_order='Zz' WHERE id='nir1'",
+        ),
+    ] {
+        let db = fixture()?;
+        approve(&db, "a3-source", &["nir1-edge"])?;
+        assert_eq!(row(&db)?["status"], "confirmed", "{node}");
+        let before = sort_key(&db, node)?;
+        sql(&db, tie)?;
+        // The assignment on open opens a second connection, so it needs a file.
+        let dir = std::env::temp_dir().join(format!("open-order-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("grimodex.db");
+        db.with_conn(|c| Ok(c.execute("VACUUM INTO ?1", [path.to_str().unwrap()])?))?;
+        let opened = Database::new(&path)?;
+        crate::domain_writes::tree_order_maintenance::repair(&opened, &path)?;
+        let key = sort_key(&opened, node)?;
+        assert_ne!(key, before, "{node}");
+        let item = row(&opened)?;
+        assert_eq!(item["status"], "needsReview", "{node}");
+        assert_eq!(item["staleReason"], "sceneMoved", "{node}");
+        drop(opened);
+        std::fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn an_unarchived_scene_still_requires_review() -> Result<()> {
     let db = fixture()?;

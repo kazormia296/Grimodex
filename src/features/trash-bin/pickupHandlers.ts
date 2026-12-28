@@ -22,6 +22,7 @@ import { insertTrashItemIntoEditor } from "./editorInsert";
 import type { TrashItemData, TrashSubKind } from "./types";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useCodexStore } from "@/features/codex/codexStore";
+import { scheduleMentionBackfillAfterCreate } from "@/features/codex/mentionBackfill";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
 import { useMapStore } from "@/features/map/mapStore";
 import { useForeshadowStore } from "@/features/foreshadow/foreshadowStore";
@@ -88,6 +89,9 @@ export async function dispatchDrop(
   }
   if (simpleStructuralRestore) {
     const restored = await restoreStructuralTrashItem(item, {});
+    if (item.subKind === "codex-entry") {
+      scheduleMentionBackfillAfterCreate(projectId);
+    }
     return { ok: true, ...restored };
   }
   if (mapStructuralRestore) {

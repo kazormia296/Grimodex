@@ -87,9 +87,11 @@ import {
 import { createRevision, writeRevision } from "@/features/revision/api";
 import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import {
+  acceptDiskContent,
   beginDiskScan,
   forgetDiskContents,
   isKnownDiskContent,
+  moveDiskContent,
   rememberDiskContent,
 } from "./diskContentBaseline";
 import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
@@ -1391,6 +1393,9 @@ async function reconcilePathSpellings(
       assertMountAuthorityCurrent(isCurrent);
       await updateNode(node.id, patch);
       assertMountAuthorityCurrent(isCurrent);
+      if (nodeType === "scene" && node.sourceUri) {
+        moveDiskContent(node.id, node.sourceUri, patch.sourceUri);
+      }
       nodes[index] = { ...node, ...patch };
       taken.add(path);
     }
@@ -2016,6 +2021,19 @@ async function syncFileCache(
       isCurrent,
     );
     if (imported) return;
+  }
+  // 排他の中で見つかった下書きも、本文や控えを書き換える前に確認する。
+  if (bodyChanged && hasLocalSceneDraft(nodeId)) {
+    if (!replaceBody && parsed) {
+      assertMountAuthorityCurrent(isCurrent);
+      useExternalRootStore.getState().enqueueConflict({
+        sceneId: nodeId,
+        ...parsed,
+        incomingContent: file.content,
+        incomingMtime: file.mtime,
+      });
+    }
+    return;
   }
   const pmJson = JSON.stringify(markdownToPmJson(file.content));
   const charCount = countSceneBodyCharsFromJson(pmJson);
@@ -2765,6 +2783,7 @@ async function handleFileRenamed(
     sortOrder: sortOrderForFilename(newRelPath),
   });
   assertMountAuthorityCurrent(isCurrent);
+  moveDiskContent(node.id, oldUri, newUri);
   await useTreeStore.getState().loadTree(projectId, workspaceOpenRevision);
   assertMountAuthorityCurrent(isCurrent);
   toast.info(
@@ -2811,6 +2830,10 @@ export async function resolveReloadConflict(
 ): Promise<void> {
   const conflict = useExternalRootStore.getState().conflicts[0];
   if (!conflict) return;
+  const { sceneId, rootId, relPath, incomingContent } = conflict;
+  const uri = buildSourceUri(rootId, relPath);
+  const isPending = () =>
+    useExternalRootStore.getState().conflicts.includes(conflict);
   // 答えた競合だけを外す（答えている間に置き換わった新しい競合は残す）。
   const settle = () =>
     useExternalRootStore.setState((s) => ({
@@ -2820,45 +2843,63 @@ export async function resolveReloadConflict(
     if (!canScheduleQuiescenceMutation()) return;
     const documentKey: DocumentKey = {
       kind: "tree",
-      id: conflict.sceneId,
+      id: sceneId,
       storage: "file",
     };
 
-    // runExclusiveDocumentMutation publishes the read-only lease
-    // synchronously but invokes its callback in a microtask behind every
-    // already-issued local save. Use that synchronous window to cancel live
-    // debounce drafts immediately, before they can become another save.
-    let initialWriteBackCancellation: Promise<void> = Promise.resolve();
-    const reload = runExclusiveDocumentMutation(
+    await runExclusiveDocumentMutation(
       documentKey,
       async ({ markAuthoritativeMutation }) => {
-        await initialWriteBackCancellation;
-        // A save already running when the user chose Reload can persist and
-        // schedule OUT after the first cancellation snapshot. Drain the DB
-        // chain, discard any failure/pending state it left on the live
-        // AutoSave, then cancel OUT again to a fixed point.
-        await awaitPendingSceneContentWrite(conflict.sceneId);
+        const refreshConflict = async (disk: string) => {
+          const incomingMtime = await mountApi.getExternalFileMtime(
+            rootId,
+            relPath,
+          );
+          if (isPending()) {
+            useExternalRootStore.getState().enqueueConflict({
+              ...conflict,
+              incomingContent: disk,
+              incomingMtime,
+            });
+          }
+        };
+        // 表示した本文と違えば、書き戻し予約も下書きも残す。
+        const disk = await mountApi.readExternalFile(rootId, relPath);
+        if (disk !== incomingContent) return refreshConflict(disk);
+
+        await awaitPendingSceneContentWrite(sceneId);
+        // 復旧用の本文を読めない場合は、元の予約を取り消さない。
+        const pendingContent = hasPendingWriteBack(sceneId)
+          ? await loadSceneContent(sceneId)
+          : undefined;
+        let latest: string;
+        let written = false;
+        try {
+          await cancelWriteBack(sceneId);
+          await awaitPendingSceneContentWrite(sceneId);
+          await cancelWriteBack(sceneId);
+
+          // 取消しを待つ間の変更を拾い、照合から書込み開始までは await を挟まない。
+          latest = await mountApi.readExternalFile(rootId, relPath);
+          if (latest === incomingContent) {
+            useExternalRootStore.getState().mutePath(rootId, relPath);
+            await mountApi.writeExternalFile(rootId, relPath, incomingContent);
+            written = true;
+          }
+        } finally {
+          if (!written && pendingContent !== undefined) {
+            scheduleWriteBack(sceneId, uri, pendingContent);
+          }
+        }
+        if (!written) return refreshConflict(latest);
+
         discardAutoSavesForDocument(documentKey);
         discardRegisteredDocumentDrafts(documentKey);
-        await cancelWriteBack(conflict.sceneId);
-        await awaitPendingSceneContentWrite(conflict.sceneId);
-        await cancelWriteBack(conflict.sceneId);
-
-        // The disk version is now the explicit winner. Muting prevents this
-        // restorative write from re-entering the watcher as another conflict.
-        useExternalRootStore
-          .getState()
-          .mutePath(conflict.rootId, conflict.relPath);
-        await mountApi.writeExternalFile(
-          conflict.rootId,
-          conflict.relPath,
-          conflict.incomingContent,
-        );
         await applyExternalContent(
-          conflict.sceneId,
-          conflict.rootId,
-          conflict.relPath,
-          conflict.incomingContent,
+          sceneId,
+          rootId,
+          relPath,
+          incomingContent,
           conflict.incomingMtime,
           getCurrentProjectId(),
           () => true,
@@ -2866,25 +2907,19 @@ export async function resolveReloadConflict(
           markAuthoritativeMutation,
         );
       },
+      { didMutate: () => false },
     );
-    discardAutoSavesForDocument(documentKey);
-    discardRegisteredDocumentDrafts(documentKey);
-    initialWriteBackCancellation = cancelWriteBack(conflict.sceneId);
-    await reload;
     settle();
     return;
   }
   // 書き出しの予約まで競合を保ち、その間のマウント解除を止める。
-  await awaitPendingSceneContentWrite(conflict.sceneId);
-  if (!useExternalRootStore.getState().conflicts.includes(conflict)) return;
-  const content = await loadSceneContent(conflict.sceneId);
-  if (!useExternalRootStore.getState().conflicts.includes(conflict)) return;
+  await awaitPendingSceneContentWrite(sceneId);
+  if (!isPending()) return;
+  const content = await loadSceneContent(sceneId);
+  if (!isPending()) return;
   if (content !== "{}") {
-    scheduleWriteBack(
-      conflict.sceneId,
-      buildSourceUri(conflict.rootId, conflict.relPath),
-      content,
-    );
+    acceptDiskContent(sceneId, uri, incomingContent);
+    scheduleWriteBack(sceneId, uri, content);
   }
   settle();
 }

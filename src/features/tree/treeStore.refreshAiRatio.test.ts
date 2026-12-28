@@ -16,6 +16,7 @@ vi.mock("@/lib/tauri", () => ({
 
 vi.mock("@/application/project/currentProjectAuthority", () => ({
   getCurrentProjectId: () => "p1",
+  subscribeCurrentProjectChange: () => () => false,
 }));
 
 import { useTreeStore } from "./treeStore";
