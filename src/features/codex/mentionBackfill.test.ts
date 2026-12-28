@@ -63,10 +63,15 @@ vi.mock("./mentionRescanSource", async (importOriginal) => {
   };
 });
 vi.mock("./codexMatchTargets", () => ({ listCodexMatchTargets: vi.fn() }));
+// 実時間の digest（crypto.subtle）は fake timers の窓の外で終わるので、試験では
+// 項目の組の指紋を同期の文字列に置き換える。指紋は組が同じなら同じ、違えば違う、だけ使う。
 vi.mock("./bodyMentionIndexState", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./bodyMentionIndexState")>()),
   listUnindexedBodyMentionScenes: vi.fn(),
   recordBodyMentionScans: vi.fn(),
+  matcherHash: vi.fn(async (entries: readonly unknown[]) =>
+    JSON.stringify(entries),
+  ),
 }));
 vi.mock("@/features/editor/beat/bodyMentionApi", () => ({
   upsertSceneBodyMentions: vi.fn(),
@@ -135,10 +140,17 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+// 実時間へ戻す前に、fake timers の上で連鎖を最後まで進める。途中で戻すと、
+// 次の段の timer が捨てられて走査が止まる（連鎖の段の数は実装に合わせて多めに取る）。
+async function drainFakeTimers() {
+  for (let i = 0; i < 100; i++) await vi.advanceTimersByTimeAsync(50);
+}
+
 async function fireReservation() {
   vi.useFakeTimers();
   schedule(project);
   await vi.advanceTimersByTimeAsync(2500);
+  await drainFakeTimers();
   vi.useRealTimers();
 }
 
@@ -154,6 +166,7 @@ it("作成が5回続くと最後の2.5秒後に各場面を1回だけ照合す�
   await vi.advanceTimersByTimeAsync(1999);
   expect(loadEntries).not.toHaveBeenCalled();
   await vi.advanceTimersByTimeAsync(1);
+  await drainFakeTimers();
   vi.useRealTimers();
   await vi.waitFor(
     () => expect(loadEntries).toHaveBeenCalledTimes(2),
