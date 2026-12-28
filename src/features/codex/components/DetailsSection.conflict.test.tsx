@@ -1349,12 +1349,16 @@ async function keepErrors() {
   }
 }
 
-async function expectKeepInterrupted(expected: string, writes = 0) {
+async function expectKeepInterrupted(
+  expected: string,
+  writes = 0,
+  stored = doc(expected),
+) {
   const key = useExternalWriteStore.getState().conflicts[0].documentKey!;
   const before = mutate.mock.calls.length;
   const errors = await keepErrors();
   expect(mutate).toHaveBeenCalledTimes(before + writes);
-  expect(savedDetail()?.value).toBe(doc(expected));
+  expect(savedDetail()?.value).toBe(stored);
   expect(banner()).toBeInTheDocument();
   expect(textEditor().getText()).toBe(local);
   expect(errors).toEqual([
@@ -1492,5 +1496,20 @@ it("帯の後に空の文字欄の保存表現だけが変わっても保持で�
   await elapse();
   expect(banner()).toBeInTheDocument();
   externalValueWrite(fieldId, "");
+  await expectKeepSaved();
+});
+
+it("読めずに出た帯の後に文字欄の値が空になると、保持は止め、押し直すと保存する", async () => {
+  await mountDetails();
+  typeDetail(local);
+  externalDetailWrite(original);
+  mutate.mockImplementationOnce((payload) => {
+    read.mockRejectedValueOnce(new Error("読み取り失敗"));
+    return persistDetail(payload);
+  });
+  await elapse();
+  expect(banner()).toBeInTheDocument();
+  externalValueWrite(fieldId, "");
+  await expectKeepInterrupted("", 0, "");
   await expectKeepSaved();
 });

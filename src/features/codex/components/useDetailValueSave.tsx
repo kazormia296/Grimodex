@@ -140,7 +140,11 @@ export function useDetailRowSave({
   const [editorKey, setEditorKey] = useState(0);
   const valueRef = useRef(value);
   const baseRef = useRef<
-    DetailValueBase & { conflicted?: boolean; seenValue?: string | null }
+    DetailValueBase & {
+      conflicted?: boolean;
+      seenValue?: string | null;
+      seenMissing?: boolean;
+    }
   >(initial);
   const editGeneration = useRef(0);
   const retired = useRef(false);
@@ -154,7 +158,12 @@ export function useDetailRowSave({
     setEditorKey((key) => key + 1);
   };
   const rememberSeenValue = (row: DetailValueBase | null) => {
-    if (row) baseRef.current = { ...baseRef.current, seenValue: row.value };
+    if (row)
+      baseRef.current = {
+        ...baseRef.current,
+        seenValue: row.value,
+        seenMissing: row.missing,
+      };
   };
   const pauseForConflict = () => {
     // 「保持」の再失敗や、外れた欄でも保存を止める。
@@ -262,10 +271,11 @@ export function useDetailRowSave({
             id: `keep-interrupted:${externalDocumentStateKey(draftKey)}`,
           });
         };
-        const { seenValue } = baseRef.current;
+        const { seenValue, seenMissing } = baseRef.current;
         if (
           seenValue === undefined ||
-          normalize(latest.value) !== normalize(seenValue)
+          normalize(latest.value) !== normalize(seenValue) ||
+          !!latest.missing !== !!seenMissing
         ) {
           notifyInterrupted(latest);
           throw new AlreadyNotifiedSaveError(conflictMessage);
@@ -274,6 +284,7 @@ export function useDetailRowSave({
           ...latest,
           conflicted: true,
           seenValue: latest.value,
+          seenMissing: latest.missing,
         };
         resume();
         try {
@@ -286,6 +297,14 @@ export function useDetailRowSave({
           ) {
             const current = await read().catch(() => null);
             if (!retired.current) notifyInterrupted(current);
+          } else if (baseRef.current.seenValue === undefined) {
+            // 直前の書き込みが成功して土台が今書いた値に進んでいる。その値は DB にあるので、
+            // 次の保持はそれを見た値として比べる。
+            baseRef.current = {
+              ...baseRef.current,
+              seenValue: baseRef.current.value,
+              seenMissing: baseRef.current.missing,
+            };
           }
           throw error;
         }
