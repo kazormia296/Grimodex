@@ -3210,6 +3210,8 @@ fn validate_insert_project(
 }
 
 fn assign_tree_orders(inserts: &mut [SnapshotInsertPlan]) -> anyhow::Result<()> {
+    // 再表示したときも兄弟と鍵が重ならないよう、アーカイブ済みの行も位置を確保する。
+    // 同じ鍵は配列の先頭が保持する。正本の取得順（ORDER BY node_id）をここでも保つ。
     let targets = inserts
         .iter()
         .filter(|insert| insert.table == SnapshotRestoreTable::TreeNodes)
@@ -3225,6 +3227,7 @@ fn assign_tree_orders(inserts: &mut [SnapshotInsertPlan]) -> anyhow::Result<()> 
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
+    // Body 復元は挿入前に対象作品の tree_nodes を全削除するので、既存の兄弟は空として計画する。
     let mut changes = crate::domain_writes::adjusted_tree_orders(&targets, |_| Ok(HashSet::new()))?;
     for insert in inserts {
         if insert.table == SnapshotRestoreTable::TreeNodes {
@@ -5607,11 +5610,87 @@ mod tests {
         create_project_snapshot(&db, snapshot)?;
         let request =
             canonical_restore_payload(&db, "order", "equal-keys", vec![RestoreScope::Body]);
+        let ids: Vec<_> = request
+            .inserts
+            .iter()
+            .filter(|insert| insert.table == SnapshotRestoreTable::TreeNodes)
+            .map(|insert| insert.row["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["t1", "t3", "t4"]);
         apply_project_snapshot_restore(&db, request)?;
         db.with_conn(|conn| {
+            let key: String = conn.query_row(
+                "SELECT sort_order FROM tree_nodes WHERE id = 't1'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(key, "a1");
             let order =
                 crate::narrative_extraction::related_past_scene_ids(conn, "p1", "t4", "reading")?;
             assert_eq!(order, ["t1", "t3"]);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn tree_order_reserves_the_key_of_an_archived_sibling() -> anyhow::Result<()> {
+        let db = fixture();
+        let mut snapshot = empty_snapshot("archived-order");
+        set_link(&db, "t1", None, Some("2026-07-29T00:00:00Z"));
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order)
+                 VALUES ('t3', 'p1', 'scene', 'Three', 'a')",
+                [],
+            )?;
+            Ok(())
+        })?;
+        let mut live = snapshot.tree_rows[0].clone();
+        live["node_id"] = json!("t3");
+        live["title"] = json!("Three");
+        snapshot.tree_rows.push(live);
+        create_project_snapshot(&db, snapshot)?;
+        let request =
+            canonical_restore_payload(&db, "order", "archived-order", vec![RestoreScope::Body]);
+        apply_project_snapshot_restore(&db, request)?;
+        db.with_conn(|conn| {
+            let rows = query_rows(
+                conn,
+                "SELECT id, archived_at, sort_order FROM tree_nodes WHERE project_id = 'p1' ORDER BY id",
+                &[],
+            )?;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0]["id"], "t1");
+            assert!(!rows[0]["archived_at"].is_null());
+            assert_eq!(rows[0]["sort_order"], "a");
+            assert!(rows[1]["archived_at"].is_null());
+            assert_ne!(rows[1]["sort_order"], rows[0]["sort_order"]);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn body_restore_starts_with_an_empty_project_tree() -> anyhow::Result<()> {
+        let db = fixture();
+        create_project_snapshot(&db, empty_snapshot("empty-tree"))?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO tree_nodes (id, project_id, node_type, sort_order, archived_at)
+                 VALUES ('old', 'p1', 'folder', 'a1', '2026-07-29');
+                 CREATE TEMP TABLE remaining (n INTEGER);
+                 CREATE TEMP TRIGGER count_before_restore BEFORE INSERT ON tree_nodes
+                 WHEN NEW.project_id = 'p1' BEGIN
+                   INSERT INTO remaining SELECT COUNT(*) FROM tree_nodes WHERE project_id = 'p1';
+                 END;",
+            )?;
+            Ok(())
+        })?;
+        let request =
+            canonical_restore_payload(&db, "order", "empty-tree", vec![RestoreScope::Body]);
+        apply_project_snapshot_restore(&db, request)?;
+        db.with_conn(|conn| {
+            let remaining: i64 = conn.query_row("SELECT n FROM remaining", [], |row| row.get(0))?;
+            assert_eq!(remaining, 0);
             Ok(())
         })
     }

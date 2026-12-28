@@ -1210,6 +1210,7 @@ mod tests {
 
     mod phases;
     mod stickies;
+    mod tree_order;
 
     fn test_db() -> Database {
         crate::test_support::current_schema_memory().expect("current-schema fixture")
