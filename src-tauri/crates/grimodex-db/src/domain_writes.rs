@@ -9197,6 +9197,70 @@ mod tests {
         .expect("verify legacy tree denial is atomic");
     }
 
+    #[test]
+    fn ai_tree_plan_undo_after_two_folder_moves() -> anyhow::Result<()> {
+        let db = fixture();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "UPDATE tree_nodes SET parent_id = 'root' WHERE id = 'created-parent'",
+            )?;
+            Ok(())
+        })?;
+        seed_ai_tree_authority(&db, "created-parent");
+        seed_ai_tree_authority(&db, "root");
+        let mut first = ai_tree_payload("lift-folder");
+        first.creates.clear();
+        first.updates = vec![AiTreePlanUpdateInput {
+            id: "created-parent".into(),
+            base_version: 0,
+            placement: Some(AiTreePlanPlacementInput {
+                parent_id: None,
+                sort_order: "a1".into(),
+            }),
+            title: None,
+        }];
+        first.ops = Some(vec![json!({
+            "op": "move", "nodeId": "created-parent", "newParentRef": null,
+        })]);
+        // 子を最上位に出し、別の計画で元の親をその下に置く。
+        let receipt = apply_ai_tree_plan(&db, first)?;
+        apply_ai_tree_plan(&db, ai_move_plan("root", 0))?;
+        let folders = || {
+            db.with_conn(|conn| {
+                Ok((
+                    select_tree_node(conn, "p1", "created-parent")?,
+                    select_tree_node(conn, "p1", "root")?,
+                ))
+            })
+        };
+        let before = folders()?;
+        assert_eq!(before.0["parentId"], Value::Null);
+        assert_eq!(before.1["parentId"], "created-parent");
+
+        let undo = serde_json::from_value(json!({
+            "requestId": "undo-lift",
+            "projectId": "p1",
+            "sessionId": "ai-tree-session",
+            "updatedAt": "2026-08-13T01:03:00Z",
+            "originalTransactionId": receipt["maintenanceTransactionId"],
+            "undoJournalId": receipt["undoJournalId"],
+            "authorityRoute": "history-replay",
+            "caller": "history-controller",
+            "controls": ["original-transaction", "journal-lineage", "typed-writer",
+                         "occ", "change-event", "change-feed"],
+            "expectedVersions": receipt["versions"],
+        }))?;
+        let result = undo_ai_tree_plan(&db, undo);
+        assert_eq!(folders()?, before);
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.starts_with(ai_tree_plan_undo_guard::PLACEMENT_CONFLICT)
+                && error.contains("would create a cycle"),
+            "{error}"
+        );
+        Ok(())
+    }
+
     /// AI の構成案の取り消しは、作った folder の中の場面に phase の anchor がある時、全体を断る。
     /// anchor も台帳も変わらない。
     #[test]
