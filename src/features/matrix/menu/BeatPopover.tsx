@@ -72,9 +72,14 @@ export function BeatPopover({
       document.addEventListener("keydown", onKey);
     }
 
+    function dismissOutside() {
+      // 保存中は欄だけを閉じ、追記の取消は取外し時に行う。
+      if (getBeatDraft(field)?.saving) onClose();
+      else discard(field, onClose);
+    }
     function onOutside(e: MouseEvent) {
       if (ref.current && !ref.current.contains(e.target as Node))
-        discard(field, onClose);
+        dismissOutside();
     }
     function onKey(e: KeyboardEvent) {
       if (e.defaultPrevented) return;
@@ -82,7 +87,7 @@ export function BeatPopover({
       if (e.key === "Escape" && e.keyCode !== 229) {
         e.preventDefault();
         if (e.repeat) return;
-        discard(field, onClose);
+        dismissOutside();
       }
     }
     return () => {
@@ -94,11 +99,11 @@ export function BeatPopover({
     };
   }, [field, onClose, locked]);
 
-  // 固定や onClose の更新ではなく、欄を外す時だけ未保存の稿を解放する。
+  // 保存失敗の稿は、明示的に取り消すか再試行するまで離脱後も残す。
   useLayoutEffect(() => {
     return () => {
       const draft = getBeatDraft(field);
-      if (draft && !draft.saving) void finishBeatDraft(field, draft);
+      if (draft && !draft.failed) void finishBeatDraft(field, draft);
     };
   }, [field]);
 

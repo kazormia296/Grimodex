@@ -169,6 +169,42 @@ it("候補の確定も一度だけ発行し、離脱中に失敗しても同じ�
   expect(getBeatDraft("cell")).toBeUndefined();
 });
 
+it.each(["外クリック", "欄外 Escape"])(
+  "保存中の%sで欄だけを閉じ、成功後に稿を解放する",
+  async (action) => {
+    const write = pending();
+    const view = open(action, "", write.save);
+    await act(() => userEvent.keyboard("first{Enter}"));
+    if (action === "外クリック") fireEvent.mouseDown(document.body);
+    else fireEvent.keyDown(document.body, { key: "Escape" });
+    expect.soft(view.close).toHaveBeenCalledOnce();
+    expect.soft(view.input).not.toBeInTheDocument();
+    expect(getBeatDraft(action)?.text).toBe("first");
+    expect(hasUnresolvedMatrixBeatDrafts()).toBe(true);
+    await act(async () => write.resolve());
+    expect(write.save).toHaveBeenCalledExactlyOnceWith("first");
+    expect(view.close).toHaveBeenCalledOnce();
+    expect(getBeatDraft(action)).toBeUndefined();
+    expect(hasUnresolvedMatrixBeatDrafts()).toBe(false);
+  },
+);
+
+it("保存中の追記後に画面を外すと発行した稿に戻り、成功後に旗が下りる", async () => {
+  const write = pending();
+  const view = open("header", "", write.save);
+  await act(() => userEvent.keyboard("first{Enter}later"));
+  expect(view.input).toHaveValue("firstlater");
+  view.unmount();
+  expect.soft(getBeatDraft("header")?.text).toBe("first");
+  await act(async () => write.resolve());
+  expect(write.save).toHaveBeenCalledExactlyOnceWith("first");
+  expect.soft(getBeatDraft("header")).toBeUndefined();
+  expect.soft(hasUnresolvedMatrixBeatDrafts()).toBe(false);
+  const back = open();
+  expect.soft(back.input).toHaveValue("");
+  back.key("Escape");
+});
+
 it("保存中に再編集して Escape なら未発行分だけ取り消す", async () => {
   const write = pending();
   const view = open("header", "", write.save);

@@ -6,7 +6,9 @@ interface Draft {
   generation: number;
   text: string;
   saving?: { generation: number; text: string };
+  failed?: boolean;
   close?: () => void;
+  stopWatching?: () => void;
 }
 const drafts = new Map<string, Draft>();
 export const getBeatDraft = (field: string) => drafts.get(field);
@@ -39,17 +41,24 @@ export async function finishBeatDraft(
   }
   if (save) {
     draft.saving = { generation, text };
+    draft.failed = false;
     try {
       await save(text.trim());
     } catch {
+      draft.failed = true;
       return;
     } finally {
       draft.saving = undefined;
     }
     if (draft.generation !== generation) return;
   }
+  releaseBeatDraft(field, draft);
+}
+
+export function releaseBeatDraft(field: string, draft: Draft) {
   if (drafts.get(field)?.id !== draft.id) return;
   drafts.delete(field);
+  draft.stopWatching?.();
   draft.release(drafts.size);
   draft.close?.();
 }

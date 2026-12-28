@@ -114,6 +114,28 @@ it("入力・離脱後の保存失敗・別稿の取消を経て最後の保存�
   await check(false);
 });
 
+it("欄を開いたまま保存に失敗してから離脱しても、同じ稿で再試行できる", async () => {
+  const save = vi
+    .fn(async (_text: string) => {})
+    .mockRejectedValueOnce(new Error());
+  const first = open("cell", save);
+  await type("abc{Enter}");
+  expect(save).toHaveBeenCalledExactlyOnceWith("abc");
+  expect(first.input).toBeInTheDocument();
+  expect(getBeatDraft("cell")?.saving).toBeUndefined();
+  await check(true);
+  first.unmount();
+  await check(true);
+  open();
+  await type("x{Escape}");
+  expect(getBeatDraft("header")).toBeUndefined();
+  await check(true);
+  expect(open("cell", save).input).toHaveValue("abc");
+  await type("{Enter}");
+  expect(save).toHaveBeenNthCalledWith(2, "abc");
+  await check(false);
+});
+
 it("本文の保存で稿の旗は消えず、稿の取消で本文の旗も消えない", async () => {
   open();
   await type("a");
