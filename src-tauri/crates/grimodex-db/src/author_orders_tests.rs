@@ -190,8 +190,8 @@ fn author_orders_reject_date_changes_without_a_version_bump() -> anyhow::Result<
     Ok(())
 }
 
-fn check_record(db: &Database, order: &Value, op: &str, day: i64) -> anyhow::Result<()> {
-    let expected = json!({
+fn expected_record(order: &Value, day: i64) -> Value {
+    json!({
         "orderId": order["orderId"],
         "before": {
             "sceneId": "s", "storyTimeOrder": "a1", "queryIdentity": axis(),
@@ -204,13 +204,16 @@ fn check_record(db: &Database, order: &Value, op: &str, day: i64) -> anyhow::Res
             "endTime": null, "endMinute": null, "endGranularity": "none", "precision": "unknown",
             "queryIdentity": axis()
         }
-    });
+    })
+}
+
+fn check_record(db: &Database, op: &str, expected: Value) -> anyhow::Result<()> {
     db.with_conn(|conn| {
         let (history, feed): (String, String) = conn.query_row(
             "SELECT h.payload, f.structural_impact_json FROM change_events h
              JOIN narrative_change_events f ON f.canonical_change_event_uid=h.event_uid
              WHERE h.op_type=?1 AND h.entity_id=?2",
-            rusqlite::params![op, order["orderId"].as_str()],
+            rusqlite::params![op, expected["orderId"].as_str()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         for record in [history, feed] {
@@ -224,7 +227,7 @@ fn check_record(db: &Database, order: &Value, op: &str, day: i64) -> anyhow::Res
 fn author_orders_create_records_only_endpoint_ids_and_time() -> anyhow::Result<()> {
     let db = setup()?;
     let row = add(&db, pair("p", "s", "e"), "create")?;
-    check_record(&db, &row, "author-order.create", 40)
+    check_record(&db, "author-order.create", expected_record(&row, 40))
 }
 
 #[test]
@@ -240,7 +243,61 @@ fn author_orders_cancel_records_the_pair_before_deleting_it() -> anyhow::Result<
     })?;
     let row = &list(&db, "p")?[0];
     remove(&db, "p", row, 0)?;
-    check_record(&db, row, "author-order.cancel", 41)
+    check_record(&db, "author-order.cancel", expected_record(row, 41))
+}
+
+#[test]
+fn author_orders_cancel_after_event_deletion() -> anyhow::Result<()> {
+    let db = setup()?;
+    let order = add(&db, pair("p", "s", "e"), "create")?;
+    db.with_conn(|conn| Ok(conn.execute("DELETE FROM events WHERE id='e'", [])?))?;
+    let row = &list(&db, "p")?[0];
+    assert_eq!(row["seen"]["after"], Value::Null);
+    remove(&db, "p", row, 0)?;
+    assert_eq!(list(&db, "p")?, json!([]));
+    let mut expected = expected_record(&order, 40);
+    expected["after"] = json!({
+        "eventId": "e", "missing": true, "queryIdentity": null,
+        "startTime": null, "startMinute": null, "startGranularity": null,
+        "endTime": null, "endMinute": null, "endGranularity": null, "precision": null
+    });
+    check_record(&db, "author-order.cancel", expected)
+}
+
+#[test]
+fn author_orders_cancel_after_scene_deletion() -> anyhow::Result<()> {
+    let db = setup()?;
+    let order = add(&db, pair("p", "s", "e"), "create")?;
+    db.with_conn(|conn| Ok(conn.execute("DELETE FROM tree_nodes WHERE id='s'", [])?))?;
+    let row = &list(&db, "p")?[0];
+    assert_eq!(row["seen"]["before"], Value::Null);
+    remove(&db, "p", row, 0)?;
+    assert_eq!(list(&db, "p")?, json!([]));
+    let mut expected = expected_record(&order, 40);
+    expected["before"] = json!({
+        "sceneId": "s", "missing": true, "storyTimeOrder": null, "queryIdentity": null,
+        "chronicleStartTime": null, "chronicleStartMinute": null, "chronicleStartGranularity": null,
+        "chronicleEndTime": null, "chronicleEndMinute": null, "chronicleEndGranularity": null,
+        "chroniclePrecision": null
+    });
+    expected["after"]["queryIdentity"] = Value::Null;
+    check_record(&db, "author-order.cancel", expected)
+}
+
+#[test]
+fn author_orders_cancel_rejects_null_for_existing_ends() -> anyhow::Result<()> {
+    let db = setup()?;
+    let order = add(&db, pair("p", "s", "e"), "create")?;
+    for key in ["before", "after"] {
+        let mut stale = order.clone();
+        stale["seen"][key] = Value::Null;
+        assert_eq!(
+            remove(&db, "p", &stale, 0).unwrap_err().to_string(),
+            "AUTHOR_ORDER_STALE"
+        );
+    }
+    assert_eq!(list(&db, "p")?, json!([order]));
+    Ok(())
 }
 
 #[test]

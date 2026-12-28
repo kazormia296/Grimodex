@@ -17,11 +17,13 @@ vi.mock("electron", () => ({ BrowserWindow: {}, dialog: {}, ipcMain: {} }));
 vi.mock("./windows.js", () => ({}));
 
 it("作者の前後関係を実 Native で登録し、一覧の版を使って取り消す", () =>
-  roundTrip(false));
+  roundTrip("direct"));
 it("Main が束縛した両セッションを実 Native に渡して登録する", () =>
-  roundTrip(true));
+  roundTrip("main"));
+it("場面の削除後も実 Native の一覧を使って前後関係を取り消せる", () =>
+  roundTrip("delete-scene"));
 
-async function roundTrip(throughMain: boolean) {
+async function roundTrip(mode: "direct" | "main" | "delete-scene") {
   const { Backend } = createRequire(import.meta.url)(
     "../native/grimodex-node/grimodex-node.node",
   ) as { Backend: new (appData: string) => NapiBackendLike };
@@ -78,7 +80,7 @@ async function roundTrip(throughMain: boolean) {
     const payload = { ...human("create"), ...fields };
     const command = "narrative_author_order_create";
     let args: Record<string, unknown> = { payload };
-    if (throughMain) {
+    if (mode === "main") {
       const { bindRendererAuthorityForIpc } = await import("./ipc.js");
       args = bindRendererAuthorityForIpc(
         command,
@@ -116,8 +118,15 @@ async function roundTrip(throughMain: boolean) {
       rowVersion: 0,
     });
     const list = () => run("narrative_author_order_list", { projectId });
-    const rows = (await list()) as (typeof row)[];
-    expect(rows).toEqual([row]);
+    if (mode === "delete-scene") {
+      await backend.treeNodeDelete({ ...human("delete"), nodeId: "a0" });
+    }
+    const expected =
+      mode === "delete-scene"
+        ? { ...row, seen: { ...row.seen, before: null } }
+        : row;
+    const rows = (await list()) as (typeof expected)[];
+    expect(rows).toEqual([expected]);
     const cancel = {
       ...human("cancel"),
       orderId: rows[0].orderId,
@@ -128,7 +137,7 @@ async function roundTrip(throughMain: boolean) {
         payload: { ...cancel, rowVersion: 1 },
       }),
     ).rejects.toThrow();
-    expect(await list()).toEqual([row]);
+    expect(await list()).toEqual([expected]);
     await run("narrative_author_order_cancel", {
       payload: { ...cancel, rowVersion: rows[0].rowVersion },
     });

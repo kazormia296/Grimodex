@@ -2491,6 +2491,7 @@ function requireAuthorOrderWrite(
   const seen = requireRecord(payload, "seen", command);
   requireExactKeys(seen, ["before", "after"], command);
   for (const key of ["before", "after"]) {
+    if (cancel && seen[key] === null) continue;
     const scene = typeof seen[key] !== "number";
     if (scene) {
       if (!chronicleChecks.sceneSeen(seen[key]))

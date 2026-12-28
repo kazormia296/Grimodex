@@ -15947,6 +15947,53 @@ describe("resolveRequiredAiKeyAndSettings is shared, not copied (MP-3b, DR-MP3-1
   });
 });
 
+describe("作者の前後関係の端が null の場合", () => {
+  it("取り消しでは null をそのまま Native に渡す", async () => {
+    const cancel = vi.fn(async () => "{}");
+    const backend = {
+      narrativeAuthorOrderCancel: cancel,
+    } as unknown as NapiBackendLike;
+    for (const seen of [
+      { before: null, after: 1 },
+      { before: 1, after: null },
+    ]) {
+      const payload = {
+        ...mutationIdentity("cancel"),
+        orderId: "id",
+        rowVersion: 0,
+        seen,
+      };
+      await NAPI_COMMANDS.narrative_author_order_cancel.run(
+        backend,
+        { payload },
+        {} as never,
+      );
+      expect(cancel).toHaveBeenLastCalledWith(payload);
+    }
+  });
+
+  it("登録では null を Native に渡さず拒む", async () => {
+    const create = vi.fn(async () => "{}");
+    const backend = {
+      narrativeAuthorOrderCreate: create,
+    } as unknown as NapiBackendLike;
+    const payload = {
+      ...mutationIdentity("create"),
+      before: { kind: "scene", sceneId: "s" },
+      after: { kind: "event", eventId: "e" },
+      seen: { before: null, after: 1 },
+    };
+    await expect(
+      NAPI_COMMANDS.narrative_author_order_create.run(
+        backend,
+        { payload },
+        {} as never,
+      ),
+    ).rejects.toThrow("invalid scene seen");
+    expect(create).not.toHaveBeenCalled();
+  });
+});
+
 describe("narrative_structure_health_decide の契約（A4・A6）", () => {
   const valid = {
     origin: "human",

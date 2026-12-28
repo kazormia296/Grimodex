@@ -2439,6 +2439,35 @@ pub mod author_orders {
                 }
             }
         }
+
+        fn checked_for_cancel(&self, conn: &Connection, project: &str, seen: &Value) -> Result<Value> {
+            if !seen.is_null() {
+                return self.checked(conn, project, seen);
+            }
+            ensure!(!self.key().1.trim().is_empty(), "AUTHOR_ORDER_STALE");
+            match self {
+                Self::Scene { scene_id } => {
+                    ensure!(self.seen(conn, project)?.is_null(), "AUTHOR_ORDER_STALE");
+                    Ok(json!({
+                        "sceneId": scene_id, "missing": true, "storyTimeOrder": null, "queryIdentity": null,
+                        "chronicleStartTime": null, "chronicleStartMinute": null, "chronicleStartGranularity": null,
+                        "chronicleEndTime": null, "chronicleEndMinute": null, "chronicleEndGranularity": null,
+                        "chroniclePrecision": null
+                    }))
+                }
+                Self::Event { event_id } => {
+                    let exists = conn
+                        .prepare("SELECT 1 FROM events WHERE project_id=?1 AND id=?2")?
+                        .exists(params![project, event_id])?;
+                    ensure!(!exists, "AUTHOR_ORDER_STALE");
+                    Ok(json!({
+                        "eventId": event_id, "missing": true, "queryIdentity": null,
+                        "startTime": null, "startMinute": null, "startGranularity": null,
+                        "endTime": null, "endMinute": null, "endGranularity": null, "precision": null
+                    }))
+                }
+            }
+        }
     }
 
     fn query_identity(raw: Option<String>) -> Result<Option<NarrativeSceneQueryIdentityV1>> {
@@ -2578,8 +2607,8 @@ pub mod author_orders {
                      WHERE project_id=?1 AND order_id=?2 AND row_version=?3",
                     key, |r| Ok((End::from_row(r, 0)?, End::from_row(r, 2)?)),
                 ).optional()?.ok_or_else(|| anyhow::anyhow!("AUTHOR_ORDER_STALE"))?;
-                let ends = (before.checked(tx, &input.project_id, &input.seen.before)?,
-                            after.checked(tx, &input.project_id, &input.seen.after)?);
+                let ends = (before.checked_for_cancel(tx, &input.project_id, &input.seen.before)?,
+                            after.checked_for_cancel(tx, &input.project_id, &input.seen.after)?);
                 let removed = tx.execute(
                     "DELETE FROM narrative_author_orders WHERE project_id=?1 AND order_id=?2 AND row_version=?3", key,
                 )?;
