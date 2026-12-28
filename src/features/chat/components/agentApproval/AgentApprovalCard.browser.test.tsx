@@ -97,6 +97,42 @@ describe("AgentApprovalCard layout", () => {
     }
   });
 
+  it("places each update below its owner heading in a narrow column", async () => {
+    const card: Card = {
+      layout: "fields",
+      toolName: "update_event",
+      target: ref("e1"),
+      fields: [
+        { field: "note", owner: "ai", before: null, after: null },
+        { field: "title", owner: "protected", before: null, after: null },
+      ],
+    };
+    render(
+      <div style={{ width: 280 }}>
+        <AgentApprovalCard projectId="p1" interactionId="i1" api={api(card)} />
+      </div>,
+    );
+    const protectedHeading = await screen.findByRole("heading", {
+      name: "保護された項目",
+    });
+    const aiHeading = screen.getByRole("heading", { name: "AI の項目" });
+    const title = screen
+      .getByTestId("approval-after-title")
+      .getBoundingClientRect();
+    const note = screen
+      .getByTestId("approval-after-note")
+      .getBoundingClientRect();
+    expect(protectedHeading.getBoundingClientRect().bottom).toBeLessThanOrEqual(
+      title.top,
+    );
+    expect(title.bottom).toBeLessThanOrEqual(
+      aiHeading.getBoundingClientRect().top,
+    );
+    expect(aiHeading.getBoundingClientRect().bottom).toBeLessThanOrEqual(
+      note.top,
+    );
+  });
+
   it.each(CARDS)(
     "keeps the %s card inside a narrow column",
     async (_name, card) => {

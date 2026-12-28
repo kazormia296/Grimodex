@@ -1,5 +1,6 @@
 import { CHRONICLE_EVENT_DATE_REQUIRED } from "@/../electron/shared/chronicleEventDate";
 import { deleteAuthorityRefusalText } from "@/../electron/shared/agentDeleteRefusalText";
+import { eventUpdateNullError } from "@/../electron/shared/agentWriteNormalization";
 import i18next from "@/lib/i18n";
 import { countTokens } from "../contextBuilder";
 import {
@@ -271,6 +272,8 @@ export async function updateEventTool(
   ) {
     return fail("update_event", CHRONICLE_EVENT_DATE_REQUIRED);
   }
+  const nullError = eventUpdateNullError(params);
+  if (nullError) return fail("update_event", nullError);
   if (params["startGranularity"] !== undefined) {
     const granularity = coerceGranularity(params["startGranularity"]);
     if (!granularity || granularity === "none") {
@@ -301,12 +304,14 @@ export async function updateEventTool(
       note: params["note"] !== undefined ? str(params["note"]) : undefined,
       kind:
         params["kind"] !== undefined ? coerceKind(params["kind"]) : undefined,
-      primaryCodexId: params["primaryCodexId"]
-        ? str(params["primaryCodexId"])
-        : undefined,
-      locationCodexId: params["locationCodexId"]
-        ? str(params["locationCodexId"])
-        : undefined,
+      primaryCodexId:
+        params["primaryCodexId"] != null
+          ? str(params["primaryCodexId"])
+          : undefined,
+      locationCodexId:
+        params["locationCodexId"] != null
+          ? str(params["locationCodexId"])
+          : undefined,
       startTime:
         params["startTime"] !== undefined
           ? (params["startTime"] as number)

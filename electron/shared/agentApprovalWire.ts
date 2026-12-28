@@ -188,6 +188,8 @@ export type AgentApprovalValue =
 /** `null` は値が無いこと（作成の前、削除の後、空の欄）。 */
 export interface AgentApprovalFieldChange {
   readonly field: AgentApprovalFieldName;
+  /** 更新欄の表示用。main が決め、未指定の欄は保護側に示す。 */
+  readonly owner?: "protected" | "ai";
   readonly before: AgentApprovalValue | null;
   readonly after: AgentApprovalValue | null;
 }

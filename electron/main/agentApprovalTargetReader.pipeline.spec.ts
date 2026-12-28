@@ -404,6 +404,7 @@ describe("agent approval target reader through the real Native addon", () => {
       fields: expect.arrayContaining([
         {
           field: "primaryCodexId",
+          owner: "ai",
           before: { kind: "refs", refs: [{ id: initialId, label: "initial" }] },
           after: {
             kind: "refs",
