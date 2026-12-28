@@ -508,6 +508,44 @@ fn impact_and_empty_scene_do_not_dispatch() {
     assert_eq!(f.events().last().unwrap().0, "execution.failed");
 }
 
+#[test]
+fn abort_flag_with_unsent_scenes_fails_and_clears_hash() {
+    let f = Fixture::multi(2);
+    assert_eq!(f.host.rt.abort_registry().abort_all(), 1);
+    let result = f.finish();
+    assert_eq!(result.status, "failed");
+    assert_eq!(result.summary.as_deref(), Some(ABORTED_MESSAGE));
+    assert_eq!(
+        f.host.rt.events.lock().unwrap().last().unwrap().0,
+        "post_effect:error"
+    );
+    f.host
+        .rt
+        .db
+        .with_conn(|c| {
+            let (status, hash): (String, Option<String>) = c.query_row(
+                "SELECT status, input_hash FROM post_effect_runs WHERE id=?",
+                [&f.run],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(status, "failed");
+            assert_eq!(hash, None);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn abort_flag_after_all_saves_keeps_completed() {
+    let f = Fixture::multi(2);
+    for i in 0..2 {
+        f.success(i, &f.start(i)).unwrap();
+        f.save(i, json!({"findings":[]})).await.unwrap();
+    }
+    f.host.rt.abort_registry().abort_all();
+    assert_eq!(f.finish().status, "completed");
+}
+
 #[tokio::test]
 async fn abort_keeps_in_flight_and_cancels_unused_dispatches() {
     let f = Fixture::multi(3);
@@ -768,6 +806,75 @@ fn skipped_audit_failure_stops_before_later_slots() {
     assert!(f.confirm(1, Some(f.envelope(1)), Step::Issue).is_err());
     assert_eq!(f.finish().status, "failed");
     assert_eq!(f.events().last().unwrap().0, "execution.cancelled");
+}
+
+#[test]
+fn provider_and_assembly_failures_audit_credential_redactions() {
+    let f = Fixture::multi(2);
+    let token = f.start(0);
+    let message = format!(
+        "Bearer test-secret {} {} {}",
+        f.owner, token, f.plans[0].scene_text
+    );
+    f.registry
+        .record_post_effect_dispatch_result(
+            &f.owner,
+            &f.plans[0].key,
+            &token,
+            Outcome::Failure {
+                message: message.clone(),
+            },
+        )
+        .unwrap();
+    f.registry
+        .record_post_effect_failure(&f.owner, Some(&f.plans[1].key), Phase::Assemble, &message)
+        .unwrap();
+    let summary = f.finish().summary.unwrap();
+    let events = f.events();
+    let failures: Vec<_> = events
+        .iter()
+        .filter(|e| e.0 == "execution.failed")
+        .collect();
+    assert_eq!(failures.len(), 2);
+    for (_, payload) in failures {
+        assert_eq!(payload["captureState"], "redacted");
+        let redaction = &payload["redactions"][0];
+        assert_eq!(redaction["category"], "credential");
+        assert_eq!(redaction["originalByteLength"], message.len());
+        assert!(payload["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("[REDACTED:credential]"));
+        for private in ["test-secret", &f.owner, &token, &f.plans[0].scene_text] {
+            assert!(!payload.to_string().contains(private));
+            assert!(!summary.contains(private));
+        }
+    }
+}
+
+#[test]
+fn diagnostic_ignores_short_and_blank_scenes_and_never_rescans_replacements() {
+    let mut args = multi_args(SCENE);
+    args.scenes.resize(4, args.scenes[0].clone());
+    for (scene, text) in args
+        .scenes
+        .iter_mut()
+        .zip(["a", "   ", "private text", "REDACTED"])
+    {
+        scene.scene_text = text.into();
+    }
+    let f = Fixture::new(
+        current_schema_runtime(),
+        Start::Multi(args),
+        AiProvider::Ollama,
+    );
+    f.registry
+        .record_post_effect_failure(&f.owner, None, Phase::Worker, "failed   private text")
+        .unwrap();
+    assert_eq!(
+        f.finish().summary.as_deref(),
+        Some("failed   [REDACTED:credential]")
+    );
 }
 
 #[tokio::test]

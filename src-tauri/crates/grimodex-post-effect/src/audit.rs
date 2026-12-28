@@ -323,6 +323,25 @@ impl<S: PostEffectAuditAppender + ?Sized> Drop for AuditTerminalGuard<S> {
     }
 }
 
+// run 固有の伏字を重ねる前に原文で判定し、原文自体は保持しない。
+pub(crate) struct AuditDiagnostic {
+    pub(crate) message: String,
+    was_redacted: bool,
+    redactions: Value,
+}
+
+impl From<&str> for AuditDiagnostic {
+    fn from(raw: &str) -> Self {
+        let message = sanitize_provider_error(raw);
+        let was_redacted = message != raw;
+        Self {
+            message,
+            was_redacted,
+            redactions: credential_redactions(raw, was_redacted),
+        }
+    }
+}
+
 fn credential_redactions(raw_value: &str, was_redacted: bool) -> Value {
     if !was_redacted {
         return json!([]);
@@ -378,7 +397,7 @@ where
                 &context,
                 &execution_id,
                 request,
-                &raw_error,
+                raw_error.as_str(),
             )?;
             return Err(anyhow::anyhow!(sanitized_error));
         }
@@ -406,11 +425,13 @@ pub(crate) fn append_preparation_failure<S: PostEffectAuditAppender + ?Sized>(
     context: &PostEffectAuditContext,
     execution_id: &str,
     request: PostEffectAiRequest<'_>,
-    raw_error: &str,
+    error: impl Into<AuditDiagnostic>,
 ) -> anyhow::Result<String> {
-    let sanitized_error = sanitize_provider_error(raw_error);
-    let was_redacted = sanitized_error != raw_error;
-    let redactions = credential_redactions(raw_error, was_redacted);
+    let AuditDiagnostic {
+        message: sanitized_error,
+        was_redacted,
+        redactions,
+    } = error.into();
     let provider_override = request
         .role_override
         .provider
@@ -625,20 +646,22 @@ async fn dispatch_audited<S: PostEffectAuditAppender + ?Sized>(
 impl<S: PostEffectAuditAppender + ?Sized> AuditTerminalGuard<S> {
     pub(crate) fn append(
         &mut self,
-        result: Result<&PostEffectAiOutput, &str>,
+        result: Result<&PostEffectAiOutput, impl Into<AuditDiagnostic>>,
     ) -> anyhow::Result<()> {
         let capture_state = self.fallback_capture_state;
         let output = match result {
             Ok(output) => output,
-            Err(raw_error) => {
-                let sanitized_error = sanitize_provider_error(raw_error);
-                let was_redacted = sanitized_error != raw_error;
+            Err(error) => {
+                let AuditDiagnostic {
+                    message: sanitized_error,
+                    was_redacted,
+                    redactions,
+                } = error.into();
                 let failure_capture_state = if was_redacted {
                     "redacted"
                 } else {
                     capture_state
                 };
-                let redactions = credential_redactions(raw_error, was_redacted);
                 self.mark_provider_failure(
                     &sanitized_error,
                     failure_capture_state,

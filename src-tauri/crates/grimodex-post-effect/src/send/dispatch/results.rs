@@ -3,24 +3,37 @@ use super::*;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 impl Run {
-    pub(super) fn diagnostic(&self, owner: &str, message: &str) -> String {
-        let mut text = sanitize_provider_error(message);
-        for secret in std::iter::once(owner)
-            .chain(self.slots.iter().flat_map(|s| {
-                [
-                    s.token.as_str(),
-                    s.version.as_str(),
-                    s.input.scene_text.as_str(),
-                    s.input.codex_payload_json.as_str(),
-                ]
-            }))
-            .chain([self.system.as_str()])
-        {
-            if !secret.is_empty() && text.contains(secret) {
-                text = text.replace(secret, "[REDACTED:credential]");
+    pub(super) fn diagnostic(&self, owner: &str, message: &str) -> AuditDiagnostic {
+        const MASK: &str = "[REDACTED:credential]";
+        let mut diagnostic = AuditDiagnostic::from(message);
+        let mut secrets = vec![MASK, owner, self.system.as_str()];
+        for s in &self.slots {
+            secrets.extend([s.token.as_str(), &s.version, &s.input.codex_payload_json]);
+            let scene = s.input.scene_text.as_str();
+            // 前後の空白を除いて 2 文字以下の本文は診断の一部と区別しない。
+            if scene.trim().chars().nth(2).is_some() {
+                secrets.push(scene);
             }
         }
-        text
+        secrets.retain(|s| !s.is_empty());
+        // 同じ位置では最長の一致を取り、既存の伏字も出力済みの文字も再置換しない。
+        let mut rest = diagnostic.message.as_str();
+        let mut text = String::with_capacity(rest.len());
+        while let Some(ch) = rest.chars().next() {
+            if let Some(tail) = secrets
+                .iter()
+                .filter_map(|s| rest.strip_prefix(*s))
+                .min_by_key(|tail| tail.len())
+            {
+                text.push_str(MASK);
+                rest = tail;
+            } else {
+                text.push(ch);
+                rest = &rest[ch.len_utf8()..];
+            }
+        }
+        diagnostic.message = text;
+        diagnostic
     }
 
     fn contains_private(&self, owner: &str, text: &str) -> bool {
@@ -175,14 +188,13 @@ impl<H: DispatchHost> Registry<H> {
             ) else {
                 unreachable!()
             };
-            d.guard
-                .append(result.as_ref().copied().map_err(String::as_str))
-                .map_err(|_| AuditRejected)?;
             let response_audited = result.is_ok();
-            *state = match result {
+            let next = match &result {
                 Ok(_) => State::Audited,
-                Err(message) => State::Failed(Phase::ProviderCall, message),
+                Err(error) => State::Failed(Phase::ProviderCall, error.message.clone()),
             };
+            d.guard.append(result).map_err(|_| AuditRejected)?;
+            *state = next;
             Ok(Recorded { response_audited })
         })
     }
@@ -204,12 +216,12 @@ impl<H: DispatchHost> Registry<H> {
                 return Err(InvalidResult);
             }
             entry.validate()?;
-            run.stop = Some(run.diagnostic(owner, message));
+            run.stop = Some(run.diagnostic(owner, message).message);
             return Ok(());
         };
         entry.scene(key, |run, i| {
             entry.validate()?;
-            let message = run.diagnostic(owner, message);
+            let diagnostic = run.diagnostic(owner, message);
             let s = &run.slots[i];
             match (&s.state, phase) {
                 (State::Pending | State::Refresh, Phase::Assemble | Phase::Worker) => {
@@ -225,10 +237,10 @@ impl<H: DispatchHost> Registry<H> {
                         }
                         run.next_issue += 1;
                     }
-                    entry.preparation_failure(run, i, phase, &message)
+                    entry.preparation_failure(run, i, phase, diagnostic)
                 }
                 (State::Audited, Phase::Parse | Phase::Save | Phase::Worker) => {
-                    run.slots[i].state = State::Failed(phase, message);
+                    run.slots[i].state = State::Failed(phase, diagnostic.message);
                     Ok(())
                 }
                 _ => Err(InvalidResult),
