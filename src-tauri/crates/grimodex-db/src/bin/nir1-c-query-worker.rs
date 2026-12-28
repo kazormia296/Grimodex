@@ -145,6 +145,18 @@ fn close_protocol_output(output: LineWriter<File>) {
 }
 
 fn main() -> std::process::ExitCode {
+    #[cfg(target_os = "linux")]
+    {
+        let limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: setrlimit reads the initialized limit only during this call.
+        if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) } != 0 {
+            let _ = std::io::stderr().write_all(b"NIR1_C_QUERY_STARTUP_RLIMIT_CORE\n");
+            return std::process::ExitCode::FAILURE;
+        }
+    }
     // Do not print private DB material or panic payloads into the pipe.
     std::panic::set_hook(Box::new(|_| {}));
     #[cfg(feature = "nir1-c-query-test-seam")]
