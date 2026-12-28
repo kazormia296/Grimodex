@@ -60,17 +60,14 @@ function referencesRunner(source: string, fromFile: string) {
 }
 
 it("detects imports that point into the runner directory", () => {
+  // 見本は別の text file に置く（走査は import の形の文字列も読むため、この file には書かない）。
+  const samples = fs
+    .readFileSync(path.join(import.meta.dirname, "kouetsuTypoRun.static.samples.txt"), "utf8")
+    .split("\n")
+    .filter((line) => line.length > 0);
+  expect(samples).toHaveLength(8);
   const fromFile = path.join(repoRoot, "src/example.ts");
-  for (const statement of [
-    'import "../electron/main/mastra/kouetsu/kouetsuTypoRun.js";',
-    'export * from "../electron/main/mastra/kouetsu/kouetsuTypoRun.js";',
-    "void import(`../electron/main/mastra/kouetsu/kouetsuTypoRun.js`);",
-    'import type { Example } from "../electron/main/mastra/kouetsu/kouetsuTypoRun.js";',
-    'type Example = import("../electron/main/mastra/kouetsu/kouetsuTypoRun.js").Example;',
-    'require("../electron/main/mastra/kouetsu/kouetsuTypoRun.js");',
-    'import runner = require("../electron/main/mastra/kouetsu/kouetsuTypoRun.js");',
-    'void import("../electron/main/mastra/kouetsu/kouetsuTypoRun.js", {});',
-  ]) {
+  for (const statement of samples) {
     expect(referencesRunner(statement, fromFile)).toBe(true);
     expect(referencesRunner(`// ${statement}`, fromFile)).toBe(false);
   }
