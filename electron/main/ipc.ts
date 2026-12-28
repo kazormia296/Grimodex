@@ -2326,7 +2326,12 @@ export function registerIpcRouter(
     backend && connectionTestBackend(backend, mastraAgentTurn.open);
   // 単発の送信だけを包む（範囲の外は従来の backend のまま）。
   const singleShotOf = (base: NapiBackendLike | null) =>
-    base && singleShotBackend(base, mastraAgentTurn.open);
+    base &&
+    singleShotBackend(
+      base,
+      mastraAgentTurn.open,
+      mastraTurnOwner?.singleShotRoundTrip,
+    );
   const relatedScenesReconciler = createRelatedScenesReconciler({
     reconcile: async (periodic) => {
       if (!backend?.relatedScenesReconcile)

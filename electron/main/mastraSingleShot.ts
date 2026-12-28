@@ -8,9 +8,18 @@ import {
 /** 1 往復の送信の結果（Mastra の wire 応答）。 */
 type RoundTripSendResult = Awaited<ReturnType<MastraRoundTripInput["send"]>>;
 
+/**
+ * 1 往復の実行口。製品は bundle を読む（既定）。差し込みは main の生成時の引数だけで、
+ * env・IPC・preload からは渡せない（製品の入口は渡さない）。
+ */
+export type SingleShotRoundTrip = (
+  input: MastraRoundTripInput,
+) => Promise<unknown>;
+
 export function singleShotBackend(
   backend: NapiBackendLike,
   open: boolean,
+  roundTrip?: SingleShotRoundTrip,
 ): NapiBackendLike {
   if (!open) return backend;
   const send: NapiBackendLike["sendChatMessage"] = async (
@@ -34,7 +43,7 @@ export function singleShotBackend(
     ) {
       throw new Error("invalid messages for send_chat_message");
     }
-    const run = loadMastraRoundTrip(open);
+    const run = roundTrip ?? loadMastraRoundTrip(open);
     let wire: string | undefined;
     await run({
       mode: "generate",
