@@ -482,6 +482,38 @@ describe("reopening a saved approval", () => {
     },
   );
 
+  it("再起動後の出し直しでは、同じ版でも新しいカードの指紋で承認する", async () => {
+    const readTarget = vi.fn(() => eventTarget(preview));
+    const f = await savedApproval({
+      readTarget,
+      buildCard: () => ({ kind: "card", card: updateCard }),
+    });
+    const first = await f.exchange.reopen(f.input);
+    if (first.kind !== "opened") throw new Error("expected an open card");
+    f.signal.abort();
+    await expect(first.completion).resolves.toEqual({ kind: "aborted" });
+
+    const eventFingerprint = "reopened-fingerprint";
+    readTarget.mockReturnValue(eventTarget({ ...preview, eventFingerprint }));
+    const exchange = createAgentApprovalExchange(f.dependencies);
+    const second = await exchange.reopen({
+      ...f.input,
+      signal: new AbortController().signal,
+    });
+    if (second.kind !== "opened") throw new Error("expected a reopened card");
+    expect(exchange.resolve({ ...query, decision: "approved" })).toBe(
+      "accepted",
+    );
+    await expect(second.completion).resolves.toMatchObject({
+      kind: "approved",
+    });
+    expect(f.dependencies.prepareCapability).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({ eventVersion: 7, eventFingerprint }),
+    );
+  });
+
   describe.each(["request", "reopen"])("出来事の承認 %s", (entry) => {
     async function open(
       target = eventTarget(preview),

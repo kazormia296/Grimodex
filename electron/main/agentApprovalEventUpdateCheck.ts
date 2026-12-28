@@ -1,4 +1,5 @@
 import type { AgentApprovalCard } from "../shared/agentApprovalWire.js";
+import { readObject } from "./agentApprovalEventCard.js";
 import { buildAgentEventUpdateHumanApproval } from "./agentEventUpdateHumanApproval.js";
 
 export function agentApprovalCardFieldNames(
@@ -64,31 +65,25 @@ export function checkAgentEventUpdateApproval(input: {
 }): ReturnType<typeof buildAgentEventUpdateHumanApproval> {
   const refused = { kind: "refused" } as const;
   try {
-    const {
-      shownPreview: shown,
-      currentPreview: current,
-      shownFields,
-      eventId,
-    } = input;
+    const { shownFields, eventId } = input;
+    const shown = readObject(input.shownPreview);
+    const current = readObject(input.currentPreview);
+    const classification = own(shown, "classification");
+    const eventVersion = own(shown, "eventVersion");
+    const eventFingerprint = own(shown, "eventFingerprint");
+    const approvalFields = own(current, "approvalFields");
+    const touchedFields = own(current, "touchedFields");
     if (
       typeof eventId !== "string" ||
       !eventId ||
       shownFields === null ||
       own(shown, "status") !== "preview" ||
       own(current, "status") !== "preview" ||
-      own(shown, "classification") !== own(current, "classification") ||
-      own(shown, "eventVersion") !== own(current, "eventVersion") ||
-      own(shown, "eventFingerprint") !== own(current, "eventFingerprint") ||
-      !sameFields(
-        own(shown, "approvalFields"),
-        own(current, "approvalFields"),
-        "eventId",
-      ) ||
-      !sameFields(
-        own(shown, "touchedFields"),
-        own(current, "touchedFields"),
-        "eventId",
-      ) ||
+      classification !== own(current, "classification") ||
+      eventVersion !== own(current, "eventVersion") ||
+      eventFingerprint !== own(current, "eventFingerprint") ||
+      !sameFields(own(shown, "approvalFields"), approvalFields, "eventId") ||
+      !sameFields(own(shown, "touchedFields"), touchedFields, "eventId") ||
       // 仮の開始日など、版と指紋に含まれない保存値も照合する。
       !sameFields(
         own(own(shown, "plannedState"), "fields"),
@@ -103,7 +98,15 @@ export function checkAgentEventUpdateApproval(input: {
       approvalId: input.approvalId,
       toolCallId: input.toolCallId,
       approvedAt: input.approvedAt,
-      preview: current,
+      // 版と指紋はカードに固定し、照合済みの欄は従来どおり再読込の順にする。
+      preview: {
+        status: "preview",
+        classification,
+        eventVersion,
+        eventFingerprint,
+        approvalFields,
+        touchedFields,
+      },
       shownFields,
     });
   } catch {

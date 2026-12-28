@@ -86,6 +86,23 @@ it("同じ下見では作者の欄にだけ承認の印を作り、題と保存�
   expect(input).toStrictEqual(original);
 });
 
+it("照合後に再読込側の版と指紋が変わっても、印にはカード時点の値を使う", () => {
+  const currentPreview = new Proxy(
+    { ...preview },
+    {
+      getOwnPropertyDescriptor(target, key) {
+        const descriptor = Reflect.getOwnPropertyDescriptor(target, key);
+        if (key === "eventVersion") target.eventVersion++;
+        if (key === "eventFingerprint") target.eventFingerprint = "later";
+        return descriptor;
+      },
+    },
+  );
+  expect(
+    checkAgentEventUpdateApproval({ ...input, currentPreview }),
+  ).toStrictEqual(approval);
+});
+
 it("欄と保存値の並びだけが違っても同じ印を作る", () => {
   expect(
     checkAgentEventUpdateApproval({
