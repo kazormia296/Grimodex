@@ -2325,6 +2325,215 @@ pub fn project_delete(db: &Database, payload: ProjectDeletePayload) -> anyhow::R
     result
 }
 
+/// 作者の前後関係。作品の削除と同じく、書き込みは作品単位で行う。
+pub mod author_orders {
+    use super::*;
+    use anyhow::{ensure, Result};
+    use chrono::Utc;
+    use rusqlite::Connection;
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(
+        tag = "kind",
+        rename_all = "camelCase",
+        rename_all_fields = "camelCase",
+        deny_unknown_fields
+    )]
+    enum End {
+        Scene { scene_id: String },
+        Event { event_id: String },
+    }
+
+    impl End {
+        fn checked(&self, conn: &Connection, project: &str, seen: i64) -> Result<(&str, &str)> {
+            let (kind, id, sql) = match self {
+                Self::Scene { scene_id } => {
+                    ensure!(
+                        is_live_scene(conn, project, scene_id)?,
+                        "AUTHOR_ORDER_STALE"
+                    );
+                    (
+                        "scene",
+                        scene_id,
+                        "SELECT 1 FROM tree_nodes WHERE project_id=?1 AND id=?2 AND version=?3",
+                    )
+                }
+                Self::Event { event_id } => (
+                    "event",
+                    event_id,
+                    "SELECT 1 FROM events WHERE project_id=?1 AND id=?2 AND version=?3",
+                ),
+            };
+            ensure!(
+                seen >= 0
+                    && !id.trim().is_empty()
+                    && conn.prepare(sql)?.exists(params![project, id, seen])?,
+                "AUTHOR_ORDER_STALE"
+            );
+            Ok((kind, id))
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Seen {
+        before: i64,
+        after: i64,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct Create {
+        project_id: String,
+        session_id: String,
+        before: End,
+        after: End,
+        seen: Seen,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct Cancel {
+        project_id: String,
+        session_id: String,
+        order_id: String,
+        seen: i64,
+    }
+
+    pub fn create(
+        db: &Database,
+        input: Create,
+        context: RendererCanonicalWriteContext,
+    ) -> Result<Value> {
+        validate_renderer_authority_context_for_routes(&context, &["human-direct"])?;
+        db.with_conn_mut(|conn| {
+            with_immediate_transaction(conn, |tx| {
+                let project = &input.project_id;
+                let before = input.before.checked(tx, project, input.seen.before)?;
+                let after = input.after.checked(tx, project, input.seen.after)?;
+                let order_id = uuid::Uuid::new_v4().to_string();
+                // 種別と向きを保ち、ID 中の区切り文字で衝突させない。
+                let key = serde_json::to_string(&(before, after))?;
+                tx.execute(
+                    "INSERT INTO narrative_author_orders
+                     (order_id, project_id, before_kind, before_id, after_kind, after_id, semantic_key, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![order_id, project, before.0, before.1, after.0, after.1, key, Utc::now().to_rfc3339()],
+                )?;
+                notify(tx, project, &input.session_id, &order_id, None, context)?;
+                Ok(json!({
+                    "orderId": order_id, "before": input.before, "after": input.after,
+                    "savedMark": "undetermined", "rowVersion": 0
+                }))
+            })
+        })
+    }
+
+    pub fn list(db: &Database, project_id: &str) -> Result<Value> {
+        db.with_read_transaction(|conn| {
+            require_non_empty(project_id, "projectId")?;
+            ensure!(conn.prepare("SELECT 1 FROM projects WHERE id=?1")?.exists([project_id])?, "AUTHOR_ORDER_PROJECT_NOT_FOUND");
+            let mut stmt = conn.prepare(
+                "SELECT order_id, before_kind, before_id, after_kind, after_id, saved_mark, row_version
+                 FROM narrative_author_orders WHERE project_id=?1 ORDER BY created_at, order_id",
+            )?;
+            let rows = stmt.query_map([project_id], |row| {
+                let end = |index: usize| -> rusqlite::Result<End> {
+                    let id = row.get(index + 1)?;
+                    match row.get::<_, String>(index)?.as_str() {
+                        "scene" => Ok(End::Scene { scene_id: id }),
+                        "event" => Ok(End::Event { event_id: id }),
+                        _ => Err(rusqlite::Error::InvalidQuery),
+                    }
+                };
+                Ok(json!({
+                    "orderId": row.get::<_, String>(0)?, "before": end(1)?, "after": end(3)?,
+                    "savedMark": row.get::<_, String>(5)?, "rowVersion": row.get::<_, i64>(6)?
+                }))
+            })?;
+            Ok(Value::Array(rows.collect::<rusqlite::Result<_>>()?))
+        })
+    }
+
+    pub fn cancel(
+        db: &Database,
+        input: Cancel,
+        context: RendererCanonicalWriteContext,
+    ) -> Result<Value> {
+        validate_renderer_authority_context_for_routes(&context, &["human-direct"])?;
+        db.with_conn_mut(|conn| {
+            with_immediate_transaction(conn, |tx| {
+                let removed = tx.execute(
+                    "DELETE FROM narrative_author_orders WHERE project_id=?1 AND order_id=?2 AND row_version=?3",
+                    params![input.project_id, input.order_id, input.seen],
+                )?;
+                ensure!(removed == 1, "AUTHOR_ORDER_STALE");
+                notify(tx, &input.project_id, &input.session_id, &input.order_id, Some(input.seen), context)?;
+                Ok(json!({"orderId": input.order_id}))
+            })
+        })
+    }
+
+    // 端点の内容は履歴にも Change Feed にも複写しない。
+    fn notify(
+        conn: &Connection,
+        project: &str,
+        session: &str,
+        order_id: &str,
+        before_version: Option<i64>,
+        context: RendererCanonicalWriteContext,
+    ) -> Result<()> {
+        let (op, mutation) = if before_version.is_some() {
+            ("author-order.cancel", "delete")
+        } else {
+            ("author-order.create", "create")
+        };
+        let now = Utc::now();
+        append_canonical_and_narrative_change_in_tx(
+            conn,
+            project,
+            session,
+            &AppendChangeEvent {
+                event_uid: context.event_uid.clone(),
+                scene_id: None,
+                domain: "chronicle".into(),
+                op_type: op.into(),
+                entity_type: Some("author-order".into()),
+                entity_id: Some(order_id.into()),
+                payload: json!({"orderId": order_id}).to_string(),
+                timestamp: now.timestamp_millis(),
+            },
+            &AppendNarrativeChangeTransactionInput {
+                project_id: project.into(),
+                request_id: context.request_id,
+                source_domain: op.into(),
+                source_change_event_uid: context.event_uid,
+                cause_kind: NarrativeChangeCauseKind::Forward,
+                origin: context.origin,
+                original_transaction_id: None,
+                commit_id: None,
+                journal_id: None,
+                undo_journal_id: None,
+                application_ids: Vec::new(),
+                occurred_at: now.to_rfc3339(),
+                events: vec![NarrativeChangeEventInput {
+                    object_key: json!({"kind": "author-order", "orderId": order_id}),
+                    change_kind: "order".into(),
+                    mutation_kind: mutation.into(),
+                    before_version,
+                    after_version: before_version.is_none().then_some(0),
+                    before_digest: None,
+                    after_digest: None,
+                    changed_paths: vec!["/author-orders".into()],
+                    text_impact: None,
+                    structural_impact: None,
+                }],
+            },
+        )?;
+        Ok(())
+    }
+}
+
 pub fn create_scan_staging_project(
     db: &Database,
     payload: CreateScanStagingProjectPayload,

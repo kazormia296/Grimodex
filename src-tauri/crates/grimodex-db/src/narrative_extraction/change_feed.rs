@@ -2437,6 +2437,10 @@ fn ensure_feed_object_project_scope(
             "SELECT project_id FROM codex_entries WHERE id = ?1",
             identity("entryId")?,
         )),
+        "author-order" => Some((
+            "SELECT project_id FROM narrative_author_orders WHERE order_id = ?1",
+            identity("orderId")?,
+        )),
         "identity-correction-rule" => {
             let rule_id = identity("ruleId")?;
             let exists: bool = conn.query_row(
@@ -4095,6 +4099,7 @@ pub(crate) fn object_key_identity_field(kind: &str) -> anyhow::Result<&'static s
         "scene-body-declaration" => "sceneId",
         "chronicle-event" => "eventId",
         "codex-entry" => "entryId",
+        "author-order" => "orderId",
         "identity-correction-rule" => "ruleId",
         "identity-correction-application" => "applicationId",
         "codex-relation" => "relationId",

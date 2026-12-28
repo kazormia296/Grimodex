@@ -1738,6 +1738,9 @@ export interface NapiBackendLike {
   narrativeExtractionGetCommitStatus(payload: unknown): Promise<string>;
   narrativeExtractionUndoCommit(payload: unknown): Promise<string>;
   narrativeExtractionRedoCommit(payload: unknown): Promise<string>;
+  narrativeAuthorOrderCreate?(payload: unknown): Promise<string>;
+  narrativeAuthorOrderList?(projectId: string): Promise<string>;
+  narrativeAuthorOrderCancel?(payload: unknown): Promise<string>;
   // Structure health: author decision
   narrativeStructureHealthDecide?(payload: unknown): Promise<string>;
   // Structure health: author reads
@@ -2462,6 +2465,47 @@ const STRUCTURE_HEALTH_DECIDE_DECISIONS: ReadonlySet<string> = new Set([
 ]);
 const STRUCTURE_HEALTH_DECIDE_IDENTIFIER_MAX_BYTES = 256;
 
+function requireAuthorOrderWrite(
+  args: CommandArgs,
+  command: "narrative_author_order_create" | "narrative_author_order_cancel",
+): CommandArgs {
+  requireExactKeys(args, ["payload"], command);
+  const payload = requireCanonicalWriterIdentity(args, command, [
+    "human-direct",
+  ]);
+  const cancel = command === "narrative_author_order_cancel";
+  requireExactKeys(
+    payload,
+    [
+      "projectId",
+      "seen",
+      ...HUMAN_DIRECT_WRITE_CONTEXT_KEYS,
+      ...(cancel ? ["orderId"] : ["before", "after"]),
+    ],
+    command,
+  );
+  if (cancel) {
+    requireNonEmptyString(payload, "orderId", command);
+    requireNonNegativeSafeInteger(payload, "seen", command);
+  } else {
+    const seen = requireRecord(payload, "seen", command);
+    requireExactKeys(seen, ["before", "after"], command);
+    for (const key of ["before", "after"]) {
+      requireNonNegativeSafeInteger(seen, key, command);
+      const end = requireRecord(payload, key, command);
+      if (end.kind !== "scene" && end.kind !== "event") {
+        throw new Error(
+          `invalid args \`${key}.kind\` for command \`${command}\``,
+        );
+      }
+      const id = end.kind === "scene" ? "sceneId" : "eventId";
+      requireExactKeys(end, ["kind", id], command);
+      requireNonEmptyString(end, id, command);
+    }
+  }
+  return payload;
+}
+
 function requireStructureHealthDecidePayload(args: CommandArgs): CommandArgs {
   const command = "narrative_structure_health_decide";
   const payload = requireRecord(args, "payload", command);
@@ -3045,7 +3089,7 @@ function requireForeshadowVersionedPatch(
   return patch;
 }
 
-const IDENTITY_CORRECTION_WRITE_CONTEXT_KEYS = [
+const HUMAN_DIRECT_WRITE_CONTEXT_KEYS = [
   "requestId",
   "sessionId",
   "writerSessionId",
@@ -3093,7 +3137,7 @@ function requireIdentityCorrectionWritePayload(
       ...(isRetire
         ? ["projectId", "previousRevisionId", "context"]
         : ["projectId", "fields", "context"]),
-      ...IDENTITY_CORRECTION_WRITE_CONTEXT_KEYS,
+      ...HUMAN_DIRECT_WRITE_CONTEXT_KEYS,
     ],
     command,
   );
@@ -14163,6 +14207,39 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
             "narrative_extraction_redo_commit",
           ),
         ),
+      ),
+  },
+  narrative_author_order_create: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeAuthorOrderCreate,
+          "narrativeAuthorOrderCreate",
+        )(requireAuthorOrderWrite(a, "narrative_author_order_create")),
+      ),
+  },
+  narrative_author_order_list: {
+    run: async (b, a) => {
+      const command = "narrative_author_order_list";
+      requireExactKeys(a, ["projectId"], command);
+      return parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeAuthorOrderList,
+          "narrativeAuthorOrderList",
+        )(requireNonEmptyString(a, "projectId", command)),
+      );
+    },
+  },
+  narrative_author_order_cancel: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeAuthorOrderCancel,
+          "narrativeAuthorOrderCancel",
+        )(requireAuthorOrderWrite(a, "narrative_author_order_cancel")),
       ),
   },
   // Structure health: author decision
