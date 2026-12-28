@@ -530,21 +530,27 @@ it.each([false, true])(
       expect(f.record!.mock.calls[0]![0]).not.toHaveProperty("responseBlocks");
     }
     const singleShotCalls = f.singleShotRoundTrip.mock.calls.length;
+    const singleShotArgs = {
+      messages: [{ role: "user", content: "単発の確認" }],
+      provider: "openai-compatible",
+      apiVariant: "slot-variant",
+      auditContext: {
+        operationId: randomUUID(),
+        executionId: randomUUID(),
+        pathId: "chat_main",
+        expectedWorkspacePath: f.workspace,
+        projectId: f.request.projectId,
+        parentExecutionId: null,
+      },
+    };
     expect(
-      await f.invoke({ sender: f.sender }, "send_chat_message", {
-        messages: [],
-        auditContext: {
-          operationId: randomUUID(),
-          executionId: randomUUID(),
-          pathId: "chat_main",
-          expectedWorkspacePath: f.workspace,
-          projectId: f.request.projectId,
-          parentExecutionId: null,
-        },
-      }),
+      await f.invoke({ sender: f.sender }, "send_chat_message", singleShotArgs),
     ).toMatchObject({ ok: true });
-    // 素通りで緑にならないよう、差し込んだ往復が単発の送信で 1 回だけ呼ばれたことを確かめる。
+    // 差し込んだ往復と Native の送信が同じ引数で 1 回ずつ通ることを確かめる。
     expect(f.singleShotRoundTrip.mock.calls.length).toBe(singleShotCalls + 1);
+    expect(f.singleShotRoundTrip.mock.calls.at(-1)?.[0].request).toEqual(
+      singleShotArgs,
+    );
     const route = { ...f.request.route, webSearch: { enabled: true } };
     if (enabled) {
       // 記録対象外の検索でも、先の回の保存中に同じ会話を使えない。
