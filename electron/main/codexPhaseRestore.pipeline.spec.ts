@@ -481,6 +481,7 @@ describe("段階の作り直しと独自項目の書き戻し（実 Native）", 
     type Phases = {
       createPhase(data: { entryId: string; label: string }): Promise<PhaseRow>;
       updatePhase(id: string, data: { label: string }): Promise<PhaseRow>;
+      deletePhase(id: string): Promise<void>;
       upsertDetailOverride(
         id: string,
         field: string,
@@ -585,8 +586,8 @@ describe("段階の作り直しと独自項目の書き戻し（実 Native）", 
     async function transaction(
       origin: "human" | Direction,
       original: string | null = null,
+      payload = nativePayloads.at(-1)!,
     ) {
-      const payload = nativePayloads.at(-1)!;
       expect(payload).toMatchObject({ phaseId, origin });
       const rows = await query<{ id: string }>(
         `SELECT id, origin, original_transaction_id, undo_journal_id FROM narrative_change_transactions
@@ -659,6 +660,57 @@ describe("段階の作り直しと独自項目の書き戻し（実 Native）", 
         await transaction("redo", original);
       },
     );
+
+    it("段階の削除をやり直して再び戻した後も独自項目を Undo できる", async () => {
+      await createPhase();
+      await setField("雪");
+      const field = await transaction("human");
+      // 項目を追加した版と削除時の版を分ける。値は「雪」に戻しておく。
+      await setField("雨");
+      await history().undo();
+      expect(await saved()).toEqual(expected(3, "雪"));
+      await phases().deletePhase(phaseId);
+      expect(await saved()).toEqual({ rows: [], overrides: [] });
+      const deletion = await transaction("human");
+
+      async function undoDeletion(deletedVersion: number) {
+        const start = nativePayloads.length;
+        await history().undo();
+        const [create, patch] = nativePayloads.slice(start);
+        expect(create.operation).toBe("phase.create");
+        await transaction("undo", deletion, create);
+        const restored = await saved();
+        const { version } = restored.rows[0];
+        expect(patch).toMatchObject({
+          operation: "phase.aggregate",
+          baseVersion: version - 1,
+        });
+        expect(patch.baseVersion).toBeGreaterThan(deletedVersion);
+        await transaction("human", null, patch);
+        expect(restored).toEqual(expected(version, "雪"));
+        return version;
+      }
+
+      const first = await undoDeletion(3);
+      await history().undo();
+      expect(nativePayloads.at(-1)?.baseVersion).toBe(first);
+      expect(await saved()).toEqual(expected(first + 1));
+      await transaction("undo", field);
+      await history().redo();
+      expect(nativePayloads.at(-1)?.baseVersion).toBe(first + 1);
+      expect(await saved()).toEqual(expected(first + 2, "雪"));
+      await transaction("redo", field);
+      await history().redo();
+      expect(nativePayloads.at(-1)?.expectedVersion).toBe(first + 2);
+      expect(await saved()).toEqual({ rows: [], overrides: [] });
+      await transaction("redo", deletion);
+
+      const second = await undoDeletion(first + 2);
+      await history().undo();
+      expect(nativePayloads.at(-1)?.baseVersion).toBe(second);
+      expect(await saved()).toEqual(expected(second + 1));
+      await transaction("undo", field);
+    });
 
     async function outside(operation: string, fields: Record<string, unknown>) {
       ok(
