@@ -12,6 +12,19 @@ interface Draft {
 }
 const drafts = new Map<string, Draft>();
 export const getBeatDraft = (field: string) => drafts.get(field);
+// 欄を閉じずに稿を解放する（列の非表示・Matrix の取外し）。保存中の稿は未発行分だけ取り消す。
+export function finishBeatDrafts(match: (field: string) => boolean) {
+  for (const [field, draft] of [...drafts])
+    if (match(field)) void finishBeatDraft(field, draft);
+}
+// 稿の field は [場面の範囲, 列] の JSON。列が読めなければ null。
+export function beatFieldColumn(field: string): unknown {
+  try {
+    return (JSON.parse(field) as unknown[])[1] ?? null;
+  } catch {
+    return null;
+  }
+}
 
 export function markBeatDraft(field: string, text: string, close: () => void) {
   let draft = drafts.get(field);

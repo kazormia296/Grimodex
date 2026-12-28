@@ -12,7 +12,12 @@ import { isEntryExclusionPending } from "@/features/codex/entryExclusion";
 import { gridBeatScope } from "@/features/editor/beat/gridBeatMutationQueue";
 import { isPanelWindow } from "@/features/layout/multiwindow/panelWindow";
 import { useTreeStore } from "@/features/tree/treeStore";
-import { getBeatDraft, releaseBeatDraft } from "./beatDraft";
+import {
+  beatFieldColumn,
+  finishBeatDrafts,
+  getBeatDraft,
+  releaseBeatDraft,
+} from "./beatDraft";
 import { MatrixCell } from "./MatrixCell";
 import { SceneCellMenu } from "./menu/SceneCellMenu";
 import { ChapterCellMenu } from "./menu/ChapterCellMenu";
@@ -146,6 +151,14 @@ export function MatrixTable({
   const beat = popover?.beat;
   const hiddenColumnIds = useMatrixStore((s) => s.hiddenColumnIds);
   if (beat?.column && hiddenColumnIds.includes(beat.column)) setPopover(null);
+  // 列を隠すと、その列の稿は欄の取外しでは残さず解放する（基点の離脱と再表示は残す）。
+  useEffect(() => {
+    finishBeatDrafts((f) =>
+      hiddenColumnIds.includes(beatFieldColumn(f) as string),
+    );
+  }, [hiddenColumnIds]);
+  // Matrix を外す（画面切替など）時は、入力中の稿を解放する。
+  useEffect(() => () => finishBeatDrafts(() => true), []);
 
   useLayoutEffect(() => {
     if (!beat) return;

@@ -99,11 +99,12 @@ export function BeatPopover({
     };
   }, [field, onClose, locked]);
 
-  // 保存失敗の稿は、明示的に取り消すか再試行するまで離脱後も残す。
+  // 保存中に離脱した時だけ、未発行の追記を取り消す。保存していない稿は離脱後も残し、
+  // 保存に失敗した稿は明示的に取り消すか再試行するまで残す。
   useLayoutEffect(() => {
     return () => {
       const draft = getBeatDraft(field);
-      if (draft && !draft.failed) void finishBeatDraft(field, draft);
+      if (draft?.saving && !draft.failed) void finishBeatDraft(field, draft);
     };
   }, [field]);
 
