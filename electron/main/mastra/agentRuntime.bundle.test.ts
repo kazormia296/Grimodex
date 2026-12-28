@@ -327,6 +327,13 @@ describe("1 往復の Agent", () => {
       const send = vi.fn(async () => reply);
       try {
         for (const messages of [
+          [
+            {
+              role: "user",
+              content: [{ type: "file", data: url, mediaType: "image/png" }],
+            },
+          ],
+          [{ role: "user", content: [{ type: "image", image: url }] }],
           [{ role: "assistant", content: [{ type: "file", url }] }],
           [{ role: "assistant", content: [{ type: "image", image: url }] }],
           [{ role: "assistant", content: [{ type: "text", text: "x", url }] }],
@@ -399,7 +406,7 @@ describe("1 往復の Agent", () => {
             {
               type: "reasoning",
               text: "reason",
-              providerMetadata: { grimodex: { signature: "sig" } },
+              providerOptions: { grimodex: { signature: "sig" } },
             },
           ],
         },

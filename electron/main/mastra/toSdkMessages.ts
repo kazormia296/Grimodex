@@ -1,5 +1,21 @@
 import type { ModelMessage } from "ai";
 
+type JsonValue =
+  | null
+  | string
+  | boolean
+  | number
+  | JsonValue[]
+  | { [key: string]: JsonValue };
+type AssistantPart = Exclude<
+  Extract<ModelMessage, { role: "assistant" }>["content"][number],
+  string
+>;
+type ReasoningProviderOptions = Extract<
+  AssistantPart,
+  { type: "reasoning" }
+>["providerOptions"];
+
 function record(value: unknown): Record<string, unknown> {
   if (
     typeof value !== "object" ||
@@ -21,7 +37,7 @@ function exactKeys(value: Record<string, unknown>, allowed: readonly string[]) {
     throw new Error("MASTRA_SDK_MESSAGE_INVALID");
 }
 
-function jsonValue(value: unknown): unknown {
+function jsonValue(value: unknown): JsonValue {
   if (
     value === null ||
     typeof value === "string" ||
@@ -36,7 +52,7 @@ function jsonValue(value: unknown): unknown {
   );
 }
 
-function sdkAssistantPart(value: unknown): Record<string, unknown> {
+function sdkAssistantPart(value: unknown): AssistantPart {
   const part = record(value);
   switch (part.type) {
     case "text":
@@ -45,14 +61,18 @@ function sdkAssistantPart(value: unknown): Record<string, unknown> {
         return { type: "text", text: part.text };
       break;
     case "reasoning": {
-      exactKeys(part, ["type", "text", "providerMetadata"]);
+      exactKeys(part, ["type", "text", "providerOptions"]);
       if (typeof part.text !== "string") break;
       return {
         type: "reasoning",
         text: part.text,
-        ...(part.providerMetadata === undefined
+        ...(part.providerOptions === undefined
           ? {}
-          : { providerMetadata: jsonValue(part.providerMetadata) }),
+          : {
+              providerOptions: jsonValue(
+                part.providerOptions,
+              ) as ReasoningProviderOptions,
+            }),
       };
     }
     case "tool-call":
@@ -71,7 +91,7 @@ function sdkAssistantPart(value: unknown): Record<string, unknown> {
   throw new Error("MASTRA_SDK_MESSAGE_INVALID");
 }
 
-function nativeToolUse(value: unknown): Record<string, unknown> {
+function nativeToolUse(value: unknown): AssistantPart {
   const use = record(value);
   exactKeys(use, ["id", "name", "input"]);
   if (typeof use.id !== "string" || typeof use.name !== "string")
@@ -84,7 +104,7 @@ function nativeToolUse(value: unknown): Record<string, unknown> {
   };
 }
 
-function nativeThinking(value: unknown): Record<string, unknown> {
+function nativeThinking(value: unknown): AssistantPart {
   const thinking = record(value);
   exactKeys(thinking, ["thinking", "signature"]);
   if (
@@ -95,24 +115,7 @@ function nativeThinking(value: unknown): Record<string, unknown> {
   return {
     type: "reasoning",
     text: thinking.thinking,
-    providerMetadata: { grimodex: { signature: thinking.signature } },
-  };
-}
-
-function sdkToolPart(value: unknown): Record<string, unknown> {
-  const part = record(value);
-  exactKeys(part, ["type", "toolCallId", "toolName", "output"]);
-  if (
-    part.type !== "tool-result" ||
-    typeof part.toolCallId !== "string" ||
-    typeof part.toolName !== "string"
-  )
-    throw new Error("MASTRA_SDK_MESSAGE_INVALID");
-  return {
-    type: "tool-result",
-    toolCallId: part.toolCallId,
-    toolName: part.toolName,
-    output: jsonValue(part.output),
+    providerOptions: { grimodex: { signature: thinking.signature } },
   };
 }
 
@@ -128,7 +131,7 @@ function nativeToolResult(
   )
     throw new Error("MASTRA_SDK_MESSAGE_INVALID");
   const toolName = toolNames.get(message.toolUseId);
-  if (!toolName) throw new Error("MASTRA_SDK_MESSAGE_INVALID");
+  if (toolName === undefined) throw new Error("MASTRA_SDK_MESSAGE_INVALID");
   return {
     role: "tool" as const,
     content: [
@@ -161,7 +164,7 @@ export function toSdkMessages(messages: readonly unknown[]): ModelMessage[] {
         toolNames.set(use.id, use.name);
     }
   }
-  return messages.map((value) => {
+  return messages.map((value): ModelMessage => {
     const message = record(value);
     const role = message.role;
     if (role === "tool_result") return nativeToolResult(message, toolNames);
@@ -173,7 +176,7 @@ export function toSdkMessages(messages: readonly unknown[]): ModelMessage[] {
     }
     if (role === "assistant") {
       exactKeys(message, ["role", "content", "toolUses", "thinkingBlocks"]);
-      const content =
+      const content: AssistantPart[] | null =
         typeof message.content === "string"
           ? message.content
             ? [{ type: "text", text: message.content }]
@@ -192,16 +195,7 @@ export function toSdkMessages(messages: readonly unknown[]): ModelMessage[] {
           throw new Error("MASTRA_SDK_MESSAGE_INVALID");
         content.push(...message.thinkingBlocks.map(nativeThinking));
       }
-      return { role, content } as ModelMessage;
-    }
-    if (role === "tool") {
-      exactKeys(message, ["role", "content"]);
-      if (!Array.isArray(message.content))
-        throw new Error("MASTRA_SDK_MESSAGE_INVALID");
-      return {
-        role,
-        content: message.content.map(sdkToolPart),
-      } as ModelMessage;
+      return { role, content };
     }
     throw new Error("MASTRA_SDK_MESSAGE_INVALID");
   });

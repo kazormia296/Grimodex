@@ -9642,11 +9642,16 @@ describe("NIR-1 router sender binding", () => {
       const url = `http://127.0.0.1:${(address as { port: number }).port}/`;
       const { invoke, send, run } = setup(true);
       try {
-        const result = await invoke({
-          ...args,
-          messages: [{ role: "assistant", content: [{ type: "file", url }] }],
-        });
-        expect(result).toMatchObject({ ok: false });
+        for (const content of [
+          [{ type: "image", image: url }],
+          [{ type: "file", data: url, mediaType: "image/png" }],
+        ]) {
+          const result = await invoke({
+            ...args,
+            messages: [{ role: "user", content }],
+          });
+          expect(result).toMatchObject({ ok: false });
+        }
         expect(send).not.toHaveBeenCalled();
         expect(run).not.toHaveBeenCalled();
         expect(requests).toBe(0);

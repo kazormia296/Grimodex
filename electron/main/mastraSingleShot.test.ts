@@ -160,38 +160,50 @@ describe("single-shot send_agent_message", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
-  it("rejects an unapproved part before the single-shot Native send", async () => {
-    let requests = 0;
-    const server = createServer((_request, response) => {
-      requests++;
-      response.end("not reached");
-    });
-    server.listen(0);
-    await once(server, "listening");
-    const address = server.address();
-    expect(address && typeof address !== "string").toBe(true);
-    const url = `http://127.0.0.1:${(address as { port: number }).port}/`;
-    const send = vi.fn(async () => wire);
-    const request = {
-      ...args,
-      messages: [{ role: "assistant", content: [{ type: "file", url }] }],
-    } as unknown as typeof args;
-    try {
-      await expect(
-        singleShotAgentBackend(
-          backend(send),
-          true,
-          runRoundTrip,
-        ).sendAgentMessage?.(request, { provider: "provider-a" }, "key"),
-      ).rejects.toThrow("failed to deserialize args");
-      expect(send).not.toHaveBeenCalled();
-      expect(requests).toBe(0);
-    } finally {
-      const closed = once(server, "close");
-      server.close();
-      await closed;
-    }
-  });
+  it.each(["image", "file"] as const)(
+    "rejects user %s media before the single-shot Native send",
+    async (type) => {
+      let requests = 0;
+      const server = createServer((_request, response) => {
+        requests++;
+        response.end("not reached");
+      });
+      server.listen(0);
+      await once(server, "listening");
+      const address = server.address();
+      expect(address && typeof address !== "string").toBe(true);
+      const url = `http://127.0.0.1:${(address as { port: number }).port}/`;
+      const send = vi.fn(async () => wire);
+      const request = {
+        ...args,
+        messages: [
+          {
+            role: "user",
+            content: [
+              type === "image"
+                ? { type, image: url }
+                : { type, data: url, mediaType: "image/png" },
+            ],
+          },
+        ],
+      } as unknown as typeof args;
+      try {
+        await expect(
+          singleShotAgentBackend(
+            backend(send),
+            true,
+            runRoundTrip,
+          ).sendAgentMessage?.(request, { provider: "provider-a" }, "key"),
+        ).rejects.toThrow("failed to deserialize args");
+        expect(send).not.toHaveBeenCalled();
+        expect(requests).toBe(0);
+      } finally {
+        const closed = once(server, "close");
+        server.close();
+        await closed;
+      }
+    },
+  );
 
   it("aborts the round trip before it can dispatch another Native request", async () => {
     const send = vi.fn(async () => wire);
