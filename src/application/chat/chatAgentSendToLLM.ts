@@ -1,3 +1,4 @@
+import { toolsForChatRoute } from "@/../electron/shared/chatFigureTool";
 import {
   accumulateInputTokenDrift,
   type InputTokenDriftTotals,
@@ -80,6 +81,7 @@ export function createAgentSendToLLM(
     if (deps.cancelBeforeTransport()) {
       throw new Error("CHAT_TURN_CANCELLED_BEFORE_TRANSPORT");
     }
+    tools = toolsForChatRoute(tools, turnRoute);
     const finalized = turnRoute
       ? finalizeChatTurnPayload({
           route: turnRoute,
