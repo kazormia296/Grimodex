@@ -18,7 +18,10 @@ import {
   _resetBodyMentionScanSchedulerForTests,
   persistSceneBody,
 } from "@/features/editor/persistSceneBody";
-import { forgetDiskContents } from "@/features/external-mount/diskContentBaseline";
+import {
+  forgetDiskContents,
+  rememberDiskContent,
+} from "@/features/external-mount/diskContentBaseline";
 import { useExternalRootStore } from "@/features/external-mount/externalRootStore";
 import {
   _resetWriteBackTimers,
@@ -139,6 +142,8 @@ beforeEach(async () => {
   diskAtSafety = [];
   diskWritesAfterRestore = [];
   diskWrites = [];
+  let disk = `${previous}\n`;
+  rememberDiskContent(sceneId, sourceUri, disk);
   metadataWrite = undefined;
   failingWrite = undefined;
   allowMetadataWrite = new Promise((resolve) => {
@@ -171,9 +176,11 @@ beforeEach(async () => {
         safetyId = String(payload?.snapshotId);
         diskAtSafety = [...diskWrites];
       }
+      if (command === "external_mount_read_file") return disk;
       if (command === "external_mount_write_file") {
         if (command === failingWrite) throw new Error("File write-back failed");
-        const content = String(args?.content).trim();
+        disk = String(args?.content);
+        const content = disk.trim();
         diskWrites.push(content);
         if (restoreApplied) diskWritesAfterRestore.push(content);
       }
