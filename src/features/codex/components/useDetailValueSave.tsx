@@ -1,8 +1,19 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type { JSONContent } from "@tiptap/core";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import {
+  externalDocumentStateKey,
+  useExternalWriteStore,
+} from "@/features/concurrency/externalWriteStore";
+import { registerDetailTarget } from "@/features/concurrency/externalWriteFeedRead";
 import { useDetailDraftConflict } from "@/features/concurrency/useDetailDraftConflict";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
 import {
@@ -10,7 +21,9 @@ import {
   useDetachedDraft,
 } from "@/hooks/detachedDrafts";
 import { AlreadyNotifiedSaveError, useAutoSave } from "@/hooks/useAutoSave";
+import { getCodexEntry } from "../api";
 import {
+  getDefinition,
   listValuesByEntry,
   upsertValue,
   type CodexDetailDefinition,
@@ -71,6 +84,8 @@ export function useDetailValueSave({
 }: DetailValueFieldProps) {
   const definitionId = definition.id;
   return useDetailRowSave({
+    entryId,
+    definition,
     id: `detail-value:${entryId}:${definitionId}`,
     detachedKey: `codex:${entryId}:detail:${definitionId}`,
     opType: "detail.value.upsert",
@@ -96,11 +111,14 @@ export function useDetailValueSave({
 }
 
 interface DetailRowSaveOptions {
+  entryId: string;
+  definition: CodexDetailDefinition;
   id: string;
   detachedKey: string;
   opType: string;
   initial: DetailValueBase;
   read: () => Promise<DetailValueBase>;
+  readForComparison?: () => Promise<DetailValueBase>;
   write: (
     value: string,
     version: number | null,
@@ -112,33 +130,46 @@ interface DetailRowSaveOptions {
   onSaved?: (row: DetailValueBase) => void;
   followInitial?: boolean;
   retryOnKeep?: boolean;
+  isPhaseRemoved?: () => boolean;
 }
 
 export function useDetailRowSave({
+  entryId,
+  definition,
   id,
   detachedKey,
   opType,
   initial,
   read,
+  readForComparison = read,
   write,
   isConflict,
   normalize,
   onSaved,
   followInitial = false,
   retryOnKeep = true,
+  isPhaseRemoved,
 }: DetailRowSaveOptions) {
   const { t } = useTranslation();
   const documentKey = useMemo(
     () => ({ kind: "codex" as const, id, phaseId: null }),
     [id],
   );
-  const { draftKey, conflicted, drop } = useDetailDraftConflict(documentKey);
+  const { draftKey, conflicted, reloadNonce, drop } =
+    useDetailDraftConflict(documentKey);
   const [value, setValue] = useState(initial.value ?? "");
   const [editorKey, setEditorKey] = useState(0);
   const valueRef = useRef(value);
-  const baseRef = useRef<DetailValueBase & { conflicted?: boolean }>(initial);
+  const baseRef = useRef<
+    DetailValueBase & {
+      conflicted?: boolean;
+      seenValue?: string | null;
+      seenMissing?: boolean;
+    }
+  >(initial);
   const editGeneration = useRef(0);
   const retired = useRef(false);
+  const comparing = useRef<symbol | null>(null);
 
   const show = (next: string) => {
     valueRef.current = next;
@@ -147,6 +178,14 @@ export function useDetailRowSave({
   const replace = (next: string) => {
     show(next);
     setEditorKey((key) => key + 1);
+  };
+  const rememberSeenValue = (row: DetailValueBase | null) => {
+    if (row)
+      baseRef.current = {
+        ...baseRef.current,
+        seenValue: row.value,
+        seenMissing: row.missing,
+      };
   };
   const pauseForConflict = () => {
     // 「保持」の再失敗や、外れた欄でも保存を止める。
@@ -171,7 +210,8 @@ export function useDetailRowSave({
       const opts = options?.preexistingDraft
         ? { preexistingDraft: true }
         : undefined;
-      const conflict = (): never => {
+      const conflict = (latest: DetailValueBase | null = null): never => {
+        rememberSeenValue(latest);
         pauseForConflict();
         throw new AlreadyNotifiedSaveError(conflictMessage);
       };
@@ -185,10 +225,10 @@ export function useDetailRowSave({
             (!base.missing && latest.missing) ||
             normalize(latest.value) !== normalize(base.value)
           )
-            return conflict();
+            return conflict(latest);
           return write(snapshot, latest.version, latest.value, opts).catch(
             (retryError: unknown) => {
-              if (isConflict(retryError)) return conflict();
+              if (isConflict(retryError)) return conflict(latest);
               throw retryError;
             },
           );
@@ -205,10 +245,96 @@ export function useDetailRowSave({
       },
       onRetire: () => {
         retired.current = true;
+        // 段階の削除で帯を表示できなくなる。比較中の欄も layout cleanup で競合になる。
+        if (
+          (baseRef.current.conflicted || conflicted) &&
+          status() !== "clean" &&
+          isPhaseRemoved?.()
+        ) {
+          pauseForConflict();
+        }
       },
     },
   );
   const { schedule, flush, pause, resume, cancel, status } = autoSave;
+  const compare = useEffectEvent(async () => {
+    // 既に帯がある欄の見た値は「保持」で再確認するまで進めない。
+    if (conflicted || baseRef.current.conflicted) return;
+    const request = Symbol();
+    comparing.current = request;
+    pause();
+    const [entry, current, latest] = await Promise.all([
+      getCodexEntry(definition.projectId, entryId),
+      getDefinition(definition.id),
+      readForComparison(),
+    ]).catch(() => [] as const);
+    if (comparing.current !== request || retired.current) return;
+    comparing.current = null;
+    const base = baseRef.current;
+    if (base.conflicted) return;
+    if (
+      !entry ||
+      current?.fieldType !== definition.fieldType ||
+      current.typeSlug !== definition.typeSlug ||
+      current.projectId !== definition.projectId ||
+      !latest ||
+      !!latest.missing !== !!base.missing ||
+      normalize(latest.value) !== normalize(base.value)
+    ) {
+      rememberSeenValue(latest ?? null);
+      pauseForConflict();
+      return;
+    }
+    baseRef.current = latest;
+    resume();
+  });
+  useLayoutEffect(() => {
+    if (!draftKey) return;
+    const close = registerDetailTarget({
+      key: draftKey,
+      entryId,
+      dirty: () => status() !== "clean",
+      compare: () => void compare(),
+    });
+    return () => {
+      if (comparing.current) {
+        comparing.current = null;
+        baseRef.current = { ...baseRef.current, conflicted: true };
+      }
+      close();
+    };
+  }, [draftKey, entryId, status]);
+
+  const seenReload = useRef(reloadNonce);
+  const reloadClean = useEffectEvent(async (current: () => boolean) => {
+    if (conflicted || status() !== "clean") return;
+    const generation = editGeneration.current;
+    try {
+      const latest = await read();
+      if (
+        !current() ||
+        generation !== editGeneration.current ||
+        status() !== "clean"
+      )
+        return;
+      baseRef.current = latest;
+      replace(latest.value ?? "");
+      onSaved?.(latest);
+    } catch {
+      if (current()) toast.error(t("codex.store.loadFailed"));
+    }
+  });
+  useEffect(() => {
+    const previous = seenReload.current;
+    seenReload.current = reloadNonce;
+    if (reloadNonce <= previous) return;
+    let active = true;
+    void reloadClean(() => active);
+    return () => {
+      active = false;
+    };
+  }, [reloadNonce]);
+
   const { value: incoming, version, missing } = initial;
   useEffect(() => {
     if (!followInitial || status() !== "clean") return;
@@ -218,7 +344,8 @@ export function useDetailRowSave({
   }, [followInitial, incoming, version, missing, status]);
 
   useEffect(() => {
-    if (conflicted || baseRef.current.conflicted) pause();
+    if (conflicted) comparing.current = null;
+    if (conflicted || baseRef.current.conflicted || comparing.current) pause();
     else resume();
   }, [conflicted, pause, resume]);
 
@@ -247,12 +374,47 @@ export function useDetailRowSave({
         const latest = await read();
         if (retired.current)
           throw new AlreadyNotifiedSaveError(conflictMessage);
-        baseRef.current = { ...latest, conflicted: true };
+        const notifyInterrupted = (row: DetailValueBase | null) => {
+          rememberSeenValue(row);
+          toast.error(t("externalWrite.conflictBody"), {
+            id: `keep-interrupted:${externalDocumentStateKey(draftKey)}`,
+          });
+        };
+        const { seenValue, seenMissing } = baseRef.current;
+        if (
+          seenValue === undefined ||
+          normalize(latest.value) !== normalize(seenValue) ||
+          !!latest.missing !== !!seenMissing
+        ) {
+          notifyInterrupted(latest);
+          throw new AlreadyNotifiedSaveError(conflictMessage);
+        }
+        baseRef.current = {
+          ...latest,
+          conflicted: true,
+          seenValue: latest.value,
+          seenMissing: latest.missing,
+        };
         resume();
         try {
           await flush();
         } catch (error) {
           pause();
+          if (
+            error instanceof AlreadyNotifiedSaveError &&
+            error.message === conflictMessage
+          ) {
+            const current = await read().catch(() => null);
+            if (!retired.current) notifyInterrupted(current);
+          } else if (baseRef.current.seenValue === undefined) {
+            // 直前の書き込みが成功して土台が今書いた値に進んでいる。その値は DB にあるので、
+            // 次の保持はそれを見た値として比べる。
+            baseRef.current = {
+              ...baseRef.current,
+              seenValue: baseRef.current.value,
+              seenMissing: baseRef.current.missing,
+            };
+          }
           throw error;
         }
         if (retired.current)
@@ -270,6 +432,8 @@ export function useDetailRowSave({
         baseRef.current = latest;
         replace(latest.value ?? "");
         onSaved?.(latest);
+        // 帯がこの後に出す合図の分はすでに読んだ。
+        seenReload.current = reloadNonce + 1;
         drop();
         resume();
       }}

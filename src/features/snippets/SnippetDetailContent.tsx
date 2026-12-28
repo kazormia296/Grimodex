@@ -24,6 +24,7 @@ import { useRevisionStore } from "@/features/revision/revisionStore";
 import { createRevision, pruneRevisions } from "@/features/revision/api";
 import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import { useSettingsStore } from "@/features/settings/settingsStore";
+import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { toast } from "sonner";
 import { useEditor, EditorContent } from "@tiptap/react";
@@ -86,7 +87,9 @@ import {
   externalDocumentStateKey,
   type ExternalEditConflict,
   useExternalWriteStore,
+  useExternalReloadNonce,
 } from "@/features/concurrency/externalWriteStore";
+import { holdConflict } from "@/features/concurrency/keepConflictHold";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
 import { useDetailDraftConflict } from "@/features/concurrency/useDetailDraftConflict";
 import { resetEditorHistory } from "@/features/editor/editorDocumentLoad";
@@ -216,9 +219,7 @@ export function SnippetDetailContent({
     };
   }, [documentKey]);
   const documentStateKey = externalDocumentStateKey(documentKey);
-  const externalReloadNonce = useExternalWriteStore(
-    (state) => state.reloadNonce[documentStateKey] ?? 0,
-  );
+  const externalReloadNonce = useExternalReloadNonce(documentKey);
   const draft = useDetailDraftConflict(documentKey);
   const draftStateKey = externalDocumentStateKey(draft.draftKey!);
   const sharedConflict = useExternalWriteStore((s) =>
@@ -971,6 +972,7 @@ export function SnippetDetailContent({
     const centralAtPress = isBodyBlockedNow();
     const workspace = getCurrentWorkspaceIdentity();
     const projectId = getCurrentProjectId();
+    const held = holdConflict(documentKey);
     function assertKeepCurrent() {
       if (centralAtPress || isBodyBlockedNow()) return;
       const { conflicts } = useExternalWriteStore.getState();
@@ -991,6 +993,7 @@ export function SnippetDetailContent({
     let latest: Snippet | undefined;
     try {
       latest = await getSnippet(projectId, snippet.id);
+      await held.confirmRead();
     } finally {
       // 読取り失敗も、失効した押下からは通知しない。
       assertKeepCurrent();
@@ -1030,8 +1033,35 @@ export function SnippetDetailContent({
       scheduleAutoSave();
       await flushAutoSave();
     }
-    // 本文は中央が持つ。題を書き切った後に、中央に版を取り直させて保存させる。
-    if (bodyBlockedRef.current) await keepMineInStandaloneEditor(documentKey);
+    const assertSameDocument = () => {
+      if (
+        openDocumentRef.current !== documentKey ||
+        getCurrentProjectId() !== projectId
+      ) {
+        throw new AlreadyNotifiedSaveError("stale snippet keep");
+      }
+    };
+    try {
+      held.assertCurrent();
+      // 題の保存を待つ間に、帯の出ない書込みが通り過ぎた可能性がある。
+      if (bodyBlockedRef.current) {
+        await held.confirmRead();
+        assertSameDocument();
+      }
+      // 本文は中央が持つ。題を書き切った後に、中央に版を取り直させて保存させる。
+      if (bodyBlockedRef.current) await keepMineInStandaloneEditor(documentKey);
+    } catch (error) {
+      assertSameDocument();
+      // 照合の間に中央の帯で解決されていれば、再開の合図はもう来ない。
+      // 中央の保持が取りやめた時も、帯が残るなら自動保存は止めたままにする。
+      if (
+        hasExternalEditConflictForStateKey(documentStateKey) ||
+        hasExternalEditConflictForStateKey(draftStateKey)
+      ) {
+        pauseAutoSave();
+      }
+      throw error;
+    }
   }
 
   /** 読めない間は editor の中身ではなく原文。 */

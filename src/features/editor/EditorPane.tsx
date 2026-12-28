@@ -39,6 +39,7 @@ import {
 } from "@/features/project/projectStore";
 import {
   externalDocumentStateKey,
+  useExternalReloadNonce,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
@@ -468,11 +469,10 @@ export function EditorPane({
   const activeDocumentStateKey = documentTargetKey
     ? externalDocumentStateKey(documentTargetKey)
     : null;
-  const externalReloadNonce = useExternalWriteStore((state) =>
-    activeDocumentStateKey
-      ? (state.reloadNonce[activeDocumentStateKey] ?? 0)
-      : 0,
-  );
+  // 改名や作品復元の宛先にも、再読を待っている間は同じ鍵を登録する。
+  // タブの自動選択先ではなく、実際に表示した段階が通知を受け取る。
+  const externalReloadNonce = useExternalReloadNonce(documentTargetKey);
+
   const hasExternalConflict = useExternalWriteStore((state) =>
     activeDocumentStateKey
       ? state.conflicts.some(
