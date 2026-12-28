@@ -5,6 +5,12 @@ import type { AnalysisReadBasisEntryV1 } from "../shared/agentRunTypes.js";
 export const AGENT_APPROVAL_PROTECTED_TOOLS: ReadonlySet<string> =
   new Set<string>(AGENT_APPROVAL_PROTECTED_TOOL_NAMES);
 
+export const MASTRA_APPROVAL_TOOLS: ReadonlySet<string> = new Set([
+  "delete_event",
+  "remove_event_relation",
+  "apply_ai_tree_plan",
+]);
+
 export const AGENT_APPROVAL_VERSIONED_TOOLS: ReadonlySet<string> = new Set([
   "update_codex_entry",
   "update_foreshadow",

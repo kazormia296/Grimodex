@@ -3,6 +3,7 @@ import type {
   LegacyRunRecording,
 } from "./ipc.js";
 import { EventEmitter } from "node:events";
+import { approvalFixture } from "./mastraApproval.testSupport.js";
 import {
   afterAll,
   afterEach,
@@ -551,7 +552,7 @@ describe("legacy の台帳更新", () => {
         >;
       };
       return {
-        ...issued.agentAuthorityCapabilities[key.toolCallId],
+        ...issued.agentAuthorityCapabilities?.[key.toolCallId],
         requestId: agentAuthorityRequestId({
           toolName,
           projectId: "p1",
@@ -589,6 +590,28 @@ describe("legacy の台帳更新", () => {
       register,
       send,
       issueWithoutLedger,
+      // 発行の可否とは別に、消費側が既発行の record をどう扱うかも固定する。
+      async mastraConsumerGrant() {
+        if (!approvalOnly.has(toolName)) {
+          const before = dbExecute.mock.calls.length;
+          const grant = await issueWithoutLedger({ issuer: "mastra" });
+          expect(dbExecute).toHaveBeenCalledTimes(before + 1);
+          return grant;
+        }
+        const call = { ...key, projectId: "p1", toolName };
+        const prepared = prepareAgentAuthorityCapability({
+          ...call,
+          issuer: "mastra",
+          senderId: sender.id,
+          chatMessageId: sendArgs.chatMessageId,
+          model: null,
+          modelInput: input,
+          canonicalInputDigest: agentToolInputDigest(toolName, input)!,
+          ttlMs: 60_000,
+        })!;
+        prepared.activate();
+        return { ...prepared.grant, requestId: agentAuthorityRequestId(call) };
+      },
       run,
     };
   }
@@ -1140,6 +1163,23 @@ describe("legacy の台帳更新", () => {
     expect(f.native).toHaveBeenCalledOnce();
   });
 
+  const approvalOnly = new Set([
+    "delete_event",
+    "remove_event_relation",
+    "apply_ai_tree_plan",
+  ]);
+  it.each(toolCases.filter(([name]) => approvalOnly.has(name)))(
+    "%s の応答時の許可は Mastra だけ発行しない",
+    async (name, method, input) => {
+      const f = fixture(name, input, method);
+      expect(
+        (await f.issueWithoutLedger({ issuer: "mastra" })).capability,
+      ).toBeUndefined();
+      expect(f.dbExecute).not.toHaveBeenCalled();
+      expect((await f.issueWithoutLedger()).capability).toBeTruthy();
+    },
+  );
+
   const delegatedTools = new Set(["apply_ai_tree_plan", "propose_scene_body"]);
   const delegatedCases = toolCases.filter(([tool]) => delegatedTools.has(tool));
   const unavailable = { ok: false, error: "AGENT_LEDGER_RUN_UNAVAILABLE" };
@@ -1149,7 +1189,7 @@ describe("legacy の台帳更新", () => {
     async (tool, method, input, wire) => {
       const f = fixture(tool, input, method);
       f.register(true);
-      const grant = await f.issueWithoutLedger({ issuer: "mastra" });
+      const grant = await f.mastraConsumerGrant();
       expect(await f.run(grant, wire)).toMatchObject({ ok: true });
       expect(await f.run(grant, wire)).toMatchObject(unavailable);
       expect(f.native).toHaveBeenCalledOnce();
@@ -1163,7 +1203,7 @@ describe("legacy の台帳更新", () => {
       for (const enabled of [false, true]) {
         const f = fixture(tool, input, method, enabled);
         f.register(true);
-        const issue = () => f.issueWithoutLedger({ issuer: "mastra" });
+        const issue = () => f.mastraConsumerGrant();
         expect(await f.run(await issue(), wire)).toMatchObject({ ok: true });
         const recheck = tool === "apply_ai_tree_plan";
         expect(f.assertInvoke).toHaveBeenCalledTimes(recheck ? 2 : 1);
@@ -1188,9 +1228,8 @@ describe("legacy の台帳更新", () => {
     );
 
     async function issue(f: ReturnType<typeof fixture>) {
-      const grant = await f.issueWithoutLedger({ issuer: "mastra" });
+      const grant = await f.mastraConsumerGrant();
       expect(grant.capability).toBeTruthy();
-      expect(f.dbExecute).toHaveBeenCalledOnce();
       f.dbExecute.mockClear();
       return grant;
     }
@@ -1417,7 +1456,7 @@ describe("legacy の台帳更新", () => {
     "Mastra 発行でも画面に委譲しない %s は台帳の入口で拒む",
     async (tool, method, input, wire) => {
       const f = fixture(tool, input, method);
-      const grant = await f.issueWithoutLedger({ issuer: "mastra" });
+      const grant = await f.mastraConsumerGrant();
       expect(await f.run(grant, wire)).toMatchObject(unavailable);
       expect(f.native).not.toHaveBeenCalled();
     },
@@ -11001,6 +11040,7 @@ describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
     };
     const bindWriteCapability = vi.fn(consumeAndBindAgentAuthorityCapability);
     const owner = turnOwner.createMastraTurnOwner({
+      approval: approvalFixture().approval,
       open: true,
       backend,
       appVersion: "test",
@@ -11112,6 +11152,9 @@ describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
       const started = h.run();
       const payload = {
         ...treePayload(await h.question),
+        eventUid: "event",
+        originalTransactionId: null,
+        undoJournalId: null,
         sessionId: "writer",
         redo: false,
         updatedAt: "2026-12-04T00:00:00.000Z",
@@ -11132,7 +11175,7 @@ describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
         expect(writer).toHaveBeenCalledTimes(stop ? 0 : 1);
         expect(response).toMatchObject(
           stop
-            ? { ok: false, error: "AGENT_TOOL_POLICY_DENIED" }
+            ? { ok: false, error: expect.stringContaining("authorityRoute") }
             : { ok: true },
         );
       } finally {

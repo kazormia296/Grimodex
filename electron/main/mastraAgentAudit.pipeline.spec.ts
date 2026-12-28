@@ -7,6 +7,7 @@
 // The real addon is needed, so only `vitest.electron-native.config.ts` runs it.
 // It is written without a built addon at hand (3b): run it before relying on it.
 import { randomUUID } from "node:crypto";
+import { approvalFixture, scaffold } from "./mastraApproval.testSupport.js";
 import { EventEmitter, once } from "node:events";
 import {
   createServer,
@@ -636,6 +637,7 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
     });
     gate = seeded.gate;
     owner = createMastraTurnOwner({
+      approval: approvalFixture().approval,
       open: openMastraAgentTurnGate({
         seam: parseMastraAgentTurnCiSeam(launch),
         isPackaged: false,
@@ -1051,10 +1053,7 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
       projects: [{ id: projectId, title: "Synthetic project", aiPolicy }],
     });
 
-    const input =
-      tool === "create_snippet"
-        ? writers[0].input
-        : { kind: "scaffold", ops: [] };
+    const input = tool === "create_snippet" ? writers[0].input : scaffold;
     let sends = 0;
     const provider: SendAgentMessage = async () =>
       JSON.stringify(
@@ -1290,10 +1289,10 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
   });
 
   it("画面へ依頼する前に断られた回は、今のとおり別の経路へ進む", async () => {
-    // 1 回目の送信の前、許可の発行、依頼の前、次の送信の前の順に確認する。
+    // 送信前、承認を開く前、承認の決着時、依頼前、次の送信前の順に確認する。
     expect(
       await sendChat("apply_ai_tree_plan", () => {
-        policy = { armed: true, seen: 0, deny: [3, 4] };
+        policy = { armed: true, seen: 0, deny: [4, 5] };
       }),
     ).toMatchObject({ ended: "fallback", requests: 0 });
   });

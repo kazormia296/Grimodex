@@ -102,6 +102,7 @@ import {
 import { chatAgentIrGateRefusal } from "./chatAgentIr.js";
 import {
   AGENT_APPROVAL_PROTECTED_TOOLS,
+  MASTRA_APPROVAL_TOOLS,
   AGENT_APPROVAL_VERSIONED_TOOLS,
   agentApprovalExpectedKind,
   agentApprovalRequiresBodyWrite,
@@ -1545,6 +1546,7 @@ export async function issueAgentAuthorityCapabilitiesForSender(
       !definition ||
       !isNonEmptyTrimmedString(toolCallId) ||
       !isNonEmptyTrimmedString(toolName) ||
+      (issuer === "mastra" && MASTRA_APPROVAL_TOOLS.has(toolName)) ||
       (legacyApprovalEnabled && AGENT_APPROVAL_PROTECTED_TOOLS.has(toolName))
     ) {
       continue;
