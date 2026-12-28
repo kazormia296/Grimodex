@@ -22,6 +22,7 @@ use grimodex_ai::{AiProvider, AiSettings};
 use grimodex_db::{read_db_clock, AppError, Database, PinnedWorkspaceDb};
 
 mod audit;
+pub mod send;
 use audit::*;
 
 #[cfg(test)]
@@ -80,6 +81,7 @@ pub trait PostEffectRuntime: Clone + Send + Sync + 'static {
 /// 1 回の post-effect API 呼び出しに必要な値。
 /// role override を使わない effect は model_override=None / role_override=default
 /// を渡すことで、現行 Tauri の非対称な override 契約をそのまま保存する。
+#[derive(Clone, Copy)]
 pub struct PostEffectAiRequest<'a> {
     pub model_override: Option<&'a str>,
     pub role_override: &'a RoleProviderOverride,
@@ -7312,6 +7314,8 @@ pub fn abort_post_effect_run<R: PostEffectRuntime>(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod runtime_contract_tests {
+    mod send_tests;
+
     use super::*;
     use grimodex_db::WorkspaceAuthority;
     use std::path::Path;
