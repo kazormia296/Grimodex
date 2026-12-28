@@ -11629,6 +11629,133 @@ describe("開けない D4 提案の破棄: Human 専用の呼び口", () => {
   });
 });
 
+describe("作者の前後関係", () => {
+  const create = "narrative_author_order_create";
+  const cancel = "narrative_author_order_cancel";
+  const list = "narrative_author_order_list";
+  const fields = {
+    before: { kind: "scene", sceneId: "s" },
+    after: { kind: "event", eventId: "e" },
+    seen: {
+      before: {
+        version: 0,
+        storyTimeOrder: null,
+        chronicleStartTime: 42,
+        chronicleStartMinute: null,
+        chronicleStartGranularity: "day",
+        chronicleEndTime: null,
+        chronicleEndMinute: null,
+        chronicleEndGranularity: "none",
+        chroniclePrecision: "exact",
+        queryIdentity: null,
+      },
+      after: 1,
+    },
+  };
+  const write = (command: string, input: object) =>
+    bindRendererAuthorityForIpc(command, {
+      payload: {
+        origin: "human",
+        projectId: "p",
+        requestId: "request",
+        sessionId: "session",
+        ...input,
+      },
+    });
+
+  it.each([create, cancel, list])("%s は Mastra の道具から呼べない", (cmd) => {
+    expect(MASTRA_AGENT_TOOL_ALLOWLIST).not.toContain(cmd);
+    expect(
+      Object.values(AGENT_TOOL_COMMANDS).map((tool) => tool.command),
+    ).not.toContain(cmd);
+  });
+
+  it.each([create, cancel])("%s は作者による操作だけを通す", async (cmd) => {
+    const input =
+      cmd === create
+        ? fields
+        : { orderId: "id", rowVersion: 0, seen: fields.seen };
+    const method = vi.fn(async () => "{}");
+    const backend = {
+      narrativeAuthorOrderCreate: method,
+      narrativeAuthorOrderCancel: method,
+    } as unknown as NapiBackendLike;
+    const run = (data: object) =>
+      NAPI_COMMANDS[cmd].run(backend, write(cmd, data), {} as never);
+    await run(input);
+    expect(method).toHaveBeenCalledWith(
+      expect.objectContaining({ ...input, authorityRoute: "human-direct" }),
+    );
+    for (const origin of ["ai-apply", "import", "undo", "restore", undefined]) {
+      await expect(
+        run({ ...input, origin, authorityRoute: "human-direct" }),
+      ).rejects.toThrow();
+    }
+    for (const seen of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, undefined]) {
+      await expect(
+        run({
+          ...input,
+          seen: { ...fields.seen, after: seen },
+        }),
+      ).rejects.toThrow();
+      if (cmd === cancel)
+        await expect(run({ ...input, rowVersion: seen })).rejects.toThrow();
+    }
+    for (const before of [
+      { ...fields.seen.before, version: -1 },
+      { ...fields.seen.before, chronicleStartTime: undefined },
+      { ...fields.seen.before, chronicleEndMinute: 1.5 },
+      { ...fields.seen.before, queryIdentity: { timeline: "x" } },
+      { ...fields.seen.before, title: "extra" },
+    ]) {
+      await expect(
+        run({ ...input, seen: { ...fields.seen, before } }),
+      ).rejects.toThrow();
+    }
+    if (cmd === create)
+      await expect(
+        run({ ...input, seen: { before: 0, after: 1 } }),
+      ).rejects.toThrow();
+    await expect(run({ ...input, semanticKey: "forged" })).rejects.toThrow();
+    expect(method).toHaveBeenCalledTimes(1);
+  });
+
+  it("場面と出来事の識別子、一覧の作品、Native の有無を検証する", async () => {
+    const method = vi.fn(async () => "[]");
+    const backend = {
+      narrativeAuthorOrderList: method,
+      narrativeAuthorOrderCreate: method,
+    } as unknown as NapiBackendLike;
+    for (const before of [
+      { kind: "scene", eventId: "s" },
+      { kind: "folder", sceneId: "s" },
+      { ...fields.before, extra: true },
+    ]) {
+      await expect(
+        NAPI_COMMANDS[create].run(
+          backend,
+          write(create, { ...fields, before }),
+          {} as never,
+        ),
+      ).rejects.toThrow();
+    }
+    await expect(
+      NAPI_COMMANDS[list].run(backend, { projectId: "" }, {} as never),
+    ).rejects.toThrow();
+    await expect(
+      NAPI_COMMANDS[list].run(backend, { projectId: "p" }, {} as never),
+    ).resolves.toEqual([]);
+    expect(method).toHaveBeenCalledExactlyOnceWith("p");
+    await expect(
+      NAPI_COMMANDS[list].run(
+        {} as NapiBackendLike,
+        { projectId: "p" },
+        {} as never,
+      ),
+    ).rejects.toThrow(/native method/);
+  });
+});
+
 describe("structure health decision: human-direct route only (A1)", () => {
   const command = "narrative_structure_health_decide";
   const fields = {

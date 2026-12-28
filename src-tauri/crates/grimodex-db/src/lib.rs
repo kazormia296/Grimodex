@@ -1054,6 +1054,9 @@ pub mod agent_event_write_probe;
 pub mod agent_runs;
 pub mod agent_writes;
 pub mod ai_audit;
+pub use domain_writes::author_orders;
+#[cfg(test)]
+mod author_orders_tests;
 pub mod backup_restore;
 pub(crate) mod canonical_feed_snapshots;
 // 投影した値を書く前の、所有と元の値の照合（読むだけ）。呼び出しは未接続。

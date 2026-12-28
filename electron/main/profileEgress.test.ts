@@ -1428,6 +1428,17 @@ describe("D2a profile egress gate", () => {
     ).toThrow(new RegExp(`${D2A_EGRESS_DENIED_MARKER} unclassified`));
   });
 
+  it.each([
+    "narrative_author_order_list",
+    "narrative_author_order_create",
+    "narrative_author_order_cancel",
+  ])("制限中の作品でも作者の前後関係を扱える: %s", async (command) => {
+    const gate = await createProfileEgressGate(backend());
+    const callerIdentity = gate.issueCallerIdentity(11);
+    expect(() => gate.assertInvoke(command, { callerIdentity })).not.toThrow();
+    expect(d2aRouteLedgersForTest().internal).toContain(command);
+  });
+
   it("classifies applied proposal reapproval as internal, not own-data-read", () => {
     const command = "narrative_extraction_reapprove_applied_proposals";
     const ledgers = d2aRouteLedgersForTest();
