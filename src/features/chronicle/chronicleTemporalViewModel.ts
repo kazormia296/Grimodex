@@ -1,0 +1,77 @@
+import { hasChronicleDate } from "@/../electron/shared/readDomain/features/chronicle/chronicleSpan";
+import type { EventRelationRow } from "@/../electron/shared/readDomain/features/chronicle/eventRows";
+import type { ChronicleCalendar } from "./chronicleTime";
+import type { ChronicleTemporalInputsV1 } from "@/lib/chronicleTemporalInputs";
+import { toChronicleLayoutScene } from "@/application/narrative-extraction/temporal/sceneTemporalAdapter";
+import {
+  buildChronicleTemporalLayout,
+  type ChronicleTemporalLayoutResult,
+} from "@/application/narrative-extraction/temporal/chronicleTemporalLayout";
+
+export function initialChronicleTemporalViewMode(
+  inputs: ChronicleTemporalInputsV1 | null,
+): "date" | "beforeAfter" {
+  return inputs?.events.some((event) =>
+    hasChronicleDate({
+      startTime: event.startTime,
+      startMinute: event.startMinute,
+      startGranularity: event.startGranularity,
+    }),
+  )
+    ? "date"
+    : "beforeAfter";
+}
+
+export function buildChronicleTemporalViewModel(
+  inputs: ChronicleTemporalInputsV1,
+  relations: readonly EventRelationRow[],
+  calendar: ChronicleCalendar,
+): ChronicleTemporalLayoutResult {
+  const scenes = inputs.scenes.flatMap((scene) =>
+    scene.queryIdentity
+      ? [
+          toChronicleLayoutScene({
+            sceneId: scene.sceneId,
+            queryIdentity: scene.queryIdentity,
+            chronicleStartTime: scene.chronicleStartTime,
+            chronicleStartMinute: scene.chronicleStartMinute,
+            chronicleStartGranularity: scene.chronicleStartGranularity,
+            chroniclePrecision: scene.chroniclePrecision,
+            storyTimeOrder: scene.storyTimeOrder,
+          }),
+        ]
+      : [],
+  );
+  const events = inputs.events.map((event) => ({
+    id: event.eventId,
+    timeAxis: { kind: "primary" } as const,
+    start: {
+      startTime: event.startTime ?? 0,
+      startMinute: event.startMinute,
+      startGranularity: event.startGranularity,
+    },
+    certainty:
+      event.precision === "exact"
+        ? ("確定" as const)
+        : event.precision === "approx"
+          ? ("おおよそ" as const)
+          : ("不明" as const),
+    linkedSceneIds: event.linkedSceneIds,
+    hasDate: hasChronicleDate({
+      startTime: event.startTime,
+      startMinute: event.startMinute,
+      startGranularity: event.startGranularity,
+    }),
+  }));
+  return buildChronicleTemporalLayout({
+    timeAxisKey: { kind: "primary" },
+    events,
+    scenes,
+    registrations: [],
+    causalRelations: relations.map(({ causeId, effectId }) => ({
+      causeEventId: causeId,
+      resultEventId: effectId,
+    })),
+    calendar,
+  });
+}

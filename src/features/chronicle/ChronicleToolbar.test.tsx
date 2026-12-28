@@ -97,6 +97,35 @@ describe("ChronicleToolbar", () => {
     expect(getByTestId("toolbar-legend").querySelector("svg")).toBeTruthy();
   });
 
+  it("前後切り替えは有効時だけ表示し、表示モードを切り替える", () => {
+    const onSetTemporalViewMode = vi.fn();
+    const hidden = render(<ChronicleToolbar {...makeProps()} />);
+    expect(hidden.queryByTestId("chronicle-temporal-mode")).toBeNull();
+    hidden.unmount();
+
+    const view = render(
+      <ChronicleToolbar
+        {...makeProps({
+          temporalViewEnabled: true,
+          temporalViewMode: "date",
+          onSetTemporalViewMode,
+        })}
+      />,
+    );
+    fireEvent.click(view.getByTestId("chronicle-mode-before-after"));
+    expect(onSetTemporalViewMode).toHaveBeenCalledWith("beforeAfter");
+    view.rerender(
+      <ChronicleToolbar
+        {...makeProps({
+          temporalViewEnabled: true,
+          temporalViewMode: "beforeAfter",
+          onSetTemporalViewMode,
+        })}
+      />,
+    );
+    expect(view.queryByTestId("toolbar-zoom-in")).toBeNull();
+  });
+
   it("アイコンのみ縮退でも分かるよう主要ボタンに title を付ける", () => {
     const { getByTestId } = render(<ChronicleToolbar {...makeProps()} />);
     expect(getByTestId("toolbar-new").getAttribute("title")).toBeTruthy();

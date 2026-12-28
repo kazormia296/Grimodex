@@ -1,0 +1,263 @@
+import { describe, expect, it } from "vitest";
+import { act, fireEvent, render } from "@testing-library/react";
+import { useState } from "react";
+import { ChronicleTemporalView } from "./ChronicleTemporalView";
+import {
+  ChronicleToolbar,
+  type ChronicleToolbarProps,
+} from "./ChronicleToolbar";
+import { useChronicleViewportController } from "./useChronicleViewportController";
+import { useChronicleStore } from "./chronicleStore";
+import { buildChronicleTemporalViewModel } from "./chronicleTemporalViewModel";
+import type { ChronicleTemporalInputsV1 } from "@/lib/chronicleTemporalInputs";
+import type { EventRow } from "./api";
+import type { ChronicleTemporalLayoutResult } from "@/application/narrative-extraction/temporal/chronicleTemporalLayout";
+
+const calendar = { daysPerYear: 365, startYear: 1, seasonBoundaries: [] };
+const eventRow = (id: string, title = id): EventRow => ({
+  id,
+  projectId: "p",
+  title,
+  note: null,
+  detail: null,
+  ordinal: "a0",
+  primaryCodexId: "c1",
+  laneGroup: null,
+  locationCodexId: null,
+  startTime: 1,
+  endTime: null,
+  startMinute: null,
+  endMinute: null,
+  startGranularity: "day",
+  endGranularity: "none",
+  precision: "exact",
+  kind: "generic",
+  secret: false,
+  revealSceneId: null,
+  version: 1,
+  createdAt: "",
+  updatedAt: "",
+});
+
+function toolbarProps(
+  temporalViewMode: "date" | "beforeAfter",
+  onSetTemporalViewMode: ChronicleToolbarProps["onSetTemporalViewMode"],
+): ChronicleToolbarProps {
+  const noop = () => undefined;
+  return {
+    issueCount: 0,
+    showLegend: false,
+    showEventList: false,
+    showInspector: false,
+    showEdges: true,
+    density: "standard",
+    labelsOn: true,
+    locked: false,
+    calendar: null,
+    creating: false,
+    onNew: noop,
+    onExtract: noop,
+    onShowRemovedApprovals: noop,
+    removedApprovalCount: null,
+    onSaveCalendar: noop,
+    onToggleLock: noop,
+    onGotoConflict: noop,
+    onToggleEdges: noop,
+    onZoomIn: noop,
+    onZoomOut: noop,
+    onFit: noop,
+    onToggleLegend: noop,
+    onToggleEventList: noop,
+    onToggleInspector: noop,
+    onSetDensity: noop,
+    onToggleLabels: noop,
+    temporalViewEnabled: true,
+    temporalViewMode,
+    onSetTemporalViewMode,
+  };
+}
+
+function ModeHarness() {
+  const [mode, setMode] = useState<"date" | "beforeAfter">("date");
+  const viewport = useChronicleViewportController({
+    workspaceId: "w",
+    workspacePath: "workspace-test",
+    projectId: "p",
+    dataReady: true,
+    dataStart: 0,
+    dataEnd: 10,
+    eventCount: 2,
+    focusDay: 0,
+    hasCalendarAxis: true,
+  });
+  return (
+    <>
+      <ChronicleToolbar {...toolbarProps(mode, setMode)} />
+      <output data-testid="saved-date-view">
+        {viewport.view.pxPerDay}:{viewport.view.viewStartDay}
+      </output>
+      <aside data-testid="selection-and-detail">selected:a</aside>
+      {mode === "beforeAfter" ? (
+        <ChronicleTemporalView
+          events={[eventRow("a"), eventRow("b")]}
+          layout={{
+            sections: [
+              {
+                id: "a",
+                kind: "event",
+                stage: 0,
+                earliestStage: 0,
+                latestStage: 0,
+                state: "決定",
+                reasons: [],
+              },
+              {
+                id: "b",
+                kind: "event",
+                stage: 1,
+                earliestStage: 1,
+                latestStage: 1,
+                state: "決定",
+                reasons: [],
+              },
+            ],
+            storageEventIds: [],
+            disagreements: [],
+          }}
+          lanes={[
+            {
+              codexId: "c1",
+              name: "Person",
+              kind: "character",
+              unassigned: false,
+              eventIds: ["a", "b"],
+            },
+          ]}
+          selectedEventId="a"
+          onSelectEvent={noop}
+        />
+      ) : (
+        <div data-testid="date-view">Date view</div>
+      )}
+    </>
+  );
+}
+
+function noop() {}
+
+function LargeViewHarness({
+  events,
+  layout,
+}: {
+  events: EventRow[];
+  layout: ChronicleTemporalLayoutResult;
+}) {
+  const [mode, setMode] = useState<"date" | "beforeAfter">("date");
+  return (
+    <>
+      <ChronicleToolbar {...toolbarProps(mode, setMode)} />
+      {mode === "beforeAfter" ? (
+        <ChronicleTemporalView
+          events={events}
+          layout={layout}
+          lanes={[
+            {
+              codexId: "c1",
+              name: "Person",
+              kind: "character",
+              unassigned: false,
+              eventIds: events.map(({ id }) => id),
+            },
+          ]}
+          selectedEventId={null}
+          onSelectEvent={noop}
+        />
+      ) : (
+        <div data-testid="date-view">Date view</div>
+      )}
+    </>
+  );
+}
+
+describe("ChronicleTemporalView browser behavior", () => {
+  it("round-trips the mode without changing selection or the stored date viewport", async () => {
+    const previous = useChronicleStore.getState();
+    useChronicleStore.setState({
+      pxPerDay: 2.5,
+      viewStartDay: -40,
+      axisMode: "calendar",
+      viewProjectId: "p",
+      viewWorkspaceId: "w",
+      viewWorkspacePath: "workspace-test",
+      selectedEventId: "a",
+      selectedEventIds: ["a"],
+    });
+    try {
+      const view = render(<ModeHarness />);
+      await act(async () => {});
+      expect(view.getByTestId("saved-date-view").textContent).toBe("2.5:-40");
+      fireEvent.click(view.getByTestId("chronicle-mode-before-after"));
+      expect(view.getByTestId("temporal-node-a")).toBeTruthy();
+      const laneOrder = Array.from(
+        view
+          .getByTestId("chronicle-temporal-view")
+          .querySelectorAll("[data-testid^='temporal-lane-']"),
+        (lane) => lane.getAttribute("data-testid"),
+      );
+      fireEvent.click(view.getByTestId("chronicle-mode-date"));
+      expect(view.getByTestId("date-view")).toBeTruthy();
+      expect(view.getByTestId("saved-date-view").textContent).toBe("2.5:-40");
+      expect(view.getByTestId("selection-and-detail").textContent).toBe(
+        "selected:a",
+      );
+      expect(useChronicleStore.getState().selectedEventIds).toEqual(["a"]);
+      fireEvent.click(view.getByTestId("chronicle-mode-before-after"));
+      expect(
+        Array.from(
+          view
+            .getByTestId("chronicle-temporal-view")
+            .querySelectorAll("[data-testid^='temporal-lane-']"),
+          (lane) => lane.getAttribute("data-testid"),
+        ),
+      ).toEqual(laneOrder);
+    } finally {
+      useChronicleStore.setState(previous);
+    }
+  });
+
+  it("switches to the 1,000-event view under two seconds", () => {
+    const inputs: ChronicleTemporalInputsV1 = {
+      projectId: "p",
+      scenes: [],
+      calendar: null,
+      events: Array.from({ length: 1000 }, (_, index) => ({
+        eventId: `event-${String(index).padStart(4, "0")}`,
+        ordinal: `o${index}`,
+        startTime: index,
+        startMinute: null,
+        startGranularity: "day",
+        endTime: null,
+        endMinute: null,
+        endGranularity: "none",
+        precision: "exact",
+        linkedSceneIds: [],
+        version: 1,
+        createdAt: "",
+        updatedAt: "",
+      })),
+    };
+    const events = inputs.events.map(({ eventId }) => eventRow(eventId));
+    const layoutStarted = performance.now();
+    const layout = buildChronicleTemporalViewModel(inputs, [], calendar);
+    const modelMs = performance.now() - layoutStarted;
+    const view = render(<LargeViewHarness events={events} layout={layout} />);
+    const switchStarted = performance.now();
+    fireEvent.click(view.getByTestId("chronicle-mode-before-after"));
+    const switchMs = performance.now() - switchStarted;
+    console.info(
+      `Chronicle temporal 1,000-event model: ${modelMs.toFixed(1)} ms; switch: ${switchMs.toFixed(1)} ms`,
+    );
+    expect(view.getByTestId("temporal-node-event-0000")).toBeTruthy();
+    expect(switchMs).toBeLessThan(2000);
+  });
+});

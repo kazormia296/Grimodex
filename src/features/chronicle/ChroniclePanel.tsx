@@ -92,6 +92,12 @@ import type { MarkerEvent } from "./EventMarker";
 import { ChronicleViewport } from "./ChronicleViewport";
 import { ChronicleToolbar } from "./ChronicleToolbar";
 import { ChronicleInspector } from "./ChronicleInspector";
+import { ChronicleTemporalView } from "./ChronicleTemporalView";
+import { CHRONICLE_TEMPORAL_VIEW_ENABLED } from "./chronicleTemporalViewFlag";
+import {
+  buildChronicleTemporalViewModel,
+  initialChronicleTemporalViewMode,
+} from "./chronicleTemporalViewModel";
 import {
   ChronicleEventList,
   type ChronicleEventListItem,
@@ -525,6 +531,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     setEvents,
     sceneLinks,
     relations,
+    temporal,
     participants,
     snapshotScopeKey,
     requestGeneration,
@@ -543,6 +550,10 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   });
   const chronicleSnapshotOwned =
     scopeKey !== null && snapshotScopeKey === scopeKey;
+  const [temporalViewMode, setTemporalViewMode] = useState<
+    "date" | "beforeAfter" | null
+  >(null);
+  useEffect(() => setTemporalViewMode(null), [scopeKey]);
   const chronicleInteractive =
     isActive && chronicleSnapshotOwned && isSnapshotFresh;
   // 同じ作品の読み直しの間も詳細画面は残す（外すと、打っている欄が作り直されて文が消える）。
@@ -926,6 +937,18 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   resetViewportForProjectRef.current = viewport.resetForProject;
   const { view, trackW, trackElRef, rulerLevelRef, setTrackW, applyView } =
     viewport;
+
+  const temporalViewEnabled =
+    CHRONICLE_TEMPORAL_VIEW_ENABLED && temporal.inputs !== null;
+  const activeTemporalViewMode =
+    temporalViewMode ?? initialChronicleTemporalViewMode(temporal.inputs);
+  const temporalLayout = useMemo(
+    () =>
+      temporalViewEnabled && temporal.inputs
+        ? buildChronicleTemporalViewModel(temporal.inputs, relations, cal)
+        : null,
+    [cal, relations, temporal.inputs, temporalViewEnabled],
+  );
 
   // 参加者（追加レーン所属）の eventId → codexId[]。
   const participantsByEvent = useMemo(() => {
@@ -2400,6 +2423,9 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
         onToggleInspector={() => setShowInspector((s) => !s)}
         onSetDensity={setDensity}
         onToggleLabels={() => setLabelsOn((s) => !s)}
+        temporalViewEnabled={temporalViewEnabled}
+        temporalViewMode={activeTemporalViewMode}
+        onSetTemporalViewMode={setTemporalViewMode}
       />
 
       {queryError && (
@@ -2479,6 +2505,16 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
               "イベントがまだありません。「追加」で作成できます。",
             )}
           </div>
+        ) : temporalViewEnabled &&
+          activeTemporalViewMode === "beforeAfter" &&
+          temporalLayout ? (
+          <ChronicleTemporalView
+            events={renderEvents}
+            layout={temporalLayout}
+            lanes={lanes}
+            selectedEventId={selectedEventId}
+            onSelectEvent={handleSelectEvent}
+          />
         ) : (
           <ChronicleViewport
             isActive={isActive && chronicleSnapshotReady}

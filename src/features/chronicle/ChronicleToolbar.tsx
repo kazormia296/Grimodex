@@ -54,6 +54,9 @@ export interface ChronicleToolbarProps {
   onToggleInspector: () => void;
   onSetDensity: (d: LaneDensity) => void;
   onToggleLabels: () => void;
+  temporalViewEnabled?: boolean;
+  temporalViewMode?: "date" | "beforeAfter";
+  onSetTemporalViewMode?: (mode: "date" | "beforeAfter") => void;
 }
 
 // 他パネル準拠の枠なし意匠。アクション=ghost、トグル=active で bg-accent+text-primary。
@@ -196,6 +199,33 @@ export function ChronicleToolbar(props: ChronicleToolbarProps) {
           }}
           onSavingChange={setCalendarSaving}
         />
+        {props.temporalViewEnabled && (
+          <div
+            role="group"
+            data-testid="chronicle-temporal-mode"
+            className="flex h-8 items-center rounded border border-border p-0.5"
+            aria-label={t("chronicle.temporalMode", "日付／前後")}
+          >
+            <button
+              type="button"
+              data-testid="chronicle-mode-date"
+              aria-pressed={props.temporalViewMode === "date"}
+              onClick={() => props.onSetTemporalViewMode?.("date")}
+              className={toggleCls(props.temporalViewMode === "date")}
+            >
+              {t("chronicle.temporalDate", "日付")}
+            </button>
+            <button
+              type="button"
+              data-testid="chronicle-mode-before-after"
+              aria-pressed={props.temporalViewMode === "beforeAfter"}
+              onClick={() => props.onSetTemporalViewMode?.("beforeAfter")}
+              className={toggleCls(props.temporalViewMode === "beforeAfter")}
+            >
+              {t("chronicle.temporalBeforeAfter", "前後")}
+            </button>
+          </div>
+        )}
         <button
           type="button"
           onClick={props.onToggleLock}
@@ -297,33 +327,42 @@ export function ChronicleToolbar(props: ChronicleToolbarProps) {
             </span>
           </button>
           <div className="mx-0.5 h-5 w-px bg-border" />
-          <button
-            type="button"
-            onClick={props.onZoomOut}
-            className={iconBtn}
-            aria-label={t("chronicle.zoomOut", "縮小")}
-          >
-            <ZoomOut className="size-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={props.onZoomIn}
-            className={iconBtn}
-            aria-label={t("chronicle.zoomIn", "拡大")}
-          >
-            <ZoomIn className="size-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={props.onFit}
-            className={ghost}
-            title={t("chronicle.fit", "全体を表示")}
-          >
-            <Maximize2 className="size-3.5" />
-            <span className={collapseLabel}>
-              {t("chronicle.fitShort", "全体")}
-            </span>
-          </button>
+          {!(
+            props.temporalViewEnabled &&
+            props.temporalViewMode === "beforeAfter"
+          ) && (
+            <>
+              <button
+                type="button"
+                data-testid="toolbar-zoom-out"
+                onClick={props.onZoomOut}
+                className={iconBtn}
+                aria-label={t("chronicle.zoomOut", "縮小")}
+              >
+                <ZoomOut className="size-3.5" />
+              </button>
+              <button
+                type="button"
+                data-testid="toolbar-zoom-in"
+                onClick={props.onZoomIn}
+                className={iconBtn}
+                aria-label={t("chronicle.zoomIn", "拡大")}
+              >
+                <ZoomIn className="size-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={props.onFit}
+                className={ghost}
+                title={t("chronicle.fit", "全体を表示")}
+              >
+                <Maximize2 className="size-3.5" />
+                <span className={collapseLabel}>
+                  {t("chronicle.fitShort", "全体")}
+                </span>
+              </button>
+            </>
+          )}
           <button
             type="button"
             data-testid="toolbar-legend"
