@@ -2386,42 +2386,82 @@ describe("reload conflict queue", () => {
     it.each([
       { step: "再照合", writes: 0 },
       { step: "外部書込み", writes: 1 },
-    ])("取消し後の$stepに失敗したら、予約を戻し下書きと競合を残す", async ({
-      step,
-      writes,
-    }) => {
-      expectDrafts(true);
-      const error = new Error(step);
-      const failAfterCancel = async () => {
-        expect(hasPendingWriteBack(key.id)).toBe(false);
-        throw error;
-      };
-      if (step === "再照合") {
-        mockReadExternalFile
-          .mockResolvedValueOnce("external\n")
-          .mockImplementationOnce(failAfterCancel);
-      } else {
-        mockWriteExternalFile.mockImplementationOnce(failAfterCancel);
-      }
+    ])(
+      "取消し後の$stepに失敗したら、予約を戻し下書きと競合を残す",
+      async ({ step, writes }) => {
+        expectDrafts(true);
+        const error = new Error(step);
+        const failAfterCancel = async () => {
+          expect(hasPendingWriteBack(key.id)).toBe(false);
+          throw error;
+        };
+        if (step === "再照合") {
+          mockReadExternalFile
+            .mockResolvedValueOnce("external\n")
+            .mockImplementationOnce(failAfterCancel);
+        } else {
+          mockWriteExternalFile.mockImplementationOnce(failAfterCancel);
+        }
 
+        await mockLoadSceneContent.withImplementation(
+          async () => pm("local\n"),
+          async () => {
+            await expect(resolveReloadConflict("reload")).rejects.toBe(error);
+          },
+        );
+        expect(mockReadExternalFile).toHaveBeenCalledTimes(2);
+        expect(mockWriteExternalFile).toHaveBeenCalledTimes(writes);
+        expect(mockSaveSceneContent).not.toHaveBeenCalled();
+        expect(useExternalRootStore.getState().conflicts).toEqual([
+          conflictFor("external\n"),
+        ]);
+        expect.soft(hasPendingWriteBack(key.id)).toBe(true);
+        expect.soft(hasRetainedRecoveryDraftForDocument(key)).toBe(true);
+        expect.soft(hasPendingOrFailedAutoSaveForDocument(key)).toBe(true);
+        expect
+          .soft(useEditorSessionStore.getState().isDocumentDirty(key))
+          .toBe(true);
+      },
+    );
+
+    it("予約を戻す本文が読めなければ、予約を取り消さずに下書きと競合を残す", async () => {
+      const error = new Error("load failed");
       await mockLoadSceneContent.withImplementation(
-        async () => pm("local\n"),
+        async () => {
+          throw error;
+        },
         async () => {
           await expect(resolveReloadConflict("reload")).rejects.toBe(error);
         },
       );
-      expect(mockReadExternalFile).toHaveBeenCalledTimes(2);
-      expect(mockWriteExternalFile).toHaveBeenCalledTimes(writes);
+      expect(mockWriteExternalFile).not.toHaveBeenCalled();
       expect(mockSaveSceneContent).not.toHaveBeenCalled();
       expect(useExternalRootStore.getState().conflicts).toEqual([
         conflictFor("external\n"),
       ]);
-      expect.soft(hasPendingWriteBack(key.id)).toBe(true);
-      expect.soft(hasRetainedRecoveryDraftForDocument(key)).toBe(true);
-      expect.soft(hasPendingOrFailedAutoSaveForDocument(key)).toBe(true);
-      expect
-        .soft(useEditorSessionStore.getState().isDocumentDirty(key))
-        .toBe(true);
+      expectDrafts(true);
+    });
+
+    it("外部書込みの失敗後に再読込して外が変わっていたら、上書きせず競合を更新する", async () => {
+      mockWriteExternalFile.mockRejectedValueOnce(new Error("write failed"));
+      await mockLoadSceneContent.withImplementation(
+        async () => pm("local\n"),
+        async () => {
+          await expect(resolveReloadConflict("reload")).rejects.toThrow(
+            "write failed",
+          );
+        },
+      );
+
+      mockReadExternalFile.mockResolvedValue("newer\n");
+      await resolveReloadConflict("reload");
+      await expect(flushAllWriteBacksStrict()).rejects.toThrow();
+      expect(mockWriteExternalFile).toHaveBeenCalledOnce();
+      expect(mockSaveSceneContent).not.toHaveBeenCalled();
+      expect(useExternalRootStore.getState().conflicts).toEqual([
+        conflictFor("newer\n"),
+      ]);
+      expectDrafts(true);
     });
 
     it("外が表示内容と同じなら、照合後に下書きを捨てて file と DB に反映する", async () => {
@@ -2429,10 +2469,8 @@ describe("reload conflict queue", () => {
         expectDrafts(true);
         return "external\n";
       });
-      mockWriteExternalFile.mockImplementationOnce(async () =>
-        expectDrafts(false),
-      );
       await resolveReloadConflict("reload");
+      expectDrafts(false);
       expect(mockWriteExternalFile).toHaveBeenCalledWith(
         "root-1",
         "chapter/01.md",

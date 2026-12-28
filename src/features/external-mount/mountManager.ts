@@ -2868,24 +2868,33 @@ export async function resolveReloadConflict(
         if (disk !== incomingContent) return refreshConflict(disk);
 
         await awaitPendingSceneContentWrite(sceneId);
-        const hadPendingWriteBack = hasPendingWriteBack(sceneId);
-        await cancelWriteBack(sceneId);
-        await awaitPendingSceneContentWrite(sceneId);
-        await cancelWriteBack(sceneId);
+        // 復旧用の本文を読めない場合は、元の予約を取り消さない。
+        const pendingContent = hasPendingWriteBack(sceneId)
+          ? await loadSceneContent(sceneId)
+          : undefined;
+        let latest: string;
+        let written = false;
+        try {
+          await cancelWriteBack(sceneId);
+          await awaitPendingSceneContentWrite(sceneId);
+          await cancelWriteBack(sceneId);
 
-        // 取消しを待つ間の変更を拾い、照合から書込み開始までは await を挟まない。
-        const latest = await mountApi.readExternalFile(rootId, relPath);
-        if (latest !== incomingContent) {
-          if (hadPendingWriteBack) {
-            const content = await loadSceneContent(sceneId);
-            scheduleWriteBack(sceneId, uri, content);
+          // 取消しを待つ間の変更を拾い、照合から書込み開始までは await を挟まない。
+          latest = await mountApi.readExternalFile(rootId, relPath);
+          if (latest === incomingContent) {
+            useExternalRootStore.getState().mutePath(rootId, relPath);
+            await mountApi.writeExternalFile(rootId, relPath, incomingContent);
+            written = true;
           }
-          return refreshConflict(latest);
+        } finally {
+          if (!written && pendingContent !== undefined) {
+            scheduleWriteBack(sceneId, uri, pendingContent);
+          }
         }
+        if (!written) return refreshConflict(latest);
+
         discardAutoSavesForDocument(documentKey);
         discardRegisteredDocumentDrafts(documentKey);
-        useExternalRootStore.getState().mutePath(rootId, relPath);
-        await mountApi.writeExternalFile(rootId, relPath, incomingContent);
         await applyExternalContent(
           sceneId,
           rootId,
