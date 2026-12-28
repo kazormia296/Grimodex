@@ -2,7 +2,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { JSONContent } from "@tiptap/core";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import {
+  externalDocumentStateKey,
+  useExternalWriteStore,
+} from "@/features/concurrency/externalWriteStore";
 import { useDetailDraftConflict } from "@/features/concurrency/useDetailDraftConflict";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
 import {
@@ -136,7 +139,9 @@ export function useDetailRowSave({
   const [value, setValue] = useState(initial.value ?? "");
   const [editorKey, setEditorKey] = useState(0);
   const valueRef = useRef(value);
-  const baseRef = useRef<DetailValueBase & { conflicted?: boolean }>(initial);
+  const baseRef = useRef<
+    DetailValueBase & { conflicted?: boolean; seenValue?: string | null }
+  >(initial);
   const editGeneration = useRef(0);
   const retired = useRef(false);
 
@@ -147,6 +152,9 @@ export function useDetailRowSave({
   const replace = (next: string) => {
     show(next);
     setEditorKey((key) => key + 1);
+  };
+  const rememberSeenValue = (row: DetailValueBase | null) => {
+    if (row) baseRef.current = { ...baseRef.current, seenValue: row.value };
   };
   const pauseForConflict = () => {
     // 「保持」の再失敗や、外れた欄でも保存を止める。
@@ -171,7 +179,8 @@ export function useDetailRowSave({
       const opts = options?.preexistingDraft
         ? { preexistingDraft: true }
         : undefined;
-      const conflict = (): never => {
+      const conflict = (latest: DetailValueBase | null = null): never => {
+        rememberSeenValue(latest);
         pauseForConflict();
         throw new AlreadyNotifiedSaveError(conflictMessage);
       };
@@ -185,10 +194,10 @@ export function useDetailRowSave({
             (!base.missing && latest.missing) ||
             normalize(latest.value) !== normalize(base.value)
           )
-            return conflict();
+            return conflict(latest);
           return write(snapshot, latest.version, latest.value, opts).catch(
             (retryError: unknown) => {
-              if (isConflict(retryError)) return conflict();
+              if (isConflict(retryError)) return conflict(latest);
               throw retryError;
             },
           );
@@ -247,12 +256,37 @@ export function useDetailRowSave({
         const latest = await read();
         if (retired.current)
           throw new AlreadyNotifiedSaveError(conflictMessage);
-        baseRef.current = { ...latest, conflicted: true };
+        const notifyInterrupted = (row: DetailValueBase | null) => {
+          rememberSeenValue(row);
+          toast.error(t("externalWrite.conflictBody"), {
+            id: `keep-interrupted:${externalDocumentStateKey(draftKey)}`,
+          });
+        };
+        const { seenValue } = baseRef.current;
+        if (
+          seenValue === undefined ||
+          normalize(latest.value) !== normalize(seenValue)
+        ) {
+          notifyInterrupted(latest);
+          throw new AlreadyNotifiedSaveError(conflictMessage);
+        }
+        baseRef.current = {
+          ...latest,
+          conflicted: true,
+          seenValue: latest.value,
+        };
         resume();
         try {
           await flush();
         } catch (error) {
           pause();
+          if (
+            error instanceof AlreadyNotifiedSaveError &&
+            error.message === conflictMessage
+          ) {
+            const current = await read().catch(() => null);
+            if (!retired.current) notifyInterrupted(current);
+          }
           throw error;
         }
         if (retired.current)

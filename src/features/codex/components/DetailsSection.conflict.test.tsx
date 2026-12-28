@@ -1338,3 +1338,159 @@ it("同時に帯がある時、項目を再読み込みしても、欄の帯と�
   expect(mutate).toHaveBeenCalledTimes(1);
   expect(updateEntry).not.toHaveBeenCalled();
 });
+
+async function keepErrors() {
+  const notify = vi.spyOn(toast, "error");
+  try {
+    await clickFieldAction(keepId);
+    return [...notify.mock.calls];
+  } finally {
+    notify.mockRestore();
+  }
+}
+
+async function expectKeepInterrupted(expected: string, writes = 0) {
+  const key = useExternalWriteStore.getState().conflicts[0].documentKey!;
+  const before = mutate.mock.calls.length;
+  const errors = await keepErrors();
+  expect(mutate).toHaveBeenCalledTimes(before + writes);
+  expect(savedDetail()?.value).toBe(doc(expected));
+  expect(banner()).toBeInTheDocument();
+  expect(textEditor().getText()).toBe(local);
+  expect(errors).toEqual([
+    [
+      i18next.t("externalWrite.conflictBody"),
+      { id: `keep-interrupted:${externalDocumentStateKey(key)}` },
+    ],
+  ]);
+}
+
+async function expectKeepSaved() {
+  const before = mutate.mock.calls.length;
+  expect(await keepErrors()).toEqual([]);
+  expect(mutate).toHaveBeenCalledTimes(before + 1);
+  expect(savedDetail()?.value).toBe(doc(local));
+  expect(banner()).not.toBeInTheDocument();
+}
+
+it("帯の後に欄の値が変わると保持を止め、押し直すと保存する", async () => {
+  await mountDetails();
+  await createConflict();
+  externalDetailWrite("帯の後の値");
+  await expectKeepInterrupted("帯の後の値");
+  await expectKeepSaved();
+});
+
+it("自動保存の競合時に読めなければ土台と同じ値でも保持を止める", async () => {
+  await mountDetails();
+  typeDetail(local);
+  externalDetailWrite(original);
+  mutate.mockImplementationOnce((payload) => {
+    read.mockRejectedValueOnce(new Error("読み取り失敗"));
+    return persistDetail(payload);
+  });
+  await elapse();
+  expect(banner()).toBeInTheDocument();
+  await expectKeepInterrupted(original);
+  await expectKeepSaved();
+});
+
+it("自動の送り直しも競合すると直前に読んだ欄の値と保持時の値を比べる", async () => {
+  await mountDetails();
+  typeDetail(local);
+  externalDetailWrite(original);
+  mutate
+    .mockImplementationOnce(persistDetail)
+    .mockImplementationOnce((payload) => {
+      externalDetailWrite(remote);
+      return persistDetail(payload);
+    });
+  await elapse();
+  expect(mutate).toHaveBeenCalledTimes(2);
+  expect(banner()).toBeInTheDocument();
+  await expectKeepInterrupted(remote);
+  await expectKeepSaved();
+});
+
+it("欄を開き直した後に値が変わると保持を止め、押し直すと保存する", async () => {
+  const view = await mountDetails();
+  await createConflict();
+  view.unmount();
+  await act(async () => {
+    render(<DetailsSection entry={entry} />, { reactStrictMode: true });
+  });
+  expect(banner()).toBeInTheDocument();
+  externalDetailWrite("開き直した後の値");
+  await expectKeepInterrupted("開き直した後の値");
+  await expectKeepSaved();
+});
+
+it("保持の書き込み中に欄の値が変わると通知し、押し直すと保存する", async () => {
+  await mountDetails();
+  await createConflict();
+  mutate.mockImplementationOnce((payload) => {
+    externalDetailWrite("保持中の値");
+    return persistDetail(payload);
+  });
+  await expectKeepInterrupted("保持中の値", 1);
+  await expectKeepSaved();
+});
+
+it("保持で読めなければ保存失敗だけを通知し、押し直すと保存する", async () => {
+  await mountDetails();
+  await createConflict();
+  const reason = "保持の読み取り失敗";
+  read.mockRejectedValueOnce(new Error(reason));
+  expect(await keepErrors()).toEqual([
+    [i18next.t("autoSave.failed", { reason })],
+  ]);
+  expect(mutate).toHaveBeenCalledTimes(1);
+  expect(savedDetail()?.value).toBe(doc(remote));
+  expect(banner()).toBeInTheDocument();
+  await expectKeepSaved();
+});
+
+it("保持中に続けて欄の値が変わると毎回通知し、変わらなくなると保存する", async () => {
+  await mountDetails();
+  await createConflict();
+  for (const value of ["途中の値", "最後の値"]) {
+    mutate.mockImplementationOnce((payload) => {
+      externalDetailWrite(value);
+      return persistDetail(payload);
+    });
+    await expectKeepInterrupted(value, 1);
+  }
+  await expectKeepSaved();
+});
+
+it("保持の書き込みが競合以外で失敗しても押し直すと保存する", async () => {
+  await mountDetails();
+  await createConflict();
+  mutate.mockReturnValueOnce({ ok: false, error: "書き込み失敗" });
+  const errors = await keepErrors();
+  expect(errors.map(([message]) => message)).not.toContain(
+    i18next.t("externalWrite.conflictBody"),
+  );
+  expect(mutate).toHaveBeenCalledTimes(2);
+  expect(savedDetail()?.value).toBe(doc(remote));
+  expect(banner()).toBeInTheDocument();
+  await expectKeepSaved();
+});
+
+it("帯の後に欄の版だけが進むと保持は新しい版で保存する", async () => {
+  await mountDetails();
+  await createConflict();
+  externalDetailWrite(remote);
+  await expectKeepSaved();
+  expect(mutate.mock.lastCall?.[0].baseVersion).toBe(3);
+});
+
+it("帯の後に空の文字欄の保存表現だけが変わっても保持で保存する", async () => {
+  await mountDetails();
+  typeDetail(local);
+  externalValueWrite(fieldId, "{}");
+  await elapse();
+  expect(banner()).toBeInTheDocument();
+  externalValueWrite(fieldId, "");
+  await expectKeepSaved();
+});

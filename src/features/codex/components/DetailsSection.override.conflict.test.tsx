@@ -817,3 +817,164 @@ it("競合でない失敗は通知して下書きを残し、次の流しで再�
   expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
   expect(mutate).toHaveBeenCalledTimes(2);
 });
+
+async function keepErrors() {
+  const notify = vi.spyOn(toast, "error");
+  try {
+    await choose("keep");
+    return [...notify.mock.calls];
+  } finally {
+    notify.mockRestore();
+  }
+}
+
+async function expectKeepInterrupted(expected: string | null, writes = 0) {
+  const { default: i18next } = await import("i18next");
+  const { externalDocumentStateKey } =
+    await import("@/features/concurrency/externalWriteStore");
+  const key = useExternalWriteStore.getState().conflicts[0].documentKey!;
+  const before = mutate.mock.calls.length;
+  const errors = await keepErrors();
+  expect(mutate).toHaveBeenCalledTimes(before + writes);
+  expect(savedValue()).toBe(expected);
+  expect(banner()).toBeInTheDocument();
+  expect(input()).toHaveValue(local);
+  expect(errors).toEqual([
+    [
+      i18next.t("externalWrite.conflictBody"),
+      { id: `keep-interrupted:${externalDocumentStateKey(key)}` },
+    ],
+  ]);
+}
+
+async function expectKeepSaved() {
+  const before = mutate.mock.calls.length;
+  expect(await keepErrors()).toEqual([]);
+  expect(mutate).toHaveBeenCalledTimes(before + 1);
+  expect(savedValue()).toBe(local);
+  expect(banner()).not.toBeInTheDocument();
+}
+
+it("帯の後に段階の欄が空文字から null に変わると保持を止め、押し直すと保存する", async () => {
+  await mountDetails();
+  typeValue();
+  externalWrite("");
+  await blur();
+  expect(banner()).toBeInTheDocument();
+  externalWrite(null);
+  await expectKeepInterrupted(null);
+  await expectKeepSaved();
+});
+
+it("自動保存の競合時に段階を読めなければ土台と同じ値でも保持を止める", async () => {
+  await mountDetails();
+  typeValue();
+  externalWrite(original);
+  const readPhase = phaseApi.getPhase;
+  vi.spyOn(phaseApi, "getPhase")
+    .mockImplementationOnce(readPhase)
+    .mockRejectedValueOnce(new Error("読み取り失敗"));
+  await blur();
+  expect(banner()).toBeInTheDocument();
+  await expectKeepInterrupted(original);
+  await expectKeepSaved();
+});
+
+it.each(["変更なし", "変更あり"])(
+  "段階の欄を開き直して保持すると退避した値と比べる（%s）",
+  async (change) => {
+    const view = await mountDetails();
+    await conflict();
+    view.unmount();
+    await usePhaseStore.getState().loadPhasesForEntry(entry.id);
+    render(<PhaseDetails />);
+    await waitFor(() => expect(banner()).toBeInTheDocument());
+    expect(input()).toHaveValue(local);
+    if (change === "変更あり") {
+      externalWrite("開き直した後の値");
+      await expectKeepInterrupted("開き直した後の値");
+    }
+    await expectKeepSaved();
+  },
+);
+
+it("保持の書き込み中に段階の欄が変わると通知し、押し直すと保存する", async () => {
+  await mountDetails();
+  await conflict();
+  mutate.mockImplementationOnce((payload) => {
+    externalWrite("保持中の値");
+    return persist(payload);
+  });
+  await expectKeepInterrupted("保持中の値", 1);
+  await expectKeepSaved();
+});
+
+it("保持の競合後に段階を読み直せなければ次の保持で欄の変化を確かめる", async () => {
+  await mountDetails();
+  await conflict();
+  mutate.mockImplementationOnce((payload) => {
+    externalWrite("保持中の値");
+    const readPhase = phaseApi.getPhase;
+    vi.spyOn(phaseApi, "getPhase")
+      .mockImplementationOnce(readPhase)
+      .mockRejectedValueOnce(new Error("読み直し失敗"));
+    return persist(payload);
+  });
+  await expectKeepInterrupted("保持中の値", 1);
+  await expectKeepInterrupted("保持中の値");
+  await expectKeepSaved();
+});
+
+it("保持で段階を読めなければ保存失敗だけを通知し、押し直すと保存する", async () => {
+  const { default: i18next } = await import("i18next");
+  await mountDetails();
+  await conflict();
+  const reason = "保持の読み取り失敗";
+  vi.spyOn(phaseApi, "getPhase").mockRejectedValueOnce(new Error(reason));
+  expect(await keepErrors()).toEqual([
+    [i18next.t("autoSave.failed", { reason })],
+  ]);
+  expect(mutate).not.toHaveBeenCalled();
+  expect(savedValue()).toBe(remote);
+  expect(banner()).toBeInTheDocument();
+  await expectKeepSaved();
+});
+
+it("保持中に続けて段階の欄が変わると毎回通知し、変わらなくなると保存する", async () => {
+  await mountDetails();
+  await conflict();
+  for (const value of ["途中の値", "最後の値"]) {
+    mutate.mockImplementationOnce((payload) => {
+      externalWrite(value);
+      return persist(payload);
+    });
+    await expectKeepInterrupted(value, 1);
+  }
+  await expectKeepSaved();
+});
+
+it("段階の保持の書き込みが競合以外で失敗しても押し直すと保存する", async () => {
+  const { default: i18next } = await import("i18next");
+  await mountDetails();
+  await conflict();
+  mutate.mockReturnValueOnce({ ok: false, error: "書き込み失敗" });
+  const errors = await keepErrors();
+  expect(errors.map(([message]) => message)).not.toContain(
+    i18next.t("externalWrite.conflictBody"),
+  );
+  expect(mutate).toHaveBeenCalledTimes(1);
+  expect(savedValue()).toBe(remote);
+  expect(banner()).toBeInTheDocument();
+  await expectKeepSaved();
+});
+
+it("帯の後に段階の要約だけが変わると保持は新しい版で保存する", async () => {
+  await mountDetails();
+  await conflict();
+  db.prepare(
+    "UPDATE codex_entry_phases SET summary_override = ?, version = version + 1 WHERE id = ?",
+  ).run("外の要約", phaseId);
+  await expectKeepSaved();
+  expect(mutate.mock.lastCall?.[0].baseVersion).toBe(3);
+  expect(savedPhase().summary_override).toBe("外の要約");
+});
