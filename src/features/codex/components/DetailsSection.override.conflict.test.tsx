@@ -28,7 +28,10 @@ import { processExternalEventsForTest } from "@/features/concurrency/externalWri
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
-import { discardDetachedDrafts } from "@/hooks/detachedDrafts";
+import {
+  discardDetachedDrafts,
+  latestDetachedDraft,
+} from "@/hooks/detachedDrafts";
 import {
   discardAllAutoSaves,
   hasAnyPendingOrFailedAutoSave,
@@ -375,17 +378,21 @@ it("定義の通知で上書きの名前だけ変われば帯を出さずに表�
   expect(savedValue()).toBe(local);
 });
 
-it("段階の通知で上書きが消えれば入力と帯を残す", async () => {
-  await mountDetails();
-  typeValue();
-  db.exec("DELETE FROM codex_phase_detail_overrides");
-  bumpVersion();
-  await notify();
-  expect(input()).toHaveValue(local);
-  expect(banner()).toBeInTheDocument();
-  await blur();
-  expect(mutate).not.toHaveBeenCalled();
-});
+it.each([original, null])(
+  "段階の通知で上書きが消えれば入力と帯を残す（元の値: %s）",
+  async (value) => {
+    if (value === null) externalWrite(null);
+    await mountDetails(value ?? "");
+    typeValue();
+    db.exec("DELETE FROM codex_phase_detail_overrides");
+    bumpVersion();
+    await notify();
+    expect(input()).toHaveValue(local);
+    expect(banner()).toBeInTheDocument();
+    await blur();
+    expect(mutate).not.toHaveBeenCalled();
+  },
+);
 
 it.each([
   ["phase.delete", "phase", phaseId, "codex_entry_phases"],
@@ -830,6 +837,7 @@ it.each(["段階", "項目"])(
     await usePhaseStore.getState().loadPhasesForEntry(otherEntry.id);
     const view = await mountDetails();
     await conflict();
+    const errors = vi.spyOn(toast, "error");
     view.rerender(
       <PhaseDetails
         item={target === "段階" ? entry : otherEntry}
@@ -838,6 +846,7 @@ it.each(["段階", "項目"])(
     );
     expect(await screen.findByTestId(fieldTestId())).toHaveValue(original);
     expect(banner()).not.toBeInTheDocument();
+    expect(errors).not.toHaveBeenCalled();
     view.rerender(<PhaseDetails />);
     // 欄の初回描画ではなく、退避した下書きが戻った描画を待つ。
     await waitFor(() => {
@@ -891,7 +900,7 @@ it("選択の上書きも競合し、保持と再読み込みを選べる", asyn
   expect(await saveOutcome()).toBeUndefined();
 });
 
-it("欄の競合を項目・場面の守りに数えず、保持は段階の帯と要約の下書きを残す", async () => {
+async function mountDetailsTab() {
   const scene = {
     id: sceneId,
     projectId: entry.projectId,
@@ -913,6 +922,46 @@ it("欄の競合を項目・場面の守りに数えず、保持は段階の帯�
     />,
   );
   await screen.findByTestId(fieldTestId());
+}
+
+it.each(["通常", "比較中"])(
+  "DetailsTab で外から段階が消えると上書きの未保存入力を退避して知らせる（%s）",
+  async (timing) => {
+    const { default: i18next } = await import("i18next");
+    await mountDetailsTab();
+    const errors = vi.spyOn(toast, "error");
+    typeValue();
+    db.exec(
+      "DELETE FROM codex_phase_detail_overrides; DELETE FROM codex_entry_phases",
+    );
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const readPhase = vi.spyOn(phaseApi, "getPhase");
+    if (timing === "比較中") {
+      readPhase.mockReturnValueOnce(gate.then(() => undefined));
+    }
+    await notify("phase.delete");
+    expect(readPhase).toHaveBeenCalledWith(phaseId);
+    expect(screen.queryByTestId(fieldTestId())).toBeNull();
+    expect(screen.queryByTestId(bannerId)).toBeNull();
+    const draft = latestDetachedDraft(
+      `codex:${entry.id}:override:${phaseId}:${fieldId}`,
+    );
+    expect(draft?.status()).toBe("unsaved");
+    expect(draft?.read().value).toMatchObject({ value: local });
+    expect(errors).toHaveBeenCalledExactlyOnceWith(
+      i18next.t("codex.detail.editConflict"),
+    );
+    await act(async () => finish());
+    expect(errors).toHaveBeenCalledTimes(1);
+    expect(mutate).not.toHaveBeenCalled();
+  },
+);
+
+it("欄の競合を項目・場面の守りに数えず、保持は段階の帯と要約の下書きを残す", async () => {
+  await mountDetailsTab();
   await conflict();
   expect(hasExternalEditConflictForId(entry.id)).toBe(false);
   expect(hasExternalEditConflictForKind("tree", { includeLegacy: true })).toBe(

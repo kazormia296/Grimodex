@@ -40,6 +40,10 @@ export function usePhaseOverrideSave(
     },
     followInitial: true,
     retryOnKeep: false,
+    isPhaseRemoved: () => {
+      const phases = usePhaseStore.getState().phasesByEntry[entryId];
+      return phases?.every((phase) => phase.id !== phaseId) ?? false;
+    },
     // 比較で一覧を差し替えると、削除された段階の下書きまで外れてしまう。
     readForComparison: readDb,
     read: async () => {

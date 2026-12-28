@@ -48,6 +48,7 @@ import {
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { BUILTIN_CODEX_TYPES, getCodexEntry, type CodexEntry } from "../api";
 import { useCodexStore } from "../codexStore";
+import * as detailApi from "../detailApi";
 import { usePhaseStore } from "../phaseStore";
 import { CodexDetailContent } from "./CodexDetailContent";
 import { DetailsSection } from "./DetailsSection";
@@ -536,21 +537,21 @@ it("外の通知の比較中は保存せず、次の通知の後に返った古�
   await mountDetails();
   typeDetail(local);
   const gate = deferred();
-  let delayed = false;
-  read.mockImplementation(async (sql, params) => {
-    const result = readRows(sql, params);
-    if (sql.includes("codex_detail_values")) {
-      delayed = true;
+  // 保存側の値の読みは止めず、比較の定義読みだけを待たせる。
+  const getDefinition = detailApi.getDefinition;
+  const delayed = vi
+    .spyOn(detailApi, "getDefinition")
+    .mockImplementationOnce(async (id) => {
+      const result = await getDefinition(id);
       await gate.promise;
-    }
-    return result;
-  });
+      return result;
+    });
   await notifyEntry();
-  expect(delayed).toBe(true);
+  expect(delayed).toHaveBeenCalledExactlyOnceWith(fieldId);
+  delayed.mockRestore();
   expect(banner()).toBeNull();
   await elapse();
   expect(mutate).not.toHaveBeenCalled();
-  read.mockReset();
   externalDetailWrite(remote);
   await notifyEntry();
   expect(banner()).toBeInTheDocument();

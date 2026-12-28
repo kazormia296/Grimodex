@@ -130,6 +130,7 @@ interface DetailRowSaveOptions {
   onSaved?: (row: DetailValueBase) => void;
   followInitial?: boolean;
   retryOnKeep?: boolean;
+  isPhaseRemoved?: () => boolean;
 }
 
 export function useDetailRowSave({
@@ -147,6 +148,7 @@ export function useDetailRowSave({
   onSaved,
   followInitial = false,
   retryOnKeep = true,
+  isPhaseRemoved,
 }: DetailRowSaveOptions) {
   const { t } = useTranslation();
   const documentKey = useMemo(
@@ -243,6 +245,14 @@ export function useDetailRowSave({
       },
       onRetire: () => {
         retired.current = true;
+        // 段階の削除で帯を表示できなくなる。比較中の欄も layout cleanup で競合になる。
+        if (
+          (baseRef.current.conflicted || conflicted) &&
+          status() !== "clean" &&
+          isPhaseRemoved?.()
+        ) {
+          pauseForConflict();
+        }
       },
     },
   );
