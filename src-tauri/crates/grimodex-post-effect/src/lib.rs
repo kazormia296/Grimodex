@@ -6373,12 +6373,12 @@ fn claim_terminal<R: PostEffectRuntime>(
     run_id: &str,
     status: &str,
     error_message: Option<&str>,
-    filtered: bool,
+    clear_hash: bool,
 ) -> Result<TerminalClaim, AppError> {
     runtime.with_db(|db| {
         db.with_conn(|conn| {
             let changed = match status {
-                "completed" if filtered => conn.execute(
+                "completed" if clear_hash => conn.execute(
                     "UPDATE post_effect_runs
                         SET status = 'completed', completed_at = datetime('now'), input_hash = NULL
                       WHERE id = ? AND status = 'running'",
@@ -6392,9 +6392,10 @@ fn claim_terminal<R: PostEffectRuntime>(
                 )?,
                 "failed" => conn.execute(
                     "UPDATE post_effect_runs
-                        SET status = 'failed', error_message = ?, completed_at = datetime('now')
+                        SET status = 'failed', error_message = ?, completed_at = datetime('now'),
+                            input_hash = CASE WHEN ? THEN NULL ELSE input_hash END
                       WHERE id = ? AND status = 'running'",
-                    params![error_message, run_id],
+                    params![error_message, clear_hash, run_id],
                 )?,
                 other => anyhow::bail!("unsupported post-effect terminal status: {other}"),
             };

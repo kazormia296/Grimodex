@@ -296,7 +296,7 @@ impl<H: DispatchHost> Entry<H> {
         run: &mut Run,
         i: usize,
         phase: Phase,
-        message: &str,
+        message: impl Into<AuditDiagnostic>,
     ) -> Result<(), Reject> {
         let audit = append_preparation_failure(
             self.db.as_ref(),
@@ -305,11 +305,11 @@ impl<H: DispatchHost> Entry<H> {
             run.request(i),
             message,
         );
-        if audit.is_err() {
+        let Ok(message) = audit else {
             run.slots[i].state = State::Failed(Phase::PreAudit, AuditRejected.message().into());
             return Err(AuditRejected);
-        }
-        run.slots[i].state = State::Failed(phase, message.into());
+        };
+        run.slots[i].state = State::Failed(phase, message);
         Ok(())
     }
 }

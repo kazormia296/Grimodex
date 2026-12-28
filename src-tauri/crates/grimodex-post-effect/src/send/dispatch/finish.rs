@@ -80,8 +80,8 @@ impl<H: DispatchHost> Registry<H> {
         }
         if let Some(error) = &abnormal {
             run.recovering = true;
-            let message = run.diagnostic(owner, &error.message);
-            run.stop.get_or_insert(message);
+            let diagnostic = run.diagnostic(owner, &error.message);
+            run.stop.get_or_insert(diagnostic.message);
         } else if !entry.host.current(&entry.caller, &entry.db) {
             return Err(OwnerInvalid);
         }
@@ -164,6 +164,7 @@ impl<H: DispatchHost> Entry<H> {
         let mut saved = 0;
         let mut filtered = false;
         let mut stop = run.stop.clone();
+        let mut cancelled = false;
         for s in &run.slots {
             match &s.state {
                 State::Saved(value) => {
@@ -178,10 +179,15 @@ impl<H: DispatchHost> Entry<H> {
                 State::Stop(message) => {
                     stop.get_or_insert_with(|| message.clone());
                 }
+                State::Cancelled { .. } => cancelled = true,
                 _ => (),
             }
         }
-        let outcome = if let Some(message) = stop {
+        // 共有の中止印だけでは DB は running のまま。個別中止の勝敗は終端 CAS に任せる。
+        let aborted = cancelled && stop.is_none();
+        let outcome = if aborted {
+            MultiRunOutcome::Failed(ABORTED_MESSAGE.into())
+        } else if let Some(message) = stop {
             MultiRunOutcome::Failed(message)
         } else if !run.multi && !failures.is_empty() {
             MultiRunOutcome::Failed(failures.remove(0).1)
@@ -198,7 +204,8 @@ impl<H: DispatchHost> Entry<H> {
             MultiRunOutcome::Failed(msg) => ("failed", Some(msg), false),
         };
         let run_id = &self.id;
-        match claim_terminal(&self.rt, run_id, status, summary.as_deref(), filtered) {
+        let clear_hash = aborted || (status == "completed" && filtered);
+        match claim_terminal(&self.rt, run_id, status, summary.as_deref(), clear_hash) {
             Ok(TerminalClaim::Claimed) => {
                 if done {
                     emit_event(
