@@ -63,6 +63,37 @@ describe("replayEditorSteps", () => {
     replayBase.destroy();
   });
 
+  it.each([
+    ["editor", "scene.content_update"],
+    ["codex", "entry.update"],
+    ["codex", "phase.update"],
+    ["codex", "detail.value.upsert"],
+    ["codex", "relation.update"],
+    ["grid", "tree.node.patch"],
+  ])("%s の %s 通知は置換後の本文と次の編集を変えない", (domain, opType) => {
+    const { captured, finalJson } = captureInserts("<p>new</p>", ["!"]);
+    const editor = makeEditor("<p>old</p>");
+    const initial = editor.state.doc;
+    editor.commands.setContent("<p>new</p>");
+    const cursor = createReplayCursor(editor.schema, initial, [
+      { sequence: 1, replacementDoc: editor.state.doc },
+      { sequence: 2, domain, opType, payload: "{}" },
+      {
+        ...captured[0]!,
+        domain: domain === "codex" ? "codex" : "editor",
+        sequence: 3,
+      },
+    ]);
+    cursor.applyUntil(2);
+    expect(cursor.doc).toBe(editor.state.doc);
+    expect(cursor.appliedSteps).toBe(0);
+    cursor.applyUntil(3);
+    expect(cursor.failure).toBeNull();
+    expect(cursor.appliedSteps).toBe(1);
+    expect(cursor.doc.toJSON()).toEqual(finalJson);
+    editor.destroy();
+  });
+
   it("skips events from unrelated domains", () => {
     const editor = makeEditor("<p>x</p>");
     const result = replayEditorSteps(editor.schema, editor.state.doc, [

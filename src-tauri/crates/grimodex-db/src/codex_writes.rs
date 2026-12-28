@@ -703,6 +703,90 @@ const TYPED_PHASE_REPLAY_SUMMARY_SQL: &str = "SELECT 1
          WHERE path.value = '/summaryOverride'
     )";
 
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) enum CodexWriteTarget {
+    Entry(String),
+    Phase(String),
+    Detail(String),
+    Relation(String),
+    SceneBody(String),
+    Node(String),
+}
+
+/// 元の行と台帳の対応は変えず、通知先だけを初出順に足す。
+pub(crate) fn append_target_events(
+    conn: &Connection,
+    project_id: &str,
+    session_id: &str,
+    timestamp: i64,
+    targets: &[CodexWriteTarget],
+) -> anyhow::Result<()> {
+    use CodexWriteTarget::*;
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut events = Vec::new();
+    for target in targets {
+        if !seen.insert(target) {
+            continue;
+        }
+        let (domain, op, entity, id) = match target {
+            Entry(id) => ("codex", "entry.update", "codex_entry", id),
+            Phase(id) => ("codex", "phase.update", "phase", id),
+            Detail(id) => ("codex", "detail.value.upsert", "detail", id),
+            Relation(id) => ("codex", "relation.update", "relation", id),
+            SceneBody(id) => ("editor", "scene.content_update", "tree_batch", id),
+            Node(id) => ("grid", "tree.node.patch", "tree_node", id),
+        };
+        events.push(AppendChangeEvent {
+            event_uid: uuid::Uuid::new_v4().to_string(),
+            scene_id: matches!(target, SceneBody(_)).then(|| id.clone()),
+            domain: domain.into(),
+            op_type: op.into(),
+            entity_type: Some(entity.into()),
+            entity_id: Some(id.clone()),
+            payload: "{}".into(),
+            timestamp,
+        });
+    }
+    crate::change_events::append_change_events_in_tx(conn, project_id, session_id, &events)?;
+    Ok(())
+}
+
+fn detail_write_targets(
+    conn: &Connection,
+    payload: &AgentCodexMutationPayload,
+    before: Option<&Value>,
+) -> anyhow::Result<Vec<CodexWriteTarget>> {
+    match payload.operation.as_str() {
+        "detail.value.upsert" => Ok(vec![CodexWriteTarget::Entry(required_string(
+            &payload.fields,
+            "entryId",
+        )?)]),
+        "detail.definition.create" | "detail.definition.update" | "detail.definition.delete" => {
+            // 詳細欄は種類ごとに表示する。種類を変えた項目に残る値も削除前に拾う。
+            let type_slug = match before {
+                Some(definition) => definition.get("typeSlug"),
+                None => payload.fields.get("typeSlug"),
+            }
+            .and_then(Value::as_str);
+            let mut stmt = conn.prepare(
+                "SELECT id FROM codex_entries WHERE project_id = ?1
+                    AND (type = ?2 OR id IN (SELECT entry_id FROM codex_detail_values WHERE definition_id = ?3))
+                  ORDER BY id",
+            )?;
+            let definition_id = required_string(&payload.fields, "definitionId")?;
+            let rows = stmt.query_map(
+                params![payload.project_id, type_slug, definition_id],
+                |row| Ok(CodexWriteTarget::Entry(row.get(0)?)),
+            )?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
 fn run_mutation<F>(
     db: &Database,
     mut payload: AgentCodexMutationPayload,
@@ -863,6 +947,7 @@ where
             }
             let mut target = codex_feed_target(&payload, operation)?;
             let before = codex_feed_snapshot(conn, &payload, operation)?;
+            let mut targets = detail_write_targets(conn, &payload, before.as_ref())?;
             // 詳細定義の削除は、その定義の値を持つ phase の値を cascade で消す。
             // phase の台帳の after は値を含むので、変わった phase の事象を同じ transaction に残す。
             let phase_cascade = if operation == "detail.definition.delete" {
@@ -877,6 +962,10 @@ where
             let (entity_id, version) = mutate(conn, &payload, &event_uid)?;
             let phase_cascade_events =
                 crate::phase_cascade_feed::update_events(conn, phase_cascade, "/detailOverrides")?;
+            for event in &phase_cascade_events {
+                let id = event.object_key["phaseId"].as_str().ok_or_else(|| anyhow::anyhow!("missing cascade phase id"))?;
+                targets.push(CodexWriteTarget::Phase(id.into()));
+            }
             if operation == "detail.value.upsert" {
                 target.object_key = json!({
                     "kind": "codex-detail-value",
@@ -955,6 +1044,7 @@ where
                     .collect(),
                 },
             )?;
+            append_target_events(conn, &payload.project_id, &payload.session_id, timestamp, &targets)?;
             let response = write_result(
                 entity_id,
                 version,
@@ -4553,6 +4643,126 @@ mod tests {
         );
     }
 
+    fn detail_notifications(db: &Database) -> Vec<String> {
+        db.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT op_type || ':' || entity_type || ':' || entity_id, payload
+                   FROM change_events WHERE domain = 'codex' AND session_id = 'session'
+                    AND (entity_type = 'codex_entry' OR op_type = 'phase.update')
+                  ORDER BY sequence",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                assert_eq!(row.get::<_, String>(1)?, "{}");
+                row.get(0)
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .expect("read detail notifications")
+    }
+
+    #[test]
+    fn detail_definition_notifies_its_entry_type_and_only_cascaded_phases() {
+        let db = test_db();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO codex_types (id, project_id, slug, label) VALUES ('t3', 'p1', 'place', 'Place');
+                 INSERT INTO codex_entries (id, project_id, type, name)
+                   VALUES ('e3', 'p1', 'person', 'Three'), ('e4', 'p1', 'place', 'Four');",
+            )?;
+            Ok(())
+        })
+        .expect("seed entries");
+        for (operation, fields) in [
+            (
+                "detail.definition.create",
+                json!({"definitionId":"d3", "typeSlug":"person", "name":"Private"}),
+            ),
+            (
+                "detail.definition.update",
+                json!({"definitionId":"d3", "baseVersion":0, "name":"Changed"}),
+            ),
+        ] {
+            agent_codex_mutate_impl(&db, mutation("p1", operation, fields))
+                .expect("write definition");
+        }
+        for id in ["b", "a"] {
+            create_phase(
+                &db,
+                id,
+                json!({"detailOverrides":[{"definitionId":"d3", "value":"Private"}]}),
+            );
+        }
+        create_phase(&db, "untouched", json!({}));
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO codex_detail_values (id, entry_id, definition_id, value)
+                   VALUES ('v1', 'e1', 'd3', 'Private'), ('v3', 'e3', 'd3', 'Private');",
+            )?;
+            Ok(())
+        })
+        .expect("seed values");
+        agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "detail.definition.delete",
+                json!({"definitionId":"d3"}),
+            ),
+        )
+        .expect("delete definition");
+        assert_eq!(
+            detail_notifications(&db),
+            [
+                "entry.update:codex_entry:e1",
+                "entry.update:codex_entry:e3",
+                "entry.update:codex_entry:e1",
+                "entry.update:codex_entry:e3",
+                "entry.update:codex_entry:e1",
+                "entry.update:codex_entry:e3",
+                "phase.update:phase:a",
+                "phase.update:phase:b",
+            ]
+        );
+    }
+
+    #[test]
+    fn detail_notification_failure_rolls_back_value_and_both_feeds() {
+        let db = test_db();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_detail_notification BEFORE INSERT ON change_events
+                   WHEN NEW.entity_type = 'codex_entry'
+                   BEGIN SELECT RAISE(ABORT, 'notification failed'); END;",
+            )?;
+            Ok(())
+        })
+        .expect("install trigger");
+        let input = mutation(
+            "p1",
+            "detail.value.upsert",
+            json!({"entryId":"e1", "definitionId":"d1", "value":"Private"}),
+        );
+        let error =
+            agent_codex_mutate_impl(&db, input).expect_err("notification must abort the write");
+        assert!(error.to_string().contains("notification failed"));
+        db.with_conn(|conn| {
+            for table in [
+                "codex_detail_values",
+                "change_events",
+                "narrative_change_transactions",
+                "idempotency_requests",
+            ] {
+                let count: i64 =
+                    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                        row.get(0)
+                    })?;
+                assert_eq!(count, 0, "{table}");
+            }
+            Ok(())
+        })
+        .expect("verify rollback");
+    }
+
     #[test]
     fn detail_value_feed_targets_the_project_scoped_entry_root() {
         let db = test_db();
@@ -4568,7 +4778,10 @@ mod tests {
         );
         input.request_id = "detail-value-request".to_string();
 
-        agent_codex_mutate_impl(&db, input).expect("upsert tracked detail value");
+        let result =
+            agent_codex_mutate_impl(&db, input.clone()).expect("upsert tracked detail value");
+        assert_eq!(agent_codex_mutate_impl(&db, input).expect("retry"), result);
+        assert_eq!(detail_notifications(&db), ["entry.update:codex_entry:e1"]);
 
         db.with_conn(|conn| {
             let row: (String, String, String, String, Option<i64>, Option<i64>) = conn.query_row(
@@ -4607,5 +4820,20 @@ mod tests {
             Ok(())
         })
         .expect("inspect detail value feed");
+        agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "detail.value.upsert",
+                json!({
+                    "entryId":"e1", "definitionId":"d1", "baseVersion":1, "value":"Changed"
+                }),
+            ),
+        )
+        .expect("update existing detail value");
+        assert_eq!(
+            detail_notifications(&db),
+            ["entry.update:codex_entry:e1"; 2]
+        );
     }
 }

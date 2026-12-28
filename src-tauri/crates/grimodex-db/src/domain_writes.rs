@@ -17,6 +17,7 @@ use crate::agent_writes::{
 };
 use crate::change_events::AppendChangeEvent;
 use crate::codex_fts::flush_codex_fts_before_commit;
+use crate::codex_writes::{append_target_events, CodexWriteTarget};
 use crate::idempotency::{
     canonical_write_payload_fingerprint, insert_idempotent_response, load_idempotent_response,
     payload_fingerprint, IdempotencyRequest,
@@ -835,6 +836,7 @@ fn codex_rename_body_snapshot_targets(
 struct CodexRenameApplyOutcome {
     versions: Vec<Value>,
     feed_events: Vec<NarrativeChangeEventInput>,
+    targets: Vec<CodexWriteTarget>,
 }
 
 fn apply_codex_rename_updates_in_tx(
@@ -844,6 +846,7 @@ fn apply_codex_rename_updates_in_tx(
     session_id: &str,
     updates: &[CodexRenameUndoUpdate],
 ) -> anyhow::Result<CodexRenameApplyOutcome> {
+    let mut targets = Vec::new();
     let mut versions = vec![Value::Null; updates.len()];
     let mut feed_events = Vec::with_capacity(updates.len());
     let mut ordered_indices = (0..updates.len()).collect::<Vec<_>>();
@@ -1023,6 +1026,7 @@ fn apply_codex_rename_updates_in_tx(
         }
         match update.kind.as_str() {
             "scene-body" => {
+                targets.push(CodexWriteTarget::SceneBody(update.ref_id.clone()));
                 crate::narrative_extraction::record_human_field_write(
                     conn,
                     project_id,
@@ -1043,27 +1047,24 @@ fn apply_codex_rename_updates_in_tx(
                     session_id,
                 )?;
             }
-            "node-title" => {
+            "node-title" | "node-synopsis" => {
+                targets.push(CodexWriteTarget::Node(update.ref_id.clone()));
+                let path = if update.kind == "node-title" {
+                    "/title"
+                } else {
+                    "/synopsis"
+                };
                 crate::narrative_extraction::record_human_field_write(
                     conn,
                     project_id,
                     "scene",
                     &update.ref_id,
-                    &["/title"],
-                    updated_at,
-                )?;
-            }
-            "node-synopsis" => {
-                crate::narrative_extraction::record_human_field_write(
-                    conn,
-                    project_id,
-                    "scene",
-                    &update.ref_id,
-                    &["/synopsis"],
+                    &[path],
                     updated_at,
                 )?;
             }
             "codex-summary" | "codex-content" | "codex-notes" => {
+                targets.push(CodexWriteTarget::Entry(update.ref_id.clone()));
                 let field_path = match update.kind.as_str() {
                     "codex-summary" => "/summary",
                     "codex-content" => "/content",
@@ -1084,6 +1085,11 @@ fn apply_codex_rename_updates_in_tx(
                     .detail_definition_id
                     .as_deref()
                     .ok_or_else(|| anyhow::anyhow!("codex detail definition id is required"))?;
+                let value_id = object_key["valueId"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("missing rename detail value id"))?;
+                targets.push(CodexWriteTarget::Detail(value_id.into()));
+                targets.push(CodexWriteTarget::Entry(update.ref_id.clone()));
                 let field_path = format!("/details/{}", json_pointer_segment(definition_id));
                 crate::narrative_extraction::record_human_field_write(
                     conn,
@@ -1095,6 +1101,7 @@ fn apply_codex_rename_updates_in_tx(
                 )?;
             }
             "codex-relation-label" => {
+                targets.push(CodexWriteTarget::Relation(update.ref_id.clone()));
                 crate::narrative_extraction::record_human_field_write(
                     conn,
                     project_id,
@@ -1139,6 +1146,7 @@ fn apply_codex_rename_updates_in_tx(
     Ok(CodexRenameApplyOutcome {
         versions,
         feed_events,
+        targets,
     })
 }
 
@@ -1175,6 +1183,7 @@ pub fn undo_codex_rename(db: &Database, payload: CodexRenameUndoPayload) -> anyh
         let CodexRenameApplyOutcome {
             versions,
             feed_events,
+            targets,
         } = apply_codex_rename_updates_in_tx(
             &tx,
             &payload.project_id,
@@ -1222,6 +1231,7 @@ pub fn undo_codex_rename(db: &Database, payload: CodexRenameUndoPayload) -> anyh
                 events: feed_events,
             },
         )?;
+        // 本文の写しは元の行が末尾のうちに保存する。
         crate::timelapse::append_timelapse_body_snapshots_in_tx(
             &tx,
             &payload.project_id,
@@ -1229,6 +1239,7 @@ pub fn undo_codex_rename(db: &Database, payload: CodexRenameUndoPayload) -> anyh
             timestamp,
             &codex_rename_body_snapshot_targets(&payload.updates),
         )?;
+        append_target_events(&tx, &payload.project_id, session_id, timestamp, &targets)?;
         let response = json!({
             "versions": versions,
             "changeEventUid": payload.event_uid,
@@ -1334,6 +1345,7 @@ pub fn apply_codex_rename(
             let CodexRenameApplyOutcome {
                 versions,
                 feed_events,
+                mut targets,
             } = apply_codex_rename_updates_in_tx(
                 conn,
                 &payload.project_id,
@@ -1416,6 +1428,9 @@ pub fn apply_codex_rename(
                 payload.timestamp,
                 &codex_rename_body_snapshot_targets(&payload.updates),
             )?;
+            // 改名元の項目には既存の行がある。取消しの先頭 ID は項目の宛先ではない。
+            targets.retain(|target| !matches!(target, CodexWriteTarget::Entry(id) if id == &payload.entry_id));
+            append_target_events(conn, &payload.project_id, &payload.session_id, payload.timestamp, &targets)?;
             let response = json!({
                 "entityId": payload.entry_id,
                 "version": versions.last().and_then(|item| item.get("version")).and_then(Value::as_i64).unwrap_or(0),
@@ -9478,6 +9493,28 @@ mod tests {
         .expect("read detail value");
     }
 
+    fn rename_notifications(db: &Database, session: &str) -> Vec<String> {
+        db.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT domain || ':' || op_type || ':' || entity_type || ':' || entity_id,
+                        scene_id, entity_id, domain, payload
+                   FROM change_events WHERE project_id = 'p1' AND session_id = ?1
+                    AND op_type NOT IN ('codex.renamePropagate', 'codex.renameUndo')
+                  ORDER BY sequence",
+            )?;
+            let rows = stmt.query_map([session], |row| {
+                let scene: Option<String> = row.get(1)?;
+                if row.get::<_, String>(3)? == "editor" {
+                    assert_eq!(scene, Some(row.get(2)?));
+                }
+                assert_eq!(row.get::<_, String>(4)?, "{}");
+                row.get(0)
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .expect("read rename notifications")
+    }
+
     #[test]
     fn codex_rename_cas_authority_and_undo_event_cover_all_storage_lanes() {
         let db = fixture();
@@ -9533,6 +9570,16 @@ mod tests {
             },
         )
         .expect("apply rename lanes");
+        assert_eq!(
+            rename_notifications(&db, "rename-test"),
+            [
+                "codex:detail.value.upsert:detail:value-p1",
+                "codex:entry.update:codex_entry:c1",
+                "codex:relation.update:relation:relation-p1",
+                "editor:scene.content_update:tree_batch:moved",
+                "grid:tree.node.patch:tree_node:moved",
+            ]
+        );
 
         db.with_conn(|conn| {
             let tree_version: i64 = conn.query_row(
@@ -9751,6 +9798,10 @@ mod tests {
             },
         )
         .expect("redo rename");
+        assert_eq!(
+            rename_notifications(&db, "rename-session"),
+            ["grid:tree.node.patch:tree_node:moved"; 3]
+        );
 
         db.with_conn(|conn| {
             let title: String = conn.query_row(
@@ -9807,6 +9858,7 @@ mod tests {
                 "UPDATE codex_entries SET content = ?1 WHERE id = 'c1'",
                 [codex_before],
             )?;
+            conn.execute("INSERT INTO codex_entries (id, project_id, type, name) VALUES ('source', 'p1', 'character', 'Source')", [])?;
             Ok(())
         })
         .expect("seed rename body states");
@@ -9838,7 +9890,7 @@ mod tests {
             project_id: "p1".to_string(),
             session_id: "rename-body-session".to_string(),
             surface: Some("rename-test".to_string()),
-            entry_id: "c1".to_string(),
+            entry_id: "source".to_string(),
             updated_at: "2026-08-13T00:00:01Z".to_string(),
             updates: updates(scene_after, codex_after, 0),
             event_summary: "{}".to_string(),
@@ -9848,6 +9900,35 @@ mod tests {
             original_transaction_id: None,
             undo_journal_id: None,
         };
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_last_target BEFORE INSERT ON change_events
+                   WHEN NEW.domain = 'editor'
+                   BEGIN SELECT RAISE(ABORT, 'last target failed'); END;",
+            )?;
+            Ok(())
+        })
+        .expect("install trigger");
+        let error = apply_codex_rename(&db, forward.clone())
+            .expect_err("last notification must abort rename");
+        assert!(error.to_string().contains("last target failed"));
+        db.with_conn(|conn| {
+            for table in [
+                "state_snapshots",
+                "change_events",
+                "undo_journal",
+                "narrative_change_transactions",
+            ] {
+                let count: i64 =
+                    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                        row.get(0)
+                    })?;
+                assert_eq!(count, 0, "{table}");
+            }
+            conn.execute_batch("DROP TRIGGER fail_last_target")?;
+            Ok(())
+        })
+        .expect("verify rollback before retrying the same versions");
         let forward_result = apply_codex_rename(&db, forward.clone()).expect("forward body rename");
         let mut retry = forward;
         retry.session_id = "rename-body-session-after-restart".to_string();
@@ -9886,7 +9967,7 @@ mod tests {
                 project_id: "p1".to_string(),
                 session_id: "rename-body-session".to_string(),
                 surface: Some("rename-test".to_string()),
-                entry_id: "c1".to_string(),
+                entry_id: "source".to_string(),
                 updated_at: "2026-08-13T00:00:03Z".to_string(),
                 updates: updates(scene_after, codex_after, 2),
                 event_summary: "{}".to_string(),
@@ -9898,6 +9979,14 @@ mod tests {
             },
         )
         .expect("redo body rename");
+        assert_eq!(
+            rename_notifications(&db, "rename-body-session"),
+            [
+                "codex:entry.update:codex_entry:c1",
+                "editor:scene.content_update:tree_batch:moved",
+            ]
+            .repeat(3)
+        );
 
         db.with_conn(|conn| {
             let snapshots = conn
@@ -9934,25 +10023,25 @@ mod tests {
                     (
                         "codex".to_string(),
                         "c1".to_string(),
-                        2,
+                        4,
                         codex_before.to_string()
                     ),
                     (
                         "editor".to_string(),
                         "moved".to_string(),
-                        2,
+                        4,
                         scene_before.to_string()
                     ),
                     (
                         "codex".to_string(),
                         "c1".to_string(),
-                        3,
+                        7,
                         codex_after.to_string()
                     ),
                     (
                         "editor".to_string(),
                         "moved".to_string(),
-                        3,
+                        7,
                         scene_after.to_string()
                     ),
                 ]
