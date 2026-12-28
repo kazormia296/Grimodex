@@ -1,9 +1,13 @@
 /**
  * adapter の方針（Mastra 移行 MP-2）：対象 provider、usage の会計、stopReason の写像、再試行しない固定、error。
  *
- * - Agent の native 道具の回と 1 往復は 7 提供元。記憶の固定経路は従来の 3 提供元に限る。
+ * - Agent の native 道具の回、記憶の要約・見直し、1 往復は 7 提供元。
  * - 再試行しない（GDX-POLICY-001：副作用を盲目的に再試行しない）。
  */
+import {
+  isBackgroundMemoryRole,
+  type BackgroundMemoryRole,
+} from "../../shared/mastraBackgroundConsent.js";
 import type { AgentRoute, AgentWireResponse } from "./agentWire.js";
 
 // ---- 再試行なしの固定 ------------------------------------------------------
@@ -98,7 +102,7 @@ export type AgentModelErrorKind =
 
 // ---- provider ------------------------------------------------------------
 
-/** 製品の入口と同じ既定の範囲。記憶の固定経路や提供元名だけの判定にはこちらを使う。 */
+/** 製品の入口と同じ既定の範囲。用途の指定がない固定経路や提供元名だけの判定に使う。 */
 const DEFAULT_AGENT_SUPPORTED_PROVIDERS = [
   "anthropic",
   "openai",
@@ -129,14 +133,17 @@ export function assertRoundTripProvider(provider: unknown): RoundTripProvider {
   );
 }
 
-/** 追加の提供元は native 道具の回だけ。AI のべりすとの legacy は道具を扱えない。 */
+/** 固定経路の用途は Main が指定する。SDK の道具設定では許可範囲を広げない。 */
 export function assertSupportedAgentProvider(
   provider: unknown,
   turn?: Pick<AgentRoute, "resolvedToolProtocol" | "apiVariant">,
+  fixed?: { readonly memoryRole?: BackgroundMemoryRole },
 ): AgentSupportedProvider {
+  const extended = fixed
+    ? isBackgroundMemoryRole(fixed.memoryRole)
+    : turn?.resolvedToolProtocol === "native";
   const providers =
-    turn?.resolvedToolProtocol === "native" &&
-    (provider !== "ai-novelist" || turn.apiVariant === "v1")
+    extended && (provider !== "ai-novelist" || turn?.apiVariant === "v1")
       ? AGENT_SUPPORTED_PROVIDERS
       : DEFAULT_AGENT_SUPPORTED_PROVIDERS;
   const supported = providers.find((name) => name === provider);
