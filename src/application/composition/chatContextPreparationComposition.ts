@@ -1976,11 +1976,16 @@ async function prepareWithFigure(
   try {
     const { prepareFigureAttachment } =
       await import("@/features/chat/figure/prepareFigureAttachment");
-    attachment = await prepareFigureAttachment(
+    const figure = await prepareFigureAttachment(
       input,
       captured.input.figureHistory,
       current,
     );
+    if (figure) {
+      const block = relationPathBlock(figure.summary);
+      await ensureTokenizer();
+      attachment = { ...figure, block, tokens: countTokens(block) };
+    }
   } catch {
     // 図は任意の資料。確認できないときも通常の文脈を送る。
   }
@@ -1998,7 +2003,14 @@ async function prepareWithFigure(
     return prepareBase(input, captured);
   }
   try {
-    const candidate = attachment.insert(prepared);
+    const candidate = attachment.canInsert()
+      ? insertRelationPathBlock(
+          prepared,
+          attachment.block,
+          attachment.tokens,
+          attachment.lang,
+        )
+      : prepared;
     if (figureFits(candidate, input, !!captured.input.figureHistory))
       return candidate;
   } catch {

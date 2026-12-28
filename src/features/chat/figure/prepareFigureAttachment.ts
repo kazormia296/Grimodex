@@ -4,7 +4,6 @@ import {
   captureFigureHistory,
   type ChatContextPreparationInput,
   type ChatContextPreparationSnapshotInput,
-  type PreparedChatContext,
 } from "@/application/chat/chatContextPreparation";
 import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
 import { listCodexContextMetadata } from "@/features/codex/api";
@@ -14,11 +13,6 @@ import { isCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { listFigureExclusions } from "../agent/chatFigureTools";
 import { useChatStore } from "../chatStore";
 import { parseChatMessageMetadata } from "../chatTypes";
-import { countTokens, ensureTokenizer } from "../contextBuilder";
-import {
-  insertRelationPathBlock,
-  relationPathBlock,
-} from "../relationPath/insertRelationPathBlock";
 import { buildFigureSummary } from "./buildFigureSummary";
 
 function lastFigure(metadata: readonly string[]) {
@@ -107,14 +101,9 @@ export async function prepareFigureAttachment(
   const lang = project.language === "en" ? "en" : "ja";
   const summary = buildFigureSummary(figure, { ids: excluded, names }, lang);
   if (!summary) return;
-  const block = relationPathBlock(summary);
-  await ensureTokenizer();
-  const tokens = countTokens(block);
   return {
-    tokens,
-    insert(prepared: PreparedChatContext) {
-      if (!isCurrent() || watch.changed() || watch.unsettled()) return prepared;
-      return insertRelationPathBlock(prepared, block, tokens, lang);
-    },
-  };
+    summary,
+    lang,
+    canInsert: () => isCurrent() && !watch.changed() && !watch.unsettled(),
+  } as const;
 }
