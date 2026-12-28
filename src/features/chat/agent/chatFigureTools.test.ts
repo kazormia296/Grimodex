@@ -1,5 +1,8 @@
 import { beforeEach, expect, it, vi } from "vitest";
-import { createFigureTurn } from "@/../electron/shared/chatFigureTool";
+import {
+  createFigureTurn,
+  FIGURE_SHOWN,
+} from "@/../electron/shared/chatFigureTool";
 import { showFigureTool } from "./chatFigureTools";
 import { AGENT_TOOLS, getResearchSubagentTools } from "./toolDefinitions";
 import { createMastraUiToolDefinitions } from "@/../electron/shared/mastraUiToolDefinitions";
@@ -94,8 +97,9 @@ it("成功後は同じ返事と再開後に二枚目を解決しない", async (
   const execute = vi.fn(() => showFigureTool(args, scope));
   const first = await run("1", execute);
   expect(first).toHaveProperty("figure");
+  if (!("figure" in first)) throw new Error("図がありません");
   const resumed = createFigureTurn([
-    { name: first.name, resultSummary: first.summary },
+    { name: first.name, resultSummary: first.summary, figure: first.figure },
   ]);
   for (const attempt of [run, resumed]) {
     expect(await attempt("2", execute)).toMatchObject({
@@ -104,6 +108,23 @@ it("成功後は同じ返事と再開後に二枚目を解決しない", async (
   }
   expect(execute).toHaveBeenCalledOnce();
 });
+
+it.each([undefined, {}])(
+  "再開時に表示できる図がなければ作り直せる: %j",
+  async (figure) => {
+    const name = "show_figure";
+    const resumed = createFigureTurn([
+      { name, resultSummary: "invalid" },
+      { name, resultSummary: FIGURE_SHOWN, figure },
+    ]);
+    const execute = vi.fn(() => showFigureTool(args, scope));
+    expect(await resumed("3", execute)).toHaveProperty("figure");
+    expect(await resumed("4", execute)).toMatchObject({
+      error: expect.stringContaining("Only one"),
+    });
+    expect(execute).toHaveBeenCalledOnce();
+  },
+);
 
 it("不在、別作品、除外、判定不能、切替の答えが同じ", async () => {
   mocks.where.mockResolvedValueOnce([]);

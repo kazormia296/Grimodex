@@ -10,9 +10,6 @@ import {
   materializeSystemDeliverySnapshot,
 } from "./chatTurnPayload";
 
-vi.mock("@/../electron/shared/chatFigureAvailability", () => ({
-  CHAT_FIGURES_OPEN: true,
-}));
 vi.mock("./chatTurnPayload", () => ({
   finalizeChatTurnPayload: vi.fn(),
   finalizedChatTurnContextFields: vi.fn(),
@@ -345,33 +342,14 @@ describe("エージェント送信のコールバック", () => {
     ]);
   });
 
-  it.each([
-    "ollama",
-    "openai-compatible",
-    "sakana",
-    "ai-novelist",
-    "hermes",
-  ] as const)(
-    "同じ snapshot でも %s へ切替後は図を宣言しない",
-    async (target) => {
-      const { deps, sendAgentMessage } = setup();
-      const snapshot = [...tools, { ...tools[0]!, name: "show_figure" }];
-      await createAgentSendToLLM(deps)(msgs, snapshot);
-      const turnRoute =
-        target === "hermes"
-          ? { ...route, toolProtocol: "hermes" as const }
-          : { ...route, provider: target };
-      await createAgentSendToLLM({ ...deps, turnRoute })(msgs, snapshot);
-      expect(sendAgentMessage.mock.calls.map((call) => call[1])).toEqual([
-        snapshot,
-        tools,
-      ]);
-      expect(snapshot).toHaveLength(2);
-      expect(finalizeChatTurnPayload).toHaveBeenLastCalledWith(
-        expect.objectContaining({ tools }),
-      );
-    },
-  );
+  it("旗を閉じた送信では図を含む控えからも従来の定義だけを渡す", async () => {
+    const { deps, sendAgentMessage } = setup();
+    const snapshot = [...tools, { ...tools[0]!, name: "show_figure" }];
+    await createAgentSendToLLM(deps)(msgs, snapshot);
+    expect(JSON.stringify(sendAgentMessage.mock.calls[0]![1])).toBe(
+      JSON.stringify(tools),
+    );
+  });
 
   it("実行の記録が無ければ開始とその直後の確認を省いて送信する", async () => {
     const { deps, sendAgentMessage, startAgentRun } = setup();

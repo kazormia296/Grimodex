@@ -17,6 +17,7 @@ import type {
   ResponseBlock,
 } from "./agentTypes";
 import { parseHermesToolCalls } from "../toolProtocolParse";
+import { showFigureTool } from "./chatFigureTools";
 
 /** テスト用の最小ツール定義（dispatch 宣言ゲートが参照するのは name のみ）。 */
 function tool(name: string): AgentToolDefinition {
@@ -74,6 +75,37 @@ function baseOptions(over: Partial<AgentLoopOptions> = {}): AgentLoopOptions {
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
 describe("runAgentLoop", () => {
+  it.each([null, "図", 1])(
+    "図の引数 %j は空の題で記録し、失敗を返して続ける",
+    async (input) => {
+      const name = "show_figure";
+      const sendToLLM = vi
+        .fn<AgentLoopOptions["sendToLLM"]>()
+        .mockResolvedValueOnce(toolUseResponse(name, "1", input as never))
+        .mockResolvedValueOnce(endResponse());
+      const result = await runAgentLoop(
+        baseOptions({
+          tools: [tool(name)],
+          sendToLLM,
+          executeTool: async (_, toolCallId, params) => ({
+            ...(await showFigureTool(params, {
+              projectId: null,
+              currentSceneId: null,
+            })),
+            toolCallId,
+          }),
+        }),
+      );
+      expect(result.toolCallRecords).toMatchObject([
+        { name, params: { kind: "relation", title: "" } },
+      ]);
+      expect(sendToLLM.mock.calls[1]?.[0].at(-1)).toMatchObject({
+        toolUseId: "1",
+        isError: true,
+        content: expect.stringContaining("retry once"),
+      });
+    },
+  );
   it.each([true, false])(
     "図は失敗後に一度だけ訂正できる（訂正成功 %s）",
     async (corrected) => {

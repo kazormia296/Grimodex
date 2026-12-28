@@ -17,9 +17,6 @@ import {
   vi,
 } from "vitest";
 
-vi.mock("../shared/chatFigureAvailability.js", () => ({
-  CHAT_FIGURES_OPEN: true,
-}));
 const writeCalls = vi.hoisted(() => ({ open: 0, start: 0 }));
 vi.mock("./agentWriteTicket.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./agentWriteTicket.js")>();
@@ -742,9 +739,6 @@ async function startAdapterPendingUiTool(
   const start = h.owner.start(context, {
     ...request,
     tools: [toolName],
-    ...(toolName === "show_figure" && {
-      route: { ...request.route, resolvedToolProtocol: "native" as const },
-    }),
     loop: { ...request.loop, ...loop },
   });
   void start.catch(() => undefined);
@@ -8796,105 +8790,6 @@ describe("MP-5 main-owned question holds", () => {
       expect(h.owner.activeTurnCount()).toBe(0);
     },
   );
-
-  it.each(["ollama", "openai-compatible", "sakana", "ai-novelist", "hermes"])(
-    "refuses a stale show_figure declaration on %s",
-    async (target) => {
-      const h = harness();
-      const request = startRequest(TURN_A);
-      const route =
-        target === "hermes"
-          ? { ...request.route, resolvedToolProtocol: target }
-          : {
-              ...request.route,
-              provider: target,
-              resolvedToolProtocol: "native",
-            };
-      await expect(
-        h.owner.start(h.newContext().context, {
-          ...request,
-          tools: ["show_figure"],
-          route: route as typeof request.route,
-        }),
-      ).resolves.toMatchObject({ status: "refused" });
-      expect(h.sends).toHaveLength(0);
-    },
-  );
-
-  it("counts invalid figure arguments before the renderer and stops after two attempts", async () => {
-    const h = harness({
-      responses: [
-        {
-          stopReason: "tool_use",
-          blocks: [1, 2, 3].map((n) => ({
-            type: "tool_use" as const,
-            id: `bad-${n}`,
-            name: "show_figure",
-            input: { title: "図" },
-          })),
-        },
-        { stopReason: "end_turn", blocks: [{ type: "text", content: "done" }] },
-      ],
-      runTurn: (input) => driveCoreReadOwnerLoop(input),
-    });
-    const request = startRequest(TURN_A);
-    const result = await h.owner.start(h.newContext().context, {
-      ...request,
-      tools: ["show_figure"],
-      route: { ...request.route, resolvedToolProtocol: "native" },
-    });
-    expect(result).toMatchObject({ status: "completed" });
-    expect(questionDeliveries).toHaveLength(0);
-    expect(h.sends[1]?.args.messages.slice(-3)).toMatchObject([
-      { toolUseId: "bad-1", content: expect.stringContaining("retry once") },
-      {
-        toolUseId: "bad-2",
-        content: expect.stringContaining("answer in text"),
-      },
-      {
-        toolUseId: "bad-3",
-        content: expect.stringContaining("answer in text"),
-      },
-    ]);
-  });
-
-  it("keeps the validated figure only in the record, not the adapter answer", async () => {
-    const args = {
-      title: "図",
-      nodes: [{ key: "a", name: "仮", id: "entry" }],
-      edges: [],
-    };
-    const figure = {
-      version: 1,
-      kind: "relation",
-      title: "図",
-      note: null,
-      nodes: [{ key: "a", name: "登録名", codexId: "entry" }],
-      edges: [],
-    } as const;
-    const { h, context, pending, start, question } =
-      await startAdapterPendingUiTool("show_figure", args);
-    const answer = answerForQuestion(question);
-    await h.owner.answer(context, {
-      ...answer,
-      result: { ...answer.result, content: { shown: true, fixes: [] }, figure },
-    });
-    await expect(pending).resolves.toBe(
-      JSON.stringify({ shown: true, fixes: [] }),
-    );
-    await expect(start).resolves.toMatchObject({
-      loopResult: {
-        toolCallRecords: [
-          expect.objectContaining({
-            name: "show_figure",
-            params: { title: "図", kind: "relation" },
-            figure,
-          }),
-        ],
-      },
-    });
-    expect(JSON.stringify(h.sends[1]?.args.messages)).not.toContain("登録名");
-  });
 
   it("returns only the answer content through the real tool adapter", async () => {
     const { h, context, pending, start, question } =

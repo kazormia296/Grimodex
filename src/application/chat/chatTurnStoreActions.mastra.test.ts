@@ -2348,6 +2348,21 @@ describe("Mastra の途中の本文と会話の束縛", () => {
     return () => state.messages;
   }
 
+  it("Ollama の開始要求には控えに残った図を含めない", async () => {
+    const context = executionContext();
+    context.route = {
+      ...context.route!,
+      provider: "ollama",
+      toolProtocol: "native",
+    };
+    context.tools = [{ name: "search_codex" }, { name: "show_figure" }];
+    await run(context, () => {});
+    expect(mastraMocks.start.mock.calls.at(-1)?.[0]).toMatchObject({
+      route: { provider: "ollama", resolvedToolProtocol: "native" },
+      tools: ["search_codex"],
+    });
+  });
+
   it("会話の束縛が変わった後は、途中の本文を表示しない", async () => {
     const context = executionContext();
     const messages = view(context);

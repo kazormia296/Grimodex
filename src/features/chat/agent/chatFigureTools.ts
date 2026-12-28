@@ -31,7 +31,7 @@ export async function showFigureTool(
   const ids = new Set<string>();
   const checked = parseChatFigureInput(args, (id) => {
     ids.add(id);
-    return { name: "-" };
+    return { id, name: "-" };
   });
   if (!checked.ok) return fail(checked.reason);
   let result = checked;

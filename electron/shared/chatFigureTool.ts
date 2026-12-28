@@ -1,5 +1,9 @@
 import { CHAT_FIGURES_OPEN } from "./chatFigureAvailability.js";
-import { CHAT_FIGURE_LIMITS, type ChatFigure } from "./chatFigure.js";
+import {
+  CHAT_FIGURE_LIMITS,
+  parseStoredChatFigure,
+  type ChatFigure,
+} from "./chatFigure.js";
 
 export const SHOW_FIGURE = "show_figure";
 
@@ -31,7 +35,13 @@ export function chatToolRecordParams<
   T extends Readonly<Record<string, unknown>>,
 >(name: string, input: T) {
   if (name !== SHOW_FIGURE) return input;
-  const title = Object.getOwnPropertyDescriptor(input, "title")?.value;
+  let title: unknown;
+  try {
+    if (input !== null && typeof input === "object" && !Array.isArray(input))
+      title = Object.getOwnPropertyDescriptor(input, "title")?.value;
+  } catch {
+    title = "";
+  }
   const max = CHAT_FIGURE_LIMITS.titleChars;
   return {
     kind: "relation",
@@ -54,17 +64,20 @@ type FigureOutcome = {
   readonly tokensUsed: number;
 };
 
-/** 返事全体で 1 枚。再開時は台帳の結果だけからも成功を判別する。 */
-export function createFigureTurn(
-  records: readonly {
-    name: string;
-    figure?: ChatFigure;
-    resultSummary: string;
-  }[] = [],
-) {
-  const prior = records.filter(({ name }) => name === SHOW_FIGURE);
-  let attempts = prior.length;
-  let shown = prior.some((r) => r.figure || r.resultSummary === FIGURE_SHOWN);
+type FigureRecord = { name: string; figure?: unknown; resultSummary: string };
+
+export function hasRecordedFigure(records: readonly FigureRecord[]) {
+  return records.some(
+    (r) => r.name === SHOW_FIGURE && parseStoredChatFigure(r.figure) !== null,
+  );
+}
+
+/** 返事全体で 1 枚。再開時は表示できる図と失敗した試行を別々に数える。 */
+export function createFigureTurn(records: readonly FigureRecord[] = []) {
+  let shown = hasRecordedFigure(records);
+  let attempts = records.filter(
+    (r) => r.name === SHOW_FIGURE && r.resultSummary !== FIGURE_SHOWN,
+  ).length;
   let pending = false;
   return async (toolCallId: string, execute: () => Promise<FigureOutcome>) => {
     const call = { name: SHOW_FIGURE, toolCallId } as const;

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import fixture from "../../../../electron/shared/__fixtures__/agentLoopCheckpoint.json";
+import { FIGURE_SHOWN } from "../../../../electron/shared/chatFigureTool";
 import {
   runAgentLoop,
   type AgentLoopCut,
@@ -159,6 +160,40 @@ function foldCuts(cuts: AgentLoopCut[]) {
 }
 
 describe("agent loop の途中経過", () => {
+  it.each(["batch", "awaiting_response"] as const)(
+    "%s の再開時に図が残っていなければ再作成できる結果を返す",
+    (phase) => {
+      const { messages, resume } = rebuildAgentLoopResume({
+        turns: [
+          {
+            text: "",
+            thinkingBlocks: [],
+            toolUses: [
+              { id: "a", name: "show_figure", input: { title: "図" } },
+            ],
+            results: [
+              {
+                toolUseId: "a",
+                isError: false,
+                content: '{"shown":true}',
+                summary: FIGURE_SHOWN,
+                tokensUsed: 1,
+              },
+            ],
+          },
+        ],
+        counters: initialCounters,
+        phase,
+        savedLimits: fixture.limits,
+        currentLimits: fixture.limits,
+        ...limitMessages,
+      });
+      expect(resume.batch?.done.get("a") ?? messages.at(-1)).toMatchObject({
+        isError: true,
+        content: expect.stringContaining("No diagram shown"),
+      });
+    },
+  );
   it("図の縮約後も完了済みの呼出しと結果は ID で対応し、再実行しない", async () => {
     const params = { title: "図", kind: "relation" };
     const toolUses = ["a", "b"].map((id) => ({
