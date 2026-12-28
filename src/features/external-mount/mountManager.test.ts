@@ -2188,6 +2188,22 @@ describe("reload conflict queue", () => {
     ]);
   });
 
+  it("予約が無い再読込で外が変わっても、書き戻しを予約しない", async () => {
+    useExternalRootStore.getState().enqueueConflict(conflictFor("external\n"));
+    mockReadExternalFile
+      .mockResolvedValueOnce("external\n")
+      .mockResolvedValueOnce("newer\n");
+
+    expect(hasPendingWriteBack("scene-1")).toBe(false);
+    await resolveReloadConflict("reload");
+
+    expect(mockReadExternalFile).toHaveBeenCalledTimes(2);
+    expect(hasPendingWriteBack("scene-1")).toBe(false);
+    expect(useExternalRootStore.getState().conflicts).toEqual([
+      conflictFor("newer\n"),
+    ]);
+  });
+
   it("再読込で別の本文を見つけたら、取り込まず競合を更新する", async () => {
     const key = { kind: "tree", id: "scene-1", storage: "file" } as const;
     const session = createDocumentSaveSession();
@@ -2269,7 +2285,16 @@ describe("reload conflict queue", () => {
       },
     );
 
-    it("書き戻し取消し後の再照合で外が変わっていたら、下書きと自動保存を残す", async () => {
+    it("書き戻し取消し後の再照合で外が変わっていたら、下書きと自動保存を残す", async ({
+      onTestFinished,
+    }) => {
+      const schedule = vi.spyOn(
+        await import("./writeBack"),
+        "scheduleWriteBack",
+      );
+      onTestFinished(() => schedule.mockRestore());
+      const saved = pm("saved after reload\n");
+      mockLoadSceneContent.mockResolvedValueOnce(saved);
       const incomingMtime = "2026-05-25T12:00:00.000Z";
       mockReadExternalFile
         .mockImplementationOnce(async () => {
@@ -2292,6 +2317,7 @@ describe("reload conflict queue", () => {
       expect(useEditorSessionStore.getState().isDocumentDirty(key)).toBe(true);
       expect(hasPendingOrFailedAutoSaveForDocument(key)).toBe(true);
       expect(hasRetainedRecoveryDraftForDocument(key)).toBe(true);
+      expect(schedule.mock.calls).toEqual([[key.id, sceneUri1, saved]]);
     });
 
     it("再照合で外が変わったら、競合を更新する前に予約を戻し、終了前の書き出しを止める", async () => {
