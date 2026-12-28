@@ -6,6 +6,7 @@ import {
 import { runChatOllamaPreflight } from "./chatOllamaPreflight";
 import type { ChatStoreActionPorts } from "./chatStoreActionPorts";
 import type { ChatContextTurnSeed, ChatState } from "./chatStoreTypes";
+import { replacementCreatedAt, type SourceUserRow } from "./chatTurnUserRow";
 import {
   resolveChatTurnRoutePolicy,
   type AgentPreflightAuthority,
@@ -13,6 +14,7 @@ import {
   type ChatTurnRoutePolicy,
 } from "./chatTurnRouting";
 import { TURN_PAYLOAD_SAFETY_MARGIN_TOKENS } from "./chatTurnPayload";
+import { computeProjectLoaded } from "./projectLoadedMarker";
 import { resolveAgentPrivacyPlan } from "@/features/chat/agent/agentPrivacy";
 import type {
   AgentToolDefinition,
@@ -36,6 +38,7 @@ import {
   parseWebSearchControls,
 } from "@/features/chat/webSearchConfig";
 import type { ImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
+import { useProjectStore } from "@/features/project/projectStore";
 import { getAgentControlPrompts } from "@/prompts/index";
 
 type ChatPreflightAiState = Pick<
@@ -113,6 +116,7 @@ export interface ChatTurnPreflightOptions {
   _rateLimitRetry?: number;
   overrideAgentMode?: boolean;
   _replaceAssistantMessageId?: string;
+  _sourceUserMessage?: SourceUserRow;
 }
 
 export interface ChatTurnPreflightInput {
@@ -144,6 +148,7 @@ export interface ChatTurnPreflightResult {
   readonly webSearchConfigAtTurnStart: WebSearchConfig | null;
   readonly contextInputOverheadTokens: number;
   readonly turnProjectId: string;
+  readonly projectLoaded: boolean;
   readonly preparationSeed: ChatContextTurnSeed;
   readonly preparationSnapshot: ChatContextPreparationSnapshot | undefined;
   readonly sessionId: string;
@@ -262,11 +267,16 @@ export function createChatTurnPreflight(
         releaseSendPreflightClaim();
         return null;
       }
-      const initialMessages = replacementAssistantMessageId
-        ? capturedMessages.filter(
-            (message) => message.id !== replacementAssistantMessageId,
-          )
-        : capturedMessages;
+      // 使い続ける元の user 行は、履歴から外してこの回の user 行として 1 回だけ渡す。
+      const source = options?._sourceUserMessage;
+      const initialMessages =
+        replacementAssistantMessageId || source
+          ? capturedMessages.filter(
+              (message) =>
+                message.id !== replacementAssistantMessageId &&
+                message.id !== source?.id,
+            )
+          : capturedMessages;
 
       // A new send invalidates the previous turn's continuation.
       if (get().agentContinuation) set({ agentContinuation: null });
@@ -504,6 +514,13 @@ export function createChatTurnPreflight(
                 { role: "user", content },
               ]));
         const turnProjectId = activeProjectId ?? runtime.getCurrentProjectId();
+        const projectLoaded = computeProjectLoaded({
+          turnWorkspaceIdentity,
+          isWorkspaceCurrent: (id) => runtime.isWorkspaceCurrent(id),
+          publishedProjectId:
+            useProjectStore.getState().projectPublication.projectId,
+          turnProjectId,
+        });
         const activeSessionAtTurnStart = activeSessionId
           ? initialSessions.find(
               (session: ChatSession) => session.id === activeSessionId,
@@ -576,18 +593,23 @@ export function createChatTurnPreflight(
         const userCreatedAt = nextMessageCreatedAt();
         const assistantCreatedAt = nextMessageCreatedAt();
         const userMsg: ChatMessage = {
-          id: runtime.randomUuid(),
+          id: source?.id ?? runtime.randomUuid(),
           sessionId,
           role: "user",
           content,
-          createdAt: userCreatedAt,
+          createdAt: source?.createdAt ?? userCreatedAt,
+          ...(source?.metadata ? { metadata: source.metadata } : {}),
         };
         const assistantMsg: ChatMessage = {
           id: runtime.randomUuid(),
           sessionId,
           role: "assistant",
           content: "",
-          createdAt: assistantCreatedAt,
+          createdAt:
+            replacementCreatedAt(
+              capturedMessages,
+              replacementAssistantMessageId,
+            ) ?? assistantCreatedAt,
         };
 
         return Object.freeze({
@@ -613,6 +635,7 @@ export function createChatTurnPreflight(
           webSearchConfigAtTurnStart,
           contextInputOverheadTokens,
           turnProjectId,
+          projectLoaded,
           preparationSeed,
           preparationSnapshot,
           sessionId,

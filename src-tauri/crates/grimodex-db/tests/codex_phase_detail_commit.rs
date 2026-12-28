@@ -1162,13 +1162,43 @@ fn recreate_phase_commit_keeps_the_undone_state_on_preflight_refusal() -> anyhow
     ));
     let commit = applied["commitId"].as_str().unwrap();
     narrative_extraction::narrative_extraction_undo_commit(&db, replay_payload(commit, "cycle-undo"))?;
+    // 同じ ID の段階が別にある間は事前検査で拒み、取り消した状態を保つ。
+    db.execute(
+        "INSERT INTO codex_entry_phases (id, entry_id, label, version)
+         VALUES ('phase-cycle', 'entry-cycle', 'Other', 0)",
+        &[],
+        "run",
+    )?;
     let redo = narrative_extraction::narrative_extraction_redo_commit(
         &db,
         replay_payload(commit, "cycle-redo"),
     );
-    assert!(redo.unwrap_err().to_string().contains("codex_phase"));
+    assert!(redo.unwrap_err().to_string().contains("already exists"));
     assert_eq!(commit_status(&db, commit), "undone");
-    assert_eq!(phase_rows(&db, "phase-cycle"), 0);
+    let other = db.execute(
+        "SELECT label, version FROM codex_entry_phases WHERE id = 'phase-cycle'",
+        &[],
+        "all",
+    )?;
+    assert_eq!(other.len(), 1);
+    assert_eq!(other[0]["label"], "Other");
+    assert_eq!(other[0]["version"], 0);
+    db.execute(
+        "DELETE FROM codex_entry_phases WHERE id = 'phase-cycle'",
+        &[],
+        "run",
+    )?;
+    let redone = narrative_extraction::narrative_extraction_redo_commit(
+        &db,
+        replay_payload(commit, "cycle-redo-again"),
+    )?;
+    assert_eq!(redone["status"], "redone");
+    let recreated = db.execute(
+        "SELECT version FROM codex_entry_phases WHERE id = 'phase-cycle'",
+        &[],
+        "all",
+    )?;
+    assert!(recreated[0]["version"].as_i64().unwrap() > 0);
     Ok(())
 }
 
@@ -1345,6 +1375,399 @@ fn phase_update_after_undoing_a_phase_patch_commit_with_values_keeps_the_change_
         phase_update_payload("r1-values-after", live_version),
     )
     .expect("the phase with values must update after the undo without a feed discontinuity");
+}
+
+fn marked_phase_summary(text: &str) -> String {
+    json!({"type":"doc", "content":[{"type":"paragraph", "content":[{
+        "type":"text", "text":text, "marks":[{"type":"authorship", "attrs":{
+            "source":"ai", "model":"test", "traceId":"trace-a"
+        }}]
+    }]}]})
+    .to_string()
+}
+
+fn apply_phase_summary(db: &Database, previous: Option<&str>, summary: &str) -> String {
+    db.execute(
+        "INSERT INTO codex_entries (id, project_id) VALUES ('entry-existing', 'project-1')",
+        &[],
+        "run",
+    )
+    .unwrap();
+    let (kind, payload) = if let Some(previous) = previous {
+        db.execute(
+            "INSERT INTO codex_entry_phases (id, entry_id, label, summary_override, version)
+             VALUES ('phase-existing', 'entry-existing', '旧', ?, 2)",
+            &[json!(previous)],
+            "run",
+        )
+        .unwrap();
+        (
+            "codex.phase.patch",
+            json!({
+                "phaseId":"phase-existing", "baseVersion":2,
+                "summary":{"kind":"set", "value":summary}, "detailOverrides":[]
+            }),
+        )
+    } else {
+        (
+            "codex.phase.create",
+            json!({
+                "phaseId":"phase-existing", "entryId":"entry-existing", "label":"新",
+                "summaryOverride":summary, "detailOverrides":[]
+            }),
+        )
+    };
+    let pairs = seed_approved_proposals(db, "run-s", "set-s", &[(kind, payload.clone())]);
+    let applied = prepare_and_apply(
+        db,
+        build_prepare(
+            "req-s",
+            "digest-s",
+            "set-s",
+            "run-s",
+            vec![(pairs[0].0.clone(), pairs[0].1.clone(), kind.into(), payload)],
+            vec![],
+        ),
+    );
+    applied["commitId"].as_str().unwrap().to_owned()
+}
+
+fn phase_summary_and_version(db: &Database) -> (String, i64) {
+    db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT summary_override, version FROM codex_entry_phases WHERE id = 'phase-existing'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    })
+    .unwrap()
+}
+
+fn check_phase_summary_replay(previous: Option<&str>) -> anyhow::Result<()> {
+    use grimodex_core::summary_document::{normalize_summary_for_storage, SummaryOrigin};
+    let db = migrated_db();
+    let input = marked_phase_summary("青");
+    let commit = apply_phase_summary(&db, previous, &input);
+    let marked = normalize_summary_for_storage(&input, &SummaryOrigin::Unmarked, None);
+    let mut version = if previous.is_some() { 3 } else { 0 };
+    let applied = phase_summary_and_version(&db);
+    assert_eq!(applied, (marked.clone(), version));
+    let doc: Value = serde_json::from_str(&applied.0)?;
+    let attrs = &doc["content"][0]["content"][0]["marks"][0]["attrs"];
+    assert_eq!(attrs["source"], "ai");
+    assert_eq!(attrs["traceId"], "trace-a");
+    for cycle in 0..2 {
+        let undone = narrative_extraction::narrative_extraction_undo_commit(
+            &db,
+            replay_payload(&commit, &format!("undo-{cycle}")),
+        )?;
+        assert_eq!(undone["status"], "undone");
+        if let Some(previous) = previous {
+            assert_eq!(
+                phase_summary_and_version(&db),
+                (previous.to_owned(), version + 1)
+            );
+            version += 1;
+        } else {
+            assert_eq!(phase_rows(&db, "phase-existing"), 0);
+        }
+        let redone = narrative_extraction::narrative_extraction_redo_commit(
+            &db,
+            replay_payload(&commit, &format!("redo-{cycle}")),
+        )?;
+        assert_eq!(redone["status"], "redone");
+        // 概要は採用時と同じ、版は Undo 後より前へ進む（同じ版の番号を別の内容に使わない）。
+        let (summary, redone_version) = phase_summary_and_version(&db);
+        assert_eq!(summary, marked);
+        if previous.is_some() {
+            assert_eq!(redone_version, version + 1);
+        } else {
+            // 作り直しの版は、作品の下限より後ろになる。
+            assert!(redone_version > version, "{redone_version} <= {version}");
+        }
+        version = redone_version;
+    }
+    grimodex_db::codex_writes::agent_codex_mutate_impl(
+        &db,
+        phase_update_payload("edit-after-redo", version),
+    )?;
+    assert_eq!(phase_summary_and_version(&db), (marked, version + 1));
+    Ok(())
+}
+
+#[test]
+fn phase_summary_create_undo_redo_then_edit() -> anyhow::Result<()> {
+    check_phase_summary_replay(None)
+}
+
+#[test]
+fn phase_summary_patch_undo_redo_then_edit() -> anyhow::Result<()> {
+    check_phase_summary_replay(Some(&marked_phase_summary("赤")))
+}
+
+#[test]
+fn phase_summary_legacy_to_same_text_marked_undo_redo() -> anyhow::Result<()> {
+    check_phase_summary_replay(Some("青"))
+}
+
+fn phase_delete_payload(
+    request: &str,
+    expected_version: i64,
+) -> grimodex_db::codex_writes::AgentCodexMutationPayload {
+    serde_json::from_value(json!({
+        "operation": "phase.delete",
+        "projectId": "project-1",
+        "requestId": request,
+        "sessionId": "sess-phase",
+        "eventUid": format!("{request}-event"),
+        "origin": "human",
+        "surface": "manual",
+        "phaseId": "phase-existing",
+        "expectedVersion": expected_version,
+    }))
+    .expect("phase.delete payload")
+}
+
+/// Redo は、詳細の定義が採用時と同じ作品にあることを、採用の時と同じく確かめる。
+#[test]
+fn phase_redo_requires_detail_definitions_in_the_project() -> anyhow::Result<()> {
+    let db = migrated_db();
+    let (commit, version) = patch_a_phase_by_commit_then_undo(&db, "definition", true);
+    db.with_conn(|conn| {
+        Ok(conn.execute_batch(
+            "INSERT INTO projects (id, title) VALUES ('project-other', 'Other');
+             UPDATE codex_detail_definitions SET project_id = 'project-other'
+              WHERE id = 'def-status';",
+        )?)
+    })?;
+    let err = narrative_extraction::narrative_extraction_redo_commit(
+        &db,
+        replay_payload(&commit, "redo"),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("not found in project"), "{err}");
+    assert_eq!(commit_status(&db, &commit), "undone");
+    let live: i64 = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT version FROM codex_entry_phases WHERE id = 'phase-existing'",
+            [],
+            |row| row.get(0),
+        )?)
+    })?;
+    assert_eq!(live, version);
+    Ok(())
+}
+
+#[test]
+fn phase_create_redo_requires_detail_definitions_in_the_project() -> anyhow::Result<()> {
+    let db = migrated_db();
+    seed_definition(&db, "def-status", "状態");
+    db.execute(
+        "INSERT INTO codex_entries (id, project_id) VALUES ('entry-existing', 'project-1')",
+        &[],
+        "run",
+    )?;
+    let kind = "codex.phase.create";
+    let payload = json!({
+        "phaseId":"phase-existing", "entryId":"entry-existing", "label":"新",
+        "detailOverrides":[{ "definitionId":"def-status", "value":"新値" }]
+    });
+    let pairs = seed_approved_proposals(&db, "run-d", "set-d", &[(kind, payload.clone())]);
+    let applied = prepare_and_apply(
+        &db,
+        build_prepare(
+            "req-d",
+            "digest-d",
+            "set-d",
+            "run-d",
+            vec![(pairs[0].0.clone(), pairs[0].1.clone(), kind.into(), payload)],
+            vec![],
+        ),
+    );
+    let commit = applied["commitId"].as_str().expect("commit id").to_owned();
+    // 定義が同じ作品にある間は、Redo が通る（拒否の理由が作品だけであること）。
+    narrative_extraction::narrative_extraction_undo_commit(&db, replay_payload(&commit, "undo-1"))?;
+    narrative_extraction::narrative_extraction_redo_commit(&db, replay_payload(&commit, "redo-1"))?;
+    assert_eq!(phase_rows(&db, "phase-existing"), 1);
+    narrative_extraction::narrative_extraction_undo_commit(&db, replay_payload(&commit, "undo-2"))?;
+    db.with_conn(|conn| {
+        Ok(conn.execute_batch(
+            "INSERT INTO projects (id, title) VALUES ('project-other', 'Other');
+             UPDATE codex_detail_definitions SET project_id = 'project-other'
+              WHERE id = 'def-status';",
+        )?)
+    })?;
+    let err = narrative_extraction::narrative_extraction_redo_commit(
+        &db,
+        replay_payload(&commit, "redo-2"),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("not found in project"), "{err}");
+    assert_eq!(phase_rows(&db, "phase-existing"), 0);
+    assert_eq!(commit_status(&db, &commit), "undone");
+    Ok(())
+}
+
+/// 作品の復元より古い採用の Redo は断り、何も変えない。
+#[test]
+fn redo_of_a_phase_commit_after_a_snapshot_restore_is_refused_and_changes_nothing(
+) -> anyhow::Result<()> {
+    for previous in [None, Some(marked_phase_summary("赤"))] {
+        let db = migrated_db();
+        let commit = apply_phase_summary(&db, previous.as_deref(), &marked_phase_summary("青"));
+        narrative_extraction::narrative_extraction_undo_commit(
+            &db,
+            replay_payload(&commit, "undo"),
+        )?;
+        let before = previous.is_some().then(|| phase_summary_and_version(&db));
+        snapshot_restore::restore_a_scene_after_snapshot(&db, "project-1", "sess-restore", "ph");
+        assert_superseded_by_restore(
+            narrative_extraction::narrative_extraction_redo_commit(
+                &db,
+                replay_payload(&commit, "redo"),
+            ),
+            "redo of a phase commit after the restore",
+        );
+        match before {
+            Some(before) => assert_eq!(phase_summary_and_version(&db), before),
+            None => assert_eq!(phase_rows(&db, "phase-existing"), 0),
+        }
+        assert_eq!(commit_status(&db, &commit), "undone");
+    }
+    Ok(())
+}
+
+/// Undo 後の版を控えた別の窓は、Redo と次の編集の後では、更新も削除もできない。
+#[test]
+fn phase_summary_redo_never_reuses_the_version_seen_after_undo() -> anyhow::Result<()> {
+    use grimodex_db::codex_writes::agent_codex_mutate_impl;
+    let db = migrated_db();
+    let previous = marked_phase_summary("赤");
+    let commit = apply_phase_summary(&db, Some(&previous), &marked_phase_summary("青"));
+    narrative_extraction::narrative_extraction_undo_commit(&db, replay_payload(&commit, "undo"))?;
+    let (_, stale) = phase_summary_and_version(&db);
+    narrative_extraction::narrative_extraction_redo_commit(&db, replay_payload(&commit, "redo"))?;
+    let (_, redone) = phase_summary_and_version(&db);
+    agent_codex_mutate_impl(&db, phase_update_payload("edit-after-redo", redone))?;
+    let live = phase_summary_and_version(&db);
+
+    let update = agent_codex_mutate_impl(&db, phase_update_payload("stale-update", stale));
+    assert!(update.is_err(), "a stale window must not update the phase");
+    let delete = agent_codex_mutate_impl(&db, phase_delete_payload("stale-delete", stale));
+    assert!(delete.is_err(), "a stale window must not delete the phase");
+    assert_eq!(phase_summary_and_version(&db), live);
+    // 今の版なら同じ形の更新と削除が通る（拒否の理由が版だけであること）。
+    agent_codex_mutate_impl(&db, phase_update_payload("current-update", live.1))?;
+    agent_codex_mutate_impl(&db, phase_delete_payload("current-delete", live.1 + 1))?;
+    assert_eq!(phase_rows(&db, "phase-existing"), 0);
+    Ok(())
+}
+
+#[test]
+fn phase_summary_redo_create_refuses_reused_id() -> anyhow::Result<()> {
+    let db = migrated_db();
+    let commit = apply_phase_summary(&db, None, &marked_phase_summary("青"));
+    narrative_extraction::narrative_extraction_undo_commit(&db, replay_payload(&commit, "undo"))?;
+    db.execute(
+        "INSERT INTO codex_entry_phases (id, entry_id, label, summary_override, version)
+         VALUES ('phase-existing', 'entry-existing', '別', '別', 0)",
+        &[],
+        "run",
+    )?;
+    let err = narrative_extraction::narrative_extraction_redo_commit(
+        &db,
+        replay_payload(&commit, "redo"),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("already exists"), "{err}");
+    assert_eq!(phase_summary_and_version(&db), ("別".into(), 0));
+    assert_eq!(commit_status(&db, &commit), "undone");
+    Ok(())
+}
+
+#[test]
+fn phase_summary_existing_span_blocks_patch_replay() -> anyhow::Result<()> {
+    for redo in [false, true] {
+        let db = migrated_db();
+        let commit = apply_phase_summary(&db, Some("青"), &marked_phase_summary("赤"));
+        if redo {
+            narrative_extraction::narrative_extraction_undo_commit(
+                &db,
+                replay_payload(&commit, "undo"),
+            )?;
+        }
+        let before = phase_summary_and_version(&db);
+        db.execute(
+            "INSERT INTO authorship_spans (id, codex_entry_id, phase_id, from_pos, to_pos, source)
+             VALUES ('span', 'entry-existing', 'phase-existing', 0, 1, 'human')",
+            &[],
+            "run",
+        )?;
+        let replay = replay_payload(&commit, "replay");
+        let err = if redo {
+            narrative_extraction::narrative_extraction_redo_commit(&db, replay)
+        } else {
+            narrative_extraction::narrative_extraction_undo_commit(&db, replay)
+        }
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("NEX_UNDO_EXTERNAL_DEPENDENCY"),
+            "{err}"
+        );
+        assert_eq!(phase_summary_and_version(&db), before);
+    }
+    Ok(())
+}
+
+#[test]
+fn phase_summary_redo_patch_refuses_mark_only_change() -> anyhow::Result<()> {
+    let db = migrated_db();
+    let commit = apply_phase_summary(&db, Some("青"), &marked_phase_summary("赤"));
+    narrative_extraction::narrative_extraction_undo_commit(&db, replay_payload(&commit, "undo"))?;
+    let other = marked_phase_summary("青");
+    db.execute(
+        "UPDATE codex_entry_phases SET summary_override = ? WHERE id = 'phase-existing'",
+        &[json!(other)],
+        "run",
+    )?;
+    let err = narrative_extraction::narrative_extraction_redo_commit(
+        &db,
+        replay_payload(&commit, "redo"),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("NEX_COMMIT_PHASE_EDITED"), "{err}");
+    assert_eq!(phase_summary_and_version(&db), (other, 4));
+    assert_eq!(commit_status(&db, &commit), "undone");
+    Ok(())
+}
+
+#[test]
+fn phase_summary_redo_patch_checks_version_and_children() -> anyhow::Result<()> {
+    let db = migrated_db();
+    let (commit, version) = patch_a_phase_by_commit_then_undo(&db, "conflict", true);
+    for change in [
+        "UPDATE codex_entry_phases SET version = version + 1",
+        "UPDATE codex_entry_phases SET version = version - 1; \
+         UPDATE codex_phase_detail_overrides SET value = '別値'",
+    ] {
+        db.with_conn(|conn| Ok(conn.execute_batch(change)?))?;
+        let err = narrative_extraction::narrative_extraction_redo_commit(
+            &db,
+            replay_payload(&commit, "redo"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("NEX_COMMIT_PHASE_EDITED"), "{err}");
+        assert_eq!(commit_status(&db, &commit), "undone");
+    }
+    db.with_conn(|conn| {
+        let live: (i64, String) = conn.query_row(
+            "SELECT version, value FROM codex_entry_phases p
+             JOIN codex_phase_detail_overrides d ON d.phase_id = p.id WHERE p.id = 'phase-existing'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(live, (version, "別値".into()));
+        Ok(())
+    })
 }
 
 fn delete_scene(db: &Database, scene_id: &str) {

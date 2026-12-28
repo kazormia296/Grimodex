@@ -981,6 +981,8 @@ export interface NapiBackendLike {
     projectId: string,
     eventId: string,
   ): Promise<string>;
+  codexRelationExtractionRecordIds?(projectId: string): Promise<string>;
+  chronicleAiEventList?(projectId: string): Promise<string>;
   authorDeclarationSummary?(projectId: string): Promise<string>;
   eventSetParticipants?(payload: unknown): Promise<string>;
   projectCalendarUpsert?(payload: unknown): Promise<string>;
@@ -1326,6 +1328,10 @@ export interface NapiBackendLike {
   nir1EntityRelationRevisionPrepare?(
     payload: unknown,
     workspaceBinding: unknown,
+  ): Promise<string>;
+  nir1EntityRelationBulkReviewList?(
+    payload: unknown,
+    callerIdentity?: string,
   ): Promise<string>;
   /** Cold reader for an explicitly human-approved typed Revision. */
   nir1EntityRelationRevisionRead?(
@@ -1715,6 +1721,9 @@ export interface NapiBackendLike {
   ): Promise<string>;
   narrativeExtractionGetRunReviewBundle(payload: unknown): Promise<string>;
   narrativeExtractionAppendRevision(payload: unknown): Promise<string>;
+  narrativeExtractionDiscardUnreadableD4Proposal?(
+    payload: unknown,
+  ): Promise<string>;
   narrativeExtractionAppendDecision(payload: unknown): Promise<string>;
   narrativeExtractionAppendHumanDecision(payload: unknown): Promise<string>;
   narrativeExtractionChronicleBulkApprove(payload: unknown): Promise<string>;
@@ -1911,6 +1920,21 @@ function requireString(args: CommandArgs, key: string, cmd: string): string {
     );
   }
   return value;
+}
+
+function requireD4DiscardProposalArgs(args: CommandArgs): CommandArgs {
+  const command = "narrative_extraction_discard_unreadable_d4_proposal";
+  const keys = Object.keys(args).sort();
+  if (keys.join(",") !== "projectId,proposalId") {
+    throw new Error(`invalid args for command \`${command}\``);
+  }
+  for (const key of keys) {
+    const value = requireString(args, key, command);
+    if (value.trim().length === 0 || value.length > 512) {
+      throw new Error(`invalid args \`${key}\` for command \`${command}\``);
+    }
+  }
+  return { projectId: args.projectId, proposalId: args.proposalId };
 }
 
 function requireCanonicalPositiveDecimalString(
@@ -7904,7 +7928,7 @@ function isCanonicalU64Decimal(value: unknown): value is string {
   );
 }
 
-/** Validate the Impact-only SQLite revision guard without changing nested keys. */
+/** Validate the post-effect SQLite revision guard without changing nested keys. */
 function validateOptionalSqliteSourceGuard(
   args: CommandArgs,
   cmd: string,
@@ -7918,9 +7942,12 @@ function validateOptionalSqliteSourceGuard(
     }
     return;
   }
-  if (args.effect_type !== "impact_review") {
+  if (
+    args.effect_type !== "impact_review" &&
+    args.effect_type !== "consistency"
+  ) {
     throw new Error(
-      `invalid args \`source_guard\` for command \`${cmd}\`: only impact_review may use a source guard`,
+      `invalid args \`source_guard\` for command \`${cmd}\`: only impact_review or consistency may use a source guard`,
     );
   }
   const guard = requireRecord(args, "source_guard", cmd);
@@ -8927,6 +8954,32 @@ function requireNir1ChangeReviewReadRequest(args: CommandArgs): CommandArgs {
     expectedWorkspacePath: args.expectedWorkspacePath,
     projectId: args.projectId,
     revisionId: args.revisionId,
+  };
+}
+
+function requireNir1EntityRelationBulkReviewList(
+  args: CommandArgs,
+): CommandArgs {
+  const command = "nir1_entity_relation_bulk_review_list";
+  requireExactKeys(
+    args,
+    ["expectedWorkspacePath", "projectId", "cursor", "limit"],
+    command,
+  );
+  const exact = (key: string) => {
+    const value = requireNonEmptyString(args, key, command);
+    if (/^[\s\u0085]|[\s\u0085]$/u.test(value)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: expected an exact string`,
+      );
+    }
+    return value;
+  };
+  return {
+    expectedWorkspacePath: exact("expectedWorkspacePath"),
+    projectId: exact("projectId"),
+    cursor: args.cursor === null ? null : exact("cursor"),
+    limit: requireIntegerInRange(args, "limit", 1, 50, command),
   };
 }
 
@@ -11239,6 +11292,23 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         ),
       ),
   },
+  // Codex 関係の抽出の記録がある関係の番号だけを返す（作者本人の作品内の読み取り、番号のみ）。
+  codex_relation_extraction_record_ids: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.codexRelationExtractionRecordIds,
+          "codexRelationExtractionRecordIds",
+        )(
+          requireStateId(
+            a,
+            "projectId",
+            "codex_relation_extraction_record_ids",
+          ),
+        ),
+      ),
+  },
   // 年表の出来事の取り込み記録と今の出来事の比較（作者本人の作品内の読み取り、DR-SRA1-S6-9）。
   // 読み取りだけ。projectId・eventId は、履歴の id と同じ規則（requireStateId）で main が検査し、
   // 空白・制御文字・lone surrogate・256 バイト超を Native へ渡す前に拒む。
@@ -11254,6 +11324,17 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           requireStateId(a, "projectId", "chronicle_event_record_comparison"),
           requireStateId(a, "eventId", "chronicle_event_record_comparison"),
         ),
+      ),
+  },
+  // 年表の AI 抽出を通って取り込まれた出来事の一覧（監査 ZIP 用の作者本人の読み取り）。読み取りだけ。
+  chronicle_ai_event_list: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.chronicleAiEventList,
+          "chronicleAiEventList",
+        )(requireStateId(a, "projectId", "chronicle_ai_event_list")),
       ),
   },
   author_declaration_summary: {
@@ -12060,6 +12141,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
       return null;
     },
   },
+  // 画面専用の scope: snippets_ui は言及を含む断片を検索し、all_ui は all の断片だけを同じ扱いにする。
   fts_search: {
     run: async (b, a) =>
       parseWire(
@@ -12387,6 +12469,20 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         await callPublicationEntry1(
           requireNapiMethod(b, b.nir1ChangeReviewRead, "nir1ChangeReviewRead"),
           requireNir1ChangeReviewReadRequest(a),
+          callerIdentityWire(a),
+        ),
+      ),
+  },
+  nir1_entity_relation_bulk_review_list: {
+    run: async (b, a) =>
+      parseWire(
+        await callPublicationEntry1(
+          requireNapiMethod(
+            b,
+            b.nir1EntityRelationBulkReviewList,
+            "nir1EntityRelationBulkReviewList",
+          ),
+          requireNir1EntityRelationBulkReviewList(a),
           callerIdentityWire(a),
         ),
       ),
@@ -13927,6 +14023,16 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         ),
       ),
   },
+  narrative_extraction_discard_unreadable_d4_proposal: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeExtractionDiscardUnreadableD4Proposal,
+          "narrativeExtractionDiscardUnreadableD4Proposal",
+        )(requireD4DiscardProposalArgs(a)),
+      ),
+  },
   narrative_extraction_append_decision: {
     run: async (b, a) =>
       parseWire(
@@ -14354,6 +14460,11 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
       if (args.effect_type === "impact_review") {
         throw new Error(
           "invalid args `effect_type` for command `start_post_effect_run`: impact_review requires start_post_effect_run_multi with source_guard",
+        );
+      }
+      if (args.source_guard !== undefined) {
+        throw new Error(
+          "invalid args `source_guard` for command `start_post_effect_run`: only multi consistency may use a source guard",
         );
       }
       const startPostEffectRun = requireNapiMethod(

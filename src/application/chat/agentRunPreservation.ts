@@ -2,6 +2,7 @@ import type {
   AgentRunInterruptedStatus,
   AgentRunResumeRequests,
   InterruptedSaveScope,
+  InterruptedUnavailableStatus,
 } from "@/../electron/shared/agentRunResumeWire";
 import { addMessage, listMessages } from "@/features/chat/chatApi";
 import { isRetryCompatibleMetadata } from "@/features/chat/chatMessageRetryCompat";
@@ -45,7 +46,12 @@ export async function preserveInterruptedRun(input: {
   canWrite: () => boolean;
   canConfirmSavedUser: () => boolean;
   refresh: () => Promise<
-    AgentRunInterruptedStatus | "none" | "unknown" | undefined
+    | AgentRunInterruptedStatus
+    | InterruptedUnavailableStatus
+    | "none"
+    | "unknown"
+    | "mastra_active"
+    | undefined
   >;
   showMessages: (
     messages: ChatMessage[] | undefined,
@@ -258,6 +264,7 @@ export async function preserveInterruptedRun(input: {
         pending &&
         canConfirmSavedUser() &&
         typeof status === "object" &&
+        "phase" in status &&
         status.runId === run.runId &&
         status.version === run.version &&
         (pending.role === "assistant" || status.userMessageComplete) &&

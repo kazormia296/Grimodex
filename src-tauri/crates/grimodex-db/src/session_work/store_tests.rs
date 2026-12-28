@@ -798,6 +798,46 @@ fn completion_link_cap_blocks_agent_and_main_but_allows_authors() {
 }
 
 #[test]
+fn list_project_plans_skips_only_the_plan_with_an_unknown_link_kind() {
+    let db = fixture();
+    add(&db, &["a"]);
+    add_tasks(&db, PROJECT, OTHER_CHAT, "readable-plan", &[new_task("b")]).unwrap();
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "PRAGMA ignore_check_constraints = ON;
+             INSERT INTO session_work_task_links(task_id, kind, ref_id) VALUES ('a', 'unknown', 'ref');
+             PRAGMA ignore_check_constraints = OFF;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    assert!(matches!(
+        read_session_plan(&db, PROJECT, CHAT),
+        Err(Error::Database(_))
+    ));
+    let readable = read_session_plan(&db, PROJECT, OTHER_CHAT)
+        .unwrap()
+        .unwrap();
+    assert_eq!(list_project_plans(&db, PROJECT).unwrap(), [readable]);
+}
+
+#[test]
+fn list_project_plans_propagates_link_query_errors() {
+    let db = fixture();
+    add(&db, &["a"]);
+    db.with_conn(|conn| {
+        conn.execute_batch("DROP TABLE session_work_task_links")?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(
+        list_project_plans(&db, PROJECT),
+        Err(Error::Database(_))
+    ));
+}
+
+#[test]
 fn unknown_stored_effects_and_outcomes_block_agent_completion() {
     let db = fixture();
     add(&db, &["effect", "outcome"]);

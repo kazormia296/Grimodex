@@ -107,8 +107,22 @@ import {
   registerDetailBodySave,
 } from "@/features/editor/centerBodyClaims";
 import { createCodexDraftBase, useCodexFieldDraft } from "./codexDraftRestore";
-import { summaryDisplay } from "@/../electron/shared/summaryDocument";
+import {
+  summaryDisplay,
+  summaryLF,
+} from "@/../electron/shared/summaryDocument";
+import {
+  isEditableSummaryDraft,
+  summaryDraftFromStored,
+  type SummaryDraft,
+} from "./summaryDraft";
 import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
+import {
+  registerEntryCopySource,
+  withoutMatchedKeys,
+  type EntryCopySource,
+  type UnsentCopyFields,
+} from "../entryCopySources";
 import type { QuiescenceProviderFlushOptions } from "@/lib/quiescenceProviders";
 import {
   openOwnSaveCapture,
@@ -122,11 +136,25 @@ function isBlankSummaryDoc(stored: CodexEntry["summary"]) {
   return Boolean(stored) && summaryDisplay(stored) === "";
 }
 
+function generatedSummaryDraft(plain: string): SummaryDraft {
+  // 応答が文書の形でも text に入れ、出典は受領時の情報だけで作る。
+  const attrs = { source: "ai", timestamp: new Date().toISOString() };
+  const marks = [{ type: "authorship", attrs }];
+  return summaryDraftFromStored(
+    JSON.stringify({
+      type: "doc",
+      content: plain.split("\n").map((text) => ({
+        type: "paragraph",
+        content: text ? [{ type: "text", text, marks }] : [],
+      })),
+    }),
+  );
+}
+
 function isDetailCompositionTarget(target: Element) {
   return (
-    target.matches(
-      '[data-testid="codex-detail-name"], [data-testid="codex-detail-summary"]',
-    ) ||
+    target.matches('[data-testid="codex-detail-name"]') ||
+    target.closest('[data-testid="codex-detail-summary"]') !== null ||
     (target.closest('[data-testid="codex-content-editor"]') !== null &&
       !target.closest("[data-codex-phase-content]"))
   );
@@ -252,7 +280,9 @@ export function CodexDetailContent({
     entry.type as CodexEntryType,
   );
   const [name, setName] = useState(entry.name);
-  const [summary, setSummary] = useState(() => summaryDisplay(entry.summary));
+  const [summary, setSummary] = useState(() =>
+    summaryDraftFromStored(entry.summary),
+  );
   const [summaryFromBlankDoc, setSummaryFromBlankDoc] = useState(() =>
     isBlankSummaryDoc(entry.summary),
   );
@@ -300,6 +330,7 @@ export function CodexDetailContent({
   const [sourceSessionTitle, setSourceSessionTitle] = useState<string | null>(
     null,
   );
+  const [summaryReloadToken, setSummaryReloadToken] = useState(0);
   const [contentReloadToken, setContentReloadToken] = useState(0);
   const [bodyReloadToken, setBodyReloadToken] = useState(0);
   const [draftTokens, setDraftTokens] = useState({ content: 0, notes: 0 });
@@ -323,6 +354,25 @@ export function CodexDetailContent({
   } | null>(null);
   const [heldReadingSurface, setHeldReadingSurface] = useState<string>();
   const summaryRef = useRef(summary);
+  const summaryReadableRef = useRef<{
+    draft: SummaryDraft;
+    readable: boolean;
+    deferred?: boolean;
+  } | null>(null);
+  const summaryGeneration = useRef(0);
+  const pendingSummaryEdit = useRef<{
+    generation: number;
+    saved?: {
+      listed: CodexEntry["summary"] | undefined;
+      selected: CodexEntry["summary"] | undefined;
+    };
+  } | null>(null);
+  // 親の離脱・項目の切替・読取専用への移行で、待機中の要求を失効させる。
+  useLayoutEffect(() => {
+    return () => {
+      summaryGeneration.current += 1;
+    };
+  }, [entry.id, entry.projectId, readOnly]);
   const loadedVersionRef = useRef(entry.version);
   const writeTailRef = useRef<Promise<void>>(Promise.resolve());
   const queuedWritesRef = useRef(0);
@@ -431,8 +481,10 @@ export function CodexDetailContent({
       loadedVersionRef.current = latest.version;
       draftBase.load(latest);
       showStructural(latest, preserveName ? { name: true } : {});
-      summaryRef.current = summaryDisplay(latest.summary);
+      summaryGeneration.current += 1;
+      summaryRef.current = summaryDraftFromStored(latest.summary);
       setSummary(summaryRef.current);
+      setSummaryReloadToken((token) => token + 1);
       setSummaryFromBlankDoc(isBlankSummaryDoc(latest.summary));
       contentRef.current =
         !latest.content || latest.content === "{}" ? "" : latest.content;
@@ -588,6 +640,12 @@ export function CodexDetailContent({
   /** 読み直しの適用で取り消す自動保存。hook は下で作るので ref 経由。 */
   const cancelTextSavesRef = useRef<() => void>(() => {});
   const hasUnsavedDraftRef = useRef<() => boolean>(() => false);
+  const copySourceRef = useRef<Required<EntryCopySource>>({
+    read: () => ({}),
+    flush: async () => {},
+    summaryEdited: () => false,
+    restoredDraft: () => false,
+  });
   const readChangedReadingDraft = useCallback(() => {
     const readingDraft = readingDraftRef.current;
     if (
@@ -621,6 +679,8 @@ export function CodexDetailContent({
 
     let cancelled = false;
     setIsReloading(true);
+    // 取得待ちの応答も手入力として読み直しを止めないよう、開始時に失効させる。
+    summaryGeneration.current += 1;
     draftBase.reloading += 1;
     const isExplicitReload =
       !shared || hasExternalEditConflictForStateKey(documentStateKey);
@@ -758,6 +818,16 @@ export function CodexDetailContent({
         const outcome = await enqueueVersionedWrite(async (baseVersion) => {
           try {
             await draftBase.assertStillBased(data);
+            // 書込み列や土台の照合を待つ間にも、概要の欄は作り直される。
+            const read = summaryReadableRef.current;
+            if (
+              data.summary !== undefined &&
+              read?.draft === data.summary &&
+              !read.readable
+            ) {
+              read.deferred = true;
+              throw new AlreadyNotifiedSaveError("Summary is not readable");
+            }
             const result = await updateText(entry.id, data, {
               baseVersion,
               ...(data.content !== undefined && timelapseDocumentRef.current
@@ -787,6 +857,35 @@ export function CodexDetailContent({
     },
     [draftBase, enqueueVersionedWrite, entry.id, entry.projectId, updateText],
   );
+
+  const shownReadingsRef = useRef(readings);
+  shownReadingsRef.current = readings;
+  // DB の行と同じになった欄は、保存待ちと未保存の印から外す。
+  const dropMatchedPending = useCallback(() => {
+    if (queuedWritesRef.current > 0) return;
+    const state = useCodexStore.getState();
+    const row =
+      state.selectedEntry?.id === entry.id
+        ? state.selectedEntry
+        : state.entries.find((item) => item.id === entry.id);
+    if (!row) return;
+    const next = withoutMatchedKeys(pendingStructuralPatchRef.current, row, {
+      name: shownNameRef.current,
+      readingsMatch:
+        serializeReadings(shownReadingsRef.current) ===
+        serializeReadings(parseReadings(row.readings)),
+    });
+    if (next === pendingStructuralPatchRef.current) return;
+    pendingStructuralPatchRef.current = next;
+    if (
+      Object.keys(next).every((key) => key === "tagsCache") &&
+      !hasUnsavedDraftRef.current()
+    ) {
+      useEditorSessionStore
+        .getState()
+        .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
+    }
+  }, [documentKey, entry.id]);
 
   const persistStructuralPatch = useCallback(
     (data: Parameters<typeof update>[1]) => {
@@ -839,9 +938,30 @@ export function CodexDetailContent({
         }
         return outcome;
       }, writesBody);
+      void write.then(dropMatchedPending, dropMatchedPending);
       return trackPendingEditorWrite(write);
     },
-    [draftBase, enqueueVersionedWrite, entry.id, markDirty, update],
+    [
+      draftBase,
+      dropMatchedPending,
+      enqueueVersionedWrite,
+      entry.id,
+      markDirty,
+      update,
+    ],
+  );
+
+  useEffect(
+    () => dropMatchedPending(),
+    [
+      dropMatchedPending,
+      entry.name,
+      entry.type,
+      entry.aliases,
+      entry.excludedAliases,
+      entry.childrenBudget,
+      entry.readings,
+    ],
   );
 
   // A store refresh for the same id is commonly caused by one field finishing
@@ -889,12 +1009,16 @@ export function CodexDetailContent({
   const summaryAutoSave = useAutoSave(
     useCallback(
       async (context?: QuiescenceProviderFlushOptions) => {
-        await persistTextPatch(
-          {
-            summary: summaryRef.current,
-          },
-          context,
-        );
+        const edit = pendingSummaryEdit.current;
+        const summary = summaryRef.current;
+        await persistTextPatch({ summary }, context);
+        if (edit?.generation !== summaryGeneration.current) return;
+        pendingSummaryEdit.current = null;
+        // 保存後の行には別の書込みも混ざり得るので、この欄が送った値だけを使う。
+        const { saved } = edit;
+        if (!saved) return;
+        if (saved.listed !== undefined) saved.listed = summary;
+        if (saved.selected !== undefined) saved.selected = summary;
       },
       [persistTextPatch],
     ),
@@ -904,9 +1028,12 @@ export function CodexDetailContent({
     schedule: scheduleSummarySave,
     cancel: cancelSummarySave,
     pause: pauseSummarySave,
-    resume: resumeSummarySave,
+    resume: resumeSummary,
     flush: flushSummarySave,
   } = summaryAutoSave;
+  const resumeSummarySave = useCallback(() => {
+    if (summaryReadableRef.current?.readable !== false) resumeSummary();
+  }, [resumeSummary]);
 
   // Auto-save: content (2 second debounce)
   const contentAutoSave = useAutoSave(
@@ -1056,6 +1183,7 @@ export function CodexDetailContent({
     reloadToken: contentReloadToken,
     flushOwnDrafts,
     loadBodyAfterCenter: async () => {
+      summaryGeneration.current += 1;
       // 遅れて保存する欄を書き切ってから読む。未保存の印は、ほかの項目の保存が
       // 着地すると消えるので当てにしない。
       const generation = editGenerationRef.current;
@@ -1111,6 +1239,7 @@ export function CodexDetailContent({
     value: summaryRef,
     canRestore: () => !readOnly,
     show: (value) => {
+      summaryGeneration.current += 1;
       setSummary(value);
       setSummaryFromBlankDoc(false);
       markDirty();
@@ -1233,13 +1362,15 @@ export function CodexDetailContent({
       // 書くと版が進み、中央の保存が拒まれる。
       const summary = summaryRef.current;
       const notes = notesRef.current;
+      const saveSummary =
+        local.has("summary") && summaryReadableRef.current?.readable !== false;
       const texted = {
-        ...(local.has("summary") && { summary }),
+        ...(saveSummary && { summary }),
         ...(local.has("notes") && { notes }),
       };
       if (Object.keys(texted).length > 0) await persistTextPatch(texted);
       // 書けた分の予約だけを捨てる（失敗した時と、待つ間の入力は予約に残る）。
-      if (local.has("summary") && summaryRef.current === summary) {
+      if (saveSummary && summaryRef.current === summary) {
         cancelSummarySave();
       }
       if (local.has("notes") && notesRef.current === notes) cancelNotesSave();
@@ -1279,6 +1410,44 @@ export function CodexDetailContent({
     cancelContentSave();
     cancelNotesSave();
   };
+  copySourceRef.current = {
+    read: () => {
+      const pending = pendingStructuralPatchRef.current;
+      const unsent: Record<string, unknown> = {};
+      for (const key of [
+        "type",
+        "name",
+        "aliases",
+        "excludedAliases",
+        "childrenBudget",
+      ] as const) {
+        if (pending[key] !== undefined) unsent[key] = pending[key];
+      }
+      const typed = nameDraftRef.current?.value.trim();
+      if (typed && typed !== savedNameRef.current) unsent.name = typed;
+      if (
+        summaryAutoSave.status() !== "clean" &&
+        !draftBase.same("summary", summaryRef.current)
+      ) {
+        unsent.summary = summaryDisplay(summaryRef.current);
+      }
+      return unsent as UnsentCopyFields;
+    },
+    flush: () => flushSummarySave({ editorStaysOpen: true }),
+    summaryEdited: () => draftBase.edited.has("summary"),
+    restoredDraft: () => draftBase.restored.has("summary"),
+  };
+  useEffect(
+    () =>
+      registerEntryCopySource(entry.id, {
+        read: () => copySourceRef.current.read(),
+        flush: () => copySourceRef.current.flush(),
+        summaryEdited: () => copySourceRef.current.summaryEdited(),
+        restoredDraft: () => copySourceRef.current.restoredDraft(),
+      }),
+    [entry.id],
+  );
+
   hasUnsavedDraftRef.current = () =>
     (
       [
@@ -1418,6 +1587,8 @@ export function CodexDetailContent({
       } catch (e) {
         console.error("[codexRename] prepare failed", e);
       }
+    } else {
+      dropMatchedPending();
     }
   };
 
@@ -1611,7 +1782,28 @@ export function CodexDetailContent({
     });
   };
 
-  const handleSummaryChange = (value: string) => {
+  const handleSummaryReadState = (draft: SummaryDraft, readable: boolean) => {
+    const previous = summaryReadableRef.current;
+    if (previous?.draft === draft && previous.readable === readable) return;
+    summaryReadableRef.current = { draft, readable };
+    if (!readable) {
+      pauseSummarySave();
+    } else if (previous?.readable === false) {
+      // 照合後に送らず止めた分にはタイマーが残っていない。
+      if (
+        previous.deferred &&
+        previous.draft === draft &&
+        summaryAutoSave.status() === "unsaved"
+      )
+        scheduleSummarySave();
+      if (!hasExternalConflict && !isReloading) resumeSummarySave();
+    }
+  };
+
+  const handleSummaryChange = (value: SummaryDraft) => {
+    summaryGeneration.current += 1;
+    pendingSummaryEdit.current = { generation: summaryGeneration.current };
+    handleSummaryReadState(value, true);
     reloadEditGenerationRef.current += 1;
     setSummary(value);
     setSummaryFromBlankDoc(false);
@@ -1619,6 +1811,53 @@ export function CodexDetailContent({
     draftBase.edited.add("summary");
     markDirty();
     scheduleSummarySave();
+  };
+
+  const prepareSummaryGeneration = (canUseEntry: () => boolean) => {
+    const generation = summaryGeneration.current;
+    // 他欄の保存でも版は進むため、一覧と選択行の概要だけを照合する。
+    const savedSummaries = () => {
+      const { entries, selectedEntry } = useCodexStore.getState();
+      const matches = (row: CodexEntry) =>
+        row.id === entry.id && row.projectId === entry.projectId;
+      return {
+        listed: entries.find(matches)?.summary,
+        selected:
+          selectedEntry && matches(selectedEntry)
+            ? selectedEntry.summary
+            : undefined,
+      };
+    };
+    const saved = savedSummaries();
+    const canSend = () => {
+      const current = savedSummaries();
+      const read = summaryReadableRef.current;
+      return (
+        generation === summaryGeneration.current &&
+        draftBase.reloading === 0 &&
+        current.listed === saved.listed &&
+        current.selected === saved.selected &&
+        !readOnly &&
+        useCodexStore.getState().previewPhaseByEntry[entry.id] == null &&
+        read?.readable === true &&
+        read.draft === summaryRef.current &&
+        isEditableSummaryDraft(read.draft) &&
+        !readComposition().isComposing &&
+        canUseEntry()
+      );
+    };
+    if (!canSend()) return null;
+    const edit = pendingSummaryEdit.current;
+    if (edit?.generation === generation) edit.saved = saved;
+    return {
+      canSend,
+      receive(generated: string) {
+        if (!canSend()) return;
+        const plain = summaryLF(generated);
+        if (summaryDisplay(summaryRef.current) === plain) return;
+        handleSummaryChange(generatedSummaryDraft(plain));
+      },
+    };
   };
 
   const handleContentChange = (
@@ -1661,7 +1900,7 @@ export function CodexDetailContent({
     icon,
   };
 
-  // 選び直す時点の欄の値を、一覧の行と同じ表示形式で照合する。
+  // 選び直す時点の欄の値を、一覧の行と同じ形にして照合する（概要は出典の印まで比べる）。
   useImperativeHandle(
     matchesDetail,
     () => (row: CodexEntry) =>
@@ -1678,7 +1917,7 @@ export function CodexDetailContent({
         },
         {
           ...row,
-          summary: summaryDisplay(row.summary),
+          summary: summaryDraftFromStored(row.summary),
           content: row.content === "{}" ? "" : row.content,
           notes: row.notes === "{}" ? "" : (row.notes ?? ""),
           readings: row.readings ?? "{}",
@@ -1836,8 +2075,11 @@ export function CodexDetailContent({
             summaryOwner={summaryOwner}
             draftContextModeRef={draftContextModeRef}
             summary={summary}
+            summaryReloadToken={summaryReloadToken}
             summaryFromBlankDoc={summaryFromBlankDoc}
             onSummaryChange={handleSummaryChange}
+            onSummaryReadState={handleSummaryReadState}
+            prepareSummaryGeneration={prepareSummaryGeneration}
             onContentChange={handleContentChange}
             onExternalSync={(content) => {
               contentRef.current = content;
@@ -1896,7 +2138,10 @@ export function CodexDetailContent({
           />
         )}
         {activeTab === "timeline" && (
-          <TimelineTab entry={draftEntry} baseSummary={summary} />
+          <TimelineTab
+            entry={draftEntry}
+            baseSummary={summaryDisplay(summary)}
+          />
         )}
         {activeTab === "foreshadow" && (
           <ForeshadowTab codexEntryId={entry.id} />

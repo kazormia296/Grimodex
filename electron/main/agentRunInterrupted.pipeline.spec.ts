@@ -23,6 +23,7 @@ import { createAgentRunRecorder } from "./agentRunRecorder.js";
 import { agentToolInputDigest } from "./agentToolInputDigest.js";
 import { registerIpcRouter } from "./ipc.js";
 import { createProfileEgressGate } from "./profileEgress.js";
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 
 const ipc = vi.hoisted(() => ({
   getWindow: vi.fn(),
@@ -315,6 +316,164 @@ async function startRun(historyCut = false) {
 }
 
 describe("実 Native と main IPC での中断回の保存と破棄", () => {
+  const invalidateCheckpoint = `UPDATE agent_runs SET checkpoint=CASE WHEN ?
+    THEN json_set(checkpoint,'$.origin.user.id','other') ELSE checkpoint || '!' END,
+    execution_owner=? WHERE run_id=? AND route='legacy'`;
+
+  // 途中の返答だけを消すこと。完成した返答は会話に残す。
+  it.each([
+    { name: "完成した返答を残す", content: "保存済みの返答", keep: true },
+    {
+      name: "再開中の返答を削除する",
+      content: "途中の返答",
+      metadata: '{"resuming":true}',
+    },
+    {
+      name: "承認待ちの返答を削除する",
+      content: "途中の返答",
+      metadata: '{"stop_reason":"approval_timeout"}',
+    },
+    { name: "空の返答を削除する", content: "" },
+    {
+      name: "起点が不正でも完成した返答を残す",
+      content: "保存済みの返答",
+      keep: true,
+      invalidOrigin: true,
+    },
+  ])(
+    "控えが不正なら依頼文を残し、$name",
+    async ({ content, metadata, keep, invalidOrigin }) => {
+      const { invoke, scope, recorder, runId, notification } = await startRun();
+      await saveUserMessage(invoke, scope.chatSessionId);
+      await saveAssistantMessage(
+        invoke,
+        scope.chatSessionId,
+        content,
+        metadata,
+      );
+      await expect(
+        invoke(AGENT_RUN_NOTIFY_COMMAND, {
+          ...notification,
+          event: "closed",
+          word: "project_switch",
+        } satisfies AgentRunNotifyRequest),
+      ).resolves.toEqual(ok({ status: "recorded" }));
+      recorder.forgetAll();
+      const db = await openSqliteInChildProcess(
+        path.join(scope.expectedWorkspacePath, "grimodex.db"),
+      );
+      try {
+        const changed = await db
+          .prepare(invalidateCheckpoint)
+          .run(invalidOrigin ? 1 : 0, randomUUID(), runId);
+        expect(changed.changes).toBe(1);
+        await expect(invoke(interruptedStatus, scope)).resolves.toMatchObject(
+          ok({
+            status: "found",
+            canDiscardUnreadable: true,
+            userMessageComplete: true,
+          }),
+        );
+        const response = await invoke(closeAfterPreserve, {
+          ...scope,
+          runId,
+          expectedVersion: 1,
+          operationId,
+        });
+        expect(response).toEqual(ok({ status: "discarded_unreadable" }));
+        expect(JSON.stringify(response)).not.toContain(userMessage.content);
+        if (content) expect(JSON.stringify(response)).not.toContain(content);
+        expect(
+          await db
+            .prepare(
+              "SELECT id, content FROM chat_messages WHERE session_id=? ORDER BY created_at",
+            )
+            .all(scope.chatSessionId),
+        ).toEqual([
+          { id: userMessage.id, content: userMessage.content },
+          ...(keep ? [{ id: assistantMessage.id, content }] : []),
+        ]);
+      } finally {
+        await db.close();
+      }
+    },
+  );
+
+  it.each(["未保存", "読取失敗", "未保存で起点が不正"])(
+    "控えが壊れ依頼文が%sなら控えと会話をそのまま保つ",
+    async (kind) => {
+      const { invoke, scope, recorder, runId, notification, native } =
+        await startRun(true);
+      if (kind === "読取失敗")
+        await saveUserMessage(invoke, scope.chatSessionId);
+      const partial = "途中の返答";
+      await saveAssistantMessage(invoke, scope.chatSessionId, partial);
+      await expect(
+        invoke(AGENT_RUN_NOTIFY_COMMAND, {
+          ...notification,
+          event: "closed",
+          word: "project_switch",
+        } satisfies AgentRunNotifyRequest),
+      ).resolves.toEqual(ok({ status: "recorded" }));
+      recorder.forgetAll();
+      const db = await openSqliteInChildProcess(
+        path.join(scope.expectedWorkspacePath, "grimodex.db"),
+      );
+      try {
+        await db
+          .prepare(invalidateCheckpoint)
+          .run(kind === "未保存で起点が不正" ? 1 : 0, randomUUID(), runId);
+        const runs = () =>
+          db
+            .prepare(
+              "SELECT status, version, checkpoint FROM agent_runs WHERE run_id=?",
+            )
+            .all(runId);
+        const messages = () =>
+          db
+            .prepare(
+              "SELECT id, content FROM chat_messages WHERE session_id=? ORDER BY created_at",
+            )
+            .all(scope.chatSessionId);
+        const before = await runs();
+        expect(before).toEqual([
+          {
+            status: "interrupted",
+            version: 1,
+            checkpoint: expect.stringContaining(userMessage.content),
+          },
+        ]);
+        const rows = await messages();
+        expect(rows).toEqual([
+          { id: earlierMessage.id, content: earlierMessage.content },
+          ...(kind === "読取失敗"
+            ? [{ id: userMessage.id, content: userMessage.content }]
+            : []),
+          { id: assistantMessage.id, content: partial },
+        ]);
+        if (kind === "読取失敗")
+          vi.spyOn(native, "agentRunReadTurnPersistence").mockRejectedValue(
+            new Error("read failed"),
+          );
+        await expect(invoke(interruptedStatus, scope)).resolves.toEqual(
+          ok({ status: "unavailable", runId, version: 1 }),
+        );
+        await expect(
+          invoke(closeAfterPreserve, {
+            ...scope,
+            runId,
+            expectedVersion: 1,
+            operationId,
+          }),
+        ).resolves.toEqual(ok({ status: "unavailable" }));
+        expect(await runs()).toEqual(before);
+        expect(await messages()).toEqual(rows);
+      } finally {
+        await db.close();
+      }
+    },
+  );
+
   it.each(["道具の途中", "質問待ち"])(
     "%s で中断した応答を会話に残して途中経過を消す",
     async (kind) => {
@@ -633,6 +792,47 @@ describe("実 Native と main IPC での中断回の保存と破棄", () => {
         savedPendingDiscard: phase === "saved_pending_discard",
         userMessageComplete: true,
       }),
+    );
+  });
+
+  it("保存した依頼文は確認後も会話に残る", async () => {
+    const { invoke, scope, runId, notification } = await startRun();
+    const { chatSessionId } = scope;
+    await saveUserMessage(invoke, chatSessionId);
+    await saveAssistantMessage(invoke, chatSessionId, "調べます。");
+    await expect(
+      invoke(AGENT_RUN_NOTIFY_COMMAND, {
+        ...notification,
+        event: "closed",
+        word: "project_switch",
+      } satisfies AgentRunNotifyRequest),
+    ).resolves.toEqual(ok({ status: "recorded" }));
+
+    await expect(invoke(interruptedStatus, scope)).resolves.toMatchObject(
+      ok({
+        status: "found",
+        runId,
+        version: 1,
+        phase: "saved_pending_discard",
+        userMessageComplete: true,
+      }),
+    );
+    await expect(
+      invoke(closeAfterPreserve, {
+        ...scope,
+        runId,
+        expectedVersion: 1,
+        operationId,
+      }),
+    ).resolves.toEqual(ok({ status: "discarded" }));
+    await expect(
+      invoke("db_execute", {
+        sql: "SELECT id, content FROM chat_messages WHERE id = ?",
+        params: [userMessage.id],
+        method: "all",
+      }),
+    ).resolves.toEqual(
+      ok({ rows: [{ id: userMessage.id, content: userMessage.content }] }),
     );
   });
 

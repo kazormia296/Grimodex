@@ -1531,6 +1531,7 @@ fn feed_writers_in(files: &[(String, String)]) -> (BTreeMap<String, usize>, BTre
 /// narrative one; the bodies now call the private `*_with_mode_*` helpers).
 /// `change_feed.rs` is the writer's own file, kept here as a fixed number so a
 /// new entry or call inside it is noticed.
+/// `narrative_extraction/repository.rs` (1): the discard of an unreadable D4 proposal appends a component metadata delete (`/proposal`), never a Scene key, so it cannot write a body-only transaction.
 const FEED_APPEND_CALLERS: [(&str, usize); 26] = [
     ("agent_writes.rs", 4),
     ("authorship_feed.rs", 1),
@@ -1549,6 +1550,7 @@ const FEED_APPEND_CALLERS: [(&str, usize); 26] = [
     ("narrative_extraction/commit.rs", 1),
     ("narrative_extraction/identity_correction_apply.rs", 1),
     ("narrative_extraction/mod.rs", 1),
+    ("narrative_extraction/repository.rs", 1),
     ("narrative_extraction/scene_body_declaration/writer.rs", 1),
     ("narrative_extraction/scene_scope.rs", 2),
     ("narrative_extraction/undo.rs", 4),

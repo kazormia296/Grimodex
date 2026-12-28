@@ -94,6 +94,10 @@ fn seed_delete_rows(db: &Database, target: &str) -> Result<()> {
                SELECT id || '-record', run_id, id, id || '-attempt', 'codex.context-record@1',
                       json_object('taskId', id, 'calls', json_array()), 'now'
                  FROM narrative_extraction_tasks;
+             INSERT INTO narrative_author_orders
+               (order_id, project_id, before_kind, before_id, after_kind, after_id, semantic_key, created_at)
+               SELECT id || '-order', id, 'scene', 's', 'event', 'e', 'same-key', 'now'
+                 FROM projects WHERE id IN ('remove', 'keep');
              INSERT INTO narrative_codex_context_texts
                (project_id, run_id, task_id, call_ordinal, item_ordinal, field_name, extraction_kind,
                 text_kind, codex_entry_id, field_text, field_digest, created_at)
@@ -189,6 +193,7 @@ fn fixture_rows(db: &Database, prefix: &str) -> Result<Vec<Vec<serde_json::Map<S
         ("narrative_extraction_tasks", "id"),
         ("narrative_extraction_attempts", "id"),
         ("narrative_extraction_artifacts", "id"),
+        ("narrative_author_orders", "project_id"),
         ("narrative_codex_context_texts", "project_id"),
         ("narrative_codex_context_clear_marks", "project_id"),
         ("narrative_change_cursors", "project_id"),
@@ -237,6 +242,14 @@ fn srd_z_project_delete_removes_only_the_target_and_preserves_trigger_sql() -> R
         let audit = db.execute("SELECT * FROM ai_audit_events", &[], "all")?;
         assert_eq!(audit.len(), 1);
         assert_general_delete_rejected(&db, "zdel-target-application")?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER require_order_cleanup BEFORE DELETE ON main.projects
+                 WHEN EXISTS (SELECT 1 FROM narrative_author_orders WHERE project_id = OLD.id)
+                 BEGIN SELECT RAISE(ABORT, 'orders must be cleared before project deletion'); END;",
+            )?;
+            Ok(())
+        })?;
 
         delete(&db, "zdel-target")?;
 

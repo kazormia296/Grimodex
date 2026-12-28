@@ -5,11 +5,7 @@ import {
   type PlotReviewDropReason,
 } from "@/features/plot-threads/extraction/plotReviewInput";
 import type { Sha256Digest } from "@/features/narrative-extraction/source/types";
-import {
-  ensurePromptsForLanguage,
-  englishPromptsPending,
-  getPromptCatalog,
-} from "@/prompts";
+import { ensurePromptsForLanguage, getPromptCatalog } from "@/prompts";
 import {
   PLOT_REVIEW_PROMPT_VERSION,
   PLOT_REVIEW_RESPONSE_VERSION,
@@ -147,8 +143,7 @@ export async function runPlotReviewExtractionCore(
   )
     return { ok: false, reason: "invalid-input" };
 
-  if (englishPromptsPending(input.language))
-    await ensurePromptsForLanguage(input.language);
+  await ensurePromptsForLanguage(input.language);
   const prompt = getPromptCatalog(
     input.language,
   ).plotThread.buildPlotReviewExtractionPrompt({
@@ -198,7 +193,11 @@ export async function runPlotReviewExtractionCore(
     input.scenes.map(({ sourceRef, sceneId }) => [sourceRef, sceneId]),
   );
   const entryIds = new Set(input.codexEntries.map(({ id }) => id));
-  const parsed = parsePlotReviewResponse(sent.body, { sources, entryIds });
+  const parsed = parsePlotReviewResponse(sent.body, {
+    sources,
+    entryIds,
+    existingThreadNames: input.existingThreadNames,
+  });
   if (!parsed.ok)
     return { ok: false, reason: "invalid-response", detail: parsed.reason };
   return {

@@ -13,6 +13,7 @@ import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { flushAllAutoSaves } from "@/hooks/useAutoSave";
+import { attachNativeMutationMetadata } from "@/lib/nativeMutationMetadata";
 import i18next from "@/lib/i18n";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { makeNodeData } from "@/test-utils/nodeFixture";
@@ -22,6 +23,7 @@ import { updatePhase, type CodexEntryPhase } from "../phaseApi";
 import { usePhaseStore } from "../phaseStore";
 import { DetailsTab } from "./DetailsTab";
 import { PhaseDialog } from "./PhaseDialog";
+import { summaryDraftFromPlain } from "./summaryDraft";
 
 vi.mock("./CodexContentEditor", () => ({ CodexContentEditor: () => null }));
 vi.mock("./DetailsSection", () => ({ DetailsSection: () => null }));
@@ -100,7 +102,7 @@ function details(summary = "Base", bodyReloadToken = 0) {
       entry={entry}
       summaryOwner={{ projectId: entry.projectId, workspace: null }}
       draftContextModeRef={{ current: entry.contextMode }}
-      summary={summary}
+      summary={summaryDraftFromPlain(summary)}
       onSummaryChange={vi.fn()}
       onContentChange={vi.fn()}
       bodyReloadToken={bodyReloadToken}
@@ -141,7 +143,7 @@ it("D1: Phase の切替と中央を閉じた後の読み直しでも平文を一
   expect(field()).toHaveValue("Q");
 });
 
-it("D2: 継承中は文書に見える Base の prop も変換しない", () => {
+it("D2: 継承中は Base の下書きに含まれる文書形の文字列をそのまま表示する", () => {
   showPhases({ ...phase, summaryOverride: null });
   render(details(jsonText));
   expect(field()).toHaveValue(jsonText);
@@ -294,7 +296,12 @@ it("D6: 平文の編集は入力をそのまま版 3 で 1 回保存し、履歴
   showPhases(phase);
   const save = vi.spyOn(usePhaseStore.getState(), "updatePhase");
   const patch = { summaryOverride: " Q " };
-  vi.mocked(updatePhase).mockResolvedValue({ ...phase, ...patch, version: 4 });
+  vi.mocked(updatePhase).mockResolvedValue(
+    attachNativeMutationMetadata(
+      { ...phase, ...patch, version: 4 },
+      { maintenanceTransactionId: "phase-update" },
+    ),
+  );
   render(details());
   expect(field()).toHaveValue("P");
   fireEvent.change(field(), { target: { value: patch.summaryOverride } });

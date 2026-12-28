@@ -330,6 +330,10 @@ fn validate_items(
         !setups.is_empty() || !payoffs.is_empty(),
         "foreshadow aggregate requires at least one setup or payoff"
     );
+    anyhow::ensure!(
+        payoffs.iter().filter(|payoff| payoff.primary).count() <= 1,
+        "NEX_FORESHADOW_PRIMARY_PAYOFF_INVALID: foreshadow aggregate has multiple primary payoffs"
+    );
 
     for setup in setups {
         anyhow::ensure!(
@@ -390,14 +394,25 @@ fn insert_children(
     payoffs: &[Payoff],
     edges: &[Edge],
     codex_entry_ids: &[String],
+    d4: bool,
 ) -> anyhow::Result<()> {
     let now = Utc::now().timestamp_millis();
     for setup in setups {
-        conn.execute(
+        // D4 proposals record their setups as AI-attributed. Other aggregate writes
+        // leave the column to its default, as master does.
+        let sql = if d4 {
+            "INSERT INTO foreshadow_setups
+                (id, foreshadow_id, scene_id, from_pos, to_pos, kind, ai_strength,
+                 ai_rationale, role, semantic_key, attribution, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'ai', ?11, ?11)"
+        } else {
             "INSERT INTO foreshadow_setups
                 (id, foreshadow_id, scene_id, from_pos, to_pos, kind, ai_strength,
                  ai_rationale, role, semantic_key, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)"
+        };
+        conn.execute(
+            sql,
             params![
                 setup.setup_id,
                 root_id,
@@ -654,6 +669,7 @@ pub(crate) fn apply_create(
     project_id: &str,
     payload: &CreatePayload,
     _now: &str,
+    d4: bool,
 ) -> anyhow::Result<Result> {
     ensure_id_available(conn, project_id, &payload.foreshadow_id)?;
     validate_items(
@@ -688,6 +704,7 @@ pub(crate) fn apply_create(
         &payload.payoffs,
         &payload.support_edges,
         &payload.codex_entry_ids,
+        d4,
     )?;
     mirror_primary_payoff(conn, &payload.foreshadow_id)?;
     Ok(Result {
@@ -704,6 +721,7 @@ pub(crate) fn apply_patch(
     project_id: &str,
     payload: &PatchPayload,
     now: &str,
+    d4: bool,
 ) -> anyhow::Result<Result> {
     ensure_version(
         conn,
@@ -711,6 +729,23 @@ pub(crate) fn apply_patch(
         &payload.foreshadow_id,
         payload.base_version,
     )?;
+    if payload.add_payoffs.iter().any(|payoff| payoff.primary) {
+        let existing_primary_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM foreshadow_payoffs
+              WHERE foreshadow_id = ?1 AND is_primary = 1",
+            params![payload.foreshadow_id],
+            |row| row.get(0),
+        )?;
+        let added_primary_count = payload
+            .add_payoffs
+            .iter()
+            .filter(|payoff| payoff.primary)
+            .count() as i64;
+        anyhow::ensure!(
+            existing_primary_count + added_primary_count <= 1,
+            "NEX_FORESHADOW_PRIMARY_PAYOFF_INVALID: foreshadow aggregate has multiple primary payoffs"
+        );
+    }
     validate_items(
         conn,
         project_id,
@@ -728,6 +763,7 @@ pub(crate) fn apply_patch(
         &payload.add_payoffs,
         &payload.add_support_edges,
         &payload.add_codex_entry_ids,
+        d4,
     )?;
 
     let (intent, mechanism): (Option<String>, Option<String>) = conn.query_row(

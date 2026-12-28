@@ -178,6 +178,27 @@ async fn every_write_tool_denies_invalid_empty_and_missing_project_policy() {
     }
 }
 
+#[test]
+fn read_policy_gate_denies_off_and_allows_on_projects() {
+    let off = make_server(
+        Some(r#"{"preset":"off","toggles":{"chat":false,"bodyWrite":false,"analysis":false}}"#),
+        true,
+        "p1",
+    );
+    assert_denied(
+        "read policy",
+        off.ensure_read_policy("p1").map(|_| CallToolResult::success(vec![])),
+        crate::server::AI_POLICY_OFF_DENIAL,
+    );
+
+    let on = make_server(
+        Some(r#"{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true}}"#),
+        true,
+        "p1",
+    );
+    assert!(on.ensure_read_policy("p1").is_ok());
+}
+
 #[tokio::test]
 async fn read_tools_remain_available_for_invalid_or_unavailable_projects() {
     for server in [

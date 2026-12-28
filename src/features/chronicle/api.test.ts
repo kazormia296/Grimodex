@@ -84,6 +84,7 @@ vi.mock("@/db/client", async () => {
       secret INTEGER NOT NULL DEFAULT 0,
       reveal_scene_id TEXT,
       author_reveal_scene_id TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL,
+      date_origin TEXT CHECK (date_origin IS NULL OR date_origin = 'app-provisional'),
       version INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL

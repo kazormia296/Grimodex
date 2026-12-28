@@ -56,6 +56,27 @@ describe("Mastra memory configuration", () => {
     ).toBeNull();
   });
 
+  it("観察に本文を渡し、考えだけの発言は渡さない", () => {
+    const om = memoryConfig("ja").options!.observationalMemory;
+    if (!om || typeof om !== "object") throw new Error("expected OM config");
+    const reason = { type: "reasoning", reasoning: "thought" };
+    const text = { type: "text", text: "reply" };
+    const messages = [
+      { content: { parts: [reason, text], reasoning: "legacy" } },
+      { content: { parts: [reason, { type: "step-start" }] } },
+      { content: { reasoning: "legacy" } },
+      { content: { content: "plain", reasoning: "legacy" } },
+    ];
+    const result = om.hooks!.beforeObservation!({ messages } as never);
+    expect(result).toEqual({
+      messages: [
+        { content: { parts: [text] } },
+        { content: { content: "plain" } },
+      ],
+    });
+    expect(messages[0]!.content.parts).toEqual([reason, text]);
+  });
+
   it("sets the active memory options explicitly", () => {
     const options = memoryConfig("ja").options!;
     expect(options.lastMessages).toBe(10);

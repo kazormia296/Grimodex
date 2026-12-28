@@ -118,7 +118,7 @@ describe("legacy が呼ぶ Native 経路の command・引数・scope（Native �
       ]);
     });
 
-    it("search_snippets（3 字以上）：scope='snippets'、limit=10", async () => {
+    it("search_snippets（3 字以上）：scope='snippets'、候補は limit=50", async () => {
       await setLegacyReadWorld(MAIN_S1);
       await run("search_snippets", { query: "老魔術師" });
       expect(legacyReadInvokeBridge.calls("fts_search")).toEqual([
@@ -128,7 +128,7 @@ describe("legacy が呼ぶ Native 経路の command・引数・scope（Native �
             projectId: "p-main",
             query: "老魔術師",
             scope: "snippets",
-            limit: 10,
+            limit: 50,
           },
         },
       ]);

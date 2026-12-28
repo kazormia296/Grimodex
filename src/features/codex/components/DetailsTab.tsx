@@ -10,7 +10,10 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { ChevronDown, ChevronRight, ExternalLink, Wand2 } from "lucide-react";
 import type { CodexEntry } from "../api";
+import { SummaryField } from "./SummaryField";
+import { isEditableSummaryDraft, type SummaryDraft } from "./summaryDraft";
 import {
+  summaryDisplay,
   summaryLF,
   summaryPlainOrNull,
 } from "@/../electron/shared/summaryDocument";
@@ -24,7 +27,10 @@ import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
-import { writtenVersionOf } from "@/features/codex/writtenVersion";
+import {
+  returnedWrittenVersionOf,
+  writtenVersionOf,
+} from "@/features/codex/writtenVersion";
 import { getPhase, type CodexEntryPhase } from "../phaseApi";
 import { PhaseCopyHint, PhaseCopyNotice } from "./PhaseCopyNotice";
 import { usePhaseCopyGate } from "./usePhaseCopyGate";
@@ -93,11 +99,17 @@ interface DetailsTabProps {
   entry: CodexEntry;
   summaryOwner: SynopsisContentOwner;
   draftContextModeRef: React.RefObject<string>;
-  /** Base の表示用の平文。 */
-  summary: string;
+  /** Base の下書き。表示の平文はこの中で作る。 */
+  summary: SummaryDraft;
+  summaryReloadToken?: number;
   /** 表示中の概要を読み出した行が空の文書だったか。 */
   summaryFromBlankDoc?: boolean;
-  onSummaryChange: (value: string) => void;
+  onSummaryChange: (value: SummaryDraft) => void;
+  onSummaryReadState?: (draft: SummaryDraft, readable: boolean) => void;
+  prepareSummaryGeneration?: (canUseEntry: () => boolean) => {
+    canSend: () => boolean;
+    receive: (generated: string) => void;
+  } | null;
   onContentChange: (
     content: string,
     timelapseDocument?: TimelapseDocumentRef,
@@ -127,9 +139,12 @@ export function DetailsTab({
   entry,
   summaryOwner,
   draftContextModeRef,
-  summary,
+  summary: summaryDraft,
+  summaryReloadToken,
   summaryFromBlankDoc,
   onSummaryChange,
+  onSummaryReadState,
+  prepareSummaryGeneration,
   onContentChange,
   onExternalSync,
   contentReloadToken = 0,
@@ -143,6 +158,8 @@ export function DetailsTab({
   onBodySaved,
 }: DetailsTabProps) {
   const { t } = useTranslation();
+  const summary = summaryDisplay(summaryDraft);
+  const readableRef = useRef(false);
   const emptyContent = !entry.content || entry.content === "{}";
   const [isGenerating, setIsGenerating] = useState(false);
   const summaryHidden = (
@@ -478,13 +495,22 @@ export function DetailsTab({
           }
           // 読み直した版は間の外の書込みを含みうる。この書込みが作った版を持つ。
           const written = writtenVersionOf(updated);
+          // 概要は、書込みの版が読み直した行と合わなければ土台を不明にする（次の照合は帯を出す）。
+          const nextBase =
+            field === "summary" &&
+            (returnedWrittenVersionOf(updated) === undefined ||
+              returnedWrittenVersionOf(updated) !== updated.version)
+              ? undefined
+              : field === "summary"
+                ? updated.summaryOverride
+                : snapshot.value;
           if (
             drafts.get(phaseId) === draft &&
             shownPhaseIdRef.current === phaseId
           ) {
-            phaseBasesRef.current[field] = snapshot.value;
+            phaseBasesRef.current[field] = nextBase;
           }
-          settlePhaseDraft(drafts, phaseId, draft, snapshot);
+          settlePhaseDraft(drafts, phaseId, draft, snapshot, nextBase);
           const documentKey: DocumentKey = {
             kind: "codex",
             id: updated.entryId,
@@ -926,11 +952,12 @@ export function DetailsTab({
       const draft = drafts.get(phaseSessionId);
       if (!draft) continue;
       delete draft.needsChoice;
-      if (
-        draft.copyChoice !== "pending" &&
-        draft.value === draft.base &&
-        !draft.retyped
-      ) {
+      const sameAsBase =
+        drafts === pendingPhaseSummariesRef.current
+          ? typeof draft.base === "string" &&
+            summaryDisplay(draft.base) === summaryLF(draft.value)
+          : draft.value === draft.base;
+      if (draft.copyChoice !== "pending" && sameAsBase && !draft.retyped) {
         drafts.delete(phaseSessionId);
       } else {
         draft.keptBase = keptBase;
@@ -1109,11 +1136,23 @@ export function DetailsTab({
     if (draft) {
       draft.value = value;
       // 打って土台へ戻した欄も、打ち直しとして数える。
-      if (value === draft.base) draft.retyped = true;
+      const sameAsBase =
+        field === "summary"
+          ? typeof draft.base === "string" &&
+            summaryDisplay(draft.base) === summaryLF(value)
+          : value === draft.base;
+      if (sameAsBase) draft.retyped = true;
     } else {
+      const base = phaseBasesRef.current[field];
+      const sameAsBase =
+        field === "summary"
+          ? typeof base === "string" &&
+            summaryDisplay(base) === summaryLF(value)
+          : value === base;
       draft = {
         value,
-        base: phaseBasesRef.current[field],
+        base,
+        ...(sameAsBase ? { retyped: true } : {}),
         copyChoice: choice ?? "notRequired",
       };
       drafts.set(phaseId, draft);
@@ -1162,15 +1201,10 @@ export function DetailsTab({
     };
   };
 
-  // Summary変更ハンドラ
-  const handleSummaryChange = (value: string) => {
-    if (isPreviewMode || summaryGate.locked) return;
-    if (isActivePhaseSummaryMode && activePhase) {
-      setPhaseSummaryLocal(value);
-      editPhase(activePhase.id, "summary", value);
-    } else {
-      onSummaryChange(value);
-    }
+  const handlePhaseSummaryChange = (value: string) => {
+    if (!isActivePhaseSummaryMode || !activePhase || summaryGate.locked) return;
+    setPhaseSummaryLocal(value);
+    editPhase(activePhase.id, "summary", value);
   };
 
   // Content変更ハンドラ
@@ -1284,7 +1318,7 @@ export function DetailsTab({
               {...summaryGate.events}
               readOnly={readOnly || summaryGate.locked}
               value={phaseSummaryLocal}
-              onChange={(e) => handleSummaryChange(e.target.value)}
+              onChange={(e) => handlePhaseSummaryChange(e.target.value)}
               rows={3}
               className="w-full resize-none rounded-md border border-input bg-background px-2 py-1.5 text-sm"
               placeholder={t("codex.detail.phaseSummaryPlaceholder")}
@@ -1296,13 +1330,18 @@ export function DetailsTab({
             )}
           </div>
         ) : (
-          <textarea
-            data-testid="codex-detail-summary"
-            value={summary}
-            onChange={(e) => handleSummaryChange(e.target.value)}
+          <SummaryField
+            testId="codex-detail-summary"
+            value={summaryDraft}
+            reloadToken={summaryReloadToken}
+            onChange={onSummaryChange}
+            onReadState={(readable) => {
+              readableRef.current = readable;
+              onSummaryReadState?.(summaryDraft, readable);
+            }}
             readOnly={readOnly || isPreviewMode}
             rows={3}
-            className="w-full resize-none rounded-md border border-input bg-background px-2 py-1.5 text-sm read-only:opacity-60"
+            ariaLabel={t("codex.detail.summaryLabel")}
             placeholder="Short description..."
           />
         )}
@@ -1324,8 +1363,15 @@ export function DetailsTab({
             <button
               type="button"
               data-testid="codex-generate-summary"
-              disabled={isGenerating}
+              disabled={isGenerating || readOnly}
               onClick={async () => {
+                if (
+                  readOnly ||
+                  !prepareSummaryGeneration ||
+                  !readableRef.current ||
+                  !isEditableSummaryDraft(summaryDraft)
+                )
+                  return;
                 // On-demand AI generation of persisted text → bodyWrite gate
                 // (same generateSynopsisFromContent primitive as scene synopsis).
                 if (blockIfPolicyOff("bodyWrite")) return;
@@ -1337,6 +1383,18 @@ export function DetailsTab({
                   )
                 )
                   return;
+                const request = prepareSummaryGeneration(() => {
+                  const state = useCodexStore.getState();
+                  return (
+                    !isEntryExclusionPending(entry.id) &&
+                    !isEntryUnverified(entry.id) &&
+                    state.completionTargets.some(
+                      (row) => row.id === entry.id,
+                    ) &&
+                    !summaryHidden(draftContextModeRef.current, state)
+                  );
+                });
+                if (!request) return;
                 setIsGenerating(true);
                 try {
                   const plainText = extractPlainText(entry.content ?? "{}");
@@ -1344,18 +1402,9 @@ export function DetailsTab({
                     entry.name,
                     plainText,
                     summaryOwner,
-                    () =>
-                      !isEntryExclusionPending(entry.id) &&
-                      !isEntryUnverified(entry.id) &&
-                      useCodexStore
-                        .getState()
-                        .completionTargets.some((row) => row.id === entry.id) &&
-                      !summaryHidden(
-                        draftContextModeRef.current,
-                        useCodexStore.getState(),
-                      ),
+                    request.canSend,
                   );
-                  onSummaryChange(generated);
+                  request.receive(generated);
                 } catch {
                   toast.error(t("codex.detail.aiSummaryFailed"));
                 } finally {

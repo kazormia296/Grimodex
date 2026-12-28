@@ -725,7 +725,7 @@ src-tauri/crates/grimodex-core/src/workspace_schema.rs:.any(|column| column.name
 src-tauri/crates/grimodex-db/src/agent_writes.rs:pub @: Option<String>,
 src-tauri/crates/grimodex-db/src/agent_writes.rs:'authorRevealSceneId', @,
 src-tauri/crates/grimodex-db/src/agent_writes.rs:let @: Option<String> = match ed["authorRevealSceneId"].as_str() {
-src-tauri/crates/grimodex-db/src/agent_writes.rs:created_at, updated_at, detail, version, @)
+src-tauri/crates/grimodex-db/src/agent_writes.rs:created_at, updated_at, detail, version, @, date_origin)
 src-tauri/crates/grimodex-db/src/agent_writes.rs:@ = excluded.@,
 src-tauri/crates/grimodex-db/src/agent_writes.rs:@,
 src-tauri/crates/grimodex-db/src/agent_writes.rs:if let Some(ref requested) = payload.@ {
@@ -749,7 +749,7 @@ src-tauri/crates/grimodex-db/src/migrate.rs:@ TEXT REFERENCES tree_nodes(id) ON 
 src-tauri/crates/grimodex-db/src/migrate.rs:"@",
 src-tauri/crates/grimodex-db/src/migrate.rs:"@",
 src-tauri/crates/grimodex-db/src/migrate.rs:conn.execute_batch("ALTER TABLE events DROP COLUMN @;")?;
-src-tauri/crates/grimodex-db/src/migrate.rs:(!(omit_author_column && table == "events" && name == "@"))
+src-tauri/crates/grimodex-db/src/migrate.rs:!(omit_author_column && table == "events" && name == "@")
 src-tauri/crates/grimodex-db/src/migrate/tests/codex_context.rs:.prepare("SELECT 1 FROM events WHERE id='evt' AND @ IS NULL")?
 src-tauri/crates/grimodex-db/src/project_snapshots.rs:"INSERT INTO events (id, project_id, title, @)
 src-tauri/crates/grimodex-db/src/project_snapshots.rs:"SELECT @ FROM events WHERE id = 'e1'",
@@ -775,6 +775,11 @@ src-tauri/crates/grimodex-mcp/src/tools/chronicle.rs:ALTER TABLE events DROP COL
 src-tauri/crates/grimodex-mcp/src/tools/chronicle.rs:INSERT INTO events (id, project_id, title, reveal_scene_id, @, created_at, updated_at)
 src-tauri/crates/grimodex-mcp/src/tools/chronicle.rs:INSERT INTO events (id, project_id, title, reveal_scene_id, @, created_at, updated_at)
 src-tauri/crates/grimodex-mcp/src/tools/chronicle.rs:INSERT INTO events (id, project_id, title, reveal_scene_id, @, created_at, updated_at)
+src-tauri/crates/grimodex-db/src/migrate/tests/author_orders.rs:let omit_author = damage.contains("@");
+src-tauri/crates/grimodex-db/src/migrate/tests/author_orders.rs:("events", "@") => !omit_author,
+src-tauri/crates/grimodex-db/src/migrate/tests/author_orders.rs:assert!(conn.prepare("SELECT 1 FROM events WHERE id='e' AND @ IS NULL")?.exists([])?);
+src-tauri/crates/grimodex-db/src/migrate/tests/author_orders.rs:"ALTER TABLE events DROP COLUMN @",
+src-tauri/crates/grimodex-db/src/migrate/tests/author_orders.rs:"ALTER TABLE events DROP COLUMN @",
 "#
     .trim()
     .replace('@', COLUMN);

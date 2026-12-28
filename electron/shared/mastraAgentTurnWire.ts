@@ -297,10 +297,12 @@ export interface MastraAgentTurnStartRequest {
    * character) and never that the project exists; Native's foreign key
    * (`ai_audit_events.project_id` references `projects`) refuses an unknown
    * project at the first append, so such a turn ends with no row and no send.
-   * `"default-project"` is not a project: Main's owner refuses it as
-   * `unsupported`.
+   * Before publication `"default-project"` is only a placeholder; after
+   * publication it identifies the workspace's default project.
    */
   readonly projectId: string;
+  /** Renderer observed this project published in the captured workspace. */
+  readonly projectLoaded: boolean;
   /**
    * The scene the author has open, or `null` for none (an empty string from
    * the renderer is read as `null`). A claim too: the form is checked, the
@@ -411,6 +413,7 @@ const START_KEYS = [
   "chatSessionId",
   "writerSessionId",
   "projectId",
+  "projectLoaded",
   "currentSceneId",
   "chatMessageId",
   "userMessageId",
@@ -459,6 +462,7 @@ export type MastraAgentTurnStartResult =
       readonly response: Readonly<Record<string, unknown>>;
       /** Present on R2-b2 results; absent on older completed answers. */
       readonly loopResult?: MastraAgentTurnLoopResult;
+      readonly memorySaved?: boolean;
     }
   | {
       readonly status: "context-window-exceeded";
@@ -549,6 +553,7 @@ export type MastraAgentTurnWireIssue =
   | "chat-session-id"
   | "writer-session-id"
   | "project-id"
+  | "project-loaded"
   | "current-scene-id"
   | "chat-message-id"
   | "user-message-id"
@@ -894,12 +899,11 @@ function parseMessages(
 
 /**
  * Checks a start request: exact keys, a UUID turn ID, trimmed session IDs,
- * the scope fields (`projectId`, `currentSceneId`, `chatMessageId`,
- * `userMessageId`), text messages, a supported route, loop values, injected
- * IDs and declared M4 tool names. The returned value is the same object,
- * except that an empty
- * `currentSceneId` is read as `null` (a shallow copy with that one field
- * changed). Nothing else is copied or rewritten.
+ * the scope fields (`projectId`, boolean `projectLoaded`, `currentSceneId`,
+ * `chatMessageId`, `userMessageId`), text messages, a supported route, loop
+ * values, injected IDs and declared M4 tool names. The returned value is the
+ * same object, except that an empty `currentSceneId` is read as `null` (a
+ * shallow copy with that one field changed). Nothing else is rewritten.
  */
 export function parseMastraAgentTurnStartRequest(
   value: unknown,
@@ -916,6 +920,9 @@ export function parseMastraAgentTurnStartRequest(
     return fail("writer-session-id");
   }
   if (!isScopeId(entries.get("projectId"))) return fail("project-id");
+  if (typeof entries.get("projectLoaded") !== "boolean") {
+    return fail("project-loaded");
+  }
   const currentSceneId = entries.get("currentSceneId");
   // An empty string is "no scene" (the chat store's `activeSceneId` can be
   // empty); only a non-empty value is checked as an ID.
@@ -1675,16 +1682,17 @@ export function parseMastraAgentTurnStartResult(
     const loopResult = hasLoopResult
       ? parseMastraAgentTurnLoopResult(entries.get("loopResult"))
       : null;
-    return (hasLoopResult
-      ? loopResult !== null &&
-        sameKeys(entries, [
-          "status",
-          "turnId",
-          "executionId",
-          "response",
-          "loopResult",
-        ])
-      : sameKeys(entries, ["status", "turnId", "executionId", "response"])) &&
+    const hasMemorySaved = entries.has("memorySaved");
+    return (!hasLoopResult || loopResult !== null) &&
+      (!hasMemorySaved || typeof entries.get("memorySaved") === "boolean") &&
+      sameKeys(entries, [
+        "status",
+        "turnId",
+        "executionId",
+        "response",
+        ...(hasLoopResult ? ["loopResult"] : []),
+        ...(hasMemorySaved ? ["memorySaved"] : []),
+      ]) &&
       isMastraAgentTurnId(entries.get("turnId")) &&
       isTrimmedId(entries.get("executionId")) &&
       plainEntries(response) !== null

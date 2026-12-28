@@ -33,6 +33,7 @@ function queryResult<T>(
 vi.mock("@/lib/tauri", () => ({ invoke: mocks.invoke }));
 vi.mock("@/application/project/currentProjectAuthority", () => ({
   getCurrentProjectId: () => mocks.currentProjectId,
+  subscribeCurrentProjectChange: () => () => false,
 }));
 vi.mock("@/db/client", () => ({
   db: {

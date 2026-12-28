@@ -102,8 +102,9 @@ it("送信の入口はまだ道を指定せず、起動時の参照は型だけ"
   }
   for (let i = 0; i < files.length; i += 32)
     await Promise.all(files.slice(i, i + 32).map(scan));
-  expect(valueImports).toEqual([
+  expect(valueImports.sort()).toEqual([
     "application/composition/chatContextPreparationComposition.ts",
+    "features/codex/connections/connectionsChatBridge.ts",
   ]);
   expect(callers).toEqual([]);
 }, 180_000);

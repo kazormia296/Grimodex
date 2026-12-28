@@ -1,0 +1,1866 @@
+[
+  {
+    "provider": "ollama",
+    "scene": "single",
+    "shape": "plain",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "ollama",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        }
+      },
+      {
+        "provider": "ollama",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "ollama",
+    "scene": "single",
+    "shape": "thinking",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "ollama",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      {
+        "provider": "ollama",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "ollama",
+    "scene": "single",
+    "shape": "output-limit",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "ollama",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "requestMaxOutputTokens": 123
+      },
+      {
+        "provider": "ollama",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "ollama",
+    "scene": "single",
+    "shape": "ollama-endpoint",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "ollama",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": "http://127.0.0.1:11434",
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        }
+      },
+      {
+        "provider": "ollama",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "ollama",
+    "scene": "single",
+    "shape": "ab-override",
+    "status": "not-applicable"
+  },
+  {
+    "provider": "ollama",
+    "scene": "chat-sequential",
+    "shape": "plain",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "ollama",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "streamId": "fixture-execution"
+      },
+      {
+        "provider": "ollama",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "ollama",
+    "scene": "chat-sequential",
+    "shape": "thinking",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "ollama",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "streamId": "fixture-execution",
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      {
+        "provider": "ollama",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "ollama",
+    "scene": "chat-sequential",
+    "shape": "output-limit",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "ollama",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "streamId": "fixture-execution",
+        "requestMaxOutputTokens": 123
+      },
+      {
+        "provider": "ollama",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "ollama",
+    "scene": "chat-sequential",
+    "shape": "ollama-endpoint",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "ollama",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": "http://127.0.0.1:11434",
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "streamId": "fixture-execution"
+      },
+      {
+        "provider": "ollama",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "ollama",
+    "scene": "chat-sequential",
+    "shape": "ab-override",
+    "status": "not-applicable"
+  },
+  {
+    "provider": "ollama",
+    "scene": "inline",
+    "shape": "plain",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "ollama",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "streamId": "fixture-execution"
+      },
+      {
+        "provider": "ollama",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "ollama",
+    "scene": "inline",
+    "shape": "thinking",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "ollama",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "streamId": "fixture-execution",
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      {
+        "provider": "ollama",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "ollama",
+    "scene": "inline",
+    "shape": "output-limit",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "ollama",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "streamId": "fixture-execution",
+        "requestMaxOutputTokens": 123
+      },
+      {
+        "provider": "ollama",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "ollama",
+    "scene": "inline",
+    "shape": "ollama-endpoint",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "ollama",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": "http://127.0.0.1:11434",
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "streamId": "fixture-execution"
+      },
+      {
+        "provider": "ollama",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "ollama",
+    "scene": "inline",
+    "shape": "ab-override",
+    "status": "not-applicable"
+  },
+  {
+    "provider": "openai-compatible",
+    "scene": "single",
+    "shape": "plain",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "openai-compatible",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        }
+      },
+      {
+        "provider": "openai-compatible",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "openai-compatible",
+    "scene": "single",
+    "shape": "thinking",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "openai-compatible",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      {
+        "provider": "openai-compatible",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "openai-compatible",
+    "scene": "single",
+    "shape": "output-limit",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "openai-compatible",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "requestMaxOutputTokens": 123
+      },
+      {
+        "provider": "openai-compatible",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "openai-compatible",
+    "scene": "single",
+    "shape": "ollama-endpoint",
+    "status": "not-applicable"
+  },
+  {
+    "provider": "openai-compatible",
+    "scene": "single",
+    "shape": "ab-override",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "openai-compatible",
+        "model": "fixture-model",
+        "endpointId": "fixture-endpoint-b",
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        }
+      },
+      {
+        "provider": "openai-compatible",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "openai-compatible",
+    "scene": "chat-sequential",
+    "shape": "plain",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "openai-compatible",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "streamId": "fixture-execution"
+      },
+      {
+        "provider": "openai-compatible",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "openai-compatible",
+    "scene": "chat-sequential",
+    "shape": "thinking",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "openai-compatible",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "streamId": "fixture-execution",
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      {
+        "provider": "openai-compatible",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "openai-compatible",
+    "scene": "chat-sequential",
+    "shape": "output-limit",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "openai-compatible",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "streamId": "fixture-execution",
+        "requestMaxOutputTokens": 123
+      },
+      {
+        "provider": "openai-compatible",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "openai-compatible",
+    "scene": "chat-sequential",
+    "shape": "ollama-endpoint",
+    "status": "not-applicable"
+  },
+  {
+    "provider": "openai-compatible",
+    "scene": "chat-sequential",
+    "shape": "ab-override",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "openai-compatible",
+        "model": "fixture-model",
+        "endpointId": "fixture-endpoint-b",
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "streamId": "fixture-execution"
+      },
+      {
+        "provider": "openai-compatible",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "openai-compatible",
+    "scene": "inline",
+    "shape": "plain",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "openai-compatible",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "streamId": "fixture-execution"
+      },
+      {
+        "provider": "openai-compatible",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "openai-compatible",
+    "scene": "inline",
+    "shape": "thinking",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "openai-compatible",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "streamId": "fixture-execution",
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      {
+        "provider": "openai-compatible",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "openai-compatible",
+    "scene": "inline",
+    "shape": "output-limit",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "openai-compatible",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "streamId": "fixture-execution",
+        "requestMaxOutputTokens": 123
+      },
+      {
+        "provider": "openai-compatible",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "openai-compatible",
+    "scene": "inline",
+    "shape": "ollama-endpoint",
+    "status": "not-applicable"
+  },
+  {
+    "provider": "openai-compatible",
+    "scene": "inline",
+    "shape": "ab-override",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "openai-compatible",
+        "model": "fixture-model",
+        "endpointId": "fixture-endpoint-b",
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "streamId": "fixture-execution"
+      },
+      {
+        "provider": "openai-compatible",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "sakana",
+    "scene": "single",
+    "shape": "plain",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "sakana",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        }
+      },
+      {
+        "provider": "sakana",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "sakana",
+    "scene": "single",
+    "shape": "thinking",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "sakana",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      {
+        "provider": "sakana",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "sakana",
+    "scene": "single",
+    "shape": "output-limit",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "sakana",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "requestMaxOutputTokens": 123
+      },
+      {
+        "provider": "sakana",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "sakana",
+    "scene": "single",
+    "shape": "ollama-endpoint",
+    "status": "not-applicable"
+  },
+  {
+    "provider": "sakana",
+    "scene": "single",
+    "shape": "ab-override",
+    "status": "not-applicable"
+  },
+  {
+    "provider": "sakana",
+    "scene": "chat-sequential",
+    "shape": "plain",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "sakana",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "streamId": "fixture-execution"
+      },
+      {
+        "provider": "sakana",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "sakana",
+    "scene": "chat-sequential",
+    "shape": "thinking",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "sakana",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "streamId": "fixture-execution",
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      {
+        "provider": "sakana",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "sakana",
+    "scene": "chat-sequential",
+    "shape": "output-limit",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "sakana",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "streamId": "fixture-execution",
+        "requestMaxOutputTokens": 123
+      },
+      {
+        "provider": "sakana",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "sakana",
+    "scene": "chat-sequential",
+    "shape": "ollama-endpoint",
+    "status": "not-applicable"
+  },
+  {
+    "provider": "sakana",
+    "scene": "chat-sequential",
+    "shape": "ab-override",
+    "status": "not-applicable"
+  },
+  {
+    "provider": "sakana",
+    "scene": "inline",
+    "shape": "plain",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "sakana",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "streamId": "fixture-execution"
+      },
+      {
+        "provider": "sakana",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "sakana",
+    "scene": "inline",
+    "shape": "thinking",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "sakana",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "streamId": "fixture-execution",
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      {
+        "provider": "sakana",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "sakana",
+    "scene": "inline",
+    "shape": "output-limit",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "sakana",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "streamId": "fixture-execution",
+        "requestMaxOutputTokens": 123
+      },
+      {
+        "provider": "sakana",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "sakana",
+    "scene": "inline",
+    "shape": "ollama-endpoint",
+    "status": "not-applicable"
+  },
+  {
+    "provider": "sakana",
+    "scene": "inline",
+    "shape": "ab-override",
+    "status": "not-applicable"
+  },
+  {
+    "provider": "ai-novelist",
+    "scene": "single",
+    "shape": "plain",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "ai-novelist",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        }
+      },
+      {
+        "provider": "ai-novelist",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "ai-novelist",
+    "scene": "single",
+    "shape": "thinking",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "ai-novelist",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      {
+        "provider": "ai-novelist",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "ai-novelist",
+    "scene": "single",
+    "shape": "output-limit",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "ai-novelist",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "requestMaxOutputTokens": 123
+      },
+      {
+        "provider": "ai-novelist",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "ai-novelist",
+    "scene": "single",
+    "shape": "ollama-endpoint",
+    "status": "not-applicable"
+  },
+  {
+    "provider": "ai-novelist",
+    "scene": "single",
+    "shape": "ab-override",
+    "status": "not-applicable"
+  },
+  {
+    "provider": "ai-novelist",
+    "scene": "chat-sequential",
+    "shape": "plain",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "ai-novelist",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "streamId": "fixture-execution"
+      },
+      {
+        "provider": "ai-novelist",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "ai-novelist",
+    "scene": "chat-sequential",
+    "shape": "thinking",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "ai-novelist",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "streamId": "fixture-execution",
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      {
+        "provider": "ai-novelist",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "ai-novelist",
+    "scene": "chat-sequential",
+    "shape": "output-limit",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "ai-novelist",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "streamId": "fixture-execution",
+        "requestMaxOutputTokens": 123
+      },
+      {
+        "provider": "ai-novelist",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "ai-novelist",
+    "scene": "chat-sequential",
+    "shape": "ollama-endpoint",
+    "status": "not-applicable"
+  },
+  {
+    "provider": "ai-novelist",
+    "scene": "chat-sequential",
+    "shape": "ab-override",
+    "status": "not-applicable"
+  },
+  {
+    "provider": "ai-novelist",
+    "scene": "inline",
+    "shape": "plain",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "ai-novelist",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "streamId": "fixture-execution"
+      },
+      {
+        "provider": "ai-novelist",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "ai-novelist",
+    "scene": "inline",
+    "shape": "thinking",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "ai-novelist",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "streamId": "fixture-execution",
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      {
+        "provider": "ai-novelist",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "ai-novelist",
+    "scene": "inline",
+    "shape": "output-limit",
+    "status": "captured",
+    "nativeCall": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture prompt"
+          }
+        ],
+        "provider": "ai-novelist",
+        "model": "fixture-model",
+        "endpointId": null,
+        "expectedOllamaEndpoint": null,
+        "auditContext": {
+          "expectedWorkspacePath": "/fixture/workspace",
+          "projectId": "fixture-project",
+          "operationId": "fixture-operation",
+          "executionId": "fixture-execution",
+          "parentExecutionId": null,
+          "pathId": "fixture-path"
+        },
+        "streamId": "fixture-execution",
+        "requestMaxOutputTokens": 123
+      },
+      {
+        "provider": "ai-novelist",
+        "model": "fixture-model",
+        "openaiCompatibleEndpoints": [
+          {
+            "id": "fixture-endpoint-b",
+            "label": "B",
+            "baseUrl": "http://127.0.0.1/v1"
+          }
+        ]
+      },
+      ""
+    ]
+  },
+  {
+    "provider": "ai-novelist",
+    "scene": "inline",
+    "shape": "ollama-endpoint",
+    "status": "not-applicable"
+  },
+  {
+    "provider": "ai-novelist",
+    "scene": "inline",
+    "shape": "ab-override",
+    "status": "not-applicable"
+  }
+]

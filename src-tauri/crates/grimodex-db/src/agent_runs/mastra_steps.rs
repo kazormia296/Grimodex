@@ -169,6 +169,21 @@ impl Checkpoint {
     }
 }
 
+pub(super) fn written_message_ids(conn: &Connection, run_id: &str) -> Option<Vec<String>> {
+    Checkpoint::load(conn, run_id)
+        .ok()
+        .map(|cp| cp.written_message_ids.unwrap_or_default())
+}
+
+pub(super) fn retain_message_ids(conn: &Connection, run_id: &str, ids: Vec<String>) -> Result<()> {
+    let turn = Checkpoint::load(conn, run_id)?.turn_id;
+    Checkpoint {
+        written_message_ids: Some(ids),
+        ..Checkpoint::empty(turn)
+    }
+    .save(conn, run_id, false)
+}
+
 pub(super) fn prepare_origin<'a>(
     run: &RunStart<'a>,
     input: &Value,
@@ -201,19 +216,46 @@ pub(super) fn prepare_origin<'a>(
     Ok(move |tx: &Transaction<'_>| cp.save(tx, id, true))
 }
 
-// message_write の即時取引内。記憶の書込みは owner を持たず、会話の実行中の回だけを対象にする。
+// 新規行の照合と書込み、控えの更新は同じ即時取引内で行う。
+#[cfg(any(test, feature = "native-current-human-capture"))]
+pub(crate) fn allows_new_message(
+    conn: &Connection,
+    run_id: &str,
+    turn_id: &str,
+    owner: Option<&str>,
+    project: &str,
+    session: &str,
+) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_runs
+          WHERE run_id=?1 AND turn_id=?2 AND execution_owner=?3
+            AND project_id=?4 AND chat_session_id=?5
+            AND route='mastra' AND mastra_memory_turn=1
+            AND status='running')",
+        params![run_id, turn_id, owner, project, session],
+        |row| row.get(0),
+    )?)
+}
+
 #[cfg(any(test, feature = "native-current-human-capture"))]
 pub(crate) fn record_written_message(
     conn: &Connection,
     project: &str,
     session: &str,
     message: &str,
+    role: &str,
+    save_run: Option<&str>,
 ) -> Result<()> {
     let run: Option<String> = conn
         .query_row(
-            "SELECT run_id FROM agent_runs WHERE project_id=?1 AND chat_session_id=?2
-        AND route='mastra' AND mastra_memory_turn=1 AND status='running'",
-            params![project, session],
+            "SELECT r.run_id FROM agent_runs r WHERE r.project_id=?1 AND r.chat_session_id=?2
+        AND r.route='mastra' AND r.mastra_memory_turn=1
+        AND r.status IN ('running','waiting_user','waiting_approval','finalizing')
+        AND (r.run_id=?3 OR (?3 IS NULL AND (
+             (?4='user' AND r.origin_user_message_id=?5) OR
+             (?4='assistant' AND (r.origin_assistant_message_id=?5 OR EXISTS(
+                SELECT 1 FROM mastra_message_parts p WHERE p.run_id=r.run_id AND p.sdk_message_id=?5))))))",
+            params![project, session, save_run, role, message],
             |r| r.get(0),
         )
         .optional()?;

@@ -1,5 +1,14 @@
 import { invoke } from "@/lib/tauri";
 import type { ScanResult } from "./types";
+import { useExternalRootStore } from "./externalRootStore";
+import { parseSourceUri } from "./sourceUri";
+
+export function hasRegisteredSourceRoot(sourceUri: string): boolean {
+  const rootId = parseSourceUri(sourceUri)?.rootId;
+  return useExternalRootStore
+    .getState()
+    .roots.some((root) => root.id === rootId);
+}
 
 export async function registerMount(
   rootId: string,

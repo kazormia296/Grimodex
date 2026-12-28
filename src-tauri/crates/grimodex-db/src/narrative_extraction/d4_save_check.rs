@@ -5,12 +5,12 @@ use grimodex_core::narrative_d4::{
     validate_d4_foreshadow_review_payload, validate_d4_plot_review_payload,
     D4_REVIEW_SCHEMA_VERSION,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, types::ValueRef, Connection, OptionalExtension};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::{
-    change_feed::try_scene_canonical_text,
+    change_feed::{try_scene_canonical_text, try_scene_projection},
     consumer_identity::PROPOSAL_REVISION_CONSUMER_KIND,
     dependency_edges::find_edges_by_consumer,
     evaluator::EvidenceFreshness,
@@ -48,7 +48,16 @@ pub(super) fn is_review_envelope(envelope: &Value) -> bool {
     )
 }
 
-fn review_run(conn: &Connection, run: &str) -> Result<bool> {
+/// D4 の版の本文は JSON の object。解析できない物は読めない本文とする。
+/// 再開の一覧、破棄、承認、版の追加が、この 1 つで判定する。
+pub(super) fn readable_body(value: ValueRef<'_>) -> Option<Value> {
+    match value {
+        ValueRef::Text(bytes) => serde_json::from_slice(bytes).ok().filter(Value::is_object),
+        _ => None,
+    }
+}
+
+pub(super) fn review_run(conn: &Connection, run: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT surface_path_id = ?2 FROM narrative_extraction_runs WHERE id = ?1",
         [run, SURFACE],
@@ -119,6 +128,38 @@ pub(super) fn envelope_error(kind: &str, error: anyhow::Error) -> anyhow::Error 
     }
 }
 
+pub(super) fn check_seed_identity(conn: &Connection, run: &str, seed: &ProposalSeed) -> Result<()> {
+    if !matches!(seed.kind.as_str(), PLOT | FORESHADOW) {
+        return Ok(());
+    }
+    let domain = if seed.kind == PLOT {
+        "plot-thread"
+    } else {
+        "foreshadow"
+    };
+    let task = if seed.kind == PLOT {
+        PLOT_TASK
+    } else {
+        FORESHADOW_TASK
+    };
+    let task_id = seed
+        .reconciliation_envelope
+        .as_ref()
+        .and_then(|envelope| envelope["taskId"].as_str())
+        .filter(|task_id| !task_id.is_empty())
+        .ok_or_else(|| anyhow!(ENVELOPE))?;
+    let matches: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM narrative_extraction_runs r
+           JOIN narrative_extraction_tasks t ON t.run_id = r.id
+          WHERE r.id = ?1 AND json_extract(r.spec_json, '$.domain') = ?2
+            AND t.id = ?3 AND t.task_kind = ?4)",
+        [run, domain, task_id, task],
+        |r| r.get(0),
+    )?;
+    ensure!(matches, KEY);
+    Ok(())
+}
+
 pub(super) fn check_seed(conn: &Connection, run: &str, seed: &ProposalSeed) -> Result<()> {
     if matches!(seed.kind.as_str(), PLOT | FORESHADOW) {
         check_review(
@@ -155,14 +196,16 @@ pub(super) fn check_revision(
                 READ
             );
         }
-        let root: Option<String> = conn.query_row(
-            "SELECT json_extract(payload_json, '$.thread.threadHypothesisId')
+        let current = conn.query_row(
+            "SELECT payload_json
                FROM narrative_proposal_revisions WHERE id = ?1 AND proposal_id = ?2",
             [&input.expected_current_revision_id, &input.proposal_id],
-            |r| r.get(0),
+            |r| Ok(readable_body(r.get_ref(0)?)),
         )?;
+        let current = current.ok_or_else(|| anyhow!(PAYLOAD))?;
         ensure!(
-            root.as_deref() == input.payload_json["thread"]["threadHypothesisId"].as_str(),
+            current["thread"]["threadHypothesisId"].as_str()
+                == input.payload_json["thread"]["threadHypothesisId"].as_str(),
             "NEX_D4_SAVE_ROOT_CHANGED: threadHypothesisId"
         );
     }
@@ -259,17 +302,40 @@ fn check_review(
     }
     let mut documents = HashMap::new();
     for row in rows(e, "evidenceSet")? {
-        closed(
-            row,
-            &[
-                "evidenceRef",
-                "documentRef",
-                "quote",
-                "quoteDigest",
-                "sourceKey",
-                "revisionToken",
-            ],
-        )?;
+        ensure!(
+            row.get("fromPos").is_none() == row.get("toPos").is_none(),
+            ENVELOPE
+        );
+        if let (Some(start), Some(end)) = (row.get("fromPos"), row.get("toPos")) {
+            let start = start.as_u64().ok_or_else(|| anyhow!(ENVELOPE))?;
+            let end = end.as_u64().ok_or_else(|| anyhow!(ENVELOPE))?;
+            ensure!(start < end, ENVELOPE);
+            let key = text(row, "sourceKey")?;
+            let scene_id = key
+                .strip_prefix("project:scene:")
+                .ok_or_else(|| anyhow!(ENVELOPE))?;
+            let storage: String = conn.query_row(
+                "SELECT content FROM tree_nodes WHERE id=?1 AND project_id=(SELECT project_id FROM narrative_extraction_runs WHERE id=?2) AND node_type='scene' AND (context_mode IS NULL OR context_mode <> 'hidden')",
+                [scene_id, run],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                canonical_quote_matches(&storage, start, end, text(row, "quote")?),
+                ENVELOPE
+            );
+        }
+        let mut evidence_fields = vec![
+            "evidenceRef",
+            "documentRef",
+            "quote",
+            "quoteDigest",
+            "sourceKey",
+            "revisionToken",
+        ];
+        if row.get("fromPos").is_some() {
+            evidence_fields.extend(["fromPos", "toPos"]);
+        }
+        closed(row, &evidence_fields)?;
         let id = text(row, "evidenceRef")?;
         ensure!(
             id != "ev:stub" && basis.contains(text(row, "sourceKey")?),
@@ -304,6 +370,91 @@ fn check_review(
         }
     }
     Ok(())
+}
+
+fn canonical_quote_matches(storage: &str, start: u64, end: u64, quote: &str) -> bool {
+    let Some(projection) = try_scene_projection(storage) else {
+        return false;
+    };
+    let canonical = projection.text;
+    let mut utf16 = 0_u64;
+    let mut byte_start = None;
+    let mut byte_end = None;
+    for (byte, ch) in canonical.char_indices() {
+        if utf16 == start {
+            byte_start = Some(byte);
+        }
+        if utf16 == end {
+            byte_end = Some(byte);
+        }
+        utf16 += ch.len_utf16() as u64;
+    }
+    if utf16 == start {
+        byte_start = Some(canonical.len());
+    }
+    if utf16 == end {
+        byte_end = Some(canonical.len());
+    }
+    let (Some(a), Some(b)) = (byte_start, byte_end) else {
+        return false;
+    };
+    if a >= b {
+        return false;
+    }
+    let selected = &canonical[a..b];
+    if selected.contains('\n') || selected != quote {
+        return false;
+    }
+    projection
+        .ruby_ranges
+        .into_iter()
+        .all(|(ruby_start, ruby_end)| {
+            !(ruby_start < start && start < ruby_end || ruby_start < end && end < ruby_end)
+        })
+}
+
+#[cfg(test)]
+#[allow(clippy::items_after_test_module)]
+mod position_tests {
+    use super::canonical_quote_matches;
+    use crate::narrative_extraction::change_feed::try_scene_projection;
+
+    #[test]
+    fn utf16_positions_match_and_reject_surrogate_splits_and_paragraph_crossings() {
+        let emoji = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"a😀b"}]}]}"#;
+        assert!(canonical_quote_matches(emoji, 1, 3, "😀"));
+        assert!(!canonical_quote_matches(emoji, 2, 3, ""));
+        let paragraphs = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"one"}]},{"type":"paragraph","content":[{"type":"text","text":"two"}]}]}"#;
+        assert!(!canonical_quote_matches(paragraphs, 1, 6, "ne\ntw"));
+        let ruby = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"ruby","attrs":{"base":"漢字","reading":"かんじ"}}]}]}"#;
+        assert!(canonical_quote_matches(ruby, 0, 2, "漢字"));
+        assert!(!canonical_quote_matches(ruby, 0, 1, "漢"));
+    }
+
+    #[test]
+    fn ruby_ranges_follow_node_positions_including_empty_and_repeated_bases() {
+        let ruby = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"あ"},{"type":"ruby","attrs":{"base":"ああ","reading":""}},{"type":"text","text":"あ"},{"type":"ruby","attrs":{"base":"","reading":""}}]}]}"#;
+        let projection = try_scene_projection(ruby).expect("scene projection");
+        assert_eq!(projection.ruby_ranges, [(1, 3), (4, 4)]);
+        assert!(canonical_quote_matches(ruby, 0, 1, "あ"));
+        assert!(!canonical_quote_matches(ruby, 1, 2, "あ"));
+        assert!(canonical_quote_matches(ruby, 3, 4, "あ"));
+    }
+
+    #[test]
+    fn ruby_ranges_follow_canonical_blocks_and_inline_placeholders() {
+        let after_empty_paragraph = r#"{"type":"doc","content":[{"type":"paragraph","content":[]},{"type":"heading","content":[{"type":"mention","attrs":{"label":"M"}},{"type":"image"},{"type":"ruby","attrs":{"base":"漢字"}}]}]}"#;
+        let projection = try_scene_projection(after_empty_paragraph).expect("scene projection");
+        assert_eq!(projection.ruby_ranges, [(4, 6)]);
+        assert!(canonical_quote_matches(after_empty_paragraph, 4, 6, "漢字"));
+        assert!(!canonical_quote_matches(after_empty_paragraph, 4, 5, "漢"));
+
+        let after_special_blocks = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x"}]},{"type":"sceneBeat","content":[{"type":"ruby","attrs":{"base":"漢字"}}]},{"type":"sceneBreak"},{"type":"paragraph","content":[{"type":"ruby","attrs":{"base":"語句"}}]}]}"#;
+        let projection = try_scene_projection(after_special_blocks).expect("scene projection");
+        assert_eq!(projection.ruby_ranges, [(2, 4), (6, 8)]);
+        assert!(canonical_quote_matches(after_special_blocks, 2, 4, "漢字"));
+        assert!(canonical_quote_matches(after_special_blocks, 6, 8, "語句"));
+    }
 }
 
 fn cited_scene_digest(conn: &Connection, project: &str, id: &str) -> Result<String> {
@@ -568,16 +719,16 @@ pub(super) fn check_approval(
     if !review {
         return check_keys(false, &set, &kind, None);
     }
-    let (body, raw, digest): (String, Option<String>, Option<String>) = conn.query_row(
+    let (body, raw, digest): (Option<Value>, Option<String>, Option<String>) = conn.query_row(
         "SELECT payload_json, reconciliation_envelope_json, reconciliation_envelope_digest
            FROM narrative_proposal_revisions WHERE id = ?1 AND proposal_id = ?2",
         [&input.revision_id, &input.proposal_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((readable_body(r.get_ref(0)?), r.get(1)?, r.get(2)?)),
     )?;
+    let body = body.ok_or_else(|| anyhow!(PAYLOAD))?;
     let envelope = raw.as_deref().and_then(|s| serde_json::from_str(s).ok());
     check_keys(true, &set, &kind, envelope.as_ref())?;
     if kind == FORESHADOW {
-        let body: Value = serde_json::from_str(&body).map_err(|_| anyhow!(PAYLOAD))?;
         ensure!(
             body["links"].as_array().is_some_and(Vec::is_empty),
             "NEX_D4_LINKS_APPROVAL_UNSUPPORTED: links"

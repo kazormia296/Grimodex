@@ -108,7 +108,12 @@ type ResumeGate =
 
 interface InterruptedRunScope {
   isCurrent(): boolean;
-  isDriving(runId: string, chatSessionId: string, turnId: string): boolean;
+  isDriving(
+    runId: string,
+    chatSessionId: string,
+    turnId?: string,
+    interruptedVersion?: number,
+  ): boolean;
   needsStopReplay(runId: string, version: number): boolean;
   read(method: keyof InterruptedReadBackend, payload: unknown): Promise<string>;
   assertCloseAdmission(): void;
@@ -143,7 +148,7 @@ interface InterruptedRunScope {
   ): void;
   close(
     input: { runId: string; version: number } & (
-      | { status: "discarded" }
+      | { status: "discarded"; discardReplyOnly?: boolean }
       | { status: "cancelled"; minActivityAgeSecs?: number }
     ),
   ): Promise<"discarded" | "finished">;
@@ -201,10 +206,34 @@ interface ResponseInput extends ExecutionInput {
   responseBlocks?: readonly Readonly<Record<string, unknown>>[];
 }
 
+type StartFailure = "write_failed" | "conversation_busy" | "other";
 type StartResult =
   | { kind: "recorded"; runId: string }
   | { kind: "not_recording" }
-  | { kind: "unrecorded" };
+  | { kind: "unrecorded"; cause: StartFailure };
+
+class NativeStartError extends Error {
+  constructor(
+    code: string,
+    readonly startFailure: StartFailure,
+  ) {
+    super(code);
+  }
+}
+
+// 競合の相手は開始エラーから推測せず、送信側で未終了の行を照合する。
+function startFailure(message: unknown): StartFailure {
+  if (typeof message !== "string") return "other";
+  if (/^AGENT_RUN_UNFINISHED_SESSION_EXISTS(?:\s|$)/u.test(message))
+    return "conversation_busy";
+  if (
+    message === "database or disk is full" ||
+    message === "attempt to write a readonly database" ||
+    message === "AGENT_RUN_WRITE_FAILED"
+  )
+    return "write_failed";
+  return "other";
+}
 type ResponseResult =
   | "recorded"
   | "marked_not_resumable"
@@ -294,6 +323,7 @@ interface Operation {
   startFingerprint: string;
   assistantMessageId: string;
   ready: Promise<TrackedRun | undefined>;
+  startFailure?: StartFailure;
   run?: TrackedRun;
   resumeEndpoint?: ResumeEndpoint;
 }
@@ -542,6 +572,9 @@ export function createAgentRunRecorder({
       const code = parseAgentRunErrorCode(error) ?? "AGENT_RUN_RECORDER_FAILED";
       const logId = /^[A-Za-z0-9_-]{1,64}$/u.test(id) ? id : "invalid_id";
       logger?.warn(`${logId} ${code}`);
+      if (method === "agentRunStart" || method === "agentRunStartSuperseding") {
+        throw new NativeStartError(code, startFailure(message));
+      }
       // eslint-disable-next-line preserve-caught-error -- The Native error can contain payload data.
       throw new Error(code);
     }
@@ -1384,14 +1417,30 @@ export function createAgentRunRecorder({
       const scope = workspace;
       return {
         isCurrent: () => scope === workspace && !scope.quiescing && isEnabled(),
-        isDriving: (runId, chatSessionId, turnId) =>
-          scope.runs.has(runId) ||
-          [...scope.operations.values()].some(
+        isDriving(runId, chatSessionId, turnId, interruptedVersion) {
+          // 会話の新規送信は、元の回の再開・破棄待ちにも割り込ませない。
+          if (
+            turnId === undefined &&
+            (scope.tails.has(runId) || scope.resumeCleanup.has(runId))
+          )
+            return true;
+          // 中断の受領後も runs に残る。Native と同じ版だと確かめた時だけ除く。
+          const run = scope.runs.get(runId);
+          if (
+            run &&
+            (run.state.status !== "interrupted" ||
+              run.state.version !== interruptedVersion ||
+              run.dirty ||
+              run.pendingTransitions > 0)
+          )
+            return true;
+          return [...scope.operations.values()].some(
             ({ binding, ready }) =>
               binding.chatSessionId === chatSessionId &&
-              binding.operationId === turnId &&
+              (turnId === undefined || binding.operationId === turnId) &&
               scope.pending.has(ready),
-          ),
+          );
+        },
         needsStopReplay: (runId, version) =>
           scope.stopReplays.get(runId) === version,
         read(method, payload) {
@@ -1617,8 +1666,13 @@ export function createAgentRunRecorder({
             ? backend.agentRunDiscard
             : backend.agentRunFinishFinalizing;
           if (!write) throw new Error("AGENT_RUN_CLOSE_UNAVAILABLE");
-          const payload =
-            discard || input.minActivityAgeSecs === undefined
+          const payload = discard
+            ? {
+                runId,
+                version,
+                ...(input.discardReplyOnly ? { replyOnly: true } : {}),
+              }
+            : input.minActivityAgeSecs === undefined
               ? { runId, version }
               : {
                   runId,
@@ -1864,7 +1918,8 @@ export function createAgentRunRecorder({
     },
     async start(input) {
       const scope = workspace;
-      if (scope.quiescing) return { kind: "unrecorded" };
+      const refused = { kind: "unrecorded", cause: "other" } as const;
+      if (scope.quiescing) return refused;
       if (!isEnabled()) return { kind: "not_recording" };
       const { w0, userMessage } = input;
       let initialCheckpoint: ReturnType<typeof buildInitialAgentRunCheckpoint>;
@@ -1875,14 +1930,14 @@ export function createAgentRunRecorder({
           input.supersede !== undefined ||
           userMessage === undefined
         ) {
-          return { kind: "unrecorded" };
+          return refused;
         }
         initialCheckpoint = buildInitialAgentRunCheckpoint({
           ...input,
           w0,
           userMessage,
         });
-        if (!initialCheckpoint) return { kind: "unrecorded" };
+        if (!initialCheckpoint) return refused;
       }
       const { senderId, operationId, projectId, chatSessionId } = input;
       const fields = {
@@ -1927,30 +1982,32 @@ export function createAgentRunRecorder({
                 pending.run = run;
                 return run;
               })
-              .catch(() => undefined),
+              .catch((error: unknown) => {
+                if (error instanceof NativeStartError)
+                  pending.startFailure = error.startFailure;
+                return undefined;
+              }),
           ),
         };
         operation = pending;
         scope.operations.set(key, operation);
       }
-      if (operation.startFingerprint !== startFingerprint) {
-        return { kind: "unrecorded" };
-      }
+      if (operation.startFingerprint !== startFingerprint) return refused;
       // 開始待ちの通知は元の結果を共有し、確定済みの checkpoint 付き開始だけ再確認する。
       const replay =
         initialCheckpoint !== undefined && !scope.pending.has(operation.ready);
       const run = await operation.ready;
+      if (scope !== workspace) return refused;
+      if (!run)
+        return { kind: "unrecorded", cause: operation.startFailure ?? "other" };
       if (
-        !run ||
-        scope !== workspace ||
-        (replay &&
-          (scope.runs.get(run.state.runId) !== run ||
-            run.dirty ||
-            run.pendingTransitions > 0 ||
-            !activeStatuses.has(run.state.status)))
-      ) {
-        return { kind: "unrecorded" };
-      }
+        replay &&
+        (scope.runs.get(run.state.runId) !== run ||
+          run.dirty ||
+          run.pendingTransitions > 0 ||
+          !activeStatuses.has(run.state.status))
+      )
+        return refused;
       return { kind: "recorded", runId: run.state.runId };
     },
 
@@ -2373,6 +2430,7 @@ export function createAgentRunRecorder({
       return {
         kind: "recorded",
         runId: run.state.runId,
+        chatSessionId: run.binding.chatSessionId,
         isCurrent: () =>
           scope === workspace &&
           !scope.quiescing &&
