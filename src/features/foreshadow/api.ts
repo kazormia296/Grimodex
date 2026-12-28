@@ -11,11 +11,7 @@ import { isNoteHiddenFromAi } from "@/features/codex/context/codexVisibilityPoli
 import { summaryLineForAi } from "@/../electron/shared/summaryReadSafety";
 import { invoke } from "@/lib/tauri";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
-import {
-  englishPromptsPending,
-  ensurePromptsForLanguage,
-  getPromptCatalog,
-} from "@/prompts/index";
+import { ensurePromptsForLanguage, getPromptCatalog } from "@/prompts/index";
 import { extractJsonObject } from "@/prompts/shared/jsonContract";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
@@ -1314,7 +1310,7 @@ export async function proposePastSetups(
     // ignore
   }
   const _lang = _project?.language ?? "ja";
-  if (englishPromptsPending(_lang)) await ensurePromptsForLanguage(_lang);
+  await ensurePromptsForLanguage(_lang);
 
   const { proposalInput } = await loadPromptInputs();
   const prompt = getPromptCatalog(
@@ -1372,11 +1368,11 @@ export async function evaluateSetupStrength(
   } catch {
     // ignore
   }
-  if (englishPromptsPending(_project?.language ?? "ja"))
-    await ensurePromptsForLanguage(_project?.language ?? "ja");
+  const lang = _project?.language ?? "ja";
+  await ensurePromptsForLanguage(lang);
   const { strengthInput } = await loadPromptInputs();
   const prompt = getPromptCatalog(
-    _project?.language ?? "ja",
+    lang,
   ).foreshadow.buildEvaluateSetupStrengthPrompt(await strengthInput(req));
 
   const ovEval = resolveRoleSendOverride("foreshadow_evaluate_setup_strength");
@@ -1461,8 +1457,7 @@ export async function auditChapter(
     // ignore
   }
   const _auditLang = _auditProject?.language ?? "ja";
-  if (englishPromptsPending(_auditLang))
-    await ensurePromptsForLanguage(_auditLang);
+  await ensurePromptsForLanguage(_auditLang);
 
   const nonEmptyScenes = req.scenes.filter((s) => s.bodyText.trim().length > 0);
   if (nonEmptyScenes.length === 0) return [];
