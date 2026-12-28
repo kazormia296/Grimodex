@@ -10,7 +10,10 @@ import {
   type AgentAdapterOwnedKey,
 } from "../main/mastra/agentWire.js";
 import { M4_READ_TOOL_NAMES } from "./agentReadToolDefinitions.js";
-import { MASTRA_UI_TOOL_NAMES } from "./mastraUiToolDefinitions.js";
+import {
+  createMastraUiToolDefinitions,
+  MASTRA_UI_TOOL_NAMES,
+} from "./mastraUiToolDefinitions.js";
 import { MASTRA_AGENT_WRITE_TOOL_NAMES } from "./mastraWriteToolDefinitions.js";
 import {
   hasMastraAgentTurnForbiddenKey,
@@ -123,6 +126,7 @@ function start(overrides: Record<string, unknown> = {}) {
     chatSessionId: "session-1",
     writerSessionId: "writer-session-1",
     projectId: "project-1",
+    projectLoaded: true,
     currentSceneId: "scene-1",
     chatMessageId: "message-1",
     userMessageId: "user-1",
@@ -139,6 +143,18 @@ function start(overrides: Record<string, unknown> = {}) {
     ...overrides,
   };
 }
+
+it("Agent オフの明示は true と道具なしの組だけ受ける", () => {
+  expect(parseMastraAgentTurnStartRequest(start({ agentOff: true })).ok).toBe(
+    true,
+  );
+  for (const extra of [
+    { agentOff: "true" },
+    { agentOff: true, tools: ["list_chapters"] },
+  ]) {
+    expect(parseMastraAgentTurnStartRequest(start(extra)).ok).toBe(false);
+  }
+});
 
 function question(overrides: Record<string, unknown> = {}) {
   return {
@@ -227,6 +243,25 @@ describe("the commands and the refusal set", () => {
     ).toEqual({ status: "refused", command: "cancel", reason: "gate-closed" });
   });
 
+  it("閉じた図の定義を拒み、Mastra UI の全定義は従来の bytes のまま", () => {
+    const golden = readFileSync(
+      new URL(
+        "../../src/features/chat/agent/__fixtures__/legacyReadGolden/definitions.agent-tools.bytes.txt",
+        import.meta.url,
+      ),
+      "utf8",
+    );
+    const names = new Set<string>(MASTRA_UI_TOOL_NAMES);
+    const lines = golden
+      .trimEnd()
+      .split("\n")
+      .filter((line) => names.has(JSON.parse(line).name));
+    expect(
+      createMastraUiToolDefinitions().map((tool) => JSON.stringify(tool)),
+    ).toEqual(lines);
+    expect(issueOf(start({ tools: ["show_figure"] }))).toBe("tools");
+  });
+
   it("supports the three providers of the adapter", () => {
     expect(MASTRA_AGENT_TURN_PROVIDERS).toEqual([
       "anthropic",
@@ -309,6 +344,7 @@ describe("parseMastraAgentTurnStartRequest", () => {
       "chatSessionId",
       "writerSessionId",
       "projectId",
+      "projectLoaded",
       "currentSceneId",
       "chatMessageId",
       "userMessageId",
@@ -446,8 +482,17 @@ describe("parseMastraAgentTurnStartRequest", () => {
     }
   });
 
-  it('does not refuse "default-project" in the parser: the owner does (a form check only)', () => {
+  it('leaves "default-project" admission to the owner', () => {
     expect(issueOf(start({ projectId: "default-project" }))).toBeNull();
+    expect(
+      issueOf(start({ projectId: "default-project", projectLoaded: false })),
+    ).toBeNull();
+  });
+
+  it("requires a boolean projectLoaded without coercion", () => {
+    for (const projectLoaded of [null, undefined, 0, 1, "true", {}, []]) {
+      expect(issueOf(start({ projectLoaded }))).toBe("project-loaded");
+    }
   });
 
   it("requires a trimmed, bounded, control-free, non-empty chatMessageId", () => {
@@ -495,7 +540,7 @@ describe("parseMastraAgentTurnStartRequest", () => {
     expect(issueOf(start({ userMessageId: "user-1" }))).toBeNull();
   });
 
-  it("the start request has fourteen exact required keys", () => {
+  it("the start request has fifteen exact required keys", () => {
     const wire = readFileSync(
       new URL("./mastraAgentTurnWire.ts", import.meta.url),
       "utf8",
@@ -503,7 +548,7 @@ describe("parseMastraAgentTurnStartRequest", () => {
     const keys = /const START_KEYS = \[([^\]]*)\]/u
       .exec(wire)?.[1]
       ?.match(/"([A-Za-z]+)"/gu);
-    expect(keys).toHaveLength(14);
+    expect(keys).toHaveLength(15);
     expect(Object.keys(start()).sort()).toEqual(
       keys?.map((key) => key.slice(1, -1)).sort(),
     );
@@ -1540,6 +1585,13 @@ describe("the results", () => {
       response: { blocks: [], stopReason: "end_turn" },
     };
     expect(parseMastraAgentTurnStartResult(completed)).toBe(completed);
+    for (const memorySaved of [false, true]) {
+      const result = { ...completed, memorySaved };
+      expect(parseMastraAgentTurnStartResult(result)).toBe(result);
+    }
+    expect(
+      parseMastraAgentTurnStartResult({ ...completed, memorySaved: 1 }),
+    ).toBeNull();
     const completedWithLoop = { ...completed, loopResult: loopResult() };
     expect(parseMastraAgentTurnStartResult(completedWithLoop)).toBe(
       completedWithLoop,

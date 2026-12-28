@@ -11,6 +11,7 @@ vi.mock("./api", () => ({
 
 vi.mock("@/application/project/currentProjectAuthority", () => ({
   getCurrentProjectId: vi.fn(() => "default-project"),
+  subscribeCurrentProjectChange: () => () => false,
 }));
 
 vi.mock("sonner", () => ({

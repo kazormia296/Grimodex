@@ -49,30 +49,48 @@ function Fields({
   show: "both" | "before" | "after";
 }) {
   const { t, toolName } = context;
+  const renderFields = (items: readonly AgentApprovalFieldChange[]) =>
+    items.map(({ field, before, after }) => (
+      <Section key={field} title={t(fieldLabelKey(field, toolName))}>
+        <div className={show === "both" ? "grid grid-cols-2 gap-2" : ""}>
+          {show !== "after" && (
+            <div data-testid={`approval-before-${field}`}>
+              {show === "both" && (
+                <div className="text-xs">{t(`${KEY}.before`)}</div>
+              )}
+              <Value lines={valueLines(field, before, context)} />
+            </div>
+          )}
+          {show !== "before" && (
+            <div data-testid={`approval-after-${field}`}>
+              {show === "both" && (
+                <div className="text-xs">{t(`${KEY}.after`)}</div>
+              )}
+              <Value lines={valueLines(field, after, context)} />
+            </div>
+          )}
+        </div>
+      </Section>
+    ));
+  if (show !== "both") return renderFields(fields);
+
+  const group = (title: string, items: AgentApprovalFieldChange[]) =>
+    items.length > 0 && (
+      <section className="mt-3">
+        <h4 className="font-medium">{title}</h4>
+        {renderFields(items)}
+      </section>
+    );
   return (
     <>
-      {fields.map(({ field, before, after }) => (
-        <Section key={field} title={t(fieldLabelKey(field, toolName))}>
-          <div className={show === "both" ? "grid grid-cols-2 gap-2" : ""}>
-            {show !== "after" && (
-              <div data-testid={`approval-before-${field}`}>
-                {show === "both" && (
-                  <div className="text-xs">{t(`${KEY}.before`)}</div>
-                )}
-                <Value lines={valueLines(field, before, context)} />
-              </div>
-            )}
-            {show !== "before" && (
-              <div data-testid={`approval-after-${field}`}>
-                {show === "both" && (
-                  <div className="text-xs">{t(`${KEY}.after`)}</div>
-                )}
-                <Value lines={valueLines(field, after, context)} />
-              </div>
-            )}
-          </div>
-        </Section>
-      ))}
+      {group(
+        t(`${KEY}.owner.protected`),
+        fields.filter(({ owner }) => owner !== "ai"),
+      )}
+      {group(
+        t(`${KEY}.owner.ai`),
+        fields.filter(({ owner }) => owner === "ai"),
+      )}
     </>
   );
 }

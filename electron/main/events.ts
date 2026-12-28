@@ -11,6 +11,7 @@
  *   棚卸し済みの24チャネルをこの配線に載せる（§7.1）。
  */
 import { BrowserWindow, ipcMain } from "electron";
+import { MASTRA_CHAT_STREAM_PREFIX } from "./mastraChatStream.js";
 
 import {
   IPC,
@@ -423,6 +424,15 @@ function handleBackendEvent(
     );
   }
   if (observerOnly) return;
+  if (
+    channel.startsWith("chat:stream-") &&
+    payload &&
+    typeof payload === "object" &&
+    "streamId" in payload &&
+    typeof payload.streamId === "string" &&
+    payload.streamId.startsWith(MASTRA_CHAT_STREAM_PREFIX)
+  )
+    return;
   broadcastEvent(channel, payload);
 }
 

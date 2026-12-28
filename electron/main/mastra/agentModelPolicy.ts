@@ -1,11 +1,14 @@
 /**
  * adapter の方針（Mastra 移行 MP-2）：対象 provider、usage の会計、stopReason の写像、再試行しない固定、error。
  *
- * - 対象は Anthropic・OpenAI・OpenRouter の 3 つ（U-6）。それ以外は明示のエラーで、
- *   turn 単位で legacy に落とす判断は呼び手（MP-3 の owner）が持つ。
+ * - Agent の native 道具の回、記憶の要約・見直し、1 往復は 7 提供元。
  * - 再試行しない（GDX-POLICY-001：副作用を盲目的に再試行しない）。
  */
-import type { AgentWireResponse } from "./agentWire.js";
+import {
+  isBackgroundMemoryRole,
+  type BackgroundMemoryRole,
+} from "../../shared/mastraBackgroundConsent.js";
+import type { AgentRoute, AgentWireResponse } from "./agentWire.js";
 
 // ---- 再試行なしの固定 ------------------------------------------------------
 
@@ -99,10 +102,18 @@ export type AgentModelErrorKind =
 
 // ---- provider ------------------------------------------------------------
 
-export const AGENT_SUPPORTED_PROVIDERS = [
+/** 製品の入口と同じ既定の範囲。用途の指定がない固定経路や提供元名だけの判定に使う。 */
+const DEFAULT_AGENT_SUPPORTED_PROVIDERS = [
   "anthropic",
   "openai",
   "openrouter",
+] as const;
+export const AGENT_SUPPORTED_PROVIDERS = [
+  ...DEFAULT_AGENT_SUPPORTED_PROVIDERS,
+  "ollama",
+  "openai-compatible",
+  "sakana",
+  "ai-novelist",
 ] as const;
 export type AgentSupportedProvider = (typeof AGENT_SUPPORTED_PROVIDERS)[number];
 
@@ -112,14 +123,34 @@ export function isSupportedAgentProvider(
   return AGENT_SUPPORTED_PROVIDERS.some((name) => name === provider);
 }
 
-/** 対象外（ollama、openai-compatible、sakana、ai-novelist、cli、未解決の null）なら投げる。送信・audit の前に呼ぶ。 */
-export function assertSupportedAgentProvider(
-  provider: unknown,
-): AgentSupportedProvider {
+export type RoundTripProvider = AgentSupportedProvider;
+
+export function assertRoundTripProvider(provider: unknown): RoundTripProvider {
   if (isSupportedAgentProvider(provider)) return provider;
   throw new AgentModelError(
     "unsupported-provider",
-    `Mastra agent adapter does not support provider ${JSON.stringify(provider)}; supported: ${AGENT_SUPPORTED_PROVIDERS.join(", ")}`,
+    `Mastra round trip does not support provider ${JSON.stringify(provider)}`,
+  );
+}
+
+/** 固定経路の用途は Main が指定する。SDK の道具設定では許可範囲を広げない。 */
+export function assertSupportedAgentProvider(
+  provider: unknown,
+  turn?: Pick<AgentRoute, "resolvedToolProtocol" | "apiVariant">,
+  fixed?: { readonly memoryRole?: BackgroundMemoryRole },
+): AgentSupportedProvider {
+  const extended = fixed
+    ? isBackgroundMemoryRole(fixed.memoryRole)
+    : turn?.resolvedToolProtocol === "native";
+  const providers =
+    extended && (provider !== "ai-novelist" || turn?.apiVariant === "v1")
+      ? AGENT_SUPPORTED_PROVIDERS
+      : DEFAULT_AGENT_SUPPORTED_PROVIDERS;
+  const supported = providers.find((name) => name === provider);
+  if (supported) return supported;
+  throw new AgentModelError(
+    "unsupported-provider",
+    `Mastra agent adapter does not support provider ${JSON.stringify(provider)}; supported: ${providers.join(", ")}`,
   );
 }
 
@@ -155,7 +186,7 @@ const nonNegative = (value: number | null | undefined): number | undefined =>
  *   `prompt_tokens` に含まれるかは未確認。Rust の試験データは含む形だが、実機では確かめていない）。台帳・audit は生の値を使う。
  */
 export function wireToAgentUsage(
-  provider: AgentSupportedProvider,
+  provider: RoundTripProvider,
   response: Pick<
     AgentWireResponse,
     "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens"

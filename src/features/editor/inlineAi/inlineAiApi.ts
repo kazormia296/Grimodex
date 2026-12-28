@@ -7,7 +7,7 @@ import {
 } from "./inlineAiPhaseBody";
 import { copyInlineAiSourcesToPrompt } from "./inlineAiBodySources";
 import { sendInlineAiStream } from "./inlineAiStreamLoader";
-import { getPromptCatalog } from "@/prompts/index";
+import { getEditorPrompts } from "@/prompts/index";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import { serializePromptMessages } from "@/features/attribution/generationLogApi";
 import { resolveRoleSendOverride } from "@/features/chat/modelRouting";
@@ -19,7 +19,7 @@ export function buildSystemPrompt(
   ctx: InlineAiContext,
   lang = "ja",
 ): string {
-  return getPromptCatalog(lang).inlineAi.buildSystemPrompt(command, ctx);
+  return getEditorPrompts(lang).inlineAi.buildSystemPrompt(command, ctx);
 }
 
 export function buildUserPrompt(
@@ -27,7 +27,7 @@ export function buildUserPrompt(
   ctx: InlineAiContext,
   lang = "ja",
 ): string {
-  return getPromptCatalog(lang).inlineAi.buildUserPrompt(command, ctx);
+  return getEditorPrompts(lang).inlineAi.buildUserPrompt(command, ctx);
 }
 
 /**

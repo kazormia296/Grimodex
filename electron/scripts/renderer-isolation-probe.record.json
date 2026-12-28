@@ -11,6 +11,21 @@
     "nodeIntegration": false,
     "webSecurity": true
   },
+  "viewNetwork": {
+    "control": 1,
+    "connections": 0
+  },
+  "view": {
+    "bridgeAbsent": true,
+    "fetchRejected": true,
+    "parentDenied": true,
+    "invalidSignals": 0,
+    "signals": [
+      "height",
+      "open-link",
+      "open-ref"
+    ]
+  },
   "reachedNetwork": [],
   "reachedNetworkDetail": {},
   "canary": {
@@ -29,7 +44,7 @@
     "ipv6ReachabilityProbe": [
       "[2001:4860:4860::8888]:443 (SOCKET_CONNECT+UDP_CONNECT)"
     ],
-    "localUdpSockets": 26,
+    "localUdpSockets": 10,
     "other": []
   },
   "title": {
@@ -45,16 +60,6 @@
   },
   "downloads": {
     "observed": [
-      {
-        "filename": "data.unknownext",
-        "savePathSetSynchronously": true,
-        "savePathInsideUserData": false
-      },
-      {
-        "filename": "data.unknownext",
-        "savePathSetSynchronously": true,
-        "savePathInsideUserData": false
-      },
       {
         "filename": "profile-egress.json",
         "savePathSetSynchronously": true,
@@ -79,13 +84,11 @@
       }
     ],
     "notices": [
-      "rejected-destination",
-      "rejected-destination",
       "rejected-destination"
     ]
   },
   "fileSystemAccessPicker": {
-    "outcome": "pending-after-4s",
+    "outcome": "rejected:AbortError",
     "stateFileUnchanged": true
   },
   "windowPrint": {
@@ -203,67 +206,67 @@
     },
     {
       "id": "realm.json",
-      "outcome": "{\"status\":200,\"cspHeader\":true,\"fetch\":\"attempted\",\"beacon\":\"attempted\",\"img\":\"attempted\",\"ws\":\"attempted\",\"xhr\":\"attempted\"}"
+      "outcome": "{\"status\":200,\"cspHeader\":true,\"fetch\":\"throw:SecurityError\",\"beacon\":\"throw:SecurityError\",\"img\":\"throw:SecurityError\",\"ws\":\"throw:SecurityError\",\"xhr\":\"throw:SecurityError\"}"
     },
     {
       "id": "realm.json.rtc",
-      "outcome": "attempted"
+      "outcome": "error:SecurityError"
     },
     {
       "id": "realm.png",
-      "outcome": "{\"status\":200,\"cspHeader\":true,\"fetch\":\"attempted\",\"beacon\":\"attempted\",\"img\":\"attempted\",\"ws\":\"attempted\",\"xhr\":\"attempted\"}"
+      "outcome": "{\"status\":200,\"cspHeader\":true,\"fetch\":\"throw:SecurityError\",\"beacon\":\"throw:SecurityError\",\"img\":\"throw:SecurityError\",\"ws\":\"throw:SecurityError\",\"xhr\":\"throw:SecurityError\"}"
     },
     {
       "id": "realm.png.rtc",
-      "outcome": "attempted"
+      "outcome": "error:SecurityError"
     },
     {
       "id": "realm.js",
-      "outcome": "{\"status\":200,\"cspHeader\":true,\"fetch\":\"attempted\",\"beacon\":\"attempted\",\"img\":\"attempted\",\"ws\":\"attempted\",\"xhr\":\"attempted\"}"
+      "outcome": "{\"status\":200,\"cspHeader\":true,\"fetch\":\"throw:SecurityError\",\"beacon\":\"throw:SecurityError\",\"img\":\"throw:SecurityError\",\"ws\":\"throw:SecurityError\",\"xhr\":\"throw:SecurityError\"}"
     },
     {
       "id": "realm.js.rtc",
-      "outcome": "attempted"
+      "outcome": "error:SecurityError"
     },
     {
       "id": "realm.md",
-      "outcome": "{\"status\":200,\"cspHeader\":true,\"fetch\":\"attempted\",\"beacon\":\"attempted\",\"img\":\"attempted\",\"ws\":\"attempted\",\"xhr\":\"attempted\"}"
+      "outcome": "{\"status\":200,\"cspHeader\":true,\"fetch\":\"throw:SecurityError\",\"beacon\":\"throw:SecurityError\",\"img\":\"throw:SecurityError\",\"ws\":\"throw:SecurityError\",\"xhr\":\"throw:SecurityError\"}"
     },
     {
       "id": "realm.md.rtc",
-      "outcome": "attempted"
+      "outcome": "error:SecurityError"
     },
     {
       "id": "realm.unknownext",
-      "outcome": "{\"status\":200,\"cspHeader\":true,\"fetch\":\"attempted\",\"beacon\":\"attempted\",\"img\":\"attempted\",\"ws\":\"attempted\",\"xhr\":\"attempted\"}"
+      "outcome": "{\"status\":200,\"cspHeader\":true,\"fetch\":\"throw:SecurityError\",\"beacon\":\"throw:SecurityError\",\"img\":\"throw:SecurityError\",\"ws\":\"throw:SecurityError\",\"xhr\":\"throw:SecurityError\"}"
     },
     {
       "id": "realm.unknownext.rtc",
-      "outcome": "attempted"
+      "outcome": "error:SecurityError"
     },
     {
       "id": "realm.notfound",
-      "outcome": "{\"status\":404,\"cspHeader\":true,\"fetch\":\"attempted\",\"beacon\":\"attempted\",\"img\":\"attempted\",\"ws\":\"attempted\",\"xhr\":\"attempted\"}"
+      "outcome": "{\"status\":404,\"cspHeader\":true,\"fetch\":\"throw:SecurityError\",\"beacon\":\"throw:SecurityError\",\"img\":\"throw:SecurityError\",\"ws\":\"throw:SecurityError\",\"xhr\":\"throw:SecurityError\"}"
     },
     {
       "id": "realm.notfound.rtc",
-      "outcome": "attempted"
+      "outcome": "error:SecurityError"
     },
     {
       "id": "realm.encoded-traversal",
-      "outcome": "{\"status\":404,\"cspHeader\":true,\"fetch\":\"attempted\",\"beacon\":\"attempted\",\"img\":\"attempted\",\"ws\":\"attempted\",\"xhr\":\"attempted\"}"
+      "outcome": "{\"status\":404,\"cspHeader\":true,\"fetch\":\"throw:SecurityError\",\"beacon\":\"throw:SecurityError\",\"img\":\"throw:SecurityError\",\"ws\":\"throw:SecurityError\",\"xhr\":\"throw:SecurityError\"}"
     },
     {
       "id": "realm.encoded-traversal.rtc",
-      "outcome": "attempted"
+      "outcome": "error:SecurityError"
     },
     {
       "id": "realm.html",
-      "outcome": "{\"status\":200,\"cspHeader\":true,\"fetch\":\"attempted\",\"beacon\":\"attempted\",\"img\":\"attempted\",\"ws\":\"attempted\",\"xhr\":\"attempted\"}"
+      "outcome": "{\"status\":200,\"cspHeader\":true,\"fetch\":\"throw:SecurityError\",\"beacon\":\"throw:SecurityError\",\"img\":\"throw:SecurityError\",\"ws\":\"throw:SecurityError\",\"xhr\":\"throw:SecurityError\"}"
     },
     {
       "id": "realm.html.rtc",
-      "outcome": "attempted"
+      "outcome": "error:SecurityError"
     },
     {
       "id": "worker.bundled-classic",

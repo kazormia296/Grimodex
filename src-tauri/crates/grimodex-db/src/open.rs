@@ -1198,6 +1198,12 @@ fn open_workspace_sync_impl(
         outcome = ?wal_preparation,
         "workspace open WAL preparation completed"
     );
+    if let Err(error) = crate::domain_writes::tree_order_maintenance::repair(
+        &database,
+        &ws_path.join("grimodex.db"),
+    ) {
+        tracing::warn!("workspace tree order maintenance skipped: {error}");
+    }
     let authority = Arc::new(WorkspaceAuthority::new(
         database,
         ws_path.clone(),

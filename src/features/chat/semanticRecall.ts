@@ -25,6 +25,10 @@ import { RRF_K } from "@/../electron/shared/readDomain/features/chat/rrfK";
  *   や未 index プロジェクトでは静かに空配列へフォールバックする。
  */
 
+export type SemanticRecallHitTransform = (
+  hits: readonly SemanticSearchHit[],
+) => Promise<SemanticSearchHit[]>;
+
 export interface SemanticRecallChunk {
   sceneId: string;
   sceneTitle: string;
@@ -341,6 +345,7 @@ export async function fetchSemanticRecall(args: {
   query: string;
   excludeSceneIds: string[];
   hybrid?: boolean;
+  transformHits?: SemanticRecallHitTransform;
   reranker?: {
     mode: "shadow" | "apply";
     requestId: string;
@@ -460,6 +465,7 @@ export async function fetchSemanticRecall(args: {
     rerankerStatus = "shadow";
   }
 
+  if (args.transformHits) injectedHits = await args.transformHits(injectedHits);
   const selected = recallHitsToChunks(injectedHits, params.maxChunkChars);
   // 注入判定の可観測性: 取得モード / 生ヒット数 / sparse 件数 / 注入数 / トップスコア。
   // 閾値・融合が実データに合っているかはこの行で見る。

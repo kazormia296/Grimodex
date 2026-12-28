@@ -81,6 +81,19 @@ function fail(): never {
 }
 
 describe("approval IPC wiring", () => {
+  it("待ちの窓と作品の両方が一致する時だけ会話 ID を載せる", () => {
+    const { entry, waits, changed, send } = fixture();
+    waits.get.mockReturnValue({ ...entry, conversationId: "chat" });
+    changed(owner);
+    changed({ ...owner, senderId: 43 });
+    changed({ ...owner, projectId: "other" });
+    expect(send.mock.calls.map(([, , payload]) => payload)).toStrictEqual([
+      { ...scope, conversationId: "chat" },
+      scope,
+      { ...scope, projectId: "other" },
+    ]);
+  });
+
   it("画面用の配線には main 用の開始を含めない", () => {
     type Runs = Parameters<typeof createAgentApprovalIpcWiring>[0]["runs"];
     expectTypeOf<Runs>().not.toHaveProperty("beginFromMain");

@@ -33,7 +33,7 @@
 
 - **loop と tool**：main。送信は Rust（B′）。telemetry は `MASTRA_TELEMETRY_DISABLED=1`（厳密に `"1"`。S3 訂正 5）。
 - **ee**：`@mastra/core` の ee 由来のコードは、stub と build の検査で配布物に入れない。version を上げるたびに検査する（P10。第 11 節）。
-- **memory**：全機能（WM、OM、題名、semantic recall）。対象は agent chat の通常の会話だけ（Q2）。
+- **memory**：通常の会話は Agent のオン・オフとも対象。オフは会話の回・記録・記憶の門が開いたとき、会話単位の履歴と観察、作品単位の作者メモをオンと共有する。想起は直近 10 件、意味検索なし。現在の要約と直近の文脈は維持し、想起は system に加える。観察・振り返りは設定と同意がある場合のみ、選択した提供元で行う。
   - storage：C-1（Rust 所有の adapter。`chat_*` を物理の正本に残し、additive 列と新表 3 本）。
   - 背景の LLM：利用者が選んだ provider を Rust 経由。embedding はローカル ONNX。
   - tool の保存：名前・引数・成否・digest だけ（Q5）。
@@ -121,7 +121,7 @@
 | 開  | 開  | 全部                                                                            | MP-9〜MP-11 の journey |
 
 - engine は **turn の開始時に 1 回**決め、途中で変えない。
-  次の turn は legacy に落とす：対象外の provider（Ollama など。U-6）、添付つき（MP-3）、restricted、非 agent chat、CLI／codex-app-server、`nir1-local-*`。
+  Agent オンでの対象外の provider（Ollama など。U-6）、添付つき（MP-3）、restricted、CLI／codex-app-server、`nir1-local-*` は従来どおり対象外。Agent オフの通常 HTTP は画面の製品の門が閉なら従来どおり。開なら道具なしの回に限り、非対応・拒否・失敗時に別経路で再送しない。添付つきと既存の user 行を使う再生成は非対応。再生成は SDK の発言 ID と元の行を対応付け、置換対象を想起から除外できるまで送らない。監査は本体の `chat_agent_main` で送信ごとに 1 実行。回の記録の所有者、終端処理と削除条件はオンと同じ。
 
 ### 4.3 旗では守れないもの
 

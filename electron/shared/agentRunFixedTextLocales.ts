@@ -1,5 +1,17 @@
 import type { AgentRunFixedTexts } from "./agentRunResumeWire.js";
 
+// 再開の通信で照合する固定文の鍵は増やさない。
+export const AGENT_APPROVAL_FIXED_TEXT_LOCALES = {
+  ja: {
+    tooLarge: "変更の内容が大きすぎて表示できないため、実行していません。",
+    notOpened: "承認を開けなかったため実行していません",
+  },
+  en: {
+    tooLarge: "This change is too large to show, so nothing was changed.",
+    notOpened: "The approval could not be opened, so nothing was changed.",
+  },
+} as const;
+
 export const AGENT_RUN_FIXED_TEXT_LOCALES = {
   ja: {
     notExecuted:

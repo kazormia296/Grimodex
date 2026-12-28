@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import { shouldPersistChatTurnInRenderer } from "./chatTurnPersistence.js";
 
 describe("renderer chat persistence ownership", () => {
-  it("keeps legacy turns in the renderer and skips renderer persistence for M turns", () => {
+  it("skips renderer persistence only for a confirmed save", () => {
+    expect(shouldPersistChatTurnInRenderer(undefined)).toBe(true);
     expect(shouldPersistChatTurnInRenderer(false)).toBe(true);
     expect(shouldPersistChatTurnInRenderer(true)).toBe(false);
   });

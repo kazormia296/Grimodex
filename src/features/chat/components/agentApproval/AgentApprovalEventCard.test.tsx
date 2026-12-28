@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   AgentApprovalCard as Card,
@@ -28,12 +28,18 @@ function eventUpdateCard(): Card {
     refLabels: new Map(),
     preview: {
       status: "preview",
-      classification: "allow",
-      approvalFields: [],
-      touchedFields: [{ eventId, path: "/title" }],
+      classification: "needs-approval",
+      approvalFields: [{ eventId, path: "/title" }],
+      touchedFields: [
+        { eventId, path: "/title" },
+        { eventId, path: "/note" },
+      ],
       eventTitle: beforeTitle,
       plannedState: {
-        fields: [{ path: "/title", before: beforeTitle, after: afterTitle }],
+        fields: [
+          { path: "/title", before: beforeTitle, after: afterTitle },
+          { path: "/note", before: null, after: "A note" },
+        ],
       },
     },
   });
@@ -61,6 +67,44 @@ function api(card: Card): AgentApprovalCardApi {
 afterEach(cleanup);
 
 describe("AgentApprovalCard event update", () => {
+  it("groups updates in planned order and protects fields without an owner", async () => {
+    const card: Card = {
+      layout: "fields",
+      toolName: "update_event",
+      target: { id: eventId, label: beforeTitle },
+      fields: [
+        { field: "note", owner: "ai", before: null, after: null },
+        { field: "title", owner: "protected", before: null, after: null },
+        { field: "kind", owner: "ai", before: null, after: null },
+        { field: "precision", before: null, after: null },
+      ],
+    };
+    render(
+      <AgentApprovalCard
+        projectId="project-1"
+        interactionId="interaction-1"
+        api={api(card)}
+      />,
+    );
+    const headings = await screen.findAllByRole("heading");
+    expect(headings.map((heading) => heading.textContent)).toEqual([
+      "chat.agentApproval.owner.protected",
+      "chat.agentApproval.owner.ai",
+    ]);
+    const fields = (heading: HTMLElement) =>
+      within(heading.parentElement!)
+        .getAllByTestId(/^approval-after-/)
+        .map((element) => element.dataset.testid);
+    expect(fields(headings[0])).toEqual([
+      "approval-after-title",
+      "approval-after-precision",
+    ]);
+    expect(fields(headings[1])).toEqual([
+      "approval-after-note",
+      "approval-after-kind",
+    ]);
+  });
+
   it("shows the current and new author-written title", async () => {
     render(
       <AgentApprovalCard
@@ -74,8 +118,17 @@ describe("AgentApprovalCard event update", () => {
     expect(screen.getByTestId("approval-before-title")).toHaveTextContent(
       beforeTitle,
     );
-    expect(screen.getByTestId("approval-after-title")).toHaveTextContent(
-      afterTitle,
-    );
+    const protectedGroup = screen.getByRole("heading", {
+      name: "chat.agentApproval.owner.protected",
+    }).parentElement!;
+    const aiGroup = screen.getByRole("heading", {
+      name: "chat.agentApproval.owner.ai",
+    }).parentElement!;
+    expect(
+      within(protectedGroup).getByTestId("approval-after-title"),
+    ).toHaveTextContent(afterTitle);
+    expect(
+      within(aiGroup).getByTestId("approval-after-note"),
+    ).toHaveTextContent("A note");
   });
 });

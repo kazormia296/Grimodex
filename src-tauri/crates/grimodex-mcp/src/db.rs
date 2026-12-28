@@ -493,6 +493,17 @@ pub fn get_codex_entry_full(
     project_id: &str,
     entry_id: &str,
 ) -> Result<CodexEntryFull> {
+    // 本体と子の応答には、保存済みのキャッシュのうち同じ作品のリンクで確認できるタグだけを残す。
+    const PROJECT_TAGS: &str = "CASE WHEN e.tags_cache IS NOT NULL THEN (
+        SELECT json_group_array(json_object('name', t.name, 'color', t.color) ORDER BY t.name, t.id)
+        FROM codex_entry_tags et
+        JOIN codex_tags t ON t.id = et.tag_id AND t.project_id = e.project_id
+        WHERE et.entry_id = e.id AND EXISTS (
+            SELECT 1 FROM json_each(CASE WHEN json_valid(e.tags_cache) THEN e.tags_cache END) cached
+            WHERE cached.type = 'object' AND cached.value ->> 'name' = t.name
+              AND cached.value ->> 'color' IS t.color
+        )
+    ) END";
     let parent_visible = codex_visible_without_scene_for("parent");
     // Main entry。`e.project_id` でスコープしないと、別プロジェクトの entry_id を
     // 渡すだけでクロスプロジェクト読み取りができてしまう。ここで早期 return する
@@ -502,12 +513,13 @@ pub fn get_codex_entry_full(
             &format!(
                 "SELECT e.id, e.project_id, parent.id AS parent_id,
                         COALESCE(ct.slug, e.type) as type_slug, e.name, e.aliases,
-                        e.summary, e.tags_cache, e.context_mode, e.created_at, e.updated_at,
+                        e.summary, {PROJECT_TAGS}, e.context_mode, e.created_at, e.updated_at,
                         e.content, e.notes, e.icon, e.children_budget, e.source_chat_message_id,
                         e.version
                  FROM codex_entries e
                  LEFT JOIN codex_types ct ON ct.project_id = e.project_id AND ct.slug = e.type
-                 LEFT JOIN codex_entries parent ON parent.id = e.parent_id AND {parent_visible}
+                 LEFT JOIN codex_entries parent ON parent.id = e.parent_id
+                     AND parent.project_id = e.project_id AND {parent_visible}
                  WHERE e.id = ?1 AND e.project_id = ?2 AND {CODEX_BASE_VISIBLE}"
             ),
             params![entry_id, project_id],
@@ -589,24 +601,25 @@ pub fn get_codex_entry_full(
     let mut stmt = conn.prepare(
         "SELECT t.name FROM codex_tags t
          JOIN codex_entry_tags et ON et.tag_id = t.id
-         WHERE et.entry_id = ?1 ORDER BY t.name",
+         WHERE et.entry_id = ?1 AND t.project_id = ?2 ORDER BY t.name, t.id",
     )?;
     let tags: Vec<String> = stmt
-        .query_map(params![entry_id], |row| row.get(0))?
+        .query_map(params![entry_id, project_id], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<_>>>()
         .context("tags query failed")?;
 
     // Children
     let mut stmt = conn.prepare(&format!(
         "SELECT e.id, e.project_id, e.parent_id, COALESCE(ct.slug, e.type),
-                e.name, e.aliases, e.summary, e.tags_cache, e.context_mode,
+                e.name, e.aliases, e.summary, {PROJECT_TAGS}, e.context_mode,
                 e.created_at, e.updated_at, e.version
          FROM codex_entries e
          LEFT JOIN codex_types ct ON ct.project_id = e.project_id AND ct.slug = e.type
-         WHERE e.parent_id = ?1 AND {CODEX_VISIBLE_WITHOUT_SCENE} ORDER BY e.name"
+         WHERE e.parent_id = ?1 AND e.project_id = ?2 AND {CODEX_VISIBLE_WITHOUT_SCENE}
+         ORDER BY e.name"
     ))?;
     let children: Vec<CodexEntrySummary> = stmt
-        .query_map(params![entry_id], map_codex_summary)?
+        .query_map(params![entry_id, project_id], map_codex_summary)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .context("children query failed")?;
 
@@ -780,6 +793,10 @@ fn keep_ordinary_snippet(query: &str, title: &str, raw: &str, tags: &[String]) -
     if !raw.contains('<') {
         return true;
     }
+    // 札のある行は共有検索の可視文字で判定し、通常行の語幹一致では補わない。
+    if grimodex_db::fts::snippet_has_label(raw) {
+        return false;
+    }
     let attributes = crate::tools::snippets::snippet_mention_secrets(raw);
     if attributes.is_empty() {
         return true;
@@ -924,6 +941,7 @@ pub fn search_fts(
             project_id,
             query,
             lim,
+            false,
             false,
             Some(keep_ordinary_snippet),
         )
@@ -4611,6 +4629,164 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn get_codex_entry_full_omits_parent_from_another_project() {
+        let conn = make_simple_db();
+        conn.execute_batch(
+            "INSERT INTO codex_entries (id, project_id, parent_id) VALUES
+                ('parent', 'p2', NULL), ('child', 'p1', 'parent');",
+        )
+        .unwrap();
+
+        let child = get_codex_entry_full(&conn, "p1", "child").unwrap();
+        assert_eq!(child.summary.parent_id, None);
+    }
+
+    #[test]
+    fn get_codex_entry_full_limits_entry_and_child_tags_to_project() {
+        let conn = make_simple_db();
+        conn.execute_batch(
+            r#"INSERT INTO codex_entries (id, project_id, parent_id) VALUES
+                ('entry', 'p1', NULL), ('child', 'p1', 'entry'), ('other', 'p2', 'entry');
+               INSERT INTO codex_tags (id, project_id, name, color) VALUES
+                ('a', 'p1', 'local', 'blue'), ('b', 'p2', 'foreign', NULL);
+               INSERT INTO codex_entry_tags (entry_id, tag_id) VALUES
+                ('entry', 'a'), ('entry', 'b'), ('child', 'b'), ('other', 'b');
+               UPDATE codex_entries SET tags_cache = '[{"name":"foreign","color":null}]';
+               UPDATE codex_entries SET tags_cache =
+                '[{"name":"local","color":"blue"},{"name":"foreign","color":null}]'
+                WHERE id = 'entry';"#,
+        )
+        .unwrap();
+
+        let entry = get_codex_entry_full(&conn, "p1", "entry").unwrap();
+        assert_eq!(
+            entry.summary.tags_cache.as_deref(),
+            Some(r#"[{"name":"local","color":"blue"}]"#)
+        );
+        assert_eq!(codex_ids(&entry.children), ["child"]);
+        assert_eq!(entry.children[0].tags_cache.as_deref(), Some("[]"));
+        assert_eq!(entry.tags, ["local"]);
+
+        conn.execute_batch(
+            "DELETE FROM codex_entry_tags WHERE tag_id = 'b';
+             INSERT INTO codex_entry_tags (entry_id, tag_id) VALUES ('child', 'a');",
+        )
+        .unwrap();
+        let child = get_codex_entry_full(&conn, "p1", "child").unwrap();
+        assert_eq!(child.tags, ["local"]);
+        assert_eq!(child.summary.tags_cache.as_deref(), Some("[]"));
+    }
+
+    #[test]
+    fn get_codex_entry_full_orders_tags_by_name_then_id() {
+        let conn = make_simple_db();
+        conn.execute_batch(
+            r#"INSERT INTO codex_entries (id, project_id, tags_cache) VALUES
+                ('entry', 'p1', '[{"name":"z","color":"red"},{"name":"a","color":"green"},{"name":"a","color":"blue"}]');
+               INSERT INTO codex_tags (id, project_id, name, color) VALUES
+                ('1', 'p1', 'z', 'red'), ('3', 'p1', 'a', 'green'), ('2', 'p1', 'a', 'blue');
+               INSERT INTO codex_entry_tags (entry_id, tag_id) VALUES
+                ('entry', '1'), ('entry', '3'), ('entry', '2');"#,
+        )
+        .unwrap();
+
+        let entry = get_codex_entry_full(&conn, "p1", "entry").unwrap();
+        assert_eq!(entry.tags, ["a", "a", "z"]);
+        assert_eq!(
+            entry.summary.tags_cache.as_deref(),
+            Some(
+                r#"[{"name":"a","color":"blue"},{"name":"a","color":"green"},{"name":"z","color":"red"}]"#
+            )
+        );
+    }
+
+    #[test]
+    fn get_codex_entry_full_matches_null_tag_color() {
+        let conn = make_simple_db();
+        conn.execute_batch(
+            r#"INSERT INTO codex_entries (id, project_id, tags_cache) VALUES
+                ('entry', 'p1', '[{"name":"local","color":null}]');
+               INSERT INTO codex_tags (id, project_id, name, color) VALUES ('a', 'p1', 'local', NULL);
+               INSERT INTO codex_entry_tags (entry_id, tag_id) VALUES ('entry', 'a');"#,
+        )
+        .unwrap();
+
+        let entry = get_codex_entry_full(&conn, "p1", "entry").unwrap();
+        assert_eq!(entry.tags, ["local"]);
+        assert_eq!(
+            entry.summary.tags_cache.as_deref(),
+            Some(r#"[{"name":"local","color":null}]"#)
+        );
+    }
+
+    #[test]
+    fn get_codex_entry_full_keeps_child_tags_from_same_project() {
+        let conn = make_simple_db();
+        conn.execute_batch(
+            r#"INSERT INTO codex_entries (id, project_id, parent_id, tags_cache) VALUES
+                ('parent', 'p1', NULL, NULL), ('child', 'p1', 'parent', '[{"name":"local","color":"blue"}]');
+               INSERT INTO codex_tags (id, project_id, name, color) VALUES ('a', 'p1', 'local', 'blue');
+               INSERT INTO codex_entry_tags (entry_id, tag_id) VALUES ('child', 'a');"#,
+        )
+        .unwrap();
+
+        let parent = get_codex_entry_full(&conn, "p1", "parent").unwrap();
+        let child = get_codex_entry_full(&conn, "p1", "child").unwrap();
+        let expected = Some(r#"[{"name":"local","color":"blue"}]"#);
+        assert_eq!(parent.children[0].tags_cache.as_deref(), expected);
+        assert_eq!(child.summary.tags_cache.as_deref(), expected);
+        assert_eq!(child.tags, ["local"]);
+    }
+
+    #[test]
+    fn get_codex_entry_full_keeps_linked_tags_with_null_or_invalid_cache() {
+        let conn = make_simple_db();
+        conn.execute_batch(
+            "INSERT INTO codex_entries (id, project_id, tags_cache) VALUES
+                ('missing', 'p1', NULL), ('invalid', 'p1', '{');
+             INSERT INTO codex_tags (id, project_id, name) VALUES ('a', 'p1', 'local');
+             INSERT INTO codex_entry_tags (entry_id, tag_id) VALUES ('missing', 'a'), ('invalid', 'a');",
+        )
+        .unwrap();
+
+        for (id, expected) in [("missing", None), ("invalid", Some("[]"))] {
+            let entry = get_codex_entry_full(&conn, "p1", id).unwrap();
+            assert_eq!(entry.summary.tags_cache.as_deref(), expected);
+            assert_eq!(entry.tags, ["local"]);
+        }
+    }
+
+    #[test]
+    fn test_get_codex_entry_full_scopes_children_to_project() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel A");
+        insert_project(&conn, "p2", "Novel B");
+        insert_codex_entry(&conn, "e1", "p1", "Alice", "character");
+        conn.execute(
+            "INSERT INTO codex_entries (id, project_id, parent_id, name) VALUES
+             ('e2', 'p1', 'e1', 'Bob'), ('e3', 'p2', 'e1', 'Carol')",
+            [],
+        )
+        .unwrap();
+
+        let entry = get_codex_entry_full(&conn, "p1", "e1").unwrap();
+        assert_eq!(codex_ids(&entry.children), ["e2"]);
+    }
+
+    #[test]
+    fn test_get_codex_entry_full_scopes_tags_to_project() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel A");
+        insert_project(&conn, "p2", "Novel B");
+        insert_codex_entry(&conn, "e1", "p1", "Alice", "character");
+        link_tag(&conn, "p1", "e1", "main");
+        link_tag(&conn, "p2", "e1", "guest");
+
+        let entry = get_codex_entry_full(&conn, "p1", "e1").unwrap();
+        assert_eq!(entry.tags, ["main"]);
+    }
+
+    #[test]
     fn test_get_codex_entry_full_filters_details_by_include_in_context() {
         // チャット注入・アプリ内 Agent ツール (toolExecutors) と同じく
         // include_in_context=1 の detail のみ返す（外部 MCP だけ全件返す非対称の解消）
@@ -5206,11 +5382,37 @@ pub(crate) mod tests {
         let conn = make_simple_db();
         insert_project(&conn, "p1", "Novel");
         conn.execute_batch("CREATE VIRTUAL TABLE snippets_fts USING fts5(title, content, tags_cache, tokenize='trigram')").unwrap();
-        let cases: Vec<(String, String, String, bool)> = serde_json::from_str(include_str!(
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Cases {
+            mentions: Vec<(String, String, String, bool)>,
+            semantic_links: Vec<(String, String, bool)>,
+            semantic_links_rust: Vec<(String, String, bool)>,
+        }
+        let cases: Cases = serde_json::from_str(include_str!(
             "../../../../electron/shared/readDomain/core/snippetSearchCases.json"
         ))
         .unwrap();
-        for (label, query, visible, matches) in cases {
+        for (query, text, matches) in cases
+            .semantic_links
+            .into_iter()
+            .chain(cases.semantic_links_rust)
+        {
+            conn.execute_batch("DELETE FROM snippets; DELETE FROM snippets_fts")
+                .unwrap();
+            let body = format!(
+                r#"<p><span data-codex-semantic-link="" data-codex-entry-label="旧名札">{text}</span></p>"#
+            );
+            conn.execute(
+                "INSERT INTO snippets (id, project_id, title, content) VALUES ('link', 'p1', '題', ?1)",
+                [body],
+            )
+            .unwrap();
+            conn.execute_batch("INSERT INTO snippets_fts(rowid, title, content, tags_cache) SELECT rowid, title, content, tags_cache FROM snippets").unwrap();
+            let hits = search_fts(&conn, "p1", &query, "snippets", 50).unwrap();
+            assert_eq!(hits.len(), usize::from(matches), "{query}: {text}");
+        }
+        for (label, query, visible, matches) in cases.mentions {
             conn.execute_batch("DELETE FROM snippets; DELETE FROM snippets_fts")
                 .unwrap();
             let span = format!(
@@ -5283,6 +5485,47 @@ pub(crate) mod tests {
                     .collect::<Vec<_>>();
                 assert_eq!(ids, ["a", "b"][..limit.min(2) as usize]);
             }
+        }
+    }
+
+    #[test]
+    fn search_snippets_ignores_label_values_before_limit() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        conn.execute_batch("CREATE VIRTUAL TABLE snippets_fts USING fts5(title, content, tags_cache, tokenize='trigram')").unwrap();
+        for label in ["別人名".to_string(), "needle".repeat(20)] {
+            conn.execute_batch("DELETE FROM snippets; DELETE FROM snippets_fts")
+                .unwrap();
+            for (id, name) in [("a", "別人名"), ("b", &label)] {
+                let body = format!(r#"<p><span data-codex-entry-label="{name}">needle</span></p>"#);
+                conn.execute("INSERT INTO snippets (id, project_id, title, content) VALUES (?1, 'p1', '題', ?2)", [id, &body]).unwrap();
+            }
+            conn.execute_batch("INSERT INTO snippets_fts(rowid, title, content, tags_cache) SELECT rowid, title, content, tags_cache FROM snippets").unwrap();
+            let ids = |limit| {
+                search_fts(&conn, "p1", "needle", "snippets", limit)
+                    .unwrap()
+                    .into_iter()
+                    .map(|hit| hit.id)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(ids(50), ["a", "b"]);
+            assert_eq!(ids(1), ["a"]);
+        }
+    }
+
+    #[test]
+    fn ordinary_snippet_excludes_label_only_matches() {
+        let raw = r#"<p><span data-codex-entry-label="旧名札">文章です</span></p>"#;
+        for query in [
+            "旧名札 %",
+            "旧名札 文",
+            "旧名札 ___",
+            "旧名札",
+            "旧名",
+            "札\"",
+            "\"旧名札",
+        ] {
+            assert!(!keep_ordinary_snippet(query, "題", raw, &[]), "{query}");
         }
     }
 

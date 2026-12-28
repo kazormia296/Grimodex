@@ -325,6 +325,15 @@ describe("AI path registry — completeness", () => {
     }
   });
 
+  it("send_chat_message の登録に Mastra 経路を記す", () => {
+    const singleShotPath = AI_PATHS.find(
+      (path) => path.transport === "send_chat_message",
+    );
+    expect(singleShotPath?.note).toContain(
+      "門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
+    );
+  });
+
   it("full/partial-observable renderer経路は実production callsiteに結線される", () => {
     const callsitePathIds = new Set(
       AI_AUDIT_RENDERER_CALLSITES.map((callsite) => callsite.pathId),

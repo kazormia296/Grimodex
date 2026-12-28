@@ -46,6 +46,7 @@ export type AgentApprovalRefusalReason =
   | "model_version_mismatch"
   | "version_missing"
   | "request_too_large"
+  | "too_many_approvals"
   | "port_failed";
 
 export type AgentApprovalBeginResult =
@@ -66,6 +67,7 @@ export type AgentApprovalBeginResult =
  * 画面は `get` で今の状態を確かめる。
  */
 export interface AgentApprovalChangedEvent {
+  readonly conversationId?: string;
   readonly projectId: string;
   readonly interactionId: string;
 }
@@ -186,6 +188,8 @@ export type AgentApprovalValue =
 /** `null` は値が無いこと（作成の前、削除の後、空の欄）。 */
 export interface AgentApprovalFieldChange {
   readonly field: AgentApprovalFieldName;
+  /** 更新欄の表示用。main が決め、未指定の欄は保護側に示す。 */
+  readonly owner?: "protected" | "ai";
   readonly before: AgentApprovalValue | null;
   readonly after: AgentApprovalValue | null;
 }
