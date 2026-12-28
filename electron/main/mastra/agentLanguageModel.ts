@@ -1088,7 +1088,19 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
     return { response: raw, provider };
   }
 
-  const model = {
+  const model = createMastraModel(call, stats);
+  return { model, capabilities, stats };
+}
+
+/** Agent と単発の接続テストで共通の Mastra model。provider は使用量の換算にだけ使う。 */
+export function createMastraModel(
+  call: (options: CallOptions) => Promise<{
+    response: AgentWireResponse;
+    provider: RoundTripProvider;
+  }>,
+  stats: AgentLanguageModelStats = { doGenerateCalls: 0, doStreamCalls: 0 },
+) {
+  return {
     specificationVersion: "v4" as const,
     provider: AGENT_NEUTRAL_PROVIDER,
     modelId: AGENT_NEUTRAL_MODEL_ID,
@@ -1122,6 +1134,4 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
       };
     },
   } satisfies LanguageModelV4 satisfies MastraModelConfig;
-
-  return { model, capabilities, stats };
 }

@@ -26,6 +26,9 @@ import {
   type AgentPrepareSend,
   aliasLiveToolCalls,
   createAgentLanguageModel,
+  createMastraModel,
+  parseWireResponse,
+  promptToWireMessages,
   grimodexProviderOptions,
 } from "./agentLanguageModel.js";
 import {
@@ -219,8 +222,44 @@ export interface MastraAgentRuntime {
   ): Promise<void | { memorySaved: boolean }>;
 }
 
+// 監査は画面が開始済み。Agent の履歴・道具・監査を加えず、model だけを使う。
+export async function generateConnectionTest(
+  provider: string,
+  send: (request: {
+    messages: { role: string; content: string }[];
+    requestMaxOutputTokens: number;
+  }) => Promise<string>,
+): Promise<string> {
+  const limit = provider === "openai" || provider === "sakana" ? 1024 : 32;
+  const model = createMastraModel(async ({ prompt }) => {
+    const raw = await send({
+      messages: promptToWireMessages(prompt, new Map()),
+      requestMaxOutputTokens: limit,
+    });
+    return {
+      response: parseWireResponse(JSON.parse(raw)),
+      // キャッシュ分を入力と別に数えるのは Anthropic だけ。
+      provider: provider === "anthropic" ? "anthropic" : "openai",
+    };
+  });
+  const result = await model.doGenerate({
+    prompt: [
+      {
+        role: "user",
+        content: [{ type: "text", text: "Reply with exactly: Connection OK" }],
+      },
+    ],
+    maxOutputTokens: limit,
+  });
+  return (
+    result.content.find((part) => part.type === "text")?.text ??
+    "Connection successful"
+  );
+}
+
 /** `require` した module の形（loader が検査する）。 */
 export interface MastraAgentRuntimeModule {
+  readonly generateConnectionTest?: typeof generateConnectionTest;
   readonly runRoundTrip?: typeof runRoundTrip;
   createMastraAgentRuntime(
     options?: MastraAgentRuntimeOptions,
