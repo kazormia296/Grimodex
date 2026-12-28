@@ -87,3 +87,10 @@ export function createRoundTripStreamTap(): RoundTripStreamTap {
 }
 
 export const mainRoundTripStreamTap = createRoundTripStreamTap();
+
+export function observeMainBackendEvent(
+  channel: string,
+  payload: unknown,
+): void {
+  mainRoundTripStreamTap.handleBackendEvent(channel, payload);
+}

@@ -73,7 +73,7 @@ import {
   createMainGrantInFlight,
 } from "./mainGrant.js";
 import { createAiStreamTerminalTracker } from "./aiStreamTerminals.js";
-import { mainRoundTripStreamTap } from "./roundTripStreamTap.js";
+import { observeMainBackendEvent } from "./roundTripStreamTap.js";
 import {
   createProfileActivationController,
   createProfileEgressStatusNotifier,
@@ -1149,7 +1149,7 @@ if (!gotSingleInstanceLock) {
     registerEventBus(
       backend,
       (channel, payload) => {
-        mainRoundTripStreamTap.handleBackendEvent(channel, payload);
+        observeMainBackendEvent(channel, payload);
         narrativeFreshness.handleBackendEvent(channel, payload);
         narrativeMaintenanceTriggers?.handleBackendEvent(channel, payload);
         // A replaced workspace binding ends the Mastra turns whose identity
