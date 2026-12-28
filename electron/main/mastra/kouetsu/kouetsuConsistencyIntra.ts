@@ -53,13 +53,24 @@ async function runEffect<T>(
   }
 
   if (signal.aborted) return { kind: "cancelled", savedCount: 0 };
+  const bodyScene = scenes.find((scene) => scene.text.trim());
+  if (
+    effect === "consistency" &&
+    bodyScene &&
+    (await isBodyChanged(bodyScene))
+  ) {
+    return {
+      kind: "failed",
+      savedCount: 0,
+      summary: "本文が変わりました",
+    };
+  }
   const outcomes: Array<Outcome<T> | undefined> = Array(scenes.length);
   const failures: string[] = [];
   const attempted = scenes.filter((scene) => scene.text.trim()).length;
   let nextIndex = 0;
   let nextSave = 0;
   let saving = false;
-  let bodyChanged = false;
   let savedCount = 0;
 
   const saveReady = async () => {
@@ -87,7 +98,7 @@ async function runEffect<T>(
   };
 
   const worker = async () => {
-    while (!signal.aborted && !bodyChanged) {
+    while (!signal.aborted) {
       const index = nextIndex++;
       if (index >= scenes.length) return;
       const scene = scenes[index]!;
@@ -97,14 +108,9 @@ async function runEffect<T>(
         continue;
       }
       try {
-        if (effect === "consistency" && (await isBodyChanged(scene))) {
-          bodyChanged = true;
-          outcomes[index] = { error: new Error("本文が変わりました") };
-        } else {
-          outcomes[index] = {
-            response: await send(effect, scene, accepted ?? (() => {})),
-          };
-        }
+        outcomes[index] = {
+          response: await send(effect, scene, accepted ?? (() => {})),
+        };
       } catch (error) {
         outcomes[index] = { error };
       }
@@ -121,7 +127,6 @@ async function runEffect<T>(
 
   const allOutcomesPresent = outcomes.every((outcome) => outcome !== undefined);
   if (signal.aborted) return { kind: "cancelled", savedCount };
-  if (bodyChanged) return { kind: "failed", savedCount, summary: failures[0] };
   if (failures.length === 0 && allOutcomesPresent)
     return { kind: "done", savedCount };
   const firstError = failures[0] ?? "中断されました";
@@ -132,10 +137,11 @@ async function runEffect<T>(
       summary: `全 ${attempted} シーンの解析に失敗しました。最初のエラー: ${firstError}`,
     };
   }
+  const ok = attempted - failures.length;
   return {
-    kind: "failed",
+    kind: "done",
     savedCount,
-    summary: `${failures.length}/${attempted} シーンの解析に失敗しました。最初のエラー: ${firstError}`,
+    summary: `${failures.length}/${attempted} シーンの解析に失敗しました（他 ${ok} シーンは完了）。最初のエラー: ${firstError}`,
   };
 }
 
@@ -143,10 +149,8 @@ export async function runKouetsuConsistencyIntra<T>(
   input: Input<T>,
 ): Promise<KouetsuConsistencyIntraResult> {
   if (input.mode === "single") {
-    const [consistency, intra] = await Promise.all([
-      runEffect("consistency", input),
-      runEffect("intra_scene", input),
-    ]);
+    const consistency = await runEffect("consistency", input);
+    const intra = await runEffect("intra_scene", input);
     return { consistency, intra };
   }
 

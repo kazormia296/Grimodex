@@ -12,6 +12,38 @@ function deferred<T>() {
 }
 
 describe("runKouetsuConsistencyIntra", () => {
+  it("does not run single sends in parallel", async () => {
+    const active = new Set<string>();
+    const peakActive = { value: 0 };
+    const waits = [deferred<string>(), deferred<string>()];
+    let nextWait = 0;
+    const run = runKouetsuConsistencyIntra<string>({
+      scenes: [scenes[0]!],
+      mode: "single",
+      signal: new AbortController().signal,
+      send: async (effect, _scene, accepted) => {
+        active.add(effect);
+        peakActive.value = Math.max(peakActive.value, active.size);
+        accepted();
+        const response = await waits[nextWait++]!.promise;
+        active.delete(effect);
+        return response;
+      },
+      save: saveNone,
+      isBodyChanged: noChange,
+    });
+    for (let attempt = 0; attempt < 10 && active.size === 0; attempt += 1)
+      await Promise.resolve();
+    expect(active.size).toBe(1);
+    waits[0]!.resolve("one");
+    for (let attempt = 0; attempt < 10 && nextWait < 2; attempt += 1)
+      await Promise.resolve();
+    expect(active.size).toBe(1);
+    waits[1]!.resolve("two");
+    await run;
+    expect(peakActive.value).toBe(1);
+  });
+
   it("starts both runs before either finishes", async () => {
     const started = new Set<string>();
     const waits = [deferred<string>(), deferred<string>()];
@@ -52,7 +84,8 @@ describe("runKouetsuConsistencyIntra", () => {
     expect(sends).toBe(1);
   });
 
-  it("stops consistency after a body change while intra finishes its scenes", async () => {
+  it("checks the body once before any send and skips intra when changed", async () => {
+    let checks = 0;
     const sent: string[] = [];
     const result = await runKouetsuConsistencyIntra<string>({
       scenes,
@@ -64,15 +97,35 @@ describe("runKouetsuConsistencyIntra", () => {
         return scene.id;
       },
       save: saveNone,
-      isBodyChanged: (scene) => scene.id === "e",
+      isBodyChanged: () => {
+        checks += 1;
+        return true;
+      },
     });
+    expect(checks).toBe(1);
+    expect(sent).toEqual([]);
     expect(result.consistency.kind).toBe("failed");
-    expect(
-      sent.filter((entry) => entry.startsWith("consistency:")),
-    ).toHaveLength(4);
-    expect(
-      sent.filter((entry) => entry.startsWith("intra_scene:")),
-    ).toHaveLength(5);
+    expect(result.intra.kind).toBe("skipped");
+  });
+
+  it("does not repeat the body check for each scene", async () => {
+    let checks = 0;
+    const result = await runKouetsuConsistencyIntra<string>({
+      scenes,
+      mode: "multi",
+      signal: new AbortController().signal,
+      send: async (_effect, _scene, accepted) => {
+        accepted();
+        return "ok";
+      },
+      save: saveNone,
+      isBodyChanged: () => {
+        checks += 1;
+        return false;
+      },
+    });
+    expect(checks).toBe(1);
+    expect(result.consistency.kind).toBe("done");
   });
 
   it("does not dispatch new multi sends after cancellation", async () => {
@@ -96,8 +149,38 @@ describe("runKouetsuConsistencyIntra", () => {
     first.resolve("one");
     second.resolve("two");
     const result = await run;
-    expect(sent).toHaveLength(4);
+    expect(sent).toHaveLength(0);
     expect(result.consistency.kind).toBe("cancelled");
+  });
+
+  it("rechecks cancellation after the body check", async () => {
+    const controller = new AbortController();
+    const checked = deferred<boolean>();
+    let checkStarted!: () => void;
+    const started = new Promise<void>((resolve) => (checkStarted = resolve));
+    const sent: string[] = [];
+    const run = runKouetsuConsistencyIntra<string>({
+      scenes,
+      mode: "multi",
+      signal: controller.signal,
+      send: async (effect, _scene, accepted) => {
+        sent.push(effect);
+        accepted();
+        return "ok";
+      },
+      save: saveNone,
+      isBodyChanged: () => {
+        checkStarted();
+        return checked.promise;
+      },
+    });
+    await started;
+    controller.abort();
+    checked.resolve(false);
+    const result = await run;
+    expect(sent).toEqual([]);
+    expect(result.consistency.kind).toBe("cancelled");
+    expect(result.intra.kind).toBe("skipped");
   });
 
   it("keeps single sends and saves even when already cancelled", async () => {
@@ -137,8 +220,10 @@ describe("runKouetsuConsistencyIntra", () => {
       save: saveNone,
       isBodyChanged: noChange,
     });
-    expect(partial.consistency.kind).toBe("failed");
-    expect(partial.consistency.summary).toContain("1/3");
+    expect(partial.consistency.kind).toBe("done");
+    expect(partial.consistency.summary).toBe(
+      "1/3 シーンの解析に失敗しました（他 2 シーンは完了）。最初のエラー: bad",
+    );
 
     const all = await runKouetsuConsistencyIntra<string>({
       scenes: scenes.slice(0, 2),
@@ -156,9 +241,12 @@ describe("runKouetsuConsistencyIntra", () => {
     expect(all.consistency.summary).toContain("全 2 シーン");
   });
 
-  it("saves results in input order, only through the contiguous prefix", async () => {
+  it("saves only the contiguous input prefix with one save active", async () => {
     const saves: string[] = [];
     const replies = scenes.slice(0, 3).map(() => deferred<string>());
+    const saveWaits = scenes.slice(0, 3).map(() => deferred<void>());
+    let activeSaves = 0;
+    let peakSaves = 0;
     const run = runKouetsuConsistencyIntra<string>({
       scenes: scenes.slice(0, 3),
       mode: "multi",
@@ -168,15 +256,67 @@ describe("runKouetsuConsistencyIntra", () => {
         return replies[scenes.indexOf(scene)]!.promise;
       },
       save: async (effect, scene) => {
-        if (effect === "consistency") saves.push(scene.id);
+        if (effect !== "consistency") return;
+        saves.push(scene.id);
+        activeSaves += 1;
+        peakSaves = Math.max(peakSaves, activeSaves);
+        await saveWaits[scenes.indexOf(scene)]!.promise;
+        activeSaves -= 1;
       },
       isBodyChanged: noChange,
     });
     replies[2]!.resolve("c");
     replies[1]!.resolve("b");
+    await Promise.resolve();
     expect(saves).toEqual([]);
     replies[0]!.resolve("a");
-    await run;
+    for (let attempt = 0; attempt < 10 && saves.length < 1; attempt += 1)
+      await Promise.resolve();
+    expect(saves).toEqual(["a"]);
+    saveWaits[0]!.resolve();
+    for (let attempt = 0; attempt < 10 && saves.length < 2; attempt += 1)
+      await Promise.resolve();
+    expect(saves).toEqual(["a", "b"]);
+    saveWaits[1]!.resolve();
+    for (let attempt = 0; attempt < 10 && saves.length < 3; attempt += 1)
+      await Promise.resolve();
     expect(saves).toEqual(["a", "b", "c"]);
+    saveWaits[2]!.resolve();
+    await run;
+    expect(peakSaves).toBe(1);
+  });
+
+  it("limits multi sends to four active requests", async () => {
+    const waits = scenes.map(() => deferred<string>());
+    const active = new Map<string, number>();
+    const peakActive = new Map<string, number>();
+    const run = runKouetsuConsistencyIntra<string>({
+      scenes,
+      mode: "multi",
+      signal: new AbortController().signal,
+      send: async (effect, scene, accepted) => {
+        const count = (active.get(effect) ?? 0) + 1;
+        active.set(effect, count);
+        peakActive.set(effect, Math.max(peakActive.get(effect) ?? 0, count));
+        accepted();
+        const result = await waits[scenes.indexOf(scene)]!.promise;
+        active.set(effect, count - 1);
+        return result;
+      },
+      save: saveNone,
+      isBodyChanged: noChange,
+    });
+    for (
+      let attempt = 0;
+      attempt < 10 &&
+      ((peakActive.get("consistency") ?? 0) < 4 ||
+        (peakActive.get("intra_scene") ?? 0) < 4);
+      attempt += 1
+    )
+      await Promise.resolve();
+    expect(peakActive.get("consistency")).toBe(4);
+    expect(peakActive.get("intra_scene")).toBe(4);
+    waits.forEach((wait) => wait.resolve("ok"));
+    await run;
   });
 });
