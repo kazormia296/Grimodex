@@ -747,7 +747,10 @@ pub(crate) fn append_target_events(
             op_type: op.into(),
             entity_type: Some(entity.into()),
             entity_id: Some(id.clone()),
-            payload: "{}".into(),
+            payload: match target {
+                SceneBody(_) => r#"{"via":"codexRename"}"#.into(),
+                _ => "{}".into(),
+            },
             timestamp,
         });
     }

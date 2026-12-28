@@ -193,7 +193,11 @@ describe("composite checkpoint replay", () => {
       };
       const notices = [
         event(3, "entry.update", "codex"),
-        { ...event(4, "scene.content_update"), entityType: "tree_batch" },
+        {
+          ...event(4, "scene.content_update"),
+          entityType: "tree_batch",
+          payload: '{"via":"codexRename"}',
+        },
         {
           ...event(5, "tree.node.patch"),
           domain: "tree",

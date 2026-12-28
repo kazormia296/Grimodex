@@ -9502,10 +9502,16 @@ mod tests {
             )?;
             let rows = stmt.query_map([session], |row| {
                 let scene: Option<String> = row.get(1)?;
-                if matches!(row.get::<_, String>(3)?.as_str(), "editor" | "tree") {
+                let domain: String = row.get(3)?;
+                if matches!(domain.as_str(), "editor" | "tree") {
                     assert_eq!(scene, Some(row.get(2)?));
                 }
-                assert_eq!(row.get::<_, String>(4)?, "{}");
+                let expected_payload = if domain == "editor" {
+                    r#"{"via":"codexRename"}"#
+                } else {
+                    "{}"
+                };
+                assert_eq!(row.get::<_, String>(4)?, expected_payload);
                 row.get(0)
             })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
