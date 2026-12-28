@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { userEvent } from "vitest/browser";
 import { expect, it, vi } from "vitest";
+import { hasUnresolvedMatrixBeatDrafts } from "@/lib/editorQuiescence";
 import { getBeatDraft } from "../beatDraft";
 import { BeatPopover } from "./BeatPopover";
 
@@ -91,28 +92,38 @@ it.each(["paste", "cut", "drop", "beforeinput"])(
   },
 );
 
-it("外押し・別欄・離脱をまたいで元の稿を出し直す", async () => {
-  const first = open("cell", "@候補 ");
-  await act(() => userEvent.keyboard("abc"));
-  const id = getBeatDraft("cell")?.id;
-  expect(id).toBeTruthy();
-  fireEvent.mouseDown(document.body);
-  expect(first.save).not.toHaveBeenCalled();
-  expect(first.close).toHaveBeenCalledOnce();
-  const other = open();
-  expect(other.input).toHaveValue("");
-  fireEvent.change(other.input, { target: { value: "別稿" } });
-  expect(getBeatDraft("header")?.id).not.toBe(id);
-  other.unmount();
-  const back = open("cell", "@変更 ");
-  expect(back.input).toHaveValue("@候補 abc");
-  expect(getBeatDraft("cell")?.id).toBe(id);
-  back.key("Escape");
-  expect(getBeatDraft("cell")).toBeUndefined();
-  const last = open();
-  expect(last.input).toHaveValue("別稿");
-  last.key("Escape");
-  expect(getBeatDraft("header")).toBeUndefined();
+it.each(["Escape", "外側の mousedown"])(
+  "%s で保存せず稿を解放し、開き直しても元の入力を出さない",
+  async (action) => {
+    const view = open(action, "@候補 ");
+    await act(() => userEvent.keyboard("abc"));
+    expect(hasUnresolvedMatrixBeatDrafts()).toBe(true);
+    if (action === "Escape") view.key("Escape");
+    else fireEvent.mouseDown(document.body);
+    expect(view.save).not.toHaveBeenCalled();
+    expect(view.close).toHaveBeenCalledOnce();
+    expect(view.input).not.toBeInTheDocument();
+    expect(getBeatDraft(action)).toBeUndefined();
+    expect(hasUnresolvedMatrixBeatDrafts()).toBe(false);
+    const back = open(action, "@変更 ");
+    expect(back.input).toHaveValue("@変更 ");
+    back.key("Escape");
+  },
+);
+
+it("空の Enter は未入力なら閉じ、入力後に全消去した場合は閉じない", () => {
+  const empty = open();
+  empty.key("Enter");
+  expect(empty.close).toHaveBeenCalledOnce();
+  expect(empty.save).not.toHaveBeenCalled();
+  const edited = open();
+  fireEvent.change(edited.input, { target: { value: "a" } });
+  fireEvent.change(edited.input, { target: { value: "" } });
+  edited.key("Enter");
+  expect(edited.close).not.toHaveBeenCalled();
+  expect(edited.save).not.toHaveBeenCalled();
+  expect(getBeatDraft("header")?.text).toBe("");
+  edited.key("Escape");
 });
 
 it("変換中の確定と取消は IME に渡し、変換終了後の Escape で解放する", () => {
@@ -192,8 +203,10 @@ it("先の保存成功で、再表示してから打ち直した同じ値を消�
 });
 
 it("保存した後に打った分と別の欄を、それぞれの成功まで残す", async () => {
-  const other = open("cell");
+  const otherWrite = pending();
+  const other = open("cell", "", otherWrite.save);
   fireEvent.change(other.input, { target: { value: "other" } });
+  other.key("Enter");
   other.unmount();
   const write = pending();
   const view = open("header", "", write.save);
@@ -205,8 +218,9 @@ it("保存した後に打った分と別の欄を、それぞれの成功まで�
   expect(write.save.mock.calls).toEqual([["abc"], ["abcd"]]);
   expect(view.close).toHaveBeenCalledOnce();
   expect(getBeatDraft("header")).toBeUndefined();
-  const back = open("cell");
-  await act(() => userEvent.keyboard("{Enter}"));
-  expect(back.save).toHaveBeenCalledExactlyOnceWith("other");
+  expect(getBeatDraft("cell")?.text).toBe("other");
+  await act(async () => otherWrite.resolve());
+  expect(otherWrite.save).toHaveBeenCalledExactlyOnceWith("other");
+  expect(other.close).not.toHaveBeenCalled();
   expect(getBeatDraft("cell")).toBeUndefined();
 });

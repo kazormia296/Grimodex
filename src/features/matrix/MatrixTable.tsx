@@ -37,7 +37,7 @@ interface ContextMenuState {
 }
 
 interface PopoverState {
-  beat: { sceneId: string; field: string } | null;
+  beat: { sceneId: string; column: string | undefined; field: string } | null;
   x: number;
   y: number;
   rowIndex: number;
@@ -132,6 +132,17 @@ export function MatrixTable({
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [popover, setPopover] = useState<PopoverState | null>(null);
 
+  // 入力欄は表の外にあるため、対象が消えても自動では閉じない。
+  const beat = popover?.beat;
+  if (
+    beat &&
+    (!rows.some((row) => row.node.id === beat.sceneId) ||
+      (beat.column !== undefined &&
+        !columns.some((col) => col.key === beat.column)))
+  ) {
+    setPopover(null);
+  }
+
   function closeAll() {
     setContextMenu(null);
     setPopover(null);
@@ -204,7 +215,7 @@ export function MatrixTable({
     const column = columns[colIdx]?.key;
     const field = JSON.stringify([gridBeatScope(sceneId), column]);
     setPopover({
-      beat: { sceneId, field },
+      beat: { sceneId, column, field },
       x,
       y,
       rowIndex: rowIdx,

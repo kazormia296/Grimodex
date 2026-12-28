@@ -26,6 +26,12 @@ function isInputLocked() {
   return isQuiescenceLeaseActive() || isRendererTeardownStarted();
 }
 
+function discard(field: string, onClose: () => void) {
+  const draft = getBeatDraft(field);
+  if (draft) void finishBeatDraft(field, draft);
+  else onClose();
+}
+
 /**
  * Inline beat-text input popover. Matches Grid's inline beat-add UX.
  */
@@ -67,15 +73,16 @@ export function BeatPopover({
     }
 
     function onOutside(e: MouseEvent) {
-      if (ref.current && !ref.current.contains(e.target as Node)) onClose();
+      if (ref.current && !ref.current.contains(e.target as Node))
+        discard(field, onClose);
     }
     function onKey(e: KeyboardEvent) {
       if (e.defaultPrevented) return;
       if (e.target === input || composing.current || e.isComposing) return;
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && e.keyCode !== 229) {
         e.preventDefault();
         if (e.repeat) return;
-        onClose();
+        discard(field, onClose);
       }
     }
     return () => {
@@ -86,6 +93,14 @@ export function BeatPopover({
       if (current?.close === onClose) current.close = undefined;
     };
   }, [field, onClose, locked]);
+
+  // 固定や onClose の更新ではなく、欄を外す時だけ未保存の稿を解放する。
+  useLayoutEffect(() => {
+    return () => {
+      const draft = getBeatDraft(field);
+      if (draft && !draft.saving) void finishBeatDraft(field, draft);
+    };
+  }, [field]);
 
   // Radix のフォーカス制限は layout effect より後、passive effect の cleanup で解ける。
   useEffect(() => {
@@ -119,8 +134,8 @@ export function BeatPopover({
     if (imeKey || edit || e.key === "Backspace" || e.key === "Delete") mark();
     if (imeKey || composing.current || e.nativeEvent.isComposing) return;
     if (e.defaultPrevented) return;
-    const draft = getBeatDraft(field);
     if (e.key === "Enter") {
+      const draft = getBeatDraft(field);
       e.preventDefault();
       if (e.repeat) return;
       if (e.currentTarget.value.trim())
@@ -130,8 +145,7 @@ export function BeatPopover({
     if (e.key === "Escape") {
       e.preventDefault();
       if (e.repeat) return;
-      if (draft) void finishBeatDraft(field, draft);
-      else onClose();
+      discard(field, onClose);
     }
   }
 

@@ -1,10 +1,4 @@
-import {
-  act,
-  cleanup,
-  fireEvent,
-  render,
-  screen,
-} from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { userEvent } from "vitest/browser";
 import { gridBeatScope } from "@/features/editor/beat/gridBeatMutationQueue";
@@ -64,56 +58,68 @@ async function openBeat(target: HTMLElement, name: string) {
   return screen.getByRole("textbox");
 }
 
-async function leaveDraft(input: HTMLElement, text: string) {
+async function typeDraft(input: HTMLElement, text: string) {
   expect(hasUnresolvedMatrixBeatDrafts()).toBe(false);
   await act(() => userEvent.keyboard("note"));
   expect(input).toHaveValue(text);
   expect(hasUnresolvedMatrixBeatDrafts()).toBe(true);
-  fireEvent.mouseDown(document.body);
-  expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
-  expect(hasUnresolvedMatrixBeatDrafts()).toBe(true);
 }
 
-// 決定が出たら期待を反転する。
-it("直す前の観測：場面削除の時、稿は解放されず、開き直せない", async () => {
+it("場面削除で行見出しの入力欄が閉じ、稿を解放する", async () => {
   const { rerender } = render(table());
   const input = await openBeat(
     await screen.findByText(scene.title),
     "Add beat to this scene",
   );
-  await leaveDraft(input, "note");
+  await typeDraft(input, "note");
+  rerender(table());
+  expect(input).toHaveValue("note");
+  expect(getBeatDraft(field(null))?.text).toBe("note");
   expect(screen.getByTestId("mx-cell-1-0")).toBeVisible();
 
   rerender(table([other]));
   expect(screen.queryByText(scene.title)).not.toBeInTheDocument();
   expect(screen.queryByTestId("mx-cell-1-0")).not.toBeInTheDocument();
   expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+  expect(getBeatDraft(field(null))).toBeUndefined();
+  expect(hasUnresolvedMatrixBeatDrafts()).toBe(false);
   const remaining = await openBeat(
     screen.getByTestId("mx-cell-0-0"),
     "Add beat (with @太郎)",
   );
   expect(remaining).toHaveValue("@太郎 ");
-  expect(getBeatDraft(field(null))?.text).toBe("note");
-  expect(hasUnresolvedMatrixBeatDrafts()).toBe(true);
 });
 
-it("直す前の観測：列が非表示の時、稿は解放されず、開き直せない", async () => {
+it("列非表示でセルの入力欄が閉じ、稿を解放する", async () => {
   const { rerender } = render(table());
   const input = await openBeat(
     await screen.findByTestId("mx-cell-1-0"),
     "Add beat (with @太郎)",
   );
-  await leaveDraft(input, "@太郎 note");
+  await typeDraft(input, "@太郎 note");
 
   rerender(table([other, scene], []));
   expect(screen.queryByText(entry.name)).not.toBeInTheDocument();
   expect(screen.queryByTestId("mx-cell-1-0")).not.toBeInTheDocument();
   expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+  expect(getBeatDraft(field(entry.id))).toBeUndefined();
+  expect(hasUnresolvedMatrixBeatDrafts()).toBe(false);
   const header = await openBeat(
     screen.getByText(scene.title),
     "Add beat to this scene",
   );
   expect(header).toHaveValue("");
-  expect(getBeatDraft(field(entry.id))?.text).toBe("@太郎 note");
-  expect(hasUnresolvedMatrixBeatDrafts()).toBe(true);
+});
+
+it("画面切替で Matrix を外すと入力中の稿を解放する", async () => {
+  const { unmount } = render(table());
+  const input = await openBeat(
+    await screen.findByText(scene.title),
+    "Add beat to this scene",
+  );
+  await typeDraft(input, "note");
+  unmount();
+  expect(input).not.toBeInTheDocument();
+  expect(getBeatDraft(field(null))).toBeUndefined();
+  expect(hasUnresolvedMatrixBeatDrafts()).toBe(false);
 });

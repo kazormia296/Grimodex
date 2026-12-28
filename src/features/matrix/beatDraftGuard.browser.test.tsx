@@ -90,9 +90,10 @@ async function check(blocked: boolean) {
 }
 
 it("入力・離脱後の保存失敗・別稿の取消を経て最後の保存成功まで拒む", async () => {
+  let reject!: (error: Error) => void;
   const save = vi
     .fn(async (_text: string) => {})
-    .mockRejectedValueOnce(new Error());
+    .mockReturnValueOnce(new Promise<void>((_, fail) => (reject = fail)));
   const first = open("cell", save);
   await check(false);
   await type("abc");
@@ -100,6 +101,8 @@ it("入力・離脱後の保存失敗・別稿の取消を経て最後の保存�
   await type("{Enter}");
   expect(save).toHaveBeenCalledExactlyOnceWith("abc");
   first.unmount();
+  await check(true);
+  await act(async () => reject(new Error()));
   await check(true);
   open();
   await type("x{Escape}");
