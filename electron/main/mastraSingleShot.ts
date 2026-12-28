@@ -1,10 +1,12 @@
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import { isRecord } from "./agentToolInputDigest.js";
-import type { AgentWireResponse } from "./mastra/agentWire.js";
 import {
   loadMastraRoundTrip,
   type MastraRoundTripInput,
 } from "./mastraAgentLoader.js";
+
+/** 1 往復の送信の結果（Mastra の wire 応答）。 */
+type RoundTripSendResult = Awaited<ReturnType<MastraRoundTripInput["send"]>>;
 
 export function singleShotBackend(
   backend: NapiBackendLike,
@@ -44,7 +46,7 @@ export function singleShotBackend(
           : null,
       async send(request) {
         wire = await backend.sendChatMessage(request, settings, apiKey);
-        return JSON.parse(wire) as AgentWireResponse;
+        return JSON.parse(wire) as RoundTripSendResult;
       },
     });
     // IPC には SDK の表現ではなく Native の JSON をそのまま渡す。
