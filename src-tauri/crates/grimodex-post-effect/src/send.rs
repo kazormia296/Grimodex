@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use grimodex_ai::{post_effect_wire, AiSettings};
 use grimodex_db::{AppError, PinnedWorkspaceDb};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -225,14 +225,18 @@ impl SendRegistry {
 }
 
 impl Run {
+    /// 行が無い（作品・場面の削除で run の行が消えた）時は、running ではないと扱う。
     fn running(&self) -> Result<bool, PostEffectReject> {
         self.db
             .with_conn(|conn| {
-                Ok(conn.query_row(
-                "SELECT status = 'running' FROM post_effect_runs WHERE id = ? AND project_id = ?",
-                params![self.id, self.project],
-                |row| row.get(0),
-            )?)
+                let status: Option<bool> = conn
+                    .query_row(
+                        "SELECT status = 'running' FROM post_effect_runs WHERE id = ? AND project_id = ?",
+                        params![self.id, self.project],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                Ok(status.unwrap_or(false))
             })
             .map_err(|error| Database(error.into()))
     }

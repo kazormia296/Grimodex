@@ -22,10 +22,8 @@ pub async fn send(
 ) -> anyhow::Result<String> {
     let url = destination(settings)?;
     let client = reqwest::Client::builder()
-        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .timeout(Duration::from_secs(240))
         .build()?;
     let request = client.post(&url).header("content-type", "application/json");
     let request = match settings.provider {

@@ -58,6 +58,7 @@ export declare class Backend {
   savePostEffectSceneResult(owner: string, sceneKey: string, parsed: any): Promise<SavedPostEffectScene>
   finishPostEffectFailure(owner: string, sceneKey: string | undefined | null, kind: string, message: string): Promise<void>
   appendPostEffectSceneAudit(owner: string, sceneKey: string, responseText: string, detectedModel?: string | undefined | null, failureText?: string | undefined | null): Promise<void>
+  sendPostEffectRequest(owner: string, sceneKey: string, args: any, settings: any, apiKey: string): Promise<string>
   /**
    * `app_data_dir` は Electron main の `app.getPath("userData")` を明示注入
    * (§4.2 / §6.8 — Phase 2 は `GrimodexElectronDev` 名で動かし、Tauri の

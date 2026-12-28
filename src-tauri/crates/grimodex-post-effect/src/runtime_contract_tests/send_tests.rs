@@ -120,6 +120,17 @@ async fn cancel_permit_and_current_state_refuse_before_dispatch() {
 }
 
 #[tokio::test]
+async fn release_succeeds_after_the_run_row_is_removed() {
+    let f = Fixture::new("http://127.0.0.1:1", |_| true);
+    f.runtime
+        .db
+        .with_conn(|conn| Ok(conn.execute("DELETE FROM post_effect_runs WHERE id = 'run'", [])?))
+        .unwrap();
+    f.registry.release(&f.owner).unwrap();
+    assert_eq!(f.send().await.unwrap_err().kind(), "owner_invalid");
+}
+
+#[tokio::test]
 async fn scene_workspace_and_terminal_lifetime_are_bound_to_owner() {
     let f = Fixture::new("http://127.0.0.1:1", |_| true);
     let other = current_schema_runtime();
