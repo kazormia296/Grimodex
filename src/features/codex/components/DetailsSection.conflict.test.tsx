@@ -29,6 +29,8 @@ import {
   codexTags,
   codexTypes,
 } from "@/db/schema";
+import { registerExternalWriteProjectors } from "@/application/externalWrites/externalWriteProjectors";
+import { processExternalEventsForTest } from "@/features/concurrency/externalWriteFeed";
 import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
 import {
   externalDocumentStateKey,
@@ -366,6 +368,49 @@ const expectedSaveFailure = expect.objectContaining({
   failures: expect.arrayContaining([
     expect.objectContaining({ stage: "autosave" }),
   ]),
+});
+
+it("作品復元の通知で未編集の欄だけ読み直し、入力中の欄には帯を出す", async () => {
+  registerExternalWriteProjectors({
+    reloadForeshadows: vi.fn(),
+    bumpChronicleRevision: vi.fn(),
+    reloadPlotThreads: vi.fn(),
+    reloadLabels: vi.fn(),
+    reloadProjects: vi.fn(),
+  });
+  seedField(neighborId, "服装", 1);
+  await mountDetails();
+  typeDetail(local);
+  externalDetailWrite(remote, neighborId);
+  await act(() =>
+    processExternalEventsForTest(
+      [
+        {
+          id: 1,
+          sequence: 1,
+          timestamp: 1,
+          projectId: entry.projectId,
+          sessionId: "other",
+          eventUid: "restore",
+          domain: "revision",
+          opType: "project.snapshot.restore",
+          entityType: "project_snapshot",
+          entityId: "snapshot",
+          sceneId: null,
+          payload: "{}",
+          prevHash: "0",
+          hash: "1",
+        },
+      ],
+      entry.projectId,
+    ),
+  );
+  expect(banner()).toBeInTheDocument();
+  expect(banner(neighborId)).toBeNull();
+  expect(textEditor(neighborId).getText()).toBe(remote);
+  await elapse();
+  expect(textEditor().getText()).toBe(local);
+  expect(mutate).not.toHaveBeenCalled();
 });
 
 it("文字欄の自動保存が競合しても、保存待ちと再表示時の入力を残す", async () => {

@@ -37,6 +37,7 @@ import {
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
   externalDocumentStateKey,
+  useExternalReloadNonce,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
 import {
@@ -143,9 +144,7 @@ export function ChronicleDetailField({
     [event.id],
   );
   const documentStateKey = externalDocumentStateKey(documentKey);
-  const externalReloadNonce = useExternalWriteStore(
-    (state) => state.reloadNonce[documentStateKey] ?? 0,
-  );
+  const externalReloadNonce = useExternalReloadNonce(documentKey);
   const hasExternalConflict = useExternalWriteStore((state) =>
     state.conflicts.some(
       (conflict) =>

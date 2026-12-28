@@ -5,7 +5,6 @@ import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { treeDocumentKey } from "@/features/editor/document/treeDocumentStorage";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
-import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
   useGlobalHistoryStore,
   setHistoryReplayGuard,
@@ -14,14 +13,16 @@ import {
   guardInlineAiPending,
   isInlineAiPending,
 } from "@/features/editor/inlineAi/pendingGuard";
-import { useExternalWriteStore, isNarrativeApply } from "./externalWriteStore";
+import {
+  openExternalWriteTargets,
+  useExternalWriteStore,
+} from "./externalWriteStore";
 import {
   useProseStagingStore,
   type PendingProseProposal,
 } from "@/features/agent-writes/proseStagingStore";
 import { loadProposedProseById } from "@/features/agent-writes/prose";
 import { scheduleImeExportRefresh } from "@/features/ime/scheduler";
-import type { DocumentKey } from "@/features/editor/document/documentKey";
 // 版の衝突の見せ方を登録する（projectStore がこの module を import する）。
 import "./historyConflictSurface";
 import { getExternalWriteProjectors } from "@/application/externalWrites/externalWriteProjectors";
@@ -32,10 +33,14 @@ import {
   clearHistoryForRestore,
   eventChangesDocumentAggregate,
   fetchExternalRows,
+  isNarrativeCommit,
+  isSceneRestore,
+  isUnaddressedWrite,
+  mayRewriteDocument,
   noteDeniedPoll,
+  notifyEditorDocument,
   resetFeedReadState,
   startUnseenWriteDelivery,
-  wasDeliveredDuringKeep,
   type ChangeEventRow,
 } from "./externalWriteFeedRead";
 import {
@@ -287,32 +292,25 @@ function invalidateEventMetadataHistory(event: ChangeEventRow): void {
   }
 }
 
-function isDocumentDirty(documentKey: DocumentKey): boolean {
-  const state = useEditorSessionStore.getState();
-  return typeof state.isDocumentDirty === "function"
-    ? state.isDocumentDirty(documentKey)
-    : state.dirtyDocumentIds.has(documentKey.id);
-}
-
-function notifyEditorDocument(
-  documentKey: DocumentKey,
+/** 通常の宛先では届けられない行だけを、表示中の鍵と照合する。 */
+export function notifyOpenDocuments(
   event: ChangeEventRow,
   inlineAiPending: boolean,
-): void {
-  // 「保持」の途中で先に届けた行は、poll が追いついた時に二度届けない。
-  if (wasDeliveredDuringKeep(documentKey, event.sequence)) return;
-  const extStore = useExternalWriteStore.getState();
-  if (isDocumentDirty(documentKey) || inlineAiPending) {
-    extStore.pushConflict({
-      documentKey,
-      sceneId: documentKey.id,
-      domain: event.domain,
-      opType: event.opType,
-      entityId: event.entityId,
-    });
-  } else {
-    extStore.bumpReloadNonce(documentKey);
+  isAuthoritative: () => boolean,
+) {
+  const phase =
+    event.domain === "codex" &&
+    event.entityType === "phase" &&
+    ["phase.create", "phase.update", "phase.delete"].includes(event.opType);
+  const unaddressed = isUnaddressedWrite(event);
+  if (!phase && !unaddressed && !(isSceneRestore(event) && !event.sceneId))
+    return false;
+  for (const { key, dirty } of openExternalWriteTargets()) {
+    if (!isAuthoritative()) break;
+    if (mayRewriteDocument(event, key))
+      notifyEditorDocument(key, event, inlineAiPending || dirty);
   }
+  return true;
 }
 
 async function fanOut(
@@ -359,7 +357,7 @@ async function fanOut(
   // なままだった。各ドメインの再ロード権威に合わせて反映する。再ロードは
   // application-owned projector boundary に委譲し、この transport が各 feature
   // store を直接 import しないようにする。
-  if (domains.has("event") || events.some(isNarrativeApply)) {
+  if (domains.has("event") || events.some(isNarrativeCommit)) {
     // Chronicle は revisionCounter を購読して listEvents を再クエリするため
     // bumpRevision が年表と場面の提案一覧の再ロードを起動する。
     if (!isAuthoritative()) return;
@@ -375,7 +373,7 @@ async function fanOut(
 
   if (!isAuthoritative()) return;
   const editorEvents = events.filter(
-    (e) => e.domain === "editor" && e.sceneId != null,
+    (e) => e.sceneId != null && (e.domain === "editor" || isSceneRestore(e)),
   );
   const inlineAiPending = isInlineAiPending();
 
@@ -443,10 +441,12 @@ async function fanOut(
       }
     }
     invalidateEventMetadataHistory(ev);
-    if (ev.entityType === "codex_entry" && ev.entityId) {
-      invalidateHistoryForEntity(ev.entityType, ev.entityId);
+    const entryId = ev.entityType === "codex_entry" && ev.entityId;
+    if (entryId) invalidateHistoryForEntity(ev.entityType, entryId);
+    if (notifyOpenDocuments(ev, inlineAiPending, isAuthoritative)) continue;
+    if (entryId) {
       notifyEditorDocument(
-        { kind: "codex", id: ev.entityId, phaseId: null },
+        { kind: "codex", id: entryId, phaseId: null },
         ev,
         inlineAiPending,
       );

@@ -1,0 +1,147 @@
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { registerExternalWriteProjectors } from "@/application/externalWrites/externalWriteProjectors";
+import {
+  detailDraftKey,
+  encodeDocumentKey,
+  type DocumentKey,
+} from "@/features/editor/document/documentKey";
+import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
+import {
+  processExternalEventsForTest,
+  stopExternalWriteFeed,
+} from "./externalWriteFeed";
+import {
+  registerExternalWriteTarget,
+  useExternalWriteStore,
+} from "./externalWriteStore";
+
+vi.mock("./externalWriteCodexFanOut", () => ({ fanOutCodexChanges: vi.fn() }));
+
+const scene = { kind: "tree", id: "s", storage: "database" } as const;
+const entry = { kind: "codex", id: "c", phaseId: null } as const;
+const phase = { ...entry, phaseId: "phase" };
+const snippet = { kind: "snippet", id: "n" } as const;
+const event = { kind: "chronicle-event", id: "e" } as const;
+const draft = detailDraftKey({ ...entry, id: "detail-value:c:d" });
+const documents = [scene, entry, phase, snippet, event, draft];
+const close: Array<() => void> = [];
+
+beforeEach(() => {
+  registerExternalWriteProjectors({
+    reloadForeshadows: vi.fn(),
+    bumpChronicleRevision: vi.fn(),
+    reloadPlotThreads: vi.fn(),
+    reloadLabels: vi.fn(),
+    reloadProjects: vi.fn(),
+  });
+  for (const key of documents) close.push(registerExternalWriteTarget(key));
+  close.push(registerExternalWriteTarget({ ...entry }));
+  registerExternalWriteTarget({ ...scene, id: "closed" })();
+});
+
+afterEach(() => {
+  close.splice(0).forEach((dispose) => dispose());
+  useEditorSessionStore.getState().resetForProject();
+  stopExternalWriteFeed();
+});
+
+function deliver(
+  domain: string,
+  opType: string,
+  entityType: string,
+  entityId: string | null,
+  sceneId: string | null = null,
+) {
+  return processExternalEventsForTest(
+    [
+      {
+        id: 1,
+        eventUid: "uid",
+        projectId: "p",
+        sessionId: "other",
+        sequence: 1,
+        domain,
+        opType,
+        entityType,
+        entityId,
+        sceneId,
+        payload: "{}",
+        timestamp: 1,
+        prevHash: "0",
+        hash: "1",
+      },
+    ],
+    "p",
+  );
+}
+
+function expectDelivery(clean: DocumentKey[], dirty: DocumentKey[]) {
+  const { reloadNonce, conflicts } = useExternalWriteStore.getState();
+  expect(reloadNonce).toEqual(
+    Object.fromEntries(clean.map((key) => [encodeDocumentKey(key), 1])),
+  );
+  expect(conflicts.map((c) => c.documentKey)).toEqual(dirty);
+}
+
+it("復元した場面の宛先がなければ場面にだけ届ける", async () => {
+  useEditorSessionStore.getState().setDocumentDirty(scene, true);
+  await deliver("revision", "content.restore", "scene", null);
+  expectDelivery([], [scene]);
+});
+
+it.each(["codex.renamePropagate", "codex.renameUndo"])(
+  "%s に場面の宛先があれば絞る",
+  async (op) => {
+    close.push(registerExternalWriteTarget({ ...scene, id: "other" }));
+    await deliver("codex", op, "scene", scene.id, scene.id);
+    expectDelivery([scene], []);
+  },
+);
+
+it("復元の通知中に feed を止めたら残りの文書に届けない", async () => {
+  const unsubscribe = useExternalWriteStore.subscribe((state) => {
+    if (state.reloadNonce[encodeDocumentKey(scene)]) stopExternalWriteFeed();
+  });
+  close.push(unsubscribe);
+  await deliver(
+    "revision",
+    "project.snapshot.restore",
+    "project_snapshot",
+    "snapshot",
+  );
+  expectDelivery([], []);
+});
+
+it.each(["phase.create", "phase.update", "phase.delete"])(
+  "%s は一致した段階だけを再読する",
+  async (op) => {
+    close.push(registerExternalWriteTarget({ ...phase, phaseId: "other" }));
+    await deliver("codex", op, "phase", phase.phaseId);
+    expectDelivery([phase], []);
+  },
+);
+
+it("編集中の段階の上書きでは項目の本文と別の帯を出す", async () => {
+  useEditorSessionStore.getState().setDocumentDirty(phase, true);
+  await deliver("codex", "phase.update", "phase", phase.phaseId);
+  expectDelivery([], [phase]);
+});
+
+it.each([
+  ["codex", "codex.renamePropagate", "codex_entry"],
+  ["codex", "codex.renameUndo", "codex_rename"],
+  ["narrative", "narrative.commit.undo", "narrative_apply_commit"],
+  ["narrative", "narrative.commit.redo", "narrative_apply_commit"],
+  ["project", "project.snapshot.restore", "project_snapshot"],
+  ["revision", "project.snapshot.restore", "project_snapshot"],
+])("%s の %s は開いた全文書に一度ずつ届く", async (domain, op, type) => {
+  for (const key of [phase, event, draft])
+    useEditorSessionStore.getState().setDocumentDirty(key, true);
+  await deliver(domain, op, type, entry.id);
+  expectDelivery([scene, entry, snippet], [phase, event, draft]);
+});
+
+it("書換え先の項目が分かる更新では他の文書に届けない", async () => {
+  await deliver("codex", "entry.update", "codex_entry", entry.id);
+  expectDelivery([entry], []);
+});

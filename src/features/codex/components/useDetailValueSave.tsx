@@ -1,9 +1,17 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type { JSONContent } from "@tiptap/core";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import {
   externalDocumentStateKey,
+  registerExternalWriteTarget,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
 import { useDetailDraftConflict } from "@/features/concurrency/useDetailDraftConflict";
@@ -135,7 +143,8 @@ export function useDetailRowSave({
     () => ({ kind: "codex" as const, id, phaseId: null }),
     [id],
   );
-  const { draftKey, conflicted, drop } = useDetailDraftConflict(documentKey);
+  const { draftKey, conflicted, reloadNonce, drop } =
+    useDetailDraftConflict(documentKey);
   const [value, setValue] = useState(initial.value ?? "");
   const [editorKey, setEditorKey] = useState(0);
   const valueRef = useRef(value);
@@ -227,6 +236,44 @@ export function useDetailRowSave({
     },
   );
   const { schedule, flush, pause, resume, cancel, status } = autoSave;
+  useLayoutEffect(
+    () =>
+      draftKey
+        ? registerExternalWriteTarget(draftKey, () => status() !== "clean")
+        : undefined,
+    [draftKey, status],
+  );
+
+  const seenReload = useRef(reloadNonce);
+  const reloadClean = useEffectEvent(async (current: () => boolean) => {
+    if (conflicted || status() !== "clean") return;
+    const generation = editGeneration.current;
+    try {
+      const latest = await read();
+      if (
+        !current() ||
+        generation !== editGeneration.current ||
+        status() !== "clean"
+      )
+        return;
+      baseRef.current = latest;
+      replace(latest.value ?? "");
+      onSaved?.(latest);
+    } catch {
+      if (current()) toast.error(t("codex.store.loadFailed"));
+    }
+  });
+  useEffect(() => {
+    const previous = seenReload.current;
+    seenReload.current = reloadNonce;
+    if (reloadNonce <= previous) return;
+    let active = true;
+    void reloadClean(() => active);
+    return () => {
+      active = false;
+    };
+  }, [reloadNonce]);
+
   const { value: incoming, version, missing } = initial;
   useEffect(() => {
     if (!followInitial || status() !== "clean") return;
@@ -323,6 +370,8 @@ export function useDetailRowSave({
         baseRef.current = latest;
         replace(latest.value ?? "");
         onSaved?.(latest);
+        // 帯がこの後に出す合図の分はすでに読んだ。
+        seenReload.current = reloadNonce + 1;
         drop();
         resume();
       }}

@@ -70,6 +70,7 @@ import { onSceneVersionHandoff } from "@/features/editor/sceneVersionHandoff";
 import { subscribeSceneBodyHandoff } from "./useEditorPaneSceneVersionHandoff";
 import {
   externalDocumentStateKey,
+  useExternalReloadNonce,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
 import { holdConflict } from "@/features/concurrency/keepConflictHold";
@@ -290,9 +291,7 @@ function MountedSceneBlock({
   // を検知すると nonce を進める。dep に入れて DB から再ロードする
   // (EditorPane の externalReloadNonce と同じ契約)。conflict バナーの
   // "Reload" もこの nonce 経由で再ロードに到達する。
-  const externalReloadNonce = useExternalWriteStore(
-    (s) => s.reloadNonce[externalDocumentStateKey(documentKey)] ?? 0,
-  );
+  const externalReloadNonce = useExternalReloadNonce(documentKey);
   const inputTargetProjectionKey = JSON.stringify([
     inputScopeKey,
     encodeDocumentKey(documentKey),

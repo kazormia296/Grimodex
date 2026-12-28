@@ -223,6 +223,31 @@ describe("externalWriteFeed fan-out", () => {
     useInlineAiStore.getState().reset();
   });
 
+  it("版からの本文復元はその場面だけに届き、版の作成は通知しない", async () => {
+    const domain = "revision";
+    await processExternalEventsForTest(
+      [
+        ev({ domain, opType: "content.restore", sceneId: "scene-file" }),
+        ev({ domain, opType: "revision.create", sceneId: "other" }),
+      ],
+      "p1",
+    );
+    expect(useExternalWriteStore.getState().reloadNonce).toEqual({
+      "tree:file:scene-file": 1,
+    });
+  });
+
+  it.each(["undo", "redo"])(
+    "年表の取り込みの %s でも一覧を再読する",
+    async (action) => {
+      await processExternalEventsForTest(
+        [ev({ domain: "narrative", opType: `narrative.commit.${action}` })],
+        "p1",
+      );
+      expect(h.bumpChronicle).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("reloads codex store on codex domain events", async () => {
     await processExternalEventsForTest([ev({ domain: "codex" })], "p1");
     expect(h.loadCodex).toHaveBeenCalledTimes(1);

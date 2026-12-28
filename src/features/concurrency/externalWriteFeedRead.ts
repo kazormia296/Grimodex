@@ -6,6 +6,7 @@ import {
 } from "@/features/editor/document/documentKey";
 import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
+import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useExternalWriteStore } from "./externalWriteStore";
 import { setUnseenWriteDelivery } from "./keepConflictHold";
 import { and, asc, eq, gt, ne } from "drizzle-orm";
@@ -99,10 +100,7 @@ async function fetchExternalRowTargets(
   return rows.filter((row) => row.sessionId !== sessionId);
 }
 
-export function wasDeliveredDuringKeep(
-  document: DocumentKey,
-  sequence: number,
-) {
+function wasDeliveredDuringKeep(document: DocumentKey, sequence: number) {
   const delivered = deliveredSequences.get(encodeDocumentKey(document));
   return delivered !== undefined && sequence <= delivered;
 }
@@ -149,22 +147,43 @@ type ExternalRowTarget = Awaited<
   ReturnType<typeof fetchExternalRowTargets>
 >[number];
 
-/** 書き換えた文書を宛先に持たない操作。どの文書でも書き換えたかもしれないと数える。 */
-const UNADDRESSED_OPS = new Set([
-  "codex.renamePropagate",
-  "codex.renameUndo",
-  "project.snapshot.restore",
+const NARRATIVE_COMMITS = new Set([
   "narrative.commit.apply",
   "narrative.commit.undo",
   "narrative.commit.redo",
 ]);
+
+export function isNarrativeCommit(row: ExternalRowTarget) {
+  return row.domain === "narrative" && NARRATIVE_COMMITS.has(row.opType);
+}
+
+/** 改名元の項目や取消しの先頭の ID は、波及した文書の一覧ではない。 */
+const UNADDRESSED_OPS = new Set([
+  "codex.renamePropagate",
+  "codex.renameUndo",
+  "project.snapshot.restore",
+  ...NARRATIVE_COMMITS,
+]);
 const SCENE_BODY_DOMAINS = new Set(["editor", "revision", "tree"]);
+
+export function isSceneRestore(row: ExternalRowTarget) {
+  return row.domain === "revision" && row.opType === "content.restore";
+}
 
 export function mayRewriteDocument(
   row: ExternalRowTarget,
   document: DocumentKey,
 ): boolean {
-  if (UNADDRESSED_OPS.has(row.opType)) return true;
+  if (isSceneRestore(row)) {
+    const id =
+      row.sceneId ?? (row.entityType === "scene" ? row.entityId : null);
+    return document.kind === "tree" && (!id || id === document.id);
+  }
+  if (UNADDRESSED_OPS.has(row.opType)) {
+    return (
+      !row.sceneId || (document.kind === "tree" && document.id === row.sceneId)
+    );
+  }
   switch (document.kind) {
     case "tree":
       return row.sceneId === document.id && SCENE_BODY_DOMAINS.has(row.domain);
@@ -177,6 +196,39 @@ export function mayRewriteDocument(
     case "chronicle-event":
       return row.entityId === document.id && eventChangesDocumentAggregate(row);
   }
+}
+
+export function notifyEditorDocument(
+  documentKey: DocumentKey,
+  event: ChangeEventRow,
+  hold: boolean,
+): void {
+  // 「保持」の途中で先に届けた行は、poll が追いついた時に二度届けない。
+  if (wasDeliveredDuringKeep(documentKey, event.sequence)) return;
+  const state = useEditorSessionStore.getState();
+  const dirty =
+    state.isDocumentDirty?.(documentKey) ??
+    state.dirtyDocumentIds.has(documentKey.id);
+  const extStore = useExternalWriteStore.getState();
+  if (dirty || hold) {
+    extStore.pushConflict({
+      documentKey,
+      sceneId: documentKey.id,
+      domain: event.domain,
+      opType: event.opType,
+      entityId: event.entityId,
+    });
+  } else {
+    extStore.bumpReloadNonce(documentKey);
+  }
+}
+
+export function isUnaddressedWrite(event: ExternalRowTarget) {
+  // apply の書換え先は未確定。保持中の確認と年表の再読だけを続ける。
+  return (
+    UNADDRESSED_OPS.has(event.opType) &&
+    event.opType !== "narrative.commit.apply"
+  );
 }
 
 export function eventChangesDocumentAggregate(event: {

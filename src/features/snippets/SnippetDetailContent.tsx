@@ -87,6 +87,7 @@ import {
   externalDocumentStateKey,
   type ExternalEditConflict,
   useExternalWriteStore,
+  useExternalReloadNonce,
 } from "@/features/concurrency/externalWriteStore";
 import { holdConflict } from "@/features/concurrency/keepConflictHold";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
@@ -218,9 +219,7 @@ export function SnippetDetailContent({
     };
   }, [documentKey]);
   const documentStateKey = externalDocumentStateKey(documentKey);
-  const externalReloadNonce = useExternalWriteStore(
-    (state) => state.reloadNonce[documentStateKey] ?? 0,
-  );
+  const externalReloadNonce = useExternalReloadNonce(documentKey);
   const draft = useDetailDraftConflict(documentKey);
   const draftStateKey = externalDocumentStateKey(draft.draftKey!);
   const sharedConflict = useExternalWriteStore((s) =>

@@ -97,6 +97,7 @@ import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
   externalDocumentStateKey,
   useExternalWriteStore,
+  useExternalReloadNonce,
 } from "@/features/concurrency/externalWriteStore";
 import { holdConflict } from "@/features/concurrency/keepConflictHold";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
@@ -389,9 +390,7 @@ export function CodexDetailContent({
     [entry.id],
   );
   const documentStateKey = externalDocumentStateKey(documentKey);
-  const externalReloadNonce = useExternalWriteStore(
-    (state) => state.reloadNonce[documentStateKey] ?? 0,
-  );
+  const externalReloadNonce = useExternalReloadNonce(documentKey);
   const hasSharedConflict = useExternalWriteStore((state) =>
     state.conflicts.some(
       (conflict) =>

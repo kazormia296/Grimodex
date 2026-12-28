@@ -70,6 +70,7 @@ import {
   externalDocumentStateKey,
   useExternalWriteStore,
   isDraftConflict,
+  registerExternalWriteTarget,
   type ExternalEditConflict,
 } from "@/features/concurrency/externalWriteStore";
 import { holdConflict } from "@/features/concurrency/keepConflictHold";
@@ -377,6 +378,13 @@ export function DetailsTab({
     }),
     [entry.id],
   );
+
+  useLayoutEffect(() => {
+    const dispose = phases?.map(({ id }) =>
+      registerExternalWriteTarget(documentKeyForPhase(id)),
+    );
+    return () => dispose?.forEach((close) => close());
+  }, [documentKeyForPhase, phases]);
 
   const markPhaseDirty = useCallback(
     (phaseId: string) => {
@@ -808,6 +816,7 @@ export function DetailsTab({
 
   useEffect(() => {
     let active = true;
+    let listReload: "queued" | "covered" | undefined;
     // 合図が届いた時の衝突を控える。中央が帯を外しても、選択した読取りは続ける。
     const unsubscribe = useExternalWriteStore.subscribe((state, previous) => {
       if (state.reloadNonce === previous.reloadNonce) return;
@@ -820,8 +829,22 @@ export function DetailsTab({
       const conflicts = phaseConflicts(state.conflicts, entry.id);
       const selected = conflicts.find((c) => changed(c.documentKey));
       const key = selected?.documentKey ?? activePhaseDocumentKey;
-      if (key?.kind !== "codex" || !key.phaseId || !changed(key)) return;
-      const id = key.phaseId;
+      const id = key?.kind === "codex" && changed(key) ? key.phaseId : null;
+      // プレビュー・継承元は一覧から表示する。全文書への合図でも一覧は一度だけ読む。
+      const rows = usePhaseStore.getState().phasesByEntry[entry.id];
+      if (
+        !listReload &&
+        (id || rows?.some((phase) => changed(documentKeyForPhase(phase.id))))
+      ) {
+        listReload = "queued";
+        queueMicrotask(() => {
+          if (active && listReload === "queued")
+            void loadPhasesForEntry(entry.id);
+          listReload = undefined;
+        });
+      }
+      if (!id) return;
+      listReload = "covered"; // 下の refreshPhaseBinding が一覧を読む。
       const explicit = !!selected;
       const reloads = reloadsRef.current;
       if (!explicit && reloads.get(id)?.explicit) return;
@@ -922,7 +945,9 @@ export function DetailsTab({
     cancelPhaseContentSave,
     cancelPhaseSummarySave,
     clearPhaseDirtyIfSettled,
+    documentKeyForPhase,
     entry.id,
+    loadPhasesForEntry,
     readComposition,
     refreshPhaseBinding,
     schedulePhaseContentSave,
