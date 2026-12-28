@@ -91,6 +91,9 @@ vi.mock("./windows.js", async (original) => ({
   getWindow: ipc.window,
 }));
 
+// 構成案の適用は共有の定数がないため、ここで名前を 1 つ決める（呼びの引数に文字列を直接置かない）。
+const AI_TREE_PLAN_APPLY_COMMAND = "ai_tree_plan_apply";
+
 type Recorder = ReturnType<typeof createAgentRunRecorder>;
 type Native = NapiBackendLike &
   NativeMemoryBackend &
@@ -813,7 +816,9 @@ it.each([false, true])(
         updates: [],
       };
       const apply = () =>
-        invoke("ai_tree_plan_apply", { payload: structuredClone(payload) });
+        invoke(AI_TREE_PLAN_APPLY_COMMAND, {
+          payload: structuredClone(payload),
+        });
       if (stop) {
         expect(
           await invoke(MASTRA_AGENT_TURN_CANCEL_COMMAND, { turnId }),
