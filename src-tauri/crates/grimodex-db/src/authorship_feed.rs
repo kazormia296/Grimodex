@@ -77,6 +77,12 @@ fn feed_head_matches_snapshot(
     head == (version, Some(digest.to_owned()))
 }
 
+fn require_after_snapshot(after: Option<Value>, key: &Value) -> anyhow::Result<Value> {
+    after.with_context(|| format!("feed target has no canonical snapshot after write: {key}"))
+}
+
+/// Err の時は呼び手が必ず取引を捨てる。
+/// 先頭不一致の Err 自体では取引内の書込みは戻らない。
 pub(crate) fn write_and_append_feed_updates_in_tx(
     conn: &Connection,
     project_id: &str,
@@ -144,9 +150,7 @@ pub(crate) fn write_and_append_feed_updates_in_tx(
             project_id,
             &target.object_key,
         )?;
-        let Some(snapshot) = after else {
-            continue;
-        };
+        let snapshot = require_after_snapshot(after, &target.object_key)?;
         let after_version = snapshot.get("version").and_then(Value::as_i64);
         let after_digest = narrative_snapshot_digest(&snapshot)?;
         if target.before_digest == after_digest {

@@ -644,6 +644,18 @@ fn written_value_stays_visible_until_the_transaction_is_discarded() {
 }
 
 #[test]
+fn missing_snapshot_after_write_is_an_error_with_the_object_key() {
+    // 現在の読み取りは行が無いと None ではなく Err を返すため、None を直接渡す。
+    let key = target("entry-a", &["/content"]).object_key;
+    let err = require_after_snapshot(None, &key).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!("feed target has no canonical snapshot after write: {key}")
+    );
+}
+
+// 読み直しの Err だけでは削除は戻らないので、取引を捨てる前後を確かめる。
+#[test]
 fn removed_target_row_is_an_error_and_discarding_restores_it() {
     let db = db();
     project(&db);
@@ -666,6 +678,9 @@ fn removed_target_row_is_an_error_and_discarding_restores_it() {
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("not found in project"));
+        assert!(!tx
+            .prepare("SELECT 1 FROM codex_entries WHERE id='entry-a'")?
+            .exists([])?);
         drop(tx);
         Ok(())
     })
