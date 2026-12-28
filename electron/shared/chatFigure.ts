@@ -15,6 +15,11 @@ export const CHAT_FIGURE_LIMITS = {
   summaryChars: 4000,
 } as const;
 
+export const CHAT_FIGURE_FIXES = {
+  noteLineBreaks: "注記の改行を空白にしました。",
+  duplicateEdges: "重複した線をまとめました。",
+} as const;
+
 export type ChatFigureEdgeDirection = "forward" | "none";
 
 export interface ChatFigureNode {
@@ -120,7 +125,7 @@ function parseFigure(
         : rawNote;
     if (note !== null && !isText(note, limits.noteChars))
       return invalid("注記が正しくありません。");
-    if (note !== rawNote) fixes.push("注記の改行を空白にしました。");
+    if (note !== rawNote) fixes.push(CHAT_FIGURE_FIXES.noteLineBreaks);
     const rawNodes = readArray(field(value, "nodes"), limits.nodes);
     const rawEdges = readArray(field(value, "edges"), limits.edges);
     if (!rawNodes?.length || !rawEdges)
@@ -202,7 +207,7 @@ function parseFigure(
       edges.push({ from, to, label, direction });
     }
     if (edges.length !== rawEdges.length)
-      fixes.push("重複した線をまとめました。");
+      fixes.push(CHAT_FIGURE_FIXES.duplicateEdges);
     return {
       ok: true,
       figure: { version: 1, kind: "relation", title, nodes, edges, note },
