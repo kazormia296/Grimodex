@@ -142,6 +142,9 @@ async function fireReservation() {
   vi.useRealTimers();
 }
 
+// 実時間の待ちは、CI の負荷で既定の 1 秒を超えることがあるので、期待はそのままに待つ時間だけ延ばす。
+const WAIT_OPTIONS = { timeout: 10_000, interval: 20 };
+
 it("作成が5回続くと最後の2.5秒後に各場面を1回だけ照合する", async () => {
   vi.useFakeTimers();
   for (let i = 0; i < 5; i++) {
@@ -152,7 +155,10 @@ it("作成が5回続くと最後の2.5秒後に各場面を1回だけ照合す�
   expect(loadEntries).not.toHaveBeenCalled();
   await vi.advanceTimersByTimeAsync(1);
   vi.useRealTimers();
-  await vi.waitFor(() => expect(loadEntries).toHaveBeenCalledTimes(2));
+  await vi.waitFor(
+    () => expect(loadEntries).toHaveBeenCalledTimes(2),
+    WAIT_OPTIONS,
+  );
   expect(scannedIds()).toEqual(["scene-1", "scene-2", "scene-3"]);
   expect(recordedIds()).toEqual([scannedIds()]);
 });
@@ -172,7 +178,7 @@ it.each(["作成", "open", "明示"])(
     const run =
       kind === "明示" ? enqueueRescan() : kind === "open" ? start() : undefined;
     try {
-      await vi.waitFor(() => expect(scan).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(scan).toHaveBeenCalledOnce(), WAIT_OPTIONS);
       loadEntries.mockResolvedValue(entries);
       await fireReservation();
       expect(scan).toHaveBeenCalledOnce();
@@ -180,7 +186,10 @@ it.each(["作成", "open", "明示"])(
       first.resolve();
       await run;
     }
-    await vi.waitFor(() => expect(writeMarkers).toHaveBeenCalledTimes(2));
+    await vi.waitFor(
+      () => expect(writeMarkers).toHaveBeenCalledTimes(2),
+      WAIT_OPTIONS,
+    );
     expect(scan.mock.calls.map((call) => call[2])).toEqual([[alice], entries]);
   },
 );
@@ -200,7 +209,7 @@ it("3巡目の途中の作成も、上限に達した補いの後で拾う", asy
     .mockReturnValueOnce(third.promise);
   const run = start();
   try {
-    await vi.waitFor(() => expect(scan).toHaveBeenCalledTimes(3));
+    await vi.waitFor(() => expect(scan).toHaveBeenCalledTimes(3), WAIT_OPTIONS);
     loadEntries.mockResolvedValue(entries);
     await fireReservation();
     expect(scan).toHaveBeenCalledTimes(3);
@@ -208,7 +217,10 @@ it("3巡目の途中の作成も、上限に達した補いの後で拾う", asy
     third.resolve();
     await run;
   }
-  await vi.waitFor(() => expect(writeMarkers).toHaveBeenCalledTimes(4));
+  await vi.waitFor(
+    () => expect(writeMarkers).toHaveBeenCalledTimes(4),
+    WAIT_OPTIONS,
+  );
   expect(scan.mock.calls.map((call) => call[2])).toEqual([
     [alice],
     [chloe],
@@ -232,7 +244,10 @@ it("open の最後の読み直し後、片付く前の作成も拾う", async ()
   loadEntries.mockResolvedValue(entries);
   await fireReservation();
   await run;
-  await vi.waitFor(() => expect(writeMarkers).toHaveBeenCalledTimes(2));
+  await vi.waitFor(
+    () => expect(writeMarkers).toHaveBeenCalledTimes(2),
+    WAIT_OPTIONS,
+  );
   expect(scan.mock.calls.map((call) => call[2])).toEqual([[alice], entries]);
 });
 
@@ -387,7 +402,10 @@ it("持ち主が変わると打鍵待ちのまま終わり、戻れば中断し�
   const setDirty = useEditorSessionStore.getState().setDocumentDirty;
   setDirty("scene-1", true);
   const run = start();
-  await vi.waitFor(() => expect(readMissing).toHaveBeenCalledOnce());
+  await vi.waitFor(
+    () => expect(readMissing).toHaveBeenCalledOnce(),
+    WAIT_OPTIONS,
+  );
   setCurrentWorkspaceIdentity({ path: "/other", openRevision: 1 });
   await run;
   expect(scan).not.toHaveBeenCalled();
@@ -402,7 +420,10 @@ it("持ち主が変わると打鍵待ちのまま終わり、戻れば中断し�
 it("窓を閉じると入力待ちを打ち切り、枠が解けても再開しない", async () => {
   useEditorSessionStore.getState().setDocumentDirty("scene-1", true);
   const run = start();
-  await vi.waitFor(() => expect(readMissing).toHaveBeenCalledOnce());
+  await vi.waitFor(
+    () => expect(readMissing).toHaveBeenCalledOnce(),
+    WAIT_OPTIONS,
+  );
   const lease = acquireQuiescenceLease("window-close");
   try {
     await flushQuiescenceProviderStage("scene-writes");
@@ -431,10 +452,10 @@ it("明示の再走査が始まると古い組の書き込みを止め、静止�
   let rescan: Promise<void> | undefined;
   let lease: ReturnType<typeof acquireQuiescenceLease> | undefined;
   try {
-    await vi.waitFor(() => expect(scan).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(scan).toHaveBeenCalledOnce(), WAIT_OPTIONS);
     loadEntries.mockResolvedValue([chloe]);
     rescan = enqueueRescan();
-    await vi.waitFor(() => expect(scan).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(scan).toHaveBeenCalledTimes(2), WAIT_OPTIONS);
     lease = acquireQuiescenceLease("workspace-open");
     const drained = vi.fn();
     const flush = flushQuiescenceProviderStage("scene-writes").then(drained);
