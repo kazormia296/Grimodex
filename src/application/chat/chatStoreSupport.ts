@@ -192,6 +192,12 @@ export {
 
 export { isTruncatedStopReason };
 export {
+  createDraftStream,
+  runMastraChatStream,
+  shouldUseMastraChatStream,
+  normalTurnLoopOptions,
+} from "./chatNormalTurnStream";
+export {
   markFailedReply,
   mentionedScenesMetadata,
   replaceReplyRow,

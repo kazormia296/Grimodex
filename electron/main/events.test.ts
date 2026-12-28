@@ -277,6 +277,24 @@ describe("registerEventBus: napi TSFn 配線", () => {
     );
   });
 
+  it("回が所有する逐次通知は observer のみに渡し、遅着分も全窓に配らない", () => {
+    const backend = makeBackend();
+    const observer = vi.fn();
+    const win = makeWindow(1);
+    allWindows.push(win);
+    registerEventBus(backend, observer);
+    for (const kind of ["chunk", "done", "error"]) {
+      backend.capturedCallback?.(
+        `chat:stream-${kind}`,
+        '{"streamId":"mastra-chat:one"}',
+      );
+    }
+    expect(observer).toHaveBeenCalledTimes(3);
+    expect(win.webContents.send).not.toHaveBeenCalled();
+    backend.capturedCallback?.("chat:stream-chunk", '{"streamId":"ordinary"}');
+    expect(win.webContents.send).toHaveBeenCalledOnce();
+  });
+
   it("workspace observer を broadcast より先に通知する", () => {
     const backend = makeBackend();
     const order: string[] = [];
