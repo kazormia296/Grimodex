@@ -125,11 +125,15 @@ let history: () => {
 type Seen = { version: number; type: string; summary: string | null };
 let codex: () => {
   entries: ({ id: string } & Seen)[];
-  create: (data: {
-    type: string;
-    name: string;
-    summary?: string;
-  }) => Promise<{ id: string }>;
+  create: (
+    data: { type: string; name: string; summary?: string },
+    options?: { summaryForm: "stored" },
+  ) => Promise<{ id: string }>;
+  updateText: (
+    id: string,
+    patch: { summary: string },
+    options?: { summaryForm: "stored" },
+  ) => Promise<{ persisted: boolean }>;
   update: (
     id: string,
     patch: { name: string } | { summary: string },
@@ -391,7 +395,9 @@ it("復元で非正規の概要文書を渡すと作成を拒む", async () => {
   );
   expect(result).toMatchObject({
     ok: false,
-    message: expect.stringContaining("summaryForm"),
+    message: expect.stringContaining(
+      "summaryForm requires a canonical document",
+    ),
   });
   expect(
     await query("SELECT id FROM codex_entries WHERE name = ?", [name]),
@@ -435,14 +441,35 @@ it("項目の複製と別の作品からの複写で概要の出典が残る", a
   }
 });
 
-it("詳細欄で概要の LF を CRLF に変えて保存しても DB の AI の印を保つ", async () => {
-  const { createElement } = await renderer("react");
-  const { act, render } = await renderer("@testing-library/react/pure");
-  const { flushAllAutoSaves } = await renderer("@/hooks/useAutoSave");
-  const { CodexDetailContent } = await renderer(
-    "@/features/codex/components/CodexDetailContent",
+it("非正規の概要を複製すると写しだけが正規形になり AI の印を保つ", async () => {
+  const { buildDuplicateCodexEntry } = await renderer(
+    "@/features/codex/buildDuplicateCodexEntry",
   );
-  const tabs = await renderer("@/features/codex/components/DetailsTab");
+  const id = await createCodex("複製元");
+  const raw = JSON.stringify(JSON.parse(markedSummary()), null, 2);
+  const fixture = await openSqliteInChildProcess(
+    path.join(root!, "workspace", "grimodex.db"),
+  );
+  try {
+    await fixture
+      .prepare("UPDATE codex_entries SET summary = ? WHERE id = ?")
+      .run(raw, id);
+  } finally {
+    await fixture.close();
+  }
+  const read = (entryId: string) =>
+    query("SELECT * FROM codex_entries WHERE id = ?", [entryId]);
+  const source = await read(id);
+  expect(source).toMatchObject([{ summary: raw }]);
+  const data = await buildDuplicateCodexEntry(projectId, id);
+  expect(data).toMatchObject({ summary: markedSummary() });
+  const copy = await codex().create(data, { summaryForm: "stored" });
+  expect(copy.id).not.toBe(id);
+  expect(await read(copy.id)).toMatchObject([{ summary: markedSummary() }]);
+  expect(await read(id)).toEqual(source);
+});
+
+it("store の updateText に CRLF の平文を渡しても LF の概要の AI の印を保つ", async () => {
   const id = await createCodex("改行と出典");
   const entry = codex().entries.find((row) => row.id === id)!;
   const marked = JSON.parse(markedSummary());
@@ -451,21 +478,17 @@ it("詳細欄で概要の LF を CRLF に変えて保存しても DB の AI の�
     content: [{ ...marked.content[0].content[0], text }],
   }));
   const summary = JSON.stringify(marked);
-  // 入力だけを差し替え、保存値の判定・版の選択・自動保存は詳細欄を通す。
-  let change: (value: string) => void;
-  const tab = vi.spyOn(tabs, "DetailsTab").mockImplementation((props) => {
-    change = (props as { onSummaryChange: typeof change }).onSummaryChange;
-    return null;
-  });
   const invoke = vi.spyOn(bridge, "invoke");
-  const view = render(
-    createElement(CodexDetailContent, { entry, onDelete: vi.fn() }),
-  );
   try {
     for (const [i, value] of [summary, "甲\r\n乙"].entries()) {
       invoke.mockClear();
-      act(() => change(value));
-      await act(async () => flushAllAutoSaves());
+      expect(
+        await codex().updateText(
+          id,
+          { summary: value },
+          i === 0 ? { summaryForm: "stored" } : undefined,
+        ),
+      ).toMatchObject({ persisted: true });
       const updates = invoke.mock.calls.filter(
         ([cmd]) => cmd === "codex_update",
       );
@@ -485,9 +508,7 @@ it("詳細欄で概要の LF を CRLF に変えて保存しても DB の AI の�
       ).toEqual([{ summary, version: entry.version + i + 1 }]);
     }
   } finally {
-    view.unmount();
     invoke.mockRestore();
-    tab.mockRestore();
   }
 });
 

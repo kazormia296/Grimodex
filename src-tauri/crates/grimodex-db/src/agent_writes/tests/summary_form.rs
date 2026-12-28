@@ -247,7 +247,7 @@ fn human_update_requires_canonical_document() {
 }
 
 #[test]
-fn human_restore_refuses_noncanonical_empty_document() {
+fn human_create_refuses_noncanonical_empty_document() {
     let db = database();
     refused(
         &db,
