@@ -6299,6 +6299,22 @@ fn ai_tree_update_authority_paths(update: &AiTreePlanUpdateInput) -> Vec<String>
     paths
 }
 
+// フォルダとノートの作者の編集は、木の変更履歴に component として残る。
+// 統計の有無によらず、対象ノードの変更から順にたどる。
+const AI_TREE_HUMAN_PATH_SQL: &str = "SELECT path.value
+   FROM change_events c
+  CROSS JOIN narrative_change_transactions t
+     ON t.project_id = c.project_id AND t.source_change_event_uid = c.event_uid
+  CROSS JOIN narrative_change_events e
+     ON e.project_id = c.project_id AND e.canonical_change_event_uid = c.event_uid
+   JOIN json_each(e.changed_paths_json) path
+  WHERE c.project_id = ?1 AND c.domain = 'tree' AND c.op_type = 'tree.node.patch'
+    AND c.entity_id = ?2 AND t.origin = 'human'
+    AND json_extract(e.object_key_json, '$.kind') = 'component'
+    AND json_extract(e.object_key_json, '$.componentId') = 'tree-node:' || ?2
+    AND path.value IN (SELECT value FROM json_each(?3))
+  LIMIT 1";
+
 fn validate_ai_tree_update_authority(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -6316,22 +6332,9 @@ fn validate_ai_tree_update_authority(
         }
     }
 
-    // フォルダとノートの作者の編集は、木の変更履歴に component として残る。
     let human_path = conn
         .query_row(
-            "SELECT path.value
-               FROM change_events c
-               JOIN narrative_change_transactions t
-                 ON t.project_id = c.project_id AND t.source_change_event_uid = c.event_uid
-               JOIN narrative_change_events e
-                 ON e.project_id = c.project_id AND e.canonical_change_event_uid = c.event_uid
-               JOIN json_each(e.changed_paths_json) path
-              WHERE c.project_id = ?1 AND c.domain = 'tree' AND c.op_type = 'tree.node.patch'
-                AND c.entity_id = ?2 AND t.origin = 'human'
-                AND json_extract(e.object_key_json, '$.kind') = 'component'
-                AND json_extract(e.object_key_json, '$.componentId') = 'tree-node:' || ?2
-                AND path.value IN (SELECT value FROM json_each(?3))
-              LIMIT 1",
+            AI_TREE_HUMAN_PATH_SQL,
             params![project_id, node_id, serde_json::to_string(paths)?],
             |row| row.get::<_, String>(0),
         )
@@ -8620,13 +8623,7 @@ mod tests {
         assert!(error.to_string().contains("NEX_FIELD_AUTHORITY_DENIED"));
     }
 
-    fn patch_ai_created_node(
-        db: &Database,
-        id: &str,
-        node_type: &str,
-        before: Value,
-        after: Value,
-    ) -> i64 {
+    fn scaffold_ai_node(db: &Database, id: &str, node_type: &str) {
         let mut create = ai_tree_payload("ai-tree-scaffold");
         create.kind = "scaffold".into();
         create.creates[0].id = id.into();
@@ -8639,7 +8636,16 @@ mod tests {
             "nodeType": node_type, "title": id, "pos": {},
         })]);
         apply_ai_tree_plan(db, create).expect("AI scaffold");
+    }
 
+    fn patch_ai_created_node(
+        db: &Database,
+        id: &str,
+        node_type: &str,
+        before: Value,
+        after: Value,
+    ) -> i64 {
+        scaffold_ai_node(db, id, node_type);
         let fields = after.as_object().expect("metadata patch");
         let mut patch = tree_patch_payload(id, fields.clone(), None, "2026-08-13T01:01:00Z");
         patch.canonical_payload = Some(json!({
@@ -8652,29 +8658,33 @@ mod tests {
         row["version"].as_i64().expect("patched node version")
     }
 
-    #[test]
-    fn interactive_ai_tree_plan_after_scene_rename() {
-        let db = fixture();
-        let base_version = patch_ai_created_node(
-            &db,
-            "ai-scene",
-            "scene",
-            json!({"title": "ai-scene"}),
-            json!({"title": "Human title"}),
-        );
+    fn ai_rename_plan(id: &str, base_version: i64) -> ApplyAiTreePlanPayload {
         let mut plan = ai_tree_payload("ai-tree-rename");
         plan.updated_at = "2026-08-13T01:02:00Z".into();
         plan.creates.clear();
         plan.updates = vec![AiTreePlanUpdateInput {
-            id: "ai-scene".into(),
+            id: id.into(),
             base_version,
             placement: None,
             title: Some("New title".into()),
         }];
         plan.ops = Some(vec![json!({
-            "op": "rename", "nodeId": "ai-scene", "title": "New title",
+            "op": "rename", "nodeId": id, "title": "New title",
         })]);
-        let error = apply_ai_tree_plan(&db, plan).expect_err("scene title authority");
+        plan
+    }
+
+    fn assert_after_human_rename(id: &str, node_type: &str) {
+        let db = fixture();
+        let base_version = patch_ai_created_node(
+            &db,
+            id,
+            node_type,
+            json!({"title": id}),
+            json!({"title": "Human title"}),
+        );
+        let plan = ai_rename_plan(id, base_version);
+        let error = apply_ai_tree_plan(&db, plan).expect_err("title authority");
         assert!(
             error.to_string().contains("NEX_FIELD_AUTHORITY_DENIED"),
             "{error}"
@@ -8682,20 +8692,26 @@ mod tests {
     }
 
     #[test]
-    fn interactive_ai_tree_plan_after_folder_move() {
-        let db = fixture();
-        let base_version = patch_ai_created_node(
-            &db,
-            "ai-folder",
-            "folder",
-            json!({"parentId": "root", "sortOrder": "a0"}),
-            json!({"parentId": null, "sortOrder": "a2"}),
-        );
+    fn interactive_ai_tree_plan_after_scene_rename() {
+        assert_after_human_rename("ai-scene", "scene");
+    }
+
+    #[test]
+    fn interactive_ai_tree_plan_after_folder_rename() {
+        assert_after_human_rename("ai-folder", "folder");
+    }
+
+    #[test]
+    fn interactive_ai_tree_plan_after_note_rename() {
+        assert_after_human_rename("ai-note", "note");
+    }
+
+    fn ai_move_plan(id: &str, base_version: i64) -> ApplyAiTreePlanPayload {
         let mut plan = ai_tree_payload("ai-tree-move");
         plan.updated_at = "2026-08-13T01:02:00Z".into();
         plan.creates.clear();
         plan.updates = vec![AiTreePlanUpdateInput {
-            id: "ai-folder".into(),
+            id: id.into(),
             base_version,
             placement: Some(AiTreePlanPlacementInput {
                 parent_id: Some("created-parent".into()),
@@ -8704,13 +8720,88 @@ mod tests {
             title: None,
         }];
         plan.ops = Some(vec![json!({
-            "op": "move", "nodeId": "ai-folder", "newParentRef": "created-parent", "pos": {},
+            "op": "move", "nodeId": id, "newParentRef": "created-parent", "pos": {},
         })]);
-        let error = apply_ai_tree_plan(&db, plan).expect_err("folder placement authority");
+        plan
+    }
+
+    fn assert_after_human_move(id: &str, node_type: &str) {
+        let db = fixture();
+        let base_version = patch_ai_created_node(
+            &db,
+            id,
+            node_type,
+            json!({"parentId": "root", "sortOrder": "a0"}),
+            json!({"parentId": null, "sortOrder": "a2"}),
+        );
+        let plan = ai_move_plan(id, base_version);
+        let error = apply_ai_tree_plan(&db, plan).expect_err("placement authority");
         assert!(
             error.to_string().contains("NEX_FIELD_AUTHORITY_DENIED"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn interactive_ai_tree_plan_after_folder_move() {
+        assert_after_human_move("ai-folder", "folder");
+    }
+
+    #[test]
+    fn interactive_ai_tree_plan_after_scene_move() {
+        assert_after_human_move("ai-scene", "scene");
+    }
+
+    #[test]
+    fn interactive_ai_tree_plan_after_note_move() {
+        assert_after_human_move("ai-note", "note");
+    }
+
+    #[test]
+    fn interactive_ai_tree_plan_follow_up_on_ai_folder() {
+        for plan in [ai_rename_plan("ai-folder", 1), ai_move_plan("ai-folder", 1)] {
+            let db = fixture();
+            scaffold_ai_node(&db, "ai-folder", "folder");
+            apply_ai_tree_plan(&db, plan).expect("AI folder follow-up");
+        }
+    }
+
+    #[test]
+    fn ai_tree_plan_history_order_with_and_without_statistics() -> anyhow::Result<()> {
+        let db = fixture();
+        patch_ai_created_node(
+            &db,
+            "ai-note",
+            "note",
+            json!({"title": "ai-note"}),
+            json!({"title": "Human title"}),
+        );
+        db.with_conn(|conn| {
+            for analyzed in [false, true] {
+                if analyzed {
+                    conn.execute_batch("ANALYZE")?;
+                }
+                let error =
+                    validate_ai_tree_update_authority(conn, "p1", "ai-note", &["/title".into()])
+                        .expect_err("title authority");
+                assert!(error.to_string().contains("NEX_FIELD_AUTHORITY_DENIED"));
+                validate_ai_tree_update_authority(conn, "p1", "ai-note", &["/parentId".into()])?;
+
+                let plan = conn
+                    .prepare(&format!("EXPLAIN QUERY PLAN {AI_TREE_HUMAN_PATH_SQL}"))?
+                    .query_map(params!["p1", "ai-note", r#"["/title"]"#], |row| {
+                        row.get::<_, String>(3)
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let order: Vec<_> = plan
+                    .iter()
+                    .filter_map(|detail| detail.split_whitespace().nth(1))
+                    .filter(|alias| matches!(*alias, "c" | "t" | "e"))
+                    .collect();
+                assert_eq!(order, ["c", "t", "e"], "analyzed={analyzed}: {plan:?}");
+            }
+            Ok(())
+        })
     }
 
     #[test]
