@@ -16,6 +16,37 @@ afterEach(async () => {
   await i18next.changeLanguage("ja");
 });
 
+it("ページだけの返答は題と説明を読み上げる", async () => {
+  await i18next.changeLanguage("ja");
+  const page = {
+    version: 1,
+    kind: "html",
+    title: "航路",
+    summary: "島への道",
+    html: "<p>海図</p>",
+    refs: [],
+  };
+  render(
+    <AccessibleChatTranscriptDialog
+      messages={[
+        {
+          id: "reply",
+          sessionId: "s",
+          role: "assistant",
+          content: "",
+          createdAt: "",
+          metadata: JSON.stringify({
+            tool_calls: [null, { name: "show_page", page }],
+          }),
+        },
+      ]}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "会話全文を読む" }));
+  expect(screen.getByText("航路 島への道")).toBeInTheDocument();
+  expect(screen.queryByText(/海図/)).toBeNull();
+});
+
 it.each([
   {
     language: "ja",

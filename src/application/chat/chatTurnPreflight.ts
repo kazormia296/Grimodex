@@ -1,3 +1,5 @@
+import { CHAT_PAGES_OPEN } from "@/../electron/shared/chatPageAvailability";
+import { SHOW_PAGE } from "@/../electron/shared/chatPageTool";
 import { CHAT_FIGURES_OPEN } from "@/../electron/shared/chatFigureAvailability";
 import {
   SHOW_FIGURE,
@@ -117,6 +119,7 @@ interface ChatTurnPreflightRuntimePorts {
 }
 
 export interface ChatTurnPreflightOptions {
+  pageRevision?: (message: ChatMessage) => number | undefined;
   relationPath?: ChatContextTurnSeed["relationPath"];
   _pathSend?: ChatContextTurnSeed["pathSend"];
   _rateLimitRetry?: number;
@@ -598,17 +601,32 @@ export function createChatTurnPreflight(
           mapBoardId: preparationSeed.mapBoardId,
         };
         if (
-          CHAT_FIGURES_OPEN &&
+          (CHAT_FIGURES_OPEN || CHAT_PAGES_OPEN) &&
           !publicWebSearchPath &&
           useAgentPath &&
-          agentModeForThisSend &&
-          turnAgentToolsSnapshot.some(({ name }) => name === SHOW_FIGURE)
+          agentModeForThisSend
         ) {
-          snapshotInput.showFigureAvailable = true;
-          if (activeSessionId) {
+          if (
+            CHAT_FIGURES_OPEN &&
+            turnAgentToolsSnapshot.some(({ name }) => name === SHOW_FIGURE)
+          )
+            snapshotInput.showFigureAvailable = true;
+          if (
+            CHAT_PAGES_OPEN &&
+            turnAgentToolsSnapshot.some(({ name }) => name === SHOW_PAGE)
+          )
+            snapshotInput.showPageAvailable = true;
+          if (
+            activeSessionId &&
+            (snapshotInput.showFigureAvailable ||
+              snapshotInput.showPageAvailable)
+          ) {
             snapshotInput.figureHistory = captureFigureHistory(
               activeSessionId,
               initialMessages,
+              snapshotInput.showPageAvailable
+                ? options?.pageRevision
+                : undefined,
             );
           }
         }

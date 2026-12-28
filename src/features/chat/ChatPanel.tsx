@@ -5,6 +5,7 @@ import {
   subscribePendingAgentApproval,
 } from "@/application/chat/agentApprovalRegistry";
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
+import { takePageRevision } from "./page/pageRevision";
 import type { AgentRunSendOptions } from "@/application/chat/agentRunInterruptionEntry";
 import {
   Suspense,
@@ -1005,6 +1006,7 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
       // スラッシュコマンド由来の一回限りの指示 (/brainstorm の VS 等) は
       // sendMessage の commandInstruction (L6) へ。残りは送信オプションとして渡す。
       const { commandInstruction, ...rest } = options ?? {};
+      const pageRevision = takePageRevision(liveChatState.activeSessionId);
       // Flush the active scope document so prompt construction reads the
       // latest Scene, Codex, or Snippet content from persistence.
       try {
@@ -1041,6 +1043,7 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
             : null;
         const sendOptions: AgentRunSendOptions = {
           ...rest,
+          ...(pageRevision && { pageRevision }),
           _onAccepted: () => {
             settleAcceptance({ accepted: true });
             if (NIR1_LOCAL_GENERATION_UI_ENABLED && nir1LocalSend) {

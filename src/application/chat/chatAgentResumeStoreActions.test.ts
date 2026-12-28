@@ -20,6 +20,7 @@ import {
 const mocks = vi.hoisted(() => ({
   enabled: true,
   figures: false,
+  pages: false,
   restricted: false,
   englishUnloaded: false,
   approvalEnabled: false,
@@ -43,6 +44,11 @@ const mocks = vi.hoisted(() => ({
   recall: vi.fn(),
   beforeLoad: vi.fn(),
   reserveTimelapse: vi.fn(() => ({ commit: vi.fn(), discard: vi.fn() })),
+}));
+vi.mock("@/../electron/shared/chatPageAvailability", () => ({
+  get CHAT_PAGES_OPEN() {
+    return mocks.pages;
+  },
 }));
 vi.mock("@/../electron/shared/chatFigureAvailability", () => ({
   get CHAT_FIGURES_OPEN() {
@@ -350,6 +356,7 @@ beforeEach(() => {
 
 afterEach(() => {
   mocks.figures = false;
+  mocks.pages = false;
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -2748,11 +2755,12 @@ it.each([true, false])(
   "再開用の道具に合わせて図の指示を選ぶ（定義あり: %s）",
   async (available) => {
     mocks.figures = true;
+    mocks.pages = true;
     const { resume, chat } = await setup();
     chat.setState({
       sessionAgentToolsSnapshot: [
         {
-          name: available ? "show_figure" : "get_scene",
+          name: available ? "show_figure" : "show_page",
           description: "道具",
           inputSchema: { type: "object", properties: {}, required: [] },
         },
@@ -2760,6 +2768,7 @@ it.each([true, false])(
     });
     await resume!();
     expect(mocks.prepare.mock.calls[0][0].showFigureAvailable).toBe(available);
+    expect(mocks.prepare.mock.calls[0][0].showPageAvailable).toBe(!available);
   },
 );
 

@@ -15,6 +15,7 @@ import type {
   ChatEgressScopeState,
 } from "@/features/chat/chatEgressClosure";
 import { PROFILE_ACTIVATION_UI_ENABLED } from "@/features/profile-egress/profileActivationAvailability";
+import { pageMessageText } from "@/features/chat/page/pageMessageText";
 import { useChatStore } from "@/features/chat/chatStore";
 import {
   resolveScopeSessionKey,
@@ -532,7 +533,7 @@ function ConnectedAiSurface({
         .map((message, index, visible) => ({
           id: message.id,
           role: message.role as "user" | "assistant",
-          text: message.content,
+          text: pageMessageText(message),
           streaming:
             isStreaming &&
             index === visible.length - 1 &&

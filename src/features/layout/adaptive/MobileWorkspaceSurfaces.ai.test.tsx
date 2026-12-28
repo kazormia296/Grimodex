@@ -85,6 +85,41 @@ describe("ConnectedMobileWorkspaceSurface AI readiness", () => {
     await i18n.changeLanguage("ja");
   });
 
+  it("会話のページは題と説明だけを文字で表示する", async () => {
+    const page = {
+      version: 1,
+      kind: "html",
+      title: "航路",
+      summary: "島への道",
+      html: "<p>海図</p>",
+      refs: [],
+    };
+    useChatStore.setState({
+      sessions: [chatSession("chat-1", "scene-1")],
+      activeSessionId: "chat-1",
+      messages: [
+        {
+          id: "reply",
+          sessionId: "chat-1",
+          role: "assistant",
+          content: "",
+          createdAt: "",
+          metadata: JSON.stringify({
+            tool_calls: [{ name: "show_page", page }],
+          }),
+        },
+      ],
+    });
+    render(
+      <ConnectedMobileWorkspaceSurface
+        surface="ai"
+        onOpenSettings={() => {}}
+      />,
+    );
+    expect(await screen.findByText("航路 島への道")).toBeInTheDocument();
+    expect(screen.queryByText(/海図/)).toBeNull();
+  });
+
   it("keeps the draft editable but blocks submit until the provider is ready", () => {
     const onOpenSettings = vi.fn();
     render(

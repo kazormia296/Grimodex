@@ -1,3 +1,5 @@
+import { SHOW_PAGE } from "@/../electron/shared/chatPageTool";
+import { buildPageSummary, lastPage } from "../page/buildPageSummary";
 import { parseStoredChatFigure } from "@/../electron/shared/chatFigure";
 import { SHOW_FIGURE } from "@/../electron/shared/chatFigureTool";
 import {
@@ -38,6 +40,8 @@ export async function prepareFigureAttachment(
   input: ChatContextPreparationInput,
   history: ChatContextPreparationSnapshotInput["figureHistory"],
   current: () => boolean,
+  pageAvailable: boolean,
+  figureAvailable: boolean,
 ) {
   const { projectId, sessionId, workspaceIdentity } = input;
   const isCurrent = () => {
@@ -62,17 +66,22 @@ export async function prepareFigureAttachment(
     return;
   // 再開時はその回より前に限った履歴が直接渡される。
   const tools = useChatStore.getState().sessionAgentToolsSnapshot;
-  if (!history && tools && !tools.some(({ name }) => name === SHOW_FIGURE))
-    return;
-  const figure = lastFigure(
-    (history ?? captureFigureHistory(sessionId, input.messages)).metadata,
-  );
-  if (!figure) return;
+  const allowed = (tool: string) =>
+    history || !tools || tools.some(({ name }) => name === tool);
+  const source = history ?? captureFigureHistory(sessionId, input.messages);
+  const figure =
+    figureAvailable && allowed(SHOW_FIGURE)
+      ? lastFigure(source.metadata)
+      : null;
+  const page = pageAvailable && allowed(SHOW_PAGE) ? lastPage(source) : null;
+  if (!figure && !page) return;
 
   const rows = await listCodexContextMetadata(projectId);
   const entryIds = new Set(rows.map(({ id }) => id));
-  for (const { codexId } of figure.nodes)
+  for (const { codexId } of figure?.nodes ?? [])
     if (codexId !== null) entryIds.add(codexId);
+  for (const { kind, id } of page?.refs ?? [])
+    if (kind === "codex") entryIds.add(id);
   const ids = [...entryIds];
   const watch = createEntryExclusionWatch(ids);
   if (watch.unsettled() || !isCurrent()) return;
@@ -99,7 +108,20 @@ export async function prepareFigureAttachment(
   const project = await fetchProjectContext(projectId);
   if (!project) return;
   const lang = project.language === "en" ? "en" : "ja";
-  const summary = buildFigureSummary(figure, { ids: excluded, names }, lang);
+  const diagram =
+    figure && buildFigureSummary(figure, { ids: excluded, names }, lang);
+  const document =
+    page &&
+    (await buildPageSummary(
+      page,
+      !!source.revise,
+      projectId,
+      rows,
+      excluded,
+      names,
+      lang,
+    ).catch(() => undefined));
+  const summary = [diagram, document].filter(Boolean).join("\n\n");
   if (!summary) return;
   return {
     summary,
