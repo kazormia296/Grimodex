@@ -1279,10 +1279,14 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
     [codexApproval, updateCodexApprovals],
   );
   const renderViewportMessage = useCallback(
-    (message: ChatMessageType, streaming: boolean) => (
+    (message: ChatMessageType, viewportStreaming: boolean) => (
       <ChatMessage
         msg={message}
-        isStreaming={streaming}
+        isStreaming={
+          message.role === "assistant" && !otherSessionWaiting
+            ? isStreaming
+            : viewportStreaming
+        }
         onInsert={insertFromChat}
         onExtractCodexQuick={handleExtractCodexQuick}
         onExtractCodexDetailed={handleExtractCodexDetailed}
@@ -1306,6 +1310,7 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
       handleContextMenu,
       handleDeleteMessage,
       isStreaming,
+      otherSessionWaiting,
       handleEditMessage,
       handleExtractCodexDetailed,
       handleExtractCodexQuick,

@@ -386,35 +386,73 @@ describe("ChatPanel", () => {
     expect(viewport).toHaveTextContent("答えを待っている");
     expect(viewport).toHaveTextContent("どちらに進む？");
     expect(screen.queryByText("別の会話が答えを待っています")).toBeNull();
+  });
+
+  it("回答待ちの返答では回が終わるまで再生成・挿入・抽出・スニペットを出さない", async () => {
+    const user = userEvent.setup();
+    const runtime = await showBWhileAWaits();
+    const showReply = (sessionId: string) =>
+      act(() =>
+        useChatStore.setState({
+          activeSessionId: sessionId,
+          messages: [
+            {
+              id: `u${sessionId}`,
+              role: "user",
+              sessionId,
+              content: "質問です",
+              createdAt: "1",
+            },
+            {
+              id: sessionId,
+              role: "assistant",
+              sessionId,
+              content: `返答${sessionId}`,
+              createdAt: "2",
+            },
+          ],
+        }),
+      );
+    const expectReplyActions = async (id: string) => {
+      await user.click(screen.getByTestId(`message-actions-${id}`));
+      for (const action of [
+        "insert-to-editor",
+        "extract-codex-quick",
+        "save-snippet-quick",
+        "extract-codex-detailed",
+        "save-snippet-detailed",
+        "regenerate",
+      ]) {
+        expect(screen.getByTestId(`${action}-${id}`)).toBeInTheDocument();
+      }
+    };
+    showReply("B");
+    await expectReplyActions("B");
+    expect(screen.queryByTestId("delete-message-B")).toBeNull();
+    await user.keyboard("{Escape}");
+
+    showReply("A");
+    expect(screen.getByText("どちらに進む？")).toBeInTheDocument();
+    expect(screen.getByText("返答A")).toBeInTheDocument();
+    expect(screen.queryByTestId("insert-to-editor-A")).toBeNull();
+    expect(screen.queryByTestId("extract-codex-quick-A")).toBeNull();
+    expect(screen.queryByTestId("save-snippet-quick-A")).toBeNull();
+    expect(screen.queryByTestId("message-actions-A")).toBeNull();
+    expect(screen.queryByTestId("regenerate-A")).toBeNull();
+    await user.click(screen.getByTestId("message-actions-uA"));
+    expect(screen.getByTestId("message-actions-menu-uA")).toBeInTheDocument();
+    expect(screen.queryByTestId("edit-message-uA")).toBeNull();
+    expect(screen.queryByTestId("delete-message-uA")).toBeNull();
+    await user.keyboard("{Escape}");
+
     act(() =>
-      useChatStore.setState({
-        messages: [
-          {
-            id: "u",
-            role: "user",
-            sessionId: "A",
-            content: "質問です",
-            createdAt: "1",
-          },
-          {
-            id: "a",
-            role: "assistant",
-            sessionId: "A",
-            content: "途中です",
-            createdAt: "2",
-          },
-        ],
-      }),
+      runtime.resolve("A", buildAskUserResult("ask", { answers: [] }, "")),
     );
-    for (const id of ["u", "a"]) {
-      await user.click(await screen.findByTestId(`message-actions-${id}`));
-      expect(
-        screen.getByTestId(`message-actions-menu-${id}`),
-      ).toBeInTheDocument();
-      expect(screen.queryByTestId(`edit-message-${id}`)).toBeNull();
-      expect(screen.queryByTestId(`delete-message-${id}`)).toBeNull();
-      await user.keyboard("{Escape}");
-    }
+    expect(screen.queryByTestId("message-actions-wrapper-A")).toBeNull();
+    await act(async () => useChatStore.setState({ isStreaming: false }));
+    vi.mocked(chatApi.listSessions).mockResolvedValue([]);
+    await expectReplyActions("A");
+    expect(screen.getByTestId("delete-message-A")).toBeInTheDocument();
   });
 
   it("別の会話の回答待ちでも回が終わるまで発言の編集を表示しない", async () => {
