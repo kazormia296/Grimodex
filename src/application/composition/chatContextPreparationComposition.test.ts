@@ -880,6 +880,7 @@ describe("最初の送信に採択された Codex の露出", () => {
       vi.stubGlobal("DOMParser", dom.DOMParser);
       vi.stubGlobal("Document", dom.Document);
       vi.stubGlobal("Element", dom.Element);
+      vi.stubGlobal("HTMLTemplateElement", dom.HTMLTemplateElement);
     });
     const note = {
       ...scene,
@@ -981,17 +982,41 @@ describe("最初の送信に採択された Codex の露出", () => {
       m.listNodes.mockResolvedValue([
         { ...scene, contextMode: null, archivedAt: null },
       ]);
-      const target = pageRow(page);
+      const html = `<html><head><title>海図</title></head><body><template><template data-name="海">島</template></template>${page.html}</body></html>`;
+      const target = pageRow({ ...page, html });
       const history = captureFigureHistory(
         "session",
         [target, pageRow({ ...page, title: "別の題" })],
         (msg) => (msg === target ? 0 : undefined),
       );
       const result = await prepare(pageSend, history);
-      expect(result.prompt).toContain(`直すページのHTML:\n${page.html}`);
+      expect(result.prompt).toContain(`直すページのHTML:\n${html}`);
       expect(result.prompt).not.toContain("別の題");
-      expect(result.volatileTail).toContain(page.html);
+      expect(result.volatileTail).toContain(html);
       expect((await prepare(pageSend)).prompt).not.toContain(page.html);
+    });
+    it("直すページを解析できなくても図は添える", async () => {
+      m.pages = true;
+      const target = pageRow({ ...page, refs: [] });
+      const history = captureFigureHistory(
+        "session",
+        [row(figure), target],
+        (msg) => (msg === target ? 0 : undefined),
+      );
+      const parser = vi.spyOn(DOMParser.prototype, "parseFromString");
+      try {
+        parser.mockImplementationOnce(() => {
+          throw new Error("parse failed");
+        });
+        const result = await prepare(
+          { ...pageSend, showFigureAvailable: true },
+          history,
+        );
+        expect(result.prompt).toContain(heading);
+        expect(result.prompt).not.toContain(pageHeading);
+      } finally {
+        parser.mockRestore();
+      }
     });
     it.each([
       { title: "秘密の船長" },
@@ -1003,6 +1028,20 @@ describe("最初の送信に採択された Codex の露出", () => {
       { html: "<ruby>白い<rp>(</rp><rt>しろい</rt><rp>)</rp></ruby>船長" },
       { html: "<ruby>秘密の<rt>船&#x9577;</rt></ruby>" },
       { html: "<p>星の&#x5cac;</p>" },
+      { html: "<html><head><title>星の&#x5cac;</title></head></html>" },
+      { html: "<template>秘密の<b>船</b>長</template>" },
+      {
+        html: "<template><template>北の<rt>&#x5cac;</rt></template></template>",
+      },
+      {
+        html: "<template><template><ruby>白い<rp>(</rp><rt>しろい</rt><rp>)</rp></ruby>船長</template></template>",
+      },
+      { html: '<html data-ref="closed&#45;id"><body>海</body></html>' },
+      { html: '<html><head><meta content="北の&#x5cac;"></head></html>' },
+      { html: '<p class="海" data-name="秘密の船&#x9577;">島</p>' },
+      {
+        html: '<template><template><input value="note&#45;private"></template></template>',
+      },
       { html: '<img alt="白い船&#x9577;">' },
       { html: '<p title="closed&#45;id">海</p>' },
       { html: '<p aria-label="秘密の船&#x9577;">海</p>' },

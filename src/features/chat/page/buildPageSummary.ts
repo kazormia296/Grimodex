@@ -27,16 +27,24 @@ function decodedPageTexts(html: string): string[] {
   const doc = new DOMParser().parseFromString(html, "text/html");
   const select = (selector: string) =>
     Document.prototype.querySelectorAll.call(doc, selector);
-  const body = select("body")[0];
-  const texts = [body.textContent ?? ""];
-  for (const node of select("[alt],[title],[aria-label]")) {
-    for (const attr of ["alt", "title", "aria-label"]) {
-      const value = Element.prototype.getAttribute.call(node, attr);
-      if (value) texts.push(value);
+  const texts: string[] = [];
+  const fragments: DocumentFragment[] = [];
+  function collect(elements: NodeListOf<Element>) {
+    for (const node of elements) {
+      const attributes = Reflect.get(Element.prototype, "attributes", node);
+      for (const { value } of attributes) if (value) texts.push(value);
+      if (node instanceof HTMLTemplateElement) fragments.push(node.content);
     }
   }
-  for (const node of select("rt,rp")) Element.prototype.remove.call(node);
-  texts.push(body.textContent ?? "");
+  collect(select("*"));
+  // 入れ子の template も、ルビを取り除く前にすべて集める。
+  for (const fragment of fragments) collect(fragment.querySelectorAll("*"));
+  for (const root of [select("head")[0], select("body")[0], ...fragments]) {
+    texts.push(root.textContent ?? "");
+    for (const node of root.querySelectorAll("rt,rp"))
+      Element.prototype.remove.call(node);
+    texts.push(root.textContent ?? "");
+  }
   return texts;
 }
 
