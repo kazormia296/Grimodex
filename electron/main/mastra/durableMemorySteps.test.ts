@@ -1,4 +1,7 @@
-import type { MastraDBMessage } from "@mastra/core/agent";
+import type {
+  IterationCompleteContext,
+  MastraDBMessage,
+} from "@mastra/core/agent";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import {
   createRecordingAudit,
@@ -6,6 +9,7 @@ import {
   type NetworkGuard,
 } from "./agentModel.testSupport.js";
 import { MemoryRuntimeOwner } from "./memoryRuntimeOwner.js";
+import { createDurableMemorySteps } from "./durableMemorySteps.js";
 import type { MastraAgentToolBinding } from "./agentToolAdapter.js";
 import type { AgentSend, AgentWireMessage } from "./agentWire.js";
 import type {
@@ -799,6 +803,70 @@ it.each([
     expect(memoryMessageWrite).not.toHaveBeenCalled();
   },
 );
+
+it("rejects a finish whose iteration does not match the durable step number", async () => {
+  const memoryStepClose = vi.fn(async () => "{}");
+  const steps = createDurableMemorySteps(
+    {
+      memoryStepOpen: async (step: MemoryStepOpen) =>
+        JSON.stringify({
+          runId: step.runId,
+          stepNumber: step.stepNumber,
+          sdkMessageId: "assistant",
+        }),
+      memoryStepFill: async (step: MemoryStepFill) =>
+        JSON.stringify({
+          runId: step.runId,
+          stepNumber: step.stepNumber,
+          sdkMessageId: "assistant",
+        }),
+      memoryStepClose,
+    } as unknown as Parameters<typeof createDurableMemorySteps>[0],
+    {
+      runId: "run",
+      turnId: "turn",
+      projectId: "project",
+      chatSessionId: "thread",
+    },
+    "assistant",
+    new AbortController().signal,
+    new Map(),
+  );
+  await steps.open([toolCall("call", "scene")]);
+  await steps.fill("call", "get_scene", "scene text");
+
+  const result = await steps.finish({
+    runId: "run",
+    threadId: "thread",
+    iteration: 2,
+    messages: [
+      {
+        role: "assistant",
+        id: "assistant",
+        threadId: "thread",
+        content: {
+          parts: [
+            {
+              type: "tool-invocation",
+              toolInvocation: {
+                state: "result",
+                toolCallId: "call",
+                toolName: "get_scene",
+                args: { id: "scene" },
+                result: "scene text",
+              },
+            },
+          ],
+        },
+      },
+    ],
+    toolResults: [{ id: "call", name: "get_scene", result: "scene text" }],
+  } as IterationCompleteContext);
+
+  expect(memoryStepClose).not.toHaveBeenCalled();
+  expect(result).toEqual({ continue: false });
+  expect(() => steps.assertReady()).toThrow("MASTRA_MEMORY_STEP_MISMATCH");
+});
 
 it("admits reuse of a call ID in a later provider response", async () => {
   const {
