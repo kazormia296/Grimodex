@@ -283,6 +283,7 @@ async function fixture() {
   const owner = { backend, profile, identity, projectId, sender };
   const exchange = createMainAgentApprovalExchange(owner, {
     port: recorder,
+    acquireWait: () => () => undefined,
     onPending,
     buildCard: buildAgentApprovalCard,
     newId: () => interactionId,

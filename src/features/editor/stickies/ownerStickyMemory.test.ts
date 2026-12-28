@@ -32,6 +32,7 @@ vi.mock("./editorStickyStore", () => ({
 }));
 vi.mock("@/application/project/currentProjectAuthority", () => ({
   getCurrentProjectId: () => h.projectId,
+  subscribeCurrentProjectChange: () => () => false,
 }));
 vi.mock("sonner", () => ({ toast: { error: h.toast } }));
 

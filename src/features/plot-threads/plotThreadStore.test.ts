@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 const currentProject = { value: "p1" };
 vi.mock("@/application/project/currentProjectAuthority", () => ({
   getCurrentProjectId: () => currentProject.value,
+  subscribeCurrentProjectChange: () => () => false,
 }));
 vi.mock("@/features/timelapse/recorder", () => ({
   recordChangeEvent: vi.fn(),

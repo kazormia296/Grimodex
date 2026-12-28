@@ -34,6 +34,7 @@ const GRANT_KEYS = [
   "chatMessageId",
   "mainOwnedProvenanceId",
 ] as const;
+export const AGENT_APPROVAL_LIMIT_TEXT = "承認を求められる数の上限を超えた。";
 const REFUSAL_REASONS = [
   "not_protected",
   "duplicate",
@@ -46,6 +47,7 @@ const REFUSAL_REASONS = [
   "model_version_mismatch",
   "version_missing",
   "request_too_large",
+  "too_many_approvals",
   "port_failed",
   "unavailable",
 ] as const satisfies readonly Extract<

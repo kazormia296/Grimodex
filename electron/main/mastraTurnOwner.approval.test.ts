@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { AGENT_RUN_FIXED_TEXT_LOCALES } from "../shared/agentRunFixedTextLocales.js";
 import { AGENT_APPROVAL_WAIT_TIMEOUT_MS } from "./agentApprovalExchange.js";
-import { approvalFixture } from "./mastraApproval.testSupport.js";
+import { approvalFixture, scaffold } from "./mastraApproval.testSupport.js";
 import { consumeAndBindAgentAuthorityCapability } from "./ipc.js";
 import { fixture, projectId } from "./mastraTurnOwner.stopWrite.testSupport.js";
 
@@ -43,6 +43,44 @@ const card = JSON.stringify({
   primaryCodexId: null,
   locationCodexId: null,
   revealSceneId: null,
+});
+
+it("6件目の上限拒否を、他の拒否と同じ形で AI に返す", async () => {
+  const { approval, wiring } = approvalFixture(false);
+  const calls = Array.from({ length: 6 }, (_, i) => ({
+    id: `call-${i}`,
+    name: "apply_ai_tree_plan" as const,
+    input: scaffold,
+  }));
+  const h = fixture(calls, "", { approval });
+  const send = vi.spyOn(h.backend, "sendAgentMessage");
+  const opened = approval.runs.opened;
+  vi.spyOn(approval.runs, "opened").mockImplementation((call) => {
+    opened(call);
+    wiring.answer({ ...call, projectId, decision: "rejected" });
+  });
+  const result = await h.run();
+  const text = "承認を求められる数の上限を超えた。";
+  expect(result.toolCallRecords[5]?.resultSummary).toBe(text);
+  expect(approval.recorder.openApproval).toHaveBeenCalledTimes(5);
+  expect(h.writer).not.toHaveBeenCalled();
+  expect(h.bindWriteCapability).not.toHaveBeenCalled();
+  expect(send.mock.calls.at(-1)?.[0]).toMatchObject({
+    messages: expect.arrayContaining([
+      {
+        role: "tool_result",
+        toolUseId: "call-4",
+        isError: true,
+        content: `Error: ${AGENT_RUN_FIXED_TEXT_LOCALES.ja.rejected}`,
+      },
+      {
+        role: "tool_result",
+        toolUseId: "call-5",
+        isError: true,
+        content: `Error: ${text}`,
+      },
+    ]),
+  });
 });
 
 for (const tool of tools) {
