@@ -2430,6 +2430,7 @@ export function createAgentRunRecorder({
       return {
         kind: "recorded",
         runId: run.state.runId,
+        chatSessionId: run.binding.chatSessionId,
         isCurrent: () =>
           scope === workspace &&
           !scope.quiescing &&

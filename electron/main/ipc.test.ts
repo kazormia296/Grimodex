@@ -3,6 +3,7 @@ import type {
   LegacyRunRecording,
 } from "./ipc.js";
 import { EventEmitter } from "node:events";
+import { createServer } from "node:http";
 import { approvalFixture } from "./mastraApproval.testSupport.js";
 import {
   afterAll,
@@ -1674,6 +1675,22 @@ describe("legacy の台帳更新", () => {
     ]);
   });
 
+  it("update_event は視点人物と場所の空文字を Native に渡し、欠落は拒む", async () => {
+    const refs = { primaryCodexId: "", locationCodexId: "" };
+    const modelInput = { eventId: "e", ...refs };
+    const f = fixture("update_event", modelInput, "agentEventUpdate");
+    const wire = { eventId: "e", baseVersion: 1 };
+    expect(await f.run(await f.send(), { ...wire, ...refs })).toMatchObject({
+      ok: true,
+    });
+    expect(f.native.mock.calls[0][0]).toMatchObject(refs);
+
+    const grant = await f.send();
+    expect(grant?.capability).toEqual(expect.any(String));
+    expect((await f.run(grant, wire)).ok).toBe(false);
+    expect(f.native).toHaveBeenCalledOnce();
+  });
+
   it.each([
     ["値を変えた", { precision: "approx" }, { precision: "exact" }],
     ["落とした", { precision: "approx" }, {}],
@@ -2564,6 +2581,7 @@ describe("承認の許可期限", () => {
         },
         {
           port,
+          acquireWait: () => () => undefined,
           onPending,
           setTimer: () => () => {},
           newId: () => interactionId,
@@ -2945,6 +2963,7 @@ describe("Agent approval capability exchange helpers", () => {
       },
       {
         port,
+        acquireWait: () => () => undefined,
         onPending,
         setTimer: () => () => {},
         newId: () => "approval-reissue",
@@ -3494,6 +3513,7 @@ describe("Agent approval capability exchange helpers", () => {
     const controller = new AbortController();
     const exchange = createAgentApprovalExchange({
       port,
+      acquireWait: () => () => undefined,
       isPolicyAllowed: () => true,
       inputDigest: (name, input) => agentToolInputDigest(name, input),
       readTarget: () => target,
@@ -3588,6 +3608,7 @@ describe("Agent approval capability exchange helpers", () => {
     ]);
     const secondExchange = createAgentApprovalExchange({
       port,
+      acquireWait: () => () => undefined,
       isPolicyAllowed: () => true,
       inputDigest: (name, input) => agentToolInputDigest(name, input),
       readTarget: () => target,
@@ -9437,6 +9458,136 @@ describe("NIR-1 router sender binding", () => {
     expect(JSON.stringify(envelope)).not.toContain("__grimodexDbResultKind");
   });
 
+  it("逐次経路は file 型 URL のある本文を Native に送らない", async () => {
+    let fetches = 0;
+    const server = createServer((_request, response) => {
+      fetches += 1;
+      response.end("fixture");
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const address = server.address();
+    if (!address || typeof address === "string")
+      throw new Error("server unavailable");
+    const nativeSend = vi.fn(async () => undefined);
+    registerIpcRouter(
+      {
+        getAiSettings: vi.fn(async () =>
+          JSON.stringify({ provider: "openai" }),
+        ),
+        sendChatMessageStream: nativeSend,
+      } as unknown as NapiBackendLike,
+      {},
+      { resolveApiKeyForRequest: vi.fn(() => "fixture") },
+      undefined,
+      { active: false },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { open: true, singleShotRoundTrip: vi.fn(runRoundTrip) } as never,
+    );
+
+    try {
+      const envelope = await invokeHandler()(
+        { sender: { id: 42 } },
+        "send_chat_message_stream",
+        {
+          streamId: "execution",
+          messages: [
+            {
+              role: "user",
+              content: "fixture",
+              parts: [
+                { type: "file", url: `http://127.0.0.1:${address.port}/file` },
+              ],
+            },
+          ],
+          auditContext: {
+            expectedWorkspacePath: "/workspace",
+            projectId: "project",
+            operationId: "operation",
+            executionId: "execution",
+            parentExecutionId: null,
+            pathId: "synopsis",
+          },
+        },
+      );
+
+      expect(envelope).toMatchObject({ ok: false });
+      expect(fetches).toBe(0);
+      expect(nativeSend).not.toHaveBeenCalled();
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      );
+    }
+  });
+
+  it.each([false, true])(
+    "逐次経路の門 %s に応じて Native へ送る",
+    async (open) => {
+      const nativeSend = vi.fn(async (_args: unknown) => undefined);
+      const roundTrip = vi.fn(
+        async (input: Parameters<typeof runRoundTrip>[0]) => {
+          const response = await input.send(input.request, {
+            signal: input.signal,
+          });
+          expect(response).toEqual({ blocks: [], stopReason: "end_turn" });
+        },
+      );
+      registerIpcRouter(
+        {
+          getAiSettings: vi.fn(async () =>
+            JSON.stringify({ provider: "openai" }),
+          ),
+          sendChatMessageStream: nativeSend,
+        } as unknown as NapiBackendLike,
+        {},
+        { resolveApiKeyForRequest: vi.fn(() => "fixture") },
+        undefined,
+        { active: false },
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { open, singleShotRoundTrip: roundTrip } as never,
+      );
+
+      const streamArgs = {
+        streamId: "execution",
+        messages: [{ role: "user", content: "fixture" }],
+        auditContext: {
+          expectedWorkspacePath: "/workspace",
+          projectId: "project",
+          operationId: "operation",
+          executionId: "execution",
+          parentExecutionId: null,
+          pathId: "synopsis",
+        },
+      };
+      const envelope = await invokeHandler()(
+        { sender: { id: 42 } },
+        "send_chat_message_stream",
+        streamArgs,
+      );
+
+      expect(envelope).toEqual({ ok: true, value: null });
+      expect(roundTrip).toHaveBeenCalledTimes(open ? 1 : 0);
+      expect(nativeSend).toHaveBeenCalledOnce();
+      expect(nativeSend.mock.calls[0]?.[0]).toEqual(streamArgs);
+    },
+  );
+
   describe("単発送信の 1 往復", () => {
     const args = {
       messages: [{ role: "user", content: "fixture" }],
@@ -9712,16 +9863,62 @@ describe("NIR-1 router sender binding", () => {
       expect(send).not.toHaveBeenCalled();
     });
 
-    it.each([
-      { role: "user", content: [] },
-      { role: "user", content: "text", parts: [] },
-    ])("SDK にはテキスト形式の履歴だけを渡す: %o", async (message) => {
-      const { invoke, run, send } = setup(true);
-      expect(await invoke({ ...args, messages: [message] })).toMatchObject({
-        ok: false,
+    it("本文の型を確認し、余分な key を拒む", async () => {
+      const invalid = setup(true);
+      expect(
+        await invalid.invoke({
+          ...args,
+          messages: [{ role: "user", content: [] }],
+        }),
+      ).toMatchObject({ ok: false });
+      expect(invalid.run).not.toHaveBeenCalled();
+
+      const extraKey = setup(true);
+      expect(
+        await extraKey.invoke({
+          ...args,
+          messages: [{ role: "user", content: "text", parts: [] }],
+        }),
+      ).toMatchObject({ ok: false });
+      expect(extraKey.run).not.toHaveBeenCalled();
+      expect(extraKey.send).not.toHaveBeenCalled();
+    });
+
+    it("単発で file 型 URL のある本文を処理しない", async () => {
+      let fetches = 0;
+      const server = createServer((_request, response) => {
+        fetches += 1;
+        response.end("fixture");
       });
-      expect(run).not.toHaveBeenCalled();
-      expect(send).not.toHaveBeenCalled();
+      await new Promise<void>((resolve) =>
+        server.listen(0, "127.0.0.1", resolve),
+      );
+      const address = server.address();
+      if (!address || typeof address === "string")
+        throw new Error("server unavailable");
+      const fixture = setup(true);
+      try {
+        const result = await fixture.invoke({
+          ...args,
+          messages: [
+            {
+              role: "user",
+              content: "text",
+              parts: [
+                { type: "file", url: `http://127.0.0.1:${address.port}/file` },
+              ],
+            },
+          ],
+        });
+        expect(result).toMatchObject({ ok: false });
+        expect(fetches).toBe(0);
+        expect(fixture.run).not.toHaveBeenCalled();
+        expect(fixture.send).not.toHaveBeenCalled();
+      } finally {
+        await new Promise<void>((resolve, reject) =>
+          server.close((error) => (error ? reject(error) : resolve())),
+        );
+      }
     });
   });
 
@@ -11359,7 +11556,7 @@ describe("structure health decision: what Native receives after Main binds (A4·
   });
 });
 
-describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
+describe("Mastra の委譲（Stop の確認）", () => {
   let agentModel: typeof import("./mastra/agentModel.testSupport.js");
   let turnOwner: typeof import("./mastraTurnOwner.js");
   let tokenizer: typeof import("../shared/mastraRead/tokenizer.testSupport.js");
@@ -11394,17 +11591,28 @@ describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
     },
   };
 
-  function treePayload(
-    question: import("../shared/mastraAgentTurnWire.js").MastraAgentTurnQuestionPayload,
-  ) {
+  const body = {
+    id: "body-1",
+    name: "propose_scene_body" as const,
+    input: { sceneId: "scene", text: "本文", mode: "append" },
+  };
+  const bodyFields = {
+    sceneId: body.input.sceneId,
+    proposedContent: body.input.text,
+    mode: body.input.mode,
+  };
+
+  type Question =
+    import("../shared/mastraAgentTurnWire.js").MastraAgentTurnQuestionPayload;
+
+  function delegatedAuthority(question: Question) {
     const { toolCallId, authorization } = question;
     const { executionId, chatMessageId, mainOwnedProvenanceId, capability } =
       authorization!;
     return {
-      ...question.args,
       projectId,
       requestId: agentAuthorityRequestId({
-        toolName: tree.name,
+        toolName: question.toolName,
         projectId,
         executionId,
         toolCallId,
@@ -11415,6 +11623,13 @@ describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
       chatMessageId,
       mainOwnedProvenanceId,
       agentAuthorityCapability: capability,
+    };
+  }
+
+  function treePayload(question: Question) {
+    return {
+      ...question.args,
+      ...delegatedAuthority(question),
       creates: [
         {
           ...treeRow,
@@ -11428,7 +11643,7 @@ describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
     };
   }
 
-  function treeFixture() {
+  function delegatedFixture(tool: typeof tree | typeof body) {
     const callerIdentity = {
       profileId: "profile",
       callerId: "caller",
@@ -11450,10 +11665,7 @@ describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
       callerIdentity,
     };
     let sends = 0;
-    const delivery =
-      deferred<
-        import("../shared/mastraAgentTurnWire.js").MastraAgentTurnQuestionPayload
-      >();
+    const delivery = deferred<Question>();
     const policyRow = (knowledgeWrite: boolean) =>
       JSON.stringify({
         __grimodexDbResultKind: "read",
@@ -11477,10 +11689,7 @@ describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
       getAiSettings: async () => '{"provider":"anthropic"}',
       dbExecute: async () => policyRow(true),
       sendAgentMessage: async () => {
-        const call =
-          sends++ === 0
-            ? { id: tree.id, name: tree.name, input: tree.input }
-            : undefined;
+        const call = sends++ === 0 ? tool : undefined;
         return JSON.stringify(
           call
             ? {
@@ -11568,7 +11777,7 @@ describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
         systemCacheSegments: null,
         systemVolatileTail: null,
         fullyInjectedIds: [],
-        tools: [tree.name],
+        tools: [tool.name],
         loop: {
           tokenBudget: 10000,
           maxToolCalls: 10,
@@ -11598,6 +11807,22 @@ describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
       const result = owner.cancel(context, { turnId });
       return result.status === "ok" && result.found;
     }
+    registerIpcRouter(
+      backend,
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      owner,
+    );
     return {
       backend,
       policyRow,
@@ -11610,7 +11835,7 @@ describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
   }
 
   async function delegatedTree() {
-    const h = treeFixture();
+    const h = delegatedFixture(tree);
     const writer = vi.fn(async () => JSON.stringify({ versions: [] }));
     h.backend.aiTreePlanApply = writer;
     registerIpcRouter(
@@ -11751,27 +11976,56 @@ describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
   );
 
   it.each([true, false])(
+    "propose_scene_body の委譲は有効な turn だけで書き込む（Stop: %s）",
+    async (stop) => {
+      const h = delegatedFixture(body);
+      const writer = vi.fn(async () => "{}");
+      h.backend.agentProposeSceneBody = writer;
+      const started = h.run();
+      try {
+        const payload = {
+          ...delegatedAuthority(await h.question),
+          ...bodyFields,
+        };
+        if (stop) expect(h.stop()).toBe(true);
+        const response = await invokeHandler()(
+          { sender: h.context.sender },
+          "agent_propose_scene_body",
+          { payload },
+        );
+        expect(writer).toHaveBeenCalledTimes(stop ? 0 : 1);
+        expect(response).toMatchObject(
+          stop
+            ? { ok: false, error: "AGENT_TOOL_POLICY_DENIED" }
+            : { ok: true },
+        );
+      } finally {
+        h.stop();
+        await started;
+      }
+    },
+  );
+
+  it("Mastra の owner がいても従来の許可で propose_scene_body を書き込める", async () => {
+    const grant = await issueAgentCapability(body.name, body.input, 7);
+    const h = delegatedFixture(body);
+    const writer = vi.fn(async () => "{}");
+    h.backend.agentProposeSceneBody = writer;
+    const response = await invokeHandler()(
+      { sender: h.context.sender },
+      "agent_propose_scene_body",
+      { payload: agentCapabilityPayload(grant, bodyFields) },
+    );
+    expect(response).toMatchObject({ ok: true });
+    expect(writer).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])(
     "apply_ai_tree_plan の委譲は有効な turn だけで書き込む（Stop: %s）",
     async (stop) => {
-      const h = treeFixture();
+      const h = delegatedFixture(tree);
       const writer = vi.fn(async () => JSON.stringify({ versions: [] }));
       h.backend.aiTreePlanApply = writer;
-      registerIpcRouter(
-        h.backend,
-        {},
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        h.owner,
-      );
       const started = h.run();
       const payload = {
         ...treePayload(await h.question),
