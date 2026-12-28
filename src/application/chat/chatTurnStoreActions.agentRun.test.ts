@@ -27,6 +27,7 @@ import { pendingCompletedTurnPersistence } from "./pendingCompletedTurnPersisten
 const gate = vi.hoisted(() => ({
   enabled: true,
   runAgentLoop: vi.fn(),
+  usage: vi.fn(),
 }));
 const invokeAgent = vi.hoisted(() => vi.fn());
 const invokeCheckpoint = vi.hoisted(() =>
@@ -72,7 +73,7 @@ vi.mock("@/features/project/api", async (importOriginal) => ({
   getProject: async () => ({ id: "project", title: "作品", language: "ja" }),
 }));
 vi.mock("@/features/ai-usage/recordAiUsage", () => ({
-  recordAiUsage: async () => {},
+  recordAiUsage: gate.usage,
 }));
 
 const session = {
@@ -144,6 +145,7 @@ beforeEach(() => {
     sessions: [session],
     messages: [],
     chatScope: "scene",
+    scopeAnchorId: null,
     agentMode: true,
     ragEnabled: false,
     refreshContextLayers,
@@ -350,6 +352,76 @@ describe("AgentRun の開始から保存まで", () => {
       if (waiting()) useChatStore.getState().stopGeneration();
       await sending;
     }
+  });
+
+  it.each(["project", "folder"] as const)(
+    "%s の質問待ちで場面を替えたまま答えても、発言・回答・返答を保存して表示する",
+    async (chatScope) => {
+      const nodeId = chatScope === "folder" ? "folder" : null;
+      const owner = { ...session, nodeId };
+      vi.spyOn(chatApi, "listMessages").mockResolvedValue([]);
+      vi.mocked(chatApi.getSessionForProject).mockResolvedValue(owner);
+      useChatStore.setState({
+        chatScope,
+        scopeAnchorId: nodeId,
+        sessions: [owner],
+      });
+      const { ready, sending, waiting } = startQuestion();
+      try {
+        await ready();
+        useChatStore.getState().setActiveSceneId("scene-2");
+        expect(useChatStore.getState()).toMatchObject({
+          activeSceneId: "scene-2",
+          activeSessionId: session.id,
+        });
+        expect(waiting()).toBe(true);
+        const answer = {
+          answers: [{ questionIndex: 0, question: "質問", text: "回答" }],
+        };
+        useChatStore.getState().resolveUserQuestion(answer);
+        await sending;
+        const saved = await expectSaved("途中\n\n応答");
+        const { metadata } = vi.mocked(chatApi.addMessage).mock.calls[1][3]!;
+        expect(JSON.parse(metadata!)).toMatchObject({
+          tool_calls: [
+            { name: "ask_user", resultSummary: JSON.stringify(answer) },
+          ],
+        });
+        expect(useChatStore.getState().messages).toMatchObject([
+          saved[0],
+          { ...saved[1], metadata },
+        ]);
+        expect(waiting()).toBe(false);
+      } finally {
+        if (waiting()) useChatStore.getState().stopGeneration();
+        await sending;
+      }
+    },
+  );
+
+  it("保存中に別会話へ移っても元の返答の使用量だけを記録し、題名は生成しない", async () => {
+    useChatStore.setState({ sessions: [{ ...session, titleManual: 0 }] });
+    const title = vi
+      .spyOn(chatApi, "generateSessionTitle")
+      .mockResolvedValue("題");
+    const add = vi.mocked(chatApi.addMessage);
+    const save = add.getMockImplementation()!;
+    add.mockImplementationOnce(async (...args) => {
+      useChatStore.setState({ activeSessionId: "other", messages: [] });
+      return save(...args);
+    });
+    await useChatStore.getState().sendMessage("作者の発言");
+    const [, assistant] = await expectSaved("応答");
+    expect(gate.usage).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        surface: "agent",
+        projectId: session.projectId,
+        refId: assistant.id,
+        traceId: assistant.id,
+      }),
+    );
+    expect(title).not.toHaveBeenCalled();
+    expect(useChatStore.getState().messages).toEqual([]);
   });
 
   it("回答待ちの回の行を直接削除できない", async () => {

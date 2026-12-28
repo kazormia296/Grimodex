@@ -542,9 +542,8 @@ export async function resumeAgentRun(
               sceneId: anchor.anchorSceneId,
               checkLatest: anchor.checkLatest,
             },
-            () => {
-              const current = get();
-              return prepareChatContext({
+            () =>
+              prepareChatContext({
                 requestId: operationId,
                 purpose: "send",
                 privacy: "private",
@@ -574,18 +573,17 @@ export async function resumeAgentRun(
                 commandInstruction: turn.commandInstruction ?? undefined,
                 mentionedSceneIds: turn.mentionedSceneIds,
                 mentionedCodexIds: turn.mentionedCodexIds,
-                inputPinnedEntryIds: current.inputPinnedEntryIds,
+                inputPinnedEntryIds: state.inputPinnedEntryIds,
                 excludedAutoEntryIds: state.excludedAutoEntryIds,
-                sessionStableCodexIds: current.sessionStableCodexIds,
+                sessionStableCodexIds: state.sessionStableCodexIds,
                 sessionStableContextInitialized:
-                  current.sessionStableContextInitialized,
+                  state.sessionStableContextInitialized,
                 includeBodies: state.includeBodies,
-                includeMapBoard: current.includeMapBoard,
-                mapBoardId: current.mapBoardId,
+                includeMapBoard: state.includeMapBoard,
+                mapBoardId: state.mapBoardId,
                 trackRecallPromote: false,
                 allowSceneRecallSeedFallback: false,
-              });
-            },
+              }),
             assertTurnAuthority,
           );
         };

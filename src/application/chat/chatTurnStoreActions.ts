@@ -331,7 +331,7 @@ export function createChatTurnStoreActions(
         isTurnConversationCurrent(get(), getCurrentProjectId, {
           ...preflight,
           turnSessionId,
-          useCapturedFocus: useAgentPath && transportStarted,
+          sentAgent: useAgentPath && transportStarted,
         });
       const sendConditionIsCurrent = (): boolean =>
         isTurnSendConditionUnchanged(preflight, transportStarted);
@@ -1266,16 +1266,16 @@ export function createChatTurnStoreActions(
               recovery.finalizeAgentTurn({
                 // 条件が変わった回は、題の自動生成を新しい接続先へ送らない。
                 // 保存の間に条件が変わった場合も送らない（Mastra は自分の判定）。
+                // 自動生成の対象は保存後も返答が表示されている回だけ。
                 generateTitle:
                   !sendConditionLost &&
-                  (mastraTurnAdmitted || sendConditionIsCurrent()),
+                  (mastraTurnAdmitted || sendConditionIsCurrent()) &&
+                  get().messages.some(
+                    (message) => message.id === assistantMsg.id,
+                  ),
+                // 会話を切り替えても、使用量は保存した回の返答に記録する。
                 sessionId: sessionIdForPersist,
-                // 使用量と題名の処理は従来どおり、表示に残っている返答に限る。
-                lastMessage: get().messages.some(
-                  ({ id }) => id === assistantMsg.id,
-                )
-                  ? lastMsg
-                  : undefined,
+                lastMessage: lastMsg,
                 previousMessages: prevMessages,
                 content,
                 model: agentModel,
