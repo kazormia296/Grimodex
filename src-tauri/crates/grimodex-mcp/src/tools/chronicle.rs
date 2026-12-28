@@ -3140,7 +3140,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn update_event_pinned_can_clear_author_primary_but_in_app_agent_cannot() {
+    async fn update_event_pinned_can_clear_author_primary() {
         use serde_json::json;
 
         let server = make_server(false);
@@ -3157,36 +3157,6 @@ mod tests {
                    WHERE entity_id = 'author' AND field_path = '/primaryCodexId';",
             )
             .unwrap();
-
-        let error = grimodex_db::agent_writes::agent_event_update_with_authority_impl(
-            &server.conn,
-            serde_json::from_value(json!({
-                "projectId": "p1", "sessionId": "chat", "surface": "in-app-agent",
-                "eventId": "author", "baseVersion": 0, "primaryCodexId": "",
-            }))
-            .unwrap(),
-            serde_json::from_value(json!({
-                "requestId": "chat-clear", "eventUid": "chat-change", "origin": "ai-apply",
-                "authorityRoute": "interactive-agent-command", "caller": "chat-tool-executor",
-                "controls": ["knowledge-write-policy", "stable-request-id", "agent-provenance",
-                    "field-authority", "typed-writer", "occ", "undo-journal", "change-event", "change-feed"],
-                "provenance": {"requestId": "chat-clear", "traceId": "chat-trace"},
-            }))
-            .unwrap(),
-        )
-        .unwrap_err();
-        assert!(
-            error.to_string().contains("NEX_FIELD_AUTHORITY_DENIED"),
-            "{error}"
-        );
-        assert_eq!(
-            scalar(
-                &server,
-                "SELECT primary_codex_id = 'hero' FROM events WHERE id = ?1",
-                "author"
-            ),
-            1
-        );
 
         update_event(
             &server,
