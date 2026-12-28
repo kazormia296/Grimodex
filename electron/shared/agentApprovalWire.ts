@@ -46,6 +46,7 @@ export type AgentApprovalRefusalReason =
   | "model_version_mismatch"
   | "version_missing"
   | "request_too_large"
+  | "too_many_approvals"
   | "port_failed";
 
 export type AgentApprovalBeginResult =

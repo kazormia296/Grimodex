@@ -1,4 +1,7 @@
-import { AGENT_APPROVAL_PROTECTED_TOOL_NAMES } from "@/../electron/shared/agentApprovalChannel";
+import {
+  AGENT_APPROVAL_LIMIT_TEXT,
+  AGENT_APPROVAL_PROTECTED_TOOL_NAMES,
+} from "@/../electron/shared/agentApprovalChannel";
 import type {
   AgentApprovalBeginRequest,
   AgentApprovalBeginResult,
@@ -181,6 +184,8 @@ export async function runApprovalGate(
     case "aborted":
       return aborted();
     case "refused":
+      if (decision.reason === "too_many_approvals")
+        return result(AGENT_APPROVAL_LIMIT_TEXT);
       if (decision.reason === "event_field_locked")
         return failure("eventFieldLocked");
       if (decision.reason === "event_no_change")
