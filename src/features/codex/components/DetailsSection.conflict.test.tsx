@@ -439,6 +439,98 @@ it("項目の行で定義を再読し、入力を残したまま未編集の欄�
   expect(mutate).not.toHaveBeenCalled();
 });
 
+it("帯のある欄も定義の再読後の版で AI への切替を反映し、入力を残す", async () => {
+  seedField(neighborId, "服装", 1);
+  await mountDetails();
+  await createConflict();
+  db.prepare(
+    "UPDATE codex_detail_definitions SET name = '衣装' WHERE id = ?",
+  ).run(neighborId);
+  await deliverChange(
+    "codex",
+    "detail.definition.update",
+    "detail",
+    neighborId,
+  );
+  expect(screen.getByText("衣装")).toBeInTheDocument();
+  const toggle = screen.getByTestId(`detail-include-context-${fieldId}`);
+  expect(screen.getByText("口調")).toBeInTheDocument();
+  expect(textEditor().getText()).toBe(local);
+  expect(toggle).toHaveAttribute(
+    "title",
+    i18next.t("codex.detail.aiContextDisabled"),
+  );
+  for (const enabled of [1, 0]) {
+    mutate.mockImplementationOnce((payload) => {
+      const result = db
+        .prepare(
+          "UPDATE codex_detail_definitions SET include_in_context = ?, version = version + 1 WHERE id = ? AND version = ?",
+        )
+        .run(
+          payload.includeInContext,
+          payload.definitionId,
+          payload.baseVersion,
+        );
+      return result.changes === 1
+        ? { ok: true }
+        : { ok: false, error: "detail definition version conflict" };
+    });
+    await act(async () => {
+      fireEvent.click(toggle);
+    });
+    expect(mutate).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        operation: "detail.definition.update",
+        definitionId: fieldId,
+        includeInContext: enabled,
+        baseVersion: enabled ? 0 : 1,
+      }),
+    );
+    expect(
+      db
+        .prepare(
+          "SELECT include_in_context FROM codex_detail_definitions WHERE id = ?",
+        )
+        .get(fieldId)?.include_in_context,
+    ).toBe(enabled);
+    expect(toggle).toHaveAttribute(
+      "title",
+      i18next.t(
+        enabled
+          ? "codex.detail.aiContextEnabled"
+          : "codex.detail.aiContextDisabled",
+      ),
+    );
+    expect(textEditor().getText()).toBe(local);
+    expect(banner()).toBeInTheDocument();
+  }
+});
+
+it("定義の再読で型が変わった欄は帯の解決まで残し、未編集の改名と削除は反映する", async () => {
+  seedField(neighborId, "服装", 1);
+  seedField("removed", "髪型", 2);
+  await mountDetails();
+  await createConflict();
+  db.prepare(
+    "UPDATE codex_detail_definitions SET name = '選択肢', field_type = 'dropdown' WHERE id = ?",
+  ).run(fieldId);
+  db.prepare(
+    "UPDATE codex_detail_definitions SET name = '衣装' WHERE id = ?",
+  ).run(neighborId);
+  db.exec("DELETE FROM codex_detail_definitions WHERE id = 'removed'");
+  await deliverChange("codex", "detail.definition.update", "detail", fieldId);
+  expect(screen.getByText("衣装")).toBeInTheDocument();
+  expect(screen.queryByTestId("detail-field-removed")).toBeNull();
+  expect(screen.getByText("口調")).toBeInTheDocument();
+  expect(textEditor().getText()).toBe(local);
+  expect(banner()).toBeInTheDocument();
+  await clickFieldAction(reloadId);
+  expect(screen.getByText("選択肢")).toBeInTheDocument();
+  expect(
+    screen.getByTestId(`detail-field-dropdown-${fieldId}`),
+  ).toBeInTheDocument();
+});
+
 it("初めて入力中の欄は定義の削除だけでも入力と帯を残す", async () => {
   deleteDetail();
   seedField(neighborId, "服装", 1);

@@ -502,6 +502,13 @@ function EntryDetailsSection({
       if (!conflicts.length) return loaded;
       const next = new Map(loaded.map((def) => [def.id, def]));
       for (const def of previous) {
+        const current = next.get(def.id);
+        if (
+          current?.fieldType === def.fieldType &&
+          (def.fieldType !== "dropdown" ||
+            current.fieldConfig === def.fieldConfig)
+        )
+          continue;
         if (
           conflicts.some(
             ({ documentKey: key }) =>
@@ -509,8 +516,19 @@ function EntryDetailsSection({
               key.draftOnly &&
               key.id === `detail-value:${entry.id}:${def.id}`,
           )
-        )
-          next.set(def.id, def);
+        ) {
+          // 入力欄を残す場合も AI への切替には最新の状態と版を使う。
+          next.set(
+            def.id,
+            current
+              ? {
+                  ...def,
+                  includeInContext: current.includeInContext,
+                  version: current.version,
+                }
+              : def,
+          );
+        }
       }
       return [...next.values()];
     });
