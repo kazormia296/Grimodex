@@ -35,6 +35,17 @@ export interface AgentApprovalRunsChange {
   readonly interactionId: string;
 }
 
+type CountsBySession = Map<string | undefined, Map<string, number>>;
+
+function countsFor(bySession: CountsBySession, chatSessionId?: string) {
+  let counts = bySession.get(chatSessionId);
+  if (!counts) {
+    counts = new Map();
+    bySession.set(chatSessionId, counts);
+  }
+  return counts;
+}
+
 interface RunRecord {
   readonly key: AgentApprovalRunKey;
   controller?: AbortController;
@@ -43,7 +54,7 @@ interface RunRecord {
   provisional?: boolean;
   settling?: Map<string, symbol>;
   attachedCalls?: Set<string>;
-  pendingByMessage?: Map<string, number>;
+  requests?: CountsBySession;
   pending: number;
 }
 
@@ -145,10 +156,10 @@ export function createAgentApprovalRuns(options: {
   const openRuns = new Map<string, RunRecord>();
   const closedRuns = new Map<string, RunRecord>();
   const calls = new Map<string, HeldCall>();
-  // 回をまたぐ回答数は、窓ごとに現在の会話だけを持つ。
+  // 窓ごとに、最後に要求のあった会話と、まだ回が開いている会話を残す。
   const answered = new Map<
     number,
-    { projectId: string; chatSessionId?: string; counts: Map<string, number> }
+    { projectId: string; current?: string; bySession: CountsBySession }
   >();
   // 再開が成立せず begin が来ない場合も、拒否だけで待ちや回の枠を占めない。
   const refused = new Map<string, AgentApprovalRunKey>();
@@ -166,6 +177,29 @@ export function createAgentApprovalRuns(options: {
     }
   }
 
+  function discardIfInactive(senderId: number, chatSessionId?: string): void {
+    const sender = answered.get(senderId);
+    if (!sender || sender.current === chatSessionId) return;
+    for (const { key, requests } of openRuns.values()) {
+      if (
+        key.senderId === senderId &&
+        key.projectId === sender.projectId &&
+        requests?.has(chatSessionId)
+      )
+        return;
+    }
+    sender.bySession.delete(chatSessionId);
+  }
+
+  function removeOpenRun(id: string, run: RunRecord): void {
+    openRuns.delete(id);
+    if (run.requests) {
+      for (const chatSessionId of run.requests.keys())
+        discardIfInactive(run.key.senderId, chatSessionId);
+      delete run.requests;
+    }
+  }
+
   function close(
     key: AgentApprovalRunKey,
     reason: AgentApprovalRunCloseReason,
@@ -180,7 +214,6 @@ export function createAgentApprovalRuns(options: {
     if (record.closeReason !== undefined) return;
     record.closeReason = reason;
     delete record.attachedCalls;
-    delete record.pendingByMessage;
     const { controller } = record;
     if (controller) {
       delete record.controller;
@@ -188,7 +221,7 @@ export function createAgentApprovalRuns(options: {
       for (const [heldId, call] of calls) {
         if (call.run === record && !call.started) calls.delete(heldId);
       }
-      openRuns.delete(id);
+      removeOpenRun(id, record);
     }
     closedRuns.set(id, record);
     if (closedRuns.size > AGENT_APPROVAL_CLOSED_RUN_LIMIT) {
@@ -316,16 +349,16 @@ export function createAgentApprovalRuns(options: {
       const { senderId, chatMessageId } = call;
       const { projectId } = run.key;
       const { chatSessionId } = call.run;
-      let conversation = answered.get(senderId);
-      if (
-        conversation?.projectId !== projectId ||
-        conversation.chatSessionId !== chatSessionId
-      ) {
-        conversation = { projectId, chatSessionId, counts: new Map() };
-        answered.set(senderId, conversation);
+      let sender = answered.get(senderId);
+      if (sender?.projectId !== projectId) {
+        sender = { projectId, current: chatSessionId, bySession: new Map() };
+        answered.set(senderId, sender);
+      } else if (sender.current !== chatSessionId) {
+        const previous = sender.current;
+        sender.current = chatSessionId;
+        discardIfInactive(senderId, previous);
       }
-      const { counts } = conversation;
-      const message = JSON.stringify([chatSessionId, chatMessageId]);
+      const counts = countsFor(sender.bySession, chatSessionId);
       let pending = 0;
       let requested = counts.get(chatMessageId) ?? 0;
       // 決着前の枠だけは、今も開いている回から数える。
@@ -333,21 +366,22 @@ export function createAgentApprovalRuns(options: {
         if (other.key.senderId !== senderId || other.closeReason) continue;
         pending += other.pending;
         if (other.key.projectId === projectId)
-          requested += other.pendingByMessage?.get(message) ?? 0;
+          requested +=
+            other.requests?.get(chatSessionId)?.get(chatMessageId) ?? 0;
       }
       if (pending >= PENDING_PER_SENDER || requested >= APPROVALS_PER_MESSAGE)
         return null;
-      const requests = (run.pendingByMessage ??= new Map());
-      requests.set(message, (requests.get(message) ?? 0) + 1);
+      const requests = countsFor((run.requests ??= new Map()), chatSessionId);
+      requests.set(chatMessageId, (requests.get(chatMessageId) ?? 0) + 1);
       run.pending++;
       let released = false;
       return (counted) => {
         if (released) return;
         released = true;
         run.pending--;
-        const remaining = requests.get(message)! - 1;
-        if (remaining) requests.set(message, remaining);
-        else requests.delete(message);
+        const remaining = requests.get(chatMessageId)! - 1;
+        if (remaining) requests.set(chatMessageId, remaining);
+        else requests.delete(chatMessageId);
         if (counted)
           counts.set(chatMessageId, (counts.get(chatMessageId) ?? 0) + 1);
       };
@@ -433,7 +467,7 @@ export function createAgentApprovalRuns(options: {
             run.closeReason === undefined &&
             ![...calls.values()].some((other) => other.run === run)
           ) {
-            openRuns.delete(id);
+            removeOpenRun(id, run);
           }
           rollback.abort();
         },

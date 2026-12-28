@@ -283,6 +283,67 @@ describe.each(routes)("%s の承認上限", (route) => {
   );
 });
 
+async function answerSame(
+  f: ReturnType<typeof fixture>,
+  operationId: string,
+  count: number,
+) {
+  for (let i = 0; i < count; i++) {
+    const request = await f.start("legacy", "same", 7, operationId);
+    request.answer("rejected");
+    await expect(request.result).resolves.toEqual({ kind: "rejected" });
+  }
+}
+
+it("別の会話で回答しても、開いたままの応答は4件のあと1件だけ通る", async () => {
+  const f = fixture();
+  await answerSame(f, "turn-same", 4);
+  f.switchChat("other");
+  await answerSame(f, "other", 1);
+  f.switchChat("chat");
+  await answerSame(f, "turn-same", 1);
+  await f.refused("legacy", "same");
+});
+
+it("別の会話の要求後に決着した待ちも元の会話に加算する", async () => {
+  const f = fixture();
+  const pending = await f.start("Mastra", "same");
+  f.switchChat("other");
+  await answerSame(f, "other", 1);
+  pending.answer("rejected");
+  await expect(pending.result).resolves.toEqual({ kind: "rejected" });
+  f.switchChat("chat");
+  await answerSame(f, "turn-same", 4);
+  await f.refused("再開", "same");
+});
+
+it.each(["窓の閉じ", "作業場の切替"])(
+  "%s で開いていた全会話の回答数を消す",
+  async (change) => {
+    const f = fixture();
+    for (const chat of ["chat", "other"]) {
+      f.switchChat(chat);
+      await answerSame(f, chat, 5);
+    }
+    if (change === "窓の閉じ") f.runs.closeSender(7);
+    else f.runs.closeAll();
+    for (const chat of ["other", "chat"]) {
+      f.switchChat(chat);
+      await answerSame(f, `new-${chat}`, 1);
+    }
+  },
+);
+
+it("別の会話に移ってから前の会話の最後の回が閉じても回答数を消す", async () => {
+  const f = fixture();
+  await answerSame(f, "before", 5);
+  f.switchChat("other");
+  await answerSame(f, "other", 1);
+  f.runs.close({ senderId: 7, projectId, operationId: "before" }, "finished");
+  f.switchChat("chat");
+  await answerSame(f, "after", 1);
+});
+
 it.each(["会話", "窓", "作業場"])(
   "%s が変わると回答済みの数を消す",
   async (change) => {
