@@ -18,7 +18,7 @@ const args = {
     },
   ],
   model: "model-a",
-  provider: "provider-a",
+  provider: "openai",
   endpointId: "endpoint-a",
   auditContext: {
     expectedWorkspacePath: "/workspace",
@@ -47,6 +47,99 @@ describe("single-shot send_agent_message", () => {
       wrapped.sendAgentMessage?.(args, { provider: "provider-a" }, "key"),
     ).resolves.toBe(wire);
     expect(send).toHaveBeenCalledWith(args, { provider: "provider-a" }, "key");
+  });
+
+  it("accepts Native agent message variants and dispatches the request", async () => {
+    const accepted = {
+      ...args,
+      messages: [
+        { role: "system", content: "system" },
+        { role: "user", content: "user" },
+        {
+          role: "assistant",
+          content: "assistant",
+          toolUses: [{ id: "call", name: "search_codex", input: {} }],
+          thinkingBlocks: [{ thinking: "thinking", signature: "sig" }],
+        },
+        {
+          role: "tool_result",
+          toolUseId: "call",
+          content: "result",
+          isError: false,
+        },
+      ],
+    };
+    const send = vi.fn(async () => wire);
+    const roundTrip = vi.fn<SingleShotRoundTrip>(
+      async ({ request, send: dispatch }) => {
+        await dispatch(request, {});
+      },
+    );
+    await singleShotAgentBackend(
+      backend(send),
+      true,
+      roundTrip,
+    ).sendAgentMessage?.(accepted, { provider: "provider-a" }, "key");
+    expect(send).toHaveBeenCalledWith(
+      accepted,
+      { provider: "provider-a" },
+      "key",
+    );
+  });
+
+  it.each([
+    { messages: [{ role: "other", content: "x" }] },
+    { messages: [{ role: "user", content: 1 }] },
+    { messages: [{ role: "assistant", content: "x", toolUses: "invalid" }] },
+    {
+      messages: [
+        { role: "tool_result", toolUseId: "x", content: "x", isError: "no" },
+      ],
+    },
+    { messages: [{ content: "missing role" }] },
+    { messages: [{ role: "user" }] },
+    { tools: [{ name: "missing fields" }] },
+    { auditContext: { ...args.auditContext, executionId: 12 } },
+  ])("rejects agent request with invalid Native shape: %j", async (change) => {
+    const send = vi.fn(async () => wire);
+    await expect(
+      singleShotAgentBackend(backend(send), true).sendAgentMessage?.(
+        { ...args, ...change },
+        { provider: "provider-a" },
+        "key",
+      ),
+    ).rejects.toThrow("failed to deserialize args");
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("aborts the round trip before it can dispatch another Native request", async () => {
+    const send = vi.fn(async () => wire);
+    const abortChatStream = vi.fn(async () => true);
+    let rejectRoundTrip: ((reason: Error) => void) | undefined;
+    let receivedSignal: AbortSignal | undefined;
+    const roundTrip = vi.fn<SingleShotRoundTrip>(({ signal }) => {
+      receivedSignal = signal;
+      return new Promise((_, reject) => {
+        rejectRoundTrip = reject;
+        signal.addEventListener("abort", () => reject(new Error("aborted")), {
+          once: true,
+        });
+      });
+    });
+    const wrapped = singleShotAgentBackend(
+      { ...backend(send), abortChatStream } as NapiBackendLike,
+      true,
+      roundTrip,
+    );
+    const running = wrapped.sendAgentMessage?.(args, {}, "key");
+    await vi.waitFor(() => expect(rejectRoundTrip).toBeDefined());
+    await expect(wrapped.abortChatStream("execution-a")).resolves.toBe(true);
+    const wasAborted = receivedSignal?.aborted;
+    rejectRoundTrip?.(new Error("aborted"));
+    await expect(running).rejects.toThrow("aborted");
+    expect(wasAborted).toBe(true);
+    expect(send).not.toHaveBeenCalled();
+    expect(abortChatStream).toHaveBeenCalledWith("execution-a");
   });
 
   it("runs one round trip with the unchanged request, destination, and return wire", async () => {
