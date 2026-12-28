@@ -30,7 +30,7 @@ import {
 import { finishBeatDraft, getBeatDraft } from "./beatDraft";
 import { BeatPopover } from "./menu/BeatPopover";
 
-// W2d の両メニューは未開通。app-shell の外の欄を直接描画する代役。
+// 本体の窓では行見出しとセルの両メニューから開ける欄を、ここでは app-shell の外に直接描画する。
 function open(field = "header", save = vi.fn(async (_text: string) => {})) {
   const view = render(
     <BeatPopover

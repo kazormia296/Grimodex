@@ -4,7 +4,7 @@ import { expect, it, vi } from "vitest";
 import { getBeatDraft } from "../beatDraft";
 import { BeatPopover } from "./BeatPopover";
 
-// W2d は未開通。メニューを経ず、同じ欄を再表示する役をここで代行する。
+// 本体の窓では両メニューから開けるが、ここではメニューを経ずに同じ欄を再表示する。
 function open(
   field = "header",
   initialText = "",
