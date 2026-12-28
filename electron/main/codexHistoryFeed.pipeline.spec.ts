@@ -370,6 +370,34 @@ it("保存値を指定して作成した項目の概要を同じ形で読み戻�
   expect(await createStoredSummary(document, "human")).toBe(document);
 });
 
+it("復元で非正規の概要文書を渡すと作成を拒む", async () => {
+  const { restoreCodexEntry } = await renderer(
+    "@/features/trash-bin/restorers/codex",
+  );
+  const name = `復元 ${crypto.randomUUID()}`;
+  const result = await restoreCodexEntry(
+    {
+      subKind: "codex-entry",
+      payload: {
+        category: "character",
+        name,
+        body: "{}",
+        summary: '{"type": "doc"}',
+        contextMode: "mentioned",
+        childrenBudget: "compact",
+      },
+    },
+    { projectId },
+  );
+  expect(result).toMatchObject({
+    ok: false,
+    message: expect.stringContaining("summaryForm"),
+  });
+  expect(
+    await query("SELECT id FROM codex_entries WHERE name = ?", [name]),
+  ).toEqual([]);
+});
+
 function markedSummary() {
   const attrs = {
     source: "ai",
@@ -404,6 +432,62 @@ it("項目の複製と別の作品からの複写で概要の出典が残る", a
   expect(source).toBe(markedSummary());
   for (const origin of ["human", "import"] as const) {
     expect(await createStoredSummary(source, origin)).toBe(source);
+  }
+});
+
+it("詳細欄で概要の LF を CRLF に変えて保存しても DB の AI の印を保つ", async () => {
+  const { createElement } = await renderer("react");
+  const { act, render } = await renderer("@testing-library/react/pure");
+  const { flushAllAutoSaves } = await renderer("@/hooks/useAutoSave");
+  const { CodexDetailContent } = await renderer(
+    "@/features/codex/components/CodexDetailContent",
+  );
+  const tabs = await renderer("@/features/codex/components/DetailsTab");
+  const id = await createCodex("改行と出典");
+  const entry = codex().entries.find((row) => row.id === id)!;
+  const marked = JSON.parse(markedSummary());
+  marked.content = ["甲", "乙"].map((text) => ({
+    type: "paragraph",
+    content: [{ ...marked.content[0].content[0], text }],
+  }));
+  const summary = JSON.stringify(marked);
+  // 入力だけを差し替え、保存値の判定・版の選択・自動保存は詳細欄を通す。
+  let change: (value: string) => void;
+  const tab = vi.spyOn(tabs, "DetailsTab").mockImplementation((props) => {
+    change = (props as { onSummaryChange: typeof change }).onSummaryChange;
+    return null;
+  });
+  const invoke = vi.spyOn(bridge, "invoke");
+  const view = render(
+    createElement(CodexDetailContent, { entry, onDelete: vi.fn() }),
+  );
+  try {
+    for (const [i, value] of [summary, "甲\r\n乙"].entries()) {
+      invoke.mockClear();
+      act(() => change(value));
+      await act(async () => flushAllAutoSaves());
+      const updates = invoke.mock.calls.filter(
+        ([cmd]) => cmd === "codex_update",
+      );
+      expect(updates).toHaveLength(1);
+      const payload = updates[0][1]?.payload;
+      expect(payload).toMatchObject({
+        entryId: id,
+        baseVersion: entry.version + i,
+        summary: value,
+      });
+      if (i === 0) expect(payload).toHaveProperty("summaryForm", "stored");
+      else expect(payload).not.toHaveProperty("summaryForm");
+      expect(
+        await query("SELECT summary, version FROM codex_entries WHERE id = ?", [
+          id,
+        ]),
+      ).toEqual([{ summary, version: entry.version + i + 1 }]);
+    }
+  } finally {
+    view.unmount();
+    invoke.mockRestore();
+    tab.mockRestore();
   }
 });
 

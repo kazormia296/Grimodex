@@ -247,6 +247,24 @@ fn human_update_requires_canonical_document() {
 }
 
 #[test]
+fn human_restore_refuses_noncanonical_empty_document() {
+    let db = database();
+    refused(
+        &db,
+        payload(0, r#"{"type": "doc"}"#, true),
+        context(&db, Human),
+    );
+}
+
+#[test]
+fn human_crlf_edit_keeps_ai_summary() {
+    let db = database();
+    let original = ai(&db, 0, "甲\n乙", false);
+    write(&db, payload(1, "甲\r\n乙", false), context(&db, Human)).unwrap();
+    assert_eq!(raw(&db), original);
+}
+
+#[test]
 fn direct_create_requires_canonical_document() {
     let db = database();
     for origin in [Human, Migration] {
