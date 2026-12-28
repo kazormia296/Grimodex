@@ -43,7 +43,7 @@ export async function generateSynopsisFromContent(
     throw new Error();
   }
   const lang = project.language ?? "ja";
-  if (englishPromptsPending(lang)) await ensurePromptsForLanguage(lang);
+  await ensurePromptsForLanguage(lang);
   if (!isOwnerCurrent()) throw new Error();
   const messages = [
     {
@@ -103,14 +103,21 @@ export async function generateSessionTitle(
   lang = "ja",
   projectId?: string | null,
 ): Promise<string | null> {
+  let titleProjectId: string;
+  const allow = () =>
+    !isAiFeatureBlockedByPolicy("chat", titleProjectId) &&
+    !isWriteRestrictedByLicense();
   try {
-    const titleProjectId = requireAuditProjectId(
+    titleProjectId = requireAuditProjectId(
       projectId ?? useTreeStore.getState().projectId,
     );
-    const allow = () =>
-      !isAiFeatureBlockedByPolicy("chat", titleProjectId) &&
-      !isWriteRestrictedByLicense();
     if (!allow()) return null;
+  } catch {
+    return null;
+  }
+  // 開始時の権限確認後に読み、日本語の読込失敗だけは呼出し元へ返す。
+  if (lang !== "en") await ensurePromptsForLanguage(lang);
+  try {
     const { invokeSingleShotChat } = await loadSingleShotTransport();
     // 機能別モデル: session_title ロールが設定されていればそれを使い、未設定なら
     // 呼び出し側が渡した既定モデル(model)へフォールバック（thinking/usage 表示用）。

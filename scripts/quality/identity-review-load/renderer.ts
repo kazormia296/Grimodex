@@ -76,7 +76,7 @@ import {
 } from "@/features/settings/settingsStore";
 import type { CodexCandidate } from "@/features/codex/candidateExtractor";
 import { parseAliases } from "@/features/codex/codexMatcher";
-import { getPromptCatalog } from "@/prompts/index";
+import { ensurePromptsForLanguage, getPromptCatalog } from "@/prompts/index";
 import { isAiFeatureBlockedByPolicy } from "@/features/ai-policy/policyGuard";
 import { isWriteRestrictedByLicense } from "@/features/license/gate";
 import {
@@ -1109,6 +1109,7 @@ async function bEstimate() {
   const b = requireB();
   const project = await getProject(a.projectId);
   const lang = project?.language ?? "ja";
+  await ensurePromptsForLanguage(lang);
   const candidates = b.visible.slice(0, JUDGMENT_MAX_CANDIDATES);
   const entries = b.entries.slice(0, JUDGMENT_MAX_ENTRIES);
   const prompt = getPromptCatalog(
