@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   AgentApprovalCard as Card,
@@ -61,6 +61,44 @@ function api(card: Card): AgentApprovalCardApi {
 afterEach(cleanup);
 
 describe("AgentApprovalCard event update", () => {
+  it("groups updates in planned order and protects fields without an owner", async () => {
+    const card: Card = {
+      layout: "fields",
+      toolName: "update_event",
+      target: { id: eventId, label: beforeTitle },
+      fields: [
+        { field: "note", owner: "ai", before: null, after: null },
+        { field: "title", owner: "protected", before: null, after: null },
+        { field: "kind", owner: "ai", before: null, after: null },
+        { field: "precision", before: null, after: null },
+      ],
+    };
+    render(
+      <AgentApprovalCard
+        projectId="project-1"
+        interactionId="interaction-1"
+        api={api(card)}
+      />,
+    );
+    const headings = await screen.findAllByRole("heading");
+    expect(headings.map((heading) => heading.textContent)).toEqual([
+      "chat.agentApproval.owner.protected",
+      "chat.agentApproval.owner.ai",
+    ]);
+    const fields = (heading: HTMLElement) =>
+      within(heading.parentElement!)
+        .getAllByTestId(/^approval-after-/)
+        .map((element) => element.dataset.testid);
+    expect(fields(headings[0])).toEqual([
+      "approval-after-title",
+      "approval-after-precision",
+    ]);
+    expect(fields(headings[1])).toEqual([
+      "approval-after-note",
+      "approval-after-kind",
+    ]);
+  });
+
   it("shows the current and new author-written title", async () => {
     render(
       <AgentApprovalCard

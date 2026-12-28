@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { parseAgentApprovalGetRequest } from "../shared/agentApprovalChannel.js";
 import { AGENT_APPROVAL_CARD_MAX_CHARS } from "./agentApprovalCard.js";
+import { buildAgentApprovalCard } from "./agentApprovalCardDispatch.js";
 import {
   buildAgentApprovalEventUpdateCard,
   type AgentApprovalEventCardFacts,
@@ -95,32 +97,61 @@ describe("buildAgentApprovalEventUpdateCard", () => {
         toolName: "update_event",
         target: { id: eventId, label: eventTitle },
         fields: [
-          { field: "endTime", before: number(10), after: number(11) },
+          {
+            field: "endTime",
+            owner: "ai",
+            before: number(10),
+            after: number(11),
+          },
           {
             field: "title",
+            owner: "ai",
             before: text("Departure"),
             after: text(" Arrival "),
           },
-          { field: "note", before: null, after: text("") },
-          { field: "kind", before: text("event"), after: text("period") },
-          { field: "precision", before: text("day"), after: null },
+          { field: "note", owner: "ai", before: null, after: text("") },
+          {
+            field: "kind",
+            owner: "ai",
+            before: text("event"),
+            after: text("period"),
+          },
+          { field: "precision", owner: "ai", before: text("day"), after: null },
           {
             field: "startGranularity",
+            owner: "ai",
             before: text("day"),
             after: text("hour"),
           },
-          { field: "endGranularity", before: null, after: text("hour") },
-          { field: "startTime", before: null, after: number(-10) },
-          { field: "startMinute", before: number(15), after: null },
-          { field: "endMinute", before: number(0), after: number(45) },
+          {
+            field: "endGranularity",
+            owner: "ai",
+            before: null,
+            after: text("hour"),
+          },
+          { field: "startTime", owner: "ai", before: null, after: number(-10) },
+          {
+            field: "startMinute",
+            owner: "ai",
+            before: number(15),
+            after: null,
+          },
+          {
+            field: "endMinute",
+            owner: "ai",
+            before: number(0),
+            after: number(45),
+          },
           {
             field: "primaryCodexId",
+            owner: "ai",
             before: refs("missing", null),
             after: refs("codex", "人物"),
           },
-          { field: "locationCodexId", before: null, after: null },
+          { field: "locationCodexId", owner: "ai", before: null, after: null },
           {
             field: "revealSceneId",
+            owner: "ai",
             before: refs("old-scene", null),
             after: refs("scene", "場面"),
           },
@@ -131,6 +162,60 @@ describe("buildAgentApprovalEventUpdateCard", () => {
     expect(JSON.stringify(input)).toBe(original);
     expect([...refLabels]).toEqual(originalLabels);
   });
+
+  it("does not accept an owner from the renderer's card request", () => {
+    const request = { projectId: "project", interactionId: "interaction" };
+    expect(parseAgentApprovalGetRequest(request)).toEqual(request);
+    expect(
+      parseAgentApprovalGetRequest({ ...request, owner: "ai" }),
+    ).toBeNull();
+  });
+
+  it("uses Main's approval paths even if input supplies the opposite owners", () => {
+    const input = {
+      eventId,
+      owner: "ai",
+      approvalFields: [{ eventId, path: "/note" }],
+      fields: [
+        { field: "title", owner: "ai" },
+        { field: "note", owner: "protected" },
+      ],
+    };
+    const eventPreview = preview(
+      [
+        { ...change("/title", "Departure", "Arrival"), owner: "ai" },
+        { ...change("/note", null, "A note"), owner: "protected" },
+      ],
+      {
+        classification: "needs-approval",
+        approvalFields: [{ eventId, path: "/title" }],
+      },
+    );
+    expect(
+      buildAgentApprovalCard("update_event", input, {
+        eventPreview,
+        refLabels,
+      }),
+    ).toMatchObject({
+      kind: "card",
+      card: {
+        fields: [
+          { field: "title", owner: "protected" },
+          { field: "note", owner: "ai" },
+        ],
+      },
+    });
+  });
+
+  it.each([[undefined], [[{ eventId }]], [[{ eventId, path: "/unknown" }]]])(
+    "protects fields when approval paths are unknown (%j)",
+    (approvalFields) => {
+      expect(build(preview(undefined, { approvalFields }))).toMatchObject({
+        kind: "card",
+        card: { fields: [{ field: "title", owner: "protected" }] },
+      });
+    },
+  );
 
   it("shows the provisional date origin as a planned field", () => {
     expect(

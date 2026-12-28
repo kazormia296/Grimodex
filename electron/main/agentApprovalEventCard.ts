@@ -124,21 +124,28 @@ export function buildAgentApprovalEventUpdateCard(
       chars += valueChars(before) + valueChars(after);
       fields.push({ field, before, after });
     }
-    if (classification === "needs-approval") {
-      if (!Array.isArray(approvalFields) || approvalFields.length === 0)
-        return unsupported;
+    // 空の一覧は全欄が AI。欠落・判別不能な一覧では全欄を保護側に示す。
+    let approvalPaths: Set<string> | undefined;
+    if (Array.isArray(approvalFields)) {
+      approvalPaths = new Set<string>();
       const displayedPaths = new Set(fields.map(({ field }) => `/${field}`));
       for (let index = 0; index < approvalFields.length; index++) {
         const field = readObject(readOwn(approvalFields, index));
         const path = readOwn(field, "path");
         if (
-          readOwn(field, "eventId") !== eventId ||
+          (classification === "needs-approval" &&
+            readOwn(field, "eventId") !== eventId) ||
           typeof path !== "string" ||
           !displayedPaths.has(path)
-        )
-          return unsupported;
+        ) {
+          approvalPaths = undefined;
+          break;
+        }
+        approvalPaths.add(path);
       }
     }
+    if (classification === "needs-approval" && !approvalPaths?.size)
+      return unsupported;
     if (chars > AGENT_APPROVAL_CARD_MAX_CHARS)
       return { kind: "refused", reason: "request_too_large" };
     return {
@@ -147,7 +154,13 @@ export function buildAgentApprovalEventUpdateCard(
         layout: "fields",
         toolName: "update_event",
         target: { id: eventId, label },
-        fields,
+        fields: fields.map((change) => ({
+          ...change,
+          owner:
+            approvalPaths && !approvalPaths.has(`/${change.field}`)
+              ? "ai"
+              : "protected",
+        })),
       },
     };
   } catch {
