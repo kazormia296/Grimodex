@@ -148,7 +148,10 @@ it("measures a 1,000-event layout and matches every date-relation pair", () => {
   const events: ChronicleLayoutEvent[] = Array.from(
     { length: 1000 },
     (_, index) => {
-      const value = event(`e${index.toString().padStart(4, "0")}`, next() % 1000);
+      const value = event(
+        `e${index.toString().padStart(4, "0")}`,
+        next() % 1000,
+      );
       return {
         ...value,
         start: {
@@ -167,22 +170,28 @@ it("measures a 1,000-event layout and matches every date-relation pair", () => {
       const left = events[i];
       const right = events[j];
       const relation = relationOfSpans(
-        eventSpan({
-          startTime: left.start.startTime,
-          startMinute: left.start.startMinute,
-          startGranularity: left.start.startGranularity,
-          endTime: null,
-          endMinute: null,
-          endGranularity: "none",
-        }, calendar),
-        eventSpan({
-          startTime: right.start.startTime,
-          startMinute: right.start.startMinute,
-          startGranularity: right.start.startGranularity,
-          endTime: null,
-          endMinute: null,
-          endGranularity: "none",
-        }, calendar),
+        eventSpan(
+          {
+            startTime: left.start.startTime,
+            startMinute: left.start.startMinute,
+            startGranularity: left.start.startGranularity,
+            endTime: null,
+            endMinute: null,
+            endGranularity: "none",
+          },
+          calendar,
+        ),
+        eventSpan(
+          {
+            startTime: right.start.startTime,
+            startMinute: right.start.startMinute,
+            startGranularity: right.start.startGranularity,
+            endTime: null,
+            endMinute: null,
+            endGranularity: "none",
+          },
+          calendar,
+        ),
         false,
       );
       if (relation === "before") expected.add(`${left.id}|${right.id}`);
@@ -193,7 +202,9 @@ it("measures a 1,000-event layout and matches every date-relation pair", () => {
     result.sections.flatMap(({ reasons }) =>
       reasons
         .filter(({ kind }) => kind === "日付")
-        .map(({ id: pair }) => pair.replace(/^event:/g, "").replace("|event:", "|")),
+        .map(({ id: pair }) =>
+          pair.replace(/^event:/g, "").replace("|event:", "|"),
+        ),
     ),
   );
   expect(actual).toEqual(expected);

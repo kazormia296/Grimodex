@@ -91,6 +91,8 @@ it("keeps scene and event comparisons separate from existing readers and views",
   expect([...consumers].sort()).toEqual([
     `${directory}/authorOrderGraphs.ts`,
     `${directory}/authorTimeAxis.ts`,
+    // 承認済みの前後関係ビューの段組み（定義元から直接 import する）。
+    `${directory}/chronicleTemporalLayout.ts`,
   ]);
 });
 
