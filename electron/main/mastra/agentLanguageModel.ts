@@ -969,7 +969,10 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
       parseGrimodexOptions(callOptions.providerOptions);
     const provider = options.fixedRequestOptions?.roundTrip
       ? assertRoundTripProvider(grimodex.route.provider)
-      : assertSupportedAgentProvider(grimodex.route.provider);
+      : assertSupportedAgentProvider(
+          grimodex.route.provider,
+          options.fixedRequestOptions ? undefined : grimodex.route,
+        );
     assertSupportedCallOptions(callOptions);
     const messages = promptToWireMessages(callOptions.prompt, originalToolUses);
     if (providerIdsBySdkId)
