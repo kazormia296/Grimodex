@@ -48,6 +48,15 @@ describe("承認ゲートの固定の文言", () => {
     ensureAgentApprovalTranslations();
   });
 
+  it.each([
+    ["ja", "保護された項目", "AI の項目"],
+    ["en", "Protected fields", "AI fields"],
+  ])("%s：更新欄の見出しを登録する", (language, protectedFields, aiFields) => {
+    const t = i18next.getFixedT(language);
+    expect(t("chat.agentApproval.owner.protected")).toBe(protectedFields);
+    expect(t("chat.agentApproval.owner.ai")).toBe(aiFields);
+  });
+
   it.each(["ja", "en"] as const)(
     "%s：実行済み・失敗・使えない結果の文を、key ごとに登録する",
     (language) => {
