@@ -11068,7 +11068,7 @@ describe("structure health decision: what Native receives after Main binds (A4·
   });
 });
 
-describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
+describe("Mastra の委譲（Stop の確認）", () => {
   let agentModel: typeof import("./mastra/agentModel.testSupport.js");
   let turnOwner: typeof import("./mastraTurnOwner.js");
   let tokenizer: typeof import("../shared/mastraRead/tokenizer.testSupport.js");
@@ -11103,17 +11103,28 @@ describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
     },
   };
 
-  function treePayload(
-    question: import("../shared/mastraAgentTurnWire.js").MastraAgentTurnQuestionPayload,
-  ) {
+  const body = {
+    id: "body-1",
+    name: "propose_scene_body" as const,
+    input: { sceneId: "scene", text: "本文", mode: "append" },
+  };
+  const bodyFields = {
+    sceneId: body.input.sceneId,
+    proposedContent: body.input.text,
+    mode: body.input.mode,
+  };
+
+  type Question =
+    import("../shared/mastraAgentTurnWire.js").MastraAgentTurnQuestionPayload;
+
+  function delegatedAuthority(question: Question) {
     const { toolCallId, authorization } = question;
     const { executionId, chatMessageId, mainOwnedProvenanceId, capability } =
       authorization!;
     return {
-      ...question.args,
       projectId,
       requestId: agentAuthorityRequestId({
-        toolName: tree.name,
+        toolName: question.toolName,
         projectId,
         executionId,
         toolCallId,
@@ -11124,6 +11135,13 @@ describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
       chatMessageId,
       mainOwnedProvenanceId,
       agentAuthorityCapability: capability,
+    };
+  }
+
+  function treePayload(question: Question) {
+    return {
+      ...question.args,
+      ...delegatedAuthority(question),
       creates: [
         {
           ...treeRow,
@@ -11137,7 +11155,7 @@ describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
     };
   }
 
-  function treeFixture() {
+  function delegatedFixture(tool: typeof tree | typeof body) {
     const callerIdentity = {
       profileId: "profile",
       callerId: "caller",
@@ -11159,10 +11177,7 @@ describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
       callerIdentity,
     };
     let sends = 0;
-    const delivery =
-      deferred<
-        import("../shared/mastraAgentTurnWire.js").MastraAgentTurnQuestionPayload
-      >();
+    const delivery = deferred<Question>();
     const policyRow = (knowledgeWrite: boolean) =>
       JSON.stringify({
         __grimodexDbResultKind: "read",
@@ -11186,10 +11201,7 @@ describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
       getAiSettings: async () => '{"provider":"anthropic"}',
       dbExecute: async () => policyRow(true),
       sendAgentMessage: async () => {
-        const call =
-          sends++ === 0
-            ? { id: tree.id, name: tree.name, input: tree.input }
-            : undefined;
+        const call = sends++ === 0 ? tool : undefined;
         return JSON.stringify(
           call
             ? {
@@ -11277,7 +11289,7 @@ describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
         systemCacheSegments: null,
         systemVolatileTail: null,
         fullyInjectedIds: [],
-        tools: [tree.name],
+        tools: [tool.name],
         loop: {
           tokenBudget: 10000,
           maxToolCalls: 10,
@@ -11307,39 +11319,83 @@ describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
       const result = owner.cancel(context, { turnId });
       return result.status === "ok" && result.found;
     }
+    registerIpcRouter(
+      backend,
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      owner,
+    );
     return {
       backend,
       policyRow,
       run,
       stop,
       context,
-      owner,
       question: delivery.promise,
     };
   }
 
   it.each([true, false])(
+    "propose_scene_body の委譲は有効な turn だけで書き込む（Stop: %s）",
+    async (stop) => {
+      const h = delegatedFixture(body);
+      const writer = vi.fn(async () => "{}");
+      h.backend.agentProposeSceneBody = writer;
+      const started = h.run();
+      try {
+        const payload = {
+          ...delegatedAuthority(await h.question),
+          ...bodyFields,
+        };
+        if (stop) expect(h.stop()).toBe(true);
+        const response = await invokeHandler()(
+          { sender: h.context.sender },
+          "agent_propose_scene_body",
+          { payload },
+        );
+        expect(writer).toHaveBeenCalledTimes(stop ? 0 : 1);
+        expect(response).toMatchObject(
+          stop
+            ? { ok: false, error: "AGENT_TOOL_POLICY_DENIED" }
+            : { ok: true },
+        );
+      } finally {
+        h.stop();
+        await started;
+      }
+    },
+  );
+
+  it("Mastra の owner がいても従来の許可で propose_scene_body を書き込める", async () => {
+    const grant = await issueAgentCapability(body.name, body.input, 7);
+    const h = delegatedFixture(body);
+    const writer = vi.fn(async () => "{}");
+    h.backend.agentProposeSceneBody = writer;
+    const response = await invokeHandler()(
+      { sender: h.context.sender },
+      "agent_propose_scene_body",
+      { payload: agentCapabilityPayload(grant, bodyFields) },
+    );
+    expect(response).toMatchObject({ ok: true });
+    expect(writer).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])(
     "apply_ai_tree_plan の委譲は有効な turn だけで書き込む（Stop: %s）",
     async (stop) => {
-      const h = treeFixture();
+      const h = delegatedFixture(tree);
       const writer = vi.fn(async () => JSON.stringify({ versions: [] }));
       h.backend.aiTreePlanApply = writer;
-      registerIpcRouter(
-        h.backend,
-        {},
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        h.owner,
-      );
       const started = h.run();
       const payload = {
         ...treePayload(await h.question),
