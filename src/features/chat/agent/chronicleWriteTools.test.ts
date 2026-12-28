@@ -219,6 +219,22 @@ describe("update/delete", () => {
   });
 
   it.each([
+    [{ primaryCodexId: "", locationCodexId: "" }, "", ""],
+    [{}, undefined, undefined],
+    [{ primaryCodexId: null, locationCodexId: null }, undefined, undefined],
+    [{ primaryCodexId: "c1", locationCodexId: "l1" }, "c1", "l1"],
+  ])(
+    "update_event は視点人物と場所の消去と未指定を区別する: %j",
+    async (refs, primaryCodexId, locationCodexId) => {
+      await updateEventTool({ eventId: "e1", ...refs }, "event-update-request");
+      expect(m.agentUpdateEvent.mock.calls[0]?.[0]).toMatchObject({
+        primaryCodexId,
+        locationCodexId,
+      });
+    },
+  );
+
+  it.each([
     [{ eventId: "e1", startTime: null }, CHRONICLE_EVENT_DATE_REQUIRED],
     [
       { eventId: "e1", startGranularity: "none" },

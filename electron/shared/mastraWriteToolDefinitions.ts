@@ -302,8 +302,16 @@ export function createMastraWriteToolDefinitions(): AgentReadToolDefinition[] {
             enum: ["exact", "approx", "unknown"],
             description: "Optional confidence in the event date",
           },
-          primaryCodexId: { type: "string" },
-          locationCodexId: { type: "string" },
+          primaryCodexId: {
+            type: "string",
+            description:
+              "Omit to leave unchanged; pass an empty string to clear.",
+          },
+          locationCodexId: {
+            type: "string",
+            description:
+              "Omit to leave unchanged; pass an empty string to clear.",
+          },
           startTime: { type: "number" },
           endTime: { type: "number" },
           startMinute: {

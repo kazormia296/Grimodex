@@ -849,7 +849,9 @@ pub struct UpdateEventParams {
     pub title: Option<String>,
     pub note: Option<String>,
     pub kind: Option<String>,
+    /// Omit to leave unchanged or pass an empty string to clear.
     pub primary_codex_id: Option<String>,
+    /// Omit to leave unchanged or pass an empty string to clear.
     pub location_codex_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_nullable_i64")]
     #[schemars(with = "Option<i64>")]
@@ -1640,6 +1642,19 @@ mod tests {
         .expect("deprecated secret input remains readable");
         assert_eq!(parsed.secret, Some(true));
         assert_eq!(parsed.reveal_scene_id.as_deref(), Some("scene"));
+    }
+
+    #[test]
+    fn event_update_schema_describes_clearing_refs() {
+        let schema = serde_json::to_value(schemars::schema_for!(UpdateEventParams)).unwrap();
+        let expected = "Omit to leave unchanged or pass an empty string to clear.";
+        for field in ["primary_codex_id", "location_codex_id"] {
+            let description = schema["properties"][field]["description"].as_str();
+            assert!(
+                description.is_some_and(|text| text.contains(expected)),
+                "{field}"
+            );
+        }
     }
 
     #[test]

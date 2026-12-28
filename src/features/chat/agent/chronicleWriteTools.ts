@@ -301,12 +301,14 @@ export async function updateEventTool(
       note: params["note"] !== undefined ? str(params["note"]) : undefined,
       kind:
         params["kind"] !== undefined ? coerceKind(params["kind"]) : undefined,
-      primaryCodexId: params["primaryCodexId"]
-        ? str(params["primaryCodexId"])
-        : undefined,
-      locationCodexId: params["locationCodexId"]
-        ? str(params["locationCodexId"])
-        : undefined,
+      primaryCodexId:
+        params["primaryCodexId"] != null
+          ? str(params["primaryCodexId"])
+          : undefined,
+      locationCodexId:
+        params["locationCodexId"] != null
+          ? str(params["locationCodexId"])
+          : undefined,
       startTime:
         params["startTime"] !== undefined
           ? (params["startTime"] as number)
