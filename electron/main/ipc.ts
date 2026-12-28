@@ -43,6 +43,7 @@ import {
 import {
   singleShotAgentBackend,
   singleShotBackend,
+  type SingleShotAgentControllers,
 } from "./mastraSingleShot.js";
 import type { AgentRunLifecycle } from "./agentRunLifecycleRoute.js";
 import {
@@ -2328,6 +2329,7 @@ export function registerIpcRouter(
   const connectionBackend =
     backend && connectionTestBackend(backend, mastraAgentTurn.open);
   // 単発の送信だけを包む（範囲の外は従来の backend のまま）。
+  const singleShotAgentControllers: SingleShotAgentControllers = new Map();
   const singleShotOf = (base: NapiBackendLike | null) =>
     base &&
     singleShotBackend(
@@ -2341,6 +2343,7 @@ export function registerIpcRouter(
       base,
       mastraAgentTurn.open,
       mastraTurnOwner?.singleShotRoundTrip,
+      singleShotAgentControllers,
     );
   const relatedScenesReconciler = createRelatedScenesReconciler({
     reconcile: async (periodic) => {
@@ -2737,7 +2740,8 @@ export function registerIpcRouter(
                     ? singleShotOf(
                         sceneWrite ? sceneWrite.wrap(backend) : backend,
                       )
-                    : cmd === "send_agent_message"
+                    : cmd === "send_agent_message" ||
+                        cmd === "abort_chat_stream"
                       ? singleShotAgentOf(
                           sceneWrite ? sceneWrite.wrap(backend) : backend,
                         )

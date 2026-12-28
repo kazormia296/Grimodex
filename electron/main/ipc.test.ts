@@ -9724,6 +9724,141 @@ describe("NIR-1 router sender binding", () => {
     });
   });
 
+  it("send_agent_message は開閉で送信先を選ぶ", async () => {
+    const settings = { provider: "openai", model: "fixture-model" };
+    const response = {
+      blocks: [{ type: "text", content: "answer" }],
+      stopReason: "end_turn",
+    };
+    const sendAgentMessage = vi
+      .fn<NonNullable<NapiBackendLike["sendAgentMessage"]>>()
+      .mockResolvedValue(JSON.stringify(response));
+    const gate = vi
+      .spyOn(mastraGate, "openMastraAgentTurnGate")
+      .mockReturnValueOnce(true)
+      .mockReturnValue(false);
+    const load = vi
+      .spyOn(mastraLoader, "loadMastraRoundTrip")
+      .mockReturnValue(runRoundTrip);
+    registerIpcRouter(
+      {
+        getAiSettings: async () => JSON.stringify(settings),
+        sendAgentMessage,
+      } as unknown as NapiBackendLike,
+      {},
+      { resolveApiKeyForRequest: () => "fixture" },
+    );
+    const request = {
+      messages: [
+        { role: "user", content: "context" },
+        {
+          role: "assistant",
+          content: "Searching.",
+          toolUses: [{ id: "call", name: "search_codex", input: {} }],
+        },
+        {
+          role: "tool_result",
+          toolUseId: "call",
+          content: "found",
+          isError: false,
+        },
+      ],
+      tools: [],
+      thinking: { type: "enabled", budget_tokens: 1024 },
+      provider: "openai",
+      model: "fixture-model",
+      auditContext: {
+        expectedWorkspacePath: "/workspace",
+        projectId: "project",
+        operationId: "operation",
+        executionId: "execution",
+        parentExecutionId: null,
+        pathId: "context_creator",
+      },
+    };
+    const invoke = invokeHandler();
+    const event = { sender: { id: 42 } };
+    expect(await invoke(event, "send_agent_message", request)).toMatchObject({
+      ok: true,
+      value: response,
+    });
+    expect(load).toHaveBeenCalledExactlyOnceWith(true);
+    expect(sendAgentMessage).toHaveBeenCalledOnce();
+    expect(sendAgentMessage.mock.calls[0]?.[0]).toMatchObject({
+      messages: request.messages,
+    });
+    gate.mockReturnValue(false);
+    registerIpcRouter(
+      {
+        getAiSettings: async () => JSON.stringify(settings),
+        sendAgentMessage,
+      } as unknown as NapiBackendLike,
+      {},
+      { resolveApiKeyForRequest: () => "fixture" },
+    );
+    const closedRequest = {
+      ...request,
+      messages: [{ role: "user", content: "closed" }],
+    };
+    expect(
+      await invokeHandler()(event, "send_agent_message", closedRequest),
+    ).toMatchObject({
+      ok: true,
+      value: response,
+    });
+    expect(load).toHaveBeenCalledOnce();
+    expect(sendAgentMessage.mock.calls[1]?.[0]).toBe(closedRequest);
+  });
+
+  it("IPC 経由の停止要求が実行中の送信へ届く", async () => {
+    const settings = { provider: "openai", model: "fixture-model" };
+    let signal: AbortSignal | undefined;
+    const run = vi.fn<typeof runRoundTrip>(({ signal: current }) => {
+      signal = current;
+      return new Promise((_, reject) =>
+        current.addEventListener("abort", () => reject(current.reason), {
+          once: true,
+        }),
+      );
+    });
+    vi.spyOn(mastraGate, "openMastraAgentTurnGate").mockReturnValue(true);
+    vi.spyOn(mastraLoader, "loadMastraRoundTrip").mockReturnValue(run);
+    const abortChatStream = vi.fn(async () => true);
+    registerIpcRouter(
+      {
+        getAiSettings: async () => JSON.stringify(settings),
+        sendAgentMessage: vi.fn(async () => "{}"),
+        abortChatStream,
+      } as unknown as NapiBackendLike,
+      {},
+      { resolveApiKeyForRequest: () => "fixture" },
+    );
+    const request = {
+      messages: [{ role: "user", content: "context" }],
+      tools: [],
+      provider: "openai",
+      model: "fixture-model",
+      auditContext: {
+        expectedWorkspacePath: "/workspace",
+        projectId: "project",
+        operationId: "operation",
+        executionId: "execution",
+        parentExecutionId: null,
+        pathId: "context_creator",
+      },
+    };
+    const invoke = invokeHandler();
+    const event = { sender: { id: 42 } };
+    const pending = invoke(event, "send_agent_message", request);
+    await vi.waitFor(() => expect(signal).toBeDefined());
+    expect(
+      await invoke(event, "abort_chat_stream", { streamId: "execution" }),
+    ).toMatchObject({ ok: true });
+    await expect(await pending).toMatchObject({ ok: false });
+    expect(signal?.aborted).toBe(true);
+    expect(abortChatStream).toHaveBeenCalledWith("execution");
+  });
+
   describe("接続テストの単発送信", () => {
     const auditContext = {
       expectedWorkspacePath: "/workspace",

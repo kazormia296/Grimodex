@@ -460,7 +460,11 @@ export async function runRoundTrip(
     new Map(),
   );
   signal.throwIfAborted();
-  const messages = structuredClone(request.messages);
+  // Existing Native tool results are already represented in request.messages; the SDK
+  // cannot parse that wire role, and prepareSend keeps the original history intact.
+  const messages = structuredClone(
+    request.messages.filter((message) => !("toolUseId" in message)),
+  );
   const options = { ...AGENT_CALL_OPTIONS, maxSteps: 1, abortSignal: signal };
   try {
     if (input.mode === "stream") {

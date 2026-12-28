@@ -32,7 +32,8 @@ function validAgentMessage(message: unknown): boolean {
                 isRecord(item) &&
                 typeof item.id === "string" &&
                 typeof item.name === "string" &&
-                Object.hasOwn(item, "input"),
+                Object.hasOwn(item, "input") &&
+                item.input !== undefined,
             ))) &&
         (message.thinkingBlocks === undefined ||
           (Array.isArray(message.thinkingBlocks) &&
@@ -114,9 +115,9 @@ function validateAgentRequest(
             (value.thinking.display != null &&
               typeof value.thinking.display !== "string")
           : value.thinking.type === "enabled"
-            ? !Number.isInteger(value.thinking.budgetTokens) ||
-              (value.thinking.budgetTokens as number) < 0 ||
-              (value.thinking.budgetTokens as number) > 0xffffffff ||
+            ? !Number.isInteger(value.thinking.budget_tokens) ||
+              (value.thinking.budget_tokens as number) < 0 ||
+              (value.thinking.budget_tokens as number) > 0xffffffff ||
               (value.thinking.display != null &&
                 typeof value.thinking.display !== "string")
             : true))) ||
@@ -183,13 +184,15 @@ function validateAgentRequest(
   }
 }
 
+export type SingleShotAgentControllers = Map<string, AbortController>;
+
 export function singleShotAgentBackend(
   backend: NapiBackendLike,
   open: boolean,
   roundTrip?: SingleShotRoundTrip,
+  controllers: SingleShotAgentControllers = new Map(),
 ): NapiBackendLike {
   if (!open) return backend;
-  const controllers = new Map<string, AbortController>();
   const send: NapiBackendLike["sendAgentMessage"] = async (
     args,
     settings,

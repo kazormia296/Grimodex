@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { singleShotAgentBackend } from "./mastraSingleShot.js";
+import { runRoundTrip } from "./mastra/agentRuntime.js";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import type { SingleShotRoundTrip } from "./mastraSingleShot.js";
 
@@ -88,10 +89,54 @@ describe("single-shot send_agent_message", () => {
     );
   });
 
+  it("runs the real round trip with tool history and budget_tokens", async () => {
+    const request = {
+      ...args,
+      thinking: { type: "enabled", budget_tokens: 1024 },
+      messages: [
+        { role: "user", content: "find context" },
+        {
+          role: "assistant",
+          content: "Searching.",
+          toolUses: [{ id: "call", name: "search_codex", input: {} }],
+        },
+        {
+          role: "tool_result",
+          toolUseId: "call",
+          content: "found context",
+          isError: false,
+        },
+      ],
+    };
+    const send = vi.fn(async () => wire);
+    await expect(
+      singleShotAgentBackend(
+        backend(send),
+        true,
+        runRoundTrip,
+      ).sendAgentMessage?.(request, { provider: "provider-a" }, "key"),
+    ).resolves.toBe(wire);
+    expect(send).toHaveBeenCalledWith(
+      request,
+      { provider: "provider-a" },
+      "key",
+    );
+  });
+
   it.each([
+    { thinking: { type: "enabled", budgetTokens: 1024 } },
     { messages: [{ role: "other", content: "x" }] },
     { messages: [{ role: "user", content: 1 }] },
     { messages: [{ role: "assistant", content: "x", toolUses: "invalid" }] },
+    {
+      messages: [
+        {
+          role: "assistant",
+          content: "x",
+          toolUses: [{ id: "x", name: "tool", input: undefined }],
+        },
+      ],
+    },
     {
       messages: [
         { role: "tool_result", toolUseId: "x", content: "x", isError: "no" },
