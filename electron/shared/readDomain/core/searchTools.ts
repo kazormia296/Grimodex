@@ -1,9 +1,12 @@
 import { and, eq, inArray, isNull, like, or } from "drizzle-orm";
 
 import type { CoreReadContext } from "../../mastraRead/ports.js";
-import { snippets, treeNodes } from "../db/schema.js";
+import { projects, snippets, treeNodes } from "../db/schema.js";
 import { codepointLength, tokenizeFtsQuery } from "../lib/fts.js";
-import { isStoredBodyHtml } from "../lib/storedBodyText.js";
+import {
+  isStoredBodyHtml,
+  storedBodyPreviewText,
+} from "../lib/storedBodyText.js";
 import { requireCoreProjectId } from "./readContext.js";
 import {
   buildLikeOrCondition,
@@ -235,8 +238,9 @@ export async function searchSnippets(
               snippets.content,
               snippets.tagsCache,
             ]),
-            // 言及を除いて初めて隣り合う文字も調べる。
+            // 言及や意味リンクのタグを除いて初めて隣り合う文字も調べる。
             like(snippets.content, "%<span%mention%"),
+            like(snippets.content, "%<span%data-codex-entry-label%"),
           ),
         ),
       );
@@ -247,10 +251,33 @@ export async function searchSnippets(
       likeContains(text, token, codepointLength(token) >= 3),
     );
   const selected = [];
+  let english: boolean | undefined;
   for (const { id, title, tagsCache, content: body } of rows) {
-    const text = snippetSearchText(body);
+    const labeled =
+      isStoredBodyHtml(body) && /\sdata-codex-entry-label\s*=/i.test(body);
+    const text =
+      snippetSearchText(body) ?? (labeled ? storedBodyPreviewText(body) : null);
     const tags = parseTagsCacheNames(tagsCache);
-    if (text !== null) {
+    if (labeled && text !== null) {
+      // LIKE の候補も、短い語を含めて表示文字に文字どおり照合する。
+      const fields = [title, ...tags, text].map((field) => field.toLowerCase());
+      if (
+        !tokens.some((t) =>
+          fields.some((field) => field.includes(t.toLowerCase())),
+        )
+      ) {
+        if (!allTrigramFriendly) continue;
+        // 英語の Native 候補は可視索引の porter 一致。部分一致で落とさない。
+        if (english === undefined) {
+          const [project] = await db
+            .select({ language: projects.language })
+            .from(projects)
+            .where(eq(projects.id, projectId));
+          english = /^en/i.test(project?.language ?? "");
+        }
+        if (!english) continue;
+      }
+    } else if (text !== null) {
       if (!matches(title) && !tags.some(matches) && !matches(text)) continue;
     } else if (
       !allTrigramFriendly &&
@@ -260,7 +287,7 @@ export async function searchSnippets(
         ),
       )
     ) {
-      // 広げた候補のうち、言及でなければ元の LIKE 条件だけを使う。
+      // 通常の行には元の LIKE 条件だけを使う。
       continue;
     }
     selected.push({ id, title, tags, body });
