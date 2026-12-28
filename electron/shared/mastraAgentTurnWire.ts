@@ -284,6 +284,8 @@ export const MASTRA_AGENT_TURN_ROUTE_KEYS: readonly string[] = [
 ];
 
 export interface MastraAgentTurnStartRequest {
+  /** 通常の会話。道具なしの Agent 回とは区別する。 */
+  readonly agentOff?: true;
   /** The renderer's UUID of this turn; the key of its cancel. */
   readonly turnId: string;
   /** The chat session (`sessionIdForPersist ?? activeSessionId`); one turn per sender and session. */
@@ -910,7 +912,7 @@ export function parseMastraAgentTurnStartRequest(
 ): MastraAgentTurnParse<MastraAgentTurnStartRequest> {
   const entries = plainEntries(value);
   if (entries === null) return fail("not-object");
-  const issue = keyIssue(entries, START_KEYS, []);
+  const issue = keyIssue(entries, START_KEYS, ["agentOff"]);
   if (issue !== null) return fail(issue);
   if (!isMastraAgentTurnId(entries.get("turnId"))) return fail("turn-id");
   if (!isTrimmedId(entries.get("chatSessionId"))) {
@@ -1002,6 +1004,8 @@ export function parseMastraAgentTurnStartRequest(
   const tools = entries.get("tools");
   if (
     !Array.isArray(tools) ||
+    (entries.has("agentOff") &&
+      (entries.get("agentOff") !== true || tools.length !== 0)) ||
     tools.length > MASTRA_AGENT_TURN_TOOLS_MAX ||
     tools.length !== Object.keys(tools).length
   ) {
