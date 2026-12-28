@@ -23,6 +23,7 @@ import {
   externalDocumentStateKey,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
+import { holdConflict } from "@/features/concurrency/keepConflictHold";
 import {
   useAutoSave,
   resolveRetiringEditorSave,
@@ -1199,6 +1200,7 @@ export function useEditorPaneSave({
     if (!snapshot) {
       throw new Error("The editor document is not loaded");
     }
+    const held = holdConflict(documentKeyFromBinding(snapshot.binding));
 
     let persistedBinding = snapshot.binding;
     // 項目・段階・断片・出来事は、版と本文を同じ 1 回の読みから取る（一覧は絞り込みで入れ替わる）。
@@ -1263,6 +1265,7 @@ export function useEditorPaneSave({
       const version = await getSceneVersion(snapshot.binding.id);
       persistedBinding = { ...snapshot.binding, loadedVersion: version };
     }
+    await held.confirmRead();
 
     if (
       editorRef.current &&

@@ -14,6 +14,7 @@ import {
   pickRenderTarget,
 } from "./compositeTimelapse";
 import { loadProjectChangeEvents } from "./queryEvents";
+import { formatEventCaption } from "./formatEventCaption";
 import { getTimelapseResetSequence } from "@/features/settings/api";
 import { GeneratedProseBlockNode } from "@/features/editor/GeneratedProseBlockNode";
 
@@ -180,6 +181,51 @@ async function replay(events: ChangeEvent[], domain: Domain = "editor") {
 }
 
 describe("composite checkpoint replay", () => {
+  it.each(["codex.renamePropagate", "codex.renameUndo"])(
+    "%s の通知を足しても字幕・表示先・置換後の編集は変わらない",
+    async (opType) => {
+      snapshot(0, "元");
+      snapshot(2, "更新版");
+      const rename = {
+        ...event(2, opType, "codex"),
+        entityType:
+          opType === "codex.renameUndo" ? "codex_rename" : "codex_entry",
+      };
+      const notices = [
+        event(3, "entry.update", "codex"),
+        {
+          ...event(4, "scene.content_update"),
+          entityType: "tree_batch",
+          payload: '{"via":"codexRename"}',
+        },
+        {
+          ...event(5, "tree.node.patch"),
+          domain: "tree",
+          entityType: "tree_node",
+        },
+      ].map((row) => ({ ...row, timestamp: rename.timestamp }));
+      for (const row of [rename, ...notices])
+        expect(formatEventCaption(row)).toBeNull();
+      const first = step(1, 2, "一");
+      const last = step(6, 4, "二");
+      const original = await replay([first, rename, last]);
+      const { cursor, plan, key } = await replay([
+        first,
+        rename,
+        ...notices,
+        last,
+      ]);
+      expect(plan.frameCaptions).toEqual(original.plan.frameCaptions);
+      expect([...plan.cursors.keys()]).toEqual([key]);
+      expect(pickRenderTarget(plan.events, 5, plan.cursors, null)).toBe(key);
+      cursor.applyUntil(5);
+      expect(cursor.doc.textContent).toBe("更新版");
+      cursor.applyUntil(6);
+      expect(cursor.failure).toBeNull();
+      expect(cursor.doc.textContent).toBe("更新版二");
+    },
+  );
+
   it.each(["editor", "codex", "snippet"] as const)(
     "%s starts with the body before three ordinary saves and keeps all three edits",
     async (domain) => {
