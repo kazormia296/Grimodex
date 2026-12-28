@@ -48,6 +48,34 @@ describe("英語の指示文が未読込でも止まらない静的な口", () =
     vi.resetModules();
     const prompts = await import("@/prompts/index");
     expect(() => prompts.getPromptCatalog("en")).toThrow();
-    expect(prompts.getPromptCatalog("ja").chatSystem).toBeDefined();
+    expect(() => prompts.getPromptCatalog("ja")).toThrow("日本語の指示文");
+  });
+
+  it("日本語の同期の入口は、目録を読まずに既存の値を返す", async () => {
+    vi.resetModules();
+    const prompts = await import("./index");
+    const beat = await import("./ja/beat");
+    const inline = await import("./ja/inlineAi");
+    const roles = await import("./ja/inferMentionRoles");
+    expect(prompts.getChatSystemPrompts("ja")).toBe(
+      (await import("./ja/chatSystem")).JA_CHAT_SYSTEM,
+    );
+    expect(prompts.getAgentControlPrompts("ja")).toBe(
+      (await import("./ja/agentControl")).JA_AGENT_CONTROL,
+    );
+    const editor = prompts.getEditorPrompts("ja");
+    expect(editor.beat.buildSystemPrompt).toBe(beat.buildBeatSystemPromptJa);
+    expect(editor.beat.buildUserPrompt).toBe(beat.buildBeatUserPromptJa);
+    expect(editor.inlineAi.buildSystemPrompt).toBe(
+      inline.buildInlineAiSystemPromptJa,
+    );
+    expect(editor.inlineAi.buildUserPrompt).toBe(
+      inline.buildInlineAiUserPromptJa,
+    );
+    expect(editor.inferMentionRoles.buildPrompt).toBe(
+      roles.buildMentionRolesPromptJa,
+    );
+    expect(() => prompts.getPromptCatalog("ja")).toThrow("日本語の指示文");
+    expect(() => prompts.getEditorPrompts("en")).toThrow("英語の指示文");
   });
 });
