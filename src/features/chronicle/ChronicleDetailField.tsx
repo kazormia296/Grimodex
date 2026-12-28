@@ -489,7 +489,7 @@ export function ChronicleDetailField({
     try {
       held.assertCurrent();
       if (bodyBlockedRef.current) {
-        // 詳細の保存を待つ間に、帯の出ない書込みが通り過ぎたかもしれない。
+        // 詳細の保存を待つ間に、帯の出ない書込みが通り過ぎた可能性がある。
         await held.confirmRead();
         assertCurrentOwner();
         assertUntouchedSince(generation);

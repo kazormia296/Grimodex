@@ -1043,7 +1043,7 @@ export function SnippetDetailContent({
     };
     try {
       held.assertCurrent();
-      // 題の保存を待つ間に、帯の出ない書込みが通り過ぎたかもしれない。
+      // 題の保存を待つ間に、帯の出ない書込みが通り過ぎた可能性がある。
       if (bodyBlockedRef.current) {
         await held.confirmRead();
         assertSameDocument();

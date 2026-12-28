@@ -1034,7 +1034,7 @@ export function DetailsTab({
         clearPhaseDirtyIfSettled(phaseSessionId);
         await checkHandoff(saved?.contentOverride === latest.contentOverride);
       }
-      // 概要の保存を待つ間に、帯の出ない書込みが通り過ぎたかもしれない。
+      // 概要の保存を待つ間に、帯の出ない書込みが通り過ぎた可能性がある。
       const waiting = pending.get(phaseSessionId);
       await held.confirmRead();
       if (pending.get(phaseSessionId) !== waiting) {

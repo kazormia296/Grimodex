@@ -1384,7 +1384,7 @@ export function CodexDetailContent({
           .getState()
           .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
       }
-      // 要約とメモの保存を待つ間に、帯の出ない書込みが通り過ぎたかもしれない。
+      // 要約とメモの保存を待つ間に、帯の出ない書込みが通り過ぎた可能性がある。
       await held.confirmRead();
       await keepMineInStandaloneEditor(documentKey);
       return;
