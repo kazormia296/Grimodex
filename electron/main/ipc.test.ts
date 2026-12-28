@@ -12333,7 +12333,7 @@ describe("Mastra の委譲（Stop の確認）", () => {
     expect(writer).toHaveBeenCalledOnce();
   });
 
-  it("apply_ai_tree_plan の委譲は方針の確認中に Stop されたら方針拒否を返す", async () => {
+  it("apply_ai_tree_plan の委譲は方針の確認中に Stop されたら失効した許可を拒む", async () => {
     const h = await delegatedTree();
     const policy = deferred<string>();
     h.read.mockReturnValueOnce(policy.promise);
@@ -12344,9 +12344,11 @@ describe("Mastra の委譲（Stop の確認）", () => {
       policy.resolve(h.policyRow(true));
       const response = await pending;
       expect(h.writer).toHaveBeenCalledTimes(0);
+      // Stop で承認交換の許可が取り消され、方針の読取り後に経路を束縛できない。
       expect(response).toMatchObject({
         ok: false,
-        error: "AGENT_TOOL_POLICY_DENIED",
+        error:
+          "invalid args `authorityRoute` for command `ai_tree_plan_apply`: expected a non-empty string",
       });
     } finally {
       policy.resolve("{}");
