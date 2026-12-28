@@ -85,3 +85,5 @@ export function createRoundTripStreamTap(): RoundTripStreamTap {
     },
   };
 }
+
+export const mainRoundTripStreamTap = createRoundTripStreamTap();

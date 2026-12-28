@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { createRoundTripStreamTap } from "./roundTripStreamTap.js";
 
@@ -86,39 +85,16 @@ describe("round trip stream tap", () => {
     expect(tap.size()).toBe(0);
   });
 
-  it("does not reference the module from product files", () => {
-    const references: string[] = [];
-    const moduleName = "roundTripStreamTap";
-    function referencesTap(source: string): boolean {
-      return (
-        source.includes(moduleName) &&
-        ts
-          .preProcessFile(source, true, true)
-          .importedFiles.some(({ fileName }) => fileName.includes(moduleName))
-      );
-    }
-    function scan(dir: string): void {
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        const file = path.join(dir, entry.name);
-        if (entry.isDirectory()) {
-          if (entry.name !== "node_modules" && entry.name !== "target")
-            scan(file);
-        } else if (
-          /\.(?:ts|tsx|mts|cts)$/.test(file) &&
-          !/\.(?:test|spec|stories)\.tsx?$|\.d\.ts$/.test(file) &&
-          referencesTap(fs.readFileSync(file, "utf8"))
-        ) {
-          references.push(path.relative(root, file));
-        }
-      }
-    }
-    for (const dir of [
-      "electron/main",
-      "electron/shared",
-      "electron/preload",
-      "src",
-    ])
-      scan(path.join(root, dir));
-    expect(references).toEqual([]);
+  it("main の observer と送信経路で tap を使う", () => {
+    const index = fs.readFileSync(
+      path.join(root, "electron/main/index.ts"),
+      "utf8",
+    );
+    const transport = fs.readFileSync(
+      path.join(root, "electron/main/mastraSingleShot.ts"),
+      "utf8",
+    );
+    expect(index).toContain("mainRoundTripStreamTap.handleBackendEvent");
+    expect(transport).toContain("mainRoundTripStreamTap.register");
   });
 });
