@@ -29,11 +29,15 @@ export function matchRegisteredRelations(
       if (!forward && !reverse) return false;
       const symmetric = row.directionality === "symmetric";
       if (!symmetric && edge.direction !== "forward") return false;
-      const expected =
-        forward || symmetric
-          ? row.label?.trim() || row.relationType
-          : row.inverseLabel;
-      return expected !== null && normalizeRelationLabel(expected) === label;
+      if (forward || symmetric) {
+        const primary = row.label?.trim() || row.relationType;
+        if (normalizeRelationLabel(primary) === label) return true;
+        if (!symmetric) return false;
+      }
+      return (
+        row.inverseLabel !== null &&
+        normalizeRelationLabel(row.inverseLabel) === label
+      );
     });
   });
 }

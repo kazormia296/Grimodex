@@ -71,18 +71,24 @@ describe("matchRegisteredRelations", () => {
     ).toEqual([true, false, false, false, false]);
   });
 
-  it("対称なら順序や矢印によらず表のラベルで比べる", () => {
+  it("対称なら順序や矢印によらず表と裏のどちらのラベルでも一致する", () => {
     const edges = [
       edge,
       reverse,
       { ...reverse, direction: "none" } as const,
-      { ...reverse, label: "弟子" },
+      { ...reverse, label: " 弟子 " },
+      { ...edge, label: "弟子", direction: "none" } as const,
+      { ...edge, label: "別" },
     ];
+    const symmetric = { ...relation, directionality: "symmetric" };
+    expect(matchRegisteredRelations({ ...figure, edges }, [symmetric])).toEqual(
+      [true, true, true, true, true, false],
+    );
     expect(
       matchRegisteredRelations({ ...figure, edges }, [
-        { ...relation, directionality: "symmetric" },
+        { ...symmetric, inverseLabel: null },
       ]),
-    ).toEqual([true, true, true, false]);
+    ).toEqual([true, true, true, false, false, false]);
   });
 
   it("両方の表記を NFC・空白で正規化する", () => {
