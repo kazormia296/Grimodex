@@ -57,9 +57,35 @@ describe("英語の指示文の読込（失敗・日本語）", () => {
     });
     const prompts = await import("@/prompts/index");
 
+    expect(() => prompts.getPromptCatalog("ja")).toThrow("日本語の指示文");
     await prompts.ensurePromptsForLanguage("ja");
     expect(prompts.getPromptCatalog("ja").chatSystem).toBeDefined();
     expect(prompts.getAgentControlPrompts("ja")).toBeDefined();
     expect(loads).toBe(0);
   });
+});
+
+it("日本語の同時読込は Promise を共有し、失敗の後だけ読み直す", async () => {
+  vi.resetModules();
+  let attempts = 0;
+  vi.doMock("./ja/lazyCatalog", async () => {
+    if (++attempts === 1) throw new Error("chunk load failed");
+    return vi.importActual<typeof import("./ja/lazyCatalog")>(
+      "./ja/lazyCatalog",
+    );
+  });
+  try {
+    const prompts = await import("./index");
+    const first = prompts.loadJaPrompts();
+    expect(prompts.loadJaPrompts()).toBe(first);
+    await expect(first).rejects.toThrow();
+    expect(() => prompts.getPromptCatalog("ja")).toThrow("日本語の指示文");
+    await prompts.ensurePromptsForLanguage("ja");
+    const catalog = prompts.getPromptCatalog("ja");
+    await prompts.loadJaPrompts();
+    expect(prompts.getPromptCatalog("ja")).toBe(catalog);
+    expect(attempts).toBe(2);
+  } finally {
+    vi.doUnmock("./ja/lazyCatalog");
+  }
 });

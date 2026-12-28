@@ -71,6 +71,8 @@ describe("英語の指示文の遅延読込", () => {
     for (const [path, value] of Object.entries(expected)) {
       expect(valueAt(en, path), path).toBe(value);
     }
+    expect(() => prompts.getPromptCatalog("ja")).toThrow("日本語の指示文");
+    await prompts.ensurePromptsForLanguage("ja");
     // 日本語の目録の葉が、英語の表に全て載っている（抜けがあれば、ここで落ちる）。
     expect(new Set(leafPaths(prompts.getPromptCatalog("ja")))).toEqual(
       new Set(Object.keys(expected)),
