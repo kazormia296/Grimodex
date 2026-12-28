@@ -29,6 +29,7 @@ import {
   type CoreReadContext,
 } from "@/../electron/shared/mastraRead/ports";
 import { countTokens } from "../contextBuilder";
+import { visibleMentionNames } from "@/features/codex/context/codexMentionAi";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
@@ -110,6 +111,7 @@ import {
   passesIrExclusionApproximation,
 } from "@/features/chronicle/chronicleReadingPosition";
 import {
+  getSharedCodexNameRows,
   getSharedEvents,
   getSharedSceneEvents,
   getSharedReadingOrder,
@@ -780,6 +782,15 @@ type Executor = (
  * `loadSceneContent(s)`（未着の書込みを待ってから SELECT する）のまま。
  */
 const LEGACY_READ_CONTEXT: CoreReadContext = {
+  visibleCodexNames: async (projectId, ids) => {
+    const sceneId = useTreeStore.getState().activeSceneId?.trim() || null;
+    try {
+      const rows = await getSharedCodexNameRows(projectId);
+      return visibleMentionNames(ids, rows, projectId, [sceneId]);
+    } catch {
+      return new Map();
+    }
+  },
   getDb: () => db,
   getTreeState: () => useTreeStore.getState(),
   body: {
@@ -1445,6 +1456,15 @@ export const MUTATING_EXECUTORS: Record<string, Executor> = {
     (await import("./appUiTools")).runAppCommandTool(params),
   apply_layout_preset: async (params) =>
     (await import("./appUiTools")).applyLayoutPresetTool(params),
+  show_figure: async (params, _requestId, _authorization, context) => {
+    const scene = turnSceneId(context);
+    const scope = {
+      projectId: context?.scope?.projectId ?? getLoadedProjectId(),
+      currentSceneId:
+        scene === undefined ? useTreeStore.getState().activeSceneId : scene,
+    };
+    return (await import("./chatFigureTools")).showFigureTool(params, scope);
+  },
   // 設定変更の提案。設定は変えず、検証済みの提案を返す（適用は利用者のカードのクリック）。
   // 実装は初回の呼び出しまで読み込まない。DURABLE_MUTATION_TOOLS には入れない（DB を書かない）。
   propose_setting_change: async (params) =>

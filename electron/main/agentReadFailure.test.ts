@@ -50,6 +50,7 @@ const request = {
   chatSessionId: "chat",
   writerSessionId: "writer",
   projectId: "project",
+  projectLoaded: true,
   currentSceneId: null,
   chatMessageId: "message",
   userMessageId: "user",

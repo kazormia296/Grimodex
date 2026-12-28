@@ -3,7 +3,11 @@ import type { ObservationalMemory } from "@mastra/memory/processors";
 import type { MockLanguageModelV3 } from "ai/test";
 import { afterAll, describe, expect, it, vi } from "vitest";
 
-import { loadMastraForTest } from "./agentModel.testSupport.js";
+import {
+  createRecordingAudit,
+  loadMastraForTest,
+} from "./agentModel.testSupport.js";
+import type { AgentWireArgs } from "./agentWire.js";
 import { createAgentLanguageModel } from "./agentLanguageModel.js";
 import { createMastraMemoryConfiguration } from "./memoryConfiguration.js";
 
@@ -324,6 +328,115 @@ describe("Mastra memory processors", () => {
       "updateWorkingMemory",
     );
   });
+
+  it.each(["ollama", "openai-compatible", "sakana", "ai-novelist"])(
+    "%s は空の見出しの自動生成を呼ばず、要約と見直しだけを送る",
+    async (provider) => {
+      const kit = await loadMastraForTest();
+      const { InMemoryStore } = await import("@mastra/core/storage");
+      const { Memory } = await import("@mastra/memory");
+      const { createSummaryModel } = await import("./agentRuntime.js");
+      const send = vi.fn(async (_args: AgentWireArgs) => ({
+        blocks: [
+          {
+            type: "text" as const,
+            content: "<observations>\n- Blue notebook.\n</observations>",
+          },
+        ],
+        stopReason: "end_turn" as const,
+      }));
+      const guard = vi.fn();
+      const role = (pathId: "memory_observer" | "memory_reflector") =>
+        createSummaryModel(pathId, {
+          admittedAtTurnStart: true,
+          assertSendAllowed: guard,
+          audit: createRecordingAudit({
+            expectedWorkspacePath: "/synthetic",
+            projectId: "project",
+            operationId: "memory",
+            parentExecutionId: null,
+            pathId,
+          }),
+          send,
+          route: {
+            provider,
+            model: "test-model",
+            apiVariant: provider === "ai-novelist" ? "v1" : null,
+            endpointId: null,
+            expectedOllamaEndpoint: null,
+            thinking: null,
+            effort: null,
+            reasoningEnabled: null,
+            reasoningEffort: null,
+            webSearch: null,
+          },
+        });
+      const observer = role("memory_observer");
+      const reflector = role("memory_reflector");
+      const memory = new Memory(
+        createMastraMemoryConfiguration({
+          enabled: true,
+          primaryModel: observer,
+          summaryModels: { observer, reflector },
+          language: "ja",
+          storage: new InMemoryStore(),
+          semanticRecall: false,
+          vector: false,
+          backend: { memoryEmbedTexts: vi.fn() },
+        })!,
+      );
+      const scope = { threadId: "session", resourceId: "project" };
+      await memory.createThread({ ...scope, title: "" });
+      const { MockLanguageModelV4 } = await import("ai/test");
+      const model = new MockLanguageModelV4({
+        doGenerate: {
+          content: [{ type: "text", text: "Reply" }],
+          finishReason: { unified: "stop", raw: "end_turn" },
+          usage: {
+            inputTokens: { total: 7, noCache: 7, cacheRead: 0, cacheWrite: 0 },
+            outputTokens: { total: 6, text: 6, reasoning: 0 },
+          },
+          warnings: [],
+        },
+      });
+      const agent = new kit.Agent({
+        id: "test",
+        name: "test",
+        instructions: "Reply.",
+        memory,
+        model,
+      });
+      using title = vi.spyOn(agent, "generateTitleFromUserMessage");
+      const tasks: Promise<unknown>[] = [];
+      await agent.generate("Hello", {
+        memory: { thread: scope.threadId, resource: scope.resourceId },
+        serverless: {
+          waitUntil: (task) => {
+            tasks.push(task);
+          },
+        },
+      });
+      await Promise.all(tasks);
+      expect(title).not.toHaveBeenCalled();
+      expect(model.doGenerateCalls).toHaveLength(1);
+      expect(model.doStreamCalls).toHaveLength(0);
+      expect(guard).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+      expect((await memory.getThreadById(scope))?.title).toBe("");
+
+      // 同じモデルが実際に動くことと、要約に見出しの指示が混ざらないことも確認する。
+      const engine = await memory.omEngine;
+      if (!engine) throw new Error("expected observational memory");
+      await callSummaryRole(engine, "observer");
+      await callSummaryRole(engine, "reflector");
+      expect(send.mock.calls.map(([args]) => args.auditContext.pathId)).toEqual(
+        ["memory_observer", "memory_reflector"],
+      );
+      expect(JSON.stringify(send.mock.calls[0]![0].messages)).not.toContain(
+        "thread-title",
+      );
+    },
+  );
 
   it("keeps an existing author preference out of the turn and skips automatic titles while the manual editor is pending", async () => {
     const reply = "A synthetic reply.";

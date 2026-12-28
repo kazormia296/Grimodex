@@ -14,7 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { gunzipSync } from "node:zlib";
-import { afterAll, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type {
   FixtureBackend,
   FixtureRun,
@@ -58,7 +58,7 @@ async function readLines<T>(file: string): Promise<T[]> {
 async function runTurn(
   root: string,
   mode: "continuous" | "interrupt",
-  scenario: "read" | "scene-revision" | WriteScenario = "read",
+  scenario: "read" | "partial" | "scene-revision" | WriteScenario = "read",
 ) {
   const dir = path.join(root, mode);
   await mkdir(dir);
@@ -68,6 +68,7 @@ async function runTurn(
     "mastraDurableStepTurn.ts",
   );
   if (
+    scenario === "partial" ||
     scenario === "before-native-write" ||
     scenario === "after-native-commit"
   ) {
@@ -142,25 +143,24 @@ async function inspectDatabase(file: string, runId: string) {
       JOIN agent_runs r ON r.run_id=p.run_id WHERE r.run_id=? ORDER BY p.step_number`,
       )
       .all(runId);
-    const steps: SavedMastraStep[] = rows.map(({ parts, ...identity }) => ({
-      runId: String(identity.runId),
-      turnId: String(identity.turnId),
-      projectId: String(identity.projectId),
-      chatSessionId: String(identity.chatSessionId),
-      sdkMessageId: String(identity.sdkMessageId),
-      stepNumber: Number(identity.stepNumber),
-      calls: (
-        JSON.parse(String(parts)) as {
-          parts: {
-            toolInvocation: { state: string } & ObservedCall;
-          }[];
-        }
-      ).parts.map(({ toolInvocation }) => {
-        const { state, ...call } = toolInvocation;
-        expect(state).toBe("result");
-        return call;
-      }),
-    }));
+    const steps: SavedMastraStep[] = rows.map(({ parts, ...identity }) => {
+      const stored = JSON.parse(String(parts)) as {
+        format: number;
+        response?: unknown;
+        parts: { toolInvocation: { state: string } & ObservedCall }[];
+      };
+      expect(stored.format).toBe(3);
+      return {
+        runId: String(identity.runId),
+        turnId: String(identity.turnId),
+        projectId: String(identity.projectId),
+        chatSessionId: String(identity.chatSessionId),
+        sdkMessageId: String(identity.sdkMessageId),
+        stepNumber: Number(identity.stepNumber),
+        ...(stored.response ? { response: stored.response } : {}),
+        calls: stored.parts.map(({ toolInvocation }) => toolInvocation),
+      };
+    });
     return {
       steps,
       run: await db
@@ -214,6 +214,93 @@ async function inspectAutomaticBackup(
   }
 }
 
+describe("unfinished tool response", () => {
+  let root: string;
+  let cut: Awaited<ReturnType<typeof runTurn>>;
+  const pending = ["alpha", "beta"].map((id) => ({
+    state: "call",
+    toolCallId: "call-" + id,
+    toolName: "get_scene",
+    args: { id, chapter: "A" },
+    result: null,
+  }));
+  const partial = [
+    {
+      ...pending[0],
+      state: "result",
+      result: "body for alpha",
+      sourceBasis: [
+        { sourceKind: "tree_node", sourceId: "alpha", version: "7" },
+      ],
+    },
+    pending[1],
+  ];
+  const snapshot = async (name: string) =>
+    JSON.parse(await readFile(path.join(cut.dir, name), "utf8"));
+  beforeAll(async () => {
+    root = await mkdtemp(path.join(os.tmpdir(), "grimodex-partial-"));
+    cut = await runTurn(root, "interrupt", "partial");
+  }, 60_000);
+  afterAll(async () => {
+    if (root) await rm(root, { recursive: true, force: true });
+  });
+
+  it("opens the response before the first tool executes", async () => {
+    const { workspacePath: _path, ...identity } = cut.scope;
+    expect(await snapshot("open.json")).toEqual({
+      ...identity,
+      stepNumber: 1,
+      sdkMessageId: "mp9-assistant",
+      calls: pending,
+      response: {
+        blocks: [
+          {
+            type: "thinking",
+            content: "think",
+            summary: "summary",
+            signature: "sig",
+          },
+          { type: "text", content: "reading" },
+          { type: "tool_use", id: "call-alpha" },
+          { type: "tool_use", id: "call-beta" },
+        ],
+      },
+    });
+  });
+
+  it("reads the first result while the second call is pending", async () => {
+    expect(await snapshot("partial.json")).toEqual({
+      ...(await snapshot("open.json")),
+      calls: partial,
+    });
+  });
+
+  it("keeps the open step and the filled result after interruption", async () => {
+    const { workspacePath, runId } = cut.scope;
+    const reopened = new Backend(path.join(cut.dir, "app-data"));
+    try {
+      await reopened.openWorkspace(workspacePath);
+      await reopened.agentRunRecover({
+        minActivityAgeSecs: 0,
+        finalizingEvidence: [],
+      });
+      const db = await inspectDatabase(
+        path.join(workspacePath, "grimodex.db"),
+        runId,
+      );
+      expect(db.run).toMatchObject({
+        status: "interrupted",
+        lastCompletedStep: 0,
+      });
+      expect(db.steps).toEqual([
+        { ...(await snapshot("open.json")), calls: partial },
+      ]);
+    } finally {
+      await reopened.shutdownWorkspaceLifecycle();
+    }
+  });
+});
+
 function digest(value: unknown) {
   return (
     "sha256:" + createHash("sha256").update(JSON.stringify(value)).digest("hex")
@@ -245,9 +332,11 @@ it("reproduces the continuous tool-only request from durable batches after proce
       expect(step).toMatchObject({
         ...identity,
         stepNumber: index + 1,
-        sdkMessageId: expect.any(String),
+        sdkMessageId: "mp9-assistant",
       });
-      expect(step.sdkMessageId.trim()).not.toBe("");
+      expect(step.calls).toMatchObject(
+        step.calls.map(() => ({ state: "result" })),
+      );
     }
     expect(calls.map((call) => call.sourceBasis)).toEqual(
       ordered.map((id) => [
@@ -509,6 +598,7 @@ it.each([
           : lostReplyError;
       expect(recovered.steps[0].calls).toEqual([
         {
+          state: "result",
           toolCallId: snippetCallId,
           toolName: snippetTool.name,
           args,
@@ -572,14 +662,34 @@ it.each([
       expect(cut.effects).toEqual(
         count ? [{ toolCallId: snippetCallId, id: snippetRequestId }] : [],
       );
-      expect(await inspectDatabase(file, runId)).toEqual({
+      const beforeRecovery = await inspectDatabase(file, runId);
+      expect(beforeRecovery).toEqual({
         run: {
           status: "running",
           resumable: 0,
           reason: "route_unsupported",
           lastCompletedStep: 0,
         },
-        steps: [],
+        steps: [
+          {
+            runId,
+            projectId,
+            chatSessionId: cut.scope.chatSessionId,
+            turnId: cut.scope.turnId,
+            stepNumber: 1,
+            sdkMessageId: "mp9-assistant",
+            response: { blocks: [{ type: "tool_use", id: snippetCallId }] },
+            calls: [
+              {
+                state: "call",
+                toolCallId: snippetCallId,
+                toolName: snippetTool.name,
+                args: { title: snippetTitle },
+                result: null,
+              },
+            ],
+          },
+        ],
       });
       expect(await inspectSnippetEffects(file, projectId)).toEqual(
         expectedEffects,
@@ -623,7 +733,9 @@ it.each([
       } finally {
         await reopened.shutdownWorkspaceLifecycle();
       }
-      expect((await inspectDatabase(file, runId)).steps).toEqual([]);
+      expect((await inspectDatabase(file, runId)).steps).toEqual(
+        beforeRecovery.steps,
+      );
       expect(await inspectSnippetEffects(file, projectId)).toEqual(
         expectedEffects,
       );

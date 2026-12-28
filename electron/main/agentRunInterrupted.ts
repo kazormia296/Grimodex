@@ -507,7 +507,7 @@ export function hasSavedAssistantMessage(
   return saved.assistantMessageComplete || saved.assistantPartial;
 }
 
-// 本文があるかもしれないのに起点を確かめられない行。範囲を決めず、何も破棄させない。
+// 控えの起点を使わず、回の記録と会話の行だけで破棄の可否を判定する。
 // Mastra の途中の控えは復元せず、回の起点を照合して scope=none で閉じる。
 const unverifiedOrigin = {
   originUnavailable: true,
@@ -800,6 +800,20 @@ async function discoverRun(
   return run;
 }
 
+function canDiscardUnreadable(
+  reader: Reader,
+  row: RunView,
+  state: Classification,
+) {
+  return (
+    state.plan === "unavailable" &&
+    state.userMessageComplete === true &&
+    row.status === "interrupted" &&
+    !row.ownedByCaller &&
+    !reader.port.isDriving(row.runId, row.chatSessionId, row.turnId)
+  );
+}
+
 async function projectStatus(
   reader: Reader,
   request: Scope,
@@ -816,8 +830,12 @@ async function projectStatus(
     (await readPersistence(reader, request, row)).userMessageComplete;
   await checkUnchanged(reader, row);
   if (terminal(row.status)) return unavailable();
+  const unreadable = state.plan === "unavailable";
+  if (unreadable && !canDiscardUnreadable(reader, row, state))
+    return { status: "unavailable", runId: row.runId, version: row.version };
   return {
     status: "found",
+    ...(unreadable ? { canDiscardUnreadable: true } : {}),
     runId: row.runId,
     version: row.version,
     runStatus: row.status,
@@ -1094,8 +1112,40 @@ export async function closeInterruptedAfterPreserve(
         const { view: row } = await reader.readView(runId);
         if (row.version !== expectedVersion) return { status: "conflict" };
         const state = await classify(reader, request, row);
+        if (state?.plan === "unavailable") {
+          if (historyCutMessageId !== undefined || !state.userMessageComplete)
+            return { status: "unavailable" };
+          const raw = await reader.native("agentRunGetRunView", { runId });
+          if (
+            !isRecord(raw) ||
+            raw.runId !== ref.runId ||
+            raw.version !== ref.version ||
+            raw.status !== "interrupted" ||
+            typeof raw.ownedByCaller !== "boolean" ||
+            !isBoundedId(raw.turnId) ||
+            raw.ownedByCaller ||
+            raw.turnId !== row.turnId
+          )
+            return { status: "conflict" };
+          await checkUnchanged(reader, row);
+          if (
+            !(await readPersistence(reader, request, row)).userMessageComplete
+          )
+            return { status: "unavailable" };
+          if (!canDiscardUnreadable(reader, row, state))
+            return { status: "conflict" };
+          reader.check();
+          const status = await reader.port.close({
+            runId,
+            version: row.version,
+            status: "discarded",
+            discardReplyOnly: true,
+          });
+          return status === "discarded"
+            ? { status: "discarded_unreadable" }
+            : { status: "conflict" };
+        }
         const plan = state?.plan;
-        if (plan === "unavailable") return { status: "unavailable" };
         if (!plan)
           return state?.recoveryBlocked ? blocked : { status: "conflict" };
 

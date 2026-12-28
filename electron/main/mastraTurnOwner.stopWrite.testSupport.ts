@@ -69,7 +69,7 @@ export function fixture(
   overrides: Partial<
     Pick<
       MastraTurnOwnerOptions,
-      "memoryOwner" | "memoryRunRecorder" | "loadRuntime"
+      "memoryOwner" | "memoryRunRecorder" | "loadRuntime" | "approval"
     >
   > = {},
 ) {
@@ -182,10 +182,11 @@ export function fixture(
       return true;
     },
   });
-  function start() {
+  function start(route: Partial<MastraAgentTurnStartRequest["route"]> = {}) {
     return owner.start(context, {
       turnId,
       projectId,
+      projectLoaded: true,
       chatSessionId: "chat",
       writerSessionId: "writer",
       currentSceneId: "scene",
@@ -206,6 +207,7 @@ export function fixture(
         reasoningEnabled: null,
         reasoningEffort: null,
         webSearch: null,
+        ...route,
       },
       systemCacheSegments: null,
       systemVolatileTail: null,

@@ -7,6 +7,7 @@
 // The real addon is needed, so only `vitest.electron-native.config.ts` runs it.
 // It is written without a built addon at hand (3b): run it before relying on it.
 import { randomUUID } from "node:crypto";
+import { approvalFixture, scaffold } from "./mastraApproval.testSupport.js";
 import { EventEmitter, once } from "node:events";
 import {
   createServer,
@@ -636,6 +637,7 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
     });
     gate = seeded.gate;
     owner = createMastraTurnOwner({
+      approval: approvalFixture().approval,
       open: openMastraAgentTurnGate({
         seam: parseMastraAgentTurnCiSeam(launch),
         isPackaged: false,
@@ -652,6 +654,9 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
       secrets: { resolveApiKeyForRequest: () => "synthetic" },
       appVersion: "0.0.0-test",
       loadRuntime: () => import("./mastra/agentRuntime.js"),
+      // 単発の経路（断られた後の別の経路）も、同じ runtime の実体を読む（bundle の場所に依らない）。
+      singleShotRoundTrip: (input) =>
+        import("./mastra/agentRuntime.js").then((m) => m.runRoundTrip(input)),
       issueWriteCapabilities: (
         senderId,
         args,
@@ -1051,10 +1056,7 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
       projects: [{ id: projectId, title: "Synthetic project", aiPolicy }],
     });
 
-    const input =
-      tool === "create_snippet"
-        ? writers[0].input
-        : { kind: "scaffold", ops: [] };
+    const input = tool === "create_snippet" ? writers[0].input : scaffold;
     let sends = 0;
     const provider: SendAgentMessage = async () =>
       JSON.stringify(
@@ -1087,6 +1089,7 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
         provider: base.route.provider,
         chatSessionId,
         projectId,
+        projectLoaded: true,
         activeSceneId: "",
         tools: [],
         userMessage: { role: "user", content: "", metadata: null },
@@ -1122,6 +1125,7 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
         turnId,
         chatSessionId,
         projectId,
+        projectLoaded: true,
         currentSceneId: null,
         chatMessageId,
         userMessageId: base.userMessageId,
@@ -1172,7 +1176,13 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
       );
       const loop = await runAgentLoop({
         messages: base.messages,
-        tools: [{ name: tool, description: "", parameters: {} }],
+        tools: [
+          {
+            name: tool,
+            description: "",
+            inputSchema: { type: "object", properties: {}, required: [] },
+          },
+        ],
         tokenBudget: 20_000,
         maxToolCalls: 10,
         ...base.loop.controlMessages,
@@ -1288,26 +1298,28 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
   });
 
   it("画面へ依頼する前に断られた回は、今のとおり別の経路へ進む", async () => {
-    // 1 回目の送信の前、許可の発行、依頼の前、次の送信の前の順に確認する。
+    // 送信前、承認を開く前、承認の決着時、依頼前、次の送信前の順に確認する。
     expect(
       await sendChat("apply_ai_tree_plan", () => {
-        policy = { armed: true, seen: 0, deny: [3, 4] };
+        policy = { armed: true, seen: 0, deny: [4, 5] };
       }),
     ).toMatchObject({ ended: "fallback", requests: 0 });
   });
 
-  const seedProject = async () => {
+  const seedProject = async (projectId: string = randomUUID()) => {
     const ids = {
-      projectId: randomUUID(),
+      projectId,
       chatSessionId: randomUUID(),
       chatMessageId: randomUUID(),
       turnId: randomUUID(),
     };
-    await db
-      .prepare(
-        "INSERT INTO projects(id, title, ai_policy) SELECT ?, ?, ai_policy FROM projects WHERE id=?",
-      )
-      .run(ids.projectId, "Synthetic project", sampleProjectId);
+    if (projectId !== sampleProjectId) {
+      await db
+        .prepare(
+          "INSERT INTO projects(id, title, ai_policy) SELECT ?, ?, ai_policy FROM projects WHERE id=?",
+        )
+        .run(projectId, "Synthetic project", sampleProjectId);
+    }
     await db
       .prepare("INSERT INTO chat_sessions(id, project_id) VALUES (?, ?)")
       .run(ids.chatSessionId, ids.projectId);
@@ -1390,6 +1402,15 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
         options.highWaterSequence,
       ),
     ) as { ok: boolean; brokenAtSequence: number | null };
+  it("確定した既定の作品の回を、その作業場の default-project の chain に記録する", async () => {
+    expect(sampleProjectId).toBe("default-project");
+    const ids = await seedProject(sampleProjectId);
+    await runTurn(ids);
+    const { events } = await readPage(sampleProjectId);
+    expect(events.some((row) => row.operationId === ids.turnId)).toBe(true);
+    expect(await verify(sampleProjectId)).toMatchObject({ ok: true });
+  });
+
   const checkPages = async (projectId: string, events: Row[]) => {
     const limit = Math.ceil(events.length / 2);
     const first = await readPage(projectId, { limit });

@@ -11,12 +11,16 @@ import {
 
 type AskUserContext = Parameters<typeof createAskUserToolHandler>[0];
 type TurnAuthorityCheck = () => void;
+type FigureScope = { projectId: string; currentSceneId: string | null };
 type HandlerResult = Pick<
   MastraAgentTurnUiToolResult,
   "content" | "summary" | "tokensUsed"
 > &
   Partial<
-    Pick<MastraAgentTurnUiToolResult, "error" | "undoId" | "settingProposal">
+    Pick<
+      MastraAgentTurnUiToolResult,
+      "error" | "undoId" | "settingProposal" | "figure"
+    >
   >;
 type UiOperationLimit = (
   name: string,
@@ -61,6 +65,7 @@ async function loadHandler(
     "apply_ai_tree_plan" | "propose_scene_body"
   >,
   askUserContext: AskUserContext,
+  scope?: FigureScope,
 ): Promise<
   (
     toolCallId: string,
@@ -84,6 +89,12 @@ async function loadHandler(
     case "apply_layout_preset": {
       const { applyLayoutPresetTool } = await loadAppUiTools();
       return (_toolCallId, args) => applyLayoutPresetTool(args);
+    }
+    case "show_figure": {
+      const { showFigureTool } =
+        await import("@/features/chat/agent/chatFigureTools");
+      if (!scope) throw new Error("Missing turn scope");
+      return (_toolCallId, args) => showFigureTool(args, scope);
     }
     case "propose_setting_change": {
       const { proposeSettingChangeTool } = await loadSettingProposalTools();
@@ -112,6 +123,7 @@ export async function registerMastraAgentTurnResponder(
   turnId: string,
   assertTurnAuthority: TurnAuthorityCheck,
   askUserContext: AskUserContext,
+  scope?: FigureScope,
 ): Promise<() => void> {
   let active = true;
   let uiOperationLimit: UiOperationLimit | null = null;
@@ -147,7 +159,7 @@ export async function registerMastraAgentTurnResponder(
       question.toolName !== "propose_scene_body"
     ) {
       try {
-        handler = await loadHandler(question.toolName, askUserContext);
+        handler = await loadHandler(question.toolName, askUserContext, scope);
       } catch {
         await answerMastraAgentTurnQuestion({
           requestId: question.requestId,

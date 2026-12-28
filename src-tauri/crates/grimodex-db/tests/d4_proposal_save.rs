@@ -1960,6 +1960,38 @@ fn d4_apply_rejects_cross_proposal_overlap() {
 }
 
 #[test]
+fn d4_patch_operation_on_a_d4_proposal_is_refused_by_the_kind_check() {
+    // A D4 proposal accepts only the aggregate create operation. A patch on the same
+    // proposal is refused by the kind check before any write (existing behaviour).
+    let (db, plan) = d4_apply_fixture(set(FORESHADOW), "d4-patch-refusal", true);
+    let mut patch_plan = plan.clone();
+    patch_plan.operations[0].kind = "foreshadow.aggregate.patch".into();
+    let create_payload = patch_plan.operations[0].payload.clone();
+    let foreshadow_id = create_payload["foreshadowId"].as_str().unwrap().to_string();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO foreshadows
+               (id, project_id, title, intent, notes, payoff_scene_id, payoff_from_pos,
+                payoff_to_pos, payoff_confirmed, abandoned, secret, load_bearing, mechanism,
+                version, codex_link_dirty_at, created_at, updated_at)
+             VALUES (?1, 'p', 'Existing', 'intent', 'notes', NULL, NULL, NULL,
+                     0, 0, 0, 'critical', 'misdirection', 0, 77, 1, 1)",
+            [foreshadow_id.as_str()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    patch_plan.operations[0].payload = json!({
+        "foreshadowId": foreshadow_id,
+        "hypothesisId": create_payload["hypothesisId"],
+        "baseVersion": 0,
+    });
+    reject(&db, "NEX_PROPOSAL_KIND_MISMATCH", || {
+        nx::narrative_extraction_prepare_commit(&db, patch_plan.clone())
+    });
+}
+
+#[test]
 fn d4_apply_rejects_same_proposal_and_author_overlaps_before_writing() {
     let db = database(FORESHADOW);
     add_beat(&db, "a");

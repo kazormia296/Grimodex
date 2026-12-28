@@ -48,12 +48,17 @@ import {
   createAuthorStopToolRecords,
   createRetryableCompletedTurnPersistence,
   createTurnRecovery,
+  createDraftStream,
+  runMastraChatStream,
+  shouldUseMastraChatStream,
+  normalTurnLoopOptions,
   type createSessionForCurrentRuntime,
   type fetchRequiredProjectContext,
   isTruncatedStopReason,
   agentContinuationReason,
   streamAssistantMetadata,
   sendableHistory,
+  parseMetadataRecord,
   turnErrorText,
   markFailedReply,
   replaceReplyRow,
@@ -259,10 +264,8 @@ export function createChatTurnStoreActions(
         chatScope,
         scopeAnchorId,
         threadFocusOverride,
-        capturedRagEnabled,
         capturedMessages: visiblePrevMessages,
         initialMessages: prevMessages,
-        replacementAssistantMessageId,
         agentModeForThisSend,
         turnAgentToolsSnapshot,
         effectiveSceneId,
@@ -285,7 +288,7 @@ export function createChatTurnStoreActions(
         chatModelEarly,
         xprov,
       } = preflight;
-      // 元の user 行を使い続ける回は、その行を足さず、外さず、書き直さない。
+      // 元の発言行は追加・削除・変更しない。新規採番する SDK では再利用できない。
       const reusesUserRow = Boolean(options?._sourceUserMessage);
       const rowApi = userRowApi(chatApi, userMsg, options?._sourceUserMessage);
       const finalizeStreamingDraft =
@@ -344,7 +347,7 @@ export function createChatTurnStoreActions(
           ? !shouldAbortTurn()
           : capturedBindingIsCurrent() && capturedChatAuthorityIsCurrent();
       const commitAssistantReplacement = createAssistantReplacement({
-        replacementMessageId: replacementAssistantMessageId,
+        replacementMessageId: preflight.replacementAssistantMessageId,
         defaultMayReplace: capturedTurnAuthorityIsCurrent,
         deleteMessage: (messageId) => chatApi.deleteMessage(messageId),
         removeFromView: (id) =>
@@ -484,7 +487,7 @@ export function createChatTurnStoreActions(
         scopeAnchorId,
         threadFocusOverride,
         useAgentPath,
-        capturedRagEnabled,
+        capturedRagEnabled: preflight.capturedRagEnabled,
         ragActive,
         publicWebSearchPath,
         commandInstruction,
@@ -556,7 +559,15 @@ export function createChatTurnStoreActions(
         }
       }
       if (cancelBeforeTransport()) return;
-      if (useAgentPath && AGENT_RUN_NOTIFY_ENABLED && sessionIdForPersist) {
+      const mastraChat =
+        !useAgentPath &&
+        shouldUseMastraChatStream(agentModeForThisSend, sendControl.transport);
+      if (mastraChat) {
+        const { attachments } = parseMetadataRecord(userMsg.metadata);
+        if (reusesUserRow || (Array.isArray(attachments) && attachments.length))
+          return failBeforeTransport(new Error(i18next.t("common.error")));
+      }
+      if ((useAgentPath || mastraChat) && AGENT_RUN_NOTIFY_ENABLED) {
         const retry = retryTurnTerminals(sessionIdForPersist);
         if (retry) await retry;
         if (cancelBeforeTransport()) return;
@@ -568,20 +579,50 @@ export function createChatTurnStoreActions(
       const fallbackRefusalText = i18next.t(
         "agentRunInterrupt.rewriteUnavailable",
       );
+      const admission = {
+        turnId: sendTurnId,
+        provider: turnRoute?.provider,
+        chatSessionId: sessionIdForPersist,
+        projectId: turnProjectId,
+        projectLoaded: preflight.projectLoaded,
+        activeSceneId,
+        tools,
+        userMessage: userMsg,
+        toolProtocol: turnRoute?.toolProtocol,
+        publicWebSearch: publicWebSearchPath,
+        cancelBeforeTransport,
+      };
       const mastraTurnAttempt = useAgentPath
         ? await turnRuntime.tryMastraTurn({
-            turnId: sendTurnId,
-            provider: turnRoute?.provider,
-            chatSessionId: sessionIdForPersist,
-            projectId: turnProjectId,
-            activeSceneId,
+            ...admission,
             tools: turnAgentToolsSnapshot,
-            userMessage: userMsg,
-            toolProtocol: turnRoute?.toolProtocol,
-            publicWebSearch: publicWebSearchPath,
-            cancelBeforeTransport,
           })
         : null;
+      const mastraContext = {
+        ...admission,
+        currentSceneId: effectiveSceneId,
+        chatMessageId: assistantMsg.id,
+        userMessageId: userMsg.id,
+        assistantMessage: assistantMsg,
+        route: turnRoute,
+        set,
+        userQuestionRuntime,
+        assertAuthority: assertTurnAuthority,
+        signal: sendControl.abortController.signal,
+        subscribeChat: ports.subscribe,
+        bindingIsCurrent: capturedBindingIsCurrent,
+        checkRunningAuthority: () => {
+          if (mastraChat ? shouldAbortTurn() : mastraAuthorityLost())
+            turnCoordinator.abort(sendControl);
+        },
+        isCurrentTurn,
+        isAborted: () => sendControl.aborted,
+        isAuthorStopRequested: () => sendControl.authorStopRequested === true,
+        routeAuthorityKey: turnRouteAuthorityKey,
+        onLegacyFallback: () => {
+          mastraTurnAdmitted = false;
+        },
+      };
       const mastraAttempted = Boolean(mastraTurnAttempt);
       if (options?._mastraOnly && !mastraAttempted && unsafeFallback)
         return failBeforeTransport(new Error(fallbackRefusalText));
@@ -970,19 +1011,12 @@ export function createChatTurnStoreActions(
             });
           });
           let agentLoopResult!: Awaited<ReturnType<typeof runAgentLoop>>;
-          let outputTruncatedForContinuation: boolean | undefined;
+          let completion = null;
           try {
             const mastraResult = mastraTurnAttempt
               ? await mastraTurnAttempt.run({
-                  turnId: sendTurnId,
-                  chatSessionId: sessionIdForPersist,
-                  projectId: turnProjectId,
-                  currentSceneId: effectiveSceneId,
-                  chatMessageId: assistantMsg.id,
-                  userMessageId: userMsg.id,
-                  assistantMessage: assistantMsg,
+                  ...mastraContext,
                   messages: agentMsgs,
-                  route: turnRoute,
                   systemCacheSegments: systemCacheSegmentsForAgent ?? null,
                   systemVolatileTail: systemVolatileTailForAgent ?? null,
                   fullyInjectedIds,
@@ -995,22 +1029,7 @@ export function createChatTurnStoreActions(
                   userQuestionLimitMessage:
                     agentControl.userQuestionLimitMessage,
                   fallbackSystem: systemPromptForAgent,
-                  tools,
-                  set,
-                  userQuestionRuntime,
                   dismissNote: agentControl.userDismissMessage,
-                  assertAuthority: assertTurnAuthority,
-                  signal: sendControl.abortController.signal,
-                  subscribeChat: ports.subscribe,
-                  bindingIsCurrent: capturedBindingIsCurrent,
-                  checkRunningAuthority: () => {
-                    if (mastraAuthorityLost())
-                      turnCoordinator.abort(sendControl);
-                  },
-                  isCurrentTurn,
-                  isAborted: () => sendControl.aborted,
-                  isAuthorStopRequested: () =>
-                    sendControl.authorStopRequested === true,
                   onSendAccepted: () => {
                     transportStarted = true;
                     sendControl.transportStarted = true;
@@ -1021,13 +1040,8 @@ export function createChatTurnStoreActions(
                     observedResponseText = text;
                     assistantRow.observeText(text);
                   },
-                  routeAuthorityKey: turnRouteAuthorityKey,
                   updateContextUsage: (usage) => {
                     sentAgentContextTokenCount = usage.inputTokens;
-                  },
-                  cancelBeforeTransport,
-                  onLegacyFallback: () => {
-                    mastraTurnAdmitted = false;
                   },
                   transitionAgentRunning: () =>
                     turnCoordinator.transition(sendControl, "agent-running"),
@@ -1036,9 +1050,8 @@ export function createChatTurnStoreActions(
             if (mastraResult?.kind === "cancelled") return;
             if (mastraResult?.kind === "completed") {
               mastraReturned = true;
+              completion = mastraResult;
               agentLoopResult = mastraResult.result;
-              outputTruncatedForContinuation =
-                mastraResult.outputTruncatedForContinuation;
             } else {
               if (options?._mastraOnly && unsafeFallback)
                 throw new Error(fallbackRefusalText);
@@ -1166,7 +1179,7 @@ export function createChatTurnStoreActions(
           const reason = agentContinuationReason(
             {
               outputTruncated:
-                outputTruncatedForContinuation ?? outputTruncated,
+                completion?.outputTruncatedForContinuation ?? outputTruncated,
               stoppedReason: agentLoopResult.stoppedReason,
             },
             agentModeForThisSend &&
@@ -1241,6 +1254,7 @@ export function createChatTurnStoreActions(
               : lastMsg;
           // 表示先から消えた返信の復元は保存用。使用量と題名には表示中の行を使う。
           await recovery.persistAgentTurn({
+            memorySaved: completion?.memorySaved,
             mastraWord: mastraTurnAdmitted
               ? mastraStopWord(stoppedAgentTurnCanFinalize, sendControl)
               : undefined,
@@ -1433,10 +1447,7 @@ export function createChatTurnStoreActions(
           );
           if (cancelBeforeTransport()) return;
         }
-        // Summarization publishes its result through the live store, which also
-        // contains this turn's optimistic user/assistant pair. Keep a single
-        // explicit pre-turn projection for App Server bootstrap and revision
-        // hashing so the current user message is never imported and sent twice.
+        // 要約後の一覧から今回の仮の2行を除き、App Server の初期履歴と版の計算で二重に扱わない。
         const priorHistoryMessages = sendableHistory(currentMessages).filter(
           (message) =>
             message.id !== userMsg.id && message.id !== assistantMsg.id,
@@ -1596,57 +1607,11 @@ export function createChatTurnStoreActions(
 
         // Start streaming — returns a Promise<cleanup_fn>
         await new Promise<void>((resolve, reject) => {
-          // delta coalesce: provider が 1:1 で emit する SSE delta(秒間 20〜40)を
-          // requestAnimationFrame でまとめ、Markdown publish は最大約 30Hz に抑える。
-          // messages 本体は触らず末尾 draft だけを更新するため static chrome / 過去行 /
-          // virtualizer の配列 identity は生成完了まで安定する。
-          // onDone/onError/stop では必ず同期 flush して末尾を取りこぼさない。
-          let pendingDelta = "";
-          let flushHandle: number | null = null;
-          let lastDraftPublishAt = Number.NEGATIVE_INFINITY;
+          const draft = createDraftStream(set, assistantMsg.id, isCurrentTurn);
+          const flushDelta = draft.flush;
+          let memorySaved: boolean | undefined;
           let callbacksSettled = false;
           let turnStreamCleanup: (() => void) | null = null;
-          const flushDelta = (frameTime?: number) => {
-            if (flushHandle !== null) {
-              if (typeof cancelAnimationFrame === "function") {
-                cancelAnimationFrame(flushHandle);
-              }
-              flushHandle = null;
-            }
-            if (
-              frameTime !== undefined &&
-              frameTime - lastDraftPublishAt < 30
-            ) {
-              flushHandle = requestAnimationFrame(flushDelta);
-              return;
-            }
-            if (!isCurrentTurn()) {
-              pendingDelta = "";
-              return;
-            }
-            if (!pendingDelta) return;
-            const chunk = pendingDelta;
-            pendingDelta = "";
-            lastDraftPublishAt = frameTime ?? performance.now();
-            set((s) => {
-              if (s.streamingDraft?.messageId !== assistantMsg.id) return {};
-              return {
-                streamingDraft: {
-                  messageId: assistantMsg.id,
-                  content: s.streamingDraft.content + chunk,
-                },
-              };
-            });
-          };
-          const scheduleFlush = () => {
-            if (flushHandle !== null) return;
-            if (typeof requestAnimationFrame !== "function") {
-              // 非ブラウザ環境(テスト等)は即時 flush にフォールバック（従来挙動）。
-              flushDelta();
-              return;
-            }
-            flushHandle = requestAnimationFrame(flushDelta);
-          };
           turnRuntime.setPendingDeltaFlusher(flushDelta);
 
           const callbacks: StreamCallbacks = {
@@ -1654,34 +1619,20 @@ export function createChatTurnStoreActions(
               cliInput.received();
               if (!isCurrentTurn()) return;
               observedResponseText += delta;
-              pendingDelta += delta;
-              scheduleFlush();
+              draft.append(delta);
             },
             onThinkingDelta: (delta: string) => {
               cliInput.received();
               if (!isCurrentTurn()) return;
               thinkingAccumulator += delta;
             },
-            onDone: (info: {
-              stopReason: string;
-              inputTokens?: number;
-              outputTokens?: number;
-              cost?: number;
-              cacheReadTokens?: number;
-              cacheWriteTokens?: number;
-            }) => {
+            onDone: (info) => {
               if (callbacksSettled) return;
               callbacksSettled = true;
               cliInput.received();
               turnRuntime.clearStoppedStreamFinalizerIf(finalizeStoppedStream);
               if (!isCurrentTurn()) {
-                pendingDelta = "";
-                if (flushHandle !== null) {
-                  if (typeof cancelAnimationFrame === "function") {
-                    cancelAnimationFrame(flushHandle);
-                  }
-                  flushHandle = null;
-                }
+                draft.clear();
                 turnStreamCleanup?.();
                 resolve();
                 return;
@@ -1788,7 +1739,7 @@ export function createChatTurnStoreActions(
                   : undefined;
               const persistToDb = createRetryableCompletedTurnPersistence({
                 persistUser: async () => {
-                  if (!sessionIdForPersist) return;
+                  if (!sessionIdForPersist || memorySaved) return;
                   await rowApi.addMessage(
                     sessionIdForPersist,
                     "user",
@@ -1826,21 +1777,24 @@ export function createChatTurnStoreActions(
                 (lastMsg.content || outputTruncated)
                   ? {
                       persistAssistant: async () => {
-                        await chatApi.addMessage(
-                          sessionIdForPersist,
-                          "assistant",
-                          lastMsg.content,
-                          {
-                            id: assistantMsg.id,
-                            model: chatModel || undefined,
-                            tokensIn: info.inputTokens,
-                            tokensOut: info.outputTokens,
-                            durationMs: chatDurationMs,
-                            ...(chatMetadata ? { metadata: chatMetadata } : {}),
-                            createdAt: assistantMsg.createdAt,
-                            recordTimelapse: false,
-                          },
-                        );
+                        if (!memorySaved)
+                          await chatApi.addMessage(
+                            sessionIdForPersist,
+                            "assistant",
+                            lastMsg.content,
+                            {
+                              id: assistantMsg.id,
+                              model: chatModel || undefined,
+                              tokensIn: info.inputTokens,
+                              tokensOut: info.outputTokens,
+                              durationMs: chatDurationMs,
+                              ...(chatMetadata
+                                ? { metadata: chatMetadata }
+                                : {}),
+                              createdAt: assistantMsg.createdAt,
+                              recordTimelapse: false,
+                            },
+                          );
                         await commitAssistantReplacement();
                       },
                     }
@@ -1873,6 +1827,9 @@ export function createChatTurnStoreActions(
               void persistCompletedTurn({
                 retry: persistToDb,
                 sessionId: sessionIdForPersist,
+                ...(memorySaved !== undefined
+                  ? { mastra: true, terminalWord: "completed" as const }
+                  : {}),
                 ...(userMetadata ? { userMetadata } : {}),
                 ...(recoverableAssistant
                   ? { assistantMessage: recoverableAssistant }
@@ -1925,7 +1882,7 @@ export function createChatTurnStoreActions(
               turnRuntime.clearStoppedStreamFinalizerIf(finalizeStoppedStream);
               if (!isCurrentTurn()) {
                 if (cliInput.restore()) removeOwnedTurnMessages();
-                pendingDelta = "";
+                draft.clear();
                 turnStreamCleanup?.();
                 resolve();
                 return;
@@ -1977,12 +1934,55 @@ export function createChatTurnStoreActions(
           };
           turnRuntime.setStoppedStreamFinalizer(finalizeStoppedStream);
 
-          assertTurnAuthority();
-          captureTurn.notifyAccepted(options?._onAccepted);
-          assertTurnAuthority();
-          turnCoordinator.transition(sendControl, "streaming");
-          transportStarted = true;
-          sendControl.transportStarted = true;
+          const beginStream = () => {
+            assertTurnAuthority();
+            captureTurn.notifyAccepted(options?._onAccepted);
+            assertTurnAuthority();
+            turnCoordinator.transition(sendControl, "streaming");
+            transportStarted = true;
+            sendControl.transportStarted = true;
+          };
+          if (mastraChat && !isCodexAppServer && !isCliExec) {
+            mastraTurnAdmitted = true;
+            void runMastraChatStream(
+              turnRuntime,
+              admission,
+              {
+                ...mastraContext,
+                messages: systemPrompt
+                  ? apiPayload
+                  : [{ role: "system", content: "" }, ...apiPayload],
+                fallbackSystem: systemPrompt,
+                systemCacheSegments: systemCacheSegments ?? null,
+                systemVolatileTail: systemVolatileTail ?? null,
+                ...normalTurnLoopOptions(
+                  englishPrompts,
+                  projectCtx?.language === "en" ? "en" : "ja",
+                  turnRoute?.contextWindow ?? 0,
+                ),
+                stream: callbacks,
+                onSendAccepted: beginStream,
+                updateContextUsage: (usage) => {
+                  sentContextTokenCount = usage.inputTokens;
+                },
+              },
+              (saved) => {
+                memorySaved = saved;
+              },
+            )
+              .then(() => {
+                if (!callbacksSettled) resolve();
+              }, reject)
+              .finally(() => {
+                turnRuntime.clearStoppedStreamFinalizerIf(
+                  finalizeStoppedStream,
+                );
+                turnRuntime.clearPendingDeltaFlusherIf(flushDelta);
+                draft.clear();
+              });
+            return;
+          }
+          beginStream();
           const streamPromise = isCodexAppServer
             ? codexAppApi.sendCodexAppTurn(
                 {
@@ -2128,7 +2128,7 @@ export function createChatTurnStoreActions(
           return;
         }
         // CLI の固定文は通常の失敗として入力を戻し、再送は予約しない。
-        const { msg, fixed, kind } = chatFailure(e);
+        const { msg, fixed, kind } = chatFailure(e, mastraTurnAdmitted);
         if (kind === "rate_limit") reserveRetry();
         else retry?.cancel();
         if (transportStarted) finalizeStreamingDraft();

@@ -37,6 +37,7 @@ import {
 import {
   ChatTurnPersistenceError,
   createRetryableCompletedTurnPersistence,
+  shouldPersistChatTurnInRenderer,
 } from "./chatTurnPersistence";
 
 type ChatApi = typeof import("@/features/chat/chatApi");
@@ -51,7 +52,7 @@ type CompletedTurn = {
   assistantMessage?: ChatMessage;
   terminalWord?: FinalizingWord;
   closedWord?: ClosingWord;
-  mastraRun?: AgentRunTurnHooks;
+  mastra?: boolean;
 };
 
 function stoppedAgentMetadata(
@@ -212,6 +213,7 @@ export function createTurnRecovery(input: {
     outputTruncated: boolean;
     terminalWord?: ClosingWord;
     mastraWord?: ClosingWord;
+    memorySaved?: boolean;
     commitAssistantReplacement: () => Promise<void>;
     finalize: () => Promise<void>;
   }) => Promise<void>;
@@ -294,7 +296,18 @@ export function createTurnRecovery(input: {
     agentRun,
   } = input;
   const persistCompletedTurn = async (turn: CompletedTurn): Promise<void> => {
-    const { terminalWord, closedWord, mastraRun } = turn;
+    const { terminalWord, closedWord } = turn;
+    const mastraRun =
+      AGENT_RUN_NOTIFY_ENABLED && turn.mastra && workspaceIdentity?.path
+        ? adoptTurnAgentRun({
+            mastra: true,
+            operationId: turnId,
+            projectId,
+            expectedWorkspacePath: workspaceIdentity.path,
+            chatSessionId: turn.sessionId,
+            assistantMessageId: input.assistantMessage.id,
+          })
+        : undefined;
     let mastraEnded = false;
     await runtime.persistCompletedTurn({
       turnId,
@@ -797,9 +810,10 @@ export function createTurnRecovery(input: {
         turn.sessionId &&
         turn.lastMessage?.role === "assistant" &&
         (replacesAssistant || turn.hasMastraToolCalls || writeOnly);
+      const persistRows = shouldPersistChatTurnInRenderer(turn.memorySaved);
       const retry = createRetryableCompletedTurnPersistence({
         persistUser: async () => {
-          if (!turn.sessionId) return;
+          if (!persistRows || !turn.sessionId) return;
           await chatApi.addMessage(turn.sessionId, "user", content, {
             id: userMessage.id,
             createdAt: userMessage.createdAt,
@@ -827,7 +841,7 @@ export function createTurnRecovery(input: {
               );
           }
         },
-        ...(savesAssistant
+        ...(persistRows && savesAssistant
           ? {
               persistAssistant: async () => {
                 await turn.assistantRow.persist(
@@ -840,11 +854,14 @@ export function createTurnRecovery(input: {
                     metadata,
                   },
                 );
-                if (replacesAssistant) await turn.commitAssistantReplacement();
               },
             }
           : {}),
-        finalize: turn.finalize,
+        finalize: async () => {
+          if (savesAssistant && replacesAssistant)
+            await turn.commitAssistantReplacement();
+          await turn.finalize();
+        },
       });
       const assistantMessage =
         turn.lastMessage?.role === "assistant" &&
@@ -859,22 +876,11 @@ export function createTurnRecovery(input: {
               metadata,
             }
           : undefined;
-      const mastraRun =
-        AGENT_RUN_NOTIFY_ENABLED && turn.mastraWord && workspaceIdentity?.path
-          ? adoptTurnAgentRun({
-              mastra: true,
-              operationId: turnId,
-              projectId,
-              expectedWorkspacePath: workspaceIdentity.path,
-              chatSessionId: turn.sessionId,
-              assistantMessageId: input.assistantMessage.id,
-            })
-          : undefined;
       const word = turn.mastraWord ?? turn.terminalWord;
       return persistCompletedTurn({
         retry,
         sessionId: turn.sessionId,
-        mastraRun,
+        mastra: !!turn.mastraWord,
         ...(word &&
         isFinalizingWord(word) &&
         (savesAssistant || (!turn.mastraWord && word === "author_stop"))

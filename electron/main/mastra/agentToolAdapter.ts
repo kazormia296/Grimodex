@@ -51,6 +51,11 @@ export function createMastraAgentTools(input: {
     toolName: string,
     basis: readonly AnalysisReadBasisEntryV1[],
   ) => void;
+  readonly fillToolStep?: (
+    toolCallId: string,
+    toolName: string,
+    result: string | { type: "error-text"; value: string },
+  ) => Promise<void>;
   readonly onToolStart?: (event: {
     readonly toolCallId: string;
     readonly toolName: string;
@@ -103,13 +108,17 @@ export function createMastraAgentTools(input: {
                 tokens: 0,
                 summary: message,
               });
-              throw new Error(
-                truncatedToolError(
-                  message,
-                  input.tokenBudget,
-                  input.countTokens,
-                ),
+              const value = truncatedToolError(
+                message,
+                input.tokenBudget,
+                input.countTokens,
               );
+              if (input.fillToolStep)
+                await input.fillToolStep(toolCallId, name, {
+                  type: "error-text",
+                  value,
+                });
+              throw new Error(value);
             }
 
             let result: Awaited<ReturnType<typeof binding.execute>>;
@@ -144,16 +153,22 @@ export function createMastraAgentTools(input: {
                 tokens: 0,
                 summary: message,
               });
+              const value =
+                binding.readOnly === true
+                  ? message
+                  : truncatedToolError(
+                      message,
+                      input.tokenBudget,
+                      input.countTokens,
+                    );
+              if (input.fillToolStep)
+                await input.fillToolStep(toolCallId, name, {
+                  type: "error-text",
+                  value,
+                });
               // eslint-disable-next-line preserve-caught-error -- 読みの元の例外は SDK に渡さない。
-              if (binding.readOnly === true) throw new Error(message);
-              throw new Error(
-                truncatedToolError(
-                  message,
-                  input.tokenBudget,
-                  input.countTokens,
-                ),
-                { cause: error },
-              );
+              if (binding.readOnly === true) throw new Error(value);
+              throw new Error(value, { cause: error });
             }
 
             if (isStopped()) return TURN_STOPPED_RESULT;
@@ -171,6 +186,8 @@ export function createMastraAgentTools(input: {
               tokens: result.tokensUsed,
               summary: result.summary,
             });
+            if (input.fillToolStep)
+              await input.fillToolStep(toolCallId, name, formatted.content);
             return formatted.content;
           },
         }),

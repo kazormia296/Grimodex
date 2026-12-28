@@ -179,6 +179,15 @@ describe("generateSessionTitle の送信権限", () => {
     },
   );
 
+  it("開始時に禁止なら、日本語の目録を待つ間に許可されても送らない", async () => {
+    titleState.blockedProject = "A";
+    const result = title();
+    titleState.blockedProject = "";
+    await expect(result).resolves.toBeNull();
+    expect(beginAudit).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
   it("未読込の題の作品では一覧を読み直さず chat を許可する", async () => {
     titleState.blockedProject = "A";
     await expect(title("missing")).resolves.toBe("概要");

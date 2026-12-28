@@ -216,6 +216,10 @@ export type CoreReadContext = Pick<
   CoreReadPorts,
   "getDb" | "getTreeState" | "body" | "countTokens"
 > & {
+  readonly visibleCodexNames?: (
+    projectId: string,
+    ids: readonly string[],
+  ) => Promise<ReadonlyMap<string, string>>;
   readonly native: Pick<
     CoreNativeReads,
     "fts" | "foreshadowOpen" | "foreshadowListWithLabels"

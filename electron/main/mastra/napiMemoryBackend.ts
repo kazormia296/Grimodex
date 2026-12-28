@@ -1,5 +1,6 @@
 // Main 専用。renderer の command の契約（electron/shared/ipcContract.ts）には載せない（rendererIsolation の静的試験）。
 import type { AnalysisReadBasisEntryV1 } from "../../shared/agentRunTypes.js";
+import type { AgentWireBlock } from "./agentWire.js";
 
 export interface MemoryStepIdentity {
   readonly runId: string;
@@ -25,8 +26,28 @@ export interface MemoryStepInput extends MemoryStepRead {
   readonly calls: readonly MemoryStepCall[];
 }
 
+export interface MemoryStepOpen extends MemoryStepRead {
+  readonly sdkMessageId: string;
+  readonly calls: readonly Pick<
+    MemoryStepCall,
+    "toolCallId" | "toolName" | "args"
+  >[];
+  readonly response: {
+    readonly blocks: readonly (
+      | Exclude<AgentWireBlock, { type: "tool_use" }>
+      | { type: "tool_use"; id: string }
+    )[];
+  };
+}
+
+export type MemoryStepFill = MemoryStepRead &
+  Pick<MemoryStepCall, "toolCallId" | "result" | "sourceBasis">;
+
 /** Main-only typed Mastra memory commands exposed by the Native backend. */
 export interface NapiMemoryBackendLike {
+  memoryStepOpen(payload: MemoryStepOpen): Promise<string>;
+  memoryStepFill(payload: MemoryStepFill): Promise<string>;
+  memoryStepClose(payload: MemoryStepRead): Promise<string>;
   memoryStepPersist(payload: MemoryStepInput): Promise<string>;
   memoryStepRead(payload: MemoryStepRead): Promise<string>;
   memoryEmbedTexts(
@@ -104,6 +125,9 @@ export function scopeMemoryBackend(
       run(() => method.apply(backend, args));
   return {
     [memoryScope]: true,
+    memoryStepOpen: bind(backend.memoryStepOpen),
+    memoryStepFill: bind(backend.memoryStepFill),
+    memoryStepClose: bind(backend.memoryStepClose),
     memoryStepPersist: bind(backend.memoryStepPersist),
     memoryStepRead: bind(backend.memoryStepRead),
     memoryEmbedTexts: bind(backend.memoryEmbedTexts),

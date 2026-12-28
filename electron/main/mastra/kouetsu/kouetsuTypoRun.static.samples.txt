@@ -1,0 +1,8 @@
+import "../electron/main/mastra/kouetsu/kouetsuTypoRun.js";
+export * from "../electron/main/mastra/kouetsu/kouetsuTypoRun.js";
+void import(`../electron/main/mastra/kouetsu/kouetsuTypoRun.js`);
+import type { Example } from "../electron/main/mastra/kouetsu/kouetsuTypoRun.js";
+type Example = import("../electron/main/mastra/kouetsu/kouetsuTypoRun.js").Example;
+require("../electron/main/mastra/kouetsu/kouetsuTypoRun.js");
+import runner = require("../electron/main/mastra/kouetsu/kouetsuTypoRun.js");
+void import("../electron/main/mastra/kouetsu/kouetsuTypoRun.js", {});

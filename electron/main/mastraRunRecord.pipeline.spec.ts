@@ -6,21 +6,36 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { AGENT_APPROVAL_PROTECTED_TOOL_NAMES } from "../shared/agentApprovalChannel.js";
+import {
+  AGENT_APPROVAL_ANSWER_COMMAND,
+  AGENT_APPROVAL_GET_COMMAND,
+  AGENT_APPROVAL_PROTECTED_TOOL_NAMES,
+} from "../shared/agentApprovalChannel.js";
 import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
 import { AGENT_RUN_RESUME_COMMANDS } from "../shared/agentRunResumeWire.js";
 import {
   IPC,
+  MASTRA_AGENT_TURN_QUESTION_EVENT,
+  bindCanonicalAuthorityContext,
   type CommandArgs,
   type Envelope,
   type NapiBackendLike,
 } from "../shared/ipcContract.js";
 import {
+  MASTRA_AGENT_TURN_ANSWER_COMMAND,
+  MASTRA_AGENT_TURN_CANCEL_COMMAND,
   MASTRA_AGENT_TURN_START_COMMAND,
+  type MastraAgentTurnQuestionPayload,
   type MastraAgentTurnStartRequest,
 } from "../shared/mastraAgentTurnWire.js";
 import { createPerCodePointTokenizer } from "../shared/mastraRead/tokenizer.testSupport.js";
 import { createAgentApprovalRuns } from "./agentApprovalRuns.js";
+import { createAgentApprovalWaits } from "./agentApprovalWaits.js";
+import {
+  createAgentApprovalChangedHandler,
+  createAgentApprovalIpcWiring,
+} from "./agentApprovalWiring.js";
+import { AGENT_APPROVAL_WAIT_TIMEOUT_MS } from "./agentApprovalExchange.js";
 import type { createAgentRunRecorder } from "./agentRunRecorder.js";
 import {
   createProductAgentRunRecording,
@@ -44,6 +59,7 @@ import type {
 import { MemoryRuntimeOwner } from "./mastra/memoryRuntimeOwner.js";
 import type { NativeMemoryBackend } from "./mastra/napiMemoryBackend.js";
 import { createMastraTurnOwner } from "./mastraTurnOwner.js";
+import type { SingleShotRoundTrip } from "./mastraSingleShot.js";
 import {
   createProfileEgressGate,
   type MainIssuedCallerIdentity,
@@ -64,7 +80,10 @@ const ipc = vi.hoisted(() => ({
     >(),
 }));
 vi.mock("electron", () => ({
-  BrowserWindow: { fromWebContents: ipc.window },
+  BrowserWindow: {
+    fromWebContents: ipc.window,
+    getAllWindows: () => [ipc.window()],
+  },
   dialog: {},
   ipcMain: { handle: ipc.handle, on: vi.fn() },
 }));
@@ -72,6 +91,9 @@ vi.mock("./windows.js", async (original) => ({
   ...(await original<typeof import("./windows.js")>()),
   getWindow: ipc.window,
 }));
+
+// 構成案の適用は共有の定数がないため、ここで名前を 1 つ決める（呼びの引数に文字列を直接置かない）。
+const AI_TREE_PLAN_APPLY_COMMAND = "ai_tree_plan_apply";
 
 type Recorder = ReturnType<typeof createAgentRunRecorder>;
 type Native = NapiBackendLike &
@@ -215,12 +237,24 @@ async function fixture(
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
+  const waits = createAgentApprovalWaits();
+  const runsForApproval = createAgentApprovalRuns({
+    onChanged: (change) => changed(change),
+  });
+  const notification = vi.fn(
+    (_id: number, _channel: string, _payload: unknown) => true,
+  );
+  const changed = createAgentApprovalChangedHandler({
+    runs: runsForApproval,
+    waits,
+    send: notification,
+  });
   const factory = vi.fn(createProductAgentRunRecording);
   const recording: ProductAgentRunRecording = enabled
     ? factory({
         backend,
         profile,
-        approvalRuns: createAgentApprovalRuns({ onChanged: () => undefined }),
+        approvalRuns: runsForApproval,
         heartbeatIntervalMs: 0,
       })
     : {
@@ -236,8 +270,18 @@ async function fixture(
   const secrets = { resolveApiKeyForRequest: () => "fixture" };
   const issue = vi.fn(issueAgentAuthorityCapabilitiesForSender);
   const memoryTurns: boolean[] = [];
+  // 単発の送信の 1 往復の差し込み（生成時の引数だけ。送信は backend へ通す）。
+  const singleShotRoundTrip = vi.fn<SingleShotRoundTrip>(async (input) =>
+    input.send(input.request, { signal: input.signal }),
+  );
   const owner = createMastraTurnOwner({
+    singleShotRoundTrip,
     ...("recordingState" in recording && { runRecording: recording }),
+    approval: {
+      runs: runsForApproval,
+      waits,
+      recorder: recording.approvalRecorder,
+    },
     ...(saves && {
       memoryOwner: new MemoryRuntimeOwner(backend),
       memoryRunRecorder: recorder,
@@ -312,12 +356,15 @@ async function fixture(
             });
             input.observeResponse?.(reply);
             if (execute) {
-              const binding = input.bindings?.find(
-                ({ name }) => name === write.name,
+              const tool = reply.blocks.find(
+                (block) => block.type === "tool_use",
               );
-              if (!binding) throw new Error("Missing writer");
-              await binding.execute(write.input, {
-                toolCallId: write.id,
+              const binding = input.bindings?.find(
+                ({ name }) => name === tool?.name,
+              );
+              if (!tool || !binding) throw new Error("Missing writer");
+              await binding.execute(tool.input, {
+                toolCallId: tool.id,
                 signal: input.signal,
               });
             }
@@ -342,6 +389,9 @@ async function fixture(
     undefined,
     owner,
     legacy,
+    undefined,
+    undefined,
+    createAgentApprovalIpcWiring({ runs: runsForApproval, waits }),
   );
   const [, invoke] = ipc.handle.mock.calls.findLast(
     ([name]) => name === IPC.invoke,
@@ -394,6 +444,7 @@ async function fixture(
   return {
     native,
     nativeStart,
+    notification,
     startRun,
     profile,
     shutdown,
@@ -422,6 +473,7 @@ async function fixture(
     turn,
     legacySend,
     settings,
+    singleShotRoundTrip,
   };
 }
 
@@ -477,19 +529,28 @@ it.each([false, true])(
       ]);
       expect(f.record!.mock.calls[0]![0]).not.toHaveProperty("responseBlocks");
     }
+    const singleShotCalls = f.singleShotRoundTrip.mock.calls.length;
+    const singleShotArgs = {
+      messages: [{ role: "user", content: "単発の確認" }],
+      provider: "openai-compatible",
+      apiVariant: "slot-variant",
+      auditContext: {
+        operationId: randomUUID(),
+        executionId: randomUUID(),
+        pathId: "chat_main",
+        expectedWorkspacePath: f.workspace,
+        projectId: f.request.projectId,
+        parentExecutionId: null,
+      },
+    };
     expect(
-      await f.invoke({ sender: f.sender }, "send_chat_message", {
-        messages: [],
-        auditContext: {
-          operationId: randomUUID(),
-          executionId: randomUUID(),
-          pathId: "chat_main",
-          expectedWorkspacePath: f.workspace,
-          projectId: f.request.projectId,
-          parentExecutionId: null,
-        },
-      }),
+      await f.invoke({ sender: f.sender }, "send_chat_message", singleShotArgs),
     ).toMatchObject({ ok: true });
+    // 差し込んだ往復と Native の送信が同じ引数で 1 回ずつ通ることを確かめる。
+    expect(f.singleShotRoundTrip.mock.calls.length).toBe(singleShotCalls + 1);
+    expect(f.singleShotRoundTrip.mock.calls.at(-1)?.[0].request).toEqual(
+      singleShotArgs,
+    );
     const route = { ...f.request.route, webSearch: { enabled: true } };
     if (enabled) {
       // 記録対象外の検索でも、先の回の保存中に同じ会話を使えない。
@@ -578,6 +639,250 @@ it("同じ呼び出し ID を含む応答を実行ごとに記録し、台帳の
   ).rejects.toThrow(/AGENT_RUN/);
   expect(await f.runs()).toEqual(saved);
 });
+
+it.each(["approved", "rejected", "timeout"])(
+  "Mastra の削除を実際の承認待ちから決着する: %s",
+  async (decision) => {
+    const eventId = randomUUID();
+    const f = await fixture(
+      true,
+      [response({ ...call("delete_event"), input: { eventId } })],
+      true,
+    );
+    const { projectId, chatSessionId } = f.request;
+    await f.native.agentEventCreate({
+      ...bindCanonicalAuthorityContext(
+        {
+          projectId,
+          requestId: randomUUID(),
+          sessionId: "writer",
+          executionId: randomUUID(),
+          mainOwnedProvenanceId: randomUUID(),
+        },
+        "interactive-agent-command",
+      ),
+      eventId,
+      title: "Event",
+      startTime: 0,
+    });
+    const exists = async () =>
+      (await f.rows("events")).some((row) => row.id === eventId);
+    if (decision === "timeout")
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const open = vi.spyOn(f.recorder!, "openApproval");
+    const started = f.run({ ...f.request, tools: ["delete_event"] });
+    try {
+      await vi.waitFor(() => expect(f.notification).toHaveBeenCalledOnce(), {
+        timeout: 10000,
+      });
+      const { interactionId } = f.notification.mock.calls[0]![2] as {
+        interactionId: string;
+      };
+      const scope = { projectId, interactionId };
+      expect(f.notification.mock.calls[0]![2]).toEqual({
+        ...scope,
+        conversationId: chatSessionId,
+      });
+      expect(
+        await f.invoke({ sender: f.sender }, AGENT_APPROVAL_GET_COMMAND, scope),
+      ).toMatchObject({
+        ok: true,
+        value: { kind: "awaiting", card: { toolName: "delete_event" } },
+      });
+      expect(await exists()).toBe(true);
+      const pending = await f.rows("agent_run_interactions");
+      expect(pending).toMatchObject([{ status: "pending" }]);
+      const [first] = open.mock.calls[0]!;
+      await expect(
+        f.native.agentRunOpenApproval({
+          ...first,
+          interactionId: randomUUID(),
+          expectedVersion: first.expectedVersion + 1,
+        }),
+      ).rejects.toThrow("AGENT_RUN_PENDING_INTERACTION_EXISTS");
+      expect(await f.run(nextTurn(f))).toMatchObject({
+        ok: false,
+        error: "MASTRA_AGENT_TURN_FAILED",
+      });
+      expect(f.send).toHaveBeenCalledOnce();
+      expect(await f.rows("agent_run_interactions")).toEqual(pending);
+      if (decision === "timeout")
+        await vi.advanceTimersByTimeAsync(AGENT_APPROVAL_WAIT_TIMEOUT_MS);
+      else
+        expect(
+          await f.invoke({ sender: f.sender }, AGENT_APPROVAL_ANSWER_COMMAND, {
+            ...scope,
+            decision,
+          }),
+        ).toMatchObject({ ok: true, value: "accepted" });
+      const result = await started;
+      if (decision === "approved")
+        expect(result).toMatchObject({
+          ok: true,
+          value: { status: "completed" },
+        });
+      expect(await exists()).toBe(decision !== "approved");
+      expect(await f.rows("agent_run_interactions")).toMatchObject([
+        { status: decision === "timeout" ? "pending" : "resolved" },
+      ]);
+      if (decision === "timeout")
+        expect(await f.runs()).toMatchObject([{ status: "interrupted" }]);
+    } finally {
+      vi.useRealTimers();
+      f.owner.forceStopForProfileEgress();
+      await started;
+    }
+  },
+);
+
+it.each([false, true])(
+  "承認した構成案を画面から一度だけ適用する（invoke 前の Stop: %s）",
+  async (stop) => {
+    const scene = { tempId: "tmp:scene", nodeType: "scene", title: "朝" };
+    const tool = {
+      ...call("apply_ai_tree_plan"),
+      input: {
+        kind: "scaffold",
+        ops: [{ op: "create", ...scene, parentRef: null }],
+      },
+    };
+    const f = await fixture(true, [response(tool)], true);
+    const { projectId, turnId, writerSessionId } = f.request;
+    const invoke = (cmd: string, args: unknown) =>
+      f.invoke({ sender: f.sender }, cmd, args);
+    const writer = vi.spyOn(f.native, "aiTreePlanApply");
+    const nodes = () =>
+      f.db
+        .prepare("SELECT id, title FROM tree_nodes WHERE project_id = ?")
+        .all(projectId);
+    const entries = async () => (await f.runs()).flatMap(ledger);
+    const started = f.run({ ...f.request, tools: [tool.name] });
+    try {
+      await vi.waitFor(() => expect(f.notification).toHaveBeenCalledOnce(), {
+        timeout: 10000,
+      });
+      const { interactionId } = f.notification.mock.calls[0]![2] as {
+        interactionId: string;
+      };
+      const scope = { projectId, interactionId };
+      expect(await invoke(AGENT_APPROVAL_GET_COMMAND, scope)).toMatchObject({
+        ok: true,
+        value: { kind: "awaiting", card: { toolName: tool.name } },
+      });
+      expect(
+        await invoke(AGENT_APPROVAL_ANSWER_COMMAND, {
+          ...scope,
+          decision: "approved",
+        }),
+      ).toEqual({ ok: true, value: "accepted" });
+      const question = await vi.waitFor(
+        () => {
+          const sent = f.sender.send.mock.calls.find(
+            ([channel, event]) =>
+              channel === IPC.event &&
+              event === MASTRA_AGENT_TURN_QUESTION_EVENT,
+          );
+          expect(sent).toBeDefined();
+          return sent![2] as MastraAgentTurnQuestionPayload;
+        },
+        { timeout: 10000 },
+      );
+      expect(question).toMatchObject({
+        turnId,
+        toolCallId: tool.id,
+        toolName: tool.name,
+      });
+      const { toolCallId, toolName } = question;
+      const { capability, executionId, chatMessageId, mainOwnedProvenanceId } =
+        question.authorization!;
+      const entry = {
+        name: toolName,
+        executionId,
+        toolCallId,
+        mainOwnedProvenanceId,
+      };
+      expect(await entries()).toMatchObject([
+        { ...entry, capabilityState: "issued", executionState: "pending" },
+      ]);
+      expect(writer).not.toHaveBeenCalled();
+      expect(await nodes()).toEqual([]);
+      const id = randomUUID();
+      const requestId = agentAuthorityRequestId({
+        toolName,
+        projectId,
+        executionId,
+        toolCallId,
+      });
+      const payload = {
+        ...question.args,
+        projectId,
+        requestId,
+        origin: "ai-apply",
+        sessionId: writerSessionId,
+        toolCallId,
+        executionId,
+        chatMessageId,
+        mainOwnedProvenanceId,
+        agentAuthorityCapability: capability,
+        redo: false,
+        updatedAt: new Date().toISOString(),
+        creates: [
+          { ...scene, id, parentId: null, sortOrder: "a0", synopsis: null },
+        ],
+        updates: [],
+      };
+      const apply = () =>
+        invoke(AI_TREE_PLAN_APPLY_COMMAND, {
+          payload: structuredClone(payload),
+        });
+      if (stop) {
+        expect(
+          await invoke(MASTRA_AGENT_TURN_CANCEL_COMMAND, { turnId }),
+        ).toMatchObject({
+          ok: true,
+          value: { status: "ok", found: true },
+        });
+        expect(await apply()).toMatchObject({ ok: false });
+        await started;
+        expect(writer).not.toHaveBeenCalled();
+        expect(await nodes()).toEqual([]);
+        return;
+      }
+      expect(await apply()).toMatchObject({
+        ok: true,
+        value: { changeEventUid: requestId, undoJournalId: requestId },
+      });
+      const settled = await entries();
+      expect(settled).toMatchObject([
+        { ...entry, capabilityState: "consumed", executionState: "committed" },
+      ]);
+      expect(await apply()).toMatchObject({ ok: false });
+      expect(writer).toHaveBeenCalledOnce();
+      expect(await nodes()).toEqual([{ id, title: scene.title }]);
+      expect(await entries()).toEqual(settled);
+      expect(
+        await invoke(MASTRA_AGENT_TURN_ANSWER_COMMAND, {
+          requestId: question.requestId,
+          result: {
+            name: toolName,
+            toolCallId,
+            content: { createdIds: [id] },
+            undoId: requestId,
+            summary: "ok",
+            tokensUsed: 1,
+          },
+        }),
+      ).toMatchObject({ ok: true, value: { status: "accepted" } });
+      expect(await started).toMatchObject({
+        ok: true,
+        value: { status: "completed" },
+      });
+    } finally {
+      f.owner.forceStopForProfileEgress();
+      await started;
+    }
+  },
+);
 
 it("通常の書き込みを行い、同じ操作の旧経路では応答だけを受け取る", async () => {
   const f = await fixture(true, [response(write)], true);
