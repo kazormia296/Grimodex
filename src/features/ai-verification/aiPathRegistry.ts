@@ -1271,7 +1271,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "js-live",
     testRef: SINGLE_SHOT_TEST,
     testName: "streaming surfaces:",
-    note: "OpenRouter リクエスト挙動を runLiveSingleShot で検証。chat:stream-* は Electron main→N-API EventQueue→typed preload IPC→renderer の専用経路で配信し、各deltaをdurable response.partialへ保存後にUIへ渡す（OpenRouterハーネスでは非再現）。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
+    note: "OpenRouter リクエスト挙動を runLiveSingleShot で検証。chat:stream-* は Electron main→N-API EventQueue→typed preload IPC→renderer の専用経路で配信し、各deltaをdurable response.partialへ保存後にUIへ渡す（OpenRouterハーネスでは非再現）。",
   },
   {
     id: "inline_ai_stream",
@@ -1286,7 +1286,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "js-live",
     testRef: SINGLE_SHOT_TEST,
     testName: "inline_ai_output:",
-    note: "本番ビルダー inlineAiApi.buildSystemPrompt/buildUserPrompt（= getPromptCatalog().inlineAi）を実 InlineAiContext で組み、runLiveSingleShot で実モデル出力を QA（continue=文脈の続き生成／rewrite=選択文の別表現化）。inline-ai:stream-* は Electron main→N-API EventQueue→typed preload IPC→renderer の専用経路で配信し、各deltaをdurable response.partialへ保存後にUIへ渡す。リニア（LinearSceneBlock/useLinearInlineAi）は EditorPane と同一builder/transportを再利用する。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
+    note: "本番ビルダー inlineAiApi.buildSystemPrompt/buildUserPrompt（= getPromptCatalog().inlineAi）を実 InlineAiContext で組み、runLiveSingleShot で実モデル出力を QA（continue=文脈の続き生成／rewrite=選択文の別表現化）。inline-ai:stream-* は Electron main→N-API EventQueue→typed preload IPC→renderer の専用経路で配信し、各deltaをdurable response.partialへ保存後にUIへ渡す。リニア（LinearSceneBlock/useLinearInlineAi）は EditorPane と同一builder/transportを再利用する。",
   },
   {
     id: "ab_inline",
@@ -1301,7 +1301,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: INLINE_AUDIT_TEST,
     testName: "AI audit path: ab_inline",
-    note: "逐次実行される各 A/B 枠を独立 execution として監査する。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
+    note: "逐次実行される各 A/B 枠を独立 execution として監査する。",
   },
   {
     id: "beat_generation",
@@ -1316,7 +1316,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: INLINE_AUDIT_TEST,
     testName: "AI audit path: beat_generation",
-    note: "Beat prompt、stream partial、採否に関係しない terminal を完全保存する。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
+    note: "Beat prompt、stream partial、採否に関係しない terminal を完全保存する。",
   },
   {
     id: "beat_alternative",
@@ -1331,7 +1331,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: INLINE_AUDIT_TEST,
     testName: "AI audit path: beat_alternative",
-    note: "Snippet 採用前の代替案生成も独立した AI execution として保存する。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
+    note: "Snippet 採用前の代替案生成も独立した AI execution として保存する。",
   },
   {
     id: "beats_from_synopsis",
@@ -1346,7 +1346,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: INLINE_AUDIT_TEST,
     testName: "AI audit path: beats_from_synopsis",
-    note: "直接本文でない構成生成も synopsis 入力を含む完全監査対象。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
+    note: "直接本文でない構成生成も synopsis 入力を含む完全監査対象。",
   },
   {
     id: "synopsis_from_beats",
@@ -1361,7 +1361,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: INLINE_AUDIT_TEST,
     testName: "AI audit path: synopsis_from_beats",
-    note: "Beat 群から生成する metadata 的あらすじも完全監査対象。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
+    note: "Beat 群から生成する metadata 的あらすじも完全監査対象。",
   },
 
   // ── ④ Rust 校閲 post-effect graders ──────────────────────────────────────
