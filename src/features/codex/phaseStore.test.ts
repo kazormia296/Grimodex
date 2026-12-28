@@ -407,7 +407,10 @@ describe("phaseStore", () => {
       "作成のやり直しは段階の概要の保存値をそのまま送る（%#）",
       async (summaryOverride) => {
         mockCreatePhase.mockResolvedValue(
-          withReceipt({ ...mockPhase, summaryOverride }),
+          attachWrittenVersion(
+            withReceipt({ ...mockPhase, summaryOverride }),
+            mockPhase.version,
+          ),
         );
         mockDeletePhase.mockResolvedValue(true);
         await usePhaseStore.getState().createPhase({

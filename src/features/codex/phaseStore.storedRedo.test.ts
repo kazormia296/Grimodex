@@ -64,6 +64,7 @@ const create = (summaryOverride: string | null) =>
   });
 const lastPayload = () => invoke.mock.calls.at(-1)![1].payload;
 let row: CodexEntryPhase;
+let forwardReadback: string | undefined;
 let forward: "normal" | "missing" | "different" | "unreadable";
 
 beforeEach(() => {
@@ -74,6 +75,7 @@ beforeEach(() => {
   row = { ...initial };
   usePhaseStore.setState({ phasesByEntry: { entry: [row] } });
   forward = "normal";
+  forwardReadback = undefined;
   read.mockReset().mockImplementation(() => [{ ...row }]);
   invoke.mockReset().mockImplementation(async (command, { payload }) => {
     if (command === "editor_sticky_list") return [];
@@ -87,7 +89,9 @@ beforeEach(() => {
         ...row,
         id: payload.phaseId,
         label: payload.label ?? row.label,
-        summaryOverride: summaryOverride === "入力" ? stored : summaryOverride,
+        summaryOverride: replay
+          ? summaryOverride
+          : (forwardReadback ?? summaryOverride),
         version: !replay && forward === "different" ? version + 1 : version,
       };
       if (!replay && forward === "unreadable") {
@@ -131,7 +135,28 @@ async function expectConflict() {
   expect(dropped).toHaveBeenCalledExactlyOnceWith(step);
 }
 
+it("更新の Undo は元の文字列を、Redo は読み直した文書を送る", async () => {
+  row.summaryOverride = " 更新前\r\n";
+  forwardReadback =
+    '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"入力"}]}]}';
+  await update();
+  expect(lastPayload()).not.toHaveProperty("summaryForm");
+  await undo("phase.update");
+  expect(lastPayload()).toMatchObject({
+    baseVersion: 1,
+    summaryOverride: " 更新前\r\n",
+  });
+  await history().redo();
+  expect(lastPayload()).toMatchObject({
+    origin: "redo",
+    baseVersion: 2,
+    summaryOverride: forwardReadback,
+    summaryForm: "stored",
+  });
+});
+
 it("更新のやり直しは前進で読み直した印つきの概要を送る", async () => {
+  forwardReadback = stored;
   await update();
   expect(lastPayload().summaryOverride).toBe("入力");
   await undo("phase.update");
@@ -208,6 +233,7 @@ it("更新で読み直した概要が null なら形式を指定せず null を�
 });
 
 it("作成のやり直しは前進で読み直した印つきの概要を送る", async () => {
+  forwardReadback = stored;
   const phase = await create("入力");
   await undo("phase.delete");
   await history().redo();
