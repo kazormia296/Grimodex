@@ -292,6 +292,71 @@ describe("deleteTreeSubtree restore snapshots (DR-UND-1)", () => {
     );
   });
 
+  it("単独の場面を削除したときの本文と未配置ビートの控えを確認する", async () => {
+    const testPorts = ports([node("scene", null)]);
+    testPorts.loadRestoreSnapshot = async () => snapshot("本文");
+    const warn = vi.spyOn(debugLog, "warn").mockImplementation(() => {});
+    try {
+      await deleteTreeSubtree("scene", testPorts);
+
+      expect(testPorts.captureTrash).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ content: "本文", beats: "[]" }),
+      );
+      expect(warn).toHaveBeenCalledWith(
+        "tree",
+        expect.stringMatching(/beat/i),
+        expect.stringContaining("scene"),
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("未配置ビートが空配列と読めた場面には読み取り不能の印を付けない", async () => {
+    const testPorts = ports([node("scene", null)]);
+    testPorts.loadRestoreSnapshot = async () => ({
+      ...snapshot("本文"),
+      restoreState: { unplacedBeatsDoc: "[]" },
+    });
+
+    await deleteTreeSubtree("scene", testPorts);
+
+    expect(testPorts.captureTrash).toHaveBeenCalledWith(
+      expect.objectContaining({ beats: "[]", unplacedBeatsUnreadable: false }),
+    );
+  });
+
+  it("削除時に読めなかった未配置ビートが Redo で読めたら控えの印を消す", async () => {
+    const testPorts = ports([node("scene", null)]);
+    testPorts.loadRestoreSnapshot = async () => snapshot("本文");
+    vi.mocked(testPorts.cancelTrash).mockReturnValue(true);
+    await deleteTreeSubtree("scene", testPorts);
+    expect(testPorts.captureTrash).toHaveBeenCalledWith(
+      expect.objectContaining({ beats: "[]", unplacedBeatsUnreadable: true }),
+    );
+
+    const command = testPorts.history[0]!;
+    await command.undo();
+    testPorts.loadRestoreSnapshot = async () => ({
+      ...snapshot("本文"),
+      restoreState: { unplacedBeatsDoc: "[null]" },
+    });
+    await command.redo();
+
+    // 次の Undo が止まると、Redo 時点の控えがゴミ箱に戻る。
+    vi.mocked(testPorts.captureTrash).mockClear();
+    vi.mocked(testPorts.restorePersisted).mockRejectedValueOnce(
+      new Error("stopped"),
+    );
+    await expect(command.undo()).rejects.toThrow("stopped");
+    expect(testPorts.captureTrash).toHaveBeenCalledWith(
+      expect.objectContaining({
+        beats: "[null]",
+        unplacedBeatsUnreadable: false,
+      }),
+    );
+  });
+
   it("章の削除では読めた場面ごとの値と代替の本文を控えて復元する", async () => {
     const testPorts = ports([
       node("folder", null, "folder"),

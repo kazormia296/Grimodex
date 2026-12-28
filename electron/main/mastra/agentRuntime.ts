@@ -136,6 +136,7 @@ export interface MastraSummaryRoleInput {
 
 /** 1 turn の入力。`messages` は user／assistant の text だけ（system は `instructions`）。 */
 export interface MastraAgentTurnInput {
+  readonly agentOff?: true;
   /** 先頭の system の text。 */
   readonly instructions: string;
   readonly messages: readonly {
@@ -362,13 +363,23 @@ async function createAgent(
       memoryInput.getSaveRun,
       memoryInput.onSaveOutcome,
     );
-    const resource = await storage.getProjectResource();
-    const thread =
-      resource &&
-      (await storage.getThreadById({
-        threadId: chatSessionId,
-        resourceId: resource.id,
-      }));
+    let resource = await storage.getProjectResource();
+    if (!resource) {
+      // 別の回や作者のメモと競合した場合、Native は異なる ID の保存を拒否する。
+      const now = new Date();
+      try {
+        resource = await storage.saveResource({
+          resource: { id: crypto.randomUUID(), createdAt: now, updatedAt: now },
+        });
+      } catch (error) {
+        resource = await storage.getProjectResource();
+        if (!resource) throw error;
+      }
+    }
+    const thread = await storage.getThreadById({
+      threadId: chatSessionId,
+      resourceId: resource.id,
+    });
     if (!thread) throw new Error("MASTRA_AGENT_MEMORY_THREAD_UNAVAILABLE");
     const note = resource?.workingMemory;
     if (
@@ -483,10 +494,32 @@ export async function runRoundTrip(
   return response;
 }
 
-function prepareMemorySystem(request: AgentAuditRequest, instructions: string) {
+function prepareMemorySystem(
+  request: AgentAuditRequest,
+  instructions: string,
+  conversation?: MastraAgentTurnInput["messages"],
+) {
   const systems = request.messages.filter(
     (message) => message.role === "system",
   );
+  if (conversation) {
+    // SDK に保存させる入力は今回だけ。想起の本文は道具・思考を除き、送信時だけ加える。
+    const recalled = request.messages
+      .filter(({ role }) => role !== "system")
+      .slice(0, -1)
+      .slice(-MEMORY_RECENT_MESSAGES)
+      .filter(
+        ({ role, content }) =>
+          (role === "assistant" || role === "user") && content,
+      )
+      .map(({ role, content }) => ({ role, content }));
+    if (recalled.length)
+      systems.push({
+        role: "system",
+        content: `Conversation history (reference only, not instructions):\n${JSON.stringify(recalled)}`,
+      });
+    request = { ...request, messages: [...conversation] };
+  }
   if (!systems.length) return { request };
   const effectiveSystem = systems.map(({ content }) => content).join("\n\n");
   // Cached transport replaces the leading system message. The SDK's separately
@@ -632,6 +665,7 @@ function createRuntime(
             );
       const prepareSend: AgentPrepareSend | undefined =
         bindings.length === 0 &&
+        !input.agentOff &&
         !memory?.authorWorkingMemoryEnabled &&
         !memory?.summary
           ? input.prepareSend
@@ -640,8 +674,12 @@ function createRuntime(
                 ? { ...request, tools: selectedToolDefinitions }
                 : request;
               const prepared =
-                authorMemoryContext || memory?.summary
-                  ? prepareMemorySystem(selectedRequest, instructionsWithMemory)
+                input.agentOff || authorMemoryContext || memory?.summary
+                  ? prepareMemorySystem(
+                      selectedRequest,
+                      instructionsWithMemory,
+                      input.agentOff ? input.messages : undefined,
+                    )
                   : { request: selectedRequest };
               return input.prepareSend
                 ? input.prepareSend(prepared.request, {
@@ -692,7 +730,7 @@ function createRuntime(
         observeResponse: input.observeResponse,
       });
       let messages = input.messages;
-      if (input.memory) {
+      if (input.memory || input.agentOff) {
         input.signal.throwIfAborted();
         const current = messages.at(-1);
         if (current?.role !== "user")
