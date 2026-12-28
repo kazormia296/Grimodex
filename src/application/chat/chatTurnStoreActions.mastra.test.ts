@@ -34,6 +34,7 @@ import * as planner from "@/features/chat/context/prepareTurn";
 import { AGENT_TOOLS } from "@/features/chat/agent/toolDefinitions";
 import { DEFAULT_AI_SETTINGS, useAiSettingsStore } from "@/features/chat/store";
 import { useTreeStore } from "@/features/tree/treeStore";
+import { useProjectStore } from "@/features/project/projectStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { chatContextPreparationComposition } from "@/application/composition/chatContextPreparationComposition";
@@ -120,6 +121,7 @@ const eligibility = {
   provider: "openai",
   chatSessionId: "session-1",
   projectId: "project-1",
+  projectLoaded: true,
   tools: ["search_codex"],
   mainToolNames: ["search_codex"],
   gateClosedObserved: false,
@@ -134,6 +136,7 @@ const admission = {
   provider: "openai",
   chatSessionId: "session-1",
   projectId: "project-1",
+  projectLoaded: true,
   activeSceneId: "scene-1",
   tools: [],
   userMessage: {
@@ -239,6 +242,7 @@ function executionContext(): MastraTurnExecutionContext {
     turnId: admission.turnId,
     chatSessionId: admission.chatSessionId,
     projectId: admission.projectId,
+    projectLoaded: admission.projectLoaded,
     currentSceneId: "scene-1",
     chatMessageId: "assistant-1",
     userMessageId: admission.userMessage.id,
@@ -299,7 +303,10 @@ describe("Mastra renderer turn admission", () => {
   it.each([
     ["provider", { provider: "cli" }],
     ["persisted session", { chatSessionId: null }],
-    ["default project", { projectId: "default-project" }],
+    [
+      "unpublished default project",
+      { projectId: "default-project", projectLoaded: false },
+    ],
     ["closed gate", { gateClosedObserved: true }],
     ["pending start", { pendingStart: true }],
     ["attachments", { hasAttachments: true }],
@@ -310,6 +317,18 @@ describe("Mastra renderer turn admission", () => {
     expect(
       chatTurnMastraEngine.shouldUse({ ...eligibility, ...override }),
     ).toBe(false);
+  });
+
+  it("admits the published default project and other IDs regardless of publication", () => {
+    expect(
+      chatTurnMastraEngine.shouldUse({
+        ...eligibility,
+        projectId: "default-project",
+      }),
+    ).toBe(true);
+    expect(
+      chatTurnMastraEngine.shouldUse({ ...eligibility, projectLoaded: false }),
+    ).toBe(true);
   });
 
   it("admits an eligible tool subset", () => {
@@ -612,6 +631,53 @@ describe("Mastra の道具だけの返答の保存", () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
+
+  it.each([
+    ["仮の値の後に別の作品が確定", null, "project-b", true, false],
+    ["仮の値の後に既定の作品が確定", null, "default-project", true, false],
+    ["別の作品だけが確定", "project-b", "project-b", true, false],
+    ["作業場の切替中", "default-project", "default-project", false, false],
+    ["確定後に公開先が変更", "default-project", "project-b", true, true],
+  ] as const)(
+    "%s：preflight の作品と印を一緒に固定する",
+    async (_, initial, next, bound, projectLoaded) => {
+      const projectId = "default-project";
+      const projectSession = { ...session, projectId };
+      useChatStore.setState({
+        activeProjectId: projectId,
+        sessions: [projectSession],
+      });
+      useTreeStore.setState({ projectId });
+      if (!bound) setCurrentWorkspaceIdentity(null);
+      const { projectPublication } = useProjectStore.getState();
+      onTestFinished(() => useProjectStore.setState({ projectPublication }));
+      useProjectStore.setState({
+        projectPublication: { projectId: initial, revision: 1 },
+      });
+      vi.mocked(chatApi.getSessionForProject).mockImplementationOnce(
+        async () => {
+          useProjectStore.setState({
+            projectPublication: { projectId: next, revision: 2 },
+          });
+          return projectSession;
+        },
+      );
+      const attempt = vi.spyOn(engine, "createMastraTurnAttempt");
+      await useChatStore.getState().sendMessage("test");
+      expect(attempt.mock.calls[0]?.[0]).toMatchObject({
+        projectId,
+        projectLoaded,
+      });
+      if (projectLoaded) {
+        expect(mastraMocks.start.mock.calls[0]?.[0]).toMatchObject({
+          projectId,
+          projectLoaded,
+        });
+      } else {
+        expect(mastraMocks.start).not.toHaveBeenCalled();
+      }
+    },
+  );
 
   // Main の応答と受理通知は、本番の型と wire の検証を通る形にする。
   function respond(

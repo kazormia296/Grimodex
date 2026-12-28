@@ -918,6 +918,7 @@ export interface CreateAgentLanguageModelOptions<H extends AgentAuditHandle> {
   readonly prepareSend?: AgentPrepareSend;
   /** Awaited after request preparation and before the audit begin. */
   readonly assertSendAllowed?: AgentSendGuard;
+  readonly isLimitResponse?: () => boolean;
   readonly observeResponse?: AgentObserveResponse;
 }
 
@@ -1045,6 +1046,19 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
         block.type === "tool_use" ? [block.name] : [],
       ),
     };
+    // 監査には元の応答を使い、記憶の段と SDK では実行しない道具を待たず本文で閉じる。
+    if (raw.stopReason === "tool_use" && options.isLimitResponse?.()) {
+      const hasText = raw.blocks.some(
+        (block) => block.type === "text" && block.content.length > 0,
+      );
+      raw = {
+        ...forAudit,
+        stopReason: "end_turn",
+        blocks: hasText
+          ? raw.blocks.filter((block) => block.type !== "tool_use")
+          : [],
+      };
+    }
     if (options.observeResponse) {
       const observed = options.observeResponse(structuredClone(raw));
       assertSynchronousClosureResult(observed, "observeResponse");
@@ -1074,7 +1088,19 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
     return { response: raw, provider };
   }
 
-  const model = {
+  const model = createMastraModel(call, stats);
+  return { model, capabilities, stats };
+}
+
+/** Agent と単発の接続テストで共通の Mastra model。provider は使用量の換算にだけ使う。 */
+export function createMastraModel(
+  call: (options: CallOptions) => Promise<{
+    response: AgentWireResponse;
+    provider: RoundTripProvider;
+  }>,
+  stats: AgentLanguageModelStats = { doGenerateCalls: 0, doStreamCalls: 0 },
+) {
+  return {
     specificationVersion: "v4" as const,
     provider: AGENT_NEUTRAL_PROVIDER,
     modelId: AGENT_NEUTRAL_MODEL_ID,
@@ -1108,6 +1134,4 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
       };
     },
   } satisfies LanguageModelV4 satisfies MastraModelConfig;
-
-  return { model, capabilities, stats };
 }

@@ -75,7 +75,14 @@ export function createAgentApprovalChangedHandler({
 }): (change: AgentApprovalRunsChange) => void {
   return (change) => {
     try {
+      const entry = waits.get(change.interactionId);
+      const conversationId =
+        entry?.senderId === change.senderId &&
+        entry.projectId === change.projectId
+          ? entry.conversationId
+          : undefined;
       const payload = parseAgentApprovalChangedEvent({
+        ...(conversationId !== undefined && { conversationId }),
         projectId: change.projectId,
         interactionId: change.interactionId,
       });

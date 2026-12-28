@@ -27,7 +27,11 @@ type Native = NapiBackendLike &
       | "shutdownWorkspaceLifecycle"
       | "agentRunStart"
     >
-  >;
+  > & {
+    memoryStepOpen(payload: unknown): Promise<string>;
+    memoryStepFill(payload: unknown): Promise<string>;
+    memoryStepClose(payload: unknown): Promise<string>;
+  };
 const addon = path.resolve(
   __dirname,
   "../native/grimodex-node/grimodex-node.node",
@@ -158,6 +162,100 @@ async function fixture() {
     blocked,
   };
 }
+
+it("Mastra の中断後、再開拒否を読んでも回の行と控えは変わらない", async () => {
+  const f = await fixture();
+  const { first, recorder, target, scope, invoke } = f;
+  const save = f.db.prepare(
+    "INSERT INTO chat_messages(id, session_id, role, content) VALUES (?, ?, ?, ?)",
+  );
+  await save.run(
+    first.userMessageId,
+    first.chatSessionId,
+    "user",
+    "保存済みの依頼",
+  );
+  await f.db
+    .prepare(
+      "INSERT INTO mastra_message_parts(message_id, parts_json) VALUES (?, ?)",
+    )
+    .run(
+      first.userMessageId,
+      JSON.stringify({ format: 2, parts: [{ type: "text", text: "控え" }] }),
+    );
+  const stepKey = {
+    runId: target.runId,
+    projectId: target.projectId,
+    chatSessionId: target.chatSessionId,
+    turnId: first.operationId,
+    stepNumber: 1,
+  };
+  await f.native.memoryStepOpen({
+    ...stepKey,
+    sdkMessageId: first.assistantMessageId,
+    calls: [
+      { toolCallId: "call-read", toolName: "get_scene", args: { id: "scene" } },
+    ],
+    response: {
+      blocks: [
+        { type: "text", content: "下書き" },
+        { type: "tool_use", id: "call-read" },
+      ],
+    },
+  });
+  await f.native.memoryStepFill({
+    ...stepKey,
+    toolCallId: "call-read",
+    result: "結果",
+    exposure: [],
+  });
+  await f.native.memoryStepClose(stepKey);
+
+  const before = { runs: await f.runs(), related: await f.related() };
+  await recorder.interrupt(first, "renderer_lost");
+  const afterInterrupt = { runs: await f.runs(), related: await f.related() };
+  expect(afterInterrupt.related).toEqual(before.related);
+  expect(afterInterrupt.runs).toEqual(
+    before.runs.map((run) => ({
+      ...run,
+      status: "interrupted",
+      interrupt_reason: "renderer_lost",
+      version: 1,
+      activity_at: expect.any(String),
+      updated_at: expect.any(String),
+    })),
+  );
+  await expect(
+    f.native.agentRunClaim!({
+      runId: target.runId,
+      expectedVersion: 1,
+      requestId: randomUUID(),
+      gate: { kind: "allowed" },
+    }),
+  ).rejects.toThrow("AGENT_RUN_NOT_RESUMABLE");
+  expect(
+    await invoke(resume, {
+      ...target,
+      requestId: randomUUID(),
+      operationId: randomUUID(),
+    }),
+  ).toEqual(result("not_resumable"));
+  expect(await invoke(interruptedStatus, scope)).toMatchObject(
+    result("found", {
+      originRoute: "mastra",
+      resumable: false,
+      resumeKind: null,
+      reason: { kind: "not_resumable", code: "route_unsupported" },
+    }),
+  );
+  expect(await invoke(interruptedContent, target)).toMatchObject(
+    result("found", { next: "discard", scope: "none" }),
+  );
+  expect({ runs: await f.runs(), related: await f.related() }).toEqual(
+    afterInterrupt,
+  );
+  expect(before.related[2]).toHaveLength(2);
+});
 
 it.each([null, "app_shutdown", "renderer_lost"] as const)(
   "Mastra の中断を破棄して同じ会話で次の記録を開始する (保存済み: %s)",

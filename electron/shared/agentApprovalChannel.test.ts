@@ -98,6 +98,18 @@ it("rejects mixed and incomplete get requests", () => {
   ).toBeNull();
 });
 
+it("通知だけに会話 ID を許し、get の鍵は増やさない", () => {
+  const event = { ...scope, conversationId: "chat" };
+  expect(parseAgentApprovalChangedEvent(event)).toStrictEqual(event);
+  expect(parseAgentApprovalChangedEvent(scope)).toStrictEqual(scope);
+  expect(parseAgentApprovalGetRequest(event)).toBeNull();
+  for (const conversationId of [undefined, null, 1, " "]) {
+    expect(
+      parseAgentApprovalChangedEvent({ ...scope, conversationId }),
+    ).toBeNull();
+  }
+});
+
 it("rejects by-call requests as changed events", () => {
   expect(parseAgentApprovalChangedEvent(byCall)).toBeNull();
 });
