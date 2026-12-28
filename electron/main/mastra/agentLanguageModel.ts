@@ -25,6 +25,7 @@ import { randomUUID } from "node:crypto";
 import type { LanguageModel } from "ai";
 import type { MastraModelConfig } from "@mastra/core/llm";
 import type { BackgroundMemoryRole } from "../../shared/mastraBackgroundConsent.js";
+import { SHOW_FIGURE } from "../../shared/chatFigureTool.js";
 
 import {
   AgentModelError,
@@ -589,11 +590,14 @@ function parseBlock(value: unknown): AgentWireBlock {
       if (typeof value.content !== "string")
         throw invalidResponse("text block without content");
       return { type: "text", content: value.content };
-    case "tool_use":
+    case "tool_use": {
+      // 図の形式エラーは道具の検査で返し、会話を続ける。
+      const input =
+        value.name === SHOW_FIGURE && !isRecord(value.input) ? {} : value.input;
       if (
         typeof value.id !== "string" ||
         typeof value.name !== "string" ||
-        !isRecord(value.input)
+        !isRecord(input)
       ) {
         throw invalidResponse("malformed tool_use block");
       }
@@ -601,8 +605,9 @@ function parseBlock(value: unknown): AgentWireBlock {
         type: "tool_use",
         id: value.id,
         name: value.name,
-        input: value.input,
+        input,
       };
+    }
     case "thinking":
       if (typeof value.content !== "string")
         throw invalidResponse("thinking block without content");

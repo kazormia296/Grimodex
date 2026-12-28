@@ -87,6 +87,12 @@ import {
   type M4ReadToolName,
 } from "../shared/agentReadToolDefinitions.js";
 import {
+  canShowFigure,
+  chatToolRecordParams,
+  createFigureTurn,
+  SHOW_FIGURE,
+} from "../shared/chatFigureTool.js";
+import {
   createMastraUiToolDefinitions,
   MASTRA_UI_TOOL_NAMES,
   MAX_UI_OPERATIONS_PER_TURN,
@@ -2125,6 +2131,15 @@ export function createMastraTurnOwner(
       !request.agentOff &&
       (options.sessionPlanToolsOpen ?? SESSION_PLAN_TOOLS_OPEN);
     for (const name of request.tools) {
+      if (
+        name === SHOW_FIGURE &&
+        !canShowFigure(
+          request.route.provider,
+          request.route.resolvedToolProtocol,
+        )
+      ) {
+        return refusal("invalid");
+      }
       if (isSessionPlanToolName(name)) {
         // D62: a request that names a plan tool is refused while the flag is closed;
         // while it is open, main presents the two tools itself (below).
@@ -2505,6 +2520,7 @@ export function createMastraTurnOwner(
             turn.identity.workspaceId === workspacePath,
         });
       }
+      const runFigure = createFigureTurn();
       const uiToolBindings = uiToolNames.map((name) => {
         const definition = uiTools?.get(name);
         if (!definition) throw new Error("MASTRA_AGENT_UI_TOOL_MISSING");
@@ -2528,12 +2544,33 @@ export function createMastraTurnOwner(
               }
             }
             const key = toolCallKey(turn.handle?.executionId, toolCallId);
-            const result = await requestUiTool(
-              turn.turnId,
-              toolCallId,
-              name,
-              args as Readonly<Record<string, unknown>>,
-            );
+            const requestTool = () =>
+              requestUiTool(
+                turn.turnId,
+                toolCallId,
+                name,
+                args as Readonly<Record<string, unknown>>,
+              );
+            const result: MastraAgentTurnUiToolResult =
+              name === SHOW_FIGURE
+                ? await runFigure(toolCallId, async () => {
+                    try {
+                      return await requestTool();
+                    } catch (error) {
+                      if (
+                        !(error instanceof Error) ||
+                        error.message !== "MASTRA_AGENT_TURN_QUESTION_INVALID"
+                      )
+                        throw error;
+                      return {
+                        content: null,
+                        summary: "",
+                        error: "Invalid diagram arguments or size.",
+                        tokensUsed: 0,
+                      };
+                    }
+                  })
+                : await requestTool();
             uiToolResults.set(key, result);
             if (result.error) {
               if (readOnly) throw new AgentToolGuidanceError(result.error);
@@ -3148,7 +3185,7 @@ export function createMastraTurnOwner(
               recordedIds.add(block.id);
               toolCallRecords.push({
                 name: block.name,
-                params: block.input,
+                params: chatToolRecordParams(block.name, block.input),
                 resultSummary: "",
                 tokensUsed: 0,
               });
@@ -3244,6 +3281,11 @@ export function createMastraTurnOwner(
                 ...(writeResult ? { content: writeResult.content } : {}),
                 ...(typeof writeResult?.undoId === "string"
                   ? { undoId: writeResult.undoId }
+                  : {}),
+                ...(toolName === SHOW_FIGURE &&
+                uiResult?.figure &&
+                !uiResult.error
+                  ? { figure: uiResult.figure }
                   : {}),
                 ...(uiResult?.settingProposal && !uiResult.error
                   ? { settingProposal: uiResult.settingProposal }
@@ -3428,9 +3470,16 @@ export function createMastraTurnOwner(
         }
         // Keep actionable UI results, but not reads or already counted writes.
         for (const [key, result] of uiToolResults) {
-          const { error, undoId, settingProposal, summary, tokensUsed } =
-            result;
-          if (error !== undefined || (!undoId && !settingProposal)) continue;
+          const {
+            error,
+            undoId,
+            settingProposal,
+            figure,
+            summary,
+            tokensUsed,
+          } = result;
+          if (error !== undefined || (!undoId && !settingProposal && !figure))
+            continue;
           const i = toolCallRecordIndexes.get(key);
           if (i === undefined || completedToolCallKeys.has(key)) continue;
           const call = toolCallRecords[i]!;
@@ -3442,6 +3491,7 @@ export function createMastraTurnOwner(
             tokensUsed,
             ...(undoId ? { undoId } : {}),
             ...(settingProposal ? { settingProposal } : {}),
+            ...(figure && call.name === SHOW_FIGURE ? { figure } : {}),
           };
           deferrable[i] = true;
           loopState = recordToolResultTokens(loopState, tokensUsed);
