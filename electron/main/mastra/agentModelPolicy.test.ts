@@ -49,7 +49,7 @@ function fakeTransport() {
   };
 }
 
-it.each(added)("%s の要約・見直し・見出しは送らない", async (provider) => {
+it.each(added)("%s は用途未指定の固定経路では送らない", async (provider) => {
   const transport = fakeTransport();
   const { model } = createAgentLanguageModel({
     ...transport,
@@ -80,6 +80,24 @@ it.each(added)("%s の要約・見直し・見出しは送らない", async (pro
   expect(transport.audit.begin).not.toHaveBeenCalled();
   expect(transport.send).not.toHaveBeenCalled();
 });
+
+it.each(["memory_observer", "memory_reflector"] as const)(
+  "AI のべりすとの v1 以外は %s の監査・送信前に断る",
+  async (memoryRole) => {
+    const transport = fakeTransport();
+    for (const variant of [null, "legacy", "v2"]) {
+      const { model } = createAgentLanguageModel({
+        ...transport,
+        fixedRequestOptions: { ...options("ai-novelist", variant), memoryRole },
+      });
+      await expect(model.doGenerate({ prompt: [] })).rejects.toMatchObject({
+        kind: "unsupported-provider",
+      });
+    }
+    expect(transport.audit.begin).not.toHaveBeenCalled();
+    expect(transport.send).not.toHaveBeenCalled();
+  },
+);
 
 it.each([null, "legacy", "v2"])(
   "AI のべりすとの v1 以外は Agent で断る (%s)",

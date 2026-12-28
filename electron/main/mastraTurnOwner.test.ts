@@ -6102,6 +6102,101 @@ describe("workspace lifecycle with the optional M participant", () => {
     });
   }
 
+  for (const name of ["observer", "reflector"] as const) {
+    it.each([
+      ["ollama", "qwen3", null],
+      ["openai-compatible", "test-model", null],
+      ["openai-compatible", "test-model", "responses"],
+      ["sakana", "fugu", null],
+      ["sakana", "fugu", "responses"],
+      ["ai-novelist", "spiko_ultra", "v1"],
+    ] as const)(
+      `記憶の ${name}：%s / %s / %s の Native 第1引数は従来の固定経路と一致する`,
+      async (provider, model, apiVariant) => {
+        const selection = {
+          provider,
+          model,
+          apiVariant,
+          endpointId: provider === "openai-compatible" ? "test-endpoint" : null,
+          expectedOllamaEndpoint:
+            provider === "ollama" ? "http://127.0.0.1:11434" : null,
+        };
+        const capture = async (legacy: boolean) => {
+          const request = startRequest(TURN_A);
+          // 製品の入口は広げず、検証後の Main の境界から試す。
+          if (!legacy) Object.assign(request.route, selection);
+          const authorize = vi.fn(async () => {});
+          const send = vi.fn(async (_args: unknown) =>
+            JSON.stringify(RESPONSE),
+          );
+          let id = 0;
+          const h = harness({
+            ...memoryRun(),
+            randomUUID: () =>
+              `00000000-0000-4000-8000-${String(++id).padStart(12, "0")}`,
+            getSettings: () =>
+              JSON.stringify({
+                provider: request.route.provider,
+                model: request.route.model,
+                openaiCompatibleEndpoints: [{ id: "test-endpoint" }],
+              }),
+            nativeMemoryMethods: {
+              authorMemorySettingsGet: async () =>
+                JSON.stringify({
+                  observationalMemory: true,
+                  semanticRecall: false,
+                  workingMemory: false,
+                  memoryModel: "",
+                }),
+              mastraMemoryAuthorizeSend: authorize,
+              mastraMemoryAppendAuditBatch: async () => '{"insertedCount":1}',
+              sendChatMessage: send,
+            },
+            async beforeModel(input) {
+              const role = input.memory?.summary?.[name];
+              if (!role) throw new Error("expected summary model");
+              if (legacy) {
+                await generateSummary(role, input.signal);
+                return;
+              }
+              const { createSummaryModel } =
+                await import("./mastra/agentRuntime.js");
+              await createSummaryModel(`memory_${name}`, role).doGenerate({
+                prompt: [
+                  {
+                    role: "user",
+                    content: [{ type: "text", text: "synthetic" }],
+                  },
+                ],
+                abortSignal: input.signal,
+              });
+            },
+          });
+          const { context, identity } = h.newContext();
+          completed(await h.owner.start(context, request));
+          expect(authorize).toHaveBeenCalledTimes(3);
+          expect(send).toHaveBeenCalledTimes(1);
+          const args = send.mock.calls[0]![0] as AgentWireArgs;
+          expect(args).toMatchObject({
+            callerIdentity: identity,
+            tools: [],
+            auditContext: { pathId: `memory_${name}` },
+          });
+          if (!legacy)
+            expect(authorize).toHaveBeenLastCalledWith(
+              `memory_${name}`,
+              selection,
+            );
+          return args;
+        };
+        const legacy = await capture(true);
+        expect(JSON.stringify(await capture(false))).toBe(
+          JSON.stringify({ ...legacy, ...selection }),
+        );
+      },
+    );
+  }
+
   it.each([
     "missing",
     "revoked",
