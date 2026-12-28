@@ -10,7 +10,10 @@ import {
   type AgentAdapterOwnedKey,
 } from "../main/mastra/agentWire.js";
 import { M4_READ_TOOL_NAMES } from "./agentReadToolDefinitions.js";
-import { MASTRA_UI_TOOL_NAMES } from "./mastraUiToolDefinitions.js";
+import {
+  createMastraUiToolDefinitions,
+  MASTRA_UI_TOOL_NAMES,
+} from "./mastraUiToolDefinitions.js";
 import { MASTRA_AGENT_WRITE_TOOL_NAMES } from "./mastraWriteToolDefinitions.js";
 import {
   hasMastraAgentTurnForbiddenKey,
@@ -141,6 +144,18 @@ function start(overrides: Record<string, unknown> = {}) {
   };
 }
 
+it("Agent オフの明示は true と道具なしの組だけ受ける", () => {
+  expect(parseMastraAgentTurnStartRequest(start({ agentOff: true })).ok).toBe(
+    true,
+  );
+  for (const extra of [
+    { agentOff: "true" },
+    { agentOff: true, tools: ["list_chapters"] },
+  ]) {
+    expect(parseMastraAgentTurnStartRequest(start(extra)).ok).toBe(false);
+  }
+});
+
 function question(overrides: Record<string, unknown> = {}) {
   return {
     turnId: TURN_ID,
@@ -226,6 +241,25 @@ describe("the commands and the refusal set", () => {
     expect(
       mastraAgentTurnRefusalValue("mastra_agent_turn_cancel", "gate-closed"),
     ).toEqual({ status: "refused", command: "cancel", reason: "gate-closed" });
+  });
+
+  it("閉じた図の定義を拒み、Mastra UI の全定義は従来の bytes のまま", () => {
+    const golden = readFileSync(
+      new URL(
+        "../../src/features/chat/agent/__fixtures__/legacyReadGolden/definitions.agent-tools.bytes.txt",
+        import.meta.url,
+      ),
+      "utf8",
+    );
+    const names = new Set<string>(MASTRA_UI_TOOL_NAMES);
+    const lines = golden
+      .trimEnd()
+      .split("\n")
+      .filter((line) => names.has(JSON.parse(line).name));
+    expect(
+      createMastraUiToolDefinitions().map((tool) => JSON.stringify(tool)),
+    ).toEqual(lines);
+    expect(issueOf(start({ tools: ["show_figure"] }))).toBe("tools");
   });
 
   it("supports the three providers of the adapter", () => {

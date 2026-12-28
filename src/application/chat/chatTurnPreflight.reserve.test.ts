@@ -190,6 +190,21 @@ describe("公開 Web 検索の予約量（chatTurnPreflight）", () => {
     vi.clearAllMocks();
   });
 
+  it("Ollama の送信準備ではセッションの控えを保ち、今回の道具から図を除く", async () => {
+    const route = { ...NATIVE_ROUTE, provider: "ollama" as const };
+    setPublicWebSearch(false, route);
+    const { ports } = preflightPorts(route);
+    const snapshot = ["get_scene", "show_figure"].map((name) => ({
+      name,
+      description: name,
+      inputSchema: { type: "object" as const, properties: {}, required: [] },
+    }));
+    ports.get().sessionAgentToolsSnapshot = snapshot;
+    const result = await createChatTurnPreflight(ports)({ content: "図" });
+    expect(result?.turnAgentToolsSnapshot).toEqual([snapshot[0]]);
+    expect(snapshot).toHaveLength(2);
+  });
+
   it("公開検索でない時は、予約量を足さない", async () => {
     const off = await overheadFor(false, NATIVE_ROUTE);
     const offHermes = await overheadFor(false, HERMES_ROUTE);

@@ -41,6 +41,7 @@ vi.mock("@/features/project/projectStore", () => ({
 }));
 vi.mock("@/application/project/currentProjectAuthority", () => ({
   getCurrentProjectId: () => mocks.currentProjectId,
+  subscribeCurrentProjectChange: () => () => false,
 }));
 vi.mock("@/features/timelapse/recorder", () => ({
   getRecorderSessionId: () => "session-1",

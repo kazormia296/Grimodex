@@ -20,6 +20,10 @@ import {
   type ChronicleScope,
   type ChronicleScopeKey,
 } from "./chronicleScope";
+import {
+  useChronicleTemporalInputs,
+  type ChronicleTemporalView,
+} from "./useChronicleTemporalInputs";
 
 export interface ChronicleQueryState {
   events: EventRow[];
@@ -36,6 +40,7 @@ export type ChronicleQueryStatus =
   | "error";
 
 export interface ChronicleQueryResult extends ChronicleQueryState {
+  temporal: ChronicleTemporalView;
   /** Exact owner of the displayed last-good snapshot. */
   snapshotScopeKey: ChronicleScopeKey | null;
   /**
@@ -361,9 +366,16 @@ export function useChronicleQuery({
     visibleSnapshot !== null &&
     visibleSnapshot.requestGeneration === requestGeneration &&
     matchingRequest?.status === "ready";
+  const temporal = useChronicleTemporalInputs(
+    scope,
+    enabled && isSnapshotFresh,
+    visibleSnapshot?.data.events ?? [],
+    visibleSnapshot?.data.relations ?? [],
+  );
 
   return {
     ...(visibleSnapshot?.data ?? EMPTY_STATE),
+    temporal,
     snapshotScopeKey: visibleSnapshot?.scopeKey ?? null,
     requestGeneration,
     status,
