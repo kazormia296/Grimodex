@@ -489,9 +489,12 @@ export function createAgentApprovalExchange<
     signal: AbortSignal,
     op: (version: number) => Promise<T>,
   ): Promise<T> =>
-    run.transact((version) => {
+    run.transact(async (version) => {
       if (signal.aborted) throw ABORTED;
-      return op(version);
+      const state = await op(version);
+      if (!Number.isSafeInteger(state.version) || state.version !== version + 1)
+        throw new Error("AGENT_RUN_VERSION_OR_STATUS_MISMATCH");
+      return state;
     });
 
   const policyAllowed = async (
