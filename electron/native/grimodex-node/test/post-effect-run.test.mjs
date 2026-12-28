@@ -904,7 +904,7 @@ test("abortPostEffectRun はmultiとregistryを共有し、abort勝利時はcanc
   const { server, baseUrl } = await startMockServer(async (req, res) => {
     requestCount += 1;
     await readBody(req);
-    if (requestCount === 4) fourSeen.resolve();
+    if (requestCount >= 4) fourSeen.resolve();
     await releaseResponse.promise;
     writeReviewResponse(res, `-${requestCount}`);
   });
@@ -928,7 +928,7 @@ test("abortPostEffectRun はmultiとregistryを共有し、abort勝利時はcanc
       ),
     );
     assert.equal(started.from_cache, false);
-    await withTimeout(fourSeen.promise, "abort four in-flight HTTP requests", 2000);
+    await withTimeout(fourSeen.promise, "abort four in-flight HTTP requests");
 
     await backend.abortPostEffectRun(started.run_id, "default-project");
     releaseResponse.resolve();
