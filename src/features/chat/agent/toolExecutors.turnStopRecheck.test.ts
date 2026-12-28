@@ -42,6 +42,7 @@ vi.mock("@/application/project/currentProjectAuthority", () => ({
   getCurrentProjectId: () => "project",
   getLoadedProjectId: () => "project",
   getProjectRevision: () => 0,
+  subscribeCurrentProjectChange: () => () => false,
 }));
 vi.mock("@/features/tree/treeStore", () => ({
   useTreeStore: {

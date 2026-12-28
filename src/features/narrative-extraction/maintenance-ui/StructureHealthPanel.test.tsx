@@ -25,6 +25,7 @@ vi.mock("@/application/narrative-extraction/nativeApi", () => ({
 }));
 vi.mock("@/application/project/currentProjectAuthority", () => ({
   getLoadedProjectId: loadedProjectIdMock,
+  subscribeCurrentProjectChange: () => () => false,
 }));
 vi.mock("@/application/narrative-extraction/structureHealthList", () => ({
   readStructureHealthListPage: healthListMock,
