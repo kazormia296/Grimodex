@@ -793,6 +793,10 @@ fn keep_ordinary_snippet(query: &str, title: &str, raw: &str, tags: &[String]) -
     if !raw.contains('<') {
         return true;
     }
+    // 札のある行は共有検索の可視文字で判定し、通常行の語幹一致では補わない。
+    if grimodex_db::fts::snippet_has_label(raw) {
+        return false;
+    }
     let attributes = crate::tools::snippets::snippet_mention_secrets(raw);
     if attributes.is_empty() {
         return true;
@@ -937,6 +941,7 @@ pub fn search_fts(
             project_id,
             query,
             lim,
+            false,
             false,
             Some(keep_ordinary_snippet),
         )
@@ -5377,11 +5382,37 @@ pub(crate) mod tests {
         let conn = make_simple_db();
         insert_project(&conn, "p1", "Novel");
         conn.execute_batch("CREATE VIRTUAL TABLE snippets_fts USING fts5(title, content, tags_cache, tokenize='trigram')").unwrap();
-        let cases: Vec<(String, String, String, bool)> = serde_json::from_str(include_str!(
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Cases {
+            mentions: Vec<(String, String, String, bool)>,
+            semantic_links: Vec<(String, String, bool)>,
+            semantic_links_rust: Vec<(String, String, bool)>,
+        }
+        let cases: Cases = serde_json::from_str(include_str!(
             "../../../../electron/shared/readDomain/core/snippetSearchCases.json"
         ))
         .unwrap();
-        for (label, query, visible, matches) in cases {
+        for (query, text, matches) in cases
+            .semantic_links
+            .into_iter()
+            .chain(cases.semantic_links_rust)
+        {
+            conn.execute_batch("DELETE FROM snippets; DELETE FROM snippets_fts")
+                .unwrap();
+            let body = format!(
+                r#"<p><span data-codex-semantic-link="" data-codex-entry-label="旧名札">{text}</span></p>"#
+            );
+            conn.execute(
+                "INSERT INTO snippets (id, project_id, title, content) VALUES ('link', 'p1', '題', ?1)",
+                [body],
+            )
+            .unwrap();
+            conn.execute_batch("INSERT INTO snippets_fts(rowid, title, content, tags_cache) SELECT rowid, title, content, tags_cache FROM snippets").unwrap();
+            let hits = search_fts(&conn, "p1", &query, "snippets", 50).unwrap();
+            assert_eq!(hits.len(), usize::from(matches), "{query}: {text}");
+        }
+        for (label, query, visible, matches) in cases.mentions {
             conn.execute_batch("DELETE FROM snippets; DELETE FROM snippets_fts")
                 .unwrap();
             let span = format!(
@@ -5454,6 +5485,47 @@ pub(crate) mod tests {
                     .collect::<Vec<_>>();
                 assert_eq!(ids, ["a", "b"][..limit.min(2) as usize]);
             }
+        }
+    }
+
+    #[test]
+    fn search_snippets_ignores_label_values_before_limit() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        conn.execute_batch("CREATE VIRTUAL TABLE snippets_fts USING fts5(title, content, tags_cache, tokenize='trigram')").unwrap();
+        for label in ["別人名".to_string(), "needle".repeat(20)] {
+            conn.execute_batch("DELETE FROM snippets; DELETE FROM snippets_fts")
+                .unwrap();
+            for (id, name) in [("a", "別人名"), ("b", &label)] {
+                let body = format!(r#"<p><span data-codex-entry-label="{name}">needle</span></p>"#);
+                conn.execute("INSERT INTO snippets (id, project_id, title, content) VALUES (?1, 'p1', '題', ?2)", [id, &body]).unwrap();
+            }
+            conn.execute_batch("INSERT INTO snippets_fts(rowid, title, content, tags_cache) SELECT rowid, title, content, tags_cache FROM snippets").unwrap();
+            let ids = |limit| {
+                search_fts(&conn, "p1", "needle", "snippets", limit)
+                    .unwrap()
+                    .into_iter()
+                    .map(|hit| hit.id)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(ids(50), ["a", "b"]);
+            assert_eq!(ids(1), ["a"]);
+        }
+    }
+
+    #[test]
+    fn ordinary_snippet_excludes_label_only_matches() {
+        let raw = r#"<p><span data-codex-entry-label="旧名札">文章です</span></p>"#;
+        for query in [
+            "旧名札 %",
+            "旧名札 文",
+            "旧名札 ___",
+            "旧名札",
+            "旧名",
+            "札\"",
+            "\"旧名札",
+        ] {
+            assert!(!keep_ordinary_snippet(query, "題", raw, &[]), "{query}");
         }
     }
 
