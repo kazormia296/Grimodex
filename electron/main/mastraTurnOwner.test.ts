@@ -142,6 +142,7 @@ import { AgentModelError } from "./mastra/agentModelPolicy.js";
 import { createMastraAgentTools } from "./mastra/agentToolAdapter.js";
 import { runNativeRead } from "./mastraRead/nativeCall.js";
 import { MemoryRuntimeOwner } from "./mastra/memoryRuntimeOwner.js";
+import { mastraMemoryOwnerWiring } from "./mastraMemoryOwnerWiring.js";
 import type {
   MemoryStepRead,
   NativeMemoryBackend,
@@ -2930,6 +2931,40 @@ describe("reply text progress", () => {
 });
 
 describe("start: the turn's route and result", () => {
+  it("メモリの旗が閉じていれば通常の送信と監査だけを行う", async () => {
+    const memoryCall = vi.fn(async () => {
+      throw new Error("unexpected memory call");
+    });
+    const backend = new Proxy({} as NapiBackendLike, { get: () => memoryCall });
+    const inputs: MastraAgentTurnInput[] = [];
+    const h = harness({
+      open: true,
+      ...mastraMemoryOwnerWiring({ enabled: false, open: true, backend }),
+      nativeMemoryMethods: {
+        authorMemorySettingsGet: memoryCall,
+        mastraMemoryAuthorizeSend: memoryCall,
+        mastraMemoryAppendAuditBatch: memoryCall,
+      },
+      async beforeModel(input) {
+        inputs.push(input);
+      },
+    });
+    expect(h.owner.withObservationClear).toBeUndefined();
+    completed(
+      await h.owner.start(h.newContext().context, startRequest(TURN_A)),
+    );
+    expect(inputs.map((input) => input.memory)).toStrictEqual([undefined]);
+    expect(memoryCall).not.toHaveBeenCalled();
+    expect(h.sends).toHaveLength(1);
+    expect(h.types()).toEqual([
+      "execution.started",
+      "request.prepared",
+      "request.dispatched",
+      "response.completed",
+      "execution.succeeded",
+    ]);
+  });
+
   it("runs one turn: audit rows in order, the raw response and Main's execution ID come back, settings and key are resolved for the send", async () => {
     const h = harness();
     const { context, identity } = h.newContext();

@@ -15,7 +15,7 @@
  * 検証範囲: 「本番プロンプト × 実モデル応答 × 本番パーサ」。本番の Tauri→Rust
  * トランスポート (send_chat_message の provider routing / usage 台帳) は範囲外。
  */
-import { describe, it, expect, vi } from "vitest";
+import { beforeAll, describe, it, expect, vi } from "vitest";
 
 // aiLiveHarness 経由で agentLoop→contextBuilder を読むため WASM tokenizer を避ける。
 vi.mock("@/features/chat/contextBuilder", () => ({
@@ -23,7 +23,11 @@ vi.mock("@/features/chat/contextBuilder", () => ({
   countTokens: (s: string) => (s ? s.length : 0),
 }));
 
-import { getPromptCatalog } from "@/prompts/index";
+import {
+  ensurePromptsForLanguage,
+  getPromptCatalog,
+  type PromptCatalog,
+} from "@/prompts/index";
 import {
   liveApiKey,
   liveModel,
@@ -34,7 +38,11 @@ import { candidateKey } from "./codexCandidates";
 
 const KEY = liveApiKey();
 const LIVE_TIMEOUT = 120_000;
-const cat = getPromptCatalog("ja");
+let cat: PromptCatalog;
+beforeAll(async () => {
+  await ensurePromptsForLanguage("ja");
+  cat = getPromptCatalog("ja");
+});
 
 // 明白な文脈の評価用フィクスチャ。人物/場所/物 と「既存エントリの別名」を1件ずつ。
 const CANDIDATES = [
