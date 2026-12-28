@@ -420,10 +420,152 @@ it("定義の作成は項目の行がなくても表示中の一覧に届く", a
   expect(textEditor(neighborId).getText()).toBe(original);
 });
 
+const notifyEntry = () =>
+  deliverChange("codex", "entry.update", "codex_entry", entry.id);
+const notifyDefinition = () =>
+  deliverChange("codex", "detail.definition.update", "detail", fieldId);
+
+function renameField() {
+  db.prepare(
+    "UPDATE codex_detail_definitions SET name = '話し方', version = version + 1 WHERE id = ?",
+  ).run(fieldId);
+}
+
+it("外の通知で隣の値だけが変わっても入力を残し、帯を出さず保存する", async () => {
+  seedField(neighborId, "服装", 1);
+  await mountDetails();
+  typeDetail(local);
+  externalDetailWrite(remote, neighborId);
+  await notifyEntry();
+  expect(banner()).toBeNull();
+  expect(textEditor().getText()).toBe(local);
+  expect(textEditor(neighborId).getText()).toBe(remote);
+  await elapse();
+  expect(savedDetail()?.value).toBe(doc(local));
+  expect(savedDetail(neighborId)?.value).toBe(doc(remote));
+});
+
+it("項目の改名が波及しても値の変わらない欄は止めない", async () => {
+  await mountDetails();
+  typeDetail(local);
+  await deliverChange(
+    "codex",
+    "codex.renamePropagate",
+    "codex_entry",
+    entry.id,
+  );
+  expect(banner()).toBeNull();
+  await elapse();
+  expect(savedDetail()?.value).toBe(doc(local));
+});
+
+it("外の通知で編集中の欄の名前だけが変われば帯を出さず、進んだ版で保存する", async () => {
+  await mountDetails();
+  typeDetail(local);
+  renameField();
+  externalDetailWrite(original);
+  await notifyDefinition();
+  expect(screen.getByText("話し方")).toBeInTheDocument();
+  expect(banner()).toBeNull();
+  expect(textEditor().getText()).toBe(local);
+  await elapse();
+  expect(mutate.mock.calls.map(([p]) => p.baseVersion)).toEqual([2]);
+  expect(savedDetail()?.value).toBe(doc(local));
+});
+
+it("帯のある欄自身の改名を反映し、一度の保持の後に帯を残さない", async () => {
+  await mountDetails();
+  await createConflict();
+  const existing = banner();
+  renameField();
+  await notifyDefinition();
+  expect(screen.getByText("話し方")).toBeInTheDocument();
+  expect(textEditor().getText()).toBe(local);
+  expect(banner()).toBe(existing);
+  await expectKeepSaved();
+});
+
+it("外の通知で編集中の値が変われば保存を止め、一度の保持で書く", async () => {
+  await mountDetails();
+  typeDetail(local);
+  externalDetailWrite(remote);
+  await notifyEntry();
+  expect(banner()).toBeInTheDocument();
+  await elapse();
+  expect(mutate).not.toHaveBeenCalled();
+  await expectKeepSaved();
+});
+
+it("外の通知で値は同じでも型が変われば元の入力と帯を残す", async () => {
+  await mountDetails();
+  typeDetail(local);
+  db.exec("UPDATE codex_detail_definitions SET field_type = 'dropdown'");
+  await notifyDefinition();
+  expect(banner()).toBeInTheDocument();
+  expect(textEditor().getText()).toBe(local);
+  await elapse();
+  expect(mutate).not.toHaveBeenCalled();
+});
+
+it("外の通知で初回入力中の項目が消えれば保存を止める", async () => {
+  deleteDetail();
+  await mountDetails("");
+  typeDetail(local);
+  db.exec("DELETE FROM codex_entries");
+  await deliverChange("codex", "entry.delete", "codex_entry", entry.id);
+  expect(banner()).toBeInTheDocument();
+  await elapse();
+  expect(mutate).not.toHaveBeenCalled();
+});
+
+it("外の通知で値を読めなければ帯を出し、入力を残す", async () => {
+  await mountDetails();
+  typeDetail(local);
+  read.mockImplementation(async (sql, params) => {
+    if (sql.includes("codex_detail_values")) throw new Error("読み取り失敗");
+    return readRows(sql, params);
+  });
+  await notifyEntry();
+  expect(banner()).toBeInTheDocument();
+  expect(textEditor().getText()).toBe(local);
+  await elapse();
+  expect(mutate).not.toHaveBeenCalled();
+});
+
+it("外の通知の比較中は保存せず、次の通知の後に返った古い値は捨てる", async () => {
+  await mountDetails();
+  typeDetail(local);
+  const gate = deferred();
+  let delayed = false;
+  read.mockImplementation(async (sql, params) => {
+    const result = readRows(sql, params);
+    if (sql.includes("codex_detail_values")) {
+      delayed = true;
+      await gate.promise;
+    }
+    return result;
+  });
+  await notifyEntry();
+  expect(delayed).toBe(true);
+  expect(banner()).toBeNull();
+  await elapse();
+  expect(mutate).not.toHaveBeenCalled();
+  read.mockReset();
+  externalDetailWrite(remote);
+  await notifyEntry();
+  expect(banner()).toBeInTheDocument();
+  await act(async () => gate.resolve());
+  await elapse();
+  expect(mutate).not.toHaveBeenCalled();
+  expect(banner()).toBeInTheDocument();
+  await expectKeepSaved();
+});
+
 it("項目の行で定義を再読し、入力を残したまま未編集の欄を更新する", async () => {
   seedField(neighborId, "服装", 1);
   await mountDetails();
   typeDetail(local);
+  externalDetailWrite(remote);
   externalDetailWrite(remote, neighborId);
   db.prepare("UPDATE codex_detail_definitions SET name = ? WHERE id = ?").run(
     "服装の変更",

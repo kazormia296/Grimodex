@@ -1,3 +1,4 @@
+import type { CodexDetailDefinition } from "../detailApi";
 import { getPhase, listDetailOverridesByPhase } from "../phaseApi";
 import { PhaseVersionConflictError } from "../phaseOcc";
 import { usePhaseStore } from "../phaseStore";
@@ -6,10 +7,11 @@ import { useDetailRowSave } from "./useDetailValueSave";
 export function usePhaseOverrideSave(
   entryId: string,
   phaseId: string,
-  definitionId: string,
+  definition: CodexDetailDefinition,
   initialValue: string | null | undefined,
   initialVersion: number,
 ) {
+  const definitionId = definition.id;
   const refreshStore = () =>
     usePhaseStore
       .getState()
@@ -26,6 +28,8 @@ export function usePhaseOverrideSave(
   };
 
   return useDetailRowSave({
+    entryId,
+    definition,
     id: `detail-override:${phaseId}:${definitionId}`,
     detachedKey: `codex:${entryId}:override:${phaseId}:${definitionId}`,
     opType: "phase.aggregate",
@@ -36,6 +40,8 @@ export function usePhaseOverrideSave(
     },
     followInitial: true,
     retryOnKeep: false,
+    // 比較で一覧を差し替えると、削除された段階の下書きまで外れてしまう。
+    readForComparison: readDb,
     read: async () => {
       await refreshStore();
       return readDb();

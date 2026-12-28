@@ -11,9 +11,9 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import {
   externalDocumentStateKey,
-  registerExternalWriteTarget,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
+import { registerDetailTarget } from "@/features/concurrency/externalWriteFeedRead";
 import { useDetailDraftConflict } from "@/features/concurrency/useDetailDraftConflict";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
 import {
@@ -21,7 +21,9 @@ import {
   useDetachedDraft,
 } from "@/hooks/detachedDrafts";
 import { AlreadyNotifiedSaveError, useAutoSave } from "@/hooks/useAutoSave";
+import { getCodexEntry } from "../api";
 import {
+  getDefinition,
   listValuesByEntry,
   upsertValue,
   type CodexDetailDefinition,
@@ -82,6 +84,8 @@ export function useDetailValueSave({
 }: DetailValueFieldProps) {
   const definitionId = definition.id;
   return useDetailRowSave({
+    entryId,
+    definition,
     id: `detail-value:${entryId}:${definitionId}`,
     detachedKey: `codex:${entryId}:detail:${definitionId}`,
     opType: "detail.value.upsert",
@@ -107,11 +111,14 @@ export function useDetailValueSave({
 }
 
 interface DetailRowSaveOptions {
+  entryId: string;
+  definition: CodexDetailDefinition;
   id: string;
   detachedKey: string;
   opType: string;
   initial: DetailValueBase;
   read: () => Promise<DetailValueBase>;
+  readForComparison?: () => Promise<DetailValueBase>;
   write: (
     value: string,
     version: number | null,
@@ -126,11 +133,14 @@ interface DetailRowSaveOptions {
 }
 
 export function useDetailRowSave({
+  entryId,
+  definition,
   id,
   detachedKey,
   opType,
   initial,
   read,
+  readForComparison = read,
   write,
   isConflict,
   normalize,
@@ -157,6 +167,7 @@ export function useDetailRowSave({
   >(initial);
   const editGeneration = useRef(0);
   const retired = useRef(false);
+  const comparing = useRef<symbol | null>(null);
 
   const show = (next: string) => {
     valueRef.current = next;
@@ -236,13 +247,53 @@ export function useDetailRowSave({
     },
   );
   const { schedule, flush, pause, resume, cancel, status } = autoSave;
-  useLayoutEffect(
-    () =>
-      draftKey
-        ? registerExternalWriteTarget(draftKey, () => status() !== "clean")
-        : undefined,
-    [draftKey, status],
-  );
+  const compare = useEffectEvent(async () => {
+    // 既に帯がある欄の見た値は「保持」で再確認するまで進めない。
+    if (conflicted || baseRef.current.conflicted) return;
+    const request = Symbol();
+    comparing.current = request;
+    pause();
+    const [entry, current, latest] = await Promise.all([
+      getCodexEntry(definition.projectId, entryId),
+      getDefinition(definition.id),
+      readForComparison(),
+    ]).catch(() => [] as const);
+    if (comparing.current !== request || retired.current) return;
+    comparing.current = null;
+    const base = baseRef.current;
+    if (base.conflicted) return;
+    if (
+      !entry ||
+      current?.fieldType !== definition.fieldType ||
+      current.typeSlug !== definition.typeSlug ||
+      current.projectId !== definition.projectId ||
+      !latest ||
+      !!latest.missing !== !!base.missing ||
+      normalize(latest.value) !== normalize(base.value)
+    ) {
+      rememberSeenValue(latest ?? null);
+      pauseForConflict();
+      return;
+    }
+    baseRef.current = latest;
+    resume();
+  });
+  useLayoutEffect(() => {
+    if (!draftKey) return;
+    const close = registerDetailTarget({
+      key: draftKey,
+      entryId,
+      dirty: () => status() !== "clean",
+      compare: () => void compare(),
+    });
+    return () => {
+      if (comparing.current) {
+        comparing.current = null;
+        baseRef.current = { ...baseRef.current, conflicted: true };
+      }
+      close();
+    };
+  }, [draftKey, entryId, status]);
 
   const seenReload = useRef(reloadNonce);
   const reloadClean = useEffectEvent(async (current: () => boolean) => {
@@ -283,7 +334,8 @@ export function useDetailRowSave({
   }, [followInitial, incoming, version, missing, status]);
 
   useEffect(() => {
-    if (conflicted || baseRef.current.conflicted) pause();
+    if (conflicted) comparing.current = null;
+    if (conflicted || baseRef.current.conflicted || comparing.current) pause();
     else resume();
   }, [conflicted, pause, resume]);
 

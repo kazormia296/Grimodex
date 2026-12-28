@@ -23,6 +23,8 @@ import {
   codexPhaseDetailOverrides,
   codexTypes,
 } from "@/db/schema";
+import { registerExternalWriteProjectors } from "@/application/externalWrites/externalWriteProjectors";
+import { processExternalEventsForTest } from "@/features/concurrency/externalWriteFeed";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
@@ -44,6 +46,10 @@ import { usePhaseStore } from "../phaseStore";
 import { DetailsSection } from "./DetailsSection";
 import { DetailsTab } from "./DetailsTab";
 import * as detailValueSave from "./useDetailValueSave";
+
+vi.mock("@/features/concurrency/externalWriteCodexFanOut", () => ({
+  fanOutCodexChanges: vi.fn(),
+}));
 
 const sqlite = process.getBuiltinModule("node:sqlite");
 const entry = {
@@ -289,6 +295,140 @@ const expectedSaveFailure = expect.objectContaining({
   failures: expect.arrayContaining([
     expect.objectContaining({ stage: "autosave" }),
   ]),
+});
+
+function notify(
+  opType = "phase.update",
+  entityType = "phase",
+  entityId = phaseId,
+) {
+  registerExternalWriteProjectors({
+    reloadForeshadows: vi.fn(),
+    bumpChronicleRevision: vi.fn(),
+    reloadPlotThreads: vi.fn(),
+    reloadLabels: vi.fn(),
+    reloadProjects: vi.fn(),
+  });
+  return act(() =>
+    processExternalEventsForTest(
+      [
+        {
+          id: 1,
+          sequence: 1,
+          timestamp: 1,
+          projectId: entry.projectId,
+          sessionId: "other",
+          eventUid: opType,
+          domain: "codex",
+          opType,
+          entityType,
+          entityId,
+          sceneId: null,
+          payload: "{}",
+          prevHash: "0",
+          hash: "1",
+        },
+      ],
+      entry.projectId,
+    ),
+  );
+}
+
+it("段階の通知で隣だけ変われば上書きの入力を残し、新しい版で一度だけ保存する", async () => {
+  seedNeighbor();
+  await mountDetails();
+  typeValue();
+  externalWrite(remote, neighborId);
+  await notify();
+  expect(input()).toHaveValue(local);
+  expect(banner()).toBeNull();
+  await blur();
+  expect(mutate.mock.calls.map(([p]) => p.baseVersion)).toEqual([2]);
+  expect(savedValue()).toBe(local);
+  expect(savedValue(neighborId)).toBe(remote);
+});
+
+it("段階の通知で編集中の上書きだけに帯を出し、一度の保持で保存する", async () => {
+  await mountDetails();
+  typeValue();
+  externalWrite();
+  await notify("phase.update", "phase", otherPhase);
+  expect(banner()).toBeNull();
+  await notify();
+  expect(banner()).toBeInTheDocument();
+  await blur();
+  expect(mutate).not.toHaveBeenCalled();
+  await choose("keep");
+  expect(savedValue()).toBe(local);
+  expect(banner()).toBeNull();
+});
+
+it("定義の通知で上書きの名前だけ変われば帯を出さずに表示を更新する", async () => {
+  await mountDetails();
+  typeValue();
+  db.exec("UPDATE codex_detail_definitions SET name = '話し方'");
+  await notify("detail.definition.update", "detail", fieldId);
+  expect(screen.getByText("話し方")).toBeInTheDocument();
+  expect(input()).toHaveValue(local);
+  expect(banner()).toBeNull();
+  await blur();
+  expect(savedValue()).toBe(local);
+});
+
+it("段階の通知で上書きが消えれば入力と帯を残す", async () => {
+  await mountDetails();
+  typeValue();
+  db.exec("DELETE FROM codex_phase_detail_overrides");
+  bumpVersion();
+  await notify();
+  expect(input()).toHaveValue(local);
+  expect(banner()).toBeInTheDocument();
+  await blur();
+  expect(mutate).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["phase.delete", "phase", phaseId, "codex_entry_phases"],
+  ["entry.delete", "codex_entry", entry.id, "codex_entries"],
+])("%s で上書きの親が消えたら入力と帯を残す", async (op, kind, id, table) => {
+  await mountDetails();
+  typeValue();
+  db.exec(`DELETE FROM ${table}`);
+  await notify(op, kind, id);
+  expect(input()).toHaveValue(local);
+  expect(banner()).toBeInTheDocument();
+  await blur();
+  expect(mutate).not.toHaveBeenCalled();
+});
+
+it("上書きの比較中の blur は保存せず、新しい通知と前後した古い変更は採用しない", async () => {
+  await mountDetails();
+  typeValue();
+  externalWrite();
+  const list = phaseApi.listDetailOverridesByPhase;
+  let finish!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const delayed = vi
+    .spyOn(phaseApi, "listDetailOverridesByPhase")
+    .mockImplementationOnce(async (id) => {
+      const result = await list(id);
+      await gate;
+      return result;
+    });
+  await notify();
+  expect(delayed).toHaveBeenCalledWith(phaseId);
+  await blur();
+  expect(mutate).not.toHaveBeenCalled();
+  expect(banner()).toBeNull();
+  externalWrite(original);
+  await notify();
+  await act(async () => finish());
+  expect(banner()).toBeNull();
+  await blur();
+  expect(mutate.mock.calls.map(([p]) => p.baseVersion)).toEqual([3]);
+  expect(savedValue()).toBe(local);
 });
 
 it("033-1: 版が土台と同じでも対象欄の DB の値が変わっていれば書かない", async () => {

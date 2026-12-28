@@ -32,7 +32,10 @@ import { usePhaseOverrideSave } from "./usePhaseOverrideSave";
 import { FormFieldSkeletonList } from "@/components/ui/skeleton-patterns";
 import { useProjectStore } from "@/features/project/projectStore";
 import { subscribeExternalWrites } from "@/features/concurrency/externalWriteListReloads";
-import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import {
+  openExternalWriteTargets,
+  useExternalWriteStore,
+} from "@/features/concurrency/externalWriteStore";
 
 import {
   useDetailValueSave,
@@ -227,7 +230,7 @@ function PhaseOverrideEditor({
     usePhaseOverrideSave(
       entryId,
       activePhase.id,
-      definition.id,
+      definition,
       overrideValue,
       activePhase.version,
     );
@@ -498,9 +501,12 @@ function EntryDetailsSection({
   const conflicts = useExternalWriteStore((s) => s.conflicts);
   const phaseId = activePhase?.id;
   useLayoutEffect(() => {
-    // 削除・型変更で帯の所有者を外さない。解決した欄から最新の定義に戻す。
+    // 比較が終わる前に定義の再読が済んでも、削除・型変更で下書きの所有者を外さない。
+    const drafts = [...openExternalWriteTargets()]
+      .filter(({ dirty }) => dirty)
+      .map(({ key }) => ({ documentKey: key }));
     setDefinitions((previous) => {
-      if (!conflicts.length) return loaded;
+      if (!drafts.length) return loaded;
       const next = new Map(loaded.map((def) => [def.id, def]));
       for (const def of previous) {
         const current = next.get(def.id);
@@ -510,8 +516,10 @@ function EntryDetailsSection({
             current.fieldConfig === def.fieldConfig)
         )
           continue;
+        const owners =
+          current?.fieldType === def.fieldType ? conflicts : drafts;
         if (
-          conflicts.some(
+          owners.some(
             ({ documentKey: key }) =>
               key?.kind === "codex" &&
               key.draftOnly &&

@@ -7,7 +7,10 @@ import {
 import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
-import { useExternalWriteStore } from "./externalWriteStore";
+import {
+  registerExternalWriteTarget,
+  useExternalWriteStore,
+} from "./externalWriteStore";
 import { setUnseenWriteDelivery } from "./keepConflictHold";
 import { and, asc, eq, gt, ne } from "drizzle-orm";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -170,6 +173,29 @@ export function isSceneRestore(row: ExternalRowTarget) {
   return row.domain === "revision" && row.opType === "content.restore";
 }
 
+interface DetailTarget {
+  entryId: string;
+  key: DocumentKey;
+  dirty: () => boolean;
+  compare: () => void;
+}
+
+// 分割表示では同じ鍵でも、編集中の各欄がそれぞれの土台を持つ。
+const detailTargets = new Map<string, Set<DetailTarget>>();
+
+export function registerDetailTarget(target: DetailTarget) {
+  const close = registerExternalWriteTarget(target.key, target.dirty);
+  const id = target.key.id;
+  const fields = detailTargets.get(id) ?? new Set<DetailTarget>();
+  fields.add(target);
+  detailTargets.set(id, fields);
+  return () => {
+    fields.delete(target);
+    if (!fields.size) detailTargets.delete(id);
+    close();
+  };
+}
+
 function changesDetailDefinition(row: ExternalRowTarget) {
   return (
     row.domain === "codex" &&
@@ -211,6 +237,21 @@ export function mayRewriteDocument(
           document.id.endsWith(`:${row.entityId}`)
         );
       }
+      if (document.draftOnly && document.id.startsWith("detail-override:")) {
+        if (row.entityType === "phase")
+          return (
+            dirty &&
+            !!row.entityId &&
+            document.id.startsWith(`detail-override:${row.entityId}:`)
+          );
+        return (
+          dirty &&
+          row.entityType === "codex_entry" &&
+          [...(detailTargets.get(document.id) ?? [])].some(
+            ({ entryId }) => entryId === row.entityId,
+          )
+        );
+      }
       return (
         row.entityType === "codex_entry" &&
         (row.entityId === document.id ||
@@ -239,6 +280,22 @@ export function notifyEditorDocument(
     state.dirtyDocumentIds.has(documentKey.id);
   const extStore = useExternalWriteStore.getState();
   if (dirty || hold) {
+    if (
+      documentKey.kind === "codex" &&
+      documentKey.draftOnly &&
+      event.domain === "codex" &&
+      // 既存の帯には「保持」中の再通知も従来どおり届ける。
+      !extStore.conflicts.some(
+        ({ documentKey: key }) =>
+          key && encodeDocumentKey(key) === encodeDocumentKey(documentKey),
+      )
+    ) {
+      const fields = [...(detailTargets.get(documentKey.id) ?? [])].filter(
+        (target) => target.dirty(),
+      );
+      for (const field of fields) field.compare();
+      if (fields.length) return;
+    }
     extStore.pushConflict({
       documentKey,
       sceneId: documentKey.id,
