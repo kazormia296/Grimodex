@@ -147,12 +147,19 @@ fn close_protocol_output(output: LineWriter<File>) {
 fn main() -> std::process::ExitCode {
     #[cfg(target_os = "linux")]
     {
-        let limit = libc::rlimit {
+        let mut current = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
         };
-        // SAFETY: setrlimit reads the initialized limit only during this call.
-        if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) } != 0 {
+        // Linux skips piped core dumps at 1, not 0. Never raise a zero hard limit.
+        let limit = libc::rlimit {
+            rlim_cur: 1,
+            rlim_max: 1,
+        };
+        // SAFETY: both calls borrow valid local rlimit storage only for the call.
+        if unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut current) } != 0
+            || (current.rlim_max != 0 && unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) } != 0)
+        {
             let _ = std::io::stderr().write_all(b"NIR1_C_QUERY_STARTUP_RLIMIT_CORE\n");
             return std::process::ExitCode::FAILURE;
         }
