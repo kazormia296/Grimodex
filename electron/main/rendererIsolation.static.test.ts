@@ -877,7 +877,23 @@ describe("DA-2: spellchecker、grant を伴わない activation、gate の entry
       "./agentReadToolDefinitions.js",
       "./mastraUiToolDefinitions.js",
       "./agentSettingCatalog.js",
+      "./chatFigure.js",
+      "./chatFigureTool.js",
     ]);
+    // The figure modules stay self-contained: they import only each other.
+    for (const [name, allowed] of [
+      ["chatFigure", []],
+      ["chatFigureAvailability", []],
+      ["chatFigureTool", ["./chatFigureAvailability.js", "./chatFigure.js"]],
+    ] as const) {
+      const source = stripComments(
+        readFileSync(path.join(REPO, `electron/shared/${name}.ts`), "utf8"),
+      );
+      expect(
+        [...source.matchAll(/\bfrom\s+["']([^"']+)["']/g)].map((m) => m[1]),
+      ).toEqual(allowed);
+      expect(source).not.toMatch(/\bimport\s*\(|\brequire\s*\(/);
+    }
     const toolNames = stripComments(
       readFileSync(
         path.join(REPO, "electron/shared/agentReadToolDefinitions.ts"),
