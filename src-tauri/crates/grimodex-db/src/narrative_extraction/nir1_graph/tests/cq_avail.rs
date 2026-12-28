@@ -5,6 +5,7 @@
 use super::*;
 use crate::narrative_extraction::nir1_capacity::project_read_probe;
 use crate::narrative_extraction::nir1_entity_relation::Nir1ProjectReads;
+use crate::narrative_extraction::project_scope_authority::registered_scope::with_copy_fault;
 use crate::narrative_extraction::scene_scope::{
     read_narrative_scene_scope, update_narrative_scene_scope, NarrativeSceneScopeUpdatePayload,
     NarrativeSceneScopeUpdateV1,
@@ -1423,18 +1424,12 @@ fn project_reads_of(
     Ok((revisions, counts))
 }
 
-// The test seam takes the Scope authority from the registration's copy, so
-// the query reads none of it again. The product query has no such copy and
-// reads it (`a_registered_query_reads_the_project_authority_without_the_copy`).
-#[cfg(feature = "nir1-c-query-test-seam")]
+// A worker with a registered copy reads only the query-specific state.
 #[test]
 fn a_registered_query_reads_no_project_authority() -> Result<()> {
     use project_read_probe::Read;
     let novel = novel_fixture(10, 5, ReviewMode::Scene)?;
-    let (revisions, reads) =
-        crate::narrative_extraction::nir1_graph::with_query_reads_from_registered_scope(|| {
-            project_reads_of(&novel.fixture, "m1", false)
-        })?;
+    let (revisions, reads) = project_reads_of(&novel.fixture, "m1", false)?;
     assert!(revisions >= 8);
     assert_eq!(
         reads,
@@ -1447,11 +1442,19 @@ fn a_registered_query_reads_no_project_authority() -> Result<()> {
     Ok(())
 }
 
+fn reads_without_copy(
+    fixture: &Fixture,
+    seed: &str,
+    unshared: bool,
+) -> Result<(usize, BTreeMap<project_read_probe::Read, usize>)> {
+    with_copy_fault("arena", || project_reads_of(fixture, seed, unshared))
+}
+
 #[test]
 fn a_registered_query_reads_the_project_authority_without_the_copy() -> Result<()> {
     use project_read_probe::Read;
     let novel = novel_fixture(10, 5, ReviewMode::Scene)?;
-    let (revisions, reads) = project_reads_of(&novel.fixture, "m1", false)?;
+    let (revisions, reads) = reads_without_copy(&novel.fixture, "m1", false)?;
     assert!(revisions >= 8);
     assert_eq!(reads[&Read::AuthorityTree], 1);
     assert_eq!(reads[&Read::ScopeExtension], 1);
@@ -1460,7 +1463,7 @@ fn a_registered_query_reads_the_project_authority_without_the_copy() -> Result<(
     Ok(())
 }
 
-// Each project-level read is made once however many Revisions the query
+// Without a copy each project-level read is made once however many Revisions the query
 // evaluates, and the registry, the one read whose charge multiplier is a count
 // of statements, is charged as many times as it is made
 // (`SHARED_REGISTRY_READS`). This counts statements, not rows: the rows a
@@ -1474,8 +1477,8 @@ fn project_level_reads_are_made_once_and_charged_as_made() -> Result<()> {
     use project_read_probe::Read;
     let novel = novel_fixture(10, 5, ReviewMode::Scene)?;
     // m5 meets 2 Revisions, m1 meets 8.
-    let (few, few_reads) = project_reads_of(&novel.fixture, "m5", false)?;
-    let (many, many_reads) = project_reads_of(&novel.fixture, "m1", false)?;
+    let (few, few_reads) = reads_without_copy(&novel.fixture, "m5", false)?;
+    let (many, many_reads) = reads_without_copy(&novel.fixture, "m1", false)?;
     assert!(
         few >= 2 && many >= 8 && many > few,
         "{few} and {many} Revisions"
@@ -1499,7 +1502,7 @@ fn project_level_reads_are_made_once_and_charged_as_made() -> Result<()> {
     );
 
     // The control: reading per Revision repeats every one of them.
-    let (many_own, own_reads) = project_reads_of(&novel.fixture, "m1", true)?;
+    let (many_own, own_reads) = reads_without_copy(&novel.fixture, "m1", true)?;
     assert_eq!(many_own, many);
     for read in [
         Read::AuthorityTree,
@@ -1539,7 +1542,7 @@ fn a_query_loads_the_scene_bindings_in_one_statement() -> Result<()> {
         conn.execute_batch("PRAGMA query_only=OFF")?;
         Ok(())
     })?;
-    let mut reader = novel.fixture.worker_reader()?;
+    let mut reader = with_copy_fault("arena", || novel.fixture.worker_reader())?;
     let reads = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
     let sink = Arc::clone(&reads);
     novel.fixture.authority.db().with_conn_mut(|conn| {
