@@ -90,10 +90,12 @@ it("keeps the runner directory unconnected to product files", () => {
           scan(file);
       } else if (
         /\.(?:ts|tsx|mts|cts)$/.test(file) &&
-        !/\.(?:test|spec|stories)\.tsx?$|\.d\.ts$/.test(file) &&
-        referencesRunner(fs.readFileSync(file, "utf8"), file)
+        !/\.(?:test|spec|stories)\.tsx?$|\.d\.ts$/.test(file)
       ) {
-        references.push(path.relative(repoRoot, file));
+        // 解析は、場所の名前（kouetsu）を含む file だけに行う。指す先の path は名前を必ず含む。
+        const source = fs.readFileSync(file, "utf8");
+        if (source.includes("kouetsu") && referencesRunner(source, file))
+          references.push(path.relative(repoRoot, file));
       }
     }
   }
