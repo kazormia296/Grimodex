@@ -318,5 +318,13 @@ export function parseAgentApprovalGetResult(
 export function parseAgentApprovalChangedEvent(
   value: unknown,
 ): AgentApprovalChangedEvent | null {
-  return parseInteractionScope(value);
+  const fields = readRequiredFields(value, [
+    ...INTERACTION_KEYS,
+    "conversationId",
+  ]);
+  if (!fields) return parseInteractionScope(value);
+  const { projectId, interactionId, conversationId } = fields;
+  return isId(projectId) && isId(interactionId) && isId(conversationId)
+    ? { projectId, interactionId, conversationId }
+    : null;
 }
