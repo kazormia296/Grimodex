@@ -1,3 +1,4 @@
+import { toolsForChatRoute } from "@/../electron/shared/chatFigureTool";
 import {
   captureChatContextPreparationSnapshot,
   type ChatContextPreparationSnapshot,
@@ -375,11 +376,11 @@ export function createChatTurnPreflight(
           set({ cacheInvalidatedReason: null });
         }
         const existingAgentToolsSnapshot = get().sessionAgentToolsSnapshot;
-        const turnAgentToolsSnapshot = existingAgentToolsSnapshot
+        const sessionTools = existingAgentToolsSnapshot
           ? structuredClone(existingAgentToolsSnapshot)
           : runtime.snapshotAgentTools();
         if (!existingAgentToolsSnapshot) {
-          set({ sessionAgentToolsSnapshot: turnAgentToolsSnapshot });
+          set({ sessionAgentToolsSnapshot: sessionTools });
         }
         set({ _lastCachedModel: chatModelEarly });
 
@@ -443,6 +444,10 @@ export function createChatTurnPreflight(
           useAgentPath,
           publicWebSearchPath,
         } = turnPolicy;
+        const turnAgentToolsSnapshot = toolsForChatRoute(
+          sessionTools,
+          turnRoute,
+        );
         if (
           resolvedChatTurnRouteAuthorityKey(turnRoute) !==
           preflightRouteAuthorityKey
