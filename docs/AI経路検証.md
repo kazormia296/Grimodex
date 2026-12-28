@@ -128,6 +128,8 @@ usage 台帳 / session_id routing）ではない。
 | **④ CLI/Codex runtime**                           | claude/codex/opencode・Codex App Server・pre-turn fallback                                      | transport audit contract ＋実機 smoke（実モデル品質は stub）           |
 | **➖ 埋め込み/検索**                              | semantic index/search / semantic reranker / fts_search                                          | 生成品質は n/a・推論監査は必須（FTS5 のみ audit n/a）                  |
 
+単発と renderer 所有の逐次経路は、門を開けた起動で Electron main の Mastra Agent 経由から同じ Native transport を呼ぶ。監査の書き手は renderer のまま。各 surface の経路は `aiPathRegistry.ts` の note に明記し、完全性メタテストで確認する。
+
 ## Gate B2との認証境界
 
 Gate B2 Contract v8 はcredential-free Engineering Certificationであり、GitHub Actionsから

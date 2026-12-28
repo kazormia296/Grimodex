@@ -325,6 +325,25 @@ describe("AI path registry — completeness", () => {
     }
   });
 
+  it("1往復の登録に門を開けた起動の経路を記す", () => {
+    const routedPaths = AI_PATHS.filter(
+      (path) =>
+        [
+          "send_chat_message",
+          "send_chat_message_stream",
+          "send_inline_ai_stream",
+        ].includes(path.transport) &&
+        (path.auditOwner === "renderer-single-shot" ||
+          path.auditOwner === "renderer-stream"),
+    );
+    expect(routedPaths.length).toBeGreaterThan(0);
+    for (const path of routedPaths) {
+      expect(path.note, path.id).toContain(
+        "門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
+      );
+    }
+  });
+
   it("full/partial-observable renderer経路は実production callsiteに結線される", () => {
     const callsitePathIds = new Set(
       AI_AUDIT_RENDERER_CALLSITES.map((callsite) => callsite.pathId),
