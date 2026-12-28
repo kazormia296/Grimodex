@@ -147,7 +147,11 @@ export interface MastraAgentTurnInput {
     readonly projectId: string;
     readonly chatSessionId: string;
     readonly getSaveRun?: () => { runId: string; turnId: string } | undefined;
-    readonly durableRun?: { readonly runId: string; readonly turnId: string };
+    readonly durableRun?: {
+      readonly runId: string;
+      readonly turnId: string;
+      readonly assistantMessageId: string;
+    };
     readonly isLimitResponse?: () => boolean;
     readonly authorWorkingMemoryEnabled?: boolean;
     readonly summary?: {
@@ -582,10 +586,12 @@ function createRuntime(
         createDurableMemorySteps(
           memory.backend,
           {
-            ...memory.durableRun,
+            runId: memory.durableRun.runId,
+            turnId: memory.durableRun.turnId,
             projectId: memory.projectId,
             chatSessionId: memory.chatSessionId,
           },
+          memory.durableRun.assistantMessageId,
           input.signal,
           providerIdsBySdkId,
         );
@@ -663,6 +669,7 @@ function createRuntime(
               onToolStart: input.onToolStart,
               onToolResult: input.onToolResult,
               onSourceBasis: steps?.recordSource,
+              fillToolStep: steps?.fill,
             })
           : undefined;
       const { model } = createAgentLanguageModel({
@@ -680,12 +687,8 @@ function createRuntime(
             }
           : input.assertSendAllowed,
         isLimitResponse: memory?.isLimitResponse,
-        observeResponse: steps
-          ? (response) => {
-              steps.observeResponse(response);
-              input.observeResponse?.(response);
-            }
-          : input.observeResponse,
+        openToolStep: steps?.open,
+        observeResponse: input.observeResponse,
       });
       let messages = input.messages;
       if (input.memory) {

@@ -920,6 +920,7 @@ export interface CreateAgentLanguageModelOptions<H extends AgentAuditHandle> {
   readonly assertSendAllowed?: AgentSendGuard;
   readonly isLimitResponse?: () => boolean;
   readonly observeResponse?: AgentObserveResponse;
+  readonly openToolStep?: (blocks: readonly AgentWireBlock[]) => Promise<void>;
 }
 
 /**
@@ -1059,6 +1060,9 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
           : [],
       };
     }
+    // SDK が道具を実行できるようになる前に、元の呼び出し ID で段を開く。
+    if (raw.stopReason === "tool_use" && options.openToolStep)
+      await options.openToolStep(raw.blocks);
     if (options.observeResponse) {
       const observed = options.observeResponse(structuredClone(raw));
       assertSynchronousClosureResult(observed, "observeResponse");

@@ -1,76 +1,140 @@
 import type { IterationCompleteContext } from "@mastra/core/agent";
-import {
-  sameJsonValue,
-  type AgentObserveResponse,
-} from "./agentLanguageModel.js";
-import type { AgentWireToolUse } from "./agentWire.js";
+import { sameJsonValue } from "./agentLanguageModel.js";
+import type { AgentWireBlock } from "./agentWire.js";
 import type {
   MemoryStepCall,
   MemoryStepIdentity,
   ScopedMemoryBackend,
 } from "./napiMemoryBackend.js";
 
+type ToolResult = string | { type: "error-text"; value: string };
+
 /** One instance per SDK generate. Only the completed iteration may release the next send. */
 export function createDurableMemorySteps(
   backend: ScopedMemoryBackend,
   identity: MemoryStepIdentity,
+  assistantMessageId: string,
   signal: AbortSignal,
   providerIdsBySdkId: ReadonlyMap<string, string>,
 ) {
   const providerId = (id: string) => providerIdsBySdkId.get(id) ?? id;
-  let expected: AgentWireToolUse[] = [];
-  let failure: Error | undefined;
-  const sources = new Map<
+  const expected = new Map<
     string,
-    { name: string; basis: NonNullable<MemoryStepCall["sourceBasis"]> }
+    {
+      name: string;
+      input: Record<string, unknown>;
+      basis?: MemoryStepCall["sourceBasis"];
+      result?: ToolResult;
+    }
   >();
+  let failure: Error | undefined;
+  let stepNumber = 0;
+  const stepKey = () => ({
+    runId: identity.runId,
+    projectId: identity.projectId,
+    chatSessionId: identity.chatSessionId,
+    turnId: identity.turnId,
+    stepNumber,
+  });
+  const fail = (error: unknown) => {
+    failure ??=
+      error instanceof Error ? error : new Error("MASTRA_MEMORY_STEP_FAILED");
+    return failure;
+  };
+  const checkReceipt = (json: string) => {
+    const receipt = JSON.parse(json);
+    if (
+      receipt?.runId !== identity.runId ||
+      receipt.stepNumber !== stepNumber ||
+      receipt.sdkMessageId !== assistantMessageId
+    )
+      throw new Error("MASTRA_MEMORY_STEP_RECEIPT_MISMATCH");
+  };
   const assertReady = () => {
     signal.throwIfAborted();
     if (failure) throw failure;
-    if (expected.length) throw new Error("MASTRA_MEMORY_STEP_INCOMPLETE");
+    if (expected.size) throw new Error("MASTRA_MEMORY_STEP_INCOMPLETE");
   };
-  const observeResponse: AgentObserveResponse = (response) => {
-    expected =
-      response.stopReason === "tool_use"
-        ? response.blocks.flatMap((block) =>
-            block.type === "tool_use"
-              ? [{ id: block.id, name: block.name, input: block.input }]
-              : [],
-          )
-        : [];
-    // Only this response has to identify its calls uniquely. Reject it before
-    // Mastra can dispatch any tool, including an otherwise valid sibling.
-    const ids = new Set(expected.map((call) => call.id));
-    if (ids.has("") || ids.size !== expected.length) {
-      failure = new Error("MASTRA_MEMORY_STEP_MISMATCH");
-      throw failure;
-    }
+  const callFor = (id: string, name: string) => {
+    const call = expected.get(id);
+    if (!call || call.name !== name || call.result !== undefined)
+      throw fail(new Error("MASTRA_MEMORY_STEP_MISMATCH"));
+    return call;
   };
 
   return {
     assertReady,
-    observeResponse,
+    async open(blocks: readonly AgentWireBlock[]) {
+      try {
+        assertReady();
+        const calls = blocks.flatMap((block) => {
+          if (block.type !== "tool_use") return [];
+          const { id, name, input } = block;
+          if (!id || expected.has(id))
+            throw new Error("MASTRA_MEMORY_STEP_MISMATCH");
+          expected.set(id, { name, input });
+          return [{ toolCallId: id, toolName: name, args: input }];
+        });
+        if (!calls.length) return;
+        stepNumber++;
+        checkReceipt(
+          await backend.memoryStepOpen({
+            ...stepKey(),
+            sdkMessageId: assistantMessageId,
+            calls,
+            response: {
+              blocks: blocks.map((block) =>
+                block.type === "tool_use"
+                  ? { type: block.type, id: block.id }
+                  : block,
+              ),
+            },
+          }),
+        );
+        signal.throwIfAborted();
+      } catch (error) {
+        throw fail(error);
+      }
+    },
     recordSource(
       id: string,
       name: string,
       basis: NonNullable<MemoryStepCall["sourceBasis"]>,
     ) {
-      sources.set(id, { name, basis: structuredClone(basis) });
+      callFor(id, name).basis = structuredClone(basis);
+    },
+    async fill(toolCallId: string, name: string, result: ToolResult) {
+      try {
+        signal.throwIfAborted();
+        const call = callFor(toolCallId, name);
+        checkReceipt(
+          await backend.memoryStepFill({
+            ...stepKey(),
+            toolCallId,
+            result,
+            ...(call.basis ? { sourceBasis: call.basis } : {}),
+          }),
+        );
+        call.result = result;
+      } catch (error) {
+        throw fail(error);
+      }
     },
     async finish(step: IterationCompleteContext) {
       try {
         signal.throwIfAborted();
         if (failure) throw failure;
-        if (!expected.length && !step.toolResults.length) return;
+        if (!expected.size && !step.toolResults.length) return;
         const message = step.messages.at(-1);
         if (
           step.runId !== identity.runId ||
           step.threadId !== identity.chatSessionId ||
+          step.iteration !== stepNumber ||
           message?.role !== "assistant" ||
           message.threadId !== identity.chatSessionId ||
           !message.id ||
-          !expected.length ||
-          step.toolResults.length !== expected.length
+          !expected.size ||
+          step.toolResults.length !== expected.size
         )
           throw new Error("MASTRA_MEMORY_STEP_MISMATCH");
         const results = new Map(
@@ -84,66 +148,36 @@ export function createDurableMemorySteps(
               ? [part.toolInvocation]
               : [],
           )
-          .slice(-expected.length);
-        const calls: MemoryStepCall[] = expected.map(({ id, name, input }) => {
+          .slice(-expected.size);
+        for (const [id, { name, input, result }] of expected) {
           const part = parts.find(
             (item) =>
               providerId(item.toolCallId) === id && item.toolName === name,
           );
-          const source = sources.get(id);
           const completed = results.get(id);
           const output =
             part?.state === "output-error" ? part.errorText : part?.result;
           if (
             !part ||
             completed?.name !== name ||
-            (source && source.name !== name) ||
             !sameJsonValue(part.args, input) ||
             output === undefined ||
-            !sameJsonValue(completed.result, output)
-          ) {
-            throw new Error("MASTRA_MEMORY_STEP_MISMATCH");
-          }
-          return {
-            toolCallId: id,
-            toolName: name,
-            args: input,
-            result:
+            !sameJsonValue(completed.result, output) ||
+            !sameJsonValue(
+              result,
               part.state === "output-error"
                 ? { type: "error-text", value: output }
                 : output,
-            ...(source ? { sourceBasis: source.basis } : {}),
-          };
-        });
-        const receipt: unknown = JSON.parse(
-          await backend.memoryStepPersist({
-            ...identity,
-            stepNumber: step.iteration,
-            sdkMessageId: message.id,
-            calls,
-          }),
-        );
-        if (
-          !receipt ||
-          typeof receipt !== "object" ||
-          !("runId" in receipt) ||
-          receipt.runId !== identity.runId ||
-          !("stepNumber" in receipt) ||
-          receipt.stepNumber !== step.iteration ||
-          !("sdkMessageId" in receipt) ||
-          receipt.sdkMessageId !== message.id
-        ) {
-          throw new Error("MASTRA_MEMORY_STEP_RECEIPT_MISMATCH");
+            )
+          )
+            throw new Error("MASTRA_MEMORY_STEP_MISMATCH");
         }
-        expected = [];
-        sources.clear();
+        checkReceipt(await backend.memoryStepClose(stepKey()));
+        expected.clear();
       } catch (error) {
         // The SDK logs and swallows exceptions from onIterationComplete. Stop the
         // loop here and surface the failure at both the send and generate boundaries.
-        failure =
-          error instanceof Error
-            ? error
-            : new Error("MASTRA_MEMORY_STEP_FAILED");
+        fail(error);
         return { continue: false };
       }
     },

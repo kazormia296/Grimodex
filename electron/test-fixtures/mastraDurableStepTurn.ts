@@ -29,11 +29,14 @@ import { MemoryRuntimeOwner } from "../main/mastra/memoryRuntimeOwner.js";
 import type {
   MemoryStepIdentity,
   MemoryStepInput,
+  MemoryStepOpen,
+  MemoryStepRead,
   NativeMemoryBackend,
 } from "../main/mastra/napiMemoryBackend.js";
 
-export type FixtureBackend = NativeMemoryBackend &
-  Required<
+export type FixtureBackend = NativeMemoryBackend & {
+  memoryStepOpenRead(key: MemoryStepRead): Promise<string>;
+} & Required<
     Pick<
       NapiBackendLike,
       | "agentRunStart"
@@ -57,7 +60,7 @@ export type FixtureBackend = NativeMemoryBackend &
 export type FixtureRun = MemoryStepIdentity & { workspacePath: string };
 export interface SendObservation {
   request: AgentWireArgs;
-  completed: MemoryStepInput[];
+  completed: (MemoryStepInput & Pick<MemoryStepOpen, "response">)[];
 }
 
 const [root, mode, scenario = "read"] = process.argv.slice(2);
@@ -65,6 +68,7 @@ assert.ok(root && (mode === "continuous" || mode === "interrupt"));
 assert.ok(
   [
     "read",
+    "partial",
     "scene-revision",
     "missing-scene",
     "lost-reply",
@@ -72,7 +76,10 @@ assert.ok(
     "after-native-commit",
   ].includes(scenario),
 );
-const readScenario = scenario === "read" || scenario === "scene-revision";
+const readScenario =
+  scenario === "read" ||
+  scenario === "scene-revision" ||
+  scenario === "partial";
 const definition = readScenario ? tool : snippetTool;
 const readBatches = [["alpha", "beta"], ["gamma"]] as const;
 const finalSend = readScenario ? 2 : 1;
@@ -91,7 +98,9 @@ const { NativeMemoryStorage } =
 const { createMastraAgentRuntime } =
   await import("../main/mastra/agentRuntime.js");
 
-function waitForParentToKill(point: WriteCrashPoint): Promise<never> {
+function waitForParentToKill(
+  point: WriteCrashPoint | "partial",
+): Promise<never> {
   assert.deepEqual(guard.external(), []);
   assert.ok(process.send, "the crash fixture needs a parent IPC channel");
   process.once("disconnect", () => process.exit(1));
@@ -194,10 +203,26 @@ try {
         messages: [question],
         route,
         memory: {
-          backend,
+          backend:
+            scenario === "partial"
+              ? {
+                  ...backend,
+                  async memoryStepFill(input) {
+                    await backend.memoryStepFill(input);
+                    writeFileSync(
+                      path.join(root, "partial.json"),
+                      await native.memoryStepOpenRead({
+                        ...scope,
+                        stepNumber: 1,
+                      }),
+                    );
+                    return waitForParentToKill("partial");
+                  },
+                }
+              : backend,
           projectId,
           chatSessionId,
-          durableRun: { runId, turnId },
+          durableRun: { runId, turnId, assistantMessageId: "mp9-assistant" },
         },
         audit: fixtureAudit(projectId, turnId),
         systemCacheSegments: null,
@@ -250,6 +275,13 @@ try {
                 throw new Error(lostReplyError);
               }
               const { id } = args as { id: string };
+              if (scenario === "partial") {
+                if (id === "beta") return new Promise<never>(() => {});
+                writeFileSync(
+                  path.join(root, "open.json"),
+                  await native.memoryStepOpenRead({ ...scope, stepNumber: 1 }),
+                );
+              }
               const scene =
                 scenario === "scene-revision"
                   ? await readFixtureScene(native, projectId, id)
@@ -275,7 +307,7 @@ try {
           },
         ],
         send: async (request) => {
-          const completed: MemoryStepInput[] = [];
+          const completed: SendObservation["completed"] = [];
           for (let stepNumber = 1; stepNumber <= sends; stepNumber++) {
             const step = JSON.parse(
               await backend.memoryStepRead({ ...scope, stepNumber }),
@@ -291,14 +323,40 @@ try {
             JSON.stringify({ request, completed }) + "\n",
           );
           if (sends === 1) {
-            const step = completed[0];
+            const { sdkMessageId, calls, response } = completed[0]!;
+            const key = { ...scope, stepNumber: 1 };
+            const receipt = { runId, stepNumber: 1, sdkMessageId };
             assert.deepEqual(
-              JSON.parse(await backend.memoryStepPersist(step)),
-              {
-                runId,
-                stepNumber: 1,
-                sdkMessageId: step.sdkMessageId,
-              },
+              JSON.parse(
+                await backend.memoryStepOpen({
+                  ...key,
+                  sdkMessageId,
+                  response,
+                  calls: calls.map(({ toolCallId, toolName, args }) => ({
+                    toolCallId,
+                    toolName,
+                    args,
+                  })),
+                }),
+              ),
+              receipt,
+            );
+            for (const { toolCallId, result, sourceBasis } of calls) {
+              assert.deepEqual(
+                JSON.parse(
+                  await backend.memoryStepFill({
+                    ...key,
+                    toolCallId,
+                    result,
+                    ...(sourceBasis ? { sourceBasis } : {}),
+                  }),
+                ),
+                receipt,
+              );
+            }
+            assert.deepEqual(
+              JSON.parse(await backend.memoryStepClose(key)),
+              receipt,
             );
             await assert.rejects(
               backend.memoryStepRead({
@@ -338,12 +396,25 @@ try {
           }
           const ids = sends === 1 ? readBatches[0] : readBatches[1];
           return {
-            blocks: ids.map((id) => ({
-              type: "tool_use" as const,
-              id: "call-" + id,
-              name: tool.name,
-              input: { id, chapter: "A" },
-            })),
+            blocks: [
+              ...(scenario === "partial"
+                ? [
+                    {
+                      type: "thinking" as const,
+                      content: "think",
+                      summary: "summary",
+                      signature: "sig",
+                    },
+                    { type: "text" as const, content: "reading" },
+                  ]
+                : []),
+              ...ids.map((id) => ({
+                type: "tool_use" as const,
+                id: "call-" + id,
+                name: tool.name,
+                input: { id, chapter: "A" },
+              })),
+            ],
             stopReason: "tool_use",
           };
         },

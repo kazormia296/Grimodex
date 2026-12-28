@@ -65,6 +65,9 @@ function mockBackend(): NapiMemoryBackendLike & NapiMemoryVectorBackendLike {
   return {
     memoryEmbedTexts: vi.fn(),
     memoryStepPersist: vi.fn(),
+    memoryStepOpen: vi.fn(),
+    memoryStepFill: vi.fn(),
+    memoryStepClose: vi.fn(),
     memoryStepRead: vi.fn(),
     memoryThreadRead: vi
       .fn()
