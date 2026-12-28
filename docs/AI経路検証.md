@@ -128,6 +128,8 @@ usage 台帳 / session_id routing）ではない。
 | **④ CLI/Codex runtime**                           | claude/codex/opencode・Codex App Server・pre-turn fallback                                      | transport audit contract ＋実機 smoke（実モデル品質は stub）           |
 | **➖ 埋め込み/検索**                              | semantic index/search / semantic reranker / fts_search                                          | 生成品質は n/a・推論監査は必須（FTS5 のみ audit n/a）                  |
 
+単発の `send_chat_message` は、門を開けた起動で Electron main の Mastra Agent 経由から同じ Native transport を呼ぶ。`send_chat_message_stream` と `send_inline_ai_stream` は Mastra Agent wrapper を経由しない。監査の書き手は renderer のまま。
+
 ## Gate B2との認証境界
 
 Gate B2 Contract v8 はcredential-free Engineering Certificationであり、GitHub Actionsから
