@@ -547,6 +547,37 @@ it("初めて入力中の欄は定義の削除だけでも入力と帯を残す"
   expect(screen.queryByTestId(`detail-field-${fieldId}`)).toBeNull();
 });
 
+it("段階の上書き中に定義だけが削除されても帯と下書きを残す", async () => {
+  const phase = { id: "phase-1", label: "第一部", version: 1 };
+  db.prepare(
+    "INSERT INTO codex_entry_phases (id, entry_id, label, version) VALUES (?, ?, ?, ?)",
+  ).run(phase.id, entry.id, phase.label, phase.version);
+  db.prepare("INSERT INTO codex_phase_detail_overrides VALUES (?, ?, ?)").run(
+    phase.id,
+    fieldId,
+    original,
+  );
+  await usePhaseStore.getState().loadPhasesForEntry(entry.id);
+  render(<DetailsSection entry={entry} activePhase={phase} />);
+  const inputId = `detail-field-override-input-${fieldId}`;
+  const input = await screen.findByTestId(inputId);
+  vi.useFakeTimers();
+  fireEvent.change(input, { target: { value: local } });
+  db.exec(
+    "DELETE FROM codex_phase_detail_overrides; DELETE FROM codex_detail_definitions",
+  );
+  await deliverChange("codex", "detail.definition.delete", "detail", fieldId);
+  expect(screen.queryByTestId(inputId)).toBe(input);
+  expect(input).toHaveValue(local);
+  expect(screen.getByTestId(bannerId)).toBeInTheDocument();
+  await elapse();
+  expect(mutate).not.toHaveBeenCalled();
+  await act(async () => {
+    fireEvent.click(screen.getByTestId(reloadId));
+  });
+  expect(screen.getByTestId("details-section-empty")).toBeInTheDocument();
+});
+
 it("定義を削除したら未編集の欄を外し、編集中の欄は帯と入力を残す", async () => {
   seedField(neighborId, "服装", 1);
   await mountDetails();

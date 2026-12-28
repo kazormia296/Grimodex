@@ -496,6 +496,7 @@ function EntryDetailsSection({
   const [loaded, setLoaded] = useState<CodexDetailDefinition[]>([]);
   const [definitions, setDefinitions] = useState<CodexDetailDefinition[]>([]);
   const conflicts = useExternalWriteStore((s) => s.conflicts);
+  const phaseId = activePhase?.id;
   useLayoutEffect(() => {
     // 削除・型変更で帯の所有者を外さない。解決した欄から最新の定義に戻す。
     setDefinitions((previous) => {
@@ -514,7 +515,9 @@ function EntryDetailsSection({
             ({ documentKey: key }) =>
               key?.kind === "codex" &&
               key.draftOnly &&
-              key.id === `detail-value:${entry.id}:${def.id}`,
+              (key.id === `detail-value:${entry.id}:${def.id}` ||
+                (phaseId != null &&
+                  key.id === `detail-override:${phaseId}:${def.id}`)),
           )
         ) {
           // 入力欄を残す場合も AI への切替には最新の状態と版を使う。
@@ -532,7 +535,7 @@ function EntryDetailsSection({
       }
       return [...next.values()];
     });
-  }, [loaded, conflicts, entry.id]);
+  }, [loaded, conflicts, entry.id, phaseId]);
   const [valuesMap, setValuesMap] = useState<Map<string, string>>(new Map());
   const [valueVersions, setValueVersions] = useState(
     new Map<string, number | null>(),

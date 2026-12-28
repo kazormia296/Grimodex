@@ -206,7 +206,8 @@ export function mayRewriteDocument(
           dirty &&
           !!document.draftOnly &&
           !!row.entityId &&
-          document.id.startsWith("detail-value:") &&
+          (document.id.startsWith("detail-value:") ||
+            document.id.startsWith("detail-override:")) &&
           document.id.endsWith(`:${row.entityId}`)
         );
       }

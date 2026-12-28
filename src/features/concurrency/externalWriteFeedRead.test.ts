@@ -153,6 +153,20 @@ it.each(["detail.definition.update", "detail.definition.delete"])(
   },
 );
 
+it.each(["detail.definition.update", "detail.definition.delete"])(
+  "%s は同じ定義の編集中の段階の上書きにだけ届く",
+  async (op) => {
+    const dirty = detailDraftKey({ ...entry, id: "detail-override:p:d" });
+    const other = detailDraftKey({ ...entry, id: "detail-override:p:dd" });
+    const clean = detailDraftKey({ ...entry, id: "detail-override:q:d" });
+    close.push(registerExternalWriteTarget(dirty, () => true));
+    close.push(registerExternalWriteTarget(other, () => true));
+    close.push(registerExternalWriteTarget(clean));
+    await deliver("codex", op, "detail", "d");
+    expectDelivery([], [dirty]);
+  },
+);
+
 it("項目の更新はその本文と詳細値の下書きだけに届く", async () => {
   const other = detailDraftKey({ ...entry, id: "detail-value:cc:d" });
   const dirty = detailDraftKey({ ...entry, id: "detail-value:c:d2" });
