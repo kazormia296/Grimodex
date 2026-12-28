@@ -19,6 +19,7 @@ import { Agent } from "@mastra/core/agent";
 import { MastraCompositeStore } from "@mastra/core/storage";
 import { Memory } from "@mastra/memory";
 import type { ModelMessage } from "ai";
+import type { BackgroundMemoryRole } from "../../shared/mastraBackgroundConsent.js";
 
 import {
   type AgentSendGuard,
@@ -399,8 +400,11 @@ async function createAgent(
     };
     const summary = memoryInput.summary;
     if (summary) {
-      const observer = createSummaryModel(summary.observer);
-      const reflector = createSummaryModel(summary.reflector);
+      const observer = createSummaryModel("memory_observer", summary.observer);
+      const reflector = createSummaryModel(
+        "memory_reflector",
+        summary.reflector,
+      );
       config.memory = new Memory(
         createMastraMemoryConfiguration({
           storage: persistence.storage,
@@ -547,18 +551,17 @@ function prepareMemorySystem(
   return { request: prepared, effectiveSystem };
 }
 
-function createSummaryModel({
-  route,
-  send,
-  audit,
-  assertSendAllowed,
-}: MastraSummaryRoleInput) {
+export function createSummaryModel(
+  memoryRole: BackgroundMemoryRole,
+  { route, send, audit, assertSendAllowed }: MastraSummaryRoleInput,
+) {
   return createAgentLanguageModel({
     send,
     audit,
     assertSendAllowed,
     originalTools: [],
     fixedRequestOptions: {
+      memoryRole,
       route,
       systemCacheSegments: null,
       systemVolatileTail: null,
