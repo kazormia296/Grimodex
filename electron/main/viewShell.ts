@@ -15,8 +15,26 @@ export const VIEW_BRIDGE_JS = String.raw`(() => {
   const body = document.body;
   const links = new WeakMap();
   const send = data => window.parent.postMessage(data, "app://bundle");
-  const measure = () => send({ type: "height", height: Math.min(body.scrollHeight, ${CHAT_PAGE_MAX_HEIGHT}) });
   const observer = new ResizeObserver(measure);
+  let lastHeight, heightChanges;
+
+  function measure() {
+    const style = getComputedStyle(body);
+    const margins = (parseFloat(style.marginTop) || 0) + (parseFloat(style.marginBottom) || 0);
+    const total = Math.max(body.scrollHeight, body.offsetHeight) + margins;
+    const height = Math.min(${CHAT_PAGE_MAX_HEIGHT}, Math.max(0, Math.ceil(total)));
+    if (height === lastHeight) return;
+    lastHeight = height;
+    send({ type: "height", height });
+    // vh が親の高さ変更に追従し続けても、初回と遅延レイアウトの補正 3 回で止める。
+    if (++heightChanges === 4) observer.disconnect();
+  }
+
+  function validRef(node) {
+    const ref = node.getAttribute("data-gdx-ref");
+    const match = ${CHAT_PAGE_REF}.exec(ref);
+    return match && Number.isSafeInteger(Number(match[1])) ? ref : null;
+  }
 
   function clean(page) {
     // form の named property や SVG の属性アニメーションで検査対象を差し替えさせない。
@@ -31,12 +49,15 @@ export const VIEW_BRIDGE_JS = String.raw`(() => {
       if (anchor) {
         const href = node.getAttribute("href") ?? node.getAttribute("xlink:href");
         const url = href && href.length <= ${CHAT_PAGE_MAX_URL} && URL.parse(href);
-        if (url && (url.protocol === "http:" || url.protocol === "https:") && url.href.length <= ${CHAT_PAGE_MAX_URL}) {
+        if (url && !url.username && !url.password &&
+            (url.protocol === "http:" || url.protocol === "https:") && url.href.length <= ${CHAT_PAGE_MAX_URL}) {
           // 実際の href は残さず、中クリックやメニューからも枠内で移動させない。
           links.set(node, url.href);
-          node.setAttribute("role", "link");
-          node.setAttribute("tabindex", "0");
         }
+      }
+      if (links.has(node) || validRef(node)) {
+        node.setAttribute("role", "link");
+        node.setAttribute("tabindex", "0");
       }
       for (const attr of Array.from(node.attributes)) {
         const name = attr.localName.toLowerCase();
@@ -64,6 +85,8 @@ export const VIEW_BRIDGE_JS = String.raw`(() => {
         data.html.length > ${CHAT_PAGE_MAX_HTML} || Object.keys(data).length !== 2) return;
     const page = new DOMParser().parseFromString(data.html, "text/html");
     body.replaceChildren(clean(page));
+    lastHeight = undefined;
+    heightChanges = 0;
     measure();
     observer.observe(body);
   });
@@ -72,12 +95,12 @@ export const VIEW_BRIDGE_JS = String.raw`(() => {
     const target = event.target.closest("[data-gdx-ref],a");
     if (!target) return;
     event.preventDefault();
-    const ref = target.getAttribute("data-gdx-ref");
-    const match = ${CHAT_PAGE_REF}.exec(ref);
-    if (match && Number.isSafeInteger(Number(match[1]))) {
+    const ref = validRef(target);
+    if (ref) {
       send({ type: "open-ref", ref });
-    } else if (links.has(target)) {
-      send({ type: "open-link", url: links.get(target) });
+    } else {
+      const url = links.get(target.closest("a"));
+      if (url) send({ type: "open-link", url });
     }
   }
   body.addEventListener("click", activate);

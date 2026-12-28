@@ -30,9 +30,16 @@ function loadShell() {
   const post = vi
     .spyOn(child.parent, "postMessage")
     .mockImplementation(() => {});
+  let resize: (() => void) | undefined;
   Object.defineProperty(child, "ResizeObserver", {
     value: class {
-      observe() {}
+      constructor(private callback: () => void) {}
+      observe() {
+        resize = this.callback;
+      }
+      disconnect() {
+        resize = undefined;
+      }
     },
   });
   child.eval(VIEW_BRIDGE_JS);
@@ -48,7 +55,7 @@ function loadShell() {
   function render(html: string) {
     receive({ type: "render", html } satisfies ChatPageRender);
   }
-  return { child, doc, post, receive, render };
+  return { child, doc, post, receive, render, resize: () => resize?.() };
 }
 
 describe("固定の殻", () => {
@@ -69,6 +76,58 @@ describe("固定の殻", () => {
       { type: "height", height: expect.any(Number) },
       "app://bundle",
     );
+  });
+
+  it.each([
+    ["<style>body{min-height:100vh;padding:20px}</style><p>a</p>", 1, 40],
+    ['<div style="height:120vh"></div>', 1.2, 0],
+  ] as const)(
+    "親が高さを反映しても上限まで増え続けない: %s",
+    (html, ratio, padding) => {
+      const { doc, post, render, resize } = loadShell();
+      // jsdom はレイアウトしないため、枠の高さから vh と上下の padding を計算する。
+      let viewport = 150;
+      Object.defineProperty(doc.body, "scrollHeight", {
+        get: () => Math.ceil(viewport * ratio) + padding,
+      });
+      render(html);
+      expect(post.mock.calls[0][0]).toEqual({
+        type: "height",
+        height: viewport * ratio + padding,
+      });
+      for (let i = 0; i < 10; i++) {
+        const signal = post.mock.calls[i]?.[0] as
+          | { height: number }
+          | undefined;
+        if (!signal) break;
+        viewport = Math.min(signal.height, 600);
+        resize();
+      }
+      expect(viewport).toBeLessThan(600);
+      expect(post.mock.calls.length).toBeLessThan(10);
+      post.mockClear();
+      render(html);
+      expect(post).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("body の上下 margin を高さに加え、同じ高さを再送しない", () => {
+    const { doc, post, render, resize } = loadShell();
+    Object.defineProperty(doc.body, "scrollHeight", { value: 50 });
+    render("<style>body { margin: 10px 3px 15px }</style><p>a</p>");
+    resize();
+    expect(post.mock.calls).toEqual([
+      [{ type: "height", height: 75 }, "app://bundle"],
+    ]);
+  });
+
+  it("template と srcset・ping 属性を除く", () => {
+    const { doc, render } = loadShell();
+    render(`<img srcset="a 1x, b 2x"><template><p>hidden</p></template>
+      <a href="https://example.invalid/" ping="https://example.invalid/log">link</a>`);
+    expect(doc.querySelector("template,[srcset],[ping]")).toBeNull();
+    expect(doc.querySelector("img")).not.toBeNull();
+    expect(doc.querySelector("a")).not.toBeNull();
   });
 
   it("HTML・SVG を再パースせず、スタイルと静的な内容だけを移す", () => {
@@ -107,6 +166,32 @@ describe("固定の殻", () => {
     expect(doc.body.textContent).toBe("");
     render('<img name="body"><img name="head"><p>after</p>');
     expect(doc.querySelector("p")?.textContent).toBe("after");
+  });
+
+  it("無効な参照は親リンクを妨げず、有効な参照は Tab と Enter で開ける", () => {
+    const { child, doc, post, render } = loadShell();
+    render(`<a href="https://example.invalid/"><span data-gdx-ref="x">link</span></a>
+      <div data-gdx-ref="scene:7" tabindex="-1">scene</div>`);
+    post.mockClear();
+    doc.querySelector("span")!.click();
+    const ref = doc.querySelector("div")!;
+    expect(ref.tabIndex).toBe(0);
+    ref.dispatchEvent(
+      new child.KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+    );
+    expect(post.mock.calls).toEqual([
+      [{ type: "open-link", url: "https://example.invalid/" }, "app://bundle"],
+      [{ type: "open-ref", ref: "scene:7" }, "app://bundle"],
+    ]);
+  });
+
+  it("ユーザー情報を含むリンクを親に送らない", () => {
+    const { doc, post, render } = loadShell();
+    render(`<a href="https://user@example.invalid/">user</a>
+      <a href="http://:pass@example.invalid/">pass</a>`);
+    post.mockClear();
+    for (const link of doc.querySelectorAll("a")) link.click();
+    expect(post).not.toHaveBeenCalled();
   });
 
   it("押した参照と http(s) だけを親へ送り、枠では移動しない", () => {
@@ -175,6 +260,8 @@ describe("親の受信検査", () => {
     { type: "open-link", url: "javascript:alert(1)" },
     { type: "open-link", url: 42 },
     { type: "open-link", url: "https://" },
+    { type: "open-link", url: "https://user@example.invalid/" },
+    { type: "open-link", url: "http://:pass@example.invalid/" },
     {
       type: "open-link",
       url: "https://example.invalid/" + "x".repeat(CHAT_PAGE_MAX_URL),

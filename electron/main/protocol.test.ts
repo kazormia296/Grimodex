@@ -385,6 +385,15 @@ describe("app://view", () => {
     expect(await (await missing(request)).text()).toBe(body);
   });
 
+  it.each(["app://VIEW/", "app://view:1234/"])(
+    "正規の URL 以外には view の CSP で 404 を返す: %s",
+    async (url) => {
+      const res = await handler(new Request(url));
+      expect(res.status).toBe(404);
+      expect(res.headers.get("Content-Security-Policy")).toBe(csp);
+    },
+  );
+
   it.each([
     ["GET", "/index.html", 404],
     ["GET", "/assets/app.js", 404],

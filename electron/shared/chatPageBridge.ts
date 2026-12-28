@@ -12,7 +12,10 @@ export type ChatPageSignal =
   | { type: "open-link"; url: string }
   | { type: "height"; height: number };
 
-/** 親側。origin が "null" だけでは別の枠も通るので、表示中の contentWindow を必ず照合する。 */
+/**
+ * 親側。origin が "null" だけでは別の枠も通るので、表示中の contentWindow を必ず照合する。
+ * height は内容の測定値。親が枠に反映する表示の高さは 600px で切る。
+ */
 export function readChatPageSignal(
   event: { source: unknown; origin: string; data: unknown },
   contentWindow: object | null,
@@ -47,6 +50,8 @@ export function readChatPageSignal(
         return null;
       const url = URL.parse(data.url);
       return url &&
+        !url.username &&
+        !url.password &&
         (url.protocol === "http:" || url.protocol === "https:") &&
         url.href.length <= CHAT_PAGE_MAX_URL
         ? { type: "open-link", url: url.href }

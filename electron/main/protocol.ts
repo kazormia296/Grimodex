@@ -172,7 +172,7 @@ export function createAppProtocolHandler(
 ): (request: Request) => Promise<Response> {
   return async (request) => {
     const url = URL.parse(request.url);
-    if (url?.protocol === "app:" && url.hostname === "view") {
+    if (url?.protocol === "app:" && url.hostname.toLowerCase() === "view") {
       return viewResponse(url, request.method);
     }
     if (request.method !== "GET") {
