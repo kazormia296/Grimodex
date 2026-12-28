@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import { streamShotBackend } from "./mastraSingleShot.js";
@@ -105,6 +107,14 @@ describe("round trip stream tap", () => {
   });
 
   it("Native の事象が observer を通って窓と tap に届く", async () => {
+    const indexSource = fs.readFileSync(
+      path.join(import.meta.dirname, "index.ts"),
+      "utf8",
+    );
+    expect(indexSource).toMatch(
+      /^\s*observeMainBackendEvent\(channel, payload\);$/m,
+    );
+
     const window = {
       isDestroyed: () => false,
       webContents: { send: vi.fn() },
