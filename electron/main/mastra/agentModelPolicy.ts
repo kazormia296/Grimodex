@@ -1,10 +1,14 @@
 /**
  * adapter の方針（Mastra 移行 MP-2）：対象 provider、usage の会計、stopReason の写像、再試行しない固定、error。
  *
- * - 通常の turn と要約は 3 提供元。未配線の 1 往復だけ 7 提供元を扱う。
+ * - Agent の native 道具の回、記憶の要約・見直し、1 往復は 7 提供元。
  * - 再試行しない（GDX-POLICY-001：副作用を盲目的に再試行しない）。
  */
-import type { AgentWireResponse } from "./agentWire.js";
+import {
+  isBackgroundMemoryRole,
+  type BackgroundMemoryRole,
+} from "../../shared/mastraBackgroundConsent.js";
+import type { AgentRoute, AgentWireResponse } from "./agentWire.js";
 
 // ---- 再試行なしの固定 ------------------------------------------------------
 
@@ -98,10 +102,18 @@ export type AgentModelErrorKind =
 
 // ---- provider ------------------------------------------------------------
 
-export const AGENT_SUPPORTED_PROVIDERS = [
+/** 製品の入口と同じ既定の範囲。用途の指定がない固定経路や提供元名だけの判定に使う。 */
+const DEFAULT_AGENT_SUPPORTED_PROVIDERS = [
   "anthropic",
   "openai",
   "openrouter",
+] as const;
+export const AGENT_SUPPORTED_PROVIDERS = [
+  ...DEFAULT_AGENT_SUPPORTED_PROVIDERS,
+  "ollama",
+  "openai-compatible",
+  "sakana",
+  "ai-novelist",
 ] as const;
 export type AgentSupportedProvider = (typeof AGENT_SUPPORTED_PROVIDERS)[number];
 
@@ -111,32 +123,34 @@ export function isSupportedAgentProvider(
   return AGENT_SUPPORTED_PROVIDERS.some((name) => name === provider);
 }
 
-const ROUND_TRIP_PROVIDERS = [
-  ...AGENT_SUPPORTED_PROVIDERS,
-  "ollama",
-  "openai-compatible",
-  "sakana",
-  "ai-novelist",
-] as const;
-export type RoundTripProvider = (typeof ROUND_TRIP_PROVIDERS)[number];
+export type RoundTripProvider = AgentSupportedProvider;
 
 export function assertRoundTripProvider(provider: unknown): RoundTripProvider {
-  const supported = ROUND_TRIP_PROVIDERS.find((name) => name === provider);
-  if (supported) return supported;
+  if (isSupportedAgentProvider(provider)) return provider;
   throw new AgentModelError(
     "unsupported-provider",
     `Mastra round trip does not support provider ${JSON.stringify(provider)}`,
   );
 }
 
-/** 通常の turn と要約では送信・audit の前に対象外を拒否する。 */
+/** 固定経路の用途は Main が指定する。SDK の道具設定では許可範囲を広げない。 */
 export function assertSupportedAgentProvider(
   provider: unknown,
+  turn?: Pick<AgentRoute, "resolvedToolProtocol" | "apiVariant">,
+  fixed?: { readonly memoryRole?: BackgroundMemoryRole },
 ): AgentSupportedProvider {
-  if (isSupportedAgentProvider(provider)) return provider;
+  const extended = fixed
+    ? isBackgroundMemoryRole(fixed.memoryRole)
+    : turn?.resolvedToolProtocol === "native";
+  const providers =
+    extended && (provider !== "ai-novelist" || turn?.apiVariant === "v1")
+      ? AGENT_SUPPORTED_PROVIDERS
+      : DEFAULT_AGENT_SUPPORTED_PROVIDERS;
+  const supported = providers.find((name) => name === provider);
+  if (supported) return supported;
   throw new AgentModelError(
     "unsupported-provider",
-    `Mastra agent adapter does not support provider ${JSON.stringify(provider)}; supported: ${AGENT_SUPPORTED_PROVIDERS.join(", ")}`,
+    `Mastra agent adapter does not support provider ${JSON.stringify(provider)}; supported: ${providers.join(", ")}`,
   );
 }
 

@@ -216,6 +216,117 @@ const SUMMARY_MESSAGES = [
   },
 ] as ChatMessage[];
 const SUMMARY_OPTS = { previousSummary: "前回の要約", generation: 2 };
+it("日本語の遅延目録は全ビルダーで直接組み立てた指示文と一致する", () => {
+  const ja = getPromptCatalog("ja");
+  function compare<T extends unknown[]>(
+    actual: (...args: T) => unknown,
+    direct: (...args: T) => unknown,
+    ...args: T
+  ) {
+    expect(actual(...args)).toEqual(direct(...args));
+  }
+  compare(
+    ja.summarization.buildPrompt,
+    jaSummarization.buildSummarizationPromptJa,
+    SUMMARY_MESSAGES,
+    SUMMARY_OPTS,
+  );
+  compare(
+    ja.beatGenerate.buildGenerateBeatsMessages,
+    jaBeatGenerate.buildGenerateBeatsMessagesJa,
+    "作品",
+    "森",
+    "概要",
+  );
+  compare(
+    ja.beatGenerate.buildGenerateSynopsisMessages,
+    jaBeatGenerate.buildGenerateSynopsisMessagesJa,
+    "作品",
+    "森",
+    "ビート",
+  );
+  compare(
+    ja.foreshadow.buildProposePastSetupsPrompt,
+    jaForeshadow.buildProposePastSetupsPromptJa,
+    {
+      intent: "再会",
+      payoffSceneId: "s",
+      payoffExcerpt: "森",
+      sceneSummary: "朝",
+      codexSummary: "太郎",
+    },
+  );
+  compare(
+    ja.foreshadow.buildEvaluateSetupStrengthPrompt,
+    jaForeshadow.buildEvaluateSetupStrengthPromptJa,
+    {
+      foreshadowIntent: "再会",
+      setupExcerpt: "約束",
+    },
+  );
+  const chapter = { existingList: "約束", codexList: "太郎", sceneTexts: "森" };
+  compare(
+    ja.foreshadow.buildAuditChapterPrompt,
+    jaForeshadow.buildAuditChapterPromptJa,
+    chapter,
+  );
+  compare(
+    ja.plotThread.buildProposePlotThreadsPrompt,
+    jaPlotThread.buildProposePlotThreadsPromptJa,
+    chapter,
+  );
+  const review = {
+    scenes: [],
+    codexEntries: [],
+    customInstruction: "再会",
+    responseVersion: "v1",
+    maxCandidates: 2,
+  };
+  compare(
+    ja.foreshadow.buildForeshadowReviewExtractionPrompt,
+    jaForeshadow.buildForeshadowReviewExtractionPromptJa,
+    {
+      ...review,
+      existingForeshadows: [],
+    },
+  );
+  compare(
+    ja.plotThread.buildPlotReviewExtractionPrompt,
+    jaPlotThread.buildPlotReviewExtractionPromptJa,
+    {
+      ...review,
+      existingThreadNames: [],
+    },
+  );
+  compare(
+    ja.chatApi.buildSynopsisFromContentPrompt,
+    jaChatApi.buildSynopsisFromContentPromptJa,
+    "森",
+    "朝",
+  );
+  compare(
+    ja.chatApi.buildSessionTitlePrompt,
+    jaChatApi.buildSessionTitlePromptJa,
+    "質問",
+    "返答",
+  );
+  compare(
+    ja.codexJudgment.buildCandidateJudgmentPrompt,
+    jaCodexJudgment.buildCandidateJudgmentPromptJa,
+    {
+      candidates: [{ surface: "太郎", lemma: "太郎", count: 1, context: "朝" }],
+      existingEntries: [],
+    },
+  );
+  compare(
+    ja.codexYomi.buildYomiEstimationPrompt,
+    jaCodexYomi.buildYomiEstimationPromptJa,
+    {
+      entries: [{ id: "c", category: "人物", surfaces: ["太郎"] }],
+    },
+  );
+});
+
 const SCENE = {
   id: "scene-current",
   title: "現在のシーン",

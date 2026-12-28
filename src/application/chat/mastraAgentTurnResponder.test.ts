@@ -13,6 +13,7 @@ const response = vi.hoisted(() => ({
     createUiOperationLimitHandler: vi.fn(),
   },
   toolExecutors: { executeTool: vi.fn() },
+  showFigureTool: vi.fn(),
 }));
 
 vi.mock("@/lib/mastraAgentTurn", () => ({
@@ -20,6 +21,9 @@ vi.mock("@/lib/mastraAgentTurn", () => ({
   answerMastraAgentTurnQuestion: response.answer,
 }));
 vi.mock("@/features/chat/agent/appHelpTools", () => response.help);
+vi.mock("@/features/chat/agent/chatFigureTools", () => ({
+  showFigureTool: response.showFigureTool,
+}));
 vi.mock("./chatAgentToolHandlers", () => response.chatAgent);
 vi.mock("@/features/chat/agent/toolExecutors", () => response.toolExecutors);
 vi.mock("@/features/commands/commandContext", () => ({
@@ -59,6 +63,47 @@ describe("registerMastraAgentTurnResponder", () => {
     response.chatAgent.createUiOperationLimitHandler.mockReturnValue(
       () => null,
     );
+  });
+
+  it("図を回の作品・場面で解決し、書込みに渡さず結果と別の欄に返す", async () => {
+    const scope = { projectId: "work", currentSceneId: "scene" };
+    const args = { title: "図", nodes: [], edges: [] };
+    const figure = { ...args, version: 1, kind: "relation", note: null };
+    const content = { shown: true, fixes: [] };
+    response.showFigureTool.mockResolvedValue({
+      content,
+      figure,
+      summary: "shown",
+      tokensUsed: 1,
+    });
+    const unregister = await registerMastraAgentTurnResponder(
+      "turn-1",
+      vi.fn(),
+      {} as never,
+      scope,
+    );
+    receive({
+      turnId: "turn-1",
+      requestId: "req-1",
+      toolCallId: "f",
+      toolName: "show_figure",
+      args,
+      deadlineAt: Date.now() + 10000,
+    });
+    await vi.waitFor(() =>
+      expect(response.answer).toHaveBeenCalledWith({
+        requestId: "req-1",
+        result: expect.objectContaining({
+          content,
+          figure,
+          toolCallId: "f",
+          name: "show_figure",
+        }),
+      }),
+    );
+    expect(response.showFigureTool).toHaveBeenCalledWith(args, scope);
+    expect(response.toolExecutors.executeTool).not.toHaveBeenCalled();
+    unregister();
   });
 
   it("does not start an expired tool handler", async () => {

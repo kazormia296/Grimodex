@@ -50,7 +50,13 @@ export function createMainAgentApprovalExchange(
   owner: ApprovalReadOwner,
   dependencies: Pick<
     AgentApprovalExchangeDependencies<AgentAuthorityCapabilityGrant>,
-    "port" | "onPending" | "newId" | "setTimer" | "buildCard" | "now"
+    | "port"
+    | "acquireWait"
+    | "onPending"
+    | "newId"
+    | "setTimer"
+    | "buildCard"
+    | "now"
   >,
 ) {
   const { identity, profile, sender, projectId, backend } = owner;

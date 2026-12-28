@@ -16,6 +16,7 @@ import {
   getAgentToolCallBudgetForContext,
   getToolTokenBudgetForContext,
 } from "@/features/chat/agent/modelLimits";
+import { toolsForChatRoute } from "@/../electron/shared/chatFigureTool";
 import { snapshotAgentTools } from "@/features/chat/agent/toolDefinitions";
 import {
   executeReadOnlyTool,
@@ -485,7 +486,10 @@ export async function resumeAgentRun(
     const held = holdAgentRows(control, userMessage, assistantMessage, set);
     putRows(held.getMessages());
 
-    const tools = state.sessionAgentToolsSnapshot ?? snapshotAgentTools();
+    const tools = toolsForChatRoute(
+      state.sessionAgentToolsSnapshot ?? snapshotAgentTools(),
+      route,
+    );
     let prepared: Awaited<ReturnType<typeof prepareChatContext>> | undefined;
     let result: AgentLoopResult | undefined;
     let observedText = assistantMessage.content;
