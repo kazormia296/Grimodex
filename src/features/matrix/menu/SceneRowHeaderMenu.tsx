@@ -45,7 +45,7 @@ export function SceneRowHeaderMenu({
 
   const items = [
     { label: `Open scene: ${sceneName}`, action: onOpenScene },
-    { label: "Add beat to this scene", action: onAddBeat },
+    { label: "Add beat to this scene", action: onAddBeat, opensPopover: true },
     { label: "Rename scene", action: onRename },
     { label: "Show in Scenes panel", action: onShowInScenes },
     { label: "Show in Grid", action: onShowInGrid },
@@ -63,8 +63,9 @@ export function SceneRowHeaderMenu({
           type="button"
           className="block w-full px-3 py-1.5 text-left text-xs hover:bg-accent"
           onClick={() => {
+            if (item.opensPopover) onClose();
             item.action();
-            onClose();
+            if (!item.opensPopover) onClose();
           }}
         >
           {item.label}

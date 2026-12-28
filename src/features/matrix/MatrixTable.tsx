@@ -2,6 +2,7 @@ import { useRef, useState, useCallback, useEffect } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { createPortal } from "react-dom";
 import { gridBeatScope } from "@/features/editor/beat/gridBeatMutationQueue";
+import { isPanelWindow } from "@/features/layout/multiwindow/panelWindow";
 import { MatrixCell } from "./MatrixCell";
 import { SceneCellMenu } from "./menu/SceneCellMenu";
 import { ChapterCellMenu } from "./menu/ChapterCellMenu";
@@ -198,6 +199,7 @@ export function MatrixTable({
     y: number,
     initialText: string,
   ) {
+    if (isPanelWindow()) return;
     const sceneId = rows[rowIdx].node.id;
     const column = columns[colIdx]?.key;
     const field = JSON.stringify([gridBeatScope(sceneId), column]);

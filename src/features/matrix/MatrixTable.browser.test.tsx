@@ -185,7 +185,7 @@ beforeEach(() => {
 it.each([
   ["header", "Add beat to this scene"],
   ["cell", "Add beat (with @列1)"],
-])("W2d: %s の追加メニューからはまだ欄を開かない", async (target, label) => {
+])("%s のビート追加は開いただけでは下書きを作らない", async (target, label) => {
   const onAddBeat = vi.fn(asyncNoop);
   renderMatrix({ onAddBeat });
   await settle();
@@ -198,7 +198,8 @@ it.each([
   await act(() => userEvent.click(item, { position: { x: 10, y: 10 } }));
   await settle();
   expect(item).not.toBeInTheDocument();
-  expect(screen.queryByRole("textbox")).toBeNull();
+  const input = screen.getByRole("textbox");
+  expect(input).toHaveValue(target === "cell" ? "@列1 " : "");
   expect(onAddBeat).not.toHaveBeenCalled();
   const column = target === "cell" ? columns[1].key : null;
   const field = JSON.stringify([gridBeatScope("s0"), column]);
