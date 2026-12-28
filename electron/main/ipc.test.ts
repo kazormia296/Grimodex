@@ -11632,12 +11632,13 @@ describe("Mastra の委譲（Stop の確認）", () => {
       run,
       stop,
       context,
+      owner,
       question: delivery.promise,
     };
   }
 
   async function delegatedTree() {
-    const h = treeFixture();
+    const h = delegatedFixture(tree);
     const writer = vi.fn(async () => JSON.stringify({ versions: [] }));
     h.backend.aiTreePlanApply = writer;
     registerIpcRouter(
