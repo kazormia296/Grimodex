@@ -75,6 +75,61 @@ describe("runKouetsuConsistencyIntra", () => {
     expect(sends).toBe(1);
   });
 
+  it("completes empty multi scenes without sends or body checks", async () => {
+    const emptyScenes = [{ id: "blank", text: "  " }];
+    const sent: string[] = [];
+    const checked: string[] = [];
+    const result = await runKouetsuConsistencyIntra<string>({
+      scenes: emptyScenes,
+      mode: "multi",
+      signal: new AbortController().signal,
+      send: async (effect) => {
+        sent.push(effect);
+        return "ok";
+      },
+      save: saveNone,
+      isBodyChanged: (scene) => {
+        checked.push(scene.id);
+        return false;
+      },
+    });
+    expect(sent).toEqual([]);
+    expect(checked).toEqual([]);
+    expect(result).toEqual({
+      consistency: { kind: "done", savedCount: 0 },
+      intra: { kind: "done", savedCount: 0 },
+    });
+  });
+
+  it("excludes empty scenes from checks and failure totals", async () => {
+    const mixed = [scenes[0]!, { id: "blank", text: "" }];
+    const checked: string[] = [];
+    const sent: string[] = [];
+    const result = await runKouetsuConsistencyIntra<string>({
+      scenes: mixed,
+      mode: "multi",
+      signal: new AbortController().signal,
+      send: async (effect, scene, accepted) => {
+        sent.push(`${effect}:${scene.id}`);
+        accepted();
+        if (effect === "consistency") throw new Error("bad");
+        return "ok";
+      },
+      save: saveNone,
+      isBodyChanged: (scene) => {
+        checked.push(scene.id);
+        return false;
+      },
+    });
+    expect(checked).toEqual(["a"]);
+    expect(sent).toEqual(["consistency:a", "intra_scene:a"]);
+    expect(result.consistency).toEqual({
+      kind: "failed",
+      savedCount: 0,
+      summary: "全 1 シーンの解析に失敗しました。最初のエラー: bad",
+    });
+  });
+
   it("checks every scene before sending and skips intra when changed", async () => {
     let checks = 0;
     const sent: string[] = [];
@@ -176,6 +231,65 @@ describe("runKouetsuConsistencyIntra", () => {
     expect(result.intra.kind).toBe("skipped");
   });
 
+  it("counts successful saves for each effect", async () => {
+    const result = await runKouetsuConsistencyIntra<string>({
+      scenes: scenes.slice(0, 2),
+      mode: "multi",
+      signal: new AbortController().signal,
+      send: async (_effect, scene, accepted) => {
+        accepted();
+        return scene.id;
+      },
+      save: saveNone,
+      isBodyChanged: noChange,
+    });
+    expect(result.consistency).toEqual({ kind: "done", savedCount: 2 });
+    expect(result.intra).toEqual({ kind: "done", savedCount: 2 });
+  });
+
+  it("reports save failures in the attempted total", async () => {
+    const result = await runKouetsuConsistencyIntra<string>({
+      scenes: [scenes[0]!],
+      mode: "multi",
+      signal: new AbortController().signal,
+      send: async (_effect, _scene, accepted) => {
+        accepted();
+        return "ok";
+      },
+      save: async (effect) => {
+        if (effect === "consistency") throw new Error("save failed");
+      },
+      isBodyChanged: noChange,
+    });
+    expect(result.consistency).toEqual({
+      kind: "failed",
+      savedCount: 0,
+      summary: "全 1 シーンの解析に失敗しました。最初のエラー: save failed",
+    });
+    expect(result.intra).toEqual({ kind: "done", savedCount: 1 });
+  });
+
+  it("reports one-scene send failures", async () => {
+    const result = await runKouetsuConsistencyIntra<string>({
+      scenes: [scenes[0]!],
+      mode: "single",
+      signal: new AbortController().signal,
+      send: async (effect, _scene, accepted) => {
+        accepted();
+        if (effect === "consistency") throw new Error("send failed");
+        return "ok";
+      },
+      save: saveNone,
+      isBodyChanged: noChange,
+    });
+    expect(result.consistency).toEqual({
+      kind: "failed",
+      savedCount: 0,
+      summary: "send failed",
+    });
+    expect(result.intra).toEqual({ kind: "done", savedCount: 1 });
+  });
+
   it("returns done when every send succeeds before cancellation", async () => {
     const controller = new AbortController();
     const result = await runKouetsuConsistencyIntra<string>({
@@ -193,6 +307,32 @@ describe("runKouetsuConsistencyIntra", () => {
     });
     expect(result.consistency.kind).toBe("done");
     expect(result.intra.kind).toBe("done");
+  });
+
+  it("reports cancellation during intra processing", async () => {
+    const controller = new AbortController();
+    const intraWait = deferred<string>();
+    const intraStarted = deferred<void>();
+    const run = runKouetsuConsistencyIntra<string>({
+      scenes: [scenes[0]!],
+      mode: "multi",
+      signal: controller.signal,
+      send: async (effect, _scene, accepted) => {
+        accepted();
+        if (effect === "intra_scene") {
+          intraStarted.resolve();
+          return intraWait.promise;
+        }
+        return "ok";
+      },
+      save: saveNone,
+      isBodyChanged: noChange,
+    });
+    await intraStarted.promise;
+    controller.abort();
+    intraWait.resolve("ok");
+    const result = await run;
+    expect(result.intra).toEqual({ kind: "cancelled", savedCount: 1 });
   });
 
   it("fails consistency and skips intra when the body check throws", async () => {

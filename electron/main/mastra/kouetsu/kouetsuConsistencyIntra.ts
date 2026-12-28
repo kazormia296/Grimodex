@@ -56,6 +56,7 @@ async function runEffect<T>(
   if (effect === "consistency") {
     try {
       for (const scene of scenes) {
+        if (!scene.text.trim()) continue;
         if (await isBodyChanged(scene)) {
           return {
             kind: "failed",
@@ -75,6 +76,7 @@ async function runEffect<T>(
   let nextSave = 0;
   let saving = false;
   let savedCount = 0;
+  let cancelled = false;
 
   const saveReady = async () => {
     if (saving) return;
@@ -117,6 +119,7 @@ async function runEffect<T>(
       } catch (error) {
         outcomes[index] = { error };
       }
+      cancelled ||= signal.aborted;
       await saveReady();
     }
   };
@@ -131,9 +134,10 @@ async function runEffect<T>(
   const allOutcomesPresent = Array.from(outcomes).every(
     (outcome) => outcome !== undefined,
   );
+  if (cancelled || (signal.aborted && !allOutcomesPresent))
+    return { kind: "cancelled", savedCount };
   if (failures.length === 0 && allOutcomesPresent)
     return { kind: "done", savedCount };
-  if (signal.aborted) return { kind: "cancelled", savedCount };
   const firstError = failures[0] ?? "中断されました";
   if (failures.length === attempted && allOutcomesPresent) {
     return {
@@ -170,12 +174,14 @@ export async function runKouetsuConsistencyIntra<T>(
     acceptance.then(() => true),
     consistencyRun.then(() => false),
   ]);
-  const intraRun = accepted
-    ? runEffect("intra_scene", input)
-    : Promise.resolve<KouetsuConsistencyOutcome>({
-        kind: "skipped",
-        savedCount: 0,
-      });
+  // 既存の経路と同じ
+  const intraRun =
+    accepted || !input.scenes.some((scene) => scene.text.trim())
+      ? runEffect("intra_scene", input)
+      : Promise.resolve<KouetsuConsistencyOutcome>({
+          kind: "skipped",
+          savedCount: 0,
+        });
   const [consistency, intra] = await Promise.all([consistencyRun, intraRun]);
   return { consistency, intra };
 }
