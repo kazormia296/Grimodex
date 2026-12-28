@@ -4,7 +4,7 @@ import { connectionTestBackend } from "./mastraConnectionTest.js";
 import { generateConnectionTest } from "./mastra/agentRuntime.js";
 import * as mastraLoader from "./mastraAgentLoader.js";
 
-it("門が開なら Anthropic の失敗文に提供元の本文を含める", async () => {
+it("門が開いたら Anthropic の失敗文に提供元の本文を含める", async () => {
   const load = vi
     .spyOn(mastraLoader, "loadMastraConnectionTest")
     .mockReturnValue(generateConnectionTest);
