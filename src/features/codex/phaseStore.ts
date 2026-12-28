@@ -693,11 +693,17 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
               },
             );
             if (get().projectEpoch !== cap.projectEpoch) return;
-            cap.deleteVersion = writtenVersionOf(restored);
+            const createdVersion = writtenVersionOf(restored);
+            advancePhaseHistoryVersion(
+              cap.phase.id,
+              cap.deleteVersion,
+              createdVersion,
+            );
+            cap.deleteVersion = createdVersion;
             advancePhaseHistoryVersion(
               cap.phase.id,
               cap.logicalVersion,
-              cap.deleteVersion,
+              createdVersion,
             );
             notifyPhaseDocumentWrite(restored, "phase.create.redo");
           } finally {
@@ -1086,6 +1092,9 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
           if (get().projectEpoch !== cap.projectEpoch) return;
           const finish = beginPhaseCreationExclusion(cap.phase.entryId);
           try {
+            const deletedVersion =
+              cap.redoDeleteVersion ??
+              resolvePhaseHistoryVersion(cap.phase.id, cap.logicalVersion);
             let restored = await createStoredPhase(
               cap.projectEpoch,
               {
@@ -1099,12 +1108,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
                 // Use the most recently deleted token, not the original snapshot.
                 // Every delete→restore cycle advances monotonically and rejects
                 // editors whose session predates the deletion.
-                version:
-                  (cap.redoDeleteVersion ??
-                    resolvePhaseHistoryVersion(
-                      cap.phase.id,
-                      cap.logicalVersion,
-                    )) + 1,
+                version: deletedVersion + 1,
                 createdAt: cap.phase.createdAt,
                 updatedAt: cap.phase.updatedAt,
               },
@@ -1119,6 +1123,11 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
             const createdVersion = writtenVersionOf(restored);
             // 作り直した直後に外が書いていたら、履歴の版をそれ以上進めず、後の Redo を拒ませる。
             const intervened = restored.version !== createdVersion;
+            advancePhaseHistoryVersion(
+              cap.phase.id,
+              deletedVersion,
+              createdVersion,
+            );
             cap.redoDeleteVersion = createdVersion;
             advancePhaseHistoryVersion(
               cap.phase.id,
@@ -1168,7 +1177,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
               if (!intervened) {
                 advancePhaseHistoryVersion(
                   cap.phase.id,
-                  cap.logicalVersion,
+                  createdVersion,
                   restored.version,
                 );
               }

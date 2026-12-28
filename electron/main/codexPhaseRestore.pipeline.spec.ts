@@ -631,6 +631,35 @@ describe("段階の作り直しと独自項目の書き戻し（実 Native）", 
       }
     });
 
+    it.each(["作成", "名前変更"])(
+      "%s の Redo に続けて積み直した独自項目を Redo できる",
+      async (step) => {
+        await createPhase();
+        const label = step === "作成" ? "冬" : "春";
+        if (step === "名前変更") await phases().updatePhase(phaseId, { label });
+        await setField("雪");
+        await history().undo();
+        await setField("雨");
+        const original = await transaction("human");
+        await history().undo();
+        const before = await saved();
+        await history().undo();
+        expect(await saved()).toEqual(
+          step === "作成" ? { rows: [], overrides: [] } : expected(6),
+        );
+        await history().redo();
+        const { version } = (await saved()).rows[0];
+        expect(version).toBeGreaterThan(before.rows[0].version);
+        await history().redo();
+        expect(nativePayloads.at(-1)?.baseVersion).toBe(version);
+        expect(await saved()).toEqual({
+          rows: [{ label, version: version + 1 }],
+          overrides: [{ value: "雨" }],
+        });
+        await transaction("redo", original);
+      },
+    );
+
     async function outside(operation: string, fields: Record<string, unknown>) {
       ok(
         await otherWindow("codex_mutate", {

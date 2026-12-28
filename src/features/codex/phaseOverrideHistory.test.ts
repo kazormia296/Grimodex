@@ -28,12 +28,20 @@ const takeRead = () => {
 vi.mock("@/lib/tauri", () => ({
   invoke: (...args: unknown[]) => invoke(...args),
 }));
+vi.mock("@/features/editor/stickies/ownerStickyMemory", () => ({
+  createOwnerStickyMemory: () => ({ capture: vi.fn(), restore: vi.fn() }),
+}));
+vi.mock("./impactBaselineVisibility", () => ({
+  clearImpactBaselinePhaseDeletion: async () => {},
+  markImpactBaselinePhaseVisibleDeleted: async () => {},
+}));
 vi.mock("@/db/client", () => ({
   db: {
     select: () => ({
       from: () => ({
         where: () => ({
           limit: () => takeRead(),
+          orderBy: async () => [phase(state.version)],
           then: (
             resolve: (value: unknown[]) => void,
             reject: (reason: unknown) => void,
@@ -62,9 +70,25 @@ const rows = (value: string | null | undefined) =>
     ? []
     : [{ phaseId: "phase-1", definitionId: "field", value }];
 
-function queueForward(value: string | null | undefined) {
-  state.reads.push([phase(state.version)], [{ projectId: "project-1" }]);
-  state.reads.push([phase(state.version + 1)], rows(value));
+function queueDelete() {
+  state.reads.push(
+    [phase(state.version)],
+    [{ contextMode: "always" }],
+    [{ projectId: "project-1" }],
+  );
+}
+
+function queueRestore(readback: number) {
+  const project = [{ projectId: "project-1" }];
+  state.reads.push(project, project, [phase(readback)]);
+}
+
+function queueForward(
+  value: string | null | undefined,
+  version = state.version,
+) {
+  state.reads.push([phase(version)], [{ projectId: "project-1" }]);
+  state.reads.push([phase(version + 1)], rows(value));
 }
 
 function queueLabel(label: string) {
@@ -100,6 +124,17 @@ beforeEach(() => {
   invoke.mockImplementation(
     async (_command: string, args: { payload: Record<string, unknown> }) => {
       const payload = args.payload;
+      if (payload.operation === "phase.create") {
+        state.version = Number(payload.version);
+        state.value = undefined;
+        return { version: state.version, maintenanceTransactionId: "create" };
+      }
+      if (payload.operation === "phase.delete") {
+        if (payload.expectedVersion !== state.version)
+          throw new Error("Phase version conflict");
+        state.value = undefined;
+        return { maintenanceTransactionId: "delete" };
+      }
       const replay = payload.origin === "undo" || payload.origin === "redo";
       const baseVersion = Number(payload.baseVersion);
       state.writes.push({
@@ -214,6 +249,88 @@ describe("独自項目の履歴来歴", () => {
         externalWrite ? [nameStep] : [nameStep, fieldStep],
       );
       expect(history().future).toHaveLength(0);
+    },
+  );
+
+  it.each(["なし", "作成後", "読み直し前"])(
+    "作成の Redo 後に積み直した独自項目を Redo（外の書込み=%s）",
+    async (externalWrite) => {
+      const history = useGlobalHistoryStore.getState;
+      usePhaseStore.setState({ phasesByEntry: {}, detailOverrides: {} });
+      state.reads.push([{ projectId: "project-1" }], [phase(0)]);
+      await usePhaseStore
+        .getState()
+        .createPhase({ entryId: "entry-1", label: "phase" });
+      await addRecordedWrite("first");
+      queueReplay(undefined);
+      await history().undo();
+      await addRecordedWrite("replacement");
+      const [createStep, fieldStep] = history().past;
+      queueReplay(undefined);
+      await history().undo();
+      queueDelete();
+      await history().undo();
+      expect(history().future).toEqual([createStep, fieldStep]);
+      queueRestore(externalWrite === "読み直し前" ? 6 : 5);
+      await history().redo();
+      expect(state.version).toBe(5);
+      const conflict = externalWrite !== "なし";
+      if (conflict) state.version++;
+      queueReplay("replacement");
+      await history().redo();
+      expect(state.writes.at(-1)).toMatchObject({
+        baseVersion: 5,
+        replay: { origin: "redo", originalTransactionId: "txn-3" },
+      });
+      expect(state.value).toBe(conflict ? undefined : "replacement");
+      expect(history().past).toEqual(
+        conflict ? [createStep] : [createStep, fieldStep],
+      );
+      expect(history().future).toEqual([]);
+    },
+  );
+
+  it.each([false, true])(
+    "削除をやり直して再び戻した後に独自項目を Undo（外の書込み=%s）",
+    async (externalWrite) => {
+      const history = useGlobalHistoryStore.getState;
+      await addRecordedWrite("F");
+      await addRecordedWrite("G");
+      queueReplay("F");
+      await history().undo();
+      queueDelete();
+      await usePhaseStore.getState().deletePhase("phase-1");
+      const [fieldStep, deleteStep] = history().past;
+      async function undoDelete(version: number) {
+        queueRestore(version);
+        state.reads.push([{ id: "field" }]);
+        queueForward("F", version);
+        await history().undo();
+        expect(state.value).toBe("F");
+        expect(state.version).toBe(version + 1);
+      }
+      await undoDelete(4);
+      queueReplay("before");
+      await history().undo();
+      expect(state.value).toBe("before");
+      queueReplay("F");
+      await history().redo();
+      queueDelete();
+      await history().redo();
+      expect(history().past).toEqual([fieldStep, deleteStep]);
+      await undoDelete(8);
+      if (externalWrite) state.version++;
+      queueReplay("before");
+      await history().undo();
+      expect(state.writes.at(-1)).toMatchObject({
+        baseVersion: 9,
+        replay: { origin: "undo", originalTransactionId: "txn-1" },
+      });
+      expect(state.value).toBe(externalWrite ? "F" : "before");
+      expect(history().past).toEqual([]);
+      expect(history().future).toEqual(
+        externalWrite ? [deleteStep] : [fieldStep, deleteStep],
+      );
     },
   );
 
