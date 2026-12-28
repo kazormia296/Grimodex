@@ -220,6 +220,32 @@ async function createByAgent(name: string) {
   return [result.id];
 }
 
+async function restoreFromTrash(
+  subKind: "codex-entry" | "snippet",
+  payload: Record<string, string | null>,
+): Promise<string> {
+  const { createTrashItem } = await renderer("@/features/trash-bin/api");
+  const { dispatchDrop } = await renderer(
+    "@/features/trash-bin/pickupHandlers",
+  );
+  const item = await createTrashItem(
+    {
+      projectId,
+      kind: "structure-item",
+      subKind,
+      previewText: payload.name ?? payload.title,
+      payload,
+    },
+    { charCount: 0, isInteresting: true },
+  );
+  const kind = subKind === "codex-entry" ? "codex-panel" : "snippets-panel";
+  const start = commands.length;
+  const result = await dispatchDrop(item, { kind }, { x: 0, y: 0 }, projectId);
+  expect(result).toMatchObject({ ok: true });
+  expect(commands.slice(start)).toContain("trash_bin_restore");
+  return result.newId;
+}
+
 async function create(route: string): Promise<string[]> {
   const entry = { id: "alice", name: "アリス", type: "character" };
   if (route === "AI") return createByAgent(entry.name);
@@ -245,28 +271,34 @@ async function create(route: string): Promise<string[]> {
     return entries.map(({ id }) => id);
   }
   if (route === "復元") {
-    const { restoreCodexEntry } = await renderer(
-      "@/features/trash-bin/restorers/codex",
-    );
-    const result = await restoreCodexEntry(
-      {
-        subKind: "codex-entry",
-        payload: {
-          category: entry.type,
-          name: entry.name,
-          body: JSON.stringify({ type: "doc", content: [] }),
-          parentId: null,
-          contextMode: "mentioned",
-        },
-      },
-      { projectId },
-    );
-    expect(result).toMatchObject({ ok: true });
-    return [result.newId];
+    const id = await restoreFromTrash("codex-entry", {
+      category: entry.type,
+      name: entry.name,
+      body: JSON.stringify({ type: "doc", content: [] }),
+      parentId: null,
+      contextMode: "mentioned",
+    });
+    return [id];
   }
   const { createCodexEntry } = await renderer("@/features/codex/api");
   return [(await createCodexEntry({ ...entry, projectId })).id];
 }
+
+it("スニペットの復元では言及の再走査を予約しない", async () => {
+  const { useWorkspaceStore } = await renderer("@/features/workspace/store");
+  const workspace = path.join(root, "スニペット");
+  expect(await useWorkspaceStore.getState().openWorkspace(workspace)).toBe(
+    "opened",
+  );
+  const backfill = await renderer("@/features/codex/mentionBackfill");
+  const schedule = vi.spyOn(backfill, "scheduleMentionBackfillAfterCreate");
+  try {
+    await restoreFromTrash("snippet", { title: "メモ", body: "{}" });
+    expect(schedule).not.toHaveBeenCalled();
+  } finally {
+    schedule.mockRestore();
+  }
+});
 
 it.each(["手動", "AI", "取り込み", "復元"])(
   "%s の後、既存の場面の言及と印だけを補う",
