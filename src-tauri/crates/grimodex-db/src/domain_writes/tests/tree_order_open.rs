@@ -242,6 +242,10 @@ fn preserves_project_order_and_publishes_order_events() -> anyhow::Result<()> {
                 if old["id"] == order[1] || old["id"] == order[3] {
                     assert_ne!(old["sort_order"], new["sort_order"]);
                     old["sort_order"] = new["sort_order"].clone();
+                    let updated = parse_updated_at_instant(new["updated_at"].as_str().unwrap()).unwrap();
+                    assert!(updated > parse_updated_at_instant(old["updated_at"].as_str().unwrap()).unwrap());
+                    assert!((start..=end).contains(&updated.timestamp_millis()));
+                    old["updated_at"] = new["updated_at"].clone();
                     old["version"] = json!(2);
                 }
             }
@@ -264,24 +268,24 @@ fn preserves_project_order_and_publishes_order_events() -> anyhow::Result<()> {
             assert_eq!(events[0]["session_id"], events[1]["session_id"]);
             assert_ne!(events[0]["request_id"], events[1]["request_id"]);
             assert_ne!(events[0]["event_uid"], events[1]["event_uid"]);
-            for (event, index, key, time) in [(&events[0], 1, "a1", RFC), (&events[1], 3, "a2", LEGACY)] {
+            for (event, index, key) in [(&events[0], 1, "a1"), (&events[1], 3, "a2")] {
                 for field in ["session_id", "request_id", "event_uid"] {
                     uuid::Uuid::parse_str(event[field].as_str().unwrap())?;
                 }
                 assert_eq!(event["entity_id"], order[index]);
                 assert!(event["undo_journal_id"].is_null());
-                assert_eq!(event["occurred_at"], time);
                 assert_eq!(event["change_kind"], "order");
                 assert_eq!(event["changed_paths_json"], r#"["/sortOrder"]"#);
                 assert_eq!(event["before_version"], 1);
                 assert_eq!(event["after_version"], 2);
                 let row = after.iter().find(|row| row["id"] == order[index]).unwrap();
+                assert_eq!(event["occurred_at"], row["updated_at"]);
+                let time = chrono::DateTime::parse_from_rfc3339(row["updated_at"].as_str().unwrap())?;
+                assert_eq!(event["timestamp"], time.timestamp_millis());
                 assert_eq!(serde_json::from_str::<Value>(event["payload"].as_str().unwrap())?, json!({
                     "fields":["sortOrder"], "before":{"sortOrder":key}, "after":{"sortOrder":row["sort_order"]}
                 }));
             }
-            assert_eq!(events[0]["timestamp"], chrono::DateTime::parse_from_rfc3339(RFC)?.timestamp_millis());
-            assert!((start..=end).contains(&events[1]["timestamp"].as_i64().unwrap()));
             snapshot(db)
         })?;
         ws.open()?;
@@ -540,13 +544,21 @@ fn assigns_keys_to_groups_with_a_linked_folder_and_no_linked_scene() -> anyhow::
             seed_head(db, PROJECT, id, "folder", RFC)?;
         }
         assert_eq!(unsettled(db)?, [json!("sub-1"), json!("sub-2")]);
-        Ok(())
+        seed(db, "current", "scene", None, "a3", RFC)
     })?;
-    ws.open()?;
-    ws.db(|db| {
+    let read = |db: &Database| {
         assert!(unsettled(db)?.is_empty());
-        Ok(())
-    })
+        let past = db.with_conn(|conn| {
+            crate::narrative_extraction::related_past_scene_ids(conn, PROJECT, "current", "reading")
+        })?;
+        assert_eq!(past, ["low"]);
+        snapshot(db)
+    };
+    ws.open()?;
+    let first = ws.db(read)?;
+    ws.open()?;
+    assert_eq!(ws.db(read)?, first);
+    Ok(())
 }
 
 fn seed_parents(db: &Database) -> anyhow::Result<()> {

@@ -60,6 +60,7 @@ fn live_groups(conn: &Connection) -> anyhow::Result<Groups> {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })?;
         // ファイルと結び付いた場面を含む組は、鍵をファイル名の並び値のままにする。
+        // 外部フォルダは同期時に鍵を付け直さないので、通常の章と同じくここで確定する。
         if count > 1 && linked == 0 {
             let group = groups.entry((project, parent)).or_default();
             group.updates += usize::try_from(count - 1)?;
@@ -110,7 +111,6 @@ struct Position {
     folder: bool,
     key: String,
     version: i64,
-    updated_at: String,
 }
 
 struct ScreenOrder {
@@ -146,7 +146,6 @@ fn screen_order(
                 key,
                 folder: row.get::<_, String>("node_type")? == "folder",
                 version: row.get("version")?,
-                updated_at: row.get("updated_at")?,
             },
         );
     }
@@ -224,7 +223,7 @@ fn write_position(
         patch: [("sortOrder".into(), json!(key))].into_iter().collect(),
         base_version: Some(node.version),
         bump_version: true,
-        updated_at: node.updated_at.clone(),
+        updated_at: chrono::Utc::now().to_rfc3339(),
         change_event: None,
         timelapse_doc_step_coverage: None,
         origin: NarrativeChangeOrigin::Migration,
