@@ -1346,7 +1346,7 @@ pub fn apply_codex_rename(
             let CodexRenameApplyOutcome {
                 versions,
                 feed_events,
-                targets,
+                mut targets,
             } = apply_codex_rename_updates_in_tx(
                 conn,
                 &payload.project_id,
@@ -1429,6 +1429,10 @@ pub fn apply_codex_rename(
                 payload.timestamp,
                 &codex_rename_body_snapshot_targets(&payload.updates),
             )?;
+            // 改名元の項目は codex.renamePropagate の行で既に通知している。
+            targets.retain(|target| {
+                !matches!(target, CodexWriteTarget::Entry(id) if id == &payload.entry_id)
+            });
             append_target_events(conn, &payload.project_id, &payload.session_id, payload.timestamp, &targets)?;
             let response = json!({
                 "entityId": payload.entry_id,
@@ -10457,12 +10461,28 @@ mod tests {
 
     #[test]
     fn codex_rename_body_replacements_snapshot_scene_and_codex_on_forward_undo_redo() {
+        let entry = "codex:entry.update:codex_entry:c1";
+        let scene = "editor:scene.content_update:tree_batch:moved";
+        check_rename_body_snapshots("c2", &[entry, scene].repeat(3), 4, 7);
+        check_rename_body_snapshots("c1", &[scene, entry, scene, scene], 3, 6);
+    }
+
+    fn check_rename_body_snapshots(
+        source_entry: &str,
+        notifications: &[&str],
+        undo_sequence: i64,
+        redo_sequence: i64,
+    ) {
         let db = fixture();
         let scene_before = r#"{"type":"doc","content":[{"type":"text","text":"scene-old"}]}"#;
         let scene_after = r#"{"type":"doc","content":[{"type":"text","text":"scene-new😀"}]}"#;
         let codex_before = r#"{"type":"doc","content":[{"type":"text","text":"codex-old"}]}"#;
         let codex_after = r#"{"type":"doc","content":[{"type":"text","text":"codex-new"}]}"#;
         db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO codex_entries (id, project_id, type, name) VALUES ('c2', 'p1', 'character', 'Two')",
+                [],
+            )?;
             conn.execute(
                 "UPDATE tree_nodes SET content = ?1, char_count = 9 WHERE id = 'moved'",
                 [scene_before],
@@ -10502,7 +10522,7 @@ mod tests {
             project_id: "p1".to_string(),
             session_id: "rename-body-session".to_string(),
             surface: Some("rename-test".to_string()),
-            entry_id: "c1".to_string(),
+            entry_id: source_entry.to_string(),
             updated_at: "2026-08-13T00:00:01Z".to_string(),
             updates: updates(scene_after, codex_after, 0),
             event_summary: "{}".to_string(),
@@ -10579,7 +10599,7 @@ mod tests {
                 project_id: "p1".to_string(),
                 session_id: "rename-body-session".to_string(),
                 surface: Some("rename-test".to_string()),
-                entry_id: "c1".to_string(),
+                entry_id: source_entry.to_string(),
                 updated_at: "2026-08-13T00:00:03Z".to_string(),
                 updates: updates(scene_after, codex_after, 2),
                 event_summary: "{}".to_string(),
@@ -10593,11 +10613,7 @@ mod tests {
         .expect("redo body rename");
         assert_eq!(
             rename_notifications(&db, "rename-body-session"),
-            [
-                "codex:entry.update:codex_entry:c1",
-                "editor:scene.content_update:tree_batch:moved",
-            ]
-            .repeat(3)
+            notifications
         );
 
         db.with_conn(|conn| {
@@ -10635,25 +10651,25 @@ mod tests {
                     (
                         "codex".to_string(),
                         "c1".to_string(),
-                        4,
+                        undo_sequence,
                         codex_before.to_string()
                     ),
                     (
                         "editor".to_string(),
                         "moved".to_string(),
-                        4,
+                        undo_sequence,
                         scene_before.to_string()
                     ),
                     (
                         "codex".to_string(),
                         "c1".to_string(),
-                        7,
+                        redo_sequence,
                         codex_after.to_string()
                     ),
                     (
                         "editor".to_string(),
                         "moved".to_string(),
-                        7,
+                        redo_sequence,
                         scene_after.to_string()
                     ),
                 ]
