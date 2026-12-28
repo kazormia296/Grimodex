@@ -3,6 +3,7 @@ import {
   MASTRA_AGENT_TURN_TOTAL_TEXT_UTF16_MAX,
   type MastraAgentTurnQuestionPayload,
 } from "../shared/mastraAgentTurnWire.js";
+import { approvalFixture } from "./mastraApproval.testSupport.js";
 import { deferred } from "../test-fixtures/deferred.js";
 import { nativeSqlPolicyV3 } from "./d2aSqlPolicyFixture.js";
 import { createProfileEgressGate } from "./profileEgress.js";
@@ -297,7 +298,7 @@ it("W2: Stop drops an overflowing UI result but charges both calls", async () =>
 });
 
 it("W3: Stop cannot rescue a tree write without an undo ID as a UI proposal", async () => {
-  const h = fixture([tree]);
+  const h = fixture([tree], "", approvalFixture());
   const started = h.run();
   const { requestId, toolCallId } = await h.question;
   const answer = await h.owner.answer(h.context, {
@@ -400,7 +401,7 @@ function treePayload(question: MastraAgentTurnQuestionPayload) {
 it.each(["before", "after", "none"])(
   "S4/U5: renderer write result (Stop: %s)",
   async (when) => {
-    const h = fixture([tree]);
+    const h = fixture([tree], "", approvalFixture());
     const started = h.run();
     const question = await h.question;
     const { toolCallId } = question;

@@ -66,6 +66,7 @@ export type AgentApprovalBeginResult =
  * 画面は `get` で今の状態を確かめる。
  */
 export interface AgentApprovalChangedEvent {
+  readonly conversationId?: string;
   readonly projectId: string;
   readonly interactionId: string;
 }
