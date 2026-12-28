@@ -342,6 +342,15 @@ describe("エージェント送信のコールバック", () => {
     ]);
   });
 
+  it("旗を閉じた送信では図を含む控えからも従来の定義だけを渡す", async () => {
+    const { deps, sendAgentMessage } = setup();
+    const snapshot = [...tools, { ...tools[0]!, name: "show_figure" }];
+    await createAgentSendToLLM(deps)(msgs, snapshot);
+    expect(JSON.stringify(sendAgentMessage.mock.calls[0]![1])).toBe(
+      JSON.stringify(tools),
+    );
+  });
+
   it("実行の記録が無ければ開始とその直後の確認を省いて送信する", async () => {
     const { deps, sendAgentMessage, startAgentRun } = setup();
     await createAgentSendToLLM({ ...deps, startAgentRun: undefined })(

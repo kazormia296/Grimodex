@@ -40,7 +40,12 @@ import {
   connectionTestBackend,
   isConnectionTest,
 } from "./mastraConnectionTest.js";
-import { singleShotBackend, streamShotBackend } from "./mastraSingleShot.js";
+import {
+  singleShotAgentBackend,
+  singleShotBackend,
+  streamShotBackend,
+  type SingleShotAgentControllers,
+} from "./mastraSingleShot.js";
 import type { AgentRunLifecycle } from "./agentRunLifecycleRoute.js";
 import {
   createAgentRunSwitchCoordinator,
@@ -226,6 +231,8 @@ const RENDERER_CHRONICLE_COMMANDS = new Set([
 ]);
 
 const HUMAN_ONLY_CANONICAL_WRITER_COMMANDS = new Set([
+  "narrative_author_order_create",
+  "narrative_author_order_cancel",
   // 構造の健全性の判断（保留・確認済み・却下・再開）。人の操作の経路だけを通す。
   "narrative_structure_health_decide",
   "narrative_extraction_discard_unreadable_d4_proposal",
@@ -2327,20 +2334,20 @@ export function registerIpcRouter(
   });
   const connectionBackend =
     backend && connectionTestBackend(backend, mastraAgentTurn.open);
-  // 単発の送信だけを包む（範囲の外は従来の backend のまま）。
+  // 会話の単発・逐次送信には同じ 1 往復の実行口を使う。
+  const chatRoundTrip = mastraTurnOwner?.singleShotRoundTrip;
   const singleShotOf = (base: NapiBackendLike | null) =>
-    base &&
-    singleShotBackend(
-      base,
-      mastraAgentTurn.open,
-      mastraTurnOwner?.singleShotRoundTrip,
-    );
+    base && singleShotBackend(base, mastraAgentTurn.open, chatRoundTrip);
   const streamShotOf = (base: NapiBackendLike | null) =>
+    base && streamShotBackend(base, mastraAgentTurn.open, chatRoundTrip);
+  const singleShotAgentControllers: SingleShotAgentControllers = new Map();
+  const singleShotAgentOf = (base: NapiBackendLike | null) =>
     base &&
-    streamShotBackend(
+    singleShotAgentBackend(
       base,
       mastraAgentTurn.open,
       mastraTurnOwner?.singleShotRoundTrip,
+      singleShotAgentControllers,
     );
   const relatedScenesReconciler = createRelatedScenesReconciler({
     reconcile: async (periodic) => {
@@ -2742,9 +2749,14 @@ export function registerIpcRouter(
                       )
                     : cmd === "send_chat_message_stream"
                       ? streamShotOf(backend)
-                      : sceneWrite
-                        ? sceneWrite.wrap(backend)
-                        : backend,
+                      : cmd === "send_agent_message" ||
+                          cmd === "abort_chat_stream"
+                        ? singleShotAgentOf(
+                            sceneWrite ? sceneWrite.wrap(backend) : backend,
+                          )
+                        : sceneWrite
+                          ? sceneWrite.wrap(backend)
+                          : backend,
               shell: {
                 ...buildShellCommandHandlers(win),
                 ...injectedHandlers,

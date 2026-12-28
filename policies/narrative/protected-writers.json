@@ -115,6 +115,14 @@
     "enforcement": "active"
   },
   {
+    "aggregate": "narrative-authority",
+    "table": "narrative_author_orders",
+    "protection": "table",
+    "versionColumn": "row_version",
+    "writer": "narrative.authority",
+    "enforcement": "active"
+  },
+  {
     "aggregate": "chronicle-event",
     "table": "events",
     "protection": "table",

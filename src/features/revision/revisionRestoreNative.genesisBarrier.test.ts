@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/lib/tauri", () => ({ invoke: mocks.invoke }));
 vi.mock("@/application/project/currentProjectAuthority", () => ({
   getCurrentProjectId: () => mocks.currentProjectId,
+  subscribeCurrentProjectChange: () => () => false,
 }));
 
 import {

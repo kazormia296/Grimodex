@@ -13,6 +13,7 @@ vi.mock("./api", () => ({
 
 vi.mock("@/application/project/currentProjectAuthority", () => ({
   getCurrentProjectId: () => "p1",
+  subscribeCurrentProjectChange: () => () => false,
 }));
 
 vi.mock("@/features/settings/api", () => ({

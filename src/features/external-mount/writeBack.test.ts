@@ -1,18 +1,24 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const {
+  mockReadExternalFile,
+  mockGetExternalFileMtime,
   mockWriteExternalFile,
   mockSaveSceneContent,
   mockUpdateNode,
   mockGetNode,
 } = vi.hoisted(() => ({
   mockGetNode: vi.fn().mockResolvedValue(undefined),
+  mockReadExternalFile: vi.fn(),
+  mockGetExternalFileMtime: vi.fn(),
   mockWriteExternalFile: vi.fn().mockResolvedValue(undefined),
   mockSaveSceneContent: vi.fn().mockResolvedValue({ placedBeatPreview: null }),
   mockUpdateNode: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock("./api", () => ({
+  readExternalFile: mockReadExternalFile,
+  getExternalFileMtime: mockGetExternalFileMtime,
   writeExternalFile: mockWriteExternalFile,
 }));
 
@@ -35,6 +41,11 @@ vi.mock("./markdownBridge", () => ({
   },
 }));
 
+import {
+  forgetDiskContents,
+  isKnownDiskContent,
+  rememberDiskContent,
+} from "./diskContentBaseline";
 import { useExternalRootStore } from "./externalRootStore";
 import {
   _resetWriteBackTimers,
@@ -48,12 +59,15 @@ import {
 describe("writeBack mute", () => {
   beforeEach(() => {
     vi.useFakeTimers();
+    forgetDiskContents();
+    mockReadExternalFile.mockReset().mockResolvedValue("");
+    mockGetExternalFileMtime.mockReset().mockResolvedValue(mtime);
     mockWriteExternalFile.mockReset().mockResolvedValue(undefined);
     mockSaveSceneContent.mockReset().mockResolvedValue({
       placedBeatPreview: null,
     });
     mockUpdateNode.mockReset().mockResolvedValue(undefined);
-    useExternalRootStore.setState({ mutedWrites: [] });
+    useExternalRootStore.setState({ mutedWrites: [], conflicts: [] });
     _resetWriteBackTimers();
   });
 
@@ -62,7 +76,109 @@ describe("writeBack mute", () => {
     _resetWriteBackTimers();
   });
 
+  const sceneId = "scene-1";
+  const uri = "external-root://root-1/chapter/01.md";
+  const mtime = "2026-05-24T12:00:00.000Z";
+  const save = (text: string) =>
+    scheduleWriteBack(
+      sceneId,
+      uri,
+      JSON.stringify({ content: [{ content: [{ text }] }] }),
+    );
+  const conflict = (incomingContent: string) => ({
+    sceneId,
+    rootId: "root-1",
+    relPath: "chapter/01.md",
+    incomingContent,
+    incomingMtime: mtime,
+  });
+
+  it.each(["現在の控え", "走査用の古い控え", "控えなし"])(
+    "%s：外の本文と更新日時を競合に残し、下書きを保つ",
+    async (state) => {
+      const disk = "external\r\n";
+      if (state === "走査用の古い控え") rememberDiskContent(sceneId, uri, disk);
+      if (state !== "控えなし") rememberDiskContent(sceneId, uri, "old\n");
+      mockReadExternalFile.mockResolvedValue(disk);
+      save("local");
+      await expect(flushAllWriteBacksStrict()).rejects.toThrow();
+      expect(mockWriteExternalFile).not.toHaveBeenCalled();
+      expect(useExternalRootStore.getState().mutedWrites).toEqual([]);
+      expect(useExternalRootStore.getState().conflicts).toEqual([
+        conflict(disk),
+      ]);
+      expect(hasPendingWriteBack(sceneId)).toBe(true);
+      expect(isKnownDiskContent(sceneId, uri, "local")).toBe(false);
+    },
+  );
+
+  it("改行を揃えて照合し、次の保存では前の書込みを控えにする", async () => {
+    let disk = "old\r\n";
+    rememberDiskContent(sceneId, uri, "old\n");
+    mockReadExternalFile.mockImplementation(async () => disk);
+    mockWriteExternalFile.mockImplementation(async (_root, _path, text) => {
+      disk = text;
+    });
+    for (const text of ["first", "second"]) {
+      save(text);
+      await flushAllWriteBacksStrict();
+      expect(disk).toBe(text);
+    }
+    expect(mockReadExternalFile).toHaveBeenCalledTimes(2);
+    expect(useExternalRootStore.getState().conflicts).toEqual([]);
+  });
+
+  it("控えが無くても書く本文と同じなら書き戻す", async () => {
+    mockReadExternalFile.mockResolvedValue("local");
+    save("local");
+    await flushAllWriteBacksStrict();
+    expect(mockWriteExternalFile).toHaveBeenCalledOnce();
+    expect(useExternalRootStore.getState().conflicts).toEqual([]);
+  });
+
+  it.each(["読込み", "書込み"])(
+    "%sの失敗後に同じ下書きを再試行できる",
+    async (step) => {
+      rememberDiskContent(sceneId, uri, "old");
+      mockReadExternalFile.mockResolvedValue("old");
+      const fail =
+        step === "読込み" ? mockReadExternalFile : mockWriteExternalFile;
+      fail.mockRejectedValueOnce(new Error(step));
+      save("local");
+      await expect(flushAllWriteBacksStrict()).rejects.toThrow();
+      if (step === "読込み")
+        expect(mockWriteExternalFile).not.toHaveBeenCalled();
+      expect(hasPendingWriteBack(sceneId)).toBe(true);
+      await flushAllWriteBacksStrict();
+      expect(mockWriteExternalFile).toHaveBeenLastCalledWith(
+        "root-1",
+        "chapter/01.md",
+        "local",
+      );
+      expect(hasPendingWriteBack(sceneId)).toBe(false);
+    },
+  );
+
+  it.each(["本文", "更新日時"])(
+    "%sを読む間に届いた競合を保つ",
+    async (step) => {
+      const newer = conflict("newer");
+      mockReadExternalFile.mockResolvedValue("external");
+      const read =
+        step === "本文" ? mockReadExternalFile : mockGetExternalFileMtime;
+      read.mockImplementationOnce(async () => {
+        useExternalRootStore.getState().enqueueConflict(newer);
+        return step === "本文" ? "local" : mtime;
+      });
+      save("local");
+      await expect(flushAllWriteBacksStrict()).rejects.toThrow();
+      expect(mockWriteExternalFile).not.toHaveBeenCalled();
+      expect(useExternalRootStore.getState().conflicts).toEqual([newer]);
+    },
+  );
+
   it("mutes the path after flushing a write-back", async () => {
+    rememberDiskContent(sceneId, uri, "");
     const pmJson = JSON.stringify({
       type: "doc",
       content: [
@@ -236,6 +352,11 @@ describe("writeBack mute", () => {
       releaseDisk = resolve;
     });
     mockWriteExternalFile.mockReturnValueOnce(diskWrite);
+    rememberDiskContent(
+      "scene-order",
+      "external-root://root-1/chapter/order.md",
+      "",
+    );
     const oldPmJson = JSON.stringify({
       type: "doc",
       content: [

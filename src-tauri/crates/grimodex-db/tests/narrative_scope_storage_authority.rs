@@ -24,7 +24,7 @@
 //!    grimodex-core undo journal, which is only reached through the method J1
 //!    guard in `replay_undo_journal_via_core_in_tx`);
 //! 5. the Scene rewrites that do not advance `version`: only W1
-//!    (`tree_node_patch_with_expected_fields`, which `tree_node_patch_with_authority`
+//!    (`tree_node_patch_in_tx`, which `tree_node_patch_with_authority`
 //!    delegates to; `bumpVersion=false`) and W2
 //!    (`update_scene_to_state`, Chronicle bulk) may exist, and both keep
 //!    `updated_at` strictly later as an instant. A sixth, DR-UND-1, is not a rewrite
@@ -312,7 +312,7 @@ const MANIFEST: &[ManifestRow] = &[
     ),
     (
         "src-tauri/crates/grimodex-db/src/domain_writes.rs",
-        "tree_node_patch_with_expected_fields",
+        "tree_node_patch_in_tx",
         "UPDATE tree_nodes",
         1,
         TreeScopeWriter,
@@ -1232,7 +1232,7 @@ fn only_w1_and_w2_rewrite_a_scene_without_advancing_version() {
     let expected: BTreeSet<(String, String)> = [
         (
             "src-tauri/crates/grimodex-db/src/domain_writes.rs",
-            "tree_node_patch_with_expected_fields",
+            "tree_node_patch_in_tx",
         ),
         // DR-UND-1: finishes the row the Undo's INSERT created, in the same
         // transaction, never writing version or updated_at (class
@@ -1263,7 +1263,7 @@ fn only_w1_and_w2_rewrite_a_scene_without_advancing_version() {
     // W1: the helper is used by the writer itself.
     let w1 = hits
         .iter()
-        .find(|hit| hit.function == "tree_node_patch_with_expected_fields")
+        .find(|hit| hit.function == "tree_node_patch_in_tx")
         .expect("W1");
     assert_body_contains(w1, &["strictly_later_updated_at("]);
 

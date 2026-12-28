@@ -61,7 +61,6 @@ use super::nir1_entity_relation_index::{
     is_complete_registered_with_scratch, GraphProgressCallback, GraphWorkControl, GraphWorkStage,
     INDEX_KEY,
 };
-#[cfg(feature = "nir1-c-query-test-seam")]
 use super::project_scope_authority::registered_scope::RegisteredScope;
 use super::source_revision::{
     validation_terminated, ValidationTerminated, ValidationTerminationReason,
@@ -175,48 +174,6 @@ pub(in crate::narrative_extraction) fn archived_in_chain(
 const TRANSIENT_JSON_MULTIPLIER: usize = 8;
 const TRANSIENT_BYTES_PER_ROW: usize = 4 * 1024;
 
-#[cfg(feature = "nir1-c-query-test-seam")]
-thread_local! {
-    /// Test seam only: a query takes the live Scope authority from the
-    /// registration's copy instead of reading it again. Nothing sets it outside
-    /// `with_query_reads_from_registered_scope`, so the product query reads as before.
-    static QUERY_READS_FROM_REGISTERED_SCOPE: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-}
-
-/// Run `operation` with the query reading the Scope authority from the
-/// registration's copy (test seam only; see `QUERY_READS_FROM_REGISTERED_SCOPE`).
-#[cfg(feature = "nir1-c-query-test-seam")]
-pub(crate) fn with_query_reads_from_registered_scope<T>(operation: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            QUERY_READS_FROM_REGISTERED_SCOPE.with(|flag| flag.set(self.0));
-        }
-    }
-    let _restore = Restore(QUERY_READS_FROM_REGISTERED_SCOPE.with(|flag| flag.replace(true)));
-    operation()
-}
-
-/// The registration's copy of the Scope authority, decoded, when the test seam
-/// asks for it for this project. `None` otherwise.
-#[cfg(feature = "nir1-c-query-test-seam")]
-fn copy_scope_for_query(
-    registration: &Registration,
-    project_id: &str,
-) -> Result<Option<crate::narrative_extraction::project_scope_authority::LiveProjectScopeRead>> {
-    if !QUERY_READS_FROM_REGISTERED_SCOPE.with(std::cell::Cell::get)
-        || registration.project != project_id
-    {
-        return Ok(None);
-    }
-    registration
-        .scope_copy
-        .as_ref()
-        .map(RegisteredScope::decode)
-        .transpose()
-}
-
 #[cfg(test)]
 thread_local! {
     /// Test-only: every Revision of a query reads the project-level state
@@ -243,6 +200,7 @@ thread_local! {
     /// rows instead of re-deriving it. A query that does not reach an
     /// available Graph leaves the previous value.
     static LAST_QUERY_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static LAST_QUERY_BYTES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -469,7 +427,6 @@ struct PendingRegistration {
     project: String,
     identity: ReadIdentity,
     seal: Seal,
-    #[cfg(feature = "nir1-c-query-test-seam")]
     scope_copy: Option<RegisteredScope>,
 }
 
@@ -477,9 +434,6 @@ struct Registration {
     project: String,
     identity: ReadIdentity,
     seal: Seal,
-    #[cfg(feature = "nir1-c-query-test-seam")]
-    // Remove when queries use the registered scope.
-    #[cfg_attr(not(test), allow(dead_code))]
     scope_copy: Option<RegisteredScope>,
 }
 
@@ -744,7 +698,6 @@ impl Nir1GraphReader {
             inner: owner,
             stopped: Arc::clone(&owner_stopped),
         };
-        #[cfg(feature = "nir1-c-query-test-seam")]
         let mut scope_copy = None;
         let result = (|| {
             // The callback covers the interval inside SQLite; retain a Rust
@@ -788,9 +741,7 @@ impl Nir1GraphReader {
                     &mut registration_owner,
                     scratch_scope,
                     Some(input::REVISION_A2_BYTES),
-                    #[cfg(feature = "nir1-c-query-test-seam")]
-                    matches!(self.connection, ReaderConnection::Borrowed)
-                        .then_some(&mut scope_copy),
+                    matches!(self.connection, ReaderConnection::Borrowed).then_some(&mut scope_copy),
                 )? {
                     return Ok(None);
                 }
@@ -835,7 +786,6 @@ impl Nir1GraphReader {
                 project: project.to_owned(),
                 identity: before.clone(),
                 seal: seal.clone(),
-                #[cfg(feature = "nir1-c-query-test-seam")]
                 scope_copy,
             });
             Ok(true)
@@ -956,7 +906,6 @@ impl Nir1GraphReader {
             project: pending.project,
             identity: pending.identity,
             seal: pending.seal,
-            #[cfg(feature = "nir1-c-query-test-seam")]
             scope_copy: pending.scope_copy,
         });
         Ok(())
@@ -1126,12 +1075,6 @@ impl Nir1GraphReader {
         }
         let identity = registration.identity.clone();
         let expected_seal = registration.seal.clone();
-        #[cfg(feature = "nir1-c-query-test-seam")]
-        let mut preloaded_scope = copy_scope_for_query(registration, &request.project_id)?;
-        #[cfg(not(feature = "nir1-c-query-test-seam"))]
-        let mut preloaded_scope: Option<
-            crate::narrative_extraction::project_scope_authority::LiveProjectScopeRead,
-        > = None;
         let budget = CapacityBudget::new(sql_steps, deadline);
         let owner_stopped = Arc::new(AtomicBool::new(false));
         let (external_stop, external_deadline, finalization_signal, external_progress) =
@@ -1222,7 +1165,7 @@ impl Nir1GraphReader {
                     control,
                     &mut _observation,
                     worker_path,
-                    preloaded_scope.take(),
+                    registration.scope_copy.as_ref(),
                 )
             },
         );
@@ -1945,9 +1888,7 @@ fn query_in_snapshot(
     control: &mut dyn GraphWorkControl,
     _observation: &mut Option<&mut StageObservation>,
     worker_path: bool,
-    mut preloaded_scope: Option<
-        crate::narrative_extraction::project_scope_authority::LiveProjectScopeRead,
-    >,
+    scope_copy: Option<&RegisteredScope>,
 ) -> Result<Nir1GraphResponse> {
     let mut usage = QueryUsage::default();
     usage.admit(
@@ -2169,12 +2110,13 @@ fn query_in_snapshot(
                     #[cfg(feature = "nir1-material-diagnostics")]
                     let a3_started = _observation.as_ref().map(|_| Instant::now());
                     if first_project_reads {
-                        project_reads = Some(match preloaded_scope.take() {
-                            Some(preloaded) => Nir1ProjectReads::load_from(
+                        // Decode only after admission. A bad copy fails the query, not the authority read.
+                        project_reads = Some(match scope_copy {
+                            Some(copy) => Nir1ProjectReads::load_from(
                                 conn,
                                 &request.project_id,
                                 &request.query_scene_id,
-                                Some(preloaded),
+                                Some(copy.decode()?),
                             )?,
                             None => Nir1ProjectReads::load(
                                 conn,
@@ -2406,6 +2348,7 @@ fn query_in_snapshot(
     #[cfg(test)]
     {
         LAST_QUERY_ROWS.set(Some(usage.rows));
+        LAST_QUERY_BYTES.set(Some(usage.bytes));
         LAST_QUERY_PAGES.set(Some(usage.pages));
     }
     Ok(response)

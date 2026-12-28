@@ -1,3 +1,8 @@
+import {
+  chatToolRecordParams,
+  createFigureTurn,
+  SHOW_FIGURE,
+} from "../../../../electron/shared/chatFigureTool";
 import type {
   AgentLLMResponse,
   AgentMessagePayload,
@@ -176,6 +181,7 @@ export async function runAgentLoop(
   const toolLoop = createAgentToolLoop();
   const conversation: AgentMessagePayload[] = [...options.messages];
   const toolCallRecords = [...(resume?.toolCallRecords ?? [])];
+  const runFigure = createFigureTurn(toolCallRecords);
   let {
     totalCalls = 0,
     userQuestionCalls = 0,
@@ -334,7 +340,7 @@ export async function runAgentLoop(
         };
         const record: ToolCallRecord = {
           name: tu.name,
-          params: tu.input,
+          params: chatToolRecordParams(tu.name, tu.input),
           resultSummary: msg,
           tokensUsed: 0,
         };
@@ -360,9 +366,14 @@ export async function runAgentLoop(
       const unbind = bindAgentToolLoop(tu.input, toolLoop);
       let toolRes: ToolResult;
       try {
-        toolRes = authorization
-          ? await executeTool(tu.name, tu.id, tu.input, authorization)
-          : await executeTool(tu.name, tu.id, tu.input);
+        toolRes =
+          tu.name === SHOW_FIGURE
+            ? await runFigure(tu.id, () =>
+                executeTool(tu.name, tu.id, tu.input),
+              )
+            : authorization
+              ? await executeTool(tu.name, tu.id, tu.input, authorization)
+              : await executeTool(tu.name, tu.id, tu.input);
       } finally {
         unbind();
       }
@@ -371,7 +382,10 @@ export async function runAgentLoop(
         totalTokens += toolRes.tokensUsed;
         const record: ToolCallRecord = {
           name: toolRes.name,
-          params: tu.input,
+          params: chatToolRecordParams(tu.name, tu.input),
+          ...(tu.name === SHOW_FIGURE && toolRes.figure && !toolRes.error
+            ? { figure: toolRes.figure }
+            : {}),
           resultSummary: toolRes.summary,
           tokensUsed: toolRes.tokensUsed,
           ...(toolRes.undoId ? { undoId: toolRes.undoId } : {}),
