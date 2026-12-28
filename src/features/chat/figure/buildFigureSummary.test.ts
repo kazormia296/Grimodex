@@ -73,6 +73,58 @@ Links: 灰原 → 雪村 “疑っている”, 雪村 — 差出人不明の手
     );
   });
 
+  it.each([
+    { names: ["改名後"], text: "旧名" },
+    { names: [], text: "旧名" },
+    { names: ["　白\t百 合 "], text: "白百合" },
+    { names: ["白百合"], text: "白百\u0085合" },
+    { names: ["白百合"], text: "白\u200b百合" },
+    { names: ["白\u00ad百合"], text: "白百合" },
+    { names: ["白百合"], text: "白百\u{E0100}合" },
+    { names: ["バラ"], text: "ﾊ\u200bﾞﾗ" },
+    { names: [], text: "entry-1" },
+    { names: [], text: "ＥＮＴＲＹ-\u200b 1" },
+  ])("題・項目名・線の除外 ($names, $text)", ({ names, text }) => {
+    const input: ChatFigure = {
+      ...figure,
+      title: `前${text}後`,
+      nodes: [
+        { key: "d", name: `${text}の友人`, codexId: null },
+        { ...figure.nodes[0], codexId: "entry-10" },
+        figure.nodes[1],
+        { key: "e", name: "旧名", codexId: "entry-1" },
+      ],
+      edges: [{ ...figure.edges[0], label: `元${text}の仲間` }],
+    };
+    const excluded = { names, ids: new Set(["entry-1"]) };
+    expect(buildFigureSummary(input, excluded, "ja")).toBe(
+      "## この会話で最後に出した図\n項目: 灰原 (id: entry-10)、雪村 (id: yukimura)",
+    );
+  });
+
+  it("比較の鍵が空の名前を無視し、許可した表記をそのまま残す", () => {
+    const input = { ...figure, title: " Ａ\u200b　Ｂ\u{E0100} " };
+    const excluded = { ids: new Set(["id"]), names: ["　\u00ad"] };
+    expect(buildFigureSummary(input, excluded, "ja")).toBe(
+      buildFigureSummary(input, none, "ja"),
+    );
+    expect(buildFigureSummary(input, excluded, "ja")).toContain(input.title);
+  });
+
+  it("許可した ID の後も要約の末尾まで確認する", () => {
+    const nodes = [{ ...figure.nodes[0], codexId: "links-2" }, figure.nodes[1]];
+    const excluded = { ...none, ids: new Set(["links"]) };
+    expect(buildFigureSummary({ ...figure, nodes }, excluded, "en")).toBeNull();
+  });
+
+  it.each(["最後", "村 (ＩＤ:", "原 → 雪"])(
+    "全体の確認で除外 ID %s が残るときは要約を返さない",
+    (id) => {
+      const excluded = { ...none, ids: new Set([id]) };
+      expect(buildFigureSummary(figure, excluded, "ja")).toBeNull();
+    },
+  );
+
   it.each(["ＨＡＩＢＡＲＡ", "最後", "村 (ＩＤ:"])(
     "ID・定型文・連結部分に除外名 %s が残るときは全体を返さない",
     (name) => {
@@ -82,22 +134,35 @@ Links: 灰原 → 雪村 “疑っている”, 雪村 — 差出人不明の手
     },
   );
 
-  it("固定シードで混入箇所を変えても、除外名は出力のどこにも残らない", () => {
+  it("固定シードで混入箇所を変えても、除外名と ID は出力のどこにも残らない", () => {
     let seed = 1729;
+    const samples = [
+      "ＳeCrEt",
+      "ＳeC\u200brEt",
+      "ﾊﾞﾗ",
+      "ﾊﾞ ﾗ",
+      "entry-1",
+      "entry-\u00ad1",
+      "旧名",
+      "旧\u{E0100}名",
+    ];
     function mix(value: string) {
       seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-      return [value, `前ＳeCrEt${value}`, `${value}ﾊﾞﾗ後`, `前${value}後`][
-        seed >>> 30
-      ];
+      if (seed >>> 31) return value;
+      const sample = samples[(seed >>> 16) % samples.length];
+      return `前${sample}${value}後`;
     }
-    const excluded = { ...none, names: ["secret", "バラ"] };
+    const excluded = { ids: new Set(["entry-1"]), names: ["secret", "バラ"] };
     for (let i = 0; i < 500; i++) {
       const input = {
         ...figure,
         title: mix(figure.title),
-        nodes: figure.nodes.map((node, j) =>
-          j ? { ...node, name: mix(node.name) } : node,
-        ),
+        nodes: [
+          ...figure.nodes.map((node, j) =>
+            j ? { ...node, name: mix(node.name) } : node,
+          ),
+          { key: "d", name: "旧名", codexId: "entry-1" },
+        ],
         edges: figure.edges.map((edge) => ({
           ...edge,
           label: mix(edge.label),
@@ -105,8 +170,15 @@ Links: 灰原 → 雪村 “疑っている”, 雪村 — 差出人不明の手
       };
       const result = buildFigureSummary(input, excluded, i % 2 ? "ja" : "en");
       expect(result).toContain("灰原");
-      expect(result?.normalize("NFKC")).not.toMatch(/secret|バラ/iu);
+      for (const sample of samples) expect(result).not.toContain(sample);
     }
+  });
+
+  it("保存された項目の ID が不正なら要約を返さない", () => {
+    const nodes = [{ ...figure.nodes[0], codexId: ["entry-1"] }];
+    const input = { ...figure, nodes } as unknown as ChatFigure;
+    const excluded = { ...none, ids: new Set(["entry-1"]) };
+    expect(buildFigureSummary(input, excluded, "ja")).toBeNull();
   });
 
   it("項目が残らない場合や除外の判定に失敗した場合は null", () => {
