@@ -9470,7 +9470,7 @@ describe("NIR-1 router sender binding", () => {
       undefined,
       undefined,
       undefined,
-      { open: true, singleShotRoundTrip: vi.fn() } as never,
+      { open: true, singleShotRoundTrip: vi.fn(runRoundTrip) } as never,
     );
 
     try {
