@@ -131,6 +131,46 @@ fn replay(db: &Database, journal_id: &str, direction: &str, request_id: &str) {
 }
 
 #[test]
+fn snippet_delete_undo_preserves_usage_count() -> anyhow::Result<()> {
+    let db = fixture();
+    create(&db, create_payload("create"))?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE snippets SET usage_count = 7 WHERE id = 'snippet-1'",
+            [],
+        )?;
+        Ok(())
+    })?;
+    let mut request = delete_payload("delete", 1);
+    request.collect_links = true;
+    let deleted = delete(&db, request)?;
+    let before = deleted["usageCount"].as_i64().expect("usage count");
+    assert_eq!(before, 7);
+    assert_eq!(count(&db, "snippets"), 0);
+
+    let receipt = deleted["linkSnapshot"]["receiptId"]
+        .as_str()
+        .expect("receipt");
+    agent_undo_journal_wire_impl(
+        &db,
+        AgentUndoJournalWire {
+            payload: replay_payload("delete", "undo", "undo"),
+            link_receipt_id: Some(receipt.into()),
+            collect_links: false,
+        },
+    )?;
+    let restored: i64 = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT usage_count FROM snippets WHERE id = 'snippet-1'",
+            [],
+            |row| row.get(0),
+        )?)
+    })?;
+    assert_eq!(restored, before);
+    Ok(())
+}
+
+#[test]
 fn snippet_delete_receipt_tracks_tag_links_and_retries() -> anyhow::Result<()> {
     let db = fixture();
     let mut create_request = create_payload("create");

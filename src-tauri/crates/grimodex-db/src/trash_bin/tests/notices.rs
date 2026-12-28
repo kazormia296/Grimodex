@@ -64,6 +64,43 @@ const SCENE_LINKS: &str = "
       VALUES ('v','scene','s','{}',1);";
 
 #[test]
+fn 題も本文も空の場面はピンだけでもゴミ箱の記録対象になる() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SCENE)?;
+    run(
+        &db,
+        "UPDATE tree_nodes SET title='', content='{}' WHERE id='s';
+         INSERT INTO scene_codex_pins(scene_id,entry_id,created_at) VALUES ('s','a','2026-12-26');",
+    )?;
+    let request = json!({
+        "projectId": PROJECT, "nodeId": "s", "sessionId": "session", "collectLinks": true,
+        "requestId": "delete", "eventUid": "delete-event", "origin": "human",
+        "authorityRoute": "human-direct", "caller": "human-ui",
+        "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"]
+    });
+    let deleted = crate::domain_writes::tree_node_delete_wire_with_authority(
+        &db,
+        serde_json::from_value(request.clone())?,
+        Some(serde_json::from_value(request)?),
+    )?;
+    let snapshot = &deleted["sceneLinkSnapshots"][0];
+    assert_eq!(snapshot["sceneId"], "s");
+    let pins: i64 = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT json_extract(rows_json, '$.unsaved.scenePin') FROM trash_link_snapshots
+             WHERE receipt_id=?1",
+            [snapshot["receiptId"].as_str().expect("receipt")],
+            |row| row.get(0),
+        )?)
+    })?;
+    assert_eq!(pins, 1);
+    // captureSceneDeletion は空の場面を count と unreadable で判定する。
+    assert_eq!(snapshot["unreadable"], 0);
+    assert_eq!(snapshot["count"], pins);
+    Ok(())
+}
+
+#[test]
 fn 場面の控えない紐づけは種類と実数で知らせる() -> anyhow::Result<()> {
     let db = test_db();
     run(&db, SCENE)?;
