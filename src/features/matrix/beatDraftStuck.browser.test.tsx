@@ -7,7 +7,11 @@ import { gridBeatScope } from "@/features/editor/beat/gridBeatMutationQueue";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { hasUnresolvedMatrixBeatDrafts } from "@/lib/editorQuiescence";
 import { makeNodeData } from "@/test-utils/nodeFixture";
-import { finishBeatDraft, getBeatDraft } from "./beatDraft";
+import {
+  finishBeatDraft,
+  getBeatDraft,
+  releaseBeatDraft,
+} from "./beatDraft";
 import { deriveRows } from "./lib/deriveRows";
 import { useMatrixStore } from "./matrixStore";
 import { MatrixTable } from "./MatrixTable";
@@ -230,6 +234,28 @@ it.each(["保存中", "保存失敗後"])(
     expect(getBeatDraft(field(null))).toBeUndefined();
   },
 );
+
+it("保存に失敗した稿は、列の非表示と Matrix の取外しでも残す", async () => {
+  const save = vi.fn(() => Promise.reject(new Error()));
+  const { rerender, unmount } = render(table(undefined, columns, save));
+  const input = await openBeat(
+    await screen.findByTestId("mx-cell-1-0"),
+    "Add beat (with @太郎)",
+  );
+  await typeDraft(input, "@太郎 note");
+  await act(() => userEvent.keyboard("{Enter}"));
+  await act(async () => {});
+  expect(save).toHaveBeenCalledOnce();
+  expect(getBeatDraft(field(entry.id))?.failed).toBe(true);
+  act(() => useMatrixStore.getState().toggleHiddenColumn(entry.id));
+  rerender(table([other, scene], []));
+  expect(getBeatDraft(field(entry.id))?.text).toBe("@太郎 note");
+  expect(hasUnresolvedMatrixBeatDrafts()).toBe(true);
+  unmount();
+  expect(getBeatDraft(field(entry.id))?.text).toBe("@太郎 note");
+  expect(hasUnresolvedMatrixBeatDrafts()).toBe(true);
+  releaseBeatDraft(field(entry.id), getBeatDraft(field(entry.id))!);
+});
 
 it("画面切替で Matrix を外すと入力中の稿を解放する", async () => {
   const { unmount } = render(table());
