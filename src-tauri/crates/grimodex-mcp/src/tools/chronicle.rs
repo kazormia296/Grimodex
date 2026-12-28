@@ -849,9 +849,9 @@ pub struct UpdateEventParams {
     pub title: Option<String>,
     pub note: Option<String>,
     pub kind: Option<String>,
-    /// Omit to leave unchanged or pass an empty string to clear.
+    /// Omit to leave unchanged or pass an empty string to clear. A value a person entered cannot be cleared.
     pub primary_codex_id: Option<String>,
-    /// Omit to leave unchanged or pass an empty string to clear.
+    /// Omit to leave unchanged or pass an empty string to clear. A value a person entered cannot be cleared.
     pub location_codex_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_nullable_i64")]
     #[schemars(with = "Option<i64>")]
@@ -1647,7 +1647,7 @@ mod tests {
     #[test]
     fn event_update_schema_describes_clearing_refs() {
         let schema = serde_json::to_value(schemars::schema_for!(UpdateEventParams)).unwrap();
-        let expected = "Omit to leave unchanged or pass an empty string to clear.";
+        let expected = "Omit to leave unchanged or pass an empty string to clear. A value a person entered cannot be cleared.";
         for field in ["primary_codex_id", "location_codex_id"] {
             let description = schema["properties"][field]["description"].as_str();
             assert!(

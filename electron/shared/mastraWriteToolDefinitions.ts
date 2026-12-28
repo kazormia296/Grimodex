@@ -305,12 +305,12 @@ export function createMastraWriteToolDefinitions(): AgentReadToolDefinition[] {
           primaryCodexId: {
             type: "string",
             description:
-              "Omit to leave unchanged; pass an empty string to clear.",
+              "Omit to leave unchanged; pass an empty string to clear. A value a person entered cannot be cleared.",
           },
           locationCodexId: {
             type: "string",
             description:
-              "Omit to leave unchanged; pass an empty string to clear.",
+              "Omit to leave unchanged; pass an empty string to clear. A value a person entered cannot be cleared.",
           },
           startTime: { type: "number" },
           endTime: { type: "number" },
