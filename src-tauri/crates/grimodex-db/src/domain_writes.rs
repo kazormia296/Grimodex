@@ -2331,6 +2331,9 @@ pub mod author_orders {
     use super::*;
     use anyhow::{ensure, Result};
     use chrono::Utc;
+    use grimodex_core::narrative_scene_scope::{
+        NarrativeSceneQueryIdentityV1, NarrativeScopeConstraintV1,
+    };
     use rusqlite::Connection;
 
     #[derive(Deserialize, Serialize)]
@@ -2346,40 +2349,140 @@ pub mod author_orders {
     }
 
     impl End {
-        fn checked(&self, conn: &Connection, project: &str, seen: i64) -> Result<(&str, &str)> {
-            let (kind, id, sql) = match self {
+        fn key(&self) -> (&str, &str) {
+            match self {
+                Self::Scene { scene_id } => ("scene", scene_id),
+                Self::Event { event_id } => ("event", event_id),
+            }
+        }
+
+        fn from_row(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Self> {
+            let id = row.get(index + 1)?;
+            match row.get::<_, String>(index)?.as_str() {
+                "scene" => Ok(Self::Scene { scene_id: id }),
+                "event" => Ok(Self::Event { event_id: id }),
+                _ => Err(rusqlite::Error::InvalidQuery),
+            }
+        }
+
+        // 一覧と書込みで同じ欄を読む。場面の日付・作中順・時間軸は版だけでは判定できない。
+        fn seen(&self, conn: &Connection, project: &str) -> Result<Value> {
+            let Self::Scene { scene_id } = self else {
+                return Ok(conn
+                    .query_row(
+                        "SELECT version FROM events WHERE project_id=?1 AND id=?2",
+                        params![project, self.key().1],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?
+                    .into());
+            };
+            let mut stmt = conn.prepare_cached(
+                "SELECT n.version, n.story_time_order, n.chronicle_start_time, n.chronicle_start_minute,
+                        n.chronicle_start_granularity, n.chronicle_end_time, n.chronicle_end_minute,
+                        n.chronicle_end_granularity, n.chronicle_precision, b.query_identity_json
+                   FROM tree_nodes n LEFT JOIN narrative_scene_scope_bindings b
+                     ON b.project_id=n.project_id AND b.scene_id=n.id
+                  WHERE n.project_id=?1 AND n.id=?2 AND n.node_type='scene'",
+            )?;
+            let mut rows = stmt.query(params![project, scene_id])?;
+            let Some(r) = rows.next()? else {
+                return Ok(Value::Null);
+            };
+            Ok(json!({
+                "version": r.get::<_, i64>(0)?, "storyTimeOrder": r.get::<_, Option<String>>(1)?,
+                "chronicleStartTime": r.get::<_, Option<i64>>(2)?,
+                "chronicleStartMinute": r.get::<_, Option<i64>>(3)?,
+                "chronicleStartGranularity": r.get::<_, String>(4)?,
+                "chronicleEndTime": r.get::<_, Option<i64>>(5)?,
+                "chronicleEndMinute": r.get::<_, Option<i64>>(6)?,
+                "chronicleEndGranularity": r.get::<_, String>(7)?,
+                "chroniclePrecision": r.get::<_, String>(8)?,
+                "queryIdentity": query_identity(r.get(9)?)?
+            }))
+        }
+
+        fn checked(&self, conn: &Connection, project: &str, seen: &Value) -> Result<Value> {
+            ensure!(!self.key().1.trim().is_empty(), "AUTHOR_ORDER_STALE");
+            match self {
                 Self::Scene { scene_id } => {
+                    let current = self.seen(conn, project)?;
+                    ensure!(current == *seen, "AUTHOR_ORDER_STALE");
+                    let Value::Object(mut record) = current else {
+                        anyhow::bail!("AUTHOR_ORDER_STALE")
+                    };
                     ensure!(
-                        is_live_scene(conn, project, scene_id)?,
+                        record.remove("version").is_some_and(|v| v.is_u64()),
                         "AUTHOR_ORDER_STALE"
                     );
-                    (
-                        "scene",
-                        scene_id,
-                        "SELECT 1 FROM tree_nodes WHERE project_id=?1 AND id=?2 AND version=?3",
-                    )
+                    record.insert("sceneId".into(), json!(scene_id));
+                    Ok(Value::Object(record))
                 }
-                Self::Event { event_id } => (
-                    "event",
-                    event_id,
-                    "SELECT 1 FROM events WHERE project_id=?1 AND id=?2 AND version=?3",
-                ),
-            };
-            ensure!(
-                seen >= 0
-                    && !id.trim().is_empty()
-                    && conn.prepare(sql)?.exists(params![project, id, seen])?,
-                "AUTHOR_ORDER_STALE"
-            );
-            Ok((kind, id))
+                Self::Event { event_id } => {
+                    let version = seen
+                        .as_i64()
+                        .filter(|v| *v >= 0)
+                        .ok_or_else(|| anyhow::anyhow!("AUTHOR_ORDER_STALE"))?;
+                    let mut record = conn.query_row(
+                        "SELECT start_time, start_minute, start_granularity, end_time, end_minute, end_granularity, precision
+                           FROM events WHERE project_id=?1 AND id=?2 AND version=?3",
+                        params![project, event_id, version], |r| Ok(json!({
+                            "eventId": event_id,
+                            "startTime": r.get::<_, Option<i64>>(0)?, "startMinute": r.get::<_, Option<i64>>(1)?,
+                            "startGranularity": r.get::<_, String>(2)?,
+                            "endTime": r.get::<_, Option<i64>>(3)?, "endMinute": r.get::<_, Option<i64>>(4)?,
+                            "endGranularity": r.get::<_, String>(5)?, "precision": r.get::<_, String>(6)?
+                        })),
+                    ).optional()?.ok_or_else(|| anyhow::anyhow!("AUTHOR_ORDER_STALE"))?;
+                    record["queryIdentity"] = json!(event_axis(conn, project, event_id)?);
+                    Ok(record)
+                }
+            }
         }
     }
 
-    #[derive(Deserialize)]
+    fn query_identity(raw: Option<String>) -> Result<Option<NarrativeSceneQueryIdentityV1>> {
+        Ok(raw.as_deref().map(serde_json::from_str).transpose()?)
+    }
+
+    // 出来事は、結び付く有効な場面に共通する時間軸だけを借りる。場面の番号は残さない。
+    fn event_axis(
+        conn: &Connection,
+        project: &str,
+        event: &str,
+    ) -> Result<Option<NarrativeSceneQueryIdentityV1>> {
+        use NarrativeScopeConstraintV1::Exact;
+        let mut stmt = conn.prepare(
+            "SELECT l.scene_id, b.query_identity_json FROM scene_events l
+             LEFT JOIN narrative_scene_scope_bindings b ON b.scene_id=l.scene_id AND b.project_id=?1
+             WHERE l.event_id=?2",
+        )?;
+        let mut rows = stmt.query(params![project, event])?;
+        let mut axis = None;
+        while let Some(r) = rows.next()? {
+            if !is_live_scene(conn, project, &r.get::<_, String>(0)?)? {
+                continue;
+            }
+            let Some(next) = query_identity(r.get(1)?)? else {
+                return Ok(None);
+            };
+            if !matches!(
+                (&next.timeline, &next.worldline, &next.narrative_layer),
+                (Exact { .. }, Exact { .. }, Exact { .. })
+            ) || axis.as_ref().is_some_and(|a| a != &next)
+            {
+                return Ok(None);
+            }
+            axis = Some(next);
+        }
+        Ok(axis)
+    }
+
+    #[derive(Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     struct Seen {
-        before: i64,
-        after: i64,
+        before: Value,
+        after: Value,
     }
 
     #[derive(Deserialize)]
@@ -2398,7 +2501,8 @@ pub mod author_orders {
         project_id: String,
         session_id: String,
         order_id: String,
-        seen: i64,
+        row_version: i64,
+        seen: Seen,
     }
 
     pub fn create(
@@ -2410,8 +2514,15 @@ pub mod author_orders {
         db.with_conn_mut(|conn| {
             with_immediate_transaction(conn, |tx| {
                 let project = &input.project_id;
-                let before = input.before.checked(tx, project, input.seen.before)?;
-                let after = input.after.checked(tx, project, input.seen.after)?;
+                for end in [&input.before, &input.after] {
+                    if let End::Scene { scene_id } = end {
+                        ensure!(is_live_scene(tx, project, scene_id)?, "AUTHOR_ORDER_STALE");
+                    }
+                }
+                let before = input.before.key();
+                let after = input.after.key();
+                let ends = (input.before.checked(tx, project, &input.seen.before)?,
+                            input.after.checked(tx, project, &input.seen.after)?);
                 let order_id = uuid::Uuid::new_v4().to_string();
                 // 種別と向きを保ち、ID 中の区切り文字で衝突させない。
                 let key = serde_json::to_string(&(before, after))?;
@@ -2421,10 +2532,10 @@ pub mod author_orders {
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     params![order_id, project, before.0, before.1, after.0, after.1, key, Utc::now().to_rfc3339()],
                 )?;
-                notify(tx, project, &input.session_id, &order_id, None, context)?;
+                notify(tx, project, &input.session_id, &order_id, ends, None, context)?;
                 Ok(json!({
                     "orderId": order_id, "before": input.before, "after": input.after,
-                    "savedMark": "undetermined", "rowVersion": 0
+                    "savedMark": "undetermined", "rowVersion": 0, "seen": input.seen
                 }))
             })
         })
@@ -2438,21 +2549,18 @@ pub mod author_orders {
                 "SELECT order_id, before_kind, before_id, after_kind, after_id, saved_mark, row_version
                  FROM narrative_author_orders WHERE project_id=?1 ORDER BY created_at, order_id",
             )?;
-            let rows = stmt.query_map([project_id], |row| {
-                let end = |index: usize| -> rusqlite::Result<End> {
-                    let id = row.get(index + 1)?;
-                    match row.get::<_, String>(index)?.as_str() {
-                        "scene" => Ok(End::Scene { scene_id: id }),
-                        "event" => Ok(End::Event { event_id: id }),
-                        _ => Err(rusqlite::Error::InvalidQuery),
-                    }
-                };
-                Ok(json!({
-                    "orderId": row.get::<_, String>(0)?, "before": end(1)?, "after": end(3)?,
-                    "savedMark": row.get::<_, String>(5)?, "rowVersion": row.get::<_, i64>(6)?
-                }))
-            })?;
-            Ok(Value::Array(rows.collect::<rusqlite::Result<_>>()?))
+            let mut rows = stmt.query([project_id])?;
+            let mut orders = Vec::new();
+            while let Some(row) = rows.next()? {
+                let before = End::from_row(row, 1)?;
+                let after = End::from_row(row, 3)?;
+                orders.push(json!({
+                    "orderId": row.get::<_, String>(0)?, "before": before, "after": after,
+                    "savedMark": row.get::<_, String>(5)?, "rowVersion": row.get::<_, i64>(6)?,
+                    "seen": {"before": before.seen(conn, project_id)?, "after": after.seen(conn, project_id)?}
+                }));
+            }
+            Ok(Value::Array(orders))
         })
     }
 
@@ -2464,26 +2572,34 @@ pub mod author_orders {
         validate_renderer_authority_context_for_routes(&context, &["human-direct"])?;
         db.with_conn_mut(|conn| {
             with_immediate_transaction(conn, |tx| {
+                let key = params![input.project_id, input.order_id, input.row_version];
+                let (before, after) = tx.query_row(
+                    "SELECT before_kind, before_id, after_kind, after_id FROM narrative_author_orders
+                     WHERE project_id=?1 AND order_id=?2 AND row_version=?3",
+                    key, |r| Ok((End::from_row(r, 0)?, End::from_row(r, 2)?)),
+                ).optional()?.ok_or_else(|| anyhow::anyhow!("AUTHOR_ORDER_STALE"))?;
+                let ends = (before.checked(tx, &input.project_id, &input.seen.before)?,
+                            after.checked(tx, &input.project_id, &input.seen.after)?);
                 let removed = tx.execute(
-                    "DELETE FROM narrative_author_orders WHERE project_id=?1 AND order_id=?2 AND row_version=?3",
-                    params![input.project_id, input.order_id, input.seen],
+                    "DELETE FROM narrative_author_orders WHERE project_id=?1 AND order_id=?2 AND row_version=?3", key,
                 )?;
                 ensure!(removed == 1, "AUTHOR_ORDER_STALE");
-                notify(tx, &input.project_id, &input.session_id, &input.order_id, Some(input.seen), context)?;
+                notify(tx, &input.project_id, &input.session_id, &input.order_id, ends, Some(input.row_version), context)?;
                 Ok(json!({"orderId": input.order_id}))
             })
         })
     }
 
-    // 端点の内容は履歴にも Change Feed にも複写しない。
     fn notify(
         conn: &Connection,
         project: &str,
         session: &str,
         order_id: &str,
+        ends: (Value, Value),
         before_version: Option<i64>,
         context: RendererCanonicalWriteContext,
     ) -> Result<()> {
+        let payload = json!({"orderId": order_id, "before": ends.0, "after": ends.1});
         let (op, mutation) = if before_version.is_some() {
             ("author-order.cancel", "delete")
         } else {
@@ -2501,7 +2617,7 @@ pub mod author_orders {
                 op_type: op.into(),
                 entity_type: Some("author-order".into()),
                 entity_id: Some(order_id.into()),
-                payload: json!({"orderId": order_id}).to_string(),
+                payload: payload.to_string(),
                 timestamp: now.timestamp_millis(),
             },
             &AppendNarrativeChangeTransactionInput {
@@ -2527,7 +2643,7 @@ pub mod author_orders {
                     after_digest: None,
                     changed_paths: vec!["/author-orders".into()],
                     text_impact: None,
-                    structural_impact: None,
+                    structural_impact: Some(payload),
                 }],
             },
         )?;

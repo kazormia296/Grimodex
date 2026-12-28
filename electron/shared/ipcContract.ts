@@ -2480,20 +2480,32 @@ function requireAuthorOrderWrite(
       "projectId",
       "seen",
       ...HUMAN_DIRECT_WRITE_CONTEXT_KEYS,
-      ...(cancel ? ["orderId"] : ["before", "after"]),
+      ...(cancel ? ["orderId", "rowVersion"] : ["before", "after"]),
     ],
     command,
   );
   if (cancel) {
     requireNonEmptyString(payload, "orderId", command);
-    requireNonNegativeSafeInteger(payload, "seen", command);
-  } else {
-    const seen = requireRecord(payload, "seen", command);
-    requireExactKeys(seen, ["before", "after"], command);
-    for (const key of ["before", "after"]) {
+    requireNonNegativeSafeInteger(payload, "rowVersion", command);
+  }
+  const seen = requireRecord(payload, "seen", command);
+  requireExactKeys(seen, ["before", "after"], command);
+  for (const key of ["before", "after"]) {
+    const scene = typeof seen[key] !== "number";
+    if (scene) {
+      if (!chronicleChecks.sceneSeen(seen[key]))
+        throw new Error(`invalid scene seen for command \`${command}\``);
+      requireNonNegativeSafeInteger(
+        requireRecord(seen, key, command),
+        "version",
+        command,
+      );
+    } else {
       requireNonNegativeSafeInteger(seen, key, command);
+    }
+    if (!cancel) {
       const end = requireRecord(payload, key, command);
-      if (end.kind !== "scene" && end.kind !== "event") {
+      if (end.kind !== (scene ? "scene" : "event")) {
         throw new Error(
           `invalid args \`${key}.kind\` for command \`${command}\``,
         );
@@ -9325,7 +9337,7 @@ function requireChronicleTemporalInputsRequest(args: CommandArgs): CommandArgs {
   };
 }
 
-function requireChronicleTemporalInputsResponse(value: unknown): unknown {
+const chronicleChecks = (() => {
   type Check = (v: unknown) => boolean;
   const text: Check = (v) => typeof v === "string";
   const nullable =
@@ -9354,25 +9366,22 @@ function requireChronicleTemporalInputsResponse(value: unknown): unknown {
   const axis: Check = (v) => any(v) || exact(v) || unresolved(v);
   const time = nullable(Number.isSafeInteger);
   const revision = { version: Number.isSafeInteger, updatedAt: text };
+  const sceneTime = {
+    storyTimeOrder: nullable(text),
+    chronicleStartTime: time,
+    chronicleStartMinute: time,
+    chronicleStartGranularity: text,
+    chronicleEndTime: time,
+    chronicleEndMinute: time,
+    chronicleEndGranularity: text,
+    chroniclePrecision: text,
+    queryIdentity: nullable(
+      record({ timeline: axis, worldline: axis, narrativeLayer: axis }),
+    ),
+  };
   const valid = record({
     projectId: text,
-    scenes: list(
-      record({
-        sceneId: text,
-        storyTimeOrder: nullable(text),
-        chronicleStartTime: time,
-        chronicleStartMinute: time,
-        chronicleStartGranularity: text,
-        chronicleEndTime: time,
-        chronicleEndMinute: time,
-        chronicleEndGranularity: text,
-        chroniclePrecision: text,
-        queryIdentity: nullable(
-          record({ timeline: axis, worldline: axis, narrativeLayer: axis }),
-        ),
-        ...revision,
-      }),
-    ),
+    scenes: list(record({ sceneId: text, ...sceneTime, ...revision })),
     events: list(
       record({
         eventId: text,
@@ -9404,7 +9413,14 @@ function requireChronicleTemporalInputsResponse(value: unknown): unknown {
       }),
     ),
   });
-  if (!valid(value))
+  return {
+    valid,
+    sceneSeen: record({ ...sceneTime, version: Number.isSafeInteger }),
+  };
+})();
+
+function requireChronicleTemporalInputsResponse(value: unknown): unknown {
+  if (!chronicleChecks.valid(value))
     throw new Error("invalid chronicle_temporal_inputs_read response");
   return value;
 }

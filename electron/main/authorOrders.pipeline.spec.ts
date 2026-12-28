@@ -13,7 +13,15 @@ vi.mock("@grimodex/scan-contract", () =>
   vi.importActual("../../packages/scan-contract/src/index.ts"),
 );
 
-it("作者の前後関係を実 Native で登録し、一覧の版を使って取り消す", async () => {
+vi.mock("electron", () => ({ BrowserWindow: {}, dialog: {}, ipcMain: {} }));
+vi.mock("./windows.js", () => ({}));
+
+it("作者の前後関係を実 Native で登録し、一覧の版を使って取り消す", () =>
+  roundTrip(false));
+it("Main が束縛した両セッションを実 Native に渡して登録する", () =>
+  roundTrip(true));
+
+async function roundTrip(throughMain: boolean) {
   const { Backend } = createRequire(import.meta.url)(
     "../native/grimodex-node/grimodex-node.node",
   ) as { Backend: new (appData: string) => NapiBackendLike };
@@ -28,8 +36,9 @@ it("作者の前後関係を実 Native で登録し、一覧の版を使って�
   const run = (command: string, args: Record<string, unknown>) =>
     NAPI_COMMANDS[command].run(backend, args, {} as never);
   try {
-    await backend.openWorkspace(join(root, "workspace"));
-    const versions: number[] = [];
+    const workspace = join(root, "workspace");
+    await backend.openWorkspace(workspace);
+    const snapshots = [];
     for (const id of ["a0", "a1"]) {
       const scene = JSON.parse(
         await backend.treeNodeCreate({
@@ -41,40 +50,91 @@ it("作者の前後関係を実 Native で登録し、一覧の版を使って�
           sortOrder: id,
         }),
       );
-      versions.push(scene.version);
+      const scope = JSON.parse(
+        await backend.narrativeSceneScopeRead!({
+          projectId,
+          sceneId: id,
+          expectedWorkspacePath: workspace,
+        }),
+      );
+      snapshots.push({
+        version: scene.version,
+        storyTimeOrder: null,
+        chronicleStartTime: null,
+        chronicleStartMinute: null,
+        chronicleStartGranularity: "none",
+        chronicleEndTime: null,
+        chronicleEndMinute: null,
+        chronicleEndGranularity: "none",
+        chroniclePrecision: "exact",
+        queryIdentity: scope.binding.queryIdentity,
+      });
     }
-    const payload = {
-      ...human("create"),
+    const fields = {
       before: { kind: "scene", sceneId: "a0" },
       after: { kind: "scene", sceneId: "a1" },
-      seen: { before: versions[0], after: versions[1] },
+      seen: { before: snapshots[0], after: snapshots[1] },
     };
-    await expect(
-      backend.narrativeAuthorOrderCreate!({ ...payload, origin: "ai-apply" }),
-    ).rejects.toThrow();
-    const row = (await run("narrative_author_order_create", { payload })) as {
+    const payload = { ...human("create"), ...fields };
+    const command = "narrative_author_order_create";
+    let args: Record<string, unknown> = { payload };
+    if (throughMain) {
+      const { bindRendererAuthorityForIpc } = await import("./ipc.js");
+      args = bindRendererAuthorityForIpc(
+        command,
+        {
+          payload: {
+            projectId,
+            requestId: "create",
+            sessionId: "session",
+            origin: "human",
+            ...fields,
+          },
+        },
+        71,
+      );
+      expect(args.payload).toMatchObject({
+        authoritySessionId: expect.any(String),
+        writerSessionId: "session",
+        authorityRoute: "human-direct",
+      });
+    } else {
+      await expect(
+        backend.narrativeAuthorOrderCreate!({ ...payload, origin: "ai-apply" }),
+      ).rejects.toThrow();
+    }
+    const write = vi.spyOn(backend, "narrativeAuthorOrderCreate");
+    const row = (await run(command, args)) as {
       orderId: string;
       rowVersion: number;
+      seen: typeof fields.seen;
     };
+    expect(write).toHaveBeenCalledExactlyOnceWith(args.payload);
     expect(row).toMatchObject({
-      before: payload.before,
-      after: payload.after,
+      ...fields,
       savedMark: "undetermined",
       rowVersion: 0,
     });
     const list = () => run("narrative_author_order_list", { projectId });
-    expect(await list()).toEqual([row]);
-    const cancel = { ...human("cancel"), orderId: row.orderId };
+    const rows = (await list()) as (typeof row)[];
+    expect(rows).toEqual([row]);
+    const cancel = {
+      ...human("cancel"),
+      orderId: rows[0].orderId,
+      seen: rows[0].seen,
+    };
     await expect(
-      run("narrative_author_order_cancel", { payload: { ...cancel, seen: 1 } }),
+      run("narrative_author_order_cancel", {
+        payload: { ...cancel, rowVersion: 1 },
+      }),
     ).rejects.toThrow();
     expect(await list()).toEqual([row]);
     await run("narrative_author_order_cancel", {
-      payload: { ...cancel, seen: row.rowVersion },
+      payload: { ...cancel, rowVersion: rows[0].rowVersion },
     });
     expect(await list()).toEqual([]);
   } finally {
     await backend.shutdownWorkspaceLifecycle!();
     rmSync(root, { recursive: true, force: true });
   }
-});
+}

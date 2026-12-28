@@ -11450,7 +11450,21 @@ describe("作者の前後関係", () => {
   const fields = {
     before: { kind: "scene", sceneId: "s" },
     after: { kind: "event", eventId: "e" },
-    seen: { before: 0, after: 1 },
+    seen: {
+      before: {
+        version: 0,
+        storyTimeOrder: null,
+        chronicleStartTime: 42,
+        chronicleStartMinute: null,
+        chronicleStartGranularity: "day",
+        chronicleEndTime: null,
+        chronicleEndMinute: null,
+        chronicleEndGranularity: "none",
+        chroniclePrecision: "exact",
+        queryIdentity: null,
+      },
+      after: 1,
+    },
   };
   const write = (command: string, input: object) =>
     bindRendererAuthorityForIpc(command, {
@@ -11471,7 +11485,10 @@ describe("作者の前後関係", () => {
   });
 
   it.each([create, cancel])("%s は作者による操作だけを通す", async (cmd) => {
-    const input = cmd === create ? fields : { orderId: "id", seen: 0 };
+    const input =
+      cmd === create
+        ? fields
+        : { orderId: "id", rowVersion: 0, seen: fields.seen };
     const method = vi.fn(async () => "{}");
     const backend = {
       narrativeAuthorOrderCreate: method,
@@ -11492,10 +11509,27 @@ describe("作者の前後関係", () => {
       await expect(
         run({
           ...input,
-          seen: cmd === create ? { before: 0, after: seen } : seen,
+          seen: { ...fields.seen, after: seen },
         }),
       ).rejects.toThrow();
+      if (cmd === cancel)
+        await expect(run({ ...input, rowVersion: seen })).rejects.toThrow();
     }
+    for (const before of [
+      { ...fields.seen.before, version: -1 },
+      { ...fields.seen.before, chronicleStartTime: undefined },
+      { ...fields.seen.before, chronicleEndMinute: 1.5 },
+      { ...fields.seen.before, queryIdentity: { timeline: "x" } },
+      { ...fields.seen.before, title: "extra" },
+    ]) {
+      await expect(
+        run({ ...input, seen: { ...fields.seen, before } }),
+      ).rejects.toThrow();
+    }
+    if (cmd === create)
+      await expect(
+        run({ ...input, seen: { before: 0, after: 1 } }),
+      ).rejects.toThrow();
     await expect(run({ ...input, semanticKey: "forged" })).rejects.toThrow();
     expect(method).toHaveBeenCalledTimes(1);
   });
