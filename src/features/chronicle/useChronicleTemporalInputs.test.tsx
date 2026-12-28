@@ -9,6 +9,13 @@ const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
   read: vi.fn(),
 }));
+const apiMocks = vi.hoisted(() => ({
+  listEvents: vi.fn(),
+  listSceneEvents: vi.fn(),
+  listEventRelations: vi.fn(),
+  listEventParticipantsForProject: vi.fn(),
+}));
+vi.mock("./api", () => apiMocks);
 vi.mock("@/lib/tauri", () => ({
   isElectron: mocks.isElectron,
   invoke: mocks.invoke,
@@ -18,6 +25,7 @@ vi.mock("@/lib/chronicleTemporalInputs", () => ({
 }));
 
 import { useChronicleTemporalInputs } from "./useChronicleTemporalInputs";
+import { useChronicleQuery } from "./useChronicleQuery";
 
 const scope: ChronicleScope = {
   workspacePath: "/workspace",
@@ -62,6 +70,10 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.isElectron.mockReturnValue(true);
   mocks.read.mockResolvedValue(inputs);
+  apiMocks.listEvents.mockResolvedValue([]);
+  apiMocks.listSceneEvents.mockResolvedValue([]);
+  apiMocks.listEventRelations.mockResolvedValue([]);
+  apiMocks.listEventParticipantsForProject.mockResolvedValue([]);
 });
 
 describe("useChronicleTemporalInputs", () => {
@@ -154,5 +166,44 @@ describe("useChronicleTemporalInputs", () => {
     mocks.isElectron.mockReturnValue(false);
     renderHook(() => useChronicleTemporalInputs(scope, true, [event(1)], []));
     expect(mocks.read).not.toHaveBeenCalled();
+  });
+});
+
+describe("useChronicleQuery temporal data", () => {
+  it("returns temporal data only after an enabled query has a fresh snapshot", async () => {
+    let enabled = false;
+    let revisionCounter = 0;
+    const { result, rerender } = renderHook(() =>
+      useChronicleQuery({
+        scope,
+        enabled,
+        reloadKey: 0,
+        revisionCounter,
+      }),
+    );
+    expect(mocks.read).not.toHaveBeenCalled();
+    expect(result.current.temporal.inputs).toBeNull();
+    const temporalInputs = {
+      projectId: "project",
+      scenes: [],
+      events: [],
+      calendar: null,
+    };
+    mocks.read.mockResolvedValue(temporalInputs);
+
+    enabled = true;
+    rerender();
+    await waitFor(() => expect(result.current.isSnapshotFresh).toBe(true));
+    await waitFor(() => expect(mocks.read).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(result.current.temporal.inputs).toBe(temporalInputs),
+    );
+
+    revisionCounter = 1;
+    rerender();
+    expect(result.current.isSnapshotFresh).toBe(false);
+    expect(mocks.read).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(result.current.isSnapshotFresh).toBe(true));
+    await waitFor(() => expect(mocks.read).toHaveBeenCalledTimes(2));
   });
 });
