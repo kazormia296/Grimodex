@@ -18,7 +18,7 @@
 
 - 既存の `narrative_author_orders` を保存先として使い、追加の表・列は作らない。全口を同じ Rust のドメイン writer に集約し、承認根拠・caller・project scope は各境界で検証する。renderer から DB を直接書かない。
 - `requestId` は承認済み操作から Native まで一貫して渡し、同一 ID の再送は同じ結果を返す。意味的重複も一意制約／既存行返却で二重登録しない。異なる ID の並行作成も DB 制約で一件に収束させる。
-- 両端が同一作品内に存在すること、登録だけで作られる循環がないことを、保存と同じ DB 取引内で確認する。循環なら道筋を返し保存しない。日付・因果との不一致は拒まず保存し、表示上の警告にする。
+- 両端が同一作品内に存在することを、保存と同じ DB 取引内で確認する。一周（循環）になる登録も保存し、判定の側で「矛盾」と出す（2026-12-28 のユーザーの回答）。日付・因果との不一致も拒まず保存し、表示上の警告にする。判定の側（1-2 の関数と食い違いの一覧）は、一周を「矛盾」として扱うことを試験で確かめる。
 - 逆操作は削除＋再作成を一取引・一履歴操作として実施し、取消しで ID と作成日時を含む元行に戻す。登録・削除・逆の undo/redo と change-feed を同じ writer に束ねる。
 - 前後登録を含む一覧の応答は、作者画面・AI・MCP の認可境界で個別に許可する。現状の MCP chronicle read は登録を除外しているため、既存の除外試験を弱めず、許可範囲を狭く検証する。
 
@@ -26,7 +26,7 @@
 
 | 順 | 内容 | 試験で固定すること |
 |---|---|---|
-| 1 | Rust の共通 writer・意味キー・同一取引の端点／循環検査・requestId 冪等性 | 同一 ID 再送と同時要求で二重なし、作品越境拒否、自己循環／経路循環拒否、日付不一致は保存。 |
+| 1 | Rust の共通 writer・意味キー・同一取引の端点検査・requestId 冪等性 | 同一 ID 再送と同時要求で二重なし、作品越境拒否、自己参照の拒否、一周になる登録は保存され「矛盾」と判定される、日付不一致は保存。 |
 | 2 | undo/redo、change event/feed、外部書き込み反映の接続 | 作成・外す・逆が各一回の undo/redo で往復し、逆の復元で元の `order_id` と日時を維持。 |
 | 3 | typed IPC、main の再検証、N-API の型と経路 | 未承認、caller 不一致、別作品端点、汎用 SQL からの書込みを拒否。`requestId` と承認根拠が欠落・差替え不可。 |
 | 4 | 一覧 read の Native/IPC/MCP 接続と認可 | 作者・AI・許可接続には登録一覧を返し、非許可 reader／別作品には返さない。既存の機密・スナップショット境界を維持。 |
@@ -39,7 +39,7 @@
 
 全体で **約35〜55ファイル**（Rust 8〜14、Native 3〜6、IPC/main/preload 5〜8、AI・MCP・読み込み/抽出・画面 10〜17、試験 9〜14）。既存の大きな境界ファイルを広く改変するより writer と専用試験を追加する想定。保存 schema/migration は原則0。新しい送信先やスナップショットへの収録は含めない。
 
-- **Rust**：共通 writer、読取 projection、undo/feed 接続、Native command および transaction/権限/循環の試験。既存の因果 writer と `narrative_author_orders` の migration/constraint を確認し、テーブル変更は避ける。
+- **Rust**：共通 writer、読取 projection、undo/feed 接続、Native command および transaction/権限/一周の判定の試験。既存の因果 writer と `narrative_author_orders` の migration/constraint を確認し、テーブル変更は避ける。
 - **Native・IPC**：N-API binding、`ipcContract.ts`、main の handler/再検証、preload と呼出 wrapper、profile egress/command allowlist。承認 ID と request ID の通過を一貫させる。
 - **AI の道具**：tool schema/registry、read executor、提案・承認カード、承認後 dispatch、拒否・再送・競合試験。AI の入力に登録一覧が加わるため、**AI へ渡る内容が増える**。送信対象・機密端点の扱いを変更報告に明記し、許可済み作品の登録だけに限定する。
 - **台帳**：`policies/narrative/change-feed-writers.json` と、その operation fragment／検証試験に新しい writer と各操作を登録。`protected-writers.json` に `narrative_author_orders` の writer/protection を追加し、所有権・native writer の一覧も同期する。JSON 台帳の実変更はこの計画では行わない。
