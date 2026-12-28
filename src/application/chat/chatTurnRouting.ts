@@ -442,6 +442,7 @@ type TurnConversationState = Pick<
 export interface CapturedTurnConversation {
   turnProjectId: string;
   turnSessionId: string | null;
+  useCapturedFocus?: boolean;
   chatScope: ChatState["chatScope"];
   scopeAnchorId: ChatState["scopeAnchorId"];
   threadFocusOverride: ChatState["threadFocusOverride"];
@@ -456,9 +457,11 @@ export function isTurnConversationCurrent(
   captured: CapturedTurnConversation,
 ): boolean {
   const currentProjectId = current.activeProjectId ?? fallbackProjectId();
+  // 送信済みの Agent は開始時の focus で続ける。会話の再選択で画面の focus は消える。
   const sameThreadFocus =
+    captured.useCapturedFocus ||
     current.threadFocusOverride?.threadId ===
-    captured.threadFocusOverride?.threadId;
+      captured.threadFocusOverride?.threadId;
   const sameScene = current.activeSceneId === captured.activeSceneId;
   const sameTemporalAnchor =
     captured.effectiveSceneId !== null

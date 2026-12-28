@@ -121,6 +121,7 @@ export async function resumeAgentRun(
     createAuthorStopToolRecords,
     createTurnRecovery,
     createAssistantRowReservation,
+    holdAgentRows,
     parseMetadataRecord,
     sendableHistory,
   } = dependencies.support;
@@ -184,9 +185,7 @@ export async function resumeAgentRun(
       sameConversation() &&
       current.chatScope === state.chatScope &&
       current.scopeAnchorId === state.scopeAnchorId &&
-      current.activeSceneId === state.activeSceneId &&
-      current.threadFocusOverride?.threadId ===
-        state.threadFocusOverride?.threadId
+      current.activeSceneId === state.activeSceneId
     );
   };
   // 表示の一致は描画にだけ使い、再開済みの回は起点の権限を確認する。
@@ -387,7 +386,7 @@ export async function resumeAgentRun(
     adopted = agentRun;
     const canSaveAuthorStop = () =>
       control.stopCause === "author_stop" &&
-      sameProjection() &&
+      control.sessionId === chatSessionId &&
       coordinator.isCurrent(control) &&
       canContinue();
     const approvalTimedOut = () => control.stopReason === "approval_timeout";
@@ -483,7 +482,8 @@ export async function resumeAgentRun(
         return;
       }
     }
-    putRows([userMessage, assistantMessage]);
+    const held = holdAgentRows(control, userMessage, assistantMessage, set);
+    putRows(held.getMessages());
 
     const tools = state.sessionAgentToolsSnapshot ?? snapshotAgentTools();
     let prepared: Awaited<ReturnType<typeof prepareChatContext>> | undefined;
@@ -503,7 +503,7 @@ export async function resumeAgentRun(
         persistUnreservedFailure: () => Boolean(resumedToolCalls?.length),
       },
       getSessionId: () => chatSessionId,
-      getMessages: () => get().messages,
+      getMessages: held.getMessages,
       assertCurrent: assertTurnAuthority,
       writeGuards: [canContinue],
       debugLog,
@@ -517,13 +517,7 @@ export async function resumeAgentRun(
         !canContinue()
       )
         return;
-      set((current) => ({
-        messages: current.messages.map((message) =>
-          message.id === reply.id
-            ? { ...message, content: message.content + text }
-            : message,
-        ),
-      }));
+      held.update({ content: held.rows.assistant.content + text });
     });
     turnRuntime.setPendingDeltaFlusher(batcher.flush);
     try {
@@ -581,11 +575,11 @@ export async function resumeAgentRun(
                 mentionedSceneIds: turn.mentionedSceneIds,
                 mentionedCodexIds: turn.mentionedCodexIds,
                 inputPinnedEntryIds: current.inputPinnedEntryIds,
-                excludedAutoEntryIds: current.excludedAutoEntryIds,
+                excludedAutoEntryIds: state.excludedAutoEntryIds,
                 sessionStableCodexIds: current.sessionStableCodexIds,
                 sessionStableContextInitialized:
                   current.sessionStableContextInitialized,
-                includeBodies: current.includeBodies,
+                includeBodies: state.includeBodies,
                 includeMapBoard: current.includeMapBoard,
                 mapBoardId: current.mapBoardId,
                 trackRecallPromote: false,
@@ -684,7 +678,8 @@ export async function resumeAgentRun(
           set,
           runtime: userQuestionRuntime,
           projectId,
-          sceneId: effectiveSceneId,
+          sceneId:
+            state.chatScope === "scene" ? activeSceneId : effectiveSceneId,
           getSessionId: () => chatSessionId,
           dismissNote: agentControl.userDismissMessage,
         });
@@ -891,13 +886,7 @@ export async function resumeAgentRun(
               return;
             resumedToolCalls.push(record);
             const metadata = JSON.stringify({ tool_calls: resumedToolCalls });
-            set((current) => ({
-              messages: current.messages.map((message) =>
-                message.id === reply.id && message.role === "assistant"
-                  ? { ...message, metadata }
-                  : message,
-              ),
-            }));
+            held.update({ metadata });
           },
           onTextChunk: (text) => {
             if (shouldAbortTurn()) return;
@@ -1029,6 +1018,7 @@ export async function resumeAgentRun(
       tokensIn: result?.tokensIn,
       tokensOut: result?.tokensOut,
     };
+    held.rows.assistant = lastMessage;
     const hasResumedToolCalls = Boolean(resumedToolCalls?.length);
     putRows(
       observedText ||

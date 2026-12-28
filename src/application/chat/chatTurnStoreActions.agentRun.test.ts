@@ -138,6 +138,7 @@ beforeEach(() => {
   });
   useChatStore.setState({
     activeSceneId: "scene",
+    threadFocusOverride: null,
     activeProjectId: session.projectId,
     activeSessionId: session.id,
     sessions: [session],
@@ -245,11 +246,23 @@ describe("AgentRun の開始から保存まで", () => {
     );
   });
 
+  async function expectSaved(text: string) {
+    const rows = await Promise.all(
+      vi.mocked(chatApi.addMessage).mock.results.map(({ value }) => value),
+    );
+    expect(rows).toMatchObject([
+      { sessionId: session.id, role: "user", content: "作者の発言" },
+      { sessionId: session.id, role: "assistant", content: text },
+    ]);
+    return rows;
+  }
+
   function startQuestion() {
     const create = vi.spyOn(routes, "createTurnControl");
     vi.mocked(chatApi.sendAgentMessage).mockResolvedValueOnce({
       stopReason: "tool_use",
       blocks: [
+        { type: "text", content: "途中" },
         {
           type: "tool_use",
           name: "ask_user",
@@ -271,115 +284,172 @@ describe("AgentRun の開始から保存まで", () => {
     return { sending, waiting, ready };
   }
 
-  it.each(["会話", "場面", "スコープ", "プロジェクト", "別会話で停止"])(
-    "送信中の質問を残して切り替え、元の会話で続ける（%s）",
-    async (change) => {
-      const other = { ...session, id: "other" };
-      vi.spyOn(chatApi, "listMessages").mockResolvedValue([]);
-      vi.mocked(chatApi.getSessionForProject).mockImplementation(async (id) =>
-        id === session.id ? session : other,
-      );
-      const { ready, sending, waiting } = startQuestion();
-      try {
-        const turn = await ready();
-        const chat = useChatStore.getState();
-        if (change === "場面") chat.setActiveSceneId("scene-2");
-        else if (change === "スコープ") chat.setChatScope("project");
-        else if (change === "プロジェクト")
-          chat.setActiveProjectId("project-2");
-        else await chat.selectSession(other.id);
-        expect(useChatStore.getState().activeSessionId).not.toBe(session.id);
-        expect(waiting()).toBe(true);
-        expect(turn.aborted).toBe(false);
-        if (change === "別会話で停止") {
-          chat.stopGeneration();
-          expect(turn.aborted).toBe(true);
-          expect(waiting()).toBe(false);
-          return;
-        }
-        if (change === "場面") chat.setActiveSceneId("scene");
-        if (change === "スコープ") chat.setChatScope("scene");
-        if (change === "プロジェクト")
-          chat.setActiveProjectId(session.projectId);
-        await chat.selectSession(session.id);
-        expect(useChatStore.getState().activeSessionId).toBe(session.id);
-        chat.resolveUserQuestion({
-          answers: [{ questionIndex: 0, question: "質問", text: "回答" }],
-        });
-        expect(waiting()).toBe(false);
-        await sending;
-        expect(turn.aborted).toBe(false);
-        expect(chatApi.sendAgentMessage).toHaveBeenCalledTimes(2);
-      } finally {
-        if (waiting()) useChatStore.getState().stopGeneration();
-        await sending;
-      }
-    },
-  );
-
-  it("外部の再読込で元の場面が消えた時だけ質問と回を閉じる", async () => {
-    const { processExternalEventsForTest } =
-      await import("@/features/concurrency/externalWriteFeed");
-    const { registerExternalWriteProjectors } =
-      await import("@/application/externalWrites/externalWriteProjectors");
-    registerExternalWriteProjectors({
-      reloadForeshadows: vi.fn(),
-      bumpChronicleRevision: vi.fn(),
-      reloadPlotThreads: vi.fn(),
-      reloadLabels: vi.fn(),
-      reloadProjects: vi.fn(),
-    });
-    const reload = () =>
-      processExternalEventsForTest(
-        [
-          {
-            id: 1,
-            eventUid: "event",
-            projectId: session.projectId,
-            sessionId: "external",
-            sequence: 1,
-            domain: "grid",
-            opType: "node.delete",
-            entityType: "node",
-            entityId: "scene",
-            sceneId: "scene",
-            payload: "{}",
-            timestamp: 1,
-            prevHash: "0",
-            hash: "1",
-          },
-        ],
-        session.projectId,
-      );
-    const tree = useTreeStore.getState();
-    useTreeStore.setState({
-      activeSceneId: "scene",
-      nodes: [
-        { id: "scene", nodeType: "scene" } as (typeof tree.nodes)[number],
-      ],
-      reloadTreeOrThrow: vi.fn().mockResolvedValue(undefined),
-    });
+  it.each([
+    "会話",
+    "場面",
+    "スコープ",
+    "focus",
+    "プロジェクト",
+    "別会話で停止",
+    "再読込",
+  ])("送信中の質問を残して切り替え、元の会話で続ける（%s）", async (change) => {
+    const other = { ...session, id: "other" };
+    vi.spyOn(chatApi, "listMessages").mockResolvedValue([]);
+    vi.mocked(chatApi.getSessionForProject).mockImplementation(async (id) =>
+      id === session.id ? session : other,
+    );
+    if (change === "focus")
+      useChatStore.setState({
+        threadFocusOverride: { threadId: "t", title: "注視" },
+      });
     const { ready, sending, waiting } = startQuestion();
     try {
       const turn = await ready();
-      await reload();
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().messages.at(-1)?.content).toBe("途中"),
+      );
+      const chat = useChatStore.getState();
+      if (change === "場面") chat.setActiveSceneId("scene-2");
+      else if (change === "スコープ") chat.setChatScope("project");
+      else if (change === "プロジェクト") chat.setActiveProjectId("project-2");
+      else await chat.selectSession(other.id);
+      expect(useChatStore.getState().activeSessionId).not.toBe(session.id);
       expect(waiting()).toBe(true);
       expect(turn.aborted).toBe(false);
-      useTreeStore.setState({
-        reloadTreeOrThrow: async () =>
-          useTreeStore.setState({ activeSceneId: "fallback", nodes: [] }),
+      expect(useChatStore.getState().messages).toEqual([]);
+      if (change === "別会話で停止") {
+        chat.stopGeneration();
+        expect(turn.aborted).toBe(true);
+        expect(waiting()).toBe(false);
+        await sending;
+        await expectSaved("途中");
+        expect(useChatStore.getState().messages).toEqual([]);
+        return;
+      }
+      if (change === "場面") chat.setActiveSceneId("scene");
+      if (change === "スコープ") chat.setChatScope("scene");
+      if (change === "プロジェクト") chat.setActiveProjectId(session.projectId);
+      await chat.selectSession(session.id);
+      expect(useChatStore.getState().activeSessionId).toBe(session.id);
+      expect(useChatStore.getState().messages).toMatchObject([
+        { role: "user", content: "作者の発言" },
+        { role: "assistant", content: "途中" },
+      ]);
+      chat.resolveUserQuestion({
+        answers: [{ questionIndex: 0, question: "質問", text: "回答" }],
       });
-      await reload();
       expect(waiting()).toBe(false);
-      expect(turn.aborted).toBe(true);
-    } finally {
-      if (useChatStore.getState().pendingUserQuestionBySession?.size)
-        useChatStore.getState().stopGeneration();
+      if (change === "再読込") useChatStore.setState({ messages: [] });
       await sending;
-      useTreeStore.setState(tree);
+      expect(turn.aborted).toBe(false);
+      expect(chatApi.sendAgentMessage).toHaveBeenCalledTimes(2);
+      const saved = await expectSaved("途中\n\n応答");
+      if (change !== "再読込")
+        expect(useChatStore.getState().messages).toMatchObject(saved);
+    } finally {
+      if (waiting()) useChatStore.getState().stopGeneration();
+      await sending;
     }
-    expect(chatApi.sendAgentMessage).toHaveBeenCalledOnce();
   });
+
+  it("回答待ちの回の行を直接削除できない", async () => {
+    gate.enabled = false;
+    const remove = vi
+      .spyOn(chatApi, "deleteMessages")
+      .mockResolvedValue(undefined);
+    const { ready, sending } = startQuestion();
+    try {
+      await ready();
+      const chat = useChatStore.getState();
+      for (const row of chat.messages) await chat.deleteMessage(row.id);
+      expect(remove).not.toHaveBeenCalled();
+      expect(useChatStore.getState().messages).toHaveLength(2);
+    } finally {
+      useChatStore.getState().stopGeneration();
+      await sending;
+    }
+  });
+
+  it.each(["tree.node.delete", "tree.aiPlanUndo", "grid"])(
+    "外部削除で focus 中の起点が消えた時だけ質問と回を閉じる（%s）",
+    async (opType) => {
+      const { processExternalEventsForTest } =
+        await import("@/features/concurrency/externalWriteFeed");
+      const { registerExternalWriteProjectors } =
+        await import("@/application/externalWrites/externalWriteProjectors");
+      registerExternalWriteProjectors({
+        reloadForeshadows: vi.fn(),
+        bumpChronicleRevision: vi.fn(),
+        reloadPlotThreads: vi.fn(),
+        reloadLabels: vi.fn(),
+        reloadProjects: vi.fn(),
+      });
+      const reload = (id: string) =>
+        processExternalEventsForTest(
+          [
+            {
+              id: 1,
+              eventUid: "event",
+              projectId: session.projectId,
+              sessionId: "external",
+              sequence: 1,
+              domain: opType === "grid" ? "grid" : "tree",
+              opType,
+              entityType:
+                opType === "tree.aiPlanUndo" ? "tree_plan" : "tree_node",
+              entityId: "parent",
+              sceneId: null,
+              payload: JSON.stringify(
+                opType === "tree.aiPlanUndo"
+                  ? { affectedIds: [id] }
+                  : { deletedIds: ["parent", id] },
+              ),
+              timestamp: 1,
+              prevHash: "0",
+              hash: "1",
+            },
+          ],
+          session.projectId,
+        );
+      const tree = useTreeStore.getState();
+      useTreeStore.setState({
+        activeSceneId: "scene",
+        nodes: [
+          { id: "scene", nodeType: "scene" } as (typeof tree.nodes)[number],
+        ],
+        reloadTreeOrThrow: vi.fn().mockResolvedValue(undefined),
+      });
+      useChatStore.setState({
+        threadFocusOverride: { threadId: "t", title: "注視" },
+      });
+      // 描画フレームが来る前に削除が通知されても、受け取った本文は回に残る。
+      vi.stubGlobal("requestAnimationFrame", () => 1);
+      const { ready, sending, waiting } = startQuestion();
+      try {
+        const turn = await ready();
+        useChatStore.getState().setActiveSceneId("other");
+        await reload("other");
+        expect(waiting()).toBe(true);
+        expect(turn.aborted).toBe(false);
+        if (opType !== "tree.node.delete")
+          useTreeStore.setState({
+            reloadTreeOrThrow: async () =>
+              useTreeStore.setState({ activeSceneId: "fallback", nodes: [] }),
+          });
+        await reload("scene");
+        expect(waiting()).toBe(false);
+        expect(turn.aborted).toBe(true);
+      } finally {
+        if (useChatStore.getState().pendingUserQuestionBySession?.size)
+          useChatStore.getState().stopGeneration();
+        await sending;
+        vi.unstubAllGlobals();
+        useTreeStore.setState(tree);
+      }
+      expect(chatApi.sendAgentMessage).toHaveBeenCalledOnce();
+      await expectSaved("途中");
+    },
+  );
 
   it("結果、質問、回答、計数を順に送り、遅い通知も次の送信より先に通す", async () => {
     const firstCut = deferred();

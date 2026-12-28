@@ -1,4 +1,8 @@
 import type { ChatState } from "./chatStoreTypes";
+import {
+  parseChangePayload,
+  payloadStringArray,
+} from "@/features/concurrency/changeEventPayload";
 import { subscribeExternalWrites } from "@/features/concurrency/externalWriteListReloads";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { isChatAuthorityMutationBlocked } from "./chatScopeStoreActions";
@@ -43,6 +47,7 @@ export function installChatNavigationBlockers(input: {
   setChatTreeMoveBlocker(() => input.hasPendingPersistence());
   setChatSceneTransitionBlocker(() => {
     const state = input.getState();
+    // 同時に動く回は一つ。並行化時は切替対象の回の回答待ちを判定する。
     const activeTurnSurface = input.activeTurnSurface();
     return (
       input.hasPendingPersistence() ||
@@ -61,22 +66,28 @@ export function installChatNavigationBlockers(input: {
     const chat = input.getState();
     if (!chat.pendingUserQuestionBySession?.size) return;
     const tree = useTreeStore.getState();
-    if (
-      !events.some(
-        (event) =>
-          event.projectId === tree.projectId && event.domain === "grid",
-      )
-    )
-      return;
     for (const {
       sessionId,
       projectId,
       sceneId,
     } of chat.pendingUserQuestionBySession.values()) {
+      if (projectId !== tree.projectId || !sceneId) continue;
+      const missing = !tree.nodes.some((node) => node.id === sceneId);
       if (
-        projectId === tree.projectId &&
-        sceneId &&
-        !tree.nodes.some((node) => node.id === sceneId)
+        events.some((event) => {
+          if (event.projectId !== projectId) return false;
+          if (event.domain === "grid") return missing;
+          if (event.domain !== "tree") return false;
+          const data = parseChangePayload(event.payload);
+          if (event.opType === "tree.aiPlanUndo")
+            return (
+              missing &&
+              payloadStringArray(data, "affectedIds").includes(sceneId)
+            );
+          if (event.opType !== "tree.node.delete") return false;
+          const deleted = payloadStringArray(data, "deletedIds");
+          return deleted.length ? deleted.includes(sceneId) : missing;
+        })
       ) {
         chat._cancelPendingUserQuestion?.(sessionId);
       }

@@ -336,6 +336,103 @@ describe("ChatPanel", () => {
     vi.mocked(chatApi.listSessions).mockResolvedValue([]);
     expect(viewport).toHaveTextContent("答えを待っている");
     expect(viewport).toHaveTextContent("どちらに進む？");
+    act(() =>
+      useChatStore.setState({
+        messages: [
+          {
+            id: "u",
+            role: "user",
+            sessionId: "A",
+            content: "質問です",
+            createdAt: "1",
+          },
+          {
+            id: "a",
+            role: "assistant",
+            sessionId: "A",
+            content: "途中です",
+            createdAt: "2",
+          },
+        ],
+      }),
+    );
+    for (const id of ["u", "a"]) {
+      await user.click(await screen.findByTestId(`message-actions-${id}`));
+      expect(
+        screen.getByTestId(`message-actions-menu-${id}`),
+      ).toBeInTheDocument();
+      expect(screen.queryByTestId(`delete-message-${id}`)).toBeNull();
+      await user.keyboard("{Escape}");
+    }
+  });
+
+  it("場面を移った後も作品履歴と検索結果に元の会話の回答待ちを示す", async () => {
+    const { ChatHistoryPanel } = await import("./ChatHistoryPanel");
+    const { useChatHistoryStore } = await import("./chatHistoryStore");
+    const session = (await chatApi.getSessionForProject("A", "proj-1"))!;
+    const previous = useChatHistoryStore.getState();
+    useChatStore.setState({
+      activeSessionId: "B",
+      activeSceneId: "other",
+      isStreaming: true,
+      sessions: [],
+      pendingUserQuestionBySession: new Map([
+        [
+          "A",
+          {
+            sessionId: "A",
+            projectId: "proj-1",
+            sceneId: "scene",
+            toolCallId: "ask",
+            spec: { questions: [] },
+            dismissNote: "",
+          },
+        ],
+      ]),
+    });
+    useChatHistoryStore.setState({
+      loadSessions: vi.fn(),
+      sessions: [
+        {
+          ...session,
+          title: "会話A",
+          msgCount: 1,
+          codexCount: 0,
+          snippetCount: 0,
+          firstUserMessage: null,
+        },
+      ],
+    });
+    const view = render(<ChatHistoryPanel />);
+    try {
+      expect(screen.getByText("答えを待っている")).toBeInTheDocument();
+      act(() =>
+        useChatHistoryStore.setState({
+          isSearchMode: true,
+          searchResults: [
+            {
+              sessionId: "A",
+              sessionTitle: "会話A",
+              nodeId: null,
+              snippetAnchorId: null,
+              codexAnchorId: null,
+              msgId: "u",
+              role: "user",
+              content: "発言",
+              highlightedContent: "発言",
+              createdAt: session.createdAt,
+              sessionUpdatedAt: session.updatedAt,
+            },
+          ],
+        }),
+      );
+      expect(screen.getByRole("button", { name: /会話A/ })).toHaveTextContent(
+        "答えを待っている",
+      );
+    } finally {
+      view.unmount();
+      useChatHistoryStore.setState(previous);
+    }
   });
 
   it("renders empty state when no messages", () => {

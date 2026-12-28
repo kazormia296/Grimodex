@@ -398,6 +398,7 @@ async function setup() {
         sessions: [],
         inputPinnedEntryIds: [],
         excludedAutoEntryIds: [],
+        includeBodies: false,
         sessionStableCodexIds: [],
       }) as unknown as import("./chatStoreTypes").ChatState,
   );
@@ -1315,47 +1316,64 @@ it.each(["update_event", "list_events", "undeclared"])(
   },
 );
 
-it.each(["描画前", "描画後", "窓の終了", "失敗", "作者停止後に切替"])(
-  "再開の途中の本文を停止時の画面と保存で確かめる（%s）",
-  async (when) => {
-    db = db.filter(({ id }) => id !== assistant.id);
-    const { resume, actions, chat, runtime } = await setup();
-    chat.setState({ messages: db });
-    let frame: (() => void) | undefined;
-    vi.stubGlobal("requestAnimationFrame", (callback: () => void) => {
-      frame = callback;
-      return 1;
+it.each([
+  "描画前",
+  "描画後",
+  "窓の終了",
+  "失敗",
+  "作者停止後に切替",
+  "別会話で停止",
+])("再開の途中の本文を停止時の画面と保存で確かめる（%s）", async (when) => {
+  db = db.filter(({ id }) => id !== assistant.id);
+  const { resume, actions, chat, runtime } = await setup();
+  chat.setState({ messages: db });
+  let frame: (() => void) | undefined;
+  vi.stubGlobal("requestAnimationFrame", (callback: () => void) => {
+    frame = callback;
+    return 1;
+  });
+  vi.stubGlobal("cancelAnimationFrame", () => {});
+  const screen = () =>
+    chat.getState().messages.find(({ id }) => id === assistant.id)?.content;
+  resumeTools(["update_event"], "途中");
+  const tool = mocks.tool.getMockImplementation()!;
+  let atStop: string | undefined;
+  mocks.tool.mockImplementationOnce(async (...args) => {
+    expect(chat.getState().isStreaming).toBe(true);
+    if (when === "別会話で停止")
+      chat.setState({ activeSessionId: "other", messages: [] });
+    if (when === "描画後") frame!();
+    if (when === "窓の終了") actions.stopGeneration("window_close");
+    else if (when === "失敗") runtime.coordinator.abort();
+    else actions.stopGeneration("author_stop", "author_button");
+    atStop = screen();
+    if (when === "作者停止後に切替")
+      chat.setState({ activeSceneId: "next", messages: [] });
+    return tool(...args);
+  });
+  await resume!();
+  frame?.();
+  const byAuthor = when === "描画前" || when === "描画後";
+  expect(atStop).toBe(
+    when === "別会話で停止"
+      ? undefined
+      : byAuthor || when === "作者停止後に切替"
+        ? "途中"
+        : "",
+  );
+  if (byAuthor || when === "作者停止後に切替" || when === "別会話で停止") {
+    expect(screen()).toBe(byAuthor ? "途中" : undefined);
+    expect(storedReply()).toMatchObject({
+      sessionId: "session",
+      content: "途中",
     });
-    vi.stubGlobal("cancelAnimationFrame", () => {});
-    const screen = () =>
-      chat.getState().messages.find(({ id }) => id === assistant.id)?.content;
-    resumeTools(["update_event"], "途中");
-    const tool = mocks.tool.getMockImplementation()!;
-    let atStop: string | undefined;
-    mocks.tool.mockImplementationOnce(async (...args) => {
-      if (when === "描画後") frame!();
-      if (when === "窓の終了") actions.stopGeneration("window_close");
-      else if (when === "失敗") runtime.coordinator.abort();
-      else actions.stopGeneration("author_stop", "author_button");
-      atStop = screen();
-      if (when === "作者停止後に切替")
-        chat.setState({ activeSceneId: "next", messages: [] });
-      return tool(...args);
-    });
-    await resume!();
-    frame?.();
-    const byAuthor = when === "描画前" || when === "描画後";
-    expect(atStop).toBe(byAuthor || when === "作者停止後に切替" ? "途中" : "");
-    if (byAuthor) {
-      expect(screen()).toBe("途中");
-      expect(storedReply().content).toBe("途中");
-    } else {
-      expect(screen()).toBeUndefined();
-      expect(mocks.add).not.toHaveBeenCalled();
-      expect(events()).toEqual(["resume_ack", "closed"]);
-    }
-  },
-);
+    expect(notificationRequests()[1]).toMatchObject({ word: "author_stop" });
+  } else {
+    expect(screen()).toBeUndefined();
+    expect(mocks.add).not.toHaveBeenCalled();
+    expect(events()).toEqual(["resume_ack", "closed"]);
+  }
+});
 
 it("再開の起点より古い本文なしの書込み行は文脈と送信を変えない", async () => {
   const history = originalRows();
@@ -2976,6 +2994,37 @@ function expectDelivery(index: number, value: string, cache = true) {
   expect(audit.operationId).toBe(notificationRequests()[0]!.operationId);
 }
 
+it("再開後に別会話へ移っても開始時の除外と本文設定で送る", async () => {
+  const { resume, chat } = await setup();
+  chat.setState({ excludedAutoEntryIds: ["exclude"], includeBodies: false });
+  const load = deferred<void>();
+  mocks.list.mockImplementationOnce(async () => {
+    await load.promise;
+    return db;
+  });
+  mocks.prepare.mockImplementationOnce(async (input) => ({
+    ...preparedContext,
+    prompt: `${input.excludedAutoEntryIds.join()}:${input.includeBodies}`,
+  }));
+  const task = resume!();
+  await vi.waitFor(() => expect(mocks.list).toHaveBeenCalled());
+  expect(chat.getState().isStreaming).toBe(true);
+  chat.setState({
+    activeSessionId: "other",
+    chatScope: "project",
+    messages: [],
+    excludedAutoEntryIds: [],
+    includeBodies: true,
+  });
+  load.resolve();
+  await task;
+  expect(mocks.send.mock.calls[0]?.[0][0]).toEqual({
+    role: "system",
+    content: "exclude:false",
+  });
+  expect(chat.getState().messages).toEqual([]);
+});
+
 it("再開中は表示を切り替えても質問が残り、元の会話の回答で続く", async () => {
   const { chat, runtime, task } = await waitForAnswer();
   const turn = runtime.coordinator.current()!;
@@ -3003,6 +3052,14 @@ it("再開中は表示を切り替えても質問が残り、元の会話の回�
   expect(turn.aborted).toBe(false);
   expect(mocks.send).toHaveBeenCalledOnce();
   expect(chat.getState().pendingUserQuestionBySession.size).toBe(0);
+  for (const messages of [chat.getState().messages, db]) {
+    expect(messages.find(({ id }) => id === user.id)?.content).toBe(
+      user.content,
+    );
+    expect(messages.find(({ id }) => id === assistant.id)?.content).toContain(
+      "続き",
+    );
+  }
 });
 
 it.each(["session", "other"])(
@@ -3187,7 +3244,11 @@ it.each(
     expect(mocks.send).toHaveBeenCalledOnce();
     expectDelivery(0, text());
     expect(mocks.prepare).toHaveBeenCalledTimes(2);
-    expect(mocks.prepare.mock.calls[1]![0]).toMatchObject(input);
+    expect(mocks.prepare.mock.calls[1]![0]).toMatchObject({
+      ...input,
+      excludedAutoEntryIds: [],
+      includeBodies: false,
+    });
     expect(injections()).toEqual([
       emptyCut,
       { ...emptyCut, items: source.codex ? [item] : [] },

@@ -254,7 +254,6 @@ export const useChatStore = create<ChatState>()((set, get, store) => ({
   setPendingLookupText: (text) => set({ pendingLookupText: text }),
 
   // --- Session management ---
-
   ...createChatSessionStoreActions({
     set,
     get,
@@ -287,6 +286,7 @@ export const useChatStore = create<ChatState>()((set, get, store) => ({
         chatApi.clearProjectChatHistory(projectId),
     },
     runtime: {
+      activeTurn: turnRuntime.coordinator.current,
       snapshotAgentTools,
       resetRecallPromote: () => resetRecallPromote(recallPromoteTracker),
       hasPendingCompletedTurnPersistence: () =>

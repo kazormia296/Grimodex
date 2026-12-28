@@ -5,6 +5,7 @@ import {
   clearedSessionScopeState,
   enqueueSessionMutation,
   invalidateSessionScopeAuthority,
+  isCapturedWorkspaceCurrent,
   isSameCapturedSession,
   isSessionListLoadAuthorityCurrent,
   isSessionMutationAuthorityCurrent,
@@ -28,6 +29,8 @@ import { purgeChatInputDrafts } from "@/features/chat/chatInputDraftPurge";
 import { isIpcLifecycleCancellation } from "@/lib/tauri";
 import { isTreeNavigationLeaseActive } from "@/lib/chatNavigationGuard";
 import { streamBlocksChatSelection } from "./chatScopeStoreActions";
+import { overlayAgentRows } from "./chatTurnUserRow";
+import type { TurnCoordinator } from "@/features/chat/turn/turnCoordinator";
 import { PROFILE_ACTIVATION_UI_ENABLED } from "@/features/profile-egress/profileActivationAvailability";
 import { useAiSettingsStore } from "@/features/chat/store";
 
@@ -65,6 +68,7 @@ interface ChatSessionRepository {
 }
 
 interface ChatSessionActionRuntime {
+  activeTurn?: TurnCoordinator["current"];
   snapshotAgentTools: () => ChatState["sessionAgentToolsSnapshot"];
   resetRecallPromote: () => void;
   hasPendingCompletedTurnPersistence: () => boolean;
@@ -436,6 +440,13 @@ export function createChatSessionStoreActions(
             throw new Error("chat session scope mismatch");
           }
           if (!isSessionMutationAuthorityCurrent(authority, get())) return;
+          const turn = runtime.activeTurn?.();
+          const rows =
+            turn?.request.projectId === projectId &&
+            turn.sessionId === sessionId &&
+            isCapturedWorkspaceCurrent(turn.request.workspace)
+              ? turn.rows
+              : undefined;
           const [messages, summaries] = await Promise.all([
             repository.listMessages(sessionId),
             repository.listSummaries(sessionId),
@@ -449,7 +460,7 @@ export function createChatSessionStoreActions(
           }
           set({
             activeSessionId: sessionId,
-            messages,
+            messages: rows ? overlayAgentRows(messages, rows) : messages,
             isLoadingMessages: false,
             summaryCount: summaries.length,
             maxSummaryGeneration:

@@ -20,6 +20,7 @@ import {
 import { ensureTokenizer } from "@/features/chat/contextBuilder";
 import * as bridge from "@/lib/tauri";
 import * as engine from "./chatTurnMastraEngine";
+import { holdAgentRows } from "./chatTurnUserRow";
 import * as reservations from "./chatAssistantRowReservation";
 import * as runWiring from "./agentRunTurnWiring";
 import { pendingCompletedTurnPersistence as pending } from "./pendingCompletedTurnPersistence";
@@ -244,7 +245,9 @@ function executionContext(): MastraTurnExecutionContext {
     projectId: admission.projectId,
     projectLoaded: admission.projectLoaded,
     currentSceneId: "scene-1",
+    questionSceneId: "scene-1",
     chatMessageId: "assistant-1",
+    updateAssistant: vi.fn(),
     userMessageId: admission.userMessage.id,
     assistantMessage: {
       id: "assistant-1",
@@ -732,6 +735,59 @@ describe("Mastra の道具だけの返答の保存", () => {
       } satisfies MastraAgentTurnStartOutcome;
     });
   }
+
+  it("質問の期限切れで main が stopped を通知した時点で回答待ちを閉じる", async () => {
+    useChatStore.setState({
+      sessionAgentToolsSnapshot: AGENT_TOOLS.filter(
+        ({ name }) => name === "ask_user",
+      ),
+    });
+    const unregister = vi.fn();
+    mastraMocks.registerQuestion.mockResolvedValueOnce(unregister);
+    const waiting = () =>
+      useChatStore.getState().pendingUserQuestionBySession.has(session.id);
+    const states: boolean[] = [];
+    respond({ stoppedReason: "aborted" }, () => {
+      const { runtime, set, projectId, sceneId, dismissNote } = mastraMocks
+        .registerQuestion.mock.lastCall![2] as Parameters<
+        typeof import("./mastraAgentTurnResponder").registerMastraAgentTurnResponder
+      >[2];
+      runtime.register(
+        {
+          projectId,
+          sceneId,
+          sessionId: session.id,
+          toolCallId: "ask",
+          dismissNote,
+          spec: { questions: [] },
+        },
+        vi.fn(),
+        set,
+      );
+      unregister.mockImplementation(() => runtime.cancel(session.id, "ask"));
+      states.push(useChatStore.getState().isStreaming, waiting());
+      emitProgress(2, { kind: "stopped", reason: "user-stop" });
+      states.push(waiting());
+    });
+    await useChatStore.getState().sendMessage("test");
+    expect(states).toEqual([true, true, false]);
+    expect(unregister).toHaveBeenCalledOnce();
+  });
+
+  it("別会話の表示に移っても開始した会話に利用者の発言と返答を保存する", async () => {
+    respond({ finalText: "recovered" }, () => {
+      expect(useChatStore.getState().isStreaming).toBe(true);
+      useChatStore.setState({ activeSessionId: "other", messages: [] });
+    });
+    await useChatStore.getState().sendMessage("test");
+    expect(
+      vi.mocked(chatApi.addMessage).mock.calls.map((args) => args.slice(0, 3)),
+    ).toEqual([
+      [session.id, "user", "test"],
+      [session.id, "assistant", "recovered"],
+    ]);
+    expect(useChatStore.getState().messages).toEqual([]);
+  });
 
   describe.each(["openai", "openai-compatible"] as const)(
     "関係の道（%s）",
@@ -2152,13 +2208,23 @@ describe("Mastra の途中の本文と会話の束縛", () => {
     context: MastraTurnExecutionContext,
     row = context.assistantMessage,
   ) {
-    let state = { ...useChatStore.getState(), messages: [row] };
+    let state = {
+      ...useChatStore.getState(),
+      activeSessionId: context.chatSessionId,
+      messages: [row],
+    };
     context.set = vi.fn((update) => {
       state = {
         ...state,
         ...(typeof update === "function" ? update(state) : update),
       };
     });
+    context.updateAssistant = holdAgentRows(
+      { sessionId: context.chatSessionId },
+      admission.userMessage,
+      context.assistantMessage,
+      context.set,
+    ).update;
     return () => state.messages;
   }
 
@@ -2289,33 +2355,6 @@ describe("Mastra attempt terminal cleanup", () => {
         expect(unregisterQuestion).toHaveBeenCalledOnce();
     },
   );
-
-  it("recovers an assistant row in the start session", async () => {
-    mastraMocks.start.mockReset().mockResolvedValue({
-      kind: "completed",
-      response: { blocks: [] },
-    });
-    mastraMocks.registerQuestion.mockReset().mockResolvedValue(vi.fn());
-    mastraMocks.listenProgress.mockReset().mockResolvedValue(vi.fn());
-    mastraMocks.flushSceneWrites.mockReset().mockResolvedValue(undefined);
-    const runtime = {
-      claimMastraTurn: vi.fn(() => true),
-      hasActiveMastraTurn: vi.fn(() => false),
-      releaseMastraTurn: vi.fn(),
-      setStreamCleanup: vi.fn(),
-      clearStreamCleanupIf: vi.fn(),
-    };
-    const attempt = createMastraTurnAttempt(admission, runtime as never)!;
-    await attempt.preflight;
-    await attempt.run(executionContext());
-
-    expect(
-      attempt.recoverAssistant(undefined, "recovered", "gpt-test", "{}"),
-    ).toMatchObject({
-      sessionId: admission.chatSessionId,
-      content: "recovered",
-    });
-  });
 
   it.each([
     ["completed", { kind: "completed", response: { blocks: [] } }],

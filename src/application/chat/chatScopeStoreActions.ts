@@ -28,6 +28,7 @@ type ChatScopeActions = Pick<
   | "setChatScope"
 >;
 
+// 同時に動く回は一つ。並行化時は選択対象の回ごとに回答待ちを判定する。
 export function streamBlocksChatSelection(
   state: Pick<ChatState, "isStreaming" | "pendingUserQuestionBySession">,
 ): boolean {
@@ -230,6 +231,8 @@ export function createChatScopeStoreActions(
         if (resetSceneScope) {
           // 回答待ちでない通常のストリームは、以前の場面に確定してから表示を消す。
           if (streamBlocksChatSelection(current)) {
+            const turn = runtime.turnRuntime.coordinator.current();
+            if (turn && !turn.aborted) turn.stoppedBySceneReset = true;
             current.stopGeneration();
           }
           invalidateSessionScopeAuthority();

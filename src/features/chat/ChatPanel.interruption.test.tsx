@@ -712,7 +712,6 @@ it.each(["send", "app_shutdown", "renderer_lost"] as const)(
       .mockReturnValue({
         preflight: Promise.resolve(true),
         skip: vi.fn(),
-        recoverAssistant: vi.fn(),
         run: vi.fn(),
         release: vi.fn(),
       });

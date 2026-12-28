@@ -192,6 +192,7 @@ export {
 
 export { isTruncatedStopReason };
 export {
+  holdAgentRows,
   markFailedReply,
   mentionedScenesMetadata,
   replaceReplyRow,

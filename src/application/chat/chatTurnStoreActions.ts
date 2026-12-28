@@ -32,7 +32,6 @@ import {
 } from "./chatTurnPayload";
 import { maybeRunSummarization } from "./chatSummarization";
 import { createAgentSendToLLM } from "./chatAgentSendToLLM";
-import * as h from "./chatAgentToolHandlers";
 import {
   stopTurnForAuthorityChange,
   isCapturedProjectCurrent,
@@ -58,6 +57,7 @@ import {
   markFailedReply,
   replaceReplyRow,
   userRowApi,
+  holdAgentRows,
   withTurnRows,
   mentionedScenesMetadata,
   retryOptions,
@@ -141,7 +141,7 @@ import type { cliApi, codexAppApi } from "@/features/chat/lazyRuntimeApi";
 import { createChatTurnLifecycle } from "./chatTurnLifecycle";
 import type { CaptureCurrentChatInputSubmission } from "@/lib/tauri";
 
-const { hasUnsafeFallback, withUiOperationLimit } = h;
+const loadAgentToolHandlers = () => import("./chatAgentToolHandlers");
 
 export interface ChatTurnStoreActionCompositionPorts extends ChatTurnStorePorts {
   prepareChatTurn: (input: ChatTurnPreflightInput) => ChatTurnPreflightDecision;
@@ -331,6 +331,7 @@ export function createChatTurnStoreActions(
         isTurnConversationCurrent(get(), getCurrentProjectId, {
           ...preflight,
           turnSessionId,
+          useCapturedFocus: useAgentPath && transportStarted,
         });
       const sendConditionIsCurrent = (): boolean =>
         isTurnSendConditionUnchanged(preflight, transportStarted);
@@ -562,7 +563,19 @@ export function createChatTurnStoreActions(
       const tools =
         agentModeForThisSend && useAgentPath ? turnAgentToolsSnapshot : [];
 
-      const unsafeFallback = hasUnsafeFallback(tools, turnRoute?.provider);
+      let handlers;
+      if (useAgentPath || options?._mastraOnly) {
+        try {
+          handlers = await loadAgentToolHandlers();
+        } catch (error) {
+          return failBeforeTransport(error);
+        }
+        if (cancelBeforeTransport()) return;
+      }
+      const unsafeFallback = handlers?.hasUnsafeFallback(
+        tools,
+        turnRoute?.provider,
+      );
       const fallbackRefusalText = i18next.t(
         "agentRunInterrupt.rewriteUnavailable",
       );
@@ -644,6 +657,14 @@ export function createChatTurnStoreActions(
           ?.titleManual === 0;
       // 通常モードと同じ L1〜L4 を注入し、Agent は未注入の項目を必要に応じて検索する。
       if (useAgentPath) {
+        const h = handlers!;
+        const { withUiOperationLimit } = h;
+        const { rows, update, getMessages } = holdAgentRows(
+          sendControl,
+          userMsg,
+          assistantMsg,
+          set,
+        );
         let systemPromptForAgent = "";
         let sentSystemPromptForAgent = "";
         let sentAgentContextLayers: LayerBreakdown[] = [];
@@ -654,7 +675,7 @@ export function createChatTurnStoreActions(
           chatApi,
           getSessionId: () => sessionIdForPersist,
           message: assistantMsg,
-          getMessages: () => get().messages,
+          getMessages,
           assertCurrent: assertTurnAuthority,
           writeGuards: [capturedWorkspaceIsCurrent, capturedProjectIsCurrent],
           onAbandoned: () =>
@@ -694,7 +715,6 @@ export function createChatTurnStoreActions(
             canFinalize: () =>
               canFinalizeStoppedAgentTurn() ||
               (sendControl.phase !== "persisting" && mayStoreReceivedTurn()),
-            get,
             set,
             assistantMessageId: assistantMsg.id,
             getSessionId: () => sessionIdForPersist,
@@ -925,14 +945,25 @@ export function createChatTurnStoreActions(
             systemPrompt: agentControl.researchSubagentSystem,
             limitMessage: agentControl.researchLimitMessage,
           });
+          // focus で送信先の場面を外しても、質問は起点の場面の削除に追従する。
+          const questionSceneId =
+            chatScope === "scene" ? activeSceneId : effectiveSceneId;
+          const agentTextBatcher = createAgentTextBatcher((text) => {
+            if (!isCurrentTurn() || authorStop.dropsPendingText()) return;
+            update({ content: rows.assistant.content + text });
+          });
           const handleAskUserTool = h.createAskUserToolHandler({
             set,
             runtime: userQuestionRuntime,
             projectId: turnProjectId,
-            sceneId: effectiveSceneId,
+            sceneId: questionSceneId,
             getSessionId: () => sessionIdForPersist ?? activeSessionId,
             dismissNote: agentControl.userDismissMessage,
-            checkpoint: agentRun?.checkpoint,
+            checkpoint: (cut) => {
+              // 質問を表示する前に、未描画の本文も回へ渡す。
+              agentTextBatcher.flush();
+              agentRun?.checkpoint(cut);
+            },
           });
           const guardedExecuteTool = h.createGuardedExecuteTool({
             executeTool: toolContext.executeTool,
@@ -953,23 +984,6 @@ export function createChatTurnStoreActions(
           });
           // client tool は private Agent だけ。Public RAG は tools=[] の Web 検索のみ。
           let parentInputTokenDrift = createInputTokenDriftTotals();
-          const agentTextBatcher = createAgentTextBatcher((text) => {
-            if (!isCurrentTurn() || authorStop.dropsPendingText()) return;
-            set((s) => {
-              const msgs = [...s.messages];
-              const index = msgs.findIndex(
-                (message) => message.id === assistantMsg.id,
-              );
-              const assistant = index >= 0 ? msgs[index] : undefined;
-              if (assistant?.role === "assistant") {
-                msgs[index] = {
-                  ...assistant,
-                  content: assistant.content + text,
-                };
-              }
-              return { messages: msgs };
-            });
-          });
           let agentLoopResult!: Awaited<ReturnType<typeof runAgentLoop>>;
           let completion = null;
           try {
@@ -980,9 +994,11 @@ export function createChatTurnStoreActions(
                   projectId: turnProjectId,
                   projectLoaded: preflight.projectLoaded,
                   currentSceneId: effectiveSceneId,
+                  questionSceneId,
                   chatMessageId: assistantMsg.id,
                   userMessageId: userMsg.id,
                   assistantMessage: assistantMsg,
+                  updateAssistant: update,
                   messages: agentMsgs,
                   route: turnRoute,
                   systemCacheSegments: systemCacheSegmentsForAgent ?? null,
@@ -1123,7 +1139,9 @@ export function createChatTurnStoreActions(
                     return;
                   authorStop.noteCompletion(record, succeededAfterStop);
                   accToolCalls.push(record);
-                  recovery.publishToolCalls(assistantMsg.id, accToolCalls);
+                  update({
+                    metadata: JSON.stringify({ tool_calls: accToolCalls }),
+                  });
                 },
                 onTextChunk: (text) => {
                   assistantRow.observeText(text);
@@ -1182,9 +1200,7 @@ export function createChatTurnStoreActions(
 
           // 引用の事後検証: 不正 URL を排除 + 本文中の裏付けなし URL を検出。
           const safeCitations = sanitizeCitations(citations);
-          const answerForCheck =
-            get().messages.find((message) => message.id === assistantMsg.id)
-              ?.content ?? "";
+          const answerForCheck = rows.assistant.content;
           const unbackedUrls = findUnbackedUrls(answerForCheck, safeCitations);
           if (unbackedUrls.length > 0) {
             debugLog.warn(
@@ -1209,38 +1225,17 @@ export function createChatTurnStoreActions(
             ...(safeCitations.length > 0 ? { citations: safeCitations } : {}),
             ...(cost != null ? { cost } : {}),
           });
-          set((s) => {
-            const msgs = [...s.messages];
-            const index = msgs.findIndex(
-              (message) => message.id === assistantMsg.id,
-            );
-            const assistant = index >= 0 ? msgs[index] : undefined;
-            if (assistant?.role === "assistant") {
-              msgs[index] = { ...assistant, metadata: finalAgentMetadata };
-            }
-            return { messages: msgs };
-          });
+          update({ metadata: finalAgentMetadata });
 
           turnCoordinator.transition(sendControl, "persisting");
           const userMetadata = mentionedScenesMetadata(options);
-          const lastMsg = get().messages.find(
-            (message) => message.id === assistantMsg.id,
-          );
+          // 回答待ちでない場面の強制切替で破棄した Mastra の途中行は確定しない。
+          const lastMsg =
+            mastraTurnAdmitted && sendControl.stoppedBySceneReset
+              ? undefined
+              : rows.assistant;
           // 実際のモデルを完了時に固定し、再試行も同じ ID と値を使う。
           const agentModel = currentModel || undefined;
-          const assistantForPersistence =
-            mastraTurnAdmitted &&
-            transportStarted &&
-            !stoppedAgentTurnCanFinalize
-              ? (mastraTurnAttempt?.recoverAssistant(
-                  lastMsg,
-                  agentLoopResult.finalText ||
-                    (outputTruncated ? "" : undefined),
-                  agentModel,
-                  finalAgentMetadata,
-                ) ?? lastMsg)
-              : lastMsg;
-          // 表示先から消えた返信の復元は保存用。使用量と題名には表示中の行を使う。
           await recovery.persistAgentTurn({
             memorySaved: completion?.memorySaved,
             mastraWord: mastraTurnAdmitted
@@ -1258,7 +1253,7 @@ export function createChatTurnStoreActions(
             model: currentModel || null,
             route: turnRoute,
             assistantRow,
-            lastMessage: assistantForPersistence,
+            lastMessage: lastMsg,
             agentModel,
             agentTokensIn,
             agentTokensOut,
@@ -1275,7 +1270,12 @@ export function createChatTurnStoreActions(
                   !sendConditionLost &&
                   (mastraTurnAdmitted || sendConditionIsCurrent()),
                 sessionId: sessionIdForPersist,
-                lastMessage: lastMsg,
+                // 使用量と題名の処理は従来どおり、表示に残っている返答に限る。
+                lastMessage: get().messages.some(
+                  ({ id }) => id === assistantMsg.id,
+                )
+                  ? lastMsg
+                  : undefined,
                 previousMessages: prevMessages,
                 content,
                 model: agentModel,

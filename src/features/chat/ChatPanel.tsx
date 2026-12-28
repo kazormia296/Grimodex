@@ -1287,7 +1287,7 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
         onSaveSnippetQuick={handleSaveSnippetQuick}
         onSaveSnippetDetailed={handleSaveSnippetDetailed}
         onEdit={handleEditMessage}
-        onDelete={handleDeleteMessage}
+        onDelete={isStreaming ? undefined : handleDeleteMessage}
         onRegenerate={
           isLoadingSessions || isLoadingMessages ? undefined : handleRegenerate
         }
@@ -1303,6 +1303,7 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
     [
       handleContextMenu,
       handleDeleteMessage,
+      isStreaming,
       handleEditMessage,
       handleExtractCodexDetailed,
       handleExtractCodexQuick,

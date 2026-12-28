@@ -238,10 +238,6 @@ export function createTurnRecovery(input: {
     titleLanguage: string;
   }) => void;
   persistCompletedTurn: (input: CompletedTurn) => Promise<void>;
-  publishToolCalls: (
-    assistantMessageId: string,
-    toolCalls: ToolCallRecord[],
-  ) => void;
   persistApprovalTimedOutReply: (input: {
     assistantRow: AssistantRowReservation;
     canPersist: () => boolean;
@@ -255,7 +251,6 @@ export function createTurnRecovery(input: {
   ) => Promise<boolean>;
   finalizeStoppedAgentTurnAfterTransport: (input: {
     canFinalize: () => boolean;
-    get: ChatStoreActionPorts["get"];
     set: ChatStoreActionPorts["set"];
     assistantMessageId: string;
     getSessionId: () => string | null;
@@ -558,7 +553,6 @@ export function createTurnRecovery(input: {
 
   const finalizeStoppedAgentTurnAfterTransport = async (args: {
     canFinalize: () => boolean;
-    get: ChatStoreActionPorts["get"];
     set: ChatStoreActionPorts["set"];
     assistantMessageId: string;
     getSessionId: () => string | null;
@@ -602,22 +596,13 @@ export function createTurnRecovery(input: {
       return true;
     }
     const sessionId = args.getSessionId();
-    const assistant = args
-      .get()
-      .messages.find((message) => message.id === args.assistantMessageId);
+    const rows = args.sendControl.rows;
+    const latestAssistant = rows?.assistant ?? input.assistantMessage;
     const approvalTimedOut = args.sendControl.stopReason === "approval_timeout";
     const stoppedMetadata = stoppedAgentMetadata(
-      assistant?.metadata,
+      latestAssistant.metadata,
       approvalTimedOut,
     );
-    args.set((state) => ({
-      messages: state.messages.map((message) =>
-        message.id === args.assistantMessageId
-          ? { ...message, metadata: stoppedMetadata }
-          : message,
-      ),
-    }));
-
     const userMetadata =
       args.options?.mentionedSceneIds &&
       args.options.mentionedSceneIds.length > 0
@@ -626,33 +611,24 @@ export function createTurnRecovery(input: {
           })
         : undefined;
     const promptSnapshot = args.getPromptSnapshot() || args.getSystemPrompt();
-    const latestAssistant = args
-      .get()
-      .messages.find((message) => message.id === args.assistantMessageId);
     const persistedMetadata = metadataForPersistence(
       stoppedMetadata,
-      latestAssistant?.content,
+      latestAssistant.content,
       args.assistantRow.reserved,
     );
     const hasReplacement =
-      Boolean(latestAssistant?.content) || args.assistantRow.reserved;
+      Boolean(latestAssistant.content) || args.assistantRow.reserved;
     const writeOnly =
-      !latestAssistant?.content && input.authorStop?.hasAuthorStoppedWrite();
-    // 予約も本文も無い新しい行は、画面の行も保存と同じ列にする（開き直しても中身が変わらないように）。
-    if (
-      !latestAssistant?.content &&
-      !args.assistantRow.reserved &&
-      persistedMetadata !== stoppedMetadata
-    )
-      args.set((state) => ({
-        messages: state.messages.map((message) =>
-          message.id === args.assistantMessageId
-            ? { ...message, metadata: persistedMetadata }
-            : message,
-        ),
-      }));
+      !latestAssistant.content && input.authorStop?.hasAuthorStoppedWrite();
+    const stopped = { ...latestAssistant, metadata: persistedMetadata };
+    if (rows) rows.assistant = stopped;
+    args.set((state) => ({
+      messages: state.messages.map((message) =>
+        message.id === args.assistantMessageId ? stopped : message,
+      ),
+    }));
     const recoverableStoppedAssistant =
-      latestAssistant?.role === "assistant" &&
+      latestAssistant.role === "assistant" &&
       (latestAssistant.content || approvalTimedOut || writeOnly) &&
       sessionId
         ? {
@@ -697,7 +673,7 @@ export function createTurnRecovery(input: {
             persistAssistant: async () => {
               await args.assistantRow.persist(
                 sessionId,
-                latestAssistant?.content ?? "",
+                latestAssistant.content,
                 {
                   model: args.getModel() || undefined,
                   metadata: persistedMetadata,
@@ -976,27 +952,6 @@ export function createTurnRecovery(input: {
           log("ChatStore", "agent title generation", detail);
         });
       void runtime.trackTurn(titleGeneration);
-    },
-
-    // 完了した道具の記録を、画面の assistant 行の metadata へ写す。
-    publishToolCalls(
-      assistantMessageId: string,
-      toolCalls: ToolCallRecord[],
-    ): void {
-      input.set((s) => {
-        const msgs = [...s.messages];
-        const index = msgs.findIndex(
-          (message) => message.id === assistantMessageId,
-        );
-        const assistant = index >= 0 ? msgs[index] : undefined;
-        if (assistant?.role === "assistant") {
-          msgs[index] = {
-            ...assistant,
-            metadata: JSON.stringify({ tool_calls: toolCalls }),
-          };
-        }
-        return { messages: msgs };
-      });
     },
 
     persistCompletedTurn,

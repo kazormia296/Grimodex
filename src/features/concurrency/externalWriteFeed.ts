@@ -330,14 +330,17 @@ async function fanOut(
   const projectors = getExternalWriteProjectors();
   const domains = new Set(events.map((e) => e.domain));
   const bulkTargets = new Map<ChangeEventRow, ChronicleBulkChangeTargets>();
+  // AI 計画の取消しの affectedIds には削除以外も含むので、購読側の判定前に木を読み直す。
+  let reloadTree = domains.has("grid");
   for (const event of events) {
     const targets = parseChronicleBulkChangeTargets(event);
     if (targets) bulkTargets.set(event, targets);
+    reloadTree ||=
+      !!targets?.sceneIds.size ||
+      (event.domain === "tree" &&
+        ["tree.node.delete", "tree.aiPlanUndo"].includes(event.opType));
   }
-  if (
-    domains.has("grid") ||
-    [...bulkTargets.values()].some((targets) => targets.sceneIds.size > 0)
-  ) {
+  if (reloadTree) {
     await useTreeStore.getState().reloadTreeOrThrow(projectId);
     if (!isAuthoritative()) return;
   }
@@ -358,12 +361,9 @@ async function fanOut(
     await projectors.reloadForeshadows(projectId);
     if (!isAuthoritative()) return;
   }
-  // 以下 3 ドメインは metadata 系（Rust agent_writes / MCP が記録する）。
-  // 従来 fanOut は grid/codex/snippet/foreshadow の 4 ドメインしか反映せず、
-  // 別プロセス（MCP 等）が年表(event)・プロット・ラベルを書いても UI が stale
-  // なままだった。各ドメインの再ロード権威に合わせて反映する。再ロードは
-  // application-owned projector boundary に委譲し、この transport が各 feature
-  // store を直接 import しないようにする。
+  // 別プロセス（Rust agent_writes / MCP）の metadata 変更も各ドメインに反映する。
+  // この transport から各 feature store を直接 import せず、再ロードは
+  // application-owned projector boundary に委譲する。
   if (domains.has("event") || events.some(isNarrativeApply)) {
     // Chronicle は revisionCounter を購読して listEvents を再クエリするため
     // bumpRevision が年表と場面の提案一覧の再ロードを起動する。
