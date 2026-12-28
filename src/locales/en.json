@@ -2196,6 +2196,7 @@
     },
     "sessions": "Sessions",
     "waitingForAnswer": "Waiting for an answer",
+    "otherSessionWaitingForAnswer": "Another conversation is waiting for an answer",
     "newSession": "New session",
     "fallbackSceneTitle": "This scene",
     "searching": "Searching…",

@@ -554,6 +554,15 @@ export function createChatTurnStoreActions(
           return;
         }
       }
+      // 遅延読込中の方針変更も、再試行前の共通の確認で拾う。
+      let handlers;
+      if (useAgentPath || options?._mastraOnly) {
+        try {
+          handlers = await loadAgentToolHandlers();
+        } catch (error) {
+          return failBeforeTransport(error);
+        }
+      }
       if (cancelBeforeTransport()) return;
       if (useAgentPath && AGENT_RUN_NOTIFY_ENABLED && sessionIdForPersist) {
         const retry = retryTurnTerminals(sessionIdForPersist);
@@ -563,15 +572,6 @@ export function createChatTurnStoreActions(
       const tools =
         agentModeForThisSend && useAgentPath ? turnAgentToolsSnapshot : [];
 
-      let handlers;
-      if (useAgentPath || options?._mastraOnly) {
-        try {
-          handlers = await loadAgentToolHandlers();
-        } catch (error) {
-          return failBeforeTransport(error);
-        }
-        if (cancelBeforeTransport()) return;
-      }
       const unsafeFallback = handlers?.hasUnsafeFallback(
         tools,
         turnRoute?.provider,

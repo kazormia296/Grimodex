@@ -13,6 +13,9 @@ import {
   type CodexApproval,
 } from "./ChatPanel";
 import { useChatStore } from "./chatStore";
+import { changeUiLanguage } from "@/lib/i18n";
+import { createChatUserQuestionRuntime } from "@/application/chat/chatUserQuestionRuntime";
+import { buildAskUserResult } from "./agent/askUser";
 import { useAiSettingsStore } from "./store";
 import { DEFAULT_AI_SETTINGS } from "./types";
 import { useLayoutStore } from "@/features/layout/layoutStore";
@@ -287,7 +290,7 @@ describe("ChatPanel", () => {
     ).toBeDisabled();
   });
 
-  it("質問は元の会話だけに表示し、別の会話からも一覧で回答待ちを確認できる", async () => {
+  async function showBWhileAWaits() {
     const session = (await chatApi.getSessionForProject("A", "proj-1"))!;
     const question = {
       projectId: "proj-1",
@@ -315,11 +318,57 @@ describe("ChatPanel", () => {
       isStreaming: true,
       chatScope: "project",
       activeSessionId: "B",
-      pendingUserQuestionBySession: new Map([["A", question]]),
       sessions,
     });
-    const user = userEvent.setup();
+    const runtime = createChatUserQuestionRuntime();
+    runtime.register(question, vi.fn(), useChatStore.setState);
     render(<ChatPanel />);
+    return runtime;
+  }
+
+  it.each([
+    ["ja", "別の会話が答えを待っています", "答えを待っている"],
+    [
+      "en",
+      "Another conversation is waiting for an answer",
+      "Waiting for an answer",
+    ],
+  ])(
+    "別の会話の回答待ちを入力欄と一覧に示し、回答後に消す (%s)",
+    async (language, notice, label) => {
+      await changeUiLanguage(language);
+      try {
+        const user = userEvent.setup();
+        const runtime = await showBWhileAWaits();
+        const input = screen.getByRole("textbox");
+        expect(input).toBeDisabled();
+        expect(input.parentElement?.previousElementSibling).toBe(
+          screen.getByText(notice),
+        );
+        await user.click(screen.getByRole("button", { name: "Sessions" }));
+        const title = await screen.findByText("会話A");
+        expect(title.parentElement).toHaveTextContent(label);
+        expect(screen.getByText("会話B").parentElement).not.toHaveTextContent(
+          label,
+        );
+        const answers = [
+          { questionIndex: 0, question: "どちらに進む？", text: "右" },
+        ];
+        act(() =>
+          runtime.resolve("A", buildAskUserResult("ask", { answers }, "")),
+        );
+        expect(screen.queryByText(notice)).toBeNull();
+        expect(title.parentElement).not.toHaveTextContent(label);
+      } finally {
+        vi.mocked(chatApi.listSessions).mockResolvedValue([]);
+        await act(() => changeUiLanguage("ja"));
+      }
+    },
+  );
+
+  it("質問は元の会話だけに表示し、別の会話からも一覧で回答待ちを確認できる", async () => {
+    const user = userEvent.setup();
+    await showBWhileAWaits();
     const viewport = screen.getByTestId("chat-scroll-container");
     expect(viewport).not.toHaveTextContent("どちらに進む？");
     expect(viewport).not.toHaveTextContent("答えを待っている");
@@ -336,6 +385,7 @@ describe("ChatPanel", () => {
     vi.mocked(chatApi.listSessions).mockResolvedValue([]);
     expect(viewport).toHaveTextContent("答えを待っている");
     expect(viewport).toHaveTextContent("どちらに進む？");
+    expect(screen.queryByText("別の会話が答えを待っています")).toBeNull();
     act(() =>
       useChatStore.setState({
         messages: [

@@ -629,9 +629,11 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
   const subAgentProgress = useChatStore((s) => s.subAgentProgress);
   const agentContinuation = useChatStore((s) => s.agentContinuation);
   const continueAgentRun = useChatStore((s) => s.continueAgentRun);
-  const waitingForAnswer = useChatStore(
-    (s) => !!s.pendingUserQuestionBySession?.size,
-  );
+  const pendingQuestions = useChatStore((s) => s.pendingUserQuestionBySession);
+  const waitingForAnswer = !!pendingQuestions?.size;
+  const otherSessionWaiting =
+    waitingForAnswer &&
+    (pendingQuestions.size > 1 || !pendingQuestions.has(activeSessionId));
   const loadSessions = useChatStore((s) => s.loadSessions);
   const selectSession = useChatStore((s) => s.selectSession);
   const createNewSession = useChatStore((s) => s.createNewSession);
@@ -1529,6 +1531,14 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
             </p>
           )}
 
+          {otherSessionWaiting && (
+            <p
+              role="status"
+              className="px-3 pb-1 text-xs text-muted-foreground"
+            >
+              {t("chat.otherSessionWaitingForAnswer")}
+            </p>
+          )}
           <ChatInput
             onSend={handleSend}
             disabled={isStreaming || isLoadingSessions || isLoadingMessages}
