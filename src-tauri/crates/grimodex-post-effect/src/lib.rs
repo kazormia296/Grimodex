@@ -2623,6 +2623,22 @@ async fn call_and_parse_consistency_scene(
         "[post_effect] consistency: parsed violations"
     );
 
+    Ok(consistency_candidates(
+        run_id,
+        scene_id,
+        codex_payload_json,
+        detected_model,
+        violations,
+    ))
+}
+
+fn consistency_candidates(
+    run_id: &str,
+    scene_id: &str,
+    codex_payload_json: &str,
+    detected_model: String,
+    violations: Vec<Value>,
+) -> ConsistencyCandidates {
     let codex_entries: Vec<Value> = serde_json::from_str(codex_payload_json).unwrap_or_default();
     let name_map: HashMap<String, String> = codex_entries
         .iter()
@@ -2692,12 +2708,12 @@ async fn call_and_parse_consistency_scene(
         })
         .collect();
 
-    Ok(ConsistencyCandidates {
+    ConsistencyCandidates {
         detected_model,
         deduped,
         name_map,
         detail_names_by_entry,
-    })
+    }
 }
 
 fn save_consistency_scene(
@@ -3123,6 +3139,14 @@ async fn call_and_parse_intra_scene(
         "[post_effect] intra: parsed pairs"
     );
 
+    Ok(intra_candidates(scene_id, detected_model, pairs))
+}
+
+fn intra_candidates(
+    scene_id: &str,
+    detected_model: String,
+    pairs: Vec<Value>,
+) -> AnnotationCandidates {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let deduped = pairs
         .into_iter()
@@ -3136,10 +3160,10 @@ async fn call_and_parse_intra_scene(
         })
         .collect();
 
-    Ok(AnnotationCandidates {
+    AnnotationCandidates {
         detected_model,
         deduped,
-    })
+    }
 }
 
 fn save_intra_scene(
@@ -3470,6 +3494,10 @@ async fn call_and_parse_typo_scene(
         "[post_effect] typo: parsed issues"
     );
 
+    Ok(typo_candidates(detected_model, issues))
+}
+
+fn typo_candidates(detected_model: String, issues: Vec<Value>) -> AnnotationCandidates {
     // dedupe: 同じ scene 内で同じ (found_text + suggestion) を 1 件にまとめる
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let deduped = issues
@@ -3484,10 +3512,10 @@ async fn call_and_parse_typo_scene(
         })
         .collect();
 
-    Ok(AnnotationCandidates {
+    AnnotationCandidates {
         detected_model,
         deduped,
-    })
+    }
 }
 
 fn save_typo_scene(
@@ -3777,6 +3805,10 @@ async fn call_and_parse_review_scene(
         "[post_effect] review: parsed findings"
     );
 
+    Ok(finding_candidates(detected_model, findings))
+}
+
+fn finding_candidates(detected_model: String, findings: Vec<Value>) -> AnnotationCandidates {
     // dedupe: 同じ scene 内で同じ (title + found_text) を 1 件にまとめる
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let deduped = findings
@@ -3791,10 +3823,10 @@ async fn call_and_parse_review_scene(
         })
         .collect();
 
-    Ok(AnnotationCandidates {
+    AnnotationCandidates {
         detected_model,
         deduped,
-    })
+    }
 }
 
 fn save_review_scene(
@@ -4226,23 +4258,7 @@ async fn call_and_parse_timeline_scene(
         "[post_effect] timeline_consistency: parsed findings"
     );
 
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let deduped = findings
-        .into_iter()
-        .filter(|f| {
-            let title = strong_normalize(f["title"].as_str().unwrap_or(""));
-            let ft = strong_normalize(f["found_text"].as_str().unwrap_or(""));
-            if title.is_empty() && ft.is_empty() {
-                return false;
-            }
-            seen.insert(format!("{title}|{ft}"))
-        })
-        .collect();
-
-    Ok(AnnotationCandidates {
-        detected_model,
-        deduped,
-    })
+    Ok(finding_candidates(detected_model, findings))
 }
 
 fn save_timeline_scene(
@@ -4526,6 +4542,15 @@ async fn call_and_parse_impact_review_scene(
         "[post_effect] impact_review: parsed judgments"
     );
 
+    Ok(impact_candidates(diff, detected_model, judgments))
+}
+
+fn impact_candidates(
+    diff: Value,
+    detected_model: String,
+    judgments: Vec<Value>,
+) -> ImpactReviewCandidates {
+    let change_id = diff["change_id"].as_str().unwrap_or("");
     // dedup: (change_id + strong_normalize(found_text))。空 found_text は除外。
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let deduped = judgments
@@ -4539,11 +4564,11 @@ async fn call_and_parse_impact_review_scene(
         })
         .collect();
 
-    Ok(ImpactReviewCandidates {
+    ImpactReviewCandidates {
         detected_model,
         deduped,
         diff,
-    })
+    }
 }
 
 fn save_impact_review_scene(
@@ -5871,6 +5896,29 @@ enum SceneResult {
     Intra(AnnotationCandidates),
 }
 
+impl SceneResult {
+    fn save(
+        self,
+        rt: &impl PostEffectRuntime,
+        run: &str,
+        project: &str,
+        scene: &ScenePayload,
+    ) -> anyhow::Result<usize> {
+        let (id, text) = (scene.scene_id.as_str(), scene.scene_text.as_str());
+        let stage = |_: f32, _: &str| {};
+        match self {
+            Self::Consistency(c, _) => save_consistency_scene(rt, run, project, id, text, c, stage),
+            Self::Typo(c) => save_typo_scene(rt, run, project, id, text, c, stage),
+            Self::Review(c) => save_review_scene(rt, run, project, id, text, c, stage),
+            Self::Structure(c) => save_meta_structure_scene(rt, run, project, id, c, stage),
+            Self::Timeline(c) => save_timeline_scene(rt, run, project, id, text, c, stage),
+            Self::Impact(c) => save_impact_review_scene(rt, run, project, id, text, c, stage),
+            Self::Intra(c) => save_intra_scene(rt, run, project, id, text, c, stage),
+            Self::Empty | Self::Cancelled | Self::Stop(_) => anyhow::bail!("no scene result"),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn call_multi_scene(
     runtime: &impl PostEffectRuntime,
@@ -6138,29 +6186,12 @@ async fn run_multi_task<R, A>(
             let idx = next_save;
             next_save += 1;
             let id = &scenes[idx].scene_id;
-            let text = &scenes[idx].scene_text;
-            let (rt, run, project) = (&runtime, run_id.as_str(), project_id.as_str());
-            let stage = |_: f32, _: &str| {};
             let saved = match result {
                 Ok(SceneResult::Empty | SceneResult::Cancelled | SceneResult::Stop(_)) => continue,
-                Ok(SceneResult::Consistency(c, changed)) => {
-                    filtered |= changed;
-                    save_consistency_scene(rt, run, project, id, text, c, stage)
+                Ok(result) => {
+                    filtered |= matches!(result, SceneResult::Consistency(_, true));
+                    result.save(&runtime, &run_id, &project_id, &scenes[idx])
                 }
-                Ok(SceneResult::Typo(c)) => save_typo_scene(rt, run, project, id, text, c, stage),
-                Ok(SceneResult::Review(c)) => {
-                    save_review_scene(rt, run, project, id, text, c, stage)
-                }
-                Ok(SceneResult::Structure(c)) => {
-                    save_meta_structure_scene(rt, run, project, id, c, stage)
-                }
-                Ok(SceneResult::Timeline(c)) => {
-                    save_timeline_scene(rt, run, project, id, text, c, stage)
-                }
-                Ok(SceneResult::Impact(c)) => {
-                    save_impact_review_scene(rt, run, project, id, text, c, stage)
-                }
-                Ok(SceneResult::Intra(c)) => save_intra_scene(rt, run, project, id, text, c, stage),
                 Err(error) => Err(error),
             };
             attempted += 1;

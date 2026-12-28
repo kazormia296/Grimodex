@@ -1,3 +1,5 @@
+mod result_tests;
+
 use super::*;
 use crate::send::{PostEffectReject, SendRegistry};
 use serde_json::json;
@@ -15,7 +17,10 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(endpoint: &str, permit: impl Fn(&Value) -> bool + Send + Sync + 'static) -> Self {
+    fn new(
+        endpoint: &str,
+        permit: impl Fn(Option<&Value>) -> bool + Send + Sync + 'static,
+    ) -> Self {
         let runtime = current_schema_runtime();
         insert_run(&runtime, "run", "running", "hash");
         let settings = AiSettings {

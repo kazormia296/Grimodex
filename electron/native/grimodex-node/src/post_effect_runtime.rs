@@ -26,6 +26,8 @@ use crate::profile_egress::{CallerIdentity, ProfileDispatchPermit};
 use crate::state::AppState;
 use crate::Backend;
 
+mod results;
+
 /// DB/event/abort state を同じ Backend instanceへ束縛する runtime。
 #[derive(Clone)]
 pub(crate) struct NodePostEffectRuntime {
@@ -138,8 +140,11 @@ impl Backend {
                     return false;
                 };
                 Arc::ptr_eq(workspace.db(), &db)
-                    && serde_json::from_value::<CallerIdentity>(identity.clone())
-                        .is_ok_and(|current| current == caller)
+                    // 保存口では開始時の caller、送信では引数の caller も照合する。
+                    && identity.is_none_or(|identity| {
+                        serde_json::from_value::<CallerIdentity>(identity.clone())
+                            .is_ok_and(|current| current == caller)
+                    })
                     && crate::reauthorize_profile_egress_workspace(
                         &state,
                         &dispatch,
@@ -428,6 +433,44 @@ mod tests {
         let audit = db.read_ai_audit_snapshot("default-project", None, None, None)?;
         assert_eq!(audit.events[1].event_type, "execution.failed");
         assert!(!json!(audit.events).to_string().contains(&owner));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn result_methods_reject_an_unregistered_owner() -> anyhow::Result<()> {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&root)?;
+        let path = root.to_string_lossy();
+        let backend = Backend {
+            state: Arc::new(AppState::new(&path, &path)?),
+        };
+        let owner = "unregistered";
+        for error in [
+            backend
+                .save_post_effect_scene_result(owner.into(), "scene".into(), Value::Null)
+                .await
+                .unwrap_err(),
+            backend
+                .finish_post_effect_failure(owner.into(), None, "worker".into(), "failure".into())
+                .await
+                .unwrap_err(),
+            backend
+                .append_post_effect_scene_audit(
+                    owner.into(),
+                    "scene".into(),
+                    "raw".into(),
+                    Some("model".into()),
+                    None,
+                )
+                .await
+                .unwrap_err(),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<Value>(&error.reason)?["kind"],
+                "owner_invalid"
+            );
+            assert!(!error.reason.contains(owner));
+        }
         Ok(())
     }
 

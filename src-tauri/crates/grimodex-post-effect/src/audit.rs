@@ -162,7 +162,7 @@ fn event(
     })
 }
 
-struct AuditTerminalGuard<S: PostEffectAuditAppender + ?Sized> {
+pub(crate) struct AuditTerminalGuard<S: PostEffectAuditAppender + ?Sized> {
     appender: Arc<S>,
     context: PostEffectAuditContext,
     execution_id: String,
@@ -175,7 +175,7 @@ struct AuditTerminalGuard<S: PostEffectAuditAppender + ?Sized> {
 }
 
 impl<S: PostEffectAuditAppender + ?Sized> AuditTerminalGuard<S> {
-    fn new(
+    pub(crate) fn new(
         appender: Arc<S>,
         context: PostEffectAuditContext,
         execution_id: String,
@@ -559,97 +559,102 @@ async fn dispatch_audited<S: PostEffectAuditAppender + ?Sized>(
     limitations: Vec<String>,
     dispatch: crate::PostEffectAiDispatch<'_>,
 ) -> anyhow::Result<PostEffectAiOutput> {
-    let mut terminal_guard = AuditTerminalGuard::new(
-        appender.clone(),
-        context.clone(),
-        execution_id.clone(),
-        capture_state,
-        limitations.clone(),
-    );
-    let result = dispatch().await;
-    let output = match result {
-        Ok(output) => output,
-        Err(error) => {
-            let raw_error = error.to_string();
-            let sanitized_error = sanitize_provider_error(&raw_error);
-            let was_redacted = sanitized_error != raw_error;
-            let failure_capture_state = if was_redacted {
-                "redacted"
-            } else {
-                capture_state
-            };
-            let redactions = credential_redactions(&raw_error, was_redacted);
-            terminal_guard.mark_provider_failure(
-                &sanitized_error,
-                failure_capture_state,
-                redactions.clone(),
-            );
-            let failure = event(
-                &context,
-                &execution_id,
-                "execution.failed",
-                json!({
-                    "captureState": failure_capture_state,
-                    "phase": "provider_call",
-                    "clientDispatchAttempted": true,
-                    "modelDispatched": Value::Null,
-                    "providerReceiptObserved": Value::Null,
-                    "error": {
-                        "message": sanitized_error.clone(),
-                    },
-                    "redactions": redactions,
-                    "limitations": limitations,
-                }),
-            )?;
-            append_exact_with_retry(
-                appender.as_ref(),
-                &context.project_id,
-                &[failure],
-                "append post-effect provider failure audit terminal",
-            )?;
-            terminal_guard.disarm();
-            return Err(anyhow::anyhow!(sanitized_error));
-        }
-    };
+    let mut terminal_guard =
+        AuditTerminalGuard::new(appender, context, execution_id, capture_state, limitations);
+    let result = dispatch().await.map_err(|error| error.to_string());
+    terminal_guard.append(result.as_ref().map_err(String::as_str))?;
+    result.map_err(|error| anyhow::anyhow!(sanitize_provider_error(&error)))
+}
 
-    let completed = vec![
-        event(
-            &context,
-            &execution_id,
-            "response.completed",
-            json!({
-                "captureState": capture_state,
-                "raw_response": output.raw_response.clone(),
-                "detected_model": output.detected_model.clone(),
-                "modelDispatched": true,
-                "providerReceiptObserved": true,
-                "limitations": limitations,
-            }),
-        )?,
-        event(
-            &context,
-            &execution_id,
-            "execution.succeeded",
-            json!({
-                "captureState": capture_state,
-                "clientDispatchAttempted": true,
-                "modelDispatched": true,
-                "providerReceiptObserved": true,
-                "limitations": limitations,
-            }),
-        )?,
-    ];
-    if let Err(error) = append_exact_with_retry(
-        appender.as_ref(),
-        &context.project_id,
-        &completed,
-        "append post-effect raw response audit terminal",
-    ) {
-        terminal_guard.mark_terminal_append_failure(&output.raw_response);
-        return Err(error);
+impl<S: PostEffectAuditAppender + ?Sized> AuditTerminalGuard<S> {
+    pub(crate) fn append(
+        &mut self,
+        result: Result<&PostEffectAiOutput, &str>,
+    ) -> anyhow::Result<()> {
+        let capture_state = self.fallback_capture_state;
+        let output = match result {
+            Ok(output) => output,
+            Err(raw_error) => {
+                let sanitized_error = sanitize_provider_error(raw_error);
+                let was_redacted = sanitized_error != raw_error;
+                let failure_capture_state = if was_redacted {
+                    "redacted"
+                } else {
+                    capture_state
+                };
+                let redactions = credential_redactions(raw_error, was_redacted);
+                self.mark_provider_failure(
+                    &sanitized_error,
+                    failure_capture_state,
+                    redactions.clone(),
+                );
+                let failure = event(
+                    &self.context,
+                    &self.execution_id,
+                    "execution.failed",
+                    json!({
+                        "captureState": failure_capture_state,
+                        "phase": "provider_call",
+                        "clientDispatchAttempted": true,
+                        "modelDispatched": Value::Null,
+                        "providerReceiptObserved": Value::Null,
+                        "error": {
+                            "message": sanitized_error.clone(),
+                        },
+                        "redactions": redactions,
+                        "limitations": self.fallback_limitations,
+                    }),
+                )?;
+                append_exact_with_retry(
+                    self.appender.as_ref(),
+                    &self.context.project_id,
+                    &[failure],
+                    "append post-effect provider failure audit terminal",
+                )?;
+                self.disarm();
+                return Ok(());
+            }
+        };
+
+        let completed = vec![
+            event(
+                &self.context,
+                &self.execution_id,
+                "response.completed",
+                json!({
+                    "captureState": capture_state,
+                    "raw_response": output.raw_response,
+                    "detected_model": output.detected_model,
+                    "modelDispatched": true,
+                    "providerReceiptObserved": true,
+                    "limitations": self.fallback_limitations,
+                }),
+            )?,
+            event(
+                &self.context,
+                &self.execution_id,
+                "execution.succeeded",
+                json!({
+                    "captureState": capture_state,
+                    "clientDispatchAttempted": true,
+                    "modelDispatched": true,
+                    "providerReceiptObserved": true,
+                    "limitations": self.fallback_limitations,
+                }),
+            )?,
+        ];
+        if let Err(error) = append_exact_with_retry(
+            self.appender.as_ref(),
+            &self.context.project_id,
+            &completed,
+            "append post-effect raw response audit terminal",
+        ) {
+            self.mark_terminal_append_failure(&output.raw_response);
+            return Err(error);
+        }
+        self.disarm();
+        Ok(())
     }
-    terminal_guard.disarm();
-    Ok(output)
 }
 
 pub(crate) fn append_rejection(

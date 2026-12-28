@@ -21,6 +21,13 @@ use super::{
 use PostEffectReject::*;
 
 mod body;
+mod candidates;
+mod results;
+use results::Execution;
+pub use results::SavedScene;
+
+type Permit = dyn Fn(Option<&Value>) -> bool + Send + Sync;
+type SceneOutcomes = HashMap<Option<String>, Result<SavedScene, String>>;
 
 #[derive(Debug)]
 pub enum PostEffectReject {
@@ -32,6 +39,7 @@ pub enum PostEffectReject {
     Skipped,
     StateChanged,
     AuditRejected,
+    InvalidResult,
     ProviderFailed(String),
     Database(AppError),
 }
@@ -47,6 +55,7 @@ impl PostEffectReject {
             Skipped => "impact_settings_check",
             StateChanged => "state_changed",
             AuditRejected => "audit_rejected",
+            InvalidResult => "invalid_result",
             ProviderFailed(_) => "provider_failed",
             Database(_) => "database",
         }
@@ -77,13 +86,15 @@ struct Run {
     role: RoleProviderOverride,
     baseline: Result<CodexVisibility, AppError>,
     scenes: HashMap<String, Scene>,
-    permit: Box<dyn Fn(&Value) -> bool + Send + Sync>,
+    permit: Box<Permit>,
+    results: Mutex<SceneOutcomes>,
 }
 
 struct Scene {
     input: ScenePayload,
     context: PostEffectAuditContext,
-    execution: Mutex<Option<String>>,
+    execution: Mutex<Option<Execution>>,
+    transport_succeeded: std::sync::OnceLock<bool>,
 }
 
 impl SendRegistry {
@@ -94,7 +105,7 @@ impl SendRegistry {
         run_id: &str,
         input: StartPostEffectRunMultiArgs,
         settings: AiSettings,
-        permit: impl Fn(&Value) -> bool + Send + Sync + 'static,
+        permit: impl Fn(Option<&Value>) -> bool + Send + Sync + 'static,
     ) -> Result<String, PostEffectReject> {
         let db = runtime.pinned_database().ok_or(OwnerInvalid)?;
         let role = RoleProviderOverride {
@@ -125,6 +136,7 @@ impl SendRegistry {
                     input: scene,
                     context,
                     execution: Mutex::new(None),
+                    transport_succeeded: Default::default(),
                 },
             );
         }
@@ -145,6 +157,7 @@ impl SendRegistry {
             baseline,
             scenes,
             permit: Box::new(permit),
+            results: Mutex::default(),
         };
         if !run.running()? {
             return Err(OwnerInvalid);
@@ -196,7 +209,7 @@ impl SendRegistry {
             return Err(OwnerInvalid);
         }
         let (route, wire) = run.commit(&pinned, scene, args, settings)?;
-        post_effect_wire::send(&run.settings, route, api_key, wire)
+        let result = post_effect_wire::send(&run.settings, route, api_key, wire)
             .await
             .map_err(|error| {
                 let mut message = sanitize_provider_error(&error.to_string());
@@ -204,7 +217,10 @@ impl SendRegistry {
                     message = message.replace(secret, "[REDACTED:credential]");
                 }
                 ProviderFailed(message)
-            })
+            });
+        // 監査口が通信中や通信失敗後の成功を受け付けないための印。応答は保持しない。
+        let _ = scene.transport_succeeded.set(result.is_ok());
+        result
     }
 }
 
@@ -255,7 +271,7 @@ impl Run {
         caller: &Value,
         codex: Option<&str>,
     ) -> Result<(), PostEffectReject> {
-        if !(self.permit)(caller) {
+        if !(self.permit)(Some(caller)) {
             return Err(PermitRejected);
         }
         if self.aborts.is_aborted(&self.id) {
@@ -316,7 +332,7 @@ impl Run {
         let check = || self.recheck(runtime, scene, &checked.caller, codex);
         if let Some(error) = check().err().or(rejection) {
             append_rejection(&self.db, context, &id, &error, false).map_err(|_| AuditRejected)?;
-            *execution = Some(id);
+            *execution = Some(Execution::Closed);
             return Err(error);
         }
         let request = PostEffectAiRequest {
@@ -331,9 +347,10 @@ impl Run {
         prepared.body = Value::String(checked.wire.clone());
         let resolved =
             PostEffectAiResolvedRoute::from_settings_and_prepared(&self.settings, prepared);
-        append_prepared(self.db.as_ref(), context, &id, request, resolved)
-            .map_err(|_| AuditRejected)?;
-        *execution = Some(id.clone());
+        let (capture_state, limitations) =
+            append_prepared(self.db.as_ref(), context, &id, request, resolved)
+                .map_err(|_| AuditRejected)?;
+        *execution = Some(Execution::Closed);
         if let Err(error) = check() {
             // dispatched 後に除外へ変化した場合は未着手の skip ではない。
             let error = if matches!(error, Skipped) {
@@ -344,6 +361,12 @@ impl Run {
             append_rejection(&self.db, context, &id, &error, true).map_err(|_| AuditRejected)?;
             return Err(error);
         }
+        *execution = Some(Execution::Dispatched {
+            id,
+            capture_state,
+            limitations,
+            material,
+        });
         Ok((route, checked.wire))
     }
 }
