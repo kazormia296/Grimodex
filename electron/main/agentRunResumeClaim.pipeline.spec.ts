@@ -368,6 +368,7 @@ async function decideFixtureApproval(
     },
     {
       port: recorder,
+      acquireWait: () => () => undefined,
       onPending: pending.resolve,
       newId: () => "approval",
       setTimer: () => () => {},

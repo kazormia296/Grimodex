@@ -2,7 +2,7 @@ import type { ChatMessage } from "./chatTypes";
 import type { ChatMessageResult } from "./chatApi";
 import type { ChatSummary } from "./chatTypes";
 import type { ThinkingParams } from "./agent/modelLimits";
-import { getPromptCatalog } from "@/prompts/index";
+import { ensurePromptsForLanguage, getPromptCatalog } from "@/prompts/index";
 import { countTokens } from "./contextBuilder";
 import { buildHandoffMetaComment } from "./conversationHistory";
 import { stripToolProtocol } from "./toolProtocol";
@@ -20,14 +20,16 @@ export {
 /**
  * 要約用プロンプトを構築する (handoff 形式)。
  */
-export function createSummarizationPrompt(
+export async function createSummarizationPrompt(
   candidates: ChatMessage[],
   opts: {
     lang?: string;
     previousSummary?: string;
     generation: number;
   },
-): string {
+): Promise<string> {
+  const lang = opts.lang ?? "ja";
+  await ensurePromptsForLanguage(lang);
   // モデルへ渡る要約プロンプトに擬似ツール記法 (<tool_call> / <tool_response>) を
   // 持ち込まない（security review F-4）。assistant 候補だけでなく、過去要約
   // (previousSummary) も再混入経路になるため両方を strip する。
@@ -36,15 +38,12 @@ export function createSummarizationPrompt(
       ? { ...m, content: stripToolProtocol(m.content) }
       : m,
   );
-  return getPromptCatalog(opts.lang ?? "ja").summarization.buildPrompt(
-    cleaned,
-    {
-      previousSummary: opts.previousSummary
-        ? stripToolProtocol(opts.previousSummary)
-        : opts.previousSummary,
-      generation: opts.generation,
-    },
-  );
+  return getPromptCatalog(lang).summarization.buildPrompt(cleaned, {
+    previousSummary: opts.previousSummary
+      ? stripToolProtocol(opts.previousSummary)
+      : opts.previousSummary,
+    generation: opts.generation,
+  });
 }
 
 /**
@@ -64,7 +63,7 @@ export async function runSummarization(
     lastMsgId: string;
   },
 ): Promise<string> {
-  const prompt = createSummarizationPrompt(candidates, opts);
+  const prompt = await createSummarizationPrompt(candidates, opts);
   const result = await sendMessage([{ role: "user", content: prompt }], {
     effort: "low",
   });

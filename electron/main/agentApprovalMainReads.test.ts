@@ -1,4 +1,4 @@
-import { expect, it, vi } from "vitest";
+import { expect, expectTypeOf, it, vi } from "vitest";
 import type { AgentApprovalGetResult } from "../shared/agentApprovalWire.js";
 import {
   createAgentApprovalExchange,
@@ -17,6 +17,11 @@ vi.mock("./ipc.js", () => ({
   isAgentToolPolicyAllowed: vi.fn(),
   prepareAgentAuthorityCapability: vi.fn(),
 }));
+
+it("承認待ちの枠の取得を省略できない", () => {
+  type Options = Parameters<typeof createMainAgentApprovalExchange>[1];
+  expectTypeOf<Options["acquireWait"]>().toBeFunction();
+});
 
 it("reads awaiting cards from the exchange only while the owner is live", () => {
   const query = {
@@ -71,6 +76,7 @@ it("reads awaiting cards from the exchange only while the owner is live", () => 
     },
     {
       port: new FakeAgentRunApprovalPort(),
+      acquireWait: () => vi.fn(),
       buildCard,
       now,
       newId: () => query.interactionId,
@@ -122,6 +128,7 @@ it("承認の印がある時だけ許可の準備に渡す", () => {
     },
     {
       port: new FakeAgentRunApprovalPort(),
+      acquireWait: () => vi.fn(),
       onPending: vi.fn(),
       newId: vi.fn(),
       setTimer: vi.fn(),
@@ -200,6 +207,7 @@ it("窓が有効な間だけ許可の残り時間を渡す", () => {
     },
     {
       port: new FakeAgentRunApprovalPort(),
+      acquireWait: () => vi.fn(),
       onPending: vi.fn(),
       newId: vi.fn(),
       setTimer: vi.fn(),
@@ -324,6 +332,7 @@ it.each([
       },
       {
         port: new FakeAgentRunApprovalPort(),
+        acquireWait: () => vi.fn(),
         newId: vi.fn(),
         onPending: vi.fn(),
         setTimer: vi.fn(),

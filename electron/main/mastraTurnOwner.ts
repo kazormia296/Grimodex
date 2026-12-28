@@ -34,6 +34,7 @@ import {
 } from "../shared/ipcContract.js";
 import { AgentToolGuidanceError } from "../shared/agentToolFailure.js";
 import { MAIN_READ_CALLER_TIMEOUT_MS } from "../shared/ipcCallerTimeouts.js";
+import type { SingleShotRoundTrip } from "./mastraSingleShot.js";
 import {
   mastraAgentTurnRefusalValue,
   MASTRA_AGENT_TURN_START_COMMAND,
@@ -352,6 +353,8 @@ export interface MastraTurnOwnerOptions {
   readonly memoryRunRecorder?: MastraMemoryRunLookup;
   /** Whether the journey seam opened Main's gate. A closed owner loads nothing. */
   readonly open: boolean;
+  /** 単発の送信の 1 往復の差し込み（main の生成時だけ。製品の入口は渡さない）。 */
+  readonly singleShotRoundTrip?: SingleShotRoundTrip;
   readonly backend: MastraTurnBackend | null;
   readonly tokenizer?: CoreTokenizer;
   readonly secrets?: SecretsResolver;
@@ -433,6 +436,8 @@ export interface MastraTurnOwner {
   ): Promise<string>;
   /** Whether Main's gate is open for this launch: the one reading the router uses too. */
   readonly open: boolean;
+  /** 単発の送信の 1 往復（差し込み。無ければ bundle を読む）。 */
+  readonly singleShotRoundTrip?: SingleShotRoundTrip;
   /** The route's `MastraAgentTurnOwnerPort` (it takes the invoke's real Electron objects). */
   start(
     context: MastraTurnInvokeContext,
@@ -3492,6 +3497,7 @@ export function createMastraTurnOwner(
 
   return {
     open: options.open,
+    singleShotRoundTrip: options.singleShotRoundTrip,
     withObservationClear: options.memoryOwner
       ? async (identity, projectId, threadId, clear) => {
           // Take the workspace from the same Main binding as the SDK turn.
