@@ -27,7 +27,10 @@ interface AgentApprovalResumeDependencies {
   backend: ExchangeOwner["backend"];
   profile: ExchangeOwner["profile"];
   recorder: AgentRunResolver & AgentRunApprovalPort;
-  runs: Pick<ReturnType<typeof createAgentApprovalRuns>, "reserve">;
+  runs: Pick<
+    ReturnType<typeof createAgentApprovalRuns>,
+    "reserve" | "acquireWait"
+  >;
   waits: Pick<
     ReturnType<typeof createAgentApprovalWaits>,
     "get" | "register" | "drop"
@@ -134,6 +137,7 @@ export function createAgentApprovalResume({
           },
           {
             port: recorder,
+            acquireWait: runs.acquireWait,
             buildCard: buildAgentApprovalCard,
             newId,
             setTimer,
@@ -174,6 +178,10 @@ export function createAgentApprovalResume({
           run,
           signal: reservation.signal,
         });
+        if (reopened.kind === "refused") {
+          reservation.refuseLimit();
+          return unavailable;
+        }
         if (reopened.kind !== "opened") return reopened;
         // onPending から attach までに旧交換の changed が登録を落とす場合がある。
         if (
