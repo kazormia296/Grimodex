@@ -1,3 +1,5 @@
+import { EventEmitter } from "node:events";
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const {
@@ -144,6 +146,7 @@ describe("isAllowedNavigation", () => {
     expect(
       isAllowedNavigation("app://bundle/index.html?window=panel&panel=chat"),
     ).toBe(true);
+    expect(isAllowedNavigation("app://view/")).toBe(false);
     expect(isAllowedNavigation("app://other/index.html")).toBe(false);
     expect(isAllowedNavigation("app://bundle.evil/index.html")).toBe(false);
     expect(isAllowedNavigation("app://user:pass@bundle/index.html")).toBe(
@@ -160,6 +163,42 @@ describe("isAllowedNavigation", () => {
     expect(isAllowedNavigation("http://localhost:1431/")).toBe(false);
     expect(isAllowedNavigation("app://bundle/index.html")).toBe(false);
   });
+});
+
+describe("will-frame-navigate", () => {
+  const view = "app://view/";
+  const bundle = "app://bundle/index.html";
+  const external = "https://example.invalid/";
+  it.each([
+    [view, external, false, true],
+    [view, bundle, false, true],
+    [view, "app://view.evil/", false, true],
+    [view, "app://view:1234/", false, true],
+    [view, "app://view@bundle/", false, true],
+    [view, view, false, false],
+    ["about:blank", view, false, false],
+    [bundle, external, false, false],
+    [view, external, true, false],
+    [bundle, bundle, true, false],
+  ] as const)(
+    "%s → %s (主枠 %s) の拒否: %s",
+    (from, url, isMainFrame, deny) => {
+      const app = new EventEmitter();
+      const contents = Object.assign(new EventEmitter(), {
+        setWindowOpenHandler: vi.fn(),
+      });
+      registerSecurityHandlers(app as never);
+      app.emit("web-contents-created", {}, contents);
+      const preventDefault = vi.fn();
+      contents.emit("will-frame-navigate", {
+        frame: { url: from },
+        isMainFrame,
+        url,
+        preventDefault,
+      });
+      expect(preventDefault).toHaveBeenCalledTimes(deny ? 1 : 0);
+    },
+  );
 });
 
 describe("applySessionPermissionPolicy", () => {
