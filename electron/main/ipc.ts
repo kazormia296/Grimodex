@@ -2324,8 +2324,9 @@ export function registerIpcRouter(
   });
   const connectionBackend =
     backend && connectionTestBackend(backend, mastraAgentTurn.open);
-  const singleShot =
-    backend && singleShotBackend(backend, mastraAgentTurn.open);
+  // 単発の送信だけを包む（範囲の外は従来の backend のまま）。
+  const singleShotOf = (base: NapiBackendLike | null) =>
+    base && singleShotBackend(base, mastraAgentTurn.open);
   const relatedScenesReconciler = createRelatedScenesReconciler({
     reconcile: async (periodic) => {
       if (!backend?.relatedScenesReconcile)
@@ -2718,7 +2719,9 @@ export function registerIpcRouter(
                 cmd === "test_ai_connection"
                   ? connectionBackend
                   : cmd === "send_chat_message"
-                    ? singleShot
+                    ? singleShotOf(
+                        sceneWrite ? sceneWrite.wrap(backend) : backend,
+                      )
                     : sceneWrite
                       ? sceneWrite.wrap(backend)
                       : backend,
