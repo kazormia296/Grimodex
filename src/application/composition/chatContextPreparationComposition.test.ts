@@ -874,6 +874,66 @@ describe("最初の送信に採択された Codex の露出", () => {
       messages: [pageRow(page)],
     };
     const pageHeading = "## この会話で最後に出したページ";
+    beforeAll(async () => {
+      const { Window } = await import("happy-dom");
+      const dom = new Window();
+      vi.stubGlobal("DOMParser", dom.DOMParser);
+      vi.stubGlobal("Document", dom.Document);
+      vi.stubGlobal("Element", dom.Element);
+    });
+    const note = {
+      ...scene,
+      nodeType: "note",
+      id: "note-private",
+      title: "星の岬",
+      aliases: '["北の岬"]',
+      contextMode: "hidden",
+    };
+    it.each([note.title, note.id, "北の岬"])(
+      "除外ノートの %s をページの要約と図に入れない",
+      async (value) => {
+        m.pages = true;
+        m.listNodes.mockResolvedValue([note]);
+        const document = pageRow({ ...page, refs: [], summary: value });
+        const diagram = row({ ...figure, title: value });
+        const result = await prepare({
+          ...pageSend,
+          showFigureAvailable: true,
+          messages: [document, diagram],
+        });
+        for (const text of [result.prompt, result.volatileTail]) {
+          expect(text).toContain(heading);
+          expect(text).not.toContain(pageHeading);
+          expect(text).not.toContain(value);
+        }
+      },
+    );
+    it("図だけでも未知の設定のノートは除外し、確認できない時は図を添えない", async () => {
+      m.listNodes.mockResolvedValue([{ ...note, contextMode: "unknown" }]);
+      const input = { ...send, messages: [row({ ...figure, title: note.id })] };
+      const result = await prepare(input);
+      expect(result.prompt).toContain(heading);
+      expect(result.prompt).not.toContain(note.id);
+      m.listNodes.mockRejectedValueOnce(new Error("read failed"));
+      expect((await prepare(input)).prompt).not.toContain(heading);
+    });
+    it.each(["always", "mentioned", null])(
+      "ノートが %s ならページと図に使える",
+      async (contextMode) => {
+        m.pages = true;
+        m.listNodes.mockResolvedValue([{ ...note, contextMode }]);
+        const result = await prepare({
+          ...pageSend,
+          showFigureAvailable: true,
+          messages: [
+            pageRow({ ...page, refs: [], title: note.title }),
+            row({ ...figure, title: note.id }),
+          ],
+        });
+        expect(result.prompt).toContain(`${heading}\n題: ${note.id}`);
+        expect(result.prompt).toContain(`${pageHeading}\n題: ${note.title}`);
+      },
+    );
     it("ページの旗・道具・経路を確認し、通常は最後の要約だけを付ける", async () => {
       m.figures = false;
       m.listNodes.mockResolvedValue([
@@ -937,12 +997,22 @@ describe("最初の送信に採択された Codex の露出", () => {
       { title: "秘密の船長" },
       { summary: "白い 船長" },
       { html: "<b>closed-id</b>" },
+      { html: `<p>${note.title}</p>` },
+      { html: `<p>${note.id}</p>` },
+      { html: "<p>秘密の<b>船</b>長</p>" },
+      { html: "<ruby>白い<rp>(</rp><rt>しろい</rt><rp>)</rp></ruby>船長" },
+      { html: "<ruby>秘密の<rt>船&#x9577;</rt></ruby>" },
+      { html: "<p>星の&#x5cac;</p>" },
+      { html: '<img alt="白い船&#x9577;">' },
+      { html: '<p title="closed&#45;id">海</p>' },
+      { html: '<p aria-label="秘密の船&#x9577;">海</p>' },
       { refs: [{ kind: "codex", id: "scene-private" }] },
       { refs: [{ kind: "scene", id: "missing" }] },
       { version: 2 },
     ])("未確認のページは資料にしない %o", async (change) => {
       m.pages = true;
       m.listNodes.mockResolvedValue([
+        note,
         { ...scene, contextMode: null, archivedAt: null },
       ]);
       const history = captureFigureHistory(

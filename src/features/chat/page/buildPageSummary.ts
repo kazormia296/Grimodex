@@ -1,7 +1,7 @@
 import type { ChatPage } from "@/../electron/shared/chatPage";
 import { storedPageCall } from "./pageMessageText";
 import type { captureFigureHistory } from "@/application/chat/chatContextPreparation";
-import { listNodes } from "@/features/tree/api";
+import type { TreeNodeLite } from "@/features/tree/api";
 import { parseChatMessageMetadata } from "../chatTypes";
 import { comparisonKey, compactKey } from "../figure/buildFigureSummary";
 
@@ -23,10 +23,27 @@ export function lastPage({
   return null;
 }
 
-export async function buildPageSummary(
+function decodedPageTexts(html: string): string[] {
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  const select = (selector: string) =>
+    Document.prototype.querySelectorAll.call(doc, selector);
+  const body = select("body")[0];
+  const texts = [body.textContent ?? ""];
+  for (const node of select("[alt],[title],[aria-label]")) {
+    for (const attr of ["alt", "title", "aria-label"]) {
+      const value = Element.prototype.getAttribute.call(node, attr);
+      if (value) texts.push(value);
+    }
+  }
+  for (const node of select("rt,rp")) Element.prototype.remove.call(node);
+  texts.push(body.textContent ?? "");
+  return texts;
+}
+
+export function buildPageSummary(
   page: ChatPage,
   revise: boolean,
-  projectId: string,
+  nodes: readonly TreeNodeLite[],
   entries: readonly { id: string; name: string }[],
   excluded: ReadonlySet<string>,
   names: readonly string[],
@@ -34,8 +51,8 @@ export async function buildPageSummary(
 ) {
   const blocked = [...excluded, ...names];
   const scenes = new Map<string, string>();
-  for (const node of await listNodes(projectId)) {
-    if (node.nodeType !== "scene" || node.projectId !== projectId) continue;
+  for (const node of nodes) {
+    if (node.nodeType !== "scene") continue;
     if (node.contextMode !== null || node.archivedAt !== null)
       blocked.push(node.title, node.id);
     else scenes.set(node.id, node.title);
@@ -65,15 +82,20 @@ export async function buildPageSummary(
       page.html,
     );
   const summary = lines.join("\n");
-  for (const normalize of [comparisonKey, compactKey]) {
-    const text = normalize(summary);
-    if (
-      blocked.some((value) => {
-        const key = normalize(value);
-        return key && text.includes(key);
-      })
-    )
+  const texts = [summary];
+  if (revise) {
+    try {
+      texts.push(...decodedPageTexts(page.html));
+    } catch {
       return;
+    }
+  }
+  for (const normalize of [comparisonKey, compactKey]) {
+    const normalized = texts.map(normalize);
+    for (const value of blocked) {
+      const key = normalize(value);
+      if (key && normalized.some((text) => text.includes(key))) return;
+    }
   }
   return summary;
 }

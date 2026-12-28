@@ -12,12 +12,18 @@ import { pageMessageText } from "./pageMessageText";
 import { takePageRevision } from "./pageRevision";
 
 const m = vi.hoisted(() => ({
+  pages: false,
   open: vi.fn(),
   copy: vi.fn(),
   scene: vi.fn(),
   node: vi.fn(),
   codex: vi.fn(),
   entry: vi.fn(),
+}));
+vi.mock("@/../electron/shared/chatPageAvailability", () => ({
+  get CHAT_PAGES_OPEN() {
+    return m.pages;
+  },
 }));
 vi.mock("@/lib/safeUrl", () => ({ openExternalUrl: m.open }));
 vi.mock("@/lib/clipboardAttribution", () => ({
@@ -43,7 +49,7 @@ const page = {
   kind: "html",
   title: "航路",
   summary: "島への道",
-  html: "<p>山&amp;海</p><script>no()</script><style>p{}</style>",
+  html: "<p>山&amp;海</p><script>no()</script><style>p{}</style><textarea>下書き</textarea><select><option>候補</option></select>",
   refs: [
     { kind: "scene", id: "s" },
     { kind: "codex", id: "c" },
@@ -73,6 +79,7 @@ function mount() {
   return { frame, send, ...view };
 }
 afterEach(() => {
+  m.pages = false;
   cleanup();
   vi.unstubAllGlobals();
   vi.clearAllMocks();
@@ -134,10 +141,19 @@ it("リンクの確認は一つずつ、連続して二度断ると止める", (
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(screen.getByText("chatPage.linksOff")).toBeTruthy();
 });
-it("本体が文字を写し、選んだ返答だけを一度直す", () => {
+it("旗が閉じている間も保存済みのページを読めるが、直す操作は出さない", () => {
+  mount();
+  expect(screen.getByText("chatPage.copy")).toBeTruthy();
+  expect(screen.queryByText("chatPage.revise")).toBeNull();
+});
+it("入力欄と選択肢を除いた本文だけを写す", () => {
   mount();
   fireEvent.click(screen.getByText("chatPage.copy"));
   expect(m.copy).toHaveBeenCalledWith("山&海", "m", "model");
+});
+it("旗が開いていれば選んだ返答だけを一度直す", () => {
+  m.pages = true;
+  mount();
   fireEvent.click(screen.getByText("chatPage.revise"));
   const selected = takePageRevision("chat");
   expect(selected?.(message)).toBe(0);

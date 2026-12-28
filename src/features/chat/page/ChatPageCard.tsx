@@ -3,6 +3,7 @@ import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { parseStoredChatPage } from "@/../electron/shared/chatPage";
+import { CHAT_PAGES_OPEN } from "@/../electron/shared/chatPageAvailability";
 import { getProjectRevision } from "@/application/project/currentProjectAuthority";
 import { copyChatMessageWithAttribution } from "@/lib/clipboardAttribution";
 import type { ChatMessage } from "../chatTypes";
@@ -21,7 +22,7 @@ function pageText(html: string) {
   const select = (selector: string) =>
     Document.prototype.querySelectorAll.call(doc, selector);
   for (const node of select(
-    "script,style,template,noscript,iframe,object,form",
+    "script,style,template,noscript,iframe,object,form,textarea,select",
   ))
     Element.prototype.remove.call(node);
   for (const node of select("p,br,div,li,tr,h1,h2,h3,h4,h5,h6"))
@@ -60,18 +61,20 @@ export default function ChatPageCard({ page: stored, message, index }: Props) {
         index={index}
       />
       <div className="flex gap-3 text-xs">
-        <button
-          type="button"
-          className="underline"
-          onClick={() =>
-            usePageRevision.setState(
-              { message, index, title: page.title, revision },
-              true,
-            )
-          }
-        >
-          {t("chatPage.revise")}
-        </button>
+        {CHAT_PAGES_OPEN && (
+          <button
+            type="button"
+            className="underline"
+            onClick={() =>
+              usePageRevision.setState(
+                { message, index, title: page.title, revision },
+                true,
+              )
+            }
+          >
+            {t("chatPage.revise")}
+          </button>
+        )}
         <button type="button" className="underline" onClick={() => void copy()}>
           {t("chatPage.copy")}
         </button>

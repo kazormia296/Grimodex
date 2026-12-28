@@ -10,7 +10,9 @@ import {
 import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
 import { listCodexContextMetadata } from "@/features/codex/api";
 import { createEntryExclusionWatch } from "@/features/codex/context/codexExclusionCheck";
+import { isNoteHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
 import { fetchProjectContext } from "@/features/project/contextAtoms";
+import { listNodes } from "@/features/tree/api";
 import { isCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { listFigureExclusions } from "../agent/chatFigureTools";
 import { useChatStore } from "../chatStore";
@@ -91,18 +93,30 @@ export async function prepareFigureAttachment(
     input.figureResumeAnchor?.anchorSceneId ?? input.effectiveSceneId,
     input.figureResumeAnchor?.checkLatest,
   );
+  if (!isCurrent()) return;
+  const nodes = (await listNodes(projectId)).filter(
+    (node) => node.projectId === projectId,
+  );
   const names: string[] = [];
-  for (const { id, name, aliases } of rows) {
-    if (!excluded.has(id)) continue;
+  function addNames(name: string, aliases: string | null) {
     names.push(name);
-    if (aliases === null) continue;
-    if (typeof aliases !== "string") return;
+    if (aliases === null) return true;
+    if (typeof aliases !== "string") return false;
     const parsed: unknown = JSON.parse(aliases);
-    if (!Array.isArray(parsed)) return;
+    if (!Array.isArray(parsed)) return false;
     for (const alias of parsed) {
-      if (typeof alias !== "string") return;
+      if (typeof alias !== "string") return false;
       names.push(alias);
     }
+    return true;
+  }
+  for (const node of nodes) {
+    if (!isNoteHiddenFromAi(node)) continue;
+    excluded.add(node.id);
+    if (!addNames(node.title, node.aliases ?? null)) return;
+  }
+  for (const { id, name, aliases } of rows) {
+    if (excluded.has(id) && !addNames(name, aliases)) return;
   }
   if (!isCurrent()) return;
   const project = await fetchProjectContext(projectId);
@@ -112,15 +126,7 @@ export async function prepareFigureAttachment(
     figure && buildFigureSummary(figure, { ids: excluded, names }, lang);
   const document =
     page &&
-    (await buildPageSummary(
-      page,
-      !!source.revise,
-      projectId,
-      rows,
-      excluded,
-      names,
-      lang,
-    ).catch(() => undefined));
+    buildPageSummary(page, !!source.revise, nodes, rows, excluded, names, lang);
   const summary = [diagram, document].filter(Boolean).join("\n\n");
   if (!summary) return;
   return {
