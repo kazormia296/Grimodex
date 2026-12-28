@@ -46,6 +46,7 @@ pub(crate) enum FeedHeadState {
     Broken,
 }
 
+/// Err の時は、呼び手が必ずその取引を捨てる（読み直しの結果を使わない）。
 pub(crate) fn read_feed_head_state(
     conn: &rusqlite::Connection,
     project_id: &str,
