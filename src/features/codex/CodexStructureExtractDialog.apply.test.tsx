@@ -37,6 +37,7 @@ vi.mock("@/features/project/projectStore", () => ({
   getCurrentProjectLanguage: () => "ja",
 }));
 
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { CodexStructureExtractDialog } from "./CodexStructureExtractDialog";
 import {
   registerRelationDraftFlusher,
@@ -532,6 +533,79 @@ describe("CodexStructureExtractDialog の適用", () => {
     edit.resolve(true);
     await flushAll();
     expect(applyMock).not.toHaveBeenCalled();
+  });
+
+  describe("適用の途中の作業場", () => {
+    const switchWorkspace = () =>
+      setCurrentWorkspaceIdentity({ path: "/copy", openRevision: 1 });
+    beforeEach(() =>
+      setCurrentWorkspaceIdentity({ path: "/w", openRevision: 1 }),
+    );
+    afterEach(() => setCurrentWorkspaceIdentity(null));
+
+    async function pressApply() {
+      publishApprovedProjection();
+      const onOpenChange = vi.fn();
+      render(
+        <CodexStructureExtractDialog
+          open
+          onOpenChange={onOpenChange}
+          folderId="f1"
+        />,
+      );
+      fireEvent.click(screen.getByTestId("codex-structure-apply"));
+      await flushAll();
+      return onOpenChange;
+    }
+
+    /** 一覧の再読込・画面の状態の片付け・画面を閉じる、のどれもしていない。 */
+    function expectReviewUntouched(onOpenChange: ReturnType<typeof vi.fn>) {
+      expect(loadEntriesMock).not.toHaveBeenCalled();
+      expect(
+        useCodexStructureExtractionStore.getState().projection,
+      ).not.toBeNull();
+      expect(onOpenChange).not.toHaveBeenCalled();
+      expect(toastMocks.error).not.toHaveBeenCalled();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    }
+
+    it("今の Codex を読む間に替わったら、適用も知らせもしない", async () => {
+      readEntriesMock.mockImplementationOnce(async () => {
+        switchWorkspace();
+        return [];
+      });
+      const onOpenChange = await pressApply();
+      expect(readEntriesMock).toHaveBeenCalledTimes(1);
+      expect(applyMock).not.toHaveBeenCalled();
+      expect(toastMocks.success).not.toHaveBeenCalled();
+      expectReviewUntouched(onOpenChange);
+    });
+
+    it("適用が commit せずに抜けたら（null）、成功を知らせず、画面を片付けず、閉じない", async () => {
+      applyMock.mockResolvedValueOnce(null);
+      const onOpenChange = await pressApply();
+      expect(applyMock).toHaveBeenCalledTimes(1);
+      expect(toastMocks.success).not.toHaveBeenCalled();
+      expectReviewUntouched(onOpenChange);
+    });
+
+    it("commit の間に替わったら、成功は知らせるが、いまの作業場の画面には触らない", async () => {
+      applyMock.mockImplementationOnce(async () => {
+        switchWorkspace();
+        return 1;
+      });
+      const onOpenChange = await pressApply();
+      expect(toastMocks.success).toHaveBeenCalledTimes(1);
+      expectReviewUntouched(onOpenChange);
+    });
+
+    it("同じなら 1 回適用して閉じる", async () => {
+      applyMock.mockResolvedValueOnce(1);
+      const onOpenChange = await pressApply();
+      expect(applyMock).toHaveBeenCalledTimes(1);
+      expect(toastMocks.success).toHaveBeenCalledTimes(1);
+      expect(onOpenChange).toHaveBeenCalledWith(false);
+    });
   });
 
   it("上限までに送信が済まない時は、まとめての適用をせず、処理中の表示を解いて知らせる", async () => {

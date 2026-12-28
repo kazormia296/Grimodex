@@ -459,6 +459,8 @@ export function CodexStructureExtractDialog({
       const currentEntries = await readCurrentCodexEntries(projectId).catch(
         () => [],
       );
+      // 読む間に作業場が替わった時も、適用も知らせもしない。
+      if (!isSameWorkspaceIdentity(pressedWorkspace)) return;
       const applied = await applyCodexStructureExtractionReview({
         projectId,
         entries: currentEntries,
@@ -472,11 +474,15 @@ export function CodexStructureExtractDialog({
           );
         },
       });
+      // 適用の途中で作業場が替わり、commit しなかった。知らせず、画面もそのままにする。
+      if (applied === null) return;
       // 全部が外れて何も取り込まなかったときは、承認し直せるように review を残す。
       if (applied === 0 && excludedCount > 0) return;
       toast.success(
         t("codex.structureReview.dialog.applied", { count: applied }),
       );
+      // commit の後に作業場が替わっていたら、いまの作業場の画面には触らない。
+      if (!isSameWorkspaceIdentity(pressedWorkspace)) return;
       void useCodexStore
         .getState()
         .loadEntries()

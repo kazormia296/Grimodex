@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { toast } from "sonner";
+import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import {
   extractCodexCandidatesResult,
@@ -115,9 +116,14 @@ export const useCodexCandidateHostStore = create<CodexCandidateHostState>()((
     value: Set<string>,
     dismissFailedMessage: () => string,
   ): Promise<void> => {
+    // 呼ばれた時の作業場。前の書き込みを待つ間に替わったら書かない。
+    const writeScope = captureWorkspaceWriteScope(projectId);
     const run = writeChain
       .catch(() => {})
-      .then(() => saveDismissedCandidateKeys(projectId, value))
+      .then(() => {
+        if (!writeScope.isCurrent()) return;
+        return saveDismissedCandidateKeys(projectId, value);
+      })
       .catch((error) => {
         if (get().projectId !== projectId || get().dismissed !== value) {
           return;

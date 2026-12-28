@@ -140,11 +140,12 @@ export default function RebindRuleSection({
       savingRef.current = true;
       setSaving(true);
       try {
-        await rebindCodexStructureProposal({
+        const saved = await rebindCodexStructureProposal({
           proposalId: proposal.proposalId,
           entityRef: candidate.ref,
         });
-        if (mounted.current) closeForm();
+        // false は、待つ間に作業場が替わって保存しなかった（知らせず、フォームも閉じない）。
+        if (saved !== false && mounted.current) closeForm();
       } catch {
         toast.error(
           t("codex.structureReview.entityReview.resolveBindingFailed"),
