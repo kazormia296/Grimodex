@@ -219,9 +219,50 @@ describe("update/delete", () => {
   });
 
   it.each([
+    ["title", "string"],
+    ["note", "string"],
+    ["kind", "string"],
+    ["primaryCodexId", "string"],
+    ["locationCodexId", "string"],
+    ["endTime", "number"],
+    ["startMinute", "number"],
+    ["endMinute", "number"],
+    ["startGranularity", "string"],
+    ["endGranularity", "string"],
+    ["precision", "string"],
+    ["revealSceneId", "string"],
+  ])(
+    "update_event は %s が null なら他の変更も書かない",
+    async (field, type) => {
+      const result = await updateEventTool(
+        {
+          eventId: "e1",
+          [field]: null,
+          [field === "title" ? "note" : "title"]: "変更",
+        },
+        "event-update-request",
+      );
+      expect(result.error).toBe(
+        `invalid args \`${field}\` for command \`agent_event_update\`: expected a ${type}`,
+      );
+      expect(m.agentUpdateEvent).not.toHaveBeenCalled();
+    },
+  );
+
+  it("update_event は null だけの更新でも入力順によらず最初の欄を返す", async () => {
+    const result = await updateEventTool(
+      { eventId: "e1", locationCodexId: null, primaryCodexId: null },
+      "event-update-request",
+    );
+    expect(result.error).toBe(
+      "invalid args `primaryCodexId` for command `agent_event_update`: expected a string",
+    );
+    expect(m.agentUpdateEvent).not.toHaveBeenCalled();
+  });
+
+  it.each([
     [{ primaryCodexId: "", locationCodexId: "" }, "", ""],
     [{}, undefined, undefined],
-    [{ primaryCodexId: null, locationCodexId: null }, undefined, undefined],
     [{ primaryCodexId: "c1", locationCodexId: "l1" }, "c1", "l1"],
   ])(
     "update_event は視点人物と場所の消去と未指定を区別する: %j",
