@@ -226,7 +226,10 @@ pub fn normalize_summary_for_storage(
             return document_storage(&doc);
         }
     }
-    if let Some(current) = current.filter(|current| summary_plain(current) == value) {
+    let summary_lf = |text: &str| text.replace("\r\n", "\n").replace('\r', "\n");
+    if let Some(current) =
+        current.filter(|current| summary_lf(&summary_plain(current)) == summary_lf(value))
+    {
         return current.to_owned();
     }
     match origin {
@@ -743,6 +746,31 @@ mod tests {
     #[test]
     fn normalize_current_passthrough() {
         check_normalization(normalize_cases().current);
+    }
+
+    #[test]
+    fn normalize_current_compares_only_line_endings_as_lf() {
+        let mark = authorship_mark(&json!({"source": "human"}));
+        for (input, stored_plain, reuse) in [
+            ("a\nb", "a\nb", true),
+            ("a\r\nb", "a\nb", true),
+            ("a\rb", "a\nb", true),
+            ("a\r\nb\nc\rd", "a\nb\nc\nd", true),
+            ("a\nb\nc", "a\r\nb\rc", true),
+            ("abc\n", "abc", false),
+            ("abc", "abc", true),
+            ("abc", "xyz", false),
+            ("a\r\nb\rc", "a\nb\nx", false),
+        ] {
+            let current = doc_from_plain(stored_plain, Some(&mark));
+            let actual = normalize_summary_for_storage(input, &SummaryOrigin::Text, Some(&current));
+            let expected = if reuse {
+                current
+            } else {
+                summary_doc_from_plain(input)
+            };
+            assert_eq!(actual, expected, "input={input:?}, stored={stored_plain:?}");
+        }
     }
 
     #[test]
