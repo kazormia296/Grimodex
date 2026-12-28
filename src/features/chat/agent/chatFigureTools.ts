@@ -8,7 +8,10 @@ import {
 import { db } from "@/db/client";
 import { codexEntries } from "@/db/schema";
 import { listCodexIdsClosedForAiWithoutScene } from "@/features/codex/context/codexHiddenAnyPhase";
-import { listCodexIdsHiddenFromAi } from "@/features/codex/context/codexHiddenFromAi";
+import {
+  listCodexIdsHiddenFromAi,
+  listResumeLatestHiddenIds,
+} from "@/features/codex/context/codexHiddenFromAi";
 import { countTokens } from "../contextBuilder";
 import type { ToolResult } from "./agentTypes";
 
@@ -16,19 +19,21 @@ export async function listFigureExclusions(
   projectId: string,
   entryIds: string[],
   sceneId: string | null,
+  checkLatest = false,
 ) {
   const closed = await listCodexIdsClosedForAiWithoutScene({
     projectId,
     entryIds,
   });
-  if (sceneId) {
-    for (let i = 0; i < entryIds.length; i += 500) {
-      const hidden = await listCodexIdsHiddenFromAi({
-        projectId,
-        entryIds: entryIds.slice(i, i + 500),
-        sceneId,
-      });
+  if (!sceneId && !checkLatest) return closed;
+  for (let i = 0; i < entryIds.length; i += 500) {
+    const chunk = { projectId, entryIds: entryIds.slice(i, i + 500) };
+    if (sceneId) {
+      const hidden = await listCodexIdsHiddenFromAi({ ...chunk, sceneId });
       for (const id of hidden) closed.add(id);
+    }
+    if (checkLatest) {
+      for (const id of await listResumeLatestHiddenIds(chunk)) closed.add(id);
     }
   }
   return closed;

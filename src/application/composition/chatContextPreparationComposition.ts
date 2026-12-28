@@ -2,6 +2,7 @@ import { CHAT_FIGURES_OPEN } from "@/../electron/shared/chatFigureAvailability";
 import { canShowFigure } from "@/../electron/shared/chatFigureTool";
 import { getProjectRevision } from "@/application/project/currentProjectAuthority";
 import { getSessionMutationTail } from "@/application/chat/chatSessionAuthority";
+import { estimateContextWindowUsage } from "@/application/chat/chatTurnPayload";
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import type {
   InjectionExposureEvidence,
@@ -23,8 +24,10 @@ import {
 import { createContextPlan } from "@/features/ai-context/types";
 import {
   buildSystemPrompt,
+  computeResponseReservation,
   countTokens,
   ensureTokenizer,
+  RequiredFocusBudgetError,
   type BuildSystemPromptInput,
   type ProjectContext,
   type SceneContext,
@@ -1987,12 +1990,54 @@ async function prepareWithFigure(
     inputOverheadTokens:
       (input.budget.inputOverheadTokens ?? 0) + attachment.tokens,
   };
-  const prepared = await prepareBase({ ...input, budget }, captured);
+  let prepared;
   try {
-    return attachment.insert(prepared);
-  } catch {
-    return prepared;
+    prepared = await prepareBase({ ...input, budget }, captured);
+  } catch (error) {
+    if (!(error instanceof RequiredFocusBudgetError)) throw error;
+    return prepareBase(input, captured);
   }
+  try {
+    const candidate = attachment.insert(prepared);
+    if (figureFits(candidate, input, !!captured.input.figureHistory))
+      return candidate;
+  } catch {
+    // 任意の図を外し、予約で減らした資料も元の予算で選び直す。
+  }
+  return prepareBase(input, captured);
+}
+
+function figureFits(
+  context: PreparedChatContext,
+  { budget, route, messages }: ChatContextPreparationInput,
+  fromPreflight: boolean,
+) {
+  const { contextWindow, maxOutputTokens, inputOverheadTokens = 0 } = budget;
+  // 通常送信は履歴を絞った後に会話の枠を数える。再開は入力予約に含む。
+  const envelope = fromPreflight
+    ? (estimateContextWindowUsage({
+        route,
+        messages,
+        tools: [],
+        contextTokens: 0,
+        estimated: true,
+      })?.envelopeTokens ?? 0)
+    : 0;
+  const output =
+    budget.responseReservationTokens ??
+    computeResponseReservation(contextWindow, maxOutputTokens);
+  // 区切りや境界リマインダーも含め、差し込み後の送信表現で測る。
+  const system =
+    budget.deliveryMode === "cache" && context.cacheSegments?.length
+      ? context.cacheSegments.reduce(
+          (sum, segment) => sum + countTokens(segment),
+          countTokens(context.volatileTail ?? ""),
+        )
+      : countTokens(context.prompt);
+  const conversation =
+    context.layers.find(({ layer }) => layer === "CONVERSATION")?.used ?? 0;
+  const available = contextWindow - output - inputOverheadTokens - envelope;
+  return Math.max(context.totalTokens, system + conversation) <= available;
 }
 
 function prepareBase(

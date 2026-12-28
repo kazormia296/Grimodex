@@ -85,7 +85,8 @@ export async function prepareFigureAttachment(
   const excluded = await listFigureExclusions(
     projectId,
     ids,
-    input.effectiveSceneId,
+    input.figureResumeAnchor?.anchorSceneId ?? input.effectiveSceneId,
+    input.figureResumeAnchor?.checkLatest,
   );
   const names: string[] = [];
   for (const { id, name, aliases } of rows) {

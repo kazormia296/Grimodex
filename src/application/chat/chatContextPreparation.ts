@@ -1,3 +1,4 @@
+import type { ResumeAnchor } from "@/../electron/shared/agentRunResumeAnchor";
 import type { ChatRelationPathAttachment } from "@/features/chat/relationPath/relationPathAttachment";
 import type { AgentRunInjectionExposure } from "@/features/chat/context/agentRunInjectionExposure";
 import type { CodexContextEntry } from "@/features/codex/api";
@@ -45,6 +46,7 @@ export interface ChatContextPreparationInput {
   };
   sessionId: string | null;
   effectiveSceneId: string | null;
+  figureResumeAnchor?: ResumeAnchor;
   activeSceneId: string;
   activeProjectId: string | null;
   chatScope: ChatScope;

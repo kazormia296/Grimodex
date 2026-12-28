@@ -1,6 +1,12 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { afterEach } from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { enqueueSessionMutation } from "@/application/chat/chatSessionAuthority";
+import {
+  finalizeChatTurnPayload,
+  TURN_PAYLOAD_SAFETY_MARGIN_TOKENS,
+} from "@/application/chat/chatTurnPayload";
 import * as planner from "@/features/chat/context/prepareTurn";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import * as paths from "@/features/chat/relationPath/checkRelationPathForChat";
@@ -67,6 +73,8 @@ const m = vi.hoisted(() => ({
   enabled: false,
   figures: false,
   session: "session",
+  tools: null as { name: string }[] | null,
+  latest: vi.fn(),
   closed: vi.fn(),
   treeNode: vi.fn(),
   listNodes: vi.fn(),
@@ -105,6 +113,7 @@ vi.mock(
       typeof import("@/features/codex/context/codexHiddenFromAi")
     >()),
     listCodexIdsHiddenFromAi: m.listCodexIdsHiddenFromAi,
+    listResumeLatestHiddenIds: m.latest,
   }),
 );
 
@@ -114,7 +123,12 @@ vi.mock("@/../electron/shared/chatFigureAvailability", () => ({
   },
 }));
 vi.mock("@/features/chat/chatStore", () => ({
-  useChatStore: { getState: () => ({ activeSessionId: m.session }) },
+  useChatStore: {
+    getState: () => ({
+      activeSessionId: m.session,
+      sessionAgentToolsSnapshot: m.tools,
+    }),
+  },
 }));
 vi.mock("@/features/codex/context/codexHiddenAnyPhase", () => ({
   listCodexIdsClosedForAiWithoutScene: m.closed,
@@ -129,6 +143,7 @@ vi.mock("@/features/tree/api", async (original) => ({
   getNode: m.treeNode,
   listNodes: m.listNodes,
   loadSceneContent: m.sceneContent,
+  loadSceneContents: async () => new Map(),
   loadScenesFull: m.scenesFull,
 }));
 vi.mock("@/features/project/contextAtoms", async (original) => ({
@@ -576,7 +591,7 @@ function prosemirror(text: string, marks?: unknown[]) {
 
 function prepare(
   overrides: Partial<ChatContextPreparationInput> = {},
-  figureHistory?: ReturnType<typeof captureFigureHistory>,
+  figureHistory?: ReturnType<typeof captureFigureHistory> | null,
 ) {
   const input: ChatContextPreparationInput = {
     requestId: "test",
@@ -611,8 +626,12 @@ function prepare(
   };
   return chatContextPreparationComposition.prepare(
     input,
-    figureHistory &&
-      chatContextPreparationComposition.capture!({ ...input, figureHistory }),
+    figureHistory === undefined
+      ? undefined
+      : chatContextPreparationComposition.capture!({
+          ...input,
+          figureHistory: figureHistory ?? undefined,
+        }),
   );
 }
 
@@ -734,11 +753,23 @@ describe("最初の送信に採択された Codex の露出", () => {
       sessionId: "session",
       messages: [row(old), row(old, figure), row()],
     };
+    const largeFigure = {
+      ...figure,
+      title: "船",
+      edges: [],
+      nodes: Array.from({ length: 12 }, (_, i) => ({
+        key: `k${i}`,
+        name: `船員${i}${"舵".repeat(20)}`,
+        codexId: null,
+      })),
+    };
     const heading = "## この会話で最後に出した図";
     beforeEach(() => {
       publishCurrentProjectId("project-1");
       m.figures = true;
       m.session = "session";
+      m.tools = null;
+      m.latest.mockReset().mockResolvedValue(new Set());
       m.closed
         .mockReset()
         .mockResolvedValue(new Set(["closed-id", "missing-id"]));
@@ -758,7 +789,16 @@ describe("最初の送信に採択された Codex の露出", () => {
     });
     it("旗が閉じていれば図の有無で送信内容が1バイトも変わらない", async () => {
       m.figures = false;
-      expect(JSON.stringify(await prepare(send))).toBe(
+      const result = await prepare(send);
+      const { prompt, cacheSegments, volatileTail } = result;
+      expect(
+        createHash("sha256")
+          .update(JSON.stringify({ prompt, cacheSegments, volatileTail }))
+          .digest("hex"),
+      ).toBe(
+        "949a36e7fe53fae7f1d3a1ee630c07f0c643de58c5b05fafc7f21d519b493934",
+      );
+      expect(JSON.stringify(result)).toBe(
         JSON.stringify(
           await prepare({
             ...send,
@@ -846,6 +886,179 @@ describe("最初の送信に採択された Codex の露出", () => {
         (await prepare(input, { ...history, sessionId: "other" })).prompt,
       ).toBe(base.prompt);
     });
+    it.each(["plain", "cache"] as const)(
+      "%s で予約後も入らなければ図なしの予算で作り直す",
+      async (deliveryMode) => {
+        const budget = {
+          contextWindow: 16384,
+          deliveryMode,
+          inputOverheadTokens: 1024,
+          responseReservationTokens: 1200,
+        };
+        const input = { ...send, budget, messages: [row(largeFigure)] };
+        const base = await prepare(input, null);
+        budget.contextWindow =
+          base.totalTokens +
+          budget.inputOverheadTokens +
+          budget.responseReservationTokens;
+        const expected = await prepare(input, null);
+        expect((await prepare({ ...send, budget })).prompt).toContain(heading);
+        const plan = vi.spyOn(planner, "prepareTurn");
+        try {
+          const result = await prepare(input);
+          expect(
+            plan.mock.calls.map(
+              ([request]) => request.budget.inputOverheadTokens,
+            ),
+          ).toEqual([expect.any(Number), budget.inputOverheadTokens]);
+          expect(
+            plan.mock.calls[0]![0].budget.inputOverheadTokens,
+          ).toBeGreaterThan(budget.inputOverheadTokens);
+          expect(result).toEqual(expected);
+          const payload = finalizeTurnPayload(
+            {
+              route: {
+                ...route,
+                provider: deliveryMode === "cache" ? "anthropic" : "openai",
+                contextWindow: budget.contextWindow,
+                wireOutputTokens: budget.responseReservationTokens,
+              },
+              system: {
+                fallback: result.prompt,
+                cacheSegments: result.cacheSegments,
+                volatileTail: result.volatileTail,
+              },
+              messages: input.messages,
+              envelopeTokens: budget.inputOverheadTokens,
+            },
+            countTokens,
+          );
+          expect(payload.usage.remainingTokens).toBeGreaterThanOrEqual(0);
+        } finally {
+          plan.mockRestore();
+        }
+      },
+    );
+    it("通常の送信は履歴を送信用に整えた後の大きさで図の余地を確かめる", async () => {
+      const budget = {
+        deliveryMode: "plain" as const,
+        contextWindow: 16384,
+        inputOverheadTokens: TURN_PAYLOAD_SAFETY_MARGIN_TOKENS,
+        responseReservationTokens: 120,
+      };
+      const messages = Array.from({ length: 30 }, (_, i) => ({
+        ...row(),
+        id: String(i),
+        role: i % 2 ? ("user" as const) : ("assistant" as const),
+      }));
+      const input = { ...send, budget, messages };
+      const history = captureFigureHistory("session", [row(largeFigure)]);
+      const full = await prepare(input, history);
+      expect(full.prompt).toContain(heading);
+      budget.contextWindow =
+        full.totalTokens +
+        budget.inputOverheadTokens +
+        budget.responseReservationTokens;
+      const finalize = (fallbackSystemPrompt: string) =>
+        finalizeChatTurnPayload({
+          route: {
+            ...route,
+            contextWindow: budget.contextWindow,
+            wireOutputTokens: budget.responseReservationTokens,
+          },
+          fallbackSystemPrompt,
+          messages,
+          tools: [],
+        });
+      expect(() => finalize(full.prompt)).toThrow(ContextWindowExceededError);
+      const result = await prepare(input, history);
+      expect(result.prompt).not.toContain(heading);
+      expect(
+        finalize(result.prompt).usage.remainingTokens,
+      ).toBeGreaterThanOrEqual(0);
+    });
+    it("図の予約より必須の注視対象を優先する", async () => {
+      const input = {
+        ...send,
+        effectiveSceneId: null,
+        chatScope: "codex" as const,
+        scopeAnchorId: "sailor",
+        budget: {
+          deliveryMode: "plain" as const,
+          contextWindow: 16384,
+          maxOutputTokens: 100,
+        },
+        messages: [row(largeFigure)],
+      };
+      const base = await prepare(input, null);
+      expect(base.prompt).toContain("航海士");
+      expect((await prepare(input)).prompt).toContain(heading);
+      input.budget.contextWindow = base.totalTokens + 100 + 80;
+      const expected = await prepare(input, null);
+      expect(await prepare(input)).toEqual(expected);
+    });
+    it("通常の控えに図の履歴がなければ送信行から拾わない", async () => {
+      expect((await prepare(send, null)).prompt).not.toContain(heading);
+      expect(m.closed).not.toHaveBeenCalled();
+    });
+    it("再開は会話の道具の控えに従う", async () => {
+      m.tools = [{ name: "other" }];
+      expect((await prepare(send)).prompt).not.toContain(heading);
+      expect(m.closed).not.toHaveBeenCalled();
+      m.tools = [{ name: "show_figure" }];
+      expect((await prepare(send)).prompt).toContain(heading);
+    });
+    const noScene = {
+      ...send,
+      effectiveSceneId: null,
+      activeSceneId: "",
+      chatScope: "project" as const,
+    };
+    it("場面なしでは基本の除外だけを使う", async () => {
+      m.listCodexIdsHiddenFromAi.mockClear();
+      const result = await prepare(noScene);
+      expect(result.prompt).toContain(heading);
+      expect(result.prompt).not.toMatch(
+        /秘密の船長|白い船長|秘密の異名|closed-id|missing-id/,
+      );
+      expect(m.closed).toHaveBeenCalledOnce();
+      expect(m.listCodexIdsHiddenFromAi).not.toHaveBeenCalled();
+      expect(m.latest).not.toHaveBeenCalled();
+    });
+    it("対象なしの再開では控えの場面と最後の状態で項目・名前・別名・IDを除く", async () => {
+      m.closed.mockResolvedValue(new Set(["missing-id"]));
+      m.entries.mockResolvedValue([
+        codex("sailor", "航海士"),
+        codex("closed-id", "秘密の船長", {
+          aliases: '["白い船長","秘密の異名"]',
+        }),
+        codex("scene-private", "場面限定"),
+      ]);
+      m.latest.mockResolvedValue(new Set(["sailor", "closed-id"]));
+      const input = {
+        ...noScene,
+        activeSceneId: scene.id,
+        figureResumeAnchor: { anchorSceneId: scene.id, checkLatest: true },
+      };
+      const result = await prepare(input);
+      expect(m.latest).toHaveBeenCalledWith({
+        projectId: "project-1",
+        entryIds: expect.arrayContaining([
+          "sailor",
+          "closed-id",
+          "scene-private",
+          "missing-id",
+        ]),
+      });
+      for (const text of [result.prompt, result.volatileTail]) {
+        expect(text).toContain(`${heading}\n項目: 舵手 (作品に無い)`);
+        expect(text).not.toMatch(
+          /航海士|sailor|秘密の船長|白い船長|秘密の異名|closed-id|場面の旧名|scene-private/,
+        );
+      }
+      m.latest.mockRejectedValue(new Error());
+      expect((await prepare(input)).prompt).not.toContain(heading);
+    });
     it("検索・Agent なし・Hermes・送信以外では図を読まない", async () => {
       for (const patch of [
         { privacy: "public-web" },
@@ -880,6 +1093,124 @@ describe("最初の送信に採択された Codex の露出", () => {
         expect(m.closed).toHaveBeenCalledOnce();
       },
     );
+    it.each(["保存中", "未確認"])(
+      "項目の除外が%sなら確認前に図を外す",
+      async (kind) => {
+        const id = "closed-id";
+        if (kind === "未確認") markEntryUnverified(id);
+        const finish =
+          kind === "保存中"
+            ? beginEntryExclusion(id)
+            : () => clearEntryUnverified(id);
+        try {
+          expect((await prepare(send)).prompt).not.toContain(heading);
+          expect(m.closed).not.toHaveBeenCalled();
+        } finally {
+          finish();
+        }
+      },
+    );
+    it.each([
+      "作品",
+      "会話",
+      "会話の再選択",
+      "除外の保存完了",
+      "除外が未確認",
+      "時期の保存完了",
+    ])("除外を読み終えた後の%sでも添えない", async (kind) => {
+      const { phasesByEntry } = usePhaseStore.getState();
+      const phase = {
+        id: "phase",
+        entryId: "sailor",
+        anchorNodeId: scene.id,
+        label: "",
+        contextModeOverride: "mentioned",
+        summaryOverride: null,
+        contentOverride: null,
+        version: 1,
+        createdAt: "",
+        updatedAt: "",
+      };
+      usePhaseStore.setState({ phasesByEntry: { sailor: [phase] } });
+      m.sceneContent.mockImplementationOnce(async () => {
+        if (kind === "作品") {
+          publishCurrentProjectId("other");
+          publishCurrentProjectId("project-1");
+        } else if (kind === "会話") m.session = "other";
+        else if (kind === "会話の再選択")
+          await enqueueSessionMutation(async () => undefined);
+        else if (kind === "除外の保存完了") beginEntryExclusion("sailor")();
+        else if (kind === "除外が未確認") markEntryUnverified("sailor");
+        else beginPhaseExclusion(phase.id)();
+        return prosemirror("原稿。");
+      });
+      try {
+        const result = await prepare(send);
+        expect(m.closed).toHaveBeenCalledOnce();
+        expect(result.prompt).toContain("航海");
+        expect(result.prompt).not.toContain(heading);
+        expect(result.volatileTail).not.toContain(heading);
+      } finally {
+        clearEntryUnverified("sailor");
+        usePhaseStore.setState({ phasesByEntry });
+      }
+    });
+    it("関係の道と図の両方を予約し、本文とキャッシュに一度ずつ添える", async () => {
+      setCurrentWorkspaceIdentity({ path: "/ws", openRevision: 1 });
+      const relationPath = {
+        id: "path",
+        entryIds: ["a", "b"],
+        shownText: "甲と乙は友人。",
+        shownDecisions: [],
+        target: {
+          workspacePath: "/ws",
+          workspaceOpenRevision: 1,
+          projectId: "project-1",
+          chatScope: "scene" as const,
+          activeSceneId: scene.id,
+          scopeAnchorId: null,
+          sessionId: "session",
+        },
+      };
+      attachments.getState().offer(relationPath);
+      const token = attachments.getState().begin(relationPath.id)!;
+      const check = vi
+        .spyOn(paths, "checkRelationPathForChat")
+        .mockResolvedValue({ ...relationPath, kind: "ok", lang: "ja" });
+      const plan = vi.spyOn(planner, "prepareTurn");
+      try {
+        const result = await prepare(
+          {
+            ...send,
+            relationPath,
+            pathSend: { preparedId: relationPath.id, token },
+            workspaceIdentity: {
+              workspaceKey: "/ws",
+              workspaceOpenRevision: 1,
+            },
+          },
+          captureFigureHistory("session", send.messages),
+        );
+        expect(check).toHaveBeenCalledOnce();
+        expect(attachments.getState().includedToken).toBe(token);
+        const diagram = relationPathBlock(
+          `${heading}\n項目: 航海士 (id: sailor)、舵手 (作品に無い)`,
+        );
+        const path = relationPathBlock(relationPath.shownText);
+        expect(plan.mock.lastCall![0].budget.inputOverheadTokens).toBe(
+          countTokens(diagram) + countTokens(path),
+        );
+        for (const text of [result.prompt, result.volatileTail!]) {
+          expect(text.split(diagram)).toHaveLength(2);
+          expect(text.split(path)).toHaveLength(2);
+        }
+      } finally {
+        check.mockRestore();
+        plan.mockRestore();
+        attachments.setState(attachments.getInitialState(), true);
+        setCurrentWorkspaceIdentity(null);
+      }
+    });
     it.each(["作品", "会話", "読取失敗"])(
       "%s の変更や失敗では図だけを外す",
       async (kind) => {
