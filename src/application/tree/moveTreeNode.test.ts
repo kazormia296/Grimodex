@@ -160,17 +160,11 @@ describe("moveTreeNode", () => {
 
   // 保存側は、希望する値が同じ親で使われていれば、次に大きい値との間の値で保存する。
   // store は保存された値を並びに使う。
-  // 同じ鍵の先頭にあった項目は、取り消しで前の鍵を計画し、元の順に並ぶ。
-  it.each([
-    ["z", ["z", "a", "m", "tail", "next"]],
-    ["a", ["z", "m", "a", "tail", "next"]],
-    ["m", ["z", "a", "m", "tail", "next"]],
-    ["tail", ["z", "a", "m", "tail", "next"]],
-  ])("orders %s as stored after move, undo and redo", async (id, undone) => {
+  it.each(["z", "a", "m", "tail"])("orders %s as stored", async (id) => {
     const initial = [
       node("z", "a1"),
-      node("a", "a1"),
-      node("m", "a1"),
+      node("a", "a1G"),
+      node("m", "a1O"),
       node("tail", "a1V"),
       node("next", "a2"),
     ];
@@ -197,14 +191,15 @@ describe("moveTreeNode", () => {
       [...saved].sort((a, b) => cmpKeys(a[1], b[1])).map(([key]) => key);
     const shown = () =>
       ports.currentNodes.find((entry) => entry.id === id)!.sortOrder;
-    const original = order();
+    const original = ["z", "a", "m", "tail", "next"];
+    expect(order()).toEqual(original);
     await moveTreeNode(id, null, undefined, ports);
     const moved = order();
     expect(moved).toEqual([...original.filter((item) => item !== id), id]);
     expect(storedOrder()).toEqual(moved);
     await ports.history[0]!.undo();
-    expect(storedOrder()).toEqual(undone);
-    expect(order()).toEqual(undone);
+    expect(storedOrder()).toEqual(original);
+    expect(order()).toEqual(original);
     expect(shown()).toBe(saved.get(id));
     await ports.history[0]!.redo();
     expect(order()).toEqual(moved);

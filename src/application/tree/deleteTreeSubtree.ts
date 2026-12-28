@@ -108,7 +108,6 @@ export type TreeRestoredFields = Partial<
     | "locationId"
     | "sourceUri"
     | "sourceMtime"
-    | "sortOrder"
   >
 >;
 
