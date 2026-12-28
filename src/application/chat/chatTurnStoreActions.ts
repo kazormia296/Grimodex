@@ -1949,6 +1949,10 @@ export function createChatTurnStoreActions(
               admission,
               {
                 ...mastraContext,
+                // 通常の経路は回答待ちを登録せず updateAssistant を呼ばない（読まれない値）。
+                questionSceneId:
+                  chatScope === "scene" ? activeSceneId : effectiveSceneId,
+                updateAssistant: () => undefined,
                 messages: systemPrompt
                   ? apiPayload
                   : [{ role: "system", content: "" }, ...apiPayload],
@@ -1966,13 +1970,9 @@ export function createChatTurnStoreActions(
                   sentContextTokenCount = usage.inputTokens;
                 },
               },
-              (saved) => {
-                memorySaved = saved;
-              },
+              (saved) => (memorySaved = saved),
             )
-              .then(() => {
-                if (!callbacksSettled) resolve();
-              }, reject)
+              .then(() => !callbacksSettled && resolve(), reject)
               .finally(() => {
                 turnRuntime.clearStoppedStreamFinalizerIf(
                   finalizeStoppedStream,
