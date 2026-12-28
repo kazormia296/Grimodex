@@ -66,6 +66,15 @@ afterAll(() => {
 });
 
 describe("APP_CONTENT_SECURITY_POLICY（Electron production正本）", () => {
+  it("本体は従来のポリシーに view の枠だけを許す", () => {
+    expect(APP_CONTENT_SECURITY_POLICY).toBe(
+      "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; " +
+        "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; " +
+        "font-src 'self' data:; connect-src 'self'; object-src 'none'; " +
+        "base-uri 'self'; form-action 'self'; frame-src app://view",
+    );
+  });
+
   it("local assetだけを許可し、危険なobject/外部接続/Tauri IPCを拒否する", () => {
     expect(APP_CONTENT_SECURITY_POLICY).toContain("default-src 'self'");
     expect(APP_CONTENT_SECURITY_POLICY).toContain(
@@ -346,6 +355,53 @@ describe("createAppProtocolHandler", () => {
       new Request("app://bundle/index.html", { method: "POST" }),
     );
     expect(res.status).toBe(405);
+  });
+});
+
+describe("app://view", () => {
+  const handler = createAppProtocolHandler(distRoot);
+  const csp =
+    "default-src 'none'; script-src app://view/bridge-static.js; " +
+    "style-src 'unsafe-inline'; img-src data: blob:; font-src data:; " +
+    "form-action 'none'; base-uri 'none'; frame-ancestors app://bundle; sandbox allow-scripts";
+
+  it.each([
+    ["/", "text/html; charset=utf-8"],
+    ["/bridge-static.js", "text/javascript; charset=utf-8"],
+  ])("dist に依存しない固定応答: %s", async (pathname, type) => {
+    const request = new Request(`app://view${pathname}`);
+    const res = await handler(request);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Security-Policy")).toBe(csp);
+    expect(res.headers.get("Content-Type")).toBe(type);
+    const body = await res.text();
+    expect(body.length).toBeGreaterThan(0);
+    if (pathname === "/") {
+      expect(body).toContain(
+        '<script src="app://view/bridge-static.js"></script>',
+      );
+    }
+    const missing = createAppProtocolHandler(path.join(distRoot, "missing"));
+    expect(await (await missing(request)).text()).toBe(body);
+  });
+
+  it.each([
+    ["GET", "/index.html", 404],
+    ["GET", "/assets/app.js", 404],
+    ["GET", "/%62ridge-static.js", 404],
+    ["GET", "/?", 404],
+    ["GET", "/?x=1", 404],
+    ["GET", "/bridge-static.js?x", 404],
+    ["POST", "/", 405],
+    ["HEAD", "/bridge-static.js", 405],
+    ["PUT", "/missing", 405],
+  ])("拒否時も view の CSP: %s %s", async (method, pathname, status) => {
+    const res = await handler(new Request(`app://view${pathname}`, { method }));
+    expect(res.status).toBe(status);
+    expect(res.headers.get("Content-Security-Policy")).toBe(csp);
+    expect(await res.text()).toBe(
+      status === 404 ? "not found" : "method not allowed",
+    );
   });
 });
 

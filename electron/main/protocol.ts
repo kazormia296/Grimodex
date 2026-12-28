@@ -3,6 +3,7 @@
  *
  * - `app://bundle/<path>` を `dist/`（vite build 成果物）から配信する。
  *   URL は main しか組み立てない（windows.ts / windowChrome.buildPanelUrl）。
+ * - `app://view/` はファイルを読まず、固定の殻とそのスクリプトだけを返す。
  * - Content-Security-Policy は Electron production document の正本をここに置き、
  *   全レスポンス（HTML 以外と 404・405 を含む）へ付ける（protocol.test.ts が
  *   許可schemeと主要directiveをgateする）。
@@ -14,6 +15,9 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 import { protocol } from "electron";
+
+import { CHAT_PAGE_SANDBOX, CHAT_PAGE_URL } from "../shared/chatPageBridge.js";
+import { VIEW_BRIDGE_JS, VIEW_SHELL_HTML } from "./viewShell.js";
 
 export const APP_PROTOCOL_SCHEME = "app";
 export const APP_BUNDLE_HOST = "bundle";
@@ -30,7 +34,12 @@ export const APP_CONTENT_SECURITY_POLICY =
   "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; " +
   "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; " +
   "font-src 'self' data:; connect-src 'self'; object-src 'none'; " +
-  "base-uri 'self'; form-action 'self'";
+  "base-uri 'self'; form-action 'self'; frame-src app://view";
+
+export const VIEW_CONTENT_SECURITY_POLICY =
+  "default-src 'none'; script-src app://view/bridge-static.js; " +
+  "style-src 'unsafe-inline'; img-src data: blob:; font-src data:; " +
+  `form-action 'none'; base-uri 'none'; frame-ancestors app://bundle; sandbox ${CHAT_PAGE_SANDBOX}`;
 
 /** 拡張子 → Content-Type（dist/ に現れる資産 + 予備）。 */
 const CONTENT_TYPES: Readonly<Record<string, string>> = {
@@ -117,11 +126,38 @@ export function resolveAppRequestPath(
  * 同一 origin の realm（HTML 以外の応答や 404 を開いた iframe）を作らせないため。
  * worker の CSP は worker の script の応答で決まる。
  */
-function responseHeaders(contentType: string): Record<string, string> {
+function responseHeaders(
+  contentType: string,
+  policy = APP_CONTENT_SECURITY_POLICY,
+): Record<string, string> {
   return {
     "Content-Type": contentType,
-    "Content-Security-Policy": APP_CONTENT_SECURITY_POLICY,
+    "Content-Security-Policy": policy,
   };
+}
+
+function viewResponse(url: URL, method: string): Response {
+  const headers = (type: string) =>
+    responseHeaders(`${type}; charset=utf-8`, VIEW_CONTENT_SECURITY_POLICY);
+  if (method !== "GET") {
+    return new Response("method not allowed", {
+      status: 405,
+      headers: headers("text/plain"),
+    });
+  }
+  // search は空の「?」を区別しないため、URL 全体を照合する。
+  if (url.href === CHAT_PAGE_URL) {
+    return new Response(VIEW_SHELL_HTML, { headers: headers("text/html") });
+  }
+  if (url.href === `${CHAT_PAGE_URL}bridge-static.js`) {
+    return new Response(VIEW_BRIDGE_JS, {
+      headers: headers("text/javascript"),
+    });
+  }
+  return new Response("not found", {
+    status: 404,
+    headers: headers("text/plain"),
+  });
 }
 
 /**
@@ -135,6 +171,10 @@ export function createAppProtocolHandler(
   distRoot: string,
 ): (request: Request) => Promise<Response> {
   return async (request) => {
+    const url = URL.parse(request.url);
+    if (url?.protocol === "app:" && url.hostname === "view") {
+      return viewResponse(url, request.method);
+    }
     if (request.method !== "GET") {
       return new Response("method not allowed", {
         status: 405,
