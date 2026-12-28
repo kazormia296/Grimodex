@@ -13,25 +13,33 @@ fn db() -> crate::Database {
 }
 
 fn project(db: &crate::Database) {
+    create_project(db, PROJECT);
+}
+
+fn create_project(db: &crate::Database, project_id: &str) {
     db.execute(
         "INSERT INTO projects (id, title) VALUES (?, 'Test')",
-        &[Value::String(PROJECT.into())],
+        &[Value::String(project_id.into())],
         "run",
     )
     .unwrap();
     db.with_conn(|conn| {
-        crate::narrative_extraction::ensure_scope_registry_in_tx(conn, PROJECT, "fixture")
+        crate::narrative_extraction::ensure_scope_registry_in_tx(conn, project_id, "fixture")
     })
     .unwrap();
 }
 
 fn create_entry(db: &crate::Database, id: &str) {
+    create_project_entry(db, PROJECT, id);
+}
+
+fn create_project_entry(db: &crate::Database, project_id: &str, id: &str) {
     agent_codex_create_impl(
         db,
         AgentCodexCreatePayload {
             request_id: Some(format!("request-{id}")),
             entry_id: Some(id.into()),
-            project_id: PROJECT.into(),
+            project_id: project_id.into(),
             session_id: "test-session".into(),
             surface: None,
             type_slug: "character".into(),
@@ -514,16 +522,20 @@ fn apply_content_change(db: &crate::Database) {
 }
 
 fn update_entry_a_via_agent(db: &crate::Database) {
+    update_entry_via_agent(db, PROJECT, "entry-a", "next");
+}
+
+fn update_entry_via_agent(db: &crate::Database, project_id: &str, id: &str, content: &str) {
     let next = crate::agent_writes::AgentCodexUpdatePayload {
-        project_id: PROJECT.into(),
+        project_id: project_id.into(),
         session_id: "test-session".into(),
         surface: None,
-        entry_id: "entry-a".into(),
+        entry_id: id.into(),
         base_version: db
             .with_conn(|c| {
                 Ok(c.query_row(
-                    "SELECT version FROM codex_entries WHERE id='entry-a'",
-                    [],
+                    "SELECT version FROM codex_entries WHERE id=?1",
+                    [id],
                     |r| r.get(0),
                 )?)
             })
@@ -531,7 +543,7 @@ fn update_entry_a_via_agent(db: &crate::Database) {
         type_slug: None,
         name: None,
         summary: None,
-        content: Some("next".into()),
+        content: Some(content.into()),
         timelapse_doc_step_coverage: None,
         aliases: None,
         excluded_aliases: None,
@@ -549,6 +561,236 @@ fn update_entry_a_via_agent(db: &crate::Database) {
         authorship_span_lanes: None,
     };
     crate::agent_writes::agent_codex_update_impl(db, next).unwrap();
+}
+
+mod snapshot_restore {
+    use super::*;
+    use crate::project_snapshots::{
+        apply_project_snapshot_restore, build_canonical_restore_plan, create_project_snapshot,
+        ApplyProjectSnapshotRestorePayload, CreateProjectSnapshotPayload, RestoreScope,
+    };
+
+    #[derive(Debug, PartialEq)]
+    struct Head {
+        event_id: String,
+        sequence: i64,
+        version: Option<i64>,
+        digest: String,
+    }
+
+    fn head(db: &crate::Database, project_id: &str, key: &Value) -> Head {
+        db.with_conn(|conn| {
+            let identity = crate::canonical_feed_snapshots::object_key_identity(key)?;
+            Ok(conn.query_row(
+                "SELECT event_id, canonical_sequence, after_version, after_digest
+                   FROM narrative_change_object_heads
+                  WHERE project_id = ?1 AND object_identity = ?2",
+                params![project_id, identity],
+                |row| {
+                    Ok(Head {
+                        event_id: row.get(0)?,
+                        sequence: row.get(1)?,
+                        version: row.get(2)?,
+                        digest: row.get(3)?,
+                    })
+                },
+            )?)
+        })
+        .unwrap()
+    }
+
+    fn marker_sequences(db: &crate::Database, project_id: &str) -> Vec<i64> {
+        db.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT t.source_change_event_sequence
+                   FROM narrative_change_transactions t
+                   JOIN narrative_change_events e ON e.transaction_id = t.id
+                    AND e.project_id = t.project_id AND e.canonical_sequence = t.source_change_event_sequence
+                  WHERE t.project_id = ?1 AND t.origin = 'restore'
+                    AND t.source_domain = 'project.snapshot.restore'
+                    AND json_extract(e.object_key_json, '$.kind') = 'project'
+                    AND json_extract(e.structural_impact_json, '$.event') = 'project-restored'",
+            )?;
+            let rows = stmt.query_map([project_id], |row| row.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .unwrap()
+    }
+
+    struct Restore {
+        project_head: Head,
+        sequence: i64,
+    }
+
+    fn assert_restore_unchanged(db: &crate::Database, project_id: &str, original: &Restore) {
+        let key = json!({"kind": "project", "projectId": project_id});
+        assert_eq!(head(db, project_id, &key), original.project_head);
+        assert_eq!(marker_sequences(db, project_id), [original.sequence]);
+    }
+
+    fn restore_edited_entry(db: &crate::Database, project_id: &str, id: &str) -> Restore {
+        create_project(db, project_id);
+        // 復元マーカーは作品の先頭を更新しないため、通常の編集で先頭を作る。
+        let base_updated_at = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT updated_at FROM projects WHERE id = ?1",
+                    [project_id],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        crate::domain_writes::project_patch(
+            db,
+            crate::domain_writes::ProjectPatchPayload {
+                project_id: project_id.into(),
+                request_id: "rename".into(),
+                session_id: "test-session".into(),
+                event_uid: "rename-event".into(),
+                origin: NarrativeChangeOrigin::Human,
+                original_transaction_id: None,
+                undo_journal_id: None,
+                base_updated_at,
+                updated_at: "2026-08-22T00:00:00.000Z".into(),
+                patch: [("title".into(), json!("New"))].into_iter().collect(),
+            },
+        )
+        .unwrap();
+        let project_key = json!({"kind": "project", "projectId": project_id});
+        let project_head = head(db, project_id, &project_key);
+        create_project_entry(db, project_id, id);
+        let row = db.with_conn(|conn| {
+            let raw: String = conn.query_row(
+                "SELECT json_object(
+                    'snapshot_id', 'snapshot', 'entry_id', id, 'type', type, 'name', name,
+                    'parent_id', parent_id, 'aliases', aliases, 'excluded_aliases', excluded_aliases,
+                    'summary', summary, 'icon', icon, 'context_mode', context_mode,
+                    'children_budget', children_budget, 'notes', notes, 'body_version_id', NULL,
+                    'created_at', created_at, 'updated_at', updated_at)
+                   FROM codex_entries WHERE project_id = ?1 AND id = ?2",
+                params![project_id, id],
+                |row| row.get(0),
+            )?;
+            Ok(serde_json::from_str(&raw)?)
+        }).unwrap();
+        create_project_snapshot(
+            db,
+            CreateProjectSnapshotPayload {
+                project_id: project_id.into(),
+                snapshot_id: "snapshot".into(),
+                name: "Snapshot".into(),
+                description: None,
+                created_at: "2026-08-23T00:00:00.000Z".into(),
+                tree_rows: vec![],
+                codex_rows: vec![row],
+                snippet_rows: vec![],
+                version_ids: vec![],
+            },
+        )
+        .unwrap();
+        update_entry_via_agent(db, project_id, id, "edited");
+        let key = target(id, &["/content"]).object_key;
+        let edited = head(db, project_id, &key);
+        let scopes = vec![RestoreScope::Codex];
+        let inserts = db
+            .with_conn(|conn| {
+                let selected = scopes.iter().copied().collect();
+                Ok(build_canonical_restore_plan(conn, project_id, "snapshot", &selected)?.inserts)
+            })
+            .unwrap();
+        let restored = apply_project_snapshot_restore(
+            db,
+            ApplyProjectSnapshotRestorePayload {
+                request_id: "restore".into(),
+                session_id: "test-session".into(),
+                project_id: project_id.into(),
+                snapshot_id: "snapshot".into(),
+                scopes,
+                inserts,
+            },
+        )
+        .unwrap();
+        assert!(!restored.no_op);
+        assert_eq!(head(db, project_id, &key), edited);
+        assert!(edited.sequence < restored.canonical_sequence);
+        let marker = Restore {
+            project_head,
+            sequence: restored.canonical_sequence,
+        };
+        assert_restore_unchanged(db, project_id, &marker);
+        marker
+    }
+
+    fn entry_state(db: &crate::Database) -> FeedHeadState {
+        let key = target("entry-a", &["/content"]).object_key;
+        db.with_conn(|conn| read_feed_head_state(conn, PROJECT, &key))
+            .unwrap()
+    }
+
+    fn assert_refused(db: &crate::Database) {
+        let key = target("entry-a", &["/content"]);
+        assert_eq!(entry_state(db), FeedHeadState::Broken);
+        let original = head(db, PROJECT, &key.object_key);
+        let before = counts(db);
+        let content = db.with_conn(entry_a_content).unwrap();
+        let err = apply(db, std::slice::from_ref(&key), |conn| {
+            update_content(conn, "entry-a", "changed")
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("does not continue from the feed head"),
+            "{err:#}"
+        );
+        assert_eq!(counts(db), before);
+        assert_eq!(head(db, PROJECT, &key.object_key), original);
+        assert_eq!(db.with_conn(entry_a_content).unwrap(), content);
+    }
+
+    #[test]
+    fn refuses_to_append_from_a_restored_row_with_an_older_head() {
+        let db = db();
+        let marker = restore_edited_entry(&db, PROJECT, "entry-a");
+        assert_eq!(db.with_conn(entry_a_content).unwrap(), "{}");
+        assert_refused(&db);
+        assert_restore_unchanged(&db, PROJECT, &marker);
+    }
+
+    #[test]
+    fn appends_between_regular_updates_without_moving_the_restore_marker() {
+        let db = db();
+        let marker = restore_edited_entry(&db, PROJECT, "entry-a");
+        assert_eq!(entry_state(&db), FeedHeadState::Broken);
+        update_entry_via_agent(&db, PROJECT, "entry-a", "after");
+        let key = target("entry-a", &["/content"]).object_key;
+        let fresh = head(&db, PROJECT, &key);
+        assert!(fresh.sequence > marker.sequence);
+        assert_eq!(entry_state(&db), FeedHeadState::Continuous);
+        let (audit, transactions, events) = counts(&db);
+        apply_content_change(&db);
+        assert_eq!(counts(&db), (audit + 1, transactions + 1, events + 1));
+        let appended = head(&db, PROJECT, &key);
+        assert!(appended.sequence > fresh.sequence);
+        assert_eq!(entry_state(&db), FeedHeadState::Continuous);
+        assert_restore_unchanged(&db, PROJECT, &marker);
+        update_entry_a_via_agent(&db);
+        assert!(head(&db, PROJECT, &key).sequence > appended.sequence);
+        assert_eq!(entry_state(&db), FeedHeadState::Continuous);
+        assert_restore_unchanged(&db, PROJECT, &marker);
+    }
+
+    #[test]
+    fn refuses_a_mismatch_when_only_another_project_was_restored() {
+        let db = db();
+        project(&db);
+        create_entry(&db, "entry-a");
+        db.with_conn(|conn| update_content(conn, "entry-a", "outside"))
+            .unwrap();
+        let marker = restore_edited_entry(&db, "other", "entry-b");
+        assert!(marker_sequences(&db, PROJECT).is_empty());
+        assert_refused(&db);
+        assert_restore_unchanged(&db, "other", &marker);
+    }
 }
 
 #[test]
