@@ -1,4 +1,5 @@
 import { expect, it, vi } from "vitest";
+import { CHAT_FIGURE_FIXES } from "./chatFigure.js";
 import {
   parseMastraAgentTurnAnswerRequest,
   parseMastraAgentTurnQuestionPayload,
@@ -102,9 +103,15 @@ it("検査済みの図だけを成功した show_figure の欄に通す", () => 
   expect(answer({ content: { shown: true, fixes: [], figure } }).ok).toBe(
     false,
   );
-  expect(answer({ content: { shown: true, fixes: ["登録名"] } }).ok).toBe(
-    false,
-  );
+  const { noteLineBreaks: note, duplicateEdges: edge } = CHAT_FIGURE_FIXES;
+  const accepts = (fixes: unknown[]) =>
+    answer({ content: { shown: true, fixes } }).ok;
+  expect(accepts([edge])).toBe(true);
+  expect(accepts([edge, note])).toBe(true);
+  expect(accepts(["登録名"])).toBe(false);
+  expect(accepts([note, "登録名"])).toBe(false);
+  expect(accepts([note, note])).toBe(false);
+  expect(accepts([edge, edge])).toBe(false);
   expect(answer({ error: "bad" }).ok).toBe(false);
   expect(answer({ figure: { ...figure, extra: "other" } }).ok).toBe(false);
 });

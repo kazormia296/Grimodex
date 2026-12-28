@@ -1,4 +1,6 @@
 import { expect, it, vi } from "vitest";
+import { parseChatFigureInput } from "../shared/chatFigure.js";
+import { parseMastraAgentTurnAnswerRequest } from "../shared/mastraAgentTurnWire.js";
 import type { AgentWireArgs } from "./mastra/agentWire.js";
 import { createRecordingAudit } from "./mastra/agentModel.testSupport.js";
 import { fixture } from "./mastraTurnOwner.stopWrite.testSupport.js";
@@ -109,6 +111,52 @@ it.each([null, "図", 1, { title: "図" }])(
         content: expect.stringContaining("answer in text"),
       },
     ]);
+  },
+);
+
+it.each([
+  { copies: 1, fixes: ["注記の改行を空白にしました。"] },
+  {
+    copies: 2,
+    fixes: ["注記の改行を空白にしました。", "重複した線をまとめました。"],
+  },
+])(
+  "改行入りの注記と同じ線 $copies 本を補正して図に残す",
+  async ({ copies, fixes }) => {
+    const edge = { from: "a", to: "b", label: "友人", direction: "none" };
+    const input = {
+      title: "図",
+      nodes: [
+        { key: "a", name: "甲" },
+        { key: "b", name: "乙" },
+      ],
+      edges: Array(copies).fill(edge),
+      note: "前\n後",
+    };
+    const h = fixture([{ id: "call", name, input }]);
+    const start = h.start(native);
+    const question = await h.question;
+    const checked = parseChatFigureInput(question.args, () => null);
+    if (!checked.ok) throw new Error(checked.reason);
+    expect(checked.fixes).toEqual(fixes);
+    const answer = parseMastraAgentTurnAnswerRequest({
+      requestId: question.requestId,
+      result: {
+        toolCallId: question.toolCallId,
+        name,
+        content: { shown: true, fixes: checked.fixes },
+        figure: checked.figure,
+        summary: "shown",
+        tokensUsed: 1,
+      },
+    });
+    if (!answer.ok) throw new Error(answer.issue);
+    await h.owner.answer(h.context, answer.value);
+    await expect(start).resolves.toMatchObject({
+      loopResult: {
+        toolCallRecords: [{ name, figure: { note: "前 後", edges: [edge] } }],
+      },
+    });
   },
 );
 

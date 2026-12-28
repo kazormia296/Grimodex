@@ -30,6 +30,7 @@ import {
 } from "./mastraUiToolDefinitions.js";
 import { AGENT_SETTING_KEYS } from "./agentSettingCatalog.js";
 import {
+  CHAT_FIGURE_FIXES,
   CHAT_FIGURE_LIMITS,
   parseStoredChatFigure,
   type ChatFigure,
@@ -1467,6 +1468,16 @@ function isStoredFigure(value: unknown): value is ChatFigure {
   );
 }
 
+function isFigureFixes(value: unknown): boolean {
+  if (!Array.isArray(value)) return false;
+  const remaining = new Set<string>(Object.values(CHAT_FIGURE_FIXES));
+  if (value.length > remaining.size) return false;
+  for (let i = 0; i < value.length; i++) {
+    if (!remaining.delete(value[i])) return false;
+  }
+  return true;
+}
+
 function isMastraAgentTurnUiToolResult(
   value: unknown,
 ): value is MastraAgentTurnUiToolResult {
@@ -1515,14 +1526,11 @@ function isMastraAgentTurnUiToolResult(
     if (entries.has("undoId") || entries.has("settingProposal")) return false;
     if (entries.has("error")) return !entries.has("figure");
     const reply = plainEntries(content);
-    const fixes = reply?.get("fixes");
     return (
       reply !== null &&
       sameKeys(reply, ["shown", "fixes"]) &&
       reply.get("shown") === true &&
-      Array.isArray(fixes) &&
-      (fixes.length === 0 ||
-        (fixes.length === 1 && fixes[0] === "重複した線をまとめました。")) &&
+      isFigureFixes(reply.get("fixes")) &&
       isStoredFigure(entries.get("figure"))
     );
   }
