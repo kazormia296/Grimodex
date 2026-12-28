@@ -369,9 +369,9 @@ export function createAgentApprovalRuns(options: {
           requested +=
             other.requests?.get(chatSessionId)?.get(chatMessageId) ?? 0;
       }
+      const requests = countsFor((run.requests ??= new Map()), chatSessionId);
       if (pending >= PENDING_PER_SENDER || requested >= APPROVALS_PER_MESSAGE)
         return null;
-      const requests = countsFor((run.requests ??= new Map()), chatSessionId);
       requests.set(chatMessageId, (requests.get(chatMessageId) ?? 0) + 1);
       run.pending++;
       let released = false;

@@ -295,6 +295,35 @@ async function answerSame(
   }
 }
 
+it("上限で拒否された回だけが開いていても、別の会話から戻ると再び拒否する", async () => {
+  const f = fixture();
+  f.switchChat("before");
+  await answerSame(f, "before", 5);
+  f.runs.close({ senderId: 7, projectId, operationId: "before" }, "finished");
+  await f.refused("legacy", "same");
+  f.switchChat("other");
+  await answerSame(f, "other", 1);
+  f.switchChat("before");
+  await f.refused("legacy", "same");
+});
+
+it("同じ会話の片方の回を閉じても集計を保ち、2会話の待ちは窓全体で16件まで", async () => {
+  const f = fixture();
+  await answerSame(f, "first", 4);
+  await answerSame(f, "turn-same", 1);
+  f.switchChat("other");
+  for (let i = 0; i < 8; i++) {
+    expect((await f.start("legacy", `other-${i}`)).card.kind).toBe("awaiting");
+  }
+  f.runs.close({ senderId: 7, projectId, operationId: "first" }, "finished");
+  f.switchChat("chat");
+  await f.refused("legacy", "same");
+  for (let i = 0; i < 8; i++) {
+    expect((await f.start("legacy", `chat-${i}`)).card.kind).toBe("awaiting");
+  }
+  await f.refused("legacy", "overflow");
+});
+
 it("別の会話で回答しても、開いたままの応答は4件のあと1件だけ通る", async () => {
   const f = fixture();
   await answerSame(f, "turn-same", 4);
