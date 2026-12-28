@@ -105,7 +105,7 @@ beforeEach(() => {
           : {}),
       });
       if (state.fail) throw state.fail;
-      if (!replay && baseVersion !== state.version)
+      if (baseVersion !== state.version)
         throw new Error("Phase version conflict");
       state.version++;
       const next = (
@@ -138,6 +138,43 @@ beforeEach(() => {
 afterEach(() => publishCurrentProjectId(null));
 
 describe("独自項目の履歴来歴", () => {
+  it("独自項目の Undo は記録した書込みの版で通る", async () => {
+    await addRecordedWrite("after");
+    queueReplay("before");
+    await useGlobalHistoryStore.getState().undo();
+    expect(state.writes.at(-1)?.baseVersion).toBe(1);
+    expect(state.value).toBe("before");
+    expect(useGlobalHistoryStore.getState().future).toHaveLength(1);
+  });
+
+  it("Undo の後に新しく積んだ段も、前の段から続けて Redo できる", async () => {
+    await addRecordedWrite("first");
+    await addRecordedWrite("second");
+    queueReplay("first");
+    await useGlobalHistoryStore.getState().undo();
+    await addRecordedWrite("replacement");
+    for (const target of ["first", "before"]) {
+      queueReplay(target);
+      await useGlobalHistoryStore.getState().undo();
+    }
+    for (const target of ["first", "replacement"]) {
+      queueReplay(target);
+      await useGlobalHistoryStore.getState().redo();
+      expect(state.value).toBe(target);
+    }
+  });
+
+  it("値が同じでも外で進んだ版を Undo の照合に使わない", async () => {
+    await addRecordedWrite("after");
+    state.version++;
+    queueReplay("before");
+    await useGlobalHistoryStore.getState().undo();
+    expect(state.writes.at(-1)?.baseVersion).toBe(1);
+    expect(state.value).toBe("after");
+    expect(useGlobalHistoryStore.getState().past).toHaveLength(0);
+    expect(useGlobalHistoryStore.getState().future).toHaveLength(0);
+  });
+
   it("追加・変更・削除の段を二周再生して最初の受領 ID を使う", async () => {
     await addRecordedWrite("after");
     await addRecordedWrite("changed");

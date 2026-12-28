@@ -26,6 +26,7 @@ vi.mock("@/db/client", () => ({
 import { getNativeMutationMetadata } from "@/../electron/shared/readDomain/lib/nativeMutationMetadata";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { patchPhaseAggregate } from "./phaseApi";
+import { PhaseVersionConflictError } from "./phaseOcc";
 
 const phase = {
   id: "phase-1",
@@ -78,6 +79,24 @@ describe("patchPhaseAggregate replay lineage", () => {
       maintenanceTransactionId: "txn-1",
     });
     expect({ ...result }).not.toHaveProperty("maintenanceTransactionId");
+  });
+
+  it("再生の版の拒否は原因を残した専用の競合になる", async () => {
+    const error = new Error("codex_mutate", {
+      cause: new Error("phase version conflict"),
+    });
+    invokeMock.mockRejectedValueOnce(error);
+    const result = patchPhaseAggregate({
+      phaseId: phase.id,
+      baseVersion: -1,
+      detailOverrides: [],
+      replay: { origin: "undo", originalTransactionId: "original-1" },
+    });
+    await expect(result).rejects.toBeInstanceOf(PhaseVersionConflictError);
+    await expect(result).rejects.toMatchObject({
+      phaseId: phase.id,
+      cause: error,
+    });
   });
 
   it("leaves ordinary writes on their existing canonical context", async () => {

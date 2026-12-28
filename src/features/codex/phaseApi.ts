@@ -9,6 +9,7 @@ import {
 } from "@/db/schema";
 import { eq, inArray } from "drizzle-orm";
 import { invoke } from "@/lib/tauri";
+import { isVersionConflictError } from "@/lib/versionConflict";
 import { attachWrittenVersion } from "./writtenVersion";
 import { attachNativeMutationMetadata } from "@/lib/nativeMutationMetadata";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
@@ -603,7 +604,7 @@ export type PatchPhaseAggregateInput = {
   contextMode?: string | null;
   /** Exact-after override collection (missing definitions are deleted). */
   detailOverrides: readonly PhaseDetailOverrideExactAfter[];
-  replay?: PhaseReplay;
+  replay?: PhaseReplay & { recordedVersion?: number };
 };
 
 export type PatchPhaseAggregateResult = {
@@ -641,7 +642,9 @@ async function patchPhaseAggregateWrite(
             ...createPhaseReplayContext(replay),
             surface: "manual",
             phaseId: input.phaseId,
-            baseVersion: -1,
+            // 前提が崩れた段と記録版のない段は、復元の検査を経て必ず拒ませる。
+            baseVersion:
+              input.baseVersion < 0 ? -1 : (replay.recordedVersion ?? -1),
             ...(input.label !== undefined ? { label: input.label } : {}),
             ...(Object.prototype.hasOwnProperty.call(input, "anchorNodeId")
               ? { anchorNodeId: input.anchorNodeId }
@@ -657,6 +660,11 @@ async function patchPhaseAggregateWrite(
               : {}),
             detailOverrides: input.detailOverrides,
           },
+        }).catch((error: unknown) => {
+          if (isVersionConflictError(error)) {
+            throw new PhaseVersionConflictError(input.phaseId, error);
+          }
+          throw error;
         });
         const phase = await getPhase(input.phaseId);
         if (!phase) throw new PhaseVersionConflictError(input.phaseId);

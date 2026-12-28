@@ -319,6 +319,7 @@ function recordDetailOverrideHistory(input: {
     definitionId: input.definitionId,
     entryId: input.entryId,
     projectEpoch: input.projectEpoch,
+    logicalBaseVersion: input.baseVersion,
     originalTransactionId,
   };
   useGlobalHistoryStore.getState().push({
@@ -345,6 +346,7 @@ async function replayDetailOverride(
     definitionId: string;
     entryId: string | undefined;
     projectEpoch: number;
+    logicalBaseVersion: number;
     originalTransactionId: string;
     origin: "undo" | "redo";
   },
@@ -355,7 +357,12 @@ async function replayDetailOverride(
   const stale = () => usePhaseStore.getState().projectEpoch !== projectEpoch;
   if (stale()) return;
   try {
-    // 版を先に読む。後で読むと、間の書込みを見ないまま新しい版で上書きする。
+    // 読み直す版は値の確認用。書込みには段の版と自分の再生による進みだけを使う。
+    const undo = step.origin === "undo";
+    const recordedVersion = resolvePhaseHistoryVersion(
+      phaseId,
+      step.logicalBaseVersion + (undo ? 1 : 0),
+    );
     const phase = await phaseApi.getPhase(phaseId);
     const rows = await phaseApi.listDetailOverridesByPhaseIds([phaseId]);
     const row = rows.find((r) => r.definitionId === definitionId);
@@ -376,10 +383,17 @@ async function replayDetailOverride(
       replay: {
         origin: step.origin,
         originalTransactionId: step.originalTransactionId,
+        recordedVersion,
       },
     });
-    if (phase) trackRecordedFieldWrite(phaseId, phase.version);
     if (stale()) return;
+    // Undo 後に積み直した段は、元の論理版ではなく再生が作った版を参照する。
+    trackRecordedFieldWrite(phaseId, recordedVersion);
+    advancePhaseHistoryVersion(
+      phaseId,
+      step.logicalBaseVersion + (undo ? 0 : 1),
+      recordedVersion + 1,
+    );
     invalidatePhaseEntryLoads(entryId);
     usePhaseStore.setState((state) => ({
       phasesByEntry: entryId
