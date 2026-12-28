@@ -40,7 +40,10 @@ import {
   connectionTestBackend,
   isConnectionTest,
 } from "./mastraConnectionTest.js";
-import { singleShotBackend } from "./mastraSingleShot.js";
+import {
+  singleShotAgentBackend,
+  singleShotBackend,
+} from "./mastraSingleShot.js";
 import type { AgentRunLifecycle } from "./agentRunLifecycleRoute.js";
 import {
   createAgentRunSwitchCoordinator,
@@ -2332,6 +2335,13 @@ export function registerIpcRouter(
       mastraAgentTurn.open,
       mastraTurnOwner?.singleShotRoundTrip,
     );
+  const singleShotAgentOf = (base: NapiBackendLike | null) =>
+    base &&
+    singleShotAgentBackend(
+      base,
+      mastraAgentTurn.open,
+      mastraTurnOwner?.singleShotRoundTrip,
+    );
   const relatedScenesReconciler = createRelatedScenesReconciler({
     reconcile: async (periodic) => {
       if (!backend?.relatedScenesReconcile)
@@ -2727,9 +2737,13 @@ export function registerIpcRouter(
                     ? singleShotOf(
                         sceneWrite ? sceneWrite.wrap(backend) : backend,
                       )
-                    : sceneWrite
-                      ? sceneWrite.wrap(backend)
-                      : backend,
+                    : cmd === "send_agent_message"
+                      ? singleShotAgentOf(
+                          sceneWrite ? sceneWrite.wrap(backend) : backend,
+                        )
+                      : sceneWrite
+                        ? sceneWrite.wrap(backend)
+                        : backend,
               shell: {
                 ...buildShellCommandHandlers(win),
                 ...injectedHandlers,
