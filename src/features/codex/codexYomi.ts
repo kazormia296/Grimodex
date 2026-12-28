@@ -14,7 +14,7 @@ import { resolveRoleSendOverride } from "@/features/chat/modelRouting";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
-import { getPromptCatalog } from "@/prompts/index";
+import { ensurePromptsForLanguage, getPromptCatalog } from "@/prompts/index";
 import { extractJsonObject } from "@/prompts/shared/jsonContract";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { getProject } from "@/features/project/api";
@@ -131,6 +131,7 @@ export async function inferReadings(
     // ignore — ja 既定
   }
   if (!isJapaneseProjectLanguage(lang)) return result;
+  await ensurePromptsForLanguage(lang);
   // 読みを Codex へ即書き込むため knowledgeWrite で gate する。
   // 日本語以外では policy toast すら出さず完全に no-op。
   if (
