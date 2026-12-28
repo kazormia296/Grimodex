@@ -73,7 +73,7 @@ pub(super) fn build(
 // 同名 key が一つにまとまり、入れ子の重複を検出できない。
 struct Expected(Value);
 
-fn matches_body(wire: &str, expected: Value) -> bool {
+pub(super) fn matches_body(wire: &str, expected: Value) -> bool {
     let mut parser = serde_json::Deserializer::from_str(wire);
     Expected(expected).deserialize(&mut parser).is_ok() && parser.end().is_ok()
 }
