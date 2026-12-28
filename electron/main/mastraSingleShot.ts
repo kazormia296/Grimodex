@@ -35,7 +35,6 @@ export function streamShotBackend(
       !args.messages.every(
         (message: unknown) =>
           isRecord(message) &&
-          Object.keys(message).length === 2 &&
           (message.role === "system" ||
             message.role === "user" ||
             message.role === "assistant") &&
@@ -57,7 +56,7 @@ export function streamShotBackend(
             : null,
         async send(request) {
           await backend.sendChatMessageStream(request, settings, apiKey);
-          return { blocks: [], stopReason: "other" };
+          return { blocks: [], stopReason: "end_turn" };
         },
       });
     } finally {
@@ -91,7 +90,6 @@ export function singleShotBackend(
       !args.messages.every(
         (message: unknown) =>
           isRecord(message) &&
-          Object.keys(message).length === 2 &&
           (message.role === "system" ||
             message.role === "user" ||
             message.role === "assistant") &&

@@ -32,7 +32,7 @@ describe("単発の 1 往復の差し込みは生成時の引数だけ", () => {
 describe("会話の逐次切替", () => {
   const request = {
     streamId: "stream-1",
-    messages: [{ role: "user", content: "質問" }],
+    messages: [{ role: "user", content: "質問", metadata: "ignored" }],
   };
 
   it.each([false, true])("門 %s で Native の引数を保つ", async (open) => {
@@ -46,7 +46,10 @@ describe("会話の逐次切替", () => {
     } as unknown as NapiBackendLike;
     const run = vi.fn(async (input: Parameters<SingleShotRoundTrip>[0]) => {
       expect(input.mode).toBe("stream");
-      await input.send(input.request, { signal: input.signal });
+      const response = await input.send(input.request, {
+        signal: input.signal,
+      });
+      expect(response).toEqual({ blocks: [], stopReason: "end_turn" });
     });
     const routed = streamShotBackend(backend, open, run as never);
 

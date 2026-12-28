@@ -9436,6 +9436,60 @@ describe("NIR-1 router sender binding", () => {
     expect(JSON.stringify(envelope)).not.toContain("__grimodexDbResultKind");
   });
 
+  it("開いた逐次経路は Native の送信後に invoke を成功させる", async () => {
+    const nativeSend = vi.fn(async () => undefined);
+    const roundTrip = vi.fn(
+      async (input: Parameters<typeof runRoundTrip>[0]) => {
+        const response = await input.send(input.request, {
+          signal: input.signal,
+        });
+        expect(response).toEqual({ blocks: [], stopReason: "end_turn" });
+      },
+    );
+    registerIpcRouter(
+      {
+        getAiSettings: vi.fn(async () =>
+          JSON.stringify({ provider: "openai" }),
+        ),
+        sendChatMessageStream: nativeSend,
+      } as unknown as NapiBackendLike,
+      {},
+      { resolveApiKeyForRequest: vi.fn(() => "fixture") },
+      undefined,
+      { active: false },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { open: true, singleShotRoundTrip: roundTrip } as never,
+    );
+
+    const envelope = await invokeHandler()(
+      { sender: { id: 42 } },
+      "send_chat_message_stream",
+      {
+        streamId: "execution",
+        messages: [{ role: "user", content: "fixture", metadata: "ignored" }],
+        auditContext: {
+          expectedWorkspacePath: "/workspace",
+          projectId: "project",
+          operationId: "operation",
+          executionId: "execution",
+          parentExecutionId: null,
+          pathId: "synopsis",
+        },
+      },
+    );
+
+    expect(envelope).toEqual({ ok: true, value: null });
+    expect(roundTrip).toHaveBeenCalledOnce();
+    expect(nativeSend).toHaveBeenCalledOnce();
+  });
+
   describe("単発送信の 1 往復", () => {
     const args = {
       messages: [{ role: "user", content: "fixture" }],
@@ -9711,16 +9765,25 @@ describe("NIR-1 router sender binding", () => {
       expect(send).not.toHaveBeenCalled();
     });
 
-    it.each([
-      { role: "user", content: [] },
-      { role: "user", content: "text", parts: [] },
-    ])("SDK にはテキスト形式の履歴だけを渡す: %o", async (message) => {
-      const { invoke, run, send } = setup(true);
-      expect(await invoke({ ...args, messages: [message] })).toMatchObject({
-        ok: false,
-      });
-      expect(run).not.toHaveBeenCalled();
-      expect(send).not.toHaveBeenCalled();
+    it("本文の型は確認し、余分な key は Native と同様に受け入れる", async () => {
+      const invalid = setup(true);
+      expect(
+        await invalid.invoke({
+          ...args,
+          messages: [{ role: "user", content: [] }],
+        }),
+      ).toMatchObject({ ok: false });
+      expect(invalid.run).not.toHaveBeenCalled();
+
+      const extraKey = setup(true);
+      expect(
+        await extraKey.invoke({
+          ...args,
+          messages: [{ role: "user", content: "text", parts: [] }],
+        }),
+      ).toMatchObject({ ok: true });
+      expect(extraKey.run).toHaveBeenCalledOnce();
+      expect(extraKey.send).toHaveBeenCalledOnce();
     });
   });
 

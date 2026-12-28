@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import { streamShotBackend } from "./mastraSingleShot.js";
@@ -104,7 +106,13 @@ describe("round trip stream tap", () => {
     expect(tap.size()).toBe(0);
   });
 
-  it("門の状態に応じて Native または逐次経路を通し、tap と窓へ同じ列を届ける", async () => {
+  it("index の observer 配線で窓へ届き、門の状態に応じて tap も受け取る", async () => {
+    const indexSource = fs.readFileSync(
+      path.join(import.meta.dirname, "index.ts"),
+      "utf8",
+    );
+    expect(indexSource).toContain("observeMainBackendEvent(channel, payload);");
+
     const window = {
       isDestroyed: () => false,
       webContents: { send: vi.fn() },
@@ -114,7 +122,6 @@ describe("round trip stream tap", () => {
       | ((channel: string, payload: unknown) => void)
       | undefined;
     const native = vi.fn(async () => {
-      if (mainRoundTripStreamTap.size() === 0) return;
       nativeObserver?.("chat:stream-chunk", {
         streamId: "stream-1",
         delta: "a",
@@ -152,10 +159,21 @@ describe("round trip stream tap", () => {
     await route(false).sendChatMessageStream(request, {}, "key");
     expect(native).toHaveBeenCalledTimes(1);
     expect(run).not.toHaveBeenCalled();
-    expect(tapObserver).not.toHaveBeenCalled();
-    expect(window.webContents.send).not.toHaveBeenCalled();
+    expect(tapObserver.mock.calls).toEqual([
+      ["chat:stream-chunk", { streamId: "stream-1", delta: "a" }],
+      ["chat:stream-done", { streamId: "stream-1" }],
+      ["chat:stream-error", { streamId: "stream-1", message: "e" }],
+    ]);
+    expect(
+      window.webContents.send.mock.calls.map((call) => [call[1], call[2]]),
+    ).toEqual([
+      ["chat:stream-chunk", { streamId: "stream-1", delta: "a" }],
+      ["chat:stream-done", { streamId: "stream-1" }],
+      ["chat:stream-error", { streamId: "stream-1", message: "e" }],
+    ]);
     window.webContents.send.mockClear();
     native.mockClear();
+    tapObserver.mockClear();
 
     await route(true).sendChatMessageStream(request, {}, "key");
     expect(native).toHaveBeenCalledTimes(1);
