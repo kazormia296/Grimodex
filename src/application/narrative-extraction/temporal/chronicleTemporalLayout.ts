@@ -2,6 +2,7 @@ import type { ChronicleDateInput } from "@/../electron/shared/readDomain/feature
 import type { Binding } from "@/features/editor/sceneMeta/sceneScopeTypes";
 import type { TemporalTimelineRef } from "@/features/narrative-extraction/temporal/timeline";
 import { temporalTimelineKey } from "@/features/narrative-extraction/temporal/timeline";
+import { MAIN_LINE_REFS, scopeDefaultAxes } from "@/lib/sceneScopeDefault";
 import { authorTimeAxis } from "./authorTimeAxis";
 import { compareStartDates } from "./eventTimeAxisOrder";
 import { sceneTimeAxisOrder } from "./sceneTimeAxisOrder";
@@ -20,6 +21,7 @@ export interface ChronicleLayoutScene {
   readonly id: string;
   readonly timeAxis: Binding["queryIdentity"];
   readonly date: ChronicleDateInput | null;
+  readonly certainty: ChronicleLayoutEvent["certainty"];
   readonly sceneTimeAxisOrder: Pick<
     StoryOrderDomainRow,
     "storyTimeOrder"
@@ -73,8 +75,9 @@ export interface ChronicleTemporalLayoutResult {
 type Node = {
   id: string;
   kind: "event" | "scene";
-  event?: ChronicleLayoutEvent;
-  scene?: ChronicleLayoutScene;
+  sourceId: string;
+  date: ChronicleDateInput | null;
+  certainty: ChronicleLayoutEvent["certainty"];
 };
 type Edge = {
   id: string;
@@ -87,15 +90,21 @@ function sorted<T extends { id: string }>(rows: readonly T[]): T[] {
   return [...rows].sort((a, b) => a.id.localeCompare(b.id));
 }
 
-function hasPath(edges: readonly Edge[], from: string, to: string): boolean {
+function hasPath(
+  outgoing: ReadonlyMap<string, Edge[]>,
+  from: string,
+  to: string,
+): boolean {
   const pending = [from];
-  const visited = new Set<string>();
+  const visited = new Set(pending);
   while (pending.length) {
     const current = pending.pop()!;
     if (current === to) return true;
-    if (visited.has(current)) continue;
-    visited.add(current);
-    for (const edge of edges) if (edge.from === current) pending.push(edge.to);
+    for (const edge of outgoing.get(current)!) {
+      if (visited.has(edge.to)) continue;
+      visited.add(edge.to);
+      pending.push(edge.to);
+    }
   }
   return false;
 }
@@ -133,12 +142,16 @@ export function buildChronicleTemporalLayout(
     ...events.map((event) => ({
       id: `event:${event.id}`,
       kind: "event" as const,
-      event,
+      sourceId: event.id,
+      date: event.hasDate ? event.start : null,
+      certainty: event.certainty,
     })),
     ...scenes.map((scene) => ({
       id: `scene:${scene.id}`,
       kind: "scene" as const,
-      scene,
+      sourceId: scene.id,
+      date: scene.date,
+      certainty: scene.certainty,
     })),
   ];
   const byEvent = new Map(
@@ -147,29 +160,33 @@ export function buildChronicleTemporalLayout(
   const byScene = new Map(
     scenes.map((scene) => [scene.id, `scene:${scene.id}`]),
   );
-  const edges: Edge[] = [];
-  const dateNodes = nodes.filter(({ event, scene }) => scene || event?.hasDate);
+  const incoming = new Map(nodes.map(({ id }) => [id, [] as Edge[]]));
+  const outgoing = new Map(nodes.map(({ id }) => [id, [] as Edge[]]));
+  const disagreements: string[] = [];
+  function addEdge(edge: Edge) {
+    // 確定日付の厳密な前後だけでは輪にならない。
+    if (edge.reason.kind !== "日付" && hasPath(outgoing, edge.to, edge.from)) {
+      disagreements.push(edge.id);
+      return;
+    }
+    incoming.get(edge.to)!.push(edge);
+    outgoing.get(edge.from)!.push(edge);
+  }
+  const dateNodes = nodes.filter(
+    (node): node is Node & { date: ChronicleDateInput } =>
+      node.date !== null && node.certainty === "確定",
+  );
   for (let i = 0; i < dateNodes.length; i++)
     for (let j = i + 1; j < dateNodes.length; j++) {
       const left = dateNodes[i];
       const right = dateNodes[j];
-      if (
-        left.event?.certainty === "おおよそ" ||
-        right.event?.certainty === "おおよそ" ||
-        left.event?.certainty === "不明" ||
-        right.event?.certainty === "不明"
-      )
-        continue;
-      const leftDate = left.event?.start ?? left.scene?.date;
-      const rightDate = right.event?.start ?? right.scene?.date;
-      if (!leftDate || !rightDate) continue;
-      const order = compareStartDates(leftDate, rightDate, input.calendar);
+      const order = compareStartDates(left.date, right.date, input.calendar);
       const from =
         order === "before" ? left.id : order === "after" ? right.id : null;
       const to =
         order === "before" ? right.id : order === "after" ? left.id : null;
       if (from && to)
-        edges.push({
+        addEdge({
           id: `date:${from}:${to}`,
           from,
           to,
@@ -184,24 +201,26 @@ export function buildChronicleTemporalLayout(
     const to =
       byEvent.get(registration.afterId) ?? byScene.get(registration.afterId);
     if (from && to)
-      edges.push({
+      addEdge({
         id: registration.id,
         from,
         to,
         reason: { kind: "登録", id: registration.id },
       });
   }
+  const primaryIdentity = scopeDefaultAxes(MAIN_LINE_REFS);
   for (const [before, after] of sceneTimeAxisOrder(
-    input.scenes.map((scene) => ({
+    scenes.map((scene) => ({
       sceneId: scene.id,
-      queryIdentity: scene.timeAxis,
+      queryIdentity:
+        input.timeAxisKey.kind === "primary" ? primaryIdentity : scene.timeAxis,
       storyTimeOrder: scene.sceneTimeAxisOrder,
     })),
   )) {
     const from = byScene.get(before);
     const to = byScene.get(after);
     if (from && to)
-      edges.push({
+      addEdge({
         id: `scene-order:${before}:${after}`,
         from,
         to,
@@ -216,7 +235,7 @@ export function buildChronicleTemporalLayout(
     const from = byEvent.get(relation.causeEventId);
     const to = byEvent.get(relation.resultEventId);
     if (from && to)
-      edges.push({
+      addEdge({
         id: `causal:${relation.causeEventId}:${relation.resultEventId}`,
         from,
         to,
@@ -227,24 +246,6 @@ export function buildChronicleTemporalLayout(
       });
   }
 
-  const accepted: Edge[] = [];
-  const disagreements: string[] = [];
-  for (const edge of edges) {
-    // Strict date comparisons are acyclic; only authored/cause/story edges can close a cycle.
-    if (edge.reason.kind === "日付") {
-      accepted.push(edge);
-    } else if (edge.from === edge.to || hasPath(accepted, edge.to, edge.from)) {
-      disagreements.push(edge.id);
-    } else {
-      accepted.push(edge);
-    }
-  }
-  const incoming = new Map(nodes.map(({ id }) => [id, [] as Edge[]]));
-  const outgoing = new Map(nodes.map(({ id }) => [id, [] as Edge[]]));
-  for (const edge of accepted) {
-    incoming.get(edge.to)!.push(edge);
-    outgoing.get(edge.from)!.push(edge);
-  }
   const depth = new Map<string, number>();
   const visit = (id: string): number => {
     const cached = depth.get(id);
@@ -269,42 +270,56 @@ export function buildChronicleTemporalLayout(
     return value;
   };
   for (const { id } of nodes) reverseVisit(id);
-  const sections = nodes
-    .map((node) => {
-      const key = node.id;
-      const before = incoming.get(key)!;
-      const after = outgoing.get(key)!;
-      const constrained = before.length > 0 || after.length > 0;
-      const stage = depth.get(key)!;
-      const reasons = [
-        ...before.map(({ reason }) => reason),
-        ...after.map(({ reason }) => reason),
-      ].sort(
-        (a, b) => a.kind.localeCompare(b.kind) || a.id.localeCompare(b.id),
-      );
-      if (node.event?.certainty === "おおよそ" && node.event.hasDate)
-        reasons.push({ kind: "日付", id: node.event.id, provisional: true });
-      return {
-        id: node.id.slice(node.id.indexOf(":") + 1),
-        kind: node.kind,
-        stage,
-        earliestStage: depth.get(key)!,
-        latestStage: constrained ? latest.get(key)! : maxDepth,
-        state: constrained ? ("決定" as const) : ("未定" as const),
-        reasons,
-      };
-    })
-    .sort((a, b) => a.kind.localeCompare(b.kind) || a.id.localeCompare(b.id));
-  const connectedEvents = new Set(
-    accepted.flatMap(({ from, to }) => [from, to]),
-  );
-  const storageEventIds = events
-    .filter(
-      (event) =>
-        !connectedEvents.has(byEvent.get(event.id)!) &&
-        (!event.hasDate || event.certainty === "不明"),
-    )
-    .map(({ id }) => id)
-    .sort();
-  return { sections, storageEventIds, disagreements: disagreements.sort() };
+  const sections: ChronicleTemporalLayoutSection[] = [];
+  const storageEventIds: string[] = [];
+  for (const { id, sourceId, kind, date, certainty } of nodes) {
+    const before = incoming.get(id)!;
+    const after = outgoing.get(id)!;
+    const constrained = before.length > 0 || after.length > 0;
+    if (!constrained && kind === "event" && (!date || certainty === "不明")) {
+      storageEventIds.push(sourceId);
+      continue;
+    }
+    const reasons = [
+      ...before.map(({ reason }) => reason),
+      ...after.map(({ reason }) => reason),
+    ].sort((a, b) => a.kind.localeCompare(b.kind) || a.id.localeCompare(b.id));
+    let earliestStage = depth.get(id)!;
+    let latestStage = latest.get(id)!;
+    if (date && certainty === "おおよそ") {
+      reasons.push({ kind: "日付", id: sourceId, provisional: true });
+      if (!constrained) {
+        for (const anchor of dateNodes) {
+          const order = compareStartDates(anchor.date, date, input.calendar);
+          if (order === "before")
+            earliestStage = Math.max(earliestStage, depth.get(anchor.id)! + 1);
+          if (order === "after")
+            latestStage = Math.min(latestStage, latest.get(anchor.id)! - 1);
+        }
+        // 見込みだけで段を増やさず、間に空きがなければ隣接する段を帯にする。
+        earliestStage = Math.min(earliestStage, maxDepth);
+        latestStage = Math.max(latestStage, 0);
+        if (earliestStage > latestStage)
+          [earliestStage, latestStage] = [latestStage, earliestStage];
+      }
+    }
+    const stage =
+      before.length === 0 && after.length > 0
+        ? Math.min(...after.map(({ to }) => depth.get(to)! - 1))
+        : earliestStage;
+    sections.push({
+      id: sourceId,
+      kind,
+      stage,
+      earliestStage,
+      latestStage,
+      state: constrained ? "決定" : "未定",
+      reasons,
+    });
+  }
+  return {
+    sections,
+    storageEventIds: storageEventIds.sort(),
+    disagreements: disagreements.sort(),
+  };
 }
