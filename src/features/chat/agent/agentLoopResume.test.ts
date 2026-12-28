@@ -159,6 +159,70 @@ function foldCuts(cuts: AgentLoopCut[]) {
 }
 
 describe("agent loop の途中経過", () => {
+  it("図の縮約後も完了済みの呼出しと結果は ID で対応し、再実行しない", async () => {
+    const params = { title: "図", kind: "relation" };
+    const toolUses = ["a", "b"].map((id) => ({
+      id,
+      name: "show_figure",
+      input: params,
+    }));
+    const results = ["b", "a"].map((toolUseId) => ({
+      toolUseId,
+      content: `result-${toolUseId}`,
+      isError: toolUseId === "a",
+      summary: `summary-${toolUseId}`,
+      tokensUsed: 1,
+    }));
+    const restored = rebuildAgentLoopResume({
+      turns: [{ text: "", thinkingBlocks: [], toolUses, results }],
+      counters: initialCounters,
+      phase: "batch",
+      savedLimits: fixture.limits,
+      currentLimits: fixture.limits,
+      ...limitMessages,
+    });
+    const { options, executeTool, sent } = script(
+      restored,
+      fixture.turns.length - 1,
+    );
+    const result = await runAgentLoop(options);
+    expect(executeTool).not.toHaveBeenCalled();
+    expect(sent[0]?.slice(0, 3)).toEqual([
+      { role: "assistant", content: "", toolUses },
+      {
+        role: "tool_result",
+        toolUseId: "a",
+        content: "result-a",
+        isError: true,
+      },
+      {
+        role: "tool_result",
+        toolUseId: "b",
+        content: "result-b",
+        isError: false,
+      },
+    ]);
+    expect(
+      result.toolCallRecords.map((record) => record.resultSummary),
+    ).toEqual(["summary-a", "summary-b"]);
+    const raw = { title: "図", nodes: [{ key: "secret" }], edges: [] };
+    const fromLedger = rebuildAgentLoopResume({
+      turns: [
+        {
+          text: "",
+          thinkingBlocks: [],
+          toolUses: [{ ...toolUses[0]!, input: raw }],
+          results,
+        },
+      ],
+      counters: initialCounters,
+      phase: "awaiting_response",
+      savedLimits: fixture.limits,
+      currentLimits: fixture.limits,
+      ...limitMessages,
+    });
+    expect(fromLedger.resume.toolCallRecords[0]?.params).toEqual(params);
+  });
   it("成功の版は切れ目だけに載せ、エラーと空の版は省く", () => {
     const basis = [
       { sourceKind: "tree_node", sourceId: "scene", version: "8" },

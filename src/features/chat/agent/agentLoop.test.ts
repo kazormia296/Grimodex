@@ -74,6 +74,61 @@ function baseOptions(over: Partial<AgentLoopOptions> = {}): AgentLoopOptions {
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
 describe("runAgentLoop", () => {
+  it.each([true, false])(
+    "図は失敗後に一度だけ訂正できる（訂正成功 %s）",
+    async (corrected) => {
+      const name = "show_figure";
+      const input = {
+        title: "関係",
+        nodes: [{ key: "a", name: "仮" }],
+        edges: [],
+      };
+      const figure = {
+        ...input,
+        version: 1,
+        kind: "relation",
+        note: null,
+        nodes: [{ key: "a", name: "登録名", codexId: "1" }],
+      } as const;
+      const executeTool = vi.fn<AgentLoopOptions["executeTool"]>(
+        async (_, toolCallId) =>
+          toolResult({
+            name,
+            toolCallId,
+            ...(corrected && toolCallId === "2"
+              ? { figure, content: { shown: true } }
+              : { error: "invalid edge" }),
+          }),
+      );
+      let calls = 0;
+      const sendToLLM = vi.fn<AgentLoopOptions["sendToLLM"]>(async () =>
+        ++calls <= 3
+          ? toolUseResponse(name, String(calls), input)
+          : endResponse(),
+      );
+      const { toolCallRecords } = await runAgentLoop(
+        baseOptions({ tools: [tool(name)], executeTool, sendToLLM }),
+      );
+      expect(executeTool).toHaveBeenCalledTimes(2);
+      expect(toolCallRecords.map((r) => r.params)).toEqual(
+        Array(3).fill({ title: "関係", kind: "relation" }),
+      );
+      expect(toolCallRecords.flatMap((r) => r.figure ?? [])).toEqual(
+        corrected ? [figure] : [],
+      );
+      const messages = sendToLLM.mock.calls.at(-1)![0];
+      expect(JSON.stringify(messages)).not.toContain("登録名");
+      expect(messages[1]).toMatchObject({ toolUses: [{ input }] });
+      expect(messages[2]).toMatchObject({
+        content: expect.stringMatching(/invalid edge.*retry/i),
+      });
+      if (!corrected)
+        expect(messages[4]).toMatchObject({
+          content: expect.stringContaining("answer in text"),
+        });
+      expect(messages[6]).toMatchObject({ toolUseId: "3", isError: true });
+    },
+  );
   it("awaits a slow tool Promise before calling the LLM again", async () => {
     let resolveTool!: (r: ToolResult) => void;
     const pending = new Promise<ToolResult>((res) => {

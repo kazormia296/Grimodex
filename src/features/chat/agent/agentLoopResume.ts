@@ -1,3 +1,4 @@
+import { chatToolRecordParams } from "../../../../electron/shared/chatFigureTool";
 import type {
   AgentRunCheckpointCounters,
   AgentRunCheckpointCut,
@@ -159,7 +160,7 @@ export function rebuildAgentToolCallRecords(
         ? [
             {
               name,
-              params: input,
+              params: chatToolRecordParams(name, input),
               resultSummary: saved.summary,
               tokensUsed: saved.tokensUsed,
             },

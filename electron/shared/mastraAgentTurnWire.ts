@@ -29,6 +29,12 @@ import {
   type MastraUiToolName,
 } from "./mastraUiToolDefinitions.js";
 import { AGENT_SETTING_KEYS } from "./agentSettingCatalog.js";
+import {
+  CHAT_FIGURE_LIMITS,
+  parseStoredChatFigure,
+  type ChatFigure,
+} from "./chatFigure.js";
+import { SHOW_FIGURE } from "./chatFigureTool.js";
 
 export const MASTRA_AGENT_WRITE_TOOL_NAMES = [
   "create_codex_entry",
@@ -153,6 +159,14 @@ export const MASTRA_AGENT_TURN_QUESTION_ID_UTF16_MAX = 200;
 export const MASTRA_AGENT_TURN_QUESTION_TEXT_UTF16_MAX = 4_000;
 export const MASTRA_AGENT_TURN_QUESTION_ARGS_UTF16_MAX = 16_384;
 export const MASTRA_AGENT_TURN_QUESTION_ARRAY_MAX = 20;
+// 図は 40 項目・60 本の線。id も含めて文字列単体と全体の両方を制限する。
+const FIGURE_STRING_MAX = 8_192;
+const FIGURE_JSON_LIMITS = {
+  text: 65_536,
+  nodes: 512,
+  depth: 4,
+  array: CHAT_FIGURE_LIMITS.edges,
+};
 export const MASTRA_AGENT_TURN_QUESTION_OPTIONS_MAX = 20;
 export const MASTRA_AGENT_TURN_QUESTION_OPTION_UTF16_MAX = 500;
 export const MASTRA_AGENT_TURN_QUESTION_FIELD_UTF16_MAX = 200;
@@ -365,6 +379,7 @@ export interface MastraAgentTurnUiToolResult {
   readonly tokensUsed: number;
   readonly error?: string;
   readonly undoId?: string;
+  readonly figure?: ChatFigure;
   readonly settingProposal?: {
     readonly id: string;
     readonly key: string;
@@ -503,6 +518,7 @@ export interface MastraAgentTurnToolCallRecord {
   readonly tokensUsed: number;
   readonly undoId?: string;
   readonly content?: unknown;
+  readonly figure?: ChatFigure;
   readonly settingProposal?: Readonly<Record<string, unknown>>;
 }
 
@@ -1178,6 +1194,7 @@ type MastraUiToolSchema = ReturnType<
 function matchesMastraUiSchema(
   value: unknown,
   schema: MastraUiToolSchema,
+  figure: boolean,
 ): boolean {
   const entries = plainEntries(value);
   if (entries === null || schema.type !== "object") return false;
@@ -1210,7 +1227,10 @@ function matchesMastraUiSchema(
     if (field.type === "array") {
       return (
         Array.isArray(candidate) &&
-        candidate.length <= MASTRA_AGENT_TURN_QUESTION_ARRAY_MAX &&
+        candidate.length <=
+          (figure
+            ? FIGURE_JSON_LIMITS.array
+            : MASTRA_AGENT_TURN_QUESTION_ARRAY_MAX) &&
         candidate.length === Object.keys(candidate).length &&
         field.items !== undefined &&
         candidate.every((item) => matches(item, field.items!))
@@ -1219,7 +1239,10 @@ function matchesMastraUiSchema(
     if (field.type === "string") {
       return (
         typeof candidate === "string" &&
-        candidate.length <= MASTRA_AGENT_TURN_QUESTION_TEXT_UTF16_MAX &&
+        candidate.length <=
+          (figure
+            ? FIGURE_STRING_MAX
+            : MASTRA_AGENT_TURN_QUESTION_TEXT_UTF16_MAX) &&
         (!field.enum || field.enum.includes(candidate))
       );
     }
@@ -1249,7 +1272,9 @@ function hasMastraUiToolArgumentBounds(
       typeof args.sceneId === "string" &&
       args.sceneId.length <= MASTRA_AGENT_TURN_QUESTION_FIELD_UTF16_MAX &&
       typeof args.text === "string" &&
-      (args.mode === undefined || args.mode === "append" || args.mode === "insert")
+      (args.mode === undefined ||
+        args.mode === "append" ||
+        args.mode === "insert")
     );
   }
   if (toolName === "get_app_help_index") {
@@ -1275,6 +1300,14 @@ function hasMastraUiToolArgumentBounds(
     return (
       typeof args.preset === "string" &&
       args.preset.length <= MASTRA_AGENT_TURN_QUESTION_FIELD_UTF16_MAX
+    );
+  }
+  if (toolName === SHOW_FIGURE) {
+    return (
+      Array.isArray(args.nodes) &&
+      args.nodes.length <= CHAT_FIGURE_LIMITS.nodes &&
+      Array.isArray(args.edges) &&
+      args.edges.length <= CHAT_FIGURE_LIMITS.edges
     );
   }
   if (toolName === "propose_setting_change") {
@@ -1323,14 +1356,11 @@ export function parseMastraAgentTurnQuestionPayload(
 ): MastraAgentTurnQuestionParse<MastraAgentTurnQuestionPayload> {
   const entries = plainEntries(value);
   if (entries === null) return questionFail("not-object");
-  const issue = questionKeyIssue(entries, [
-    "turnId",
-    "requestId",
-    "toolCallId",
-    "toolName",
-    "args",
-    "deadlineAt",
-  ], ["authorization"]);
+  const issue = questionKeyIssue(
+    entries,
+    ["turnId", "requestId", "toolCallId", "toolName", "args", "deadlineAt"],
+    ["authorization"],
+  );
   if (issue !== null) return questionFail(issue);
   const turnId = entries.get("turnId");
   const requestId = entries.get("requestId");
@@ -1379,20 +1409,29 @@ export function parseMastraAgentTurnQuestionPayload(
           args as Readonly<Record<string, unknown>>,
         )
       : !tool ||
-        !matchesMastraUiSchema(args, tool.inputSchema) ||
+        !matchesMastraUiSchema(
+          args,
+          tool.inputSchema,
+          toolName === SHOW_FIGURE,
+        ) ||
         !hasMastraUiToolArgumentBounds(
           toolName as MastraAgentTurnQuestionToolName,
           args as Readonly<Record<string, unknown>>,
         )) ||
-    !isBoundedQuestionJson(args, {
-      text: MASTRA_AGENT_TURN_QUESTION_ARGS_UTF16_MAX,
-      nodes: MASTRA_AGENT_TURN_QUESTION_JSON_NODES_MAX,
-      depth: MASTRA_AGENT_TURN_QUESTION_JSON_DEPTH_MAX,
-      array:
-        toolName === "apply_ai_tree_plan"
-          ? 200
-          : MASTRA_AGENT_TURN_QUESTION_OPTIONS_MAX,
-    })
+    !isBoundedQuestionJson(
+      args,
+      toolName === SHOW_FIGURE
+        ? FIGURE_JSON_LIMITS
+        : {
+            text: MASTRA_AGENT_TURN_QUESTION_ARGS_UTF16_MAX,
+            nodes: MASTRA_AGENT_TURN_QUESTION_JSON_NODES_MAX,
+            depth: MASTRA_AGENT_TURN_QUESTION_JSON_DEPTH_MAX,
+            array:
+              toolName === "apply_ai_tree_plan"
+                ? 200
+                : MASTRA_AGENT_TURN_QUESTION_OPTIONS_MAX,
+          },
+    )
   ) {
     return questionFail("args");
   }
@@ -1409,6 +1448,25 @@ export function parseMastraAgentTurnQuestionPayload(
   return { ok: true, value: value as MastraAgentTurnQuestionPayload };
 }
 
+function isStoredFigure(value: unknown): value is ChatFigure {
+  if (
+    !isBoundedQuestionJson(value, FIGURE_JSON_LIMITS) ||
+    !parseStoredChatFigure(value)
+  )
+    return false;
+  // parseStoredChatFigure は未知の欄を捨てる。wire は元のオブジェクトを渡すため余分な欄も拒む。
+  const figure = value as ChatFigure;
+  return (
+    Object.keys(figure).length === 6 &&
+    figure.nodes.every(
+      (node) =>
+        Object.keys(node).length === 3 &&
+        (node.codexId?.length ?? 0) <= FIGURE_STRING_MAX,
+    ) &&
+    figure.edges.every((edge) => Object.keys(edge).length === 4)
+  );
+}
+
 function isMastraAgentTurnUiToolResult(
   value: unknown,
 ): value is MastraAgentTurnUiToolResult {
@@ -1418,7 +1476,7 @@ function isMastraAgentTurnUiToolResult(
     questionKeyIssue(
       entries,
       ["toolCallId", "name", "content", "summary", "tokensUsed"],
-      ["error", "undoId", "settingProposal"],
+      ["error", "undoId", "settingProposal", "figure"],
     ) !== null
   ) {
     return false;
@@ -1453,6 +1511,22 @@ function isMastraAgentTurnUiToolResult(
   ) {
     return false;
   }
+  if (name === SHOW_FIGURE) {
+    if (entries.has("undoId") || entries.has("settingProposal")) return false;
+    if (entries.has("error")) return !entries.has("figure");
+    const reply = plainEntries(content);
+    const fixes = reply?.get("fixes");
+    return (
+      reply !== null &&
+      sameKeys(reply, ["shown", "fixes"]) &&
+      reply.get("shown") === true &&
+      Array.isArray(fixes) &&
+      (fixes.length === 0 ||
+        (fixes.length === 1 && fixes[0] === "重複した線をまとめました。")) &&
+      isStoredFigure(entries.get("figure"))
+    );
+  }
+  if (entries.has("figure")) return false;
   if (entries.has("undoId") && !isQuestionWireId(entries.get("undoId"))) {
     return false;
   }
@@ -1560,12 +1634,15 @@ function isToolCallRecord(
   const issue = keyIssue(
     entries,
     ["name", "params", "resultSummary", "tokensUsed"],
-    ["undoId", "settingProposal", "content"],
+    ["undoId", "settingProposal", "content", "figure"],
   );
   return (
     issue === null &&
     typeof entries.get("name") === "string" &&
     isSafePlainRecord(entries.get("params")) &&
+    (!entries.has("figure") ||
+      (entries.get("name") === SHOW_FIGURE &&
+        isStoredFigure(entries.get("figure")))) &&
     typeof entries.get("resultSummary") === "string" &&
     isNonNegativeFiniteNumber(entries.get("tokensUsed")) &&
     (!entries.has("undoId") || typeof entries.get("undoId") === "string") &&
