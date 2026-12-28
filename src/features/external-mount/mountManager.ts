@@ -2850,10 +2850,7 @@ export async function resolveReloadConflict(
     await runExclusiveDocumentMutation(
       documentKey,
       async ({ markAuthoritativeMutation }) => {
-        await awaitPendingSceneContentWrite(sceneId);
-        const disk = await mountApi.readExternalFile(rootId, relPath);
-        // 再読込で選んだのは競合画面の本文だけ。控えに戻っていても改めて確認する。
-        if (disk !== incomingContent) {
+        const refreshConflict = async (disk: string) => {
           const incomingMtime = await mountApi.getExternalFileMtime(
             rootId,
             relPath,
@@ -2865,14 +2862,21 @@ export async function resolveReloadConflict(
               incomingMtime,
             });
           }
-          return;
-        }
-        discardAutoSavesForDocument(documentKey);
-        discardRegisteredDocumentDrafts(documentKey);
-        // 先行する保存が追加した書き戻しも、本文を置き換える前に取り消す。
+        };
+        // 表示した本文と違えば、書き戻し予約も下書きも残す。
+        const disk = await mountApi.readExternalFile(rootId, relPath);
+        if (disk !== incomingContent) return refreshConflict(disk);
+
+        await awaitPendingSceneContentWrite(sceneId);
         await cancelWriteBack(sceneId);
         await awaitPendingSceneContentWrite(sceneId);
         await cancelWriteBack(sceneId);
+
+        // 取消しを待つ間の変更を拾い、照合から書込み開始までは await を挟まない。
+        const latest = await mountApi.readExternalFile(rootId, relPath);
+        if (latest !== incomingContent) return refreshConflict(latest);
+        discardAutoSavesForDocument(documentKey);
+        discardRegisteredDocumentDrafts(documentKey);
         useExternalRootStore.getState().mutePath(rootId, relPath);
         await mountApi.writeExternalFile(rootId, relPath, incomingContent);
         await applyExternalContent(

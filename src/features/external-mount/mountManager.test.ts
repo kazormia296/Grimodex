@@ -2226,6 +2226,7 @@ describe("reload conflict queue", () => {
 
     beforeEach(() => {
       rememberDiskContent(key.id, sceneUri1, "old\n");
+      mockReadExternalFile.mockResolvedValue("external\n");
       useExternalRootStore
         .getState()
         .enqueueConflict(conflictFor("external\n"));
@@ -2267,6 +2268,31 @@ describe("reload conflict queue", () => {
         expectDrafts(true);
       },
     );
+
+    it("書き戻し取消し後の再照合で外が変わっていたら、下書きと自動保存を残す", async () => {
+      const incomingMtime = "2026-05-25T12:00:00.000Z";
+      mockReadExternalFile
+        .mockImplementationOnce(async () => {
+          expectDrafts(true);
+          return "external\n";
+        })
+        .mockImplementationOnce(async () => {
+          expect(hasPendingWriteBack(key.id)).toBe(false);
+          expect(isExclusiveDocumentLeaseActive(key)).toBe(true);
+          return "newer\n";
+        });
+      mockGetExternalFileMtime.mockResolvedValueOnce(incomingMtime);
+      await resolveReloadConflict("reload");
+      expect(mockWriteExternalFile).not.toHaveBeenCalled();
+      expect(mockSaveSceneContent).not.toHaveBeenCalled();
+      expect(mockReadExternalFile).toHaveBeenCalledTimes(2);
+      expect(useExternalRootStore.getState().conflicts).toEqual([
+        { ...conflictFor("newer\n"), incomingMtime },
+      ]);
+      expect(useEditorSessionStore.getState().isDocumentDirty(key)).toBe(true);
+      expect(hasPendingOrFailedAutoSaveForDocument(key)).toBe(true);
+      expect(hasRetainedRecoveryDraftForDocument(key)).toBe(true);
+    });
 
     it("読込みに失敗したら、下書きと元の競合を残す", async () => {
       mockReadExternalFile.mockRejectedValueOnce(new Error("read failed"));
@@ -2489,7 +2515,37 @@ describe("reload conflict queue", () => {
     ]);
   });
 
-  it("reload re-cancels an OUT draft scheduled by a local save after the first cancellation", async () => {
+  it("初回照合後に書き戻しタイマーが発火して再予約されても、再照合で競合を更新する", async () => {
+    vi.useFakeTimers();
+    try {
+      useExternalRootStore
+        .getState()
+        .enqueueConflict(conflictFor("external\n"));
+      scheduleWriteBack("scene-1", sceneUri1, pm("local\n"));
+      mockReadExternalFile
+        .mockImplementationOnce(async () => {
+          void serializeSceneWrite("scene-1", async () => {
+            await vi.advanceTimersByTimeAsync(500);
+            scheduleWriteBack("scene-1", sceneUri1, pm("later\n"));
+          });
+          return "external\n";
+        })
+        .mockResolvedValueOnce("external\n") // タイマーで始まった書き戻しの読み
+        .mockResolvedValueOnce("newer\n");
+      await resolveReloadConflict("reload");
+      expect(mockWriteExternalFile).not.toHaveBeenCalled();
+      expect(mockSaveSceneContent).not.toHaveBeenCalled();
+      expect(mockReadExternalFile).toHaveBeenCalledTimes(3);
+      expect(useExternalRootStore.getState().conflicts).toEqual([
+        conflictFor("newer\n"),
+      ]);
+      expect(hasPendingWriteBack("scene-1")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reload cancels an OUT draft scheduled by a local save before the final check", async () => {
     const documentKey = {
       kind: "tree",
       id: "scene-1",
