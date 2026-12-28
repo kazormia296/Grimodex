@@ -27,6 +27,7 @@ import type {
   generateConnectionTest,
   MastraAgentRuntimeModule,
   MastraRoundTripInput,
+  runRoundTrip,
 } from "./mastra/agentRuntime.js";
 
 /** The third bundle's file name, next to main.cjs. */
@@ -100,6 +101,17 @@ export function loadMastraConnectionTest(
     );
   }
   return bundle.generateConnectionTest;
+}
+
+export function loadMastraRoundTrip(open: boolean): typeof runRoundTrip {
+  const bundle = readBundle({ isOpen: () => open });
+  if (!isRuntimeModule(bundle) || typeof bundle.runRoundTrip !== "function") {
+    throw new MastraAgentLoadError(
+      "invalid-module",
+      "missing round trip model",
+    );
+  }
+  return bundle.runRoundTrip;
 }
 
 export function createMastraAgentLoader(

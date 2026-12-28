@@ -14,7 +14,7 @@
  * 挙動。本番の Tauri→Rust トランスポート（provider routing / prompt cache /
  * streaming イベント / usage 台帳）は範囲外（docs/AI経路検証.md 参照）。
  */
-import { describe, it, expect, vi } from "vitest";
+import { beforeAll, describe, it, expect, vi } from "vitest";
 
 // 本ファイルは aiLiveHarness 経由で agentLoop→contextBuilder を読み込むため、
 // tokenizer の WASM ロードを避ける（agentToolCall.live.test.ts と同じ）。
@@ -23,7 +23,11 @@ vi.mock("@/features/chat/contextBuilder", () => ({
   countTokens: (s: string) => (s ? s.length : 0),
 }));
 
-import { getPromptCatalog } from "@/prompts/index";
+import {
+  ensurePromptsForLanguage,
+  getPromptCatalog,
+  type PromptCatalog,
+} from "@/prompts/index";
 import { extractJsonObject } from "@/prompts/shared/jsonContract";
 import {
   liveApiKey,
@@ -54,7 +58,11 @@ import { meanPairwiseDistinctness } from "@/lib/textDiversity";
 
 const KEY = liveApiKey();
 const LIVE_TIMEOUT = 120_000;
-const cat = getPromptCatalog("ja");
+let cat: PromptCatalog;
+beforeAll(async () => {
+  await ensurePromptsForLanguage("ja");
+  cat = getPromptCatalog("ja");
+});
 
 function mkMsg(role: "user" | "assistant", content: string): ChatMessage {
   return {
