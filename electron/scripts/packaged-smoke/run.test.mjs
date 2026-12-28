@@ -85,6 +85,13 @@ test("子の env から desktop の session・env の proxy・Grimodex と probe
   assert.equal(env.HOME, "/tmp/h");
   assert.equal(env.XDG_CONFIG_HOME, path.join("/tmp/h", ".config"));
   assert.equal(env.TMPDIR, "/tmp/t");
+  const isolated = childEnv(
+    { DISPLAY: ":1", XAUTHORITY: "host", XDG_RUNTIME_DIR: "host" },
+    { home: "/tmp/h", tmp: "/tmp/t", platform: "linux" },
+  );
+  assert.equal(isolated.DISPLAY, undefined);
+  assert.equal(isolated.XAUTHORITY, undefined);
+  assert.equal(isolated.XDG_RUNTIME_DIR, "/tmp/h");
   assert.equal(env.ELECTRON_OZONE_PLATFORM_HINT, "x11");
   assert.equal(env.PATH, "/bin");
   // Windows は USERPROFILE／APPDATA を変えない（DR-CP2B-P2-6）
@@ -236,6 +243,11 @@ test("注入: CDP の port を owned の process tree が listen していると
   const calls = [];
   const deps = (owned) => ({
     cdpPort: 9222, owner: { isAlive: () => true }, platform: "linux", probeArgs: { nonce: "x" },
+    viewPort: 9876,
+    probeViewFn: async (_send, port) => {
+      calls.push("view");
+      return { port };
+    },
     waitTarget: async () => ({ target: { url: "app://bundle/index.html", webSocketDebuggerUrl: "ws://127.0.0.1:9222/x" }, waitedMs: 5 }),
     verifyPortOwner: () => ({ owned, reason: owned ? "owned" : "pid 9 の process group が違う" }),
     fetchVersion: async () => { calls.push("version"); return {}; },
@@ -257,6 +269,7 @@ test("注入: CDP の port を owned の process tree が listen していると
   const injected = await injectAttack(deps(true));
   assert.ok(calls.includes("connect") && calls.includes("evaluate"));
   assert.equal(injected.cdp.injected, true);
+  assert.deepEqual(injected.view, { port: 9876 });
   assert.deepEqual(injected.pageShimIds, ["form-submit"]);
   // owned が true 以外（undefined など）でも注入しない
   calls.length = 0;
