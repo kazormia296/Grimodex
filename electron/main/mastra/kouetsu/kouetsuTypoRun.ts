@@ -44,6 +44,33 @@ export async function runKouetsuTypo<T>({
     (scene) => scene.text.trim().length > 0,
   ).length;
   let nextIndex = 0;
+  let nextSave = 0;
+  let saving = false;
+  const failures: string[] = [];
+  let savedCount = 0;
+  const saveReady = async () => {
+    if (saving) return;
+    saving = true;
+    try {
+      while (outcomes[nextSave]) {
+        const index = nextSave++;
+        const outcome = outcomes[index]!;
+        if ("empty" in outcome) continue;
+        if ("error" in outcome) {
+          failures.push(errorText(outcome.error));
+          continue;
+        }
+        try {
+          await save(scenes[index]!, outcome.response);
+          savedCount += 1;
+        } catch (error) {
+          failures.push(errorText(error));
+        }
+      }
+    } finally {
+      saving = false;
+    }
+  };
   const worker = async () => {
     while (!signal.aborted) {
       const index = nextIndex++;
@@ -51,6 +78,7 @@ export async function runKouetsuTypo<T>({
       const scene = scenes[index]!;
       if (!scene.text.trim()) {
         outcomes[index] = { empty: true };
+        await saveReady();
         continue;
       }
       try {
@@ -58,6 +86,7 @@ export async function runKouetsuTypo<T>({
       } catch (error) {
         outcomes[index] = { error };
       }
+      await saveReady();
     }
   };
 
@@ -68,33 +97,15 @@ export async function runKouetsuTypo<T>({
     ),
   );
 
-  let savedCount = 0;
-  const failures: string[] = [];
-  let completed = 0;
-  for (let index = 0; index < scenes.length; index += 1) {
-    const scene = scenes[index]!;
-    const outcome = outcomes[index];
-    if (!outcome) break;
-    if ("empty" in outcome) continue;
-    completed += 1;
-    if ("error" in outcome) {
-      failures.push(errorText(outcome.error));
-      continue;
-    }
-    try {
-      await save(scene, outcome.response);
-      savedCount += 1;
-    } catch (error) {
-      failures.push(errorText(error));
-    }
-  }
-
-  if (failures.length === 0 && completed === attempted) {
+  const allOutcomesPresent = Array.from(outcomes).every(
+    (outcome) => outcome !== undefined,
+  );
+  if (failures.length === 0 && allOutcomesPresent) {
     return { kind: "done", savedCount };
   }
   const firstError = failures[0] ?? "中断されました";
   if (signal.aborted) return { kind: "cancelled", savedCount };
-  if (failures.length === attempted) {
+  if (failures.length === attempted && allOutcomesPresent) {
     return {
       kind: "failed",
       savedCount,

@@ -1,35 +1,63 @@
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-
+import ts from "typescript";
 import { expect, it } from "vitest";
 
-const repoRoot = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)),
-  "..",
-  "..",
-  "..",
-  "..",
-);
-const target = "kouetsuTypoRun";
+const repoRoot = path.resolve(import.meta.dirname, "../../../../");
+const runnerDir = path.join(repoRoot, "electron/main/mastra/kouetsu");
 
-it("keeps the runner directory without production callers", () => {
-  const matches: string[] = [];
-  const walk = (directory: string) => {
-    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-      const full = path.join(directory, entry.name);
+function referencesRunner(source: string, fromFile: string) {
+  return ts
+    .preProcessFile(source, true, true)
+    .importedFiles.some(({ fileName }) => {
+      const resolved = path.resolve(path.dirname(fromFile), fileName);
+      return (
+        resolved === runnerDir || resolved.startsWith(`${runnerDir}${path.sep}`)
+      );
+    });
+}
+
+it("detects imports that point into the runner directory", () => {
+  const fromFile = path.join(repoRoot, "src/example.ts");
+  for (const statement of [
+    'import "../electron/main/mastra/kouetsu/kouetsuTypoRun.js";',
+    'export * from "../electron/main/mastra/kouetsu/kouetsuTypoRun.js";',
+    "void import(`../electron/main/mastra/kouetsu/kouetsuTypoRun.js`);",
+    'import type { Example } from "../electron/main/mastra/kouetsu/kouetsuTypoRun.js";',
+    'require("../electron/main/mastra/kouetsu/kouetsuTypoRun.js");',
+  ]) {
+    expect(referencesRunner(statement, fromFile)).toBe(true);
+    expect(referencesRunner(`// ${statement}`, fromFile)).toBe(false);
+  }
+});
+
+it("keeps the runner directory unconnected to product files", () => {
+  const references: string[] = [];
+  function scan(dir: string) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const file = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (entry.name !== "node_modules" && entry.name !== "kouetsu")
-          walk(full);
+        if (
+          file !== runnerDir &&
+          entry.name !== "node_modules" &&
+          entry.name !== "target"
+        )
+          scan(file);
       } else if (
-        /\.(?:ts|tsx|mts|cts)$/.test(entry.name) &&
-        !entry.name.endsWith(".test.ts")
+        /\.(?:ts|tsx|mts|cts)$/.test(file) &&
+        !/\.(?:test|spec|stories)\.tsx?$|\.d\.ts$/.test(file) &&
+        referencesRunner(fs.readFileSync(file, "utf8"), file)
       ) {
-        if (fs.readFileSync(full, "utf8").includes(target))
-          matches.push(path.relative(repoRoot, full));
+        references.push(path.relative(repoRoot, file));
       }
     }
-  };
-  walk(path.join(repoRoot, "electron", "main"));
-  expect(matches).toEqual([]);
+  }
+  for (const dir of [
+    "src",
+    "electron/shared",
+    "electron/preload",
+    "electron/main",
+  ])
+    scan(path.join(repoRoot, dir));
+  expect(references).toEqual([]);
 });

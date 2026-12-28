@@ -10,10 +10,12 @@ const scenes: Scene[] = Array.from({ length: 5 }, (_, index) => ({
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((resolvePromise) => {
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
     resolve = resolvePromise;
+    reject = rejectPromise;
   });
-  return { promise, resolve };
+  return { promise, resolve, reject };
 }
 
 describe("runKouetsuTypo", () => {
@@ -41,16 +43,19 @@ describe("runKouetsuTypo", () => {
     });
     await vi.waitFor(() => expect(maximum).toBe(4));
     expect(sent).toEqual(["1", "2", "3", "4"]);
+    gates[1]!.resolve("2");
+    await vi.waitFor(() => expect(sent).toHaveLength(5));
+    expect(saved).toEqual([]);
+    gates[0]!.resolve("1");
+    await vi.waitFor(() => expect(saved).toEqual(["1", "2"]));
     gates[3]!.resolve("4");
     gates[2]!.resolve("3");
-    gates[1]!.resolve("2");
-    gates[0]!.resolve("1");
     await vi.waitFor(() => expect(active).toBe(1));
     gates[4]!.resolve("5");
     const result = await run;
     expect(maximum).toBe(4);
     expect(saved).toEqual(["1", "2", "3", "4", "5"]);
-    expect(result).toMatchObject({ kind: "done", savedCount: 5 });
+    expect(result).toEqual({ kind: "done", savedCount: 5 });
   });
 
   it("saves successful scenes around a failed scene", async () => {
@@ -68,7 +73,7 @@ describe("runKouetsuTypo", () => {
       },
     });
     expect(saved).toEqual(["1", "3"]);
-    expect(result).toMatchObject({
+    expect(result).toEqual({
       kind: "done",
       savedCount: 2,
       summary:
@@ -86,10 +91,37 @@ describe("runKouetsuTypo", () => {
       },
       save: vi.fn(),
     });
-    expect(result).toMatchObject({
+    expect(result).toEqual({
       kind: "failed",
       savedCount: 0,
       summary: "全 2 シーンの解析に失敗しました。最初のエラー: bad",
+    });
+  });
+
+  it("reports mixed blank, failed, and successful scenes as 1/2", async () => {
+    const saved: string[] = [];
+    const result = await runKouetsuTypo({
+      scenes: [
+        { id: "blank", text: " " },
+        { id: "bad", text: "text" },
+        { id: "good", text: "text" },
+      ],
+      mode: "multi",
+      signal: new AbortController().signal,
+      send: async (scene) => {
+        if (scene.id === "bad") throw new Error("bad");
+        return scene.id;
+      },
+      save: async (scene) => {
+        saved.push(scene.id);
+      },
+    });
+    expect(saved).toEqual(["good"]);
+    expect(result).toEqual({
+      kind: "done",
+      savedCount: 1,
+      summary:
+        "1/2 シーンの解析に失敗しました（他 1 シーンは完了）。最初のエラー: bad",
     });
   });
 
@@ -109,7 +141,7 @@ describe("runKouetsuTypo", () => {
       save: async () => undefined,
     });
     expect(sent).toEqual(["b"]);
-    expect(result).toMatchObject({ kind: "done", savedCount: 1 });
+    expect(result).toEqual({ kind: "done", savedCount: 1 });
   });
 
   it("finishes normally when every scene is blank", async () => {
@@ -122,7 +154,7 @@ describe("runKouetsuTypo", () => {
       save: vi.fn(),
     });
     expect(send).not.toHaveBeenCalled();
-    expect(result).toMatchObject({ kind: "done", savedCount: 0 });
+    expect(result).toEqual({ kind: "done", savedCount: 0 });
   });
 
   it("continues after a save failure", async () => {
@@ -138,10 +170,11 @@ describe("runKouetsuTypo", () => {
       },
     });
     expect(saved).toEqual(["1", "3"]);
-    expect(result).toMatchObject({
+    expect(result).toEqual({
       kind: "done",
       savedCount: 2,
-      summary: expect.stringContaining("1/3"),
+      summary:
+        "1/3 シーンの解析に失敗しました（他 2 シーンは完了）。最初のエラー: disk",
     });
   });
 
@@ -227,6 +260,49 @@ describe("runKouetsuTypo", () => {
     expect(sent).toHaveLength(4);
     expect(saved).toEqual(["1", "2", "3", "4"]);
     expect(result.kind).toBe("cancelled");
+  });
+
+  it("cancels when only a blank scene remains unstarted", async () => {
+    const controller = new AbortController();
+    const gates = scenes.slice(0, 4).map(() => deferred<string>());
+    const sent: string[] = [];
+    const run = runKouetsuTypo({
+      scenes: [...scenes.slice(0, 4), { id: "5", text: " " }],
+      mode: "multi",
+      signal: controller.signal,
+      send: vi.fn(async (scene) => {
+        sent.push(scene.id);
+        return gates[Number(scene.id) - 1]!.promise;
+      }),
+      save: vi.fn(),
+    });
+    await vi.waitFor(() => expect(sent).toHaveLength(4));
+    controller.abort();
+    gates.forEach((gate, index) => gate.resolve(String(index + 1)));
+    expect((await run).kind).toBe("cancelled");
+  });
+
+  it("cancels when an active send fails after abort", async () => {
+    const controller = new AbortController();
+    const gates = scenes.slice(0, 4).map(() => deferred<string>());
+    const sent: string[] = [];
+    const run = runKouetsuTypo({
+      scenes,
+      mode: "multi",
+      signal: controller.signal,
+      send: vi.fn((scene) => {
+        sent.push(scene.id);
+        return gates[Number(scene.id) - 1]!.promise;
+      }),
+      save: vi.fn(),
+    });
+    await vi.waitFor(() => expect(sent).toHaveLength(4));
+    controller.abort();
+    gates[0]!.resolve("1");
+    gates[1]!.reject(new Error("bad"));
+    gates[2]!.resolve("3");
+    gates[3]!.resolve("4");
+    expect((await run).kind).toBe("cancelled");
   });
 
   it("rethrows the original single-scene error", async () => {
