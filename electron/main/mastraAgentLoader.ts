@@ -24,6 +24,7 @@ import path from "node:path";
 
 import { applyMastraEnvPin } from "./mastraEnv.js";
 import type {
+  generateConnectionTest,
   MastraAgentRuntimeModule,
   MastraRoundTripInput,
 } from "./mastra/agentRuntime.js";
@@ -72,6 +73,35 @@ function isRuntimeModule(value: unknown): value is MastraAgentRuntimeModule {
   );
 }
 
+function readBundle(options: MastraAgentLoaderOptions): unknown {
+  if (!options.isOpen()) {
+    throw new MastraAgentLoadError("gate-closed", "the Mastra gate is closed");
+  }
+  (options.applyEnv ?? applyMastraEnvPin)();
+  const file = path.join(options.bundleDir ?? __dirname, BUNDLE_FILE);
+  const read =
+    options.requireModule ??
+    ((target: string): unknown => createRequire(__filename)(target));
+  return read(file);
+}
+
+// 接続テストには起動時の判定を渡し、model の呼び口だけを返す。
+export function loadMastraConnectionTest(
+  open: boolean,
+): typeof generateConnectionTest {
+  const bundle = readBundle({ isOpen: () => open });
+  if (
+    !isRuntimeModule(bundle) ||
+    typeof bundle.generateConnectionTest !== "function"
+  ) {
+    throw new MastraAgentLoadError(
+      "invalid-module",
+      "missing connection test model",
+    );
+  }
+  return bundle.generateConnectionTest;
+}
+
 export function createMastraAgentLoader(
   options: MastraAgentLoaderOptions,
 ): MastraAgentLoader {
@@ -81,20 +111,9 @@ export function createMastraAgentLoader(
   const doLoad = async (): Promise<MastraAgentRuntimeModule> => {
     // Yield once, so callers that arrive in the same turn share this load.
     await new Promise<void>((resolve) => setImmediate(resolve));
-    if (!options.isOpen()) {
-      throw new MastraAgentLoadError(
-        "gate-closed",
-        "the Mastra gate is closed",
-      );
-    }
     try {
       // Immediately before the load, never earlier (DR-MP3-9, DR-MP3-16).
-      (options.applyEnv ?? applyMastraEnvPin)();
-      const file = path.join(options.bundleDir ?? __dirname, BUNDLE_FILE);
-      const read =
-        options.requireModule ??
-        ((target: string): unknown => createRequire(__filename)(target));
-      const loadedModule = read(file);
+      const loadedModule = readBundle(options);
       if (!isRuntimeModule(loadedModule)) {
         throw new MastraAgentLoadError(
           "invalid-module",

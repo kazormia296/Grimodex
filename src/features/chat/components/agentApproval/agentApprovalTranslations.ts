@@ -1,4 +1,7 @@
-import { AGENT_RUN_FIXED_TEXT_LOCALES } from "@/../electron/shared/agentRunFixedTextLocales";
+import {
+  AGENT_APPROVAL_FIXED_TEXT_LOCALES,
+  AGENT_RUN_FIXED_TEXT_LOCALES,
+} from "@/../electron/shared/agentRunFixedTextLocales";
 import i18next from "@/lib/i18n";
 
 /**
@@ -194,14 +197,12 @@ const GATE_TRANSLATIONS = {
   ja: {
     eventFieldLocked: "この出来事には、AI からは変えられない項目がある。",
     eventNoChange: "変更する項目がなかった。",
-    tooLarge: "変更の内容が大きすぎて表示できないため、実行していません。",
-    notOpened: "承認を開けなかったため実行していません",
+    ...AGENT_APPROVAL_FIXED_TEXT_LOCALES.ja,
     notChecked: "承認を確かめられなかったため実行していません",
     ...AGENT_RUN_FIXED_TEXT_LOCALES.ja,
   },
   en: {
-    tooLarge: "This change is too large to show, so nothing was changed.",
-    notOpened: "The approval could not be opened, so nothing was changed.",
+    ...AGENT_APPROVAL_FIXED_TEXT_LOCALES.en,
     notChecked: "The approval could not be checked, so nothing was changed.",
     ...AGENT_RUN_FIXED_TEXT_LOCALES.en,
   },

@@ -12,9 +12,13 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import type { AgentApprovalBeginResult } from "../shared/agentApprovalWire.js";
 import type { AgentRunErrorCode } from "../shared/agentRunTypes.js";
 import { summaryPlain } from "../shared/summaryDocument.js";
-import { AGENT_RUN_FIXED_TEXT_LOCALES } from "../shared/agentRunFixedTextLocales.js";
+import {
+  AGENT_APPROVAL_FIXED_TEXT_LOCALES,
+  AGENT_RUN_FIXED_TEXT_LOCALES,
+} from "../shared/agentRunFixedTextLocales.js";
 import { AGENT_RUN_CHECKPOINT_COMMAND } from "../shared/agentRunCheckpointWire.js";
 import {
   AGENT_RUN_NOTIFY_COMMAND,
@@ -75,6 +79,7 @@ import type {
   AgentAuditRequest,
   AgentWireResponse,
 } from "./mastra/agentWire.js";
+import { approvalFixture as mastraApprovalFixture } from "./mastraApproval.testSupport.js";
 import { createMainReadDb } from "./mastraRead/db.js";
 import { createMastraTurnOwner } from "./mastraTurnOwner.js";
 import { createProfileEgressGate } from "./profileEgress.js";
@@ -2971,6 +2976,11 @@ it.each(
     ipc.getWindow.mockReturnValue(win);
     ipc.fromWebContents.mockReturnValue(win);
     const identity = profile.issueCallerIdentity(senderId);
+    const mainApproval =
+      entry === "Mastra" &&
+      (toolName === "remove_event_relation" || toolName === "delete_event")
+        ? mastraApprovalFixture()
+        : undefined;
     const fromApproval = scenario !== "通常の grant";
     const denied = scenario !== "承認" && fromApproval;
     const response: AgentWireResponse = {
@@ -3015,6 +3025,22 @@ it.each(
     });
 
     let issuedExecutionId: string | undefined;
+    const checkApproval = async (
+      approval: AgentApprovalBeginResult,
+      executionId: string,
+    ) => {
+      if (approval.kind !== "approved")
+        throw new Error(`承認が成立しませんでした (${approval.kind})`);
+      expect(await readLedger(native, runId)).toEqual([
+        expect.objectContaining({
+          executionId,
+          toolCallId,
+          capabilityState: "issued",
+          mainOwnedProvenanceId: approval.grant.mainOwnedProvenanceId,
+        }),
+      ]);
+      return approval.grant;
+    };
     const grantFor = async (executionId: string) => {
       issuedExecutionId = executionId;
       const call = {
@@ -3079,17 +3105,7 @@ it.each(
           decision: "approved",
         }),
       ).toBe("accepted");
-      const approval = await outcome;
-      if (approval.kind !== "approved")
-        throw new Error(`承認が成立しませんでした (${approval.kind})`);
-      expect(await readLedger(native, runId)).toEqual([
-        expect.objectContaining({
-          executionId,
-          toolCallId,
-          capabilityState: "issued",
-          mainOwnedProvenanceId: approval.grant.mainOwnedProvenanceId,
-        }),
-      ]);
+      const grant = await checkApproval(await outcome, executionId);
       if (scenario === "承認後の方針変更") {
         const { rows: projects } = JSON.parse(
           await native.dbExecute(
@@ -3124,7 +3140,7 @@ it.each(
           ),
         );
       }
-      return approval.grant;
+      return grant;
     };
 
     const forged = { ...modelInput, expected: { forged: true } };
@@ -3140,14 +3156,24 @@ it.each(
             secrets: { resolveApiKeyForRequest: () => "fixture" },
             appVersion: "0.0.0-test",
             sendWriteCompleted: () => true,
-            issueWriteCapabilities: async (_senderId, args, modelResponse) => ({
-              ...modelResponse,
-              agentAuthorityCapabilities: {
-                [toolCallId]: await grantFor(args.auditContext!.executionId),
-              },
-            }),
+            approval: mainApproval && { ...mainApproval.approval, recorder },
+            issueWriteCapabilities: async (_senderId, args, modelResponse) =>
+              mainApproval
+                ? modelResponse
+                : {
+                    ...modelResponse,
+                    agentAuthorityCapabilities: {
+                      [toolCallId]: await grantFor(
+                        args.auditContext!.executionId,
+                      ),
+                    },
+                  },
             agentAuthorityRequestId,
-            bindWriteCapability: consumeAndBindAgentAuthorityCapability,
+            bindWriteCapability: (...args) => {
+              // 交換中の方針確認とは別に、消費時の再読だけを数える。
+              dispatched = true;
+              return consumeAndBindAgentAuthorityCapability(...args);
+            },
             loadRuntime: async () => ({
               createMastraAgentRuntime: () => ({
                 async runTurn(input) {
@@ -3171,6 +3197,15 @@ it.each(
                   });
                   const handle = await input.audit.begin(prepared);
                   await input.audit.dispatched(handle);
+                  if (mainApproval) {
+                    // owner が応答を観測する前に実 Run の台帳に呼び出しを載せる。
+                    const executionId = handle.auditContext.executionId;
+                    await recordToolCall(
+                      fixture,
+                      { executionId, toolCallId, toolName },
+                      modelInput,
+                    );
+                  }
                   const reply = await input.send(
                     {
                       ...prepared,
@@ -3195,17 +3230,30 @@ it.each(
                   );
                   if (!binding)
                     throw new Error("Mastra の書き込みツールが見つかりません");
-                  dispatched = true;
+                  if (!mainApproval) dispatched = true;
                   const context = { toolCallId, signal: input.signal };
                   const result = await binding.execute(forged, context);
-                  const grant = reply.agentAuthorityCapabilities?.[toolCallId];
+                  let grant = reply.agentAuthorityCapabilities?.[toolCallId];
+                  if (mainApproval) {
+                    expect(grant).toBeUndefined();
+                    expect(mainApproval.begin).toHaveBeenCalledTimes(1);
+                    grant = await checkApproval(
+                      await mainApproval.begin.mock.results[0]!.value,
+                      handle.auditContext.executionId,
+                    );
+                    issuedExecutionId = grant.executionId;
+                  }
                   if (!grant) throw new Error("Missing Mastra write grant");
                   expect(JSON.parse(result.text)).toMatchObject({
                     undoJournalId: requestIdFor(grant.executionId),
                   });
                   await expect(
                     binding.execute(forged, context),
-                  ).rejects.toThrow(/WRITE_CAPABILITY_MISSING/);
+                  ).rejects.toThrow(
+                    mainApproval
+                      ? AGENT_APPROVAL_FIXED_TEXT_LOCALES.ja.notOpened
+                      : /WRITE_CAPABILITY_MISSING/,
+                  );
                 },
               }),
             }),

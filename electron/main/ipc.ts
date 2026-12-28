@@ -36,6 +36,10 @@ import {
 import type { LegacyAgentApprovalHold } from "./agentApprovalLegacyHold.js";
 import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
 import { isMastraRunRegistered } from "./mastraRunRegistry.js";
+import {
+  connectionTestBackend,
+  isConnectionTest,
+} from "./mastraConnectionTest.js";
 import type { AgentRunLifecycle } from "./agentRunLifecycleRoute.js";
 import {
   createAgentRunSwitchCoordinator,
@@ -102,6 +106,7 @@ import {
 import { chatAgentIrGateRefusal } from "./chatAgentIr.js";
 import {
   AGENT_APPROVAL_PROTECTED_TOOLS,
+  MASTRA_APPROVAL_TOOLS,
   AGENT_APPROVAL_VERSIONED_TOOLS,
   agentApprovalExpectedKind,
   agentApprovalRequiresBodyWrite,
@@ -1545,6 +1550,7 @@ export async function issueAgentAuthorityCapabilitiesForSender(
       !definition ||
       !isNonEmptyTrimmedString(toolCallId) ||
       !isNonEmptyTrimmedString(toolName) ||
+      (issuer === "mastra" && MASTRA_APPROVAL_TOOLS.has(toolName)) ||
       (legacyApprovalEnabled && AGENT_APPROVAL_PROTECTED_TOOLS.has(toolName))
     ) {
       continue;
@@ -2315,6 +2321,8 @@ export function registerIpcRouter(
     profileEgress,
     owner: mastraTurnOwner,
   });
+  const connectionBackend =
+    backend && connectionTestBackend(backend, mastraAgentTurn.open);
   const relatedScenesReconciler = createRelatedScenesReconciler({
     reconcile: async (periodic) => {
       if (!backend?.relatedScenesReconcile)
@@ -2365,6 +2373,12 @@ export function registerIpcRouter(
           return {
             ok: false,
             error: "IPC_INVALID_REQUEST: command name must be a string",
+          };
+        }
+        if (cmd === "send_chat_message" && isConnectionTest(args)) {
+          return {
+            ok: false,
+            error: "AI_CONNECTION_TEST_MAIN_TRANSPORT_REQUIRED",
           };
         }
         // Background memory transport is Main-owned. The same Native transport
@@ -2697,7 +2711,12 @@ export function registerIpcRouter(
             // 台帳の有無や分岐によらず、Native の直前で確かめる。
             assertStillApproved();
             return await dispatchInvoke(cmd, args, {
-              backend: sceneWrite ? sceneWrite.wrap(backend) : backend,
+              backend:
+                cmd === "test_ai_connection"
+                  ? connectionBackend
+                  : sceneWrite
+                    ? sceneWrite.wrap(backend)
+                    : backend,
               shell: {
                 ...buildShellCommandHandlers(win),
                 ...injectedHandlers,

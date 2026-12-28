@@ -461,6 +461,131 @@ async fn mastra_after_limit_matches_direct_chat_with_tools_bytes() -> anyhow::Re
 }
 
 #[tokio::test]
+async fn connection_test_fixed_wire_by_provider() -> anyhow::Result<()> {
+    use AiProvider::*;
+    let mut settings = AiSettings::default();
+    settings.openai_compatible.base_url = "http://127.0.0.1:1/v1".into();
+    let text = "Reply with exactly: Connection OK";
+    let messages = serde_json::json!([{"role":"user", "content":text}]);
+    for (provider, variant) in [
+        (Anthropic, None),
+        (OpenAI, None),
+        (Sakana, None),
+        (OpenRouter, None),
+        (Ollama, None),
+        (OpenaiCompatible, None),
+        (AiNovelist, Some("legacy")),
+        (AiNovelist, Some("v1")),
+        (OpenAI, Some("responses")),
+        (Sakana, Some("responses")),
+        (OpenRouter, Some("responses")),
+        (OpenaiCompatible, Some("responses")),
+    ] {
+        let observer = StopBeforeSendObserver::default();
+        let result = test_connection_with_observer(
+            &provider,
+            "probe",
+            DUMMY_API_KEY,
+            settings.endpoints(),
+            variant,
+            Some(&observer),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(observer.started.load(AtomicOrdering::SeqCst), 0);
+        let prepared = observer.prepared.lock().unwrap();
+        assert_eq!(prepared.len(), 1, "{provider:?} {variant:?}");
+        let expected = if variant == Some("legacy") {
+            serde_json::json!({"model":"probe", "text":text, "length":32})
+        } else if matches!(provider, OpenAI | Sakana) {
+            serde_json::json!({"model":"probe", "messages":messages, "max_completion_tokens":1024})
+        } else {
+            serde_json::json!({"model":"probe", "messages":messages, "max_tokens":32})
+        };
+        assert_eq!(
+            prepared[0].body.as_ref(),
+            Some(&expected),
+            "{provider:?} {variant:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn connection_test_single_shot_wire_by_provider() -> anyhow::Result<()> {
+    use AiProvider::*;
+    for (provider, variant, limit) in [
+        (Anthropic, None, 32),
+        (OpenAI, None, 1024),
+        (Sakana, None, 1024),
+        (OpenRouter, None, 32),
+        (Ollama, None, 32),
+        (OpenaiCompatible, None, 32),
+        (AiNovelist, Some("legacy"), 32),
+        (AiNovelist, Some("v1"), 32),
+        (OpenAI, Some("responses"), 1024),
+        (Sakana, Some("responses"), 1024),
+        (OpenRouter, Some("responses"), 32),
+        (OpenaiCompatible, Some("responses"), 32),
+    ] {
+        let mut settings = AiSettings {
+            provider,
+            model: "probe".into(),
+            openrouter_provider_pin: Some("chat-only".into()),
+            ..Default::default()
+        };
+        settings.openai_compatible.base_url = "http://127.0.0.1:1/v1".into();
+        settings.ai_novelist.multilingual_mode = Some(true);
+        let provider = &settings.provider;
+        let text = "Reply with exactly: Connection OK";
+        let messages = serde_json::json!([{"role":"user", "content":text}]);
+        let mut params = build_chat_params(
+            &settings,
+            DUMMY_API_KEY,
+            build_ai_novelist_extra_body(&settings, variant),
+            should_retry_429(&settings),
+            AiNovelistMode::Chat,
+            variant.map(str::to_owned),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        params.request_max_output_tokens = Some(limit);
+        configure_connection_test(&mut params);
+        assert!(!params.retry_429);
+        assert!(params.extra_body.is_none() && params.fusion.is_none());
+        assert!(params.openrouter_provider_pin.is_none());
+        let observer = Arc::new(StopBeforeSendObserver::default());
+        params.http_retry_observer = Some(observer.clone());
+        let result = send_connection_chat(&params, &[("user", text)]).await;
+        assert!(result.is_err());
+        assert_eq!(observer.started.load(AtomicOrdering::SeqCst), 0);
+        let prepared = observer.prepared.lock().unwrap();
+        assert_eq!(prepared.len(), 1, "{provider:?} {variant:?}");
+        let expected = if variant == Some("responses") {
+            assert!(provider
+                .chat_url(settings.endpoints(), "probe", variant)
+                .ends_with("/responses"));
+            serde_json::json!({"model":"probe", "input":messages, "store":false, "max_output_tokens":limit})
+        } else if matches!(provider, OpenAI | Sakana) {
+            serde_json::json!({"model":"probe", "messages":messages, "max_completion_tokens":limit})
+        } else {
+            serde_json::json!({"model":"probe", "messages":messages, "max_tokens":limit})
+        };
+        assert_eq!(
+            prepared[0].body.as_ref(),
+            Some(&expected),
+            "{provider:?} {variant:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn responses_replays_all_reasoning_in_parallel_call_order() -> anyhow::Result<()> {
     use serde_json::{json, Value};
 
