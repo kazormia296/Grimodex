@@ -1045,6 +1045,9 @@ export declare class Backend {
    * 返り値: 行オブジェクト配列の JSON 文字列。
    */
   plotThreadListLinks(projectId: string): Promise<string>
+  narrativeAuthorOrderCreate(payload: any): Promise<string>
+  narrativeAuthorOrderList(projectId: string): Promise<string>
+  narrativeAuthorOrderCancel(payload: any): Promise<string>
   identityCorrectionRuleCreate(payload: any): Promise<string>
   identityCorrectionRuleSupersede(previousRevisionId: string, payload: any): Promise<string>
   identityCorrectionRuleRetire(payload: any): Promise<string>

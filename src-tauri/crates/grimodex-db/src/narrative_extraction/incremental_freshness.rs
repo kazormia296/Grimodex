@@ -4259,6 +4259,11 @@ fn source_identity_for_event(
             required("sceneId")?;
             None
         }
+        // Author orders are not extraction Sources.
+        "author-order" => {
+            required("orderId")?;
+            None
+        }
         // Until ERM PR 3 makes dependent proposals the Source of rule
         // application, no Dependency, Revision or Index reads this known kind.
         "identity-correction-rule" => {
