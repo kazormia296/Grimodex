@@ -10,10 +10,36 @@ import { afterEach, expect, it } from "vitest";
 import i18next from "@/lib/i18n";
 import type { ChatMessage } from "../chatTypes";
 import { AccessibleChatTranscriptDialog } from "./AccessibleChatTranscriptDialog";
+import { star } from "../figure/chatFigure.fixture";
 
 afterEach(async () => {
   cleanup();
   await i18next.changeLanguage("ja");
+});
+
+it("図を含む保存済み返事に、題・項目・線を遅延表示する", async () => {
+  const base = star(3);
+  const figure = {
+    ...base,
+    edges: base.edges.map((edge) => ({ ...edge, label: "connects" })),
+  };
+  const message: ChatMessage = {
+    id: "figure",
+    role: "assistant",
+    sessionId: "session",
+    createdAt: "2026-12-06T00:00:00Z",
+    content: "図を作りました",
+    metadata: JSON.stringify({
+      tool_calls: [{ name: "show_figure", figure }],
+    }),
+  };
+  render(<AccessibleChatTranscriptDialog messages={[message]} />);
+  fireEvent.click(screen.getByRole("button", { name: "会話全文を読む" }));
+  const dialog = screen.getByRole("dialog");
+  expect(await within(dialog).findByText(figure.title)).toBeInTheDocument();
+  for (const node of figure.nodes) {
+    expect(within(dialog).getByText(node.name)).toBeInTheDocument();
+  }
 });
 
 it.each([
