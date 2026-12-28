@@ -24,6 +24,7 @@
 import { randomUUID } from "node:crypto";
 import type { LanguageModel } from "ai";
 import type { MastraModelConfig } from "@mastra/core/llm";
+import type { BackgroundMemoryRole } from "../../shared/mastraBackgroundConsent.js";
 
 import {
   AgentModelError,
@@ -914,7 +915,10 @@ export interface CreateAgentLanguageModelOptions<H extends AgentAuditHandle> {
   /** turn 内で tool adapter・段照合・記憶の保存と共有する SDK ID → 元 ID。 */
   readonly providerIdsBySdkId?: Map<string, string>;
   /** 要約と 1 往復は main の固定経路を使う。SDK の指定では対象を広げない。 */
-  readonly fixedRequestOptions?: AgentGrimodexOptions & { roundTrip?: true };
+  readonly fixedRequestOptions?: AgentGrimodexOptions & {
+    roundTrip?: true;
+    memoryRole?: BackgroundMemoryRole;
+  };
   readonly prepareSend?: AgentPrepareSend;
   /** Awaited after request preparation and before the audit begin. */
   readonly assertSendAllowed?: AgentSendGuard;
@@ -971,7 +975,8 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
       ? assertRoundTripProvider(grimodex.route.provider)
       : assertSupportedAgentProvider(
           grimodex.route.provider,
-          options.fixedRequestOptions ? undefined : grimodex.route,
+          grimodex.route,
+          options.fixedRequestOptions,
         );
     assertSupportedCallOptions(callOptions);
     const messages = promptToWireMessages(callOptions.prompt, originalToolUses);
