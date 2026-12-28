@@ -72,6 +72,7 @@ import {
   isDraftConflict,
   type ExternalEditConflict,
 } from "@/features/concurrency/externalWriteStore";
+import { holdConflict } from "@/features/concurrency/keepConflictHold";
 import { useCompositionActivity } from "@/hooks/useCompositionActivity";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
 import { useDropPhaseDraftConflicts } from "@/features/concurrency/useDetailDraftConflict";
@@ -938,7 +939,9 @@ export function DetailsTab({
       reloads.delete(phaseSessionId);
       setReloadPending([...reloads.values()].some((r) => r.explicit));
     }
+    const held = holdConflict(documentKeyForPhase(phaseSessionId));
     await refreshPhaseBinding(phaseSessionId);
+    await held.confirmRead();
     if (reloads.get(phaseSessionId)?.explicit) {
       throw new AlreadyNotifiedSaveError("Phase reload pending");
     }
@@ -1005,6 +1008,12 @@ export function DetailsTab({
         if (pending.size === 0) cancelPhaseSummarySave();
         clearPhaseDirtyIfSettled(phaseSessionId);
         await checkHandoff(saved?.contentOverride === latest.contentOverride);
+      }
+      // 概要の保存を待つ間に、帯の出ない書込みが通り過ぎたかもしれない。
+      const waiting = pending.get(phaseSessionId);
+      await held.confirmRead();
+      if (pending.get(phaseSessionId) !== waiting) {
+        throw new AlreadyNotifiedSaveError("Phase keep needs another choice");
       }
       const needsBodyChoice = await keepMineInStandaloneEditor(
         documentKeyForPhase(phaseSessionId),

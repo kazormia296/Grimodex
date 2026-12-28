@@ -2199,6 +2199,112 @@ describe("LinearSceneBlock: 画面を通さない書込みの後の版の引継�
   });
 });
 
+describe("LinearSceneBlock: 帯の保持の途中に届く 2 件目", () => {
+  const SCENE_ID = "scene-0001";
+  const documentKey = {
+    kind: "tree",
+    id: SCENE_ID,
+    storage: "database",
+  } as const;
+  const push = () =>
+    useExternalWriteStore.getState().pushConflict({
+      documentKey,
+      sceneId: SCENE_ID,
+      domain: "editor",
+      opType: "doc.step",
+      entityId: SCENE_ID,
+    });
+  afterEach(() => {
+    vi.useRealTimers();
+    setUnseenWriteDelivery(null);
+    useExternalWriteStore.getState().clear();
+  });
+
+  it.each([
+    ["先", "自動保存"],
+    ["先", "保存"],
+    ["後", "自動保存"],
+    ["後", "保存"],
+  ])(
+    "版の読みの間に書かれたら取りやめ、書かない（通知が%s、後の%s）",
+    async (order, trigger) => {
+      const db = { version: 0, content: MENTION_CONTENT };
+      mockLoadSceneFull.mockImplementation(async () => ({
+        ...db,
+        unplacedBeatsDoc: "[]",
+        projectId: TEST_PROJECT_ID,
+      }));
+      mockPersist.mockReset();
+      mockPersist.mockImplementation(
+        async (
+          id: string,
+          doc: { toJSON(): unknown },
+          options: { baseVersion?: number },
+        ) => {
+          if (options.baseVersion !== db.version)
+            throw new Error(`scene content conflict: ${id}`);
+          db.content = JSON.stringify(doc.toJSON());
+          db.version += 1;
+          return {
+            contentJson: db.content,
+            placedBeatPreview: null,
+            unplacedBeatPreview: null,
+            contentVersion: db.version,
+            contentUpdatedAt: "",
+            dbTransactionCount: 1,
+            foreshadowRows: [],
+          };
+        },
+      );
+      useTreeStore.setState({
+        projectId: TEST_PROJECT_ID,
+        nodes: [{ id: SCENE_ID, nodeType: "scene", sourceUri: null } as never],
+      });
+      const { unmount } = renderBlock();
+      await waitFor(() => {
+        expect(lastEditor().isEditable).toBe(true);
+        expect(getDocText(lastEditor().state.doc)).toContain("主人公は");
+      });
+      await act(async () => {});
+      act(() => push());
+      vi.useFakeTimers();
+      act(() => {
+        lastEditor().commands.insertContentAt(1, "追記");
+      });
+      let versionRead = false;
+      keepBanner.version.mockImplementationOnce(async () => {
+        Object.assign(db, { version: 2, content: "2 件目" });
+        if (order === "先") push();
+        versionRead = true;
+        return db.version;
+      });
+      setUnseenWriteDelivery(() => async () => {
+        if (order === "後" && versionRead) push();
+      });
+      await act(async () => {
+        // 帯と同じく、成功した時だけ外す。
+        await keepBanner.onKeepMine().then(
+          () => useExternalWriteStore.getState().shiftConflict(documentKey),
+          () => {},
+        );
+      });
+      if (trigger === "保存") {
+        await act(async () => {
+          await saveScene(SCENE_ID).catch(() => {});
+        });
+      } else {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(600_000 + 5_000);
+        });
+      }
+      expect(db.content).toBe("2 件目");
+      if (trigger === "自動保存") expect(mockPersist).not.toHaveBeenCalled();
+      expect(useExternalWriteStore.getState().conflicts).toHaveLength(1);
+      unmount();
+    },
+  );
+});
+
 describe("LinearSceneBlock: 保持の確認を待つ間に画面を外す", () => {
   const SCENE_ID = "scene-0001";
   const documentKey = {

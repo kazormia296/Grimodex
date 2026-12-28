@@ -30,9 +30,12 @@ import { fanOutCodexChanges } from "./externalWriteCodexFanOut";
 import { isD2aEgressDenied, isIpcLifecycleCancellation } from "@/lib/tauri";
 import {
   clearHistoryForRestore,
+  eventChangesDocumentAggregate,
   fetchExternalRows,
   noteDeniedPoll,
   resetFeedReadState,
+  startUnseenWriteDelivery,
+  wasDeliveredDuringKeep,
   type ChangeEventRow,
 } from "./externalWriteFeedRead";
 import {
@@ -296,6 +299,8 @@ function notifyEditorDocument(
   event: ChangeEventRow,
   inlineAiPending: boolean,
 ): void {
+  // 「保持」の途中で先に届けた行は、poll が追いついた時に二度届けない。
+  if (wasDeliveredDuringKeep(documentKey, event.sequence)) return;
   const extStore = useExternalWriteStore.getState();
   if (isDocumentDirty(documentKey) || inlineAiPending) {
     extStore.pushConflict({
@@ -308,16 +313,6 @@ function notifyEditorDocument(
   } else {
     extStore.bumpReloadNonce(documentKey);
   }
-}
-
-function eventChangesDocumentAggregate(event: ChangeEventRow): boolean {
-  return (
-    event.entityType === "event" &&
-    (event.opType === "event.create" ||
-      event.opType === "event.update" ||
-      event.opType === "event.participants" ||
-      event.opType === "event.delete")
-  );
 }
 
 async function fanOut(
@@ -551,6 +546,11 @@ export async function startExternalWriteFeed(projectId: string): Promise<void> {
   state.timer = setInterval(() => {
     void pollTick(authority);
   }, POLL_MS);
+  startUnseenWriteDelivery(
+    projectId,
+    () => state.cursor,
+    () => isCurrentFeedAuthority(authority),
+  );
 }
 
 /** Stop polling (project switch / workspace close). */

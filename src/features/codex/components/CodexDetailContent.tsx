@@ -98,6 +98,7 @@ import {
   externalDocumentStateKey,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
+import { holdConflict } from "@/features/concurrency/keepConflictHold";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
 import { useDetailDraftConflict } from "@/features/concurrency/useDetailDraftConflict";
 import { keepMineInStandaloneEditor } from "@/features/editor/standaloneKeepMine";
@@ -1274,10 +1275,12 @@ export function CodexDetailContent({
   });
 
   const handleKeepMine = useCallback(async () => {
+    const held = holdConflict(documentKey);
     const latest = await getCodexEntry(getCurrentProjectId(), entry.id);
     if (!latest) {
       throw new Error(`Codex entry '${entry.id}' no longer exists`);
     }
+    await held.confirmRead();
     loadedVersionRef.current = latest.version;
     // 打った（戻した下書きの）欄で土台と違うものだけが手元の変更。ほかの本文の欄は
     // 書かず、後で書く時に保存先と照合する。
@@ -1382,6 +1385,8 @@ export function CodexDetailContent({
           .getState()
           .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
       }
+      // 要約とメモの保存を待つ間に、帯の出ない書込みが通り過ぎたかもしれない。
+      await held.confirmRead();
       await keepMineInStandaloneEditor(documentKey);
       return;
     }

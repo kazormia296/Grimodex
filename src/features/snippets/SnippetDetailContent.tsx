@@ -994,6 +994,7 @@ export function SnippetDetailContent({
     let latest: Snippet | undefined;
     try {
       latest = await getSnippet(projectId, snippet.id);
+      await held.confirmRead();
     } finally {
       // 読取り失敗も、失効した押下からは通知しない。
       assertKeepCurrent();
@@ -1043,6 +1044,11 @@ export function SnippetDetailContent({
     };
     try {
       held.assertCurrent();
+      // 題の保存を待つ間に、帯の出ない書込みが通り過ぎたかもしれない。
+      if (bodyBlockedRef.current) {
+        await held.confirmRead();
+        assertSameDocument();
+      }
       // 本文は中央が持つ。題を書き切った後に、中央に版を取り直させて保存させる。
       if (bodyBlockedRef.current) await keepMineInStandaloneEditor(documentKey);
     } catch (error) {

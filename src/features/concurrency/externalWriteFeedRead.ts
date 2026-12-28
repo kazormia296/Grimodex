@@ -1,5 +1,13 @@
 import { db } from "@/db/client";
 import { changeEvents } from "@/db/schema";
+import {
+  encodeDocumentKey,
+  type DocumentKey,
+} from "@/features/editor/document/documentKey";
+import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
+import { getRecorderSessionId } from "@/features/timelapse/recorder";
+import { useExternalWriteStore } from "./externalWriteStore";
+import { setUnseenWriteDelivery } from "./keepConflictHold";
 import { and, asc, eq, gt, ne } from "drizzle-orm";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 
@@ -20,6 +28,7 @@ const MAX_DENIED_POLLS = 160;
 let deniedPolls = 0;
 /** 履歴を消した、作品の復元の通知の sequence の最大。 */
 let clearedRestoreSequence = 0;
+const deliveredSequences = new Map<string, number>();
 
 /**
  * A new feed (or a stopped one) starts with the whole retry budget and no
@@ -28,6 +37,8 @@ let clearedRestoreSequence = 0;
 export function resetFeedReadState(): void {
   deniedPolls = 0;
   clearedRestoreSequence = 0;
+  setUnseenWriteDelivery(null);
+  deliveredSequences.clear();
 }
 
 /**
@@ -58,6 +69,127 @@ export function clearHistoryForRestore(rows: readonly ChangeEventRow[]): void {
 /** Counts one D2a refusal of a poll and calls `stop` once the budget is spent. */
 export function noteDeniedPoll(stop: () => void): void {
   if (++deniedPolls >= MAX_DENIED_POLLS) stop();
+}
+
+/** 宛先だけの読み。payload を読まないので、own-data-read にならない。 */
+async function fetchExternalRowTargets(
+  projectId: string,
+  cursor: number,
+  sessionId: string,
+) {
+  const rows = await db
+    .select({
+      sequence: changeEvents.sequence,
+      sessionId: changeEvents.sessionId,
+      domain: changeEvents.domain,
+      opType: changeEvents.opType,
+      entityType: changeEvents.entityType,
+      entityId: changeEvents.entityId,
+      sceneId: changeEvents.sceneId,
+    })
+    .from(changeEvents)
+    .where(
+      and(
+        eq(changeEvents.projectId, projectId),
+        gt(changeEvents.sequence, cursor),
+        ne(changeEvents.sessionId, sessionId),
+      ),
+    )
+    .orderBy(asc(changeEvents.sequence));
+  return rows.filter((row) => row.sessionId !== sessionId);
+}
+
+export function wasDeliveredDuringKeep(
+  document: DocumentKey,
+  sequence: number,
+) {
+  const delivered = deliveredSequences.get(encodeDocumentKey(document));
+  return delivered !== undefined && sequence <= delivered;
+}
+
+/** 押した時の位置以降で、poll が通り過ぎた、帯の出ない行も拾う。 */
+export function startUnseenWriteDelivery(
+  projectId: string,
+  readCursor: () => number,
+  isCurrent: () => boolean,
+): void {
+  setUnseenWriteDelivery(() => {
+    const cursor = readCursor();
+    return async (document) => {
+      const rows = await fetchExternalRowTargets(
+        projectId,
+        cursor,
+        getRecorderSessionId(),
+      );
+      if (!isCurrent()) {
+        throw new AlreadyNotifiedSaveError("The external write feed changed");
+      }
+      const key = encodeDocumentKey(document);
+      const delivered = deliveredSequences.get(key) ?? 0;
+      const unseen = rows
+        .filter(
+          (row) =>
+            row.sequence > delivered && mayRewriteDocument(row, document),
+        )
+        .at(-1);
+      if (!unseen) return;
+      deliveredSequences.set(key, unseen.sequence);
+      useExternalWriteStore.getState().pushConflict({
+        documentKey: document,
+        sceneId: document.id,
+        domain: unseen.domain,
+        opType: unseen.opType,
+        entityId: unseen.entityId,
+      });
+    };
+  });
+}
+
+type ExternalRowTarget = Awaited<
+  ReturnType<typeof fetchExternalRowTargets>
+>[number];
+
+/** 書き換えた文書を宛先に持たない操作。どの文書でも書き換えたかもしれないと数える。 */
+const UNADDRESSED_OPS = new Set([
+  "codex.renamePropagate",
+  "codex.renameUndo",
+  "project.snapshot.restore",
+  "narrative.commit.apply",
+  "narrative.commit.undo",
+  "narrative.commit.redo",
+]);
+const SCENE_BODY_DOMAINS = new Set(["editor", "revision", "tree"]);
+
+export function mayRewriteDocument(
+  row: ExternalRowTarget,
+  document: DocumentKey,
+): boolean {
+  if (UNADDRESSED_OPS.has(row.opType)) return true;
+  switch (document.kind) {
+    case "tree":
+      return row.sceneId === document.id && SCENE_BODY_DOMAINS.has(row.domain);
+    case "codex":
+      return document.phaseId === null
+        ? row.entityType === "codex_entry" && row.entityId === document.id
+        : row.entityType === "phase" && row.entityId === document.phaseId;
+    case "snippet":
+      return row.entityType === "snippet" && row.entityId === document.id;
+    case "chronicle-event":
+      return row.entityId === document.id && eventChangesDocumentAggregate(row);
+  }
+}
+
+export function eventChangesDocumentAggregate(event: {
+  entityType: string | null;
+  opType: string;
+}): boolean {
+  return (
+    event.entityType === "event" &&
+    (event.opType === "event.create" ||
+      event.opType === "event.update" ||
+      event.opType === "event.participants" ||
+      event.opType === "event.delete")
+  );
 }
 
 export async function fetchExternalRows(
