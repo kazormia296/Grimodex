@@ -222,7 +222,15 @@ pub(crate) fn capture(
         )?;
     }
     snapshot.check_project(conn, project)?;
-    snapshot.unsaved = Some(unsaved::count(conn, kind, original)?);
+    let unsaved = unsaved::count(conn, kind, original)?;
+    let mut count = snapshot.rows.values().map(Vec::len).sum::<usize>()
+        + snapshot.mismatch.values().sum::<usize>();
+    // 本文が空でもピンやラベルがあれば、ゴミ箱への記録を予約する。
+    if kind == "scene" {
+        count += unsaved.get("scenePin").copied().unwrap_or_default()
+            + unsaved.get("label").copied().unwrap_or_default();
+    }
+    snapshot.unsaved = Some(unsaved);
     snapshot.journal_mark = history::mark(conn, project)?;
     // 同じ履歴で再削除した後は、以前の控えをゴミ箱専用にする。
     conn.execute(
@@ -245,10 +253,11 @@ pub(crate) fn capture(
             Utc::now().to_rfc3339()
         ],
     )?;
-    Ok(
-        json!({"receiptId":receipt, "count":snapshot.rows.values().map(Vec::len).sum::<usize>() + snapshot.mismatch.values().sum::<usize>(),
-        "unreadable":snapshot.unreadable.values().sum::<usize>()}),
-    )
+    Ok(json!({
+        "receiptId": receipt,
+        "count": count,
+        "unreadable": snapshot.unreadable.values().sum::<usize>()
+    }))
 }
 
 pub(super) fn bind(

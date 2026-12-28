@@ -101,6 +101,23 @@ fn 題も本文も空の場面はピンだけでもゴミ箱の記録対象に�
 }
 
 #[test]
+fn 空の場面の記録件数には控えない紐づけのうちラベルとピンだけを足す() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SCENE)?;
+    run(
+        &db,
+        "UPDATE tree_nodes SET title='', content='{}' WHERE id='s';
+         INSERT INTO labels (id,project_id,name,color) VALUES ('l','default-project','L','#000');
+         INSERT INTO tree_node_labels (node_id,label_id) VALUES ('s','l');",
+    )?;
+    let capture = || db.with_conn(|c| super::super::links::capture(c, PROJECT, "scene", "s", "j"));
+    assert_eq!(capture()?["count"], 1);
+    run(&db, SCENE_LINKS)?;
+    assert_eq!(capture()?["count"], 3);
+    Ok(())
+}
+
+#[test]
 fn 場面の控えない紐づけは種類と実数で知らせる() -> anyhow::Result<()> {
     let db = test_db();
     run(&db, SCENE)?;

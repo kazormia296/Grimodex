@@ -780,7 +780,10 @@ pub fn delete(db: &Database, payload: SnippetDeletePayload) -> anyhow::Result<Va
                 )
                 .optional()?
                 .ok_or_else(|| anyhow::anyhow!("Snippet version conflict during delete"))?;
-            let before_json = before.to_string();
+            // 版に依存しない利用回数は変更フィードに含めず、削除の履歴だけに残す。
+            let mut journal_before = before.clone();
+            journal_before["usageCount"] = json!(usage_count);
+            let before_json = journal_before.to_string();
             insert_undo_journal_in_tx(
                 conn,
                 UndoJournalInsert {
