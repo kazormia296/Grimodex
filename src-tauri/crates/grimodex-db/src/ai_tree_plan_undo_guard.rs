@@ -36,14 +36,25 @@ pub(super) fn select_created_nodes(
 pub(super) struct AfterSnapshot {
     created: Vec<Value>,
     pub updated: Vec<Value>,
+    #[serde(default, rename = "writtenSortOrder")]
+    pub written_sort_order: BTreeMap<String, String>,
 }
 
 pub(super) const PLACEMENT_CONFLICT: &str = "AI_TREE_PLAN_PLACEMENT_CONFLICT:";
 
-fn ensure_placement(id: &str, current: &Value, expected: &Value) -> anyhow::Result<()> {
+// snapshot は plan の位置を持つので、別の鍵で書いた行は実際に書いた鍵と照合する。
+fn ensure_placement(
+    id: &str,
+    current: &Value,
+    expected: &Value,
+    written_order: Option<&String>,
+) -> anyhow::Result<()> {
+    let same_order = match written_order {
+        Some(order) => current.get("sortOrder").and_then(Value::as_str) == Some(order.as_str()),
+        None => current.get("sortOrder") == expected.get("sortOrder"),
+    };
     anyhow::ensure!(
-        current.get("parentId") == expected.get("parentId")
-            && current.get("sortOrder") == expected.get("sortOrder"),
+        current.get("parentId") == expected.get("parentId") && same_order,
         "{PLACEMENT_CONFLICT} node '{id}' changed placement"
     );
     Ok(())
@@ -52,13 +63,14 @@ fn ensure_placement(id: &str, current: &Value, expected: &Value) -> anyhow::Resu
 pub(super) fn ensure_updated_placements(
     before: &BTreeMap<String, Value>,
     expected: &[Value],
+    written_sort_order: &BTreeMap<String, String>,
 ) -> anyhow::Result<()> {
     for snapshot in expected {
         let id = snapshot_id(snapshot, "AI tree plan placement")?;
         let current = before
             .get(id)
             .ok_or_else(|| anyhow::anyhow!("{PLACEMENT_CONFLICT} node '{id}' is missing"))?;
-        ensure_placement(id, current, snapshot)?;
+        ensure_placement(id, current, snapshot, written_sort_order.get(id))?;
     }
     Ok(())
 }
@@ -81,9 +93,10 @@ pub(super) fn ensure_no_added_content(
         .collect();
 
     // 配置の違いは履歴に残せるよう、内容の照合より先に全件確かめる。
+    let written_orders = &original.written_sort_order;
     for id in created_ids {
         if let (Some(current), Some(original)) = (before.get(id), original_by_id.get(id.as_str())) {
-            ensure_placement(id, current, original)?;
+            ensure_placement(id, current, original, written_orders.get(id))?;
         }
     }
 
@@ -97,6 +110,7 @@ pub(super) fn ensure_no_added_content(
                 == expected_versions.get(id.as_str()).copied(),
             "{CONTENT_ADDED}created node '{id}' changed version"
         );
+        let written_order = original.written_sort_order.get(id);
         let Some(original) = original_by_id.get(id.as_str()) else {
             anyhow::bail!("{CONTENT_ADDED}created node '{id}' has no journal snapshot");
         };
@@ -105,6 +119,11 @@ pub(super) fn ensure_no_added_content(
             .ok_or_else(|| anyhow::anyhow!("{CONTENT_ADDED}invalid created node '{id}'"))?;
         anyhow::ensure!(
             fields.iter().all(|(field, value)| {
+                if field == "sortOrder" {
+                    if let Some(order) = written_order {
+                        return value.as_str() == Some(order.as_str());
+                    }
+                }
                 // Redo recreates the timestamps. A POV set on the scene counts as added: the
                 // X1 /3 exception covers deleting the character, not deleting the scene.
                 matches!(field.as_str(), "createdAt" | "updatedAt")
