@@ -1,15 +1,9 @@
-import { useEffect, useId, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { ChatFigure } from "../../../../electron/shared/chatFigure";
 import { ChatFigureNode } from "./ChatFigureNode";
 import { ChatFigureTextList } from "./ChatFigureTextList";
-import {
-  border,
-  cachedLayout,
-  layoutKey,
-  loadLayout,
-  placeLabels,
-} from "./chatFigureLayout";
+import { layoutFigure, validFigure } from "./chatFigureLayout";
 import "./chatFigureTranslations";
 
 interface ChatFigureViewProps {
@@ -27,37 +21,17 @@ export function ChatFigureView({
 }: ChatFigureViewProps) {
   const { t } = useTranslation();
   const arrowId = useId();
-  const key = layoutKey(figure);
-  const [result, setResult] = useState(() => ({
-    key,
-    layout: key ? cachedLayout(key) : undefined,
-  }));
-  const [textOpen, setTextOpen] = useState(false);
-
-  useEffect(() => {
-    if (!key) return;
-    const cached = cachedLayout(key);
-    if (cached) {
-      setResult({ key, layout: cached });
-      return;
+  const layout = useMemo(() => {
+    if (!validFigure(figure)) return null;
+    try {
+      return layoutFigure(figure);
+    } catch {
+      return undefined;
     }
-    let active = true;
-    void loadLayout(key).then(
-      (layout) => {
-        if (active) setResult({ key, layout });
-      },
-      () => {
-        if (active) setTextOpen(true);
-      },
-    );
-    return () => {
-      active = false;
-    };
-  }, [key]);
-
-  if (!key) return null;
-  const layout = result.key === key ? result.layout : undefined;
-  const labels = layout && placeLabels(layout, figure.edges);
+  }, [figure]);
+  const [toggle, setToggle] = useState<{ figure: ChatFigure; open: boolean }>();
+  if (layout === null) return null;
+  const textOpen = toggle?.figure === figure ? toggle.open : !layout;
   const nameFor = (node: ChatFigure["nodes"][number]) => {
     if (node.codexId === null)
       return `${node.name} — ${t("chatFigure.noEntry")}`;
@@ -70,12 +44,12 @@ export function ChatFigureView({
   return (
     <section className="chat-figure">
       <h3>{figure.title}</h3>
-      {layout && labels && (
+      {layout && (
         <div className="overflow-auto">
           <svg
-            viewBox={`0 0 ${labels.width} ${labels.height}`}
-            width={labels.width}
-            height={labels.height}
+            viewBox={`0 0 ${layout.width} ${layout.height}`}
+            width={layout.width}
+            height={layout.height}
             role="group"
           >
             <defs>
@@ -90,19 +64,13 @@ export function ChatFigureView({
                 <path d="M0,0 L8,4 L0,8 z" fill="currentColor" />
               </marker>
             </defs>
-            {figure.edges.map((edge, index) => {
-              if (edge.from === edge.to) return null;
-              const from = layout.points.get(edge.from)!;
-              const to = layout.points.get(edge.to)!;
-              const start = border(from, to);
-              const end = border(to, from);
+            {layout.routes.map(({ index, d }) => {
+              const edge = figure.edges[index];
               return (
-                <line
+                <path
                   key={index}
-                  x1={start.x}
-                  y1={start.y}
-                  x2={end.x}
-                  y2={end.y}
+                  d={d}
+                  fill="none"
                   stroke="currentColor"
                   strokeWidth="2"
                   strokeDasharray={
@@ -116,23 +84,39 @@ export function ChatFigureView({
                 />
               );
             })}
-            {labels.items.map(({ x, y, label }, index) => (
-              <text
-                key={index}
-                x={x}
-                y={y}
-                fontSize="14"
-                textAnchor="middle"
-                dominantBaseline="central"
-                fill="var(--foreground, currentColor)"
-                stroke="var(--background, white)"
-                strokeWidth="4"
-                paintOrder="stroke"
-              >
-                {label}
-              </text>
-            ))}
-            {figure.nodes.map((node) => (
+            {layout.routes.map(({ index, x, y, arrow }) => {
+              const { label, direction } = figure.edges[index];
+              const chars = [...label];
+              const short = chars.length > 10;
+              return (
+                <g key={index}>
+                  {short && <title>{label}</title>}
+                  {arrow && direction === "forward" && (
+                    <polygon
+                      transform={arrow}
+                      points="81,-5 91,0 81,5"
+                      fill="currentColor"
+                    />
+                  )}
+                  {label && (
+                    <text
+                      x={x}
+                      y={y}
+                      fontSize="14"
+                      textAnchor="middle"
+                      dominantBaseline="central"
+                      fill="var(--foreground, currentColor)"
+                      stroke="var(--background, white)"
+                      strokeWidth="4"
+                      paintOrder="stroke"
+                    >
+                      {short ? `${chars.slice(0, 9).join("")}…` : label}
+                    </text>
+                  )}
+                </g>
+              );
+            })}
+            {figure.nodes.map((node, index) => (
               <ChatFigureNode
                 key={node.key}
                 node={node}
@@ -142,7 +126,7 @@ export function ChatFigureView({
                     ? "currentColor"
                     : (entries.get(node.codexId)?.color ?? "currentColor")
                 }
-                {...layout.points.get(node.key)!}
+                {...layout.points[index]}
                 onOpenEntry={onOpenEntry}
               />
             ))}
@@ -152,7 +136,7 @@ export function ChatFigureView({
       <button
         type="button"
         aria-expanded={textOpen}
-        onClick={() => setTextOpen((open) => !open)}
+        onClick={() => setToggle({ figure, open: !textOpen })}
       >
         {t("chatFigure.textView")}
       </button>
