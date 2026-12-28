@@ -2,11 +2,9 @@ import type { ChronicleDateInput } from "@/../electron/shared/readDomain/feature
 import type { Binding } from "@/features/editor/sceneMeta/sceneScopeTypes";
 import type { TemporalTimelineRef } from "@/features/narrative-extraction/temporal/timeline";
 import { temporalTimelineKey } from "@/features/narrative-extraction/temporal/timeline";
-import {
-  authorTimeAxis,
-  compareStartDates,
-  sceneTimeAxisOrder,
-} from "./authorOrderGraphs";
+import { authorTimeAxis } from "./authorTimeAxis";
+import { compareStartDates } from "./eventTimeAxisOrder";
+import { sceneTimeAxisOrder } from "./sceneTimeAxisOrder";
 import type { StoryOrderDomainRow } from "./storyOrderAdapter";
 
 export interface ChronicleLayoutEvent {

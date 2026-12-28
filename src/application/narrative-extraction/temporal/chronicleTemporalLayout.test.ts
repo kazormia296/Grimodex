@@ -1,6 +1,9 @@
 import { expect, it } from "vitest";
-import { MAIN_LINE_REFS, scopeDefaultAxes } from "@/lib/sceneScopeDefault";
+import { eventSpan } from "@/../electron/shared/readDomain/features/chronicle/chronicleSpan";
+import { relationOfSpans } from "@/../electron/shared/readDomain/features/chronicle/chronicleOrder";
+import type { ChronicleLayoutEvent } from "./chronicleTemporalLayout";
 import { buildChronicleTemporalLayout } from "./chronicleTemporalLayout";
+import { MAIN_LINE_REFS, scopeDefaultAxes } from "@/lib/sceneScopeDefault";
 
 const axis = scopeDefaultAxes(MAIN_LINE_REFS);
 const selected = { kind: "primary" } as const;
@@ -25,7 +28,7 @@ const event = (
   id: string,
   day: number | null,
   certainty: "確定" | "おおよそ" | "不明" = "確定",
-) => ({
+): ChronicleLayoutEvent => ({
   id,
   timeAxis: selected,
   start: dated(day ?? 1),
@@ -94,6 +97,9 @@ it("keeps approximate dates provisional and unrelated events undetermined", () =
     reasons: [{ kind: "日付", id: "approx", provisional: true }],
   });
   expect(result.sections.find(({ id }) => id === "other")?.state).toBe("未定");
+  expect(result.sections.find(({ id }) => id === "approx")?.reasons).toEqual([
+    expect.objectContaining({ provisional: true }),
+  ]);
 });
 
 it("uses the shared axis judgment and scene ordering", () => {
@@ -132,20 +138,66 @@ it("uses the shared axis judgment and scene ordering", () => {
   );
 });
 
-it("measures a 1,000-event layout and matches the date-relation reference", () => {
+it("measures a 1,000-event layout and matches every date-relation pair", () => {
   let seed = 918273;
   const next = () => {
     seed = (seed * 48271) % 2147483647;
     return seed;
   };
-  const events = Array.from({ length: 1000 }, (_, index) =>
-    event(`e${index.toString().padStart(4, "0")}`, next() % 1000),
+  const granularities = ["day", "month", "year"] as const;
+  const events: ChronicleLayoutEvent[] = Array.from(
+    { length: 1000 },
+    (_, index) => {
+      const value = event(`e${index.toString().padStart(4, "0")}`, next() % 1000);
+      return {
+        ...value,
+        start: {
+          ...value.start,
+          startGranularity: granularities[next() % granularities.length],
+        },
+      };
+    },
   );
   const start = performance.now();
-  const result = buildChronicleTemporalLayout(input(events));
+  const result = buildChronicleTemporalLayout(input(events, { calendar }));
   const elapsedMs = performance.now() - start;
-  const expectedHasConflict = false;
-  expect(result.disagreements.length > 0).toBe(expectedHasConflict);
+  const expected = new Set<string>();
+  for (let i = 0; i < events.length; i++) {
+    for (let j = i + 1; j < events.length; j++) {
+      const left = events[i];
+      const right = events[j];
+      const relation = relationOfSpans(
+        eventSpan({
+          startTime: left.start.startTime,
+          startMinute: left.start.startMinute,
+          startGranularity: left.start.startGranularity,
+          endTime: null,
+          endMinute: null,
+          endGranularity: "none",
+        }, calendar),
+        eventSpan({
+          startTime: right.start.startTime,
+          startMinute: right.start.startMinute,
+          startGranularity: right.start.startGranularity,
+          endTime: null,
+          endMinute: null,
+          endGranularity: "none",
+        }, calendar),
+        false,
+      );
+      if (relation === "before") expected.add(`${left.id}|${right.id}`);
+      if (relation === "after") expected.add(`${right.id}|${left.id}`);
+    }
+  }
+  const actual = new Set(
+    result.sections.flatMap(({ reasons }) =>
+      reasons
+        .filter(({ kind }) => kind === "日付")
+        .map(({ id: pair }) => pair.replace(/^event:/g, "").replace("|event:", "|")),
+    ),
+  );
+  expect(actual).toEqual(expected);
+  expect(result.disagreements).toEqual([]);
   expect(result.sections).toHaveLength(1000);
   expect(elapsedMs).toBeLessThan(10_000);
   console.info(`1,000-event layout: ${elapsedMs.toFixed(2)} ms`);

@@ -250,8 +250,6 @@ function failure(diagnostic: TemporalDiagnostic): AuthorOrderGraphsResult {
   return freezeDeep({ ok: false, diagnostics: [diagnostic] });
 }
 
-export { authorTimeAxis, compareStartDates, sceneTimeAxisOrder };
-
 export async function buildAuthorOrderGraphs(
   source: AuthorOrderGraphsInput,
 ): Promise<AuthorOrderGraphsResult> {
