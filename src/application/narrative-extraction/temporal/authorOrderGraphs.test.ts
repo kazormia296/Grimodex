@@ -223,6 +223,31 @@ it("uses only fully unresolved or absent scene axes as the main line", async () 
   ]);
 });
 
+it("treats discarded-only links as primary but keeps present links authoritative", async () => {
+  const result = await compute({
+    scenes: [scene("S1", main, "a", 2), ...scenes.slice(1)],
+    events: [
+      event("discarded-only", ["discarded"], 1),
+      event("mixed", ["S3", "discarded"], 1),
+    ],
+    pairs: [
+      pair("discarded-only", e("discarded-only"), s("S1")),
+      pair("mixed", e("mixed"), s("S1")),
+    ],
+  });
+  expect(result.results).toEqual([
+    {
+      orderId: "discarded-only",
+      timeline: primary,
+      basis: "dates",
+      kind: "before",
+    },
+  ]);
+  expect(result.undetermined).toEqual([
+    { orderId: "mixed", reason: "cross-axis" },
+  ]);
+});
+
 it("treats events linked only to unset-axis scenes as primary", async () => {
   const unsetIdentity = {
     timeline: { kind: "unresolved", reason: "author-unset" },

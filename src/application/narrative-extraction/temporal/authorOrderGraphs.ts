@@ -304,7 +304,8 @@ export async function buildAuthorOrderGraphs(
       .filter(
         (identity): identity is NonNullable<typeof identity> => !!identity,
       );
-    if (!linked.length) return { kind: "primary" } as const;
+    if (row.linkedSceneIds.every((id) => !identities.has(id)))
+      return { kind: "primary" } as const;
     const first = timeAxisKey(linked[0]);
     if (primary(linked[0]) && linked.every(primary))
       return { kind: "primary" } as const;
