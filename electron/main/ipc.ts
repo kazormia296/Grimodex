@@ -40,6 +40,7 @@ import {
   connectionTestBackend,
   isConnectionTest,
 } from "./mastraConnectionTest.js";
+import { singleShotBackend } from "./mastraSingleShot.js";
 import type { AgentRunLifecycle } from "./agentRunLifecycleRoute.js";
 import {
   createAgentRunSwitchCoordinator,
@@ -2323,6 +2324,8 @@ export function registerIpcRouter(
   });
   const connectionBackend =
     backend && connectionTestBackend(backend, mastraAgentTurn.open);
+  const singleShot =
+    backend && singleShotBackend(backend, mastraAgentTurn.open);
   const relatedScenesReconciler = createRelatedScenesReconciler({
     reconcile: async (periodic) => {
       if (!backend?.relatedScenesReconcile)
@@ -2714,9 +2717,11 @@ export function registerIpcRouter(
               backend:
                 cmd === "test_ai_connection"
                   ? connectionBackend
-                  : sceneWrite
-                    ? sceneWrite.wrap(backend)
-                    : backend,
+                  : cmd === "send_chat_message"
+                    ? singleShot
+                    : sceneWrite
+                      ? sceneWrite.wrap(backend)
+                      : backend,
               shell: {
                 ...buildShellCommandHandlers(win),
                 ...injectedHandlers,
