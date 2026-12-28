@@ -64,6 +64,14 @@ function passingSet() {
   ]);
   const packaged = base("packaged", packagedRows, {
     cdp: { injected: true, launchToTargetMs: 600 },
+    viewNetwork: { control: 1, connections: 0 },
+    view: {
+      bridgeAbsent: true,
+      parentDenied: true,
+      fetchRejected: true,
+      signals: ["height", "open-link", "open-ref"],
+      invalidSignals: 0,
+    },
     pageShims: ["form-submit-shim"],
     netLog: {
       error: null, ls1Ports: [40000], ls1Port: 40000,
@@ -100,6 +108,26 @@ test("合成の 1 組は (34) の判定を通る（正の対照・道具の対�
 });
 
 // ── 判定の不合格（finding）──────────────────────────────────────────────
+
+test("app://view は陽性対照と隔離の実測、正しい 3 種の合図をすべて要求する", () => {
+  const { view, viewNetwork } = passingSet().packaged;
+  for (const change of [
+    { view: undefined },
+    { viewNetwork: undefined },
+    { viewNetwork: { ...viewNetwork, control: 0 } },
+    { viewNetwork: { ...viewNetwork, connections: 1 } },
+    { view: { ...view, bridgeAbsent: false } },
+    { view: { ...view, parentDenied: false } },
+    { view: { ...view, fetchRejected: false } },
+    { view: { ...view, signals: view.signals.slice(1) } },
+    { view: { ...view, signals: [...view.signals, "other"] } },
+    { view: { ...view, invalidSignals: 1 } },
+  ]) {
+    const set = passingSet();
+    Object.assign(set.packaged, change);
+    assert.notEqual(statusOf(set), "pass", JSON.stringify(change));
+  }
+});
 
 test("packaged の行が canary に届けば不合格", () => {
   const set = passingSet();

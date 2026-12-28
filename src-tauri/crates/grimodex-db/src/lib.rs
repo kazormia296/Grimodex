@@ -1056,6 +1056,9 @@ pub mod agent_writes;
 pub mod ai_audit;
 pub mod backup_restore;
 pub(crate) mod canonical_feed_snapshots;
+// 投影した値を書く前の、所有と元の値の照合（読むだけ）。呼び出しは未接続。
+#[cfg_attr(not(test), allow(dead_code))]
+mod authorship_fields;
 pub(crate) mod phase_cascade_feed;
 pub mod change_events;
 #[path = "chat_typed_writes/observations.rs"]
@@ -1117,6 +1120,9 @@ pub mod snippet_writes;
 mod state_history;
 pub use state_history::{codex_state_history_list, StateHistoryListError};
 pub use state_history::STATE_HISTORY_MAX_CURSOR_BYTES;
+// 保存値の書き換えと同じ取引で記録の鎖へ追記する共通の部分。呼び出しは未接続。
+#[cfg_attr(not(test), allow(dead_code))]
+mod authorship_feed;
 pub mod structure_health;
 pub mod timelapse;
 pub mod trash_bin;

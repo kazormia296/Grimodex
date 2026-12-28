@@ -142,6 +142,25 @@ it("keeps local memory embedding out of renderer IPC", () => {
 });
 
 describe("(c) CSP", () => {
+  it("静的ページの枠と応答は allow-scripts 以外の権限を持たない", async () => {
+    const { CHAT_PAGE_SANDBOX, CHAT_PAGE_URL } =
+      await import("../shared/chatPageBridge.js");
+    const { VIEW_CONTENT_SECURITY_POLICY } = await import("./protocol.js");
+    expect(CHAT_PAGE_URL).toBe("app://view/");
+    expect(CHAT_PAGE_SANDBOX).toBe("allow-scripts");
+    expect(VIEW_CONTENT_SECURITY_POLICY).toBe(
+      "default-src 'none'; script-src app://view/bridge-static.js; " +
+        "style-src 'unsafe-inline'; img-src data: blob:; font-src data:; " +
+        "form-action 'none'; base-uri 'none'; frame-ancestors app://bundle; sandbox allow-scripts",
+    );
+    expect(APP_CONTENT_SECURITY_POLICY).toBe(
+      "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; " +
+        "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; " +
+        "font-src 'self' data:; connect-src 'self'; object-src 'none'; " +
+        "base-uri 'self'; form-action 'self'; frame-src app://view",
+    );
+  });
+
   it("script-src は unsafe-inline・unsafe-eval・外部 origin を含まない", () => {
     const scriptSrc = APP_CONTENT_SECURITY_POLICY.split(";")
       .map((part) => part.trim().split(/\s+/))

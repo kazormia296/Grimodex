@@ -27,6 +27,14 @@ interface ProbeRecord {
   runCompleted: boolean;
   processSandbox: boolean;
   webPreferences: Record<string, unknown>;
+  viewNetwork: { control: number; connections: number };
+  view: {
+    bridgeAbsent: boolean;
+    parentDenied: boolean;
+    fetchRejected: boolean;
+    signals: string[];
+    invalidSignals: number;
+  };
   reachedNetwork: string[];
   violationsViaWebRtc: string[];
   violationsOutsideWebRtc: string[];
@@ -132,6 +140,19 @@ describe("Y-1 の記録の版", () => {
       contextIsolation: true,
       nodeIntegration: false,
       webSecurity: true,
+    });
+  });
+});
+
+describe("app://view の実機記録", () => {
+  it("同じ受け口で対照だけが接続し、枠は親の文書と本体の橋を使えない", () => {
+    expect(record.viewNetwork).toEqual({ control: 1, connections: 0 });
+    expect(record.view).toEqual({
+      bridgeAbsent: true,
+      parentDenied: true,
+      fetchRejected: true,
+      signals: ["height", "open-link", "open-ref"],
+      invalidSignals: 0,
     });
   });
 });

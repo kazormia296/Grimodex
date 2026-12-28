@@ -107,12 +107,28 @@ function openExternalIfAllowed(url: string): void {
   }
 }
 
+function isViewUrl(url: string): boolean {
+  const parsed = URL.parse(url);
+  return (
+    parsed?.protocol === `${APP_PROTOCOL_SCHEME}:` &&
+    parsed.host.toLowerCase() === "view" &&
+    !parsed.username &&
+    !parsed.password
+  );
+}
+
 /** app ready 前に呼ぶ。全 webContents に航行ガードを敷く。 */
 export function registerSecurityHandlers(app: App): void {
   app.on("web-contents-created", (_event, contents) => {
     contents.on("will-navigate", (event, url) => {
       if (isAllowedNavigation(url)) return;
       event.preventDefault();
+    });
+    contents.on("will-frame-navigate", (event) => {
+      if (event.isMainFrame || !event.frame) return;
+      if (isViewUrl(event.frame.url) && !isViewUrl(event.url)) {
+        event.preventDefault();
+      }
     });
     contents.setWindowOpenHandler(({ url }) => {
       openExternalIfAllowed(url);
