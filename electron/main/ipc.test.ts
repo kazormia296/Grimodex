@@ -14,7 +14,13 @@ import {
   it,
   vi,
 } from "vitest";
-import { MASTRA_AGENT_TOOL_ALLOWLIST } from "./mastra/agentRuntime.js";
+import {
+  generateConnectionTest,
+  MASTRA_AGENT_TOOL_ALLOWLIST,
+} from "./mastra/agentRuntime.js";
+import * as mastraLoader from "./mastraAgentLoader.js";
+import * as mastraGate from "./mastraAgentTurnGate.js";
+import * as mastraEnv from "./mastraEnv.js";
 import { readFileSync } from "node:fs";
 import { getSchema } from "@tiptap/core";
 import { Node as ProseMirrorNode } from "@tiptap/pm/model";
@@ -9426,6 +9432,191 @@ describe("NIR-1 router sender binding", () => {
     });
     expect(assertPlaintextPublication).toHaveBeenCalledOnce();
     expect(JSON.stringify(envelope)).not.toContain("__grimodexDbResultKind");
+  });
+
+  describe("接続テストの単発送信", () => {
+    const auditContext = {
+      expectedWorkspacePath: "/workspace",
+      projectId: null,
+      operationId: "operation",
+      executionId: "execution",
+      parentExecutionId: null,
+      pathId: "ai_connection_test",
+    };
+    const args = {
+      provider: "openai-compatible",
+      model: "probe",
+      apiVariant: "responses",
+      endpointId: "selected",
+      auditContext,
+    };
+    function setup(open = true) {
+      const gate = vi
+        .spyOn(mastraGate, "openMastraAgentTurnGate")
+        .mockReturnValueOnce(open)
+        .mockReturnValue(!open);
+      const load = vi.spyOn(mastraLoader, "loadMastraConnectionTest");
+      if (open) load.mockReturnValue(generateConnectionTest);
+      const settings = {
+        provider: "ollama",
+        model: "default",
+        openaiCompatibleEndpoints: [{ id: "selected" }],
+      };
+      const legacy = vi.fn(async () => "legacy");
+      const send = vi.fn(async () =>
+        JSON.stringify({ blocks: [], stopReason: "end_turn" }),
+      );
+      const key = vi.fn(() => "fixture");
+      registerIpcRouter(
+        {
+          getAiSettings: async () => JSON.stringify(settings),
+          testAiConnection: legacy,
+          sendChatMessage: send,
+        } as unknown as NapiBackendLike,
+        {},
+        { resolveApiKeyForRequest: key },
+      );
+      const invoke = (data: unknown, command = "test_ai_connection") =>
+        invokeHandler()({ sender: { id: 42 } }, command, data);
+      return { invoke, send, legacy, key, settings, gate, load };
+    }
+
+    it("門が閉なら Mastra を読み込まず固定の接続テストを使う", async () => {
+      const pin = vi
+        .spyOn(mastraEnv, "applyMastraEnvPin")
+        .mockImplementation(() => {
+          throw new Error("unexpected env pin");
+        });
+      const { invoke, send, legacy, settings, gate, load } = setup(false);
+      for (let i = 0; i < 2; i++) {
+        expect(await invoke(args)).toEqual({ ok: true, value: "legacy" });
+      }
+      expect(gate).toHaveBeenCalledOnce();
+      expect(legacy).toHaveBeenCalledTimes(2);
+      expect(legacy).toHaveBeenCalledWith(args, settings, "fixture");
+      expect(send).not.toHaveBeenCalled();
+      expect(load).not.toHaveBeenCalled();
+      expect(pin).not.toHaveBeenCalled();
+    });
+
+    it("門が開なら読み込みに失敗しても固定の接続テストへ戻らない", async () => {
+      const { invoke, legacy, send, gate, load } = setup();
+      load.mockImplementationOnce(() => {
+        throw new Error("missing model");
+      });
+      expect(await invoke(args)).toMatchObject({ ok: false });
+      expect(send).not.toHaveBeenCalled();
+      expect(await invoke(args)).toEqual({
+        ok: true,
+        value: "Connection successful",
+      });
+      expect(load).toHaveBeenCalledWith(true);
+      expect(gate).toHaveBeenCalledOnce();
+      expect(send).toHaveBeenCalledOnce();
+      expect(legacy).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["openai", 1024],
+      ["sakana", 1024],
+      ["openai-compatible", 32],
+      ["anthropic", 32],
+      ["ollama", 32],
+      ["openrouter", 32],
+      ["ai-novelist", 32],
+    ] as const)("%s は Mastra の固定文だけを送る", async (provider, limit) => {
+      const { invoke, send, legacy, key, settings } = setup();
+      const route = { ...args, provider };
+      const result = await invoke({
+        ...route,
+        messages: [{ role: "user", content: "renderer" }],
+        system: "renderer",
+        tools: [{ name: "renderer" }],
+        systemCacheSegments: ["renderer"],
+        systemVolatileTail: "renderer",
+        requestMaxOutputTokens: 999,
+      });
+      expect(legacy).not.toHaveBeenCalled();
+      expect(key).toHaveBeenCalledWith(settings, provider, "selected");
+      expect(send).toHaveBeenCalledExactlyOnceWith(
+        {
+          ...route,
+          messages: [
+            { role: "user", content: "Reply with exactly: Connection OK" },
+          ],
+          requestMaxOutputTokens: limit,
+        },
+        settings,
+        "fixture",
+      );
+      expect(result).toEqual({ ok: true, value: "Connection successful" });
+    });
+
+    it("Mastra の model に user 一件だけを渡す", async () => {
+      const adapter = await import("./mastra/agentLanguageModel.js");
+      const original = adapter.createMastraModel;
+      const create = vi.spyOn(adapter, "createMastraModel");
+      const generate = vi.fn();
+      try {
+        create.mockImplementationOnce((call, stats) => {
+          const model = original(call, stats);
+          generate.mockImplementation(model.doGenerate);
+          return { ...model, doGenerate: generate };
+        });
+        const { invoke } = setup();
+        await invoke({ ...args, prompt: "renderer", tools: ["renderer"] });
+        expect(generate).toHaveBeenCalledExactlyOnceWith({
+          prompt: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "Reply with exactly: Connection OK" },
+              ],
+            },
+          ],
+          maxOutputTokens: 32,
+        });
+      } finally {
+        create.mockRestore();
+      }
+    });
+
+    it("接続テストと通常の単発送信で監査の経路を混用しない", async () => {
+      const { invoke, send, legacy } = setup();
+      expect(
+        await invoke({
+          ...args,
+          auditContext: { ...auditContext, pathId: "chat" },
+        }),
+      ).toMatchObject({ ok: false });
+      expect(
+        await invoke(
+          { ...args, messages: [{ role: "user", content: "renderer" }] },
+          "send_chat_message",
+        ),
+      ).toMatchObject({ ok: false });
+      expect(send).not.toHaveBeenCalled();
+      expect(legacy).not.toHaveBeenCalled();
+    });
+
+    it("応答の本文と Native の失敗をそのまま返し、旧経路を呼ばない", async () => {
+      const { invoke, send, legacy } = setup();
+      send
+        .mockResolvedValueOnce(
+          JSON.stringify({
+            blocks: [{ type: "text", content: "Connection OK" }],
+            stopReason: "end_turn",
+          }),
+        )
+        .mockRejectedValueOnce(new Error("Responses API error: busy"));
+      expect(await invoke(args)).toEqual({ ok: true, value: "Connection OK" });
+      expect(await invoke(args)).toMatchObject({
+        ok: false,
+        error: expect.stringContaining("Responses API error: busy"),
+      });
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(legacy).not.toHaveBeenCalled();
+    });
   });
 
   it("keeps every legacy AI family at dispatch zero, including route variants", async () => {
