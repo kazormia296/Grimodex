@@ -134,7 +134,10 @@ async function runEffect<T>(
   const allOutcomesPresent = Array.from(outcomes).every(
     (outcome) => outcome !== undefined,
   );
-  if (cancelled || (signal.aborted && !allOutcomesPresent))
+  if (
+    cancelled ||
+    (signal.aborted && (!allOutcomesPresent || failures.length > 0))
+  )
     return { kind: "cancelled", savedCount };
   if (failures.length === 0 && allOutcomesPresent)
     return { kind: "done", savedCount };
@@ -176,7 +179,7 @@ export async function runKouetsuConsistencyIntra<T>(
   ]);
   // 既存の経路と同じ
   const intraRun =
-    accepted || !input.scenes.some((scene) => scene.text.trim())
+    accepted
       ? runEffect("intra_scene", input)
       : Promise.resolve<KouetsuConsistencyOutcome>({
           kind: "skipped",

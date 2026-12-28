@@ -94,14 +94,14 @@ describe("runKouetsuConsistencyIntra", () => {
       save: saveNone,
       isBodyChanged: (scene) => {
         checked.push(scene.id);
-        return false;
+        return true;
       },
     });
     expect(sent).toEqual([]);
     expect(checked).toEqual(["blank"]);
     expect(result).toEqual({
-      consistency: { kind: "done", savedCount: 0 },
-      intra: { kind: "done", savedCount: 0 },
+      consistency: { kind: "failed", savedCount: 0, summary: "本文が変わりました" },
+      intra: { kind: "skipped", savedCount: 0 },
     });
   });
 
@@ -271,6 +271,37 @@ describe("runKouetsuConsistencyIntra", () => {
       summary: "全 1 シーンの解析に失敗しました。最初のエラー: save failed",
     });
     expect(result.intra).toEqual({ kind: "done", savedCount: 1 });
+  });
+
+  it("cancels after a send failure when a later save succeeds", async () => {
+    const controller = new AbortController();
+    const saveStarted = deferred<void>();
+    const saveResult = deferred<void>();
+    const resultPromise = runKouetsuConsistencyIntra<string>({
+      scenes: scenes.slice(0, 2),
+      mode: "multi",
+      signal: controller.signal,
+      send: async (effect, scene, accepted) => {
+        if (effect === "consistency") {
+          accepted();
+          return "ok";
+        }
+        if (scene.id === "a") throw new Error("send failed");
+        return "ok";
+      },
+      save: async (effect) => {
+        if (effect === "intra_scene") {
+          saveStarted.resolve();
+          await saveResult.promise;
+        }
+      },
+      isBodyChanged: noChange,
+    });
+    await saveStarted.promise;
+    controller.abort();
+    saveResult.resolve();
+    const result = await resultPromise;
+    expect(result.intra).toEqual({ kind: "cancelled", savedCount: 1 });
   });
 
   it("cancels when a save fails after cancellation", async () => {
