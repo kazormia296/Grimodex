@@ -88,7 +88,10 @@ it("keeps scene and event comparisons separate from existing readers and views",
       "electron/shared/readDomain/core/chronicleTools.ts",
     ]),
   );
-  expect([...consumers].sort()).toEqual([`${directory}/authorOrderGraphs.ts`]);
+  expect([...consumers].sort()).toEqual([
+    `${directory}/authorOrderGraphs.ts`,
+    `${directory}/authorTimeAxis.ts`,
+  ]);
 });
 
 it("keeps comparisons out of Electron writers, IPC and tools", () => {
