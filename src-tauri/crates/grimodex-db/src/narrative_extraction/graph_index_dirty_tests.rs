@@ -678,7 +678,14 @@ fn x15_feed_append_dispatch_follows_the_classification() -> Result<()> {
         for index in 0..8 {
             probe_scene(db, &format!("x15-probe-{index}"))?;
         }
-        Ok(())
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO events (id, project_id, title, version) VALUES
+                 ('x15-before', ?1, 'Before', 1), ('x15-after', ?1, 'After', 1)",
+                [PROJECT],
+            )?;
+            Ok(())
+        })
     })?;
     let before = graph(&fx.db)?;
     append_probe(&fx.db, &forward(vec![body_event("x15-probe-0")]))?;
@@ -742,6 +749,36 @@ fn x15_feed_append_dispatch_follows_the_classification() -> Result<()> {
         )]),
     )?;
     fx.expect_both_dirty("object key with an extra field")?;
+
+    // Exercise both mutations through the shared author-order notifier.
+    let human = |request: &str| {
+        serde_json::from_value(json!({
+            "requestId": request, "eventUid": format!("event-{request}"), "origin": "human",
+            "authorityRoute": "human-direct", "caller": "human-ui",
+            "controls": ["runtime-policy", "actor-context", "typed-writer", "occ", "change-event", "change-feed"]
+        }))
+    };
+    let order = crate::author_orders::create(
+        &fx.db,
+        serde_json::from_value(json!({
+            "projectId": PROJECT, "sessionId": "x15-feed-session",
+            "before": {"kind": "event", "eventId": "x15-before"},
+            "after": {"kind": "event", "eventId": "x15-after"},
+            "seen": {"before": 1, "after": 1}
+        }))?,
+        human("x15-order-create")?,
+    )?;
+    fx.expect_both_dirty("author-order.create")?;
+    crate::author_orders::cancel(
+        &fx.db,
+        serde_json::from_value(json!({
+            "projectId": PROJECT, "sessionId": "x15-feed-session", "orderId": order["orderId"],
+            "rowVersion": order["rowVersion"], "seen": order["seen"]
+        }))?,
+        human("x15-order-cancel")?,
+    )?;
+    fx.expect_both_dirty("author-order.cancel")?;
+
     // Events the feed refuses leave both Indexes as they were.
     let before = graph(&fx.db)?;
     for bad in [
@@ -1539,7 +1576,9 @@ const FEED_APPEND_CALLERS: [(&str, usize); 27] = [
     ("chronicle.rs", 2),
     ("chronicle_bulk.rs", 1),
     ("codex_writes.rs", 1),
-    ("domain_writes.rs", 7),
+    // X1-5: author_orders::notify (create/cancel) is neither body-only nor declaration-only.
+    // Neither index reads narrative_author_orders, so dirtying B and Chronicle is conservative.
+    ("domain_writes.rs", 8),
     ("foreshadow.rs", 1),
     ("identity_correction.rs", 1),
     ("import/commit.rs", 1),
