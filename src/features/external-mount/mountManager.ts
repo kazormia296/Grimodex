@@ -2868,13 +2868,20 @@ export async function resolveReloadConflict(
         if (disk !== incomingContent) return refreshConflict(disk);
 
         await awaitPendingSceneContentWrite(sceneId);
+        const hadPendingWriteBack = hasPendingWriteBack(sceneId);
         await cancelWriteBack(sceneId);
         await awaitPendingSceneContentWrite(sceneId);
         await cancelWriteBack(sceneId);
 
         // 取消しを待つ間の変更を拾い、照合から書込み開始までは await を挟まない。
         const latest = await mountApi.readExternalFile(rootId, relPath);
-        if (latest !== incomingContent) return refreshConflict(latest);
+        if (latest !== incomingContent) {
+          if (hadPendingWriteBack) {
+            const content = await loadSceneContent(sceneId);
+            scheduleWriteBack(sceneId, uri, content);
+          }
+          return refreshConflict(latest);
+        }
         discardAutoSavesForDocument(documentKey);
         discardRegisteredDocumentDrafts(documentKey);
         useExternalRootStore.getState().mutePath(rootId, relPath);

@@ -2294,6 +2294,56 @@ describe("reload conflict queue", () => {
       expect(hasRetainedRecoveryDraftForDocument(key)).toBe(true);
     });
 
+    it("再照合で外が変わったら、競合を更新する前に予約を戻し、終了前の書き出しを止める", async () => {
+      mockReadExternalFile
+        .mockResolvedValueOnce("external\n")
+        .mockResolvedValue("newer\n");
+      mockLoadSceneContent.mockResolvedValueOnce(pm("saved\n"));
+      mockGetExternalFileMtime.mockImplementationOnce(async () => {
+        expect(hasPendingWriteBack(key.id)).toBe(true);
+        return "2026-05-24T12:00:00.000Z";
+      });
+
+      await resolveReloadConflict("reload");
+      expectDrafts(true);
+      expect(useExternalRootStore.getState().conflicts).toEqual([
+        conflictFor("newer\n"),
+      ]);
+      await expect(flushAllWriteBacksStrict()).rejects.toThrow();
+      expect(hasPendingWriteBack(key.id)).toBe(true);
+      expect(mockWriteExternalFile).not.toHaveBeenCalled();
+    });
+
+    it("再照合で更新した競合で手元を残すと、最新の DB 本文で予約し直して競合を解決する", async ({
+      onTestFinished,
+    }) => {
+      const schedule = vi.spyOn(
+        await import("./writeBack"),
+        "scheduleWriteBack",
+      );
+      onTestFinished(() => {
+        schedule.mockRestore();
+      });
+      mockReadExternalFile
+        .mockResolvedValueOnce("external\n")
+        .mockResolvedValue("newer\n");
+      const saved = pm("saved\n");
+      const latest = pm("latest\n");
+      mockLoadSceneContent
+        .mockResolvedValueOnce(saved)
+        .mockResolvedValueOnce(latest);
+
+      await resolveReloadConflict("reload");
+      await resolveReloadConflict("keep-local");
+      expect(schedule.mock.calls).toEqual([
+        [key.id, sceneUri1, saved],
+        [key.id, sceneUri1, latest],
+      ]);
+      expect(hasPendingWriteBack(key.id)).toBe(true);
+      expect(mockWriteExternalFile).not.toHaveBeenCalled();
+      expect(useExternalRootStore.getState().conflicts).toEqual([]);
+    });
+
     it("読込みに失敗したら、下書きと元の競合を残す", async () => {
       mockReadExternalFile.mockRejectedValueOnce(new Error("read failed"));
       await expect(resolveReloadConflict("reload")).rejects.toThrow(
@@ -2539,7 +2589,7 @@ describe("reload conflict queue", () => {
       expect(useExternalRootStore.getState().conflicts).toEqual([
         conflictFor("newer\n"),
       ]);
-      expect(hasPendingWriteBack("scene-1")).toBe(false);
+      expect(hasPendingWriteBack("scene-1")).toBe(true);
     } finally {
       vi.useRealTimers();
     }
