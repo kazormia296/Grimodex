@@ -25,13 +25,14 @@ pub(crate) enum CopyError {
 
 type Packed<T> = Result<T, CopyError>;
 
-#[cfg(all(test, feature = "nir1-c-query-test-seam"))]
+#[cfg(test)]
 thread_local! {
     pub(crate) static COPY_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static DECODE_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static COPY_FAULT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
 }
 
-#[cfg(all(test, feature = "nir1-c-query-test-seam"))]
+#[cfg(test)]
 pub(crate) fn with_copy_fault<T>(fault: &'static str, run: impl FnOnce() -> T) -> T {
     struct Restore(&'static str);
     impl Drop for Restore {
@@ -44,15 +45,15 @@ pub(crate) fn with_copy_fault<T>(fault: &'static str, run: impl FnOnce() -> T) -
 }
 
 fn injected(site: &str) -> bool {
-    #[cfg(all(test, feature = "nir1-c-query-test-seam"))]
+    #[cfg(test)]
     {
         COPY_FAULT.get() == site
     }
-    #[cfg(not(test))]
+    #[cfg(all(not(test), feature = "nir1-c-query-test-seam"))]
     {
         std::env::var_os("NIR1_C_QUERY_TEST_SCOPE_COPY_FAULT").is_some_and(|value| value == site)
     }
-    #[cfg(not(feature = "nir1-c-query-test-seam"))]
+    #[cfg(not(any(test, feature = "nir1-c-query-test-seam")))]
     {
         let _ = site;
         false
@@ -225,12 +226,11 @@ fn registered_reads_share_axis_and_principal_spans() {
 }
 
 impl RegisteredScope {
-    #[cfg(feature = "nir1-c-query-test-seam")]
     pub(crate) fn capture(read: &LiveProjectScopeRead) -> anyhow::Result<Option<Self>> {
         #[cfg(test)]
         COPY_ATTEMPTS.set(COPY_ATTEMPTS.get() + 1);
         let result = Self::encode(read);
-        #[cfg(not(test))]
+        #[cfg(all(not(test), feature = "nir1-c-query-test-seam"))]
         if let Some(path) = std::env::var_os("NIR1_C_QUERY_TEST_SCOPE_COPY_MARKER") {
             let mut marker = std::fs::File::create(path)?;
             match &result {
@@ -358,9 +358,19 @@ impl RegisteredScope {
         })
     }
 
-    // Remove when queries use the registered scope.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn decode(&self) -> anyhow::Result<LiveProjectScopeRead> {
+        #[cfg(test)]
+        {
+            DECODE_ATTEMPTS.set(DECODE_ATTEMPTS.get() + 1);
+            if injected("decode") {
+                anyhow::bail!("injected decode failure");
+            }
+        }
+        #[cfg(all(not(test), feature = "nir1-c-query-test-seam"))]
+        if injected("decode-oom") {
+            // Exceed the worker's fixed query region with a real Rust allocation.
+            std::hint::black_box(Vec::<u8>::with_capacity(16 * 1024 * 1024 + 1));
+        }
         let arena = std::str::from_utf8(&self.bytes)?;
         let text = |Span(start, end)| &arena[start as usize..end as usize];
         let axis = |value| match value {
@@ -430,6 +440,11 @@ impl RegisteredScope {
                 updated_at: text(row.updated_at).to_owned(),
             };
             scene_bindings.insert(binding.scene_id.clone(), binding);
+        }
+        #[cfg(all(not(test), feature = "nir1-c-query-test-seam"))]
+        if let Some(path) = std::env::var_os("NIR1_C_QUERY_TEST_SCOPE_COPY_MARKER") {
+            let mut marker = std::fs::OpenOptions::new().append(true).open(path)?;
+            writeln!(marker, "decoded")?;
         }
         Ok(LiveProjectScopeRead {
             authority,
