@@ -14,6 +14,13 @@ export function registerExternalEditConflict(
   conflictsByStateKey.set(stateKey, registration);
 }
 
+/** 競合が届くたびに替わる登録。待つ間に新しく届いたかを見分ける。 */
+export function externalEditConflictArrival(
+  stateKey: string,
+): object | undefined {
+  return conflictsByStateKey.get(stateKey);
+}
+
 export function unregisterExternalEditConflict(stateKey: string): void {
   conflictsByStateKey.delete(stateKey);
 }

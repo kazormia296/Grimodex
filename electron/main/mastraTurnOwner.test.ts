@@ -2681,6 +2681,114 @@ describe("reply text progress", () => {
     );
   }
 
+  it("Agent オフの実 SDK は画面の要約と 10 件を超える文脈を保ち、想起だけを 10 件に限る", async () => {
+    const request = startRequest(TURN_A, {
+      agentOff: true,
+      systemCacheSegments: ["You write."],
+      messages: [
+        { role: "system", content: "You write." },
+        { role: "assistant", content: "既存の要約" },
+        ...Array.from({ length: 12 }, (_, i) => ({
+          role: i % 2 ? ("assistant" as const) : ("user" as const),
+          content: `画面の履歴${i}`,
+        })),
+        { role: "user", content: "今回" },
+      ],
+    });
+    const threadId = request.chatSessionId;
+    const history = Array.from({ length: 11 }, (_, i) => ({
+      id: `past-${i}`,
+      threadId,
+      role: i % 2 ? "user" : "assistant",
+      createdAt: new Date(i * 1000),
+      content: { format: 2, parts: [{ type: "text", text: `記憶${i}件目` }] },
+    }));
+    const read = vi.fn(async ({ perPage }: { perPage: number }) =>
+      JSON.stringify({
+        messages: history.slice(-perPage).reverse(),
+        page: 0,
+        perPage,
+        hasMore: history.length > perPage,
+        total: history.length,
+      }),
+    );
+    const write = vi.fn(async ({ messages }: { messages: unknown[] }) =>
+      JSON.stringify({ messages }),
+    );
+    const { recorder, runRecording } = recording();
+    const sent: AgentWireArgs[] = [];
+    const h = harness({
+      runRecording,
+      loadRuntime: () => import("./mastra/agentRuntime.js"),
+      memoryOwner: new MemoryRuntimeOwner({
+        memoryResourceRead: async () => '{"id":"resource"}',
+        memoryThreadRead: async () =>
+          JSON.stringify({ id: threadId, resourceId: "resource" }),
+        memoryMessageRead: read,
+        memoryMessageWrite: write,
+      } as unknown as NativeMemoryBackend),
+      nativeMemoryMethods: {
+        abortChatStream: async () => true,
+        async sendChatMessageStream(input) {
+          const args = input as AgentWireArgs & { streamId: string };
+          sent.push(args);
+          h.owner.handleBackendEvent("chat:stream-chunk", {
+            streamId: args.streamId,
+            block_type: "text",
+            delta: "返答",
+          });
+          h.owner.handleBackendEvent("chat:stream-done", {
+            streamId: args.streamId,
+            stop_reason: "end_turn",
+          });
+        },
+      },
+    });
+    const result = completed(
+      await h.owner.start(h.newContext().context, request),
+    );
+    expect(result.memorySaved).toBe(true);
+    expect(read).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        operation: "turnHistory",
+        projectId: request.projectId,
+        threadId,
+        resourceId: "resource",
+        page: 0,
+        perPage: 10,
+      }),
+    );
+    expect(sent).toHaveLength(1);
+    const args = sent[0]!;
+    expect(args.messages.slice(1)).toEqual(request.messages.slice(1));
+    expect(args.messages[0]).toMatchObject({
+      role: "system",
+      content: expect.stringContaining("You write."),
+    });
+    for (const system of [args.messages[0]!.content, args.systemVolatileTail]) {
+      expect(system?.match(/記憶\d+件目/g)).toHaveLength(10);
+      for (let i = 1; i <= 10; i++) expect(system).toContain(`記憶${i}件目`);
+    }
+    expect(args.tools).toEqual([]);
+    expect(args.provider).toBe(request.route.provider);
+    expect(args.auditContext.pathId).toBe("chat_agent_main");
+    expect(h.types().filter((t) => t === "execution.started")).toHaveLength(1);
+    expect(h.terminalsOf(args.auditContext.executionId)).toHaveLength(1);
+    expect(recorder.start).toHaveBeenCalledOnce();
+    expect(write).toHaveBeenCalledOnce();
+    const content = (text: string) => ({
+      parts: expect.arrayContaining([expect.objectContaining({ text })]),
+    });
+    expect(write.mock.calls[0]![0]).toMatchObject({
+      runId: recorded.runId,
+      turnId: TURN_A,
+      messages: [
+        { role: "user", threadId, content: content("今回") },
+        { role: "assistant", threadId, content: content("返答") },
+      ],
+    });
+  });
+
   it.each([false, true])(
     "Agent オフは回の中で Native の逐次通知を受ける（停止=%s）",
     async (stop) => {
