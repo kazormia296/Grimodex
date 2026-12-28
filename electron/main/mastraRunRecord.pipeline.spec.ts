@@ -15,13 +15,17 @@ import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
 import { AGENT_RUN_RESUME_COMMANDS } from "../shared/agentRunResumeWire.js";
 import {
   IPC,
+  MASTRA_AGENT_TURN_QUESTION_EVENT,
   bindCanonicalAuthorityContext,
   type CommandArgs,
   type Envelope,
   type NapiBackendLike,
 } from "../shared/ipcContract.js";
 import {
+  MASTRA_AGENT_TURN_ANSWER_COMMAND,
+  MASTRA_AGENT_TURN_CANCEL_COMMAND,
   MASTRA_AGENT_TURN_START_COMMAND,
+  type MastraAgentTurnQuestionPayload,
   type MastraAgentTurnStartRequest,
 } from "../shared/mastraAgentTurnWire.js";
 import { createPerCodePointTokenizer } from "../shared/mastraRead/tokenizer.testSupport.js";
@@ -76,7 +80,10 @@ const ipc = vi.hoisted(() => ({
     >(),
 }));
 vi.mock("electron", () => ({
-  BrowserWindow: { fromWebContents: ipc.window },
+  BrowserWindow: {
+    fromWebContents: ipc.window,
+    getAllWindows: () => [ipc.window()],
+  },
   dialog: {},
   ipcMain: { handle: ipc.handle, on: vi.fn() },
 }));
@@ -84,6 +91,9 @@ vi.mock("./windows.js", async (original) => ({
   ...(await original<typeof import("./windows.js")>()),
   getWindow: ipc.window,
 }));
+
+// 構成案の適用は共有の定数がないため、ここで名前を 1 つ決める（呼びの引数に文字列を直接置かない）。
+const AI_TREE_PLAN_APPLY_COMMAND = "ai_tree_plan_apply";
 
 type Recorder = ReturnType<typeof createAgentRunRecorder>;
 type Native = NapiBackendLike &
@@ -713,6 +723,155 @@ it.each(["approved", "rejected", "timeout"])(
         expect(await f.runs()).toMatchObject([{ status: "interrupted" }]);
     } finally {
       vi.useRealTimers();
+      f.owner.forceStopForProfileEgress();
+      await started;
+    }
+  },
+);
+
+it.each([false, true])(
+  "承認した構成案を画面から一度だけ適用する（invoke 前の Stop: %s）",
+  async (stop) => {
+    const scene = { tempId: "tmp:scene", nodeType: "scene", title: "朝" };
+    const tool = {
+      ...call("apply_ai_tree_plan"),
+      input: {
+        kind: "scaffold",
+        ops: [{ op: "create", ...scene, parentRef: null }],
+      },
+    };
+    const f = await fixture(true, [response(tool)], true);
+    const { projectId, turnId, writerSessionId } = f.request;
+    const invoke = (cmd: string, args: unknown) =>
+      f.invoke({ sender: f.sender }, cmd, args);
+    const writer = vi.spyOn(f.native, "aiTreePlanApply");
+    const nodes = () =>
+      f.db
+        .prepare("SELECT id, title FROM tree_nodes WHERE project_id = ?")
+        .all(projectId);
+    const entries = async () => (await f.runs()).flatMap(ledger);
+    const started = f.run({ ...f.request, tools: [tool.name] });
+    try {
+      await vi.waitFor(() => expect(f.notification).toHaveBeenCalledOnce(), {
+        timeout: 10000,
+      });
+      const { interactionId } = f.notification.mock.calls[0]![2] as {
+        interactionId: string;
+      };
+      const scope = { projectId, interactionId };
+      expect(await invoke(AGENT_APPROVAL_GET_COMMAND, scope)).toMatchObject({
+        ok: true,
+        value: { kind: "awaiting", card: { toolName: tool.name } },
+      });
+      expect(
+        await invoke(AGENT_APPROVAL_ANSWER_COMMAND, {
+          ...scope,
+          decision: "approved",
+        }),
+      ).toEqual({ ok: true, value: "accepted" });
+      const question = await vi.waitFor(
+        () => {
+          const sent = f.sender.send.mock.calls.find(
+            ([channel, event]) =>
+              channel === IPC.event &&
+              event === MASTRA_AGENT_TURN_QUESTION_EVENT,
+          );
+          expect(sent).toBeDefined();
+          return sent![2] as MastraAgentTurnQuestionPayload;
+        },
+        { timeout: 10000 },
+      );
+      expect(question).toMatchObject({
+        turnId,
+        toolCallId: tool.id,
+        toolName: tool.name,
+      });
+      const { toolCallId, toolName } = question;
+      const { capability, executionId, chatMessageId, mainOwnedProvenanceId } =
+        question.authorization!;
+      const entry = {
+        name: toolName,
+        executionId,
+        toolCallId,
+        mainOwnedProvenanceId,
+      };
+      expect(await entries()).toMatchObject([
+        { ...entry, capabilityState: "issued", executionState: "pending" },
+      ]);
+      expect(writer).not.toHaveBeenCalled();
+      expect(await nodes()).toEqual([]);
+      const id = randomUUID();
+      const requestId = agentAuthorityRequestId({
+        toolName,
+        projectId,
+        executionId,
+        toolCallId,
+      });
+      const payload = {
+        ...question.args,
+        projectId,
+        requestId,
+        origin: "ai-apply",
+        sessionId: writerSessionId,
+        toolCallId,
+        executionId,
+        chatMessageId,
+        mainOwnedProvenanceId,
+        agentAuthorityCapability: capability,
+        redo: false,
+        updatedAt: new Date().toISOString(),
+        creates: [
+          { ...scene, id, parentId: null, sortOrder: "a0", synopsis: null },
+        ],
+        updates: [],
+      };
+      const apply = () =>
+        invoke(AI_TREE_PLAN_APPLY_COMMAND, {
+          payload: structuredClone(payload),
+        });
+      if (stop) {
+        expect(
+          await invoke(MASTRA_AGENT_TURN_CANCEL_COMMAND, { turnId }),
+        ).toMatchObject({
+          ok: true,
+          value: { status: "ok", found: true },
+        });
+        expect(await apply()).toMatchObject({ ok: false });
+        await started;
+        expect(writer).not.toHaveBeenCalled();
+        expect(await nodes()).toEqual([]);
+        return;
+      }
+      expect(await apply()).toMatchObject({
+        ok: true,
+        value: { changeEventUid: requestId, undoJournalId: requestId },
+      });
+      const settled = await entries();
+      expect(settled).toMatchObject([
+        { ...entry, capabilityState: "consumed", executionState: "committed" },
+      ]);
+      expect(await apply()).toMatchObject({ ok: false });
+      expect(writer).toHaveBeenCalledOnce();
+      expect(await nodes()).toEqual([{ id, title: scene.title }]);
+      expect(await entries()).toEqual(settled);
+      expect(
+        await invoke(MASTRA_AGENT_TURN_ANSWER_COMMAND, {
+          requestId: question.requestId,
+          result: {
+            name: toolName,
+            toolCallId,
+            content: { createdIds: [id] },
+            undoId: requestId,
+            summary: "ok",
+            tokensUsed: 1,
+          },
+        }),
+      ).toMatchObject({ ok: true, value: { status: "accepted" } });
+      expect(await started).toMatchObject({
+        ok: true,
+        value: { status: "completed" },
+      });
+    } finally {
       f.owner.forceStopForProfileEgress();
       await started;
     }
