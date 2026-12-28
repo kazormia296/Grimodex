@@ -87,7 +87,26 @@ export type ChatContextPreparationSnapshotInput = Pick<
   | "threadFocus"
   | "includeMapBoard"
   | "mapBoardId"
->;
+> & {
+  /** 会話の要約で履歴を絞る前の、今回の会話の返答だけ。 */
+  figureHistory?: ReturnType<typeof captureFigureHistory>;
+};
+
+export function captureFigureHistory(
+  sessionId: string,
+  messages: readonly ChatMessage[],
+) {
+  return {
+    sessionId,
+    metadata: messages.flatMap((message) =>
+      message.sessionId === sessionId &&
+      message.role === "assistant" &&
+      message.metadata
+        ? [message.metadata]
+        : [],
+    ),
+  };
+}
 
 /** Opaque composition-owned snapshot captured before a send can yield. */
 export interface ChatContextPreparationSnapshot {

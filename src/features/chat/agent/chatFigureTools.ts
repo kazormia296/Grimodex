@@ -12,6 +12,28 @@ import { listCodexIdsHiddenFromAi } from "@/features/codex/context/codexHiddenFr
 import { countTokens } from "../contextBuilder";
 import type { ToolResult } from "./agentTypes";
 
+export async function listFigureExclusions(
+  projectId: string,
+  entryIds: string[],
+  sceneId: string | null,
+) {
+  const closed = await listCodexIdsClosedForAiWithoutScene({
+    projectId,
+    entryIds,
+  });
+  if (sceneId) {
+    for (let i = 0; i < entryIds.length; i += 500) {
+      const hidden = await listCodexIdsHiddenFromAi({
+        projectId,
+        entryIds: entryIds.slice(i, i + 500),
+        sceneId,
+      });
+      for (const id of hidden) closed.add(id);
+    }
+  }
+  return closed;
+}
+
 export async function showFigureTool(
   args: Record<string, unknown>,
   {
@@ -31,7 +53,7 @@ export async function showFigureTool(
   const ids = new Set<string>();
   const checked = parseChatFigureInput(args, (id) => {
     ids.add(id);
-    return { name: "-" };
+    return { id, name: "-" };
   });
   if (!checked.ok) return fail(checked.reason);
   let result = checked;
@@ -50,17 +72,12 @@ export async function showFigureTool(
             inArray(codexEntries.id, entryIds),
           ),
         );
-      const closed = await listCodexIdsClosedForAiWithoutScene({
+      const closed = await listFigureExclusions(
         projectId,
         entryIds,
-      });
-      const hidden = await listCodexIdsHiddenFromAi({
-        projectId,
-        entryIds,
-        sceneId: currentSceneId,
-      });
-      if (getProjectRevision() !== revision || closed.size || hidden.size)
-        return unavailable;
+        currentSceneId,
+      );
+      if (getProjectRevision() !== revision || closed.size) return unavailable;
       const entries = new Map(rows.map((row) => [row.id, row]));
       const resolved = parseChatFigureInput(
         args,

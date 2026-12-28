@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { afterEach } from "vitest";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import * as planner from "@/features/chat/context/prepareTurn";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import * as paths from "@/features/chat/relationPath/checkRelationPathForChat";
@@ -40,7 +41,10 @@ import {
   ensureTokenizer,
   getTokenEstimatorFamily,
 } from "@/features/chat/contextBuilder";
-import type { ChatContextPreparationInput } from "@/application/chat/chatContextPreparation";
+import {
+  captureFigureHistory,
+  type ChatContextPreparationInput,
+} from "@/application/chat/chatContextPreparation";
 import type { CodexEntryPhase } from "@/db/schema";
 import type { CodexContextEntry } from "@/features/codex/api";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
@@ -61,6 +65,9 @@ const m = vi.hoisted(() => ({
   listSceneEventsForProject: vi.fn(),
   listCodexIdsHiddenFromAi: vi.fn(),
   enabled: false,
+  figures: false,
+  session: "session",
+  closed: vi.fn(),
   treeNode: vi.fn(),
   listNodes: vi.fn(),
   sceneContent: vi.fn(),
@@ -101,6 +108,17 @@ vi.mock(
   }),
 );
 
+vi.mock("@/../electron/shared/chatFigureAvailability", () => ({
+  get CHAT_FIGURES_OPEN() {
+    return m.figures;
+  },
+}));
+vi.mock("@/features/chat/chatStore", () => ({
+  useChatStore: { getState: () => ({ activeSessionId: m.session }) },
+}));
+vi.mock("@/features/codex/context/codexHiddenAnyPhase", () => ({
+  listCodexIdsClosedForAiWithoutScene: m.closed,
+}));
 vi.mock("@/application/chat/agentRunNotifyAvailability", () => ({
   get AGENT_RUN_NOTIFY_ENABLED() {
     return m.enabled;
@@ -556,8 +574,11 @@ function prosemirror(text: string, marks?: unknown[]) {
   });
 }
 
-function prepare(overrides: Partial<ChatContextPreparationInput> = {}) {
-  return chatContextPreparationComposition.prepare({
+function prepare(
+  overrides: Partial<ChatContextPreparationInput> = {},
+  figureHistory?: ReturnType<typeof captureFigureHistory>,
+) {
+  const input: ChatContextPreparationInput = {
     requestId: "test",
     purpose: "send",
     privacy: "private",
@@ -587,7 +608,12 @@ function prepare(overrides: Partial<ChatContextPreparationInput> = {}) {
     trackRecallPromote: false,
     allowSceneRecallSeedFallback: false,
     ...overrides,
-  });
+  };
+  return chatContextPreparationComposition.prepare(
+    input,
+    figureHistory &&
+      chatContextPreparationComposition.capture!({ ...input, figureHistory }),
+  );
 }
 
 function expectExposure(
@@ -662,6 +688,215 @@ describe("最初の送信に採択された Codex の露出", () => {
     useTabStore.setState({ tabs: [], activeTabId: null, activeGroupIndex: 0 });
     useUnplacedBeatsStore.setState({ sceneBeats: {} });
     usePlotThreadStore.setState({ threads: [], links: [] });
+  });
+
+  describe("最後の図を次の送信に添える", () => {
+    const route = resolveChatTurnRoute({
+      surface: "agent",
+      activeSettings: {
+        ...DEFAULT_AI_SETTINGS,
+        provider: "openai",
+        model: "gpt-4o",
+      },
+      taskEffort: "medium",
+    });
+    const figure = {
+      version: 1,
+      kind: "relation",
+      title: "白い船長の航海",
+      nodes: [
+        { key: "a", name: "航海士", codexId: "sailor" },
+        { key: "b", name: "秘密の船長", codexId: null },
+        { key: "c", name: "旧名", codexId: "missing-id" },
+        { key: "d", name: "舵手", codexId: null },
+        { key: "e", name: "場面の旧名", codexId: "scene-private" },
+        { key: "f", name: "closed-id", codexId: null },
+      ],
+      edges: [
+        { from: "a", to: "d", label: "秘密の異名", direction: "forward" },
+      ],
+      note: "図の注記",
+    };
+    const row = (...figures: unknown[]) => ({
+      sessionId: "session",
+      id: "reply",
+      createdAt: "",
+      role: "assistant" as const,
+      content: "図を出しました。",
+      metadata: JSON.stringify({
+        tool_calls: figures.map((figure) => ({ name: "show_figure", figure })),
+      }),
+    });
+    const old = { ...figure, title: "以前の題" };
+    const send = {
+      route,
+      agentToolsAvailable: true,
+      sessionId: "session",
+      messages: [row(old), row(old, figure), row()],
+    };
+    const heading = "## この会話で最後に出した図";
+    beforeEach(() => {
+      publishCurrentProjectId("project-1");
+      m.figures = true;
+      m.session = "session";
+      m.closed
+        .mockReset()
+        .mockResolvedValue(new Set(["closed-id", "missing-id"]));
+      m.listCodexIdsHiddenFromAi.mockResolvedValue(new Set(["scene-private"]));
+      m.entries.mockResolvedValue([
+        codex("sailor", "航海士"),
+        codex("closed-id", "秘密の船長", {
+          contextMode: "hidden",
+          aliases: '["白い船長","秘密の異名"]',
+        }),
+        codex("scene-private", "場面限定", { contextMode: "hidden" }),
+      ]);
+    });
+    afterEach(() => {
+      m.figures = false;
+      publishCurrentProjectId(null);
+    });
+    it("旗が閉じていれば図の有無で送信内容が1バイトも変わらない", async () => {
+      m.figures = false;
+      expect(JSON.stringify(await prepare(send))).toBe(
+        JSON.stringify(
+          await prepare({
+            ...send,
+            messages: send.messages.map(() => row()),
+          }),
+        ),
+      );
+      expect(m.closed).not.toHaveBeenCalled();
+    });
+    it("送信ごとに経路を選び、本文とキャッシュの両方で最後の図の公開部分だけを送る", async () => {
+      for (const provider of [
+        "openai",
+        "ollama",
+        "anthropic",
+        "openrouter",
+      ] as const) {
+        const current = { ...route, provider };
+        const result = await prepare({ ...send, route: current });
+        const payload = finalizeTurnPayload(
+          {
+            route: current,
+            system: {
+              fallback: result.prompt,
+              cacheSegments: result.cacheSegments,
+              volatileTail: result.volatileTail,
+            },
+            messages: send.messages.map(({ role, content }) => ({
+              role,
+              content,
+            })),
+          },
+          countTokens,
+        );
+        if (provider === "ollama") {
+          expect(result.prompt).not.toContain(heading);
+          continue;
+        }
+        const sent = JSON.stringify(payload.systemDelivery);
+        for (const text of [result.prompt, result.volatileTail!, sent]) {
+          expect(text.split(heading)).toHaveLength(2);
+          expect(text).toContain("航海士 (id: sailor)");
+          expect(text).not.toMatch(
+            /以前の題|図の注記|秘密の船長|白い船長|秘密の異名|旧名|closed-id|missing-id|scene-private/,
+          );
+        }
+        expect(result.injectionExposure?.unrecorded).toBe(true);
+      }
+      const entryIds = expect.arrayContaining([
+        "sailor",
+        "closed-id",
+        "scene-private",
+        "missing-id",
+      ]);
+      expect(m.closed).toHaveBeenCalledTimes(3);
+      expect(m.closed).toHaveBeenCalledWith({
+        projectId: "project-1",
+        entryIds,
+      });
+      expect(m.listCodexIdsHiddenFromAi).toHaveBeenCalledWith({
+        projectId: "project-1",
+        entryIds,
+        sceneId: scene.id,
+      });
+    });
+    it("通常送信は要約済みの行も含む控えを使い、図の分だけ L4 に計上する", async () => {
+      const history = captureFigureHistory("session", [
+        { ...row(figure), isSummarized: 1 },
+        { ...row(old), role: "user" },
+        { ...row(old), sessionId: "other" },
+      ]);
+      const input = { ...send, messages: [] };
+      const base = await prepare(input);
+      const result = await prepare(input, history);
+      const block = relationPathBlock(
+        `${heading}\n項目: 航海士 (id: sailor)、舵手 (作品に無い)`,
+      );
+      expect(result.prompt).toContain(block);
+      expect(result.volatileTail).toContain(block);
+      expect(result.cacheSegments).toEqual(base.cacheSegments);
+      expect(result.totalTokens).toBe(base.totalTokens + countTokens(block));
+      const l4 = (context: typeof base) =>
+        context.layers.find((row) => row.layer === "L4")!.used;
+      expect(l4(result)).toBe(l4(base) + countTokens(block));
+      expect(
+        (await prepare(input, { ...history, sessionId: "other" })).prompt,
+      ).toBe(base.prompt);
+    });
+    it("検索・Agent なし・Hermes・送信以外では図を読まない", async () => {
+      for (const patch of [
+        { privacy: "public-web" },
+        { mode: "chat" },
+        { agentToolsAvailable: false },
+        { route: { ...route, toolProtocol: "hermes" } },
+        { purpose: "preview" },
+      ] as const)
+        expect((await prepare({ ...send, ...patch })).prompt).not.toContain(
+          heading,
+        );
+      expect(m.closed).not.toHaveBeenCalled();
+    });
+    it("最後の図が壊れていれば前の図で代用しない。別の会話からも取らない", async () => {
+      for (const messages of [
+        [row(old, { ...figure, version: 2 })],
+        [{ ...row(figure), sessionId: "other" }],
+      ]) {
+        expect((await prepare({ ...send, messages })).prompt).not.toContain(
+          heading,
+        );
+      }
+      expect(m.closed).not.toHaveBeenCalled();
+    });
+    it.each(["[", "{}", '["白い船長",1]'])(
+      "除外項目の別名 %s を読めない時は添えない",
+      async (aliases) => {
+        m.entries.mockResolvedValue([
+          codex("closed-id", "秘密の船長", { contextMode: "hidden", aliases }),
+        ]);
+        expect((await prepare(send)).prompt).not.toContain(heading);
+        expect(m.closed).toHaveBeenCalledOnce();
+      },
+    );
+    it.each(["作品", "会話", "読取失敗"])(
+      "%s の変更や失敗では図だけを外す",
+      async (kind) => {
+        m.closed.mockImplementationOnce(async () => {
+          if (kind === "作品") {
+            publishCurrentProjectId("other");
+            publishCurrentProjectId("project-1");
+          } else if (kind === "会話") m.session = "other";
+          else throw new Error();
+          return new Set();
+        });
+        const result = await prepare(send);
+        expect(result.prompt).not.toContain(heading);
+        expect(result.prompt).toContain("航海");
+        expect(m.closed).toHaveBeenCalledOnce();
+      },
+    );
   });
 
   describe("関係の道の最終確認", () => {

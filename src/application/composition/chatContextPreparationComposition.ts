@@ -1,3 +1,7 @@
+import { CHAT_FIGURES_OPEN } from "@/../electron/shared/chatFigureAvailability";
+import { canShowFigure } from "@/../electron/shared/chatFigureTool";
+import { getProjectRevision } from "@/application/project/currentProjectAuthority";
+import { getSessionMutationTail } from "@/application/chat/chatSessionAuthority";
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import type {
   InjectionExposureEvidence,
@@ -1631,7 +1635,7 @@ function captureNonSceneContext(
   };
 }
 
-type CapturedPreparationSnapshot =
+type CapturedPreparationSnapshot = { figureSourceCurrent?: () => boolean } & (
   | {
       input: ChatContextPreparationSnapshotInput;
       authority: ChatContextPreparationAuthority;
@@ -1648,7 +1652,8 @@ type CapturedPreparationSnapshot =
       authority: ChatContextPreparationAuthority;
       kind: "non-scene";
       captured: CapturedNonSceneContext;
-    };
+    }
+);
 
 function capturePreparationSnapshot(
   input: ChatContextPreparationSnapshotInput,
@@ -1670,6 +1675,12 @@ function capturePreparationSnapshot(
             kind: "non-scene",
             captured: captureNonSceneContext(input),
           };
+  if (CHAT_FIGURES_OPEN && input.privacy === "private") {
+    const revision = getProjectRevision();
+    const session = getSessionMutationTail();
+    captured.figureSourceCurrent = () =>
+      revision === getProjectRevision() && session === getSessionMutationTail();
+  }
   return { value: captured };
 }
 
@@ -1936,25 +1947,75 @@ export const chatContextPreparationComposition: ChatContextPreparationPort = {
   capture: capturePreparationSnapshot,
   prepare(input, snapshot) {
     const captured = resolveCapturedSnapshot(input, snapshot);
-    if (input.purpose === "send" && input.relationPath) {
-      const { token, preparedId } = input.pathSend ?? {};
-      const state = useRelationPathAttachmentStore.getState();
-      // 受付済みでも、待機中に外した道や入れ替えた道には今回の印がない。
-      if (
-        preparedId !== input.relationPath.id ||
-        token !== state.preparationToken
-      )
-        return prepareCaptured(input, captured);
-      const web = captured.kind === "public-web";
-      if (!web && input.route?.transport !== "codex-app-server")
-        return prepareWithRelationPath(input, captured);
-      if (token !== undefined)
-        state.record(token, web ? "webSearch" : "codexTransport");
-    }
-    return prepareCaptured(input, captured);
+    if (
+      CHAT_FIGURES_OPEN &&
+      input.purpose === "send" &&
+      input.privacy === "private" &&
+      input.mode === "agent" &&
+      input.agentToolsAvailable &&
+      input.sessionId &&
+      (!snapshot || captured.input.figureHistory) &&
+      canShowFigure(input.route?.provider, input.route?.toolProtocol)
+    )
+      return prepareWithFigure(input, captured);
+    return prepareBase(input, captured);
   },
   isAuthorityCurrent,
 };
+
+async function prepareWithFigure(
+  input: ChatContextPreparationInput,
+  captured: CapturedPreparationSnapshot,
+) {
+  const current = captured.figureSourceCurrent;
+  if (!current?.()) return prepareBase(input, captured);
+  let attachment;
+  try {
+    const { prepareFigureAttachment } =
+      await import("@/features/chat/figure/prepareFigureAttachment");
+    attachment = await prepareFigureAttachment(
+      input,
+      captured.input.figureHistory,
+      current,
+    );
+  } catch {
+    // 図は任意の資料。確認できないときも通常の文脈を送る。
+  }
+  if (!attachment || !current()) return prepareBase(input, captured);
+  const budget = {
+    ...input.budget,
+    inputOverheadTokens:
+      (input.budget.inputOverheadTokens ?? 0) + attachment.tokens,
+  };
+  const prepared = await prepareBase({ ...input, budget }, captured);
+  try {
+    return attachment.insert(prepared);
+  } catch {
+    return prepared;
+  }
+}
+
+function prepareBase(
+  input: ChatContextPreparationInput,
+  captured: CapturedPreparationSnapshot,
+) {
+  if (input.purpose === "send" && input.relationPath) {
+    const { token, preparedId } = input.pathSend ?? {};
+    const state = useRelationPathAttachmentStore.getState();
+    // 受付済みでも、待機中に外した道や入れ替えた道には今回の印がない。
+    if (
+      preparedId !== input.relationPath.id ||
+      token !== state.preparationToken
+    )
+      return prepareCaptured(input, captured);
+    const web = captured.kind === "public-web";
+    if (!web && input.route?.transport !== "codex-app-server")
+      return prepareWithRelationPath(input, captured);
+    if (token !== undefined)
+      state.record(token, web ? "webSearch" : "codexTransport");
+  }
+  return prepareCaptured(input, captured);
+}
 
 function prepareCaptured(
   input: ChatContextPreparationInput,
