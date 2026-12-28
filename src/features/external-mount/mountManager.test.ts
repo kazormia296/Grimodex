@@ -2383,6 +2383,47 @@ describe("reload conflict queue", () => {
       expectDrafts(true);
     });
 
+    it.each([
+      { step: "再照合", writes: 0 },
+      { step: "外部書込み", writes: 1 },
+    ])("取消し後の$stepに失敗したら、予約を戻し下書きと競合を残す", async ({
+      step,
+      writes,
+    }) => {
+      expectDrafts(true);
+      const error = new Error(step);
+      const failAfterCancel = async () => {
+        expect(hasPendingWriteBack(key.id)).toBe(false);
+        throw error;
+      };
+      if (step === "再照合") {
+        mockReadExternalFile
+          .mockResolvedValueOnce("external\n")
+          .mockImplementationOnce(failAfterCancel);
+      } else {
+        mockWriteExternalFile.mockImplementationOnce(failAfterCancel);
+      }
+
+      await mockLoadSceneContent.withImplementation(
+        async () => pm("local\n"),
+        async () => {
+          await expect(resolveReloadConflict("reload")).rejects.toBe(error);
+        },
+      );
+      expect(mockReadExternalFile).toHaveBeenCalledTimes(2);
+      expect(mockWriteExternalFile).toHaveBeenCalledTimes(writes);
+      expect(mockSaveSceneContent).not.toHaveBeenCalled();
+      expect(useExternalRootStore.getState().conflicts).toEqual([
+        conflictFor("external\n"),
+      ]);
+      expect.soft(hasPendingWriteBack(key.id)).toBe(true);
+      expect.soft(hasRetainedRecoveryDraftForDocument(key)).toBe(true);
+      expect.soft(hasPendingOrFailedAutoSaveForDocument(key)).toBe(true);
+      expect
+        .soft(useEditorSessionStore.getState().isDocumentDirty(key))
+        .toBe(true);
+    });
+
     it("外が表示内容と同じなら、照合後に下書きを捨てて file と DB に反映する", async () => {
       mockReadExternalFile.mockImplementationOnce(async () => {
         expectDrafts(true);
