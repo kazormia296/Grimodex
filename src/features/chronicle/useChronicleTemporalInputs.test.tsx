@@ -6,9 +6,13 @@ import type { ChronicleScope } from "./chronicleScope";
 
 const mocks = vi.hoisted(() => ({
   isElectron: vi.fn(() => true),
+  invoke: vi.fn(),
   read: vi.fn(),
 }));
-vi.mock("@/lib/tauri", () => ({ isElectron: mocks.isElectron }));
+vi.mock("@/lib/tauri", () => ({
+  isElectron: mocks.isElectron,
+  invoke: mocks.invoke,
+}));
 vi.mock("@/lib/chronicleTemporalInputs", () => ({
   readChronicleTemporalInputs: mocks.read,
 }));
@@ -21,6 +25,13 @@ const scope: ChronicleScope = {
   projectId: "project",
 };
 const inputs = { projectId: "project", scenes: [], events: [], calendar: null };
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((resolvePromise) => {
+    resolve = resolvePromise;
+  });
+  return { promise, resolve };
+}
 const relation: EventRelationRow = { causeId: "cause", effectId: "effect" };
 const event = (version: number): EventRow => ({
   id: "event",
@@ -61,8 +72,8 @@ describe("useChronicleTemporalInputs", () => {
     await waitFor(() => expect(result.current.inputs).toBe(inputs));
     expect(result.current.relations).toEqual([relation]);
     unmount();
-    expect(mocks.read).toHaveBeenCalledExactlyOnceWith("/workspace", "project");
     expect(mocks.read.mock.calls).toEqual([["/workspace", "project"]]);
+    expect(mocks.invoke.mock.calls).toEqual([]);
   });
 
   it("reads again when the event list version changes", async () => {
@@ -79,6 +90,64 @@ describe("useChronicleTemporalInputs", () => {
       ["/workspace", "project"],
       ["/workspace", "project"],
     ]);
+  });
+
+  it("ignores an older read that resolves after the latest event version", async () => {
+    const oldRead = deferred<typeof inputs>();
+    const middleRead = deferred<typeof inputs>();
+    const latestInputs = { ...inputs, projectId: "latest" };
+    const latestRead = deferred<typeof inputs>();
+    mocks.read
+      .mockImplementationOnce(() => oldRead.promise)
+      .mockImplementationOnce(() => middleRead.promise)
+      .mockImplementationOnce(() => latestRead.promise);
+
+    const { result, rerender } = renderHook(
+      ({ version }) =>
+        useChronicleTemporalInputs(scope, true, [event(version)], [relation]),
+      { initialProps: { version: 1 } },
+    );
+    await waitFor(() => expect(mocks.read).toHaveBeenCalledTimes(1));
+    rerender({ version: 2 });
+    await waitFor(() => expect(mocks.read).toHaveBeenCalledTimes(2));
+    rerender({ version: 3 });
+    await waitFor(() => expect(mocks.read).toHaveBeenCalledTimes(3));
+
+    await act(async () => latestRead.resolve(latestInputs));
+    expect(result.current.inputs).toBe(latestInputs);
+    await act(async () => oldRead.resolve(inputs));
+    expect(result.current.inputs).toBe(latestInputs);
+  });
+
+  it("does not read when disabled and returns null", () => {
+    const { result } = renderHook(() =>
+      useChronicleTemporalInputs(scope, false, [event(1)], []),
+    );
+    expect(mocks.read).not.toHaveBeenCalled();
+    expect(result.current.inputs).toBeNull();
+  });
+
+  it("does not read without a scope", () => {
+    const { result } = renderHook(() =>
+      useChronicleTemporalInputs(null, true, [event(1)], []),
+    );
+    expect(mocks.read).not.toHaveBeenCalled();
+    expect(result.current.inputs).toBeNull();
+  });
+
+  it("reports a read error and clears the result for the changed event version", async () => {
+    const { result, rerender } = renderHook(
+      ({ version }) =>
+        useChronicleTemporalInputs(scope, true, [event(version)], []),
+      { initialProps: { version: 1 } },
+    );
+    await waitFor(() => expect(result.current.inputs).toBe(inputs));
+    mocks.read.mockRejectedValueOnce(new Error("temporal read failed"));
+    rerender({ version: 2 });
+    await waitFor(() =>
+      expect(result.current.error?.message).toBe("temporal read failed"),
+    );
+    expect(result.current.inputs).toBeNull();
   });
 
   it("does not invoke the native read in the browser mock", () => {

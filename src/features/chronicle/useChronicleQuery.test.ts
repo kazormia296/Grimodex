@@ -10,7 +10,15 @@ const apiMocks = vi.hoisted(() => ({
   listEventRelations: vi.fn(),
   listEventParticipantsForProject: vi.fn(),
 }));
+const temporalMocks = vi.hoisted(() => ({
+  isElectron: vi.fn(() => true),
+  read: vi.fn(),
+}));
 vi.mock("./api", () => apiMocks);
+vi.mock("@/lib/tauri", () => ({ isElectron: temporalMocks.isElectron }));
+vi.mock("@/lib/chronicleTemporalInputs", () => ({
+  readChronicleTemporalInputs: temporalMocks.read,
+}));
 
 import { useChronicleQuery } from "./useChronicleQuery";
 
@@ -80,6 +88,13 @@ beforeEach(() => {
   apiMocks.listSceneEvents.mockResolvedValue([]);
   apiMocks.listEventRelations.mockResolvedValue([]);
   apiMocks.listEventParticipantsForProject.mockResolvedValue([]);
+  temporalMocks.isElectron.mockReturnValue(true);
+  temporalMocks.read.mockResolvedValue({
+    projectId: "project",
+    scenes: [],
+    events: [],
+    calendar: null,
+  });
 });
 
 describe("useChronicleQuery", () => {
@@ -321,6 +336,43 @@ describe("useChronicleQuery", () => {
     expect(result.current.events[0]?.id).toBe("recovered");
     expect(result.current.error).toBeNull();
     expect(result.current.isSnapshotFresh).toBe(true);
+  });
+
+  it("returns temporal data only after an enabled query has a fresh snapshot", async () => {
+    let enabled = false;
+    let revisionCounter = 0;
+    const { result, rerender } = renderHook(() =>
+      useChronicleQuery({
+        scope: scope("/workspace", 1),
+        enabled,
+        reloadKey: 0,
+        revisionCounter,
+      }),
+    );
+    expect(temporalMocks.read).not.toHaveBeenCalled();
+    expect(result.current.temporal.inputs).toBeNull();
+    const temporalInputs = {
+      projectId: "project",
+      scenes: [],
+      events: [],
+      calendar: null,
+    };
+    temporalMocks.read.mockResolvedValue(temporalInputs);
+
+    enabled = true;
+    rerender();
+    await waitFor(() => expect(result.current.isSnapshotFresh).toBe(true));
+    await waitFor(() => expect(temporalMocks.read).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(result.current.temporal.inputs).toBe(temporalInputs),
+    );
+
+    revisionCounter = 1;
+    rerender();
+    expect(result.current.isSnapshotFresh).toBe(false);
+    expect(temporalMocks.read).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(result.current.isSnapshotFresh).toBe(true));
+    await waitFor(() => expect(temporalMocks.read).toHaveBeenCalledTimes(2));
   });
 
   it("announces scope changes and the first complete load once per exact scope", async () => {
