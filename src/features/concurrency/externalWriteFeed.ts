@@ -321,18 +321,12 @@ async function fanOut(
   const projectors = getExternalWriteProjectors();
   const domains = new Set(events.map((e) => e.domain));
   const bulkTargets = new Map<ChangeEventRow, ChronicleBulkChangeTargets>();
-  // AI 計画の取消しの affectedIds には削除以外も含むので、購読側の判定前に木を読み直す。
-  let reloadTree = domains.has("grid");
   for (const event of events) {
     const targets = parseChronicleBulkChangeTargets(event);
     if (targets) bulkTargets.set(event, targets);
-    reloadTree ||=
-      !!targets?.sceneIds.size ||
-      (event.domain === "tree" &&
-        ["tree.node.delete", "tree.aiPlanUndo"].includes(event.opType));
   }
   if (
-    reloadTree ||
+    domains.has("grid") ||
     domains.has("tree") ||
     [...bulkTargets.values()].some((targets) => targets.sceneIds.size > 0)
   ) {
