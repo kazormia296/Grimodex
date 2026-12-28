@@ -292,6 +292,26 @@ describe("deleteTreeSubtree restore snapshots (DR-UND-1)", () => {
     );
   });
 
+  it("単独の場面を削除したときの本文と未配置ビートの控えを確認する", async () => {
+    const testPorts = ports([node("scene", null)]);
+    testPorts.loadRestoreSnapshot = async () => snapshot("本文");
+    const warn = vi.spyOn(debugLog, "warn").mockImplementation(() => {});
+    try {
+      await deleteTreeSubtree("scene", testPorts);
+
+      expect(testPorts.captureTrash).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ content: "本文", beats: "[]" }),
+      );
+      expect(warn).toHaveBeenCalledWith(
+        "tree",
+        expect.stringMatching(/beat/i),
+        expect.stringContaining("scene"),
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("章の削除では読めた場面ごとの値と代替の本文を控えて復元する", async () => {
     const testPorts = ports([
       node("folder", null, "folder"),
