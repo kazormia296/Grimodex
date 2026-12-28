@@ -897,13 +897,14 @@ test("wrong-project abortはregistryを汚染せずmulti runが2scene完走す�
 });
 
 test("abortPostEffectRun はmultiとregistryを共有し、abort勝利時はcancelled+errorを維持する", async () => {
-  const requestSeen = deferred();
+  // 同時数（4）いっぱいまで送信を始めてから中断する。中断の後に始まる呼びは 0 件。
+  const fourSeen = deferred();
   const releaseResponse = deferred();
   let requestCount = 0;
   const { server, baseUrl } = await startMockServer(async (req, res) => {
     requestCount += 1;
     await readBody(req);
-    requestSeen.resolve();
+    if (requestCount === 4) fourSeen.resolve();
     await releaseResponse.promise;
     writeReviewResponse(res, `-${requestCount}`);
   });
@@ -911,13 +912,13 @@ test("abortPostEffectRun はmultiとregistryを共有し、abort勝利時はcanc
   try {
     const { backend, events, workspace } = makeBackend();
     await backend.openWorkspace(workspace);
-    await insertScene(backend, "pe-abort-1");
-    await insertScene(backend, "pe-abort-2");
+    const sceneIds = [1, 2, 3, 4, 5, 6].map((n) => `pe-abort-${n}`);
+    for (const sceneId of sceneIds) await insertScene(backend, sceneId);
 
     const started = JSON.parse(
       await withTimeout(
         backend.startPostEffectRunMulti(
-          scopedArgs(multiArgs(["pe-abort-1", "pe-abort-2"]), workspace),
+          scopedArgs(multiArgs(sceneIds), workspace),
           aiSettings(baseUrl),
           null,
           null,
@@ -927,7 +928,7 @@ test("abortPostEffectRun はmultiとregistryを共有し、abort勝利時はcanc
       ),
     );
     assert.equal(started.from_cache, false);
-    await withTimeout(requestSeen.promise, "abort first HTTP request");
+    await withTimeout(fourSeen.promise, "abort four in-flight HTTP requests", 2000);
 
     await backend.abortPostEffectRun(started.run_id, "default-project");
     releaseResponse.resolve();
@@ -937,7 +938,8 @@ test("abortPostEffectRun はmultiとregistryを共有し、abort勝利時はcanc
       started.run_id,
     );
     assert.match(error.error, /中断されました/);
-    assert.equal(requestCount, 1, "abort後は次sceneのAIを呼ばない");
+    // 6 件のうち、中断の前に始まった 4 件だけが送られている。中断の後の新しい呼びは 0 件。
+    assert.equal(requestCount, 4, "abort後は次sceneのAIを呼ばない");
 
     const [run] = await rows(
       backend,
