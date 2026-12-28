@@ -39,6 +39,7 @@ import {
   externalDocumentStateKey,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
+import { holdConflict } from "@/features/concurrency/keepConflictHold";
 import {
   captureMutationAuthority,
   isCurrentMutationAuthority,
@@ -55,6 +56,7 @@ import {
 import { watchOpenedTabs } from "@/features/editor/centerOpenSaveFailure";
 import { keepMineInStandaloneEditor } from "@/features/editor/standaloneKeepMine";
 import { debugLog, errorDetail } from "@/lib/debugLog";
+import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
 import { toast } from "sonner";
 import type { ChronicleWriteOptions } from "@/application/chronicle/chronicleCommands";
 
@@ -390,6 +392,7 @@ export function ChronicleDetailField({
       getCurrentProjectId(),
       getCurrentProjectId,
     );
+    const held = holdConflict(documentKey);
     const generation = editGenerationRef.current;
     const compositionGeneration = compositionGenerationRef.current;
     const titleActivity = readTitleActivity?.();
@@ -454,12 +457,22 @@ export function ChronicleDetailField({
           .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
       }
     }
-    // 本文は中央が持つ。中央に版を取り直させて保存させる。
-    if (bodyBlockedRef.current) await keepMineInStandaloneEditor(documentKey);
+    try {
+      held.assertCurrent();
+      // 本文は中央が持つ。中央に版を取り直させて保存させる。
+      if (bodyBlockedRef.current) await keepMineInStandaloneEditor(documentKey);
+    } catch (error) {
+      assertCurrentOwner();
+      // 照合の間に中央の帯で解決されていれば、再開の合図はもう来ない。
+      // 中央の保持が取りやめた時も、帯が残るなら自動保存は止めたままにする。
+      if (hasExternalEditConflictForStateKey(documentStateKey)) pause();
+      throw error;
+    }
   }, [
     assertUntouchedSince,
     cancel,
     documentKey,
+    documentStateKey,
     event.id,
     flush,
     onResolveExternalVersion,

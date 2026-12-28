@@ -11,6 +11,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { events } from "@/db/schema";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { KeepInterruptedError } from "@/features/concurrency/keepConflictHold";
+import { claimCenterBody } from "@/features/editor/centerBodyClaims";
+import { registerStandaloneKeepMine } from "@/features/editor/standaloneKeepMine";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useProjectStore } from "@/features/project/projectStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
@@ -386,5 +389,64 @@ describe("出来事の詳細欄の外部編集の衝突", () => {
     await advance(4000);
     expect(update).toHaveBeenCalledTimes(1);
     expect(conflict()).toBeInTheDocument();
+  });
+});
+
+describe("帯の保持の途中に届く 2 件目（出来事）", () => {
+  const documentKey = { kind: "chronicle-event", id: EVENT_ID } as const;
+  const push = () =>
+    useExternalWriteStore.getState().pushConflict({
+      documentKey,
+      sceneId: EVENT_ID,
+      domain: "event",
+      opType: "event.update",
+      entityId: EVENT_ID,
+    });
+  const keep = () =>
+    act(async () => {
+      fireEvent.click(screen.getByTestId("external-edit-keep"));
+    });
+  it("中央の保持が取りやめられた時は、帯を残して自動保存を止める", async () => {
+    const { update } = await open();
+    fireEvent.click(screen.getByTestId("edit-body"));
+    const claim = claimCenterBody("chronicle-event", EVENT_ID);
+    await act(async () => claim.takeOver());
+    act(() => push());
+    const center = vi.fn(async () => {
+      throw new KeepInterruptedError("center cancelled");
+    });
+    const unregister = registerStandaloneKeepMine(documentKey, center);
+    try {
+      await keep();
+      expect(center).toHaveBeenCalledTimes(1);
+      expect(conflict()).toBeInTheDocument();
+      await act(async () => claim.release());
+      update.mockClear();
+      fireEvent.click(screen.getByTestId("edit-body"));
+      await advance(6000);
+      expect(update).not.toHaveBeenCalled();
+    } finally {
+      unregister();
+      await act(async () => claim.release());
+    }
+  });
+
+  it("保存の書込みの後に 2 件目が届いたら、保持を取りやめて帯を残し、次の打鍵で書かない", async () => {
+    const { update } = await open();
+    fireEvent.click(screen.getByTestId("edit-body"));
+    act(() => push());
+    const write = update.getMockImplementation()!;
+    update.mockImplementationOnce(async (payload) => {
+      const result = await write(payload);
+      push();
+      return result;
+    });
+    await keep();
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(conflict()).toBeInTheDocument();
+    update.mockClear();
+    fireEvent.click(screen.getByTestId("edit-body"));
+    await advance(6000);
+    expect(update).not.toHaveBeenCalled();
   });
 });

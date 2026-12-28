@@ -74,11 +74,13 @@ export const useExternalWriteStore = create<ExternalWriteState>((set, get) => ({
     const replace =
       conflicts[index]?.opType === RETIRED_SAVE_OP_TYPE &&
       conflict.opType !== RETIRED_SAVE_OP_TYPE;
-    if (index !== -1 && !replace) return;
-    const next = [...conflicts];
-    if (replace) next[index] = conflict;
-    else next.push(conflict);
-    set({ conflicts: next });
+    if (index === -1 || replace) {
+      const next = [...conflicts];
+      if (replace) next[index] = conflict;
+      else next.push(conflict);
+      set({ conflicts: next });
+    }
+    // 捨てる 2 件目でも登録は替える。「保持」の途中に届いたことを見分ける。
     registerExternalEditConflict(key, {
       documentId: conflict.documentKey?.id ?? conflict.sceneId,
       documentKind: conflict.documentKey?.kind ?? null,

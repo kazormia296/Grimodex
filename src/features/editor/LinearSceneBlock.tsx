@@ -72,6 +72,7 @@ import {
   externalDocumentStateKey,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
+import { holdConflict } from "@/features/concurrency/keepConflictHold";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import { isGridBeatMutationRunning } from "@/features/editor/beat/gridBeatMutationQueue";
@@ -614,10 +615,20 @@ function MountedSceneBlock({
     else resume();
   }, [hasExternalConflict, pause, resume]);
 
+  // この場面の購読（mount）ごとの印。画面を外れると後始末で替わる。
+  const mountTokenRef = useRef<object | null>(null);
   const handleKeepExternalEdit = useCallback(async () => {
-    sceneVersionRef.current = await getSceneVersion(sceneId);
+    const token = mountTokenRef.current;
+    const held = holdConflict(documentKey);
+    const version = await getSceneVersion(sceneId);
+    await held.confirmRead();
+    // 待つ間に画面を外れていたら、書かずに取りやめる。帯は外さず残す。
+    if (mountTokenRef.current !== token) {
+      throw new AlreadyNotifiedSaveError("scene left while being kept");
+    }
+    sceneVersionRef.current = version;
     schedule("keep");
-  }, [schedule, sceneId]);
+  }, [documentKey, schedule, sceneId]);
 
   const handleReloadExternalEdit = useCallback(() => {
     cancel();
@@ -1079,8 +1090,11 @@ function MountedSceneBlock({
   // unmount flush (useAutoSave cleanup) が保存を引き受けるため、残った
   // dirty フラグは「閉じたエディタの幽霊 dirty」になる。
   useEffect(() => {
+    const token = {};
+    mountTokenRef.current = token;
     const instanceId = editorInstanceIdRef.current;
     return () => {
+      if (mountTokenRef.current === token) mountTokenRef.current = null;
       isDirtyRef.current = false;
       useEditorSessionStore
         .getState()
