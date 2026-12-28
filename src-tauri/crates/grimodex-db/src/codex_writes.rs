@@ -737,11 +737,12 @@ pub(crate) fn append_target_events(
             Detail(id) => ("codex", "detail.value.upsert", "detail", id),
             Relation(id) => ("codex", "relation.update", "relation", id),
             SceneBody(id) => ("editor", "scene.content_update", "tree_batch", id),
-            Node(id) => ("grid", "tree.node.patch", "tree_node", id),
+            Node(id) => ("tree", "tree.node.patch", "tree_node", id),
         };
         events.push(AppendChangeEvent {
             event_uid: uuid::Uuid::new_v4().to_string(),
-            scene_id: matches!(target, SceneBody(_)).then(|| id.clone()),
+            // 改名の題・概要も canonical_scene_snapshot で場面と確認済み。
+            scene_id: matches!(target, SceneBody(_) | Node(_)).then(|| id.clone()),
             domain: domain.into(),
             op_type: op.into(),
             entity_type: Some(entity.into()),
@@ -757,30 +758,23 @@ pub(crate) fn append_target_events(
 fn detail_write_targets(
     conn: &Connection,
     payload: &AgentCodexMutationPayload,
-    before: Option<&Value>,
 ) -> anyhow::Result<Vec<CodexWriteTarget>> {
     match payload.operation.as_str() {
         "detail.value.upsert" => Ok(vec![CodexWriteTarget::Entry(required_string(
             &payload.fields,
             "entryId",
         )?)]),
-        "detail.definition.create" | "detail.definition.update" | "detail.definition.delete" => {
-            // 詳細欄は種類ごとに表示する。種類を変えた項目に残る値も削除前に拾う。
-            let type_slug = match before {
-                Some(definition) => definition.get("typeSlug"),
-                None => payload.fields.get("typeSlug"),
-            }
-            .and_then(Value::as_str);
+        "detail.definition.update" | "detail.definition.delete" => {
+            // 定義の作成は一覧の再読だけで足りる。削除前に値の持ち主を拾う。
             let mut stmt = conn.prepare(
-                "SELECT id FROM codex_entries WHERE project_id = ?1
-                    AND (type = ?2 OR id IN (SELECT entry_id FROM codex_detail_values WHERE definition_id = ?3))
-                  ORDER BY id",
+                "SELECT e.id FROM codex_detail_values v
+                   JOIN codex_entries e ON e.id = v.entry_id
+                  WHERE e.project_id = ?1 AND v.definition_id = ?2 ORDER BY e.id",
             )?;
             let definition_id = required_string(&payload.fields, "definitionId")?;
-            let rows = stmt.query_map(
-                params![payload.project_id, type_slug, definition_id],
-                |row| Ok(CodexWriteTarget::Entry(row.get(0)?)),
-            )?;
+            let rows = stmt.query_map(params![payload.project_id, definition_id], |row| {
+                Ok(CodexWriteTarget::Entry(row.get(0)?))
+            })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         }
         _ => Ok(Vec::new()),
@@ -947,7 +941,7 @@ where
             }
             let mut target = codex_feed_target(&payload, operation)?;
             let before = codex_feed_snapshot(conn, &payload, operation)?;
-            let mut targets = detail_write_targets(conn, &payload, before.as_ref())?;
+            let mut targets = detail_write_targets(conn, &payload)?;
             // 詳細定義の削除は、その定義の値を持つ phase の値を cascade で消す。
             // phase の台帳の after は値を含むので、変わった phase の事象を同じ transaction に残す。
             let phase_cascade = if operation == "detail.definition.delete" {
@@ -4661,7 +4655,22 @@ mod tests {
     }
 
     #[test]
-    fn detail_definition_notifies_its_entry_type_and_only_cascaded_phases() {
+    fn detail_definition_create_needs_no_entry_notifications() {
+        let db = test_db();
+        agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "detail.definition.create",
+                json!({"definitionId":"d3", "typeSlug":"person", "name":"Private"}),
+            ),
+        )
+        .expect("create definition");
+        assert!(detail_notifications(&db).is_empty());
+    }
+
+    #[test]
+    fn detail_definition_notifies_only_value_owners_and_cascaded_phases() {
         let db = test_db();
         db.with_conn(|conn| {
             conn.execute_batch(
@@ -4672,31 +4681,18 @@ mod tests {
             Ok(())
         })
         .expect("seed entries");
-        for (operation, fields) in [
-            (
-                "detail.definition.create",
-                json!({"definitionId":"d3", "typeSlug":"person", "name":"Private"}),
-            ),
-            (
-                "detail.definition.update",
-                json!({"definitionId":"d3", "baseVersion":0, "name":"Changed"}),
-            ),
-        ] {
-            agent_codex_mutate_impl(&db, mutation("p1", operation, fields))
-                .expect("write definition");
-        }
         for id in ["b", "a"] {
             create_phase(
                 &db,
                 id,
-                json!({"detailOverrides":[{"definitionId":"d3", "value":"Private"}]}),
+                json!({"detailOverrides":[{"definitionId":"d1", "value":"Private"}]}),
             );
         }
         create_phase(&db, "untouched", json!({}));
         db.with_conn(|conn| {
             conn.execute_batch(
                 "INSERT INTO codex_detail_values (id, entry_id, definition_id, value)
-                   VALUES ('v1', 'e1', 'd3', 'Private'), ('v3', 'e3', 'd3', 'Private');",
+                   VALUES ('v1', 'e1', 'd1', 'Private'), ('v4', 'e4', 'd1', 'Private');",
             )?;
             Ok(())
         })
@@ -4705,24 +4701,32 @@ mod tests {
             &db,
             mutation(
                 "p1",
+                "detail.definition.update",
+                json!({"definitionId":"d1", "baseVersion":0, "name":"Changed"}),
+            ),
+        )
+        .expect("update definition");
+        let updated = detail_notifications(&db);
+        agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
                 "detail.definition.delete",
-                json!({"definitionId":"d3"}),
+                json!({"definitionId":"d1"}),
             ),
         )
         .expect("delete definition");
+        let all = detail_notifications(&db);
         assert_eq!(
-            detail_notifications(&db),
+            &all[updated.len()..],
             [
                 "entry.update:codex_entry:e1",
-                "entry.update:codex_entry:e3",
-                "entry.update:codex_entry:e1",
-                "entry.update:codex_entry:e3",
-                "entry.update:codex_entry:e1",
-                "entry.update:codex_entry:e3",
+                "entry.update:codex_entry:e4",
                 "phase.update:phase:a",
                 "phase.update:phase:b",
             ]
         );
+        assert_eq!(updated, &all[updated.len()..updated.len() + 2]);
     }
 
     #[test]

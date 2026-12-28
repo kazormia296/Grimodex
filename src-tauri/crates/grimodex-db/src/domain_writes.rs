@@ -1345,7 +1345,7 @@ pub fn apply_codex_rename(
             let CodexRenameApplyOutcome {
                 versions,
                 feed_events,
-                mut targets,
+                targets,
             } = apply_codex_rename_updates_in_tx(
                 conn,
                 &payload.project_id,
@@ -1428,8 +1428,6 @@ pub fn apply_codex_rename(
                 payload.timestamp,
                 &codex_rename_body_snapshot_targets(&payload.updates),
             )?;
-            // 改名元の項目には既存の行がある。取消しの先頭 ID は項目の宛先ではない。
-            targets.retain(|target| !matches!(target, CodexWriteTarget::Entry(id) if id == &payload.entry_id));
             append_target_events(conn, &payload.project_id, &payload.session_id, payload.timestamp, &targets)?;
             let response = json!({
                 "entityId": payload.entry_id,
@@ -9504,7 +9502,7 @@ mod tests {
             )?;
             let rows = stmt.query_map([session], |row| {
                 let scene: Option<String> = row.get(1)?;
-                if row.get::<_, String>(3)? == "editor" {
+                if matches!(row.get::<_, String>(3)?.as_str(), "editor" | "tree") {
                     assert_eq!(scene, Some(row.get(2)?));
                 }
                 assert_eq!(row.get::<_, String>(4)?, "{}");
@@ -9577,7 +9575,7 @@ mod tests {
                 "codex:entry.update:codex_entry:c1",
                 "codex:relation.update:relation:relation-p1",
                 "editor:scene.content_update:tree_batch:moved",
-                "grid:tree.node.patch:tree_node:moved",
+                "tree:tree.node.patch:tree_node:moved",
             ]
         );
 
@@ -9800,7 +9798,7 @@ mod tests {
         .expect("redo rename");
         assert_eq!(
             rename_notifications(&db, "rename-session"),
-            ["grid:tree.node.patch:tree_node:moved"; 3]
+            ["tree:tree.node.patch:tree_node:moved"; 3]
         );
 
         db.with_conn(|conn| {
@@ -9858,7 +9856,6 @@ mod tests {
                 "UPDATE codex_entries SET content = ?1 WHERE id = 'c1'",
                 [codex_before],
             )?;
-            conn.execute("INSERT INTO codex_entries (id, project_id, type, name) VALUES ('source', 'p1', 'character', 'Source')", [])?;
             Ok(())
         })
         .expect("seed rename body states");
@@ -9890,7 +9887,7 @@ mod tests {
             project_id: "p1".to_string(),
             session_id: "rename-body-session".to_string(),
             surface: Some("rename-test".to_string()),
-            entry_id: "source".to_string(),
+            entry_id: "c1".to_string(),
             updated_at: "2026-08-13T00:00:01Z".to_string(),
             updates: updates(scene_after, codex_after, 0),
             event_summary: "{}".to_string(),
@@ -9967,7 +9964,7 @@ mod tests {
                 project_id: "p1".to_string(),
                 session_id: "rename-body-session".to_string(),
                 surface: Some("rename-test".to_string()),
-                entry_id: "source".to_string(),
+                entry_id: "c1".to_string(),
                 updated_at: "2026-08-13T00:00:03Z".to_string(),
                 updates: updates(scene_after, codex_after, 2),
                 event_summary: "{}".to_string(),

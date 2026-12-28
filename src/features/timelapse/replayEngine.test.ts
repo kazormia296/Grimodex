@@ -70,6 +70,7 @@ describe("replayEditorSteps", () => {
     ["codex", "detail.value.upsert"],
     ["codex", "relation.update"],
     ["grid", "tree.node.patch"],
+    ["tree", "tree.node.patch"],
   ])("%s の %s 通知は置換後の本文と次の編集を変えない", (domain, opType) => {
     const { captured, finalJson } = captureInserts("<p>new</p>", ["!"]);
     const editor = makeEditor("<p>old</p>");
