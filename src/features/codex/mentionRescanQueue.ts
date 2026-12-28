@@ -5,7 +5,10 @@ import { eq, and, inArray, type SQL } from "drizzle-orm";
 import { upsertSceneBodyMentions } from "@/features/editor/beat/bodyMentionApi";
 import { listCodexMatchTargets } from "./codexMatchTargets";
 import type { CodexMatchTarget } from "./codexMatcher";
-import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  getCurrentProjectId,
+  subscribeCurrentProjectChange,
+} from "@/application/project/currentProjectAuthority";
 import {
   canScheduleQuiescenceMutation,
   isQuiescenceLeaseActive,
@@ -19,7 +22,7 @@ import {
 } from "@/lib/quiescenceProviders";
 import {
   getCurrentWorkspaceIdentity,
-  isCurrentWorkspaceIdentity,
+  isSameWorkspaceIdentity,
   subscribeCurrentWorkspaceIdentity,
   type WorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
@@ -40,11 +43,8 @@ interface RescanState {
   total: number;
 }
 
-export const useRescanStore = create<RescanState>()(() => ({
-  isRunning: false,
-  progress: 0,
-  total: 0,
-}));
+const idle: RescanState = { isRunning: false, progress: 0, total: 0 };
+export const useRescanStore = create<RescanState>()(() => idle);
 
 // ---------------------------------------------------------------------------
 // Internal serial queue — prevents concurrent runs
@@ -79,17 +79,11 @@ const CANCELLED_ATTEMPTS = 3;
 // 照合の間に保存が続く場面を、続けてやり直す回数。
 const SCENE_ATTEMPTS = 3;
 
-function isSameWorkspace(workspace: WorkspaceIdentity | null): boolean {
-  return workspace === null
-    ? getCurrentWorkspaceIdentity() === null
-    : isCurrentWorkspaceIdentity(workspace);
-}
-
 export function stillOwnsRescan(owner: RescanOwner): boolean {
   return (
     !owner.signal.aborted &&
     owner.projectId === getCurrentProjectId() &&
-    isSameWorkspace(owner.workspace)
+    isSameWorkspaceIdentity(owner.workspace)
   );
 }
 
@@ -121,6 +115,8 @@ export function runRescanStep<T>(work: () => Promise<T>): Promise<T> {
 export function startOwnedRescan(
   projectId: string,
   work: (owner: RescanOwner) => Promise<void>,
+  previous?: Promise<void>,
+  finish?: (owner: RescanOwner) => void,
   signal?: AbortSignal,
 ) {
   const controller = new AbortController();
@@ -137,16 +133,22 @@ export function startOwnedRescan(
   const unsubscribeWorkspace = subscribeCurrentWorkspaceIdentity(() => {
     if (!stillOwnsRescan(owner)) abort();
   });
+  // 待ち中に別作品へ移って戻っても、古い予約を再開しない。
+  const unsubscribeProject = subscribeCurrentProjectChange(abort);
   controllers.add(controller);
   if (signal?.aborted || isQuiescenceLeaseActive("window-close")) abort();
   signal?.addEventListener("abort", abort, { once: true });
-  const promise = Promise.resolve()
+  // 先行の後始末まで待つ。失敗した分は次の補いに任せる。
+  const promise = Promise.resolve(previous)
     .then(() => work(owner))
+    .catch(() => {})
     .finally(() => {
+      unsubscribeProject();
       unsubscribeLease();
       unsubscribeWorkspace();
       signal?.removeEventListener("abort", abort);
       controllers.delete(controller);
+      finish?.(owner);
     });
   return { owner, controller, promise };
 }
@@ -270,17 +272,10 @@ async function runRescan(owner: RescanOwner, forEntryId: string | null) {
   // For a partial rescan we still pass all entries to the matcher (changing
   // one entry's pattern can affect other entries' matches via Aho-Corasick).
   // We limit the *scene* set for performance only when a single entry changed.
-  const entries = await withRescanAdmission(owner, () =>
+  const allEntries = await withRescanAdmission(owner, () =>
     listCodexMatchTargets(owner.projectId),
   );
-  if (!entries) return;
-  const allEntries: CodexMatchTarget[] = entries.map((entry) => ({
-    id: entry.id,
-    name: entry.name,
-    type: entry.type,
-    aliases: entry.aliases ?? undefined,
-    excludedAliases: entry.excludedAliases ?? undefined,
-  }));
+  if (!allEntries) return;
   const sceneIds = await loadRescanScenes(owner, forEntryId);
   if (!sceneIds || !stillOwnsRescan(owner)) return;
   useRescanStore.setState({
@@ -361,31 +356,22 @@ export function enqueueRescan(
   if (projectId !== getCurrentProjectId()) return Promise.resolve();
 
   const previous = running;
-  if (
-    previous &&
-    !previous.owner.signal.aborted &&
-    previous.owner.projectId === projectId &&
-    isSameWorkspace(previous.owner.workspace)
-  ) {
-    return previous.promise;
-  }
+  if (previous && stillOwnsRescan(previous.owner)) return previous.promise;
 
   previous?.controller.abort();
   explicitGeneration += 1;
-  const run = startOwnedRescan(projectId, async (owner) => {
-    await previous?.promise;
-    await runRescan(owner, forEntryId);
-  });
-  const promise = run.promise
-    .catch(() => {})
-    .finally(() => {
-      if (running?.promise === promise) {
+  running = startOwnedRescan(
+    projectId,
+    (owner) => runRescan(owner, forEntryId),
+    previous?.promise,
+    (owner) => {
+      if (running?.owner === owner) {
         running = null;
-        useRescanStore.setState({ isRunning: false, progress: 0, total: 0 });
+        useRescanStore.setState(idle);
       }
-    });
-  running = { ...run, promise };
-  return promise;
+    },
+  );
+  return running.promise;
 }
 
 export function explicitRescanState() {

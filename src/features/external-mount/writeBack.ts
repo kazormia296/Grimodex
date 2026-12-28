@@ -2,7 +2,10 @@ import { getNode, updateNode } from "@/features/tree/api";
 import { parseSourceUri } from "./sourceUri";
 import { pmJsonToMarkdown } from "./markdownBridge";
 import * as mountApi from "./api";
-import { rememberDiskContent } from "./diskContentBaseline";
+import {
+  isCurrentDiskContent,
+  rememberDiskContent,
+} from "./diskContentBaseline";
 import { hasReloadConflict, useExternalRootStore } from "./externalRootStore";
 import { scheduleSceneIndex } from "@/features/semantic-search/scheduler";
 import {
@@ -96,16 +99,32 @@ async function flushWriteBack(
   if (!parsed) return;
   // 保管中の場面は書かずに終える。本文は DB にあり、表示にする時の照合で扱う。
   if ((await getNode(sceneId))?.archivedAt) return;
-  // 競合に答える前は書かない。下書きは失敗の置き場に残り、終了もここで止まる。
-  // この確認から書込みまでは await を挟まない。
+  const { rootId, relPath } = parsed;
+  const markdown = pmJsonToMarkdown(pmJson);
+  const incomingContent = await mountApi.readExternalFile(rootId, relPath);
+  // 書き込む場合は、競合の確認から書込みの開始まで await を挟まない。
   if (hasReloadConflict(sceneId)) {
     throw new Error("External write-back is waiting for the reload conflict");
   }
-
-  const markdown = pmJsonToMarkdown(pmJson);
-  useExternalRootStore.getState().mutePath(parsed.rootId, parsed.relPath);
+  if (
+    incomingContent !== markdown &&
+    !isCurrentDiskContent(sceneId, sourceUri, incomingContent)
+  ) {
+    const incomingMtime = await mountApi.getExternalFileMtime(rootId, relPath);
+    if (!hasReloadConflict(sceneId)) {
+      useExternalRootStore.getState().enqueueConflict({
+        sceneId,
+        rootId,
+        relPath,
+        incomingContent,
+        incomingMtime,
+      });
+    }
+    throw new Error("External write-back is waiting for the reload conflict");
+  }
+  useExternalRootStore.getState().mutePath(rootId, relPath);
   rememberDiskContent(sceneId, sourceUri, markdown, true);
-  await mountApi.writeExternalFile(parsed.rootId, parsed.relPath, markdown);
+  await mountApi.writeExternalFile(rootId, relPath, markdown);
   rememberDiskContent(sceneId, sourceUri, markdown);
   // persistSceneBody commits this exact snapshot to the DB before scheduling
   // OUT. Rewriting it after the slower disk await lets an old disk write land
