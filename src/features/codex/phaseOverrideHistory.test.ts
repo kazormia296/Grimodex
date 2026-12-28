@@ -9,6 +9,7 @@ import * as phaseApi from "./phaseApi";
 
 const state = vi.hoisted(() => ({
   version: 0,
+  label: "phase",
   value: "before" as string | null | undefined,
   receipt: true,
   fail: null as unknown,
@@ -47,7 +48,7 @@ const phase = (version: number) => ({
   id: "phase-1",
   entryId: "entry-1",
   version,
-  label: "phase",
+  label: state.label,
   anchorNodeId: null,
   summaryOverride: null,
   contentOverride: null,
@@ -66,6 +67,14 @@ function queueForward(value: string | null | undefined) {
   state.reads.push([phase(state.version + 1)], rows(value));
 }
 
+function queueLabel(label: string) {
+  state.reads.push(
+    [phase(state.version)],
+    [{ projectId: "project-1" }],
+    [{ ...phase(state.version + 1), label }],
+  );
+}
+
 function queueReplay(value: string | null | undefined) {
   state.reads.push([phase(state.version)], rows(state.value));
   state.reads.push([phase(state.version + 1)], rows(value));
@@ -81,6 +90,7 @@ function addRecordedWrite(value: string | null) {
 beforeEach(() => {
   vi.clearAllMocks();
   state.version = 0;
+  state.label = "phase";
   state.value = "before";
   state.receipt = true;
   state.fail = null;
@@ -113,7 +123,8 @@ beforeEach(() => {
           | { definitionId: string; value: string | null }[]
           | undefined) ?? []
       ).find((row) => row.definitionId === "field");
-      state.value = next?.value;
+      if (typeof payload.label === "string") state.label = payload.label;
+      if (payload.detailOverrides !== undefined) state.value = next?.value;
       state.receiptCount++;
       return state.receipt
         ? { maintenanceTransactionId: `txn-${state.receiptCount}` }
@@ -163,6 +174,48 @@ describe("独自項目の履歴来歴", () => {
       expect(state.value).toBe(target);
     }
   });
+
+  it.each([false, true])(
+    "名前と独自項目の混在履歴で積み直した独自項目の Redo（外の書込み=%s）",
+    async (externalWrite) => {
+      const history = useGlobalHistoryStore.getState;
+      queueLabel("renamed");
+      await usePhaseStore
+        .getState()
+        .updatePhase("phase-1", { label: "renamed" });
+      const nameStep = history().past[0];
+      await addRecordedWrite("first");
+      queueReplay("before");
+      await history().undo();
+      await addRecordedWrite("replacement");
+      const fieldStep = history().past[1];
+      queueReplay("before");
+      await history().undo();
+      queueLabel("phase");
+      await history().undo();
+      expect(state.label).toBe("phase");
+      queueLabel("renamed");
+      await history().redo();
+      expect(state.label).toBe("renamed");
+      expect(history().past).toEqual([nameStep]);
+      expect(history().future).toEqual([fieldStep]);
+
+      // 値は同じでも、名前の Redo が書いた版より先へは進めない。
+      const writtenVersion = state.version;
+      if (externalWrite) state.version++;
+      queueReplay("replacement");
+      await history().redo();
+      expect(state.writes.at(-1)).toMatchObject({
+        baseVersion: writtenVersion,
+        replay: { origin: "redo", originalTransactionId: "txn-4" },
+      });
+      expect(state.value).toBe(externalWrite ? "before" : "replacement");
+      expect(history().past).toEqual(
+        externalWrite ? [nameStep] : [nameStep, fieldStep],
+      );
+      expect(history().future).toHaveLength(0);
+    },
+  );
 
   it("値が同じでも外で進んだ版を Undo の照合に使わない", async () => {
     await addRecordedWrite("after");

@@ -529,6 +529,7 @@ describe("段階の作り直しと独自項目の書き戻し（実 Native）", 
           "@/store/globalHistoryStore",
         )
       ).useGlobalHistoryStore.getState;
+      await renderer("@/features/concurrency/historyConflictSurface");
       phases = (
         await renderer<{ usePhaseStore: { getState(): Phases } }>(
           "@/features/codex/phaseStore",

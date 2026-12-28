@@ -902,10 +902,13 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
             invalidatePhaseEntryLoads(cap.before.entryId);
             if (restored) {
               clearPhaseUnverified(cap.id);
+              const writtenVersion = writtenVersionOf(restored);
+              // Undo 後に積み直した段からも、この再生をたどれるようにする。
+              advancePhaseHistoryVersion(cap.id, baseVersion, writtenVersion);
               advancePhaseHistoryVersion(
                 cap.id,
                 cap.logicalBaseVersion,
-                writtenVersionOf(restored),
+                writtenVersion,
               );
               set((state) => {
                 if (state.projectEpoch !== cap.projectEpoch) return state;
@@ -953,10 +956,12 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
             invalidatePhaseEntryLoads(cap.before.entryId);
             if (reapplied) {
               clearPhaseUnverified(cap.id);
+              const writtenVersion = writtenVersionOf(reapplied);
+              advancePhaseHistoryVersion(cap.id, baseVersion, writtenVersion);
               advancePhaseHistoryVersion(
                 cap.id,
                 cap.logicalResultVersion,
-                writtenVersionOf(reapplied),
+                writtenVersion,
               );
               set((state) => {
                 if (state.projectEpoch !== cap.projectEpoch) return state;
