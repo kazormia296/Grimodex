@@ -11,6 +11,7 @@ export const CHAT_FIGURE_LIMITS = {
   noteChars: 200,
   nodeKeyChars: 40,
   nodeNameChars: 100,
+  codexIdChars: 100,
   summaryChars: 4000,
 } as const;
 
@@ -40,7 +41,8 @@ export interface ChatFigure {
   readonly note: string | null;
 }
 
-type ResolveEntry = (codexId: string) => { name: string } | null;
+/** 同期で作品内の AI 参照可能な項目の正規 ID と名前を返す。不在・除外・別作品はすべて null。 */
+type ResolveEntry = (codexId: string) => { id: string; name: string } | null;
 type ParseResult =
   | { ok: true; figure: ChatFigure; fixes: string[] }
   | { ok: false; reason: string };
@@ -50,7 +52,13 @@ const absent = Symbol();
 // 継承した欄や getter は読まず、未指定と値の不正を区別する。
 function field(record: object, key: string | number): unknown {
   const descriptor = Object.getOwnPropertyDescriptor(record, key);
-  return descriptor ? descriptor.value : absent;
+  if (descriptor) return descriptor.value;
+  return key in record ? undefined : absent;
+}
+
+function optionalField(record: object, key: string, stored: boolean): unknown {
+  const value = field(record, key);
+  return !stored && (value === absent || value === "") ? null : value;
 }
 
 function isRecord(value: unknown): value is object {
@@ -64,14 +72,21 @@ function readArray(value: unknown, max: number): unknown[] | null {
   return Array.from({ length }, (_, index) => field(value, index));
 }
 
-function isText(value: unknown, max?: number): value is string {
+const forbidden =
+  /[\p{Cc}\p{Cs}\p{Bidi_Control}\u2028\u2029\u{E0000}-\u{E007F}]/u;
+
+function isText(value: unknown, max: number): value is string {
   return (
     typeof value === "string" &&
-    (max === undefined ||
-      (value.length <= max * 2 && [...value].length <= max)) &&
-    value.trim() !== "" &&
-    !/[\p{Cc}\p{Cs}\u2028\u2029]/u.test(value)
+    value.length <= max * 2 &&
+    [...value].length <= max &&
+    /[^\s\p{Default_Ignorable_Code_Point}]/u.test(value) &&
+    !forbidden.test(value)
   );
+}
+
+function singleLine(value: string): string {
+  return value.replace(/\r\n|[\r\n\u2028\u2029]/gu, " ");
 }
 
 function invalid(reason: string): ParseResult {
@@ -84,7 +99,7 @@ function parseFigure(
 ): ParseResult {
   const limits = CHAT_FIGURE_LIMITS;
   const stored = resolveEntry === null;
-  const empty = stored ? null : absent;
+  const fixes: string[] = [];
   try {
     if (
       !isRecord(value) ||
@@ -96,16 +111,19 @@ function parseFigure(
     const title = field(value, "title");
     if (!isText(title, limits.titleChars))
       return invalid("題が正しくありません。");
-    const rawNote = field(value, "note");
-    let note: string | null = null;
-    if (rawNote !== empty) {
-      if (!isText(rawNote, limits.noteChars))
-        return invalid("注記が正しくありません。");
-      note = rawNote;
-    }
+    const rawNote = optionalField(value, "note", stored);
+    const note =
+      !stored &&
+      typeof rawNote === "string" &&
+      rawNote.length <= limits.noteChars * 2
+        ? singleLine(rawNote)
+        : rawNote;
+    if (note !== null && !isText(note, limits.noteChars))
+      return invalid("注記が正しくありません。");
+    if (note !== rawNote) fixes.push("注記の改行を空白にしました。");
     const rawNodes = readArray(field(value, "nodes"), limits.nodes);
     const rawEdges = readArray(field(value, "edges"), limits.edges);
-    if (!rawNodes || !rawEdges)
+    if (!rawNodes?.length || !rawEdges)
       return invalid("項目または線の一覧が正しくありません。");
 
     const nodes: ChatFigureNode[] = [];
@@ -123,18 +141,28 @@ function parseFigure(
       if (keys.has(key)) return invalid("項目のキーが重複しています。");
       keys.add(key);
 
-      const id = field(node, stored ? "codexId" : "id");
-      let codexId: string | null = null;
-      if (id !== empty) {
-        if (!isText(id)) return invalid("項目の番号が正しくありません。");
-        codexId = id;
-        if (resolveEntry) {
-          const entry = resolveEntry(id);
-          if (!entry) return invalid("指定された項目を参照できません。");
-          name = entry.name;
-          if (!isText(name, limits.nodeNameChars))
-            return invalid("項目の名前が正しくありません。");
-        }
+      const id = optionalField(node, stored ? "codexId" : "id", stored);
+      if (id !== null && !isText(id, limits.codexIdChars))
+        return invalid("項目の番号が正しくありません。");
+      let codexId = stored ? id : null;
+      if (!stored && id !== null) {
+        const entry = resolveEntry(id);
+        const canonicalId = entry && field(entry, "id");
+        const entryName = entry && field(entry, "name");
+        if (
+          !isText(canonicalId, limits.codexIdChars) ||
+          typeof entryName !== "string"
+        )
+          return invalid("指定された項目を参照できません。");
+        codexId = canonicalId;
+        const line = singleLine(entryName);
+        if (forbidden.test(line))
+          return invalid("項目の名前が正しくありません。");
+        name = [...line.slice(0, limits.nodeNameChars * 2)]
+          .slice(0, limits.nodeNameChars)
+          .join("");
+        if (!isText(name, limits.nodeNameChars))
+          return invalid("項目の名前が正しくありません。");
       }
       nodes.push({ key, name, codexId });
     }
@@ -161,7 +189,11 @@ function parseFigure(
       ) {
         return invalid("線のラベルまたは向きが正しくありません。");
       }
-      const signature = JSON.stringify([from, to, label, direction]);
+      const signature = JSON.stringify(
+        direction === "none" && from > to
+          ? [to, from, label, direction]
+          : [from, to, label, direction],
+      );
       if (seen.has(signature)) {
         if (stored) return invalid("線が重複しています。");
         continue;
@@ -169,11 +201,12 @@ function parseFigure(
       seen.add(signature);
       edges.push({ from, to, label, direction });
     }
+    if (edges.length !== rawEdges.length)
+      fixes.push("重複した線をまとめました。");
     return {
       ok: true,
       figure: { version: 1, kind: "relation", title, nodes, edges, note },
-      fixes:
-        edges.length === rawEdges.length ? [] : ["重複した線をまとめました。"],
+      fixes,
     };
   } catch {
     return invalid("関係図を検査できませんでした。");
