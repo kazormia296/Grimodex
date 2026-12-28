@@ -12,6 +12,7 @@ import {
   describe,
   expect,
   it,
+  onTestFinished,
   vi,
 } from "vitest";
 import {
@@ -11317,6 +11318,147 @@ describe("apply_ai_tree_plan の委譲（Stop の確認）", () => {
       question: delivery.promise,
     };
   }
+
+  async function delegatedTree() {
+    const h = treeFixture();
+    const writer = vi.fn(async () => JSON.stringify({ versions: [] }));
+    h.backend.aiTreePlanApply = writer;
+    registerIpcRouter(
+      h.backend,
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      h.owner,
+    );
+    const started = h.run();
+    onTestFinished(async () => {
+      if (h.stop()) await started;
+    });
+    const question = await Promise.race([
+      h.question,
+      started.then(() => {
+        throw new Error("委譲の前に回が終了しました");
+      }),
+    ]);
+    const payload = {
+      ...treePayload(question),
+      eventUid: "event",
+      originalTransactionId: null,
+      undoJournalId: null,
+      sessionId: "writer",
+      redo: false,
+      updatedAt: "2026-12-04T00:00:00.000Z",
+    };
+    const apply = () =>
+      invokeHandler()({ sender: h.context.sender }, "ai_tree_plan_apply", {
+        payload: structuredClone(payload),
+      });
+    const read = vi.spyOn(h.backend, "dbExecute");
+    return { ...h, started, question, apply, read, writer };
+  }
+
+  it.each(["workspace の切替", "送信元の終了"])(
+    "方針を待つ間に%sで委譲が中断されたら書き込まない",
+    async (reason) => {
+      const h = await delegatedTree();
+      const policy = deferred<string>();
+      h.read.mockReturnValueOnce(policy.promise);
+      const pending = h.apply();
+      try {
+        expect(h.read).toHaveBeenCalledOnce();
+        expect(h.writer).not.toHaveBeenCalled();
+        if (reason === "workspace の切替") {
+          const aborted = expect(h.started).rejects.toThrow("workspace-switch");
+          const lease = await h.owner.quiesceForWorkspaceSwitch();
+          await lease.resume(true);
+          await aborted;
+        } else {
+          const aborted = expect(h.started).rejects.toThrow("sender-gone");
+          h.context.sender.emit("destroyed");
+          await aborted;
+        }
+      } finally {
+        policy.resolve(h.policyRow(true));
+      }
+      expect(await pending).toMatchObject({ ok: false });
+      expect(h.writer).not.toHaveBeenCalled();
+    },
+  );
+
+  it("委譲の結果を受けて終了した回の許可では書き込まない", async () => {
+    const h = await delegatedTree();
+    const { requestId, toolCallId } = h.question;
+    const answer = await h.owner.answer(h.context, {
+      requestId,
+      result: {
+        toolCallId,
+        name: tree.name,
+        content: null,
+        summary: "validation failed",
+        error: "validation failed",
+        tokensUsed: 0,
+      },
+    });
+    expect(answer.status).toBe("accepted");
+    expect((await h.started).stoppedReason).toBe("completed");
+    expect(await h.apply()).toMatchObject({ ok: false });
+    expect(h.writer).not.toHaveBeenCalled();
+  });
+
+  it("同じ許可で同時に委譲しても一度だけ書き込む", async () => {
+    const h = await delegatedTree();
+    const policy = deferred<string>();
+    h.read.mockReturnValue(policy.promise);
+    const both = Promise.all([h.apply(), h.apply()]);
+    try {
+      expect(h.read).toHaveBeenCalledTimes(2);
+      expect(h.writer).not.toHaveBeenCalled();
+    } finally {
+      policy.resolve(h.policyRow(true));
+    }
+    expect((await both).map((response) => response.ok).sort()).toEqual([
+      false,
+      true,
+    ]);
+    expect(h.writer).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])(
+    "有効な回では一度だけ書き込む（書込み後の回答の方針確認に失敗: %s）",
+    async (fail) => {
+      const h = await delegatedTree();
+      expect(await h.apply()).toMatchObject({ ok: true });
+      expect(h.writer).toHaveBeenCalledOnce();
+      if (fail) h.read.mockRejectedValueOnce(new Error("policy unavailable"));
+      const { requestId, toolCallId } = h.question;
+      const answer = await h.owner.answer(h.context, {
+        requestId,
+        result: {
+          toolCallId,
+          name: tree.name,
+          content: { createdIds: ["s"], movedIds: [], renamedIds: [] },
+          undoId: "undo-tree",
+          summary: "applied",
+          tokensUsed: 1,
+        },
+      });
+      expect(answer.status).toBe("accepted");
+      const loop = await h.started;
+      expect(loop.stoppedReason).toBe(fail ? "aborted" : "completed");
+      expect(loop.toolCallRecords).toHaveLength(fail ? 0 : 1);
+      expect(await h.apply()).toMatchObject({ ok: false });
+      expect(h.writer).toHaveBeenCalledOnce();
+    },
+  );
 
   it.each([true, false])(
     "apply_ai_tree_plan の委譲は有効な turn だけで書き込む（Stop: %s）",
