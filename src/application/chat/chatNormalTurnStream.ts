@@ -5,10 +5,6 @@ import {
   getAgentToolCallBudgetForContext,
   getToolTokenBudgetForContext,
 } from "@/features/chat/agent/modelLimits";
-import type {
-  MastraTurnAdmissionInput,
-  MastraTurnExecutionContext,
-} from "./chatTurnMastraEngine";
 import type { ChatTurnRuntime } from "./chatTurnRuntime";
 import { MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN } from "./mastraAgentTurnProductGate";
 
@@ -92,8 +88,11 @@ export function normalTurnLoopOptions(
 
 export async function runMastraChatStream(
   runtime: ChatTurnRuntime,
-  admission: MastraTurnAdmissionInput,
-  context: MastraTurnExecutionContext & { stream: StreamCallbacks },
+  // 型は動的 import の型として読む（静的な import は起動時の graph に入れない。試験の境界）。
+  admission: import("./chatTurnMastraEngine").MastraTurnAdmissionInput,
+  context: import("./chatTurnMastraEngine").MastraTurnExecutionContext & {
+    stream: StreamCallbacks;
+  },
   saved: (memorySaved: boolean) => void,
 ) {
   const attempt = await runtime.tryMastraTurn(admission);
