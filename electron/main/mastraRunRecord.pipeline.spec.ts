@@ -55,6 +55,7 @@ import type {
 import { MemoryRuntimeOwner } from "./mastra/memoryRuntimeOwner.js";
 import type { NativeMemoryBackend } from "./mastra/napiMemoryBackend.js";
 import { createMastraTurnOwner } from "./mastraTurnOwner.js";
+import type { SingleShotRoundTrip } from "./mastraSingleShot.js";
 import {
   createProfileEgressGate,
   type MainIssuedCallerIdentity,
@@ -259,7 +260,12 @@ async function fixture(
   const secrets = { resolveApiKeyForRequest: () => "fixture" };
   const issue = vi.fn(issueAgentAuthorityCapabilitiesForSender);
   const memoryTurns: boolean[] = [];
+  // 単発の送信の 1 往復の差し込み（生成時の引数だけ。送信は backend へ通す）。
+  const singleShotRoundTrip = vi.fn<SingleShotRoundTrip>(async (input) =>
+    input.send(input.request, { signal: input.signal }),
+  );
   const owner = createMastraTurnOwner({
+    singleShotRoundTrip,
     ...("recordingState" in recording && { runRecording: recording }),
     approval: {
       runs: runsForApproval,
@@ -457,6 +463,7 @@ async function fixture(
     turn,
     legacySend,
     settings,
+    singleShotRoundTrip,
   };
 }
 
@@ -512,6 +519,7 @@ it.each([false, true])(
       ]);
       expect(f.record!.mock.calls[0]![0]).not.toHaveProperty("responseBlocks");
     }
+    const singleShotCalls = f.singleShotRoundTrip.mock.calls.length;
     expect(
       await f.invoke({ sender: f.sender }, "send_chat_message", {
         messages: [],
@@ -525,6 +533,8 @@ it.each([false, true])(
         },
       }),
     ).toMatchObject({ ok: true });
+    // 素通りで緑にならないよう、差し込んだ往復が単発の送信で 1 回だけ呼ばれたことを確かめる。
+    expect(f.singleShotRoundTrip.mock.calls.length).toBe(singleShotCalls + 1);
     const route = { ...f.request.route, webSearch: { enabled: true } };
     if (enabled) {
       // 記録対象外の検索でも、先の回の保存中に同じ会話を使えない。

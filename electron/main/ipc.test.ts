@@ -17,6 +17,7 @@ import {
 import {
   generateConnectionTest,
   MASTRA_AGENT_TOOL_ALLOWLIST,
+  runRoundTrip,
 } from "./mastra/agentRuntime.js";
 import * as mastraLoader from "./mastraAgentLoader.js";
 import * as mastraGate from "./mastraAgentTurnGate.js";
@@ -27,7 +28,8 @@ import { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import StarterKit from "@tiptap/starter-kit";
 
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
-import { IPC, NAPI_COMMANDS } from "../shared/ipcContract.js";
+import { IPC, NAPI_COMMANDS, WireErrorValue } from "../shared/ipcContract.js";
+import { wrapBackendForProductJourneyAi } from "./productJourneyAi.js";
 import {
   MAIN_EVENT_UPDATE_APPROVAL_SIDECAR,
   type AgentEventUpdateApproval,
@@ -9432,6 +9434,294 @@ describe("NIR-1 router sender binding", () => {
     });
     expect(assertPlaintextPublication).toHaveBeenCalledOnce();
     expect(JSON.stringify(envelope)).not.toContain("__grimodexDbResultKind");
+  });
+
+  describe("単発送信の 1 往復", () => {
+    const args = {
+      messages: [{ role: "user", content: "fixture" }],
+      thinking: null,
+      effort: null,
+      reasoningEnabled: null,
+      reasoningEffort: null,
+      provider: "openai",
+      model: "fixture-model",
+      apiVariant: null,
+      endpointId: null,
+      auditContext: {
+        expectedWorkspacePath: "/workspace",
+        projectId: "project",
+        operationId: "operation",
+        executionId: "execution",
+        parentExecutionId: null,
+        pathId: "synopsis",
+      },
+    };
+    const reply = {
+      blocks: [{ type: "text", content: "answer" }],
+      stopReason: "end_turn",
+      inputTokens: 5,
+      outputTokens: 2,
+      cost: 0.1,
+    };
+    function setup(open: boolean, journey = false) {
+      const gate = vi
+        .spyOn(mastraGate, "openMastraAgentTurnGate")
+        .mockReturnValueOnce(open)
+        .mockReturnValue(!open);
+      const run = vi.fn(runRoundTrip);
+      const load = vi
+        .spyOn(mastraLoader, "loadMastraRoundTrip")
+        .mockReturnValue(run);
+      const settings = {
+        provider: "anthropic",
+        openaiCompatibleEndpoints: [{ id: "selected" }],
+      };
+      const identity = {
+        profileId: "profile-1",
+        callerId: "caller",
+        callerEpoch: 2,
+        senderId: 42,
+        workspaceId: null,
+        sessionId: "session",
+      };
+      const send = vi
+        .fn<NapiBackendLike["sendChatMessage"]>()
+        .mockResolvedValue(JSON.stringify(reply));
+      const audit = vi.fn();
+      const key = vi.fn(() => "fixture");
+      const getAiSettings = vi.fn(async () => JSON.stringify(settings));
+      const backend = {
+        getAiSettings,
+        sendChatMessage: send,
+        aiAuditAppendBatch: audit,
+      } as unknown as NapiBackendLike;
+      registerIpcRouter(
+        wrapBackendForProductJourneyAi(backend, journey),
+        {},
+        { resolveApiKeyForRequest: key },
+        undefined,
+        { active: false },
+        {
+          restricted: false,
+          unavailable: false,
+          issueCallerIdentity: () => identity,
+          assertInvoke: vi.fn(),
+          assertPlaintextPublication: vi.fn(),
+          allowsBackendEvent: () => true,
+          assertExternalUrl: vi.fn(),
+          registerMainEgressParticipant: vi.fn(),
+        },
+      );
+      const handler = invokeHandler();
+      const invoke = (data: unknown = args) =>
+        handler({ sender: { id: 42 } }, "send_chat_message", data);
+      return {
+        invoke,
+        gate,
+        load,
+        run,
+        send,
+        audit,
+        settings,
+        key,
+        getAiSettings,
+        identity,
+      };
+    }
+
+    it("閉なら読込・env 固定なしで同じ引数を一度だけ渡す", async () => {
+      const pin = vi
+        .spyOn(mastraEnv, "applyMastraEnvPin")
+        .mockImplementation(() => {
+          throw new Error("unexpected env pin");
+        });
+      const { invoke, send, gate, load, settings, identity } = setup(false);
+      expect(await invoke()).toStrictEqual({ ok: true, value: reply });
+      expect(send).toHaveBeenCalledExactlyOnceWith(args, settings, "fixture");
+      expect(
+        Object.getOwnPropertyDescriptor(
+          send.mock.calls[0][0],
+          "callerIdentity",
+        ),
+      ).toStrictEqual({
+        value: identity,
+        enumerable: false,
+        configurable: true,
+        writable: false,
+      });
+      expect(gate).toHaveBeenCalledOnce();
+      expect(load).not.toHaveBeenCalled();
+      expect(pin).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["素", {}],
+      [
+        "thinking",
+        {
+          messages: [{ role: "system", content: "prefix" }, ...args.messages],
+          thinking: { type: "enabled", budgetTokens: 1024 },
+          systemCacheSegments: ["prefix"],
+          systemVolatileTail: null,
+        },
+      ],
+      ["出力上限", { requestMaxOutputTokens: 256 }],
+      [
+        "Ollama",
+        {
+          provider: "ollama",
+          expectedOllamaEndpoint: "http://localhost:11434",
+        },
+      ],
+      [
+        "A/B",
+        {
+          provider: "openai-compatible",
+          apiVariant: "responses",
+          endpointId: "selected",
+          auditContext: { ...args.auditContext, pathId: "ab_chat" },
+        },
+      ],
+    ] as const)("開なら %s の引数と監査情報を保つ", async (_, options) => {
+      const data = { ...args, ...options };
+      const {
+        invoke,
+        send,
+        run,
+        load,
+        gate,
+        settings,
+        key,
+        getAiSettings,
+        identity,
+        audit,
+      } = setup(true);
+      expect(await invoke(data)).toStrictEqual({ ok: true, value: reply });
+      expect(gate).toHaveBeenCalledOnce();
+      expect(load).toHaveBeenCalledExactlyOnceWith(true);
+      expect(run).toHaveBeenCalledOnce();
+      const [input] = run.mock.calls[0];
+      expect(input.mode).toBe("generate");
+      expect(input.signal.aborted).toBe(false);
+      expect(input.settingsProvider).toBe(settings.provider);
+      expect(getAiSettings).toHaveBeenCalledOnce();
+      expect(key).toHaveBeenCalledExactlyOnceWith(
+        settings,
+        data.provider,
+        data.endpointId,
+      );
+      expect(send).toHaveBeenCalledExactlyOnceWith(data, settings, "fixture");
+      const [received] = send.mock.calls[0];
+      expect(received).toBe(input.request);
+      expect(JSON.stringify(received)).toBe(JSON.stringify(data));
+      expect(Object.keys(input.request)).toEqual(Object.keys(data));
+      expect(
+        Object.getOwnPropertyDescriptor(received, "callerIdentity"),
+      ).toStrictEqual({
+        value: identity,
+        enumerable: false,
+        configurable: true,
+        writable: false,
+      });
+      expect(input.request.auditContext).toBe(data.auditContext);
+      expect(audit).not.toHaveBeenCalled();
+    });
+
+    it.each(["narrative_observation_extract", "narrative_event_synthesize"])(
+      "%s は Mastra を通って一度だけ送る",
+      async (pathId) => {
+        const { invoke, run, send, audit } = setup(true);
+        const data = {
+          ...args,
+          auditContext: { ...args.auditContext, pathId },
+        };
+        expect(await invoke(data)).toStrictEqual({ ok: true, value: reply });
+        expect(run).toHaveBeenCalledOnce();
+        expect(run.mock.calls[0][0].request.auditContext).toBe(
+          data.auditContext,
+        );
+        expect(send).toHaveBeenCalledOnce();
+        expect(send.mock.calls[0][0]).toBe(run.mock.calls[0][0].request);
+        expect(audit).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      { blocks: [] },
+      { blocks: [{ type: "thinking", content: "thought", signature: "s" }] },
+    ])("本文のない応答もそのまま返す: $blocks", async ({ blocks }) => {
+      const { invoke, run, send } = setup(true);
+      const value = { ...reply, blocks };
+      send.mockResolvedValueOnce(JSON.stringify(value));
+      expect(await invoke()).toStrictEqual({ ok: true, value });
+      expect(run).toHaveBeenCalledOnce();
+      expect(send).toHaveBeenCalledOnce();
+    });
+
+    it.each([false, true])(
+      "開閉 %s で失敗の値と取消コードを保つ",
+      async (open) => {
+        const { invoke, send, gate, run, load } = setup(open);
+        const value = { reason: "busy" };
+        send
+          .mockRejectedValueOnce(new WireErrorValue(value, "busy"))
+          .mockRejectedValueOnce(new Error("IPC_DERIVED_CANCELLED: stopped"));
+        expect(await invoke()).toStrictEqual({
+          ok: false,
+          error: "busy",
+          errorValue: value,
+        });
+        const error = "IPC_DERIVED_CANCELLED: stopped";
+        expect(await invoke()).toStrictEqual({
+          ok: false,
+          error,
+          errorInfo: {
+            code: "IPC_DERIVED_CANCELLED",
+            message: error,
+            outcome: "failed",
+            retryable: true,
+          },
+        });
+        expect(gate).toHaveBeenCalledOnce();
+        expect(load).toHaveBeenCalledTimes(open ? 2 : 0);
+        expect(run).toHaveBeenCalledTimes(open ? 2 : 0);
+        expect(send).toHaveBeenCalledTimes(2);
+      },
+    );
+
+    it("読込や生成が失敗したら別の送信をしない", async () => {
+      const { invoke, load, run, send, gate } = setup(true);
+      load.mockImplementationOnce(() => {
+        throw new Error("load failed");
+      });
+      run.mockRejectedValueOnce(new Error("generate failed"));
+      expect(await invoke()).toEqual({ ok: false, error: "load failed" });
+      expect(await invoke()).toEqual({ ok: false, error: "generate failed" });
+      expect(gate).toHaveBeenCalledOnce();
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it("偽の AI を通し実送信は呼ばない", async () => {
+      const { invoke, run, send } = setup(true, true);
+      expect(await invoke()).toMatchObject({
+        ok: true,
+        value: { blocks: [{ type: "text", content: "Product Journey" }] },
+      });
+      expect(run).toHaveBeenCalledOnce();
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { role: "user", content: [] },
+      { role: "user", content: "text", parts: [] },
+    ])("SDK にはテキスト形式の履歴だけを渡す: %o", async (message) => {
+      const { invoke, run, send } = setup(true);
+      expect(await invoke({ ...args, messages: [message] })).toMatchObject({
+        ok: false,
+      });
+      expect(run).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+    });
   });
 
   describe("接続テストの単発送信", () => {

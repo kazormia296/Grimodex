@@ -40,6 +40,7 @@ import {
   connectionTestBackend,
   isConnectionTest,
 } from "./mastraConnectionTest.js";
+import { singleShotBackend } from "./mastraSingleShot.js";
 import type { AgentRunLifecycle } from "./agentRunLifecycleRoute.js";
 import {
   createAgentRunSwitchCoordinator,
@@ -2323,6 +2324,14 @@ export function registerIpcRouter(
   });
   const connectionBackend =
     backend && connectionTestBackend(backend, mastraAgentTurn.open);
+  // 単発の送信だけを包む（範囲の外は従来の backend のまま）。
+  const singleShotOf = (base: NapiBackendLike | null) =>
+    base &&
+    singleShotBackend(
+      base,
+      mastraAgentTurn.open,
+      mastraTurnOwner?.singleShotRoundTrip,
+    );
   const relatedScenesReconciler = createRelatedScenesReconciler({
     reconcile: async (periodic) => {
       if (!backend?.relatedScenesReconcile)
@@ -2714,9 +2723,13 @@ export function registerIpcRouter(
               backend:
                 cmd === "test_ai_connection"
                   ? connectionBackend
-                  : sceneWrite
-                    ? sceneWrite.wrap(backend)
-                    : backend,
+                  : cmd === "send_chat_message"
+                    ? singleShotOf(
+                        sceneWrite ? sceneWrite.wrap(backend) : backend,
+                      )
+                    : sceneWrite
+                      ? sceneWrite.wrap(backend)
+                      : backend,
               shell: {
                 ...buildShellCommandHandlers(win),
                 ...injectedHandlers,
