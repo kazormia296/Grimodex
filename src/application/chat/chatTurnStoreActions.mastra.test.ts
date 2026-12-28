@@ -20,6 +20,7 @@ import {
 import { ensureTokenizer } from "@/features/chat/contextBuilder";
 import * as bridge from "@/lib/tauri";
 import * as engine from "./chatTurnMastraEngine";
+import * as support from "./chatStoreSupport";
 import * as reservations from "./chatAssistantRowReservation";
 import * as runWiring from "./agentRunTurnWiring";
 import { pendingCompletedTurnPersistence as pending } from "./pendingCompletedTurnPersistence";
@@ -831,6 +832,42 @@ describe("Mastra の道具だけの返答の保存", () => {
       expect(lastReply().content).toBe("甲");
       expect(useChatStore.getState().isStreaming).toBe(false);
     });
+
+    it.each([0, 4])(
+      "履歴が %i 往復でも添付付きの発言は要約も本文も送らずに断る",
+      async (turns) => {
+        const messages = Array.from({ length: turns * 2 }, (_, i) => ({
+          ...admission.userMessage,
+          id: `history-${i}`,
+          role: i % 2 ? ("assistant" as const) : ("user" as const),
+          content: i % 2 ? " test".repeat(8000) : "質問",
+        }));
+        useChatStore.setState({ messages });
+        // 再生成の判定とは独立に、新規の発言に添付情報を付ける。
+        const { withTurnRows } = support;
+        vi.spyOn(support, "withTurnRows").mockImplementationOnce(
+          (rows, user, reply) => {
+            user.metadata = JSON.stringify({
+              attachments: [{ name: "draft.pdf" }],
+            });
+            return withTurnRows(rows, user, reply);
+          },
+        );
+        vi.spyOn(chatApi, "getSummaryGeneration").mockResolvedValue(1);
+        vi.spyOn(chatApi, "sendChatMessageWithThinking").mockRejectedValue(
+          new Error("unexpected summary"),
+        );
+
+        await useChatStore.getState().sendMessage("今回");
+
+        expect(chatApi.sendChatMessageWithThinking).not.toHaveBeenCalled();
+        expect(chatApi.listSummaries).not.toHaveBeenCalled();
+        expect(mastraMocks.start).not.toHaveBeenCalled();
+        expect(chatApi.sendChatMessageStream).not.toHaveBeenCalled();
+        expect(useChatStore.getState().error).toBe(i18next.t("common.error"));
+        expect(useChatStore.getState().isStreaming).toBe(false);
+      },
+    );
 
     it("元の発言行を使う再生成では二重保存する送信を開始しない", async () => {
       const user = { ...admission.userMessage, content: "今回" };

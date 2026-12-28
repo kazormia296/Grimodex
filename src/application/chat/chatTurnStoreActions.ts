@@ -58,6 +58,7 @@ import {
   agentContinuationReason,
   streamAssistantMetadata,
   sendableHistory,
+  parseMetadataRecord,
   turnErrorText,
   markFailedReply,
   replaceReplyRow,
@@ -287,7 +288,7 @@ export function createChatTurnStoreActions(
         chatModelEarly,
         xprov,
       } = preflight;
-      // 元の user 行を使い続ける回は、その行を足さず、外さず、書き直さない。
+      // 元の発言行は追加・削除・変更しない。新規採番する SDK では再利用できない。
       const reusesUserRow = Boolean(options?._sourceUserMessage);
       const rowApi = userRowApi(chatApi, userMsg, options?._sourceUserMessage);
       const finalizeStreamingDraft =
@@ -561,9 +562,11 @@ export function createChatTurnStoreActions(
       const mastraChat =
         !useAgentPath &&
         shouldUseMastraChatStream(agentModeForThisSend, sendControl.transport);
-      // SDK の新規採番では元の user 行を再利用できない。
-      if (mastraChat && reusesUserRow)
-        return failBeforeTransport(new Error(i18next.t("common.error")));
+      if (mastraChat) {
+        const { attachments } = parseMetadataRecord(userMsg.metadata);
+        if (reusesUserRow || (Array.isArray(attachments) && attachments.length))
+          return failBeforeTransport(new Error(i18next.t("common.error")));
+      }
       if ((useAgentPath || mastraChat) && AGENT_RUN_NOTIFY_ENABLED) {
         const retry = retryTurnTerminals(sessionIdForPersist);
         if (retry) await retry;
@@ -1444,10 +1447,7 @@ export function createChatTurnStoreActions(
           );
           if (cancelBeforeTransport()) return;
         }
-        // Summarization publishes its result through the live store, which also
-        // contains this turn's optimistic user/assistant pair. Keep a single
-        // explicit pre-turn projection for App Server bootstrap and revision
-        // hashing so the current user message is never imported and sent twice.
+        // 要約後の一覧から今回の仮の2行を除き、App Server の初期履歴と版の計算で二重に扱わない。
         const priorHistoryMessages = sendableHistory(currentMessages).filter(
           (message) =>
             message.id !== userMsg.id && message.id !== assistantMsg.id,
