@@ -430,6 +430,8 @@ export function createMastraTurnAttempt(
         const askUserContext = {
           set: context.set,
           runtime: context.userQuestionRuntime,
+          projectId: context.projectId,
+          sceneId: context.currentSceneId,
           getSessionId: () => context.chatSessionId,
           dismissNote: context.dismissNote,
         };

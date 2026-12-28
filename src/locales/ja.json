@@ -2182,6 +2182,7 @@
       "clear": "スレッド focus を解除"
     },
     "sessions": "Sessions",
+    "waitingForAnswer": "答えを待っている",
     "newSession": "新しいセッションを作成",
     "fallbackSceneTitle": "このシーン",
     "searching": "検索中…",

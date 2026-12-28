@@ -2195,6 +2195,7 @@
       "clear": "Clear thread focus"
     },
     "sessions": "Sessions",
+    "waitingForAnswer": "Waiting for an answer",
     "newSession": "New session",
     "fallbackSceneTitle": "This scene",
     "searching": "Searching…",

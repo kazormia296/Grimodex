@@ -62,6 +62,8 @@ import {
 import type { ChatTurnRuntime } from "./chatTurnRuntime";
 import type { ChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
 import { watchMastraTurnAuthority } from "./mastraTurnAuthorityWatcher";
+import { isCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
 import {
   beginPartialAssistantResume,
   clearAssistantResuming,
@@ -187,8 +189,12 @@ export async function resumeAgentRun(
         state.threadFocusOverride?.threadId
     );
   };
+  // 表示の一致は描画にだけ使い、再開済みの回は起点の権限を確認する。
+  const sameWorkspace = () => isCurrentWorkspaceIdentity(selection.workspace);
+  const sameProject = () => getLoadedProjectId() === projectId;
   const canContinue = (preexistingDraft = false) =>
-    sameProjection() &&
+    sameWorkspace() &&
+    sameProject() &&
     canScheduleQuiescenceMutation({ preexistingDraft }) &&
     !isWriteRestrictedByLicense() &&
     getAiFeatureBlockReason("chat", { refreshMissingProject: false }) ===
@@ -231,24 +237,14 @@ export async function resumeAgentRun(
     toast.error(i18next.t("chat.englishPromptsUnavailable"));
     return;
   }
-  if (!canContinue() || !coordinator.claim(control)) return;
+  if (!sameProjection() || !canContinue() || !coordinator.claim(control))
+    return;
 
   const check = () => {
     if (!canContinue() && coordinator.abort(control))
-      get()._cancelPendingUserQuestion();
+      get()._cancelPendingUserQuestion(chatSessionId);
   };
   const unsubscribeAuthority = watchMastraTurnAuthority(check, subscribe);
-  const unsubscribeChat = subscribe((current, previous) => {
-    if (
-      current.activeSessionId !== previous.activeSessionId ||
-      current.activeSceneId !== previous.activeSceneId ||
-      current.isLoadingMessages !== previous.isLoadingMessages ||
-      current.scopeAnchorId !== previous.scopeAnchorId ||
-      current.chatScope !== previous.chatScope ||
-      current.threadFocusOverride !== previous.threadFocusOverride
-    )
-      check();
-  });
   const unsubscribeAi = useAiSettingsStore.subscribe(check);
   let adopted: ReturnType<typeof adoptTurnAgentRun> | undefined;
   let restoreRows: (() => void) | undefined;
@@ -391,6 +387,7 @@ export async function resumeAgentRun(
     adopted = agentRun;
     const canSaveAuthorStop = () =>
       control.stopCause === "author_stop" &&
+      sameProjection() &&
       coordinator.isCurrent(control) &&
       canContinue();
     const approvalTimedOut = () => control.stopReason === "approval_timeout";
@@ -448,14 +445,15 @@ export async function resumeAgentRun(
           : 0;
     const withoutOrigin = (messages: ChatMessage[]) =>
       messages.filter(({ id }) => id !== origin.id && id !== reply.id);
-    const putRows = (rows: ChatMessage[]) =>
+    const putRows = (rows: ChatMessage[]) => {
+      if (!sameProjection()) return;
       set((current) => ({
         messages: [...withoutOrigin(current.messages), ...rows].sort(
           originOrder,
         ),
       }));
+    };
     restoreRows = () => {
-      if (!sameProjection()) return;
       putRows(
         [
           batchResume ? storedUser : liveOrigin,
@@ -685,6 +683,8 @@ export async function resumeAgentRun(
         const handleAskUserTool = createAskUserToolHandler({
           set,
           runtime: userQuestionRuntime,
+          projectId,
+          sceneId: effectiveSceneId,
           getSessionId: () => chatSessionId,
           dismissNote: agentControl.userDismissMessage,
         });
@@ -945,8 +945,8 @@ export async function resumeAgentRun(
         chatApi,
         get,
         set,
-        isCapturedWorkspaceCurrent: sameConversation,
-        isCapturedProjectCurrent: sameConversation,
+        isCapturedWorkspaceCurrent: sameWorkspace,
+        isCapturedProjectCurrent: sameProject,
         isCurrentTurn: () => coordinator.isCurrent(control),
         isAborted: () => control.aborted,
         transportStarted: () => control.transportStarted,
@@ -975,13 +975,18 @@ export async function resumeAgentRun(
         agentRun,
       });
 
-    if (approvalTimedOut() && coordinator.isCurrent(control) && canContinue()) {
+    if (
+      approvalTimedOut() &&
+      coordinator.isCurrent(control) &&
+      sameProjection() &&
+      canContinue()
+    ) {
       const recovery = createRecovery();
       saving = true;
       await recovery.persistApprovalTimedOutReply({
         assistantRow,
         // 登録済みの保存は lifecycle 中も元の会話の権限で再試行できる。
-        canPersist: () => canContinue(true),
+        canPersist: () => sameProjection() && canContinue(true),
         showReply: (message) => {
           savedPartialReply = message;
           restoreRows?.();
@@ -1089,8 +1094,9 @@ export async function resumeAgentRun(
       );
   } finally {
     unsubscribeAuthority();
-    unsubscribeChat();
     unsubscribeAi();
+    if (coordinator.isCurrent(control))
+      get()._cancelPendingUserQuestion(chatSessionId);
     if (coordinator.release(control)) {
       if (!saving) restoreRows?.();
       set({

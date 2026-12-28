@@ -28,6 +28,12 @@ type ChatScopeActions = Pick<
   | "setChatScope"
 >;
 
+export function streamBlocksChatSelection(
+  state: Pick<ChatState, "isStreaming" | "pendingUserQuestionBySession">,
+): boolean {
+  return state.isStreaming && !state.pendingUserQuestionBySession?.size;
+}
+
 export function isChatAuthorityMutationBlocked(input: {
   isStreaming: boolean;
   hasPendingCompletedTurnPersistence: boolean;
@@ -51,7 +57,6 @@ export function createChatScopeStoreActions(
   const clearedScopeView = () => ({
     ...clearedSessionScopeState(),
     scopeAnchor: null,
-    pendingUserQuestion: get().pendingUserQuestion,
   });
 
   const blockDestructiveMutation = (
@@ -74,7 +79,7 @@ export function createChatScopeStoreActions(
       );
     };
     const isStreaming =
-      current.isStreaming &&
+      streamBlocksChatSelection(current) &&
       !(allowAnchoredStreamSwitch && isActiveAnchoredChatStream());
     const hasPendingCompletedTurnPersistence =
       runtime.turnRuntime.hasPendingCompletedTurnPersistence();
@@ -102,7 +107,6 @@ export function createChatScopeStoreActions(
         messages: [],
         streamingDraft: null,
         sessions: [],
-        isStreaming: false,
         activeProjectId: projectId,
         activeSceneId: "",
         error: null,
@@ -129,7 +133,6 @@ export function createChatScopeStoreActions(
         agentProgress: null,
         subAgentProgress: null,
         agentContinuation: null,
-        pendingUserQuestion: null,
         ragEnabled: false,
         chatScope: "scene",
         scopeAnchorId: null,
@@ -191,7 +194,7 @@ export function createChatScopeStoreActions(
     },
 
     clearMessages: () => {
-      if (blockDestructiveMutation()) return;
+      if (get().isStreaming || blockDestructiveMutation()) return;
       set({ messages: [], agentContinuation: null });
     },
 
@@ -226,7 +229,7 @@ export function createChatScopeStoreActions(
         }
         if (resetSceneScope) {
           // 回答待ちでない通常のストリームは、以前の場面に確定してから表示を消す。
-          if (current.isStreaming && !current.pendingUserQuestion) {
+          if (streamBlocksChatSelection(current)) {
             current.stopGeneration();
           }
           invalidateSessionScopeAuthority();

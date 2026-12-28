@@ -3234,6 +3234,8 @@ describe("useChatStore", () => {
 
   describe("ask_user cancellation wiring", () => {
     const makePending = (sessionId: string | null) => ({
+      projectId: "proj-1",
+      sceneId: "scene-1",
       sessionId,
       toolCallId: "tc-1",
       spec: {
@@ -3253,71 +3255,96 @@ describe("useChatStore", () => {
       const pending = makePending(session1.id);
       const runtime = createChatUserQuestionRuntime();
       const resolve = vi.fn();
-      const abortTurn = vi.fn();
-      runtime.register(resolve);
+      const turn = { aborted: false };
+      const abortTurn = vi.fn(() => {
+        turn.aborted = true;
+      });
       const previous = useChatStore.getState();
       onTestFinished(() => useChatStore.setState(previous));
       const stop = vi.fn(previous.stopGeneration);
       useChatStore.setState({
         sessions: [session1, session2],
         activeSessionId: session1.id,
-        pendingUserQuestion: pending,
+        isStreaming: true,
+        agentMode: true,
         stopGeneration: stop,
         ...createChatUserQuestionStoreActions({
           get: useChatStore.getState,
-          set: useChatStore.setState,
           runtime,
           abortTurn,
         }),
       });
-      return { pending, resolve, abortTurn, stop };
+      runtime.register(pending, resolve, useChatStore.setState);
+      return { pending, resolve, abortTurn, stop, turn, runtime };
     }
 
     it.each([session2.id, null])(
       "keeps the original question and turn when selecting %s",
       async (sessionId) => {
-        const { pending, resolve, abortTurn, stop } = waitForQuestion();
+        const { pending, resolve, turn, stop, runtime } = waitForQuestion();
         if (sessionId) mockGetSessionForProject.mockResolvedValueOnce(session2);
         await useChatStore.getState().selectSession(sessionId);
 
         expect(useChatStore.getState().activeSessionId).toBe(sessionId);
         useChatStore.getState().dismissUserQuestion();
-        expect(useChatStore.getState().pendingUserQuestion).toBe(pending);
+        expect(
+          useChatStore.getState().pendingUserQuestionBySession.get(session1.id),
+        ).toBe(pending);
         expect(resolve).not.toHaveBeenCalled();
-        expect(abortTurn).not.toHaveBeenCalled();
+        expect(turn.aborted).toBe(false);
         expect(stop).not.toHaveBeenCalled();
 
+        const other = vi.fn();
+        runtime.register(
+          makePending(session2.id),
+          other,
+          useChatStore.setState,
+        );
         await useChatStore.getState().selectSession(session1.id);
-        useChatStore.getState().dismissUserQuestion();
-        expect(resolve).toHaveBeenCalledOnce();
-        expect(abortTurn).not.toHaveBeenCalled();
+        const answer = {
+          answers: [{ questionIndex: 0, question: "Q", text: "A" }],
+        };
+        useChatStore.getState().resolveUserQuestion(answer);
+        expect(resolve).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ content: answer }),
+        );
+        expect(other).not.toHaveBeenCalled();
+        expect(
+          useChatStore.getState().pendingUserQuestionBySession.has(session2.id),
+        ).toBe(true);
+        expect(turn.aborted).toBe(false);
       },
     );
 
-    it.each(["scene", "scope", "project"])(
+    it.each(["scene", "scope", "project", "resetForProject"])(
       "keeps the original question and turn when changing %s",
       (change) => {
-        const { pending, resolve, abortTurn, stop } = waitForQuestion();
+        const { pending, resolve, turn, stop } = waitForQuestion();
         const chat = useChatStore.getState();
         if (change === "scene") {
-          useChatStore.setState({ isStreaming: true });
+          expect(isChatSceneTransitionBlocked()).toBe(false);
           chat.setActiveSceneId("scene-2");
-          expect(useChatStore.getState().isStreaming).toBe(true);
         } else if (change === "scope") chat.setChatScope("project");
-        else chat.setActiveProjectId("proj-2");
+        else if (change === "project") chat.setActiveProjectId("proj-2");
+        else chat.resetForProject("proj-2");
 
+        expect(useChatStore.getState().isStreaming).toBe(true);
         expect(useChatStore.getState().activeSessionId).toBeNull();
-        expect(useChatStore.getState().pendingUserQuestion).toBe(pending);
+        expect(
+          useChatStore.getState().pendingUserQuestionBySession.get(session1.id),
+        ).toBe(pending);
         expect(resolve).not.toHaveBeenCalled();
-        expect(abortTurn).not.toHaveBeenCalled();
+        expect(turn.aborted).toBe(false);
         expect(stop).not.toHaveBeenCalled();
       },
     );
 
     it("can dismiss a pending question without aborting the turn", () => {
       const { resolve, abortTurn } = waitForQuestion();
-      useChatStore.getState()._cancelPendingUserQuestion({ stopTurn: false });
-      expect(useChatStore.getState().pendingUserQuestion).toBeNull();
+      useChatStore
+        .getState()
+        ._cancelPendingUserQuestion(session1.id, { stopTurn: false });
+      expect(useChatStore.getState().pendingUserQuestionBySession.size).toBe(0);
       expect(resolve).toHaveBeenCalledExactlyOnceWith(
         expect.objectContaining({
           toolCallId: "tc-1",
@@ -3329,39 +3356,64 @@ describe("useChatStore", () => {
 
     it("clears a pending question and stops streaming on stopGeneration", () => {
       const { resolve, abortTurn } = waitForQuestion();
-      useChatStore.setState({ isStreaming: true });
       useChatStore.getState().stopGeneration();
 
       const state = useChatStore.getState();
-      expect(state.pendingUserQuestion).toBeNull();
+      expect(state.pendingUserQuestionBySession.size).toBe(0);
       expect(state.isStreaming).toBe(false);
       expect(abortTurn).toHaveBeenCalledBefore(resolve);
       expect(resolve).toHaveBeenCalledOnce();
     });
 
-    it("ignores a resolve targeting a different session (no-op)", () => {
-      useChatStore.setState({
-        activeSessionId: "session-2",
-        pendingUserQuestion: makePending("session-1"),
+    it("履歴消去は回の終了を待つ前に、対象作品の質問をすべて閉じる", async () => {
+      const { runtime, resolve, turn } = waitForQuestion();
+      const second = vi.fn();
+      const other = vi.fn();
+      runtime.register(makePending(session2.id), second, useChatStore.setState);
+      runtime.register(
+        { ...makePending("other"), projectId: "proj-2" },
+        other,
+        useChatStore.setState,
+      );
+      const drained = vi.fn();
+      const unregister = registerQuiescenceProvider({
+        id: createQuiescenceProviderId("chat-question-clear-test"),
+        stage: "scoped-mutations",
+        flush: async () => {
+          drained(
+            turn.aborted,
+            resolve.mock.calls.length,
+            second.mock.calls.length,
+          );
+        },
       });
-
-      useChatStore.getState().resolveUserQuestion({ answers: [] });
-
-      // session 不一致 → 適用せず pending を残す。
-      expect(useChatStore.getState().pendingUserQuestion).not.toBeNull();
+      try {
+        await useChatStore.getState().clearProjectChatHistory("proj-1");
+        expect(drained).toHaveBeenCalledWith(true, 1, 1);
+        expect(other).not.toHaveBeenCalled();
+        expect(
+          useChatStore.getState().pendingUserQuestionBySession.has("other"),
+        ).toBe(true);
+      } finally {
+        unregister();
+      }
     });
 
-    it("clears a pending question when the answering session matches", () => {
-      useChatStore.setState({
-        activeSessionId: "session-1",
-        pendingUserQuestion: makePending("session-1"),
-      });
-
-      useChatStore.getState().resolveUserQuestion({
-        answers: [{ questionIndex: 0, question: "Q", text: "A" }],
-      });
-
-      expect(useChatStore.getState().pendingUserQuestion).toBeNull();
+    it("同じ会話の次の質問は回答まで待ち、先頭を上書きしない", () => {
+      const { runtime, pending, resolve } = waitForQuestion();
+      const second = vi.fn();
+      const next = { ...pending, toolCallId: "tc-2" };
+      runtime.register(next, second, useChatStore.setState);
+      const current = () =>
+        useChatStore.getState().pendingUserQuestionBySession.get(session1.id);
+      expect(current()).toBe(pending);
+      useChatStore.getState().dismissUserQuestion();
+      expect(resolve).toHaveBeenCalledOnce();
+      expect(second).not.toHaveBeenCalled();
+      expect(current()).toBe(next);
+      useChatStore.getState().dismissUserQuestion();
+      expect(second).toHaveBeenCalledOnce();
+      expect(current()).toBeUndefined();
     });
   });
 

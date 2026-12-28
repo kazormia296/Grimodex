@@ -14,6 +14,7 @@ import { runAgentLoop } from "@/features/chat/agent/agentLoop";
 import { DEFAULT_MAX_USER_QUESTIONS } from "@/features/chat/agent/agentLoopDefaults";
 import { executeTool } from "@/features/chat/agent/toolExecutors";
 import { useChatStore } from "@/features/chat/chatStore";
+import * as routes from "@/features/chat/turn/resolveTurnRoute";
 import { setCurrentImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
@@ -244,6 +245,142 @@ describe("AgentRun の開始から保存まで", () => {
     );
   });
 
+  function startQuestion() {
+    const create = vi.spyOn(routes, "createTurnControl");
+    vi.mocked(chatApi.sendAgentMessage).mockResolvedValueOnce({
+      stopReason: "tool_use",
+      blocks: [
+        {
+          type: "tool_use",
+          name: "ask_user",
+          id: "ask",
+          input: { questions: [{ question: "質問" }] },
+        },
+      ],
+    });
+    const sending = useChatStore.getState().sendMessage("作者の発言");
+    const waiting = () =>
+      useChatStore.getState().pendingUserQuestionBySession.has(session.id);
+    const ready = async () => {
+      await vi.waitFor(() => expect(waiting()).toBe(true));
+      expect(useChatStore.getState().isStreaming).toBe(true);
+      return create.mock.results[0]!.value as ReturnType<
+        typeof routes.createTurnControl
+      >;
+    };
+    return { sending, waiting, ready };
+  }
+
+  it.each(["会話", "場面", "スコープ", "プロジェクト", "別会話で停止"])(
+    "送信中の質問を残して切り替え、元の会話で続ける（%s）",
+    async (change) => {
+      const other = { ...session, id: "other" };
+      vi.spyOn(chatApi, "listMessages").mockResolvedValue([]);
+      vi.mocked(chatApi.getSessionForProject).mockImplementation(async (id) =>
+        id === session.id ? session : other,
+      );
+      const { ready, sending, waiting } = startQuestion();
+      try {
+        const turn = await ready();
+        const chat = useChatStore.getState();
+        if (change === "場面") chat.setActiveSceneId("scene-2");
+        else if (change === "スコープ") chat.setChatScope("project");
+        else if (change === "プロジェクト")
+          chat.setActiveProjectId("project-2");
+        else await chat.selectSession(other.id);
+        expect(useChatStore.getState().activeSessionId).not.toBe(session.id);
+        expect(waiting()).toBe(true);
+        expect(turn.aborted).toBe(false);
+        if (change === "別会話で停止") {
+          chat.stopGeneration();
+          expect(turn.aborted).toBe(true);
+          expect(waiting()).toBe(false);
+          return;
+        }
+        if (change === "場面") chat.setActiveSceneId("scene");
+        if (change === "スコープ") chat.setChatScope("scene");
+        if (change === "プロジェクト")
+          chat.setActiveProjectId(session.projectId);
+        await chat.selectSession(session.id);
+        expect(useChatStore.getState().activeSessionId).toBe(session.id);
+        chat.resolveUserQuestion({
+          answers: [{ questionIndex: 0, question: "質問", text: "回答" }],
+        });
+        expect(waiting()).toBe(false);
+        await sending;
+        expect(turn.aborted).toBe(false);
+        expect(chatApi.sendAgentMessage).toHaveBeenCalledTimes(2);
+      } finally {
+        if (waiting()) useChatStore.getState().stopGeneration();
+        await sending;
+      }
+    },
+  );
+
+  it("外部の再読込で元の場面が消えた時だけ質問と回を閉じる", async () => {
+    const { processExternalEventsForTest } =
+      await import("@/features/concurrency/externalWriteFeed");
+    const { registerExternalWriteProjectors } =
+      await import("@/application/externalWrites/externalWriteProjectors");
+    registerExternalWriteProjectors({
+      reloadForeshadows: vi.fn(),
+      bumpChronicleRevision: vi.fn(),
+      reloadPlotThreads: vi.fn(),
+      reloadLabels: vi.fn(),
+      reloadProjects: vi.fn(),
+    });
+    const reload = () =>
+      processExternalEventsForTest(
+        [
+          {
+            id: 1,
+            eventUid: "event",
+            projectId: session.projectId,
+            sessionId: "external",
+            sequence: 1,
+            domain: "grid",
+            opType: "node.delete",
+            entityType: "node",
+            entityId: "scene",
+            sceneId: "scene",
+            payload: "{}",
+            timestamp: 1,
+            prevHash: "0",
+            hash: "1",
+          },
+        ],
+        session.projectId,
+      );
+    const tree = useTreeStore.getState();
+    useTreeStore.setState({
+      activeSceneId: "scene",
+      nodes: [
+        { id: "scene", nodeType: "scene" } as (typeof tree.nodes)[number],
+      ],
+      reloadTreeOrThrow: vi.fn().mockResolvedValue(undefined),
+    });
+    const { ready, sending, waiting } = startQuestion();
+    try {
+      const turn = await ready();
+      await reload();
+      expect(waiting()).toBe(true);
+      expect(turn.aborted).toBe(false);
+      useTreeStore.setState({
+        reloadTreeOrThrow: async () =>
+          useTreeStore.setState({ activeSceneId: "fallback", nodes: [] }),
+      });
+      await reload();
+      expect(waiting()).toBe(false);
+      expect(turn.aborted).toBe(true);
+    } finally {
+      if (useChatStore.getState().pendingUserQuestionBySession?.size)
+        useChatStore.getState().stopGeneration();
+      await sending;
+      useTreeStore.setState(tree);
+    }
+    expect(chatApi.sendAgentMessage).toHaveBeenCalledOnce();
+  });
+
   it("結果、質問、回答、計数を順に送り、遅い通知も次の送信より先に通す", async () => {
     const firstCut = deferred();
     invokeCheckpoint.mockImplementationOnce(() => firstCut.promise);
@@ -263,9 +400,10 @@ describe("AgentRun の開始から保存まで", () => {
     const sending = useChatStore.getState().sendMessage("作者の発言");
     try {
       await vi.waitFor(() =>
-        expect(useChatStore.getState().pendingUserQuestion?.toolCallId).toBe(
-          "ask",
-        ),
+        expect(
+          useChatStore.getState().pendingUserQuestionBySession.get(session.id)
+            ?.toolCallId,
+        ).toBe("ask"),
       );
       useChatStore.getState().dismissUserQuestion();
       await vi.waitFor(() => expect(invokeCheckpoint).toHaveBeenCalledOnce());

@@ -171,7 +171,6 @@ export function clearedSessionScopeState(): Partial<ChatState> {
     agentProgress: null,
     agentContinuation: null,
     subAgentProgress: null,
-    pendingUserQuestion: null,
   };
 }
 

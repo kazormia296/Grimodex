@@ -390,6 +390,7 @@ async function setup() {
     () =>
       ({
         activeSessionId: "session",
+        pendingUserQuestionBySession: new Map(),
         activeProjectId: "project",
         activeSceneId: "scene",
         chatScope: "scene",
@@ -403,7 +404,6 @@ async function setup() {
   chat.setState(
     createChatUserQuestionStoreActions({
       get: chat.getState,
-      set: chat.setState,
       runtime: question,
       abortTurn: () => runtime.coordinator.abort(),
     }),
@@ -2942,7 +2942,7 @@ async function waitForAnswer(approval = false, child = false) {
         ? mocks.invoke.mock.calls.some(
             ([cmd]) => cmd === AGENT_APPROVAL_BEGIN_COMMAND,
           )
-        : !!chat.getState().pendingUserQuestion,
+        : chat.getState().pendingUserQuestionBySession.has("session"),
     ).toBe(true);
     expect(injections()).toHaveLength(1);
   });
@@ -2955,7 +2955,7 @@ async function waitForAnswer(approval = false, child = false) {
     answer: () => {
       if (approval) decision.resolve({ kind: "rejected" });
       else
-        question.resolve({
+        question.resolve("session", {
           toolCallId: ask.id,
           name: ask.name,
           content: { answers: ["答え"] },
@@ -2976,20 +2976,54 @@ function expectDelivery(index: number, value: string, cache = true) {
   expect(audit.operationId).toBe(notificationRequests()[0]!.operationId);
 }
 
-it("再開中に権限を失うと回答待ちを解決して回を止める", async () => {
+it("再開中は表示を切り替えても質問が残り、元の会話の回答で続く", async () => {
   const { chat, runtime, task } = await waitForAnswer();
-  const turn = runtime.coordinator.current();
-  mocks.restricted = true;
+  const turn = runtime.coordinator.current()!;
+  expect(chat.getState().isStreaming).toBe(true);
+  chat.setState({
+    activeSessionId: "other",
+    activeSceneId: "other-scene",
+    chatScope: "project",
+    messages: [],
+  });
   const { useAiSettingsStore } = await import("@/features/chat/store");
   useAiSettingsStore.setState({ chatModelOverride: null });
-
-  expect(turn?.aborted).toBe(true);
-  expect(chat.getState().pendingUserQuestion).toBeNull();
+  expect(turn.aborted).toBe(false);
+  expect(chat.getState().pendingUserQuestionBySession.has("session")).toBe(
+    true,
+  );
+  chat.setState({
+    activeSessionId: "session",
+    activeSceneId: "scene",
+    chatScope: "scene",
+    messages: originalRows(),
+  });
+  chat.getState().dismissUserQuestion();
   await task;
-  expect(runtime.coordinator.current()).toBeNull();
-  expect(mocks.send).not.toHaveBeenCalled();
-  expect(events()).toEqual(["resume_ack", "closed"]);
+  expect(turn.aborted).toBe(false);
+  expect(mocks.send).toHaveBeenCalledOnce();
+  expect(chat.getState().pendingUserQuestionBySession.size).toBe(0);
 });
+
+it.each(["session", "other"])(
+  "再開中に権限を失うと回答待ちを解決して回を止める（表示: %s）",
+  async (activeSessionId) => {
+    const { chat, runtime, task } = await waitForAnswer();
+    const turn = runtime.coordinator.current();
+    chat.setState({ activeSessionId });
+    expect(turn?.aborted).toBe(false);
+    mocks.restricted = true;
+    const { useAiSettingsStore } = await import("@/features/chat/store");
+    useAiSettingsStore.setState({ chatModelOverride: null });
+
+    expect(turn?.aborted).toBe(true);
+    expect(chat.getState().pendingUserQuestionBySession.size).toBe(0);
+    await task;
+    expect(runtime.coordinator.current()).toBeNull();
+    expect(mocks.send).not.toHaveBeenCalled();
+    expect(events()).toEqual(["resume_ack", "closed"]);
+  },
+);
 
 it("再開の注入：保留中に非公開にした項目はどちらの通知にも載せない", async () => {
   mocks.prepare.mockResolvedValueOnce(context("人物"));

@@ -242,6 +242,7 @@ function resetStore() {
     messages: [],
     streamingDraft: null,
     sessions: [],
+    pendingUserQuestionBySession: new Map(),
     isStreaming: false,
     isLoadingSessions: false,
     isLoadingMessages: false,
@@ -284,6 +285,57 @@ describe("ChatPanel", () => {
         name: "Codex/Snippet を Spotlight",
       }),
     ).toBeDisabled();
+  });
+
+  it("質問は元の会話だけに表示し、別の会話からも一覧で回答待ちを確認できる", async () => {
+    const session = (await chatApi.getSessionForProject("A", "proj-1"))!;
+    const question = {
+      projectId: "proj-1",
+      sceneId: null,
+      sessionId: "A",
+      toolCallId: "ask",
+      dismissNote: "",
+      spec: {
+        questions: [
+          {
+            question: "どちらに進む？",
+            kind: "text" as const,
+            options: [],
+            allowFreeText: true,
+          },
+        ],
+      },
+    };
+    const sessions = [
+      { ...session, title: "会話A" },
+      { ...session, id: "B", title: "会話B" },
+    ];
+    vi.mocked(chatApi.listSessions).mockResolvedValue(sessions);
+    useChatStore.setState({
+      isStreaming: true,
+      chatScope: "project",
+      activeSessionId: "B",
+      pendingUserQuestionBySession: new Map([["A", question]]),
+      sessions,
+    });
+    const user = userEvent.setup();
+    render(<ChatPanel />);
+    const viewport = screen.getByTestId("chat-scroll-container");
+    expect(viewport).not.toHaveTextContent("どちらに進む？");
+    expect(viewport).not.toHaveTextContent("答えを待っている");
+    await user.click(screen.getByRole("button", { name: "Sessions" }));
+    const title = await screen.findByText("会話A");
+    expect(title.parentElement).toHaveTextContent("答えを待っている");
+    expect(screen.getByText("会話B").parentElement).not.toHaveTextContent(
+      "答えを待っている",
+    );
+    await user.click(title);
+    await waitFor(() =>
+      expect(useChatStore.getState().activeSessionId).toBe("A"),
+    );
+    vi.mocked(chatApi.listSessions).mockResolvedValue([]);
+    expect(viewport).toHaveTextContent("答えを待っている");
+    expect(viewport).toHaveTextContent("どちらに進む？");
   });
 
   it("renders empty state when no messages", () => {

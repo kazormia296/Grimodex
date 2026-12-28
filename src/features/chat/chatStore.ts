@@ -201,7 +201,7 @@ export const useChatStore = create<ChatState>()((set, get, store) => ({
   agentProgress: null,
   subAgentProgress: null,
   agentContinuation: null,
-  pendingUserQuestion: null,
+  pendingUserQuestionBySession: new Map(),
   ragEnabled: false,
   chatScope: "scene",
   scopeAnchorId: null,
@@ -358,11 +358,11 @@ export const useChatStore = create<ChatState>()((set, get, store) => ({
   }),
 
   ...createChatUserQuestionStoreActions({
-    set,
     get,
     runtime: userQuestionRuntime,
-    abortTurn: () => {
-      turnRuntime.coordinator.abort();
+    abortTurn: (sessionId) => {
+      const turn = turnRuntime.coordinator.current();
+      if (turn?.sessionId === sessionId) turnRuntime.coordinator.abort(turn);
     },
   }),
 

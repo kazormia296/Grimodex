@@ -928,6 +928,8 @@ export function createChatTurnStoreActions(
           const handleAskUserTool = h.createAskUserToolHandler({
             set,
             runtime: userQuestionRuntime,
+            projectId: turnProjectId,
+            sceneId: effectiveSceneId,
             getSessionId: () => sessionIdForPersist ?? activeSessionId,
             dismissNote: agentControl.userDismissMessage,
             checkpoint: agentRun?.checkpoint,
@@ -1363,12 +1365,10 @@ export function createChatTurnStoreActions(
               : {}),
           });
         } finally {
-          // Preparation may stop before run() owns the attempt's cleanup.
           mastraTurnAttempt?.release();
-          // 例外で抜けた場合も含め、回答待ちの ask_user を確実に解決して
-          // awaiting 中のループ Promise をリークさせない。中断フラグもリセット。
+          // 準備中の停止や例外でも、この回の回答待ちを残さない。
           if (isCurrentTurn()) {
-            get()._cancelPendingUserQuestion();
+            get()._cancelPendingUserQuestion(sendControl.sessionId);
             turnRuntime.clearActiveRouteIf(turnRoute);
             turnCoordinator.release(sendControl);
             set({

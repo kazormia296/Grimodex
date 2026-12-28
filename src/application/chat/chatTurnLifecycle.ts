@@ -606,7 +606,7 @@ export function createChatTurnLifecycle(
     if (!agentTransportWillFinalize) {
       turnRuntime.runStreamCleanup();
     }
-    get()._cancelPendingUserQuestion();
+    get()._cancelPendingUserQuestion(stoppedSessionId);
     set({
       isStreaming: agentTransportWillFinalize,
       agentProgress: null,

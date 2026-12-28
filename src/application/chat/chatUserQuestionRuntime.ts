@@ -1,72 +1,115 @@
-import type { ChatStoreActionPorts } from "./chatStoreActionPorts";
-import type { ChatState } from "./chatStoreTypes";
+import type {
+  ChatStoreActionPorts,
+  ChatStoreSet,
+} from "./chatStoreActionPorts";
+import type { ChatState, PendingUserQuestion } from "./chatStoreTypes";
 import {
   buildAskUserResult,
   dismissedAskUserResult,
 } from "@/features/chat/agent/askUser";
-import type {
-  AskUserContent,
-  ToolResult,
-} from "@/features/chat/agent/agentTypes";
+import type { ToolResult } from "@/features/chat/agent/agentTypes";
+
+type SessionId = PendingUserQuestion["sessionId"];
+type Resolve = (result: ToolResult) => void;
 
 export interface ChatUserQuestionRuntime {
-  register: (resolve: (result: ToolResult) => void) => void;
-  resolve: (result: ToolResult) => void;
-  cancel: (result: ToolResult) => void;
+  register: (
+    question: PendingUserQuestion,
+    resolve: Resolve,
+    set: ChatStoreSet,
+  ) => void;
+  resolve: (sessionId: SessionId, result: ToolResult) => void;
+  cancel: (sessionId: SessionId, toolCallId?: string) => void;
 }
 
 export function createChatUserQuestionRuntime(): ChatUserQuestionRuntime {
-  let resolver: ((result: ToolResult) => void) | null = null;
-
+  // 並列の道具呼び出しでも、各会話の先頭だけを表示する。
+  const queues = new Map<
+    SessionId,
+    { question: PendingUserQuestion; resolve: Resolve; set: ChatStoreSet }[]
+  >();
+  const publish = (set: ChatStoreSet) => {
+    const pendingUserQuestionBySession = new Map<
+      SessionId,
+      PendingUserQuestion
+    >();
+    for (const [id, queue] of queues)
+      pendingUserQuestionBySession.set(id, queue[0]!.question);
+    set({ pendingUserQuestionBySession });
+  };
   return {
-    register(resolve) {
-      resolver = resolve;
+    register(question, resolve, set) {
+      const queue = queues.get(question.sessionId) ?? [];
+      queue.push({ question, resolve, set });
+      if (queue.length > 1) return;
+      queues.set(question.sessionId, queue);
+      publish(set);
     },
-    resolve(result) {
-      resolver?.(result);
-      resolver = null;
+    resolve(sessionId, result) {
+      const queue = queues.get(sessionId);
+      const head = queue?.[0];
+      if (!queue || !head || head.question.toolCallId !== result.toolCallId)
+        return;
+      queue.shift();
+      if (!queue.length) queues.delete(sessionId);
+      publish(head.set);
+      head.resolve(result);
     },
-    cancel(result) {
-      if (!resolver) return;
-      resolver(result);
-      resolver = null;
+    cancel(sessionId, toolCallId) {
+      const queue = queues.get(sessionId);
+      if (!queue) return;
+      const index =
+        toolCallId === undefined
+          ? 0
+          : queue.findIndex(
+              ({ question }) => question.toolCallId === toolCallId,
+            );
+      if (index < 0) return;
+      const removed = queue.splice(
+        index,
+        toolCallId === undefined ? queue.length : 1,
+      );
+      if (!queue.length) queues.delete(sessionId);
+      if (index === 0) publish(removed[0]!.set);
+      for (const { question, resolve } of removed) {
+        resolve(
+          dismissedAskUserResult(question.toolCallId, question.dismissNote),
+        );
+      }
     },
   };
 }
 
 export function createChatUserQuestionStoreActions(
-  ports: ChatStoreActionPorts & {
+  ports: Pick<ChatStoreActionPorts, "get"> & {
     runtime: ChatUserQuestionRuntime;
-    abortTurn: () => void;
+    abortTurn: (sessionId: SessionId) => void;
   },
 ): Pick<
   ChatState,
   "resolveUserQuestion" | "dismissUserQuestion" | "_cancelPendingUserQuestion"
 > {
-  const { get, set, runtime } = ports;
+  const { get, runtime } = ports;
   return {
-    resolveUserQuestion: (answer: AskUserContent) => {
-      const pending = get().pendingUserQuestion;
-      if (!pending) return;
-      if (pending.sessionId !== get().activeSessionId) return;
+    resolveUserQuestion: (answer, expected) => {
+      const { activeSessionId, pendingUserQuestionBySession } = get();
+      const pending = pendingUserQuestionBySession.get(activeSessionId);
+      if (!pending || (expected && pending !== expected)) return;
       runtime.resolve(
+        activeSessionId,
         buildAskUserResult(pending.toolCallId, answer, pending.dismissNote),
       );
-      set({ pendingUserQuestion: null });
     },
-
-    dismissUserQuestion: () => {
-      get().resolveUserQuestion({ answers: [], dismissed: true });
+    dismissUserQuestion: (expected) => {
+      get().resolveUserQuestion({ answers: [], dismissed: true }, expected);
     },
-
-    _cancelPendingUserQuestion: (options) => {
-      const pending = get().pendingUserQuestion;
-      if (!pending) return;
-      if (options?.stopTurn !== false) ports.abortTurn();
-      runtime.cancel(
-        dismissedAskUserResult(pending.toolCallId, pending.dismissNote),
-      );
-      set({ pendingUserQuestion: null });
+    _cancelPendingUserQuestion: (
+      sessionId = get().activeSessionId,
+      options,
+    ) => {
+      if (!get().pendingUserQuestionBySession.has(sessionId)) return;
+      if (options?.stopTurn !== false) ports.abortTurn(sessionId);
+      runtime.cancel(sessionId);
     },
   };
 }
