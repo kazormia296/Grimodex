@@ -56,7 +56,6 @@ async function runEffect<T>(
   if (effect === "consistency") {
     try {
       for (const scene of scenes) {
-        if (!scene.text.trim()) continue;
         if (await isBodyChanged(scene)) {
           return {
             kind: "failed",
@@ -94,6 +93,7 @@ async function runEffect<T>(
           await save(effect, scenes[index]!, outcome.response);
           savedCount += 1;
         } catch (error) {
+          cancelled ||= signal.aborted;
           failures.push(errorText(error));
         }
       }
