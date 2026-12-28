@@ -141,6 +141,18 @@ function start(overrides: Record<string, unknown> = {}) {
   };
 }
 
+it("Agent オフの明示は true と道具なしの組だけ受ける", () => {
+  expect(parseMastraAgentTurnStartRequest(start({ agentOff: true })).ok).toBe(
+    true,
+  );
+  for (const extra of [
+    { agentOff: "true" },
+    { agentOff: true, tools: ["list_chapters"] },
+  ]) {
+    expect(parseMastraAgentTurnStartRequest(start(extra)).ok).toBe(false);
+  }
+});
+
 function question(overrides: Record<string, unknown> = {}) {
   return {
     turnId: TURN_ID,
