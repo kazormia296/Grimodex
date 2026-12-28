@@ -322,6 +322,20 @@ async fn owner_workspace_scene_and_terminal_are_checked_before_writes() {
     assert_eq!(f.count(), 0);
 }
 
+#[test]
+fn missing_run_invalidates_result_owner_before_registry_release() {
+    let f = Fixture::new("http://127.0.0.1:1", |_| true);
+    consistency_sql(&f.runtime.db, "DELETE FROM post_effect_runs WHERE id='run'");
+    assert_eq!(f.audit().unwrap_err().kind(), "owner_invalid");
+    assert_eq!(f.save().unwrap_err().kind(), "owner_invalid");
+    assert_eq!(
+        f.fail("worker", "error").unwrap_err().kind(),
+        "owner_invalid"
+    );
+    assert!(f.events().is_empty());
+    assert_eq!(f.count(), 0);
+}
+
 #[tokio::test]
 async fn invalid_rows_and_parse_or_save_failures_preserve_ai_success() {
     for kind in ["parse", "save"] {

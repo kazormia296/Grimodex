@@ -2,6 +2,7 @@
 use super::*;
 use crate::audit::AuditTerminalGuard;
 use crate::{PostEffectAiOutput, SceneResult};
+use rusqlite::OptionalExtension;
 
 #[derive(Clone, Copy, Debug)]
 pub struct SavedScene {
@@ -55,13 +56,16 @@ impl SendRegistry {
         let status: String = run
             .db
             .with_conn(|conn| {
-                Ok(conn.query_row(
-                    "SELECT status FROM post_effect_runs WHERE id=? AND project_id=?",
-                    params![run.id, run.project],
-                    |row| row.get(0),
-                )?)
+                Ok(conn
+                    .query_row(
+                        "SELECT status FROM post_effect_runs WHERE id=? AND project_id=?",
+                        params![run.id, run.project],
+                        |row| row.get(0),
+                    )
+                    .optional()?)
             })
-            .map_err(|e| Database(e.into()))?;
+            .map_err(|e| Database(e.into()))?
+            .ok_or(OwnerInvalid)?;
         if status != "running" && !(status == "cancelled" && run.aborts.is_aborted(&run.id)) {
             return Err(OwnerInvalid);
         }
