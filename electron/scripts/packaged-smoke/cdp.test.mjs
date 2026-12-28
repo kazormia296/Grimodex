@@ -24,6 +24,8 @@ async function fakeCdp({ targets }) {
       const mask = data.subarray(offset, offset + 4);
       const payload = Buffer.from(data.subarray(offset + 4, offset + 4 + length).map((byte, index) => byte ^ mask[index % 4]));
       const message = JSON.parse(payload.toString("utf8"));
+      if (message.params.expression === "child-expression")
+        assert.equal(message.sessionId, "child");
       const reply = Buffer.from(JSON.stringify({ id: message.id, result: { result: { value: message.params.expression === "fail" ? undefined : 42 }, ...(message.params.expression === "fail" ? { exceptionDetails: { text: "boom" } } : {}) } }));
       const head = reply.length < 126 ? Buffer.from([0x81, reply.length]) : Buffer.from([0x81, 126, reply.length >> 8, reply.length & 0xff]);
       socket.write(Buffer.concat([head, reply]));
@@ -47,6 +49,11 @@ test("evaluate は値を返し、例外を throw する。閉じた後の send �
     const { target } = await waitForTarget(cdp.port, { timeoutMs: 5000 });
     const session = await connectCdp(target.webSocketDebuggerUrl);
     assert.equal(await evaluate(session, "1 + 1", { timeoutMs: 5000 }), 42);
+    await session.send(
+      "Runtime.evaluate",
+      { expression: "child-expression" },
+      { sessionId: "child" },
+    );
     await assert.rejects(evaluate(session, "fail", { timeoutMs: 5000 }), /boom/);
     await session.close();
     const started = Date.now();

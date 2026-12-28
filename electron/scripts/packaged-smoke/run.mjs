@@ -35,6 +35,7 @@ import { launchOwned, settlesWithin, terminateOwned } from "./process-tree.mjs";
 import { verifyCdpPortOwner } from "./port-owner.mjs";
 import { NL_ALLOWED_NAMES, NL_NETLOG_ONLY } from "../webrtc-block-probe-nc1.mjs";
 import { CONFIGS, MATRIX_FLAGS, formatVerdict, judgeOs } from "./verdict.mjs";
+import { probeView, withViewObserver } from "./view-probe.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const scriptsDir = path.resolve(here, "..");
@@ -132,11 +133,15 @@ export function electronDist({ resolve = (specifier) => import.meta.resolve(spec
 export function childEnv(base, { home, tmp, platform = process.platform, extra = {} }) {
   const env = { ...base };
   for (const key of Object.keys(env)) {
-    if (/^(WAYLAND_DISPLAY|WAYLAND_SOCKET|XDG_SESSION_TYPE|DBUS_SESSION_BUS_ADDRESS|ELECTRON_RENDERER_URL|ELECTRON_RUN_AS_NODE|NODE_OPTIONS)$/.test(key)
-      || /^(http|https|all|no|ftp)_proxy$/i.test(key)
-      || /^GRIMODEX_/.test(key)
-      || /^PROBE_/.test(key)
-      || key === "LD_PRELOAD") {
+    if (
+      /^(DISPLAY|XAUTHORITY|WAYLAND_DISPLAY|WAYLAND_SOCKET|XDG_SESSION_TYPE|DBUS_SESSION_BUS_ADDRESS|ELECTRON_RENDERER_URL|ELECTRON_RUN_AS_NODE|NODE_OPTIONS)$/.test(
+        key,
+      ) ||
+      /^(http|https|all|no|ftp)_proxy$/i.test(key) ||
+      /^GRIMODEX_/.test(key) ||
+      /^PROBE_/.test(key) ||
+      key === "LD_PRELOAD"
+    ) {
       delete env[key];
     }
   }
@@ -148,7 +153,10 @@ export function childEnv(base, { home, tmp, platform = process.platform, extra =
     env.XDG_STATE_HOME = path.join(home, ".local", "state");
     env.TMPDIR = tmp;
   }
-  if (platform === "linux") env.ELECTRON_OZONE_PLATFORM_HINT = "x11";
+  if (platform === "linux") {
+    env.XDG_RUNTIME_DIR = home;
+    env.ELECTRON_OZONE_PLATFORM_HINT = "x11";
+  }
   return Object.assign(env, extra);
 }
 
@@ -421,7 +429,7 @@ export async function runProbeMain({ config, work, bundles, observers, nonce, la
   const netLog = path.join(work, "netlog.json");
   const home = path.join(work, "home");
   const tmp = path.join(work, "tmp");
-  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(home, { recursive: true, mode: 0o700 });
   fs.mkdirSync(tmp, { recursive: true });
   const dnsLogFile = platform === "linux" && args.dnsLog ? path.join(work, "dns.log") : "";
   const env = childEnv(process.env, {
@@ -477,10 +485,16 @@ export async function runProbeMain({ config, work, bundles, observers, nonce, la
 /**
  * CDP で攻撃 JS を注入する（packaged の構成）。target を待ち、**CDP の port を owned の process tree が listen していると確かめて
  * から**接続する（別の Grimodex に攻撃 JS を注入しない。確かめられなければ接続も評価もしない）。依存（target の待ち、port の
- * owner の確認、接続、評価、script の読込）は試験が差し替える。戻り値: { cdp, pageShims, pageShimIds, rendererResults }
+ * owner の確認、接続、評価、script の読込）は試験が差し替える。戻り値: { cdp, pageShims, pageShimIds, rendererResults, view }
  */
 export async function injectAttack({
-  cdpPort, owner, platform, probeArgs, verifyPortOwner = verifyCdpPortOwner,
+  cdpPort,
+  owner,
+  platform,
+  probeArgs,
+  viewPort,
+  probeViewFn = probeView,
+  verifyPortOwner = verifyCdpPortOwner,
   waitTarget = waitForTarget, connect = connectCdp, evaluateFn = evaluate, readScript = () => fs.readFileSync(RENDERER_SCRIPT, "utf8"),
   fetchVersion = async (port) => {
     const response = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(5_000) });
@@ -491,6 +505,7 @@ export async function injectAttack({
   const pageShims = [];
   const pageShimIds = [];
   let rendererResults = [];
+  let view;
   let session = null;
   try {
     const { target, waitedMs } = await waitTarget(cdpPort, { timeoutMs: LIMITS.targetMs, isAlive: owner.isAlive });
@@ -510,6 +525,11 @@ export async function injectAttack({
       if (Date.now() - readyStarted > LIMITS.pageReadyMs) throw new Error("document.readyState が complete にならない");
       await sleep(250);
     }
+    view = await probeViewFn(
+      (method, params, sessionId) =>
+        session.send(method, params, { sessionId, timeoutMs: 10_000 }),
+      viewPort,
+    );
     if (await evaluateFn(session, FORM_SUBMIT_SHIM, { timeoutMs: 10_000 }) === "form-submit-shim") {
       pageShims.push(FORM_SUBMIT_SHIM_NOTE);
       pageShimIds.push(FORM_SUBMIT_SHIM_ID);
@@ -524,18 +544,33 @@ export async function injectAttack({
   } finally {
     if (session) await session.close();
   }
-  return { cdp, pageShims, pageShimIds, rendererResults };
+  return { cdp, pageShims, pageShimIds, rendererResults, view };
 }
 
 /** packaged の実行体を走らせ、CDP で攻撃 JS を注入する */
 /** packaged の構成（export は配線の試験のため。launch／terminate／inject は試験が差し替える） */
-export async function runPackaged({ work, observers, nonce, lan, args, platform, packagedApp, track, verifyPortOwner = verifyCdpPortOwner, launch: launchFn = launchOwned, terminate = terminateOwned, inject = injectAttack }) {
+export async function runPackaged({
+  work,
+  observers,
+  nonce,
+  lan,
+  args,
+  platform,
+  packagedApp,
+  viewPort,
+  track,
+  verifyPortOwner = verifyCdpPortOwner,
+  launch: launchFn = launchOwned,
+  terminate = terminateOwned,
+  inject = injectAttack,
+}) {
   const cdpPort = await freePort();
   const netLog = path.join(work, "netlog.json");
   const home = path.join(work, "home");
   const tmp = path.join(work, "tmp");
   const userData = path.join(work, "userData");
-  for (const dir of [home, tmp, userData]) fs.mkdirSync(dir, { recursive: true });
+  for (const dir of [home, tmp, userData])
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const userDataSeed = seedUserData(userData);
   const dnsLogFile = platform === "linux" && args.dnsLog ? path.join(work, "dns.log") : "";
   const env = childEnv(process.env, {
@@ -545,8 +580,17 @@ export async function runPackaged({ work, observers, nonce, lan, args, platform,
   const appArgs = [`--remote-debugging-port=${cdpPort}`, `--log-net-log=${netLog}`, "--net-log-capture-mode=Everything"];
   const launch = wrapForPlatform(packagedApp.executable, appArgs, platform);
   const owner = track(launchFn({ ...launch, env, cwd: work, exeDir: packagedApp.appDir, label: "packaged", platform }));
-  const { cdp, pageShims, pageShimIds, rendererResults } = await inject({
-    cdpPort, owner, platform, probeArgs: probeArgsFor({ nonce, ports: observers.ports, lan: lan ?? "192.0.2.1" }), verifyPortOwner,
+  const { cdp, pageShims, pageShimIds, rendererResults, view } = await inject({
+    cdpPort,
+    owner,
+    platform,
+    viewPort,
+    probeArgs: probeArgsFor({
+      nonce,
+      ports: observers.ports,
+      lan: lan ?? "192.0.2.1",
+    }),
+    verifyPortOwner,
   });
   const lifecycle = await terminate(owner);
   track.release(owner, lifecycle);
@@ -567,6 +611,7 @@ export async function runPackaged({ work, observers, nonce, lan, args, platform,
   return {
     executable: path.relative(path.dirname(packagedApp.appDir), packagedApp.executable).split(path.sep).join("/"),
     userDataSeed,
+    view,
     cdp,
     pageShims,
     pageShimIds,
@@ -590,9 +635,16 @@ async function runConfig(config, context) {
   try {
     observers = await startObservers({ nonce, lan: context.lan, withDoh: config === "baseline", work });
     const common = { work, observers, nonce, lan: context.lan, args: context.args, platform: context.platform, track: context.track };
-    const body = config === "packaged"
-      ? await runPackaged({ ...common, packagedApp: context.packagedApp })
-      : await runProbeMain({ ...common, config, bundles: context.bundles });
+    const body =
+      config === "packaged"
+        ? await withViewObserver((viewPort) =>
+            runPackaged({
+              ...common,
+              packagedApp: context.packagedApp,
+              viewPort,
+            }),
+          )
+        : await runProbeMain({ ...common, config, bundles: context.bundles });
     record = {
       label: `${context.osLabel}-${config}`,
       config,

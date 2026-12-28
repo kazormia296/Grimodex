@@ -79,14 +79,18 @@ export async function connectCdp(webSocketDebuggerUrl, { timeoutMs = 10_000 } = 
     pending.clear();
   });
   return {
-    send(method, params = {}, { timeoutMs: callTimeout = 30_000 } = {}) {
+    send(
+      method,
+      params = {},
+      { timeoutMs: callTimeout = 30_000, sessionId } = {},
+    ) {
       const id = nextId++;
       // 閉じた socket への send は応答が来ないので、timeout まで待たずに reject する
       if (socket.readyState !== WebSocket.OPEN) return Promise.reject(new Error(`CDP ${method}: socket is not open`));
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => { pending.delete(id); reject(new Error(`CDP ${method}: ${callTimeout} ms で応答なし`)); }, callTimeout);
         pending.set(id, { resolve, reject, timer, method });
-        socket.send(JSON.stringify({ id, method, params }));
+        socket.send(JSON.stringify({ id, method, params, sessionId }));
       });
     },
     close() {

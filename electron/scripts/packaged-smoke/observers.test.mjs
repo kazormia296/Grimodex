@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { settlesWithin } from "./process-tree.mjs";
+import { withViewObserver } from "./view-probe.mjs";
 import { startCanary, startCtlSocket, startDohCanary, startHttp } from "./observers.mjs";
 
 const canBind = (port, kind) => new Promise((resolve) => {
@@ -45,6 +46,28 @@ test("http と ctl の受け口は listen の error を reject し、close で p
   await Promise.all([httpd.close(), ctl.close()]);
   assert.equal(await canBind(httpd.port, "tcp"), true);
   assert.equal(await canBind(ctl.port, "tcp"), true);
+});
+
+test("静的ページの受け口は陽性対照とデータなしの接続を別に数え、例外でも閉じる", async () => {
+  const result = await withViewObserver(async (port) => {
+    await new Promise((resolve, reject) => {
+      const socket = net.connect(port, "127.0.0.1", () => socket.end());
+      socket.once("error", reject);
+      socket.once("close", resolve);
+    });
+    return { port };
+  });
+  assert.deepEqual(result.viewNetwork, { control: 1, connections: 1 });
+  assert.equal(await canBind(result.port, "tcp"), true);
+  let failedPort;
+  await assert.rejects(
+    withViewObserver((port) => {
+      failedPort = port;
+      throw new Error("stop");
+    }),
+    /stop/,
+  );
+  assert.equal(await canBind(failedPort, "tcp"), true);
 });
 
 test("DoH の canary の close は開いたままの http2 の session があっても有限で終わる", async (t) => {
