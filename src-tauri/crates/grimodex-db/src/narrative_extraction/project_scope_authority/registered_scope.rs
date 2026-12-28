@@ -28,6 +28,7 @@ type Packed<T> = Result<T, CopyError>;
 #[cfg(test)]
 thread_local! {
     pub(crate) static COPY_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static DECODE_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static COPY_FAULT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
 }
 
@@ -358,6 +359,18 @@ impl RegisteredScope {
     }
 
     pub(crate) fn decode(&self) -> anyhow::Result<LiveProjectScopeRead> {
+        #[cfg(test)]
+        {
+            DECODE_ATTEMPTS.set(DECODE_ATTEMPTS.get() + 1);
+            if injected("decode") {
+                anyhow::bail!("injected decode failure");
+            }
+        }
+        #[cfg(all(not(test), feature = "nir1-c-query-test-seam"))]
+        if injected("decode-oom") {
+            // Exceed the worker's fixed query region with a real Rust allocation.
+            std::hint::black_box(Vec::<u8>::with_capacity(16 * 1024 * 1024 + 1));
+        }
         let arena = std::str::from_utf8(&self.bytes)?;
         let text = |Span(start, end)| &arena[start as usize..end as usize];
         let axis = |value| match value {
@@ -427,6 +440,11 @@ impl RegisteredScope {
                 updated_at: text(row.updated_at).to_owned(),
             };
             scene_bindings.insert(binding.scene_id.clone(), binding);
+        }
+        #[cfg(all(not(test), feature = "nir1-c-query-test-seam"))]
+        if let Some(path) = std::env::var_os("NIR1_C_QUERY_TEST_SCOPE_COPY_MARKER") {
+            let mut marker = std::fs::OpenOptions::new().append(true).open(path)?;
+            writeln!(marker, "decoded")?;
         }
         Ok(LiveProjectScopeRead {
             authority,

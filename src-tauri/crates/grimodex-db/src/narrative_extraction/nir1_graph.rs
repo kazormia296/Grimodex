@@ -200,6 +200,7 @@ thread_local! {
     /// rows instead of re-deriving it. A query that does not reach an
     /// available Graph leaves the previous value.
     static LAST_QUERY_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static LAST_QUERY_BYTES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -2347,6 +2348,7 @@ fn query_in_snapshot(
     #[cfg(test)]
     {
         LAST_QUERY_ROWS.set(Some(usage.rows));
+        LAST_QUERY_BYTES.set(Some(usage.bytes));
         LAST_QUERY_PAGES.set(Some(usage.pages));
     }
     Ok(response)

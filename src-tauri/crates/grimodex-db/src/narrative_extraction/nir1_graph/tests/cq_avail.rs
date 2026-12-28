@@ -1468,10 +1468,8 @@ fn a_registered_query_reads_the_project_authority_without_the_copy() -> Result<(
 // of statements, is charged as many times as it is made
 // (`SHARED_REGISTRY_READS`). This counts statements, not rows: the rows a
 // statement returns are checked against the charge by
-// `a_revision_costs_its_own_rows_and_none_of_the_shared_ones`, and the
-// principal Codex rows the Scene-scope extension joins are not charged at all
-// (a remaining constraint of the accounting, recorded in the ledger). The
-// control is the same query with every Revision reading for itself.
+// `a_revision_costs_its_own_rows_and_none_of_the_shared_ones`. The control
+// is the same query with every Revision reading for itself.
 #[test]
 fn project_level_reads_are_made_once_and_charged_as_made() -> Result<()> {
     use project_read_probe::Read;
@@ -1520,19 +1518,61 @@ fn project_level_reads_are_made_once_and_charged_as_made() -> Result<()> {
     Ok(())
 }
 
-// DR-CQA-6: the shared binding charge is one row per binding because one
-// statement loads each binding row (the old 2 counted A3's second load of the
-// Scope authority, which is long gone), and that statement no longer joins
-// `tree_nodes` (`scene_scope_ownership_tests` checks the statement itself). Whatever else touches the binding table in a query is
-// a different read with its own charge: the COUNT and the byte sum that are
-// the preflight, and a pinned Scene's two token columns in the Scene join. The
-// binding's `version` is named by the extension's statement and, since DR-CQA-8,
-// by the preflight's byte sum (the extension returns it), so it counts the
-// loads: 2 is one load per query, however many Revisions the query evaluates
-// (a second load would make it 3). Counted by what SQLite is asked to
-// authorize when each statement is prepared.
+// Without a copy, the extension still loads every binding once (DR-CQA-6).
 #[test]
 fn a_query_loads_the_scene_bindings_in_one_statement() -> Result<()> {
+    let reads = query_column_reads("arena")?;
+    let of = |table: &str, column: &str| {
+        reads
+            .iter()
+            .filter(|(t, c)| t == table && c == column)
+            .count()
+    };
+    let on_bindings = binding_columns(&reads);
+    assert_eq!(
+        on_bindings,
+        BTreeMap::from([
+            ("audience_json", 8),
+            ("compatibility_marker", 2),
+            ("knowledge_holder_json", 8),
+            ("material_constraint_json", 2),
+            ("project_id", 10),
+            ("query_identity_json", 2),
+            ("scene_id", 3),
+            ("scene_incarnation_id", 2),
+            ("source_token", 2),
+            ("updated_at", 2),
+            ("version", 2),
+        ])
+    );
+    assert_eq!(of("narrative_scene_scope_bindings", "version"), 2);
+    Ok(())
+}
+
+#[test]
+fn registered_reads_binding_columns_keep_the_preflight_only() -> Result<()> {
+    // Exactly one extension SELECT less; the byte sum and principal counts remain.
+    assert_eq!(
+        binding_columns(&query_column_reads("")?),
+        BTreeMap::from([
+            ("audience_json", 5),
+            ("compatibility_marker", 1),
+            ("knowledge_holder_json", 5),
+            ("material_constraint_json", 1),
+            ("project_id", 7),
+            ("query_identity_json", 1),
+            ("scene_id", 1),
+            ("scene_incarnation_id", 1),
+            ("source_token", 1),
+            ("updated_at", 1),
+            ("version", 1),
+        ])
+    );
+    Ok(())
+}
+
+// SQLite authorizes `version` for the byte sum and once per extension load.
+fn query_column_reads(fault: &'static str) -> Result<Vec<(String, String)>> {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     use std::sync::{Arc, Mutex};
     let novel = novel_fixture(10, 5, ReviewMode::Scene)?;
@@ -1542,7 +1582,11 @@ fn a_query_loads_the_scene_bindings_in_one_statement() -> Result<()> {
         conn.execute_batch("PRAGMA query_only=OFF")?;
         Ok(())
     })?;
-    let mut reader = with_copy_fault("arena", || novel.fixture.worker_reader())?;
+    let mut reader = with_copy_fault(fault, || novel.fixture.worker_reader())?;
+    assert_eq!(
+        reader.registration.as_ref().unwrap().scope_copy.is_some(),
+        fault.is_empty()
+    );
     let reads = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
     let sink = Arc::clone(&reads);
     novel.fixture.authority.db().with_conn_mut(|conn| {
@@ -1567,16 +1611,13 @@ fn a_query_loads_the_scene_bindings_in_one_statement() -> Result<()> {
     })?;
     let response = response?;
     assert_eq!(response.status, "available", "{:?}", response.reason);
-    let reads = reads.lock().unwrap();
-    let of = |table: &str, column: &str| {
-        reads
-            .iter()
-            .filter(|(t, c)| t == table && c == column)
-            .count()
-    };
+    Ok(Arc::try_unwrap(reads).unwrap().into_inner().unwrap())
+}
+
+fn binding_columns(reads: &[(String, String)]) -> BTreeMap<&str, usize> {
     // The whole set of reads of the binding table in this query, by column and
     // by the number of statements prepared that name it (a column a statement
-    // names twice counts twice). Three statements name the payload columns:
+    // names twice counts twice). Without a copy three statements name payload columns:
     // the preflight's byte sum (DR-CQA-8: the extension's ten columns and its
     // two joins, so the principal columns and `project_id` as the extension
     // names them), the extension's, and the principals' Codex row count
@@ -1586,31 +1627,13 @@ fn a_query_loads_the_scene_bindings_in_one_statement() -> Result<()> {
     // join's two token columns (`scene_incarnation_id`, `source_token` of a
     // pinned Scene) are not in it: this query pins no Scene, and that read has
     // its own charge in `SceneJoinBudget`.
-    let on_bindings = reads
+    reads
         .iter()
         .filter(|(table, _)| table == "narrative_scene_scope_bindings")
         .fold(BTreeMap::<&str, usize>::new(), |mut counts, (_, column)| {
             *counts.entry(column.as_str()).or_default() += 1;
             counts
-        });
-    assert_eq!(
-        on_bindings,
-        BTreeMap::from([
-            ("audience_json", 8),
-            ("compatibility_marker", 2),
-            ("knowledge_holder_json", 8),
-            ("material_constraint_json", 2),
-            ("project_id", 10),
-            ("query_identity_json", 2),
-            ("scene_id", 3),
-            ("scene_incarnation_id", 2),
-            ("source_token", 2),
-            ("updated_at", 2),
-            ("version", 2),
-        ])
-    );
-    assert_eq!(of("narrative_scene_scope_bindings", "version"), 2);
-    Ok(())
+        })
 }
 
 /// Approved Revisions of alice and bob in the seed Scene's own Scope: the
