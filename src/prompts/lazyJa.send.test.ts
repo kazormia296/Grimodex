@@ -96,7 +96,7 @@ it("候補判定の初回に日本語の指示文を送る", async () => {
   ]);
 });
 
-it("日本語の読込に失敗したら、他言語や空の指示文を送らず例外を返す", async () => {
+it("日本語の読込に失敗したら、他言語や空の指示文を送らず、題は null・候補判定は例外", async () => {
   vi.doMock("./ja/lazyCatalog", () => {
     throw new Error("chunk load failed");
   });
@@ -104,7 +104,9 @@ it("日本語の読込に失敗したら、他言語や空の指示文を送ら�
     await import("@/features/chat/chatContentGeneration");
   const { judgeCandidates } =
     await import("@/features/codex/candidateJudgment");
-  await expect(generateSessionTitle("質問", "返答", "model")).rejects.toThrow();
+  await expect(
+    generateSessionTitle("質問", "返答", "model"),
+  ).resolves.toBeNull();
   await expect(
     judgeCandidates([{ ...candidate, firstSceneId: "s" }], []),
   ).rejects.toThrow();
