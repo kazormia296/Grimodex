@@ -3,6 +3,7 @@ import type {
   MastraAgentTurnQuestionToolName,
   MastraAgentTurnUiToolResult,
 } from "@/../electron/shared/mastraAgentTurnWire";
+import { PAGE_ERRORS } from "@/../electron/shared/chatPage";
 import type { createAskUserToolHandler } from "./chatAgentToolHandlers";
 import {
   answerMastraAgentTurnQuestion,
@@ -11,7 +12,7 @@ import {
 
 type AskUserContext = Parameters<typeof createAskUserToolHandler>[0];
 type TurnAuthorityCheck = () => void;
-type FigureScope = { projectId: string; currentSceneId: string | null };
+type DisplayScope = { projectId: string; currentSceneId: string | null };
 type HandlerResult = Pick<
   MastraAgentTurnUiToolResult,
   "content" | "summary" | "tokensUsed"
@@ -19,7 +20,7 @@ type HandlerResult = Pick<
   Partial<
     Pick<
       MastraAgentTurnUiToolResult,
-      "error" | "undoId" | "settingProposal" | "figure"
+      "error" | "undoId" | "settingProposal" | "figure" | "page"
     >
   >;
 type UiOperationLimit = (
@@ -40,6 +41,16 @@ function errorResult(
   question: MastraAgentTurnQuestionPayload,
   message: string,
 ): MastraAgentTurnUiToolResult {
+  if (question.toolName === "show_page") {
+    return {
+      toolCallId: question.toolCallId,
+      name: question.toolName,
+      content: null,
+      summary: PAGE_ERRORS.unavailable,
+      tokensUsed: 0,
+      error: PAGE_ERRORS.unavailable,
+    };
+  }
   return {
     toolCallId: question.toolCallId,
     name: question.toolName,
@@ -65,7 +76,7 @@ async function loadHandler(
     "apply_ai_tree_plan" | "propose_scene_body"
   >,
   askUserContext: AskUserContext,
-  scope?: FigureScope,
+  scope?: DisplayScope,
 ): Promise<
   (
     toolCallId: string,
@@ -90,11 +101,13 @@ async function loadHandler(
       const { applyLayoutPresetTool } = await loadAppUiTools();
       return (_toolCallId, args) => applyLayoutPresetTool(args);
     }
+    case "show_page":
     case "show_figure": {
-      const { showFigureTool } =
-        await import("@/features/chat/agent/chatFigureTools");
+      const tools = await import("@/features/chat/agent/chatFigureTools");
       if (!scope) throw new Error("Missing turn scope");
-      return (_toolCallId, args) => showFigureTool(args, scope);
+      const show =
+        name === "show_page" ? tools.showPageTool : tools.showFigureTool;
+      return (_toolCallId, args) => show(args, scope);
     }
     case "propose_setting_change": {
       const { proposeSettingChangeTool } = await loadSettingProposalTools();
@@ -123,7 +136,7 @@ export async function registerMastraAgentTurnResponder(
   turnId: string,
   assertTurnAuthority: TurnAuthorityCheck,
   askUserContext: AskUserContext,
-  scope?: FigureScope,
+  scope?: DisplayScope,
 ): Promise<() => void> {
   let active = true;
   let uiOperationLimit: UiOperationLimit | null = null;

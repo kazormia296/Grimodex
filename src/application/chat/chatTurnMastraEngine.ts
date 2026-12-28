@@ -16,10 +16,7 @@ import {
   MASTRA_UI_TOOL_NAMES,
   type MastraUiToolName,
 } from "@/../electron/shared/mastraUiToolDefinitions";
-import {
-  canShowFigure,
-  SHOW_FIGURE,
-} from "@/../electron/shared/chatFigureTool";
+import { chatToolAllowed } from "@/../electron/shared/chatFigureTool";
 import type {
   MastraAgentTurnProgressUsage,
   MastraAgentTurnStartRequest,
@@ -542,10 +539,8 @@ export function createMastraTurnAttempt(
             fallbackSystem: context.fallbackSystem,
           },
           tools: context.tools
-            .filter(
-              ({ name }) =>
-                name !== SHOW_FIGURE ||
-                canShowFigure(route.provider, route.toolProtocol),
+            .filter(({ name }) =>
+              chatToolAllowed(name, route.provider, route.toolProtocol),
             )
             .map(
               (tool) =>

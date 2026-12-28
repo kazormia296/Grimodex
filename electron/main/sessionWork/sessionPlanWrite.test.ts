@@ -806,6 +806,7 @@ describe("sameResponseDoneRefusals (受入れ 7)", () => {
       "propose_scene_body",
       "propose_setting_change",
       "show_figure",
+      "show_page",
     ]);
   });
 

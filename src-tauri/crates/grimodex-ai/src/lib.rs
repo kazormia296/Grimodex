@@ -7714,6 +7714,7 @@ mod tests {
             "propose_scene_body",
             "propose_setting_change",
             "show_figure",
+            "show_page",
             "remove_event_relation",
             "set_event_participants",
             "stamp_scene_event",

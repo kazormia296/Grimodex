@@ -14,6 +14,7 @@ const response = vi.hoisted(() => ({
   },
   toolExecutors: { executeTool: vi.fn() },
   showFigureTool: vi.fn(),
+  showPageTool: vi.fn(),
 }));
 
 vi.mock("@/lib/mastraAgentTurn", () => ({
@@ -23,6 +24,7 @@ vi.mock("@/lib/mastraAgentTurn", () => ({
 vi.mock("@/features/chat/agent/appHelpTools", () => response.help);
 vi.mock("@/features/chat/agent/chatFigureTools", () => ({
   showFigureTool: response.showFigureTool,
+  showPageTool: response.showPageTool,
 }));
 vi.mock("./chatAgentToolHandlers", () => response.chatAgent);
 vi.mock("@/features/chat/agent/toolExecutors", () => response.toolExecutors);
@@ -102,6 +104,41 @@ describe("registerMastraAgentTurnResponder", () => {
     );
     expect(response.showFigureTool).toHaveBeenCalledWith(args, scope);
     expect(response.toolExecutors.executeTool).not.toHaveBeenCalled();
+    unregister();
+  });
+
+  it("ページの参照は回の作品と場面で解決する", async () => {
+    const scope = { projectId: "work", currentSceneId: "scene" };
+    const args = { title: "題", summary: "概要", html: "文", refs: [] };
+    const page = { ...args, version: 1, kind: "html" };
+    const content = { shown: true, fixes: [] };
+    response.showPageTool.mockResolvedValue({
+      content,
+      page,
+      summary: "Page shown.",
+      tokensUsed: 1,
+    });
+    const unregister = await registerMastraAgentTurnResponder(
+      "turn-1",
+      vi.fn(),
+      {} as never,
+      scope,
+    );
+    receive({
+      turnId: "turn-1",
+      requestId: "req-1",
+      toolCallId: "p",
+      toolName: "show_page",
+      args,
+      deadlineAt: Date.now() + 10000,
+    });
+    await vi.waitFor(() =>
+      expect(response.answer).toHaveBeenCalledWith({
+        requestId: "req-1",
+        result: expect.objectContaining({ name: "show_page", page, content }),
+      }),
+    );
+    expect(response.showPageTool).toHaveBeenCalledWith(args, scope);
     unregister();
   });
 
