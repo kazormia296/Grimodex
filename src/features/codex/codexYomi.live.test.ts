@@ -12,7 +12,7 @@
  *     src/features/codex/codexYomi.live.test.ts
  *   モデル上書き: OPENROUTER_MODEL（既定 openai/gpt-6-luna）。
  */
-import { describe, it, expect, vi } from "vitest";
+import { beforeAll, describe, it, expect, vi } from "vitest";
 
 // aiLiveHarness 経由で agentLoop→contextBuilder を読むため WASM tokenizer を避ける。
 vi.mock("@/features/chat/contextBuilder", () => ({
@@ -20,7 +20,11 @@ vi.mock("@/features/chat/contextBuilder", () => ({
   countTokens: (s: string) => (s ? s.length : 0),
 }));
 
-import { getPromptCatalog } from "@/prompts/index";
+import {
+  ensurePromptsForLanguage,
+  getPromptCatalog,
+  type PromptCatalog,
+} from "@/prompts/index";
 import {
   liveApiKey,
   liveModel,
@@ -31,7 +35,11 @@ import { hasKanji } from "./reading";
 
 const KEY = liveApiKey();
 const LIVE_TIMEOUT = 120_000;
-const cat = getPromptCatalog("ja");
+let cat: PromptCatalog;
+beforeAll(async () => {
+  await ensurePromptsForLanguage("ja");
+  cat = getPromptCatalog("ja");
+});
 
 // 明白な読みの評価用フィクスチャ (人物名 / 地名)。
 const ENTRIES = [

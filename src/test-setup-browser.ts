@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { ensureLocale } from "@/lib/i18n";
-import { loadEnglishPrompts } from "@/prompts/index";
+import { loadEnglishPrompts, loadJaPrompts } from "@/prompts/index";
 import { registerEnglishPromptLoader } from "@/prompts/englishLoaderPort";
 // Layout/CSS-dependent tests (e.g. layoutInvariants.browser.test.tsx) need
 // Tailwind + CSS variables loaded. The editor browser tests don't depend on
@@ -10,6 +10,7 @@ import { vi } from "vitest";
 
 // 製品は英語の辞書を後から読む。試験は言語を直接切り替えるので先に入れておく。
 await ensureLocale("en");
+await Promise.all([loadEnglishPrompts(), loadJaPrompts()]);
 registerEnglishPromptLoader(loadEnglishPrompts);
 
 // Real browser has ResizeObserver, but we still stub virtualizer

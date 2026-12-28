@@ -204,6 +204,11 @@ import type {
   MastraAgentTurnWindow,
 } from "./mastraAgentTurnGate.js";
 import { createMastraAgentTurnProgressSender } from "./mastraAgentTurnEvents.js";
+import { createRoundTripStreamTap } from "./roundTripStreamTap.js";
+import {
+  MASTRA_CHAT_STREAM_PREFIX,
+  sendMastraChatStream,
+} from "./mastraChatStream.js";
 import {
   sendMainEventToWindow,
   sendMastraAgentWriteCompletedToWindow,
@@ -539,6 +544,7 @@ interface Turn {
   closeWord: "provider_error" | "context_window_exceeded";
   closeAttempts: number;
   userStop: boolean;
+  stopStream?: () => void;
   /** A guard ended the turn as cancelled (the user's stop before the dispatch). */
   cancelObserved: boolean;
   policyDamage?: MastraAiPolicyDamaged;
@@ -733,6 +739,7 @@ export function createMastraTurnOwner(
   const perSenderMax = options.perSenderMax ?? MASTRA_TURN_PER_SENDER_MAX;
   const totalMax = options.totalMax ?? MASTRA_TURN_TOTAL_MAX;
   const randomUUID = options.randomUUID ?? (() => crypto.randomUUID());
+  const chatStreams = createRoundTripStreamTap();
   const sendQuestion =
     options.sendQuestion ??
     ((webContentsId, payload) =>
@@ -1169,7 +1176,7 @@ export function createMastraTurnOwner(
   // The turn's send: Native's `send_agent_message`, through Main's own closure.
   // -------------------------------------------------------------------------
 
-  const trackNativeSend = (turn: Turn, invoke: () => Promise<string>) => {
+  const trackNativeSend = <T>(turn: Turn, invoke: () => Promise<T>) => {
     turn.nativeInFlight += 1;
     const settled = (): void => {
       turn.nativeInFlight -= 1;
@@ -1423,16 +1430,13 @@ export function createMastraTurnOwner(
     capabilities: Map<string, AgentWireCapabilityGrant>,
     announceSendAccepted: () => void,
     sameResponseDone: Set<string> | undefined,
+    onDelta?: (delta: string) => void,
   ): AgentSend => {
     return async (args: AgentWireArgs) => {
       assertActionLive(turn);
       // Native does not take the caller identity here: a legacy permit, and the
       // identity was checked just above (DR-MP3-5). Never forwarded.
       const { callerIdentity: _identity, ...nativeArgs } = args;
-      const send = backend.sendAgentMessage;
-      if (typeof send !== "function") {
-        throw new Error("IPC_BACKEND_UNAVAILABLE: sendAgentMessage");
-      }
       // Settings and the key were resolved once, before the turn began
       // (`start`): a run that cannot be sent is never begun (DR-MP3-13).
       const { settings, apiKey } = credentials;
@@ -1441,10 +1445,42 @@ export function createMastraTurnOwner(
       // The adapter has finished the audit appends, and the turn is still live.
       announceSendAccepted();
       // The slot is held until Native's own settle, whoever stopped waiting.
-      const raw = await trackNativeSend(turn, () =>
-        send.call(backend, nativeArgs, settings, apiKey),
-      );
-      const response = JSON.parse(raw) as AgentWireResponse;
+      let response: AgentWireResponse;
+      if (onDelta) {
+        if (args.tools.length || args.webSearch)
+          throw new Error("MASTRA_AGENT_TURN_FAILED");
+        const stop = new AbortController();
+        turn.stopStream = () => stop.abort();
+        try {
+          response = await trackNativeSend(turn, () =>
+            sendMastraChatStream(
+              chatStreams,
+              backend,
+              {
+                ...nativeArgs,
+                callerIdentity: turn.identity,
+                streamId: args.auditContext.executionId,
+              },
+              settings,
+              apiKey,
+              AbortSignal.any([turn.controller.signal, stop.signal]),
+              onDelta,
+            ),
+          );
+        } finally {
+          turn.stopStream = undefined;
+          if (turn.userStop) assertActionLive(turn);
+        }
+      } else {
+        const send = backend.sendAgentMessage;
+        if (typeof send !== "function") {
+          throw new Error("IPC_BACKEND_UNAVAILABLE: sendAgentMessage");
+        }
+        const raw = await trackNativeSend(turn, () =>
+          send.call(backend, nativeArgs, settings, apiKey),
+        );
+        response = JSON.parse(raw) as AgentWireResponse;
+      }
       // D65: the whole response is known here, before any of its calls runs. A
       // `done` that shares the response with a proposal is refused; the proposal runs.
       // Only while the plan tools are open: with the flag closed this is not run.
@@ -2025,7 +2061,14 @@ export function createMastraTurnOwner(
       .workspaceId;
     if (
       backend === null ||
-      typeof backend.sendAgentMessage !== "function" ||
+      (request.agentOff
+        ? typeof backend.sendChatMessageStream !== "function" ||
+          typeof backend.abortChatStream !== "function" ||
+          request.tools.length !== 0 ||
+          request.route.webSearch !== null ||
+          request.route.resolvedToolProtocol === "hermes" ||
+          request.chatSessionId.startsWith("nir1-local-")
+        : typeof backend.sendAgentMessage !== "function") ||
       typeof backend.aiAuditAppendBatch !== "function" ||
       split === null ||
       // Like the renderer, refuse only the unpublished placeholder (DR-MP4-1).
@@ -2079,7 +2122,8 @@ export function createMastraTurnOwner(
     const uiToolNames: MastraUiToolName[] = [];
     const writeToolNames: MastraAgentWriteToolName[] = [];
     const planToolsOpen =
-      options.sessionPlanToolsOpen ?? SESSION_PLAN_TOOLS_OPEN;
+      !request.agentOff &&
+      (options.sessionPlanToolsOpen ?? SESSION_PLAN_TOOLS_OPEN);
     for (const name of request.tools) {
       if (isSessionPlanToolName(name)) {
         // D62: a request that names a plan tool is refused while the flag is closed;
@@ -2155,7 +2199,9 @@ export function createMastraTurnOwner(
       chatMessageId: request.chatMessageId,
       operationId: request.turnId,
       expectedWorkspacePath: workspacePath,
-      randomUUID,
+      randomUUID: request.agentOff
+        ? () => MASTRA_CHAT_STREAM_PREFIX + randomUUID()
+        : randomUUID,
     });
     const memoryRunRecorder = options.memoryOwner && options.memoryRunRecorder;
     const memoryRunKey = {
@@ -2879,6 +2925,7 @@ export function createMastraTurnOwner(
       let starting: Promise<void> | undefined;
       const limitReached = new Error("Agent limit response received");
       const runtimeInput: MastraAgentTurnInput = {
+        agentOff: request.agentOff,
         instructions: split.instructions,
         messages: split.messages,
         route: request.route as unknown as AgentRoute,
@@ -2903,6 +2950,12 @@ export function createMastraTurnOwner(
             });
           },
           planToolsOpen ? sameResponseDone : undefined,
+          request.agentOff
+            ? (text) => {
+                if (mayShowReplyText(turn))
+                  progress.send({ kind: "response-text", text });
+              }
+            : undefined,
         ),
         audit: guardedSink(turn),
         assertSendAllowed: async ({ sendIndex }) => {
@@ -2997,7 +3050,7 @@ export function createMastraTurnOwner(
             const finalized = finalizeTurnPayload(
               {
                 route: {
-                  surface: "agent",
+                  surface: request.agentOff ? "chat" : "agent",
                   provider: request.route.provider,
                   model,
                   apiVariant: request.route.apiVariant,
@@ -3118,7 +3171,7 @@ export function createMastraTurnOwner(
               ? [{ thinking: block.content, signature: block.signature }]
               : [],
           );
-          if (responseText && replyTextOpen) {
+          if (!request.agentOff && responseText && replyTextOpen) {
             try {
               replyTextOpen =
                 finalText.length <= MASTRA_AGENT_TURN_TOTAL_TEXT_UTF16_MAX &&
@@ -3482,8 +3535,9 @@ export function createMastraTurnOwner(
     ) {
       return { status: "ok", turnId: request.turnId, found: false };
     }
-    // `user-stop`: no step begins after this (a send in flight is not cut).
+    // 通常の会話だけは、実行中の逐次送信もここで止める。
     turn.userStop = true;
+    turn.stopStream?.();
     turn.approval?.close("stopped");
     closeTurnQuestions(turn, new MastraAgentLoopStopped());
     return { status: "ok", turnId: request.turnId, found: true };
@@ -3641,7 +3695,8 @@ export function createMastraTurnOwner(
       return shutdownPromise;
     },
 
-    handleBackendEvent(channel) {
+    handleBackendEvent(channel, payload) {
+      chatStreams.handleBackendEvent(channel, payload);
       if (
         channel !== "workspace:opened" &&
         channel !== "workspace:lifecycle-state"

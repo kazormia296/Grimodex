@@ -2904,10 +2904,19 @@ fn next_codex_phase_restore_versions<'a>(
 
 const RESTORE_METADATA: [&str; 2] = ["version", "updated_at"];
 
-fn same_restore_content(table: SnapshotRestoreTable, live: &RawRow, insert: &RawRow) -> bool {
+fn same_restore_content(
+    table: SnapshotRestoreTable,
+    live: &RawRow,
+    insert: &RawRow,
+    assigned_order: Option<&str>,
+) -> bool {
     // Compare the stored columns, including the defaults of columns not in the snapshot.
     live.iter().all(|(name, value)| {
         RESTORE_METADATA.contains(&name.as_str())
+            // 初回は保存時の鍵、再復元時は重複解消済みの鍵でも同じ位置とみなす。
+            || (table == SnapshotRestoreTable::TreeNodes
+                && name == "sort_order"
+                && assigned_order.is_some_and(|key| value == key))
             || match insert.get(name) {
                 Some(next) => next == value,
                 None if table == SnapshotRestoreTable::TreeNodes
@@ -3024,6 +3033,7 @@ struct DetachedRow {
 
 #[derive(Default)]
 struct RestoreVersions<'a> {
+    tree_orders: BTreeMap<String, String>,
     phases: BTreeMap<&'a str, i64>,
     scene_scopes: HashMap<&'a str, i64>,
     inserts: HashMap<(SnapshotRestoreTable, &'a str), (i64, String)>,
@@ -3074,6 +3084,11 @@ fn prepare_restore_versions<'a>(
     let project = shape.project_id;
     let tail = change_tail(tx, project)?;
     let mut versions = RestoreVersions {
+        tree_orders: if shape.scopes.contains(&RestoreScope::Body) {
+            assign_tree_orders(inserts)?
+        } else {
+            BTreeMap::new()
+        },
         phases: next_codex_phase_restore_versions(tx, project, inserts, tail)?,
         ..RestoreVersions::default()
     };
@@ -3159,7 +3174,9 @@ fn prepare_restore_versions<'a>(
             for insert in targets {
                 let id = required_snapshot_row_id(&insert.row, "id", table)?;
                 let current = live.get(id);
-                let changed = current.is_none_or(|r| !same_restore_content(table, r, &insert.row))
+                let assigned_order = versions.tree_orders.get(id).map(String::as_str);
+                let changed = current
+                    .is_none_or(|r| !same_restore_content(table, r, &insert.row, assigned_order))
                     || live_spans.get(id) != incoming_spans.get(id);
                 versions
                     .inserts
@@ -3207,6 +3224,28 @@ fn validate_insert_project(
         }
     }
     Ok(())
+}
+
+fn assign_tree_orders(inserts: &[SnapshotInsertPlan]) -> anyhow::Result<BTreeMap<String, String>> {
+    // 再表示したときも兄弟と鍵が重ならないよう、アーカイブ済みの行も位置を確保する。
+    // 同じ鍵は配列の先頭が保持する。正本の取得順（ORDER BY node_id）をここでも保つ。
+    let targets = inserts
+        .iter()
+        .filter(|insert| insert.table == SnapshotRestoreTable::TreeNodes)
+        .map(|insert| {
+            let row = &insert.row;
+            Ok(crate::domain_writes::TreeOrderTarget {
+                id: required_snapshot_row_id(row, "id", insert.table)?,
+                parent_id: row.get("parent_id").and_then(Value::as_str),
+                sort_order: row
+                    .get("sort_order")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("restored tree row has no sort_order"))?,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    // Body 復元は挿入前に対象作品の tree_nodes を全削除するので、既存の兄弟は空として計画する。
+    crate::domain_writes::adjusted_tree_orders(&targets, |_| Ok(HashSet::new()))
 }
 
 pub fn apply_project_snapshot_restore(
@@ -3521,6 +3560,12 @@ pub fn apply_project_snapshot_restore(
         let mut scene_scope_refresh_events = Vec::new();
         for insert in &canonical_inserts {
             let mut row = insert.row.clone();
+            if insert.table == SnapshotRestoreTable::TreeNodes {
+                let id = required_snapshot_row_id(&insert.row, "id", insert.table)?;
+                if let Some(key) = versions.tree_orders.remove(id) {
+                    row.insert("sort_order".into(), Value::String(key));
+                }
+            }
             if let Some((version, updated_at)) = insert.row.get("id").and_then(Value::as_str)
                 .and_then(|id| versions.inserts.remove(&(insert.table, id)))
             {
@@ -5449,7 +5494,7 @@ mod tests {
                     let mut live = RawRow::new();
                     live.insert(name.clone(), json!("different"));
                     assert_eq!(
-                        same_restore_content(table, &live, &RawRow::new()),
+                        same_restore_content(table, &live, &RawRow::new(), None),
                         RESTORE_METADATA.contains(&name.as_str()),
                         "{table:?}.{name}"
                     );
@@ -5552,6 +5597,174 @@ mod tests {
             scopes,
             inserts,
         }
+    }
+
+    #[test]
+    fn tree_order_restores_equal_keys_in_node_id_order() -> anyhow::Result<()> {
+        let db = fixture();
+        let mut snapshot = empty_snapshot("equal-keys");
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "UPDATE tree_nodes SET sort_order = 'a1' WHERE id = 't1';
+                 INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order)
+                 VALUES ('t4', 'p1', 'scene', 'Four', 'a1'), ('t3', 'p1', 'scene', 'Three', 'a1')",
+            )?;
+            Ok(())
+        })?;
+        snapshot.tree_rows[0]["sort_order"] = json!("a1");
+        for (id, title) in [("t4", "Four"), ("t3", "Three")] {
+            let mut row = snapshot.tree_rows[0].clone();
+            row["node_id"] = json!(id);
+            row["title"] = json!(title);
+            snapshot.tree_rows.push(row);
+        }
+        align_with_empty_snapshot(&db);
+        create_project_snapshot(&db, snapshot)?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET sort_order = 'a9' WHERE id = 't4'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        let stamps = || {
+            db.with_conn(|conn| {
+                query_rows(
+                    conn,
+                    "SELECT id, version, updated_at FROM tree_nodes WHERE project_id = 'p1' ORDER BY id",
+                    &[],
+                )
+            })
+        };
+        let before = stamps()?;
+        let request =
+            canonical_restore_payload(&db, "order", "equal-keys", vec![RestoreScope::Body]);
+        let ids: Vec<_> = request
+            .inserts
+            .iter()
+            .filter(|insert| insert.table == SnapshotRestoreTable::TreeNodes)
+            .map(|insert| insert.row["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["t1", "t3", "t4"]);
+        apply_project_snapshot_restore(&db, request)?;
+        let after = stamps()?;
+        // t3 は同じ鍵の解消だけ。t4 は復元で実際に位置が変わる。
+        assert_eq!(after[..2], before[..2]);
+        assert!(restore_row_version(&after[2])? > restore_row_version(&before[2])?);
+        db.with_conn(|conn| {
+            let key: String = conn.query_row(
+                "SELECT sort_order FROM tree_nodes WHERE id = 't1'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(key, "a1");
+            let order =
+                crate::narrative_extraction::related_past_scene_ids(conn, "p1", "t4", "reading")?;
+            assert_eq!(order, ["t1", "t3"]);
+            Ok(())
+        })?;
+        let repeat =
+            canonical_restore_payload(&db, "repeat", "equal-keys", vec![RestoreScope::Body]);
+        apply_project_snapshot_restore(&db, repeat)?;
+        assert_eq!(stamps()?, after);
+        Ok(())
+    }
+
+    #[test]
+    fn tree_order_reserves_the_key_of_an_archived_sibling() -> anyhow::Result<()> {
+        let db = fixture();
+        let mut snapshot = empty_snapshot("archived-order");
+        set_link(&db, "t1", None, Some("2026-07-29T00:00:00Z"));
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order)
+                 VALUES ('t3', 'p1', 'scene', 'Three', 'a')",
+                [],
+            )?;
+            Ok(())
+        })?;
+        let mut live = snapshot.tree_rows[0].clone();
+        live["node_id"] = json!("t3");
+        live["title"] = json!("Three");
+        snapshot.tree_rows.push(live);
+        create_project_snapshot(&db, snapshot)?;
+        let request =
+            canonical_restore_payload(&db, "order", "archived-order", vec![RestoreScope::Body]);
+        apply_project_snapshot_restore(&db, request)?;
+        db.with_conn(|conn| {
+            let rows = query_rows(
+                conn,
+                "SELECT id, archived_at, sort_order FROM tree_nodes WHERE project_id = 'p1' ORDER BY id",
+                &[],
+            )?;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0]["id"], "t1");
+            assert!(!rows[0]["archived_at"].is_null());
+            assert_eq!(rows[0]["sort_order"], "a");
+            assert!(rows[1]["archived_at"].is_null());
+            assert_ne!(rows[1]["sort_order"], rows[0]["sort_order"]);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn body_restore_starts_with_an_empty_project_tree() -> anyhow::Result<()> {
+        let db = fixture();
+        create_project_snapshot(&db, empty_snapshot("empty-tree"))?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO tree_nodes (id, project_id, node_type, sort_order, archived_at)
+                 VALUES ('old', 'p1', 'folder', 'a1', '2026-07-29');
+                 CREATE TEMP TABLE remaining (n INTEGER);
+                 CREATE TEMP TRIGGER count_before_restore BEFORE INSERT ON tree_nodes
+                 WHEN NEW.project_id = 'p1' BEGIN
+                   INSERT INTO remaining SELECT COUNT(*) FROM tree_nodes WHERE project_id = 'p1';
+                 END;",
+            )?;
+            Ok(())
+        })?;
+        let request =
+            canonical_restore_payload(&db, "order", "empty-tree", vec![RestoreScope::Body]);
+        apply_project_snapshot_restore(&db, request)?;
+        db.with_conn(|conn| {
+            let remaining: i64 = conn.query_row("SELECT n FROM remaining", [], |row| row.get(0))?;
+            assert_eq!(remaining, 0);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn body_restore_assigns_distinct_live_scene_positions() -> anyhow::Result<()> {
+        let db = fixture();
+        let mut snapshot = empty_snapshot("s-order");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order)
+                 VALUES ('t3', 'p1', 'scene', 'Three', 'a')",
+                [],
+            )?;
+            let mut archived = snapshot.tree_rows[0].clone();
+            archived["node_id"] = json!("t3");
+            archived["title"] = json!("Three");
+            snapshot.tree_rows.push(archived);
+            Ok(())
+        })?;
+        create_project_snapshot(&db, snapshot)?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET archived_at = '2026-07-29T00:00:00Z' WHERE id = 't3'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        let request = canonical_restore_payload(&db, "order", "s-order", vec![RestoreScope::Body]);
+        apply_project_snapshot_restore(&db, request)?;
+        db.with_conn(|conn| {
+            let order =
+                crate::narrative_extraction::related_past_scene_ids(conn, "p1", "t3", "reading")?;
+            assert_eq!(order, ["t1"]);
+            Ok(())
+        })
     }
 
     #[test]

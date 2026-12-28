@@ -6,6 +6,7 @@ import {
   fireEvent,
   render,
   screen,
+  within,
 } from "@testing-library/react";
 import type {
   AgentApprovalCard as Card,
@@ -124,6 +125,16 @@ afterEach(() => {
 });
 
 describe("AgentApprovalCard", () => {
+  it("groups all codex update fields without owners under protected only", async () => {
+    await mount(fakeApi(awaiting(UPDATE)).api);
+
+    const heading = screen.getByRole("heading");
+    expect(heading).toHaveTextContent(`${K}.owner.protected`);
+    const group = within(heading.parentElement!);
+    expect(group.getByTestId("approval-after-summary")).toBeInTheDocument();
+    expect(group.getByTestId("approval-after-aliases")).toBeInTheDocument();
+  });
+
   it("shows both sides, sends only the decision and waits for the outcome", async () => {
     const { api, changed } = fakeApi(awaiting(UPDATE));
     await mount(api);

@@ -3,6 +3,8 @@
 // the test does not depend on an earlier `build.mjs`. It is read by the real
 // lazy loader, and run by the real turn owner with Main's real audit sink.
 import fs from "node:fs";
+import { once } from "node:events";
+import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -306,6 +308,125 @@ describe("1 往復の Agent", () => {
       expect(queryObjects(Agent, { format: "count" })).toBe(0);
     },
   );
+
+  it.each(["generate", "stream"] as const)(
+    "%s は許可されない part を Native に送らず拒む",
+    async (mode) => {
+      const { runRoundTrip } = await loader.load();
+      expect.assert(runRoundTrip);
+      let requests = 0;
+      const server = createServer((_request, response) => {
+        requests++;
+        response.end("not reached");
+      });
+      server.listen(0);
+      await once(server, "listening");
+      const address = server.address();
+      expect(address && typeof address !== "string").toBe(true);
+      const url = `http://127.0.0.1:${(address as { port: number }).port}/`;
+      const send = vi.fn(async () => reply);
+      try {
+        for (const messages of [
+          [
+            {
+              role: "user",
+              content: [{ type: "file", data: url, mediaType: "image/png" }],
+            },
+          ],
+          [{ role: "user", content: [{ type: "image", image: url }] }],
+          [{ role: "assistant", content: [{ type: "file", url }] }],
+          [{ role: "assistant", content: [{ type: "image", image: url }] }],
+          [{ role: "assistant", content: [{ type: "text", text: "x", url }] }],
+          [{ role: "user", content: "x", extra: url }],
+        ]) {
+          const invalid = {
+            ...input(mode),
+            request: {
+              ...input(mode).request,
+              messages,
+            } as unknown as MastraRoundTripInput["request"],
+            send,
+          };
+          await expect(runRoundTrip(invalid)).rejects.toThrow(
+            "MASTRA_SDK_MESSAGE_INVALID",
+          );
+        }
+        expect(send).not.toHaveBeenCalled();
+        expect(requests).toBe(0);
+      } finally {
+        const closed = once(server, "close");
+        server.close();
+        await closed;
+      }
+    },
+  );
+
+  it("tool 往復と thinking を SDK 形式に作り直して渡す", async () => {
+    const runtime = await loader.load();
+    const { runRoundTrip } = runtime;
+    const { Agent } = runtime as typeof import("./agentRuntime.js");
+    expect.assert(runRoundTrip);
+    const call = vi.spyOn(Agent.prototype, "generate");
+    const send = vi.fn(async () => reply);
+    try {
+      await runRoundTrip({
+        ...input("generate"),
+        request: {
+          ...input("generate").request,
+          messages: [
+            { role: "user", content: "go" },
+            {
+              role: "assistant",
+              content: "thinking",
+              toolUses: [{ id: "call-1", name: "search", input: { q: "x" } }],
+              thinkingBlocks: [{ thinking: "reason", signature: "sig" }],
+            },
+            {
+              role: "tool_result",
+              toolUseId: "call-1",
+              content: "done",
+              isError: false,
+            },
+          ] as unknown as MastraRoundTripInput["request"]["messages"],
+        },
+        send,
+      });
+      expect(call.mock.calls[0]?.[0]).toEqual([
+        { role: "user", content: "go" },
+        {
+          role: "assistant",
+          content: [
+            { type: "text", text: "thinking" },
+            {
+              type: "tool-call",
+              toolCallId: "call-1",
+              toolName: "search",
+              input: { q: "x" },
+            },
+            {
+              type: "reasoning",
+              text: "reason",
+              providerOptions: { grimodex: { signature: "sig" } },
+            },
+          ],
+        },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "call-1",
+              toolName: "search",
+              output: { type: "text", value: "done" },
+            },
+          ],
+        },
+      ]);
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally {
+      call.mockRestore();
+    }
+  });
 
   it("送信前の中断では送らない", async () => {
     const { runRoundTrip } = await loader.load();

@@ -22,6 +22,33 @@ export function agentCodexAliases(value: unknown): string | undefined {
   return serialized;
 }
 
+// Check in field order, regardless of the order in the model's input.
+const EVENT_UPDATE_FIELDS = [
+  ["title", "string"],
+  ["note", "string"],
+  ["kind", "string"],
+  ["primaryCodexId", "string"],
+  ["locationCodexId", "string"],
+  ["endTime", "number"],
+  ["startMinute", "number"],
+  ["endMinute", "number"],
+  ["startGranularity", "string"],
+  ["endGranularity", "string"],
+  ["precision", "string"],
+  ["revealSceneId", "string"],
+] as const;
+
+export function eventUpdateNullError(
+  input: Record<string, unknown>,
+): string | null {
+  for (const [field, type] of EVENT_UPDATE_FIELDS) {
+    if (input[field] === null) {
+      return `invalid args \`${field}\` for command \`agent_event_update\`: expected a ${type}`;
+    }
+  }
+  return null;
+}
+
 /** Convert public model tool fields to the native writer's established names. */
 export function normalizeMastraAgentWriteInput(
   name: string,
@@ -55,6 +82,15 @@ export function normalizeMastraAgentWriteInput(
       break;
     case "create_event":
     case "update_event":
+      if (name === "update_event") {
+        if (payload.startTime === null) {
+          throw new Error(
+            "invalid args `startTime` for command `agent_event_update`: expected a number",
+          );
+        }
+        const error = eventUpdateNullError(payload);
+        if (error) throw new Error(error);
+      }
       if (payload.detail !== undefined && payload.detail !== null) {
         if (typeof payload.detail !== "string")
           throw new Error("detail must be a Markdown string");
