@@ -863,21 +863,28 @@ describe("DA-2: spellchecker、grant を伴わない activation、gate の entry
     // Native module.
     expect(text).not.toMatch(/@mastra\b/);
     expect(text).not.toMatch(/from\s+["'][^"']*native[^"']*["']/i);
-    // The wire imports only the shared M4 names, UI definitions and settings catalog.
-    const wire = stripComments(
-      readFileSync(
-        path.join(REPO, "electron/shared/mastraAgentTurnWire.ts"),
-        "utf8",
-      ),
-    );
-    const wireImports = [
-      ...wire.matchAll(/^\s*import\b[\s\S]*?from\s+["']([^"']+)["']/gm),
-    ].map((match) => match[1]);
-    expect(wireImports).toEqual([
+    // 図の検査も含め、wire の依存先を共有モジュールに限る。
+    const sharedImports = (file: string) => {
+      const source = stripComments(
+        readFileSync(path.join(REPO, "electron/shared", file), "utf8"),
+      );
+      return [
+        ...source.matchAll(/^\s*import\b[\s\S]*?from\s+["']([^"']+)["']/gm),
+      ].map((match) => match[1]);
+    };
+    expect(sharedImports("mastraAgentTurnWire.ts")).toEqual([
       "./agentReadToolDefinitions.js",
       "./mastraUiToolDefinitions.js",
       "./agentSettingCatalog.js",
+      "./chatFigure.js",
+      "./chatFigureTool.js",
     ]);
+    expect(sharedImports("chatFigureTool.ts")).toEqual([
+      "./chatFigureAvailability.js",
+      "./chatFigure.js",
+    ]);
+    expect(sharedImports("chatFigure.ts")).toEqual([]);
+    expect(sharedImports("chatFigureAvailability.ts")).toEqual([]);
     const toolNames = stripComments(
       readFileSync(
         path.join(REPO, "electron/shared/agentReadToolDefinitions.ts"),
