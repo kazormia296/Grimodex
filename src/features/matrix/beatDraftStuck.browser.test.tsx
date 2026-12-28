@@ -7,11 +7,7 @@ import { gridBeatScope } from "@/features/editor/beat/gridBeatMutationQueue";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { hasUnresolvedMatrixBeatDrafts } from "@/lib/editorQuiescence";
 import { makeNodeData } from "@/test-utils/nodeFixture";
-import {
-  finishBeatDraft,
-  getBeatDraft,
-  releaseBeatDraft,
-} from "./beatDraft";
+import { finishBeatDraft, getBeatDraft, releaseBeatDraft } from "./beatDraft";
 import { deriveRows } from "./lib/deriveRows";
 import { useMatrixStore } from "./matrixStore";
 import { MatrixTable } from "./MatrixTable";
