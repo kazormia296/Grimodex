@@ -7,7 +7,7 @@ interface ChatFigureNodeProps {
   color: string;
   x: number;
   y: number;
-  onOpenEntry(codexId: string): void;
+  onOpen?: () => void;
 }
 
 export function ChatFigureNode({
@@ -16,7 +16,7 @@ export function ChatFigureNode({
   color,
   x,
   y,
-  onOpenEntry,
+  onOpen,
 }: ChatFigureNodeProps) {
   const content = (
     <g transform={`translate(${x} ${y})`} style={{ color }}>
@@ -36,7 +36,7 @@ export function ChatFigureNode({
         y={-BOX_HEIGHT / 2}
         width={BOX_WIDTH - 16}
         height={BOX_HEIGHT}
-        aria-hidden={node.codexId !== null}
+        aria-hidden={!!onOpen}
       >
         <div
           title={name}
@@ -48,18 +48,18 @@ export function ChatFigureNode({
       </foreignObject>
     </g>
   );
-  if (node.codexId === null) return <g>{content}</g>;
+  if (!onOpen) return content;
 
   return (
     <g
       role="button"
       tabIndex={0}
       aria-label={name}
-      onClick={() => onOpenEntry(node.codexId!)}
+      onClick={onOpen}
       onKeyDown={(event) => {
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
-          onOpenEntry(node.codexId!);
+          onOpen();
         }
       }}
       style={{ cursor: "pointer" }}

@@ -9,7 +9,7 @@ import "./chatFigureTranslations";
 interface ChatFigureViewProps {
   figure: ChatFigure;
   entries: ReadonlyMap<string, { name: string; color: string }>;
-  registered: readonly boolean[];
+  registered: readonly boolean[] | null;
   onOpenEntry(codexId: string): void;
 }
 
@@ -32,6 +32,10 @@ export function ChatFigureView({
   const [toggle, setToggle] = useState<{ figure: ChatFigure; open: boolean }>();
   if (layout === null) return null;
   const textOpen = toggle?.figure === figure ? toggle.open : !layout;
+  const openFor = ({ codexId }: ChatFigure["nodes"][number]) =>
+    codexId !== null && entries.has(codexId)
+      ? () => onOpenEntry(codexId)
+      : undefined;
   const nameFor = (node: ChatFigure["nodes"][number]) => {
     if (node.codexId === null)
       return `${node.name} — ${t("chatFigure.noEntry")}`;
@@ -45,7 +49,7 @@ export function ChatFigureView({
     <section className="chat-figure">
       <h3>{figure.title}</h3>
       {layout && (
-        <div className="overflow-auto">
+        <div className="overflow-auto rounded border border-border">
           <svg
             viewBox={`0 0 ${layout.width} ${layout.height}`}
             width={layout.width}
@@ -74,7 +78,7 @@ export function ChatFigureView({
                   stroke="currentColor"
                   strokeWidth="2"
                   strokeDasharray={
-                    registered[index] === true ? undefined : "6 4"
+                    registered && registered[index] !== true ? "6 4" : undefined
                   }
                   markerEnd={
                     edge.direction === "forward"
@@ -127,7 +131,7 @@ export function ChatFigureView({
                     : (entries.get(node.codexId)?.color ?? "currentColor")
                 }
                 {...layout.points[index]}
-                onOpenEntry={onOpenEntry}
+                onOpen={openFor(node)}
               />
             ))}
           </svg>
@@ -145,7 +149,7 @@ export function ChatFigureView({
           figure={figure}
           registered={registered}
           nameFor={nameFor}
-          onOpenEntry={onOpenEntry}
+          openFor={openFor}
         />
       )}
     </section>
