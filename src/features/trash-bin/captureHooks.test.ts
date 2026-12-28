@@ -162,6 +162,21 @@ describe("captureSceneDeletion", () => {
     });
   });
 
+  it("未配置ビートが読めたときは控えに unplacedBeatsUnreadable を含めない", () => {
+    captureSceneDeletion({
+      projectId: "p",
+      node: makeNode(),
+      content: bodyDoc,
+      beats: "[]",
+      unplacedBeatsUnreadable: false,
+      folderHintName: null,
+      tempId: "beats-readable",
+    });
+    expect(enqueueSpy.mock.calls[0][0].payload).not.toHaveProperty(
+      "unplacedBeatsUnreadable",
+    );
+  });
+
   it.each(['[ {"content":null} ]', "[null]"])(
     "本文が空でも未配置ビートの配列 %s を控える",
     (beats) => {
