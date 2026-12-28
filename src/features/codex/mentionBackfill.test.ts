@@ -335,6 +335,12 @@ it("一致した印の分を飛ばして続きだけを走査し、同じ持ち�
 
 it("打鍵と保存、静止の枠が終わるまで待ち、待機中は静止を止めない", async () => {
   makeScenes(1);
+  vi.useFakeTimers();
+  const listed = deferred();
+  readMissing.mockImplementationOnce(async () => {
+    listed.resolve();
+    return fixtures.scenes;
+  });
   const setDirty = useEditorSessionStore.getState().setDocumentDirty;
   setDirty("scene-1", true);
   const run = start();
@@ -342,7 +348,10 @@ it("打鍵と保存、静止の枠が終わるまで待ち、待機中は静止�
   const saving = vi.fn(() => save.promise);
   let lease: ReturnType<typeof acquireQuiescenceLease> | undefined;
   try {
-    await vi.waitFor(() => expect(readMissing).toHaveBeenCalledOnce());
+    await listed.promise;
+    // 各段階で実行可能な仕事をすべて進め、照合がまだ始まらないことを確かめる。
+    await vi.runAllTimersAsync();
+    expect(readMissing).toHaveBeenCalledOnce();
     await flushQuiescenceProviderStage("scene-writes");
     expect(scan).not.toHaveBeenCalled();
 
@@ -353,20 +362,25 @@ it("打鍵と保存、静止の枠が終わるまで待ち、待機中は静止�
       run: saving,
     });
     setDirty("scene-1", false);
-    await vi.waitFor(() => expect(saving).toHaveBeenCalledOnce());
+    await vi.runAllTimersAsync();
+    expect(saving).toHaveBeenCalledOnce();
     expect(scan).not.toHaveBeenCalled();
 
     lease = acquireQuiescenceLease("workspace-open");
     save.resolve();
+    await vi.runAllTimersAsync();
     await flushQuiescenceProviderStage("scene-writes");
     expect(scan).not.toHaveBeenCalled();
+    expect(writeMarkers).not.toHaveBeenCalled();
   } finally {
     save.resolve();
     setDirty("scene-1", false);
     lease?.release();
+    await vi.runAllTimersAsync();
     await run;
   }
   expect(scannedIds()).toEqual(["scene-1"]);
+  expect(recordedIds()).toEqual([["scene-1"]]);
 });
 
 it("持ち主が変わると打鍵待ちのまま終わり、戻れば中断した版を走査する", async () => {
