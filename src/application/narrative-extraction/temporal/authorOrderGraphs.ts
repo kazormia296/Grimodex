@@ -275,9 +275,40 @@ export async function buildAuthorOrderGraphs(
       : events.get(end.eventId);
   }
   function axis(row: Row) {
-    if ("sceneId" in row) return timeAxisKey(row.queryIdentity);
-    if (!borrowedAxis(row, identities)) return null;
-    return timeAxisKey(identities.get(row.linkedSceneIds[0])!);
+    if ("sceneId" in row) {
+      const resolved = timeAxisKey(row.queryIdentity);
+      if (resolved) return resolved;
+      const { timeline, worldline, narrativeLayer } = row.queryIdentity;
+      if (
+        [timeline, worldline, narrativeLayer].every(
+          (axis) =>
+            axis.kind === "unresolved" &&
+            (axis.reason === "legacy-axis-unknown" ||
+              axis.reason === "author-unset"),
+        )
+      )
+        return { kind: "primary" } as const;
+      return null;
+    }
+    const linked = row.linkedSceneIds
+      .map((id) => identities.get(id))
+      .filter(
+        (identity): identity is NonNullable<typeof identity> => !!identity,
+      );
+    if (!linked.length) return { kind: "primary" } as const;
+    const first = timeAxisKey(linked[0]);
+    if (
+      !first ||
+      !borrowedAxis(
+        {
+          ...row,
+          linkedSceneIds: row.linkedSceneIds.filter((id) => identities.has(id)),
+        },
+        identities,
+      )
+    )
+      return null;
+    return first;
   }
 
   const groups = new Map<string, Candidate[]>();
@@ -350,7 +381,19 @@ export async function buildAuthorOrderGraphs(
       nodes,
       constraints: [
         ...constraints,
-        ...(await Promise.all(pairs.map(relation))),
+        ...(await Promise.all(
+          pairs
+            .filter(
+              ({ before, after }) =>
+                ("sceneId" in before
+                  ? before.chronicleEndGranularity
+                  : before.endGranularity) === "none" &&
+                ("sceneId" in after
+                  ? after.chronicleEndGranularity
+                  : after.endGranularity) === "none",
+            )
+            .map(relation),
+        )),
       ],
       calendar: input.calendar,
       coverage: {
