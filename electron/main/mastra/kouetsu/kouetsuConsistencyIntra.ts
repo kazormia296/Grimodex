@@ -56,7 +56,7 @@ async function runEffect<T>(
   if (effect === "consistency") {
     try {
       for (const scene of scenes) {
-        if (scene.text.trim() && (await isBodyChanged(scene))) {
+        if (await isBodyChanged(scene)) {
           return {
             kind: "failed",
             savedCount: 0,

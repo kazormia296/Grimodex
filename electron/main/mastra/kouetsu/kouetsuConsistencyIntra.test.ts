@@ -75,7 +75,7 @@ describe("runKouetsuConsistencyIntra", () => {
     expect(sends).toBe(1);
   });
 
-  it("checks every non-empty scene before sending and skips intra when changed", async () => {
+  it("checks every scene before sending and skips intra when changed", async () => {
     let checks = 0;
     const sent: string[] = [];
     const result = await runKouetsuConsistencyIntra<string>({
@@ -99,7 +99,7 @@ describe("runKouetsuConsistencyIntra", () => {
     expect(result.intra.kind).toBe("skipped");
   });
 
-  it("checks each non-empty scene before sending", async () => {
+  it("checks each scene before sending", async () => {
     let checks = 0;
     const result = await runKouetsuConsistencyIntra<string>({
       scenes,
@@ -298,7 +298,7 @@ describe("runKouetsuConsistencyIntra", () => {
     });
     replies[2]!.resolve("c");
     replies[1]!.resolve("b");
-    await Promise.resolve();
+    for (let attempt = 0; attempt < 10; attempt += 1) await Promise.resolve();
     expect(saves).toEqual([]);
     replies[0]!.resolve("a");
     for (let attempt = 0; attempt < 10 && saves.length < 1; attempt += 1)
