@@ -2582,6 +2582,7 @@ describe("承認の許可期限", () => {
         },
         {
           port,
+          acquireWait: () => () => undefined,
           onPending,
           setTimer: () => () => {},
           newId: () => interactionId,
@@ -2963,6 +2964,7 @@ describe("Agent approval capability exchange helpers", () => {
       },
       {
         port,
+        acquireWait: () => () => undefined,
         onPending,
         setTimer: () => () => {},
         newId: () => "approval-reissue",
@@ -3512,6 +3514,7 @@ describe("Agent approval capability exchange helpers", () => {
     const controller = new AbortController();
     const exchange = createAgentApprovalExchange({
       port,
+      acquireWait: () => () => undefined,
       isPolicyAllowed: () => true,
       inputDigest: (name, input) => agentToolInputDigest(name, input),
       readTarget: () => target,
@@ -3606,6 +3609,7 @@ describe("Agent approval capability exchange helpers", () => {
     ]);
     const secondExchange = createAgentApprovalExchange({
       port,
+      acquireWait: () => () => undefined,
       isPolicyAllowed: () => true,
       inputDigest: (name, input) => agentToolInputDigest(name, input),
       readTarget: () => target,
