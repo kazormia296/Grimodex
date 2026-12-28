@@ -6,6 +6,7 @@
  */
 
 import { d2aFailureText } from "@/lib/d2aFailureText";
+import i18next from "i18next";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { blockHiddenNote } from "@/features/tree/noteAiVisibility";
 import { useAiSettingsStore } from "@/features/chat/store";
@@ -34,7 +35,7 @@ export type KouetsuRunOutcome =
   // 実行/キャッシュ短絡で完了（summary は multi の部分失敗メッセージ）。
   | { ok: true; fromCache: boolean; count: number; summary?: string }
   // 起動 or 実行が失敗（ガードとは別。ビューはエラートーストを出す）。
-  | { ok: false; error: string }
+  | { ok: false; error: string; sourceChanged?: true }
   // 対象シーン 0 件。ビューは基本無反応（timeline のみ noScenesPlaced 表示）。
   | { ok: true; skipped: true }
   // policy/license ガードで拒否（ガードが既に toast 済み。ビューは無反応）。
@@ -50,6 +51,7 @@ export const BLOCKED: KouetsuRunOutcome = { ok: true, blocked: true };
  */
 export interface KouetsuRunHooks {
   onRunStarted?: (runId: string) => void;
+  beforeStart?: () => void | Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
@@ -80,7 +82,7 @@ export function commonParams() {
   return {
     projectId: useTreeStore.getState().projectId,
     lang: getCurrentProjectLanguage(),
-    model: useAiSettingsStore.getState().settings?.model ?? "gpt-4o-mini",
+    model: useAiSettingsStore.getState().settings?.model ?? "",
     customKouetsu: useSettingsStore
       .getState()
       .get("aiPrompt.custom.kouetsu", ""),
@@ -134,18 +136,41 @@ export async function launchSingle(
 }
 
 /** runPostEffectMulti を起動し、terminal イベントを待って outcome へ正規化する。 */
+function postEffectFailure(error: unknown): KouetsuRunOutcome {
+  const message = error instanceof Error ? error.message : String(error);
+  const sourceChanged =
+    message.includes("IMPACT_SOURCE_CHANGED") ||
+    (error instanceof Error && error.name === "ConsistencySourceChangedError");
+  return {
+    ok: false,
+    error: sourceChanged
+      ? i18next.t("codex.impactCheck.sourceChanged")
+      : d2aFailureText(error, String(error)),
+    ...(sourceChanged ? { sourceChanged: true } : {}),
+  };
+}
+
 export function launchMulti(
   req: StartPostEffectRunMultiRequest,
   hooks?: KouetsuRunHooks,
 ): Promise<KouetsuRunOutcome> {
   return new Promise((resolve) => {
+    let started = false;
+    let terminal: KouetsuRunOutcome | undefined;
+    const finish = (outcome: KouetsuRunOutcome) => {
+      if (started) resolve(outcome);
+      else terminal = outcome;
+    };
     runPostEffectMulti(req, {
-      onDone: (e) => resolve(normalizeDone(e)),
-      onError: (e) => resolve({ ok: false, error: e.error }),
+      beforeStart: hooks?.beforeStart,
+      onDone: (e) => finish(normalizeDone(e)),
+      onError: (e) => finish(postEffectFailure(e.error)),
     })
-      .then(({ runId }) => hooks?.onRunStarted?.(runId))
-      .catch((err) =>
-        resolve({ ok: false, error: d2aFailureText(err, String(err)) }),
-      );
+      .then(({ runId }) => {
+        started = true;
+        hooks?.onRunStarted?.(runId);
+        if (terminal) resolve(terminal);
+      })
+      .catch((err) => resolve(postEffectFailure(err)));
   });
 }

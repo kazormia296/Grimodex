@@ -26,6 +26,9 @@ import {
   type AgentPrepareSend,
   aliasLiveToolCalls,
   createAgentLanguageModel,
+  createMastraModel,
+  parseWireResponse,
+  promptToWireMessages,
   grimodexProviderOptions,
 } from "./agentLanguageModel.js";
 import {
@@ -33,6 +36,7 @@ import {
   type MastraAgentToolBinding,
 } from "./agentToolAdapter.js";
 import { deriveAgentMaxSteps } from "./agentLoopRules.js";
+import { createRoundTripContextModel } from "./roundTripContextModel.js";
 import {
   AGENT_CALL_OPTIONS,
   AGENT_NO_RETRY_CONFIG,
@@ -143,13 +147,22 @@ export interface MastraAgentTurnInput {
     readonly projectId: string;
     readonly chatSessionId: string;
     readonly getSaveRun?: () => { runId: string; turnId: string } | undefined;
-    readonly durableRun?: { readonly runId: string; readonly turnId: string };
+    readonly durableRun?: {
+      readonly runId: string;
+      readonly turnId: string;
+      readonly assistantMessageId: string;
+    };
+    readonly isLimitResponse?: () => boolean;
     readonly authorWorkingMemoryEnabled?: boolean;
     readonly summary?: {
       readonly language: string;
       readonly observer: MastraSummaryRoleInput;
       readonly reflector: MastraSummaryRoleInput;
     };
+    readonly onSaveOutcome?: (outcome: {
+      refusedNewMessages: number;
+      failedMessages: number;
+    }) => void;
     readonly onHistoryUnavailable?: () => void;
   };
   /** renderer が解決した route（`AgentRoute` と同形）。 */
@@ -208,11 +221,50 @@ export interface MastraAgentRuntime {
    * 1 turn を回す。旗 M の入力がなければ memory 無しの Agent を作り、adapter の model で `generate` を 1 回呼ぶ。
    * 応答の本体は呼び手が audit の complete で受ける（生の `AgentWireResponse`。Mastra の text は使わない）。
    */
-  runTurn(input: MastraAgentTurnInput): Promise<void>;
+  runTurn(
+    input: MastraAgentTurnInput,
+  ): Promise<void | { memorySaved: boolean }>;
+}
+
+// 監査は画面が開始済み。Agent の履歴・道具・監査を加えず、model だけを使う。
+export async function generateConnectionTest(
+  provider: string,
+  send: (request: {
+    messages: { role: string; content: string }[];
+    requestMaxOutputTokens: number;
+  }) => Promise<string>,
+): Promise<string> {
+  const limit = provider === "openai" || provider === "sakana" ? 1024 : 32;
+  const model = createMastraModel(async ({ prompt }) => {
+    const raw = await send({
+      messages: promptToWireMessages(prompt, new Map()),
+      requestMaxOutputTokens: limit,
+    });
+    return {
+      response: parseWireResponse(JSON.parse(raw)),
+      // キャッシュ分を入力と別に数えるのは Anthropic だけ。
+      provider: provider === "anthropic" ? "anthropic" : "openai",
+    };
+  });
+  const result = await model.doGenerate({
+    prompt: [
+      {
+        role: "user",
+        content: [{ type: "text", text: "Reply with exactly: Connection OK" }],
+      },
+    ],
+    maxOutputTokens: limit,
+  });
+  return (
+    result.content.find((part) => part.type === "text")?.text ??
+    "Connection successful"
+  );
 }
 
 /** `require` した module の形（loader が検査する）。 */
 export interface MastraAgentRuntimeModule {
+  readonly generateConnectionTest?: typeof generateConnectionTest;
+  readonly runRoundTrip?: typeof runRoundTrip;
   createMastraAgentRuntime(
     options?: MastraAgentRuntimeOptions,
   ): MastraAgentRuntime;
@@ -253,6 +305,23 @@ function createMastraLogger(sink: MastraAgentLogSink): MastraLogger {
   } as unknown as MastraLogger;
 }
 
+// 履歴の読取りや保存要求だけでは、今回の返答を保存した証拠にならない。
+class TurnMemoryStorage extends NativeMemoryStorage {
+  readonly savedReplyIds = new Set<string>();
+
+  override async saveMessages(
+    args: Parameters<NativeMemoryStorage["saveMessages"]>[0],
+  ) {
+    const saved = await super.saveMessages(args);
+    // 同じ ID を再保存した場合は最後の応答を使う。
+    for (const message of args.messages) this.savedReplyIds.delete(message.id);
+    for (const message of saved.messages) {
+      if (message.role === "assistant") this.savedReplyIds.add(message.id);
+    }
+    return saved;
+  }
+}
+
 /** M4 turn tools の Agent を作る。workspace・skills・mcp・browser は渡さない。 */
 async function createAgent(
   model: ConstructorParameters<typeof Agent>[0]["model"],
@@ -275,9 +344,10 @@ async function createAgent(
   };
   let threadOptions: { memory?: { thread: string; resource: string } } = {};
   let authorMemoryContext: string | undefined;
+  let storage: TurnMemoryStorage | undefined;
   if (memoryInput) {
     const { backend, projectId, chatSessionId } = memoryInput;
-    const storage = new NativeMemoryStorage(
+    storage = new TurnMemoryStorage(
       backend,
       projectId,
       assertMessagesCanBeSaved,
@@ -289,6 +359,7 @@ async function createAgent(
         : undefined,
       providerIdsBySdkId,
       memoryInput.getSaveRun,
+      memoryInput.onSaveOutcome,
     );
     const resource = await storage.getProjectResource();
     const thread =
@@ -354,7 +425,61 @@ async function createAgent(
   }
   const agent = new Agent(config);
   agent.__setLogger(logger);
-  return { agent, threadOptions, authorMemoryContext };
+  return { agent, threadOptions, authorMemoryContext, storage };
+}
+
+export type MastraRoundTripInput = Parameters<
+  typeof createRoundTripContextModel
+>[0] & {
+  readonly mode: "generate" | "stream";
+  readonly signal: AbortSignal;
+};
+
+/** 未配線。Agent と元の引数はこの呼び出しだけで使い、応答は SDK から組み立てない。 */
+export async function runRoundTrip(
+  input: MastraRoundTripInput,
+): ReturnType<AgentSend> {
+  const { signal, request, send } = input;
+  signal.throwIfAborted();
+  let sent: ReturnType<AgentSend> | undefined;
+  const { model } = createRoundTripContextModel({
+    request,
+    settingsProvider: input.settingsProvider,
+    send(args, context) {
+      sent = Promise.resolve().then(() => {
+        signal.throwIfAborted();
+        return send(args, context);
+      });
+      return sent;
+    },
+  });
+  const { agent } = await createAgent(
+    model,
+    "",
+    createMastraLogger(() => undefined),
+    new Map(),
+  );
+  signal.throwIfAborted();
+  const messages = structuredClone(request.messages);
+  const options = { ...AGENT_CALL_OPTIONS, maxSteps: 1, abortSignal: signal };
+  try {
+    if (input.mode === "stream") {
+      const output = await agent.stream(messages, options);
+      for await (const chunk of output.fullStream) {
+        if (chunk.type === "error") throw chunk.payload.error;
+      }
+    } else {
+      await agent.generate(messages, options);
+    }
+  } catch (error) {
+    // SDK が送信の失敗を包んでも、呼び手には元の失敗を伝える。
+    await sent;
+    throw error;
+  }
+  const response = await sent;
+  signal.throwIfAborted();
+  if (!response) throw new Error("MASTRA_ROUND_TRIP_NOT_SENT");
+  return response;
 }
 
 function prepareMemorySystem(request: AgentAuditRequest, instructions: string) {
@@ -461,10 +586,12 @@ function createRuntime(
         createDurableMemorySteps(
           memory.backend,
           {
-            ...memory.durableRun,
+            runId: memory.durableRun.runId,
+            turnId: memory.durableRun.turnId,
             projectId: memory.projectId,
             chatSessionId: memory.chatSessionId,
           },
+          memory.durableRun.assistantMessageId,
           input.signal,
           providerIdsBySdkId,
         );
@@ -542,6 +669,7 @@ function createRuntime(
               onToolStart: input.onToolStart,
               onToolResult: input.onToolResult,
               onSourceBasis: steps?.recordSource,
+              fillToolStep: steps?.fill,
             })
           : undefined;
       const { model } = createAgentLanguageModel({
@@ -558,12 +686,9 @@ function createRuntime(
               await input.assertSendAllowed?.(context);
             }
           : input.assertSendAllowed,
-        observeResponse: steps
-          ? (response) => {
-              steps.observeResponse(response);
-              input.observeResponse?.(response);
-            }
-          : input.observeResponse,
+        isLimitResponse: memory?.isLimitResponse,
+        openToolStep: steps?.open,
+        observeResponse: input.observeResponse,
       });
       let messages = input.messages;
       if (input.memory) {
@@ -574,15 +699,16 @@ function createRuntime(
         // Mastra reads the previous turns from the bound thread.
         messages = [current];
       }
-      const { agent, threadOptions, authorMemoryContext } = await createAgent(
-        model,
-        input.instructions,
-        logger,
-        providerIdsBySdkId,
-        tools,
-        input.memory,
-        steps?.assertReady,
-      );
+      const { agent, threadOptions, authorMemoryContext, storage } =
+        await createAgent(
+          model,
+          input.instructions,
+          logger,
+          providerIdsBySdkId,
+          tools,
+          input.memory,
+          steps?.assertReady,
+        );
       const instructionsWithMemory = authorMemoryContext
         ? [input.instructions, authorMemoryContext].join("\n\n")
         : input.instructions;
@@ -600,7 +726,7 @@ function createRuntime(
             ? { role: "user", content: message.content }
             : { role: "assistant", content: message.content },
       );
-      await agent.generate(
+      const result = await agent.generate(
         history ? [...prompt, ...history.messages] : prompt,
         {
           ...AGENT_CALL_OPTIONS,
@@ -626,6 +752,15 @@ function createRuntime(
         },
       );
       steps?.assertReady();
+      if (storage) {
+        const reply = result.response.dbMessages?.at(-1);
+        return {
+          memorySaved:
+            reply?.role === "assistant" &&
+            !!reply.id &&
+            storage.savedReplyIds.has(reply.id),
+        };
+      }
     },
   };
 }

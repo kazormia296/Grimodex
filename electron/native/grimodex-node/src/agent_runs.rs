@@ -310,6 +310,7 @@ struct BeginFinalizingPayload {
 struct RunVersionPayload {
     run_id: String,
     version: i64,
+    reply_only: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -984,7 +985,12 @@ impl Backend {
     pub fn agent_run_discard(&self, env: Env, payload: Value) -> Result<JsObject> {
         self.agent_run_operation(env, payload, |db, _, input: RunVersionPayload| {
             let owner = row_owner(db, &input.run_id)?;
-            db_runs::discard_run(db, &input.run_id, &owner, input.version).map(RunStateWire::from)
+            let state = if input.reply_only == Some(true) {
+                db_runs::discard_run_reply_only(db, &input.run_id, &owner, input.version)?
+            } else {
+                db_runs::discard_run(db, &input.run_id, &owner, input.version)?
+            };
+            Ok(RunStateWire::from(state))
         })
     }
 

@@ -99,7 +99,7 @@ it("会話オフと読めるときは送信前の会話オフの停止が先に�
 });
 
 it.each([damaged, valid])(
-  "文脈の上限に当たったときは上限の通知を表示する: %s",
+  "文脈の上限に当たったときは使用量を保持し、内部符号を表示しない: %s",
   async (policy) => {
     const h = prepare(policy);
     start.mockResolvedValue({
@@ -120,10 +120,9 @@ it.each([damaged, valid])(
     });
     await h.send();
     expect(start).toHaveBeenCalledOnce();
-    expect(useChatStore.getState().error).toBe("AI_CONTEXT_WINDOW_EXCEEDED");
-    expect(h.toastError).toHaveBeenCalledWith(
-      i18next.t("chat.agentFailed", { message: "AI_CONTEXT_WINDOW_EXCEEDED" }),
-    );
+    expect(useChatStore.getState().contextWindowUsage?.overflowTokens).toBe(1);
+    expect(useChatStore.getState().error).toBe(i18next.t("common.error"));
+    expect(h.toastError).toHaveBeenCalledWith(i18next.t("common.error"));
     expect(h.toastError).not.toHaveBeenCalledWith(notice);
     expect(h.summarize).toHaveBeenCalledTimes(policy === damaged ? 0 : 1);
     expect(h.fallback).not.toHaveBeenCalled();

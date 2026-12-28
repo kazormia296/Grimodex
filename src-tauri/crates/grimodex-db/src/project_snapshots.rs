@@ -5012,6 +5012,50 @@ mod tests {
         Ok(())
     }
 
+    /// Archived Scenes and folders without a link remain archived after restore.
+    #[test]
+    fn entity_settings_link_archived_unlinked_rows_keep_archive_state() -> anyhow::Result<()> {
+        const AT: &str = "2026-12-24T00:00:00Z";
+        for node_type in ["scene", "folder"] {
+            let db = fixture();
+            register_root(&db, "r");
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE tree_nodes SET node_type = ?1 WHERE id = 't1'",
+                    [node_type],
+                )?;
+                Ok(())
+            })?;
+            set_link(&db, "t1", None, Some(AT));
+            let mut snapshot = empty_snapshot("s-archived-unlinked");
+            snapshot.tree_rows[0].insert("node_type".to_owned(), json!(node_type));
+            create_project_snapshot(&db, snapshot)?;
+            set_link(&db, "t1", None, Some(AT));
+            apply_project_snapshot_restore(
+                &db,
+                canonical_restore_payload(
+                    &db,
+                    "restore-archived-unlinked",
+                    "s-archived-unlinked",
+                    vec![RestoreScope::Body],
+                ),
+            )?;
+            db.with_conn(|conn| {
+                let rows = query_rows(
+                    conn,
+                    "SELECT source_uri, source_mtime, archived_at
+                       FROM tree_nodes WHERE id = 't1'",
+                    &[],
+                )?;
+                assert_eq!(rows[0]["source_uri"], Value::Null, "{node_type}");
+                assert_eq!(rows[0]["source_mtime"], Value::Null, "{node_type}");
+                assert_eq!(rows[0]["archived_at"], json!(AT), "{node_type}");
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     /// A Scene shown now with no link keeps its listing: the restore does not
     /// set the archive mark on it.
     #[test]

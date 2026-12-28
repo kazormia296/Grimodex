@@ -308,6 +308,31 @@ describe("中断状態の resumeKind", () => {
     ],
     ["再開不可", { ...notResumable, resumeKind: null }, true],
     [
+      "Mastra の破棄専用の起点",
+      {
+        ...notResumable,
+        resumeKind: null,
+        originRoute: "mastra",
+        contentAvailable: false,
+      },
+      true,
+    ],
+    [
+      "Mastra を再開",
+      { resumeKind: "before_response", originRoute: "mastra" },
+      false,
+    ],
+    [
+      "未知の起点",
+      {
+        ...notResumable,
+        resumeKind: null,
+        originRoute: "other",
+        contentAvailable: false,
+      },
+      false,
+    ],
+    [
       "再開不可・承認待ち",
       { ...notResumable, resumeKind: null, waitingFor: "approval" },
       true,
@@ -393,6 +418,51 @@ it("履歴切断の対象 ID は close に限って省略または有効な文�
       }),
     ).toBeUndefined();
   }
+});
+
+it("interrupted status は Mastra の active 判定を行単体で返す", () => {
+  expect(
+    isAgentRunResumeResponse("agent_run_interrupted_status", {
+      status: "mastra_active",
+    }),
+  ).toBe(true);
+  expect(
+    isAgentRunResumeResponse("agent_run_interrupted_status", {
+      status: "mastra_active",
+      runId: "private-run",
+    }),
+  ).toBe(false);
+  expect(
+    isAgentRunResumeResponse("agent_run_interrupted_content", {
+      status: "mastra_active",
+    }),
+  ).toBe(false);
+});
+
+it("interrupted status は unavailable と mastra_active の識別情報を対で許す", () => {
+  const validate = (value: unknown) =>
+    isAgentRunResumeResponse("agent_run_interrupted_status", value);
+  for (const status of ["unavailable", "mastra_active"]) {
+    expect(validate({ status, runId: "private-run", version: 2 })).toBe(true);
+    for (const invalid of [
+      { status, runId: "private-run" },
+      { status, version: 2 },
+      { status, runId: "private-run", version: 2, extra: true },
+      { status, runId: 3, version: 2 },
+      { status, runId: "private-run", version: "2" },
+    ])
+      expect(validate(invalid)).toBe(false);
+  }
+  expect(
+    validate({ status: "refused", runId: "private-run", version: 2 }),
+  ).toBe(false);
+  expect(
+    isAgentRunResumeResponse("agent_run_interrupted_content", {
+      status: "unavailable",
+      runId: "private-run",
+      version: 2,
+    }),
+  ).toBe(false);
 });
 
 it("再開応答には閉じた理由語と、起点・turn の引数だけを許す", () => {

@@ -14,6 +14,7 @@ import {
   type ChatTurnRoutePolicy,
 } from "./chatTurnRouting";
 import { TURN_PAYLOAD_SAFETY_MARGIN_TOKENS } from "./chatTurnPayload";
+import { computeProjectLoaded } from "./projectLoadedMarker";
 import { resolveAgentPrivacyPlan } from "@/features/chat/agent/agentPrivacy";
 import type {
   AgentToolDefinition,
@@ -37,6 +38,7 @@ import {
   parseWebSearchControls,
 } from "@/features/chat/webSearchConfig";
 import type { ImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
+import { useProjectStore } from "@/features/project/projectStore";
 import { getAgentControlPrompts } from "@/prompts/index";
 
 type ChatPreflightAiState = Pick<
@@ -146,6 +148,7 @@ export interface ChatTurnPreflightResult {
   readonly webSearchConfigAtTurnStart: WebSearchConfig | null;
   readonly contextInputOverheadTokens: number;
   readonly turnProjectId: string;
+  readonly projectLoaded: boolean;
   readonly preparationSeed: ChatContextTurnSeed;
   readonly preparationSnapshot: ChatContextPreparationSnapshot | undefined;
   readonly sessionId: string;
@@ -511,6 +514,13 @@ export function createChatTurnPreflight(
                 { role: "user", content },
               ]));
         const turnProjectId = activeProjectId ?? runtime.getCurrentProjectId();
+        const projectLoaded = computeProjectLoaded({
+          turnWorkspaceIdentity,
+          isWorkspaceCurrent: (id) => runtime.isWorkspaceCurrent(id),
+          publishedProjectId:
+            useProjectStore.getState().projectPublication.projectId,
+          turnProjectId,
+        });
         const activeSessionAtTurnStart = activeSessionId
           ? initialSessions.find(
               (session: ChatSession) => session.id === activeSessionId,
@@ -625,6 +635,7 @@ export function createChatTurnPreflight(
           webSearchConfigAtTurnStart,
           contextInputOverheadTokens,
           turnProjectId,
+          projectLoaded,
           preparationSeed,
           preparationSnapshot,
           sessionId,

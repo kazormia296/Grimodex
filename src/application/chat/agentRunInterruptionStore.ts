@@ -2,6 +2,7 @@ import { create } from "zustand";
 import type {
   AgentRunInterruptedStatus,
   AgentRunResumeRequests,
+  InterruptedUnavailableStatus,
   InterruptedSaveScope,
 } from "@/../electron/shared/agentRunResumeWire";
 import {
@@ -32,7 +33,12 @@ import {
   type WorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
 
-type InterruptionStatus = "unknown" | "none" | AgentRunInterruptedStatus;
+type InterruptionStatus =
+  | "unknown"
+  | "none"
+  | "mastra_active"
+  | InterruptedUnavailableStatus
+  | AgentRunInterruptedStatus;
 
 export interface InterruptedConversation {
   key: string;
@@ -50,7 +56,9 @@ interface AgentRunInterruptionState {
   byConversation: ReadonlyMap<string, InterruptionStatus>;
   saving: boolean;
   resuming: ReadonlyMap<string, ResumingRun>;
-  refresh: () => Promise<InterruptionStatus | undefined> | undefined;
+  refresh: (
+    afterDiscard?: InterruptedConversation,
+  ) => Promise<InterruptionStatus | undefined> | undefined;
   hasPendingDiscard: (key: string) => boolean;
   isIdle: () => boolean;
   resume: (
@@ -116,29 +124,36 @@ export function observeInterruptedRuns(
   let stopReplay: (() => void) | undefined;
   const pendingDiscards = new Map<string, { runId: string; replyId: string }>();
 
-  function refresh(): Promise<InterruptionStatus | undefined> | undefined {
+  function refresh(afterDiscard?: InterruptedConversation) {
     const { selection } = useAgentRunInterruptionStore.getState();
     if (
       !selection ||
+      (afterDiscard && selection.request !== afterDiscard.request) ||
       getLoadedProjectId() !== selection.request.projectId ||
       get().isStreaming ||
       isQuiescenceLeaseActive() ||
       isRendererTeardownStarted()
     )
       return;
-    if (inFlight) return inFlight;
+    if (inFlight && !afterDiscard) return inFlight;
+    const displayed = afterDiscard && get().messages;
     const read = invokeAgentRunInterruptedStatus(selection.request).then(
       async (result) => {
         if (inFlight !== read) return;
         const status =
-          result === "none" || typeof result === "object" ? result : "unknown";
+          result === "none" ||
+          result === "mastra_active" ||
+          typeof result === "object"
+            ? result
+            : "unknown";
         const pending = pendingDiscards.get(selection.key);
         // 会話に未終了の回は一つ。別の回が見えた場合も、元の回はもうない。
-        const stored =
+        const reconcilePending =
           pending &&
-          isSameConversation(selection) &&
           (status === "none" ||
-            (typeof status === "object" && status.runId !== pending.runId))
+            (typeof status === "object" && status.runId !== pending.runId));
+        const stored =
+          (afterDiscard || reconcilePending) && isSameConversation(selection)
             ? await listMessages(selection.request.chatSessionId).catch(
                 () => undefined,
               )
@@ -146,8 +161,10 @@ export function observeInterruptedRuns(
         if (inFlight !== read) return;
         inFlight = null;
         if (!isSameConversation(selection)) return;
+        // 控えを読めない回には返答の番号がないため、同じ表示の間だけ一覧を反映する。
+        if (stored && displayed === get().messages) set({ messages: stored });
         if (
-          pending &&
+          reconcilePending &&
           stored &&
           pendingDiscards.get(selection.key) === pending
         ) {
@@ -255,6 +272,7 @@ export function observeInterruptedRuns(
           if (
             result === "resume_unknown" &&
             (typeof status !== "object" ||
+              !("phase" in status) ||
               status.phase === "waiting_for_recovery")
           ) {
             // main の引き渡し期限が過ぎた後に、同じ選択を一度だけ読み直す。
@@ -301,6 +319,7 @@ export function observeInterruptedRuns(
           .byConversation.get(selection.key);
         if (
           typeof current === "object" &&
+          "runId" in current &&
           current.runId === run.runId &&
           current.version === run.version
         )
@@ -309,7 +328,9 @@ export function observeInterruptedRuns(
       const canWrite = () => {
         const current = getCurrentRun();
         return (
-          current?.phase === run.phase &&
+          current !== undefined &&
+          "phase" in current &&
+          current.phase === run.phase &&
           current.contentAvailable === run.contentAvailable &&
           (!cut || current.userMessageComplete === run.userMessageComplete) &&
           (targetIsCurrent?.() ?? true) &&
@@ -515,6 +536,7 @@ export function isSelectedInterruptedRun(
     isCurrentWorkspaceIdentity(selection.workspace) &&
     getLoadedProjectId() === selection.request.projectId &&
     typeof current === "object" &&
+    "phase" in current &&
     current.runId === runId &&
     current.version === version &&
     current.contentAvailable &&

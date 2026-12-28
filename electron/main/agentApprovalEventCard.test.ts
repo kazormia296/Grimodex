@@ -132,6 +132,23 @@ describe("buildAgentApprovalEventUpdateCard", () => {
     expect([...refLabels]).toEqual(originalLabels);
   });
 
+  it("shows the provisional date origin as a planned field", () => {
+    expect(
+      build(preview([change("/dateOrigin", "app-provisional", null)])),
+    ).toMatchObject({
+      kind: "card",
+      card: {
+        fields: [
+          {
+            field: "dateOrigin",
+            before: text("app-provisional"),
+            after: null,
+          },
+        ],
+      },
+    });
+  });
+
   it("keeps a null target title and accepts field lists without an event ID", () => {
     expect(
       build(

@@ -106,7 +106,10 @@ interface DetailsTabProps {
   summaryFromBlankDoc?: boolean;
   onSummaryChange: (value: SummaryDraft) => void;
   onSummaryReadState?: (draft: SummaryDraft, readable: boolean) => void;
-  onGeneratedSummary?: (generated: string) => void;
+  prepareSummaryGeneration?: (canUseEntry: () => boolean) => {
+    canSend: () => boolean;
+    receive: (generated: string) => void;
+  } | null;
   onContentChange: (
     content: string,
     timelapseDocument?: TimelapseDocumentRef,
@@ -141,7 +144,7 @@ export function DetailsTab({
   summaryFromBlankDoc,
   onSummaryChange,
   onSummaryReadState,
-  onGeneratedSummary,
+  prepareSummaryGeneration,
   onContentChange,
   onExternalSync,
   contentReloadToken = 0,
@@ -1360,9 +1363,11 @@ export function DetailsTab({
             <button
               type="button"
               data-testid="codex-generate-summary"
-              disabled={isGenerating}
+              disabled={isGenerating || readOnly}
               onClick={async () => {
                 if (
+                  readOnly ||
+                  !prepareSummaryGeneration ||
                   !readableRef.current ||
                   !isEditableSummaryDraft(summaryDraft)
                 )
@@ -1378,6 +1383,18 @@ export function DetailsTab({
                   )
                 )
                   return;
+                const request = prepareSummaryGeneration(() => {
+                  const state = useCodexStore.getState();
+                  return (
+                    !isEntryExclusionPending(entry.id) &&
+                    !isEntryUnverified(entry.id) &&
+                    state.completionTargets.some(
+                      (row) => row.id === entry.id,
+                    ) &&
+                    !summaryHidden(draftContextModeRef.current, state)
+                  );
+                });
+                if (!request) return;
                 setIsGenerating(true);
                 try {
                   const plainText = extractPlainText(entry.content ?? "{}");
@@ -1385,18 +1402,9 @@ export function DetailsTab({
                     entry.name,
                     plainText,
                     summaryOwner,
-                    () =>
-                      !isEntryExclusionPending(entry.id) &&
-                      !isEntryUnverified(entry.id) &&
-                      useCodexStore
-                        .getState()
-                        .completionTargets.some((row) => row.id === entry.id) &&
-                      !summaryHidden(
-                        draftContextModeRef.current,
-                        useCodexStore.getState(),
-                      ),
+                    request.canSend,
                   );
-                  onGeneratedSummary?.(generated);
+                  request.receive(generated);
                 } catch {
                   toast.error(t("codex.detail.aiSummaryFailed"));
                 } finally {

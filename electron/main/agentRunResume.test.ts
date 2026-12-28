@@ -2101,7 +2101,12 @@ it.each([
       });
     const result = f.status();
     if (condition === "期限") await vi.advanceTimersByTimeAsync(1_000);
-    await expect(result).resolves.toEqual({ status });
+    // 読めない応答は、同じ会話の参照（runId・version）の 2 欄を添える。
+    await expect(result).resolves.toEqual(
+      status === "unavailable"
+        ? { status, runId: "run", version: 4 }
+        : { status },
+    );
     expect(f.backend.dbExecute).toHaveBeenCalledOnce();
   },
 );
@@ -2384,11 +2389,15 @@ it.each([
     await vi.advanceTimersByTimeAsync(1_000);
     expect(f.backend.agentRunReadInteractions).toHaveBeenCalledOnce();
   }
-  await expect(result).resolves.toEqual({
-    status: ["候補の版の変化", "Native の競合", "期限"].includes(condition)
-      ? "unavailable"
-      : "refused",
-  });
+  // 読めない応答は、同じ会話の参照（runId・version）の 2 欄を添える。
+  const unavailable = ["候補の版の変化", "Native の競合", "期限"].includes(
+    condition,
+  );
+  await expect(result).resolves.toEqual(
+    unavailable
+      ? { status: "unavailable", runId: "run", version: 4 }
+      : { status: "refused" },
+  );
 });
 
 it.each([

@@ -1,8 +1,13 @@
 import { toast } from "sonner";
 import { subscribeQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
 import { listSessions } from "@/features/chat/chatApi";
-import type { InterruptedSaveScope } from "@/../electron/shared/agentRunResumeWire";
+import type {
+  AgentRunInterruptedStatus,
+  InterruptedSaveScope,
+} from "@/../electron/shared/agentRunResumeWire";
 import {
+  canDiscardUnreadableRun,
+  invokeAgentRunCloseAfterPreserve,
   invokeAgentRunInterruptedContent,
   invokeAgentRunInterruptedStatus,
 } from "@/lib/agentRunResumeApi";
@@ -21,6 +26,7 @@ import {
   isInterruptedRunBusy,
   useAgentRunInterruptionStore,
 } from "./agentRunInterruptionStore";
+export { canDiscardUnreadableRun };
 export { observeInterruptedRuns } from "./agentRunInterruptionStore";
 
 let checking = false;
@@ -31,6 +37,7 @@ export function checkSelectedRun(
   { isCurrent, projectId, sessionId, workspace }: AgentRunEntryAuthority,
   targetIsCurrent: () => boolean,
   cut?: AgentRunHistoryCut,
+  requireMastra?: () => void,
 ): true | Promise<boolean> {
   const store = useAgentRunInterruptionStore;
   const { selection, byConversation, isIdle } = store.getState();
@@ -70,8 +77,13 @@ export function checkSelectedRun(
     );
   };
   const waitingForRecovery =
-    typeof cached === "object" && cached.phase === "waiting_for_recovery";
-  if (cached === "none" || (waitingForRecovery && !cut))
+    typeof cached === "object" &&
+    "phase" in cached &&
+    cached.phase === "waiting_for_recovery";
+  if (
+    (cached === "none" && !requireMastra) ||
+    (waitingForRecovery && !cut && !requireMastra)
+  )
     return passKnownStatus(cached);
 
   const sameSelection = () =>
@@ -85,15 +97,61 @@ export function checkSelectedRun(
     if (!canProceed() || store.getState().selection?.key !== selection.key)
       return false;
     if (run === undefined && !sameSelection()) return false;
-    if (typeof run !== "object" || run.phase === "waiting_for_recovery") {
-      if (!cut) return entry !== "discard";
-      if (run !== "none" && typeof run !== "object") {
+    const discardable = canDiscardUnreadableRun(run);
+    if (entry === "discard" && discardable) {
+      if (!sameSelection() || !isIdle() || isBusy()) return false;
+      const confirm = confirmAgentRunDiscard({
+        entry,
+        savingStoppedTurn: false,
+        savesRequest: true,
+        keepsReply: false,
+        losesResume: true,
+      });
+      if (!(await confirm) || !sameSelection() || !isIdle() || isBusy())
+        return false;
+      const result = await invokeAgentRunCloseAfterPreserve({
+        ...selection.request,
+        runId: run.runId,
+        expectedVersion: run.version,
+        operationId: crypto.randomUUID(),
+      });
+      if (result !== "discarded" && result !== "discarded_unreadable")
+        return false;
+      // none の再読込では selection が作り直されるが、同じ選択の request は保たれる。
+      await store.getState().refresh(selection);
+      return (
+        canProceed() &&
+        store.getState().selection?.request === selection.request
+      );
+    }
+    if (
+      typeof run !== "object" ||
+      !("phase" in run) ||
+      run.phase === "waiting_for_recovery"
+    ) {
+      const unavailable =
+        typeof run === "object" && run.status === "unavailable";
+      const unverified = typeof run !== "object" || unavailable;
+      if (
+        !cut &&
+        run !== "none" &&
+        (unverified ||
+          ("originRoute" in run && run.originRoute === "mastra")) &&
+        requireMastra &&
+        (entry === "send" || entry === "continue" || entry === "regenerate")
+      ) {
+        requireMastra();
+        return true;
+      }
+      if (!cut) return !unavailable && entry !== "discard";
+      if (run !== "none" && unverified) {
         ensureAgentRunInterruptTranslations();
         toast.error(i18next.t("agentRunInterrupt.historyCutUnverified"));
         return false;
       }
       return await passKnownStatus(run);
     }
+    const interruptedRun = run as AgentRunInterruptedStatus;
     if (!sameSelection() || !isIdle() || isBusy()) return false;
 
     const matchesRun = () => {
@@ -101,28 +159,44 @@ export function checkSelectedRun(
       return (
         sameSelection() &&
         typeof current === "object" &&
-        current.runId === run.runId &&
-        current.version === run.version &&
-        current.phase === run.phase &&
-        current.contentAvailable === run.contentAvailable &&
-        (!cut || current.userMessageComplete === run.userMessageComplete)
+        "runId" in current &&
+        "version" in current &&
+        current.runId === interruptedRun.runId &&
+        current.version === interruptedRun.version &&
+        "phase" in current &&
+        current.phase === interruptedRun.phase &&
+        current.originRoute === interruptedRun.originRoute &&
+        current.contentAvailable === interruptedRun.contentAvailable &&
+        (!cut ||
+          current.userMessageComplete === interruptedRun.userMessageComplete)
       );
     };
-    const savingStoppedTurn = run.phase === "waiting_for_save_replay";
+    // 追記では中断行を閉じない。送信の可否と記憶の切り離しは main が判定する。
+    if (
+      requireMastra &&
+      interruptedRun.originRoute === "mastra" &&
+      (entry === "send" || entry === "continue" || entry === "regenerate")
+    ) {
+      if (!matchesRun()) return false;
+      requireMastra();
+      return true;
+    }
+    const savingStoppedTurn =
+      interruptedRun.phase === "waiting_for_save_replay";
     let confirmedScope: InterruptedSaveScope | undefined;
     let keepsReply = false;
     if (!cut && !savingStoppedTurn) {
       const plan = await invokeAgentRunInterruptedContent({
         ...selection.request,
-        runId: run.runId,
-        expectedVersion: run.version,
+        runId: interruptedRun.runId,
+        expectedVersion: interruptedRun.version,
       });
       if (!matchesRun() || !isIdle() || isBusy()) return false;
       if (
         typeof plan !== "object" ||
         plan.status !== "found" ||
         plan.next !== "discard" ||
-        (plan.scope !== "none") !== run.contentAvailable
+        (plan.scope !== "none") !== interruptedRun.contentAvailable
       ) {
         ensureAgentRunInterruptTranslations();
         toast.error(i18next.t("agentRunInterrupt.requestUnavailable"));
@@ -131,17 +205,18 @@ export function checkSelectedRun(
       confirmedScope = plan.scope;
       keepsReply =
         plan.scope === "user_and_assistant" ||
-        run.savedPendingDiscard ||
+        interruptedRun.savedPendingDiscard ||
         plan.assistantMessage !== null;
     }
     const confirm = confirmAgentRunDiscard({
       entry,
       savingStoppedTurn,
-      savesRequest: run.contentAvailable,
+      savesRequest: interruptedRun.contentAvailable,
       keepsReply,
-      losesResume: run.resumable || run.phase === "blocked",
+      losesResume:
+        interruptedRun.resumable || interruptedRun.phase === "blocked",
       ...(cut && !savingStoppedTurn
-        ? { losesRequest: run.userMessageComplete !== true }
+        ? { losesRequest: interruptedRun.userMessageComplete !== true }
         : {}),
     });
     const { request } = getAgentRunDiscardConfirmStore().getState();
@@ -162,7 +237,7 @@ export function checkSelectedRun(
     if (cut && (!matchesRun() || !isIdle())) return false;
     const result = await store
       .getState()
-      .retrySave(selection, run, canProceed, cut, confirmedScope);
+      .retrySave(selection, interruptedRun, canProceed, cut, confirmedScope);
     if (
       result === "profile_restricted" ||
       result === false ||
@@ -215,6 +290,14 @@ export async function interruptedDeletionNote(
         expectedWorkspacePath: workspace.path,
       });
       if (!isCurrent()) return null;
+      if (
+        typeof status === "object" &&
+        status.status === "unavailable" &&
+        !canDiscardUnreadableRun(status)
+      ) {
+        note = "deleteNoticeUnverified";
+        continue;
+      }
       if (
         typeof status === "object" &&
         status.phase !== "waiting_for_recovery"

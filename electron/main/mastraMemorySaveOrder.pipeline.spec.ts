@@ -273,16 +273,24 @@ async function fixture(open = true) {
       returned = true;
     }
   };
-  const finish = async (args = request, ctx = context, word = "completed") => {
-    await native.dbExecute(
-      "INSERT INTO chat_messages(id,session_id,role,content) VALUES (?,?,'assistant',?)",
-      [
-        args.chatMessageId,
-        args.chatSessionId,
-        word === "author_stop" ? "part" : "response",
-      ],
-      "run",
-    );
+  const finish = async (
+    args = request,
+    ctx = context,
+    word = "completed",
+    result?: Awaited<ReturnType<typeof generate>>,
+    status = word === "completed" ? "completed" : "cancelled",
+  ) => {
+    const completed = result?.status === "completed" ? result : undefined;
+    if (!completed?.memorySaved)
+      await native.dbExecute(
+        "INSERT INTO chat_messages(id,session_id,role,content) VALUES (?,?,'assistant',?)",
+        [
+          args.chatMessageId,
+          args.chatSessionId,
+          completed?.loopResult?.finalText ?? "response",
+        ],
+        "run",
+      );
     for (const event of ["finalizing", "finalized"]) {
       expect(
         await notifyAgentRun(
@@ -301,11 +309,7 @@ async function fixture(open = true) {
         ),
       ).toEqual({ status: "recorded" });
       expect((await run(args.turnId))?.status).toBe(
-        event === "finalizing"
-          ? "finalizing"
-          : word === "completed"
-            ? "completed"
-            : "cancelled",
+        event === "finalizing" ? "finalizing" : status,
       );
     }
   };
@@ -525,16 +529,32 @@ it.each([
     ...(tool ? { tools: ["list_chapters"] as const } : {}),
     loop: { ...f.request.loop, contextWindow: 500000 },
   });
-  if (["complete", "tool", "follow-stop", "observe"].includes(mode)) {
-    await expect(turn).resolves.toMatchObject({ status: "completed" });
+  if (
+    ["complete", "tool", "follow-stop", "observe", "storage"].includes(mode)
+  ) {
+    const result = await turn;
+    const memorySaved = mode !== "storage" && mode !== "follow-stop";
+    expect(result).toMatchObject({ status: "completed", memorySaved });
+    if (mode === "storage") {
+      expect(result).toMatchObject({ loopResult: { finalText: "response" } });
+      expect(await f.row(f.request.chatMessageId)).toBeUndefined();
+    }
     expect((await f.run())?.status).toBe("running");
     await f.finish(
       f.request,
       f.context,
       mode === "follow-stop" ? "author_stop" : "completed",
+      result,
+      mode === "storage" ? "failed" : undefined,
     );
+    if (mode === "storage") {
+      expect(await f.row(f.request.chatMessageId)).toMatchObject({
+        content: "response",
+        parts_json: null,
+      });
+    }
   } else {
-    const failed = mode === "storage" || mode === "provider";
+    const failed = mode === "provider";
     await expect(turn).rejects.toThrow(
       failed ? mode : "MASTRA_AGENT_TURN_CANCELLED",
     );
@@ -543,6 +563,7 @@ it.each([
   expect(f.send).toHaveBeenCalledTimes(
     tool ? 2 : mode === "start-stop" ? 0 : 1,
   );
+  if (mode === "start-stop") expect(f.writes).toHaveLength(0);
   const count =
     mode === "observe"
       ? 4
@@ -562,12 +583,39 @@ it.each([
   await new Promise((resolve) => setTimeout(resolve, 50));
   expect(f.counts()).toEqual(expected);
   // 仕込んだ失敗の理由の log は、1 回の失敗につき 2 回受ける。
+  // 開始の途中で止めた回は Mastra の実行に入らないので、処理器の失敗の log は出ない。
   expect(logs.reasons).toHaveLength(
     mode === "storage" ||
-      ["start-stop", "send-stop", "save-stop", "follow-stop"].includes(mode)
+      ["send-stop", "save-stop", "follow-stop"].includes(mode)
       ? 2
       : 0,
   );
+});
+
+it("開始の途中で止めた回の後も、同じ会話の次の回が始まって保存される", async () => {
+  const f = await fixture();
+  const stop = () => f.owner.cancel(f.context, { turnId: f.request.turnId });
+  f.start.mockImplementationOnce(async (input) => {
+    stop();
+    return f.native.agentRunStart(input);
+  });
+  await expect(f.generate()).rejects.toThrow("MASTRA_AGENT_TURN_CANCELLED");
+  expect((await f.run())?.status).toBe("cancelled");
+  expect(f.send).not.toHaveBeenCalled();
+  expect(f.writes).toHaveLength(0);
+  expect(f.counts()).toEqual([0, 0, 0]);
+  const next = {
+    ...f.request,
+    turnId: randomUUID(),
+    chatMessageId: randomUUID(),
+    userMessageId: randomUUID(),
+  };
+  await expect(f.generate(next)).resolves.toMatchObject({
+    status: "completed",
+  });
+  await f.finish(next);
+  expect(f.counts()).toEqual([1, 0, 1]);
+  expect(f.writes.map((w) => w.operation)).toEqual(["save"]);
 });
 
 it.each(["ask_user", "propose_scene_body"] as const)(
@@ -722,6 +770,18 @@ it("閉じた入口では記憶と記録器を呼ばない", async () => {
   expect(f.send).not.toHaveBeenCalled();
 });
 
+it("保存件数が同じでも今回の返答 ID が返らなければ画面が保存する", async () => {
+  const f = await fixture();
+  f.before.mockImplementationOnce(async ({ messages }) => {
+    const reply = messages!.find((message) => message.role === "assistant")!;
+    reply.id = randomUUID();
+  });
+  const result = await f.generate();
+  expect(result).toMatchObject({ status: "completed", memorySaved: false });
+  expect(JSON.parse(f.results[0]).messages).toHaveLength(2);
+  await f.finish(f.request, f.context, "completed", result);
+});
+
 it("行を省いた保存は一度で決着し、次の送信に進める", async () => {
   const f = await fixture();
   f.before.mockImplementationOnce(async ({ runId }) => {
@@ -733,7 +793,10 @@ it("行を省いた保存は一度で決着し、次の送信に進める", asyn
     });
     await f.native.agentRunDiscard!({ runId, version: 1 });
   });
-  await expect(f.generate()).resolves.toMatchObject({ status: "completed" });
+  await expect(f.generate()).resolves.toMatchObject({
+    status: "completed",
+    memorySaved: false,
+  });
   expect(f.counts()).toEqual([1, 0, 1]);
   expect(JSON.parse(f.results[0])).toEqual({
     messages: [],

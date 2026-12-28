@@ -68,9 +68,10 @@ vi.mock("./windows.js", () => ({
   openPanelWindow: vi.fn(),
 }));
 
-const { registerIpcRouter } = await import("./ipc.js");
+const { AGENT_TOOL_COMMANDS, bindRendererAuthorityForIpc, registerIpcRouter } =
+  await import("./ipc.js");
 
-/** K3/2 "区分の構成": the 52 own-data-read commands, by group. */
+/** K3/2 "区分の構成": the 54 own-data-read commands, by group. */
 const OWN_DATA_READ_BY_GROUP = {
   search: [
     "fts_search",
@@ -139,6 +140,7 @@ const OWN_DATA_READ_BY_GROUP = {
     "narrative_structure_health_list",
     "narrative_structure_health_detail",
   ],
+  codexRelationRecord: ["codex_relation_extraction_record_ids"],
 } as const;
 const OWN_DATA_READ_COMMANDS: readonly string[] = Object.values(
   OWN_DATA_READ_BY_GROUP,
@@ -210,6 +212,49 @@ const ACTIVATED_STATUS = JSON.stringify({
 const DENIED = (route: string) =>
   new RegExp(`^${D2A_EGRESS_DENIED_MARKER} ${route}:`);
 
+describe("D4 unreadable proposal discard is local-only", () => {
+  it("does not classify the write as egress or expose it as an AI tool", () => {
+    const command = "narrative_extraction_discard_unreadable_d4_proposal";
+    expect(route(command)).toBe("internal");
+    expect(
+      Object.values(AGENT_TOOL_COMMANDS).map(
+        (definition) => definition.command,
+      ),
+    ).not.toContain(command);
+    expect(
+      bindRendererAuthorityForIpc(command, {
+        projectId: "project-1",
+        proposalId: "proposal-1",
+      }),
+    ).toEqual({ projectId: "project-1", proposalId: "proposal-1" });
+  });
+
+  it.each([
+    { projectId: "project-1", proposalId: "" },
+    { projectId: 1, proposalId: "proposal-1" },
+  ])("Main rejects malformed IDs before Native: %j", async (args) => {
+    const command = "narrative_extraction_discard_unreadable_d4_proposal";
+    const discard = vi.fn(async () => "{}");
+    const dispatch = vi
+      .spyOn(NAPI_COMMANDS[command], "run")
+      .mockResolvedValue({});
+    try {
+      registerIpcRouter({
+        narrativeExtractionDiscardUnreadableD4Proposal: discard,
+      } as unknown as NapiBackendLike);
+      const handler = mocks.handlers.get(IPC.invoke);
+      if (!handler) throw new Error("grim:invoke handler was not registered");
+      await expect(
+        handler({ sender: { id: 17 } }, command, args),
+      ).resolves.toMatchObject({ ok: false });
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(discard).not.toHaveBeenCalled();
+    } finally {
+      dispatch.mockRestore();
+    }
+  });
+});
+
 describe("own-data-read ledger (K3/2 区分の構成)", () => {
   it("classifies identity correction rules list by command name", () => {
     const command = "identity_correction_rules_list";
@@ -243,15 +288,15 @@ describe("own-data-read ledger (K3/2 区分の構成)", () => {
     expect(route(command), command).toBe("own-data-read");
   });
 
-  it("holds exactly the 53 confirmed commands, each a real NAPI command", () => {
+  it("holds exactly the 54 confirmed commands, each a real NAPI command", () => {
     const ledgers = d2aRouteLedgersForTest();
-    expect(OWN_DATA_READ_COMMANDS).toHaveLength(53);
-    expect(new Set(OWN_DATA_READ_COMMANDS).size).toBe(53);
+    expect(OWN_DATA_READ_COMMANDS).toHaveLength(54);
+    expect(new Set(OWN_DATA_READ_COMMANDS).size).toBe(54);
     expect([...ledgers.ownDataRead].sort()).toEqual(
       [...OWN_DATA_READ_COMMANDS].sort(),
     );
     expect(Object.values(OWN_DATA_READ_BY_GROUP).map((g) => g.length)).toEqual([
-      7, 4, 9, 2, 2, 3, 2, 7, 13, 1, 1, 2,
+      7, 4, 9, 2, 2, 3, 2, 7, 13, 1, 1, 2, 1,
     ]);
     for (const command of OWN_DATA_READ_COMMANDS) {
       expect(Object.hasOwn(NAPI_COMMANDS, command), command).toBe(true);

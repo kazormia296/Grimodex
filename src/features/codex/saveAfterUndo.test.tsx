@@ -996,17 +996,22 @@ it("cannot overwrite restored summary with a delayed generated summary", async (
   await click(screen.getByTestId("codex-generate-summary"));
   await waitFor(() => expect(summaryRequests).toBe(1));
   await undo();
+  const before = summaryText(summaryInput());
+  const count = log.length;
+  const button = screen.getByTestId("codex-generate-summary");
+  expect(button).toBeDisabled();
   await act(async () => {
     reply.resolve("late AI summary");
   });
-  await waitFor(() =>
-    expect(summaryText(summaryInput())).toBe("late AI summary"),
-  );
-  await act(async () => {
-    await expect(flushAllAutoSaves()).rejects.toThrow("not persisted");
+  await waitFor(() => {
+    if (button.isConnected) expect(button).toBeEnabled();
   });
+  expect(summaryText(summaryInput())).toBe(before);
+  await act(async () => {
+    await flushAllAutoSaves();
+  });
+  expect(log).toHaveLength(count);
   expect(row()).toMatchObject({ summary: "restored summary", version: 2 });
-  expect(log.at(-1)).toMatchObject({ base: 1, ok: false });
 });
 
 it.each(["central", "summary"] as const)(

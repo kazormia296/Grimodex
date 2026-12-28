@@ -32,14 +32,7 @@ import {
 } from "./chatTurnPayload";
 import { maybeRunSummarization } from "./chatSummarization";
 import { createAgentSendToLLM } from "./chatAgentSendToLLM";
-import {
-  createAskUserToolHandler,
-  createChatTurnToolContext,
-  createGuardedExecuteTool,
-  withUiOperationLimit,
-  createChatResearchSubagentHandler,
-  resolveResearchTransportOverride,
-} from "./chatAgentToolHandlers";
+import * as h from "./chatAgentToolHandlers";
 import {
   stopTurnForAuthorityChange,
   isCapturedProjectCurrent,
@@ -147,6 +140,8 @@ import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenc
 import type { cliApi, codexAppApi } from "@/features/chat/lazyRuntimeApi";
 import { createChatTurnLifecycle } from "./chatTurnLifecycle";
 import type { CaptureCurrentChatInputSubmission } from "@/lib/tauri";
+
+const { hasUnsafeFallback, withUiOperationLimit } = h;
 
 export interface ChatTurnStoreActionCompositionPorts extends ChatTurnStorePorts {
   prepareChatTurn: (input: ChatTurnPreflightInput) => ChatTurnPreflightDecision;
@@ -264,10 +259,8 @@ export function createChatTurnStoreActions(
         chatScope,
         scopeAnchorId,
         threadFocusOverride,
-        capturedRagEnabled,
         capturedMessages: visiblePrevMessages,
         initialMessages: prevMessages,
-        replacementAssistantMessageId,
         agentModeForThisSend,
         turnAgentToolsSnapshot,
         effectiveSceneId,
@@ -349,7 +342,7 @@ export function createChatTurnStoreActions(
           ? !shouldAbortTurn()
           : capturedBindingIsCurrent() && capturedChatAuthorityIsCurrent();
       const commitAssistantReplacement = createAssistantReplacement({
-        replacementMessageId: replacementAssistantMessageId,
+        replacementMessageId: preflight.replacementAssistantMessageId,
         defaultMayReplace: capturedTurnAuthorityIsCurrent,
         deleteMessage: (messageId) => chatApi.deleteMessage(messageId),
         removeFromView: (id) =>
@@ -479,7 +472,6 @@ export function createChatTurnStoreActions(
       }
       if (cancelBeforeTransport()) return;
       turnRuntime.setActiveRoute(turnRoute);
-
       // Capture an owned scene Human before any protected-session read.
       const captureRouteEligible = turnLifecycle.captureRouteIsEligible({
         turnRoute,
@@ -490,7 +482,7 @@ export function createChatTurnStoreActions(
         scopeAnchorId,
         threadFocusOverride,
         useAgentPath,
-        capturedRagEnabled,
+        capturedRagEnabled: preflight.capturedRagEnabled,
         ragActive,
         publicWebSearchPath,
         commandInstruction,
@@ -519,7 +511,6 @@ export function createChatTurnStoreActions(
         );
         if (!mayContinue) return;
       }
-
       // Validate persisted ownership before reading session-scoped pins or summaries.
       if (turnSessionId) {
         try {
@@ -536,10 +527,7 @@ export function createChatTurnStoreActions(
         }
         if (cancelBeforeTransport()) return;
       }
-
-      // -----------------------------------------------------------------------
       // セッションが未作成の場合は自動作成 (P0-2)
-      // -----------------------------------------------------------------------
       let sessionIdForPersist = activeSessionId;
       if (!sessionIdForPersist) {
         try {
@@ -571,12 +559,20 @@ export function createChatTurnStoreActions(
         if (retry) await retry;
         if (cancelBeforeTransport()) return;
       }
+      const tools =
+        agentModeForThisSend && useAgentPath ? turnAgentToolsSnapshot : [];
+
+      const unsafeFallback = hasUnsafeFallback(tools, turnRoute?.provider);
+      const fallbackRefusalText = i18next.t(
+        "agentRunInterrupt.rewriteUnavailable",
+      );
       const mastraTurnAttempt = useAgentPath
         ? await turnRuntime.tryMastraTurn({
             turnId: sendTurnId,
             provider: turnRoute?.provider,
             chatSessionId: sessionIdForPersist,
             projectId: turnProjectId,
+            projectLoaded: preflight.projectLoaded,
             activeSceneId,
             tools: turnAgentToolsSnapshot,
             userMessage: userMsg,
@@ -585,7 +581,10 @@ export function createChatTurnStoreActions(
             cancelBeforeTransport,
           })
         : null;
-      mastraTurnAdmitted = Boolean(mastraTurnAttempt);
+      const mastraAttempted = Boolean(mastraTurnAttempt);
+      if (options?._mastraOnly && !mastraAttempted && unsafeFallback)
+        return failBeforeTransport(new Error(fallbackRefusalText));
+      mastraTurnAdmitted = mastraAttempted;
       const agentRun = createTurnAgentRun({
         agentPath: useAgentPath && !publicWebSearchPath,
         operationId: sendTurnId,
@@ -600,8 +599,7 @@ export function createChatTurnStoreActions(
         keepsAfterStopAllowed: () =>
           !isAiFeatureBlockedByPolicy("chat") && !isWriteRestrictedByLicense(),
       });
-      // Scope changes clear the live session list while the captured turn still
-      // owns its persisted session and may need to finish its first title.
+      // 切替で一覧が消えても、送信時の会話には最初の題名を付ける場合がある。
       const recovery = createTurnRecovery({
         authorStop,
         runtime: turnRuntime,
@@ -651,6 +649,7 @@ export function createChatTurnStoreActions(
         let sentAgentContextLayers: LayerBreakdown[] = [];
         let sentAgentContextTokenCount: number | null = null;
         let currentAgentModel = "";
+        let mastraReturned = false;
         const assistantRow = createAssistantRowReservation({
           chatApi,
           getSessionId: () => sessionIdForPersist,
@@ -658,7 +657,8 @@ export function createChatTurnStoreActions(
           getMessages: () => get().messages,
           assertCurrent: assertTurnAuthority,
           writeGuards: [capturedWorkspaceIsCurrent, capturedProjectIsCurrent],
-          onAbandoned: () => agentRun?.abandoned(sendControl.stopCause),
+          onAbandoned: () =>
+            agentRun?.abandoned(sendControl.stopCause, mastraReturned),
           debugLog,
           errorDetail,
         });
@@ -667,9 +667,7 @@ export function createChatTurnStoreActions(
           isCurrentTurn() &&
           transportStarted &&
           (!mastraTurnAdmitted || capturedBindingIsCurrent());
-        // 送信の条件（モデルや接続先）だけが途中で変わった回。次の送信と tool は
-        // shouldAbortTurn が止め続ける。受け取った分は、同じ会話で AI の利用が
-        // 許されている間は保存する。Mastra の回は自分の判定のまま。
+        // 旧経路で送信条件だけが変わったら、次の送信と道具は止め、同じ会話で許される間は受信分を保存する。
         const mayStoreReceivedTurn = (): boolean =>
           !mastraTurnAdmitted &&
           transportStarted &&
@@ -881,7 +879,7 @@ export function createChatTurnStoreActions(
           const agentControl = englishPrompts.agentControl(
             projectCtx?.language ?? "ja",
           );
-          const toolContext = createChatTurnToolContext({
+          const toolContext = h.createChatTurnToolContext({
             executeTool,
             executeReadOnlyTool,
             enabled: agentModeForThisSend,
@@ -893,7 +891,7 @@ export function createChatTurnStoreActions(
             toolAssertCurrent: "stop-only",
             assertTurnAuthority,
           });
-          const runResearchSubagent = createChatResearchSubagentHandler({
+          const runResearchSubagent = h.createChatResearchSubagentHandler({
             set,
             sendAgentMessage: chatApi.sendAgentMessage,
             research: toolContext.research,
@@ -904,7 +902,7 @@ export function createChatTurnStoreActions(
             signal: sendControl.abortController.signal,
             getParentAuditExecutionId: () => parentAuditExecutionId,
             resolveTransportOverride: () =>
-              resolveResearchTransportOverride(
+              h.resolveResearchTransportOverride(
                 turnRoute,
                 xprov,
                 agentRole,
@@ -927,14 +925,14 @@ export function createChatTurnStoreActions(
             systemPrompt: agentControl.researchSubagentSystem,
             limitMessage: agentControl.researchLimitMessage,
           });
-          const handleAskUserTool = createAskUserToolHandler({
+          const handleAskUserTool = h.createAskUserToolHandler({
             set,
             runtime: userQuestionRuntime,
             getSessionId: () => sessionIdForPersist ?? activeSessionId,
             dismissNote: agentControl.userDismissMessage,
             checkpoint: agentRun?.checkpoint,
           });
-          const guardedExecuteTool = createGuardedExecuteTool({
+          const guardedExecuteTool = h.createGuardedExecuteTool({
             executeTool: toolContext.executeTool,
             assertTurnAuthority,
             handleAskUserTool,
@@ -952,7 +950,6 @@ export function createChatTurnStoreActions(
             },
           });
           // client tool は private Agent だけ。Public RAG は tools=[] の Web 検索のみ。
-          const agentTools = agentModeForThisSend ? turnAgentToolsSnapshot : [];
           let parentInputTokenDrift = createInputTokenDriftTotals();
           const agentTextBatcher = createAgentTextBatcher((text) => {
             if (!isCurrentTurn() || authorStop.dropsPendingText()) return;
@@ -972,13 +969,14 @@ export function createChatTurnStoreActions(
             });
           });
           let agentLoopResult!: Awaited<ReturnType<typeof runAgentLoop>>;
-          let outputTruncatedForContinuation: boolean | undefined;
+          let completion = null;
           try {
             const mastraResult = mastraTurnAttempt
               ? await mastraTurnAttempt.run({
                   turnId: sendTurnId,
                   chatSessionId: sessionIdForPersist,
                   projectId: turnProjectId,
+                  projectLoaded: preflight.projectLoaded,
                   currentSceneId: effectiveSceneId,
                   chatMessageId: assistantMsg.id,
                   userMessageId: userMsg.id,
@@ -997,7 +995,7 @@ export function createChatTurnStoreActions(
                   userQuestionLimitMessage:
                     agentControl.userQuestionLimitMessage,
                   fallbackSystem: systemPromptForAgent,
-                  tools: agentTools,
+                  tools,
                   set,
                   userQuestionRuntime,
                   dismissNote: agentControl.userDismissMessage,
@@ -1037,14 +1035,17 @@ export function createChatTurnStoreActions(
               : null;
             if (mastraResult?.kind === "cancelled") return;
             if (mastraResult?.kind === "completed") {
+              mastraReturned = true;
+              completion = mastraResult;
               agentLoopResult = mastraResult.result;
-              outputTruncatedForContinuation =
-                mastraResult.outputTruncatedForContinuation;
             } else {
+              if (options?._mastraOnly && unsafeFallback)
+                throw new Error(fallbackRefusalText);
+              mastraTurnAdmitted = false;
               const runWithUiLimit = withUiOperationLimit(guardedExecuteTool);
               agentLoopResult = await runAgentLoop({
                 messages: agentMsgs,
-                tools: agentTools,
+                tools,
                 tokenBudget,
                 maxToolCalls,
                 shouldAbort: shouldAbortTurn,
@@ -1164,7 +1165,7 @@ export function createChatTurnStoreActions(
           const reason = agentContinuationReason(
             {
               outputTruncated:
-                outputTruncatedForContinuation ?? outputTruncated,
+                completion?.outputTruncatedForContinuation ?? outputTruncated,
               stoppedReason: agentLoopResult.stoppedReason,
             },
             agentModeForThisSend &&
@@ -1239,6 +1240,7 @@ export function createChatTurnStoreActions(
               : lastMsg;
           // 表示先から消えた返信の復元は保存用。使用量と題名には表示中の行を使う。
           await recovery.persistAgentTurn({
+            memorySaved: completion?.memorySaved,
             mastraWord: mastraTurnAdmitted
               ? mastraStopWord(stoppedAgentTurnCanFinalize, sendControl)
               : undefined,
@@ -1319,7 +1321,7 @@ export function createChatTurnStoreActions(
               return;
             }
           }
-          const { msg, fixed, kind } = chatFailure(e);
+          const { msg, fixed, kind } = chatFailure(e, mastraTurnAdmitted);
           if (!transportStarted) removeOwnedTurnMessages();
           // 保存の失敗は返答が届いた後なので、印を付けない。
           if (!(e instanceof ChatTurnPersistenceError))
@@ -1382,9 +1384,7 @@ export function createChatTurnStoreActions(
         return;
       }
 
-      // -----------------------------------------------------------------------
       // Normal mode path (existing)
-      // -----------------------------------------------------------------------
       const cliInput = turnLifecycle.createCliInputRecovery(
         sendControl,
         options,

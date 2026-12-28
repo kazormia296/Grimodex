@@ -50,6 +50,20 @@ const resolve = (phases: CodexEntryPhase[]) =>
     "reading",
   );
 
+it("applies tied phase ids in UTF-16 code-unit order on the legacy Map path", () => {
+  const phases = ["a", "B", "é", "e"].map((id) => ({ ...phase, id }));
+  const state = resolveCodexState(
+    base,
+    phases,
+    new Map(),
+    new Map(),
+    anchor.sceneId,
+    index.readingOrder,
+  );
+
+  expect(state.appliedPhaseIds).toEqual(["B", "a", "e", "é"]);
+});
+
 it("reads the Base summary as text when the Phase inherits it", () => {
   expect(resolve([phase]).summary).toBe("テストの概要");
 });

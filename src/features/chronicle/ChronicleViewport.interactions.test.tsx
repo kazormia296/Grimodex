@@ -643,6 +643,43 @@ describe("ChronicleViewport interactions (happy-dom math)", () => {
     expect(p2.onSelectEvent).toHaveBeenCalledWith("e1");
   });
 
+  it("同順位の id はコード単位の順", () => {
+    const eventIds = ["é", "z", "e", "a", "B"];
+    const tied = eventIds.map((id) => ({ ...events[0], id }));
+    const layout = buildChronicleLayout({
+      events: tied,
+      lanes: [{ ...lanes[0], eventIds }],
+      view: { pxPerDay: 2, viewStartDay: 0 },
+      trackW: 800,
+      density: "standard",
+      labelsOn: true,
+      calendar: cal,
+      hasCalendarAxis: true,
+      dataStart: 50,
+      dataEnd: 180,
+      relations: [],
+      causalConflictPairs: new Set(),
+      lang: "ja",
+    });
+    const props = makeProps({
+      layout,
+      eventsById: new Map(tied.map((e) => [e.id, e])),
+      selectedEventId: "a",
+    });
+    const { container, rerender } = render(
+      <ChronicleViewport {...(props as unknown as VP)} />,
+    );
+    fireEvent.keyDown(track(container), { key: "ArrowLeft" });
+    expect(props.onSelectEvent).toHaveBeenNthCalledWith(1, "B");
+    fireEvent.keyDown(track(container), { key: "ArrowRight" });
+    expect(props.onSelectEvent).toHaveBeenNthCalledWith(2, "e");
+    rerender(
+      <ChronicleViewport {...(props as unknown as VP)} selectedEventId="z" />,
+    );
+    fireEvent.keyDown(track(container), { key: "ArrowRight" });
+    expect(props.onSelectEvent).toHaveBeenNthCalledWith(3, "é");
+  });
+
   it("修飾なし矢印はナッジしない（nudge は呼ばれない）", () => {
     const onNudgeSelected = vi.fn();
     const props = makeProps({

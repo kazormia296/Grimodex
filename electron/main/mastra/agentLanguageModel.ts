@@ -27,11 +27,12 @@ import type { MastraModelConfig } from "@mastra/core/llm";
 
 import {
   AgentModelError,
+  assertRoundTripProvider,
   assertSupportedAgentProvider,
   isAgentModelError,
   wireStopReasonToFinishReason,
   wireToAgentUsage,
-  type AgentSupportedProvider,
+  type RoundTripProvider,
 } from "./agentModelPolicy.js";
 import type {
   AgentAuditHandle,
@@ -786,7 +787,7 @@ function responseToContent(response: AgentWireResponse): Content[] {
 function contentToStream(
   content: readonly Content[],
   response: AgentWireResponse,
-  provider: AgentSupportedProvider,
+  provider: RoundTripProvider,
 ): ReadableStream<StreamPart> {
   const parts: StreamPart[] = [{ type: "stream-start", warnings: [] }];
   let index = 0;
@@ -912,12 +913,14 @@ export interface CreateAgentLanguageModelOptions<H extends AgentAuditHandle> {
   readonly priorToolResponseCount?: number;
   /** turn 内で tool adapter・段照合・記憶の保存と共有する SDK ID → 元 ID。 */
   readonly providerIdsBySdkId?: Map<string, string>;
-  /** Summary roles receive their route from Main, independent of the SDK call's options. */
-  readonly fixedRequestOptions?: AgentGrimodexOptions;
+  /** 要約と 1 往復は main の固定経路を使う。SDK の指定では対象を広げない。 */
+  readonly fixedRequestOptions?: AgentGrimodexOptions & { roundTrip?: true };
   readonly prepareSend?: AgentPrepareSend;
   /** Awaited after request preparation and before the audit begin. */
   readonly assertSendAllowed?: AgentSendGuard;
+  readonly isLimitResponse?: () => boolean;
   readonly observeResponse?: AgentObserveResponse;
+  readonly openToolStep?: (blocks: readonly AgentWireBlock[]) => Promise<void>;
 }
 
 /**
@@ -959,12 +962,14 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
   /** 1 回の送信。audit の begin → dispatched → send → complete（失敗は fail）を、doGenerate／doStream で共通に回す。 */
   async function call(callOptions: CallOptions): Promise<{
     response: AgentWireResponse;
-    provider: AgentSupportedProvider;
+    provider: RoundTripProvider;
   }> {
     const grimodex =
       options.fixedRequestOptions ??
       parseGrimodexOptions(callOptions.providerOptions);
-    const provider = assertSupportedAgentProvider(grimodex.route.provider);
+    const provider = options.fixedRequestOptions?.roundTrip
+      ? assertRoundTripProvider(grimodex.route.provider)
+      : assertSupportedAgentProvider(grimodex.route.provider);
     assertSupportedCallOptions(callOptions);
     const messages = promptToWireMessages(callOptions.prompt, originalToolUses);
     if (providerIdsBySdkId)
@@ -1042,6 +1047,22 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
         block.type === "tool_use" ? [block.name] : [],
       ),
     };
+    // 監査には元の応答を使い、記憶の段と SDK では実行しない道具を待たず本文で閉じる。
+    if (raw.stopReason === "tool_use" && options.isLimitResponse?.()) {
+      const hasText = raw.blocks.some(
+        (block) => block.type === "text" && block.content.length > 0,
+      );
+      raw = {
+        ...forAudit,
+        stopReason: "end_turn",
+        blocks: hasText
+          ? raw.blocks.filter((block) => block.type !== "tool_use")
+          : [],
+      };
+    }
+    // SDK が道具を実行できるようになる前に、元の呼び出し ID で段を開く。
+    if (raw.stopReason === "tool_use" && options.openToolStep)
+      await options.openToolStep(raw.blocks);
     if (options.observeResponse) {
       const observed = options.observeResponse(structuredClone(raw));
       assertSynchronousClosureResult(observed, "observeResponse");
@@ -1071,7 +1092,19 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
     return { response: raw, provider };
   }
 
-  const model = {
+  const model = createMastraModel(call, stats);
+  return { model, capabilities, stats };
+}
+
+/** Agent と単発の接続テストで共通の Mastra model。provider は使用量の換算にだけ使う。 */
+export function createMastraModel(
+  call: (options: CallOptions) => Promise<{
+    response: AgentWireResponse;
+    provider: RoundTripProvider;
+  }>,
+  stats: AgentLanguageModelStats = { doGenerateCalls: 0, doStreamCalls: 0 },
+) {
+  return {
     specificationVersion: "v4" as const,
     provider: AGENT_NEUTRAL_PROVIDER,
     modelId: AGENT_NEUTRAL_MODEL_ID,
@@ -1105,6 +1138,4 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
       };
     },
   } satisfies LanguageModelV4 satisfies MastraModelConfig;
-
-  return { model, capabilities, stats };
 }

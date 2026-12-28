@@ -63,6 +63,9 @@ export async function buildD4ReviewEnvelope(
       documentRef: anchor.documentRef,
       quote: anchor.quote,
       quoteDigest: anchor.quoteDigest,
+      ...(text.slice(start, end).includes("\n")
+        ? {}
+        : { fromPos: start, toPos: end }),
       sourceKey: scene.basis.sourceKey,
       revisionToken: scene.basis.revisionToken,
     };
