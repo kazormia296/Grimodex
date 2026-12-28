@@ -12333,6 +12333,21 @@ describe("Mastra の委譲（Stop の確認）", () => {
     expect(writer).toHaveBeenCalledOnce();
   });
 
+  it("apply_ai_tree_plan の委譲は画面の回答待ちに Stop してから呼ぶと失効した許可を拒む", async () => {
+    const h = await delegatedTree();
+    expect(h.stop()).toBe(true);
+    const response = await h.apply();
+    await h.started;
+    expect(h.writer).not.toHaveBeenCalled();
+    // Stop で許可が消え、方針の再読込みなしに consumeAgentAuthorityCapability が拒み、bindRendererAuthorityForIpc が経路を空にする。
+    expect(h.read).not.toHaveBeenCalled();
+    expect(response).toMatchObject({
+      ok: false,
+      error:
+        "invalid args `authorityRoute` for command `ai_tree_plan_apply`: expected a non-empty string",
+    });
+  });
+
   it("apply_ai_tree_plan の委譲は方針の確認中に Stop されたら失効した許可を拒む", async () => {
     const h = await delegatedTree();
     const policy = deferred<string>();
