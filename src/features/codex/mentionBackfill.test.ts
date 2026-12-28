@@ -3,6 +3,9 @@ import { acquireQuiescenceLease } from "@/application/lifecycle/quiescenceLease"
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { upsertSceneBodyMentions } from "@/features/editor/beat/bodyMentionApi";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
+import { codexEntries } from "@/db/schema";
+import { invoke } from "@/lib/tauri";
+import { createCodexEntry } from "./api";
 import { scheduleEditorAnalysisTask } from "@/lib/editorAnalysisScheduler";
 import { flushQuiescenceProviderStage } from "@/lib/quiescenceProviders";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
@@ -12,10 +15,14 @@ import {
   recordBodyMentionScans,
 } from "./bodyMentionIndexState";
 import { listCodexMatchTargets } from "./codexMatchTargets";
-import { ensureMentionBackfillOnOpen } from "./mentionBackfill";
+import {
+  ensureMentionBackfillOnOpen,
+  scheduleMentionBackfillAfterCreate as schedule,
+} from "./mentionBackfill";
 import { enqueueRescan, useRescanStore } from "./mentionRescanQueue";
 
 const fixtures = vi.hoisted(() => ({
+  readEntry: vi.fn(),
   scenes: [] as {
     sceneId: string;
     version: number;
@@ -24,12 +31,24 @@ const fixtures = vi.hoisted(() => ({
   }[],
 }));
 
+vi.mock("@/lib/tauri", async (original) => ({
+  ...(await original<object>()),
+  invoke: vi.fn(),
+}));
+vi.mock("@/features/semantic-search/scheduler", () => ({
+  scheduleCodexIndex: vi.fn(),
+}));
+vi.mock("@/features/ime/scheduler", () => ({
+  scheduleImeExportRefresh: vi.fn(),
+}));
 vi.mock("@/db/client", () => ({
   db: {
     select: () => ({
-      from: () => ({
+      from: (table: unknown) => ({
         where: async () =>
-          fixtures.scenes.map(({ sceneId }) => ({ id: sceneId })),
+          table === codexEntries
+            ? fixtures.readEntry()
+            : fixtures.scenes.map(({ sceneId }) => ({ id: sceneId })),
       }),
     }),
   },
@@ -98,6 +117,7 @@ beforeEach(() => {
   setCurrentWorkspaceIdentity(workspace);
   publishCurrentProjectId(project);
   makeScenes(3);
+  fixtures.readEntry.mockReset().mockResolvedValue([{ ...alice }]);
   loadEntries.mockReset().mockResolvedValue([alice]);
   readMissing.mockReset().mockImplementation(async () => fixtures.scenes);
   scan
@@ -112,6 +132,168 @@ afterEach(() => {
   setCurrentWorkspaceIdentity(null);
   publishCurrentProjectId(null);
   useEditorSessionStore.getState().resetForProject();
+  vi.useRealTimers();
+});
+
+async function fireReservation() {
+  vi.useFakeTimers();
+  schedule(project);
+  await vi.advanceTimersByTimeAsync(2500);
+  vi.useRealTimers();
+}
+
+it("作成が5回続くと最後の2.5秒後に各場面を1回だけ照合する", async () => {
+  vi.useFakeTimers();
+  for (let i = 0; i < 5; i++) {
+    schedule(project);
+    await vi.advanceTimersByTimeAsync(500);
+  }
+  await vi.advanceTimersByTimeAsync(1999);
+  expect(loadEntries).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  vi.useRealTimers();
+  await vi.waitFor(() => expect(loadEntries).toHaveBeenCalledTimes(2));
+  expect(scannedIds()).toEqual(["scene-1", "scene-2", "scene-3"]);
+  expect(recordedIds()).toEqual([scannedIds()]);
+});
+
+it.each(["作成", "open", "明示"])(
+  "%s の照合中の作成は先行の後で新しい組だけを補う",
+  async (kind) => {
+    makeScenes(1);
+    const first = deferred();
+    scan.mockReturnValueOnce(first.promise);
+    const entries = [alice, { ...chloe, id: "new" }];
+    // 最新の組で印を付けた後は、次の不足確認では本文を読まない。
+    writeMarkers.mockImplementation(async (_, targets) => {
+      if (targets.length === 2) readMissing.mockResolvedValue([]);
+    });
+    if (kind === "作成") await fireReservation();
+    const run =
+      kind === "明示" ? enqueueRescan() : kind === "open" ? start() : undefined;
+    try {
+      await vi.waitFor(() => expect(scan).toHaveBeenCalledOnce());
+      loadEntries.mockResolvedValue(entries);
+      await fireReservation();
+      expect(scan).toHaveBeenCalledOnce();
+    } finally {
+      first.resolve();
+      await run;
+    }
+    await vi.waitFor(() => expect(writeMarkers).toHaveBeenCalledTimes(2));
+    expect(scan.mock.calls.map((call) => call[2])).toEqual([[alice], entries]);
+  },
+);
+
+it("3巡目の途中の作成も、上限に達した補いの後で拾う", async () => {
+  makeScenes(1);
+  const third = deferred();
+  const entries = [alice, { ...chloe, id: "new" }];
+  loadEntries
+    .mockResolvedValueOnce([alice])
+    .mockResolvedValueOnce([chloe])
+    .mockResolvedValueOnce([chloe])
+    .mockResolvedValueOnce([alice]);
+  scan
+    .mockResolvedValueOnce(undefined)
+    .mockResolvedValueOnce(undefined)
+    .mockReturnValueOnce(third.promise);
+  const run = start();
+  try {
+    await vi.waitFor(() => expect(scan).toHaveBeenCalledTimes(3));
+    loadEntries.mockResolvedValue(entries);
+    await fireReservation();
+    expect(scan).toHaveBeenCalledTimes(3);
+  } finally {
+    third.resolve();
+    await run;
+  }
+  await vi.waitFor(() => expect(writeMarkers).toHaveBeenCalledTimes(4));
+  expect(scan.mock.calls.map((call) => call[2])).toEqual([
+    [alice],
+    [chloe],
+    [alice],
+    entries,
+  ]);
+});
+
+it("open の最後の読み直し後、片付く前の作成も拾う", async () => {
+  makeScenes(1);
+  const entries = [alice, { ...chloe, id: "new" }];
+  const lastRead = deferred();
+  loadEntries
+    .mockResolvedValueOnce([alice])
+    .mockImplementationOnce(async () => {
+      lastRead.resolve();
+      return [alice];
+    });
+  const run = start();
+  await lastRead.promise;
+  loadEntries.mockResolvedValue(entries);
+  await fireReservation();
+  await run;
+  await vi.waitFor(() => expect(writeMarkers).toHaveBeenCalledTimes(2));
+  expect(scan.mock.calls.map((call) => call[2])).toEqual([[alice], entries]);
+});
+
+it.each(["作品", "作業場", "閉じる", "別作品"])(
+  "予約を破棄し、静止はタイマーを待たない: %s",
+  async (kind) => {
+    vi.useFakeTimers();
+    schedule(kind === "別作品" ? "other" : project);
+    await flushQuiescenceProviderStage("scene-writes");
+    if (kind === "作品") {
+      publishCurrentProjectId("other");
+      publishCurrentProjectId(project);
+    } else if (kind === "作業場") {
+      setCurrentWorkspaceIdentity(null);
+      setCurrentWorkspaceIdentity(workspace);
+    } else if (kind === "閉じる") {
+      const lease = acquireQuiescenceLease("window-close");
+      try {
+        await flushQuiescenceProviderStage("scene-writes");
+      } finally {
+        lease.release();
+      }
+    }
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(loadEntries).not.toHaveBeenCalled();
+    expect(scan).not.toHaveBeenCalled();
+    expect(writeMarkers).not.toHaveBeenCalled();
+  },
+);
+
+it("作成自体の失敗では予約せず、確定後の読戻し失敗なら予約を残す", async () => {
+  vi.useFakeTimers();
+  const create = () => createCodexEntry({ ...alice, projectId: project });
+  vi.mocked(invoke).mockRejectedValueOnce(new Error("未確定"));
+  await expect(create()).rejects.toThrow("未確定");
+  await vi.advanceTimersByTimeAsync(2500);
+  expect(loadEntries).not.toHaveBeenCalled();
+  vi.mocked(invoke).mockResolvedValueOnce({ entityId: alice.id });
+  fixtures.readEntry.mockRejectedValueOnce(new Error("読戻し失敗"));
+  await expect(create()).rejects.toThrow("読戻し失敗");
+  loadEntries.mockResolvedValue([]);
+  await vi.advanceTimersByTimeAsync(2500);
+  expect(loadEntries).toHaveBeenCalledOnce();
+});
+
+it("予約後の失敗を作成結果に返さず繰り返さない", async () => {
+  vi.useFakeTimers();
+  vi.mocked(invoke).mockResolvedValueOnce({
+    entityId: alice.id,
+    undoJournalId: "journal",
+  });
+  loadEntries.mockRejectedValueOnce(new Error("読込失敗"));
+  const created = await createCodexEntry({ ...alice, projectId: project });
+  expect(created.id).toBe(alice.id);
+  expect(loadEntries).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(created.__writeReceipt.undoJournalId).toBe("journal");
+  expect(loadEntries).toHaveBeenCalledOnce();
+  expect(scan).not.toHaveBeenCalled();
+  expect(writeMarkers).not.toHaveBeenCalled();
 });
 
 it("失敗した場面には印を進めず、照合と印の失敗を同じ起動中に繰り返さない", async () => {
