@@ -1675,6 +1675,22 @@ describe("legacy の台帳更新", () => {
     ]);
   });
 
+  it("update_event は視点人物と場所の空文字を Native に渡し、欠落は拒む", async () => {
+    const refs = { primaryCodexId: "", locationCodexId: "" };
+    const modelInput = { eventId: "e", ...refs };
+    const f = fixture("update_event", modelInput, "agentEventUpdate");
+    const wire = { eventId: "e", baseVersion: 1 };
+    expect(await f.run(await f.send(), { ...wire, ...refs })).toMatchObject({
+      ok: true,
+    });
+    expect(f.native.mock.calls[0][0]).toMatchObject(refs);
+
+    const grant = await f.send();
+    expect(grant?.capability).toEqual(expect.any(String));
+    expect((await f.run(grant, wire)).ok).toBe(false);
+    expect(f.native).toHaveBeenCalledOnce();
+  });
+
   it.each([
     ["値を変えた", { precision: "approx" }, { precision: "exact" }],
     ["落とした", { precision: "approx" }, {}],

@@ -10594,6 +10594,86 @@ describe("MP-5 main-owned question holds", () => {
   );
 
   it.each([
+    ["startTime", "number"],
+    ["title", "string"],
+    ["note", "string"],
+    ["kind", "string"],
+    ["primaryCodexId", "string"],
+    ["locationCodexId", "string"],
+    ["endTime", "number"],
+    ["startMinute", "number"],
+    ["endMinute", "number"],
+    ["startGranularity", "string"],
+    ["endGranularity", "string"],
+    ["precision", "string"],
+    ["revealSceneId", "string"],
+  ])(
+    "update_event は %s が null なら他の変更も書かない",
+    async (field, type) => {
+      const name = "update_event";
+      const input = {
+        eventId: "event-1",
+        [field]: null,
+        [field === "title" ? "note" : "title"]: "変更",
+      };
+      const writer = vi.fn(async () =>
+        JSON.stringify({
+          entityId: input.eventId,
+          version: 4,
+          changeEventUid: "write-event",
+          undoJournalId: "write-undo",
+        }),
+      );
+      let failure: unknown;
+      const h = harness({
+        responses: [
+          {
+            blocks: [{ type: "tool_use", id: `call-${name}`, name, input }],
+            stopReason: "tool_use",
+          },
+        ],
+        nativeWriterMethods: {
+          agentEventUpdate: writer,
+          eventGetVersion: async () => "3",
+        },
+        readDbExecute: codexFixture("mentioned"),
+        issueWriteCapabilities: (senderId, args, result, backend, identity) =>
+          issueAgentAuthorityCapabilitiesForSender(
+            senderId,
+            args as never,
+            result,
+            backend,
+            identity as never,
+          ),
+        agentAuthorityRequestId,
+        bindWriteCapability: consumeAndBindAgentAuthorityCapability,
+        sendWriteCompleted: vi.fn(() => true),
+        runTurn: async (turn) => {
+          await sendPreparedRequest(turn, auditRequestFor(turn), 0);
+          const binding = turn.bindings?.find((item) => item.name === name);
+          if (!binding) throw new Error("write binding missing");
+          try {
+            await binding.execute(input, {
+              toolCallId: `call-${name}`,
+              signal: turn.signal,
+            });
+          } catch (error) {
+            failure = error;
+          }
+        },
+      });
+      const { context } = h.newContext();
+      await h.owner.start(context, startRequest(TURN_A, { tools: [name] }));
+      expect(failure).toEqual(
+        new Error(
+          `invalid args \`${field}\` for command \`agent_event_update\`: expected a ${type}`,
+        ),
+      );
+      expect(writer).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
     {
       name: "update_foreshadow",
       input: { id: "foreshadow-1", baseVersion: 4, title: "Revised" },
@@ -10643,6 +10723,19 @@ describe("MP-5 main-owned question holds", () => {
         expect(payload).toMatchObject({
           eventId: "event-1",
           title: "Arrival",
+          baseVersion: 3,
+        });
+      },
+    },
+    {
+      name: "update_event",
+      input: { eventId: "event-1", primaryCodexId: "", locationCodexId: "" },
+      method: "agentEventUpdate",
+      check: (payload: Record<string, unknown>) => {
+        expect(payload).toMatchObject({
+          eventId: "event-1",
+          primaryCodexId: "",
+          locationCodexId: "",
           baseVersion: 3,
         });
       },
