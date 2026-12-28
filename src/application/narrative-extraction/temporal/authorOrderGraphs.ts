@@ -12,6 +12,7 @@ import {
   type TemporalTimelineRef,
 } from "@/features/narrative-extraction/temporal/timeline";
 import { cmpKeys } from "@/features/tree/fractionalIndex";
+import { MAIN_LINE_REFS, scopeDefaultAxes } from "@/lib/sceneScopeDefault";
 import {
   eventNodeId,
   invalidAdapterInputDiagnostic,
@@ -130,7 +131,14 @@ function compare(
   let basis: Comparison["basis"] = "none";
   let kind: Comparison["kind"] = "undetermined";
   if ("sceneId" in before && "sceneId" in after) {
-    const [pair] = sceneTimeAxisOrder([before, after]);
+    const primaryIdentity = scopeDefaultAxes(MAIN_LINE_REFS);
+    const [pair] = sceneTimeAxisOrder(
+      [before, after].map((row) => ({
+        ...row,
+        queryIdentity:
+          timeline.kind === "primary" ? primaryIdentity : row.queryIdentity,
+      })),
+    );
     if (pair) {
       basis = "story-order";
       kind = pair[0] === before.sceneId ? "before" : "after";
@@ -274,21 +282,22 @@ export async function buildAuthorOrderGraphs(
       ? scenes.get(end.sceneId)
       : events.get(end.eventId);
   }
+  function primary(identity: Scene["queryIdentity"]) {
+    if (timeAxisKey(identity)?.kind === "primary") return true;
+    const { timeline, worldline, narrativeLayer } = identity;
+    return [timeline, worldline, narrativeLayer].every(
+      (axis) =>
+        axis.kind === "unresolved" &&
+        (axis.reason === "legacy-axis-unknown" ||
+          axis.reason === "author-unset"),
+    );
+  }
   function axis(row: Row) {
     if ("sceneId" in row) {
-      const resolved = timeAxisKey(row.queryIdentity);
-      if (resolved) return resolved;
-      const { timeline, worldline, narrativeLayer } = row.queryIdentity;
-      if (
-        [timeline, worldline, narrativeLayer].every(
-          (axis) =>
-            axis.kind === "unresolved" &&
-            (axis.reason === "legacy-axis-unknown" ||
-              axis.reason === "author-unset"),
-        )
-      )
-        return { kind: "primary" } as const;
-      return null;
+      return (
+        timeAxisKey(row.queryIdentity) ??
+        (primary(row.queryIdentity) ? ({ kind: "primary" } as const) : null)
+      );
     }
     const linked = row.linkedSceneIds
       .map((id) => identities.get(id))
@@ -297,6 +306,8 @@ export async function buildAuthorOrderGraphs(
       );
     if (!linked.length) return { kind: "primary" } as const;
     const first = timeAxisKey(linked[0]);
+    if (primary(linked[0]) && linked.every(primary))
+      return { kind: "primary" } as const;
     if (
       !first ||
       !borrowedAxis(
@@ -384,13 +395,10 @@ export async function buildAuthorOrderGraphs(
         ...(await Promise.all(
           pairs
             .filter(
-              ({ before, after }) =>
+              ({ before }) =>
                 ("sceneId" in before
                   ? before.chronicleEndGranularity
-                  : before.endGranularity) === "none" &&
-                ("sceneId" in after
-                  ? after.chronicleEndGranularity
-                  : after.endGranularity) === "none",
+                  : before.endGranularity) === "none",
             )
             .map(relation),
         )),

@@ -216,7 +216,39 @@ it("uses only fully unresolved or absent scene axes as the main line", async () 
     { orderId: "d", reason: "no-axis" },
   ]);
   expect(result.axes.map(({ timeline }) => timeline)).toEqual([primary]);
-  expect(result.results.map(({ orderId }) => orderId)).toEqual(["a", "b", "e"]);
+  expect(result.results).toEqual([
+    { orderId: "a", timeline: primary, basis: "story-order", kind: "after" },
+    { orderId: "b", timeline: primary, basis: "none", kind: "undetermined" },
+    { orderId: "e", timeline: primary, basis: "none", kind: "undetermined" },
+  ]);
+});
+
+it("treats events linked only to unset-axis scenes as primary", async () => {
+  const unsetIdentity = {
+    timeline: { kind: "unresolved", reason: "author-unset" },
+    worldline: { kind: "unresolved", reason: "author-unset" },
+    narrativeLayer: { kind: "unresolved", reason: "author-unset" },
+  } as const;
+  const unset = scene("unset", unsetIdentity, "c");
+  const unsetOnly = event("unset-only", ["unset"]);
+  const both = event("both", ["S1", "unset"]);
+  const result = await compute({
+    scenes: [...scenes, unset],
+    events: [unsetOnly, both],
+    pairs: [
+      pair("unset-scene", s("S1"), s("unset")),
+      pair("unset-event", e("unset-only"), s("S1")),
+      pair("both-scenes", e("both"), s("S1")),
+    ],
+  });
+  expect(result.undetermined).toEqual([]);
+  expect(
+    result.results.map(({ orderId, timeline }) => [orderId, timeline]),
+  ).toEqual([
+    ["both-scenes", primary],
+    ["unset-event", primary],
+    ["unset-scene", primary],
+  ]);
 });
 
 it.each([
@@ -336,7 +368,9 @@ it("recomputes a saved pair from current scope without changing it", async () =>
     } else {
       expect(result.undetermined).toEqual([]);
       expect(result.axes.map(({ timeline }) => timeline)).toEqual([axisA]);
-      expect(relations(result.axes[0].graph)).toEqual([]);
+      expect(relations(result.axes[0].graph)).toEqual([
+        expect.objectContaining({ id: "author-order:P_c" }),
+      ]);
     }
   }
 });
