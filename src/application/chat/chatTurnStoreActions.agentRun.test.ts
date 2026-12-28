@@ -424,6 +424,66 @@ describe("AgentRun の開始から保存まで", () => {
     expect(useChatStore.getState().messages).toEqual([]);
   });
 
+  it.each([session.id, "other"])(
+    "回答待ちに表示中の会話（%s）の行は編集できず、回答後に元の回を保存する",
+    async (sessionId) => {
+      gate.enabled = false;
+      const remove = vi
+        .spyOn(chatApi, "deleteMessages")
+        .mockResolvedValue(undefined);
+      const { ready, sending, waiting } = startQuestion();
+      try {
+        const turn = await ready();
+        if (sessionId !== session.id) {
+          vi.mocked(chatApi.getSessionForProject).mockResolvedValueOnce({
+            ...session,
+            id: sessionId,
+          });
+          vi.spyOn(chatApi, "listMessages")
+            .mockResolvedValue([])
+            .mockResolvedValueOnce([
+              {
+                sessionId,
+                id: "u",
+                role: "user",
+                content: "発言",
+                createdAt: "1",
+              },
+              {
+                sessionId,
+                id: "a",
+                role: "assistant",
+                content: "返答",
+                createdAt: "2",
+              },
+            ]);
+          await useChatStore.getState().selectSession(sessionId);
+        }
+        const chat = useChatStore.getState();
+        expect(chat.messages).toMatchObject([
+          { sessionId, role: "user" },
+          { sessionId, role: "assistant" },
+        ]);
+        for (const row of chat.messages)
+          expect(chat.editUserMessage(row.id)).toEqual({ content: "" });
+        expect(remove).not.toHaveBeenCalled();
+        expect(useChatStore.getState().messages).toBe(chat.messages);
+        expect(waiting()).toBe(true);
+        expect(turn.aborted).toBe(false);
+        if (sessionId !== session.id) await chat.selectSession(session.id);
+        chat.resolveUserQuestion({
+          answers: [{ questionIndex: 0, question: "質問", text: "回答" }],
+        });
+        await sending;
+        const saved = await expectSaved("途中\n\n応答");
+        expect(useChatStore.getState().messages).toMatchObject(saved);
+      } finally {
+        if (waiting()) useChatStore.getState().stopGeneration();
+        await sending;
+      }
+    },
+  );
+
   it("回答待ちの回の行を直接削除できない", async () => {
     gate.enabled = false;
     const remove = vi

@@ -411,9 +411,39 @@ describe("ChatPanel", () => {
       expect(
         screen.getByTestId(`message-actions-menu-${id}`),
       ).toBeInTheDocument();
+      expect(screen.queryByTestId(`edit-message-${id}`)).toBeNull();
       expect(screen.queryByTestId(`delete-message-${id}`)).toBeNull();
       await user.keyboard("{Escape}");
     }
+  });
+
+  it("別の会話の回答待ちでも回が終わるまで発言の編集を表示しない", async () => {
+    const user = userEvent.setup();
+    const runtime = await showBWhileAWaits();
+    vi.mocked(chatApi.listSessions).mockResolvedValue([]);
+    act(() =>
+      useChatStore.setState({
+        messages: [
+          {
+            id: "b",
+            role: "user",
+            sessionId: "B",
+            content: "別の発言",
+            createdAt: "1",
+          },
+        ],
+      }),
+    );
+    await user.click(await screen.findByTestId("message-actions-b"));
+    expect(screen.getByTestId("message-actions-menu-b")).toBeInTheDocument();
+    expect(screen.queryByTestId("edit-message-b")).toBeNull();
+    await user.keyboard("{Escape}");
+    act(() => {
+      runtime.resolve("A", buildAskUserResult("ask", { answers: [] }, ""));
+      useChatStore.setState({ isStreaming: false });
+    });
+    await user.click(screen.getByTestId("message-actions-b"));
+    expect(screen.getByTestId("edit-message-b")).toBeInTheDocument();
   });
 
   it("場面を移った後も作品履歴と検索結果に元の会話の回答待ちを示す", async () => {

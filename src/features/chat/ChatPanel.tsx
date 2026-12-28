@@ -1288,7 +1288,7 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
         onExtractCodexDetailed={handleExtractCodexDetailed}
         onSaveSnippetQuick={handleSaveSnippetQuick}
         onSaveSnippetDetailed={handleSaveSnippetDetailed}
-        onEdit={handleEditMessage}
+        onEdit={isStreaming ? undefined : handleEditMessage}
         onDelete={isStreaming ? undefined : handleDeleteMessage}
         onRegenerate={
           isLoadingSessions || isLoadingMessages ? undefined : handleRegenerate

@@ -347,7 +347,8 @@ export function createChatPersistenceStoreActions(
     },
 
     editUserMessage: (messageId) => {
-      if (blockForPendingCompletedTurn()) return { content: "" };
+      if (get().isStreaming || blockForPendingCompletedTurn())
+        return { content: "" };
       const { activeSessionId, messages } = get();
       const index = messages.findIndex((message) => message.id === messageId);
       if (index === -1) return { content: "" };
