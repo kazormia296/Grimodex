@@ -7,7 +7,6 @@ const repoRoot = path.resolve(import.meta.dirname, "../../../../");
 const runnerDir = path.join(repoRoot, "electron/main/mastra/kouetsu");
 
 function referencesRunner(source: string, fromFile: string) {
-  if (!source.includes("kouetsu")) return false;
   const sourceFile = ts.createSourceFile(
     fromFile,
     source,
@@ -35,10 +34,15 @@ function referencesRunner(source: string, fromFile: string) {
       ts.isLiteralTypeNode(node.argument)
     ) {
       checkSpecifier(node.argument.literal);
+    } else if (
+      ts.isImportEqualsDeclaration(node) &&
+      ts.isExternalModuleReference(node.moduleReference)
+    ) {
+      checkSpecifier(node.moduleReference.expression);
     } else if (ts.isCallExpression(node)) {
       if (
         node.expression.kind === ts.SyntaxKind.ImportKeyword &&
-        node.arguments.length === 1
+        node.arguments.length >= 1
       ) {
         checkSpecifier(node.arguments[0]!);
       } else if (
@@ -64,6 +68,8 @@ it("detects imports that point into the runner directory", () => {
     'import type { Example } from "../electron/main/mastra/kouetsu/kouetsuTypoRun.js";',
     'type Example = import("../electron/main/mastra/kouetsu/kouetsuTypoRun.js").Example;',
     'require("../electron/main/mastra/kouetsu/kouetsuTypoRun.js");',
+    'import runner = require("../electron/main/mastra/kouetsu/kouetsuTypoRun.js");',
+    'void import("../electron/main/mastra/kouetsu/kouetsuTypoRun.js", {});',
   ]) {
     expect(referencesRunner(statement, fromFile)).toBe(true);
     expect(referencesRunner(`// ${statement}`, fromFile)).toBe(false);

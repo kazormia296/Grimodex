@@ -272,13 +272,14 @@ describe("runKouetsuTypo", () => {
     expect(result).toEqual({ kind: "done", savedCount: 3 });
   });
 
-  it("returns cancelled when abort leaves unsent scenes", async () => {
+  it("does not start a fifth send after abort while collecting four active sends", async () => {
     const controller = new AbortController();
-    const gates = scenes.slice(0, 4).map(() => deferred<string>());
+    const gates = scenes.map(() => deferred<string>());
+    const firstSave = deferred<void>();
     const sent: string[] = [];
     const saved: string[] = [];
     const run = runKouetsuTypo({
-      scenes: scenes.slice(0, 4),
+      scenes,
       mode: "multi",
       signal: controller.signal,
       send: vi.fn(async (scene) => {
@@ -287,16 +288,22 @@ describe("runKouetsuTypo", () => {
       }),
       save: async (scene) => {
         saved.push(scene.id);
+        if (scene.id === "1") await firstSave.promise;
       },
     });
     await vi.waitFor(() => expect(sent).toHaveLength(4));
+    gates[0]!.resolve("1");
+    await vi.waitFor(() => expect(saved).toEqual(["1"]));
     controller.abort();
-    gates.forEach((gate, index) => {
-      if (index === 1) gate.reject(new Error("bad"));
-      else gate.resolve(String(index + 1));
-    });
+    firstSave.resolve();
+    gates[4]!.resolve("5");
+    gates[1]!.reject(new Error("bad"));
+    gates[2]!.resolve("3");
+    gates[3]!.resolve("4");
+
     const result = await run;
     expect(sent).toHaveLength(4);
+    expect(sent).not.toContain("5");
     expect(saved).toEqual(["1", "3", "4"]);
     expect(result).toEqual({ kind: "cancelled", savedCount: 3 });
   });
@@ -342,6 +349,35 @@ describe("runKouetsuTypo", () => {
     gates[2]!.resolve("3");
     gates[3]!.resolve("4");
     expect(await run).toEqual({ kind: "cancelled", savedCount: 3 });
+  });
+
+  it("saves one successful single scene and skips a blank single scene", async () => {
+    const save = vi.fn(async () => undefined);
+    const send = vi.fn(async (scene: Scene) => scene.id);
+    const result = await runKouetsuTypo({
+      scenes: [scenes[0]!, { id: "blank", text: "  " }],
+      mode: "single",
+      signal: new AbortController().signal,
+      send,
+      save,
+    });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledWith(scenes[0], "1");
+    expect(result).toEqual({ kind: "done", savedCount: 1 });
+
+    const blankSave = vi.fn();
+    const blankSend = vi.fn();
+    const blankResult = await runKouetsuTypo({
+      scenes: [{ id: "blank", text: "  " }],
+      mode: "single",
+      signal: new AbortController().signal,
+      send: blankSend,
+      save: blankSave,
+    });
+    expect(blankSend).not.toHaveBeenCalled();
+    expect(blankSave).not.toHaveBeenCalled();
+    expect(blankResult).toEqual({ kind: "done", savedCount: 0 });
   });
 
   it("rethrows the original single-scene error", async () => {
