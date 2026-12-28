@@ -137,6 +137,7 @@ async function fixture() {
   ).toBe("recorded");
   const run = recorder.resolveRun(response);
   if (run.kind !== "recorded") throw new Error("expected recorded Run");
+  expect(run).toMatchObject({ chatSessionId: turn.chatSessionId });
   const transactions = vi.spyOn(run, "transact");
   const controller = new AbortController();
   const pending = gate();
@@ -145,6 +146,7 @@ async function fixture() {
   const newId = vi.fn(() => interactionId);
   const exchange = createAgentApprovalExchange({
     port: recorder,
+    acquireWait: () => () => undefined,
     isPolicyAllowed: () => true,
     inputDigest: () => "digest",
     readTarget: () => target,

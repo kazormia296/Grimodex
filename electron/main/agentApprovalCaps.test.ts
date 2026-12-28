@@ -20,6 +20,9 @@ const projectId = "project";
 function fixture() {
   const { approval, wiring } = approvalFixture(false);
   const { runs, recorder, waits } = approval;
+  let chatSessionId = "chat";
+  const resolveRun = recorder.resolveRun;
+  recorder.resolveRun = (input) => ({ ...resolveRun(input), chatSessionId });
   onTestFinished(() => runs.closeAll());
   const deps = {
     ...approval,
@@ -97,7 +100,7 @@ function fixture() {
         identity,
         projectId,
         turnId: operationId,
-        chatSessionId: "chat",
+        chatSessionId,
         chatMessageId,
       });
       await mastra.observe([block], executionId, "model");
@@ -185,7 +188,16 @@ function fixture() {
     expect(calls()).toEqual(counts);
   }
   vi.spyOn(waits, "register");
-  return { start, refused, runs, recorder, setTimer };
+  return {
+    start,
+    refused,
+    runs,
+    recorder,
+    setTimer,
+    switchChat(id: string) {
+      chatSessionId = id;
+    },
+  };
 }
 
 describe.each(routes)("%s の承認上限", (route) => {
@@ -200,6 +212,24 @@ describe.each(routes)("%s の承認上限", (route) => {
     expect((await f.start(route, "other")).card.kind).toBe("awaiting");
   });
 
+  it("4件回答して中断した応答を続けると、あと1件で合計5件に達する", async () => {
+    const f = fixture();
+    for (let i = 0; i < 4; i++) {
+      const request = await f.start(route, "same", 7, "before");
+      request.answer("rejected");
+      await expect(request.result).resolves.toEqual({ kind: "rejected" });
+    }
+    const pending = await f.start(route, "same", 7, "before");
+    f.runs.close(pending.key, "interrupted");
+    await expect(pending.result).resolves.toEqual({ kind: "aborted" });
+    const last = await f.start("再開", "same");
+    expect(last.card.kind).toBe("awaiting");
+    await f.refused(route, "same");
+    last.answer("rejected");
+    await expect(last.result).resolves.toEqual({ kind: "rejected" });
+    await f.refused(route, "same");
+  });
+
   it("中断された待ちは同じ応答を再開しても5件に含まない", async () => {
     const f = fixture();
     const old = await f.start(route, "same", 7, "interrupted");
@@ -211,13 +241,26 @@ describe.each(routes)("%s の承認上限", (route) => {
     await f.refused(route, "same");
   });
 
-  it.each(["回答", "取りやめ", "中止", "窓の閉じ", "作業場の切替"])(
+  it.each(["回答", "取りやめ", "中止", "窓の閉じ", "作業場の切替", "時間切れ"])(
     "17件目を拒み、%s で次が通る",
     async (end) => {
+      const timed = end === "時間切れ" && route !== "再開";
+      if (timed) {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        onTestFinished(() => {
+          vi.useRealTimers();
+        });
+      }
       const f = fixture();
-      const requests = await Promise.all(
-        Array.from({ length: 16 }, (_, i) => f.start(route, `m${i}`)),
-      );
+      // 同じ時刻に16件とも満了させず、最初の1件だけを先に開く。
+      const earlier = timed ? [await f.start(route, "first")] : [];
+      if (timed) await vi.advanceTimersByTimeAsync(1);
+      const requests = await Promise.all([
+        ...earlier,
+        ...Array.from({ length: 16 - earlier.length }, (_, i) =>
+          f.start(route, `m${i}`),
+        ),
+      ]);
       for (const r of requests) expect(r.card.kind).toBe("awaiting");
       await f.refused(route, "overflow");
       expect((await f.start(route, "overflow", 8)).card.kind).toBe("awaiting");
@@ -227,11 +270,43 @@ describe.each(routes)("%s の承認上限", (route) => {
       if (end === "中止") f.runs.close(first.key, "stopped");
       if (end === "窓の閉じ") f.runs.closeSender(7);
       if (end === "作業場の切替") f.runs.closeAll();
+      if (end === "時間切れ") {
+        if (route === "再開") f.setTimer.mock.calls[0][1]();
+        else await vi.advanceTimersToNextTimerAsync();
+        await expect(first.result).resolves.toEqual({ kind: "timeout" });
+        expect(f.recorder.interruptForApprovalTimeout).toHaveBeenCalledOnce();
+      }
       expect((await f.start(route, "next")).card.kind).toBe("awaiting");
+      if (end === "時間切れ") await f.refused(route, "overflow-again");
       await first.result;
     },
   );
 });
+
+it.each(["会話", "窓", "作業場"])(
+  "%s が変わると回答済みの数を消す",
+  async (change) => {
+    const f = fixture();
+    for (let i = 0; i < 5; i++) {
+      const request = await f.start("legacy", "same", 7, "before");
+      request.answer("rejected");
+      await request.result;
+    }
+    f.runs.close(
+      { senderId: 7, projectId, operationId: "before" },
+      "interrupted",
+    );
+    if (change === "窓") f.runs.closeSender(7);
+    if (change === "作業場") f.runs.closeAll();
+    if (change === "会話") {
+      f.switchChat("other");
+      const other = await f.start("Mastra", "same", 7, "other");
+      expect(other.card.kind).toBe("awaiting");
+      f.switchChat("chat");
+    }
+    expect((await f.start("再開", "same")).card.kind).toBe("awaiting");
+  },
+);
 
 it("時間切れで中断した再開分は次の5件に含まない", async () => {
   const f = fixture();

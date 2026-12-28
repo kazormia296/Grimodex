@@ -756,6 +756,7 @@ describe("agent approval target reader through the real Native addon", () => {
         readonly mainOwnedProvenanceId: string;
       }> = {
         port,
+        acquireWait: () => () => undefined,
         isPolicyAllowed: () => true,
         inputDigest: () => "digest",
         readTarget,

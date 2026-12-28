@@ -42,7 +42,7 @@ export const AGENT_APPROVAL_CAPABILITY_TTL_MS = 60 * 1000;
 
 export type AgentApprovalRunHandle = Pick<
   Extract<AgentRunResolution, { readonly kind: "recorded" }>,
-  "runId" | "transact"
+  "runId" | "chatSessionId" | "transact"
 >;
 
 export interface AgentApprovalRequest {
@@ -96,7 +96,7 @@ export interface AgentApprovalGrantLike {
 
 export interface AgentApprovalExchangeDependencies<TGrant> {
   readonly port: AgentRunApprovalPort;
-  acquireWait?(
+  acquireWait(
     request: AgentApprovalRequest,
   ): ((counted: boolean) => void) | null;
   isOwnerLive?(): boolean;
@@ -739,7 +739,7 @@ export function createAgentApprovalExchange<
     interactionId: string,
     interactionVersion: number,
     card: AgentApprovalCard | undefined,
-    release: ((counted: boolean) => void) | undefined,
+    release: (counted: boolean) => void,
   ): { live: LiveWait; started: boolean } {
     // 台帳・通知・取得は、凍結した同じ控えから作る（呼び手が input を後から
     // 書き換えても、待ちの持ち主と識別子がずれない）。
@@ -761,7 +761,7 @@ export function createAgentApprovalExchange<
       dependencies.setTimer,
       (settlement) => {
         // 時間切れも中断になり、同じ要求を再開できる。
-        release?.(settlement.kind === "answer");
+        release(settlement.kind === "answer");
         if (liveByInteraction.get(interactionId) === live)
           liveByInteraction.delete(interactionId);
       },
@@ -913,7 +913,7 @@ export function createAgentApprovalExchange<
       if (summaryBytes(target.summary) > 64 * 1024)
         return { kind: "refused", reason: "request_too_large" };
 
-      release = dependencies.acquireWait?.(captured);
+      release = dependencies.acquireWait(captured);
       if (release === null)
         return { kind: "refused", reason: "too_many_approvals" };
       let card: AgentApprovalCard | undefined;
@@ -1055,7 +1055,7 @@ export function createAgentApprovalExchange<
       const cardFacts = resolved.cardFacts;
       const target = snapshotObservation(resolved);
       if (lacksParticipantsBasis(toolName, target)) return unavailable;
-      release = dependencies.acquireWait?.(captured);
+      release = dependencies.acquireWait(captured);
       if (release === null)
         return { kind: "refused", reason: "too_many_approvals" };
       if (!sameBasis(basis, target.basis)) {

@@ -43,7 +43,7 @@ interface RunRecord {
   provisional?: boolean;
   settling?: Map<string, symbol>;
   attachedCalls?: Set<string>;
-  requests?: Map<string, number>;
+  pendingByMessage?: Map<string, number>;
   pending: number;
 }
 
@@ -125,7 +125,10 @@ export function createAgentApprovalRuns(options: {
     call: { readonly executionId: string; readonly toolCallId: string },
   ): AgentApprovalReservation | null;
   acquireWait(
-    call: AgentApprovalCallKey & { readonly chatMessageId: string },
+    call: AgentApprovalCallKey & {
+      readonly chatMessageId: string;
+      readonly run: { readonly chatSessionId?: string };
+    },
   ): ((counted: boolean) => void) | null;
   begin(call: AgentApprovalCallKey): Promise<AgentApprovalBeginResult>;
   beginFromMain(call: AgentApprovalCallKey): Promise<AgentApprovalBeginResult>;
@@ -142,6 +145,11 @@ export function createAgentApprovalRuns(options: {
   const openRuns = new Map<string, RunRecord>();
   const closedRuns = new Map<string, RunRecord>();
   const calls = new Map<string, HeldCall>();
+  // 回をまたぐ回答数は、窓ごとに現在の会話だけを持つ。
+  const answered = new Map<
+    number,
+    { projectId: string; chatSessionId?: string; counts: Map<string, number> }
+  >();
   // 再開が成立せず begin が来ない場合も、拒否だけで待ちや回の枠を占めない。
   const refused = new Map<string, AgentApprovalRunKey>();
   // まとめて閉じる間に abort の listener が預けた回が、閉じ残らないようにする。
@@ -172,7 +180,7 @@ export function createAgentApprovalRuns(options: {
     if (record.closeReason !== undefined) return;
     record.closeReason = reason;
     delete record.attachedCalls;
-    delete record.requests;
+    delete record.pendingByMessage;
     const { controller } = record;
     if (controller) {
       delete record.controller;
@@ -306,30 +314,42 @@ export function createAgentApprovalRuns(options: {
       const run = calls.get(callId(call))?.run;
       if (!run || run.closeReason || closingMany) return null;
       const { senderId, chatMessageId } = call;
+      const { projectId } = run.key;
+      const { chatSessionId } = call.run;
+      let conversation = answered.get(senderId);
+      if (
+        conversation?.projectId !== projectId ||
+        conversation.chatSessionId !== chatSessionId
+      ) {
+        conversation = { projectId, chatSessionId, counts: new Map() };
+        answered.set(senderId, conversation);
+      }
+      const { counts } = conversation;
+      const message = JSON.stringify([chatSessionId, chatMessageId]);
       let pending = 0;
-      let requested = 0;
-      // 交換は応答や再開ごとに作り直す。開いている回だけを合算する。
+      let requested = counts.get(chatMessageId) ?? 0;
+      // 決着前の枠だけは、今も開いている回から数える。
       for (const other of openRuns.values()) {
         if (other.key.senderId !== senderId || other.closeReason) continue;
         pending += other.pending;
-        if (other.key.projectId === run.key.projectId)
-          requested += other.requests?.get(chatMessageId) ?? 0;
+        if (other.key.projectId === projectId)
+          requested += other.pendingByMessage?.get(message) ?? 0;
       }
       if (pending >= PENDING_PER_SENDER || requested >= APPROVALS_PER_MESSAGE)
         return null;
-      const requests = (run.requests ??= new Map());
-      requests.set(chatMessageId, (requests.get(chatMessageId) ?? 0) + 1);
+      const requests = (run.pendingByMessage ??= new Map());
+      requests.set(message, (requests.get(message) ?? 0) + 1);
       run.pending++;
       let released = false;
       return (counted) => {
         if (released) return;
         released = true;
         run.pending--;
-        if (!counted) {
-          const remaining = requests.get(chatMessageId)! - 1;
-          if (remaining) requests.set(chatMessageId, remaining);
-          else requests.delete(chatMessageId);
-        }
+        const remaining = requests.get(message)! - 1;
+        if (remaining) requests.set(message, remaining);
+        else requests.delete(message);
+        if (counted)
+          counts.set(chatMessageId, (counts.get(chatMessageId) ?? 0) + 1);
       };
     },
     hold(key, call, open) {
@@ -464,9 +484,11 @@ export function createAgentApprovalRuns(options: {
     },
     close,
     closeSender(senderId) {
+      answered.delete(senderId);
       closeMany((key) => key.senderId === senderId);
     },
     closeAll() {
+      answered.clear();
       closeMany(() => true);
     },
   };
