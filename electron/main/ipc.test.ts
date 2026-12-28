@@ -9437,6 +9437,77 @@ describe("NIR-1 router sender binding", () => {
     expect(JSON.stringify(envelope)).not.toContain("__grimodexDbResultKind");
   });
 
+  it("逐次経路は file 型 URL のある本文を Native に送らない", async () => {
+    let fetches = 0;
+    const server = createServer((_request, response) => {
+      fetches += 1;
+      response.end("fixture");
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const address = server.address();
+    if (!address || typeof address === "string")
+      throw new Error("server unavailable");
+    const nativeSend = vi.fn(async () => undefined);
+    registerIpcRouter(
+      {
+        getAiSettings: vi.fn(async () =>
+          JSON.stringify({ provider: "openai" }),
+        ),
+        sendChatMessageStream: nativeSend,
+      } as unknown as NapiBackendLike,
+      {},
+      { resolveApiKeyForRequest: vi.fn(() => "fixture") },
+      undefined,
+      { active: false },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { open: true, singleShotRoundTrip: vi.fn() } as never,
+    );
+
+    try {
+      const envelope = await invokeHandler()(
+        { sender: { id: 42 } },
+        "send_chat_message_stream",
+        {
+          streamId: "execution",
+          messages: [
+            {
+              role: "user",
+              content: "fixture",
+              parts: [
+                { type: "file", url: `http://127.0.0.1:${address.port}/file` },
+              ],
+            },
+          ],
+          auditContext: {
+            expectedWorkspacePath: "/workspace",
+            projectId: "project",
+            operationId: "operation",
+            executionId: "execution",
+            parentExecutionId: null,
+            pathId: "synopsis",
+          },
+        },
+      );
+
+      expect(envelope).toMatchObject({ ok: false });
+      expect(fetches).toBe(0);
+      expect(nativeSend).not.toHaveBeenCalled();
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      );
+    }
+  });
+
   it.each([false, true])(
     "逐次経路の門 %s に応じて Native へ送る",
     async (open) => {
@@ -9792,7 +9863,7 @@ describe("NIR-1 router sender binding", () => {
       expect(extraKey.send).not.toHaveBeenCalled();
     });
 
-    it("file 型 URL のある本文を逐次経路で処理しない", async () => {
+    it("単発で file 型 URL のある本文を処理しない", async () => {
       let fetches = 0;
       const server = createServer((_request, response) => {
         fetches += 1;

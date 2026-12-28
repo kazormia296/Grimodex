@@ -111,7 +111,9 @@ describe("round trip stream tap", () => {
       path.join(import.meta.dirname, "index.ts"),
       "utf8",
     );
-    expect(indexSource).toContain("observeMainBackendEvent(channel, payload);");
+    expect(indexSource).toMatch(
+      /^\s*observeMainBackendEvent\(channel, payload\);$/m,
+    );
 
     const window = {
       isDestroyed: () => false,
