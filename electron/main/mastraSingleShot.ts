@@ -1,5 +1,6 @@
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import { AI_REQUEST_STOPPED_BY_USER } from "../shared/aiRequestStop.js";
+import { mainRoundTripStreamTap } from "./roundTripStreamTap.js";
 import { isRecord } from "./agentToolInputDigest.js";
 import {
   loadMastraRoundTrip,
@@ -250,6 +251,62 @@ export function singleShotAgentBackend(
           return target.abortChatStream(executionId);
         };
       }
+      const value = Reflect.get(target, property);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+export function streamShotBackend(
+  backend: NapiBackendLike,
+  open: boolean,
+  roundTrip?: SingleShotRoundTrip,
+): NapiBackendLike {
+  if (!open) return backend;
+  const send: NapiBackendLike["sendChatMessageStream"] = async (
+    args,
+    settings,
+    apiKey,
+  ) => {
+    if (
+      !isRecord(args) ||
+      typeof args.streamId !== "string" ||
+      !Array.isArray(args.messages) ||
+      !args.messages.every(
+        (message: unknown) =>
+          isRecord(message) &&
+          Object.keys(message).length === 2 &&
+          (message.role === "system" ||
+            message.role === "user" ||
+            message.role === "assistant") &&
+          typeof message.content === "string",
+      )
+    ) {
+      throw new Error("invalid messages for send_chat_message_stream");
+    }
+    const run = roundTrip ?? loadMastraRoundTrip(open);
+    const dispose = mainRoundTripStreamTap.register(args.streamId, () => {});
+    try {
+      await run({
+        mode: "stream",
+        signal: new AbortController().signal,
+        request: args as MastraRoundTripInput["request"],
+        settingsProvider:
+          isRecord(settings) && typeof settings.provider === "string"
+            ? settings.provider
+            : null,
+        async send(request) {
+          await backend.sendChatMessageStream(request, settings, apiKey);
+          return { blocks: [], stopReason: "end_turn" };
+        },
+      });
+    } finally {
+      dispose();
+    }
+  };
+  return new Proxy(backend, {
+    get(target, property) {
+      if (property === "sendChatMessageStream") return send;
       const value = Reflect.get(target, property);
       return typeof value === "function" ? value.bind(target) : value;
     },
