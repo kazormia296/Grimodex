@@ -111,13 +111,13 @@ function validateAgentRequest(
       (!isRecord(value.thinking) ||
         (value.thinking.type === "adaptive"
           ? typeof value.thinking.effort !== "string" ||
-            (value.thinking.display !== undefined &&
+            (value.thinking.display != null &&
               typeof value.thinking.display !== "string")
           : value.thinking.type === "enabled"
             ? !Number.isInteger(value.thinking.budgetTokens) ||
               (value.thinking.budgetTokens as number) < 0 ||
               (value.thinking.budgetTokens as number) > 0xffffffff ||
-              (value.thinking.display !== undefined &&
+              (value.thinking.display != null &&
                 typeof value.thinking.display !== "string")
             : true))) ||
     (value.webSearch != null &&

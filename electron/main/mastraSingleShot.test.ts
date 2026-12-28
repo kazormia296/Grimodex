@@ -52,6 +52,7 @@ describe("single-shot send_agent_message", () => {
   it("accepts Native agent message variants and dispatches the request", async () => {
     const accepted = {
       ...args,
+      thinking: { type: "adaptive", effort: "low", display: null },
       messages: [
         { role: "system", content: "system" },
         { role: "user", content: "user" },
