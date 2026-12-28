@@ -9,7 +9,9 @@ import { MemoryRuntimeOwner } from "./memoryRuntimeOwner.js";
 import type { MastraAgentToolBinding } from "./agentToolAdapter.js";
 import type { AgentSend, AgentWireMessage } from "./agentWire.js";
 import type {
-  MemoryStepInput,
+  MemoryStepOpen,
+  MemoryStepFill,
+  MemoryStepRead,
   NativeMemoryBackend,
 } from "./napiMemoryBackend.js";
 
@@ -40,10 +42,11 @@ function durableTurnFixture({
   durable = true,
   history = [],
 }: { durable?: boolean; history?: unknown[] } = {}) {
-  const memoryStepPersist = vi.fn(
-    async ({ runId, stepNumber, sdkMessageId }: MemoryStepInput) =>
-      JSON.stringify({ runId, stepNumber, sdkMessageId }),
-  );
+  const receipt = ({ runId, stepNumber }: MemoryStepRead) =>
+    JSON.stringify({ runId, stepNumber, sdkMessageId: "assistant" });
+  const memoryStepOpen = vi.fn(async (step: MemoryStepOpen) => receipt(step));
+  const memoryStepFill = vi.fn(async (step: MemoryStepFill) => receipt(step));
+  const memoryStepClose = vi.fn(async (step: MemoryStepRead) => receipt(step));
   const memoryMessageWrite = vi.fn(
     async ({
       operation,
@@ -63,7 +66,9 @@ function durableTurnFixture({
     }),
   );
   const owner = new MemoryRuntimeOwner({
-    memoryStepPersist,
+    memoryStepOpen,
+    memoryStepFill,
+    memoryStepClose,
     memoryMessageWrite,
     memoryResourceRead: async () => '{"id":"resource"}',
     memoryThreadRead: async () =>
@@ -97,7 +102,13 @@ function durableTurnFixture({
             backend,
             projectId: "project",
             chatSessionId: "thread",
-            durableRun: durable ? { runId: "run", turnId: "turn" } : undefined,
+            durableRun: durable
+              ? {
+                  runId: "run",
+                  turnId: "turn",
+                  assistantMessageId: "assistant",
+                }
+              : undefined,
           },
           route: {
             provider: "anthropic",
@@ -139,7 +150,9 @@ function durableTurnFixture({
     run,
     audit,
     memoryMessageRead,
-    memoryStepPersist,
+    memoryStepOpen,
+    memoryStepFill,
+    memoryStepClose,
     memoryMessageWrite,
     execute,
     sourceBasis,
@@ -199,7 +212,9 @@ it.each([
       audit,
       execute,
       sourceBasis,
-      memoryStepPersist,
+      memoryStepOpen,
+      memoryStepFill,
+      memoryStepClose,
       memoryMessageWrite,
     } = durableTurnFixture({ durable });
     const result = (text: string) => ({
@@ -225,28 +240,41 @@ it.each([
       ["X", { id: "A" }],
       ["X", { id: "B" }],
     ]);
-    expect(
-      memoryStepPersist.mock.calls.map(([{ stepNumber, calls }]) => ({
-        stepNumber,
-        calls,
-      })),
-    ).toEqual(
-      durable
-        ? ["A", "B"].map((id, index) => ({
-            stepNumber: index + 1,
-            calls: [
-              {
-                toolCallId: "X",
-                toolName: "get_scene",
-                args: { id },
-                ...(error && index === 1
-                  ? { result: { type: "error-text", value: "R2" } }
-                  : { result: `R${index + 1}`, sourceBasis }),
-              },
-            ],
-          }))
-        : [],
+    const keys = (durable ? [1, 2] : []).map((stepNumber) => ({
+      runId: "run",
+      projectId: "project",
+      chatSessionId: "thread",
+      turnId: "turn",
+      stepNumber,
+    }));
+    expect(memoryStepOpen.mock.calls).toStrictEqual(
+      keys.map((key, index) => [
+        {
+          ...key,
+          sdkMessageId: "assistant",
+          calls: [
+            {
+              toolCallId: "X",
+              toolName: "get_scene",
+              args: { id: index ? "B" : "A" },
+            },
+          ],
+          response: { blocks: [{ type: "tool_use", id: "X" }] },
+        },
+      ]),
     );
+    expect(memoryStepFill.mock.calls).toStrictEqual(
+      keys.map((key, index) => [
+        {
+          ...key,
+          toolCallId: "X",
+          ...(error && index === 1
+            ? { result: { type: "error-text", value: "R2" } }
+            : { result: `R${index + 1}`, sourceBasis }),
+        },
+      ]),
+    );
+    expect(memoryStepClose.mock.calls).toStrictEqual(keys.map((key) => [key]));
     expect(memoryMessageWrite).toHaveBeenCalledTimes(1);
     if (!durable) {
       const [{ messages }] = memoryMessageWrite.mock.calls[0]!;
@@ -262,7 +290,8 @@ it.each([
       JSON.stringify([
         audit.events,
         send.mock.calls,
-        memoryStepPersist.mock.calls,
+        memoryStepOpen.mock.calls,
+        memoryStepFill.mock.calls,
         memoryMessageWrite.mock.calls,
       ]),
     ).not.toContain("u2c_");
@@ -318,7 +347,7 @@ it.each([
   "keeps past and live X pairs on the second send and replay (durable=$durable, error=$error)",
   async ({ durable, error }) => {
     const history = previousTurn(["A"]);
-    const { run, execute, audit, memoryMessageWrite, memoryStepPersist } =
+    const { run, execute, audit, memoryMessageWrite, memoryStepOpen } =
       durableTurnFixture({ durable, history });
     if (error) execute.mockRejectedValueOnce(new Error("R2"));
     else
@@ -340,7 +369,7 @@ it.each([
         .map(({ request }) => request.messages),
     ).toEqual(send.mock.calls.map(([request]) => request.messages));
     expect(
-      memoryStepPersist.mock.calls.map(([step]) =>
+      memoryStepOpen.mock.calls.map(([step]) =>
         step.calls.map((call) => call.toolCallId),
       ),
     ).toEqual(durable ? [["X"]] : []);
@@ -691,13 +720,34 @@ it("keeps two X pairs in one stored assistant row on the next turn", async () =>
   ]);
 });
 
+it.each(["memoryStepOpen", "memoryStepClose"] as const)(
+  "stops before another send or history save when %s fails",
+  async (method) => {
+    const fixture = durableTurnFixture();
+    fixture[method].mockRejectedValue(new Error("step failed"));
+    const send = oneCall("scene");
+    await expect(fixture.run(send)).rejects.toThrow("step failed");
+    expect(send).toHaveBeenCalledOnce();
+    expect(fixture.execute).toHaveBeenCalledTimes(
+      method === "memoryStepOpen" ? 0 : 1,
+    );
+    expect(fixture.memoryMessageWrite).not.toHaveBeenCalled();
+  },
+);
+
 it.each(["result", "error"] as const)(
   "a rejected %s step stops the real SDK before another provider send or a terminal history save",
   async (outcome) => {
-    const { run, memoryStepPersist, memoryMessageWrite, execute, sourceBasis } =
-      durableTurnFixture();
+    const {
+      run,
+      memoryStepFill,
+      memoryStepClose,
+      memoryMessageWrite,
+      execute,
+      sourceBasis,
+    } = durableTurnFixture();
     const failed = new Error("fixture step could not commit");
-    memoryStepPersist.mockRejectedValue(failed);
+    memoryStepFill.mockRejectedValue(failed);
     const send = vi.fn(async () => ({
       blocks: [toolCall("call", "scene")],
       stopReason: "tool_use",
@@ -710,23 +760,17 @@ it.each(["result", "error"] as const)(
       { id: "scene" },
       expect.objectContaining({ includeSourceBasis: true }),
     );
-    expect(memoryStepPersist).toHaveBeenCalledExactlyOnceWith({
+    expect(memoryStepClose).not.toHaveBeenCalled();
+    expect(memoryStepFill).toHaveBeenCalledExactlyOnceWith({
       runId: "run",
       turnId: "turn",
       projectId: "project",
       chatSessionId: "thread",
       stepNumber: 1,
-      sdkMessageId: expect.any(String),
-      calls: [
-        {
-          toolCallId: "call",
-          toolName: "get_scene",
-          args: { id: "scene" },
-          ...(outcome === "result"
-            ? { result: "scene text", sourceBasis }
-            : { result: { type: "error-text", value: "scene unavailable" } }),
-        },
-      ],
+      toolCallId: "call",
+      ...(outcome === "result"
+        ? { result: "scene text", sourceBasis }
+        : { result: { type: "error-text", value: "scene unavailable" } }),
     });
     expect(memoryMessageWrite).not.toHaveBeenCalled();
   },
@@ -738,7 +782,7 @@ it.each([
 ])(
   "rejects $condition in a durable response before any tool executes",
   async ({ second, third }) => {
-    const { run, memoryStepPersist, memoryMessageWrite, execute } =
+    const { run, memoryStepOpen, memoryMessageWrite, execute } =
       durableTurnFixture();
     const send = vi.fn(async () => ({
       stopReason: "tool_use",
@@ -751,7 +795,7 @@ it.each([
     await expect(run(send)).rejects.toThrow("MASTRA_MEMORY_STEP_MISMATCH");
     expect(send).toHaveBeenCalledTimes(1);
     expect(execute).not.toHaveBeenCalled();
-    expect(memoryStepPersist).not.toHaveBeenCalled();
+    expect(memoryStepOpen).not.toHaveBeenCalled();
     expect(memoryMessageWrite).not.toHaveBeenCalled();
   },
 );
@@ -760,7 +804,8 @@ it("admits reuse of a call ID in a later provider response", async () => {
   const {
     controller,
     run,
-    memoryStepPersist,
+    memoryStepOpen,
+    memoryStepClose,
     memoryMessageWrite,
     execute,
     observeResponse,
@@ -789,12 +834,14 @@ it("admits reuse of a call ID in a later provider response", async () => {
   ).toEqual([first.blocks, second.blocks]);
   expect(execute).toHaveBeenCalledTimes(1);
   expect(
-    memoryStepPersist.mock.calls.map(([step]) => ({
+    memoryStepOpen.mock.calls.map(([step]) => ({
       step: step.stepNumber,
       calls: step.calls.map(({ toolCallId, args }) => ({ toolCallId, args })),
     })),
   ).toEqual([
     { step: 1, calls: [{ toolCallId: "same", args: { id: "first" } }] },
+    { step: 2, calls: [{ toolCallId: "same", args: { id: "second" } }] },
   ]);
+  expect(memoryStepClose).toHaveBeenCalledOnce();
   expect(memoryMessageWrite).not.toHaveBeenCalled();
 });

@@ -3289,7 +3289,13 @@ export function createMastraTurnOwner(
                     : { runId, turnId: turn.turnId };
                 },
                 ...(memoryRunId && !options.runRecording
-                  ? { durableRun: { runId: memoryRunId, turnId: turn.turnId } }
+                  ? {
+                      durableRun: {
+                        runId: memoryRunId,
+                        turnId: turn.turnId,
+                        assistantMessageId: turn.chatMessageId,
+                      },
+                    }
                   : {}),
               },
             });

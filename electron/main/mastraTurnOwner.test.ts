@@ -143,7 +143,7 @@ import { createMastraAgentTools } from "./mastra/agentToolAdapter.js";
 import { runNativeRead } from "./mastraRead/nativeCall.js";
 import { MemoryRuntimeOwner } from "./mastra/memoryRuntimeOwner.js";
 import type {
-  MemoryStepInput,
+  MemoryStepRead,
   NativeMemoryBackend,
   ScopedMemoryBackend,
 } from "./mastra/napiMemoryBackend.js";
@@ -207,6 +207,16 @@ const PROJECT_ID = "project-1";
 const CHAT_POLICY_SQL = "SELECT ai_policy FROM projects WHERE id = ? LIMIT 1";
 const FULL_AI_POLICY_JSON =
   '{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}';
+
+function memoryStepMocks(sdkMessageId: string) {
+  const receipt = async ({ runId, stepNumber }: MemoryStepRead) =>
+    JSON.stringify({ runId, stepNumber, sdkMessageId });
+  return {
+    memoryStepOpen: vi.fn(receipt),
+    memoryStepFill: vi.fn(receipt),
+    memoryStepClose: vi.fn(receipt),
+  };
+}
 
 function startRequest(
   turnId: string,
@@ -4451,9 +4461,7 @@ describe("M4 read bindings (T-b)", () => {
         tools: ["get_scene"],
         loop: { ...startRequest(TURN_A).loop, maxToolCalls: 1 },
       });
-      const memoryStepPersist = vi.fn(async (step: MemoryStepInput) =>
-        JSON.stringify(step),
-      );
+      const steps = memoryStepMocks(request.chatMessageId);
       const memoryMessageWrite = vi.fn(
         async ({
           messages,
@@ -4468,7 +4476,7 @@ describe("M4 read bindings (T-b)", () => {
         memoryMessageRead: async () =>
           '{"messages":[],"page":0,"perPage":10,"hasMore":false,"total":0}',
         memoryMessageWrite,
-        memoryStepPersist,
+        ...steps,
       } as unknown as NativeMemoryBackend);
       const execute = vi.fn(async () => ({
         text: "result",
@@ -4514,7 +4522,8 @@ describe("M4 read bindings (T-b)", () => {
         content: "calls",
       });
       expect(execute).toHaveBeenCalledOnce();
-      expect(memoryStepPersist).toHaveBeenCalledTimes(durable ? 1 : 0);
+      for (const method of Object.values(steps))
+        expect(method).toHaveBeenCalledTimes(durable ? 1 : 0);
       expect(memoryMessageWrite).toHaveBeenCalledOnce();
       const [{ messages }] = memoryMessageWrite.mock.calls[0]!;
       const parts = messages.flatMap(({ role, content }) =>
@@ -4548,8 +4557,7 @@ describe("M4 read bindings (T-b)", () => {
           JSON.stringify({ id: request.chatSessionId, resourceId: "resource" }),
         memoryMessageRead: async () =>
           '{"messages":[],"page":0,"perPage":10,"hasMore":false,"total":0}',
-        memoryStepPersist: async (step: MemoryStepInput) =>
-          JSON.stringify(step),
+        ...memoryStepMocks(request.chatMessageId),
         memoryMessageWrite,
       } as unknown as NativeMemoryBackend),
       memoryRunRecorder: admittedMemoryRun,
@@ -4645,9 +4653,7 @@ describe("M4 read bindings (T-b)", () => {
       });
       type SavedMessage = { content: { parts: { type: string }[] } };
       let history: SavedMessage[] = [];
-      const memoryStepPersist = vi.fn(async (step: MemoryStepInput) =>
-        JSON.stringify(step),
-      );
+      const steps = memoryStepMocks(request.chatMessageId);
       const memoryOwner = new MemoryRuntimeOwner({
         memoryResourceRead: async () => '{"id":"resource"}',
         memoryThreadRead: async () =>
@@ -4668,7 +4674,7 @@ describe("M4 read bindings (T-b)", () => {
           history = messages;
           return JSON.stringify({ messages });
         },
-        memoryStepPersist,
+        ...steps,
       } as unknown as NativeMemoryBackend);
       const thought = {
         type: "thinking",
@@ -4726,7 +4732,8 @@ describe("M4 read bindings (T-b)", () => {
         content: "calls",
       });
       expect(execute).not.toHaveBeenCalled();
-      expect(memoryStepPersist).toHaveBeenCalledOnce();
+      for (const method of Object.values(steps))
+        expect(method).toHaveBeenCalledOnce();
       expect.soft(observeLimitResponse).toHaveBeenCalledExactlyOnceWith({
         stopReason: "end_turn",
         blocks: text ? [thought, { type: "text", content: text }] : [],
@@ -6682,9 +6689,9 @@ describe("workspace lifecycle with the optional M participant", () => {
   });
 
   it("uses only the recorder's Run for this turn and rejects a scope that outlives it", async () => {
-    const memoryStepPersist = vi.fn();
+    const memoryStepOpen = vi.fn();
     const memoryOwner = new MemoryRuntimeOwner({
-      memoryStepPersist,
+      memoryStepOpen,
     } as unknown as NativeMemoryBackend);
     let currentRun: string | undefined = "trusted-run";
     const resolveMastraMemoryRun = vi.fn(() => currentRun);
@@ -6695,9 +6702,10 @@ describe("workspace lifecycle with the optional M participant", () => {
         expect(input.memory?.durableRun).toEqual({
           runId: "trusted-run",
           turnId: TURN_A,
+          assistantMessageId: request.chatMessageId,
         });
         currentRun = "later-run";
-        await input.memory!.backend.memoryStepPersist({} as never);
+        await input.memory!.backend.memoryStepOpen({} as never);
       },
     });
     const c = h.newContext();
@@ -6716,7 +6724,7 @@ describe("workspace lifecycle with the optional M participant", () => {
     await expect(h.owner.start(c.context, request)).rejects.toThrow(
       "MASTRA_MEMORY_RUN_MISMATCH",
     );
-    expect(memoryStepPersist).not.toHaveBeenCalled();
+    expect(memoryStepOpen).not.toHaveBeenCalled();
     expect(h.sends).toHaveLength(0);
   });
 
