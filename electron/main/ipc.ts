@@ -1603,7 +1603,10 @@ export async function issueAgentAuthorityCapabilitiesForSender(
     }
     const activate = () => {
       prepared.activate(ledgerCall);
-      if (turnHooks && toolName === "apply_ai_tree_plan") {
+      if (
+        turnHooks &&
+        (toolName === "apply_ai_tree_plan" || toolName === "propose_scene_body")
+      ) {
         const record = agentAuthorityCapabilities.get(
           prepared.grant.capability,
         );
@@ -2480,15 +2483,18 @@ export function registerIpcRouter(
             profileEgress?.assertInvoke(cmd, { callerIdentity });
           },
         );
-        if (policy) {
+        // 本文提案は方針を再読込みしないが、発行元の回の生存は確認する。
+        const checkDelegatedTurn =
+          mastraTurnOwner &&
+          (cmd === "agent_propose_scene_body" ||
+            (cmd === "ai_tree_plan_apply" && policy !== undefined));
+        if (policy || checkDelegatedTurn) {
           const token = isRecord(rawArgs.payload)
             ? rawArgs.payload.agentAuthorityCapability
             : undefined;
           if (
-            !(await policy) ||
-            !approvalOwnerIsCurrent() ||
-            (mastraTurnOwner &&
-              cmd === "ai_tree_plan_apply" &&
+            (policy && (!(await policy) || !approvalOwnerIsCurrent())) ||
+            (checkDelegatedTurn &&
               typeof token === "string" &&
               !delegatedTurnIsLive(token))
           ) {
