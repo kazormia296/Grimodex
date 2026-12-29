@@ -198,7 +198,6 @@ struct Run {
     stop: Option<String>,
     recovering: bool,
     recovery_audit_failed: bool,
-    cancelled_after_dispatch: bool,
     finished: bool,
 }
 

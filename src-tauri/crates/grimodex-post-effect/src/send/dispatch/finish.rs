@@ -175,7 +175,7 @@ impl<H: DispatchHost> Entry<H> {
         let mut saved = 0;
         let mut filtered = false;
         let mut stop = run.stop.clone();
-        let mut cancelled = run.cancelled_after_dispatch;
+        let mut cancelled = false;
         for s in &run.slots {
             match &s.state {
                 State::Saved(value) => {

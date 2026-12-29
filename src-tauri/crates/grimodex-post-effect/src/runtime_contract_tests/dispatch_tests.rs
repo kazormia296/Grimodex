@@ -585,18 +585,50 @@ async fn single_abort_after_dispatch_records_and_saves_before_cancelled_finish()
     );
     let sent = f.start(0);
     assert!(f.abort());
-    f.success(0, &sent).unwrap();
-    f.save(0, json!({"findings":[{"title":"saved"}]}))
+    let response = r#"{"findings":[{"title":"response payload"}]}"#;
+    let recorded = f
+        .registry
+        .record_post_effect_dispatch_result(
+            &f.owner,
+            &f.plans[0].key,
+            &sent,
+            Outcome::Success(PostEffectAiOutput {
+                raw_response: response.into(),
+                detected_model: f.route.model.clone(),
+            }),
+        )
+        .unwrap();
+    assert!(recorded.response_audited);
+    let saved = f
+        .save(0, json!({"findings":[{"title":"saved"}]}))
         .await
         .unwrap();
+    assert_eq!(saved.saved_count, 1);
     assert_eq!(f.finish().status, "cancelled");
-    let cancelled: Vec<_> = f
-        .events()
-        .into_iter()
-        .filter(|e| e.0 == "execution.cancelled")
-        .collect();
-    assert_eq!(cancelled.len(), 1);
     let events = f.events();
+    let completed = events
+        .iter()
+        .position(|e| e.0 == "response.completed")
+        .unwrap();
+    let cancelled = events
+        .iter()
+        .position(|e| e.0 == "execution.cancelled")
+        .unwrap();
+    assert!(completed < cancelled);
+    assert_eq!(events[completed].1["raw_response"], response);
+    let saved_content = f
+        .host
+        .rt
+        .db
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT content FROM post_effect_annotations WHERE run_id=?",
+                [&f.run],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .unwrap();
+    assert!(saved_content.contains("saved"));
     for (event_type, expected) in [
         ("execution.cancelled", 1),
         ("execution.succeeded", 0),
@@ -611,7 +643,7 @@ async fn single_abort_after_dispatch_records_and_saves_before_cancelled_finish()
 }
 
 #[tokio::test]
-async fn single_abort_all_after_dispatch_records_and_saves_before_cancelled_finish() {
+async fn single_abort_all_marker_records_and_saves_before_cancelled_audit() {
     let f = Fixture::new(
         current_schema_runtime(),
         Start::Single(single_args(SCENE, "hash")),
@@ -623,8 +655,33 @@ async fn single_abort_all_after_dispatch_records_and_saves_before_cancelled_fini
     f.save(0, json!({"findings":[{"title":"saved"}]}))
         .await
         .unwrap();
-    assert_eq!(f.finish().status, "failed");
+    let finished = f.finish();
+    assert_eq!(finished.status, "completed");
+    assert_eq!(finished.summary, None);
+    let input_hash = f
+        .host
+        .rt
+        .db
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT input_hash FROM post_effect_runs WHERE id=?",
+                [&f.run],
+                |r| r.get::<_, Option<String>>(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(input_hash.as_deref(), Some("hash"));
     let events = f.events();
+    assert_eq!(
+        events.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(),
+        [
+            "execution.started",
+            "request.prepared",
+            "request.dispatched",
+            "response.completed",
+            "execution.cancelled",
+        ]
+    );
     for (event_type, expected) in [
         ("execution.cancelled", 1),
         ("execution.succeeded", 0),
@@ -647,7 +704,8 @@ async fn single_abort_after_dispatch_records_failure_without_saving() {
     );
     let sent = f.start(0);
     assert!(f.abort());
-    f.registry
+    let recorded = f
+        .registry
         .record_post_effect_dispatch_result(
             &f.owner,
             &f.plans[0].key,
@@ -657,12 +715,29 @@ async fn single_abort_after_dispatch_records_failure_without_saving() {
             },
         )
         .unwrap();
+    assert!(!recorded.response_audited);
     assert!(f
         .save(0, json!({"findings":[{"title":"must not save"}]}))
         .await
         .is_err());
     assert_eq!(f.finish().status, "cancelled");
     let events = f.events();
+    let failure = events.iter().find(|e| e.0 == "execution.failed").unwrap();
+    assert_eq!(failure.1["phase"], "provider_call");
+    assert_eq!(failure.1["error"]["message"], "provider failed");
+    let saved_count = f
+        .host
+        .rt
+        .db
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM post_effect_annotations WHERE run_id=?",
+                [&f.run],
+                |r| r.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(saved_count, 0);
     for (event_type, expected) in [
         ("execution.cancelled", 0),
         ("execution.succeeded", 0),
