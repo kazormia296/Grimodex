@@ -28,6 +28,13 @@ type ChatScopeActions = Pick<
   | "setChatScope"
 >;
 
+// 同時に動く回は一つ。並行化時は選択対象の回ごとに回答待ちを判定する。
+export function streamBlocksChatSelection(
+  state: Pick<ChatState, "isStreaming" | "pendingUserQuestionBySession">,
+): boolean {
+  return state.isStreaming && !state.pendingUserQuestionBySession?.size;
+}
+
 export function isChatAuthorityMutationBlocked(input: {
   isStreaming: boolean;
   hasPendingCompletedTurnPersistence: boolean;
@@ -46,6 +53,12 @@ export function createChatScopeStoreActions(
   },
 ): ChatScopeActions {
   const { get, set, runtime } = ports;
+
+  // 表示を消しても、回答待ちは元の会話の回が所有する。
+  const clearedScopeView = () => ({
+    ...clearedSessionScopeState(),
+    scopeAnchor: null,
+  });
 
   const blockDestructiveMutation = (
     allowAnchoredStreamSwitch = false,
@@ -67,7 +80,7 @@ export function createChatScopeStoreActions(
       );
     };
     const isStreaming =
-      current.isStreaming &&
+      streamBlocksChatSelection(current) &&
       !(allowAnchoredStreamSwitch && isActiveAnchoredChatStream());
     const hasPendingCompletedTurnPersistence =
       runtime.turnRuntime.hasPendingCompletedTurnPersistence();
@@ -95,7 +108,6 @@ export function createChatScopeStoreActions(
         messages: [],
         streamingDraft: null,
         sessions: [],
-        isStreaming: false,
         activeProjectId: projectId,
         activeSceneId: "",
         error: null,
@@ -122,7 +134,6 @@ export function createChatScopeStoreActions(
         agentProgress: null,
         subAgentProgress: null,
         agentContinuation: null,
-        pendingUserQuestion: null,
         ragEnabled: false,
         chatScope: "scene",
         scopeAnchorId: null,
@@ -172,12 +183,10 @@ export function createChatScopeStoreActions(
       });
       if (boundaryChanged) {
         invalidateSessionScopeAuthority();
-        get()._cancelPendingUserQuestion();
         runtime.resetRecallPromote();
       }
       set({
-        ...(boundaryChanged ? clearedSessionScopeState() : {}),
-        ...(boundaryChanged ? { scopeAnchor: null } : {}),
+        ...(boundaryChanged ? clearedScopeView() : {}),
         chatScope: nextScope,
         scopeAnchorId: nextAnchorId,
         includeBodies: nextIncludeBodies,
@@ -186,7 +195,7 @@ export function createChatScopeStoreActions(
     },
 
     clearMessages: () => {
-      if (blockDestructiveMutation()) return;
+      if (get().isStreaming || blockDestructiveMutation()) return;
       set({ messages: [], agentContinuation: null });
     },
 
@@ -220,18 +229,15 @@ export function createChatScopeStoreActions(
           return;
         }
         if (resetSceneScope) {
-          // An accepted turn owns immutable old-scope persistence payloads.
-          // Stop/finalize it before clearing the visible Scene projection; a
-          // failed write remains sticky in the recovery registry.
-          if (current.isStreaming) current.stopGeneration();
+          // 回答待ちでない通常のストリームは、以前の場面に確定してから表示を消す。
+          if (streamBlocksChatSelection(current)) {
+            const turn = runtime.turnRuntime.coordinator.current();
+            if (turn && !turn.aborted) turn.stoppedBySceneReset = true;
+            current.stopGeneration();
+          }
           invalidateSessionScopeAuthority();
-          get()._cancelPendingUserQuestion();
           runtime.resetRecallPromote();
-          set({
-            ...clearedSessionScopeState(),
-            scopeAnchor: null,
-            activeSceneId: id,
-          });
+          set({ ...clearedScopeView(), activeSceneId: id });
           return;
         }
         set({ activeSceneId: id });
@@ -245,13 +251,8 @@ export function createChatScopeStoreActions(
       if (current.activeProjectId !== id) {
         if (blockDestructiveMutation()) return;
         invalidateSessionScopeAuthority();
-        get()._cancelPendingUserQuestion();
         runtime.resetRecallPromote();
-        set({
-          ...clearedSessionScopeState(),
-          scopeAnchor: null,
-          activeProjectId: id,
-        });
+        set({ ...clearedScopeView(), activeProjectId: id });
         return;
       }
       set({ activeProjectId: id });

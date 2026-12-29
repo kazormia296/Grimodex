@@ -1,4 +1,11 @@
 import type { ChatState } from "./chatStoreTypes";
+import type { TurnCoordinator } from "@/features/chat/turn/turnCoordinator";
+import {
+  parseChangePayload,
+  payloadStringArray,
+} from "@/features/concurrency/changeEventPayload";
+import { subscribeExternalWrites } from "@/features/concurrency/externalWriteListReloads";
+import { useTreeStore } from "@/features/tree/treeStore";
 import { isChatAuthorityMutationBlocked } from "./chatScopeStoreActions";
 import {
   setChatNavigationBlocker,
@@ -15,12 +22,22 @@ type ChatNavigationState = Pick<
   ChatState,
   "agentMode" | "isStreaming" | "setActiveSceneId" | "stopGeneration"
 > &
-  Partial<Pick<ChatState, "cancelRateLimitRetry">>;
+  Partial<
+    Pick<
+      ChatState,
+      | "cancelRateLimitRetry"
+      | "pendingUserQuestionBySession"
+      | "_cancelPendingUserQuestion"
+    >
+  >;
+
+let unsubscribeExternalWrites: (() => void) | undefined;
 
 export function installChatNavigationBlockers(input: {
   getState: () => ChatNavigationState;
   hasPendingPersistence: () => boolean;
   activeTurnSurface: () => "chat" | "agent" | null;
+  activeTurn?: TurnCoordinator["current"];
 }): void {
   setChatNavigationBlocker(() => {
     const state = input.getState();
@@ -32,16 +49,67 @@ export function installChatNavigationBlockers(input: {
   setChatTreeMoveBlocker(() => input.hasPendingPersistence());
   setChatSceneTransitionBlocker(() => {
     const state = input.getState();
+    // 同時に動く回は一つ。並行化時は切替対象の回の回答待ちを判定する。
     const activeTurnSurface = input.activeTurnSurface();
     return (
       input.hasPendingPersistence() ||
       (state.isStreaming &&
+        !state.pendingUserQuestionBySession?.size &&
         (activeTurnSurface === "agent" ||
           (activeTurnSurface === null && state.agentMode)))
     );
   });
   registerSceneAuthorityCommitSink((sceneId) => {
     input.getState().setActiveSceneId(sceneId);
+  });
+  // 外部書込みの再読込後だけ、表示先でなく質問の起点の削除を確認する。
+  unsubscribeExternalWrites?.();
+  unsubscribeExternalWrites = subscribeExternalWrites((events) => {
+    const chat = input.getState();
+    if (!chat.pendingUserQuestionBySession?.size) return;
+    const tree = useTreeStore.getState();
+    for (const {
+      sessionId,
+      projectId,
+      sceneId,
+    } of chat.pendingUserQuestionBySession.values()) {
+      if (projectId !== tree.projectId) continue;
+      const turn = input.activeTurn?.();
+      const origin =
+        turn?.sessionId === sessionId && turn.request.projectId === projectId
+          ? turn.request
+          : undefined;
+      const target = sceneId ?? origin?.scopeAnchorId;
+      if (!target) continue;
+      const missing = !tree.nodes.some((node) => node.id === target);
+      if (
+        events.some((event) => {
+          if (event.projectId !== projectId) return false;
+          if (!sceneId && origin?.scope !== "folder") {
+            return (
+              event.entityId === target &&
+              event.domain === origin?.scope &&
+              ((event.domain === "codex" && event.opType === "entry.delete") ||
+                (event.domain === "snippet" &&
+                  event.opType === "snippet.delete"))
+            );
+          }
+          if (event.domain === "grid") return missing;
+          if (event.domain !== "tree") return false;
+          const data = parseChangePayload(event.payload);
+          if (event.opType === "tree.aiPlanUndo")
+            return (
+              missing &&
+              payloadStringArray(data, "affectedIds").includes(target)
+            );
+          if (event.opType !== "tree.node.delete") return false;
+          const deleted = payloadStringArray(data, "deletedIds");
+          return deleted.length ? deleted.includes(target) : missing;
+        })
+      ) {
+        chat._cancelPendingUserQuestion?.(sessionId);
+      }
+    }
   });
   // 終了や切替の前の確認（chatStopConfirm）が使う。
   registerActiveTurnStopper({
