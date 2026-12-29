@@ -385,6 +385,7 @@ impl<H: DispatchHost> Registry<H> {
             stop: None,
             recovering: false,
             recovery_audit_failed: false,
+            cancelled_after_dispatch: false,
             finished: false,
         };
         let scenes = (0..run.slots.len()).map(|i| run.plan(i)).collect();
