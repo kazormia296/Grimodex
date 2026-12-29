@@ -824,3 +824,46 @@ fn 残っている原本で外した固定は写しに結ばず件数で知ら�
     }
     Ok(())
 }
+
+#[test]
+fn 復元は控えの参加者のうち元の項目のものだけを書く() -> anyhow::Result<()> {
+    let db = test_db();
+    db.with_conn(|conn| {
+        conn.execute_batch("INSERT INTO codex_entries(id,project_id,type) VALUES ('a','default-project','lore'), ('z','default-project','lore');
+        INSERT INTO events(id,project_id) VALUES ('e','default-project'), ('e2','default-project');
+        INSERT INTO event_participants VALUES ('e','a','参加');")?;
+        Ok(())
+    })?;
+    let receipt = db.with_conn(|conn| {
+        let receipt = super::super::links::capture(conn, PROJECT, "codex-entry", "a", "j-a")?;
+        // 控えに、別の項目 z の参加者を、a が参加していない出来事 e2 へ書き足す。元の項目 a の復元は、これを書いてはならない。
+        let raw: String = conn.query_row("SELECT rows_json FROM trash_link_snapshots", [], |r| r.get(0))?;
+        let mut doc: Value = serde_json::from_str(&raw)?;
+        doc["rows"]["participant"]
+            .as_array_mut()
+            .expect("participant rows")
+            .push(json!({"event_id":"e2","codex_entry_id":"z","role":"外"}));
+        conn.execute("UPDATE trash_link_snapshots SET rows_json=?1", [doc.to_string()])?;
+        conn.execute("DELETE FROM codex_entries WHERE id='a'", [])?;
+        Ok(receipt)
+    })?;
+    record(&db, "a", "codex-entry", "a", &receipt)?;
+    let restored = restore(&db, restore_request("a"))?;
+    assert_eq!(
+        serde_json::to_value(&restored)?["skippedLinks"],
+        json!([{"kind":"participant","reason":"unreadable","count":1}])
+    );
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM event_participants WHERE event_id='e2'")?,
+        0
+    );
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM event_participants WHERE codex_entry_id='z'")?,
+        0
+    );
+    assert_eq!(
+        count(&db, &format!("SELECT count(*) FROM event_participants WHERE codex_entry_id='{}' AND role='参加'", restored.new_id))?,
+        1
+    );
+    Ok(())
+}
