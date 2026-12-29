@@ -235,6 +235,61 @@ it("matches the shared comparator for points and periods", () => {
   );
 });
 
+it("uses the displayed stage of shifted anchors for approximate date bands", () => {
+  const result = buildChronicleTemporalLayout(
+    input(
+      [
+        event("a", 1),
+        event("u0", null),
+        event("u1", null),
+        event("u2", null),
+        event("u3", null),
+        event("u4", null),
+        event("z", null),
+        event("x", 10, "おおよそ"),
+      ],
+      {
+        registrations: [
+          { id: "u0-u1", beforeId: "u0", afterId: "u1", createdOrder: 0 },
+          { id: "u1-u2", beforeId: "u1", afterId: "u2", createdOrder: 1 },
+          { id: "u2-u3", beforeId: "u2", afterId: "u3", createdOrder: 2 },
+          { id: "u3-u4", beforeId: "u3", afterId: "u4", createdOrder: 3 },
+          { id: "u4-z", beforeId: "u4", afterId: "z", createdOrder: 4 },
+          { id: "a-z", beforeId: "a", afterId: "z", createdOrder: 5 },
+        ],
+        calendar,
+      },
+    ),
+  );
+  const a = result.sections.find(({ id }) => id === "a")!;
+  const x = result.sections.find(({ id }) => id === "x")!;
+  expect(x.earliestStage).toBeGreaterThan(a.stage!);
+});
+
+it("keeps the later bound of approximate date bands at the anchor's latest stage", () => {
+  const result = buildChronicleTemporalLayout(
+    input(
+      [
+        event("a", 1),
+        event("c", 5),
+        event("p", null),
+        event("q", null),
+        event("r", null),
+        event("x", 3, "おおよそ"),
+      ],
+      {
+        registrations: [
+          { id: "p-q", beforeId: "p", afterId: "q", createdOrder: 0 },
+          { id: "q-r", beforeId: "q", afterId: "r", createdOrder: 1 },
+        ],
+        calendar,
+      },
+    ),
+  );
+  const x = result.sections.find(({ id }) => id === "x")!;
+  expect(x).toMatchObject({ earliestStage: 1, latestStage: 1, stage: 1 });
+});
+
 it("keeps approximate dates provisional and unrelated events undetermined", () => {
   const result = buildChronicleTemporalLayout(
     input([event("approx", 1, "おおよそ"), event("other", 2)]),
