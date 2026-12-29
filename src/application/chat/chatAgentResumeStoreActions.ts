@@ -248,9 +248,10 @@ export async function resumeAgentRun(
   const unsubscribeAuthority = watchMastraTurnAuthority(check, subscribe);
   const unsubscribeAi = useAiSettingsStore.subscribe(check);
   // 会話切替で初期化される値を、起点の会話での選択変更として扱わない。
+  // 一度外した項目は、表示が初期化されてもこの回では送らない。
+  const excludedAutoEntryIds = new Set(state.excludedAutoEntryIds);
   let {
     inputPinnedEntryIds,
-    excludedAutoEntryIds,
     sessionStableCodexIds,
     sessionStableContextInitialized,
     includeBodies,
@@ -266,8 +267,10 @@ export async function resumeAgentRun(
       return;
     if (current.inputPinnedEntryIds !== previous.inputPinnedEntryIds)
       inputPinnedEntryIds = current.inputPinnedEntryIds;
-    if (current.excludedAutoEntryIds !== previous.excludedAutoEntryIds)
-      excludedAutoEntryIds = current.excludedAutoEntryIds;
+    if (current.excludedAutoEntryIds !== previous.excludedAutoEntryIds) {
+      for (const id of current.excludedAutoEntryIds)
+        excludedAutoEntryIds.add(id);
+    }
     if (current.sessionStableCodexIds !== previous.sessionStableCodexIds)
       sessionStableCodexIds = current.sessionStableCodexIds;
     if (
@@ -300,11 +303,7 @@ export async function resumeAgentRun(
         inputPinnedEntryIds.includes(id),
       ),
       excludedAutoEntryIds: [
-        ...new Set([
-          ...state.excludedAutoEntryIds,
-          ...excludedAutoEntryIds,
-          ...current.excludedAutoEntryIds,
-        ]),
+        ...new Set([...excludedAutoEntryIds, ...current.excludedAutoEntryIds]),
       ],
       sessionStableCodexIds: state.sessionStableCodexIds.filter((id) =>
         sessionStableCodexIds.includes(id),

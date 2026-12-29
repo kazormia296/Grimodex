@@ -410,6 +410,8 @@ export function createChatSessionStoreActions(
           });
           return;
         }
+        // 読込み中に作者停止の保存が終わると、回の枠は解放される。
+        const turn = runtime.activeTurn?.();
         set({
           isLoadingMessages: true,
           activeSessionId: sessionId,
@@ -451,11 +453,10 @@ export function createChatSessionStoreActions(
           ) {
             return;
           }
-          const turn = runtime.activeTurn?.();
           const rows =
             turn?.request.projectId === projectId &&
             turn.sessionId === sessionId &&
-            !turn.aborted &&
+            (!turn.aborted || turn.stopCause === "author_stop") &&
             isCapturedWorkspaceCurrent(turn.request.workspace)
               ? turn.rows
               : undefined;

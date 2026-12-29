@@ -484,41 +484,47 @@ describe("AgentRun の開始から保存まで", () => {
     },
   );
 
-  it("元の会話の読込み中に破棄した回の行を重ねない", async () => {
-    const loading = deferred();
-    const other = { ...session, id: "other" };
-    vi.mocked(chatApi.getSessionForProject).mockImplementation(async (id) =>
-      id === session.id ? session : other,
-    );
-    const list = vi.spyOn(chatApi, "listMessages").mockResolvedValue([]);
-    const { ready, sending, waiting } = startQuestion();
-    try {
-      const turn = await ready();
-      const chat = useChatStore.getState();
-      await chat.selectSession(other.id);
-      list.mockImplementationOnce(async () => {
-        await loading.promise;
-        return [];
-      });
-      const returning = chat.selectSession(session.id);
-      await vi.waitFor(() => expect(list).toHaveBeenCalledWith(session.id));
-      expect(turn.rows).toBeDefined();
-      chat.stopGeneration("project_switch");
-      await sending;
-      expect(chatApi.addMessage).not.toHaveBeenCalled();
-      loading.resolve();
-      await returning;
-      expect(useChatStore.getState()).toMatchObject({
-        activeSessionId: session.id,
-        messages: [],
-        isLoadingMessages: false,
-      });
-    } finally {
-      loading.resolve();
-      if (waiting()) useChatStore.getState().stopGeneration();
-      await sending;
-    }
-  });
+  it.each(["author_stop", "project_switch"] as const)(
+    "元の会話の読込み中に停止した回は保存した行だけを重ねる（%s）",
+    async (cause) => {
+      const loading = deferred();
+      const other = { ...session, id: "other" };
+      vi.mocked(chatApi.getSessionForProject).mockImplementation(async (id) =>
+        id === session.id ? session : other,
+      );
+      const list = vi.spyOn(chatApi, "listMessages").mockResolvedValue([]);
+      const { ready, sending, waiting } = startQuestion();
+      try {
+        const turn = await ready();
+        const chat = useChatStore.getState();
+        await chat.selectSession(other.id);
+        list.mockImplementationOnce(async () => {
+          await loading.promise;
+          return [];
+        });
+        const returning = chat.selectSession(session.id);
+        await vi.waitFor(() => expect(list).toHaveBeenCalledWith(session.id));
+        expect(turn.rows).toBeDefined();
+        chat.stopGeneration(cause);
+        await sending;
+        expect(turn.aborted).toBe(true);
+        const saved = cause === "author_stop" ? await expectSaved("途中") : [];
+        if (cause === "project_switch")
+          expect(chatApi.addMessage).not.toHaveBeenCalled();
+        loading.resolve();
+        await returning;
+        expect(useChatStore.getState()).toMatchObject({
+          activeSessionId: session.id,
+          messages: saved,
+          isLoadingMessages: false,
+        });
+      } finally {
+        loading.resolve();
+        if (waiting()) useChatStore.getState().stopGeneration();
+        await sending;
+      }
+    },
+  );
 
   it("回答待ちの回の行を直接削除できない", async () => {
     gate.enabled = false;

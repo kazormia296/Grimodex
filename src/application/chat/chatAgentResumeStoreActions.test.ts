@@ -3098,6 +3098,58 @@ it("再開の質問待ちで別会話の地図を選び固定項目が消えて�
   expectDelivery(0, "stable");
 });
 
+it("再開の質問待ちに別会話へ移って戻る前後で外した項目をどちらも送らない", async () => {
+  mocks.prepare.mockImplementation(async ({ excludedAutoEntryIds }) =>
+    context(
+      ["E1", "E2", "残す"]
+        .filter((id) => !excludedAutoEntryIds.includes(id))
+        .join("/"),
+      false,
+    ),
+  );
+  const { chat, runtime, answer } = await waitForAnswer();
+  const { createChatSessionStoreActions } =
+    await import("./chatSessionStoreActions");
+  const { selectSession } = createChatSessionStoreActions({
+    get: chat.getState,
+    set: chat.setState,
+    repository: {
+      ...(await import("@/features/chat/chatApi")),
+      addSystemMessage: vi.fn(),
+      archiveSessionThread: vi.fn(),
+    },
+    runtime: {
+      activeTurn: runtime.coordinator.current,
+      snapshotAgentTools: () => null,
+      resetRecallPromote: vi.fn(),
+      hasPendingCompletedTurnPersistence: () => false,
+      translate: (key) => key,
+      notifyError: vi.fn(),
+      reportError: vi.fn(),
+      reportWarning: vi.fn(),
+    },
+  });
+  mocks.session.mockImplementation(async (id) => ({
+    id,
+    projectId: "project",
+    nodeId: "scene",
+  }));
+  mocks.list.mockResolvedValueOnce([]);
+  mocks.summaries.mockResolvedValue([]);
+  chat.setState({ excludedAutoEntryIds: ["E1"] });
+  await selectSession("other");
+  expect(chat.getState().activeSessionId).toBe("other");
+  await selectSession("session");
+  expect(chat.getState()).toMatchObject({
+    activeSessionId: "session",
+    excludedAutoEntryIds: [],
+  });
+  chat.setState({ excludedAutoEntryIds: ["E2"] });
+  await answer();
+  expect(mocks.send).toHaveBeenCalledOnce();
+  expectDelivery(0, "残す");
+});
+
 it.each(["session", "other"])(
   "回答後の送信は再開時と待ちの間の狭い選択だけを使う（表示: %s）",
   async (activeSessionId) => {
