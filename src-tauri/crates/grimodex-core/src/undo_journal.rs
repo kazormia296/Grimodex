@@ -1462,7 +1462,9 @@ fn refresh_snippet_delete_usage_count(
         return Ok(());
     };
     let mut snap: serde_json::Value = serde_json::from_str(raw)?;
-    snap["usageCount"] = serde_json::json!(usage_count);
+    // 控えの値は削除より前の値。やり直し・取り消しの間に編集の控えが 0 を入れた場合に備え、大きい方を残す（使用回数は増えるだけ）。
+    let kept = snap["usageCount"].as_i64().map_or(usage_count, |old| old.max(usage_count));
+    snap["usageCount"] = serde_json::json!(kept);
     conn.execute(
         "UPDATE undo_journal SET before_json = ?1 WHERE id = ?2",
         params![snap.to_string(), journal_id],

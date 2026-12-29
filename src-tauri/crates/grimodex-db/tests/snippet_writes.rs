@@ -171,6 +171,39 @@ fn snippet_delete_undo_preserves_usage_count() -> anyhow::Result<()> {
 }
 
 #[test]
+fn snippet_delete_redo_keeps_the_usage_count_for_the_next_undo() -> anyhow::Result<()> {
+    let db = fixture();
+    create(&db, create_payload("create"))?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE snippets SET usage_count = 7 WHERE id = 'snippet-1'",
+            [],
+        )?;
+        Ok(())
+    })?;
+    delete(&db, delete_payload("delete", 1))?;
+    replay(&db, "delete", "undo", "undo-1");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE snippets SET usage_count = 8 WHERE id = 'snippet-1'",
+            [],
+        )?;
+        Ok(())
+    })?;
+    replay(&db, "delete", "redo", "redo-1");
+    replay(&db, "delete", "undo", "undo-2");
+    let restored: i64 = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT usage_count FROM snippets WHERE id = 'snippet-1'",
+            [],
+            |row| row.get(0),
+        )?)
+    })?;
+    assert_eq!(restored, 8);
+    Ok(())
+}
+
+#[test]
 fn snippet_delete_receipt_tracks_tag_links_and_retries() -> anyhow::Result<()> {
     let db = fixture();
     let mut create_request = create_payload("create");
