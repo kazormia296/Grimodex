@@ -192,7 +192,6 @@ impl<H: DispatchHost> Registry<H> {
             let failure_message = result.as_ref().err().map(|error| error.message.clone());
             let cancelled_after_dispatch =
                 !run.multi && entry.rt.is_aborted(&entry.id) && response_audited;
-            run.cancelled_after_dispatch |= cancelled_after_dispatch;
             if cancelled_after_dispatch {
                 d.guard
                     .append_cancelled(result)
