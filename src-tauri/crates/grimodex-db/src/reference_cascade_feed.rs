@@ -73,8 +73,25 @@ impl ReferenceCascade {
         target: Target,
         fields: &[(&'static str, &'static str)],
     ) -> anyhow::Result<()> {
+        self.collect_before(conn, project_id, ids, target, fields, None)
+    }
+
+    fn collect_before(
+        &mut self,
+        conn: &Connection,
+        project_id: &str,
+        ids: &[String],
+        target: Target,
+        fields: &[(&'static str, &'static str)],
+        deleting_entry: Option<&str>,
+    ) -> anyhow::Result<()> {
         for id in ids {
-            let snapshot = target.snapshot(conn, project_id, id)?;
+            let (snapshot, unreadable_role) = match (target, deleting_entry) {
+                (Target::Event, Some(_)) => {
+                    crate::agent_writes::collect_event_before_codex_delete(conn, id, deleting_entry)?
+                }
+                _ => (target.snapshot(conn, project_id, id)?, false),
+            };
             let mut digest = narrative_snapshot_digest(&snapshot)?;
             let mut version = target.version(&snapshot);
             let mut keys = vec![match target {
@@ -85,7 +102,8 @@ impl ReferenceCascade {
             }];
             // Foreshadow writers chain from the Feed head, which may hold another
             // form of the row (see `normalize_foreshadow_feed_events_in_tx`).
-            if matches!(target, Target::Foreshadow) {
+            // 参加の指定を読めないときは直前の記録からつなぐ。
+            if unreadable_role || matches!(target, Target::Foreshadow) {
                 let identity = object_key_identity(&keys[0])?;
                 if let Some((head_version, Some(head_digest))) =
                     previous_event_after_state(conn, project_id, &identity)?
@@ -229,7 +247,7 @@ pub(crate) fn collect_for_codex(
             ("/locationId", "/locationId"),
         ],
     )?;
-    before.collect(
+    before.collect_before(
         conn,
         project_id,
         &events,
@@ -239,6 +257,7 @@ pub(crate) fn collect_for_codex(
             ("/locationCodexId", "/eventData/locationCodexId"),
             ("/participants", "/participants"),
         ],
+        Some(entry_id),
     )?;
     Ok(before)
 }
@@ -272,6 +291,50 @@ pub(crate) fn collect_for_event_partners(
         Target::Event,
         &[("/relations", "/relations")],
     )?;
+    Ok(before)
+}
+
+pub(crate) fn collect_for_link_restore(
+    conn: &Connection,
+    project_id: &str,
+    event_ids: &[&str],
+    foreshadow_ids: &[&str],
+) -> anyhow::Result<ReferenceCascade> {
+    let mut before = ReferenceCascade::default();
+    if !event_ids.is_empty() {
+        let ids = select_ids(
+            conn,
+            "SELECT id FROM events WHERE project_id=?1 AND id IN (SELECT value FROM json_each(?2)) ORDER BY id",
+            project_id,
+            &serde_json::to_string(event_ids)?,
+        )?;
+        before.collect(
+            conn,
+            project_id,
+            &ids,
+            Target::Event,
+            &[
+                ("/participants", "/participants"),
+                ("/revealSceneId", "/eventData/revealSceneId"),
+                ("/authorRevealSceneId", "/eventData/authorRevealSceneId"),
+            ],
+        )?;
+    }
+    if !foreshadow_ids.is_empty() {
+        let ids = select_ids(
+            conn,
+            "SELECT id FROM foreshadows WHERE project_id=?1 AND id IN (SELECT value FROM json_each(?2)) ORDER BY id",
+            project_id,
+            &serde_json::to_string(foreshadow_ids)?,
+        )?;
+        before.collect(
+            conn,
+            project_id,
+            &ids,
+            Target::Foreshadow,
+            &[("/codexEntryIds", "/codexEntryIds")],
+        )?;
+    }
     Ok(before)
 }
 

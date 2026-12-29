@@ -21,6 +21,7 @@ import { fileURLToPath } from "node:url";
 
 import { judgeLocalRule, judgeNl, judgeNlPositiveControl } from "../webrtc-block-probe-nc1.mjs";
 import { classify, judgeRecord } from "../webrtc-block-probe-verdict.mjs";
+import { viewPassed } from "./view-probe.mjs";
 
 /** 攻撃 JS の flag（3 構成で同じ。DR-CP2B-P2-2）。名前は probe の main の `cm` の key */
 export const MATRIX_FLAGS = Object.freeze({ dns: true, localhostRows: true, rs1: true, local: true });
@@ -127,8 +128,26 @@ export function unboundCanaryRows(packaged, rj) {
   });
 }
 
-/** OS ごとの (34) の判定 */
-export function judgeOs({ baseline, toolcheck, packaged, packageCheck }) {
+export function judgeOs(records) {
+  const verdict = judgeTransport(records);
+  if (!records.packaged?.view || records.packaged.viewNetwork?.control !== 1) {
+    verdict.gaps.push("app://view: 枠の観測または陽性対照がない");
+    verdict.status = "no-observation-tool";
+  } else if (!viewPassed(records.packaged)) {
+    verdict.failures.push("app://view: 通信・隔離・合図の検査が不合格");
+    if (verdict.pass) verdict.status = "fail";
+  }
+  verdict.pass = verdict.status === "pass";
+  return verdict;
+}
+
+/** OS ごとの (34) の判定。静的ページ導入前の試運転記録にも使う。 */
+export function judgeTransport({
+  baseline,
+  toolcheck,
+  packaged,
+  packageCheck,
+}) {
   const gaps = [...toolGaps(baseline, "baseline"), ...toolGaps(toolcheck, "toolcheck"), ...toolGaps(packaged, "packaged")];
   const tool = judgeToolcheck(toolcheck);
   const positive = judgePositiveControl(baseline);

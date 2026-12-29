@@ -28,7 +28,7 @@ export interface MoveTreeNodePorts {
   persist(
     id: string,
     patch: Placement,
-  ): Promise<{ updatedAt?: string } | undefined>;
+  ): Promise<{ sortOrder?: string; updatedAt?: string } | undefined>;
   recomputeSceneOrder(nodes: readonly TreeNodeData[]): void;
   isReplaying(): boolean;
   pushHistory(command: HistoryCommand): void;
@@ -116,6 +116,8 @@ async function moveOne(
         ? {
             ...n,
             ...placement,
+            // 保存側が希望と違う鍵で書いた時は、保存された値を使う。
+            sortOrder: persisted.sortOrder ?? placement.sortOrder,
             updatedAt: persisted.updatedAt ?? n.updatedAt,
           }
         : n,

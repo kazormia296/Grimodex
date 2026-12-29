@@ -11785,8 +11785,8 @@ impl Backend {
             Arc::clone(&self.state),
             "payload",
             payload,
-            |db, payload: TreeNodeDeletePayload, context| {
-                domain_writes::tree_node_delete_with_authority(db, payload, Some(context))
+            |db, wire: agent_writes::RendererDeleteWire<TreeNodeDeletePayload>, context| {
+                domain_writes::tree_node_delete_wire_with_authority(db, wire, Some(context))
             },
         )
         .await
@@ -15577,6 +15577,40 @@ impl Backend {
         .await
     }
 
+    #[napi]
+    pub async fn narrative_author_order_create(&self, payload: serde_json::Value) -> Result<String> {
+        canonical_agent_write_cmd(
+            Arc::clone(&self.state),
+            "payload",
+            payload,
+            grimodex_db::author_orders::create,
+        )
+        .await
+    }
+
+    #[napi]
+    pub async fn narrative_author_order_list(&self, project_id: String) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let _operation = state.begin_workspace_operation().map_err(AppError::Anyhow)?;
+            with_db_state(&state.ws, |db| {
+                Ok(grimodex_db::author_orders::list(db, &project_id)?.to_string())
+            })
+        })
+        .await
+    }
+
+    #[napi]
+    pub async fn narrative_author_order_cancel(&self, payload: serde_json::Value) -> Result<String> {
+        canonical_agent_write_cmd(
+            Arc::clone(&self.state),
+            "payload",
+            payload,
+            grimodex_db::author_orders::cancel,
+        )
+        .await
+    }
+
     // ───────────────── identity correction rule revisions (ADR 015) ───────
 
     #[napi]
@@ -16046,7 +16080,7 @@ impl Backend {
             Arc::clone(&self.state),
             "payload",
             payload,
-            grimodex_db::agent_writes::renderer_codex_delete_impl,
+            agent_writes::renderer_codex_delete_wire_impl,
         )
         .await
     }
@@ -16216,10 +16250,10 @@ impl Backend {
     pub async fn agent_apply_undo_journal(&self, payload: serde_json::Value) -> Result<String> {
         let state = Arc::clone(&self.state);
         run_blocking(move || {
-            let payload: agent_writes::AgentUndoJournalPayload = from_wire("payload", payload)?;
+            let payload: agent_writes::AgentUndoJournalWire = from_wire("payload", payload)?;
             with_db_state(&state.ws, |db| {
                 Ok(serde_json::to_string(
-                    &agent_writes::agent_undo_journal_impl(db, payload)?,
+                    &agent_writes::agent_undo_journal_wire_impl(db, payload)?,
                 )?)
             })
         })

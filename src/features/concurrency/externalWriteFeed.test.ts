@@ -1,4 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import type { SQL } from "drizzle-orm";
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
 import { HISTORY_DROPPED_TOAST_ID } from "./notifyHistoryDropped";
@@ -19,16 +20,40 @@ const h = vi.hoisted(() => ({
   dbReject: false,
   dbRejectMessage: "IPC timeout after 10000ms: db_execute",
   dbResponses: [] as Array<unknown[] | Promise<unknown[]>>,
+  // 置いた時は、行の表を where の値で絞って返し、差分の読みを記録する。
+  table: null as Array<{ sequence: number; sessionId: string }> | null,
+  reads: [] as Array<{
+    columns: string[] | null;
+    sql: string;
+    params: unknown[];
+  }>,
 }));
 
 // pollTick() reads change_events via the drizzle proxy (db.select()...). Mock it
 // so a transient IPC/DB failure can be simulated; defaults to resolving [] so the
 // fan-out tests (which never touch db) are unaffected.
-vi.mock("@/db/client", () => {
-  const makeQuery = () => {
+vi.mock("@/db/client", async () => {
+  const { SQLiteSyncDialect } = await import("drizzle-orm/sqlite-core");
+  const readTable = (
+    table: NonNullable<typeof h.table>,
+    columns: object | undefined,
+    condition: SQL,
+  ) => {
+    const { sql, params } = new SQLiteSyncDialect().sqlToQuery(condition);
+    if (params.length === 1) return table.slice(-1);
+    if (columns) h.reads.push({ columns: Object.keys(columns), sql, params });
+    return table.filter(
+      (row) => row.sequence > Number(params[1]) && row.sessionId !== params[2],
+    );
+  };
+  const makeQuery = (columns?: object) => {
+    let condition: SQL;
     const q: Record<string, unknown> = {
       from: () => q,
-      where: () => q,
+      where: (next: SQL) => {
+        condition = next;
+        return q;
+      },
       orderBy: () => q,
       limit: () => q,
       then: (resolve: (v: unknown[]) => void, reject: (e: unknown) => void) => {
@@ -36,12 +61,15 @@ vi.mock("@/db/client", () => {
           reject(new Error(h.dbRejectMessage));
           return;
         }
-        void Promise.resolve(h.dbResponses.shift() ?? []).then(resolve, reject);
+        const rows = h.table
+          ? readTable(h.table, columns, condition)
+          : (h.dbResponses.shift() ?? []);
+        void Promise.resolve(rows).then(resolve, reject);
       },
     };
     return q;
   };
-  return { db: { select: () => makeQuery() } };
+  return { db: { select: (columns?: object) => makeQuery(columns) } };
 });
 
 vi.mock("@/features/tree/treeStore", () => ({
@@ -113,7 +141,13 @@ import {
   getExternalWriteCursorForTest,
 } from "./externalWriteFeed";
 import { registerExternalWriteProjectors } from "@/application/externalWrites/externalWriteProjectors";
-import { useExternalWriteStore } from "./externalWriteStore";
+import {
+  registerExternalWriteTarget,
+  useExternalWriteStore,
+} from "./externalWriteStore";
+import { holdConflict, KeepInterruptedError } from "./keepConflictHold";
+import { mayRewriteDocument } from "./externalWriteFeedRead";
+import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import {
@@ -191,6 +225,96 @@ describe("externalWriteFeed fan-out", () => {
     useGlobalHistoryStore.getState().clear();
     useInlineAiStore.getState().reset();
   });
+
+  it("版からの本文復元はその場面だけに届き、版の作成は通知しない", async () => {
+    const domain = "revision";
+    await processExternalEventsForTest(
+      [
+        ev({ domain, opType: "content.restore", sceneId: "scene-file" }),
+        ev({ domain, opType: "revision.create", sceneId: "other" }),
+      ],
+      "p1",
+    );
+    expect(useExternalWriteStore.getState().reloadNonce).toEqual({
+      "tree:file:scene-file": 1,
+    });
+  });
+
+  it.each(["undo", "redo"])(
+    "年表の取り込みの %s でも一覧を再読する",
+    async (action) => {
+      await processExternalEventsForTest(
+        [ev({ domain: "narrative", opType: `narrative.commit.${action}` })],
+        "p1",
+      );
+      expect(h.bumpChronicle).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("場面の題・概要の tree 行だけでも木を再読する", async () => {
+    await processExternalEventsForTest(
+      [
+        ev({
+          domain: "tree",
+          opType: "tree.node.patch",
+          entityType: "tree_node",
+          entityId: "s",
+          sceneId: "s",
+        }),
+      ],
+      "p1",
+    );
+    expect(h.reloadTree).toHaveBeenCalledExactlyOnceWith("p1");
+  });
+
+  it.each(["codex.renamePropagate", "codex.renameUndo"])(
+    "%s と宛先の行が重なっても文書の再読は一度だけ",
+    async (opType) => {
+      const keys = [
+        { kind: "tree", id: "s", storage: "database" },
+        { kind: "codex", id: "c", phaseId: null },
+        {
+          kind: "codex",
+          id: "detail-value:c:d",
+          phaseId: null,
+          draftOnly: true,
+        },
+      ] as const;
+      const close = keys.map((key) => registerExternalWriteTarget(key));
+      try {
+        await processExternalEventsForTest(
+          [
+            ev({
+              opType,
+              entityType:
+                opType === "codex.renameUndo" ? "codex_rename" : "codex_entry",
+              entityId: "c",
+            }),
+            ev({
+              sequence: 2,
+              opType: "entry.update",
+              entityType: "codex_entry",
+              entityId: "c",
+            }),
+            ev({
+              sequence: 3,
+              domain: "editor",
+              opType: "scene.content_update",
+              entityType: "tree_batch",
+              entityId: "s",
+              sceneId: "s",
+            }),
+          ],
+          "p1",
+        );
+        expect(useExternalWriteStore.getState().reloadNonce).toEqual(
+          Object.fromEntries(keys.map((key) => [encodeDocumentKey(key), 1])),
+        );
+      } finally {
+        close.forEach((dispose) => dispose());
+      }
+    },
+  );
 
   it("reloads codex store on codex domain events", async () => {
     await processExternalEventsForTest([ev({ domain: "codex" })], "p1");
@@ -1410,5 +1534,163 @@ describe("undo version-conflict surfacing (registered handler)", () => {
     ]);
     expect(useGlobalHistoryStore.getState().past).toHaveLength(1);
     expect(useGlobalHistoryStore.getState().future).toEqual([]);
+  });
+});
+
+describe("「保持」の途中の未通知の行の照合", () => {
+  const scene: DocumentKey = { kind: "tree", id: "s1", storage: "database" };
+  const conflicts = () => useExternalWriteStore.getState().conflicts;
+  const push = () =>
+    useExternalWriteStore.getState().pushConflict({
+      documentKey: scene,
+      sceneId: "s1",
+      domain: "editor",
+      opType: "doc.step",
+      entityId: "s1",
+    });
+  const row = (sequence: number, partial: Parameters<typeof ev>[0] = {}) =>
+    ev({
+      sequence,
+      domain: "editor",
+      sceneId: "s1",
+      opType: "doc.step",
+      entityType: null,
+      entityId: null,
+      ...partial,
+    });
+  const interrupted = (run: Promise<void>) =>
+    expect(run).rejects.toBeInstanceOf(KeepInterruptedError);
+
+  beforeEach(async () => {
+    stopExternalWriteFeed();
+    registerExternalWriteProjectors({
+      reloadForeshadows: async () => {},
+      bumpChronicleRevision: () => {},
+      reloadPlotThreads: async () => {},
+      reloadLabels: async () => {},
+      reloadProjects: async () => {},
+    });
+    h.dirtyTabs = new Set(["s1"]);
+    h.reads = [];
+    h.table = [row(4)];
+    await startExternalWriteFeed("p1");
+    push();
+  });
+  afterEach(() => {
+    stopExternalWriteFeed();
+    useExternalWriteStore.getState().clear();
+    h.dirtyTabs = new Set();
+    h.dbReject = false;
+    h.table = null;
+  });
+
+  it("押した時の位置から、ほかの session の行の宛先だけを読む（payload は読まない）", async () => {
+    await holdConflict(scene).confirmRead();
+    expect(h.reads).toEqual([
+      {
+        columns: [
+          "sequence",
+          "sessionId",
+          "domain",
+          "opType",
+          "entityType",
+          "entityId",
+          "sceneId",
+        ],
+        sql: '("change_events"."project_id" = ? and "change_events"."sequence" > ? and "change_events"."session_id" <> ?)',
+        params: ["p1", 4, getRecorderSessionId()],
+      },
+    ]);
+  });
+
+  it("未通知の行で 1 回だけ取りやめ、帯の配列は変えず、押し直しと後の poll では止めない", async () => {
+    const shown = conflicts();
+    h.table!.push(row(5));
+    await interrupted(holdConflict(scene).confirmRead());
+    expect(conflicts()).toBe(shown);
+    const again = holdConflict(scene);
+    await again.confirmRead();
+    again.release();
+    expect(conflicts()).toEqual([]);
+    await pollExternalWritesForTest();
+    expect(getExternalWriteCursorForTest()).toBe(5);
+    expect(conflicts()).toEqual([]);
+    h.table!.push(row(6));
+    await pollExternalWritesForTest();
+    expect(conflicts()).toHaveLength(1);
+  });
+
+  it.each([
+    ["帯を積まない経路（dirty でない）", {}],
+    [
+      "宛先に入らない行（列の更新）",
+      { domain: "tree", opType: "scene.update" },
+    ],
+  ])(
+    "押した後に poll が通り過ぎた行でも取りやめる：%s",
+    async (_label, partial) => {
+      h.dirtyTabs = new Set();
+      const held = holdConflict(scene);
+      await held.confirmRead();
+      h.table!.push(row(5, partial));
+      await pollExternalWritesForTest();
+      expect(getExternalWriteCursorForTest()).toBe(5);
+      await interrupted(held.confirmRead());
+    },
+  );
+
+  it("自分の session の行と、別の文書の行では取りやめない", async () => {
+    h.table!.push(
+      row(5, { sessionId: getRecorderSessionId() }),
+      row(6, { sceneId: "s2" }),
+    );
+    await holdConflict(scene).confirmRead();
+    await interrupted(holdConflict({ ...scene, id: "s2" }).confirmRead());
+  });
+
+  it("読めなければ通さず、停止・作品の切替は知らせない失敗にし、feed が無ければ今までどおり通す", async () => {
+    h.dbReject = true;
+    await expect(holdConflict(scene).confirmRead()).rejects.toThrow(
+      "IPC timeout",
+    );
+    h.dbReject = false;
+
+    const switched = holdConflict(scene).confirmRead();
+    stopExternalWriteFeed();
+    await expect(switched).rejects.toBeInstanceOf(AlreadyNotifiedSaveError);
+    await expect(switched).rejects.not.toBeInstanceOf(KeepInterruptedError);
+
+    push();
+    await holdConflict(scene).confirmRead();
+  });
+
+  const codex: DocumentKey = { kind: "codex", id: "c1", phaseId: null };
+  const phase: DocumentKey = { kind: "codex", id: "c1", phaseId: "ph1" };
+  const snippet: DocumentKey = { kind: "snippet", id: "n1" };
+  const event: DocumentKey = { kind: "chronicle-event", id: "e1" };
+  const entity = (entityType: string, entityId: string, opType: string) =>
+    row(9, { domain: "codex", sceneId: null, entityType, entityId, opType });
+  it.each([
+    [codex, entity("codex_entry", "c1", "entry.update"), true],
+    [codex, entity("codex_entry", "c2", "entry.update"), false],
+    [codex, entity("phase", "ph1", "phase.update"), false],
+    [phase, entity("phase", "ph1", "phase.update"), true],
+    [phase, entity("codex_entry", "c1", "entry.update"), false],
+    [snippet, entity("snippet", "n1", "snippet.update"), true],
+    [snippet, entity("snippet", "n2", "snippet.update"), false],
+    [event, entity("event", "e1", "event.update"), true],
+    [event, entity("event", "e1", "event.link"), false],
+    [scene, row(9, { domain: "revision", opType: "scene.restore" }), true],
+    [scene, row(9, { domain: "codex", opType: "codex.update" }), false],
+    ...[
+      "codex.renamePropagate",
+      "codex.renameUndo",
+      "project.snapshot.restore",
+      "narrative.commit.apply",
+      "narrative.commit.undo",
+      "narrative.commit.redo",
+    ].map((opType) => [snippet, entity("other", "x", opType), true] as const),
+  ] as const)("宛先の判定 %#", (document, target, expected) => {
+    expect(mayRewriteDocument(target, document)).toBe(expected);
   });
 });

@@ -1,4 +1,12 @@
-import { captureSceneDeletion } from "@/features/trash-bin/captureHooks";
+import {
+  cancelPendingTrash,
+  captureSceneDeletion,
+} from "@/features/trash-bin/captureHooks";
+import { afterLinkRestore } from "@/features/trash-bin/restoreLinks";
+
+vi.mock("@/features/trash-bin/restoreLinks", () => ({
+  afterLinkRestore: vi.fn(),
+}));
 import { debugLog } from "@/lib/debugLog";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "./api";
@@ -112,6 +120,7 @@ vi.mock("@/features/trash-bin/captureHooks", async (importOriginal) => {
     await importOriginal<typeof import("@/features/trash-bin/captureHooks")>();
   return {
     ...actual,
+    cancelPendingTrash: vi.fn(actual.cancelPendingTrash),
     captureSceneDeletion: vi.fn(actual.captureSceneDeletion),
   };
 });
@@ -306,6 +315,87 @@ describe("treeStore.deleteNode Phase scene-time invalidation", () => {
     lifecycle.release();
   });
 
+  it("開示の控えがある場面の保留は取り消しの成功後に解除する", async () => {
+    const scene = { ...baseNode, id: "linked", nodeType: "scene" as const };
+    useTreeStore.setState({ nodes: [scene] });
+    vi.mocked(api.deleteNode).mockResolvedValueOnce({
+      changeEventUid: "event",
+      maintenanceTransactionId: "transaction",
+      undoJournalId: "journal",
+      sceneLinkSnapshots: [
+        { sceneId: scene.id, receiptId: "receipt", count: 1, unreadable: 0 },
+      ],
+    });
+    await useTreeStore.getState().deleteNode(scene.id);
+    const command = useGlobalHistoryStore.getState().past.at(-1)!;
+    const [{ tempId }] = vi.mocked(captureSceneDeletion).mock.calls[0];
+    vi.mocked(api.createNode).mockRejectedValueOnce(new Error("stopped"));
+    await expect(command.undo()).rejects.toThrow("stopped");
+    expect(cancelPendingTrash).not.toHaveBeenCalled();
+    expect(captureSceneDeletion).toHaveBeenCalledTimes(1);
+    await command.undo();
+    expect(cancelPendingTrash).toHaveBeenCalledWith(tempId);
+    expect(order(vi.mocked(cancelPendingTrash))).toBeGreaterThan(
+      order(vi.mocked(api.createNode)),
+    );
+  });
+
+  it("章の場面別の控えを使い、取り消しの結果をまとめて知らせる", async () => {
+    const folder = { ...baseNode, id: "chapter" };
+    const children = ["a", "b"].map((id) => ({
+      ...baseNode,
+      id,
+      parentId: folder.id,
+      nodeType: "scene" as const,
+    }));
+    useTreeStore.setState({ nodes: [folder, ...children] });
+    for (const prefix of ["delete", "redo"]) {
+      vi.mocked(api.deleteNode).mockResolvedValueOnce({
+        changeEventUid: "event",
+        maintenanceTransactionId: "transaction",
+        undoJournalId: "journal",
+        sceneLinkSnapshots: children.map(({ id }) => ({
+          sceneId: id,
+          receiptId: `${prefix}:${id}`,
+          count: 1,
+          unreadable: 0,
+        })),
+      });
+    }
+    await useTreeStore.getState().deleteNode(folder.id);
+    expect(vi.mocked(api.deleteNode).mock.calls[0][2]).toMatchObject({
+      collectLinks: true,
+    });
+    for (const [{ node, linkSnapshot }] of vi.mocked(captureSceneDeletion).mock
+      .calls) {
+      expect(linkSnapshot?.receiptId).toBe(`delete:${node.id}`);
+    }
+    const command = useGlobalHistoryStore.getState().past.at(-1)!;
+    const skipped = { kind: "reveal", reason: "occupied", count: 1 };
+    for (const prefix of ["delete", "redo"]) {
+      if (prefix === "redo") await command.redo();
+      vi.mocked(api.createNode).mockClear();
+      vi.mocked(afterLinkRestore).mockClear();
+      for (const node of [folder, ...children]) {
+        vi.mocked(api.createNode).mockResolvedValueOnce({
+          ...node,
+          skippedLinks: node.id === folder.id ? [] : [skipped],
+        } as api.TreeNodeWriteResult);
+      }
+      await command.undo();
+      for (const [{ id }, opts] of vi.mocked(api.createNode).mock.calls) {
+        expect(opts?.linkReceiptId).toBe(
+          id === folder.id ? undefined : `${prefix}:${id}`,
+        );
+      }
+      expect(afterLinkRestore).toHaveBeenCalledTimes(1);
+      expect(afterLinkRestore).toHaveBeenCalledWith(
+        "proj-1",
+        expect.objectContaining({ skippedLinks: [skipped, skipped] }),
+      );
+    }
+  });
+
   it("recomputes the index after delete undo and redo", async () => {
     useTreeStore.setState({ nodes: [{ ...baseNode, id: "folder" }] });
 
@@ -422,6 +512,17 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
     vi.mocked(api.createNode).mockClear();
     for (const command of commands.reverse()) await command.undo();
   }
+
+  it("uses the persisted sort order for a restored scene", async () => {
+    vi.mocked(api.createNode).mockResolvedValueOnce({
+      ...sceneNode,
+      sortOrder: "a1V",
+    } as api.TreeNodeWriteResult);
+    await deleteAndUndo([sceneNode]);
+    expect(
+      useTreeStore.getState().nodes.find((n) => n.id === sceneNode.id),
+    ).toMatchObject({ sortOrder: "a1V" });
+  });
 
   it("passes the database row's columns, the source link and the note body to createNode", async () => {
     await deleteAndUndo([sceneNode, noteNode]);

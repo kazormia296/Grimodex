@@ -114,7 +114,7 @@ export function CodexRelationProposalReview({
     }
     return trackRelationEdit(
       reviseCodexStructureRelation({ proposalId, patch }).then(
-        () => true,
+        (saved) => saved !== false,
         (error: unknown) => {
           if (isRelationSettled(proposalId, latestProposalsRef.current)) {
             return true;
@@ -130,7 +130,7 @@ export function CodexRelationProposalReview({
   const sendSwap = (proposalId: string): Promise<boolean> =>
     trackRelationEdit(
       swapCodexStructureRelationEndpoints({ proposalId }).then(
-        () => true,
+        (saved) => saved !== false,
         (error: unknown) => {
           reportSaveFailure(error);
           return false;
@@ -140,7 +140,7 @@ export function CodexRelationProposalReview({
 
   /**
    * 関係の判断（承認・却下・保留）を送る。適用が待つ対象にするのは、押した時の呼び手（trackDecisionForApply）。
-   * 失敗は知らせて、false を返す。
+   * 失敗は知らせて、false を返す。待つ間に作業場が替わって書かなかった時は、知らせずに false を返す。
    */
   const sendRelationDecision = (
     proposalId: string,
@@ -154,7 +154,7 @@ export function CodexRelationProposalReview({
       status,
       kind: "relation",
     }).then(
-      () => true,
+      (saved) => saved !== false,
       (error: unknown) => {
         reportSaveFailure(error);
         return false;

@@ -1153,6 +1153,7 @@ describe("AgentRun recorder against the real Native addon", () => {
     const controller = new AbortController();
     const exchange = createAgentApprovalExchange({
       port: recorder,
+      acquireWait: () => () => undefined,
       inputDigest: agentToolInputDigest,
       isPolicyAllowed: () => true,
       readTarget: () => target,
@@ -1285,6 +1286,7 @@ describe("AgentRun recorder against the real Native addon", () => {
         },
         {
           port: recorder,
+          acquireWait: () => () => undefined,
           onPending: notify,
           newId: () => "tree-approval",
           setTimer: () => () => {},
@@ -1509,6 +1511,7 @@ describe("AgentRun recorder against the real Native addon", () => {
     });
     const exchange = createAgentApprovalExchange({
       port: recorder,
+      acquireWait: () => () => undefined,
       isPolicyAllowed: (request) =>
         isAgentToolPolicyAllowed(
           native,
@@ -3081,6 +3084,7 @@ it.each(
         { backend: native, profile, identity, sender, projectId },
         {
           port: recorder,
+          acquireWait: () => () => undefined,
           onPending: pending.resolve,
           setTimer: () => () => {},
           newId: randomUUID,
@@ -3397,6 +3401,16 @@ it.each(
 );
 
 describe("AgentRun approval port contract against Native", () => {
+  it("returns the next Run version on approval", async () => {
+    const { recorder, approval, pending } = await approvalFixture();
+    await recorder.openApproval(approval);
+    const decided = await recorder.decideApproval({
+      ...pending,
+      decision: "approved",
+    });
+    expect(decided.version).toBe(pending.expectedVersion + 1);
+  });
+
   it("stores a null resolution when an approval is superseded", async () => {
     const { native, recorder, runId, approval, pending } =
       await approvalFixture();

@@ -1,0 +1,12 @@
+{
+  "name": "@grimodex/typecheck",
+  "private": true,
+  "license": "UNLICENSED",
+  "packageManager": "pnpm@10.33.0",
+  "scripts": {
+    "check": "node node_modules/typescript/bin/tsc --project ../../tsconfig.json --noEmit --checkers 2 --tsBuildInfoFile ../../.cache/typecheck/ts7.tsbuildinfo"
+  },
+  "devDependencies": {
+    "typescript": "7.1.2"
+  }
+}

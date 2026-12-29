@@ -720,7 +720,22 @@ fn only_the_approved_write_points_name_the_author_reveal_column() {
         }
     }
     // 一覧自体を数えないよう、列名だけを @ で表す。同じ行の重複も残す。
+    // ゴミ箱の画面での復元と作者の取り消しは、削除時に控えた出来事の空の欄だけを埋める。
     let approved = r#"
+src-tauri/crates/grimodex-db/src/trash_bin/links.rs:"SELECT id AS event_id FROM events WHERE project_id=?1 AND @=?2",
+src-tauri/crates/grimodex-db/src/trash_bin/links/apply.rs:"@",
+src-tauri/crates/grimodex-db/src/trash_bin/tests/link_writers.rs:INSERT INTO events(id,project_id,title,reveal_scene_id,@) VALUES
+src-tauri/crates/grimodex-db/src/trash_bin/tests/link_writers.rs:AND @='restored-scene:item'"
+src-tauri/crates/grimodex-db/src/trash_bin/tests/link_writers.rs:run(&db, "UPDATE events SET @='old-scene'")?;
+src-tauri/crates/grimodex-db/src/trash_bin/tests/link_writers.rs:let reveal = "SELECT ifnull(@,'') || '/' || ifnull(reveal_scene_id,'')
+src-tauri/crates/grimodex-db/src/trash_bin/tests/link_writers.rs:"UPDATE events SET reveal_scene_id='old-scene', @='old-scene'",
+src-tauri/crates/grimodex-db/src/trash_bin/tests/link_writers.rs:let reveal = "SELECT reveal_scene_id || '/' || @ FROM events WHERE id='e'";
+src-tauri/crates/grimodex-db/src/trash_bin/tests/links.rs:INSERT INTO events(id,project_id,reveal_scene_id,@) VALUES
+src-tauri/crates/grimodex-db/src/trash_bin/tests/links.rs:UPDATE events SET @='next' WHERE id='other';
+src-tauri/crates/grimodex-db/src/trash_bin/tests/links.rs:"SELECT reveal_scene_id,@ FROM events ORDER BY id",
+src-tauri/crates/grimodex-db/src/trash_bin/tests/links.rs:assert_eq!(rows[0]["@"], result.new_id);
+src-tauri/crates/grimodex-db/src/trash_bin/tests/links.rs:assert_eq!(rows[1]["@"], "next");
+src-tauri/crates/grimodex-db/src/trash_bin/tests/links.rs:"SELECT count(*) FROM events WHERE @ IS NOT NULL"
 src-tauri/crates/grimodex-core/src/workspace_schema.rs:.any(|column| column.name == "@"))
 src-tauri/crates/grimodex-db/src/agent_writes.rs:pub @: Option<String>,
 src-tauri/crates/grimodex-db/src/agent_writes.rs:'authorRevealSceneId', @,

@@ -1,3 +1,4 @@
+import type { DeletedSnippetFields } from "../../../electron/shared/ipcContract.js";
 import { attachWrittenVersion } from "@/features/codex/writtenVersion";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { db } from "@/db/client";
@@ -325,8 +326,12 @@ export async function updateSnippet(
 export async function deleteSnippet(
   projectId: string,
   id: string,
-  opts?: { baseVersion?: number; writeContext?: CanonicalWriteContext },
-): Promise<CanonicalWriteReceipt | undefined> {
+  opts?: {
+    baseVersion?: number;
+    writeContext?: CanonicalWriteContext;
+    collectLinks?: boolean;
+  },
+): Promise<(CanonicalWriteReceipt & DeletedSnippetFields) | undefined> {
   const deletionAuthority = tryAcquireChatAnchorDeletionLease();
   if (!deletionAuthority) throw new ChatAnchorDeletionBlockedError();
   try {
@@ -336,9 +341,12 @@ export async function deleteSnippet(
       const baseVersion = opts?.baseVersion ?? existing?.version;
       if (baseVersion === undefined) return undefined;
       const writeContext = opts?.writeContext ?? createCanonicalWriteContext();
-      const result = await invoke<NativeSnippetWriteResult>("snippet_delete", {
+      const result = await invoke<
+        NativeSnippetWriteResult & DeletedSnippetFields
+      >("snippet_delete", {
         payload: {
           ...writeContext,
+          ...(opts?.collectLinks ? { collectLinks: true } : {}),
           projectId,
           snippetId: id,
           baseVersion,
@@ -347,6 +355,9 @@ export async function deleteSnippet(
       });
       notifySnippetDeleted(id);
       return {
+        linkSnapshot: result.linkSnapshot,
+        usageCount: result.usageCount,
+        sourceChatMessageId: result.sourceChatMessageId,
         changeEventUid: result.changeEventUid,
         maintenanceTransactionId: result.maintenanceTransactionId,
         undoJournalId: result.undoJournalId,

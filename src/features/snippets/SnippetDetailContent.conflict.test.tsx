@@ -11,9 +11,15 @@ import {
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
 import {
+  KeepInterruptedError,
+  setUnseenWriteDelivery,
+} from "@/features/concurrency/keepConflictHold";
+import {
   detailDraftKey,
   type DocumentKey,
 } from "@/features/editor/document/documentKey";
+import { claimCenterBody } from "@/features/editor/centerBodyClaims";
+import { registerStandaloneKeepMine } from "@/features/editor/standaloneKeepMine";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
 import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
@@ -488,5 +494,158 @@ describe("断片の詳細欄の保存競合", () => {
       );
     });
     expect(write).not.toHaveBeenCalled();
+  });
+});
+
+describe("帯の保持の途中に届く 2 件目（断片）", () => {
+  afterEach(() => setUnseenWriteDelivery(null));
+
+  it.each(["先", "後"])(
+    "版の読みの間に書かれたら保持を取りやめ、1 回だけ知らせる（通知が%s）",
+    async (order) => {
+      const detail = openDetail();
+      detail.editTitle();
+      act(() => pushConflict(documentKey));
+      let snippetRead = false;
+      readSnippetRow.mockImplementationOnce(async () => {
+        row = { ...row, title: "2 件目", version: 8 };
+        if (order === "先") pushConflict(documentKey);
+        snippetRead = true;
+        return true;
+      });
+      setUnseenWriteDelivery(() => async () => {
+        if (order === "後" && snippetRead) pushConflict(documentKey);
+      });
+      const notify = vi.spyOn(toast, "error");
+      await act(async () => {
+        fireEvent.click(detail.getByTestId("external-edit-keep"));
+      });
+      await runDebounce();
+      expect(row.title).toBe("2 件目");
+      expect(detail.getByTestId(banner)).toBeInTheDocument();
+      expect(notify).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(["2 件目", "文書の切替", "閉じる", "無し"])(
+    "題の保存の後、中央へ渡す直前の照合の間：%s",
+    async (during) => {
+      const detail = openDetail();
+      const claim = claimCenterBody("snippet", snippet.id);
+      const center = vi.fn(async () => {});
+      const unregister = registerStandaloneKeepMine(documentKey, center);
+      try {
+        await act(async () => claim.takeOver());
+        detail.editTitle();
+        act(() => pushConflict(documentKey));
+        // 題の保存を待つ間に、帯の出ない外の書込みを poll が通り過ぎた。
+        setUnseenWriteDelivery(() => async () => {
+          if (write.mock.calls.length === 0) return;
+          if (during === "2 件目") pushConflict(documentKey);
+          if (during === "文書の切替") detail.switchSnippet();
+          if (during === "閉じる") detail.unmount();
+        });
+        await act(async () => {
+          fireEvent.click(detail.getByTestId("external-edit-keep"));
+        });
+        expect(row.title).toBe(draftTitle);
+        expect(center).toHaveBeenCalledTimes(during === "無し" ? 1 : 0);
+        expect(useExternalWriteStore.getState().conflicts).toHaveLength(
+          during === "無し" ? 0 : 1,
+        );
+      } finally {
+        unregister();
+        await act(async () => claim.release());
+      }
+    },
+  );
+
+  it("中央の保持が取りやめられた時は、帯を残して自動保存を止める", async () => {
+    const detail = openDetail();
+    const claim = claimCenterBody("snippet", snippet.id);
+    const center = vi.fn(async () => {
+      throw new KeepInterruptedError("center cancelled");
+    });
+    const unregister = registerStandaloneKeepMine(documentKey, center);
+    try {
+      await act(async () => claim.takeOver());
+      detail.editTitle();
+      act(() => pushConflict(documentKey));
+      await act(async () => {
+        fireEvent.click(detail.getByTestId("external-edit-keep"));
+      });
+      expect(center).toHaveBeenCalledTimes(1);
+      expect(detail.getByTestId(banner)).toBeInTheDocument();
+      await act(async () => claim.release());
+      const writes = write.mock.calls.length;
+      detail.editTitle("後の題");
+      await runDebounce();
+      expect(write).toHaveBeenCalledTimes(writes);
+    } finally {
+      unregister();
+      await act(async () => claim.release());
+    }
+  });
+
+  it("題の保存の書込みの後に 2 件目が届いたら、保持を取りやめて帯を残し、次の打鍵で書かない", async () => {
+    const detail = openDetail();
+    detail.editTitle();
+    act(() => pushConflict(documentKey));
+    const original = write.getMockImplementation()!;
+    write.mockImplementationOnce(async (payload) => {
+      const result = await original(payload);
+      pushConflict(documentKey);
+      return result;
+    });
+    await act(async () => {
+      fireEvent.click(detail.getByTestId("external-edit-keep"));
+    });
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(detail.getByTestId(banner)).toBeInTheDocument();
+    detail.editTitle("後の題");
+    await runDebounce();
+    expect(write).toHaveBeenCalledTimes(1);
+  });
+
+  /** 中央がある間に保持を押し、題の保存の後の照合で `during` を起こす。 */
+  async function keepWithCenter(
+    during: (detail: ReturnType<typeof openDetail>) => void,
+  ) {
+    const detail = openDetail();
+    const claim = claimCenterBody("snippet", snippet.id);
+    await act(async () => claim.takeOver());
+    detail.editTitle();
+    act(() => pushConflict(documentKey));
+    setUnseenWriteDelivery(() => async () => {
+      if (write.mock.calls.length > 0) during(detail);
+    });
+    await act(async () => {
+      fireEvent.click(detail.getByTestId("external-edit-keep"));
+    });
+    expect(write).toHaveBeenCalledTimes(1);
+    return { detail, claim };
+  }
+
+  it("中央へ渡す直前の照合の失敗と同時に帯が外れても、次の打鍵が保存される", async () => {
+    const { detail, claim } = await keepWithCenter(() => {
+      useExternalWriteStore.getState().shiftConflict(documentKey);
+      throw new Error("read failed");
+    });
+    expect(detail.queryByTestId(banner)).not.toBeInTheDocument();
+    detail.editTitle("後の題");
+    await runDebounce();
+    expect(row.title).toBe("後の題");
+    await act(async () => claim.release());
+  });
+
+  it("中央へ渡す直前の照合の間に文書が替わったら、前の文書の 2 件目を知らせない", async () => {
+    const notify = vi.spyOn(toast, "error");
+    const { claim } = await keepWithCenter((detail) => {
+      pushConflict(documentKey);
+      detail.switchSnippet();
+    });
+    expect(notify).not.toHaveBeenCalled();
+    expect(useExternalWriteStore.getState().conflicts).toHaveLength(1);
+    await act(async () => claim.release());
   });
 });

@@ -65,6 +65,9 @@ function mockBackend(): NapiMemoryBackendLike & NapiMemoryVectorBackendLike {
   return {
     memoryEmbedTexts: vi.fn(),
     memoryStepPersist: vi.fn(),
+    memoryStepOpen: vi.fn(),
+    memoryStepFill: vi.fn(),
+    memoryStepClose: vi.fn(),
     memoryStepRead: vi.fn(),
     memoryThreadRead: vi
       .fn()
@@ -112,6 +115,30 @@ describe("Mastra Memory flag M seam", () => {
       expect.not.objectContaining({ memory: expect.anything() }),
     );
   });
+
+  it.each([true, undefined])(
+    "作品行がない会話の初回だけ記憶を用意する (agentOff=%s)",
+    async (agentOff) => {
+      const native = mockBackend();
+      vi.mocked(native.memoryResourceRead).mockResolvedValue("null");
+      vi.mocked(native.memoryResourceWrite).mockResolvedValue('{"id":"r1"}');
+      await new MemoryRuntimeOwner(native).withTurn(
+        () => {},
+        (backend) =>
+          createMastraAgentRuntime().runTurn({
+            ...turn({ backend, projectId: "p1", chatSessionId: "s1" }),
+            agentOff: agentOff ? true : undefined,
+          }),
+      );
+      expect(native.memoryResourceWrite).toHaveBeenCalledExactlyOnceWith({
+        operation: "save",
+        projectId: "p1",
+        id: expect.any(String),
+      });
+      expect(native.memoryThreadWrite).not.toHaveBeenCalled();
+      expect(native.memoryVectorQuery).not.toHaveBeenCalled();
+    },
+  );
 
   it("uses the Native adapters when flag M is open", async () => {
     const result = await new MemoryRuntimeOwner(mockBackend()).withTurn(

@@ -11,12 +11,16 @@ import {
 
 type AskUserContext = Parameters<typeof createAskUserToolHandler>[0];
 type TurnAuthorityCheck = () => void;
+type FigureScope = { projectId: string; currentSceneId: string | null };
 type HandlerResult = Pick<
   MastraAgentTurnUiToolResult,
   "content" | "summary" | "tokensUsed"
 > &
   Partial<
-    Pick<MastraAgentTurnUiToolResult, "error" | "undoId" | "settingProposal">
+    Pick<
+      MastraAgentTurnUiToolResult,
+      "error" | "undoId" | "settingProposal" | "figure"
+    >
   >;
 type UiOperationLimit = (
   name: string,
@@ -29,7 +33,6 @@ const loadUiOperationTools = () =>
 const loadSettingProposalTools = () =>
   import("@/features/chat/agent/settingProposalTools");
 const loadAppHelpTools = () => import("@/features/chat/agent/appHelpTools");
-const loadAskUserTools = () => import("@/features/chat/agent/askUser");
 const loadChatAgentToolHandlers = () => import("./chatAgentToolHandlers");
 
 function errorResult(
@@ -61,6 +64,7 @@ async function loadHandler(
     "apply_ai_tree_plan" | "propose_scene_body"
   >,
   askUserContext: AskUserContext,
+  scope?: FigureScope,
 ): Promise<
   (
     toolCallId: string,
@@ -84,6 +88,12 @@ async function loadHandler(
     case "apply_layout_preset": {
       const { applyLayoutPresetTool } = await loadAppUiTools();
       return (_toolCallId, args) => applyLayoutPresetTool(args);
+    }
+    case "show_figure": {
+      const { showFigureTool } =
+        await import("@/features/chat/agent/chatFigureTools");
+      if (!scope) throw new Error("Missing turn scope");
+      return (_toolCallId, args) => showFigureTool(args, scope);
     }
     case "propose_setting_change": {
       const { proposeSettingChangeTool } = await loadSettingProposalTools();
@@ -112,10 +122,11 @@ export async function registerMastraAgentTurnResponder(
   turnId: string,
   assertTurnAuthority: TurnAuthorityCheck,
   askUserContext: AskUserContext,
+  scope?: FigureScope,
 ): Promise<() => void> {
   let active = true;
   let uiOperationLimit: UiOperationLimit | null = null;
-  let activeAskUserToolCallId: string | null = null;
+  const activeQuestions = new Map<string, string | null>();
 
   const answerQuestion = async (
     question: MastraAgentTurnQuestionPayload,
@@ -147,7 +158,7 @@ export async function registerMastraAgentTurnResponder(
       question.toolName !== "propose_scene_body"
     ) {
       try {
-        handler = await loadHandler(question.toolName, askUserContext);
+        handler = await loadHandler(question.toolName, askUserContext, scope);
       } catch {
         await answerMastraAgentTurnQuestion({
           requestId: question.requestId,
@@ -231,7 +242,7 @@ export async function registerMastraAgentTurnResponder(
 
     let result: MastraAgentTurnUiToolResult;
     if (question.toolName === "ask_user") {
-      activeAskUserToolCallId = question.toolCallId;
+      activeQuestions.set(question.toolCallId, askUserContext.getSessionId());
     }
     try {
       if (
@@ -278,9 +289,7 @@ export async function registerMastraAgentTurnResponder(
     } catch {
       result = errorResult(question, "UI tool handler failed");
     } finally {
-      if (activeAskUserToolCallId === question.toolCallId) {
-        activeAskUserToolCallId = null;
-      }
+      activeQuestions.delete(question.toolCallId);
     }
     if (!active) return;
     await answerMastraAgentTurnQuestion({
@@ -298,23 +307,9 @@ export async function registerMastraAgentTurnResponder(
     if (!active) return;
     active = false;
     unlisten();
-    if (activeAskUserToolCallId !== null) {
-      const toolCallId = activeAskUserToolCallId;
-      void loadAskUserTools()
-        .then(({ dismissedAskUserResult }) => {
-          let matchesPendingQuestion = false;
-          askUserContext.set((state) => {
-            matchesPendingQuestion =
-              state.pendingUserQuestion?.toolCallId === toolCallId;
-            return matchesPendingQuestion ? { pendingUserQuestion: null } : {};
-          });
-          if (matchesPendingQuestion) {
-            askUserContext.runtime.cancel(
-              dismissedAskUserResult(toolCallId, askUserContext.dismissNote),
-            );
-          }
-        })
-        .catch(() => undefined);
+    for (const [toolCallId, sessionId] of activeQuestions) {
+      askUserContext.runtime.cancel(sessionId, toolCallId);
     }
+    activeQuestions.clear();
   };
 }

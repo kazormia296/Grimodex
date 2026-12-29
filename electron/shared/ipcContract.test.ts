@@ -8391,6 +8391,9 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "list_scene_lens_for_project",
       "list_system_fonts",
       "map_write_bundle",
+      "narrative_author_order_cancel",
+      "narrative_author_order_create",
+      "narrative_author_order_list",
       "narrative_extraction_append_decision",
       "narrative_extraction_append_human_decision",
       "narrative_extraction_append_revision",
@@ -11919,6 +11922,72 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     });
   });
 
+  it("画面の削除と復元で紐づけの指示と応答を個別に検査する", async () => {
+    const { backend } = fakeBackend();
+    const identity = mutationIdentity("delete");
+    const linkSnapshot = { receiptId: "receipt", count: 2, unreadable: 1 };
+    const wire = { version: 1, deletedPhases: [], linkSnapshot };
+    const codexDelete = vi.fn(async () => JSON.stringify(wire));
+    const scene = { ...linkSnapshot, sceneId: "s" };
+    const treeNodeDelete = vi.fn(async () =>
+      JSON.stringify({
+        sceneLinkSnapshots: [scene, { ...scene, unreadable: -1 }],
+      }),
+    );
+    const skipped = { kind: "tag", reason: "missing", count: 1 };
+    const codexCreate = vi.fn(async () =>
+      JSON.stringify({
+        skippedLinks: [skipped, { ...skipped, reason: "invalid" }],
+        linksExpired: "yes",
+        brokenLinks: ["entryHidden", null, "unknown", "phaseHidden"],
+      }),
+    );
+    const handlers = {
+      backend: { ...backend, codexDelete, codexCreate, treeNodeDelete },
+      shell: noShell,
+    };
+    const payload = { ...identity, collectLinks: true };
+    expect(await dispatchInvoke("codex_delete", { payload }, handlers)).toEqual(
+      { ok: true, value: wire },
+    );
+    expect(codexDelete).toHaveBeenCalledWith(payload);
+    codexDelete.mockResolvedValueOnce(
+      JSON.stringify({
+        ...wire,
+        linkSnapshot: { ...linkSnapshot, count: null },
+      }),
+    );
+    expect(
+      await dispatchInvoke(
+        "codex_delete",
+        { payload: { ...identity, collectLinks: "true" } },
+        handlers,
+      ),
+    ).toEqual({ ok: true, value: { version: 1, deletedPhases: [] } });
+    expect(codexDelete).toHaveBeenLastCalledWith(identity);
+    expect(
+      await dispatchInvoke(
+        "tree_node_delete",
+        { payload: { ...payload, nodeId: "s" } },
+        handlers,
+      ),
+    ).toEqual({ ok: true, value: { sceneLinkSnapshots: [scene] } });
+    expect(
+      await dispatchInvoke(
+        "codex_create",
+        { payload: { ...identity, linkReceiptId: [] } },
+        handlers,
+      ),
+    ).toEqual({
+      ok: true,
+      value: {
+        skippedLinks: [skipped],
+        brokenLinks: ["entryHidden", "phaseHidden"],
+      },
+    });
+    expect(codexCreate).toHaveBeenCalledWith(identity);
+  });
+
   it("手動削除の応答に段階と付箋の控えを添える", async () => {
     const { backend } = fakeBackend();
     const payload = {
@@ -12421,6 +12490,33 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       );
       expect(accepted.ok).toBe(true);
       expect(calls).toContainEqual({ method, args: [payload] });
+
+      if (command === "snippet_delete") {
+        for (const [input, kept] of [
+          [{ usageCount: 3, sourceChatMessageId: 7 }, { usageCount: 3 }],
+          [
+            { usageCount: "3", sourceChatMessageId: "m" },
+            { sourceChatMessageId: "m" },
+          ],
+          [
+            { usageCount: -1, sourceChatMessageId: null },
+            { sourceChatMessageId: null },
+          ],
+        ]) {
+          backend.snippetDelete = async () =>
+            JSON.stringify({ undoJournalId: "j", ...input });
+          expect(
+            await dispatchInvoke(
+              command,
+              { payload },
+              { backend, shell: noShell },
+            ),
+          ).toEqual({
+            ok: true,
+            value: { undoJournalId: "j", ...kept },
+          });
+        }
+      }
 
       const rejected = fakeBackend();
       const historyPayload = {
@@ -12940,6 +13036,22 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       method: "agentApplyUndoJournal",
       args: [payload],
     });
+    for (const direction of ["undo", "redo"]) {
+      const replay = { ...payload, direction, origin: direction };
+      const links =
+        direction === "undo"
+          ? { linkReceiptId: "receipt" }
+          : { collectLinks: true };
+      const response = await dispatchInvoke(
+        "agent_apply_undo_journal",
+        {
+          payload: { ...replay, linkReceiptId: "receipt", collectLinks: true },
+        },
+        { backend, shell: noShell },
+      );
+      expect(response.ok).toBe(true);
+      expect(calls.at(-1)?.args).toEqual([{ ...replay, ...links }]);
+    }
   });
 
   it.each([
@@ -16054,6 +16166,53 @@ describe("resolveRequiredAiKeyAndSettings is shared, not copied (MP-3b, DR-MP3-1
       resolveRequiredAiKeyAndSettings(backend, {}, { backend, shell: {} }, "c"),
     ).rejects.toThrow("IPC_SECRETS_UNAVAILABLE");
     expect(settingsReads).toHaveLength(1);
+  });
+});
+
+describe("作者の前後関係の端が null の場合", () => {
+  it("取り消しでは null をそのまま Native に渡す", async () => {
+    const cancel = vi.fn(async () => "{}");
+    const backend = {
+      narrativeAuthorOrderCancel: cancel,
+    } as unknown as NapiBackendLike;
+    for (const seen of [
+      { before: null, after: 1 },
+      { before: 1, after: null },
+    ]) {
+      const payload = {
+        ...mutationIdentity("cancel"),
+        orderId: "id",
+        rowVersion: 0,
+        seen,
+      };
+      await NAPI_COMMANDS.narrative_author_order_cancel.run(
+        backend,
+        { payload },
+        {} as never,
+      );
+      expect(cancel).toHaveBeenLastCalledWith(payload);
+    }
+  });
+
+  it("登録では null を Native に渡さず拒む", async () => {
+    const create = vi.fn(async () => "{}");
+    const backend = {
+      narrativeAuthorOrderCreate: create,
+    } as unknown as NapiBackendLike;
+    const payload = {
+      ...mutationIdentity("create"),
+      before: { kind: "scene", sceneId: "s" },
+      after: { kind: "event", eventId: "e" },
+      seen: { before: null, after: 1 },
+    };
+    await expect(
+      NAPI_COMMANDS.narrative_author_order_create.run(
+        backend,
+        { payload },
+        {} as never,
+      ),
+    ).rejects.toThrow("invalid scene seen");
+    expect(create).not.toHaveBeenCalled();
   });
 });
 

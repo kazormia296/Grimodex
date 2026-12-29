@@ -45,6 +45,7 @@ import {
   cancelPendingTrash,
   captureCodexDeletion,
 } from "@/features/trash-bin/captureHooks";
+import { afterLinkRestore } from "@/features/trash-bin/restoreLinks";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { createInFlightTracker } from "@/lib/inFlightTracker";
 import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
@@ -197,6 +198,8 @@ interface CodexState {
    * Unlike `entries`, this collection always represents the whole project.
    */
   completionTargets: CodexMatchRow[];
+  /** 全件取得が確定した作品。未取得・読込中・失敗時は null。 */
+  completionTargetsProjectId: string | null;
   /** type slug → CodexType の lookup 用キャッシュ。loadEntries で更新。 */
   types: CodexType[];
   searchQuery: string;
@@ -421,6 +424,18 @@ function recordWrite(id: string) {
   entryCounts.set(id, entryCount(id) + 1);
 }
 
+function notifyMissingDeleteSnapshot(error: unknown): boolean {
+  if (!String(error).includes("CODEX_DELETE_SNAPSHOT_UNAVAILABLE:"))
+    return false;
+  toast.error(i18next.t("codex.store.deleteSnapshotUnavailable"));
+  return true;
+}
+
+function rethrowDeleteError(error: unknown): never {
+  notifyMissingDeleteSnapshot(error);
+  throw error;
+}
+
 function recordDeletion(
   id: string,
   authority: MutationAuthority,
@@ -468,6 +483,7 @@ async function applyEntries(
   useCodexStore.setState({
     entries,
     ...full,
+    ...(full ? { completionTargetsProjectId: projectId } : {}),
     isLoading: false,
     ...(selected ? { selectedEntry: selected } : {}),
   });
@@ -690,6 +706,7 @@ function withoutEntry<T extends { id: string }>(
 export const useCodexStore = create<CodexState>()((set, get) => ({
   entries: [],
   completionTargets: [],
+  completionTargetsProjectId: null,
   types: [],
   searchQuery: "",
   filterType: null,
@@ -753,7 +770,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     let generation = ++entriesLoadGeneration;
     let exhausted = false;
     const run = (async () => {
-      set({ isLoading: true });
+      set({ isLoading: true, completionTargetsProjectId: null });
       try {
         for (let attempt = 0; attempt < MAX_READ_ATTEMPTS; attempt++) {
           const start = writeCount;
@@ -774,7 +791,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
             if (!afterWrite) return;
             if (attempt + 1 === MAX_READ_ATTEMPTS) break;
             generation = ++entriesLoadGeneration;
-            set({ isLoading: true });
+            set({ isLoading: true, completionTargetsProjectId: null });
             continue;
           }
           if (start !== writeCount) continue;
@@ -921,7 +938,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
                   writeContext: undoWrite.acquire(),
                   baseVersion: captured.version,
                 },
-              );
+              ).catch(rethrowDeleteError);
               recordDeletion(captured.id, authority, deleted);
               if (deleted?.deletedStickies) {
                 stickies.rememberDeleted(
@@ -1511,6 +1528,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       try {
         deletionReceipt = await deleteCodexEntry(getCurrentProjectId(), id, {
           baseVersion: before.version,
+          collectLinks:
+            !!before && !useGlobalHistoryStore.getState().isReplaying,
         });
         if (deletionReceipt) stopHistoryLinking(authority.projectId, id);
         else if (isCurrentMutationAuthority(authority))
@@ -1522,7 +1541,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         if (isVersionConflictError(e)) {
           codexEditConflictHandler(id);
         } else {
-          toast.error(i18next.t("codex.store.deleteFailed"));
+          if (!notifyMissingDeleteSnapshot(e))
+            toast.error(i18next.t("codex.store.deleteFailed"));
           debugLog.error("CodexStore", "remove failed", errorDetail(e));
         }
         return false;
@@ -1549,8 +1569,10 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
             deletionReceipt.deletedStickiesUnreadable,
           );
         }
+        let linkReceiptId = deletionReceipt.linkSnapshot?.receiptId;
         captureCodexDeletion({
           projectId: captured.projectId,
+          linkSnapshot: deletionReceipt.linkSnapshot,
           entry: captured,
           categoryLabel: matchedType?.label ?? null,
           iconName: matchedType?.icon ?? null,
@@ -1583,15 +1605,22 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
                 notes: captured.notes ?? undefined,
                 sourceChatMessageId: captured.sourceChatMessageId ?? undefined,
               },
-              { writeContext: undoWrite.acquire() },
+              { writeContext: undoWrite.acquire(), linkReceiptId },
             );
             recordWrite(captured.id);
             // 作成が済んでから、保留中のゴミ箱の記録を外す。
             cancelPendingTrash(trashTempId);
             redoBaseVersion = restored.version;
             undoWrite.committed();
+            if (restored.__writeReceipt?.brokenLinks?.length) {
+              toast.warning(i18next.t("trashBin.restoredHiddenWarning"));
+            }
             await stickies.restore(captured.id);
             await get().loadEntries();
+            await afterLinkRestore(
+              captured.projectId,
+              restored.__writeReceipt ?? {},
+            );
           },
           async redo() {
             const finish = beginEntryExclusion(captured.id);
@@ -1603,8 +1632,10 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
                 {
                   baseVersion: redoBaseVersion,
                   writeContext: redoWrite.acquire(),
+                  collectLinks: true,
                 },
-              );
+              ).catch(rethrowDeleteError);
+              linkReceiptId = deleted?.linkSnapshot?.receiptId;
               recordDeletion(captured.id, authority, deleted);
               if (deleted?.deletedStickies) {
                 stickies.rememberDeleted(
@@ -1640,6 +1671,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     set({
       entries: [],
       completionTargets: [],
+      completionTargetsProjectId: null,
       types: [],
       searchQuery: "",
       filterType: null,

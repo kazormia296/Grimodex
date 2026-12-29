@@ -15,6 +15,7 @@ vi.mock("@/lib/tauri", () => ({ invoke: invokeMock }));
 import {
   LEGACY_EVIDENCE_SOURCE_TABLES,
   loadLegacyEvidence,
+  withoutTrashRestoreOnlyFields,
   type LegacyEvidenceQuerySource,
   type LegacyEvidenceScopedRow,
   type LegacyEvidenceSourceTable,
@@ -888,6 +889,83 @@ describe("legacy AI evidence collection", () => {
     expect(await exportTrash("not-json")).toEqual(baseline);
   });
 
+  it("復元用の欄を加えてもゴミ箱の監査記録は同じで、項目の別名を含む", async () => {
+    const body = JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "text",
+          text: "AI",
+          marks: [{ type: "authorship", attrs: { source: "ai" } }],
+        },
+      ],
+    });
+    const aliases = { aliases: '["別名"]', excludedAliases: '["除外"]' };
+    const rows = [
+      [
+        "scene",
+        { body, beats: "[]" },
+        {
+          ...aliases,
+          intent: "狙い",
+          chronicleStartTime: 12,
+          chronicleStartMinute: 30,
+          chronicleStartGranularity: "time",
+          chronicleEndTime: 13,
+          chronicleEndMinute: 40,
+          chronicleEndGranularity: "time",
+          chroniclePrecision: "approx",
+          chronicleUnreadable: true,
+          aliasesUnreadable: true,
+        },
+      ],
+      [
+        "codex-entry",
+        { body, ...aliases },
+        { tagsCache: '["タグ"]', sourceChatMessageId: "message" },
+      ],
+      [
+        "snippet",
+        { body, tags: '["タグ"]' },
+        { usageCount: 4, sourceChatMessageId: "message" },
+      ],
+    ] as const;
+    const exportTrash = async (withFields: boolean) => {
+      const collection = await loadLegacyEvidence("project-1", {
+        querySource: querySource({
+          trash_items: rows.map(([subKind, original, extra]) => ({
+            scopeProjectId: "project-1",
+            row: {
+              id: subKind,
+              kind: "structure-item",
+              subKind,
+              payload: JSON.stringify(
+                withFields ? { ...original, ...extra } : original,
+              ),
+            },
+          })),
+        }),
+        assertWorkspaceUnchanged: () => undefined,
+      });
+      return collection.artifacts.find((a) => a.sourceTable === "trash_items")!;
+    };
+    const baseline = await exportTrash(false);
+    expect(
+      artifactRows(baseline.jsonl).map((r) => JSON.parse(String(r.payload))),
+    ).toEqual(expect.arrayContaining(rows.map(([, original]) => original)));
+    expect(await exportTrash(true)).toEqual(baseline);
+  });
+
+  it("復元用の欄を除く処理は伏線の intent を保つ", () => {
+    const row = {
+      subKind: "foreshadow",
+      payload: JSON.stringify({ intent: "意図" }),
+    };
+    expect(
+      withoutTrashRestoreOnlyFields({ scopeProjectId: "project-1", row }).row,
+    ).toEqual(row);
+  });
+
   it("leaves the Editor stickies kept with a trashed item out of the export", async () => {
     const aiPm = JSON.stringify({
       type: "doc",
@@ -987,6 +1065,45 @@ describe("legacy AI evidence collection", () => {
     expect(artifact.limitations).toContain(
       "codex-phase-copies-are-removed-from-trash-rows",
     );
+  });
+
+  it("場面の控えから未配置ビートの読み取り状態を除いて書き出す", async () => {
+    const body = JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "text",
+          text: "AI",
+          marks: [{ type: "authorship", attrs: { source: "ai" } }],
+        },
+      ],
+    });
+    const collection = await loadLegacyEvidence("project-1", {
+      querySource: querySource({
+        trash_items: [
+          {
+            scopeProjectId: "project-1",
+            row: {
+              id: "scene-ai",
+              kind: "structure-item",
+              subKind: "scene",
+              payload: JSON.stringify({
+                body,
+                beats: "[]",
+                unplacedBeatsUnreadable: true,
+              }),
+            },
+          },
+        ],
+      }),
+      assertWorkspaceUnchanged: () => undefined,
+    });
+    const artifact = collection.artifacts.find(
+      (candidate) => candidate.sourceTable === "trash_items",
+    )!;
+    expect(artifactRows(artifact.jsonl).map((row) => row.payload)).toEqual([
+      JSON.stringify({ body, beats: "[]" }),
+    ]);
   });
 
   it("preserves model-visible content exactly while sanitizing legacy diagnostics", async () => {

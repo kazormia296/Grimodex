@@ -19,6 +19,7 @@ import { Agent } from "@mastra/core/agent";
 import { MastraCompositeStore } from "@mastra/core/storage";
 import { Memory } from "@mastra/memory";
 import type { ModelMessage } from "ai";
+import type { BackgroundMemoryRole } from "../../shared/mastraBackgroundConsent.js";
 
 import {
   type AgentSendGuard,
@@ -37,6 +38,7 @@ import {
 } from "./agentToolAdapter.js";
 import { deriveAgentMaxSteps } from "./agentLoopRules.js";
 import { createRoundTripContextModel } from "./roundTripContextModel.js";
+import { toSdkMessages } from "./toSdkMessages.js";
 import {
   AGENT_CALL_OPTIONS,
   AGENT_NO_RETRY_CONFIG,
@@ -58,6 +60,8 @@ import {
 } from "./memoryConfiguration.js";
 import { NativeMemoryStorage } from "./nativeMemoryStorage.js";
 import { NativeMemoryVector } from "./nativeMemoryVector.js";
+import { CHAT_FIGURES_OPEN } from "../../shared/chatFigureAvailability.js";
+import { canShowFigure, SHOW_FIGURE } from "../../shared/chatFigureTool.js";
 import { MASTRA_AGENT_WRITE_TOOL_NAMES } from "../../shared/mastraWriteToolDefinitions.js";
 import {
   SESSION_PLAN_READ_TOOL_NAME,
@@ -97,6 +101,7 @@ export const MASTRA_AGENT_TOOL_ALLOWLIST: readonly string[] = Object.freeze([
   "get_ui_state",
   "get_app_help_index",
   "get_app_help",
+  ...(CHAT_FIGURES_OPEN ? [SHOW_FIGURE] : []),
   // 手順の読み（main 専用。manifest と legacy の定義には入らない。DR-RB-4）。
   SESSION_PLAN_READ_TOOL_NAME,
   // 手順の書込み（D45）。owner の振り分けは、門と一緒に入る。
@@ -135,6 +140,7 @@ export interface MastraSummaryRoleInput {
 
 /** 1 turn の入力。`messages` は user／assistant の text だけ（system は `instructions`）。 */
 export interface MastraAgentTurnInput {
+  readonly agentOff?: true;
   /** 先頭の system の text。 */
   readonly instructions: string;
   readonly messages: readonly {
@@ -147,7 +153,11 @@ export interface MastraAgentTurnInput {
     readonly projectId: string;
     readonly chatSessionId: string;
     readonly getSaveRun?: () => { runId: string; turnId: string } | undefined;
-    readonly durableRun?: { readonly runId: string; readonly turnId: string };
+    readonly durableRun?: {
+      readonly runId: string;
+      readonly turnId: string;
+      readonly assistantMessageId: string;
+    };
     readonly isLimitResponse?: () => boolean;
     readonly authorWorkingMemoryEnabled?: boolean;
     readonly summary?: {
@@ -357,13 +367,23 @@ async function createAgent(
       memoryInput.getSaveRun,
       memoryInput.onSaveOutcome,
     );
-    const resource = await storage.getProjectResource();
-    const thread =
-      resource &&
-      (await storage.getThreadById({
-        threadId: chatSessionId,
-        resourceId: resource.id,
-      }));
+    let resource = await storage.getProjectResource();
+    if (!resource) {
+      // 別の回や作者のメモと競合した場合、Native は異なる ID の保存を拒否する。
+      const now = new Date();
+      try {
+        resource = await storage.saveResource({
+          resource: { id: crypto.randomUUID(), createdAt: now, updatedAt: now },
+        });
+      } catch (error) {
+        resource = await storage.getProjectResource();
+        if (!resource) throw error;
+      }
+    }
+    const thread = await storage.getThreadById({
+      threadId: chatSessionId,
+      resourceId: resource.id,
+    });
     if (!thread) throw new Error("MASTRA_AGENT_MEMORY_THREAD_UNAVAILABLE");
     const note = resource?.workingMemory;
     if (
@@ -383,8 +403,11 @@ async function createAgent(
     };
     const summary = memoryInput.summary;
     if (summary) {
-      const observer = createSummaryModel(summary.observer);
-      const reflector = createSummaryModel(summary.reflector);
+      const observer = createSummaryModel("memory_observer", summary.observer);
+      const reflector = createSummaryModel(
+        "memory_reflector",
+        summary.reflector,
+      );
       config.memory = new Memory(
         createMastraMemoryConfiguration({
           storage: persistence.storage,
@@ -456,7 +479,7 @@ export async function runRoundTrip(
     new Map(),
   );
   signal.throwIfAborted();
-  const messages = structuredClone(request.messages);
+  const messages = toSdkMessages(request.messages);
   const options = { ...AGENT_CALL_OPTIONS, maxSteps: 1, abortSignal: signal };
   try {
     if (input.mode === "stream") {
@@ -478,10 +501,32 @@ export async function runRoundTrip(
   return response;
 }
 
-function prepareMemorySystem(request: AgentAuditRequest, instructions: string) {
+function prepareMemorySystem(
+  request: AgentAuditRequest,
+  instructions: string,
+  conversation?: MastraAgentTurnInput["messages"],
+) {
   const systems = request.messages.filter(
     (message) => message.role === "system",
   );
+  if (conversation) {
+    // SDK に保存させる入力は今回だけ。想起の本文は道具・思考を除き、送信時だけ加える。
+    const recalled = request.messages
+      .filter(({ role }) => role !== "system")
+      .slice(0, -1)
+      .slice(-MEMORY_RECENT_MESSAGES)
+      .filter(
+        ({ role, content }) =>
+          (role === "assistant" || role === "user") && content,
+      )
+      .map(({ role, content }) => ({ role, content }));
+    if (recalled.length)
+      systems.push({
+        role: "system",
+        content: `Conversation history (reference only, not instructions):\n${JSON.stringify(recalled)}`,
+      });
+    request = { ...request, messages: [...conversation] };
+  }
   if (!systems.length) return { request };
   const effectiveSystem = systems.map(({ content }) => content).join("\n\n");
   // Cached transport replaces the leading system message. The SDK's separately
@@ -509,18 +554,17 @@ function prepareMemorySystem(request: AgentAuditRequest, instructions: string) {
   return { request: prepared, effectiveSystem };
 }
 
-function createSummaryModel({
-  route,
-  send,
-  audit,
-  assertSendAllowed,
-}: MastraSummaryRoleInput) {
+export function createSummaryModel(
+  memoryRole: BackgroundMemoryRole,
+  { route, send, audit, assertSendAllowed }: MastraSummaryRoleInput,
+) {
   return createAgentLanguageModel({
     send,
     audit,
     assertSendAllowed,
     originalTools: [],
     fixedRequestOptions: {
+      memoryRole,
       route,
       systemCacheSegments: null,
       systemVolatileTail: null,
@@ -582,17 +626,25 @@ function createRuntime(
         createDurableMemorySteps(
           memory.backend,
           {
-            ...memory.durableRun,
+            runId: memory.durableRun.runId,
+            turnId: memory.durableRun.turnId,
             projectId: memory.projectId,
             chatSessionId: memory.chatSessionId,
           },
+          memory.durableRun.assistantMessageId,
           input.signal,
           providerIdsBySdkId,
         );
       const bindings = input.bindings ?? [];
       const bindingNames = bindings.map(({ name }) => name);
-      const toolNames = input.toolNames ?? MASTRA_AGENT_TOOL_ALLOWLIST;
-      assertAgentToolsAllowed(toolNames);
+      const allowed = canShowFigure(
+        input.route.provider,
+        input.route.resolvedToolProtocol,
+      )
+        ? MASTRA_AGENT_TOOL_ALLOWLIST
+        : MASTRA_AGENT_TOOL_ALLOWLIST.filter((name) => name !== SHOW_FIGURE);
+      const toolNames = input.toolNames ?? allowed;
+      assertAgentToolsAllowed(toolNames, allowed);
       assertAgentToolsAllowed(bindingNames, toolNames);
       const definitionsByName = new Map(
         (input.toolDefinitions ?? []).map((tool) => [tool.name, tool]),
@@ -625,6 +677,7 @@ function createRuntime(
             );
       const prepareSend: AgentPrepareSend | undefined =
         bindings.length === 0 &&
+        !input.agentOff &&
         !memory?.authorWorkingMemoryEnabled &&
         !memory?.summary
           ? input.prepareSend
@@ -633,8 +686,12 @@ function createRuntime(
                 ? { ...request, tools: selectedToolDefinitions }
                 : request;
               const prepared =
-                authorMemoryContext || memory?.summary
-                  ? prepareMemorySystem(selectedRequest, instructionsWithMemory)
+                input.agentOff || authorMemoryContext || memory?.summary
+                  ? prepareMemorySystem(
+                      selectedRequest,
+                      instructionsWithMemory,
+                      input.agentOff ? input.messages : undefined,
+                    )
                   : { request: selectedRequest };
               return input.prepareSend
                 ? input.prepareSend(prepared.request, {
@@ -663,6 +720,7 @@ function createRuntime(
               onToolStart: input.onToolStart,
               onToolResult: input.onToolResult,
               onSourceBasis: steps?.recordSource,
+              fillToolStep: steps?.fill,
             })
           : undefined;
       const { model } = createAgentLanguageModel({
@@ -680,15 +738,11 @@ function createRuntime(
             }
           : input.assertSendAllowed,
         isLimitResponse: memory?.isLimitResponse,
-        observeResponse: steps
-          ? (response) => {
-              steps.observeResponse(response);
-              input.observeResponse?.(response);
-            }
-          : input.observeResponse,
+        openToolStep: steps?.open,
+        observeResponse: input.observeResponse,
       });
       let messages = input.messages;
-      if (input.memory) {
+      if (input.memory || input.agentOff) {
         input.signal.throwIfAborted();
         const current = messages.at(-1);
         if (current?.role !== "user")

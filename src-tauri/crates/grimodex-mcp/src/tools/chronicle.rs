@@ -846,33 +846,112 @@ pub struct UpdateEventParams {
     pub event_id: String,
     /// Required aggregate OCC token returned by create/list/detail/the previous write.
     pub base_version: i64,
-    pub title: Option<String>,
-    pub note: Option<String>,
-    pub kind: Option<String>,
-    pub primary_codex_id: Option<String>,
-    pub location_codex_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_string"
+    )]
+    #[schemars(with = "Option<String>")]
+    pub title: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_string"
+    )]
+    #[schemars(with = "Option<String>")]
+    pub note: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_string"
+    )]
+    #[schemars(with = "Option<String>")]
+    pub kind: Option<Option<String>>,
+    /// Omit to leave unchanged or pass an empty string to clear. Author-entered values are kept on all-projects connections and can be cleared on write-enabled connections pinned to one project; explicit locks always hold.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_string"
+    )]
+    #[schemars(with = "Option<String>")]
+    pub primary_codex_id: Option<Option<String>>,
+    /// Omit to leave unchanged or pass an empty string to clear. Author-entered values are kept on all-projects connections and can be cleared on write-enabled connections pinned to one project; explicit locks always hold.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_string"
+    )]
+    #[schemars(with = "Option<String>")]
+    pub location_codex_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_nullable_i64")]
     #[schemars(with = "Option<i64>")]
     pub start_time: Option<Option<i64>>,
-    pub end_time: Option<i64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_i64"
+    )]
+    #[schemars(with = "Option<i64>")]
+    pub end_time: Option<Option<i64>>,
     /// Start time of day in minutes (0-1439, 24h clock).
-    pub start_minute: Option<i64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_i64"
+    )]
+    #[schemars(with = "Option<i64>")]
+    pub start_minute: Option<Option<i64>>,
     /// End time of day in minutes (0-1439, 24h clock).
-    pub end_minute: Option<i64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_i64"
+    )]
+    #[schemars(with = "Option<i64>")]
+    pub end_minute: Option<Option<i64>>,
     /// Start date precision: 'season'|'year'|'month'|'day'|'time'; 'none' is not allowed.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_string"
+    )]
     #[schemars(with = "Option<StartGranularitySchema>")]
-    pub start_granularity: Option<String>,
+    pub start_granularity: Option<Option<String>>,
     /// End date precision: 'none'|'season'|'year'|'month'|'day'|'time'.
-    pub end_granularity: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_string"
+    )]
+    #[schemars(with = "Option<String>")]
+    pub end_granularity: Option<Option<String>>,
     /// Optional date confidence: exact, approx, or unknown.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_string"
+    )]
     #[schemars(with = "Option<PrecisionSchema>")]
-    pub precision: Option<String>,
+    pub precision: Option<Option<String>>,
     /// Deprecated: `true` is rejected; `false` is ignored.
     #[serde(default)]
     #[schemars(skip)]
     pub secret: Option<bool>,
     /// Optional scene ID to save as the event's disclosure scene. Omit to leave unchanged or pass an empty string to clear.
-    pub reveal_scene_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_string"
+    )]
+    #[schemars(with = "Option<String>")]
+    pub reveal_scene_id: Option<Option<String>>,
+}
+
+fn deserialize_nullable_string<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 fn deserialize_nullable_i64<'de, D>(deserializer: D) -> Result<Option<Option<i64>>, D::Error>
@@ -880,6 +959,22 @@ where
     D: serde::Deserializer<'de>,
 {
     Option::<i64>::deserialize(deserializer).map(Some)
+}
+
+fn event_update_field<T>(
+    field: &str,
+    value: Option<Option<T>>,
+    expected: &str,
+) -> Result<Option<T>, ErrorData> {
+    match value {
+        Some(None) => Err(ErrorData::invalid_params(
+            format!(
+                "invalid args `{field}` for command `agent_event_update`: expected a {expected}"
+            ),
+            None,
+        )),
+        _ => Ok(value.flatten()),
+    }
 }
 
 pub async fn update_event(
@@ -898,22 +993,36 @@ pub async fn update_event(
             None,
         ));
     }
-    if params.start_granularity.as_deref() == Some("none") {
+    let title = event_update_field("title", params.title, "string")?;
+    let note = event_update_field("note", params.note, "string")?;
+    let kind = event_update_field("kind", params.kind, "string")?;
+    let primary_codex_id =
+        event_update_field("primary_codex_id", params.primary_codex_id, "string")?;
+    let location_codex_id =
+        event_update_field("location_codex_id", params.location_codex_id, "string")?;
+    let end_time = event_update_field("end_time", params.end_time, "number")?;
+    let start_minute = event_update_field("start_minute", params.start_minute, "number")?;
+    let end_minute = event_update_field("end_minute", params.end_minute, "number")?;
+    let start_granularity =
+        event_update_field("start_granularity", params.start_granularity, "string")?;
+    let end_granularity = event_update_field("end_granularity", params.end_granularity, "string")?;
+    let precision = event_update_field("precision", params.precision, "string")?;
+    let reveal_scene_id = event_update_field("reveal_scene_id", params.reveal_scene_id, "string")?;
+    if start_granularity.as_deref() == Some("none") {
         return Err(ErrorData::invalid_params(
             CHRONICLE_EVENT_DATE_REQUIRED,
             None,
         ));
     }
-    let precision = match params.precision.as_deref() {
-        Some(value) if valid_precision(value) => Some(value.to_string()),
-        Some(_) => {
-            return Err(ErrorData::invalid_params(
-                "precision must be one of: exact, approx, unknown",
-                None,
-            ));
-        }
-        None => None,
-    };
+    if precision
+        .as_deref()
+        .is_some_and(|value| !valid_precision(value))
+    {
+        return Err(ErrorData::invalid_params(
+            "precision must be one of: exact, approx, unknown",
+            None,
+        ));
+    }
     ensure_write_allowed(server)?;
     let event_id = params.event_id.trim().to_string();
     if event_id.is_empty() {
@@ -922,7 +1031,7 @@ pub async fn update_event(
             None,
         ));
     }
-    if let Some(k) = params.kind.as_deref() {
+    if let Some(k) = kind.as_deref() {
         if !valid_kind(k) {
             return Err(ErrorData::invalid_params(
                 "invalid kind (expected generic|birth|death)",
@@ -930,14 +1039,12 @@ pub async fn update_event(
             ));
         }
     }
-    let title = params
-        .title
+    let title = title
         .as_deref()
         .map(crate::sanitize::sanitize_name)
         .transpose()
         .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
-    let note = params
-        .note
+    let note = note
         .as_deref()
         .map(crate::sanitize::sanitize_freetext)
         .transpose()
@@ -963,19 +1070,19 @@ pub async fn update_event(
             note,
             detail: None,
             ordinal: None,
-            primary_codex_id: params.primary_codex_id,
+            primary_codex_id,
             lane_group: None,
-            location_codex_id: params.location_codex_id,
+            location_codex_id,
             start_time: params.start_time.flatten(),
-            end_time: params.end_time,
-            start_minute: params.start_minute,
-            end_minute: params.end_minute,
-            start_granularity: params.start_granularity,
-            end_granularity: params.end_granularity,
+            end_time,
+            start_minute,
+            end_minute,
+            start_granularity,
+            end_granularity,
             precision,
-            kind: params.kind,
+            kind,
             secret: None,
-            reveal_scene_id: params.reveal_scene_id,
+            reveal_scene_id,
             author_reveal_scene_id: None,
             human_approval: None,
         },
@@ -1492,7 +1599,7 @@ mod tests {
                     request_id: request_id(),
                     event_id: event_id.to_string(),
                     base_version: 0,
-                    title: Some("invalid".into()),
+                    title: Some(Some("invalid".into())),
                     note: None,
                     kind: None,
                     primary_codex_id: None,
@@ -1643,6 +1750,70 @@ mod tests {
     }
 
     #[test]
+    fn event_update_nullable_fields_schema_is_unchanged() {
+        use serde_json::json;
+
+        let schema = serde_json::to_value(schemars::schema_for!(UpdateEventParams)).unwrap();
+        assert_eq!(
+            schema["required"],
+            json!(["request_id", "event_id", "base_version"])
+        );
+        let reference = json!({
+            "description": "Omit to leave unchanged or pass an empty string to clear. Author-entered values are kept on all-projects connections and can be cleared on write-enabled connections pinned to one project; explicit locks always hold.",
+            "type": ["string", "null"]
+        });
+        let expected = json!({
+            "title": {"type": ["string", "null"]},
+            "note": {"type": ["string", "null"]},
+            "kind": {"type": ["string", "null"]},
+            "primary_codex_id": reference,
+            "location_codex_id": reference,
+            "start_time": {"type": ["integer", "null"], "format": "int64", "default": null},
+            "end_time": {"type": ["integer", "null"], "format": "int64"},
+            "start_minute": {
+                "description": "Start time of day in minutes (0-1439, 24h clock).",
+                "type": ["integer", "null"], "format": "int64"
+            },
+            "end_minute": {
+                "description": "End time of day in minutes (0-1439, 24h clock).",
+                "type": ["integer", "null"], "format": "int64"
+            },
+            "start_granularity": {
+                "description": "Start date precision: 'season'|'year'|'month'|'day'|'time'; 'none' is not allowed.",
+                "anyOf": [{"$ref": "#/$defs/StartGranularitySchema"}, {"type": "null"}]
+            },
+            "end_granularity": {
+                "description": "End date precision: 'none'|'season'|'year'|'month'|'day'|'time'.",
+                "type": ["string", "null"]
+            },
+            "precision": {
+                "description": "Optional date confidence: exact, approx, or unknown.",
+                "anyOf": [{"$ref": "#/$defs/PrecisionSchema"}, {"type": "null"}]
+            },
+            "reveal_scene_id": {
+                "description": "Optional scene ID to save as the event's disclosure scene. Omit to leave unchanged or pass an empty string to clear.",
+                "type": ["string", "null"]
+            }
+        });
+        for (field, value) in expected.as_object().unwrap() {
+            assert_eq!(&schema["properties"][field], value, "{field}");
+        }
+    }
+
+    #[test]
+    fn event_update_schema_describes_clearing_refs() {
+        let schema = serde_json::to_value(schemars::schema_for!(UpdateEventParams)).unwrap();
+        let expected = "Omit to leave unchanged or pass an empty string to clear. Author-entered values are kept on all-projects connections and can be cleared on write-enabled connections pinned to one project; explicit locks always hold.";
+        for field in ["primary_codex_id", "location_codex_id"] {
+            let description = schema["properties"][field]["description"].as_str();
+            assert!(
+                description.is_some_and(|text| text.contains(expected)),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
     fn update_event_distinguishes_omitted_start_time_from_null() {
         let omitted: UpdateEventParams = serde_json::from_value(serde_json::json!({
             "request_id": "update-omitted",
@@ -1659,6 +1830,124 @@ mod tests {
         }))
         .expect("explicit null is preserved for validation");
         assert_eq!(cleared.start_time, Some(None));
+    }
+
+    async fn assert_null_update_rejected(field: &str, expected: &str, with_change: bool) {
+        use serde_json::json;
+
+        let server = make_server(false);
+        seed_codex(&server, "p1", "hero");
+        seed_codex(&server, "p1", "place");
+        seed_scene(&server, "p1", "scene");
+        let created = create_event(
+            &server,
+            serde_json::from_value(json!({
+                "request_id": "create", "title": "Before", "note": "Note", "kind": "generic",
+                "primary_codex_id": "hero", "location_codex_id": "place",
+                "start_time": 1, "end_time": 2, "start_minute": 60, "end_minute": 120,
+                "start_granularity": "time", "end_granularity": "time",
+                "precision": "exact", "reveal_scene_id": "scene"
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let event = result_json(&created);
+        let detail = || {
+            get_event_detail(
+                &server,
+                GetEventDetailParams {
+                    event_id: event["id"].as_str().unwrap().into(),
+                    scene_id: None,
+                },
+            )
+        };
+        let before = result_json(&detail().await.unwrap());
+        let counts = event_write_counts(&server);
+        let mut input = json!({
+            "request_id": "update", "event_id": event["id"], "base_version": event["version"],
+            (field): null
+        });
+        if with_change {
+            input[if field == "title" { "note" } else { "title" }] = json!("Changed");
+        }
+        let error = update_event(&server, serde_json::from_value(input).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert_eq!(
+            error.message,
+            format!(
+                "invalid args `{field}` for command `agent_event_update`: expected a {expected}"
+            )
+        );
+        assert_eq!(result_json(&detail().await.unwrap()), before);
+        assert_eq!(event_write_counts(&server), counts);
+    }
+
+    #[tokio::test]
+    async fn update_event_rejects_null_title() {
+        assert_null_update_rejected("title", "string", true).await;
+    }
+
+    #[tokio::test]
+    async fn update_event_rejects_null_note() {
+        assert_null_update_rejected("note", "string", true).await;
+    }
+
+    #[tokio::test]
+    async fn update_event_rejects_null_kind() {
+        assert_null_update_rejected("kind", "string", true).await;
+    }
+
+    #[tokio::test]
+    async fn update_event_rejects_null_primary_codex_id() {
+        assert_null_update_rejected("primary_codex_id", "string", true).await;
+    }
+
+    #[tokio::test]
+    async fn update_event_rejects_null_location_codex_id() {
+        assert_null_update_rejected("location_codex_id", "string", true).await;
+    }
+
+    #[tokio::test]
+    async fn update_event_rejects_null_end_time() {
+        assert_null_update_rejected("end_time", "number", true).await;
+    }
+
+    #[tokio::test]
+    async fn update_event_rejects_null_start_minute() {
+        assert_null_update_rejected("start_minute", "number", true).await;
+    }
+
+    #[tokio::test]
+    async fn update_event_rejects_null_end_minute() {
+        assert_null_update_rejected("end_minute", "number", true).await;
+    }
+
+    #[tokio::test]
+    async fn update_event_rejects_null_start_granularity() {
+        assert_null_update_rejected("start_granularity", "string", true).await;
+    }
+
+    #[tokio::test]
+    async fn update_event_rejects_null_end_granularity() {
+        assert_null_update_rejected("end_granularity", "string", true).await;
+    }
+
+    #[tokio::test]
+    async fn update_event_rejects_null_precision() {
+        assert_null_update_rejected("precision", "string", true).await;
+    }
+
+    #[tokio::test]
+    async fn update_event_rejects_null_reveal_scene_id() {
+        assert_null_update_rejected("reveal_scene_id", "string", true).await;
+    }
+
+    #[tokio::test]
+    async fn update_event_rejects_null_only_patch() {
+        assert_null_update_rejected("note", "string", false).await;
     }
 
     #[tokio::test]
@@ -1721,7 +2010,7 @@ mod tests {
         let error = update_event(
             &server,
             UpdateEventParams {
-                start_granularity: Some("none".into()),
+                start_granularity: Some(Some("none".into())),
                 ..update(None)
             },
         )
@@ -1852,7 +2141,7 @@ mod tests {
                 request_id: uuid::Uuid::new_v4().to_string(),
                 event_id: "secret-rejected".into(),
                 base_version: 0,
-                title: Some("Rejected update".into()),
+                title: Some(Some("Rejected update".into())),
                 note: None,
                 kind: None,
                 primary_codex_id: None,
@@ -1906,12 +2195,12 @@ mod tests {
                 request_id: uuid::Uuid::new_v4().to_string(),
                 event_id: "secret-false".into(),
                 base_version: 0,
-                title: Some("After".into()),
+                title: Some(Some("After".into())),
                 note: None,
                 kind: None,
                 primary_codex_id: None,
                 location_codex_id: None,
-                precision: Some("approx".into()),
+                precision: Some(Some("approx".into())),
                 start_time: None,
                 end_time: None,
                 start_minute: None,
@@ -2039,7 +2328,7 @@ mod tests {
                 request_id: uuid::Uuid::new_v4().to_string(),
                 event_id: "sec".into(),
                 base_version: 0,
-                title: Some("Updated secret event".into()),
+                title: Some(Some("Updated secret event".into())),
                 note: None,
                 kind: None,
                 primary_codex_id: None,
@@ -2770,9 +3059,9 @@ mod tests {
                 precision: None,
                 start_time: Some(Some(5)),
                 end_time: None,
-                start_minute: Some(720),
+                start_minute: Some(Some(720)),
                 end_minute: None,
-                start_granularity: Some("month".to_string()),
+                start_granularity: Some(Some("month".to_string())),
                 end_granularity: None,
                 secret: None,
                 reveal_scene_id: None,
@@ -2811,6 +3100,82 @@ mod tests {
             assert_eq!(snapshot["eventData"]["detail"], "rich-detail");
             assert_eq!(snapshot["eventData"]["laneGroup"], "lane-a");
         }
+    }
+
+    #[tokio::test]
+    async fn update_event_pinned_clears_ai_owned_primary_and_location() {
+        let server = make_server(false);
+        seed_event(&server, "p1", "e1", "Event", "a0");
+        seed_codex(&server, "p1", "hero");
+        seed_codex(&server, "p1", "place");
+        server
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "UPDATE events SET primary_codex_id = 'hero', location_codex_id = 'place',
+                     start_time = 5, start_granularity = 'day' WHERE id = 'e1';",
+            )
+            .unwrap();
+
+        update_event(
+            &server,
+            serde_json::from_value(serde_json::json!({
+                "request_id": "clear-refs", "event_id": "e1", "base_version": 0,
+                "primary_codex_id": "", "location_codex_id": "",
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            scalar(
+                &server,
+                "SELECT primary_codex_id IS NULL AND location_codex_id IS NULL
+                 FROM events WHERE id = ?1",
+                "e1"
+            ),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn update_event_pinned_can_clear_author_primary() {
+        use serde_json::json;
+
+        let server = make_server(false);
+        seed_event(&server, "p1", "author", "Event", "a0");
+        seed_codex(&server, "p1", "hero");
+        server
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "UPDATE events SET primary_codex_id = 'hero', start_time = 5,
+                     start_granularity = 'day' WHERE id = 'author';
+                 UPDATE narrative_field_authority SET owner_kind = 'human'
+                   WHERE entity_id = 'author' AND field_path = '/primaryCodexId';",
+            )
+            .unwrap();
+
+        update_event(
+            &server,
+            serde_json::from_value(json!({
+                "request_id": "clear-primary", "event_id": "author", "base_version": 0,
+                "primary_codex_id": "",
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            scalar(
+                &server,
+                "SELECT primary_codex_id IS NULL FROM events WHERE id = ?1",
+                "author"
+            ),
+            1
+        );
     }
 
     #[tokio::test]
@@ -3197,7 +3562,7 @@ mod tests {
             request_id: uuid::Uuid::new_v4().to_string(),
             event_id: "e1".to_string(),
             base_version,
-            title: Some(title.to_string()),
+            title: Some(Some(title.to_string())),
             note: None,
             kind: None,
             primary_codex_id: None,
@@ -3306,7 +3671,7 @@ mod tests {
                 request_id: uuid::Uuid::new_v4().to_string(),
                 event_id: "e1".to_string(),
                 base_version: 0,
-                title: Some("Fresh".to_string()),
+                title: Some(Some("Fresh".to_string())),
                 note: None,
                 kind: None,
                 primary_codex_id: None,
@@ -3778,8 +4143,8 @@ mod tests {
             title: None,
             note: None,
             kind: None,
-            primary_codex_id: primary_codex_id.map(str::to_string),
-            location_codex_id: location_codex_id.map(str::to_string),
+            primary_codex_id: primary_codex_id.map(|id| Some(id.to_string())),
+            location_codex_id: location_codex_id.map(|id| Some(id.to_string())),
             precision: None,
                 start_time: None,
             end_time: None,
@@ -3788,7 +4153,7 @@ mod tests {
             start_granularity: None,
             end_granularity: None,
             secret: None,
-            reveal_scene_id: reveal_scene_id.map(str::to_string),
+            reveal_scene_id: reveal_scene_id.map(|id| Some(id.to_string())),
         };
 
         assert!(
@@ -3849,7 +4214,7 @@ mod tests {
             title: None,
             note: None,
             kind: None,
-            primary_codex_id: Some("replacement-codex".to_string()),
+            primary_codex_id: Some(Some("replacement-codex".to_string())),
             location_codex_id: None,
             precision: None,
                 start_time: None,
@@ -4738,8 +5103,8 @@ mod tests {
             title: None,
             note: None,
             kind: None,
-            primary_codex_id: (field == "primary").then(|| codex_id.to_string()),
-            location_codex_id: (field == "location").then(|| codex_id.to_string()),
+            primary_codex_id: (field == "primary").then(|| Some(codex_id.to_string())),
+            location_codex_id: (field == "location").then(|| Some(codex_id.to_string())),
             start_time: None,
             end_time: None,
             start_minute: None,

@@ -104,12 +104,16 @@ fn restores_stickies_for_scene_codex_base_and_snippet() {
 fn codex_delete_付箋の控えを復元する() -> anyhow::Result<()> {
     let db = test_db();
     for (item, extra, expected) in [
-        ("legacy", json!({}), vec![]),
-        ("future", json!({ "futureField": true }), vec![]),
+        ("legacy", json!({}), vec!["linksNotSaved"]),
+        (
+            "future",
+            json!({ "futureField": true }),
+            vec!["linksNotSaved"],
+        ),
         (
             "partial",
             json!({ "stickiesUnreadable": true }),
-            vec!["stickies"],
+            vec!["stickies", "linksNotSaved"],
         ),
     ] {
         let mut payload = extra;
@@ -128,7 +132,7 @@ fn codex_delete_付箋の控えを復元する() -> anyhow::Result<()> {
 }
 
 #[test]
-fn skips_bad_elements_and_records_one_broken_link_across_replay() {
+fn skips_bad_elements_and_records_each_broken_link_across_replay() {
     let db = test_db();
     let item_id = "trash-mixed";
     let mut wrong_type = sticky_fields();
@@ -152,7 +156,15 @@ fn skips_bad_elements_and_records_one_broken_link_across_replay() {
     .expect("capture mixed stickies");
 
     let restored = restore(&db, restore_request(item_id)).expect("restore mixed stickies");
-    assert_eq!(restored.broken_links, vec!["stickies".to_string()]);
+    let marks = [
+        "stickies",
+        "stickies",
+        "stickies",
+        "stickies",
+        "stickies",
+        "linksNotSaved",
+    ];
+    assert_eq!(restored.broken_links, marks);
     let key = "tree:database:restored-scene%3Atrash-mixed";
     let before_replay = list_stickies(&db, key);
     assert_eq!(before_replay.len(), 1);
@@ -175,7 +187,7 @@ fn skips_bad_elements_and_records_one_broken_link_across_replay() {
             "itemId": item_id,
             "subKind": "scene",
             "newId": "restored-scene:trash-mixed",
-            "brokenLinks": ["stickies"]
+            "brokenLinks": marks
         })
     );
 

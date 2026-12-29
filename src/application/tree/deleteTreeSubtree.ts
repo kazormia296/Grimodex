@@ -3,6 +3,10 @@ import { toast } from "sonner";
 import type { HistoryCommand } from "@/store/globalHistoryStore";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import type { TreeNodeRestoreSnapshot } from "@/features/tree/api";
+import {
+  SCENE_RESTORE_KEYS,
+  type SceneRestoreFields,
+} from "@/features/trash-bin/types";
 import { debugLog, rootCause } from "@/lib/debugLog";
 import { planRestoreSortOrders } from "./restoreSortOrders";
 
@@ -34,6 +38,8 @@ interface TrashCapture {
   node: TreeNodeData;
   content: string;
   beats: string;
+  sceneFields?: SceneRestoreFields;
+  unplacedBeatsUnreadable: boolean;
   folderHintName: string | null;
   tempId: string;
 }
@@ -77,6 +83,8 @@ export interface DeleteTreeSubtreePorts {
   /** Whether the Redo stack holds steps after this one. */
   hasLaterRedoSteps(command: HistoryCommand): boolean;
   closeTabs(id: string): void;
+  afterRestore?(): Promise<void>;
+  hasLinkSnapshot?(nodeId: string): boolean;
   captureTrash(input: TrashCapture): void;
   /**
    * Cancel a delayed Trash capture. Returns true when the capture was still
@@ -102,12 +110,12 @@ export type TreeRestoredFields = Partial<
   Pick<
     TreeNodeData,
     | "version"
+    | "sortOrder"
     | "updatedAt"
     | "povCharacterId"
     | "locationId"
     | "sourceUri"
     | "sourceMtime"
-    | "sortOrder"
   >
 >;
 
@@ -201,6 +209,7 @@ async function deleteTreeSubtreeWithAuthority(
   const trackHistory = !ports.isReplaying();
   const contentSnapshots: Record<string, string> = {};
   const restoreSnapshots: Record<string, TreeNodeRestoreSnapshot> = {};
+  const unreadableSnapshots = new Set<string>();
 
   // Read what an Undo must put back. A failed read keeps the older snapshot
   // (the redo path) or, on the first delete, falls back to the create fields.
@@ -225,7 +234,12 @@ async function deleteTreeSubtreeWithAuthority(
           );
         }
       }
-      if (snapshot) restoreSnapshots[node.id] = snapshot;
+      if (snapshot) {
+        restoreSnapshots[node.id] = snapshot;
+        unreadableSnapshots.delete(node.id);
+      } else if (ports.loadRestoreSnapshot) {
+        unreadableSnapshots.add(node.id);
+      }
       if (node.nodeType !== "scene") continue;
       if (snapshot) {
         contentSnapshots[node.id] = snapshot.content;
@@ -270,17 +284,43 @@ async function deleteTreeSubtreeWithAuthority(
   const trashTempIds = new Map<string, string>();
   const trashCaptures = new Map<string, Omit<TrashCapture, "tempId">>();
   function trashContent(nodeId: string) {
+    const snapshot = restoreSnapshots[nodeId];
+    const state = snapshot?.restoreState;
+    const beats = state?.unplacedBeatsDoc;
+    const unplacedBeatsUnreadable = beats == null;
+    if (unplacedBeatsUnreadable) {
+      debugLog.warn("tree", "unplaced beats unreadable", nodeId);
+    }
+    let sceneFields: SceneRestoreFields | undefined;
+    if (unreadableSnapshots.has(nodeId)) {
+      sceneFields = { chronicleUnreadable: true, aliasesUnreadable: true };
+      if (state?.intent !== undefined) sceneFields.intent = state.intent;
+    } else if (state) {
+      sceneFields = Object.fromEntries(
+        SCENE_RESTORE_KEYS.filter((key) => state[key] !== undefined).map(
+          (key) => [key, state[key]],
+        ),
+      );
+      if (snapshot.chronicleUnreadable) sceneFields.chronicleUnreadable = true;
+    }
     return {
       content: contentSnapshots[nodeId] ?? "",
-      beats: restoreSnapshots[nodeId]?.restoreState.unplacedBeatsDoc ?? "[]",
+      beats: beats ?? "[]",
+      sceneFields,
+      unplacedBeatsUnreadable,
     };
+  }
+  const outOfTrash = new Set<string>();
+  function enqueueCapture(capture: Omit<TrashCapture, "tempId">) {
+    const tempId = ports.makeTrashTempId(capture.node);
+    trashTempIds.set(capture.node.id, tempId);
+    outOfTrash.delete(capture.node.id);
+    ports.captureTrash({ ...capture, tempId });
   }
   if (trackHistory) {
     for (const node of deletedNodes) {
       if (!successfullyDeleted.has(node.id) || node.nodeType !== "scene")
         continue;
-      const tempId = ports.makeTrashTempId(node);
-      trashTempIds.set(node.id, tempId);
       const capture = {
         projectId: node.projectId,
         node,
@@ -292,7 +332,7 @@ async function deleteTreeSubtreeWithAuthority(
           null,
       };
       trashCaptures.set(node.id, capture);
-      ports.captureTrash({ ...capture, tempId });
+      enqueueCapture(capture);
     }
   }
 
@@ -302,8 +342,6 @@ async function deleteTreeSubtreeWithAuthority(
   // The nodes an Undo puts back into the store. A Redo refreshes them, so an
   // edit made between the Undo and the Redo is not lost by the next Undo.
   let undoNodes: TreeNodeData[] = deletedNodes;
-  // Scenes whose delayed Trash capture an Undo cancelled in time.
-  const outOfTrash = new Set<string>();
   // Put the restored nodes into the store. A complete Undo shows the active
   // Scene it started from; one that stopped half way shows only what came
   // back and leaves the active Scene alone unless that Scene is among them.
@@ -342,15 +380,15 @@ async function deleteTreeSubtreeWithAuthority(
       const navigationAuthority = ports.tryAcquireNavigationAuthority();
       if (!navigationAuthority) return;
       try {
-        // The delayed Trash captures are cancelled up front, so a scene this
-        // Undo restores is not also written to the Trash. A scene whose
-        // capture was cancelled is in neither the Trash nor the database
-        // until it is restored (it stays so through a Redo, which does not
-        // capture again): if an Undo stops half way, those that were not
-        // restored are given back (below) instead of being lost.
-        for (const [nodeId, tempId] of trashTempIds) {
-          if (outOfTrash.has(nodeId)) continue;
-          if (ports.cancelTrash(tempId) === true) outOfTrash.add(nodeId);
+        // 受け取り ID は一つの記録にだけ結べるため、復元の確定まで元の保留を使う。
+        function cancelCapture(nodeId: string) {
+          const tempId = trashTempIds.get(nodeId);
+          if (tempId && !outOfTrash.has(nodeId) && ports.cancelTrash(tempId)) {
+            outOfTrash.add(nodeId);
+          }
+        }
+        for (const nodeId of trashTempIds.keys()) {
+          if (!ports.hasLinkSnapshot?.(nodeId)) cancelCapture(nodeId);
         }
         try {
           // 再試行でも、まだ戻していない項目を今の兄弟に合わせて計画する。
@@ -386,6 +424,7 @@ async function deleteTreeSubtreeWithAuthority(
             }
             if (fields) restoredFields.set(node.id, fields);
             restoredIds.add(node.id);
+            if (ports.hasLinkSnapshot?.(node.id)) cancelCapture(node.id);
           }
         } catch (error) {
           // The database holds the nodes restored so far: show them, and put
@@ -394,17 +433,14 @@ async function deleteTreeSubtreeWithAuthority(
           for (const nodeId of [...outOfTrash]) {
             if (restoredIds.has(nodeId)) continue;
             const capture = trashCaptures.get(nodeId);
-            if (!capture) continue;
-            const tempId = ports.makeTrashTempId(capture.node);
-            trashTempIds.set(nodeId, tempId);
-            outOfTrash.delete(nodeId);
-            ports.captureTrash({ ...capture, tempId });
+            if (capture) enqueueCapture(capture);
           }
           throw error;
         }
         reflectRestored(true);
       } finally {
         navigationAuthority.release();
+        await ports.afterRestore?.();
       }
     },
     async redo() {
@@ -453,16 +489,6 @@ async function deleteTreeSubtreeWithAuthority(
           id,
         );
         await captureSnapshots(refreshed, true);
-        // 取り消しの途中で積み直す控えにも、やり直し時点の本文と未配置ビートを使う。
-        for (const node of refreshed) {
-          const capture = trashCaptures.get(node.id);
-          if (!capture) continue;
-          trashCaptures.set(node.id, {
-            ...capture,
-            node,
-            ...trashContent(node.id),
-          });
-        }
         try {
           await ports.deletePersisted(id);
           orderBefore = current;
@@ -476,6 +502,14 @@ async function deleteTreeSubtreeWithAuthority(
             );
           }
           throw error;
+        }
+        // やり直しの削除が確定したら、今回の受け取り ID で印付きの控えを積む。
+        for (const node of refreshed) {
+          const prior = trashCaptures.get(node.id);
+          if (!prior) continue;
+          const capture = { ...prior, node, ...trashContent(node.id) };
+          trashCaptures.set(node.id, capture);
+          if (unreadableSnapshots.has(node.id)) enqueueCapture(capture);
         }
         restoredIds.clear();
         restoredFields.clear();

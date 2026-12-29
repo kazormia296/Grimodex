@@ -40,6 +40,12 @@ import {
   connectionTestBackend,
   isConnectionTest,
 } from "./mastraConnectionTest.js";
+import {
+  singleShotAgentBackend,
+  singleShotBackend,
+  streamShotBackend,
+  type SingleShotAgentControllers,
+} from "./mastraSingleShot.js";
 import type { AgentRunLifecycle } from "./agentRunLifecycleRoute.js";
 import {
   createAgentRunSwitchCoordinator,
@@ -225,6 +231,8 @@ const RENDERER_CHRONICLE_COMMANDS = new Set([
 ]);
 
 const HUMAN_ONLY_CANONICAL_WRITER_COMMANDS = new Set([
+  "narrative_author_order_create",
+  "narrative_author_order_cancel",
   // 構造の健全性の判断（保留・確認済み・却下・再開）。人の操作の経路だけを通す。
   "narrative_structure_health_decide",
   "narrative_extraction_discard_unreadable_d4_proposal",
@@ -1602,7 +1610,10 @@ export async function issueAgentAuthorityCapabilitiesForSender(
     }
     const activate = () => {
       prepared.activate(ledgerCall);
-      if (turnHooks && toolName === "apply_ai_tree_plan") {
+      if (
+        turnHooks &&
+        (toolName === "apply_ai_tree_plan" || toolName === "propose_scene_body")
+      ) {
         const record = agentAuthorityCapabilities.get(
           prepared.grant.capability,
         );
@@ -2156,9 +2167,12 @@ export function bindRendererAuthorityForIpc(
     cmd === "codex_mutate" &&
     route === "history-replay" &&
     (payload.origin === "undo" || payload.origin === "redo") &&
-    ["phase.create", "phase.update", "phase.delete"].includes(
-      String(payload.operation),
-    )
+    [
+      "phase.create",
+      "phase.update",
+      "phase.aggregate",
+      "phase.delete",
+    ].includes(String(payload.operation))
   ) {
     boundPayload.undoJournalId = randomUUID();
   }
@@ -2323,6 +2337,21 @@ export function registerIpcRouter(
   });
   const connectionBackend =
     backend && connectionTestBackend(backend, mastraAgentTurn.open);
+  // 会話の単発・逐次送信には同じ 1 往復の実行口を使う。
+  const chatRoundTrip = mastraTurnOwner?.singleShotRoundTrip;
+  const singleShotOf = (base: NapiBackendLike | null) =>
+    base && singleShotBackend(base, mastraAgentTurn.open, chatRoundTrip);
+  const streamShotOf = (base: NapiBackendLike | null) =>
+    base && streamShotBackend(base, mastraAgentTurn.open, chatRoundTrip);
+  const singleShotAgentControllers: SingleShotAgentControllers = new Map();
+  const singleShotAgentOf = (base: NapiBackendLike | null) =>
+    base &&
+    singleShotAgentBackend(
+      base,
+      mastraAgentTurn.open,
+      mastraTurnOwner?.singleShotRoundTrip,
+      singleShotAgentControllers,
+    );
   const relatedScenesReconciler = createRelatedScenesReconciler({
     reconcile: async (periodic) => {
       if (!backend?.relatedScenesReconcile)
@@ -2471,15 +2500,18 @@ export function registerIpcRouter(
             profileEgress?.assertInvoke(cmd, { callerIdentity });
           },
         );
-        if (policy) {
+        // 本文提案は方針を再読込みしないが、発行元の回の生存は確認する。
+        const checkDelegatedTurn =
+          mastraTurnOwner &&
+          (cmd === "agent_propose_scene_body" ||
+            (cmd === "ai_tree_plan_apply" && policy !== undefined));
+        if (policy || checkDelegatedTurn) {
           const token = isRecord(rawArgs.payload)
             ? rawArgs.payload.agentAuthorityCapability
             : undefined;
           if (
-            !(await policy) ||
-            !approvalOwnerIsCurrent() ||
-            (mastraTurnOwner &&
-              cmd === "ai_tree_plan_apply" &&
+            (policy && (!(await policy) || !approvalOwnerIsCurrent())) ||
+            (checkDelegatedTurn &&
               typeof token === "string" &&
               !delegatedTurnIsLive(token))
           ) {
@@ -2714,9 +2746,21 @@ export function registerIpcRouter(
               backend:
                 cmd === "test_ai_connection"
                   ? connectionBackend
-                  : sceneWrite
-                    ? sceneWrite.wrap(backend)
-                    : backend,
+                  : cmd === "send_chat_message"
+                    ? singleShotOf(
+                        sceneWrite ? sceneWrite.wrap(backend) : backend,
+                      )
+                    : cmd === "send_chat_message_stream"
+                      ? streamShotOf(backend)
+                      : cmd === "send_inline_ai_stream" ||
+                          cmd === "send_agent_message" ||
+                          cmd === "abort_chat_stream"
+                        ? singleShotAgentOf(
+                            sceneWrite ? sceneWrite.wrap(backend) : backend,
+                          )
+                        : sceneWrite
+                          ? sceneWrite.wrap(backend)
+                          : backend,
               shell: {
                 ...buildShellCommandHandlers(win),
                 ...injectedHandlers,

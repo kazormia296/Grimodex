@@ -112,6 +112,10 @@ const readCodexPhasesForTrash = vi.hoisted(() => vi.fn());
 vi.mock("@/features/trash-bin/codexPhaseSnapshot", () => ({
   readCodexPhasesForTrash,
 }));
+vi.mock("@/features/trash-bin/restoreLinks", () => ({
+  afterLinkRestore: vi.fn(),
+}));
+
 vi.mock("@/features/trash-bin/captureHooks", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("@/features/trash-bin/captureHooks")>();
@@ -1976,8 +1980,89 @@ describe("codexStore", () => {
       expect(mockDeleteCodexEntry).toHaveBeenCalledWith(
         "default-project",
         "codex-1",
-        { baseVersion: mockEntry.version },
+        { baseVersion: mockEntry.version, collectLinks: true },
       );
+    });
+  });
+
+  it.each([
+    { brokenLinks: ["entryHidden"], count: 1 },
+    { brokenLinks: ["phaseHidden"], count: 1 },
+    { brokenLinks: ["entryHidden", "phaseHidden"], count: 1 },
+    { brokenLinks: [], count: 0 },
+  ] as const)(
+    "取り消し時に公開範囲の補正をまとめて知らせる ($brokenLinks)",
+    async ({ brokenLinks, count }) => {
+      const { toast } = await import("sonner");
+      const { default: i18next } = await import("@/lib/i18n");
+      const warning = vi.spyOn(toast, "warning").mockImplementation(() => 0);
+      try {
+        useCodexStore.setState({ entries: [mockEntry] });
+        mockDeleteCodexEntry.mockResolvedValueOnce(TEST_WRITE_RECEIPT);
+        mockListCodexEntries.mockResolvedValue([]);
+        mockCreateCodexEntry.mockResolvedValueOnce({
+          ...mockEntry,
+          __writeReceipt: {
+            ...TEST_WRITE_RECEIPT,
+            brokenLinks: [...brokenLinks],
+          },
+        });
+        await useCodexStore.getState().remove("codex-1");
+        await useGlobalHistoryStore.getState().past.at(-1)!.undo();
+        expect(warning).toHaveBeenCalledTimes(count);
+        if (count)
+          expect(warning).toHaveBeenCalledWith(
+            i18next.t("trashBin.restoredHiddenWarning"),
+          );
+      } finally {
+        warning.mockRestore();
+      }
+    },
+  );
+
+  it("削除の再送で控えが読めなければ知らせて取り消しを登録しない", async () => {
+    const { toast } = await import("sonner");
+    const { default: i18next } = await import("@/lib/i18n");
+    const error = vi.spyOn(toast, "error").mockImplementation(() => 0);
+    try {
+      useCodexStore.setState({ entries: [mockEntry] });
+      mockDeleteCodexEntry.mockRejectedValueOnce(
+        new Error("CODEX_DELETE_SNAPSHOT_UNAVAILABLE: cannot undo deletion"),
+      );
+      const before = useGlobalHistoryStore.getState().past.length;
+      expect(await useCodexStore.getState().remove("codex-1")).toBe(false);
+      expect(useGlobalHistoryStore.getState().past).toHaveLength(before);
+      expect(error).toHaveBeenCalledExactlyOnceWith(
+        i18next.t("codex.store.deleteSnapshotUnavailable"),
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("削除をやり直した時は今回の控えを取り消しに使う", async () => {
+    useCodexStore.setState({ entries: [mockEntry] });
+    mockCreateCodexEntry.mockResolvedValue(mockEntry);
+    mockListCodexEntries.mockResolvedValue([]);
+    for (const receiptId of ["first", "next"]) {
+      mockDeleteCodexEntry.mockResolvedValueOnce({
+        ...TEST_WRITE_RECEIPT,
+        linkSnapshot: { receiptId, count: 1, unreadable: 0 },
+      });
+    }
+    await useCodexStore.getState().remove("codex-1");
+    const command = useGlobalHistoryStore.getState().past.at(-1)!;
+    await command.undo();
+    expect(mockCreateCodexEntry.mock.calls.at(-1)?.[1]).toMatchObject({
+      linkReceiptId: "first",
+    });
+    await command.redo();
+    expect(mockDeleteCodexEntry.mock.calls.at(-1)?.[2]).toMatchObject({
+      collectLinks: true,
+    });
+    await command.undo();
+    expect(mockCreateCodexEntry.mock.calls.at(-1)?.[1]).toMatchObject({
+      linkReceiptId: "next",
     });
   });
 

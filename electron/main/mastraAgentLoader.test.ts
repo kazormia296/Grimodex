@@ -7,14 +7,44 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   createMastraAgentLoader,
+  loadMastraRoundTrip,
   MastraAgentLoadError,
 } from "./mastraAgentLoader.js";
+
+const { read, pin } = vi.hoisted(() => ({ read: vi.fn(), pin: vi.fn() }));
+vi.mock("node:module", async (original) => ({
+  ...(await original<typeof import("node:module")>()),
+  createRequire: () => read,
+}));
+vi.mock("./mastraEnv.js", () => ({ applyMastraEnvPin: pin }));
 
 const RUNTIME = {
   createMastraAgentRuntime: () => ({ runTurn: async () => {} }),
 };
 
 describe("mastraAgentLoader", () => {
+  it("単発の門が閉なら固定も読込もしない", () => {
+    pin.mockClear();
+    read.mockClear();
+    expect(() => loadMastraRoundTrip(false)).toThrowError(
+      expect.objectContaining({ code: "gate-closed" }),
+    );
+    expect(pin).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("単発の export を検査し、関数の時だけ渡す", () => {
+    const runRoundTrip = vi.fn();
+    read
+      .mockReturnValueOnce(RUNTIME)
+      .mockReturnValueOnce({ ...RUNTIME, runRoundTrip });
+    expect(() => loadMastraRoundTrip(true)).toThrowError(
+      expect.objectContaining({ code: "invalid-module" }),
+    );
+    expect(loadMastraRoundTrip(true)).toBe(runRoundTrip);
+    expect(pin).toHaveBeenCalledBefore(read);
+  });
+
   it("a closed gate loads nothing: the env is not touched and the file is not read", async () => {
     const applyEnv = vi.fn();
     const requireModule = vi.fn();

@@ -379,7 +379,8 @@ fn restore_with_unchanged_phase() -> anyhow::Result<Database> {
 fn restore_keeps_phase_version_when_row_is_unchanged() -> anyhow::Result<()> {
     let db = restore_with_unchanged_phase()?;
     assert_eq!(version(&db, "phase")?, 4);
-    assert_eq!(version(&db, "other")?, 5);
+    // 定義削除時の phase 通知で change_events の末尾が 5 に進むため、復元後の版は 6。
+    assert_eq!(version(&db, "other")?, 6);
     Ok(())
 }
 

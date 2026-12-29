@@ -24,6 +24,8 @@
 import { randomUUID } from "node:crypto";
 import type { LanguageModel } from "ai";
 import type { MastraModelConfig } from "@mastra/core/llm";
+import type { BackgroundMemoryRole } from "../../shared/mastraBackgroundConsent.js";
+import { SHOW_FIGURE } from "../../shared/chatFigureTool.js";
 
 import {
   AgentModelError,
@@ -588,11 +590,14 @@ function parseBlock(value: unknown): AgentWireBlock {
       if (typeof value.content !== "string")
         throw invalidResponse("text block without content");
       return { type: "text", content: value.content };
-    case "tool_use":
+    case "tool_use": {
+      // 図の形式エラーは道具の検査で返し、会話を続ける。
+      const input =
+        value.name === SHOW_FIGURE && !isRecord(value.input) ? {} : value.input;
       if (
         typeof value.id !== "string" ||
         typeof value.name !== "string" ||
-        !isRecord(value.input)
+        !isRecord(input)
       ) {
         throw invalidResponse("malformed tool_use block");
       }
@@ -600,8 +605,9 @@ function parseBlock(value: unknown): AgentWireBlock {
         type: "tool_use",
         id: value.id,
         name: value.name,
-        input: value.input,
+        input,
       };
+    }
     case "thinking":
       if (typeof value.content !== "string")
         throw invalidResponse("thinking block without content");
@@ -914,12 +920,16 @@ export interface CreateAgentLanguageModelOptions<H extends AgentAuditHandle> {
   /** turn 内で tool adapter・段照合・記憶の保存と共有する SDK ID → 元 ID。 */
   readonly providerIdsBySdkId?: Map<string, string>;
   /** 要約と 1 往復は main の固定経路を使う。SDK の指定では対象を広げない。 */
-  readonly fixedRequestOptions?: AgentGrimodexOptions & { roundTrip?: true };
+  readonly fixedRequestOptions?: AgentGrimodexOptions & {
+    roundTrip?: true;
+    memoryRole?: BackgroundMemoryRole;
+  };
   readonly prepareSend?: AgentPrepareSend;
   /** Awaited after request preparation and before the audit begin. */
   readonly assertSendAllowed?: AgentSendGuard;
   readonly isLimitResponse?: () => boolean;
   readonly observeResponse?: AgentObserveResponse;
+  readonly openToolStep?: (blocks: readonly AgentWireBlock[]) => Promise<void>;
 }
 
 /**
@@ -968,7 +978,11 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
       parseGrimodexOptions(callOptions.providerOptions);
     const provider = options.fixedRequestOptions?.roundTrip
       ? assertRoundTripProvider(grimodex.route.provider)
-      : assertSupportedAgentProvider(grimodex.route.provider);
+      : assertSupportedAgentProvider(
+          grimodex.route.provider,
+          grimodex.route,
+          options.fixedRequestOptions,
+        );
     assertSupportedCallOptions(callOptions);
     const messages = promptToWireMessages(callOptions.prompt, originalToolUses);
     if (providerIdsBySdkId)
@@ -1059,6 +1073,9 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
           : [],
       };
     }
+    // SDK が道具を実行できるようになる前に、元の呼び出し ID で段を開く。
+    if (raw.stopReason === "tool_use" && options.openToolStep)
+      await options.openToolStep(raw.blocks);
     if (options.observeResponse) {
       const observed = options.observeResponse(structuredClone(raw));
       assertSynchronousClosureResult(observed, "observeResponse");

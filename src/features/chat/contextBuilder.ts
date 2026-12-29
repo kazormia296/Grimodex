@@ -1,4 +1,5 @@
 import type { Tiktoken } from "tiktoken/lite/init";
+import { CHAT_FIGURES_OPEN } from "@/../electron/shared/chatFigureAvailability";
 import i18next from "@/lib/i18n";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import { listScenesBeforeInReadingOrder } from "@/features/codex/context/sceneTimeIndex";
@@ -304,12 +305,9 @@ export interface BuildSystemPromptInput {
   }>;
   /** 執筆言語（project.language）。省略時は "ja" にフォールバック */
   lang?: string;
-  /**
-   * Agent モード（Tool Use ループ）として組み立てる場合 true。
-   * baseText の直後に `agentInstruction` を挟み、
-   * 「事前注入を起点にしてツールは深掘り用」という運用前提を LLM に明示する。
-   */
+  /** Agent モードでは事前注入を優先し、今回の道具に応じた指示を L0 に加える。 */
   agentMode?: boolean;
+  showFigureAvailable?: boolean;
   /**
    * ユーザーがプロジェクトごとに設定する、チャット用の追記カスタム指示
    * (project_settings: aiPrompt.custom.chat)。L0 baseText 末尾に追記され、
@@ -919,15 +917,14 @@ function trimFocusText(text: string, targetTokens: number): string {
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
     const candidate = `${chars.slice(0, mid).join("")}…`;
-    if (countTokens(candidate) <= targetTokens) {
-      lo = mid;
-    } else {
-      hi = mid - 1;
-    }
+    if (countTokens(candidate) <= targetTokens) lo = mid;
+    else hi = mid - 1;
   }
   if (lo === 0) return "";
   return `${chars.slice(0, lo).join("")}…`;
 }
+
+export class RequiredFocusBudgetError extends Error {}
 
 function trimRequiredFocus(
   text: string,
@@ -937,9 +934,10 @@ function trimRequiredFocus(
 ): string {
   if (countTokens(text) <= targetTokens) return text;
   const minimumTokens = countTokens(minimumText);
-  if (!minimumText.trim() || targetTokens < minimumTokens) {
-    throw new Error("required focus context exceeds the available budget");
-  }
+  if (!minimumText.trim() || targetTokens < minimumTokens)
+    throw new RequiredFocusBudgetError(
+      "required focus context exceeds the available budget",
+    );
   if (targetTokens === minimumTokens) return minimumText;
 
   const suffix = text.startsWith(minimumText)
@@ -1126,9 +1124,11 @@ function buildSystemPromptWithActiveTokenMode(
   const layers: LayerBreakdown[] = [];
 
   // Application policy (L0)。Agent モード時は agentInstruction を付加。
-  const baseText = input.agentMode
+  let baseText = input.agentMode
     ? `${s.baseText}\n\n${s.agentInstruction}`
     : s.baseText;
+  if (CHAT_FIGURES_OPEN && input.agentMode && input.showFigureAvailable)
+    baseText += `\n\n${s.figureInstruction}`;
   let fixedPolicyText = "";
   // Author/project instructions are intentional instructions, not reference
   // data. Keep them outside <project_info> and give them a separate trim slot

@@ -8,12 +8,10 @@
  * 「リンク切れ」(参照先の Scene/Codex が既に存在しない) は restorer 内で検知
  * し、`brokenLinks` 配列で警告を返す。entity 自体は復元する。
  */
-export interface RestoreResult {
+import type { RestoreStructuralTrashResult } from "../api";
+
+export interface RestoreResult extends RestoreStructuralTrashResult {
   ok: true;
-  /** 新規発行された ID。restorer ごとに entity 種別は異なる。 */
-  newId: string;
-  /** 元 entity が持っていた外部参照のうち、解決できなかった項目の説明。 */
-  brokenLinks: string[];
 }
 
 export interface RestoreFailure {

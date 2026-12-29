@@ -12,6 +12,8 @@
 | DR-CQA-8 | 2026-11-12 | C-query の場面数の壁（A-β の bytes。共有読みの bytes の課金を実際に読む bytes に合わせる）。枝 `claude/cquery-bytes-actual`（origin/master `a067f7f7`＝DR-CQA-7 #871 の上） | `DISCLOSURE_GLOBAL_BYTES_SQL` の共有読みの 7 文（Revision に結び付く decision の文は対象外）を、query の経路（`Nir1ProjectReads::load`）が実際に返させる列の bytes を、実際に読む回数だけ数える形に直す。tree：authority が読む 6 列（`version`・`updated_at` は読まないので外す）を ×1（旧 ×2）。registry：2 文が読む列（`registry_version`、JSON 3 つ、`version`×2、`source_token`×2、`updated_at`）を ×1（旧は全体 ×2 で `source_token` が実質 ×4、`version` なし）。binding：extension の SELECT が返す 10 列（`version` を足す）を ×1（旧 ×2）と、join が成り立った principal の Codex 行の `id`（`kh.id`／`au.id`。extension が flag に評価する列）を足す。query Scene：`version` を足す（`read_retrieval_scene_source` が読む）。Epoch：`epoch_number` を足す。projects・POV の Codex の `type` は変えない。述語だけで読む列（`project_id`、`node_type`、`context_mode`、principal の Codex の `project_id`・`type` など）は、既存のどの文とも同じく数えない。表は 8 行のまま（診断の slot を動かさない）。閾値（2,048、2 MiB、6,291,456、Q、100 ms ほか）・rows の課金は変えない | 上限の値は変えない。数える bytes を実際に読む列の bytes に合わせる（旧は読まない列を足し、同じ読みを 2 回数え、読む列を数えていなかった。**列の値だけを数え、式・定数〔CASE の flag、`SELECT 1`〕は数えない**ので、「下回る」の比較は列の値についてだけ）。**効果の書き方**：4 Revision（p4）の台帳の壁は in-process（10 s の lease）で 352→733 場面だが、本番の 100 ms の lease での実効の壁は 716〜726 場面（716 は 8/8 available、726・733 は 8 本中 5 本が時間切れ）で、717 場面以上は結果が時間切れの揺れになる。承認の根拠は 2 つ：2026-11-11 の選択肢の文面（「数える行を実際に読む行に合わせます」）は **rows だけを書いていた**ので、それだけでは bytes を含むと言えない。bytes を含む根拠は、(1) 設計 A-β の定義（`cquery-scene-wall-2026-11-11.md` §5.2 の A-β「bytes も、読む列の bytes×1」。DR-CQA-7 が別の決定に残したもの）と、(2) 2026-11-12 にユーザーが、残る壁として bytes の課金を挙げた後に出した「全て並列に実装して下さい」の指示。C4 の代用（台帳が共有読みの実際の保持を数えず raw の入力 bytes×2 で代用する）が約半分になる点は、ユーザーに報告済み。同じ snapshot の中の読みだけ。新しい送信先・保存・契約・authority・schema・依存は無い。binding の bytes の文が principal の Codex 行を主キーで引く join を持つ（P の文と同じ join の macro。読む行は P の文の分だけ増え、新しい読みではなく既存の extension の読みと同じ行） | bytes の乗数だけ変える（読まない列と読む列の食い違いが残り、「実読に合う」とは言えない）。表に文を足す（診断の slot が衝突）。述語の列も数える（既存の文との一貫性がなく、tree の `project_id` など全行の 36 B を足すことになる。承認の範囲を超えて厳しくなる） | 着手前に advisor（read-only）に 1 回諮り（列ごとの照合、registry の乗数 0 の読み替え、述語の列の除外を DR に明記、試験の oracle は製品の文の返す値と摂動、`a_query_loads_the_scene_bindings_in_one_statement` の書き直し、時間切れを壁として数えない、bytes の壁は行が少なく bytes が大きい形で確かめる）。指摘は反映した。実装と測定の後にもう 1 回諮った（lifecycle の binary が dev の 10 s の lease の写しにならないこと、timing_plan の腕の commit、最終 tree での clippy、DR の未記入の節、UUID の p4、効果の書き方〔733 は admission の壁で、100 ms の lease で通るかは未確認〕。その後に測り、通らないと分かった〔下の「時間の対照」〕）。指摘は反映した | 承認済みの A-β（課金を実読に合わせる。2026-11-11）の bytes 側。値・新しい閾値・契約は変えない。主人公級・100 ms・Q の壁・D2・B は含まない | 不要（thread・handle・取消点・再開の状態を足さない。下の節） | 記録済み（実装と同じ commit に記録） |
 | DR-CQA-9 | 2026-11-12 | C-query の 100 ms の時間の壁（query を速くする。期限の値は変えない）。枝 `claude/cquery-time-wall`（master `a067f7f7` の上） | query の中で同じ結果を何度も作り直している CPU・確保の重複を、結果・digest・エラー・seal・読む行・課金を変えずに省く。(1) `validate_dependency_set`（Revision ごとの envelope 検証）が、埋め込みの dependency role registry の JSON を毎回 parse し、`evaluate_dependency_effect` が呼ぶたびに registry 全体を再検証していたのを、role ごとの判定をプロセスで 1 度だけ作る heap を持たない固定長の表（`OnceLock` の `[bool; 10]`。registry そのものは持たない）に置き換える。(2) `validate_v2_nested_digest_fields` の 7 つの digest のうち 4 つ（assertionCore・assertion・materialBasis・contextSet）が、`json!` で payload・sourceBasis・evidenceSet・dependencySet などを丸ごと複製してから digest を取っていたのを、`CanonicalJsonStream` で借用した値から直接 digest する（バイト列は同一。scopeDigest・dependencySetDigest は元から借用の `digest_json`、quoteDigest は `digest_bytes` で、変えていない）。(3) Scope extension の binding ごとの loop が、有効な行にも使わない raw の観測（13 個の `json!`）を作っていたのを error の経路だけで作り、registry の検証・直列化を binding ごとでなく 1 回にする。課金・閾値・読む文・読む行は変えない。**効果：確保の回数は約半分になるが、時間の対照では p4 の 100 ms の壁はほぼ動かない（352・337 場面で worker 内 −1〜1.5 ms、時間切れは 48 本で 0）。1 Revision の 978 場面で −6.5 ms（約 13%）。この lane は壁を押し上げたとは言えず、時間の主因は別（下の「時間の対照」）** | 呼び出し元・入力・受信先・保存・契約・authority は変わらない（同じ接続・thread・snapshot の中の純粋な計算の置き換え）。registry は crate に埋め込まれた定数で、外部の入力を含まない。共有する `OnceLock` は読み取り専用の不変値。新しい送信先・保存範囲・schema・依存は無い | 何もしない（p4 の 352 場面は worker 内 約 80 ms で期限 100 ms の余裕が約 19 ms）。期限や行の壁の値を動かす（承認の外）。registration の load を query に持ち越す（READY の zero-live seal と Q の保持量が変わる）。canonical writer 全体の高速化（効果が小さい見込みで、core 全体の digest に影響するので今回は見送り） | 着手前に advisor（read-only）に 1 回諮り（「1 query で 2 回の load」の前提の確認、`input.rs` に触れない、core の関数は残して読み専用の経路を足す、旧経路を oracle にした同値試験）、実装後にもう 1 回諮った（clippy の指摘、1 Revision の case の取り違え〔`p` は base 4 場面〕、DR の矛盾、lifecycle と verify:quality の取り直し、timing の腕〔dev 枝は計装を cfg(test) の外に置く core の counter を含むので使えない〕）。指摘は反映した | 該当なし（閾値の値・課金・読む行・契約・authority を変えない。数え方も変えない） | 不要（thread・handle・取消点・再開の状態を足さない。下の節） | 記録済み（実装と同じ commit に記録） |
 | DR-CQA-10 | 2026-12-24 | Graph の登録と退役 | 登録時の読みを子で保持する試験、利用制限と別作品の要求による退役 | 下記の確認範囲内 | query ごとの読取りを維持 | — | 公開・契約・閾値の変更なし | 下記 | 実装・試験を記録 |
+| DR-CQA-11 | 2026-12-28 | Graph の worker の query | 登録時の Scope の写しがあれば使い、なければ読み直す。課金は維持 | 同じ子・接続・reader・作品に限る。確認と退役は維持 | 課金も同時に変更／毎回読み直す | — | 公開・契約・閾値の変更なし | 下記 | 実装済み |
+| DR-CQA-12 | 2026-12-29 | 実の worker の終了の競合（decode-oom 試験） | 子の起動時に core の上限を 1 にする（pipe の core を省く。0 は pipe に効かないため不可） | 子の起動時の設定だけ。親・接続・reader・作品・試験の期待は不変 | 親の後始末の待ち（今回は未実装）、PR_SET_DUMPABLE（未試行） | — | 公開・契約・閾値の変更なし | 下記 | 実装・20/20 の確認済み |
 
 ## DR-CQA-6 の詳細（2026-11-11）
 
@@ -788,3 +790,50 @@ query は従来どおり読む。合成データでの比較用に限り、仮�
 ## DR-CQA-10 の結論（2026-12-25）
 
 登録時の読みを保持する形は、既存の query と status・reason・graph が一致することを確かめた。製品の query の読みは変えず、deadline・課金・閾値・契約は変更しない。
+
+## DR-CQA-11 の詳細（2026-12-28）
+
+DR-CQA-10 の「写しは `nir1-c-query-test-seam` 限定」「query は従来どおり読む」「製品の query の読みは変えず」を改める。製品の worker の query は登録時の Scope の写しがあればそれを使い、なければ従来どおり読む。ほかの決定（寿命・退役・残る制限を含む）を引き継ぐ。公開の旗は閉じたまま。
+
+**信頼境界。** 利用者の確認済み（2026-12-24）の保持範囲内で、同じ子が同じ WorkspaceAuthority の接続を借りた同じ reader で、同じ作品の登録時に読んだ内容だけを使う。親・別の子・別作品に渡さず、保存・送信・再起動時の復元はしない。写しは権限に代わらない。作品の一致、query 前後の identity、世代の seal、reader の取消・epoch・participant の確認を残す。今の場面の source・視点・Semantic Epoch は各 1 回読み、Revision ごとの開示判定の順と親の再検査を変えない。identity は失効の合図であり、アプリを開いたまま別の道具でファイルを差し替えた場合と、利用制限後にまれに残る場合の制限は DR-CQA-10 のまま。
+
+**課金と実読。** 写しがある時だけ DR-CQA-3 の読取と課金の 1 対 1 から多く数える側に外れる。tree・Scope extension・registry の 2 文を読み直さなくても、行・bytes の集計と admit の順・時点を変えない。実際の SQL steps と所要時間が減れば、同じ steps 上限・100 ms の期限で完了する要求が増え得る。再読固有の期限・取消・読取り失敗は生じなくなるが、全体の期限・取消・identity 検査は残す。毎回読み直す案では重複を省けず、課金も同時に変える案では読み方と受付範囲の変化を分けて検証できない。数え方の変更は別の判断とする。
+
+**owner／lifecycle。** DR-CQA-10 の表のうち次の行だけを補う。入口・受付の停止・待ちの上限・終了の証跡は不変。
+
+|経路|所有、受付、終了と検証|
+|---|---|
+|子の query|登録の写しを借り、snapshot 内の identity と seal の確認後、最初に共有読みを要する Revision の admit 後に一度だけ組み直す。不要なら組み直さない。組み直した値は query 内で破棄し、ROLLBACK 後の identity 不一致なら結果と登録を捨てる。|
+
+|場面|扱い|
+|---|---|
+|登録時の確保失敗・u32 超過|写しなしで READY に進む。|
+|登録時の識別子不一致・直列化失敗|Graph の準備だけを拒む。|
+|query に写しなし|従来の `Nir1ProjectReads::load` で読む。|
+|組み直しの UTF-8・serde エラー|snapshot 内で失敗し、既存の Work・Other で unavailable。読み直しにも authority なしの空の Graph にも変えない。|
+|組み直しの確保失敗|他の Rust の確保失敗と同じく子が SIGABRT で終了し、結果なしで退役する。|
+
+## 利用者の確認（2026-12-28）：関連する場面の表示の守り方
+
+- 作者が AI に見せないと隠した項目（Codex の非表示・抑制）は、関連する場面の一覧にも出さない。
+- 作品の内容を消した・変えた時は、古い情報を出さず、確かめ直してから出す。
+- AI への送信を止めている時は、新しい関連の一覧を始めない。
+- 同じ名前の項目が複数ある時は、本文の呼び名で見分ける（同じ名前の自動照合は行わない決まりのまま）。
+- 本文は、この端末の中で読むだけ。送信も保存の増加もしない。
+- 長い場面や候補が多い時の取りこぼしは受け入れる。件数・文字数・時間の数字は、測定の後に別に確認する。
+
+## DR-CQA-12 の詳細（2026-12-29）：実の worker の終了の競合（decode-oom 試験）
+
+**問題。** 実の worker 試験 `registered_reads_real_worker_retires_after_decode_oom` は、子が SIGABRT で終わることを期待する。手元の直列の実行で、core dump が有効（既定）だと 5 回中 5 回が SIGKILL（9）になった。原因は、親の後始末が、子の abort の終わる前に `child.kill()` を送ること。core dump は systemd-coredump に渡り、その間に親が kill する。core dump を無効にすると 5 回中 4 回が合格（残る 1 回は未解決）。
+
+**決定。** 次の順で進める。試験の期待（SIGABRT・結果なし・退役）は変えない。
+1. (c) 子が起動時に core の上限を 1 にする（RLIMIT_CORE を soft・hard とも 1。pipe の core を省く値。0 は pipe に効かない）。hard が 0 のときは引き上げずに続ける。PR_SET_DUMPABLE は候補のまま未試行。試作し、decode-oom を単独で 20 回流して、残る SIGKILL の率を見る。
+2. 残るなら、親の後始末が kill の前に子の終了を短く待つ形（上限つき、既存の期限を延ばさない）を比べる。
+
+**信頼境界。** 子の core には作品の内容が入り得る。core を残さないのは利用者の得になる。ただし、host の core_pattern が pipe（systemd-coredump）のとき、0 は効かない（man 5 core）。CI の台本（scripts/nir1-c-query-worker-ci.sh）が使う値 1（pipe の core を省く）に合わせ、soft・hard を 1 にする。hard が既に 0 のときは引き上げられないので、設定せずに続ける。core の残り方は、host の設定に依る。OS 側に残らないことは、この決定では保証しない。この決定は、子（worker）の起動時の設定だけを変え、親・接続・reader・作品の範囲、保存・送信・公開の範囲は変えない。NIR-1 の worker の lifecycle の範囲で、事前の委任の内。
+
+**owner／lifecycle。** 子の起動時の設定だけを足す。入口・受付の停止・待ちの上限・終了の証跡は不変。起動時に設定が失敗したら、固定の marker NIR1_C_QUERY_STARTUP_RLIMIT_CORE を標準エラーに書いて終了する。この marker は親の許可リストに無いので、親からは WorkerStartup として扱われる。後始末の順（2 の案）は、試作の結果で判断し、必要な時だけ行う。
+
+**状態。** 試作・実装済み（枝 pi/pubg-worker-core-dump）。PR は枠を聞いてから。（2026-12-29 の点検で、上限の値を 1 に改定し、その値で下の結果を測り直した）
+
+**結果（2026-12-29）。** 子の RLIMIT_CORE を soft・hard とも 1 にした状態で、decode-oom を単独で直列に 20 回流し、20 回とも合格（SIGABRT、退役）。SIGKILL は 0 回。対象は Linux だけで、macOS の core は範囲外（この決定の対象外として残す）。PR_SET_DUMPABLE は未試行。親の後始末の待ちは、今回は実装しない。

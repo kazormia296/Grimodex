@@ -659,6 +659,10 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
   - 台帳との関係：記録の旗で拒否地点と理由は変わるが、**どちらでも人手の通常適用は通らない（コードの読み。実画面と同じ入力での往復は未確認。537 の spec で確認する）。** したがって **6 の対象外に人手を足す必要はない／足してはいけない**（新しい authority になる）。ただし「画面の人手の適用を通す」直しを将来入れる（Main が人手用の許可を発行する等）なら、その許可は台帳の `bound` を持たないので、記録の旗が開く前に台帳の免除の設計が要る。
   - 別件（A3 の外、製品の不具合の疑い）：AGENT_TOOL_COMMANDS への `apply_ai_tree_plan` の登録は #532（2026-08-16）。人手の通常適用の確認には、許可も `origin` も付けずに実際の画面から Main に渡る入力を使う。
 
+**追記（12-28）**：決定 2 と「残る制限」2 の「台帳の外」は、Mastra が直接発行する `issuer: "mastra"` の許可についての記述。Mastra の構成案（`apply_ai_tree_plan`）を承認したときは、`agentApprovalMainReads.ts` が `origin: "approval-exchange"` で `issuer` のない許可を発行する。記録が有効なら `agentLedgerSettle.ts` の `bindCapability` がこの許可を記録済みの呼び出しに束ね、画面からの `ai_tree_plan_apply` で同じ台帳行が `capabilityState: "consumed"`、`executionState: "committed"` になる。
+
+[実 addon の往復試験](../../electron/main/mastraRunRecord.pipeline.spec.ts)「承認した構成案を画面から一度だけ適用する」で、書込みは 1 回、同じ許可の再送は拒否、承認後・invoke 前に Stop した場合は書込み 0 回を確認した。
+
 ### DR-A3R-32 最後のまとめ調べ（`run_research`）で子が読んだ Codex の露出を束ねる
 
 - 経緯：これまでは `run_research` が一度でもあると `unsupported` のため `records_incomplete` で続けられなかった。子の読みを照合できる回は他の読みと同じ条件で続けられるようにする。`none` では露出欄の検査を通らず、後から隠した項目を見落とすので採らない。

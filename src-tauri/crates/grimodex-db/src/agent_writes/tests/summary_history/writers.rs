@@ -95,6 +95,7 @@ fn wire_create(
         RendererCodexCreateWire {
             payload,
             summary_form,
+            link_receipt_id: None,
             require_scan_staging: false,
         },
         context,

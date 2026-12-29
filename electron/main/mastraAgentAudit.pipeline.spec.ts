@@ -654,6 +654,9 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
       secrets: { resolveApiKeyForRequest: () => "synthetic" },
       appVersion: "0.0.0-test",
       loadRuntime: () => import("./mastra/agentRuntime.js"),
+      // 単発の経路（断られた後の別の経路）も、同じ runtime の実体を読む（bundle の場所に依らない）。
+      singleShotRoundTrip: (input) =>
+        import("./mastra/agentRuntime.js").then((m) => m.runRoundTrip(input)),
       issueWriteCapabilities: (
         senderId,
         args,
@@ -1173,7 +1176,13 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
       );
       const loop = await runAgentLoop({
         messages: base.messages,
-        tools: [{ name: tool, description: "", parameters: {} }],
+        tools: [
+          {
+            name: tool,
+            description: "",
+            inputSchema: { type: "object", properties: {}, required: [] },
+          },
+        ],
         tokenBudget: 20_000,
         maxToolCalls: 10,
         ...base.loop.controlMessages,

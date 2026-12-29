@@ -354,9 +354,13 @@ describe("境界（注入だけ・未配線）", () => {
         "./mastra/authorMemorySettings.js",
       ],
       "mastraAgentLoader.ts": ["./mastra/agentRuntime.js"],
+      // 記憶の turn 所有者の生成（index.ts の配線の helper）。値は Native 側の owner（runtime を含まない、pure の import）。
+      "mastraMemoryOwnerWiring.ts": ["./mastra/memoryRuntimeOwner.js"],
       "mastraTurnReadBindings.ts": ["./mastra/agentRuntime.js"],
       // 回の登録は、曖昧な結果の理由の型だけを読む（下で型だけであることを固定する）。
       "mastraRunRegistry.ts": ["./mastra/agentAuditSink.js"],
+      // 段 5：送信の結果の型だけを読む（wire の型の import は型だけ。下の検査で固定）。
+      "mastraChatStream.ts": ["./mastra/agentWire.js"],
     };
     const found: Record<string, string[]> = {};
     for (const file of files) {

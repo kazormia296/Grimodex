@@ -1,3 +1,5 @@
+mod capture;
+
 use super::*;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -35,8 +37,7 @@ impl tracing::Subscriber for Warnings {
 }
 
 fn open_with_warning(db: &Database, open: Open, reason: &str) {
-    let warnings = Warnings::default();
-    tracing::subscriber::with_default(warnings.clone(), || open(db)).unwrap();
+    let warnings = capture::warnings_during(|| open(db).unwrap());
     let lines = warnings.0.lock().unwrap();
     assert!(lines.iter().all(|line| !line.contains("private")));
     assert!(lines

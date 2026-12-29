@@ -18,6 +18,7 @@ vi.mock("./commitCoordinator", () => ({
 
 import {
   applyCodexCommit,
+  CodexCommitScopeChangedError,
   prepareAndApplyCodexCommit,
 } from "./codexCommitCoordinator";
 
@@ -206,5 +207,66 @@ describe("prepareAndApplyCodexCommit status-first retry", () => {
       /NEX_CODEX_SELF_RELATION/,
     );
     expect(prepareMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("prepareAndApplyCodexCommit: 送る直前の照合", () => {
+  let current = true;
+  const isCurrent = () => current;
+  const run = () => prepareAndApplyCodexCommit(baseInput, { isCurrent });
+
+  beforeEach(() => {
+    current = true;
+    prepareMock.mockReset().mockResolvedValue({
+      ok: true,
+      preparedCommitId: "commit-1",
+      requestId: "req-1",
+      planDigest: "digest-fixed",
+      operationCount: 1,
+      version: 1,
+    });
+    applyMock.mockReset().mockResolvedValue({ commitId: "commit-1" });
+    statusMock.mockReset().mockResolvedValue({ found: false });
+  });
+
+  it("状態を読む間に変わったら、prepare も apply も送らない", async () => {
+    statusMock.mockImplementationOnce(async () => {
+      current = false;
+      return { found: false };
+    });
+    await expect(run()).rejects.toBeInstanceOf(CodexCommitScopeChangedError);
+    expect(prepareMock).not.toHaveBeenCalled();
+    expect(applyMock).not.toHaveBeenCalled();
+  });
+
+  it("prepare の間に変わったら、apply を送らない", async () => {
+    prepareMock.mockImplementationOnce(async () => {
+      current = false;
+      return { ok: true, preparedCommitId: "commit-1", version: 1 };
+    });
+    await expect(run()).rejects.toBeInstanceOf(CodexCommitScopeChangedError);
+    expect(prepareMock).toHaveBeenCalledTimes(1);
+    expect(applyMock).not.toHaveBeenCalled();
+  });
+
+  it("prepare 済みの再開でも、変わっていれば apply を送らない", async () => {
+    statusMock.mockImplementationOnce(async () => {
+      current = false;
+      return {
+        found: true,
+        commitId: "commit-1",
+        planDigest: "digest-fixed",
+        status: "prepared",
+        version: 1,
+      };
+    });
+    await expect(run()).rejects.toBeInstanceOf(CodexCommitScopeChangedError);
+    expect(applyMock).not.toHaveBeenCalled();
+  });
+
+  it("変わらなければ、prepare と apply を 1 回ずつ送る", async () => {
+    await run();
+    expect(prepareMock).toHaveBeenCalledTimes(1);
+    expect(applyMock).toHaveBeenCalledTimes(1);
   });
 });
