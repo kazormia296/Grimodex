@@ -696,6 +696,46 @@ async fn single_abort_all_marker_records_and_saves_before_cancelled_audit() {
 }
 
 #[tokio::test]
+async fn cancelled_response_audit_append_failure_does_not_save() {
+    let f = Fixture::new(
+        current_schema_runtime(),
+        Start::Single(single_args(SCENE, "hash")),
+        AiProvider::Anthropic,
+    );
+    let sent = f.start(0);
+    assert!(f.abort());
+    consistency_sql(&f.host.rt.db, "PRAGMA query_only=ON");
+    let result = f.registry.record_post_effect_dispatch_result(
+        &f.owner,
+        &f.plans[0].key,
+        &sent,
+        Outcome::Success(PostEffectAiOutput {
+            raw_response: "response that cannot be audited".into(),
+            detected_model: f.route.model.clone(),
+        }),
+    );
+    consistency_sql(&f.host.rt.db, "PRAGMA query_only=OFF");
+    assert!(matches!(result, Err(Reject::AuditRejected)));
+    let events = f.events();
+    assert!(!events.iter().any(|e| e.0 == "response.completed"));
+    assert!(!events.iter().any(|e| e.0 == "execution.cancelled"));
+    let saved_count = f
+        .host
+        .rt
+        .db
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM post_effect_annotations WHERE run_id=?",
+                [&f.run],
+                |r| r.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(saved_count, 0);
+    assert_eq!(f.finish().status, "cancelled");
+}
+
+#[tokio::test]
 async fn single_abort_after_dispatch_records_failure_without_saving() {
     let f = Fixture::new(
         current_schema_runtime(),
