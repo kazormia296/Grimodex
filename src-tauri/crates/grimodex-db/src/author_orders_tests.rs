@@ -1,6 +1,6 @@
 use crate::{
     agent_writes::RendererCanonicalWriteContext,
-    author_orders::{cancel, create, list},
+    author_orders::{self, cancel, create},
     Database,
 };
 use serde_json::{json, Value};
@@ -60,6 +60,10 @@ fn pair(project: &str, scene: &str, event: &str) -> Value {
 
 fn add(db: &Database, input: Value, request: &str) -> anyhow::Result<Value> {
     create(db, serde_json::from_value(input)?, human(request))
+}
+
+fn list(db: &Database, project: &str) -> anyhow::Result<Value> {
+    author_orders::list(db, project, false)
 }
 
 fn remove(db: &Database, project: &str, row: &Value, seen: i64) -> anyhow::Result<Value> {
@@ -124,6 +128,45 @@ fn author_orders_are_directed_and_unique() -> anyhow::Result<()> {
     let reverse = add(&db, other, "reverse")?;
     assert_ne!(first["orderId"], reverse["orderId"]);
     assert_eq!(list(&db, "p")?.as_array().unwrap().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn author_orders_skip_preserves_valid_rows_and_project_errors() -> anyhow::Result<()> {
+    let db = setup()?;
+    add(&db, pair("p", "s", "e"), "first")?;
+    assert_eq!(
+        author_orders::list(&db, "p", true)?,
+        json!({"orders": list(&db, "p")?, "skippedBroken": 0})
+    );
+    assert!(author_orders::list(&db, "missing", true).is_err());
+    Ok(())
+}
+
+#[test]
+fn author_orders_skip_only_broken_rows_when_requested() -> anyhow::Result<()> {
+    for damage in [
+        "UPDATE narrative_scene_scope_bindings SET query_identity_json='{}' WHERE scene_id='s'",
+        "UPDATE narrative_author_orders SET row_version='broken' WHERE before_id='s'",
+    ] {
+        let db = setup()?;
+        let broken = add(&db, pair("p", "s", "e"), "first")?;
+        db.with_conn(|conn| {
+            conn.execute("UPDATE tree_nodes SET project_id='p' WHERE id='t'", [])?;
+            Ok(())
+        })?;
+        let valid = add(&db, pair("p", "t", "e"), "second")?;
+        db.with_conn(|conn| {
+            conn.execute(damage, [])?;
+            Ok(())
+        })?;
+        assert!(list(&db, "p").is_err());
+        assert_eq!(
+            author_orders::list(&db, "p", true)?,
+            json!({"orders": [valid], "skippedBroken": 1})
+        );
+        assert!(remove(&db, "p", &broken, 0).is_err());
+    }
     Ok(())
 }
 

@@ -67,15 +67,28 @@ export async function readMainAuthorOrders(
   const reader = Object.freeze({
     narrativeAuthorOrderList: backend.narrativeAuthorOrderList?.bind(backend),
   });
-  return runNativeRead(
+  const result = await runNativeRead(
     () =>
       NAPI_COMMANDS.narrative_author_order_list.run(
         reader as NapiBackendLike,
-        { projectId },
+        { projectId, skipBrokenRows: true },
         NO_DEPS,
       ),
     { command: "narrative_author_order_list", timeoutMs: null, hooks },
   );
+  if (
+    !result ||
+    typeof result !== "object" ||
+    !("orders" in result) ||
+    !Array.isArray(result.orders) ||
+    !("skippedBroken" in result) ||
+    typeof result.skippedBroken !== "number" ||
+    !Number.isSafeInteger(result.skippedBroken) ||
+    result.skippedBroken < 0
+  ) {
+    throw new Error("Invalid author order list");
+  }
+  return { orders: result.orders, skippedBroken: result.skippedBroken };
 }
 
 const FTS_SCOPES: ReadonlySet<string> = new Set<FtsScope>([

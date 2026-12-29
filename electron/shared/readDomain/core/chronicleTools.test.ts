@@ -9,6 +9,7 @@ import {
 } from "../../agentRunLimits.js";
 import { judgeResume } from "../../agentRunResumeJudge.js";
 import { formatToolResult } from "../../../main/mastra/agentLoopRules.js";
+import { readMainAuthorOrders } from "../../../main/mastraRead/typed.js";
 import { buildSceneTimeIndex } from "../features/codex/context/sceneTimeIndex.js";
 
 import {
@@ -85,7 +86,7 @@ const NODES: CoreTreeNode[] = [
 ];
 
 interface World {
-  listAuthorOrders?: (projectId: string) => Promise<unknown>;
+  listAuthorOrders?: CoreChronicleReadContext["listAuthorOrders"];
   projectId?: string;
   nodes?: CoreTreeNode[];
   activeSceneId?: string | null;
@@ -300,6 +301,35 @@ describe("年表の読み取り結果の前後登録", () => {
         });
         expect(result.tokensUsed).toBe(JSON.stringify(result.content).length);
       }
+    },
+  );
+
+  it.each(tools)(
+    "%s: 壊れた登録も時間軸不明の組と合わせて省略数に含める",
+    async (tool, args) => {
+      enableOrders();
+      const narrativeAuthorOrderList = vi.fn(async () =>
+        JSON.stringify({
+          orders: [order(start, item("a")), order(start, item("b"))],
+          skippedBroken: 1,
+        }),
+      );
+      const { executors } = makeCtx({
+        events,
+        sceneEvents: [{ sceneId: "s1", eventId: "a" }],
+        listAuthorOrders: (id) =>
+          readMainAuthorOrders({ narrativeAuthorOrderList }, {}, id),
+      });
+      const result = await executors[tool](args);
+      expect(narrativeAuthorOrderList).toHaveBeenCalledExactlyOnceWith(
+        "p1",
+        true,
+      );
+      expect(result.content).toHaveProperty("authorOrders", {
+        registered: [pair("s1", "a")],
+        inferred: [],
+        omitted: 2,
+      });
     },
   );
 

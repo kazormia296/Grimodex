@@ -2587,7 +2587,34 @@ pub mod author_orders {
         })
     }
 
-    pub fn list(db: &Database, project_id: &str) -> Result<Value> {
+    fn read_order(conn: &Connection, project: &str, row: &rusqlite::Row<'_>) -> Result<Value> {
+        let before = End::from_row(row, 1)?;
+        let after = End::from_row(row, 3)?;
+        Ok(json!({
+            "orderId": row.get::<_, String>(0)?, "before": before, "after": after,
+            "savedMark": row.get::<_, String>(5)?, "rowVersion": row.get::<_, i64>(6)?,
+            "seen": {"before": before.seen(conn, project)?, "after": after.seen(conn, project)?}
+        }))
+    }
+
+    // 端の種別不正 (InvalidQuery) と値の復号失敗だけを省き、DB 自体の障害は返す。
+    fn broken_row(error: &anyhow::Error) -> bool {
+        use rusqlite::Error;
+        error.is::<serde_json::Error>()
+            || matches!(
+                error.downcast_ref::<Error>(),
+                Some(
+                    Error::InvalidQuery
+                        | Error::InvalidColumnIndex(..)
+                        | Error::InvalidColumnType(..)
+                        | Error::FromSqlConversionFailure(..)
+                        | Error::IntegralValueOutOfRange(..)
+                        | Error::Utf8Error(..)
+                )
+            )
+    }
+
+    pub fn list(db: &Database, project_id: &str, skip_broken_rows: bool) -> Result<Value> {
         db.with_read_transaction(|conn| {
             require_non_empty(project_id, "projectId")?;
             ensure!(conn.prepare("SELECT 1 FROM projects WHERE id=?1")?.exists([project_id])?, "AUTHOR_ORDER_PROJECT_NOT_FOUND");
@@ -2597,16 +2624,20 @@ pub mod author_orders {
             )?;
             let mut rows = stmt.query([project_id])?;
             let mut orders = Vec::new();
+            let mut skipped_broken = 0usize;
             while let Some(row) = rows.next()? {
-                let before = End::from_row(row, 1)?;
-                let after = End::from_row(row, 3)?;
-                orders.push(json!({
-                    "orderId": row.get::<_, String>(0)?, "before": before, "after": after,
-                    "savedMark": row.get::<_, String>(5)?, "rowVersion": row.get::<_, i64>(6)?,
-                    "seen": {"before": before.seen(conn, project_id)?, "after": after.seen(conn, project_id)?}
-                }));
+                match read_order(conn, project_id, row) {
+                    Ok(order) => orders.push(order),
+                    Err(error) if skip_broken_rows && broken_row(&error) => skipped_broken += 1,
+                    Err(error) => return Err(error),
+                }
             }
-            Ok(Value::Array(orders))
+            if !skip_broken_rows {
+                return Ok(Value::Array(orders));
+            }
+            let mut result = json!({"skippedBroken": skipped_broken});
+            result["orders"] = Value::Array(orders);
+            Ok(result)
         })
     }
 

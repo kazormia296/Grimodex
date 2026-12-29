@@ -31,7 +31,9 @@ function backendWith(overrides: Record<string, unknown> = {}) {
       wire({ foreshadows: [], setups: [] }),
     ),
     foreshadowListOpenForContext: vi.fn(async () => wire([])),
-    narrativeAuthorOrderList: vi.fn(async () => wire([])),
+    narrativeAuthorOrderList: vi.fn(async () =>
+      wire({ orders: [], skippedBroken: 0 }),
+    ),
     ...overrides,
   };
   return { methods, backend: methods as unknown as NapiBackendLike };
@@ -47,10 +49,29 @@ it("前後登録は作品を検証し、一覧の実行前後に turn の継続�
     readMainAuthorOrders(backend, { assertLive, trackInFlight }, id);
   await expect(read("")).rejects.toThrow();
   expect(methods.narrativeAuthorOrderList).not.toHaveBeenCalled();
-  await expect(read("p")).resolves.toEqual([]);
-  expect(methods.narrativeAuthorOrderList).toHaveBeenCalledExactlyOnceWith("p");
+  await expect(read("p")).resolves.toEqual({ orders: [], skippedBroken: 0 });
+  expect(methods.narrativeAuthorOrderList).toHaveBeenCalledExactlyOnceWith(
+    "p",
+    true,
+  );
   expect(assertLive).toHaveBeenCalledTimes(2);
   expect(trackInFlight).toHaveBeenCalledOnce();
+});
+
+it("前後登録の一覧や省略数が不正な応答は使わない", async () => {
+  for (const value of [
+    [],
+    { orders: {}, skippedBroken: 1 },
+    ...[-1, 0.5, "1", null].map((skippedBroken) => ({
+      orders: [],
+      skippedBroken,
+    })),
+  ]) {
+    const { backend } = backendWith({
+      narrativeAuthorOrderList: async () => wire(value),
+    });
+    await expect(readMainAuthorOrders(backend, {}, "p")).rejects.toThrow();
+  }
 });
 
 describe("the five typed reads call their own Native method", () => {

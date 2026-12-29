@@ -1,4 +1,7 @@
-import type { CoreTreeNode } from "../../mastraRead/ports.js";
+import type {
+  ChronicleAuthorOrderList,
+  CoreTreeNode,
+} from "../../mastraRead/ports.js";
 import type {
   EventRow,
   ParticipantRow,
@@ -33,7 +36,7 @@ function sceneAxis(seen: unknown) {
 }
 
 export function projectAuthorOrders(
-  rows: unknown,
+  list: ChronicleAuthorOrderList,
   projectId: string,
   events: readonly EventRow[],
   participants: readonly ParticipantRow[],
@@ -42,6 +45,7 @@ export function projectAuthorOrders(
   readingOrder: ReadonlyMap<string, number>,
   sceneEvents: readonly SceneEventRow[],
 ) {
+  const rows = Array.isArray(list) ? list : list.orders;
   if (!Array.isArray(rows)) throw new Error("Invalid author order list");
   const excluded = new Set(
     participants
@@ -101,7 +105,7 @@ export function projectAuthorOrders(
   const edges = new Map<Item, Set<Item>>();
   const registered: Pair[] = [];
   const inferred: Pair[] = [];
-  let omitted = 0;
+  let omitted = Array.isArray(list) ? 0 : list.skippedBroken;
   let overflow = false;
   for (const row of rows) {
     if (!record(row) || !record(row.seen)) continue;
