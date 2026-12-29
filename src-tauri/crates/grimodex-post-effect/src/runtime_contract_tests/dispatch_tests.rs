@@ -596,7 +596,84 @@ async fn single_abort_after_dispatch_records_and_saves_before_cancelled_finish()
         .filter(|e| e.0 == "execution.cancelled")
         .collect();
     assert_eq!(cancelled.len(), 1);
-    assert_eq!(cancelled[0].1["phase"], "in_flight_future_dropped");
+    let events = f.events();
+    for (event_type, expected) in [
+        ("execution.cancelled", 1),
+        ("execution.succeeded", 0),
+        ("execution.failed", 0),
+        ("response.completed", 1),
+    ] {
+        assert_eq!(
+            events.iter().filter(|e| e.0 == event_type).count(),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn single_abort_all_after_dispatch_records_and_saves_before_cancelled_finish() {
+    let f = Fixture::new(
+        current_schema_runtime(),
+        Start::Single(single_args(SCENE, "hash")),
+        AiProvider::Anthropic,
+    );
+    let sent = f.start(0);
+    assert_eq!(f.host.rt.abort_registry().abort_all(), 1);
+    f.success(0, &sent).unwrap();
+    f.save(0, json!({"findings":[{"title":"saved"}]}))
+        .await
+        .unwrap();
+    assert_eq!(f.finish().status, "failed");
+    let events = f.events();
+    for (event_type, expected) in [
+        ("execution.cancelled", 1),
+        ("execution.succeeded", 0),
+        ("execution.failed", 0),
+        ("response.completed", 1),
+    ] {
+        assert_eq!(
+            events.iter().filter(|e| e.0 == event_type).count(),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn single_abort_after_dispatch_records_failure_without_saving() {
+    let f = Fixture::new(
+        current_schema_runtime(),
+        Start::Single(single_args(SCENE, "hash")),
+        AiProvider::Anthropic,
+    );
+    let sent = f.start(0);
+    assert!(f.abort());
+    f.registry
+        .record_post_effect_dispatch_result(
+            &f.owner,
+            &f.plans[0].key,
+            &sent,
+            Outcome::Failure {
+                message: "provider failed".into(),
+            },
+        )
+        .unwrap();
+    assert!(f
+        .save(0, json!({"findings":[{"title":"must not save"}]}))
+        .await
+        .is_err());
+    assert_eq!(f.finish().status, "cancelled");
+    let events = f.events();
+    for (event_type, expected) in [
+        ("execution.cancelled", 0),
+        ("execution.succeeded", 0),
+        ("execution.failed", 1),
+        ("response.completed", 0),
+    ] {
+        assert_eq!(
+            events.iter().filter(|e| e.0 == event_type).count(),
+            expected
+        );
+    }
 }
 
 #[tokio::test]

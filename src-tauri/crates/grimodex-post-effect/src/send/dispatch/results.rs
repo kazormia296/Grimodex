@@ -190,9 +190,12 @@ impl<H: DispatchHost> Registry<H> {
             };
             let response_audited = result.is_ok();
             let failure_message = result.as_ref().err().map(|error| error.message.clone());
-            if !run.multi && entry.rt.is_aborted(&entry.id) && response_audited {
+            let cancelled_after_dispatch =
+                !run.multi && entry.rt.is_aborted(&entry.id) && response_audited;
+            run.cancelled_after_dispatch |= cancelled_after_dispatch;
+            if cancelled_after_dispatch {
                 d.guard
-                    .append_cancelled_fallback()
+                    .append_cancelled(result)
                     .map_err(|_| AuditRejected)?;
             } else {
                 d.guard.append(result).map_err(|_| AuditRejected)?;
