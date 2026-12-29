@@ -23,9 +23,10 @@ vi.mock(
 
 import { describe, it, expect, beforeEach } from "vitest";
 import type { ComponentProps } from "react";
-import { render, act, screen } from "@testing-library/react";
+import { render, act, fireEvent, screen } from "@testing-library/react";
 import { userEvent } from "vitest/browser";
 import { gridBeatScope } from "@/features/editor/beat/gridBeatMutationQueue";
+import { hasUnresolvedMatrixBeatDrafts } from "@/lib/editorQuiescence";
 import { makeNodeData } from "@/test-utils/nodeFixture";
 import { getBeatDraft } from "./beatDraft";
 import { MatrixTable } from "./MatrixTable";
@@ -185,7 +186,7 @@ beforeEach(() => {
 it.each([
   ["header", "Add beat to this scene"],
   ["cell", "Add beat (with @列1)"],
-])("W2d: %s の追加メニューからはまだ欄を開かない", async (target, label) => {
+])("%s のビート追加は開いただけでは下書きを作らない", async (target, label) => {
   const onAddBeat = vi.fn(asyncNoop);
   renderMatrix({ onAddBeat });
   await settle();
@@ -198,7 +199,8 @@ it.each([
   await act(() => userEvent.click(item, { position: { x: 10, y: 10 } }));
   await settle();
   expect(item).not.toBeInTheDocument();
-  expect(screen.queryByRole("textbox")).toBeNull();
+  const input = screen.getByRole("textbox");
+  expect(input).toHaveValue(target === "cell" ? "@列1 " : "");
   expect(onAddBeat).not.toHaveBeenCalled();
   const column = target === "cell" ? columns[1].key : null;
   const field = JSON.stringify([gridBeatScope("s0"), column]);
@@ -210,6 +212,31 @@ describe("MatrixTable 章メニュー (real Chromium)", () => {
     id: "ch1",
     title: "第1章",
     nodeType: "folder",
+  });
+
+  it("章セルの + は外側クリックで場面を保存し、ビート稿を作らない", async () => {
+    const onAddScene = vi.fn(asyncNoop);
+    const onAddBeat = vi.fn(asyncNoop);
+    renderMatrix({
+      rows: [{ node: chapter, depth: 0, isFolder: true }],
+      onAddScene,
+      onAddBeat,
+    });
+    await settle();
+    await userEvent.hover(screen.getByTestId("mx-cell-0-1"));
+    await act(() => userEvent.click(screen.getByRole("button", { name: "+" })));
+    const input = screen.getByRole("textbox");
+    expect(hasUnresolvedMatrixBeatDrafts()).toBe(false);
+    await act(() => userEvent.keyboard("note"));
+    expect(hasUnresolvedMatrixBeatDrafts()).toBe(false);
+    expect(onAddScene).not.toHaveBeenCalled();
+    await act(async () => {
+      fireEvent.mouseDown(document.body);
+    });
+    expect(input).not.toBeInTheDocument();
+    expect(onAddScene).toHaveBeenCalledExactlyOnceWith("ch1", "e1", "note");
+    expect(onAddBeat).not.toHaveBeenCalled();
+    expect(hasUnresolvedMatrixBeatDrafts()).toBe(false);
   });
 
   async function chooseItem(target: "cell" | "header", label: string) {

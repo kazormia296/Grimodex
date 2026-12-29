@@ -69,6 +69,7 @@ export function ChatHistoryPanel() {
   } = useChatHistoryStore();
 
   const activeSessionId = useChatStore((s) => s.activeSessionId);
+  const waiting = useChatStore((s) => s.pendingUserQuestionBySession);
   const selectSession = useChatStore((s) => s.selectSession);
 
   const nodes = useTreeStore((s) => s.nodes);
@@ -350,6 +351,11 @@ export function ChatHistoryPanel() {
                         ? (nodeMap[group.nodeId]?.title ?? group.nodeId)
                         : "Project scope"}{" "}
                   › {group.sessionTitle}
+                  {waiting.has(sessionId) && (
+                    <span className="ml-1 text-primary">
+                      {t("chat.waitingForAnswer")}
+                    </span>
+                  )}
                   <span className="ml-1 font-normal opacity-60">
                     ({group.hits.length})
                   </span>

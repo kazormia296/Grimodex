@@ -15,6 +15,7 @@ import {
   cancelPendingTrash,
   captureSnippetDeletion,
 } from "@/features/trash-bin/captureHooks";
+import { afterLinkRestore } from "@/features/trash-bin/restoreLinks";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { createInFlightTracker } from "@/lib/inFlightTracker";
 import {
@@ -25,7 +26,6 @@ import {
 } from "@/lib/saveOutcome";
 import { notifyIfWorkspaceQuarantined } from "@/features/concurrency/notifyWorkspaceQuarantined";
 import { applyUndoJournal } from "@/features/agent-writes/undoJournal";
-import type { CanonicalWriteReceipt } from "@/features/native-writes/writeContext";
 import {
   createOwnerStickyMemory,
   snippetStickyKeys,
@@ -451,11 +451,15 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
     if (before && !useGlobalHistoryStore.getState().isReplaying) {
       await stickies.capture(id, snippetStickyKeys(id));
     }
-    let deletionReceipt: CanonicalWriteReceipt | undefined;
+    let deletionReceipt: Awaited<ReturnType<typeof snippetApi.deleteSnippet>>;
     try {
       deletionReceipt = await snippetApi.deleteSnippet(
         getCurrentProjectId(),
         id,
+        {
+          collectLinks:
+            !!before && !useGlobalHistoryStore.getState().isReplaying,
+        },
       );
       set((state) => ({
         entries: state.entries.filter((e) => e.id !== id),
@@ -473,9 +477,13 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
 
     const captured = { ...before };
     const trashTempId = `trash-snippet-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    let linkReceiptId = deletionReceipt.linkSnapshot?.receiptId;
     captureSnippetDeletion({
       projectId: captured.projectId,
+      linkSnapshot: deletionReceipt.linkSnapshot,
       snippet: captured,
+      usageCount: deletionReceipt.usageCount,
+      sourceChatMessageId: deletionReceipt.sourceChatMessageId,
       tempId: trashTempId,
       stickies: stickies.captured(id),
     });
@@ -487,8 +495,10 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
       operationId: journalId,
       entityId: captured.id,
       async undo() {
+        const result = await applyUndoJournal(journalId, "undo", {
+          linkReceiptId,
+        });
         cancelPendingTrash(trashTempId);
-        await applyUndoJournal(journalId, "undo");
         await stickies.restore(captured.id);
         const restored = await snippetApi.getSnippet(
           captured.projectId,
@@ -503,10 +513,14 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
             restored,
           ],
         }));
+        await afterLinkRestore(captured.projectId, result ?? {});
       },
       async redo() {
         await stickies.capture(captured.id, snippetStickyKeys(captured.id));
-        await applyUndoJournal(journalId, "redo");
+        const result = await applyUndoJournal(journalId, "redo", {
+          collectLinks: true,
+        });
+        linkReceiptId = result?.linkSnapshot?.receiptId;
         set((state) => ({
           entries: state.entries.filter((e) => e.id !== captured.id),
           selectedSnippet:

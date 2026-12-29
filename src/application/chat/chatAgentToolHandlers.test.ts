@@ -41,6 +41,7 @@ vi.mock("./agentRunNotifyAvailability", () => ({
   },
 }));
 
+import { createChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
 import {
   createAskUserToolHandler,
   createChatResearchSubagentHandler,
@@ -52,10 +53,12 @@ import {
 it("正規化した質問を保留を開く前に積み、不正な質問は積まない", () => {
   const checkpoint = vi.fn();
   const set = vi.fn();
-  const runtime = { register: vi.fn(), resolve: vi.fn(), cancel: vi.fn() };
+  const runtime = createChatUserQuestionRuntime();
   const input = {
     set,
     runtime,
+    projectId: "project",
+    sceneId: "scene",
     getSessionId: () => "session",
     dismissNote: "回答なし",
     checkpoint,
@@ -70,7 +73,7 @@ it("正規化した質問を保留を開く前に積み、不正な質問は積�
   expect(checkpoint).toHaveBeenCalledWith({
     kind: "question",
     toolUseId: "ask",
-    spec: set.mock.calls[0][0].pendingUserQuestion.spec,
+    spec: set.mock.calls[0][0].pendingUserQuestionBySession.get("session").spec,
   });
   expect(checkpoint.mock.invocationCallOrder[0]).toBeLessThan(
     set.mock.invocationCallOrder[0],
