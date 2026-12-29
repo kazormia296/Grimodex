@@ -2749,7 +2749,8 @@ export function registerIpcRouter(
                       )
                     : cmd === "send_chat_message_stream"
                       ? streamShotOf(backend)
-                      : cmd === "send_agent_message" ||
+                      : cmd === "send_inline_ai_stream" ||
+                          cmd === "send_agent_message" ||
                           cmd === "abort_chat_stream"
                         ? singleShotAgentOf(
                             sceneWrite ? sceneWrite.wrap(backend) : backend,
