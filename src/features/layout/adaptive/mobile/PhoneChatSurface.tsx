@@ -1,4 +1,6 @@
 import {
+  lazy,
+  Suspense,
   useEffect,
   useId,
   useLayoutEffect,
@@ -31,10 +33,17 @@ import {
 } from "@/features/chat/chatInputDraftStorage";
 import { useTranslation } from "react-i18next";
 
+const ChatFigureTranscriptText = lazy(() =>
+  import("@/features/chat/figure/ChatFigureTranscriptText").then((module) => ({
+    default: module.ChatFigureTranscriptText,
+  })),
+);
+
 export interface PhoneChatMessage {
   id: string;
   role: "user" | "assistant";
   text: string;
+  metadata?: string | null;
   streaming?: boolean;
 }
 
@@ -374,6 +383,11 @@ export function PhoneChatSurface({
             className="rounded border p-3"
           >
             <p className="m-0 whitespace-pre-wrap">{message.text}</p>
+            {message.role === "assistant" && (
+              <Suspense fallback={null}>
+                <ChatFigureTranscriptText metadata={message.metadata} />
+              </Suspense>
+            )}
             {message.streaming && (
               <span className="text-xs text-muted-foreground">
                 {t("mobileWorkspace.surfaces.ai.streaming")}
