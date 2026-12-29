@@ -2,7 +2,7 @@ use super::*;
 use crate::db::attribution_v2::attribution_report_v2;
 use serde_json::{json, Value};
 
-const NOTE: &str = "Counts come from authorship marks in the saved text, in UTF-16 code units. v1 summed stored span ranges, so figures can differ.";
+const NOTE: &str = "Counts come from authorship marks in the saved text, in UTF-16 code units. v1 summed stored span ranges, so figures can differ. Unreadable values are excluded from the totals and counted in uncountedRows.";
 
 fn doc(text: &str, source: &str, model: Option<&str>) -> String {
     let mut attrs = json!({"source": source});

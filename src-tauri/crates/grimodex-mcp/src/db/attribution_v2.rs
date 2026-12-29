@@ -8,7 +8,7 @@ use rusqlite::{params, Connection};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-const NOTE: &str = "Counts come from authorship marks in the saved text, in UTF-16 code units. v1 summed stored span ranges, so figures can differ.";
+const NOTE: &str = "Counts come from authorship marks in the saved text, in UTF-16 code units. v1 summed stored span ranges, so figures can differ. Unreadable values are excluded from the totals and counted in uncountedRows.";
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -18,7 +18,7 @@ pub(crate) struct AttributionReportV2 {
     unit: &'static str,
     scope: &'static str,
     totals: TotalsV2,
-    /// 読めない値（先頭が `{` なのに parse できない本文・概要・断片）の数。件数・内訳には入れない。
+    /// 読めない値の数。Codex と Phase の本文・概要は別々に数え、同じ行の読めた値は合計に含める。
     uncounted_rows: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     by_kind: Option<ByKindV2>,

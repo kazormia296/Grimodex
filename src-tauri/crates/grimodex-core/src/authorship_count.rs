@@ -254,6 +254,12 @@ mod tests {
     }
 
     #[test]
+    fn try_count_skips_leading_whitespace_before_unreadable_objects() {
+        let inputs = [" \n{\"type\":\"doc\"", "\u{3000}{\"type\":\"doc\""];
+        assert_eq!(inputs.map(try_count_json_or_plain), [None, None]);
+    }
+
+    #[test]
     fn try_count_separates_split_marks_and_unreadable_values() {
         let split = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"\ud83d","marks":[{"type":"authorship","attrs":{"source":"ai","model":"m1"}}]},{"type":"text","text":"\ude00"}]}]}"#;
         let counts = try_count_json_or_plain(split).expect("split marks are readable");
