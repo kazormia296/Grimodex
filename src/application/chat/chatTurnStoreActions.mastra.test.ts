@@ -911,6 +911,69 @@ describe("Mastra の道具だけの返答の保存", () => {
     expect(legacy.runAgentLoop).not.toHaveBeenCalled();
   });
 
+  it("初回の send-accepted より前に会話を離れたら受理時に非表示を通知する", async () => {
+    const respondNow = mastraMocks.start.getMockImplementation()!;
+    mastraMocks.start.mockImplementationOnce((request, dispatch) =>
+      respondNow(request, () => {
+        const dispatched = dispatch();
+        useChatStore.setState({ activeSessionId: "other" });
+        expect(mastraMocks.visibility).not.toHaveBeenCalled();
+        return dispatched;
+      }),
+    );
+    // 受理後の store 更新で購読が発火しなくても初回の同期が必要。
+    const context = executionContext();
+    context.tools = [{ name: "run_app_command" }];
+    context.isSessionVisible = () =>
+      useChatStore.getState().activeSessionId === session.id;
+    const attempt = createMastraTurnAttempt(admission, {
+      claimMastraTurn: () => true,
+      hasActiveMastraTurn: () => false,
+      releaseMastraTurn: vi.fn(),
+    })!;
+    await attempt.preflight;
+    await attempt.run(context);
+    expect(mastraMocks.visibility.mock.calls).toEqual([
+      [context.turnId, false],
+    ]);
+  });
+
+  it.each([false, true])(
+    "表示通知の失敗は最新の通知だけを戻し、次の切替で再び通知する（後続の通知: %s）",
+    async (hasNewerUpdate) => {
+      const warn = vi.spyOn(debugLog, "warn").mockImplementation(() => {});
+      mastraMocks.visibility.mockRejectedValueOnce(new Error("IPC failed"));
+      const respondNow = mastraMocks.start.getMockImplementation()!;
+      mastraMocks.start.mockImplementationOnce(async (request, dispatch) => {
+        const result = respondNow(request, dispatch);
+        useChatStore.setState({ activeSessionId: "other" });
+        if (hasNewerUpdate) {
+          useChatStore.setState({ activeSessionId: session.id });
+          useChatStore.setState({ activeSessionId: "other" });
+        }
+        await vi.waitFor(() =>
+          expect(warn).toHaveBeenCalledWith(
+            "ChatStore",
+            "update Mastra turn visibility",
+            expect.anything(),
+          ),
+        );
+        useChatStore.setState({ activeSessionId: session.id });
+        useChatStore.setState({ activeSessionId: "other" });
+        return result;
+      });
+      await useChatStore.getState().sendMessage("test");
+      expect(
+        mastraMocks.visibility.mock.calls.map(([, visible]) => visible),
+      ).toEqual(
+        hasNewerUpdate ? [false, true, false, true, false] : [false, false],
+      );
+      expect(mastraMocks.start).toHaveBeenCalledOnce();
+      expect(mastraMocks.cancel).not.toHaveBeenCalled();
+      expect(legacy.runAgentLoop).not.toHaveBeenCalled();
+    },
+  );
+
   it("別会話の表示に移っても開始した会話に利用者の発言と返答を保存する", async () => {
     respond({ finalText: "recovered" }, () => {
       expect(useChatStore.getState().isStreaming).toBe(true);

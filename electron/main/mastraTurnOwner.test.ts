@@ -9272,19 +9272,35 @@ describe("MP-5 main-owned question holds", () => {
             : { preset: "builtin:plan" },
       })),
     });
-    const sendQuestion = vi.fn(() => false);
+    const delivered: string[] = [];
+    let isToolDeclared: MastraAgentTurnInput["isToolDeclared"];
     const h = harness({
-      responses: [calls(1), calls(2)],
-      runTurn: (input) => driveCoreReadOwnerLoop(input),
-      sendQuestion,
+      responses: [calls(1), calls(2), calls(3)],
+      runTurn: (input) => {
+        isToolDeclared = input.isToolDeclared;
+        return driveCoreReadOwnerLoop(input);
+      },
+      sendQuestion: (_, question) => {
+        delivered.push(question.toolCallId);
+        void h.owner.answer(context, answerForQuestion(question));
+        return true;
+      },
       sendError: (index) => {
         // 送信後、モデルからの呼出しが届く前に表示を切り替える。
         if (index <= 2) {
-          const update = { turnId: TURN_A, sessionVisible: index === 2 };
-          expect(h.owner.cancel(other, update)).toMatchObject({ found: false });
-          expect(h.owner.cancel(context, update)).toMatchObject({
-            found: true,
-          });
+          const sessionVisible = index === 2;
+          expect(
+            h.owner.cancel(context, { turnId: TURN_A, sessionVisible }),
+          ).toMatchObject({ found: true });
+          expect(
+            h.owner.cancel(other, {
+              turnId: TURN_A,
+              sessionVisible: !sessionVisible,
+            }),
+          ).toMatchObject({ found: false });
+          // 2 回目は表示に戻っても送信時の宣言には含まれない。
+          for (const name of operations)
+            expect(isToolDeclared?.(name)).toBe(false);
         }
         return undefined;
       },
@@ -9300,16 +9316,55 @@ describe("MP-5 main-owned question holds", () => {
     );
     expect(
       h.sends.map(({ args }) => args.tools.map(({ name }) => name)),
-    ).toEqual([tools, ["get_ui_state"], tools]);
-    expect(sendQuestion).not.toHaveBeenCalled();
+    ).toEqual([tools, ["get_ui_state"], tools, tools]);
+    expect(delivered).toEqual(operations.map((name) => `3-${name}`));
     expect(result.loopResult?.stoppedReason).toBe("completed");
     expect(
       result.loopResult?.toolCallRecords.map((call) => call.resultSummary),
     ).toEqual(
-      [...operations, ...operations].map(
-        (name) => `Tool not available this turn: ${name}`,
-      ),
+      [...operations, ...operations]
+        .map((name) => `Tool not available this turn: ${name}`)
+        .concat(["answered", "answered"]),
     );
+  });
+
+  it("先行する質問の配信中に会話を離れたら順番待ちの画面操作を配信しない", async () => {
+    const delivered: string[] = [];
+    const h = harness({
+      runTurn: async (input) => {
+        await sendPreparedRequest(input, auditRequestFor(input), 0);
+        const { requestUiTool } = h.owner;
+        const first = requestUiTool(TURN_A, "first", "get_ui_state", {});
+        const command = requestUiTool(TURN_A, "command", "run_app_command", {
+          command: "focusScenes",
+        });
+        const layout = requestUiTool(TURN_A, "layout", "apply_layout_preset", {
+          preset: "builtin:plan",
+        });
+        await Promise.all([
+          first,
+          expect(command).rejects.toThrow(
+            "Tool not available this turn: run_app_command",
+          ),
+          expect(layout).rejects.toThrow(
+            "Tool not available this turn: apply_layout_preset",
+          ),
+        ]);
+      },
+      sendQuestion: (_, question) => {
+        delivered.push(question.toolCallId);
+        if (question.toolCallId !== "first") return false;
+        h.owner.cancel(context, { turnId: TURN_A, sessionVisible: false });
+        void h.owner.answer(context, answerForQuestion(question));
+        return true;
+      },
+    });
+    const { context } = h.newContext();
+    const request = startRequest(TURN_A, {
+      tools: ["get_ui_state", "run_app_command", "apply_layout_preset"],
+    });
+    completed(await h.owner.start(context, request));
+    expect(delivered).toEqual(["first"]);
   });
 
   it("limits UI operation attempts to the legacy ten per turn", async () => {

@@ -430,10 +430,13 @@ export function createMastraTurnAttempt(
             );
         let unwatchVisibility: (() => void) | undefined;
         let sessionVisible = true;
+        let visibilityRevision = 0;
         const syncVisibility = () => {
           if (context.signal.aborted) return;
           const visible = context.isSessionVisible();
           if (visible === sessionVisible) return;
+          const previous = sessionVisible;
+          const revision = ++visibilityRevision;
           sessionVisible = visible;
           void dependencies
             .updateMastraTurnVisibility(input.turnId, visible)
@@ -442,6 +445,8 @@ export function createMastraTurnAttempt(
                 throw new Error(`Mastra visibility returned ${outcome.kind}`);
             })
             .catch((error) => {
+              // 後続の切替を上書きせず、再通知は次の変更に任せる。
+              if (revision === visibilityRevision) sessionVisible = previous;
               runtimeValues.debugLog.warn(
                 "ChatStore",
                 "update Mastra turn visibility",
