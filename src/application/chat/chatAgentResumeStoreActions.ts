@@ -16,7 +16,11 @@ import {
   getAgentToolCallBudgetForContext,
   getToolTokenBudgetForContext,
 } from "@/features/chat/agent/modelLimits";
-import { toolsForChatRoute } from "@/../electron/shared/chatFigureTool";
+import { CHAT_FIGURES_OPEN } from "@/../electron/shared/chatFigureAvailability";
+import {
+  SHOW_FIGURE,
+  toolsForChatRoute,
+} from "@/../electron/shared/chatFigureTool";
 import { snapshotAgentTools } from "@/features/chat/agent/toolDefinitions";
 import {
   executeReadOnlyTool,
@@ -629,6 +633,14 @@ export async function resumeAgentRun(
                 activeSceneId: turn.activeSceneId ?? "",
                 activeProjectId: projectId,
                 effectiveSceneId: turn.effectiveSceneId,
+                ...(CHAT_FIGURES_OPEN
+                  ? {
+                      figureResumeAnchor: anchor,
+                      showFigureAvailable: tools.some(
+                        ({ name }) => name === SHOW_FIGURE,
+                      ),
+                    }
+                  : {}),
                 chatScope: state.chatScope,
                 scopeAnchorId: state.scopeAnchorId,
                 threadFocus: state.threadFocusOverride,

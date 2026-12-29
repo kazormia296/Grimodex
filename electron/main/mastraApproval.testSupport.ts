@@ -31,13 +31,20 @@ export function approvalFixture(autoAnswer = true) {
       isCurrent: () => true,
       transact: (op) => op(1),
     }),
-    openApproval: vi.fn(async () => ({
+    openApproval: vi.fn(async (input) => ({
       ...state,
+      version: input.expectedVersion + 1,
       status: "waiting_approval" as const,
       interactionVersion: 0,
     })),
-    decideApproval: vi.fn(async () => state),
-    invalidateApproval: vi.fn(async () => state),
+    decideApproval: vi.fn(async (input) => ({
+      ...state,
+      version: input.expectedVersion + 1,
+    })),
+    invalidateApproval: vi.fn(async (input) => ({
+      ...state,
+      version: input.expectedVersion + 1,
+    })),
     interruptForApprovalTimeout: vi.fn(async () => ({
       ...state,
       status: "interrupted" as const,
