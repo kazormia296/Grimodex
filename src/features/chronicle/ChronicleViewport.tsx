@@ -1128,7 +1128,7 @@ export function ChronicleViewport({
     if (dir === "left" || dir === "right") {
       const sorted = lanes[curLaneIdx].markers
         .map((mk) => mk.eventId)
-        .sort((a, b) => cxOf(a) - cxOf(b) || a.localeCompare(b));
+        .sort((a, b) => cxOf(a) - cxOf(b) || (a < b ? -1 : a > b ? 1 : 0));
       const idx = sorted.indexOf(curMarkerId);
       const nIdx = dir === "left" ? idx - 1 : idx + 1;
       if (nIdx >= 0 && nIdx < sorted.length) target = sorted[nIdx];

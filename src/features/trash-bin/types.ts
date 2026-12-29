@@ -87,6 +87,8 @@ export interface ScenePayload extends SceneRestoreFields {
   body: string; // ProseMirror JSON を JSON.stringify したもの
   /** unplacedBeatsDoc (JSON 配列) を生のまま保持 */
   beats: string;
+  /** 未配置ビートを読めず、beats に代わりの "[]" を入れた場合のみ。 */
+  unplacedBeatsUnreadable?: true;
   povCharacterId: string | null;
   folderHintId: string | null;
   folderHintName: string | null;

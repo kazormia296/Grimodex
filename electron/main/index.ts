@@ -56,6 +56,7 @@ import {
 } from "./sessionWork/sessionPlanProposal.js";
 import type { CommandArgs, LegacyRunRecording } from "./ipc.js";
 import { createMastraAgentLoader } from "./mastraAgentLoader.js";
+import { mastraMemoryOwnerWiring } from "./mastraMemoryOwnerWiring.js";
 import {
   createMainO200kTokenizer,
   resolveMainTokenizerAssetPaths,
@@ -73,6 +74,7 @@ import {
   createMainGrantInFlight,
 } from "./mainGrant.js";
 import { createAiStreamTerminalTracker } from "./aiStreamTerminals.js";
+import { observeMainBackendEvent } from "./roundTripStreamTap.js";
 import {
   createProfileActivationController,
   createProfileEgressStatusNotifier,
@@ -679,6 +681,9 @@ if (!gotSingleInstanceLock) {
     // candidate. Closed, no recorder, egress participant or timer is created
     // and the shutdown step below does nothing.
     const AGENT_RUN_RECORDING_ENABLED = false;
+    // 開ける前に、旗 L（mastraAgentTurnOpen）と記録の旗（AGENT_RUN_RECORDING_ENABLED）を開き、
+    // memoryRunRecorder を配線し、どちらの記録が持つかを決める。
+    const MASTRA_MEMORY_OWNER_ENABLED = false;
     // A3 の記録の旗と 3-4② がそろってから開ける。
     const LEGACY_AGENT_APPROVAL_ENABLED = false;
     // Gate A2's approval waits: one instance, shared by the recording and the
@@ -720,6 +725,16 @@ if (!gotSingleInstanceLock) {
       ...("recordingState" in agentRunRecording && {
         runRecording: agentRunRecording,
       }),
+      ...mastraMemoryOwnerWiring({
+        enabled: MASTRA_MEMORY_OWNER_ENABLED,
+        open: mastraAgentTurnOpen,
+        backend,
+      }),
+      approval: {
+        runs: agentApprovalRuns,
+        waits: agentApprovalWaits,
+        recorder: agentRunRecording.approvalRecorder,
+      },
       backend,
       tokenizer: createMainO200kTokenizer(() =>
         resolveMainTokenizerAssetPaths({
@@ -1143,6 +1158,7 @@ if (!gotSingleInstanceLock) {
     registerEventBus(
       backend,
       (channel, payload) => {
+        observeMainBackendEvent(channel, payload);
         narrativeFreshness.handleBackendEvent(channel, payload);
         narrativeMaintenanceTriggers?.handleBackendEvent(channel, payload);
         // A replaced workspace binding ends the Mastra turns whose identity

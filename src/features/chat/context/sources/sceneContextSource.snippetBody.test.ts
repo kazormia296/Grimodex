@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import * as visibility from "@/features/codex/context/codexHiddenFromAi";
 import type { Snippet } from "@/features/snippets/api";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import { installSnippetBodyReader } from "@/features/trash-bin/snippetBodyText";
@@ -76,7 +77,16 @@ function snippet(content: string | null | undefined): Snippet {
   } as unknown as Snippet;
 }
 
-function request(overrides: { sessionId?: string; activeSnippet?: boolean }) {
+const entries = [
+  { id: "v", name: "今の名", contextMode: "mentioned" },
+  { id: "h", name: "秘名", contextMode: "hidden" },
+].map((e) => ({ ...e, type: "character", projectId: "project-1" }));
+
+function request(overrides: {
+  sessionId?: string;
+  activeSnippet?: boolean;
+  mentions?: boolean;
+}) {
   return createSceneTurnContextRequest({
     requestId: "request-1",
     purpose: "live",
@@ -111,14 +121,14 @@ function request(overrides: { sessionId?: string; activeSnippet?: boolean }) {
     sourceSnapshot: {
       scene: { id: "scene-1", title: "Scene", content: "Body" },
       project: { title: "Project", language: "en" },
-      prefetchedCodexEntries: [],
+      prefetchedCodexEntries: overrides.mentions ? (entries as never) : [],
     },
   });
 }
 
-async function pinned(content: string | null | undefined) {
+async function pinned(content: string | null | undefined, mentions = false) {
   const result = await collectSceneContext(
-    request({ sessionId: "session-1" }),
+    request({ sessionId: "session-1", mentions }),
     createSceneContextSourceDeps({
       listTreeNodes: () => [sceneNode],
       listPinnedSnippets: async () => [
@@ -154,6 +164,66 @@ describe("sceneContextSource の断片の本文", () => {
   beforeAll(() => {
     // 試験環境は未登録で、未登録の fallback は非 JSON の本文を生のまま返す。
     installSnippetBodyReader();
+  });
+
+  const content =
+    "<p>@手書き" +
+    ["v", "h", "missing"]
+      .map(
+        (id) =>
+          `<span data-label="旧名" data-type="mention" data-id="${id}">@旧名</span>`,
+      )
+      .join("") +
+    "</p>";
+
+  it("pin・tab・setup・payoff・open の言及を場面で一度だけ判定する", async () => {
+    const check = vi.spyOn(visibility, "visibleCodexForAi").mockResolvedValue({
+      ids: ["v", "missing"],
+      summaries: new Map(),
+      suppressed: new Set(["v"]),
+    });
+    const item = {
+      title: "題",
+      intent: `${content}<span data-codex-semantic-link="" data-codex-entry-label="秘名">文</span>`,
+    };
+    const { promptInput } = await collectSceneContext(
+      request({ sessionId: "s", activeSnippet: true, mentions: true }),
+      createSceneContextSourceDeps({
+        listTreeNodes: () => [sceneNode],
+        listPinnedSnippets: async () => [
+          { id: "p", title: "題", content, pinnedType: "snippet" },
+        ],
+        getSnippet: async () => snippet(content),
+        getSceneForeshadow: async () =>
+          ({ setups: [item], payoffs: [item] }) as never,
+        listOpenForeshadows: async () => [item] as never,
+      }),
+    );
+    expect
+      .soft(promptInput.pinnedSnippets?.[0]?.content)
+      .toBe("@手書き@今の名");
+    expect.soft(promptInput.activeTabContent?.content).toBe("@手書き@今の名");
+    for (const row of [
+      promptInput.sceneForeshadow?.setups[0],
+      promptInput.sceneForeshadow?.payoffs[0],
+      promptInput.openForeshadows?.[0],
+    ]) {
+      expect.soft(row?.intent).toBe("<p>@手書き@今の名</p>文");
+    }
+    expect(item.intent).toContain("旧名");
+    expect(check).toHaveBeenCalledExactlyOnceWith(["v", "h", "missing"], {
+      projectId: "project-1",
+      sceneId: "scene-1",
+    });
+    check.mockRestore();
+  });
+
+  it("判定の例外時は名前なし", async () => {
+    const check = vi
+      .spyOn(visibility, "visibleCodexForAi")
+      .mockRejectedValue(new Error("DB"));
+    expect(await pinned(content, true)).toBe("@手書き");
+    check.mockRestore();
   });
 
   for (const path of PATHS) {

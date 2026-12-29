@@ -141,6 +141,7 @@ export interface CaptureSceneOpts {
   /** unplacedBeatsDoc — TreeNodeData には載っていないので呼び出し側で渡す。未指定なら "[]" */
   beats?: string;
   sceneFields?: SceneRestoreFields;
+  unplacedBeatsUnreadable?: boolean;
   /** 親フォルダの表示名 (削除時点の値、Tree から解決して渡す) */
   folderHintName: string | null;
   tempId: string;
@@ -158,7 +159,10 @@ function arrayLength(doc: unknown): number | null {
   }
 }
 
-export { arrayLength as unplacedBeatCount };
+/** 未配置ビートの件数（読めない時は null）。 */
+export function unplacedBeatCount(doc: unknown): number | null {
+  return arrayLength(doc);
+}
 
 export function captureSceneDeletion(opts: CaptureSceneOpts): void {
   const {
@@ -177,7 +181,7 @@ export function captureSceneDeletion(opts: CaptureSceneOpts): void {
 
   const bodyText = extractPlainText(content);
   const kept = stickyField(opts.stickies);
-  // 作中日付は既定値以外の組、または読み取りの印を受け取る。
+  // タイトルには既定名が入るため判定に含めない。作中日付・紐づけ・付箋・未配置ビートを見る。
   if (
     allBlank(
       bodyText,
@@ -190,7 +194,8 @@ export function captureSceneDeletion(opts: CaptureSceneOpts): void {
     !sceneFields?.chronicleUnreadable &&
     !sceneFields?.aliasesUnreadable &&
     !kept.stickies &&
-    !arrayLength(beats)
+    !opts.unplacedBeatsUnreadable &&
+    !unplacedBeatCount(beats)
   )
     return;
   const bodyPreview = truncate(bodyText, BODY_PREVIEW_MAX);
@@ -203,6 +208,7 @@ export function captureSceneDeletion(opts: CaptureSceneOpts): void {
     body: content || "{}",
     beats: beats ?? "[]",
     ...sceneFields,
+    ...(opts.unplacedBeatsUnreadable ? { unplacedBeatsUnreadable: true } : {}),
     povCharacterId: node.povCharacterId ?? null,
     folderHintId: node.parentId ?? null,
     folderHintName,

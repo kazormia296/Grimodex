@@ -65,6 +65,9 @@ function mockBackend(): NapiMemoryBackendLike & NapiMemoryVectorBackendLike {
   return {
     memoryEmbedTexts: vi.fn(),
     memoryStepPersist: vi.fn(),
+    memoryStepOpen: vi.fn(),
+    memoryStepFill: vi.fn(),
+    memoryStepClose: vi.fn(),
     memoryStepRead: vi.fn(),
     memoryThreadRead: vi
       .fn()
@@ -93,7 +96,9 @@ function mockBackend(): NapiMemoryBackendLike & NapiMemoryVectorBackendLike {
 describe("Mastra Memory flag M seam", () => {
   beforeEach(() => {
     mocks.configs.length = 0;
-    mocks.generate.mockClear();
+    mocks.generate
+      .mockClear()
+      .mockResolvedValue({ response: { dbMessages: [] } });
   });
 
   it("leaves Agent memory unset while flag M is closed", async () => {
@@ -111,14 +116,39 @@ describe("Mastra Memory flag M seam", () => {
     );
   });
 
+  it.each([true, undefined])(
+    "作品行がない会話の初回だけ記憶を用意する (agentOff=%s)",
+    async (agentOff) => {
+      const native = mockBackend();
+      vi.mocked(native.memoryResourceRead).mockResolvedValue("null");
+      vi.mocked(native.memoryResourceWrite).mockResolvedValue('{"id":"r1"}');
+      await new MemoryRuntimeOwner(native).withTurn(
+        () => {},
+        (backend) =>
+          createMastraAgentRuntime().runTurn({
+            ...turn({ backend, projectId: "p1", chatSessionId: "s1" }),
+            agentOff: agentOff ? true : undefined,
+          }),
+      );
+      expect(native.memoryResourceWrite).toHaveBeenCalledExactlyOnceWith({
+        operation: "save",
+        projectId: "p1",
+        id: expect.any(String),
+      });
+      expect(native.memoryThreadWrite).not.toHaveBeenCalled();
+      expect(native.memoryVectorQuery).not.toHaveBeenCalled();
+    },
+  );
+
   it("uses the Native adapters when flag M is open", async () => {
-    await new MemoryRuntimeOwner(mockBackend()).withTurn(
+    const result = await new MemoryRuntimeOwner(mockBackend()).withTurn(
       () => {},
       (backend) =>
         createMastraAgentRuntime().runTurn(
           turn({ backend, projectId: "p1", chatSessionId: "s1" }),
         ),
     );
+    expect(result).toEqual({ memorySaved: false });
 
     const memory = mocks.configs[0]?.memory;
     expect(memory).toBeInstanceOf(Memory);

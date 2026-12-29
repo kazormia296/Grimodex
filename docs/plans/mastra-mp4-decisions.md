@@ -45,11 +45,11 @@ MP-3 は tool 0・1 step の骨格だった。MP-4 は、main の loop が tool 
 
 | # | 決定 | この文書での扱い |
 |---|---|---|
-| 1 | turn 開始の wire に `projectId`・`currentSceneId`・`chatMessageId` の 3 欄を 1 回の契約変更で足す。main の検査は形式だけ（非空・turn 内の整合・`"default-project"` の拒否）。書き先は legacy と同じ project の chain（実在確認はしない。Codex app-server と同じ強さ） | DR-MP4-1、2、23。細部は回答 1 で確定 |
+| 1 | turn 開始の wire は `projectId`・`currentSceneId`・`chatMessageId` と、後から足した `projectLoaded` の 4 欄。main は形式を検査し、`"default-project"` は未確定のときだけ拒否する。書き先は legacy と同じ project の chain（実在確認はしない。Codex app-server と同じ強さ） | DR-MP4-1、2、23。細部は回答 1 で確定 |
 | 2 | U-7 は (D) 混合。データ read 約 21 本は核を共有 module に出し、main から既存の `backend.dbExecute` と既存の Native の typed 呼出しで同じ SQL を発行（新しい N-API なし）。`get_ui_state`・`ask_user` は MP-5 の RPC。help 2 本は設計で決める。MP-4 の間は main の tool が 44 本そろわない | DR-MP4-3〜11、19 |
 | 3 | U-4(f) は DR-MP3-3 どおり IR を開ける lane へ延期。MP-4 でも chat IR は閉。main の tool に IR を呼ぶ executor が無いことを静的試験で固定する（`chatAgentIr.test.ts:162`†、`:193`† の拡張）。plan・threat-model の記載を揃える（文言は「IR を開ける lane まで閉〔MP-4 を含む〕」） | DR-MP4-21、第 9 節 |
 | 回答 1 | `currentSceneId` は `string \| null`。空文字は null に写す。null は legacy どおり年表の secret を「隠す」側（`toolExecutors.ts:549-553`†、`chronicleSecrecy.ts:77`†）。`projectId`・`currentSceneId`・`chatMessageId` は start で 1 回束ね、turn 中は変えない。実在の照合はしない | DR-MP4-1。C-1 は解消 |
-| 回答 2 | 4a は 3 欄だけで先に進める。4c の wire（tool の名前、予算と制御 message、窓・出力予約・fallback の system、結果と進捗、C-6 で必要なら `fullyInjectedIds`）は、設計がそろってから 1 回にまとめて別に伺う。契約変更は計 2 回（4a の 3 欄と 4c-1 の wire 一式） | 第 5 節、Q4 |
+| 回答 2 | 4a は 3 欄だけで先に進める。4c の wire（tool の名前、予算と制御 message、窓・出力予約・fallback の system、結果と進捗、C-6 で必要なら `fullyInjectedIds`）は、設計がそろってから 1 回にまとめて別に伺う。契約変更は計 3 回（4a の 3 欄、`projectLoaded` の追補、4c-1 の wire 一式） | 第 5 節、Q4 |
 | 回答 3 | main の DB 直読みは JS の防御で行い、脅威モデルに追記する。防御：送信前の SELECT 検査、marker の事後検出、表の allowlist と IR 非参照の静的試験、read の前後の `assertLive`、caller の timeout（legacy と同じ既存の定数を共有 module に出す。`db_execute`・`fts_search` は 10 秒〔`src/lib/tauri.ts:19`†、`:238`†、`:362-389`†〕、semantic 2 本は 5 分〔`:268-270`†〕）、W の行。残るリスク：unrestricted では Native に read-only の強制が無い。脅威モデル（確定文書）に T13・D16・W11・残るリスクの行と改訂の記録を足した（**反映済み**） | DR-MP4-4、5、第 9.2 節。C-4 は解消 |
 
 ### 1.4 範囲外
@@ -59,9 +59,8 @@ Context Creator、live harness、`browser-mock.ts`、packaged の検査（MP-13�
 
 ## 2. 信頼境界
 
-- **renderer が得る権限**：新しい IPC は無い（start・cancel は MP-3 の既存）。新しい契約は、**4a の start request の 3 欄（承認済み。回答 1）**と、
-  **4c-1 の wire 一式（未承認。Q4）**の計 2 回だけ（回答 2）。
-  3 欄は renderer の自己申告で、legacy と同じ強さ。main は形式だけを検査し、強めない。実在も確かめない。
+- **renderer が得る権限**：新しい IPC は無い（start・cancel は MP-3 の既存）。新しい契約は、**4a の start request の 3 欄（承認済み。回答 1）**、**`projectLoaded` の追補**、**4c-1 の wire 一式（未承認。Q4）**の計 3 回。
+  4 欄は renderer の自己申告。main は形式を検査し、作品の実在・所属は確かめない。`default-project` は、作品 0 件の DB に migrate が作る行であり、どの作業場の DB にも在る唯一の作品 id。UUID の作品と違い、Native の外部キーは後ろ盾にならない。残る守りは、送信直前の権限の再確認（`chatTurnMastraEngine.ts` の送信前の確認）と、切替中に Main が返す busy。renderer の申告を Main が信じる形になった。
 - **新しい契約の候補（未承認。Q4 に一括）**：tools の wire の形（名前の list だけを推奨）、結果と進捗の wire、loop 規則の入力（予算・上限・制御 message 3 本・UI 言語）、
   step ごとの payload 確定の入力（窓・出力予約・fallback の system など）、C-6 で必要なら `fullyInjectedIds`。
   cancel の lane は新しい契約にせず、既存の契約の範囲で決めた（DR-MP4-27）。決めるのは 4c-1 の前。
@@ -97,9 +96,9 @@ Context Creator、live harness、`browser-mock.ts`、packaged の検査（MP-13�
 
 | 層 | 変更 | PR |
 |---|---|---|
-| renderer | engine 分岐（pure な判定関数＋start 呼出し）、3 欄の組立、default-project では start を呼ばない、gate-closed の記憶、scene write の flush（**Mastra の分岐に入ってからだけ**。DR-MP4-9）、authority の watcher と lease 通知での cancel（DR-MP4-26、29）、pending の start を 1 本に保つこと（DR-MP4-27）、audit export 用の registry への予約・完了（DR-MP4-31）。legacy の呼出し順は変えない | 4c-2（3 欄の型追従は 4a） |
-| IPC・wire | `mastraAgentTurnWire.ts` に 3 欄（START_KEYS 7→10）。`tools`・結果・進捗・予算などの形は Q4 | 4a／4c-1 |
-| main | owner の Turn に 3 欄を束ねる。sink の projectId・chatMessageId。read port、db adapter、IR を含まない tool の定義 module（DR-MP4-30）、IPC の timeout 定数の共有 module（DR-MP4-4）、rules module、tool の execute wrapper、**adapter の begin の前の注入点（DR-MP3-28 の境界の改訂。DR-MP4-28）**、send の直前の policy 判定（DR-MP4-26） | 4a／4b／4c-1 |
+| renderer | engine 分岐（pure な判定関数＋start 呼出し）、4 欄の組立、未確定の default-project では start を呼ばない、gate-closed の記憶、scene write の flush（**Mastra の分岐に入ってからだけ**。DR-MP4-9）、authority の watcher と lease 通知での cancel（DR-MP4-26、29）、pending の start を 1 本に保つこと（DR-MP4-27）、audit export 用の registry への予約・完了（DR-MP4-31）。legacy の呼出し順は変えない | 4c-2（3 欄の型追従は 4a） |
+| IPC・wire | `mastraAgentTurnWire.ts` に当初の 3 欄（START_KEYS 7→10）と `projectLoaded`（14→15）。`tools`・結果・進捗・予算などの形は Q4 | 4a／4c-1 |
+| main | owner の Turn に 4 欄を束ねる。sink の projectId・chatMessageId。read port、db adapter、IR を含まない tool の定義 module（DR-MP4-30）、IPC の timeout 定数の共有 module（DR-MP4-4）、rules module、tool の execute wrapper、**adapter の begin の前の注入点（DR-MP3-28 の境界の改訂。DR-MP4-28）**、send の直前の policy 判定（DR-MP4-26） | 4a／4b／4c-1 |
 | N-API | **変更なし**（新しい command なし）。既存の `dbExecute` と typed read の run を再利用 | - |
 | Rust | **変更なし**（ai_audit は scope 一致を既に照合する。`ai_audit.rs:1784-1797`、未再確認）。試験 fixture のみ：`mastra_wire_parity_tests.rs` に M4 の部分集合（DR-MP4-17） | 4c-1 |
 | MCP | 変更なし。standalone MCP は別経路 | - |
@@ -114,7 +113,7 @@ Owner／Boundary／Consumer は略記する。Status は `unknown` なら実装�
 
 | ID | Flow / variant | Owner | Boundary・検証 | Consumer | 保つ不変条件 | Fallback | 検証 | Status |
 |---|---|---|---|---|---|---|---|---|
-| P1 | start：3 欄が valid、admitted | owner | parser（形式）＋事前検査（default-project） | sink、runtime | 3 欄は start で 1 回束ね turn 中に変えない | - | wire／owner／gate test、journey | planned |
+| P1 | start：4 欄が valid、admitted | owner | parser（形式）＋事前検査（未確定の default-project を拒否） | sink、runtime | 4 欄は start で 1 回束ね turn 中に変えない | - | wire／owner／gate test、journey | planned |
 | P2 | start：refused（invalid／unsupported／gate-closed／busy／restricted） | renderer 分岐、owner | typed refusal | legacy | 準備の例外は legacy へ。admit 後の失敗は再送しない | legacy | 分岐の pure 関数 test | planned |
 | P3 | main の `dbExecute` read（own-data） | read port | 送信前の検査（SELECT・method・params）、marker 'read' 確認、object の行、throw で fail-closed、`profileClosed()` の 3 状態、caller の timeout（既存の定数。DR-MP4-4） | core | unrestricted だけで動く。SELECT だけ | turn を失敗にする | adapter 単体（Native を呼ばない spy）、実 addon の fixture 比較 | planned（K-6 は unknown） |
 | P4 | main の typed read 4 本 | read port | 4 本は名前固定の method（literal key の `NAPI_COMMANDS`。cmd を引数に取らない）、semantic は identity の workspace を pin | core | pin 無しの 2 本は assertLive の前後検査で補う | 同上 | adapter 単体、静的試験、pipeline spec | planned |
@@ -152,7 +151,7 @@ Owner／Boundary／Consumer は略記する。Status は `unknown` なら実装�
 GDX-PRECHECK-001 の項目（entry、admission closure、pending-start、handle の所有、cancellation、有限の待ち、終了の証跡、error／timeout／onClosed の所有、永続の再起動状態）を、行ごとに書く。
 
 - **P1、P2（start）**：entry は start と cancel の 2 本（MP-3 の既存）。admission closure は gate、quit、profile closed、sender、
-  switchDepth、busy、上限（`mastraTurnOwner.ts:551-583`†）。3 欄の検査は admission の前（parser）と事前検査（unsupported）に置き、admission の順は変えない。
+  switchDepth、busy、上限（`mastraTurnOwner.ts:551-583`†）。4 欄の検査は admission の前（parser）と事前検査（unsupported）に置き、admission の順は変えない。
   pending-start は MP-3 と同じ。新しい待ち時間は作らない。
 - **P3、P4（read の in-flight）**：owner は Turn。read は開始の直前に `profileClosed()`（3 状態）を含む `assertLive` を同期で通し、await の後に `forcedCause` と `assertLive` を再確認して、
   外れたら結果を捨てる。in-flight は send と別の counter で数え、slot の解放と quiesce の待ちに含める（現状は send だけ。`nativeInFlight`）。
@@ -176,10 +175,11 @@ GDX-PRECHECK-001 の項目（entry、admission closure、pending-start、handle 
 
 ## 4. 技術判断
 
-### DR-MP4-1 wire の 3 欄と検査（決定・回答 1＋技術判断）
+### DR-MP4-1 wire の 4 欄と検査（決定・回答 1＋技術判断）
 
 - 決定（2026-11-21）：`projectId`・`currentSceneId`・`chatMessageId` を start request に足す。START_KEYS を 7 から 10 にする。
-- 回答 1（2026-11-21 午後）：`currentSceneId` は `string | null`。空文字は null に写す。3 欄は start で 1 回束ね、turn 中は変えない。実在の照合はしない。
+- 回答 1（2026-11-21 午後）：`currentSceneId` は `string | null`。空文字は null に写す。実在の照合はしない。
+- 追補（2026-12-28、問740 A（利用者の回答。統合経由））：4 欄目の `projectLoaded` は必須の boolean。renderer の preflight で `turnProjectId` を決めるのと同じ同期区間に、`projectPublication.projectId` が非 null で `turnProjectId` と一致し、捕捉した作業場の identity が非 null で現在のものと一致するときだけ真にする。読み込み状態の名前では判定せず、start の組立時にも読み直さない。
 - 検査（形式だけ）：
   - `projectId`、`chatMessageId`：非空・trim 済み・200 字以下（既存の `isTrimmedId`。`mastraAgentTurnWire.ts:338-345`†。上限は既存の `MASTRA_AGENT_TURN_ID_UTF16_MAX`＝200†（`:83`）の再利用で新設ではない）。
     Native の要件（非空・前後空白なし。`ai_audit.rs:767-777`†）に対して**同等以上**にする。JS と Rust の `trim` の空白集合は違う（K-19）。
@@ -192,24 +192,23 @@ GDX-PRECHECK-001 の項目（entry、admission closure、pending-start、handle 
     出所：legacy の tool は tree store の `activeSceneId` を live で読み、preflight は chat store の `activeSceneId`（string。空文字がありうる。`chatTurnPreflight.ts:123`）を捕捉する。
     `effectiveSceneId` は `chatScope` が scene 以外で null になる（`:372-374`†）ので、tool が読む値とは別。wire に載せるのは前者（`activeSceneId`。空文字は null に写す）。
   - 新しい issue code は固定文字列で、値を echo しない。禁止 key には足さない。
-- 「turn 内の整合」の定義（回答 1 で確定）：3 欄は start で 1 回束ね、sink・tool scope・send args が**同じ値**を使い、turn 中に変えない。
+- 「turn 内の整合」の定義（回答 1 で確定）：4 欄は start で 1 回束ね、turn 中に変えない。印は開始判定だけに使い、sink・tool scope・send args が参照する ID は**同じ値**を使う。
   chatSessionId や messages との照合は含めない。
 - **null（場面なし）の意味は、年表と Codex で違う。試験で固定する**：
   - 年表：`chronicleSceneId` が `scope.currentSceneId ?? ""` に写し（`toolExecutors.ts:549-553`†）、`isEventHiddenFromAi` は `!currentSceneId` で secret を隠す（`chronicleSecrecy.ts:77`†）。**secret は隠す側**。
   - Codex：`sceneId` が空・未指定なら `{kind: 'base'}` で解決する（`src/features/codex/context/codexHiddenFromAi.ts:62-63`†、`:109-112`†）。**base で hidden の項目は隠れたまま、phase による解除は掛からない**。
   - `ChatTurnToolScope` のコメント（`chatTurnToolScope.ts:21`†）は「null なら position filter は適用されない」と書くが、年表の実装は上のとおり secret を隠すので**食い違う**。実装の側を試験で固定し、コメントは 4b で直す。
   - 「hidden 側」とひとまとめに書かない（年表は隠す、Codex は base の判定）。project に無い場面 id の Codex 側の解決は未確認（K-20）。
-- `"default-project"` の拒否は二層。(a) renderer は `turnProjectId === FALLBACK_PROJECT_ID` なら start を呼ばず legacy。
-  (b) main は owner の事前検査（既存の `unsupported` の列）で拒否する。wire file は import を持てない
-  （`mastraAgentTurnWire.ts:1-20`、未再確認）ので、owner に literal を置き、`currentProjectAuthority.ts` の値との一致を test で固定する
-  （前例：`mastraAgentTurnWire.test.ts:120-128`、未再確認）。parser は形式だけなので invalid、default-project は unsupported。
-- 現状：start request は exact 7 key†（`mastraAgentTurnWire.ts:175-196`）で、3 欄はどちらの key 集合にも無い。
+- `"default-project"` は読み込み前の仮の値なら作品を指さず、確定が済んだときは既定の作品を指す。拒否は二層。
+  (a) renderer は `turnProjectId === FALLBACK_PROJECT_ID && !projectLoaded` なら start を呼ばず legacy。
+  (b) main の owner も同じ条件で `unsupported`。literal は `currentProjectAuthority.ts` の値との一致を試験で固定する。
+  parser は形式だけを検査し、印の型違い、キーの過不足、不正な ID は `invalid`。main は DB で作品の実在や会話の所属を照合しない。
 - 代案：(i) parser で default-project を invalid にする：wire に literal の複製が要り、「形式だけ」の検査の範囲を超える。退けた。
   (ii) 実在確認：Codex app-server と同じ強さにする決定に反する（回答 1 も実在の照合はしない）。
 
 ### DR-MP4-2 owner と sink（技術判断）
 
-- Turn（`mastraTurnOwner.ts:207-232`、未再確認）に 3 欄を `readonly` で束ねる。
+- Turn（`mastraTurnOwner.ts:207-232`、未再確認）に 4 欄を `readonly` で束ねる。
 - `createMainAgentAuditSink` の `projectId` を `request.projectId` にし、コメント「The wire carries no project」を直す。
   現状は `projectId: null`（workspace chain）†（`mastraTurnOwner.ts:611-617`）。決定 1 で書き先は legacy と同じ project の chain になる。
 - Native の scope は `projectId` を 1 か所で与えれば、begin の行と send の `auditContext` の両方に同じ値が使われ、構造的に一致する
@@ -615,7 +614,7 @@ manifest の read は 26 本。`READ_ONLY_EXECUTORS` は 24 本†（`toolExecut
 - 判定は **pure な関数**に切り出す。**Mastra に送る条件**はすべて満たすとき：
   1. provider が anthropic／openai／openrouter（parser の `provider` と一致）。
   2. `chatSessionId` が確定している。
-  3. `turnProjectId` が `"default-project"` でない（DR-MP4-1）。
+  3. `turnProjectId` が `"default-project"` なら `projectLoaded` が真（DR-MP4-1）。
   4. 宣言する tool 集合が M4 に収まる。製品の agent-mode は 44 本なので **MP-4 の間は常に収まらない**（journey の seam だけ）。
   5. （renderer は profile を判定しない。）`profileClosed()` の 3 状態（restricted／unavailable／activating）は **main の admission の refusal（`restricted` ほか。`mastraTurnOwner.ts:551-583`†）に任せ**、refused は legacy に落ちる。renderer の側の profile の記憶は古くなりうるので条件にしない。
   6. この process で gate-closed を観測していない。
@@ -680,7 +679,7 @@ manifest の read は 26 本。`READ_ONLY_EXECUTORS` は 24 本†（`toolExecut
 - 判断：3 欄目で sink の handle に `chatMessageId` を持たせ、send の `args` を legacy と同形にする（行の内容は変わらない）。sink の既存 test「`chatMessageId` が request snapshot に入らない」は保つ（`agentAuditSink.test.ts:223-238`、未再確認）。
 - MP-6 で capability を main が発行するとき、`chatMessageId` が renderer の自己申告であること（legacy も同じ）を脅威モデルに書く。
 - 代案：audit の行にも `chatMessageId` を載せる：legacy の行と形が一致しなくなる。退けた。args にも載せない：legacy の args と差が出て MP-6 の準備にならない。退けた。
-- legacy の `chatMessageId` は turn 内で一定である。`assistantMsg` が turn に 1 つで、`chatTurnStoreActions.ts:1188`† と `:1277`† が同じ `assistantMsg.id` を使う。3 欄の「turn 内の整合」の定義（DR-MP4-1）はこの前提に立つ（解消済み）。
+- legacy の `chatMessageId` は turn 内で一定である。`assistantMsg` が turn に 1 つで、`chatTurnStoreActions.ts:1188`† と `:1277`† が同じ `assistantMsg.id` を使う。4 欄の「turn 内の整合」の定義（DR-MP4-1）はこの前提に立つ（解消済み）。
 
 ### DR-MP4-24 `get_foreshadow_detail` の secret（技術判断。C-11 は別 issue へ）
 
@@ -1280,13 +1279,13 @@ DR-MP4-43 項 6 (f) の「生成を始めた後に別の board へ切り替え�
 ## 5. PR の分け方
 
 旗 L は全 PR で閉のまま。各 PR は独立に merge でき、独立に戻せる。確認待ちの項目を後ろの PR に寄せる。
-**4c は 4c-1（main 側）と 4c-2（renderer 側）に分ける**（改訂 2。Opus のレビューの提案を採る）。契約変更は計 2 回：4a の 3 欄（承認済み）と 4c-1 の wire 一式（Q4）。4c-2 は新しい契約を作らない。
+**4c は 4c-1（main 側）と 4c-2（renderer 側）に分ける**（改訂 2。Opus のレビューの提案を採る）。契約変更は計 3 回：4a の 3 欄（承認済み）、`projectLoaded` の追補、4c-1 の wire 一式（Q4）。4c-2 は新しい契約を作らない。
 **脅威モデルは確定文書**（`mastra-migration-threat-model.md:3`†。変更は新しい確認を要する）なので、
 脅威モデルへ書くのは (i) ユーザーが決めた事実（決定 3）と、(ii) ユーザーが回答した確認の内容（回答 3。**反映済み**）だけにする。未回答の判断（Q5 など）は書かない。
 
 ### 4a 契約の 3 欄（承認済み。回答済み）
 
-- 範囲：wire の 3 欄（DR-MP4-1。回答 1 のとおり `currentSceneId` は `string | null`）、owner の Turn、sink の projectId と chatMessageId（DR-MP4-2、23）、default-project の拒否、
+- 範囲：wire の 3 欄（DR-MP4-1。回答 1 のとおり `currentSceneId` は `string | null`）、owner の Turn、sink の projectId と chatMessageId（DR-MP4-2、23）、default-project の拒否（追補後は未確定のときだけ）、
   形式検査（`isTrimmedId`＋Rust の空白の拒否。K-19）、関連 test の fixture（wire／owner／gate／renderer wrapper／runtime bundle／journey の startRequest と、journey test の「seven keys」の件数。未再確認）、
   decisions の記載（第 9.3 節の 4a の分）。DR-MP3-24 の `unsupported` と `invalid` の食い違いを揃える。
 - 脅威モデルと計画書：**決定 2・3 と回答 3 に由来する記載**（U-4(f) の延期、U-7 の決定、MP-4 の範囲の読み替え、R-25、D13、T11 の IR の部分、第 6 節 7、T13・D16・W11）。
@@ -1620,7 +1619,7 @@ PR-0 の試験を実際に走らせて確かめた。意図しない挙動に見
 
 | 旧 ID | 行き先 | 内容・根拠 |
 |---|---|---|
-| C-1 | **回答 1（解消）** | (a) `currentSceneId` は `string \| null`、空文字は null。(b) 3 欄を start で 1 回束ねて不変。(c) 形式検査は技術判断：Native の判定と同等以上にし、C0・C1（U+0085）・U+2028・U+2029・U+FEFF を値のどこにあっても拒否する（4a の実装。K-19）。DR-MP4-1 |
+| C-1 | **回答 1（解消）** | (a) `currentSceneId` は `string \| null`、空文字は null。(b) 当初の 3 欄と追補の `projectLoaded` を start で 1 回束ねて不変。(c) 形式検査は技術判断：Native の判定と同等以上にし、C0・C1（U+0085）・U+2028・U+2029・U+FEFF を値のどこにあっても拒否する（4a の実装。K-19）。DR-MP4-1 |
 | C-2 | Q4 | tools・結果と進捗の wire |
 | C-3 | (a)(b) Q4、(c) **技術判断** | (c) `maxSteps` の上限は導出式（`maxToolCalls＋maxUserQuestions`）。特性試験で legacy の最大 send 数以上を固定。DR-MP4-12 |
 | C-4 | **決定 2・回答 3（解消）**、no-op の中身は**技術判断** | 「新しい authority か」は決定 2 に含まれ、脅威モデルの文面は回答 3 で反映済み。no-op は固定の文字列定数で model に届かない（DR-MP4-14） |

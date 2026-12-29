@@ -1451,6 +1451,25 @@ fn restore_snippet_fields(
     Ok(())
 }
 
+/// 削除の控え（before_json）の使用回数を、削除の時点の値に合わせる。
+fn refresh_snippet_delete_usage_count(
+    conn: &Connection,
+    journal_id: &str,
+    before_json: Option<&str>,
+    usage_count: i64,
+) -> anyhow::Result<()> {
+    let Some(raw) = before_json else {
+        return Ok(());
+    };
+    let mut snap: serde_json::Value = serde_json::from_str(raw)?;
+    snap["usageCount"] = serde_json::json!(usage_count);
+    conn.execute(
+        "UPDATE undo_journal SET before_json = ?1 WHERE id = ?2",
+        params![snap.to_string(), journal_id],
+    )?;
+    Ok(())
+}
+
 fn next_snippet_replay_version(version: i64, direction: &str) -> anyhow::Result<i64> {
     version
         .checked_add(1)
@@ -1832,16 +1851,29 @@ pub fn apply_undo_journal_in_tx(
                 )?;
             }
             "delete" => {
-                let deleted = conn.execute(
-                    "DELETE FROM snippets WHERE id = ?1 AND project_id = ?2 AND version = ?3",
-                    params![row.entity_id, project_id, row.result_version],
+                // やり直しの削除は、削除の時点の使用回数で取り消し用の控えを更新する。
+                // 取り消し後に使われた分を失わないため（控えの値が古いまま残らないようにする）。
+                let usage_count: Option<i64> = conn
+                    .query_row(
+                        "DELETE FROM snippets WHERE id = ?1 AND project_id = ?2 AND version = ?3
+                         RETURNING usage_count",
+                        params![row.entity_id, project_id, row.result_version],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let usage_count = usage_count.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "apply delete: snippet '{}' version {} not found",
+                        row.entity_id,
+                        row.result_version
+                    )
+                })?;
+                refresh_snippet_delete_usage_count(
+                    conn,
+                    &row.id,
+                    row.before_json.as_deref(),
+                    usage_count,
                 )?;
-                anyhow::ensure!(
-                    deleted == 1,
-                    "apply delete: snippet '{}' version {} not found",
-                    row.entity_id,
-                    row.result_version
-                );
             }
             other => anyhow::bail!("apply_undo_journal: unsupported snippet op_kind '{other}'"),
         },

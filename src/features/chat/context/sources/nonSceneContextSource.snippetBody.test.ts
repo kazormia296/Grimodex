@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import * as visibility from "@/features/codex/context/codexHiddenFromAi";
 import type { Snippet } from "@/features/snippets/api";
 import { installSnippetBodyReader } from "@/features/trash-bin/snippetBodyText";
 import {
@@ -159,6 +160,70 @@ describe("nonSceneContextSource の断片の本文", () => {
     // 試験環境は未登録で、未登録の fallback は非 JSON の本文を生のまま返す。
     installSnippetBodyReader();
   });
+
+  it.each([
+    [" scene-1 ", "scene-1"],
+    ["  ", null],
+  ])(
+    "pin・tab・焦点で一覧の hidden を除く: %s",
+    async (activeSceneId, sceneId) => {
+      const content =
+        "<p>@手書き" +
+        ["v", "h", "missing"]
+          .map(
+            (id) =>
+              `<span data-label="旧名" data-type="mention" data-id="${id}">@旧名</span>`,
+          )
+          .join("") +
+        "</p>";
+      const check = vi
+        .spyOn(visibility, "visibleCodexForAi")
+        .mockResolvedValue({
+          ids: ["v", "missing"],
+          summaries: new Map(),
+          suppressed: new Set(),
+        });
+      const { promptInput } = await collectNonSceneContext(
+        request({
+          sessionId: "s",
+          activeSceneId,
+          activeTab: { nodeId: "tab", contentType: "snippet" },
+          scope: { kind: "snippet", snippetId: "snippet-1" },
+          containerScope: "snippet",
+          scopeAnchorId: "snippet-1",
+        }),
+        createNonSceneContextSourceDeps({
+          fetchProjectContext: project,
+          listCodexContextMetadata: async () =>
+            [
+              { id: "v", name: "今の名", contextMode: "mentioned" },
+              { id: "h", name: "秘名", contextMode: "hidden" },
+            ].map((e) => ({
+              ...e,
+              type: "character",
+              projectId: "project-1",
+            })) as never,
+          listPinnedSnippets: async () => [
+            { id: "p", title: "題", content, pinnedType: "snippet" },
+          ],
+          getSnippet: async (_, id) => ({ ...snippet(content), id }),
+        }),
+      );
+      const focus = promptInput.focusSubject;
+      expect
+        .soft(promptInput.pinnedSnippets?.[0]?.content)
+        .toBe("@手書き@今の名");
+      expect.soft(promptInput.activeTabContent?.content).toBe("@手書き@今の名");
+      expect
+        .soft(focus?.kind === "snippet" && focus.body)
+        .toBe("@手書き@今の名");
+      expect(check).toHaveBeenCalledExactlyOnceWith(["v", "h", "missing"], {
+        projectId: "project-1",
+        sceneId,
+      });
+      check.mockRestore();
+    },
+  );
 
   for (const path of PATHS) {
     describe(path.name, () => {

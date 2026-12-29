@@ -521,6 +521,13 @@ fn restore_scene_in_tx(
         .and_then(|metadata| metadata.get("sortOrder"))
         .and_then(Value::as_str)
         .unwrap_or("a0");
+    let sort_order = crate::domain_writes::tree_sort_order_in_tx(
+        conn,
+        project_id,
+        &new_id,
+        parent_id.as_deref(),
+        sort_order,
+    )?;
     let story_time_order = metadata
         .and_then(|metadata| metadata.get("storyTimeOrder"))
         .and_then(Value::as_str);
@@ -634,6 +641,16 @@ fn restore_grid_chapter_in_tx(
         }
         None => None,
     };
+    let sort_order = crate::domain_writes::tree_sort_order_in_tx(
+        conn,
+        project_id,
+        &new_id,
+        parent_id.as_deref(),
+        payload
+            .get("sortOrder")
+            .and_then(Value::as_str)
+            .unwrap_or("a0"),
+    )?;
     conn.execute(
         "INSERT INTO tree_nodes
              (id, project_id, parent_id, node_type, title, sort_order, version)
@@ -643,10 +660,7 @@ fn restore_grid_chapter_in_tx(
             project_id,
             parent_id,
             required_string(payload, "title")?,
-            payload
-                .get("sortOrder")
-                .and_then(Value::as_str)
-                .unwrap_or("a0"),
+            sort_order,
         ],
     )?;
     let snapshot = Database::execute_with_conn(
@@ -1341,6 +1355,7 @@ mod tests {
     mod notices;
     mod phases;
     mod stickies;
+    mod tree_order;
 
     fn test_db() -> Database {
         crate::test_support::current_schema_memory().expect("current-schema fixture")

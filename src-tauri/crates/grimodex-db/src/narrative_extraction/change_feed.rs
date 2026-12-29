@@ -633,7 +633,7 @@ fn upsert_object_head(
     conn: &Connection,
     head: NarrativeChangeObjectHead<'_>,
 ) -> anyhow::Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO narrative_change_object_heads (
             project_id, object_identity, after_version, after_digest, event_id,
             canonical_sequence, event_ordinal, updated_at
@@ -648,17 +648,17 @@ fn upsert_object_head(
           WHERE excluded.canonical_sequence > narrative_change_object_heads.canonical_sequence
              OR (excluded.canonical_sequence = narrative_change_object_heads.canonical_sequence
                  AND excluded.event_ordinal > narrative_change_object_heads.event_ordinal)",
-        params![
-            head.project_id,
-            head.identity,
-            head.after_version,
-            head.after_digest,
-            head.event_id,
-            head.canonical_sequence,
-            head.event_ordinal,
-            head.occurred_at,
-        ],
-    )?;
+    )?
+    .execute(params![
+        head.project_id,
+        head.identity,
+        head.after_version,
+        head.after_digest,
+        head.event_id,
+        head.canonical_sequence,
+        head.event_ordinal,
+        head.occurred_at,
+    ])?;
     Ok(())
 }
 
@@ -672,7 +672,7 @@ const CANONICAL_STREAM_MAX_DEPTH: usize = 32;
 
 fn normalize_canonical_fragment<E>(
     value: &str,
-    emit: &mut dyn FnMut(&str) -> Result<(), E>,
+    emit: &mut dyn FnMut(&str, usize) -> Result<(), E>,
     check: &mut dyn FnMut() -> Result<(), E>,
 ) -> Result<(), E> {
     let mut start = 0;
@@ -692,21 +692,71 @@ fn normalize_canonical_fragment<E>(
         }
         let mut piece = &value[start..end];
         while let Some(cr) = piece.find('\r') {
-            emit(&piece[..cr])?;
-            emit("\n")?;
+            let prefix = &piece[..cr];
+            emit(prefix, prefix.encode_utf16().count())?;
             piece = &piece[cr + 1..];
-            if let Some(rest) = piece.strip_prefix('\n') {
-                piece = rest;
+            let crlf = piece.starts_with('\n');
+            emit("\n", if crlf { 2 } else { 1 })?;
+            if crlf {
+                piece = &piece[1..];
             }
         }
-        emit(piece)?;
+        emit(piece, piece.encode_utf16().count())?;
         start = end;
     }
     Ok(())
 }
 
+fn emit_canonical_piece<E>(
+    piece: &str,
+    offset: &mut u64,
+    emit: &mut dyn FnMut(&str) -> Result<(), E>,
+) -> Result<(), E> {
+    *offset += piece.encode_utf16().count() as u64;
+    emit(piece)
+}
+
+fn normalize_canonical_fragment_at<E>(
+    value: &str,
+    offset: &mut u64,
+    pm_offset: &mut u64,
+    segments: &mut Vec<(u64, u64, u64, u64)>,
+    emit: &mut dyn FnMut(&str) -> Result<(), E>,
+    check: &mut dyn FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    normalize_canonical_fragment(
+        value,
+        &mut |piece, pm_units| {
+            let canonical_from = *offset;
+            let pm_from = *pm_offset;
+            emit_canonical_piece(piece, offset, emit)?;
+            *pm_offset += pm_units as u64;
+            record_projection_segment(segments, canonical_from, *offset, pm_from, *pm_offset);
+            Ok(())
+        },
+        check,
+    )
+}
+
+const UNMAPPABLE_PROJECTION_SEGMENT: (u64, u64, u64, u64) =
+    (u64::MAX, u64::MAX, u64::MAX, u64::MAX);
+
+fn record_projection_segment(
+    segments: &mut Vec<(u64, u64, u64, u64)>,
+    canonical_from: u64,
+    canonical_to: u64,
+    pm_from: u64,
+    pm_to: u64,
+) {
+    segments.push((canonical_from, canonical_to, pm_from, pm_to));
+}
+
 fn append_canonical_inline_text<E>(
     node: &Value,
+    offset: &mut u64,
+    pm_offset: &mut u64,
+    segments: &mut Vec<(u64, u64, u64, u64)>,
+    ranges: &mut Vec<(u64, u64)>,
     emit: &mut dyn FnMut(&str) -> Result<(), E>,
     check: &mut dyn FnMut() -> Result<(), E>,
 ) -> Result<(), E> {
@@ -714,20 +764,36 @@ fn append_canonical_inline_text<E>(
     match node.get("type").and_then(Value::as_str) {
         Some("text") => {
             if let Some(text) = node.get("text").and_then(Value::as_str) {
-                normalize_canonical_fragment(text, emit, check)?;
+                normalize_canonical_fragment_at(text, offset, pm_offset, segments, emit, check)?;
             }
         }
-        Some("hardBreak") => emit("\n")?,
+        Some("hardBreak") => {
+            let canonical_from = *offset;
+            let pm_from = *pm_offset;
+            emit_canonical_piece("\n", offset, emit)?;
+            *pm_offset += 1;
+            record_projection_segment(segments, canonical_from, *offset, pm_from, *pm_offset);
+        }
         Some("ruby") => {
+            let canonical_from = *offset;
+            let pm_from = *pm_offset;
+            let segment_count = segments.len();
             if let Some(base) = node
                 .get("attrs")
                 .and_then(|attrs| attrs.get("base"))
                 .and_then(Value::as_str)
             {
-                normalize_canonical_fragment(base, emit, check)?;
+                normalize_canonical_fragment_at(base, offset, pm_offset, segments, emit, check)?;
             }
+            segments.truncate(segment_count);
+            *pm_offset = pm_from + 1;
+            record_projection_segment(segments, canonical_from, *offset, pm_from, *pm_offset);
+            ranges.push((canonical_from, *offset));
         }
         Some("mention") => {
+            let canonical_from = *offset;
+            let pm_from = *pm_offset;
+            let segment_count = segments.len();
             let label = node
                 .get("attrs")
                 .and_then(|attrs| attrs.get("label"))
@@ -738,14 +804,26 @@ fn append_canonical_inline_text<E>(
                         .and_then(Value::as_str)
                 })
                 .unwrap_or_default();
-            emit("@")?;
-            normalize_canonical_fragment(label, emit, check)?;
+            emit_canonical_piece("@", offset, emit)?;
+            normalize_canonical_fragment_at(label, offset, pm_offset, segments, emit, check)?;
+            segments.truncate(segment_count);
+            *pm_offset = pm_from + 1;
+            record_projection_segment(segments, canonical_from, *offset, pm_from, *pm_offset);
         }
-        Some("image") => emit("\u{fffc}")?,
+        Some("image") => {
+            let canonical_from = *offset;
+            let pm_from = *pm_offset;
+            emit_canonical_piece("\u{fffc}", offset, emit)?;
+            *pm_offset += 1;
+            record_projection_segment(segments, canonical_from, *offset, pm_from, *pm_offset);
+        }
         _ => {
+            segments.push(UNMAPPABLE_PROJECTION_SEGMENT);
             if let Some(children) = node.get("content").and_then(Value::as_array) {
                 for child in children {
-                    append_canonical_inline_text(child, emit, check)?;
+                    append_canonical_inline_text(
+                        child, offset, pm_offset, segments, ranges, emit, check,
+                    )?;
                 }
             }
         }
@@ -755,10 +833,17 @@ fn append_canonical_inline_text<E>(
 
 fn begin_canonical_block<E>(
     blocks: &mut usize,
+    offset: &mut u64,
+    pm_offset: &mut u64,
+    segments: &mut Vec<(u64, u64, u64, u64)>,
     emit: &mut dyn FnMut(&str) -> Result<(), E>,
 ) -> Result<(), E> {
     if *blocks > 0 {
-        emit("\n")?;
+        let canonical_from = *offset;
+        let pm_from = *pm_offset;
+        emit_canonical_piece("\n", offset, emit)?;
+        *pm_offset += 1;
+        record_projection_segment(segments, canonical_from, *offset, pm_from, *pm_offset);
     }
     *blocks += 1;
     Ok(())
@@ -767,48 +852,110 @@ fn begin_canonical_block<E>(
 fn collect_canonical_blocks<E>(
     node: &Value,
     blocks: &mut usize,
+    offset: &mut u64,
+    pm_offset: &mut u64,
+    segments: &mut Vec<(u64, u64, u64, u64)>,
     emit: &mut dyn FnMut(&str) -> Result<(), E>,
     check: &mut dyn FnMut() -> Result<(), E>,
-) -> Result<(), E> {
+) -> Result<Vec<(u64, u64)>, E> {
     check()?;
-    let node_type = node.get("type").and_then(Value::as_str);
-    match node_type {
+    let mut ranges = Vec::new();
+    match node.get("type").and_then(Value::as_str) {
         Some("doc") => {
             if let Some(children) = node.get("content").and_then(Value::as_array) {
                 for child in children {
-                    collect_canonical_blocks(child, blocks, emit, check)?;
+                    ranges.extend(collect_canonical_blocks(
+                        child, blocks, offset, pm_offset, segments, emit, check,
+                    )?);
                 }
             }
         }
         Some("paragraph") | Some("heading") | Some("codeBlock") | Some("sceneBeat") => {
-            begin_canonical_block(blocks, emit)?;
+            let prior_blocks = *blocks;
+            begin_canonical_block(blocks, offset, pm_offset, segments, emit)?;
+            if prior_blocks == 0 {
+                *pm_offset += 1;
+            }
             if let Some(children) = node.get("content").and_then(Value::as_array) {
                 for child in children {
-                    append_canonical_inline_text(child, emit, check)?;
+                    append_canonical_inline_text(
+                        child,
+                        offset,
+                        pm_offset,
+                        segments,
+                        &mut ranges,
+                        emit,
+                        check,
+                    )?;
                 }
             }
+            *pm_offset += 1;
         }
-        Some("horizontalRule") | Some("sceneBreak") => begin_canonical_block(blocks, emit)?,
-        Some("image") => {
-            begin_canonical_block(blocks, emit)?;
-            emit("\u{fffc}")?;
+        Some("horizontalRule") | Some("sceneBreak") | Some("image") => {
+            let prior_blocks = *blocks;
+            begin_canonical_block(blocks, offset, pm_offset, segments, emit)?;
+            let canonical_from = if prior_blocks == 0 {
+                *offset
+            } else {
+                offset.saturating_sub(1)
+            };
+            let pm_from = if prior_blocks == 0 {
+                *pm_offset
+            } else {
+                pm_offset.saturating_sub(1)
+            };
+            if node.get("type").and_then(Value::as_str) == Some("image") {
+                emit_canonical_piece("\u{fffc}", offset, emit)?;
+            }
+            if prior_blocks == 0 {
+                *pm_offset += 1;
+            }
+            if node.get("type").and_then(Value::as_str) == Some("image") {
+                record_projection_segment(segments, canonical_from, *offset, pm_from, *pm_offset);
+            } else if prior_blocks > 0 {
+                if let Some(segment) = segments.last_mut() {
+                    segment.3 = *pm_offset;
+                }
+            }
         }
         _ => {
             let before = *blocks;
+            let node_type = node.get("type").and_then(Value::as_str);
+            let is_positioned_container = matches!(
+                node_type,
+                Some(
+                    "blockquote"
+                        | "bulletList"
+                        | "orderedList"
+                        | "listItem"
+                        | "generatedProseBlock"
+                )
+            );
+            if is_positioned_container {
+                *pm_offset += 1;
+            } else {
+                segments.push(UNMAPPABLE_PROJECTION_SEGMENT);
+            }
             if let Some(children) = node.get("content").and_then(Value::as_array) {
                 for child in children {
-                    collect_canonical_blocks(child, blocks, emit, check)?;
+                    ranges.extend(collect_canonical_blocks(
+                        child, blocks, offset, pm_offset, segments, emit, check,
+                    )?);
                 }
             }
-            // This mirrors collectBlocks in the TypeScript serializer: a
-            // valid empty block container is represented by an empty block so
-            // synthetic boundaries remain deterministic.
             if *blocks == before {
-                begin_canonical_block(blocks, emit)?;
+                let canonical_from = *offset;
+                let pm_from = *pm_offset;
+                begin_canonical_block(blocks, offset, pm_offset, segments, emit)?;
+                *pm_offset += 1;
+                record_projection_segment(segments, canonical_from, *offset, pm_from, *pm_offset);
+            }
+            if is_positioned_container {
+                *pm_offset += 1;
             }
         }
     }
-    Ok(())
+    Ok(ranges)
 }
 
 /// A request-local projection produced while the JSON visitor walks one node.
@@ -1662,19 +1809,67 @@ pub(crate) fn scene_canonical_text(storage: &str) -> String {
 
 /// Quote verification must not search the legacy storage fallback.
 pub(super) fn try_scene_canonical_text(storage: &str) -> Option<String> {
+    try_scene_projection(storage).map(|projection| projection.text)
+}
+
+pub(super) struct SceneProjection {
+    pub(super) text: String,
+    pub(super) ruby_ranges: Vec<(u64, u64)>,
+    position_segments: Vec<(u64, u64, u64, u64)>,
+}
+
+impl SceneProjection {
+    pub(super) fn canonical_range_to_prosemirror(&self, from: u64, to: u64) -> Option<(u64, u64)> {
+        if self
+            .position_segments
+            .contains(&UNMAPPABLE_PROJECTION_SEGMENT)
+        {
+            return None;
+        }
+        let map = |offset: u64| {
+            self.position_segments.iter().find_map(
+                |&(canonical_from, canonical_to, pm_from, pm_to)| {
+                    if offset == canonical_from {
+                        Some(pm_from)
+                    } else if offset == canonical_to {
+                        Some(pm_to)
+                    } else if canonical_from < offset
+                        && offset < canonical_to
+                        && canonical_to - canonical_from == pm_to - pm_from
+                    {
+                        Some(pm_from + offset - canonical_from)
+                    } else {
+                        None
+                    }
+                },
+            )
+        };
+        Some((map(from)?, map(to)?))
+    }
+}
+
+pub(super) fn try_scene_projection(storage: &str) -> Option<SceneProjection> {
     let document = serde_json::from_str::<Value>(storage).ok()?;
-    let mut output = String::new();
-    let result: Result<(), std::convert::Infallible> = collect_canonical_blocks(
+    let mut text = String::new();
+    let mut position_segments = Vec::new();
+    let result = collect_canonical_blocks::<std::convert::Infallible>(
         &document,
         &mut 0,
+        &mut 0,
+        &mut 0,
+        &mut position_segments,
         &mut |piece| {
-            output.push_str(piece);
+            text.push_str(piece);
             Ok(())
         },
         &mut || Ok(()),
     );
     match result {
-        Ok(()) => Some(output),
+        Ok(ruby_ranges) => Some(SceneProjection {
+            ruby_ranges,
+            text,
+            position_segments,
+        }),
         Err(never) => match never {},
     }
 }
@@ -2241,6 +2436,10 @@ fn ensure_feed_object_project_scope(
         "codex-entry" => Some((
             "SELECT project_id FROM codex_entries WHERE id = ?1",
             identity("entryId")?,
+        )),
+        "author-order" => Some((
+            "SELECT project_id FROM narrative_author_orders WHERE order_id = ?1",
+            identity("orderId")?,
         )),
         "identity-correction-rule" => {
             let rule_id = identity("ruleId")?;
@@ -3345,43 +3544,40 @@ fn append_narrative_change_transaction_with_mode_in_tx(
     ensure_event_history_continuity(conn, &input.project_id, &input.events, mode)?;
 
     let transaction_id = Uuid::new_v4().to_string();
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO narrative_change_transactions (
             id, project_id, request_id, source_domain,
             source_change_event_uid, source_change_event_sequence, cause_kind,
             origin, original_transaction_id, commit_id, journal_id,
             undo_journal_id, application_ids_json, payload_digest, created_at
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-        params![
-            transaction_id,
-            input.project_id,
-            input.request_id,
-            input.source_domain,
-            input.source_change_event_uid,
-            canonical_sequence,
-            input.cause_kind.as_str(),
-            input.origin.as_str(),
-            input.original_transaction_id,
-            input.commit_id,
-            input.journal_id,
-            input.undo_journal_id,
-            serde_json::to_string(
-                &unique_application_ids
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect::<Vec<_>>(),
-            )?,
-            digest,
-            input.occurred_at,
-        ],
-    )?;
+    )?
+    .execute(params![
+        transaction_id,
+        input.project_id,
+        input.request_id,
+        input.source_domain,
+        input.source_change_event_uid,
+        canonical_sequence,
+        input.cause_kind.as_str(),
+        input.origin.as_str(),
+        input.original_transaction_id,
+        input.commit_id,
+        input.journal_id,
+        input.undo_journal_id,
+        serde_json::to_string(
+            &unique_application_ids
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+        )?,
+        digest,
+        input.occurred_at,
+    ])?;
 
     let mut event_ids = Vec::with_capacity(input.events.len());
-    for (ordinal, event) in input.events.iter().enumerate() {
-        let event_id = Uuid::new_v4().to_string();
-        let identity = crate::canonical_feed_snapshots::object_key_identity(&event.object_key)?;
-        conn.execute(
-            "INSERT INTO narrative_change_events (
+    let mut insert_event = conn.prepare_cached(
+        "INSERT INTO narrative_change_events (
                 id, project_id, transaction_id, canonical_change_event_uid,
                 canonical_sequence, event_ordinal, object_key_json, change_kind,
                 mutation_kind, before_version, before_digest, after_version,
@@ -3389,34 +3585,37 @@ fn append_narrative_change_transaction_with_mode_in_tx(
                 structural_impact_json, occurred_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
                        ?13, ?14, ?15, ?16, ?17)",
-            params![
-                event_id,
-                input.project_id,
-                transaction_id,
-                input.source_change_event_uid,
-                canonical_sequence,
-                i64::try_from(ordinal)?,
-                serde_json::to_string(&event.object_key)?,
-                event.change_kind,
-                event.mutation_kind,
-                event.before_version,
-                event.before_digest,
-                event.after_version,
-                event.after_digest,
-                serde_json::to_string(&event.changed_paths)?,
-                event
-                    .text_impact
-                    .as_ref()
-                    .map(serde_json::to_string)
-                    .transpose()?,
-                event
-                    .structural_impact
-                    .as_ref()
-                    .map(serde_json::to_string)
-                    .transpose()?,
-                input.occurred_at,
-            ],
-        )?;
+    )?;
+    for (ordinal, event) in input.events.iter().enumerate() {
+        let event_id = Uuid::new_v4().to_string();
+        let identity = crate::canonical_feed_snapshots::object_key_identity(&event.object_key)?;
+        insert_event.execute(params![
+            event_id,
+            input.project_id,
+            transaction_id,
+            input.source_change_event_uid,
+            canonical_sequence,
+            i64::try_from(ordinal)?,
+            serde_json::to_string(&event.object_key)?,
+            event.change_kind,
+            event.mutation_kind,
+            event.before_version,
+            event.before_digest,
+            event.after_version,
+            event.after_digest,
+            serde_json::to_string(&event.changed_paths)?,
+            event
+                .text_impact
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
+            event
+                .structural_impact
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
+            input.occurred_at,
+        ])?;
         // Epoch markers keep their own identity in the Feed but never
         // advance the durable Project object head: their after state is a
         // synthetic reset sentinel, not the canonical Project row.
@@ -3900,6 +4099,7 @@ pub(crate) fn object_key_identity_field(kind: &str) -> anyhow::Result<&'static s
         "scene-body-declaration" => "sceneId",
         "chronicle-event" => "eventId",
         "codex-entry" => "entryId",
+        "author-order" => "orderId",
         "identity-correction-rule" => "ruleId",
         "identity-correction-application" => "applicationId",
         "codex-relation" => "relationId",
@@ -4643,6 +4843,170 @@ mod tests {
         assert_eq!(undo["newStorageDigest"], forward["oldStorageDigest"]);
         assert_eq!(undo["oldCanonicalDigest"], forward["newCanonicalDigest"]);
         assert_eq!(undo["newCanonicalDigest"], forward["oldCanonicalDigest"]);
+    }
+
+    #[test]
+    fn scene_canonical_digest_is_stable_for_all_supported_block_and_inline_nodes() {
+        let storage = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"A\r\nB"}]},{"type":"paragraph","content":[]},{"type":"heading","content":[{"type":"ruby","attrs":{"base":"漢😀"}},{"type":"mention","attrs":{"label":"名"}},{"type":"image"}]},{"type":"sceneBeat","content":[{"type":"text","text":"beat"}]},{"type":"sceneBreak"}]}"#;
+        assert_eq!(
+            sha256_digest(scene_canonical_text(storage).as_bytes()),
+            "sha256:8d6b1c5c0baf1760f2a718d303754a7f310026610dae49a09221f1a8819e5579"
+        );
+    }
+
+    #[test]
+    fn canonical_projection_maps_special_nodes_to_tiptap_positions_in_one_walk() {
+        let storage = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"A"},{"type":"ruby","attrs":{"base":"漢字"}},{"type":"mention","attrs":{"label":"M"}},{"type":"image"},{"type":"hardBreak"},{"type":"text","text":"😀"}]},{"type":"paragraph","content":[{"type":"text","text":"Z"}]}]}"#;
+        let projection = try_scene_projection(storage).expect("scene projection");
+        assert_eq!(projection.text, "A漢字@M\u{fffc}\n😀\nZ");
+        assert_eq!(
+            projection.canonical_range_to_prosemirror(0, 1),
+            Some((1, 2))
+        );
+        assert_eq!(
+            projection.canonical_range_to_prosemirror(1, 3),
+            Some((2, 3))
+        );
+        assert_eq!(
+            projection.canonical_range_to_prosemirror(3, 5),
+            Some((3, 4))
+        );
+        assert_eq!(
+            projection.canonical_range_to_prosemirror(5, 6),
+            Some((4, 5))
+        );
+        assert_eq!(
+            projection.canonical_range_to_prosemirror(6, 7),
+            Some((5, 6))
+        );
+        assert_eq!(
+            projection.canonical_range_to_prosemirror(7, 9),
+            Some((6, 8))
+        );
+        assert_eq!(
+            projection.canonical_range_to_prosemirror(10, 11),
+            Some((10, 11))
+        );
+        let crlf = try_scene_projection(
+            r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"a\r\nb"}]}]}"#,
+        )
+        .expect("CRLF scene projection");
+        assert_eq!(crlf.canonical_range_to_prosemirror(2, 3), Some((4, 5)));
+    }
+
+    #[test]
+    fn canonical_projection_matches_product_tiptap_nested_position_fixture() {
+        let storage = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"A😀"}]},{"type":"blockquote","content":[{"type":"paragraph","content":[{"type":"text","text":"引"},{"type":"ruby","attrs":{"base":"用","annotation":"よ"}},{"type":"hardBreak"},{"type":"text","text":"文"}]},{"type":"bulletList","content":[{"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"箇条"}]}]}]},{"type":"orderedList","attrs":{"start":2},"content":[{"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"番号"}]}]}]}]},{"type":"generatedProseBlock","attrs":{"beatId":"fixture"},"content":[{"type":"paragraph","content":[{"type":"text","text":"生成"}]}]},{"type":"paragraph","content":[{"type":"text","text":"言及"},{"type":"mention","attrs":{"id":"codex:fixture","label":"人物"}},{"type":"text","text":"末"}]}]}"#;
+        let projection = try_scene_projection(storage).expect("product schema fixture");
+        assert_eq!(
+            projection.text,
+            "A😀\n引用\n文\n箇条\n番号\n生成\n言及@人物末"
+        );
+        for (from, to, expected) in [
+            (0, 3, (1, 4)),
+            (4, 5, (7, 8)),
+            (5, 6, (8, 9)),
+            (6, 7, (9, 10)),
+            (7, 8, (10, 11)),
+            (9, 11, (15, 17)),
+            (12, 14, (23, 25)),
+            (15, 17, (31, 33)),
+            (18, 20, (36, 38)),
+            (20, 23, (38, 39)),
+            (23, 24, (39, 40)),
+        ] {
+            assert_eq!(
+                projection.canonical_range_to_prosemirror(from, to),
+                Some(expected)
+            );
+        }
+    }
+
+    // 位置は手計算で、製品の ProseMirror schema から生成した値ではない。
+    // 場面の getEditorExtensions（src/features/editor/extensions.ts）は
+    // CodexMentionExtension の mention と storedNodeClipboard の inline 画像も登録する。
+    #[test]
+    fn canonical_projection_matches_hand_checked_nested_fixture() {
+        let storage = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"A😀"}]},{"type":"blockquote","content":[{"type":"paragraph","content":[{"type":"text","text":"B"},{"type":"ruby","attrs":{"base":"漢","annotation":"かん"}},{"type":"mention","attrs":{"id":"entry-1","label":"人物","kind":"codex","role":"mentioned"}},{"type":"image","attrs":{"src":"stored://image-1"}},{"type":"hardBreak"},{"type":"text","text":"C"}]}]},{"type":"bulletList","content":[{"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"D"}]}]}]},{"type":"generatedProseBlock","content":[{"type":"paragraph","content":[{"type":"text","text":"E"}]}]}]}"#;
+        let projection = try_scene_projection(storage).expect("hand-checked nested fixture");
+        assert_eq!(projection.text, "A😀\nB漢@人物\u{fffc}\nC\nD\nE");
+        for (from, to, expected) in [
+            (0, 3, (1, 4)),
+            (4, 5, (7, 8)),
+            (5, 6, (8, 9)),
+            (6, 9, (9, 10)),
+            (9, 10, (10, 11)),
+            (10, 11, (11, 12)),
+            (11, 12, (12, 13)),
+            (13, 14, (18, 19)),
+            (15, 16, (24, 25)),
+        ] {
+            assert_eq!(
+                projection.canonical_range_to_prosemirror(from, to),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_projection_maps_single_and_consecutive_block_separators() {
+        for (storage, canonical_range, pm_range) in [
+            (
+                r#"{"type":"doc","content":[{"type":"horizontalRule"},{"type":"paragraph","content":[{"type":"text","text":"y"}]}]}"#,
+                (1, 2),
+                (2, 3),
+            ),
+            (
+                r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x"}]},{"type":"sceneBreak"},{"type":"paragraph","content":[{"type":"text","text":"y"}]}]}"#,
+                (3, 4),
+                (5, 6),
+            ),
+            (
+                r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x"}]},{"type":"sceneBreak"},{"type":"sceneBreak"},{"type":"paragraph","content":[{"type":"text","text":"y"}]}]}"#,
+                (4, 5),
+                (6, 7),
+            ),
+            (
+                r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x"}]},{"type":"image"},{"type":"paragraph","content":[{"type":"text","text":"y"}]}]}"#,
+                (4, 5),
+                (5, 6),
+            ),
+        ] {
+            let projection = try_scene_projection(storage).expect("scene projection");
+            assert_eq!(
+                projection.canonical_range_to_prosemirror(canonical_range.0, canonical_range.1),
+                Some(pm_range),
+                "storage: {storage}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_projection_refuses_unrecognized_nodes_for_position_mapping() {
+        for (storage, text) in [
+            (
+                r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"widget"}]}]}"#,
+                "",
+            ),
+            (
+                r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"widget","content":[{"type":"text","text":"nested"}]}]}]}"#,
+                "nested",
+            ),
+            (r#"{"type":"doc","content":[{"type":"widget"}]}"#, ""),
+            (
+                r#"{"type":"doc","content":[{"type":"widget","content":[{"type":"paragraph","content":[{"type":"text","text":"nested"}]}]}]}"#,
+                "nested",
+            ),
+        ] {
+            let projection =
+                try_scene_projection(storage).expect("canonical text remains readable");
+            assert_eq!(projection.text, text);
+            assert_eq!(
+                projection.canonical_range_to_prosemirror(0, 1),
+                None,
+                "unknown node must not be assigned a guessed position"
+            );
+        }
     }
 
     #[test]

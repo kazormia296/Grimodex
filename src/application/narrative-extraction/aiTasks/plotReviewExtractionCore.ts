@@ -5,11 +5,7 @@ import {
   type PlotReviewDropReason,
 } from "@/features/plot-threads/extraction/plotReviewInput";
 import type { Sha256Digest } from "@/features/narrative-extraction/source/types";
-import {
-  ensurePromptsForLanguage,
-  englishPromptsPending,
-  getPromptCatalog,
-} from "@/prompts";
+import { ensurePromptsForLanguage, getPromptCatalog } from "@/prompts";
 import {
   PLOT_REVIEW_PROMPT_VERSION,
   PLOT_REVIEW_RESPONSE_VERSION,
@@ -147,8 +143,7 @@ export async function runPlotReviewExtractionCore(
   )
     return { ok: false, reason: "invalid-input" };
 
-  if (englishPromptsPending(input.language))
-    await ensurePromptsForLanguage(input.language);
+  await ensurePromptsForLanguage(input.language);
   const prompt = getPromptCatalog(
     input.language,
   ).plotThread.buildPlotReviewExtractionPrompt({

@@ -39,6 +39,7 @@ interface TrashCapture {
   content: string;
   beats: string;
   sceneFields?: SceneRestoreFields;
+  unplacedBeatsUnreadable: boolean;
   folderHintName: string | null;
   tempId: string;
 }
@@ -109,12 +110,12 @@ export type TreeRestoredFields = Partial<
   Pick<
     TreeNodeData,
     | "version"
+    | "sortOrder"
     | "updatedAt"
     | "povCharacterId"
     | "locationId"
     | "sourceUri"
     | "sourceMtime"
-    | "sortOrder"
   >
 >;
 
@@ -285,6 +286,11 @@ async function deleteTreeSubtreeWithAuthority(
   function trashContent(nodeId: string) {
     const snapshot = restoreSnapshots[nodeId];
     const state = snapshot?.restoreState;
+    const beats = state?.unplacedBeatsDoc;
+    const unplacedBeatsUnreadable = beats == null;
+    if (unplacedBeatsUnreadable) {
+      debugLog.warn("tree", "unplaced beats unreadable", nodeId);
+    }
     let sceneFields: SceneRestoreFields | undefined;
     if (unreadableSnapshots.has(nodeId)) {
       sceneFields = { chronicleUnreadable: true, aliasesUnreadable: true };
@@ -299,8 +305,9 @@ async function deleteTreeSubtreeWithAuthority(
     }
     return {
       content: contentSnapshots[nodeId] ?? "",
-      beats: snapshot?.restoreState.unplacedBeatsDoc ?? "[]",
+      beats: beats ?? "[]",
       sceneFields,
+      unplacedBeatsUnreadable,
     };
   }
   const outOfTrash = new Set<string>();

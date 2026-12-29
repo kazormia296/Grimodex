@@ -1215,10 +1215,10 @@ describe("DR-UND-1: the Undo of a delete restores the row (real router, real Nat
     await makeScene(w, "undo-scene-key");
     const deleted = await deleteLikeTheStore(w, "undo-scene-key");
     await undoLikeTheStore(w, "undo-scene-key", deleted, {
-      unlinkedSortOrder: "a0V",
+      unlinkedSortOrder: "b0V",
     });
     const after = await row(w, "undo-scene-key");
-    expect(after).toMatchObject({ sort_order: "a0V", source_uri: null });
+    expect(after).toMatchObject({ sort_order: "b0V", source_uri: null });
     expect(after.story_time_order).toBe("b3");
   });
 
@@ -2217,6 +2217,12 @@ describe("ゴミ箱から付箋と未配置ビートを復元する", () => {
   it("場面の削除を取り消すと本文・狙い・作中日付・別名・視点人物・場所が一致する", async () => {
     const { w } = await prepare();
     const { scene } = await seedFields(w, "history-tree", doc("場面本文"));
+    // 場面を、同じ親の最後の鍵の後ろ（重ならない鍵）に置く。seed の行と鍵が重なると、
+    //  取り消しで鍵が振り直され、この試験の前提（取り消し後も同じ行）が崩れる。
+    const keyed = await openSqliteInChildProcess(w.dbPath);
+    const last = await keyed.prepare("SELECT MAX(sort_order) AS k FROM tree_nodes WHERE project_id = ? AND parent_id IS NULL AND id <> ?").get(w.projectId, scene);
+    await keyed.prepare("UPDATE tree_nodes SET sort_order = ? WHERE id = ?").run(`${last.k}V`, scene);
+    await keyed.close();
     const before = withoutToken(await row(w, scene));
     const history = await deleteInTree(w, scene);
     await history.undo();

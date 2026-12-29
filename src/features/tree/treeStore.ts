@@ -1758,7 +1758,12 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           fields.sourceUri = null;
           fields.sourceMtime = null;
         }
-        if (sortOrder !== node.sortOrder) fields.sortOrder = sortOrder;
+        // 保存された鍵を正にする。返らない時だけ、計画した鍵を使う。
+        if (typeof created?.sortOrder === "string") {
+          fields.sortOrder = created.sortOrder;
+        } else if (sortOrder !== node.sortOrder) {
+          fields.sortOrder = sortOrder;
+        }
         if (typeof created?.version === "number") {
           fields.version = created.version;
         }
@@ -2319,7 +2324,13 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       applyNodes: (nodes) => set({ nodes, scenes: computeScenes(nodes) }),
       persist: async (nodeId, patch) => {
         const persisted = await api.updateNode(nodeId, patch);
-        return persisted ? { updatedAt: persisted.updatedAt } : undefined;
+        if (!persisted) return undefined;
+        return {
+          updatedAt: persisted.updatedAt,
+          ...(typeof persisted.sortOrder === "string"
+            ? { sortOrder: persisted.sortOrder }
+            : {}),
+        };
       },
       recomputeSceneOrder: recomputeCodexSceneOrder,
       isReplaying: () => useGlobalHistoryStore.getState().isReplaying,

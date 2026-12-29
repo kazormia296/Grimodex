@@ -14,6 +14,7 @@ import {
 import { eq, and, inArray, sql } from "drizzle-orm";
 import { invoke, IpcInvokeError } from "@/lib/tauri";
 import { enqueueRescan } from "./mentionRescanQueue";
+import { scheduleMentionBackfillAfterCreate } from "./mentionBackfill";
 import { scheduleCodexIndex } from "@/features/semantic-search/scheduler";
 import { CodexVersionConflictError } from "./occ";
 import { CodexEntryWriteUnverifiedError } from "./entryExclusion";
@@ -369,6 +370,7 @@ export async function createCodexEntry(
         ...(opts?.scanStagingImport ? { requireScanStaging: true } : {}),
       },
     });
+    scheduleMentionBackfillAfterCreate(data.projectId);
     const created = await getCodexEntry(data.projectId, result.entityId);
     if (!created)
       throw new Error(`Codex entry ${result.entityId} was not created`);

@@ -1,4 +1,5 @@
 mod corrupt;
+mod open;
 
 use super::*;
 use crate::chat_typed_writes::{self as chat, DeleteMessagesRequest};
@@ -286,6 +287,35 @@ fn 破棄と置き換えは起点と以前の行を保ち控えの行だけを�
             next_writes(&db);
         }
     }
+}
+
+#[test]
+fn 読めない回の破棄は依頼文を残し途中の返答だけを消す() {
+    let db = history();
+    save(&db, "origin-user", "user").unwrap();
+    interrupt(&db);
+
+    let state = runs::discard_run_reply_only(&db, "m", "owner", 1).unwrap();
+    assert_eq!(state.status, "discarded");
+    assert!(!state.message_cleanup_incomplete);
+    assert_eq!(
+        scalar::<String>(
+            &db,
+            "SELECT json_array(role,content) FROM chat_messages WHERE id='origin-user'"
+        ),
+        r#"["user","ordinary"]"#
+    );
+    assert_eq!(
+        scalar::<i64>(
+            &db,
+            "SELECT count(*) FROM chat_messages WHERE id='origin-user'"
+        ),
+        1
+    );
+    assert_eq!(
+        scalar::<i64>(&db, "SELECT count(*) FROM chat_messages WHERE id='new'"),
+        0
+    );
 }
 
 #[test]

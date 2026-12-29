@@ -51,12 +51,64 @@ fn registered_reads_round_trip_the_authority_and_bindings() -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "nir1-c-query-test-seam")]
+#[test]
+fn registered_reads_preserve_scene_and_principal_ownership() -> Result<()> {
+    let f = same_entity_product_fixture_with_shaped_scenes(
+        1,
+        0,
+        8,
+        SceneShape {
+            character_principals: true,
+            ..Default::default()
+        },
+    )?;
+    f.authority.with_conn(|conn| {
+        // Each character is the audience of one Scene and holder of the next.
+        conn.execute_batch(
+            "INSERT INTO projects (id) VALUES ('other');
+             PRAGMA foreign_keys=OFF;
+             UPDATE codex_entries SET project_id='other' WHERE id='v01';
+             UPDATE codex_entries SET type='location' WHERE id='v04';
+             UPDATE tree_nodes SET node_type='note' WHERE id='x00006';
+             UPDATE tree_nodes SET project_id='other',parent_id=NULL WHERE id='x00007';
+             PRAGMA foreign_keys=ON;",
+        )?;
+        Ok(())
+    })?;
+    f.authority.with_read_transaction(|conn| {
+        let read = load_live_project_scope_authority_with_scene_bindings(
+            conn,
+            PROJECT,
+            &format!("project:scope-authority:{PROJECT}"),
+        )?;
+        let decoded = RegisteredScope::capture(&read)?.unwrap().decode()?;
+        assert_eq!(decoded.authority, read.authority);
+        assert_eq!(decoded.scene_bindings, read.scene_bindings);
+        for n in 0..8 {
+            let scene = format!("x{n:05}");
+            assert_eq!(
+                decoded.scene_bindings.contains_key(&scene),
+                matches!(n, 2 | 5),
+                "{scene}"
+            );
+            assert_eq!(
+                decoded
+                    .authority
+                    .mappings
+                    .iter()
+                    .any(|m| m.scene_ref == format!("scene:{scene}")),
+                n < 6
+            );
+        }
+        Ok(())
+    })
+}
+
 mod worker {
     use super::*;
     use crate::narrative_extraction::{
         nir1_entity_relation_index::with_unshared_project_reads,
-        project_scope_authority::registered_scope::{with_copy_fault, COPY_ATTEMPTS},
+        project_scope_authority::registered_scope::{COPY_ATTEMPTS, DECODE_ATTEMPTS},
     };
 
     const SEED: &str = "nir1-alice";
@@ -95,6 +147,51 @@ mod worker {
         assert!(!original.scene_bindings.is_empty());
         assert_eq!(decoded.authority, original.authority);
         assert_eq!(decoded.scene_bindings, original.scene_bindings);
+        Ok(())
+    }
+
+    #[test]
+    fn registered_reads_exclude_other_projects() -> Result<()> {
+        use crate::narrative_extraction::scene_scope::ensure_scope_registry_in_tx;
+        let f = Fixture::new()?;
+        let load = || {
+            f.authority.with_read_transaction(|conn| {
+                load_live_project_scope_authority_with_scene_bindings(
+                    conn,
+                    PROJECT,
+                    &format!("project:scope-authority:{PROJECT}"),
+                )
+            })
+        };
+        let original = load()?;
+        f.authority.with_conn(|conn| {
+            let now = "2026-09-17T00:00:00.000Z";
+            conn.execute_batch(
+                "INSERT INTO projects (id) VALUES ('other');
+                 INSERT INTO tree_nodes (id,project_id,node_type,title,content,sort_order)
+                 VALUES ('foreign','other','scene','foreign','{}','a0');",
+            )?;
+            ensure_scope_registry_in_tx(conn, "other", now)?;
+            crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
+                conn,
+                "other",
+                "foreign",
+                now,
+                crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
+            )?;
+            conn.execute(
+                "UPDATE narrative_scope_registries SET version=2 WHERE project_id='other'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        let reader = f.worker_reader()?;
+        let decoded = copy_of(&reader).unwrap().decode()?;
+        assert_eq!(decoded.authority, original.authority);
+        assert_eq!(decoded.scene_bindings, original.scene_bindings);
+        drop(reader);
+        let response = compare_answers(&f, &graph_request(SEED))?;
+        assert_eq!(response.graph.unwrap().edges.len(), 1);
         Ok(())
     }
 
@@ -252,6 +349,135 @@ mod worker {
     }
 
     #[test]
+    fn registered_reads_match_shared_and_per_revision_answers() -> Result<()> {
+        let mut compared = 0;
+        assert_eq!(cq_opt::shapes().len(), SHAPES_COUNT);
+        for shape in cq_opt::shapes() {
+            let f = (shape.build)()?;
+            for (_, request) in cq_opt::request_variants() {
+                compare_answers(&f, &request)?;
+                compared += 1;
+            }
+        }
+        assert_eq!(compared, 90);
+        for mode in [ReviewMode::Scene, ReviewMode::Fixed] {
+            let novel = novel_fixture(10, 5, mode)?;
+            for seed in ["m1", "m2", "m3", "m5", "c01"] {
+                compare_answers(&novel.fixture, &request_for(seed, "nir1"))?;
+                compared += 1;
+            }
+        }
+        assert_eq!(compared, 100);
+        Ok(())
+    }
+
+    #[test]
+    fn registered_reads_keep_charges_and_reduce_steps() -> Result<()> {
+        let f = novel_fixture(10, 5, ReviewMode::Scene)?.fixture;
+        for seed in ["m5", "m1"] {
+            let request = request_for(seed, "nir1");
+            let measure = |fault| -> Result<_> {
+                DECODE_ATTEMPTS.set(0);
+                LAST_QUERY_ROWS.take();
+                LAST_QUERY_PAGES.take();
+                LAST_QUERY_BYTES.take();
+                LAST_QUERY_SQL_STEPS.take();
+                let response = answer(&f, &request, fault)?;
+                assert_eq!(response.status, "available");
+                assert_eq!(DECODE_ATTEMPTS.get(), usize::from(fault.is_empty()));
+                let charge = (
+                    LAST_QUERY_ROWS.take().unwrap(),
+                    LAST_QUERY_PAGES.take().unwrap(),
+                    LAST_QUERY_BYTES.take().unwrap(),
+                );
+                Ok((charge, LAST_QUERY_SQL_STEPS.take().unwrap()))
+            };
+            let (before, previous_steps) = measure("arena")?;
+            let (after, steps) = measure("")?;
+            eprintln!("{seed}: (rows, pages, bytes) {before:?} -> {after:?}; steps {previous_steps} -> {steps}");
+            assert_eq!(before, after);
+            assert!(steps < previous_steps);
+            let (_, reads) = project_reads_of(&f, seed, false)?;
+            use project_read_probe::Read;
+            assert_eq!(
+                reads,
+                BTreeMap::from([
+                    (Read::CurrentEpoch, 1),
+                    (Read::QueryScene, 1),
+                    (Read::QueryViewpoint, 1)
+                ])
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn registered_reads_keep_the_record_limit() -> Result<()> {
+        let (base, _) = rows_charged_by_the_seed_query(&budget_fixture(BUDGET_REVISIONS, 0)?)?;
+        for rows in [2048, 2049] {
+            let f = budget_fixture(BUDGET_REVISIONS, rows - base)?;
+            assert_eq!(rows_charged_by_the_seed_query(&f)?.0, rows);
+            let request = graph_request(SEED);
+            let copied = answer(&f, &request, "")?;
+            let shared = answer(&f, &request, "arena")?;
+            assert_eq!(
+                serde_json::to_value(&copied)?,
+                serde_json::to_value(shared)?
+            );
+            if rows == 2048 {
+                assert_eq!(copied.status, "available");
+            } else {
+                assert_eq!(copied.status, "unavailable");
+                assert!(copied.reason.unwrap().contains("record-limit"));
+                assert!(copied.graph.is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn registered_reads_skip_decode_for_mismatch_missing_seed_and_cancellation() -> Result<()> {
+        let f = Fixture::new()?;
+        let mut reader = f.worker_reader()?;
+        assert!(copy_of(&reader).is_some());
+        DECODE_ATTEMPTS.set(0);
+        let mut other = graph_request(SEED);
+        other.project_id = "other".into();
+        let response = reader.query_for_worker_with_maintenance_deadline(&other, DEADLINE)?;
+        assert_unavailable(&response, "registration-project-mismatch");
+        let response = reader
+            .query_for_worker_with_maintenance_deadline(&graph_request("missing"), DEADLINE)?;
+        assert_unavailable(&response, "seed-not-found");
+        assert!(copy_of(&reader).is_some());
+        reader.cancellation().cancel();
+        let response =
+            reader.query_for_worker_with_maintenance_deadline(&graph_request(SEED), DEADLINE)?;
+        assert_unavailable(&response, "reader-unavailable");
+        assert_eq!(DECODE_ATTEMPTS.get(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn registered_reads_decode_error_refuses_without_rereading() -> Result<()> {
+        let f = Fixture::new()?;
+        let mut reader = f.worker_reader()?;
+        assert!(copy_of(&reader).is_some());
+        DECODE_ATTEMPTS.set(0);
+        let (response, reads) = project_read_probe::recording(|| {
+            with_copy_fault("decode", || {
+                reader.query_for_worker_with_maintenance_deadline(&graph_request(SEED), DEADLINE)
+            })
+        });
+        assert_unavailable(
+            &response?,
+            "query-worker-work-other-pre-cleanup-work-failed-other",
+        );
+        assert_eq!(DECODE_ATTEMPTS.get(), 1);
+        assert!(reads.is_empty(), "{reads:?}");
+        Ok(())
+    }
+
+    #[test]
     fn registered_reads_allocation_and_overflow_fall_back_to_the_same_graph() -> Result<()> {
         let f = Fixture::new()?;
         let request = graph_request(SEED);
@@ -295,7 +521,10 @@ mod worker {
         let before = ReadIdentity::read_unpinned(&other)?;
         other.execute_batch(sql)?;
         assert_ne!(ReadIdentity::read_unpinned(&other)?, before);
-        assert_drift(&mut reader)
+        DECODE_ATTEMPTS.set(0);
+        assert_drift(&mut reader)?;
+        assert_eq!(DECODE_ATTEMPTS.get(), 0);
+        Ok(())
     }
 
     fn assert_drift(reader: &mut Nir1GraphReader) -> Result<()> {
@@ -378,8 +607,10 @@ mod worker {
             }))?;
             Ok(())
         })?;
+        DECODE_ATTEMPTS.set(0);
         let response =
             reader.query_for_worker_with_maintenance_deadline(&graph_request(SEED), DEADLINE)?;
+        assert_eq!(DECODE_ATTEMPTS.get(), 1);
         assert!(
             committed.load(Ordering::SeqCst),
             "external commit must have succeeded"
@@ -491,6 +722,36 @@ mod worker {
         )
     }
 
+    #[cfg(all(feature = "nir1-c-query-test-seam", target_os = "linux"))]
+    #[test]
+    #[ignore = "requires a worker built with nir1-c-query-test-seam"]
+    fn registered_reads_real_worker_retires_after_decode_oom() -> Result<()> {
+        let f = Fixture::new()?;
+        let path = f.authority.path().join("decode-oom");
+        // with_real_worker also requires exit, EOF and reader join before claim reloan.
+        with_real_worker(&f, |owner| {
+            owner.scope_copy_for_test = Some(("decode-oom", path.clone()));
+            owner.prepare(PROJECT)?;
+            assert_eq!(std::fs::read_to_string(&path)?, "present\n");
+            let error = owner
+                .query_once(&graph_request(SEED))
+                .err()
+                .expect("no result lease");
+            let text = format!("{error:#}");
+            assert!(
+                text.contains("NIR1_GRAPH_WORKER_PIPE_TRUNCATED")
+                    || text.contains("NIR1_GRAPH_QUERY_DEADLINE_NO_TIMELY_FRAME"),
+                "{text}"
+            );
+            assert!(!text.contains("NIR1_GRAPH_WORKER_CLEANUP_UNPROVED"));
+            assert!(owner.abnormal_exit_observed_for_test());
+            assert_eq!(owner.abnormal_exit_code_for_test(), None);
+            assert_eq!(owner.abnormal_exit_signal_for_test(), Some(libc::SIGABRT));
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "nir1-c-query-test-seam")]
     fn child_answer(f: &Fixture, scene: &str, fault: &'static str) -> Result<serde_json::Value> {
         let mut answer = None;
         let path = f.authority.path().join(format!("copy-{fault}"));
@@ -506,13 +767,14 @@ mod worker {
         })?;
         let marker = std::fs::read_to_string(path)?;
         if fault.is_empty() {
-            assert_eq!(marker, "present\n");
+            assert_eq!(marker, "present\ndecoded\n");
         } else {
             assert_eq!(marker, format!("absent:{fault}"));
         }
         Ok(answer.unwrap())
     }
 
+    #[cfg(feature = "nir1-c-query-test-seam")]
     #[test]
     #[ignore = "requires a worker built with nir1-c-query-test-seam"]
     fn registered_reads_real_worker_preserves_the_answer_without_a_copy() -> Result<()> {
@@ -525,6 +787,7 @@ mod worker {
         Ok(())
     }
 
+    #[cfg(feature = "nir1-c-query-test-seam")]
     #[test]
     #[ignore = "requires a worker built with nir1-c-query-test-seam"]
     fn registered_reads_real_worker_checks_order_and_holder() -> Result<()> {
@@ -546,6 +809,7 @@ mod worker {
         Ok(())
     }
 
+    #[cfg(feature = "nir1-c-query-test-seam")]
     #[test]
     #[ignore = "requires a worker built with nir1-c-query-test-seam"]
     fn registered_reads_real_worker_failure_is_local_to_preparation() -> Result<()> {

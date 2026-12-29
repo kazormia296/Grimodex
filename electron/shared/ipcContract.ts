@@ -1054,6 +1054,7 @@ export interface NapiBackendLike {
     projectId: string,
     eventId: string,
   ): Promise<string>;
+  codexRelationExtractionRecordIds?(projectId: string): Promise<string>;
   chronicleAiEventList?(projectId: string): Promise<string>;
   authorDeclarationSummary?(projectId: string): Promise<string>;
   eventSetParticipants?(payload: unknown): Promise<string>;
@@ -1810,6 +1811,9 @@ export interface NapiBackendLike {
   narrativeExtractionGetCommitStatus(payload: unknown): Promise<string>;
   narrativeExtractionUndoCommit(payload: unknown): Promise<string>;
   narrativeExtractionRedoCommit(payload: unknown): Promise<string>;
+  narrativeAuthorOrderCreate?(payload: unknown): Promise<string>;
+  narrativeAuthorOrderList?(projectId: string): Promise<string>;
+  narrativeAuthorOrderCancel?(payload: unknown): Promise<string>;
   // Structure health: author decision
   narrativeStructureHealthDecide?(payload: unknown): Promise<string>;
   // Structure health: author reads
@@ -2534,6 +2538,60 @@ const STRUCTURE_HEALTH_DECIDE_DECISIONS: ReadonlySet<string> = new Set([
 ]);
 const STRUCTURE_HEALTH_DECIDE_IDENTIFIER_MAX_BYTES = 256;
 
+function requireAuthorOrderWrite(
+  args: CommandArgs,
+  command: "narrative_author_order_create" | "narrative_author_order_cancel",
+): CommandArgs {
+  requireExactKeys(args, ["payload"], command);
+  const payload = requireCanonicalWriterIdentity(args, command, [
+    "human-direct",
+  ]);
+  const cancel = command === "narrative_author_order_cancel";
+  requireExactKeys(
+    payload,
+    [
+      "projectId",
+      "seen",
+      ...HUMAN_DIRECT_WRITE_CONTEXT_KEYS,
+      ...(cancel ? ["orderId", "rowVersion"] : ["before", "after"]),
+    ],
+    command,
+  );
+  if (cancel) {
+    requireNonEmptyString(payload, "orderId", command);
+    requireNonNegativeSafeInteger(payload, "rowVersion", command);
+  }
+  const seen = requireRecord(payload, "seen", command);
+  requireExactKeys(seen, ["before", "after"], command);
+  for (const key of ["before", "after"]) {
+    if (cancel && seen[key] === null) continue;
+    const scene = typeof seen[key] !== "number";
+    if (scene) {
+      if (!chronicleChecks.sceneSeen(seen[key]))
+        throw new Error(`invalid scene seen for command \`${command}\``);
+      requireNonNegativeSafeInteger(
+        requireRecord(seen, key, command),
+        "version",
+        command,
+      );
+    } else {
+      requireNonNegativeSafeInteger(seen, key, command);
+    }
+    if (!cancel) {
+      const end = requireRecord(payload, key, command);
+      if (end.kind !== (scene ? "scene" : "event")) {
+        throw new Error(
+          `invalid args \`${key}.kind\` for command \`${command}\``,
+        );
+      }
+      const id = end.kind === "scene" ? "sceneId" : "eventId";
+      requireExactKeys(end, ["kind", id], command);
+      requireNonEmptyString(end, id, command);
+    }
+  }
+  return payload;
+}
+
 function requireStructureHealthDecidePayload(args: CommandArgs): CommandArgs {
   const command = "narrative_structure_health_decide";
   const payload = requireRecord(args, "payload", command);
@@ -3117,7 +3175,7 @@ function requireForeshadowVersionedPatch(
   return patch;
 }
 
-const IDENTITY_CORRECTION_WRITE_CONTEXT_KEYS = [
+const HUMAN_DIRECT_WRITE_CONTEXT_KEYS = [
   "requestId",
   "sessionId",
   "writerSessionId",
@@ -3165,7 +3223,7 @@ function requireIdentityCorrectionWritePayload(
       ...(isRetire
         ? ["projectId", "previousRevisionId", "context"]
         : ["projectId", "fields", "context"]),
-      ...IDENTITY_CORRECTION_WRITE_CONTEXT_KEYS,
+      ...HUMAN_DIRECT_WRITE_CONTEXT_KEYS,
     ],
     command,
   );
@@ -9463,7 +9521,7 @@ function requireChronicleTemporalInputsRequest(args: CommandArgs): CommandArgs {
   };
 }
 
-function requireChronicleTemporalInputsResponse(value: unknown): unknown {
+const chronicleChecks = (() => {
   type Check = (v: unknown) => boolean;
   const text: Check = (v) => typeof v === "string";
   const nullable =
@@ -9492,25 +9550,22 @@ function requireChronicleTemporalInputsResponse(value: unknown): unknown {
   const axis: Check = (v) => any(v) || exact(v) || unresolved(v);
   const time = nullable(Number.isSafeInteger);
   const revision = { version: Number.isSafeInteger, updatedAt: text };
+  const sceneTime = {
+    storyTimeOrder: nullable(text),
+    chronicleStartTime: time,
+    chronicleStartMinute: time,
+    chronicleStartGranularity: text,
+    chronicleEndTime: time,
+    chronicleEndMinute: time,
+    chronicleEndGranularity: text,
+    chroniclePrecision: text,
+    queryIdentity: nullable(
+      record({ timeline: axis, worldline: axis, narrativeLayer: axis }),
+    ),
+  };
   const valid = record({
     projectId: text,
-    scenes: list(
-      record({
-        sceneId: text,
-        storyTimeOrder: nullable(text),
-        chronicleStartTime: time,
-        chronicleStartMinute: time,
-        chronicleStartGranularity: text,
-        chronicleEndTime: time,
-        chronicleEndMinute: time,
-        chronicleEndGranularity: text,
-        chroniclePrecision: text,
-        queryIdentity: nullable(
-          record({ timeline: axis, worldline: axis, narrativeLayer: axis }),
-        ),
-        ...revision,
-      }),
-    ),
+    scenes: list(record({ sceneId: text, ...sceneTime, ...revision })),
     events: list(
       record({
         eventId: text,
@@ -9542,7 +9597,14 @@ function requireChronicleTemporalInputsResponse(value: unknown): unknown {
       }),
     ),
   });
-  if (!valid(value))
+  return {
+    valid,
+    sceneSeen: record({ ...sceneTime, version: Number.isSafeInteger }),
+  };
+})();
+
+function requireChronicleTemporalInputsResponse(value: unknown): unknown {
+  if (!chronicleChecks.valid(value))
     throw new Error("invalid chronicle_temporal_inputs_read response");
   return value;
 }
@@ -11474,6 +11536,23 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         ),
       ),
   },
+  // Codex 関係の抽出の記録がある関係の番号だけを返す（作者本人の作品内の読み取り、番号のみ）。
+  codex_relation_extraction_record_ids: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.codexRelationExtractionRecordIds,
+          "codexRelationExtractionRecordIds",
+        )(
+          requireStateId(
+            a,
+            "projectId",
+            "codex_relation_extraction_record_ids",
+          ),
+        ),
+      ),
+  },
   // 年表の出来事の取り込み記録と今の出来事の比較（作者本人の作品内の読み取り、DR-SRA1-S6-9）。
   // 読み取りだけ。projectId・eventId は、履歴の id と同じ規則（requireStateId）で main が検査し、
   // 空白・制御文字・lone surrogate・256 バイト超を Native へ渡す前に拒む。
@@ -12311,6 +12390,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
       return null;
     },
   },
+  // 画面専用の scope: snippets_ui は言及を含む断片を検索し、all_ui は all の断片だけを同じ扱いにする。
   fts_search: {
     run: async (b, a) =>
       parseWire(
@@ -14334,6 +14414,39 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
             "narrative_extraction_redo_commit",
           ),
         ),
+      ),
+  },
+  narrative_author_order_create: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeAuthorOrderCreate,
+          "narrativeAuthorOrderCreate",
+        )(requireAuthorOrderWrite(a, "narrative_author_order_create")),
+      ),
+  },
+  narrative_author_order_list: {
+    run: async (b, a) => {
+      const command = "narrative_author_order_list";
+      requireExactKeys(a, ["projectId"], command);
+      return parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeAuthorOrderList,
+          "narrativeAuthorOrderList",
+        )(requireNonEmptyString(a, "projectId", command)),
+      );
+    },
+  },
+  narrative_author_order_cancel: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeAuthorOrderCancel,
+          "narrativeAuthorOrderCancel",
+        )(requireAuthorOrderWrite(a, "narrative_author_order_cancel")),
       ),
   },
   // Structure health: author decision

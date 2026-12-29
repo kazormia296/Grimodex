@@ -54,6 +54,7 @@ export type MastraAgentTurnStartOutcome =
       /** The adapter's raw `AgentWireResponse`; the caller checks it (MP-4). */
       readonly response: Readonly<Record<string, unknown>>;
       readonly loopResult: MastraAgentTurnLoopResult | null;
+      readonly memorySaved?: boolean;
     }
   | {
       readonly kind: "context-window-exceeded";
@@ -208,6 +209,7 @@ export async function startMastraAgentTurn(
     executionId: answer.executionId,
     response: answer.response,
     loopResult: answer.loopResult ?? null,
+    memorySaved: answer.memorySaved,
   };
 }
 

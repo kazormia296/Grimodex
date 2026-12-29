@@ -2941,6 +2941,7 @@
       "applyStale": "The target was updated, so the rename was not applied (nothing was rewritten). Rename it to something else and back to get the candidates once more.",
       "fileChanged": "Not applied to these scenes because their files were changed outside the app: {{titles}}",
       "fileNotWritten": "Couldn't update the files of these scenes: {{titles}}",
+      "summaryLeftUnchanged": "These items' summaries were left with the old name because their text has an unusual structure: {{titles}}",
       "applyFailed": "Could not confirm the result of applying the rename. Text may or may not have been rewritten. Please check the content.",
       "draftSaveFailed": "The name was changed, but unsaved content could not be saved, so the old name will not be replaced in the body or other text.",
       "kindSceneBody": "Body",

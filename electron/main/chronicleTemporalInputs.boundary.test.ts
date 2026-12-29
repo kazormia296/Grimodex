@@ -57,6 +57,9 @@ it("年表の入力を読む名前は作者の画面の経路と試験だけに�
     "src/lib/chronicleTemporalInputs.test.ts",
     "src/lib/tauri.ts",
     "src/lib/tauri.electron.test.ts",
+    // 作者の画面（ChroniclePanel の query）だけから読む hook。AI・MCP・自動の経路からは import しない。
+    "src/features/chronicle/useChronicleTemporalInputs.ts",
+    "src/features/chronicle/useChronicleTemporalInputs.test.tsx",
   ]);
   const hits = execFileSync(
     "git",
@@ -71,9 +74,11 @@ it("年表の入力を読む名前は作者の画面の経路と試験だけに�
       "electron/main",
       "electron/shared",
       "electron/native/grimodex-node/src",
+      "src",
       "src/features",
       "src/application",
       "src/lib",
+      "src-tauri/crates",
       "src-tauri/crates/grimodex-db/src",
       "src-tauri/crates/grimodex-mcp/src",
     ],

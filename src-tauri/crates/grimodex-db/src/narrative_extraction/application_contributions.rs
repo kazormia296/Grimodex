@@ -598,7 +598,7 @@ pub(crate) fn record_contribution_in_tx(
 /// Contribution from the answer. `commit_id` is NOT NULL and SCHEMA 29's
 /// rebuild fails closed on orphans, so this should be unreachable -- but a
 /// reader losing rows is a worse failure than one reporting a stored state.
-const EFFECTIVE_TARGET_STATE_SQL: &str = "CASE
+pub(crate) const EFFECTIVE_TARGET_STATE_SQL: &str = "CASE
         WHEN contribution.target_state = 'not-applicable' THEN 'not-applicable'
         WHEN apply_commit.status = 'undone' THEN 'undone'
         WHEN EXISTS (SELECT 1 FROM narrative_application_contributions later

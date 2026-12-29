@@ -36,6 +36,16 @@ import {
 import type { LegacyAgentApprovalHold } from "./agentApprovalLegacyHold.js";
 import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
 import { isMastraRunRegistered } from "./mastraRunRegistry.js";
+import {
+  connectionTestBackend,
+  isConnectionTest,
+} from "./mastraConnectionTest.js";
+import {
+  singleShotAgentBackend,
+  singleShotBackend,
+  streamShotBackend,
+  type SingleShotAgentControllers,
+} from "./mastraSingleShot.js";
 import type { AgentRunLifecycle } from "./agentRunLifecycleRoute.js";
 import {
   createAgentRunSwitchCoordinator,
@@ -45,7 +55,7 @@ import {
 import { classifyWorkspaceSwitchOutcome } from "./workspaceSwitchOutcome.js";
 import { classifyAiPolicy } from "../shared/aiPolicy/classifyAiPolicy.js";
 import { MAIN_READ_CALLER_TIMEOUT_MS } from "../shared/ipcCallerTimeouts.js";
-import { runNativeRead } from "./mastraRead/nativeCall.js";
+import { runNativeRead, type MainReadHooks } from "./mastraRead/nativeCall.js";
 import {
   hasMastraAgentTurnForbiddenKey,
   isMastraAgentTurnCommand,
@@ -102,6 +112,7 @@ import {
 import { chatAgentIrGateRefusal } from "./chatAgentIr.js";
 import {
   AGENT_APPROVAL_PROTECTED_TOOLS,
+  MASTRA_APPROVAL_TOOLS,
   AGENT_APPROVAL_VERSIONED_TOOLS,
   agentApprovalExpectedKind,
   agentApprovalRequiresBodyWrite,
@@ -220,6 +231,8 @@ const RENDERER_CHRONICLE_COMMANDS = new Set([
 ]);
 
 const HUMAN_ONLY_CANONICAL_WRITER_COMMANDS = new Set([
+  "narrative_author_order_create",
+  "narrative_author_order_cancel",
   // 構造の健全性の判断（保留・確認済み・却下・再開）。人の操作の経路だけを通す。
   "narrative_structure_health_decide",
   "narrative_extraction_discard_unreadable_d4_proposal",
@@ -313,8 +326,9 @@ export interface AgentAuthorityCapabilityGrant {
 const AGENT_AUTHORITY_CAPABILITY_TTL_MS = 5 * 60 * 1000;
 const agentAuthorityCapabilities = new Map<
   string,
-  AgentAuthorityCapabilityRecord
+  AgentAuthorityCapabilityRecord & { turnHooks?: MainReadHooks }
 >();
+const mastraOwners = new WeakMap<NapiBackendLike, MastraTurnOwner>();
 
 export const AGENT_TOOL_COMMANDS: Readonly<
   Record<string, { command: string; policy: AgentAuthorityPolicy }>
@@ -704,6 +718,18 @@ async function policyAllowsAgentTool(
   if (column === UNREADABLE_POLICY_ROW) return false;
   const { toggles } = classifyAiPolicy(column);
   return toggles[policy] && (!requireBodyWrite || toggles.bodyWrite);
+}
+
+function delegatedTurnIsLive(token: string): boolean {
+  const record = agentAuthorityCapabilities.get(token);
+  if (record?.issuer !== "mastra") return true;
+  if (!record.turnHooks?.assertLive) return false;
+  try {
+    record.turnHooks.assertLive();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Check the approved grant's axes from the same policy row, before one-shot consumption. */
@@ -1516,6 +1542,12 @@ export async function issueAgentAuthorityCapabilitiesForSender(
 
   pruneAgentAuthorityCapabilities();
   const issued = new Map<string, AgentAuthorityCapabilityGrant>();
+  // 同じ turnId の次の回ではなく、読取り前の発行元に検査を固定する。
+  const turnId = args.auditContext.operationId;
+  const turnHooks =
+    issuer === "mastra" && typeof turnId === "string"
+      ? mastraOwners.get(backend)?.readHooks(turnId)
+      : undefined;
   for (const block of responseBlocks(response)) {
     if (block.type !== "tool_use") continue;
     const toolCallId = block.id;
@@ -1526,6 +1558,7 @@ export async function issueAgentAuthorityCapabilitiesForSender(
       !definition ||
       !isNonEmptyTrimmedString(toolCallId) ||
       !isNonEmptyTrimmedString(toolName) ||
+      (issuer === "mastra" && MASTRA_APPROVAL_TOOLS.has(toolName)) ||
       (legacyApprovalEnabled && AGENT_APPROVAL_PROTECTED_TOOLS.has(toolName))
     ) {
       continue;
@@ -1575,8 +1608,20 @@ export async function issueAgentAuthorityCapabilitiesForSender(
     ) {
       continue;
     }
-    if (deferActivation) deferActivation(() => prepared.activate(ledgerCall));
-    else prepared.activate(ledgerCall);
+    const activate = () => {
+      prepared.activate(ledgerCall);
+      if (
+        turnHooks &&
+        (toolName === "apply_ai_tree_plan" || toolName === "propose_scene_body")
+      ) {
+        const record = agentAuthorityCapabilities.get(
+          prepared.grant.capability,
+        );
+        if (record) record.turnHooks = turnHooks;
+      }
+    };
+    if (deferActivation) deferActivation(activate);
+    else activate();
     issued.set(toolCallId, prepared.grant);
   }
   if (issued.size === 0 || !isRecord(response)) return response;
@@ -2244,6 +2289,7 @@ export function registerIpcRouter(
 ): void {
   const legacyApprovalEnabled =
     agentApprovalWiring?.legacyApprovalEnabled === true;
+  if (backend && mastraTurnOwner) mastraOwners.set(backend, mastraTurnOwner);
   // 監視の登録が途中で投げた窓は、再読込を見落とし得るので、以後の承認も預からない。
   const unwatchableSenders = new WeakSet<object>();
   const agentLedgerSettle = legacyRunRecording.enabled
@@ -2286,6 +2332,23 @@ export function registerIpcRouter(
     profileEgress,
     owner: mastraTurnOwner,
   });
+  const connectionBackend =
+    backend && connectionTestBackend(backend, mastraAgentTurn.open);
+  // 会話の単発・逐次送信には同じ 1 往復の実行口を使う。
+  const chatRoundTrip = mastraTurnOwner?.singleShotRoundTrip;
+  const singleShotOf = (base: NapiBackendLike | null) =>
+    base && singleShotBackend(base, mastraAgentTurn.open, chatRoundTrip);
+  const streamShotOf = (base: NapiBackendLike | null) =>
+    base && streamShotBackend(base, mastraAgentTurn.open, chatRoundTrip);
+  const singleShotAgentControllers: SingleShotAgentControllers = new Map();
+  const singleShotAgentOf = (base: NapiBackendLike | null) =>
+    base &&
+    singleShotAgentBackend(
+      base,
+      mastraAgentTurn.open,
+      mastraTurnOwner?.singleShotRoundTrip,
+      singleShotAgentControllers,
+    );
   const relatedScenesReconciler = createRelatedScenesReconciler({
     reconcile: async (periodic) => {
       if (!backend?.relatedScenesReconcile)
@@ -2336,6 +2399,12 @@ export function registerIpcRouter(
           return {
             ok: false,
             error: "IPC_INVALID_REQUEST: command name must be a string",
+          };
+        }
+        if (cmd === "send_chat_message" && isConnectionTest(args)) {
+          return {
+            ok: false,
+            error: "AI_CONNECTION_TEST_MAIN_TRANSPORT_REQUIRED",
           };
         }
         // Background memory transport is Main-owned. The same Native transport
@@ -2428,16 +2497,25 @@ export function registerIpcRouter(
             profileEgress?.assertInvoke(cmd, { callerIdentity });
           },
         );
-        if (policy && (!(await policy) || !approvalOwnerIsCurrent())) {
-          // Revoke even if the policy read succeeded after its window or workspace ended.
+        // 本文提案は方針を再読込みしないが、発行元の回の生存は確認する。
+        const checkDelegatedTurn =
+          mastraTurnOwner &&
+          (cmd === "agent_propose_scene_body" ||
+            (cmd === "ai_tree_plan_apply" && policy !== undefined));
+        if (policy || checkDelegatedTurn) {
+          const token = isRecord(rawArgs.payload)
+            ? rawArgs.payload.agentAuthorityCapability
+            : undefined;
           if (
-            isRecord(rawArgs.payload) &&
-            typeof rawArgs.payload.agentAuthorityCapability === "string"
-          )
-            agentAuthorityCapabilities.delete(
-              rawArgs.payload.agentAuthorityCapability,
-            );
-          return { ok: false, error: "AGENT_TOOL_POLICY_DENIED" };
+            (policy && (!(await policy) || !approvalOwnerIsCurrent())) ||
+            (checkDelegatedTurn &&
+              typeof token === "string" &&
+              !delegatedTurnIsLive(token))
+          ) {
+            if (typeof token === "string")
+              agentAuthorityCapabilities.delete(token);
+            return { ok: false, error: "AGENT_TOOL_POLICY_DENIED" };
+          }
         }
         const ledger = agentLedgerSettle?.beginInvoke(
           cmd,
@@ -2662,7 +2740,23 @@ export function registerIpcRouter(
             // 台帳の有無や分岐によらず、Native の直前で確かめる。
             assertStillApproved();
             return await dispatchInvoke(cmd, args, {
-              backend: sceneWrite ? sceneWrite.wrap(backend) : backend,
+              backend:
+                cmd === "test_ai_connection"
+                  ? connectionBackend
+                  : cmd === "send_chat_message"
+                    ? singleShotOf(
+                        sceneWrite ? sceneWrite.wrap(backend) : backend,
+                      )
+                    : cmd === "send_chat_message_stream"
+                      ? streamShotOf(backend)
+                      : cmd === "send_agent_message" ||
+                          cmd === "abort_chat_stream"
+                        ? singleShotAgentOf(
+                            sceneWrite ? sceneWrite.wrap(backend) : backend,
+                          )
+                        : sceneWrite
+                          ? sceneWrite.wrap(backend)
+                          : backend,
               shell: {
                 ...buildShellCommandHandlers(win),
                 ...injectedHandlers,

@@ -28,7 +28,12 @@ import { createMastraTurnOwner } from "./mastraTurnOwner.js";
 import { createProfileEgressGate } from "./profileEgress.js";
 import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 
-vi.mock("electron", () => ({ BrowserWindow: {}, dialog: {}, ipcMain: {} }));
+const windows = vi.hoisted(() => vi.fn((): unknown[] => []));
+vi.mock("electron", () => ({
+  BrowserWindow: { getAllWindows: windows },
+  dialog: {},
+  ipcMain: {},
+}));
 
 beforeAll(async () => {
   await loadMastraForTest();
@@ -63,7 +68,7 @@ type Write = {
   }[];
 };
 
-async function fixture(open = true) {
+async function fixture(open = true, emptyResource = false) {
   const root = await mkdtemp(path.join(os.tmpdir(), "memory-order-"));
   const appData = path.join(root, "app");
   await mkdir(appData);
@@ -105,18 +110,26 @@ async function fixture(open = true) {
   const storage = new NativeMemoryStorage(native, projectId);
   const now = new Date();
   const resourceId = randomUUID();
-  await storage.saveResource({
-    resource: { id: resourceId, createdAt: now, updatedAt: now },
-  });
-  await storage.saveThread({
-    thread: {
-      id: request.chatSessionId,
-      resourceId,
-      title: "Chat",
-      createdAt: now,
-      updatedAt: now,
-    },
-  });
+  if (emptyResource) {
+    await native.dbExecute(
+      "INSERT INTO chat_sessions(id,project_id,title) VALUES (?,?,?)",
+      [request.chatSessionId, projectId, "Chat"],
+      "run",
+    );
+  } else {
+    await storage.saveResource({
+      resource: { id: resourceId, createdAt: now, updatedAt: now },
+    });
+    await storage.saveThread({
+      thread: {
+        id: request.chatSessionId,
+        resourceId,
+        title: "Chat",
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+  }
   const db = await openSqliteInChildProcess(
     path.join(workspace, "grimodex.db"),
   );
@@ -132,6 +145,7 @@ async function fixture(open = true) {
       )
       .get(id);
   const send = vi.fn(async () => reply);
+  const stream = vi.fn<(args: CommandArgs) => Promise<void>>();
   const start = vi.fn((input: unknown) => native.agentRunStart(input));
   const read = vi.fn((input: unknown) => native.memoryMessageRead(input));
   const writes: Write[] = [];
@@ -186,6 +200,7 @@ async function fixture(open = true) {
   const backend = new Proxy(native, {
     get(target, prop) {
       if (prop === "sendAgentMessage") return send;
+      if (prop === "sendChatMessageStream") return stream;
       if (prop === "sendChatMessage")
         return async () =>
           JSON.stringify({
@@ -273,16 +288,24 @@ async function fixture(open = true) {
       returned = true;
     }
   };
-  const finish = async (args = request, ctx = context, word = "completed") => {
-    await native.dbExecute(
-      "INSERT INTO chat_messages(id,session_id,role,content) VALUES (?,?,'assistant',?)",
-      [
-        args.chatMessageId,
-        args.chatSessionId,
-        word === "author_stop" ? "part" : "response",
-      ],
-      "run",
-    );
+  const finish = async (
+    args = request,
+    ctx = context,
+    word = "completed",
+    result?: Awaited<ReturnType<typeof generate>>,
+    status = word === "completed" ? "completed" : "cancelled",
+  ) => {
+    const completed = result?.status === "completed" ? result : undefined;
+    if (!completed?.memorySaved)
+      await native.dbExecute(
+        "INSERT INTO chat_messages(id,session_id,role,content) VALUES (?,?,'assistant',?)",
+        [
+          args.chatMessageId,
+          args.chatSessionId,
+          completed?.loopResult?.finalText ?? "response",
+        ],
+        "run",
+      );
     for (const event of ["finalizing", "finalized"]) {
       expect(
         await notifyAgentRun(
@@ -301,11 +324,7 @@ async function fixture(open = true) {
         ),
       ).toEqual({ status: "recorded" });
       expect((await run(args.turnId))?.status).toBe(
-        event === "finalizing"
-          ? "finalizing"
-          : word === "completed"
-            ? "completed"
-            : "cancelled",
+        event === "finalizing" ? "finalizing" : status,
       );
     }
   };
@@ -323,6 +342,7 @@ async function fixture(open = true) {
     owner,
     request,
     send,
+    stream,
     start,
     read,
     before,
@@ -429,6 +449,94 @@ function watchProcessorFailureLogs(expected: string | undefined): {
   return { reasons };
 }
 
+it("Agent オフも作品の記憶を初回に作り、想起と既存文脈を合わせて逐次送信し、今回だけを保存する", async () => {
+  const f = await fixture(true, true);
+  const request = {
+    ...f.request,
+    agentOff: true as const,
+    messages: [
+      f.request.messages[0]!,
+      { role: "assistant" as const, content: "既存要約" },
+      { role: "user" as const, content: "直近" },
+      { role: "user" as const, content: "今回" },
+    ],
+  };
+  for (let i = 0; i < 12; i++) {
+    await f.native.dbExecute(
+      "INSERT INTO chat_messages(id,session_id,role,content,created_at) VALUES (?,?,'assistant',?,?)",
+      [
+        randomUUID(),
+        request.chatSessionId,
+        `記憶${i}件目`,
+        new Date(1000 * i).toISOString(),
+      ],
+      "run",
+    );
+  }
+  expect(await f.storage.getProjectResource()).toBeNull();
+  windows.mockReturnValue([f.context.win]);
+  onTestFinished(() => {
+    windows.mockReset();
+  });
+  const progress = () =>
+    f.context.sender.send.mock.calls.flatMap(([, , payload]) =>
+      payload?.event?.kind === "response-text" ? [payload.event.text] : [],
+    );
+  f.stream.mockImplementation(async ({ streamId }) => {
+    for (const delta of ["甲", "乙"]) {
+      f.owner.handleBackendEvent("chat:stream-chunk", {
+        streamId,
+        block_type: "text",
+        delta,
+      });
+    }
+    expect(progress()).toEqual(["甲", "乙"]);
+    f.owner.handleBackendEvent("chat:stream-done", {
+      streamId,
+      stop_reason: "end_turn",
+      input_tokens: 27,
+      output_tokens: 2,
+    });
+  });
+  const result = await f.generate(request);
+  expect(result).toMatchObject({
+    status: "completed",
+    memorySaved: true,
+    loopResult: { finalText: "甲乙", usage: { tokensIn: 27, tokensOut: 2 } },
+  });
+  expect(progress()).toEqual(["甲", "乙"]);
+  expect(f.send).not.toHaveBeenCalled();
+  expect(f.stream).toHaveBeenCalledOnce();
+  const args = f.stream.mock.calls[0]![0];
+  expect(args).toMatchObject({
+    provider: request.route.provider,
+    model: request.route.model,
+    tools: [],
+    auditContext: { pathId: "chat_agent_main", executionId: args.streamId },
+  });
+  const messages = args.messages as { role: string; content: string }[];
+  expect(messages.slice(1)).toEqual(request.messages.slice(1));
+  expect(messages[0]!.content).toContain("記憶11件目");
+  expect(messages[0]!.content).not.toContain("記憶1件目");
+  expect(f.read).toHaveBeenCalledWith(
+    expect.objectContaining({ operation: "turnHistory", perPage: 10 }),
+  );
+  expect(await f.storage.getProjectResource()).toBeTruthy();
+  await f.finish(request, f.context, "completed", result);
+  // オンと同じく、回の記録の origin ではなく SDK が採番した ID が保存行の正本。
+  const saved = f.writes.flatMap(({ messages }) => messages ?? []);
+  expect(saved.map(({ role }) => role)).toEqual(["user", "assistant"]);
+  expect(await f.row(saved[0]!.id)).toMatchObject({ content: "今回" });
+  expect(await f.row(saved[1]!.id)).toMatchObject({ content: "甲乙" });
+  const rows = await f.db
+    .prepare("SELECT content FROM chat_messages WHERE session_id=?")
+    .all(request.chatSessionId);
+  expect(rows).toHaveLength(14);
+  expect(rows).toEqual(
+    expect.arrayContaining([{ content: "今回" }, { content: "甲乙" }]),
+  );
+});
+
 it.each([
   "complete",
   "tool",
@@ -525,16 +633,32 @@ it.each([
     ...(tool ? { tools: ["list_chapters"] as const } : {}),
     loop: { ...f.request.loop, contextWindow: 500000 },
   });
-  if (["complete", "tool", "follow-stop", "observe"].includes(mode)) {
-    await expect(turn).resolves.toMatchObject({ status: "completed" });
+  if (
+    ["complete", "tool", "follow-stop", "observe", "storage"].includes(mode)
+  ) {
+    const result = await turn;
+    const memorySaved = mode !== "storage" && mode !== "follow-stop";
+    expect(result).toMatchObject({ status: "completed", memorySaved });
+    if (mode === "storage") {
+      expect(result).toMatchObject({ loopResult: { finalText: "response" } });
+      expect(await f.row(f.request.chatMessageId)).toBeUndefined();
+    }
     expect((await f.run())?.status).toBe("running");
     await f.finish(
       f.request,
       f.context,
       mode === "follow-stop" ? "author_stop" : "completed",
+      result,
+      mode === "storage" ? "failed" : undefined,
     );
+    if (mode === "storage") {
+      expect(await f.row(f.request.chatMessageId)).toMatchObject({
+        content: "response",
+        parts_json: null,
+      });
+    }
   } else {
-    const failed = mode === "storage" || mode === "provider";
+    const failed = mode === "provider";
     await expect(turn).rejects.toThrow(
       failed ? mode : "MASTRA_AGENT_TURN_CANCELLED",
     );
@@ -750,6 +874,18 @@ it("閉じた入口では記憶と記録器を呼ばない", async () => {
   expect(f.send).not.toHaveBeenCalled();
 });
 
+it("保存件数が同じでも今回の返答 ID が返らなければ画面が保存する", async () => {
+  const f = await fixture();
+  f.before.mockImplementationOnce(async ({ messages }) => {
+    const reply = messages!.find((message) => message.role === "assistant")!;
+    reply.id = randomUUID();
+  });
+  const result = await f.generate();
+  expect(result).toMatchObject({ status: "completed", memorySaved: false });
+  expect(JSON.parse(f.results[0]).messages).toHaveLength(2);
+  await f.finish(f.request, f.context, "completed", result);
+});
+
 it("行を省いた保存は一度で決着し、次の送信に進める", async () => {
   const f = await fixture();
   f.before.mockImplementationOnce(async ({ runId }) => {
@@ -761,7 +897,10 @@ it("行を省いた保存は一度で決着し、次の送信に進める", asyn
     });
     await f.native.agentRunDiscard!({ runId, version: 1 });
   });
-  await expect(f.generate()).resolves.toMatchObject({ status: "completed" });
+  await expect(f.generate()).resolves.toMatchObject({
+    status: "completed",
+    memorySaved: false,
+  });
   expect(f.counts()).toEqual([1, 0, 1]);
   expect(JSON.parse(f.results[0])).toEqual({
     messages: [],

@@ -511,10 +511,21 @@ impl Database {
 
     pub fn migrate(&self) -> anyhow::Result<()> {
         self.migrate_impl(false)?;
-        self.retry_discarded_messages()
+        self.retry_discarded_messages();
+        Ok(())
     }
 
-    fn retry_discarded_messages(&self) -> anyhow::Result<()> {
+    // 後片付けだけは控えを残して次の open に回す。移行と必須の復旧は対象外。
+    fn retry_discarded_messages(&self) {
+        if let Err(error) = self.try_retry_discarded_messages() {
+            tracing::warn!(
+                reason = crate::agent_runs::cleanup_failure_kind(&error),
+                "discarded run cleanup deferred"
+            );
+        }
+    }
+
+    fn try_retry_discarded_messages(&self) -> anyhow::Result<()> {
         let mut conn = self.lock_conn()?;
         if conn
             .prepare(
@@ -534,7 +545,8 @@ impl Database {
     /// upgrades to go through the shadow migration supervisor instead.
     pub(crate) fn recover_open_time_state_without_schema_ddl(&self) -> anyhow::Result<()> {
         Self::recover_interrupted_post_effect_runs(&*self.lock_conn()?)?;
-        self.retry_discarded_messages()
+        self.retry_discarded_messages();
+        Ok(())
     }
 
     /// 復元の検査では、現行の版に揃った DB は通常の移行と同じく早期終了する。

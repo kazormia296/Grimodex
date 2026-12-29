@@ -7,7 +7,7 @@ import { deferred } from "../test-fixtures/deferred.js";
 import { createAgentLanguageModel } from "./mastra/agentLanguageModel.js";
 import { MemoryRuntimeOwner } from "./mastra/memoryRuntimeOwner.js";
 import type {
-  MemoryStepInput,
+  MemoryStepRead,
   NativeMemoryBackend,
 } from "./mastra/napiMemoryBackend.js";
 import {
@@ -17,14 +17,13 @@ import {
 } from "./mastraTurnOwner.stopWrite.testSupport.js";
 
 function memoryRun() {
+  const receipt = async ({ runId, stepNumber }: MemoryStepRead) =>
+    JSON.stringify({ runId, stepNumber, sdkMessageId: "message" });
   return {
     memoryOwner: new MemoryRuntimeOwner({
-      memoryStepPersist: async ({
-        runId,
-        stepNumber,
-        sdkMessageId,
-      }: MemoryStepInput) =>
-        JSON.stringify({ runId, stepNumber, sdkMessageId }),
+      memoryStepOpen: receipt,
+      memoryStepFill: receipt,
+      memoryStepClose: receipt,
       memoryMessageWrite: async ({ messages }: { messages: unknown[] }) =>
         JSON.stringify(messages),
       memoryResourceRead: async () => '{"id":"resource"}',

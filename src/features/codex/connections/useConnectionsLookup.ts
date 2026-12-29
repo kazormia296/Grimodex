@@ -1,0 +1,210 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { isCodexContextModeHiddenFromAi } from "../context/codexVisibilityPolicy";
+import { listCodexRelations } from "../codexRelationApi";
+import { subscribeCodexRelationsChanged } from "../codexRelationEvents";
+import type { CodexEntry } from "../api";
+import { resolveConnectionsHiddenEntryIds } from "./connectionsChatBridge";
+import {
+  searchConnections,
+  type SearchConnectionsResult,
+} from "./searchConnections";
+
+export type ConnectionsDialogResult =
+  | SearchConnectionsResult
+  | { readonly kind: "searching" }
+  | { readonly kind: "read_error" };
+
+export function useConnectionsLookup({
+  entry,
+  entries,
+  query,
+  open,
+  other,
+  setOther,
+  onOpenChange,
+}: {
+  entry: CodexEntry;
+  entries: readonly CodexEntry[];
+  query: string;
+  open: boolean;
+  other: CodexEntry | null;
+  setOther: (entry: CodexEntry | null) => void;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const [result, setResult] = useState<ConnectionsDialogResult | null>(null);
+  // 候補と結果は別々に確かめるので、遅れた返答が互いを上書きしないよう分ける。
+  const [candidateExcludedEntryIds, setCandidateExcludedEntryIds] = useState<
+    ReadonlySet<string>
+  >(new Set());
+  const [resultExcludedEntryIds, setResultExcludedEntryIds] = useState<
+    ReadonlySet<string>
+  >(new Set());
+  // 除外の確認に失敗し、AI に渡せるか分からない項目。設定で除外の項目は含めない。
+  const [candidateUnverifiedEntryIds, setCandidateUnverifiedEntryIds] =
+    useState<ReadonlySet<string>>(new Set());
+  const [resultUnverifiedEntryIds, setResultUnverifiedEntryIds] = useState<
+    ReadonlySet<string>
+  >(new Set());
+  const [relationDetails, setRelationDetails] = useState<
+    ReadonlyMap<
+      string,
+      {
+        label?: string | null;
+        relationType: string;
+        directionality: "directed" | "symmetric";
+      }
+    >
+  >(new Map());
+  const requestRef = useRef(0);
+  const trimmed = query.trim();
+  const candidates = useMemo(
+    () =>
+      trimmed
+        ? entries
+            .filter(
+              (item) =>
+                item.projectId === entry.projectId && item.id !== entry.id,
+            )
+            .filter((item) =>
+              item.name.toLowerCase().includes(trimmed.toLowerCase()),
+            )
+            .sort((a, b) => a.name.localeCompare(b.name))
+            .slice(0, 8)
+        : [],
+    [trimmed, entries, entry.id, entry.projectId],
+  );
+
+  useEffect(() => {
+    const ids = candidates.map(({ id }) => id);
+    const fallback = new Set(
+      candidates
+        .filter((candidate) =>
+          isCodexContextModeHiddenFromAi(candidate.contextMode),
+        )
+        .map(({ id }) => id),
+    );
+    setCandidateExcludedEntryIds(fallback);
+    setCandidateUnverifiedEntryIds(new Set());
+    let current = true;
+    void resolveConnectionsHiddenEntryIds(entry.projectId, ids)
+      .then((hidden) => {
+        if (current) setCandidateExcludedEntryIds(hidden);
+      })
+      .catch(() => {
+        if (!current) return;
+        setCandidateExcludedEntryIds(fallback);
+        setCandidateUnverifiedEntryIds(
+          new Set(ids.filter((id) => !fallback.has(id))),
+        );
+      });
+    return () => {
+      current = false;
+    };
+  }, [candidates, entry.projectId]);
+
+  useEffect(() => {
+    if (!other || !open) {
+      if (!open) setResult(null);
+      return;
+    }
+    const selected = entries.find((item) => item.id === other.id);
+    if (!selected || selected.projectId !== entry.projectId) {
+      setOther(null);
+      setResult(null);
+      onOpenChange(false);
+      return;
+    }
+    if (selected !== other) setOther(selected);
+  }, [entries, entry.id, entry.projectId, open, other, onOpenChange, setOther]);
+
+  const otherId = other?.id;
+  useEffect(() => {
+    if (!otherId || !open) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const read = () => {
+      if (timer !== undefined) clearTimeout(timer);
+      const request = ++requestRef.current;
+      setResult({ kind: "searching" });
+      timer = setTimeout(() => {
+        void (async () => {
+          try {
+            const relations = await listCodexRelations(entry.projectId);
+            if (
+              relations.some(
+                (row) =>
+                  row.directionality !== "directed" &&
+                  row.directionality !== "symmetric",
+              )
+            )
+              throw new Error("Invalid directionality");
+            const validRelations = relations.map((row) => ({
+              ...row,
+              directionality: row.directionality as "directed" | "symmetric",
+            }));
+            const found = searchConnections({
+              relations: validRelations,
+              entries,
+              projectId: entry.projectId,
+              startId: entry.id,
+              endId: otherId,
+            });
+            const ids =
+              found.kind === "list" ||
+              found.kind === "cutoff_paths" ||
+              found.kind === "cutoff_expansions"
+                ? [...new Set(found.paths.flatMap((path) => path.entryIds))]
+                : [];
+            let hidden: ReadonlySet<string>;
+            let unverified: ReadonlySet<string> = new Set();
+            try {
+              hidden = await resolveConnectionsHiddenEntryIds(
+                entry.projectId,
+                ids,
+              );
+            } catch {
+              hidden = new Set(
+                entries
+                  .filter(
+                    (item) =>
+                      ids.includes(item.id) &&
+                      isCodexContextModeHiddenFromAi(item.contextMode),
+                  )
+                  .map(({ id }) => id),
+              );
+              unverified = new Set(ids.filter((id) => !hidden.has(id)));
+            }
+            if (active && requestRef.current === request) {
+              setRelationDetails(
+                new Map(validRelations.map((row) => [row.id, row])),
+              );
+              setResultExcludedEntryIds(hidden);
+              setResultUnverifiedEntryIds(unverified);
+              setResult(found);
+            }
+          } catch {
+            if (active && requestRef.current === request)
+              setResult({ kind: "read_error" });
+          }
+        })();
+      }, 0);
+    };
+    read();
+    const unsubscribe = subscribeCodexRelationsChanged(entry.projectId, read);
+    return () => {
+      active = false;
+      if (timer !== undefined) clearTimeout(timer);
+      unsubscribe();
+    };
+  }, [entries, entry.id, entry.projectId, otherId, open, requestRef]);
+
+  return {
+    candidates,
+    result,
+    candidateExcludedEntryIds,
+    resultExcludedEntryIds,
+    candidateUnverifiedEntryIds,
+    resultUnverifiedEntryIds,
+    relationDetails,
+  };
+}

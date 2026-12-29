@@ -3509,6 +3509,7 @@ export async function createBrowserMock(
   function browserCanonicalWriteIdentity(
     payload: Record<string, unknown>,
     command: string,
+    typedPhaseReplay = false,
   ): BrowserCanonicalWriteIdentity {
     const projectId = browserCodexRequiredNonEmptyPayloadString(
       payload,
@@ -3543,10 +3544,13 @@ export async function createBrowserMock(
     const replaysHistory = origin === "undo" || origin === "redo";
     if (
       replaysHistory !==
-      (originalTransactionId !== null && undoJournalId !== null)
+      (originalTransactionId !== null &&
+        (typedPhaseReplay || undoJournalId !== null))
     ) {
       throw new Error(
-        `${command}: undo/redo requires originalTransactionId and undoJournalId`,
+        typedPhaseReplay
+          ? `${command}: undo/redo requires originalTransactionId`
+          : `${command}: undo/redo requires originalTransactionId and undoJournalId`,
       );
     }
     return {
@@ -3867,6 +3871,17 @@ export async function createBrowserMock(
     );
   }
 
+  function requireBrowserReplayAfterRestore(
+    projectId: string,
+    sequence: number,
+  ) {
+    if (browserRestoreMarkerNewerThan(projectId, sequence)) {
+      throw new Error(
+        "NARRATIVE_CHANGE_FEED_REPLAY_SUPERSEDED_BY_RESTORE: the change being replayed predates a project snapshot restore and can no longer be undone or redone",
+      );
+    }
+  }
+
   function insertBrowserNarrativeChange(input: {
     preparedEvent: PreparedBrowserTrackedChangeEvent;
     identity: BrowserCanonicalWriteIdentity;
@@ -3995,15 +4010,10 @@ export async function createBrowserMock(
           WHERE project_id = ? AND id = ?`,
         [input.identity.projectId, input.identity.originalTransactionId],
       );
-      if (
-        root &&
-        browserRestoreMarkerNewerThan(
+      if (root) {
+        requireBrowserReplayAfterRestore(
           input.identity.projectId,
           Number(root.sequence),
-        )
-      ) {
-        throw new Error(
-          "NARRATIVE_CHANGE_FEED_REPLAY_SUPERSEDED_BY_RESTORE: the change being replayed predates a project snapshot restore and can no longer be undone or redone",
         );
       }
     }
@@ -4979,17 +4989,96 @@ export async function createBrowserMock(
     }
   }
 
+  function browserPhaseReplayEntity(
+    p: Record<string, unknown>,
+    identity: BrowserCanonicalWriteIdentity,
+    phaseId: string,
+  ) {
+    const { origin, projectId, originalTransactionId } = identity;
+    if (
+      (origin !== "undo" && origin !== "redo") ||
+      identity.undoJournalId !== null
+    ) {
+      return undefined;
+    }
+    const forward = queryOne(
+      `SELECT t.source_change_event_sequence, c.entity_type, c.op_type, c.event_uid
+         FROM narrative_change_transactions t JOIN change_events c
+           ON c.project_id = t.project_id AND c.event_uid = t.source_change_event_uid
+        WHERE t.id = ? AND t.project_id = ? AND t.cause_kind = 'forward'
+          AND c.domain = 'codex' AND c.entity_id = ?`,
+      [originalTransactionId, projectId, phaseId],
+    );
+    if (!forward) {
+      throw new Error(
+        "typed inverse Change Feed lineage does not identify the same project entity",
+      );
+    }
+    const expected =
+      origin === "redo" || p.operation === "phase.update"
+        ? p.operation
+        : p.operation === "phase.create"
+          ? "phase.delete"
+          : "phase.create";
+    if (forward.entity_type !== "phase" || forward.op_type !== expected) {
+      throw new Error(
+        "typed inverse Change Feed lineage does not match the forward phase operation",
+      );
+    }
+    if (
+      p.operation === "phase.update" &&
+      Object.hasOwn(p, "summaryOverride") &&
+      !queryOne(
+        `SELECT 1 FROM narrative_change_events e
+        WHERE e.project_id = ? AND e.canonical_change_event_uid = ? AND e.transaction_id = ?
+          AND json_extract(e.object_key_json, '$.kind') = 'codex-phase'
+          AND json_extract(e.object_key_json, '$.phaseId') = ?
+          AND EXISTS (SELECT 1 FROM json_each(e.changed_paths_json) WHERE value = '/summaryOverride')`,
+        [projectId, forward.event_uid, originalTransactionId, phaseId],
+      )
+    ) {
+      throw new Error(
+        "typed inverse Change Feed lineage does not include /summaryOverride",
+      );
+    }
+    // 復元より前の再生は、行や版の照合より先に断る。
+    requireBrowserReplayAfterRestore(
+      projectId,
+      Number(forward.source_change_event_sequence),
+    );
+    if (p.operation === "phase.create") {
+      const deleted = queryOne(
+        `SELECT e.before_version FROM narrative_change_object_heads h
+           JOIN narrative_change_events e ON e.project_id = h.project_id AND e.id = h.event_id
+          WHERE h.project_id = ? AND h.object_identity = ? AND e.mutation_kind = 'delete'`,
+        [
+          projectId,
+          browserNarrativeObjectIdentity({ kind: "codex-phase", phaseId }),
+        ],
+      )?.before_version;
+      if (
+        typeof deleted !== "number" ||
+        deleted < 0 ||
+        typeof p.version !== "number" ||
+        !Number.isSafeInteger(p.version) ||
+        p.version <= deleted
+      ) {
+        throw new Error(`phase '${phaseId}' version conflict`);
+      }
+    }
+    return { domain: "codex", entityId: phaseId };
+  }
+
   async function handleBrowserPhasePatch(
     p: Record<string, unknown>,
     identity: BrowserCanonicalWriteIdentity,
   ): Promise<Record<string, unknown>> {
-    const phaseId = String(p.phaseId);
+    const phaseId = browserCodexRequiredNonEmptyPayloadString(p, "phaseId");
     const projectId = identity.projectId;
     const sessionId = identity.sessionId;
     const surface = String(p.surface ?? "manual");
     const baseVersion = Number(p.baseVersion);
     const eventUid = identity.eventUid;
-    const undoJournalId = identity.undoJournalId ?? identity.requestId;
     const timestamp = Date.now();
     const now = new Date(timestamp).toISOString();
 
@@ -5030,6 +5119,14 @@ export async function createBrowserMock(
           db.run("COMMIT");
           return committed;
         }
+        const typedInverseEntity = browserPhaseReplayEntity(
+          p,
+          identity,
+          phaseId,
+        );
+        const undoJournalId = typedInverseEntity
+          ? null
+          : (identity.undoJournalId ?? identity.requestId);
         const before = loadBrowserPhaseAggregateSnapshot(phaseId, projectId);
         if (!before) {
           throw new Error(
@@ -5137,6 +5234,7 @@ export async function createBrowserMock(
           identity,
           requestHash,
           undoJournalId,
+          typedInverseEntity,
           occurredAt: now,
           events: [
             {
@@ -8169,10 +8267,36 @@ export async function createBrowserMock(
     });
   }
 
-  function handleAgentCodexMutate(args: Record<string, unknown>) {
-    const p = nativeCodexPayload(args);
-    const operation = browserCodexRequiredPayloadString(p, "operation");
-    const identity = browserCanonicalWriteIdentity(p, "agent_codex_mutate");
+  function handleAgentCodexMutate(
+    command: string,
+    args: Record<string, unknown>,
+  ) {
+    const payload = nativeCodexPayload(args);
+    const operation = browserCodexRequiredPayloadString(payload, "operation");
+    const replay = payload.origin === "undo" || payload.origin === "redo";
+    const phase = ["phase.create", "phase.update", "phase.delete"].includes(
+      operation,
+    );
+    if (command === "agent_codex_mutate" && replay) {
+      throw new Error(`${command}: undo/redo is forbidden`);
+    }
+    if (
+      !replay &&
+      (phase || command === "agent_codex_mutate") &&
+      (payload.originalTransactionId != null || payload.undoJournalId != null)
+    ) {
+      throw new Error(
+        `${command}: forward writes forbid originalTransactionId and undoJournalId`,
+      );
+    }
+    const typedPhaseReplay = command === "codex_mutate" && replay && phase;
+    // Main が割り当てた一時 ID は Native も指紋・台帳には残さない。
+    const p = typedPhaseReplay ? { ...payload, undoJournalId: null } : payload;
+    const identity = browserCanonicalWriteIdentity(
+      p,
+      command,
+      typedPhaseReplay,
+    );
     if (
       operation === "tag.create" ||
       operation === "tag.update" ||
@@ -8275,7 +8399,7 @@ export async function createBrowserMock(
             entryId,
             anchorNodeId,
             String(p.label ?? ""),
-            nativeNullable(p.summaryOverride) ?? null,
+            nullableBrowserString(operation, p, "summaryOverride"),
             nativeNullable(p.contentOverride) ?? null,
             nativeNullable(p.contextModeOverride) ?? null,
             version,
@@ -8678,6 +8802,9 @@ export async function createBrowserMock(
           db.run("COMMIT");
           return committed;
         }
+        const typedInverseEntity = isRelation
+          ? undefined
+          : browserPhaseReplayEntity(p, identity, entityId);
         let version = 0;
         let beforeVersion: number | null = null;
         const beforeState = isRelation
@@ -8795,7 +8922,7 @@ export async function createBrowserMock(
               entryId,
               anchorNodeId,
               String(p.label ?? ""),
-              nativeNullable(p.summaryOverride) ?? null,
+              nullableBrowserString(operation, p, "summaryOverride"),
               nativeNullable(p.contentOverride) ?? null,
               nativeNullable(p.contextModeOverride) ?? null,
               version,
@@ -8839,6 +8966,7 @@ export async function createBrowserMock(
           identity,
           requestHash,
           undoJournalId: identity.undoJournalId,
+          typedInverseEntity,
           occurredAt: now,
           events: [
             {
@@ -28828,7 +28956,7 @@ export async function createBrowserMock(
         return handleAgentCodexDelete(args) as T;
       case "agent_codex_mutate":
       case "codex_mutate":
-        return handleAgentCodexMutate(args) as T;
+        return handleAgentCodexMutate(cmd, args) as T;
       case "agent_foreshadow_create":
         return (await handleAgentForeshadowCreate(args)) as T;
       case "agent_foreshadow_update":

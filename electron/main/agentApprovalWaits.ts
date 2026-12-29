@@ -10,6 +10,7 @@ import {
 export interface AgentApprovalWaitEntry {
   readonly senderId: number;
   readonly projectId: string;
+  readonly conversationId?: string;
   // 画面は changed を取りこぼすと呼び出しで引き直すので、鍵も控える。
   readonly executionId: string;
   readonly toolCallId: string;

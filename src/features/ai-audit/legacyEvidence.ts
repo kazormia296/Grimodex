@@ -1264,6 +1264,7 @@ const COMMON_TRASH_RESTORE_FIELDS = [
   "phases",
   "phasesUnreadable",
   "stickiesUnreadable",
+  "unplacedBeatsUnreadable",
   "readings",
 ] as const;
 

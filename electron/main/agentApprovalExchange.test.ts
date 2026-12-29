@@ -118,6 +118,7 @@ function makeFixture(
   const revoked = vi.fn();
   const dependencies: AgentApprovalExchangeDependencies<TestGrant> = {
     port,
+    acquireWait: () => vi.fn(),
     isOwnerLive: options.isOwnerLive,
     isPolicyAllowed: options.isPolicyAllowed ?? vi.fn(() => true),
     inputDigest: options.inputDigest ?? vi.fn(() => "digest-1"),

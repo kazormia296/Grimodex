@@ -44,6 +44,20 @@ function fixture(destroyed = false) {
   return { event, sender, wiring };
 }
 
+it("上限の拒否理由を変えずに begin から返す", async () => {
+  const { event, wiring } = fixture();
+  const value = { kind: "refused", reason: "too_many_approvals" } as const;
+  wiring.begin.mockResolvedValue(value);
+  await expect(
+    dispatchAgentApprovalInvoke(
+      AGENT_APPROVAL_BEGIN_COMMAND,
+      { executionId: "execution", toolCallId: "call" },
+      event,
+      wiring,
+    ),
+  ).resolves.toEqual({ ok: true, value });
+});
+
 it("leaves unrelated commands to the router", () => {
   const { event, wiring } = fixture();
   expect(

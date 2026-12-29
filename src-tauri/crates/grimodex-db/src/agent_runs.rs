@@ -27,7 +27,7 @@ pub use mastra_steps::{
     read_open_mastra_step, MastraStepCall, MastraStepFill, MastraStepOpen, MastraStepRead,
     MastraStepReceipt, MastraStepWrite,
 };
-pub(crate) use message_cleanup::retry_discarded;
+pub(crate) use message_cleanup::{cleanup_failure_kind, retry_discarded};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ActiveStatus {
@@ -933,6 +933,12 @@ pub struct TurnPersistence {
     pub history_cut_allowed: Option<bool>,
 }
 
+// 保存状態の確認と、控えを使えない回の破棄で同じ印を見る。
+const PARTIAL_REPLY_SQL: &str = "CASE WHEN json_valid(m.metadata) THEN COALESCE(
+    json_extract(m.metadata,'$.stop_reason') = 'approval_timeout'
+    OR json_extract(m.metadata,'$.resuming') = 1, 0
+) ELSE 0 END";
+
 pub fn read_turn_persistence(
     db: &Database,
     request: TurnPersistenceRequest,
@@ -940,14 +946,10 @@ pub fn read_turn_persistence(
     // 履歴の文字列順と時刻の前後が一致する場合だけ、別の発言を起点より前と認める。
     db.with_conn(|conn| {
         Ok(conn.query_row(
-            "WITH scoped_session AS (
+            &format!("WITH scoped_session AS (
                  SELECT id FROM chat_sessions WHERE project_id=?1 AND id=?2
              ), scoped_assistant AS (
-                 SELECT m.content, m.metadata,
-                        CASE WHEN json_valid(m.metadata) THEN COALESCE(
-                            json_extract(m.metadata,'$.stop_reason') = 'approval_timeout'
-                            OR json_extract(m.metadata,'$.resuming') = 1, 0
-                        ) ELSE 0 END AS partial
+                 SELECT m.content, m.metadata, {PARTIAL_REPLY_SQL} AS partial
                  FROM chat_messages m JOIN scoped_session s ON s.id=m.session_id
                  WHERE m.id=?4 AND m.role='assistant'
              )
@@ -977,7 +979,7 @@ pub fn read_turn_persistence(
                        AND (unixepoch(cut.created_at) <> unixepoch(origin.created_at)
                            OR (instr(cut.created_at, '.') > 0 AND instr(origin.created_at, '.') > 0))
                    ))
-             ) END",
+             ) END"),
             params![
                 request.project_id,
                 request.chat_session_id,
@@ -1149,7 +1151,7 @@ fn finish_finalizing_in_tx(
     version: i64,
 ) -> Result<RunState> {
     let message_cleanup_incomplete =
-        message_cleanup::finish(tx, run_id, false)? != message_cleanup::Outcome::Complete;
+        message_cleanup::finish(tx, run_id, false, false)? != message_cleanup::Outcome::Complete;
     let status = tx
         .query_row(
             "UPDATE agent_runs SET status=finalizing_target_status,
@@ -1191,7 +1193,7 @@ pub fn finish_run_without_messages(
         "AGENT_RUN_INVALID_TERMINAL_TARGET"
     );
     immediate(db, |tx| {
-        finish_without_messages_in_tx(tx, run_id, owner, "running", version, outcome)
+        finish_without_messages_in_tx(tx, run_id, owner, "running", version, outcome, false)
     })
 }
 
@@ -1202,9 +1204,10 @@ fn finish_without_messages_in_tx(
     expected: &str,
     version: i64,
     outcome: TerminalOutcome,
+    reply_only: bool,
 ) -> Result<RunState> {
     let (status, reason) = outcome.sql();
-    let cleanup = message_cleanup::finish(tx, run_id, status == "discarded")?;
+    let cleanup = message_cleanup::finish(tx, run_id, status == "discarded", reply_only)?;
     require_cas(
         tx,
         run_id,
@@ -1243,6 +1246,26 @@ pub fn discard_run(db: &Database, run_id: &str, owner: &str, version: i64) -> Re
             "interrupted",
             version,
             TerminalOutcome::DiscardedByAuthor,
+            false,
+        )
+    })
+}
+
+pub fn discard_run_reply_only(
+    db: &Database,
+    run_id: &str,
+    owner: &str,
+    version: i64,
+) -> Result<RunState> {
+    immediate(db, |tx| {
+        finish_without_messages_in_tx(
+            tx,
+            run_id,
+            owner,
+            "interrupted",
+            version,
+            TerminalOutcome::DiscardedByAuthor,
+            true,
         )
     })
 }
@@ -1281,6 +1304,7 @@ pub fn start_superseding_run(
             "interrupted",
             old_version,
             TerminalOutcome::SupersededByNewTurn,
+            false,
         )?;
         insert_run(tx, new_run, &ResumeRoutes::Released)?;
         Ok(SupersedingRunResult {
