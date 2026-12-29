@@ -7,7 +7,7 @@ export function defaultEventCreatePrecision(input: {
   startGranularity?: unknown;
 }) {
   return input.startTime == null &&
-    (input.startGranularity === undefined || input.startGranularity === "none")
+    (input.startGranularity == null || input.startGranularity === "none")
     ? "unknown"
     : "exact";
 }

@@ -12469,10 +12469,11 @@ describe("Mastra の委譲（Stop の確認）", () => {
 
   it.each([
     { input: { title: "未定" }, precision: "unknown" },
+    { input: { title: "未定", startGranularity: null }, precision: "unknown" },
     { input: { title: "到着", startTime: 0 }, precision: "exact" },
     { input: { title: "未定", precision: "approx" }, precision: "approx" },
   ])(
-    "従来と Mastra の create_event は同じ入力を $precision で保存する",
+    "従来と Mastra の create_event は同じ入力を $precision で保存する（$input）",
     async ({ input, precision }) => {
       const grant = await issueAgentCapability("create_event", input, 7);
       const h = delegatedFixture({
