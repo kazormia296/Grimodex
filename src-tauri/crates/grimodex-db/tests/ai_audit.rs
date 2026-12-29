@@ -774,6 +774,84 @@ fn injected_input_requires_dispatch_and_preserves_native_precondition() -> anyho
     Ok(())
 }
 
+fn dispatch_batch() -> [AppendAiAuditEvent; 3] {
+    [
+        event("start", "execution.started", 1),
+        event("prepared", "request.prepared", 2),
+        event("dispatch", "request.dispatched", 3),
+    ]
+}
+
+#[test]
+fn injected_input_rejects_extra_payload_keys() {
+    let mut batch = Vec::from(dispatch_batch());
+    let mut input = injected_input();
+    input.payload["request"] = json!({"text": "extra"});
+    batch.push(input);
+    let error = migrated_db()
+        .append_external_ai_audit_events("project-1", &batch)
+        .expect_err("unexpected payload key");
+    assert!(
+        error.to_string().contains("request.input.injected"),
+        "{error}"
+    );
+}
+
+#[test]
+fn injected_input_limits_input_id_by_code_point() -> anyhow::Result<()> {
+    let db = migrated_db();
+    let append = |length| {
+        let mut input = injected_input();
+        input.payload["appVersion"] = json!("1.2.3");
+        input.payload["inputId"] = json!("😀".repeat(length));
+        let mut batch = Vec::from(dispatch_batch());
+        batch.push(input);
+        db.append_external_ai_audit_events("project-1", &batch)
+    };
+    let error = append(129).expect_err("inputId too long");
+    assert!(error.to_string().contains("inputId"), "{error}");
+    assert_eq!(append(128)?.inserted_count, 4);
+    Ok(())
+}
+
+#[test]
+fn injected_input_rejects_dispatch_for_another_execution() -> anyhow::Result<()> {
+    let db = migrated_db();
+    let append =
+        |events: &[AppendAiAuditEvent]| db.append_external_ai_audit_events("project-1", events);
+    // 差し込み先も送信済みにして、直前の実行 ID の照合だけで拒否されるようにする。
+    append(&dispatch_batch())?;
+    let mut other = dispatch_batch();
+    for event in &mut other {
+        event.execution_id = "execution-2".into();
+        event.event_id = format!("other-{}", event.event_id);
+    }
+    let [start, prepared, dispatch] = other;
+    append(&[start, prepared])?;
+    let error = append(&[dispatch, injected_input()]).expect_err("different execution");
+    assert!(
+        error.to_string().contains("must immediately follow"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn injected_input_rejects_replayed_dispatch() -> anyhow::Result<()> {
+    let db = migrated_db();
+    let append =
+        |events: &[AppendAiAuditEvent]| db.append_external_ai_audit_events("project-1", events);
+    let batch = dispatch_batch();
+    append(&batch)?;
+    let [_, _, dispatch] = batch;
+    let error = append(&[dispatch, injected_input()]).expect_err("replayed dispatch");
+    assert!(
+        error.to_string().contains("must immediately follow"),
+        "{error}"
+    );
+    Ok(())
+}
+
 #[test]
 fn injected_input_invalid_batch_rolls_back_dispatch() -> anyhow::Result<()> {
     let db = migrated_db();

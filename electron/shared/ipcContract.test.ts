@@ -15955,36 +15955,69 @@ describe("runAiAuditAppendBatch (the sink's way into ai_audit_append_batch, MP-3
     return { backend, calls };
   }
 
+  const injectedPayload = {
+    captureState: "complete",
+    appVersion: "1.2.3",
+    conversationId: "chat-1",
+    inputId: "input-1",
+    turnId: "o-1",
+    midTurn: true,
+  };
+
+  function injectedBatch(payload: Record<string, unknown>) {
+    return {
+      expectedWorkspacePath: "/ws",
+      projectId: "p",
+      events: [
+        { ...event, eventType: "request.dispatched" },
+        {
+          ...event,
+          eventId: "e-2",
+          eventType: "request.input.injected",
+          payload,
+        },
+      ],
+    };
+  }
+
   it.each(["conversationId", "inputId", "turnId", "midTurn"])(
     "差し込みの %s が欠けた batch は Native に渡さない",
     async (key) => {
       const { backend, calls } = appendBackend();
-      const payload: Record<string, unknown> = {
-        captureState: "complete",
-        conversationId: "chat-1",
-        inputId: "input-1",
-        turnId: "o-1",
-        midTurn: true,
-      };
+      const payload: Record<string, unknown> = { ...injectedPayload };
       delete payload[key];
       await expect(
-        runAiAuditAppendBatch(backend, {
-          expectedWorkspacePath: "/ws",
-          projectId: "p",
-          events: [
-            { ...event, eventType: "request.dispatched" },
-            {
-              ...event,
-              eventId: "e-2",
-              eventType: "request.input.injected",
-              payload,
-            },
-          ],
-        }),
+        runAiAuditAppendBatch(backend, injectedBatch(payload)),
       ).rejects.toThrow(key);
       expect(calls).toEqual([]);
     },
   );
+
+  it.each([
+    ["余分な欄", { request: { text: "extra" } }],
+    ["129 文字の inputId", { inputId: "a".repeat(129) }],
+    ["絵文字 129 文字の inputId", { inputId: "😀".repeat(129) }],
+  ] as const)("汎用 append で差し込みの %s を拒否する", async (_, extra) => {
+    const { backend, calls } = appendBackend();
+    await expect(
+      NAPI_COMMANDS.ai_audit_append_batch.run(
+        backend,
+        injectedBatch({ ...injectedPayload, ...extra }),
+        { backend, shell: {} },
+      ),
+    ).rejects.toThrow(/request\.input\.injected/);
+    expect(calls).toEqual([]);
+  });
+
+  it("差し込みの inputId は 128 文字まで Native に渡す", async () => {
+    const { backend, calls } = appendBackend();
+    const args = injectedBatch({
+      ...injectedPayload,
+      inputId: "😀".repeat(128),
+    });
+    await runAiAuditAppendBatch(backend, args);
+    expect(calls).toEqual([["/ws", "p", args.events]]);
+  });
 
   it("makes the same call as the NAPI entry for the same arguments", async () => {
     const args = {

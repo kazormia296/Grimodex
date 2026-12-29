@@ -1553,7 +1553,10 @@ describe("BrowserMock AI audit ledger", () => {
       workspaceIdentity: "/dev/workspace",
     });
     owned.push(mock);
-    const append = (events: ReturnType<typeof auditEvent>[]) =>
+    type Event = Omit<ReturnType<typeof auditEvent>, "payload"> & {
+      payload: Record<string, unknown>;
+    };
+    const append = (events: Event[]) =>
       mock.invoke("ai_audit_append_batch", {
         expectedWorkspacePath: "/dev/workspace",
         projectId: "default-project",
@@ -1597,20 +1600,41 @@ describe("BrowserMock AI audit ledger", () => {
     const injected = {
       ...base,
       payload: {
-        ...base.payload,
+        captureState: "complete",
+        appVersion: "1.0.0",
         conversationId: "chat-1",
         inputId: "input-1",
         turnId: "operation-1",
         midTurn: true,
       },
     };
-    await expect(append([base])).rejects.toThrow(/conversationId/);
+    await expect(
+      append([{ ...base, payload: { captureState: "complete" } }]),
+    ).rejects.toThrow(/conversationId/);
     await expect(append([injected])).rejects.toThrow(/request\.dispatched/);
+    const dispatch = auditEvent(
+      "order-dispatched",
+      "request.dispatched",
+      8,
+      "ordered",
+    );
     await append([
       auditEvent("order-prepared", "request.prepared", 7, "ordered"),
-      auditEvent("order-dispatched", "request.dispatched", 8, "ordered"),
+      dispatch,
       injected,
     ]);
+    const nextInput = { ...injected, eventId: "next-input" };
+    await expect(
+      append([
+        auditEvent("other-start", "execution.started", 9, "other"),
+        auditEvent("other-prepared", "request.prepared", 10, "other"),
+        auditEvent("other-dispatch", "request.dispatched", 11, "other"),
+        nextInput,
+      ]),
+    ).rejects.toThrow(/must immediately follow request\.dispatched/);
+    await expect(append([dispatch, nextInput])).rejects.toThrow(
+      /must immediately follow request\.dispatched/,
+    );
     await expect(
       append([{ ...injected, eventId: "late-input" }]),
     ).rejects.toThrow(/request\.dispatched/);

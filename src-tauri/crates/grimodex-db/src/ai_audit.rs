@@ -821,14 +821,26 @@ fn validate_event(event: &AppendAiAuditEvent) -> anyhow::Result<()> {
         );
     }
     if event.event_type == "request.input.injected" {
+        const MAX_INJECTED_INPUT_ID_CHARS: usize = 128;
+        anyhow::ensure!(
+            payload.keys().all(|key| matches!(
+                key.as_str(),
+                "captureState" | "appVersion" | "conversationId" | "inputId" | "turnId" | "midTurn"
+            )),
+            "request.input.injected has an unexpected payload key"
+        );
         for key in ["conversationId", "inputId", "turnId"] {
-            anyhow::ensure!(
-                payload
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .is_some_and(|value| !value.trim().is_empty()),
-                "request.input.injected requires payload.{key}"
-            );
+            let value = payload
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .with_context(|| format!("request.input.injected requires payload.{key}"))?;
+            if key == "inputId" {
+                anyhow::ensure!(
+                    value.chars().nth(MAX_INJECTED_INPUT_ID_CHARS).is_none(),
+                    "request.input.injected payload.inputId is too long"
+                );
+            }
         }
         anyhow::ensure!(
             payload.get("midTurn").and_then(Value::as_bool) == Some(true),
