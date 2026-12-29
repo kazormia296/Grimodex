@@ -30,7 +30,7 @@ function decodeDataUri(uri: string) {
   const raw = uri.slice(comma + 1);
   // 生の SVG の寸法（100% など）は percent 符号化ではない。
   const body = decodeURIComponent(
-    svg && !base64 ? raw.replace(/(?<=\d)%(?=["'\s;),<%]|$)/g, "%25") : raw,
+    svg && !base64 ? raw.replace(/%(?![\da-f]{2})/gi, "%25") : raw,
   );
   if (!base64) return body;
   return new TextDecoder("utf-8", { fatal: true }).decode(
@@ -64,23 +64,32 @@ function decodedPageTexts(html: string, sourceUri?: string): string[] {
       return;
     }
     const value = decoded.replace(/[\t\r\n]/g, "");
+    const urlAttribute =
+      /^(?:href|xlink:href|src|poster|action|formaction|data|cite|background)$/i.test(
+        attribute ?? "",
+      );
     if (
       attribute &&
       attribute !== "style" &&
-      (/^(?:[a-z][\w+.-]*:|\/\/)/i.test(value) ||
-        /^(?:href|xlink:href|src|poster|action|formaction|data|cite|background)$/i.test(
-          attribute,
-        ))
+      (urlAttribute || /^(?:https?:\/\/|\/\/)/i.test(value))
     ) {
       collectUrl(value);
       return;
     }
     // 引用符内の括弧や反対側の引用符は URI の一部。
     const urls =
-      /(?:\burl\(\s*|@import\s*(?=["'])|(?=["'](?:[a-z][\w+.-]*:|\/\/)))(?:"([^"]*)"|'([^']*)'|([^)"']+))/gi;
+      /(?:\burl\(\s*|@import\s*(?=["'])|(?=["'](?:https?:\/\/|\/\/)))(?:"([^"]*)"|'([^']*)'|([^)]+))/gi;
     for (const match of value.matchAll(urls)) {
       collectUrl((match[1] ?? match[2] ?? match[3]).trim());
     }
+    for (const match of value.matchAll(
+      /\burl\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s;]+))/gi,
+    ))
+      collectUrl((match[1] ?? match[2] ?? match[3]).trim());
+    for (const match of value.matchAll(
+      /data:[^\s"'<>()[\]]*,[^\s"'<>()[\]]*/gi,
+    ))
+      collectUrl(match[0]);
   }
   const fragments: DocumentFragment[] = [];
   function collect(elements: NodeListOf<Element>) {
