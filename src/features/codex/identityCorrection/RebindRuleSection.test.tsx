@@ -245,6 +245,20 @@ describe("RebindRuleSection", () => {
     expect(screen.getByTestId("codex-rebind-rule-form")).toBeInTheDocument();
   });
 
+  it("この提案だけの保存が書かれなかったら（false）、知らせず、フォームは開いたまま", async () => {
+    mocks.rebind.mockResolvedValue(false);
+    renderSection();
+    await openForm();
+    fireEvent.click(screen.getByTestId("codex-rebind-rule-submit"));
+    await waitFor(() => expect(mocks.rebind).toHaveBeenCalledTimes(1));
+    // 保存中の表示が解けるまで待ってから、フォームが残っていることを見る。
+    await waitFor(() =>
+      expect(screen.getByTestId("codex-rebind-rule-submit")).toBeEnabled(),
+    );
+    expect(screen.getByTestId("codex-rebind-rule-form")).toBeInTheDocument();
+    expect(mocks.toastError).not.toHaveBeenCalled();
+  });
+
   it.each([true, false])(
     "選び直して覚える際、負の規則との競合を読み直しで検出できたか (%s) によらず撤回を案内する",
     async (visible) => {

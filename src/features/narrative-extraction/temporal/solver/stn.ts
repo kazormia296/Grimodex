@@ -1,4 +1,5 @@
 import type { CompiledDifferenceConstraint } from "./compileConstraints";
+import { findNegativeCycleStart } from "./negativeCycleStart";
 
 const INF = Number.POSITIVE_INFINITY;
 
@@ -13,8 +14,7 @@ export interface StnGraph {
   readonly variableKeys: readonly string[];
   readonly indexOf: ReadonlyMap<string, number>;
   readonly edges: readonly StnEdge[];
-  /** All-pairs shortest paths; null if inconsistent */
-  readonly distances: number[][] | null;
+  /** 矛盾が無ければ null。矛盾がある時は、取り出した負の閉路の辺。 */
   readonly negativeCycle: readonly StnEdge[] | null;
 }
 
@@ -39,76 +39,21 @@ export function buildStnGraph(
     });
   }
 
-  // Floyd-Warshall
-  const dist: number[][] = Array.from({ length: n }, () =>
-    Array.from({ length: n }, () => INF),
-  );
-  for (let i = 0; i < n; i++) dist[i]![i] = 0;
-  for (const edge of edges) {
-    dist[edge.from]![edge.to] = Math.min(
-      dist[edge.from]![edge.to]!,
-      edge.weight,
-    );
-  }
-
-  const next: (number | null)[][] = Array.from({ length: n }, () =>
-    Array.from({ length: n }, () => null),
-  );
-  for (const edge of edges) {
-    if (next[edge.from]![edge.to] === null) {
-      next[edge.from]![edge.to] = edge.to;
-    }
-  }
-  for (let i = 0; i < n; i++) next[i]![i] = i;
-
-  for (let k = 0; k < n; k++) {
-    for (let i = 0; i < n; i++) {
-      for (let j = 0; j < n; j++) {
-        const via = dist[i]![k]! + dist[k]![j]!;
-        if (via < dist[i]![j]!) {
-          dist[i]![j] = via;
-          next[i]![j] = next[i]![k]!;
-        }
-      }
-    }
-  }
-
-  let cycleNode: number | null = null;
-  for (let i = 0; i < n; i++) {
-    if (dist[i]![i]! < 0) {
-      cycleNode = i;
-      break;
-    }
-  }
-
-  if (cycleNode === null) {
-    return {
-      variableKeys: keys,
-      indexOf,
-      edges,
-      distances: dist,
-      negativeCycle: null,
-    };
-  }
-
-  // Reconstruct a negative cycle involving cycleNode using predecessor edges.
-  const cycle = extractNegativeCycle(keys, edges, dist, cycleNode);
+  const start = findNegativeCycleStart(n, edges);
   return {
     variableKeys: keys,
     indexOf,
     edges,
-    distances: null,
-    negativeCycle: cycle,
+    negativeCycle:
+      start === null ? null : extractNegativeCycle(n, edges, start),
   };
 }
 
 function extractNegativeCycle(
-  keys: readonly string[],
+  n: number,
   edges: readonly StnEdge[],
-  dist: number[][],
   start: number,
 ): StnEdge[] {
-  const n = keys.length;
   // Bellman-Ford parent tracking on edges that participate in shortest paths
   const parent: (StnEdge | null)[] = Array.from({ length: n }, () => null);
   const d = Array.from({ length: n }, () => INF);
@@ -143,6 +88,7 @@ function extractNegativeCycle(
   }
   // Prefer edges that explain negative diagonal if cycle empty
   if (cycle.length === 0) {
+    const dist = shortestPathTable(n, edges);
     return edges.filter(
       (edge) =>
         dist[edge.from]![edge.to]! <= edge.weight &&
@@ -152,13 +98,24 @@ function extractNegativeCycle(
   return cycle.reverse();
 }
 
-export function boundFromDistances(
-  distances: number[][],
-  index: number,
-): { earliest: number | null; latest: number | null } {
-  // With only relative constraints, absolute earliest/latest stay null unless
-  // we add origin. Absolute bounds are applied separately in propagate.
-  void distances;
-  void index;
-  return { earliest: null, latest: null };
+function shortestPathTable(n: number, edges: readonly StnEdge[]): number[][] {
+  const dist: number[][] = Array.from({ length: n }, () =>
+    Array.from({ length: n }, () => INF),
+  );
+  for (let i = 0; i < n; i++) dist[i]![i] = 0;
+  for (const edge of edges) {
+    dist[edge.from]![edge.to] = Math.min(
+      dist[edge.from]![edge.to]!,
+      edge.weight,
+    );
+  }
+  for (let k = 0; k < n; k++) {
+    for (let i = 0; i < n; i++) {
+      for (let j = 0; j < n; j++) {
+        const via = dist[i]![k]! + dist[k]![j]!;
+        if (via < dist[i]![j]!) dist[i]![j] = via;
+      }
+    }
+  }
+  return dist;
 }
