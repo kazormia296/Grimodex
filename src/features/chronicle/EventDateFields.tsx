@@ -41,8 +41,8 @@ export interface EventDateFieldsProps {
   onPatch: (patch: EventDatePatch) => void;
   lang?: DateLang;
   /**
-   * 年表の出来事の欄（CED/1 の N6）。開始の「なし」を選べない。日時の無い出来事
-   * （取り消しや復元で戻ったもの）は「なし」を選択済みで見せ、年月日と日時だけ選べる。
+   * 年表の出来事の欄（CED/1 の N6）。開始の「なし」は選べない。日付なしで作った
+   * 出来事や復元した日付なしの出来事は「なし」を選択済みで見せる。
    */
   requireDate?: boolean;
 }

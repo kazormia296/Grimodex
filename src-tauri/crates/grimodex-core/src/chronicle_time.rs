@@ -8,7 +8,7 @@ use std::fmt;
 
 use thiserror::Error;
 
-pub const CHRONICLE_EVENT_DATE_REQUIRED: &str = r#"CHRONICLE_EVENT_DATE_REQUIRED: an event needs a start date and a startGranularity other than none. If the date is uncertain, supply an estimate and mark it with precision "approx" or "unknown"."#;
+pub const CHRONICLE_EVENT_DATE_REQUIRED: &str = "CHRONICLE_EVENT_DATE_REQUIRED: dates must match their granularities. To create an undated event, omit both dates and minutes. An update cannot clear the start date.";
 
 pub const MINUTES_PER_DAY: i64 = 1_440;
 
@@ -54,7 +54,28 @@ pub fn require_event_date(
     }
 }
 
-/// Undated restored events have unknown precision regardless of the stored label (CED/1 B1).
+/// A dated start allows an explicit `none` to discard an end day and its minute.
+/// The canonical range validator still checks time completeness, bounds and ordering.
+pub fn validate_event_create_dates(
+    start_day: Option<i64>,
+    start_minute: Option<i64>,
+    start_granularity: &str,
+    end_day: Option<i64>,
+    end_minute: Option<i64>,
+    end_granularity: &str,
+) -> Result<(), ChronicleDateRangeError> {
+    let no_end = end_day.is_none() && end_minute.is_none() && end_granularity == "none";
+    if start_day.is_none() && start_minute.is_none() && start_granularity == "none" && no_end {
+        return Ok(());
+    }
+    require_event_date(start_day, start_granularity)?;
+    if !no_end && end_day.is_none() {
+        return Err(ChronicleDateRangeError::EventDateRequired);
+    }
+    Ok(())
+}
+
+/// Undated events have unknown precision regardless of the stored label (CED/1 B1).
 pub fn effective_event_precision<'a>(day: Option<i64>, granularity: &str, stored: &'a str) -> &'a str {
     if require_event_date(day, granularity).is_ok() {
         stored
@@ -267,6 +288,24 @@ mod tests {
             minute,
             granularity,
         }
+    }
+
+    #[test]
+    fn only_empty_endpoints_allow_an_undated_create() {
+        assert!(validate_event_create_dates(None, None, "none", None, None, "none").is_ok());
+        assert_eq!(effective_event_precision(None, "none", "exact"), "unknown");
+        for (day, minute, unit) in [
+            (Some(0), None, "none"),
+            (None, Some(0), "none"),
+            (None, None, "day"),
+        ] {
+            assert!(validate_event_create_dates(day, minute, unit, None, None, "none").is_err());
+            assert!(validate_event_create_dates(None, None, "none", day, minute, unit).is_err());
+        }
+        assert!(validate_event_create_dates(None, None, "none", Some(0), None, "day").is_err());
+        assert!(validate_event_create_dates(Some(0), None, "day", Some(1), None, "none").is_ok());
+        assert!(validate_event_create_dates(Some(0), None, "day", None, Some(0), "none").is_err());
+        assert!(validate_event_create_dates(Some(0), None, "day", None, None, "day").is_err());
     }
 
     #[test]

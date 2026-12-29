@@ -32,6 +32,7 @@ import StarterKit from "@tiptap/starter-kit";
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
 import { IPC, NAPI_COMMANDS, WireErrorValue } from "../shared/ipcContract.js";
 import { AI_REQUEST_STOPPED_BY_USER } from "../shared/aiRequestStop.js";
+import { defaultEventCreatePrecision } from "../shared/chronicleEventDate.js";
 import { wrapBackendForProductJourneyAi } from "./productJourneyAi.js";
 import {
   MAIN_EVENT_UPDATE_APPROVAL_SIDECAR,
@@ -1674,6 +1675,30 @@ describe("legacy の台帳更新", () => {
         },
       ],
     ]);
+  });
+
+  it.each([
+    { input: { title: "出来事" }, precision: "unknown" },
+    { input: { title: "出来事", startTime: 4 }, precision: "exact" },
+  ])(
+    "create_event の確度省略時は既定の $precision で dispatch する",
+    async ({ input, precision }) => {
+      const f = fixture("create_event", input, "agentEventCreate");
+      const wire = { ...input, precision };
+      expect(await f.run(await f.send(), wire)).toMatchObject({ ok: true });
+      expect(f.native.mock.calls[0][0]).toMatchObject(wire);
+    },
+  );
+
+  it("日付も確度もない create_event に exact を足しても dispatch しない", async () => {
+    const input = { title: "出来事" };
+    const f = fixture("create_event", input, "agentEventCreate");
+    const grant = await f.send();
+    expect(grant?.capability).toEqual(expect.any(String));
+    expect(await f.run(grant, { ...input, precision: "exact" })).toMatchObject({
+      ok: false,
+    });
+    expect(f.native).not.toHaveBeenCalled();
   });
 
   it("update_event は視点人物と場所の空文字を Native に渡し、欠落は拒む", async () => {
@@ -12074,7 +12099,12 @@ describe("Mastra の委譲（Stop の確認）", () => {
     };
   }
 
-  function delegatedFixture(tool: typeof tree | typeof body) {
+  function delegatedFixture(
+    tool:
+      | typeof tree
+      | typeof body
+      | { id: string; name: "create_event"; input: Record<string, unknown> },
+  ) {
     const callerIdentity = {
       profileId: "profile",
       callerId: "caller",
@@ -12410,12 +12440,18 @@ describe("Mastra の委譲（Stop の確認）", () => {
     "propose_scene_body の委譲は有効な turn だけで書き込む（Stop: %s）",
     async (stop) => {
       const h = delegatedFixture(body);
+      const send = vi.spyOn(h.backend, "sendAgentMessage");
       const writer = vi.fn(async () => "{}");
       h.backend.agentProposeSceneBody = writer;
       const started = h.run();
       try {
+        const question = await h.question;
+        expect(question.args).toEqual(body.input);
+        expect(send.mock.calls[0]?.[0]).toMatchObject({
+          auditContext: { pathId: "chat_agent_main" },
+        });
         const payload = {
-          ...delegatedAuthority(await h.question),
+          ...delegatedAuthority(question),
           ...bodyFields,
         };
         if (stop) expect(h.stop()).toBe(true);
@@ -12425,6 +12461,15 @@ describe("Mastra の委譲（Stop の確認）", () => {
           { payload },
         );
         expect(writer).toHaveBeenCalledTimes(stop ? 0 : 1);
+        if (!stop) {
+          expect(writer).toHaveBeenCalledWith(
+            expect.objectContaining({
+              ...bodyFields,
+              authorityRoute: "interactive-agent-command",
+              stagingId: expect.any(String),
+            }),
+          );
+        }
         expect(response).toMatchObject(
           stop
             ? { ok: false, error: "AGENT_TOOL_POLICY_DENIED" }
@@ -12434,6 +12479,45 @@ describe("Mastra の委譲（Stop の確認）", () => {
         h.stop();
         await started;
       }
+    },
+  );
+
+  it.each([
+    { input: { title: "未定" }, precision: "unknown" },
+    { input: { title: "未定", startGranularity: null }, precision: "unknown" },
+    { input: { title: "到着", startTime: 0 }, precision: "exact" },
+    { input: { title: "未定", precision: "approx" }, precision: "approx" },
+  ])(
+    "Mastra 経由と IPC 照合後のどちらでも、create_event の確度 $precision が保存処理に渡る（$input）",
+    async ({ input, precision }) => {
+      const grant = await issueAgentCapability("create_event", input, 7);
+      const h = delegatedFixture({
+        id: "event-1",
+        name: "create_event",
+        input,
+      });
+      const writer = vi.fn(async () =>
+        JSON.stringify({ entityId: "event", undoJournalId: "undo" }),
+      );
+      h.backend.agentEventCreate = writer;
+
+      // 従来は renderer が既定を補い、Mastra はモデル入力を直接受け取る。
+      const payload = agentCapabilityPayload(grant, {
+        precision: defaultEventCreatePrecision(input),
+        ...input,
+        eventId: grant.expectedEntityId,
+        sessionId: "writer",
+      });
+      const response = await invokeHandler()(
+        { sender: h.context.sender },
+        "agent_event_create",
+        { payload },
+      );
+      expect(response).toMatchObject({ ok: true });
+      expect(writer).toHaveBeenCalledOnce();
+      await h.run();
+      const expected = { ...input, precision };
+      expect(writer.mock.calls).toMatchObject([[expected], [expected]]);
     },
   );
 
