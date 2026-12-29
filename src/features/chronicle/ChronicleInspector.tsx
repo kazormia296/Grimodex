@@ -685,6 +685,7 @@ export function ChronicleInspector({
                 onPatch={onPatch}
                 lang={lang}
                 isEvent={!isScene}
+                requireDate={!isScene}
               />
             </div>
 
