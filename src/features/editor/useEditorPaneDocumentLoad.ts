@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { isQuiescenceLeaseActive } from "@/application/lifecycle/quiescenceLease";
+import {
+  canScheduleQuiescenceMutation,
+  isQuiescenceLeaseActive,
+  waitForQuiescenceMutationAdmission,
+} from "@/application/lifecycle/quiescenceLease";
 import type { useEditor } from "@tiptap/react";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { resetEditorHistory } from "@/features/editor/editorDocumentLoad";
@@ -661,11 +665,25 @@ export function useEditorPaneDocumentLoad({
                 loaded.projectId ?? loadProjectId,
               ));
             if (isLoadStale()) return;
+            let sidecarsCancelled = false;
             mutationGate.runProgrammatic(() => {
               runProgrammaticProjectionUpdate(() => {
-                applySceneSidecars(editor!, nodeId, sidecars, isLoadStale);
+                sidecarsCancelled =
+                  applySceneSidecars(editor!, nodeId, sidecars, isLoadStale) ===
+                  "cancelled";
               });
             });
+            if (sidecarsCancelled) {
+              // 取消コードには理由がない。窓が残り、静止が解けた時だけ本文から読み直す。
+              while (
+                await waitForQuiescenceMutationAdmission(abandoned.signal)
+              ) {
+                if (isLoadStale()) return;
+                // 解除からこの続きまでに、次の静止や終了が始まることがある。
+                if (canScheduleQuiescenceMutation()) return retryLoad();
+              }
+              return;
+            }
           }
           // 下書きを戻す前の、読んだ本文の画面の形を控える（帯の「保持」が使う）。
           if (sceneBodyBaselineRef.current) {

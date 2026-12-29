@@ -41,6 +41,10 @@ fn a_version_56_db_without_the_author_reveal_column_gains_it_on_migrate() {
         db.with_conn(|conn| {
             conn.execute_batch(
                 "DROP INDEX idx_tree_story_time;
+                 DROP TABLE trash_link_snapshots;
+                 DROP TABLE trash_restored_ids;
+                 DROP TABLE trash_pending_links;
+                 PRAGMA user_version = 56;
                  INSERT INTO projects (id) VALUES ('project');
                  INSERT INTO events (id, project_id, title, start_time, start_granularity)
                  VALUES ('existing', 'project', 'Existing', 1, 'day');",
@@ -53,8 +57,7 @@ fn a_version_56_db_without_the_author_reveal_column_gains_it_on_migrate() {
 
     let db = Database::new(&path).expect("reopen the stripped database");
     db.with_conn(|conn| {
-        // 版 56 の checkpoint では作者の開示場面の列だけが欠けている。
-        assert_eq!(user_version(conn), SCHEMA_VERSION);
+        assert_eq!(user_version(conn), 56);
         assert!(
             !column_present(conn),
             "the stripped database lacks the column"

@@ -1,3 +1,4 @@
+import { useLayoutEffect } from "react";
 import { create } from "zustand";
 import {
   encodeDocumentKey,
@@ -31,14 +32,52 @@ export interface ExternalEditConflict {
   entityId: string | null;
 }
 
-/** 別ウィンドウの年表への取り込み（Native の `narrative.commit.apply`）か。 */
-export function isNarrativeApply(event: {
-  domain: string;
-  opType: string;
-}): boolean {
-  return (
-    event.domain === "narrative" && event.opType === "narrative.commit.apply"
+interface WriteTarget {
+  key: DocumentKey;
+  isDirty?: () => boolean;
+}
+
+// タブ以外の詳細欄・連続表示も、実際に再読を受け取る間だけ登録する。
+const targets = new Set<WriteTarget>();
+
+export function registerExternalWriteTarget(
+  key: DocumentKey,
+  isDirty?: () => boolean,
+) {
+  const target = { key, isDirty };
+  targets.add(target);
+  return () => {
+    targets.delete(target);
+  };
+}
+
+export function useExternalReloadNonce(key: DocumentKey | null) {
+  useLayoutEffect(
+    () => (key ? registerExternalWriteTarget(key) : undefined),
+    [key],
   );
+  const encoded = key && encodeDocumentKey(key);
+  return useExternalWriteStore((s) =>
+    encoded ? (s.reloadNonce[encoded] ?? 0) : 0,
+  );
+}
+
+/** 分割表示の同じ文書には一度だけ。どれか一面でも編集中なら再読しない。 */
+export function openExternalWriteTargets() {
+  const open = new Map<string, { key: DocumentKey; dirty: boolean }>();
+  for (const { key, isDirty } of targets) {
+    const id = encodeDocumentKey(key);
+    if (!open.get(id)?.dirty) open.set(id, { key, dirty: !!isDirty?.() });
+  }
+  for (const conflict of useExternalWriteStore.getState().conflicts) {
+    const key = conflict.documentKey;
+    if (!key) continue;
+    const id = encodeDocumentKey(key);
+    // 詳細だけの帯も「保持」の途中の再通知を受け取る。
+    if (open.has(id) || isDraftConflict(conflict))
+      open.set(id, { key, dirty: true });
+  }
+  return open.values();
 }
 
 /** 詳細欄だけの下書きの衝突（`detailDraftKey`）か。 */
@@ -74,11 +113,13 @@ export const useExternalWriteStore = create<ExternalWriteState>((set, get) => ({
     const replace =
       conflicts[index]?.opType === RETIRED_SAVE_OP_TYPE &&
       conflict.opType !== RETIRED_SAVE_OP_TYPE;
-    if (index !== -1 && !replace) return;
-    const next = [...conflicts];
-    if (replace) next[index] = conflict;
-    else next.push(conflict);
-    set({ conflicts: next });
+    if (index === -1 || replace) {
+      const next = [...conflicts];
+      if (replace) next[index] = conflict;
+      else next.push(conflict);
+      set({ conflicts: next });
+    }
+    // 捨てる 2 件目でも登録は替える。「保持」の途中に届いたことを見分ける。
     registerExternalEditConflict(key, {
       documentId: conflict.documentKey?.id ?? conflict.sceneId,
       documentKind: conflict.documentKey?.kind ?? null,

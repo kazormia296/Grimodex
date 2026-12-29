@@ -11790,8 +11790,8 @@ impl Backend {
             Arc::clone(&self.state),
             "payload",
             payload,
-            |db, payload: TreeNodeDeletePayload, context| {
-                domain_writes::tree_node_delete_with_authority(db, payload, Some(context))
+            |db, wire: agent_writes::RendererDeleteWire<TreeNodeDeletePayload>, context| {
+                domain_writes::tree_node_delete_wire_with_authority(db, wire, Some(context))
             },
         )
         .await
@@ -16088,7 +16088,7 @@ impl Backend {
             Arc::clone(&self.state),
             "payload",
             payload,
-            grimodex_db::agent_writes::renderer_codex_delete_impl,
+            agent_writes::renderer_codex_delete_wire_impl,
         )
         .await
     }
@@ -16258,10 +16258,10 @@ impl Backend {
     pub async fn agent_apply_undo_journal(&self, payload: serde_json::Value) -> Result<String> {
         let state = Arc::clone(&self.state);
         run_blocking(move || {
-            let payload: agent_writes::AgentUndoJournalPayload = from_wire("payload", payload)?;
+            let payload: agent_writes::AgentUndoJournalWire = from_wire("payload", payload)?;
             with_db_state(&state.ws, |db| {
                 Ok(serde_json::to_string(
-                    &agent_writes::agent_undo_journal_impl(db, payload)?,
+                    &agent_writes::agent_undo_journal_wire_impl(db, payload)?,
                 )?)
             })
         })

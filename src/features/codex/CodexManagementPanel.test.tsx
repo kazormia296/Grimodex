@@ -597,7 +597,7 @@ describe("CodexManagementPanel", () => {
         expect(deleteCodexEntry).toHaveBeenCalledWith(
           mockEntries[0].projectId,
           mockEntries[0].id,
-          { baseVersion: mockEntries[0].version },
+          { baseVersion: mockEntries[0].version, collectLinks: true },
         );
         expect(useCodexStore.getState().selectedEntry).toBeNull();
         expect(

@@ -6689,10 +6689,62 @@ describe("registerIpcRouter fail-soft logging", () => {
     expect(payload.originalTransactionId).toBe("original-phase-transaction");
   });
 
+  it.each(["undo", "redo"])(
+    "独自項目の %s は元の取引を保ち、画面の指定によらず Main が一時 ID を発行する",
+    async (origin) => {
+      const codexMutate = vi.fn(async (_payload: unknown) => "{}");
+      registerIpcRouter({
+        codexMutate,
+      } as unknown as NapiBackendLike);
+      const payload = {
+        projectId: "p1",
+        requestId: `phase-details-${origin}`,
+        sessionId: "renderer-session",
+        eventUid: `phase-details-${origin}-event`,
+        operation: "phase.aggregate",
+        phaseId: "phase",
+        baseVersion: 1,
+        detailOverrides: [{ definitionId: "d1", value: null }],
+        origin,
+        originalTransactionId: "forward",
+      };
+      const dispatch = (command: string, input: unknown) =>
+        invokeHandler()({ sender: { id: 704 } }, command, { payload: input });
+      const supplied = { ...payload, undoJournalId: "renderer-id" };
+      const missing = await dispatch("codex_mutate", {
+        ...supplied,
+        originalTransactionId: undefined,
+      });
+      expect(missing).toMatchObject({
+        ok: false,
+        error: expect.stringContaining("originalTransactionId"),
+      });
+      expect(codexMutate).not.toHaveBeenCalled();
+
+      for (const input of [supplied, payload]) {
+        codexMutate.mockClear();
+        expect((await dispatch("codex_mutate", input)).ok).toBe(true);
+        expect(codexMutate).toHaveBeenCalledTimes(1);
+        expect(codexMutate.mock.calls[0][0]).toMatchObject({
+          origin,
+          originalTransactionId: "forward",
+          authorityRoute: "history-replay",
+          undoJournalId: expect.stringMatching(
+            /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+          ),
+        });
+      }
+    },
+  );
+
   it.each([
     { origin: "human", operation: "phase.delete" },
     { origin: "restore", operation: "phase.delete" },
-    { origin: "undo", operation: "phase.aggregate" },
+    { origin: "human", operation: "phase.aggregate" },
+    { origin: "undo", operation: "relation.create" },
+    { origin: "redo", operation: "detail.value.upsert" },
+    { origin: "undo", operation: "tag.create" },
+    { origin: "redo", operation: "type.create" },
     { origin: "undo", operation: "entry.update" },
   ])(
     "does not assign a journal id to codex_mutate $origin/$operation",
@@ -9586,6 +9638,72 @@ describe("NIR-1 router sender binding", () => {
       expect(roundTrip).toHaveBeenCalledTimes(open ? 1 : 0);
       expect(nativeSend).toHaveBeenCalledOnce();
       expect(nativeSend.mock.calls[0]?.[0]).toEqual(streamArgs);
+    },
+  );
+
+  it.each([false, true])(
+    "inline は門 %s で送信だけを切り替え、中断は同じ Native に渡す",
+    async (open) => {
+      vi.spyOn(mastraGate, "openMastraAgentTurnGate").mockReturnValue(open);
+      const run = vi.fn(runRoundTrip);
+      const load = vi
+        .spyOn(mastraLoader, "loadMastraRoundTrip")
+        .mockReturnValue(run);
+      const settings = { provider: "ollama", model: "fixture-model" };
+      const stream = deferred<void>();
+      const sendInlineAiStream = vi.fn(() => stream.promise);
+      const abortInlineAiStream = vi.fn(async () => {
+        stream.resolve();
+        return true;
+      });
+      registerIpcRouter(
+        {
+          getAiSettings: async () => JSON.stringify(settings),
+          sendInlineAiStream,
+          abortInlineAiStream,
+        } as unknown as NapiBackendLike,
+        {},
+        { resolveApiKeyForRequest: () => "fixture" },
+      );
+      const streamId = "inline-execution";
+      const request = {
+        streamId,
+        messages: [{ role: "user", content: "本文" }],
+        provider: null,
+        model: null,
+        apiVariant: null,
+        endpointId: null,
+        auditContext: {
+          expectedWorkspacePath: "/workspace",
+          projectId: "project",
+          operationId: "operation",
+          executionId: streamId,
+          parentExecutionId: null,
+          pathId: "inline_ai_stream",
+        },
+      };
+      const invoke = invokeHandler();
+      const event = { sender: { id: 42 } };
+      const pending = invoke(event, "send_inline_ai_stream", request);
+      await vi.waitFor(() => expect(sendInlineAiStream).toHaveBeenCalledOnce());
+      expect(
+        await invoke(event, "abort_inline_ai_stream", { streamId }),
+      ).toEqual({
+        ok: true,
+        value: {
+          abortCommandAcknowledged: true,
+          transportTerminationObserved: true,
+        },
+      });
+      expect(abortInlineAiStream).toHaveBeenCalledExactlyOnceWith(streamId);
+      expect(await pending).toEqual({ ok: true, value: null });
+      expect(load).toHaveBeenCalledTimes(open ? 1 : 0);
+      expect(run).toHaveBeenCalledTimes(open ? 1 : 0);
+      expect(sendInlineAiStream).toHaveBeenCalledExactlyOnceWith(
+        request,
+        settings,
+        "fixture",
+      );
     },
   );
 

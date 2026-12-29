@@ -69,6 +69,23 @@ fn quoted_json_diagnostic_credentials_are_redacted_without_touching_benign_field
 }
 
 #[test]
+fn diagnostic_redacts_bearer_after_japanese_text() {
+    assert_eq!(
+        sanitize_diagnostic_credentials("送信失敗 Bearer sample-value"),
+        "送信失敗 [REDACTED:credential]"
+    );
+}
+
+#[test]
+fn diagnostic_redacts_entire_header_value_after_japanese_prefix() {
+    let source = "診断🔑Authorization: 前置き Bearer sample-value 後続\r\n次の行";
+    assert_eq!(
+        sanitize_diagnostic_credentials(source),
+        "診断🔑Authorization: [REDACTED:credential]\r\n次の行"
+    );
+}
+
+#[test]
 fn diagnostic_credentials_are_redacted_across_url_assignment_json_and_headers() {
     let source = concat!(
         "provider failed at https://url-user:url-pass@example.test/v1/chat?api_key=url-secret#fragment ",

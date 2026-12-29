@@ -129,13 +129,13 @@ function catalogShape(value: unknown): unknown {
 
 const TEXT_PINS: Record<string, string> = {
   "ja/agentControl.JA_AGENT_CONTROL": "1072d1f835bfe6d6",
-  "ja/chatSystem.JA_CHAT_SYSTEM": "fa478495eff1a0c0",
+  "ja/chatSystem.JA_CHAT_SYSTEM": "9bdcdd50c34c5f24",
   "ja/chatSystem.JA_L1_TRIM_MARKERS": "c8bb7571810deeee",
   "ja/chatSystem.JA_L3_TRIM_MARKERS": "abdf5ad4b5968a98",
   "ja/chatSystem.JA_TYPE_LABELS": "4e16162e4e02d23a",
   "ja/postEffect.JA_POST_EFFECT": "e0f25fe059f0b19e",
   "en/agentControl.EN_AGENT_CONTROL": "ea6a8068ab774e5c",
-  "en/chatSystem.EN_CHAT_SYSTEM": "1512a2514f5992e4",
+  "en/chatSystem.EN_CHAT_SYSTEM": "d5e29f365c1b1c37",
   "en/chatSystem.EN_L1_TRIM_MARKERS": "c8bb7571810deeee",
   "en/chatSystem.EN_L3_TRIM_MARKERS": "abdf5ad4b5968a98",
   "en/chatSystem.EN_TYPE_LABELS": "5ca499c44b2e5135",
@@ -170,8 +170,8 @@ const EXPORT_NAME_PINS: Record<string, string> = {
   "en/summarization": "5b8980a1e9cef104",
 };
 const CATALOG_SHAPE_PINS: Record<string, string> = {
-  ja: "b04c05549a23109f",
-  en: "b04c05549a23109f",
+  ja: "ea987dc91c946775",
+  en: "ea987dc91c946775",
 };
 
 // 組み立てた出力（送信される指示文）の固定。入力は固定の値を使い、出力の digest を比べる。

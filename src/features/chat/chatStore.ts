@@ -201,7 +201,7 @@ export const useChatStore = create<ChatState>()((set, get, store) => ({
   agentProgress: null,
   subAgentProgress: null,
   agentContinuation: null,
-  pendingUserQuestion: null,
+  pendingUserQuestionBySession: new Map(),
   ragEnabled: false,
   chatScope: "scene",
   scopeAnchorId: null,
@@ -254,7 +254,6 @@ export const useChatStore = create<ChatState>()((set, get, store) => ({
   setPendingLookupText: (text) => set({ pendingLookupText: text }),
 
   // --- Session management ---
-
   ...createChatSessionStoreActions({
     set,
     get,
@@ -287,6 +286,7 @@ export const useChatStore = create<ChatState>()((set, get, store) => ({
         chatApi.clearProjectChatHistory(projectId),
     },
     runtime: {
+      activeTurn: turnRuntime.coordinator.current,
       snapshotAgentTools,
       resetRecallPromote: () => resetRecallPromote(recallPromoteTracker),
       hasPendingCompletedTurnPersistence: () =>
@@ -358,19 +358,18 @@ export const useChatStore = create<ChatState>()((set, get, store) => ({
   }),
 
   ...createChatUserQuestionStoreActions({
-    set,
     get,
     runtime: userQuestionRuntime,
-    abortTurn: () => {
-      turnRuntime.coordinator.abort();
+    abortTurn: (sessionId) => {
+      const turn = turnRuntime.coordinator.current();
+      if (turn?.sessionId === sessionId) turnRuntime.coordinator.abort(turn);
     },
   }),
 
   setIncludeBodies: (on: boolean) => set({ includeBodies: on }),
   setIncludeMapBoard: (on, options) => {
-    // 現状 source は telemetry / 将来拡張用。動作上は user/auto 共通で
-    // includeMapBoard と mapBoardId を更新するだけ（panel/board 変更で
-    // 再同期される設計のため、override セマンティクスは持たない）。
+    // source は計測用。user/auto 共にパネル・地図の変更で再同期し、
+    // includeMapBoard と mapBoardId に上書き指定は持たせない。
     const next: Partial<ChatState> = { includeMapBoard: on };
     if (options?.boardId !== undefined) {
       next.mapBoardId = options.boardId;
@@ -394,6 +393,7 @@ installChatNavigationBlockers({
   getState: useChatStore.getState,
   hasPendingPersistence: turnRuntime.hasPendingCompletedTurnPersistence,
   activeTurnSurface: () => turnRuntime.coordinator.current()?.surface ?? null,
+  activeTurn: turnRuntime.coordinator.current,
 });
 
 // Snippet 削除 → snippet スコープを scene へ戻す。snippetStore からの直接 import は

@@ -556,10 +556,10 @@ export function SceneBeatNodeView({
           // way selection / undo / save logic continue to work transparently.
           className="hidden"
         >
-          <NodeViewContent />
+          <NodeViewContent<"div"> />
         </div>
       ) : (
-        <NodeViewContent
+        <NodeViewContent<"div">
           as="div"
           className="px-2 py-1 text-sm leading-relaxed focus:outline-none"
         />

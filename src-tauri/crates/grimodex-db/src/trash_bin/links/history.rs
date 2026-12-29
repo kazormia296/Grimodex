@@ -1,0 +1,231 @@
+//! 復元で戻した参加と開示を、出来事の編集の履歴の写しにも入れる。
+//! 復元は版を付け替えるので、削除と復元の間の編集も取り消せる。写しがそのままだと、
+//! その取り消しで参加と開示が写しの値（空）になる。
+
+use rusqlite::{params, types::ValueRef, Connection, OptionalExtension};
+use serde_json::{json, Value};
+
+pub(super) enum Restored<'a> {
+    Participant(Option<&'a str>),
+    /// 写しの `eventData` の欄の名前。
+    Reveal(&'a [&'a str]),
+}
+
+/// 控えを作る時点の、この作品の最後の履歴。
+pub(super) fn mark(conn: &Connection, project: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT id FROM undo_journal WHERE project_id=?1 ORDER BY rowid DESC LIMIT 1",
+        [project],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+/// `ids` は元の番号と戻した番号。`mark` が無い控えでは、削除の後を見分けて埋めることはしない。
+/// `survives` は原本が残っている場合。原本の名指しは替えず、戻した番号を足すだけにする。
+/// 読めない行は、その行の取り消しがもともとできないので飛ばす。
+pub(super) fn carry(
+    conn: &Connection,
+    project: &str,
+    event: &str,
+    ids: (&str, &str),
+    mark: Option<Option<&str>>,
+    survives: bool,
+    restored: &Restored<'_>,
+) -> anyhow::Result<()> {
+    // 削除の後の履歴は、目印より後の行。目印の行が無いのは期限の掃除の後なので、残る行を後とする。
+    let after: Option<i64> = match mark {
+        Some(Some(id)) => conn
+            .query_row("SELECT rowid FROM undo_journal WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .or(Some(0)),
+        Some(None) => Some(0),
+        None => None,
+    };
+    // 戻した番号を同じ役で並べる相手と、相手にする履歴の時刻の上限。原本が残る時は原本。
+    // 無い時は同じ原本の先の写しで、その写しを戻すより前の履歴でだけ相手にする。
+    let peers = match restored {
+        Restored::Participant(_) if !survives => conn
+            .prepare(
+                "SELECT new_id, ifnull(julianday(created_at), 0) FROM trash_restored_ids
+                  WHERE project_id=?1 AND kind='codex-entry' AND original_id=?2
+                  ORDER BY rowid DESC",
+            )?
+            .query_map([project, ids.0], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(String, f64)>>>()?,
+        _ => vec![(ids.0.to_owned(), f64::MAX)],
+    };
+    let text = |value: ValueRef<'_>| value.as_str().ok().map(str::to_owned);
+    let rows = conn
+        .prepare(
+            "SELECT id, entity_kind, before_json, after_json, rowid, julianday(created_at)
+               FROM undo_journal
+              WHERE project_id=?1
+                AND ((entity_kind='event' AND entity_id=?2) OR entity_kind='chronicle_bulk')",
+        )?
+        .query_map([project, event], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                [text(row.get_ref(2)?), text(row.get_ref(3)?)],
+                row.get::<_, i64>(4)?,
+                row.get::<_, Option<f64>>(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (journal, kind, raw, row, created) in rows {
+        let after_deletion = after.is_some_and(|after| row > after);
+        // 履歴の時刻は秒までなので、写しを戻した秒の行は前とする。
+        let row_peers = peers
+            .iter()
+            .filter(|(_, until)| created.unwrap_or(f64::MAX) <= *until)
+            .map(|(peer, _)| peer.clone())
+            .collect::<Vec<_>>();
+        let mut sides = raw.map(|raw| raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()));
+        let changed = if kind == "chronicle_bulk" {
+            patch_bulk(
+                &mut sides,
+                event,
+                ids,
+                &row_peers,
+                after_deletion,
+                survives,
+                restored,
+            )
+        } else {
+            let [before, after] = &mut sides;
+            patch(
+                [before.as_mut(), after.as_mut()],
+                ids,
+                &row_peers,
+                after_deletion,
+                survives,
+                restored,
+            )
+        };
+        for ((column, side), changed) in ["before_json", "after_json"]
+            .into_iter()
+            .zip(&sides)
+            .zip(changed)
+        {
+            if let Some(side) = side.as_ref().filter(|_| changed) {
+                conn.execute(
+                    &format!("UPDATE undo_journal SET {column}=?1 WHERE id=?2"),
+                    params![serde_json::to_string(side)?, journal],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 一括編集の写しは、出来事ごとの写しを持つ状態だけを直す。
+fn patch_bulk(
+    sides: &mut [Option<Value>; 2],
+    event: &str,
+    ids: (&str, &str),
+    peers: &[String],
+    after_deletion: bool,
+    survives: bool,
+    restored: &Restored<'_>,
+) -> [bool; 2] {
+    let [before, after] = sides.each_mut().map(|side| {
+        side.as_mut()
+            .and_then(|side| side.get_mut("events")?.as_array_mut())
+            .into_iter()
+            .flatten()
+            .find(|state| state["eventId"] == event)
+            .and_then(|state| state.get_mut("snapshot"))
+    });
+    patch(
+        [before, after],
+        ids,
+        peers,
+        after_deletion,
+        survives,
+        restored,
+    )
+}
+
+/// 1 つの操作の前後の写しを直し、直した側を返す。原本が無い時は、元の番号を戻した番号に替える。
+/// 参加は、`peers` を名指す側にも同じ役で戻した番号を足す。
+/// 削除の後の操作では、参加は前後のどちらも戻した番号を持たない時に足し、
+/// 開示は空の側を戻した値で埋める。
+fn patch(
+    sides: [Option<&mut Value>; 2],
+    (original, id): (&str, &str),
+    peers: &[String],
+    after_deletion: bool,
+    survives: bool,
+    restored: &Restored<'_>,
+) -> [bool; 2] {
+    let replaced = (!survives).then_some(original);
+    let mut changed = [false; 2];
+    match restored {
+        Restored::Participant(role) => {
+            let names = |who: &Value| {
+                who["codexEntryId"] == id || replaced.is_some_and(|old| who["codexEntryId"] == old)
+            };
+            let fill = after_deletion
+                && !sides.iter().flatten().any(|side| {
+                    side["participants"]
+                        .as_array()
+                        .is_some_and(|rows| rows.iter().any(names))
+                });
+            for (side, changed) in sides.into_iter().zip(&mut changed) {
+                let Some(rows) = side.and_then(|side| side.get_mut("participants")?.as_array_mut())
+                else {
+                    continue;
+                };
+                for who in rows
+                    .iter_mut()
+                    .filter(|who| replaced.is_some_and(|old| who["codexEntryId"] == old))
+                {
+                    who["codexEntryId"] = json!(id);
+                    *changed = true;
+                }
+                // 原本か先の写しを名指す側に、同じ役で戻した番号を足す。
+                let copied = peers
+                    .iter()
+                    .find_map(|peer| rows.iter().find(|who| who["codexEntryId"] == peer.as_str()))
+                    .map(|who| who["role"].clone());
+                let added = if fill { Some(json!(role)) } else { copied };
+                if let Some(role) =
+                    added.filter(|_| !rows.iter().any(|who| who["codexEntryId"] == id))
+                {
+                    rows.push(json!({"codexEntryId": id, "role": role}));
+                    rows.sort_by(|a, b| {
+                        a["codexEntryId"].as_str().cmp(&b["codexEntryId"].as_str())
+                    });
+                    *changed = true;
+                }
+            }
+        }
+        Restored::Reveal(keys) => {
+            let mut sides = sides.map(|side| {
+                side.and_then(|side| side.get_mut("eventData"))
+                    .and_then(Value::as_object_mut)
+            });
+            for key in *keys {
+                for (data, changed) in sides.iter_mut().zip(&mut changed) {
+                    let Some(data) = data else {
+                        continue;
+                    };
+                    // 前と後は別々に見る。作者が開示を空にした編集も、やり直すと戻した値に
+                    // なる。空の側を埋める方を取り、この形は変えない。
+                    let fill = after_deletion && data.get(*key).is_none_or(Value::is_null);
+                    if fill
+                        || replaced
+                            .is_some_and(|old| data.get(*key).is_some_and(|value| value == old))
+                    {
+                        data.insert((*key).to_owned(), json!(id));
+                        *changed = true;
+                    }
+                }
+            }
+        }
+    }
+    changed
+}

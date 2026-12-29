@@ -382,6 +382,8 @@ describe("AgentRun のターン配線", () => {
         set,
         runtime,
         checkpoint: run.checkpoint,
+        projectId: turn.projectId,
+        sceneId: "scene",
         getSessionId: () => turn.chatSessionId,
         dismissNote: "",
       });
@@ -428,11 +430,14 @@ describe("AgentRun のターン配線", () => {
         onTextChunk: vi.fn(),
       });
       await vi.waitFor(() => expect(ipc.checkpoint).toHaveBeenCalledTimes(2));
-      expect(set).toHaveBeenCalledWith({
-        pendingUserQuestion: expect.objectContaining({ toolCallId: "ask" }),
-      });
+      expect(
+        set.mock.calls[0]![0].pendingUserQuestionBySession.get(
+          turn.chatSessionId,
+        ),
+      ).toMatchObject({ toolCallId: "ask" });
       expect(send).toHaveBeenCalledOnce();
       runtime.resolve(
+        turn.chatSessionId,
         buildAskUserResult(
           "ask",
           { answers: [{ questionIndex: 0, question: "質問", text: "回答" }] },

@@ -1025,6 +1025,62 @@ fn event_state_version(state: &BulkEventState) -> anyhow::Result<Option<i64>> {
     }
 }
 
+/// 出来事の版を進める書き込みと同じ取引で、一括編集の履歴が持つその版も付け替える。
+/// 読めない行は、その行の取り消しがもともとできないので飛ばす。
+pub(crate) fn rebind_bulk_event_version(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    event_id: &str,
+    previous: i64,
+    next: i64,
+) -> anyhow::Result<()> {
+    let rows = conn
+        .prepare(
+            "SELECT id, before_json, after_json FROM undo_journal
+              WHERE project_id = ?1 AND entity_kind = ?2",
+        )?
+        .query_map([project_id, BULK_ENTITY_KIND], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                [row.get_ref(1)?, row.get_ref(2)?]
+                    .map(|value| value.as_str().ok().map(str::to_owned)),
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (journal_id, sides) in rows {
+        for (column, raw) in ["before_json", "after_json"].into_iter().zip(sides) {
+            let Some(mut side) =
+                raw.and_then(|raw| serde_json::from_str::<ChronicleBulkSnapshot>(&raw).ok())
+            else {
+                continue;
+            };
+            let mut changed = false;
+            for state in side.events.iter_mut().filter(|s| s.event_id == event_id) {
+                if !matches!(event_state_version(state), Ok(Some(version)) if version == previous) {
+                    continue;
+                }
+                if let Some(fields) = state.fields.as_mut() {
+                    fields.set_version(next);
+                }
+                if let Some(snapshot) = state.snapshot.as_mut() {
+                    set_event_snapshot_version(snapshot, next)?;
+                }
+                if state.last_version == previous {
+                    state.last_version = next;
+                }
+                changed = true;
+            }
+            if changed {
+                conn.execute(
+                    &format!("UPDATE undo_journal SET {column} = ?1 WHERE id = ?2"),
+                    rusqlite::params![serde_json::to_string(&side)?, journal_id],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn update_event_to_fields(
     conn: &rusqlite::Connection,
     project_id: &str,

@@ -16,7 +16,11 @@ import {
   getAgentToolCallBudgetForContext,
   getToolTokenBudgetForContext,
 } from "@/features/chat/agent/modelLimits";
-import { toolsForChatRoute } from "@/../electron/shared/chatFigureTool";
+import { CHAT_FIGURES_OPEN } from "@/../electron/shared/chatFigureAvailability";
+import {
+  SHOW_FIGURE,
+  toolsForChatRoute,
+} from "@/../electron/shared/chatFigureTool";
 import { snapshotAgentTools } from "@/features/chat/agent/toolDefinitions";
 import {
   executeReadOnlyTool,
@@ -63,6 +67,8 @@ import {
 import type { ChatTurnRuntime } from "./chatTurnRuntime";
 import type { ChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
 import { watchMastraTurnAuthority } from "./mastraTurnAuthorityWatcher";
+import { isCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
 import {
   beginPartialAssistantResume,
   clearAssistantResuming,
@@ -120,6 +126,7 @@ export async function resumeAgentRun(
     createAuthorStopToolRecords,
     createTurnRecovery,
     createAssistantRowReservation,
+    holdAgentRows,
     parseMetadataRecord,
     sendableHistory,
   } = dependencies.support;
@@ -183,13 +190,16 @@ export async function resumeAgentRun(
       sameConversation() &&
       current.chatScope === state.chatScope &&
       current.scopeAnchorId === state.scopeAnchorId &&
-      current.activeSceneId === state.activeSceneId &&
-      current.threadFocusOverride?.threadId ===
-        state.threadFocusOverride?.threadId
+      (state.chatScope !== "scene" ||
+        current.activeSceneId === state.activeSceneId)
     );
   };
+  // 表示の一致は描画にだけ使い、再開済みの回は起点の権限を確認する。
+  const sameWorkspace = () => isCurrentWorkspaceIdentity(selection.workspace);
+  const sameProject = () => getLoadedProjectId() === projectId;
   const canContinue = (preexistingDraft = false) =>
-    sameProjection() &&
+    sameWorkspace() &&
+    sameProject() &&
     canScheduleQuiescenceMutation({ preexistingDraft }) &&
     !isWriteRestrictedByLicense() &&
     getAiFeatureBlockReason("chat", { refreshMissingProject: false }) ===
@@ -232,25 +242,86 @@ export async function resumeAgentRun(
     toast.error(i18next.t("chat.englishPromptsUnavailable"));
     return;
   }
-  if (!canContinue() || !coordinator.claim(control)) return;
+  if (!sameProjection() || !canContinue() || !coordinator.claim(control))
+    return;
 
   const check = () => {
     if (!canContinue() && coordinator.abort(control))
-      get()._cancelPendingUserQuestion();
+      get()._cancelPendingUserQuestion(chatSessionId);
   };
   const unsubscribeAuthority = watchMastraTurnAuthority(check, subscribe);
-  const unsubscribeChat = subscribe((current, previous) => {
-    if (
-      current.activeSessionId !== previous.activeSessionId ||
-      current.activeSceneId !== previous.activeSceneId ||
-      current.isLoadingMessages !== previous.isLoadingMessages ||
-      current.scopeAnchorId !== previous.scopeAnchorId ||
-      current.chatScope !== previous.chatScope ||
-      current.threadFocusOverride !== previous.threadFocusOverride
-    )
-      check();
-  });
   const unsubscribeAi = useAiSettingsStore.subscribe(check);
+  // 会話切替で初期化される値を、起点の会話での選択変更として扱わない。
+  // 一度外した項目は、表示が初期化されてもこの回では送らない。
+  const excludedAutoEntryIds = new Set(state.excludedAutoEntryIds);
+  let {
+    inputPinnedEntryIds,
+    sessionStableCodexIds,
+    sessionStableContextInitialized,
+    includeBodies,
+    includeMapBoard,
+    mapBoardId,
+  } = state;
+  const unsubscribeSelection = subscribe((current, previous) => {
+    if (
+      previous.activeSessionId !== chatSessionId ||
+      previous.isLoadingMessages ||
+      !sameProjection()
+    )
+      return;
+    if (current.inputPinnedEntryIds !== previous.inputPinnedEntryIds)
+      inputPinnedEntryIds = current.inputPinnedEntryIds;
+    if (current.excludedAutoEntryIds !== previous.excludedAutoEntryIds) {
+      for (const id of current.excludedAutoEntryIds)
+        excludedAutoEntryIds.add(id);
+    }
+    if (current.sessionStableCodexIds !== previous.sessionStableCodexIds)
+      sessionStableCodexIds = current.sessionStableCodexIds;
+    if (
+      current.sessionStableContextInitialized !==
+      previous.sessionStableContextInitialized
+    )
+      sessionStableContextInitialized = current.sessionStableContextInitialized;
+    if (current.includeBodies !== previous.includeBodies)
+      includeBodies = current.includeBodies;
+    if (
+      current.includeMapBoard !== previous.includeMapBoard ||
+      current.mapBoardId !== previous.mapBoardId
+    ) {
+      includeMapBoard = current.includeMapBoard;
+      mapBoardId = current.mapBoardId;
+    }
+  });
+  const contextSelection = () => {
+    const current = get();
+    // ID 未指定では現在開いている別の地図にフォールバックする。
+    const sameBoard =
+      state.includeMapBoard &&
+      includeMapBoard &&
+      current.includeMapBoard &&
+      mapBoardId !== null &&
+      state.mapBoardId === mapBoardId &&
+      mapBoardId === current.mapBoardId;
+    return {
+      inputPinnedEntryIds: state.inputPinnedEntryIds.filter((id) =>
+        inputPinnedEntryIds.includes(id),
+      ),
+      excludedAutoEntryIds: [
+        ...new Set([...excludedAutoEntryIds, ...current.excludedAutoEntryIds]),
+      ],
+      sessionStableCodexIds: state.sessionStableCodexIds.filter((id) =>
+        sessionStableCodexIds.includes(id),
+      ),
+      // 未初期化だと全件が固定扱いになるため、片方でも初期化済みなら限定する。
+      sessionStableContextInitialized:
+        state.sessionStableContextInitialized ||
+        sessionStableContextInitialized,
+      includeBodies:
+        state.includeBodies && includeBodies && current.includeBodies,
+      includeMapBoard: sameBoard,
+      mapBoardId: sameBoard ? mapBoardId : null,
+    };
+  };
   let adopted: ReturnType<typeof adoptTurnAgentRun> | undefined;
   let restoreRows: (() => void) | undefined;
   let saving = false;
@@ -392,6 +463,7 @@ export async function resumeAgentRun(
     adopted = agentRun;
     const canSaveAuthorStop = () =>
       control.stopCause === "author_stop" &&
+      control.sessionId === chatSessionId &&
       coordinator.isCurrent(control) &&
       canContinue();
     const approvalTimedOut = () => control.stopReason === "approval_timeout";
@@ -430,6 +502,7 @@ export async function resumeAgentRun(
           partial?.metadata,
         )
       : undefined;
+    const completedToolCalls = resumedToolCalls ?? [];
     const assistantMessage: ChatMessage = {
       ...reply,
       sessionId: chatSessionId,
@@ -449,14 +522,15 @@ export async function resumeAgentRun(
           : 0;
     const withoutOrigin = (messages: ChatMessage[]) =>
       messages.filter(({ id }) => id !== origin.id && id !== reply.id);
-    const putRows = (rows: ChatMessage[]) =>
+    const putRows = (rows: ChatMessage[]) => {
+      if (!sameProjection()) return;
       set((current) => ({
         messages: [...withoutOrigin(current.messages), ...rows].sort(
           originOrder,
         ),
       }));
+    };
     restoreRows = () => {
-      if (!sameProjection()) return;
       putRows(
         [
           batchResume ? storedUser : liveOrigin,
@@ -486,7 +560,8 @@ export async function resumeAgentRun(
         return;
       }
     }
-    putRows([userMessage, assistantMessage]);
+    const held = holdAgentRows(control, userMessage, assistantMessage, set);
+    putRows(held.getMessages());
 
     const tools = toolsForChatRoute(
       state.sessionAgentToolsSnapshot ?? snapshotAgentTools(),
@@ -509,7 +584,7 @@ export async function resumeAgentRun(
         persistUnreservedFailure: () => Boolean(resumedToolCalls?.length),
       },
       getSessionId: () => chatSessionId,
-      getMessages: () => get().messages,
+      getMessages: held.getMessages,
       assertCurrent: assertTurnAuthority,
       writeGuards: [canContinue],
       debugLog,
@@ -523,13 +598,7 @@ export async function resumeAgentRun(
         !canContinue()
       )
         return;
-      set((current) => ({
-        messages: current.messages.map((message) =>
-          message.id === reply.id
-            ? { ...message, content: message.content + text }
-            : message,
-        ),
-      }));
+      held.update({ content: held.rows.assistant.content + text });
     });
     turnRuntime.setPendingDeltaFlusher(batcher.flush);
     try {
@@ -554,9 +623,8 @@ export async function resumeAgentRun(
               sceneId: anchor.anchorSceneId,
               checkLatest: anchor.checkLatest,
             },
-            () => {
-              const current = get();
-              return prepareChatContext({
+            () =>
+              prepareChatContext({
                 requestId: operationId,
                 purpose: "send",
                 privacy: "private",
@@ -565,6 +633,14 @@ export async function resumeAgentRun(
                 activeSceneId: turn.activeSceneId ?? "",
                 activeProjectId: projectId,
                 effectiveSceneId: turn.effectiveSceneId,
+                ...(CHAT_FIGURES_OPEN
+                  ? {
+                      figureResumeAnchor: anchor,
+                      showFigureAvailable: tools.some(
+                        ({ name }) => name === SHOW_FIGURE,
+                      ),
+                    }
+                  : {}),
                 chatScope: state.chatScope,
                 scopeAnchorId: state.scopeAnchorId,
                 threadFocus: state.threadFocusOverride,
@@ -586,18 +662,10 @@ export async function resumeAgentRun(
                 commandInstruction: turn.commandInstruction ?? undefined,
                 mentionedSceneIds: turn.mentionedSceneIds,
                 mentionedCodexIds: turn.mentionedCodexIds,
-                inputPinnedEntryIds: current.inputPinnedEntryIds,
-                excludedAutoEntryIds: current.excludedAutoEntryIds,
-                sessionStableCodexIds: current.sessionStableCodexIds,
-                sessionStableContextInitialized:
-                  current.sessionStableContextInitialized,
-                includeBodies: current.includeBodies,
-                includeMapBoard: current.includeMapBoard,
-                mapBoardId: current.mapBoardId,
+                ...contextSelection(),
                 trackRecallPromote: false,
                 allowSceneRecallSeedFallback: false,
-              });
-            },
+              }),
             assertTurnAuthority,
           );
         };
@@ -689,6 +757,9 @@ export async function resumeAgentRun(
         const handleAskUserTool = createAskUserToolHandler({
           set,
           runtime: userQuestionRuntime,
+          projectId,
+          sceneId:
+            state.chatScope === "scene" ? activeSceneId : effectiveSceneId,
           getSessionId: () => chatSessionId,
           dismissNote: agentControl.userDismissMessage,
         });
@@ -888,20 +959,14 @@ export async function resumeAgentRun(
             toolContext.attachUsedIds(record);
             authorStop.noteCompletion(record, succeededAfterStop);
             if (
-              !resumedToolCalls ||
-              (shouldAbortTurn() &&
-                !(succeededAfterStop === true && canSaveAuthorStop()))
+              shouldAbortTurn() &&
+              !(succeededAfterStop === true && canSaveAuthorStop())
             )
               return;
-            resumedToolCalls.push(record);
+            completedToolCalls.push(record);
+            if (!resumedToolCalls) return;
             const metadata = JSON.stringify({ tool_calls: resumedToolCalls });
-            set((current) => ({
-              messages: current.messages.map((message) =>
-                message.id === reply.id && message.role === "assistant"
-                  ? { ...message, metadata }
-                  : message,
-              ),
-            }));
+            held.update({ metadata });
           },
           onTextChunk: (text) => {
             if (shouldAbortTurn()) return;
@@ -949,8 +1014,8 @@ export async function resumeAgentRun(
         chatApi,
         get,
         set,
-        isCapturedWorkspaceCurrent: sameConversation,
-        isCapturedProjectCurrent: sameConversation,
+        isCapturedWorkspaceCurrent: sameWorkspace,
+        isCapturedProjectCurrent: sameProject,
         isCurrentTurn: () => coordinator.isCurrent(control),
         isAborted: () => control.aborted,
         transportStarted: () => control.transportStarted,
@@ -959,12 +1024,13 @@ export async function resumeAgentRun(
         getSessionId: () => chatSessionId,
         chatScope: state.chatScope,
         scopeAnchorId: state.scopeAnchorId,
-        assistantMessage: resumedToolCalls
-          ? {
-              ...assistantMessage,
-              metadata: JSON.stringify({ tool_calls: resumedToolCalls }),
-            }
-          : assistantMessage,
+        assistantMessage:
+          resumedToolCalls || (approvalTimedOut() && completedToolCalls.length)
+            ? {
+                ...assistantMessage,
+                metadata: JSON.stringify({ tool_calls: completedToolCalls }),
+              }
+            : assistantMessage,
         getObservedResponseText: () => observedText,
         model: route.model,
         routeModel: route.model,
@@ -979,13 +1045,18 @@ export async function resumeAgentRun(
         agentRun,
       });
 
-    if (approvalTimedOut() && coordinator.isCurrent(control) && canContinue()) {
+    if (
+      approvalTimedOut() &&
+      coordinator.isCurrent(control) &&
+      sameProjection() &&
+      canContinue()
+    ) {
       const recovery = createRecovery();
       saving = true;
       await recovery.persistApprovalTimedOutReply({
         assistantRow,
         // 登録済みの保存は lifecycle 中も元の会話の権限で再試行できる。
-        canPersist: () => canContinue(true),
+        canPersist: () => sameProjection() && canContinue(true),
         showReply: (message) => {
           savedPartialReply = message;
           restoreRows?.();
@@ -1028,6 +1099,7 @@ export async function resumeAgentRun(
       tokensIn: result?.tokensIn,
       tokensOut: result?.tokensOut,
     };
+    held.rows.assistant = lastMessage;
     const hasResumedToolCalls = Boolean(resumedToolCalls?.length);
     putRows(
       observedText ||
@@ -1092,9 +1164,11 @@ export async function resumeAgentRun(
         shouldAbortTurn() ? interruptWord() : failureWord(error),
       );
   } finally {
+    unsubscribeSelection();
     unsubscribeAuthority();
-    unsubscribeChat();
     unsubscribeAi();
+    if (coordinator.isCurrent(control))
+      get()._cancelPendingUserQuestion(chatSessionId);
     if (coordinator.release(control)) {
       if (!saving) restoreRows?.();
       set({
