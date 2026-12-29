@@ -27,6 +27,7 @@ export const AI_AUDIT_EVENT_TYPES = [
   "execution.started",
   "request.prepared",
   "request.dispatched",
+  "request.input.injected",
   "transport.attempt.started",
   "transport.attempt.finished",
   "response.partial",
@@ -363,6 +364,20 @@ export function buildAiAuditBeginEvents(
       startedAt,
     ),
   ];
+}
+
+export function validateAiAuditInjectedInput(
+  payload: Readonly<Record<string, unknown>>,
+): void {
+  for (const key of ["conversationId", "inputId", "turnId"]) {
+    const value = payload[key];
+    if (typeof value !== "string" || !value.trim()) {
+      throw new Error(`request.input.injected requires payload.${key}`);
+    }
+  }
+  if (payload.midTurn !== true) {
+    throw new Error("request.input.injected requires payload.midTurn=true");
+  }
 }
 
 export function buildAiAuditDispatchedEvent(

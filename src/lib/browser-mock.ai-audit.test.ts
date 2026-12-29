@@ -1593,10 +1593,27 @@ describe("BrowserMock AI audit ledger", () => {
       ]),
     ).rejects.toThrow(/already has execution\.started/iu);
 
+    const base = auditEvent("injected", "request.input.injected", 8, "ordered");
+    const injected = {
+      ...base,
+      payload: {
+        ...base.payload,
+        conversationId: "chat-1",
+        inputId: "input-1",
+        turnId: "operation-1",
+        midTurn: true,
+      },
+    };
+    await expect(append([base])).rejects.toThrow(/conversationId/);
+    await expect(append([injected])).rejects.toThrow(/request\.dispatched/);
     await append([
       auditEvent("order-prepared", "request.prepared", 7, "ordered"),
       auditEvent("order-dispatched", "request.dispatched", 8, "ordered"),
+      injected,
     ]);
+    await expect(
+      append([{ ...injected, eventId: "late-input" }]),
+    ).rejects.toThrow(/request\.dispatched/);
     await expect(
       append([
         auditEvent("order-second-dispatch", "request.dispatched", 9, "ordered"),

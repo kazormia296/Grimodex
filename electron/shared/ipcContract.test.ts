@@ -15955,6 +15955,37 @@ describe("runAiAuditAppendBatch (the sink's way into ai_audit_append_batch, MP-3
     return { backend, calls };
   }
 
+  it.each(["conversationId", "inputId", "turnId", "midTurn"])(
+    "差し込みの %s が欠けた batch は Native に渡さない",
+    async (key) => {
+      const { backend, calls } = appendBackend();
+      const payload: Record<string, unknown> = {
+        captureState: "complete",
+        conversationId: "chat-1",
+        inputId: "input-1",
+        turnId: "o-1",
+        midTurn: true,
+      };
+      delete payload[key];
+      await expect(
+        runAiAuditAppendBatch(backend, {
+          expectedWorkspacePath: "/ws",
+          projectId: "p",
+          events: [
+            { ...event, eventType: "request.dispatched" },
+            {
+              ...event,
+              eventId: "e-2",
+              eventType: "request.input.injected",
+              payload,
+            },
+          ],
+        }),
+      ).rejects.toThrow(key);
+      expect(calls).toEqual([]);
+    },
+  );
+
   it("makes the same call as the NAPI entry for the same arguments", async () => {
     const args = {
       expectedWorkspacePath: "/ws",

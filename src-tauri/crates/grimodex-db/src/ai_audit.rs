@@ -30,6 +30,7 @@ const EVENT_TYPES: &[&str] = &[
     "execution.started",
     "request.prepared",
     "request.dispatched",
+    "request.input.injected",
     "request.dispatch.claimed",
     "transport.attempt.started",
     "transport.attempt.finished",
@@ -819,6 +820,21 @@ fn validate_event(event: &AppendAiAuditEvent) -> anyhow::Result<()> {
             "request.prepared requires payload.credentialsExcluded=true"
         );
     }
+    if event.event_type == "request.input.injected" {
+        for key in ["conversationId", "inputId", "turnId"] {
+            anyhow::ensure!(
+                payload
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| !value.trim().is_empty()),
+                "request.input.injected requires payload.{key}"
+            );
+        }
+        anyhow::ensure!(
+            payload.get("midTurn").and_then(Value::as_bool) == Some(true),
+            "request.input.injected requires payload.midTurn=true"
+        );
+    }
     if let Some(redactions) = payload.get("redactions") {
         let redactions = redactions
             .as_array()
@@ -1056,7 +1072,8 @@ fn validate_ai_audit_lifecycle_transition(
                 "request.dispatch.claimed requires a durable request.dispatched event"
             );
         }
-        "transport.attempt.started"
+        "request.input.injected"
+        | "transport.attempt.started"
         | "transport.attempt.finished"
         | "response.partial"
         | "response.completed"
@@ -1194,6 +1211,7 @@ pub(crate) fn append_ai_audit_events_in_transaction(
     let scope_id = ai_audit_scope_id(project_id)?;
     let (mut sequence, mut prev_hash) = current_tail(conn, &scope_id)?;
     let mut inserted_count = 0usize;
+    let mut preceding_dispatch = None;
 
     for event in events {
         let mut stored = event.clone();
@@ -1242,6 +1260,12 @@ pub(crate) fn append_ai_audit_events_in_transaction(
             );
         }
         validate_ai_audit_lifecycle_transition(existing.as_ref(), event)?;
+        if event.event_type == "request.input.injected" {
+            anyhow::ensure!(
+                preceding_dispatch == Some(event.execution_id.as_str()),
+                "request.input.injected must immediately follow request.dispatched in the same batch"
+            );
+        }
 
         sequence += 1;
         let recorded_at = recorded_at_now_ms()?;
@@ -1286,6 +1310,9 @@ pub(crate) fn append_ai_audit_events_in_transaction(
         )?;
         prev_hash = hash;
         inserted_count += 1;
+        // 既存行の再送はこの batch で新たに書いた送信の証拠にはしない。
+        preceding_dispatch =
+            (event.event_type == "request.dispatched").then_some(event.execution_id.as_str());
     }
 
     Ok(AiAuditAppendResult {

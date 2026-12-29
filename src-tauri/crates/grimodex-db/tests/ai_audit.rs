@@ -732,6 +732,83 @@ fn lifecycle_requires_start_prepared_dispatch_before_model_observations() {
     }
 }
 
+fn injected_input() -> AppendAiAuditEvent {
+    let mut input = event("input", "request.input.injected", 4);
+    input.payload = json!({
+        "captureState": "complete",
+        "conversationId": "chat-1",
+        "inputId": "input-1",
+        "turnId": "operation-1",
+        "midTurn": true,
+    });
+    input
+}
+
+#[test]
+fn injected_input_requires_dispatch_and_preserves_native_precondition() -> anyhow::Result<()> {
+    let db = migrated_db();
+    let append =
+        |events: &[AppendAiAuditEvent]| db.append_external_ai_audit_events("project-1", events);
+    append(&[
+        event("start", "execution.started", 1),
+        event("prepared", "request.prepared", 2),
+    ])?;
+    let error = append(&[injected_input()]).expect_err("before dispatch");
+    assert!(error
+        .to_string()
+        .contains("requires a durable request.dispatched"));
+
+    let batch = [event("dispatch", "request.dispatched", 3), injected_input()];
+    assert_eq!(append(&batch)?.inserted_count, 2);
+    assert_eq!(append(&batch)?.inserted_count, 0);
+    db.validate_ai_audit_dispatch_precondition(
+        Some("project-1"),
+        "execution-1",
+        "operation-1",
+        None,
+        "chat.direct",
+    )?;
+    let mut late = injected_input();
+    late.event_id = "late".into();
+    assert!(append(&[late]).is_err());
+    Ok(())
+}
+
+#[test]
+fn injected_input_invalid_batch_rolls_back_dispatch() -> anyhow::Result<()> {
+    let db = migrated_db();
+    let append =
+        |events: &[AppendAiAuditEvent]| db.append_external_ai_audit_events("project-1", events);
+    append(&[
+        event("start", "execution.started", 1),
+        event("prepared", "request.prepared", 2),
+    ])?;
+    let dispatch = || event("dispatch", "request.dispatched", 3);
+    for key in [
+        "conversationId",
+        "inputId",
+        "turnId",
+        "midTurn",
+        "captureState",
+    ] {
+        let mut input = injected_input();
+        input.payload.as_object_mut().expect("object").remove(key);
+        let error = append(&[dispatch(), input]).expect_err("missing field");
+        assert!(error.to_string().contains(key), "{error}");
+    }
+    let mut input = injected_input();
+    input.payload["midTurn"] = json!(false);
+    assert!(append(&[dispatch(), input]).is_err());
+    assert!(append(&[
+        dispatch(),
+        event("attempt", "transport.attempt.started", 4),
+        injected_input(),
+    ])
+    .is_err());
+    assert_eq!(append(&[dispatch(), injected_input()])?.inserted_count, 2);
+    Ok(())
+}
+
 #[test]
 fn lifecycle_allows_pre_dispatch_fail_cancel_skip_and_cache_terminals() {
     for terminal_type in [

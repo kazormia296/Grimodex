@@ -358,6 +358,11 @@ export type MastraTurnBackend = NapiBackendLike;
 
 export interface MastraTurnOwnerOptions {
   readonly runRecording?: ProductAgentRunRecording;
+  /** この送信に含めた途中の発言だけを Main 側で特定する。 */
+  readonly injectedInputIdForDispatch?: (
+    turnId: string,
+    executionId: string,
+  ) => string | undefined;
   readonly approval?: MastraApprovalPorts;
   /** Main's optional M journey participant. The app does not supply it while M is closed. */
   readonly memoryOwner?: MemoryRuntimeOwner;
@@ -1152,7 +1157,20 @@ export function createMastraTurnOwner(
       },
       async dispatched(handle) {
         assertActionLive(turn);
-        await inner.dispatched(handle);
+        const inputId = options.injectedInputIdForDispatch?.(
+          turn.turnId,
+          handle.executionId,
+        );
+        await inner.dispatched(
+          handle,
+          inputId === undefined
+            ? undefined
+            : {
+                conversationId: turn.chatSessionId,
+                inputId,
+                turnId: turn.turnId,
+              },
+        );
       },
       async complete(handle, completion: AgentAuditCompletion) {
         // A forced abort already closed the execution: the late completion is dropped.
