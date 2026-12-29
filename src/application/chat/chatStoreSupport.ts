@@ -198,6 +198,7 @@ export {
   normalTurnLoopOptions,
 } from "./chatNormalTurnStream";
 export {
+  holdAgentRows,
   markFailedReply,
   mentionedScenesMetadata,
   replaceReplyRow,

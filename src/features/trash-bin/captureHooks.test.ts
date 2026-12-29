@@ -105,6 +105,39 @@ function makeSnippet(over: Partial<Snippet> = {}): Snippet {
   } as Snippet;
 }
 
+it.each([
+  { count: 1, unreadable: 0, expected: 3 },
+  { count: 0, unreadable: 1, expected: 3 },
+  { count: 0, unreadable: 0, expected: 0 },
+])(
+  "本文が空の時は紐づけの有無で記録する ($count / $unreadable)",
+  ({ count, unreadable, expected }) => {
+    const opts = {
+      projectId: "p",
+      tempId: "tmp",
+      linkSnapshot: { receiptId: "receipt", count, unreadable },
+    };
+    captureSceneDeletion({
+      ...opts,
+      node: makeNode(),
+      content: "{}",
+      folderHintName: null,
+    });
+    captureCodexDeletion({
+      ...opts,
+      entry: makeCodex({ summary: "" }),
+      categoryLabel: null,
+      iconName: null,
+    });
+    captureSnippetDeletion({ ...opts, snippet: makeSnippet({ content: "" }) });
+    expect(enqueueSpy).toHaveBeenCalledTimes(expected);
+    for (const [item] of enqueueSpy.mock.calls) {
+      expect(item.linkReceiptId).toBe("receipt");
+      expect(item.payload).not.toHaveProperty("linkReceiptId");
+    }
+  },
+);
+
 describe("captureSceneDeletion", () => {
   const bodyDoc = JSON.stringify({
     type: "doc",
@@ -443,6 +476,54 @@ describe("空コンテンツのキャプチャは skip される", () => {
     });
     expect(enqueueSpy).not.toHaveBeenCalled();
   });
+
+  it.each(["[]", "[ ]", "{}", "not-json"])(
+    "タグの配列に要素があるときだけ空の項目と断片を記録する: %s",
+    (tagsCache) => {
+      captureCodexDeletion({
+        projectId: "p",
+        entry: makeCodex({ summary: null, tagsCache }),
+        categoryLabel: null,
+        iconName: null,
+        tempId: "entry",
+      });
+      captureSnippetDeletion({
+        projectId: "p",
+        snippet: makeSnippet({ content: "", tagsCache }),
+        tempId: "snippet",
+      });
+      expect(enqueueSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { sceneFields: { intent: "狙い" } },
+    {
+      sceneFields: {
+        chronicleStartTime: 0,
+        chronicleStartGranularity: "day",
+        chronicleEndGranularity: "none",
+        chroniclePrecision: "exact",
+      },
+    },
+    { sceneFields: { chronicleUnreadable: true as const } },
+    { sceneFields: { aliasesUnreadable: true as const } },
+    { povCharacterId: "person" },
+    { locationId: "place" },
+  ])(
+    "場面は本文が空でも設定があれば記録する: %j",
+    ({ sceneFields, ...refs }) => {
+      captureSceneDeletion({
+        projectId: "p",
+        node: makeNode(refs),
+        content: "{}",
+        sceneFields,
+        folderHintName: null,
+        tempId: "scene",
+      });
+      expect(enqueueSpy).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("scene: 本文があれば保存される", () => {
     captureSceneDeletion({

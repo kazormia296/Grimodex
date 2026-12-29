@@ -41,6 +41,8 @@ import { codexAnchorLifecycleComposition } from "./codexAnchorLifecycleCompositi
 import { projectRuntimeComposition } from "./projectRuntimeComposition";
 import { registerChatContextPreparation } from "@/application/chat/chatContextPreparation";
 import { chatContextPreparationComposition } from "./chatContextPreparationComposition";
+import { registerRestoredLinkListsReloader } from "@/features/trash-bin/restoreLinks";
+import { reloadRestoredLinkLists } from "./restoredLinkListsComposition";
 
 const workspaceHydrationDependencies: WorkspaceHydrationDependencies = {
   migrateAppSettingsToScopedStores,
@@ -86,3 +88,4 @@ registerProjectLifecycle(projectLifecycleRegistry, {
 registerCodexAnchorLifecycle(codexAnchorLifecycleComposition);
 registerProjectRuntime(projectRuntimeComposition);
 registerChatContextPreparation(chatContextPreparationComposition);
+registerRestoredLinkListsReloader(reloadRestoredLinkLists);

@@ -1,4 +1,5 @@
 import { useCallback, useMemo } from "react";
+import { useTranslation } from "react-i18next";
 import type { TrashItemData } from "./types";
 import { dominantSource, getBodySize } from "./displayHelpers";
 import { SceneTrashItem } from "./items/SceneTrashItem";
@@ -81,6 +82,7 @@ export function TrashBinItem({
 }
 
 function TextFragmentTrashItem({ item, registerNode }: Props) {
+  const { t } = useTranslation();
   const ref = useCallback(
     (el: HTMLDivElement | null) => registerNode(item.id, el),
     [item.id, registerNode],
@@ -103,13 +105,14 @@ function TextFragmentTrashItem({ item, registerNode }: Props) {
       title={item.previewText}
     >
       <span className="block overflow-hidden text-ellipsis">
-        {item.previewText}
+        {item.previewText || t("common.untitled")}
       </span>
     </div>
   );
 }
 
 function FallbackTrashItem({ item, registerNode }: Props) {
+  const { t } = useTranslation();
   const ref = useCallback(
     (el: HTMLDivElement | null) => registerNode(item.id, el),
     [item.id, registerNode],
@@ -126,7 +129,7 @@ function FallbackTrashItem({ item, registerNode }: Props) {
       title={item.previewText}
     >
       <span className="block overflow-hidden text-ellipsis whitespace-nowrap">
-        {item.previewText}
+        {item.previewText || t("common.untitled")}
       </span>
     </div>
   );

@@ -685,10 +685,20 @@ fn record_manual_mutation_fields(
     }
 }
 
-/// 型つきの段階再生で、元の前進の取引が概要を送ったかを調べる。
+fn phase_replay_forward_operation(payload: &AgentCodexMutationPayload) -> Option<&'static str> {
+    use NarrativeChangeOrigin::{Redo, Undo};
+    match (payload.origin, payload.operation.as_str()) {
+        (Undo, "phase.create") | (Redo, "phase.delete") => Some("phase.delete"),
+        (Undo, "phase.delete") | (Redo, "phase.create") => Some("phase.create"),
+        (Undo | Redo, "phase.update" | "phase.aggregate") => Some("phase.update"),
+        _ => None,
+    }
+}
+
+/// 型つきの段階再生で、元の前進の取引が指定の項目を送ったかを調べる。
 /// 元の取引の event は、project と前進の event の UID で引き、
 /// `UNIQUE(project_id, canonical_change_event_uid, event_ordinal)` の索引に乗せる。
-const TYPED_PHASE_REPLAY_SUMMARY_SQL: &str = "SELECT 1
+const TYPED_PHASE_REPLAY_PATH_SQL: &str = "SELECT 1
    FROM narrative_change_transactions transaction_row
    JOIN narrative_change_events event_row
      ON event_row.project_id = transaction_row.project_id
@@ -700,8 +710,89 @@ const TYPED_PHASE_REPLAY_SUMMARY_SQL: &str = "SELECT 1
     AND json_extract(event_row.object_key_json, '$.phaseId') = ?3
     AND EXISTS (
         SELECT 1 FROM json_each(event_row.changed_paths_json) path
-         WHERE path.value = '/summaryOverride'
+         WHERE path.value = ?4
     )";
+
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) enum CodexWriteTarget {
+    Entry(String),
+    Phase(String),
+    Detail(String),
+    Relation(String),
+    SceneBody(String),
+    Node(String),
+}
+
+/// 元の行と台帳の対応は変えず、通知先だけを初出順に足す。
+pub(crate) fn append_target_events(
+    conn: &Connection,
+    project_id: &str,
+    session_id: &str,
+    timestamp: i64,
+    targets: &[CodexWriteTarget],
+) -> anyhow::Result<()> {
+    use CodexWriteTarget::*;
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut events = Vec::new();
+    for target in targets {
+        if !seen.insert(target) {
+            continue;
+        }
+        let (domain, op, entity, id) = match target {
+            Entry(id) => ("codex", "entry.update", "codex_entry", id),
+            Phase(id) => ("codex", "phase.update", "phase", id),
+            Detail(id) => ("codex", "detail.value.upsert", "detail", id),
+            Relation(id) => ("codex", "relation.update", "relation", id),
+            SceneBody(id) => ("editor", "scene.content_update", "tree_batch", id),
+            Node(id) => ("tree", "tree.node.patch", "tree_node", id),
+        };
+        events.push(AppendChangeEvent {
+            event_uid: uuid::Uuid::new_v4().to_string(),
+            // 改名の題・概要も canonical_scene_snapshot で場面と確認済み。
+            scene_id: matches!(target, SceneBody(_) | Node(_)).then(|| id.clone()),
+            domain: domain.into(),
+            op_type: op.into(),
+            entity_type: Some(entity.into()),
+            entity_id: Some(id.clone()),
+            payload: match target {
+                SceneBody(_) => r#"{"via":"codexRename"}"#.into(),
+                _ => "{}".into(),
+            },
+            timestamp,
+        });
+    }
+    crate::change_events::append_change_events_in_tx(conn, project_id, session_id, &events)?;
+    Ok(())
+}
+
+fn detail_write_targets(
+    conn: &Connection,
+    payload: &AgentCodexMutationPayload,
+) -> anyhow::Result<Vec<CodexWriteTarget>> {
+    match payload.operation.as_str() {
+        "detail.value.upsert" => Ok(vec![CodexWriteTarget::Entry(required_string(
+            &payload.fields,
+            "entryId",
+        )?)]),
+        "detail.definition.update" | "detail.definition.delete" => {
+            // 定義の作成は一覧の再読だけで足りる。削除前に値の持ち主を拾う。
+            let mut stmt = conn.prepare(
+                "SELECT e.id FROM codex_detail_values v
+                   JOIN codex_entries e ON e.id = v.entry_id
+                  WHERE e.project_id = ?1 AND v.definition_id = ?2 ORDER BY e.id",
+            )?;
+            let definition_id = required_string(&payload.fields, "definitionId")?;
+            let rows = stmt.query_map(params![payload.project_id, definition_id], |row| {
+                Ok(CodexWriteTarget::Entry(row.get(0)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        }
+        _ => Ok(Vec::new()),
+    }
+}
 
 fn run_mutation<F>(
     db: &Database,
@@ -745,14 +836,10 @@ where
                     && payload.undo_journal_id.is_none())),
         "undo/redo origin requires originalTransactionId and undoJournalId"
     );
-    let is_typed_phase_replay = is_replay
-        && matches!(
-            payload.operation.as_str(),
-            "phase.create" | "phase.update" | "phase.delete"
-        );
+    let forward_operation = phase_replay_forward_operation(&payload);
     let event_uid = payload.event_uid.clone();
     let request_id = payload.request_id.clone();
-    if is_typed_phase_replay {
+    if forward_operation.is_some() {
         payload.undo_journal_id = None;
     }
     let payload_hash = canonical_write_payload_fingerprint("agent_codex_mutate", &payload)?;
@@ -772,7 +859,7 @@ where
             if let Some(response) = load_idempotent_response(conn, &idempotency_request)? {
                 return Ok(response);
             }
-            if is_typed_phase_replay {
+            if let Some(expected_op_type) = forward_operation {
                 let original_transaction_id = payload
                     .original_transaction_id
                     .as_deref()
@@ -785,15 +872,6 @@ where
                     "codex",
                     &phase_id,
                 )?;
-                let expected_op_type = match (payload.origin, payload.operation.as_str()) {
-                    (NarrativeChangeOrigin::Undo, "phase.create") => "phase.delete",
-                    (NarrativeChangeOrigin::Undo, "phase.update")
-                    | (NarrativeChangeOrigin::Redo, "phase.update") => "phase.update",
-                    (NarrativeChangeOrigin::Undo, "phase.delete") => "phase.create",
-                    (NarrativeChangeOrigin::Redo, "phase.create") => "phase.create",
-                    (NarrativeChangeOrigin::Redo, "phase.delete") => "phase.delete",
-                    _ => unreachable!("typed phase replay operation was checked"),
-                };
                 let forward_sequence = conn
                     .query_row(
                         "SELECT transaction_row.source_change_event_sequence
@@ -818,21 +896,25 @@ where
                             "typed inverse Change Feed lineage does not match the forward phase operation"
                         )
                     })?;
-                if payload.operation == "phase.update"
-                    && payload.fields.contains_key("summaryOverride")
-                {
-                    let summary_was_changed = conn
-                        .query_row(
-                            TYPED_PHASE_REPLAY_SUMMARY_SQL,
-                            params![original_transaction_id, payload.project_id, phase_id],
-                            |row| row.get::<_, i64>(0),
-                        )
-                        .optional()?
-                        .is_some();
-                    anyhow::ensure!(
-                        summary_was_changed,
-                        "typed inverse Change Feed lineage does not include /summaryOverride"
-                    );
+                if expected_op_type == "phase.update" {
+                    for key in ["summaryOverride", "detailOverrides"] {
+                        if !payload.fields.contains_key(key) {
+                            continue;
+                        }
+                        let path = format!("/{key}");
+                        let changed = conn
+                            .query_row(
+                                TYPED_PHASE_REPLAY_PATH_SQL,
+                                params![original_transaction_id, payload.project_id, phase_id, path],
+                                |row| row.get::<_, i64>(0),
+                            )
+                            .optional()?
+                            .is_some();
+                        anyhow::ensure!(
+                            changed,
+                            "typed inverse Change Feed lineage does not include {path}"
+                        );
+                    }
                 }
                 // 復元より古い再生は、版や行の照合より先に断る。
                 anyhow::ensure!(
@@ -863,6 +945,7 @@ where
             }
             let mut target = codex_feed_target(&payload, operation)?;
             let before = codex_feed_snapshot(conn, &payload, operation)?;
+            let mut targets = detail_write_targets(conn, &payload)?;
             // 詳細定義の削除は、その定義の値を持つ phase の値を cascade で消す。
             // phase の台帳の after は値を含むので、変わった phase の事象を同じ transaction に残す。
             let phase_cascade = if operation == "detail.definition.delete" {
@@ -877,6 +960,10 @@ where
             let (entity_id, version) = mutate(conn, &payload, &event_uid)?;
             let phase_cascade_events =
                 crate::phase_cascade_feed::update_events(conn, phase_cascade, "/detailOverrides")?;
+            for event in &phase_cascade_events {
+                let id = event.object_key["phaseId"].as_str().ok_or_else(|| anyhow::anyhow!("missing cascade phase id"))?;
+                targets.push(CodexWriteTarget::Phase(id.into()));
+            }
             if operation == "detail.value.upsert" {
                 target.object_key = json!({
                     "kind": "codex-detail-value",
@@ -955,6 +1042,7 @@ where
                     .collect(),
                 },
             )?;
+            append_target_events(conn, &payload.project_id, &payload.session_id, timestamp, &targets)?;
             let response = write_result(
                 entity_id,
                 version,
@@ -1201,28 +1289,38 @@ fn phase_patch(
 ) -> anyhow::Result<(String, i64)> {
     let phase_id = required_string(&payload.fields, "phaseId")?;
     let base_version = required_i64(&payload.fields, "baseVersion")?;
-    let current: PhasePatchCurrentRow = conn.query_row(
-        // codex_entries にも version があるので、列は phase で修飾する（無修飾だと
-        // `ambiguous column name: version` で、通常のフェーズの更新が必ず失敗する）。
-        "SELECT phase.entry_id, phase.label, phase.anchor_node_id, phase.summary_override,
+    let current: Option<PhasePatchCurrentRow> = conn
+        .query_row(
+            // codex_entries にも version があるので、列は phase で修飾する（無修飾だと
+            // `ambiguous column name: version` で、通常のフェーズの更新が必ず失敗する）。
+            "SELECT phase.entry_id, phase.label, phase.anchor_node_id, phase.summary_override,
                     phase.content_override, phase.context_mode_override, phase.version
              FROM codex_entry_phases phase
              JOIN codex_entries entry ON entry.id = phase.entry_id
               AND entry.project_id = ?2
              WHERE phase.id = ?1",
-        params![phase_id, payload.project_id],
-        |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-            ))
-        },
-    )?;
+            params![phase_id, payload.project_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some(current) = current else {
+        let is_replay = matches!(
+            payload.origin,
+            NarrativeChangeOrigin::Undo | NarrativeChangeOrigin::Redo
+        );
+        anyhow::ensure!(!is_replay, "phase version conflict");
+        return Err(rusqlite::Error::QueryReturnedNoRows.into());
+    };
     anyhow::ensure!(current.6 == base_version, "phase version conflict");
     let label = if payload.fields.contains_key("label") {
         optional_string(&payload.fields, "label")?.unwrap_or_default()
@@ -2070,8 +2168,8 @@ mod tests {
             .to_string()
     }
 
-    /// 段階の (id, 版, 概要) の一覧と、変更の記録・冪等の行の数。
-    type PhaseReplayState = (Vec<(String, i64, Option<String>)>, Vec<i64>);
+    /// 段階の (id, 版, 概要) の一覧と、再生に関わる各表の全行。
+    type PhaseReplayState = (Vec<(String, i64, Option<String>)>, Vec<Vec<Vec<SqlValue>>>);
 
     /// 拒否の前後で比べる状態を読む。
     fn phase_replay_state(db: &Database) -> PhaseReplayState {
@@ -2082,20 +2180,30 @@ mod tests {
             let phases = statement
                 .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let counts = [
+            let tables = [
+                "codex_entry_phases",
+                "codex_phase_detail_overrides",
+                "codex_detail_definitions",
+                "codex_detail_values",
+                "narrative_field_authority",
                 "change_events",
                 "narrative_change_transactions",
                 "narrative_change_events",
+                "narrative_change_object_heads",
+                "narrative_change_cursors",
+                "narrative_change_sets",
                 "idempotency_requests",
             ]
             .into_iter()
             .map(|table| {
-                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                    row.get(0)
-                })
+                let mut stmt = conn.prepare(&format!("SELECT * FROM {table} ORDER BY 1, 2, 3"))?;
+                let rows = stmt.query_map([], |row| {
+                    (0..row.as_ref().column_count()).map(|i| row.get(i)).collect()
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
             })
-            .collect::<rusqlite::Result<Vec<i64>>>()?;
-            Ok((phases, counts))
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((phases, tables))
         })
         .expect("read replay state")
     }
@@ -2105,7 +2213,14 @@ mod tests {
         operation: &str,
         origin: NarrativeChangeOrigin,
     ) -> (Database, AgentCodexMutationPayload) {
-        let db = test_db();
+        prepare_phase_replay(test_db(), operation, origin)
+    }
+
+    fn prepare_phase_replay(
+        db: Database,
+        operation: &str,
+        origin: NarrativeChangeOrigin,
+    ) -> (Database, AgentCodexMutationPayload) {
         let create = json!({
             "phaseId": "phase-route", "entryId": "e1", "label": "Start",
             "summaryOverride": "Before", "detailOverrides": [],
@@ -2157,6 +2272,21 @@ mod tests {
                 );
                 (root, update(2, "After"))
             }
+            ("phase.aggregate", _) => {
+                let before = json!({"phaseId": "phase-route", "baseVersion": 1, "detailOverrides": []});
+                let mut after = json!({
+                    "phaseId": "phase-route", "baseVersion": 0,
+                    "detailOverrides": [{"definitionId": "d1", "value": "After"}],
+                });
+                let root = forward(operation, &after);
+                if origin == NarrativeChangeOrigin::Undo {
+                    (root, before)
+                } else {
+                    history(operation, NarrativeChangeOrigin::Undo, &before, &root);
+                    after["baseVersion"] = json!(2);
+                    (root, after)
+                }
+            }
             ("phase.delete", NarrativeChangeOrigin::Undo) => (created, delete.clone()),
             ("phase.delete", NarrativeChangeOrigin::Redo) => {
                 let root = forward("phase.delete", &delete);
@@ -2175,6 +2305,365 @@ mod tests {
         };
         let payload = typed_replay(mutation("p1", operation, fields), origin, &root);
         (db, payload)
+    }
+
+    fn forward_id(db: &Database, project: &str, operation: &str, fields: Value) -> String {
+        transaction_id(&screen_write(db, mutation(project, operation, fields)).expect(operation))
+    }
+
+    fn detail_patch(version: i64, details: &Value) -> Value {
+        json!({"phaseId": "phase", "baseVersion": version, "detailOverrides": details})
+    }
+
+    #[test]
+    fn phase_aggregate_round_trip_preserves_raw_values_and_forward_ownership() -> anyhow::Result<()>
+    {
+        use NarrativeChangeOrigin::{Redo, Undo};
+        for initial in [
+            None,
+            Some(Value::Null),
+            Some(json!("")),
+            Some(json!("  元\r\n")),
+        ] {
+            let db = test_db();
+            forward_id(
+                &db,
+                "p1",
+                "detail.definition.create",
+                json!({
+                    "definitionId": "kept", "typeSlug": "person", "name": "Kept",
+                }),
+            );
+            let details = |value: Option<Value>| {
+                let mut rows = Vec::new();
+                if let Some(value) = value {
+                    rows.push(json!({"definitionId": "d1", "value": value}));
+                }
+                rows.push(json!({"definitionId": "kept", "value": "  二\n"}));
+                Value::Array(rows)
+            };
+            let before = details(initial);
+            let after = details(Some(json!("  変更\r\n")));
+            forward_id(
+                &db,
+                "p1",
+                "phase.create",
+                json!({
+                    "phaseId": "phase", "entryId": "e1", "label": " 名前 ",
+                    "summaryOverride": " 概要\r\n", "contentOverride": " 本文\n", "detailOverrides": before,
+                }),
+            );
+            let check = |version: i64, expected: &Value| {
+                db.with_conn(|conn| {
+                    let phase = crate::narrative_extraction::collect_phase_snapshot(conn, "phase")?;
+                    assert_eq!(phase["version"], version);
+                    assert_eq!(&phase["detailOverrides"], expected);
+                    assert_eq!(phase["summaryOverride"], " 概要\r\n");
+                    assert_eq!(phase["contentOverride"], " 本文\n");
+                    assert_eq!(phase["label"], " 名前 ");
+                    Ok(())
+                })
+            };
+            check(0, &before)?;
+            let root = forward_id(&db, "p1", "phase.aggregate", detail_patch(0, &after));
+            check(1, &after)?;
+            let authority = || {
+                db.with_conn(|conn| {
+                    let mut stmt = conn.prepare(
+                        "SELECT field_path, owner_kind, version, updated_at
+                           FROM narrative_field_authority
+                          WHERE project_id = 'p1' AND entity_kind = 'codex-phase'
+                            AND entity_id = 'phase' ORDER BY field_path",
+                    )?;
+                    let rows = stmt.query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, String>(3)?,
+                        ))
+                    })?;
+                    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+                })
+            };
+            let human = authority()?;
+            assert!(human
+                .iter()
+                .any(|(path, owner, version, _)| path == "/detailOverrides"
+                    && owner == "human"
+                    && *version == 1));
+            for (origin, base, expected) in [
+                (Undo, 1, &before),
+                (Redo, 2, &after),
+                (Undo, 3, &before),
+                (Redo, 4, &after),
+            ] {
+                let patch = mutation("p1", "phase.aggregate", detail_patch(base, expected));
+                let response = history_write(&db, typed_replay(patch, origin, &root))?;
+                assert_eq!(response["version"], base + 1);
+                check(base + 1, expected)?;
+                assert_eq!(authority()?, human);
+                db.with_conn(|conn| {
+                    let recorded: bool = conn.query_row(
+                        "SELECT origin = ?2 AND cause_kind = ?2 AND original_transaction_id = ?3
+                                AND undo_journal_id IS NULL
+                           FROM narrative_change_transactions WHERE id = ?1",
+                        params![transaction_id(&response), origin.as_str(), root],
+                        |row| row.get(0),
+                    )?;
+                    assert!(recorded);
+                    Ok(())
+                })?;
+            }
+            forward_id(&db, "p1", "phase.aggregate", detail_patch(5, &before));
+            check(6, &before)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn phase_aggregate_requires_the_same_forward_phase_update() {
+        use NarrativeChangeOrigin::{Redo, Undo};
+        let db = test_db();
+        let write = |op, fields| forward_id(&db, "p1", op, fields);
+        let create = json!({"phaseId": "phase", "entryId": "e1", "label": "Start"});
+        let delete = json!({"phaseId": "phase", "expectedVersion": 1});
+        let details = json!([{"definitionId": "d1", "value": "After"}]);
+        forward_id(
+            &db,
+            "p2",
+            "phase.create",
+            json!({"phaseId": "phase", "entryId": "e2"}),
+        );
+        let foreign = forward_id(&db, "p2", "phase.aggregate", detail_patch(0, &json!([])));
+        forward_id(&db, "p2", "phase.delete", delete.clone());
+        write("phase.create", json!({"phaseId": "other", "entryId": "e1"}));
+        let other = write(
+            "phase.aggregate",
+            json!({
+                "phaseId": "other", "baseVersion": 0, "detailOverrides": details,
+            }),
+        );
+        // 項目側も同じ ID にし、段階に変更を生じる定義の削除も含める。
+        write(
+            "detail.definition.create",
+            json!({
+                "definitionId": "phase", "typeSlug": "person", "name": "Temporary",
+            }),
+        );
+        let value = write(
+            "detail.value.upsert",
+            json!({
+                "valueId": "phase", "entryId": "e1", "definitionId": "d1", "value": "Text",
+            }),
+        );
+        write("phase.create", create.clone());
+        write(
+            "phase.aggregate",
+            detail_patch(0, &json!([{"definitionId": "phase", "value": "X"}])),
+        );
+        let definition = write("detail.definition.delete", json!({"definitionId": "phase"}));
+        let deleted = write("phase.delete", delete);
+        let created = write("phase.create", create);
+        let label = write(
+            "phase.update",
+            json!({"phaseId": "phase", "baseVersion": 0, "label": "New"}),
+        );
+        let summary = write(
+            "phase.update",
+            json!({"phaseId": "phase", "baseVersion": 1, "summaryOverride": "S"}),
+        );
+        let root = write("phase.aggregate", detail_patch(2, &details));
+        let undo = history_write(
+            &db,
+            typed_replay(
+                mutation("p1", "phase.update", detail_patch(3, &json!([]))),
+                Undo,
+                &root,
+            ),
+        )
+        .expect("undo");
+        let undo_id = transaction_id(&undo);
+        let missing = uuid::Uuid::new_v4().to_string();
+        let entity_error =
+            "typed inverse Change Feed lineage does not identify the same project entity";
+        let operation_error =
+            "typed inverse Change Feed lineage does not match the forward phase operation";
+        let path_error = "typed inverse Change Feed lineage does not include /detailOverrides";
+        for (origin, base, target) in [(Redo, 4, details), (Undo, 5, json!([]))] {
+            let control = typed_replay(
+                mutation("p1", "phase.aggregate", detail_patch(base, &target)),
+                origin,
+                &root,
+            );
+            let before = phase_replay_state(&db);
+            for (id, error) in [
+                (&other, entity_error),
+                (&foreign, entity_error),
+                (&label, path_error),
+                (&summary, path_error),
+                (&created, operation_error),
+                (&deleted, operation_error),
+                (&undo_id, entity_error),
+                (&value, operation_error),
+                (&definition, operation_error),
+                (&missing, entity_error),
+            ] {
+                let mut replay = control.clone();
+                replay.original_transaction_id = Some(id.clone());
+                assert_eq!(replay_outcome(&db, replay), error, "{id} {origin:?}");
+                assert_eq!(phase_replay_state(&db), before);
+            }
+            history_write(&db, control).expect("matching forward transaction");
+        }
+    }
+
+    #[test]
+    fn phase_aggregate_and_update_check_each_submitted_key() {
+        let db = test_db();
+        let write = |op, fields| forward_id(&db, "p1", op, fields);
+        write("phase.create", json!({"phaseId": "phase", "entryId": "e1"}));
+        let label = write(
+            "phase.update",
+            json!({"phaseId": "phase", "baseVersion": 0, "label": "Name"}),
+        );
+        let details = write("phase.aggregate", detail_patch(1, &json!([])));
+        let mut both = detail_patch(2, &json!([{"definitionId": "d1", "value": "Text"}]));
+        both["summaryOverride"] = json!("S");
+        let root = write("phase.aggregate", both);
+        for (origin, start) in [
+            (NarrativeChangeOrigin::Undo, 3),
+            (NarrativeChangeOrigin::Redo, 5),
+        ] {
+            for (operation, version, wrong, key) in [
+                ("phase.update", start, &label, "detailOverrides"),
+                ("phase.aggregate", start + 1, &details, "summaryOverride"),
+            ] {
+                let mut fields = detail_patch(version, &json!([]));
+                if key == "summaryOverride" {
+                    fields[key] = Value::Null;
+                }
+                let mut replay = typed_replay(mutation("p1", operation, fields), origin, wrong);
+                let before = phase_replay_state(&db);
+                assert_eq!(
+                    replay_outcome(&db, replay.clone()),
+                    format!("typed inverse Change Feed lineage does not include /{key}")
+                );
+                assert_eq!(phase_replay_state(&db), before);
+                replay.original_transaction_id = Some(root.clone());
+                history_write(&db, replay).expect("both keys were sent");
+            }
+        }
+    }
+
+    fn assert_replay_conflicts_after_phase_delete(after_restore: bool) {
+        use NarrativeChangeOrigin::{Redo, Undo};
+        for operation in ["phase.update", "phase.aggregate"] {
+            for origin in [Undo, Redo] {
+                let db = if after_restore {
+                    let db = phase_db_for_restore();
+                    restore_another_entry(&db);
+                    db
+                } else {
+                    test_db()
+                };
+                let (db, mut replay) = prepare_phase_replay(db, operation, origin);
+                let version = replay.fields["baseVersion"]
+                    .as_i64()
+                    .expect("phase version");
+                forward_id(
+                    &db,
+                    "p1",
+                    "phase.delete",
+                    json!({"phaseId": "phase-route", "expectedVersion": version}),
+                );
+                let before = phase_replay_state(&db);
+                assert!(before.0.is_empty());
+                for base in [version, -1] {
+                    replay.fields.insert("baseVersion".into(), json!(base));
+                    let outcome = replay_outcome(&db, replay.clone());
+                    assert_eq!(phase_replay_state(&db), before);
+                    assert_eq!(
+                        outcome, "phase version conflict",
+                        "{operation} {origin:?} {base}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn phase_replay_conflicts_after_human_delete() {
+        assert_replay_conflicts_after_phase_delete(false);
+    }
+
+    #[test]
+    fn phase_replay_conflicts_after_human_delete_when_restore_precedes_edit() {
+        assert_replay_conflicts_after_phase_delete(true);
+    }
+
+    #[test]
+    fn human_phase_patches_distinguish_missing_row_version_and_definition() {
+        let db = test_db();
+        let check = |base, expected| {
+            let before = phase_replay_state(&db);
+            for operation in ["phase.update", "phase.aggregate"] {
+                let fields =
+                    detail_patch(base, &json!([{"definitionId": "missing", "value": "v"}]));
+                let error =
+                    screen_write(&db, mutation("p1", operation, fields)).expect_err(operation);
+                assert_eq!(error.to_string(), expected, "{operation}");
+                assert_eq!(phase_replay_state(&db), before);
+            }
+        };
+        check(0, "Query returned no rows");
+        forward_id(
+            &db,
+            "p1",
+            "phase.create",
+            json!({"phaseId": "phase", "entryId": "e1"}),
+        );
+        check(-1, "phase version conflict");
+        check(0, "detail definition 'missing' is not in project 'p1'");
+    }
+
+    #[test]
+    fn phase_aggregate_replay_checks_version_and_retries_by_value() {
+        for origin in [NarrativeChangeOrigin::Undo, NarrativeChangeOrigin::Redo] {
+            let (db, mut replay) = phase_replay_on_valid_state("phase.aggregate", origin);
+            let version = replay.fields["baseVersion"].as_i64().expect("version");
+            forward_id(
+                &db,
+                "p1",
+                "phase.update",
+                json!({
+                    "phaseId": "phase-route", "baseVersion": version, "label": "Another edit",
+                }),
+            );
+            let before = phase_replay_state(&db);
+            assert_eq!(
+                replay_outcome(&db, replay.clone()),
+                "phase version conflict"
+            );
+            assert_eq!(phase_replay_state(&db), before);
+            replay
+                .fields
+                .insert("baseVersion".into(), json!(version + 1));
+            let first = history_write(&db, replay.clone()).expect("current version");
+            let applied = phase_replay_state(&db);
+            replay.undo_journal_id = Some(uuid::Uuid::new_v4().to_string());
+            assert_eq!(history_write(&db, replay.clone()).expect("retry"), first);
+            assert_eq!(phase_replay_state(&db), applied);
+            replay.fields.insert(
+                "detailOverrides".into(),
+                json!([{"definitionId": "d1", "value": "Different"}]),
+            );
+            assert_eq!(
+                replay_outcome(&db, replay),
+                "CODEX_MUTATION_REQUEST_CONFLICT: request id reused with different payload"
+            );
+            assert_eq!(phase_replay_state(&db), applied);
+        }
     }
 
     #[test]
@@ -2592,12 +3081,12 @@ mod tests {
 
     #[test]
     fn non_typed_replays_keep_the_existing_lineage_check() {
-        let db = test_db();
+        let (db, control) = phase_replay_on_valid_state("phase.update", NarrativeChangeOrigin::Undo);
+        let root = control.original_transaction_id.as_deref().expect("forward");
+        let before = phase_replay_state(&db);
         for (operation, fields) in [
-            (
-                "phase.aggregate",
-                json!({"phaseId": "phase-none", "baseVersion": 0, "label": "X"}),
-            ),
+            ("tag.delete", json!({"tagId": "tag-none"})),
+            ("type.delete", json!({"typeId": "type-none"})),
             ("relation.delete", json!({"relationId": "relation-none"})),
             (
                 "detail.definition.update",
@@ -2605,24 +3094,26 @@ mod tests {
             ),
         ] {
             for origin in [NarrativeChangeOrigin::Undo, NarrativeChangeOrigin::Redo] {
-                let replay = typed_replay(
-                    mutation("p1", operation, fields.clone()),
-                    origin,
-                    "absent-forward",
+                let replay = typed_replay(mutation("p1", operation, fields.clone()), origin, root);
+                assert_eq!(
+                    replay_outcome(&db, replay),
+                    "Change Feed replay lineage is not in the active project",
+                    "{operation} {origin:?}"
                 );
-                let error = agent_codex_mutate_impl(&db, replay)
-                    .expect_err("untyped replay uses journal validation");
-                assert!(
-                    error.to_string().contains("Change Feed replay lineage"),
-                    "{operation}: {error}"
-                );
+                assert_eq!(phase_replay_state(&db), before);
             }
         }
+        history_write(&db, control).expect("phase replay");
     }
 
     #[test]
     fn agent_renderer_routes_reject_phase_replay_payloads() {
-        for operation in ["phase.create", "phase.update", "phase.delete"] {
+        for operation in [
+            "phase.create",
+            "phase.update",
+            "phase.aggregate",
+            "phase.delete",
+        ] {
             for origin in [NarrativeChangeOrigin::Undo, NarrativeChangeOrigin::Redo] {
                 let (db, payload) = phase_replay_on_valid_state(operation, origin);
                 let before = phase_replay_state(&db);
@@ -3071,14 +3562,7 @@ mod tests {
         history_write(&db, other).expect("the named transaction is a valid lineage");
     }
 
-    #[test]
-    fn typed_phase_replay_rejects_changes_older_than_a_restore() {
-        use crate::narrative_extraction::change_feed::restore_fixture_tests::restore_marker_count;
-        use crate::project_snapshots::{
-            apply_project_snapshot_restore, build_canonical_restore_plan, create_project_snapshot,
-            ApplyProjectSnapshotRestorePayload, CreateProjectSnapshotPayload, RestoreScope,
-        };
-
+    fn phase_db_for_restore() -> Database {
         let db = test_db();
         db.with_conn(|conn| {
             crate::narrative_extraction::create_epoch_in_tx(conn, "p1", "manual-rebuild", None)?;
@@ -3091,6 +3575,78 @@ mod tests {
             Ok(())
         })
         .expect("prepare restore");
+        db
+    }
+
+    fn restore_another_entry(db: &Database) {
+        use crate::narrative_extraction::change_feed::restore_fixture_tests::restore_marker_count;
+        use crate::project_snapshots::{
+            apply_project_snapshot_restore, build_canonical_restore_plan, create_project_snapshot,
+            ApplyProjectSnapshotRestorePayload, CreateProjectSnapshotPayload, RestoreScope,
+        };
+
+        let count = || {
+            db.with_conn(|conn| Ok(restore_marker_count(conn, "p1")?))
+                .expect("markers")
+        };
+        let before = count();
+        let codex_rows = db
+            .execute(
+                "SELECT 'saved' AS snapshot_id, id AS entry_id, type, name, parent_id, aliases,
+                        excluded_aliases, summary, icon, context_mode, children_budget, notes,
+                        NULL AS body_version_id, created_at, updated_at
+                   FROM codex_entries WHERE project_id = 'p1'",
+                &[],
+                "all",
+            )
+            .expect("capture codex rows");
+        create_project_snapshot(
+            db,
+            CreateProjectSnapshotPayload {
+                project_id: "p1".into(),
+                snapshot_id: "saved".into(),
+                name: "saved".into(),
+                description: None,
+                created_at: "2026-08-23T00:00:00Z".into(),
+                tree_rows: vec![],
+                codex_rows,
+                snippet_rows: vec![],
+                version_ids: vec![],
+            },
+        )
+        .expect("create snapshot");
+        // 段階は変えず、別の項目だけを変えてから戻す。
+        db.execute(
+            "UPDATE codex_entries SET name = 'Renamed' WHERE id = 'e3'",
+            &[],
+            "run",
+        )
+        .expect("change another entry");
+        let inserts = db
+            .with_conn(|conn| {
+                let scopes = std::collections::HashSet::from([RestoreScope::Codex]);
+                Ok(build_canonical_restore_plan(conn, "p1", "saved", &scopes)?.inserts)
+            })
+            .expect("restore plan");
+        let restored = apply_project_snapshot_restore(
+            db,
+            ApplyProjectSnapshotRestorePayload {
+                project_id: "p1".into(),
+                snapshot_id: "saved".into(),
+                session_id: "session".into(),
+                request_id: "restore".into(),
+                scopes: vec![RestoreScope::Codex],
+                inserts,
+            },
+        )
+        .expect("restore");
+        assert!(!restored.no_op);
+        assert_eq!(count(), before + 1);
+    }
+
+    #[test]
+    fn typed_phase_replay_rejects_changes_older_than_a_restore() {
+        let db = phase_db_for_restore();
         let create = json!({
             "phaseId": "phase-stale", "entryId": "e1", "label": "Start",
             "summaryOverride": "V0", "detailOverrides": [],
@@ -3121,63 +3677,7 @@ mod tests {
             &second_root,
         )
         .expect("undo before the restore");
-
-        let codex_rows = db
-            .execute(
-                "SELECT 'saved' AS snapshot_id, id AS entry_id, type, name, parent_id, aliases,
-                        excluded_aliases, summary, icon, context_mode, children_budget, notes,
-                        NULL AS body_version_id, created_at, updated_at
-                   FROM codex_entries WHERE project_id = 'p1'",
-                &[],
-                "all",
-            )
-            .expect("capture codex rows");
-        create_project_snapshot(
-            &db,
-            CreateProjectSnapshotPayload {
-                project_id: "p1".into(),
-                snapshot_id: "saved".into(),
-                name: "saved".into(),
-                description: None,
-                created_at: "2026-08-23T00:00:00Z".into(),
-                tree_rows: vec![],
-                codex_rows,
-                snippet_rows: vec![],
-                version_ids: vec![],
-            },
-        )
-        .expect("create snapshot");
-        // 段階は変えず、別の項目だけを変えてから戻す。
-        db.execute(
-            "UPDATE codex_entries SET name = 'Renamed' WHERE id = 'e3'",
-            &[],
-            "run",
-        )
-        .expect("change another entry");
-        let inserts = db
-            .with_conn(|conn| {
-                let scopes = std::collections::HashSet::from([RestoreScope::Codex]);
-                Ok(build_canonical_restore_plan(conn, "p1", "saved", &scopes)?.inserts)
-            })
-            .expect("restore plan");
-        let restored = apply_project_snapshot_restore(
-            &db,
-            ApplyProjectSnapshotRestorePayload {
-                project_id: "p1".into(),
-                snapshot_id: "saved".into(),
-                session_id: "session".into(),
-                request_id: "restore".into(),
-                scopes: vec![RestoreScope::Codex],
-                inserts,
-            },
-        )
-        .expect("restore");
-        assert!(!restored.no_op);
-        db.with_conn(|conn| {
-            assert_eq!(restore_marker_count(conn, "p1")?, 1);
-            Ok(())
-        })
-        .expect("restore marker");
+        restore_another_entry(&db);
 
         let before = phase_replay_state(&db);
         assert_eq!(
@@ -3284,12 +3784,13 @@ mod tests {
         // 行が多くても、元の取引の event は UNIQUE の索引で引く。
         db.with_conn(|conn| {
             let mut statement = conn.prepare(&format!(
-                "EXPLAIN QUERY PLAN {TYPED_PHASE_REPLAY_SUMMARY_SQL}"
+                "EXPLAIN QUERY PLAN {TYPED_PHASE_REPLAY_PATH_SQL}"
             ))?;
             let plan = statement
-                .query_map(params![summary_root, "p1", "phase-bulk"], |row| {
-                    row.get::<_, String>(3)
-                })?
+                .query_map(
+                    params![summary_root, "p1", "phase-bulk", "/summaryOverride"],
+                    |row| row.get::<_, String>(3),
+                )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             assert!(
                 plan.iter().any(|line| line.starts_with("SEARCH event_row ")
@@ -4553,6 +5054,136 @@ mod tests {
         );
     }
 
+    fn detail_notifications(db: &Database) -> Vec<String> {
+        db.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT op_type || ':' || entity_type || ':' || entity_id, payload
+                   FROM change_events WHERE domain = 'codex' AND session_id = 'session'
+                    AND (entity_type = 'codex_entry' OR op_type = 'phase.update')
+                  ORDER BY sequence",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                assert_eq!(row.get::<_, String>(1)?, "{}");
+                row.get(0)
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .expect("read detail notifications")
+    }
+
+    #[test]
+    fn detail_definition_create_needs_no_entry_notifications() {
+        let db = test_db();
+        agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "detail.definition.create",
+                json!({"definitionId":"d3", "typeSlug":"person", "name":"Private"}),
+            ),
+        )
+        .expect("create definition");
+        assert!(detail_notifications(&db).is_empty());
+    }
+
+    #[test]
+    fn detail_definition_notifies_only_value_owners_and_cascaded_phases() {
+        let db = test_db();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO codex_types (id, project_id, slug, label) VALUES ('t3', 'p1', 'place', 'Place');
+                 INSERT INTO codex_entries (id, project_id, type, name)
+                   VALUES ('e3', 'p1', 'person', 'Three'), ('e4', 'p1', 'place', 'Four');",
+            )?;
+            Ok(())
+        })
+        .expect("seed entries");
+        for id in ["b", "a"] {
+            create_phase(
+                &db,
+                id,
+                json!({"detailOverrides":[{"definitionId":"d1", "value":"Private"}]}),
+            );
+        }
+        create_phase(&db, "untouched", json!({}));
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO codex_detail_values (id, entry_id, definition_id, value)
+                   VALUES ('v1', 'e1', 'd1', 'Private'), ('v4', 'e4', 'd1', 'Private');",
+            )?;
+            Ok(())
+        })
+        .expect("seed values");
+        agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "detail.definition.update",
+                json!({"definitionId":"d1", "baseVersion":0, "name":"Changed"}),
+            ),
+        )
+        .expect("update definition");
+        let updated = detail_notifications(&db);
+        agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "detail.definition.delete",
+                json!({"definitionId":"d1"}),
+            ),
+        )
+        .expect("delete definition");
+        let all = detail_notifications(&db);
+        assert_eq!(
+            &all[updated.len()..],
+            [
+                "entry.update:codex_entry:e1",
+                "entry.update:codex_entry:e4",
+                "phase.update:phase:a",
+                "phase.update:phase:b",
+            ]
+        );
+        assert_eq!(updated, &all[updated.len()..updated.len() + 2]);
+    }
+
+    #[test]
+    fn detail_notification_failure_rolls_back_value_and_both_feeds() {
+        let db = test_db();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_detail_notification BEFORE INSERT ON change_events
+                   WHEN NEW.entity_type = 'codex_entry'
+                   BEGIN SELECT RAISE(ABORT, 'notification failed'); END;",
+            )?;
+            Ok(())
+        })
+        .expect("install trigger");
+        let input = mutation(
+            "p1",
+            "detail.value.upsert",
+            json!({"entryId":"e1", "definitionId":"d1", "value":"Private"}),
+        );
+        let error =
+            agent_codex_mutate_impl(&db, input).expect_err("notification must abort the write");
+        assert!(error.to_string().contains("notification failed"));
+        db.with_conn(|conn| {
+            for table in [
+                "codex_detail_values",
+                "change_events",
+                "narrative_change_transactions",
+                "idempotency_requests",
+            ] {
+                let count: i64 =
+                    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                        row.get(0)
+                    })?;
+                assert_eq!(count, 0, "{table}");
+            }
+            Ok(())
+        })
+        .expect("verify rollback");
+    }
+
     #[test]
     fn detail_value_feed_targets_the_project_scoped_entry_root() {
         let db = test_db();
@@ -4568,7 +5199,10 @@ mod tests {
         );
         input.request_id = "detail-value-request".to_string();
 
-        agent_codex_mutate_impl(&db, input).expect("upsert tracked detail value");
+        let result =
+            agent_codex_mutate_impl(&db, input.clone()).expect("upsert tracked detail value");
+        assert_eq!(agent_codex_mutate_impl(&db, input).expect("retry"), result);
+        assert_eq!(detail_notifications(&db), ["entry.update:codex_entry:e1"]);
 
         db.with_conn(|conn| {
             let row: (String, String, String, String, Option<i64>, Option<i64>) = conn.query_row(
@@ -4607,5 +5241,20 @@ mod tests {
             Ok(())
         })
         .expect("inspect detail value feed");
+        agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "detail.value.upsert",
+                json!({
+                    "entryId":"e1", "definitionId":"d1", "baseVersion":1, "value":"Changed"
+                }),
+            ),
+        )
+        .expect("update existing detail value");
+        assert_eq!(
+            detail_notifications(&db),
+            ["entry.update:codex_entry:e1"; 2]
+        );
     }
 }

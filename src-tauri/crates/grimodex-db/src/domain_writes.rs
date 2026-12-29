@@ -14,10 +14,11 @@ use crate::agent_writes::{
     canonical_payload_with_derived_authority_context, record_agent_field_authority_for_entity,
     validate_agent_field_authority_for_entity, validate_renderer_authority_context,
     validate_renderer_authority_context_for_routes, AgentFieldAccess,
-    RendererCanonicalWriteContext, RendererMutationProvenance,
+    RendererCanonicalWriteContext, RendererDeleteWire, RendererMutationProvenance,
 };
 use crate::change_events::AppendChangeEvent;
 use crate::codex_fts::flush_codex_fts_before_commit;
+use crate::codex_writes::{append_target_events, CodexWriteTarget};
 use crate::idempotency::{
     canonical_write_payload_fingerprint, insert_idempotent_response, load_idempotent_response,
     payload_fingerprint, IdempotencyRequest,
@@ -836,6 +837,7 @@ fn codex_rename_body_snapshot_targets(
 struct CodexRenameApplyOutcome {
     versions: Vec<Value>,
     feed_events: Vec<NarrativeChangeEventInput>,
+    targets: Vec<CodexWriteTarget>,
 }
 
 fn apply_codex_rename_updates_in_tx(
@@ -845,6 +847,7 @@ fn apply_codex_rename_updates_in_tx(
     session_id: &str,
     updates: &[CodexRenameUndoUpdate],
 ) -> anyhow::Result<CodexRenameApplyOutcome> {
+    let mut targets = Vec::new();
     let mut versions = vec![Value::Null; updates.len()];
     let mut feed_events = Vec::with_capacity(updates.len());
     let mut ordered_indices = (0..updates.len()).collect::<Vec<_>>();
@@ -1024,6 +1027,7 @@ fn apply_codex_rename_updates_in_tx(
         }
         match update.kind.as_str() {
             "scene-body" => {
+                targets.push(CodexWriteTarget::SceneBody(update.ref_id.clone()));
                 crate::narrative_extraction::record_human_field_write(
                     conn,
                     project_id,
@@ -1044,27 +1048,24 @@ fn apply_codex_rename_updates_in_tx(
                     session_id,
                 )?;
             }
-            "node-title" => {
+            "node-title" | "node-synopsis" => {
+                targets.push(CodexWriteTarget::Node(update.ref_id.clone()));
+                let path = if update.kind == "node-title" {
+                    "/title"
+                } else {
+                    "/synopsis"
+                };
                 crate::narrative_extraction::record_human_field_write(
                     conn,
                     project_id,
                     "scene",
                     &update.ref_id,
-                    &["/title"],
-                    updated_at,
-                )?;
-            }
-            "node-synopsis" => {
-                crate::narrative_extraction::record_human_field_write(
-                    conn,
-                    project_id,
-                    "scene",
-                    &update.ref_id,
-                    &["/synopsis"],
+                    &[path],
                     updated_at,
                 )?;
             }
             "codex-summary" | "codex-content" | "codex-notes" => {
+                targets.push(CodexWriteTarget::Entry(update.ref_id.clone()));
                 let field_path = match update.kind.as_str() {
                     "codex-summary" => "/summary",
                     "codex-content" => "/content",
@@ -1085,6 +1086,11 @@ fn apply_codex_rename_updates_in_tx(
                     .detail_definition_id
                     .as_deref()
                     .ok_or_else(|| anyhow::anyhow!("codex detail definition id is required"))?;
+                let value_id = object_key["valueId"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("missing rename detail value id"))?;
+                targets.push(CodexWriteTarget::Detail(value_id.into()));
+                targets.push(CodexWriteTarget::Entry(update.ref_id.clone()));
                 let field_path = format!("/details/{}", json_pointer_segment(definition_id));
                 crate::narrative_extraction::record_human_field_write(
                     conn,
@@ -1096,6 +1102,7 @@ fn apply_codex_rename_updates_in_tx(
                 )?;
             }
             "codex-relation-label" => {
+                targets.push(CodexWriteTarget::Relation(update.ref_id.clone()));
                 crate::narrative_extraction::record_human_field_write(
                     conn,
                     project_id,
@@ -1140,6 +1147,7 @@ fn apply_codex_rename_updates_in_tx(
     Ok(CodexRenameApplyOutcome {
         versions,
         feed_events,
+        targets,
     })
 }
 
@@ -1176,6 +1184,7 @@ pub fn undo_codex_rename(db: &Database, payload: CodexRenameUndoPayload) -> anyh
         let CodexRenameApplyOutcome {
             versions,
             feed_events,
+            targets,
         } = apply_codex_rename_updates_in_tx(
             &tx,
             &payload.project_id,
@@ -1223,6 +1232,7 @@ pub fn undo_codex_rename(db: &Database, payload: CodexRenameUndoPayload) -> anyh
                 events: feed_events,
             },
         )?;
+        // 本文の写しは元の行が末尾のうちに保存する。
         crate::timelapse::append_timelapse_body_snapshots_in_tx(
             &tx,
             &payload.project_id,
@@ -1230,6 +1240,7 @@ pub fn undo_codex_rename(db: &Database, payload: CodexRenameUndoPayload) -> anyh
             timestamp,
             &codex_rename_body_snapshot_targets(&payload.updates),
         )?;
+        append_target_events(&tx, &payload.project_id, session_id, timestamp, &targets)?;
         let response = json!({
             "versions": versions,
             "changeEventUid": payload.event_uid,
@@ -1335,6 +1346,7 @@ pub fn apply_codex_rename(
             let CodexRenameApplyOutcome {
                 versions,
                 feed_events,
+                mut targets,
             } = apply_codex_rename_updates_in_tx(
                 conn,
                 &payload.project_id,
@@ -1417,6 +1429,11 @@ pub fn apply_codex_rename(
                 payload.timestamp,
                 &codex_rename_body_snapshot_targets(&payload.updates),
             )?;
+            // 改名元の項目は codex.renamePropagate の行で既に通知している。
+            targets.retain(|target| {
+                !matches!(target, CodexWriteTarget::Entry(id) if id == &payload.entry_id)
+            });
+            append_target_events(conn, &payload.project_id, &payload.session_id, payload.timestamp, &targets)?;
             let response = json!({
                 "entityId": payload.entry_id,
                 "version": versions.last().and_then(|item| item.get("version")).and_then(Value::as_i64).unwrap_or(0),
@@ -2976,6 +2993,8 @@ pub struct TreeNodeCreateWire {
     pub payload: TreeNodeCreatePayload,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_state: Option<TreeNodeRestoreState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_receipt_id: Option<String>,
     /// A scan import's write into its own unpublished project (see
     /// `scan_staging_authority`). Not serialized when false, so the request
     /// fingerprint of every other create is unchanged.
@@ -3056,7 +3075,7 @@ impl TreeNodeRestoreState {
     /// Undo half way through a subtree. This is narrower than `tree_node_patch`
     /// (which also takes any string as a granularity), so it widens nothing.
     /// Nothing here looks at another row.
-    fn validate_chronicle_group(&self) -> anyhow::Result<()> {
+    pub(crate) fn validate_chronicle_group(&self) -> anyhow::Result<()> {
         let any = self.chronicle_start_time.is_some()
             || self.chronicle_start_minute.is_some()
             || self.chronicle_start_granularity.is_some()
@@ -4089,6 +4108,7 @@ pub fn tree_node_create_with_authority(
         TreeNodeCreateWire {
             payload,
             restore_state: None,
+            link_receipt_id: None,
             require_scan_staging: false,
         },
         renderer_context,
@@ -4106,6 +4126,7 @@ pub fn tree_node_create_wire_with_authority(
     let TreeNodeCreateWire {
         payload,
         restore_state,
+        link_receipt_id,
         require_scan_staging,
     } = wire;
     if let Some(restore_state) = restore_state.as_ref() {
@@ -4323,11 +4344,29 @@ pub fn tree_node_create_wire_with_authority(
         } else {
             None
         };
-        let row = select_tree_node(&tx, &payload.project_id, &payload.id)?;
         let journal_id = payload
             .undo_journal_id
             .clone()
             .unwrap_or_else(|| payload.request_id.clone());
+        let links = match link_receipt_id.as_deref() {
+            Some(receipt) if payload.node_type == "scene" => {
+                let author_undo = payload.origin == NarrativeChangeOrigin::Undo
+                    && renderer_context.as_ref().is_some_and(|context| {
+                        context.authority_route == "history-replay"
+                    });
+                Some(if author_undo {
+                    crate::trash_bin::links::undo(
+                        &tx, &payload.project_id, "scene", &payload.id, &journal_id, Some(receipt),
+                    )?
+                } else {
+                    crate::trash_bin::links::skipped_scene_links(
+                        &tx, &payload.project_id, &payload.id, &journal_id, receipt,
+                    )?
+                })
+            }
+            _ => None,
+        };
+        let row = select_tree_node(&tx, &payload.project_id, &payload.id)?;
         let after_json = serde_json::to_string(&row)?;
         if !replay {
             crate::undo_journal::insert_undo_journal_in_tx(
@@ -4390,6 +4429,10 @@ pub fn tree_node_create_wire_with_authority(
             live_scene_subtree_impact,
         )?];
         events.extend(scope_event);
+        let notices = links.map(|links| {
+            events.extend(links.events);
+            (links.skipped, links.expired)
+        });
         let maintenance_transaction_id = append_tree_feed(
             &tx,
             TreeFeedAppend {
@@ -4412,12 +4455,16 @@ pub fn tree_node_create_wire_with_authority(
                 events,
             },
         )?;
-        let response = tree_write_response(
+        let mut response = tree_write_response(
             row,
             &payload.event_uid,
             &maintenance_transaction_id,
             &journal_id,
         );
+        if let Some((skipped, expired)) = notices {
+            response["skippedLinks"] = json!(skipped);
+            response["linksExpired"] = json!(expired);
+        }
         insert_idempotent_response(&tx, &idempotency_request, &payload.project_id, &response)?;
         tx.commit()?;
         Ok(response)
@@ -4438,6 +4485,23 @@ pub fn tree_node_delete_with_authority(
     payload: TreeNodeDeletePayload,
     renderer_context: Option<RendererCanonicalWriteContext>,
 ) -> anyhow::Result<Value> {
+    tree_node_delete_wire_with_authority(
+        db,
+        RendererDeleteWire {
+            payload,
+            collect_links: false,
+        },
+        renderer_context,
+    )
+}
+
+pub fn tree_node_delete_wire_with_authority(
+    db: &Database,
+    wire: RendererDeleteWire<TreeNodeDeletePayload>,
+    renderer_context: Option<RendererCanonicalWriteContext>,
+) -> anyhow::Result<Value> {
+    let request_hash = canonical_write_payload_fingerprint("tree_node_delete", &wire)?;
+    let payload = wire.payload;
     require_non_empty(&payload.project_id, "projectId")?;
     require_non_empty(&payload.node_id, "nodeId")?;
     validate_tree_write_identity(
@@ -4474,7 +4538,14 @@ pub fn tree_node_delete_with_authority(
             "tree node delete undoJournalId does not match canonical authority context"
         );
     }
-    let request_hash = canonical_write_payload_fingerprint("tree_node_delete", &payload)?;
+    let collect_links = wire.collect_links
+        && renderer_context.as_ref().is_some_and(|context| {
+            matches!(
+                (context.authority_route.as_str(), context.origin),
+                ("human-direct", NarrativeChangeOrigin::Human)
+                    | ("history-replay", NarrativeChangeOrigin::Redo)
+            )
+        });
     let idempotency_request = IdempotencyRequest {
         domain: "tree_node_delete",
         request_id: Some(&payload.request_id),
@@ -4533,6 +4604,11 @@ pub fn tree_node_delete_with_authority(
             &payload.project_id,
             &deleted_ids,
         )?;
+        let journal_id = payload
+            .undo_journal_id
+            .clone()
+            .unwrap_or_else(|| payload.request_id.clone());
+        let mut snapshots = Vec::new();
         let mut cascade_events = Vec::new();
         for node in &before_nodes {
             if node.get("nodeType").and_then(Value::as_str) == Some("scene") {
@@ -4540,6 +4616,17 @@ pub fn tree_node_delete_with_authority(
                     .get("id")
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("tree scene snapshot has no id"))?;
+                if collect_links {
+                    let mut snapshot = crate::trash_bin::links::capture(
+                        &tx,
+                        &payload.project_id,
+                        "scene",
+                        node_id,
+                        &journal_id,
+                    )?;
+                    snapshot["sceneId"] = json!(node_id);
+                    snapshots.push(snapshot);
+                }
                 crate::narrative_extraction::propagate_source_change_freshness_in_tx(
                     &tx,
                     &payload.project_id,
@@ -4572,10 +4659,6 @@ pub fn tree_node_delete_with_authority(
             "/anchorNodeId",
         )?);
         cascade_events.extend(references.update_events(&tx, &payload.project_id)?);
-        let journal_id = payload
-            .undo_journal_id
-            .clone()
-            .unwrap_or_else(|| payload.request_id.clone());
         let before_json = serde_json::to_string(&json!({
             "rootId": payload.node_id,
             "nodes": before_nodes,
@@ -4670,13 +4753,16 @@ pub fn tree_node_delete_with_authority(
                     .collect::<anyhow::Result<Vec<_>>>()?,
             },
         )?;
-        let response = json!({
+        let mut response = json!({
             "entityId": payload.node_id,
             "changeEventUid": payload.event_uid,
             "maintenanceTransactionId": maintenance_transaction_id,
             "undoJournalId": journal_id,
             "deletedIds": deleted_ids,
         });
+        if collect_links {
+            response["sceneLinkSnapshots"] = Value::Array(snapshots);
+        }
         insert_idempotent_response(&tx, &idempotency_request, &payload.project_id, &response)?;
         tx.commit()?;
         Ok(response)
@@ -10441,6 +10527,34 @@ mod tests {
         .expect("read detail value");
     }
 
+    fn rename_notifications(db: &Database, session: &str) -> Vec<String> {
+        db.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT domain || ':' || op_type || ':' || entity_type || ':' || entity_id,
+                        scene_id, entity_id, domain, payload
+                   FROM change_events WHERE project_id = 'p1' AND session_id = ?1
+                    AND op_type NOT IN ('codex.renamePropagate', 'codex.renameUndo')
+                  ORDER BY sequence",
+            )?;
+            let rows = stmt.query_map([session], |row| {
+                let scene: Option<String> = row.get(1)?;
+                let domain: String = row.get(3)?;
+                if matches!(domain.as_str(), "editor" | "tree") {
+                    assert_eq!(scene, Some(row.get(2)?));
+                }
+                let expected_payload = if domain == "editor" {
+                    r#"{"via":"codexRename"}"#
+                } else {
+                    "{}"
+                };
+                assert_eq!(row.get::<_, String>(4)?, expected_payload);
+                row.get(0)
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .expect("read rename notifications")
+    }
+
     #[test]
     fn codex_rename_cas_authority_and_undo_event_cover_all_storage_lanes() {
         let db = fixture();
@@ -10496,6 +10610,16 @@ mod tests {
             },
         )
         .expect("apply rename lanes");
+        assert_eq!(
+            rename_notifications(&db, "rename-test"),
+            [
+                "codex:detail.value.upsert:detail:value-p1",
+                "codex:entry.update:codex_entry:c1",
+                "codex:relation.update:relation:relation-p1",
+                "editor:scene.content_update:tree_batch:moved",
+                "tree:tree.node.patch:tree_node:moved",
+            ]
+        );
 
         db.with_conn(|conn| {
             let tree_version: i64 = conn.query_row(
@@ -10714,6 +10838,10 @@ mod tests {
             },
         )
         .expect("redo rename");
+        assert_eq!(
+            rename_notifications(&db, "rename-session"),
+            ["tree:tree.node.patch:tree_node:moved"; 3]
+        );
 
         db.with_conn(|conn| {
             let title: String = conn.query_row(
@@ -10756,12 +10884,28 @@ mod tests {
 
     #[test]
     fn codex_rename_body_replacements_snapshot_scene_and_codex_on_forward_undo_redo() {
+        let entry = "codex:entry.update:codex_entry:c1";
+        let scene = "editor:scene.content_update:tree_batch:moved";
+        check_rename_body_snapshots("c2", &[entry, scene].repeat(3), 4, 7);
+        check_rename_body_snapshots("c1", &[scene, entry, scene, scene], 3, 6);
+    }
+
+    fn check_rename_body_snapshots(
+        source_entry: &str,
+        notifications: &[&str],
+        undo_sequence: i64,
+        redo_sequence: i64,
+    ) {
         let db = fixture();
         let scene_before = r#"{"type":"doc","content":[{"type":"text","text":"scene-old"}]}"#;
         let scene_after = r#"{"type":"doc","content":[{"type":"text","text":"scene-new😀"}]}"#;
         let codex_before = r#"{"type":"doc","content":[{"type":"text","text":"codex-old"}]}"#;
         let codex_after = r#"{"type":"doc","content":[{"type":"text","text":"codex-new"}]}"#;
         db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO codex_entries (id, project_id, type, name) VALUES ('c2', 'p1', 'character', 'Two')",
+                [],
+            )?;
             conn.execute(
                 "UPDATE tree_nodes SET content = ?1, char_count = 9 WHERE id = 'moved'",
                 [scene_before],
@@ -10801,7 +10945,7 @@ mod tests {
             project_id: "p1".to_string(),
             session_id: "rename-body-session".to_string(),
             surface: Some("rename-test".to_string()),
-            entry_id: "c1".to_string(),
+            entry_id: source_entry.to_string(),
             updated_at: "2026-08-13T00:00:01Z".to_string(),
             updates: updates(scene_after, codex_after, 0),
             event_summary: "{}".to_string(),
@@ -10811,6 +10955,35 @@ mod tests {
             original_transaction_id: None,
             undo_journal_id: None,
         };
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_last_target BEFORE INSERT ON change_events
+                   WHEN NEW.domain = 'editor'
+                   BEGIN SELECT RAISE(ABORT, 'last target failed'); END;",
+            )?;
+            Ok(())
+        })
+        .expect("install trigger");
+        let error = apply_codex_rename(&db, forward.clone())
+            .expect_err("last notification must abort rename");
+        assert!(error.to_string().contains("last target failed"));
+        db.with_conn(|conn| {
+            for table in [
+                "state_snapshots",
+                "change_events",
+                "undo_journal",
+                "narrative_change_transactions",
+            ] {
+                let count: i64 =
+                    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                        row.get(0)
+                    })?;
+                assert_eq!(count, 0, "{table}");
+            }
+            conn.execute_batch("DROP TRIGGER fail_last_target")?;
+            Ok(())
+        })
+        .expect("verify rollback before retrying the same versions");
         let forward_result = apply_codex_rename(&db, forward.clone()).expect("forward body rename");
         let mut retry = forward;
         retry.session_id = "rename-body-session-after-restart".to_string();
@@ -10849,7 +11022,7 @@ mod tests {
                 project_id: "p1".to_string(),
                 session_id: "rename-body-session".to_string(),
                 surface: Some("rename-test".to_string()),
-                entry_id: "c1".to_string(),
+                entry_id: source_entry.to_string(),
                 updated_at: "2026-08-13T00:00:03Z".to_string(),
                 updates: updates(scene_after, codex_after, 2),
                 event_summary: "{}".to_string(),
@@ -10861,6 +11034,10 @@ mod tests {
             },
         )
         .expect("redo body rename");
+        assert_eq!(
+            rename_notifications(&db, "rename-body-session"),
+            notifications
+        );
 
         db.with_conn(|conn| {
             let snapshots = conn
@@ -10897,25 +11074,25 @@ mod tests {
                     (
                         "codex".to_string(),
                         "c1".to_string(),
-                        2,
+                        undo_sequence,
                         codex_before.to_string()
                     ),
                     (
                         "editor".to_string(),
                         "moved".to_string(),
-                        2,
+                        undo_sequence,
                         scene_before.to_string()
                     ),
                     (
                         "codex".to_string(),
                         "c1".to_string(),
-                        3,
+                        redo_sequence,
                         codex_after.to_string()
                     ),
                     (
                         "editor".to_string(),
                         "moved".to_string(),
-                        3,
+                        redo_sequence,
                         scene_after.to_string()
                     ),
                 ]

@@ -198,7 +198,14 @@ function installBridge(kind: Kind) {
         }
         h.phase = { ...h.phase, version: base + 1 };
         h.overrides = args!.payload!.detailOverrides as typeof h.overrides;
-        return { ok: true, value: { version: base + 1 } };
+        // 本物の Native と同じく、書いた版と履歴の受領（取引の ID）を返す。
+        return {
+          ok: true,
+          value: {
+            version: base + 1,
+            maintenanceTransactionId: `phase-tx-${base}`,
+          },
+        };
       }
       if (
         cmd === "codex_mutate" &&
