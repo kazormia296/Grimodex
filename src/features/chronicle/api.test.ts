@@ -709,6 +709,19 @@ describe("deleteEvent (fail-closed scoping)", () => {
 });
 
 describe("createEvent", () => {
+  it.each([
+    [{}, "unknown"],
+    [{ startTime: 0 }, "exact"],
+    [{ precision: "exact" }, "exact"],
+    [{ startTime: 0, precision: "approx" }, "approx"],
+  ] as const)(
+    "日付の有無と指定に応じて確度を保存する: %j",
+    async (fields, precision) => {
+      const event = await createEvent({ projectId: "p1", ...fields });
+      expect(event.precision).toBe(precision);
+    },
+  );
+
   it("取り込みの作成は、版の読みの誤りをそのまま失敗として返す", async () => {
     const error = new Error("read");
     const handleInvoke = chronicleTestDb.handleInvoke;
