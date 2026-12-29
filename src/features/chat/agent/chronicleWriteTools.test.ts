@@ -93,16 +93,62 @@ describe("createEventTool", () => {
     expect(m.agentCreateEvent).not.toHaveBeenCalled();
   });
 
+  it.each([{}, { startGranularity: "none", endGranularity: "none" }])(
+    "日付なしなら確度も省略して作成できる: %j",
+    async (fields) => {
+      const result = await createEventTool(
+        { title: "未定", ...fields },
+        "create",
+      );
+      expect(result.error).toBeUndefined();
+      expect(m.agentCreateEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          startTime: null,
+          endTime: null,
+          precision: "unknown",
+          ...fields,
+        }),
+      );
+    },
+  );
+
+  it("日付ありで確度を省略したら exact で作成する", async () => {
+    const input = { title: "到着", startTime: 0 };
+    const result = await createEventTool(input, "create");
+    expect(result.error).toBeUndefined();
+    expect(m.agentCreateEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ ...input, precision: "exact" }),
+    );
+  });
+
+  it("日付なしでも明示した確度を変えない", async () => {
+    await createEventTool({ title: "未定", precision: "exact" }, "create");
+    expect(m.agentCreateEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ precision: "exact" }),
+    );
+  });
+
   it.each([
-    [{ title: "dated" }, CHRONICLE_EVENT_DATE_REQUIRED],
-    [{ title: "dated", startTime: 1 }, "precision is required"],
+    [
+      { title: "undated", startGranularity: "day" },
+      CHRONICLE_EVENT_DATE_REQUIRED,
+    ],
+    [{ title: "undated", endTime: 1 }, CHRONICLE_EVENT_DATE_REQUIRED],
+    [
+      { title: "undated", endGranularity: "day" },
+      CHRONICLE_EVENT_DATE_REQUIRED,
+    ],
+    [{ title: "undated", startMinute: 0 }, CHRONICLE_EVENT_DATE_REQUIRED],
+    [{ title: "undated", endMinute: 0 }, CHRONICLE_EVENT_DATE_REQUIRED],
+    [{ title: "undated", precision: "certain" }, "precision"],
+    [{ title: "dated", startTime: 1, precision: null }, "precision"],
     [
       { title: "dated", startTime: "1", precision: "exact" },
       CHRONICLE_EVENT_DATE_REQUIRED,
     ],
     [
       { title: "dated", startTime: 1, precision: "certain" },
-      "precision is required",
+      "precision must be one of",
     ],
     [
       {
@@ -113,7 +159,7 @@ describe("createEventTool", () => {
       },
       CHRONICLE_EVENT_DATE_REQUIRED,
     ],
-  ])("必須日時・確度と粒度を検証する: %j", async (input, error) => {
+  ])("日時・確度と粒度の整合を検証する: %j", async (input, error) => {
     const result = await createEventTool(input);
     expect(result.error).toContain(error);
     expect(m.agentCreateEvent).not.toHaveBeenCalled();

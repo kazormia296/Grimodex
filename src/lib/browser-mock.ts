@@ -18,7 +18,11 @@ import type {
 } from "@/application/narrative-extraction/nativeApi";
 import schemaContract from "@/db/generated/schema-contract.json";
 import protectedWriterPolicy from "../../policies/narrative/protected-writers.json";
-import { CHRONICLE_EVENT_DATE_REQUIRED } from "@/../electron/shared/chronicleEventDate";
+import {
+  CHRONICLE_EVENT_DATE_REQUIRED,
+  defaultEventCreatePrecision,
+  validEventCreateDates,
+} from "@/../electron/shared/chronicleEventDate";
 import { nextEventOrdinal } from "@/features/chronicle/chronicleTime";
 import { parseSourceUri } from "@/features/external-mount/sourceUri";
 import {
@@ -10106,7 +10110,7 @@ export async function createBrowserMock(
     }
     const precision =
       payload.precision == null
-        ? "exact"
+        ? defaultEventCreatePrecision({ startTime, startGranularity })
         : browserCodexRequiredPayloadString(payload, "precision");
     const kind =
       payload.kind == null
@@ -10158,7 +10162,16 @@ export async function createBrowserMock(
         conflictMarker,
       });
       if (replay) return replay;
-      if (startTime === null || startGranularity === "none") {
+      if (
+        !validEventCreateDates({
+          startTime,
+          endTime,
+          startMinute,
+          endMinute,
+          startGranularity,
+          endGranularity,
+        })
+      ) {
         throw new Error(CHRONICLE_EVENT_DATE_REQUIRED);
       }
 
@@ -10276,9 +10289,9 @@ export async function createBrowserMock(
             laneGroup,
             locationCodexId,
             startTime,
-            endTime,
+            endGranularity === "none" ? null : endTime,
             startMinute,
-            endMinute,
+            endGranularity === "none" ? null : endMinute,
             startGranularity,
             endGranularity,
             precision,
