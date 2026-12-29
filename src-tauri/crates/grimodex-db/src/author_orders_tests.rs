@@ -1,6 +1,10 @@
 use crate::{
     agent_writes::RendererCanonicalWriteContext,
     author_orders::{self, cancel, create},
+    narrative_extraction::{
+        read_narrative_scene_scope, recreate_scene_scope_binding_in_tx,
+        update_narrative_scene_scope_registry, NarrativeSceneScopeRegistryUpdatePayload,
+    },
     Database,
 };
 use grimodex_core::narrative_scene_scope::{source_token, NarrativeScopeCompatibilityMarkerV1};
@@ -12,6 +16,24 @@ fn axis() -> Value {
         "worldline": {"kind":"exact", "ref":"worldline:prime"},
         "narrativeLayer": {"kind":"exact", "ref":"layer:manuscript"}
     })
+}
+
+fn bind_axis(conn: &rusqlite::Connection, scene: &str, identity: Value) -> anyhow::Result<()> {
+    recreate_scene_scope_binding_in_tx(conn, "p", scene, "now", 1)?;
+    let scope = read_narrative_scene_scope(conn, "p", scene)?;
+    let mut binding = scope.binding;
+    binding.query_identity = serde_json::from_value(identity)?;
+    binding.compatibility_marker = NarrativeScopeCompatibilityMarkerV1::Explicit;
+    conn.execute(
+        "UPDATE narrative_scene_scope_bindings SET compatibility_marker='explicit',
+            query_identity_json=?1, source_token=?2 WHERE scene_id=?3",
+        rusqlite::params![
+            serde_json::to_string(&binding.query_identity)?,
+            source_token(&scope.registry, &binding)?,
+            scene
+        ],
+    )?;
+    Ok(())
 }
 
 fn setup() -> anyhow::Result<Database> {
@@ -27,17 +49,7 @@ fn setup() -> anyhow::Result<Database> {
                 VALUES ('e','p','E',42,'day','unknown',3),('f','q','F',42,'day','unknown',3);
              INSERT INTO scene_events(scene_id,event_id) VALUES ('s','e');",
         )?;
-        crate::narrative_extraction::recreate_scene_scope_binding_in_tx(conn, "p", "s", "now", 1)?;
-        let scope = crate::narrative_extraction::read_narrative_scene_scope(conn, "p", "s")?;
-        let mut binding = scope.binding;
-        binding.query_identity = serde_json::from_value(axis())?;
-        binding.compatibility_marker = NarrativeScopeCompatibilityMarkerV1::Explicit;
-        conn.execute(
-            "UPDATE narrative_scene_scope_bindings SET compatibility_marker='explicit',
-                query_identity_json=?1, source_token=?2 WHERE scene_id='s'",
-            [axis().to_string(), source_token(&scope.registry, &binding)?],
-        )?;
-        Ok(())
+        bind_axis(conn, "s", axis())
     })?;
     Ok(db)
 }
@@ -151,20 +163,25 @@ fn author_orders_skip_preserves_valid_rows_and_project_errors() -> anyhow::Resul
     Ok(())
 }
 
-#[test]
-fn author_orders_ai_borrows_only_validated_axes_without_scene_endpoints() -> anyhow::Result<()> {
-    let db = setup()?;
+fn add_event_pair(db: &Database, scene_for_f: &str) -> anyhow::Result<Value> {
     db.with_conn(|conn| {
-        conn.execute_batch(
-            "UPDATE events SET project_id='p' WHERE id='f';
-             INSERT INTO scene_events(scene_id,event_id) VALUES ('s','f');",
+        conn.execute("UPDATE events SET project_id='p' WHERE id='f'", [])?;
+        conn.execute(
+            "INSERT INTO scene_events(scene_id,event_id) VALUES (?1,'f')",
+            [scene_for_f],
         )?;
         Ok(())
     })?;
     let mut input = pair("p", "s", "f");
     input["before"] = json!({"kind":"event", "eventId":"e"});
     input["seen"]["before"] = json!(3);
-    let order = add(&db, input, "events")?;
+    add(db, input, "events")
+}
+
+#[test]
+fn author_orders_ai_borrows_only_validated_axes_without_scene_endpoints() -> anyhow::Result<()> {
+    let db = setup()?;
+    let order = add_event_pair(&db, "s")?;
     let read = || author_orders::list(&db, "p", true);
     assert_eq!(
         read()?["orders"][0]["axes"],
@@ -175,7 +192,7 @@ fn author_orders_ai_borrows_only_validated_axes_without_scene_endpoints() -> any
             "DELETE FROM scene_events WHERE event_id='f';
              DELETE FROM narrative_scene_scope_bindings WHERE scene_id='s';",
         )?;
-        crate::narrative_extraction::recreate_scene_scope_binding_in_tx(conn, "p", "s", "now", 1)
+        recreate_scene_scope_binding_in_tx(conn, "p", "s", "now", 1)
     })?;
     let unknown = json!({"kind":"unresolved", "reason":"legacy-axis-unknown"});
     let legacy = json!({"timeline":unknown, "worldline":unknown, "narrativeLayer":unknown});
@@ -198,6 +215,65 @@ fn author_orders_ai_borrows_only_validated_axes_without_scene_endpoints() -> any
         json!({"before":[null], "after":[]})
     );
     assert_eq!(list(&db, "p")?, json!([order]));
+    Ok(())
+}
+
+fn events_on_distinct_axes() -> anyhow::Result<(Database, Value)> {
+    let db = setup()?;
+    let mut scope = db.with_conn(|conn| read_narrative_scene_scope(conn, "p", "s"))?;
+    scope.registry.timeline_refs.push("timeline:other".into());
+    update_narrative_scene_scope_registry(
+        &db,
+        NarrativeSceneScopeRegistryUpdatePayload {
+            project_id: "p".into(),
+            request_id: "registry".into(),
+            session_id: "session".into(),
+            event_uid: "event-registry".into(),
+            base_version: scope.registry_revision,
+            updated_at: "2026-10-17T01:00:00.000Z".into(),
+            registry: scope.registry,
+        },
+    )?;
+    let mut alternate = axis();
+    alternate["timeline"]["ref"] = json!("timeline:other");
+    db.with_conn(|conn| {
+        conn.execute("UPDATE tree_nodes SET project_id='p' WHERE id='t'", [])?;
+        bind_axis(conn, "t", alternate.clone())
+    })?;
+    add_event_pair(&db, "t")?;
+    Ok((db, alternate))
+}
+
+#[test]
+fn author_orders_ai_collects_both_main_and_alternate_scene_axes() -> anyhow::Result<()> {
+    let (db, alternate) = events_on_distinct_axes()?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO scene_events(scene_id,event_id) VALUES ('s','f')",
+            [],
+        )?;
+        Ok(())
+    })?;
+    let result = author_orders::list(&db, "p", true)?;
+    let axes = result["orders"][0]["axes"]["after"].as_array().unwrap();
+    assert_eq!(axes.len(), 2);
+    assert!(axes.contains(&axis()) && axes.contains(&alternate));
+    Ok(())
+}
+
+#[test]
+fn author_orders_ai_ignores_archived_alternate_scene() -> anyhow::Result<()> {
+    let (db, alternate) = events_on_distinct_axes()?;
+    let read = || author_orders::list(&db, "p", true);
+    assert_eq!(read()?["orders"][0]["axes"]["after"], json!([alternate]));
+    db.with_conn(|conn| {
+        conn.execute("UPDATE tree_nodes SET archived_at='now' WHERE id='t'", [])?;
+        Ok(())
+    })?;
+    assert_eq!(
+        read()?["orders"][0]["axes"],
+        json!({"before":[axis()], "after":[]})
+    );
     Ok(())
 }
 

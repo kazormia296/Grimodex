@@ -350,7 +350,7 @@ describe("年表の読み取り結果の前後登録", () => {
     const result = await executors[tool](args);
     expect(result.content).toHaveProperty("authorOrders");
     expect(JSON.stringify(result)).not.toMatch(
-      /order_?id|semantic_?key|row_?version|created_?at|saved_?mark|internal|"seen"/iu,
+      /order_?id|semantic_?key|row_?version|created_?at|saved_?mark|internal|"seen"|"axes"|"query_?identity"/iu,
     );
   });
 
@@ -370,20 +370,29 @@ describe("年表の読み取り結果の前後登録", () => {
     narrativeLayer: axis,
   });
 
+  const links = (eventId: string, axes: readonly unknown[]) =>
+    axes.map((_, i) => ({ eventId, sceneId: `s${i + 1}` }));
+
   it.each([
-    ["端にない主軸の場面", [main]],
-    ["結び付きなし", []],
-    ["主軸と未設定の場面", [main, unresolved(legacy)]],
+    ["端にない主軸の場面", [main], [main]],
+    ["端にない別軸の場面", [alternate], [alternate]],
+    ["結び付きなし", [], []],
+    ["結び付きなしと明示主軸", [], [main]],
+    [
+      "主軸と未設定の場面",
+      [main, unresolved(legacy)],
+      [main, unresolved(legacy)],
+    ],
   ] as const)(
-    "出来事だけの登録（%s）を主軸の1組として返す",
-    async (_, axes) => {
+    "出来事だけの登録（%s）を同じ軸の1組として返す",
+    async (_, left, right) => {
       enableOrders();
       const { executors } = makeCtx({
         events,
-        sceneEvents: ["a", "b"].flatMap((eventId) =>
-          axes.map((_, index) => ({ eventId, sceneId: `s${index + 1}` })),
-        ),
-        listAuthorOrders: async () => [order(item("a"), item("b"), axes, axes)],
+        sceneEvents: [...links("a", left), ...links("b", right)],
+        listAuthorOrders: async () => [
+          order(item("a"), item("b"), left, right),
+        ],
       });
       expect((await executors.list_events({})).content).toHaveProperty(
         "authorOrders",
@@ -391,6 +400,43 @@ describe("年表の読み取り結果の前後登録", () => {
           registered: [pair("a", "b")],
           inferred: [],
         },
+      );
+    },
+  );
+
+  it.each([
+    ["結び付きなしと主軸", [], main, true],
+    ["結び付きなしと別軸", [], alternate, false],
+    ["主軸と別軸に結ばれた出来事と主軸", [main, alternate], main, false],
+  ] as const)(
+    "出来事と場面（%s）は主軸どうしの組だけを返す",
+    async (_, axes, sceneAxis, send) => {
+      enableOrders();
+      const { executors } = makeCtx({
+        events,
+        sceneEvents: links("a", axes),
+        listAuthorOrders: async () => [
+          {
+            ...order(item("a"), start, axes, [sceneAxis]),
+            seen: {
+              before: 0,
+              after: { version: 0, queryIdentity: sceneAxis },
+            },
+          },
+        ],
+      });
+      const registered = [
+        {
+          before: { kind: "event", title: "title-a" },
+          after: { kind: "scene", title: "scene-s1" },
+          relation: "before",
+        },
+      ];
+      expect((await executors.list_events({})).content).toHaveProperty(
+        "authorOrders",
+        send
+          ? { registered, inferred: [] }
+          : { registered: [], inferred: [], omitted: 1 },
       );
     },
   );
@@ -456,6 +502,14 @@ describe("年表の読み取り結果の前後登録", () => {
   });
 
   it.each([
+    [
+      "3軸とも対象外の理由で未解決",
+      {
+        timeline: { kind: "unresolved", reason: "unknown-timeline" },
+        worldline: { kind: "unresolved", reason: "unknown-worldline" },
+        narrativeLayer: { kind: "unresolved", reason: "unknown-layer" },
+      },
+    ],
     ["時間軸が未解決", { ...main, timeline: unset }],
     ["時間軸が異なる", alternate],
     ["世界線が異なる", { ...main, worldline: exact("worldline:other") }],
