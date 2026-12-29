@@ -1,3 +1,4 @@
+import type { ChatMessage } from "../chatTypes";
 import type { ChatStopCause } from "@/lib/activeTurnStopRegistry";
 
 export type TurnSurface = "chat" | "agent";
@@ -43,12 +44,15 @@ export interface TurnControl {
   readonly surface: TurnSurface;
   readonly userMessageId: string;
   readonly assistantMessageId: string;
+  /** 表示を切り替えても、枠を解放するまでこの回が保持する。 */
+  rows?: { user: ChatMessage; assistant: ChatMessage };
   sessionId: string | null;
   transport: TurnTransport;
   transportStarted: boolean;
   aborted: boolean;
   stopCause?: ChatStopCause;
   authorStopRequested?: boolean;
+  stoppedBySceneReset?: boolean;
   stopReason?: "approval_timeout";
   /** Hold admission until captured authority is kept/cancelled or prior authority retired. */
   preTransportAdmissionPending: boolean;

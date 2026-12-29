@@ -94,6 +94,7 @@ fn wire_create(
         db,
         RendererCodexCreateWire {
             payload,
+            link_receipt_id: None,
             require_scan_staging: false,
         },
         context,

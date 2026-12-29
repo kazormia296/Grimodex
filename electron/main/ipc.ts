@@ -2167,9 +2167,12 @@ export function bindRendererAuthorityForIpc(
     cmd === "codex_mutate" &&
     route === "history-replay" &&
     (payload.origin === "undo" || payload.origin === "redo") &&
-    ["phase.create", "phase.update", "phase.delete"].includes(
-      String(payload.operation),
-    )
+    [
+      "phase.create",
+      "phase.update",
+      "phase.aggregate",
+      "phase.delete",
+    ].includes(String(payload.operation))
   ) {
     boundPayload.undoJournalId = randomUUID();
   }

@@ -1,6 +1,9 @@
 use std::path::Path;
 
-use grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants;
+use grimodex_core::workspace_schema::{
+    has_current_schema_checkpoint_invariants, is_previous_workspace_schema_write_compatible,
+};
+use grimodex_core::{PREVIOUS_COMPATIBLE_SCHEMA_VERSION, SCHEMA_VERSION};
 use grimodex_db::domain_writes::{project_delete, ProjectDeletePayload};
 use grimodex_db::schema_contract::inspect_connection;
 use grimodex_db::Database;
@@ -36,6 +39,79 @@ fn version_and_total_changes(conn: &Connection) -> anyhow::Result<(i32, i64)> {
     Ok((version, changes))
 }
 
+const TRASH_TABLES: [&str; 3] = [
+    "trash_link_snapshots",
+    "trash_restored_ids",
+    "trash_pending_links",
+];
+
+#[test]
+fn trash_tables_complete_both_schema_markers_preserving_rows() -> anyhow::Result<()> {
+    let db = fresh_db()?;
+    let expected = db.with_conn(inspect_connection)?;
+    for version in [PREVIOUS_COMPATIBLE_SCHEMA_VERSION, SCHEMA_VERSION] {
+        for table in TRASH_TABLES {
+            let previous = db.with_conn(|conn| {
+                conn.execute_batch(&format!("DROP TABLE IF EXISTS {table}"))?;
+                conn.pragma_update(None, "user_version", version)?;
+                assert!(!has_current_schema_checkpoint_invariants(conn)?);
+                assert!(!is_previous_workspace_schema_write_compatible(conn)?);
+                version_and_total_changes(conn)
+            })?;
+            db.migrate()?;
+            assert_eq!(
+                db.with_conn(version_and_total_changes)?,
+                (SCHEMA_VERSION, previous.1)
+            );
+            assert_eq!(db.with_conn(inspect_connection)?, expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn trash_tables_are_native_and_cascade_by_project() -> anyhow::Result<()> {
+    let db = fresh_db()?;
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO projects(id) VALUES ('keep'), ('delete');
+             INSERT INTO trash_link_snapshots(receipt_id,project_id,kind,original_id,rows_json,created_at)
+               SELECT id,id,'scene','scene','{}','today' FROM projects WHERE id IN ('keep','delete');
+             INSERT INTO trash_restored_ids(project_id,kind,original_id,new_id,created_at)
+               SELECT project_id,kind,original_id,'new','today' FROM trash_link_snapshots;
+             INSERT INTO trash_pending_links(project_id,kind,original_id,rows_json,created_at)
+               SELECT project_id,kind,original_id,rows_json,created_at FROM trash_link_snapshots;",
+        )?;
+        Ok(())
+    })?;
+    project_delete(
+        &db,
+        ProjectDeletePayload {
+            project_id: "delete".into(),
+        },
+    )?;
+    for table in TRASH_TABLES {
+        for (sql, method) in [
+            (format!("SELECT count(*) FROM {table}"), "all"),
+            (format!("UPDATE {table} SET created_at = 'later'"), "run"),
+            (format!("DELETE FROM {table}"), "run"),
+        ] {
+            db.execute_renderer(&sql, &[], method).expect_err(&sql);
+            db.execute_renderer_profile_egress(&sql, &[], method)
+                .expect_err(&sql);
+        }
+        db.with_conn(|conn| {
+            let rows = conn
+                .prepare(&format!("SELECT project_id FROM {table}"))?
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(rows, ["keep"]);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 #[test]
 fn fresh_and_v53_converge_without_mutating_existing_rows() -> anyhow::Result<()> {
     let fresh = fresh_db()?;
@@ -54,7 +130,7 @@ fn fresh_and_v53_converge_without_mutating_existing_rows() -> anyhow::Result<()>
     db.migrate()?;
     assert_eq!(
         db.with_conn(version_and_total_changes)?,
-        (grimodex_core::SCHEMA_VERSION, changes_before)
+        (SCHEMA_VERSION, changes_before)
     );
     assert_eq!(
         db.with_conn(inspect_connection)?,
@@ -116,10 +192,7 @@ fn v53_upgrade_rolls_back_partial_creation_and_can_retry() -> anyhow::Result<()>
         Ok(())
     })?;
     db.migrate()?;
-    assert_eq!(
-        db.with_conn(version_and_total_changes)?.0,
-        grimodex_core::SCHEMA_VERSION
-    );
+    assert_eq!(db.with_conn(version_and_total_changes)?.0, SCHEMA_VERSION);
     Ok(())
 }
 
@@ -172,10 +245,7 @@ fn v53_upgrade_rolls_back_when_a_write_clock_trigger_fails() -> anyhow::Result<(
         Ok(())
     })?;
     db.migrate()?;
-    assert_eq!(
-        db.with_conn(version_and_total_changes)?.0,
-        grimodex_core::SCHEMA_VERSION
-    );
+    assert_eq!(db.with_conn(version_and_total_changes)?.0, SCHEMA_VERSION);
     assert_eq!(
         db.with_conn(clock_triggers)?.len(),
         triggers_before.len() + 12 // v54 と v56 の各 2 表に 3 本ずつ
@@ -196,10 +266,7 @@ fn current_marker_requires_both_v54_tables_and_exact_index() -> anyhow::Result<(
         db.with_conn(|conn| {
             assert!(has_current_schema_checkpoint_invariants(conn)?);
             conn.execute_batch(&ddl)?;
-            assert_eq!(
-                version_and_total_changes(conn)?.0,
-                grimodex_core::SCHEMA_VERSION
-            );
+            assert_eq!(version_and_total_changes(conn)?.0, SCHEMA_VERSION);
             assert!(!has_current_schema_checkpoint_invariants(conn)?);
             Ok(())
         })?;

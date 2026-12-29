@@ -1,5 +1,10 @@
 import { create } from "zustand";
 import { toast } from "sonner";
+import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
+import {
+  getCurrentWorkspaceIdentity,
+  subscribeCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import {
   extractCodexCandidatesResult,
@@ -110,26 +115,54 @@ export const useCodexCandidateHostStore = create<CodexCandidateHostState>()((
       });
   };
 
+  /** 画面がまだ `value` を見せていれば、保存されている内容に戻す。 */
+  const showStored = (projectId: string, value: Set<string>): Promise<void> =>
+    loadDismissedCandidateKeys(projectId)
+      .then((keys) => {
+        if (get().projectId === projectId && get().dismissed === value) {
+          set({ dismissed: keys });
+        }
+      })
+      .catch(() => {});
+
+  /** 保存を見送った時。作業場の切り替えの途中なら、次の作業場が開いてから読む。 */
+  const showStoredWhenOpen = (
+    projectId: string,
+    value: Set<string>,
+  ): Promise<void> | undefined => {
+    if (getCurrentWorkspaceIdentity()) return showStored(projectId, value);
+    const unsubscribe = subscribeCurrentWorkspaceIdentity((identity) => {
+      if (!identity) return;
+      unsubscribe();
+      // 開く側の同期の処理が終わってから読む。
+      queueMicrotask(() => void showStored(projectId, value));
+    });
+    return undefined;
+  };
+
   const persistValue = (
     projectId: string,
     value: Set<string>,
     dismissFailedMessage: () => string,
   ): Promise<void> => {
+    // 呼ばれた時の作業場。前の書き込みを待つ間に替わったら書かない。
+    const writeScope = captureWorkspaceWriteScope(projectId);
+    // 切り替えの途中（作業場が無い間）に呼ばれた分も書かない。
+    const pressedWhileOpen = getCurrentWorkspaceIdentity() !== null;
     const run = writeChain
       .catch(() => {})
-      .then(() => saveDismissedCandidateKeys(projectId, value))
+      .then(() => {
+        if (!pressedWhileOpen || !writeScope.isCurrent()) {
+          return showStoredWhenOpen(projectId, value);
+        }
+        return saveDismissedCandidateKeys(projectId, value);
+      })
       .catch((error) => {
         if (get().projectId !== projectId || get().dismissed !== value) {
           return;
         }
         toast.error(dismissFailedMessage(), { description: String(error) });
-        return loadDismissedCandidateKeys(projectId)
-          .then((keys) => {
-            if (get().projectId === projectId && get().dismissed === value) {
-              set({ dismissed: keys });
-            }
-          })
-          .catch(() => {});
+        return showStored(projectId, value);
       });
     writeChain = run;
     return run;

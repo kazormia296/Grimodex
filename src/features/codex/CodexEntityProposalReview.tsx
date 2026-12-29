@@ -1,6 +1,10 @@
 import { lazy, Suspense, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import {
+  getCurrentWorkspaceIdentity,
+  isSameWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
 import { CodexExtractionEvidencePane } from "./CodexExtractionEvidencePane";
 import {
   BLOCKED_REASON_IDENTITY_RULE_EXCLUDED,
@@ -390,6 +394,8 @@ export function CodexEntityProposalReview({
                 onDecide={(status) => {
                   if (!boundToStore) return;
                   void (async () => {
+                    // 押した時の作業場。今の Codex を読む間に替わっていたら承認しない（知らせもしない）。
+                    const pressedWorkspace = getCurrentWorkspaceIdentity();
                     // 既存 Entry への結び付けの承認は、今の Codex の版で op を固定する。
                     // 読めなければ run 時点の版のまま承認し、古ければ Apply の前に外れる。
                     let entries: readonly CurrentCodexEntryRecord[] | undefined;
@@ -404,6 +410,7 @@ export function CodexEntityProposalReview({
                       } catch {
                         entries = undefined;
                       }
+                      if (!isSameWorkspaceIdentity(pressedWorkspace)) return;
                     }
                     await decideCodexStructureProposal({
                       proposalId: proposal.proposalId,

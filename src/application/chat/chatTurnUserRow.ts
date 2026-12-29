@@ -6,6 +6,53 @@ import type * as chatApi from "@/features/chat/chatApi";
 import type { ChatMessage } from "@/features/chat/chatTypes";
 import { parseMetadataRecord } from "./chatMessageMetadata";
 import type { ChatStoreSet } from "./chatStoreActionPorts";
+import type { TurnControl } from "@/features/chat/turn/turnCoordinator";
+
+export function holdAgentRows(
+  control: Pick<TurnControl, "sessionId" | "rows">,
+  user: ChatMessage,
+  assistant: ChatMessage,
+  set: ChatStoreSet,
+) {
+  const sessionId = control.sessionId!;
+  const rows = {
+    user: { ...user, sessionId },
+    assistant: { ...assistant, sessionId },
+  };
+  control.rows = rows;
+  return {
+    rows,
+    getMessages: () => [rows.user, rows.assistant],
+    update(patch: Partial<ChatMessage>) {
+      rows.assistant = { ...rows.assistant, ...patch };
+      set((state) =>
+        state.activeSessionId !== sessionId
+          ? state
+          : {
+              messages: state.messages.map((row) =>
+                row.id === assistant.id ? rows.assistant : row,
+              ),
+            },
+      );
+    },
+  };
+}
+
+/** 予約済みの空行も同じ ID で置き換え、再開時は後続の発言を後ろに保つ。 */
+export function overlayAgentRows(
+  messages: ChatMessage[],
+  rows: NonNullable<TurnControl["rows"]>,
+): ChatMessage[] {
+  return [
+    ...messages.filter(
+      ({ id }) => id !== rows.user.id && id !== rows.assistant.id,
+    ),
+    rows.user,
+    rows.assistant,
+  ].sort((a, b) =>
+    a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0,
+  );
+}
 
 export type SourceUserRow = Pick<ChatMessage, "id" | "createdAt" | "metadata">;
 

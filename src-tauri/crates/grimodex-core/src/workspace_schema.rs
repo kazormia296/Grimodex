@@ -910,7 +910,12 @@ pub fn has_v13_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> 
 /// v56 は Codex の状態履歴と専用の写しを追加する。
 /// v57 は Codex 文脈の文と消去の印を追加する。
 /// v58 は出来事の日付の由来と時間軸が未確定の前後関係を追加する。
+/// v59 はゴミ箱の紐づけの控え・復元の対応・保留の表を追加する。
 pub fn has_current_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
+    Ok(has_v58_checkpoint_invariants(conn)? && has_trash_link_storage(conn)?)
+}
+
+pub fn has_v58_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
     // v57 から呼ぶ write clock 検査は新しい実表の trigger も対象にする。
     Ok(has_v57_checkpoint_invariants(conn)?
         && table_columns(conn, "events")?
@@ -923,6 +928,58 @@ pub fn has_v57_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> 
     Ok(has_v56_checkpoint_invariants_without_author_column(conn)?
         && has_author_reveal_scene_column(conn)?
         && has_codex_context_storage(conn)?)
+}
+
+pub const TRASH_LINK_TABLES: [(&str, &str); 3] = [
+    (
+        "trash_link_snapshots",
+        "CREATE TABLE IF NOT EXISTS trash_link_snapshots (
+        receipt_id TEXT PRIMARY KEY NOT NULL,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        original_id TEXT NOT NULL,
+        item_id TEXT UNIQUE REFERENCES trash_items(id) ON DELETE CASCADE,
+        journal_id TEXT,
+        rows_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )",
+    ),
+    (
+        "trash_restored_ids",
+        "CREATE TABLE IF NOT EXISTS trash_restored_ids (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        original_id TEXT NOT NULL,
+        new_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        receipt_id TEXT,
+        wrote_links INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (project_id, kind, new_id)
+    )",
+    ),
+    (
+        "trash_pending_links",
+        "CREATE TABLE IF NOT EXISTS trash_pending_links (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        original_id TEXT NOT NULL,
+        rows_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )",
+    ),
+];
+
+pub fn has_trash_link_storage(conn: &Connection) -> anyhow::Result<bool> {
+    for (table, ddl) in TRASH_LINK_TABLES {
+        if !table_exists(conn, table)?
+            || !table_sql(conn, table)?.split_ascii_whitespace().eq(ddl
+                .replacen(" IF NOT EXISTS", "", 1)
+                .split_ascii_whitespace())
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub const CODEX_CONTEXT_TABLES: [&str; 2] = [
