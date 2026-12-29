@@ -60,6 +60,11 @@ it("年表の入力を読む名前は作者の画面の経路と試験だけに�
     // 作者の画面（ChroniclePanel の query）だけから読む hook。AI・MCP・自動の経路からは import しない。
     "src/features/chronicle/useChronicleTemporalInputs.ts",
     "src/features/chronicle/useChronicleTemporalInputs.test.tsx",
+    "src/features/chronicle/ChroniclePanel.temporal.test.tsx",
+    "src/features/chronicle/ChronicleTemporalView.browser.test.tsx",
+    "src/features/chronicle/ChronicleTemporalView.test.tsx",
+    "src/features/chronicle/chronicleTemporalViewModel.test.ts",
+    "src/features/chronicle/chronicleTemporalViewModel.ts",
   ]);
   const hits = execFileSync(
     "git",

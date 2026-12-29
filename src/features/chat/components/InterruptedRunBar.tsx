@@ -121,7 +121,11 @@ export default function InterruptedRunBar() {
         run.reason?.kind === "not_resumable" &&
         run.reason.code === "route_unsupported" && (
           <p className="text-muted-foreground">
-            {t("agentRunInterrupt.rewriteUnavailable")}
+            {t(
+              run.originRoute === "mastra" && run.userMessageComplete === false
+                ? "agentRunInterrupt.discardUnsavedRequest"
+                : "agentRunInterrupt.rewriteUnavailable",
+            )}
           </p>
         )}
       {canResume && licenseRestricted && (

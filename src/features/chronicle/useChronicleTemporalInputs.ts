@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import type { TreeNodeData } from "@/features/tree/types";
 import { isElectron } from "@/lib/tauri";
 import {
   readChronicleTemporalInputs,
@@ -18,12 +19,61 @@ export function useChronicleTemporalInputs(
   enabled: boolean,
   events: EventRow[],
   relations: EventRelationRow[],
+  nodes?: readonly TreeNodeData[],
 ): ChronicleTemporalView {
+  const projectId = scope?.projectId;
+  // 場面の保存は年表の revision を進めない。擬似行の ordinal では未設定と a0 が同じになる。
+  const sceneRevision = useMemo(
+    () =>
+      JSON.stringify(
+        nodes
+          ?.filter(
+            (node) =>
+              node.projectId === projectId &&
+              node.nodeType === "scene" &&
+              !node.archivedAt &&
+              node.chronicleStartTime != null,
+          )
+          .map((node) => [
+            node.id,
+            node.storyTimeOrder,
+            node.chronicleStartTime,
+            node.chronicleEndTime,
+            node.chronicleStartMinute,
+            node.chronicleEndMinute,
+            node.chronicleStartGranularity,
+            node.chronicleEndGranularity,
+            node.chroniclePrecision,
+          ]),
+      ),
+    [nodes, projectId],
+  );
   const eventRevision = JSON.stringify(
-    events.map(({ id, version }) => [id, version]),
+    events.map(
+      ({
+        id,
+        version,
+        startTime,
+        endTime,
+        startMinute,
+        endMinute,
+        startGranularity,
+        endGranularity,
+      }) => [
+        id,
+        version,
+        startTime,
+        endTime,
+        startMinute,
+        endMinute,
+        startGranularity,
+        endGranularity,
+      ],
+    ),
   );
   const [loaded, setLoaded] = useState<{
     key: string;
+    scopeKey: string;
     inputs: ChronicleTemporalInputsV1;
   } | null>(null);
   const [errorState, setErrorState] = useState<{
@@ -33,9 +83,8 @@ export function useChronicleTemporalInputs(
   const scopeKey = scope
     ? JSON.stringify([scope.workspacePath, scope.openRevision, scope.projectId])
     : null;
-  const key = scopeKey ? `${scopeKey}:${eventRevision}` : null;
+  const key = scopeKey ? `${scopeKey}:${eventRevision}:${sceneRevision}` : null;
   const workspacePath = scope?.workspacePath;
-  const projectId = scope?.projectId;
 
   useEffect(() => {
     if (!enabled || !key || !workspacePath || !projectId || !isElectron()) {
@@ -45,7 +94,7 @@ export function useChronicleTemporalInputs(
     void readChronicleTemporalInputs(workspacePath, projectId)
       .then((inputs) => {
         if (!cancelled) {
-          setLoaded({ key, inputs });
+          setLoaded({ key, scopeKey: scopeKey!, inputs });
           setErrorState(null);
         }
       })
@@ -60,10 +109,10 @@ export function useChronicleTemporalInputs(
     return () => {
       cancelled = true;
     };
-  }, [enabled, key, projectId, workspacePath]);
+  }, [enabled, key, scopeKey, projectId, workspacePath]);
 
   return {
-    inputs: key && loaded?.key === key ? loaded.inputs : null,
+    inputs: key && loaded?.scopeKey === scopeKey ? loaded.inputs : null,
     relations,
     error: key && errorState?.key === key ? errorState.error : null,
   };

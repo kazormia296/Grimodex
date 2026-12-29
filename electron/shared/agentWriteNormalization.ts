@@ -1,4 +1,5 @@
 import { agentMarkdownToProseMirrorJson } from "./agentMarkdownToProseMirror.js";
+import { defaultEventCreatePrecision } from "./chronicleEventDate.js";
 
 export { agentMarkdownToProseMirrorJson } from "./agentMarkdownToProseMirror.js";
 
@@ -90,6 +91,8 @@ export function normalizeMastraAgentWriteInput(
         }
         const error = eventUpdateNullError(payload);
         if (error) throw new Error(error);
+      } else if (payload.precision === undefined) {
+        payload.precision = defaultEventCreatePrecision(payload);
       }
       if (payload.detail !== undefined && payload.detail !== null) {
         if (typeof payload.detail !== "string")
