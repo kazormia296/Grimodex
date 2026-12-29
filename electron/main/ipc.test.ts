@@ -6693,10 +6693,8 @@ describe("registerIpcRouter fail-soft logging", () => {
     "独自項目の %s は元の取引を保ち、画面の指定によらず Main が一時 ID を発行する",
     async (origin) => {
       const codexMutate = vi.fn(async (_payload: unknown) => "{}");
-      const agentCodexMutate = vi.fn(async () => "{}");
       registerIpcRouter({
         codexMutate,
-        agentCodexMutate,
       } as unknown as NapiBackendLike);
       const payload = {
         projectId: "p1",
@@ -6721,8 +6719,6 @@ describe("registerIpcRouter fail-soft logging", () => {
         ok: false,
         error: expect.stringContaining("originalTransactionId"),
       });
-      expect((await dispatch("agent_codex_mutate", supplied)).ok).toBe(false);
-      expect(agentCodexMutate).not.toHaveBeenCalled();
       expect(codexMutate).not.toHaveBeenCalled();
 
       for (const input of [supplied, payload]) {
