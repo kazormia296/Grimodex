@@ -1,9 +1,6 @@
 import { expect, it, vi } from "vitest";
-import {
-  chatPageRef,
-  parseChatPageInput,
-  parseStoredChatPage,
-} from "./chatPage.js";
+import { parseChatPageInput, parseStoredChatPage } from "./chatPage.js";
+import { chatPageRef } from "./chatPageBridge.js";
 import {
   parseMastraAgentTurnAnswerRequest,
   parseMastraAgentTurnQuestionPayload,

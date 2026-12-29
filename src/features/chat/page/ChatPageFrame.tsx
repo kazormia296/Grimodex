@@ -1,7 +1,8 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { chatPageRef, type ChatPage } from "@/../electron/shared/chatPage";
+import type { ChatPage } from "@/../electron/shared/chatPage";
 import {
+  chatPageRef,
   CHAT_PAGE_URL,
   CHAT_PAGE_SANDBOX,
   CHAT_PAGE_MAX_HEIGHT,
