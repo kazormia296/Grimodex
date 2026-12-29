@@ -2,7 +2,7 @@
 // These tests fix the project gate, read order, CSR/1 Codex visibility rule,
 // and result shape. Renderer parity is updated separately in PR-3d. Relative
 // imports only (the electron vitest config has no `@` alias).
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   MAX_APPLIED_PHASES,
   MAX_EXPOSURE_ITEMS,
@@ -31,6 +31,7 @@ import {
   createChronicleReadExecutors,
 } from "./chronicleReadExecutors.js";
 import { CORE_READ_TOOL_NAMES } from "./readExecutors.js";
+import * as orderFlag from "./chronicleAuthorOrderFlag.js";
 
 const event = (id: string, over: Partial<EventRow> = {}): EventRow => ({
   id,
@@ -83,6 +84,7 @@ const NODES: CoreTreeNode[] = [
 ];
 
 interface World {
+  listAuthorOrders?: (projectId: string) => Promise<unknown>;
   projectId?: string;
   nodes?: CoreTreeNode[];
   activeSceneId?: string | null;
@@ -175,6 +177,7 @@ function makeCtx(world: World = {}) {
     getUiLanguage,
     chronicle,
     resultTokenCap: world.resultTokenCap,
+    listAuthorOrders: world.listAuthorOrders,
   };
   return {
     executors: createChronicleReadExecutors(ctx),
@@ -185,6 +188,183 @@ function makeCtx(world: World = {}) {
     nodes,
   };
 }
+
+describe("年表の読み取り結果の前後登録", () => {
+  afterEach(() => vi.restoreAllMocks());
+  const tools = [
+    ["list_events", {}],
+    ["get_event_detail", { eventId: "a" }],
+    ["get_character_timeline", { codexId: "visible" }],
+    ["get_chronicle_state", {}],
+  ] as const;
+  const item = (eventId: string) => ({ kind: "event", eventId });
+  const start = { kind: "scene", sceneId: "s1" };
+  const order = (before: object, after: object) => ({
+    before,
+    after,
+    seen: { before: before === start ? { version: 0 } : 0, after: 0 },
+    orderId: "internal",
+    semanticKey: "internal",
+    rowVersion: 7,
+    createdAt: "internal",
+    savedMark: "undetermined",
+  });
+  const pair = (before: string, after: string) => ({
+    before:
+      before === "s1"
+        ? { kind: "scene", title: "scene-s1" }
+        : { kind: "event", title: `title-${before}` },
+    after: { kind: "event", title: `title-${after}` },
+    relation: "before",
+  });
+  const events = [
+    event("a", { primaryCodexId: "visible" }),
+    event("b"),
+    event("c"),
+    event("primary", { primaryCodexId: "hidden-person" }),
+    event("location", { locationCodexId: "hidden-place" }),
+    event("participant"),
+  ];
+  const rows = [
+    order(start, item("a")),
+    order(item("a"), item("b")),
+    ...["primary", "location", "participant"].flatMap((id) => [
+      order(item("a"), item(id)),
+      order(item(id), item("c")),
+    ]),
+  ];
+  function setup(enabled = true) {
+    if (enabled)
+      vi.spyOn(
+        orderFlag,
+        "CHRONICLE_AUTHOR_ORDERS_FOR_AI",
+        "get",
+      ).mockReturnValue(true);
+    const listAuthorOrders = vi.fn(async () => rows);
+    const { chronicle, executors } = makeCtx({
+      events,
+      participants: [
+        { eventId: "participant", codexEntryId: "hidden-guest", role: null },
+      ],
+      listAuthorOrders,
+    });
+    const hidden = (ids: readonly string[]) =>
+      new Set(ids.filter((id) => id.startsWith("hidden-")));
+    chronicle.listHiddenCodexIds.mockImplementation(async (_, ids) =>
+      hidden(ids),
+    );
+    chronicle.listHiddenCodexIdsWithEvidence.mockImplementation(
+      async (_, ids) => ({ hidden: hidden(ids) }),
+    );
+    return { executors, listAuthorOrders };
+  }
+
+  it.each(tools)(
+    "%s: 門が閉じている時は登録を読まず欄も出さない",
+    async (tool, args) => {
+      expect(orderFlag.CHRONICLE_AUTHOR_ORDERS_FOR_AI).toBe(false);
+      const { executors, listAuthorOrders } = setup(false);
+      expect((await executors[tool](args)).content).not.toHaveProperty(
+        "authorOrders",
+      );
+      expect(listAuthorOrders).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(tools)(
+    "%s: 隠した人物・場所・参加者の両側の登録と、それを経由する推移を除く",
+    async (tool, args) => {
+      const { executors, listAuthorOrders } = setup();
+      for (const exposure of [false, true]) {
+        const result = await executors[tool](args, undefined, exposure);
+        expect(listAuthorOrders).toHaveBeenCalledWith("p1");
+        expect(result.content).toHaveProperty("authorOrders", {
+          registered: [pair("s1", "a"), pair("a", "b")],
+          inferred: [pair("s1", "b")],
+        });
+        expect(result.tokensUsed).toBe(JSON.stringify(result.content).length);
+      }
+    },
+  );
+
+  it.each(tools)("%s: 登録の管理欄を送らない", async (tool, args) => {
+    const { executors } = setup();
+    const result = await executors[tool](args);
+    expect(result.content).toHaveProperty("authorOrders");
+    expect(JSON.stringify(result)).not.toMatch(
+      /order_?id|semantic_?key|row_?version|created_?at|saved_?mark|internal|"seen"/iu,
+    );
+  });
+
+  it("複数の経路と登録済みの推移は重複せず、削除・版違いの端点を経由しない", async () => {
+    const { executors, listAuthorOrders } = setup();
+    listAuthorOrders.mockResolvedValue([
+      order(start, item("a")),
+      order(item("a"), item("b")),
+      order(start, item("b")),
+      order(item("b"), item("c")),
+      order(item("missing"), item("c")),
+      { ...order(item("c"), item("a")), seen: { before: 1, after: 0 } },
+    ]);
+    expect((await executors.list_events({})).content).toHaveProperty(
+      "authorOrders",
+      {
+        registered: [
+          pair("s1", "a"),
+          pair("a", "b"),
+          pair("s1", "b"),
+          pair("b", "c"),
+        ],
+        inferred: [pair("s1", "c"), pair("a", "c")],
+      },
+    );
+  });
+
+  it.each([
+    { total: 200, transitive: false },
+    { total: 201, transitive: false },
+    { total: 200, transitive: true },
+    { total: 201, transitive: true },
+  ])(
+    "隠した組を除き $total 組（推移あり: $transitive）の上限と案内",
+    async ({ total, transitive }) => {
+      vi.spyOn(
+        orderFlag,
+        "CHRONICLE_AUTHOR_ORDERS_FOR_AI",
+        "get",
+      ).mockReturnValue(true);
+      const extra = Array.from(
+        { length: transitive ? total - 3 : total },
+        (_, i) => event(String(i)),
+      );
+      const { executors, chronicle } = makeCtx({
+        events: [...events, ...extra],
+        listAuthorOrders: async () => [
+          order(start, item("primary")),
+          ...extra.map(({ id }) => order(start, item(id))),
+          ...(transitive
+            ? [order(item("a"), item("b")), order(item("b"), item("c"))]
+            : []),
+        ],
+      });
+      chronicle.listHiddenCodexIds.mockResolvedValue(
+        new Set(["hidden-person"]),
+      );
+      const { content } = await executors.list_events({});
+      expect(content).toHaveProperty("authorOrders", {
+        registered: [
+          ...extra.slice(0, 200).map(({ id }) => pair("s1", id)),
+          ...(transitive ? [pair("a", "b"), pair("b", "c")] : []),
+        ],
+        inferred: transitive && total === 200 ? [pair("a", "c")] : [],
+        ...(total === 201 && { notice: "ほかにも登録があります" }),
+      });
+      expect(
+        JSON.stringify(content).split("ほかにも登録があります").length - 1,
+      ).toBe(total - 200);
+    },
+  );
+});
 
 describe("Chronicle Codex exposure", () => {
   const participants: ParticipantRow[] = [

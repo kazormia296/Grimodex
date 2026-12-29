@@ -24,6 +24,12 @@ import {
   eventSpan,
 } from "../features/chronicle/chronicleSpan.js";
 import { sortChronicleEvents } from "../features/chronicle/chronicleOrder.js";
+import type {
+  EventRow,
+  ParticipantRow,
+} from "../features/chronicle/eventRows.js";
+import { CHRONICLE_AUTHOR_ORDERS_FOR_AI } from "./chronicleAuthorOrderFlag.js";
+import { projectAuthorOrders } from "./chronicleAuthorOrders.js";
 import { fitChronicleList } from "./chronicleListBudget.js";
 import {
   chronicleToolScene,
@@ -133,6 +139,52 @@ async function readVisibility(
   };
 }
 
+async function readToolVisibility(
+  ctx: CoreChronicleReadContext,
+  projectId: string,
+  ids: readonly string[],
+  rows: readonly ChronicleCodexNameRow[] | undefined,
+  exposure: Exposure | undefined,
+  events: EventRow[],
+  allParticipants?: ParticipantRow[],
+) {
+  if (!CHRONICLE_AUTHOR_ORDERS_FOR_AI || !ctx.listAuthorOrders) {
+    return {
+      ...(await readVisibility(ctx, projectId, ids, rows, exposure)),
+      orders: {},
+    };
+  }
+  const participants =
+    allParticipants ?? (await ctx.chronicle.listParticipants(projectId));
+  const orders = await ctx.listAuthorOrders(projectId);
+  const candidates = collectChronicleCandidateCodexIds({
+    events,
+    participants,
+    codexNames: new Map(),
+    mentionedCodexIds: ids,
+  });
+  const visibility = await readVisibility(
+    ctx,
+    projectId,
+    candidates,
+    rows,
+    exposure,
+  );
+  const tree = ctx.getTreeState();
+  if (tree.projectId !== projectId)
+    throw new Error("Chronicle project changed");
+  const authorOrders = projectAuthorOrders(
+    orders,
+    projectId,
+    events,
+    participants,
+    visibility.hidden,
+    tree.nodes,
+    ctx.chronicle.getReadingOrder(tree.nodes),
+  );
+  return { ...visibility, orders: { authorOrders } };
+}
+
 /** 作中順イベント一覧（kind フィルタ可）。XPROJ=events の reader が project gate。 */
 export async function listEvents(
   ctx: CoreChronicleReadContext,
@@ -165,15 +217,16 @@ export async function listEvents(
       ),
     ),
   ];
-  const { hidden, finishExposure } = await readVisibility(
+  const { hidden, finishExposure, orders } = await readToolVisibility(
     ctx,
     projectId,
     ids,
     rows,
     exposure,
+    events,
   );
   const { content, tokensUsed } = fitChronicleList(
-    { currentScene },
+    { currentScene, ...orders },
     sortChronicleEvents(filtered, calendar).map((e) => {
       const { position, relation } = markOf(e);
       return {
@@ -251,17 +304,20 @@ export async function getEventDetail(
 
   const [
     { names, rows },
-    participants,
+    allParticipants,
     allSceneEvents,
     allRelations,
     calendarRow,
   ] = await Promise.all([
     readNames(ctx, projectId, exposure),
-    ctx.chronicle.listParticipants(projectId, [eventId]),
+    CHRONICLE_AUTHOR_ORDERS_FOR_AI && ctx.listAuthorOrders
+      ? ctx.chronicle.listParticipants(projectId)
+      : ctx.chronicle.listParticipants(projectId, [eventId]),
     ctx.chronicle.getSceneEvents(projectId),
     ctx.chronicle.listRelations(projectId),
     ctx.chronicle.getCalendar(projectId),
   ]);
+  const participants = allParticipants.filter((p) => p.eventId === eventId);
   const ids = [
     ...new Set(
       [
@@ -271,12 +327,14 @@ export async function getEventDetail(
       ].filter((id): id is string => id != null),
     ),
   ];
-  const { hidden, finishExposure } = await readVisibility(
+  const { hidden, finishExposure, orders } = await readToolVisibility(
     ctx,
     projectId,
     ids,
     rows,
     exposure,
+    events,
+    allParticipants,
   );
   const calendar = calendarRow ? calendarFromRow(calendarRow) : null;
   const lang: DateLang = ctx.getUiLanguage();
@@ -357,6 +415,7 @@ export async function getEventDetail(
       })),
     ...revealOf(ev.id),
     currentScene,
+    ...orders,
   };
   return {
     ...result(ctx, "get_event_detail", content, `Event '${ev.title}'`),
@@ -395,12 +454,14 @@ export async function getCharacterTimeline(
       ctx.chronicle.getCalendar(projectId),
       readNames(ctx, projectId, exposure),
     ]);
-  const { hidden, finishExposure } = await readVisibility(
+  const { hidden, finishExposure, orders } = await readToolVisibility(
     ctx,
     projectId,
     [codexId],
     rows,
     exposure,
+    events,
+    participants,
   );
   if (hidden.has(codexId))
     return {
@@ -442,7 +503,7 @@ export async function getCharacterTimeline(
 
   const daysPerYear = calendar?.daysPerYear ?? 0;
   const { content, tokensUsed } = fitChronicleList(
-    { character: names.get(codexId) ?? codexId, currentScene },
+    { character: names.get(codexId) ?? codexId, currentScene, ...orders },
     sortChronicleEvents(involved, calendar).map((e) => {
       const { position, relation } = markOf(e);
       return {
@@ -524,12 +585,14 @@ export async function getChronicleState(
     participants,
     codexNames: names,
   });
-  const { hidden, finishExposure } = await readVisibility(
+  const { hidden, finishExposure, orders } = await readToolVisibility(
     ctx,
     projectId,
     ids,
     rows,
     exposure,
+    events,
+    participants,
   );
   const input = dropHiddenCodexFromChronicleInput(
     { events, participants, codexNames: names },
@@ -573,7 +636,7 @@ export async function getChronicleState(
     ...result(
       ctx,
       "get_chronicle_state",
-      content,
+      { ...content, ...orders },
       `Chronicle state at scene (${anchor.source})`,
     ),
     ...finishExposure?.([

@@ -1,4 +1,5 @@
 import i18next from "@/lib/i18n";
+import { invoke } from "@/lib/tauri";
 import { readScenePhase, useTreeStore } from "@/features/tree/treeStore";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import { listNodes } from "@/features/tree/api";
@@ -60,6 +61,8 @@ export function createLegacyChronicleReadContext(
         ],
       };
     },
+    listAuthorOrders: (projectId) =>
+      invoke("narrative_author_order_list", { projectId }),
     countTokens: (text) => countTokens(text),
     getUiLanguage: () => (i18next.language === "en" ? "en" : "ja"),
     chronicle: {

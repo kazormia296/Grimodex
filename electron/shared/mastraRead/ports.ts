@@ -385,6 +385,8 @@ export type CoreChronicleReadContext = Pick<
   "getTreeState" | "countTokens" | "getUiLanguage"
 > & {
   readonly chronicle: CoreChronicleData;
+  /** 作者向けの応答は直接返さず、年表の道具で公開できる組に絞る。 */
+  listAuthorOrders?(projectId: string): Promise<unknown>;
   readonly resultTokenCap?: number;
 };
 

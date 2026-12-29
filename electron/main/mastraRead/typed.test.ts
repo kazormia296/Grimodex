@@ -9,7 +9,7 @@ import type {
 import type { FtsScope } from "../../shared/mastraRead/ports.js";
 import type { MainIssuedCallerIdentity } from "../profileEgress.js";
 import { MainReadError } from "./errors.js";
-import { createMainTypedReads } from "./typed.js";
+import { createMainTypedReads, readMainAuthorOrders } from "./typed.js";
 
 const IDENTITY: MainIssuedCallerIdentity = {
   profileId: "profile-1",
@@ -31,12 +31,27 @@ function backendWith(overrides: Record<string, unknown> = {}) {
       wire({ foreshadows: [], setups: [] }),
     ),
     foreshadowListOpenForContext: vi.fn(async () => wire([])),
+    narrativeAuthorOrderList: vi.fn(async () => wire([])),
     ...overrides,
   };
   return { methods, backend: methods as unknown as NapiBackendLike };
 }
 
 afterEach(() => vi.useRealTimers());
+
+it("前後登録は作品を検証し、一覧の実行前後に turn の継続を確かめる", async () => {
+  const { backend, methods } = backendWith();
+  const assertLive = vi.fn();
+  const trackInFlight = vi.fn();
+  const read = (id: string) =>
+    readMainAuthorOrders(backend, { assertLive, trackInFlight }, id);
+  await expect(read("")).rejects.toThrow();
+  expect(methods.narrativeAuthorOrderList).not.toHaveBeenCalled();
+  await expect(read("p")).resolves.toEqual([]);
+  expect(methods.narrativeAuthorOrderList).toHaveBeenCalledExactlyOnceWith("p");
+  expect(assertLive).toHaveBeenCalledTimes(2);
+  expect(trackInFlight).toHaveBeenCalledOnce();
+});
 
 describe("the five typed reads call their own Native method", () => {
   it("fts_search: project, query, scope and limit in Native's order", async () => {
@@ -258,13 +273,14 @@ describe("the caller timeouts", () => {
   });
 });
 
-describe("the four commands do not use `deps` (DR-MP4-6)", () => {
+describe("the typed commands do not use `deps` (DR-MP4-6)", () => {
   const KEYS = [
     "fts_search",
     "codex_semantic_search",
     "events_semantic_search",
     "foreshadow_list_with_labels",
     "foreshadow_list_open_for_context",
+    "narrative_author_order_list",
   ] as const;
   const ARGS: Record<(typeof KEYS)[number], Record<string, unknown>> = {
     fts_search: { projectId: "p", query: "q", scope: "codex", limit: 1 },
@@ -282,6 +298,7 @@ describe("the four commands do not use `deps` (DR-MP4-6)", () => {
     },
     foreshadow_list_with_labels: { projectId: "p" },
     foreshadow_list_open_for_context: { projectId: "p" },
+    narrative_author_order_list: { projectId: "p" },
   };
 
   /** The function node of `run`'s source, parsed. */
