@@ -68,6 +68,7 @@ impl Backend {
             let caller = wire::caller(&wire::identity(caller)?);
             let key = wire::key(key)?;
             let envelope = envelope.map(wire::envelope).transpose()?;
+            supervisor.ensure_scene_open(&owner)?;
             let step = match wire::read(step)? {
                 wire::Action::Issue if close.is_none() => Step::Issue,
                 wire::Action::Consume { authorization } if close.is_some() => {
@@ -224,6 +225,7 @@ impl Backend {
                 let parsed = wire::parsed(parsed)?;
                 let mut save = Box::pin(async move {
                     let supervisor = &state.post_effect_dispatch;
+                    supervisor.ensure_scene_open(&owner)?;
                     let result = supervisor
                         .registry
                         .save_post_effect_scene_result(&owner, &key, parsed)
@@ -258,24 +260,8 @@ impl Backend {
         abnormal: Option<Value>,
     ) -> napi::Result<Value> {
         self.dispatch_task(move |state| {
-            let supervisor = &state.post_effect_dispatch;
             let abnormal = abnormal.map(wire::read::<wire::Abnormal>).transpose()?;
-            let finish = || {
-                supervisor.registry.finish_post_effect_run(
-                    &owner,
-                    abnormal.as_ref().map(|e| WorkerError {
-                        message: e.message.clone(),
-                    }),
-                )
-            };
-            let result = match finish() {
-                Err(Reject::Database(_) | Reject::StateChanged) => finish(),
-                result => result,
-            };
-            if let Err(error) = &result {
-                supervisor.recover(&owner, error.kind());
-            }
-            let f = result?;
+            let f = state.post_effect_dispatch.finish(&owner, abnormal)?;
             Ok(json!({"status":f.status,"annotationCount":f.annotation_count,"summary":f.summary}))
         })
         .await
