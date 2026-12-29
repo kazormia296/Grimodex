@@ -360,8 +360,14 @@ describe("buildAuthorshipReportV2", () => {
     });
     const plain = { ...zero, unmarked: 2, total: 2, humanRatio: 1 };
     expect(chapter.scenes[1].totals).toEqual(plain);
-    expect(chapter.totals).toEqual(plain);
-    expect(report.totals).toEqual(plain);
+    expect(chapter.totals).toEqual({
+      ...plain,
+      uncounted: [{ sceneIndex: 0, reason: "invalid-json" }],
+    });
+    expect(report.totals).toEqual({
+      ...plain,
+      uncounted: [{ chapterIndex: 0, sceneIndex: 0, reason: "invalid-json" }],
+    });
     expect(JSON.stringify(report)).not.toContain("これは本文");
   });
 
@@ -387,7 +393,17 @@ describe("buildAuthorshipReportV2", () => {
       { ...zero, unmarked: 3, total: 3, humanRatio: 1 },
       { ...zero, unmarked: 4, total: 4, humanRatio: 1 },
     ]);
-    expect(totals).toEqual({ ...zero, unmarked: 7, total: 7, humanRatio: 1 });
+    expect(totals).toEqual({
+      ...zero,
+      unmarked: 7,
+      total: 7,
+      humanRatio: 1,
+      uncounted: [
+        { unparented: true, sceneIndex: 0, reason: "invalid-json" },
+        { unparented: true, sceneIndex: 1, reason: "invalid-json" },
+        { unparented: true, sceneIndex: 2, reason: "invalid-json" },
+      ],
+    });
   });
 
   it.each(["codexContent", "codexSummary", "snippets"] as const)(
@@ -466,5 +482,41 @@ describe("buildAuthorshipReportV2", () => {
       },
     });
     expect(JSON.stringify(report)).not.toContain("目印");
+  });
+
+  it("壊れた本文だけの章でも章と全体の uncounted に位置を残す", () => {
+    const { chapters, totals } = buildAuthorshipReportV2({
+      ...empty,
+      chapters: [
+        { id: "c", title: "章", scenes: [scene("1", "{これは本文}")] },
+      ],
+    });
+    expect.soft(chapters[0].totals).toEqual({
+      ...zero,
+      uncounted: [{ sceneIndex: 0, reason: "invalid-json" }],
+    });
+    expect.soft(totals).toEqual({
+      ...zero,
+      uncounted: [{ chapterIndex: 0, sceneIndex: 0, reason: "invalid-json" }],
+    });
+  });
+
+  it("uncounted は章内と章外の場面の元の位置を入力順に示し、知識を含めない", () => {
+    const scenes = [scene("1", null), scene("2", "{未完"), scene("3", "{未完")];
+    const { chapters, totals } = buildAuthorshipReportV2({
+      ...empty,
+      chapters: [...mixed.chapters, { id: "d", title: "次章", scenes }],
+      unparentedScenes: [scene("4", "平文"), scene("5", "{未完")],
+      knowledge: { ...empty.knowledge, snippets: ["{未完"] },
+    });
+    expect(chapters[1].totals.uncounted).toEqual([
+      { sceneIndex: 1, reason: "invalid-json" },
+      { sceneIndex: 2, reason: "invalid-json" },
+    ]);
+    expect(totals.uncounted).toEqual([
+      { chapterIndex: 1, sceneIndex: 1, reason: "invalid-json" },
+      { chapterIndex: 1, sceneIndex: 2, reason: "invalid-json" },
+      { unparented: true, sceneIndex: 1, reason: "invalid-json" },
+    ]);
   });
 });

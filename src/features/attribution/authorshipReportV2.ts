@@ -35,7 +35,11 @@ export interface AuthorshipReportV2Input {
 type Totals = AuthorshipTotals & AuthorshipCounts;
 
 type UncountedRow = { index: number; reason: "invalid-json" };
-type TextTotals = Totals & { uncounted?: UncountedRow[] };
+type UncountedScene = { sceneIndex: number; reason: UncountedRow["reason"] };
+type UncountedBody = UncountedScene &
+  ({ chapterIndex: number } | { unparented: true });
+type WithUncounted<T> = Totals & { uncounted?: T[] };
+type TextTotals = WithUncounted<UncountedRow>;
 
 interface SceneReport {
   id: string;
@@ -51,11 +55,11 @@ export interface AuthorshipReportV2 {
   projectId: string;
   projectTitle: string;
   generatedAt: string;
-  totals: Totals;
+  totals: WithUncounted<UncountedBody>;
   chapters: {
     id: string;
     title: string;
-    totals: Totals;
+    totals: WithUncounted<UncountedScene>;
     scenes: SceneReport[];
   }[];
   unparentedScenes: SceneReport[];
@@ -100,6 +104,10 @@ function sum<T>(
   };
 }
 
+function withUncounted<T>(totals: Totals, uncounted: T[]): WithUncounted<T> {
+  return uncounted.length ? { ...totals, uncounted } : totals;
+}
+
 function sumText(
   items: readonly SavedText[],
   count = countJsonOrPlain,
@@ -118,7 +126,17 @@ function sumText(
     }
     return count(text);
   });
-  return uncounted.length ? { ...totals, uncounted } : totals;
+  return withUncounted(totals, uncounted);
+}
+
+function uncountedScenes(scenes: SceneReport[]): UncountedScene[] {
+  const uncounted: UncountedScene[] = [];
+  for (const [sceneIndex, scene] of scenes.entries()) {
+    for (const { reason } of scene.totals.uncounted ?? []) {
+      uncounted.push({ sceneIndex, reason });
+    }
+  }
+  return uncounted;
 }
 
 function reportScene({ id, title, content }: SceneInput): SceneReport {
@@ -132,16 +150,24 @@ function reportScene({ id, title, content }: SceneInput): SceneReport {
 export function buildAuthorshipReportV2(
   input: AuthorshipReportV2Input,
 ): AuthorshipReportV2 {
-  const chapters = input.chapters.map(({ id, title, scenes }) => {
+  const uncounted: UncountedBody[] = [];
+  const chapters = input.chapters.map(({ id, title, scenes }, chapterIndex) => {
     const reports = scenes.map(reportScene);
+    const skipped = uncountedScenes(reports);
+    for (const scene of skipped) uncounted.push({ chapterIndex, ...scene });
+    const totals = sum(reports, (s) => s.totals);
     return {
       id,
       title,
-      totals: sum(reports, (s) => s.totals),
+      totals: withUncounted(totals, skipped),
       scenes: reports,
     };
   });
   const unparentedScenes = input.unparentedScenes.map(reportScene);
+  for (const scene of uncountedScenes(unparentedScenes)) {
+    uncounted.push({ unparented: true, ...scene });
+  }
+  const totals = sum([...chapters, ...unparentedScenes], (s) => s.totals);
   const { codexContents, codexSummaries, snippets } = input.knowledge;
   return {
     schema: "grimodex/ai-use-authorship-report/v2",
@@ -151,7 +177,7 @@ export function buildAuthorshipReportV2(
     projectId: input.projectId,
     projectTitle: input.projectTitle,
     generatedAt: input.generatedAt,
-    totals: sum([...chapters, ...unparentedScenes], (entry) => entry.totals),
+    totals: withUncounted(totals, uncounted),
     chapters,
     unparentedScenes,
     knowledge: {
