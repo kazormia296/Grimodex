@@ -202,6 +202,36 @@ vi.mock("@/features/codex/multiwindow/codexSelectionRouting", () => ({
   requestOpenInCodex: openEntry,
 }));
 
+it("ページの読み込み中も失敗後も返事の本文を表示する", async () => {
+  let fail!: (error: Error) => void;
+  const load = vi.fn(
+    () =>
+      new Promise<never>((_, reject) => {
+        fail = reject;
+      }),
+  );
+  vi.doMock("../page/ChatPageCard", load);
+  try {
+    const view = renderMsg();
+    expect(load).not.toHaveBeenCalled();
+    view.unmount();
+    renderMsg({
+      metadata: JSON.stringify({
+        tool_calls: [{ name: "show_page", page: {} }],
+      }),
+    });
+    await waitFor(() => expect(load).toHaveBeenCalledOnce());
+    expect(screen.getByText("本文テキスト")).toBeTruthy();
+    await act(async () => {
+      fail(new Error("chunk unavailable"));
+      await vi.dynamicImportSettled();
+    });
+    expect(screen.getByText("本文テキスト")).toBeTruthy();
+  } finally {
+    vi.doUnmock("../page/ChatPageCard");
+  }
+});
+
 describe("ChatMessage — 関係図", () => {
   const diagram = star(3);
   const figure = {

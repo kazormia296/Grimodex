@@ -5,8 +5,9 @@ import {
   parseMastraAgentTurnAnswerRequest,
   parseMastraAgentTurnQuestionPayload,
 } from "./mastraAgentTurnWire.js";
-import { chatToolRecordParams, toolsForChatRoute } from "./chatFigureTool.js";
-import { createPageTurn, PAGE_SHOWN } from "./chatPageTool.js";
+import { chatToolRecordParams, createPageTurn } from "./chatDisplayTurn.js";
+import { toolsForChatRoute } from "./chatFigureTool.js";
+import { PAGE_SHOWN } from "./chatPageTool.js";
 
 vi.mock("./chatPageAvailability.js", () => ({ CHAT_PAGES_OPEN: true }));
 const args = {

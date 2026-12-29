@@ -87,12 +87,12 @@ import {
   type M4ReadToolName,
 } from "../shared/agentReadToolDefinitions.js";
 import {
-  chatToolAllowed,
   chatToolRecordParams,
   createFigureTurn,
-  SHOW_FIGURE,
-} from "../shared/chatFigureTool.js";
-import { createPageTurn, SHOW_PAGE } from "../shared/chatPageTool.js";
+  createPageTurn,
+} from "../shared/chatDisplayTurn.js";
+import { chatToolAllowed, SHOW_FIGURE } from "../shared/chatFigureTool.js";
+import { SHOW_PAGE } from "../shared/chatPageTool.js";
 import { PAGE_ERRORS } from "../shared/chatPage.js";
 import {
   createMastraUiToolDefinitions,
