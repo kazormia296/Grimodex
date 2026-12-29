@@ -25,7 +25,11 @@
 
 1. 文字列を JSON として parse でき、オブジェクトの `type` が `"doc"`：TipTap JSON。先頭の文字や key の順には頼らない（Rust の `serde_json` は `preserve_order` が有効で、組み立てた文書の key の順は変わりうるが、parse すれば同じ）。
 2. 上に当たらず、許す形式に HTML があり、先頭（空白を除く）が `<`：HTML（断片の詳細欄は `editor.getHTML()` で保存する。`<span data-authorship="ai" ...>`）。
-3. それ以外：平文。全文字が `unmarked`。
+3. それ以外は、次の例外を除いて平文。全文字が `unmarked`。
+   - 先頭（空白を除く）が `{` で JSON として読めない値は、壊れた文書として数えない（`uncounted`）。件数は `uncountedRows` に記録し、その場面の文字数は `null` とする。
+   - 本文・断片の値が列の既定値 `{}` なら 0 字と数える。概要の `{}` は平文として 2 字と数える。
+
+これらの例外について、TS の `countJsonOrPlain`・`countStoredAuthorship` と Rust の数え方は後続の単位で揃える。
 
 列ごとの許す形式：場面・ノート・Codex の本文・詳細値・Phase の本文＝JSON と平文、断片＝JSON・HTML・平文、**概要（`summary`／`summary_override`）＝JSON と平文だけ**（平文の概要が `<` で始まっても HTML と読まない）。
 
@@ -154,7 +158,10 @@ DR-M3-64／問 171 と統合の 12-10 22:00 の決定 C4＝①：**既存の exa
 
 - `reports/authorship-report.json`：`schema: "grimodex/ai-use-authorship-report/v2"`、`basis: "authorship-mark"`、`unit: "utf16-code-unit"`。chapters／scenes の骨格と totals の項目名（`human`・`ai`・`unknown`・`unmarked`・`total`・`humanRatio`）は保つ。totals に `aiByModel: {<model>: 文字数}` を足す。別枠 `knowledge: {codexContent, codexSummary, snippets}`（同じ totals の形）を足す。`scope` は `"body-text-only"` のまま（knowledge は別枠）。
 - AI 監査の bundle：`grimodex/ai-use-audit-bundle/v2`。`legacy-evidence/authorship_spans.jsonl` を廃止（index は `…-index/v2`、他の表の schema は v1 のまま）。他の表の行の選択は「本文の AI の mark」だけで行う。limitations に `ai-origin-is-read-from-authorship-marks-in-content` を足し、`only-source-ai-spans-…` など旧 3 項目を外す。
-- MCP `get_attribution_report`（ツール名と入力 `scene_id` は変えない）：出力は `{schemaVersion: 2, basis, unit, scope: "project"|"scene", totals: {chars, human, ai, unknown, unmarked, aiRatio}, byKind: {scene, note, codexContent, codexSummary, snippet}（project のみ、各 totals の形）, byScene: [{sceneId, sceneTitle, uncounted, human, ai, unknown, unmarked, total}], byModel: [{model, chars}], note}`。byScene の `uncounted` が true の行は、`human`・`ai`・`unknown`・`unmarked`・`total` が null。`spanCount`・`bySource`・`totalCharCount` は廃止し、`note` に新旧の違いを 1 文で書く。
+- MCP `get_attribution_report`（ツール名と入力 `scene_id` は変えない）：出力は `{schemaVersion: 2, basis, unit, scope: "project"|"scene", totals: {chars, human, ai, unknown, unmarked, aiRatio}, uncountedRows, byKind: {scene, note, codexContent, codexSummary, snippet}（project のみ、各 totals の形）, byScene: [{sceneId, sceneTitle, uncounted, human, ai, unknown, unmarked, total}], byModel: [{model, chars}], note}`。
+  - 最上位の `uncountedRows` は数えなかった壊れた行の数で、0 件でも出力する。これらの行は `totals` に含めない。`byScene` の `uncounted` が true の行は、`human`・`ai`・`unknown`・`unmarked`・`total` が null。
+  - `scene_id` で指定した場面の本文が壊れているときは、`totals` は 0、`byScene` は空で、`uncountedRows` が 1 になる。
+  - `spanCount`・`bySource`・`totalCharCount` は廃止し、`note` に新旧の違いを 1 文で書く。読めない値を合計から外したことも `note` に 1 行で書く。
 - **信頼境界**（MCP）：hidden の項目・hidden の Phase は数えない。別作品の `scene_id` は拒否する。今の SQL（`codex_visible_without_scene_for`、`tn.project_id` での絞り込み）と同じ規則を、本文から数える形でも保ち、否定試験を付ける。
 
 ## 11. PR の段階と順

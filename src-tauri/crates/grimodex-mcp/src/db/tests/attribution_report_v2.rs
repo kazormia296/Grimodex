@@ -267,6 +267,59 @@ fn attribution_v2_treats_default_braces_as_empty() {
 }
 
 #[test]
+fn attribution_v2_reads_scenes_and_codex_from_one_snapshot() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let path =
+        std::env::temp_dir().join(format!("mcp-attribution-v2-{}.db", uuid::Uuid::new_v4()));
+    let seed = make_simple_db();
+    insert_project(&seed, "p1", "Novel");
+    insert_scene(&seed, "s", "p1", "Scene", "draft");
+    seed.execute("UPDATE tree_nodes SET content = 'A' WHERE id = 's'", [])
+        .unwrap();
+    summary_entry(&seed, "p1", "e", "BB");
+    seed.backup(
+        rusqlite::MAIN_DB,
+        &path,
+        None::<fn(rusqlite::backup::Progress)>,
+    )
+    .unwrap();
+    let mut reader = open_db(&path).unwrap();
+    let writer_path = path.clone();
+    // 場面を読み終え、Codex の SELECT を準備する時に両方をまとめて保存する。
+    reader
+        .authorizer(Some(move |ctx: AuthContext<'_>| {
+            if let AuthAction::Read {
+                table_name: "codex_entries",
+                column_name: "summary",
+            } = ctx.action
+            {
+                Connection::open(&writer_path)
+                    .unwrap()
+                    .execute_batch(
+                        "BEGIN;
+                         UPDATE tree_nodes SET content = 'CCCC' WHERE id = 's';
+                         UPDATE codex_entries SET summary = 'DDDDD' WHERE id = 'e';
+                         COMMIT;",
+                    )
+                    .unwrap();
+            }
+            Authorization::Allow
+        }))
+        .unwrap();
+    let during = report(&reader, "p1", None);
+    reader
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+        .unwrap();
+    let after = report(&reader, "p1", None);
+    drop(reader);
+    std::fs::remove_file(path).unwrap();
+
+    assert_eq!(during["totals"]["chars"], 3);
+    assert_eq!(after["totals"]["chars"], 9);
+}
+
+#[test]
 fn attribution_v2_reads_inside_caller_transaction() {
     let conn = make_simple_db();
     insert_project(&conn, "p1", "Novel");
