@@ -35,6 +35,7 @@ import { createAgentSendToLLM } from "./chatAgentSendToLLM";
 import * as h from "./chatAgentToolHandlers";
 import {
   stopTurnForAuthorityChange,
+  assertPersistedSessionScope,
   isCapturedProjectCurrent,
   type isCapturedWorkspaceCurrent,
 } from "./chatSessionAuthority";
@@ -523,9 +524,8 @@ export function createChatTurnStoreActions(
             turnSessionId,
             turnProjectId,
           );
-          if (!persistedSession) {
-            throw new Error("chat session project mismatch");
-          }
+          // 起点の復元が一覧の再読込に先行しても、保存済みの範囲で送信する。
+          assertPersistedSessionScope(persistedSession, preflight, i18next);
         } catch (error) {
           failBeforeTransport(error);
           return;

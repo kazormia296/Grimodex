@@ -4596,6 +4596,70 @@ describe("useChatStore", () => {
       );
     });
 
+    it.each(["codexAnchorId", "snippetAnchorId"])(
+      "復元で会話の起点が入った時は範囲を照合してから送信する (%s)",
+      async (anchor) => {
+        const projectSession = { ...session1, nodeId: null };
+        useChatStore.setState({
+          chatScope: "project",
+          sessions: [projectSession],
+          activeSessionId: projectSession.id,
+        });
+        mockGetSessionForProject.mockResolvedValueOnce({
+          ...projectSession,
+          [anchor]: "restored",
+        });
+        mockStreamResponse("返事");
+        await useChatStore.getState().sendMessage("質問");
+        expect(mockGetSessionForProject).toHaveBeenCalledOnce();
+        expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+        expect(mockAddMessage).not.toHaveBeenCalled();
+        expect(chatApi.listSummaries).not.toHaveBeenCalled();
+      },
+    );
+
+    it("会話の紐づけを復元しても生成中の返事を保存する", async () => {
+      const { reloadRestoredChatLinks } =
+        await import("@/application/composition/restoredLinkListsComposition");
+      useProjectStore.setState({ currentProjectId: session1.projectId });
+      useChatStore.setState({
+        chatScope: "project",
+        sessions: [{ ...session1, nodeId: null }],
+        activeSessionId: session1.id,
+      });
+      const started = deferred<StreamCallbacks>();
+      mockSendChatMessageStream.mockImplementationOnce(
+        async (_messages, _params, callbacks) => {
+          started.resolve(callbacks);
+          return () => {};
+        },
+      );
+      const running = useChatStore.getState().sendMessage("質問");
+      const stream = await Promise.race([started.promise, running]);
+      if (!stream)
+        throw new Error(useChatStore.getState().error ?? "No stream");
+      stream.onTextDelta("返事");
+      const { pinsVersion } = useChatStore.getState();
+      try {
+        await reloadRestoredChatLinks(session1.projectId);
+        expect(useChatStore.getState()).toMatchObject({
+          activeSessionId: session1.id,
+          isStreaming: true,
+          pinsVersion: pinsVersion + 1,
+        });
+        expect(mockListSessions).not.toHaveBeenCalled();
+      } finally {
+        stream.onDone({ stopReason: "end_turn" });
+        await running;
+      }
+      expect(mockAddMessage).toHaveBeenCalledWith(
+        session1.id,
+        "assistant",
+        "返事",
+        expect.anything(),
+      );
+    });
+
     it("validates persisted session ownership before reading turn sources", async () => {
       mockGetSessionForProject.mockResolvedValueOnce(null);
       useChatStore.setState({

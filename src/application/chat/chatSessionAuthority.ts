@@ -27,6 +27,32 @@ export function stopTurnForAuthorityChange(control: {
   });
 }
 
+/** 保存済みの会話が同じ作品にあり、起点が送信の範囲と食い違わないことを確かめる。 */
+export function assertPersistedSessionScope(
+  session: ChatSession | null | undefined,
+  turn: {
+    chatScope: ChatScope;
+    effectiveSceneId: string | null | undefined;
+    scopeAnchorId: string | null | undefined;
+  },
+  messages: { t(key: "chat.loadSessionsFailed"): string },
+): void {
+  if (!session) throw new Error("chat session project mismatch");
+  const { codexAnchorId, snippetAnchorId } = resolveScopeSessionKey(
+    turn.chatScope,
+    turn.effectiveSceneId,
+    turn.scopeAnchorId,
+  );
+  if (
+    (session.codexAnchorId != null &&
+      session.codexAnchorId !== codexAnchorId) ||
+    (session.snippetAnchorId != null &&
+      session.snippetAnchorId !== snippetAnchorId)
+  ) {
+    throw new Error(messages.t("chat.loadSessionsFailed"));
+  }
+}
+
 // Async session reads can finish after a scope/project transition. Only the
 // newest request for each surface may publish its result.
 let _sessionListGeneration = 0;

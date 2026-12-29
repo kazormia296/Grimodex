@@ -1,0 +1,33 @@
+{
+  "strictness": ["always", "mentioned", "suppress", "hidden"],
+  "step": {
+    "always": {
+      "none": "always",
+      "always": "always",
+      "mentioned": "mentioned",
+      "suppress": "suppress",
+      "hidden": "always"
+    },
+    "mentioned": {
+      "none": "mentioned",
+      "always": "always",
+      "mentioned": "mentioned",
+      "suppress": "suppress",
+      "hidden": "mentioned"
+    },
+    "suppress": {
+      "none": "suppress",
+      "always": "always",
+      "mentioned": "mentioned",
+      "suppress": "suppress",
+      "hidden": "suppress"
+    },
+    "hidden": {
+      "none": "hidden",
+      "always": "always",
+      "mentioned": "mentioned",
+      "suppress": "suppress",
+      "hidden": "hidden"
+    }
+  }
+}

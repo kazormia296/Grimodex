@@ -11809,6 +11809,72 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     });
   });
 
+  it("画面の削除と復元で紐づけの指示と応答を個別に検査する", async () => {
+    const { backend } = fakeBackend();
+    const identity = mutationIdentity("delete");
+    const linkSnapshot = { receiptId: "receipt", count: 2, unreadable: 1 };
+    const wire = { version: 1, deletedPhases: [], linkSnapshot };
+    const codexDelete = vi.fn(async () => JSON.stringify(wire));
+    const scene = { ...linkSnapshot, sceneId: "s" };
+    const treeNodeDelete = vi.fn(async () =>
+      JSON.stringify({
+        sceneLinkSnapshots: [scene, { ...scene, unreadable: -1 }],
+      }),
+    );
+    const skipped = { kind: "tag", reason: "missing", count: 1 };
+    const codexCreate = vi.fn(async () =>
+      JSON.stringify({
+        skippedLinks: [skipped, { ...skipped, reason: "invalid" }],
+        linksExpired: "yes",
+        brokenLinks: ["entryHidden", null, "unknown", "phaseHidden"],
+      }),
+    );
+    const handlers = {
+      backend: { ...backend, codexDelete, codexCreate, treeNodeDelete },
+      shell: noShell,
+    };
+    const payload = { ...identity, collectLinks: true };
+    expect(await dispatchInvoke("codex_delete", { payload }, handlers)).toEqual(
+      { ok: true, value: wire },
+    );
+    expect(codexDelete).toHaveBeenCalledWith(payload);
+    codexDelete.mockResolvedValueOnce(
+      JSON.stringify({
+        ...wire,
+        linkSnapshot: { ...linkSnapshot, count: null },
+      }),
+    );
+    expect(
+      await dispatchInvoke(
+        "codex_delete",
+        { payload: { ...identity, collectLinks: "true" } },
+        handlers,
+      ),
+    ).toEqual({ ok: true, value: { version: 1, deletedPhases: [] } });
+    expect(codexDelete).toHaveBeenLastCalledWith(identity);
+    expect(
+      await dispatchInvoke(
+        "tree_node_delete",
+        { payload: { ...payload, nodeId: "s" } },
+        handlers,
+      ),
+    ).toEqual({ ok: true, value: { sceneLinkSnapshots: [scene] } });
+    expect(
+      await dispatchInvoke(
+        "codex_create",
+        { payload: { ...identity, linkReceiptId: [] } },
+        handlers,
+      ),
+    ).toEqual({
+      ok: true,
+      value: {
+        skippedLinks: [skipped],
+        brokenLinks: ["entryHidden", "phaseHidden"],
+      },
+    });
+    expect(codexCreate).toHaveBeenCalledWith(identity);
+  });
+
   it("手動削除の応答に段階と付箋の控えを添える", async () => {
     const { backend } = fakeBackend();
     const payload = {
@@ -12311,6 +12377,33 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       );
       expect(accepted.ok).toBe(true);
       expect(calls).toContainEqual({ method, args: [payload] });
+
+      if (command === "snippet_delete") {
+        for (const [input, kept] of [
+          [{ usageCount: 3, sourceChatMessageId: 7 }, { usageCount: 3 }],
+          [
+            { usageCount: "3", sourceChatMessageId: "m" },
+            { sourceChatMessageId: "m" },
+          ],
+          [
+            { usageCount: -1, sourceChatMessageId: null },
+            { sourceChatMessageId: null },
+          ],
+        ]) {
+          backend.snippetDelete = async () =>
+            JSON.stringify({ undoJournalId: "j", ...input });
+          expect(
+            await dispatchInvoke(
+              command,
+              { payload },
+              { backend, shell: noShell },
+            ),
+          ).toEqual({
+            ok: true,
+            value: { undoJournalId: "j", ...kept },
+          });
+        }
+      }
 
       const rejected = fakeBackend();
       const historyPayload = {
@@ -12830,6 +12923,22 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       method: "agentApplyUndoJournal",
       args: [payload],
     });
+    for (const direction of ["undo", "redo"]) {
+      const replay = { ...payload, direction, origin: direction };
+      const links =
+        direction === "undo"
+          ? { linkReceiptId: "receipt" }
+          : { collectLinks: true };
+      const response = await dispatchInvoke(
+        "agent_apply_undo_journal",
+        {
+          payload: { ...replay, linkReceiptId: "receipt", collectLinks: true },
+        },
+        { backend, shell: noShell },
+      );
+      expect(response.ok).toBe(true);
+      expect(calls.at(-1)?.args).toEqual([{ ...replay, ...links }]);
+    }
   });
 
   it.each([

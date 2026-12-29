@@ -21,6 +21,7 @@ import {
   getCurrentWorkspaceIdentity,
   isSameWorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
+import { isCurrentReviewWorkspace } from "./reviewWorkspace";
 import { isJapaneseProjectLanguage } from "@/features/ime/language";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
@@ -407,6 +408,10 @@ export function CodexStructureExtractDialog({
     // 押した時に承認されていた項目（待った後に、外れていないかを比べる）と、その関係の内容の印。
     const pressedProjection =
       useCodexStructureExtractionStore.getState().projection;
+    // 切り替えの途中や、画面の内容を作った作業場でない時は、適用しない。
+    if (!pressedProjection || !isCurrentReviewWorkspace(pressedProjection)) {
+      return;
+    }
     const pressedApproved = approvedApplicableKeys(pressedProjection);
     const pressedRelationContents = approvedRelationContents(pressedProjection);
     setApplying(true);
@@ -459,6 +464,8 @@ export function CodexStructureExtractDialog({
       const currentEntries = await readCurrentCodexEntries(projectId).catch(
         () => [],
       );
+      // 読む間に作業場が替わった時も、適用も知らせもしない。
+      if (!isSameWorkspaceIdentity(pressedWorkspace)) return;
       const applied = await applyCodexStructureExtractionReview({
         projectId,
         entries: currentEntries,
@@ -472,11 +479,15 @@ export function CodexStructureExtractDialog({
           );
         },
       });
+      // 適用の途中で作業場が替わり、commit しなかった。知らせず、画面もそのままにする。
+      if (applied === null) return;
       // 全部が外れて何も取り込まなかったときは、承認し直せるように review を残す。
       if (applied === 0 && excludedCount > 0) return;
       toast.success(
         t("codex.structureReview.dialog.applied", { count: applied }),
       );
+      // commit の後に作業場が替わっていたら、いまの作業場の画面には触らない。
+      if (!isSameWorkspaceIdentity(pressedWorkspace)) return;
       void useCodexStore
         .getState()
         .loadEntries()

@@ -1,3 +1,4 @@
+import type { SkippedLink } from "../../../electron/shared/ipcContract.js";
 import { invoke, isTauri } from "@/lib/tauri";
 import { db } from "@/db/client";
 import { treeNodes, codexEntries } from "@/db/schema";
@@ -130,6 +131,7 @@ export async function createTrashItem(
   }
   const payload: CreatePayload = {
     id: options.id ?? crypto.randomUUID(),
+    ...(input.linkReceiptId ? { linkReceiptId: input.linkReceiptId } : {}),
     projectId: input.projectId,
     kind: input.kind,
     subKind: input.subKind,
@@ -165,6 +167,7 @@ export interface RestoreStructuralTrashOptions {
 export interface RestoreStructuralTrashResult {
   newId: string;
   brokenLinks: string[];
+  skippedLinks?: SkippedLink[];
 }
 
 /**

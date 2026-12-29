@@ -8,7 +8,8 @@ use grimodex_core::workspace_schema::is_previous_workspace_schema_write_compatib
 use grimodex_core::write_clock::{clock_target_tables, expected_clock_trigger_names};
 use std::fs;
 
-const V57: &str = "DROP TABLE narrative_author_orders; ALTER TABLE events DROP COLUMN date_origin; PRAGMA user_version=57";
+const V57: &str = "DROP TABLE trash_link_snapshots; DROP TABLE trash_restored_ids; DROP TABLE trash_pending_links; DROP TABLE narrative_author_orders; ALTER TABLE events DROP COLUMN date_origin; PRAGMA user_version=57";
+const V58: &str = "DROP TABLE trash_link_snapshots; DROP TABLE trash_restored_ids; DROP TABLE trash_pending_links; PRAGMA user_version=58";
 const NO_VERSION: &str = "ALTER TABLE narrative_author_orders DROP COLUMN row_version";
 const NO_DIGEST: &str = "ALTER TABLE narrative_codex_context_texts DROP COLUMN field_digest";
 const NO_CONTEXT: &str = "ALTER TABLE tree_nodes DROP COLUMN context_mode";
@@ -31,7 +32,7 @@ fn version(conn: &Connection) -> rusqlite::Result<i32> {
 }
 
 fn verify(conn: &Connection) -> anyhow::Result<()> {
-    assert_eq!(version(conn)?, 58);
+    assert_eq!(version(conn)?, grimodex_core::SCHEMA_VERSION);
     assert!(has_current_schema_checkpoint_invariants(conn)?);
     assert!(!conn
         .prepare("SELECT 1 FROM events WHERE date_origin IS NOT NULL")?
@@ -129,7 +130,10 @@ fn open_workspace(
             to_schema,
             ..
         } => {
-            assert_eq!((from_schema, to_schema), (marker, 58));
+            assert_eq!(
+                (from_schema, to_schema),
+                (marker, grimodex_core::SCHEMA_VERSION)
+            );
             Ok(opened)
         }
         other => anyhow::bail!("{other:?}"),
@@ -150,7 +154,7 @@ fn check_upgrade(entry: Entry, marker: i32, damage: &str, route: Route) -> anyho
     let fast = route == Route::Current && entry != Entry::Restore;
     let omit_context = damage == NO_CONTEXT;
     let full_migration = route == Route::Full
-        || (entry == Entry::Restore && marker == 58 && omit_context);
+        || (entry == Entry::Restore && marker == grimodex_core::SCHEMA_VERSION && omit_context);
     let omit_author = damage.contains("author_reveal_scene_id");
     let recovers = entry == Entry::Open
         || route == Route::Full
@@ -177,7 +181,11 @@ fn check_upgrade(entry: Entry, marker: i32, damage: &str, route: Route) -> anyho
         }
         Ok(values)
     };
-    let message = if marker == 57 { Some("existing") } else { None };
+    let message = if marker == 57 || route == Route::Stamp {
+        Some("existing")
+    } else {
+        None
+    };
     let (before, clock, migration_rows, clock_rows) = db.with_conn(|conn| {
         seed(conn)?;
         assert_eq!(
@@ -194,8 +202,10 @@ fn check_upgrade(entry: Entry, marker: i32, damage: &str, route: Route) -> anyho
              VALUES ('review','p','review','project','model','v1','running',?1)",
             [message],
         )?;
-        if marker <= 57 && route != Route::Stamp {
+        if marker <= 57 {
             conn.execute_batch(V57)?;
+        } else if marker == 58 && route != Route::Stamp {
+            conn.execute_batch(V58)?;
         }
         if marker <= 54 {
             conn.execute_batch(
@@ -322,22 +332,30 @@ fn check_upgrade(entry: Entry, marker: i32, damage: &str, route: Route) -> anyho
 #[test]
 fn migration_routes_preserve_existing_data() -> anyhow::Result<()> {
     use Route::*;
-    for (marker, damage, route) in [
-        (58, "", Current),
-        (58, NO_CONTEXT, Current),
-        (58, "DROP INDEX uq_narrative_author_orders_semantic_key", Full),
+    let mut cases = vec![
+        (59, "", Current),
+        (59, NO_CONTEXT, Current),
+        (59, "DROP INDEX uq_narrative_author_orders_semantic_key", Full),
         (
-            58,
+            59,
             "DROP TRIGGER grimodex_clock_narrative_author_orders_ai",
             Full,
         ),
-        (58, "DROP TABLE narrative_author_orders", Full),
-        (58, "ALTER TABLE events DROP COLUMN date_origin", Full),
+        (59, "DROP TABLE narrative_author_orders", Full),
+        (59, "ALTER TABLE events DROP COLUMN date_origin", Full),
+        (59, NO_VERSION, Reject),
+        (58, "", Differential),
+        (58, "", Stamp),
         (58, NO_VERSION, Reject),
+        (58, NO_CONTEXT, Full),
+        (
+            58,
+            "DROP INDEX uq_narrative_author_orders_semantic_key",
+            Full,
+        ),
         (57, NO_DIGEST, Reject),
         (57, NO_CONTEXT, Full),
         (57, "", Differential),
-        (57, "", Stamp),
         (56, "", Differential),
         (
             56,
@@ -353,12 +371,15 @@ fn migration_routes_preserve_existing_data() -> anyhow::Result<()> {
         (55, "", Differential),
         (54, "", Differential),
         (53, "", Differential),
-        (
-            58,
+    ];
+    for marker in [58, 59] {
+        cases.push((
+            marker,
             "ALTER TABLE events DROP COLUMN author_reveal_scene_id",
             Differential,
-        ),
-    ] {
+        ));
+    }
+    for (marker, damage, route) in cases {
         for entry in [Entry::Restore, Entry::Open, Entry::Direct] {
             eprintln!("{entry:?} {marker} {damage} {route:?}");
             check_upgrade(entry, marker, damage, route)?;
@@ -367,10 +388,10 @@ fn migration_routes_preserve_existing_data() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 版 58 で一意の索引・context_mode が欠けた DB を開いても、既に入っている由来と組の行は残る。
+/// 最新の版で一意の索引・context_mode が欠けた DB を開いても、既に入っている由来と組の行は残る。
 /// 欠けた context_mode は fast 経路では直らないので、この試験は値の残存だけを見る。
 #[test]
-fn version_58_damage_keeps_existing_values() -> anyhow::Result<()> {
+fn current_version_damage_keeps_existing_values() -> anyhow::Result<()> {
     for (damage, fast) in [
         ("DROP INDEX uq_narrative_author_orders_semantic_key", false),
         (NO_CONTEXT, true),
@@ -387,9 +408,9 @@ fn version_58_damage_keeps_existing_values() -> anyhow::Result<()> {
             Ok(())
         })?;
         drop(db);
-        let opened = open_workspace(workspace, 58, fast)?;
+        let opened = open_workspace(workspace, grimodex_core::SCHEMA_VERSION, fast)?;
         opened.database.with_conn(|conn| {
-            assert_eq!(version(conn)?, 58, "{damage}");
+            assert_eq!(version(conn)?, grimodex_core::SCHEMA_VERSION, "{damage}");
             assert!(conn
                 .prepare("SELECT 1 FROM events WHERE id='e' AND date_origin='app-provisional'")?
                 .exists([])?, "{damage}");
@@ -432,8 +453,8 @@ fn populated_workspace_upgrades_once() -> anyhow::Result<()> {
     })?;
     drop(db);
     let mut previous = None;
-    for marker in [57, 58] {
-        let opened = open_workspace(workspace, marker, marker == 58)?;
+    for marker in [57, grimodex_core::SCHEMA_VERSION] {
+        let opened = open_workspace(workspace, marker, marker == grimodex_core::SCHEMA_VERSION)?;
         opened.database.with_conn(|conn| {
             verify(conn)?;
             let after = projected_digests(conn, |table, name| {
@@ -489,14 +510,14 @@ fn failed_upgrade_preserves_schema_rows_and_clock() -> anyhow::Result<()> {
                             trigger_name: "grimodex_clock_narrative_author_orders_au",
                             ..
                         },
-                    )
-                    | (
+                    ) => Authorization::Deny,
+                    (
                         Failure::Stamp,
                         AuthAction::Pragma {
                             pragma_name: "user_version",
-                            pragma_value: Some("58"),
+                            pragma_value: Some(value),
                         },
-                    ) => Authorization::Deny,
+                    ) if value == grimodex_core::SCHEMA_VERSION.to_string() => Authorization::Deny,
                     _ => Authorization::Allow,
                 }
             }))?;
@@ -535,9 +556,9 @@ fn failed_upgrade_preserves_schema_rows_and_clock() -> anyhow::Result<()> {
 fn previous_marker_requires_all_current_storage() -> anyhow::Result<()> {
     let db = crate::test_support::fresh_migrated_memory()?;
     db.with_conn(|conn| {
-        conn.pragma_update(None, "user_version", 56)?;
-        assert!(!is_previous_workspace_schema_write_compatible(conn)?);
         conn.pragma_update(None, "user_version", 57)?;
+        assert!(!is_previous_workspace_schema_write_compatible(conn)?);
+        conn.pragma_update(None, "user_version", 58)?;
         assert!(is_previous_workspace_schema_write_compatible(conn)?);
         for ddl in [
             "DROP TABLE narrative_author_orders",
