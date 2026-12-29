@@ -643,7 +643,7 @@ async fn single_abort_after_dispatch_records_and_saves_before_cancelled_finish()
 }
 
 #[tokio::test]
-async fn single_abort_all_marker_records_and_saves_before_cancelled_audit() {
+async fn single_abort_all_marker_records_and_saves_with_cancelled_audit() {
     let f = Fixture::new(
         current_schema_runtime(),
         Start::Single(single_args(SCENE, "hash")),
@@ -651,10 +651,24 @@ async fn single_abort_all_marker_records_and_saves_before_cancelled_audit() {
     );
     let sent = f.start(0);
     assert_eq!(f.host.rt.abort_registry().abort_all(), 1);
-    f.success(0, &sent).unwrap();
-    f.save(0, json!({"findings":[{"title":"saved"}]}))
-        .await
+    let recorded = f.success(0, &sent).unwrap();
+    assert!(recorded.response_audited);
+    let saved = f.save(0, json!({"findings":[{"title":"saved"}]})).await;
+    assert_eq!(saved.as_ref().unwrap().saved_count, 1);
+    let saved_rows = f
+        .host
+        .rt
+        .db
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*), MAX(content) FROM post_effect_annotations WHERE run_id=?",
+                [&f.run],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
+            )?)
+        })
         .unwrap();
+    assert_eq!(saved_rows.0, 1);
+    assert!(saved_rows.1.unwrap().contains("saved"));
     let finished = f.finish();
     assert_eq!(finished.status, "completed");
     assert_eq!(finished.summary, None);
@@ -672,6 +686,8 @@ async fn single_abort_all_marker_records_and_saves_before_cancelled_audit() {
         .unwrap();
     assert_eq!(input_hash.as_deref(), Some("hash"));
     let events = f.events();
+    let response = events.iter().find(|e| e.0 == "response.completed").unwrap();
+    assert_eq!(response.1["raw_response"], "{}");
     assert_eq!(
         events.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(),
         [
@@ -719,6 +735,10 @@ async fn cancelled_response_audit_append_failure_does_not_save() {
     let events = f.events();
     assert!(!events.iter().any(|e| e.0 == "response.completed"));
     assert!(!events.iter().any(|e| e.0 == "execution.cancelled"));
+    let save = f
+        .save(0, json!({"findings":[{"title":"must not save"}]}))
+        .await;
+    assert!(save.is_err());
     let saved_count = f
         .host
         .rt
@@ -732,6 +752,10 @@ async fn cancelled_response_audit_append_failure_does_not_save() {
         })
         .unwrap();
     assert_eq!(saved_count, 0);
+    let events = f.events();
+    assert!(!events
+        .iter()
+        .any(|e| { e.0 == "execution.failed" && e.1["phase"] == "terminal_audit_append" }));
     assert_eq!(f.finish().status, "cancelled");
 }
 
@@ -1673,7 +1697,7 @@ fn finish_waits_for_transport_and_recovers_each_guard_once() {
 }
 
 #[tokio::test]
-async fn single_comments_keep_persona_and_live_shape_after_abort() {
+async fn single_comments_keep_persona_and_live_shape_across_abort() {
     for live in [true, false] {
         let mut a = single_args(SCENE, "hash");
         a.effect_type = "pseudo_comment".into();
@@ -1700,7 +1724,9 @@ async fn single_comments_keep_persona_and_live_shape_after_abort() {
             AiProvider::Anthropic,
         );
         let auth = f.start(0);
-        f.success(0, &auth).unwrap();
+        assert!(f.abort());
+        let recorded = f.success(0, &auth).unwrap();
+        assert!(recorded.response_audited);
         let row = json!({"content":" comment ","found_text":"本文"});
         let saved = f.save(0, json!({"comments":[row,row]})).await.unwrap();
         assert_eq!(saved.saved_count, 1);
@@ -1730,7 +1756,7 @@ async fn single_comments_keep_persona_and_live_shape_after_abort() {
             .1
             .clone();
         assert_eq!(partial["live_comment"].is_object(), live);
-        assert_eq!(f.finish().status, "completed");
+        assert_eq!(f.finish().status, "cancelled");
     }
 }
 
