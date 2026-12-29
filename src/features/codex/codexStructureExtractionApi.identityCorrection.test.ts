@@ -1,6 +1,12 @@
 // @vitest-environment happy-dom
 import { createElement } from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   IdentityCorrectionSurfaceInput,
@@ -113,6 +119,8 @@ import {
   startCodexStructureExtraction,
 } from "./codexStructureExtractionApi";
 import { RememberExclusionSection } from "./identityCorrection/RememberExclusionSection";
+import { listIdentityCorrectionRules } from "./identityCorrectionApi";
+import { addPendingReapply } from "./identityCorrection/pendingReapply";
 import "./identityCorrection/learnedRulesTranslations";
 import { useReapplyLedgerStore } from "./identityCorrection/reapplyLedgerStore";
 import { summarizeRuleOutcome } from "./extraction/identityCorrectionBinding";
@@ -562,6 +570,71 @@ describe("startCodexStructureExtraction: identity corrections", () => {
           surfaceText: original,
           entryId: entry.sourceKey,
         }),
+      );
+    },
+  );
+
+  it.each(["読み込み", "作成", "控え"])(
+    "除外の規則：%sの間に作業場だけが替わったら続きを書かない",
+    async (step) => {
+      const surface = "テスト人物・乙";
+      resolveIdentityCorrectionSurfacesMock.mockResolvedValue({
+        resolutions: [{ byScene: [] }],
+      });
+      const projection = await runExtraction({
+        text: surface,
+        surfaces: [surface],
+        existingEntries: [existingEntry("テスト項目", [surface])],
+        persist: true,
+      });
+      const proposal = {
+        ...projection.proposals[0]!,
+        status: "rejected" as const,
+      };
+      useCodexStructureExtractionStore.getState().setProjection({
+        ...projection,
+        proposals: [proposal],
+      });
+      useReapplyLedgerStore.setState({ busy: {}, pending: {} });
+      const reapply = vi.fn(async () => {});
+      render(
+        createElement(RememberExclusionSection, {
+          projectId: projection.projectId,
+          proposal,
+          catalog: projection.catalog,
+          reapply,
+        }),
+      );
+      const button = await screen.findByTestId(
+        "codex-remember-exclusion-button",
+      );
+      const change = () =>
+        setCurrentWorkspaceIdentity({ path: "/other", openRevision: 1 });
+      createIdentityCorrectionRuleMock
+        .mockReset()
+        .mockImplementation(async () => {
+          if (step === "作成") change();
+          return { id: "exclusion" };
+        });
+      vi.mocked(addPendingReapply).mockClear();
+      if (step === "控え")
+        vi.mocked(addPendingReapply).mockImplementationOnce(async () =>
+          change(),
+        );
+      if (step === "読み込み")
+        vi.mocked(listIdentityCorrectionRules).mockImplementationOnce(
+          async () => {
+            change();
+            return [];
+          },
+        );
+      await act(async () => fireEvent.click(button));
+      if (step === "読み込み")
+        expect(createIdentityCorrectionRuleMock).not.toHaveBeenCalled();
+      if (step === "作成") expect(addPendingReapply).not.toHaveBeenCalled();
+      expect(reapply).not.toHaveBeenCalled();
+      expect(useReapplyLedgerStore.getState().busy[projection.projectId]).toBe(
+        false,
       );
     },
   );

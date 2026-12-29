@@ -1,0 +1,131 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  isCurrentWorkspaceIdentity,
+  setCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
+import {
+  resetCodexStructureExtractionStoreForTests,
+  useCodexStructureExtractionStore,
+  type CodexStructureExtractionReviewProjection,
+} from "../codexStructureExtractionStore";
+import { useReapplyLedgerStore } from "./reapplyLedgerStore";
+import { reapplyRuleRevisions } from "./reapplyRuleRevisions";
+
+const mocks = vi.hoisted(() => ({
+  reapply: vi.fn(),
+  read: vi.fn(),
+  write: vi.fn(),
+  remove: vi.fn(),
+}));
+vi.mock("../identityCorrectionApi", () => ({
+  reapplyIdentityCorrectionRule: mocks.reapply,
+}));
+vi.mock("@/features/settings/api", () => ({
+  getProjectSetting: mocks.read,
+  setProjectSetting: mocks.write,
+  deleteProjectSetting: mocks.remove,
+}));
+
+const workspace = { path: "/ws", openRevision: 1 };
+const change = () =>
+  setCurrentWorkspaceIdentity({ ...workspace, openRevision: 2 });
+const isCurrent = () => isCurrentWorkspaceIdentity(workspace);
+const entries = [
+  { id: "first", kind: "learn" },
+  { id: "second", kind: "learn" },
+] as const;
+const review = () => useCodexStructureExtractionStore.getState();
+const ledger = () => useReapplyLedgerStore.getState();
+const skipped = { summaries: {}, failed: false, reloadFailed: false };
+const applied = { counts: { bound: 1, restored: 0, unbound: 0 } };
+
+describe("reapplyRuleRevisions", () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    setCurrentWorkspaceIdentity(workspace);
+    resetCodexStructureExtractionStoreForTests();
+    review().setProjection({
+      projectId: "p",
+      runId: "run",
+      workspacePath: workspace.path,
+      openRevision: workspace.openRevision,
+      proposals: [],
+    } as unknown as CodexStructureExtractionReviewProjection);
+    useReapplyLedgerStore.setState({ busy: {}, pending: { p: entries } });
+    mocks.read.mockResolvedValue(JSON.stringify(entries));
+    mocks.reapply.mockResolvedValue(applied);
+  });
+  afterEach(() => setCurrentWorkspaceIdentity(null));
+
+  it("最初の版の前に替わっていれば何も当てず、画面を保つ", async () => {
+    change();
+    const result = await reapplyRuleRevisions("p", entries, { isCurrent });
+    expect(mocks.reapply).not.toHaveBeenCalled();
+    expect(review().projection).not.toBeNull();
+    expect(result).toEqual(skipped);
+    expect(ledger().busy.p).toBe(false);
+  });
+
+  it.each(["当て直し", "控えの読み", "控えの書き"])(
+    "%sの間に替わったら、次の版を当てず、結果も失敗も出さない",
+    async (step) => {
+      if (step === "当て直し")
+        mocks.reapply.mockImplementationOnce(async () => {
+          change();
+          return applied;
+        });
+      if (step === "控えの読み")
+        mocks.read.mockImplementationOnce(async () => {
+          change();
+          return JSON.stringify(entries);
+        });
+      if (step === "控えの書き") mocks.write.mockImplementationOnce(change);
+      const refreshReview = vi.fn();
+      const result = await reapplyRuleRevisions("p", entries, {
+        isCurrent,
+        refreshReview,
+      });
+      expect(mocks.reapply).toHaveBeenCalledExactlyOnceWith("p", "first");
+      expect(mocks.write).toHaveBeenCalledTimes(step === "控えの書き" ? 1 : 0);
+      expect(mocks.remove).not.toHaveBeenCalled();
+      expect(ledger().pending.p).toContainEqual(entries[1]);
+      if (step === "当て直し") expect(ledger().pending.p).toEqual(entries);
+      expect(refreshReview).not.toHaveBeenCalled();
+      expect(result).toEqual(skipped);
+      expect(ledger().busy.p).toBe(false);
+    },
+  );
+
+  it("控えを追加するための読みの途中で替わったら作品設定に書かない", async () => {
+    mocks.read.mockImplementationOnce(async () => {
+      change();
+      return null;
+    });
+    await ledger().add("p", "third", "learn");
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it.each(["作業場", "版", "path", "作品", "解析"])(
+    "確認画面を読み直す間に%sが替わったら、失敗しても画面を保つ",
+    async (step) => {
+      const refreshReview = async () => {
+        const before = review().projection!;
+        if (step === "作業場") change();
+        review().setProjection({
+          ...before,
+          openRevision: step === "版" ? 2 : before.openRevision,
+          workspacePath: step === "path" ? "/other" : before.workspacePath,
+          projectId: step === "作品" ? "other" : before.projectId,
+          runId: step === "解析" ? "other" : before.runId,
+        });
+        throw new Error("reload");
+      };
+      const result = await reapplyRuleRevisions("p", entries, {
+        isCurrent,
+        refreshReview,
+      });
+      expect(review().projection).not.toBeNull();
+      expect(result).toEqual(skipped);
+    },
+  );
+});

@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import {
@@ -16,9 +23,13 @@ import {
   type IdentityCorrectionRuleFields,
   type IdentityCorrectionRuleRevisionRow,
 } from "../identityCorrectionApi";
+import { captureRuleWorkspace } from "../reviewWorkspace";
 import "./learnedRulesTranslations";
 import { ReapplyResult } from "./ReapplyResult";
-import { useReapplyLedgerStore } from "./reapplyLedgerStore";
+import {
+  useReapplyLedgerStore,
+  type PendingReapply,
+} from "./reapplyLedgerStore";
 import { reapplyRuleRevisions } from "./reapplyRuleRevisions";
 import type { ReapplySummary } from "./reapplySummary";
 import {
@@ -86,15 +97,22 @@ export default function RebindRuleSection({
     };
   }, []);
 
-  const loadRules = useCallback(async () => {
-    try {
-      const rows = await listIdentityCorrectionRules(projectId);
-      if (mounted.current) setRules(rows);
-    } catch {
-      // 読めない時は規則を直す 2 択を出さない（この提案だけは選べる）。
-      if (mounted.current) setRules(null);
-    }
-  }, [projectId]);
+  const [reload, requestReload] = useReducer((n: number) => n + 1, 0);
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    void listIdentityCorrectionRules(projectId).then(
+      (rows) => {
+        if (!cancelled) setRules(rows);
+      },
+      () => {
+        if (!cancelled) setRules(null);
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [open, projectId, reload]);
 
   const openForm = () => {
     if (!target) return;
@@ -104,7 +122,6 @@ export default function RebindRuleSection({
     setSceneId(target.scenes[0]?.id ?? "");
     setRules(null);
     setOpen(true);
-    void loadRules();
   };
   const closeForm = () => setOpen(false);
 
@@ -158,13 +175,15 @@ export default function RebindRuleSection({
     }
     const ledger = useReapplyLedgerStore.getState();
     if (ledger.busy[projectId]) return;
+    const isCurrent = captureRuleWorkspace(projectId);
+    if (!isCurrent) return requestReload();
     // 規則を読む前に印を立て、二重に押せないようにする。
     ledger.setBusy(projectId, true);
     setDone(null);
-    let written: IdentityCorrectionRuleRevisionRow;
-    let immediate = true;
+    let queued: PendingReapply | undefined;
     try {
       const fresh = await listIdentityCorrectionRules(projectId);
+      if (!isCurrent()) return;
       if (
         hasSurfaceLinkRule(fresh, "cannot-link-surface", {
           surface: target.surface,
@@ -172,7 +191,6 @@ export default function RebindRuleSection({
         })
       ) {
         toast.error(t("codex.rememberExclusion.negativeConflict"));
-        ledger.setBusy(projectId, false);
         return;
       }
       const choice =
@@ -195,7 +213,6 @@ export default function RebindRuleSection({
         // 表示中の形と違う（作る↔置き換える、置き換え先の版、すぐ結び直すか）。黙って別の規則を書かず、
         // 選べる形を更新するだけにする。
         if (mounted.current) setRules(fresh);
-        ledger.setBusy(projectId, false);
         return;
       }
       const fields: IdentityCorrectionRuleFields =
@@ -214,11 +231,22 @@ export default function RebindRuleSection({
               entryId: candidate.entryId,
             };
       const previous = choice.previousRevisionId;
-      written = previous
+      const written = previous
         ? await supersedeIdentityCorrectionRule(projectId, previous, fields)
         : await createIdentityCorrectionRule(projectId, fields);
-      if ("immediate" in choice) immediate = choice.immediate;
+      if (!isCurrent()) return;
+      if ("immediate" in choice && !choice.immediate) {
+        // 複数の場面に出る提案：今の確認待ちは変えず、次の解析から効く。
+        if (mounted.current) {
+          setDone({ kind: "next", name: candidate.name });
+          closeForm();
+        }
+        return;
+      }
+      await ledger.add(projectId, written.id, "learn");
+      queued = { id: written.id, kind: "learn" };
     } catch (error) {
+      if (!isCurrent()) return;
       toast.error(
         t(
           isSurfaceLinkRuleConflict(error)
@@ -226,24 +254,22 @@ export default function RebindRuleSection({
             : "common.error",
         ),
       );
-      ledger.setBusy(projectId, false);
       return;
+    } finally {
+      if (!queued) ledger.setBusy(projectId, false);
+      else if (!isCurrent()) ledger.setBusy(projectId, false, "deferred");
+      if (!isCurrent() && mounted.current) requestReload();
     }
-    if (!immediate) {
-      // 複数の場面に出る提案：今の確認待ちは変えず、次の解析から効く。
-      ledger.setBusy(projectId, false);
-      if (mounted.current) {
-        setDone({ kind: "next", name: candidate.name });
-        closeForm();
-      }
-      return;
-    }
-    await ledger.add(projectId, written.id, "learn");
+    if (!isCurrent()) return;
     const { summaries, failed, reloadFailed } = await reapplyRuleRevisions(
       projectId,
-      [{ id: written.id, kind: "learn" }],
-      { refreshReview: refreshCodexStructureReviewAfterRuleReapply },
+      [queued],
+      { refreshReview: refreshCodexStructureReviewAfterRuleReapply, isCurrent },
     );
+    if (!reloadFailed && !isCurrent()) {
+      if (mounted.current) requestReload();
+      return;
+    }
     if (!failed && reloadFailed) {
       toast.warning(t("codex.rememberRule.reloadFailed"));
     }

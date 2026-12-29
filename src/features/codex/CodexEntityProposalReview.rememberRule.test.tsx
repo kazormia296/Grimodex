@@ -8,6 +8,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { bindExistingCodexEntityProposal } from "@/features/narrative-extraction/proposals/bindCodexEntityProposal";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { CodexEntityProposalReview } from "./CodexEntityProposalReview";
 import { useReapplyLedgerStore } from "./identityCorrection/reapplyLedgerStore";
 import { ruleRow } from "./identityCorrection/ruleRowFixture";
@@ -157,6 +158,7 @@ function publish(overrides: Partial<CodexEntityReviewProposal> = {}) {
 describe("CodexEntityProposalReview: 次からも覚える", () => {
   beforeEach(() => {
     resetCodexStructureExtractionStoreForTests();
+    setCurrentWorkspaceIdentity({ path: "/workspace-a", openRevision: 1 });
     mocks.list.mockReset().mockResolvedValue([]);
     mocks.create.mockReset().mockResolvedValue({ id: "new-rev-1" });
     mocks.reapply.mockReset().mockResolvedValue({
@@ -183,6 +185,7 @@ describe("CodexEntityProposalReview: 次からも覚える", () => {
     useReapplyLedgerStore.setState({ busy: {}, pending: {} });
   });
   afterEach(() => {
+    setCurrentWorkspaceIdentity(null);
     vi.unstubAllEnvs();
   });
 

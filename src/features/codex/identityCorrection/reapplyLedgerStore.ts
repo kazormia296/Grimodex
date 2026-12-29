@@ -20,7 +20,15 @@ interface ReapplyLedgerState {
   readonly busy: Readonly<Record<string, boolean>>;
   /** 読み込み前の作品は載っていない。 */
   readonly pending: Readonly<Record<string, readonly PendingReapply[]>>;
-  readonly setBusy: (projectId: string, busy: boolean) => void;
+  /** 見送った控えは再試行できるが、失敗とは知らせない（画面用。作品設定には書かない）。 */
+  readonly deferred: Readonly<
+    Record<string, readonly PendingReapply[] | undefined>
+  >;
+  readonly setBusy: (
+    projectId: string,
+    busy: boolean,
+    learnOutcome?: "deferred" | "completed",
+  ) => void;
   /** 作品設定から 1 回だけ読む（読み込み済みなら何もしない）。 */
   readonly hydrate: (projectId: string) => Promise<void>;
   readonly add: (
@@ -49,8 +57,21 @@ export const useReapplyLedgerStore = create<ReapplyLedgerState>()(
   (set, get) => ({
     busy: {},
     pending: {},
-    setBusy: (projectId, busy) =>
-      set((state) => ({ busy: { ...state.busy, [projectId]: busy } })),
+    deferred: {},
+    setBusy: (projectId, busy, learnOutcome) =>
+      set((state) => ({
+        busy: { ...state.busy, [projectId]: busy },
+        deferred:
+          learnOutcome === undefined
+            ? state.deferred
+            : {
+                ...state.deferred,
+                [projectId]:
+                  learnOutcome === "deferred"
+                    ? state.pending[projectId]
+                    : undefined,
+              },
+      })),
     hydrate: (projectId) => {
       if (get().pending[projectId]) return Promise.resolve();
       const running = hydrating.get(projectId);

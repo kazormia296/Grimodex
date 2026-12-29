@@ -1,6 +1,13 @@
 // @vitest-environment happy-dom
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { bindExistingCodexEntityProposal } from "@/features/narrative-extraction/proposals/bindCodexEntityProposal";
 import {
   buildCodexEntityProposalSafetyFlags,
@@ -156,6 +163,8 @@ const learnButton = () => screen.findByTestId("codex-remember-rule-button");
 describe("RememberRuleSection", () => {
   beforeEach(() => {
     resetCodexStructureExtractionStoreForTests();
+    setCurrentWorkspaceIdentity({ path: "/ws", openRevision: 1 });
+    publishProjection();
     useReapplyLedgerStore.setState({ busy: {}, pending: {} });
     mocks.list.mockReset().mockResolvedValue([]);
     mocks.create.mockReset().mockResolvedValue({ id: "new-rev-1" });
@@ -167,6 +176,93 @@ describe("RememberRuleSection", () => {
     mocks.ledgerAdd.mockReset().mockResolvedValue(undefined);
     mocks.ledgerRemove.mockReset().mockResolvedValue(undefined);
     mocks.ledgerList.mockReset().mockResolvedValue([]);
+  });
+
+  afterEach(() => setCurrentWorkspaceIdentity(null));
+
+  it.each([null, { path: "/other", openRevision: 1 }])(
+    "押した時に確認画面の作業場が開いていなければ書かない (%j)",
+    async (workspace) => {
+      renderSection();
+      const button = await learnButton();
+      setCurrentWorkspaceIdentity(workspace);
+      await act(async () => fireEvent.click(button));
+      expect(mocks.create).not.toHaveBeenCalled();
+      expect(mocks.toastError).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["読み込み", "作成", "控え", "当て直し"] as const)(
+    "%sの間に同じ作業場を開き直したら、続きを書かず、知らせずに一覧を更新する",
+    async (step) => {
+      renderSection();
+      const button = await learnButton();
+      const change = () => {
+        setCurrentWorkspaceIdentity({ path: "/ws", openRevision: 2 });
+        mocks.list.mockResolvedValue([ruleRow({ entry_id: "entry-thorn" })]);
+      };
+      if (step === "読み込み")
+        mocks.list.mockImplementationOnce(async () => {
+          change();
+          return [];
+        });
+      if (step === "作成")
+        mocks.create.mockImplementationOnce(async () => {
+          change();
+          return { id: "new-rev-1" };
+        });
+      if (step === "控え") mocks.ledgerAdd.mockImplementationOnce(change);
+      if (step === "当て直し")
+        mocks.reapply.mockImplementationOnce(async () => {
+          change();
+          return { counts: COUNTS };
+        });
+      await act(async () => fireEvent.click(button));
+      if (step === "読み込み") expect(mocks.create).not.toHaveBeenCalled();
+      if (step === "作成") expect(mocks.ledgerAdd).not.toHaveBeenCalled();
+      if (step === "控え") expect(mocks.reapply).not.toHaveBeenCalled();
+      expect(mocks.ledgerRemove).not.toHaveBeenCalled();
+      expect(mocks.refresh).not.toHaveBeenCalled();
+      expect(mocks.toastError).not.toHaveBeenCalled();
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.queryByTestId("codex-remember-rule-done")).toBeNull();
+      expect(await learnButton()).toHaveTextContent("置き換えて覚える");
+      expect(useReapplyLedgerStore.getState().busy["project-1"]).toBe(false);
+    },
+  );
+
+  it("当て直し中に同じ作品の別の解析に替わったら、残した控えを失敗として知らせない", async () => {
+    renderSection();
+    const button = await learnButton();
+    mocks.reapply.mockImplementationOnce(async () => {
+      const store = useCodexStructureExtractionStore.getState();
+      store.setProjection({ ...store.projection!, runId: "other" });
+      throw new Error("down");
+    });
+    await act(async () => fireEvent.click(button));
+    expect(useReapplyLedgerStore.getState().pending["project-1"]).toEqual([
+      { id: "new-rev-1", kind: "learn" },
+    ]);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(mocks.refresh).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "もう一度反映する" }));
+    await screen.findByTestId("codex-remember-rule-done");
+    expect(useReapplyLedgerStore.getState().pending["project-1"]).toEqual([]);
+  });
+
+  it("控えの再試行も押した時の作業場が違えば当てず、控えを残す", async () => {
+    const pending = [{ id: "learned", kind: "learn" }];
+    mocks.ledgerList.mockResolvedValue(pending);
+    renderSection();
+    const retry = await screen.findByRole("button", {
+      name: "もう一度反映する",
+    });
+    setCurrentWorkspaceIdentity({ path: "/other", openRevision: 1 });
+    await act(async () => fireEvent.click(retry));
+    expect(mocks.reapply).not.toHaveBeenCalled();
+    expect(useReapplyLedgerStore.getState().pending["project-1"]).toEqual(
+      pending,
+    );
   });
 
   it("表記が名前にも別名にも無い提案には、確認した文言で区画を出す", async () => {

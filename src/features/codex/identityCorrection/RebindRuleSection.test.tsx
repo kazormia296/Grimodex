@@ -1,10 +1,19 @@
 // @vitest-environment happy-dom
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { bindExistingCodexEntityProposal } from "@/features/narrative-extraction/proposals/bindCodexEntityProposal";
 import {
   buildCodexEntityProposalSafetyFlags,
   resetCodexStructureExtractionStoreForTests,
+  useCodexStructureExtractionStore,
+  type CodexStructureExtractionReviewProjection,
   type CodexEntityReviewProposal,
   type CodexReviewEvidenceQuote,
   type CodexStructureCatalogSnapshot,
@@ -151,6 +160,14 @@ async function openForm() {
 describe("RebindRuleSection", () => {
   beforeEach(() => {
     resetCodexStructureExtractionStoreForTests();
+    setCurrentWorkspaceIdentity({ path: "/ws", openRevision: 1 });
+    useCodexStructureExtractionStore.getState().setProjection({
+      projectId: "project-1",
+      runId: "run-1",
+      workspacePath: "/ws",
+      openRevision: 1,
+      proposals: [],
+    } as unknown as CodexStructureExtractionReviewProjection);
     useReapplyLedgerStore.setState({ busy: {}, pending: {} });
     mocks.list.mockReset().mockResolvedValue([ANY_RULE]);
     mocks.create.mockReset().mockResolvedValue({ id: "new-rev-1" });
@@ -164,6 +181,88 @@ describe("RebindRuleSection", () => {
     mocks.ledgerRemove.mockReset().mockResolvedValue(undefined);
     mocks.ledgerList.mockReset().mockResolvedValue([]);
   });
+
+  afterEach(() => setCurrentWorkspaceIdentity(null));
+
+  it.each(["whole", "scene"])(
+    "%s：規則を読む間に解析が替わったら、書かずに選択肢を読み直す",
+    async (mode) => {
+      renderSection();
+      await openForm();
+      fireEvent.click(
+        await screen.findByTestId(`codex-rebind-rule-mode-${mode}`),
+      );
+      mocks.list
+        .mockImplementationOnce(async () => {
+          const store = useCodexStructureExtractionStore.getState();
+          store.setProjection({ ...store.projection!, runId: "other" });
+          return [ANY_RULE];
+        })
+        .mockResolvedValue([]);
+      await act(async () =>
+        fireEvent.click(screen.getByTestId("codex-rebind-rule-submit")),
+      );
+      expect(mocks.supersede).not.toHaveBeenCalled();
+      expect(mocks.create).not.toHaveBeenCalled();
+      expect(mocks.list).toHaveBeenCalledTimes(3);
+      expect(screen.queryByTestId("codex-rebind-rule-mode-whole")).toBeNull();
+      expect(screen.getByTestId("codex-rebind-rule-submit")).toBeEnabled();
+    },
+  );
+
+  it("規則の読み込み中に作品が替わったら、新しい作品の規則を表示する", async () => {
+    const view = renderSection();
+    await openForm();
+    fireEvent.click(await screen.findByTestId("codex-rebind-rule-mode-whole"));
+    mocks.list
+      .mockImplementationOnce(async () => {
+        const store = useCodexStructureExtractionStore.getState();
+        store.setProjection({ ...store.projection!, projectId: "project-2" });
+        view.rerender(
+          <RebindRuleSection
+            proposal={proposal()}
+            catalog={CATALOG}
+            projectId="project-2"
+          />,
+        );
+        return [ANY_RULE];
+      })
+      .mockImplementation(async (id) => (id === "project-2" ? [] : [ANY_RULE]));
+    await act(async () =>
+      fireEvent.click(screen.getByTestId("codex-rebind-rule-submit")),
+    );
+    expect(mocks.supersede).not.toHaveBeenCalled();
+    expect(mocks.list).toHaveBeenLastCalledWith("project-2");
+    expect(screen.queryByTestId("codex-rebind-rule-mode-whole")).toBeNull();
+  });
+
+  it.each(["置き換え", "控え", "失敗"])(
+    "%sの応答前に作業場が替わったら続きを書かず、知らせずにフォームを保つ",
+    async (step) => {
+      renderSection();
+      await openForm();
+      fireEvent.click(
+        await screen.findByTestId("codex-rebind-rule-mode-whole"),
+      );
+      const change = () =>
+        setCurrentWorkspaceIdentity({ path: "/other", openRevision: 1 });
+      if (step === "控え") mocks.ledgerAdd.mockImplementationOnce(change);
+      else
+        mocks.supersede.mockImplementationOnce(async () => {
+          change();
+          if (step === "失敗") throw new Error("down");
+          return { id: "new-rev-2" };
+        });
+      await act(async () =>
+        fireEvent.click(screen.getByTestId("codex-rebind-rule-submit")),
+      );
+      if (step !== "控え") expect(mocks.ledgerAdd).not.toHaveBeenCalled();
+      expect(mocks.reapply).not.toHaveBeenCalled();
+      expect(mocks.toastError).not.toHaveBeenCalled();
+      expect(screen.getByTestId("codex-rebind-rule-submit")).toBeEnabled();
+      expect(mocks.list).toHaveBeenCalledTimes(3);
+    },
+  );
 
   it("規則で結んだ提案に、［規則で結んだ］と今の結び先と［結び先を選び直す］を出す", async () => {
     renderSection();
