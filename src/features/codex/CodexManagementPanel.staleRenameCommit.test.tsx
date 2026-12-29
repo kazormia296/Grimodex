@@ -1189,6 +1189,7 @@ it("複製には保存済みの名前と概要を使う", async () => {
       name: `${NEW_NAME} (copy)`,
       summary: row.summary,
     }),
+    { summaryForm: "stored" },
   );
 });
 
