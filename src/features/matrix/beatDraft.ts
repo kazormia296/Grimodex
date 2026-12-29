@@ -9,8 +9,6 @@ import {
   beatInputScope,
   type BeatInputScope,
 } from "@/features/editor/beat/beatInputState";
-import { useTreeStore } from "@/features/tree/treeStore";
-import { subscribeTreeNodeDeletions } from "@/features/tree/treeNodeDeletions";
 import { guardBeatDraft } from "./beatDraftGuard";
 
 interface Draft {
@@ -61,64 +59,25 @@ export const beatFieldColumn = (field: string) => beatFieldPart(field, 1);
 
 // 再読込で行が消えただけでは破棄しない。外部の削除行は sceneId が null の場合もある。
 function watchDeletions() {
-  const stopTree = subscribeTreeNodeDeletions((deletedIds) =>
-    finishBeatDrafts({ ...beatInputScope(), deletedIds }),
-  );
-  const stopExternal = subscribeExternalWrites((events) => {
+  return subscribeExternalWrites((events) => {
     const scope = beatInputScope();
     const deletedIds: string[] = [];
-    const roots: string[] = [];
     for (const event of events) {
-      if (event.projectId !== scope.projectId || !isTreeDelete(event)) continue;
+      if (
+        event.projectId !== scope.projectId ||
+        event.domain !== "tree" ||
+        event.opType !== "tree.node.delete"
+      )
+        continue;
       const payload = parseChangePayload(event.payload);
       const id =
         event.entityId ?? event.sceneId ?? payloadString(payload, "id");
-      if (id) {
-        deletedIds.push(id);
-        roots.push(id);
-      }
+      if (id) deletedIds.push(id);
       for (const child of payloadStringArray(payload, "deletedIds"))
         deletedIds.push(child);
     }
     if (deletedIds.length) finishBeatDrafts({ ...scope, deletedIds });
-    // 木の folder の削除は配下の場面の id を含まないので、削除された項目が再読込で
-    // 木から消えていることを確かめた上で、配下の場面の稿を解放する。
-    if (roots.length) releaseGoneScenes(scope, roots);
   });
-  return () => {
-    stopTree();
-    stopExternal();
-  };
-}
-
-function isTreeDelete(event: { domain: string; opType: string }) {
-  return event.domain === "tree" && event.opType === "tree.node.delete";
-}
-
-// 配下の場面が再読込で木から消えた稿を解放する（読込中・別の作品の木では判定しない）。
-function releaseGoneScenes(scope: BeatInputScope, roots: readonly string[]) {
-  const tree = useTreeStore.getState();
-  if (tree.isLoading || tree.projectId !== scope.projectId) return;
-  const live = new Set(tree.nodes.map((n) => beatInputKey(scope, n.id)));
-  // 削除された項目が木に残っていれば、再読込の一時的な消失とみなして何もしない。
-  if (roots.every((id) => live.has(beatInputKey(scope, id)))) return;
-  for (const [field, draft] of [...drafts]) {
-    const key = beatFieldPart(field, 0);
-    if (typeof key === "string" && isSameProject(key, scope) && !live.has(key))
-      releaseBeatDraft(field, draft);
-  }
-}
-
-function isSameProject(key: string, scope: BeatInputScope) {
-  try {
-    const [workspace, projectId] = JSON.parse(key) as unknown[];
-    return (
-      projectId === scope.projectId &&
-      JSON.stringify(workspace) === JSON.stringify(scope.workspace)
-    );
-  } catch {
-    return false;
-  }
 }
 let stopDeletions: (() => void) | undefined;
 
