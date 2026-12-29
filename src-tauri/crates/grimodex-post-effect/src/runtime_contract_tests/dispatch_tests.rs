@@ -590,13 +590,13 @@ async fn single_abort_after_dispatch_records_and_saves_before_cancelled_finish()
         .await
         .unwrap();
     assert_eq!(f.finish().status, "cancelled");
-    assert_eq!(
-        f.events()
-            .iter()
-            .filter(|e| e.0 == "execution.cancelled")
-            .count(),
-        1
-    );
+    let cancelled: Vec<_> = f
+        .events()
+        .into_iter()
+        .filter(|e| e.0 == "execution.cancelled")
+        .collect();
+    assert_eq!(cancelled.len(), 1);
+    assert_eq!(cancelled[0].1["phase"], "in_flight_future_dropped");
 }
 
 #[tokio::test]
