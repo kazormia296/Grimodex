@@ -392,7 +392,7 @@ impl Owner<'_> {
                         .entry(event.to_owned())
                         .or_default()
                         .push((name, key));
-                    // 開示は出来事ごとにまとめて書いた時に印を付ける。
+                    // 開示は出来事ごとにまとめて書くとき、印を付ける。
                     return Ok(None);
                 } else {
                     0
