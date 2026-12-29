@@ -7,6 +7,10 @@ import {
   RETIRED_SAVE_OP_TYPE,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
+import {
+  holdConflict,
+  KeepInterruptedError,
+} from "@/features/concurrency/keepConflictHold";
 import { guardInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
 import {
   type DocumentKey,
@@ -41,7 +45,6 @@ export function ExternalEditConflictBanner({
         stateKey,
     ),
   );
-  const shiftConflict = useExternalWriteStore((s) => s.shiftConflict);
   const bumpReloadNonce = useExternalWriteStore((s) => s.bumpReloadNonce);
 
   if (!conflict) return null;
@@ -70,12 +73,24 @@ export function ExternalEditConflictBanner({
     }
   };
 
+  // 保持が止まった時の知らせ。帯の文が替わった時は、帯（role="alert"）が自分で読まれる。
+  const notifyKeepInterrupted = () => {
+    if (!useExternalWriteStore.getState().conflicts.includes(conflict)) return;
+    toast.error(t("externalWrite.conflictBody"), {
+      id: `keep-interrupted:${stateKey}`,
+    });
+  };
+
   const handleKeep = async () => {
     if (guardInlineAiPending()) return;
+    const held = holdConflict(document);
     setResolving(true);
     try {
-      if ((await onKeepMine?.()) !== false) shiftConflict(document);
+      if ((await onKeepMine?.()) === false) return;
+      // 待つ間に 2 件目が届いて外せなかった時も、止まった時と同じ文を知らせる。
+      if (!held.release()) notifyKeepInterrupted();
     } catch (error) {
+      if (error instanceof KeepInterruptedError) notifyKeepInterrupted();
       notifyResolveFailure(error);
     } finally {
       setResolving(false);

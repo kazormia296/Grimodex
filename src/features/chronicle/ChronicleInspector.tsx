@@ -32,6 +32,7 @@ import {
 import { SaveDeferredError } from "@/features/editor/document/saveErrors";
 import {
   externalDocumentStateKey,
+  useExternalReloadNonce,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
@@ -171,9 +172,7 @@ export function DraftTextField({
     ),
   );
   const wasEventConflictedRef = useRef(false);
-  const externalReloadNonce = useExternalWriteStore(
-    (state) => state.reloadNonce[documentStateKey] ?? 0,
-  );
+  const externalReloadNonce = useExternalReloadNonce(documentKey);
   const seenExternalReloadRef = useRef(externalReloadNonce);
   if (value !== lastValueRef.current) {
     lastValueRef.current = value;
