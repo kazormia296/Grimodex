@@ -18,6 +18,7 @@ use crate::agent_writes::{
 };
 use crate::change_events::AppendChangeEvent;
 use crate::codex_fts::flush_codex_fts_before_commit;
+use crate::codex_writes::{append_target_events, CodexWriteTarget};
 use crate::idempotency::{
     canonical_write_payload_fingerprint, insert_idempotent_response, load_idempotent_response,
     payload_fingerprint, IdempotencyRequest,
@@ -836,6 +837,7 @@ fn codex_rename_body_snapshot_targets(
 struct CodexRenameApplyOutcome {
     versions: Vec<Value>,
     feed_events: Vec<NarrativeChangeEventInput>,
+    targets: Vec<CodexWriteTarget>,
 }
 
 fn apply_codex_rename_updates_in_tx(
@@ -845,6 +847,7 @@ fn apply_codex_rename_updates_in_tx(
     session_id: &str,
     updates: &[CodexRenameUndoUpdate],
 ) -> anyhow::Result<CodexRenameApplyOutcome> {
+    let mut targets = Vec::new();
     let mut versions = vec![Value::Null; updates.len()];
     let mut feed_events = Vec::with_capacity(updates.len());
     let mut ordered_indices = (0..updates.len()).collect::<Vec<_>>();
@@ -1024,6 +1027,7 @@ fn apply_codex_rename_updates_in_tx(
         }
         match update.kind.as_str() {
             "scene-body" => {
+                targets.push(CodexWriteTarget::SceneBody(update.ref_id.clone()));
                 crate::narrative_extraction::record_human_field_write(
                     conn,
                     project_id,
@@ -1044,27 +1048,24 @@ fn apply_codex_rename_updates_in_tx(
                     session_id,
                 )?;
             }
-            "node-title" => {
+            "node-title" | "node-synopsis" => {
+                targets.push(CodexWriteTarget::Node(update.ref_id.clone()));
+                let path = if update.kind == "node-title" {
+                    "/title"
+                } else {
+                    "/synopsis"
+                };
                 crate::narrative_extraction::record_human_field_write(
                     conn,
                     project_id,
                     "scene",
                     &update.ref_id,
-                    &["/title"],
-                    updated_at,
-                )?;
-            }
-            "node-synopsis" => {
-                crate::narrative_extraction::record_human_field_write(
-                    conn,
-                    project_id,
-                    "scene",
-                    &update.ref_id,
-                    &["/synopsis"],
+                    &[path],
                     updated_at,
                 )?;
             }
             "codex-summary" | "codex-content" | "codex-notes" => {
+                targets.push(CodexWriteTarget::Entry(update.ref_id.clone()));
                 let field_path = match update.kind.as_str() {
                     "codex-summary" => "/summary",
                     "codex-content" => "/content",
@@ -1085,6 +1086,11 @@ fn apply_codex_rename_updates_in_tx(
                     .detail_definition_id
                     .as_deref()
                     .ok_or_else(|| anyhow::anyhow!("codex detail definition id is required"))?;
+                let value_id = object_key["valueId"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("missing rename detail value id"))?;
+                targets.push(CodexWriteTarget::Detail(value_id.into()));
+                targets.push(CodexWriteTarget::Entry(update.ref_id.clone()));
                 let field_path = format!("/details/{}", json_pointer_segment(definition_id));
                 crate::narrative_extraction::record_human_field_write(
                     conn,
@@ -1096,6 +1102,7 @@ fn apply_codex_rename_updates_in_tx(
                 )?;
             }
             "codex-relation-label" => {
+                targets.push(CodexWriteTarget::Relation(update.ref_id.clone()));
                 crate::narrative_extraction::record_human_field_write(
                     conn,
                     project_id,
@@ -1140,6 +1147,7 @@ fn apply_codex_rename_updates_in_tx(
     Ok(CodexRenameApplyOutcome {
         versions,
         feed_events,
+        targets,
     })
 }
 
@@ -1176,6 +1184,7 @@ pub fn undo_codex_rename(db: &Database, payload: CodexRenameUndoPayload) -> anyh
         let CodexRenameApplyOutcome {
             versions,
             feed_events,
+            targets,
         } = apply_codex_rename_updates_in_tx(
             &tx,
             &payload.project_id,
@@ -1223,6 +1232,7 @@ pub fn undo_codex_rename(db: &Database, payload: CodexRenameUndoPayload) -> anyh
                 events: feed_events,
             },
         )?;
+        // 本文の写しは元の行が末尾のうちに保存する。
         crate::timelapse::append_timelapse_body_snapshots_in_tx(
             &tx,
             &payload.project_id,
@@ -1230,6 +1240,7 @@ pub fn undo_codex_rename(db: &Database, payload: CodexRenameUndoPayload) -> anyh
             timestamp,
             &codex_rename_body_snapshot_targets(&payload.updates),
         )?;
+        append_target_events(&tx, &payload.project_id, session_id, timestamp, &targets)?;
         let response = json!({
             "versions": versions,
             "changeEventUid": payload.event_uid,
@@ -1335,6 +1346,7 @@ pub fn apply_codex_rename(
             let CodexRenameApplyOutcome {
                 versions,
                 feed_events,
+                mut targets,
             } = apply_codex_rename_updates_in_tx(
                 conn,
                 &payload.project_id,
@@ -1417,6 +1429,11 @@ pub fn apply_codex_rename(
                 payload.timestamp,
                 &codex_rename_body_snapshot_targets(&payload.updates),
             )?;
+            // 改名元の項目は codex.renamePropagate の行で既に通知している。
+            targets.retain(|target| {
+                !matches!(target, CodexWriteTarget::Entry(id) if id == &payload.entry_id)
+            });
+            append_target_events(conn, &payload.project_id, &payload.session_id, payload.timestamp, &targets)?;
             let response = json!({
                 "entityId": payload.entry_id,
                 "version": versions.last().and_then(|item| item.get("version")).and_then(Value::as_i64).unwrap_or(0),
@@ -2324,6 +2341,360 @@ pub fn project_delete(db: &Database, payload: ProjectDeletePayload) -> anyhow::R
         Ok(())
     });
     result
+}
+
+/// 作者の前後関係。作品の削除と同じく、書き込みは作品単位で行う。
+pub mod author_orders {
+    use super::*;
+    use anyhow::{ensure, Result};
+    use chrono::Utc;
+    use grimodex_core::narrative_scene_scope::{
+        NarrativeSceneQueryIdentityV1, NarrativeScopeConstraintV1,
+    };
+    use rusqlite::Connection;
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(
+        tag = "kind",
+        rename_all = "camelCase",
+        rename_all_fields = "camelCase",
+        deny_unknown_fields
+    )]
+    enum End {
+        Scene { scene_id: String },
+        Event { event_id: String },
+    }
+
+    impl End {
+        fn key(&self) -> (&str, &str) {
+            match self {
+                Self::Scene { scene_id } => ("scene", scene_id),
+                Self::Event { event_id } => ("event", event_id),
+            }
+        }
+
+        fn from_row(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Self> {
+            let id = row.get(index + 1)?;
+            match row.get::<_, String>(index)?.as_str() {
+                "scene" => Ok(Self::Scene { scene_id: id }),
+                "event" => Ok(Self::Event { event_id: id }),
+                _ => Err(rusqlite::Error::InvalidQuery),
+            }
+        }
+
+        // 一覧と書込みで同じ欄を読む。場面の日付・作中順・時間軸は版だけでは判定できない。
+        fn seen(&self, conn: &Connection, project: &str) -> Result<Value> {
+            let Self::Scene { scene_id } = self else {
+                return Ok(conn
+                    .query_row(
+                        "SELECT version FROM events WHERE project_id=?1 AND id=?2",
+                        params![project, self.key().1],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?
+                    .into());
+            };
+            let mut stmt = conn.prepare_cached(
+                "SELECT n.version, n.story_time_order, n.chronicle_start_time, n.chronicle_start_minute,
+                        n.chronicle_start_granularity, n.chronicle_end_time, n.chronicle_end_minute,
+                        n.chronicle_end_granularity, n.chronicle_precision, b.query_identity_json
+                   FROM tree_nodes n LEFT JOIN narrative_scene_scope_bindings b
+                     ON b.project_id=n.project_id AND b.scene_id=n.id
+                  WHERE n.project_id=?1 AND n.id=?2 AND n.node_type='scene'",
+            )?;
+            let mut rows = stmt.query(params![project, scene_id])?;
+            let Some(r) = rows.next()? else {
+                return Ok(Value::Null);
+            };
+            Ok(json!({
+                "version": r.get::<_, i64>(0)?, "storyTimeOrder": r.get::<_, Option<String>>(1)?,
+                "chronicleStartTime": r.get::<_, Option<i64>>(2)?,
+                "chronicleStartMinute": r.get::<_, Option<i64>>(3)?,
+                "chronicleStartGranularity": r.get::<_, String>(4)?,
+                "chronicleEndTime": r.get::<_, Option<i64>>(5)?,
+                "chronicleEndMinute": r.get::<_, Option<i64>>(6)?,
+                "chronicleEndGranularity": r.get::<_, String>(7)?,
+                "chroniclePrecision": r.get::<_, String>(8)?,
+                "queryIdentity": query_identity(r.get(9)?)?
+            }))
+        }
+
+        fn checked(&self, conn: &Connection, project: &str, seen: &Value) -> Result<Value> {
+            ensure!(!self.key().1.trim().is_empty(), "AUTHOR_ORDER_STALE");
+            match self {
+                Self::Scene { scene_id } => {
+                    let current = self.seen(conn, project)?;
+                    ensure!(current == *seen, "AUTHOR_ORDER_STALE");
+                    let Value::Object(mut record) = current else {
+                        anyhow::bail!("AUTHOR_ORDER_STALE")
+                    };
+                    ensure!(
+                        record.remove("version").is_some_and(|v| v.is_u64()),
+                        "AUTHOR_ORDER_STALE"
+                    );
+                    record.insert("sceneId".into(), json!(scene_id));
+                    Ok(Value::Object(record))
+                }
+                Self::Event { event_id } => {
+                    let version = seen
+                        .as_i64()
+                        .filter(|v| *v >= 0)
+                        .ok_or_else(|| anyhow::anyhow!("AUTHOR_ORDER_STALE"))?;
+                    let mut record = conn.query_row(
+                        "SELECT start_time, start_minute, start_granularity, end_time, end_minute, end_granularity, precision
+                           FROM events WHERE project_id=?1 AND id=?2 AND version=?3",
+                        params![project, event_id, version], |r| Ok(json!({
+                            "eventId": event_id,
+                            "startTime": r.get::<_, Option<i64>>(0)?, "startMinute": r.get::<_, Option<i64>>(1)?,
+                            "startGranularity": r.get::<_, String>(2)?,
+                            "endTime": r.get::<_, Option<i64>>(3)?, "endMinute": r.get::<_, Option<i64>>(4)?,
+                            "endGranularity": r.get::<_, String>(5)?, "precision": r.get::<_, String>(6)?
+                        })),
+                    ).optional()?.ok_or_else(|| anyhow::anyhow!("AUTHOR_ORDER_STALE"))?;
+                    record["queryIdentity"] = json!(event_axis(conn, project, event_id)?);
+                    Ok(record)
+                }
+            }
+        }
+
+        fn checked_for_cancel(&self, conn: &Connection, project: &str, seen: &Value) -> Result<Value> {
+            if !seen.is_null() {
+                return self.checked(conn, project, seen);
+            }
+            ensure!(!self.key().1.trim().is_empty(), "AUTHOR_ORDER_STALE");
+            match self {
+                Self::Scene { scene_id } => {
+                    ensure!(self.seen(conn, project)?.is_null(), "AUTHOR_ORDER_STALE");
+                    Ok(json!({
+                        "sceneId": scene_id, "missing": true, "storyTimeOrder": null, "queryIdentity": null,
+                        "chronicleStartTime": null, "chronicleStartMinute": null, "chronicleStartGranularity": null,
+                        "chronicleEndTime": null, "chronicleEndMinute": null, "chronicleEndGranularity": null,
+                        "chroniclePrecision": null
+                    }))
+                }
+                Self::Event { event_id } => {
+                    let exists = conn
+                        .prepare("SELECT 1 FROM events WHERE project_id=?1 AND id=?2")?
+                        .exists(params![project, event_id])?;
+                    ensure!(!exists, "AUTHOR_ORDER_STALE");
+                    Ok(json!({
+                        "eventId": event_id, "missing": true, "queryIdentity": null,
+                        "startTime": null, "startMinute": null, "startGranularity": null,
+                        "endTime": null, "endMinute": null, "endGranularity": null, "precision": null
+                    }))
+                }
+            }
+        }
+    }
+
+    fn query_identity(raw: Option<String>) -> Result<Option<NarrativeSceneQueryIdentityV1>> {
+        Ok(raw.as_deref().map(serde_json::from_str).transpose()?)
+    }
+
+    // 出来事は、結び付く有効な場面に共通する時間軸だけを借りる。場面の番号は残さない。
+    fn event_axis(
+        conn: &Connection,
+        project: &str,
+        event: &str,
+    ) -> Result<Option<NarrativeSceneQueryIdentityV1>> {
+        use NarrativeScopeConstraintV1::Exact;
+        let mut stmt = conn.prepare(
+            "SELECT l.scene_id, b.query_identity_json FROM scene_events l
+             LEFT JOIN narrative_scene_scope_bindings b ON b.scene_id=l.scene_id AND b.project_id=?1
+             WHERE l.event_id=?2",
+        )?;
+        let mut rows = stmt.query(params![project, event])?;
+        let mut axis = None;
+        while let Some(r) = rows.next()? {
+            if !is_live_scene(conn, project, &r.get::<_, String>(0)?)? {
+                continue;
+            }
+            let Some(next) = query_identity(r.get(1)?)? else {
+                return Ok(None);
+            };
+            if !matches!(
+                (&next.timeline, &next.worldline, &next.narrative_layer),
+                (Exact { .. }, Exact { .. }, Exact { .. })
+            ) || axis.as_ref().is_some_and(|a| a != &next)
+            {
+                return Ok(None);
+            }
+            axis = Some(next);
+        }
+        Ok(axis)
+    }
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Seen {
+        before: Value,
+        after: Value,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct Create {
+        project_id: String,
+        session_id: String,
+        before: End,
+        after: End,
+        seen: Seen,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct Cancel {
+        project_id: String,
+        session_id: String,
+        order_id: String,
+        row_version: i64,
+        seen: Seen,
+    }
+
+    pub fn create(
+        db: &Database,
+        input: Create,
+        context: RendererCanonicalWriteContext,
+    ) -> Result<Value> {
+        validate_renderer_authority_context_for_routes(&context, &["human-direct"])?;
+        db.with_conn_mut(|conn| {
+            with_immediate_transaction(conn, |tx| {
+                let project = &input.project_id;
+                for end in [&input.before, &input.after] {
+                    if let End::Scene { scene_id } = end {
+                        ensure!(is_live_scene(tx, project, scene_id)?, "AUTHOR_ORDER_STALE");
+                    }
+                }
+                let before = input.before.key();
+                let after = input.after.key();
+                let ends = (input.before.checked(tx, project, &input.seen.before)?,
+                            input.after.checked(tx, project, &input.seen.after)?);
+                let order_id = uuid::Uuid::new_v4().to_string();
+                // 種別と向きを保ち、ID 中の区切り文字で衝突させない。
+                let key = serde_json::to_string(&(before, after))?;
+                tx.execute(
+                    "INSERT INTO narrative_author_orders
+                     (order_id, project_id, before_kind, before_id, after_kind, after_id, semantic_key, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![order_id, project, before.0, before.1, after.0, after.1, key, Utc::now().to_rfc3339()],
+                )?;
+                notify(tx, project, &input.session_id, &order_id, ends, None, context)?;
+                Ok(json!({
+                    "orderId": order_id, "before": input.before, "after": input.after,
+                    "savedMark": "undetermined", "rowVersion": 0, "seen": input.seen
+                }))
+            })
+        })
+    }
+
+    pub fn list(db: &Database, project_id: &str) -> Result<Value> {
+        db.with_read_transaction(|conn| {
+            require_non_empty(project_id, "projectId")?;
+            ensure!(conn.prepare("SELECT 1 FROM projects WHERE id=?1")?.exists([project_id])?, "AUTHOR_ORDER_PROJECT_NOT_FOUND");
+            let mut stmt = conn.prepare(
+                "SELECT order_id, before_kind, before_id, after_kind, after_id, saved_mark, row_version
+                 FROM narrative_author_orders WHERE project_id=?1 ORDER BY created_at, order_id",
+            )?;
+            let mut rows = stmt.query([project_id])?;
+            let mut orders = Vec::new();
+            while let Some(row) = rows.next()? {
+                let before = End::from_row(row, 1)?;
+                let after = End::from_row(row, 3)?;
+                orders.push(json!({
+                    "orderId": row.get::<_, String>(0)?, "before": before, "after": after,
+                    "savedMark": row.get::<_, String>(5)?, "rowVersion": row.get::<_, i64>(6)?,
+                    "seen": {"before": before.seen(conn, project_id)?, "after": after.seen(conn, project_id)?}
+                }));
+            }
+            Ok(Value::Array(orders))
+        })
+    }
+
+    pub fn cancel(
+        db: &Database,
+        input: Cancel,
+        context: RendererCanonicalWriteContext,
+    ) -> Result<Value> {
+        validate_renderer_authority_context_for_routes(&context, &["human-direct"])?;
+        db.with_conn_mut(|conn| {
+            with_immediate_transaction(conn, |tx| {
+                let key = params![input.project_id, input.order_id, input.row_version];
+                let (before, after) = tx.query_row(
+                    "SELECT before_kind, before_id, after_kind, after_id FROM narrative_author_orders
+                     WHERE project_id=?1 AND order_id=?2 AND row_version=?3",
+                    key, |r| Ok((End::from_row(r, 0)?, End::from_row(r, 2)?)),
+                ).optional()?.ok_or_else(|| anyhow::anyhow!("AUTHOR_ORDER_STALE"))?;
+                let ends = (before.checked_for_cancel(tx, &input.project_id, &input.seen.before)?,
+                            after.checked_for_cancel(tx, &input.project_id, &input.seen.after)?);
+                let removed = tx.execute(
+                    "DELETE FROM narrative_author_orders WHERE project_id=?1 AND order_id=?2 AND row_version=?3", key,
+                )?;
+                ensure!(removed == 1, "AUTHOR_ORDER_STALE");
+                notify(tx, &input.project_id, &input.session_id, &input.order_id, ends, Some(input.row_version), context)?;
+                Ok(json!({"orderId": input.order_id}))
+            })
+        })
+    }
+
+    fn notify(
+        conn: &Connection,
+        project: &str,
+        session: &str,
+        order_id: &str,
+        ends: (Value, Value),
+        before_version: Option<i64>,
+        context: RendererCanonicalWriteContext,
+    ) -> Result<()> {
+        let payload = json!({"orderId": order_id, "before": ends.0, "after": ends.1});
+        let (op, mutation) = if before_version.is_some() {
+            ("author-order.cancel", "delete")
+        } else {
+            ("author-order.create", "create")
+        };
+        let now = Utc::now();
+        append_canonical_and_narrative_change_in_tx(
+            conn,
+            project,
+            session,
+            &AppendChangeEvent {
+                event_uid: context.event_uid.clone(),
+                scene_id: None,
+                domain: "chronicle".into(),
+                op_type: op.into(),
+                entity_type: Some("author-order".into()),
+                entity_id: Some(order_id.into()),
+                payload: payload.to_string(),
+                timestamp: now.timestamp_millis(),
+            },
+            &AppendNarrativeChangeTransactionInput {
+                project_id: project.into(),
+                request_id: context.request_id,
+                source_domain: op.into(),
+                source_change_event_uid: context.event_uid,
+                cause_kind: NarrativeChangeCauseKind::Forward,
+                origin: context.origin,
+                original_transaction_id: None,
+                commit_id: None,
+                journal_id: None,
+                undo_journal_id: None,
+                application_ids: Vec::new(),
+                occurred_at: now.to_rfc3339(),
+                events: vec![NarrativeChangeEventInput {
+                    object_key: json!({"kind": "author-order", "orderId": order_id}),
+                    change_kind: "order".into(),
+                    mutation_kind: mutation.into(),
+                    before_version,
+                    after_version: before_version.is_none().then_some(0),
+                    before_digest: None,
+                    after_digest: None,
+                    changed_paths: vec!["/author-orders".into()],
+                    text_impact: None,
+                    structural_impact: Some(payload),
+                }],
+            },
+        )?;
+        Ok(())
+    }
 }
 
 pub fn create_scan_staging_project(
@@ -10087,6 +10458,34 @@ mod tests {
         .expect("read detail value");
     }
 
+    fn rename_notifications(db: &Database, session: &str) -> Vec<String> {
+        db.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT domain || ':' || op_type || ':' || entity_type || ':' || entity_id,
+                        scene_id, entity_id, domain, payload
+                   FROM change_events WHERE project_id = 'p1' AND session_id = ?1
+                    AND op_type NOT IN ('codex.renamePropagate', 'codex.renameUndo')
+                  ORDER BY sequence",
+            )?;
+            let rows = stmt.query_map([session], |row| {
+                let scene: Option<String> = row.get(1)?;
+                let domain: String = row.get(3)?;
+                if matches!(domain.as_str(), "editor" | "tree") {
+                    assert_eq!(scene, Some(row.get(2)?));
+                }
+                let expected_payload = if domain == "editor" {
+                    r#"{"via":"codexRename"}"#
+                } else {
+                    "{}"
+                };
+                assert_eq!(row.get::<_, String>(4)?, expected_payload);
+                row.get(0)
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .expect("read rename notifications")
+    }
+
     #[test]
     fn codex_rename_cas_authority_and_undo_event_cover_all_storage_lanes() {
         let db = fixture();
@@ -10142,6 +10541,16 @@ mod tests {
             },
         )
         .expect("apply rename lanes");
+        assert_eq!(
+            rename_notifications(&db, "rename-test"),
+            [
+                "codex:detail.value.upsert:detail:value-p1",
+                "codex:entry.update:codex_entry:c1",
+                "codex:relation.update:relation:relation-p1",
+                "editor:scene.content_update:tree_batch:moved",
+                "tree:tree.node.patch:tree_node:moved",
+            ]
+        );
 
         db.with_conn(|conn| {
             let tree_version: i64 = conn.query_row(
@@ -10360,6 +10769,10 @@ mod tests {
             },
         )
         .expect("redo rename");
+        assert_eq!(
+            rename_notifications(&db, "rename-session"),
+            ["tree:tree.node.patch:tree_node:moved"; 3]
+        );
 
         db.with_conn(|conn| {
             let title: String = conn.query_row(
@@ -10402,12 +10815,28 @@ mod tests {
 
     #[test]
     fn codex_rename_body_replacements_snapshot_scene_and_codex_on_forward_undo_redo() {
+        let entry = "codex:entry.update:codex_entry:c1";
+        let scene = "editor:scene.content_update:tree_batch:moved";
+        check_rename_body_snapshots("c2", &[entry, scene].repeat(3), 4, 7);
+        check_rename_body_snapshots("c1", &[scene, entry, scene, scene], 3, 6);
+    }
+
+    fn check_rename_body_snapshots(
+        source_entry: &str,
+        notifications: &[&str],
+        undo_sequence: i64,
+        redo_sequence: i64,
+    ) {
         let db = fixture();
         let scene_before = r#"{"type":"doc","content":[{"type":"text","text":"scene-old"}]}"#;
         let scene_after = r#"{"type":"doc","content":[{"type":"text","text":"scene-new😀"}]}"#;
         let codex_before = r#"{"type":"doc","content":[{"type":"text","text":"codex-old"}]}"#;
         let codex_after = r#"{"type":"doc","content":[{"type":"text","text":"codex-new"}]}"#;
         db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO codex_entries (id, project_id, type, name) VALUES ('c2', 'p1', 'character', 'Two')",
+                [],
+            )?;
             conn.execute(
                 "UPDATE tree_nodes SET content = ?1, char_count = 9 WHERE id = 'moved'",
                 [scene_before],
@@ -10447,7 +10876,7 @@ mod tests {
             project_id: "p1".to_string(),
             session_id: "rename-body-session".to_string(),
             surface: Some("rename-test".to_string()),
-            entry_id: "c1".to_string(),
+            entry_id: source_entry.to_string(),
             updated_at: "2026-08-13T00:00:01Z".to_string(),
             updates: updates(scene_after, codex_after, 0),
             event_summary: "{}".to_string(),
@@ -10457,6 +10886,35 @@ mod tests {
             original_transaction_id: None,
             undo_journal_id: None,
         };
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_last_target BEFORE INSERT ON change_events
+                   WHEN NEW.domain = 'editor'
+                   BEGIN SELECT RAISE(ABORT, 'last target failed'); END;",
+            )?;
+            Ok(())
+        })
+        .expect("install trigger");
+        let error = apply_codex_rename(&db, forward.clone())
+            .expect_err("last notification must abort rename");
+        assert!(error.to_string().contains("last target failed"));
+        db.with_conn(|conn| {
+            for table in [
+                "state_snapshots",
+                "change_events",
+                "undo_journal",
+                "narrative_change_transactions",
+            ] {
+                let count: i64 =
+                    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                        row.get(0)
+                    })?;
+                assert_eq!(count, 0, "{table}");
+            }
+            conn.execute_batch("DROP TRIGGER fail_last_target")?;
+            Ok(())
+        })
+        .expect("verify rollback before retrying the same versions");
         let forward_result = apply_codex_rename(&db, forward.clone()).expect("forward body rename");
         let mut retry = forward;
         retry.session_id = "rename-body-session-after-restart".to_string();
@@ -10495,7 +10953,7 @@ mod tests {
                 project_id: "p1".to_string(),
                 session_id: "rename-body-session".to_string(),
                 surface: Some("rename-test".to_string()),
-                entry_id: "c1".to_string(),
+                entry_id: source_entry.to_string(),
                 updated_at: "2026-08-13T00:00:03Z".to_string(),
                 updates: updates(scene_after, codex_after, 2),
                 event_summary: "{}".to_string(),
@@ -10507,6 +10965,10 @@ mod tests {
             },
         )
         .expect("redo body rename");
+        assert_eq!(
+            rename_notifications(&db, "rename-body-session"),
+            notifications
+        );
 
         db.with_conn(|conn| {
             let snapshots = conn
@@ -10543,25 +11005,25 @@ mod tests {
                     (
                         "codex".to_string(),
                         "c1".to_string(),
-                        2,
+                        undo_sequence,
                         codex_before.to_string()
                     ),
                     (
                         "editor".to_string(),
                         "moved".to_string(),
-                        2,
+                        undo_sequence,
                         scene_before.to_string()
                     ),
                     (
                         "codex".to_string(),
                         "c1".to_string(),
-                        3,
+                        redo_sequence,
                         codex_after.to_string()
                     ),
                     (
                         "editor".to_string(),
                         "moved".to_string(),
-                        3,
+                        redo_sequence,
                         scene_after.to_string()
                     ),
                 ]

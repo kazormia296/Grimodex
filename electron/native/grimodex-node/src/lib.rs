@@ -15577,6 +15577,40 @@ impl Backend {
         .await
     }
 
+    #[napi]
+    pub async fn narrative_author_order_create(&self, payload: serde_json::Value) -> Result<String> {
+        canonical_agent_write_cmd(
+            Arc::clone(&self.state),
+            "payload",
+            payload,
+            grimodex_db::author_orders::create,
+        )
+        .await
+    }
+
+    #[napi]
+    pub async fn narrative_author_order_list(&self, project_id: String) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let _operation = state.begin_workspace_operation().map_err(AppError::Anyhow)?;
+            with_db_state(&state.ws, |db| {
+                Ok(grimodex_db::author_orders::list(db, &project_id)?.to_string())
+            })
+        })
+        .await
+    }
+
+    #[napi]
+    pub async fn narrative_author_order_cancel(&self, payload: serde_json::Value) -> Result<String> {
+        canonical_agent_write_cmd(
+            Arc::clone(&self.state),
+            "payload",
+            payload,
+            grimodex_db::author_orders::cancel,
+        )
+        .await
+    }
+
     // ───────────────── identity correction rule revisions (ADR 015) ───────
 
     #[napi]

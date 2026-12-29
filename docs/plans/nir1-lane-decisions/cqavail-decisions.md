@@ -13,6 +13,7 @@
 | DR-CQA-9 | 2026-11-12 | C-query の 100 ms の時間の壁（query を速くする。期限の値は変えない）。枝 `claude/cquery-time-wall`（master `a067f7f7` の上） | query の中で同じ結果を何度も作り直している CPU・確保の重複を、結果・digest・エラー・seal・読む行・課金を変えずに省く。(1) `validate_dependency_set`（Revision ごとの envelope 検証）が、埋め込みの dependency role registry の JSON を毎回 parse し、`evaluate_dependency_effect` が呼ぶたびに registry 全体を再検証していたのを、role ごとの判定をプロセスで 1 度だけ作る heap を持たない固定長の表（`OnceLock` の `[bool; 10]`。registry そのものは持たない）に置き換える。(2) `validate_v2_nested_digest_fields` の 7 つの digest のうち 4 つ（assertionCore・assertion・materialBasis・contextSet）が、`json!` で payload・sourceBasis・evidenceSet・dependencySet などを丸ごと複製してから digest を取っていたのを、`CanonicalJsonStream` で借用した値から直接 digest する（バイト列は同一。scopeDigest・dependencySetDigest は元から借用の `digest_json`、quoteDigest は `digest_bytes` で、変えていない）。(3) Scope extension の binding ごとの loop が、有効な行にも使わない raw の観測（13 個の `json!`）を作っていたのを error の経路だけで作り、registry の検証・直列化を binding ごとでなく 1 回にする。課金・閾値・読む文・読む行は変えない。**効果：確保の回数は約半分になるが、時間の対照では p4 の 100 ms の壁はほぼ動かない（352・337 場面で worker 内 −1〜1.5 ms、時間切れは 48 本で 0）。1 Revision の 978 場面で −6.5 ms（約 13%）。この lane は壁を押し上げたとは言えず、時間の主因は別（下の「時間の対照」）** | 呼び出し元・入力・受信先・保存・契約・authority は変わらない（同じ接続・thread・snapshot の中の純粋な計算の置き換え）。registry は crate に埋め込まれた定数で、外部の入力を含まない。共有する `OnceLock` は読み取り専用の不変値。新しい送信先・保存範囲・schema・依存は無い | 何もしない（p4 の 352 場面は worker 内 約 80 ms で期限 100 ms の余裕が約 19 ms）。期限や行の壁の値を動かす（承認の外）。registration の load を query に持ち越す（READY の zero-live seal と Q の保持量が変わる）。canonical writer 全体の高速化（効果が小さい見込みで、core 全体の digest に影響するので今回は見送り） | 着手前に advisor（read-only）に 1 回諮り（「1 query で 2 回の load」の前提の確認、`input.rs` に触れない、core の関数は残して読み専用の経路を足す、旧経路を oracle にした同値試験）、実装後にもう 1 回諮った（clippy の指摘、1 Revision の case の取り違え〔`p` は base 4 場面〕、DR の矛盾、lifecycle と verify:quality の取り直し、timing の腕〔dev 枝は計装を cfg(test) の外に置く core の counter を含むので使えない〕）。指摘は反映した | 該当なし（閾値の値・課金・読む行・契約・authority を変えない。数え方も変えない） | 不要（thread・handle・取消点・再開の状態を足さない。下の節） | 記録済み（実装と同じ commit に記録） |
 | DR-CQA-10 | 2026-12-24 | Graph の登録と退役 | 登録時の読みを子で保持する試験、利用制限と別作品の要求による退役 | 下記の確認範囲内 | query ごとの読取りを維持 | — | 公開・契約・閾値の変更なし | 下記 | 実装・試験を記録 |
 | DR-CQA-11 | 2026-12-28 | Graph の worker の query | 登録時の Scope の写しがあれば使い、なければ読み直す。課金は維持 | 同じ子・接続・reader・作品に限る。確認と退役は維持 | 課金も同時に変更／毎回読み直す | — | 公開・契約・閾値の変更なし | 下記 | 実装済み |
+| DR-CQA-12 | 2026-12-29 | 実の worker の終了の競合（decode-oom 試験） | 子の起動時に core の上限を 1 にする（pipe の core を省く。0 は pipe に効かないため不可） | 子の起動時の設定だけ。親・接続・reader・作品・試験の期待は不変 | 親の後始末の待ち（今回は未実装）、PR_SET_DUMPABLE（未試行） | — | 公開・契約・閾値の変更なし | 下記 | 実装・20/20 の確認済み |
 
 ## DR-CQA-6 の詳細（2026-11-11）
 
@@ -820,3 +821,19 @@ DR-CQA-10 の「写しは `nir1-c-query-test-seam` 限定」「query は従来�
 - 同じ名前の項目が複数ある時は、本文の呼び名で見分ける（同じ名前の自動照合は行わない決まりのまま）。
 - 本文は、この端末の中で読むだけ。送信も保存の増加もしない。
 - 長い場面や候補が多い時の取りこぼしは受け入れる。件数・文字数・時間の数字は、測定の後に別に確認する。
+
+## DR-CQA-12 の詳細（2026-12-29）：実の worker の終了の競合（decode-oom 試験）
+
+**問題。** 実の worker 試験 `registered_reads_real_worker_retires_after_decode_oom` は、子が SIGABRT で終わることを期待する。手元の直列の実行で、core dump が有効（既定）だと 5 回中 5 回が SIGKILL（9）になった。原因は、親の後始末が、子の abort の終わる前に `child.kill()` を送ること。core dump は systemd-coredump に渡り、その間に親が kill する。core dump を無効にすると 5 回中 4 回が合格（残る 1 回は未解決）。
+
+**決定。** 次の順で進める。試験の期待（SIGABRT・結果なし・退役）は変えない。
+1. (c) 子が起動時に core の上限を 1 にする（RLIMIT_CORE を soft・hard とも 1。pipe の core を省く値。0 は pipe に効かない）。hard が 0 のときは引き上げずに続ける。PR_SET_DUMPABLE は候補のまま未試行。試作し、decode-oom を単独で 20 回流して、残る SIGKILL の率を見る。
+2. 残るなら、親の後始末が kill の前に子の終了を短く待つ形（上限つき、既存の期限を延ばさない）を比べる。
+
+**信頼境界。** 子の core には作品の内容が入り得る。core を残さないのは利用者の得になる。ただし、host の core_pattern が pipe（systemd-coredump）のとき、0 は効かない（man 5 core）。CI の台本（scripts/nir1-c-query-worker-ci.sh）が使う値 1（pipe の core を省く）に合わせ、soft・hard を 1 にする。hard が既に 0 のときは引き上げられないので、設定せずに続ける。core の残り方は、host の設定に依る。OS 側に残らないことは、この決定では保証しない。この決定は、子（worker）の起動時の設定だけを変え、親・接続・reader・作品の範囲、保存・送信・公開の範囲は変えない。NIR-1 の worker の lifecycle の範囲で、事前の委任の内。
+
+**owner／lifecycle。** 子の起動時の設定だけを足す。入口・受付の停止・待ちの上限・終了の証跡は不変。起動時に設定が失敗したら、固定の marker NIR1_C_QUERY_STARTUP_RLIMIT_CORE を標準エラーに書いて終了する。この marker は親の許可リストに無いので、親からは WorkerStartup として扱われる。後始末の順（2 の案）は、試作の結果で判断し、必要な時だけ行う。
+
+**状態。** 試作・実装済み（枝 pi/pubg-worker-core-dump）。PR は枠を聞いてから。（2026-12-29 の点検で、上限の値を 1 に改定し、その値で下の結果を測り直した）
+
+**結果（2026-12-29）。** 子の RLIMIT_CORE を soft・hard とも 1 にした状態で、decode-oom を単独で直列に 20 回流し、20 回とも合格（SIGABRT、退役）。SIGKILL は 0 回。対象は Linux だけで、macOS の core は範囲外（この決定の対象外として残す）。PR_SET_DUMPABLE は未試行。親の後始末の待ちは、今回は実装しない。

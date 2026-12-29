@@ -162,7 +162,7 @@ fn event(
     })
 }
 
-struct AuditTerminalGuard<S: PostEffectAuditAppender + ?Sized> {
+pub(crate) struct AuditTerminalGuard<S: PostEffectAuditAppender + ?Sized> {
     appender: Arc<S>,
     context: PostEffectAuditContext,
     execution_id: String,
@@ -175,7 +175,7 @@ struct AuditTerminalGuard<S: PostEffectAuditAppender + ?Sized> {
 }
 
 impl<S: PostEffectAuditAppender + ?Sized> AuditTerminalGuard<S> {
-    fn new(
+    pub(crate) fn new(
         appender: Arc<S>,
         context: PostEffectAuditContext,
         execution_id: String,
@@ -330,22 +330,6 @@ where
     S: PostEffectAuditAppender + ?Sized,
 {
     let execution_id = Uuid::new_v4().to_string();
-    let provider_override = request
-        .role_override
-        .provider
-        .as_ref()
-        .map(ToString::to_string);
-    let request_system_prompt = request.system_prompt.to_string();
-    let request_codex_content = request.codex_content.map(str::to_string);
-    let request_scene_content = request.scene_content.to_string();
-    let model_override = request.model_override.map(str::to_string);
-    let api_variant_override = request.role_override.api_variant.clone();
-    let endpoint_id_override = request.role_override.endpoint_id.clone();
-    let requested_model = model_override
-        .as_deref()
-        .filter(|model| !model.is_empty())
-        .unwrap_or(&context.requested_model)
-        .to_string();
     let (resolved, dispatch) = match ai.prepare_call(request) {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -353,7 +337,16 @@ where
             let sanitized_error = sanitize_provider_error(&raw_error);
             let was_redacted = sanitized_error != raw_error;
             let redactions = credential_redactions(&raw_error, was_redacted);
+            let provider_override = request
+                .role_override
+                .provider
+                .as_ref()
+                .map(ToString::to_string);
             let requested_provider = provider_override.clone();
+            let requested_model = request
+                .model_override
+                .filter(|m| !m.is_empty())
+                .unwrap_or(&context.requested_model);
             let preparation_failure = vec![
                 event(
                     &context,
@@ -373,9 +366,9 @@ where
                         "captureState": "partial",
                         "credentialsExcluded": true,
                         "request": {
-                            "system_prompt": request_system_prompt,
-                            "codex_content": request_codex_content,
-                            "scene_content": request_scene_content,
+                            "system_prompt": request.system_prompt,
+                            "codex_content": request.codex_content,
+                            "scene_content": request.scene_content,
                             "body": Value::Null,
                             "wireRoute": Value::Null,
                             "effectiveOutputTokenLimit": Value::Null,
@@ -383,11 +376,11 @@ where
                         "route": {
                             "configured_model": context.requested_model,
                             "requested_model": requested_model,
-                            "model_override": model_override,
+                            "model_override": request.model_override,
                             "requested_provider": requested_provider,
                             "provider_override": provider_override,
-                            "api_variant_override": api_variant_override,
-                            "endpoint_id_override": endpoint_id_override,
+                            "api_variant_override": request.role_override.api_variant,
+                            "endpoint_id_override": request.role_override.endpoint_id,
                             "resolved_model": Value::Null,
                             "resolved_provider": Value::Null,
                             "resolved_api_variant": Value::Null,
@@ -423,6 +416,40 @@ where
             return Err(anyhow::anyhow!(sanitized_error));
         }
     };
+    let (capture_state, limitations) = append_prepared(
+        appender.as_ref(),
+        &context,
+        &execution_id,
+        request,
+        resolved,
+    )?;
+    dispatch_audited(
+        appender,
+        context,
+        execution_id,
+        capture_state,
+        limitations,
+        dispatch,
+    )
+    .await
+}
+
+pub(crate) fn append_prepared<S: PostEffectAuditAppender + ?Sized>(
+    appender: &S,
+    context: &PostEffectAuditContext,
+    execution_id: &str,
+    request: PostEffectAiRequest<'_>,
+    resolved: crate::PostEffectAiResolvedRoute,
+) -> anyhow::Result<(&'static str, Vec<String>)> {
+    let provider_override = request
+        .role_override
+        .provider
+        .as_ref()
+        .map(ToString::to_string);
+    let requested_model = request
+        .model_override
+        .filter(|m| !m.is_empty())
+        .unwrap_or(&context.requested_model);
     let requested_provider = provider_override
         .clone()
         .unwrap_or_else(|| resolved.provider.clone());
@@ -460,8 +487,8 @@ where
     };
     let initial = vec![
         event(
-            &context,
-            &execution_id,
+            context,
+            execution_id,
             "execution.started",
             json!({
                 "captureState": capture_state,
@@ -470,16 +497,16 @@ where
             }),
         )?,
         event(
-            &context,
-            &execution_id,
+            context,
+            execution_id,
             "request.prepared",
             json!({
                 "captureState": capture_state,
                 "credentialsExcluded": true,
                 "request": {
-                    "system_prompt": request_system_prompt,
-                    "codex_content": request_codex_content,
-                    "scene_content": request_scene_content,
+                    "system_prompt": request.system_prompt,
+                    "codex_content": request.codex_content,
+                    "scene_content": request.scene_content,
                     "body": effective_request_body,
                     "wireRoute": effective_wire_route,
                     "effectiveOutputTokenLimit": effective_output_token_limit,
@@ -487,11 +514,11 @@ where
                 "route": {
                     "configured_model": context.requested_model,
                     "requested_model": requested_model,
-                    "model_override": model_override,
+                    "model_override": request.model_override,
                     "requested_provider": requested_provider,
                     "provider_override": provider_override,
-                    "api_variant_override": api_variant_override,
-                    "endpoint_id_override": endpoint_id_override,
+                    "api_variant_override": request.role_override.api_variant,
+                    "endpoint_id_override": request.role_override.endpoint_id,
                     "resolved_model": resolved.model,
                     "resolved_provider": resolved.provider,
                     "resolved_api_variant": resolved.api_variant,
@@ -502,8 +529,8 @@ where
             }),
         )?,
         event(
-            &context,
-            &execution_id,
+            context,
+            execution_id,
             "request.dispatched",
             json!({
                 "captureState": capture_state,
@@ -516,103 +543,170 @@ where
         )?,
     ];
     append_exact_with_retry(
-        appender.as_ref(),
+        appender,
         &context.project_id,
         &initial,
         "append prepared post-effect AI audit events before dispatch",
     )?;
+    Ok((capture_state, limitations))
+}
 
-    let mut terminal_guard = AuditTerminalGuard::new(
-        appender.clone(),
-        context.clone(),
-        execution_id.clone(),
-        capture_state,
-        limitations.clone(),
-    );
-    let result = dispatch().await;
-    let output = match result {
-        Ok(output) => output,
-        Err(error) => {
-            let raw_error = error.to_string();
-            let sanitized_error = sanitize_provider_error(&raw_error);
-            let was_redacted = sanitized_error != raw_error;
-            let failure_capture_state = if was_redacted {
-                "redacted"
-            } else {
-                capture_state
-            };
-            let redactions = credential_redactions(&raw_error, was_redacted);
-            terminal_guard.mark_provider_failure(
-                &sanitized_error,
-                failure_capture_state,
-                redactions.clone(),
-            );
-            let failure = event(
-                &context,
-                &execution_id,
-                "execution.failed",
+async fn dispatch_audited<S: PostEffectAuditAppender + ?Sized>(
+    appender: Arc<S>,
+    context: PostEffectAuditContext,
+    execution_id: String,
+    capture_state: &'static str,
+    limitations: Vec<String>,
+    dispatch: crate::PostEffectAiDispatch<'_>,
+) -> anyhow::Result<PostEffectAiOutput> {
+    let mut terminal_guard =
+        AuditTerminalGuard::new(appender, context, execution_id, capture_state, limitations);
+    let result = dispatch().await.map_err(|error| error.to_string());
+    terminal_guard.append(result.as_ref().map_err(String::as_str))?;
+    result.map_err(|error| anyhow::anyhow!(sanitize_provider_error(&error)))
+}
+
+impl<S: PostEffectAuditAppender + ?Sized> AuditTerminalGuard<S> {
+    pub(crate) fn append(
+        &mut self,
+        result: Result<&PostEffectAiOutput, &str>,
+    ) -> anyhow::Result<()> {
+        let capture_state = self.fallback_capture_state;
+        let output = match result {
+            Ok(output) => output,
+            Err(raw_error) => {
+                let sanitized_error = sanitize_provider_error(raw_error);
+                let was_redacted = sanitized_error != raw_error;
+                let failure_capture_state = if was_redacted {
+                    "redacted"
+                } else {
+                    capture_state
+                };
+                let redactions = credential_redactions(raw_error, was_redacted);
+                self.mark_provider_failure(
+                    &sanitized_error,
+                    failure_capture_state,
+                    redactions.clone(),
+                );
+                let failure = event(
+                    &self.context,
+                    &self.execution_id,
+                    "execution.failed",
+                    json!({
+                        "captureState": failure_capture_state,
+                        "phase": "provider_call",
+                        "clientDispatchAttempted": true,
+                        "modelDispatched": Value::Null,
+                        "providerReceiptObserved": Value::Null,
+                        "error": {
+                            "message": sanitized_error.clone(),
+                        },
+                        "redactions": redactions,
+                        "limitations": self.fallback_limitations,
+                    }),
+                )?;
+                append_exact_with_retry(
+                    self.appender.as_ref(),
+                    &self.context.project_id,
+                    &[failure],
+                    "append post-effect provider failure audit terminal",
+                )?;
+                self.disarm();
+                return Ok(());
+            }
+        };
+
+        let completed = vec![
+            event(
+                &self.context,
+                &self.execution_id,
+                "response.completed",
                 json!({
-                    "captureState": failure_capture_state,
-                    "phase": "provider_call",
-                    "clientDispatchAttempted": true,
-                    "modelDispatched": Value::Null,
-                    "providerReceiptObserved": Value::Null,
-                    "error": {
-                        "message": sanitized_error.clone(),
-                    },
-                    "redactions": redactions,
-                    "limitations": limitations,
+                    "captureState": capture_state,
+                    "raw_response": output.raw_response,
+                    "detected_model": output.detected_model,
+                    "modelDispatched": true,
+                    "providerReceiptObserved": true,
+                    "limitations": self.fallback_limitations,
                 }),
-            )?;
-            append_exact_with_retry(
-                appender.as_ref(),
-                &context.project_id,
-                &[failure],
-                "append post-effect provider failure audit terminal",
-            )?;
-            terminal_guard.disarm();
-            return Err(anyhow::anyhow!(sanitized_error));
+            )?,
+            event(
+                &self.context,
+                &self.execution_id,
+                "execution.succeeded",
+                json!({
+                    "captureState": capture_state,
+                    "clientDispatchAttempted": true,
+                    "modelDispatched": true,
+                    "providerReceiptObserved": true,
+                    "limitations": self.fallback_limitations,
+                }),
+            )?,
+        ];
+        if let Err(error) = append_exact_with_retry(
+            self.appender.as_ref(),
+            &self.context.project_id,
+            &completed,
+            "append post-effect raw response audit terminal",
+        ) {
+            self.mark_terminal_append_failure(&output.raw_response);
+            return Err(error);
         }
-    };
-
-    let completed = vec![
-        event(
-            &context,
-            &execution_id,
-            "response.completed",
-            json!({
-                "captureState": capture_state,
-                "raw_response": output.raw_response.clone(),
-                "detected_model": output.detected_model.clone(),
-                "modelDispatched": true,
-                "providerReceiptObserved": true,
-                "limitations": limitations,
-            }),
-        )?,
-        event(
-            &context,
-            &execution_id,
-            "execution.succeeded",
-            json!({
-                "captureState": capture_state,
-                "clientDispatchAttempted": true,
-                "modelDispatched": true,
-                "providerReceiptObserved": true,
-                "limitations": limitations,
-            }),
-        )?,
-    ];
-    if let Err(error) = append_exact_with_retry(
-        appender.as_ref(),
-        &context.project_id,
-        &completed,
-        "append post-effect raw response audit terminal",
-    ) {
-        terminal_guard.mark_terminal_append_failure(&output.raw_response);
-        return Err(error);
+        self.disarm();
+        Ok(())
     }
-    terminal_guard.disarm();
-    Ok(output)
+}
+
+pub(crate) fn append_rejection(
+    db: &WorkspaceAuthority,
+    context: &PostEffectAuditContext,
+    execution_id: &str,
+    error: &crate::send::PostEffectReject,
+    started: bool,
+) -> anyhow::Result<()> {
+    use crate::send::PostEffectReject::{Cancelled, Skipped};
+    let mut events = Vec::new();
+    if !started {
+        events.push(event(
+            context,
+            execution_id,
+            "execution.started",
+            json!({
+                "captureState": "complete", "modelDispatched": false, "limitations": []
+            }),
+        )?);
+    }
+    let (kind, payload) = match error {
+        Cancelled | Skipped => {
+            let (kind, reason) = if matches!(error, Cancelled) {
+                ("execution.cancelled", "run_cancelled_before_dispatch")
+            } else {
+                ("execution.skipped", "impact_settings_check")
+            };
+            (
+                kind,
+                json!({
+                    "captureState": "complete", "modelDispatched": false, "reason": reason,
+                    "relatedExecutionId": null, "relatedRunId": context.run_id, "details": {}, "limitations": []
+                }),
+            )
+        }
+        _ => (
+            "execution.failed",
+            json!({
+                "captureState": "complete", "phase": "provider_call", "clientDispatchAttempted": false,
+                "modelDispatched": false, "providerReceiptObserved": false,
+                "error": {"message": error.message()}, "redactions": [], "limitations": []
+            }),
+        ),
+    };
+    events.push(event(context, execution_id, kind, payload)?);
+    append_exact_with_retry(
+        db,
+        &context.project_id,
+        &events,
+        "append post-effect non-execution audit",
+    )
 }
 
 pub(crate) fn append_post_effect_non_execution<S: PostEffectAuditAppender + ?Sized>(
