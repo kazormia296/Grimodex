@@ -550,6 +550,9 @@ jobs:
           NODE_OPTIONS: --max-old-space-size=6144
         run: pnpm exec tsc --noEmit
 
+      - name: TypeScript 7 でも型チェック
+        uses: ./tools/typecheck
+
       - name: Lint
         run: pnpm lint
 
