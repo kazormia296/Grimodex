@@ -211,6 +211,84 @@ it("外部の削除行が届くと再読込で消えた場面の保存失敗稿�
   }
 });
 
+it("外部の folder 削除で配下の場面の保存失敗稿を解放し、再読込だけでは保つ", async () => {
+  const projectId = getCurrentProjectId();
+  registerExternalWriteProjectors({
+    reloadForeshadows: vi.fn(),
+    bumpChronicleRevision: vi.fn(),
+    reloadPlotThreads: vi.fn(),
+    reloadLabels: vi.fn(),
+    reloadProjects: vi.fn(),
+  });
+  const save = () => Promise.reject(new Error());
+  const { unmount } = render(table(undefined, columns, save));
+  const input = await openBeat(
+    await screen.findByTestId("mx-cell-1-0"),
+    "Add beat (with @太郎)",
+  );
+  await typeDraft(input, "@太郎 note");
+  await act(() => userEvent.keyboard("{Enter}"));
+  unmount();
+  expect(getBeatDraft(field(entry.id))?.failed).toBe(true);
+  const reloadTreeOrThrow = useTreeStore.getState().reloadTreeOrThrow;
+  const treeProjectId = useTreeStore.getState().projectId;
+  useTreeStore.setState({
+    projectId,
+    reloadTreeOrThrow: async () => {
+      useTreeStore.setState({ isLoading: true });
+      useTreeStore.setState({ nodes: [other], isLoading: false });
+    },
+  });
+  const base = {
+    id: 1,
+    sequence: 1,
+    eventUid: "uid",
+    sessionId: "other",
+    projectId,
+    domain: "tree",
+    entityType: "tree_node",
+    sceneId: null,
+    timestamp: Date.now(),
+    prevHash: "0",
+    hash: "1",
+  };
+  try {
+    // 再読込だけ（削除の行なし）では、一時的に消えた場面の稿を保つ。
+    await processExternalEventsForTest(
+      [
+        {
+          ...base,
+          opType: "tree.node.patch",
+          entityId: other.id,
+          payload: "{}",
+        },
+      ],
+      projectId,
+    );
+    expect(getBeatDraft(field(entry.id))?.failed).toBe(true);
+    // 木の folder の削除（payload は根の id だけ）。配下の場面は再読込で消える。
+    await processExternalEventsForTest(
+      [
+        {
+          ...base,
+          opType: "tree.node.delete",
+          entityId: "folder-1",
+          payload: JSON.stringify({ id: "folder-1" }),
+        },
+      ],
+      projectId,
+    );
+    // 木の判定は非同期（treeStore を遅延 import する）なので、次の turn を待つ。
+    await vi.waitFor(() =>
+      expect(getBeatDraft(field(entry.id))).toBeUndefined(),
+    );
+    expect(hasUnresolvedMatrixBeatDrafts()).toBe(false);
+  } finally {
+    stopExternalWriteFeed();
+    useTreeStore.setState({ reloadTreeOrThrow, projectId: treeProjectId });
+  }
+});
+
 it("列非表示でセルの入力欄が閉じ、稿を解放する", async () => {
   const { rerender } = render(table());
   const input = await openBeat(
