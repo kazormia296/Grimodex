@@ -200,10 +200,23 @@ describe("年表の読み取り結果の前後登録", () => {
   ] as const;
   const item = (eventId: string) => ({ kind: "event", eventId });
   const start = { kind: "scene", sceneId: "s1" };
+  const exact = (ref: string) => ({ kind: "exact", ref });
+  const main = {
+    timeline: exact("timeline:main"),
+    worldline: exact("worldline:prime"),
+    narrativeLayer: exact("layer:manuscript"),
+  };
+  const onMain = (events: EventRow[]) => ({
+    events,
+    sceneEvents: events.map(({ id }) => ({ sceneId: "s1", eventId: id })),
+  });
   const order = (before: object, after: object) => ({
     before,
     after,
-    seen: { before: before === start ? { version: 0 } : 0, after: 0 },
+    seen: {
+      before: before === start ? { version: 0, queryIdentity: main } : 0,
+      after: 0,
+    },
     orderId: "internal",
     semanticKey: "internal",
     rowVersion: 7,
@@ -245,7 +258,7 @@ describe("年表の読み取り結果の前後登録", () => {
     if (enabled) enableOrders();
     const listAuthorOrders = vi.fn(async () => rows);
     const { chronicle, executors } = makeCtx({
-      events,
+      ...onMain(events),
       participants: [
         { eventId: "participant", codexEntryId: "hidden-guest", role: null },
       ],
@@ -299,6 +312,93 @@ describe("年表の読み取り結果の前後登録", () => {
     );
   });
 
+  const scenePair = (left: object, right: object) => ({
+    ...order(start, { kind: "scene", sceneId: "s2" }),
+    seen: {
+      before: { version: 0, queryIdentity: left },
+      after: { version: 0, queryIdentity: right },
+    },
+  });
+  const alternate = { ...main, timeline: exact("timeline:other") };
+  const unset = { kind: "unresolved", reason: "author-unset" };
+  it.each([
+    ["時間軸が未解決", { ...main, timeline: unset }],
+    [
+      "全軸が未設定",
+      { timeline: unset, worldline: unset, narrativeLayer: unset },
+    ],
+    ["時間軸が異なる", alternate],
+    ["世界線が異なる", { ...main, worldline: exact("worldline:other") }],
+    ["物語層が異なる", { ...main, narrativeLayer: exact("layer:other") }],
+  ] as const)("場面の組（%s）は送らず省略数に含める", async (_, right) => {
+    enableOrders();
+    const { executors } = makeCtx({
+      listAuthorOrders: async () => [scenePair(main, right)],
+    });
+    expect((await executors.list_events({})).content).toHaveProperty(
+      "authorOrders",
+      { registered: [], inferred: [], omitted: 1 },
+    );
+  });
+
+  it.each(tools)(
+    "%s: 後の登録にある同じ別軸の場面から出来事の軸を借りる",
+    async (tool, args) => {
+      enableOrders();
+      const { executors, chronicle } = makeCtx({
+        events,
+        sceneEvents: [
+          { eventId: "a", sceneId: "s1" },
+          { eventId: "a", sceneId: "s2" },
+          { eventId: "b", sceneId: "s2" },
+        ],
+        listAuthorOrders: async () => [
+          order(item("a"), item("b")),
+          scenePair(alternate, alternate),
+        ],
+      });
+      const { content } = await executors[tool](args);
+      expect(content).toHaveProperty("authorOrders", {
+        registered: [
+          pair("a", "b"),
+          {
+            before: { kind: "scene", title: "scene-s1" },
+            after: { kind: "scene", title: "scene-s2" },
+            relation: "before",
+          },
+        ],
+        inferred: [],
+      });
+      expect(chronicle.getSceneEvents).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    ["結び付きなし", []],
+    ["軸の情報なし", ["s3"]],
+    ["一部の軸が不明", ["s1", "s3"]],
+    ["複数軸に結び付き", ["s1", "s2"]],
+    ["相手と別軸", ["s2"]],
+  ] as const)("出来事（%s）の登録と推移を送らない", async (_, ids) => {
+    enableOrders();
+    const { executors } = makeCtx({
+      events,
+      sceneEvents: [
+        ...ids.map((sceneId) => ({ eventId: "a", sceneId })),
+        { eventId: "b", sceneId: "s1" },
+      ],
+      listAuthorOrders: async () => [
+        order(start, item("a")),
+        order(item("a"), item("b")),
+        scenePair(main, alternate),
+      ],
+    });
+    expect((await executors.list_events({})).content).toHaveProperty(
+      "authorOrders",
+      { registered: [], inferred: [], omitted: 3 },
+    );
+  });
+
   it.each(tools)(
     "%s: 64k の予算で本体を残し、省いた登録と推移を数え、送信・再開とも JSON を保つ",
     async (tool, args) => {
@@ -308,12 +408,16 @@ describe("年表の読み取り結果の前後登録", () => {
       );
       const budget = 64_000;
       const count = (text: string) => text.length;
-      const world = { events: chain, resultTokenCap: budget / 4 };
+      const world = { ...onMain(chain), resultTokenCap: budget / 4 };
       const original = await makeCtx(world).executors[tool](args);
       const { executors } = makeCtx({
         ...world,
         listAuthorOrders: async () =>
-          chain.slice(1).map((e, i) => order(item(chain[i].id), item(e.id))),
+          chain
+            .slice(1)
+            .map((e, i) =>
+              order(i === 0 ? start : item(chain[i].id), item(e.id)),
+            ),
       });
       const result = await executors[tool](args);
       const text = JSON.stringify(result.content);
@@ -357,7 +461,7 @@ describe("年表の読み取り結果の前後登録", () => {
       const many = Array.from({ length: 200 }, (_, i) =>
         event(String(i), { primaryCodexId: "visible" }),
       );
-      const world = { events: many, resultTokenCap: 16_000 };
+      const world = { ...onMain(many), resultTokenCap: 16_000 };
       const args = { codexId: "visible" };
       const original = await makeCtx(world).executors[tool](args);
       const result = await makeCtx({
@@ -381,9 +485,9 @@ describe("年表の読み取り結果の前後登録", () => {
 
   it("出来事だけで上限ちょうどのときも省いた組数を残す", async () => {
     enableOrders();
-    const original = await makeCtx({ events }).executors.list_events({});
+    const original = await makeCtx(onMain(events)).executors.list_events({});
     const { executors } = makeCtx({
-      events,
+      ...onMain(events),
       resultTokenCap: original.tokensUsed,
       listAuthorOrders: async () => [order(start, item("a"))],
     });
@@ -401,7 +505,7 @@ describe("年表の読み取り結果の前後登録", () => {
       ["c", "a"],
     ] as const;
     const { executors } = makeCtx({
-      events: [...events, event("d")],
+      ...onMain([...events, event("d")]),
       listAuthorOrders: async () => [
         ...cycle.map(([a, b]) => order(item(a), item(b))),
         order(start, item("d")),
@@ -425,7 +529,7 @@ describe("年表の読み取り結果の前後登録", () => {
     enableOrders();
     const extra = Array.from({ length: 198 }, (_, i) => event(String(i)));
     const { executors } = makeCtx({
-      events: [...events, ...extra],
+      ...onMain([...events, ...extra]),
       listAuthorOrders: async () => [
         order(item("a"), item("b")),
         order(item("b"), item("c")),
@@ -487,7 +591,7 @@ describe("年表の読み取り結果の前後登録", () => {
         (_, i) => event(String(i)),
       );
       const { executors, chronicle } = makeCtx({
-        events: [...events, ...extra],
+        ...onMain([...events, ...extra]),
         listAuthorOrders: async () => [
           order(start, item("primary")),
           ...extra.map(({ id }) => order(start, item(id))),

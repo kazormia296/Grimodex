@@ -27,6 +27,7 @@ import { sortChronicleEvents } from "../features/chronicle/chronicleOrder.js";
 import type {
   EventRow,
   ParticipantRow,
+  SceneEventRow,
 } from "../features/chronicle/eventRows.js";
 import { CHRONICLE_AUTHOR_ORDERS_FOR_AI } from "./chronicleAuthorOrderFlag.js";
 import { projectAuthorOrders } from "./chronicleAuthorOrders.js";
@@ -158,7 +159,7 @@ async function readToolVisibility(
   if (!CHRONICLE_AUTHOR_ORDERS_FOR_AI || !ctx.listAuthorOrders) {
     return {
       ...(await readVisibility(ctx, projectId, ids, rows, exposure)),
-      orders: undefined,
+      ordersFor: undefined,
     };
   }
   const participants =
@@ -180,16 +181,19 @@ async function readToolVisibility(
   const tree = ctx.getTreeState();
   if (tree.projectId !== projectId)
     throw new Error("Chronicle project changed");
-  const authorOrders = projectAuthorOrders(
-    orders,
-    projectId,
-    events,
-    participants,
-    visibility.hidden,
-    tree.nodes,
-    ctx.chronicle.getReadingOrder(tree.nodes),
-  );
-  return { ...visibility, orders: authorOrders };
+  // 人物の経歴は可視性を確かめた後で場面との結び付きを読む。全ツールでその読取を再利用する。
+  const ordersFor = (sceneEvents: readonly SceneEventRow[]) =>
+    projectAuthorOrders(
+      orders,
+      projectId,
+      events,
+      participants,
+      visibility.hidden,
+      tree.nodes,
+      ctx.chronicle.getReadingOrder(tree.nodes),
+      sceneEvents,
+    );
+  return { ...visibility, ordersFor };
 }
 
 /** 作中順イベント一覧（kind フィルタ可）。XPROJ=events の reader が project gate。 */
@@ -224,7 +228,7 @@ export async function listEvents(
       ),
     ),
   ];
-  const { hidden, finishExposure, orders } = await readToolVisibility(
+  const { hidden, finishExposure, ordersFor } = await readToolVisibility(
     ctx,
     projectId,
     ids,
@@ -265,7 +269,7 @@ export async function listEvents(
     }),
     ctx.resultTokenCap,
     ctx.countTokens,
-    orders,
+    ordersFor?.(sceneEvents),
   );
   const primaryByEvent =
     finishExposure && new Map(filtered.map((e) => [e.id, e.primaryCodexId]));
@@ -335,7 +339,7 @@ export async function getEventDetail(
       ].filter((id): id is string => id != null),
     ),
   ];
-  const { hidden, finishExposure, orders } = await readToolVisibility(
+  const { hidden, finishExposure, ordersFor } = await readToolVisibility(
     ctx,
     projectId,
     ids,
@@ -425,7 +429,13 @@ export async function getEventDetail(
     currentScene,
   };
   return {
-    ...result(ctx, "get_event_detail", content, `Event '${ev.title}'`, orders),
+    ...result(
+      ctx,
+      "get_event_detail",
+      content,
+      `Event '${ev.title}'`,
+      ordersFor?.(allSceneEvents),
+    ),
     ...finishExposure?.([
       ...(content.primaryCharacter !== null && ev.primaryCodexId != null
         ? [ev.primaryCodexId]
@@ -461,7 +471,7 @@ export async function getCharacterTimeline(
       ctx.chronicle.getCalendar(projectId),
       readNames(ctx, projectId, exposure),
     ]);
-  const { hidden, finishExposure, orders } = await readToolVisibility(
+  const { hidden, finishExposure, ordersFor } = await readToolVisibility(
     ctx,
     projectId,
     [codexId],
@@ -535,7 +545,7 @@ export async function getCharacterTimeline(
     }),
     ctx.resultTokenCap,
     ctx.countTokens,
-    orders,
+    ordersFor?.(sceneEvents),
   );
   return {
     name: "get_character_timeline",
@@ -593,7 +603,7 @@ export async function getChronicleState(
     participants,
     codexNames: names,
   });
-  const { hidden, finishExposure, orders } = await readToolVisibility(
+  const { hidden, finishExposure, ordersFor } = await readToolVisibility(
     ctx,
     projectId,
     ids,
@@ -646,7 +656,7 @@ export async function getChronicleState(
       "get_chronicle_state",
       content,
       `Chronicle state at scene (${anchor.source})`,
-      orders,
+      ordersFor?.(sceneEvents),
     ),
     ...finishExposure?.([
       ...snapshot.characters.map(({ codexId }) => codexId),
