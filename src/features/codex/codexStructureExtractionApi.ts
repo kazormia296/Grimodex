@@ -1441,8 +1441,14 @@ function artifactCacheScope(input: {
   };
 }
 
-/** Stable Apply requestIds keyed by run + proposal set + pending approved ops. */
-const applyRequestIdByPlanFingerprint = new Map<string, string>();
+/**
+ * Stable Apply request / session ids keyed by run + proposal set + pending approved ops.
+ * Native は prepared の commit を、同じ session からしか apply させない。
+ */
+const applyIdsByPlanFingerprint = new Map<
+  string,
+  { readonly requestId: string; readonly sessionId: string }
+>();
 
 function buildApplyPlanFingerprint(
   runId: string,
@@ -1633,7 +1639,7 @@ export async function refreshCodexStructureReviewAfterRuleReapply(): Promise<voi
 
 export function resetCodexStructureExtractionApiCachesForTests(): void {
   lastRunId = null;
-  applyRequestIdByPlanFingerprint.clear();
+  applyIdsByPlanFingerprint.clear();
   proposalEditQueues.clear();
   relationApprovalQueue = Promise.resolve();
 }
@@ -4789,10 +4795,10 @@ export async function applyCodexStructureExtractionReview(
     active.proposalSetId,
     operations,
   );
-  let requestId = applyRequestIdByPlanFingerprint.get(planFingerprint);
-  if (!requestId) {
-    requestId = crypto.randomUUID();
-    applyRequestIdByPlanFingerprint.set(planFingerprint, requestId);
+  let ids = applyIdsByPlanFingerprint.get(planFingerprint);
+  if (!ids) {
+    ids = { requestId: crypto.randomUUID(), sessionId: crypto.randomUUID() };
+    applyIdsByPlanFingerprint.set(planFingerprint, ids);
   }
 
   if (!writeScope.isCurrent()) return null;
@@ -4802,8 +4808,8 @@ export async function applyCodexStructureExtractionReview(
         projectId: input.projectId,
         runId: active.runId,
         proposalSetId: active.proposalSetId,
-        requestId,
-        sessionId: crypto.randomUUID(),
+        requestId: ids.requestId,
+        sessionId: ids.sessionId,
         surface: "codex/CodexStructureExtractDialog",
         operations,
         existingBindings,
@@ -4811,12 +4817,12 @@ export async function applyCodexStructureExtractionReview(
       { isCurrent: writeScope.isCurrent },
     );
   } catch (error) {
-    // 送る前に作業場が替わった。requestId の控えは残し、押し直しで同じ request を使う。
+    // 送る前に作業場が替わった。控えは残し、押し直しで同じ request・session を使う。
     if (error instanceof CodexCommitScopeChangedError) return null;
     throw error;
   }
 
-  applyRequestIdByPlanFingerprint.delete(planFingerprint);
+  applyIdsByPlanFingerprint.delete(planFingerprint);
 
   return operations.length;
 }

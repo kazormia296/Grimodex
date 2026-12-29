@@ -1094,15 +1094,17 @@ describe("適用", () => {
     expect(options?.isCurrent()).toBe(false);
   });
 
-  it("commit の手順が送らずに止まったら null を返し、押し直しは同じ requestId を使う", async () => {
+  it("commit の手順が送らずに止まったら null を返し、押し直しは同じ request・session を使う", async () => {
     publishStale();
     prepareApplyMock.mockRejectedValueOnce(new CodexCommitScopeChangedError());
     await expect(apply()).resolves.toBeNull();
     await expect(apply()).resolves.toBe(1);
     expect(prepareApplyMock).toHaveBeenCalledTimes(2);
-    expect(prepareApplyMock.mock.calls[1]?.[0].requestId).toBe(
-      prepareApplyMock.mock.calls[0]?.[0].requestId,
-    );
+    const [first, second] = prepareApplyMock.mock.calls.map(([input]) => ({
+      requestId: input.requestId,
+      sessionId: input.sessionId,
+    }));
+    expect(second).toEqual(first);
   });
 
   it("作業場が同じなら、古い承認の数だけ外す記録を書き、commit を 1 回する", async () => {

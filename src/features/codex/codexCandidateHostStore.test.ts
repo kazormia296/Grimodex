@@ -58,6 +58,7 @@ const store = () => useCodexCandidateHostStore.getState();
 
 beforeEach(() => {
   vi.resetAllMocks();
+  setCurrentWorkspaceIdentity({ path: "/w", openRevision: 1 });
   store().reset();
   structureReviewFlag.enabled = true;
   useGlobalHistoryStore.getState().clear();
@@ -65,6 +66,8 @@ beforeEach(() => {
   saveMock.mockResolvedValue(undefined);
   extractMock.mockResolvedValue(result("空"));
 });
+
+afterEach(() => setCurrentWorkspaceIdentity(null));
 
 describe("syncProject", () => {
   it("is idempotent, clears on change, and ignores an old dismissal read", async () => {
@@ -424,11 +427,6 @@ describe("mutateDismissed", () => {
   });
 
   describe("workspace of the write", () => {
-    beforeEach(() =>
-      setCurrentWorkspaceIdentity({ path: "/w", openRevision: 1 }),
-    );
-    afterEach(() => setCurrentWorkspaceIdentity(null));
-
     /** 1 件目の保存を終わらせずに待たせ、その後ろに 2 件目の却下を並べる。 */
     async function queueSecondWrite() {
       store().syncProject("p1");
@@ -469,6 +467,24 @@ describe("mutateDismissed", () => {
         expect(saveMock).toHaveBeenLastCalledWith("p1", later);
       },
     );
+
+    it("does not send a write pressed mid-switch, even while there is still no workspace", async () => {
+      store().syncProject("p1");
+      await vi.waitFor(() => expect(store().dismissedLoaded).toBe(true));
+      setCurrentWorkspaceIdentity(null);
+      const value = new Set(["空"]);
+      store().mutateDismissed(value, new Set(), "dismiss", () => "保存失敗");
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(saveMock).not.toHaveBeenCalled();
+
+      loadMock.mockResolvedValueOnce(new Set(["雨"]));
+      setCurrentWorkspaceIdentity({ path: "/copy", openRevision: 1 });
+      await vi.waitFor(() =>
+        expect(store().dismissed).toEqual(new Set(["雨"])),
+      );
+      expect(saveMock).not.toHaveBeenCalled();
+      expect(toastErrorMock).not.toHaveBeenCalled();
+    });
 
     it("waits for the next workspace before reading back a write skipped mid-switch", async () => {
       const { firstWrite, second } = await queueSecondWrite();

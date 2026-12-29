@@ -147,10 +147,12 @@ export const useCodexCandidateHostStore = create<CodexCandidateHostState>()((
   ): Promise<void> => {
     // 呼ばれた時の作業場。前の書き込みを待つ間に替わったら書かない。
     const writeScope = captureWorkspaceWriteScope(projectId);
+    // 切り替えの途中（作業場が無い間）に呼ばれた分も書かない。
+    const pressedWhileOpen = getCurrentWorkspaceIdentity() !== null;
     const run = writeChain
       .catch(() => {})
       .then(() => {
-        if (!writeScope.isCurrent()) {
+        if (!pressedWhileOpen || !writeScope.isCurrent()) {
           return showStoredWhenOpen(projectId, value);
         }
         return saveDismissedCandidateKeys(projectId, value);
