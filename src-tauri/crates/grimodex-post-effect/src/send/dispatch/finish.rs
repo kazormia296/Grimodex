@@ -74,7 +74,8 @@ impl<H: DispatchHost> Registry<H> {
         abnormal: Option<WorkerError>,
     ) -> Result<Finished, Reject> {
         let entry = self.entry(owner)?;
-        let mut run = entry.run.lock().map_err(|_| StateChanged)?;
+        // poison 後は通常処理に戻さず、終了確認と回収だけを許す。
+        let mut run = entry.run.lock().unwrap_or_else(|e| e.into_inner());
         if run.finished {
             return Err(OwnerInvalid);
         }
@@ -85,7 +86,17 @@ impl<H: DispatchHost> Registry<H> {
         } else if !entry.host.current(&entry.caller, &entry.db) {
             return Err(OwnerInvalid);
         }
-        if entry.stopping() {
+        run.recovering |= entry.run.is_poisoned();
+        self.finish_locked(owner, &entry, run)
+    }
+
+    pub(super) fn finish_locked(
+        &self,
+        owner: &str,
+        entry: &Entry<H>,
+        mut run: MutexGuard<'_, Run>,
+    ) -> Result<Finished, Reject> {
+        if run.recovering || entry.stopping() {
             run.stop
                 .get_or_insert_with(|| StateChanged.message().into());
         }
@@ -119,9 +130,9 @@ impl<H: DispatchHost> Registry<H> {
         if matches!(result, Err(Reject::Database(_))) {
             return result;
         }
-        run.finished = true;
         entry.rt.clear_abort(&entry.id);
         self.directory().owners.remove(owner);
+        run.finished = true;
         if run.recovery_audit_failed {
             return Err(AuditRejected);
         }
@@ -204,7 +215,7 @@ impl<H: DispatchHost> Entry<H> {
             MultiRunOutcome::Failed(msg) => ("failed", Some(msg), false),
         };
         let run_id = &self.id;
-        let clear_hash = aborted || (status == "completed" && filtered);
+        let clear_hash = run.recovering || aborted || (status == "completed" && filtered);
         match claim_terminal(&self.rt, run_id, status, summary.as_deref(), clear_hash) {
             Ok(TerminalClaim::Claimed) => {
                 if done {
