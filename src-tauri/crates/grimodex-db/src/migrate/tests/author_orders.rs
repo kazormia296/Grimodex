@@ -202,6 +202,9 @@ fn check_upgrade(entry: Entry, marker: i32, damage: &str, route: Route) -> anyho
              VALUES ('review','p','review','project','model','v1','running',?1)",
             [message],
         )?;
+        if marker <= 59 && route != Route::Stamp {
+            conn.execute_batch("DROP TABLE IF EXISTS plot_thread_plans")?;
+        }
         if marker <= 57 {
             conn.execute_batch(V57)?;
         } else if marker == 58 && route != Route::Stamp {
@@ -333,19 +336,20 @@ fn check_upgrade(entry: Entry, marker: i32, damage: &str, route: Route) -> anyho
 fn migration_routes_preserve_existing_data() -> anyhow::Result<()> {
     use Route::*;
     let mut cases = vec![
-        (59, "", Current),
-        (59, NO_CONTEXT, Current),
-        (59, "DROP INDEX uq_narrative_author_orders_semantic_key", Full),
+        (61, "", Current),
+        (61, NO_CONTEXT, Current),
+        (61, "DROP INDEX uq_narrative_author_orders_semantic_key", Full),
         (
-            59,
+            61,
             "DROP TRIGGER grimodex_clock_narrative_author_orders_ai",
             Full,
         ),
-        (59, "DROP TABLE narrative_author_orders", Full),
-        (59, "ALTER TABLE events DROP COLUMN date_origin", Full),
-        (59, NO_VERSION, Reject),
+        (61, "DROP TABLE narrative_author_orders", Full),
+        (61, "ALTER TABLE events DROP COLUMN date_origin", Full),
+        (61, NO_VERSION, Reject),
+        (59, "", Differential),
+        (59, "", Stamp),
         (58, "", Differential),
-        (58, "", Stamp),
         (58, NO_VERSION, Reject),
         (58, NO_CONTEXT, Full),
         (
@@ -372,7 +376,7 @@ fn migration_routes_preserve_existing_data() -> anyhow::Result<()> {
         (54, "", Differential),
         (53, "", Differential),
     ];
-    for marker in [58, 59] {
+    for marker in [58, 59, 61] {
         cases.push((
             marker,
             "ALTER TABLE events DROP COLUMN author_reveal_scene_id",
@@ -556,11 +560,13 @@ fn failed_upgrade_preserves_schema_rows_and_clock() -> anyhow::Result<()> {
 fn previous_marker_requires_all_current_storage() -> anyhow::Result<()> {
     let db = crate::test_support::fresh_migrated_memory()?;
     db.with_conn(|conn| {
-        conn.pragma_update(None, "user_version", 57)?;
-        assert!(!is_previous_workspace_schema_write_compatible(conn)?);
         conn.pragma_update(None, "user_version", 58)?;
+        assert!(!is_previous_workspace_schema_write_compatible(conn)?);
+        conn.pragma_update(None, "user_version", 59)?;
         assert!(is_previous_workspace_schema_write_compatible(conn)?);
         for ddl in [
+            "DROP TABLE plot_thread_plans",
+            "DROP INDEX idx_plot_thread_plans_thread",
             "DROP TABLE narrative_author_orders",
             "ALTER TABLE events DROP COLUMN date_origin",
             NO_VERSION,

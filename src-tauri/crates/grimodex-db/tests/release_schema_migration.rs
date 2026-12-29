@@ -281,7 +281,7 @@ fn previous_release_phase_accepts_its_snapshot_version_after_migration() -> anyh
 #[test]
 fn previous_release_shaped_database_migrates_and_preserves_rows() {
     assert_eq!(
-        SCHEMA_VERSION, 59,
+        SCHEMA_VERSION, 61,
         "スキーマの版を進めるときは公開版からの移行用データを確認する"
     );
     assert_eq!(
