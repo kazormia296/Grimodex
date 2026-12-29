@@ -874,7 +874,7 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
   assert.equal(workers["runs-on"], "${{ matrix.os }}");
   assert.equal(
     workers["timeout-minutes"],
-    "${{ matrix.os == 'macos-latest' && 60 || 45 }}",
+    "${{ matrix.os == 'macos-latest' && 90 || 45 }}",
   );
   const workerSelection = workers.steps[0];
   assert.equal(workerSelection.name, "Validate standalone C-query worker selection");

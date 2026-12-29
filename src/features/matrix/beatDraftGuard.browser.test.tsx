@@ -30,7 +30,7 @@ import {
 import { finishBeatDraft, getBeatDraft } from "./beatDraft";
 import { BeatPopover } from "./menu/BeatPopover";
 
-// W2d の両メニューは未開通。app-shell の外の欄を直接描画する代役。
+// 本体の窓では行見出しとセルの両メニューから開ける欄を、ここでは app-shell の外に直接描画する。
 function open(field = "header", save = vi.fn(async (_text: string) => {})) {
   const view = render(
     <BeatPopover
@@ -90,15 +90,40 @@ async function check(blocked: boolean) {
 }
 
 it("入力・離脱後の保存失敗・別稿の取消を経て最後の保存成功まで拒む", async () => {
+  let reject!: (error: Error) => void;
   const save = vi
     .fn(async (_text: string) => {})
-    .mockRejectedValueOnce(new Error());
+    .mockReturnValueOnce(new Promise<void>((_, fail) => (reject = fail)));
   const first = open("cell", save);
   await check(false);
   await type("abc");
   await check(true);
   await type("{Enter}");
   expect(save).toHaveBeenCalledExactlyOnceWith("abc");
+  first.unmount();
+  await check(true);
+  await act(async () => reject(new Error()));
+  await check(true);
+  open();
+  await type("x{Escape}");
+  expect(getBeatDraft("header")).toBeUndefined();
+  await check(true);
+  expect(open("cell", save).input).toHaveValue("abc");
+  await type("{Enter}");
+  expect(save).toHaveBeenNthCalledWith(2, "abc");
+  await check(false);
+});
+
+it("欄を開いたまま保存に失敗してから離脱しても、同じ稿で再試行できる", async () => {
+  const save = vi
+    .fn(async (_text: string) => {})
+    .mockRejectedValueOnce(new Error());
+  const first = open("cell", save);
+  await type("abc{Enter}");
+  expect(save).toHaveBeenCalledExactlyOnceWith("abc");
+  expect(first.input).toBeInTheDocument();
+  expect(getBeatDraft("cell")?.saving).toBeUndefined();
+  await check(true);
   first.unmount();
   await check(true);
   open();
