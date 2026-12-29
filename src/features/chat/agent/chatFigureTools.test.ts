@@ -3,7 +3,7 @@ import {
   createFigureTurn,
   FIGURE_SHOWN,
 } from "@/../electron/shared/chatFigureTool";
-import { showFigureTool } from "./chatFigureTools";
+import { showFigureTool, showPageTool } from "./chatFigureTools";
 import { AGENT_TOOLS, getResearchSubagentTools } from "./toolDefinitions";
 import { createMastraUiToolDefinitions } from "@/../electron/shared/mastraUiToolDefinitions";
 import { HERMES_ALLOWED_TOOL_NAMES } from "./toolManifest";
@@ -13,6 +13,9 @@ const mocks = vi.hoisted(() => ({
   hidden: vi.fn(),
   where: vi.fn(),
   revision: vi.fn(),
+}));
+vi.mock("@/../electron/shared/chatPageAvailability", () => ({
+  CHAT_PAGES_OPEN: true,
 }));
 vi.mock("@/../electron/shared/chatFigureAvailability", () => ({
   CHAT_FIGURES_OPEN: true,
@@ -46,7 +49,67 @@ beforeEach(() => {
   mocks.closed.mockResolvedValue(new Set());
   mocks.hidden.mockResolvedValue(new Set());
   mocks.revision.mockReturnValue(1);
-  mocks.where.mockResolvedValue([{ id: "a", name: "作品の名前" }]);
+  mocks.where.mockReset().mockResolvedValue([{ id: "a", name: "作品の名前" }]);
+});
+
+it("ページの定義は両経路で同じ。Hermes と子には渡さない", () => {
+  const tool = AGENT_TOOLS.find((t) => t.name === "show_page");
+  expect(tool?.inputSchema).toMatchObject({
+    required: ["title", "summary", "html", "refs"],
+    properties: { html: { maxLength: 60000 }, summary: { maxLength: 200 } },
+  });
+  expect(createMastraUiToolDefinitions()).toContainEqual(tool);
+  expect(HERMES_ALLOWED_TOOL_NAMES).not.toContain("show_page");
+  expect(getResearchSubagentTools().map((t) => t.name)).not.toContain(
+    "show_page",
+  );
+});
+
+it("ページは項目と場面の順序を保ち、参照不可の理由や値を返さない", async () => {
+  const input = {
+    title: "題",
+    html: '<p data-gdx-ref="scene:2">文</p>',
+    summary: "概要",
+    refs: [
+      { kind: "codex", id: "a" },
+      { kind: "scene", id: "s" },
+    ],
+  };
+  const show = () => showPageTool(input, scope);
+  mocks.where
+    .mockResolvedValueOnce([{ id: "a" }])
+    .mockResolvedValueOnce([{ id: "s" }]);
+  const { page, content } = await show();
+  expect(page).toEqual({ ...input, version: 1, kind: "html" });
+  expect(content).toEqual({ shown: true, fixes: [] });
+  expect(mocks.hidden).toHaveBeenCalledWith({
+    projectId: "work",
+    sceneId: "scene",
+    entryIds: ["a"],
+  });
+  mocks.where.mockResolvedValue([]);
+  const missing = await show();
+  expect(missing.error).toBeTruthy();
+  expect(missing.page).toBeUndefined();
+  expect(await showPageTool(input, { ...scope, projectId: "other" })).toEqual(
+    missing,
+  );
+  mocks.where.mockResolvedValue([{ id: "a" }]);
+  expect(await show()).toEqual(missing);
+  mocks.where
+    .mockResolvedValueOnce([{ id: "a" }])
+    .mockResolvedValueOnce([{ id: "s" }]);
+  mocks.revision.mockReturnValueOnce(0);
+  expect(await show()).toEqual(missing);
+  for (const check of [mocks.closed, mocks.hidden]) {
+    mocks.where
+      .mockResolvedValueOnce([{ id: "a" }])
+      .mockResolvedValueOnce([{ id: "s" }]);
+    check.mockResolvedValueOnce(new Set(["a"]));
+    expect(await show()).toEqual(missing);
+  }
+  mocks.where.mockRejectedValueOnce(new Error("private"));
+  expect(await show()).toEqual(missing);
 });
 
 it("開いた定義は両経路で同一で Hermes と子には渡さない", () => {

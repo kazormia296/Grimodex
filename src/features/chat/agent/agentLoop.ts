@@ -3,6 +3,10 @@ import {
   createFigureTurn,
   SHOW_FIGURE,
 } from "../../../../electron/shared/chatFigureTool";
+import {
+  createPageTurn,
+  SHOW_PAGE,
+} from "../../../../electron/shared/chatPageTool";
 import type {
   AgentLLMResponse,
   AgentMessagePayload,
@@ -182,6 +186,7 @@ export async function runAgentLoop(
   const conversation: AgentMessagePayload[] = [...options.messages];
   const toolCallRecords = [...(resume?.toolCallRecords ?? [])];
   const runFigure = createFigureTurn(toolCallRecords);
+  const runPage = createPageTurn(toolCallRecords);
   let {
     totalCalls = 0,
     userQuestionCalls = 0,
@@ -367,8 +372,8 @@ export async function runAgentLoop(
       let toolRes: ToolResult;
       try {
         toolRes =
-          tu.name === SHOW_FIGURE
-            ? await runFigure(tu.id, () =>
+          tu.name === SHOW_FIGURE || tu.name === SHOW_PAGE
+            ? await (tu.name === SHOW_PAGE ? runPage : runFigure)(tu.id, () =>
                 executeTool(tu.name, tu.id, tu.input),
               )
             : authorization
@@ -383,6 +388,9 @@ export async function runAgentLoop(
         const record: ToolCallRecord = {
           name: toolRes.name,
           params: chatToolRecordParams(tu.name, tu.input),
+          ...(tu.name === SHOW_PAGE && toolRes.page && !toolRes.error
+            ? { page: toolRes.page }
+            : {}),
           ...(tu.name === SHOW_FIGURE && toolRes.figure && !toolRes.error
             ? { figure: toolRes.figure }
             : {}),

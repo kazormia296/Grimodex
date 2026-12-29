@@ -244,6 +244,12 @@ requirements:
       - agent-tool-manifest.json
       - src/features/chat/agent/toolManifest.ts
       - src/features/chat/agent/toolDefinitions.ts
+      - electron/shared/chatPageAvailability.ts
+      - electron/shared/chatPageTool.ts
+      - electron/shared/chatPageBridge.ts
+      - src/features/chat/page/ChatPageCard.tsx
+      - src/features/chat/page/buildPageSummary.ts
+      - src/features/chat/figure/prepareFigureAttachment.ts
       - electron/shared/chatFigureAvailability.ts
       - electron/shared/chatFigureTool.ts
       - src/application/chat/chatTurnPreflight.ts
@@ -268,6 +274,7 @@ requirements:
       - src/features/chat/agent/toolDefinitions.test.ts
       - src/features/chat/agent/toolDefinitions.legacyGolden.test.ts
       - src/features/chat/agent/chatFigureTools.test.ts
+      - src/features/chat/page/ChatPageCard.test.tsx
       - src/application/chat/chatTurnPreflight.reserve.test.ts
       - src/application/chat/chatAgentResumeStoreActions.test.ts
       - src/application/composition/chatContextPreparationComposition.test.ts

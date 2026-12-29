@@ -1,4 +1,7 @@
 import { CHAT_FIGURES_OPEN } from "./chatFigureAvailability.js";
+import { CHAT_PAGES_OPEN } from "./chatPageAvailability.js";
+import { isChatPageTitle } from "./chatPage.js";
+import { SHOW_PAGE } from "./chatPageTool.js";
 import {
   CHAT_FIGURE_LIMITS,
   parseStoredChatFigure,
@@ -7,12 +10,14 @@ import {
 
 export const SHOW_FIGURE = "show_figure";
 
-export function canShowFigure(
+export function chatToolAllowed(
+  name: string,
   provider?: string | null,
   protocol?: string | null,
 ) {
+  if (name !== SHOW_FIGURE && name !== SHOW_PAGE) return true;
   return (
-    CHAT_FIGURES_OPEN &&
+    (name === SHOW_FIGURE ? CHAT_FIGURES_OPEN : CHAT_PAGES_OPEN) &&
     protocol === "native" &&
     (provider === "anthropic" ||
       provider === "openai" ||
@@ -20,21 +25,28 @@ export function canShowFigure(
   );
 }
 
+export function canShowFigure(
+  provider?: string | null,
+  protocol?: string | null,
+) {
+  return chatToolAllowed(SHOW_FIGURE, provider, protocol);
+}
+
 /** セッションの snapshot 自体は変えず、今回の送信先で判定する。 */
 export function toolsForChatRoute<T extends { name: string }>(
   tools: T[],
   route: { provider: string; toolProtocol?: string | null } | null,
 ): T[] {
-  return canShowFigure(route?.provider, route?.toolProtocol)
-    ? tools
-    : tools.filter(({ name }) => name !== SHOW_FIGURE);
+  return tools.filter(({ name }) =>
+    chatToolAllowed(name, route?.provider, route?.toolProtocol),
+  );
 }
 
 /** 台帳や送信中の tool_use ではなく、会話の tool_calls だけに使う。 */
 export function chatToolRecordParams<
   T extends Readonly<Record<string, unknown>>,
 >(name: string, input: T) {
-  if (name !== SHOW_FIGURE) return input;
+  if (name !== SHOW_FIGURE && name !== SHOW_PAGE) return input;
   let title: unknown;
   try {
     if (input !== null && typeof input === "object" && !Array.isArray(input))
@@ -42,6 +54,8 @@ export function chatToolRecordParams<
   } catch {
     title = "";
   }
+  if (name === SHOW_PAGE)
+    return { kind: "html", title: isChatPageTitle(title) ? title : "" };
   const max = CHAT_FIGURE_LIMITS.titleChars;
   return {
     kind: "relation",
