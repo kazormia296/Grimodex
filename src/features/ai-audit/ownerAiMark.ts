@@ -19,6 +19,7 @@ const fields: Record<AiMarkOwnerTable, readonly string[]> = {
 
 const htmlTables = new Set<AiMarkOwnerTable>(["snippets", "map_stickies"]);
 
+// sceneBeat 配下と unplacedBeatsDoc の AI の印は本文の文字数には数えないが、bundle の行の選択には含める。
 function nodeContainsAiMark(value: unknown): boolean {
   if (Array.isArray(value)) return value.some(nodeContainsAiMark);
   if (value === null || typeof value !== "object") return false;

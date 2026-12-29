@@ -1,5 +1,6 @@
 import {
   authorshipTotal,
+  countDoc,
   countJsonOrPlain,
   type AuthorshipCounts,
 } from "@/../electron/shared/authorshipCount";
@@ -33,10 +34,13 @@ export interface AuthorshipReportV2Input {
 
 type Totals = AuthorshipTotals & AuthorshipCounts;
 
+type UncountedRow = { index: number; reason: "invalid-json" };
+type TextTotals = Totals & { uncounted?: UncountedRow[] };
+
 interface SceneReport {
   id: string;
   title: string;
-  totals: Totals;
+  totals: TextTotals;
 }
 
 export interface AuthorshipReportV2 {
@@ -56,9 +60,9 @@ export interface AuthorshipReportV2 {
   }[];
   unparentedScenes: SceneReport[];
   knowledge: {
-    codexContent: Totals;
-    codexSummary: Totals;
-    snippets: Totals;
+    codexContent: TextTotals;
+    codexSummary: TextTotals;
+    snippets: TextTotals;
   };
 }
 
@@ -66,7 +70,7 @@ const body = (text: SavedText): SavedText => (text === "{}" ? null : text);
 
 function sum<T>(
   items: readonly (T | null)[],
-  count: (item: T) => AuthorshipCounts,
+  count: (item: T, index: number) => AuthorshipCounts | null,
 ): Totals {
   const counts: AuthorshipCounts = {
     human: 0,
@@ -75,9 +79,10 @@ function sum<T>(
     unmarked: 0,
     aiByModel: Object.create(null) as Record<string, number>,
   };
-  for (const item of items) {
+  for (const [index, item] of items.entries()) {
     if (item === null) continue;
-    const part = count(item);
+    const part = count(item, index);
+    if (part === null) continue;
     counts.human += part.human;
     counts.ai += part.ai;
     counts.unknown += part.unknown;
@@ -95,8 +100,29 @@ function sum<T>(
   };
 }
 
+function sumText(
+  items: readonly SavedText[],
+  count = countJsonOrPlain,
+): TextTotals {
+  const uncounted: UncountedRow[] = [];
+  const totals = sum(items, (text, index) => {
+    if (text.startsWith("{")) {
+      let parsed: { type?: unknown };
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        uncounted.push({ index, reason: "invalid-json" });
+        return null;
+      }
+      if (parsed.type === "doc") return countDoc(parsed);
+    }
+    return count(text);
+  });
+  return uncounted.length ? { ...totals, uncounted } : totals;
+}
+
 function reportScene({ id, title, content }: SceneInput): SceneReport {
-  return { id, title, totals: sum([body(content)], countJsonOrPlain) };
+  return { id, title, totals: sumText([body(content)]) };
 }
 
 /**
@@ -129,9 +155,9 @@ export function buildAuthorshipReportV2(
     chapters,
     unparentedScenes,
     knowledge: {
-      codexContent: sum(codexContents.map(body), countJsonOrPlain),
-      codexSummary: sum(codexSummaries, countJsonOrPlain),
-      snippets: sum(snippets.map(body), countJsonHtmlOrPlain),
+      codexContent: sumText(codexContents.map(body)),
+      codexSummary: sumText(codexSummaries),
+      snippets: sumText(snippets.map(body), countJsonHtmlOrPlain),
     },
   };
 }

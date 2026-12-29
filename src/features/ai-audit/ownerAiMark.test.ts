@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { UnplacedBeat } from "../editor/beat/unplacedBeatsStore";
 import { ownerRowHasAiMark, type AiMarkOwnerTable } from "./ownerAiMark";
 
 const ai = {
@@ -44,13 +45,16 @@ describe("ownerRowHasAiMark", () => {
       "{",
       "{}",
       "",
-      null,
       undefined,
     ];
     for (const content of values) {
       expect(ownerRowHasAiMark("codex_entries", { content })).toBe(false);
     }
     expect(ownerRowHasAiMark("codex_entries", {})).toBe(false);
+  });
+
+  it.each([42, null])("数値と null は AI の印ではない (%s)", (content) => {
+    expect(ownerRowHasAiMark("codex_entries", { content })).toBe(false);
   });
 
   it("HTML の AI の印は断片と付箋で読む", () => {
@@ -75,11 +79,12 @@ describe("ownerRowHasAiMark", () => {
   });
 
   it("未配置ビートの配列と sceneBeat の中の印を見つける", () => {
+    const beats: UnplacedBeat[] = [
+      { id: "b", beatType: "free", pov: null, collapsed: false, content: [ai] },
+    ];
     expect(
       ownerRowHasAiMark("tree_nodes", {
-        unplacedBeatsDoc: JSON.stringify([
-          { type: "paragraph", content: [ai] },
-        ]),
+        unplacedBeatsDoc: JSON.stringify(beats),
       }),
     ).toBe(true);
     expect(

@@ -347,6 +347,61 @@ describe("buildAuthorshipReportV2", () => {
     expect(first.totals.aiByModel).not.toBe(second.totals.aiByModel);
   });
 
+  it("壊れた本文は uncounted に残し、章と全体には平文だけを足す", () => {
+    const scenes = [scene("1", "{これは本文}"), scene("2", "平文")];
+    const report = buildAuthorshipReportV2({
+      ...empty,
+      chapters: [{ id: "c", title: "章", scenes }],
+    });
+    const chapter = report.chapters[0];
+    expect(chapter.scenes[0].totals).toEqual({
+      ...zero,
+      uncounted: [{ index: 0, reason: "invalid-json" }],
+    });
+    const plain = { ...zero, unmarked: 2, total: 2, humanRatio: 1 };
+    expect(chapter.scenes[1].totals).toEqual(plain);
+    expect(chapter.totals).toEqual(plain);
+    expect(report.totals).toEqual(plain);
+    expect(JSON.stringify(report)).not.toContain("これは本文");
+  });
+
+  it.each(["codexContent", "codexSummary", "snippets"] as const)(
+    "%s は壊れた JSON の行だけを uncounted に残す",
+    (field) => {
+      const rows = [null, "平文", "{これは本文}", "{未完"];
+      const { knowledge } = buildAuthorshipReportV2({
+        ...empty,
+        knowledge: {
+          codexContents: rows,
+          codexSummaries: rows,
+          snippets: rows,
+        },
+      });
+      expect(knowledge[field]).toEqual({
+        ...zero,
+        unmarked: 2,
+        total: 2,
+        humanRatio: 1,
+        uncounted: [
+          { index: 2, reason: "invalid-json" },
+          { index: 3, reason: "invalid-json" },
+        ],
+      });
+    },
+  );
+
+  it("文書でない有効な JSON は本文と断片で平文のまま数える", () => {
+    const text = '{"a":1}';
+    const report = buildAuthorshipReportV2({
+      ...empty,
+      unparentedScenes: [scene("1", text)],
+      knowledge: { ...empty.knowledge, snippets: [text] },
+    });
+    const plain = { ...zero, unmarked: 7, total: 7, humanRatio: 1 };
+    expect(report.totals).toEqual(plain);
+    expect(report.knowledge.snippets).toEqual(plain);
+  });
+
   it("列の既定値 {} は本文では0文字、概要では平文として数える", () => {
     const report = buildAuthorshipReportV2({
       ...empty,
