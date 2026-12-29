@@ -67,6 +67,10 @@ impl Run {
         let (auth, close) = self.consume().await;
         close.send("closed".into()).unwrap();
         wait_for_evidence(&self.backend, &self.owner, Some((false, 0))).await;
+        self.save_result(auth).await;
+    }
+
+    async fn record_result(&self, auth: String) {
         let result = self
             .backend
             .record_post_effect_dispatch_result(
@@ -78,6 +82,10 @@ impl Run {
             .await
             .unwrap();
         assert_eq!(result["responseAudited"], true);
+    }
+
+    async fn save_result(&self, auth: String) {
+        self.record_result(auth).await;
         let saved = self
             .backend
             .save_post_effect_dispatch_scene_result(
@@ -331,6 +339,122 @@ async fn premature_finish_retains_owner_and_cannot_turn_into_success() -> anyhow
         recovered(&r.backend, &r.db, &r.owner, &r.id).await?,
         "failed"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn premature_finish_cannot_complete_with_a_late_save() -> anyhow::Result<()> {
+    let r = start().await?;
+    let (auth, close) = r.consume().await;
+    r.record_result(auth).await;
+    let err = r
+        .backend
+        .finish_post_effect_run(r.owner.clone(), None)
+        .await
+        .unwrap_err();
+    assert_eq!(kind(err), "state_changed");
+    let late = r
+        .backend
+        .save_post_effect_dispatch_scene_result(
+            r.owner.clone(),
+            r.key.clone(),
+            json!({"effectType":"review","live":false,"data":{"findings":[]}}),
+        )
+        .await;
+    assert_eq!(late.err().map(kind), Some(json!("state_changed")));
+    close.send("closed".into()).unwrap();
+    r.worker.send("exited".into()).unwrap();
+    assert_eq!(
+        recovered(&r.backend, &r.db, &r.owner, &r.id).await?,
+        "failed"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn finish_retry_after_delayed_close_preserves_completed_hash() -> anyhow::Result<()> {
+    let r = start().await?;
+    let (auth, close) = r.consume().await;
+    r.save_result(auth).await;
+    let err = r
+        .backend
+        .finish_post_effect_run(r.owner.clone(), None)
+        .await
+        .unwrap_err();
+    assert_eq!(kind(err), "state_changed");
+    close.send("closed".into()).unwrap();
+    wait_for_evidence(&r.backend, &r.owner, Some((false, 0))).await;
+    let done = r
+        .backend
+        .finish_post_effect_run(r.owner.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(done["status"], "completed");
+    r.worker.send("exited".into()).unwrap();
+    assert_eq!(
+        recovered(&r.backend, &r.db, &r.owner, &r.id).await?,
+        "completed"
+    );
+    let hash = r.db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT input_hash FROM post_effect_runs WHERE id=?",
+            [&r.id],
+            |row| row.get::<_, Option<String>>(0),
+        )?)
+    })?;
+    assert_eq!(hash.as_deref(), Some("hash"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn finish_retry_on_last_close_after_worker_exit_completes_saved_run() -> anyhow::Result<()> {
+    let r = start().await?;
+    let (auth, close) = r.consume().await;
+    r.save_result(auth).await;
+    let err = r
+        .backend
+        .finish_post_effect_run(r.owner.clone(), None)
+        .await
+        .unwrap_err();
+    assert_eq!(kind(err), "state_changed");
+    r.worker.send("exited".into()).unwrap();
+    wait_for_evidence(&r.backend, &r.owner, Some((true, 1))).await;
+    close.send("closed".into()).unwrap();
+    assert_eq!(
+        recovered(&r.backend, &r.db, &r.owner, &r.id).await?,
+        "completed"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn finish_retry_releases_owner_after_two_terminal_write_errors() -> anyhow::Result<()> {
+    let r = start().await?;
+    r.save().await;
+    let state = &r.backend.state;
+    let supervisor = &state.post_effect_dispatch;
+    // 最後の receipt の同期処理が再試行を終えるまで書込みを拒否する。
+    r.db.with_conn(|conn| Ok(conn.execute_batch("PRAGMA query_only=ON")?))?;
+    supervisor.receipt(&r.owner, true);
+    r.db.with_conn(|conn| Ok(conn.execute_batch("PRAGMA query_only=OFF")?))?;
+    assert_eq!(
+        state
+            .events
+            .pending_for_test()
+            .iter()
+            .filter(|(channel, _)| channel == "post_effect:error")
+            .count(),
+        2
+    );
+    assert_eq!(supervisor.evidence(&r.owner), Some((true, 0)));
+    let done = r
+        .backend
+        .finish_post_effect_run(r.owner.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(done["status"], "failed");
+    assert_eq!(supervisor.evidence(&r.owner), None);
+    assert_eq!(state.ws.lifecycle_core().workspace_participant_count()?, 0);
     Ok(())
 }
 

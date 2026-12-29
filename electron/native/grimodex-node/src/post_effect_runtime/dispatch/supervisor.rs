@@ -37,6 +37,7 @@ pub(super) struct Life {
     epoch: u64,
     exited: AtomicBool,
     transports: AtomicUsize,
+    finish_requested: AtomicBool,
     scene_ids: std::sync::OnceLock<Vec<String>>,
 }
 
@@ -150,6 +151,7 @@ impl Supervisor {
             epoch,
             exited: false.into(),
             transports: 0.into(),
+            finish_requested: false.into(),
             scene_ids: Default::default(),
         });
         let caller = wire::caller(&identity);
@@ -186,6 +188,14 @@ impl Supervisor {
         self.life(owner)
             .ok()
             .map(|life| (life.exited.load(SeqCst), life.transports.load(SeqCst)))
+    }
+
+    // close 待ちの間に新たな送信・保存で未確定枠を成功に変えない。
+    pub(super) fn ensure_scene_open(&self, owner: &str) -> Result<(), Reject> {
+        if self.life(owner)?.finish_requested.load(SeqCst) {
+            return Err(Reject::StateChanged);
+        }
+        Ok(())
     }
 
     pub(super) fn reserve(&self, owner: &str) -> Result<(), Reject> {
@@ -236,9 +246,54 @@ impl Supervisor {
         } else {
             life.transports.fetch_sub(1, SeqCst);
         }
-        if worker || life.exited.load(SeqCst) && life.transports.load(SeqCst) == 0 {
+        if !life.exited.load(SeqCst) {
+            return;
+        }
+        let closed = life.transports.load(SeqCst) == 0;
+        if life.finish_requested.load(SeqCst) {
+            if closed {
+                // 呼出元が再試行する前に終了した場合も、まず共有台帳で全枠の確定を確認する。
+                let _ = self.finish(owner, None);
+            }
+        } else if worker || closed {
             self.recover(owner, "worker");
         }
+    }
+
+    pub(super) fn finish(
+        &self,
+        owner: &str,
+        abnormal: Option<wire::Abnormal>,
+    ) -> Result<Finished, Reject> {
+        let life = self.life(owner)?;
+        if abnormal.is_none() {
+            life.finish_requested.store(true, SeqCst);
+        }
+        let finish = || {
+            self.registry.finish_post_effect_run(
+                owner,
+                abnormal.as_ref().map(|e| WorkerError {
+                    message: e.message.clone(),
+                }),
+            )
+        };
+        // 判定直後に close が届いても、受領待ちの StateChanged を異常終了に変えない。
+        let awaiting_close = abnormal.is_none() && life.transports.load(SeqCst) != 0;
+        let result = match finish() {
+            Err(Reject::Database(_) | Reject::StateChanged) => finish(),
+            result => result,
+        };
+        match &result {
+            Ok(_) => {
+                life.finish_requested.store(false, SeqCst);
+                self.release_if_ended(owner, &life);
+            }
+            Err(Reject::StateChanged) if awaiting_close => (),
+            // 最後の receipt 後も DB が書けなければ、同じ owner の明示的な finish で再試行する。
+            Err(Reject::Database(_)) => (),
+            Err(error) => self.recover(owner, error.kind()),
+        }
+        result
     }
 
     pub(super) fn recover(&self, owner: &str, reason: &str) {
@@ -260,6 +315,12 @@ impl Supervisor {
             result = finish();
         }
         if !matches!(result, Err(Reject::Database(_) | Reject::StateChanged)) {
+            self.release_if_ended(owner, &life);
+        }
+    }
+
+    fn release_if_ended(&self, owner: &str, life: &Life) {
+        if life.exited.load(SeqCst) && life.transports.load(SeqCst) == 0 {
             self.lives
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
