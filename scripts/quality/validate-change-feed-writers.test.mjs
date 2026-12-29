@@ -147,7 +147,7 @@ describe("validate-change-feed-writers", () => {
     );
   });
 
-  it("keeps the scene link kind writer manual-only on both routes", () => {
+  it("verifies the manual-only scene link kind writer on both routes with its own runtime evidence", () => {
     const { operations } = JSON.parse(
       readFileSync(
         path.join(REPO_ROOT, "policies/narrative/change-feed-writers.json"),
@@ -165,7 +165,16 @@ describe("validate-change-feed-writers", () => {
     );
     assert.deepEqual(op.writerIds, ["chronicle.event"]);
     assert.equal(op.feedPolicy, "required");
-    assert.equal(op.coverageStatus, "declared");
+    assert.equal(op.coverageStatus, "verified");
+    assert.equal(op.runtimeEvidence?.evidenceId, "scene-kind-set-regressions");
+    for (const id of [
+      "agent.event.scene-link",
+      "agent.event.scene-link-batch",
+    ]) {
+      const link = operations.find((operation) => operation.id === id);
+      assert.equal(link?.coverageStatus, "verified", id);
+      assert.equal(link.runtimeEvidence, undefined, id);
+    }
     for (const inventory of [op.routes, KNOWN_CHANGE_FEED_ROUTES]) {
       assert.deepEqual(
         inventory
@@ -227,8 +236,7 @@ describe("validate-change-feed-writers", () => {
     assert.ok(result.policyCounts.required > 0);
     assert.ok(result.policyCounts.delegated > 0);
     assert.ok(result.policyCounts.excluded > 0);
-    // Only the manual link-kind operation is still awaiting runtime evidence.
-    assert.equal(result.coverageCounts.declared, 1);
+    assert.equal(result.coverageCounts.declared, 0);
 
     const manifest = JSON.parse(
       readFileSync(
@@ -343,9 +351,7 @@ describe("validate-change-feed-writers", () => {
       repoRoot: REPO_ROOT,
       requireRuntimeCoverage: true,
     });
-    assert.deepEqual(strict.errors, [
-      "operation agent.event.scene-kind-set must have coverageStatus verified for runtime coverage",
-    ]);
+    assert.deepEqual(strict.errors, []);
 
     const excluded = new Map(
       manifest.operations
