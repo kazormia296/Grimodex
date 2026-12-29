@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -16,7 +17,7 @@ import {
 } from "../codexStructureExtractionStore";
 import { ruleRow } from "./ruleRowFixture";
 import LearnedRulesSection from "./LearnedRulesSection";
-import { useReapplyLedgerStore } from "./reapplyLedgerStore";
+import { useReapplyLedgerStore, workspaceKey } from "./reapplyLedgerStore";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -76,8 +77,9 @@ async function openConfirm() {
 
 describe("LearnedRulesSection", () => {
   beforeEach(() => {
+    setCurrentWorkspaceIdentity({ path: "/ws", openRevision: 1 });
     resetCodexStructureExtractionStoreForTests();
-    useReapplyLedgerStore.setState({ busy: {}, pending: {}, deferred: {} });
+    useReapplyLedgerStore.setState(useReapplyLedgerStore.getInitialState());
     useTreeStore.setState({
       scenes: [{ id: "scene-3", title: "第3章", sortOrder: "a" }],
       hydratedProjectId: "project-1",
@@ -117,12 +119,89 @@ describe("LearnedRulesSection", () => {
 
   afterEach(() => setCurrentWorkspaceIdentity(null));
 
+  async function switchBeforeRetireResponse() {
+    setCurrentWorkspaceIdentity({ path: "/a", openRevision: 1 });
+    const dialog = await openConfirm();
+    mocks.retire.mockImplementationOnce(async () => {
+      setCurrentWorkspaceIdentity({ path: "/b", openRevision: 1 });
+      return { id: "rev-a" };
+    });
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "撤回する" }));
+    });
+    expect(mocks.ledgerAdd).not.toHaveBeenCalled();
+    expect(mocks.reapply).not.toHaveBeenCalled();
+  }
+
+  async function leaveRetryInB() {
+    await switchBeforeRetireResponse();
+    mocks.retire.mockResolvedValueOnce({ id: "rev-b" });
+    mocks.reapply.mockRejectedValueOnce(new Error("busy"));
+    const row = screen.getByTestId("codex-learned-rule-rev-2");
+    fireEvent.click(within(row).getByRole("button", { name: "撤回" }));
+    const dialog = await screen.findByTestId("codex-learned-rules-confirm");
+    fireEvent.click(within(dialog).getByRole("button", { name: "撤回する" }));
+    await screen.findByTestId("codex-learned-rules-failed");
+    expect(mocks.reapply).toHaveBeenCalledExactlyOnceWith("project-1", "rev-b");
+    mocks.reapply.mockClear();
+  }
+
+  it("撤回の応答前に A から B に替わると B に再試行を出さない", async () => {
+    await switchBeforeRetireResponse();
+    expect(
+      screen.queryByRole("button", { name: "もう一度反映する" }),
+    ).toBeNull();
+    expect(
+      useReapplyLedgerStore.getState().pending[workspaceKey("project-1", "/b")],
+    ).toEqual([]);
+  });
+
+  it("B で別の撤回を再試行すると B の版だけを当て直す", async () => {
+    await leaveRetryInB();
+    fireEvent.click(screen.getByRole("button", { name: "もう一度反映する" }));
+    await screen.findByTestId("codex-learned-rules-done");
+    expect(mocks.reapply.mock.calls).toEqual([["project-1", "rev-b"]]);
+    expect(
+      screen.queryByRole("button", { name: "もう一度反映する" }),
+    ).toBeNull();
+  });
+
+  it("A を開き直して再試行すると A の版だけを当て直して控えを消す", async () => {
+    await leaveRetryInB();
+    act(() => setCurrentWorkspaceIdentity({ path: "/a", openRevision: 2 }));
+    fireEvent.click(screen.getByRole("button", { name: "もう一度反映する" }));
+    await screen.findByTestId("codex-learned-rules-done");
+    expect(mocks.reapply.mock.calls).toEqual([["project-1", "rev-a"]]);
+    const { pending } = useReapplyLedgerStore.getState();
+    expect(pending[workspaceKey("project-1", "/a")]).toEqual([]);
+    expect(pending[workspaceKey("project-1", "/b")]).toEqual([
+      { id: "rev-b", kind: "retire" },
+    ]);
+    expect(
+      screen.queryByRole("button", { name: "もう一度反映する" }),
+    ).toBeNull();
+  });
+
+  it("B に保存済みの控えを A とは別に一度だけ読む", async () => {
+    mocks.ledgerList
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ id: "stored-b", kind: "retire" }]);
+    await switchBeforeRetireResponse();
+    expect(mocks.ledgerList.mock.calls).toEqual([["project-1"], ["project-1"]]);
+    fireEvent.click(screen.getByRole("button", { name: "もう一度反映する" }));
+    await screen.findByTestId("codex-learned-rules-done");
+    expect(mocks.reapply.mock.calls).toEqual([["project-1", "stored-b"]]);
+  });
+
   it.each(["撤回", "撤回失敗", "控え", "当て直し"])(
     "%sの応答前に作業場が替わったら、次の書き込みをせず確認画面を保つ",
     async (step) => {
+      const oldKey = workspaceKey("project-1", "/old");
       setCurrentWorkspaceIdentity({ path: "/old", openRevision: 1 });
       const dialog = await openConfirm();
       const change = () => {
+        // 切り替え先の作品設定には、元の作業場で保存した控えは無い。
+        mocks.ledgerList.mockResolvedValueOnce([]);
         setCurrentWorkspaceIdentity({ path: "/ws", openRevision: 1 });
         publishProjection();
       };
@@ -138,10 +217,12 @@ describe("LearnedRulesSection", () => {
           if (step === "撤回失敗") throw new Error("down");
           return { id: "retired-rev-1" };
         });
-      fireEvent.click(within(dialog).getByRole("button", { name: "撤回する" }));
-      await waitFor(() =>
-        expect(useReapplyLedgerStore.getState().busy["project-1"]).toBe(false),
-      );
+      await act(async () => {
+        fireEvent.click(
+          within(dialog).getByRole("button", { name: "撤回する" }),
+        );
+      });
+      expect(useReapplyLedgerStore.getState().busy[oldKey]).toBe(false);
       expect(mocks.retire).toHaveBeenCalledExactlyOnceWith(
         "project-1",
         "rev-1",
@@ -156,18 +237,36 @@ describe("LearnedRulesSection", () => {
       expect(mocks.toastError).not.toHaveBeenCalled();
       expect(screen.queryByTestId("codex-learned-rules-done")).toBeNull();
       if (step !== "撤回失敗") {
-        expect(useReapplyLedgerStore.getState().pending["project-1"]).toEqual([
+        expect(useReapplyLedgerStore.getState().pending[oldKey]).toEqual([
           { id: "retired-rev-1", kind: "retire" },
         ]);
         expect(screen.queryByRole("alert")).toBeNull();
         expect(screen.queryByTestId("codex-learned-rules-failed")).toBeNull();
         expect(screen.queryByText(/確認待ちへの反映に失敗しました/)).toBeNull();
         expect(
+          screen.queryByRole("button", { name: "もう一度反映する" }),
+        ).toBeNull();
+        act(() =>
+          setCurrentWorkspaceIdentity({ path: "/old", openRevision: 2 }),
+        );
+        expect(screen.queryByRole("alert")).toBeNull();
+        expect(
           screen.getByRole("button", { name: "もう一度反映する" }),
         ).toBeEnabled();
       }
     },
   );
+
+  it("作業場が無い時は控えを読まず撤回もしない", async () => {
+    setCurrentWorkspaceIdentity(null);
+    const dialog = await openConfirm();
+    fireEvent.click(within(dialog).getByRole("button", { name: "撤回する" }));
+    expect(mocks.retire).not.toHaveBeenCalled();
+    expect(mocks.ledgerList).not.toHaveBeenCalled();
+    expect(mocks.ledgerAdd).not.toHaveBeenCalled();
+    expect(useReapplyLedgerStore.getState().pending).toEqual({});
+    expect(useReapplyLedgerStore.getState().busy).toEqual({});
+  });
 
   it("この項目の規則だけを、表記と効く範囲（作品全体・場面名）つきで並べる", async () => {
     render(<LearnedRulesSection projectId="project-1" entryId="entry-1" />);
@@ -528,7 +627,11 @@ describe("LearnedRulesSection", () => {
 
   it("覚えるの失敗の控えは、追跡タブには出さない（確認画面に出す）", async () => {
     useReapplyLedgerStore.setState({
-      pending: { "project-1": [{ id: "learned-rev-1", kind: "learn" }] },
+      pending: {
+        [workspaceKey("project-1", "/ws")]: [
+          { id: "learned-rev-1", kind: "learn" },
+        ],
+      },
     });
     mocks.list.mockResolvedValue([]);
     const { container } = render(
@@ -540,7 +643,11 @@ describe("LearnedRulesSection", () => {
 
   it("別の作品の控えは出さない", async () => {
     useReapplyLedgerStore.setState({
-      pending: { "project-2": [{ id: "retired-rev-9", kind: "retire" }] },
+      pending: {
+        [workspaceKey("project-2", "/ws")]: [
+          { id: "retired-rev-9", kind: "retire" },
+        ],
+      },
     });
     mocks.list.mockResolvedValue([]);
     const { container } = render(

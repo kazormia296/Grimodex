@@ -1,7 +1,7 @@
-import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import { useCodexStructureExtractionStore } from "../codexStructureExtractionStore";
 import { reapplyIdentityCorrectionRule } from "../identityCorrectionApi";
 import {
+  captureReapplyScope,
   useReapplyLedgerStore,
   type PendingReapply,
   type PendingReapplyKind,
@@ -36,10 +36,10 @@ export async function reapplyRuleRevisions(
     readonly isCurrent?: () => boolean;
   } = {},
 ): Promise<ReapplyRuleRevisionsResult> {
-  const {
-    refreshReview,
-    isCurrent = captureWorkspaceWriteScope(projectId).isCurrent,
-  } = options;
+  const skipped = { summaries: {}, failed: false, reloadFailed: false };
+  const workspace = captureReapplyScope(projectId);
+  if (!workspace) return skipped;
+  const { refreshReview, isCurrent = workspace.isCurrent } = options;
   const learning = entries.every(({ kind }) => kind === "learn");
   const before = useCodexStructureExtractionStore.getState().projection;
   const sameReview = () => {
@@ -54,9 +54,8 @@ export async function reapplyRuleRevisions(
     );
   };
   const canContinue = () => isCurrent() && (!refreshReview || sameReview());
-  const skipped = { summaries: {}, failed: false, reloadFailed: false };
   const ledger = useReapplyLedgerStore.getState();
-  ledger.setBusy(projectId, true);
+  ledger.setBusy(workspace.key, true);
   const byKind = new Map<PendingReapplyKind, ReapplySummary[]>();
   let failed = false;
   let reloadFailed = false;
@@ -70,10 +69,10 @@ export async function reapplyRuleRevisions(
           ...(byKind.get(kind) ?? []),
           summarizeReapply(result.counts),
         ]);
-        await ledger.remove(projectId, id);
+        await ledger.remove(workspace, id);
       } catch {
         if (!canContinue()) return skipped;
-        ledger.markFailed(projectId, id);
+        ledger.markFailed(workspace.key, id);
         failed = true;
       }
     }
@@ -91,7 +90,7 @@ export async function reapplyRuleRevisions(
       useCodexStructureExtractionStore.getState().clearProjection();
     }
   } finally {
-    ledger.setBusy(projectId, false);
+    ledger.setBusy(workspace.key, false);
   }
   const summaries: Partial<Record<PendingReapplyKind, ReapplySummary>> = {};
   if (!failed) {

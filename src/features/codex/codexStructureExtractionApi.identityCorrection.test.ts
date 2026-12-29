@@ -122,7 +122,10 @@ import { RememberExclusionSection } from "./identityCorrection/RememberExclusion
 import { listIdentityCorrectionRules } from "./identityCorrectionApi";
 import { addPendingReapply } from "./identityCorrection/pendingReapply";
 import "./identityCorrection/learnedRulesTranslations";
-import { useReapplyLedgerStore } from "./identityCorrection/reapplyLedgerStore";
+import {
+  useReapplyLedgerStore,
+  workspaceKey,
+} from "./identityCorrection/reapplyLedgerStore";
 import { summarizeRuleOutcome } from "./extraction/identityCorrectionBinding";
 import {
   bindPayloadToRuleEntry,
@@ -545,7 +548,7 @@ describe("startCodexStructureExtraction: identity corrections", () => {
         surface_text: original,
         entry_id: entry.sourceKey,
       });
-      useReapplyLedgerStore.setState({ busy: {}, pending: {} });
+      useReapplyLedgerStore.setState(useReapplyLedgerStore.getInitialState());
       render(
         createElement(RememberExclusionSection, {
           projectId: selected.projectId,
@@ -595,7 +598,7 @@ describe("startCodexStructureExtraction: identity corrections", () => {
         ...projection,
         proposals: [proposal],
       });
-      useReapplyLedgerStore.setState({ busy: {}, pending: {} });
+      useReapplyLedgerStore.setState(useReapplyLedgerStore.getInitialState());
       const reapply = vi.fn(async () => {});
       render(
         createElement(RememberExclusionSection, {
@@ -635,7 +638,9 @@ describe("startCodexStructureExtraction: identity corrections", () => {
         expect(createIdentityCorrectionRuleMock).not.toHaveBeenCalled();
       if (step !== "読み込み")
         expect(
-          useReapplyLedgerStore.getState().pending[projection.projectId],
+          useReapplyLedgerStore.getState().pending[
+            workspaceKey(projection.projectId, "/w")
+          ],
         ).toEqual([{ id: "exclusion", kind: "learn" }]);
       if (step === "作成") expect(addPendingReapply).not.toHaveBeenCalled();
       if (step === "作成中の解析変更")
@@ -645,9 +650,11 @@ describe("startCodexStructureExtraction: identity corrections", () => {
           "learn",
         );
       expect(reapply).not.toHaveBeenCalled();
-      expect(useReapplyLedgerStore.getState().busy[projection.projectId]).toBe(
-        false,
-      );
+      expect(
+        useReapplyLedgerStore.getState().busy[
+          workspaceKey(projection.projectId, "/w")
+        ],
+      ).toBe(false);
     },
   );
 

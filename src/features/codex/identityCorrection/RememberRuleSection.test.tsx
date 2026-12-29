@@ -17,10 +17,15 @@ import {
   type CodexStructureCatalogSnapshot,
   type CodexStructureExtractionReviewProjection,
 } from "../codexStructureExtractionStore";
-import { useReapplyLedgerStore } from "./reapplyLedgerStore";
+import {
+  captureReapplyScope,
+  useReapplyLedgerStore,
+  workspaceKey,
+} from "./reapplyLedgerStore";
 import RememberRuleSection from "./RememberRuleSection";
 import { ruleRow } from "./ruleRowFixture";
 
+const ledgerKey = workspaceKey("project-1", "/ws");
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
   create: vi.fn(),
@@ -165,7 +170,7 @@ describe("RememberRuleSection", () => {
     resetCodexStructureExtractionStoreForTests();
     setCurrentWorkspaceIdentity({ path: "/ws", openRevision: 1 });
     publishProjection();
-    useReapplyLedgerStore.setState({ busy: {}, pending: {}, deferred: {} });
+    useReapplyLedgerStore.setState(useReapplyLedgerStore.getInitialState());
     mocks.list.mockReset().mockResolvedValue([]);
     mocks.create.mockReset().mockResolvedValue({ id: "new-rev-1" });
     mocks.supersede.mockReset().mockResolvedValue({ id: "new-rev-2" });
@@ -220,7 +225,7 @@ describe("RememberRuleSection", () => {
       await act(async () => fireEvent.click(button));
       if (step === "読み込み") expect(mocks.create).not.toHaveBeenCalled();
       if (step === "作成") {
-        expect(useReapplyLedgerStore.getState().pending["project-1"]).toEqual([
+        expect(useReapplyLedgerStore.getState().pending[ledgerKey]).toEqual([
           { id: "new-rev-1", kind: "learn" },
         ]);
         expect(mocks.ledgerAdd).not.toHaveBeenCalled();
@@ -233,7 +238,7 @@ describe("RememberRuleSection", () => {
       expect(screen.queryByRole("alert")).toBeNull();
       expect(screen.queryByTestId("codex-remember-rule-done")).toBeNull();
       expect(await learnButton()).toHaveTextContent("置き換えて覚える");
-      expect(useReapplyLedgerStore.getState().busy["project-1"]).toBe(false);
+      expect(useReapplyLedgerStore.getState().busy[ledgerKey]).toBe(false);
       if (step === "作成") {
         view.unmount();
         const store = useCodexStructureExtractionStore.getState();
@@ -273,7 +278,7 @@ describe("RememberRuleSection", () => {
         "learn",
       );
       expect(mocks.reapply).not.toHaveBeenCalled();
-      expect(useReapplyLedgerStore.getState().busy["project-1"]).toBe(false);
+      expect(useReapplyLedgerStore.getState().busy[ledgerKey]).toBe(false);
       if (step === "作成") {
         view.unmount();
         publishProjection();
@@ -300,7 +305,9 @@ describe("RememberRuleSection", () => {
     await act(async () => fireEvent.click(button));
     expect(mocks.reapply).not.toHaveBeenCalled();
     return () =>
-      useReapplyLedgerStore.getState().remove("project-1", "previous");
+      useReapplyLedgerStore
+        .getState()
+        .remove(captureReapplyScope("project-1")!, "previous");
   }
 
   it("失敗した版と見送った版が混ざっても失敗を知らせる", async () => {
@@ -335,14 +342,14 @@ describe("RememberRuleSection", () => {
       throw new Error("down");
     });
     await act(async () => fireEvent.click(button));
-    expect(useReapplyLedgerStore.getState().pending["project-1"]).toEqual([
+    expect(useReapplyLedgerStore.getState().pending[ledgerKey]).toEqual([
       { id: "new-rev-1", kind: "learn" },
     ]);
     expect(screen.queryByRole("alert")).toBeNull();
     expect(mocks.refresh).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "もう一度反映する" }));
     await screen.findByTestId("codex-remember-rule-done");
-    expect(useReapplyLedgerStore.getState().pending["project-1"]).toEqual([]);
+    expect(useReapplyLedgerStore.getState().pending[ledgerKey]).toEqual([]);
   });
 
   it("控えの再試行も押した時の作業場が違えば当てず、控えを残す", async () => {
@@ -355,7 +362,7 @@ describe("RememberRuleSection", () => {
     setCurrentWorkspaceIdentity({ path: "/other", openRevision: 1 });
     await act(async () => fireEvent.click(retry));
     expect(mocks.reapply).not.toHaveBeenCalled();
-    expect(useReapplyLedgerStore.getState().pending["project-1"]).toEqual(
+    expect(useReapplyLedgerStore.getState().pending[ledgerKey]).toEqual(
       pending,
     );
   });
@@ -424,8 +431,8 @@ describe("RememberRuleSection", () => {
     expect(
       useCodexStructureExtractionStore.getState().projection,
     ).not.toBeNull();
-    expect(useReapplyLedgerStore.getState().pending["project-1"]).toEqual([]);
-    expect(useReapplyLedgerStore.getState().busy["project-1"]).toBe(false);
+    expect(useReapplyLedgerStore.getState().pending[ledgerKey]).toEqual([]);
+    expect(useReapplyLedgerStore.getState().busy[ledgerKey]).toBe(false);
   });
 
   it("覚えた後、区画（同じ規則を覚えている）が消えても、結果は残る", async () => {
@@ -504,7 +511,7 @@ describe("RememberRuleSection", () => {
     expect(mocks.create).not.toHaveBeenCalled();
     expect(mocks.supersede).not.toHaveBeenCalled();
     expect(mocks.reapply).not.toHaveBeenCalled();
-    expect(useReapplyLedgerStore.getState().busy["project-1"]).toBe(false);
+    expect(useReapplyLedgerStore.getState().busy[ledgerKey]).toBe(false);
   });
 
   it("規則を書けなければ知らせ、実行中の印を下ろす（何も控えない）", async () => {
@@ -513,8 +520,8 @@ describe("RememberRuleSection", () => {
     fireEvent.click(await learnButton());
     await waitFor(() => expect(mocks.toastError).toHaveBeenCalled());
     expect(mocks.reapply).not.toHaveBeenCalled();
-    expect(useReapplyLedgerStore.getState().busy["project-1"]).toBe(false);
-    expect(useReapplyLedgerStore.getState().pending["project-1"] ?? []).toEqual(
+    expect(useReapplyLedgerStore.getState().busy[ledgerKey]).toBe(false);
+    expect(useReapplyLedgerStore.getState().pending[ledgerKey] ?? []).toEqual(
       [],
     );
   });
@@ -591,7 +598,7 @@ describe("RememberRuleSection", () => {
 
   it("撤回の失敗の控えは、この区画には出さない", async () => {
     useReapplyLedgerStore.setState({
-      pending: { "project-1": [{ id: "retired-1", kind: "retire" }] },
+      pending: { [ledgerKey]: [{ id: "retired-1", kind: "retire" }] },
     });
     const view = renderSection(proposal({ displayTitle: "ミラ・ホーク" }));
     expect(view.container).toBeEmptyDOMElement();

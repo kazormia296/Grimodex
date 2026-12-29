@@ -8,7 +8,6 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import {
   rebindCodexStructureProposal,
   refreshCodexStructureReviewAfterRuleReapply,
@@ -28,6 +27,8 @@ import { captureRuleWorkspace } from "../reviewWorkspace";
 import "./learnedRulesTranslations";
 import { ReapplyResult } from "./ReapplyResult";
 import {
+  captureReapplyScope,
+  useReapplyBusy,
   useReapplyLedgerStore,
   type PendingReapply,
 } from "./reapplyLedgerStore";
@@ -85,7 +86,7 @@ export default function RebindRuleSection({
     IdentityCorrectionRuleRevisionRow[] | null
   >(null);
   const [done, setDone] = useState<Done | null>(null);
-  const busy = useReapplyLedgerStore((state) => state.busy[projectId] === true);
+  const { busy } = useReapplyBusy(projectId);
   // 「この提案だけ」の保存中（当て直しの実行中の印とは別。保存の応答前に押し直せないようにする）。
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
@@ -175,12 +176,12 @@ export default function RebindRuleSection({
       return;
     }
     const ledger = useReapplyLedgerStore.getState();
-    if (ledger.busy[projectId]) return;
+    const workspace = captureReapplyScope(projectId);
+    if (workspace && ledger.busy[workspace.key]) return;
     const isCurrent = captureRuleWorkspace(projectId);
-    if (!isCurrent) return requestReload();
-    const workspace = captureWorkspaceWriteScope(projectId);
+    if (!isCurrent || !workspace) return requestReload();
     // 規則を読む前に印を立て、二重に押せないようにする。
-    ledger.setBusy(projectId, true);
+    ledger.setBusy(workspace.key, true);
     setDone(null);
     let queued: PendingReapply | undefined;
     try {
@@ -244,7 +245,7 @@ export default function RebindRuleSection({
         }
         return;
       }
-      await ledger.add(projectId, written.id, "learn", workspace.isCurrent);
+      await ledger.add(workspace, written.id, "learn");
       queued = { id: written.id, kind: "learn" };
     } catch (error) {
       if (!isCurrent()) return;
@@ -257,7 +258,7 @@ export default function RebindRuleSection({
       );
       return;
     } finally {
-      if (!queued || !isCurrent()) ledger.setBusy(projectId, false);
+      if (!queued || !isCurrent()) ledger.setBusy(workspace.key, false);
       if (!isCurrent() && mounted.current) requestReload();
     }
     if (!isCurrent()) return;

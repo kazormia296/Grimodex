@@ -1,9 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { DialogFooter } from "@/components/ui/dialog";
 import { ResponsiveAlertDialog } from "@/components/ui/responsive-alert-dialog";
-import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useCodexStructureExtractionStore } from "../codexStructureExtractionStore";
 import {
@@ -14,14 +13,14 @@ import {
 import { currentSurfaceRulesForEntry } from "./currentRules";
 import "./learnedRulesTranslations";
 import {
+  captureReapplyScope,
+  usePendingReapply,
   useReapplyLedgerStore,
   type PendingReapply,
 } from "./reapplyLedgerStore";
 import { ReapplyResult } from "./ReapplyResult";
 import { reapplyRuleRevisions } from "./reapplyRuleRevisions";
 import type { ReapplySummary } from "./reapplySummary";
-
-const NO_PENDING: readonly PendingReapply[] = [];
 
 export interface LearnedRulesSectionProps {
   readonly projectId: string;
@@ -45,15 +44,9 @@ export default function LearnedRulesSection({
   const [confirming, setConfirming] =
     useState<IdentityCorrectionRuleRevisionRow | null>(null);
   const [done, setDone] = useState<ReapplySummary | null>(null);
-  const busy = useReapplyLedgerStore((state) => state.busy[projectId] === true);
-  const allPending = useReapplyLedgerStore(
-    (state) => state.pending[projectId] ?? NO_PENDING,
-  );
-  const deferred = useReapplyLedgerStore((state) => state.deferred[projectId]);
-  // 撤回の再試行はここ。覚えるの再試行は、確認画面に出す。
-  const pending = useMemo(
-    () => allPending.filter(({ kind }) => kind === "retire"),
-    [allPending],
+  const { key, busy, pending, deferred } = usePendingReapply(
+    projectId,
+    "retire",
   );
   const mounted = useRef(true);
   useEffect(() => {
@@ -75,10 +68,6 @@ export default function LearnedRulesSection({
     void load();
   }, [load]);
 
-  // 反映できていない撤回の控えを、作品設定から 1 回だけ読む。
-  useEffect(() => {
-    void useReapplyLedgerStore.getState().hydrate(projectId);
-  }, [projectId]);
   // 当て直しが終わったら（別のタブで動いていた分も）一覧を読み直す。
   const wasBusy = useRef(false);
   useEffect(() => {
@@ -90,8 +79,10 @@ export default function LearnedRulesSection({
   const reapplyAll = useCallback(
     async (
       entries: readonly PendingReapply[],
-      isCurrent = captureWorkspaceWriteScope(projectId).isCurrent,
+      workspace = captureReapplyScope(projectId),
     ) => {
+      if (!workspace || workspace.key !== key) return;
+      const { isCurrent } = workspace;
       setDone(null);
       const { summaries, failed } = await reapplyRuleRevisions(
         projectId,
@@ -102,16 +93,17 @@ export default function LearnedRulesSection({
         setDone(summaries.retire);
       }
     },
-    [projectId],
+    [key, projectId],
   );
 
   const retire = useCallback(
     async (rule: IdentityCorrectionRuleRevisionRow) => {
       setConfirming(null);
       const ledger = useReapplyLedgerStore.getState();
-      if (ledger.busy[projectId]) return;
-      const workspace = captureWorkspaceWriteScope(projectId);
-      ledger.setBusy(projectId, true);
+      const workspace = captureReapplyScope(projectId);
+      if (!workspace || workspace.key !== key || ledger.busy[workspace.key])
+        return;
+      ledger.setBusy(workspace.key, true);
       setDone(null);
       let queued: PendingReapply | undefined;
       try {
@@ -120,7 +112,7 @@ export default function LearnedRulesSection({
           workspace.projectId,
           rule.id,
         );
-        await ledger.add(projectId, id, "retire", workspace.isCurrent);
+        await ledger.add(workspace, id, "retire");
         queued = { id, kind: "retire" };
       } catch {
         if (!workspace.isCurrent()) return;
@@ -130,12 +122,12 @@ export default function LearnedRulesSection({
         useCodexStructureExtractionStore.getState().clearProjection();
         return;
       } finally {
-        if (!queued || !workspace.isCurrent()) ledger.setBusy(projectId, false);
+        if (!queued || !workspace.isCurrent())
+          ledger.setBusy(workspace.key, false);
       }
-      if (workspace.isCurrent())
-        await reapplyAll([queued], workspace.isCurrent);
+      if (workspace.isCurrent()) await reapplyAll([queued], workspace);
     },
-    [projectId, reapplyAll, t],
+    [key, projectId, reapplyAll, t],
   );
 
   const sceneLabel = (rule: IdentityCorrectionRuleRevisionRow): string => {

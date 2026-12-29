@@ -1,7 +1,6 @@
 import { useEffect, useReducer, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import {
   useCodexStructureExtractionStore,
   type CodexEntityReviewProposal,
@@ -14,6 +13,8 @@ import {
 } from "../identityCorrectionApi";
 import { captureRuleWorkspace } from "../reviewWorkspace";
 import {
+  captureReapplyScope,
+  useReapplyBusy,
   useReapplyLedgerStore,
   type PendingReapply,
 } from "./reapplyLedgerStore";
@@ -68,7 +69,7 @@ export function RememberExclusionSection({
   const { t } = useTranslation();
   const target = exclusionTarget(proposal, catalog);
   const scope = useCodexStructureExtractionStore((state) => state.projection);
-  const busy = useReapplyLedgerStore((state) => state.busy[projectId] === true);
+  const { busy } = useReapplyBusy(projectId);
   const [rules, setRules] = useState<
     IdentityCorrectionRuleRevisionRow[] | null
   >(null);
@@ -120,11 +121,11 @@ export function RememberExclusionSection({
 
   const remember = async () => {
     const ledger = useReapplyLedgerStore.getState();
-    if (ledger.busy[projectId]) return;
+    const workspace = captureReapplyScope(projectId);
+    if (workspace && ledger.busy[workspace.key]) return;
     const isCurrent = captureRuleWorkspace(projectId);
-    if (!isCurrent || !stillShown()) return requestReload();
-    const workspace = captureWorkspaceWriteScope(projectId);
-    ledger.setBusy(projectId, true);
+    if (!isCurrent || !workspace || !stillShown()) return requestReload();
+    ledger.setBusy(workspace.key, true);
     let queued: PendingReapply | undefined;
     try {
       const fresh = await listIdentityCorrectionRules(projectId);
@@ -142,7 +143,7 @@ export function RememberExclusionSection({
         entryId: target.entryId,
       });
       if (isCurrent()) setRules([...fresh, written]);
-      await ledger.add(projectId, written.id, "learn", workspace.isCurrent);
+      await ledger.add(workspace, written.id, "learn");
       queued = { id: written.id, kind: "learn" };
     } catch (error) {
       if (!isCurrent()) return;
@@ -161,7 +162,7 @@ export function RememberExclusionSection({
         ),
       );
     } finally {
-      if (!queued || !isCurrent()) ledger.setBusy(projectId, false);
+      if (!queued || !isCurrent()) ledger.setBusy(workspace.key, false);
     }
     if (queued && isCurrent()) await reapply([queued], isCurrent);
   };

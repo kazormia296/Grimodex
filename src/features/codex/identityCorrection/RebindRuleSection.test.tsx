@@ -18,10 +18,11 @@ import {
   type CodexReviewEvidenceQuote,
   type CodexStructureCatalogSnapshot,
 } from "../codexStructureExtractionStore";
-import { useReapplyLedgerStore } from "./reapplyLedgerStore";
+import { useReapplyLedgerStore, workspaceKey } from "./reapplyLedgerStore";
 import RebindRuleSection from "./RebindRuleSection";
 import { ruleRow } from "./ruleRowFixture";
 
+const ledgerKey = workspaceKey("project-1", "/ws");
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
   create: vi.fn(),
@@ -168,7 +169,7 @@ describe("RebindRuleSection", () => {
       openRevision: 1,
       proposals: [],
     } as unknown as CodexStructureExtractionReviewProjection);
-    useReapplyLedgerStore.setState({ busy: {}, pending: {}, deferred: {} });
+    useReapplyLedgerStore.setState(useReapplyLedgerStore.getInitialState());
     mocks.list.mockReset().mockResolvedValue([ANY_RULE]);
     mocks.create.mockReset().mockResolvedValue({ id: "new-rev-1" });
     mocks.supersede.mockReset().mockResolvedValue({ id: "new-rev-2" });
@@ -257,9 +258,9 @@ describe("RebindRuleSection", () => {
         fireEvent.click(screen.getByTestId("codex-rebind-rule-submit")),
       );
       if (step !== "控え") expect(mocks.ledgerAdd).not.toHaveBeenCalled();
-      expect(
-        useReapplyLedgerStore.getState().pending["project-1"] ?? [],
-      ).toEqual(step === "失敗" ? [] : [{ id: "new-rev-2", kind: "learn" }]);
+      expect(useReapplyLedgerStore.getState().pending[ledgerKey] ?? []).toEqual(
+        step === "失敗" ? [] : [{ id: "new-rev-2", kind: "learn" }],
+      );
       expect(mocks.reapply).not.toHaveBeenCalled();
       expect(mocks.toastError).not.toHaveBeenCalled();
       expect(screen.getByTestId("codex-rebind-rule-submit")).toBeEnabled();
@@ -284,7 +285,7 @@ describe("RebindRuleSection", () => {
       "learn",
     );
     expect(mocks.reapply).not.toHaveBeenCalled();
-    expect(useReapplyLedgerStore.getState().busy["project-1"]).toBe(false);
+    expect(useReapplyLedgerStore.getState().busy[ledgerKey]).toBe(false);
   });
 
   it("規則で結んだ提案に、［規則で結んだ］と今の結び先と［結び先を選び直す］を出す", async () => {
@@ -464,7 +465,7 @@ describe("RebindRuleSection", () => {
     ).toHaveTextContent(
       "次の解析から、この場面だけ「ミラ・ソーン」に結びます（今の確認待ちは変わりません）。",
     );
-    expect(useReapplyLedgerStore.getState().busy["project-1"]).toBe(false);
+    expect(useReapplyLedgerStore.getState().busy[ledgerKey]).toBe(false);
   });
 
   it("この場面だけ例外（根拠の場面が 1 つの提案）：すぐ当て直して結び直す。同じ場面の例外があれば置き換える", async () => {
@@ -532,7 +533,7 @@ describe("RebindRuleSection", () => {
     expect(mocks.supersede).not.toHaveBeenCalled();
     expect(mocks.create).not.toHaveBeenCalled();
     expect(mocks.reapply).not.toHaveBeenCalled();
-    expect(useReapplyLedgerStore.getState().busy["project-1"]).toBe(false);
+    expect(useReapplyLedgerStore.getState().busy[ledgerKey]).toBe(false);
   });
 
   it("場面の例外：開いた時と押した時で「作る」が「置き換える」に変わっていたら、何も書かずに形を更新し、次に押した時に置き換える", async () => {
@@ -555,7 +556,7 @@ describe("RebindRuleSection", () => {
     fireEvent.click(screen.getByTestId("codex-rebind-rule-submit"));
     await waitFor(() => expect(mocks.list).toHaveBeenCalledTimes(2));
     await waitFor(() =>
-      expect(useReapplyLedgerStore.getState().busy["project-1"]).toBe(false),
+      expect(useReapplyLedgerStore.getState().busy[ledgerKey]).toBe(false),
     );
     expect(mocks.create).not.toHaveBeenCalled();
     expect(mocks.supersede).not.toHaveBeenCalled();
@@ -603,12 +604,12 @@ describe("RebindRuleSection", () => {
   it("実行中は二重に押せず、［やめる］でフォームを閉じられる", async () => {
     renderSection();
     await openForm();
-    useReapplyLedgerStore.getState().setBusy("project-1", true);
+    useReapplyLedgerStore.getState().setBusy(ledgerKey, true);
     expect(
       await screen.findByTestId("codex-rebind-rule-submit"),
     ).toBeDisabled();
     expect(screen.getByTestId("codex-rebind-rule-busy")).toBeInTheDocument();
-    useReapplyLedgerStore.getState().setBusy("project-1", false);
+    useReapplyLedgerStore.getState().setBusy(ledgerKey, false);
     await waitFor(() =>
       expect(screen.getByTestId("codex-rebind-rule-cancel")).not.toBeDisabled(),
     );

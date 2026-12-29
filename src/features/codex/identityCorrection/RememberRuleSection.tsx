@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import { refreshCodexStructureReviewAfterRuleReapply } from "../codexStructureExtractionApi";
 import type {
   CodexEntityReviewProposal,
@@ -18,6 +17,8 @@ import { captureRuleWorkspace } from "../reviewWorkspace";
 import "./learnedRulesTranslations";
 import { ReapplyResult } from "./ReapplyResult";
 import {
+  captureReapplyScope,
+  usePendingReapply,
   useReapplyLedgerStore,
   type PendingReapply,
 } from "./reapplyLedgerStore";
@@ -33,8 +34,6 @@ import {
   hasSurfaceLinkRule,
   isSurfaceLinkRuleConflict,
 } from "./surfaceLinkRule";
-
-const NO_PENDING: readonly PendingReapply[] = [];
 
 export interface RememberRuleSectionProps {
   readonly proposal: CodexEntityReviewProposal;
@@ -81,14 +80,9 @@ export default function RememberRuleSection({
     IdentityCorrectionRuleRevisionRow[] | null
   >(null);
   const [done, setDone] = useState<ReapplySummary | null>(null);
-  const busy = useReapplyLedgerStore((state) => state.busy[projectId] === true);
-  const allPending = useReapplyLedgerStore(
-    (state) => state.pending[projectId] ?? NO_PENDING,
-  );
-  const deferred = useReapplyLedgerStore((state) => state.deferred[projectId]);
-  const pending = useMemo(
-    () => allPending.filter(({ kind }) => kind === "learn"),
-    [allPending],
+  const { key, busy, pending, deferred } = usePendingReapply(
+    projectId,
+    "learn",
   );
   const mounted = useRef(true);
   useEffect(() => {
@@ -97,11 +91,6 @@ export default function RememberRuleSection({
       mounted.current = false;
     };
   }, []);
-
-  // 反映できていない「覚える」の控えを、作品設定から 1 回だけ読む（アプリを閉じても残る）。
-  useEffect(() => {
-    void useReapplyLedgerStore.getState().hydrate(projectId);
-  }, [projectId]);
 
   const targetKey = target ? `${target.surface}\u0000${target.entryId}` : null;
   const load = useCallback(async () => {
@@ -146,7 +135,9 @@ export default function RememberRuleSection({
   const reapply = useCallback(
     async (
       entries: readonly PendingReapply[],
-      isCurrent = captureRuleWorkspace(projectId),
+      isCurrent = captureReapplyScope(projectId)?.key === key
+        ? captureRuleWorkspace(projectId)
+        : null,
     ) => {
       setDone(null);
       if (!isCurrent) return load();
@@ -167,17 +158,18 @@ export default function RememberRuleSection({
         setDone(summaries.learn);
       }
     },
-    [load, projectId, t],
+    [key, load, projectId, t],
   );
 
   const remember = useCallback(async () => {
     const ledger = useReapplyLedgerStore.getState();
-    if (!target || !state || ledger.busy[projectId]) return;
+    if (!target || !state) return;
+    const workspace = captureReapplyScope(projectId);
+    if (workspace && ledger.busy[workspace.key]) return;
     const isCurrent = captureRuleWorkspace(projectId);
-    if (!isCurrent) return load();
-    const workspace = captureWorkspaceWriteScope(projectId);
+    if (!isCurrent || !workspace) return load();
     // 規則を読む前に印を立て、二重に押せないようにする。
-    ledger.setBusy(projectId, true);
+    ledger.setBusy(workspace.key, true);
     setDone(null);
     let queued: PendingReapply | undefined;
     try {
@@ -212,7 +204,7 @@ export default function RememberRuleSection({
               fields,
             )
           : await createIdentityCorrectionRule(projectId, fields);
-      await ledger.add(projectId, written.id, "learn", workspace.isCurrent);
+      await ledger.add(workspace, written.id, "learn");
       queued = { id: written.id, kind: "learn" };
     } catch (error) {
       if (!isCurrent()) return;
@@ -225,7 +217,7 @@ export default function RememberRuleSection({
       );
       return;
     } finally {
-      if (!queued || !isCurrent()) ledger.setBusy(projectId, false);
+      if (!queued || !isCurrent()) ledger.setBusy(workspace.key, false);
     }
     if (isCurrent()) await reapply([queued], isCurrent);
   }, [existingEntryIds, load, projectId, reapply, state, t, target]);

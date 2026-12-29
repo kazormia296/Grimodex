@@ -8,7 +8,11 @@ import {
   useCodexStructureExtractionStore,
   type CodexStructureExtractionReviewProjection,
 } from "../codexStructureExtractionStore";
-import { useReapplyLedgerStore } from "./reapplyLedgerStore";
+import {
+  captureReapplyScope,
+  useReapplyLedgerStore,
+  workspaceKey,
+} from "./reapplyLedgerStore";
 import { reapplyRuleRevisions } from "./reapplyRuleRevisions";
 
 const mocks = vi.hoisted(() => ({
@@ -27,6 +31,7 @@ vi.mock("@/features/settings/api", () => ({
 }));
 
 const workspace = { path: "/ws", openRevision: 1 };
+const key = workspaceKey("p", workspace.path);
 const change = () =>
   setCurrentWorkspaceIdentity({ ...workspace, openRevision: 2 });
 const isCurrent = () => isCurrentWorkspaceIdentity(workspace);
@@ -51,7 +56,7 @@ describe("reapplyRuleRevisions", () => {
       openRevision: workspace.openRevision,
       proposals: [],
     } as unknown as CodexStructureExtractionReviewProjection);
-    useReapplyLedgerStore.setState({ busy: {}, pending: { p: entries } });
+    useReapplyLedgerStore.setState({ busy: {}, pending: { [key]: entries } });
     mocks.read.mockResolvedValue(JSON.stringify(entries));
     mocks.reapply.mockResolvedValue(applied);
   });
@@ -63,7 +68,7 @@ describe("reapplyRuleRevisions", () => {
     expect(mocks.reapply).not.toHaveBeenCalled();
     expect(review().projection).not.toBeNull();
     expect(result).toEqual(skipped);
-    expect(ledger().busy.p).toBe(false);
+    expect(ledger().busy[key]).toBe(false);
   });
 
   it.each(["当て直し", "控えの読み", "控えの書き"])(
@@ -88,11 +93,11 @@ describe("reapplyRuleRevisions", () => {
       expect(mocks.reapply).toHaveBeenCalledExactlyOnceWith("p", "first");
       expect(mocks.write).toHaveBeenCalledTimes(step === "控えの書き" ? 1 : 0);
       expect(mocks.remove).not.toHaveBeenCalled();
-      expect(ledger().pending.p).toContainEqual(entries[1]);
-      if (step === "当て直し") expect(ledger().pending.p).toEqual(entries);
+      expect(ledger().pending[key]).toContainEqual(entries[1]);
+      if (step === "当て直し") expect(ledger().pending[key]).toEqual(entries);
       expect(refreshReview).not.toHaveBeenCalled();
       expect(result).toEqual(skipped);
-      expect(ledger().busy.p).toBe(false);
+      expect(ledger().busy[key]).toBe(false);
     },
   );
 
@@ -103,8 +108,9 @@ describe("reapplyRuleRevisions", () => {
         review().setProjection({ ...review().projection!, runId: "other" });
         return JSON.stringify(entries);
       });
-      if (operation === "追加") await ledger().add("p", "third", "learn");
-      else await ledger().remove("p", "first");
+      const scope = captureReapplyScope("p")!;
+      if (operation === "追加") await ledger().add(scope, "third", "learn");
+      else await ledger().remove(scope, "first");
       expect(mocks.write).toHaveBeenCalledExactlyOnceWith(
         "p",
         expect.any(String),
@@ -128,7 +134,7 @@ describe("reapplyRuleRevisions", () => {
       });
       await reapplyRuleRevisions("p", [{ id: "retired", kind: "retire" }]);
       expect(review().projection).toBeNull();
-      expect(ledger().busy.p).toBe(false);
+      expect(ledger().busy[key]).toBe(false);
     },
   );
 
@@ -137,7 +143,7 @@ describe("reapplyRuleRevisions", () => {
       change();
       return null;
     });
-    await ledger().add("p", "third", "learn");
+    await ledger().add(captureReapplyScope("p")!, "third", "learn");
     expect(mocks.write).not.toHaveBeenCalled();
   });
 

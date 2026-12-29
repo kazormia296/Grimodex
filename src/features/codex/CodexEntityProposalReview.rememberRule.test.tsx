@@ -10,7 +10,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { bindExistingCodexEntityProposal } from "@/features/narrative-extraction/proposals/bindCodexEntityProposal";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { CodexEntityProposalReview } from "./CodexEntityProposalReview";
-import { useReapplyLedgerStore } from "./identityCorrection/reapplyLedgerStore";
+import {
+  useReapplyLedgerStore,
+  workspaceKey,
+} from "./identityCorrection/reapplyLedgerStore";
 import { ruleRow } from "./identityCorrection/ruleRowFixture";
 import {
   buildCodexEntityProposalSafetyFlags,
@@ -182,7 +185,7 @@ describe("CodexEntityProposalReview: 次からも覚える", () => {
     mocks.ledgerList.mockReset().mockResolvedValue([]);
     mocks.ledgerAdd.mockClear();
     mocks.ledgerRemove.mockClear();
-    useReapplyLedgerStore.setState({ busy: {}, pending: {} });
+    useReapplyLedgerStore.setState(useReapplyLedgerStore.getInitialState());
   });
   afterEach(() => {
     setCurrentWorkspaceIdentity(null);
@@ -369,7 +372,7 @@ describe("CodexEntityProposalReview: 次からも覚える", () => {
     );
     await screen.findByTestId("codex-remember-rule-failed");
     view.unmount();
-    useReapplyLedgerStore.setState({ busy: {}, pending: {} });
+    useReapplyLedgerStore.setState(useReapplyLedgerStore.getInitialState());
 
     render(<CodexEntityProposalReview />);
     await screen.findByText(/に結ばないと覚えています/);
@@ -524,7 +527,11 @@ describe("CodexEntityProposalReview: 次からも覚える", () => {
     );
     // 当て直しは済んでいて、控えは残っていない（「もう一度反映する」は出ない）。
     expect(mocks.reapply).toHaveBeenCalledTimes(1);
-    expect(useReapplyLedgerStore.getState().pending["project-a"]).toEqual([]);
+    expect(
+      useReapplyLedgerStore.getState().pending[
+        workspaceKey("project-a", "/workspace-a")
+      ],
+    ).toEqual([]);
     expect(
       screen.queryByTestId("codex-remember-rule-failed"),
     ).not.toBeInTheDocument();
@@ -562,7 +569,11 @@ describe("CodexEntityProposalReview: 次からも覚える", () => {
     );
     await waitFor(() => expect(mocks.refresh).toHaveBeenCalled());
     await waitFor(() =>
-      expect(useReapplyLedgerStore.getState().busy["project-a"]).toBeFalsy(),
+      expect(
+        useReapplyLedgerStore.getState().busy[
+          workspaceKey("project-a", "/workspace-a")
+        ],
+      ).toBeFalsy(),
     );
     expect(
       useCodexStructureExtractionStore.getState().projection?.projectId,
