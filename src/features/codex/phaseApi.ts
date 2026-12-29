@@ -9,6 +9,7 @@ import {
 } from "@/db/schema";
 import { eq, inArray } from "drizzle-orm";
 import { invoke } from "@/lib/tauri";
+import { isVersionConflictError } from "@/lib/versionConflict";
 import { attachWrittenVersion } from "./writtenVersion";
 import { attachNativeMutationMetadata } from "@/lib/nativeMutationMetadata";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
@@ -26,6 +27,7 @@ import {
 } from "@/features/native-writes/writeContext";
 import { runOrdinaryTimelapseMutation } from "@/features/timelapse/bodyWriteMode";
 import { runScanStagingMutation } from "@/features/concurrency/mutationAuthority";
+import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 
 export type { CodexEntryPhase, CodexPhaseDetailOverride };
 
@@ -376,22 +378,18 @@ async function updatePhaseWrite(
     "contextModeOverride",
   );
   let current = await getPhase(id);
-  if (!current) return undefined;
-  token.entryId = current.entryId;
-  const projectId = (
-    await db
-      .select({ projectId: codexEntries.projectId })
-      .from(codexEntries)
-      .where(eq(codexEntries.id, current.entryId))
-      .limit(1)
-  )[0]?.projectId;
-  if (!projectId) return undefined;
+  const projectId =
+    (current && (await resolveEntryProjectId(current.entryId))) ??
+    (opts.replay ? getCurrentProjectId() : undefined);
+  if (!projectId || (!current && !opts.replay)) return undefined;
+  if (current) token.entryId = current.entryId;
   const outcome = await runOrdinaryTimelapseMutation(
     projectId,
     async () => {
       if (data.contentOverride !== undefined) {
         current = await getPhase(id);
-        if (!current) return undefined;
+        if (!current && !opts.replay) return undefined;
+        if (current) token.entryId = current.entryId;
       }
       const nextContextMode = data.contextModeOverride;
       if (current && changesContextMode && !isAiVisibleMode(nextContextMode)) {
@@ -415,7 +413,7 @@ async function updatePhaseWrite(
               : createCanonicalWriteContext()),
             surface: "manual",
             phaseId: id,
-            baseVersion: opts.baseVersion,
+            baseVersion: current ? opts.baseVersion : -1,
             ...(data.label !== undefined ? { label: data.label } : {}),
             ...(data.anchorNodeId !== undefined
               ? { anchorNodeId: data.anchorNodeId }
@@ -452,7 +450,10 @@ async function updatePhaseWrite(
           );
         }
       }
-      if (!updated) return undefined;
+      if (!updated) {
+        if (opts.replay) throw new PhaseVersionConflictError(id);
+        return undefined;
+      }
       if (changesContextMode && isAiVisibleMode(nextContextMode)) {
         // Post-write failure remains fail-closed: Impact will keep redacting.
         await markImpactBaselinePhaseVisible(updated.entryId, id).catch(
@@ -603,6 +604,7 @@ export type PatchPhaseAggregateInput = {
   contextMode?: string | null;
   /** Exact-after override collection (missing definitions are deleted). */
   detailOverrides: readonly PhaseDetailOverrideExactAfter[];
+  replay?: PhaseReplay & { recordedVersion?: number };
 };
 
 export type PatchPhaseAggregateResult = {
@@ -625,6 +627,54 @@ async function patchPhaseAggregateWrite(
   token: StageWriteToken,
   input: PatchPhaseAggregateInput,
 ): Promise<PatchPhaseAggregateResult> {
+  if (input.replay) {
+    const replay = input.replay;
+    const projectId = getCurrentProjectId();
+    return runOrdinaryTimelapseMutation(
+      projectId,
+      async () => {
+        const written = await invoke<{
+          maintenanceTransactionId?: string;
+        } | null>("codex_mutate", {
+          payload: {
+            operation: "phase.aggregate",
+            projectId,
+            ...createPhaseReplayContext(replay),
+            surface: "manual",
+            phaseId: input.phaseId,
+            // 前提が崩れた段と記録版のない段は、復元の検査を経て必ず拒ませる。
+            baseVersion:
+              input.baseVersion < 0 ? -1 : (replay.recordedVersion ?? -1),
+            ...(input.label !== undefined ? { label: input.label } : {}),
+            ...(Object.prototype.hasOwnProperty.call(input, "anchorNodeId")
+              ? { anchorNodeId: input.anchorNodeId }
+              : {}),
+            ...(Object.prototype.hasOwnProperty.call(input, "summary")
+              ? { summaryOverride: input.summary ?? null }
+              : {}),
+            ...(Object.prototype.hasOwnProperty.call(input, "content")
+              ? { contentOverride: input.content ?? null }
+              : {}),
+            ...(Object.prototype.hasOwnProperty.call(input, "contextMode")
+              ? { contextModeOverride: input.contextMode ?? null }
+              : {}),
+            detailOverrides: input.detailOverrides,
+          },
+        }).catch((error: unknown) => {
+          if (isVersionConflictError(error)) {
+            throw new PhaseVersionConflictError(input.phaseId, error);
+          }
+          throw error;
+        });
+        const phase = await getPhase(input.phaseId);
+        if (!phase) throw new PhaseVersionConflictError(input.phaseId);
+        const overrides = await listDetailOverridesByPhase(input.phaseId);
+        return attachNativeMutationMetadata({ phase, overrides }, written);
+      },
+      input.preexistingDraft ? { preexistingDraft: true } : undefined,
+    );
+  }
+
   let current = await getPhase(input.phaseId);
   if (!current) {
     throw new Error(`Phase '${input.phaseId}' not found`);
@@ -667,31 +717,35 @@ async function patchPhaseAggregateWrite(
       await markImpactBaselinePhasesRestricted(currentPhase.entryId);
     }
 
+    let written: { maintenanceTransactionId?: string } | null | undefined;
     try {
-      await invoke("codex_mutate", {
-        payload: {
-          operation: "phase.aggregate",
-          projectId,
-          ...createCanonicalWriteContext(),
-          surface: "manual",
-          phaseId: input.phaseId,
-          baseVersion: input.baseVersion,
-          ...(input.label !== undefined ? { label: input.label } : {}),
-          ...(Object.prototype.hasOwnProperty.call(input, "anchorNodeId")
-            ? { anchorNodeId: input.anchorNodeId }
-            : {}),
-          ...(Object.prototype.hasOwnProperty.call(input, "summary")
-            ? { summaryOverride: input.summary ?? null }
-            : {}),
-          ...(Object.prototype.hasOwnProperty.call(input, "content")
-            ? { contentOverride: input.content ?? null }
-            : {}),
-          ...(Object.prototype.hasOwnProperty.call(input, "contextMode")
-            ? { contextModeOverride: input.contextMode ?? null }
-            : {}),
-          detailOverrides: input.detailOverrides,
+      written = await invoke<{ maintenanceTransactionId?: string } | null>(
+        "codex_mutate",
+        {
+          payload: {
+            operation: "phase.aggregate",
+            projectId,
+            ...createCanonicalWriteContext(),
+            surface: "manual",
+            phaseId: input.phaseId,
+            baseVersion: input.baseVersion,
+            ...(input.label !== undefined ? { label: input.label } : {}),
+            ...(Object.prototype.hasOwnProperty.call(input, "anchorNodeId")
+              ? { anchorNodeId: input.anchorNodeId }
+              : {}),
+            ...(Object.prototype.hasOwnProperty.call(input, "summary")
+              ? { summaryOverride: input.summary ?? null }
+              : {}),
+            ...(Object.prototype.hasOwnProperty.call(input, "content")
+              ? { contentOverride: input.content ?? null }
+              : {}),
+            ...(Object.prototype.hasOwnProperty.call(input, "contextMode")
+              ? { contextModeOverride: input.contextMode ?? null }
+              : {}),
+            detailOverrides: input.detailOverrides,
+          },
         },
-      });
+      );
     } catch (error) {
       const message = String(error);
       if (
@@ -714,7 +768,7 @@ async function patchPhaseAggregateWrite(
       );
     }
 
-    return { phase, overrides };
+    return attachNativeMutationMetadata({ phase, overrides }, written);
   };
   return runOrdinaryTimelapseMutation(
     projectId,

@@ -108,11 +108,28 @@ pnpm test               # frontend tests (Vitest)
 pnpm test:electron --run
 pnpm electron:smoke
 pnpm lint:fix
-npx tsc --noEmit        # type check
+node --max-old-space-size=6144 node_modules/typescript/bin/tsc --noEmit  # TypeScript 6
 
 cargo check --manifest-path electron/native/grimodex-node/Cargo.toml
 cargo test --manifest-path src-tauri/Cargo.toml --workspace --exclude grimodex --features grimodex-semantic/semantic-embedding
 ```
+
+### 型検査
+
+依存を初めて導入した後や共有パッケージの変更後は、先に `pnpm build:workspace:dependencies` を実行します。
+TypeScript 6 の初回検査には、上記のとおり CI と同じヒープ上限を指定してください。
+移行中は CI の `frontend-static` で TypeScript 6 と 7 の両方の合格を求めます。
+普段の編集では次の手順で TypeScript 7 だけを使って確認できます。
+
+```sh
+# 初回と tools/typecheck の依存更新時のみ
+pnpm --dir tools/typecheck install --ignore-workspace --frozen-lockfile --ignore-scripts
+pnpm --dir tools/typecheck run check
+```
+
+ESLint やビルド用スクリプトは引き続きルートの TypeScript 6 を使います。
+両方の型検査は同じ `tsconfig.json` を読み、差分情報を `.cache/typecheck/` に版ごとに分けて保存します。
+CI と同じ設定の照合は `node --test tools/typecheck/config.test.mjs` で実行できます。
 
 ### Working with coding agents / コーディングエージェントとの開発
 

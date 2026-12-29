@@ -58,6 +58,127 @@ async function seedPhaseAggregate(mock: PersistentBrowserMock): Promise<void> {
 }
 
 describe("browser mock typed Tree writes", () => {
+  it("replays aggregate detail overrides without an undo journal field", async () => {
+    const raw = await createBrowserMock({
+      allowProtectedWriterTestFixtures: true,
+    });
+    const invoke = raw.invoke.bind(raw);
+    try {
+      await seedPhaseAggregate(raw);
+      const forward = await invoke<{
+        maintenanceTransactionId: string;
+        version: number;
+      }>("codex_mutate", {
+        payload: {
+          operation: "phase.aggregate",
+          projectId: "default-project",
+          requestId: "raw-phase-forward",
+          sessionId: "raw-phase-session",
+          eventUid: "raw-phase-forward-event",
+          origin: "human",
+          originalTransactionId: null,
+          undoJournalId: null,
+          phaseId: "phase-1",
+          baseVersion: 3,
+          summaryOverride: "after-summary",
+          detailOverrides: [
+            { definitionId: "phase-def", value: "after-value" },
+          ],
+        },
+      });
+      const replay = async (
+        direction: "undo" | "redo",
+        baseVersion: number,
+        requestId: string,
+        summaryOverride: string,
+        value: string,
+      ) =>
+        invoke("codex_mutate", {
+          payload: {
+            operation: "phase.aggregate",
+            projectId: "default-project",
+            requestId,
+            sessionId: "raw-phase-session",
+            eventUid: `${requestId}-event`,
+            origin: direction,
+            originalTransactionId: forward.maintenanceTransactionId,
+            phaseId: "phase-1",
+            baseVersion,
+            summaryOverride,
+            detailOverrides: [{ definitionId: "phase-def", value }],
+          },
+        });
+      await replay(
+        "undo",
+        4,
+        "raw-phase-undo",
+        "before-summary",
+        "before-value",
+      );
+      await replay("redo", 5, "raw-phase-redo", "after-summary", "after-value");
+      await replay(
+        "undo",
+        6,
+        "raw-phase-undo-again",
+        "before-summary",
+        "before-value",
+      );
+      await replay(
+        "redo",
+        7,
+        "raw-phase-redo-again",
+        "after-summary",
+        "after-value",
+      );
+      expect(
+        await rows(
+          raw,
+          "SELECT summary_override, version FROM codex_entry_phases WHERE id = 'phase-1'",
+        ),
+      ).toEqual([{ summary_override: "after-summary", version: 8 }]);
+      expect(
+        await rows(
+          raw,
+          "SELECT value FROM codex_phase_detail_overrides WHERE phase_id = 'phase-1'",
+        ),
+      ).toEqual([{ value: "after-value" }]);
+      await expect(
+        invoke("agent_codex_mutate", {
+          payload: {
+            operation: "phase.aggregate",
+            projectId: "default-project",
+            requestId: "raw-agent-replay",
+            sessionId: "raw-phase-session",
+            eventUid: "raw-agent-replay-event",
+            origin: "undo",
+            originalTransactionId: forward.maintenanceTransactionId,
+            phaseId: "phase-1",
+            baseVersion: 8,
+            summaryOverride: "before-summary",
+            detailOverrides: [
+              { definitionId: "phase-def", value: "before-value" },
+            ],
+          },
+        }),
+      ).rejects.toThrow("undo/redo is forbidden");
+      await invoke("db_execute", {
+        sql: "DELETE FROM codex_entry_phases WHERE id = ?",
+        params: ["phase-1"],
+        method: "run",
+      });
+      await expect(
+        replay(
+          "undo",
+          8,
+          "raw-phase-undo-missing",
+          "before-summary",
+          "before-value",
+        ),
+      ).rejects.toThrow("phase version conflict");
+    } finally {
+      await raw.close();
+    }
+  });
   let mock: PersistentBrowserMock;
   let onDatabaseDirty: ReturnType<typeof vi.fn<() => void>>;
 
