@@ -13,6 +13,7 @@ import { PhoneChatSurface } from "./PhoneChatSurface";
 import { PhoneCodexNavigator } from "./PhoneCodexNavigator";
 import { PhoneMoreSurface } from "./PhoneMoreSurface";
 import { PhoneSceneNavigator } from "./PhoneSceneNavigator";
+import { star } from "@/features/chat/figure/chatFigure.fixture";
 
 beforeEach(async () => {
   await i18n.changeLanguage("en");
@@ -24,6 +25,32 @@ afterEach(async () => {
 });
 
 describe("phone surfaces", () => {
+  it("shows text for stored figures in assistant messages", async () => {
+    const base = star(3);
+    const figure = {
+      ...base,
+      edges: base.edges.map((edge) => ({ ...edge, label: "connects" })),
+    };
+    render(
+      <PhoneChatSurface
+        messages={[
+          {
+            id: "figure",
+            role: "assistant",
+            text: "Figure created",
+            metadata: JSON.stringify({
+              tool_calls: [{ name: "show_figure", figure }],
+            }),
+          },
+        ]}
+        onSend={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText(figure.title)).toBeInTheDocument();
+    for (const node of figure.nodes) {
+      expect(screen.getByText(node.name)).toBeInTheDocument();
+    }
+  });
   it("searches scenes and exposes non-drag context actions", () => {
     const onOpen = vi.fn();
     const onAction = vi.fn();

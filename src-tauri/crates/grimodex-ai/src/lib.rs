@@ -9,6 +9,7 @@ use std::time::Duration;
 
 pub mod ai_novelist;
 pub mod ai_responses;
+pub mod post_effect_wire;
 pub mod emit;
 pub mod params;
 
@@ -7713,6 +7714,7 @@ mod tests {
             "delete_event",
             "propose_scene_body",
             "propose_setting_change",
+            "show_figure",
             "remove_event_relation",
             "set_event_participants",
             "stamp_scene_event",

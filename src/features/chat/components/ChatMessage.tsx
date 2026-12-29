@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useRef } from "react";
+import { lazy, memo, Suspense, useCallback, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import "../outputTruncationTranslations";
 import { toast } from "sonner";
@@ -39,6 +39,10 @@ import { SelectionToolbar } from "./SelectionToolbar";
 import { useCodexMarkdownComponents } from "@/features/chat/hooks/useCodexMarkdownComponents";
 import { recordMark } from "@/lib/perfLog";
 import { isResuming } from "@/application/chat/chatMessageMetadata";
+
+const ChatFigureCard = lazy(() =>
+  import("../figure/ChatFigureCard").catch(() => ({ default: () => null })),
+);
 
 interface ParsedMetadata {
   tool_calls?: ToolCallRecord[];
@@ -291,6 +295,13 @@ function ChatMessageImpl({
                     <div key={i}>
                       <ToolCallBlock record={record} />
                       <SettingProposalCard proposal={record.settingProposal} />
+                    </div>
+                  ) : record.name === "show_figure" && record.figure != null ? (
+                    <div key={i} className="[overflow-wrap:anywhere]">
+                      <ToolCallBlock record={record} />
+                      <Suspense fallback={null}>
+                        <ChatFigureCard figure={record.figure} />
+                      </Suspense>
                     </div>
                   ) : (
                     <ToolCallBlock key={i} record={record} />

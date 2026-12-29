@@ -205,8 +205,7 @@ impl Nir1ProjectReads {
     }
 
     /// [`Self::load`], with the live Scope authority taken from `preloaded`
-    /// when given. Only the test seam passes one (a registration's copy); the
-    /// product always passes `None` and reads the authority as before.
+    /// when the worker has a copy from the same project's registration.
     pub(crate) fn load_from(
         conn: &Connection,
         project_id: &str,
@@ -357,7 +356,6 @@ impl<'p> RegistrationProjectReads<'p> {
         Ok(self.epoch.get_or_init(|| read))
     }
 
-    #[cfg(feature = "nir1-c-query-test-seam")]
     pub(crate) fn loaded_scope(&self) -> Option<&LiveProjectScopeRead> {
         self.scope.get()
     }
