@@ -661,11 +661,15 @@ export function useEditorPaneDocumentLoad({
                 loaded.projectId ?? loadProjectId,
               ));
             if (isLoadStale()) return;
+            let sidecarsCancelled = false;
             mutationGate.runProgrammatic(() => {
               runProgrammaticProjectionUpdate(() => {
-                applySceneSidecars(editor!, nodeId, sidecars, isLoadStale);
+                sidecarsCancelled =
+                  applySceneSidecars(editor!, nodeId, sidecars, isLoadStale) ===
+                  "cancelled";
               });
             });
+            if (sidecarsCancelled) return;
           }
           // 下書きを戻す前の、読んだ本文の画面の形を控える（帯の「保持」が使う）。
           if (sceneBodyBaselineRef.current) {

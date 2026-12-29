@@ -28,7 +28,9 @@ import * as treeApi from "@/features/tree/api";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { hasPendingOrFailedAutoSaveForDocument } from "@/hooks/useAutoSave";
+import { debugLog } from "@/lib/debugLog";
 import i18next from "@/lib/i18n";
+import { cancelIpcReadCallersForLifecycle } from "@/lib/ipcQueue";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { setAiProviderReady } from "@/test-utils/aiProviderReady";
 import { seedWritableProject } from "@/test-utils/writableProject";
@@ -643,6 +645,24 @@ it.each([
     expect(docText(db.row.content)).toBe(body);
   },
 );
+
+it("終了時に出典の読みを取り消したら失敗を記録せず、本文を保存可能にしない", async () => {
+  const error = vi.spyOn(debugLog, "error");
+  const read = holdSelect("authorship_spans");
+  const view = render(pane("central"));
+  await read.held();
+  expect(isUnplacedBeatLoading(ID)).toBe(true);
+  act(() => cancelIpcReadCallersForLifecycle());
+  await waitFor(() => expect(isUnplacedBeatLoading(ID)).toBe(false));
+  await read.release();
+
+  expect.soft(error).not.toHaveBeenCalled();
+  const editor = editorIn(view.container);
+  expect.soft(editor.isEditable).toBe(false);
+  append(editor, "x");
+  await flush();
+  expect(db.bodyWrites()).toEqual([]);
+});
 
 it("central 下書きの選択から再読込みまで生成を待たせ、保存する", async () => {
   const generation = await startGeneration();
