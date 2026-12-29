@@ -1,3 +1,8 @@
+import { CHAT_FIGURES_OPEN } from "@/../electron/shared/chatFigureAvailability";
+import { canShowFigure } from "@/../electron/shared/chatFigureTool";
+import { getProjectRevision } from "@/application/project/currentProjectAuthority";
+import { getSessionMutationTail } from "@/application/chat/chatSessionAuthority";
+import { estimateContextWindowUsage } from "@/application/chat/chatTurnPayload";
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import type {
   InjectionExposureEvidence,
@@ -19,8 +24,10 @@ import {
 import { createContextPlan } from "@/features/ai-context/types";
 import {
   buildSystemPrompt,
+  computeResponseReservation,
   countTokens,
   ensureTokenizer,
+  RequiredFocusBudgetError,
   type BuildSystemPromptInput,
   type ProjectContext,
   type SceneContext,
@@ -550,6 +557,7 @@ async function prepareCapturedScene(
   input: ChatContextPreparationInput,
   captured: CapturedSceneContext,
   authority: ChatContextPreparationAuthority,
+  renderPrompt: typeof buildSystemPrompt,
   exposure?: TrackedInjection,
 ): Promise<PreparedChatContext> {
   const sceneId = input.effectiveSceneId;
@@ -623,9 +631,7 @@ async function prepareCapturedScene(
     request,
     {
       scene: createDefaultContextPlannerDeps({
-        ...(AGENT_RUN_NOTIFY_ENABLED && exposure
-          ? { renderPrompt: exposure.renderPrompt }
-          : {}),
+        renderPrompt,
         collectRequiredSceneContext: (sourceRequest) =>
           collectSceneContext(
             sourceRequest,
@@ -652,6 +658,7 @@ async function prepareCapturedNonScene(
   input: ChatContextPreparationInput,
   captured: CapturedNonSceneContext,
   authority: ChatContextPreparationAuthority,
+  renderPrompt: typeof buildSystemPrompt,
   exposure?: TrackedInjection,
 ): Promise<PreparedChatContext> {
   await assertSessionProject(input);
@@ -700,9 +707,7 @@ async function prepareCapturedNonScene(
     {
       nonScene: createNonSceneContextPlannerDeps({
         ensureTokenizer,
-        renderPrompt:
-          (AGENT_RUN_NOTIFY_ENABLED && exposure?.renderPrompt) ||
-          buildSystemPrompt,
+        renderPrompt,
         source: createProductionNonSceneSourceDeps(
           request,
           captured.temporalResolution,
@@ -1631,7 +1636,7 @@ function captureNonSceneContext(
   };
 }
 
-type CapturedPreparationSnapshot =
+type CapturedPreparationSnapshot = { figureSourceCurrent?: () => boolean } & (
   | {
       input: ChatContextPreparationSnapshotInput;
       authority: ChatContextPreparationAuthority;
@@ -1648,7 +1653,8 @@ type CapturedPreparationSnapshot =
       authority: ChatContextPreparationAuthority;
       kind: "non-scene";
       captured: CapturedNonSceneContext;
-    };
+    }
+);
 
 function capturePreparationSnapshot(
   input: ChatContextPreparationSnapshotInput,
@@ -1670,6 +1676,12 @@ function capturePreparationSnapshot(
             kind: "non-scene",
             captured: captureNonSceneContext(input),
           };
+  if (CHAT_FIGURES_OPEN && input.privacy === "private") {
+    const revision = getProjectRevision();
+    const session = getSessionMutationTail();
+    captured.figureSourceCurrent = () =>
+      revision === getProjectRevision() && session === getSessionMutationTail();
+  }
   return { value: captured };
 }
 
@@ -1678,6 +1690,7 @@ function snapshotInput(
 ): ChatContextPreparationSnapshotInput {
   return {
     privacy: input.privacy,
+    showFigureAvailable: input.showFigureAvailable,
     projectId: input.projectId,
     effectiveSceneId: input.effectiveSceneId,
     activeSceneId: input.activeSceneId,
@@ -1936,25 +1949,129 @@ export const chatContextPreparationComposition: ChatContextPreparationPort = {
   capture: capturePreparationSnapshot,
   prepare(input, snapshot) {
     const captured = resolveCapturedSnapshot(input, snapshot);
-    if (input.purpose === "send" && input.relationPath) {
-      const { token, preparedId } = input.pathSend ?? {};
-      const state = useRelationPathAttachmentStore.getState();
-      // 受付済みでも、待機中に外した道や入れ替えた道には今回の印がない。
-      if (
-        preparedId !== input.relationPath.id ||
-        token !== state.preparationToken
-      )
-        return prepareCaptured(input, captured);
-      const web = captured.kind === "public-web";
-      if (!web && input.route?.transport !== "codex-app-server")
-        return prepareWithRelationPath(input, captured);
-      if (token !== undefined)
-        state.record(token, web ? "webSearch" : "codexTransport");
-    }
-    return prepareCaptured(input, captured);
+    if (
+      CHAT_FIGURES_OPEN &&
+      input.purpose === "send" &&
+      input.privacy === "private" &&
+      input.mode === "agent" &&
+      input.agentToolsAvailable &&
+      input.sessionId &&
+      (!snapshot || captured.input.figureHistory) &&
+      canShowFigure(input.route?.provider, input.route?.toolProtocol)
+    )
+      return prepareWithFigure(input, captured);
+    return prepareBase(input, captured);
   },
   isAuthorityCurrent,
 };
+
+async function prepareWithFigure(
+  input: ChatContextPreparationInput,
+  captured: CapturedPreparationSnapshot,
+) {
+  const current = captured.figureSourceCurrent;
+  if (!current?.()) return prepareBase(input, captured);
+  let attachment;
+  try {
+    const { prepareFigureAttachment } =
+      await import("@/features/chat/figure/prepareFigureAttachment");
+    const figure = await prepareFigureAttachment(
+      input,
+      captured.input.figureHistory,
+      current,
+    );
+    if (figure) {
+      const block = relationPathBlock(figure.summary);
+      await ensureTokenizer();
+      attachment = { ...figure, block, tokens: countTokens(block) };
+    }
+  } catch {
+    // 図は任意の資料。確認できないときも通常の文脈を送る。
+  }
+  if (!attachment || !current()) return prepareBase(input, captured);
+  const budget = {
+    ...input.budget,
+    inputOverheadTokens:
+      (input.budget.inputOverheadTokens ?? 0) + attachment.tokens,
+  };
+  let prepared;
+  try {
+    prepared = await prepareBase({ ...input, budget }, captured);
+  } catch (error) {
+    if (!(error instanceof RequiredFocusBudgetError)) throw error;
+    return prepareBase(input, captured);
+  }
+  try {
+    const candidate = attachment.canInsert()
+      ? insertRelationPathBlock(
+          prepared,
+          attachment.block,
+          attachment.tokens,
+          attachment.lang,
+        )
+      : prepared;
+    if (figureFits(candidate, input, !!captured.input.figureHistory))
+      return candidate;
+  } catch {
+    // 任意の図を外し、予約で減らした資料も元の予算で選び直す。
+  }
+  return prepareBase(input, captured);
+}
+
+function figureFits(
+  context: PreparedChatContext,
+  { budget, route, messages }: ChatContextPreparationInput,
+  fromPreflight: boolean,
+) {
+  const { contextWindow, maxOutputTokens, inputOverheadTokens = 0 } = budget;
+  // 通常送信は履歴を絞った後に会話の枠を数える。再開は入力予約に含む。
+  const envelope = fromPreflight
+    ? (estimateContextWindowUsage({
+        route,
+        messages,
+        tools: [],
+        contextTokens: 0,
+        estimated: true,
+      })?.envelopeTokens ?? 0)
+    : 0;
+  const output =
+    budget.responseReservationTokens ??
+    computeResponseReservation(contextWindow, maxOutputTokens);
+  // 区切りや境界リマインダーも含め、差し込み後の送信表現で測る。
+  const system =
+    budget.deliveryMode === "cache" && context.cacheSegments?.length
+      ? context.cacheSegments.reduce(
+          (sum, segment) => sum + countTokens(segment),
+          countTokens(context.volatileTail ?? ""),
+        )
+      : countTokens(context.prompt);
+  const conversation =
+    context.layers.find(({ layer }) => layer === "CONVERSATION")?.used ?? 0;
+  const available = contextWindow - output - inputOverheadTokens - envelope;
+  return Math.max(context.totalTokens, system + conversation) <= available;
+}
+
+function prepareBase(
+  input: ChatContextPreparationInput,
+  captured: CapturedPreparationSnapshot,
+) {
+  if (input.purpose === "send" && input.relationPath) {
+    const { token, preparedId } = input.pathSend ?? {};
+    const state = useRelationPathAttachmentStore.getState();
+    // 受付済みでも、待機中に外した道や入れ替えた道には今回の印がない。
+    if (
+      preparedId !== input.relationPath.id ||
+      token !== state.preparationToken
+    )
+      return prepareCaptured(input, captured);
+    const web = captured.kind === "public-web";
+    if (!web && input.route?.transport !== "codex-app-server")
+      return prepareWithRelationPath(input, captured);
+    if (token !== undefined)
+      state.record(token, web ? "webSearch" : "codexTransport");
+  }
+  return prepareCaptured(input, captured);
+}
 
 function prepareCaptured(
   input: ChatContextPreparationInput,
@@ -1967,18 +2084,29 @@ function prepareCaptured(
     AGENT_RUN_NOTIFY_ENABLED && input.purpose === "send"
       ? trackInjection()
       : undefined;
+  const render = exposure?.renderPrompt ?? buildSystemPrompt;
+  const renderPrompt: typeof buildSystemPrompt =
+    CHAT_FIGURES_OPEN &&
+    captured.input.showFigureAvailable &&
+    input.purpose === "send" &&
+    input.agentToolsAvailable &&
+    canShowFigure(input.route?.provider, input.route?.toolProtocol)
+      ? (args) => render({ ...args, showFigureAvailable: true })
+      : render;
   const prepared =
     captured.kind === "scene"
       ? prepareCapturedScene(
           input,
           captured.captured,
           captured.authority,
+          renderPrompt,
           exposure,
         )
       : prepareCapturedNonScene(
           input,
           captured.captured,
           captured.authority,
+          renderPrompt,
           exposure,
         );
   if (AGENT_RUN_NOTIFY_ENABLED && exposure) {
