@@ -712,7 +712,7 @@ async fn single_abort_all_marker_records_and_saves_with_cancelled_audit() {
 }
 
 #[tokio::test]
-async fn cancelled_response_audit_append_failure_does_not_save() {
+async fn cancelled_response_audit_append_failure_rejects_save_without_failed_audit() {
     let f = Fixture::new(
         current_schema_runtime(),
         Start::Single(single_args(SCENE, "hash")),
@@ -753,9 +753,11 @@ async fn cancelled_response_audit_append_failure_does_not_save() {
         .unwrap();
     assert_eq!(saved_count, 0);
     let events = f.events();
-    assert!(!events
+    let event_types = events
         .iter()
-        .any(|e| { e.0 == "execution.failed" && e.1["phase"] == "terminal_audit_append" }));
+        .map(|event| event.0.as_str())
+        .collect::<Vec<_>>();
+    assert!(!event_types.contains(&"execution.failed"));
     assert_eq!(f.finish().status, "cancelled");
 }
 
