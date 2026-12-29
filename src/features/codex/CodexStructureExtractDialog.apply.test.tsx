@@ -224,6 +224,8 @@ function publishApprovedRelationProjection() {
 describe("CodexStructureExtractDialog の適用", () => {
   beforeEach(() => {
     currentProjectIdMock.value = "p1";
+    // 画面の内容（publishApprovedProjection）を作った作業場を開いておく。
+    setCurrentWorkspaceIdentity({ path: "/w", openRevision: 1 });
     resetCodexStructureExtractionStoreForTests();
     applyMock.mockReset();
     readEntriesMock.mockReset();
@@ -538,10 +540,6 @@ describe("CodexStructureExtractDialog の適用", () => {
   describe("適用の途中の作業場", () => {
     const switchWorkspace = () =>
       setCurrentWorkspaceIdentity({ path: "/copy", openRevision: 1 });
-    beforeEach(() =>
-      setCurrentWorkspaceIdentity({ path: "/w", openRevision: 1 }),
-    );
-    afterEach(() => setCurrentWorkspaceIdentity(null));
 
     async function pressApply() {
       publishApprovedProjection();
@@ -598,6 +596,22 @@ describe("CodexStructureExtractDialog の適用", () => {
       expect(toastMocks.success).toHaveBeenCalledTimes(1);
       expectReviewUntouched(onOpenChange);
     });
+
+    it.each([
+      { label: "切り替えの途中", identity: null },
+      { label: "別の作業場", identity: { path: "/copy", openRevision: 1 } },
+      { label: "開き直しの後", identity: { path: "/w", openRevision: 2 } },
+    ])(
+      "押した時が$labelなら、Codex を読まず、適用も知らせもしない",
+      async ({ identity }) => {
+        setCurrentWorkspaceIdentity(identity);
+        const onOpenChange = await pressApply();
+        expect(readEntriesMock).not.toHaveBeenCalled();
+        expect(applyMock).not.toHaveBeenCalled();
+        expect(toastMocks.success).not.toHaveBeenCalled();
+        expectReviewUntouched(onOpenChange);
+      },
+    );
 
     it("同じなら 1 回適用して閉じる", async () => {
       applyMock.mockResolvedValueOnce(1);
@@ -923,6 +937,7 @@ function flushAll() {
 const unresolvedEdits: ((value: boolean) => void)[] = [];
 afterEach(() => {
   for (const release of unresolvedEdits.splice(0)) release(true);
+  setCurrentWorkspaceIdentity(null);
 });
 
 function deferred(): {

@@ -54,6 +54,7 @@ vi.mock(
 );
 
 import { resetNarrativeArtifactIndexForTests } from "@/application/narrative-extraction/artifactRepository";
+import { CodexCommitScopeChangedError } from "@/application/narrative-extraction/codexCommitCoordinator";
 import {
   bindExistingCodexEntityProposal,
   CODEX_ENTITY_BIND_PROPOSAL_KIND,
@@ -614,6 +615,42 @@ describe.each(EDITS)("$label", ({ target, run, write, skipped }) => {
     expect(write).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { label: "切り替えの途中", identity: null },
+    { label: "別の path", identity: SWITCHES[0].next },
+    { label: "開き直し", identity: SWITCHES[1].next },
+  ])(
+    "押した時が画面を作った作業場でなければ（$label）、書かず、画面も変えない",
+    async ({ identity }) => {
+      publishDefault();
+      const before = current();
+      setCurrentWorkspaceIdentity(identity);
+      await expect(run()).resolves.toBe(skipped);
+      // 切り替えが済んだ後に送り直しても書かない。
+      switchWorkspace(SWITCHES[0].next);
+      await expect(run()).resolves.toBe(skipped);
+      expect(write).not.toHaveBeenCalled();
+      expect(appendDecisionMock).not.toHaveBeenCalled();
+      expect(current()).toBe(before);
+    },
+  );
+
+  it("切り替えの途中に押した分は、元の作業場へ戻っても書かない", async () => {
+    publishDefault();
+    setCurrentWorkspaceIdentity(null);
+    const pressed = run();
+    switchWorkspace(PRESSED);
+    await expect(pressed).resolves.toBe(skipped);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("画面の内容が無いまま押した分は、待つ間に内容が入っても書かない", async () => {
+    const pressed = run();
+    publishDefault();
+    await expect(pressed).resolves.toBe(skipped);
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it("作業場が同じなら、順番を待った後に 1 回だけ書く", async () => {
     const { previousWrite, pressed } = await pressBehindPreviousWrite();
     previousWrite.resolve({});
@@ -1039,6 +1076,34 @@ describe("適用", () => {
       );
     },
   );
+
+  it("切り替えの途中に押した適用は、記録も commit もせず null を返す", async () => {
+    publishStale();
+    setCurrentWorkspaceIdentity(null);
+    await expect(apply()).resolves.toBeNull();
+    expect(appendHumanDecisionMock).not.toHaveBeenCalled();
+    expect(prepareApplyMock).not.toHaveBeenCalled();
+  });
+
+  it("commit の手順へ、送る直前に見る照合を渡す", async () => {
+    publishStale();
+    await expect(apply()).resolves.toBe(1);
+    const options = prepareApplyMock.mock.calls[0]?.[1];
+    expect(options?.isCurrent()).toBe(true);
+    switchWorkspace(SWITCHES[0].next);
+    expect(options?.isCurrent()).toBe(false);
+  });
+
+  it("commit の手順が送らずに止まったら null を返し、押し直しは同じ requestId を使う", async () => {
+    publishStale();
+    prepareApplyMock.mockRejectedValueOnce(new CodexCommitScopeChangedError());
+    await expect(apply()).resolves.toBeNull();
+    await expect(apply()).resolves.toBe(1);
+    expect(prepareApplyMock).toHaveBeenCalledTimes(2);
+    expect(prepareApplyMock.mock.calls[1]?.[0].requestId).toBe(
+      prepareApplyMock.mock.calls[0]?.[0].requestId,
+    );
+  });
 
   it("作業場が同じなら、古い承認の数だけ外す記録を書き、commit を 1 回する", async () => {
     publishStale();

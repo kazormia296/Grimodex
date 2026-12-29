@@ -449,15 +449,18 @@ describe("mutateDismissed", () => {
       { label: "another path", next: { path: "/copy", openRevision: 1 } },
       { label: "a reopen", next: { path: "/w", openRevision: 2 } },
     ])(
-      "skips a queued write after a switch to $label, without a notice or a reload",
+      "skips a queued write after a switch to $label and shows what is stored, without a notice",
       async ({ next }) => {
         const { firstWrite } = await queueSecondWrite();
         setCurrentWorkspaceIdentity(next);
+        loadMock.mockResolvedValueOnce(new Set(["雨"]));
         firstWrite.resolve();
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        await vi.waitFor(() =>
+          expect(store().dismissed).toEqual(new Set(["雨"])),
+        );
         expect(saveMock).toHaveBeenCalledTimes(1);
         expect(toastErrorMock).not.toHaveBeenCalled();
-        expect(loadMock).toHaveBeenCalledTimes(1);
+        expect(loadMock).toHaveBeenCalledTimes(2);
 
         // 替わった後に呼ばれた書き込みは、いまの作業場の物として書く。
         const later = new Set(["風"]);
@@ -466,6 +469,28 @@ describe("mutateDismissed", () => {
         expect(saveMock).toHaveBeenLastCalledWith("p1", later);
       },
     );
+
+    it("waits for the next workspace before reading back a write skipped mid-switch", async () => {
+      const { firstWrite, second } = await queueSecondWrite();
+      setCurrentWorkspaceIdentity(null);
+      loadMock.mockResolvedValueOnce(new Set(["雨"]));
+      firstWrite.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(saveMock).toHaveBeenCalledTimes(1);
+      expect(loadMock).toHaveBeenCalledTimes(1);
+      expect(store().dismissed).toBe(second);
+
+      setCurrentWorkspaceIdentity({ path: "/w", openRevision: 2 });
+      await vi.waitFor(() =>
+        expect(store().dismissed).toEqual(new Set(["雨"])),
+      );
+      expect(loadMock).toHaveBeenCalledTimes(2);
+
+      // 読み戻しは 1 回だけ。
+      setCurrentWorkspaceIdentity({ path: "/w", openRevision: 3 });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(loadMock).toHaveBeenCalledTimes(2);
+    });
 
     it("writes the queued value once in the same workspace", async () => {
       const { firstWrite, second } = await queueSecondWrite();

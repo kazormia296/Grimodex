@@ -44,9 +44,11 @@ import {
   type NarrativeArtifactCacheScope,
 } from "@/application/narrative-extraction/artifactRepository";
 import {
+  CodexCommitScopeChangedError,
   compilePhaseAndDetailOpsAfterEntities,
   prepareAndApplyCodexCommit,
 } from "@/application/narrative-extraction/codexCommitCoordinator";
+import { isCurrentReviewWorkspace } from "./reviewWorkspace";
 import { buildProjectNarrativeSnapshot } from "@/application/narrative-extraction/projectSnapshotAdapter";
 import {
   appendDecision,
@@ -1495,14 +1497,23 @@ function reviewEditScopeMatches(
 /**
  * 書き込みの基準：押した時（順番待ちや読み込みに入る前）の作業場（path と開き直しの番号）。
  * projection は画面を閉じても残るので、`ReviewEditScope` の一致だけでは作業場の切り替わりは分からない。
+ * 押した時と同じでも、画面の内容を作った作業場でなければ書かない（切り替えの途中に押した分を含む）。
  * 書き込みの直前と、書き込みの後の画面の更新の前に `isCurrent()` を見る。
  */
 type ReviewWriteScope = ReturnType<typeof captureWorkspaceWriteScope>;
 
 function captureReviewWriteScope(): ReviewWriteScope {
-  return captureWorkspaceWriteScope(
-    useCodexStructureExtractionStore.getState().projection?.projectId ?? "",
-  );
+  const shown = useCodexStructureExtractionStore.getState().projection;
+  const pressed = captureWorkspaceWriteScope(shown?.projectId ?? "");
+  return {
+    projectId: pressed.projectId,
+    // 画面の内容が無いまま押した分は、待つ間に内容が入っても書かない。
+    isCurrent: () =>
+      pressed.isCurrent() &&
+      (shown
+        ? isCurrentReviewWorkspace(shown)
+        : useCodexStructureExtractionStore.getState().projection === null),
+  };
 }
 
 function enqueueProposalEdit<T>(
@@ -4785,16 +4796,25 @@ export async function applyCodexStructureExtractionReview(
   }
 
   if (!writeScope.isCurrent()) return null;
-  await prepareAndApplyCodexCommit({
-    projectId: input.projectId,
-    runId: active.runId,
-    proposalSetId: active.proposalSetId,
-    requestId,
-    sessionId: crypto.randomUUID(),
-    surface: "codex/CodexStructureExtractDialog",
-    operations,
-    existingBindings,
-  });
+  try {
+    await prepareAndApplyCodexCommit(
+      {
+        projectId: input.projectId,
+        runId: active.runId,
+        proposalSetId: active.proposalSetId,
+        requestId,
+        sessionId: crypto.randomUUID(),
+        surface: "codex/CodexStructureExtractDialog",
+        operations,
+        existingBindings,
+      },
+      { isCurrent: writeScope.isCurrent },
+    );
+  } catch (error) {
+    // 送る前に作業場が替わった。requestId の控えは残し、押し直しで同じ request を使う。
+    if (error instanceof CodexCommitScopeChangedError) return null;
+    throw error;
+  }
 
   applyRequestIdByPlanFingerprint.delete(planFingerprint);
 

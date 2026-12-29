@@ -21,6 +21,7 @@ import {
   getCurrentWorkspaceIdentity,
   isSameWorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
+import { isCurrentReviewWorkspace } from "./reviewWorkspace";
 import { isJapaneseProjectLanguage } from "@/features/ime/language";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
@@ -407,6 +408,10 @@ export function CodexStructureExtractDialog({
     // 押した時に承認されていた項目（待った後に、外れていないかを比べる）と、その関係の内容の印。
     const pressedProjection =
       useCodexStructureExtractionStore.getState().projection;
+    // 切り替えの途中や、画面の内容を作った作業場でない時は、適用しない。
+    if (!pressedProjection || !isCurrentReviewWorkspace(pressedProjection)) {
+      return;
+    }
     const pressedApproved = approvedApplicableKeys(pressedProjection);
     const pressedRelationContents = approvedRelationContents(pressedProjection);
     setApplying(true);
