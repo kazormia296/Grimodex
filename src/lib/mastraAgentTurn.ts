@@ -214,12 +214,25 @@ export async function startMastraAgentTurn(
 }
 
 /** Stops a turn after its current step. An unknown or finished turn is `found: false`. */
-export async function cancelMastraAgentTurn(
+export function cancelMastraAgentTurn(
+  request: Pick<MastraAgentTurnCancelRequest, "turnId">,
+): Promise<MastraAgentTurnCancelOutcome> {
+  return controlMastraTurn({ turnId: request.turnId });
+}
+
+export function updateMastraTurnVisibility(
+  turnId: string,
+  sessionVisible: boolean,
+) {
+  return controlMastraTurn({ turnId, sessionVisible });
+}
+
+async function controlMastraTurn(
   request: MastraAgentTurnCancelRequest,
 ): Promise<MastraAgentTurnCancelOutcome> {
   const raw = await invokeMastraAgentTurnControl<unknown>(
     "mastra_agent_turn_cancel",
-    { turnId: request.turnId },
+    { ...request },
   );
   const answer = parseMastraAgentTurnCancelResult(raw);
   if (answer === null) return { kind: "invalid-response" };

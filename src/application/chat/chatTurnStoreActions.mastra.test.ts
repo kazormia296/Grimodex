@@ -68,6 +68,7 @@ const mastraMocks = vi.hoisted(() => ({
   agentOffOpen: false,
   notify: vi.fn<typeof import("@/lib/agentRunNotifyApi").notifyAgentRun>(),
   cancel: vi.fn(),
+  visibility: vi.fn(),
   registerQuestion: vi.fn(),
   listenQuestion: vi.fn(),
   answerQuestion: vi.fn(),
@@ -102,6 +103,7 @@ vi.mock("@/features/ai-usage/recordAiUsage", () => ({
 vi.mock("@/lib/mastraAgentTurn", () => ({
   startMastraAgentTurn: mastraMocks.start,
   cancelMastraAgentTurn: mastraMocks.cancel,
+  updateMastraTurnVisibility: mastraMocks.visibility,
   listenMastraAgentTurnQuestion: mastraMocks.listenQuestion,
   answerMastraAgentTurnQuestion: mastraMocks.answerQuestion,
 }));
@@ -310,7 +312,8 @@ function executionContext(): MastraTurnExecutionContext {
     assertAuthority: vi.fn(),
     signal: new AbortController().signal,
     checkRunningAuthority: vi.fn(),
-    subscribeChat: vi.fn(),
+    subscribeChat: vi.fn(() => vi.fn()),
+    isSessionVisible: () => true,
     bindingIsCurrent: () => true,
     routeAuthorityKey: null,
     isCurrentTurn: () => true,
@@ -650,6 +653,7 @@ describe("Mastra の道具だけの返答の保存", () => {
     mastraMocks.listenProgress.mockResolvedValue(vi.fn());
     mastraMocks.flushSceneWrites.mockResolvedValue(undefined);
     mastraMocks.cancel.mockResolvedValue({ kind: "ok", found: true });
+    mastraMocks.visibility.mockResolvedValue({ kind: "ok", found: true });
     respond();
     return registerChatContextPreparation(chatContextPreparationComposition);
   });
@@ -884,6 +888,28 @@ describe("Mastra の道具だけの返答の保存", () => {
       }
     },
   );
+
+  it("起点の会話を離れる時と戻る時だけ同じ回に通知し、停止も再送もしない", async () => {
+    respond({ finalText: "done" }, () => {
+      const isVisible = mastraMocks.registerQuestion.mock.lastCall![4];
+      expect(isVisible()).toBe(true);
+      useChatStore.setState({ activeSessionId: "other" });
+      expect(isVisible()).toBe(false);
+      useChatStore.setState({ activeSessionId: null });
+      useChatStore.setState({ activeSessionId: session.id });
+      expect(isVisible()).toBe(true);
+    });
+    await useChatStore.getState().sendMessage("test");
+    useChatStore.setState({ activeSessionId: "after" });
+    expect(mastraMocks.start).toHaveBeenCalledOnce();
+    const { turnId } = mastraMocks.start.mock.calls[0]![0];
+    expect(mastraMocks.visibility.mock.calls).toEqual([
+      [turnId, false],
+      [turnId, true],
+    ]);
+    expect(mastraMocks.cancel).not.toHaveBeenCalled();
+    expect(legacy.runAgentLoop).not.toHaveBeenCalled();
+  });
 
   it("別会話の表示に移っても開始した会話に利用者の発言と返答を保存する", async () => {
     respond({ finalText: "recovered" }, () => {

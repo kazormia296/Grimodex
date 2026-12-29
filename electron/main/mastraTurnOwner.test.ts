@@ -9257,6 +9257,61 @@ describe("MP-5 main-owned question holds", () => {
     expect(h.owner.activeTurnCount()).toBe(0);
   });
 
+  it("会話を離れた間は画面操作を提示・実行せず、戻った次の送信で復元する", async () => {
+    const operations = ["run_app_command", "apply_layout_preset"] as const;
+    const tools = [...operations, "get_ui_state"] as const;
+    const calls = (step: number): AgentWireResponse => ({
+      stopReason: "tool_use",
+      blocks: operations.map((name) => ({
+        type: "tool_use",
+        id: `${step}-${name}`,
+        name,
+        input:
+          name === "run_app_command"
+            ? { command: "focusScenes" }
+            : { preset: "builtin:plan" },
+      })),
+    });
+    const sendQuestion = vi.fn(() => false);
+    const h = harness({
+      responses: [calls(1), calls(2)],
+      runTurn: (input) => driveCoreReadOwnerLoop(input),
+      sendQuestion,
+      sendError: (index) => {
+        // 送信後、モデルからの呼出しが届く前に表示を切り替える。
+        if (index <= 2) {
+          const update = { turnId: TURN_A, sessionVisible: index === 2 };
+          expect(h.owner.cancel(other, update)).toMatchObject({ found: false });
+          expect(h.owner.cancel(context, update)).toMatchObject({
+            found: true,
+          });
+        }
+        return undefined;
+      },
+    });
+    const { context } = h.newContext();
+    const { context: other } = h.newContext();
+    const request = startRequest(TURN_A, { tools });
+    const result = completed(
+      await h.owner.start(context, {
+        ...request,
+        loop: { ...request.loop, tokenBudget: 20_000, contextWindow: 50_000 },
+      }),
+    );
+    expect(
+      h.sends.map(({ args }) => args.tools.map(({ name }) => name)),
+    ).toEqual([tools, ["get_ui_state"], tools]);
+    expect(sendQuestion).not.toHaveBeenCalled();
+    expect(result.loopResult?.stoppedReason).toBe("completed");
+    expect(
+      result.loopResult?.toolCallRecords.map((call) => call.resultSummary),
+    ).toEqual(
+      [...operations, ...operations].map(
+        (name) => `Tool not available this turn: ${name}`,
+      ),
+    );
+  });
+
   it("limits UI operation attempts to the legacy ten per turn", async () => {
     let owner: MastraTurnOwner | null = null;
     let context: MastraTurnInvokeContext | null = null;

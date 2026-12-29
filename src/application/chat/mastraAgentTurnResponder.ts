@@ -3,6 +3,7 @@ import type {
   MastraAgentTurnQuestionToolName,
   MastraAgentTurnUiToolResult,
 } from "@/../electron/shared/mastraAgentTurnWire";
+import { isUiOperationTool } from "../../../electron/shared/mastraUiToolDefinitions";
 import { PAGE_ERRORS } from "../../../electron/shared/chatPage";
 import type { createAskUserToolHandler } from "./chatAgentToolHandlers";
 import {
@@ -136,6 +137,7 @@ export async function registerMastraAgentTurnResponder(
   assertTurnAuthority: TurnAuthorityCheck,
   askUserContext: AskUserContext,
   scope?: DisplayScope,
+  isSessionVisible: () => boolean = () => true,
 ): Promise<() => void> {
   let active = true;
   let uiOperationLimit: UiOperationLimit | null = null;
@@ -165,6 +167,20 @@ export async function registerMastraAgentTurnResponder(
       return;
     }
 
+    const uiOperation = isUiOperationTool(question.toolName);
+    // authority-revoked は回全体を止めるので、非表示は未提示の道具と同じ失敗で返す。
+    const unavailable = () =>
+      answerMastraAgentTurnQuestion({
+        requestId: question.requestId,
+        result: errorResult(
+          question,
+          `Tool not available this turn: ${question.toolName}`,
+        ),
+      }).catch(() => undefined);
+    if (uiOperation && !isSessionVisible()) {
+      await unavailable();
+      return;
+    }
     let handler: Awaited<ReturnType<typeof loadHandler>> | null = null;
     if (
       question.toolName !== "apply_ai_tree_plan" &&
@@ -192,10 +208,7 @@ export async function registerMastraAgentTurnResponder(
       return;
     }
 
-    if (
-      question.toolName === "run_app_command" ||
-      question.toolName === "apply_layout_preset"
-    ) {
+    if (uiOperation) {
       try {
         assertTurnAuthority();
       } catch {
@@ -217,6 +230,10 @@ export async function registerMastraAgentTurnResponder(
         uiOperationLimit = createUiOperationLimitHandler(
           MAX_UI_OPERATIONS_PER_TURN,
         ) as UiOperationLimit;
+      }
+      if (!isSessionVisible()) {
+        await unavailable();
+        return;
       }
       const limited = uiOperationLimit(question.toolName, question.toolCallId);
       if (limited) {

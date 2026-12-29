@@ -584,7 +584,6 @@ export function createChatTurnStoreActions(
       }
       const tools =
         agentModeForThisSend && useAgentPath ? turnAgentToolsSnapshot : [];
-
       const unsafeFallback = handlers?.hasUnsafeFallback(
         tools,
         turnRoute?.provider,
@@ -623,6 +622,7 @@ export function createChatTurnStoreActions(
         assertAuthority: assertTurnAuthority,
         signal: sendControl.abortController.signal,
         subscribeChat: ports.subscribe,
+        isSessionVisible: () => get().activeSessionId === sessionIdForPersist,
         bindingIsCurrent: capturedBindingIsCurrent,
         checkRunningAuthority: () => {
           if (mastraChat ? shouldAbortTurn() : mastraAuthorityLost())

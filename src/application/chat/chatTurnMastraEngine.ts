@@ -14,6 +14,7 @@ import {
 } from "@/../electron/shared/agentReadToolDefinitions";
 import {
   MASTRA_UI_TOOL_NAMES,
+  isUiOperationTool,
   type MastraUiToolName,
 } from "@/../electron/shared/mastraUiToolDefinitions";
 import { chatToolAllowed } from "@/../electron/shared/chatFigureTool";
@@ -141,6 +142,7 @@ export interface MastraTurnExecutionContext {
   signal: AbortSignal;
   checkRunningAuthority: () => void;
   subscribeChat: SubscribeChatState;
+  isSessionVisible: () => boolean;
   bindingIsCurrent: () => boolean;
   routeAuthorityKey: string | null;
   isCurrentTurn: () => boolean;
@@ -424,7 +426,29 @@ export function createMastraTurnAttempt(
                 projectId: context.projectId,
                 currentSceneId: context.currentSceneId,
               },
+              context.isSessionVisible,
             );
+        let unwatchVisibility: (() => void) | undefined;
+        let sessionVisible = true;
+        const syncVisibility = () => {
+          if (context.signal.aborted) return;
+          const visible = context.isSessionVisible();
+          if (visible === sessionVisible) return;
+          sessionVisible = visible;
+          void dependencies
+            .updateMastraTurnVisibility(input.turnId, visible)
+            .then((outcome) => {
+              if (outcome.kind !== "ok")
+                throw new Error(`Mastra visibility returned ${outcome.kind}`);
+            })
+            .catch((error) => {
+              runtimeValues.debugLog.warn(
+                "ChatStore",
+                "update Mastra turn visibility",
+                runtimeValues.errorDetail(error),
+              );
+            });
+        };
         unregisterProgress = await dependencies.listenMastraAgentTurnProgress(
           input.turnId,
           (progress) => {
@@ -436,6 +460,14 @@ export function createMastraTurnAttempt(
               unregisterQuestion = null;
             } else if (event.kind === "send-accepted") {
               context.onSendAccepted();
+              // Main の回が存在する初回受理時に、開始待ち中の切替も反映する。
+              if (
+                event.sendIndex === 1 &&
+                context.tools.some(({ name }) => isUiOperationTool(name))
+              ) {
+                unwatchVisibility = context.subscribeChat(syncVisibility);
+                syncVisibility();
+              }
               updateContextUsage(event.usage);
               if (event.cacheDowngradeReason === "budget") {
                 context.set({ cacheInvalidatedReason: "budget" });
@@ -562,6 +594,7 @@ export function createMastraTurnAttempt(
           context.subscribeChat,
         );
         stopWatching = () => {
+          unwatchVisibility?.();
           context.signal.removeEventListener("abort", cancelDispatchedTurn);
           unwatch();
         };

@@ -36,6 +36,10 @@ export const UI_OPERATION_TOOL_NAMES = Object.freeze([
   RUN_APP_COMMAND_TOOL,
   APPLY_LAYOUT_PRESET_TOOL,
 ]);
+export function isUiOperationTool(name: string): boolean {
+  return UI_OPERATION_TOOL_NAMES.some((tool) => tool === name);
+}
+
 /** Shared by the legacy renderer and Main's Mastra bindings. */
 export const MAX_UI_OPERATIONS_PER_TURN = 10;
 

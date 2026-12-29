@@ -98,7 +98,7 @@ import {
   createMastraUiToolDefinitions,
   MASTRA_UI_TOOL_NAMES,
   MAX_UI_OPERATIONS_PER_TURN,
-  UI_OPERATION_TOOL_NAMES,
+  isUiOperationTool,
   type MastraUiToolName,
 } from "../shared/mastraUiToolDefinitions.js";
 import type * as MastraTurnReadBindings from "./mastraTurnReadBindings.js";
@@ -528,6 +528,7 @@ interface Turn {
   readonly projectId: string;
   readonly projectLoaded: boolean;
   readonly chatSessionId: string;
+  sessionVisible: boolean;
   readonly writerSessionId: string;
   readonly currentSceneId: string | null;
   readonly chatMessageId: string;
@@ -1906,6 +1907,9 @@ export function createMastraTurnOwner(
     payload: MastraAgentTurnQuestionPayload,
     timeoutMs: number,
   ): Promise<MastraAgentTurnUiToolResult> {
+    // 同じ窓の別の質問を待つ間にも表示は変わる。
+    if (!turn.sessionVisible && isUiOperationTool(payload.toolName))
+      throw new Error(`Tool not available this turn: ${payload.toolName}`);
     if (questionsByRequest.has(payload.requestId)) {
       throw new Error("MASTRA_AGENT_TURN_QUESTION_ID_COLLISION");
     }
@@ -2315,6 +2319,7 @@ export function createMastraTurnOwner(
       projectId: request.projectId,
       projectLoaded: request.projectLoaded,
       chatSessionId: request.chatSessionId,
+      sessionVisible: true,
       writerSessionId: request.writerSessionId,
       currentSceneId: request.currentSceneId,
       chatMessageId: request.chatMessageId,
@@ -2596,7 +2601,7 @@ export function createMastraTurnOwner(
             args: unknown,
             { toolCallId }: { toolCallId: string },
           ) => {
-            if ((UI_OPERATION_TOOL_NAMES as readonly string[]).includes(name)) {
+            if (isUiOperationTool(name)) {
               uiOperationAttempts += 1;
               if (uiOperationAttempts > MAX_UI_OPERATIONS_PER_TURN) {
                 const message = `UI operation limit reached (${MAX_UI_OPERATIONS_PER_TURN} per response). Do not operate the UI further; tell the user what you did and that they can undo it from the tool result.`;
@@ -3153,7 +3158,9 @@ export function createMastraTurnOwner(
         bindings: turnToolNames.map(
           (name) => bindings.find((binding) => binding.name === name)!,
         ),
-        isToolDeclared: (name) => declaredToolNames.has(name),
+        isToolDeclared: (name) =>
+          declaredToolNames.has(name) &&
+          (turn.sessionVisible || !isUiOperationTool(name)),
         isTurnStopped: () => {
           if (turn.finished) return true;
           try {
@@ -3264,7 +3271,12 @@ export function createMastraTurnOwner(
             };
           };
           try {
-            prepare(restrictedTools);
+            const tools = restrictedTools ?? auditRequest.tools;
+            prepare(
+              turn.sessionVisible
+                ? restrictedTools
+                : tools.filter(({ name }) => !isUiOperationTool(name)),
+            );
           } catch (error) {
             if (
               !(error instanceof ContextWindowExceededError) ||
@@ -3717,6 +3729,10 @@ export function createMastraTurnOwner(
       turn.windowId !== context.win?.id
     ) {
       return { status: "ok", turnId: request.turnId, found: false };
+    }
+    if (request.sessionVisible !== undefined) {
+      turn.sessionVisible = request.sessionVisible;
+      return { status: "ok", turnId: request.turnId, found: true };
     }
     // 通常の会話だけは、実行中の逐次送信もここで止める。
     turn.userStop = true;
