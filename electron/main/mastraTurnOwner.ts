@@ -513,6 +513,7 @@ type RegistryKey = Parameters<
 interface Turn {
   readonly turnId: string;
   readonly sender: MastraTurnSender;
+  readonly win: MastraTurnWindow;
   readonly senderId: number;
   readonly windowId: number;
   /**
@@ -777,7 +778,12 @@ export function createMastraTurnOwner(
   /** Turns with a Native read that has not settled (attached or not). */
   const readTurns = new Set<Turn>();
   const questionsByRequest = new Map<string, PendingQuestion>();
-  const questionByWindow = new Map<number, string>();
+  type Interaction = {
+    turn: Turn;
+    start: () => void;
+    reject: (error: Error) => void;
+  };
+  const interactions = new Map<number, Interaction[]>();
   /** closed-profile and closed-quit are one-way; a switch is a counter that resume lowers. */
   let closed: "profile" | "quit" | null = null;
   let switchDepth = 0;
@@ -969,14 +975,14 @@ export function createMastraTurnOwner(
   const removeQuestion = (pending: PendingQuestion): boolean => {
     if (questionsByRequest.get(pending.requestId) !== pending) return false;
     questionsByRequest.delete(pending.requestId);
-    if (questionByWindow.get(pending.windowId) === pending.requestId) {
-      questionByWindow.delete(pending.windowId);
-    }
     clearTimeout(pending.timer);
     return true;
   };
 
   const closeTurnQuestions = (turn: Turn, error: Error): void => {
+    for (const item of interactions.get(turn.windowId) ?? []) {
+      if (item.turn === turn) item.reject(error);
+    }
     for (const pending of questionsByRequest.values()) {
       if (pending.turn === turn && removeQuestion(pending)) {
         pending.reject(error);
@@ -1798,6 +1804,69 @@ export function createMastraTurnOwner(
       : result;
   }
 
+  function assertInteractionCurrent(turn: Turn): void {
+    assertActionLive(turn);
+    if (
+      turn.finished ||
+      turn.win.isDestroyed() ||
+      attached.get(turn.turnId) !== turn ||
+      bySession.get(turn.chatSessionId) !== turn
+    )
+      throw new Error("MASTRA_AGENT_TURN_NOT_ACTIVE");
+  }
+
+  // 承認と質問は同じ窓の先頭だけが開ける。待機中には期限も回答先も作らない。
+  async function withWindowInteraction<T>(
+    turn: Turn,
+    open: () => Promise<T>,
+    beforeSend?: () => Promise<void>,
+  ): Promise<T> {
+    assertInteractionCurrent(turn);
+    const backend = options.backend;
+    if (!backend) throw new Error("IPC_BACKEND_UNAVAILABLE: dbExecute");
+    const queue = interactions.get(turn.windowId) ?? [];
+    let item!: Interaction;
+    try {
+      return await new Promise<T>((resolve, reject) => {
+        const start = async () => {
+          try {
+            await assertTurnAuthority(turn, backend);
+            assertInteractionCurrent(turn);
+            if (beforeSend) {
+              // 停止で列を離れても、手順への紐付け自体は完了まで追跡する。
+              const finish = turn.writes.open().start();
+              try {
+                await beforeSend();
+              } finally {
+                finish();
+                releaseSlotIfIdle(turn);
+              }
+              await assertTurnAuthority(turn, backend);
+              assertInteractionCurrent(turn);
+            }
+            // 表示後の決着は既存の経路に委ね、受理済みの回答を停止で上書きしない。
+            resolve(open());
+          } catch (error) {
+            reject(error);
+          }
+        };
+        item = { turn, reject, start };
+        queue.push(item);
+        if (queue.length === 1) {
+          interactions.set(turn.windowId, queue);
+          item.start();
+        }
+      });
+    } finally {
+      const index = queue.indexOf(item);
+      queue.splice(index, 1);
+      if (index === 0 && turn.userStop)
+        closeTurnQuestions(turn, new MastraAgentLoopStopped());
+      if (!queue.length) interactions.delete(turn.windowId);
+      else if (index === 0) queue[0]!.start();
+    }
+  }
+
   async function requestUiTool(
     turnId: string,
     toolCallId: string,
@@ -1808,18 +1877,6 @@ export function createMastraTurnOwner(
   ): Promise<MastraAgentTurnUiToolResult> {
     const turn = attached.get(turnId);
     if (!turn || turn.finished) throw new Error("MASTRA_AGENT_TURN_NOT_ACTIVE");
-    if (questionByWindow.has(turn.windowId)) {
-      throw new Error("MASTRA_AGENT_TURN_QUESTION_ALREADY_PENDING");
-    }
-    const backend = options.backend;
-    if (!backend) throw new Error("IPC_BACKEND_UNAVAILABLE: dbExecute");
-    await assertTurnAuthority(turn, backend);
-    if (turn.finished || attached.get(turnId) !== turn) {
-      throw new Error("MASTRA_AGENT_TURN_NOT_ACTIVE");
-    }
-    if (questionByWindow.has(turn.windowId)) {
-      throw new Error("MASTRA_AGENT_TURN_QUESTION_ALREADY_PENDING");
-    }
     const timeoutMs =
       toolName === "ask_user"
         ? MASTRA_AGENT_TURN_ASK_USER_TIMEOUT_MS
@@ -1835,22 +1892,27 @@ export function createMastraTurnOwner(
     };
     const parsed = parseMastraAgentTurnQuestionPayload(payload);
     if (!parsed.ok) throw new Error("MASTRA_AGENT_TURN_QUESTION_INVALID");
+    return withWindowInteraction(
+      turn,
+      () =>
+        deliverQuestion(
+          turn,
+          { ...parsed.value, deadlineAt: Date.now() + timeoutMs },
+          timeoutMs,
+        ),
+      beforeSend,
+    );
+  }
+
+  function deliverQuestion(
+    turn: Turn,
+    payload: MastraAgentTurnQuestionPayload,
+    timeoutMs: number,
+  ): Promise<MastraAgentTurnUiToolResult> {
     if (questionsByRequest.has(payload.requestId)) {
       throw new Error("MASTRA_AGENT_TURN_QUESTION_ID_COLLISION");
     }
-    turn.assertCurrentMemoryRun?.();
-    if (beforeSend) {
-      // D50: the plan link is written before the question is registered or sent.
-      // A refusal here throws, so the renderer never receives the proposal.
-      await beforeSend();
-      if (turn.finished || attached.get(turnId) !== turn) {
-        throw new Error("MASTRA_AGENT_TURN_NOT_ACTIVE");
-      }
-      if (questionByWindow.has(turn.windowId)) {
-        throw new Error("MASTRA_AGENT_TURN_QUESTION_ALREADY_PENDING");
-      }
-    }
-
+    const { toolCallId, toolName, deadlineAt, authorization } = payload;
     let pending!: PendingQuestion;
     const result = new Promise<MastraAgentTurnUiToolResult>(
       (resolve, reject) => {
@@ -1862,7 +1924,7 @@ export function createMastraTurnOwner(
           requestId: payload.requestId,
           toolCallId,
           toolName,
-          deadlineAt: payload.deadlineAt,
+          deadlineAt,
           senderId: turn.senderId,
           windowId: turn.windowId,
           resolve,
@@ -1872,12 +1934,11 @@ export function createMastraTurnOwner(
       },
     );
     questionsByRequest.set(pending.requestId, pending);
-    questionByWindow.set(pending.windowId, pending.requestId);
 
     let sent = false;
     try {
       if (authorization) turn.writeDispatched = true;
-      sent = sendQuestion(turn.senderId, parsed.value);
+      sent = sendQuestion(turn.senderId, payload);
     } catch {
       // A synchronous transport error closes the registered question below.
     }
@@ -2251,6 +2312,7 @@ export function createMastraTurnOwner(
         : undefined,
       turnId: request.turnId,
       sender,
+      win,
       senderId: sender.id,
       windowId: win.id,
       projectId: request.projectId,
@@ -2603,15 +2665,17 @@ export function createMastraTurnOwner(
             const needsApproval = MASTRA_APPROVAL_TOOLS.has(name);
             if (turn.recordingRefused && !needsApproval)
               throw new Error(MASTRA_WRITE_REFUSED);
+            const approval = turn.approval;
             const exchange =
-              needsApproval && !turn.recordingRefused
-                ? await turn.approval
-                    ?.begin(name, executionId, toolCallId)
-                    .catch(() => undefined)
+              needsApproval && !turn.recordingRefused && approval
+                ? await withWindowInteraction(turn, () =>
+                    approval.begin(name, executionId, toolCallId),
+                  ).catch(() => undefined)
                 : undefined;
             if (exchange?.result.kind === "timeout") {
               turn.userStop = true;
               turn.cancelObserved = true;
+              closeTurnQuestions(turn, new MastraAgentLoopStopped());
               throw new MastraAgentLoopStopped();
             }
             const grant = needsApproval

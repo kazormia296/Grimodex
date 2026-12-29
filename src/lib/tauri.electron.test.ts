@@ -450,6 +450,55 @@ describe("caller timeout policy（electron 分岐）", () => {
     }
   });
 
+  it("4 会話の返事を待つ間も原稿を保存・読込でき、静止確認は全件の完了を待つ", async () => {
+    vi.useFakeTimers();
+    const replies: Array<() => void> = [];
+    const bridge = installBridge({
+      invoke: vi.fn().mockImplementation((cmd: string) => {
+        if (cmd !== "mastra_agent_turn_start")
+          return Promise.resolve({ ok: true, value: cmd });
+        return new Promise((resolve) => {
+          replies.push(() => resolve({ ok: true, value: null }));
+        });
+      }),
+    });
+    const { invoke } = await import("./tauri");
+    const {
+      awaitPendingIpcActualTasks,
+      awaitPendingIpcActualTasksForAuditExport,
+    } = await import("./ipcQueue");
+    const starts = Array.from({ length: 4 }, (_, i) =>
+      invoke("mastra_agent_turn_start", { turnId: `t-${i}` }),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(replies).toHaveLength(4);
+    const save = invoke("save_scene_body_bundle", {
+      payload: { sceneId: "s" },
+    });
+    const read = invoke("db_execute", {
+      sql: "SELECT content FROM tree_nodes WHERE id = ?",
+      params: ["s"],
+      method: "get",
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(bridge.invoke).toHaveBeenCalledTimes(6);
+    await expect(Promise.all([save, read])).resolves.toEqual([
+      "save_scene_body_bundle",
+      "db_execute",
+    ]);
+    const drained = vi.fn();
+    const drains = [
+      awaitPendingIpcActualTasks(),
+      awaitPendingIpcActualTasksForAuditExport(),
+    ].map((task) => task.then(drained));
+    replies.slice(1).forEach((reply) => reply());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(drained).not.toHaveBeenCalled();
+    replies[0]!();
+    await Promise.all([...starts, ...drains]);
+    expect(drained).toHaveBeenCalledTimes(2);
+  });
+
   it("Mastra answer と cancel は全 queue slot が埋まっていても通り、drain の mutation として残る", async () => {
     vi.useFakeTimers();
     const pendingStarts: Array<(value: unknown) => void> = [];
@@ -471,9 +520,7 @@ describe("caller timeout policy（electron 分岐）", () => {
       }),
     });
     const { invoke, invokeMastraAgentTurnControl } = await import("./tauri");
-    const starts = Array.from({ length: 4 }, (_, index) =>
-      invoke("mastra_agent_turn_start", { turnId: `t-${index}` }),
-    );
+    const starts = Array.from({ length: 4 }, () => invoke("busy_mutation"));
     await vi.advanceTimersByTimeAsync(0);
     expect(bridge.invoke).toHaveBeenCalledTimes(4);
     await expect(

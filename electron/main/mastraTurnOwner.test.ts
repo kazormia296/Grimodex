@@ -8663,6 +8663,171 @@ describe("the per-send chat policy check (DR-MP4-26)", () => {
 });
 
 describe("MP-5 main-owned question holds", () => {
+  async function heldTurns() {
+    const finish = deferred<void>();
+    let checking: Promise<void> | undefined;
+    let revoked = false;
+    const h = harness({
+      policyDbExecute: async (_, params) => {
+        if ((params as string[])[0] === "project-b") {
+          if (checking) await checking;
+          if (revoked) throw new Error("authority revoked");
+        }
+        return readAnswer([{ ai_policy: null }]);
+      },
+      runTurn: async (input) => {
+        await sendPreparedRequest(input, auditRequestFor(input), 0);
+        await finish.promise;
+      },
+    });
+    const a = h.newContext();
+    const other = h.newContext();
+    const b = uuid();
+    const c = uuid();
+    const done = Promise.allSettled([
+      h.owner.start(a.context, startRequest(TURN_A)),
+      h.owner.start(a.context, startRequest(b, { projectId: "project-b" })),
+      h.owner.start(other.context, startRequest(c)),
+    ]);
+    await vi.waitFor(() => expect(h.sends).toHaveLength(3));
+    const ask = (id: string) => {
+      const task = h.owner.requestUiTool(
+        id,
+        UI_TOOL_CALL_ID,
+        "get_ui_state",
+        {},
+      );
+      void task.catch(() => undefined);
+      return task;
+    };
+    const question = (index: number) =>
+      questionDeliveries[index]![2] as MastraAgentTurnQuestionPayload;
+    const end = async () => {
+      finish.resolve();
+      await done;
+      expect(h.owner.activeTurnCount()).toBe(0);
+    };
+    return {
+      ...a,
+      owner: h.owner,
+      b,
+      c,
+      other,
+      ask,
+      question,
+      end,
+      revoke: () => {
+        revoked = true;
+      },
+      hold: (gate: Promise<void>) => {
+        checking = gate;
+      },
+    };
+  }
+
+  it("窓ごとに先頭だけを表示し、同じ呼出 ID の次の会話に前の回答を渡さない", async () => {
+    const f = await heldTurns();
+    const first = f.ask(TURN_A);
+    const next = f.ask(f.b);
+    const other = f.ask(f.c);
+    await flush();
+    expect(questionDeliveries).toHaveLength(2);
+    expect(f.question(1).turnId).toBe(f.c);
+    const answer = answerForQuestion(f.question(0));
+    await expect(
+      f.owner.answer(f.other.context, answer),
+    ).resolves.toMatchObject({ status: "refused" });
+    await f.owner.answer(f.context, answer);
+    await expect(first).resolves.toEqual(answer.result);
+    await flush();
+    expect(f.question(2).turnId).toBe(f.b);
+    await expect(f.owner.answer(f.context, answer)).resolves.toMatchObject({
+      status: "refused",
+    });
+    await f.owner.answer(f.context, answerForQuestion(f.question(2)));
+    await f.owner.answer(f.other.context, answerForQuestion(f.question(1)));
+    await Promise.all([next, other]);
+    await f.end();
+  });
+
+  it("先頭が閉じた時に次の作品の権限を確認できなければ表示しない", async () => {
+    const f = await heldTurns();
+    const first = f.ask(TURN_A);
+    const next = f.ask(f.b);
+    await flush();
+    f.revoke();
+    f.owner.cancel(f.context, { turnId: TURN_A });
+    await expect(first).rejects.toThrow(/STOPPED/);
+    await expect(next).rejects.toThrow(/authority revoked/);
+    expect(questionDeliveries).toHaveLength(1);
+    await f.end();
+  });
+
+  it("権限喪失の回答で同じ回の待ちも閉じ、別会話の回答を待たない", async () => {
+    const f = await heldTurns();
+    const first = f.ask(TURN_A);
+    const next = f.ask(f.b);
+    const closed = vi.fn();
+    void f.ask(TURN_A).catch(closed);
+    await flush();
+    await f.owner.answer(f.context, {
+      requestId: f.question(0).requestId,
+      refusal: "authority-revoked",
+    });
+    await expect(first).rejects.toThrow(/STOPPED/);
+    await flush();
+    expect(closed).toHaveBeenCalledOnce();
+    expect(f.question(1).turnId).toBe(f.b);
+    await f.owner.answer(f.context, answerForQuestion(f.question(1)));
+    await next;
+    await f.end();
+  });
+
+  it("表示直前の権限確認中に停止しても次の会話を待たせず、遅れた確認で再表示しない", async () => {
+    const f = await heldTurns();
+    const gate = deferred<void>();
+    f.hold(gate.promise);
+    const checking = f.ask(f.b);
+    const next = f.ask(TURN_A);
+    await flush();
+    expect(questionDeliveries).toHaveLength(0);
+    f.owner.cancel(f.context, { turnId: f.b });
+    await flush();
+    expect(questionDeliveries).toHaveLength(1);
+    expect(f.question(0).turnId).toBe(TURN_A);
+    await expect(checking).rejects.toThrow(/STOPPED/);
+    gate.resolve();
+    await flush();
+    expect(questionDeliveries).toHaveLength(1);
+    await f.owner.answer(f.context, answerForQuestion(f.question(0)));
+    await next;
+    await f.end();
+  });
+
+  it.each(["stop", "closed", "profile"])(
+    "表示中と待機中の要求を閉じる: %s",
+    async (reason) => {
+      const f = await heldTurns();
+      const first = f.ask(TURN_A);
+      const next = f.ask(f.b);
+      await flush();
+      if (reason === "closed") f.win.emit("closed");
+      else if (reason === "profile") await f.owner.quiesceForProfileEgress();
+      else {
+        f.owner.cancel(f.context, { turnId: f.b });
+        await expect(next).rejects.toThrow(/STOPPED/);
+        f.owner.cancel(f.context, { turnId: TURN_A });
+      }
+      await expect(first).rejects.toThrow(/STOPPED|ABORTED/);
+      await expect(next).rejects.toThrow(/STOPPED|ABORTED/);
+      await expect(
+        f.owner.answer(f.context, answerForQuestion(f.question(0))),
+      ).resolves.toMatchObject({ status: "refused" });
+      expect(questionDeliveries).toHaveLength(1);
+      await f.end();
+    },
+  );
+
   it("binds the question to its turn, tool call and window, then completes the start once", async () => {
     const { h, context, pending, start, question } =
       await startPendingUiQuestion();
@@ -8696,10 +8861,6 @@ describe("MP-5 main-owned question holds", () => {
   it("rejects answers from another sender or window, unknown IDs, mismatched IDs and late duplicates", async () => {
     const { h, context, pending, start, question } =
       await startPendingUiQuestion();
-    await expect(
-      h.owner.requestUiTool(TURN_A, "second-tool-call", "get_ui_state", {}),
-    ).rejects.toThrow("MASTRA_AGENT_TURN_QUESTION_ALREADY_PENDING");
-
     const strangerSender = h.newContext();
     await expect(
       h.owner.answer(
@@ -8781,7 +8942,8 @@ describe("MP-5 main-owned question holds", () => {
     ).resolves.toEqual({ status: "refused", reason: "no-pending" });
   });
 
-  it("allows only one same-window question when concurrent requests resume after authority checks", async () => {
+  it("同じ窓の並行要求を順番に表示し、表示するまで期限を消費しない", async () => {
+    vi.useFakeTimers();
     const authorityGate = deferred<void>();
     const requests: Promise<MastraAgentTurnUiToolResult>[] = [];
     const questionsReady = deferred<void>();
@@ -8809,9 +8971,8 @@ describe("MP-5 main-owned question holds", () => {
             {},
           ),
         );
-        void requests[1]!.catch(() => undefined);
         questionsReady.resolve();
-        await requests[0];
+        await Promise.all(requests);
       },
     });
     ownerRef.owner = h.owner;
@@ -8820,20 +8981,33 @@ describe("MP-5 main-owned question holds", () => {
     void start.catch(() => undefined);
     await questionsReady.promise;
     await flush();
-    expect(policyChecks).toBe(3);
-
+    expect(questionDeliveries).toHaveLength(0);
     authorityGate.resolve();
     await flush();
     expect(questionDeliveries).toHaveLength(1);
-    await expect(requests[1]).rejects.toThrow(
-      "MASTRA_AGENT_TURN_QUESTION_ALREADY_PENDING",
-    );
+    await vi.advanceTimersByTimeAsync(MASTRA_AGENT_TURN_UI_TOOL_TIMEOUT_MS - 1);
     const question =
       questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
     await expect(
       h.owner.answer(context, answerForQuestion(question)),
     ).resolves.toEqual({ status: "accepted", requestId: question.requestId });
-    await expect(requests[0]).resolves.toMatchObject({ name: "get_ui_state" });
+    await expect(requests[0]).resolves.toMatchObject({
+      toolCallId: "first-tool-call",
+    });
+    await flush();
+    expect(questionDeliveries).toHaveLength(2);
+    const second = questionDeliveries[1]![2] as MastraAgentTurnQuestionPayload;
+    expect(second.toolCallId).toBe("second-tool-call");
+    expect(second.deadlineAt - Date.now()).toBe(
+      MASTRA_AGENT_TURN_UI_TOOL_TIMEOUT_MS,
+    );
+    await vi.advanceTimersByTimeAsync(2);
+    await expect(
+      h.owner.answer(context, answerForQuestion(second)),
+    ).resolves.toMatchObject({ status: "accepted" });
+    await expect(requests[1]).resolves.toMatchObject({
+      toolCallId: "second-tool-call",
+    });
     await expect(start).resolves.toMatchObject({
       status: "completed",
       turnId: TURN_A,
@@ -11229,6 +11403,26 @@ describe("the session-plan link of a proposal (D9a, D50, D51)", () => {
       taskId: "task-1",
       outcome: "proposed",
     });
+  });
+
+  it("手順への紐付け中でも停止で表示待ちを閉じ、遅れて完了しても通知しない", async () => {
+    const gate = deferred<{ taskId: string }>();
+    const link = vi.fn(() => gate.promise);
+    const observed: { error?: unknown } = {};
+    const { h, context, started } = await startProposalTurn(
+      { stagingIdOf: agentAuthorityStagingIdFor, link, settle: vi.fn() },
+      observed,
+    );
+    await vi.waitFor(() => expect(link).toHaveBeenCalledOnce());
+    h.owner.cancel(context, { turnId: TURN_A });
+    await flush();
+    expect(observed.error).toMatchObject({ name: "MastraAgentLoopStopped" });
+    await started;
+    expect(h.owner.slotsInUse()).toBe(1);
+    gate.resolve({ taskId: "task" });
+    await flush();
+    expect(h.owner.slotsInUse()).toBe(0);
+    expect(questionDeliveries).toHaveLength(0);
   });
 
   it("sends no proposal and settles nothing when the link refuses (D9a, D50)", async () => {
