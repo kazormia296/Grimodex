@@ -20,6 +20,7 @@ import schemaContract from "@/db/generated/schema-contract.json";
 import protectedWriterPolicy from "../../policies/narrative/protected-writers.json";
 import {
   CHRONICLE_EVENT_DATE_REQUIRED,
+  defaultEventCreatePrecision,
   validEventCreateDates,
 } from "@/../electron/shared/chronicleEventDate";
 import { nextEventOrdinal } from "@/features/chronicle/chronicleTime";
@@ -10106,7 +10107,7 @@ export async function createBrowserMock(
     }
     const precision =
       payload.precision == null
-        ? "exact"
+        ? defaultEventCreatePrecision({ startTime, startGranularity })
         : browserCodexRequiredPayloadString(payload, "precision");
     const kind =
       payload.kind == null
@@ -10285,9 +10286,9 @@ export async function createBrowserMock(
             laneGroup,
             locationCodexId,
             startTime,
-            endTime,
+            endGranularity === "none" ? null : endTime,
             startMinute,
-            endMinute,
+            endGranularity === "none" ? null : endMinute,
             startGranularity,
             endGranularity,
             precision,

@@ -382,7 +382,14 @@ mod tests {
         assert_eq!(after["/endTime"], Value::Null);
         assert_eq!(after["/startGranularity"], "none");
         assert_eq!(after["/endGranularity"], "none");
-        assert_eq!(after["/precision"], "exact");
+        assert_eq!(after["/precision"], "unknown");
+
+        let explicit = assert_writer_matches_preview(
+            payload("explicit", json!({"startTime": null, "precision": "exact"})),
+            &[],
+            &[],
+        );
+        assert_eq!(explicit["/precision"], "exact");
     }
 
     #[test]
@@ -407,7 +414,7 @@ mod tests {
             payload(
                 "none",
                 json!({
-                    "endGranularity": "none", "revealSceneId": "",
+                    "endGranularity": "none", "endTime": 11, "endMinute": 121, "revealSceneId": "",
                 }),
             ),
             &[],
@@ -446,7 +453,7 @@ mod tests {
                 CHRONICLE_EVENT_DATE_REQUIRED,
             ),
             (
-                json!({"endGranularity": "none", "endTime": 11, "endMinute": 121}),
+                json!({"endGranularity": "none", "endMinute": 121}),
                 CHRONICLE_EVENT_DATE_REQUIRED,
             ),
             (json!({"endTime": 11}), "must not precede start timestamp"),

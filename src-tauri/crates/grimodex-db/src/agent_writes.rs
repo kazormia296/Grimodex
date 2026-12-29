@@ -1881,7 +1881,7 @@ fn event_create_request_hash(payload: &AgentEventCreatePayload) -> anyhow::Resul
     normalized.title = Some(normalized.title.unwrap_or_default());
     // Keep the original fingerprint for requests saved before append-on-create.
     normalized.ordinal = Some(normalized.ordinal.unwrap_or_else(|| "a0".to_string()));
-    normalized.precision = Some(normalized.precision.unwrap_or_else(|| "exact".to_string()));
+    normalized.precision = Some(event_create_precision(payload).to_owned());
     normalized.kind = Some(normalized.kind.unwrap_or_else(|| "generic".to_string()));
     normalized.start_granularity = Some(
         normalized
@@ -9392,14 +9392,20 @@ pub(crate) struct EventCreateDefaults {
     pub(crate) reveal_scene_id: Option<String>,
 }
 
+fn event_create_precision(payload: &AgentEventCreatePayload) -> &str {
+    let default = if payload.start_time.is_some() {
+        "exact"
+    } else {
+        "unknown"
+    };
+    payload.precision.as_deref().unwrap_or(default)
+}
+
 pub(crate) fn resolve_event_create_defaults(
     payload: &AgentEventCreatePayload,
 ) -> EventCreateDefaults {
     let title = payload.title.clone().unwrap_or_default();
-    let precision = payload
-        .precision
-        .clone()
-        .unwrap_or_else(|| "exact".to_string());
+    let precision = event_create_precision(payload).to_owned();
     let kind = payload
         .kind
         .clone()
@@ -22606,6 +22612,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn event_create_undated_keeps_unknown_when_adding_a_day() -> anyhow::Result<()> {
+        let db = test_db();
+        let project = insert_project(&db);
+        let mut input = empty_create(&project, "Undated");
+        input.start_time = None;
+        let created = agent_event_create_impl(&db, input.clone())?;
+        let id = created["entityId"].as_str().unwrap();
+        input.precision = Some("unknown".into());
+        assert_eq!(agent_event_create_impl(&db, input)?, created);
+
+        let mut edit = empty_update(&project, id);
+        edit.start_time = Some(0);
+        agent_event_update_impl(&db, edit)?;
+        let saved = db
+            .with_conn(|conn| load_current_chronicle_range(conn, &project, id))?
+            .unwrap();
+        assert_eq!(saved.start_time, Some(0));
+        assert_eq!(saved.precision, "unknown");
+        Ok(())
+    }
+
+    #[test]
     fn event_create_rejects_invalid_chronicle_dates_without_side_effects() {
         let db = test_db();
         let project_id = insert_project(&db);
@@ -22642,12 +22670,12 @@ pub(crate) mod tests {
 
         let mut explicitly_undated = empty_create(&project_id, "day with none");
         explicitly_undated.start_granularity = Some("none".into());
-        let mut hidden_end = empty_create(&project_id, "end day with none");
-        hidden_end.end_time = Some(11);
-        hidden_end.end_granularity = Some("none".into());
+        let mut end_minute_only = empty_create(&project_id, "end minute without day");
+        end_minute_only.end_minute = Some(11);
+        end_minute_only.end_granularity = Some("none".into());
         for (payload, expected) in [
             (
-                hidden_end,
+                end_minute_only,
                 grimodex_core::chronicle_time::CHRONICLE_EVENT_DATE_REQUIRED,
             ),
             (
@@ -22682,6 +22710,8 @@ pub(crate) mod tests {
         payload.start_time = Some(10);
         payload.start_minute = Some(18 * 60);
         payload.start_granularity = Some("day".to_string());
+        payload.end_time = Some(11);
+        payload.end_minute = Some(121);
         payload.end_granularity = Some("none".to_string());
 
         let created = agent_event_create_impl(&db, payload).expect("canonical create");

@@ -54,7 +54,7 @@ pub fn require_event_date(
     }
 }
 
-/// Check resolved create inputs before `none` normalization can erase a day or minute.
+/// A dated start allows an explicit `none` to discard an end day and its minute.
 /// The canonical range validator still checks time completeness, bounds and ordering.
 pub fn validate_event_create_dates(
     start_day: Option<i64>,
@@ -69,7 +69,7 @@ pub fn validate_event_create_dates(
         return Ok(());
     }
     require_event_date(start_day, start_granularity)?;
-    if !no_end && (end_day.is_none() || end_granularity == "none") {
+    if !no_end && end_day.is_none() {
         return Err(ChronicleDateRangeError::EventDateRequired);
     }
     Ok(())
@@ -301,9 +301,11 @@ mod tests {
         ] {
             assert!(validate_event_create_dates(day, minute, unit, None, None, "none").is_err());
             assert!(validate_event_create_dates(None, None, "none", day, minute, unit).is_err());
-            assert!(validate_event_create_dates(Some(0), None, "day", day, minute, unit).is_err());
         }
         assert!(validate_event_create_dates(None, None, "none", Some(0), None, "day").is_err());
+        assert!(validate_event_create_dates(Some(0), None, "day", Some(1), None, "none").is_ok());
+        assert!(validate_event_create_dates(Some(0), None, "day", None, Some(0), "none").is_err());
+        assert!(validate_event_create_dates(Some(0), None, "day", None, None, "day").is_err());
     }
 
     #[test]

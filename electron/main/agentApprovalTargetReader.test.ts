@@ -184,7 +184,13 @@ describe("event approval previews", () => {
         "effective",
         "model",
       );
-      const payload = { ...input, startTime: null, precision: "exact" };
+      const payload = { ...input, startTime: null, precision: "unknown" };
+      expect(approved).not.toEqual(
+        canonicalAgentToolInput("create_event", {
+          ...payload,
+          precision: "exact",
+        }),
+      );
       expect(approved).toEqual(
         canonicalAgentToolInput("create_event", payload),
       );
@@ -197,11 +203,20 @@ describe("event approval previews", () => {
           ...input,
           startTime: null,
           endTime: null,
-          precision: "exact",
+          precision: "unknown",
         }),
       });
     },
   );
+
+  it("keeps exact as the dated default for input matching", () => {
+    expect(canonicalAgentToolInput("create_event", { startTime: 0 })).toEqual(
+      canonicalAgentToolInput("create_event", {
+        startTime: 0,
+        precision: "exact",
+      }),
+    );
+  });
 
   it("sends create defaults and update and participant patches, adding basis only for participants", async () => {
     const { readDb, statements } = makeDb();

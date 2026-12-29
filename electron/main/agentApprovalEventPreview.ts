@@ -1,4 +1,7 @@
-import { validEventCreateDates } from "../shared/chronicleEventDate.js";
+import {
+  defaultEventCreatePrecision,
+  validEventCreateDates,
+} from "../shared/chronicleEventDate.js";
 import { MAIN_READ_CALLER_TIMEOUT_MS } from "../shared/ipcCallerTimeouts.js";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import type { AgentApprovalCardFacts } from "./agentApprovalCard.js";
@@ -125,7 +128,7 @@ function previewRequest(
         primaryCodexId: null,
         locationCodexId: null,
         startTime: null,
-        precision: "exact",
+        precision: defaultEventCreatePrecision(patch),
         endTime: null,
         startMinute: null,
         endMinute: null,

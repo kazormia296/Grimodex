@@ -6572,7 +6572,7 @@ pub(crate) mod tests {
                 grimodex_core::chronicle_time::CHRONICLE_EVENT_DATE_REQUIRED,
             ),
             (
-                chronicle_create_input("hidden end", Some(0), None, "day", Some(1), None, "none"),
+                chronicle_create_input("end minute", Some(0), None, "day", None, Some(1), "none"),
                 grimodex_core::chronicle_time::CHRONICLE_EVENT_DATE_REQUIRED,
             ),
             (
@@ -6625,8 +6625,8 @@ pub(crate) mod tests {
                 Some(10),
                 Some(18 * 60),
                 "day",
-                None,
-                None,
+                Some(11),
+                Some(121),
                 "none",
             ),
         )

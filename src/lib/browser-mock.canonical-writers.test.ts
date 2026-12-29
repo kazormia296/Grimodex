@@ -755,6 +755,35 @@ describe("Browser Mock canonical Tree and Codex writers", () => {
     ).toEqual([{ author_reveal_scene_id: "scene" }]);
   });
 
+  it("discards the end day and minute when creating a point event", async () => {
+    await mock.invoke("agent_event_create", {
+      payload: {
+        projectId: "default-project",
+        sessionId: "event-date-create-session",
+        requestId: "event-date-create-point",
+        title: "Point",
+        startTime: 1,
+        endTime: 2,
+        endMinute: 121,
+        endGranularity: "none",
+      },
+    });
+    expect(
+      await rows(
+        mock,
+        "SELECT start_time, end_time, end_minute, end_granularity, precision FROM events WHERE title = 'Point'",
+      ),
+    ).toEqual([
+      {
+        start_time: 1,
+        end_time: null,
+        end_minute: null,
+        end_granularity: "none",
+        precision: "exact",
+      },
+    ]);
+  });
+
   it("allows undated Chronicle creates but rejects inconsistent dates and date clearing", async () => {
     const create = {
       projectId: "default-project",
@@ -771,7 +800,8 @@ describe("Browser Mock canonical Tree and Codex writers", () => {
       { endGranularity: "day" },
       { startMinute: 0, startGranularity: "none" },
       { endMinute: 0 },
-      { startTime: 1, endTime: 2, endGranularity: "none" },
+      { startTime: 1, endMinute: 0, endGranularity: "none" },
+      { endTime: 2, endGranularity: "none" },
     ].entries()) {
       await expect(
         mock.invoke("agent_event_create", {
@@ -782,7 +812,7 @@ describe("Browser Mock canonical Tree and Codex writers", () => {
     expect(
       await rows(
         mock,
-        "SELECT start_time, start_granularity, end_time, end_granularity FROM events WHERE title = 'Undated'",
+        "SELECT start_time, start_granularity, end_time, end_granularity, precision FROM events WHERE title = 'Undated'",
       ),
     ).toEqual([
       {
@@ -790,6 +820,7 @@ describe("Browser Mock canonical Tree and Codex writers", () => {
         start_granularity: "none",
         end_time: null,
         end_granularity: "none",
+        precision: "unknown",
       },
     ]);
 

@@ -105,12 +105,19 @@ describe("createEventTool", () => {
         expect.objectContaining({
           startTime: null,
           endTime: null,
-          precision: "exact",
+          precision: "unknown",
           ...fields,
         }),
       );
     },
   );
+
+  it("日付なしでも明示した確度を変えない", async () => {
+    await createEventTool({ title: "未定", precision: "exact" }, "create");
+    expect(m.agentCreateEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ precision: "exact" }),
+    );
+  });
 
   it.each([
     [

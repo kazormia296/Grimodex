@@ -188,7 +188,7 @@ export async function createEventTool(
   }
   const precision =
     params.startTime == null && params.precision === undefined
-      ? "exact"
+      ? "unknown"
       : coercePrecision(params.precision);
   if (!precision) {
     return fail(
