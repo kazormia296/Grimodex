@@ -1,5 +1,6 @@
 import { SHOW_PAGE } from "@/../electron/shared/chatPageTool";
-import { buildPageSummary, lastPage } from "../page/buildPageSummary";
+import { buildPageSummary } from "../page/buildPageSummary";
+import { storedPageCall } from "../page/pageMessageText";
 import { parseStoredChatFigure } from "@/../electron/shared/chatFigure";
 import { SHOW_FIGURE } from "@/../electron/shared/chatFigureTool";
 import {
@@ -12,19 +13,25 @@ import { listCodexContextMetadata } from "@/features/codex/api";
 import { createEntryExclusionWatch } from "@/features/codex/context/codexExclusionCheck";
 import { isNoteHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
 import { fetchProjectContext } from "@/features/project/contextAtoms";
-import { listNodes } from "@/features/tree/api";
+import { listAllNodes } from "@/features/tree/api";
 import { isCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { listFigureExclusions } from "../agent/chatFigureTools";
 import { useChatStore } from "../chatStore";
 import { parseChatMessageMetadata } from "../chatTypes";
 import { buildFigureSummary } from "./buildFigureSummary";
 
-function lastFigure(metadata: readonly string[]) {
+function lastDisplay({
+  metadata,
+  revise,
+}: ReturnType<typeof captureFigureHistory>) {
   for (let i = metadata.length - 1; i >= 0; i--) {
     const calls = parseChatMessageMetadata(metadata[i]).tool_calls;
     if (!Array.isArray(calls)) continue;
     for (let j = calls.length - 1; j >= 0; j--) {
       const call = calls[j];
+      const page = storedPageCall(call);
+      if (page !== undefined)
+        return { page, revise: revise?.row === i && revise.index === j };
       if (
         call &&
         typeof call === "object" &&
@@ -32,7 +39,7 @@ function lastFigure(metadata: readonly string[]) {
         call.name === SHOW_FIGURE &&
         "figure" in call
       )
-        return parseStoredChatFigure(call.figure);
+        return { figure: parseStoredChatFigure(call.figure) };
     }
   }
   return null;
@@ -70,13 +77,15 @@ export async function prepareFigureAttachment(
   const tools = useChatStore.getState().sessionAgentToolsSnapshot;
   const allowed = (tool: string) =>
     history || !tools || tools.some(({ name }) => name === tool);
-  const source = history ?? captureFigureHistory(sessionId, input.messages);
-  const figure =
-    figureAvailable && allowed(SHOW_FIGURE)
-      ? lastFigure(source.metadata)
-      : null;
-  const page = pageAvailable && allowed(SHOW_PAGE) ? lastPage(source) : null;
+  // 使える道具で絞る前に最後の表示を決め、添付できなくても遡らない。
+  const display = lastDisplay(
+    history ?? captureFigureHistory(sessionId, input.messages),
+  );
+  if (!display) return;
+  const { figure, page } = display;
   if (!figure && !page) return;
+  if (figure && (!figureAvailable || !allowed(SHOW_FIGURE))) return;
+  if (page && (!pageAvailable || !allowed(SHOW_PAGE))) return;
 
   const rows = await listCodexContextMetadata(projectId);
   const entryIds = new Set(rows.map(({ id }) => id));
@@ -94,9 +103,22 @@ export async function prepareFigureAttachment(
     input.figureResumeAnchor?.checkLatest,
   );
   if (!isCurrent()) return;
-  const nodes = (await listNodes(projectId)).filter(
-    (node) => node.projectId === projectId,
-  );
+  const readScope = async () =>
+    (await listAllNodes(projectId))
+      .filter(
+        (node) =>
+          node.projectId === projectId &&
+          (isNoteHiddenFromAi(node) || node.nodeType === "scene"),
+      )
+      .map(({ id, nodeType, title, aliases, contextMode, archivedAt }) => ({
+        id,
+        nodeType,
+        title,
+        aliases,
+        contextMode,
+        archivedAt,
+      }));
+  const nodes = await readScope();
   const names: string[] = [];
   function addNames(name: string, aliases: string | null) {
     names.push(name);
@@ -111,7 +133,12 @@ export async function prepareFigureAttachment(
     return true;
   }
   for (const node of nodes) {
-    if (!isNoteHiddenFromAi(node)) continue;
+    if (
+      node.nodeType === "scene" &&
+      node.archivedAt === null &&
+      node.contextMode === null
+    )
+      continue;
     excluded.add(node.id);
     if (!addNames(node.title, node.aliases ?? null)) return;
   }
@@ -122,16 +149,31 @@ export async function prepareFigureAttachment(
   const project = await fetchProjectContext(projectId);
   if (!project) return;
   const lang = project.language === "en" ? "en" : "ja";
-  const diagram =
-    figure && buildFigureSummary(figure, { ids: excluded, names }, lang);
-  const document =
-    page &&
-    buildPageSummary(page, !!source.revise, nodes, rows, excluded, names, lang);
-  const summary = [diagram, document].filter(Boolean).join("\n\n");
+  const summary = figure
+    ? buildFigureSummary(figure, { ids: excluded, names }, lang)
+    : page &&
+      buildPageSummary(
+        page,
+        display.revise,
+        nodes,
+        rows,
+        excluded,
+        names,
+        lang,
+      );
   if (!summary) return;
   return {
     summary,
     lang,
-    canInsert: () => isCurrent() && !watch.changed() && !watch.unsettled(),
+    canInsert: async () => {
+      if (!isCurrent()) return false;
+      const latest = await readScope();
+      return (
+        isCurrent() &&
+        !watch.changed() &&
+        !watch.unsettled() &&
+        JSON.stringify(latest) === JSON.stringify(nodes)
+      );
+    },
   } as const;
 }

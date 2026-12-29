@@ -39,6 +39,12 @@ export function ChatPageFrame({ page, message, index }: Props) {
   const { t } = useTranslation();
   const frame = useRef<HTMLIFrameElement>(null);
   const [url, setUrl] = useState("");
+  const [canOpen, setCanOpen] = useState(false);
+  useLayoutEffect(() => {
+    if (!url) return;
+    const timer = window.setTimeout(() => setCanOpen(true), 500);
+    return () => window.clearTimeout(timer);
+  }, [url]);
   const [revision] = useState(getProjectRevision);
   const [counts] = useState(
     () => declines.get(message) ?? new Map<number, number>(),
@@ -100,7 +106,14 @@ export function ChatPageFrame({ page, message, index }: Props) {
   }, [page, counts, index, revision]);
 
   function decide(open: boolean) {
-    if (!url || !frame.current || confirming !== frame.current) return;
+    if (
+      !url ||
+      !frame.current ||
+      confirming !== frame.current ||
+      (open && !canOpen)
+    )
+      return;
+    setCanOpen(false);
     confirming = null;
     counts.set(index, open ? 0 : (counts.get(index) ?? 0) + 1);
     setUrl("");
@@ -146,7 +159,11 @@ export function ChatPageFrame({ page, message, index }: Props) {
             <button type="button" onClick={() => decide(false)}>
               {t("chatPage.cancel")}
             </button>
-            <button type="button" onClick={() => decide(true)}>
+            <button
+              type="button"
+              disabled={!canOpen}
+              onClick={() => decide(true)}
+            >
               {t("chatPage.open")}
             </button>
           </DialogFooter>

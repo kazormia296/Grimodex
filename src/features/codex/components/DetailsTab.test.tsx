@@ -56,6 +56,7 @@ import {
   discardDetachedDrafts,
 } from "@/hooks/detachedDrafts";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { notifyOpenDocuments } from "@/features/concurrency/externalWriteFeed";
 import {
   announcePersistedBinding,
   registerPersistedBindingHandler,
@@ -665,6 +666,68 @@ describe("DetailsTab Phase preview", () => {
     vi.restoreAllMocks();
     setCurrentWorkspaceIdentity(null);
   });
+
+  it.each(["編集中の表示", "プレビュー", "継承元", "改名の波及"])(
+    "%s の段階は外部更新で再読し、閉じた後は通知先から外れる",
+    async (mode) => {
+      const rename = mode === "改名の波及";
+      if (mode === "プレビュー")
+        useCodexStore.setState({
+          previewPhaseByEntry: { [entry.id]: phase.id },
+        });
+      if (mode === "継承元" || rename) {
+        phaseState.phasesByEntry["entry-1"] = [
+          { ...phase, id: "earlier" },
+          { ...phase, summaryOverride: null, contentOverride: null },
+        ];
+      }
+      const view = render(
+        <DetailsTab
+          entry={entry}
+          draftContextModeRef={{ current: entry.contextMode }}
+          summary={entry.summary ?? ""}
+          onSummaryChange={vi.fn()}
+          onContentChange={vi.fn()}
+        />,
+      );
+      const notify = () =>
+        notifyOpenDocuments(
+          {
+            id: 1,
+            sequence: 1,
+            timestamp: 1,
+            eventUid: "phase-change",
+            projectId: entry.projectId,
+            sessionId: "other",
+            domain: "codex",
+            opType: rename ? "codex.renamePropagate" : "phase.update",
+            entityType: rename ? "codex_entry" : "phase",
+            entityId: rename
+              ? entry.id
+              : mode === "継承元"
+                ? "earlier"
+                : phase.id,
+            sceneId: null,
+            payload: "{}",
+            prevHash: "0",
+            hash: "1",
+          },
+          false,
+          () => true,
+        );
+      phaseState.loadPhasesForEntry.mockClear();
+      await act(async () => {
+        notify();
+      });
+      expect(phaseState.loadPhasesForEntry).toHaveBeenCalledExactlyOnceWith(
+        entry.id,
+      );
+      view.unmount();
+      useExternalWriteStore.getState().clear();
+      notify();
+      expect(useExternalWriteStore.getState().reloadNonce).toEqual({});
+    },
+  );
 
   it("概要を生成するときは表示した項目の名前・本文・持ち主を一緒に渡す", async () => {
     setCurrentWorkspaceIdentity(workspace);

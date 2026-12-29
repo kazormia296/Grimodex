@@ -118,6 +118,8 @@
     ],
     "testFiles": [
       "electron/main/ipc.test.ts",
+      "electron/main/authorOrders.pipeline.spec.ts",
+      "src-tauri/crates/grimodex-db/src/author_orders_tests.rs",
       "electron/native/grimodex-node/test/agent-writes.test.mjs",
       "electron/native/grimodex-node/test/foreshadow.test.mjs",
       "src/features/concurrency/externalWriteFeed.test.ts",
@@ -3574,6 +3576,40 @@
       "scope": "project",
       "requiredIdentities": ["projectId","requestId","sessionId","transactionId"],
       "canonical": {"origin":"renderer","opType":"codex.mutate"}
+    },
+    {
+      "id": "chronicle.author-order.create.renderer",
+      "authorityRoute": "human-direct",
+      "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],
+      "feedPolicy": "required",
+      "coverageStatus": "verified",
+      "reason": "A human registers a directed order after checking both endpoint versions in the project.",
+      "implementation": {"module":"src-tauri/crates/grimodex-db/src/domain_writes.rs","symbol":"create"},
+      "routes": [
+        {"surface":"electron-ipc","name":"narrative_author_order_create","module":"electron/shared/ipcContract.ts"},
+        {"surface":"napi","name":"narrative_author_order_create","module":"electron/native/grimodex-node/src/lib.rs"}
+      ],
+      "writerIds": ["narrative.authority"],
+      "scope": "project",
+      "requiredIdentities": ["projectId","requestId","sessionId","eventUid","transactionId"],
+      "canonical": {"origin":"renderer","opType":"author-order.create"}
+    },
+    {
+      "id": "chronicle.author-order.cancel.renderer",
+      "authorityRoute": "human-direct",
+      "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],
+      "feedPolicy": "required",
+      "coverageStatus": "verified",
+      "reason": "A human removes the seen project order and records its deletion in the same transaction.",
+      "implementation": {"module":"src-tauri/crates/grimodex-db/src/domain_writes.rs","symbol":"cancel"},
+      "routes": [
+        {"surface":"electron-ipc","name":"narrative_author_order_cancel","module":"electron/shared/ipcContract.ts"},
+        {"surface":"napi","name":"narrative_author_order_cancel","module":"electron/native/grimodex-node/src/lib.rs"}
+      ],
+      "writerIds": ["narrative.authority"],
+      "scope": "project",
+      "requiredIdentities": ["projectId","requestId","sessionId","eventUid","transactionId"],
+      "canonical": {"origin":"renderer","opType":"author-order.cancel"}
     },
     {
       "id": "chronicle.event.create.renderer",

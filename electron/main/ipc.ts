@@ -231,6 +231,8 @@ const RENDERER_CHRONICLE_COMMANDS = new Set([
 ]);
 
 const HUMAN_ONLY_CANONICAL_WRITER_COMMANDS = new Set([
+  "narrative_author_order_create",
+  "narrative_author_order_cancel",
   // 構造の健全性の判断（保留・確認済み・却下・再開）。人の操作の経路だけを通す。
   "narrative_structure_health_decide",
   "narrative_extraction_discard_unreadable_d4_proposal",
@@ -2747,7 +2749,8 @@ export function registerIpcRouter(
                       )
                     : cmd === "send_chat_message_stream"
                       ? streamShotOf(backend)
-                      : cmd === "send_agent_message" ||
+                      : cmd === "send_inline_ai_stream" ||
+                          cmd === "send_agent_message" ||
                           cmd === "abort_chat_stream"
                         ? singleShotAgentOf(
                             sceneWrite ? sceneWrite.wrap(backend) : backend,

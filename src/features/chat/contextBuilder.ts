@@ -1,5 +1,6 @@
 import type { Tiktoken } from "tiktoken/lite/init";
 import { CHAT_PAGES_OPEN } from "@/../electron/shared/chatPageAvailability";
+import { PAGE_INSTRUCTION } from "@/../electron/shared/chatPageTool";
 import { CHAT_FIGURES_OPEN } from "@/../electron/shared/chatFigureAvailability";
 import i18next from "@/lib/i18n";
 import type { TreeNodeData } from "@/features/tree/treeStore";
@@ -1130,10 +1131,9 @@ function buildSystemPromptWithActiveTokenMode(
   if (CHAT_FIGURES_OPEN && input.agentMode && input.showFigureAvailable)
     baseText += `\n\n${s.figureInstruction}`;
   if (CHAT_PAGES_OPEN && input.agentMode && input.showPageAvailable)
-    baseText += `\n\n${s.pageInstruction}`;
+    baseText += `\n\n${PAGE_INSTRUCTION[input.lang === "en" ? "en" : "ja"]}`;
   let fixedPolicyText = "";
-  // Author/project instructions live outside <project_info> as policy, not data.
-  // Trim them separately so large project settings still fit the window.
+  // 作者の指示は資料の <project_info> と分けて、独立した枠で長さを調整する。
   const authorPolicyLines: string[] = [];
   if (input.project?.styleGuide?.trim()) {
     authorPolicyLines.push(

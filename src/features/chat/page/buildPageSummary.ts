@@ -1,33 +1,41 @@
 import type { ChatPage } from "@/../electron/shared/chatPage";
-import { storedPageCall } from "./pageMessageText";
-import type { captureFigureHistory } from "@/application/chat/chatContextPreparation";
 import type { TreeNodeLite } from "@/features/tree/api";
-import { parseChatMessageMetadata } from "../chatTypes";
 import { comparisonKey, compactKey } from "../figure/buildFigureSummary";
 
-export function lastPage({
-  metadata,
-  revise,
-}: ReturnType<typeof captureFigureHistory>) {
-  for (let row = revise?.row ?? metadata.length - 1; row >= 0; row--) {
-    const calls = parseChatMessageMetadata(metadata[row]).tool_calls;
-    if (Array.isArray(calls)) {
-      if (revise) return storedPageCall(calls[revise.index]);
-      for (let i = calls.length - 1; i >= 0; i--) {
-        const page = storedPageCall(calls[i]);
-        if (page !== undefined) return page;
+function decodeCss(text: string) {
+  return text.replace(
+    /\\(?:([\da-f]{1,6})(?:\r\n|[ \t\r\n\f])?|\r\n|([\s\S])|$)/giu,
+    (escape, hex, char) => {
+      if (hex) {
+        const point = parseInt(hex, 16);
+        if (!point || (point >= 0xd800 && point <= 0xdfff))
+          throw new URIError();
+        return String.fromCodePoint(point);
       }
-    }
-    if (revise) break;
-  }
-  return null;
+      if (escape === "\\") throw new URIError();
+      return !char || /[\r\n\f]/.test(char) ? "" : char;
+    },
+  );
 }
 
-function decodedPageTexts(html: string): string[] {
+function decodeDataUri(uri: string) {
+  const comma = uri.indexOf(",");
+  if (comma < 0) throw new URIError();
+  const header = uri.slice(5, comma).replace(/[ \t\r\n]/g, "");
+  const charset = /;charset=([^;]+)/i.exec(header)?.[1];
+  if (charset && !/^(utf-?8|us-ascii)$/i.test(charset)) throw new URIError();
+  const body = decodeURIComponent(uri.slice(comma + 1));
+  if (!/;base64$/i.test(header)) return body;
+  return new TextDecoder("utf-8", { fatal: true }).decode(
+    Uint8Array.from(atob(body), (char) => char.charCodeAt(0)),
+  );
+}
+
+function decodedPageTexts(html: string, embedded = false): string[] {
   const doc = new DOMParser().parseFromString(html, "text/html");
   const select = (selector: string) =>
     Document.prototype.querySelectorAll.call(doc, selector);
-  const texts: string[] = [];
+  const texts = [html];
   const fragments: DocumentFragment[] = [];
   function collect(elements: NodeListOf<Element>) {
     for (const node of elements) {
@@ -45,13 +53,43 @@ function decodedPageTexts(html: string): string[] {
       Element.prototype.remove.call(node);
     texts.push(root.textContent ?? "");
   }
-  return texts;
+  // コメントや style は DOM の textContent だけでは文字参照が残る。
+  const box = doc.createElement("textarea");
+  const decoded = new Set(texts);
+  for (const text of texts) {
+    if (text.includes("&")) {
+      box.innerHTML = text.replaceAll("<", "&lt;");
+      if (box.textContent.includes("\uFFFD")) throw new URIError();
+      decoded.add(box.textContent);
+    }
+  }
+  const uris = new Set<string>();
+  for (const text of [...decoded]) {
+    const css = decodeCss(text);
+    decoded.add(css);
+    // 引用符内の括弧や反対側の引用符は URI の一部。
+    const urls =
+      /"\s*(data:[^"]*)"|'\s*(data:[^']*)'|url\(\s*(data:[^)]*)\)|(\bdata:[^"'<>]*)/gi;
+    for (const match of css.replace(/[\t\r\n]/g, "").matchAll(urls)) {
+      uris.add(match[1] ?? match[2] ?? match[3] ?? match[4]);
+    }
+  }
+  // 入れ子や大量の埋め込みは、照合処理を広げず全文を見送る。
+  if (uris.size > 64 || (embedded && uris.size)) throw new URIError();
+  for (const uri of uris) {
+    for (const text of decodedPageTexts(decodeDataUri(uri), true))
+      decoded.add(text);
+  }
+  return [...decoded];
 }
 
 export function buildPageSummary(
   page: ChatPage,
   revise: boolean,
-  nodes: readonly TreeNodeLite[],
+  nodes: readonly Pick<
+    TreeNodeLite,
+    "nodeType" | "id" | "title" | "archivedAt" | "contextMode"
+  >[],
   entries: readonly { id: string; name: string }[],
   excluded: ReadonlySet<string>,
   names: readonly string[],

@@ -2024,14 +2024,13 @@ async function prepareWithFigure(
     return prepareBase(input, captured);
   }
   try {
-    const candidate = attachment.canInsert()
-      ? insertRelationPathBlock(
-          prepared,
-          attachment.block,
-          attachment.tokens,
-          attachment.lang,
-        )
-      : prepared;
+    if (!(await attachment.canInsert())) return prepareBase(input, captured);
+    const candidate = insertRelationPathBlock(
+      prepared,
+      attachment.block,
+      attachment.tokens,
+      attachment.lang,
+    );
     if (figureFits(candidate, input, !!captured.input.figureHistory))
       return candidate;
   } catch {

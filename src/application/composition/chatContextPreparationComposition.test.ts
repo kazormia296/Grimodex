@@ -80,6 +80,7 @@ const m = vi.hoisted(() => ({
   closed: vi.fn(),
   treeNode: vi.fn(),
   listNodes: vi.fn(),
+  listAllNodes: vi.fn(),
   sceneContent: vi.fn(),
   scenesFull: vi.fn(),
   entries: vi.fn(),
@@ -149,6 +150,7 @@ vi.mock("@/features/tree/api", async (original) => ({
   ...(await original()),
   getNode: m.treeNode,
   listNodes: m.listNodes,
+  listAllNodes: m.listAllNodes,
   loadSceneContent: m.sceneContent,
   loadSceneContents: async () => new Map(),
   loadScenesFull: m.scenesFull,
@@ -776,6 +778,7 @@ describe("最初の送信に採択された Codex の露出", () => {
       m.figures = true;
       m.session = "session";
       m.tools = null;
+      m.listAllNodes.mockReset().mockImplementation(m.listNodes);
       m.latest.mockReset().mockResolvedValue(new Set());
       m.closed
         .mockReset()
@@ -902,6 +905,9 @@ describe("最初の送信に採択された Codex の露出", () => {
           showFigureAvailable: true,
           messages: [document, diagram],
         });
+        expect(
+          (await prepare({ ...pageSend, messages: [document] })).prompt,
+        ).not.toContain(pageHeading);
         for (const text of [result.prompt, result.volatileTail]) {
           expect(text).toContain(heading);
           expect(text).not.toContain(pageHeading);
@@ -932,9 +938,84 @@ describe("最初の送信に採択された Codex の露出", () => {
           ],
         });
         expect(result.prompt).toContain(`${heading}\n題: ${note.id}`);
-        expect(result.prompt).toContain(`${pageHeading}\n題: ${note.title}`);
+        expect(result.prompt).not.toContain(pageHeading);
+        const reverse = await prepare({
+          ...pageSend,
+          showFigureAvailable: true,
+          messages: [
+            row(figure),
+            pageRow({ ...page, refs: [], title: note.title }),
+          ],
+        });
+        expect(reverse.prompt).not.toContain(heading);
+        expect(reverse.prompt).toContain(`${pageHeading}\n題: ${note.title}`);
       },
     );
+    it("同じ返事なら最後の表示だけを選び、利用不可・不正でも前の表示に戻らない", async () => {
+      m.pages = true;
+      const diagram = { name: "show_figure", figure };
+      const document = { name: "show_page", page: { ...page, refs: [] } };
+      const mixed = (...calls: unknown[]) => ({
+        ...row(),
+        metadata: JSON.stringify({ tool_calls: calls }),
+      });
+      const input = { ...pageSend, showFigureAvailable: true };
+      for (const [first, last, expected, absent] of [
+        [diagram, document, pageHeading, heading],
+        [document, diagram, heading, pageHeading],
+      ] as const) {
+        const messages = [mixed(first, last)];
+        const result = await prepare({ ...input, messages });
+        for (const text of [result.prompt, result.volatileTail]) {
+          expect(text).toContain(expected);
+          expect(text).not.toContain(absent);
+        }
+        m.tools = [{ name: first.name }];
+        const unavailable = await prepare({ ...input, messages });
+        expect(unavailable.prompt).not.toContain(expected);
+        expect(unavailable.prompt).not.toContain(absent);
+        m.tools = null;
+      }
+      const invalid = await prepare({
+        ...input,
+        messages: [mixed(diagram, { name: "show_page", page: {} })],
+      });
+      expect(invalid.prompt).not.toContain(heading);
+    });
+    it("しまった場面の題はページと図から除く", async () => {
+      m.pages = true;
+      const title = "しまった場面";
+      m.listAllNodes.mockResolvedValue([
+        { ...scene, title, archivedAt: "2026-12-01" },
+      ]);
+      const result = await prepare({
+        ...pageSend,
+        messages: [pageRow({ ...page, refs: [], title })],
+      });
+      expect(result.prompt).not.toContain(pageHeading);
+      const diagram = await prepare({
+        ...send,
+        messages: [row({ ...figure, title })],
+      });
+      expect(diagram.prompt).not.toContain(title);
+    });
+    it("準備中にノートが除外されたら、差し込みを取りやめる", async () => {
+      m.pages = true;
+      m.listAllNodes
+        .mockResolvedValueOnce([{ ...note, contextMode: null }])
+        .mockResolvedValue([note]);
+      const target = pageRow({
+        ...page,
+        refs: [],
+        html: `<b>${note.title}</b>`,
+      });
+      const result = await prepare(
+        pageSend,
+        captureFigureHistory("session", [target], () => 0),
+      );
+      expect(result.prompt).not.toContain(pageHeading);
+      expect(result.volatileTail ?? "").not.toContain(note.title);
+    });
     it("ページの旗・道具・経路を確認し、通常は最後の要約だけを付ける", async () => {
       m.figures = false;
       m.listNodes.mockResolvedValue([
@@ -986,16 +1067,53 @@ describe("最初の送信に採択された Codex の露出", () => {
       const target = pageRow({ ...page, html });
       const history = captureFigureHistory(
         "session",
-        [target, pageRow({ ...page, title: "別の題" })],
+        [pageRow({ ...page, title: "別の題" }), row(figure), target],
         (msg) => (msg === target ? 0 : undefined),
       );
-      const result = await prepare(pageSend, history);
+      const result = await prepare(
+        { ...pageSend, showFigureAvailable: true },
+        history,
+      );
+      expect(result.prompt).not.toContain(heading);
       expect(result.prompt).toContain(`直すページのHTML:\n${html}`);
       expect(result.prompt).not.toContain("別の題");
       expect(result.volatileTail).toContain(html);
       expect((await prepare(pageSend)).prompt).not.toContain(page.html);
     });
-    it("直すページを解析できなくても図は添える", async () => {
+    it("除外に当たらない埋め込みと CSS は元の HTML のまま渡す", async () => {
+      m.pages = true;
+      const svg = "<svg><text>航路</text></svg>";
+      const html = `<img src="data:image/svg+xml,${encodeURIComponent(svg)}"><img src="data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}"><style>p{content:"\\6d77 "}</style><!-- &#x6d77; -->`;
+      const target = pageRow({ ...page, html, refs: [] });
+      const result = await prepare(
+        pageSend,
+        captureFigureHistory("session", [target], () => 0),
+      );
+      expect(result.prompt).toContain(html);
+    });
+    it("直す操作も最新の表示だけを選び、別のページの全文は送らない", async () => {
+      m.pages = true;
+      const target = pageRow({ ...page, refs: [] });
+      for (const latest of [
+        row(figure),
+        pageRow({ ...page, refs: [], title: "別の題" }),
+      ]) {
+        const history = captureFigureHistory(
+          "session",
+          [target, latest],
+          (msg) => (msg === target ? 0 : undefined),
+        );
+        const result = await prepare(
+          { ...pageSend, showFigureAvailable: true },
+          history,
+        );
+        expect(result.prompt).not.toContain(page.html);
+        expect(result.prompt).toContain(
+          latest.metadata.includes("show_figure") ? heading : "題: 別の題",
+        );
+      }
+    });
+    it("直すページを解析できなければ以前の図も添えない", async () => {
       m.pages = true;
       const target = pageRow({ ...page, refs: [] });
       const history = captureFigureHistory(
@@ -1012,7 +1130,7 @@ describe("最初の送信に採択された Codex の露出", () => {
           { ...pageSend, showFigureAvailable: true },
           history,
         );
-        expect(result.prompt).toContain(heading);
+        expect(result.prompt).not.toContain(heading);
         expect(result.prompt).not.toContain(pageHeading);
       } finally {
         parser.mockRestore();
@@ -1022,6 +1140,32 @@ describe("最初の送信に採択された Codex の露出", () => {
       { title: "秘密の船長" },
       { summary: "白い 船長" },
       { html: "<b>closed-id</b>" },
+      {
+        html: `<img src="data:image/svg+xml,${encodeURIComponent("<svg><text>秘密の船長</text></svg>")}">`,
+      },
+      {
+        html: `<img src="data:image/svg+xml;base64,${Buffer.from("<svg><text>北の&#x5cac;</text></svg>").toString("base64")}">`,
+      },
+      {
+        html: `<style>p{background:url('data:text/plain,closed%2Did')}</style>`,
+      },
+      {
+        html: String.raw`<style>p::after{content:"\79d8 \5bc6 の船長"}</style>`,
+      },
+      { html: String.raw`<p style="--x:cl\osed-id">海</p>` },
+      { html: "<!-- 白い船&#x9577; -->" },
+      { html: "<!-- note&#45;private -->" },
+      { html: '<img src="data:image/svg+xml;base64,!!!">' },
+      { html: '<img src="data:text/plain,%FF">' },
+      { html: '<img src="data:text/plain,x)closed%2Did">' },
+      { html: "<img src=data:text/plain,x)closed%2Did>" },
+      { html: "<!-- &#x110000; -->" },
+      { html: '<img src="data:text/plain; base64,Y2xvc2VkLWlk">' },
+      {
+        html: `<style>p{background:url('data:text/plain,x)closed%2Did')}</style>`,
+      },
+      { html: '<img src="data:text/plain,x\'closed%2Did">' },
+      { html: String.raw`<style>p{content:"\110000"}</style>` },
       { html: `<p>${note.title}</p>` },
       { html: `<p>${note.id}</p>` },
       { html: "<p>秘密の<b>船</b>長</p>" },
@@ -1066,6 +1210,12 @@ describe("最初の送信に採択された Codex の露出", () => {
     it("旗が閉じていれば図の有無で送信内容が1バイトも変わらない", async () => {
       m.figures = false;
       const result = await prepare(send);
+      const withPage = await prepare({
+        ...pageSend,
+        messages: [...send.messages.slice(0, -1), pageRow(page)],
+      });
+      expect(withPage).toEqual(result);
+      expect(m.listAllNodes).not.toHaveBeenCalled();
       const { prompt, cacheSegments, volatileTail } = result;
       expect(
         createHash("sha256")

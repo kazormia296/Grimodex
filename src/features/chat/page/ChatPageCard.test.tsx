@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -81,6 +82,7 @@ function mount() {
 afterEach(() => {
   m.pages = false;
   cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.clearAllMocks();
 });
@@ -122,6 +124,7 @@ it("自分の枠にだけ渡し、合図の参照を作品で引き直す", asyn
   expect(m.codex).toHaveBeenCalledWith("c");
 });
 it("リンクの確認は一つずつ、連続して二度断ると止める", () => {
+  vi.useFakeTimers();
   const { send } = mount();
   const link = (url: string) => send({ type: "open-link", url });
   const url = "https://example.org/a?x=1#last";
@@ -130,11 +133,17 @@ it("リンクの確認は一つずつ、連続して二度断ると止める", (
   link(url);
   link("https://other.example.org/");
   expect(screen.getByText(url)).toBeTruthy();
+  const open = screen.getByText("chatPage.open");
+  act(() => vi.advanceTimersByTime(499));
+  fireEvent.click(open);
   expect(m.open).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByText("chatPage.open"));
+  act(() => vi.advanceTimersByTime(1));
+  fireEvent.click(open);
   expect(m.open).toHaveBeenCalledWith(url);
   for (let i = 0; i < 2; i++) {
     link(url);
+    fireEvent.click(screen.getByText("chatPage.open"));
+    expect(m.open).toHaveBeenCalledOnce();
     fireEvent.click(screen.getByText("chatPage.cancel"));
   }
   link(url);

@@ -9,6 +9,7 @@ use std::time::Duration;
 
 pub mod ai_novelist;
 pub mod ai_responses;
+pub mod post_effect_wire;
 pub mod emit;
 pub mod params;
 
