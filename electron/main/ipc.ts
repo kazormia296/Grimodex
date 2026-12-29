@@ -216,8 +216,8 @@ const CODEX_RENDERER_COMMANDS = new Set([
 ]);
 
 // Chronicle has the same split as Codex: manual/import/history/restore
-// mutations use explicit renderer commands, while every `agent_*` command
-// remains capability-bound below.
+// mutations use explicit renderer commands. The kind writer is human-only
+// despite its agent_ prefix.
 const RENDERER_CHRONICLE_COMMANDS = new Set([
   "event_create",
   "event_update",
@@ -232,6 +232,7 @@ const RENDERER_CHRONICLE_COMMANDS = new Set([
 ]);
 
 const HUMAN_ONLY_CANONICAL_WRITER_COMMANDS = new Set([
+  "agent_scene_event_set_kind",
   "narrative_author_order_create",
   "narrative_author_order_cancel",
   // 構造の健全性の判断（保留・確認済み・却下・再開）。人の操作の経路だけを通す。
@@ -1938,6 +1939,13 @@ function authorityRouteForRendererCommand(
     return "human-direct";
   }
 
+  if (
+    cmd === "agent_scene_event_set_kind" &&
+    payload.authorityRoute !== undefined &&
+    payload.authorityRoute !== "human-direct"
+  )
+    return undefined;
+
   if (HUMAN_ONLY_CANONICAL_WRITER_COMMANDS.has(cmd)) {
     return payload.origin === "human" ? "human-direct" : undefined;
   }
@@ -2124,6 +2132,10 @@ export function bindRendererAuthorityForIpc(
   const boundPayload = bindCanonicalAuthorityContext(payloadForBinding, route);
   // The approval exchange owns Native's optional expected snapshot.
   if (RENDERER_CHRONICLE_COMMANDS.has(cmd)) delete boundPayload.expected;
+  if (cmd === "agent_scene_event_set_kind") {
+    boundPayload.caller = "manual-wrapper";
+    delete boundPayload.expected;
+  }
   if (HISTORY_REPLAY_COMMANDS.has(cmd)) {
     // The replay direction is part of the typed request, but the route,
     // caller, and controls are Main-owned. This prevents a renderer from

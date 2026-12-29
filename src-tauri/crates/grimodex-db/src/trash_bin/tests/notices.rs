@@ -159,6 +159,30 @@ fn 紐づけの無い場面は何も知らせない() -> anyhow::Result<()> {
 }
 
 #[test]
+fn 場面と出来事の結びは種類を問わず戻さず件数だけ知らせる() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SCENE)?;
+    run(
+        &db,
+        "INSERT INTO events(id,project_id,title,ordinal) VALUES
+           ('e1','default-project','A','a1'),('e2','default-project','B','a2');
+         INSERT INTO scene_events(scene_id,event_id,kind) VALUES ('s','e1','draw'),('s','e2','touch');",
+    )?;
+    let result = deleted_and_restored(
+        &db,
+        "scene",
+        "s",
+        "DELETE FROM tree_nodes WHERE id='s'",
+        false,
+    )?;
+    assert_eq!(not_saved(&result), rows(&[("sceneEvent", 2)]));
+    db.with_conn(|conn| {
+        assert!(!conn.prepare("SELECT 1 FROM scene_events")?.exists([])?);
+        Ok(())
+    })
+}
+
+#[test]
 fn 件数を持たない控えは紐づけを保存していないと知らせる() -> anyhow::Result<()> {
     let db = test_db();
     run(&db, SCENE)?;

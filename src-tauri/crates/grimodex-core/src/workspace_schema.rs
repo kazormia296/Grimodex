@@ -911,8 +911,16 @@ pub fn has_v13_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> 
 /// v57 は Codex 文脈の文と消去の印を追加する。
 /// v58 は出来事の日付の由来と時間軸が未確定の前後関係を追加する。
 /// v59 はゴミ箱の紐づけの控え・復元の対応・保留の表を追加する。
+/// v60 は場面と出来事の結びに種類を追加する。
 pub fn has_current_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
-    Ok(has_v58_checkpoint_invariants(conn)? && has_trash_link_storage(conn)?)
+    Ok(has_v58_checkpoint_invariants(conn)?
+        && has_trash_link_storage(conn)?
+        && table_columns(conn, "scene_events")?.iter().any(|column| {
+            column.name == "kind"
+                && column.declared_type == "TEXT"
+                && column.not_null
+                && column.default.as_deref() == Some("'unclassified'")
+        }))
 }
 
 pub fn has_v58_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {

@@ -1576,6 +1576,17 @@ describe("get_event_detail", () => {
     ...over,
   });
 
+  it("場面と出来事の結びの種類は AI に返さない", async () => {
+    const c = makeCtx(
+      detailWorld({
+        sceneEvents: [{ sceneId: "s1", eventId: "e1", kind: "touch" }],
+      }),
+    );
+    const result = await c.executors.get_event_detail({ eventId: "e1" });
+    expect(result.content).toMatchObject({ scenes: [{ sceneId: "s1" }] });
+    expect(JSON.stringify(result.content)).not.toContain('"touch"');
+  });
+
   it("出来事に結び付けた節点は AI に見せるものだけを返す", async () => {
     const c = makeCtx(
       detailWorld({

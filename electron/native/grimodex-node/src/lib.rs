@@ -16462,6 +16462,17 @@ impl Backend {
     }
 
     #[napi]
+    pub async fn agent_scene_event_set_kind(&self, payload: serde_json::Value) -> Result<String> {
+        canonical_agent_write_cmd(
+            Arc::clone(&self.state),
+            "payload",
+            payload,
+            agent_writes::agent_scene_event_set_kind_impl,
+        )
+        .await
+    }
+
+    #[napi]
     pub async fn agent_scene_event_unlink(&self, payload: serde_json::Value) -> Result<String> {
         canonical_agent_write_cmd(
             Arc::clone(&self.state),

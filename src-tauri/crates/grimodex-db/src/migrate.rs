@@ -606,7 +606,7 @@ impl Database {
             && has_context_mode()?
             && has_v56_checkpoint_invariants_without_author_column(&conn)?)
             || (current == 57 && has_context_mode()? && has_v57_checkpoint_invariants(&conn)?)
-            || (current == 58
+            || (matches!(current, 58 | 59)
                 && has_context_mode()?
                 && has_v56_checkpoint_invariants_without_author_column(&conn)?
                 && (!has_author_reveal_scene_column(&conn)?
@@ -2775,6 +2775,7 @@ impl Database {
                 scene_id  TEXT NOT NULL REFERENCES tree_nodes(id) ON DELETE CASCADE,
                 event_id  TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
                 incarnation_token TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT 'unclassified',
                 PRIMARY KEY (scene_id, event_id)
             );
             CREATE INDEX IF NOT EXISTS idx_scene_events_event
@@ -5145,6 +5146,12 @@ impl Database {
         for (_, ddl) in grimodex_core::workspace_schema::TRASH_LINK_TABLES {
             conn.execute_batch(ddl)?;
         }
+        Self::add_column_if_missing(
+            conn,
+            "scene_events",
+            "kind",
+            "TEXT NOT NULL DEFAULT 'unclassified'",
+        )?;
         // Install the per-table clock triggers after all schema additions.
         crate::write_clock::install_write_clock_in_tx(conn)?;
         anyhow::ensure!(
@@ -16282,7 +16289,7 @@ mod tests {
                  INSERT INTO tree_nodes (id, project_id, node_type) VALUES ('s','p','scene');
                  INSERT INTO events (id, project_id, title, ordinal, created_at, updated_at)
                  VALUES ('e','p','E','a0',datetime('now'),datetime('now'));
-                 INSERT INTO scene_events VALUES ('s','e','original');",
+                 INSERT INTO scene_events (scene_id,event_id,incarnation_token) VALUES ('s','e','original');",
             )?;
             conn.pragma_update(None, "user_version", grimodex_core::PREVIOUS_COMPATIBLE_SCHEMA_VERSION)?;
             assert!(!has_current_schema_checkpoint_invariants(conn)?);
@@ -16291,8 +16298,12 @@ mod tests {
         db.migrate()?;
         db.with_conn(|conn| {
             assert!(has_current_schema_checkpoint_invariants(conn)?);
-            assert!(conn.prepare("SELECT 1 FROM scene_events WHERE scene_id='s' AND event_id='e'
-                AND incarnation_token='original' AND kind='unclassified'")?.exists([])?);
+            assert!(conn
+                .prepare(
+                    "SELECT 1 FROM scene_events WHERE scene_id='s' AND event_id='e'
+                AND incarnation_token='original' AND kind='unclassified'"
+                )?
+                .exists([])?);
             Ok(())
         })
     }

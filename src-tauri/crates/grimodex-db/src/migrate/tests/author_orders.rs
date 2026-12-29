@@ -332,20 +332,30 @@ fn check_upgrade(entry: Entry, marker: i32, damage: &str, route: Route) -> anyho
 #[test]
 fn migration_routes_preserve_existing_data() -> anyhow::Result<()> {
     use Route::*;
+    let current = grimodex_core::SCHEMA_VERSION;
     let mut cases = vec![
-        (59, "", Current),
-        (59, NO_CONTEXT, Current),
-        (59, "DROP INDEX uq_narrative_author_orders_semantic_key", Full),
+        (current, "", Current),
+        (current, NO_CONTEXT, Current),
         (
-            59,
+            current,
+            "DROP INDEX uq_narrative_author_orders_semantic_key",
+            Full,
+        ),
+        (
+            current,
             "DROP TRIGGER grimodex_clock_narrative_author_orders_ai",
             Full,
         ),
-        (59, "DROP TABLE narrative_author_orders", Full),
-        (59, "ALTER TABLE events DROP COLUMN date_origin", Full),
-        (59, NO_VERSION, Reject),
+        (current, "DROP TABLE narrative_author_orders", Full),
+        (current, "ALTER TABLE events DROP COLUMN date_origin", Full),
+        (current, NO_VERSION, Reject),
+        (
+            59,
+            "ALTER TABLE scene_events DROP COLUMN kind",
+            Differential,
+        ),
+        (59, "", Stamp),
         (58, "", Differential),
-        (58, "", Stamp),
         (58, NO_VERSION, Reject),
         (58, NO_CONTEXT, Full),
         (
@@ -372,7 +382,7 @@ fn migration_routes_preserve_existing_data() -> anyhow::Result<()> {
         (54, "", Differential),
         (53, "", Differential),
     ];
-    for marker in [58, 59] {
+    for marker in [58, 59, current] {
         cases.push((
             marker,
             "ALTER TABLE events DROP COLUMN author_reveal_scene_id",
@@ -558,9 +568,14 @@ fn previous_marker_requires_all_current_storage() -> anyhow::Result<()> {
     db.with_conn(|conn| {
         conn.pragma_update(None, "user_version", 57)?;
         assert!(!is_previous_workspace_schema_write_compatible(conn)?);
-        conn.pragma_update(None, "user_version", 58)?;
+        conn.pragma_update(
+            None,
+            "user_version",
+            grimodex_core::PREVIOUS_COMPATIBLE_SCHEMA_VERSION,
+        )?;
         assert!(is_previous_workspace_schema_write_compatible(conn)?);
         for ddl in [
+            "ALTER TABLE scene_events DROP COLUMN kind",
             "DROP TABLE narrative_author_orders",
             "ALTER TABLE events DROP COLUMN date_origin",
             NO_VERSION,
@@ -585,8 +600,11 @@ fn full_upgrade_can_compare_event_snapshots_before_adding_origin() -> anyhow::Re
     let db = crate::test_support::fresh_migrated_memory()?;
     db.with_conn(|conn| {
         seed(conn)?;
+        conn.execute_batch("INSERT INTO scene_events(scene_id,event_id) VALUES ('s','e')")?;
         let expected = crate::agent_writes::collect_event_snapshot(conn, "e")?;
         assert!(expected["eventData"].get("dateOrigin").is_none());
+        assert!(expected["sceneLinks"][0].get("kind").is_none());
+        conn.execute_batch("ALTER TABLE scene_events DROP COLUMN kind")?;
         conn.execute_batch(V57)?;
         assert_eq!(
             crate::agent_writes::collect_event_snapshot(conn, "e")?,

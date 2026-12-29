@@ -1193,6 +1193,7 @@ export declare class Backend {
   agentEventSetParticipants(payload: any): Promise<string>
   agentSceneEventLink(payload: any): Promise<string>
   agentSceneEventLinkBatch(payload: any): Promise<string>
+  agentSceneEventSetKind(payload: any): Promise<string>
   agentSceneEventUnlink(payload: any): Promise<string>
   agentEventRelationAdd(payload: any): Promise<string>
   agentEventRelationRemove(payload: any): Promise<string>

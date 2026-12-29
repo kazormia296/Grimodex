@@ -4367,6 +4367,26 @@
       "canonical": { "origin": "agent", "opType": "event.scene-link" }
     },
     {
+      "id": "agent.event.scene-kind-set",
+      "authorityRoute": "human-direct",
+      "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],
+      "authorityVariants": [
+        {"authorityRoute":"human-direct","controls":["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],"allowedCallers":["manual-wrapper"]}
+      ],
+      "feedPolicy": "required",
+      "coverageStatus": "declared",
+      "reason": "Changing a scene link kind affects the event's offpage status.",
+      "implementation": {"module":"src-tauri/crates/grimodex-db/src/agent_writes.rs","symbol":"agent_scene_event_set_kind_impl"},
+      "routes": [
+        {"surface":"electron-ipc","name":"agent_scene_event_set_kind","module":"electron/shared/ipcContract.ts"},
+        {"surface":"napi","name":"agent_scene_event_set_kind","module":"electron/native/grimodex-node/src/lib.rs"}
+      ],
+      "writerIds": ["chronicle.event"],
+      "scope": "project",
+      "requiredIdentities": ["projectId","requestId","sessionId","transactionId"],
+      "canonical": {"origin":"agent","opType":"event.scene-kind"}
+    },
+    {
       "id": "agent.event.scene-link-batch",
       "authorityRoute": "interactive-agent-command",
       "controls": ["knowledge-write-policy","stable-request-id","agent-provenance","field-authority","typed-writer","occ","undo-journal","change-event","change-feed"],

@@ -147,6 +147,36 @@ describe("validate-change-feed-writers", () => {
     );
   });
 
+  it("keeps the scene link kind writer manual-only on both routes", () => {
+    const { operations } = JSON.parse(
+      readFileSync(
+        path.join(REPO_ROOT, "policies/narrative/change-feed-writers.json"),
+        "utf8",
+      ),
+    );
+    const op = operations.find(({ id }) => id === "agent.event.scene-kind-set");
+    assert.equal(op?.authorityRoute, "human-direct");
+    assert.deepEqual(
+      op.authorityVariants.map(({ authorityRoute, allowedCallers }) => [
+        authorityRoute,
+        allowedCallers,
+      ]),
+      [["human-direct", ["manual-wrapper"]]],
+    );
+    assert.deepEqual(op.writerIds, ["chronicle.event"]);
+    assert.equal(op.feedPolicy, "required");
+    assert.equal(op.coverageStatus, "declared");
+    for (const inventory of [op.routes, KNOWN_CHANGE_FEED_ROUTES]) {
+      assert.deepEqual(
+        inventory
+          .filter(({ name }) => name === "agent_scene_event_set_kind")
+          .map(({ surface }) => surface)
+          .sort(),
+        ["electron-ipc", "napi"],
+      );
+    }
+  });
+
   it("pins the unreadable D4 discard route in the policy and route validator", () => {
     const manifest = JSON.parse(
       readFileSync(
@@ -197,7 +227,8 @@ describe("validate-change-feed-writers", () => {
     assert.ok(result.policyCounts.required > 0);
     assert.ok(result.policyCounts.delegated > 0);
     assert.ok(result.policyCounts.excluded > 0);
-    assert.equal(result.coverageCounts.declared, 0);
+    // Only the manual link-kind operation is still awaiting runtime evidence.
+    assert.equal(result.coverageCounts.declared, 1);
 
     const manifest = JSON.parse(
       readFileSync(
@@ -312,7 +343,9 @@ describe("validate-change-feed-writers", () => {
       repoRoot: REPO_ROOT,
       requireRuntimeCoverage: true,
     });
-    assert.deepEqual(strict.errors, []);
+    assert.deepEqual(strict.errors, [
+      "operation agent.event.scene-kind-set must have coverageStatus verified for runtime coverage",
+    ]);
 
     const excluded = new Map(
       manifest.operations
