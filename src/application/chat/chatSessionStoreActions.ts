@@ -440,13 +440,6 @@ export function createChatSessionStoreActions(
             throw new Error("chat session scope mismatch");
           }
           if (!isSessionMutationAuthorityCurrent(authority, get())) return;
-          const turn = runtime.activeTurn?.();
-          const rows =
-            turn?.request.projectId === projectId &&
-            turn.sessionId === sessionId &&
-            isCapturedWorkspaceCurrent(turn.request.workspace)
-              ? turn.rows
-              : undefined;
           const [messages, summaries] = await Promise.all([
             repository.listMessages(sessionId),
             repository.listSummaries(sessionId),
@@ -458,6 +451,14 @@ export function createChatSessionStoreActions(
           ) {
             return;
           }
+          const turn = runtime.activeTurn?.();
+          const rows =
+            turn?.request.projectId === projectId &&
+            turn.sessionId === sessionId &&
+            !turn.aborted &&
+            isCapturedWorkspaceCurrent(turn.request.workspace)
+              ? turn.rows
+              : undefined;
           set({
             activeSessionId: sessionId,
             messages: rows ? overlayAgentRows(messages, rows) : messages,

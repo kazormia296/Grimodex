@@ -368,9 +368,8 @@ export const useChatStore = create<ChatState>()((set, get, store) => ({
 
   setIncludeBodies: (on: boolean) => set({ includeBodies: on }),
   setIncludeMapBoard: (on, options) => {
-    // 現状 source は telemetry / 将来拡張用。動作上は user/auto 共通で
-    // includeMapBoard と mapBoardId を更新するだけ（panel/board 変更で
-    // 再同期される設計のため、override セマンティクスは持たない）。
+    // source は計測用。user/auto 共にパネル・地図の変更で再同期し、
+    // includeMapBoard と mapBoardId に上書き指定は持たせない。
     const next: Partial<ChatState> = { includeMapBoard: on };
     if (options?.boardId !== undefined) {
       next.mapBoardId = options.boardId;
@@ -394,6 +393,7 @@ installChatNavigationBlockers({
   getState: useChatStore.getState,
   hasPendingPersistence: turnRuntime.hasPendingCompletedTurnPersistence,
   activeTurnSurface: () => turnRuntime.coordinator.current()?.surface ?? null,
+  activeTurn: turnRuntime.coordinator.current,
 });
 
 // Snippet 削除 → snippet スコープを scene へ戻す。snippetStore からの直接 import は

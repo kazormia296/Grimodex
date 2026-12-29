@@ -186,7 +186,8 @@ export async function resumeAgentRun(
       sameConversation() &&
       current.chatScope === state.chatScope &&
       current.scopeAnchorId === state.scopeAnchorId &&
-      current.activeSceneId === state.activeSceneId
+      (state.chatScope !== "scene" ||
+        current.activeSceneId === state.activeSceneId)
     );
   };
   // 表示の一致は描画にだけ使い、再開済みの回は起点の権限を確認する。
@@ -246,6 +247,78 @@ export async function resumeAgentRun(
   };
   const unsubscribeAuthority = watchMastraTurnAuthority(check, subscribe);
   const unsubscribeAi = useAiSettingsStore.subscribe(check);
+  // 会話切替で初期化される値を、起点の会話での選択変更として扱わない。
+  let {
+    inputPinnedEntryIds,
+    excludedAutoEntryIds,
+    sessionStableCodexIds,
+    sessionStableContextInitialized,
+    includeBodies,
+    includeMapBoard,
+    mapBoardId,
+  } = state;
+  const unsubscribeSelection = subscribe((current, previous) => {
+    if (
+      previous.activeSessionId !== chatSessionId ||
+      previous.isLoadingMessages ||
+      !sameProjection()
+    )
+      return;
+    if (current.inputPinnedEntryIds !== previous.inputPinnedEntryIds)
+      inputPinnedEntryIds = current.inputPinnedEntryIds;
+    if (current.excludedAutoEntryIds !== previous.excludedAutoEntryIds)
+      excludedAutoEntryIds = current.excludedAutoEntryIds;
+    if (current.sessionStableCodexIds !== previous.sessionStableCodexIds)
+      sessionStableCodexIds = current.sessionStableCodexIds;
+    if (
+      current.sessionStableContextInitialized !==
+      previous.sessionStableContextInitialized
+    )
+      sessionStableContextInitialized = current.sessionStableContextInitialized;
+    if (current.includeBodies !== previous.includeBodies)
+      includeBodies = current.includeBodies;
+    if (
+      current.includeMapBoard !== previous.includeMapBoard ||
+      current.mapBoardId !== previous.mapBoardId
+    ) {
+      includeMapBoard = current.includeMapBoard;
+      mapBoardId = current.mapBoardId;
+    }
+  });
+  const contextSelection = () => {
+    const current = get();
+    // ID 未指定では現在開いている別の地図にフォールバックする。
+    const sameBoard =
+      state.includeMapBoard &&
+      includeMapBoard &&
+      current.includeMapBoard &&
+      mapBoardId !== null &&
+      state.mapBoardId === mapBoardId &&
+      mapBoardId === current.mapBoardId;
+    return {
+      inputPinnedEntryIds: state.inputPinnedEntryIds.filter((id) =>
+        inputPinnedEntryIds.includes(id),
+      ),
+      excludedAutoEntryIds: [
+        ...new Set([
+          ...state.excludedAutoEntryIds,
+          ...excludedAutoEntryIds,
+          ...current.excludedAutoEntryIds,
+        ]),
+      ],
+      sessionStableCodexIds: state.sessionStableCodexIds.filter((id) =>
+        sessionStableCodexIds.includes(id),
+      ),
+      // 未初期化だと全件が固定扱いになるため、片方でも初期化済みなら限定する。
+      sessionStableContextInitialized:
+        state.sessionStableContextInitialized ||
+        sessionStableContextInitialized,
+      includeBodies:
+        state.includeBodies && includeBodies && current.includeBodies,
+      includeMapBoard: sameBoard,
+      mapBoardId: sameBoard ? mapBoardId : null,
+    };
+  };
   let adopted: ReturnType<typeof adoptTurnAgentRun> | undefined;
   let restoreRows: (() => void) | undefined;
   let saving = false;
@@ -426,6 +499,7 @@ export async function resumeAgentRun(
           partial?.metadata,
         )
       : undefined;
+    const completedToolCalls = resumedToolCalls ?? [];
     const assistantMessage: ChatMessage = {
       ...reply,
       sessionId: chatSessionId,
@@ -577,14 +651,7 @@ export async function resumeAgentRun(
                 commandInstruction: turn.commandInstruction ?? undefined,
                 mentionedSceneIds: turn.mentionedSceneIds,
                 mentionedCodexIds: turn.mentionedCodexIds,
-                inputPinnedEntryIds: state.inputPinnedEntryIds,
-                excludedAutoEntryIds: state.excludedAutoEntryIds,
-                sessionStableCodexIds: state.sessionStableCodexIds,
-                sessionStableContextInitialized:
-                  state.sessionStableContextInitialized,
-                includeBodies: state.includeBodies,
-                includeMapBoard: state.includeMapBoard,
-                mapBoardId: state.mapBoardId,
+                ...contextSelection(),
                 trackRecallPromote: false,
                 allowSceneRecallSeedFallback: false,
               }),
@@ -881,12 +948,12 @@ export async function resumeAgentRun(
             toolContext.attachUsedIds(record);
             authorStop.noteCompletion(record, succeededAfterStop);
             if (
-              !resumedToolCalls ||
-              (shouldAbortTurn() &&
-                !(succeededAfterStop === true && canSaveAuthorStop()))
+              shouldAbortTurn() &&
+              !(succeededAfterStop === true && canSaveAuthorStop())
             )
               return;
-            resumedToolCalls.push(record);
+            completedToolCalls.push(record);
+            if (!resumedToolCalls) return;
             const metadata = JSON.stringify({ tool_calls: resumedToolCalls });
             held.update({ metadata });
           },
@@ -946,12 +1013,13 @@ export async function resumeAgentRun(
         getSessionId: () => chatSessionId,
         chatScope: state.chatScope,
         scopeAnchorId: state.scopeAnchorId,
-        assistantMessage: resumedToolCalls
-          ? {
-              ...assistantMessage,
-              metadata: JSON.stringify({ tool_calls: resumedToolCalls }),
-            }
-          : assistantMessage,
+        assistantMessage:
+          resumedToolCalls || (approvalTimedOut() && completedToolCalls.length)
+            ? {
+                ...assistantMessage,
+                metadata: JSON.stringify({ tool_calls: completedToolCalls }),
+              }
+            : assistantMessage,
         getObservedResponseText: () => observedText,
         model: route.model,
         routeModel: route.model,
@@ -1085,6 +1153,7 @@ export async function resumeAgentRun(
         shouldAbortTurn() ? interruptWord() : failureWord(error),
       );
   } finally {
+    unsubscribeSelection();
     unsubscribeAuthority();
     unsubscribeAi();
     if (coordinator.isCurrent(control))

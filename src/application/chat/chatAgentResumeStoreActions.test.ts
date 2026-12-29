@@ -3098,6 +3098,89 @@ it("再開の質問待ちで別会話の地図を選び固定項目が消えて�
   expectDelivery(0, "stable");
 });
 
+it.each(["session", "other"])(
+  "回答後の送信は再開時と待ちの間の狭い選択だけを使う（表示: %s）",
+  async (activeSessionId) => {
+    pending(ask);
+    const { resume, chat, question } = await setup();
+    chat.setState({
+      inputPinnedEntryIds: ["pin", "removed"],
+      excludedAutoEntryIds: ["before", "both"],
+      sessionStableCodexIds: ["stable", "removed"],
+      sessionStableContextInitialized: true,
+      includeBodies: true,
+      includeMapBoard: true,
+      mapBoardId: "map",
+    });
+    const task = resume!();
+    await vi.waitFor(() =>
+      expect(chat.getState().pendingUserQuestionBySession.has("session")).toBe(
+        true,
+      ),
+    );
+    expect(chat.getState().isStreaming).toBe(true);
+    chat.setState({
+      inputPinnedEntryIds: ["pin", "added"],
+      excludedAutoEntryIds: ["both", "now"],
+      sessionStableCodexIds: ["stable", "added"],
+      includeBodies: false,
+      mapBoardId: "another",
+    });
+    if (activeSessionId === "other")
+      chat.setState({
+        activeSessionId,
+        ...otherContextSettings,
+        excludedAutoEntryIds: ["other-exclusion"],
+        includeBodies: true,
+      });
+    question.resolve("session", {
+      toolCallId: ask.id,
+      name: ask.name,
+      content: { answers: ["答え"] },
+      summary: "回答",
+      tokensUsed: 1,
+    });
+    await task;
+    expect(mocks.prepare.mock.calls[1]![0]).toMatchObject({
+      inputPinnedEntryIds: ["pin"],
+      excludedAutoEntryIds:
+        activeSessionId === "other"
+          ? ["before", "both", "now", "other-exclusion"]
+          : ["before", "both", "now"],
+      sessionStableCodexIds: ["stable"],
+      sessionStableContextInitialized: true,
+      includeBodies: false,
+      includeMapBoard: false,
+      mapBoardId: null,
+    });
+    expect(mocks.send).toHaveBeenCalledOnce();
+  },
+);
+
+it("作品の会話で場面を移っても再開した質問に答えて保存・表示できる", async () => {
+  pending(ask);
+  nonSceneClaim();
+  const { resume, chat } = await setup();
+  chat.setState({ chatScope: "project" });
+  const task = resume!();
+  await vi.waitFor(() =>
+    expect(chat.getState().pendingUserQuestionBySession.has("session")).toBe(
+      true,
+    ),
+  );
+  expect(chat.getState().isStreaming).toBe(true);
+  chat.setState({ activeSceneId: "next" });
+  chat.getState().resolveUserQuestion({
+    answers: [{ questionIndex: 0, question: "質問", text: "答え" }],
+  });
+  await task;
+  expect(mocks.send).toHaveBeenCalledOnce();
+  expect(storedReply().content).toContain("続き");
+  expect(
+    chat.getState().messages.find(({ id }) => id === assistant.id)?.content,
+  ).toBe(storedReply().content);
+});
+
 it("再開中は表示を切り替えても質問が残り、元の会話の回答で続く", async () => {
   const { chat, runtime, task } = await waitForAnswer();
   const turn = runtime.coordinator.current()!;
@@ -3314,12 +3397,12 @@ it.each(
     expect(mocks.send).toHaveBeenCalledOnce();
     expectDelivery(0, text());
     expect(mocks.prepare).toHaveBeenCalledTimes(2);
-    // 作品の内容は読み直すが、会話ごとの選択は再開時のまま。
+    // 除外は追加し、固定項目・本文・地図は増やさない。
     expect(mocks.prepare.mock.calls[1]![0]).toMatchObject({
       inputPinnedEntryIds: [],
-      excludedAutoEntryIds: [],
+      excludedAutoEntryIds: ["exclude"],
       sessionStableCodexIds: [],
-      sessionStableContextInitialized: false,
+      sessionStableContextInitialized: true,
       includeBodies: false,
       includeMapBoard: false,
       mapBoardId: null,

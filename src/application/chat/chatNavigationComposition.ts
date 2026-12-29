@@ -1,4 +1,5 @@
 import type { ChatState } from "./chatStoreTypes";
+import type { TurnCoordinator } from "@/features/chat/turn/turnCoordinator";
 import {
   parseChangePayload,
   payloadStringArray,
@@ -36,6 +37,7 @@ export function installChatNavigationBlockers(input: {
   getState: () => ChatNavigationState;
   hasPendingPersistence: () => boolean;
   activeTurnSurface: () => "chat" | "agent" | null;
+  activeTurn?: TurnCoordinator["current"];
 }): void {
   setChatNavigationBlocker(() => {
     const state = input.getState();
@@ -60,7 +62,7 @@ export function installChatNavigationBlockers(input: {
   registerSceneAuthorityCommitSink((sceneId) => {
     input.getState().setActiveSceneId(sceneId);
   });
-  // 外部書込みの再読込後だけ、切替先でなく起点の場面が消えたかを確認する。
+  // 外部書込みの再読込後だけ、表示先でなく質問の起点の削除を確認する。
   unsubscribeExternalWrites?.();
   unsubscribeExternalWrites = subscribeExternalWrites((events) => {
     const chat = input.getState();
@@ -71,22 +73,38 @@ export function installChatNavigationBlockers(input: {
       projectId,
       sceneId,
     } of chat.pendingUserQuestionBySession.values()) {
-      if (projectId !== tree.projectId || !sceneId) continue;
-      const missing = !tree.nodes.some((node) => node.id === sceneId);
+      if (projectId !== tree.projectId) continue;
+      const turn = input.activeTurn?.();
+      const origin =
+        turn?.sessionId === sessionId && turn.request.projectId === projectId
+          ? turn.request
+          : undefined;
+      const target = sceneId ?? origin?.scopeAnchorId;
+      if (!target) continue;
+      const missing = !tree.nodes.some((node) => node.id === target);
       if (
         events.some((event) => {
           if (event.projectId !== projectId) return false;
+          if (!sceneId && origin?.scope !== "folder") {
+            return (
+              event.entityId === target &&
+              event.domain === origin?.scope &&
+              ((event.domain === "codex" && event.opType === "entry.delete") ||
+                (event.domain === "snippet" &&
+                  event.opType === "snippet.delete"))
+            );
+          }
           if (event.domain === "grid") return missing;
           if (event.domain !== "tree") return false;
           const data = parseChangePayload(event.payload);
           if (event.opType === "tree.aiPlanUndo")
             return (
               missing &&
-              payloadStringArray(data, "affectedIds").includes(sceneId)
+              payloadStringArray(data, "affectedIds").includes(target)
             );
           if (event.opType !== "tree.node.delete") return false;
           const deleted = payloadStringArray(data, "deletedIds");
-          return deleted.length ? deleted.includes(sceneId) : missing;
+          return deleted.length ? deleted.includes(target) : missing;
         })
       ) {
         chat._cancelPendingUserQuestion?.(sessionId);

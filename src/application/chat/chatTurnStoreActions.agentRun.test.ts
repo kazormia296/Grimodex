@@ -484,6 +484,42 @@ describe("AgentRun の開始から保存まで", () => {
     },
   );
 
+  it("元の会話の読込み中に破棄した回の行を重ねない", async () => {
+    const loading = deferred();
+    const other = { ...session, id: "other" };
+    vi.mocked(chatApi.getSessionForProject).mockImplementation(async (id) =>
+      id === session.id ? session : other,
+    );
+    const list = vi.spyOn(chatApi, "listMessages").mockResolvedValue([]);
+    const { ready, sending, waiting } = startQuestion();
+    try {
+      const turn = await ready();
+      const chat = useChatStore.getState();
+      await chat.selectSession(other.id);
+      list.mockImplementationOnce(async () => {
+        await loading.promise;
+        return [];
+      });
+      const returning = chat.selectSession(session.id);
+      await vi.waitFor(() => expect(list).toHaveBeenCalledWith(session.id));
+      expect(turn.rows).toBeDefined();
+      chat.stopGeneration("project_switch");
+      await sending;
+      expect(chatApi.addMessage).not.toHaveBeenCalled();
+      loading.resolve();
+      await returning;
+      expect(useChatStore.getState()).toMatchObject({
+        activeSessionId: session.id,
+        messages: [],
+        isLoadingMessages: false,
+      });
+    } finally {
+      loading.resolve();
+      if (waiting()) useChatStore.getState().stopGeneration();
+      await sending;
+    }
+  });
+
   it("回答待ちの回の行を直接削除できない", async () => {
     gate.enabled = false;
     const remove = vi
@@ -501,6 +537,76 @@ describe("AgentRun の開始から保存まで", () => {
       await sending;
     }
   });
+
+  it.each([
+    ["codex", "codex", "entry.delete"],
+    ["snippet", "snippet", "snippet.delete"],
+    ["folder", "tree", "tree.node.delete"],
+  ] as const)(
+    "%s の質問は別会話を表示中も起点の外部削除で止まる",
+    async (chatScope, domain, opType) => {
+      const { reloadExternalLists } =
+        await import("@/features/concurrency/externalWriteListReloads");
+      const { registerExternalWriteProjectors } =
+        await import("@/application/externalWrites/externalWriteProjectors");
+      registerExternalWriteProjectors({
+        reloadForeshadows: vi.fn(),
+        bumpChronicleRevision: vi.fn(),
+        reloadPlotThreads: vi.fn(),
+        reloadLabels: vi.fn(),
+        reloadProjects: vi.fn(),
+      });
+      const owner = {
+        ...session,
+        nodeId: chatScope === "folder" ? "anchor" : null,
+        codexAnchorId: chatScope === "codex" ? "anchor" : null,
+        snippetAnchorId: chatScope === "snippet" ? "anchor" : null,
+      };
+      vi.mocked(chatApi.getSessionForProject).mockResolvedValue(owner);
+      useChatStore.setState({
+        chatScope,
+        scopeAnchorId: "anchor",
+        sessions: [owner],
+      });
+      const remove = (entityId: string) =>
+        reloadExternalLists(new Set([domain]), session.projectId, () => true, [
+          {
+            id: 1,
+            eventUid: "event",
+            projectId: session.projectId,
+            sessionId: "external",
+            sequence: 1,
+            domain,
+            opType,
+            entityType: chatScope,
+            entityId,
+            sceneId: null,
+            payload: JSON.stringify({ deletedIds: [entityId] }),
+            timestamp: 1,
+            prevHash: "0",
+            hash: "1",
+          },
+        ]);
+      const { ready, sending, waiting } = startQuestion();
+      try {
+        const turn = await ready();
+        expect(
+          useChatStore.getState().pendingUserQuestionBySession.get(session.id)
+            ?.sceneId,
+        ).toBeNull();
+        useChatStore.getState().setChatScope("project");
+        await remove("other");
+        expect(waiting()).toBe(true);
+        expect(turn.aborted).toBe(false);
+        await remove("anchor");
+        expect(waiting()).toBe(false);
+        expect(turn.aborted).toBe(true);
+      } finally {
+        if (waiting()) useChatStore.getState().stopGeneration();
+        await sending;
+      }
+    },
+  );
 
   it.each(["tree.node.delete", "tree.aiPlanUndo", "grid"])(
     "外部削除で focus 中の起点が消えた時だけ質問と回を閉じる（%s）",
