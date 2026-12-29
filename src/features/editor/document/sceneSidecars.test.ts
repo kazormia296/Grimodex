@@ -112,24 +112,35 @@ describe("applySceneSidecars", () => {
     },
   );
 
-  it("出典の通常の読込失敗は、他の読みが取り消されても記録する", async () => {
-    const error = vi.spyOn(debugLog, "error");
-    onTestFinished(() => error.mockRestore());
-    const sidecars = await loadSceneSidecars("scene-1", "project-1", {
-      loadAuthorshipSpans: vi.fn().mockRejectedValue(new Error("DB failure")),
-      loadForeshadowAnchors: vi.fn().mockResolvedValue([]),
-      listAnnotationsForScene: vi.fn().mockRejectedValue({
-        code: "IPC_READ_CANCELLED",
-      }),
-    });
-    const editor = { schema: { marks: {} } };
-    applySceneSidecars(editor as never, "scene-1", sidecars, () => false);
-    expect(error).toHaveBeenCalledExactlyOnceWith(
-      "EditorPane",
-      "sceneLoad.loadAnchors:authorshipSpans failed",
-      expect.stringContaining("DB failure"),
-    );
-  });
+  it.each(["annotations", "authorshipSpans"])(
+    "%s の通常の読込失敗は、他の読みが取り消されても記録する",
+    async (failed) => {
+      const error = vi.spyOn(debugLog, "error");
+      onTestFinished(() => error.mockRestore());
+      const reject = (label: string) =>
+        vi
+          .fn()
+          .mockRejectedValue(
+            label === failed
+              ? new Error("DB failure")
+              : { code: "IPC_READ_CANCELLED" },
+          );
+      const sidecars = await loadSceneSidecars("scene-1", "project-1", {
+        loadAuthorshipSpans: reject("authorshipSpans"),
+        loadForeshadowAnchors: vi.fn().mockResolvedValue([]),
+        listAnnotationsForScene: reject("annotations"),
+      });
+      const editor = { schema: { marks: {} } };
+      expect(
+        applySceneSidecars(editor as never, "scene-1", sidecars, () => false),
+      ).toBe("cancelled");
+      expect(error).toHaveBeenCalledExactlyOnceWith(
+        "EditorPane",
+        `sceneLoad.loadAnchors:${failed} failed`,
+        expect.stringContaining("DB failure"),
+      );
+    },
+  );
 
   it("does not dispatch editor marks after cancellation", () => {
     const editor = {

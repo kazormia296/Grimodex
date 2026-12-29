@@ -19,6 +19,11 @@ import {
   onTestFinished,
   vi,
 } from "vitest";
+import {
+  _resetQuiescenceLeasesForTests,
+  acquireQuiescenceLease,
+  type QuiescenceLeaseReason,
+} from "@/application/lifecycle/quiescenceLease";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
@@ -30,7 +35,6 @@ import { useWorkspaceStore } from "@/features/workspace/store";
 import { hasPendingOrFailedAutoSaveForDocument } from "@/hooks/useAutoSave";
 import { debugLog } from "@/lib/debugLog";
 import i18next from "@/lib/i18n";
-import { cancelIpcReadCallersForLifecycle } from "@/lib/ipcQueue";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { setAiProviderReady } from "@/test-utils/aiProviderReady";
 import { seedWritableProject } from "@/test-utils/writableProject";
@@ -652,7 +656,13 @@ it("終了時に出典の読みを取り消したら失敗を記録せず、本�
   const view = render(pane("central"));
   await read.held();
   expect(isUnplacedBeatLoading(ID)).toBe(true);
-  act(() => cancelIpcReadCallersForLifecycle());
+  onTestFinished(_resetQuiescenceLeasesForTests);
+  const reads = vi.spyOn(treeApi, "loadSceneFull");
+  act(() => {
+    const lease = acquireQuiescenceLease("window-close");
+    lease.sealReadsForAuthorityCommit();
+    lease.release({ disposition: "renderer-teardown" });
+  });
   await waitFor(() => expect(isUnplacedBeatLoading(ID)).toBe(false));
   await read.release();
 
@@ -662,6 +672,72 @@ it("終了時に出典の読みを取り消したら失敗を記録せず、本�
   append(editor, "x");
   await flush();
   expect(db.bodyWrites()).toEqual([]);
+  expect(reads).not.toHaveBeenCalled();
+});
+
+async function cancelAuthorshipRead(reason: QuiescenceLeaseReason) {
+  onTestFinished(_resetQuiescenceLeasesForTests);
+  const applied = vi.spyOn(sidecars, "applySceneSidecars");
+  const read = holdSelect("authorship_spans");
+  const view = render(pane("central"));
+  await read.held();
+  const reads = vi.spyOn(treeApi, "loadSceneFull");
+  const lease = await act(async () => acquireQuiescenceLease(reason));
+  act(() => lease.sealReadsForAuthorityCommit());
+  await waitFor(() => expect(applied).toHaveReturnedWith("cancelled"));
+  await read.release();
+  return { view, reads, lease };
+}
+
+it.each([
+  "window-close",
+  "data-delete",
+  "audit-export",
+  "project-load",
+] as const)(
+  "%s で出典の読みを取り消しても、窓が残れば解除後に一度だけ読み直す",
+  async (reason) => {
+    const error = vi.spyOn(debugLog, "error");
+    const { view, reads, lease } = await cancelAuthorshipRead(reason);
+    expect(reads).not.toHaveBeenCalled();
+    expect(editorIn(view.container).isEditable).toBe(false);
+    expect(hasPendingOrFailedAutoSaveForDocument(key)).toBe(false);
+    expect(db.writeCommands()).toEqual([]);
+
+    db.outsideWrite({ content: doc("new body") });
+    const retry = holdSelect("authorship_spans");
+    act(() => lease.release());
+    await retry.held();
+    const editor = editorIn(view.container);
+    expect(editor.isEditable).toBe(false);
+    append(editor, "x");
+    await flush();
+    expect(db.bodyWrites()).toEqual([]);
+    await retry.release();
+    await ready(view.container, "new body");
+    expect(reads).toHaveBeenCalledOnce();
+    expect(error).not.toHaveBeenCalled();
+    expect(db.writeCommands()).toEqual([]);
+  },
+);
+
+it("解除と同時に窓の終了が始まったら、待機中の読み直しを再開しない", async () => {
+  const { reads, lease } = await cancelAuthorshipRead("data-delete");
+  await act(async () => {
+    lease.release();
+    const close = acquireQuiescenceLease("window-close");
+    close.sealReadsForAuthorityCommit();
+    close.release({ disposition: "renderer-teardown" });
+  });
+  expect(reads).not.toHaveBeenCalled();
+});
+
+it("解除前に場面を閉じたら、読み直しも読込みの保留も残さない", async () => {
+  const { view, reads, lease } = await cancelAuthorshipRead("data-delete");
+  view.unmount();
+  await act(async () => lease.release());
+  expect(reads).not.toHaveBeenCalled();
+  expect(isUnplacedBeatLoading(ID)).toBe(false);
 });
 
 it("central 下書きの選択から再読込みまで生成を待たせ、保存する", async () => {
