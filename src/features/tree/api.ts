@@ -4,6 +4,7 @@ import { eq, and, isNull, inArray } from "drizzle-orm";
 import { buildUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
 import { extractPlacedBeatPreviewFromString } from "@/features/editor/beat/placedBeatPreview";
 import { handOffSceneVersion } from "@/features/editor/sceneVersionHandoff";
+import { finishBeatDrafts } from "@/features/matrix/beatDraft";
 import {
   trackSceneContentWrite,
   awaitPendingSceneContentWrite,
@@ -951,6 +952,7 @@ export function updateNode(
 
 type TreeDeleteReceipt = CanonicalWriteReceipt & {
   sceneLinkSnapshots?: (LinkSnapshot & { sceneId: string })[];
+  deletedIds?: string[];
 };
 
 export async function deleteNode(
@@ -961,6 +963,7 @@ export async function deleteNode(
     collectLinks?: boolean;
   } = {},
 ): Promise<TreeDeleteReceipt | undefined> {
+  const workspace = getCurrentWorkspaceIdentity();
   const current = await getNode(id);
   const scopedProjectId = projectId ?? current?.projectId;
   if (!scopedProjectId) return;
@@ -976,6 +979,13 @@ export async function deleteNode(
       },
     });
     commitHistoryWriteContext(writeContext);
+    if (result?.deletedIds?.length) {
+      finishBeatDrafts({
+        workspace,
+        projectId: scopedProjectId,
+        deletedIds: result.deletedIds,
+      });
+    }
     return treeWriteReceipt(result);
   });
 }
