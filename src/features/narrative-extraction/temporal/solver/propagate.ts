@@ -95,14 +95,14 @@ export function propagateDomains(input: PropagateInput): PropagateResult {
     domains.set(abs.variableKey, next);
   }
 
-  if (graph.distances === null) {
+  if (graph.negativeCycle !== null) {
     return {
       ok: false,
       graph,
       domains,
       emptyDomainKeys: [],
       conflictingConstraintIds: [
-        ...new Set(graph.negativeCycle?.map((e) => e.constraintId) ?? []),
+        ...new Set(graph.negativeCycle.map((e) => e.constraintId)),
       ].sort((a, b) => a.localeCompare(b)),
     };
   }

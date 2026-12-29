@@ -16,7 +16,10 @@ import {
   reviseCodexStructureRelation,
   swapCodexStructureRelationEndpoints,
 } from "./codexStructureExtractionApi";
-import { relationEditWaitPolicy } from "./relationEditQueue";
+import {
+  relationEditWaitPolicy,
+  settleRelationEdits,
+} from "./relationEditQueue";
 import {
   resetCodexStructureExtractionStoreForTests,
   useCodexStructureExtractionStore,
@@ -540,6 +543,50 @@ describe("関係の承認は、送信中の名前の直しが済んでから行�
       setCurrentWorkspaceIdentity(null);
     }
   });
+
+  it.each([
+    {
+      label: "判断（却下）",
+      send: decide,
+      press: () =>
+        fireEvent.click(screen.getByRole("button", { name: "拒否" })),
+    },
+    {
+      label: "名前の直し",
+      send: revise,
+      press: () => {
+        fireEvent.change(forwardInput(), { target: { value: "仲間" } });
+        fireEvent.keyDown(forwardInput(), { key: "Enter" });
+      },
+    },
+    {
+      label: "端の入れ替え",
+      send: swap,
+      press: () =>
+        fireEvent.click(screen.getByTestId("codex-relation-swap-endpoints")),
+    },
+  ])(
+    "$labelを書かなかった時（false）は成功にせず、知らせも出さない。書いた時は成功のまま",
+    async ({ send, press }) => {
+      publishEmptyReview("run-1");
+      render(
+        reviewElement([relationReview({ id: "rel-1", forwardLabel: "師匠" })]),
+      );
+      send().mockResolvedValueOnce(false);
+      press();
+      await expect(
+        settleRelationEdits({ includeDecisions: true }),
+      ).resolves.toBe("failed");
+      await flushAll();
+      expect(toastMocks.error).not.toHaveBeenCalled();
+
+      press();
+      await expect(
+        settleRelationEdits({ includeDecisions: true }),
+      ).resolves.toBe("saved");
+      expect(send()).toHaveBeenCalledTimes(2);
+    },
+  );
 
   it("待つ間に二度押しされても、承認は 1 回だけ行う", async () => {
     const save = deferred();

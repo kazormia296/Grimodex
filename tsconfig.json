@@ -12,6 +12,8 @@
     "resolveJsonModule": true,
     "isolatedModules": true,
     "noEmit": true,
+    "incremental": true,
+    "tsBuildInfoFile": "${configDir}/.cache/typecheck/ts6.tsbuildinfo",
     "jsx": "react-jsx",
 
     /* Linting */

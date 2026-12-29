@@ -1,13 +1,14 @@
 import { useTranslation } from "react-i18next";
 import { motion } from "motion/react";
 import { MessageSquare, PenLine, ScanSearch, WifiOff } from "lucide-react";
+import type { LucideIcon } from "lucide-react";
 import { DURATIONS, EASINGS } from "@/lib/animation";
 import type { AiPolicyPreset } from "@/features/ai-policy/types";
 
 interface PresetOption {
   value: AiPolicyPreset;
   i18nKey: string;
-  Icon: React.ElementType;
+  Icon: LucideIcon;
 }
 
 const PRESET_OPTIONS: PresetOption[] = [

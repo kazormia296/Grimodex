@@ -155,6 +155,12 @@ const FEATURE_TRANSLATIONS: ReadonlyArray<{
     },
   },
   {
+    file: "features/chat/figure/chatFigureTranslations.ts",
+    install: async () => {
+      await import("@/features/chat/figure/chatFigureTranslations");
+    },
+  },
+  {
     file: "features/chat/components/agentApproval/agentApprovalTranslations.ts",
     install: async () =>
       (

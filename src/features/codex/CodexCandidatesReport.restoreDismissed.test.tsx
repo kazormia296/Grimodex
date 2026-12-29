@@ -66,6 +66,7 @@ import {
   saveDismissedCandidateKeys,
 } from "./codexCandidateDismissals";
 import { CodexCandidatesReport } from "./CodexCandidatesReport";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 
 const mockExtract = vi.mocked(extractCodexCandidatesResult);
 const mockLoadDismissed = vi.mocked(loadDismissedCandidateKeys);
@@ -87,6 +88,7 @@ const lastSaved = () => {
 };
 
 beforeEach(() => {
+  setCurrentWorkspaceIdentity({ path: "/w", openRevision: 1 });
   vi.clearAllMocks();
   useCodexCandidateHostStore.getState().reset();
   projectIdRef.current = "p1";
@@ -100,7 +102,10 @@ beforeEach(() => {
   useGlobalHistoryStore.getState().clear();
 });
 
-afterEach(() => cleanup());
+afterEach(() => {
+  cleanup();
+  setCurrentWorkspaceIdentity(null);
+});
 
 async function openReport() {
   const user = userEvent.setup();
