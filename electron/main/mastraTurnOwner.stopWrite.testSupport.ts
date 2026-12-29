@@ -182,7 +182,7 @@ export function fixture(
       return true;
     },
   });
-  function start() {
+  function start(route: Partial<MastraAgentTurnStartRequest["route"]> = {}) {
     return owner.start(context, {
       turnId,
       projectId,
@@ -207,6 +207,7 @@ export function fixture(
         reasoningEnabled: null,
         reasoningEffort: null,
         webSearch: null,
+        ...route,
       },
       systemCacheSegments: null,
       systemVolatileTail: null,

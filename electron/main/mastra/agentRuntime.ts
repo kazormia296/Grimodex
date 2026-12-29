@@ -19,6 +19,7 @@ import { Agent } from "@mastra/core/agent";
 import { MastraCompositeStore } from "@mastra/core/storage";
 import { Memory } from "@mastra/memory";
 import type { ModelMessage } from "ai";
+import type { BackgroundMemoryRole } from "../../shared/mastraBackgroundConsent.js";
 
 import {
   type AgentSendGuard,
@@ -59,6 +60,8 @@ import {
 } from "./memoryConfiguration.js";
 import { NativeMemoryStorage } from "./nativeMemoryStorage.js";
 import { NativeMemoryVector } from "./nativeMemoryVector.js";
+import { CHAT_FIGURES_OPEN } from "../../shared/chatFigureAvailability.js";
+import { canShowFigure, SHOW_FIGURE } from "../../shared/chatFigureTool.js";
 import { MASTRA_AGENT_WRITE_TOOL_NAMES } from "../../shared/mastraWriteToolDefinitions.js";
 import {
   SESSION_PLAN_READ_TOOL_NAME,
@@ -98,6 +101,7 @@ export const MASTRA_AGENT_TOOL_ALLOWLIST: readonly string[] = Object.freeze([
   "get_ui_state",
   "get_app_help_index",
   "get_app_help",
+  ...(CHAT_FIGURES_OPEN ? [SHOW_FIGURE] : []),
   // 手順の読み（main 専用。manifest と legacy の定義には入らない。DR-RB-4）。
   SESSION_PLAN_READ_TOOL_NAME,
   // 手順の書込み（D45）。owner の振り分けは、門と一緒に入る。
@@ -399,8 +403,11 @@ async function createAgent(
     };
     const summary = memoryInput.summary;
     if (summary) {
-      const observer = createSummaryModel(summary.observer);
-      const reflector = createSummaryModel(summary.reflector);
+      const observer = createSummaryModel("memory_observer", summary.observer);
+      const reflector = createSummaryModel(
+        "memory_reflector",
+        summary.reflector,
+      );
       config.memory = new Memory(
         createMastraMemoryConfiguration({
           storage: persistence.storage,
@@ -547,18 +554,17 @@ function prepareMemorySystem(
   return { request: prepared, effectiveSystem };
 }
 
-function createSummaryModel({
-  route,
-  send,
-  audit,
-  assertSendAllowed,
-}: MastraSummaryRoleInput) {
+export function createSummaryModel(
+  memoryRole: BackgroundMemoryRole,
+  { route, send, audit, assertSendAllowed }: MastraSummaryRoleInput,
+) {
   return createAgentLanguageModel({
     send,
     audit,
     assertSendAllowed,
     originalTools: [],
     fixedRequestOptions: {
+      memoryRole,
       route,
       systemCacheSegments: null,
       systemVolatileTail: null,
@@ -631,8 +637,14 @@ function createRuntime(
         );
       const bindings = input.bindings ?? [];
       const bindingNames = bindings.map(({ name }) => name);
-      const toolNames = input.toolNames ?? MASTRA_AGENT_TOOL_ALLOWLIST;
-      assertAgentToolsAllowed(toolNames);
+      const allowed = canShowFigure(
+        input.route.provider,
+        input.route.resolvedToolProtocol,
+      )
+        ? MASTRA_AGENT_TOOL_ALLOWLIST
+        : MASTRA_AGENT_TOOL_ALLOWLIST.filter((name) => name !== SHOW_FIGURE);
+      const toolNames = input.toolNames ?? allowed;
+      assertAgentToolsAllowed(toolNames, allowed);
       assertAgentToolsAllowed(bindingNames, toolNames);
       const definitionsByName = new Map(
         (input.toolDefinitions ?? []).map((tool) => [tool.name, tool]),

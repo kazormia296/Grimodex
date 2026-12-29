@@ -12,7 +12,14 @@ import {
   M4_READ_TOOL_NAMES,
   type M4ReadToolName,
 } from "@/../electron/shared/agentReadToolDefinitions";
-import type { MastraUiToolName } from "@/../electron/shared/mastraUiToolDefinitions";
+import {
+  MASTRA_UI_TOOL_NAMES,
+  type MastraUiToolName,
+} from "@/../electron/shared/mastraUiToolDefinitions";
+import {
+  canShowFigure,
+  SHOW_FIGURE,
+} from "@/../electron/shared/chatFigureTool";
 import type {
   MastraAgentTurnProgressUsage,
   MastraAgentTurnStartRequest,
@@ -27,13 +34,7 @@ import { parseMetadataRecord } from "./chatMessageMetadata";
 
 const MASTRA_MAIN_TOOL_NAMES = [
   ...M4_READ_TOOL_NAMES,
-  "ask_user",
-  "run_app_command",
-  "apply_layout_preset",
-  "propose_setting_change",
-  "get_ui_state",
-  "get_app_help_index",
-  "get_app_help",
+  ...MASTRA_UI_TOOL_NAMES,
 ] as const satisfies readonly (M4ReadToolName | MastraUiToolName)[];
 
 export async function loadMastraTurnEngineDependencies() {
@@ -442,6 +443,10 @@ export function createMastraTurnAttempt(
               input.turnId,
               context.assertAuthority,
               askUserContext,
+              {
+                projectId: context.projectId,
+                currentSceneId: context.currentSceneId,
+              },
             );
         unregisterProgress = await dependencies.listenMastraAgentTurnProgress(
           input.turnId,
@@ -536,9 +541,16 @@ export function createMastraTurnAttempt(
             },
             fallbackSystem: context.fallbackSystem,
           },
-          tools: context.tools.map(
-            (tool) => tool.name as MastraAgentTurnStartRequest["tools"][number],
-          ),
+          tools: context.tools
+            .filter(
+              ({ name }) =>
+                name !== SHOW_FIGURE ||
+                canShowFigure(route.provider, route.toolProtocol),
+            )
+            .map(
+              (tool) =>
+                tool.name as MastraAgentTurnStartRequest["tools"][number],
+            ),
         };
 
         context.assertAuthority();

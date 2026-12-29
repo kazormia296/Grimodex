@@ -1,6 +1,14 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import {
+  act,
+  render,
+  screen,
+  fireEvent,
+  waitFor,
+} from "@testing-library/react";
+import { notifyCodexRelationsChanged } from "@/features/codex/codexRelationEvents";
+import { star } from "../figure/chatFigure.fixture";
 import { toast } from "sonner";
 import { ChatMessage } from "./ChatMessage";
 import type { ChatMessage as ChatMessageType } from "../chatTypes";
@@ -163,6 +171,122 @@ function renderMsg(
     />,
   );
 }
+
+const { listRelations, openEntry, targets } = vi.hoisted(() => ({
+  listRelations: vi.fn(),
+  openEntry: vi.fn(async () => {}),
+  targets: [
+    { id: "entry-0", name: "現在名", type: "person", contextMode: "hidden" },
+    { id: "entry-1", name: "相手", type: "person" },
+  ],
+}));
+vi.mock("@/application/project/currentProjectAuthority", () => ({
+  getLoadedProjectId: () => "project",
+  subscribeCurrentProjectChange: () => () => {},
+}));
+vi.mock("@/features/codex/codexRelationApi", () => ({
+  listCodexRelations: listRelations,
+}));
+vi.mock("@/features/codex/codexStore", () => ({
+  useCodexStore: (select: (state: unknown) => unknown) =>
+    select({
+      completionTargets: targets,
+      completionTargetsProjectId: "project",
+    }),
+}));
+vi.mock("@/features/editor/codexHighlightStore", () => ({
+  useCodexHighlightStore: (select: (state: unknown) => unknown) =>
+    select({ typeColorMap: { person: { fg: "#123456" } } }),
+}));
+vi.mock("@/features/codex/multiwindow/codexSelectionRouting", () => ({
+  requestOpenInCodex: openEntry,
+}));
+
+describe("ChatMessage — 関係図", () => {
+  const diagram = star(3);
+  const figure = {
+    ...diagram,
+    edges: [{ ...diagram.edges[0], label: "友人" }],
+    note: "<b>注記</b>",
+  };
+  const record = { name: "show_figure", figure };
+  const relation = {
+    fromCodexId: "entry-0",
+    toCodexId: "entry-1",
+    directionality: "directed",
+    label: "友人",
+    inverseLabel: null,
+  };
+
+  it("検査に通る記録だけを描き、注記と現在の項目を表示し、項目を開く", async () => {
+    listRelations.mockResolvedValue([]);
+    renderMsg({
+      metadata: JSON.stringify({
+        tool_calls: [
+          { ...record, name: "other" },
+          { name: "show_figure" },
+          { ...record, figure: { ...figure, note: { text: "invalid" } } },
+          record,
+        ],
+      }),
+    });
+    const svg = await screen.findByRole("group");
+    expect(screen.getAllByText("chat.userQuestion.aiGenerated")).toHaveLength(
+      1,
+    );
+    expect(screen.getByText(figure.note).closest(".chat-figure")).toBeNull();
+    expect(
+      screen.getByText("chat.userQuestion.aiGenerated").closest(".chat-figure"),
+    ).toBeNull();
+    expect(screen.getByText(/項目2.*chatFigure.missingEntry/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /項目2/ })).toBeNull();
+    const current = screen.getByRole("button", { name: "現在名" });
+    expect(current.querySelector("g")?.getAttribute("style")).toContain(
+      "#123456",
+    );
+    fireEvent.click(current);
+    expect(openEntry).toHaveBeenCalledWith("entry-0");
+    await waitFor(() =>
+      expect(
+        svg.querySelector("path[stroke]")?.getAttribute("stroke-dasharray"),
+      ).toBe("6 4"),
+    );
+    expect(listRelations).toHaveBeenCalledTimes(1);
+    expect(listRelations).toHaveBeenCalledWith("project");
+  });
+
+  it("関係の変更を反映し、取得失敗時や古い応答では線と一覧を分類しない", async () => {
+    listRelations.mockResolvedValueOnce([relation]);
+    renderMsg({ metadata: JSON.stringify({ tool_calls: [record] }) });
+    const svg = await screen.findByRole("group");
+    fireEvent.click(screen.getByText("chatFigure.textView"));
+    expect(await screen.findByText(/chatFigure.registered/)).toBeTruthy();
+    const line = svg.querySelector("path[stroke]")!;
+    expect(line.getAttribute("stroke-dasharray")).toBeNull();
+    await act(() => notifyCodexRelationsChanged("other-project"));
+    expect(screen.getByText(/chatFigure.registered/)).toBeTruthy();
+    listRelations.mockResolvedValueOnce([]);
+    await act(() => notifyCodexRelationsChanged("project"));
+    expect(screen.getByText(/chatFigure.aiRead/)).toBeTruthy();
+    expect(line.getAttribute("stroke-dasharray")).toBe("6 4");
+
+    let finish!: (rows: unknown[]) => void;
+    listRelations.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    await act(() => notifyCodexRelationsChanged("project"));
+    expect(screen.getByText(/chatFigure.aiRead/)).toBeTruthy();
+    expect(line.getAttribute("stroke-dasharray")).toBe("6 4");
+    listRelations.mockRejectedValueOnce(new Error("unavailable"));
+    await act(() => notifyCodexRelationsChanged("project"));
+    await act(() => finish([relation]));
+    expect(screen.queryByText(/chatFigure\.(aiRead|registered)/)).toBeNull();
+    expect(screen.getByText(/現在名 → 相手: 友人/)).toBeTruthy();
+    expect(line.getAttribute("stroke-dasharray")).toBe("2 4");
+  });
+});
 
 const LEAKED_CONTENT =
   "検索を行います。\n" +

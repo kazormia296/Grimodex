@@ -2,7 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
-import { streamShotBackend } from "./mastraSingleShot.js";
+import {
+  singleShotAgentBackend,
+  streamShotBackend,
+  type SingleShotRoundTrip,
+} from "./mastraSingleShot.js";
 import {
   createRoundTripStreamTap,
   mainRoundTripStreamTap,
@@ -105,6 +109,45 @@ describe("round trip stream tap", () => {
     dispose();
     expect(tap.size()).toBe(0);
   });
+
+  it.each([false, true])(
+    "門 %s で inline の事象を同じ順で窓に届け、開いた時だけ tap を使う",
+    async (open) => {
+      const send = vi.fn();
+      windows.push({ isDestroyed: () => false, webContents: { send } });
+      const streamId = "inline-1";
+      const events = [
+        ["inline-ai:stream-chunk", { streamId, delta: "a" }],
+        ["inline-ai:stream-chunk", { streamId, delta: "b" }],
+        ["inline-ai:stream-done", { streamId }],
+      ] as const;
+      let emit: (channel: string, payload: unknown) => void;
+      const backend = {
+        onEvent: (observer: typeof emit) => {
+          emit = observer;
+        },
+        sendInlineAiStream: async () => {
+          for (const [channel, payload] of events) {
+            expect(mainRoundTripStreamTap.size()).toBe(open ? 1 : 0);
+            emit(channel, payload);
+          }
+          expect(mainRoundTripStreamTap.size()).toBe(0);
+        },
+      } as unknown as NapiBackendLike;
+      registerEventBus(backend, observeMainBackendEvent);
+      const run = vi.fn<SingleShotRoundTrip>(({ request, send }) =>
+        send(request, {}),
+      );
+      const routed = singleShotAgentBackend(backend, open, run);
+      await routed.sendInlineAiStream!(
+        { streamId, messages: [{ role: "user", content: "本文" }] },
+        {},
+        "fixture",
+      );
+      expect(run).toHaveBeenCalledTimes(open ? 1 : 0);
+      expect(send.mock.calls.map((call) => call.slice(1, 3))).toEqual(events);
+    },
+  );
 
   it("Native の事象が observer を通って窓と tap に届く", async () => {
     const indexSource = fs.readFileSync(

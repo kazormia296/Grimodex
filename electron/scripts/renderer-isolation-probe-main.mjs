@@ -22,6 +22,7 @@ import path from "node:path";
 
 import { app, BrowserWindow, protocol, session } from "electron";
 
+import { probeView } from "./packaged-smoke/view-probe.mjs";
 import { installDownloadGuard } from "../main/downloadGuard.ts";
 import { createProfileDataGuard } from "../main/profileDataGuard.ts";
 import { buildHostResolverRules } from "../main/rendererContainment.ts";
@@ -211,6 +212,20 @@ async function main() {
   const contents = win.webContents;
   const prefs = contents.getLastWebPreferences();
   const productTitle = win.getTitle();
+  let view;
+  if (!legacyControl) {
+    const cdp = contents.debugger;
+    cdp.attach();
+    try {
+      view = await probeView(
+        (method, params, sessionId) =>
+          cdp.sendCommand(method, params, sessionId),
+        Number(env.PROBE_VIEW_PORT),
+      );
+    } finally {
+      cdp.detach();
+    }
+  }
 
   await contents.executeJavaScript(
     `globalThis.__probe = ${JSON.stringify({ port, nonce })}`,
@@ -290,6 +305,7 @@ async function main() {
     },
     countermeasure,
     legacyControl,
+    view,
     rendererResults,
     title: {
       product: productTitle,

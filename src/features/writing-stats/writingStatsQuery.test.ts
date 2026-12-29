@@ -41,6 +41,7 @@ vi.mock("@/db/schema", () => {
       payload: column("payload"),
       projectId: column("projectId"),
       domain: column("domain"),
+      opType: column("opType"),
     },
   };
 });
@@ -154,6 +155,31 @@ describe("insertedCharsForEvent", () => {
 });
 
 describe("loadWritingStatsData", () => {
+  it.each([
+    ['{"via":"codexRename"}', 0],
+    ['{ "via": "codexRename" }', 0],
+    ['{"via":"codexRename"', 1],
+    ["{}", 1],
+    ['{"via":"other"}', 1],
+  ] as const)("改名の本文通知だけ除く: %s", async (payload, count) => {
+    _clearInsertedCharsCache();
+    const timestamp = 1_800_000_000_000;
+    h.rows = [
+      {
+        id: 1,
+        projectId: "p1",
+        domain: "editor",
+        opType: "scene.content_update",
+        entityType: "tree_batch",
+        sceneId: "s1",
+        timestamp,
+        payload,
+      },
+    ];
+    const { events } = await loadWritingStatsData("p1", [], timestamp);
+    expect(events).toEqual(count ? [{ timestamp, chars: 0 }] : []);
+  });
+
   it("keeps identity-correction rows out of the existing editor statistics", async () => {
     const now = 1_800_000_000_000;
     const timestamp = now - 1_000;
@@ -163,6 +189,7 @@ describe("loadWritingStatsData", () => {
         id: 1,
         projectId: "p1",
         domain: "editor",
+        opType: "doc.step",
         timestamp,
         payload: JSON.stringify({
           steps: [
