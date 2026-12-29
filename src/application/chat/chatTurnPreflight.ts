@@ -1,6 +1,11 @@
-import { toolsForChatRoute } from "@/../electron/shared/chatFigureTool";
+import { CHAT_FIGURES_OPEN } from "@/../electron/shared/chatFigureAvailability";
+import {
+  SHOW_FIGURE,
+  toolsForChatRoute,
+} from "@/../electron/shared/chatFigureTool";
 import {
   captureChatContextPreparationSnapshot,
+  captureFigureHistory,
   type ChatContextPreparationSnapshot,
   type ChatContextPreparationSnapshotInput,
 } from "./chatContextPreparation";
@@ -592,6 +597,21 @@ export function createChatTurnPreflight(
           includeMapBoard: preparationSeed.includeMapBoard,
           mapBoardId: preparationSeed.mapBoardId,
         };
+        if (
+          CHAT_FIGURES_OPEN &&
+          !publicWebSearchPath &&
+          useAgentPath &&
+          agentModeForThisSend &&
+          turnAgentToolsSnapshot.some(({ name }) => name === SHOW_FIGURE)
+        ) {
+          snapshotInput.showFigureAvailable = true;
+          if (activeSessionId) {
+            snapshotInput.figureHistory = captureFigureHistory(
+              activeSessionId,
+              initialMessages,
+            );
+          }
+        }
         const preparationSnapshot =
           captureChatContextPreparationSnapshot(snapshotInput);
         const sessionId = activeSessionId ?? "";
