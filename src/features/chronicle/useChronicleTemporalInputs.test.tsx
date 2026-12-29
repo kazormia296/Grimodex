@@ -159,7 +159,20 @@ describe("useChronicleTemporalInputs", () => {
     await waitFor(() =>
       expect(result.current.error?.message).toBe("temporal read failed"),
     );
-    expect(result.current.inputs).toBeNull();
+    expect(result.current.inputs).toBe(inputs);
+  });
+
+  it("reloads when a scene's temporal value changes without a version change", async () => {
+    const dated = { ...event(1), id: "scene:one", startTime: 10 };
+    const { result, rerender } = renderHook(
+      ({ startTime }) =>
+        useChronicleTemporalInputs(scope, true, [{ ...dated, startTime }], []),
+      { initialProps: { startTime: 10 } },
+    );
+    await waitFor(() => expect(result.current.inputs).toBe(inputs));
+    rerender({ startTime: 11 });
+    await waitFor(() => expect(mocks.read).toHaveBeenCalledTimes(2));
+    expect(result.current.inputs).toBe(inputs);
   });
 
   it("does not invoke the native read in the browser mock", () => {

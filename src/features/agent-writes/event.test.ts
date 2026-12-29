@@ -323,6 +323,25 @@ describe("event detail の AI 帰属焼込 (#2)", () => {
     });
   });
 
+  it.each([
+    [{}, "unknown"],
+    [{ startTime: null, startGranularity: "none" }, "unknown"],
+    [{ startTime: 0 }, "exact"],
+    [{ precision: "approx" }, "approx"],
+  ] as const)(
+    "agentCreateEvent は日付に合わせて確度を補う: %j",
+    async (fields, precision) => {
+      await agentCreateEvent({
+        requestId: "event-precision",
+        title: "t",
+        ...fields,
+      });
+      expect(h.invoke).toHaveBeenCalledWith("agent_event_create", {
+        payload: expect.objectContaining({ precision }),
+      });
+    },
+  );
+
   it("granularity 省略を native 推論へ渡し、日付を none で上書きしない", async () => {
     await agentCreateEvent({
       requestId: "event-dated-create",

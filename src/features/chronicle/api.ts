@@ -152,7 +152,7 @@ export async function createEvent(
       ...(data.endGranularity !== undefined
         ? { endGranularity: data.endGranularity }
         : {}),
-      precision: data.precision ?? "exact",
+      precision: data.precision,
       kind: data.kind ?? "generic",
       revealSceneId: data.revealSceneId ?? null,
     },

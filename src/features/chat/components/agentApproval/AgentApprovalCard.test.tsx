@@ -378,6 +378,26 @@ describe("AgentApprovalCard", () => {
     ],
   };
 
+  it("shows unknown rather than exact for an undated create preview", async () => {
+    const { api } = fakeApi(
+      awaiting({
+        ...DATED,
+        fields: [
+          { field: "startTime", before: null, after: null },
+          {
+            field: "precision",
+            before: null,
+            after: { kind: "text", text: "unknown" },
+          },
+        ],
+      }),
+    );
+    await mount(api);
+    const precision = screen.getByTestId("approval-after-precision");
+    expect(precision).toHaveTextContent("chronicle.precision.unknown");
+    expect(precision).not.toHaveTextContent("chronicle.precision.exact");
+  });
+
   it("formats dates with the project calendar before offering approval", async () => {
     chronicle.getProjectCalendar.mockResolvedValue({});
     chronicle.calendarFromRow.mockReturnValue({
