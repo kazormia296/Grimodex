@@ -2138,6 +2138,29 @@ pub fn get(db: &Database, id: String) -> anyhow::Result<Value> {
     Ok(Value::Object(detail))
 }
 
+/// 伏線と Codex の項目の紐づけを 1 件書く。既にあれば書かずに false。
+fn insert_codex_link_in_tx(
+    conn: &Connection,
+    foreshadow_id: &str,
+    codex_id: &str,
+) -> anyhow::Result<bool> {
+    Ok(conn.execute(
+        "INSERT OR IGNORE INTO foreshadow_codex_links
+        (foreshadow_id, codex_entry_id) VALUES (?1, ?2)",
+        params![foreshadow_id, codex_id],
+    )? == 1)
+}
+
+/// 項目の復元で紐づけを 1 件戻す。削除で紐づけが消える時と同じく伏線の版は変えないので、
+/// 削除の前に積んだ取り消しはそのまま当たる。呼び手は、伏線が同じ作品にあることを確かめる。
+pub(crate) fn restore_codex_link_in_tx(
+    conn: &Connection,
+    foreshadow_id: &str,
+    codex_id: &str,
+) -> anyhow::Result<bool> {
+    insert_codex_link_in_tx(conn, foreshadow_id, codex_id)
+}
+
 pub fn link_codex(db: &Database, payload: ForeshadowCodexLinkPayload) -> anyhow::Result<Value> {
     link_codex_with_context(db, payload, None)
 }
@@ -2204,11 +2227,7 @@ fn link_codex_with_context(
                 "foreshadow Codex link cannot cross projects"
             );
             let before = load_foreshadow_row_in_tx(conn, &payload.foreshadow_id)?;
-            let changed = conn.execute(
-                "INSERT OR IGNORE INTO foreshadow_codex_links
-                (foreshadow_id, codex_entry_id) VALUES (?1, ?2)",
-                params![payload.foreshadow_id, payload.codex_id],
-            )? == 1;
+            let changed = insert_codex_link_in_tx(conn, &payload.foreshadow_id, &payload.codex_id)?;
             let result = finish_foreshadow_child_write(
                 conn,
                 &payload.foreshadow_id,

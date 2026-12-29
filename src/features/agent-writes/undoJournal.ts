@@ -1,3 +1,7 @@
+import type {
+  LinkRestoreResult,
+  LinkSnapshot,
+} from "@/../electron/shared/ipcContract";
 import { invoke } from "@/lib/tauri";
 import { CODEX_HISTORY_CONTENT_ADDED, hasIpcErrorCode } from "@/lib/ipcOutcome";
 import { getCurrentProjectId } from "@/features/project/projectStore";
@@ -35,16 +39,28 @@ function replayRequestKey(
   return `${projectId}\0${journalId}\0${direction}`;
 }
 
-export async function applyUndoJournal(
+type ReplayLinks = { linkReceiptId?: string } | { collectLinks: true };
+type ReplayReceipt = LinkRestoreResult & { linkSnapshot?: LinkSnapshot };
+
+export function applyUndoJournal(
   journalId: string,
   direction: "undo" | "redo",
   explicitRequestId?: string,
-): Promise<number | undefined> {
+): Promise<number | undefined>;
+export function applyUndoJournal(
+  journalId: string,
+  direction: "undo" | "redo",
+  links: ReplayLinks,
+): Promise<ReplayReceipt | undefined>;
+export async function applyUndoJournal(
+  journalId: string,
+  direction: "undo" | "redo",
+  options?: string | ReplayLinks,
+): Promise<number | undefined | ReplayReceipt> {
   const projectId = getCurrentProjectId();
-  return runOrdinaryTimelapseBodyReplacement<
-    number | undefined,
-    number | undefined
-  >(
+  const explicitRequestId = typeof options === "string" ? options : undefined;
+  const links = typeof options === "object" ? options : undefined;
+  return runOrdinaryTimelapseBodyReplacement(
     { projectId },
     {
       commit: async () => {
@@ -57,8 +73,11 @@ export async function applyUndoJournal(
         pendingReplayRequestIds.set(key, requestId);
         let releaseRequestId = false;
         try {
-          const response = await invoke<unknown>("agent_apply_undo_journal", {
+          const response = await invoke<
+            ReplayReceipt & { undoJournalId: string }
+          >("agent_apply_undo_journal", {
             payload: {
+              ...links,
               requestId,
               projectId,
               sessionId: getRecorderSessionId(),
@@ -71,6 +90,8 @@ export async function applyUndoJournal(
             },
           });
           releaseRequestId = true;
+          if (links)
+            return response?.undoJournalId === journalId ? response : undefined;
           return writtenVersionOf(journalId, response);
         } catch (error) {
           releaseRequestId = hasIpcErrorCode(

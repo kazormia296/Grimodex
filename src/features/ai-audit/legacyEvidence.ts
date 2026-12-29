@@ -10,6 +10,7 @@ import {
 import { alias } from "drizzle-orm/sqlite-core";
 
 import { db } from "@/db/client";
+import { SCENE_RESTORE_KEYS } from "@/features/trash-bin/types";
 import {
   abComparisonRuns,
   abComparisons,
@@ -1258,7 +1259,7 @@ function classifyTrashRow(row: Readonly<Record<string, unknown>>): {
  * - `stickies`／`stickiesUnreadable`：Editor の付箋は監査の対象外（editor_stickies は書き出さない）。
  * - `phases`／`phasesUnreadable`：Codex のフェーズ（hidden の内容を含む）の写し。
  */
-const TRASH_RESTORE_ONLY_FIELDS = [
+const COMMON_TRASH_RESTORE_FIELDS = [
   "stickies",
   "phases",
   "phasesUnreadable",
@@ -1267,12 +1268,25 @@ const TRASH_RESTORE_ONLY_FIELDS = [
   "readings",
 ] as const;
 
-function withoutTrashRestoreOnlyFields(
+const TRASH_RESTORE_ONLY_FIELDS = new Map<string, readonly string[]>([
+  [
+    "scene",
+    [...SCENE_RESTORE_KEYS, "chronicleUnreadable", "aliasesUnreadable"],
+  ],
+  ["codex-entry", ["tagsCache", "sourceChatMessageId"]],
+  ["snippet", ["usageCount", "sourceChatMessageId"]],
+]);
+
+export function withoutTrashRestoreOnlyFields(
   scopedRow: LegacyEvidenceScopedRow,
 ): LegacyEvidenceScopedRow {
   const parsed = parseJsonSafely(scopedRow.row.payload).parsed;
   if (!parsed || typeof parsed !== "object") return scopedRow;
-  const present = TRASH_RESTORE_ONLY_FIELDS.filter((key) => key in parsed);
+  const fields =
+    TRASH_RESTORE_ONLY_FIELDS.get(String(scopedRow.row.subKind)) ?? [];
+  const present = [...COMMON_TRASH_RESTORE_FIELDS, ...fields].filter(
+    (key) => key in parsed,
+  );
   // 場面の控えは、行の選択と同じく未配置ビートを空配列として書き出す。
   const emptyBeats = scopedRow.row.subKind === "scene" && "beats" in parsed;
   if (present.length === 0 && !emptyBeats) return scopedRow;

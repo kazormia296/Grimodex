@@ -115,6 +115,9 @@ function SessionItem({
 }: SessionItemProps) {
   const [isEditing, setIsEditing] = useState(false);
   const [editValue, setEditValue] = useState(session.title);
+  const waiting = useChatStore((state) =>
+    state.pendingUserQuestionBySession?.has(session.id),
+  );
   const [menuOpen, setMenuOpen] = useState(false);
   const menuTriggerRef = useRef<HTMLButtonElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -255,6 +258,9 @@ function SessionItem({
           <p className="truncate text-xs font-medium text-foreground">
             {session.title}
           </p>
+        )}
+        {waiting && (
+          <p className="text-xs text-primary">{t("chat.waitingForAnswer")}</p>
         )}
         <p className="text-[10px] text-muted-foreground">{date}</p>
       </div>
