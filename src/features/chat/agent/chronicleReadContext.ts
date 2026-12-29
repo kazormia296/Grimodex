@@ -62,7 +62,10 @@ export function createLegacyChronicleReadContext(
       };
     },
     listAuthorOrders: (projectId) =>
-      invoke("narrative_author_order_list", { projectId }),
+      invoke("narrative_author_order_list", {
+        projectId,
+        skipBrokenRows: true,
+      }),
     countTokens: (text) => countTokens(text),
     getUiLanguage: () => (i18next.language === "en" ? "en" : "ja"),
     chronicle: {

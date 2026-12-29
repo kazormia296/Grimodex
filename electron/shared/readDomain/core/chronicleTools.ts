@@ -27,7 +27,6 @@ import { sortChronicleEvents } from "../features/chronicle/chronicleOrder.js";
 import type {
   EventRow,
   ParticipantRow,
-  SceneEventRow,
 } from "../features/chronicle/eventRows.js";
 import { CHRONICLE_AUTHOR_ORDERS_FOR_AI } from "./chronicleAuthorOrderFlag.js";
 import { projectAuthorOrders } from "./chronicleAuthorOrders.js";
@@ -181,8 +180,8 @@ async function readToolVisibility(
   const tree = ctx.getTreeState();
   if (tree.projectId !== projectId)
     throw new Error("Chronicle project changed");
-  // 人物の経歴は可視性を確かめた後で場面との結び付きを読む。全ツールでその読取を再利用する。
-  const ordersFor = (sceneEvents: readonly SceneEventRow[]) =>
+  // 軸は登録と同じ時点のものを使い、別途読んだ場面の結び付きで補わない。
+  const ordersFor = () =>
     projectAuthorOrders(
       orders,
       projectId,
@@ -191,7 +190,6 @@ async function readToolVisibility(
       visibility.hidden,
       tree.nodes,
       ctx.chronicle.getReadingOrder(tree.nodes),
-      sceneEvents,
     );
   return { ...visibility, ordersFor };
 }
@@ -269,7 +267,7 @@ export async function listEvents(
     }),
     ctx.resultTokenCap,
     ctx.countTokens,
-    ordersFor?.(sceneEvents),
+    ordersFor?.(),
   );
   const primaryByEvent =
     finishExposure && new Map(filtered.map((e) => [e.id, e.primaryCodexId]));
@@ -434,7 +432,7 @@ export async function getEventDetail(
       "get_event_detail",
       content,
       `Event '${ev.title}'`,
-      ordersFor?.(allSceneEvents),
+      ordersFor?.(),
     ),
     ...finishExposure?.([
       ...(content.primaryCharacter !== null && ev.primaryCodexId != null
@@ -545,7 +543,7 @@ export async function getCharacterTimeline(
     }),
     ctx.resultTokenCap,
     ctx.countTokens,
-    ordersFor?.(sceneEvents),
+    ordersFor?.(),
   );
   return {
     name: "get_character_timeline",
@@ -656,7 +654,7 @@ export async function getChronicleState(
       "get_chronicle_state",
       content,
       `Chronicle state at scene (${anchor.source})`,
-      ordersFor?.(sceneEvents),
+      ordersFor?.(),
     ),
     ...finishExposure?.([
       ...snapshot.characters.map(({ codexId }) => codexId),

@@ -211,9 +211,15 @@ describe("年表の読み取り結果の前後登録", () => {
     events,
     sceneEvents: events.map(({ id }) => ({ sceneId: "s1", eventId: id })),
   });
-  const order = (before: object, after: object) => ({
+  const order = (
+    before: object,
+    after: object,
+    beforeAxes: readonly unknown[] = [main],
+    afterAxes: readonly unknown[] = [main],
+  ) => ({
     before,
     after,
+    axes: { before: beforeAxes, after: afterAxes },
     seen: {
       before: before === start ? { version: 0, queryIdentity: main } : 0,
       after: 0,
@@ -310,13 +316,19 @@ describe("年表の読み取り結果の前後登録", () => {
       enableOrders();
       const narrativeAuthorOrderList = vi.fn(async () =>
         JSON.stringify({
-          orders: [order(start, item("a")), order(start, item("b"))],
+          orders: [
+            order(start, item("a")),
+            order(start, item("b"), [main], [null]),
+          ],
           skippedBroken: 1,
         }),
       );
       const { executors } = makeCtx({
         events,
-        sceneEvents: [{ sceneId: "s1", eventId: "a" }],
+        sceneEvents: [
+          { sceneId: "s1", eventId: "a" },
+          { sceneId: "s3", eventId: "b" },
+        ],
         listAuthorOrders: (id) =>
           readMainAuthorOrders({ narrativeAuthorOrderList }, {}, id),
       });
@@ -343,7 +355,7 @@ describe("年表の読み取り結果の前後登録", () => {
   });
 
   const scenePair = (left: object, right: object) => ({
-    ...order(start, { kind: "scene", sceneId: "s2" }),
+    ...order(start, { kind: "scene", sceneId: "s2" }, [left], [right]),
     seen: {
       before: { version: 0, queryIdentity: left },
       after: { version: 0, queryIdentity: right },
@@ -351,12 +363,100 @@ describe("年表の読み取り結果の前後登録", () => {
   });
   const alternate = { ...main, timeline: exact("timeline:other") };
   const unset = { kind: "unresolved", reason: "author-unset" };
+  const legacy = { kind: "unresolved", reason: "legacy-axis-unknown" };
+  const unresolved = (axis: object) => ({
+    timeline: axis,
+    worldline: axis,
+    narrativeLayer: axis,
+  });
+
+  it.each([
+    ["端にない主軸の場面", [main]],
+    ["結び付きなし", []],
+    ["主軸と未設定の場面", [main, unresolved(legacy)]],
+  ] as const)(
+    "出来事だけの登録（%s）を主軸の1組として返す",
+    async (_, axes) => {
+      enableOrders();
+      const { executors } = makeCtx({
+        events,
+        sceneEvents: ["a", "b"].flatMap((eventId) =>
+          axes.map((_, index) => ({ eventId, sceneId: `s${index + 1}` })),
+        ),
+        listAuthorOrders: async () => [order(item("a"), item("b"), axes, axes)],
+      });
+      expect((await executors.list_events({})).content).toHaveProperty(
+        "authorOrders",
+        {
+          registered: [pair("a", "b")],
+          inferred: [],
+        },
+      );
+    },
+  );
+
+  it.each([
+    ["legacy-axis-unknown 同士", unresolved(legacy), unresolved(legacy)],
+    ["主軸と author-unset", main, unresolved(unset)],
+  ] as const)(
+    "場面の組（%s）は主軸として0組から1組に増える",
+    async (_, left, right) => {
+      enableOrders();
+      const { executors } = makeCtx({
+        listAuthorOrders: async () => [scenePair(left, right)],
+      });
+      expect((await executors.list_events({})).content).toHaveProperty(
+        "authorOrders",
+        {
+          registered: [
+            {
+              before: { kind: "scene", title: "scene-s1" },
+              after: { kind: "scene", title: "scene-s2" },
+              relation: "before",
+            },
+          ],
+          inferred: [],
+        },
+      );
+    },
+  );
+
+  it("検証に失敗した場面を seen の主軸で補わない", async () => {
+    enableOrders();
+    const { executors } = makeCtx({
+      listAuthorOrders: async () => [
+        { ...scenePair(main, main), axes: { before: [null], after: [main] } },
+      ],
+    });
+    expect((await executors.list_events({})).content).toHaveProperty(
+      "authorOrders",
+      {
+        registered: [],
+        inferred: [],
+        omitted: 1,
+      },
+    );
+  });
+
+  it("行の読み取り中の SQL 障害は省略せず道具のエラーになる", async () => {
+    enableOrders();
+    const failure = new Error("no such column: version");
+    const narrativeAuthorOrderList = vi.fn(async () => {
+      throw failure;
+    });
+    const { executors } = makeCtx({
+      listAuthorOrders: (id) =>
+        readMainAuthorOrders({ narrativeAuthorOrderList }, {}, id),
+    });
+    await expect(executors.list_events({})).rejects.toBe(failure);
+    expect(narrativeAuthorOrderList).toHaveBeenCalledExactlyOnceWith(
+      "p1",
+      true,
+    );
+  });
+
   it.each([
     ["時間軸が未解決", { ...main, timeline: unset }],
-    [
-      "全軸が未設定",
-      { timeline: unset, worldline: unset, narrativeLayer: unset },
-    ],
     ["時間軸が異なる", alternate],
     ["世界線が異なる", { ...main, worldline: exact("worldline:other") }],
     ["物語層が異なる", { ...main, narrativeLayer: exact("layer:other") }],
@@ -383,7 +483,7 @@ describe("年表の読み取り結果の前後登録", () => {
           { eventId: "b", sceneId: "s2" },
         ],
         listAuthorOrders: async () => [
-          order(item("a"), item("b")),
+          order(item("a"), item("b"), [alternate, alternate], [alternate]),
           scenePair(alternate, alternate),
         ],
       });
@@ -404,13 +504,15 @@ describe("年表の読み取り結果の前後登録", () => {
   );
 
   it.each([
-    ["結び付きなし", []],
     ["軸の情報なし", ["s3"]],
     ["一部の軸が不明", ["s1", "s3"]],
     ["複数軸に結び付き", ["s1", "s2"]],
     ["相手と別軸", ["s2"]],
   ] as const)("出来事（%s）の登録と推移を送らない", async (_, ids) => {
     enableOrders();
+    const axes = ids.map((id) =>
+      id === "s1" ? main : id === "s2" ? alternate : null,
+    );
     const { executors } = makeCtx({
       events,
       sceneEvents: [
@@ -418,8 +520,8 @@ describe("年表の読み取り結果の前後登録", () => {
         { eventId: "b", sceneId: "s1" },
       ],
       listAuthorOrders: async () => [
-        order(start, item("a")),
-        order(item("a"), item("b")),
+        order(start, item("a"), [main], axes),
+        order(item("a"), item("b"), axes),
         scenePair(main, alternate),
       ],
     });

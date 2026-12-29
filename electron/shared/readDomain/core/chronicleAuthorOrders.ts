@@ -5,7 +5,6 @@ import type {
 import type {
   EventRow,
   ParticipantRow,
-  SceneEventRow,
 } from "../features/chronicle/eventRows.js";
 
 const MAX_PAIRS = 200;
@@ -16,12 +15,28 @@ function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-// 画面の timeAxisKey と同じ 3 参照を比較する。AI 向けには未解決の軸を主軸で補わない。
-function sceneAxis(seen: unknown) {
-  if (!record(seen) || !record(seen.queryIdentity)) return null;
-  const { timeline, worldline, narrativeLayer } = seen.queryIdentity;
+// shared から renderer の authorTimeAxis は参照できない。検証済みの 3 軸だけを同じ規則で比べる。
+const primary = JSON.stringify([
+  "timeline:main",
+  "worldline:prime",
+  "layer:manuscript",
+]);
+function sceneAxis(identity: unknown) {
+  if (!record(identity)) return null;
+  const { timeline, worldline, narrativeLayer } = identity;
+  const axes = [timeline, worldline, narrativeLayer];
+  if (
+    axes.every(
+      (axis) =>
+        record(axis) &&
+        axis.kind === "unresolved" &&
+        (axis.reason === "legacy-axis-unknown" ||
+          axis.reason === "author-unset"),
+    )
+  )
+    return primary;
   const refs: string[] = [];
-  for (const axis of [timeline, worldline, narrativeLayer]) {
+  for (const axis of axes) {
     if (
       !record(axis) ||
       axis.kind !== "exact" ||
@@ -35,6 +50,19 @@ function sceneAxis(seen: unknown) {
   return JSON.stringify(refs);
 }
 
+function endpointAxis(item: Item, identities: unknown) {
+  if (!Array.isArray(identities)) return null;
+  if (item.kind === "scene" && identities.length !== 1) return null;
+  // 空配列は有効な場面への結び付きなし。検証できなかった場面は null として残る。
+  let common: string | undefined;
+  for (const identity of identities) {
+    const axis = sceneAxis(identity);
+    if (!axis || (common !== undefined && common !== axis)) return null;
+    common = axis;
+  }
+  return common ?? primary;
+}
+
 export function projectAuthorOrders(
   list: ChronicleAuthorOrderList,
   projectId: string,
@@ -43,7 +71,6 @@ export function projectAuthorOrders(
   hidden: ReadonlySet<string>,
   nodes: readonly CoreTreeNode[],
   readingOrder: ReadonlyMap<string, number>,
-  sceneEvents: readonly SceneEventRow[],
 ) {
   const rows = Array.isArray(list) ? list : list.orders;
   if (!Array.isArray(rows)) throw new Error("Invalid author order list");
@@ -83,7 +110,7 @@ export function projectAuthorOrders(
     if (event && event.version === seen) return event.item;
   }
 
-  // 一覧の後ろにある場面も先に集める。同じ端に不明・不一致が一つでもあれば軸を借りない。
+  // 同じ端に不明・不一致が一つでもあれば軸を借りない。seen は版の照合専用。
   const axes = new Map<Item, string | null>();
   function addAxis(item: Item, axis: string | null) {
     const previous = axes.get(item);
@@ -93,13 +120,12 @@ export function projectAuthorOrders(
     if (!record(row) || !record(row.seen)) continue;
     for (const side of ["before", "after"] as const) {
       const item = resolve(row[side], row.seen[side]);
-      if (item?.kind === "scene") addAxis(item, sceneAxis(row.seen[side]));
+      if (item)
+        addAxis(
+          item,
+          endpointAxis(item, record(row.axes) ? row.axes[side] : null),
+        );
     }
-  }
-  for (const { eventId, sceneId } of sceneEvents) {
-    const event = visible.get(eventId);
-    const scene = scenes.get(sceneId);
-    if (event) addAxis(event.item, (scene && axes.get(scene)) ?? null);
   }
 
   const edges = new Map<Item, Set<Item>>();
@@ -140,8 +166,9 @@ export function projectAuthorOrders(
   const result = { registered, inferred, ...(omitted > 0 && { omitted }) };
   const more = { ...result, notice: "ほかにも登録があります" };
   if (overflow) return more;
+  for (const next of edges.values()) next.clear();
   for (const { before, after, relation } of registered) {
-    if (relation === "conflict") edges.get(before)?.delete(after);
+    if (relation === "before") edges.get(before)?.add(after);
   }
   // 登録を優先し、公開できる辺だけを幅優先でたどる。複数経路でも同じ組は一度だけ。
   for (const [before, next] of edges) {
