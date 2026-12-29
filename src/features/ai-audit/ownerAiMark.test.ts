@@ -53,6 +53,11 @@ describe("ownerRowHasAiMark", () => {
     expect(ownerRowHasAiMark("codex_entries", {})).toBe(false);
   });
 
+  it("文字列にしていないオブジェクトと配列の AI の印を見つける", () => {
+    expect(ownerRowHasAiMark("codex_entries", { content: ai })).toBe(true);
+    expect(ownerRowHasAiMark("codex_entries", { content: [ai] })).toBe(true);
+  });
+
   it.each([42, null])("数値と null は AI の印ではない (%s)", (content) => {
     expect(ownerRowHasAiMark("codex_entries", { content })).toBe(false);
   });

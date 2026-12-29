@@ -365,6 +365,31 @@ describe("buildAuthorshipReportV2", () => {
     expect(JSON.stringify(report)).not.toContain("これは本文");
   });
 
+  it("先頭の空白に続く壊れた JSON は uncounted に残し、平文は空白ごと数える", () => {
+    const { unparentedScenes, totals } = buildAuthorshipReportV2({
+      ...empty,
+      unparentedScenes: [
+        scene("1", " {これは本文}"),
+        scene("2", "\n{未完"),
+        scene("3", "\u0085{未完"),
+        scene("4", " 平文"),
+        scene("5", "\uFEFF{未完"),
+      ],
+    });
+    const invalid = {
+      ...zero,
+      uncounted: [{ index: 0, reason: "invalid-json" }],
+    };
+    expect(unparentedScenes.map((s) => s.totals)).toEqual([
+      invalid,
+      invalid,
+      invalid,
+      { ...zero, unmarked: 3, total: 3, humanRatio: 1 },
+      { ...zero, unmarked: 4, total: 4, humanRatio: 1 },
+    ]);
+    expect(totals).toEqual({ ...zero, unmarked: 7, total: 7, humanRatio: 1 });
+  });
+
   it.each(["codexContent", "codexSummary", "snippets"] as const)(
     "%s は壊れた JSON の行だけを uncounted に残す",
     (field) => {

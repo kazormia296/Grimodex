@@ -106,7 +106,7 @@ function sumText(
 ): TextTotals {
   const uncounted: UncountedRow[] = [];
   const totals = sum(items, (text, index) => {
-    if (text.startsWith("{")) {
+    if (/^\p{White_Space}*\{/u.test(text)) {
       let parsed: { type?: unknown };
       try {
         parsed = JSON.parse(text);
