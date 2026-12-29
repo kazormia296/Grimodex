@@ -105,6 +105,44 @@ describe("ChronicleTemporalView", () => {
     );
   });
 
+  it("renders dated scenes with a scene label and keeps scene selection separate", () => {
+    const onSelectEvent = vi.fn();
+    const { getByTestId, queryByTestId } = render(
+      <ChronicleTemporalView
+        events={[
+          ...events,
+          event("scene:dated", "日付のある場面", null),
+          event("scene:undated", "日付のない場面", null),
+        ]}
+        layout={{
+          ...layout,
+          sections: [
+            ...layout.sections,
+            {
+              id: "scene:dated",
+              kind: "scene",
+              stage: 2,
+              earliestStage: 2,
+              latestStage: 2,
+              state: "決定",
+              reasons: [],
+            },
+          ],
+        }}
+        lanes={[]}
+        selectedEventId={null}
+        onSelectEvent={onSelectEvent}
+      />,
+    );
+
+    const scene = getByTestId("temporal-node-scene:dated");
+    expect(scene.textContent).toContain("場面：日付のある場面");
+    expect(scene.style.left).not.toBe("");
+    expect(queryByTestId("temporal-node-scene:undated")).toBeNull();
+    fireEvent.click(scene);
+    expect(onSelectEvent).toHaveBeenCalledWith("scene:dated");
+  });
+
   it("renders fixed stage positions, dashed causality and storage; selection stays interactive", () => {
     const onSelectEvent = vi.fn();
     const { getByTestId } = render(

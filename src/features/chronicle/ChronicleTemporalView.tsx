@@ -118,7 +118,13 @@ export function ChronicleTemporalView({
                 }}
                 title={event.title}
               >
-                {event.title || t("chronicle.untitled", "無題のイベント")}
+                {section.kind === "scene"
+                  ? t("chronicle.extract.scene", "場面：{{title}}", {
+                      title:
+                        event.title ||
+                        t("chronicle.untitledScene", "無題のシーン"),
+                    })
+                  : event.title || t("chronicle.untitled", "無題のイベント")}
               </button>
             ));
           })}

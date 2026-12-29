@@ -32,7 +32,9 @@ export function buildChronicleTemporalViewLayout(
   const eventById = new Map(events.map((event) => [event.id, event]));
   const sections: TemporalViewSection[] = layout.sections.map((section) => ({
     ...section,
-    eventId: eventById.has(section.id) ? section.id : `scene:${section.id}`,
+    eventId: section.id.replace(/^(event|scene):/, (prefix) =>
+      prefix === "event:" ? "" : "scene:",
+    ),
   }));
   const laneKey = (lane: LayoutLane) =>
     lane.unassigned
