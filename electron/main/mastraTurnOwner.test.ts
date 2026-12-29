@@ -11406,28 +11406,123 @@ describe("the session-plan link of a proposal (D9a, D50, D51)", () => {
     });
   });
 
-  it("手順への紐付け中でも停止で表示待ちを閉じ、遅れて完了しても通知しない", async () => {
-    const gate = deferred<{ taskId: string }>();
-    const link = vi.fn(() => gate.promise);
-    const settle = vi.fn(async () => undefined);
-    const observed: { error?: unknown } = {};
+  it.each(["停止", "権限喪失"])(
+    "手順への紐付け書込み中の%sでは、実ポートが pending を failed にして通知しない",
+    async (reason) => {
+      const gate = deferred<void>();
+      const links = new Map<unknown, unknown>();
+      const sessionWorkMain = vi.fn(
+        async (payload: Record<string, unknown>) => {
+          if (payload.op === "read_plan") return onePlan;
+          if (payload.op !== "record_task_link")
+            throw new Error("unexpected op");
+          if (payload.outcome === "pending") await gate.promise;
+          links.set(payload.refId, payload.outcome);
+          return '"recorded"';
+        },
+      );
+      const link = vi.fn(linkSessionPlanProposal);
+      const observed: { error?: unknown } = {};
+      const { h, context, started } = await startProposalTurn(
+        { ...proposalPort, link },
+        observed,
+        { nativeWriterMethods: { sessionWorkMain } as never },
+      );
+      await vi.waitFor(() => expect(sessionWorkMain).toHaveBeenCalledTimes(2));
+      const pending = sessionWorkMain.mock.calls[1]![0];
+      expect(pending).toMatchObject({
+        op: "record_task_link",
+        refId: expect.any(String),
+        outcome: "pending",
+      });
+      if (reason === "停止") {
+        h.owner.cancel(context, { turnId: TURN_A });
+        await started;
+        expect(observed.error).toMatchObject({
+          name: "MastraAgentLoopStopped",
+        });
+        expect(h.owner.slotsInUse()).toBe(1);
+        gate.resolve();
+      } else {
+        h.issued.delete(context.callerIdentity);
+        gate.resolve();
+        await expect(started).rejects.toMatchObject({
+          cause2: "workspace-switch",
+        });
+      }
+      await expect(link.mock.results[0]!.value).rejects.toMatchObject({
+        name: reason === "停止" ? "MastraTurnCancelled" : "MastraTurnAborted",
+      });
+      expect([...links.values()]).toEqual(["failed"]);
+      expect(sessionWorkMain).toHaveBeenCalledTimes(3);
+      expect(sessionWorkMain).toHaveBeenLastCalledWith({
+        ...pending,
+        outcome: "failed",
+      });
+      expect(h.owner.slotsInUse()).toBe(0);
+      expect(questionDeliveries).toHaveLength(0);
+    },
+  );
+
+  it("紐付けの確認後に停止した場合も、遅れて届いた結果を一度だけ failed にする", async () => {
+    const checked = deferred<void>();
+    const gate = deferred<void>();
+    const sessionWorkMain = vi.fn(async (payload: Record<string, unknown>) =>
+      payload.op === "read_plan" ? onePlan : '"recorded"',
+    );
     const { h, context, started } = await startProposalTurn(
-      { stagingIdOf: agentAuthorityStagingIdFor, link, settle },
-      observed,
+      {
+        ...proposalPort,
+        async link(input) {
+          const result = await linkSessionPlanProposal(input);
+          checked.resolve();
+          await gate.promise;
+          return result;
+        },
+      },
+      {},
+      { nativeWriterMethods: { sessionWorkMain } as never },
     );
-    await vi.waitFor(() => expect(link).toHaveBeenCalledOnce());
+    await checked.promise;
     h.owner.cancel(context, { turnId: TURN_A });
-    await flush();
-    expect(observed.error).toMatchObject({ name: "MastraAgentLoopStopped" });
     await started;
-    expect(h.owner.slotsInUse()).toBe(1);
-    gate.resolve({ taskId: "task" });
+    gate.resolve();
     await flush();
-    expect(settle).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ taskId: "task", outcome: "failed" }),
-    );
+    expect(sessionWorkMain).toHaveBeenCalledTimes(3);
+    expect(sessionWorkMain.mock.calls[2]![0]).toEqual({
+      ...sessionWorkMain.mock.calls[1]![0],
+      outcome: "failed",
+    });
     expect(h.owner.slotsInUse()).toBe(0);
     expect(questionDeliveries).toHaveLength(0);
+  });
+
+  it("紐付けの failed 更新も失敗したら固定の警告を出し、確認の例外を保つ", async () => {
+    const sessionWorkMain = vi
+      .fn()
+      .mockResolvedValueOnce(onePlan)
+      .mockResolvedValueOnce('"recorded"')
+      .mockRejectedValueOnce(new Error("native detail"));
+    const stopped = new Error("stopped");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      await expect(
+        linkSessionPlanProposal({
+          backend: { sessionWorkMain },
+          projectId: PROJECT_ID,
+          chatSessionId: `session-${TURN_A}`,
+          stagingId: "stage-1",
+          assertLive: () => {
+            if (sessionWorkMain.mock.calls.length === 2) throw stopped;
+          },
+        }),
+      ).rejects.toBe(stopped);
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        "MASTRA_AGENT_SESSION_PLAN_LINK_SETTLE_FAILED",
+      );
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("sends no proposal and settles nothing when the link refuses (D9a, D50)", async () => {
@@ -11549,6 +11644,12 @@ describe("the session-plan link of a proposal (D9a, D50, D51)", () => {
     ],
   });
 
+  const proposalPort: SessionPlanProposalPort = {
+    stagingIdOf: agentAuthorityStagingIdFor,
+    link: linkSessionPlanProposal,
+    settle: settleSessionPlanProposal,
+  };
+
   it("reads the plan, links pending before delivery, then settles proposed through the owner (D35)", async () => {
     const sessionWorkMain = vi.fn(async (payload: Record<string, unknown>) => {
       if (payload.op === "read_plan") return onePlan;
@@ -11561,17 +11662,12 @@ describe("the session-plan link of a proposal (D9a, D50, D51)", () => {
       }
       throw new Error(`unexpected op ${String(payload.op)}`);
     });
-    const port = {
-      stagingIdOf: agentAuthorityStagingIdFor,
-      link: (input: Parameters<typeof linkSessionPlanProposal>[0]) =>
-        linkSessionPlanProposal(input),
-      settle: (input: Parameters<typeof settleSessionPlanProposal>[0]) =>
-        settleSessionPlanProposal(input),
-    };
     const observed: { error?: unknown } = {};
-    const { h, context, started } = await startProposalTurn(port, observed, {
-      nativeWriterMethods: { sessionWorkMain } as never,
-    });
+    const { h, context, started } = await startProposalTurn(
+      proposalPort,
+      observed,
+      { nativeWriterMethods: { sessionWorkMain } as never },
+    );
     await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
     const question =
       questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
