@@ -90,25 +90,50 @@ async function observeMenu(trigger: () => Promise<HTMLElement>, name: string) {
   };
 }
 
-it.each([
+const beatMenus = [
   [
     "場面の行見出し",
     () => screen.findByText(scene.title),
     "Add beat to this scene",
+    "note",
   ],
   [
     "項目セル",
     () => screen.findByTestId("mx-cell-1-0"),
     "Add beat (with @太郎)",
+    "@太郎 note",
   ],
-] as const)("現状の観測: %s → ビート追加", async (_, trigger, name) => {
-  expect(await observeMenu(trigger, name)).toEqual({
-    inserted: 0,
-    fields: 0,
-    beats: [],
-    scenes: [],
-  });
-});
+] as const;
+
+it.each(beatMenus)(
+  "本体の窓: %s → ビート追加で入力欄が開き、Enter で確定できる",
+  async (_, trigger, name, text) => {
+    expect(await observeMenu(trigger, name)).toEqual({
+      inserted: 1,
+      fields: 1,
+      beats: [[scene.id, text]],
+      scenes: [],
+    });
+  },
+);
+
+it.each(beatMenus)(
+  "別窓: %s → ビート追加で入力欄を開かない",
+  async (_, trigger, name) => {
+    const originalUrl = location.href;
+    history.replaceState(history.state, "", "?window=panel&panel=matrix");
+    try {
+      expect(await observeMenu(trigger, name)).toEqual({
+        inserted: 0,
+        fields: 0,
+        beats: [],
+        scenes: [],
+      });
+    } finally {
+      history.replaceState(history.state, "", originalUrl);
+    }
+  },
+);
 
 it("現状の観測（対照）: 章の行見出し → 場面追加は入力して Enter で確定できる", async () => {
   expect(
