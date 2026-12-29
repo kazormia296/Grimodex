@@ -1,5 +1,6 @@
 import {
   CHRONICLE_EVENT_DATE_REQUIRED,
+  defaultEventCreatePrecision,
   validEventCreateDates,
 } from "@/../electron/shared/chronicleEventDate";
 import { deleteAuthorityRefusalText } from "@/../electron/shared/agentDeleteRefusalText";
@@ -187,13 +188,13 @@ export async function createEventTool(
     return fail("create_event", CHRONICLE_EVENT_DATE_REQUIRED);
   }
   const precision =
-    params.startTime == null && params.precision === undefined
-      ? "unknown"
+    params.precision === undefined
+      ? defaultEventCreatePrecision(params)
       : coercePrecision(params.precision);
   if (!precision) {
     return fail(
       "create_event",
-      "precision is required for dated events and must be one of: exact, approx, unknown",
+      "precision must be one of: exact, approx, unknown",
     );
   }
   if (!requestId?.trim()) {

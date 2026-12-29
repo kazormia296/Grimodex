@@ -32,6 +32,7 @@ import StarterKit from "@tiptap/starter-kit";
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
 import { IPC, NAPI_COMMANDS, WireErrorValue } from "../shared/ipcContract.js";
 import { AI_REQUEST_STOPPED_BY_USER } from "../shared/aiRequestStop.js";
+import { defaultEventCreatePrecision } from "../shared/chronicleEventDate.js";
 import { wrapBackendForProductJourneyAi } from "./productJourneyAi.js";
 import {
   MAIN_EVENT_UPDATE_APPROVAL_SIDECAR,
@@ -12098,7 +12099,12 @@ describe("Mastra の委譲（Stop の確認）", () => {
     };
   }
 
-  function delegatedFixture(tool: typeof tree | typeof body) {
+  function delegatedFixture(
+    tool:
+      | typeof tree
+      | typeof body
+      | { id: string; name: "create_event"; input: Record<string, unknown> },
+  ) {
     const callerIdentity = {
       profileId: "profile",
       callerId: "caller",
@@ -12458,6 +12464,44 @@ describe("Mastra の委譲（Stop の確認）", () => {
         h.stop();
         await started;
       }
+    },
+  );
+
+  it.each([
+    { input: { title: "未定" }, precision: "unknown" },
+    { input: { title: "到着", startTime: 0 }, precision: "exact" },
+    { input: { title: "未定", precision: "approx" }, precision: "approx" },
+  ])(
+    "従来と Mastra の create_event は同じ入力を $precision で保存する",
+    async ({ input, precision }) => {
+      const grant = await issueAgentCapability("create_event", input, 7);
+      const h = delegatedFixture({
+        id: "event-1",
+        name: "create_event",
+        input,
+      });
+      const writer = vi.fn(async () =>
+        JSON.stringify({ entityId: "event", undoJournalId: "undo" }),
+      );
+      h.backend.agentEventCreate = writer;
+
+      // 従来は renderer が既定を補い、Mastra はモデル入力を直接受け取る。
+      const payload = agentCapabilityPayload(grant, {
+        precision: defaultEventCreatePrecision(input),
+        ...input,
+        eventId: grant.expectedEntityId,
+        sessionId: "writer",
+      });
+      const response = await invokeHandler()(
+        { sender: h.context.sender },
+        "agent_event_create",
+        { payload },
+      );
+      expect(response).toMatchObject({ ok: true });
+      expect(writer).toHaveBeenCalledOnce();
+      await h.run();
+      const expected = { ...input, precision };
+      expect(writer.mock.calls).toMatchObject([[expected], [expected]]);
     },
   );
 

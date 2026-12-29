@@ -112,6 +112,15 @@ describe("createEventTool", () => {
     },
   );
 
+  it("日付ありで確度を省略したら exact で作成する", async () => {
+    const input = { title: "到着", startTime: 0 };
+    const result = await createEventTool(input, "create");
+    expect(result.error).toBeUndefined();
+    expect(m.agentCreateEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ ...input, precision: "exact" }),
+    );
+  });
+
   it("日付なしでも明示した確度を変えない", async () => {
     await createEventTool({ title: "未定", precision: "exact" }, "create");
     expect(m.agentCreateEvent).toHaveBeenCalledWith(
@@ -132,14 +141,14 @@ describe("createEventTool", () => {
     [{ title: "undated", startMinute: 0 }, CHRONICLE_EVENT_DATE_REQUIRED],
     [{ title: "undated", endMinute: 0 }, CHRONICLE_EVENT_DATE_REQUIRED],
     [{ title: "undated", precision: "certain" }, "precision"],
-    [{ title: "dated", startTime: 1 }, "precision is required"],
+    [{ title: "dated", startTime: 1, precision: null }, "precision"],
     [
       { title: "dated", startTime: "1", precision: "exact" },
       CHRONICLE_EVENT_DATE_REQUIRED,
     ],
     [
       { title: "dated", startTime: 1, precision: "certain" },
-      "precision is required",
+      "precision must be one of",
     ],
     [
       {
