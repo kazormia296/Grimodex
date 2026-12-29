@@ -8,14 +8,8 @@ import {
   type SettingProposal,
   type ToolCallRecord,
 } from "@/features/chat/agent/agentTypes";
-import {
-  M4_READ_TOOL_NAMES,
-  type M4ReadToolName,
-} from "@/../electron/shared/agentReadToolDefinitions";
-import {
-  MASTRA_UI_TOOL_NAMES,
-  type MastraUiToolName,
-} from "@/../electron/shared/mastraUiToolDefinitions";
+import { M4_READ_TOOL_NAMES } from "@/../electron/shared/agentReadToolDefinitions";
+import { MASTRA_UI_TOOL_NAMES } from "@/../electron/shared/mastraUiToolDefinitions";
 import {
   canShowFigure,
   SHOW_FIGURE,
@@ -31,11 +25,16 @@ import type { ChatStoreSet, SubscribeChatState } from "./chatStoreActionPorts";
 import type { ChatTurnRuntime } from "./chatTurnRuntime";
 import type { ChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
 import { parseMetadataRecord } from "./chatMessageMetadata";
+import { MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN } from "./mastraAgentTurnProductGate";
 
 const MASTRA_MAIN_TOOL_NAMES = [
   ...M4_READ_TOOL_NAMES,
   ...MASTRA_UI_TOOL_NAMES,
-] as const satisfies readonly (M4ReadToolName | MastraUiToolName)[];
+  // 本文提案だけは承認交換を通さず、エディタで採用・却下する。
+  ...(MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN
+    ? (["propose_scene_body"] as const)
+    : []),
+] as const satisfies MastraAgentTurnStartRequest["tools"];
 
 export async function loadMastraTurnEngineDependencies() {
   const [
