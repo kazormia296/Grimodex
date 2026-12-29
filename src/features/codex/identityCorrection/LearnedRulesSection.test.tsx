@@ -77,7 +77,7 @@ async function openConfirm() {
 describe("LearnedRulesSection", () => {
   beforeEach(() => {
     resetCodexStructureExtractionStoreForTests();
-    useReapplyLedgerStore.setState({ busy: {}, pending: {} });
+    useReapplyLedgerStore.setState({ busy: {}, pending: {}, deferred: {} });
     useTreeStore.setState({
       scenes: [{ id: "scene-3", title: "第3章", sortOrder: "a" }],
       hydratedProjectId: "project-1",
@@ -155,6 +155,17 @@ describe("LearnedRulesSection", () => {
       ).not.toBeNull();
       expect(mocks.toastError).not.toHaveBeenCalled();
       expect(screen.queryByTestId("codex-learned-rules-done")).toBeNull();
+      if (step !== "撤回失敗") {
+        expect(useReapplyLedgerStore.getState().pending["project-1"]).toEqual([
+          { id: "retired-rev-1", kind: "retire" },
+        ]);
+        expect(screen.queryByRole("alert")).toBeNull();
+        expect(screen.queryByTestId("codex-learned-rules-failed")).toBeNull();
+        expect(screen.queryByText(/確認待ちへの反映に失敗しました/)).toBeNull();
+        expect(
+          screen.getByRole("button", { name: "もう一度反映する" }),
+        ).toBeEnabled();
+      }
     },
   );
 
@@ -232,6 +243,7 @@ describe("LearnedRulesSection", () => {
     const dialog = await openConfirm();
     fireEvent.click(within(dialog).getByRole("button", { name: "撤回する" }));
     const failed = await screen.findByTestId("codex-learned-rules-failed");
+    expect(failed).toHaveRole("alert");
     expect(failed).toHaveTextContent(
       "撤回しましたが、確認待ちへの反映に失敗しました",
     );

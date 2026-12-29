@@ -49,7 +49,8 @@ export default function LearnedRulesSection({
   const allPending = useReapplyLedgerStore(
     (state) => state.pending[projectId] ?? NO_PENDING,
   );
-  // 撤回の失敗の知らせはここ。覚えるの失敗は、確認画面に出す。
+  const deferred = useReapplyLedgerStore((state) => state.deferred[projectId]);
+  // 撤回の再試行はここ。覚えるの再試行は、確認画面に出す。
   const pending = useMemo(
     () => allPending.filter(({ kind }) => kind === "retire"),
     [allPending],
@@ -119,7 +120,6 @@ export default function LearnedRulesSection({
           workspace.projectId,
           rule.id,
         );
-        if (!workspace.isCurrent()) return;
         await ledger.add(projectId, id, "retire", workspace.isCurrent);
         queued = { id, kind: "retire" };
       } catch {
@@ -152,8 +152,9 @@ export default function LearnedRulesSection({
     });
   };
 
-  const showFailed = !busy && pending.length > 0;
-  if (rules.length === 0 && !done && !busy && !showFailed) return null;
+  const hasFailure = pending.some(({ id }) => !deferred?.has(id));
+  const showRetry = !busy && pending.length > 0;
+  if (rules.length === 0 && !done && !busy && !showRetry) return null;
 
   return (
     <section
@@ -222,13 +223,13 @@ export default function LearnedRulesSection({
           reasonTestIdPrefix="codex-learned-rules-not-fixed-"
         />
       )}
-      {showFailed && (
+      {showRetry && (
         <div
-          role="alert"
+          role={hasFailure ? "alert" : undefined}
           className="flex items-center justify-between gap-2 rounded border border-border px-2 py-1.5 text-xs"
-          data-testid="codex-learned-rules-failed"
+          data-testid={hasFailure ? "codex-learned-rules-failed" : undefined}
         >
-          <span>{t("codex.learnedRules.failed")}</span>
+          {hasFailure && <span>{t("codex.learnedRules.failed")}</span>}
           <button
             type="button"
             className="shrink-0 rounded px-1.5 py-0.5 text-primary hover:bg-primary/10 disabled:opacity-40"

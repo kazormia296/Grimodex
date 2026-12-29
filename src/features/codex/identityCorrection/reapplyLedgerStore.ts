@@ -96,13 +96,10 @@ export const useReapplyLedgerStore = create<ReapplyLedgerState>()(
     add: async (projectId, revisionId, kind, isWorkspaceCurrent) => {
       set((state) => ({
         // 新しい版は、当て直しの失敗が確定するまで再試行だけを案内する。
-        deferred:
-          kind === "learn"
-            ? {
-                ...state.deferred,
-                [projectId]: new Set(state.deferred[projectId]).add(revisionId),
-              }
-            : state.deferred,
+        deferred: {
+          ...state.deferred,
+          [projectId]: new Set(state.deferred[projectId]).add(revisionId),
+        },
         pending: {
           ...state.pending,
           [projectId]: mergeById(state.pending[projectId] ?? [], [

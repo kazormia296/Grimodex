@@ -73,7 +73,7 @@ export async function reapplyRuleRevisions(
         await ledger.remove(projectId, id);
       } catch {
         if (!canContinue()) return skipped;
-        if (kind === "learn") ledger.markFailed(projectId, id);
+        ledger.markFailed(projectId, id);
         failed = true;
       }
     }
