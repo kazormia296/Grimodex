@@ -91,6 +91,8 @@ vi.mock("@/lib/i18n", () => ({
 vi.mock("@/features/editor/editorSaveRegistry", () => ({
   saveScene: h.saveScene,
   saveDocument: h.saveDocument,
+  registerDiscardHandler: vi.fn(),
+  unregisterDiscardHandler: vi.fn(),
 }));
 vi.mock("@/hooks/useAutoSave", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/hooks/useAutoSave")>();

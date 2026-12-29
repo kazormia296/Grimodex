@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type RefObject,
 } from "react";
 import type { Editor } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
@@ -13,6 +14,7 @@ import i18next from "@/lib/i18n";
 import {
   stagingPanes,
   useProseStagingStore,
+  type PendingProseProposal,
 } from "@/features/agent-writes/proseStagingStore";
 import type {
   ReproposalNotice,
@@ -35,8 +37,17 @@ import {
   isProposalStale,
 } from "@/features/agent-writes/autoAcceptGate";
 import { getCurrentProjectId } from "@/features/project/projectStore";
-import { saveDocument, saveScene } from "@/features/editor/editorSaveRegistry";
-import { documentKeyForEditor } from "@/features/editor/document/documentKey";
+import {
+  registerDiscardHandler,
+  saveDocument,
+  saveScene,
+  unregisterDiscardHandler,
+} from "@/features/editor/editorSaveRegistry";
+import {
+  createEditorInstanceId,
+  documentKeyForEditor,
+  type DocumentKey,
+} from "@/features/editor/document/documentKey";
 import {
   awaitCoordinatedDocumentMutationsForDocuments,
   DocumentQuiescenceLimitError,
@@ -57,7 +68,10 @@ import {
 } from "@/hooks/useAutoSave";
 import { useTabStore, type GroupIndex } from "@/features/editor/tabStore";
 import { debugLog, errorDetail } from "@/lib/debugLog";
-import { externalDocumentStateKey } from "@/features/concurrency/externalWriteStore";
+import {
+  externalDocumentStateKey,
+  useExternalWriteStore,
+} from "@/features/concurrency/externalWriteStore";
 import {
   captureMutationAuthority,
   isCurrentMutationAuthority,
@@ -68,6 +82,7 @@ import {
   isSceneDisplayedInGroup,
 } from "./editorDocumentRegistry";
 import { useInlineAiStore } from "./inlineAiStore";
+import type { ProposalSaveGuard } from "./proposalSaveNotice";
 import type {
   InlineAiProjectionAuthority,
   ProvidedTextOptions,
@@ -130,6 +145,64 @@ function isRowNotProposedError(err: unknown): boolean {
   return msg.includes("not in proposed status");
 }
 
+// 未保存の印は文書単位なので、後から分割した相手側の破棄も見張る。
+function guardSaveWait(
+  key: DocumentKey,
+  stagingId: string,
+  notice: RefObject<ProposalSaveGuard | null>,
+) {
+  const ids = [0, 1].map(() => createEditorInstanceId("proposal-save-notice"));
+  const guard: ProposalSaveGuard = {
+    key,
+    stagingId,
+    authority: captureMutationAuthority(
+      getCurrentProjectId(),
+      getCurrentProjectId,
+    ),
+    reloadNonce:
+      useExternalWriteStore.getState().reloadNonce[
+        externalDocumentStateKey(key)
+      ],
+    active: true,
+    stop() {
+      if (!guard.active) return;
+      guard.active = false;
+      if (notice.current === guard) notice.current = null;
+      guard.watch?.unsubscribe();
+      for (const id of ids) unregisterDiscardHandler(key, id, guard.stop);
+    },
+  };
+  ids.forEach((id, group) =>
+    registerDiscardHandler(key, id, guard.stop, group),
+  );
+  return guard;
+}
+
+async function ownedByAutoApply(
+  projectId: string,
+  proposal: PendingProseProposal,
+): Promise<boolean> {
+  if (
+    isHeadlessAppliable(proposal) &&
+    !isAutoApplyUnapplied(proposal.stagingId) &&
+    (await isAutoAcceptEnabled(projectId)) &&
+    !(await isProseDeferred(projectId, proposal.stagingId))
+  ) {
+    try {
+      return !(await isProposalStale(proposal));
+    } catch (e) {
+      // 判定不能なら二重適用を避けるため自動適用に任せ、次の表示機会に再評価する。
+      debugLog.warn(
+        "proseStaging",
+        "stale 判定に失敗 (suppress 継続)",
+        errorDetail(e),
+      );
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Bridges agent/MCP prose_staging proposals into the inline-AI diff accept/reject UI.
  *
@@ -169,10 +242,18 @@ export function useAgentProseStaging(
     };
   }, [dedicated, sceneId]);
   const deferredInScene = useRef(new Set<string>());
+  const saveNotice = useRef<ProposalSaveGuard | null>(null);
+  const currentEditor = useRef(editor);
+  useLayoutEffect(() => {
+    currentEditor.current = editor;
+    if (pending && pending.stagingId === saveNotice.current?.stagingId)
+      saveNotice.current.stop();
+  }, [editor, pending]);
   useLayoutEffect(() => {
     const current = pane.current;
     stagingPanes.add(current);
     return () => {
+      saveNotice.current?.stop();
       deferredInScene.current = new Set();
       stagingPanes.delete(current);
       state().receiver?.update(current, true);
@@ -193,6 +274,9 @@ export function useAgentProseStaging(
     };
   }, [uncertain]);
   const idle = useInlineAiStore((s) => s.status === "idle");
+  useEffect(() => {
+    if (idle) saveNotice.current?.watch?.check();
+  }, [idle]);
   const failedAttempt = useRef<{
     editor: Editor;
     pending: NonNullable<typeof pending>;
@@ -266,29 +350,8 @@ export function useAgentProseStaging(
         useInlineAiStore.getState().status !== "idle"
       )
         return notice?.release("suppressed");
-      if (
-        isHeadlessAppliable(proposal) &&
-        !isAutoApplyUnapplied(proposal.stagingId) &&
-        (await isAutoAcceptEnabled(projectId)) &&
-        !(await isProseDeferred(projectId, proposal.stagingId))
-      ) {
-        let stale: boolean;
-        try {
-          stale = await isProposalStale(proposal);
-        } catch (e) {
-          // 判定不能は「非 stale = suppression 継続」に倒す。この proposal の
-          // 所有者は headless drain/poller で、誤って enqueue すると適用済み
-          // 内容の幽霊 diff (下の status 再読が防ぐレース) と同型事故になる。
-          // 誤 suppress でも次回 mount / accept 後チェーンで再評価される。
-          debugLog.warn(
-            "proseStaging",
-            "stale 判定に失敗 (suppress 継続)",
-            errorDetail(e),
-          );
-          stale = false;
-        }
-        if (!stale) return notice?.release("suppressed");
-      }
+      if (await ownedByAutoApply(projectId, proposal))
+        return notice?.release("suppressed");
       if (cancelled()) return;
       if (isDeferredHere(proposal.stagingId))
         return notice?.release("suppressed");
@@ -435,11 +498,13 @@ export function useAgentProseStaging(
     let deferredByBeat = false;
     let replacementBase: ProseMirrorNode | null = null;
     let waiting = false;
+    let waitGuard: ProposalSaveGuard | undefined;
     let waitTimer: ReturnType<typeof setTimeout> | undefined;
     const settle = (run: () => void) => {
       if (!waiting) return;
       waiting = false;
       clearTimeout(waitTimer);
+      if (run !== expire) waitGuard?.stop();
       run();
     };
     let stoppedByPriority = false;
@@ -448,6 +513,7 @@ export function useAgentProseStaging(
       attempting = waiting = false;
       replacementBase = null;
       clearTimeout(waitTimer);
+      waitGuard?.stop();
     };
     // 表示が idle を抜けた cleanup と、元の保存待ちの失効を区別する。
     const unsubscribePriority = useProseStagingStore.subscribe(
@@ -462,11 +528,49 @@ export function useAgentProseStaging(
       },
     );
     const expire = () => {
+      // 優先権の解放や pending の変更で表示側の stop が同期に走り得る。
+      const guard = waitGuard;
+      waitGuard = undefined;
       hold?.release("expired");
       attempting = false;
       replacementBase = null;
       if (state().pending === pending) clearPending();
       toast.error(i18next.t("inlineAi.proposalSaveNotConfirmed"));
+      if (!guard?.active) return;
+      saveNotice.current?.stop();
+      saveNotice.current = guard;
+      const loadRemaining = async () => {
+        const deferred = deferredInScene.current;
+        if (deferred.has(stagingId)) return null;
+        // 開き直すと除外は空に戻る。今の場面で見送った別の提案も含めて比べる。
+        const row = await loadLatestProposedProse(sceneId);
+        if (
+          !guard.active ||
+          row?.stagingId !== stagingId ||
+          (await ownedByAutoApply(guard.authority.projectId, row)) ||
+          deferred.has(stagingId)
+        )
+          return null;
+        return row;
+      };
+      void import("./proposalSaveNotice")
+        .then(({ watchProposalSave }) => {
+          if (!guard.active) return;
+          guard.watch = watchProposalSave(
+            guard,
+            () => currentEditor.current,
+            loadRemaining,
+          );
+        })
+        .catch((error) => {
+          if (!guard.active) return;
+          guard.stop();
+          debugLog.warn(
+            "proseStaging",
+            "保存確認の読込みに失敗",
+            errorDetail(error),
+          );
+        });
     };
     const replacementMoved = () =>
       replacementBase !== null &&
@@ -633,6 +737,7 @@ export function useAgentProseStaging(
             tryShow();
           });
         waiting = true;
+        waitGuard = guardSaveWait(key, stagingId, saveNotice);
         waitTimer = setTimeout(() => settle(expire), SAVE_WAIT_MS);
         const saving = saveDocument(key, canSave, { prepare: true });
         if (hold) hold.saving = saving;
