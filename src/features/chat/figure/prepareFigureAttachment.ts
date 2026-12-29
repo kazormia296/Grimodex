@@ -18,9 +18,9 @@ import { isCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { listFigureExclusions } from "../agent/chatFigureTools";
 import { useChatStore } from "../chatStore";
 import { parseChatMessageMetadata } from "../chatTypes";
-import { buildFigureSummary } from "./buildFigureSummary";
+import { buildFigureSummary, compactKey } from "./buildFigureSummary";
 
-function lastDisplay({
+export function lastDisplay({
   metadata,
   revise,
 }: ReturnType<typeof captureFigureHistory>) {
@@ -121,14 +121,14 @@ export async function prepareFigureAttachment(
   const nodes = await readScope();
   const names: string[] = [];
   function addNames(name: string, aliases: string | null) {
-    names.push(name);
+    if (compactKey(name)) names.push(name);
     if (aliases === null) return true;
     if (typeof aliases !== "string") return false;
     const parsed: unknown = JSON.parse(aliases);
     if (!Array.isArray(parsed)) return false;
     for (const alias of parsed) {
       if (typeof alias !== "string") return false;
-      names.push(alias);
+      if (compactKey(alias)) names.push(alias);
     }
     return true;
   }

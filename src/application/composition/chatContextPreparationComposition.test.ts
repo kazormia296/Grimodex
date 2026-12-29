@@ -1091,6 +1091,56 @@ describe("最初の送信に採択された Codex の露出", () => {
       );
       expect(result.prompt).toContain(html);
     });
+    it.each([
+      '<p>Data: 2026</p><p>"data:"</p>',
+      '<img src="data:image/png;base64,/9j/">',
+      '<style>p{background:url(data:image/webp;base64,/w==)}@font-face{src:url("data:font/woff2;base64,/w==")}</style>',
+      '<audio src="data:audio/mpeg;base64,/w=="></audio><video src="data:video/mp4;base64,/w=="></video>',
+      `<img src='data:image/svg+xml,<svg width="100%"><text>海</text></svg>'>`,
+      '<p style="width:100%"><a href="https://example.org/%E6%B5%B7">海</a></p>',
+    ])("文字でない埋め込みや通常の表記で全文を落とさない %s", async (html) => {
+      m.pages = true;
+      const target = pageRow({ ...page, html, refs: [] });
+      const result = await prepare(
+        pageSend,
+        captureFigureHistory("session", [target], () => 0),
+      );
+      expect(result.volatileTail).toContain(html);
+    });
+    it.each([{ title: "秘密の船&#x9577;" }, { summary: "白い船&#38263;" }])(
+      "通常の要約でも文字参照を解いて照合する %o",
+      async (change) => {
+        m.pages = true;
+        const messages = [pageRow({ ...page, ...change, refs: [] })];
+        const result = await prepare({ ...pageSend, messages });
+        expect(result.prompt).not.toContain(pageHeading);
+      },
+    );
+    it.each(["1234", "　"])(
+      "参照 UUID 内だけの一致や空白だけの鍵でページを落とさない %s",
+      async (title) => {
+        m.pages = true;
+        const id = "12345678-1234-4123-8123-123456789abc";
+        m.listAllNodes.mockResolvedValue([
+          { ...note, title },
+          { ...scene, id, contextMode: null, archivedAt: null },
+        ]);
+        const target = { ...page, refs: [{ kind: "scene", id }] };
+        const result = await prepare({
+          ...pageSend,
+          messages: [pageRow(target)],
+        });
+        expect(result.prompt).toContain(`現在場面 (id: ${id})`);
+        if (title === "1234") {
+          const copy = pageRow({ ...target, html: `<p>(id: ${id})</p>` });
+          const denied = await prepare(
+            pageSend,
+            captureFigureHistory("session", [copy], () => 0),
+          );
+          expect(denied.prompt).not.toContain(pageHeading);
+        }
+      },
+    );
     it("直す操作も最新の表示だけを選び、別のページの全文は送らない", async () => {
       m.pages = true;
       const target = pageRow({ ...page, refs: [] });
@@ -1157,6 +1207,34 @@ describe("最初の送信に採択された Codex の露出", () => {
       { html: "<!-- note&#45;private -->" },
       { html: '<img src="data:image/svg+xml;base64,!!!">' },
       { html: '<img src="data:text/plain,%FF">' },
+      { html: '<img src="data:text/plain,%zz">' },
+      { html: '<img src="data:image/svg+xml,%FF">' },
+      { html: `<style>@import "https://example.org/closed%2Did";</style>` },
+      {
+        html: `<style>p{background:image-set("https://example.org/closed%2Did" 1x)}</style>`,
+      },
+      { html: `<img srcset="/a.png 1x, data:text/plain,closed%2Did 2x">` },
+      {
+        html: `<link href="data:text/css,p%7Bbackground:url(data:text/plain,closed%252Did)%7D">`,
+      },
+      {
+        html: '<img src="data:text/plain,%3Cimg%20src%3D%22data%3Atext%2Fplain%2Cx%22%3E">',
+      },
+      {
+        html: `<img src='data:image/svg+xml,<svg width="100%"><text>closed%2Did</text></svg>'>`,
+      },
+      { html: '<a href="https://example.org/closed%2Did">海</a>' },
+      { html: '<a href="/path/closed%2Did">海</a>' },
+      {
+        html: "<style>p{background:url(https://example.org/closed%2Did)}</style>",
+      },
+      {
+        html: `<p style="background:url('https://example.org/x)closed%2Did')">島</p>`,
+      },
+      { html: '<a href="https://example.org/%FF">海</a>' },
+      { html: "<style>p{background:url(https://example.org/%zz)}</style>" },
+      { title: "&#x110000;" },
+      { summary: "秘密の船&#x9577;" },
       { html: '<img src="data:text/plain,x)closed%2Did">' },
       { html: "<img src=data:text/plain,x)closed%2Did>" },
       { html: "<!-- &#x110000; -->" },

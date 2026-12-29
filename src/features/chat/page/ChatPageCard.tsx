@@ -4,9 +4,12 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { parseStoredChatPage } from "@/../electron/shared/chatPage";
 import { CHAT_PAGES_OPEN } from "@/../electron/shared/chatPageAvailability";
+import { captureFigureHistory } from "@/application/chat/chatContextPreparation";
 import { getProjectRevision } from "@/application/project/currentProjectAuthority";
 import { copyChatMessageWithAttribution } from "@/lib/clipboardAttribution";
+import { useChatStore } from "../chatStore";
 import type { ChatMessage } from "../chatTypes";
+import { lastDisplay } from "../figure/prepareFigureAttachment";
 import { ChatPageFrame } from "./ChatPageFrame";
 import { usePageRevision } from "./pageRevision";
 import "./chatPageTranslations";
@@ -33,6 +36,14 @@ function pageText(html: string) {
 export default function ChatPageCard({ page: stored, message, index }: Props) {
   const { t } = useTranslation();
   const page = useMemo(() => parseStoredChatPage(stored), [stored]);
+  const messages = useChatStore((s) => (CHAT_PAGES_OPEN ? s.messages : null));
+  const canRevise = useMemo(() => {
+    if (!messages) return false;
+    const history = captureFigureHistory(message.sessionId, messages, (row) =>
+      row === message ? index : undefined,
+    );
+    return lastDisplay(history)?.revise;
+  }, [messages, message, index]);
   if (!page) return null;
   if (location.protocol !== "app:" || location.host !== "bundle")
     return <p>{t("chatPage.unavailable")}</p>;
@@ -61,7 +72,7 @@ export default function ChatPageCard({ page: stored, message, index }: Props) {
         index={index}
       />
       <div className="flex gap-3 text-xs">
-        {CHAT_PAGES_OPEN && (
+        {canRevise && (
           <button
             type="button"
             className="underline"

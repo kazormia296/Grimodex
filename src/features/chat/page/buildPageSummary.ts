@@ -22,28 +22,80 @@ function decodeDataUri(uri: string) {
   const comma = uri.indexOf(",");
   if (comma < 0) throw new URIError();
   const header = uri.slice(5, comma).replace(/[ \t\r\n]/g, "");
+  const base64 = /;base64$/i.test(header);
+  const svg = /^image\/svg\+xml(?:;|$)/i.test(header);
+  if (base64 && !svg && /^(?:image|font|audio|video)\//i.test(header)) return;
   const charset = /;charset=([^;]+)/i.exec(header)?.[1];
   if (charset && !/^(utf-?8|us-ascii)$/i.test(charset)) throw new URIError();
-  const body = decodeURIComponent(uri.slice(comma + 1));
-  if (!/;base64$/i.test(header)) return body;
+  const raw = uri.slice(comma + 1);
+  // 生の SVG の寸法（100% など）は percent 符号化ではない。
+  const body = decodeURIComponent(
+    svg && !base64 ? raw.replace(/(?<=\d)%(?=["'\s;),<%]|$)/g, "%25") : raw,
+  );
+  if (!base64) return body;
   return new TextDecoder("utf-8", { fatal: true }).decode(
     Uint8Array.from(atob(body), (char) => char.charCodeAt(0)),
   );
 }
 
-function decodedPageTexts(html: string, embedded = false): string[] {
+function decodeReferences(text: string, box: HTMLTextAreaElement) {
+  if (!text.includes("&")) return text;
+  box.innerHTML = text.replaceAll("<", "&lt;");
+  if (box.textContent.includes("\uFFFD")) throw new URIError();
+  return box.textContent;
+}
+
+function decodedPageTexts(html: string, sourceUri?: string): string[] {
   const doc = new DOMParser().parseFromString(html, "text/html");
   const select = (selector: string) =>
     Document.prototype.querySelectorAll.call(doc, selector);
   const texts = [html];
+  const box = doc.createElement("textarea");
+  const uris = new Set<string>();
+  function collectUrl(url: string) {
+    if (/^data:/i.test(url)) uris.add(url);
+    else if (url.includes("%")) texts.push(decodeURIComponent(url));
+  }
+  function collectUrls(text: string, attribute?: string) {
+    const decoded = decodeCss(decodeReferences(text, box)).trim();
+    if (attribute === "srcset" || attribute === "imagesrcset") {
+      for (const item of decoded.split(/\s+(?:[\d.]+[wx],\s*)?/))
+        collectUrl(item);
+      return;
+    }
+    const value = decoded.replace(/[\t\r\n]/g, "");
+    if (
+      attribute &&
+      attribute !== "style" &&
+      (/^(?:[a-z][\w+.-]*:|\/\/)/i.test(value) ||
+        /^(?:href|xlink:href|src|poster|action|formaction|data|cite|background)$/i.test(
+          attribute,
+        ))
+    ) {
+      collectUrl(value);
+      return;
+    }
+    // 引用符内の括弧や反対側の引用符は URI の一部。
+    const urls =
+      /(?:\burl\(\s*|@import\s*(?=["'])|(?=["'](?:[a-z][\w+.-]*:|\/\/)))(?:"([^"]*)"|'([^']*)'|([^)"']+))/gi;
+    for (const match of value.matchAll(urls)) {
+      collectUrl((match[1] ?? match[2] ?? match[3]).trim());
+    }
+  }
   const fragments: DocumentFragment[] = [];
   function collect(elements: NodeListOf<Element>) {
     for (const node of elements) {
       const attributes = Reflect.get(Element.prototype, "attributes", node);
-      for (const { value } of attributes) if (value) texts.push(value);
+      for (const { name, value } of attributes) {
+        if (!value) continue;
+        texts.push(value);
+        collectUrls(value, name);
+      }
+      if (node.localName === "style") collectUrls(node.textContent ?? "");
       if (node instanceof HTMLTemplateElement) fragments.push(node.content);
     }
   }
+  if (sourceUri && /^data:text\/css[;,]/i.test(sourceUri)) collectUrls(html);
   collect(select("*"));
   // 入れ子の template も、ルビを取り除く前にすべて集める。
   for (const fragment of fragments) collect(fragment.querySelectorAll("*"));
@@ -54,31 +106,15 @@ function decodedPageTexts(html: string, embedded = false): string[] {
     texts.push(root.textContent ?? "");
   }
   // コメントや style は DOM の textContent だけでは文字参照が残る。
-  const box = doc.createElement("textarea");
   const decoded = new Set(texts);
-  for (const text of texts) {
-    if (text.includes("&")) {
-      box.innerHTML = text.replaceAll("<", "&lt;");
-      if (box.textContent.includes("\uFFFD")) throw new URIError();
-      decoded.add(box.textContent);
-    }
-  }
-  const uris = new Set<string>();
-  for (const text of [...decoded]) {
-    const css = decodeCss(text);
-    decoded.add(css);
-    // 引用符内の括弧や反対側の引用符は URI の一部。
-    const urls =
-      /"\s*(data:[^"]*)"|'\s*(data:[^']*)'|url\(\s*(data:[^)]*)\)|(\bdata:[^"'<>]*)/gi;
-    for (const match of css.replace(/[\t\r\n]/g, "").matchAll(urls)) {
-      uris.add(match[1] ?? match[2] ?? match[3] ?? match[4]);
-    }
-  }
+  for (const text of texts) decoded.add(decodeReferences(text, box));
+  for (const text of [...decoded]) decoded.add(decodeCss(text));
   // 入れ子や大量の埋め込みは、照合処理を広げず全文を見送る。
-  if (uris.size > 64 || (embedded && uris.size)) throw new URIError();
+  if (uris.size > 64 || (sourceUri && uris.size)) throw new URIError();
   for (const uri of uris) {
-    for (const text of decodedPageTexts(decodeDataUri(uri), true))
-      decoded.add(text);
+    const body = decodeDataUri(uri);
+    if (body === undefined) continue;
+    for (const text of decodedPageTexts(body, uri)) decoded.add(text);
   }
   return [...decoded];
 }
@@ -95,15 +131,18 @@ export function buildPageSummary(
   names: readonly string[],
   lang: "ja" | "en",
 ) {
-  const blocked = [...excluded, ...names];
+  const blockedNames = [...names];
+  const blockedIds = [...excluded];
   const scenes = new Map<string, string>();
   for (const node of nodes) {
     if (node.nodeType !== "scene") continue;
-    if (node.contextMode !== null || node.archivedAt !== null)
-      blocked.push(node.title, node.id);
-    else scenes.set(node.id, node.title);
+    if (node.contextMode !== null || node.archivedAt !== null) {
+      blockedNames.push(node.title);
+      blockedIds.push(node.id);
+    } else scenes.set(node.id, node.title);
   }
   const labels: string[] = [];
+  const nameLabels: string[] = [];
   for (const { kind, id } of page.refs) {
     if (excluded.has(id)) return;
     const name =
@@ -111,37 +150,56 @@ export function buildPageSummary(
         ? scenes.get(id)
         : entries.find((entry) => entry.id === id)?.name;
     if (!name || /[\p{Cc}\p{Bidi_Control}\u2028\u2029]/u.test(name)) return;
-    labels.push(`${name} (id: ${id})`);
+    const label = `${name} (id: ${id})`;
+    labels.push(label);
+    // 組み立てた参照の UUID だけを除き、本文中の同じ表記は照合する。
+    const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(id);
+    nameLabels.push(uuid ? `${name} (id: )` : label);
   }
   const ja = lang === "ja";
-  const lines = [
-    ja
-      ? "## この会話で最後に出したページ"
-      : "## Last page shown in this conversation",
-    `${ja ? "題" : "Title"}: ${page.title}`,
-    `${ja ? "説明" : "Description"}: ${page.summary}`,
-    `${ja ? "参照する項目" : "Referenced items"}: ${labels.join(ja ? "、" : ", ")}`,
-  ];
-  if (revise)
-    lines.push(
-      ja ? "直すページのHTML:" : "HTML of the page to revise:",
-      page.html,
-    );
-  const summary = lines.join("\n");
-  const texts = [summary];
-  if (revise) {
-    try {
-      texts.push(...decodedPageTexts(page.html));
-    } catch {
-      return;
+  const format = (items: string[]) =>
+    [
+      ja
+        ? "## この会話で最後に出したページ"
+        : "## Last page shown in this conversation",
+      `${ja ? "題" : "Title"}: ${page.title}`,
+      `${ja ? "説明" : "Description"}: ${page.summary}`,
+      `${ja ? "参照する項目" : "Referenced items"}: ${items.join(ja ? "、" : ", ")}`,
+      ...(revise
+        ? [ja ? "直すページのHTML:" : "HTML of the page to revise:", page.html]
+        : []),
+    ].join("\n");
+  const summary = format(labels);
+  const nameSummary = format(nameLabels);
+  const texts: string[] = [];
+  try {
+    if (page.title.includes("&") || page.summary.includes("&")) {
+      const doc = new DOMParser().parseFromString("", "text/html");
+      const box = doc.createElement("textarea");
+      texts.push(
+        decodeReferences(page.title, box),
+        decodeReferences(page.summary, box),
+      );
     }
+    if (revise) texts.push(...decodedPageTexts(page.html));
+  } catch {
+    return;
   }
   for (const normalize of [comparisonKey, compactKey]) {
-    const normalized = texts.map(normalize);
-    for (const value of blocked) {
-      const key = normalize(value);
-      if (key && normalized.some((text) => text.includes(key))) return;
+    const decoded = texts.map(normalize);
+    function matches(values: string[], source: string) {
+      const normalized = normalize(source);
+      return values.some((value) => {
+        const key = normalize(value);
+        return (
+          key.trim() &&
+          (normalized.includes(key) ||
+            decoded.some((text) => text.includes(key)))
+        );
+      });
     }
+    if (matches(blockedNames, nameSummary) || matches(blockedIds, summary))
+      return;
   }
   return summary;
 }

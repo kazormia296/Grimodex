@@ -8,18 +8,27 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import type { ChatMessage } from "../chatTypes";
+import { star } from "../figure/chatFigure.fixture";
 import ChatPageCard from "./ChatPageCard";
 import { pageMessageText } from "./pageMessageText";
 import { takePageRevision } from "./pageRevision";
 
 const m = vi.hoisted(() => ({
   pages: false,
+  messages: [] as ChatMessage[],
   open: vi.fn(),
   copy: vi.fn(),
   scene: vi.fn(),
   node: vi.fn(),
   codex: vi.fn(),
   entry: vi.fn(),
+}));
+vi.mock("../agent/chatFigureTools", () => ({}));
+vi.mock("@/features/project/contextAtoms", () => ({}));
+vi.mock("../chatStore", () => ({
+  useChatStore: (select: (state: { messages: ChatMessage[] }) => unknown) =>
+    select({ messages: m.messages }),
 }));
 vi.mock("@/../electron/shared/chatPageAvailability", () => ({
   get CHAT_PAGES_OPEN() {
@@ -66,6 +75,7 @@ const message = {
   metadata: JSON.stringify({ tool_calls: [{ name: "show_page", page }] }),
 };
 function mount() {
+  m.messages = [message];
   vi.stubGlobal("location", { protocol: "app:", host: "bundle" });
   const view = render(<ChatPageCard page={page} message={message} index={0} />);
   const frame = screen.getByTitle(page.title) as HTMLIFrameElement;
@@ -159,6 +169,48 @@ it("入力欄と選択肢を除いた本文だけを写す", () => {
   mount();
   fireEvent.click(screen.getByText("chatPage.copy"));
   expect(m.copy).toHaveBeenCalledWith("山&海", "m", "model");
+});
+it.each([
+  { name: "show_page", page },
+  { name: "show_figure", figure: star(3) },
+])("後に $name があれば古いページに直す操作を出さない", (call) => {
+  m.pages = true;
+  const { rerender } = mount();
+  const latest = {
+    ...message,
+    id: "next",
+    metadata: JSON.stringify({ tool_calls: [call] }),
+  };
+  const card = <ChatPageCard page={page} message={message} index={0} />;
+  m.messages = [message, latest];
+  rerender(card);
+  expect(screen.queryByText("chatPage.revise")).toBeNull();
+  expect(screen.getByText("chatPage.copy")).toBeTruthy();
+  m.messages = [
+    message,
+    { ...latest, role: "user" },
+    { ...latest, sessionId: "other" },
+  ];
+  rerender(<ChatPageCard page={page} message={message} index={0} />);
+  expect(screen.getByText("chatPage.revise")).toBeTruthy();
+});
+it("同じ返答の中でも最後のページだけを直せる", () => {
+  m.pages = true;
+  vi.stubGlobal("location", { protocol: "app:", host: "bundle" });
+  const call = { name: "show_page", page };
+  const row = {
+    ...message,
+    metadata: JSON.stringify({ tool_calls: [call, call] }),
+  };
+  m.messages = [row];
+  render(
+    <>
+      <ChatPageCard page={page} message={row} index={0} />
+      <ChatPageCard page={page} message={row} index={1} />
+    </>,
+  );
+  fireEvent.click(screen.getByText("chatPage.revise"));
+  expect(takePageRevision("chat")?.(row)).toBe(1);
 });
 it("旗が開いていれば選んだ返答だけを一度直す", () => {
   m.pages = true;
