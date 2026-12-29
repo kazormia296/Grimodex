@@ -548,6 +548,7 @@ async function runApprovalGateLazily(
  */
 export function createGuardedExecuteTool(input: {
   executeTool: ExecuteTool;
+  isSessionVisible?: () => boolean;
   assertTurnAuthority: () => void;
   handleAskUserTool: ReturnType<typeof createAskUserToolHandler>;
   runResearchSubagent: DispatchResearchSubagent;
@@ -616,6 +617,17 @@ export function createGuardedExecuteTool(input: {
     const boundAuthorization = grant ? { ...grant, chatMessageId } : undefined;
     const failed = await beforeExecute(name, toolCallId, !!boundAuthorization);
     if (failed) return failed;
+    if (UI_OPERATION_TOOL_NAMES.includes(name) && !input.isSessionVisible?.()) {
+      const error = `Tool not available this turn: ${name}`;
+      return {
+        name,
+        toolCallId,
+        content: null,
+        summary: error,
+        tokensUsed: 0,
+        error,
+      };
+    }
     return boundAuthorization
       ? executeTool(name, toolCallId, params, boundAuthorization)
       : executeTool(name, toolCallId, params);

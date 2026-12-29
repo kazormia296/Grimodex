@@ -11,6 +11,11 @@ export type ChatStopCause = Extract<
  */
 export interface ActiveTurnStopper {
   isActive(): boolean;
+  scope?(): {
+    sessionId: string | null;
+    generation: number;
+    hasOtherTurn: boolean;
+  };
   cancelPendingRetry?(): void;
   stop(cause?: ChatStopCause): void;
 }
@@ -30,4 +35,21 @@ export function registerActiveTurnStopper(next: ActiveTurnStopper): void {
 
 export function getActiveTurnStopper(): ActiveTurnStopper | null {
   return stopper;
+}
+
+/** 確認や保存の間に始まり、すでに終わった回も開始世代で検出する。 */
+export function captureChatSwitchGuard(): () => boolean {
+  const initial = stopper?.scope?.();
+  const wasActive = stopper?.isActive();
+  return () => {
+    const current = stopper?.scope?.();
+    return (
+      !initial?.hasOtherTurn &&
+      !current?.hasOtherTurn &&
+      (initial?.generation ?? 0) === (current?.generation ?? 0) &&
+      (wasActive
+        ? initial?.sessionId === current?.sessionId
+        : !stopper?.isActive())
+    );
+  };
 }

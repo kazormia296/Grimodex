@@ -158,6 +158,7 @@ function setup() {
       calls.push("system の読取");
       return prompt;
     },
+    isSessionVisible: () => true,
     assertTurnAuthority: () => {
       calls.push("権限確認");
     },
@@ -340,6 +341,20 @@ describe("エージェント送信のコールバック", () => {
         signal,
       ],
     ]);
+  });
+
+  it("裏の回には画面を変える道具を提示しない", async () => {
+    const { deps, sendAgentMessage } = setup();
+    const send = createAgentSendToLLM({
+      ...deps,
+      isSessionVisible: () => false,
+    });
+    await send(msgs, [
+      ...tools,
+      { ...tools[0]!, name: "run_app_command" },
+      { ...tools[0]!, name: "apply_layout_preset" },
+    ]);
+    expect(sendAgentMessage.mock.calls[0]![1]).toEqual(tools);
   });
 
   it("旗を閉じた送信では図を含む控えからも従来の定義だけを渡す", async () => {

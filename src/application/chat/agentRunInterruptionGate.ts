@@ -42,7 +42,14 @@ export function checkSelectedRun(
   const store = useAgentRunInterruptionStore;
   const { selection, byConversation, isIdle } = store.getState();
   const isBusy = () => isInterruptedRunBusy(store.getState(), selection);
-  const canProceed = () => isCurrent() && targetIsCurrent();
+  // 再開の読込中はまだ control がない。別会話からの送信もここで止める。
+  const startsTurn =
+    entry === "send" || entry === "continue" || entry === "regenerate";
+  const canProceed = () =>
+    (!startsTurn ||
+      [...store.getState().resuming.values()].every((op) => op.rechecking)) &&
+    isCurrent() &&
+    targetIsCurrent();
   if (checking || isBusy() || !canProceed()) return Promise.resolve(false);
   const pass = (statusIsCurrent = () => true) => {
     if (!cut) return entry === "discard" ? Promise.resolve(false) : true;
@@ -138,7 +145,7 @@ export function checkSelectedRun(
         (unverified ||
           ("originRoute" in run && run.originRoute === "mastra")) &&
         requireMastra &&
-        (entry === "send" || entry === "continue" || entry === "regenerate")
+        startsTurn
       ) {
         requireMastra();
         return true;
@@ -175,7 +182,7 @@ export function checkSelectedRun(
     if (
       requireMastra &&
       interruptedRun.originRoute === "mastra" &&
-      (entry === "send" || entry === "continue" || entry === "regenerate")
+      startsTurn
     ) {
       if (!matchesRun()) return false;
       requireMastra();

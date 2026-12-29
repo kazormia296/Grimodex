@@ -319,7 +319,7 @@ it.each([false, true])(
       editor.commands.setContent("質問B");
     });
     if (released)
-      expect(coordinator.release(coordinator.current()!)).toBe(true);
+      expect(coordinator.release(coordinator.current("s1")!)).toBe(true);
     await act(async () => {
       vi.mocked(cliApi.sendCliChatStream).mock.calls[0][2].onError("ENOENT");
     });

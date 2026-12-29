@@ -49,6 +49,47 @@ describe("turn coordinator", () => {
     expect(Object.isFrozen(turnRequest.workspace)).toBe(true);
   });
 
+  it("新規の枠は一つだけで、別の会話を上書きせずに実 ID へ付け替える", () => {
+    const coordinator = createTurnCoordinator();
+    const provisional = control(request({ sessionId: null }));
+    const next = control(request({ sessionId: null }));
+    const existing = control();
+    expect(coordinator.claim(provisional)).toBe(true);
+    expect(coordinator.claim(next)).toBe(false);
+    expect(coordinator.claim(existing)).toBe(true);
+    expect(coordinator.adopt(next, "session-b")).toBe(false);
+    expect(coordinator.adopt(provisional, "session-a")).toBe(false);
+    expect(coordinator.current(null)).toBe(provisional);
+    expect(coordinator.adopt(provisional, "session-b")).toBe(true);
+    expect(provisional.sessionId).toBe("session-b");
+    expect(coordinator.current(null)).toBeNull();
+    expect(coordinator.current("session-b")).toBe(provisional);
+    expect(coordinator.claim(next)).toBe(true);
+    expect(coordinator.release(provisional)).toBe(true);
+    expect(coordinator.current(null)).toBe(next);
+    expect(coordinator.current("session-a")).toBe(existing);
+  });
+
+  it("排他的な再開では同じ会話の所有者だけを差し替え、古い解放を無視する", () => {
+    const coordinator = createTurnCoordinator();
+    const old = control();
+    const next = control(request({ requestId: "turn-2" }));
+    const other = control(request({ sessionId: "session-b" }));
+    expect(coordinator.claim(other)).toBe(true);
+    expect(coordinator.claimExclusive(old)).toBe(false);
+    expect(coordinator.release(other)).toBe(true);
+    expect(coordinator.claimExclusive(old)).toBe(true);
+    expect(coordinator.replace(old, other)).toBe(false);
+    expect(coordinator.replace(old, next)).toBe(true);
+    expect(coordinator.release(old)).toBe(false);
+    expect(coordinator.replace(old, control())).toBe(false);
+    expect(coordinator.any()).toBe(next);
+    const blocked = control(request({ sessionId: "session-b" }));
+    expect(coordinator.claim(blocked)).toBe(false);
+    expect(coordinator.release(next)).toBe(true);
+    expect(coordinator.claim(blocked)).toBe(true);
+  });
+
   it("enforces the preparing -> transport -> persistence lifecycle", () => {
     const coordinator = createTurnCoordinator();
     const turn = control();
@@ -59,7 +100,7 @@ describe("turn coordinator", () => {
     expect(coordinator.transition(turn, "persisting")).toBe(true);
     expect(coordinator.transition(turn, "completed")).toBe(true);
     expect(coordinator.release(turn)).toBe(true);
-    expect(coordinator.current()).toBeNull();
+    expect(coordinator.current(turn.sessionId)).toBeNull();
   });
 
   it("does not let a stale turn replace or mutate the active turn", () => {
@@ -71,7 +112,7 @@ describe("turn coordinator", () => {
     expect(coordinator.claim(second)).toBe(false);
     expect(coordinator.isCurrent(second)).toBe(false);
     expect(coordinator.transition(second, "streaming")).toBe(false);
-    expect(coordinator.current()).toBe(first);
+    expect(coordinator.current(first.sessionId)).toBe(first);
   });
 
   it("marks an active turn aborted before releasing its slot", () => {
@@ -89,7 +130,7 @@ describe("turn coordinator", () => {
     expect(turn.stopCause).toBeUndefined();
     expect(coordinator.isCurrent(turn)).toBe(true);
     expect(coordinator.release(turn)).toBe(true);
-    expect(coordinator.current()).toBeNull();
+    expect(coordinator.current(turn.sessionId)).toBeNull();
   });
 
   it("承認満了の理由を中断の通知より先に立て、停止原因は付けない", () => {
@@ -168,7 +209,7 @@ describe("会話ごとのターン管理", () => {
 
     coordinator.claim("a", first);
     coordinator.claim("b", second);
-    expect(coordinator.abort("a", undefined, "approval_timeout")).toBe(true);
+    expect(coordinator.abort("a", first, "approval_timeout")).toBe(true);
     expect(first.abortController.signal.aborted).toBe(true);
     expect(first.stopReason).toBe("approval_timeout");
     expect(coordinator.isCurrent("a", first)).toBe(true);
@@ -177,6 +218,6 @@ describe("会話ごとのターン管理", () => {
     expect(coordinator.transition("b", second, "streaming")).toBe(true);
     expect(coordinator.release("a", first)).toBe(true);
     expect(first.phase).toBe("aborted");
-    expect(coordinator.abort("a")).toBe(false);
+    expect(coordinator.abort("a", first)).toBe(false);
   });
 });

@@ -62,6 +62,7 @@ it.each([
         chatApi: { sendAgentMessage },
         getSystemPrompt: () => "system",
         assertTurnAuthority: vi.fn(),
+        isSessionVisible: () => true,
         retirePriorCapture: vi.fn(),
         cancelBeforeTransport: () => false,
         setSentSystemPrompt: vi.fn(),

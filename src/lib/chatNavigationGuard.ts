@@ -1,7 +1,11 @@
 type ChatNavigationBlocker = () => boolean;
 
+type SceneTransitionBlocker = (
+  operation: "select" | "create" | "navigate",
+) => boolean;
+
 let blocker: ChatNavigationBlocker | null = null;
-let sceneTransitionBlocker: ChatNavigationBlocker | null = null;
+let sceneTransitionBlocker: SceneTransitionBlocker | null = null;
 let moveBlocker: ChatNavigationBlocker | null = null;
 
 export function setChatTreeMoveBlocker(next: ChatNavigationBlocker): void {
@@ -34,13 +38,9 @@ export function setChatNavigationBlocker(
   blocker = next;
 }
 
-/**
- * Accepted normal Chat streams can transition by stopping into their captured
- * authority. Sticky persistence and Agent streams cannot, so the Chat
- * composition registers those stricter Scene-transition vetoes separately.
- */
+/** 場面の選択は木の作成や削除と区別する。 */
 export function setChatSceneTransitionBlocker(
-  next: ChatNavigationBlocker | null,
+  next: SceneTransitionBlocker | null,
 ): void {
   sceneTransitionBlocker = next;
 }
@@ -50,16 +50,14 @@ export function isChatNavigationBlocked(): boolean {
 }
 
 /**
- * Scene creation / selection can safely stop an accepted turn because the turn
- * keeps its captured persistence authority. Only the synchronous preflight
- * window (and anchor deletion) must stay closed so neither side can capture a
- * half-published authority.
+ * Scene selection leaves accepted turns running at their captured destinations.
+ * Admission and anchor deletion still exclude half-published authorities.
  */
 export function isChatSceneTransitionBlocked(): boolean {
   return (
     activeChatAdmissionTokens.size > 0 ||
     activeAnchorDeletionToken !== null ||
-    (sceneTransitionBlocker?.() ?? false)
+    (sceneTransitionBlocker?.("select") ?? false)
   );
 }
 
@@ -70,7 +68,9 @@ function acquireTreeNavigationLease(
     activeTreeNavigationToken !== null ||
     activeAnchorDeletionToken !== null ||
     activeChatAdmissionTokens.size > 0 ||
-    (operation === "move" ? moveBlocker?.() : sceneTransitionBlocker?.()) ||
+    (operation === "move"
+      ? moveBlocker?.()
+      : sceneTransitionBlocker?.(operation)) ||
     (operation === "navigate" && blocker?.())
   ) {
     return null;
@@ -105,7 +105,7 @@ export function tryAcquireTreeMoveLease(): ChatNavigationLease | null {
 
 /**
  * Non-destructive creation may become the next active Scene after transport
- * admission. Captured Chat authority isolates and persists the stopped turn;
+ * admission. Captured Chat authority isolates and persists the running turn;
  * destructive Tree operations continue to use the stricter lease above.
  */
 export function tryAcquireTreeCreationLease(): ChatNavigationLease | null {

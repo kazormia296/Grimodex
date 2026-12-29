@@ -315,19 +315,16 @@ describe("AgentRun の開始から保存まで", () => {
       else if (change === "スコープ") chat.setChatScope("project");
       else if (change === "プロジェクト") chat.setActiveProjectId("project-2");
       else await chat.selectSession(other.id);
-      expect(useChatStore.getState().activeSessionId).not.toBe(session.id);
+      if (change === "プロジェクト") {
+        expect(useChatStore.getState().activeProjectId).toBe(session.projectId);
+        expect(useChatStore.getState().activeSessionId).toBe(session.id);
+      } else {
+        expect(useChatStore.getState().activeSessionId).not.toBe(session.id);
+        expect(useChatStore.getState().messages).toEqual([]);
+      }
+      if (change === "別会話で停止") chat.stopGeneration();
       expect(waiting()).toBe(true);
       expect(turn.aborted).toBe(false);
-      expect(useChatStore.getState().messages).toEqual([]);
-      if (change === "別会話で停止") {
-        chat.stopGeneration();
-        expect(turn.aborted).toBe(true);
-        expect(waiting()).toBe(false);
-        await sending;
-        await expectSaved("途中");
-        expect(useChatStore.getState().messages).toEqual([]);
-        return;
-      }
       if (change === "場面") chat.setActiveSceneId("scene");
       if (change === "スコープ") chat.setChatScope("scene");
       if (change === "プロジェクト") chat.setActiveProjectId(session.projectId);

@@ -2182,6 +2182,7 @@
       "clear": "スレッド focus を解除"
     },
     "sessions": "Sessions",
+    "replying": "返事中",
     "waitingForAnswer": "答えを待っている",
     "otherSessionWaitingForAnswer": "別の会話が答えを待っています",
     "newSession": "新しいセッションを作成",

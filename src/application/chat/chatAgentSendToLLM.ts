@@ -1,4 +1,5 @@
 import { toolsForChatRoute } from "@/../electron/shared/chatFigureTool";
+import { isUiOperationTool } from "@/../electron/shared/mastraUiToolDefinitions";
 import {
   accumulateInputTokenDrift,
   type InputTokenDriftTotals,
@@ -37,6 +38,7 @@ interface AgentSendToLLMDeps {
   chatApi: Pick<typeof chatApi, "sendAgentMessage">;
   getSystemPrompt: () => string;
   assertTurnAuthority: () => void;
+  isSessionVisible: () => boolean;
   retirePriorCapture: () => Promise<void>;
   cancelBeforeTransport: () => boolean;
   setSentSystemPrompt: (prompt: string) => void;
@@ -120,6 +122,8 @@ export function createAgentSendToLLM(
         throw new AgentRunCancelledBeforeTransport();
       }
     }
+    if (!deps.isSessionVisible())
+      tools = tools.filter(({ name }) => !isUiOperationTool(name));
     const response = await chatApi.sendAgentMessage(
       msgs,
       tools,

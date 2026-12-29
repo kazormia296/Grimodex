@@ -2100,14 +2100,9 @@ export function createMastraTurnOwner(
       throw new Error("MASTRA_AGENT_TURN_FAILED");
     if (switchDepth > 0 || options.memoryOwner?.accepting === false)
       return refusal("busy");
-    if (
-      attached.has(request.turnId) ||
-      active ||
-      senderCount(sender.id) >= perSenderMax ||
-      slots.size >= totalMax
-    ) {
-      return refusal("busy");
-    }
+    if (attached.has(request.turnId) || active) return refusal("busy");
+    if (senderCount(sender.id) >= perSenderMax || slots.size >= totalMax)
+      return refusal("capacity");
     return null;
   };
 

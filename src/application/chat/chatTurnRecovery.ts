@@ -243,7 +243,10 @@ export function createTurnRecovery(input: {
     canPersist: () => boolean;
     showReply: (message: ChatMessage) => void;
   }) => Promise<void>;
-  preserveFailedAnchoredTurn: (error: unknown) => Promise<boolean>;
+  preserveFailedAnchoredTurn: (
+    error: unknown,
+    current?: ReturnType<ChatStoreActionPorts["get"]>,
+  ) => Promise<boolean>;
   hasManualSessionTitleInStore: (sessionId: string) => boolean;
   hasManualSessionTitle: (
     sessionId: string,
@@ -427,8 +430,8 @@ export function createTurnRecovery(input: {
 
   const preserveFailedAnchoredTurn = async (
     error: unknown,
+    current = get(),
   ): Promise<boolean> => {
-    const current = get();
     const anchoredScope =
       input.chatScope === "folder" ||
       input.chatScope === "codex" ||

@@ -1,5 +1,6 @@
 import { toast } from "sonner";
 import { AGENT_TOOL_STOP_CODE } from "@/../electron/shared/agentToolFailure";
+import { isUiOperationTool } from "@/../electron/shared/mastraUiToolDefinitions";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import { createInputTokenDriftTotals } from "@/features/ai-usage/inputTokenDrift";
@@ -67,6 +68,7 @@ import {
   resolveCurrentPreflightRoute,
 } from "./chatTurnRouting";
 import type { ChatTurnRuntime } from "./chatTurnRuntime";
+import { createTurnView } from "./chatTurnView";
 import type { ChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
 import { watchMastraTurnAuthority } from "./mastraTurnAuthorityWatcher";
 import { isCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
@@ -107,19 +109,13 @@ type ResumePorts = ChatTurnStorePorts & {
 };
 
 export async function resumeAgentRun(
-  {
-    get,
-    set,
-    subscribe,
-    turnRuntime,
-    userQuestionRuntime,
-    dependencies,
-  }: ResumePorts,
+  ports: ResumePorts,
   selection: InterruptedConversation,
   run: AgentRunInterruptedStatus,
   sameConversation: () => boolean,
   accepted: () => void,
 ): Promise<"resume_unknown" | "route_unsupported" | undefined> {
+  const { subscribe, turnRuntime, userQuestionRuntime, dependencies } = ports;
   const {
     aiFailureToastText,
     chatFailure,
@@ -160,7 +156,7 @@ export async function resumeAgentRun(
     endpointId: candidate.resolvedEndpointId,
   };
   const capturedAuthority = captureAgentPreflightAuthority();
-  const state = get();
+  const state = ports.get();
   const { projectId, chatSessionId, expectedWorkspacePath } = selection.request;
   const operationId = crypto.randomUUID();
   const scope = { operationId, projectId, expectedWorkspacePath };
@@ -186,8 +182,9 @@ export async function resumeAgentRun(
   // claim の応答が来るまで起点の ID は未確定。Stop が既存行を消さないよう空 ID を使う。
   let control = createControl("", "");
   control.preTransportAdmissionPending = true;
+  const isSessionVisible = () => ports.get().activeSessionId === chatSessionId;
   const sameProjection = () => {
-    const current = get();
+    const current = ports.get();
     return (
       sameConversation() &&
       current.chatScope === state.chatScope &&
@@ -244,12 +241,17 @@ export async function resumeAgentRun(
     toast.error(i18next.t("chat.englishPromptsUnavailable"));
     return;
   }
-  if (!sameProjection() || !canContinue() || !coordinator.claim(control))
+  if (
+    !sameProjection() ||
+    !canContinue() ||
+    !coordinator.claimExclusive(control)
+  )
     return;
 
+  let { get, set } = createTurnView(ports, control);
   const check = () => {
     if (!canContinue() && coordinator.abort(control))
-      get()._cancelPendingUserQuestion(chatSessionId);
+      ports.get()._cancelPendingUserQuestion(chatSessionId);
   };
   const unsubscribeAuthority = watchMastraTurnAuthority(check, subscribe);
   const unsubscribeAi = useAiSettingsStore.subscribe(check);
@@ -383,15 +385,18 @@ export async function resumeAgentRun(
     const liveControl = createControl(origin.id, reply.id);
     // ACK 済みの回は、準備中の Stop でも通常の agent と同じ保存の出口を使う。
     liveControl.transportStarted = true;
-    coordinator.release(control);
-    coordinator.claim(liveControl);
-    control = liveControl;
     const runHooks = adoptTurnAgentRun({
       ...scope,
       chatSessionId,
       assistantMessageId: reply.id,
     });
     adopted = runHooks;
+    if (!coordinator.replace(control, liveControl)) {
+      await runHooks.closed(interruptWord());
+      return;
+    }
+    control = liveControl;
+    ({ get, set } = createTurnView(ports, control, get()));
 
     if (batchResume !== (batch !== undefined)) {
       await runHooks.closed("abandoned");
@@ -602,7 +607,7 @@ export async function resumeAgentRun(
         return;
       held.update({ content: held.rows.assistant.content + text });
     });
-    turnRuntime.setPendingDeltaFlusher(batcher.flush);
+    turnRuntime.setPendingDeltaFlusher(batcher.flush, control);
     try {
       if (!shouldAbortTurn()) {
         language =
@@ -721,6 +726,9 @@ export async function resumeAgentRun(
             throw stopVisibility();
           });
           assertTurnAuthority();
+          // 送信側で道具を選んだ後の確認中にも表示は切り替わる。
+          if (!isSessionVisible())
+            args[1] = args[1].filter(({ name }) => !isUiOperationTool(name));
           args[17] = () => {
             if (visibilityStop || !allow()) {
               stopVisibility();
@@ -765,7 +773,7 @@ export async function resumeAgentRun(
           assertTurnAuthority,
         });
         const handleAskUserTool = createAskUserToolHandler({
-          set,
+          set: ports.set,
           runtime: userQuestionRuntime,
           projectId,
           sceneId:
@@ -807,6 +815,7 @@ export async function resumeAgentRun(
         });
         const guardedExecuteTool = createGuardedExecuteTool({
           executeTool: toolContext.executeTool,
+          isSessionVisible,
           assertTurnAuthority,
           handleAskUserTool,
           runResearchSubagent,
@@ -842,6 +851,7 @@ export async function resumeAgentRun(
           };
           const send = createAgentSendToLLM({
             turnRoute: route,
+            isSessionVisible,
             xprov: null,
             agentRole: undefined,
             chatModelOverride: null,
@@ -1008,7 +1018,7 @@ export async function resumeAgentRun(
     } finally {
       batcher.flush();
       batcher.dispose();
-      turnRuntime.clearPendingDeltaFlusherIf(batcher.flush);
+      turnRuntime.clearPendingDeltaFlusherIf(batcher.flush, control);
     }
 
     const createRecovery = () =>
@@ -1055,18 +1065,13 @@ export async function resumeAgentRun(
         agentRun,
       });
 
-    if (
-      approvalTimedOut() &&
-      coordinator.isCurrent(control) &&
-      sameProjection() &&
-      canContinue()
-    ) {
+    if (approvalTimedOut() && coordinator.isCurrent(control) && canContinue()) {
       const recovery = createRecovery();
       saving = true;
       await recovery.persistApprovalTimedOutReply({
         assistantRow,
         // 登録済みの保存は lifecycle 中も元の会話の権限で再試行できる。
-        canPersist: () => sameProjection() && canContinue(true),
+        canPersist: () => canContinue(true),
         showReply: (message) => {
           savedPartialReply = message;
           restoreRows?.();
@@ -1178,7 +1183,7 @@ export async function resumeAgentRun(
     unsubscribeAuthority();
     unsubscribeAi();
     if (coordinator.isCurrent(control))
-      get()._cancelPendingUserQuestion(chatSessionId);
+      ports.get()._cancelPendingUserQuestion(chatSessionId);
     if (coordinator.release(control)) {
       if (!saving) restoreRows?.();
       set({

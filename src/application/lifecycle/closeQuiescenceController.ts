@@ -1,6 +1,7 @@
 import type { WindowCloseRequestedEvent } from "@/lib/windowControls";
 import type { CloseControl } from "@/types/grimodex-bridge.d.ts";
 import { prepareDiscard } from "@/lib/closePreparation";
+import { captureChatSwitchGuard } from "@/lib/activeTurnStopRegistry";
 import {
   isAuthorityBlockingLifecycleIdle,
   waitForAuthorityBlockingLifecycleIdle,
@@ -207,6 +208,7 @@ export function createCloseQuiescenceController(
   }
 
   function confirm() {
+    const canClose = captureChatSwitchGuard();
     const decision = (
       options.confirmClose ??
       (() => confirmStopActiveTurn("close", "window_close"))
@@ -219,7 +221,7 @@ export function createCloseQuiescenceController(
       .then((ok) => {
         if (asked !== generation) return;
         confirming = false;
-        if (ok && !options.hasImmediateVeto()) start();
+        if (ok && canClose() && !options.hasImmediateVeto()) start();
         else if (ticket) cancel();
       });
   }

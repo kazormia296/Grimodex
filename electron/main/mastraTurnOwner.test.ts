@@ -5804,7 +5804,7 @@ describe("re-entry and limits (DR-MP3-4)", () => {
           startRequest(uuid(), { chatSessionId: "over" }),
         ),
       ),
-    ).toBe("busy");
+    ).toBe("capacity");
     // Other senders fill the rest; the total stops the next.
     for (
       let i = 0;
@@ -5821,7 +5821,7 @@ describe("re-entry and limits (DR-MP3-4)", () => {
     const last = h.newContext();
     expect(
       refusalReason(await h.owner.start(last.context, startRequest(uuid()))),
-    ).toBe("busy");
+    ).toBe("capacity");
     for (const hold of h.nativeSends) hold.resolve(JSON.stringify(RESPONSE));
     await Promise.all(running);
     expect(h.owner.slotsInUse()).toBe(0);

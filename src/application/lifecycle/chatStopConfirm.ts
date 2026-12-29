@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import {
+  captureChatSwitchGuard,
   getActiveTurnStopper,
   type ChatStopCause,
 } from "@/lib/activeTurnStopRegistry";
@@ -25,6 +26,8 @@ export function confirmStopActiveTurn(
   kind: ChatStopConfirmKind,
   cause?: ChatStopCause,
 ): true | Promise<boolean> {
+  const canSwitch = captureChatSwitchGuard();
+  if (!canSwitch()) return Promise.resolve(false);
   // 確認が出ている間は、応答が自然に終わっていても、その確認の扱いに従う。
   if (!pending && !getActiveTurnStopper()?.isActive()) return true;
   const current = useChatStopConfirmStore.getState().request;
@@ -39,9 +42,10 @@ export function confirmStopActiveTurn(
         answer: (ok) => {
           useChatStopConfirmStore.setState({ request: null });
           pending = null;
+          if (!ok || !canSwitch()) return resolve(false);
           const stopper = getActiveTurnStopper();
-          if (ok && stopper?.isActive()) stopper.stop(cause);
-          resolve(ok);
+          if (stopper?.isActive()) stopper.stop(cause);
+          resolve(canSwitch());
         },
       },
     });

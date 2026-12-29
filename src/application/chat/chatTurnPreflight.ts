@@ -12,6 +12,7 @@ import {
   type ChatContextPreparationSnapshotInput,
 } from "./chatContextPreparation";
 import { runChatOllamaPreflight } from "./chatOllamaPreflight";
+import { matchesRetryTarget } from "./chatRateLimitRetry";
 import type { ChatStoreActionPorts } from "./chatStoreActionPorts";
 import type { ChatContextTurnSeed, ChatState } from "./chatStoreTypes";
 import { replacementCreatedAt, type SourceUserRow } from "./chatTurnUserRow";
@@ -100,7 +101,10 @@ interface ChatTurnPreflightProviderPorts {
 }
 
 interface ChatTurnPreflightRuntimePorts {
-  claimSendPreflight: (scopeKey: string) => string | null;
+  claimSendPreflight: (
+    scopeKey: string,
+    sessionId: string | null,
+  ) => string | null;
   releaseSendPreflight: (claimId: string) => void;
   isSendPreflightCurrent: (claimId: string) => boolean;
   hasPendingSessionMutations: () => boolean;
@@ -123,6 +127,9 @@ export interface ChatTurnPreflightOptions {
   relationPath?: ChatContextTurnSeed["relationPath"];
   _pathSend?: ChatContextTurnSeed["pathSend"];
   _rateLimitRetry?: number;
+  _retryTurn?: NonNullable<
+    Parameters<ChatState["sendMessage"]>[2]
+  >["_retryTurn"];
   overrideAgentMode?: boolean;
   _replaceAssistantMessageId?: string;
   _sourceUserMessage?: SourceUserRow;
@@ -197,6 +204,10 @@ export function createChatTurnPreflight(
   };
 
   return ({ content, commandInstruction, options }) => {
+    const retry = options?._retryTurn;
+    const mayRetry = () =>
+      !retry || (retry.current() && matchesRetryTarget(get(), retry.target));
+    if (!mayRetry()) return null;
     const captureSendPreflightScopeKey = (): string => {
       const state = get();
       return JSON.stringify([
@@ -234,6 +245,7 @@ export function createChatTurnPreflight(
     const sendInvocationAiAuthority = captureSendInvocationAiAuthority();
     const sendPreflightClaimId = runtime.claimSendPreflight(
       sendPreflightScopeKey,
+      (retry?.target ?? get()).activeSessionId,
     );
     if (sendPreflightClaimId === null) return null;
     const releaseSendPreflightClaim = (): void => {
@@ -242,21 +254,29 @@ export function createChatTurnPreflight(
 
     const prepareAfterSessionMutations = (): ChatTurnPreflightDecision => {
       const turnWorkspaceIdentity = runtime.getWorkspaceIdentity();
+      const state = get();
       const {
-        isStreaming,
-        isLoadingSessions,
-        isLoadingMessages,
         activeSceneId,
         activeProjectId,
         activeSessionId,
         chatScope,
         scopeAnchorId,
+      } = retry?.target ?? state;
+      const {
+        isStreaming,
+        isLoadingSessions,
+        isLoadingMessages,
         threadFocusOverride,
         ragEnabled: capturedRagEnabled,
         messages: capturedMessages,
         sessions: initialSessions,
-      } = get();
-      if (isStreaming || isLoadingSessions || isLoadingMessages) {
+      } = state;
+      if (
+        !mayRetry() ||
+        isStreaming ||
+        isLoadingSessions ||
+        isLoadingMessages
+      ) {
         releaseSendPreflightClaim();
         return null;
       }
@@ -693,7 +713,7 @@ export function createChatTurnPreflight(
       const captureRouteAuthorityKey = (
         ollamaReady: boolean,
       ): { routeAuthorityKey: string | null } | null => {
-        if (!ollamaReady) return null;
+        if (!ollamaReady || !mayRetry()) return null;
         return {
           routeAuthorityKey: resolvedChatTurnRouteAuthorityKey(
             provider.resolveCurrentTurnPolicy({
@@ -741,6 +761,7 @@ export function createChatTurnPreflight(
       return runtime.getSessionMutationTail().then(
         () => {
           if (
+            !runtime.isSendPreflightCurrent(sendPreflightClaimId) ||
             captureSendInvocationAiAuthority() !== sendInvocationAiAuthority
           ) {
             releaseSendPreflightClaim();
