@@ -22,4 +22,5 @@ it("時期の作成時に保存が失敗したことを知らせる", async () =
 
   await expect(creation).rejects.toBe(failure);
   expect(notice).toHaveBeenCalled();
+  expect(notice).toHaveBeenCalledTimes(1);
 });

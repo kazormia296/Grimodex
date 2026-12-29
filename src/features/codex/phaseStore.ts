@@ -169,11 +169,12 @@ async function createStoredPhase(
   try {
     phase = await phaseApi.createPhase(data, options);
   } catch (error) {
-    if (
-      error instanceof PhaseEntryWriteUnverifiedError &&
-      usePhaseStore.getState().projectEpoch === epoch
-    ) {
-      markPhaseListUnverified(entryId);
+    if (usePhaseStore.getState().projectEpoch === epoch) {
+      if (error instanceof PhaseEntryWriteUnverifiedError) {
+        markPhaseListUnverified(entryId);
+      } else if (!options?.replay && !notifyIfWorkspaceQuarantined(error)) {
+        toast.error(i18next.t("phase.updateFailed"));
+      }
     }
     throw error;
   }
