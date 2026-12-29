@@ -211,13 +211,21 @@ impl<H: DispatchHost> Registry<H> {
             return Err(InvalidResult);
         }
         let Some(key) = key else {
-            let mut run = entry.run.lock().map_err(|_| StateChanged)?;
-            if run.finished || phase != Phase::Worker || run.stop.is_some() {
-                return Err(InvalidResult);
+            let (mut run, rejection) = match entry.run.lock() {
+                Ok(mut run) if !run.finished && phase == Phase::Worker && run.stop.is_none() => {
+                    entry.validate()?;
+                    run.stop = Some(run.diagnostic(owner, message).message);
+                    return Ok(());
+                }
+                Ok(run) => (run, InvalidResult),
+                Err(e) => (e.into_inner(), StateChanged),
+            };
+            if !run.finished {
+                run.recovering = true;
+                run.stop.get_or_insert_with(|| rejection.message().into());
+                self.finish_locked(owner, &entry, run)?;
             }
-            entry.validate()?;
-            run.stop = Some(run.diagnostic(owner, message).message);
-            return Ok(());
+            return Err(rejection);
         };
         entry.scene(key, |run, i| {
             entry.validate()?;

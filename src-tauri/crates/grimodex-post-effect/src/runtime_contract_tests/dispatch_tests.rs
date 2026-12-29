@@ -11,6 +11,7 @@ struct Host {
     current: Arc<AtomicBool>,
     permit: Arc<AtomicBool>,
     panic_on_permit: Arc<AtomicBool>,
+    panic_on_close_check: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     acquisitions: Arc<AtomicUsize>,
@@ -48,6 +49,7 @@ impl DispatchHost for Host {
             .then(|| Box::new(move || permit.load(Ordering::SeqCst)) as Permit)
     }
     fn transports_closed(&self, _: &str) -> bool {
+        assert!(!self.panic_on_close_check.swap(false, Ordering::SeqCst));
         self.closed.load(Ordering::SeqCst)
     }
     fn worker_exited(&self, _: &str) -> bool {
@@ -98,6 +100,7 @@ impl Fixture {
             current: Arc::new(true.into()),
             permit: Arc::new(true.into()),
             panic_on_permit: Arc::new(false.into()),
+            panic_on_close_check: Arc::new(false.into()),
             closed: Arc::new(true.into()),
             exited: Arc::new(true.into()),
             acquisitions: Arc::new(0.into()),
@@ -212,6 +215,33 @@ impl Fixture {
         self.registry
             .finish_post_effect_run(&self.owner, None)
             .unwrap()
+    }
+    fn poison_run(&self) {
+        self.host.panic_on_close_check.store(true, Ordering::SeqCst);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.registry.finish_post_effect_run(&self.owner, None)
+        }));
+        assert!(result.is_err());
+    }
+    fn assert_recovered(&self) {
+        assert_eq!(self.registry.abort_all_post_effect_runs(1).unwrap(), 0);
+        let rt = &self.host.rt;
+        assert!(!rt.aborts.lock().databases.contains_key(&self.run));
+        assert_eq!(run_status(rt, &self.run), "failed");
+        let hash = rt
+            .db
+            .with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT input_hash FROM post_effect_runs WHERE id=?",
+                    [&self.run],
+                    |r| r.get::<_, Option<String>>(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(hash, None);
+        let events = rt.events.lock().unwrap();
+        assert_eq!(events.last().unwrap().0, "post_effect:error");
+        assert!(!events.iter().any(|e| e.0 == "post_effect:done"));
     }
     fn abort(&self) -> bool {
         self.registry
@@ -1237,6 +1267,82 @@ async fn meta_partial_uses_error_while_review_keeps_summary() {
             }
         );
     }
+}
+
+#[test]
+fn poisoned_keyless_failure_reclaims_unsent_slots() {
+    let f = Fixture::multi(2);
+    let token = f.issue(0);
+    f.poison_run();
+    assert!(matches!(
+        f.registry
+            .record_post_effect_failure(&f.owner, None, Phase::Worker, "worker"),
+        Err(Reject::StateChanged)
+    ));
+    f.assert_recovered();
+    assert!(matches!(f.consume(0, &token), Err(Reject::OwnerInvalid)));
+    let events = f.events();
+    assert_eq!(events[3].1["clientDispatchAttempted"], false);
+    assert_eq!(events.last().unwrap().0, "execution.cancelled");
+    assert_eq!(f.host.acquisitions.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn rejected_keyless_failure_reclaims_run() {
+    for duplicate in [false, true] {
+        let f = Fixture::multi(1);
+        let record = |phase| {
+            f.registry
+                .record_post_effect_failure(&f.owner, None, phase, "worker")
+        };
+        let phase = if duplicate {
+            record(Phase::Worker).unwrap();
+            Phase::Worker
+        } else {
+            Phase::Parse
+        };
+        assert!(matches!(record(phase), Err(Reject::InvalidResult)));
+        f.assert_recovered();
+    }
+}
+
+#[tokio::test]
+async fn poisoned_abnormal_finish_preserves_saved_result() {
+    let f = Fixture::multi(1);
+    f.success(0, &f.start(0)).unwrap();
+    f.save(0, json!({"findings":[{"title":"kept"}]}))
+        .await
+        .unwrap();
+    let rows = || {
+        f.host
+            .rt
+            .db
+            .with_conn(|c| {
+                let mut stmt =
+                    c.prepare("SELECT id, content FROM post_effect_annotations WHERE run_id=?")?;
+                let rows = stmt.query_map([&f.run], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            })
+            .unwrap()
+    };
+    let saved = rows();
+    assert_eq!(saved.len(), 1);
+    let events = f.events();
+    f.poison_run();
+    let result = f.registry.finish_post_effect_run(
+        &f.owner,
+        Some(WorkerError {
+            message: "worker".into(),
+        }),
+    );
+    f.assert_recovered();
+    let result = result.unwrap();
+    assert_eq!(result.status, "failed");
+    assert_eq!(result.annotation_count, 1);
+    assert_eq!(rows(), saved);
+    assert_eq!(f.events(), events);
 }
 
 #[test]
