@@ -9,6 +9,7 @@ import { SCENE_EVENT_PREFIX } from "./sceneEventAdapter";
 
 export const TEMPORAL_STAGE_WIDTH = 176;
 export const TEMPORAL_ROW_HEIGHT = 56;
+export const CAUSAL_EDGE_DASHARRAY = "5 4";
 
 export interface TemporalViewSection extends ChronicleTemporalLayoutSection {
   eventId: string;
@@ -128,7 +129,6 @@ export function buildChronicleTemporalViewLayout(
       x <= viewport.left + viewport.width + TEMPORAL_STAGE_WIDTH
     );
   });
-  const seenEdges = new Set<string>();
   const edges: TemporalViewEdge[] = [];
   const normalize = (id: string) =>
     id.startsWith("event:") || id.startsWith("scene:") ? id.slice(6) : id;
@@ -140,8 +140,13 @@ export function buildChronicleTemporalViewLayout(
       const to = sectionById.get(normalize(toId));
       if (!from || !to) continue;
       const key = `${from.id}:${to.id}`;
-      if (seenEdges.has(key)) continue;
-      seenEdges.add(key);
+      const existing = edges.findIndex(
+        (edge) => `${edge.from}:${edge.to}` === key,
+      );
+      if (existing >= 0) {
+        edges[existing].dashed ||= reason.kind === "因果";
+        continue;
+      }
       edges.push({
         from: from.id,
         to: to.id,
@@ -149,7 +154,7 @@ export function buildChronicleTemporalViewLayout(
         y1: yFor(from.id) + 4,
         x2: xFor(to.stage) + 8,
         y2: yFor(to.id) + 4,
-        dashed: false,
+        dashed: reason.kind === "因果",
       });
     }
   }

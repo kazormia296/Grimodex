@@ -217,6 +217,27 @@ describe("ChronicleTemporalView", () => {
     expect(getAllByTestId("temporal-edge-before-after")).toHaveLength(1);
   });
 
+  it("keeps date edges solid", () => {
+    const { getByTestId } = render(
+      <ChronicleTemporalView
+        events={events}
+        layout={{
+          ...layout,
+          sections: layout.sections.map((section) => ({
+            ...section,
+            reasons: [{ kind: "日付", id: "before|after" }],
+          })),
+        }}
+        lanes={[]}
+        selectedEventId={null}
+        onSelectEvent={vi.fn()}
+      />,
+    );
+    const edge = getByTestId("temporal-edge-before-after");
+    expect(edge.getAttribute("stroke-dasharray")).toBeNull();
+    expect(edge.getAttribute("marker-end")).toMatch(/^url\(#temporal-arrow-/);
+  });
+
   it("shows selection on a storage item", () => {
     const { getByTestId } = render(
       <ChronicleTemporalView
@@ -232,7 +253,7 @@ describe("ChronicleTemporalView", () => {
     expect(storage.className).toContain("border-primary");
   });
 
-  it("renders one solid edge per pair and storage; selection stays interactive", () => {
+  it("renders causal edges dashed with arrows; selection stays interactive", () => {
     const onSelectEvent = vi.fn();
     const { getByTestId } = render(
       <ChronicleTemporalView
@@ -260,7 +281,7 @@ describe("ChronicleTemporalView", () => {
       getByTestId("temporal-edge-before-after").getAttribute(
         "stroke-dasharray",
       ),
-    ).toBeNull();
+    ).toBe("5 4");
     expect(
       getByTestId("temporal-edge-before-after").getAttribute("marker-end"),
     ).toMatch(/^url\(#temporal-arrow-/);

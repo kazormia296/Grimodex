@@ -5,6 +5,7 @@ import type { EventRow } from "./api";
 import type { LayoutLane } from "./chronicleLayout";
 import {
   buildChronicleTemporalViewLayout,
+  CAUSAL_EDGE_DASHARRAY,
   TEMPORAL_ROW_HEIGHT,
   TEMPORAL_STAGE_WIDTH,
 } from "./chronicleTemporalViewLayout";
@@ -126,7 +127,7 @@ export function ChronicleTemporalView({
                   fill="none"
                   stroke={TEMPORAL_EDGE_STROKE}
                   strokeWidth={TEMPORAL_EDGE_STROKE_WIDTH}
-                  strokeDasharray={dashed ? "5 4" : undefined}
+                  strokeDasharray={dashed ? CAUSAL_EDGE_DASHARRAY : undefined}
                   markerEnd={`url(#${arrowId})`}
                 />
               ))}

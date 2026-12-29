@@ -52,6 +52,7 @@ import {
   directCauses,
   directEffects,
 } from "./causalTraversal";
+import { CAUSAL_EDGE_DASHARRAY } from "./chronicleTemporalViewLayout";
 
 const SNAP_PX = 12;
 const DRAG_THRESHOLD = 3;
@@ -1789,6 +1790,7 @@ export function ChronicleViewport({
                         : "stroke-muted-foreground/60"
                     }
                     strokeWidth={e.conflict ? 2 : 1.4}
+                    strokeDasharray={CAUSAL_EDGE_DASHARRAY}
                     data-causal-edge={`${e.causeId}|${e.effectId}`}
                   />
                   <polygon
