@@ -520,6 +520,27 @@ fn attribution_v2_does_not_count_unreadable_values_of_other_projects() {
 }
 
 #[test]
+fn attribution_v2_counts_unreadable_content_and_summary_separately_for_codex_and_phase() {
+    let unreadable = r#"{"type":"doc""#;
+    let conn = make_simple_db();
+    insert_project(&conn, "p1", "Novel");
+    insert_codex_entry(&conn, "e", "p1", "Entry", "character");
+    conn.execute(
+        "UPDATE codex_entries SET context_mode='mentioned',content=?1,summary=?1 WHERE id='e'",
+        [unreadable],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO codex_entry_phases (id,entry_id,label,context_mode_override,content_override,summary_override) VALUES ('ph','e','Phase','always',?1,?1)",
+        [unreadable],
+    )
+    .unwrap();
+    let r = report(&conn, "p1", None);
+    assert_eq!(r["uncountedRows"], 4);
+    assert_eq!(r["totals"], z());
+}
+
+#[test]
 fn attribution_v2_counts_unreadable_values_apart_from_totals() {
     let conn = make_simple_db();
     insert_project(&conn, "p1", "Novel");
