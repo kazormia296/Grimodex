@@ -16272,6 +16272,32 @@ mod tests {
     }
 
     #[test]
+    fn scene_event_kind_upgrades_existing_links_without_replacing_them() -> anyhow::Result<()> {
+        let db = Database::new(std::path::Path::new(":memory:"))?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "ALTER TABLE scene_events DROP COLUMN kind;
+                 INSERT INTO projects (id) VALUES ('p');
+                 INSERT INTO tree_nodes (id, project_id, node_type) VALUES ('s','p','scene');
+                 INSERT INTO events (id, project_id, title, ordinal, created_at, updated_at)
+                 VALUES ('e','p','E','a0',datetime('now'),datetime('now'));
+                 INSERT INTO scene_events VALUES ('s','e','original');",
+            )?;
+            conn.pragma_update(None, "user_version", grimodex_core::PREVIOUS_COMPATIBLE_SCHEMA_VERSION)?;
+            assert!(!has_current_schema_checkpoint_invariants(conn)?);
+            Ok(())
+        })?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            assert!(has_current_schema_checkpoint_invariants(conn)?);
+            assert!(conn.prepare("SELECT 1 FROM scene_events WHERE scene_id='s' AND event_id='e'
+                AND incarnation_token='original' AND kind='unclassified'")?.exists([])?);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn schema_16_migrates_scene_event_rows_to_the_legacy_incarnation() {
         let db = Database::new(std::path::Path::new(":memory:")).expect("open database");
         db.migrate().expect("create current schema");
