@@ -269,6 +269,8 @@ const AGENT_TOOL_INPUT_DEFAULTS: Readonly<
     kind: "generic",
     primaryCodexId: null,
     locationCodexId: null,
+    startTime: null,
+    precision: "exact",
     endTime: null,
     startMinute: null,
     endMinute: null,

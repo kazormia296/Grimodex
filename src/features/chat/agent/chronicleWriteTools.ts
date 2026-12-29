@@ -1,4 +1,7 @@
-import { CHRONICLE_EVENT_DATE_REQUIRED } from "@/../electron/shared/chronicleEventDate";
+import {
+  CHRONICLE_EVENT_DATE_REQUIRED,
+  validEventCreateDates,
+} from "@/../electron/shared/chronicleEventDate";
 import { deleteAuthorityRefusalText } from "@/../electron/shared/agentDeleteRefusalText";
 import { eventUpdateNullError } from "@/../electron/shared/agentWriteNormalization";
 import i18next from "@/lib/i18n";
@@ -176,23 +179,22 @@ export async function createEventTool(
   const title = str(params["title"]);
   if (!title) return fail("create_event", "title is required");
   if (
-    typeof params["startTime"] !== "number" ||
-    !Number.isFinite(params["startTime"])
+    !validEventCreateDates(params) ||
+    [params.startGranularity, params.endGranularity].some(
+      (unit) => unit !== undefined && unit !== coerceGranularity(unit),
+    )
   ) {
     return fail("create_event", CHRONICLE_EVENT_DATE_REQUIRED);
   }
-  const precision = coercePrecision(params["precision"]);
+  const precision =
+    params.startTime == null && params.precision === undefined
+      ? "exact"
+      : coercePrecision(params.precision);
   if (!precision) {
     return fail(
       "create_event",
-      "precision is required and must be one of: exact, approx, unknown",
+      "precision is required for dated events and must be one of: exact, approx, unknown",
     );
-  }
-  if (params["startGranularity"] !== undefined) {
-    const granularity = coerceGranularity(params["startGranularity"]);
-    if (!granularity || granularity === "none") {
-      return fail("create_event", CHRONICLE_EVENT_DATE_REQUIRED);
-    }
   }
   if (!requestId?.trim()) {
     return fail("create_event", "request identity is required");
@@ -210,7 +212,7 @@ export async function createEventTool(
       locationCodexId: params["locationCodexId"]
         ? str(params["locationCodexId"])
         : null,
-      startTime: params["startTime"],
+      startTime: optNum(params["startTime"]),
       endTime: optNum(params["endTime"]),
       startMinute: optNum(params["startMinute"]),
       endMinute: optNum(params["endMinute"]),

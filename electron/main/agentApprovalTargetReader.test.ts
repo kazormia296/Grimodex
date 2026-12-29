@@ -11,6 +11,7 @@ import {
   type AgentApprovalRunHandle,
 } from "./agentApprovalExchange.js";
 import { readAgentApprovalEventPreview } from "./agentApprovalEventPreview.js";
+import { canonicalAgentToolInput } from "./agentToolInputDigest.js";
 import { AGENT_APPROVAL_PROTECTED_TOOLS } from "./agentApprovalProtectedTools.js";
 import { FakeAgentRunApprovalPort } from "./agentRunApprovalPort.fake.js";
 import type {
@@ -162,6 +163,46 @@ const participant = {
 };
 
 describe("event approval previews", () => {
+  it.each([{}, { startGranularity: "none", endGranularity: "none" }])(
+    "sends an undated create for approval: %j",
+    async (fields) => {
+      const { readDb } = makeDb();
+      const agentEventCreatePreview = vi
+        .fn()
+        .mockResolvedValue(JSON.stringify(plannedPreview));
+      const read = createAgentApprovalTargetReader({
+        readDb,
+        eventPreviews: { backend: { agentEventCreatePreview } },
+      });
+      const input = { title: "Undated", ...fields };
+      const result = await read(requestFor("p1", "create_event", input));
+      expect(result?.cardFacts?.eventPreview).toEqual(plannedPreview);
+      const approved = canonicalAgentToolInput(
+        "create_event",
+        input,
+        true,
+        "effective",
+        "model",
+      );
+      const payload = { ...input, startTime: null, precision: "exact" };
+      expect(approved).toEqual(
+        canonicalAgentToolInput("create_event", payload),
+      );
+      expect(approved).not.toEqual(
+        canonicalAgentToolInput("create_event", { ...payload, startTime: 0 }),
+      );
+      expect(agentEventCreatePreview).toHaveBeenCalledWith({
+        projectId: "p1",
+        payload: expect.objectContaining({
+          ...input,
+          startTime: null,
+          endTime: null,
+          precision: "exact",
+        }),
+      });
+    },
+  );
+
   it("sends create defaults and update and participant patches, adding basis only for participants", async () => {
     const { readDb, statements } = makeDb();
     const backend = {
@@ -368,7 +409,13 @@ describe("event approval previews", () => {
       { participantCodexIds: ["entry-1", ""] },
     ],
     ["create_event", eventCreateInput, { sceneIds: "scene-1" }],
-    ["create_event", eventCreateInput, { startTime: undefined }],
+    ["create_event", eventCreateInput, { startTime: undefined, endTime: 1 }],
+    [
+      "create_event",
+      eventCreateInput,
+      { startTime: undefined, startGranularity: "day" },
+    ],
+    ["create_event", eventCreateInput, { startGranularity: "none" }],
     ["create_event", eventCreateInput, { precision: undefined }],
     ["update_event", eventUpdateInput, { title: " New event " }],
     ["update_event", eventUpdateInput, { note: " note " }],

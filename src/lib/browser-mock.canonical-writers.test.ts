@@ -755,30 +755,43 @@ describe("Browser Mock canonical Tree and Codex writers", () => {
     ).toEqual([{ author_reveal_scene_id: "scene" }]);
   });
 
-  it("requires dates on Chronicle create and date-changing updates", async () => {
+  it("allows undated Chronicle creates but rejects inconsistent dates and date clearing", async () => {
     const create = {
       projectId: "default-project",
       sessionId: "event-date-create-session",
       title: "Undated",
     };
-    await expect(
-      mock.invoke("agent_event_create", {
-        payload: { ...create, requestId: "event-date-create-missing" },
-      }),
-    ).rejects.toThrow(CHRONICLE_EVENT_DATE_REQUIRED);
-    await expect(
-      mock.invoke("agent_event_create", {
-        payload: {
-          ...create,
-          requestId: "event-date-create-none",
-          startTime: 1,
-          startGranularity: "none",
-        },
-      }),
-    ).rejects.toThrow(CHRONICLE_EVENT_DATE_REQUIRED);
+    await mock.invoke("agent_event_create", {
+      payload: { ...create, requestId: "event-date-create-missing" },
+    });
+    for (const [index, fields] of [
+      { startTime: 1, startGranularity: "none" },
+      { startGranularity: "day" },
+      { endTime: 1 },
+      { endGranularity: "day" },
+      { startMinute: 0, startGranularity: "none" },
+      { endMinute: 0 },
+      { startTime: 1, endTime: 2, endGranularity: "none" },
+    ].entries()) {
+      await expect(
+        mock.invoke("agent_event_create", {
+          payload: { ...create, requestId: `invalid-date-${index}`, ...fields },
+        }),
+      ).rejects.toThrow(CHRONICLE_EVENT_DATE_REQUIRED);
+    }
     expect(
-      await rows(mock, "SELECT id FROM events WHERE title = 'Undated'"),
-    ).toEqual([]);
+      await rows(
+        mock,
+        "SELECT start_time, start_granularity, end_time, end_granularity FROM events WHERE title = 'Undated'",
+      ),
+    ).toEqual([
+      {
+        start_time: null,
+        start_granularity: "none",
+        end_time: null,
+        end_granularity: "none",
+      },
+    ]);
 
     await mock.invoke("db_execute", {
       sql: `INSERT INTO events

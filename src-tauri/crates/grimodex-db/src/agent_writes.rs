@@ -10,8 +10,8 @@ use sha2::{Digest, Sha256};
 
 use grimodex_core::chronicle_time::{
     normalize_chronicle_timestamp, require_event_date, resolve_chronicle_granularity,
-    validate_canonical_chronicle_date_range, validate_chronicle_date_range, ChronicleDateRange,
-    ChronicleTimestamp,
+    validate_canonical_chronicle_date_range, validate_chronicle_date_range,
+    validate_event_create_dates, ChronicleDateRange, ChronicleTimestamp,
 };
 use grimodex_core::snapshots::codex_summary;
 use grimodex_core::summary_document::{
@@ -9682,8 +9682,15 @@ pub fn agent_event_create_with_authority_impl(
             )? {
                 return Ok(existing);
             }
-            // 再送は保存済みの結果を返す。日時の必須化（CED/1 の N3）は新しい作成にだけ当てる。
-            require_event_date(payload.start_time, &start_granularity)?;
+            // 再送は保存済みの結果を返す。新規の日時は正規化で値が消える前に検査する。
+            validate_event_create_dates(
+                payload.start_time,
+                payload.start_minute,
+                &start_granularity,
+                payload.end_time,
+                payload.end_minute,
+                &end_granularity,
+            )?;
             let ordinal = match payload.ordinal.as_deref() {
                 Some(ordinal) => ordinal.to_string(),
                 None => crate::narrative_extraction::next_project_event_ordinal(
@@ -22572,6 +22579,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn event_create_preserves_undated_range_after_title_edit() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let mut input = empty_create(&project, "Before");
+        input.start_time = None;
+        let created = agent_event_create_impl(&db, input).unwrap();
+        let id = created["entityId"].as_str().unwrap();
+        let mut expected = EventDateState {
+            start_time: None,
+            end_time: None,
+            start_minute: None,
+            end_minute: None,
+            start_granularity: "none".into(),
+            end_granularity: "none".into(),
+            version: 1,
+        };
+        assert_eq!(event_date_state(&db, id), expected);
+        let mut edit = empty_update(&project, id);
+        edit.title = Some("After".into());
+        agent_event_update_impl(&db, edit).unwrap();
+        expected.version = 2;
+        assert_eq!(event_date_state(&db, id), expected);
+        assert_eq!(event_title(&db, id).as_deref(), Some("After"));
+        assert_eq!(event_date_origin(&db, id).unwrap(), None);
+    }
+
+    #[test]
     fn event_create_rejects_invalid_chronicle_dates_without_side_effects() {
         let db = test_db();
         let project_id = insert_project(&db);
@@ -22608,7 +22642,14 @@ pub(crate) mod tests {
 
         let mut explicitly_undated = empty_create(&project_id, "day with none");
         explicitly_undated.start_granularity = Some("none".into());
+        let mut hidden_end = empty_create(&project_id, "end day with none");
+        hidden_end.end_time = Some(11);
+        hidden_end.end_granularity = Some("none".into());
         for (payload, expected) in [
+            (
+                hidden_end,
+                grimodex_core::chronicle_time::CHRONICLE_EVENT_DATE_REQUIRED,
+            ),
             (
                 explicitly_undated,
                 grimodex_core::chronicle_time::CHRONICLE_EVENT_DATE_REQUIRED,
@@ -22641,8 +22682,6 @@ pub(crate) mod tests {
         payload.start_time = Some(10);
         payload.start_minute = Some(18 * 60);
         payload.start_granularity = Some("day".to_string());
-        payload.end_time = Some(11);
-        payload.end_minute = Some(20 * 60);
         payload.end_granularity = Some("none".to_string());
 
         let created = agent_event_create_impl(&db, payload).expect("canonical create");

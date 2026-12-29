@@ -106,6 +106,19 @@ enum StartGranularitySchema {
     Time,
 }
 
+// 作成だけは日付なしを許す。更新で開始日を消す指定は公開しない。
+#[allow(dead_code)]
+#[derive(schemars::JsonSchema)]
+#[schemars(rename_all = "lowercase")]
+enum CreateGranularitySchema {
+    None,
+    Season,
+    Year,
+    Month,
+    Day,
+    Time,
+}
+
 const REVEAL_SCENE_NOTE: &str =
     "scene_id is not in the reading order, so revealedToReader was not judged.";
 
@@ -708,11 +721,9 @@ pub struct CreateEventParams {
     pub primary_codex_id: Option<String>,
     /// Location codex id (optional).
     pub location_codex_id: Option<String>,
-    /// Calendar-light numeric time (days from epoch; required).
-    #[schemars(required)]
+    /// Optional days from epoch. Omit dates and minutes for the undated holding area.
     pub start_time: Option<i64>,
-    /// Date confidence: exact, approx, or unknown (required).
-    #[schemars(required)]
+    /// Required for dated events. Undated events are treated as unknown.
     #[schemars(with = "Option<PrecisionSchema>")]
     pub precision: Option<String>,
     /// Interval end time (optional).
@@ -721,8 +732,8 @@ pub struct CreateEventParams {
     pub start_minute: Option<i64>,
     /// Time of day for the end, in minutes (0-1439, 24h clock; optional).
     pub end_minute: Option<i64>,
-    /// How precise the start date is. Omit to infer a day-or-finer granularity; 'none' is not allowed.
-    #[schemars(with = "Option<StartGranularitySchema>")]
+    /// Inferred when omitted. Use 'none' only without dates or minutes.
+    #[schemars(with = "Option<CreateGranularitySchema>")]
     pub start_granularity: Option<String>,
     /// How precise the end date is: 'none'|'season'|'year'|'month'|'day'|'time' (default 'none').
     pub end_granularity: Option<String>,
@@ -747,6 +758,18 @@ struct CreateEventResult {
     version: i64,
 }
 
+fn event_write_error(error: anyhow::Error) -> ErrorData {
+    use grimodex_core::chronicle_time::ChronicleDateRangeError;
+    if matches!(
+        error.downcast_ref(),
+        Some(ChronicleDateRangeError::EventDateRequired)
+    ) {
+        ErrorData::invalid_params(CHRONICLE_EVENT_DATE_REQUIRED, None)
+    } else {
+        internal_err(error)
+    }
+}
+
 pub async fn create_event(
     server: &GrimodexServer,
     params: CreateEventParams,
@@ -757,22 +780,11 @@ pub async fn create_event(
             None,
         ));
     }
-    if params.start_time.is_none() {
+    if params.precision.as_deref().is_some_and(|p| !valid_precision(p))
+        || (params.start_time.is_some() && params.precision.is_none())
+    {
         return Err(ErrorData::invalid_params(
-            CHRONICLE_EVENT_DATE_REQUIRED,
-            None,
-        ));
-    }
-    let precision = params.precision.as_deref().filter(|p| valid_precision(p));
-    if precision.is_none() {
-        return Err(ErrorData::invalid_params(
-            "precision is required and must be one of: exact, approx, unknown",
-            None,
-        ));
-    }
-    if params.start_granularity.as_deref() == Some("none") {
-        return Err(ErrorData::invalid_params(
-            CHRONICLE_EVENT_DATE_REQUIRED,
+            "precision is required for dated events and must be one of: exact, approx, unknown",
             None,
         ));
     }
@@ -817,7 +829,7 @@ pub async fn create_event(
             end_minute: params.end_minute,
             start_granularity: params.start_granularity,
             end_granularity: params.end_granularity,
-            precision: precision.map(str::to_string),
+            precision: params.precision,
             kind: kind.map(str::to_string),
             secret: None,
             reveal_scene_id: params.reveal_scene_id,
@@ -825,7 +837,7 @@ pub async fn create_event(
             scene_ids: Some(scene_ids),
         },
     )
-    .map_err(internal_err)?;
+    .map_err(event_write_error)?;
     ok_json(&CreateEventResult {
         id: res["entityId"]
             .as_str()
@@ -1089,14 +1101,7 @@ pub async fn update_event(
         Some(request_id),
         server.event_write_exemption(),
     )
-    .map_err(|error| {
-        use grimodex_core::chronicle_time::ChronicleDateRangeError;
-        if matches!(error.downcast_ref::<ChronicleDateRangeError>(), Some(ChronicleDateRangeError::EventDateRequired)) {
-            ErrorData::invalid_params(CHRONICLE_EVENT_DATE_REQUIRED, None)
-        } else {
-            internal_err(error)
-        }
-    })?;
+    .map_err(event_write_error)?;
     ok_json(&outcome)
 }
 
@@ -1713,19 +1718,18 @@ mod tests {
     fn event_write_schema_hides_secret_and_exposes_reveal_scene_id() {
         let create_schema =
             serde_json::to_value(schemars::schema_for!(CreateEventParams)).unwrap();
-        let create_required = create_schema["required"]
-            .as_array()
-            .expect("required fields");
-        assert!(create_required.iter().any(|value| value == "start_time"));
-        assert!(create_required.iter().any(|value| value == "precision"));
         assert_eq!(
-            create_schema["properties"]["precision"]["enum"],
+            create_schema["required"],
+            serde_json::json!(["request_id", "title"])
+        );
+        assert_eq!(
+            create_schema["$defs"]["PrecisionSchema"]["enum"],
             serde_json::json!(["exact", "approx", "unknown"])
         );
-        // Option なので enum は参照先の定義に出る。
-        assert!(create_schema
-            .to_string()
-            .contains(r#""enum":["season","year","month","day","time"]"#));
+        assert_eq!(
+            create_schema["$defs"]["CreateGranularitySchema"]["enum"],
+            serde_json::json!(["none", "season", "year", "month", "day", "time"])
+        );
         for schema in [
             create_schema,
             serde_json::to_value(schemars::schema_for!(UpdateEventParams)).unwrap(),
@@ -1951,12 +1955,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chronicle_event_writes_reject_missing_date_and_date_clearing() {
+    async fn chronicle_event_writes_allow_undated_create_but_reject_date_clearing() {
         let server = make_server(false);
         let create = |start_time, precision: Option<&str>, start_granularity: Option<&str>| {
             CreateEventParams {
                 request_id: uuid::Uuid::new_v4().to_string(),
-                title: "Required date".into(),
+                title: "Undated".into(),
                 note: None,
                 kind: None,
                 primary_codex_id: None,
@@ -1974,7 +1978,30 @@ mod tests {
                 scene_ids: None,
             }
         };
-        assert!(create_event(&server, create(None, Some("exact"), None))
+        let created = create_event(&server, create(None, None, None)).await.unwrap();
+        let detail = get_event_detail(
+            &server,
+            GetEventDetailParams {
+                event_id: result_json(&created)["id"].as_str().unwrap().to_string(),
+                scene_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        let saved = result_json(&detail);
+        assert_eq!(saved["startTime"], serde_json::Value::Null);
+        assert_eq!(saved["startGranularity"], "none");
+        assert_eq!(saved["precision"], "unknown");
+        create_event(&server, create(None, Some("exact"), Some("none")))
+            .await
+            .unwrap();
+        assert!(create_event(&server, create(None, None, Some("day")))
+            .await
+            .is_err());
+        let mut end_only = create(None, None, None);
+        end_only.end_time = Some(0);
+        assert!(create_event(&server, end_only).await.is_err());
+        assert!(create_event(&server, create(None, Some("invalid"), None))
             .await
             .is_err());
         assert!(create_event(&server, create(Some(1), None, None))
@@ -3029,7 +3056,7 @@ mod tests {
             .await
             .unwrap();
         let json = result_json(&detail);
-        // 日時は必須なので、開始の粒度は省略すると「日」。
+        // 開始の日だけを渡し、粒度を省略したので「日」。
         assert_eq!(json["startGranularity"], "day");
         assert_eq!(json["endGranularity"], "none");
         assert!(json["startMinute"].is_null());

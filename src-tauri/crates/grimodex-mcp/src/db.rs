@@ -2915,7 +2915,14 @@ pub fn chronicle_create_event(
     let reveal_scene_id = input.reveal_scene_id.filter(|s| !s.is_empty());
 
     in_immediate_tx(conn, |conn| {
-        require_event_date(input.start_time, start_granularity)?;
+        grimodex_core::chronicle_time::validate_event_create_dates(
+            input.start_time,
+            input.start_minute,
+            start_granularity,
+            input.end_time,
+            input.end_minute,
+            end_granularity,
+        )?;
         let canonical_start = normalize_chronicle_timestamp(ChronicleTimestamp {
             day: input.start_time,
             minute: input.start_minute,
@@ -6506,6 +6513,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_chronicle_create_accepts_undated_event() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        let input = chronicle_create_input("undated", None, None, "none", None, None, "none");
+        let created = chronicle_create_event(&conn, input).unwrap();
+        let saved = chronicle_date_state(&conn, &created.entity_id);
+        assert_eq!(saved.start_time, None);
+        assert_eq!(saved.start_granularity, "none");
+        assert_eq!(saved.end_time, None);
+        assert_eq!(saved.end_granularity, "none");
+    }
+
+    #[test]
     fn test_chronicle_create_rejects_invalid_dates_without_side_effects() {
         let conn = make_simple_db();
         insert_project(&conn, "p1", "Novel");
@@ -6546,6 +6566,14 @@ pub(crate) mod tests {
                     "time",
                 ),
                 "must not precede start timestamp",
+            ),
+            (
+                chronicle_create_input("hidden day", Some(0), None, "none", None, None, "none"),
+                grimodex_core::chronicle_time::CHRONICLE_EVENT_DATE_REQUIRED,
+            ),
+            (
+                chronicle_create_input("hidden end", Some(0), None, "day", Some(1), None, "none"),
+                grimodex_core::chronicle_time::CHRONICLE_EVENT_DATE_REQUIRED,
             ),
             (
                 chronicle_create_input("coarse without day", None, None, "day", None, None, "none"),
@@ -6597,8 +6625,8 @@ pub(crate) mod tests {
                 Some(10),
                 Some(18 * 60),
                 "day",
-                Some(11),
-                Some(20 * 60),
+                None,
+                None,
                 "none",
             ),
         )
