@@ -134,6 +134,16 @@ function decodedPageTexts(html: string, sourceUri?: string): string[] {
   const decoded = new Set(texts);
   for (const text of texts) decoded.add(decodeReferences(text, box));
   for (const text of [...decoded]) decoded.add(decodeCss(text));
+  for (const text of [...decoded]) {
+    const percentDecoded = text.replace(/(?:%[0-9a-f]{2})+/gi, (encoded) => {
+      try {
+        return decodeURIComponent(encoded);
+      } catch {
+        return encoded;
+      }
+    });
+    if (percentDecoded !== text) decoded.add(percentDecoded);
+  }
   // 入れ子や大量の埋め込みは、照合処理を広げず全文を見送る。
   if (uris.size > 64 || (sourceUri && uris.size)) throw new URIError();
   for (const uri of uris) {

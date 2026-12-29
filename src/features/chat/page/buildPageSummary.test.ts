@@ -55,6 +55,9 @@ describe("buildPageSummary data URI exclusions", () => {
     `<style>p { background: url(icon 'mailto:user@example.org?subject=)%48idden') }</style>`,
     '<div data-image="data:image/png;base64,AAAA url(data:text/html,%48idden)"></div>',
     '<p data-link="mailto:%48idden@example.org"></p>',
+    '<p data-x="mailto: %48idden">Visible</p>',
+    '<style>p::before { content:"Note: %48idden" }</style>',
+    '<meta http-equiv="refresh" content="0;url=data:text/html,a\'%48idden">',
     `<iframe srcdoc="<a href='mailto:%48idden@example.org'>Link</a>"></iframe>`,
     '<meta http-equiv="refresh" content="0;url=data:text/html;base64, SGlkZGVu">',
   ])("checks embedded URLs from %s", (html) => {
