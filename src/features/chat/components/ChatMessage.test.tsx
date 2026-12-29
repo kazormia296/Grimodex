@@ -33,7 +33,8 @@ vi.mock("react-markdown", () => ({
   ),
 }));
 vi.mock("remark-gfm", () => ({ default: () => ({}) }));
-vi.mock("react-i18next", () => ({
+vi.mock("react-i18next", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("react-i18next")>()),
   useTranslation: () => ({ t: (k: string) => k }),
 }));
 vi.mock("@/lib/perfLog", () => ({ recordMark: vi.fn() }));
@@ -82,6 +83,10 @@ vi.mock("./MessageBadge", () => ({
     stopReason && <span data-testid="stop-reason">{stopReason}</span>,
 }));
 vi.mock("./ToolCallBlock", () => ({ ToolCallBlock: () => null }));
+vi.mock("../page/ChatPageFrame", () => ({ ChatPageFrame: () => null }));
+vi.mock("../figure/prepareFigureAttachment", () => ({
+  lastDisplay: () => null,
+}));
 vi.mock("./SettingProposalCard", () => ({
   SettingProposalCard: ({ proposal }: { proposal: { id: string } }) => (
     <div data-testid={`proposal-card-${proposal.id}`} />
@@ -182,6 +187,7 @@ const { listRelations, openEntry, targets } = vi.hoisted(() => ({
 }));
 vi.mock("@/application/project/currentProjectAuthority", () => ({
   getLoadedProjectId: () => "project",
+  getProjectRevision: () => 1,
   subscribeCurrentProjectChange: () => () => {},
 }));
 vi.mock("@/features/codex/codexRelationApi", () => ({
@@ -315,6 +321,36 @@ describe("ChatMessage — 関係図", () => {
     expect(screen.queryByText(/chatFigure\.(aiRead|registered)/)).toBeNull();
     expect(screen.getByText(/現在名 → 相手: 友人/)).toBeTruthy();
     expect(line.getAttribute("stroke-dasharray")).toBe("2 4");
+  });
+
+  it("読み込み後に図表の注記とページの見出しを表示する", async () => {
+    const page = {
+      version: 1,
+      kind: "html",
+      title: "航路",
+      summary: "島への道",
+      html: "<p>海</p>",
+      refs: [],
+    };
+    // 失敗時に React.lazy が保持した空のカードを引き継がない。
+    vi.resetModules();
+    const { ChatMessage } = await import("./ChatMessage");
+    const msg = fakeMsg({
+      metadata: JSON.stringify({
+        tool_calls: [record, { name: "show_page", page }],
+      }),
+    });
+    vi.stubGlobal("location", { protocol: "app:", host: "bundle" });
+    try {
+      listRelations.mockResolvedValue([]);
+      render(<ChatMessage msg={msg} isStreaming={false} onInsert={vi.fn()} />);
+      expect(await screen.findByText(figure.note)).toBeInTheDocument();
+      expect(
+        await screen.findByRole("heading", { name: page.title }),
+      ).toBeInTheDocument();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

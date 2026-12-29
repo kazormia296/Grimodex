@@ -214,6 +214,7 @@ rules:
   - id: chat-page-instruction
     reason: HTML page instructions and private context follow the current tools and the author's revision choice.
     paths:
+      - electron/shared/chatDisplayTurn.ts
       - electron/shared/chatPageAvailability.ts
       - electron/shared/chatPage.ts
       - electron/shared/chatPageBridge.ts
@@ -246,6 +247,7 @@ rules:
   - id: chat-figure-instruction
     reason: The localized diagram instruction follows the tools declared for each send and resume.
     paths:
+      - electron/shared/chatDisplayTurn.ts
       - electron/shared/chatFigureAvailability.ts
       - electron/shared/chatFigureTool.ts
       - src/application/chat/chatTurnPreflight.ts
