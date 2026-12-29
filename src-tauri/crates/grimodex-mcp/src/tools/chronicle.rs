@@ -2046,16 +2046,20 @@ mod tests {
         })).unwrap();
         let error = update_event(&server, input("changed", "approx")).await.unwrap_err();
         assert_eq!(error.message, CHRONICLE_EVENT_DATE_REQUIRED);
-        update_event(&server, input("same", "exact")).await.expect("identical precision alone can repair");
+        update_event(&server, input("same", "exact")).await.expect_err("no field changed");
+        let mut edit = input("title", "exact");
+        edit.title = Some(Some("after".into()));
+        update_event(&server, edit).await.expect("edit only the title");
         server.conn.with_conn(|conn| {
             let state: bool = conn.query_row(
-                "SELECT start_time = 0 AND precision = 'unknown' FROM events WHERE id = 'legacy'", [], |r| r.get(0))?;
+                "SELECT title = 'after' AND start_time IS NULL AND precision = 'exact' AND version = 1 AND date_origin IS NULL
+                 FROM events WHERE id = 'legacy'", [], |r| r.get(0))?;
             assert!(state);
             let owners: (i64, i64) = conn.query_row(
                 "SELECT sum(owner_kind = 'system'), sum(field_path = '/precision' AND owner_kind = 'human'
                  AND explicit_lock = 1 AND version = 4 AND updated_at = 'locked')
                  FROM narrative_field_authority WHERE entity_id = 'legacy'", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            assert_eq!(owners, (6, 1));
+            assert_eq!(owners, (0, 1));
             Ok(())
         }).unwrap();
     }

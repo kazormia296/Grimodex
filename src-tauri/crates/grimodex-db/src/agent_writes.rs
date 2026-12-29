@@ -20065,7 +20065,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn event_update_legacy_date_repair_is_system_owned_and_excluded_from_approval() {
+    fn event_update_approved_title_preserves_undated_row_and_date_ownership() {
         let db = test_db();
         let project = insert_project(&db);
         let event = "legacy";
@@ -20106,17 +20106,17 @@ pub(crate) mod tests {
         .unwrap();
 
         assert_eq!(event_title(&db, event).as_deref(), Some("After"));
-        assert_eq!(event_start(&db, event), Some(0));
+        assert_eq!(event_start(&db, event), None);
         db.with_conn(|conn| {
             for path in crate::narrative_extraction::TEMPORAL_FIELD_PATHS {
-                let owner: String = conn.query_row(
+                let owner: Option<String> = conn.query_row(
                     "SELECT owner_kind FROM narrative_field_authority
                       WHERE project_id = ?1 AND entity_kind = 'event' AND entity_id = ?2
                         AND field_path = ?3",
                     rusqlite::params![project, event, path],
                     |row| row.get(0),
-                )?;
-                assert_eq!(owner, "system", "{path}");
+                ).optional()?;
+                assert_eq!(owner.as_deref(), (*path == "/precision").then_some("human"), "{path}");
             }
             Ok(())
         })
@@ -22853,10 +22853,11 @@ pub(crate) mod tests {
         patch.precision = Some("exact".into());
         let updated = agent_event_update_impl(&db, patch).unwrap();
         let journal = updated["undoJournalId"].as_str().unwrap();
-        for (direction, title, start) in [("undo", "legacy", None), ("redo", "edited", Some(0))] {
+        assert_eq!(event_start(&db, &id), None);
+        for (direction, title) in [("undo", "legacy"), ("redo", "edited")] {
             agent_undo_journal_impl(&db, undo_payload(&project, journal, direction)).unwrap();
             assert_eq!(event_title(&db, &id).as_deref(), Some(title));
-            assert_eq!(event_start(&db, &id), start);
+            assert_eq!(event_start(&db, &id), None);
         }
     }
 

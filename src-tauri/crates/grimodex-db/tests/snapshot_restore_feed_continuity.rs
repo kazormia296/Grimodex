@@ -1063,7 +1063,7 @@ fn add_second_project(db: &Database, project: &str) {
 // =====================================================================
 
 #[test]
-fn n4a_snapshot_restore_keeps_the_undated_row_until_the_next_forward_edit() {
+fn n4a_snapshot_restore_keeps_the_undated_row_through_forward_edits() {
     let db = new_db();
     db.with_conn(|conn| {
         conn.execute(
@@ -1089,14 +1089,14 @@ fn n4a_snapshot_restore_keeps_the_undated_row_until_the_next_forward_edit() {
         ev_update(&db, "legacy", "date-first", "first"),
         "first edit",
     );
-    assert!(date().0.is_some());
+    assert_eq!(date(), (None, "exact".into()));
     must(body(&db, "restore-undated", "undated"), "restore");
     assert_eq!(date(), (None, "exact".into()));
     must(
         ev_update(&db, "legacy", "date-second", "second"),
         "edit after restore",
     );
-    assert!(date().0.is_some());
+    assert_eq!(date(), (None, "exact".into()));
 }
 
 #[test]

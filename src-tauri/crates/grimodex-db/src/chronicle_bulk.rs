@@ -3343,7 +3343,7 @@ mod tests {
 
     #[test]
     fn legacy_full_event_update_journal_remains_replayable() {
-        // N4a では EventSetLane が開始日 22 を日単位で補う。redo はその記録値を復元する。
+        // 行の移動で補完せず、旧形式の履歴でも日付なしを再現する。
         let db = test_db();
         let (project_id, codex_id, _event_delete_id, event_id, _scene_id) = setup(&db);
         let mut before_snapshot = db
@@ -3381,7 +3381,7 @@ mod tests {
         let after_snapshot = db
             .with_conn(|conn| collect_event_snapshot(conn, &event_id))
             .expect("legacy after snapshot");
-        assert_eq!(after_snapshot["eventData"]["dateOrigin"], "app-provisional");
+        assert!(after_snapshot["eventData"]["dateOrigin"].is_null());
         let journal_after: String = db
             .with_conn(|conn| {
                 Ok::<_, anyhow::Error>(conn.query_row(
@@ -3393,11 +3393,11 @@ mod tests {
             .expect("read journal after");
         let journal_after: Value =
             serde_json::from_str(&journal_after).expect("parse journal after");
-        let repaired = journal_after["events"]
+        let moved = journal_after["events"]
             .as_array()
             .and_then(|events| events.iter().find(|event| event["eventId"] == event_id))
-            .expect("repaired event journal state");
-        assert_eq!(repaired["fields"]["date"]["dateOrigin"], "app-provisional");
+            .expect("moved event journal state");
+        assert!(moved["fields"]["date"].is_null());
 
         let legacy_before = ChronicleBulkSnapshot {
             events: vec![BulkEventState {
@@ -3493,11 +3493,8 @@ mod tests {
                 rusqlite::params![event_id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
-            assert_eq!(redone, (Some(22), "day".to_string(), 4));
-            assert_eq!(
-                collect_event_snapshot(conn, &event_id)?["eventData"]["dateOrigin"],
-                "app-provisional"
-            );
+            assert_eq!(redone, (None, "none".to_string(), 4));
+            assert!(collect_event_snapshot(conn, &event_id)?["eventData"]["dateOrigin"].is_null());
             Ok(())
         })
         .expect("verify legacy redo");

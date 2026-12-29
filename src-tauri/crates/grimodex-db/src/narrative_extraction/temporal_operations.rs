@@ -366,12 +366,11 @@ pub(crate) fn apply_event_metadata_patch_in_tx(
     }
     let before_snapshot = collect_event_chronicle_snapshot(conn, &payload.target_id)?;
     let mut patch = payload.clone();
+    let dates_changed = !payload.matches_dates(&before_snapshot);
+    let changed = dates_changed
+        || before_snapshot["precision"].as_str() != Some(payload.precision.as_str());
     if let Some(repair) = repair {
-        anyhow::ensure!(
-            payload.matches_dates(&before_snapshot)
-                && before_snapshot["precision"].as_str() == Some(payload.precision.as_str()),
-            "event date changed after provisional placement"
-        );
+        anyhow::ensure!(!changed, "event date changed after provisional placement");
         let range = repair.range(ChronicleTimestamp {
             day: payload.end_time,
             minute: payload.end_minute,
@@ -386,9 +385,9 @@ pub(crate) fn apply_event_metadata_patch_in_tx(
         if let Some(precision) = repair.precision() {
             patch.precision = precision.into();
         }
-    } else {
+    } else if changed {
         require_event_date(payload.start_time, &payload.start_granularity)?;
-        if !payload.matches_dates(&before_snapshot) {
+        if dates_changed {
             validate_range(payload)?;
         }
     }
@@ -397,9 +396,7 @@ pub(crate) fn apply_event_metadata_patch_in_tx(
         Some(crate::chronicle_date_migration::DateRepair::Provisional(_))
     ) {
         ", date_origin = 'app-provisional'"
-    } else if !payload.matches_dates(&before_snapshot)
-        || payload.precision != before_snapshot["precision"].as_str().unwrap_or("exact")
-    {
+    } else if changed {
         ", date_origin = NULL"
     } else {
         ""
