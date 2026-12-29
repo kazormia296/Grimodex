@@ -204,7 +204,11 @@ export function EventDateFields({
           className={selectCls}
         >
           {startOptions.map((g) => (
-            <option key={g} value={g} disabled={requireDate && !isEvent && g === "none"}>
+            <option
+              key={g}
+              value={g}
+              disabled={requireDate && !isEvent && g === "none"}
+            >
               {t(`chronicle.granularity.${g}`, g)}
             </option>
           ))}
