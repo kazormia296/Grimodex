@@ -3536,11 +3536,10 @@ export async function createBrowserMock(
       "originalTransactionId",
       command,
     );
-    const undoJournalId = browserCanonicalNullableIdentity(
-      payload,
-      "undoJournalId",
-      command,
-    );
+    const undoJournalId =
+      typedPhaseReplay && !Object.hasOwn(payload, "undoJournalId")
+        ? null
+        : browserCanonicalNullableIdentity(payload, "undoJournalId", command);
     const replaysHistory = origin === "undo" || origin === "redo";
     if (
       replaysHistory !==
@@ -5015,18 +5014,22 @@ export async function createBrowserMock(
       );
     }
     const expected =
-      origin === "redo" || p.operation === "phase.update"
-        ? p.operation
-        : p.operation === "phase.create"
-          ? "phase.delete"
-          : "phase.create";
+      origin === "redo"
+        ? p.operation === "phase.aggregate"
+          ? "phase.update"
+          : p.operation
+        : p.operation === "phase.update" || p.operation === "phase.aggregate"
+          ? "phase.update"
+          : p.operation === "phase.create"
+            ? "phase.delete"
+            : "phase.create";
     if (forward.entity_type !== "phase" || forward.op_type !== expected) {
       throw new Error(
         "typed inverse Change Feed lineage does not match the forward phase operation",
       );
     }
     if (
-      p.operation === "phase.update" &&
+      (p.operation === "phase.update" || p.operation === "phase.aggregate") &&
       Object.hasOwn(p, "summaryOverride") &&
       !queryOne(
         `SELECT 1 FROM narrative_change_events e
@@ -5039,6 +5042,22 @@ export async function createBrowserMock(
     ) {
       throw new Error(
         "typed inverse Change Feed lineage does not include /summaryOverride",
+      );
+    }
+    if (
+      p.operation === "phase.aggregate" &&
+      Object.hasOwn(p, "detailOverrides") &&
+      !queryOne(
+        `SELECT 1 FROM narrative_change_events e
+        WHERE e.project_id = ? AND e.canonical_change_event_uid = ? AND e.transaction_id = ?
+          AND json_extract(e.object_key_json, '$.kind') = 'codex-phase'
+          AND json_extract(e.object_key_json, '$.phaseId') = ?
+          AND EXISTS (SELECT 1 FROM json_each(e.changed_paths_json) WHERE value = '/detailOverrides')`,
+        [projectId, forward.event_uid, originalTransactionId, phaseId],
+      )
+    ) {
+      throw new Error(
+        "typed inverse Change Feed lineage does not include /detailOverrides",
       );
     }
     // 復元より前の再生は、行や版の照合より先に断る。
@@ -5129,6 +5148,7 @@ export async function createBrowserMock(
           : (identity.undoJournalId ?? identity.requestId);
         const before = loadBrowserPhaseAggregateSnapshot(phaseId, projectId);
         if (!before) {
+          if (typedInverseEntity) throw new Error("phase version conflict");
           throw new Error(
             `phase '${phaseId}' is not in project '${projectId}'`,
           );
@@ -8274,9 +8294,12 @@ export async function createBrowserMock(
     const payload = nativeCodexPayload(args);
     const operation = browserCodexRequiredPayloadString(payload, "operation");
     const replay = payload.origin === "undo" || payload.origin === "redo";
-    const phase = ["phase.create", "phase.update", "phase.delete"].includes(
-      operation,
-    );
+    const phase = [
+      "phase.create",
+      "phase.update",
+      "phase.delete",
+      "phase.aggregate",
+    ].includes(operation);
     if (command === "agent_codex_mutate" && replay) {
       throw new Error(`${command}: undo/redo is forbidden`);
     }
