@@ -5,6 +5,7 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react";
 import { getTableColumns } from "drizzle-orm";
@@ -24,6 +25,20 @@ const { flag, centerOnDay } = vi.hoisted(() => ({
   flag: { CHRONICLE_TEMPORAL_VIEW_ENABLED: false },
   centerOnDay: vi.fn(),
 }));
+const { createEventMock } = vi.hoisted(() => ({
+  createEventMock: vi.fn(async (_input: Record<string, unknown>) => ({
+    id: "created",
+  })),
+}));
+vi.mock(
+  "@/application/chronicle/chronicleCommands",
+  async (importOriginal) => ({
+    ...(await importOriginal<
+      typeof import("@/application/chronicle/chronicleCommands")
+    >()),
+    createChronicleEvent: createEventMock,
+  }),
+);
 vi.mock("./chronicleTemporalViewFlag", () => flag);
 vi.mock("./useChronicleViewportController", async (importOriginal) => {
   const actual =
@@ -198,6 +213,7 @@ afterEach(() => {
   setCurrentWorkspaceIdentity(null);
   vi.unstubAllGlobals();
   centerOnDay.mockClear();
+  createEventMock.mockClear();
 });
 
 it("旗が閉じていても一覧と整合警告から対象の日へ寄せる", async () => {
@@ -243,4 +259,15 @@ it("旗を開けたパネルで前後に切り替え、場面の日付の保存�
   expect(read).toHaveBeenCalledTimes(6);
   expect(view.queryByTestId("temporal-node-departure")).toBeNull();
   expect(view.queryByTestId(/^temporal-edge-/)).toBeNull();
+});
+
+it("前後表示の「追加」は、選んでいた日を入れずに出来事を作る", async () => {
+  openPanel(true);
+  fireEvent.click(await screen.findByTestId("chronicle-mode-before-after"));
+  act(() => useChronicleStore.setState({ selectedDay: 20 }));
+  fireEvent.click(screen.getByTestId("toolbar-new"));
+  await waitFor(() => expect(createEventMock).toHaveBeenCalledTimes(1));
+  const input = createEventMock.mock.calls[0]?.[0];
+  expect(input).not.toHaveProperty("startTime");
+  expect(input).not.toHaveProperty("startGranularity");
 });

@@ -1375,7 +1375,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     [rulerLevelRef],
   );
 
-  // 新しい出来事には常に日時を入れる（CED/1 の N5）。選んだ位置、ビュー中央、
+  // 日付表示では選んだ位置、ビュー中央の順で日時を決める。
   // どちらも無ければ年表と場面の最も後の日の翌日（確度は「不明」）。
   const createDatePatch = useCallback(
     (selectedDay: number | null) => {
@@ -1399,7 +1399,6 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     [defaultCreateDay, createTimePatch, nodes, projectId],
   );
 
-  // 新規作成は「選択中の位置」（空白クリック/ダブルクリック由来）、無ければビュー中央へ置く。
   const handleAdd = useCallback(async () => {
     if (!projectId || creating) return;
     setCreating(true);
@@ -1413,7 +1412,10 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
           title: t("chronicle.newEvent", "新しいイベント"),
           ...(primaryCodexId ? { primaryCodexId } : {}),
           ...(laneGroup ? { laneGroup } : {}),
-          ...createDatePatch(st.selectedDay),
+          // 前後表示の「追加」は日付を入れない。
+          ...(temporalViewEnabled && activeTemporalViewMode === "beforeAfter"
+            ? {}
+            : createDatePatch(st.selectedDay)),
         },
         chronicleCommandPorts,
       );
@@ -1432,6 +1434,8 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     setSelectedPosition,
     createDatePatch,
     chronicleCommandPorts,
+    temporalViewEnabled,
+    activeTemporalViewMode,
   ]);
 
   // id 指定の楽観パッチ（ドラッグ移動/伸縮/キーボード nudge で使う。handlePatch は選択中専用）。
