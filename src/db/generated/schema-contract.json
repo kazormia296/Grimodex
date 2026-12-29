@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 59,
+  "schemaVersion": 61,
   "tables": {
     "ab_comparison_runs": {
       "kind": "table",
@@ -13299,6 +13299,98 @@
       "uniqueConstraints": [],
       "createSql": "CREATE TABLE plot_thread_branches ( id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, from_thread_id TEXT NOT NULL REFERENCES plot_threads(id) ON DELETE CASCADE, to_thread_id TEXT NOT NULL REFERENCES plot_threads(id) ON DELETE CASCADE, at_node_id TEXT NOT NULL REFERENCES tree_nodes(id) ON DELETE CASCADE, kind TEXT NOT NULL CHECK(kind IN ('branch','merge')), semantic_key TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')) )"
     },
+    "plot_thread_plans": {
+      "kind": "table",
+      "columns": {
+        "after_node_id": {
+          "ordinal": 4,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "created_at": {
+          "ordinal": 7,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": "datetime('now')",
+          "primaryKey": 0
+        },
+        "id": {
+          "ordinal": 0,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 1
+        },
+        "note": {
+          "ordinal": 2,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": "''",
+          "primaryKey": 0
+        },
+        "phase_type": {
+          "ordinal": 3,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "sort_order": {
+          "ordinal": 5,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "thread_id": {
+          "ordinal": 1,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "updated_at": {
+          "ordinal": 8,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": "datetime('now')",
+          "primaryKey": 0
+        },
+        "version": {
+          "ordinal": 6,
+          "declaredType": "INTEGER",
+          "notNull": true,
+          "default": "0",
+          "primaryKey": 0
+        }
+      },
+      "foreignKeys": [
+        {
+          "id": 0,
+          "sequence": 0,
+          "table": "tree_nodes",
+          "from": "after_node_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "NO ACTION",
+          "match": "NONE"
+        },
+        {
+          "id": 1,
+          "sequence": 0,
+          "table": "plot_threads",
+          "from": "thread_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        }
+      ],
+      "uniqueConstraints": [],
+      "createSql": "CREATE TABLE plot_thread_plans ( id TEXT PRIMARY KEY NOT NULL, thread_id TEXT NOT NULL REFERENCES plot_threads(id) ON DELETE CASCADE, note TEXT NOT NULL DEFAULT '', phase_type TEXT CHECK(phase_type IN ('introduce','develop','turn','climax','resolve')), after_node_id TEXT REFERENCES tree_nodes(id), sort_order TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')) )"
+    },
     "plot_thread_scene_links": {
       "kind": "table",
       "columns": {
@@ -19801,6 +19893,26 @@
       ],
       "createSql": "CREATE INDEX idx_plot_thread_links_thread ON plot_thread_scene_links(thread_id)"
     },
+    "idx_plot_thread_plans_thread": {
+      "table": "plot_thread_plans",
+      "unique": false,
+      "partial": false,
+      "columns": [
+        {
+          "ordinal": 0,
+          "column": "thread_id"
+        },
+        {
+          "ordinal": 1,
+          "column": "sort_order"
+        },
+        {
+          "ordinal": 2,
+          "column": "id"
+        }
+      ],
+      "createSql": "CREATE INDEX idx_plot_thread_plans_thread ON plot_thread_plans(thread_id, sort_order, id)"
+    },
     "idx_plot_threads_project": {
       "table": "plot_threads",
       "unique": false,
@@ -21188,6 +21300,9 @@
     "grimodex_clock_plot_thread_branches_ad": "CREATE TRIGGER \"grimodex_clock_plot_thread_branches_ad\" AFTER DELETE ON \"plot_thread_branches\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_plot_thread_branches_ai": "CREATE TRIGGER \"grimodex_clock_plot_thread_branches_ai\" AFTER INSERT ON \"plot_thread_branches\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_plot_thread_branches_au": "CREATE TRIGGER \"grimodex_clock_plot_thread_branches_au\" AFTER UPDATE ON \"plot_thread_branches\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_plot_thread_plans_ad": "CREATE TRIGGER \"grimodex_clock_plot_thread_plans_ad\" AFTER DELETE ON \"plot_thread_plans\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_plot_thread_plans_ai": "CREATE TRIGGER \"grimodex_clock_plot_thread_plans_ai\" AFTER INSERT ON \"plot_thread_plans\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_plot_thread_plans_au": "CREATE TRIGGER \"grimodex_clock_plot_thread_plans_au\" AFTER UPDATE ON \"plot_thread_plans\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_plot_thread_scene_links_ad": "CREATE TRIGGER \"grimodex_clock_plot_thread_scene_links_ad\" AFTER DELETE ON \"plot_thread_scene_links\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_plot_thread_scene_links_ai": "CREATE TRIGGER \"grimodex_clock_plot_thread_scene_links_ai\" AFTER INSERT ON \"plot_thread_scene_links\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_plot_thread_scene_links_au": "CREATE TRIGGER \"grimodex_clock_plot_thread_scene_links_au\" AFTER UPDATE ON \"plot_thread_scene_links\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
