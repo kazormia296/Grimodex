@@ -68,28 +68,44 @@ function decodedPageTexts(html: string, sourceUri?: string): string[] {
       /^(?:href|xlink:href|src|poster|action|formaction|data|cite|background)$/i.test(
         attribute ?? "",
       );
-    if (
-      attribute &&
-      attribute !== "style" &&
-      (urlAttribute || /^(?:https?:\/\/|\/\/)/i.test(value))
-    ) {
+    if (urlAttribute) {
       collectUrl(value);
       return;
     }
+    if (
+      attribute &&
+      attribute !== "style" &&
+      /^(?:data:[^,]*,|[a-z][\w+.-]*:\S|\/\/)/i.test(value)
+    )
+      collectUrl(value);
     // 引用符内の括弧や反対側の引用符は URI の一部。
+    for (const match of value.matchAll(
+      /"(data:[^",]*,[^"]*)"|'(data:[^',]*,[^']*)'/gi,
+    ))
+      collectUrl(match[1] ?? match[2]);
     const urls =
-      /(?:\burl\(\s*|@import\s*(?=["'])|(?=["'](?:https?:\/\/|\/\/)))(?:"([^"]*)"|'([^']*)'|([^)]+))/gi;
+      /(?:\burl\(\s*|@import\s*(?=["'])|(?=["'](?:[a-z][\w+.-]*:\S|\/\/)))(?:"([^"]*)"|'([^']*)'|([^)"']+))/gi;
     for (const match of value.matchAll(urls)) {
-      collectUrl((match[1] ?? match[2] ?? match[3]).trim());
+      const url = (match[1] ?? match[2] ?? match[3]).trim();
+      // 引用符で途切れた裸の data URI は部分的に解いても照合できない。
+      if (
+        match[3] &&
+        /^data:/i.test(url) &&
+        /["']/.test(value[match.index + match[0].length])
+      )
+        throw new URIError();
+      collectUrl(url);
     }
     for (const match of value.matchAll(
-      /\burl\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s;]+))/gi,
+      /\burl\s*=\s*(?:"([^"]*)"|'([^']*)'|(data:[^"']*|[^\s;]+))/gi,
     ))
       collectUrl((match[1] ?? match[2] ?? match[3]).trim());
-    for (const match of value.matchAll(
-      /data:[^\s"'<>()[\]]*,[^\s"'<>()[\]]*/gi,
-    ))
-      collectUrl(match[0]);
+    // data: が連続しても、カンマを探すのは区間ごとに一度だけ。
+    for (const [part] of value.matchAll(/[^\s"'<>()[\]]+/g)) {
+      const start = part.search(/data:/i);
+      if (start >= 0 && part.includes(",", start + 5))
+        collectUrl(part.slice(start));
+    }
   }
   const fragments: DocumentFragment[] = [];
   function collect(elements: NodeListOf<Element>) {
