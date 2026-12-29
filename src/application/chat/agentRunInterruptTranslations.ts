@@ -69,6 +69,8 @@ const translations = {
         "現在の AI 接続方法では、この返答を再開できません。",
       rewriteUnavailable:
         "中断が残ると、破棄するか新しい依頼をするまで、その会話で書き換えが使えません。",
+      discardUnsavedRequest:
+        "この依頼は保存されていません。先に破棄してから、新しい依頼をしてください。",
       stateUnavailable: "再開に必要な記録を確認できませんでした。",
       unreadableDiscard: "回の状態を確認できません。破棄することはできます。",
       showRequest: "依頼文を表示",
@@ -172,6 +174,8 @@ const translations = {
         "The current AI connection does not support resuming this response.",
       rewriteUnavailable:
         "While an interrupted run remains, rewriting is unavailable in this conversation until you discard it or make a new request.",
+      discardUnsavedRequest:
+        "This request was not saved. Discard it first, then send a new request.",
       stateUnavailable:
         "The information needed to resume could not be verified.",
       unreadableDiscard:

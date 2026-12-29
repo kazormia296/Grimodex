@@ -52,6 +52,7 @@ import {
   directCauses,
   directEffects,
 } from "./causalTraversal";
+import { CAUSAL_EDGE_DASHARRAY, DATE_EDGE_STYLE } from "./chronicleEdgeStyle";
 
 const SNAP_PX = 12;
 const DRAG_THRESHOLD = 3;
@@ -1778,27 +1779,23 @@ export function ChronicleViewport({
                 willChange: "transform",
               }}
             >
-              {visibleLiveEdges.map((e) => (
-                <g key={`${e.causeId}|${e.effectId}`}>
-                  <path
-                    d={e.d}
-                    fill="none"
-                    className={
-                      e.conflict
-                        ? "stroke-red-500"
-                        : "stroke-muted-foreground/60"
-                    }
-                    strokeWidth={e.conflict ? 2 : 1.4}
-                    data-causal-edge={`${e.causeId}|${e.effectId}`}
-                  />
-                  <polygon
-                    points={e.arrowPoints}
-                    className={
-                      e.conflict ? "fill-red-500" : "fill-muted-foreground/60"
-                    }
-                  />
-                </g>
-              ))}
+              {visibleLiveEdges.map((e) => {
+                const style = e.conflict
+                  ? DATE_EDGE_STYLE.conflict
+                  : DATE_EDGE_STYLE.normal;
+                return (
+                  <g key={`${e.causeId}|${e.effectId}`}>
+                    <path
+                      d={e.d}
+                      fill="none"
+                      {...style.line}
+                      strokeDasharray={CAUSAL_EDGE_DASHARRAY}
+                      data-causal-edge={`${e.causeId}|${e.effectId}`}
+                    />
+                    <polygon points={e.arrowPoints} className={style.arrow} />
+                  </g>
+                );
+              })}
             </svg>
           )}
 

@@ -863,7 +863,7 @@ Codex エントリの詳細を取得する。
 **書き込みの必須引数と再送**: `propose_scene_body` を除く 13 の書き込みは `request_id` が必須。
 `update_codex_entry`・`update_foreshadow`・`update_event`・`delete_event`・`set_event_participants` は
 `base_version`（読み取りか直前の書き込みが返した `version`）も必須で、古い版は失敗する。
-`create_event` は `start_time` と `precision`（`exact`／`approx`／`unknown`）も必須。
+`create_event` の日付必須は撤回し、日付なしなら開始・終了の日と分を省き、両粒度を `none` または省略として置き場に追加できる（`precision` は日付がある場合のみ必須。DR-CED-26）。
 `request_id` は同じ書き込みの再送にだけ使う。同じ内容の再送は前の結果を返し、内容が違う場合や
 元の要求が MCP でない場合は失敗する（元の書き込みの後に対象の状態が変わった場合も失敗することがある）。
 `create_event`・`update_event`・`set_event_participants` に秘匿の人物・場所（`update_event` の行と

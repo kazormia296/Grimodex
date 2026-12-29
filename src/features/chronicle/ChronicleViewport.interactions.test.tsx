@@ -2212,11 +2212,14 @@ describe("ChronicleViewport — 中ドラッグパン / 日時バブル / ライ
     const { container } = render(
       <ChronicleViewport {...(props as unknown as VP)} />,
     );
-    const edge = () =>
-      container
-        .querySelector('[data-causal-edge="e1|e2"]')
-        ?.getAttribute("d") ?? null;
+    const edgeElement = () =>
+      container.querySelector('[data-causal-edge="e1|e2"]');
+    const edge = () => edgeElement()?.getAttribute("d") ?? null;
     const before = edge();
+    expect(edgeElement()?.getAttribute("stroke-dasharray")).toBe("5 4");
+    expect(
+      container.querySelector('[data-causal-edge="e1|e2"] + polygon'),
+    ).not.toBeNull();
     expect(before).toBeTruthy();
     const marker = container.querySelector(
       '[data-event-id="e1"]',
