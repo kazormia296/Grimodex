@@ -10,7 +10,7 @@ import {
   type ResolvedAnchorLoads,
 } from "@/features/editor/anchorLoads";
 import { debugLog, errorDetail } from "@/lib/debugLog";
-import { isD2aEgressDenied } from "@/lib/tauri";
+import { isD2aEgressDenied, isIpcLifecycleCancellation } from "@/lib/tauri";
 import { markEnd, markStart } from "@/lib/perfLog";
 
 export interface SceneSidecarServices {
@@ -63,12 +63,12 @@ export function applySceneSidecars(
   sceneId: string,
   sidecars: ResolvedAnchorLoads,
   isCancelled: () => boolean,
-): void {
+): "applied" | "cancelled" {
   // A workspace switch can finish the old DB reads after the new document is
   // already being loaded. Drop the entire stale projection, including its
   // diagnostics and store hydration; logging the rejected old reads here made
   // a normal switch look like a live workspace failure.
-  if (isCancelled()) return;
+  if (isCancelled()) return "cancelled";
 
   // Every sidecar is an own-data-read (O-2). A D2a refusal (activation stages
   // 2-7, unavailable) leaves the scene unloaded rather than hydrating a
@@ -79,13 +79,21 @@ export function applySceneSidecars(
     throw new SceneForeshadowAnchorsUnavailableError();
   }
 
+  let cancelled = false;
   for (const { label, reason } of sidecars.errors) {
+    if (isIpcLifecycleCancellation(reason)) {
+      cancelled = true;
+      continue;
+    }
     debugLog.error(
       "EditorPane",
       `sceneLoad.loadAnchors:${label} failed`,
       errorDetail(reason),
     );
   }
+
+  // 窓の終了では、作品切替の印がなくても読みだけが取り消される。
+  if (cancelled) return "cancelled";
 
   if (!isCancelled()) {
     const markData =
@@ -145,4 +153,5 @@ export function applySceneSidecars(
       applyAnnotationsToEditor(editor, sidecars.annotations.annotations);
     }
   }
+  return "applied";
 }
