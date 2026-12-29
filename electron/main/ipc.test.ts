@@ -1676,6 +1676,30 @@ describe("legacy の台帳更新", () => {
     ]);
   });
 
+  it.each([
+    { input: { title: "出来事" }, precision: "unknown" },
+    { input: { title: "出来事", startTime: 4 }, precision: "exact" },
+  ])(
+    "create_event の確度省略時は既定の $precision で dispatch する",
+    async ({ input, precision }) => {
+      const f = fixture("create_event", input, "agentEventCreate");
+      const wire = { ...input, precision };
+      expect(await f.run(await f.send(), wire)).toMatchObject({ ok: true });
+      expect(f.native.mock.calls[0][0]).toMatchObject(wire);
+    },
+  );
+
+  it("日付も確度もない create_event に exact を足しても dispatch しない", async () => {
+    const input = { title: "出来事" };
+    const f = fixture("create_event", input, "agentEventCreate");
+    const grant = await f.send();
+    expect(grant?.capability).toEqual(expect.any(String));
+    expect(await f.run(grant, { ...input, precision: "exact" })).toMatchObject({
+      ok: false,
+    });
+    expect(f.native).not.toHaveBeenCalled();
+  });
+
   it("update_event は視点人物と場所の空文字を Native に渡し、欠落は拒む", async () => {
     const refs = { primaryCodexId: "", locationCodexId: "" };
     const modelInput = { eventId: "e", ...refs };
