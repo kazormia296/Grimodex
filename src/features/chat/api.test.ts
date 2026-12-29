@@ -26,6 +26,8 @@ vi.mock("@/features/ai-audit/api", () => ({
 import { invoke } from "@/lib/tauri";
 import {
   beginAiAuditExecution,
+  completeAiAuditExecution,
+  failAiAuditExecution,
   markAiAuditDispatched,
 } from "@/features/ai-audit/api";
 const mockInvoke = vi.mocked(invoke);
@@ -151,6 +153,55 @@ describe("chat/api", () => {
   });
 
   describe("testAiConnection", () => {
+    it.each([
+      ["openai", 1024],
+      ["sakana", 1024],
+      ["ai-novelist", 32],
+    ] as const)(
+      "%s の接続テストの監査と送信順を保つ",
+      async (provider, limit) => {
+        mockInvoke.mockResolvedValueOnce("Connection OK");
+        await testAiConnection(provider, "probe");
+        expect(mockBeginAiAuditExecution).toHaveBeenCalledWith(
+          expect.objectContaining({
+            pathId: "ai_connection_test",
+            request: expect.objectContaining({
+              messages: [
+                { role: "user", content: "Reply with exactly: Connection OK" },
+              ],
+              options: expect.objectContaining({ maxOutputTokens: limit }),
+            }),
+          }),
+        );
+        expect(mockBeginAiAuditExecution).toHaveBeenCalledBefore(
+          mockMarkAiAuditDispatched,
+        );
+        expect(mockMarkAiAuditDispatched).toHaveBeenCalledBefore(mockInvoke);
+        expect(mockInvoke).toHaveBeenCalledBefore(
+          vi.mocked(completeAiAuditExecution),
+        );
+        expect(completeAiAuditExecution).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ pathId: "ai_connection_test" }),
+          expect.objectContaining({ response: { text: "Connection OK" } }),
+        );
+      },
+    );
+
+    it("接続テストの送信に失敗した場合は同じ監査に記録する", async () => {
+      mockInvoke.mockRejectedValueOnce(new Error("busy"));
+      await expect(testAiConnection("anthropic", "probe")).rejects.toThrow(
+        "busy",
+      );
+      expect(mockInvoke).toHaveBeenCalledBefore(
+        vi.mocked(failAiAuditExecution),
+      );
+      expect(failAiAuditExecution).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ pathId: "ai_connection_test" }),
+        expect.anything(),
+      );
+      expect(completeAiAuditExecution).not.toHaveBeenCalled();
+    });
+
     it("invokes test_ai_connection and returns result", async () => {
       mockInvoke.mockResolvedValueOnce("Hello! Connection successful.");
 

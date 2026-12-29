@@ -8,9 +8,11 @@ import {
   screen,
 } from "@testing-library/react";
 import type { Editor } from "@tiptap/core";
+import { summaryDisplay } from "@/../electron/shared/summaryDocument";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { acquireQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { setUnseenWriteDelivery } from "@/features/concurrency/keepConflictHold";
 import {
   createEditorInstanceId,
   type DocumentKey,
@@ -38,8 +40,14 @@ import {
   type CodexEntryPhase,
 } from "../phaseApi";
 import { usePhaseStore } from "../phaseStore";
+import { attachNativeMutationMetadata } from "@/lib/nativeMutationMetadata";
 import { attachWrittenVersion } from "../writtenVersion";
 import { CodexDetailContent } from "./CodexDetailContent";
+import {
+  isSummaryEditorDom,
+  replaceSummary,
+  summaryText,
+} from "./summaryField.testSupport";
 import { assertPhaseStillBased } from "./phaseDraftRestore";
 
 // 外れた段階の欄が預けた下書きは module に残るので、試験の終わりに捨てる。
@@ -141,10 +149,10 @@ function detail(tab = "details", center: "none" | "mounted" = "none") {
 }
 
 function richText() {
-  const dom = screen
-    .getByTestId("codex-detail-content")
-    .querySelector(".ProseMirror");
-  expect(dom).not.toBeNull();
+  const dom = Array.from(
+    screen.getByTestId("codex-detail-content").querySelectorAll(".ProseMirror"),
+  ).find((el) => !isSummaryEditorDom(el));
+  expect(dom).toBeDefined();
   return (dom as HTMLElement & { editor: Editor }).editor;
 }
 
@@ -214,12 +222,12 @@ describe("項目の詳細欄の保存待ち", () => {
     "要約だけ保存した後も $label が保存されるまで dirty を残す",
     async ({ field, tab }) => {
       const view = render(detail());
-      change(summary(), "手元の要約");
+      replaceSummary(summary(), "手元の要約");
       view.rerender(detail(tab));
       replaceRichText("手元の文");
 
       await advance(1000);
-      expect(persisted.summary).toBe("手元の要約");
+      expect(summaryDisplay(persisted.summary)).toBe("手元の要約");
       expect(persisted[field]).toBe(initial[field]);
       expect(isDirty()).toBe(true);
 
@@ -275,19 +283,19 @@ describe("項目の詳細欄の保存待ち", () => {
 
     await bump(entryKey);
     expect(readEntry).toHaveBeenCalledTimes(1);
-    expect(summary()).toHaveValue(initial.summary);
+    expect(summaryText(summary())).toBe(initial.summary);
     expect(screen.getByTestId(conflictTestId)).toBeVisible();
     expect(writeText).not.toHaveBeenCalled();
     fireEvent.compositionEnd(summary());
 
     await clickReload();
-    expect(summary()).toHaveValue("外の要約");
+    expect(summaryText(summary())).toBe("外の要約");
     expect(screen.queryByTestId(conflictTestId)).toBeNull();
   });
 
   it("要約を保存した後のメモの変換中も、自動読み直しで差し替えず帯を出す", async () => {
     const view = render(detail());
-    change(summary(), "手元の要約");
+    replaceSummary(summary(), "手元の要約");
     await advance(1000);
     view.rerender(detail("research"));
     const shown = richText().getText();
@@ -305,7 +313,7 @@ describe("項目の詳細欄の保存待ち", () => {
 
   it("中央が本文を持つ間に保持で要約を書き切ったら dirty を消す", async () => {
     render(detail("details", "mounted"));
-    change(summary(), "手元の要約");
+    replaceSummary(summary(), "手元の要約");
     expect(isDirty()).toBe(true);
     persisted = { ...persisted, content: doc("中央の本文"), version: 2 };
     act(() => {
@@ -322,7 +330,7 @@ describe("項目の詳細欄の保存待ち", () => {
       fireEvent.click(screen.getByTestId("external-edit-keep"));
     });
     expect(writeText).toHaveBeenCalledTimes(1);
-    expect(persisted.summary).toBe("手元の要約");
+    expect(summaryDisplay(persisted.summary)).toBe("手元の要約");
     expect(persisted.content).toBe(doc("中央の本文"));
     expect(screen.queryByTestId(conflictTestId)).toBeNull();
     expect(isDirty()).toBe(false);
@@ -629,7 +637,10 @@ describe("段階の詳細欄の読み直し", () => {
           ...data,
           version: persistedPhase.version + 1,
         };
-        return persistedPhase;
+        return attachNativeMutationMetadata(
+          attachWrittenVersion({ ...persistedPhase }, persistedPhase.version),
+          { maintenanceTransactionId: `phase-${persistedPhase.version}` },
+        );
       });
     });
     const externalWrite = () => {
@@ -3018,4 +3029,155 @@ describe("段階の詳細欄の読み直し", () => {
     expect(screen.getByDisplayValue("読む間に打った文")).toBeVisible();
     expect(screen.getByTestId(conflictTestId)).toBeVisible();
   });
+});
+
+describe("帯の保持の途中に届く 2 件目（項目と段階）", () => {
+  const push = (documentKey: DocumentKey) =>
+    external().pushConflict({
+      documentKey,
+      sceneId: initial.id,
+      domain: "codex",
+      opType: "codex.update",
+      entityId: initial.id,
+    });
+  const keep = () =>
+    act(async () => {
+      fireEvent.click(screen.getByTestId("external-edit-keep"));
+    });
+  const phaseField = () =>
+    screen.getByPlaceholderText(
+      i18next.t("codex.detail.phaseSummaryPlaceholder"),
+    );
+  const faces = {
+    項目: {
+      key: entryKey,
+      field: summary,
+      saved: () => summaryDisplay(persisted.summary),
+      onRead: (outside: () => void) =>
+        readEntry.mockImplementation(async () => {
+          outside();
+          return persisted;
+        }),
+      write: () => {
+        persisted = { ...persisted, summary: "2 件目", version: 3 };
+      },
+    },
+    段階: {
+      key: phaseKey,
+      field: phaseField,
+      saved: () => persistedPhase.summaryOverride,
+      onRead: (outside: () => void) =>
+        readPhases.mockImplementation(async () => {
+          outside();
+          return [persistedPhase];
+        }),
+      write: () => {
+        persistedPhase = {
+          ...persistedPhase,
+          summaryOverride: "2 件目",
+          version: 3,
+        };
+      },
+    },
+  };
+
+  beforeEach(() => {
+    usePhaseStore.getState().resetForProject();
+    vi.mocked(updatePhase).mockImplementation(async (_id, patch, options) => {
+      if (options.baseVersion !== persistedPhase.version) {
+        throw new PhaseVersionConflictError(initialPhase.id);
+      }
+      persistedPhase = {
+        ...persistedPhase,
+        ...patch,
+        version: persistedPhase.version + 1,
+      };
+      return attachNativeMutationMetadata(
+        attachWrittenVersion({ ...persistedPhase }, persistedPhase.version),
+        { maintenanceTransactionId: `phase-${persistedPhase.version}` },
+      );
+    });
+  });
+  afterEach(() => setUnseenWriteDelivery(null));
+
+  function show(face: keyof typeof faces, center: "none" | "mounted" = "none") {
+    if (face === "段階") {
+      useTreeStore.setState({ activeSceneId: sceneId });
+      usePhaseStore.setState({
+        phasesByEntry: { [initial.id]: [initialPhase] },
+        sceneTimeIndex: buildSceneTimeIndex([
+          {
+            id: sceneId,
+            parentId: null,
+            nodeType: "scene",
+            sortOrder: "a0",
+          } as never,
+        ]),
+        resolutionMode: "reading",
+      });
+    }
+    render(detail("details", center));
+    if (face === "項目") replaceSummary(summary(), "手元の要約");
+    else change(phaseField(), "手元の要約");
+    act(() => push(faces[face].key));
+    return faces[face];
+  }
+
+  it.each([
+    ["項目", "先"],
+    ["項目", "後"],
+    ["段階", "先"],
+    ["段階", "後"],
+  ] as const)(
+    "%s：版の読みの間に書かれたら保持を取りやめ、書かない（通知が%s）",
+    async (name, order) => {
+      const face = show(name);
+      let rowRead = false;
+      face.onRead(() => {
+        if (rowRead) return;
+        face.write();
+        if (order === "先") push(face.key);
+        rowRead = true;
+      });
+      setUnseenWriteDelivery(() => async () => {
+        if (order === "後" && rowRead) push(face.key);
+      });
+      await keep();
+      await advance(5000);
+      expect(rowRead).toBe(true);
+      expect(face.saved()).toBe("2 件目");
+      expect(screen.getByTestId(conflictTestId)).toBeVisible();
+    },
+  );
+
+  it.each([
+    ["項目", "2 件目"],
+    ["項目", "無し"],
+    ["段階", "2 件目"],
+    ["段階", "打鍵"],
+    ["段階", "無し"],
+  ] as const)(
+    "%s：要約の保存の後、中央へ渡す直前の照合の間：%s",
+    async (name, during) => {
+      const face = show(name, "mounted");
+      const center = vi.fn(async () => {});
+      const unregister = registerStandaloneKeepMine(face.key, center);
+      try {
+        // 要約の保存を待つ間に、帯の出ない外の書込みを poll が通り過ぎた。
+        setUnseenWriteDelivery(() => async () => {
+          if (face.saved() !== "手元の要約") return;
+          if (during === "2 件目") push(face.key);
+          if (during === "打鍵") change(face.field(), "照合の間の追記");
+        });
+        await keep();
+        expect(face.saved()).toBe("手元の要約");
+        expect(center).toHaveBeenCalledTimes(during === "無し" ? 1 : 0);
+        expect(screen.queryAllByTestId(conflictTestId)).toHaveLength(
+          during === "無し" ? 0 : 1,
+        );
+      } finally {
+        unregister();
+      }
+    },
+  );
 });

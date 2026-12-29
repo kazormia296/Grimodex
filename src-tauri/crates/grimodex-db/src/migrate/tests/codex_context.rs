@@ -49,7 +49,7 @@ fn populated(with_author: bool) -> anyhow::Result<Database> {
 fn verify_upgrade(conn: &Connection) -> anyhow::Result<()> {
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))?,
-        57
+        grimodex_core::SCHEMA_VERSION
     );
     assert!(has_current_schema_checkpoint_invariants(conn)?);
     assert!(has_author_reveal_scene_column(conn)?);
@@ -139,9 +139,9 @@ fn denied_clock_or_stamp_rolls_back_and_retries() -> anyhow::Result<()> {
                         None,
                         AuthAction::Pragma {
                             pragma_name: "user_version",
-                            pragma_value: Some("57"),
+                            pragma_value: Some(value),
                         },
-                    ) => Authorization::Deny,
+                    ) if value == grimodex_core::SCHEMA_VERSION.to_string() => Authorization::Deny,
                     _ => Authorization::Allow,
                 }
             }))?;

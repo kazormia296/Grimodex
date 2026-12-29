@@ -419,6 +419,14 @@ function fakeBackend(overrides: Partial<NapiBackendLike> = {}): {
       "chronicleEventRecordComparison",
       Promise.resolve("null"),
     ) as never,
+    codexRelationExtractionRecordIds: record(
+      "codexRelationExtractionRecordIds",
+      Promise.resolve("[]"),
+    ) as never,
+    chronicleAiEventList: record(
+      "chronicleAiEventList",
+      Promise.resolve("[]"),
+    ) as never,
     codexStateHistoryList: record(
       "codexStateHistoryList",
       Promise.resolve('{"items":[],"nextCursor":null}'),
@@ -8278,6 +8286,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "chat_reindex_all",
       "chat_session_delete",
       "chat_session_rename",
+      "chronicle_ai_event_list",
       "chronicle_bulk_mutate",
       "chronicle_event_record_comparison",
       "chronicle_temporal_inputs_read",
@@ -8289,6 +8298,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "codex_mutate",
       "codex_rebuild_matcher",
       "codex_reindex_all",
+      "codex_relation_extraction_record_ids",
       "codex_rename_apply",
       "codex_rename_undo",
       "codex_semantic_search",
@@ -8381,6 +8391,9 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "list_scene_lens_for_project",
       "list_system_fonts",
       "map_write_bundle",
+      "narrative_author_order_cancel",
+      "narrative_author_order_create",
+      "narrative_author_order_list",
       "narrative_extraction_append_decision",
       "narrative_extraction_append_human_decision",
       "narrative_extraction_append_revision",
@@ -8392,6 +8405,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "narrative_extraction_codex_carryover_source",
       "narrative_extraction_create_human_derived_revision",
       "narrative_extraction_create_run",
+      "narrative_extraction_discard_unreadable_d4_proposal",
       "narrative_extraction_fail_task",
       "narrative_extraction_finish_task",
       "narrative_extraction_get_commit_status",
@@ -8432,6 +8446,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "narrative_structure_health_list",
       "nir1_change_review_read",
       "nir1_entity_relation_approved_codex_filter",
+      "nir1_entity_relation_bulk_review_list",
       "nir1_entity_relation_revision_create",
       "nir1_entity_relation_revision_prepare",
       "nir1_entity_relation_revision_read",
@@ -9579,6 +9594,39 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     expect(calls).toEqual([]);
   });
 
+  it("codex_relation_extraction_record_ids は projectId を写像し番号の配列を返す", async () => {
+    const { backend, calls } = fakeBackend();
+    const env = await dispatchInvoke(
+      "codex_relation_extraction_record_ids",
+      { projectId: "p1" },
+      { backend, shell: noShell },
+    );
+    expect(env).toEqual({ ok: true, value: [] });
+    expect(calls).toEqual([
+      { method: "codexRelationExtractionRecordIds", args: ["p1"] },
+    ]);
+  });
+
+  it("codex_relation_extraction_record_ids は不正な projectId と backend 不在を拒否する", async () => {
+    const { backend, calls } = fakeBackend();
+    const invalid = await dispatchInvoke(
+      "codex_relation_extraction_record_ids",
+      { projectId: " " },
+      { backend, shell: noShell },
+    );
+    const unavailable = await dispatchInvoke(
+      "codex_relation_extraction_record_ids",
+      { projectId: "p1" },
+      {
+        backend: { ...backend, codexRelationExtractionRecordIds: undefined },
+        shell: noShell,
+      },
+    );
+    expect(invalid).toMatchObject({ ok: false });
+    expect(unavailable).toMatchObject({ ok: false });
+    expect(calls).toEqual([]);
+  });
+
   it("chronicle_event_record_comparison は projectId・eventId を写像し、null を parse して返す（DR-SRA1-S6-9）", async () => {
     const { backend, calls } = fakeBackend();
     const env = await dispatchInvoke(
@@ -9664,6 +9712,29 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       error: `${IPC_BACKEND_UNAVAILABLE_MARKER} native method chronicleEventRecordComparison`,
     });
     expect(calls).toEqual([]);
+  });
+
+  it("chronicle_ai_event_list は projectId を写像し、一覧を parse して返す", async () => {
+    const { backend, calls } = fakeBackend();
+    const env = await dispatchInvoke(
+      "chronicle_ai_event_list",
+      { projectId: "p1" },
+      { backend, shell: noShell },
+    );
+    expect(env).toEqual({ ok: true, value: [] });
+    expect(calls).toEqual([{ method: "chronicleAiEventList", args: ["p1"] }]);
+  });
+
+  it("chronicle_ai_event_list は id の規則に合わない projectId を native へ渡さず拒否する", async () => {
+    for (const args of [{}, { projectId: "" }, { projectId: " p1" }]) {
+      const { backend, calls } = fakeBackend();
+      const env = await dispatchInvoke("chronicle_ai_event_list", args, {
+        backend,
+        shell: noShell,
+      });
+      expect(env, JSON.stringify(args)).toMatchObject({ ok: false });
+      expect(calls, JSON.stringify(args)).toEqual([]);
+    }
   });
 
   it("extract_codex_candidates は projectId + minCount を写像し候補を parse する", async () => {
@@ -11738,6 +11809,72 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     });
   });
 
+  it("画面の削除と復元で紐づけの指示と応答を個別に検査する", async () => {
+    const { backend } = fakeBackend();
+    const identity = mutationIdentity("delete");
+    const linkSnapshot = { receiptId: "receipt", count: 2, unreadable: 1 };
+    const wire = { version: 1, deletedPhases: [], linkSnapshot };
+    const codexDelete = vi.fn(async () => JSON.stringify(wire));
+    const scene = { ...linkSnapshot, sceneId: "s" };
+    const treeNodeDelete = vi.fn(async () =>
+      JSON.stringify({
+        sceneLinkSnapshots: [scene, { ...scene, unreadable: -1 }],
+      }),
+    );
+    const skipped = { kind: "tag", reason: "missing", count: 1 };
+    const codexCreate = vi.fn(async () =>
+      JSON.stringify({
+        skippedLinks: [skipped, { ...skipped, reason: "invalid" }],
+        linksExpired: "yes",
+        brokenLinks: ["entryHidden", null, "unknown", "phaseHidden"],
+      }),
+    );
+    const handlers = {
+      backend: { ...backend, codexDelete, codexCreate, treeNodeDelete },
+      shell: noShell,
+    };
+    const payload = { ...identity, collectLinks: true };
+    expect(await dispatchInvoke("codex_delete", { payload }, handlers)).toEqual(
+      { ok: true, value: wire },
+    );
+    expect(codexDelete).toHaveBeenCalledWith(payload);
+    codexDelete.mockResolvedValueOnce(
+      JSON.stringify({
+        ...wire,
+        linkSnapshot: { ...linkSnapshot, count: null },
+      }),
+    );
+    expect(
+      await dispatchInvoke(
+        "codex_delete",
+        { payload: { ...identity, collectLinks: "true" } },
+        handlers,
+      ),
+    ).toEqual({ ok: true, value: { version: 1, deletedPhases: [] } });
+    expect(codexDelete).toHaveBeenLastCalledWith(identity);
+    expect(
+      await dispatchInvoke(
+        "tree_node_delete",
+        { payload: { ...payload, nodeId: "s" } },
+        handlers,
+      ),
+    ).toEqual({ ok: true, value: { sceneLinkSnapshots: [scene] } });
+    expect(
+      await dispatchInvoke(
+        "codex_create",
+        { payload: { ...identity, linkReceiptId: [] } },
+        handlers,
+      ),
+    ).toEqual({
+      ok: true,
+      value: {
+        skippedLinks: [skipped],
+        brokenLinks: ["entryHidden", "phaseHidden"],
+      },
+    });
+    expect(codexCreate).toHaveBeenCalledWith(identity);
+  });
+
   it("手動削除の応答に段階と付箋の控えを添える", async () => {
     const { backend } = fakeBackend();
     const payload = {
@@ -12240,6 +12377,33 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       );
       expect(accepted.ok).toBe(true);
       expect(calls).toContainEqual({ method, args: [payload] });
+
+      if (command === "snippet_delete") {
+        for (const [input, kept] of [
+          [{ usageCount: 3, sourceChatMessageId: 7 }, { usageCount: 3 }],
+          [
+            { usageCount: "3", sourceChatMessageId: "m" },
+            { sourceChatMessageId: "m" },
+          ],
+          [
+            { usageCount: -1, sourceChatMessageId: null },
+            { sourceChatMessageId: null },
+          ],
+        ]) {
+          backend.snippetDelete = async () =>
+            JSON.stringify({ undoJournalId: "j", ...input });
+          expect(
+            await dispatchInvoke(
+              command,
+              { payload },
+              { backend, shell: noShell },
+            ),
+          ).toEqual({
+            ok: true,
+            value: { undoJournalId: "j", ...kept },
+          });
+        }
+      }
 
       const rejected = fakeBackend();
       const historyPayload = {
@@ -12759,6 +12923,22 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       method: "agentApplyUndoJournal",
       args: [payload],
     });
+    for (const direction of ["undo", "redo"]) {
+      const replay = { ...payload, direction, origin: direction };
+      const links =
+        direction === "undo"
+          ? { linkReceiptId: "receipt" }
+          : { collectLinks: true };
+      const response = await dispatchInvoke(
+        "agent_apply_undo_journal",
+        {
+          payload: { ...replay, linkReceiptId: "receipt", collectLinks: true },
+        },
+        { backend, shell: noShell },
+      );
+      expect(response.ok).toBe(true);
+      expect(calls.at(-1)?.args).toEqual([{ ...replay, ...links }]);
+    }
   });
 
   it.each([
@@ -14322,6 +14502,26 @@ describe("Post-effect Phase 3d コマンド", () => {
     ).toHaveLength(1);
   });
 
+  it("start_post_effect_run は consistency source_guard を native 呼出し前に拒否する", async () => {
+    const { backend, methods } = makeBackend();
+    const env = await dispatchInvoke(
+      "start_post_effect_run",
+      startArgs({
+        ...singleArgs,
+        effect_type: "consistency",
+        source_guard: {
+          kind: "sqlite_write_clock_v1",
+          expected_lineage: "5c469be051e34f31a95e0bf457806c56",
+          expected_seq: "42",
+        },
+      }),
+      { backend, shell: noShell, secrets: secrets(null) },
+    );
+
+    expect(env.ok).toBe(false);
+    expect(methods.startPostEffectRun).not.toHaveBeenCalled();
+  });
+
   it("start_post_effect_run は Native へ渡す caller identity を outer main binding から再投影する", async () => {
     const { backend, methods } = makeBackend();
     const issued = {
@@ -14387,32 +14587,35 @@ describe("Post-effect Phase 3d コマンド", () => {
     ).toHaveLength(1);
   });
 
-  it("start_post_effect_run_multi は Impact Review の SQLite source_guard をそのまま保持する", async () => {
-    const { backend, methods } = makeBackend();
-    const guardedArgs = {
-      ...multiArgs,
-      effect_type: "impact_review",
-      source_guard: {
-        kind: "sqlite_write_clock_v1",
-        expected_lineage: "5c469be051e34f31a95e0bf457806c56",
-        expected_seq: "42",
-      },
-    };
+  it.each(["impact_review", "consistency"] as const)(
+    "start_post_effect_run_multi は %s の SQLite source_guard をそのまま保持する",
+    async (effectType) => {
+      const { backend, methods } = makeBackend();
+      const guardedArgs = {
+        ...multiArgs,
+        effect_type: effectType,
+        source_guard: {
+          kind: "sqlite_write_clock_v1",
+          expected_lineage: "5c469be051e34f31a95e0bf457806c56",
+          expected_seq: "42",
+        },
+      };
 
-    const env = await dispatchInvoke(
-      "start_post_effect_run_multi",
-      startArgs(guardedArgs),
-      { backend, shell: noShell, secrets: secrets(null) },
-    );
+      const env = await dispatchInvoke(
+        "start_post_effect_run_multi",
+        startArgs(guardedArgs),
+        { backend, shell: noShell, secrets: secrets(null) },
+      );
 
-    expect(env.ok).toBe(true);
-    expect(methods.startPostEffectRunMulti).toHaveBeenCalledWith(
-      scopedNativeArgs(guardedArgs),
-      expect.any(Object),
-      null,
-      null,
-    );
-  });
+      expect(env.ok).toBe(true);
+      expect(methods.startPostEffectRunMulti).toHaveBeenCalledWith(
+        scopedNativeArgs(guardedArgs),
+        expect.any(Object),
+        null,
+        null,
+      );
+    },
+  );
 
   it.each([
     ["missing", undefined, "impact_review"],
@@ -15009,6 +15212,67 @@ describe("NIR-1 two-result command boundary", () => {
         shell: {},
       },
     );
+  });
+
+  it("validates the workspace, cursor and bounds of a relation review page", async () => {
+    const command = "nir1_entity_relation_bulk_review_list";
+    const request = {
+      expectedWorkspacePath: "/workspace",
+      projectId: "p",
+      cursor: null,
+      limit: 50,
+    };
+    const list = vi.fn().mockResolvedValue('{"rows":[]}');
+    const backend = {
+      nir1EntityRelationBulkReviewList: list,
+    } as unknown as NapiBackendLike;
+    for (const override of [
+      { extra: true },
+      { projectId: "" },
+      { projectId: " p" },
+      { expectedWorkspacePath: "" },
+      { expectedWorkspacePath: "/workspace " },
+      { cursor: undefined },
+      { cursor: "" },
+      { cursor: "x " },
+      { cursor: 1 },
+      { limit: 0 },
+      { limit: 51 },
+      { limit: 1.1 },
+      { limit: "1" },
+    ]) {
+      const reply = await dispatchInvoke(
+        command,
+        { ...request, ...override },
+        { backend, shell: {} },
+      );
+      expect(reply).toMatchObject({
+        ok: false,
+        error: expect.stringContaining("invalid args"),
+      });
+    }
+    expect(list).not.toHaveBeenCalled();
+    for (const args of [request, { ...request, cursor: "page-2", limit: 1 }]) {
+      expect(
+        await dispatchInvoke(command, args, { backend, shell: {} }),
+      ).toEqual({
+        ok: true,
+        value: { rows: [] },
+      });
+      expect(list).toHaveBeenLastCalledWith(args);
+    }
+    expect(
+      await dispatchInvoke(command, request, { backend: null, shell: {} }),
+    ).toEqual({
+      ok: false,
+      error: `IPC_BACKEND_UNAVAILABLE: ${command}`,
+      errorInfo: {
+        code: "IPC_BACKEND_UNAVAILABLE",
+        message: `IPC_BACKEND_UNAVAILABLE: ${command}`,
+        outcome: "failed",
+        retryable: false,
+      },
+    });
   });
 
   describe("nir1_entity_relation_approved_codex_filter", () => {
@@ -15792,6 +16056,53 @@ describe("resolveRequiredAiKeyAndSettings is shared, not copied (MP-3b, DR-MP3-1
   });
 });
 
+describe("作者の前後関係の端が null の場合", () => {
+  it("取り消しでは null をそのまま Native に渡す", async () => {
+    const cancel = vi.fn(async () => "{}");
+    const backend = {
+      narrativeAuthorOrderCancel: cancel,
+    } as unknown as NapiBackendLike;
+    for (const seen of [
+      { before: null, after: 1 },
+      { before: 1, after: null },
+    ]) {
+      const payload = {
+        ...mutationIdentity("cancel"),
+        orderId: "id",
+        rowVersion: 0,
+        seen,
+      };
+      await NAPI_COMMANDS.narrative_author_order_cancel.run(
+        backend,
+        { payload },
+        {} as never,
+      );
+      expect(cancel).toHaveBeenLastCalledWith(payload);
+    }
+  });
+
+  it("登録では null を Native に渡さず拒む", async () => {
+    const create = vi.fn(async () => "{}");
+    const backend = {
+      narrativeAuthorOrderCreate: create,
+    } as unknown as NapiBackendLike;
+    const payload = {
+      ...mutationIdentity("create"),
+      before: { kind: "scene", sceneId: "s" },
+      after: { kind: "event", eventId: "e" },
+      seen: { before: null, after: 1 },
+    };
+    await expect(
+      NAPI_COMMANDS.narrative_author_order_create.run(
+        backend,
+        { payload },
+        {} as never,
+      ),
+    ).rejects.toThrow("invalid scene seen");
+    expect(create).not.toHaveBeenCalled();
+  });
+});
+
 describe("narrative_structure_health_decide の契約（A4・A6）", () => {
   const valid = {
     origin: "human",
@@ -16234,4 +16545,48 @@ describe("作者の開示の場面（authorRevealSceneId）の IPC 拒否", () =
       expect(backend.agentEventUpdate).not.toHaveBeenCalled();
     },
   );
+});
+
+describe("開けない D4 提案の破棄 IPC 契約", () => {
+  it("projectId と proposalId のみを Native に渡し、結果印だけを返す", async () => {
+    const discard = vi.fn(async () =>
+      JSON.stringify({
+        proposalId: "proposal-1",
+        code: "NEX_D4_UNREADABLE_ENVELOPE_MISSING",
+      }),
+    );
+    const backend = {
+      narrativeExtractionDiscardUnreadableD4Proposal: discard,
+    } as unknown as NapiBackendLike;
+    await expect(
+      NAPI_COMMANDS.narrative_extraction_discard_unreadable_d4_proposal.run(
+        backend,
+        { projectId: "project-1", proposalId: "proposal-1" },
+        {} as never,
+      ),
+    ).resolves.toEqual({
+      proposalId: "proposal-1",
+      code: "NEX_D4_UNREADABLE_ENVELOPE_MISSING",
+    });
+    expect(discard).toHaveBeenCalledWith({
+      projectId: "project-1",
+      proposalId: "proposal-1",
+    });
+  });
+
+  it.each([
+    { projectId: "project-1", proposalId: "" },
+    { projectId: 1, proposalId: "proposal-1" },
+    { projectId: "project-1", proposalId: "proposal-1", extra: true },
+  ])("拒否する不正引数: %j", async (args) => {
+    const discard = vi.fn(async () => "{}");
+    await expect(
+      NAPI_COMMANDS.narrative_extraction_discard_unreadable_d4_proposal.run(
+        { narrativeExtractionDiscardUnreadableD4Proposal: discard } as never,
+        args,
+        {} as never,
+      ),
+    ).rejects.toThrow();
+    expect(discard).not.toHaveBeenCalled();
+  });
 });

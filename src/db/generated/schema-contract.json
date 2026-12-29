@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 57,
+  "schemaVersion": 59,
   "tables": {
     "ab_comparison_runs": {
       "kind": "table",
@@ -3796,17 +3796,24 @@
       "kind": "table",
       "columns": {
         "author_reveal_scene_id": {
-          "ordinal": 18,
+          "ordinal": 19,
           "declaredType": "TEXT",
           "notNull": false,
           "default": null,
           "primaryKey": 0
         },
         "created_at": {
-          "ordinal": 19,
+          "ordinal": 20,
           "declaredType": "TEXT",
           "notNull": true,
           "default": "datetime('now')",
+          "primaryKey": 0
+        },
+        "date_origin": {
+          "ordinal": 15,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
           "primaryKey": 0
         },
         "detail": {
@@ -3845,14 +3852,14 @@
           "primaryKey": 1
         },
         "kind": {
-          "ordinal": 15,
+          "ordinal": 16,
           "declaredType": "TEXT",
           "notNull": true,
           "default": "'generic'",
           "primaryKey": 0
         },
         "lane_group": {
-          "ordinal": 22,
+          "ordinal": 23,
           "declaredType": "TEXT",
           "notNull": false,
           "default": null,
@@ -3901,14 +3908,14 @@
           "primaryKey": 0
         },
         "reveal_scene_id": {
-          "ordinal": 17,
+          "ordinal": 18,
           "declaredType": "TEXT",
           "notNull": false,
           "default": null,
           "primaryKey": 0
         },
         "secret": {
-          "ordinal": 16,
+          "ordinal": 17,
           "declaredType": "INTEGER",
           "notNull": true,
           "default": "0",
@@ -3943,14 +3950,14 @@
           "primaryKey": 0
         },
         "updated_at": {
-          "ordinal": 20,
+          "ordinal": 21,
           "declaredType": "TEXT",
           "notNull": true,
           "default": "datetime('now')",
           "primaryKey": 0
         },
         "version": {
-          "ordinal": 21,
+          "ordinal": 22,
           "declaredType": "INTEGER",
           "notNull": true,
           "default": "0",
@@ -4010,7 +4017,7 @@
         }
       ],
       "uniqueConstraints": [],
-      "createSql": "CREATE TABLE events ( id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, title TEXT NOT NULL DEFAULT '', note TEXT, detail TEXT, ordinal TEXT NOT NULL DEFAULT 'a0', primary_codex_id TEXT REFERENCES codex_entries(id) ON DELETE SET NULL, location_codex_id TEXT REFERENCES codex_entries(id) ON DELETE SET NULL, start_time INTEGER, end_time INTEGER, start_minute INTEGER, end_minute INTEGER, start_granularity TEXT NOT NULL DEFAULT 'none' CHECK(start_granularity IN ('none','season','year','month','day','time')), end_granularity TEXT NOT NULL DEFAULT 'none' CHECK(end_granularity IN ('none','season','year','month','day','time')), precision TEXT NOT NULL DEFAULT 'exact' CHECK(precision IN ('exact','approx','unknown')), kind TEXT NOT NULL DEFAULT 'generic' CHECK(kind IN ('generic','birth','death')), secret INTEGER NOT NULL DEFAULT 0, reveal_scene_id TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL, author_reveal_scene_id TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')), version INTEGER NOT NULL DEFAULT 0 , lane_group TEXT)"
+      "createSql": "CREATE TABLE events ( id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, title TEXT NOT NULL DEFAULT '', note TEXT, detail TEXT, ordinal TEXT NOT NULL DEFAULT 'a0', primary_codex_id TEXT REFERENCES codex_entries(id) ON DELETE SET NULL, location_codex_id TEXT REFERENCES codex_entries(id) ON DELETE SET NULL, start_time INTEGER, end_time INTEGER, start_minute INTEGER, end_minute INTEGER, start_granularity TEXT NOT NULL DEFAULT 'none' CHECK(start_granularity IN ('none','season','year','month','day','time')), end_granularity TEXT NOT NULL DEFAULT 'none' CHECK(end_granularity IN ('none','season','year','month','day','time')), precision TEXT NOT NULL DEFAULT 'exact' CHECK(precision IN ('exact','approx','unknown')), date_origin TEXT NULL CHECK (date_origin IS NULL OR date_origin = 'app-provisional'), kind TEXT NOT NULL DEFAULT 'generic' CHECK(kind IN ('generic','birth','death')), secret INTEGER NOT NULL DEFAULT 0, reveal_scene_id TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL, author_reveal_scene_id TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')), version INTEGER NOT NULL DEFAULT 0 , lane_group TEXT)"
     },
     "foreshadow_codex_links": {
       "kind": "table",
@@ -8216,6 +8223,102 @@
       "foreignKeys": [],
       "uniqueConstraints": [],
       "createSql": "CREATE TABLE narrative_apply_operations ( id TEXT PRIMARY KEY, commit_id TEXT NOT NULL, operation_index INTEGER NOT NULL, operation_kind TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}', result_entity_kind TEXT, result_entity_id TEXT, status TEXT NOT NULL, created_at TEXT NOT NULL )"
+    },
+    "narrative_author_orders": {
+      "kind": "table",
+      "columns": {
+        "after_id": {
+          "ordinal": 5,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "after_kind": {
+          "ordinal": 4,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "before_id": {
+          "ordinal": 3,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "before_kind": {
+          "ordinal": 2,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "created_at": {
+          "ordinal": 10,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "order_id": {
+          "ordinal": 0,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 1
+        },
+        "project_id": {
+          "ordinal": 1,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "relation": {
+          "ordinal": 6,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": "'before'",
+          "primaryKey": 0
+        },
+        "row_version": {
+          "ordinal": 9,
+          "declaredType": "INTEGER",
+          "notNull": true,
+          "default": "0",
+          "primaryKey": 0
+        },
+        "saved_mark": {
+          "ordinal": 8,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": "'undetermined'",
+          "primaryKey": 0
+        },
+        "semantic_key": {
+          "ordinal": 7,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        }
+      },
+      "foreignKeys": [
+        {
+          "id": 0,
+          "sequence": 0,
+          "table": "projects",
+          "from": "project_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        }
+      ],
+      "uniqueConstraints": [],
+      "createSql": "CREATE TABLE narrative_author_orders ( order_id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, before_kind TEXT NOT NULL CHECK (before_kind IN ('scene','event')), before_id TEXT NOT NULL, after_kind TEXT NOT NULL CHECK (after_kind IN ('scene','event')), after_id TEXT NOT NULL, relation TEXT NOT NULL DEFAULT 'before' CHECK (relation = 'before'), semantic_key TEXT NOT NULL, saved_mark TEXT NOT NULL DEFAULT 'undetermined' CHECK (saved_mark = 'undetermined'), row_version INTEGER NOT NULL DEFAULT 0 CHECK (row_version >= 0), created_at TEXT NOT NULL, CHECK (NOT (before_kind = after_kind AND before_id = after_id)) )"
     },
     "narrative_change_cursors": {
       "kind": "table",
@@ -16030,6 +16133,219 @@
       "uniqueConstraints": [],
       "createSql": "CREATE TABLE trash_items ( id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, kind TEXT NOT NULL, sub_kind TEXT NOT NULL, origin_scene_id TEXT REFERENCES tree_nodes(id) ON DELETE CASCADE, origin_codex_id TEXT REFERENCES codex_entries(id) ON DELETE CASCADE, preview_text TEXT NOT NULL, preview_meta TEXT, payload TEXT NOT NULL, char_count INTEGER NOT NULL, is_interesting INTEGER NOT NULL DEFAULT 0, deleted_at TEXT NOT NULL )"
     },
+    "trash_link_snapshots": {
+      "kind": "table",
+      "columns": {
+        "created_at": {
+          "ordinal": 7,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "item_id": {
+          "ordinal": 4,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "journal_id": {
+          "ordinal": 5,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "kind": {
+          "ordinal": 2,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "original_id": {
+          "ordinal": 3,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "project_id": {
+          "ordinal": 1,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "receipt_id": {
+          "ordinal": 0,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 1
+        },
+        "rows_json": {
+          "ordinal": 6,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        }
+      },
+      "foreignKeys": [
+        {
+          "id": 0,
+          "sequence": 0,
+          "table": "trash_items",
+          "from": "item_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        },
+        {
+          "id": 1,
+          "sequence": 0,
+          "table": "projects",
+          "from": "project_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        }
+      ],
+      "uniqueConstraints": [
+        {
+          "columns": [
+            "item_id"
+          ]
+        }
+      ],
+      "createSql": "CREATE TABLE trash_link_snapshots ( receipt_id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, kind TEXT NOT NULL, original_id TEXT NOT NULL, item_id TEXT UNIQUE REFERENCES trash_items(id) ON DELETE CASCADE, journal_id TEXT, rows_json TEXT NOT NULL, created_at TEXT NOT NULL )"
+    },
+    "trash_pending_links": {
+      "kind": "table",
+      "columns": {
+        "created_at": {
+          "ordinal": 4,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "kind": {
+          "ordinal": 1,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "original_id": {
+          "ordinal": 2,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "project_id": {
+          "ordinal": 0,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "rows_json": {
+          "ordinal": 3,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        }
+      },
+      "foreignKeys": [
+        {
+          "id": 0,
+          "sequence": 0,
+          "table": "projects",
+          "from": "project_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        }
+      ],
+      "uniqueConstraints": [],
+      "createSql": "CREATE TABLE trash_pending_links ( project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, kind TEXT NOT NULL, original_id TEXT NOT NULL, rows_json TEXT NOT NULL, created_at TEXT NOT NULL )"
+    },
+    "trash_restored_ids": {
+      "kind": "table",
+      "columns": {
+        "created_at": {
+          "ordinal": 4,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "kind": {
+          "ordinal": 1,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 2
+        },
+        "new_id": {
+          "ordinal": 3,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 3
+        },
+        "original_id": {
+          "ordinal": 2,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "project_id": {
+          "ordinal": 0,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 1
+        },
+        "receipt_id": {
+          "ordinal": 5,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "wrote_links": {
+          "ordinal": 6,
+          "declaredType": "INTEGER",
+          "notNull": true,
+          "default": "0",
+          "primaryKey": 0
+        }
+      },
+      "foreignKeys": [
+        {
+          "id": 0,
+          "sequence": 0,
+          "table": "projects",
+          "from": "project_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        }
+      ],
+      "uniqueConstraints": [],
+      "createSql": "CREATE TABLE trash_restored_ids ( project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, kind TEXT NOT NULL, original_id TEXT NOT NULL, new_id TEXT NOT NULL, created_at TEXT NOT NULL, receipt_id TEXT, wrote_links INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (project_id, kind, new_id) )"
+    },
     "tree_node_labels": {
       "kind": "table",
       "columns": {
@@ -20309,6 +20625,22 @@
       ],
       "createSql": "CREATE UNIQUE INDEX uq_fs_setup_semantic_key ON foreshadow_setups(semantic_key)"
     },
+    "uq_narrative_author_orders_semantic_key": {
+      "table": "narrative_author_orders",
+      "unique": true,
+      "partial": false,
+      "columns": [
+        {
+          "ordinal": 0,
+          "column": "project_id"
+        },
+        {
+          "ordinal": 1,
+          "column": "semantic_key"
+        }
+      ],
+      "createSql": "CREATE UNIQUE INDEX uq_narrative_author_orders_semantic_key ON narrative_author_orders(project_id, semantic_key)"
+    },
     "uq_narrative_runs_request_identity": {
       "table": "narrative_extraction_runs",
       "unique": true,
@@ -20691,6 +21023,9 @@
     "grimodex_clock_narrative_apply_operations_ad": "CREATE TRIGGER \"grimodex_clock_narrative_apply_operations_ad\" AFTER DELETE ON \"narrative_apply_operations\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_narrative_apply_operations_ai": "CREATE TRIGGER \"grimodex_clock_narrative_apply_operations_ai\" AFTER INSERT ON \"narrative_apply_operations\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_narrative_apply_operations_au": "CREATE TRIGGER \"grimodex_clock_narrative_apply_operations_au\" AFTER UPDATE ON \"narrative_apply_operations\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_narrative_author_orders_ad": "CREATE TRIGGER \"grimodex_clock_narrative_author_orders_ad\" AFTER DELETE ON \"narrative_author_orders\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_narrative_author_orders_ai": "CREATE TRIGGER \"grimodex_clock_narrative_author_orders_ai\" AFTER INSERT ON \"narrative_author_orders\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_narrative_author_orders_au": "CREATE TRIGGER \"grimodex_clock_narrative_author_orders_au\" AFTER UPDATE ON \"narrative_author_orders\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_narrative_change_cursors_ad": "CREATE TRIGGER \"grimodex_clock_narrative_change_cursors_ad\" AFTER DELETE ON \"narrative_change_cursors\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_narrative_change_cursors_ai": "CREATE TRIGGER \"grimodex_clock_narrative_change_cursors_ai\" AFTER INSERT ON \"narrative_change_cursors\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_narrative_change_cursors_au": "CREATE TRIGGER \"grimodex_clock_narrative_change_cursors_au\" AFTER UPDATE ON \"narrative_change_cursors\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
@@ -20943,6 +21278,15 @@
     "grimodex_clock_trash_items_ad": "CREATE TRIGGER \"grimodex_clock_trash_items_ad\" AFTER DELETE ON \"trash_items\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_trash_items_ai": "CREATE TRIGGER \"grimodex_clock_trash_items_ai\" AFTER INSERT ON \"trash_items\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_trash_items_au": "CREATE TRIGGER \"grimodex_clock_trash_items_au\" AFTER UPDATE ON \"trash_items\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_trash_link_snapshots_ad": "CREATE TRIGGER \"grimodex_clock_trash_link_snapshots_ad\" AFTER DELETE ON \"trash_link_snapshots\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_trash_link_snapshots_ai": "CREATE TRIGGER \"grimodex_clock_trash_link_snapshots_ai\" AFTER INSERT ON \"trash_link_snapshots\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_trash_link_snapshots_au": "CREATE TRIGGER \"grimodex_clock_trash_link_snapshots_au\" AFTER UPDATE ON \"trash_link_snapshots\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_trash_pending_links_ad": "CREATE TRIGGER \"grimodex_clock_trash_pending_links_ad\" AFTER DELETE ON \"trash_pending_links\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_trash_pending_links_ai": "CREATE TRIGGER \"grimodex_clock_trash_pending_links_ai\" AFTER INSERT ON \"trash_pending_links\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_trash_pending_links_au": "CREATE TRIGGER \"grimodex_clock_trash_pending_links_au\" AFTER UPDATE ON \"trash_pending_links\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_trash_restored_ids_ad": "CREATE TRIGGER \"grimodex_clock_trash_restored_ids_ad\" AFTER DELETE ON \"trash_restored_ids\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_trash_restored_ids_ai": "CREATE TRIGGER \"grimodex_clock_trash_restored_ids_ai\" AFTER INSERT ON \"trash_restored_ids\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_trash_restored_ids_au": "CREATE TRIGGER \"grimodex_clock_trash_restored_ids_au\" AFTER UPDATE ON \"trash_restored_ids\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_tree_node_labels_ad": "CREATE TRIGGER \"grimodex_clock_tree_node_labels_ad\" AFTER DELETE ON \"tree_node_labels\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_tree_node_labels_ai": "CREATE TRIGGER \"grimodex_clock_tree_node_labels_ai\" AFTER INSERT ON \"tree_node_labels\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_tree_node_labels_au": "CREATE TRIGGER \"grimodex_clock_tree_node_labels_au\" AFTER UPDATE ON \"tree_node_labels\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",

@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createBrowserMock } from "@/lib/browser-mock";
 import {
@@ -13,6 +15,7 @@ vi.mock("@/lib/tauri", () => ({ invoke: invokeMock }));
 import {
   LEGACY_EVIDENCE_SOURCE_TABLES,
   loadLegacyEvidence,
+  withoutTrashRestoreOnlyFields,
   type LegacyEvidenceQuerySource,
   type LegacyEvidenceScopedRow,
   type LegacyEvidenceSourceTable,
@@ -886,6 +889,83 @@ describe("legacy AI evidence collection", () => {
     expect(await exportTrash("not-json")).toEqual(baseline);
   });
 
+  it("復元用の欄を加えてもゴミ箱の監査記録は同じで、項目の別名を含む", async () => {
+    const body = JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "text",
+          text: "AI",
+          marks: [{ type: "authorship", attrs: { source: "ai" } }],
+        },
+      ],
+    });
+    const aliases = { aliases: '["別名"]', excludedAliases: '["除外"]' };
+    const rows = [
+      [
+        "scene",
+        { body, beats: "[]" },
+        {
+          ...aliases,
+          intent: "狙い",
+          chronicleStartTime: 12,
+          chronicleStartMinute: 30,
+          chronicleStartGranularity: "time",
+          chronicleEndTime: 13,
+          chronicleEndMinute: 40,
+          chronicleEndGranularity: "time",
+          chroniclePrecision: "approx",
+          chronicleUnreadable: true,
+          aliasesUnreadable: true,
+        },
+      ],
+      [
+        "codex-entry",
+        { body, ...aliases },
+        { tagsCache: '["タグ"]', sourceChatMessageId: "message" },
+      ],
+      [
+        "snippet",
+        { body, tags: '["タグ"]' },
+        { usageCount: 4, sourceChatMessageId: "message" },
+      ],
+    ] as const;
+    const exportTrash = async (withFields: boolean) => {
+      const collection = await loadLegacyEvidence("project-1", {
+        querySource: querySource({
+          trash_items: rows.map(([subKind, original, extra]) => ({
+            scopeProjectId: "project-1",
+            row: {
+              id: subKind,
+              kind: "structure-item",
+              subKind,
+              payload: JSON.stringify(
+                withFields ? { ...original, ...extra } : original,
+              ),
+            },
+          })),
+        }),
+        assertWorkspaceUnchanged: () => undefined,
+      });
+      return collection.artifacts.find((a) => a.sourceTable === "trash_items")!;
+    };
+    const baseline = await exportTrash(false);
+    expect(
+      artifactRows(baseline.jsonl).map((r) => JSON.parse(String(r.payload))),
+    ).toEqual(expect.arrayContaining(rows.map(([, original]) => original)));
+    expect(await exportTrash(true)).toEqual(baseline);
+  });
+
+  it("復元用の欄を除く処理は伏線の intent を保つ", () => {
+    const row = {
+      subKind: "foreshadow",
+      payload: JSON.stringify({ intent: "意図" }),
+    };
+    expect(
+      withoutTrashRestoreOnlyFields({ scopeProjectId: "project-1", row }).row,
+    ).toEqual(row);
+  });
+
   it("leaves the Editor stickies kept with a trashed item out of the export", async () => {
     const aiPm = JSON.stringify({
       type: "doc",
@@ -985,6 +1065,45 @@ describe("legacy AI evidence collection", () => {
     expect(artifact.limitations).toContain(
       "codex-phase-copies-are-removed-from-trash-rows",
     );
+  });
+
+  it("場面の控えから未配置ビートの読み取り状態を除いて書き出す", async () => {
+    const body = JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "text",
+          text: "AI",
+          marks: [{ type: "authorship", attrs: { source: "ai" } }],
+        },
+      ],
+    });
+    const collection = await loadLegacyEvidence("project-1", {
+      querySource: querySource({
+        trash_items: [
+          {
+            scopeProjectId: "project-1",
+            row: {
+              id: "scene-ai",
+              kind: "structure-item",
+              subKind: "scene",
+              payload: JSON.stringify({
+                body,
+                beats: "[]",
+                unplacedBeatsUnreadable: true,
+              }),
+            },
+          },
+        ],
+      }),
+      assertWorkspaceUnchanged: () => undefined,
+    });
+    const artifact = collection.artifacts.find(
+      (candidate) => candidate.sourceTable === "trash_items",
+    )!;
+    expect(artifactRows(artifact.jsonl).map((row) => row.payload)).toEqual([
+      JSON.stringify({ body, beats: "[]" }),
+    ]);
   });
 
   it("preserves model-visible content exactly while sanitizing legacy diagnostics", async () => {
@@ -1277,5 +1396,101 @@ describe("legacy AI evidence collection", () => {
       }),
     ).rejects.toThrow("AI audit workspace changed during export");
     expect(source.readTable).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("年表の AI 抽出の一覧（Native の読み取りの SQL）", () => {
+  // Native が include_str! で使う SQL そのものを、必要な列だけの表で確かめる。
+  const sql = readFileSync(
+    path.resolve(
+      __dirname,
+      "../../../src-tauri/crates/grimodex-db/src/narrative_extraction/chronicle_ai_event_list.sql",
+    ),
+    "utf8",
+  );
+
+  function list(projectId: string): Record<string, unknown>[] {
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+    const db = new DatabaseSync(":memory:");
+    try {
+      db.exec(`
+        CREATE TABLE narrative_extraction_runs
+          (id TEXT, project_id TEXT, surface_path_id TEXT, spec_json TEXT);
+        CREATE TABLE narrative_apply_commits
+          (id TEXT, project_id TEXT, run_id TEXT, status TEXT,
+           receipt_json TEXT, error_message TEXT, request_id TEXT);
+        CREATE TABLE narrative_proposal_applications
+          (id TEXT, commit_id TEXT, applied_entity_kind TEXT,
+           applied_entity_id TEXT, created_at TEXT, application_kind TEXT,
+           compensates_application_id TEXT);
+      `);
+      const run = db.prepare(
+        "INSERT INTO narrative_extraction_runs VALUES (?, ?, ?, ?)",
+      );
+      const commit = db.prepare(
+        "INSERT INTO narrative_apply_commits VALUES (?, ?, ?, ?, 'PRIVATE-RECEIPT', NULL, 'PRIVATE-REQUEST')",
+      );
+      const application = db.prepare(
+        "INSERT INTO narrative_proposal_applications VALUES (?, ?, ?, ?, ?, ?, NULL)",
+      );
+      let order = 0;
+      // 1 つの run と commit と適用の行を足す。適用の id と出来事の id は name にする。
+      const add = (
+        name: string,
+        {
+          spec = '{"executionMode":"ai","title":"PRIVATE-TITLE"}',
+          surface = "chronicle.extract",
+          status = "applied",
+          project = "p",
+          entityKind = "event",
+          applicationKind = "normal",
+        } = {},
+      ) => {
+        order += 1;
+        run.run(name, project, surface, spec);
+        commit.run(name, project, name, status);
+        application.run(
+          name,
+          name,
+          entityKind,
+          name,
+          String(order).padStart(2, "0"),
+          applicationKind,
+        );
+      };
+      add("applied");
+      add("redone", { status: "redone" });
+      add("undone", { status: "undone" });
+      add("prepared", { status: "prepared" });
+      add("failed", { status: "failed" });
+      add("invalidated", { status: "invalidated" });
+      add("fallback", {
+        spec: '{"executionMode":"deterministic-fallback"}',
+      });
+      add("no-mode", { spec: '{"domain":"chronicle"}' });
+      add("broken-spec", { spec: "not json" });
+      add("other-surface", { surface: "codex.extract" });
+      add("other-project", { project: "q" });
+      add("not-event", { entityKind: "codex_entry" });
+      add("compensation", { applicationKind: "compensation" });
+      return db.prepare(sql).all(projectId) as Record<string, unknown>[];
+    } finally {
+      db.close();
+    }
+  }
+
+  it("AI の run だけを、取り消し済みの印つきで 3 列だけ読む", () => {
+    const rows = list("p").map((row) => Object.values(row));
+    expect(rows).toEqual([
+      ["applied", "01", 0],
+      ["redone", "02", 0],
+      ["undone", "03", 1],
+    ]);
+  });
+
+  it("別の作品の行は読まない", () => {
+    expect(list("q").map((row) => Object.values(row)[0])).toEqual([
+      "other-project",
+    ]);
   });
 });

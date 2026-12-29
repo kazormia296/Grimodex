@@ -36,6 +36,7 @@ vi.mock("@/features/project/projectStore", () => ({
 
 vi.mock("@/application/project/currentProjectAuthority", () => ({
   getCurrentProjectId: () => currentProjectIdRef.value,
+  subscribeCurrentProjectChange: () => () => false,
 }));
 
 vi.mock("@/lib/tauri", async (importOriginal) => ({

@@ -38,22 +38,32 @@ interface FtsSceneRow {
 async function semanticLinkedSceneIds(
   projectId: string,
   entryId: string,
-): Promise<string[]> {
+): Promise<{ sceneIds: string[]; excludedArchivedSceneIds: string[] }> {
   const rows = await db
-    .select({ sceneId: treeNodes.id, content: treeNodes.content })
+    .select({
+      sceneId: treeNodes.id,
+      content: treeNodes.content,
+      archivedAt: treeNodes.archivedAt,
+    })
     .from(treeNodes)
     .where(
       and(eq(treeNodes.projectId, projectId), eq(treeNodes.nodeType, "scene")),
     );
-  return rows
-    .filter(
-      (row) =>
-        // Older projection adapters may omit content. They remain project
-        // scoped by the query above; current schema always returns a string.
-        row.content === undefined ||
-        getCodexSemanticLinkEntryIds(row.content).includes(entryId),
-    )
-    .map((row) => row.sceneId);
+  const linkedRows = rows.filter(
+    (row) =>
+      // Older projection adapters may omit content. They remain project
+      // scoped by the query above; current schema always returns a string.
+      row.content === undefined ||
+      getCodexSemanticLinkEntryIds(row.content).includes(entryId),
+  );
+  return {
+    sceneIds: linkedRows
+      .filter((row) => row.archivedAt == null)
+      .map((row) => row.sceneId),
+    excludedArchivedSceneIds: linkedRows
+      .filter((row) => row.archivedAt != null)
+      .map((row) => row.sceneId),
+  };
 }
 
 /**
@@ -65,20 +75,37 @@ async function sparseSceneSearch(
   projectId: string,
   terms: string[],
   limit: number,
-): Promise<string[]> {
+): Promise<{ sceneIds: string[]; excludedArchivedSceneIds: string[] }> {
   const query = terms
     .map((t) => t.trim())
     .filter((t) => t !== "")
     .join(" ");
-  if (query === "") return [];
-  const rows = await invoke<FtsSceneRow[]>("fts_search", {
-    projectId,
-    query,
-    scope: "scenes",
-    limit,
-  }).catch(() => [] as FtsSceneRow[]);
-  return rows.filter((r) => r.sourceType === "scene").map((r) => r.id);
+  if (query === "") return { sceneIds: [], excludedArchivedSceneIds: [] };
+  const [allRows, liveRows] = await Promise.all(
+    (["scenes", "scenes_live"] as const).map((scope) =>
+      invoke<FtsSceneRow[]>("fts_search", {
+        projectId,
+        query,
+        scope,
+        limit,
+      }).catch(() => [] as FtsSceneRow[]),
+    ),
+  );
+  const sceneIds = liveRows
+    .filter((row) => row.sourceType === "scene")
+    .map((row) => row.id);
+  const liveIds = new Set(sceneIds);
+  return {
+    sceneIds,
+    excludedArchivedSceneIds: allRows
+      .filter((row) => row.sourceType === "scene" && !liveIds.has(row.id))
+      .map((row) => row.id),
+  };
 }
+
+export type NarrowCandidateResult = SceneCandidate[] & {
+  excludedArchivedSceneIds?: string[];
+};
 
 export interface NarrowOptions {
   limit?: number;
@@ -97,11 +124,11 @@ export async function narrowCandidateScenes(
   queryText: string,
   mentionTerms: string[],
   opts: NarrowOptions = {},
-): Promise<SceneCandidate[]> {
+): Promise<NarrowCandidateResult> {
   const limit = opts.limit ?? DEFAULT_IMPACT_INFERRED_LIMIT;
   const denseFetch = opts.denseFetch ?? Math.max(limit * 2, 40);
 
-  const [denseHits, sparseIds, semanticSceneIds] = await Promise.all([
+  const [denseHits, sparseResult, semanticResult] = await Promise.all([
     queryText.trim() === ""
       ? Promise.resolve([])
       : semanticSearch({ projectId, query: queryText, limit: denseFetch }),
@@ -116,9 +143,16 @@ export async function narrowCandidateScenes(
     denseRanked.map((r) => [r.sceneId, r.bestScore]),
   );
 
-  return fuseSceneCandidates(
+  const candidates = fuseSceneCandidates(
     denseRanked.map((r) => r.sceneId),
-    sparseIds,
-    { limit, denseScoreById, semanticSceneIds },
-  );
+    sparseResult.sceneIds,
+    { limit, denseScoreById, semanticSceneIds: semanticResult.sceneIds },
+  ) as NarrowCandidateResult;
+  candidates.excludedArchivedSceneIds = [
+    ...new Set([
+      ...sparseResult.excludedArchivedSceneIds,
+      ...semanticResult.excludedArchivedSceneIds,
+    ]),
+  ];
+  return candidates;
 }

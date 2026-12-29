@@ -19,6 +19,7 @@ import {
   type NetworkGuard,
 } from "./mastra/agentModel.testSupport.js";
 import type { AgentWireArgs, AgentWireToolUse } from "./mastra/agentWire.js";
+import { approvalFixture, scaffold } from "./mastraApproval.testSupport.js";
 import { createMastraTurnOwner } from "./mastraTurnOwner.js";
 
 const ui = vi.hoisted(() => ({
@@ -161,6 +162,7 @@ function fixture(calls: Call[], options: FixtureOptions = {}) {
     sessionWorkMain: options.sessionPlan?.sessionWorkMain,
   } as unknown as NapiBackendLike;
   const owner = createMastraTurnOwner({
+    approval: approvalFixture().approval,
     open: true,
     backend,
     appVersion: "test",
@@ -204,6 +206,7 @@ function fixture(calls: Call[], options: FixtureOptions = {}) {
       turnId,
       projectId,
       chatSessionId: "chat",
+      projectLoaded: true,
       writerSessionId: "writer",
       currentSceneId: "scene",
       chatMessageId: "message",
@@ -573,7 +576,7 @@ it.each(["ask_user", "apply_ai_tree_plan"] as const)(
               { question: `Q${i}`, kind: "single", options: ["A", "B"] },
             ],
           }
-        : { kind: "scaffold", ops: [{ op: "create" }] },
+        : scaffold,
     }));
     const outputs = [1, 2].map((i) =>
       ask
@@ -625,7 +628,7 @@ it.each(["ask_user", "apply_ai_tree_plan"] as const)(
     const unregister = await registerMastraAgentTurnResponder(
       turnId,
       () => {},
-      {},
+      { getSessionId: () => "session-1" },
     );
     try {
       const loop = await h.run();

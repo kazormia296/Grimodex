@@ -23,10 +23,25 @@ type Bridge = NonNullable<Window["grimodex"]>;
 
 // 起動時の依存を増やさないよう、preload の bridge を直接読む。
 function bridge(): Bridge | undefined {
-  if (AGENT_APPROVAL_ENABLED && typeof window !== "undefined") {
+  if (typeof window !== "undefined") {
     return window.grimodex;
   }
   return undefined;
+}
+
+const notified = new Map<string, string>();
+
+function canRead(request: AgentApprovalGetRequest): boolean {
+  return (
+    AGENT_APPROVAL_ENABLED ||
+    ("interactionId" in request &&
+      notified.has(request.interactionId) &&
+      notified.get(request.interactionId) === request.projectId)
+  );
+}
+
+export function forgetAgentApproval(interactionId: string): void {
+  notified.delete(interactionId);
 }
 
 async function invokeApproval<Result>(
@@ -53,7 +68,7 @@ export async function beginAgentApproval(
 ): Promise<AgentApprovalBeginResult> {
   const unavailable = { kind: "refused", reason: "unavailable" } as const;
   const electron = bridge();
-  if (!electron) return unavailable;
+  if (!AGENT_APPROVAL_ENABLED || !electron) return unavailable;
   if (signal.aborted) return { kind: "aborted" };
 
   return new Promise((resolve, reject) => {
@@ -84,7 +99,7 @@ export async function answerAgentApproval(
   request: AgentApprovalAnswerRequest,
 ): Promise<AgentApprovalAnswerResult> {
   const electron = bridge();
-  if (!electron) return "unknown";
+  if (!electron || !canRead(request)) return "unknown";
   const result = await invokeApproval(
     electron,
     AGENT_APPROVAL_ANSWER_COMMAND,
@@ -101,11 +116,13 @@ export async function getAgentApproval(
   request: AgentApprovalGetRequest,
 ): Promise<AgentApprovalGetResult> {
   const electron = bridge();
-  if (!electron) return { kind: "unavailable" };
+  if (!electron || !canRead(request)) return { kind: "unavailable" };
   const result = await invokeApproval(
     electron,
     AGENT_APPROVAL_GET_COMMAND,
-    request,
+    "interactionId" in request && "conversationId" in request
+      ? { projectId: request.projectId, interactionId: request.interactionId }
+      : request,
     parseAgentApprovalGetResult,
   );
   // `unavailable` は main の通常の返答。呼び出しの失敗はそれと分ける。
@@ -117,9 +134,12 @@ export function onAgentApprovalChanged(
   handler: (event: AgentApprovalChangedEvent) => void,
 ): () => void {
   const electron = bridge();
-  if (!electron) return () => undefined;
+  if (!electron?.listen) return () => undefined;
   return electron.listen(AGENT_APPROVAL_CHANGED_EVENT, (payload) => {
     const event = parseAgentApprovalChangedEvent(payload);
-    if (event !== null) handler(event);
+    if (!event) return;
+    if (event.conversationId)
+      notified.set(event.interactionId, event.projectId);
+    if (canRead(event)) handler(event);
   });
 }

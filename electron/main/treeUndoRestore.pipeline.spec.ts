@@ -44,6 +44,7 @@ import { readReadInputs } from "../shared/readDomain/core/readInputsReader.js";
 import { createMainCodexVisibilityPorts } from "../shared/readDomain/core/codexMainContext.js";
 import { resolveCodexAiVisibility } from "../shared/readDomain/core/codexVisibility.js";
 import { createMainReadDb } from "./mastraRead/db.js";
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 
 const mocks = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
@@ -84,6 +85,7 @@ vi.mock("@/features/timelapse/recorder", async (importOriginal) => ({
 vi.mock("@/features/semantic-search/scheduler", () => ({
   scheduleChatIndex: vi.fn(),
   scheduleCodexIndex: vi.fn(),
+  scheduleEventIndex: vi.fn(),
 }));
 
 const ROOT = path.resolve(__dirname, "..", "..");
@@ -212,7 +214,33 @@ const treeTextFields = [
 type TreeTextUpdate = (typeof treeTextFields)[number][1];
 type BodyKey = { kind: "tree"; id: string; storage: "database" };
 
+interface EntryStore {
+  getState(): {
+    loadEntries(): Promise<void>;
+    remove(id: string): Promise<void>;
+  };
+}
+
 interface RendererModules {
+  sonner: {
+    toast: {
+      warning(message: string): string | number;
+      success(message: string): string | number;
+    };
+  };
+  "@/features/codex/codexStore": { useCodexStore: EntryStore };
+  "@/features/snippets/snippetStore": { useSnippetStore: EntryStore };
+  "@/features/external-mount/mountManager": {
+    removeExternalMount(rootId: string): Promise<void>;
+  };
+  "@/features/external-mount/externalRootStore": {
+    useExternalRootStore: {
+      setState(state: {
+        roots: Array<{ id: string; path: string; label: string }>;
+        missingRoots: Array<{ id: string; path: string; label: string }>;
+      }): void;
+    };
+  };
   "@/runtime/workspaceIdentity": {
     setCurrentWorkspaceIdentity: typeof setCurrentWorkspaceIdentity;
   };
@@ -220,6 +248,14 @@ interface RendererModules {
     publishCurrentProjectId: typeof publishCurrentProjectId;
   };
   "@/features/tree/api": TreeApiShape;
+  "@/features/settings/api": {
+    setProjectSetting(
+      projectId: string,
+      key: string,
+      value: string,
+    ): Promise<void>;
+    getProjectSetting(projectId: string, key: string): Promise<string | null>;
+  };
   "@/features/tree/deleteConfirmGate": {
     registerDeleteConfirmGate: (
       gate: (request: {
@@ -361,6 +397,16 @@ interface RendererModules {
     useTrashBinStore: { getState(): TrashStoreState };
     flushPendingTrashItemsStrict(): Promise<void>;
   };
+  "@/features/trash-bin/pickupHandlers": {
+    pickupAndDispatch(
+      item: TrashItemData,
+      target: { kind: "scenes-panel" | "codex-panel" },
+      point: { x: number; y: number },
+    ): Promise<
+      | { ok: true; newId: string; brokenLinks: string[] }
+      | { ok: false; reason: string }
+    >;
+  };
   "@/features/trash-bin/api": {
     listTrashItems(projectId: string): Promise<TrashItemData[]>;
     restoreStructuralTrashItem(
@@ -378,12 +424,46 @@ interface RendererModules {
   };
   "@/features/codex/api": {
     createCodexEntry(entry: CodexEntryFixture): Promise<unknown>;
+    updateCodexEntry(
+      projectId: string,
+      id: string,
+      data: { name: string },
+    ): Promise<unknown>;
     deleteCodexEntry(
       projectId: string,
       id: string,
     ): Promise<
       { deletedPhases?: DeletedCodexPhase[] | "unreadable" } | undefined
     >;
+  };
+  "@/features/foreshadow/foreshadowStore": {
+    useForeshadowStore: {
+      getState(): {
+        load(projectId: string): Promise<void>;
+        create(data: {
+          projectId: string;
+          title: string;
+        }): Promise<{ id: string }>;
+        update(
+          id: string,
+          patch: { title: string },
+          projectId: string,
+        ): Promise<void>;
+      };
+    };
+  };
+  "@/features/chronicle/api": {
+    updateEvent(
+      projectId: string,
+      id: string,
+      patch: { title: string },
+    ): Promise<unknown>;
+  };
+  "@/features/trash-bin/restoreLinks": {
+    registerRestoredLinkListsReloader(next: unknown): void;
+  };
+  "@/application/composition/restoredLinkListsComposition": {
+    reloadRestoredLinkLists: unknown;
   };
   "@/features/codex/codexStickyKeys": {
     codexStickyKeys(entryId: string): Promise<StickyDocumentKey[]>;
@@ -423,6 +503,12 @@ interface RendererModules {
   };
   "@/features/snippets/api": {
     createSnippet(snippet: SnippetFixture): Promise<unknown>;
+    incrementSnippetUsageCount(projectId: string, id: string): Promise<void>;
+    updateSnippet(
+      projectId: string,
+      id: string,
+      data: { title: string },
+    ): Promise<unknown>;
     deleteSnippet(projectId: string, id: string): Promise<void>;
   };
   "@/features/settings/settingsStore": {
@@ -537,6 +623,7 @@ interface Workspace {
   readBackend: Pick<NapiBackendLike, "dbExecute">;
   projectId: string;
   codexId: string;
+  dbPath: string;
   rows: <T = Record<string, unknown>>(
     sql: string,
     params?: unknown[],
@@ -597,6 +684,7 @@ function workspace(): Promise<Workspace> {
       },
       projectId: seeded.projectId,
       codexId,
+      dbPath: path.join(seeded.path, "grimodex.db"),
       rows,
     };
   })();
@@ -625,6 +713,159 @@ const withoutToken = (r: Record<string, unknown>): Record<string, unknown> => {
   delete copy.updated_at;
   return copy;
 };
+
+it("印への直接操作だけで章と場面の紐付けと登録を一緒に外す", async () => {
+  const w = await workspace();
+  const api = await treeApi();
+  const settings = await renderer("@/features/settings/api");
+  const projectId = w.projectId;
+  const folder = crypto.randomUUID();
+  const scene = crypto.randomUUID();
+  const roots = JSON.stringify([{ id: "A" }, { id: "AB" }]);
+  await settings.setProjectSetting(projectId, "external.roots", roots);
+  await api.createNode({
+    id: folder,
+    projectId,
+    nodeType: "folder",
+    sortOrder: "a0",
+    title: "A",
+    sourceUri: "external-root://A/.mount",
+  });
+  await api.createNode({
+    id: scene,
+    projectId,
+    nodeType: "scene",
+    parentId: folder,
+    sortOrder: "01.md",
+    title: "Scene",
+    sourceUri: "external-root://A/01.md",
+  });
+  const stickyApi = await renderer(
+    "@/features/editor/stickies/editorStickyApi",
+  );
+  const fileKey = { kind: "tree", id: scene, storage: "file" } as const;
+  const sticky = await stickyApi.createEditorSticky({
+    projectId,
+    documentKey: fileKey,
+    body: '{"type":"doc","content":[{"type":"paragraph"}]}',
+    paletteId: "post-it-playful",
+    colorSlot: 1,
+    inlineOffset: 20,
+    blockOffset: 30,
+    zIndex: 2,
+  });
+  const patch = { sourceUri: null, sourceMtime: null, archivedAt: null };
+  await expect(
+    api.updateNode(folder, { ...patch, title: "B" }),
+  ).rejects.toThrow();
+  const agent = await w.rig.route("tree_node_patch", {
+    payload: {
+      projectId,
+      nodeId: folder,
+      patch,
+      bumpVersion: false,
+      updatedAt: new Date().toISOString(),
+      requestId: crypto.randomUUID(),
+      sessionId: "t-session",
+      eventUid: crypto.randomUUID(),
+      origin: "ai-apply",
+      authorityRoute: "interactive-agent-command",
+      caller: "agent-tool",
+      controls: [],
+      originalTransactionId: null,
+      undoJournalId: null,
+    },
+  });
+  expect(agent.ok).toBe(false);
+  expect(await settings.getProjectSetting(projectId, "external.roots")).toBe(
+    roots,
+  );
+  await api.updateNode(folder, patch);
+  expect((await row(w, folder)).source_uri).toBeNull();
+  expect.soft(await row(w, scene)).toMatchObject({
+    parent_id: folder,
+    source_uri: null,
+    sort_order: "a0",
+  });
+  const dbKey = { ...fileKey, storage: "database" } as const;
+  expect
+    .soft(await stickyApi.listEditorStickies(projectId, fileKey))
+    .toEqual([]);
+  expect(await stickyApi.listEditorStickies(projectId, dbKey)).toEqual([
+    { ...sticky, documentKey: dbKey },
+  ]);
+  expect(await settings.getProjectSetting(projectId, "external.roots")).toBe(
+    '[{"id":"AB"}]',
+  );
+});
+
+it("印の章がない解除は、移した先の順のまま普通の場面にし、用意した章を残さない", async () => {
+  const w = await workspace();
+  const api = await treeApi();
+  const settings = await renderer("@/features/settings/api");
+  const mount = await renderer("@/features/external-mount/mountManager");
+  const { useExternalRootStore } = await renderer(
+    "@/features/external-mount/externalRootStore",
+  );
+  const projectId = w.projectId;
+  const root = { id: "moved", path: "/not-there", label: "原稿" };
+  await settings.setProjectSetting(
+    projectId,
+    "external.roots",
+    JSON.stringify([root]),
+  );
+  const [dest, before, scene, after] = Array.from({ length: 4 }, () =>
+    crypto.randomUUID(),
+  );
+  await api.createNode({
+    id: dest,
+    projectId,
+    nodeType: "folder",
+    sortOrder: "a5",
+    title: "移した先",
+  });
+  for (const [id, sortOrder, sourceUri] of [
+    [before, "a1", null],
+    [scene, "a2", "external-root://moved/01.md"],
+    [after, "a3", null],
+  ] as const) {
+    await api.createNode({
+      id: id!,
+      projectId,
+      nodeType: "scene",
+      parentId: dest,
+      sortOrder,
+      title: sortOrder,
+      sourceUri,
+    });
+  }
+  const count = async () =>
+    (
+      await w.rows("SELECT id FROM tree_nodes WHERE project_id = ?", [
+        projectId,
+      ])
+    ).length;
+  const rowsBefore = await count();
+  // ディスクに見つからない登録（監視の世代がない）の解除。
+  useExternalRootStore.setState({ roots: [root], missingRoots: [root] });
+
+  await mount.removeExternalMount(root.id);
+
+  expect(await count()).toBe(rowsBefore);
+  expect(await row(w, scene!)).toMatchObject({
+    parent_id: dest,
+    source_uri: null,
+    source_mtime: null,
+  });
+  const children = await w.rows<{ id: string }>(
+    "SELECT id FROM tree_nodes WHERE parent_id = ? ORDER BY sort_order",
+    [dest],
+  );
+  expect(children.map((child) => child.id)).toEqual([before, scene, after]);
+  expect(await settings.getProjectSetting(projectId, "external.roots")).toBe(
+    "[]",
+  );
+});
 
 describe("tree text history against the current Native row", () => {
   async function setup(initial: string | null = "A", sourceUri?: string) {
@@ -849,7 +1090,11 @@ async function undoLikeTheStore(
   w: Workspace,
   id: string,
   deleted: Deleted,
-  overrides: { restoreState?: Record<string, unknown> } = {},
+  overrides: {
+    restoreState?: Record<string, unknown>;
+    /** A key decided again, and the file link left off. */
+    unlinkedSortOrder?: string;
+  } = {},
 ): Promise<Record<string, unknown>> {
   const api = await treeApi();
   const b = deleted.before;
@@ -862,11 +1107,15 @@ async function undoLikeTheStore(
       nodeType: b.node_type,
       title: b.title,
       synopsis: (b.synopsis as string | null) ?? undefined,
-      sortOrder: b.sort_order,
+      sortOrder: overrides.unlinkedSortOrder ?? b.sort_order,
       status: (b.status as string | null) ?? undefined,
       content: snapshot.content,
-      ...(snapshot.sourceUri ? { sourceUri: snapshot.sourceUri } : {}),
-      ...(snapshot.sourceMtime ? { sourceMtime: snapshot.sourceMtime } : {}),
+      ...(snapshot.sourceUri && overrides.unlinkedSortOrder === undefined
+        ? { sourceUri: snapshot.sourceUri }
+        : {}),
+      ...(snapshot.sourceMtime && overrides.unlinkedSortOrder === undefined
+        ? { sourceMtime: snapshot.sourceMtime }
+        : {}),
     },
     {
       writeContext: api.historyWriteContext("undo", deleted.receipt),
@@ -959,6 +1208,18 @@ describe("DR-UND-1: the Undo of a delete restores the row (real router, real Nat
     expect(withoutToken(await row(w, "undo-note-1"))).toEqual(
       withoutToken(deleted.before),
     );
+  });
+
+  it("an Undo that leaves the file link off writes the key decided for it", async () => {
+    const w = await workspace();
+    await makeScene(w, "undo-scene-key");
+    const deleted = await deleteLikeTheStore(w, "undo-scene-key");
+    await undoLikeTheStore(w, "undo-scene-key", deleted, {
+      unlinkedSortOrder: "b0V",
+    });
+    const after = await row(w, "undo-scene-key");
+    expect(after).toMatchObject({ sort_order: "b0V", source_uri: null });
+    expect(after.story_time_order).toBe("b3");
   });
 
   it("(3) a Codex entry that vanished while the node was gone becomes NULL", async () => {
@@ -1366,6 +1627,32 @@ describe("DR-UND-1: the Undo of a delete restores the row (real router, real Nat
 // calls are made in the order the stores make them: read the stickies before the
 // delete, delete, capture to the Trash, restore from the Trash, then list the
 // stickies by the key the Editor of the restored item uses.
+async function aiView(w: Workspace, entryId: string, sceneId: string | null) {
+  const db = createCoreReadDb(
+    createMainReadDb({ backend: w.readBackend, identity: w.identity }),
+  );
+  const inputs = await readReadInputs(db, {
+    projectId: w.projectId,
+    currentSceneId: sceneId,
+  });
+  const result = await resolveCodexAiVisibility(
+    createMainCodexVisibilityPorts({ db, inputs }),
+    {
+      projectId: w.projectId,
+      entryIds: [entryId],
+      sceneId,
+      withContent: true,
+    },
+  );
+  const text = result.texts.get(entryId);
+  return {
+    hidden: result.hidden.has(entryId),
+    summary: text?.summary ?? null,
+    content: text?.content ?? null,
+    mode: text?.mode ?? null,
+  };
+}
+
 describe("ゴミ箱から付箋と未配置ビートを復元する", () => {
   interface StickyShape {
     body: string;
@@ -1489,6 +1776,929 @@ describe("ゴミ箱から付箋と未配置ビートを復元する", () => {
     expect(await row(w, id)).toEqual({});
     return useGlobalHistoryStore.getState();
   }
+
+  async function deleteEntry(
+    w: Workspace,
+    table: "codex_entries" | "snippets",
+    id: string,
+    afterLoad?: () => Promise<void>,
+  ) {
+    const entries =
+      table === "snippets"
+        ? (await renderer("@/features/snippets/snippetStore")).useSnippetStore
+        : (await renderer("@/features/codex/codexStore")).useCodexStore;
+    const { useGlobalHistoryStore } = await renderer(
+      "@/store/globalHistoryStore",
+    );
+    await entries.getState().loadEntries();
+    await afterLoad?.();
+    useGlobalHistoryStore.getState().clear();
+    await entries.getState().remove(id);
+    expect(await w.rows(`SELECT id FROM ${table} WHERE id = ?`, [id])).toEqual(
+      [],
+    );
+    expect(useGlobalHistoryStore.getState().past).toHaveLength(1);
+    return useGlobalHistoryStore.getState();
+  }
+
+  async function seedFields(w: Workspace, prefix: string, body: string) {
+    const scene = `${prefix}-scene`;
+    const entry = `${prefix}-entry`;
+    const snippet = `${prefix}-snippet`;
+    const message = `${prefix}-message`;
+    const db = await openSqliteInChildProcess(w.dbPath);
+    try {
+      await db
+        .prepare("INSERT INTO chat_sessions (id, project_id) VALUES (?, ?)")
+        .run(prefix, w.projectId);
+      await db
+        .prepare(
+          `INSERT INTO chat_messages (id, session_id, role, content)
+                        VALUES (?, ?, 'assistant', '出典')`,
+        )
+        .run(message, prefix);
+      await db
+        .prepare(
+          `INSERT INTO tree_nodes
+        (id, project_id, node_type, title, content, intent, pov_character_id, location_id,
+         aliases, excluded_aliases, chronicle_start_time, chronicle_start_minute,
+         chronicle_start_granularity, chronicle_end_time, chronicle_end_minute,
+         chronicle_end_granularity, chronicle_precision)
+        VALUES (?, ?, 'scene', '場面', ?, '狙い', ?, ?, '["別称"]', '["除外"]',
+                100, 30, 'time', 101, 45, 'time', 'approx')`,
+        )
+        .run(scene, w.projectId, body, w.codexId, w.codexId);
+      await db
+        .prepare(
+          `INSERT INTO codex_entries
+        (id, project_id, type, name, content, context_mode, tags_cache, source_chat_message_id)
+        SELECT ?, project_id, type, '項目', ?, 'hidden', '[{"name":"タグ","color":null}]', ? FROM codex_entries WHERE id = ?`,
+        )
+        .run(entry, body, message, w.codexId);
+      await db
+        .prepare(
+          `INSERT INTO snippets
+        (id, project_id, title, content, tags_cache, content_source, scene_id, source_chat_message_id, usage_count)
+        VALUES (?, ?, '断片', ?, '["タグ"]', 'ai', ?, ?, 3)`,
+        )
+        .run(snippet, w.projectId, body, scene, message);
+    } finally {
+      await db.close();
+    }
+    return { scene, entry, snippet, message };
+  }
+
+  it.each([
+    ["codex_entries", "ゴミ箱"],
+    ["codex_entries", "取り消し"],
+    ["snippets", "ゴミ箱"],
+    ["snippets", "取り消し"],
+  ] as const)(
+    "%s の%sでタグ・Spotlight・会話の起点と関連行を復元する",
+    async (table, path) => {
+      const { w } = await prepare();
+      const prefix = `links-${table}-${path}`;
+      const codex = table === "codex_entries";
+      const { entry, snippet, scene } = await seedFields(w, prefix, "{}");
+      const id = codex ? entry : snippet;
+      const tagTable = codex ? "codex_entry_tags" : "snippet_entry_tags";
+      const owner = codex ? "entry_id" : "snippet_id";
+      const target = codex ? "codex_entry_id" : "snippet_id";
+      const anchor = codex ? "codex_anchor_id" : "snippet_anchor_id";
+      const db = await openSqliteInChildProcess(w.dbPath);
+      try {
+        await db
+          .prepare(`UPDATE ${table} SET tags_cache = NULL WHERE id = ?`)
+          .run(id);
+        await db
+          .prepare(
+            "INSERT INTO codex_tags (id, project_id, name) VALUES (?, ?, ?)",
+          )
+          .run(prefix, w.projectId, prefix);
+        await db
+          .prepare(`INSERT INTO ${tagTable} (${owner}, tag_id) VALUES (?, ?)`)
+          .run(id, prefix);
+        await db
+          .prepare(
+            `UPDATE chat_sessions SET ${anchor} = ?, title = '会話', updated_at = '固定' WHERE id = ?`,
+          )
+          .run(id, prefix);
+        await db
+          .prepare(
+            `INSERT INTO chat_session_pinned_codex (id, session_id, ${target}, with_children, pin_source) VALUES (?, ?, ?, ?, ?)`,
+          )
+          .run(
+            prefix,
+            prefix,
+            id,
+            codex ? 1 : 0,
+            codex ? "manual" : "chat_mention",
+          );
+        if (codex) {
+          await db
+            .prepare(
+              "INSERT INTO scene_codex_pins (scene_id, entry_id, created_at) VALUES (?, ?, '保存時刻')",
+            )
+            .run(scene, entry);
+          await db
+            .prepare(
+              "INSERT INTO codex_quick_pins (entry_id, created_at) VALUES (?, '保存時刻')",
+            )
+            .run(entry);
+          await db
+            .prepare(
+              "INSERT INTO codex_dismissed_relations (entry_id, dismissed_id) VALUES (?, ?), (?, ?)",
+            )
+            .run(entry, w.codexId, w.codexId, entry);
+          await db
+            .prepare(
+              "INSERT INTO events (id, project_id, title) VALUES (?, ?, '出来事')",
+            )
+            .run(prefix, w.projectId);
+          await db
+            .prepare(
+              "INSERT INTO event_participants (event_id, codex_entry_id, role) VALUES (?, ?, '同行')",
+            )
+            .run(prefix, entry);
+          await db
+            .prepare(
+              "INSERT INTO foreshadows (id, project_id, title, created_at, updated_at) VALUES (?, ?, '伏線', 1, 1)",
+            )
+            .run(prefix, w.projectId);
+          await db
+            .prepare(
+              "INSERT INTO foreshadow_codex_links (foreshadow_id, codex_entry_id) VALUES (?, ?)",
+            )
+            .run(prefix, entry);
+          await db
+            .prepare(
+              `INSERT INTO codex_detail_definitions (id, project_id, type_slug, name)
+          SELECT ?, project_id, type, ? FROM codex_entries WHERE id = ?`,
+            )
+            .run(prefix, prefix, entry);
+          await db
+            .prepare(
+              "INSERT INTO codex_detail_values (id, entry_id, definition_id, value) VALUES (?, ?, ?, '値')",
+            )
+            .run(prefix, entry, prefix);
+          await db
+            .prepare(
+              "INSERT INTO codex_relations (id, project_id, from_codex_id, to_codex_id, label) VALUES (?, ?, ?, ?, '師匠')",
+            )
+            .run(prefix, w.projectId, entry, w.codexId);
+        }
+        const check = async (restored: string) => {
+          const cache = await db
+            .prepare(`SELECT tags_cache FROM ${table} WHERE id = ?`)
+            .get(restored);
+          expect(JSON.parse(String(cache?.tags_cache))).toEqual([
+            { name: prefix, color: null },
+          ]);
+          expect(
+            await db
+              .prepare(`SELECT tag_id FROM ${tagTable} WHERE ${owner} = ?`)
+              .all(restored),
+          ).toEqual([{ tag_id: prefix }]);
+          expect(
+            await db
+              .prepare(
+                `SELECT ${anchor} AS owner, title, updated_at FROM chat_sessions WHERE id = ?`,
+              )
+              .get(prefix),
+          ).toEqual({ owner: restored, title: "会話", updated_at: "固定" });
+          expect(
+            await db
+              .prepare(
+                `SELECT session_id, with_children, pin_source FROM chat_session_pinned_codex WHERE ${target} = ?`,
+              )
+              .all(restored),
+          ).toEqual([
+            {
+              session_id: prefix,
+              with_children: codex ? 1 : 0,
+              pin_source: codex ? "manual" : "chat_mention",
+            },
+          ]);
+          if (!codex) return;
+          expect(await aiView(w, restored, scene)).toMatchObject({
+            hidden: true,
+            content: null,
+          });
+          expect(
+            await db
+              .prepare(
+                "SELECT scene_id, created_at FROM scene_codex_pins WHERE entry_id = ?",
+              )
+              .all(restored),
+          ).toEqual([{ scene_id: scene, created_at: "保存時刻" }]);
+          expect(
+            await db
+              .prepare(
+                "SELECT scene_id, role FROM scene_codex_mentions WHERE source = 'relation' AND codex_entry_id = ?",
+              )
+              .all(restored),
+          ).toEqual([{ scene_id: scene, role: "mentioned" }]);
+          expect(
+            await db
+              .prepare(
+                "SELECT created_at FROM codex_quick_pins WHERE entry_id = ?",
+              )
+              .all(restored),
+          ).toEqual([{ created_at: "保存時刻" }]);
+          expect(
+            await db
+              .prepare(
+                "SELECT entry_id, dismissed_id FROM codex_dismissed_relations WHERE entry_id = ? OR dismissed_id = ?",
+              )
+              .all(restored, restored),
+          ).toEqual(
+            expect.arrayContaining([
+              { entry_id: restored, dismissed_id: w.codexId },
+              { entry_id: w.codexId, dismissed_id: restored },
+            ]),
+          );
+          expect(
+            await db
+              .prepare(
+                "SELECT event_id, role FROM event_participants WHERE codex_entry_id = ?",
+              )
+              .all(restored),
+          ).toEqual([{ event_id: prefix, role: "同行" }]);
+          expect(
+            await db
+              .prepare(
+                "SELECT foreshadow_id FROM foreshadow_codex_links WHERE codex_entry_id = ?",
+              )
+              .all(restored),
+          ).toEqual([{ foreshadow_id: prefix }]);
+          expect(
+            await db
+              .prepare(
+                "SELECT definition_id, value FROM codex_detail_values WHERE entry_id = ?",
+              )
+              .all(restored),
+          ).toEqual([{ definition_id: prefix, value: "値" }]);
+          expect(
+            await db
+              .prepare(
+                "SELECT to_codex_id, label FROM codex_relations WHERE from_codex_id = ?",
+              )
+              .all(restored),
+          ).toEqual([{ to_codex_id: w.codexId, label: "師匠" }]);
+        };
+        const history = await deleteEntry(w, table, id);
+        let restored = id;
+        if (path === "ゴミ箱") {
+          const result = await restoreFromTrash(w.projectId, id);
+          expect(result.brokenLinks).toEqual([]);
+          restored = result.newId;
+        } else {
+          await history.undo();
+          await check(id);
+          await history.redo();
+          expect(
+            await db.prepare(`SELECT id FROM ${table} WHERE id = ?`).all(id),
+          ).toEqual([]);
+          expect(
+            await db
+              .prepare(`SELECT tag_id FROM ${tagTable} WHERE ${owner} = ?`)
+              .all(id),
+          ).toEqual([]);
+          await history.undo();
+        }
+        await check(restored);
+        if (codex) {
+          const api = await renderer("@/features/codex/api");
+          await api.updateCodexEntry(w.projectId, restored, { name: "変更後" });
+          await api.deleteCodexEntry(w.projectId, restored);
+        } else {
+          const api = await renderer("@/features/snippets/api");
+          await api.updateSnippet(w.projectId, restored, { title: "変更後" });
+          await api.deleteSnippet(w.projectId, restored);
+        }
+        expect(
+          await db
+            .prepare(`SELECT id FROM ${table} WHERE id = ?`)
+            .all(restored),
+        ).toEqual([]);
+      } finally {
+        await db.close();
+      }
+    },
+  );
+
+  it.each(["ゴミ箱", "取り消し"])(
+    "章の%sで空の場面ごとに開示の欄を復元し、権限の記録を維持する",
+    async (path) => {
+      const { w } = await prepare();
+      const chapter = `reveal-${path}`;
+      const scenes = [`${chapter}-a`, `${chapter}-b`];
+      const events = scenes.map((id) => `${id}-event`);
+      const api = await treeApi();
+      await api.createNode({
+        id: chapter,
+        projectId: w.projectId,
+        nodeType: "folder",
+        title: chapter,
+        sortOrder: "f1",
+      });
+      const db = await openSqliteInChildProcess(w.dbPath);
+      try {
+        for (const [i, id] of scenes.entries()) {
+          await api.createNode({
+            id,
+            projectId: w.projectId,
+            nodeType: "scene",
+            parentId: chapter,
+            title: id,
+            content: "{}",
+            sortOrder: `f${i}`,
+          });
+          await db
+            .prepare(
+              "INSERT INTO events (id, project_id, title, reveal_scene_id, author_reveal_scene_id) VALUES (?, ?, '出来事', ?, ?)",
+            )
+            .run(events[i], w.projectId, id, id);
+        }
+        await db
+          .prepare(
+            `INSERT INTO narrative_field_authority (project_id, entity_kind, entity_id, field_path, owner_kind, updated_at)
+        VALUES (?, 'chronicle-event', ?, '/title', 'human', '固定')`,
+          )
+          .run(w.projectId, events[0]);
+        const authority = () =>
+          db
+            .prepare(
+              "SELECT * FROM narrative_field_authority WHERE entity_id IN (?, ?) ORDER BY entity_id, field_path",
+            )
+            .all(...events);
+        const reveals = () =>
+          db
+            .prepare(
+              "SELECT reveal_scene_id, author_reveal_scene_id FROM events WHERE id IN (?, ?) ORDER BY id",
+            )
+            .all(...events);
+        const before = await authority();
+        const original = await reveals();
+        const history = await deleteInTree(w, chapter, true);
+        const blank = scenes.map(() => ({
+          reveal_scene_id: null,
+          author_reveal_scene_id: null,
+        }));
+        expect(await reveals()).toEqual(blank);
+        if (path === "ゴミ箱") {
+          const restored = [];
+          for (const id of scenes) {
+            const result = await restoreFromTrash(w.projectId, id);
+            // 開示は控えから復元し、控えない紐づけは無い。章が無いことだけを知らせる。
+            expect(result.brokenLinks).toEqual(["folder"]);
+            restored.push({
+              reveal_scene_id: result.newId,
+              author_reveal_scene_id: result.newId,
+            });
+          }
+          expect(await reveals()).toEqual(restored);
+        } else {
+          await history.undo();
+          expect(await reveals()).toEqual(original);
+          await history.redo();
+          expect(await reveals()).toEqual(blank);
+          await history.undo();
+          expect(await reveals()).toEqual(original);
+        }
+        expect(await authority()).toEqual(before);
+      } finally {
+        await db.close();
+      }
+    },
+  );
+
+  it("断片の取り消しが失敗した時は保留中の記録を使い、本文の出所の印を復元する", async () => {
+    const { w } = await prepare();
+    const body = JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            {
+              type: "text",
+              text: "文章",
+              marks: [{ type: "authorship", attrs: { source: "ai" } }],
+            },
+          ],
+        },
+      ],
+    });
+    const { snippet } = await seedFields(w, "retry-links", body);
+    const db = await openSqliteInChildProcess(w.dbPath);
+    try {
+      await db.exec(
+        `CREATE TRIGGER test_undo BEFORE INSERT ON snippets WHEN NEW.id = 'retry-links-snippet' BEGIN SELECT RAISE(ABORT, 'test'); END`,
+      );
+      const history = await deleteEntry(w, "snippets", snippet);
+      await expect(history.undo()).rejects.toThrow();
+      expect(
+        await db.prepare("SELECT id FROM snippets WHERE id = ?").all(snippet),
+      ).toEqual([]);
+      const result = await restoreFromTrash(w.projectId, snippet);
+      expect(result.brokenLinks).toEqual([]);
+      expect(
+        await db
+          .prepare("SELECT content FROM snippets WHERE id = ?")
+          .get(result.newId),
+      ).toEqual({ content: body });
+    } finally {
+      await db.exec("DROP TRIGGER IF EXISTS test_undo");
+      await db.close();
+    }
+  });
+
+  it("場面の削除を取り消すと本文・狙い・作中日付・別名・視点人物・場所が一致する", async () => {
+    const { w } = await prepare();
+    const { scene } = await seedFields(w, "history-tree", doc("場面本文"));
+    // 場面を、同じ親の最後の鍵の後ろ（重ならない鍵）に置く。seed の行と鍵が重なると、
+    //  取り消しで鍵が振り直され、この試験の前提（取り消し後も同じ行）が崩れる。
+    const keyed = await openSqliteInChildProcess(w.dbPath);
+    const last = (await keyed.prepare("SELECT MAX(sort_order) AS k FROM tree_nodes WHERE project_id = ? AND parent_id IS NULL AND id <> ?").get(w.projectId, scene)) as { k: string | null } | undefined;
+    await keyed.prepare("UPDATE tree_nodes SET sort_order = ? WHERE id = ?").run(`${last?.k ?? "a0"}V`, scene);
+    await keyed.close();
+    const before = withoutToken(await row(w, scene));
+    const history = await deleteInTree(w, scene);
+    await history.undo();
+    expect(withoutToken(await row(w, scene))).toEqual(before);
+  });
+
+  it("断片の削除を取り消すと本文・タグの控え・場面・出典が一致する", async () => {
+    const { w } = await prepare();
+    const { snippet } = await seedFields(w, "history-snippet", doc("断片本文"));
+    const read = () =>
+      w.rows(
+        `SELECT id, project_id, title, content, tags_cache, content_source,
+      scene_id, source_chat_message_id FROM snippets WHERE id = ?`,
+        [snippet],
+      );
+    const before = await read();
+    const history = await deleteEntry(w, "snippets", snippet);
+    await history.undo();
+    expect(await read()).toEqual(before);
+  });
+
+  it("項目の削除を取り消すと本体・詳細値・双方向の関係・段階・タグ・子の親が一致する", async () => {
+    const { w } = await prepare();
+    const { entry, scene } = await seedFields(
+      w,
+      "history-codex",
+      doc("項目本文"),
+    );
+    const db = await openSqliteInChildProcess(w.dbPath);
+    try {
+      await db
+        .prepare(
+          `UPDATE codex_entries SET aliases = '["別名"]', excluded_aliases = '["除外"]',
+        readings = '{"項目":"こうもく"}', summary = '概要', icon = 'star', notes = '覚書',
+        children_budget = 'generous' WHERE id = ?`,
+        )
+        .run(entry);
+      await db
+        .prepare(
+          `INSERT INTO codex_entries (id, project_id, parent_id, type, name)
+        SELECT 'history-child', project_id, id, type, '子' FROM codex_entries WHERE id = ?`,
+        )
+        .run(entry);
+      await db
+        .prepare(
+          `INSERT INTO codex_detail_definitions (id, project_id, type_slug, name)
+        SELECT 'history-def', project_id, type, '詳細' FROM codex_entries WHERE id = ?`,
+        )
+        .run(entry);
+      await db
+        .prepare(
+          `INSERT INTO codex_detail_values (id, entry_id, definition_id, value)
+        VALUES ('history-value', ?, 'history-def', '値')`,
+        )
+        .run(entry);
+      await db
+        .prepare(
+          `INSERT INTO codex_relations (id, project_id, from_codex_id, to_codex_id, label)
+        VALUES ('history-from', ?, ?, ?, '師匠'), ('history-to', ?, ?, ?, '弟子')`,
+        )
+        .run(w.projectId, entry, w.codexId, w.projectId, w.codexId, entry);
+      await db
+        .prepare(
+          `INSERT INTO codex_entry_phases
+        (id, entry_id, anchor_node_id, label, summary_override, context_mode_override)
+        VALUES ('history-phase', ?, ?, '後半', '成長後', 'hidden')`,
+        )
+        .run(entry, scene);
+      await db
+        .prepare(
+          `INSERT INTO codex_tags (id, project_id, name) VALUES ('history-tag', ?, 'タグ')`,
+        )
+        .run(w.projectId);
+      await db
+        .prepare(
+          `INSERT INTO codex_entry_tags (entry_id, tag_id) VALUES (?, 'history-tag')`,
+        )
+        .run(entry);
+    } finally {
+      await db.close();
+    }
+    const read = () =>
+      Promise.all([
+        w.rows(
+          `SELECT id, project_id, parent_id, type, name, aliases, excluded_aliases, readings,
+        summary, content, icon, tags_cache, context_mode, children_budget, source_chat_message_id, notes
+        FROM codex_entries WHERE id = ?`,
+          [entry],
+        ),
+        w.rows(
+          "SELECT id, definition_id, value FROM codex_detail_values WHERE entry_id = ?",
+          [entry],
+        ),
+        w.rows(
+          `SELECT id, from_codex_id, to_codex_id, label FROM codex_relations
+        WHERE from_codex_id = ? OR to_codex_id = ? ORDER BY id`,
+          [entry, entry],
+        ),
+        w.rows(
+          `SELECT id, anchor_node_id, label, summary_override, context_mode_override
+        FROM codex_entry_phases WHERE entry_id = ?`,
+          [entry],
+        ),
+        w.rows("SELECT tag_id FROM codex_entry_tags WHERE entry_id = ?", [
+          entry,
+        ]),
+        w.rows("SELECT id FROM codex_entries WHERE parent_id = ?", [entry]),
+      ]);
+    const before = await read();
+    expect(before.map((rows) => rows.length)).toEqual([1, 1, 2, 1, 1, 1]);
+    const history = await deleteEntry(w, "codex_entries", entry);
+    await history.undo();
+    expect(await read()).toEqual(before);
+  });
+
+  it("本文が空の場面を狙い・作中日付・別名・視点人物・場所付きで復元し、編集と削除を行う", async () => {
+    const { w } = await prepare();
+    const { scene } = await seedFields(w, "trash-tree", "{}");
+    await deleteInTree(w, scene);
+    const { newId, brokenLinks } = await restoreFromTrash(w.projectId, scene);
+    expect(await row(w, newId)).toMatchObject({
+      intent: "狙い",
+      aliases: '["別称"]',
+      excluded_aliases: '["除外"]',
+      chronicle_start_time: 100,
+      chronicle_start_minute: 30,
+      chronicle_start_granularity: "time",
+      chronicle_end_time: 101,
+      chronicle_end_minute: 45,
+      chronicle_end_granularity: "time",
+      chronicle_precision: "approx",
+      pov_character_id: w.codexId,
+      location_id: w.codexId,
+    });
+    expect(brokenLinks).toEqual([]);
+    const api = await treeApi();
+    await api.updateNode(newId, { title: "変更後" });
+    expect((await row(w, newId)).title).toBe("変更後");
+    await api.deleteNode(newId, w.projectId);
+    expect(await row(w, newId)).toEqual({});
+  });
+
+  it("本文が空の項目をタグ・出典・表示設定付きで復元し、編集と削除を行う", async () => {
+    const { w } = await prepare();
+    const { entry, message } = await seedFields(w, "trash-codex", "{}");
+    await deleteEntry(w, "codex_entries", entry);
+    const { newId, brokenLinks } = await restoreFromTrash(w.projectId, entry);
+    const read = () =>
+      w.rows(
+        "SELECT name, context_mode, tags_cache, source_chat_message_id FROM codex_entries WHERE id = ?",
+        [newId],
+      );
+    expect(await read()).toEqual([
+      {
+        name: "項目",
+        context_mode: "hidden",
+        tags_cache: '[{"name":"タグ","color":null}]',
+        source_chat_message_id: message,
+      },
+    ]);
+    expect(brokenLinks).toEqual([]);
+    const api = await renderer("@/features/codex/api");
+    await api.updateCodexEntry(w.projectId, newId, { name: "変更後" });
+    expect((await read())[0].name).toBe("変更後");
+    await api.deleteCodexEntry(w.projectId, newId);
+    expect(await read()).toEqual([]);
+  });
+
+  it("本文が空の断片をタグ・削除時点の利用回数・出典付きで復元し、編集と削除を行う", async () => {
+    const { w } = await prepare();
+    const { snippet, message } = await seedFields(
+      w,
+      "trash-snippet",
+      '{"type":"doc","content":[]}',
+    );
+    const api = await renderer("@/features/snippets/api");
+    await deleteEntry(w, "snippets", snippet, () =>
+      api.incrementSnippetUsageCount(w.projectId, snippet),
+    );
+    const { newId, brokenLinks } = await restoreFromTrash(w.projectId, snippet);
+    const read = () =>
+      w.rows(
+        "SELECT title, tags_cache, usage_count, source_chat_message_id FROM snippets WHERE id = ?",
+        [newId],
+      );
+    expect(await read()).toEqual([
+      {
+        title: "断片",
+        tags_cache: '["タグ"]',
+        usage_count: 4,
+        source_chat_message_id: message,
+      },
+    ]);
+    expect(brokenLinks).toEqual([]);
+    await api.updateSnippet(w.projectId, newId, { title: "変更後" });
+    expect((await read())[0].title).toBe("変更後");
+    await api.deleteSnippet(w.projectId, newId);
+    expect(await read()).toEqual([]);
+  });
+
+  it("既定値だけの空の場面は記録しない", async () => {
+    const { w, store, trash } = await prepare();
+    const id = "trash-empty-scene";
+    await sceneWithBeats(w, id, "[]");
+    await deleteInTree(w, id);
+    await store.flushPendingTrashItemsStrict();
+    expect(
+      (await trash.listTrashItems(w.projectId)).some(
+        ({ payload }) => "originalId" in payload && payload.originalId === id,
+      ),
+    ).toBe(false);
+  });
+
+  it("行を読めなかった空の場面も記録し、復元時に作中日付と別名を知らせる", async () => {
+    const { w } = await prepare();
+    const id = "trash-unreadable-scene";
+    await sceneWithBeats(w, id, "[]");
+    const read = vi.spyOn(await treeApi(), "loadTreeNodeRestoreSnapshot");
+    try {
+      read.mockRejectedValueOnce(new Error("read"));
+      await deleteInTree(w, id);
+    } finally {
+      read.mockRestore();
+    }
+    const { newId, brokenLinks } = await restoreFromTrash(w.projectId, id);
+    expect(brokenLinks).toEqual(["chronicle", "aliases"]);
+    expect(await row(w, newId)).toMatchObject({
+      chronicle_start_time: null,
+      aliases: "[]",
+      excluded_aliases: "[]",
+    });
+  });
+
+  it("やり直しで行を読めなかった場面は前回の狙いを復元して作中日付と別名を知らせる", async () => {
+    const { w } = await prepare();
+    const { scene } = await seedFields(w, "trash-redo-read", "{}");
+    const history = await deleteInTree(w, scene);
+    await history.undo();
+    expect((await row(w, scene)).intent).toBe("狙い");
+    const read = vi.spyOn(await treeApi(), "loadTreeNodeRestoreSnapshot");
+    try {
+      read.mockResolvedValueOnce(null);
+      await history.redo();
+    } finally {
+      read.mockRestore();
+    }
+    expect(await row(w, scene)).toEqual({});
+    const { newId, brokenLinks } = await restoreFromTrash(w.projectId, scene);
+    expect(brokenLinks).toEqual(["chronicle", "aliases"]);
+    expect(await row(w, newId)).toMatchObject({
+      intent: "狙い",
+      chronicle_start_time: null,
+      aliases: "[]",
+      excluded_aliases: "[]",
+    });
+  });
+
+  it("旧形式の作中日付だけの場面を既定値で復元して知らせる", async () => {
+    const { w } = await prepare();
+    const id = "trash-legacy-date";
+    const db = await openSqliteInChildProcess(w.dbPath);
+    try {
+      await db
+        .prepare(
+          `INSERT INTO tree_nodes (id, project_id, node_type, chronicle_start_time, chronicle_start_granularity)
+        VALUES (?, ?, 'scene', 10, 'legacy')`,
+        )
+        .run(id, w.projectId);
+    } finally {
+      await db.close();
+    }
+    await deleteInTree(w, id);
+    const { newId, brokenLinks } = await restoreFromTrash(w.projectId, id);
+    expect(brokenLinks).toEqual(["chronicle"]);
+    expect(await row(w, newId)).toMatchObject({
+      chronicle_start_time: null,
+      chronicle_start_granularity: "none",
+    });
+  });
+
+  it("場面パネルへの復元で、紐づけの控えが無い記録は一度だけ知らせる", async () => {
+    const { w, store, trash } = await prepare();
+    const id = "trash-drop";
+    await sceneWithBeats(w, id, beats);
+    await deleteInTree(w, id);
+    await store.flushPendingTrashItemsStrict();
+    // 控えを持たない記録の形にする。
+    const db = await openSqliteInChildProcess(w.dbPath);
+    try {
+      await db
+        .prepare("DELETE FROM trash_link_snapshots WHERE original_id = ?")
+        .run(id);
+    } finally {
+      await db.close();
+    }
+    const item = (await trash.listTrashItems(w.projectId)).find(
+      ({ payload }) => "originalId" in payload && payload.originalId === id,
+    )!;
+    const { pickupAndDispatch } = await renderer(
+      "@/features/trash-bin/pickupHandlers",
+    );
+    const { toast } = await renderer("sonner");
+    const warning = vi.spyOn(toast, "warning").mockReturnValue(1);
+    const success = vi.spyOn(toast, "success").mockReturnValue(2);
+    try {
+      const result = await pickupAndDispatch(
+        item,
+        { kind: "scenes-panel" },
+        { x: 0, y: 0 },
+      );
+      if (!result.ok) throw new Error(result.reason);
+      expect(warning.mock.calls).toEqual([
+        ["この記録は紐づけを保存していないため、紐づけは戻りません"],
+      ]);
+      expect(success).toHaveBeenCalledExactlyOnceWith("復元しました");
+      expect(success).toHaveBeenCalledBefore(warning);
+      expect((await row(w, result.newId)).unplaced_beats_doc).toBe(beats);
+    } finally {
+      warning.mockRestore();
+      success.mockRestore();
+    }
+  });
+
+  it.each([
+    ["foreshadows", "ゴミ箱", "戻す"],
+    ["foreshadows", "取り消し", "戻す"],
+    ["foreshadows", "ゴミ箱", "戻さない"],
+    ["foreshadows", "取り消し", "戻さない"],
+    ["events", "ゴミ箱", "戻す"],
+    ["events", "取り消し", "戻す"],
+  ] as const)(
+    "復元より前の%sの編集を履歴で戻せる（%s、紐づけを%s）",
+    async (table, path, links) => {
+      const { w, store, trash } = await prepare();
+      const prefix = `history-${table}-${path}-${links}`;
+      const entry = `${prefix}-entry`;
+      const foreshadow = table === "foreshadows";
+      const { createCodexEntry } = await renderer("@/features/codex/api");
+      await createCodexEntry({
+        id: entry,
+        projectId: w.projectId,
+        type: "character",
+        name: entry,
+        summary: "",
+        content: "{}",
+        contextMode: "mentioned",
+        childrenBudget: "none",
+      });
+      const { useCodexStore } = await renderer("@/features/codex/codexStore");
+      const { useForeshadowStore } = await renderer(
+        "@/features/foreshadow/foreshadowStore",
+      );
+      const { useGlobalHistoryStore } = await renderer(
+        "@/store/globalHistoryStore",
+      );
+      const { registerRestoredLinkListsReloader } = await renderer(
+        "@/features/trash-bin/restoreLinks",
+      );
+      const { reloadRestoredLinkLists } = await renderer(
+        "@/application/composition/restoredLinkListsComposition",
+      );
+      registerRestoredLinkListsReloader(reloadRestoredLinkLists);
+      const history = useGlobalHistoryStore.getState;
+      const db = await openSqliteInChildProcess(w.dbPath);
+      const { toast } = await renderer("sonner");
+      const warning = vi.spyOn(toast, "warning").mockReturnValue(1);
+      try {
+        let target = prefix;
+        if (foreshadow) {
+          await useForeshadowStore.getState().load(w.projectId);
+          target = (
+            await useForeshadowStore
+              .getState()
+              .create({ projectId: w.projectId, title: "変更前" })
+          ).id;
+          await db
+            .prepare(
+              "INSERT INTO foreshadow_codex_links (foreshadow_id, codex_entry_id) VALUES (?, ?)",
+            )
+            .run(target, entry);
+        } else {
+          await db
+            .prepare(
+              "INSERT INTO events (id, project_id, title) VALUES (?, ?, '変更前')",
+            )
+            .run(target, w.projectId);
+          await db
+            .prepare(
+              "INSERT INTO event_participants (event_id, codex_entry_id) VALUES (?, ?)",
+            )
+            .run(target, entry);
+        }
+        const current = () =>
+          db
+            .prepare(`SELECT title, version FROM ${table} WHERE id = ?`)
+            .get(target);
+        const edit = async () => {
+          if (foreshadow) {
+            await useForeshadowStore
+              .getState()
+              .update(target, { title: "変更後" }, w.projectId);
+          } else {
+            const { updateEvent } = await renderer("@/features/chronicle/api");
+            await updateEvent(target, w.projectId, { title: "変更後" });
+          }
+          expect((await current())?.title).toBe("変更後");
+        };
+        // 紐づけの復元は、出来事の版を進めて履歴を付け替え、伏線の版は変えない。
+        const restoredVersion = async (edited: unknown) => {
+          if (links !== "戻す") return;
+          const version = (await current())?.version;
+          if (foreshadow) expect(version).toBe(edited);
+          else expect(version).toBeGreaterThan(Number(edited));
+        };
+        const remove = async () => {
+          await useCodexStore.getState().loadEntries();
+          await useCodexStore.getState().remove(entry);
+          if (links === "戻さない") {
+            await db
+              .prepare("DELETE FROM trash_link_snapshots WHERE original_id = ?")
+              .run(entry);
+          }
+        };
+
+        history().clear();
+        let restored = entry;
+        if (path === "取り消し") {
+          await edit();
+          await remove();
+          const edited = await current();
+          await history().undo();
+          await restoredVersion(edited?.version);
+        } else {
+          await remove();
+          await edit();
+          const edited = await current();
+          await store.flushPendingTrashItemsStrict();
+          const item = (await trash.listTrashItems(w.projectId)).find(
+            ({ payload }) =>
+              "originalId" in payload && payload.originalId === entry,
+          )!;
+          const { pickupAndDispatch } = await renderer(
+            "@/features/trash-bin/pickupHandlers",
+          );
+          const result = await pickupAndDispatch(
+            item,
+            { kind: "codex-panel" },
+            { x: 0, y: 0 },
+          );
+          if (!result.ok) throw new Error(result.reason);
+          restored = result.newId;
+          await restoredVersion(edited?.version);
+        }
+        const linked = () =>
+          db
+            .prepare(
+              foreshadow
+                ? "SELECT foreshadow_id FROM foreshadow_codex_links WHERE codex_entry_id = ?"
+                : "SELECT event_id FROM event_participants WHERE codex_entry_id = ?",
+            )
+            .all(restored);
+        expect(await linked()).toHaveLength(links === "戻す" ? 1 : 0);
+
+        await history().undo();
+        expect((await current())?.title).toBe("変更前");
+        await history().redo();
+        expect((await current())?.title).toBe("変更後");
+        await history().undo();
+        expect((await current())?.title).toBe("変更前");
+        expect(await linked()).toHaveLength(links === "戻す" ? 1 : 0);
+      } finally {
+        warning.mockRestore();
+        await db.close();
+      }
+    },
+  );
 
   it("場面の削除直後の取り消しで未配置ビートを復元する", async () => {
     const { w } = await prepare();
@@ -1848,40 +3058,6 @@ describe("Trash restore brings back the Codex phases (real Main + Native)", () =
     return row?.context_mode;
   }
 
-  /**
-   * What the AI is allowed to read of one entry at one scene, decided by the read core's own
-   * `resolveCodexAiVisibility` over the real database (the path Mastra and the main process use).
-   */
-  async function aiView(
-    w: Awaited<ReturnType<typeof workspace>>,
-    entryId: string,
-    sceneId: string | null,
-  ) {
-    const db = createCoreReadDb(
-      createMainReadDb({ backend: w.readBackend, identity: w.identity }),
-    );
-    const inputs = await readReadInputs(db, {
-      projectId: w.projectId,
-      currentSceneId: sceneId,
-    });
-    const result = await resolveCodexAiVisibility(
-      createMainCodexVisibilityPorts({ db, inputs }),
-      {
-        projectId: w.projectId,
-        entryIds: [entryId],
-        sceneId,
-        withContent: true,
-      },
-    );
-    const text = result.texts.get(entryId);
-    return {
-      hidden: result.hidden.has(entryId),
-      summary: text?.summary ?? null,
-      content: text?.content ?? null,
-      mode: text?.mode ?? null,
-    };
-  }
-
   it("削除の応答から段階の表示設定と値とアンカーを復元する", async () => {
     const { w, m, slug, entryOf } = await seed();
     const id = "trash-phase-entry";
@@ -1930,6 +3106,21 @@ describe("Trash restore brings back the Codex phases (real Main + Native)", () =
 
     const deleted = await m.codex.deleteCodexEntry(w.projectId, id);
     const phases = deleted?.deletedPhases;
+    if (!Array.isArray(phases)) throw new Error("段階の控えが必要です");
+    const db = await openSqliteInChildProcess(w.dbPath, { readOnly: true });
+    try {
+      const columns = await db
+        .prepare("PRAGMA table_info(codex_entry_phases)")
+        .all();
+      for (const { name } of columns) {
+        const field = String(name).replace(/_([a-z])/g, (_, c: string) =>
+          c.toUpperCase(),
+        );
+        for (const phase of phases) expect(phase).toHaveProperty(field);
+      }
+    } finally {
+      await db.close();
+    }
     expect(phases).toContainEqual(
       expect.objectContaining({
         id: "trash-phase-hidden",
@@ -1948,7 +3139,7 @@ describe("Trash restore brings back the Codex phases (real Main + Native)", () =
     });
 
     const restored = await restoreFromTrash(w.projectId, id);
-    expect(restored.brokenLinks).toEqual([]);
+    expect(restored.brokenLinks).toEqual(["linksNotSaved"]);
     const after = await phaseRows(w, restored.newId);
     expect(after).toHaveLength(2);
     // Every copied column matches except the id (derived for the new entry).
@@ -2058,7 +3249,7 @@ describe("Trash restore brings back the Codex phases (real Main + Native)", () =
     });
 
     const restored = await restoreFromTrash(w.projectId, id);
-    expect(restored.brokenLinks).toEqual([]);
+    expect(restored.brokenLinks).toEqual(["linksNotSaved"]);
     expect(await phaseRows(w, restored.newId)).toHaveLength(0);
     expect(await entryMode(w, restored.newId)).toBe("mentioned");
   });
@@ -2088,7 +3279,7 @@ describe("Trash restore brings back the Codex phases (real Main + Native)", () =
     });
 
     const restored = await restoreFromTrash(w.projectId, id);
-    expect(restored.brokenLinks).toEqual([]);
+    expect(restored.brokenLinks).toEqual(["linksNotSaved"]);
     expect(await entryMode(w, restored.newId)).toBe("hidden");
     expect(await phaseRows(w, restored.newId)).toHaveLength(1);
   });
@@ -2231,7 +3422,7 @@ describe("Trash restore brings back the Codex phases (real Main + Native)", () =
       phases,
     });
     const restored = await restoreFromTrash(w.projectId, entry.id);
-    expect(restored.brokenLinks).toEqual([]);
+    expect(restored.brokenLinks).toEqual(["linksNotSaved"]);
 
     const after = await read(restored.newId);
     for (const sceneId of queries) {

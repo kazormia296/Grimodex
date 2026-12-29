@@ -98,6 +98,12 @@ describe("buildSceneTimeIndex", () => {
     expect(index.readingOrder.has("archived")).toBe(false);
   });
 
+  it("同順位の id はコード単位の順", () => {
+    const nodes = ["é", "z", "e", "a", "B"].map((id) => node(id, "a0"));
+    const { readingOrder } = buildSceneTimeIndex(nodes);
+    expect([...readingOrder.keys()]).toEqual(["B", "a", "e", "z", "é"]);
+  });
+
   it("is independent of input node permutation", () => {
     const nodes = [
       node("same-b", "a1", "k0"),

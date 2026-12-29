@@ -968,22 +968,15 @@ fn recreate_scene_with_other_non_integer_versions_accepts_a_new_scope() -> anyho
 }
 
 #[test]
-fn recreate_scene_scope_save_is_all_or_nothing() -> anyhow::Result<()> {
+fn recreate_scene_accepts_a_scope_save() -> anyhow::Result<()> {
     let db = database();
     create_scene(&db, "s");
     write_scope(&db, 1, "explicit")?;
     let receipt = delete_scene(&db)?;
     undo_scene(&db, &receipt)?;
-    let saved = || {
-        (
-            rows(&db, "SELECT * FROM tree_nodes WHERE id='s'"),
-            rows(&db, "SELECT * FROM narrative_scene_scope_bindings WHERE scene_id='s'"),
-        )
-    };
-    let before = saved();
-    if write_scope(&db, scope_version(&db), "explicit").is_err() {
-        assert_eq!(saved(), before);
-    }
+    let written = scope_version(&db);
+    write_scope(&db, written, "explicit")?;
+    assert_eq!(scope_version(&db), written + 1);
     Ok(())
 }
 

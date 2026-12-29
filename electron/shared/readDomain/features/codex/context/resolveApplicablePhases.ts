@@ -92,7 +92,8 @@ interface RankedPhase {
 
 function comparePhaseIdentity(a: CodexEntryPhase, b: CodexEntryPhase): number {
   return (
-    compareInstantValues(a.createdAt, b.createdAt) || a.id.localeCompare(b.id)
+    compareInstantValues(a.createdAt, b.createdAt) ||
+    (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
   );
 }
 

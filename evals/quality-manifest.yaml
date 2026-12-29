@@ -26,6 +26,7 @@ requirements:
       - src/features/chat/modelRouting.ts
       - src/features/chat/turn/resolveTurnRoute.ts
       - src/application/chat/chatTurnStoreActions.ts
+      - src/application/chat/chatNormalTurnFinalize.ts
       - src/application/chat/chatTurnStoreComposition.ts
       - src/application/chat/chatAgentSendToLLM.ts
       - src/application/chat/chatTurnLifecycle.ts
@@ -171,6 +172,7 @@ requirements:
       - .agents/skills/rerun-sandbox-eperm/SKILL.md
       - src/features/chat/turn/resolveTurnRoute.ts
       - src/application/chat/chatTurnStoreActions.ts
+      - src/application/chat/chatNormalTurnFinalize.ts
       - src/application/chat/chatTurnStoreComposition.ts
       - src/application/chat/chatAgentSendToLLM.ts
       - src/application/chat/chatTurnLifecycle.ts
@@ -242,6 +244,14 @@ requirements:
       - agent-tool-manifest.json
       - src/features/chat/agent/toolManifest.ts
       - src/features/chat/agent/toolDefinitions.ts
+      - electron/shared/chatFigureAvailability.ts
+      - electron/shared/chatFigureTool.ts
+      - src/application/chat/chatTurnPreflight.ts
+      - src/application/chat/chatAgentResumeStoreActions.ts
+      - src/application/composition/chatContextPreparationComposition.ts
+      - src/features/chat/contextBuilder.ts
+      - src/prompts/ja/chatSystem.ts
+      - src/prompts/en/chatSystem.ts
       - electron/shared/agentReadToolDefinitions.ts
       - src/features/chat/agent/appHelpTools.ts
       - src/help/helpCatalog.ts
@@ -257,6 +267,11 @@ requirements:
     lightTests:
       - src/features/chat/agent/toolDefinitions.test.ts
       - src/features/chat/agent/toolDefinitions.legacyGolden.test.ts
+      - src/features/chat/agent/chatFigureTools.test.ts
+      - src/application/chat/chatTurnPreflight.reserve.test.ts
+      - src/application/chat/chatAgentResumeStoreActions.test.ts
+      - src/application/composition/chatContextPreparationComposition.test.ts
+      - src/prompts/promptText.pins.test.ts
       - src/features/chat/agent/agentReadToolDefinitions.drift.test.ts
       - electron/shared/agentReadToolDefinitions.static.test.ts
       - src/features/chat/agent/toolExecutors.test.ts

@@ -77,6 +77,7 @@ rules:
       - src/features/chat/modelRouting.ts
       - src/features/chat/modelRouting.test.ts
       - src/application/chat/chatTurnStoreActions.ts
+      - src/application/chat/chatNormalTurnFinalize.ts
       - src/application/chat/chatTurnStoreComposition.ts
       - src/application/chat/chatAgentSendToLLM.ts
       - src/application/chat/chatTurnLifecycle.ts
@@ -210,6 +211,28 @@ rules:
       - GDX-POLICY-001
     suites:
       - tool-policy
+  - id: chat-figure-instruction
+    reason: The localized diagram instruction follows the tools declared for each send and resume.
+    paths:
+      - electron/shared/chatFigureAvailability.ts
+      - electron/shared/chatFigureTool.ts
+      - src/application/chat/chatTurnPreflight.ts
+      - src/application/chat/chatTurnPreflight.reserve.test.ts
+      - src/application/chat/chatAgentResumeStoreActions.ts
+      - src/application/chat/chatAgentResumeStoreActions.test.ts
+      - src/application/chat/chatContextPreparation.ts
+      - src/application/composition/chatContextPreparationComposition.ts
+      - src/application/composition/chatContextPreparationComposition.test.ts
+      - src/features/chat/context/agentRunInjectionExposure.ts
+      - src/features/chat/agent/chatFigureTools.test.ts
+      - src/prompts/ja/chatSystem.ts
+      - src/prompts/en/chatSystem.ts
+    requirements:
+      - GDX-TOOL-001
+      - GDX-GROUND-001
+    suites:
+      - tool-policy
+      - prompt-contract
   - id: localized-prompts
     reason: Localized prompts and shared output contracts require prompt validation.
     paths:

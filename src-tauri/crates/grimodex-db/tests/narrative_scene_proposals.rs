@@ -316,6 +316,50 @@ fn patch_scene_content(db: &Database, fixture: &Fixture, scene: &str) {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn chronicle_lists_scene_kind_filter_excludes_d4_proposals() {
+    let fixture = Fixture::reviewed_child();
+    let db = fixture.db();
+    let source_page = list(&db, fixture.project(), fixture.s1(), None, None);
+    let source = &source_page.items[0];
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO narrative_proposal_sets (id,run_id,project_id,set_kind,created_at,updated_at)
+             SELECT 'd4-list-set','d4-list-run',project_id,'d4.review@1','3','3'
+               FROM narrative_proposal_sets
+              WHERE id=(SELECT proposal_set_id FROM narrative_proposals WHERE id=?1)",
+            [&source.proposal_id],
+        )?;
+        conn.execute(
+            "INSERT INTO narrative_proposals
+                (id,proposal_set_id,proposal_key,kind,payload_json,current_revision_id,created_at,updated_at)
+             SELECT 'd4-list-proposal','d4-list-set','d4-list-proposal','plot.thread.review',
+                    payload_json,'d4-list-revision','3','3'
+               FROM narrative_proposals WHERE id=?1",
+            [&source.proposal_id],
+        )?;
+        conn.execute(
+            "INSERT INTO narrative_proposal_revisions
+                (id,proposal_id,revision_number,payload_json,reconciliation_envelope_json,created_at,created_by)
+             SELECT 'd4-list-revision','d4-list-proposal',1,payload_json,reconciliation_envelope_json,'3','test'
+               FROM narrative_proposal_revisions WHERE id=?1",
+            [&source.revision_id],
+        )?;
+        conn.execute(
+            "INSERT INTO narrative_dependency_edges
+                (id,project_id,consumer_kind,consumer_key,source_object_identity,created_at)
+             VALUES ('d4-list-edge',?1,'proposal-revision','d4-list-revision','project:scene:'||?2,'3')",
+            [fixture.project(), fixture.s1()],
+        )?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .expect("seed D4-kind Proposal and matching Scene evidence");
+
+    let page = list(&db, fixture.project(), fixture.s1(), None, None);
+    assert_eq!(titles(&page), titles(&source_page));
+    assert!(page.items.iter().all(|item| item.proposal_id != "d4-list-proposal"));
+}
+
+#[test]
 fn a_scene_returns_the_current_revisions_of_the_proposals_that_cite_it() {
     let fixture = Fixture::reviewed_child();
     let db = fixture.db();

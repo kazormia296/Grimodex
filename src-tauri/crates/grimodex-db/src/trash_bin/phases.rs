@@ -8,7 +8,7 @@ use crate::narrative_extraction::{
     collect_phase_snapshot,
 };
 
-fn context_mode(value: Option<&Value>) -> Option<&str> {
+pub(crate) fn context_mode(value: Option<&Value>) -> Option<&str> {
     match value.and_then(Value::as_str) {
         Some(mode @ ("always" | "mentioned" | "suppress" | "hidden")) => Some(mode),
         _ => None,
@@ -51,7 +51,14 @@ pub(super) fn entry_context_mode<'a>(
         add_broken_link(broken_links, "entryHidden");
     }
     if incomplete_phases {
-        add_broken_link(broken_links, "phases");
+        // 読めないフェーズは 1 件ごとに数える。一覧ごと読めない時は 1。
+        let unreadable = payload
+            .get("phases")
+            .and_then(Value::as_array)
+            .map_or(0, |phases| {
+                phases.iter().filter(|phase| !phase.is_object()).count()
+            });
+        broken_links.extend(std::iter::repeat_n("phases".to_string(), unreadable.max(1)));
     }
     if incomplete_phases || invalid_phase_override {
         "hidden"
@@ -88,7 +95,7 @@ pub(super) fn restore_in_tx(
                 Some(id.as_str())
             }
             Some(_) => {
-                add_broken_link(broken_links, "phaseAnchor");
+                broken_links.push("phaseAnchor".to_string());
                 None
             }
         };
@@ -131,15 +138,14 @@ pub(super) fn restore_in_tx(
             editor_stickies::encode_component(entry_id),
             editor_stickies::encode_component(&id),
         );
-        if restore_sticky_list_in_tx(
+        let broken_stickies = restore_sticky_list_in_tx(
             conn,
             project_id,
             &format!("{item_id}:phase{index}"),
             &document_key,
             phase.get("stickies"),
-        )? {
-            add_broken_link(broken_links, "stickies");
-        }
+        )?;
+        broken_links.extend(std::iter::repeat_n("stickies".to_string(), broken_stickies));
         // The normal phase writer uses this same persisted shape for its before digest.
         let snapshot = collect_phase_snapshot(conn, &id)?;
         events.push(NarrativeChangeEventInput {
@@ -166,7 +172,7 @@ fn restore_values_in_tx(
     broken_links: &mut Vec<String>,
 ) -> anyhow::Result<()> {
     let Some(details) = details.as_array() else {
-        add_broken_link(broken_links, "phaseValues");
+        broken_links.push("phaseValues".to_string());
         return Ok(());
     };
     for detail in details {
@@ -176,7 +182,7 @@ fn restore_values_in_tx(
                 .get("value")
                 .filter(|value| value.is_null() || value.is_string()),
         ) else {
-            add_broken_link(broken_links, "phaseValues");
+            broken_links.push("phaseValues".to_string());
             continue;
         };
         let inserted = conn.execute(
@@ -185,7 +191,7 @@ fn restore_values_in_tx(
             params![phase_id, value.as_str(), definition_id, project_id],
         )?;
         if inserted == 0 {
-            add_broken_link(broken_links, "phaseValues");
+            broken_links.push("phaseValues".to_string());
         }
     }
     Ok(())

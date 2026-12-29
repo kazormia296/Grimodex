@@ -1,5 +1,6 @@
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import { cmpKeys, generateKeyBetween } from "@/features/tree/fractionalIndex";
+import { planRestoreSortOrders } from "./restoreSortOrders";
 import { isUnknownIpcOutcomeError } from "@/lib/ipcOutcome";
 import { isVersionConflictError } from "@/lib/versionConflict";
 import type { HistoryCommand } from "@/store/globalHistoryStore";
@@ -27,7 +28,7 @@ export interface MoveTreeNodePorts {
   persist(
     id: string,
     patch: Placement,
-  ): Promise<{ updatedAt?: string } | undefined>;
+  ): Promise<{ sortOrder?: string; updatedAt?: string } | undefined>;
   recomputeSceneOrder(nodes: readonly TreeNodeData[]): void;
   isReplaying(): boolean;
   pushHistory(command: HistoryCommand): void;
@@ -115,6 +116,8 @@ async function moveOne(
         ? {
             ...n,
             ...placement,
+            // 保存側が希望と違う鍵で書いた時は、保存された値を使う。
+            sortOrder: persisted.sortOrder ?? placement.sortOrder,
             updatedAt: persisted.updatedAt ?? n.updatedAt,
           }
         : n,
@@ -123,13 +126,13 @@ async function moveOne(
     ports.recomputeSceneOrder(next);
     return true;
   };
-  const replay = async (placement: Placement) => {
+  const replay = async (placement: () => Placement) => {
     const lease = ports.tryAcquireNavigationAuthority();
     if (!lease) throw new TreePlacementRefused();
     try {
       const refresh = pendingPlacementRefresh();
       if (refresh) await refresh();
-      if (await saveIfPresent(placement)) return;
+      if (await saveIfPresent(placement())) return;
     } catch (cause) {
       if (isVersionConflictError(cause) || isUnknownIpcOutcomeError(cause)) {
         throw cause;
@@ -146,14 +149,31 @@ async function moveOne(
       },
     );
   };
+  const restored = (): Placement => {
+    const live = ports.getNodes();
+    // ファイルと結び付いた項目は、ファイル名の並び値のまま戻す。
+    const keepsFileKey =
+      live.find((n) => n.id === id)?.sourceUri != null &&
+      !/^[A-Za-z0-9]+$/.test(before.sortOrder);
+    return {
+      parentId: before.parentId,
+      sortOrder: keepsFileKey
+        ? before.sortOrder
+        : (planRestoreSortOrders(
+            nodes,
+            [node],
+            live.filter((n) => n.id !== id),
+          ).get(id) ?? before.sortOrder),
+    };
+  };
   if (!(await saveIfPresent(after))) throw new TreePlacementRefused();
   ports.pushHistory({
     kind: "scenes",
     treeMove: true,
     label: ports.movedLabel,
     entityId: id,
-    undo: () => replay(before),
-    redo: () => replay(after),
+    undo: () => replay(restored),
+    redo: () => replay(() => after),
   });
 }
 

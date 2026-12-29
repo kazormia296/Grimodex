@@ -12,7 +12,7 @@ import {
   codexDetailValues,
   codexDetailDefinitions,
 } from "@/db/schema";
-import { eq, and, inArray } from "drizzle-orm";
+import { eq, and, inArray, sql } from "drizzle-orm";
 import {
   listPhasesByEntryIds,
   listDetailOverridesByPhaseIds,
@@ -43,7 +43,7 @@ import {
 import { kouetsuScopeSuffix } from "./customInstruction";
 import { useTreeStore } from "@/features/tree/treeStore";
 import type { TreeNodeData } from "@/features/tree/treeStore";
-import type { CodexPayloadEntry } from "./types";
+import type { CodexPayloadEntry, SqliteSourceRevisionGuard } from "./types";
 import { TYPO_PROMPT_VERSION } from "./typoPayloadBuilder";
 import { REVIEW_PROMPT_VERSION } from "./reviewPayloadBuilder";
 import { META_STRUCTURE_PROMPT_VERSION } from "./metaStructurePayloadBuilder";
@@ -528,6 +528,17 @@ export interface MultiPayloadResult {
   scenes: MultiSceneEntry[];
   inputHash: string;
   excludedCount: number;
+}
+
+export async function getSqliteSourceRevision(): Promise<SqliteSourceRevisionGuard> {
+  const [clock] = await db
+    .select({
+      expected_lineage: sql<string>`lineage`,
+      expected_seq: sql<string>`CAST(seq AS TEXT)`,
+    })
+    .from(sql`grimodex_clock_read`);
+  if (!clock) throw new Error("SQLite source revision is unavailable");
+  return { kind: "sqlite_write_clock_v1", ...clock };
 }
 
 export function getSceneIdsForScope(

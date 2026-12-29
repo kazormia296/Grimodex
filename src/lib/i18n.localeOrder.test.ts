@@ -26,6 +26,13 @@ const FEATURE_TRANSLATIONS: ReadonlyArray<{
       ).ensureStateHistoryTranslations(),
   },
   {
+    file: "features/codex/connections/connectionsTranslations.ts",
+    install: async () =>
+      (
+        await import("@/features/codex/connections/connectionsTranslations")
+      ).ensureConnectionsTranslations(),
+  },
+  {
     file: "features/editor/beat/gridBeatWriteNoticeI18n.ts",
     install: async () =>
       (
@@ -145,6 +152,12 @@ const FEATURE_TRANSLATIONS: ReadonlyArray<{
     file: "features/chat/cliFailureTranslations.ts",
     install: async () => {
       await import("@/features/chat/cliFailureTranslations");
+    },
+  },
+  {
+    file: "features/chat/figure/chatFigureTranslations.ts",
+    install: async () => {
+      await import("@/features/chat/figure/chatFigureTranslations");
     },
   },
   {

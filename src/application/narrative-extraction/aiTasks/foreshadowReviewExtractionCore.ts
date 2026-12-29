@@ -5,11 +5,7 @@ import {
   type ForeshadowReviewDropReason,
 } from "@/features/foreshadow/extraction/foreshadowReviewInput";
 import type { Sha256Digest } from "@/features/narrative-extraction/source/types";
-import {
-  ensurePromptsForLanguage,
-  englishPromptsPending,
-  getPromptCatalog,
-} from "@/prompts";
+import { ensurePromptsForLanguage, getPromptCatalog } from "@/prompts";
 import {
   FORESHADOW_REVIEW_PROMPT_VERSION,
   FORESHADOW_REVIEW_RESPONSE_VERSION,
@@ -159,8 +155,7 @@ export async function runForeshadowReviewExtractionCore(
   )
     return { ok: false, reason: "invalid-input" };
 
-  if (englishPromptsPending(input.language))
-    await ensurePromptsForLanguage(input.language);
+  await ensurePromptsForLanguage(input.language);
   const prompt = getPromptCatalog(
     input.language,
   ).foreshadow.buildForeshadowReviewExtractionPrompt({

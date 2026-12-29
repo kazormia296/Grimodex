@@ -29,6 +29,11 @@ import {
   cancelPendingTrash,
   captureSceneDeletion,
 } from "@/features/trash-bin/captureHooks";
+import { afterLinkRestore } from "@/features/trash-bin/restoreLinks";
+import type {
+  LinkSnapshot,
+  SkippedLink,
+} from "@/../electron/shared/ipcContract";
 import {
   listPinnedCodexIds,
   addPinnedCodex,
@@ -40,6 +45,7 @@ import {
 } from "@/features/codex/phaseProjection";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { cmpKeys, generateKeyBetween } from "./fractionalIndex";
+import { hasRegisteredSourceRoot } from "@/features/external-mount/api";
 import {
   APPROVED_BY_GATE,
   requestDeleteConfirm,
@@ -1629,7 +1635,12 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       if (!ok || get().projectId !== startProjectId) return false;
     }
     let forwardReceipt: ReturnType<typeof api.treeWriteReceipt>;
-    const stickies = createOwnerStickyMemory(get().projectId);
+    const projectId = get().projectId;
+    const stickies = createOwnerStickyMemory(projectId);
+    const snapshots = new Map<string, LinkSnapshot>();
+    const skippedLinks: SkippedLink[] = [];
+    let linksExpired = false;
+    let restoredScene = false;
     return deleteTreeSubtree(id, {
       guardPending: guardInlineAiPending,
       tryAcquireNavigationAuthority: tryAcquireTreeNavigationAuthority,
@@ -1643,12 +1654,16 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       },
       deletePersisted: async (nodeId) => {
         const replaying = useGlobalHistoryStore.getState().isReplaying;
-        const receipt = await api.deleteNode(nodeId, get().projectId, {
+        const receipt = await api.deleteNode(nodeId, projectId, {
+          collectLinks: true,
           writeContext: replaying
             ? api.historyWriteContext("redo", forwardReceipt)
             : undefined,
         });
         if (!replaying) forwardReceipt = receipt;
+        snapshots.clear();
+        for (const scene of receipt?.sceneLinkSnapshots ?? [])
+          snapshots.set(scene.sceneId, scene);
       },
       flushPendingAutoSaves: (nodeId) =>
         flushAutoSavesForEntity("tree", nodeId),
@@ -1656,7 +1671,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
         hasPendingOrFailedAutoSaveForEntity("tree", nodeId),
       hasChangedStickies: (nodeId) =>
         stickies.changedSinceCapture(nodeId, treeStickyKeys(nodeId)),
-      restorePersisted: async (node, content, snapshot) => {
+      restorePersisted: async (node, content, snapshot, plannedSortOrder) => {
         // The external-file link comes back only while no other node points at
         // the same file: a reconcile between the delete and the Undo makes a
         // node for a file that has none, and two Scenes on one file are refused
@@ -1670,11 +1685,17 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
                 node.projectId,
                 snapshot.sourceUri,
                 node.id,
-              )) === null;
+              )) === null && hasRegisteredSourceRoot(snapshot.sourceUri);
           } catch {
             restoreSource = false;
           }
         }
+        const detached =
+          !restoreSource && (snapshot?.sourceUri ?? node.sourceUri) != null;
+        // ファイルと結び直す項目は、ファイル名の並び値のまま戻す。
+        const sortOrder = restoreSource
+          ? node.sortOrder
+          : (plannedSortOrder ?? node.sortOrder);
         const restoreState = snapshot && { ...snapshot.restoreState };
         // Native が読めない値は作成ごと断られるので、読める形にして渡す。
         for (const key of [
@@ -1697,7 +1718,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
             nodeType: node.nodeType,
             title: node.title,
             synopsis: node.synopsis ?? undefined,
-            sortOrder: node.sortOrder,
+            sortOrder,
             status: node.status ?? undefined,
             // A note's body comes from the database row read before the
             // delete; the store's copy is the value from when the note was
@@ -1713,9 +1734,15 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           },
           {
             writeContext: api.historyWriteContext("undo", forwardReceipt),
+            linkReceiptId: snapshots.get(node.id)?.receiptId,
             ...(restoreState ? { restoreState } : {}),
           },
         );
+        if (node.nodeType === "scene") {
+          restoredScene = true;
+          skippedLinks.push(...(created?.skippedLinks ?? []));
+          linksExpired ||= created?.linksExpired === true;
+        }
         // The re-created row has a new OCC token, and a POV or place whose
         // Codex entry was deleted in the meantime is NULL there. Mirror both
         // in the store (only well-typed values).
@@ -1727,9 +1754,15 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           // delete; the store's node may be older.
           fields.sourceUri = snapshot.sourceUri;
           fields.sourceMtime = snapshot.sourceMtime ?? null;
-        } else if ((snapshot?.sourceUri ?? node.sourceUri) != null) {
+        } else if (detached) {
           fields.sourceUri = null;
           fields.sourceMtime = null;
+        }
+        // 保存された鍵を正にする。返らない時だけ、計画した鍵を使う。
+        if (typeof created?.sortOrder === "string") {
+          fields.sortOrder = created.sortOrder;
+        } else if (sortOrder !== node.sortOrder) {
+          fields.sortOrder = sortOrder;
         }
         if (typeof created?.version === "number") {
           fields.version = created.version;
@@ -1751,6 +1784,13 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
         );
         return fields;
       },
+      afterRestore: async () => {
+        if (!restoredScene) return;
+        const result = { skippedLinks: skippedLinks.splice(0), linksExpired };
+        restoredScene = false;
+        linksExpired = false;
+        await afterLinkRestore(projectId, result);
+      },
       applyNodes: (nodes, activeSceneId) =>
         set({ nodes, scenes: computeScenes(nodes), activeSceneId }),
       recomputeSceneOrder: recomputeCodexSceneOrder,
@@ -1762,9 +1802,11 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
         return index >= 0 && index < future.length - 1;
       },
       closeTabs: closeEditorDocumentTabs,
+      hasLinkSnapshot: (nodeId) => snapshots.has(nodeId),
       captureTrash: (input) =>
         captureSceneDeletion({
           ...input,
+          linkSnapshot: snapshots.get(input.node.id),
           stickies: stickies.captured(input.node.id),
         }),
       cancelTrash: cancelPendingTrash,
@@ -2282,7 +2324,13 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       applyNodes: (nodes) => set({ nodes, scenes: computeScenes(nodes) }),
       persist: async (nodeId, patch) => {
         const persisted = await api.updateNode(nodeId, patch);
-        return persisted ? { updatedAt: persisted.updatedAt } : undefined;
+        if (!persisted) return undefined;
+        return {
+          updatedAt: persisted.updatedAt,
+          ...(typeof persisted.sortOrder === "string"
+            ? { sortOrder: persisted.sortOrder }
+            : {}),
+        };
       },
       recomputeSceneOrder: recomputeCodexSceneOrder,
       isReplaying: () => useGlobalHistoryStore.getState().isReplaying,

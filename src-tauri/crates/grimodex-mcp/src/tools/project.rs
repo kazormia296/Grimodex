@@ -5,7 +5,7 @@ use rmcp::ErrorData;
 use serde::Deserialize;
 
 use crate::db;
-use crate::server::{internal_err, GrimodexServer};
+use crate::server::{internal_err, GrimodexServer, AI_POLICY_OFF_DENIAL};
 
 pub async fn get_project(server: &GrimodexServer) -> Result<CallToolResult, ErrorData> {
     let pid = server.project_id();
@@ -32,7 +32,7 @@ pub async fn get_project_stats(server: &GrimodexServer) -> Result<CallToolResult
 /// With --all-projects, enumerates the whole workspace.
 pub async fn list_projects(server: &GrimodexServer) -> Result<CallToolResult, ErrorData> {
     let conn = server.conn.lock().map_err(internal_err)?;
-    let summaries = if server.all_projects {
+    let mut summaries = if server.all_projects {
         db::list_all_projects(&conn).map_err(internal_err)?
     } else {
         let pid = server.project_id();
@@ -41,6 +41,24 @@ pub async fn list_projects(server: &GrimodexServer) -> Result<CallToolResult, Er
             None => vec![],
         }
     };
+    summaries.retain(|project| {
+        match grimodex_core::policy::load_policy(&conn, &project.id) {
+            Ok(policy) => {
+                let toggles = policy.toggles;
+                !(policy.state == grimodex_core::policy::AiPolicyState::Valid
+                    && !toggles.chat
+                    && !toggles.body_write
+                    && !toggles.analysis
+                    && !toggles.structure_write
+                    && !toggles.knowledge_write)
+            }
+            Err(grimodex_core::policy::PolicyLoadError::ProjectNotFound) => false,
+            Err(error) => {
+                tracing::error!("failed to load project policy for MCP listing: {error}");
+                false
+            }
+        }
+    });
     let json = serde_json::to_string_pretty(&summaries).map_err(internal_err)?;
     Ok(CallToolResult::success(vec![
         rmcp::model::ContentBlock::text(json),
@@ -75,6 +93,18 @@ pub async fn select_project(
         .ok_or_else(|| {
             ErrorData::invalid_params(format!("no such project: {}", params.project_id), None)
         })?;
+    let policy = grimodex_core::policy::load_policy(&conn, &params.project_id)
+        .map_err(internal_err)?;
+    let toggles = policy.toggles;
+    if policy.state == grimodex_core::policy::AiPolicyState::Valid
+        && !toggles.chat
+        && !toggles.body_write
+        && !toggles.analysis
+        && !toggles.structure_write
+        && !toggles.knowledge_write
+    {
+        return Err(ErrorData::invalid_params(AI_POLICY_OFF_DENIAL, None));
+    }
     drop(conn);
     server.set_current_project(params.project_id.clone());
     let body = serde_json::json!({ "selected": params.project_id, "title": title });
@@ -116,6 +146,42 @@ mod tests {
             "sess".to_string(),
             policy,
         )
+    }
+
+    #[tokio::test]
+    async fn list_projects_excludes_projects_with_ai_policy_off() {
+        let conn = Connection::open_in_memory().expect("open in-memory DB");
+        conn.execute_batch(
+            "CREATE TABLE projects (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                ai_policy TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            INSERT INTO projects (id, title, ai_policy) VALUES
+                ('p1', 'Allowed', '{\"preset\":\"full\",\"toggles\":{\"chat\":true,\"bodyWrite\":true,\"analysis\":true}}'),
+                ('p2', 'Disabled', '{\"preset\":\"off\",\"toggles\":{\"chat\":false,\"bodyWrite\":false,\"analysis\":false}}');",
+        )
+        .expect("seed projects");
+        let policy = grimodex_core::policy::load_policy(&conn, "p1")
+            .expect("load policy")
+            .toggles;
+        let server = GrimodexServer::new(
+            conn,
+            "p1".to_string(),
+            true,
+            false,
+            "sess".to_string(),
+            policy,
+        );
+        let result = list_projects(&server).await.expect("list projects");
+        let text = match &result.content[0] {
+            rmcp::model::ContentBlock::Text(text) => &text.text,
+            _ => panic!("expected text result"),
+        };
+        let summaries: Vec<db::ProjectSummary> =
+            serde_json::from_str(text).expect("project summary JSON");
+        assert_eq!(summaries.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["p1"]);
     }
 
     // The single security guarantee: pinned mode refuses to switch projects,

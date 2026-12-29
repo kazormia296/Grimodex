@@ -13,18 +13,19 @@ use rmcp::{tool, tool_handler, tool_router, ErrorData};
 use rusqlite::Connection;
 
 use crate::profile_gate::{self, AdmissionDenied, ProfilePaths};
+use crate::reply_lease::ReplySlot;
 use crate::tools;
 
-#[cfg(test)]
+pub(crate) mod thin_server;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToolAccess {
     Read,
     Write,
 }
 
-/// Test-only classification for every router tool; new tools need an entry or inventory tests fail.
+/// Access classification used to apply policy checks at dispatch.
 /// This is not an allow-list.
-#[cfg(test)]
 const PROFILE_TOOL_LEDGER: &[(&str, ToolAccess)] = &[
     ("list_projects", ToolAccess::Read),
     // Read only; project switching is available with --all-projects.
@@ -82,6 +83,10 @@ pub(crate) const D2A_EGRESS_DENIED_MARKER: &str = "D2A_EGRESS_DENIED:";
 /// that an internal error occurred.
 pub(crate) fn internal_err(e: impl std::fmt::Display) -> ErrorData {
     tracing::error!("grimodex-mcp internal error: {e}");
+    if crate::dev_entry_enabled() {
+        // 仮の文
+        crate::write_fixed_stderr_line("grimodex-mcp: internal error");
+    }
     ErrorData::internal_error("internal error".to_string(), None)
 }
 
@@ -89,6 +94,7 @@ pub(crate) const INVALID_POLICY_WRITE_DENIAL: &str =
     "AI policy is invalid; write tools are disabled";
 pub(crate) const PROJECT_UNAVAILABLE_WRITE_DENIAL: &str =
     "Project is unavailable; write tools are disabled";
+pub(crate) const AI_POLICY_OFF_DENIAL: &str = "knowledgeWrite policy is off for this project";
 
 pub struct GrimodexServer {
     pub conn: grimodex_db::Database,
@@ -192,6 +198,28 @@ impl GrimodexServer {
             Ok(mut g) => *g = project_id,
             Err(poison) => *poison.into_inner() = project_id,
         }
+    }
+
+    /// Deny project-scoped reads when every AI policy axis is disabled.
+    /// Missing and invalid policies retain their established read behavior.
+    pub(crate) fn ensure_read_policy(&self, project_id: &str) -> Result<(), ErrorData> {
+        let conn = self.conn.lock().map_err(internal_err)?;
+        let policy = match grimodex_core::policy::load_policy(&conn, project_id) {
+            Ok(policy) => policy,
+            Err(grimodex_core::policy::PolicyLoadError::ProjectNotFound) => return Ok(()),
+            Err(error) => return Err(internal_err(error)),
+        };
+        let toggles = policy.toggles;
+        if policy.state == grimodex_core::policy::AiPolicyState::Valid
+            && !toggles.chat
+            && !toggles.body_write
+            && !toggles.analysis
+            && !toggles.structure_write
+            && !toggles.knowledge_write
+        {
+            return Err(ErrorData::invalid_params(AI_POLICY_OFF_DENIAL, None));
+        }
+        Ok(())
     }
 
     /// Reload policy from DB on each mutating tool call (in-app toggles take
@@ -682,7 +710,7 @@ impl rmcp::ServerHandler for GrimodexServer {
         request: CallToolRequestParams,
         context: RequestContext<rmcp::RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let _lease = match profile_gate::admit(self.profile_paths.as_ref()) {
+        let lease = match profile_gate::admit(self.profile_paths.as_ref()) {
             Ok(lease) => lease,
             Err(denied) => {
                 if let AdmissionDenied::Profile(reason) = denied {
@@ -691,8 +719,24 @@ impl rmcp::ServerHandler for GrimodexServer {
                 return deny_unadmitted_call().map(CallToolResponse::from);
             }
         };
+        if request.name != "list_projects"
+            && request.name != "select_project"
+            && PROFILE_TOOL_LEDGER
+                .iter()
+                .any(|(name, access)| *name == request.name && *access == ToolAccess::Read)
+        {
+            self.ensure_read_policy(&self.project_id())?;
+        }
+        let slot = context.extensions.get::<ReplySlot>().cloned();
+        if let Some(slot) = &slot {
+            slot.mark_executed();
+        }
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        Self::tool_router().call(tcc).await
+        let result = Self::tool_router().call(tcc).await;
+        if let Some(slot) = slot {
+            slot.finish(lease);
+        }
+        result
     }
 
     fn get_info(&self) -> ServerConfig {
@@ -802,6 +846,10 @@ mod tool_route_tests {
                     "INSERT INTO projects (id, title, ai_policy) VALUES ('p1', 'Novel', ?1)",
                     [FULL_POLICY],
                 )?;
+                conn.execute(
+                    "INSERT INTO projects (id, title, ai_policy) VALUES ('p2', 'Target Novel', ?1)",
+                    [FULL_POLICY],
+                )?;
                 Ok(())
             })
             .expect("seed test project");
@@ -813,6 +861,23 @@ mod tool_route_tests {
         fixture_server_with_connection(
             rusqlite::Connection::open(db_path).expect("open test database connection"),
             readonly,
+        )
+    }
+
+    fn all_projects_server(db_path: &Path, current_project: &str) -> GrimodexServer {
+        GrimodexServer::new(
+            rusqlite::Connection::open(db_path).expect("open test database connection"),
+            current_project.to_string(),
+            true,
+            false,
+            "session-test".to_string(),
+            grimodex_core::policy::AiPolicyToggles {
+                chat: true,
+                body_write: true,
+                analysis: true,
+                structure_write: true,
+                knowledge_write: true,
+            },
         )
     }
 
@@ -871,6 +936,13 @@ mod tool_route_tests {
         server: GrimodexServer,
         requests: impl IntoIterator<Item = (String, Arguments)>,
     ) -> Vec<(String, CallOutcome)> {
+        call_tool_requests_with_project_id(server, requests).await.0
+    }
+
+    async fn call_tool_requests_with_project_id(
+        server: GrimodexServer,
+        requests: impl IntoIterator<Item = (String, Arguments)>,
+    ) -> (Vec<(String, CallOutcome)>, String) {
         let (server_io, _client_io) = tokio::io::duplex(64 * 1024);
         let (server_read, server_write) = tokio::io::split(server_io);
         let server_transport =
@@ -909,8 +981,9 @@ mod tool_route_tests {
                 .await;
             outcomes.push((name, result));
         }
+        let project_id = running.service().project_id();
         running.cancel().await.expect("close test server");
-        outcomes
+        (outcomes, project_id)
     }
 
     fn codex_entry_count(db_path: &Path) -> i64 {
@@ -1172,6 +1245,19 @@ mod tool_route_tests {
     }
 
     #[tokio::test]
+    async fn direct_call_releases_the_profile() {
+        let (root, db_path) = test_database();
+        let paths = profile_paths(&root, "client");
+        let profile = paths.user_data.clone();
+        let server = fixture_server(&db_path, false).with_profile_paths(Some(paths));
+        let calls = [("get_project".to_owned(), Arguments::new())];
+        let outcomes = call_tool_requests(server, calls).await;
+        assert!(outcomes[0].1.is_ok());
+        try_acquire_exclusive(&profile).expect("profile available after the call");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn readonly_server_refuses_every_write_tool_through_the_router() {
         let (root, db_path) = test_database();
         let before = database_snapshot(&db_path);
@@ -1228,6 +1314,123 @@ mod tool_route_tests {
         std::fs::remove_dir_all(root).expect("remove test directory");
     }
 
+    #[tokio::test]
+    async fn project_read_tools_obey_current_ai_policy() {
+        let (root, db_path) = test_database();
+        let conn = rusqlite::Connection::open(&db_path).expect("open fixture database");
+        conn.execute(
+            "UPDATE projects SET ai_policy = ?1 WHERE id = 'p1'",
+            [r#"{"preset":"off","toggles":{"chat":false,"bodyWrite":false,"analysis":false}}"#],
+        )
+        .expect("set Off policy");
+        drop(conn);
+        let off_paths = profile_paths(&root, "off-open");
+        let off_outcome = call_tool_requests(
+            fixture_server(&db_path, false).with_profile_paths(Some(off_paths)),
+            [("get_project".to_string(), Arguments::new())],
+        )
+        .await
+        .pop()
+        .expect("get_project outcome")
+        .1;
+        let error = off_outcome.expect_err("Off project read is denied");
+        assert!(
+            error.to_string().contains(super::AI_POLICY_OFF_DENIAL)
+                || format!("{error:?}").contains(super::AI_POLICY_OFF_DENIAL),
+            "{error:?}; {error}"
+        );
+
+        let (on_root, on_db_path) = test_database();
+        let on_paths = profile_paths(&on_root, "on-open");
+        let on_outcome = call_tool_requests(
+            fixture_server(&on_db_path, false).with_profile_paths(Some(on_paths)),
+            [("get_project".to_string(), Arguments::new())],
+        )
+        .await
+        .pop()
+        .expect("get_project outcome")
+        .1;
+        assert!(on_outcome.is_ok(), "On project remains readable");
+        std::fs::remove_dir_all(root).expect("remove Off fixture");
+        std::fs::remove_dir_all(on_root).expect("remove On fixture");
+    }
+
+    #[tokio::test]
+    async fn switching_from_off_current_policy_to_enabled_target_succeeds() {
+        let (root, db_path) = test_database();
+        let conn = rusqlite::Connection::open(&db_path).expect("open test database connection");
+        conn.execute(
+            "UPDATE projects SET ai_policy = ?1 WHERE id = 'p1'",
+            [r#"{"preset":"off","toggles":{"chat":false,"bodyWrite":false,"analysis":false}}"#],
+        )
+        .expect("set current Off policy");
+        drop(conn);
+        let server = all_projects_server(&db_path, "p1").with_profile_paths(Some(profile_paths(&root, "switch-on")));
+        let (outcomes, selected_project) = call_tool_requests_with_project_id(
+            server,
+            [("select_project".to_string(), serde_json::json!({"project_id":"p2"}).as_object().unwrap().clone())],
+        )
+        .await;
+        let outcome = outcomes.into_iter().next().expect("select_project outcome").1;
+        assert!(outcome.is_ok(), "target policy controls switching: {outcome:?}");
+        assert_eq!(selected_project, "p2", "successful switch selects target");
+        std::fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    #[tokio::test]
+    async fn switching_from_off_to_off_target_is_denied_without_target_details() {
+        let (root, db_path) = test_database();
+        let conn = rusqlite::Connection::open(&db_path).expect("open test database connection");
+        conn.execute(
+            "UPDATE projects SET ai_policy = ?1 WHERE id = 'p1'",
+            [r#"{"preset":"off","toggles":{"chat":false,"bodyWrite":false,"analysis":false}}"#],
+        )
+        .expect("set current Off policy");
+        conn.execute(
+            "UPDATE projects SET title = 'Secret Target Name', ai_policy = ?1 WHERE id = 'p2'",
+            [r#"{"preset":"off","toggles":{"chat":false,"bodyWrite":false,"analysis":false}}"#],
+        )
+        .expect("set target Off policy");
+        drop(conn);
+        let server = all_projects_server(&db_path, "p1").with_profile_paths(Some(profile_paths(&root, "switch-off")));
+        let (outcomes, selected_project) = call_tool_requests_with_project_id(
+            server,
+            [("select_project".to_string(), serde_json::json!({"project_id":"p2"}).as_object().unwrap().clone())],
+        )
+        .await;
+        let outcome = outcomes.into_iter().next().expect("select_project outcome").1;
+        let error = outcome.expect_err("Off target is denied");
+        let message = format!("{error:?} {error}");
+        assert!(message.contains(super::AI_POLICY_OFF_DENIAL), "{message}");
+        assert!(!message.contains("Secret Target Name"), "{message}");
+        assert!(!message.contains("preset") && !message.contains("bodyWrite"), "{message}");
+        assert_eq!(selected_project, "p1", "denied switch preserves current project");
+        std::fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    #[tokio::test]
+    async fn switching_to_off_target_is_denied_from_enabled_current_policy() {
+        let (root, db_path) = test_database();
+        let conn = rusqlite::Connection::open(&db_path).expect("open test database connection");
+        conn.execute(
+            "UPDATE projects SET ai_policy = ?1 WHERE id = 'p2'",
+            [r#"{"preset":"off","toggles":{"chat":false,"bodyWrite":false,"analysis":false}}"#],
+        )
+        .expect("set target Off policy");
+        drop(conn);
+        let server = all_projects_server(&db_path, "p1").with_profile_paths(Some(profile_paths(&root, "switch-enabled")));
+        let (outcomes, selected_project) = call_tool_requests_with_project_id(
+            server,
+            [("select_project".to_string(), serde_json::json!({"project_id":"p2"}).as_object().unwrap().clone())],
+        )
+        .await;
+        let outcome = outcomes.into_iter().next().expect("select_project outcome").1;
+        let error = outcome.expect_err("Off target is denied regardless of current policy");
+        assert!(format!("{error:?} {error}").contains(super::AI_POLICY_OFF_DENIAL));
+        assert_eq!(selected_project, "p1", "denied switch preserves current project");
+        std::fs::remove_dir_all(root).expect("remove test directory");
+    }
+
     #[test]
     fn ledger_classifies_writes_exactly_as_the_policy_gate_matrix() {
         let ledger_writes: HashSet<&str> = PROFILE_TOOL_LEDGER
@@ -1242,6 +1445,17 @@ mod tool_route_tests {
         assert_eq!(policy_writes.len(), WRITE_TOOL_PAYLOADS.len());
         assert_eq!(ledger_writes.len(), 14);
         assert_eq!(ledger_writes, policy_writes);
+    }
+
+    #[test]
+    fn mount_detach_is_not_an_mcp_tool_or_write_parameter() {
+        for tool in GrimodexServer::tool_router().list_all() {
+            assert_ne!(tool.name, "tree_node_patch");
+            let schema = serde_json::to_string(&tool.input_schema).unwrap();
+            for field in ["sourceUri", "source_uri", "external.roots"] {
+                assert!(!schema.contains(field), "{}: {field}", tool.name);
+            }
+        }
     }
 
     #[test]
@@ -1275,7 +1489,7 @@ mod tool_route_tests {
     }
 
     #[test]
-    fn tool_inventory_matches_every_router_tool_exactly() {
+    fn tool_access_classification_matches_every_router_tool() {
         let ledger_names: HashSet<&str> = PROFILE_TOOL_LEDGER
             .iter()
             .map(|(name, _)| *name)

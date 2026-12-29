@@ -27,11 +27,13 @@ import type { ChatStopCause } from "@/lib/activeTurnStopRegistry";
 
 /**
  * 回答待ちのユーザー質問。renderable なデータのみを store state に置き、
- * 実際の resolve クロージャは module-local (_resolveUserQuestion) に退避する
+ * 実際の resolve クロージャは会話ごとの runtime に退避する
  * （_streamCleanup / _flushPendingDelta と同じ流儀。シリアライズ不可な関数を
  * Zustand state に入れない）。
  */
 export interface PendingUserQuestion {
+  projectId: string;
+  sceneId: string | null;
   /** ask 発行時の activeSessionId（セッション未確立時は null）。回答適用時の整合性チェックに使う。 */
   sessionId: string | null;
   toolCallId: string;
@@ -257,14 +259,19 @@ export interface ChatState {
   continueAgentRun: () => Promise<void>;
 
   // ask_user（ユーザーへの質問）— 回答待ち状態と解決アクション
-  pendingUserQuestion: PendingUserQuestion | null;
+  pendingUserQuestionBySession: ReadonlyMap<string | null, PendingUserQuestion>;
   /** UI からの回答適用。session 不一致なら no-op。 */
-  resolveUserQuestion: (answer: AskUserContent) => void;
+  resolveUserQuestion: (
+    answer: AskUserContent,
+    expected?: PendingUserQuestion,
+  ) => void;
   /** Skip（回答せず棄却）。dismissed sentinel で解決する。 */
-  dismissUserQuestion: () => void;
-  /** 内部: 全終了経路（Stop / セッション切替 / error）から pending を sentinel
-   * 解決し、awaiting 中のループを確実に unblock する単一ファネル。 */
-  _cancelPendingUserQuestion: () => void;
+  dismissUserQuestion: (expected?: PendingUserQuestion) => void;
+  /** 内部: 待ちの質問を棄却結果で解決する。既定では先に回を止める。 */
+  _cancelPendingUserQuestion: (
+    sessionId?: string | null,
+    options?: { stopTurn: boolean },
+  ) => void;
 
   /**
    * Web 検索 (RAG)。🌐 トグル。ON のターンはプロバイダのサーバサイド検索を
@@ -332,6 +339,10 @@ export interface ChatState {
       mentionedCodexIds?: string[];
       /** 再生成時に、新回答の永続化成功後だけ置換削除する旧回答ID。 */
       _replaceAssistantMessageId?: string;
+      /** 中断の帯を残す追記では、main の競合判定を経ない旧経路を使わない。 */
+      _mastraOnly?: boolean;
+      /** 送り直し・再生成で使い続ける元の user 行。 */
+      _sourceUserMessage?: import("./chatTurnUserRow").SourceUserRow;
       /** 429 リトライの内部カウンタ（外部呼び出しでは指定しない）。
        * 上限は MAX_RATE_LIMIT_RETRIES。 */
       _rateLimitRetry?: number;

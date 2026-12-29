@@ -18,6 +18,8 @@
     "evals/nir1-capacity/**",
     "evals/fixtures/narrative/**",
     "policies/narrative/**",
+    "electron/shared/readDomain/lib/mentionSpanCases.json",
+    "electron/shared/readDomain/features/codex/aiPhaseModeFold.json",
     "src/db/generated/schema-contract.json",
     "scripts/schema-seed-ja.sql",
     "scripts/schema-seed-en.sql",

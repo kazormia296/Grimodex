@@ -9,11 +9,10 @@ export function useInterruptedRun() {
     selection ? state.byConversation.get(selection.key) : undefined,
   );
   if (resuming) return { ...resuming, isResuming: true };
-  if (
-    !selection ||
-    typeof status !== "object" ||
-    status.phase === "waiting_for_recovery"
-  )
+  if (!selection || typeof status !== "object") return null;
+  if (status.status === "unavailable" && "runId" in status)
+    return { selection, run: status, isResuming: false };
+  if (!("phase" in status) || status.phase === "waiting_for_recovery")
     return null;
   return { selection, run: status, isResuming: false };
 }

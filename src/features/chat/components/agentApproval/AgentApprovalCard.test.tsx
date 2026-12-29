@@ -6,6 +6,7 @@ import {
   fireEvent,
   render,
   screen,
+  within,
 } from "@testing-library/react";
 import type {
   AgentApprovalCard as Card,
@@ -124,6 +125,16 @@ afterEach(() => {
 });
 
 describe("AgentApprovalCard", () => {
+  it("groups all codex update fields without owners under protected only", async () => {
+    await mount(fakeApi(awaiting(UPDATE)).api);
+
+    const heading = screen.getByRole("heading");
+    expect(heading).toHaveTextContent(`${K}.owner.protected`);
+    const group = within(heading.parentElement!);
+    expect(group.getByTestId("approval-after-summary")).toBeInTheDocument();
+    expect(group.getByTestId("approval-after-aliases")).toBeInTheDocument();
+  });
+
   it("shows both sides, sends only the decision and waits for the outcome", async () => {
     const { api, changed } = fakeApi(awaiting(UPDATE));
     await mount(api);
@@ -497,6 +508,7 @@ describe("AgentApprovalCard", () => {
       type: ["character", "location", "item", "lore"],
       kind: ["generic", "birth", "death"],
       precision: ["exact", "approx", "unknown"],
+      dateOrigin: ["app-provisional"],
       startGranularity: ["none", "season", "year", "month", "day", "time"],
       endGranularity: ["none", "season", "year", "month", "day", "time"],
       loadBearing: ["critical", "supporting", "optional"],
@@ -508,7 +520,7 @@ describe("AgentApprovalCard", () => {
         ).not.toEqual([value]);
     const fields = [
       "type name summary content aliases parentId title intent notes",
-      "loadBearing payoffConfirmed abandoned sceneId note kind precision",
+      "loadBearing payoffConfirmed abandoned sceneId note kind precision dateOrigin",
       "primaryCodexId locationCodexId startTime endTime startMinute endMinute",
       "startGranularity endGranularity revealSceneId participantCodexIds",
       "sceneIds",
@@ -519,6 +531,12 @@ describe("AgentApprovalCard", () => {
       i18nMock.t(fieldLabelKey(field, "update_event"));
       i18nMock.t(fieldLabelKey(field, "create_snippet"));
     }
+    expect(ja.chronicle.dateOriginLabel).toBe("日付の由来");
+    expect(en.chronicle.dateOriginLabel).toBe("Date origin");
+    expect(ja.chronicle.dateOrigin.provisional).toBe("アプリが仮に入れた日付");
+    expect(en.chronicle.dateOrigin.provisional).toBe(
+      "Provisional date added by the app",
+    );
     valueLines("abandoned", { kind: "flag", value: true }, context);
     valueLines("abandoned", { kind: "flag", value: false }, context);
     valueLines("notes", null, context);

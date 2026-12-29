@@ -51,8 +51,10 @@ const { capture, phases, rememberDeleted } = vi.hoisted(() => ({
   phases: vi.fn(),
   rememberDeleted: vi.fn(),
 }));
-vi.mock("@/features/concurrency/externalWriteFeedRead", () => ({
-  resetDeniedPolls: vi.fn(),
+vi.mock("@/features/concurrency/externalWriteFeedRead", async (load) => ({
+  ...(await load<object>()),
+  clearHistoryForRestore: vi.fn(),
+  resetFeedReadState: vi.fn(),
   fetchExternalRows: async () => [
     { sequence: 1, domain: "codex", entityType: "codex_entry", entityId: id },
   ],

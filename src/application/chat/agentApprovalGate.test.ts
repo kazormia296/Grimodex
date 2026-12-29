@@ -250,6 +250,7 @@ describe("書き換えの承認関門", () => {
   it.each([
     ["event_field_locked", locked],
     ["event_no_change", noChange],
+    ["too_many_approvals", "承認を求められる数の上限を超えた。"],
   ] as const)("%s の文を道具の記録と AI の両方に渡す", async (reason, text) => {
     const { start, deps } = setupGate();
     deps.begin.mockResolvedValue({ kind: "refused", reason });

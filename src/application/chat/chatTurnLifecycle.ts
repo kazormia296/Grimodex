@@ -157,6 +157,8 @@ export function captureRouteIsEligible(
     commandInstruction === undefined &&
     options?.overrideAgentMode === undefined &&
     !options?._replaceAssistantMessageId &&
+    // 保存済みの行を使い続ける回は capture しない（capture は行を新しく作る）。
+    !options?._sourceUserMessage &&
     !options?.relationPath &&
     !options?.mentionedSceneIds?.length &&
     !options?.mentionedCodexIds?.length,
@@ -549,10 +551,12 @@ export function createChatTurnLifecycle(
     // Flush while this turn still owns the identity; flushDelta deliberately
     // rejects stale owners, so clearing the id first would drop the final frame.
     turnRuntime.flushPendingDelta();
+    // オフの回も本体の保存結果を待つ。先に部分本文を書き始めると二重保存になる。
     const agentTransportWillFinalize = Boolean(
-      stoppedControl?.transportStarted && stoppedControl.surface === "agent",
+      stoppedControl?.transportStarted &&
+      (stoppedControl.surface === "agent" || turnRuntime.hasActiveMastraTurn()),
     );
-    if (stoppedControl?.transportStarted && stoppedControl.surface === "chat") {
+    if (stoppedControl?.transportStarted && !agentTransportWillFinalize) {
       turnRuntime.finalizeStoppedStream();
     }
     // Keep the turn claim while a committed capture is awaiting its exact
@@ -604,7 +608,7 @@ export function createChatTurnLifecycle(
     if (!agentTransportWillFinalize) {
       turnRuntime.runStreamCleanup();
     }
-    get()._cancelPendingUserQuestion();
+    get()._cancelPendingUserQuestion(stoppedSessionId);
     set({
       isStreaming: agentTransportWillFinalize,
       agentProgress: null,

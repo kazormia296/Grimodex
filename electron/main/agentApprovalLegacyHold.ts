@@ -38,7 +38,10 @@ interface LegacyAgentApprovalHoldDependencies {
   backend: Pick<NapiBackendLike, "dbExecute">;
   profile: ExchangeOwner["profile"];
   recorder: AgentRunResolver & AgentRunApprovalPort;
-  runs: Pick<ReturnType<typeof createAgentApprovalRuns>, "hold" | "opened">;
+  runs: Pick<
+    ReturnType<typeof createAgentApprovalRuns>,
+    "hold" | "opened" | "acquireWait"
+  >;
   waits: Pick<ReturnType<typeof createAgentApprovalWaits>, "register">;
   createExchange?: CreateExchange;
   newId?: ExchangeOptions["newId"];
@@ -123,6 +126,7 @@ export function createLegacyAgentApprovalHold({
         },
         {
           port: recorder,
+          acquireWait: runs.acquireWait,
           buildCard: buildAgentApprovalCard,
           now,
           newId,

@@ -24,7 +24,11 @@ import {
   type CodexSortOrder,
 } from "./codexStore";
 import { listCodexMatchTargets } from "./api";
-import { buildDuplicateCodexEntry } from "./buildDuplicateCodexEntry";
+import {
+  buildDuplicateCodexEntry,
+  DuplicateSourceUnsettledError,
+} from "./buildDuplicateCodexEntry";
+import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
 import { isEntryUnverified } from "./entryExclusion";
 import { hasExternalEditConflictForId } from "@/lib/externalEditConflictRegistry";
 import {
@@ -68,6 +72,18 @@ import {
 } from "@/features/project/projectStore";
 
 let newEntryQueue: Promise<unknown> = Promise.resolve();
+/** 複製の保存待ちの間の項目。同じ項目の複製は重ねない。 */
+const duplicatingIds = new Set<string>();
+
+/** 項目が、タグの絞り込みに入るか。絞り込みが空なら、どの項目も入る。 */
+function matchesTagFilter(
+  entry: Pick<CodexEntry, "tagsCache">,
+  selectedTags: ReadonlySet<string>,
+): boolean {
+  if (selectedTags.size === 0) return true;
+  const tags = parseTags(entry.tagsCache).map((t) => t.name);
+  return [...selectedTags].some((tag) => tags.includes(tag));
+}
 
 function runNewEntryInOrder<T>(task: () => Promise<T>): Promise<T> {
   const run = newEntryQueue.then(task, task);
@@ -775,10 +791,7 @@ export function CodexManagementPanel({
   // S1: tag-filtered entries
   const tagFilteredEntries = useMemo(() => {
     if (selectedTags.size === 0) return entries;
-    return entries.filter((e) => {
-      const tags = parseTags(e.tagsCache).map((t) => t.name);
-      return [...selectedTags].some((tag) => tags.includes(tag));
-    });
+    return entries.filter((e) => matchesTagFilter(e, selectedTags));
   }, [entries, selectedTags]);
 
   // Sorted entries (client-side, only for non-category sorts)
@@ -977,23 +990,54 @@ export function CodexManagementPanel({
 
   const handleDuplicate = useCallback(
     async (id: string) => {
-      const projectId = getCurrentProjectId();
-      const authority = captureMutationAuthority(
-        projectId,
-        getCurrentProjectId,
-      );
-      const data = await buildDuplicateCodexEntry(projectId, id).catch(() => {
-        if (isCurrentMutationAuthority(authority)) {
-          toast.error(t("codex.store.createFailed"));
+      if (duplicatingIds.has(id)) return;
+      duplicatingIds.add(id);
+      try {
+        const projectId = getCurrentProjectId();
+        const authority = captureMutationAuthority(
+          projectId,
+          getCurrentProjectId,
+        );
+        const data = await buildDuplicateCodexEntry(projectId, id).catch(
+          (error: unknown) => {
+            if (isCurrentMutationAuthority(authority)) {
+              const reason =
+                error instanceof DuplicateSourceUnsettledError
+                  ? error.reason
+                  : undefined;
+              if (!reason) toast.error(t("codex.store.createFailed"));
+              else
+                toast.error(t("codex.store.createFailed"), {
+                  description:
+                    reason === "editConflict"
+                      ? t("codex.store.editConflict")
+                      : t("codex.store.updateFailed"),
+                });
+            }
+          },
+        );
+        if (!data || !isCurrentMutationAuthority(authority)) return;
+        const newEntry = await create(data).catch(() => undefined);
+        if (!newEntry) return;
+        // 詳細欄に入力中なら選択を移さず、写しは一覧に出す。
+        const active = document.activeElement;
+        const typing =
+          active instanceof HTMLElement &&
+          active.closest('[data-testid="codex-detail-panel"]') !== null &&
+          active.matches('input, textarea, [contenteditable="true"]');
+        if (!typing) {
+          setActiveDetailTab("details");
+          setSelectedEntry(newEntry);
+          if (isStackMode) setShowDetail(true);
         }
-      });
-      if (!data || !isCurrentMutationAuthority(authority)) return;
-      const newEntry = await create(data).catch(() => undefined);
-      if (!newEntry) return;
-      setActiveDetailTab("details");
-      setSelectedEntry(newEntry);
-      setScrollToEntryId(newEntry.id);
-      if (isStackMode) setShowDetail(true);
+        // タグの絞り込みで写しが隠れる時だけ外す。保存を待つ間に変えた絞り込みで判定する。
+        setSelectedTags((prev) =>
+          matchesTagFilter(newEntry, prev) ? prev : new Set(),
+        );
+        setScrollToEntryId(newEntry.id);
+      } finally {
+        duplicatingIds.delete(id);
+      }
     },
     [create, isStackMode, setSelectedEntry, t],
   );
@@ -1010,7 +1054,9 @@ export function CodexManagementPanel({
 
   const handleChangeType = useCallback(
     async (seen: CodexEntry, newType: string) => {
-      await update(seen.id, { type: newType as CodexEntryType }, { seen });
+      await trackPendingEditorWrite(
+        update(seen.id, { type: newType as CodexEntryType }, { seen }),
+      );
     },
     [update],
   );
@@ -1052,7 +1098,9 @@ export function CodexManagementPanel({
         name !== renameTarget.entry.name.trim() &&
         name !== seen.name.trim()
       ) {
-        const outcome = await update(seen.id, { name }, { seen });
+        const outcome = await trackPendingEditorWrite(
+          update(seen.id, { name }, { seen }),
+        );
         if (!outcome.persisted) {
           failedRename.current = {
             ...renameTarget,

@@ -1,10 +1,11 @@
 use anyhow::Context;
 use grimodex_core::workspace_schema::{
-    codex_fts_has_entry_id, has_current_schema_checkpoint_invariants, has_v53_common_invariants,
+    codex_fts_has_entry_id, has_author_reveal_scene_column,
+    has_current_schema_checkpoint_invariants, has_v53_common_invariants,
     has_v54_schema_checkpoint_invariants, has_v55_codex_fts, has_v55_schema_checkpoint_invariants,
-    has_author_reveal_scene_column, has_v56_checkpoint_invariants_without_author_column,
-    CODEX_FTS_DIRTY_TRIGGERS,
-    LEGACY_CODEX_FTS_TRIGGERS, STRUCTURE_HEALTH_V54_DDL,
+    has_v56_checkpoint_invariants_without_author_column, has_v57_checkpoint_invariants,
+    has_v58_checkpoint_invariants, CODEX_FTS_DIRTY_TRIGGERS, LEGACY_CODEX_FTS_TRIGGERS,
+    STRUCTURE_HEALTH_V54_DDL,
 };
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
 use std::time::Duration;
@@ -509,15 +510,42 @@ impl Database {
     }
 
     pub fn migrate(&self) -> anyhow::Result<()> {
-        self.migrate_impl(false)
+        self.migrate_impl(false)?;
+        self.retry_discarded_messages();
+        Ok(())
+    }
+
+    // 後片付けだけは控えを残して次の open に回す。移行と必須の復旧は対象外。
+    fn retry_discarded_messages(&self) {
+        if let Err(error) = self.try_retry_discarded_messages() {
+            tracing::warn!(
+                reason = crate::agent_runs::cleanup_failure_kind(&error),
+                "discarded run cleanup deferred"
+            );
+        }
+    }
+
+    fn try_retry_discarded_messages(&self) -> anyhow::Result<()> {
+        let mut conn = self.lock_conn()?;
+        if conn
+            .prepare(
+                "SELECT 1 FROM agent_runs WHERE status='discarded' AND checkpoint IS NOT NULL",
+            )?
+            .exists([])?
+        {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            crate::agent_runs::retry_discarded(&tx)?;
+            tx.commit()?;
+        }
+        Ok(())
     }
 
     /// Open-time operational recovery for a DB that already satisfies the
     /// current schema checkpoint. Must not run schema DDL — Gate A requires
     /// upgrades to go through the shadow migration supervisor instead.
     pub(crate) fn recover_open_time_state_without_schema_ddl(&self) -> anyhow::Result<()> {
-        let conn = self.lock_conn()?;
-        Self::recover_interrupted_post_effect_runs(&conn)?;
+        Self::recover_interrupted_post_effect_runs(&*self.lock_conn()?)?;
+        self.retry_discarded_messages();
         Ok(())
     }
 
@@ -577,15 +605,22 @@ impl Database {
         if (current == 56
             && has_context_mode()?
             && has_v56_checkpoint_invariants_without_author_column(&conn)?)
+            || (current == 57 && has_context_mode()? && has_v57_checkpoint_invariants(&conn)?)
+            || (current == 58
+                && has_context_mode()?
+                && has_v56_checkpoint_invariants_without_author_column(&conn)?
+                && (!has_author_reveal_scene_column(&conn)?
+                    || has_v58_checkpoint_invariants(&conn)?))
             || (current == 55 && has_v55_schema_checkpoint_invariants(&conn)?)
             || (current == 54 && has_v54_schema_checkpoint_invariants(&conn)?)
             || (current == 53 && has_v53_common_invariants(&conn)?)
             || (current == SCHEMA_VERSION
                 && has_context_mode()?
                 && has_v56_checkpoint_invariants_without_author_column(&conn)?
-                && !has_author_reveal_scene_column(&conn)?)
+                && (!has_author_reveal_scene_column(&conn)?
+                    || !grimodex_core::workspace_schema::has_trash_link_storage(&conn)?))
         {
-            // v56 で作者の開示場面の列だけが欠けた場合も、既存行を変える旧移行を通さない。
+            // 作者の開示場面とゴミ箱の表は既存の行を保つ差分移行で追加する。
             let upgrade = conn.savepoint()?;
             Self::finish_schema_upgrade(&upgrade)?;
             upgrade.commit()?;
@@ -2651,6 +2686,7 @@ impl Database {
                                    CHECK(end_granularity IN ('none','season','year','month','day','time')),
                 precision        TEXT NOT NULL DEFAULT 'exact'
                                    CHECK(precision IN ('exact','approx','unknown')),
+                date_origin TEXT NULL CHECK (date_origin IS NULL OR date_origin = 'app-provisional'),
                 kind             TEXT NOT NULL DEFAULT 'generic'
                                    CHECK(kind IN ('generic','birth','death')),
                 secret           INTEGER NOT NULL DEFAULT 0,
@@ -2711,6 +2747,13 @@ impl Database {
         )?;
         // 出来事の詳細（リッチテキスト = ProseMirror JSON）。既存 DB へは素 ALTER で追加。
         Self::add_column_if_missing(&conn, "events", "detail", "TEXT")?;
+        // 承認で仮の日付を使った由来（既定 NULL）。補完の日付の書込みより前に欄を揃える。
+        Self::add_column_if_missing(
+            &conn,
+            "events",
+            "date_origin",
+            "TEXT NULL CHECK (date_origin IS NULL OR date_origin = 'app-provisional')",
+        )?;
 
         // 出来事への参加 codex（多対多）。主参加は events.primary_codex_id。
         // src/db/schema.ts の eventParticipants とミラー。
@@ -5086,12 +5129,22 @@ impl Database {
         }
         conn.execute_batch(grimodex_core::codex_state_storage::CODEX_STATE_V56_DDL)?;
         conn.execute_batch(grimodex_core::workspace_schema::NARRATIVE_CODEX_CONTEXT_V57_DDL)?;
+        conn.execute_batch(grimodex_core::workspace_schema::NARRATIVE_AUTHOR_ORDERS_V58_DDL)?;
+        Self::add_column_if_missing(
+            conn,
+            "events",
+            "date_origin",
+            "TEXT NULL CHECK (date_origin IS NULL OR date_origin = 'app-provisional')",
+        )?;
         Self::add_column_if_missing(
             conn,
             "events",
             "author_reveal_scene_id",
             "TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL",
         )?;
+        for (_, ddl) in grimodex_core::workspace_schema::TRASH_LINK_TABLES {
+            conn.execute_batch(ddl)?;
+        }
         // Install the per-table clock triggers after all schema additions.
         crate::write_clock::install_write_clock_in_tx(conn)?;
         anyhow::ensure!(
@@ -11080,6 +11133,16 @@ fn table_digests(
     conn: &Connection,
     omit_author_column: bool,
 ) -> anyhow::Result<std::collections::BTreeMap<String, [u8; 32]>> {
+    projected_digests(conn, |table, name| {
+        !(omit_author_column && table == "events" && name == "author_reveal_scene_id")
+    })
+}
+
+#[cfg(test)]
+fn projected_digests(
+    conn: &Connection,
+    include: impl Fn(&str, &str) -> bool,
+) -> anyhow::Result<std::collections::BTreeMap<String, [u8; 32]>> {
     use grimodex_core::write_clock::quote_identifier;
     use sha2::{Digest, Sha256};
     let mut result = std::collections::BTreeMap::new();
@@ -11091,10 +11154,7 @@ fn table_digests(
         let columns = stmt
             .column_names()
             .enumerate()
-            .filter_map(|(i, name)| {
-                (!(omit_author_column && table == "events" && name == "author_reveal_scene_id"))
-                    .then_some(i)
-            })
+            .filter_map(|(i, name)| include(&table, name).then_some(i))
             .collect::<Vec<_>>();
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -11133,7 +11193,9 @@ mod tests {
     };
     use std::time::{Duration, Instant};
 
+    mod author_orders;
     mod codex_context;
+    mod trash_links;
 
     fn sqlite_schema_objects(conn: &Connection) -> anyhow::Result<Vec<(String, String)>> {
         let mut stmt =
@@ -11582,14 +11644,16 @@ mod tests {
                                 trigger_name: "grimodex_clock_codex_state_changes_au",
                                 ..
                             },
-                        )
-                        | (
+                        ) => Authorization::Deny,
+                        (
                             Failure::Stamp,
                             AuthAction::Pragma {
                                 pragma_name: "user_version",
-                                pragma_value: Some("57"),
+                                pragma_value: Some(value),
                             },
-                        ) => Authorization::Deny,
+                        ) if value == grimodex_core::SCHEMA_VERSION.to_string() => {
+                            Authorization::Deny
+                        }
                         _ => Authorization::Allow,
                     }
                 }))?;

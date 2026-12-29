@@ -740,6 +740,78 @@ export interface IdentityCorrectionExtractionApplyItemInput {
   };
 }
 
+export interface LinkSnapshot {
+  receiptId: string;
+  count: number;
+  unreadable: number;
+}
+
+export const LINK_KINDS = [
+  "detail",
+  "relation",
+  "tag",
+  "scenePin",
+  "quickPin",
+  "dismissed",
+  "participant",
+  "foreshadow",
+  "spotlight",
+  "anchor",
+  "reveal",
+  "authorReveal",
+  "unknown",
+  // 控えない紐づけは、件数だけを返す。
+  "label",
+  "setups",
+  "payoffScene",
+  "payoffs",
+  "payoffSupport",
+  "codexLink",
+  "plot",
+  "sceneEvent",
+  "phaseAnchor",
+  "snippetScene",
+  "chatSession",
+  "mapPosition",
+  "mapEdge",
+  "versions",
+  "povCharacter",
+  "location",
+  "eventPrimary",
+  "eventLocation",
+  "childEntry",
+] as const;
+export const LINK_REASONS = [
+  "missing",
+  "mismatch",
+  "occupied",
+  "unreadable",
+  "withheld",
+  "notRestored",
+  "notSaved",
+] as const;
+
+export interface SkippedLink {
+  kind: (typeof LINK_KINDS)[number];
+  reason: (typeof LINK_REASONS)[number];
+  count: number;
+}
+
+export interface LinkRestoreResult {
+  skippedLinks?: SkippedLink[];
+  linksExpired?: boolean;
+}
+
+export interface CodexRestoreResult extends LinkRestoreResult {
+  brokenLinks?: ("entryHidden" | "phaseHidden")[];
+}
+
+export interface DeletedSnippetFields {
+  linkSnapshot?: LinkSnapshot;
+  usageCount?: number;
+  sourceChatMessageId?: string | null;
+}
+
 export interface DeletedCodexPhase {
   id: string;
   entryId: string;
@@ -756,6 +828,7 @@ export interface DeletedCodexPhase {
 
 /** codex_delete の応答。控えは削除を実行した時だけ添える。 */
 export interface CodexDeleteResult {
+  linkSnapshot?: LinkSnapshot;
   entityId: string;
   version: number;
   changeEventUid: string;
@@ -981,6 +1054,8 @@ export interface NapiBackendLike {
     projectId: string,
     eventId: string,
   ): Promise<string>;
+  codexRelationExtractionRecordIds?(projectId: string): Promise<string>;
+  chronicleAiEventList?(projectId: string): Promise<string>;
   authorDeclarationSummary?(projectId: string): Promise<string>;
   eventSetParticipants?(payload: unknown): Promise<string>;
   projectCalendarUpsert?(payload: unknown): Promise<string>;
@@ -1326,6 +1401,10 @@ export interface NapiBackendLike {
   nir1EntityRelationRevisionPrepare?(
     payload: unknown,
     workspaceBinding: unknown,
+  ): Promise<string>;
+  nir1EntityRelationBulkReviewList?(
+    payload: unknown,
+    callerIdentity?: string,
   ): Promise<string>;
   /** Cold reader for an explicitly human-approved typed Revision. */
   nir1EntityRelationRevisionRead?(
@@ -1715,6 +1794,9 @@ export interface NapiBackendLike {
   ): Promise<string>;
   narrativeExtractionGetRunReviewBundle(payload: unknown): Promise<string>;
   narrativeExtractionAppendRevision(payload: unknown): Promise<string>;
+  narrativeExtractionDiscardUnreadableD4Proposal?(
+    payload: unknown,
+  ): Promise<string>;
   narrativeExtractionAppendDecision(payload: unknown): Promise<string>;
   narrativeExtractionAppendHumanDecision(payload: unknown): Promise<string>;
   narrativeExtractionChronicleBulkApprove(payload: unknown): Promise<string>;
@@ -1729,6 +1811,9 @@ export interface NapiBackendLike {
   narrativeExtractionGetCommitStatus(payload: unknown): Promise<string>;
   narrativeExtractionUndoCommit(payload: unknown): Promise<string>;
   narrativeExtractionRedoCommit(payload: unknown): Promise<string>;
+  narrativeAuthorOrderCreate?(payload: unknown): Promise<string>;
+  narrativeAuthorOrderList?(projectId: string): Promise<string>;
+  narrativeAuthorOrderCancel?(payload: unknown): Promise<string>;
   // Structure health: author decision
   narrativeStructureHealthDecide?(payload: unknown): Promise<string>;
   // Structure health: author reads
@@ -1911,6 +1996,21 @@ function requireString(args: CommandArgs, key: string, cmd: string): string {
     );
   }
   return value;
+}
+
+function requireD4DiscardProposalArgs(args: CommandArgs): CommandArgs {
+  const command = "narrative_extraction_discard_unreadable_d4_proposal";
+  const keys = Object.keys(args).sort();
+  if (keys.join(",") !== "projectId,proposalId") {
+    throw new Error(`invalid args for command \`${command}\``);
+  }
+  for (const key of keys) {
+    const value = requireString(args, key, command);
+    if (value.trim().length === 0 || value.length > 512) {
+      throw new Error(`invalid args \`${key}\` for command \`${command}\``);
+    }
+  }
+  return { projectId: args.projectId, proposalId: args.proposalId };
 }
 
 function requireCanonicalPositiveDecimalString(
@@ -2437,6 +2537,60 @@ const STRUCTURE_HEALTH_DECIDE_DECISIONS: ReadonlySet<string> = new Set([
   "reopen",
 ]);
 const STRUCTURE_HEALTH_DECIDE_IDENTIFIER_MAX_BYTES = 256;
+
+function requireAuthorOrderWrite(
+  args: CommandArgs,
+  command: "narrative_author_order_create" | "narrative_author_order_cancel",
+): CommandArgs {
+  requireExactKeys(args, ["payload"], command);
+  const payload = requireCanonicalWriterIdentity(args, command, [
+    "human-direct",
+  ]);
+  const cancel = command === "narrative_author_order_cancel";
+  requireExactKeys(
+    payload,
+    [
+      "projectId",
+      "seen",
+      ...HUMAN_DIRECT_WRITE_CONTEXT_KEYS,
+      ...(cancel ? ["orderId", "rowVersion"] : ["before", "after"]),
+    ],
+    command,
+  );
+  if (cancel) {
+    requireNonEmptyString(payload, "orderId", command);
+    requireNonNegativeSafeInteger(payload, "rowVersion", command);
+  }
+  const seen = requireRecord(payload, "seen", command);
+  requireExactKeys(seen, ["before", "after"], command);
+  for (const key of ["before", "after"]) {
+    if (cancel && seen[key] === null) continue;
+    const scene = typeof seen[key] !== "number";
+    if (scene) {
+      if (!chronicleChecks.sceneSeen(seen[key]))
+        throw new Error(`invalid scene seen for command \`${command}\``);
+      requireNonNegativeSafeInteger(
+        requireRecord(seen, key, command),
+        "version",
+        command,
+      );
+    } else {
+      requireNonNegativeSafeInteger(seen, key, command);
+    }
+    if (!cancel) {
+      const end = requireRecord(payload, key, command);
+      if (end.kind !== (scene ? "scene" : "event")) {
+        throw new Error(
+          `invalid args \`${key}.kind\` for command \`${command}\``,
+        );
+      }
+      const id = end.kind === "scene" ? "sceneId" : "eventId";
+      requireExactKeys(end, ["kind", id], command);
+      requireNonEmptyString(end, id, command);
+    }
+  }
+  return payload;
+}
 
 function requireStructureHealthDecidePayload(args: CommandArgs): CommandArgs {
   const command = "narrative_structure_health_decide";
@@ -3021,7 +3175,7 @@ function requireForeshadowVersionedPatch(
   return patch;
 }
 
-const IDENTITY_CORRECTION_WRITE_CONTEXT_KEYS = [
+const HUMAN_DIRECT_WRITE_CONTEXT_KEYS = [
   "requestId",
   "sessionId",
   "writerSessionId",
@@ -3069,7 +3223,7 @@ function requireIdentityCorrectionWritePayload(
       ...(isRetire
         ? ["projectId", "previousRevisionId", "context"]
         : ["projectId", "fields", "context"]),
-      ...IDENTITY_CORRECTION_WRITE_CONTEXT_KEYS,
+      ...HUMAN_DIRECT_WRITE_CONTEXT_KEYS,
     ],
     command,
   );
@@ -4935,7 +5089,40 @@ function requireCanonicalWriterIdentity(
       `invalid authority route for command \`${command}\`: ${String(payload.authorityRoute)} is not allowed`,
     );
   }
-  return payload;
+  return checkedLinkRequest(payload, command);
+}
+
+function checkedLinkRequest(
+  payload: CommandArgs,
+  command: string,
+): CommandArgs {
+  if (!("collectLinks" in payload || "linkReceiptId" in payload))
+    return payload;
+  const { collectLinks, linkReceiptId, ...checked } = payload;
+  const replay = payload.authorityRoute === "history-replay";
+  const journal = command === "agent_apply_undo_journal";
+  if (
+    typeof collectLinks === "boolean" &&
+    (journal ||
+      ["snippet_delete", "codex_delete", "tree_node_delete"].includes(
+        command,
+      )) &&
+    (payload.authorityRoute === "human-direct" ||
+      (replay && payload.origin === "redo"))
+  )
+    checked.collectLinks = collectLinks;
+  if (
+    typeof linkReceiptId === "string" &&
+    linkReceiptId.trim() &&
+    (command === "trash_bin_create" ||
+      (replay &&
+        payload.origin === "undo" &&
+        (journal ||
+          command === "codex_create" ||
+          command === "tree_node_create")))
+  )
+    checked.linkReceiptId = linkReceiptId;
+  return checked;
 }
 
 const CANONICAL_AUTHORITY_POLICIES = {
@@ -7847,7 +8034,7 @@ function requireUndoJournalPayload(args: CommandArgs): CommandArgs {
       );
     }
   }
-  return payload;
+  return checkedLinkRequest(payload, command);
 }
 
 /** Tauri の usize を napi の u32 へ安全に写像する（必須引数）。 */
@@ -7904,7 +8091,7 @@ function isCanonicalU64Decimal(value: unknown): value is string {
   );
 }
 
-/** Validate the Impact-only SQLite revision guard without changing nested keys. */
+/** Validate the post-effect SQLite revision guard without changing nested keys. */
 function validateOptionalSqliteSourceGuard(
   args: CommandArgs,
   cmd: string,
@@ -7918,9 +8105,12 @@ function validateOptionalSqliteSourceGuard(
     }
     return;
   }
-  if (args.effect_type !== "impact_review") {
+  if (
+    args.effect_type !== "impact_review" &&
+    args.effect_type !== "consistency"
+  ) {
     throw new Error(
-      `invalid args \`source_guard\` for command \`${cmd}\`: only impact_review may use a source guard`,
+      `invalid args \`source_guard\` for command \`${cmd}\`: only impact_review or consistency may use a source guard`,
     );
   }
   const guard = requireRecord(args, "source_guard", cmd);
@@ -8717,8 +8907,85 @@ function isDeletedCodexSticky(value: unknown): value is DeletedCodexSticky {
   );
 }
 
-function parseCodexDeleteResponse(json: string): unknown {
+function isLinkSnapshot(
+  value: unknown,
+): value is LinkSnapshot & { sceneId?: unknown } {
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return false;
+  const row = value as Partial<LinkSnapshot>;
+  return (
+    typeof row.receiptId === "string" &&
+    row.receiptId.trim().length > 0 &&
+    typeof row.count === "number" &&
+    Number.isSafeInteger(row.count) &&
+    row.count >= 0 &&
+    typeof row.unreadable === "number" &&
+    Number.isSafeInteger(row.unreadable) &&
+    row.unreadable >= 0
+  );
+}
+
+function parseLinkResponse(json: string): unknown {
   const value = parseWire(json);
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return value;
+  const receipt = value as CommandArgs;
+  if (!isLinkSnapshot(receipt.linkSnapshot)) delete receipt.linkSnapshot;
+  if (typeof receipt.linksExpired !== "boolean") delete receipt.linksExpired;
+  if (Array.isArray(receipt.sceneLinkSnapshots)) {
+    receipt.sceneLinkSnapshots = receipt.sceneLinkSnapshots.filter(
+      (row) =>
+        isLinkSnapshot(row) &&
+        typeof row.sceneId === "string" &&
+        row.sceneId.trim(),
+    );
+  } else delete receipt.sceneLinkSnapshots;
+  if (Array.isArray(receipt.skippedLinks)) {
+    receipt.skippedLinks = receipt.skippedLinks.filter(
+      (row) =>
+        LINK_KINDS.includes(row?.kind) &&
+        LINK_REASONS.includes(row.reason) &&
+        Number.isSafeInteger(row.count) &&
+        row.count > 0,
+    );
+  } else delete receipt.skippedLinks;
+  return receipt;
+}
+
+function parseSnippetDeleteResponse(json: string): unknown {
+  const value = parseLinkResponse(json);
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return value;
+  const receipt = value as Record<string, unknown>;
+  const { usageCount, sourceChatMessageId } = receipt;
+  if (
+    typeof usageCount !== "number" ||
+    !Number.isSafeInteger(usageCount) ||
+    usageCount < 0
+  ) {
+    delete receipt.usageCount;
+  }
+  if (sourceChatMessageId !== null && typeof sourceChatMessageId !== "string") {
+    delete receipt.sourceChatMessageId;
+  }
+  return receipt;
+}
+
+function parseCodexCreateResponse(json: string): unknown {
+  const value = parseLinkResponse(json);
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return value;
+  const receipt = value as CommandArgs;
+  if (Array.isArray(receipt.brokenLinks)) {
+    receipt.brokenLinks = receipt.brokenLinks.filter(
+      (key) => key === "entryHidden" || key === "phaseHidden",
+    );
+  } else delete receipt.brokenLinks;
+  return receipt;
+}
+
+function parseCodexDeleteResponse(json: string): unknown {
+  const value = parseLinkResponse(json);
   if (typeof value !== "object" || value === null || Array.isArray(value))
     return value;
   const receipt = value as Record<string, unknown>;
@@ -8927,6 +9194,32 @@ function requireNir1ChangeReviewReadRequest(args: CommandArgs): CommandArgs {
     expectedWorkspacePath: args.expectedWorkspacePath,
     projectId: args.projectId,
     revisionId: args.revisionId,
+  };
+}
+
+function requireNir1EntityRelationBulkReviewList(
+  args: CommandArgs,
+): CommandArgs {
+  const command = "nir1_entity_relation_bulk_review_list";
+  requireExactKeys(
+    args,
+    ["expectedWorkspacePath", "projectId", "cursor", "limit"],
+    command,
+  );
+  const exact = (key: string) => {
+    const value = requireNonEmptyString(args, key, command);
+    if (/^[\s\u0085]|[\s\u0085]$/u.test(value)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: expected an exact string`,
+      );
+    }
+    return value;
+  };
+  return {
+    expectedWorkspacePath: exact("expectedWorkspacePath"),
+    projectId: exact("projectId"),
+    cursor: args.cursor === null ? null : exact("cursor"),
+    limit: requireIntegerInRange(args, "limit", 1, 50, command),
   };
 }
 
@@ -9228,7 +9521,7 @@ function requireChronicleTemporalInputsRequest(args: CommandArgs): CommandArgs {
   };
 }
 
-function requireChronicleTemporalInputsResponse(value: unknown): unknown {
+const chronicleChecks = (() => {
   type Check = (v: unknown) => boolean;
   const text: Check = (v) => typeof v === "string";
   const nullable =
@@ -9257,25 +9550,22 @@ function requireChronicleTemporalInputsResponse(value: unknown): unknown {
   const axis: Check = (v) => any(v) || exact(v) || unresolved(v);
   const time = nullable(Number.isSafeInteger);
   const revision = { version: Number.isSafeInteger, updatedAt: text };
+  const sceneTime = {
+    storyTimeOrder: nullable(text),
+    chronicleStartTime: time,
+    chronicleStartMinute: time,
+    chronicleStartGranularity: text,
+    chronicleEndTime: time,
+    chronicleEndMinute: time,
+    chronicleEndGranularity: text,
+    chroniclePrecision: text,
+    queryIdentity: nullable(
+      record({ timeline: axis, worldline: axis, narrativeLayer: axis }),
+    ),
+  };
   const valid = record({
     projectId: text,
-    scenes: list(
-      record({
-        sceneId: text,
-        storyTimeOrder: nullable(text),
-        chronicleStartTime: time,
-        chronicleStartMinute: time,
-        chronicleStartGranularity: text,
-        chronicleEndTime: time,
-        chronicleEndMinute: time,
-        chronicleEndGranularity: text,
-        chroniclePrecision: text,
-        queryIdentity: nullable(
-          record({ timeline: axis, worldline: axis, narrativeLayer: axis }),
-        ),
-        ...revision,
-      }),
-    ),
+    scenes: list(record({ sceneId: text, ...sceneTime, ...revision })),
     events: list(
       record({
         eventId: text,
@@ -9307,7 +9597,14 @@ function requireChronicleTemporalInputsResponse(value: unknown): unknown {
       }),
     ),
   });
-  if (!valid(value))
+  return {
+    valid,
+    sceneSeen: record({ ...sceneTime, version: Number.isSafeInteger }),
+  };
+})();
+
+function requireChronicleTemporalInputsResponse(value: unknown): unknown {
+  if (!chronicleChecks.valid(value))
     throw new Error("invalid chronicle_temporal_inputs_read response");
   return value;
 }
@@ -11239,6 +11536,23 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         ),
       ),
   },
+  // Codex 関係の抽出の記録がある関係の番号だけを返す（作者本人の作品内の読み取り、番号のみ）。
+  codex_relation_extraction_record_ids: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.codexRelationExtractionRecordIds,
+          "codexRelationExtractionRecordIds",
+        )(
+          requireStateId(
+            a,
+            "projectId",
+            "codex_relation_extraction_record_ids",
+          ),
+        ),
+      ),
+  },
   // 年表の出来事の取り込み記録と今の出来事の比較（作者本人の作品内の読み取り、DR-SRA1-S6-9）。
   // 読み取りだけ。projectId・eventId は、履歴の id と同じ規則（requireStateId）で main が検査し、
   // 空白・制御文字・lone surrogate・256 バイト超を Native へ渡す前に拒む。
@@ -11254,6 +11568,17 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           requireStateId(a, "projectId", "chronicle_event_record_comparison"),
           requireStateId(a, "eventId", "chronicle_event_record_comparison"),
         ),
+      ),
+  },
+  // 年表の AI 抽出を通って取り込まれた出来事の一覧（監査 ZIP 用の作者本人の読み取り）。読み取りだけ。
+  chronicle_ai_event_list: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.chronicleAiEventList,
+          "chronicleAiEventList",
+        )(requireStateId(a, "projectId", "chronicle_ai_event_list")),
       ),
   },
   author_declaration_summary: {
@@ -11475,7 +11800,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   },
   tree_node_create: {
     run: async (b, a) =>
-      parseWire(
+      parseLinkResponse(
         await requireNapiMethod(
           b,
           b.treeNodeCreate,
@@ -11485,7 +11810,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   },
   tree_node_delete: {
     run: async (b, a) =>
-      parseWire(
+      parseLinkResponse(
         await requireNapiMethod(
           b,
           b.treeNodeDelete,
@@ -11987,20 +12312,25 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   // structural restore の Native atomic aggregate）。
   // Tauri 側 fn 署名（src-tauri/src/commands/trash_bin.rs）との対応:
   //   create(payload: TrashBinCreatePayload) — struct 内は serde rename_all の
-  //   camelCase なので {payload} をそのまま素通しする
+  //   camelCase に合わせ、控えの受け取り ID を検査する
   //   list(project_id, limit: Option<i64>) / delete(id) / clear_all(project_id)
   //   prune(project_id, retention_days, max_count)
   trash_bin_create: {
     run: async (b, a) =>
       parseWire(
         await b.trashBinCreate(
-          requirePresent(a, "payload", "trash_bin_create"),
+          checkedLinkRequest(
+            requireRecord(a, "payload", "trash_bin_create"),
+            "trash_bin_create",
+          ),
         ),
       ),
   },
   trash_bin_restore: {
     run: async (b, a) =>
-      parseWire(await b.trashBinRestore(requireTrashBinRestorePayload(a))),
+      parseLinkResponse(
+        await b.trashBinRestore(requireTrashBinRestorePayload(a)),
+      ),
   },
   trash_bin_list: {
     run: async (b, a) =>
@@ -12060,6 +12390,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
       return null;
     },
   },
+  // 画面専用の scope: snippets_ui は言及を含む断片を検索し、all_ui は all の断片だけを同じ扱いにする。
   fts_search: {
     run: async (b, a) =>
       parseWire(
@@ -12387,6 +12718,20 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         await callPublicationEntry1(
           requireNapiMethod(b, b.nir1ChangeReviewRead, "nir1ChangeReviewRead"),
           requireNir1ChangeReviewReadRequest(a),
+          callerIdentityWire(a),
+        ),
+      ),
+  },
+  nir1_entity_relation_bulk_review_list: {
+    run: async (b, a) =>
+      parseWire(
+        await callPublicationEntry1(
+          requireNapiMethod(
+            b,
+            b.nir1EntityRelationBulkReviewList,
+            "nir1EntityRelationBulkReviewList",
+          ),
+          requireNir1EntityRelationBulkReviewList(a),
           callerIdentityWire(a),
         ),
       ),
@@ -13292,7 +13637,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   },
   codex_create: {
     run: async (b, a) =>
-      parseWire(
+      parseCodexCreateResponse(
         await requireNapiMethod(
           b,
           b.codexCreate,
@@ -13404,7 +13749,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   },
   snippet_delete: {
     run: async (b, a) =>
-      parseWire(
+      parseSnippetDeleteResponse(
         await b.snippetDelete(requireSnippetWriterPayload(a, "snippet_delete")),
       ),
   },
@@ -13454,7 +13799,9 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   },
   agent_apply_undo_journal: {
     run: async (b, a) =>
-      parseWire(await b.agentApplyUndoJournal(requireUndoJournalPayload(a))),
+      parseLinkResponse(
+        await b.agentApplyUndoJournal(requireUndoJournalPayload(a)),
+      ),
   },
   agent_foreshadow_create: {
     run: async (b, a) =>
@@ -13927,6 +14274,16 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         ),
       ),
   },
+  narrative_extraction_discard_unreadable_d4_proposal: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeExtractionDiscardUnreadableD4Proposal,
+          "narrativeExtractionDiscardUnreadableD4Proposal",
+        )(requireD4DiscardProposalArgs(a)),
+      ),
+  },
   narrative_extraction_append_decision: {
     run: async (b, a) =>
       parseWire(
@@ -14057,6 +14414,39 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
             "narrative_extraction_redo_commit",
           ),
         ),
+      ),
+  },
+  narrative_author_order_create: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeAuthorOrderCreate,
+          "narrativeAuthorOrderCreate",
+        )(requireAuthorOrderWrite(a, "narrative_author_order_create")),
+      ),
+  },
+  narrative_author_order_list: {
+    run: async (b, a) => {
+      const command = "narrative_author_order_list";
+      requireExactKeys(a, ["projectId"], command);
+      return parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeAuthorOrderList,
+          "narrativeAuthorOrderList",
+        )(requireNonEmptyString(a, "projectId", command)),
+      );
+    },
+  },
+  narrative_author_order_cancel: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeAuthorOrderCancel,
+          "narrativeAuthorOrderCancel",
+        )(requireAuthorOrderWrite(a, "narrative_author_order_cancel")),
       ),
   },
   // Structure health: author decision
@@ -14354,6 +14744,11 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
       if (args.effect_type === "impact_review") {
         throw new Error(
           "invalid args `effect_type` for command `start_post_effect_run`: impact_review requires start_post_effect_run_multi with source_guard",
+        );
+      }
+      if (args.source_guard !== undefined) {
+        throw new Error(
+          "invalid args `source_guard` for command `start_post_effect_run`: only multi consistency may use a source guard",
         );
       }
       const startPostEffectRun = requireNapiMethod(

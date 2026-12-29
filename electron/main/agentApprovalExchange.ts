@@ -42,7 +42,7 @@ export const AGENT_APPROVAL_CAPABILITY_TTL_MS = 60 * 1000;
 
 export type AgentApprovalRunHandle = Pick<
   Extract<AgentRunResolution, { readonly kind: "recorded" }>,
-  "runId" | "transact"
+  "runId" | "chatSessionId" | "transact"
 >;
 
 export interface AgentApprovalRequest {
@@ -96,6 +96,9 @@ export interface AgentApprovalGrantLike {
 
 export interface AgentApprovalExchangeDependencies<TGrant> {
   readonly port: AgentRunApprovalPort;
+  acquireWait(
+    request: AgentApprovalRequest,
+  ): ((counted: boolean) => void) | null;
   isOwnerLive?(): boolean;
   isPolicyAllowed(
     request: AgentApprovalRequest,
@@ -146,6 +149,7 @@ type AgentApprovalReopenResult<TGrant> =
       readonly completion: Promise<AgentApprovalExchangeOutcome<TGrant>>;
     }
   | { readonly kind: "superseded" }
+  | { readonly kind: "refused"; readonly reason: "too_many_approvals" }
   | { readonly kind: "unavailable" };
 
 type Settlement =
@@ -402,7 +406,7 @@ function createLiveWait(
   run: AgentApprovalRunHandle,
   signal: AbortSignal,
   setTimer: (ms: number, fn: () => void) => () => void,
-  remove: () => void,
+  remove: (settlement: Settlement) => void,
   card: AgentApprovalCard | undefined,
   now: () => number,
 ): LiveWait {
@@ -415,7 +419,7 @@ function createLiveWait(
   });
   const onAbort = () => settle({ kind: "aborted" });
 
-  function cleanup(): void {
+  function cleanup(value: Settlement): void {
     try {
       cancelTimer();
     } catch {
@@ -423,14 +427,14 @@ function createLiveWait(
     } finally {
       signal.removeEventListener("abort", onAbort);
       live.card = undefined;
-      remove();
+      remove(value);
     }
   }
 
   function settle(value: Settlement): boolean {
     if (settled) return false;
     settled = true;
-    cleanup();
+    cleanup(value);
     resolvePromise(value);
     return true;
   }
@@ -485,9 +489,12 @@ export function createAgentApprovalExchange<
     signal: AbortSignal,
     op: (version: number) => Promise<T>,
   ): Promise<T> =>
-    run.transact((version) => {
+    run.transact(async (version) => {
       if (signal.aborted) throw ABORTED;
-      return op(version);
+      const state = await op(version);
+      if (!Number.isSafeInteger(state.version) || state.version !== version + 1)
+        throw new Error("AGENT_RUN_VERSION_OR_STATUS_MISMATCH");
+      return state;
     });
 
   const policyAllowed = async (
@@ -735,6 +742,7 @@ export function createAgentApprovalExchange<
     interactionId: string,
     interactionVersion: number,
     card: AgentApprovalCard | undefined,
+    release: (counted: boolean) => void,
   ): { live: LiveWait; started: boolean } {
     // 台帳・通知・取得は、凍結した同じ控えから作る（呼び手が input を後から
     // 書き換えても、待ちの持ち主と識別子がずれない）。
@@ -754,7 +762,9 @@ export function createAgentApprovalExchange<
       captured.run,
       captured.signal,
       dependencies.setTimer,
-      () => {
+      (settlement) => {
+        // 時間切れも中断になり、同じ要求を再開できる。
+        release(settlement.kind === "answer");
         if (liveByInteraction.get(interactionId) === live)
           liveByInteraction.delete(interactionId);
       },
@@ -838,6 +848,7 @@ export function createAgentApprovalExchange<
     if (activeRequests.has(key))
       return { kind: "refused", reason: "duplicate" };
     activeRequests.add(key);
+    let release: ((counted: boolean) => void) | null | undefined;
     try {
       let modelInput: Record<string, unknown>;
       let observed: AgentApprovalObservation | null;
@@ -905,6 +916,9 @@ export function createAgentApprovalExchange<
       if (summaryBytes(target.summary) > 64 * 1024)
         return { kind: "refused", reason: "request_too_large" };
 
+      release = dependencies.acquireWait(captured);
+      if (release === null)
+        return { kind: "refused", reason: "too_many_approvals" };
       let card: AgentApprovalCard | undefined;
       let shownFields: readonly string[] | null | undefined;
       if (dependencies.buildCard) {
@@ -983,9 +997,12 @@ export function createAgentApprovalExchange<
         interactionId,
         opened.interactionVersion,
         card,
+        release,
       );
+      release = undefined;
       return await completeWait(captured, live, target, digest, shownFields);
     } finally {
+      release?.(false);
       activeRequests.delete(key);
     }
   }
@@ -1005,6 +1022,7 @@ export function createAgentApprovalExchange<
     );
     if (checked.kind === "unavailable") return checked;
 
+    let release: ((counted: boolean) => void) | null | undefined;
     try {
       const {
         interactionId,
@@ -1040,6 +1058,9 @@ export function createAgentApprovalExchange<
       const cardFacts = resolved.cardFacts;
       const target = snapshotObservation(resolved);
       if (lacksParticipantsBasis(toolName, target)) return unavailable;
+      release = dependencies.acquireWait(captured);
+      if (release === null)
+        return { kind: "refused", reason: "too_many_approvals" };
       if (!sameBasis(basis, target.basis)) {
         if (
           dependencies.isOwnerLive?.() === false ||
@@ -1088,7 +1109,9 @@ export function createAgentApprovalExchange<
         interactionId,
         interactionVersion,
         card,
+        release,
       );
+      release = undefined;
       if (!started || captured.signal.aborted) return unavailable;
 
       let expiresAt: string;
@@ -1105,6 +1128,8 @@ export function createAgentApprovalExchange<
       };
     } catch {
       return unavailable;
+    } finally {
+      release?.(false);
     }
   }
 
