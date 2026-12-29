@@ -1535,10 +1535,7 @@ export declare class Backend {
    * `api_key` はsafeStorageにキーが無い場合も空文字で注入される。
    */
   listAiModels(args: any, settings: any, apiKey: string): Promise<string>
-  /**
-   * 最小リクエストでAI接続を確認する。variant解決はテスト対象providerを設定へ
-   * 反映してから行い、OpenAI互換endpointの既定variantを正しく選ぶ。
-   */
+  /** 起動時に門が閉じている場合（配布物を含む）の接続確認に使う。門が開いている場合は使わない。 */
   testAiConnection(args: any, settings: any, apiKey: string): Promise<string>
   /**
    * main 起動時に 1 回登録する (§7.1)。コールバックは
