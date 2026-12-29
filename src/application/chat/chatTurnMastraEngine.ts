@@ -12,7 +12,14 @@ import {
   M4_READ_TOOL_NAMES,
   type M4ReadToolName,
 } from "@/../electron/shared/agentReadToolDefinitions";
-import type { MastraUiToolName } from "@/../electron/shared/mastraUiToolDefinitions";
+import {
+  MASTRA_UI_TOOL_NAMES,
+  type MastraUiToolName,
+} from "@/../electron/shared/mastraUiToolDefinitions";
+import {
+  canShowFigure,
+  SHOW_FIGURE,
+} from "@/../electron/shared/chatFigureTool";
 import type {
   MastraAgentTurnProgressUsage,
   MastraAgentTurnStartRequest,
@@ -27,13 +34,7 @@ import { parseMetadataRecord } from "./chatMessageMetadata";
 
 const MASTRA_MAIN_TOOL_NAMES = [
   ...M4_READ_TOOL_NAMES,
-  "ask_user",
-  "run_app_command",
-  "apply_layout_preset",
-  "propose_setting_change",
-  "get_ui_state",
-  "get_app_help_index",
-  "get_app_help",
+  ...MASTRA_UI_TOOL_NAMES,
 ] as const satisfies readonly (M4ReadToolName | MastraUiToolName)[];
 
 export async function loadMastraTurnEngineDependencies() {
@@ -139,6 +140,7 @@ export interface MastraTurnExecutionContext {
   isAuthorStopRequested?: () => boolean;
   onSendAccepted: () => void;
   onResponseText: (text: string) => void;
+  stream?: import("@/features/chat/chatApi").StreamCallbacks;
   updateContextUsage: (usage: MastraAgentTurnProgressUsage) => void;
   cancelBeforeTransport: () => boolean;
   onLegacyFallback: () => void;
@@ -164,6 +166,7 @@ export type MastraTurnResult =
       kind: "completed";
       result: AgentLoopResult;
       memorySaved?: boolean;
+      response: Readonly<Record<string, unknown>>;
       outputTruncatedForContinuation: boolean;
     }
   | { kind: "fallback" }
@@ -396,6 +399,7 @@ export function createMastraTurnAttempt(
     async run(context) {
       recoveryContext = context;
       if (!admitted) {
+        if (context.stream) throw new Error("MASTRA_AGENT_TURN_FAILED");
         context.onLegacyFallback();
         return context.cancelBeforeTransport()
           ? { kind: "cancelled" }
@@ -433,12 +437,17 @@ export function createMastraTurnAttempt(
           getSessionId: () => context.chatSessionId,
           dismissNote: context.dismissNote,
         };
-        unregisterQuestion =
-          await dependencies.registerMastraAgentTurnResponder(
-            input.turnId,
-            context.assertAuthority,
-            askUserContext,
-          );
+        if (!context.stream)
+          unregisterQuestion =
+            await dependencies.registerMastraAgentTurnResponder(
+              input.turnId,
+              context.assertAuthority,
+              askUserContext,
+              {
+                projectId: context.projectId,
+                currentSceneId: context.currentSceneId,
+              },
+            );
         unregisterProgress = await dependencies.listenMastraAgentTurnProgress(
           input.turnId,
           (progress) => {
@@ -452,7 +461,10 @@ export function createMastraTurnAttempt(
               }
             } else if (event.kind === "response-text") {
               shownText += event.text;
-              if (context.bindingIsCurrent()) setAssistantContent(shownText);
+              if (context.bindingIsCurrent()) {
+                if (context.stream) context.stream.onTextDelta(event.text);
+                else setAssistantContent(shownText);
+              }
             } else if (event.kind === "tool") {
               context.set({
                 agentProgress: {
@@ -474,6 +486,7 @@ export function createMastraTurnAttempt(
           route.outputBudget.requestMaxOutputTokens ?? route.wireOutputTokens;
         const thinking = route.thinking.thinking;
         const request: Omit<MastraAgentTurnStartRequest, "writerSessionId"> = {
+          ...(context.stream ? { agentOff: true } : {}),
           turnId: input.turnId,
           chatSessionId: context.chatSessionId,
           projectId: context.projectId,
@@ -528,9 +541,16 @@ export function createMastraTurnAttempt(
             },
             fallbackSystem: context.fallbackSystem,
           },
-          tools: context.tools.map(
-            (tool) => tool.name as MastraAgentTurnStartRequest["tools"][number],
-          ),
+          tools: context.tools
+            .filter(
+              ({ name }) =>
+                name !== SHOW_FIGURE ||
+                canShowFigure(route.provider, route.toolProtocol),
+            )
+            .map(
+              (tool) =>
+                tool.name as MastraAgentTurnStartRequest["tools"][number],
+            ),
         };
 
         context.assertAuthority();
@@ -598,6 +618,7 @@ export function createMastraTurnAttempt(
         if (outcome.kind === "refused") {
           dependencies.abandonPendingAiAuditExecution(input.turnId);
           auditReservation = false;
+          if (context.stream) throw new Error("MASTRA_AGENT_TURN_FAILED");
           if (outcome.reason === "gate-closed") gateClosedObserved = true;
           // Reply text is already shown: the turn fails here, and `admitted` stays
           // true, as for the other throws after dispatch. The legacy path would run
@@ -623,26 +644,43 @@ export function createMastraTurnAttempt(
         if (outcome.kind === "invalid-response") {
           dependencies.completePendingAiAuditExecution(input.turnId);
           auditReservation = false;
-          throw new Error("Invalid Mastra agent turn response");
+          throw new Error(
+            context.stream
+              ? "MASTRA_AGENT_TURN_FAILED"
+              : "Invalid Mastra agent turn response",
+          );
         }
 
         dependencies.completePendingAiAuditExecution(input.turnId);
         auditReservation = false;
         const result = toAgentLoopResult(outcome.response, outcome.loopResult);
         if (context.isCurrentTurn() && context.bindingIsCurrent()) {
-          context.onResponseText(result.finalText);
-          setAssistantContent(result.finalText);
+          if (context.stream) {
+            if (
+              result.finalText.startsWith(shownText) &&
+              result.finalText.length > shownText.length
+            )
+              context.stream.onTextDelta(
+                result.finalText.slice(shownText.length),
+              );
+          } else {
+            context.onResponseText(result.finalText);
+            setAssistantContent(result.finalText);
+          }
         }
         return {
           kind: "completed",
           result,
           memorySaved: outcome.memorySaved,
+          response: outcome.response,
           // Preserve the existing eligibility for the Continue action.
           outputTruncatedForContinuation:
             outcome.response.stopReason === "max_tokens",
         };
       } catch (error) {
         if (!startInvoked) {
+          if (context.stream)
+            throw new Error("MASTRA_AGENT_TURN_FAILED", { cause: error });
           admitted = false;
           context.onLegacyFallback();
           return context.cancelBeforeTransport()
@@ -652,6 +690,7 @@ export function createMastraTurnAttempt(
         // Only the author's Stop button keeps the shown text.
         // Any other failure removes it before the failure is recorded.
         if (
+          !context.stream &&
           shownText &&
           !(
             context.isCurrentTurn() &&

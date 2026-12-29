@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/lib/tauri", () => ({ invoke: mocks.invoke }));
 vi.mock("@/application/project/currentProjectAuthority", () => ({
   getCurrentProjectId: () => mocks.currentProjectId,
+  subscribeCurrentProjectChange: () => () => false,
 }));
 vi.mock("@/features/semantic-search/scheduler", () => ({
   scheduleCodexIndex: vi.fn(),

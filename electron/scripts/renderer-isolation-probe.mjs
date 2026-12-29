@@ -36,6 +36,8 @@ import { fileURLToPath } from "node:url";
 
 import esbuild from "esbuild";
 
+import { viewPassed, withViewObserver } from "./packaged-smoke/view-probe.mjs";
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..", "..");
 const DEFAULT_RECORD = path.join(here, "renderer-isolation-probe.record.json");
@@ -207,10 +209,12 @@ function electronBinary() {
   return path.join(electronDir, "dist", rel);
 }
 
-function runElectron({ work, bundle, dist, port, nonce, args }) {
+function runElectron({ work, bundle, dist, port, viewPort, nonce, args }) {
   const env = { ...process.env };
   // desktop への漏れを断つ（electron-spike-isolation）。
   for (const key of [
+    "DISPLAY",
+    "XAUTHORITY",
     "WAYLAND_DISPLAY",
     "WAYLAND_SOCKET",
     "XDG_SESSION_TYPE",
@@ -227,7 +231,19 @@ function runElectron({ work, bundle, dist, port, nonce, args }) {
     delete env[key];
   }
   env.ELECTRON_OZONE_PLATFORM_HINT = "x11";
+  env.HOME = path.join(work, "home");
+  for (const key of [
+    "CONFIG_HOME",
+    "DATA_HOME",
+    "CACHE_HOME",
+    "STATE_HOME",
+    "RUNTIME_DIR",
+  ]) {
+    env[`XDG_${key}`] = path.join(env.HOME, key);
+    fs.mkdirSync(env[`XDG_${key}`], { recursive: true, mode: 0o700 });
+  }
   env.PROBE_USER_DATA = path.join(work, "userData");
+  env.PROBE_VIEW_PORT = String(viewPort);
   env.PROBE_DIST = dist;
   env.PROBE_RESULT = path.join(work, "result.json");
   env.PROBE_PORT = String(port);
@@ -389,14 +405,19 @@ async function main() {
   const canary = await startCanary();
   try {
     const { bundle, dist } = await buildBundles(work, nonce);
-    const run = await runElectron({
-      work,
-      bundle,
-      dist,
-      port: canary.port,
-      nonce,
-      args,
-    });
+    const launch = (viewPort) =>
+      runElectron({
+        work,
+        bundle,
+        dist,
+        port: canary.port,
+        viewPort,
+        nonce,
+        args,
+      });
+    const run = args.legacyControl
+      ? await launch()
+      : await withViewObserver(launch);
     if (!fs.existsSync(run.resultPath)) {
       console.error(run.output.slice(-4000));
       throw new Error(
@@ -477,6 +498,8 @@ async function main() {
             .join(" ") || "product",
       processSandbox: !args.noSandbox,
       webPreferences: result.webPreferences,
+      viewNetwork: run.viewNetwork,
+      view: result.view,
       reachedNetwork,
       reachedNetworkDetail: Object.fromEntries(
         reachedNetwork.map((id) => [
@@ -542,6 +565,11 @@ async function main() {
     console.log(
       `[probe] electron ${record.electron} variant=${record.variant} violations=${record.violations} (outside WebRTC: ${record.violationsOutsideWebRtc.length}) out=${path.relative(root, args.out)}`,
     );
+    if (!args.legacyControl && !viewPassed(record)) {
+      throw new Error(
+        `app://view の検査が不合格: ${JSON.stringify([record.viewNetwork, record.view])}`,
+      );
+    }
     if (args.keep) console.log(`[probe] work dir kept: ${work}`);
   } finally {
     await canary.close();

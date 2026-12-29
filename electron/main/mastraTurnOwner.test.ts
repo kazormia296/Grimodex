@@ -367,6 +367,8 @@ function harness(
         | "authorMemorySettingsGet"
         | "mastraMemoryAuthorizeSend"
         | "mastraMemoryAppendAuditBatch"
+        | "sendChatMessageStream"
+        | "abortChatStream"
         | "sendChatMessage"
       >
     >;
@@ -2678,6 +2680,183 @@ describe("reply text progress", () => {
         : [],
     );
   }
+
+  it("Agent オフの実 SDK は画面の要約と 10 件を超える文脈を保ち、想起だけを 10 件に限る", async () => {
+    const request = startRequest(TURN_A, {
+      agentOff: true,
+      systemCacheSegments: ["You write."],
+      messages: [
+        { role: "system", content: "You write." },
+        { role: "assistant", content: "既存の要約" },
+        ...Array.from({ length: 12 }, (_, i) => ({
+          role: i % 2 ? ("assistant" as const) : ("user" as const),
+          content: `画面の履歴${i}`,
+        })),
+        { role: "user", content: "今回" },
+      ],
+    });
+    const threadId = request.chatSessionId;
+    const history = Array.from({ length: 11 }, (_, i) => ({
+      id: `past-${i}`,
+      threadId,
+      role: i % 2 ? "user" : "assistant",
+      createdAt: new Date(i * 1000),
+      content: { format: 2, parts: [{ type: "text", text: `記憶${i}件目` }] },
+    }));
+    const read = vi.fn(async ({ perPage }: { perPage: number }) =>
+      JSON.stringify({
+        messages: history.slice(-perPage).reverse(),
+        page: 0,
+        perPage,
+        hasMore: history.length > perPage,
+        total: history.length,
+      }),
+    );
+    const write = vi.fn(async ({ messages }: { messages: unknown[] }) =>
+      JSON.stringify({ messages }),
+    );
+    const { recorder, runRecording } = recording();
+    const sent: AgentWireArgs[] = [];
+    const h = harness({
+      runRecording,
+      loadRuntime: () => import("./mastra/agentRuntime.js"),
+      memoryOwner: new MemoryRuntimeOwner({
+        memoryResourceRead: async () => '{"id":"resource"}',
+        memoryThreadRead: async () =>
+          JSON.stringify({ id: threadId, resourceId: "resource" }),
+        memoryMessageRead: read,
+        memoryMessageWrite: write,
+      } as unknown as NativeMemoryBackend),
+      nativeMemoryMethods: {
+        abortChatStream: async () => true,
+        async sendChatMessageStream(input) {
+          const args = input as AgentWireArgs & { streamId: string };
+          sent.push(args);
+          h.owner.handleBackendEvent("chat:stream-chunk", {
+            streamId: args.streamId,
+            block_type: "text",
+            delta: "返答",
+          });
+          h.owner.handleBackendEvent("chat:stream-done", {
+            streamId: args.streamId,
+            stop_reason: "end_turn",
+          });
+        },
+      },
+    });
+    const result = completed(
+      await h.owner.start(h.newContext().context, request),
+    );
+    expect(result.memorySaved).toBe(true);
+    expect(read).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        operation: "turnHistory",
+        projectId: request.projectId,
+        threadId,
+        resourceId: "resource",
+        page: 0,
+        perPage: 10,
+      }),
+    );
+    expect(sent).toHaveLength(1);
+    const args = sent[0]!;
+    expect(args.messages.slice(1)).toEqual(request.messages.slice(1));
+    expect(args.messages[0]).toMatchObject({
+      role: "system",
+      content: expect.stringContaining("You write."),
+    });
+    for (const system of [args.messages[0]!.content, args.systemVolatileTail]) {
+      expect(system?.match(/記憶\d+件目/g)).toHaveLength(10);
+      for (let i = 1; i <= 10; i++) expect(system).toContain(`記憶${i}件目`);
+    }
+    expect(args.tools).toEqual([]);
+    expect(args.provider).toBe(request.route.provider);
+    expect(args.auditContext.pathId).toBe("chat_agent_main");
+    expect(h.types().filter((t) => t === "execution.started")).toHaveLength(1);
+    expect(h.terminalsOf(args.auditContext.executionId)).toHaveLength(1);
+    expect(recorder.start).toHaveBeenCalledOnce();
+    expect(write).toHaveBeenCalledOnce();
+    const content = (text: string) => ({
+      parts: expect.arrayContaining([expect.objectContaining({ text })]),
+    });
+    expect(write.mock.calls[0]![0]).toMatchObject({
+      runId: recorded.runId,
+      turnId: TURN_A,
+      messages: [
+        { role: "user", threadId, content: content("今回") },
+        { role: "assistant", threadId, content: content("返答") },
+      ],
+    });
+  });
+
+  it.each([false, true])(
+    "Agent オフは回の中で Native の逐次通知を受ける（停止=%s）",
+    async (stop) => {
+      const abortChatStream = vi.fn(async () => true);
+      const started = deferred<AgentWireArgs & { streamId: string }>();
+      const settled = deferred<void>();
+      const h = harness({
+        sessionPlanToolsOpen: true,
+        nativeMemoryMethods: {
+          abortChatStream,
+          sendChatMessageStream: async (args) => {
+            started.resolve(args as AgentWireArgs & { streamId: string });
+            await settled.promise;
+          },
+        },
+      });
+      const { context, sender } = h.newContext();
+      const turn = h.owner.start(context, {
+        ...startRequest(TURN_A),
+        agentOff: true,
+      });
+      const args = await Promise.race([
+        started.promise,
+        turn.then(() => {
+          throw new Error("not started");
+        }),
+      ]);
+      const { streamId } = args;
+      expect(args.tools).toEqual([]);
+      expect(args.auditContext).toMatchObject({
+        executionId: streamId,
+        pathId: "chat_agent_main",
+      });
+      const chunk = (delta: string, id = streamId) =>
+        h.owner.handleBackendEvent("chat:stream-chunk", {
+          streamId: id,
+          block_type: "text",
+          delta,
+        });
+      chunk("別", "other");
+      chunk("甲");
+      expect(replies()).toEqual([
+        { windowId: sender.id, turnId: TURN_A, text: "甲" },
+      ]);
+      if (stop) {
+        h.owner.cancel(context, { turnId: TURN_A });
+        expect(abortChatStream).toHaveBeenCalledExactlyOnceWith(streamId);
+      }
+      chunk("乙");
+      settled.resolve();
+      await flush();
+      expect(h.owner.slotsInUse()).toBe(1);
+      h.owner.handleBackendEvent("chat:stream-done", {
+        streamId,
+        stop_reason: stop ? "stopped" : "end_turn",
+      });
+      if (stop)
+        await expect(turn).rejects.toThrow("MASTRA_AGENT_TURN_CANCELLED");
+      else expect(completed(await turn).loopResult?.finalText).toBe("甲乙");
+      chunk("遅着");
+      expect(replies().map(({ text }) => text)).toEqual(
+        stop ? ["甲"] : ["甲", "乙"],
+      );
+      expect(h.sends).toEqual([]);
+      expect(h.terminalsOf()).toHaveLength(1);
+      expect(h.owner.slotsInUse()).toBe(0);
+    },
+  );
 
   it("sends each response's text once, before its tools run, and the pieces add up to the final text", async () => {
     const h = harness({
@@ -6031,9 +6210,111 @@ describe("workspace lifecycle with the optional M participant", () => {
     });
   }
 
-  it.each(["missing", "revoked", "observer-only", "current"] as const)(
+  for (const name of ["observer", "reflector"] as const) {
+    it.each([
+      ["ollama", "qwen3", null],
+      ["openai-compatible", "test-model", null],
+      ["openai-compatible", "test-model", "responses"],
+      ["sakana", "fugu", null],
+      ["sakana", "fugu", "responses"],
+      ["ai-novelist", "spiko_ultra", "v1"],
+    ] as const)(
+      `記憶の ${name}：%s / %s / %s の Native 第1引数は従来の固定経路と一致する`,
+      async (provider, model, apiVariant) => {
+        const selection = {
+          provider,
+          model,
+          apiVariant,
+          endpointId: provider === "openai-compatible" ? "test-endpoint" : null,
+          expectedOllamaEndpoint:
+            provider === "ollama" ? "http://127.0.0.1:11434" : null,
+        };
+        const capture = async (legacy: boolean) => {
+          const request = startRequest(TURN_A);
+          // 製品の入口は広げず、検証後の Main の境界から試す。
+          if (!legacy) Object.assign(request.route, selection);
+          const authorize = vi.fn(async () => {});
+          const send = vi.fn(async (_args: unknown) =>
+            JSON.stringify(RESPONSE),
+          );
+          let id = 0;
+          const h = harness({
+            ...memoryRun(),
+            randomUUID: () =>
+              `00000000-0000-4000-8000-${String(++id).padStart(12, "0")}`,
+            getSettings: () =>
+              JSON.stringify({
+                provider: request.route.provider,
+                model: request.route.model,
+                openaiCompatibleEndpoints: [{ id: "test-endpoint" }],
+              }),
+            nativeMemoryMethods: {
+              authorMemorySettingsGet: async () =>
+                JSON.stringify({
+                  observationalMemory: true,
+                  semanticRecall: false,
+                  workingMemory: false,
+                  memoryModel: "",
+                }),
+              mastraMemoryAuthorizeSend: authorize,
+              mastraMemoryAppendAuditBatch: async () => '{"insertedCount":1}',
+              sendChatMessage: send,
+            },
+            async beforeModel(input) {
+              const role = input.memory?.summary?.[name];
+              if (!role) throw new Error("expected summary model");
+              if (legacy) {
+                await generateSummary(role, input.signal);
+                return;
+              }
+              const { createSummaryModel } =
+                await import("./mastra/agentRuntime.js");
+              await createSummaryModel(`memory_${name}`, role).doGenerate({
+                prompt: [
+                  {
+                    role: "user",
+                    content: [{ type: "text", text: "synthetic" }],
+                  },
+                ],
+                abortSignal: input.signal,
+              });
+            },
+          });
+          const { context, identity } = h.newContext();
+          completed(await h.owner.start(context, request));
+          expect(authorize).toHaveBeenCalledTimes(3);
+          expect(send).toHaveBeenCalledTimes(1);
+          const args = send.mock.calls[0]![0] as AgentWireArgs;
+          expect(args).toMatchObject({
+            callerIdentity: identity,
+            tools: [],
+            auditContext: { pathId: `memory_${name}` },
+          });
+          if (!legacy)
+            expect(authorize).toHaveBeenLastCalledWith(
+              `memory_${name}`,
+              selection,
+            );
+          return args;
+        };
+        const legacy = await capture(true);
+        expect(JSON.stringify(await capture(false))).toBe(
+          JSON.stringify({ ...legacy, ...selection }),
+        );
+      },
+    );
+  }
+
+  it.each([
+    "missing",
+    "revoked",
+    "observer-only",
+    "current",
+    "agent-off",
+  ] as const)(
     "admits scoped background sends only with current consent (%s)",
     async (consent) => {
+      const agentOff = consent === "agent-off";
       let allowed = consent !== "missing";
       const authorize = vi.fn(async (role: string) => {
         if (
@@ -6058,6 +6339,13 @@ describe("workspace lifecycle with the optional M participant", () => {
           mastraMemoryAuthorizeSend: authorize,
           mastraMemoryAppendAuditBatch: append,
           sendChatMessage: send,
+          abortChatStream: async () => true,
+          sendChatMessageStream: async (args) => {
+            h.owner.handleBackendEvent("chat:stream-done", {
+              streamId: (args as { streamId: string }).streamId,
+              stop_reason: "end_turn",
+            });
+          },
         },
         async beforeModel(input) {
           expect(input.memory?.authorWorkingMemoryEnabled).toBe(true);
@@ -6104,11 +6392,18 @@ describe("workspace lifecycle with the optional M participant", () => {
         },
       });
       const { context, identity } = h.newContext();
-      completed(await h.owner.start(context, startRequest(TURN_A)));
+      const request = startRequest(TURN_A, agentOff ? { agentOff: true } : {});
+      completed(await h.owner.start(context, request));
 
-      expect(h.sends).toHaveLength(1);
-      if (consent === "current" || consent === "observer-only") {
-        const expectedSends = consent === "current" ? 2 : 1;
+      expect(h.sends).toHaveLength(agentOff ? 0 : 1);
+      if (consent === "current" || consent === "observer-only" || agentOff) {
+        const expectedSends = consent === "observer-only" ? 1 : 2;
+        for (const call of send.mock.calls)
+          expect(call).toMatchObject([
+            expect.objectContaining({ provider: request.route.provider }),
+            expect.anything(),
+            expect.anything(),
+          ]);
         expect(append).toHaveBeenCalledTimes(3 * expectedSends);
         expect(send).toHaveBeenCalledTimes(expectedSends);
         expect(send).toHaveBeenCalledWith(

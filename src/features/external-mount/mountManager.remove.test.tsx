@@ -36,6 +36,7 @@ import i18next, { ensureLocale } from "@/lib/i18n";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import * as mountApi from "./api";
 import { MountListDialog } from "./components/MountListDialog";
+import { rememberDiskContent } from "./diskContentBaseline";
 import { useExternalRootStore } from "./externalRootStore";
 import { markdownToPmJson } from "./markdownBridge";
 import {
@@ -86,6 +87,8 @@ beforeEach(async () => {
   publishCurrentProjectId(projectId);
   await db.delete(treeNodes);
   await saveRootsToSettings([root]);
+  vi.mocked(mountApi.readExternalFile).mockResolvedValue(file.content);
+  vi.mocked(mountApi.getExternalFileMtime).mockResolvedValue(file.mtime);
   vi.mocked(mountApi.registerMount).mockResolvedValue({
     files: [file],
     dirs: [],
@@ -274,6 +277,7 @@ it.each([
     await saveSceneContent(sceneId, { content });
     scheduleWriteBack(sceneId, uri, content);
     if (attempted) {
+      rememberDiskContent(sceneId, uri, file.content);
       vi.mocked(mountApi.writeExternalFile).mockRejectedValueOnce(
         new Error("unknown external root"),
       );

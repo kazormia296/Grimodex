@@ -989,6 +989,45 @@ describe("legacy AI evidence collection", () => {
     );
   });
 
+  it("場面の控えから未配置ビートの読み取り状態を除いて書き出す", async () => {
+    const body = JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "text",
+          text: "AI",
+          marks: [{ type: "authorship", attrs: { source: "ai" } }],
+        },
+      ],
+    });
+    const collection = await loadLegacyEvidence("project-1", {
+      querySource: querySource({
+        trash_items: [
+          {
+            scopeProjectId: "project-1",
+            row: {
+              id: "scene-ai",
+              kind: "structure-item",
+              subKind: "scene",
+              payload: JSON.stringify({
+                body,
+                beats: "[]",
+                unplacedBeatsUnreadable: true,
+              }),
+            },
+          },
+        ],
+      }),
+      assertWorkspaceUnchanged: () => undefined,
+    });
+    const artifact = collection.artifacts.find(
+      (candidate) => candidate.sourceTable === "trash_items",
+    )!;
+    expect(artifactRows(artifact.jsonl).map((row) => row.payload)).toEqual([
+      JSON.stringify({ body, beats: "[]" }),
+    ]);
+  });
+
   it("preserves model-visible content exactly while sanitizing legacy diagnostics", async () => {
     const source = querySource({
       chat_messages: [
