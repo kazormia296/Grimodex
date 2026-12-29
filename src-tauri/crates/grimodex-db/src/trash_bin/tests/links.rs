@@ -867,3 +867,250 @@ fn 復元は控えの参加者のうち元の項目のものだけを書く() ->
     );
     Ok(())
 }
+
+fn scene_sql(db: &Database, sql: &str) -> anyhow::Result<()> {
+    db.with_conn(|conn| Ok(conn.execute_batch(sql)?))
+}
+
+fn delete_scene(db: &Database, id: &str) -> anyhow::Result<Value> {
+    let request = json!({
+        "projectId":PROJECT, "nodeId":id, "sessionId":"session", "collectLinks":true,
+        "requestId":format!("delete:{id}"), "eventUid":format!("delete-event:{id}"), "origin":"human",
+        "authorityRoute":"human-direct", "caller":"human-ui",
+        "controls":["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"]
+    });
+    crate::domain_writes::tree_node_delete_wire_with_authority(
+        db,
+        serde_json::from_value(request.clone())?,
+        Some(serde_json::from_value(request)?),
+    )
+}
+
+fn scene_record(before: &str) -> anyhow::Result<Database> {
+    let db = test_db();
+    scene_sql(&db, "INSERT INTO projects(id,title) VALUES ('other','他');
+        INSERT INTO tree_nodes(id,project_id,node_type) VALUES ('s','default-project','scene');
+        INSERT INTO labels(id,project_id,name,color,sort_order,created_at) VALUES
+            ('l1','default-project','赤','#f00',1.5,'t1'),('l2','default-project','白','#fff',2.5,'t2');
+        INSERT INTO tree_node_labels VALUES ('s','l1'),('s','l2');
+        INSERT INTO codex_entries(id,project_id,type) VALUES
+            ('a','default-project','lore'),('b','default-project','character');
+        INSERT INTO scene_codex_pins VALUES ('s','a','p1'),('s','b','p2');")?;
+    scene_sql(&db, before)?;
+    let deleted = delete_scene(&db, "s")?;
+    let receipt = &deleted["sceneLinkSnapshots"][0];
+    assert_eq!(receipt["count"], 4);
+    record(&db, "item", "scene", "s", receipt)?;
+    Ok(db)
+}
+
+#[test]
+fn 場面のラベルとピンの全列を控えて新しい番号に一度だけ結ぶ() -> anyhow::Result<()> {
+    let db = scene_record("")?;
+    db.with_conn(|conn| {
+        let raw: String = conn.query_row("SELECT rows_json FROM trash_link_snapshots", [], |r| r.get(0))?;
+        let rows = &serde_json::from_str::<Value>(&raw)?["rows"];
+        for (kind, table) in [
+            ("label", "tree_node_labels"),
+            ("label", "labels"),
+            ("scenePin", "scene_codex_pins"),
+        ] {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+            let saved = rows[kind].as_array().expect("控え");
+            assert_eq!(saved.len(), 2);
+            for column in stmt.query_map([], |r| r.get::<_, String>(1))? {
+                let column = column?;
+                assert!(saved.iter().all(|r| r.get(&column).is_some()), "{table}.{column}");
+            }
+        }
+        for (label, name, color, order, created) in [
+            ("l1", "赤", "#f00", 1.5, "t1"),
+            ("l2", "白", "#fff", 2.5, "t2"),
+        ] {
+            assert!(rows["label"].as_array().expect("ラベル").contains(&json!({
+                "node_id":"s", "label_id":label, "id":label, "project_id":PROJECT,
+                "name":name, "color":color, "sort_order":order, "created_at":created
+            })));
+        }
+        Ok(())
+    })?;
+    scene_sql(&db, "CREATE TRIGGER check_scene BEFORE INSERT ON tree_node_labels
+        WHEN NOT EXISTS (SELECT 1 FROM trash_restored_ids WHERE kind='scene'
+            AND project_id='default-project' AND original_id='s' AND new_id=NEW.node_id)
+        BEGIN SELECT RAISE(ABORT,'scene mapping'); END;")?;
+    let first = restore(&db, restore_request("item"))?;
+    assert!(first.skipped_links.is_empty(), "{:?}", first.skipped_links);
+    assert_eq!(restore(&db, restore_request("item"))?.new_id, first.new_id);
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM trash_restored_ids WHERE kind='scene'
+        AND original_id='s' AND new_id='restored-scene:item' AND wrote_links=1")?, 1);
+    assert_eq!(json!(db.execute("SELECT * FROM tree_node_labels ORDER BY label_id", &[], "all")?),
+        json!([{"node_id":first.new_id,"label_id":"l1"},{"node_id":first.new_id,"label_id":"l2"}]));
+    assert_eq!(json!(db.execute("SELECT * FROM scene_codex_pins ORDER BY entry_id", &[], "all")?),
+        json!([{"scene_id":first.new_id,"entry_id":"a","created_at":"p1"},
+               {"scene_id":first.new_id,"entry_id":"b","created_at":"p2"}]));
+    let patch = json!({
+        "projectId": PROJECT, "nodeId": first.new_id, "requestId":"edit", "sessionId":"session",
+        "eventUid":"edit-event", "origin":"human", "authorityRoute":"human-direct", "caller":"human-ui",
+        "controls":["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],
+        "patch":{"title":"編集"}, "baseVersion":count(&db, "SELECT version FROM tree_nodes")?,
+        "bumpVersion":true, "updatedAt":chrono::Utc::now().to_rfc3339(),
+        "canonicalPayload":{"fields":["title"]}
+    });
+    crate::domain_writes::tree_node_patch_with_authority(
+        &db,
+        serde_json::from_value(patch.clone())?,
+        Some(serde_json::from_value(patch)?),
+    )?;
+    assert_eq!(delete_scene(&db, &first.new_id)?["sceneLinkSnapshots"][0]["count"], 4);
+    Ok(())
+}
+
+#[test]
+fn 場面のラベルとピンは相手の有無と作品を復元時にも調べる() -> anyhow::Result<()> {
+    let db = scene_record("")?;
+    scene_sql(&db, "DELETE FROM labels WHERE id='l1'; DELETE FROM codex_entries WHERE id='a';
+        UPDATE labels SET project_id='other' WHERE id='l2';
+        UPDATE codex_entries SET project_id='other' WHERE id='b';
+        INSERT INTO labels(id,project_id,name,color) VALUES
+            ('new','default-project','赤','#000'),('next','default-project','白','#000');")?;
+    let result = restore(&db, restore_request("item"))?;
+    assert_eq!(result.skipped_links.len(), 4);
+    for kind in ["label", "scenePin"] {
+        for reason in ["missing", "mismatch"] {
+            assert!(result.skipped_links.iter().any(|s| {
+                s.kind == kind && s.reason == reason && s.count == 1
+            }));
+        }
+    }
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM tree_node_labels")?, 0);
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM scene_codex_pins")?, 0);
+    Ok(())
+}
+
+#[test]
+fn 場面の別作品のラベルとピンは採取時に件数だけを記す() -> anyhow::Result<()> {
+    let db = scene_record(
+        "UPDATE labels SET project_id='other'; UPDATE codex_entries SET project_id='other';",
+    )?;
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM trash_link_snapshots WHERE
+        rows_json LIKE '%#f00%' OR rows_json LIKE '%p1%'")?, 0);
+    scene_sql(
+        &db,
+        "UPDATE labels SET project_id='default-project'; UPDATE codex_entries SET project_id='default-project';",
+    )?;
+    let result = restore(&db, restore_request("item"))?;
+    assert_eq!(serde_json::to_value(result)?["skippedLinks"], json!([
+        {"kind":"label","reason":"mismatch","count":2},
+        {"kind":"scenePin","reason":"mismatch","count":2}
+    ]));
+    Ok(())
+}
+
+#[test]
+fn 場面の同名ラベルは今の番号を使い既存の組とピンの時刻を保つ() -> anyhow::Result<()> {
+    let db = scene_record("")?;
+    scene_sql(&db, "UPDATE labels SET name='青' WHERE id='l1';
+        INSERT INTO labels(id,project_id,name,color) VALUES ('new','default-project','赤','#123');
+        CREATE TRIGGER linked AFTER INSERT ON tree_nodes BEGIN
+            INSERT INTO tree_node_labels VALUES (NEW.id,'l2');
+            INSERT INTO scene_codex_pins VALUES (NEW.id,'a','current');
+        END;")?;
+    let result = restore(&db, restore_request("item"))?;
+    assert_eq!(serde_json::to_value(result)?["skippedLinks"], json!([
+        {"kind":"label","reason":"occupied","count":1},
+        {"kind":"scenePin","reason":"occupied","count":1}
+    ]));
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM tree_node_labels WHERE label_id IN ('new','l2')")?, 2);
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM labels WHERE id='new' AND color='#123'")?, 1);
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM scene_codex_pins WHERE entry_id='a' AND created_at='current'")?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn 場面のピンの書込みエラーでは場面とラベルも確定しない() -> anyhow::Result<()> {
+    let db = scene_record("")?;
+    scene_sql(&db, "CREATE TRIGGER check_pin BEFORE INSERT ON scene_codex_pins
+        WHEN (SELECT COUNT(*) FROM tree_node_labels)=2 BEGIN SELECT RAISE(ABORT,'pin error'); END;")?;
+    let err = restore(&db, restore_request("item")).expect_err("pin error");
+    assert!(format!("{err:#}").contains("pin error"));
+    for table in ["tree_nodes", "tree_node_labels", "scene_codex_pins", "trash_restored_ids"] {
+        assert_eq!(count(&db, &format!("SELECT COUNT(*) FROM {table}"))?, 0, "{table}");
+    }
+    for table in ["trash_items", "trash_link_snapshots"] {
+        assert_eq!(count(&db, &format!("SELECT COUNT(*) FROM {table}"))?, 1, "{table}");
+    }
+    Ok(())
+}
+
+#[test]
+fn 場面の件数だけの旧控えでは未保存の知らせを保つ() -> anyhow::Result<()> {
+    let db = scene_record("")?;
+    scene_sql(
+        &db,
+        "UPDATE trash_link_snapshots SET rows_json=json_remove(rows_json,'$.rows.label','$.rows.scenePin')",
+    )?;
+    let result = restore(&db, restore_request("item"))?;
+    assert_eq!(serde_json::to_value(result)?["skippedLinks"], json!([
+        {"kind":"label","reason":"notSaved","count":2},
+        {"kind":"scenePin","reason":"notSaved","count":2}
+    ]));
+    Ok(())
+}
+
+#[test]
+fn 場面の元の番号への取り消しではラベルとピンの控えを使わない() -> anyhow::Result<()> {
+    let db = scene_record("")?;
+    scene_sql(
+        &db,
+        "INSERT INTO tree_nodes(id,project_id,node_type) VALUES ('s','default-project','scene');",
+    )?;
+    db.with_conn(|conn| {
+        let (journal, receipt): (String, String) = conn.query_row(
+            "SELECT journal_id,receipt_id FROM trash_link_snapshots", [], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let result = super::super::links::undo(conn, PROJECT, "scene", "s", &journal, Some(&receipt))?;
+        assert!(result.skipped.is_empty());
+        Ok(())
+    })?;
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM tree_node_labels")?, 0);
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM scene_codex_pins")?, 0);
+    Ok(())
+}
+
+#[test]
+fn 場面の控えのうち別の場面の行は使わない() -> anyhow::Result<()> {
+    let db = scene_record("")?;
+    scene_sql(&db, "UPDATE trash_link_snapshots SET rows_json=json_set(rows_json,
+        '$.rows.label[0].node_id','another','$.rows.scenePin[0].scene_id','another')")?;
+    let result = restore(&db, restore_request("item"))?;
+    assert_eq!(serde_json::to_value(result)?["skippedLinks"], json!([
+        {"kind":"label","reason":"unreadable","count":1},
+        {"kind":"scenePin","reason":"unreadable","count":1}
+    ]));
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM tree_node_labels")?, 1);
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM scene_codex_pins")?, 1);
+    Ok(())
+}
+
+#[test]
+fn 場面のピンは先に復元した項目の番号に結ぶ() -> anyhow::Result<()> {
+    let db = scene_record("")?;
+    scene_sql(&db, "DELETE FROM codex_entries WHERE id='a'")?;
+    create(&db, structure_payload("entry", "codex-entry", json!({
+        "originalId":"a", "name":"項目", "category":"lore", "contextMode":"hidden"
+    })))?;
+    let entry = restore(&db, restore_request("entry"))?;
+    let scene = restore(&db, restore_request("item"))?;
+    assert!(scene.skipped_links.is_empty());
+    let rows = db.execute(
+        "SELECT * FROM scene_codex_pins WHERE scene_id=?1 AND entry_id=?2",
+        &[json!(scene.new_id), json!(entry.new_id)],
+        "all",
+    )?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["created_at"], "p1");
+    Ok(())
+}

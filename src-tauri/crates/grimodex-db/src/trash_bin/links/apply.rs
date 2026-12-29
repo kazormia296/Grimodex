@@ -53,10 +53,28 @@ pub(super) fn write(
     withhold_sessions: bool,
 ) -> anyhow::Result<Outcome> {
     let mut outcome = Outcome::default();
-    let Ok(snapshot) = serde_json::from_str::<Snapshot>(raw) else {
+    let Ok(mut snapshot) = serde_json::from_str::<Snapshot>(raw) else {
         outcome.skip("unknown", UNREADABLE, 1);
         return Ok(outcome);
     };
+    if kind == "scene" {
+        for name in SCENE_DIRECT {
+            if id == original {
+                // 元の番号への取り消しでは、場面のラベルとピンの控えは使わない。
+                snapshot.rows.remove(name);
+                snapshot.mismatch.remove(name);
+                snapshot.unreadable.remove(name);
+            } else if let Some(counts) = &mut snapshot.unsaved {
+                // 予約件数のうち、控えに行も判定結果もない分だけを旧形式の未保存として扱う。
+                if let Some(count) = counts.get_mut(name) {
+                    let saved = snapshot.rows.get(name).map_or(0, Vec::len)
+                        + snapshot.mismatch.get(name).copied().unwrap_or_default()
+                        + snapshot.unreadable.get(name).copied().unwrap_or_default();
+                    *count = count.saturating_sub(saved);
+                }
+            }
+        }
+    }
     let owner = Owner {
         conn,
         project,
@@ -313,6 +331,14 @@ impl Owner<'_> {
         })
     }
 
+    fn codex_peer(&self, other: &str) -> anyhow::Result<Result<String, &'static str>> {
+        Ok(match self.peer("codex_entries", other)? {
+            None => Ok(other.to_owned()),
+            Some(MISSING) => restored_codex_peer(self.conn, self.project, other)?.ok_or(MISSING),
+            Some(reason) => Err(reason),
+        })
+    }
+
     fn edge(
         &self,
         row: &Value,
@@ -326,16 +352,9 @@ impl Owner<'_> {
             return Ok(Err(MISMATCH));
         }
         let other = if a == self.original { b } else { a };
-        let resolved = match self.peer("codex_entries", other)? {
-            None => other.to_owned(),
-            Some(MISSING) => {
-                let new = restored_codex_peer(self.conn, self.project, other)?;
-                let Some(new) = new else {
-                    return Ok(Err(MISSING));
-                };
-                new
-            }
-            _ => return Ok(Err(MISMATCH)),
+        let resolved = match self.codex_peer(other)? {
+            Ok(id) => id,
+            Err(reason) => return Ok(Err(reason)),
         };
         if resolved == self.id {
             return Ok(Err(MISMATCH));
@@ -453,21 +472,57 @@ impl Owner<'_> {
                 }
                 inserted
             }
-            "scenePin" if codex && row["entry_id"] == self.original => {
-                let (Some(scene), Some(created)) =
-                    (key(row, "scene_id"), row["created_at"].as_str())
-                else {
+            "label" if self.kind == "scene" && row["node_id"] == self.original => {
+                let (Some(label), Some(name)) = (key(row, "label_id"), row["name"].as_str()) else {
                     return invalid;
                 };
-                if let Some(reason) = self.peer("tree_nodes", scene)? {
+                if row["id"] != label || row["project_id"] != project {
+                    return invalid;
+                }
+                if let Some(reason) = self.peer("labels", label)? {
                     return Ok(Some(reason));
                 }
-                let inserted = conn.execute("INSERT INTO scene_codex_pins(scene_id,entry_id,created_at) VALUES (?1,?2,?3) ON CONFLICT DO NOTHING",[scene,id,created])?;
+                // 元のラベルが今も同じ作品にある場合だけ、控えと同名のラベルを優先する。
                 conn.execute(
-                    "INSERT INTO scene_codex_mentions(scene_id,codex_entry_id,source,role)
-                    VALUES (?1,?2,'relation','mentioned') ON CONFLICT DO NOTHING",
-                    [scene, id],
+                    "INSERT INTO tree_node_labels(node_id,label_id)
+                     VALUES (?1,COALESCE((SELECT id FROM labels WHERE project_id=?2 AND name=?3),?4))
+                     ON CONFLICT(node_id,label_id) DO NOTHING",
+                    [id, project, name, label],
+                )?
+            }
+            "scenePin" if codex || self.kind == "scene" => {
+                let (Some(scene), Some(entry), Some(created)) = (
+                    key(row, "scene_id"), key(row, "entry_id"), row["created_at"].as_str(),
+                ) else {
+                    return invalid;
+                };
+                let resolved;
+                let (scene, entry) = if codex && entry == self.original {
+                    if let Some(reason) = self.peer("tree_nodes", scene)? {
+                        return Ok(Some(reason));
+                    }
+                    (scene, id)
+                } else if !codex && scene == self.original {
+                    resolved = match self.codex_peer(entry)? {
+                        Ok(entry) => entry,
+                        Err(reason) => return Ok(Some(reason)),
+                    };
+                    (id, resolved.as_str())
+                } else {
+                    return invalid;
+                };
+                let inserted = conn.execute(
+                    "INSERT INTO scene_codex_pins(scene_id,entry_id,created_at)
+                     VALUES (?1,?2,?3) ON CONFLICT(scene_id,entry_id) DO NOTHING",
+                    [scene, entry, created],
                 )?;
+                if codex || inserted > 0 {
+                    conn.execute(
+                        "INSERT INTO scene_codex_mentions(scene_id,codex_entry_id,source,role)
+                         VALUES (?1,?2,'relation','mentioned') ON CONFLICT DO NOTHING",
+                        [scene, entry],
+                    )?;
+                }
                 inserted
             }
             "quickPin" if codex && row["entry_id"] == self.original => {
