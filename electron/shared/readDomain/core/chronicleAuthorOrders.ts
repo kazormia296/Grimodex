@@ -6,7 +6,7 @@ import type {
 
 const MAX_PAIRS = 200;
 type Item = { kind: "scene" | "event"; title: string };
-type Pair = { before: Item; after: Item; relation: "before" };
+type Pair = { before: Item; after: Item; relation: "before" | "conflict" };
 
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -62,6 +62,7 @@ export function projectAuthorOrders(
   const registered: Pair[] = [];
   const inferred: Pair[] = [];
   const more = { registered, inferred, notice: "ほかにも登録があります" };
+  let overflow = false;
   for (const row of rows) {
     if (!record(row) || !record(row.seen)) continue;
     const before = resolve(row.before, row.seen.before);
@@ -69,9 +70,27 @@ export function projectAuthorOrders(
     if (!before || !after || before === after) continue;
     const next = edges.get(before) ?? new Set<Item>();
     if (next.has(after)) continue;
-    if (registered.length === MAX_PAIRS) return more;
-    registered.push({ before, after, relation: "before" });
     edges.set(before, next.add(after));
+    if (registered.length === MAX_PAIRS) overflow = true;
+    else registered.push({ before, after, relation: "before" });
+  }
+
+  // 表示上限より先の辺でも一周し得る。全辺を残したまま逆向きの経路を調べる。
+  for (const pair of registered) {
+    const reached = new Set([pair.after]);
+    for (const via of reached) {
+      const next = edges.get(via);
+      if (!next) continue;
+      if (next.has(pair.before)) {
+        pair.relation = "conflict";
+        break;
+      }
+      for (const item of next) reached.add(item);
+    }
+  }
+  if (overflow) return more;
+  for (const { before, after, relation } of registered) {
+    if (relation === "conflict") edges.get(before)?.delete(after);
   }
   // 登録を優先し、公開できる辺だけを幅優先でたどる。複数経路でも同じ組は一度だけ。
   for (const [before, next] of edges) {

@@ -8,6 +8,7 @@ import {
   MAX_EXPOSURE_ITEMS,
 } from "../../agentRunLimits.js";
 import { judgeResume } from "../../agentRunResumeJudge.js";
+import { formatToolResult } from "../../../main/mastra/agentLoopRules.js";
 import { buildSceneTimeIndex } from "../features/codex/context/sceneTimeIndex.js";
 
 import {
@@ -233,13 +234,15 @@ describe("年表の読み取り結果の前後登録", () => {
       order(item(id), item("c")),
     ]),
   ];
+  function enableOrders() {
+    vi.spyOn(
+      orderFlag,
+      "CHRONICLE_AUTHOR_ORDERS_FOR_AI",
+      "get",
+    ).mockReturnValue(true);
+  }
   function setup(enabled = true) {
-    if (enabled)
-      vi.spyOn(
-        orderFlag,
-        "CHRONICLE_AUTHOR_ORDERS_FOR_AI",
-        "get",
-      ).mockReturnValue(true);
+    if (enabled) enableOrders();
     const listAuthorOrders = vi.fn(async () => rows);
     const { chronicle, executors } = makeCtx({
       events,
@@ -296,6 +299,156 @@ describe("年表の読み取り結果の前後登録", () => {
     );
   });
 
+  it.each(tools)(
+    "%s: 64k の予算で本体を残し、省いた登録と推移を数え、送信・再開とも JSON を保つ",
+    async (tool, args) => {
+      enableOrders();
+      const chain = Array.from({ length: 20 }, (_, i) =>
+        event(i === 0 ? "a" : String(i), { primaryCodexId: "visible" }),
+      );
+      const budget = 64_000;
+      const count = (text: string) => text.length;
+      const world = { events: chain, resultTokenCap: budget / 4 };
+      const original = await makeCtx(world).executors[tool](args);
+      const { executors } = makeCtx({
+        ...world,
+        listAuthorOrders: async () =>
+          chain.slice(1).map((e, i) => order(item(chain[i].id), item(e.id))),
+      });
+      const result = await executors[tool](args);
+      const text = JSON.stringify(result.content);
+      const main = formatToolResult(
+        { text, summary: result.summary },
+        budget,
+        count,
+      );
+      const path = "../../../../src/features/chat/agent/agentLoopResume.ts";
+      const { formatAgentLoopToolResult } = await import(path);
+      const resumed = formatAgentLoopToolResult(
+        { ...result, toolCallId: "call" },
+        budget,
+        count,
+      );
+      expect(resumed.content).toBe(main.content);
+      expect(main.content.length).toBeLessThanOrEqual(world.resultTokenCap);
+      expect(result.tokensUsed).toBe(main.content.length);
+      const { authorOrders, ...body } = JSON.parse(main.content);
+      expect(body).toEqual(original.content);
+      if (tool === "list_events" || tool === "get_character_timeline") {
+        expect(body.events).toHaveLength(chain.length);
+        expect(Object.keys(result.content as object)).toEqual([
+          ...(tool === "get_character_timeline" ? ["character"] : []),
+          "currentScene",
+          "authorOrders",
+          "events",
+        ]);
+      }
+      expect(authorOrders.registered).toHaveLength(19);
+      expect(authorOrders.inferred.length).toBeGreaterThan(0);
+      expect(authorOrders.omitted).toBe(171 - authorOrders.inferred.length);
+      expect(authorOrders.omitted).toBeGreaterThan(0);
+    },
+  );
+
+  it.each(["list_events", "get_character_timeline"] as const)(
+    "%s: 出来事だけでも上限を超えるとき、登録より先に出来事を確保する",
+    async (tool) => {
+      enableOrders();
+      const many = Array.from({ length: 200 }, (_, i) =>
+        event(String(i), { primaryCodexId: "visible" }),
+      );
+      const world = { events: many, resultTokenCap: 16_000 };
+      const args = { codexId: "visible" };
+      const original = await makeCtx(world).executors[tool](args);
+      const result = await makeCtx({
+        ...world,
+        listAuthorOrders: async () => many.map((e) => order(start, item(e.id))),
+      }).executors[tool](args);
+      expect(result.tokensUsed).toBeLessThanOrEqual(world.resultTokenCap);
+      const { events, omitted, authorOrders } = JSON.parse(
+        JSON.stringify(result.content),
+      );
+      expect(events.length).toBeGreaterThan(0);
+      expect(original.content).toEqual(
+        expect.objectContaining({ events, omitted }),
+      );
+      expect(omitted.undated).toBe(many.length - events.length);
+      expect(authorOrders.omitted).toBe(
+        many.length - authorOrders.registered.length,
+      );
+    },
+  );
+
+  it("出来事だけで上限ちょうどのときも省いた組数を残す", async () => {
+    enableOrders();
+    const original = await makeCtx({ events }).executors.list_events({});
+    const { executors } = makeCtx({
+      events,
+      resultTokenCap: original.tokensUsed,
+      listAuthorOrders: async () => [order(start, item("a"))],
+    });
+    const result = await executors.list_events({});
+    expect(result.tokensUsed).toBeLessThanOrEqual(original.tokensUsed);
+    expect(result.content).toHaveProperty("events.0");
+    expect(result.content).toHaveProperty("authorOrders.omitted", 1);
+  });
+
+  it("一周する登録は矛盾とし、そこを経由した推移だけを除く", async () => {
+    enableOrders();
+    const cycle = [
+      ["a", "b"],
+      ["b", "c"],
+      ["c", "a"],
+    ] as const;
+    const { executors } = makeCtx({
+      events: [...events, event("d")],
+      listAuthorOrders: async () => [
+        ...cycle.map(([a, b]) => order(item(a), item(b))),
+        order(start, item("d")),
+        order(item("d"), item("a")),
+      ],
+    });
+    expect((await executors.list_events({})).content).toHaveProperty(
+      "authorOrders",
+      {
+        registered: [
+          ...cycle.map(([a, b]) => ({ ...pair(a, b), relation: "conflict" })),
+          pair("s1", "d"),
+          pair("d", "a"),
+        ],
+        inferred: [pair("s1", "a")],
+      },
+    );
+  });
+
+  it("表示上限より後ろの登録で一周しても矛盾を見落とさない", async () => {
+    enableOrders();
+    const extra = Array.from({ length: 198 }, (_, i) => event(String(i)));
+    const { executors } = makeCtx({
+      events: [...events, ...extra],
+      listAuthorOrders: async () => [
+        order(item("a"), item("b")),
+        order(item("b"), item("c")),
+        ...extra.map(({ id }) => order(start, item(id))),
+        order(item("c"), item("a")),
+      ],
+    });
+    const { content } = await executors.list_events({});
+    expect(content).toHaveProperty(
+      "authorOrders.registered.0.relation",
+      "conflict",
+    );
+    expect(content).toHaveProperty(
+      "authorOrders.registered.1.relation",
+      "conflict",
+    );
+    expect(content).toHaveProperty(
+      "authorOrders.registered.2.relation",
+      "before",
+    );
+    expect(content).toHaveProperty("authorOrders.inferred", []);
+  });
+
   it("複数の経路と登録済みの推移は重複せず、削除・版違いの端点を経由しない", async () => {
     const { executors, listAuthorOrders } = setup();
     listAuthorOrders.mockResolvedValue([
@@ -328,11 +481,7 @@ describe("年表の読み取り結果の前後登録", () => {
   ])(
     "隠した組を除き $total 組（推移あり: $transitive）の上限と案内",
     async ({ total, transitive }) => {
-      vi.spyOn(
-        orderFlag,
-        "CHRONICLE_AUTHOR_ORDERS_FOR_AI",
-        "get",
-      ).mockReturnValue(true);
+      enableOrders();
       const extra = Array.from(
         { length: transitive ? total - 3 : total },
         (_, i) => event(String(i)),
