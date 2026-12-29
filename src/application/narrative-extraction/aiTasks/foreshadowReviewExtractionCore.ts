@@ -1,4 +1,5 @@
 import { canIncludeResolvedCodexContext } from "@/../electron/shared/readDomain/features/codex/context/codexVisibilityPolicy";
+import type { readForeshadowReviewFields } from "@/../electron/shared/readDomain/features/foreshadow/readRows";
 import {
   parseForeshadowReviewResponse,
   type ForeshadowReviewCandidate,
@@ -25,12 +26,11 @@ export interface ForeshadowReviewInput {
     readonly orderIndex: number;
     readonly bodyText: string;
   }[];
-  readonly existingForeshadows: readonly {
-    readonly id: string;
-    readonly title: string;
-    readonly intent: string | null;
+  readonly existingForeshadows: readonly (Readonly<
+    ReturnType<typeof readForeshadowReviewFields>
+  > & {
     readonly excludedFromAi: boolean;
-  }[];
+  })[];
   readonly codexEntries: readonly {
     readonly id: string;
     readonly name: string;
@@ -102,13 +102,42 @@ export async function runForeshadowReviewExtractionCore(
   if (blockNarrativeAiTask()) return { ok: false, reason: "blocked" };
   if (!input.scenes.length) return { ok: false, reason: "no-scenes" };
 
+  if (
+    input.existingForeshadows.some(
+      ({ excludedFromAi }) => excludedFromAi !== false,
+    )
+  )
+    return { ok: false, reason: "invalid-input" };
+
+  // 空の場面は指示文にも出ないため、回収先にも使わない。
+  const refs = new Map(
+    input.scenes
+      .filter((scene) => scene.bodyText.trim())
+      .map(({ sceneId, sourceRef }) => [sceneId, sourceRef]),
+  );
+  const existingForeshadows = input.existingForeshadows.map(
+    ({
+      id,
+      title,
+      payoffSceneId,
+      payoffFromPos: from,
+      payoffToPos: to,
+      payoffConfirmed: confirmed,
+    }) => {
+      const sourceRef = payoffSceneId && refs.get(payoffSceneId);
+      const payoff = sourceRef ? { sourceRef, from, to, confirmed } : null;
+      return { id, title, payoff };
+    },
+  );
   const totalChars =
     input.scenes.reduce((sum, scene) => sum + scene.bodyText.length, 0) +
-    input.existingForeshadows.reduce(
-      (sum, foreshadow) =>
-        sum + foreshadow.title.length + (foreshadow.intent?.length ?? 0),
-      0,
-    ) +
+    existingForeshadows.reduce((sum, { title, payoff }) => {
+      const chars = payoff
+        ? [payoff.sourceRef, payoff.from, payoff.to, payoff.confirmed].join("")
+            .length
+        : 0;
+      return sum + title.length + chars;
+    }, 0) +
     input.codexEntries.reduce(
       (sum, entry) =>
         sum +
@@ -133,8 +162,6 @@ export async function runForeshadowReviewExtractionCore(
   const caps = capLimitsFor(input.capsMaxOutputTokens);
   if (caps.kind === "undecided") return { ok: false, reason: "undecided-band" };
   const maxCandidates = caps.maxCandidates;
-  if (input.existingForeshadows.some(({ excludedFromAi }) => excludedFromAi))
-    return { ok: false, reason: "invalid-input" };
   if (
     input.codexEntries.some(
       ({ mode }) => !canIncludeResolvedCodexContext(mode, "current-mention"),
@@ -165,9 +192,7 @@ export async function runForeshadowReviewExtractionCore(
       orderIndex,
       bodyText,
     })),
-    existingForeshadows: input.existingForeshadows.map(
-      ({ id, title, intent }) => ({ id, title, intent }),
-    ),
+    existingForeshadows,
     codexEntries: input.codexEntries.map(
       ({ id, name, summary, summaryUnreadable, content, details }) => ({
         id,
@@ -186,16 +211,14 @@ export async function runForeshadowReviewExtractionCore(
   const sources = new Map(
     input.scenes.map(({ sourceRef, sceneId }) => [sourceRef, sceneId]),
   );
-  const existingForeshadowIds = new Set(
-    input.existingForeshadows.map(({ id }) => id),
-  );
+  const sentForeshadowIds = existingForeshadows.map(({ id }) => id);
+  const existingForeshadowIds = new Set(sentForeshadowIds);
   const entryIds = new Set(input.codexEntries.map(({ id }) => id));
   const sentEntries = input.codexEntries.map(({ id, name, mode }) => ({
     id,
     name,
     mode,
   }));
-  const sentForeshadowIds = input.existingForeshadows.map(({ id }) => id);
   const counts = {
     droppedEntries: input.counts.droppedEntries,
     detailsExcluded: input.counts.detailsExcluded,

@@ -123,17 +123,33 @@ export interface OpenForeshadowForContext {
   derivedLabel?: DerivedLabel;
 }
 
+type ReviewFields = Pick<ForeshadowRow, "id" | "title" | "payoffConfirmed"> &
+  Partial<
+    Pick<ForeshadowRow, "payoffSceneId" | "payoffFromPos" | "payoffToPos">
+  >;
+
+// 見直しは全件の行を使う。会話の軽量な行には回収位置がない。
+export function readForeshadowReviewFields(row: ReviewFields) {
+  return {
+    id: row.id,
+    title: row.title,
+    payoffSceneId: row.payoffSceneId ?? null,
+    payoffFromPos: row.payoffFromPos ?? null,
+    payoffToPos: row.payoffToPos ?? null,
+    payoffConfirmed: row.payoffConfirmed,
+  };
+}
+
 export function buildOpenForeshadowsForContext(
-  rows: Array<{
-    id: string;
-    title: string;
-    intent: string | null;
-    loadBearing: ForeshadowLoadBearing | null;
-    version: number;
-    payoffConfirmed: boolean;
-    abandoned: boolean;
-    updatedAt: unknown;
-  }>,
+  rows: Array<
+    ReviewFields & {
+      intent: string | null;
+      loadBearing: ForeshadowLoadBearing | null;
+      version: number;
+      abandoned: boolean;
+      updatedAt: unknown;
+    }
+  >,
   setups: SetupLabelInput[],
 ): OpenForeshadowForContext[] {
   if (rows.length === 0) return [];
@@ -141,15 +157,10 @@ export function buildOpenForeshadowsForContext(
   const labeled = buildForeshadowsWithLabels(
     rows.map(
       (r): ForeshadowRow => ({
-        id: r.id,
+        ...readForeshadowReviewFields(r),
         projectId: "",
-        title: r.title,
         intent: r.intent,
         notes: null,
-        payoffSceneId: null,
-        payoffFromPos: null,
-        payoffToPos: null,
-        payoffConfirmed: r.payoffConfirmed,
         abandoned: r.abandoned,
         secret: false,
         loadBearing: r.loadBearing,
