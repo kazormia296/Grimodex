@@ -87,6 +87,7 @@ vi.mock("./events.js", async (importOriginal) => {
 import type { AiAuditEventInput } from "../shared/aiAuditEvents.js";
 import type { M4ReadToolName } from "../shared/agentReadToolDefinitions.js";
 import { approvalFixture, scaffold } from "./mastraApproval.testSupport.js";
+import { AGENT_APPROVAL_WAIT_TIMEOUT_MS } from "./agentApprovalExchange.js";
 import { AGENT_APPROVAL_PROTECTED_TOOL_NAMES } from "../shared/agentApprovalChannel.js";
 import { createProductAgentRunRecording } from "./agentRunRecordingFactory.js";
 import { resolveAgentRunBinding } from "./agentRunStartBinding.js";
@@ -11408,9 +11409,10 @@ describe("the session-plan link of a proposal (D9a, D50, D51)", () => {
   it("手順への紐付け中でも停止で表示待ちを閉じ、遅れて完了しても通知しない", async () => {
     const gate = deferred<{ taskId: string }>();
     const link = vi.fn(() => gate.promise);
+    const settle = vi.fn(async () => undefined);
     const observed: { error?: unknown } = {};
     const { h, context, started } = await startProposalTurn(
-      { stagingIdOf: agentAuthorityStagingIdFor, link, settle: vi.fn() },
+      { stagingIdOf: agentAuthorityStagingIdFor, link, settle },
       observed,
     );
     await vi.waitFor(() => expect(link).toHaveBeenCalledOnce());
@@ -11421,6 +11423,9 @@ describe("the session-plan link of a proposal (D9a, D50, D51)", () => {
     expect(h.owner.slotsInUse()).toBe(1);
     gate.resolve({ taskId: "task" });
     await flush();
+    expect(settle).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ taskId: "task", outcome: "failed" }),
+    );
     expect(h.owner.slotsInUse()).toBe(0);
     expect(questionDeliveries).toHaveLength(0);
   });
@@ -11828,6 +11833,213 @@ describe("the session-plan tools: the flag, the presentation, the bindings (D35,
       tokensUsed: 1,
     },
   });
+
+  const tree = {
+    id: "tree",
+    name: "apply_ai_tree_plan",
+    input: scaffold,
+  } as const;
+  const ask = { id: "ask", name: "ask_user", input: ASK_USER_ARGS } as const;
+  const body = {
+    id: "body",
+    name: "propose_scene_body",
+    input: PROPOSAL_ARGS,
+  } as const;
+
+  async function sameWindow(
+    first: typeof tree | typeof ask,
+    second: typeof tree | typeof ask | typeof body,
+    sessionWorkMain = planNative("in_progress"),
+  ) {
+    const { approval, wiring } = approvalFixture(false);
+    const observed = newObserved();
+    const h = harness({
+      ...proposalWiring(),
+      approval,
+      sessionPlanToolsOpen: true,
+      sessionPlanProposal: linkPort,
+      nativeWriterMethods: { sessionWorkMain } as never,
+      responses: [
+        callsResponse([first]),
+        callsResponse([second]),
+        END_RESPONSE,
+      ],
+      runTurn: scriptedRun(observed),
+    });
+    const { context } = h.newContext();
+    const b = uuid();
+    const start = (turnId: string, call: typeof first | typeof second) =>
+      h.owner.start(context, startRequest(turnId, { tools: [call.name] }));
+    const aDone = start(TURN_A, first);
+    await vi.waitFor(() =>
+      expect(approval.waits.size + questionDeliveries.length).toBe(1),
+    );
+    const bDone = start(b, second);
+    const done = Promise.allSettled([aDone, bDone]);
+    await vi.waitFor(() => expect(h.sends).toHaveLength(2));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const cancel = (turnId: string) => h.owner.cancel(context, { turnId });
+    const question = () =>
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    return {
+      approval,
+      observed,
+      done,
+      cancel,
+      question,
+      approve() {
+        const { interactionId } = vi.mocked(approval.recorder.openApproval).mock
+          .calls[0]![0];
+        expect(
+          wiring.answer({
+            senderId: context.sender.id,
+            projectId: PROJECT_ID,
+            interactionId,
+            decision: "approved",
+          }),
+        ).toBe("accepted");
+      },
+      async answer(content?: unknown) {
+        const q = question();
+        questionDeliveries.shift();
+        const answer = answerForQuestion(q);
+        expect(
+          await h.owner.answer(context, {
+            ...answer,
+            result: {
+              ...answer.result,
+              ...(content ? { content } : {}),
+              ...(q.toolName === tree.name ? { undoId: "undo" } : {}),
+            },
+          }),
+        ).toMatchObject({ status: "accepted" });
+      },
+      async close() {
+        cancel(TURN_A);
+        cancel(b);
+        await done;
+      },
+    };
+  }
+
+  it.each(["承認", "停止", "時間切れ", "適用停止", "適用時間切れ"])(
+    "承認表示中に別の会話の質問が待つ: %s",
+    async (outcome) => {
+      if (outcome.endsWith("時間切れ"))
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const f = await sameWindow(tree, ask);
+      try {
+        expect(f.approval.waits.size).toBe(1);
+        expect(questionDeliveries).toHaveLength(0);
+        if (outcome === "停止") {
+          f.cancel(TURN_A);
+        } else if (outcome === "時間切れ") {
+          await vi.advanceTimersByTimeAsync(AGENT_APPROVAL_WAIT_TIMEOUT_MS);
+        } else {
+          f.approve();
+          await vi.waitFor(() =>
+            expect(f.question()?.toolName).toBe(tree.name),
+          );
+          expect(questionDeliveries).toHaveLength(1);
+          if (outcome === "承認") {
+            await f.answer({ createdIds: ["scene"] });
+          } else {
+            questionDeliveries.shift();
+            if (outcome === "適用停止") f.cancel(TURN_A);
+            else
+              await vi.advanceTimersByTimeAsync(
+                MASTRA_AGENT_TURN_UI_TOOL_TIMEOUT_MS,
+              );
+          }
+        }
+        await vi.waitFor(() => expect(f.question()?.toolName).toBe(ask.name));
+        expect(f.approval.waits.size).toBe(0);
+        await f.answer();
+        await f.done;
+        expect(f.observed.results).toContainEqual(
+          expect.objectContaining({ id: ask.id }),
+        );
+      } finally {
+        await f.close();
+      }
+    },
+  );
+
+  it("別の会話の質問が先なら、その回答後に承認、適用の順に表示する", async () => {
+    const f = await sameWindow(ask, tree);
+    try {
+      expect(f.question().toolName).toBe(ask.name);
+      expect(f.approval.recorder.openApproval).not.toHaveBeenCalled();
+      await f.answer();
+      await vi.waitFor(() => expect(f.approval.waits.size).toBe(1));
+      expect(questionDeliveries).toHaveLength(0);
+      f.approve();
+      await vi.waitFor(() => expect(f.question()?.toolName).toBe(tree.name));
+      await f.answer({ createdIds: ["scene"] });
+      await f.done;
+      expect(f.observed.errors).toEqual([]);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it.each(["成功", "待機中に失効", "紐付け中に失効", "紐付け失敗"])(
+    "提案は質問の後で紐付け、未決を残さない: %s",
+    async (outcome) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const expire = () => vi.setSystemTime(Date.now() + 301_000);
+      const pending = new Set<unknown>();
+      const sessionWorkMain = planNative(
+        "in_progress",
+        ({ outcome: state, refId }) => {
+          if (state === "pending") {
+            if (outcome === "紐付け失敗") throw new Error("not recorded");
+            pending.add(refId);
+            if (outcome === "紐付け中に失効") expire();
+          } else pending.delete(refId);
+        },
+      );
+      const f = await sameWindow(ask, body, sessionWorkMain);
+      try {
+        expect(sessionWorkMain).not.toHaveBeenCalled();
+        if (outcome === "待機中に失効") expire();
+        await f.answer();
+        const links = () =>
+          sessionWorkMain.mock.calls
+            .map(([p]) => p)
+            .filter((p) => p.op === "record_task_link");
+        if (outcome === "成功") {
+          await vi.waitFor(() =>
+            expect(f.question()?.toolName).toBe(body.name),
+          );
+          await f.answer({
+            stagingId: links()[0]!.refId,
+            sceneId: "scene-1",
+            status: "proposed",
+          });
+        } else {
+          await vi.waitFor(() =>
+            expect(f.observed.errors[0]?.id).toBe(body.id),
+          );
+          expect(questionDeliveries).toHaveLength(0);
+        }
+        await f.done;
+        expect(pending.size).toBe(0);
+        if (outcome === "待機中に失効") expect(links()).toEqual([]);
+        else if (outcome === "紐付け失敗") expect(links()).toHaveLength(1);
+        else
+          expect(links()).toMatchObject([
+            { outcome: "pending" },
+            {
+              outcome: outcome === "成功" ? "proposed" : "failed",
+              refId: links()[0]!.refId,
+            },
+          ]);
+      } finally {
+        await f.close();
+      }
+    },
+  );
 
   it("記録なしで続く回は計画も書き換えない", async () => {
     const sessionWorkMain = planNative("ready");
