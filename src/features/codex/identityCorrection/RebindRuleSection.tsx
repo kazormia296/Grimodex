@@ -8,6 +8,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import {
   rebindCodexStructureProposal,
   refreshCodexStructureReviewAfterRuleReapply,
@@ -177,6 +178,7 @@ export default function RebindRuleSection({
     if (ledger.busy[projectId]) return;
     const isCurrent = captureRuleWorkspace(projectId);
     if (!isCurrent) return requestReload();
+    const workspace = captureWorkspaceWriteScope(projectId);
     // 規則を読む前に印を立て、二重に押せないようにする。
     ledger.setBusy(projectId, true);
     setDone(null);
@@ -234,16 +236,15 @@ export default function RebindRuleSection({
       const written = previous
         ? await supersedeIdentityCorrectionRule(projectId, previous, fields)
         : await createIdentityCorrectionRule(projectId, fields);
-      if (!isCurrent()) return;
       if ("immediate" in choice && !choice.immediate) {
         // 複数の場面に出る提案：今の確認待ちは変えず、次の解析から効く。
-        if (mounted.current) {
+        if (isCurrent() && mounted.current) {
           setDone({ kind: "next", name: candidate.name });
           closeForm();
         }
         return;
       }
-      await ledger.add(projectId, written.id, "learn");
+      await ledger.add(projectId, written.id, "learn", workspace.isCurrent);
       queued = { id: written.id, kind: "learn" };
     } catch (error) {
       if (!isCurrent()) return;
@@ -256,8 +257,7 @@ export default function RebindRuleSection({
       );
       return;
     } finally {
-      if (!queued) ledger.setBusy(projectId, false);
-      else if (!isCurrent()) ledger.setBusy(projectId, false, "deferred");
+      if (!queued || !isCurrent()) ledger.setBusy(projectId, false);
       if (!isCurrent() && mounted.current) requestReload();
     }
     if (!isCurrent()) return;

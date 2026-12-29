@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import { refreshCodexStructureReviewAfterRuleReapply } from "../codexStructureExtractionApi";
 import type {
   CodexEntityReviewProposal,
@@ -84,9 +85,7 @@ export default function RememberRuleSection({
   const allPending = useReapplyLedgerStore(
     (state) => state.pending[projectId] ?? NO_PENDING,
   );
-  const deferred = useReapplyLedgerStore(
-    (state) => state.deferred[projectId] === allPending,
-  );
+  const deferred = useReapplyLedgerStore((state) => state.deferred[projectId]);
   const pending = useMemo(
     () => allPending.filter(({ kind }) => kind === "learn"),
     [allPending],
@@ -176,6 +175,7 @@ export default function RememberRuleSection({
     if (!target || !state || ledger.busy[projectId]) return;
     const isCurrent = captureRuleWorkspace(projectId);
     if (!isCurrent) return load();
+    const workspace = captureWorkspaceWriteScope(projectId);
     // 規則を読む前に印を立て、二重に押せないようにする。
     ledger.setBusy(projectId, true);
     setDone(null);
@@ -212,8 +212,7 @@ export default function RememberRuleSection({
               fields,
             )
           : await createIdentityCorrectionRule(projectId, fields);
-      if (!isCurrent()) return;
-      await ledger.add(projectId, written.id, "learn");
+      await ledger.add(projectId, written.id, "learn", workspace.isCurrent);
       queued = { id: written.id, kind: "learn" };
     } catch (error) {
       if (!isCurrent()) return;
@@ -226,12 +225,12 @@ export default function RememberRuleSection({
       );
       return;
     } finally {
-      if (!queued) ledger.setBusy(projectId, false);
-      else if (!isCurrent()) ledger.setBusy(projectId, false, "deferred");
+      if (!queued || !isCurrent()) ledger.setBusy(projectId, false);
     }
     if (isCurrent()) await reapply([queued], isCurrent);
   }, [existingEntryIds, load, projectId, reapply, state, t, target]);
 
+  const hasFailure = pending.some(({ id }) => !deferred?.has(id));
   const showRetry =
     !busy && pending.length > 0 && captureRuleWorkspace(projectId) !== null;
   const exclusion =
@@ -302,11 +301,11 @@ export default function RememberRuleSection({
       )}
       {showRetry && (
         <div
-          role={deferred ? undefined : "alert"}
+          role={hasFailure ? "alert" : undefined}
           className="flex items-center justify-between gap-2"
-          data-testid={deferred ? undefined : "codex-remember-rule-failed"}
+          data-testid={hasFailure ? "codex-remember-rule-failed" : undefined}
         >
-          {!deferred && <span>{t("codex.rememberRule.failed")}</span>}
+          {hasFailure && <span>{t("codex.rememberRule.failed")}</span>}
           <button
             type="button"
             className="shrink-0 rounded px-1.5 py-0.5 text-primary hover:bg-primary/10 disabled:opacity-40"

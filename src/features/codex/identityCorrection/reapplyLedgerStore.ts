@@ -21,20 +21,16 @@ interface ReapplyLedgerState {
   /** 読み込み前の作品は載っていない。 */
   readonly pending: Readonly<Record<string, readonly PendingReapply[]>>;
   /** 見送った控えは再試行できるが、失敗とは知らせない（画面用。作品設定には書かない）。 */
-  readonly deferred: Readonly<
-    Record<string, readonly PendingReapply[] | undefined>
-  >;
-  readonly setBusy: (
-    projectId: string,
-    busy: boolean,
-    learnOutcome?: "deferred" | "completed",
-  ) => void;
+  readonly deferred: Readonly<Record<string, ReadonlySet<string>>>;
+  readonly setBusy: (projectId: string, busy: boolean) => void;
+  readonly markFailed: (projectId: string, revisionId: string) => void;
   /** 作品設定から 1 回だけ読む（読み込み済みなら何もしない）。 */
   readonly hydrate: (projectId: string) => Promise<void>;
   readonly add: (
     projectId: string,
     revisionId: string,
     kind: PendingReapplyKind,
+    isWorkspaceCurrent?: () => boolean,
   ) => Promise<void>;
   readonly remove: (projectId: string, revisionId: string) => Promise<void>;
 }
@@ -53,24 +49,27 @@ function mergeById(
   return [...byId.values()];
 }
 
+function withoutDeferred(
+  { deferred }: ReapplyLedgerState,
+  projectId: string,
+  revisionId: string,
+) {
+  if (!deferred[projectId]?.has(revisionId)) return deferred;
+  const ids = new Set(deferred[projectId]);
+  ids.delete(revisionId);
+  return { ...deferred, [projectId]: ids };
+}
+
 export const useReapplyLedgerStore = create<ReapplyLedgerState>()(
   (set, get) => ({
     busy: {},
     pending: {},
     deferred: {},
-    setBusy: (projectId, busy, learnOutcome) =>
+    setBusy: (projectId, busy) =>
+      set((state) => ({ busy: { ...state.busy, [projectId]: busy } })),
+    markFailed: (projectId, revisionId) =>
       set((state) => ({
-        busy: { ...state.busy, [projectId]: busy },
-        deferred:
-          learnOutcome === undefined
-            ? state.deferred
-            : {
-                ...state.deferred,
-                [projectId]:
-                  learnOutcome === "deferred"
-                    ? state.pending[projectId]
-                    : undefined,
-              },
+        deferred: withoutDeferred(state, projectId, revisionId),
       })),
     hydrate: (projectId) => {
       if (get().pending[projectId]) return Promise.resolve();
@@ -94,8 +93,16 @@ export const useReapplyLedgerStore = create<ReapplyLedgerState>()(
       hydrating.set(projectId, task);
       return task;
     },
-    add: async (projectId, revisionId, kind) => {
+    add: async (projectId, revisionId, kind, isWorkspaceCurrent) => {
       set((state) => ({
+        // 新しい版は、当て直しの失敗が確定するまで再試行だけを案内する。
+        deferred:
+          kind === "learn"
+            ? {
+                ...state.deferred,
+                [projectId]: new Set(state.deferred[projectId]).add(revisionId),
+              }
+            : state.deferred,
         pending: {
           ...state.pending,
           [projectId]: mergeById(state.pending[projectId] ?? [], [
@@ -103,6 +110,8 @@ export const useReapplyLedgerStore = create<ReapplyLedgerState>()(
           ]),
         },
       }));
+      // 作業場が替わっていたら、元の作品のメモリ上だけに控える。
+      if (isWorkspaceCurrent && !isWorkspaceCurrent()) return;
       try {
         await addPendingReapply(projectId, revisionId, kind);
       } catch {
@@ -111,6 +120,7 @@ export const useReapplyLedgerStore = create<ReapplyLedgerState>()(
     },
     remove: async (projectId, revisionId) => {
       set((state) => ({
+        deferred: withoutDeferred(state, projectId, revisionId),
         pending: {
           ...state.pending,
           [projectId]: (state.pending[projectId] ?? []).filter(

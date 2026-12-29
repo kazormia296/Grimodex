@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { DialogFooter } from "@/components/ui/dialog";
 import { ResponsiveAlertDialog } from "@/components/ui/responsive-alert-dialog";
+import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useCodexStructureExtractionStore } from "../codexStructureExtractionStore";
 import {
@@ -86,13 +87,17 @@ export default function LearnedRulesSection({
 
   /** 渡した版の当て直しを 1 本ずつ行う。成功した版は控えから消し、失敗した版は残す。 */
   const reapplyAll = useCallback(
-    async (entries: readonly PendingReapply[]) => {
+    async (
+      entries: readonly PendingReapply[],
+      isCurrent = captureWorkspaceWriteScope(projectId).isCurrent,
+    ) => {
       setDone(null);
       const { summaries, failed } = await reapplyRuleRevisions(
         projectId,
         entries,
+        { isCurrent },
       );
-      if (!failed && summaries.retire && mounted.current) {
+      if (isCurrent() && !failed && summaries.retire && mounted.current) {
         setDone(summaries.retire);
       }
     },
@@ -104,22 +109,31 @@ export default function LearnedRulesSection({
       setConfirming(null);
       const ledger = useReapplyLedgerStore.getState();
       if (ledger.busy[projectId]) return;
+      const workspace = captureWorkspaceWriteScope(projectId);
       ledger.setBusy(projectId, true);
       setDone(null);
-      let retiredId: string;
+      let queued: PendingReapply | undefined;
       try {
-        retiredId = (await retireIdentityCorrectionRule(projectId, rule.id)).id;
+        if (!workspace.isCurrent()) return;
+        const { id } = await retireIdentityCorrectionRule(
+          workspace.projectId,
+          rule.id,
+        );
+        if (!workspace.isCurrent()) return;
+        await ledger.add(projectId, id, "retire", workspace.isCurrent);
+        queued = { id, kind: "retire" };
       } catch {
+        if (!workspace.isCurrent()) return;
         toast.error(t("common.error"));
         // 時間切れなどで結果が分からないまま、Native 側では撤回が成立していることがある。
         // その時に古い控えが残らないよう、失敗でも捨てる。
         useCodexStructureExtractionStore.getState().clearProjection();
-        ledger.setBusy(projectId, false);
         return;
+      } finally {
+        if (!queued || !workspace.isCurrent()) ledger.setBusy(projectId, false);
       }
-      // 当て直しの前に控える（途中でアプリが閉じても、次に開いた時に呼び直せる）。
-      await ledger.add(projectId, retiredId, "retire");
-      await reapplyAll([{ id: retiredId, kind: "retire" }]);
+      if (workspace.isCurrent())
+        await reapplyAll([queued], workspace.isCurrent);
     },
     [projectId, reapplyAll, t],
   );

@@ -58,9 +58,6 @@ export async function reapplyRuleRevisions(
   const ledger = useReapplyLedgerStore.getState();
   ledger.setBusy(projectId, true);
   const byKind = new Map<PendingReapplyKind, ReapplySummary[]>();
-  let learnOutcome: "deferred" | "completed" | undefined = learning
-    ? "deferred"
-    : undefined;
   let failed = false;
   let reloadFailed = false;
   try {
@@ -75,6 +72,8 @@ export async function reapplyRuleRevisions(
         ]);
         await ledger.remove(projectId, id);
       } catch {
+        if (!canContinue()) return skipped;
+        if (kind === "learn") ledger.markFailed(projectId, id);
         failed = true;
       }
     }
@@ -88,12 +87,11 @@ export async function reapplyRuleRevisions(
       if (!canContinue()) return skipped;
       if (reloadFailed)
         useCodexStructureExtractionStore.getState().clearProjection();
-    } else if (sameReview()) {
+    } else if (!learning || sameReview()) {
       useCodexStructureExtractionStore.getState().clearProjection();
     }
-    if (learning) learnOutcome = "completed";
   } finally {
-    ledger.setBusy(projectId, false, learnOutcome);
+    ledger.setBusy(projectId, false);
   }
   const summaries: Partial<Record<PendingReapplyKind, ReapplySummary>> = {};
   if (!failed) {

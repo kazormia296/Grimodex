@@ -6,7 +6,8 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useTreeStore } from "@/features/tree/treeStore";
 import {
   resetCodexStructureExtractionStoreForTests,
@@ -113,6 +114,49 @@ describe("LearnedRulesSection", () => {
     mocks.reapply.mockReset().mockResolvedValue({ counts: COUNTS });
     mocks.toastError.mockReset();
   });
+
+  afterEach(() => setCurrentWorkspaceIdentity(null));
+
+  it.each(["撤回", "撤回失敗", "控え", "当て直し"])(
+    "%sの応答前に作業場が替わったら、次の書き込みをせず確認画面を保つ",
+    async (step) => {
+      setCurrentWorkspaceIdentity({ path: "/old", openRevision: 1 });
+      const dialog = await openConfirm();
+      const change = () => {
+        setCurrentWorkspaceIdentity({ path: "/ws", openRevision: 1 });
+        publishProjection();
+      };
+      if (step === "控え") mocks.ledgerAdd.mockImplementationOnce(change);
+      else if (step === "当て直し")
+        mocks.reapply.mockImplementationOnce(async () => {
+          change();
+          return { counts: COUNTS };
+        });
+      else
+        mocks.retire.mockImplementationOnce(async () => {
+          change();
+          if (step === "撤回失敗") throw new Error("down");
+          return { id: "retired-rev-1" };
+        });
+      fireEvent.click(within(dialog).getByRole("button", { name: "撤回する" }));
+      await waitFor(() =>
+        expect(useReapplyLedgerStore.getState().busy["project-1"]).toBe(false),
+      );
+      expect(mocks.retire).toHaveBeenCalledExactlyOnceWith(
+        "project-1",
+        "rev-1",
+      );
+      if (step.startsWith("撤回"))
+        expect(mocks.ledgerAdd).not.toHaveBeenCalled();
+      if (step !== "当て直し") expect(mocks.reapply).not.toHaveBeenCalled();
+      expect(mocks.ledgerRemove).not.toHaveBeenCalled();
+      expect(
+        useCodexStructureExtractionStore.getState().projection,
+      ).not.toBeNull();
+      expect(mocks.toastError).not.toHaveBeenCalled();
+      expect(screen.queryByTestId("codex-learned-rules-done")).toBeNull();
+    },
+  );
 
   it("この項目の規則だけを、表記と効く範囲（作品全体・場面名）つきで並べる", async () => {
     render(<LearnedRulesSection projectId="project-1" entryId="entry-1" />);

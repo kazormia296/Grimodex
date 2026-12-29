@@ -4,7 +4,6 @@ import {
   setProjectSetting,
 } from "@/features/settings/api";
 import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
-import { captureRuleWorkspace } from "../reviewWorkspace";
 import { CODEX_PENDING_REAPPLY_SETTING_KEY } from "./pendingReapplyKey";
 
 /** 当て直しが済んでいない版の保存の上限（これを超えたら古い方から捨てる）。 */
@@ -85,26 +84,19 @@ export function listPendingReapply(
   );
 }
 
-// 作品設定の順番待ちと読み込みをまたぐ。撤回は確認画面の外からも行う。
-function capturePendingWrite(projectId: string) {
-  const workspace = captureWorkspaceWriteScope(projectId);
-  const review = captureRuleWorkspace(projectId);
-  return (kind: PendingReapplyKind) =>
-    kind === "learn" && review ? review() : workspace.isCurrent();
-}
-
 /** 撤回や覚えるで作られた版の ID を、当て直しの前に控える（成功したら消す）。 */
 export function addPendingReapply(
   projectId: string,
   revisionId: string,
   kind: PendingReapplyKind,
 ): Promise<void> {
-  const isCurrent = capturePendingWrite(projectId);
+  const { isCurrent } = captureWorkspaceWriteScope(projectId);
   return serialize(projectId, async () => {
+    if (!isCurrent()) return;
     const current = parse(
       await getProjectSetting(projectId, CODEX_PENDING_REAPPLY_SETTING_KEY),
     );
-    if (!isCurrent(kind) || current.some((entry) => entry.id === revisionId))
+    if (!isCurrent() || current.some((entry) => entry.id === revisionId))
       return;
     await write(
       projectId,
@@ -118,13 +110,14 @@ export function removePendingReapply(
   projectId: string,
   revisionId: string,
 ): Promise<void> {
-  const isCurrent = capturePendingWrite(projectId);
+  const { isCurrent } = captureWorkspaceWriteScope(projectId);
   return serialize(projectId, async () => {
+    if (!isCurrent()) return;
     const current = parse(
       await getProjectSetting(projectId, CODEX_PENDING_REAPPLY_SETTING_KEY),
     );
-    const pending = current.find((entry) => entry.id === revisionId);
-    if (!pending || !isCurrent(pending.kind)) return;
+    if (!isCurrent() || !current.some((entry) => entry.id === revisionId))
+      return;
     await write(
       projectId,
       current.filter((entry) => entry.id !== revisionId),

@@ -1,6 +1,7 @@
 import { useEffect, useReducer, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import {
   useCodexStructureExtractionStore,
   type CodexEntityReviewProposal,
@@ -122,6 +123,7 @@ export function RememberExclusionSection({
     if (ledger.busy[projectId]) return;
     const isCurrent = captureRuleWorkspace(projectId);
     if (!isCurrent || !stillShown()) return requestReload();
+    const workspace = captureWorkspaceWriteScope(projectId);
     ledger.setBusy(projectId, true);
     let queued: PendingReapply | undefined;
     try {
@@ -139,9 +141,8 @@ export function RememberExclusionSection({
         surfaceText: target.surface,
         entryId: target.entryId,
       });
-      if (!isCurrent()) return;
-      setRules([...fresh, written]);
-      await ledger.add(projectId, written.id, "learn");
+      if (isCurrent()) setRules([...fresh, written]);
+      await ledger.add(projectId, written.id, "learn", workspace.isCurrent);
       queued = { id: written.id, kind: "learn" };
     } catch (error) {
       if (!isCurrent()) return;
@@ -160,8 +161,7 @@ export function RememberExclusionSection({
         ),
       );
     } finally {
-      if (!queued) ledger.setBusy(projectId, false);
-      else if (!isCurrent()) ledger.setBusy(projectId, false, "deferred");
+      if (!queued || !isCurrent()) ledger.setBusy(projectId, false);
     }
     if (queued && isCurrent()) await reapply([queued], isCurrent);
   };

@@ -96,6 +96,42 @@ describe("reapplyRuleRevisions", () => {
     },
   );
 
+  it.each(["追加", "削除"])(
+    "控えの%s中に解析だけ替わっても作品設定を一度更新する",
+    async (operation) => {
+      mocks.read.mockImplementationOnce(async () => {
+        review().setProjection({ ...review().projection!, runId: "other" });
+        return JSON.stringify(entries);
+      });
+      if (operation === "追加") await ledger().add("p", "third", "learn");
+      else await ledger().remove("p", "first");
+      expect(mocks.write).toHaveBeenCalledExactlyOnceWith(
+        "p",
+        expect.any(String),
+        JSON.stringify(
+          operation === "追加"
+            ? [...entries, { id: "third", kind: "learn" }]
+            : [entries[1]],
+        ),
+      );
+    },
+  );
+
+  it.each(["開く", "選び直す"])(
+    "撤回の当て直し中に確認画面を%s場合も、完了時に捨てる",
+    async (step) => {
+      const before = review().projection!;
+      if (step === "開く") review().clearProjection();
+      mocks.reapply.mockImplementationOnce(async () => {
+        review().setProjection({ ...before, runId: "other" });
+        return applied;
+      });
+      await reapplyRuleRevisions("p", [{ id: "retired", kind: "retire" }]);
+      expect(review().projection).toBeNull();
+      expect(ledger().busy.p).toBe(false);
+    },
+  );
+
   it("控えを追加するための読みの途中で替わったら作品設定に書かない", async () => {
     mocks.read.mockImplementationOnce(async () => {
       change();

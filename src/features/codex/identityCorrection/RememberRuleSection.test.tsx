@@ -165,7 +165,7 @@ describe("RememberRuleSection", () => {
     resetCodexStructureExtractionStoreForTests();
     setCurrentWorkspaceIdentity({ path: "/ws", openRevision: 1 });
     publishProjection();
-    useReapplyLedgerStore.setState({ busy: {}, pending: {} });
+    useReapplyLedgerStore.setState({ busy: {}, pending: {}, deferred: {} });
     mocks.list.mockReset().mockResolvedValue([]);
     mocks.create.mockReset().mockResolvedValue({ id: "new-rev-1" });
     mocks.supersede.mockReset().mockResolvedValue({ id: "new-rev-2" });
@@ -195,7 +195,7 @@ describe("RememberRuleSection", () => {
   it.each(["読み込み", "作成", "控え", "当て直し"] as const)(
     "%sの間に同じ作業場を開き直したら、続きを書かず、知らせずに一覧を更新する",
     async (step) => {
-      renderSection();
+      const view = renderSection();
       const button = await learnButton();
       const change = () => {
         setCurrentWorkspaceIdentity({ path: "/ws", openRevision: 2 });
@@ -219,8 +219,14 @@ describe("RememberRuleSection", () => {
         });
       await act(async () => fireEvent.click(button));
       if (step === "読み込み") expect(mocks.create).not.toHaveBeenCalled();
-      if (step === "作成") expect(mocks.ledgerAdd).not.toHaveBeenCalled();
-      if (step === "控え") expect(mocks.reapply).not.toHaveBeenCalled();
+      if (step === "作成") {
+        expect(useReapplyLedgerStore.getState().pending["project-1"]).toEqual([
+          { id: "new-rev-1", kind: "learn" },
+        ]);
+        expect(mocks.ledgerAdd).not.toHaveBeenCalled();
+      }
+      if (step === "作成" || step === "控え")
+        expect(mocks.reapply).not.toHaveBeenCalled();
       expect(mocks.ledgerRemove).not.toHaveBeenCalled();
       expect(mocks.refresh).not.toHaveBeenCalled();
       expect(mocks.toastError).not.toHaveBeenCalled();
@@ -228,8 +234,97 @@ describe("RememberRuleSection", () => {
       expect(screen.queryByTestId("codex-remember-rule-done")).toBeNull();
       expect(await learnButton()).toHaveTextContent("置き換えて覚える");
       expect(useReapplyLedgerStore.getState().busy["project-1"]).toBe(false);
+      if (step === "作成") {
+        view.unmount();
+        const store = useCodexStructureExtractionStore.getState();
+        store.setProjection({ ...store.projection!, openRevision: 2 });
+        renderSection();
+        expect(screen.queryByRole("alert")).toBeNull();
+        fireEvent.click(
+          screen.getByRole("button", { name: "もう一度反映する" }),
+        );
+        await screen.findByTestId("codex-remember-rule-done");
+        expect(mocks.reapply).toHaveBeenCalledExactlyOnceWith(
+          "project-1",
+          "new-rev-1",
+        );
+      }
     },
   );
+
+  it.each(["作成", "置き換え"])(
+    "%s中に解析を選び直したら、書いた版を控えて再試行できる",
+    async (step) => {
+      if (step === "置き換え")
+        mocks.list.mockResolvedValue([ruleRow({ entry_id: "entry-thorn" })]);
+      const view = renderSection();
+      const button = await learnButton();
+      const write = step === "作成" ? mocks.create : mocks.supersede;
+      write.mockImplementationOnce(async () => {
+        const store = useCodexStructureExtractionStore.getState();
+        if (step === "作成") store.clearProjection();
+        else store.setProjection({ ...store.projection!, runId: "other" });
+        return { id: "written" };
+      });
+      await act(async () => fireEvent.click(button));
+      expect(mocks.ledgerAdd).toHaveBeenCalledExactlyOnceWith(
+        "project-1",
+        "written",
+        "learn",
+      );
+      expect(mocks.reapply).not.toHaveBeenCalled();
+      expect(useReapplyLedgerStore.getState().busy["project-1"]).toBe(false);
+      if (step === "作成") {
+        view.unmount();
+        publishProjection();
+        renderSection();
+      }
+      expect(screen.queryByRole("alert")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "もう一度反映する" }));
+      await screen.findByTestId("codex-remember-rule-done");
+      expect(mocks.reapply).toHaveBeenCalledExactlyOnceWith(
+        "project-1",
+        "written",
+      );
+    },
+  );
+
+  async function deferWhilePending(kind: "learn" | "retire") {
+    mocks.ledgerList.mockResolvedValue([{ id: "previous", kind }]);
+    renderSection();
+    const button = await learnButton();
+    mocks.ledgerAdd.mockImplementationOnce(async () => {
+      const store = useCodexStructureExtractionStore.getState();
+      store.setProjection({ ...store.projection!, runId: "other" });
+    });
+    await act(async () => fireEvent.click(button));
+    expect(mocks.reapply).not.toHaveBeenCalled();
+    return () =>
+      useReapplyLedgerStore.getState().remove("project-1", "previous");
+  }
+
+  it("失敗した版と見送った版が混ざっても失敗を知らせる", async () => {
+    const removePrevious = await deferWhilePending("learn");
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "覚えましたが、確認待ちへの反映に失敗しました",
+    );
+    await act(removePrevious);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "もう一度反映する" }),
+    ).toBeEnabled();
+  });
+
+  it("別の撤回の控えを消しても見送りを失敗として知らせない", async () => {
+    const removePrevious = await deferWhilePending("retire");
+    await act(removePrevious);
+    expect(screen.queryByRole("alert")).toBeNull();
+    mocks.reapply.mockRejectedValueOnce(new Error("down"));
+    fireEvent.click(screen.getByRole("button", { name: "もう一度反映する" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "覚えましたが、確認待ちへの反映に失敗しました",
+    );
+  });
 
   it("当て直し中に同じ作品の別の解析に替わったら、残した控えを失敗として知らせない", async () => {
     renderSection();

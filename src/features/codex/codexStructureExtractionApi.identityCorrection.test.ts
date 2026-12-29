@@ -574,8 +574,8 @@ describe("startCodexStructureExtraction: identity corrections", () => {
     },
   );
 
-  it.each(["読み込み", "作成", "控え"])(
-    "除外の規則：%sの間に作業場だけが替わったら続きを書かない",
+  it.each(["読み込み", "作成", "控え", "作成中の解析変更"])(
+    "除外の規則：%sで切り替えたら作成済みの版だけ控え、当て直さない",
     async (step) => {
       const surface = "テスト人物・乙";
       resolveIdentityCorrectionSurfacesMock.mockResolvedValue({
@@ -614,6 +614,8 @@ describe("startCodexStructureExtraction: identity corrections", () => {
         .mockReset()
         .mockImplementation(async () => {
           if (step === "作成") change();
+          if (step === "作成中の解析変更")
+            useCodexStructureExtractionStore.getState().clearProjection();
           return { id: "exclusion" };
         });
       vi.mocked(addPendingReapply).mockClear();
@@ -631,7 +633,17 @@ describe("startCodexStructureExtraction: identity corrections", () => {
       await act(async () => fireEvent.click(button));
       if (step === "読み込み")
         expect(createIdentityCorrectionRuleMock).not.toHaveBeenCalled();
+      if (step !== "読み込み")
+        expect(
+          useReapplyLedgerStore.getState().pending[projection.projectId],
+        ).toEqual([{ id: "exclusion", kind: "learn" }]);
       if (step === "作成") expect(addPendingReapply).not.toHaveBeenCalled();
+      if (step === "作成中の解析変更")
+        expect(addPendingReapply).toHaveBeenCalledExactlyOnceWith(
+          projection.projectId,
+          "exclusion",
+          "learn",
+        );
       expect(reapply).not.toHaveBeenCalled();
       expect(useReapplyLedgerStore.getState().busy[projection.projectId]).toBe(
         false,
