@@ -5,6 +5,7 @@ import {
   useState,
   type SetStateAction,
 } from "react";
+import type { TreeNodeData } from "@/features/tree/types";
 import {
   listEventParticipantsForProject,
   listEventRelations,
@@ -65,6 +66,7 @@ export interface ChronicleQueryOptions {
   scope: ChronicleScope | null;
   /** Hidden keepalive panels defer all Chronicle reads until reactivated. */
   enabled: boolean;
+  nodes?: readonly TreeNodeData[];
   reloadKey: number;
   revisionCounter: number;
   /** Scope-local transient state must be reset before the next snapshot. */
@@ -138,6 +140,7 @@ function requestGenerationKey(args: {
 export function useChronicleQuery({
   scope,
   enabled,
+  nodes,
   reloadKey,
   revisionCounter,
   onScopeChanged,
@@ -371,6 +374,7 @@ export function useChronicleQuery({
     enabled && isSnapshotFresh,
     visibleSnapshot?.data.events ?? [],
     visibleSnapshot?.data.relations ?? [],
+    nodes,
   );
 
   return {

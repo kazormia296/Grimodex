@@ -1520,10 +1520,15 @@ pub fn narrative_extraction_apply_commit_with_control(
                     }
                     OP_KIND_EVENT_METADATA_PATCH => {
                         let event_payload = parse_event_metadata_patch_payload(&op.payload)?;
-                        let repair = date_repairs.get(&index).map(|id| repairs[id]);
-                        if let Some(repair) = repair {
-                            system_dated_operations.insert(index, repair.field_paths());
-                        }
+                        let repair = if let Some(id) = date_repairs.get(&index) {
+                            let repair = repairs.get(id).copied();
+                            // 日付なしの同値再送では、日時の所有記録も変更しない。
+                            let paths = repair.map(|r| r.field_paths()).unwrap_or_default();
+                            system_dated_operations.insert(index, paths);
+                            repair
+                        } else {
+                            None
+                        };
                         let result = apply_event_metadata_patch_in_tx(
                             conn,
                             &payload.project_id,
