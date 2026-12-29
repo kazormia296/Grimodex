@@ -292,6 +292,9 @@ export async function applyCodexCommit(
   return narrativeExtractionApplyCommit(toApplyWire(input, prepared));
 }
 
+/** `isCurrent` が false になったので、その先の書き込みを送らなかった。 */
+export class CodexCommitScopeChangedError extends Error {}
+
 /**
  * Idempotent prepare→apply for Codex commits.
  * Status is checked BEFORE prepare so a lost apply response can replay via
@@ -299,12 +302,21 @@ export async function applyCodexCommit(
  */
 export async function prepareAndApplyCodexCommit(
   input: CommitCodexOperationsInput,
+  options?: {
+    /** prepare と apply を送る直前（間の待ちの後）に見る。 */
+    readonly isCurrent?: () => boolean;
+  },
 ): Promise<{
   readonly prepared: PrepareCommitResult;
   readonly applied: ApplyCommitResult;
   readonly status: GetCommitStatusResult;
   readonly commitMap: CommitMap;
 }> {
+  const assertCurrent = () => {
+    if (options?.isCurrent && !options.isCurrent()) {
+      throw new CodexCommitScopeChangedError();
+    }
+  };
   const { planDigest, commitMap } = await resolvePlanDigest(input);
 
   const existing = await narrativeExtractionGetCommitStatus({
@@ -339,6 +351,7 @@ export async function prepareAndApplyCodexCommit(
       };
     }
     if (commitStatus === "prepared") {
+      assertCurrent();
       const applied = await applyCodexCommit(input, {
         preparedCommitId: existing.commitId ?? "",
         version: existing.version,
@@ -374,9 +387,11 @@ export async function prepareAndApplyCodexCommit(
     }
   }
 
+  assertCurrent();
   const prepared = await narrativeExtractionPrepareCommit(
     toPrepareWire(input, planDigest),
   );
+  assertCurrent();
   const applied = await applyCodexCommit(input, prepared);
   const status = await narrativeExtractionGetCommitStatus({
     projectId: input.projectId,

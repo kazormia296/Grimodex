@@ -442,6 +442,7 @@ type TurnConversationState = Pick<
 export interface CapturedTurnConversation {
   turnProjectId: string;
   turnSessionId: string | null;
+  sentAgent?: boolean;
   chatScope: ChatState["chatScope"];
   scopeAnchorId: ChatState["scopeAnchorId"];
   threadFocusOverride: ChatState["threadFocusOverride"];
@@ -456,18 +457,20 @@ export function isTurnConversationCurrent(
   captured: CapturedTurnConversation,
 ): boolean {
   const currentProjectId = current.activeProjectId ?? fallbackProjectId();
+  // 送信済みの Agent は開始時の focus を使い、場面以外の会話では場面移動も許す。
+  const { sentAgent, chatScope, turnSessionId } = captured;
   const sameThreadFocus =
+    sentAgent ||
     current.threadFocusOverride?.threadId ===
-    captured.threadFocusOverride?.threadId;
-  const sameScene = current.activeSceneId === captured.activeSceneId;
+      captured.threadFocusOverride?.threadId;
   const sameTemporalAnchor =
-    captured.effectiveSceneId !== null
-      ? captured.turnSessionId !== null || sameScene
-      : sameScene;
+    (sentAgent && chatScope !== "scene") ||
+    current.activeSceneId === captured.activeSceneId ||
+    (captured.effectiveSceneId !== null && turnSessionId !== null);
   return (
     currentProjectId === captured.turnProjectId &&
-    current.activeSessionId === captured.turnSessionId &&
-    current.chatScope === captured.chatScope &&
+    current.activeSessionId === turnSessionId &&
+    current.chatScope === chatScope &&
     current.scopeAnchorId === captured.scopeAnchorId &&
     sameThreadFocus &&
     sameTemporalAnchor

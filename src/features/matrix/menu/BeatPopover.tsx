@@ -26,6 +26,12 @@ function isInputLocked() {
   return isQuiescenceLeaseActive() || isRendererTeardownStarted();
 }
 
+function discard(field: string, onClose: () => void) {
+  const draft = getBeatDraft(field);
+  if (draft) void finishBeatDraft(field, draft);
+  else onClose();
+}
+
 /**
  * Inline beat-text input popover. Matches Grid's inline beat-add UX.
  */
@@ -66,16 +72,22 @@ export function BeatPopover({
       document.addEventListener("keydown", onKey);
     }
 
+    function dismissOutside() {
+      // 保存中は欄だけを閉じ、追記の取消は取外し時に行う。
+      if (getBeatDraft(field)?.saving) onClose();
+      else discard(field, onClose);
+    }
     function onOutside(e: MouseEvent) {
-      if (ref.current && !ref.current.contains(e.target as Node)) onClose();
+      if (ref.current && !ref.current.contains(e.target as Node))
+        dismissOutside();
     }
     function onKey(e: KeyboardEvent) {
       if (e.defaultPrevented) return;
       if (e.target === input || composing.current || e.isComposing) return;
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && e.keyCode !== 229) {
         e.preventDefault();
         if (e.repeat) return;
-        onClose();
+        dismissOutside();
       }
     }
     return () => {
@@ -86,6 +98,15 @@ export function BeatPopover({
       if (current?.close === onClose) current.close = undefined;
     };
   }, [field, onClose, locked]);
+
+  // 保存中に離脱した時だけ、未発行の追記を取り消す。保存していない稿は離脱後も残し、
+  // 保存に失敗した稿は明示的に取り消すか再試行するまで残す。
+  useLayoutEffect(() => {
+    return () => {
+      const draft = getBeatDraft(field);
+      if (draft?.saving && !draft.failed) void finishBeatDraft(field, draft);
+    };
+  }, [field]);
 
   // Radix のフォーカス制限は layout effect より後、passive effect の cleanup で解ける。
   useEffect(() => {
@@ -119,8 +140,8 @@ export function BeatPopover({
     if (imeKey || edit || e.key === "Backspace" || e.key === "Delete") mark();
     if (imeKey || composing.current || e.nativeEvent.isComposing) return;
     if (e.defaultPrevented) return;
-    const draft = getBeatDraft(field);
     if (e.key === "Enter") {
+      const draft = getBeatDraft(field);
       e.preventDefault();
       if (e.repeat) return;
       if (e.currentTarget.value.trim())
@@ -130,8 +151,7 @@ export function BeatPopover({
     if (e.key === "Escape") {
       e.preventDefault();
       if (e.repeat) return;
-      if (draft) void finishBeatDraft(field, draft);
-      else onClose();
+      discard(field, onClose);
     }
   }
 

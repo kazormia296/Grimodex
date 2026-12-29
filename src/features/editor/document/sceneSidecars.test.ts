@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { debugLog } from "@/lib/debugLog";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { ForeshadowPayoffMark } from "@/features/foreshadow/marks/ForeshadowPayoffMark";
@@ -108,6 +109,36 @@ describe("applySceneSidecars", () => {
       } finally {
         editor.destroy();
       }
+    },
+  );
+
+  it.each(["annotations", "authorshipSpans"])(
+    "%s の通常の読込失敗は、他の読みが取り消されても記録する",
+    async (failed) => {
+      const error = vi.spyOn(debugLog, "error");
+      onTestFinished(() => error.mockRestore());
+      const reject = (label: string) =>
+        vi
+          .fn()
+          .mockRejectedValue(
+            label === failed
+              ? new Error("DB failure")
+              : { code: "IPC_READ_CANCELLED" },
+          );
+      const sidecars = await loadSceneSidecars("scene-1", "project-1", {
+        loadAuthorshipSpans: reject("authorshipSpans"),
+        loadForeshadowAnchors: vi.fn().mockResolvedValue([]),
+        listAnnotationsForScene: reject("annotations"),
+      });
+      const editor = { schema: { marks: {} } };
+      expect(
+        applySceneSidecars(editor as never, "scene-1", sidecars, () => false),
+      ).toBe("cancelled");
+      expect(error).toHaveBeenCalledExactlyOnceWith(
+        "EditorPane",
+        `sceneLoad.loadAnchors:${failed} failed`,
+        expect.stringContaining("DB failure"),
+      );
     },
   );
 
