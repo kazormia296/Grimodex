@@ -4987,7 +4987,7 @@ pub(crate) mod tests {
             (
                 "secret".to_string(),
                 Some("hidden".to_string()),
-                Some("summary only".to_string())
+                Some(summary_doc_from_plain("summary only"))
             )
         );
     }
