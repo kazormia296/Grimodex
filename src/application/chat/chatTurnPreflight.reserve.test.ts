@@ -12,6 +12,13 @@ import { resolveChatTurnRoutePolicy } from "./chatTurnRouting";
 import { resolveAgentPrivacyPlan } from "@/features/chat/agent/agentPrivacy";
 import type { ResolvedChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
 
+const flags = vi.hoisted(() => ({ figures: false }));
+vi.mock("@/../electron/shared/chatFigureAvailability", () => ({
+  get CHAT_FIGURES_OPEN() {
+    return flags.figures;
+  },
+}));
+
 vi.mock("./chatTurnRouting", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./chatTurnRouting")>();
   return {
@@ -129,12 +136,13 @@ function preflightPorts(route: ResolvedChatTurnRoute | null) {
 function setPublicWebSearch(
   publicWebSearchPath: boolean,
   route: ResolvedChatTurnRoute | null,
+  useAgentPath = false,
 ): void {
   vi.mocked(resolveChatTurnRoutePolicy).mockReturnValue({
     route,
     ragActive: true,
     agentToolsSuppressed: false,
-    useAgentPath: false,
+    useAgentPath,
     publicWebSearchPath,
   });
   vi.mocked(resolveAgentPrivacyPlan).mockImplementation(() => ({
@@ -164,6 +172,77 @@ const HERMES_ROUTE = {
 const NATIVE_ROUTE = {
   toolProtocol: "native",
 } as unknown as ResolvedChatTurnRoute;
+
+describe("図の履歴の控え（chatTurnPreflight）", () => {
+  it.each([
+    "対象",
+    "旗を閉じる",
+    "公開検索",
+    "通常経路",
+    "Agentなし",
+    "新規会話",
+    "道具なし",
+    "Hermes",
+  ])("%s：今回の経路と会話で図が使えるときだけ控える", async (kind) => {
+    flags.figures = kind !== "旗を閉じる";
+    const route = {
+      ...(kind === "Hermes" ? HERMES_ROUTE : NATIVE_ROUTE),
+      provider: "openai" as const,
+      capabilities: { ...NATIVE_ROUTE.capabilities, supportsTools: true },
+    };
+    setPublicWebSearch(kind === "公開検索", route, kind !== "通常経路");
+    const { ports } = preflightPorts(route);
+    const reply: ChatMessage = {
+      id: "reply",
+      sessionId: "session-1",
+      role: "assistant",
+      content: "図",
+      createdAt: "",
+      metadata: '{"tool_calls":[]}',
+      isSummarized: 1,
+    };
+    const tool = {
+      name: "show_figure",
+      description: "図",
+      inputSchema: { type: "object" as const, properties: {}, required: [] },
+    };
+    ports.runtime.snapshotAgentTools = () => [tool];
+    Object.assign(ports.get(), {
+      agentMode: kind !== "Agentなし",
+      activeSessionId: kind === "新規会話" ? null : reply.sessionId,
+      sessionAgentToolsSnapshot: kind === "道具なし" ? [] : [tool],
+      messages: [
+        reply,
+        { ...reply, id: "other", sessionId: "other" },
+        { ...reply, id: "user", role: "user" },
+      ],
+    });
+    const restore = registerChatContextPreparation({
+      capture: (input) => ({ value: input }),
+      prepare: vi.fn(),
+      isAuthorityCurrent: () => true,
+    });
+    try {
+      const result = await createChatTurnPreflight(ports)({
+        content: "続けて",
+      });
+      const snapshot = result?.preparationSnapshot?.value;
+      expect(snapshot).toBeDefined();
+      if (kind === "対象" || kind === "新規会話")
+        expect(snapshot).toHaveProperty("showFigureAvailable", true);
+      else expect(snapshot).not.toHaveProperty("showFigureAvailable", true);
+      if (kind === "対象") {
+        expect(snapshot).toHaveProperty("figureHistory", {
+          sessionId: reply.sessionId,
+          metadata: [reply.metadata],
+        });
+      } else expect(snapshot).not.toHaveProperty("figureHistory");
+    } finally {
+      restore();
+      flags.figures = false;
+    }
+  });
+});
 
 // 予約量の期待値（静的な指示文に同じ式を当てたもの）。カタログの読込の仕組みに依らない。
 function expectedReserve(hermes: boolean): number {
