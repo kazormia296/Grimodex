@@ -144,6 +144,41 @@ describe("captureRouteIsEligible", () => {
 });
 
 describe("stopGeneration", () => {
+  it("同じ ID でも control ごとに登録を分け、停止した回だけを枠の解放後に片付ける", () => {
+    const { runtime, control: first, stopGeneration } = activeAgentTurn();
+    const second = createTurnControl({ ...first, surface: "chat" });
+    const previous = vi.fn();
+    runtime.setPendingDeltaFlusher(previous);
+    runtime.setStoppedStreamFinalizer(previous);
+    runtime.setStreamCleanup(previous);
+    runtime.coordinator.release(first);
+    expect(runtime.coordinator.claim(second)).toBe(true);
+    second.transportStarted = true;
+
+    const order: string[] = [];
+    runtime.setPendingDeltaFlusher(previous);
+    runtime.setPendingDeltaFlusher(() => order.push("flush"));
+    runtime.clearPendingDeltaFlusherIf(previous);
+    runtime.setStoppedStreamFinalizer(() => order.push("finalize"));
+    runtime.setStreamCleanup(() => {
+      expect(runtime.coordinator.current()).toBeNull();
+      order.push("cleanup");
+    });
+
+    expect(runtime.finalizersFor(first)).toMatchObject({
+      flushPendingDelta: previous,
+      finalizeStoppedStream: previous,
+      streamCleanup: previous,
+    });
+    stopGeneration();
+    expect(order).toEqual(["flush", "finalize", "cleanup"]);
+    expect(previous).not.toHaveBeenCalled();
+    expect(runtime.finalizersFor(second)).toMatchObject({
+      flushPendingDelta: null,
+      streamCleanup: null,
+    });
+  });
+
   it("records project_switch before abort and keeps it on a second stop", () => {
     const { control, runtime, stopGeneration } = activeAgentTurn();
     const causeAtAbort = vi.fn();

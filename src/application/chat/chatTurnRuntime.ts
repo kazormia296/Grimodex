@@ -2,7 +2,10 @@ import {
   createTurnCoordinator,
   type ResolvedChatTurnRoute,
 } from "@/features/chat/turn/resolveTurnRoute";
-import type { TurnCoordinator } from "@/features/chat/turn/turnCoordinator";
+import type {
+  TurnControl,
+  TurnCoordinator,
+} from "@/features/chat/turn/turnCoordinator";
 import {
   createQuiescenceProviderId,
   registerQuiescenceProvider,
@@ -18,6 +21,12 @@ import {
 import { shouldAbortMastraTurn } from "./shouldAbortMastraTurn";
 import { DEFAULT_MAX_USER_QUESTIONS } from "@/features/chat/agent/agentLoopDefaults";
 export { shouldAbortMastraTurn } from "./shouldAbortMastraTurn";
+
+interface StreamFinalizers {
+  streamCleanup: (() => void) | null;
+  flushPendingDelta: (() => void) | null;
+  finalizeStoppedStream: (() => void) | null;
+}
 
 export interface ChatTurnRuntime {
   coordinator: TurnCoordinator;
@@ -57,6 +66,9 @@ export interface ChatTurnRuntime {
   claimMastraTurn: (turnId: string) => boolean;
   hasActiveMastraTurn: () => boolean;
   releaseMastraTurn: (turnId: string) => void;
+  finalizersFor: (
+    control: TurnControl,
+  ) => Readonly<StreamFinalizers> | undefined;
   setStreamCleanup: (cleanup: (() => void) | null) => void;
   clearStreamCleanupIf: (cleanup: () => void) => void;
   runStreamCleanup: () => void;
@@ -84,9 +96,31 @@ export function createChatTurnRuntime(options?: {
   let sendPreflightClaimScopeKey: string | null = null;
   let activeTurnRoute: ResolvedChatTurnRoute | null = null;
   let activeMastraTurnId: string | null = null;
-  let streamCleanup: (() => void) | null = null;
-  let flushPendingDelta: (() => void) | null = null;
-  let finalizeStoppedStream: (() => void) | null = null;
+  const finalizers = new WeakMap<TurnControl, StreamFinalizers>();
+  let cleanupOwner: TurnControl | null = null;
+  const currentControl = () => runtime.coordinator.current();
+
+  function finalizersFor(control = currentControl()) {
+    return control ? finalizers.get(control) : undefined;
+  }
+
+  function setFinalizer(
+    key: keyof StreamFinalizers,
+    value: (() => void) | null,
+  ) {
+    const control = currentControl();
+    if (!control) return;
+    let entry = finalizersFor(control);
+    if (!entry) {
+      entry = {
+        streamCleanup: null,
+        flushPendingDelta: null,
+        finalizeStoppedStream: null,
+      };
+      finalizers.set(control, entry);
+    }
+    entry[key] = value;
+  }
 
   const runtime: ChatTurnRuntime = {
     coordinator: createTurnCoordinator(),
@@ -264,42 +298,56 @@ export function createChatTurnRuntime(options?: {
       if (activeMastraTurnId === turnId) activeMastraTurnId = null;
     },
 
+    finalizersFor,
+
     setStreamCleanup(cleanup) {
-      streamCleanup = cleanup;
+      setFinalizer("streamCleanup", cleanup);
     },
 
     clearStreamCleanupIf(cleanup) {
-      if (streamCleanup === cleanup) streamCleanup = null;
+      const entry = finalizersFor();
+      if (entry?.streamCleanup === cleanup) entry.streamCleanup = null;
     },
 
     runStreamCleanup() {
-      streamCleanup?.();
-      streamCleanup = null;
+      const entry = finalizersFor(cleanupOwner ?? currentControl());
+      cleanupOwner = null;
+      if (!entry) return;
+      entry.streamCleanup?.();
+      entry.streamCleanup = null;
     },
 
     setPendingDeltaFlusher(flush) {
-      flushPendingDelta = flush;
+      setFinalizer("flushPendingDelta", flush);
     },
 
     clearPendingDeltaFlusherIf(flush) {
-      if (flushPendingDelta === flush) flushPendingDelta = null;
+      const entry = finalizersFor();
+      if (entry?.flushPendingDelta === flush) entry.flushPendingDelta = null;
     },
 
     flushPendingDelta() {
-      flushPendingDelta?.();
-      flushPendingDelta = null;
+      const control = currentControl();
+      const entry = finalizersFor(control);
+      // Stop は差分反映と後片付けの間に枠を解放するため、所有者だけ引き継ぐ。
+      cleanupOwner = entry?.streamCleanup ? control : null;
+      if (!entry) return;
+      entry.flushPendingDelta?.();
+      entry.flushPendingDelta = null;
     },
 
     setStoppedStreamFinalizer(finalize) {
-      finalizeStoppedStream = finalize;
+      setFinalizer("finalizeStoppedStream", finalize);
     },
 
     clearStoppedStreamFinalizerIf(finalize) {
-      if (finalizeStoppedStream === finalize) finalizeStoppedStream = null;
+      const entry = finalizersFor();
+      if (entry?.finalizeStoppedStream === finalize)
+        entry.finalizeStoppedStream = null;
     },
 
     finalizeStoppedStream() {
-      finalizeStoppedStream?.();
+      finalizersFor()?.finalizeStoppedStream?.();
     },
   };
   if (options?.registerQuiescence) {
