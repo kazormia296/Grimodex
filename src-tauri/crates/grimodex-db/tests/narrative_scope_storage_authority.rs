@@ -1357,7 +1357,7 @@ fn undo_journal_core_is_reached_only_through_the_j1_guard() {
     }
     assert_eq!(
         guard_callers,
-        BTreeSet::from(["agent_undo_journal_impl".to_string()])
+        BTreeSet::from(["agent_undo_journal_wire_impl".to_string()])
     );
 }
 
