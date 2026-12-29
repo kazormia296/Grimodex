@@ -5,7 +5,10 @@
  * 構造アイテム (`scene` / `codex-entry` / ...) は Phase 4-5 で追加。
  */
 
-import type { DeletedCodexPhase } from "../../../electron/shared/ipcContract.js";
+import type {
+  DeletedCodexPhase,
+  DeletedSnippetFields,
+} from "../../../electron/shared/ipcContract.js";
 
 export type TrashKind = "text-fragment" | "structure-item";
 
@@ -49,7 +52,35 @@ export interface TrashStickyPayload {
   zIndex: number;
 }
 
-export interface ScenePayload {
+export const SCENE_RESTORE_KEYS = [
+  "intent",
+  "chronicleStartTime",
+  "chronicleStartMinute",
+  "chronicleStartGranularity",
+  "chronicleEndTime",
+  "chronicleEndMinute",
+  "chronicleEndGranularity",
+  "chroniclePrecision",
+  "aliases",
+  "excludedAliases",
+] as const;
+
+export interface SceneRestoreFields {
+  intent?: string;
+  chronicleStartTime?: number;
+  chronicleStartMinute?: number;
+  chronicleStartGranularity?: string;
+  chronicleEndTime?: number;
+  chronicleEndMinute?: number;
+  chronicleEndGranularity?: string;
+  chroniclePrecision?: string;
+  chronicleUnreadable?: true;
+  aliasesUnreadable?: true;
+  aliases?: string;
+  excludedAliases?: string;
+}
+
+export interface ScenePayload extends SceneRestoreFields {
   originalId: string;
   stickies?: TrashStickyPayload[];
   title: string;
@@ -104,6 +135,8 @@ export interface CodexEntryPayload {
   aliases: string | null; // schema は JSON 文字列で保持
   excludedAliases: string | null;
   readings?: string | null;
+  tagsCache?: string | null;
+  sourceChatMessageId?: string | null;
   icon: string | null;
   notes: string | null;
   contextMode: string;
@@ -116,7 +149,7 @@ export interface CodexEntryPayload {
 }
 
 // 設計書 §16.4: Snippet 削除のスナップショット。
-export interface SnippetPayload {
+export interface SnippetPayload extends DeletedSnippetFields {
   originalId: string;
   stickies?: TrashStickyPayload[];
   title: string;
@@ -209,6 +242,7 @@ export interface TrashItemData {
  * `addItem` の入力。永続 ID / `charCount` / `isInteresting` は store/API 側で計算。
  */
 export interface TrashItemInput {
+  linkReceiptId?: string;
   projectId: string;
   kind: TrashKind;
   subKind: TrashSubKind;

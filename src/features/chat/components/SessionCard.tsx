@@ -1,5 +1,7 @@
 import { useState, useRef, useEffect } from "react";
 import { createPortal } from "react-dom";
+import { useTranslation } from "react-i18next";
+import { useChatStore } from "../chatStore";
 import { cn } from "@/lib/utils";
 import type { SessionWithStats } from "../chatHistoryApi";
 import { listExtractionsBySession } from "../chatHistoryApi";
@@ -35,6 +37,10 @@ export function SessionCard({
   onClick,
   onDoubleClick,
 }: SessionCardProps) {
+  const { t } = useTranslation();
+  const waiting = useChatStore((state) =>
+    state.pendingUserQuestionBySession?.has(session.id),
+  );
   const [popover, setPopover] = useState<PopoverData | null>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
 
@@ -109,6 +115,9 @@ export function SessionCard({
           </span>
         </div>
 
+        {waiting && (
+          <p className="text-xs text-primary">{t("chat.waitingForAnswer")}</p>
+        )}
         {/* First user message preview */}
         {session.firstUserMessage && (
           <p className="mt-0.5 line-clamp-1 text-[11px] text-muted-foreground">

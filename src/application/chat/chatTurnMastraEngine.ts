@@ -104,9 +104,11 @@ export interface MastraTurnExecutionContext {
   projectId: string;
   projectLoaded: boolean;
   currentSceneId: string | null;
+  questionSceneId: string | null;
   chatMessageId: string;
   userMessageId: string;
   assistantMessage: ChatMessage;
+  updateAssistant: (patch: Partial<ChatMessage>) => void;
   messages: readonly AgentMessagePayload[];
   route: ResolvedChatTurnRoute | null;
   systemCacheSegments:
@@ -148,12 +150,6 @@ export interface MastraTurnAttempt {
   preflight: Promise<boolean>;
   /** この回の要約を送らないときだけ true。 */
   skip: () => boolean;
-  recoverAssistant: (
-    current: ChatMessage | undefined,
-    responseText: string | undefined,
-    model: string | null | undefined,
-    metadata: string,
-  ) => ChatMessage | undefined;
   run: (context: MastraTurnExecutionContext) => Promise<MastraTurnResult>;
   release: () => void;
 }
@@ -331,7 +327,6 @@ export function createMastraTurnAttempt(
   let startInvoked = false;
   let released = false;
   let admitted = true;
-  let recoveryContext: MastraTurnExecutionContext | null = null;
 
   const release = (): void => {
     if (released) return;
@@ -375,26 +370,7 @@ export function createMastraTurnAttempt(
     preflight,
     skip: () => dependencies.summaryDeferred(input.projectId),
 
-    recoverAssistant(current, responseText, model, metadata) {
-      if (
-        current ||
-        !admitted ||
-        responseText === undefined ||
-        !recoveryContext
-      ) {
-        return current;
-      }
-      return {
-        ...recoveryContext.assistantMessage,
-        sessionId: recoveryContext.chatSessionId,
-        content: responseText,
-        model: model ?? null,
-        metadata,
-      };
-    },
-
     async run(context) {
-      recoveryContext = context;
       if (!admitted) {
         if (context.stream) throw new Error("MASTRA_AGENT_TURN_FAILED");
         context.onLegacyFallback();
@@ -406,15 +382,8 @@ export function createMastraTurnAttempt(
       if (!route)
         throw new Error("Mastra agent turn prerequisites unavailable");
       let shownText = "";
-      const setAssistantContent = (content: string): void => {
-        context.set((state) => ({
-          messages: state.messages.map((message) =>
-            message.id === context.assistantMessage.id
-              ? { ...message, content }
-              : message,
-          ),
-        }));
-      };
+      const setAssistantContent = (content: string) =>
+        context.updateAssistant({ content });
       try {
         const updateContextUsage = (usage: MastraAgentTurnProgressUsage) => {
           if (!context.isCurrentTurn() || !context.bindingIsCurrent()) return;
@@ -431,6 +400,8 @@ export function createMastraTurnAttempt(
         const askUserContext = {
           set: context.set,
           runtime: context.userQuestionRuntime,
+          projectId: context.projectId,
+          sceneId: context.questionSceneId,
           getSessionId: () => context.chatSessionId,
           dismissNote: context.dismissNote,
         };
@@ -450,7 +421,11 @@ export function createMastraTurnAttempt(
           (progress) => {
             if (!context.isCurrentTurn() || context.isAborted()) return;
             const event = progress.event;
-            if (event.kind === "send-accepted") {
+            if (event.kind === "stopped") {
+              // ask_user の期限切れも Main は停止として通知する。start の決着を待たない。
+              unregisterQuestion?.();
+              unregisterQuestion = null;
+            } else if (event.kind === "send-accepted") {
               context.onSendAccepted();
               updateContextUsage(event.usage);
               if (event.cacheDowngradeReason === "budget") {

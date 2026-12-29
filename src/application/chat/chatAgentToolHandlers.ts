@@ -404,6 +404,8 @@ export function createChatResearchSubagentHandler({
 export function createAskUserToolHandler(input: {
   set: ChatStoreSet;
   runtime: ChatUserQuestionRuntime;
+  projectId: string;
+  sceneId: string | null;
   getSessionId: () => string | null;
   dismissNote: string;
   checkpoint?: (cut: QuestionCut) => void;
@@ -423,15 +425,18 @@ export function createAskUserToolHandler(input: {
     }
     input.checkpoint?.({ kind: "question", toolUseId: toolCallId, spec });
     return new Promise<ToolResult>((resolve) => {
-      input.runtime.register(resolve);
-      input.set({
-        pendingUserQuestion: {
+      input.runtime.register(
+        {
+          projectId: input.projectId,
+          sceneId: input.sceneId,
           sessionId: input.getSessionId(),
           toolCallId,
           spec,
           dismissNote: input.dismissNote,
         },
-      });
+        resolve,
+        input.set,
+      );
     });
   };
 }

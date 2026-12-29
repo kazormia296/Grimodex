@@ -105,7 +105,10 @@ vi.mock("./phaseApi", async () => {
           input.detailOverrides.map((o) => [o.definitionId, o.value]),
         );
         db.phase = { ...db.phase, version: db.phase.version + 1 };
-        return { phase: { ...db.phase }, overrides: overrides() };
+        return attachNativeMutationMetadata(
+          { phase: { ...db.phase }, overrides: overrides() },
+          { maintenanceTransactionId: "phase-fields" },
+        );
       },
     ),
   };

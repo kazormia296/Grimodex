@@ -1,16 +1,18 @@
 // @vitest-environment happy-dom
 import {
+  act,
   fireEvent,
   render,
   screen,
   waitFor,
   within,
 } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   bindExistingCodexEntityProposal,
   createNewBindCodexEntityProposal,
 } from "@/features/narrative-extraction/proposals/bindCodexEntityProposal";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { CodexEntityProposalReview } from "./CodexEntityProposalReview";
 import { CodexStructureExtractionProgress } from "./CodexStructureExtractionProgress";
 import { CodexIdentityRuleExcludedError } from "./extraction/blockedReasons";
@@ -604,6 +606,46 @@ describe("CodexEntityProposalReview: 完全一致の既存への結び付け", (
         status: "approved",
       }),
     );
+  });
+
+  describe("今の Codex を読む間の作業場", () => {
+    beforeEach(() => {
+      setCurrentWorkspaceIdentity({ path: "/w", openRevision: 1 });
+      vi.mocked(decideCodexStructureProposal).mockClear();
+      toastMocks.error.mockClear();
+    });
+    afterEach(() => setCurrentWorkspaceIdentity(null));
+
+    /** 承認を押し、今の Codex の読みを meanwhile の後に終える。 */
+    async function approveWhileReading(meanwhile: () => void) {
+      publish([bindProposal({ status: "deferred" })]);
+      let finish!: () => void;
+      const readEntries = vi.fn(
+        () =>
+          new Promise<never[]>((resolve) => {
+            finish = () => resolve([]);
+          }),
+      );
+      render(<CodexEntityProposalReview readEntries={readEntries} />);
+      fireEvent.click(screen.getByRole("button", { name: "承認" }));
+      expect(readEntries).toHaveBeenCalledTimes(1);
+      meanwhile();
+      await act(async () => finish());
+    }
+
+    it.each([
+      { label: "別の path", next: { path: "/copy", openRevision: 1 } },
+      { label: "開き直し", next: { path: "/w", openRevision: 2 } },
+    ])("替わったら（$label）、承認を送らず、知らせない", async ({ next }) => {
+      await approveWhileReading(() => setCurrentWorkspaceIdentity(next));
+      expect(decideCodexStructureProposal).not.toHaveBeenCalled();
+      expect(toastMocks.error).not.toHaveBeenCalled();
+    });
+
+    it("同じなら、承認を 1 回送る", async () => {
+      await approveWhileReading(() => {});
+      expect(decideCodexStructureProposal).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("解析の後に本文か Codex が変わって承認できないときは、内部の文でなく直し方を知らせる（ほかの失敗は従来どおり）", async () => {

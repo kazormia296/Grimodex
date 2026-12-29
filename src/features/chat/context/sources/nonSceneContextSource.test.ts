@@ -1048,6 +1048,44 @@ describe("collectNonSceneContext", () => {
     expect(order).toEqual(["hidden", "mentioned", "hidden"]);
   });
 
+  it("復元した Spotlight と会話の起点に AI から除外の指定を適用する", async () => {
+    const hidden = codexEntry("restored-codex-entry:trash", {
+      contextMode: "hidden",
+      content: doc("送信対象外の本文"),
+    });
+    const deps = createNonSceneContextSourceDeps({
+      fetchProjectContext: async () => ({ title: "Project", language: "ja" }),
+      listCodexEntries: async () => [hidden],
+      listPinnedCodex: async () => [
+        {
+          ...hidden,
+          icon: null,
+          notes: null,
+          readings: null,
+          withChildren: true,
+          pinnedType: "codex",
+          pinSource: "manual",
+        },
+      ],
+    });
+    const result = await collectNonSceneContext(
+      request({ sessionId: "chat" }),
+      deps,
+    );
+    expect(JSON.stringify(result.promptInput)).not.toContain(
+      "送信対象外の本文",
+    );
+    await expect(
+      collectNonSceneContext(
+        request({
+          sessionId: "chat",
+          scope: { kind: "codex", entryId: hidden.id },
+        }),
+        deps,
+      ),
+    ).rejects.toThrow("required codex context anchor is unavailable or hidden");
+  });
+
   it("fails when an explicit codex anchor resolves hidden", async () => {
     const hidden = codexEntry("hidden-codex", { contextMode: "hidden" });
 

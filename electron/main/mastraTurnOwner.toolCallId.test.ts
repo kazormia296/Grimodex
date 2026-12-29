@@ -628,7 +628,7 @@ it.each(["ask_user", "apply_ai_tree_plan"] as const)(
     const unregister = await registerMastraAgentTurnResponder(
       turnId,
       () => {},
-      {},
+      { getSessionId: () => "session-1" },
     );
     try {
       const loop = await h.run();

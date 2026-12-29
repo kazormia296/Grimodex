@@ -1,0 +1,14 @@
+name: TypeScript 7 による型検査
+description: ルートの TypeScript 6 と分けて検査専用のコンパイラを導入し、同じプロジェクトを検査する
+runs:
+  using: composite
+  steps:
+    - name: 検査専用の TypeScript を導入
+      shell: bash
+      run: pnpm --dir tools/typecheck install --ignore-workspace --frozen-lockfile --ignore-scripts
+    - name: 両方の検査設定と対象を照合
+      shell: bash
+      run: node --test tools/typecheck/config.test.mjs
+    - name: TypeScript 7 で検査
+      shell: bash
+      run: pnpm --dir tools/typecheck run check
