@@ -1,5 +1,3 @@
-import type { ChatPage, ChatPageRef } from "./chatPage.js";
-
 /** 親が作る iframe の固定値。sandbox で子の origin は opaque になる。 */
 export const CHAT_PAGE_URL = "app://view/";
 export const CHAT_PAGE_SANDBOX = "allow-scripts";
@@ -74,10 +72,10 @@ export function readChatPageSignal(
 }
 
 /** 殻の合図は作品の ID ではなく、検査済みの配列全体での位置。 */
-export function chatPageRef(
-  page: ChatPage,
+export function chatPageRef<T extends { readonly kind: string }>(
+  page: { readonly refs: readonly T[] },
   signal: string,
-): ChatPageRef | null {
+): T | null {
   const match = CHAT_PAGE_REF.exec(signal);
   if (!match) return null;
   const index = Number(match[1]) - 1;

@@ -908,7 +908,7 @@ describe("DA-2: spellchecker、grant を伴わない activation、gate の entry
       "./chatFigure.js",
     ]);
     expect(sharedImports("chatPageTool.ts")).toEqual(["./chatPage.js"]);
-    expect(sharedImports("chatPage.ts")).toEqual(["./chatPageBridge.js"]);
+    expect(sharedImports("chatPage.ts")).toEqual([]);
     expect(sharedImports("chatPageBridge.ts")).toEqual([]);
     expect(sharedImports("chatPageAvailability.ts")).toEqual([]);
     expect(sharedImports("chatFigure.ts")).toEqual([]);
