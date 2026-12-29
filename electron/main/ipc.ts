@@ -2167,9 +2167,12 @@ export function bindRendererAuthorityForIpc(
     cmd === "codex_mutate" &&
     route === "history-replay" &&
     (payload.origin === "undo" || payload.origin === "redo") &&
-    ["phase.create", "phase.update", "phase.delete"].includes(
-      String(payload.operation),
-    )
+    [
+      "phase.create",
+      "phase.update",
+      "phase.aggregate",
+      "phase.delete",
+    ].includes(String(payload.operation))
   ) {
     boundPayload.undoJournalId = randomUUID();
   }
@@ -2749,7 +2752,8 @@ export function registerIpcRouter(
                       )
                     : cmd === "send_chat_message_stream"
                       ? streamShotOf(backend)
-                      : cmd === "send_agent_message" ||
+                      : cmd === "send_inline_ai_stream" ||
+                          cmd === "send_agent_message" ||
                           cmd === "abort_chat_stream"
                         ? singleShotAgentOf(
                             sceneWrite ? sceneWrite.wrap(backend) : backend,

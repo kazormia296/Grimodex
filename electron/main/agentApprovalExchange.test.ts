@@ -2858,6 +2858,66 @@ describe("agent approval exchange", () => {
     },
   );
 
+  it("checks the Run version returned by the approval decision", async () => {
+    const f = makeFixture();
+    await f.appendToolCall();
+    const completion = f.exchange.request(f.request);
+    await f.pendingEntered;
+    const base = f.runVersion;
+    const decide = f.port.decideApproval.bind(f.port);
+    const decision = vi
+      .spyOn(f.port, "decideApproval")
+      .mockImplementationOnce(async (input) => ({
+        ...(await decide(input)),
+        version: input.expectedVersion + 2,
+      }));
+    f.exchange.resolve({
+      interactionId: "interaction-1",
+      senderId: 11,
+      projectId: "project-1",
+      decision: "approved",
+    });
+    const outcome = await completion;
+    expect(decision).toHaveBeenCalledOnce();
+    expect({ outcome, version: f.runVersion, activated: f.activated }).toEqual({
+      outcome: { kind: "refused", reason: "port_failed" },
+      version: base,
+      activated: [],
+    });
+  });
+
+  it.each([0, -1, 1.5])(
+    "refuses an approval decision with a Run version delta of %s",
+    async (delta) => {
+      const f = makeFixture();
+      await f.appendToolCall();
+      const completion = f.exchange.request(f.request);
+      await f.pendingEntered;
+      const base = f.runVersion;
+      const decide = f.port.decideApproval.bind(f.port);
+      const decision = vi
+        .spyOn(f.port, "decideApproval")
+        .mockImplementationOnce(async (input) => ({
+          ...(await decide(input)),
+          version: input.expectedVersion + delta,
+        }));
+      f.exchange.resolve({
+        interactionId: "interaction-1",
+        senderId: 11,
+        projectId: "project-1",
+        decision: "approved",
+      });
+      await expect(completion).resolves.toEqual({
+        kind: "refused",
+        reason: "port_failed",
+      });
+      expect(decision).toHaveBeenCalledOnce();
+      expect(f.runVersion).toBe(base);
+      expect(f.activationTtls).toEqual([]);
+      expect(f.activated).toEqual([]);
+    },
+  );
+
   it.each(["null", "throws", "null basis"] as const)(
     "supersedes without activation when approval target %s",
     async (change) => {
