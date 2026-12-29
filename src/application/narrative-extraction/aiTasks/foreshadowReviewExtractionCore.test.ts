@@ -86,6 +86,7 @@ const scene = {
 const foreshadow = (overrides: Partial<Foreshadow> = {}): Foreshadow => ({
   id: "f1",
   title: "Key",
+  intent: null,
   payoffSceneId: null,
   payoffFromPos: null,
   payoffToPos: null,
@@ -171,15 +172,15 @@ const instructionsSent = (send: unknown): string[] =>
     ([request]) => request.instruction,
   );
 
-// 字数の数え方（この単位）：題・回収予定・要約（読取不能は印）・本文・詳細の値・作者の指示。
+// 字数の数え方（この単位）：題・意図・回収予定・要約（読取不能は印）・本文・詳細の値・作者の指示。
 // 場面の本文は別に数える。
 const countedWithoutScenes = (i: ForeshadowReviewInput): number =>
   i.existingForeshadows.reduce((sum, f) => {
     const target = i.scenes.find((s) => s.sceneId === f.payoffSceneId);
-    if (!target) return sum + f.title.length;
+    const base = sum + f.title.length + (f.intent?.length ?? 0);
+    if (!target) return base;
     return (
-      sum +
-      f.title.length +
+      base +
       target.sourceRef.length +
       String(f.payoffFromPos ?? "").length +
       String(f.payoffToPos ?? "").length +
@@ -211,6 +212,10 @@ const withTotal = (
 // 総字数の各欄。各欄の加算が無いと境目で落ちるようにする。
 const totalParts: [string, Partial<ForeshadowReviewInput>][] = [
   ["題", { existingForeshadows: [foreshadow({ title: "t".repeat(1_000) })] }],
+  [
+    "意図",
+    { existingForeshadows: [foreshadow({ intent: "i".repeat(1_000) })] },
+  ],
   [
     "回収予定",
     {
@@ -571,7 +576,9 @@ describe("D4 foreshadow review extraction prep", () => {
             bodyText: "A silver key.",
           },
         ],
-        existingForeshadows: [{ id: "f1", title: "Key", payoff: null }],
+        existingForeshadows: [
+          { id: "f1", title: "Key", intent: null, payoff: null },
+        ],
         codexEntries: [
           {
             id: "e1",
@@ -611,7 +618,7 @@ describe("D4 foreshadow review extraction prep", () => {
       existingForeshadows: [
         {
           ...foreshadow(),
-          intent: "INTENT-OUTSIDE",
+          notes: "NOTES-OUTSIDE",
           excludedNote: "FORESHADOW-OUTSIDE",
         },
       ],
@@ -630,7 +637,7 @@ describe("D4 foreshadow review extraction prep", () => {
       "MEMO-OUTSIDE",
       "SCENE-OUTSIDE",
       "FORESHADOW-OUTSIDE",
-      "INTENT-OUTSIDE",
+      "NOTES-OUTSIDE",
       "ENTRY-OUTSIDE",
       "DETAIL-OUTSIDE",
     ]) {
@@ -651,7 +658,9 @@ describe("D4 foreshadow review extraction prep", () => {
           bodyText: "A silver key.",
         },
       ],
-      existingForeshadows: [{ id: "f1", title: "Key", payoff: null }],
+      existingForeshadows: [
+        { id: "f1", title: "Key", intent: null, payoff: null },
+      ],
       codexEntries: [],
       customInstruction: "",
       responseVersion: FORESHADOW_REVIEW_RESPONSE_VERSION,

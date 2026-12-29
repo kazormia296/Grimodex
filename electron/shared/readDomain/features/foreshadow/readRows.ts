@@ -123,7 +123,10 @@ export interface OpenForeshadowForContext {
   derivedLabel?: DerivedLabel;
 }
 
-type ReviewFields = Pick<ForeshadowRow, "id" | "title" | "payoffConfirmed"> &
+type ReviewFields = Pick<
+  ForeshadowRow,
+  "id" | "title" | "intent" | "payoffConfirmed"
+> &
   Partial<
     Pick<ForeshadowRow, "payoffSceneId" | "payoffFromPos" | "payoffToPos">
   >;
@@ -133,6 +136,7 @@ export function readForeshadowReviewFields(row: ReviewFields) {
   return {
     id: row.id,
     title: row.title,
+    intent: row.intent,
     payoffSceneId: row.payoffSceneId ?? null,
     payoffFromPos: row.payoffFromPos ?? null,
     payoffToPos: row.payoffToPos ?? null,
@@ -143,7 +147,6 @@ export function readForeshadowReviewFields(row: ReviewFields) {
 export function buildOpenForeshadowsForContext(
   rows: Array<
     ReviewFields & {
-      intent: string | null;
       loadBearing: ForeshadowLoadBearing | null;
       version: number;
       abandoned: boolean;
@@ -159,7 +162,6 @@ export function buildOpenForeshadowsForContext(
       (r): ForeshadowRow => ({
         ...readForeshadowReviewFields(r),
         projectId: "",
-        intent: r.intent,
         notes: null,
         abandoned: r.abandoned,
         secret: false,

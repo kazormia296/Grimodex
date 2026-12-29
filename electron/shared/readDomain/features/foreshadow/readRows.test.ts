@@ -130,7 +130,7 @@ describe("normalizeSetupRow", () => {
   });
 });
 
-it("見直しには全件の行から題と回収予定を取り、意図やメモを渡さない", () => {
+it("見直しには全件の行から題・意図・回収予定を取り、メモを渡さない", () => {
   const row = normalizeForeshadowRow(
     nativeForeshadow({
       notes: "メモ",
@@ -143,6 +143,7 @@ it("見直しには全件の行から題と回収予定を取り、意図やメ�
   expect(readForeshadowReviewFields(row)).toEqual({
     id: "f1",
     title: "杖",
+    intent: "意図",
     payoffSceneId: "scene",
     payoffFromPos: 0,
     payoffToPos: 12,

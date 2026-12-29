@@ -119,6 +119,7 @@ export async function runForeshadowReviewExtractionCore(
     ({
       id,
       title,
+      intent,
       payoffSceneId,
       payoffFromPos: from,
       payoffToPos: to,
@@ -126,17 +127,17 @@ export async function runForeshadowReviewExtractionCore(
     }) => {
       const sourceRef = payoffSceneId && refs.get(payoffSceneId);
       const payoff = sourceRef ? { sourceRef, from, to, confirmed } : null;
-      return { id, title, payoff };
+      return { id, title, intent, payoff };
     },
   );
   const totalChars =
     input.scenes.reduce((sum, scene) => sum + scene.bodyText.length, 0) +
-    existingForeshadows.reduce((sum, { title, payoff }) => {
+    existingForeshadows.reduce((sum, { title, intent, payoff }) => {
       const chars = payoff
         ? [payoff.sourceRef, payoff.from, payoff.to, payoff.confirmed].join("")
             .length
         : 0;
-      return sum + title.length + chars;
+      return sum + title.length + (intent?.length ?? 0) + chars;
     }, 0) +
     input.codexEntries.reduce(
       (sum, entry) =>

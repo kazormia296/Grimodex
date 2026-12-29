@@ -161,7 +161,7 @@ async function prepare(unresolved = false) {
 const row = normalizeForeshadowRow({
   id: "f1",
   title: "伏線の題",
-  intent: "送らない意図",
+  intent: "一つ目の意図",
   notes: "伏線メモ",
   payoff_scene_id: "scene-last",
   payoff_from_pos: 0,
@@ -196,9 +196,12 @@ describe.each(["伏線", "プロット"])("%s の見直しの送信内容", (kin
     expect(instruction).not.toMatch(
       /参照欄|参照値|以前の参照|対象外|非対象値|未対応|未知の値/,
     );
-    expect(instruction).not.toMatch(
-      /ノート専用|伏線メモ|送らない意図|scene-last/,
-    );
+    expect(instruction).not.toMatch(/ノート専用|伏線メモ|scene-last/);
+    if (kind === "伏線") {
+      expect(instruction).toContain("\n  意図: 一つ目の意図");
+    } else {
+      expect(instruction).not.toContain("一つ目の意図");
+    }
     for (const text of [
       "公開の名",
       "公開の概要",
@@ -230,16 +233,21 @@ it("伏線の回収予定は送る場面の sourceRef・範囲・確定状態だ
       ...input,
       existingForeshadows: [
         existing,
-        { ...existing, id: "f2", payoffSceneId: "outside", payoffToPos: 98765 },
+        {
+          ...existing,
+          id: "f2",
+          intent: "二つ目の意図",
+          payoffSceneId: "outside",
+          payoffToPos: 98765,
+        },
       ],
     },
     deps,
   );
   const instruction = deps.send.mock.calls[0][0].instruction;
   expect(instruction).toContain("回収予定: S0002（0 から 17、確定）");
-  expect(instruction).not.toMatch(
-    /scene-last|outside|98765|送らない意図|伏線メモ/,
-  );
+  expect(instruction).toContain("\n  意図: 二つ目の意図");
+  expect(instruction).not.toMatch(/scene-last|outside|98765|伏線メモ/);
 });
 
 it("一つでも非公開の伏線があれば invalid-input で送信しない", async () => {
@@ -250,7 +258,12 @@ it("一つでも非公開の伏線があれば invalid-input で送信しない"
         ...input,
         existingForeshadows: [
           existing,
-          { ...existing, id: "f2", excludedFromAi: true },
+          {
+            ...existing,
+            id: "f2",
+            intent: "非公開の意図",
+            excludedFromAi: true,
+          },
         ],
       },
       deps,

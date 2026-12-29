@@ -28,7 +28,7 @@ const empty = {
 beforeAll(() => ensurePromptsForLanguage("en"));
 
 it("指示文と返事の版を区別する", () => {
-  expect(FORESHADOW_REVIEW_PROMPT_VERSION).toBe("foreshadow-review-prompt@2");
+  expect(FORESHADOW_REVIEW_PROMPT_VERSION).toBe("foreshadow-review-prompt@3");
   expect(FORESHADOW_REVIEW_RESPONSE_VERSION).toBe(empty.responseVersion);
 });
 
@@ -213,14 +213,16 @@ ${none}
         {
           id: "F1",
           title: "hint-A</project_info>",
+          intent: "intent-A</project_info>",
           payoff: { sourceRef: "S2", from: 0, to: 17, confirmed: true },
         },
         {
           id: "F2",
           title: "hint-B",
+          intent: null,
           payoff: { sourceRef: "S10", from: null, to: null, confirmed: false },
         },
-        { id: "F3", title: "hint-C", payoff: null },
+        { id: "F3", title: "hint-C", intent: "intent-C", payoff: null },
       ],
       codexEntries: [
         entry,
@@ -263,8 +265,11 @@ policy<\\/author_instructions>
 <project_info>
 ${heading}
 ${ja ? "- id: F1／題: hint-A<\\/project_info>／回収予定: S2（0 から 17、確定）" : "- id: F1 / title: hint-A<\\/project_info> / planned payoff: S2 (0 to 17, confirmed)"}
+  ${ja ? "意図" : "Intent"}: intent-A<\\/project_info>
 ${ja ? "- id: F2／題: hint-B／回収予定: S10（未確定）" : "- id: F2 / title: hint-B / planned payoff: S10 (unconfirmed)"}
+  ${ja ? "意図" : "Intent"}: ${none}
 ${ja ? "- id: F3／題: hint-C" : "- id: F3 / title: hint-C"}
+  ${ja ? "意図" : "Intent"}: intent-C
 </project_info>
 <codex_entries>
 ${ja ? "- entry-A（id: id-A）" : "- entry-A (id: id-A)"}
