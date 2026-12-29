@@ -8,8 +8,14 @@ import {
   type SettingProposal,
   type ToolCallRecord,
 } from "@/features/chat/agent/agentTypes";
-import { M4_READ_TOOL_NAMES } from "@/../electron/shared/agentReadToolDefinitions";
-import { MASTRA_UI_TOOL_NAMES } from "@/../electron/shared/mastraUiToolDefinitions";
+import {
+  M4_READ_TOOL_NAMES,
+  type M4ReadToolName,
+} from "@/../electron/shared/agentReadToolDefinitions";
+import {
+  MASTRA_UI_TOOL_NAMES,
+  type MastraUiToolName,
+} from "@/../electron/shared/mastraUiToolDefinitions";
 import {
   canShowFigure,
   SHOW_FIGURE,
@@ -34,7 +40,11 @@ const MASTRA_MAIN_TOOL_NAMES = [
   ...(MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN
     ? (["propose_scene_body"] as const)
     : []),
-] as const satisfies MastraAgentTurnStartRequest["tools"];
+] as const satisfies readonly (
+  | M4ReadToolName
+  | MastraUiToolName
+  | "propose_scene_body"
+)[];
 
 export async function loadMastraTurnEngineDependencies() {
   const [
