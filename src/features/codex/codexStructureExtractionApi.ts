@@ -44,9 +44,11 @@ import {
   type NarrativeArtifactCacheScope,
 } from "@/application/narrative-extraction/artifactRepository";
 import {
+  CodexCommitScopeChangedError,
   compilePhaseAndDetailOpsAfterEntities,
   prepareAndApplyCodexCommit,
 } from "@/application/narrative-extraction/codexCommitCoordinator";
+import { isCurrentReviewWorkspace } from "./reviewWorkspace";
 import { buildProjectNarrativeSnapshot } from "@/application/narrative-extraction/projectSnapshotAdapter";
 import {
   appendDecision,
@@ -64,6 +66,7 @@ import {
   listResumableRuns,
 } from "@/application/narrative-extraction/runRepository";
 import {
+  captureWorkspaceWriteScope,
   isCurrentMutationAuthority,
   runAuthoritativeMutation,
 } from "@/features/concurrency/mutationAuthority";
@@ -1438,8 +1441,14 @@ function artifactCacheScope(input: {
   };
 }
 
-/** Stable Apply requestIds keyed by run + proposal set + pending approved ops. */
-const applyRequestIdByPlanFingerprint = new Map<string, string>();
+/**
+ * Stable Apply request / session ids keyed by run + proposal set + pending approved ops.
+ * Native は prepared の commit を、同じ session からしか apply させない。
+ */
+const applyIdsByPlanFingerprint = new Map<
+  string,
+  { readonly requestId: string; readonly sessionId: string }
+>();
 
 function buildApplyPlanFingerprint(
   runId: string,
@@ -1489,6 +1498,28 @@ function reviewEditScopeMatches(
     projection.openRevision === scope.openRevision &&
     (projection.folderId ?? null) === scope.folderId
   );
+}
+
+/**
+ * 書き込みの基準：押した時（順番待ちや読み込みに入る前）の作業場（path と開き直しの番号）。
+ * projection は画面を閉じても残るので、`ReviewEditScope` の一致だけでは作業場の切り替わりは分からない。
+ * 押した時と同じでも、画面の内容を作った作業場でなければ書かない（切り替えの途中に押した分を含む）。
+ * 書き込みの直前と、書き込みの後の画面の更新の前に `isCurrent()` を見る。
+ */
+type ReviewWriteScope = ReturnType<typeof captureWorkspaceWriteScope>;
+
+function captureReviewWriteScope(): ReviewWriteScope {
+  const shown = useCodexStructureExtractionStore.getState().projection;
+  const pressed = captureWorkspaceWriteScope(shown?.projectId ?? "");
+  return {
+    projectId: pressed.projectId,
+    // 画面の内容が無いまま押した分は、待つ間に内容が入っても書かない。
+    isCurrent: () =>
+      pressed.isCurrent() &&
+      (shown
+        ? isCurrentReviewWorkspace(shown)
+        : useCodexStructureExtractionStore.getState().projection === null),
+  };
 }
 
 function enqueueProposalEdit<T>(
@@ -1608,7 +1639,7 @@ export async function refreshCodexStructureReviewAfterRuleReapply(): Promise<voi
 
 export function resetCodexStructureExtractionApiCachesForTests(): void {
   lastRunId = null;
-  applyRequestIdByPlanFingerprint.clear();
+  applyIdsByPlanFingerprint.clear();
   proposalEditQueues.clear();
   relationApprovalQueue = Promise.resolve();
 }
@@ -4283,6 +4314,7 @@ export function orderBindExistingBeforePatch<
 async function excludeStaleEntityApprovals(
   projection: CodexStructureExtractionReviewProjection,
   input: ApplyCodexStructureExtractionInput,
+  writeScope: ReviewWriteScope,
 ): Promise<{
   readonly projection: CodexStructureExtractionReviewProjection;
   readonly excluded: readonly ApplyExcludedEntityApproval[];
@@ -4383,6 +4415,7 @@ async function excludeStaleEntityApprovals(
         ) {
           return false;
         }
+        if (!writeScope.isCurrent()) return false;
         try {
           await appendHumanDecision({
             runId: projection.runId,
@@ -4400,6 +4433,7 @@ async function excludeStaleEntityApprovals(
           await resyncReviewAfterEditFailure(scope);
           throw error;
         }
+        if (!writeScope.isCurrent()) return true;
         const latest =
           useCodexStructureExtractionStore.getState().projection ?? projection;
         const proposals = latest.proposals.map((row) =>
@@ -4434,7 +4468,10 @@ async function excludeStaleEntityApprovals(
     }
   }
   return {
-    projection: useCodexStructureExtractionStore.getState().projection!,
+    // 作業場が替わった後の store は、別の作業場の projection か空でありうるので読まない。
+    projection: writeScope.isCurrent()
+      ? useCodexStructureExtractionStore.getState().projection!
+      : projection,
     excluded: done,
     failure,
   };
@@ -4492,9 +4529,11 @@ function assertApplyHasNoBlockedEntityOperations(
   }
 }
 
+/** 適用した件数を返す。待つ間に作業場が替わって commit しなかった時は `null`。 */
 export async function applyCodexStructureExtractionReview(
   input: ApplyCodexStructureExtractionInput,
-): Promise<number> {
+): Promise<number | null> {
+  const writeScope = captureReviewWriteScope();
   const initialProjection =
     useCodexStructureExtractionStore.getState().projection;
   if (!initialProjection || initialProjection.projectId !== input.projectId) {
@@ -4507,7 +4546,7 @@ export async function applyCodexStructureExtractionReview(
     projection,
     excluded: excludedApprovals,
     failure: excludeFailure,
-  } = await excludeStaleEntityApprovals(initialProjection, input);
+  } = await excludeStaleEntityApprovals(initialProjection, input, writeScope);
   const excludedNarrativeEntityIds = new Set(
     projection.proposals
       .filter((proposal) =>
@@ -4522,6 +4561,7 @@ export async function applyCodexStructureExtractionReview(
   }
   // 外す途中で失敗したときは、保留に戻した分を報告した上で投げ直す（Apply はしない）。
   if (excludeFailure) throw excludeFailure;
+  if (!writeScope.isCurrent()) return null;
 
   // Preflight: rematch existing Relations so Apply never sends semantic duplicates.
   const rematchedRelations = rematchCodexRelationProposals({
@@ -4548,7 +4588,9 @@ export async function applyCodexStructureExtractionReview(
         ...projection,
         relationProposals: rematchedRelations,
       },
+      writeScope,
     );
+    if (!writeScope.isCurrent()) return null;
   }
   const active =
     useCodexStructureExtractionStore.getState().projection ?? projection;
@@ -4753,24 +4795,34 @@ export async function applyCodexStructureExtractionReview(
     active.proposalSetId,
     operations,
   );
-  let requestId = applyRequestIdByPlanFingerprint.get(planFingerprint);
-  if (!requestId) {
-    requestId = crypto.randomUUID();
-    applyRequestIdByPlanFingerprint.set(planFingerprint, requestId);
+  let ids = applyIdsByPlanFingerprint.get(planFingerprint);
+  if (!ids) {
+    ids = { requestId: crypto.randomUUID(), sessionId: crypto.randomUUID() };
+    applyIdsByPlanFingerprint.set(planFingerprint, ids);
   }
 
-  await prepareAndApplyCodexCommit({
-    projectId: input.projectId,
-    runId: active.runId,
-    proposalSetId: active.proposalSetId,
-    requestId,
-    sessionId: crypto.randomUUID(),
-    surface: "codex/CodexStructureExtractDialog",
-    operations,
-    existingBindings,
-  });
+  if (!writeScope.isCurrent()) return null;
+  try {
+    await prepareAndApplyCodexCommit(
+      {
+        projectId: input.projectId,
+        runId: active.runId,
+        proposalSetId: active.proposalSetId,
+        requestId: ids.requestId,
+        sessionId: ids.sessionId,
+        surface: "codex/CodexStructureExtractDialog",
+        operations,
+        existingBindings,
+      },
+      { isCurrent: writeScope.isCurrent },
+    );
+  } catch (error) {
+    // 送る前に作業場が替わった。控えは残し、押し直しで同じ request・session を使う。
+    if (error instanceof CodexCommitScopeChangedError) return null;
+    throw error;
+  }
 
-  applyRequestIdByPlanFingerprint.delete(planFingerprint);
+  applyIdsByPlanFingerprint.delete(planFingerprint);
 
   return operations.length;
 }
@@ -4979,7 +5031,7 @@ function assertBulkExactBindStillSafe(
   }
 }
 
-export async function decideCodexStructureProposal(args: {
+interface DecideCodexStructureProposalArgs {
   readonly proposalId: string;
   readonly status: NarrativeProposalStatus;
   readonly kind?: "entity" | "relation";
@@ -4990,8 +5042,21 @@ export async function decideCodexStructureProposal(args: {
   readonly entries?: ApplyCodexStructureExtractionInput["entries"];
   /** 一括承認で通した完全一致の結び付け。decision の記録（decisionJson）に印を残す。 */
   readonly bulkExactBind?: boolean;
-}): Promise<void> {
-  const decide = async (): Promise<void> => {
+}
+
+/** 待つ間に作業場が替わって書かなかった時だけ `false` を返す。 */
+export async function decideCodexStructureProposal(
+  args: DecideCodexStructureProposalArgs,
+): Promise<void | false> {
+  return decideInWriteScope(args, captureReviewWriteScope());
+}
+
+async function decideInWriteScope(
+  args: DecideCodexStructureProposalArgs,
+  writeScope: ReviewWriteScope,
+): Promise<void | false> {
+  const decide = async (): Promise<void | false> => {
+    if (!writeScope.isCurrent()) return false;
     const projection = useCodexStructureExtractionStore.getState().projection;
     if (!projection)
       throw new Error("No active codex structure extraction review");
@@ -5108,6 +5173,7 @@ export async function decideCodexStructureProposal(args: {
       }
     }
 
+    if (!writeScope.isCurrent()) return false;
     try {
       if (args.status === "approved") {
         if (kind === "entity") {
@@ -5256,6 +5322,7 @@ export async function decideCodexStructureProposal(args: {
       throw error;
     }
 
+    if (!writeScope.isCurrent()) return;
     const latest = useCodexStructureExtractionStore.getState().projection;
     if (!reviewEditScopeMatches(latest, scope) || !latest) return;
 
@@ -5407,7 +5474,7 @@ export async function readCurrentCodexEntries(
 
 /**
  * Persist-aware bulk approve for safe Entity proposals.
- * Loops decideCodexStructureProposal (revision + decision + Relation re-eval).
+ * Loops decideInWriteScope (revision + decision + Relation re-eval).
  * Continues after individual failures and reports them.
  *
  * 対象は新規作成と、完全一致の既存への結び付け（設計 §3）。結び付けは、実行時に今の Codex を
@@ -5417,6 +5484,7 @@ export async function readCurrentCodexEntries(
 export async function bulkApproveSafeCodexStructureProposals(
   options: BulkApproveSafeCodexStructureOptions = {},
 ): Promise<BulkApproveSafeCodexStructureResult> {
+  const writeScope = captureReviewWriteScope();
   const projection = useCodexStructureExtractionStore.getState().projection;
   if (!projection) {
     throw new Error("No active codex structure extraction review");
@@ -5456,6 +5524,8 @@ export async function bulkApproveSafeCodexStructureProposals(
   const scope = captureReviewEditScope(projection);
 
   for (const initial of targets) {
+    // 作業場が替わったら、残りは承認も報告もしない。
+    if (!writeScope.isCurrent()) break;
     const latest = useCodexStructureExtractionStore.getState().projection;
     if (!latest || !reviewEditScopeMatches(latest, scope)) {
       // review が別の run・scope に変わった。残りは承認せず、報告だけ残す。
@@ -5522,12 +5592,16 @@ export async function bulkApproveSafeCodexStructureProposals(
       }
     }
     try {
-      await decideCodexStructureProposal({
-        proposalId: proposal.proposalId,
-        status: "approved",
-        kind: "entity",
-        ...(isBind && entries ? { entries, bulkExactBind: true } : {}),
-      });
+      const decided = await decideInWriteScope(
+        {
+          proposalId: proposal.proposalId,
+          status: "approved",
+          kind: "entity",
+          ...(isBind && entries ? { entries, bulkExactBind: true } : {}),
+        },
+        writeScope,
+      );
+      if (decided === false) break;
       if (isBind) approvedBindExisting += 1;
       else approvedCreateNew += 1;
     } catch (error) {
@@ -5564,7 +5638,9 @@ export async function reviseCodexStructureProposal(args: {
     projectId: string,
   ) => Promise<readonly CurrentCodexEntryRecord[]>;
 }): Promise<void> {
+  const writeScope = captureReviewWriteScope();
   return enqueueProposalEdit(args.proposalId, async () => {
+    if (!writeScope.isCurrent()) return;
     const store = useCodexStructureExtractionStore.getState();
     const projection = store.projection;
     if (!projection)
@@ -5599,6 +5675,7 @@ export async function reviseCodexStructureProposal(args: {
       const entries = await (args.readEntries ?? readCurrentCodexEntries)(
         projection.projectId,
       ).catch(() => undefined);
+      if (!writeScope.isCurrent()) return;
       const verdict = surfaceAliasVerdictForReview(
         { ...current, proposal: { ...current.proposal, payload: nextPayload } },
         projection,
@@ -5629,6 +5706,7 @@ export async function reviseCodexStructureProposal(args: {
       await resyncReviewAfterEditFailure(scope);
       throw error;
     }
+    if (!writeScope.isCurrent()) return;
     const latest = useCodexStructureExtractionStore.getState().projection;
     if (!reviewEditScopeMatches(latest, scope) || !latest) return;
     const before = latest;
@@ -5653,7 +5731,7 @@ export async function reviseCodexStructureProposal(args: {
     });
     const after = useCodexStructureExtractionStore.getState().projection;
     if (after && reviewEditScopeMatches(after, scope)) {
-      await persistNewlySatisfiedRelationDecisions(before, after);
+      await persistNewlySatisfiedRelationDecisions(before, after, writeScope);
     }
   });
 }
@@ -5662,6 +5740,7 @@ export async function reviseCodexStructureProposal(args: {
 async function appendAlreadySatisfiedDecisionUnderLock(
   proposalId: string,
   scope: ReviewEditScope,
+  writeScope: ReviewWriteScope,
 ): Promise<void> {
   const latest = useCodexStructureExtractionStore.getState().projection;
   if (!reviewEditScopeMatches(latest, scope) || !latest) return;
@@ -5675,6 +5754,7 @@ async function appendAlreadySatisfiedDecisionUnderLock(
   ) {
     return;
   }
+  if (!writeScope.isCurrent()) return;
   await appendDecision({
     runId: latest.runId,
     projectId: latest.projectId,
@@ -5692,6 +5772,7 @@ async function appendAlreadySatisfiedDecisionUnderLock(
 async function persistNewlySatisfiedRelationDecisions(
   before: CodexStructureExtractionReviewProjection,
   after: CodexStructureExtractionReviewProjection,
+  writeScope: ReviewWriteScope,
   options?: {
     /** Proposal IDs whose mutation queue is already held by the caller. */
     readonly alreadyLockedProposalIds?: readonly string[];
@@ -5720,10 +5801,15 @@ async function persistNewlySatisfiedRelationDecisions(
         await appendAlreadySatisfiedDecisionUnderLock(
           relation.proposalId,
           scope,
+          writeScope,
         );
       } else {
         await enqueueProposalEdit(relation.proposalId, () =>
-          appendAlreadySatisfiedDecisionUnderLock(relation.proposalId, scope),
+          appendAlreadySatisfiedDecisionUnderLock(
+            relation.proposalId,
+            scope,
+            writeScope,
+          ),
         );
       }
     } catch {
@@ -5741,7 +5827,9 @@ export async function resolveCodexStructureBinding(args: {
     | { readonly kind: "create-new" }
     | { readonly kind: "bind-existing"; readonly entityRef: string };
 }): Promise<void> {
+  const writeScope = captureReviewWriteScope();
   return enqueueProposalEdit(args.proposalId, async () => {
+    if (!writeScope.isCurrent()) return;
     const store = useCodexStructureExtractionStore.getState();
     const projection = store.projection;
     if (!projection)
@@ -5780,6 +5868,7 @@ export async function resolveCodexStructureBinding(args: {
       await resyncReviewAfterEditFailure(scope);
       throw error;
     }
+    if (!writeScope.isCurrent()) return;
     const latest = useCodexStructureExtractionStore.getState().projection;
     if (!reviewEditScopeMatches(latest, scope) || !latest) return;
     const before = latest;
@@ -5796,7 +5885,7 @@ export async function resolveCodexStructureBinding(args: {
     });
     const after = useCodexStructureExtractionStore.getState().projection;
     if (after && reviewEditScopeMatches(after, scope)) {
-      await persistNewlySatisfiedRelationDecisions(before, after);
+      await persistNewlySatisfiedRelationDecisions(before, after, writeScope);
     }
   });
 }
@@ -5805,13 +5894,15 @@ export async function resolveCodexStructureBinding(args: {
  * 規則で結んだ提案の結び先を、別の既存の項目へ選び直す（この提案だけ）。作者の版を足すので、規則は
  * 変えない（次の解析では規則の結び先に戻る）。Native は結び先の違う版を受け付け、規則の印は
  * 外れる。結び先が変わると関係の「すでに満たされている」判定も変わるので、画面で組み直し、
- * Native が改版した関係は新しい版を取り込む。
+ * Native が改版した関係は新しい版を取り込む。待つ間に作業場が替わって書かなかった時だけ `false` を返す。
  */
 export async function rebindCodexStructureProposal(args: {
   readonly proposalId: string;
   readonly entityRef: string;
-}): Promise<void> {
+}): Promise<void | false> {
+  const writeScope = captureReviewWriteScope();
   return enqueueProposalEdit(args.proposalId, async () => {
+    if (!writeScope.isCurrent()) return false;
     const store = useCodexStructureExtractionStore.getState();
     const projection = store.projection;
     if (!projection)
@@ -5853,6 +5944,7 @@ export async function rebindCodexStructureProposal(args: {
       await resyncReviewAfterEditFailure(scope);
       throw error;
     }
+    if (!writeScope.isCurrent()) return;
     const latest = useCodexStructureExtractionStore.getState().projection;
     if (!reviewEditScopeMatches(latest, scope) || !latest) return;
     const before = latest;
@@ -5875,10 +5967,11 @@ export async function rebindCodexStructureProposal(args: {
           .filter((row) => row.applicability === "already-satisfied")
           .map((row) => row.proposalId),
       ),
+      writeScope,
     );
     const after = useCodexStructureExtractionStore.getState().projection;
     if (after && reviewEditScopeMatches(after, scope)) {
-      await persistNewlySatisfiedRelationDecisions(before, after);
+      await persistNewlySatisfiedRelationDecisions(before, after, writeScope);
     }
   });
 }
@@ -5891,6 +5984,7 @@ export async function rebindCodexStructureProposal(args: {
 async function adoptRevisedRelations(
   scope: ReviewEditScope,
   candidates: ReadonlySet<string>,
+  writeScope: ReviewWriteScope,
 ): Promise<void> {
   if (candidates.size === 0) return;
   const projection = useCodexStructureExtractionStore.getState().projection;
@@ -5913,6 +6007,7 @@ async function adoptRevisedRelations(
   } catch {
     return;
   }
+  if (!writeScope.isCurrent()) return;
   const current = useCodexStructureExtractionStore.getState().projection;
   if (!reviewEditScopeMatches(current, scope) || !current) return;
   const next = new Map(
@@ -5933,6 +6028,7 @@ async function adoptRevisedRelations(
   });
 }
 
+/** 待つ間に作業場が替わって書かなかった時だけ `false` を返す。 */
 export async function reviseCodexStructureRelation(args: {
   readonly proposalId: string;
   readonly patch: {
@@ -5940,8 +6036,10 @@ export async function reviseCodexStructureRelation(args: {
     forwardLabel?: string;
     inverseLabel?: string | null;
   };
-}): Promise<void> {
+}): Promise<void | false> {
+  const writeScope = captureReviewWriteScope();
   return enqueueProposalEdit(args.proposalId, async () => {
+    if (!writeScope.isCurrent()) return false;
     const store = useCodexStructureExtractionStore.getState();
     const projection = store.projection;
     if (!projection)
@@ -5983,6 +6081,7 @@ export async function reviseCodexStructureRelation(args: {
       await resyncReviewAfterEditFailure(scope);
       throw error;
     }
+    if (!writeScope.isCurrent()) return;
     const latest = useCodexStructureExtractionStore.getState().projection;
     if (!reviewEditScopeMatches(latest, scope) || !latest) return;
     const before = latest;
@@ -5999,17 +6098,20 @@ export async function reviseCodexStructureRelation(args: {
     });
     const after = useCodexStructureExtractionStore.getState().projection;
     if (after && reviewEditScopeMatches(after, scope)) {
-      await persistNewlySatisfiedRelationDecisions(before, after, {
+      await persistNewlySatisfiedRelationDecisions(before, after, writeScope, {
         alreadyLockedProposalIds: [args.proposalId],
       });
     }
   });
 }
 
+/** 待つ間に作業場が替わって書かなかった時だけ `false` を返す。 */
 export async function swapCodexStructureRelationEndpoints(args: {
   readonly proposalId: string;
-}): Promise<void> {
+}): Promise<void | false> {
+  const writeScope = captureReviewWriteScope();
   return enqueueProposalEdit(args.proposalId, async () => {
+    if (!writeScope.isCurrent()) return false;
     const store = useCodexStructureExtractionStore.getState();
     const projection = store.projection;
     if (!projection)
@@ -6047,6 +6149,7 @@ export async function swapCodexStructureRelationEndpoints(args: {
       await resyncReviewAfterEditFailure(scope);
       throw error;
     }
+    if (!writeScope.isCurrent()) return;
     const latest = useCodexStructureExtractionStore.getState().projection;
     if (!reviewEditScopeMatches(latest, scope) || !latest) return;
     const before = latest;
@@ -6063,7 +6166,7 @@ export async function swapCodexStructureRelationEndpoints(args: {
     });
     const after = useCodexStructureExtractionStore.getState().projection;
     if (after && reviewEditScopeMatches(after, scope)) {
-      await persistNewlySatisfiedRelationDecisions(before, after, {
+      await persistNewlySatisfiedRelationDecisions(before, after, writeScope, {
         alreadyLockedProposalIds: [args.proposalId],
       });
     }
