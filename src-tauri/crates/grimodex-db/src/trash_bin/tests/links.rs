@@ -942,7 +942,7 @@ fn 場面のラベルとピンの全列を控えて新しい番号に一度だ�
     assert!(first.skipped_links.is_empty(), "{:?}", first.skipped_links);
     assert_eq!(restore(&db, restore_request("item"))?.new_id, first.new_id);
     assert_eq!(count(&db, "SELECT COUNT(*) FROM trash_restored_ids WHERE kind='scene'
-        AND original_id='s' AND new_id='restored-scene:item' AND wrote_links=1")?, 1);
+        AND original_id='s' AND new_id='restored-scene:item' AND wrote_links=0")?, 1);
     assert_eq!(json!(db.execute("SELECT * FROM tree_node_labels ORDER BY label_id", &[], "all")?),
         json!([{"node_id":first.new_id,"label_id":"l1"},{"node_id":first.new_id,"label_id":"l2"}]));
     assert_eq!(json!(db.execute("SELECT * FROM scene_codex_pins ORDER BY entry_id", &[], "all")?),
@@ -1007,7 +1007,7 @@ fn 場面の別作品のラベルとピンは採取時に件数だけを記す()
 }
 
 #[test]
-fn 場面の同名ラベルは今の番号を使い既存の組とピンの時刻を保つ() -> anyhow::Result<()> {
+fn 場面のラベルは改名されても元の番号に結び同名の別番号には結ばない() -> anyhow::Result<()> {
     let db = scene_record("")?;
     scene_sql(&db, "UPDATE labels SET name='青' WHERE id='l1';
         INSERT INTO labels(id,project_id,name,color) VALUES ('new','default-project','赤','#123');
@@ -1020,12 +1020,26 @@ fn 場面の同名ラベルは今の番号を使い既存の組とピンの時�
         {"kind":"label","reason":"occupied","count":1},
         {"kind":"scenePin","reason":"occupied","count":1}
     ]));
-    assert_eq!(count(&db, "SELECT COUNT(*) FROM tree_node_labels WHERE label_id IN ('new','l2')")?, 2);
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM tree_node_labels WHERE label_id='l1'")?, 1);
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM tree_node_labels WHERE label_id='new'")?, 0);
     assert_eq!(count(&db, "SELECT COUNT(*) FROM labels WHERE id='new' AND color='#123'")?, 1);
     assert_eq!(
         count(&db, "SELECT COUNT(*) FROM scene_codex_pins WHERE entry_id='a' AND created_at='current'")?,
         1
     );
+    Ok(())
+}
+
+#[test]
+fn 場面のラベルが消えていれば結ばず戻せなかった件数に入る() -> anyhow::Result<()> {
+    let db = scene_record("")?;
+    scene_sql(&db, "DELETE FROM labels WHERE id='l1';")?;
+    let result = restore(&db, restore_request("item"))?;
+    assert_eq!(serde_json::to_value(result)?["skippedLinks"], json!([
+        {"kind":"label","reason":"missing","count":1}
+    ]));
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM tree_node_labels WHERE label_id='l2'")?, 1);
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM tree_node_labels")?, 1);
     Ok(())
 }
 

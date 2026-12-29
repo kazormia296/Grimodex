@@ -473,7 +473,7 @@ impl Owner<'_> {
                 inserted
             }
             "label" if self.kind == "scene" && row["node_id"] == self.original => {
-                let (Some(label), Some(name)) = (key(row, "label_id"), row["name"].as_str()) else {
+                let Some(label) = key(row, "label_id") else {
                     return invalid;
                 };
                 if row["id"] != label || row["project_id"] != project {
@@ -482,12 +482,10 @@ impl Owner<'_> {
                 if let Some(reason) = self.peer("labels", label)? {
                     return Ok(Some(reason));
                 }
-                // 元のラベルが今も同じ作品にある場合だけ、控えと同名のラベルを優先する。
                 conn.execute(
-                    "INSERT INTO tree_node_labels(node_id,label_id)
-                     VALUES (?1,COALESCE((SELECT id FROM labels WHERE project_id=?2 AND name=?3),?4))
+                    "INSERT INTO tree_node_labels(node_id,label_id) VALUES (?1,?2)
                      ON CONFLICT(node_id,label_id) DO NOTHING",
-                    [id, project, name, label],
+                    [id, label],
                 )?
             }
             "scenePin" if codex || self.kind == "scene" => {
@@ -726,7 +724,10 @@ impl Owner<'_> {
             }
             _ => return invalid,
         };
-        outcome.wrote_links |= changed > 0;
+        // 場面のラベルとピンは知らせの印を立てない（「元に戻す」の知らせを変えない）。
+        if !(self.kind == "scene" && matches!(name, "label" | "scenePin")) {
+            outcome.wrote_links |= changed > 0;
+        }
         Ok((changed == 0).then_some(OCCUPIED))
     }
 
