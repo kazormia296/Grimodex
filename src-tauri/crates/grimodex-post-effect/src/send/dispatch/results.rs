@@ -189,12 +189,18 @@ impl<H: DispatchHost> Registry<H> {
                 unreachable!()
             };
             let response_audited = result.is_ok();
-            let next = match &result {
-                Ok(_) => State::Audited,
-                Err(error) => State::Failed(Phase::ProviderCall, error.message.clone()),
+            let failure_message = result.as_ref().err().map(|error| error.message.clone());
+            if !run.multi && entry.rt.is_aborted(&entry.id) && response_audited {
+                d.guard
+                    .append_cancelled_fallback()
+                    .map_err(|_| AuditRejected)?;
+            } else {
+                d.guard.append(result).map_err(|_| AuditRejected)?;
+            }
+            *state = match failure_message {
+                Some(message) => State::Failed(Phase::ProviderCall, message),
+                None => State::Audited,
             };
-            d.guard.append(result).map_err(|_| AuditRejected)?;
-            *state = next;
             Ok(Recorded { response_audited })
         })
     }
