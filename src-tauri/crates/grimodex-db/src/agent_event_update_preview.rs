@@ -901,15 +901,9 @@ mod tests {
         let result = assert_writer_matches_preview(
             &db,
             "legacy",
-            json!({"title": "Dated"}),
+            json!({"title": "Still undated"}),
             &[],
-            &[
-                ("/title", false),
-                ("/startTime", true),
-                ("/startGranularity", true),
-                ("/precision", true),
-                ("/dateOrigin", true),
-            ],
+            &[("/title", false)],
         );
         assert_eq!(result["touchedFields"], fields_for("legacy", &["/title"]));
     }
