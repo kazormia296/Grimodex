@@ -1,3 +1,4 @@
+import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { and, eq } from "drizzle-orm";
 import { db } from "@/db/client";
 import { treeNodes } from "@/db/schema";
@@ -29,6 +30,8 @@ export interface SceneBodyBaseline {
   unplacedBeatsDoc: string;
   /** 版だけの引き継ぎで作った土台の、引き継ぎ前の土台。 */
   handoffFrom?: SceneBodyBaseline;
+  /** 読み込むか保存した時の画面の本文。帯の「保持」が、打って戻した画面を見分ける。 */
+  shownDoc?: ProseMirrorNode;
 }
 
 /** 本文を変えない書込みの版の引き継ぎで、土台の版とビートの列を進める。 */

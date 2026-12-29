@@ -11,6 +11,9 @@ export const NATIVE_CLOSED_TABLES: readonly string[] = [
   "codex_state_changes",
   "narrative_apply_commits",
   "narrative_apply_operations",
+  "narrative_author_orders",
+  "narrative_codex_context_texts",
+  "narrative_codex_context_clear_marks",
   "narrative_commit_journals",
   "narrative_consumer_freshness",
   "narrative_extraction_artifacts",
@@ -51,6 +54,9 @@ export const NATIVE_CLOSED_TABLES: readonly string[] = [
   "session_work_plans",
   "session_work_tasks",
   "session_work_task_links",
+  "trash_link_snapshots",
+  "trash_restored_ids",
+  "trash_pending_links",
 ];
 
 export const NATIVE_READ_OPEN_TABLES: readonly string[] = [

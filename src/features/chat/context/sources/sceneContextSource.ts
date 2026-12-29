@@ -49,7 +49,15 @@ import type {
 import type { Label } from "@/features/labels/labelApi";
 import type { Snippet } from "@/features/snippets/api";
 // 断片の本文を読む口（登録は起動時。trash-bin の読み手と同じ文字になる）。
-import { readSnippetBody } from "@/features/trash-bin/snippetBodyReader";
+import {
+  readSnippetBodyForAi,
+  readSnippetMentionIdsForAi,
+} from "@/features/trash-bin/snippetBodyReader";
+import {
+  intentForAi,
+  mentionIdsInHtml,
+  visibleMentionNames,
+} from "@/features/codex/context/codexMentionAi";
 import type {
   PinnedCodexEntryWithData,
   PinnedSnippetEntryWithData,
@@ -60,7 +68,9 @@ import {
   buildSemanticRecallQuery,
   buildSemanticRecallQueryParts,
   type SemanticRecallChunk,
+  type SemanticRecallHitTransform,
 } from "../../semanticRecall";
+import { resolveRecallMentions } from "../../semanticRecallMentions";
 import {
   resolveSemanticRerankerLanguage,
   type SemanticRerankerLanguage,
@@ -146,6 +156,7 @@ export interface SceneContextSourceDeps extends CodexContextReadDeps {
     query: string;
     excludeSceneIds: string[];
     hybrid: boolean;
+    transformHits?: SemanticRecallHitTransform;
     reranker?: {
       mode: "shadow" | "apply";
       requestId: string;
@@ -1110,10 +1121,10 @@ export async function collectSceneContext(
         }
       : undefined;
 
-  let pinnedSnippets: PinnedSnippetContext[] = [];
+  let snippets: PinnedSnippetEntryWithData[] = [];
   let pinnedStickies: PinnedStickyContext[] = [];
   if (request.sessionId) {
-    const snippets = appendOptionalDiagnostic(
+    snippets = appendOptionalDiagnostic(
       diagnostics,
       await collectOptionalSource<PinnedSnippetEntryWithData[]>(
         {
@@ -1125,11 +1136,6 @@ export async function collectSceneContext(
         [],
       ),
     );
-    pinnedSnippets = snippets.map((snippet) => ({
-      id: snippet.id,
-      title: snippet.title,
-      content: readSnippetBody(snippet.content) || snippet.title,
-    }));
 
     const stickies = appendOptionalDiagnostic(
       diagnostics,
@@ -1169,6 +1175,7 @@ export async function collectSceneContext(
     ),
   );
 
+  let activeSnippet: Snippet | undefined;
   let activeTabContent: BuildSystemPromptInput["activeTabContent"];
   try {
     if (request.activeTab?.contentType === "codex") {
@@ -1199,17 +1206,10 @@ export async function collectSceneContext(
         };
       }
     } else if (request.activeTab?.contentType === "snippet") {
-      const snippet = await deps.getSnippet(
+      activeSnippet = await deps.getSnippet(
         request.projectId,
         request.activeTab.nodeId,
       );
-      if (snippet) {
-        activeTabContent = {
-          type: "snippet",
-          title: snippet.title,
-          content: readSnippetBody(snippet.content) || snippet.title,
-        };
-      }
     }
   } catch (cause) {
     activeTabContent = undefined;
@@ -1362,6 +1362,15 @@ export async function collectSceneContext(
             deps.fetchSemanticRecall({
               projectId: request.projectId,
               query: semanticQuery,
+              transformHits: (hits) =>
+                resolveRecallMentions(hits, (ids) =>
+                  visibleMentionNames(
+                    ids,
+                    effectiveIndexEntries,
+                    request.projectId,
+                    [scene.id],
+                  ),
+                ),
               excludeSceneIds: [
                 scene.id,
                 ...request.mentionedSceneIds,
@@ -1437,19 +1446,49 @@ export async function collectSceneContext(
   );
   deps.markEnd("buildSceneCtx.fetchLabelsAndForeshadow");
   const sceneLabels = sceneLabelRows.map((label) => label.name);
+  const names = await visibleMentionNames(
+    [
+      ...snippets.flatMap((s) => readSnippetMentionIdsForAi(s.content)),
+      ...readSnippetMentionIdsForAi(activeSnippet?.content),
+      ...[
+        ...sceneForeshadow.setups,
+        ...sceneForeshadow.payoffs,
+        ...openForeshadows,
+      ].flatMap((f) => mentionIdsInHtml(f.intent ?? "")),
+    ],
+    effectiveIndexEntries,
+    request.projectId,
+    [scene.id],
+  );
+  const pinnedSnippets: PinnedSnippetContext[] = snippets.map((snippet) => ({
+    id: snippet.id,
+    title: snippet.title,
+    content: readSnippetBodyForAi(snippet.content, names) || snippet.title,
+  }));
+  if (activeSnippet) {
+    activeTabContent = {
+      type: "snippet",
+      title: activeSnippet.title,
+      content:
+        readSnippetBodyForAi(activeSnippet.content, names) ||
+        activeSnippet.title,
+    };
+  }
+  const readIntent = (intent: string | null) =>
+    intent == null ? null : intentForAi(intent, names);
   const sceneForeshadowInput: BuildSystemPromptInput["sceneForeshadow"] =
     sceneForeshadow.setups.length > 0 || sceneForeshadow.payoffs.length > 0
       ? {
           setups: sceneForeshadow.setups.map((setup) => ({
             title: setup.title,
-            intent: setup.intent,
+            intent: readIntent(setup.intent),
             derivedLabel: setup.derivedLabel,
             strength: setup.strength ?? null,
             excerpt: setup.excerpt ?? null,
           })),
           payoffs: sceneForeshadow.payoffs.map((payoff) => ({
             title: payoff.title,
-            intent: payoff.intent,
+            intent: readIntent(payoff.intent),
             setupSceneTitle: payoff.setupSceneTitle,
             derivedLabel: payoff.derivedLabel,
             strength: payoff.strength ?? null,
@@ -1461,7 +1500,7 @@ export async function collectSceneContext(
     openForeshadows.length > 0
       ? openForeshadows.map((foreshadow) => ({
           title: foreshadow.title,
-          intent: foreshadow.intent,
+          intent: readIntent(foreshadow.intent),
           loadBearing: foreshadow.loadBearing,
           setupCount: foreshadow.setupCount,
           derivedLabel: foreshadow.derivedLabel,

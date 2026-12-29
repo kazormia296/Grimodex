@@ -1,4 +1,6 @@
+import { hasChronicleDate } from "@/../electron/shared/readDomain/features/chronicle/chronicleSpan";
 import type { EventPrecision } from "@/db/schema";
+import type { ChronicleCalendar } from "@/features/chronicle/chronicleTime";
 import type { Binding } from "@/features/editor/sceneMeta/sceneScopeTypes";
 import type { TemporalTimelineRef } from "@/features/narrative-extraction/temporal/timeline";
 import { digestStableJson } from "@/features/narrative-extraction/source/digest";
@@ -25,6 +27,8 @@ import {
   sceneNodeId,
   snapshotAdapterInput,
 } from "./adapterTypes";
+import type { ChronicleLayoutScene } from "./chronicleTemporalLayout";
+import type { StoryOrderDomainRow } from "./storyOrderAdapter";
 import {
   endpointPrecedes,
   makeAbsoluteConstraint,
@@ -55,6 +59,37 @@ export interface SceneTemporalDomainRow {
   readonly chroniclePrecision: string;
 }
 
+export function toChronicleLayoutScene(
+  row: Pick<
+    SceneTemporalDomainRow,
+    | "sceneId"
+    | "queryIdentity"
+    | "chronicleStartTime"
+    | "chronicleStartMinute"
+    | "chronicleStartGranularity"
+    | "chroniclePrecision"
+  > &
+    Pick<StoryOrderDomainRow, "storyTimeOrder">,
+): ChronicleLayoutScene {
+  const date = {
+    startTime: row.chronicleStartTime,
+    startMinute: row.chronicleStartMinute,
+    startGranularity: row.chronicleStartGranularity,
+  };
+  return {
+    id: row.sceneId,
+    timeAxis: row.queryIdentity,
+    date: hasChronicleDate(date) ? date : null,
+    certainty:
+      row.chroniclePrecision === "exact"
+        ? "確定"
+        : row.chroniclePrecision === "approx"
+          ? "おおよそ"
+          : "不明",
+    sceneTimeAxisOrder: row.storyTimeOrder,
+  };
+}
+
 export interface SceneTemporalProjectionContext {
   readonly records: readonly TemporalProjectionRecord[];
   readonly constraintSetDigest: `sha256:${string}`;
@@ -64,6 +99,7 @@ export interface SceneTemporalProjectionContext {
 export interface AdaptSceneTemporalRowsInput {
   readonly projectId: string;
   readonly calendar: AdapterCalendarIdentity | null;
+  readonly chronicleCalendar?: ChronicleCalendar | null;
   readonly rows: readonly SceneTemporalDomainRow[];
   readonly timeline?: TemporalTimelineRef;
   readonly projection?: SceneTemporalProjectionContext;
@@ -230,29 +266,29 @@ export async function adaptSceneTemporalRows(
     if (projection.folded) continue;
 
     const precision = row.chroniclePrecision as EventPrecision;
-    constraints.push(
-      await makeAbsoluteConstraint({
-        id: `virtual:scene:${encodeURIComponent(row.sceneId)}:start`,
+    const startConstraint = await makeAbsoluteConstraint({
+      id: `virtual:scene:${encodeURIComponent(row.sceneId)}:start`,
+      nodeId,
+      endpoint: hasEnd ? "start" : "point",
+      value: start,
+      precision,
+      calendar: snapshot.calendar as AdapterCalendarIdentity,
+      chronicleCalendar: snapshot.chronicleCalendar ?? null,
+      authority: projection.authority,
+    });
+    if (startConstraint) constraints.push(startConstraint);
+    if (hasEnd) {
+      const endConstraint = await makeAbsoluteConstraint({
+        id: `virtual:scene:${encodeURIComponent(row.sceneId)}:end`,
         nodeId,
-        endpoint: hasEnd ? "start" : "point",
-        value: start,
+        endpoint: "end",
+        value: end,
         precision,
         calendar: snapshot.calendar as AdapterCalendarIdentity,
+        chronicleCalendar: snapshot.chronicleCalendar ?? null,
         authority: projection.authority,
-      }),
-    );
-    if (hasEnd) {
-      constraints.push(
-        await makeAbsoluteConstraint({
-          id: `virtual:scene:${encodeURIComponent(row.sceneId)}:end`,
-          nodeId,
-          endpoint: "end",
-          value: end,
-          precision,
-          calendar: snapshot.calendar as AdapterCalendarIdentity,
-          authority: projection.authority,
-        }),
-      );
+      });
+      if (endConstraint) constraints.push(endConstraint);
     }
   }
 

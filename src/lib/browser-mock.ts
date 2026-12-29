@@ -20,6 +20,13 @@ import schemaContract from "@/db/generated/schema-contract.json";
 import protectedWriterPolicy from "../../policies/narrative/protected-writers.json";
 import { CHRONICLE_EVENT_DATE_REQUIRED } from "@/../electron/shared/chronicleEventDate";
 import { nextEventOrdinal } from "@/features/chronicle/chronicleTime";
+import { parseSourceUri } from "@/features/external-mount/sourceUri";
+import {
+  cmpKeys,
+  generateKeyBetween,
+  generateNKeysBetween,
+} from "@/features/tree/fractionalIndex";
+import { instantFrom } from "./time";
 import {
   resolveActiveOpenaiCompatibleEndpoint,
   type AiProvider,
@@ -170,8 +177,14 @@ const RUST_ONLY_BROWSER_TABLES = new Set([
   "session_work_task_links",
   "narrative_structure_health_findings",
   "narrative_structure_health_changes",
+  "narrative_author_orders",
+  "narrative_codex_context_clear_marks",
+  "narrative_codex_context_texts",
   "codex_state_changes",
   "codex_state_captures",
+  "trash_link_snapshots",
+  "trash_pending_links",
+  "trash_restored_ids",
   "fts_meta",
   "codex_fts",
   "codex_fts_dirty",
@@ -1603,6 +1616,7 @@ function migrateBrowserAiAuditLedger(db: Database): boolean {
 }
 
 const BROWSER_DOMAIN_MIGRATION_TABLES = [
+  "events",
   "scene_events",
   "plot_threads",
   "plot_thread_scene_links",
@@ -1615,6 +1629,11 @@ const BROWSER_DOMAIN_MIGRATION_TABLES = [
 ] as const;
 
 const BROWSER_DOMAIN_MIGRATION_COLUMNS = [
+  [
+    "events",
+    "date_origin",
+    "TEXT NULL CHECK (date_origin IS NULL OR date_origin = 'app-provisional')",
+  ],
   ["scene_events", "incarnation_token", "TEXT NOT NULL DEFAULT ''"],
   ["plot_threads", "version", "INTEGER NOT NULL DEFAULT 0"],
   ["plot_thread_scene_links", "version", "INTEGER NOT NULL DEFAULT 0"],
@@ -3490,6 +3509,7 @@ export async function createBrowserMock(
   function browserCanonicalWriteIdentity(
     payload: Record<string, unknown>,
     command: string,
+    typedPhaseReplay = false,
   ): BrowserCanonicalWriteIdentity {
     const projectId = browserCodexRequiredNonEmptyPayloadString(
       payload,
@@ -3516,18 +3536,20 @@ export async function createBrowserMock(
       "originalTransactionId",
       command,
     );
-    const undoJournalId = browserCanonicalNullableIdentity(
-      payload,
-      "undoJournalId",
-      command,
-    );
+    const undoJournalId =
+      typedPhaseReplay && !Object.hasOwn(payload, "undoJournalId")
+        ? null
+        : browserCanonicalNullableIdentity(payload, "undoJournalId", command);
     const replaysHistory = origin === "undo" || origin === "redo";
     if (
       replaysHistory !==
-      (originalTransactionId !== null && undoJournalId !== null)
+      (originalTransactionId !== null &&
+        (typedPhaseReplay || undoJournalId !== null))
     ) {
       throw new Error(
-        `${command}: undo/redo requires originalTransactionId and undoJournalId`,
+        typedPhaseReplay
+          ? `${command}: undo/redo requires originalTransactionId`
+          : `${command}: undo/redo requires originalTransactionId and undoJournalId`,
       );
     }
     return {
@@ -3848,6 +3870,17 @@ export async function createBrowserMock(
     );
   }
 
+  function requireBrowserReplayAfterRestore(
+    projectId: string,
+    sequence: number,
+  ) {
+    if (browserRestoreMarkerNewerThan(projectId, sequence)) {
+      throw new Error(
+        "NARRATIVE_CHANGE_FEED_REPLAY_SUPERSEDED_BY_RESTORE: the change being replayed predates a project snapshot restore and can no longer be undone or redone",
+      );
+    }
+  }
+
   function insertBrowserNarrativeChange(input: {
     preparedEvent: PreparedBrowserTrackedChangeEvent;
     identity: BrowserCanonicalWriteIdentity;
@@ -3976,15 +4009,10 @@ export async function createBrowserMock(
           WHERE project_id = ? AND id = ?`,
         [input.identity.projectId, input.identity.originalTransactionId],
       );
-      if (
-        root &&
-        browserRestoreMarkerNewerThan(
+      if (root) {
+        requireBrowserReplayAfterRestore(
           input.identity.projectId,
           Number(root.sequence),
-        )
-      ) {
-        throw new Error(
-          "NARRATIVE_CHANGE_FEED_REPLAY_SUPERSEDED_BY_RESTORE: the change being replayed predates a project snapshot restore and can no longer be undone or redone",
         );
       }
     }
@@ -4960,17 +4988,116 @@ export async function createBrowserMock(
     }
   }
 
+  function browserPhaseReplayEntity(
+    p: Record<string, unknown>,
+    identity: BrowserCanonicalWriteIdentity,
+    phaseId: string,
+  ) {
+    const { origin, projectId, originalTransactionId } = identity;
+    if (
+      (origin !== "undo" && origin !== "redo") ||
+      identity.undoJournalId !== null
+    ) {
+      return undefined;
+    }
+    const forward = queryOne(
+      `SELECT t.source_change_event_sequence, c.entity_type, c.op_type, c.event_uid
+         FROM narrative_change_transactions t JOIN change_events c
+           ON c.project_id = t.project_id AND c.event_uid = t.source_change_event_uid
+        WHERE t.id = ? AND t.project_id = ? AND t.cause_kind = 'forward'
+          AND c.domain = 'codex' AND c.entity_id = ?`,
+      [originalTransactionId, projectId, phaseId],
+    );
+    if (!forward) {
+      throw new Error(
+        "typed inverse Change Feed lineage does not identify the same project entity",
+      );
+    }
+    const expected =
+      origin === "redo"
+        ? p.operation === "phase.aggregate"
+          ? "phase.update"
+          : p.operation
+        : p.operation === "phase.update" || p.operation === "phase.aggregate"
+          ? "phase.update"
+          : p.operation === "phase.create"
+            ? "phase.delete"
+            : "phase.create";
+    if (forward.entity_type !== "phase" || forward.op_type !== expected) {
+      throw new Error(
+        "typed inverse Change Feed lineage does not match the forward phase operation",
+      );
+    }
+    if (
+      (p.operation === "phase.update" || p.operation === "phase.aggregate") &&
+      Object.hasOwn(p, "summaryOverride") &&
+      !queryOne(
+        `SELECT 1 FROM narrative_change_events e
+        WHERE e.project_id = ? AND e.canonical_change_event_uid = ? AND e.transaction_id = ?
+          AND json_extract(e.object_key_json, '$.kind') = 'codex-phase'
+          AND json_extract(e.object_key_json, '$.phaseId') = ?
+          AND EXISTS (SELECT 1 FROM json_each(e.changed_paths_json) WHERE value = '/summaryOverride')`,
+        [projectId, forward.event_uid, originalTransactionId, phaseId],
+      )
+    ) {
+      throw new Error(
+        "typed inverse Change Feed lineage does not include /summaryOverride",
+      );
+    }
+    if (
+      p.operation === "phase.aggregate" &&
+      Object.hasOwn(p, "detailOverrides") &&
+      !queryOne(
+        `SELECT 1 FROM narrative_change_events e
+        WHERE e.project_id = ? AND e.canonical_change_event_uid = ? AND e.transaction_id = ?
+          AND json_extract(e.object_key_json, '$.kind') = 'codex-phase'
+          AND json_extract(e.object_key_json, '$.phaseId') = ?
+          AND EXISTS (SELECT 1 FROM json_each(e.changed_paths_json) WHERE value = '/detailOverrides')`,
+        [projectId, forward.event_uid, originalTransactionId, phaseId],
+      )
+    ) {
+      throw new Error(
+        "typed inverse Change Feed lineage does not include /detailOverrides",
+      );
+    }
+    // 復元より前の再生は、行や版の照合より先に断る。
+    requireBrowserReplayAfterRestore(
+      projectId,
+      Number(forward.source_change_event_sequence),
+    );
+    if (p.operation === "phase.create") {
+      const deleted = queryOne(
+        `SELECT e.before_version FROM narrative_change_object_heads h
+           JOIN narrative_change_events e ON e.project_id = h.project_id AND e.id = h.event_id
+          WHERE h.project_id = ? AND h.object_identity = ? AND e.mutation_kind = 'delete'`,
+        [
+          projectId,
+          browserNarrativeObjectIdentity({ kind: "codex-phase", phaseId }),
+        ],
+      )?.before_version;
+      if (
+        typeof deleted !== "number" ||
+        deleted < 0 ||
+        typeof p.version !== "number" ||
+        !Number.isSafeInteger(p.version) ||
+        p.version <= deleted
+      ) {
+        throw new Error(`phase '${phaseId}' version conflict`);
+      }
+    }
+    return { domain: "codex", entityId: phaseId };
+  }
+
   async function handleBrowserPhasePatch(
     p: Record<string, unknown>,
     identity: BrowserCanonicalWriteIdentity,
   ): Promise<Record<string, unknown>> {
-    const phaseId = String(p.phaseId);
+    const phaseId = browserCodexRequiredNonEmptyPayloadString(p, "phaseId");
     const projectId = identity.projectId;
     const sessionId = identity.sessionId;
     const surface = String(p.surface ?? "manual");
     const baseVersion = Number(p.baseVersion);
     const eventUid = identity.eventUid;
-    const undoJournalId = identity.undoJournalId ?? identity.requestId;
     const timestamp = Date.now();
     const now = new Date(timestamp).toISOString();
 
@@ -5011,8 +5138,17 @@ export async function createBrowserMock(
           db.run("COMMIT");
           return committed;
         }
+        const typedInverseEntity = browserPhaseReplayEntity(
+          p,
+          identity,
+          phaseId,
+        );
+        const undoJournalId = typedInverseEntity
+          ? null
+          : (identity.undoJournalId ?? identity.requestId);
         const before = loadBrowserPhaseAggregateSnapshot(phaseId, projectId);
         if (!before) {
+          if (typedInverseEntity) throw new Error("phase version conflict");
           throw new Error(
             `phase '${phaseId}' is not in project '${projectId}'`,
           );
@@ -5118,6 +5254,7 @@ export async function createBrowserMock(
           identity,
           requestHash,
           undoJournalId,
+          typedInverseEntity,
           occurredAt: now,
           events: [
             {
@@ -8150,10 +8287,39 @@ export async function createBrowserMock(
     });
   }
 
-  function handleAgentCodexMutate(args: Record<string, unknown>) {
-    const p = nativeCodexPayload(args);
-    const operation = browserCodexRequiredPayloadString(p, "operation");
-    const identity = browserCanonicalWriteIdentity(p, "agent_codex_mutate");
+  function handleAgentCodexMutate(
+    command: string,
+    args: Record<string, unknown>,
+  ) {
+    const payload = nativeCodexPayload(args);
+    const operation = browserCodexRequiredPayloadString(payload, "operation");
+    const replay = payload.origin === "undo" || payload.origin === "redo";
+    const phase = [
+      "phase.create",
+      "phase.update",
+      "phase.delete",
+      "phase.aggregate",
+    ].includes(operation);
+    if (command === "agent_codex_mutate" && replay) {
+      throw new Error(`${command}: undo/redo is forbidden`);
+    }
+    if (
+      !replay &&
+      (phase || command === "agent_codex_mutate") &&
+      (payload.originalTransactionId != null || payload.undoJournalId != null)
+    ) {
+      throw new Error(
+        `${command}: forward writes forbid originalTransactionId and undoJournalId`,
+      );
+    }
+    const typedPhaseReplay = command === "codex_mutate" && replay && phase;
+    // Main が割り当てた一時 ID は Native も指紋・台帳には残さない。
+    const p = typedPhaseReplay ? { ...payload, undoJournalId: null } : payload;
+    const identity = browserCanonicalWriteIdentity(
+      p,
+      command,
+      typedPhaseReplay,
+    );
     if (
       operation === "tag.create" ||
       operation === "tag.update" ||
@@ -8256,7 +8422,7 @@ export async function createBrowserMock(
             entryId,
             anchorNodeId,
             String(p.label ?? ""),
-            nativeNullable(p.summaryOverride) ?? null,
+            nullableBrowserString(operation, p, "summaryOverride"),
             nativeNullable(p.contentOverride) ?? null,
             nativeNullable(p.contextModeOverride) ?? null,
             version,
@@ -8659,6 +8825,9 @@ export async function createBrowserMock(
           db.run("COMMIT");
           return committed;
         }
+        const typedInverseEntity = isRelation
+          ? undefined
+          : browserPhaseReplayEntity(p, identity, entityId);
         let version = 0;
         let beforeVersion: number | null = null;
         const beforeState = isRelation
@@ -8776,7 +8945,7 @@ export async function createBrowserMock(
               entryId,
               anchorNodeId,
               String(p.label ?? ""),
-              nativeNullable(p.summaryOverride) ?? null,
+              nullableBrowserString(operation, p, "summaryOverride"),
               nativeNullable(p.contentOverride) ?? null,
               nativeNullable(p.contextModeOverride) ?? null,
               version,
@@ -8820,6 +8989,7 @@ export async function createBrowserMock(
           identity,
           requestHash,
           undoJournalId: identity.undoJournalId,
+          typedInverseEntity,
           occurredAt: now,
           events: [
             {
@@ -24732,19 +24902,21 @@ export async function createBrowserMock(
     capturedTail: { sequence: number; hash: string };
   }
 
-  async function prepareBrowserTrackedChangeEvent(input: {
-    eventUid: string;
-    projectId: string;
-    sceneId: string | null;
-    domain: string;
-    opType: string;
-    entityType: string | null;
-    entityId: string | null;
-    payload: string;
-    sessionId: string;
-    timestamp: number;
-  }): Promise<PreparedBrowserTrackedChangeEvent> {
-    const capturedTail = readTimelapseTail(input.projectId);
+  async function prepareBrowserTrackedChangeEvent(
+    input: {
+      eventUid: string;
+      projectId: string;
+      sceneId: string | null;
+      domain: string;
+      opType: string;
+      entityType: string | null;
+      entityId: string | null;
+      payload: string;
+      sessionId: string;
+      timestamp: number;
+    },
+    capturedTail = readTimelapseTail(input.projectId),
+  ): Promise<PreparedBrowserTrackedChangeEvent> {
     const sequence = capturedTail.sequence + 1;
     const hash = bytesToHex(
       await computeEventHash({
@@ -27290,6 +27462,87 @@ export async function createBrowserMock(
     });
   }
 
+  function browserMountOrder(
+    projectId: string,
+    rootId: string,
+    markerId: string,
+  ) {
+    const rows = queryAll(
+      `SELECT id, parent_id, sort_order, id=? AS marker,
+              id<>? AND instr(source_uri,?)=1 AS member
+         FROM tree_nodes WHERE project_id=? ORDER BY rowid`,
+      [markerId, markerId, `external-root://${rootId}/`, projectId],
+    );
+    const groups = new Map<SqlValue, typeof rows>();
+    for (const row of rows) {
+      const group = groups.get(row.parent_id) ?? [];
+      group.push(row);
+      groups.set(row.parent_id, group);
+    }
+    const order: [string, string][] = [];
+    for (const siblings of groups.values()) {
+      // 印の章は、同じ親の別の項目と同じ鍵の時だけ採番し直す。
+      const marker = siblings.find((row) => row.marker);
+      if (
+        marker &&
+        siblings.some(
+          (row) =>
+            !row.marker && !row.member && row.sort_order === marker.sort_order,
+        )
+      )
+        marker.member = 1;
+      if (!siblings.some((row) => row.member)) continue;
+      siblings.sort((a, b) =>
+        cmpKeys(String(a.sort_order), String(b.sort_order)),
+      );
+      let left: string | null = null;
+      const pending: string[] = [];
+      const assign = (right: string | null) => {
+        if (right !== null && left === right) return;
+        const keys = generateNKeysBetween(left, right, pending.length);
+        pending.forEach((id, i) => order.push([id, keys[i]]));
+        pending.length = 0;
+        left = right;
+      };
+      for (const row of siblings) {
+        if (row.member) pending.push(String(row.id));
+        else {
+          const key = String(row.sort_order);
+          if (!/^[A-Za-z0-9]+$/.test(key)) continue;
+          try {
+            generateKeyBetween(key, null);
+          } catch {
+            // ファイル名や旧形式のキーは区間の境界にはしない。
+            continue;
+          }
+          assign(key);
+        }
+      }
+      assign(null);
+    }
+    return order;
+  }
+
+  function removeBrowserMountSetting(projectId: string, rootId: string) {
+    const setting = queryOne(
+      "SELECT value FROM project_settings WHERE project_id=? AND key='external.roots'",
+      [projectId],
+    );
+    const roots: unknown = JSON.parse(String(setting?.value));
+    if (!Array.isArray(roots)) throw new Error("Invalid external roots");
+    const remaining = roots.filter(
+      (root) => !isRecord(root) || root.id !== rootId,
+    );
+    if (remaining.length === roots.length)
+      throw new Error("Mount not registered");
+    db.run(
+      "UPDATE project_settings SET value=? WHERE project_id=? AND key='external.roots'",
+      [JSON.stringify(remaining), projectId],
+    );
+    if (db.getRowsModified() !== 1)
+      throw new Error("Mount setting not updated");
+  }
+
   async function handleCanonicalTreeNodePatch(
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
@@ -27369,7 +27622,46 @@ export async function createBrowserMock(
         throw new Error(`${command}: ${key} must be a string or null`);
       }
     }
-    const journalId = identity.undoJournalId ?? identity.requestId;
+    // sourceUri を null にする patch は 2 形だけ。解除は結び付きの 3 欄、
+    // 印の章でない行の通常の書込みは配置を足した 5 欄。どちらも結び付きの
+    // 3 欄は null に限り、sourceUri の空文字は受け付けない。
+    if (patch.sourceUri === "") throw new Error("Invalid mount detach patch");
+    const clearsSource = patch.sourceUri === null;
+    const detach =
+      clearsSource &&
+      Object.keys(patch).every((key) =>
+        ["sourceUri", "sourceMtime", "archivedAt"].includes(key),
+      );
+    if (
+      detach &&
+      (identity.origin !== "human" ||
+        payload.authorityRoute !== "human-direct" ||
+        Object.keys(patch).length !== 3 ||
+        patch.sourceMtime !== null ||
+        patch.archivedAt !== null ||
+        payload.bumpVersion ||
+        payload.baseVersion !== undefined ||
+        payload.changeEvent !== undefined ||
+        payload.sourceDomain !== undefined ||
+        payload.opType !== undefined)
+    )
+      throw new Error("Invalid mount detach patch");
+    const unbindPlacement = clearsSource && !detach;
+    if (
+      unbindPlacement &&
+      (identity.origin !== "human" ||
+        payload.authorityRoute !== "human-direct" ||
+        Object.keys(patch).length !== 5 ||
+        !["parentId", "sortOrder"].every((key) => Object.hasOwn(patch, key)) ||
+        patch.sourceMtime !== null ||
+        patch.archivedAt !== null ||
+        payload.bumpVersion ||
+        payload.baseVersion !== undefined ||
+        payload.changeEvent !== undefined ||
+        payload.sourceDomain !== undefined ||
+        payload.opType !== undefined)
+    )
+      throw new Error("Invalid mount detach patch");
     return withAppendLedgerLock(async () => {
       const requestHash = await browserCanonicalWriteFingerprint(
         command,
@@ -27394,35 +27686,117 @@ export async function createBrowserMock(
         : payload.changeEvent
           ? "scene.content_update"
           : "tree.node.patch";
-      const timestamp =
-        isRecord(payload.changeEvent) &&
-        typeof payload.changeEvent.timestamp === "number"
-          ? payload.changeEvent.timestamp
-          : Date.parse(updatedAt) || Date.now();
-      const preparedEvent = await prepareBrowserTrackedChangeEvent({
-        eventUid: identity.eventUid,
-        projectId: identity.projectId,
-        sceneId: before.nodeType === "scene" ? nodeId : null,
-        domain: isRestore
-          ? "revision"
-          : payload.changeEvent
-            ? "editor"
-            : "tree",
-        opType: sourceDomain,
-        entityType: payload.changeEvent ? "tree_batch" : "tree_node",
-        entityId: nodeId,
-        payload: JSON.stringify(
-          payload.canonicalPayload ?? {
-            fields: Object.keys(patch).sort(),
-            before,
-            after: patch,
+      const source =
+        clearsSource && typeof before.sourceUri === "string"
+          ? parseSourceUri(before.sourceUri)
+          : null;
+      const isMarker =
+        before.nodeType === "folder" && source?.relPath === ".mount";
+      if (detach && !isMarker) throw new Error("Mount folder not found");
+      // 印の章の結び付きは、解除の形でだけ外せる。
+      if (!detach && isMarker) throw new Error("Invalid mount detach patch");
+      const memberOrder = () =>
+        detach && source
+          ? browserMountOrder(identity.projectId, source.rootId, nodeId)
+          : [];
+      const prepare = async (
+        id: string,
+        row: Record<string, unknown>,
+        writer: BrowserCanonicalWriteIdentity,
+        tail?: PreparedBrowserTrackedChangeEvent,
+        sortOrder?: string,
+      ) => {
+        const changes = sortOrder ? { ...patch, sortOrder } : patch;
+        let at = updatedAt;
+        if (detach && row.nodeType === "scene") {
+          const current = instantFrom(String(row.updatedAt));
+          const requested = instantFrom(at);
+          if (!requested) throw new Error("Invalid updatedAt");
+          if (
+            current &&
+            current.epochNanoseconds >= requested.epochNanoseconds
+          ) {
+            at = current.add({ nanoseconds: 1 }).toString();
+          }
+        }
+        const fields = Object.keys(changes).sort();
+        const audit = detach
+          ? {
+              fields,
+              before: Object.fromEntries(fields.map((key) => [key, row[key]])),
+              after: changes,
+            }
+          : (payload.canonicalPayload ?? { fields, before: row, after: patch });
+        const preparedEvent = await prepareBrowserTrackedChangeEvent(
+          {
+            eventUid: writer.eventUid,
+            projectId: writer.projectId,
+            sceneId: row.nodeType === "scene" ? id : null,
+            domain: isRestore
+              ? "revision"
+              : payload.changeEvent
+                ? "editor"
+                : "tree",
+            opType: sourceDomain,
+            entityType: payload.changeEvent ? "tree_batch" : "tree_node",
+            entityId: id,
+            payload: JSON.stringify(audit),
+            sessionId: writer.sessionId,
+            timestamp:
+              isRecord(payload.changeEvent) &&
+              typeof payload.changeEvent.timestamp === "number"
+                ? payload.changeEvent.timestamp
+                : Date.parse(at) || Date.now(),
           },
-        ),
-        sessionId: identity.sessionId,
-        timestamp,
-      });
-      db.run("BEGIN IMMEDIATE");
-      try {
+          tail && { sequence: tail.sequence, hash: tail.hash },
+        );
+        return {
+          nodeId: id,
+          before: row,
+          identity: writer,
+          updatedAt: at,
+          patch: changes,
+          preparedEvent,
+        };
+      };
+      // ハッシュ計算中は取引を開かず、確定時に対象の集合と各行を再照合する。
+      const order = memberOrder();
+      const marker = await prepare(
+        nodeId,
+        before,
+        identity,
+        undefined,
+        order.find(([id]) => id === nodeId)?.[1],
+      );
+      const members = [];
+      let tail = marker.preparedEvent;
+      for (const [id, sortOrder] of order) {
+        if (id === nodeId) continue;
+        const row = browserTreeNodeRow(id, identity.projectId);
+        if (!row) throw new Error("Mount member not found");
+        const member = await prepare(
+          id,
+          row,
+          {
+            ...identity,
+            requestId: crypto.randomUUID(),
+            eventUid: crypto.randomUUID(),
+          },
+          tail,
+          sortOrder,
+        );
+        members.push(member);
+        tail = member.preparedEvent;
+      }
+      const apply = ({
+        nodeId,
+        before,
+        identity,
+        updatedAt,
+        patch,
+        preparedEvent,
+      }: typeof marker) => {
+        const journalId = identity.undoJournalId ?? identity.requestId;
         const current = browserTreeNodeRow(nodeId, identity.projectId);
         if (!current || JSON.stringify(current) !== JSON.stringify(before)) {
           throw new Error(`tree node '${nodeId}' changed before patch`);
@@ -27547,11 +27921,37 @@ export async function createBrowserMock(
             },
           ],
         });
-        const response = browserTreeWriteResponse(row, {
+        return browserTreeWriteResponse(row, {
           changeEventUid: identity.eventUid,
           maintenanceTransactionId,
           undoJournalId: journalId,
         });
+      };
+      db.run("BEGIN IMMEDIATE");
+      try {
+        if (source && JSON.stringify(order) !== JSON.stringify(memberOrder())) {
+          throw new Error("Mount members changed before patch");
+        }
+        const response = apply(marker);
+        const stickyKeys = new Map<string, string>();
+        const moveFileStickies = (stickyNodeId: string) => {
+          const id = encodeURIComponent(stickyNodeId);
+          const from = `tree:file:${id}`;
+          const to = `tree:database:${id}`;
+          db.run(
+            `UPDATE editor_stickies SET document_key=?
+            WHERE project_id=? AND tree_node_id=? AND document_key=?`,
+            [to, identity.projectId, stickyNodeId, from],
+          );
+          stickyKeys.set(from, to);
+        };
+        if (unbindPlacement) moveFileStickies(nodeId);
+        for (const member of members) {
+          apply(member);
+          moveFileStickies(member.nodeId);
+        }
+        if (detach && source)
+          removeBrowserMountSetting(identity.projectId, source.rootId);
         insertBrowserCanonicalWriteReceipt({
           domain: command,
           identity,
@@ -27560,6 +27960,11 @@ export async function createBrowserMock(
           now: updatedAt,
         });
         db.run("COMMIT");
+        for (const sticky of editorStickyRows.values()) {
+          const key = stickyKeys.get(sticky.documentKey);
+          if (key && sticky.projectId === identity.projectId)
+            sticky.documentKey = key;
+        }
         options.onDatabaseDirty?.();
         return response;
       } catch (error) {
@@ -28574,7 +28979,7 @@ export async function createBrowserMock(
         return handleAgentCodexDelete(args) as T;
       case "agent_codex_mutate":
       case "codex_mutate":
-        return handleAgentCodexMutate(args) as T;
+        return handleAgentCodexMutate(cmd, args) as T;
       case "agent_foreshadow_create":
         return (await handleAgentForeshadowCreate(args)) as T;
       case "agent_foreshadow_update":
@@ -28624,6 +29029,9 @@ export async function createBrowserMock(
         return (await handleAiAuditReadSnapshot(args)) as T;
       case "ai_audit_verify":
         return (await handleAiAuditVerify(args)) as T;
+      // The browser mock keeps no narrative apply records, so the audit list is empty.
+      case "chronicle_ai_event_list":
+        return [] as T;
       case "lint_ignore_list":
         return handleLintIgnoreList(args) as T;
       case "lint_ignore_list_scene":

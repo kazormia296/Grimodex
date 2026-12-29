@@ -311,8 +311,8 @@ describe("serializeProseMirrorDocument", () => {
     );
   });
 
-  it("rejects nodes that belong only to the other persisted Scene schema", () => {
-    expectFailClosed(
+  it("reads a task list in the database schema", () => {
+    const canonical = serializeSuccessfully(
       documentWith({
         type: "taskList",
         content: [
@@ -325,6 +325,40 @@ describe("serializeProseMirrorDocument", () => {
       }),
       "database",
     );
+
+    expect(canonical.text).toBe("task");
+  });
+
+  it("reads an inline image in the database schema without its path or URL", () => {
+    const canonical = serializeSuccessfully(
+      documentWith(
+        paragraph(
+          text("before"),
+          {
+            type: "image",
+            attrs: {
+              src: "private-folder/picture.png",
+              alt: "alt-marker",
+              title: "title-marker",
+            },
+          },
+          text("after"),
+          {
+            type: "image",
+            attrs: { src: "https://example.invalid/remote-picture.png" },
+          },
+        ),
+      ),
+      "database",
+    );
+
+    expect(canonical.text).toBe("before\uFFFCafter\uFFFC");
+    expect(JSON.stringify(canonical)).not.toMatch(
+      /private-folder|picture|example\.invalid|https?:|alt-marker|title-marker/,
+    );
+  });
+
+  it("rejects nodes that belong only to the other persisted Scene schema", () => {
     expectFailClosed(
       documentWith({ type: "sceneBeat", content: [text("beat")] }),
       "file-backed",

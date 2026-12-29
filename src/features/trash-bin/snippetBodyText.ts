@@ -8,9 +8,15 @@
 import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
 import {
   centralSchema,
+  isStoredHtml,
   readStoredBody,
   storedBodyLeafText,
 } from "@/features/editor/document/readStoredBody";
+import {
+  codexMentionIds,
+  codexMentionText,
+  isCodexMentionAttrs,
+} from "@/features/codex/context/codexMentionText";
 import { tiptapContentFromDb } from "@/lib/prosemirror";
 import { registerSnippetBodyReader } from "./snippetBodyReader";
 
@@ -27,16 +33,42 @@ export function snippetBodyText(raw: string | null | undefined): string {
   }
 }
 
-function storedBodyText(raw: string | null | undefined): string {
+function storedBodyText(
+  raw: string | null | undefined,
+  names?: ReadonlyMap<string, string>,
+): string {
   const body = readStoredBody(raw);
   if (!body) return "";
   const doc = centralSchema().nodeFromJSON(body);
   const text = doc.textBetween(0, doc.content.size, "\n", (leaf) =>
-    storedBodyLeafText(leaf.type.name, leaf.attrs),
+    names && leaf.type.name === "mention" && isCodexMentionAttrs(leaf.attrs)
+      ? codexMentionText(String(leaf.attrs.id ?? ""), names)
+      : storedBodyLeafText(leaf.type.name, leaf.attrs),
   );
   return text.trim() ? text : "";
 }
 
 export function installSnippetBodyReader(): void {
-  registerSnippetBodyReader(snippetBodyText);
+  registerSnippetBodyReader(
+    snippetBodyText,
+    (raw, names) => {
+      try {
+        const content = tiptapContentFromDb(raw);
+        return typeof content !== "string" && content.type === "doc"
+          ? extractPlainText(raw!)
+          : storedBodyText(raw, names);
+      } catch {
+        return "";
+      }
+    },
+    (raw) => {
+      try {
+        if (!raw || !isStoredHtml(raw)) return [];
+        const body = readStoredBody(raw);
+        return body ? codexMentionIds(centralSchema().nodeFromJSON(body)) : [];
+      } catch {
+        return [];
+      }
+    },
+  );
 }

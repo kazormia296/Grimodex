@@ -822,6 +822,13 @@ fn promote_sticky(tx: &Transaction<'_>, payload: &MapWritePayload) -> anyhow::Re
                     anyhow::bail!("map sticky promotion parent is outside project");
                 }
             }
+            let sort_order = crate::domain_writes::tree_sort_order_in_tx(
+                tx,
+                project_id,
+                new_entity_id,
+                payload.parent_id.as_deref(),
+                sort_order,
+            )?;
             tx.execute(
                 "INSERT INTO tree_nodes
                    (id, project_id, parent_id, node_type, title, sort_order,
@@ -2992,6 +2999,17 @@ mod tests {
         replay["undoJournalId"] = receipt["undoJournalId"].clone();
         let replay: MapWritePayload = serde_json::from_value(replay).expect("redo payload");
         apply_map_write(&db, replay).expect("replayed promotion");
+        db.with_conn(|conn| {
+            let order = crate::narrative_extraction::related_past_scene_ids(
+                conn,
+                "p1",
+                "sdef-scene-2",
+                "reading",
+            )?;
+            assert_eq!(order, ["sdef-scene-1"]);
+            Ok(())
+        })
+        .expect("read promoted scenes");
         assert_eq!(
             crate::narrative_extraction::scene_scope_default_tests::markers(&db, "p1"),
             vec![

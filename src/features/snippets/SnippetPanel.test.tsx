@@ -509,6 +509,53 @@ describe("SnippetPanel", () => {
     expect(item).toHaveAttribute("draggable", "true");
   });
 
+  it("exports HTML as plain text while preserving the snippet payload on drag", () => {
+    const content =
+      '<p><span data-authorship="ai" data-timestamp="2026-01-01T00:00:00.000Z">朝の雨が上がった。</span>傘を閉じる。</p>';
+    useSnippetStore.setState({
+      entries: [fakeSnippet({ id: "snippet-1", content })],
+    });
+    render(<SnippetPanel />);
+    const item = screen.getByTestId("snippet-item-snippet-1");
+    const setData = vi.fn();
+    const dragEvent = new Event("dragstart", { bubbles: true });
+    Object.defineProperty(dragEvent, "dataTransfer", { value: { setData } });
+    item.dispatchEvent(dragEvent);
+    expect(setData).toHaveBeenCalledWith(
+      "text/plain",
+      "朝の雨が上がった。傘を閉じる。",
+    );
+    expect(setData).toHaveBeenCalledWith(
+      "application/x-grimodex-snippet",
+      JSON.stringify({
+        id: "snippet-1",
+        content,
+        source: "human",
+        originalContent: null,
+        sourceChatMessageId: null,
+      }),
+    );
+  });
+
+  it("exports document JSON as plain text on drag", () => {
+    const content = JSON.stringify({
+      type: "doc",
+      content: ["一行目", "二行目"].map((text) => ({
+        type: "paragraph",
+        content: [{ type: "text", text }],
+      })),
+    });
+    useSnippetStore.setState({
+      entries: [fakeSnippet({ id: "snippet-1", content })],
+    });
+    render(<SnippetPanel />);
+    const setData = vi.fn();
+    const dragEvent = new Event("dragstart", { bubbles: true });
+    Object.defineProperty(dragEvent, "dataTransfer", { value: { setData } });
+    screen.getByTestId("snippet-item-snippet-1").dispatchEvent(dragEvent);
+    expect(setData).toHaveBeenCalledWith("text/plain", "一行目\n二行目");
+  });
+
   it("sets dataTransfer on drag start", () => {
     useSnippetStore.setState({
       entries: [fakeSnippet({ id: "snippet-1", content: "ドラッグ内容" })],

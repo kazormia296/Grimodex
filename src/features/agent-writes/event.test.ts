@@ -631,6 +631,21 @@ describe("event detail の AI 帰属焼込 (#2)", () => {
     });
   });
 
+  it("手動で日時を消すと event_update に null のまま渡す", async () => {
+    const dates = {
+      startTime: null,
+      startMinute: null,
+      endTime: null,
+      endMinute: null,
+      startGranularity: "none",
+      endGranularity: "none",
+    } as const;
+    await uiUpdateEvent({ eventId: "e1", baseVersion: 0, ...dates });
+    expect(h.invoke).toHaveBeenCalledWith("event_update", {
+      payload: expect.objectContaining(dates),
+    });
+  });
+
   it("ChroniclePanel の手動 UI 更新も open Editor session へ通知する", async () => {
     await uiUpdateEvent({ eventId: "e1", baseVersion: 0, title: "manual" });
     expect(h.notifySameRendererDocumentWrite).toHaveBeenCalledTimes(1);

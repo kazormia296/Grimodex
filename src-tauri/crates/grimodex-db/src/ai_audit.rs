@@ -486,7 +486,7 @@ fn redact_marker_values(mut input: String, marker: &str) -> String {
 
 fn redact_credential_headers(mut input: String) -> String {
     let mut line_start = 0usize;
-    while line_start < input.len() {
+    while let Some(first) = input[line_start..].chars().next() {
         let line_end = input[line_start..]
             .find(['\r', '\n'])
             .map(|relative| line_start + relative)
@@ -507,12 +507,10 @@ fn redact_credential_headers(mut input: String) -> String {
             let value_start = colon + 1;
             input.replace_range(value_start..line_end, " [REDACTED:credential]");
             line_start = value_start + " [REDACTED:credential]".len();
-            while line_start < input.len() && !matches!(input.as_bytes()[line_start], b'\r' | b'\n')
-            {
-                line_start += 1;
-            }
+        } else {
+            // A credential header can start after a diagnostic prefix on the same line.
+            line_start += first.len_utf8();
         }
-        line_start = (line_start + 1).min(input.len());
     }
     input
 }

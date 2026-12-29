@@ -152,12 +152,13 @@ async function writeEstimatedReadings(
   // 戻り値 undefined = 0 行マッチ (実行中に対象が削除された等) = 未永続化。
   // written には数えない。
   if (!saved) return { attempted: true, written: 0, failed: 0, unconfirmed: 0 };
+  const version = returnedWrittenVersionOf(saved);
   return {
     attempted: true,
     written: added.length,
     failed: 0,
     unconfirmed: 0,
-    version: returnedWrittenVersionOf(saved),
+    version: version === baseVersion + 1 ? version : undefined,
     row: saved,
   };
 }
@@ -232,7 +233,8 @@ async function reloadPanelAfterWrite(
       for (const candidate of [written, inList]) {
         if (candidate && candidate.version >= next.version) next = candidate;
       }
-      if (next !== sel) s2.setSelectedEntry(next);
+      // 表示の行だけを更新し、削除の起点は自分の保存通知で進める。
+      if (next !== sel) s2.updateShownSelectedEntry(next);
     }
   } catch (err) {
     debugLog.error("ReadingsBackfill", "reload failed", errorDetail(err));

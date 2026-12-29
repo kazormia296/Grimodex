@@ -124,6 +124,7 @@ export function useEditorPaneTipTap({
     const extensions = isFileBacked
       ? getFileBackedEditorExtensions()
       : getEditorExtensions({
+          scene: !isEntryMode,
           getTreeNodeId: () => {
             const key = loadedDocumentKeyRef.current;
             return key?.kind === "tree" ? key.id : undefined;
@@ -145,6 +146,7 @@ export function useEditorPaneTipTap({
     editorWritableRef,
     inputProjectionReadyRef,
     isApplyingProgrammaticProjectionUpdate,
+    isEntryMode,
     isFileBacked,
     loadedDocumentKeyRef,
     setMentionIndex,
@@ -159,6 +161,7 @@ export function useEditorPaneTipTap({
         attributes: {
           role: "textbox",
           "aria-multiline": "true",
+          "data-editor-pane-body": "",
         },
         handlePaste(view, event, slice) {
           const html = event.clipboardData?.getData("text/html");

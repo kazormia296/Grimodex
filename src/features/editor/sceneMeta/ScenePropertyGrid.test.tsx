@@ -34,8 +34,8 @@ vi.mock("motion/react", () => ({
   useReducedMotion: () => false,
 }));
 
-const updatePovSpy = vi.fn();
-const updateLocSpy = vi.fn();
+const updatePovSpy = vi.fn().mockResolvedValue(undefined);
+const updateLocSpy = vi.fn().mockResolvedValue(undefined);
 
 function makeNode(overrides: Partial<TreeNodeData> = {}): TreeNodeData {
   return {

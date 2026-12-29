@@ -61,8 +61,8 @@ export interface ForeshadowThreadHypothesisPayload {
   readonly intentSuggestion: string;
   readonly loadBearingSuggestion: "critical" | "supporting" | "optional" | null;
   readonly participantEntityIds: readonly NarrativeEntityId[];
-  readonly setupSignalIds: readonly [string, ...string[]];
-  readonly payoffSignalIds: readonly [string, ...string[]];
+  readonly setupSignalIds: readonly string[];
+  readonly payoffSignalIds: readonly string[];
   readonly edgeInferenceIds: readonly InferenceId[];
   readonly setupMarkerCandidates: readonly ForeshadowSetupMarkerCandidate[];
   readonly payoffMarkerCandidates: readonly ForeshadowPayoffMarkerCandidate[];

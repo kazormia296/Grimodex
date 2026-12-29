@@ -1,7 +1,10 @@
 #[path = "../test-support/adapter.rs"]
 mod test_support;
 
-use grimodex_db::agent_writes::{agent_undo_journal_impl, AgentUndoJournalPayload};
+use grimodex_db::agent_writes::{
+    agent_undo_journal_impl, agent_undo_journal_wire_impl, AgentUndoJournalPayload,
+    AgentUndoJournalWire,
+};
 use grimodex_db::snippet_writes::{
     create, delete, update, SnippetCreatePayload, SnippetDeletePayload, SnippetUpdatePayload,
 };
@@ -101,29 +104,186 @@ fn count(db: &Database, table: &str) -> i64 {
     .expect("count table")
 }
 
+fn replay_payload(journal_id: &str, direction: &str, request_id: &str) -> AgentUndoJournalPayload {
+    AgentUndoJournalPayload {
+        request_id: request_id.to_string(),
+        project_id: "p1".to_string(),
+        session_id: format!("session:{request_id}"),
+        journal_id: journal_id.to_string(),
+        direction: direction.to_string(),
+        authority_route: "history-replay".to_string(),
+        origin: direction.to_string(),
+        caller: "undo-redo-command".to_string(),
+        controls: vec![
+            "original-transaction".to_string(),
+            "journal-lineage".to_string(),
+            "typed-writer".to_string(),
+            "occ".to_string(),
+            "change-event".to_string(),
+            "change-feed".to_string(),
+        ],
+    }
+}
+
 fn replay(db: &Database, journal_id: &str, direction: &str, request_id: &str) {
-    agent_undo_journal_impl(
-        db,
-        AgentUndoJournalPayload {
-            request_id: request_id.to_string(),
-            project_id: "p1".to_string(),
-            session_id: format!("session:{request_id}"),
-            journal_id: journal_id.to_string(),
-            direction: direction.to_string(),
-            authority_route: "history-replay".to_string(),
-            origin: direction.to_string(),
-            caller: "undo-redo-command".to_string(),
-            controls: vec![
-                "original-transaction".to_string(),
-                "journal-lineage".to_string(),
-                "typed-writer".to_string(),
-                "occ".to_string(),
-                "change-event".to_string(),
-                "change-feed".to_string(),
-            ],
+    agent_undo_journal_impl(db, replay_payload(journal_id, direction, request_id))
+        .expect("replay snippet journal");
+}
+
+#[test]
+fn snippet_delete_undo_preserves_usage_count() -> anyhow::Result<()> {
+    let db = fixture();
+    create(&db, create_payload("create"))?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE snippets SET usage_count = 7 WHERE id = 'snippet-1'",
+            [],
+        )?;
+        Ok(())
+    })?;
+    let mut request = delete_payload("delete", 1);
+    request.collect_links = true;
+    let deleted = delete(&db, request)?;
+    let before = deleted["usageCount"].as_i64().expect("usage count");
+    assert_eq!(before, 7);
+    assert_eq!(count(&db, "snippets"), 0);
+
+    let receipt = deleted["linkSnapshot"]["receiptId"]
+        .as_str()
+        .expect("receipt");
+    agent_undo_journal_wire_impl(
+        &db,
+        AgentUndoJournalWire {
+            payload: replay_payload("delete", "undo", "undo"),
+            link_receipt_id: Some(receipt.into()),
+            collect_links: false,
         },
-    )
-    .expect("replay snippet journal");
+    )?;
+    let restored: i64 = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT usage_count FROM snippets WHERE id = 'snippet-1'",
+            [],
+            |row| row.get(0),
+        )?)
+    })?;
+    assert_eq!(restored, before);
+    Ok(())
+}
+
+#[test]
+fn snippet_delete_redo_keeps_the_usage_count_for_the_next_undo() -> anyhow::Result<()> {
+    let db = fixture();
+    create(&db, create_payload("create"))?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE snippets SET usage_count = 7 WHERE id = 'snippet-1'",
+            [],
+        )?;
+        Ok(())
+    })?;
+    delete(&db, delete_payload("delete", 1))?;
+    replay(&db, "delete", "undo", "undo-1");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE snippets SET usage_count = 8 WHERE id = 'snippet-1'",
+            [],
+        )?;
+        Ok(())
+    })?;
+    replay(&db, "delete", "redo", "redo-1");
+    replay(&db, "delete", "undo", "undo-2");
+    let restored: i64 = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT usage_count FROM snippets WHERE id = 'snippet-1'",
+            [],
+            |row| row.get(0),
+        )?)
+    })?;
+    assert_eq!(restored, 8);
+    Ok(())
+}
+
+#[test]
+fn snippet_delete_receipt_tracks_tag_links_and_retries() -> anyhow::Result<()> {
+    let db = fixture();
+    let mut create_request = create_payload("create");
+    create_request.tags_cache = Some(r#"["blue"]"#.to_owned());
+    create(&db, create_request)?;
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO codex_tags (id, project_id, name) VALUES ('tag', 'p1', 'blue');
+             INSERT INTO snippet_entry_tags VALUES ('snippet-1', 'tag');",
+        )?;
+        Ok(())
+    })?;
+    let mut request = serde_json::to_value(delete_payload("delete", 1))?;
+    request["collectLinks"] = json!(true);
+    let receipt = delete(&db, serde_json::from_value(request.clone())?)?;
+    assert_eq!(receipt["linkSnapshot"]["count"], 1);
+    assert_eq!(receipt["linkSnapshot"]["unreadable"], 0);
+    assert!(receipt["linkSnapshot"]["receiptId"].is_string());
+    assert_eq!(delete(&db, serde_json::from_value(request)?)?, receipt);
+    assert_eq!(count(&db, "trash_link_snapshots"), 1);
+    assert_eq!(count(&db, "snippet_entry_tags"), 0);
+    let original = receipt["linkSnapshot"]["receiptId"]
+        .as_str()
+        .expect("receipt");
+    let undo = |id: &str, link: &str| -> anyhow::Result<()> {
+        let wire = AgentUndoJournalWire {
+            payload: replay_payload("delete", "undo", id),
+            link_receipt_id: Some(link.into()),
+            collect_links: false,
+        };
+        let result = agent_undo_journal_wire_impl(&db, wire.clone())?;
+        assert_eq!(result["linksExpired"], false);
+        assert_eq!(result["skippedLinks"], json!([]));
+        assert_eq!(agent_undo_journal_wire_impl(&db, wire)?, result);
+        assert_eq!(count(&db, "trash_link_snapshots"), 0);
+        db.with_conn(|conn| {
+            let cache: String = conn.query_row(
+                "SELECT s.tags_cache FROM snippets s JOIN snippet_entry_tags t
+                    ON t.snippet_id=s.id WHERE s.id='snippet-1' AND t.tag_id='tag'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(
+                serde_json::from_str::<Value>(&cache)?,
+                json!([{"name":"blue","color":null}])
+            );
+            Ok(())
+        })
+    };
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER reject_tag BEFORE INSERT ON snippet_entry_tags
+             BEGIN SELECT RAISE(ABORT, 'retry tag'); END;",
+        )?;
+        Ok(())
+    })?;
+    assert!(undo("undo", original)
+        .expect_err("tag guard")
+        .to_string()
+        .contains("retry tag"));
+    assert_eq!(count(&db, "snippets"), 0);
+    assert_eq!(count(&db, "trash_link_snapshots"), 1);
+    db.with_conn(|conn| {
+        conn.execute_batch("DROP TRIGGER reject_tag")?;
+        Ok(())
+    })?;
+    undo("undo", original)?;
+    let redo = AgentUndoJournalWire {
+        payload: replay_payload("delete", "redo", "redo"),
+        link_receipt_id: None,
+        collect_links: true,
+    };
+    let repeated = agent_undo_journal_wire_impl(&db, redo.clone())?;
+    assert_eq!(agent_undo_journal_wire_impl(&db, redo)?, repeated);
+    assert_eq!(count(&db, "snippet_entry_tags"), 0);
+    let next = repeated["linkSnapshot"]["receiptId"]
+        .as_str()
+        .expect("redo receipt");
+    assert_ne!(original, next);
+    undo("undo-again", next)
 }
 
 #[test]

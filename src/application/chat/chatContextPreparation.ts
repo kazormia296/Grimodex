@@ -1,3 +1,4 @@
+import type { ResumeAnchor } from "@/../electron/shared/agentRunResumeAnchor";
 import type { ChatRelationPathAttachment } from "@/features/chat/relationPath/relationPathAttachment";
 import type { AgentRunInjectionExposure } from "@/features/chat/context/agentRunInjectionExposure";
 import type { CodexContextEntry } from "@/features/codex/api";
@@ -15,6 +16,13 @@ import type { ResolvedChatTurnRoute } from "@/features/chat/turn/resolveTurnRout
 
 export type ChatContextPrivacy = "private" | "public-web";
 
+export interface PathSendState {
+  token?: number;
+  preparedId?: string;
+  createdSessionId?: string;
+  acceptedId?: string;
+}
+
 export interface ChatContextThreadFocus {
   threadId: string;
   title: string;
@@ -27,6 +35,7 @@ export interface ChatContextThreadFocus {
 export interface ChatContextPreparationInput {
   requestId: string;
   relationPath?: ChatRelationPathAttachment;
+  pathSend?: PathSendState;
   purpose: ContextPlanningPurpose;
   privacy: ChatContextPrivacy;
   projectId: string;
@@ -37,6 +46,9 @@ export interface ChatContextPreparationInput {
   };
   sessionId: string | null;
   effectiveSceneId: string | null;
+  figureResumeAnchor?: ResumeAnchor;
+  /** 今回の送信先に渡す道具に show_figure がある。 */
+  showFigureAvailable?: boolean;
   activeSceneId: string;
   activeProjectId: string | null;
   chatScope: ChatScope;
@@ -70,6 +82,7 @@ export interface ChatContextPreparationInput {
 export type ChatContextPreparationSnapshotInput = Pick<
   ChatContextPreparationInput,
   | "privacy"
+  | "showFigureAvailable"
   | "projectId"
   | "effectiveSceneId"
   | "activeSceneId"
@@ -79,7 +92,26 @@ export type ChatContextPreparationSnapshotInput = Pick<
   | "threadFocus"
   | "includeMapBoard"
   | "mapBoardId"
->;
+> & {
+  /** 会話の要約で履歴を絞る前の、今回の会話の返答だけ。 */
+  figureHistory?: ReturnType<typeof captureFigureHistory>;
+};
+
+export function captureFigureHistory(
+  sessionId: string,
+  messages: readonly ChatMessage[],
+) {
+  return {
+    sessionId,
+    metadata: messages.flatMap((message) =>
+      message.sessionId === sessionId &&
+      message.role === "assistant" &&
+      message.metadata
+        ? [message.metadata]
+        : [],
+    ),
+  };
+}
 
 /** Opaque composition-owned snapshot captured before a send can yield. */
 export interface ChatContextPreparationSnapshot {
@@ -111,7 +143,23 @@ export interface PreparedChatContext {
   authority: ChatContextPreparationAuthority;
 }
 
+type BindCreatedSession = (
+  sessionId: string,
+  source: ChatRelationPathAttachment["target"],
+) => void;
+
 export interface ChatContextPreparationPort {
+  capturePendingRelationPathBinding?(): BindCreatedSession;
+  beginRelationPathSend?(
+    id: string,
+    attempt: PathSendState,
+  ):
+    | {
+        bindCreatedSession: BindCreatedSession;
+        accept(): void;
+        finish(): void;
+      }
+    | undefined;
   capture?(
     input: ChatContextPreparationSnapshotInput,
   ): ChatContextPreparationSnapshot;
@@ -146,6 +194,14 @@ function chatContextPreparation(): ChatContextPreparationPort {
     throw new Error("Chat context preparation dependencies are not registered");
   }
   return registeredChatContextPreparation;
+}
+
+export function capturePendingRelationPathBinding() {
+  return registeredChatContextPreparation?.capturePendingRelationPathBinding?.();
+}
+
+export function beginRelationPathSend(id: string, attempt: PathSendState) {
+  return chatContextPreparation().beginRelationPathSend?.(id, attempt);
 }
 
 function immutableSnapshot<T>(value: T): T {

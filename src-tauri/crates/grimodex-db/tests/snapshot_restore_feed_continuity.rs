@@ -11,6 +11,8 @@
 
 #[path = "support/codex_fts.rs"]
 mod codex_fts;
+#[path = "support/scene_scope_lifecycle.rs"]
+mod scene_scope_lifecycle;
 
 use grimodex_db::agent_writes::{
     agent_codex_create_impl, agent_codex_delete_impl, agent_codex_update_impl,
@@ -1701,8 +1703,8 @@ fn restoring_a_scene_deleted_after_the_snapshot_succeeds_despite_its_scope_histo
     must(scene_create(&db, "s1"), "scene");
     must(scene_scope_edit(&db, "s1", "scope-1"), "scope edit");
     snapshot(&db, "S1");
-    // A deleted Scene writes no scene-scope event: its head stays at v2.
     must(scene_delete(&db, "s1", "del-1"), "delete");
+    assert_eq!(scope_head(&db, "s1"), Some((None, None)));
     must(body(&db, "r1", "S1"), "restore brings the scene back");
     assert_eq!(scope_head(&db, "s1"), live_state(&db, "s1"));
     must(
@@ -1714,6 +1716,330 @@ fn restoring_a_scene_deleted_after_the_snapshot_succeeds_despite_its_scope_histo
 // =====================================================================
 // Undo / Redo of what predates a restore
 // =====================================================================
+
+mod phase_replay {
+    use super::*;
+    use grimodex_db::codex_writes::{renderer_codex_mutate_impl, AgentCodexMutationPayload};
+    use NarrativeChangeOrigin::{Redo, Undo};
+
+    fn fixture() -> Database {
+        let db = new_db();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO codex_types(id, project_id, slug, label) VALUES ('t', ?1, 'person', 'Person')",
+                [P],
+            )?;
+            conn.execute(
+                "INSERT INTO codex_entries(id, project_id, type, name, content)
+                 VALUES ('entry', ?1, 'person', 'One', '{}'), ('other', ?1, 'person', 'Two', '{}')",
+                [P],
+            )?;
+            Ok(())
+        })
+        .expect("seed entries");
+        db
+    }
+
+    fn write(
+        db: &Database,
+        operation: &str,
+        fields: Value,
+        replay: Option<(NarrativeChangeOrigin, &str)>,
+    ) -> anyhow::Result<Value> {
+        let mut context = human_context(&uuid::Uuid::new_v4().to_string());
+        if let Some((origin, root)) = replay {
+            context.origin = origin;
+            context.authority_route = "history-replay".into();
+            context.caller = "undo-redo-command".into();
+            context.controls = [
+                "original-transaction",
+                "journal-lineage",
+                "typed-writer",
+                "occ",
+                "change-event",
+                "change-feed",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect();
+            context.original_transaction_id = Some(root.into());
+            context.undo_journal_id = Some(uuid::Uuid::new_v4().to_string());
+        }
+        let payload = AgentCodexMutationPayload {
+            operation: operation.into(),
+            project_id: P.into(),
+            request_id: context.request_id.clone(),
+            session_id: SESSION.into(),
+            event_uid: context.event_uid.clone(),
+            origin: context.origin,
+            original_transaction_id: context.original_transaction_id.clone(),
+            undo_journal_id: context.undo_journal_id.clone(),
+            surface: Some("manual".into()),
+            fields: fields.as_object().expect("fields").clone(),
+        };
+        renderer_codex_mutate_impl(db, payload, context)
+    }
+
+    fn forward(db: &Database, operation: &str, fields: Value) -> String {
+        must(write(db, operation, fields, None), operation)["maintenanceTransactionId"]
+            .as_str()
+            .expect("forward transaction")
+            .into()
+    }
+
+    fn create_phase(db: &Database) {
+        forward(
+            db,
+            "phase.create",
+            json!({"phaseId": "ph", "entryId": "entry"}),
+        );
+    }
+
+    fn define(db: &Database) {
+        forward(
+            db,
+            "detail.definition.create",
+            json!({"definitionId": "d", "typeSlug": "person", "name": "Detail"}),
+        );
+    }
+
+    fn patch(operation: &str, base: i64, value: Option<&str>) -> Value {
+        let mut fields = json!({"phaseId": "ph", "baseVersion": base});
+        match operation {
+            "phase.update" => fields["summaryOverride"] = json!(value),
+            "phase.aggregate" => {
+                fields["detailOverrides"] = match value {
+                    Some(v) => json!([{"definitionId": "d", "value": v}]),
+                    None => json!([]),
+                };
+            }
+            _ => unreachable!(),
+        }
+        fields
+    }
+
+    fn version(db: &Database) -> i64 {
+        ver(db, "codex_entry_phases", "ph")
+    }
+
+    fn detail(db: &Database) -> Option<String> {
+        one_string(
+            db,
+            "SELECT value FROM codex_phase_detail_overrides WHERE phase_id='ph'",
+            &[],
+        )
+    }
+
+    fn edit(db: &Database, operation: &str, origin: NarrativeChangeOrigin) -> String {
+        let root = forward(db, operation, patch(operation, version(db), Some("after")));
+        if origin == Redo {
+            let undo = patch(operation, version(db), None);
+            must(
+                write(db, operation, undo, Some((Undo, &root))),
+                "undo before redo",
+            );
+        }
+        root
+    }
+
+    fn restore_codex(db: &Database, no_op: bool) {
+        let before = marker_count(db);
+        let result = must(
+            restore(db, "restore", "saved", vec![RestoreScope::Codex]),
+            "restore",
+        );
+        assert_eq!(result, format!("no_op={no_op}"));
+        assert_eq!(marker_count(db), before + i64::from(!no_op));
+    }
+
+    fn restore_other_entry(db: &Database) {
+        snapshot(db, "saved");
+        db.execute(
+            "UPDATE codex_entries SET name='Renamed' WHERE id='other'",
+            &[],
+            "run",
+        )
+        .expect("rename other entry");
+        restore_codex(db, false);
+    }
+
+    fn state(db: &Database) -> Vec<Vec<serde_json::Map<String, Value>>> {
+        [
+            "codex_entry_phases",
+            "codex_phase_detail_overrides",
+            "codex_detail_definitions",
+            "codex_detail_values",
+            "narrative_field_authority",
+            "change_events",
+            "narrative_change_transactions",
+            "narrative_change_events",
+            "narrative_change_object_heads",
+            "narrative_change_cursors",
+            "narrative_change_sets",
+            "idempotency_requests",
+            "undo_journal",
+        ]
+        .iter()
+        .map(|table| {
+            db.execute(
+                &format!("SELECT * FROM {table} ORDER BY 1, 2, 3"),
+                &[],
+                "all",
+            )
+            .expect(table)
+        })
+        .collect()
+    }
+
+    fn refused(
+        db: &Database,
+        operation: &str,
+        fields: Value,
+        origin: NarrativeChangeOrigin,
+        root: &str,
+        expected: &str,
+    ) {
+        let before = state(db);
+        let error = write(db, operation, fields, Some((origin, root))).expect_err("refused replay");
+        assert_eq!(state(db), before, "{operation} {origin:?}");
+        let message = error.to_string();
+        if expected == SUPERSEDED {
+            assert!(
+                message.starts_with(&format!("{SUPERSEDED}:")),
+                "{operation} {origin:?}: {message}"
+            );
+        } else {
+            assert_eq!(message, expected, "{operation} {origin:?}");
+        }
+    }
+
+    #[test]
+    fn restore_of_another_entry_supersedes_detail_replay_at_the_same_version() {
+        for origin in [Undo, Redo] {
+            let db = fixture();
+            define(&db);
+            create_phase(&db);
+            let root = edit(&db, "phase.aggregate", origin);
+            let base = version(&db);
+            restore_other_entry(&db);
+            assert_eq!(version(&db), base);
+            assert_eq!(detail(&db).as_deref(), (origin == Undo).then_some("after"));
+            let fields = patch("phase.aggregate", base, (origin == Redo).then_some("after"));
+            refused(&db, "phase.aggregate", fields, origin, &root, SUPERSEDED);
+        }
+    }
+
+    #[test]
+    fn restore_supersedes_detail_replay_before_version_check() {
+        let db = fixture();
+        define(&db);
+        create_phase(&db);
+        snapshot(&db, "saved");
+        let root = edit(&db, "phase.aggregate", Undo);
+        let edited = version(&db);
+        restore_codex(&db, false);
+        assert!(version(&db) > edited);
+        assert_eq!(detail(&db), None);
+        for base in [version(&db), -1] {
+            refused(
+                &db,
+                "phase.aggregate",
+                patch("phase.aggregate", base, None),
+                Undo,
+                &root,
+                SUPERSEDED,
+            );
+        }
+    }
+
+    #[test]
+    fn restore_supersedes_phase_replay_before_row_lookup() {
+        for operation in ["phase.update", "phase.aggregate"] {
+            for origin in [Undo, Redo] {
+                let db = fixture();
+                define(&db);
+                snapshot(&db, "saved");
+                create_phase(&db);
+                let root = edit(&db, operation, origin);
+                let edited = version(&db);
+                assert!(edited > 0);
+                restore_codex(&db, false);
+                assert_eq!(
+                    scalar(&db, "SELECT count(*) FROM codex_entry_phases"),
+                    Some(0)
+                );
+                assert_eq!(detail(&db), None);
+                for base in [edited, -1] {
+                    let fields = patch(operation, base, (origin == Redo).then_some("after"));
+                    refused(&db, operation, fields, origin, &root, SUPERSEDED);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn undo_of_detail_removal_checks_restore_before_definition() {
+        for restored in [false, true] {
+            let db = fixture();
+            create_phase(&db);
+            if restored {
+                snapshot(&db, "saved");
+            }
+            define(&db);
+            edit(&db, "phase.aggregate", Undo);
+            assert_eq!(detail(&db).as_deref(), Some("after"));
+            let remove = patch("phase.aggregate", version(&db), None);
+            let root = forward(&db, "phase.aggregate", remove);
+            let missing = format!("detail definition 'd' is not in project '{P}'");
+            let expected = if restored {
+                restore_codex(&db, false);
+                SUPERSEDED
+            } else {
+                forward(
+                    &db,
+                    "detail.definition.delete",
+                    json!({"definitionId": "d"}),
+                );
+                &missing
+            };
+            assert_eq!(
+                scalar(&db, "SELECT count(*) FROM codex_detail_definitions"),
+                Some(0)
+            );
+            assert_eq!(detail(&db), None);
+            assert!(version(&db) >= 0);
+            let fields = patch("phase.aggregate", version(&db), Some("after"));
+            refused(&db, "phase.aggregate", fields, Undo, &root, expected);
+        }
+    }
+
+    #[test]
+    fn earlier_restore_and_no_op_restore_allow_detail_replay() {
+        for no_op in [false, true] {
+            let db = fixture();
+            define(&db);
+            create_phase(&db);
+            if !no_op {
+                restore_other_entry(&db);
+            }
+            let root = edit(&db, "phase.aggregate", Undo);
+            if no_op {
+                snapshot(&db, "saved");
+                restore_codex(&db, true);
+            }
+            for (origin, value) in [(Undo, None), (Redo, Some("after"))] {
+                let base = version(&db);
+                let fields = patch("phase.aggregate", base, value);
+                must(
+                    write(&db, "phase.aggregate", fields, Some((origin, &root))),
+                    "replay",
+                );
+                assert_eq!(detail(&db).as_deref(), value);
+                assert_eq!(version(&db), base + 1);
+            }
+        }
+    }
+}
 
 fn counts(db: &Database) -> String {
     format!(

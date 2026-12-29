@@ -1,5 +1,9 @@
 import { d2aFailureText } from "@/lib/d2aFailureText";
 import { AGENT_APPROVAL_ENABLED } from "@/application/chat/agentApprovalAvailability";
+import {
+  getPendingAgentApproval,
+  subscribePendingAgentApproval,
+} from "@/application/chat/agentApprovalRegistry";
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import type { AgentRunSendOptions } from "@/application/chat/agentRunInterruptionEntry";
 import {
@@ -8,6 +12,7 @@ import {
   useState,
   useRef,
   useEffect,
+  useSyncExternalStore,
   useCallback,
   useMemo,
   type ReactNode,
@@ -399,11 +404,19 @@ function ChatMessageViewport({
   const reduced = useReducedMotion();
   const messages = useChatStore((state) => state.messages);
   const isLoadingMessages = useChatStore((state) => state.isLoadingMessages);
-  const isStreaming = useChatStore((state) => state.isStreaming);
-  const pendingUserQuestion = useChatStore(
-    (state) => state.pendingUserQuestion,
+  const isStreaming = useChatStore(
+    (state) => state.isStreaming && !state.pendingUserQuestionBySession?.size,
+  );
+  const pendingUserQuestion = useChatStore((state) =>
+    state.pendingUserQuestionBySession?.get(activeSessionId),
   );
   const activeProjectId = useChatStore((state) => state.activeProjectId);
+  const hasApproval = useSyncExternalStore(
+    subscribePendingAgentApproval,
+    () =>
+      !!activeSessionId &&
+      getPendingAgentApproval(activeSessionId)?.projectId === activeProjectId,
+  );
   const resolveUserQuestion = useChatStore(
     (state) => state.resolveUserQuestion,
   );
@@ -513,19 +526,12 @@ function ChatMessageViewport({
                 onDecision={onCodexApprovalDecision}
               />
             )}
-            {AGENT_APPROVAL_ENABLED && activeSessionId && activeProjectId && (
-              <AgentApprovalSlot
-                conversationId={activeSessionId}
-                projectId={activeProjectId}
-              />
-            )}
-            {pendingUserQuestion &&
-              pendingUserQuestion.sessionId === activeSessionId && (
-                <UserQuestionCard
-                  key={pendingUserQuestion.toolCallId}
-                  spec={pendingUserQuestion.spec}
-                  onSubmit={resolveUserQuestion}
-                  onSkip={dismissUserQuestion}
+            {(AGENT_APPROVAL_ENABLED || hasApproval) &&
+              activeSessionId &&
+              activeProjectId && (
+                <AgentApprovalSlot
+                  conversationId={activeSessionId}
+                  projectId={activeProjectId}
                 />
               )}
             {isStreaming && !pendingUserQuestion && (
@@ -540,6 +546,27 @@ function ChatMessageViewport({
             )}
           </>
         )}
+        {!isLoadingMessages &&
+          pendingUserQuestion &&
+          pendingUserQuestion.sessionId === activeSessionId && (
+            <div
+              key={JSON.stringify([
+                activeSessionId,
+                pendingUserQuestion.toolCallId,
+              ])}
+            >
+              <p role="status" className="text-xs text-primary">
+                {t("chat.waitingForAnswer")}
+              </p>
+              <UserQuestionCard
+                spec={pendingUserQuestion.spec}
+                onSubmit={(answer) =>
+                  resolveUserQuestion(answer, pendingUserQuestion)
+                }
+                onSkip={() => dismissUserQuestion(pendingUserQuestion)}
+              />
+            </div>
+          )}
         <div ref={bottomRef} />
       </div>
     </>
@@ -591,13 +618,22 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
   const removeEntryFromAuto = useChatStore((s) => s.removeEntryFromAuto);
   const excludeEntryFromAuto = useChatStore((s) => s.excludeEntryFromAuto);
   const clearAutoExclusion = useChatStore((s) => s.clearAutoExclusion);
+  useEffect(() => {
+    void import("@/application/chat/mastraApprovalRegistration")
+      .then(({ listenForMastraApprovals }) => listenForMastraApprovals())
+      .catch(() => undefined);
+  }, []);
   const activeSessionId = useChatStore((s) => s.activeSessionId);
   const agentMode = useChatStore((s) => s.agentMode);
   const agentProgress = useChatStore((s) => s.agentProgress);
   const subAgentProgress = useChatStore((s) => s.subAgentProgress);
   const agentContinuation = useChatStore((s) => s.agentContinuation);
   const continueAgentRun = useChatStore((s) => s.continueAgentRun);
-  const pendingUserQuestion = useChatStore((s) => s.pendingUserQuestion);
+  const pendingQuestions = useChatStore((s) => s.pendingUserQuestionBySession);
+  const waitingForAnswer = !!pendingQuestions?.size;
+  const otherSessionWaiting =
+    waitingForAnswer &&
+    (pendingQuestions.size > 1 || !pendingQuestions.has(activeSessionId));
   const loadSessions = useChatStore((s) => s.loadSessions);
   const selectSession = useChatStore((s) => s.selectSession);
   const createNewSession = useChatStore((s) => s.createNewSession);
@@ -858,7 +894,7 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
     chatScope,
     scopeAnchorId,
     activeSessionId,
-    isStreaming,
+    isStreaming: isStreaming && !waitingForAnswer,
     includeBodies,
     includeMapBoard,
     mapBoardId: mapBoardIdFromStore,
@@ -1243,17 +1279,21 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
     [codexApproval, updateCodexApprovals],
   );
   const renderViewportMessage = useCallback(
-    (message: ChatMessageType, streaming: boolean) => (
+    (message: ChatMessageType, viewportStreaming: boolean) => (
       <ChatMessage
         msg={message}
-        isStreaming={streaming}
+        isStreaming={
+          message.role === "assistant" && !otherSessionWaiting
+            ? isStreaming
+            : viewportStreaming
+        }
         onInsert={insertFromChat}
         onExtractCodexQuick={handleExtractCodexQuick}
         onExtractCodexDetailed={handleExtractCodexDetailed}
         onSaveSnippetQuick={handleSaveSnippetQuick}
         onSaveSnippetDetailed={handleSaveSnippetDetailed}
-        onEdit={handleEditMessage}
-        onDelete={handleDeleteMessage}
+        onEdit={isStreaming ? undefined : handleEditMessage}
+        onDelete={isStreaming ? undefined : handleDeleteMessage}
         onRegenerate={
           isLoadingSessions || isLoadingMessages ? undefined : handleRegenerate
         }
@@ -1269,6 +1309,8 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
     [
       handleContextMenu,
       handleDeleteMessage,
+      isStreaming,
+      otherSessionWaiting,
       handleEditMessage,
       handleExtractCodexDetailed,
       handleExtractCodexQuick,
@@ -1396,7 +1438,7 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
         </div>
       )}
 
-      {agentProgress && isStreaming && !pendingUserQuestion && (
+      {agentProgress && isStreaming && !waitingForAnswer && (
         <AgentProgressBar
           calls={agentProgress.totalCalls}
           maxCalls={agentProgress.maxCalls}
@@ -1420,7 +1462,7 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
         !isStreaming &&
         !isLoadingSessions &&
         !isLoadingMessages &&
-        !pendingUserQuestion && (
+        !waitingForAnswer && (
           <div className="border-t border-border bg-muted/30 px-4 py-2">
             <button
               type="button"
@@ -1494,6 +1536,14 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
             </p>
           )}
 
+          {otherSessionWaiting && (
+            <p
+              role="status"
+              className="px-3 pb-1 text-xs text-muted-foreground"
+            >
+              {t("chat.otherSessionWaitingForAnswer")}
+            </p>
+          )}
           <ChatInput
             onSend={handleSend}
             disabled={isStreaming || isLoadingSessions || isLoadingMessages}

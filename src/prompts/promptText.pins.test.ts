@@ -129,13 +129,13 @@ function catalogShape(value: unknown): unknown {
 
 const TEXT_PINS: Record<string, string> = {
   "ja/agentControl.JA_AGENT_CONTROL": "1072d1f835bfe6d6",
-  "ja/chatSystem.JA_CHAT_SYSTEM": "fa478495eff1a0c0",
+  "ja/chatSystem.JA_CHAT_SYSTEM": "9bdcdd50c34c5f24",
   "ja/chatSystem.JA_L1_TRIM_MARKERS": "c8bb7571810deeee",
   "ja/chatSystem.JA_L3_TRIM_MARKERS": "abdf5ad4b5968a98",
   "ja/chatSystem.JA_TYPE_LABELS": "4e16162e4e02d23a",
   "ja/postEffect.JA_POST_EFFECT": "e0f25fe059f0b19e",
   "en/agentControl.EN_AGENT_CONTROL": "ea6a8068ab774e5c",
-  "en/chatSystem.EN_CHAT_SYSTEM": "1512a2514f5992e4",
+  "en/chatSystem.EN_CHAT_SYSTEM": "d5e29f365c1b1c37",
   "en/chatSystem.EN_L1_TRIM_MARKERS": "c8bb7571810deeee",
   "en/chatSystem.EN_L3_TRIM_MARKERS": "abdf5ad4b5968a98",
   "en/chatSystem.EN_TYPE_LABELS": "5ca499c44b2e5135",
@@ -170,8 +170,8 @@ const EXPORT_NAME_PINS: Record<string, string> = {
   "en/summarization": "5b8980a1e9cef104",
 };
 const CATALOG_SHAPE_PINS: Record<string, string> = {
-  ja: "b04c05549a23109f",
-  en: "b04c05549a23109f",
+  ja: "ea987dc91c946775",
+  en: "ea987dc91c946775",
 };
 
 // 組み立てた出力（送信される指示文）の固定。入力は固定の値を使い、出力の digest を比べる。
@@ -216,6 +216,117 @@ const SUMMARY_MESSAGES = [
   },
 ] as ChatMessage[];
 const SUMMARY_OPTS = { previousSummary: "前回の要約", generation: 2 };
+it("日本語の遅延目録は全ビルダーで直接組み立てた指示文と一致する", () => {
+  const ja = getPromptCatalog("ja");
+  function compare<T extends unknown[]>(
+    actual: (...args: T) => unknown,
+    direct: (...args: T) => unknown,
+    ...args: T
+  ) {
+    expect(actual(...args)).toEqual(direct(...args));
+  }
+  compare(
+    ja.summarization.buildPrompt,
+    jaSummarization.buildSummarizationPromptJa,
+    SUMMARY_MESSAGES,
+    SUMMARY_OPTS,
+  );
+  compare(
+    ja.beatGenerate.buildGenerateBeatsMessages,
+    jaBeatGenerate.buildGenerateBeatsMessagesJa,
+    "作品",
+    "森",
+    "概要",
+  );
+  compare(
+    ja.beatGenerate.buildGenerateSynopsisMessages,
+    jaBeatGenerate.buildGenerateSynopsisMessagesJa,
+    "作品",
+    "森",
+    "ビート",
+  );
+  compare(
+    ja.foreshadow.buildProposePastSetupsPrompt,
+    jaForeshadow.buildProposePastSetupsPromptJa,
+    {
+      intent: "再会",
+      payoffSceneId: "s",
+      payoffExcerpt: "森",
+      sceneSummary: "朝",
+      codexSummary: "太郎",
+    },
+  );
+  compare(
+    ja.foreshadow.buildEvaluateSetupStrengthPrompt,
+    jaForeshadow.buildEvaluateSetupStrengthPromptJa,
+    {
+      foreshadowIntent: "再会",
+      setupExcerpt: "約束",
+    },
+  );
+  const chapter = { existingList: "約束", codexList: "太郎", sceneTexts: "森" };
+  compare(
+    ja.foreshadow.buildAuditChapterPrompt,
+    jaForeshadow.buildAuditChapterPromptJa,
+    chapter,
+  );
+  compare(
+    ja.plotThread.buildProposePlotThreadsPrompt,
+    jaPlotThread.buildProposePlotThreadsPromptJa,
+    chapter,
+  );
+  const review = {
+    scenes: [],
+    codexEntries: [],
+    customInstruction: "再会",
+    responseVersion: "v1",
+    maxCandidates: 2,
+  };
+  compare(
+    ja.foreshadow.buildForeshadowReviewExtractionPrompt,
+    jaForeshadow.buildForeshadowReviewExtractionPromptJa,
+    {
+      ...review,
+      existingForeshadows: [],
+    },
+  );
+  compare(
+    ja.plotThread.buildPlotReviewExtractionPrompt,
+    jaPlotThread.buildPlotReviewExtractionPromptJa,
+    {
+      ...review,
+      existingThreadNames: [],
+    },
+  );
+  compare(
+    ja.chatApi.buildSynopsisFromContentPrompt,
+    jaChatApi.buildSynopsisFromContentPromptJa,
+    "森",
+    "朝",
+  );
+  compare(
+    ja.chatApi.buildSessionTitlePrompt,
+    jaChatApi.buildSessionTitlePromptJa,
+    "質問",
+    "返答",
+  );
+  compare(
+    ja.codexJudgment.buildCandidateJudgmentPrompt,
+    jaCodexJudgment.buildCandidateJudgmentPromptJa,
+    {
+      candidates: [{ surface: "太郎", lemma: "太郎", count: 1, context: "朝" }],
+      existingEntries: [],
+    },
+  );
+  compare(
+    ja.codexYomi.buildYomiEstimationPrompt,
+    jaCodexYomi.buildYomiEstimationPromptJa,
+    {
+      entries: [{ id: "c", category: "人物", surfaces: ["太郎"] }],
+    },
+  );
+});
+
 const SCENE = {
   id: "scene-current",
   title: "現在のシーン",

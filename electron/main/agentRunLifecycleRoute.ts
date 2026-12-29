@@ -21,7 +21,13 @@ import {
 import type { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type { OpenResumeApproval } from "./agentRunRecorderPort.js";
 import type { MastraAgentTurnInvokeContext } from "./mastraAgentTurnGate.js";
-import { forgetMastraRun, isMastraRunRegistered } from "./mastraRunRegistry.js";
+import {
+  forgetMastraRun,
+  isMastraRunRegistered,
+  isMastraRunSaving,
+  mastraTerminalTarget,
+  notifyReadOnlyMastraSave,
+} from "./mastraRunRegistry.js";
 import type { SenderLike } from "./agentRunRecording.js";
 import type {
   MainIssuedCallerIdentity,
@@ -350,7 +356,7 @@ export async function notifyAgentRun(
           if (stop?.kind !== "terminal") return "invalid";
           const state = await recorder.beginFinalizing(
             projectKey,
-            stop.reason,
+            mastraTerminalTarget(key, stop.reason),
             request.assistantMessageId,
           );
           if (state?.status === "interrupted") return "interrupted";
@@ -367,17 +373,31 @@ export async function notifyAgentRun(
           if (!stop) return "invalid";
           const state =
             stop.kind === "terminal"
-              ? await recorder.finishWithoutMessages(projectKey, stop.reason)
+              ? await recorder.finishWithoutMessages(
+                  projectKey,
+                  mastraTerminalTarget(key, stop.reason),
+                )
               : await recorder.interrupt(projectKey, stop.reason);
           return state ? "recorded" : "unrecorded";
         }
       }
     };
     const process = async (): Promise<Status> => {
-      if (expired) return "unrecorded";
+      if (
+        expired &&
+        !(
+          isMastraRunRegistered(key) &&
+          (request.event === "finalized" || request.event === "closed")
+        )
+      )
+        return "unrecorded";
       if (previous) {
         if (
-          performance.now() >= deadlineAt ||
+          (performance.now() >= deadlineAt &&
+            !(
+              isMastraRunRegistered(key) &&
+              (request.event === "finalized" || request.event === "closed")
+            )) ||
           !lifecycle.workspaceMatches(expectedWorkspacePath)
         ) {
           return "unrecorded";
@@ -385,6 +405,12 @@ export async function notifyAgentRun(
         if (!admitsCaller(AGENT_RUN_NOTIFY_COMMAND, context, gate))
           return "refused";
       }
+      const readOnly = notifyReadOnlyMastraSave(
+        key,
+        context.callerIdentity,
+        request,
+      );
+      if (readOnly === "unrecorded") return readOnly;
       if (request.event === "start" || request.event === "resume_ack")
         return run();
 
@@ -395,13 +421,14 @@ export async function notifyAgentRun(
         expectedWorkspacePath,
         projectId,
         request.event,
-        ...(request.event === "finalizing" && isMastraRunRegistered(key)
+        ...(request.event === "finalizing" &&
+        (isMastraRunRegistered(key) || isMastraRunSaving(key))
           ? [request.assistantMessageId]
           : []),
       ]);
       if (recorded.get(eventKey) === context.callerIdentity) return "recorded";
-      const status = await run();
-      if (!expired && status === "recorded") {
+      const status = readOnly ?? (await run());
+      if (status === "recorded") {
         if (
           (request.event === "finalized" || request.event === "closed") &&
           isMastraRunRegistered(key)

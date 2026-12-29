@@ -588,7 +588,10 @@ it.each(["Native の拒否", "トランザクションの例外", "workspace の
         JSON.stringify({ runId: "run-1", status: "running", version: 0 }),
       );
     }
-    expect(await starting).toEqual({ kind: "unrecorded" });
+    expect(await starting).toEqual({
+      kind: "unrecorded",
+      cause: failure === "Native の拒否" ? "conversation_busy" : "other",
+    });
     await tick();
     expect(touch).not.toHaveBeenCalled();
     expect(await recorder.interruptAll("app_shutdown")).toEqual([]);

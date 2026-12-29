@@ -4,6 +4,11 @@ import type { EventHypothesis } from "@/features/narrative-extraction/ir/inferen
 import type { ForeshadowSetupSignalInference } from "@/features/narrative-extraction/ir/inferences/foreshadowSetupSignal";
 import type { ForeshadowPayoffSignalInference } from "@/features/narrative-extraction/ir/inferences/foreshadowPayoffSignal";
 import type { DocumentRef } from "@/features/narrative-extraction/temporal/nodes";
+import { evaluateForeshadowInvariant } from "./foreshadowInvariant";
+import type {
+  ForeshadowSignalAdapterResult,
+  ForeshadowSignalCandidate,
+} from "./foreshadowSignalAdapter";
 import {
   isMaterialPayoffSignal,
   isMaterialSetupSignal,
@@ -128,5 +133,96 @@ export function buildForeshadowSignalIndex(
     setupEntries: entries.filter((e) => e.kind === "setup"),
     payoffEntries: entries.filter((e) => e.kind === "payoff"),
     byClusterKey: groups,
+  };
+}
+
+export interface ForeshadowReviewPair {
+  readonly setupSignalId: string;
+  readonly payoffSignalId: string;
+  readonly reversedSceneOrder: boolean;
+}
+
+export interface ForeshadowPairedCandidate extends ForeshadowSignalCandidate {
+  readonly pairs: readonly ForeshadowReviewPair[];
+  readonly removedSameScenePairCount: number;
+}
+
+export interface ForeshadowPairingResult {
+  readonly outcome: "no-candidates" | "all-dropped" | "accepted";
+  readonly candidates: readonly ForeshadowPairedCandidate[];
+  readonly removedSameScenePairCountTotal: number;
+  readonly dropped: readonly {
+    acceptedIndex: number;
+    reason: "unknown-document" | "cross-project" | "same-scene-only";
+  }[];
+}
+
+export function pairForeshadowReviewSignals({
+  signals,
+  projectIdByDocumentRef,
+}: {
+  readonly signals: ForeshadowSignalAdapterResult;
+  readonly projectIdByDocumentRef: ReadonlyMap<DocumentRef, string>;
+}): ForeshadowPairingResult {
+  const candidates: ForeshadowPairedCandidate[] = [];
+  const dropped: ForeshadowPairingResult["dropped"][number][] = [];
+  let removedSameScenePairCountTotal = 0;
+
+  for (const entry of signals.candidates) {
+    const { acceptedIndex, setupSignals, payoffSignals } = entry;
+    const refs = [...setupSignals, ...payoffSignals].map(
+      ({ payload }) => payload.documentRef,
+    );
+    if (refs.some((ref) => !projectIdByDocumentRef.has(ref))) {
+      dropped.push({ acceptedIndex, reason: "unknown-document" });
+      continue;
+    }
+
+    const pairs: ForeshadowReviewPair[] = [];
+    let removedSameScenePairCount = 0;
+    let crossProject = false;
+    for (const { setupIndex, payoffIndex } of entry.candidate.links) {
+      const setup = setupSignals[setupIndex].payload;
+      const payoff = payoffSignals[payoffIndex].payload;
+      const decision = evaluateForeshadowInvariant({
+        setupProjectId: projectIdByDocumentRef.get(setup.documentRef),
+        payoffProjectId: projectIdByDocumentRef.get(payoff.documentRef),
+        setupSceneId: setup.documentRef,
+        payoffSceneId: payoff.documentRef,
+      });
+      if (decision.kind === "blocked") {
+        // 別作品の組があっても、後続の同じ場面の組を合計に含める。
+        if (decision.reason === "same-scene-setup-payoff") {
+          removedSameScenePairCount++;
+        } else {
+          crossProject = true;
+        }
+        continue;
+      }
+      pairs.push({
+        setupSignalId: setup.signalId,
+        payoffSignalId: payoff.signalId,
+        reversedSceneOrder: payoff.readingOrderIndex < setup.readingOrderIndex,
+      });
+    }
+
+    removedSameScenePairCountTotal += removedSameScenePairCount;
+    if (crossProject) {
+      dropped.push({ acceptedIndex, reason: "cross-project" });
+    } else if (payoffSignals.length && refs.every((ref) => ref === refs[0])) {
+      dropped.push({ acceptedIndex, reason: "same-scene-only" });
+    } else {
+      candidates.push({ ...entry, pairs, removedSameScenePairCount });
+    }
+  }
+
+  return {
+    outcome:
+      signals.outcome === "accepted" && !candidates.length
+        ? "all-dropped"
+        : signals.outcome,
+    candidates,
+    removedSameScenePairCountTotal,
+    dropped,
   };
 }

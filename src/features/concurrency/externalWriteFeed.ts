@@ -4,9 +4,7 @@ import { eq, desc } from "drizzle-orm";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { treeDocumentKey } from "@/features/editor/document/treeDocumentStorage";
-import { useCodexStore } from "@/features/codex/codexStore";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
-import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
   useGlobalHistoryStore,
   setHistoryReplayGuard,
@@ -15,23 +13,35 @@ import {
   guardInlineAiPending,
   isInlineAiPending,
 } from "@/features/editor/inlineAi/pendingGuard";
-import { useExternalWriteStore, isNarrativeApply } from "./externalWriteStore";
+import {
+  openExternalWriteTargets,
+  useExternalWriteStore,
+} from "./externalWriteStore";
 import {
   useProseStagingStore,
   type PendingProseProposal,
 } from "@/features/agent-writes/proseStagingStore";
 import { loadProposedProseById } from "@/features/agent-writes/prose";
 import { scheduleImeExportRefresh } from "@/features/ime/scheduler";
-import type { DocumentKey } from "@/features/editor/document/documentKey";
 // 版の衝突の見せ方を登録する（projectStore がこの module を import する）。
 import "./historyConflictSurface";
 import { getExternalWriteProjectors } from "@/application/externalWrites/externalWriteProjectors";
 import { reloadExternalLists } from "./externalWriteListReloads";
+import { fanOutCodexChanges } from "./externalWriteCodexFanOut";
 import { isD2aEgressDenied, isIpcLifecycleCancellation } from "@/lib/tauri";
 import {
+  clearHistoryForRestore,
+  eventChangesDocumentAggregate,
   fetchExternalRows,
+  isNarrativeCommit,
+  isSceneRestore,
+  mayRewriteDocument,
   noteDeniedPoll,
-  resetDeniedPolls,
+  notifyEditorDocument,
+  resetFeedReadState,
+  startUnseenWriteDelivery,
+  targetsOpenDocumentsOnly,
+  type ChangeEventRow,
 } from "./externalWriteFeedRead";
 import {
   parseChangePayload,
@@ -66,7 +76,6 @@ export function setProseProposalHandler(fn: ProseProposalHandler | null): void {
 // it is wired before any undo can run. Same leaf-DI rationale: globalHistoryStore
 // must not import the inline-AI layer directly.
 setHistoryReplayGuard(() => guardInlineAiPending());
-
 interface PollerState {
   projectId: string | null;
   cursor: number;
@@ -80,15 +89,12 @@ const state: PollerState = {
   timer: null,
   generation: 0,
 };
-
 interface FeedAuthority {
   projectId: string;
   generation: number;
 }
 
 let pollInFlightToken: symbol | null = null;
-
-type ChangeEventRow = typeof changeEvents.$inferSelect;
 
 function captureFeedAuthority(): FeedAuthority | null {
   return state.projectId
@@ -118,7 +124,6 @@ function invalidateHistoryForEntity(
   entityId: string | null,
 ): void {
   if (!entityId) return;
-  const history = useGlobalHistoryStore.getState();
   // Best-effort: external write on a tracked entity invalidates fragile closures.
   const kind =
     entityType === "codex_entry"
@@ -131,7 +136,7 @@ function invalidateHistoryForEntity(
             ? "chronicle"
             : null;
   if (!kind) return;
-  history.invalidateForEntity(kind, entityId);
+  useGlobalHistoryStore.getState().invalidateForEntity(kind, entityId);
 }
 
 type ChronicleBulkEventKind =
@@ -287,40 +292,23 @@ function invalidateEventMetadataHistory(event: ChangeEventRow): void {
   }
 }
 
-function isDocumentDirty(documentKey: DocumentKey): boolean {
-  const state = useEditorSessionStore.getState();
-  return typeof state.isDocumentDirty === "function"
-    ? state.isDocumentDirty(documentKey)
-    : state.dirtyDocumentIds.has(documentKey.id);
-}
-
-function notifyEditorDocument(
-  documentKey: DocumentKey,
+/** 表示中の鍵に通知し、通常の宛先への配信が不要なら true を返す。 */
+export function notifyOpenDocuments(
   event: ChangeEventRow,
   inlineAiPending: boolean,
-): void {
-  const extStore = useExternalWriteStore.getState();
-  if (isDocumentDirty(documentKey) || inlineAiPending) {
-    extStore.pushConflict({
-      documentKey,
-      sceneId: documentKey.id,
-      domain: event.domain,
-      opType: event.opType,
-      entityId: event.entityId,
-    });
-  } else {
-    extStore.bumpReloadNonce(documentKey);
+  isAuthoritative: () => boolean,
+  reloaded?: Set<string>,
+) {
+  const openOnly = targetsOpenDocumentsOnly(event);
+  if (!openOnly && event.entityType !== "codex_entry") return false;
+  for (const { key, dirty } of openExternalWriteTargets()) {
+    if (!isAuthoritative()) break;
+    // 項目の本文は通常の宛先に任せ、ここでは詳細値の下書きだけを拾う。
+    if (!openOnly && key.id === event.entityId) continue;
+    if (mayRewriteDocument(event, key, dirty))
+      notifyEditorDocument(key, event, inlineAiPending || dirty, reloaded);
   }
-}
-
-function eventChangesDocumentAggregate(event: ChangeEventRow): boolean {
-  return (
-    event.entityType === "event" &&
-    (event.opType === "event.create" ||
-      event.opType === "event.update" ||
-      event.opType === "event.participants" ||
-      event.opType === "event.delete")
-  );
+  return openOnly;
 }
 
 async function fanOut(
@@ -329,6 +317,7 @@ async function fanOut(
   isAuthoritative: () => boolean,
 ): Promise<void> {
   if (!isAuthoritative()) return;
+  clearHistoryForRestore(events);
   const projectors = getExternalWriteProjectors();
   const domains = new Set(events.map((e) => e.domain));
   const bulkTargets = new Map<ChangeEventRow, ChronicleBulkChangeTargets>();
@@ -338,16 +327,19 @@ async function fanOut(
   }
   if (
     domains.has("grid") ||
+    domains.has("tree") ||
     [...bulkTargets.values()].some((targets) => targets.sceneIds.size > 0)
   ) {
     await useTreeStore.getState().reloadTreeOrThrow(projectId);
     if (!isAuthoritative()) return;
   }
   if (domains.has("codex")) {
-    const options = { afterWrite: isAuthoritative, propagateError: true };
-    await useCodexStore.getState().loadEntries({ ...options, forFeed: true });
+    await fanOutCodexChanges(
+      projectId,
+      isAuthoritative,
+      scheduleImeExportRefresh,
+    );
     if (!isAuthoritative()) return;
-    scheduleImeExportRefresh(projectId);
   }
   if (domains.has("snippet")) {
     await useSnippetStore.getState().loadEntries();
@@ -358,13 +350,10 @@ async function fanOut(
     await projectors.reloadForeshadows(projectId);
     if (!isAuthoritative()) return;
   }
-  // 以下 3 ドメインは metadata 系（Rust agent_writes / MCP が記録する）。
-  // 従来 fanOut は grid/codex/snippet/foreshadow の 4 ドメインしか反映せず、
-  // 別プロセス（MCP 等）が年表(event)・プロット・ラベルを書いても UI が stale
-  // なままだった。各ドメインの再ロード権威に合わせて反映する。再ロードは
-  // application-owned projector boundary に委譲し、この transport が各 feature
-  // store を直接 import しないようにする。
-  if (domains.has("event") || events.some(isNarrativeApply)) {
+  // 別プロセス（MCP 等）での年表・プロット・ラベルの変更も反映する。
+  // 再ロードは application-owned projector boundary に委譲し、
+  // この transport が各 feature store を直接 import しないようにする。
+  if (domains.has("event") || events.some(isNarrativeCommit)) {
     // Chronicle は revisionCounter を購読して listEvents を再クエリするため
     // bumpRevision が年表と場面の提案一覧の再ロードを起動する。
     if (!isAuthoritative()) return;
@@ -380,15 +369,16 @@ async function fanOut(
 
   if (!isAuthoritative()) return;
   const editorEvents = events.filter(
-    (e) => e.domain === "editor" && e.sceneId != null,
+    (e) => e.sceneId != null && (e.domain === "editor" || isSceneRestore(e)),
   );
   const inlineAiPending = isInlineAiPending();
+  const reloaded = new Set<string>();
 
   for (const ev of editorEvents) {
     if (!isAuthoritative()) return;
-    const sceneId = ev.sceneId!;
+    const key = treeDocumentKey(ev.sceneId!);
     invalidateHistoryForEntity(ev.entityType, ev.entityId);
-    notifyEditorDocument(treeDocumentKey(sceneId), ev, inlineAiPending);
+    notifyEditorDocument(key, ev, inlineAiPending, reloaded);
   }
 
   for (const ev of events) {
@@ -448,12 +438,17 @@ async function fanOut(
       }
     }
     invalidateEventMetadataHistory(ev);
-    if (ev.entityType === "codex_entry" && ev.entityId) {
-      invalidateHistoryForEntity(ev.entityType, ev.entityId);
+    const entryId = ev.entityType === "codex_entry" && ev.entityId;
+    if (entryId) invalidateHistoryForEntity(ev.entityType, entryId);
+    if (notifyOpenDocuments(ev, inlineAiPending, isAuthoritative, reloaded))
+      continue;
+    if (!isAuthoritative()) return;
+    if (entryId) {
       notifyEditorDocument(
-        { kind: "codex", id: ev.entityId, phaseId: null },
+        { kind: "codex", id: entryId, phaseId: null },
         ev,
         inlineAiPending,
+        reloaded,
       );
     }
     if (ev.entityType === "snippet" && ev.entityId) {
@@ -551,12 +546,17 @@ export async function startExternalWriteFeed(projectId: string): Promise<void> {
   state.timer = setInterval(() => {
     void pollTick(authority);
   }, POLL_MS);
+  startUnseenWriteDelivery(
+    projectId,
+    () => state.cursor,
+    () => isCurrentFeedAuthority(authority),
+  );
 }
 
 /** Stop polling (project switch / workspace close). */
 export function stopExternalWriteFeed(): void {
   state.generation += 1;
-  resetDeniedPolls();
+  resetFeedReadState();
   // The transport read cannot be aborted, but relinquishing this ownership
   // token lets the replacement feed poll immediately. The old tick's finally
   // block cannot clear a newer tick's token.

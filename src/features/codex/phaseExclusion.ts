@@ -28,6 +28,18 @@ export function isPhaseExclusionPending(id: string): boolean {
   return false;
 }
 
+/** 読み直して初めて ID が分かる時期も、読込前からの保存・未確認を見落とさない。 */
+export function capturePhaseExclusionCheck() {
+  const unsettled = new Set(unverified);
+  for (const { id } of pending) unsettled.add(id);
+  const generations = new Map(started);
+  return (id: string) =>
+    unsettled.has(id) ||
+    isPhaseExclusionPending(id) ||
+    isPhaseUnverified(id) ||
+    generations.get(id) !== started.get(id);
+}
+
 export function markPhaseUnverified(id: string): void {
   unverified.add(id);
 }

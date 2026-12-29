@@ -174,6 +174,21 @@ test("UPDATE の追加の許可は、表ごとの完全一致の path だけ", (
   );
 });
 
+test("サンプルの作成の許可は、Phase の表の 1 path だけ", () => {
+  const seed = "src-tauri/crates/grimodex-db/src/sample_seed.rs";
+  assert.ok(isAllowedForWriter(seed, "codex.phase", "codex_entry_phases"));
+  assert.ok(
+    !isAllowedForWriter(seed, "codex.phase", "codex_phase_detail_overrides"),
+  );
+  assert.ok(
+    !isAllowedForWriter(
+      "src-tauri/crates/grimodex-core/src/sample_seed.rs",
+      "codex.phase",
+      "codex_entry_phases",
+    ),
+  );
+});
+
 test("行の継続で分かれた UPDATE も拾う", () => {
   const source = [
     'conn.execute("UPDATE codex_entries \\',

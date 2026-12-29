@@ -1795,6 +1795,7 @@ export function createCodexAppServerManager(
             ...(input.model ? { model: input.model } : {}),
             sandbox: "read-only",
             approvalPolicy,
+            approvalsReviewer: "user",
             developerInstructions,
           },
           { retry: false },
@@ -1854,6 +1855,7 @@ export function createCodexAppServerManager(
         // A specific accepted server request is the only authority escalation.
         sandbox: "read-only",
         approvalPolicy,
+        approvalsReviewer: "user",
         developerInstructions,
         ephemeral: false,
         ...(mcpServer
@@ -2060,6 +2062,7 @@ export function createCodexAppServerManager(
           ...(input.effort ? { effort: input.effort } : {}),
           sandboxPolicy: { type: "readOnly", networkAccess: false },
           approvalPolicy,
+          approvalsReviewer: "user",
           clientUserMessageId: input.clientUserMessageId,
         },
         { retry: false },

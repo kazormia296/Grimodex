@@ -112,6 +112,10 @@ const readCodexPhasesForTrash = vi.hoisted(() => vi.fn());
 vi.mock("@/features/trash-bin/codexPhaseSnapshot", () => ({
   readCodexPhasesForTrash,
 }));
+vi.mock("@/features/trash-bin/restoreLinks", () => ({
+  afterLinkRestore: vi.fn(),
+}));
+
 vi.mock("@/features/trash-bin/captureHooks", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("@/features/trash-bin/captureHooks")>();
@@ -598,7 +602,35 @@ describe("codexStore", () => {
   });
 
   describe("update", () => {
+    it("一覧の行から続けて変更すると保存した版で次の変更を送る", async () => {
+      const first = { ...mockEntry, version: 4 };
+      useCodexStore.setState({ entries: [first] });
+      mockUpdateCodexEntry
+        .mockResolvedValueOnce({ ...first, name: "改名", version: 5 })
+        .mockResolvedValueOnce({ ...first, name: "再改名", version: 6 });
+      const { update } = useCodexStore.getState();
+      expect(await update(first.id, { name: "改名" })).toEqual({
+        persisted: true,
+        version: 5,
+      });
+      expect(await update(first.id, { name: "再改名" })).toEqual({
+        persisted: true,
+        version: 6,
+      });
+      expect(
+        mockUpdateCodexEntry.mock.calls.map((call) => call[3]?.baseVersion),
+      ).toEqual([4, 5]);
+    });
+
+    it("行と指定版がなければ更新しない", async () => {
+      expect(
+        await useCodexStore.getState().update(mockEntry.id, { name: "改名" }),
+      ).toEqual({ persisted: false });
+      expect(mockUpdateCodexEntry).not.toHaveBeenCalled();
+    });
+
     it("calls updateCodexEntry with the given data", async () => {
+      useCodexStore.setState({ entries: [mockEntry] });
       const updated = { ...mockEntry, name: "アリス改" };
       mockUpdateCodexEntry.mockResolvedValue(updated);
 
@@ -610,6 +642,7 @@ describe("codexStore", () => {
         {
           name: "アリス改",
         },
+        { baseVersion: mockEntry.version },
       );
     });
 
@@ -743,13 +776,16 @@ describe("codexStore", () => {
     it("keeps a filtered-out selected entry current after a structural edit", async () => {
       useCodexStore.setState({
         entries: [],
-        selectedEntry: mockEntry,
+        selectedEntry: { ...mockEntry, version: 8 },
       });
-      const updated = { ...mockEntry, type: "location" };
+      const updated = { ...mockEntry, type: "location", version: 9 };
       mockUpdateCodexEntry.mockResolvedValue(updated);
 
       await useCodexStore.getState().update("codex-1", { type: "location" });
 
+      expect(mockUpdateCodexEntry.mock.lastCall?.[3]).toEqual({
+        baseVersion: 8,
+      });
       expect(useCodexStore.getState().entries).toEqual([]);
       expect(useCodexStore.getState().selectedEntry).toEqual(updated);
     });
@@ -772,6 +808,7 @@ describe("codexStore", () => {
     it("基本設定の露出モードだけを変更しても作品全体の補完候補に反映する", async () => {
       useCodexStore.setState({
         completionTargets: [completionTarget(mockEntry)],
+        selectedEntry: mockEntry,
       });
       const updated = { ...mockEntry, contextMode: "hidden" };
       mockUpdateCodexEntry.mockResolvedValue(updated);
@@ -786,6 +823,7 @@ describe("codexStore", () => {
         {
           contextMode: "hidden",
         },
+        { baseVersion: mockEntry.version },
       );
       expect(useCodexStore.getState().completionTargets[0]).toHaveProperty(
         "contextMode",
@@ -794,6 +832,7 @@ describe("codexStore", () => {
     });
 
     it("supports updating content field", async () => {
+      useCodexStore.setState({ entries: [mockEntry] });
       const updated = { ...mockEntry, content: '{"type":"doc","content":[]}' };
       mockUpdateCodexEntry.mockResolvedValue(updated);
 
@@ -807,10 +846,12 @@ describe("codexStore", () => {
         {
           content: '{"type":"doc","content":[]}',
         },
+        { baseVersion: mockEntry.version },
       );
     });
 
     it("supports updating aliases field", async () => {
+      useCodexStore.setState({ entries: [mockEntry] });
       const updated = { ...mockEntry, aliases: '["エララ","the apprentice"]' };
       mockUpdateCodexEntry.mockResolvedValue(updated);
 
@@ -824,6 +865,7 @@ describe("codexStore", () => {
         {
           aliases: '["エララ","the apprentice"]',
         },
+        { baseVersion: mockEntry.version },
       );
     });
   });
@@ -887,6 +929,57 @@ describe("codexStore", () => {
         saveEntry(mockEntry.id, { type: "location" }, seen),
       ).resolves.toEqual({ status: "failed" });
       expect(mockGetCodexEntry).not.toHaveBeenCalled();
+      expect(mockUpdateCodexEntry).not.toHaveBeenCalled();
+    });
+
+    const markedSummary = (source: string) =>
+      JSON.stringify({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              {
+                type: "text",
+                text: "甲乙",
+                marks: [{ type: "authorship", attrs: { source } }],
+              },
+            ],
+          },
+        ],
+      });
+    const latestRow = {
+      ...mockEntry,
+      version: 5,
+      summary: markedSummary("ai"),
+    };
+
+    it("保持では、本文が同じで出典の印だけが違う文書の概要も書く", async () => {
+      const summary = markedSummary("human");
+      mockGetCodexEntry.mockResolvedValueOnce(latestRow);
+      mockUpdateCodexEntry.mockResolvedValueOnce({
+        ...latestRow,
+        summary,
+        version: 6,
+      });
+      await saveEntry(mockEntry.id, { summary }, latestRow, true);
+      expect(mockUpdateCodexEntry).toHaveBeenCalledWith(
+        "default-project",
+        mockEntry.id,
+        { summary },
+        { baseVersion: 5, preexistingDraft: true },
+      );
+    });
+
+    it("保持では、平文だけの下書きが保存先と同じ本文なら、印の違いと見ずに書かない", async () => {
+      mockGetCodexEntry.mockResolvedValueOnce(latestRow);
+      const { version, type, summary } = latestRow;
+      await expect(
+        saveEntry(mockEntry.id, { summary: "甲乙" }, latestRow, true),
+      ).resolves.toEqual({
+        status: "saved",
+        seen: { version, type, summary },
+      });
       expect(mockUpdateCodexEntry).not.toHaveBeenCalled();
     });
 
@@ -1845,7 +1938,89 @@ describe("codexStore", () => {
       expect(mockDeleteCodexEntry).toHaveBeenCalledWith(
         "default-project",
         "codex-1",
+        { baseVersion: mockEntry.version, collectLinks: true },
       );
+    });
+  });
+
+  it.each([
+    { brokenLinks: ["entryHidden"], count: 1 },
+    { brokenLinks: ["phaseHidden"], count: 1 },
+    { brokenLinks: ["entryHidden", "phaseHidden"], count: 1 },
+    { brokenLinks: [], count: 0 },
+  ] as const)(
+    "取り消し時に公開範囲の補正をまとめて知らせる ($brokenLinks)",
+    async ({ brokenLinks, count }) => {
+      const { toast } = await import("sonner");
+      const { default: i18next } = await import("@/lib/i18n");
+      const warning = vi.spyOn(toast, "warning").mockImplementation(() => 0);
+      try {
+        useCodexStore.setState({ entries: [mockEntry] });
+        mockDeleteCodexEntry.mockResolvedValueOnce(TEST_WRITE_RECEIPT);
+        mockListCodexEntries.mockResolvedValue([]);
+        mockCreateCodexEntry.mockResolvedValueOnce({
+          ...mockEntry,
+          __writeReceipt: {
+            ...TEST_WRITE_RECEIPT,
+            brokenLinks: [...brokenLinks],
+          },
+        });
+        await useCodexStore.getState().remove("codex-1");
+        await useGlobalHistoryStore.getState().past.at(-1)!.undo();
+        expect(warning).toHaveBeenCalledTimes(count);
+        if (count)
+          expect(warning).toHaveBeenCalledWith(
+            i18next.t("trashBin.restoredHiddenWarning"),
+          );
+      } finally {
+        warning.mockRestore();
+      }
+    },
+  );
+
+  it("削除の再送で控えが読めなければ知らせて取り消しを登録しない", async () => {
+    const { toast } = await import("sonner");
+    const { default: i18next } = await import("@/lib/i18n");
+    const error = vi.spyOn(toast, "error").mockImplementation(() => 0);
+    try {
+      useCodexStore.setState({ entries: [mockEntry] });
+      mockDeleteCodexEntry.mockRejectedValueOnce(
+        new Error("CODEX_DELETE_SNAPSHOT_UNAVAILABLE: cannot undo deletion"),
+      );
+      const before = useGlobalHistoryStore.getState().past.length;
+      expect(await useCodexStore.getState().remove("codex-1")).toBe(false);
+      expect(useGlobalHistoryStore.getState().past).toHaveLength(before);
+      expect(error).toHaveBeenCalledExactlyOnceWith(
+        i18next.t("codex.store.deleteSnapshotUnavailable"),
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("削除をやり直した時は今回の控えを取り消しに使う", async () => {
+    useCodexStore.setState({ entries: [mockEntry] });
+    mockCreateCodexEntry.mockResolvedValue(mockEntry);
+    mockListCodexEntries.mockResolvedValue([]);
+    for (const receiptId of ["first", "next"]) {
+      mockDeleteCodexEntry.mockResolvedValueOnce({
+        ...TEST_WRITE_RECEIPT,
+        linkSnapshot: { receiptId, count: 1, unreadable: 0 },
+      });
+    }
+    await useCodexStore.getState().remove("codex-1");
+    const command = useGlobalHistoryStore.getState().past.at(-1)!;
+    await command.undo();
+    expect(mockCreateCodexEntry.mock.calls.at(-1)?.[1]).toMatchObject({
+      linkReceiptId: "first",
+    });
+    await command.redo();
+    expect(mockDeleteCodexEntry.mock.calls.at(-1)?.[2]).toMatchObject({
+      collectLinks: true,
+    });
+    await command.undo();
+    expect(mockCreateCodexEntry.mock.calls.at(-1)?.[1]).toMatchObject({
+      linkReceiptId: "next",
     });
   });
 

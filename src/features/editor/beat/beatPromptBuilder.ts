@@ -1,5 +1,5 @@
 import type { BeatType } from "./beatTypes";
-import { getPromptCatalog } from "@/prompts/index";
+import { getEditorPrompts } from "@/prompts/index";
 
 export interface BeatPromptInput {
   /** Beat instructions (the editable text inside the sceneBeat node). */
@@ -38,11 +38,11 @@ export interface BeatPromptInput {
 }
 
 export function buildBeatSystemPrompt(input: BeatPromptInput): string {
-  return getPromptCatalog(input.lang ?? "ja").beat.buildSystemPrompt(input);
+  return getEditorPrompts(input.lang ?? "ja").beat.buildSystemPrompt(input);
 }
 
 export function buildBeatUserPrompt(input: BeatPromptInput): string {
-  return getPromptCatalog(input.lang ?? "ja").beat.buildUserPrompt(input);
+  return getEditorPrompts(input.lang ?? "ja").beat.buildUserPrompt(input);
 }
 
 export function buildBeatMessages(

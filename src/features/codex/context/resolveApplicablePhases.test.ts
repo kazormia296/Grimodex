@@ -237,6 +237,18 @@ describe("resolveApplicablePhases", () => {
     expect(orderedIds(result)).toEqual(ids(result));
   });
 
+  it("sorts tied phase ids in UTF-16 code-unit order", () => {
+    const result = resolveApplicablePhases({
+      phases: ["a", "B", "é", "e"].map((id) => phase(id, "s1")),
+      index: buildSceneTimeIndex([scene("s1", "a0")]),
+      mode: "reading",
+      anchor: { kind: "latest" },
+    });
+
+    expect(ids(result)).toEqual(["B", "a", "e", "é"]);
+    expect(orderedIds(result)).toEqual(ids(result));
+  });
+
   it("does not depend on phase input permutation", () => {
     const index = buildSceneTimeIndex([
       scene("first", "a0", "k0"),
@@ -345,6 +357,8 @@ describe("resolveApplicablePhases", () => {
       }),
     ).toEqual({
       targetPhase: active,
+      summarySource: earlier,
+      contentSource: earlier,
       summary: "inherited summary",
       content: "inherited content",
     });

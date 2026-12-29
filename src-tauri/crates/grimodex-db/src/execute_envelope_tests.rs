@@ -87,6 +87,239 @@ fn seeded_db() -> (Database, Seeded) {
     )
 }
 
+fn assert_context_read_denied(db: &Database, sql: &str, code: &str) {
+    for origin in [SqlOrigin::Renderer, SqlOrigin::McpGeneric] {
+        let error = db
+            .execute_untrusted(origin, sql, &[], "all")
+            .expect_err(sql);
+        assert!(
+            error.to_string().contains(code),
+            "{origin:?} {sql}: {error}"
+        );
+    }
+    let error = db
+        .execute_renderer_profile_egress(sql, &[], "all")
+        .expect_err(sql);
+    assert!(
+        error.to_string().contains(RENDERER_PROFILE_EGRESS_ERROR),
+        "{sql}: {error}"
+    );
+}
+
+#[test]
+fn codex_context_digest_alone_is_typed_payload() {
+    let (db, _) = seeded_db();
+    assert_context_read_denied(
+        &db,
+        "SELECT field_digest FROM narrative_codex_context_texts",
+        RENDERER_TYPED_PAYLOAD_ERROR,
+    );
+}
+
+#[test]
+fn codex_context_tables_reject_generic_sql_without_changing_rows_or_clocks() -> anyhow::Result<()> {
+    let (db, _) = seeded_db();
+    let insert_text = "INSERT INTO narrative_codex_context_texts
+        (project_id, run_id, task_id, call_ordinal, item_ordinal, field_name, extraction_kind,
+         text_kind, codex_entry_id, field_text, field_digest, created_at)
+        VALUES ('project-1','run-1','task-1',0,0,'name','chronicle',
+                'codex-setting','entry','value','digest','now')";
+    let insert_mark = "INSERT INTO narrative_codex_context_clear_marks
+        (project_id, scope_kind, scope_id, clear_seq, cleared_at)
+        VALUES ('project-1','entry','other',1,'now')";
+    db.execute(insert_text, &[], "run")?;
+    db.execute(insert_mark, &[], "run")?;
+    let before = db.with_conn(crate::migrate::table_digests_for_test)?;
+    assert_context_read_denied(
+        &db,
+        "SELECT field_text FROM narrative_codex_context_texts",
+        RENDERER_TYPED_PAYLOAD_ERROR,
+    );
+    for sql in [
+        "SELECT * FROM narrative_codex_context_texts",
+        "SELECT count(*) FROM narrative_codex_context_texts",
+        "SELECT field_name FROM narrative_codex_context_texts",
+        "SELECT * FROM narrative_codex_context_clear_marks",
+        "SELECT count(*) FROM narrative_codex_context_clear_marks",
+        "SELECT clear_seq FROM narrative_codex_context_clear_marks",
+    ] {
+        assert_context_read_denied(&db, sql, RENDERER_SQL_SECURITY_ERROR);
+    }
+    for sql in [
+        insert_text,
+        insert_mark,
+        "UPDATE narrative_codex_context_texts SET field_text = NULL",
+        "DELETE FROM narrative_codex_context_texts",
+        "UPDATE narrative_codex_context_clear_marks SET clear_seq = 2",
+        "DELETE FROM narrative_codex_context_clear_marks",
+    ] {
+        for origin in [SqlOrigin::Renderer, SqlOrigin::McpGeneric] {
+            let error = db
+                .execute_untrusted(origin, sql, &[], "run")
+                .expect_err(sql);
+            assert!(
+                error.to_string().contains(PROTECTED_WRITER_SQL_ERROR),
+                "{origin:?} {sql}: {error}"
+            );
+        }
+    }
+    assert_eq!(
+        db.with_conn(crate::migrate::table_digests_for_test)?,
+        before
+    );
+    Ok(())
+}
+
+fn assert_author_order_denied(db: &Database, sql: &str, method: &str) {
+    for origin in [SqlOrigin::Renderer, SqlOrigin::McpGeneric] {
+        let error = db
+            .execute_untrusted(origin, sql, &[], method)
+            .expect_err(sql);
+        assert!(
+            error.to_string().starts_with(RENDERER_SQL_SECURITY_ERROR),
+            "{origin:?} {sql}: {error}"
+        );
+    }
+    let error =
+        with_profile_egress_sql(|| db.execute_untrusted(SqlOrigin::McpGeneric, sql, &[], method))
+            .expect_err(sql);
+    assert!(
+        error.to_string().starts_with(RENDERER_PROFILE_EGRESS_ERROR),
+        "{sql}: {error}"
+    );
+    let error = db
+        .execute_renderer_profile_egress(sql, &[], method)
+        .expect_err(sql);
+    assert!(
+        error.to_string().starts_with(RENDERER_PROFILE_EGRESS_ERROR),
+        "{sql}: {error}"
+    );
+}
+
+#[test]
+fn author_orders_reject_generic_sql_without_changing_rows_or_clocks() -> anyhow::Result<()> {
+    let (db, _) = seeded_db();
+    let insert = "INSERT INTO narrative_author_orders
+        (order_id, project_id, before_kind, before_id, after_kind, after_id, semantic_key, created_at)
+        VALUES ('order', 'project-1', 'scene', 's', 'event', 'e', 'key', 'now')";
+    let update = "UPDATE narrative_author_orders SET row_version = 1";
+    let delete = "DELETE FROM narrative_author_orders";
+    let select = "SELECT * FROM narrative_author_orders";
+    for origin in [SqlOrigin::TrustedMigration, SqlOrigin::TrustedDomainWriter] {
+        db.execute_with_origin(origin, insert, &[], "run")?;
+        db.execute_with_origin(origin, update, &[], "run")?;
+        assert_eq!(
+            db.execute_with_origin(origin, select, &[], "all")?[0]["row_version"],
+            1
+        );
+        db.execute_with_origin(origin, delete, &[], "run")?;
+    }
+    db.execute(insert, &[], "run")?;
+    let before = db.with_conn(crate::migrate::table_digests_for_test)?;
+    for sql in [
+        select,
+        "SELECT count(*) FROM narrative_author_orders",
+        "SELECT semantic_key FROM narrative_author_orders",
+    ] {
+        assert_author_order_denied(&db, sql, "all");
+    }
+    for sql in [insert, update, delete] {
+        assert_author_order_denied(&db, sql, "run");
+    }
+    assert_eq!(
+        db.with_conn(crate::migrate::table_digests_for_test)?,
+        before
+    );
+    Ok(())
+}
+
+#[test]
+fn events_date_origin_cannot_be_rewritten_by_untrusted_sql() -> anyhow::Result<()> {
+    // 由来の列は、作者の入力ではなくアプリが書く。画面の汎用 SQL と外部の道具からは
+    // 書き換えも削除もできず、値は変わらない（events は保護台帳の表で、table 単位で拒む）。
+    let (db, _) = seeded_db();
+    db.execute(
+        "INSERT INTO events (id, project_id, date_origin) VALUES ('e', 'project-1', 'app-provisional')",
+        &[],
+        "run",
+    )?;
+    for origin in [SqlOrigin::Renderer, SqlOrigin::McpGeneric] {
+        for sql in [
+            "UPDATE events SET date_origin = NULL WHERE id = 'e'",
+            "UPDATE events SET date_origin = 'app-provisional' WHERE id = 'e'",
+            "DELETE FROM events WHERE id = 'e'",
+        ] {
+            let error = db
+                .execute_untrusted(origin, sql, &[], "run")
+                .expect_err(sql);
+            assert!(
+                error.to_string().contains("PROTECTED_WRITER_SQL"),
+                "{origin:?} {sql}: {error}"
+            );
+        }
+    }
+    let rows = db.execute("SELECT date_origin FROM events WHERE id = 'e'", &[], "all")?;
+    assert_eq!(rows[0]["date_origin"], "app-provisional");
+    Ok(())
+}
+
+#[test]
+fn date_origin_reads_distinguish_mcp_from_renderer_on_all_sql_paths() -> anyhow::Result<()> {
+    let (db, _) = seeded_db();
+    db.execute(
+        "INSERT INTO events (id, project_id, date_origin) VALUES ('e', 'project-1', 'app-provisional')",
+        &[],
+        "run",
+    )?;
+    for sql in ["SELECT date_origin FROM events", "SELECT * FROM events"] {
+        let statements = [BatchStatement {
+            sql: sql.into(),
+            params: vec![],
+            method: "all".into(),
+        }];
+        let probe = || -> anyhow::Result<()> {
+            for origin in [SqlOrigin::Renderer, SqlOrigin::McpGeneric] {
+                let results = [
+                    (
+                        "execute_with_origin",
+                        db.execute_with_origin(origin, sql, &[], "all"),
+                    ),
+                    (
+                        "execute_untrusted",
+                        db.execute_untrusted(origin, sql, &[], "all"),
+                    ),
+                    (
+                        "execute_batch_tx_with_origin",
+                        db.execute_batch_tx_with_origin(origin, &statements),
+                    ),
+                    (
+                        "execute_batch_tx_untrusted",
+                        db.execute_batch_tx_untrusted(origin, &statements),
+                    ),
+                ];
+                let mut unexpected = Vec::new();
+                for (path, result) in results {
+                    if origin == SqlOrigin::Renderer {
+                        assert_eq!(
+                            result?[0]["date_origin"], "app-provisional",
+                            "{path}: {sql}"
+                        );
+                    } else if !matches!(result, Err(ref err) if err.to_string().starts_with(RENDERER_SQL_SECURITY_ERROR))
+                    {
+                        unexpected.push(path);
+                    }
+                }
+                assert!(unexpected.is_empty(), "{origin:?} {sql}: {unexpected:?}");
+            }
+            db.execute_untrusted(SqlOrigin::McpGeneric, "SELECT id FROM events", &[], "all")?;
+            Ok(())
+        };
+        probe()?;
+        with_profile_egress_sql(probe)?;
+    }
+    Ok(())
+}
+
 fn assert_envelope_denied(error: &anyhow::Error, context: &str) {
     let message = error.to_string();
     assert!(

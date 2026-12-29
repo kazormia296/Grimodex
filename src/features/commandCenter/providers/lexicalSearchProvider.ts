@@ -113,7 +113,7 @@ export const lexicalSearchProvider: CommandCenterProvider = {
       const results = await invoke<LexicalSearchResult[]>("fts_search", {
         projectId: getCurrentProjectId(),
         query,
-        scope: "all",
+        scope: "all_ui",
         limit: ctx.limit,
       });
       if (ctx.signal.aborted) return emptySection();

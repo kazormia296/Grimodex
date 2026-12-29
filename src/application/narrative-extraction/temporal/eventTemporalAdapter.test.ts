@@ -1,12 +1,95 @@
 import { describe, expect, it } from "vitest";
+import type { ChronicleCalendar } from "@/features/chronicle/chronicleTime";
 import { adaptEventTemporalRows } from "./eventTemporalAdapter";
 
 const mainEvent = {
   linkedSceneIds: ["scene-1"],
   dateOrigin: "authored",
 } as const;
+const calendar: ChronicleCalendar = {
+  startYear: 1,
+  daysPerYear: 365,
+  months: [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31].map((days, i) => ({
+    name: String(i + 1),
+    days,
+  })),
+  seasonBoundaries: [
+    { name: "winter", startDayOfYear: 0 },
+    { name: "spring", startDayOfYear: 60 },
+    { name: "summer", startDayOfYear: 152 },
+    { name: "autumn", startDayOfYear: 244 },
+  ],
+};
 
 describe("adaptEventTemporalRows", () => {
+  it("resolves month, year, and season constraints to their calendar spans", async () => {
+    const result = await adaptEventTemporalRows({
+      projectId: "project-1",
+      calendar: {
+        calendarRef: "calendar:project-1",
+        calendarDigest:
+          "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      },
+      chronicleCalendar: calendar,
+      rows: (["month", "year", "season"] as const).map(
+        (granularity, index) => ({
+          projectId: "project-1",
+          eventId: `period-${granularity}`,
+          narrativeEventId: `ne:period-${granularity}`,
+          ...mainEvent,
+          ordinal: `a${index}`,
+          version: 1,
+          updatedAt: "2026-08-10T01:02:03.000Z",
+          startTime: 65,
+          startMinute: null,
+          startGranularity: granularity,
+          endTime: null,
+          endMinute: null,
+          endGranularity: "none",
+          precision: "exact",
+        }),
+      ),
+    });
+    expect(
+      result.constraints
+        .filter((constraint) => constraint.kind === "absolute-window")
+        .map((constraint) => constraint.resolved),
+    ).toEqual([
+      expect.objectContaining({ startDay: 59, endDay: 89 }),
+      expect.objectContaining({ startDay: 60, endDay: 151 }),
+      expect.objectContaining({ startDay: 0, endDay: 364 }),
+    ]);
+  });
+
+  it("omits a period constraint when its calendar span is unavailable", async () => {
+    const result = await adaptEventTemporalRows({
+      projectId: "project-1",
+      calendar: {
+        calendarRef: "calendar:project-1",
+        calendarDigest:
+          "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      },
+      rows: [
+        {
+          projectId: "project-1",
+          eventId: "period-month",
+          narrativeEventId: "ne:period-month",
+          ...mainEvent,
+          ordinal: "a0",
+          version: 1,
+          updatedAt: "2026-08-10T01:02:03.000Z",
+          startTime: 65,
+          startMinute: null,
+          startGranularity: "month",
+          endTime: null,
+          endMinute: null,
+          endGranularity: "none",
+          precision: "exact",
+        },
+      ],
+    });
+    expect(result.constraints).toEqual([]);
+  });
   it("places event nodes on the supplied timeline", async () => {
     const timeline = { kind: "alternate", key: "route-a" } as const;
     const result = await adaptEventTemporalRows({

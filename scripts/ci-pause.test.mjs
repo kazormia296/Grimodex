@@ -874,7 +874,7 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
   assert.equal(workers["runs-on"], "${{ matrix.os }}");
   assert.equal(
     workers["timeout-minutes"],
-    "${{ matrix.os == 'macos-latest' && 60 || 45 }}",
+    "${{ matrix.os == 'macos-latest' && 90 || 45 }}",
   );
   const workerSelection = workers.steps[0];
   assert.equal(workerSelection.name, "Validate standalone C-query worker selection");
@@ -953,7 +953,7 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
     "dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8",
     "Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926",
   ]);
-  assert.deepEqual(workers.steps[2].with, { toolchain: "stable" });
+  assert.deepEqual(workers.steps[2].with, { toolchain: "1.100.0" });
   assert.deepEqual(workers.steps[3].with, { workspaces: "src-tauri" });
   assert.deepEqual(workers.steps[4], {
     name: "Build private Q2 fixture and run caller-cancellation worker test",

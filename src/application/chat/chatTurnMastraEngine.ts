@@ -8,8 +8,18 @@ import {
   type SettingProposal,
   type ToolCallRecord,
 } from "@/features/chat/agent/agentTypes";
-import type { M4ReadToolName } from "@/../electron/shared/agentReadToolDefinitions";
-import type { MastraUiToolName } from "@/../electron/shared/mastraUiToolDefinitions";
+import {
+  M4_READ_TOOL_NAMES,
+  type M4ReadToolName,
+} from "@/../electron/shared/agentReadToolDefinitions";
+import {
+  MASTRA_UI_TOOL_NAMES,
+  type MastraUiToolName,
+} from "@/../electron/shared/mastraUiToolDefinitions";
+import {
+  canShowFigure,
+  SHOW_FIGURE,
+} from "@/../electron/shared/chatFigureTool";
 import type {
   MastraAgentTurnProgressUsage,
   MastraAgentTurnStartRequest,
@@ -23,34 +33,8 @@ import type { ChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
 import { parseMetadataRecord } from "./chatMessageMetadata";
 
 const MASTRA_MAIN_TOOL_NAMES = [
-  "search_codex",
-  "search_events",
-  "list_codex_by_type",
-  "get_codex_entry",
-  "list_codex_tags",
-  "search_codex_by_tags",
-  "find_related_entries",
-  "list_chapters",
-  "get_scene",
-  "search_scenes",
-  "list_plot_threads",
-  "get_thread_scenes",
-  "search_snippets",
-  "get_chapter_summaries",
-  "list_open_foreshadows",
-  "get_foreshadow_detail",
-  "get_scene_timeline_neighbors",
-  "list_events",
-  "get_event_detail",
-  "get_character_timeline",
-  "get_chronicle_state",
-  "ask_user",
-  "run_app_command",
-  "apply_layout_preset",
-  "propose_setting_change",
-  "get_ui_state",
-  "get_app_help_index",
-  "get_app_help",
+  ...M4_READ_TOOL_NAMES,
+  ...MASTRA_UI_TOOL_NAMES,
 ] as const satisfies readonly (M4ReadToolName | MastraUiToolName)[];
 
 export async function loadMastraTurnEngineDependencies() {
@@ -93,6 +77,7 @@ interface EligibilityInput {
   provider: string | null | undefined;
   chatSessionId: string | null;
   projectId: string | null;
+  projectLoaded: boolean;
   tools: readonly string[];
   mainToolNames: readonly string[];
   gateClosedObserved: boolean;
@@ -107,6 +92,7 @@ export interface MastraTurnAdmissionInput {
   provider: string | null | undefined;
   chatSessionId: string | null;
   projectId: string | null;
+  projectLoaded: boolean;
   activeSceneId: string;
   tools: readonly Pick<AgentToolDefinition, "name">[];
   userMessage: ChatMessage;
@@ -119,10 +105,13 @@ export interface MastraTurnExecutionContext {
   turnId: string;
   chatSessionId: string;
   projectId: string;
+  projectLoaded: boolean;
   currentSceneId: string | null;
+  questionSceneId: string | null;
   chatMessageId: string;
   userMessageId: string;
   assistantMessage: ChatMessage;
+  updateAssistant: (patch: Partial<ChatMessage>) => void;
   messages: readonly AgentMessagePayload[];
   route: ResolvedChatTurnRoute | null;
   systemCacheSegments:
@@ -153,6 +142,7 @@ export interface MastraTurnExecutionContext {
   isAuthorStopRequested?: () => boolean;
   onSendAccepted: () => void;
   onResponseText: (text: string) => void;
+  stream?: import("@/features/chat/chatApi").StreamCallbacks;
   updateContextUsage: (usage: MastraAgentTurnProgressUsage) => void;
   cancelBeforeTransport: () => boolean;
   onLegacyFallback: () => void;
@@ -163,12 +153,6 @@ export interface MastraTurnAttempt {
   preflight: Promise<boolean>;
   /** この回の要約を送らないときだけ true。 */
   skip: () => boolean;
-  recoverAssistant: (
-    current: ChatMessage | undefined,
-    responseText: string | undefined,
-    model: string | null | undefined,
-    metadata: string,
-  ) => ChatMessage | undefined;
   run: (context: MastraTurnExecutionContext) => Promise<MastraTurnResult>;
   release: () => void;
 }
@@ -177,6 +161,8 @@ export type MastraTurnResult =
   | {
       kind: "completed";
       result: AgentLoopResult;
+      memorySaved?: boolean;
+      response: Readonly<Record<string, unknown>>;
       outputTruncatedForContinuation: boolean;
     }
   | { kind: "fallback" }
@@ -187,7 +173,7 @@ function shouldUse(input: EligibilityInput): boolean {
     !["anthropic", "openai", "openrouter"].includes(input.provider ?? "") ||
     !input.chatSessionId?.trim() ||
     !input.projectId ||
-    input.projectId === "default-project" ||
+    (input.projectId === "default-project" && !input.projectLoaded) ||
     input.gateClosedObserved ||
     input.pendingStart ||
     input.hasAttachments ||
@@ -263,11 +249,16 @@ function toAgentLoopResult(
   ).map((record) => {
     const { settingProposal, ...fields } = record;
     const proposal = toSettingProposal(settingProposal);
+    const { resultSummary } = fields;
+    // 読取結果の冒頭は作品内の名前にもなる。読取の失敗は既知の定型文だけで判定する。
+    const failed = M4_READ_TOOL_NAMES.some((name) => name === record.name)
+      ? isAgentReadFailureMessage(resultSummary)
+      : /^(?:Error: )?[A-Z][A-Z0-9]+(?:_[A-Z0-9]+)+(?::|$)/.test(resultSummary);
     return {
       ...fields,
-      resultSummary: isAgentReadFailureMessage(record.resultSummary)
+      resultSummary: failed
         ? `Error: ${i18next.t("common.error")}`
-        : record.resultSummary,
+        : resultSummary,
       params: { ...record.params },
       ...(proposal ? { settingProposal: proposal } : {}),
     };
@@ -318,6 +309,7 @@ export function createMastraTurnAttempt(
       provider: input.provider,
       chatSessionId: input.chatSessionId,
       projectId: input.projectId,
+      projectLoaded: input.projectLoaded,
       tools: input.tools.map((tool) => tool.name),
       mainToolNames: MASTRA_MAIN_TOOL_NAMES,
       gateClosedObserved,
@@ -338,7 +330,6 @@ export function createMastraTurnAttempt(
   let startInvoked = false;
   let released = false;
   let admitted = true;
-  let recoveryContext: MastraTurnExecutionContext | null = null;
 
   const release = (): void => {
     if (released) return;
@@ -382,27 +373,9 @@ export function createMastraTurnAttempt(
     preflight,
     skip: () => dependencies.summaryDeferred(input.projectId),
 
-    recoverAssistant(current, responseText, model, metadata) {
-      if (
-        current ||
-        !admitted ||
-        responseText === undefined ||
-        !recoveryContext
-      ) {
-        return current;
-      }
-      return {
-        ...recoveryContext.assistantMessage,
-        sessionId: recoveryContext.chatSessionId,
-        content: responseText,
-        model: model ?? null,
-        metadata,
-      };
-    },
-
     async run(context) {
-      recoveryContext = context;
       if (!admitted) {
+        if (context.stream) throw new Error("MASTRA_AGENT_TURN_FAILED");
         context.onLegacyFallback();
         return context.cancelBeforeTransport()
           ? { kind: "cancelled" }
@@ -412,15 +385,8 @@ export function createMastraTurnAttempt(
       if (!route)
         throw new Error("Mastra agent turn prerequisites unavailable");
       let shownText = "";
-      const setAssistantContent = (content: string): void => {
-        context.set((state) => ({
-          messages: state.messages.map((message) =>
-            message.id === context.assistantMessage.id
-              ? { ...message, content }
-              : message,
-          ),
-        }));
-      };
+      const setAssistantContent = (content: string) =>
+        context.updateAssistant({ content });
       try {
         const updateContextUsage = (usage: MastraAgentTurnProgressUsage) => {
           if (!context.isCurrentTurn() || !context.bindingIsCurrent()) return;
@@ -437,21 +403,32 @@ export function createMastraTurnAttempt(
         const askUserContext = {
           set: context.set,
           runtime: context.userQuestionRuntime,
+          projectId: context.projectId,
+          sceneId: context.questionSceneId,
           getSessionId: () => context.chatSessionId,
           dismissNote: context.dismissNote,
         };
-        unregisterQuestion =
-          await dependencies.registerMastraAgentTurnResponder(
-            input.turnId,
-            context.assertAuthority,
-            askUserContext,
-          );
+        if (!context.stream)
+          unregisterQuestion =
+            await dependencies.registerMastraAgentTurnResponder(
+              input.turnId,
+              context.assertAuthority,
+              askUserContext,
+              {
+                projectId: context.projectId,
+                currentSceneId: context.currentSceneId,
+              },
+            );
         unregisterProgress = await dependencies.listenMastraAgentTurnProgress(
           input.turnId,
           (progress) => {
             if (!context.isCurrentTurn() || context.isAborted()) return;
             const event = progress.event;
-            if (event.kind === "send-accepted") {
+            if (event.kind === "stopped") {
+              // ask_user の期限切れも Main は停止として通知する。start の決着を待たない。
+              unregisterQuestion?.();
+              unregisterQuestion = null;
+            } else if (event.kind === "send-accepted") {
               context.onSendAccepted();
               updateContextUsage(event.usage);
               if (event.cacheDowngradeReason === "budget") {
@@ -459,7 +436,10 @@ export function createMastraTurnAttempt(
               }
             } else if (event.kind === "response-text") {
               shownText += event.text;
-              if (context.bindingIsCurrent()) setAssistantContent(shownText);
+              if (context.bindingIsCurrent()) {
+                if (context.stream) context.stream.onTextDelta(event.text);
+                else setAssistantContent(shownText);
+              }
             } else if (event.kind === "tool") {
               context.set({
                 agentProgress: {
@@ -481,9 +461,11 @@ export function createMastraTurnAttempt(
           route.outputBudget.requestMaxOutputTokens ?? route.wireOutputTokens;
         const thinking = route.thinking.thinking;
         const request: Omit<MastraAgentTurnStartRequest, "writerSessionId"> = {
+          ...(context.stream ? { agentOff: true } : {}),
           turnId: input.turnId,
           chatSessionId: context.chatSessionId,
           projectId: context.projectId,
+          projectLoaded: context.projectLoaded,
           currentSceneId: context.currentSceneId,
           chatMessageId: context.chatMessageId,
           userMessageId: context.userMessageId,
@@ -534,9 +516,16 @@ export function createMastraTurnAttempt(
             },
             fallbackSystem: context.fallbackSystem,
           },
-          tools: context.tools.map(
-            (tool) => tool.name as MastraAgentTurnStartRequest["tools"][number],
-          ),
+          tools: context.tools
+            .filter(
+              ({ name }) =>
+                name !== SHOW_FIGURE ||
+                canShowFigure(route.provider, route.toolProtocol),
+            )
+            .map(
+              (tool) =>
+                tool.name as MastraAgentTurnStartRequest["tools"][number],
+            ),
         };
 
         context.assertAuthority();
@@ -604,6 +593,7 @@ export function createMastraTurnAttempt(
         if (outcome.kind === "refused") {
           dependencies.abandonPendingAiAuditExecution(input.turnId);
           auditReservation = false;
+          if (context.stream) throw new Error("MASTRA_AGENT_TURN_FAILED");
           if (outcome.reason === "gate-closed") gateClosedObserved = true;
           // Reply text is already shown: the turn fails here, and `admitted` stays
           // true, as for the other throws after dispatch. The legacy path would run
@@ -629,25 +619,43 @@ export function createMastraTurnAttempt(
         if (outcome.kind === "invalid-response") {
           dependencies.completePendingAiAuditExecution(input.turnId);
           auditReservation = false;
-          throw new Error("Invalid Mastra agent turn response");
+          throw new Error(
+            context.stream
+              ? "MASTRA_AGENT_TURN_FAILED"
+              : "Invalid Mastra agent turn response",
+          );
         }
 
         dependencies.completePendingAiAuditExecution(input.turnId);
         auditReservation = false;
         const result = toAgentLoopResult(outcome.response, outcome.loopResult);
         if (context.isCurrentTurn() && context.bindingIsCurrent()) {
-          context.onResponseText(result.finalText);
-          setAssistantContent(result.finalText);
+          if (context.stream) {
+            if (
+              result.finalText.startsWith(shownText) &&
+              result.finalText.length > shownText.length
+            )
+              context.stream.onTextDelta(
+                result.finalText.slice(shownText.length),
+              );
+          } else {
+            context.onResponseText(result.finalText);
+            setAssistantContent(result.finalText);
+          }
         }
         return {
           kind: "completed",
           result,
+          memorySaved: outcome.memorySaved,
+          response: outcome.response,
           // Preserve the existing eligibility for the Continue action.
           outputTruncatedForContinuation:
             outcome.response.stopReason === "max_tokens",
         };
       } catch (error) {
         if (!startInvoked) {
+          if (context.stream)
+            throw new Error("MASTRA_AGENT_TURN_FAILED", { cause: error });
           admitted = false;
           context.onLegacyFallback();
           return context.cancelBeforeTransport()
@@ -657,6 +665,7 @@ export function createMastraTurnAttempt(
         // Only the author's Stop button keeps the shown text.
         // Any other failure removes it before the failure is recorded.
         if (
+          !context.stream &&
           shownText &&
           !(
             context.isCurrentTurn() &&

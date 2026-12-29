@@ -98,6 +98,9 @@ export interface EvidenceSetEntry {
   /** Exact quoted text resolved from the evidence anchor. */
   readonly quote?: string;
   readonly quoteDigest?: Sha256Digest;
+  /** Optional UTF-16 range in the source's canonical text. */
+  readonly fromPos?: number;
+  readonly toPos?: number;
   /** Logical source resolved to a current revision token by Native. */
   readonly sourceKey?: string;
   readonly revisionToken?: string;

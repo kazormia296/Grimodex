@@ -4,6 +4,8 @@ import {
   buildAgentRunResponseCheckpoint,
   buildInitialAgentRunCheckpoint,
 } from "./agentRunCheckpoint.js";
+import { ReadFailure } from "./agentRunInterrupted.js";
+import { canonicalJson, sha256Hex } from "./mainGrant.js";
 import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
 import { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type { ProfileEgressGate } from "./profileEgress.js";
@@ -112,8 +114,17 @@ function fixture(changes: Record<string, unknown> = {}) {
   const backend = {
     dbExecute: vi.fn(),
     agentRunStart: vi.fn().mockResolvedValue(reply(row)),
-    agentRunGetUnfinishedForSession: vi.fn().mockResolvedValue(reply(row)),
-    agentRunGetRunView: vi.fn().mockResolvedValue(reply(row)),
+    agentRunGetUnfinishedForSession: vi.fn((input: { chatSessionId: string }) =>
+      Promise.resolve(
+        row.chatSessionId !== scope.chatSessionId ||
+          input.chatSessionId === row.chatSessionId
+          ? reply(row)
+          : "null",
+      ),
+    ),
+    agentRunGetRunView: vi.fn((input: { runId: string }) =>
+      Promise.resolve(input.runId === row.runId ? reply(row) : "null"),
+    ),
     agentRunGetStatus: vi.fn().mockResolvedValue(reply(row)),
     agentRunReadResumeState: vi.fn().mockResolvedValue(reply(readState)),
     agentRunReadFinalizingOrigin: vi.fn().mockResolvedValue(
@@ -180,6 +191,7 @@ function fixture(changes: Record<string, unknown> = {}) {
     command = statusCommand,
     input: unknown = scope,
     config: Parameters<typeof dispatchAgentRunInvoke>[3] = recording,
+    resumeDeps?: Parameters<typeof dispatchAgentRunInvoke>[5],
   ) =>
     dispatchAgentRunInvoke(
       command,
@@ -187,6 +199,7 @@ function fixture(changes: Record<string, unknown> = {}) {
       event,
       config,
       gate as unknown as ProfileEgressGate,
+      resumeDeps,
     );
   const recover = () => recorder.recoverWorkspace({ minActivityAgeSecs: 1800 });
   const close = (input: unknown = closeRequest) => invoke(closeCommand, input);
@@ -232,6 +245,205 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   getWindow.mockReset();
+});
+
+it("live Mastra Run は帯を返さず mastra_active として分ける", async () => {
+  const f = fixture({ status: "running", route: "mastra" });
+  const open = f.recorder.openInterruptedRun.bind(f.recorder);
+  vi.spyOn(f.recorder, "openInterruptedRun").mockImplementation(() => ({
+    ...open(),
+    isDriving: () => true,
+  }));
+  await expect(f.invoke()).resolves.toEqual(
+    value("mastra_active", { runId: view.runId, version: view.version }),
+  );
+  await expect(f.invoke(contentCommand, target)).resolves.toEqual(
+    value("conflict", {
+      reason: { kind: "fixed", code: "waiting_for_recovery" },
+    }),
+  );
+  await expect(f.close()).resolves.toEqual(value("conflict"));
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+  expect(f.backend.agentRunReadTurnPersistence).not.toHaveBeenCalled();
+});
+
+it("行の内容が読めない同じ会話の回には Native の参照を添える", async () => {
+  const f = fixture();
+  f.backend.agentRunGetRunView.mockRejectedValue(new Error("read failed"));
+  await expect(f.invoke()).resolves.toEqual(
+    value("unavailable", { runId: view.runId, version: view.version }),
+  );
+  await expect(f.close()).resolves.toEqual(value("unavailable"));
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+});
+
+it.each([
+  "未保存",
+  "起点なし",
+  "読取失敗",
+  "保存判定なし",
+  "再照合で未保存",
+  "再照合で失敗",
+])("控えが読めず依頼文が%sなら閉じない", async (kind) => {
+  const f = fixture(kind === "起点なし" ? { originUserMessageId: null } : {});
+  f.backend.agentRunReadResumeState.mockRejectedValue(
+    new Error("AGENT_RUN_CHECKPOINT_INVALID"),
+  );
+  const read = f.backend.agentRunReadTurnPersistence;
+  if (kind === "読取失敗") read.mockRejectedValue(new Error("read failed"));
+  if (kind === "保存判定なし") read.mockResolvedValue("{}");
+  if (kind.startsWith("再照合")) {
+    f.persistence(true);
+    await expect
+      .soft(f.invoke())
+      .resolves.toMatchObject(value("found", { canDiscardUnreadable: true }));
+    read.mockResolvedValueOnce(
+      JSON.stringify({
+        userMessageComplete: true,
+        assistantMessageComplete: false,
+        assistantContentPresent: false,
+      }),
+    );
+    if (kind === "再照合で失敗")
+      read.mockRejectedValue(new Error("read failed"));
+    else f.persistence(false);
+  } else {
+    await expect.soft(f.invoke()).resolves.toMatchObject(value("unavailable"));
+  }
+  await expect(f.close()).resolves.toEqual(value("unavailable"));
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+  expect(f.backend.agentRunFinishFinalizing).not.toHaveBeenCalled();
+});
+
+it("読めない回の破棄は参照を照合し本文のない専用結果を返す", async () => {
+  const f = fixture();
+  f.persistence(true);
+  f.backend.agentRunReadResumeState.mockRejectedValue(
+    new Error("AGENT_RUN_CHECKPOINT_INVALID"),
+  );
+  const response = await f.close();
+  expect(response).toEqual(value("discarded_unreadable"));
+  expect(f.backend.agentRunDiscard).toHaveBeenCalledExactlyOnceWith({
+    runId: view.runId,
+    version: view.version,
+    replyOnly: true,
+  });
+  expect(JSON.stringify(response)).not.toContain(user.content);
+});
+
+it("読めない回は履歴の切り直しで閉じない", async () => {
+  const f = fixture();
+  f.persistence(true);
+  f.backend.agentRunReadResumeState.mockRejectedValue(
+    new Error("AGENT_RUN_CHECKPOINT_INVALID"),
+  );
+  await expect(
+    f.close({ ...closeRequest, historyCutMessageId: user.id }),
+  ).resolves.toEqual(value("unavailable"));
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+});
+
+it.each([
+  { ownedByCaller: true },
+  { version: view.version + 1 },
+  { runId: view.turnId },
+])("読めない回の再照合で %o なら破棄しない", async (changes) => {
+  const f = fixture();
+  f.persistence(true);
+  f.backend.agentRunReadResumeState.mockRejectedValue(
+    new Error("AGENT_RUN_CHECKPOINT_INVALID"),
+  );
+  f.backend.agentRunGetRunView
+    .mockResolvedValueOnce(JSON.stringify(view))
+    .mockResolvedValue(JSON.stringify({ ...view, ...changes }));
+  await expect(f.close()).resolves.toEqual(value("conflict"));
+  expect(f.backend.agentRunReadResumeState).toHaveBeenCalledOnce();
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+});
+
+it("所有中の読めない回には破棄を提示しない", async () => {
+  const f = fixture({ ownedByCaller: true });
+  f.persistence(true);
+  f.backend.agentRunReadResumeState.mockRejectedValue(
+    new Error("AGENT_RUN_CHECKPOINT_INVALID"),
+  );
+  await expect(f.invoke()).resolves.toEqual(
+    value("unavailable", { runId: view.runId, version: view.version }),
+  );
+  await expect(f.close()).resolves.toEqual(value("conflict"));
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+});
+
+it("駆動中の読めない回は破棄しない", async () => {
+  const f = fixture();
+  f.persistence(true);
+  f.backend.agentRunReadResumeState.mockRejectedValue(
+    new Error("AGENT_RUN_CHECKPOINT_INVALID"),
+  );
+  const open = f.recorder.openInterruptedRun.bind(f.recorder);
+  vi.spyOn(f.recorder, "openInterruptedRun").mockImplementation(() => ({
+    ...open(),
+    isDriving: () => true,
+  }));
+  await expect(f.invoke()).resolves.toEqual(
+    value("unavailable", { runId: view.runId, version: view.version }),
+  );
+  await expect(f.close()).resolves.toEqual(value("conflict"));
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+});
+
+it("会話の一致を確認できない場合は参照を返さない", async () => {
+  const f = fixture();
+  f.backend.agentRunGetUnfinishedForSession.mockResolvedValue(
+    JSON.stringify({ ...view, chatSessionId: "other-chat" }),
+  );
+  await expect(f.invoke()).resolves.toEqual(value("refused"));
+});
+
+it("駆動中の回は識別情報があっても破棄しない", async () => {
+  const f = fixture({ status: "running", route: "mastra" });
+  const open = f.recorder.openInterruptedRun.bind(f.recorder);
+  vi.spyOn(f.recorder, "openInterruptedRun").mockImplementation(() => ({
+    ...open(),
+    isDriving: () => true,
+  }));
+  f.backend.agentRunGetRunView.mockRejectedValueOnce(new Error("read failed"));
+  await expect(f.invoke()).resolves.toEqual(
+    value("unavailable", { runId: view.runId, version: view.version }),
+  );
+  await expect(f.invoke()).resolves.toEqual(
+    value("mastra_active", { runId: view.runId, version: view.version }),
+  );
+  await expect(f.invoke(contentCommand, target)).resolves.toEqual(
+    value("conflict", {
+      reason: { kind: "fixed", code: "waiting_for_recovery" },
+    }),
+  );
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+});
+
+it("読めない駆動中の回は content と close を拒否する", async () => {
+  const f = fixture({ status: "running", route: "mastra" });
+  const open = f.recorder.openInterruptedRun.bind(f.recorder);
+  vi.spyOn(f.recorder, "openInterruptedRun").mockImplementation(() => ({
+    ...open(),
+    isDriving: () => true,
+  }));
+  f.backend.agentRunGetRunView.mockRejectedValue(new Error("read failed"));
+
+  await expect(f.invoke(contentCommand, target)).resolves.toMatchObject(
+    value("unavailable"),
+  );
+  await expect(f.close()).resolves.toMatchObject(value("unavailable"));
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+  expect(f.backend.agentRunFinishFinalizing).not.toHaveBeenCalled();
+});
+
+it("前の起動の Mastra running は回収待ちとして残す", async () => {
+  const f = fixture({ status: "running", route: "mastra" });
+  await expect(f.invoke()).resolves.toMatchObject(
+    value("found", { originRoute: "mastra", phase: "waiting_for_recovery" }),
+  );
 });
 
 it.each([statusCommand, contentCommand])(
@@ -680,15 +892,6 @@ it("破棄の content は、複製から復元した Run では部分保存で�
 it.each([
   ["対象なし", null],
   ["終端済み", { ...view, status: "completed", terminalReason: "completed" }],
-  [
-    "Mastra",
-    {
-      ...view,
-      route: "mastra",
-      resumable: false,
-      notResumableReason: "route_unsupported",
-    },
-  ],
 ])("%s の status は none", async (_name, row) => {
   const f = fixture();
   f.backend.agentRunGetUnfinishedForSession.mockResolvedValue(
@@ -697,6 +900,247 @@ it.each([
   f.backend.agentRunGetRunView.mockResolvedValue(JSON.stringify(row));
   await expect(f.invoke()).resolves.toEqual(value("none"));
   expect(f.backend.agentRunReadResumeState).not.toHaveBeenCalled();
+});
+
+const mastra = {
+  route: "mastra",
+  mastraMemoryTurn: true,
+  resumable: false,
+  notResumableReason: "route_unsupported",
+  checkpointStep: 0,
+  checkpointBytes: 0,
+};
+const discardOnly = value("found", {
+  next: "discard",
+  scope: "none",
+  userMessage: null,
+  assistantMessage: null,
+});
+
+it.each(["route_unsupported", "restored_from_copy"])(
+  "Mastra の中断 (%s) は起点を読まず、発言を追加せずに破棄できる",
+  async (code) => {
+    const f = fixture({
+      ...mastra,
+      notResumableReason: code,
+      interruptReason:
+        code === "restored_from_copy" ? "copied_snapshot" : "renderer_lost",
+    });
+    for (const [command, request] of [
+      [statusCommand, scope],
+      [contentCommand, target],
+      [closeCommand, closeRequest],
+    ] as const) {
+      await expect(
+        f.invoke(command, request, { enabled: false }),
+      ).resolves.toEqual(value("not_recording"));
+    }
+    expect(f.backend.agentRunGetRunView).not.toHaveBeenCalled();
+    await expect(f.invoke()).resolves.toMatchObject(
+      value("found", {
+        phase: "not_resumable",
+        reason: { kind: "not_resumable", code },
+        resumable: false,
+        resumeKind: null,
+        contentAvailable: false,
+      }),
+    );
+    await expect(f.invoke(contentCommand, target)).resolves.toEqual(
+      discardOnly,
+    );
+    await expect(f.close()).resolves.toEqual(value("discarded"));
+    expect(f.backend.agentRunDiscard).toHaveBeenCalledOnce();
+    expect(f.backend.agentRunReadResumeState).not.toHaveBeenCalled();
+  },
+);
+
+const mastraOrigin = {
+  route: "mastra",
+  projectId: scope.projectId,
+  chatSessionId: scope.chatSessionId,
+  turnId: view.turnId,
+  originUserMessageId: user.id,
+  originAssistantMessageId: assistant.id,
+};
+
+it.each([
+  [1, 800],
+  [2, 0],
+  [0, 800],
+])(
+  "Mastra の段 %i（控え %i バイト）は起点だけで破棄でき、再開も本文の追加もしない",
+  async (checkpointStep, checkpointBytes) => {
+    const f = fixture({
+      ...mastra,
+      checkpointStep,
+      checkpointBytes,
+      ledgerEntryCount: 2,
+    });
+    f.backend.agentRunReadResumeState.mockResolvedValue(
+      JSON.stringify({
+        ...f.readState,
+        checkpoint: null,
+        checkpointDigest: null,
+        originOnly: mastraOrigin,
+      }),
+    );
+    await expect(f.invoke()).resolves.toMatchObject(
+      value("found", {
+        phase: "not_resumable",
+        originRoute: "mastra",
+        resumable: false,
+        resumeKind: null,
+        contentAvailable: false,
+      }),
+    );
+    await expect(f.invoke(contentCommand, target)).resolves.toEqual(
+      discardOnly,
+    );
+    await expect(f.close()).resolves.toEqual(value("discarded"));
+    expect(f.backend.agentRunReadResumeState).toHaveBeenCalledTimes(3);
+    expect(f.backend.agentRunDiscard).toHaveBeenCalledOnce();
+  },
+);
+
+it.each(Object.keys(mastraOrigin))(
+  "Mastra の起点で %s が一致しないと破棄しない",
+  async (key) => {
+    const f = fixture({ ...mastra, checkpointStep: 1, checkpointBytes: 800 });
+    f.backend.agentRunReadResumeState.mockResolvedValue(
+      JSON.stringify({
+        ...f.readState,
+        checkpoint: null,
+        checkpointDigest: null,
+        originOnly: { ...mastraOrigin, [key]: "other" },
+      }),
+    );
+    await expect(f.close()).resolves.toEqual(value("unavailable"));
+    expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+  },
+);
+
+it("別の会話を指した content と close は refused で識別情報を返さない", async () => {
+  const f = fixture();
+  const content = await f.invoke(contentCommand, {
+    ...target,
+    chatSessionId: "other-chat",
+  });
+  const close = await f.close({
+    ...closeRequest,
+    chatSessionId: "other-chat",
+  });
+  expect(content).toEqual(value("refused"));
+  expect(close).toEqual(value("refused"));
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+});
+
+it("破棄の照合には Native の会話参照を使う", async () => {
+  const f = fixture();
+  await expect(
+    f.invoke(contentCommand, { ...target, runId: "spoofed" }),
+  ).resolves.toEqual(value("conflict"));
+  await expect(f.close({ ...closeRequest, runId: "spoofed" })).resolves.toEqual(
+    value("conflict"),
+  );
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+});
+
+it("Native の版が進んでいれば古い破棄要求を拒否する", async () => {
+  const f = fixture();
+  f.backend.agentRunGetUnfinishedForSession.mockResolvedValue(
+    JSON.stringify({ ...view, version: target.expectedVersion + 1 }),
+  );
+  await expect(f.invoke(contentCommand, target)).resolves.toEqual(
+    value("conflict"),
+  );
+  await expect(f.close()).resolves.toEqual(value("conflict"));
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+});
+
+it("Mastra の step 1 で Native が起点を返さなければ照会も破棄も unavailable", async () => {
+  const f = fixture({ ...mastra, checkpointStep: 1, checkpointBytes: 800 });
+  f.backend.agentRunReadResumeState.mockResolvedValue(
+    JSON.stringify({ ...f.readState, checkpoint: null }),
+  );
+  await expect(f.invoke()).resolves.toEqual(
+    value("unavailable", { runId: view.runId, version: view.version }),
+  );
+  expect(f.backend.agentRunReadResumeState).toHaveBeenCalledOnce();
+  await expect(f.invoke(contentCommand, target)).resolves.toEqual(
+    value("unavailable"),
+  );
+  await expect(f.close()).resolves.toEqual(value("unavailable"));
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+});
+
+it.each(["app_shutdown", "renderer_lost"])(
+  "Mastra の中断 (%s) で保存済みの返答は破棄待ちを優先する",
+  async (interruptReason) => {
+    const f = fixture({ ...mastra, interruptReason });
+    f.backend.agentRunReadTurnPersistence.mockResolvedValue(
+      JSON.stringify({
+        userMessageComplete: true,
+        assistantMessageComplete: true,
+        assistantContentPresent: true,
+        assistantPartial: false,
+      }),
+    );
+    await expect(f.invoke()).resolves.toMatchObject(
+      value("found", {
+        phase: "saved_pending_discard",
+        reason: { kind: "interrupt", code: interruptReason },
+        savedPendingDiscard: true,
+        resumable: false,
+        resumeKind: null,
+      }),
+    );
+    await expect(f.invoke(contentCommand, target)).resolves.toEqual(
+      discardOnly,
+    );
+    await expect(f.close()).resolves.toEqual(value("discarded"));
+  },
+);
+
+it("Mastra の部分保存は再開の候補にせず、破棄で本文を追加しない", async () => {
+  const f = fixture(mastra);
+  f.backend.agentRunReadTurnPersistence.mockResolvedValue(
+    JSON.stringify({
+      userMessageComplete: true,
+      assistantMessageComplete: false,
+      assistantContentPresent: true,
+      assistantPartial: true,
+    }),
+  );
+  await expect(f.invoke()).resolves.toMatchObject(
+    value("found", { resumable: false, resumeKind: null }),
+  );
+  await expect(f.invoke(contentCommand, target)).resolves.toEqual(discardOnly);
+});
+
+it.each([
+  ["running", null],
+  ["waiting_user", "user_question"],
+  ["waiting_approval", "approval"],
+  ["finalizing", null],
+] as const)("Mastra の %s は破棄の対象にしない", async (status, kind) => {
+  const f = fixture({
+    ...mastra,
+    ...(status === "finalizing" ? stop : {}),
+    status,
+    interruptReason: null,
+    pending: kind && { kind, interactionId: "pending", version: 1 },
+  });
+  await expect(f.invoke()).resolves.toMatchObject(
+    value("found", { originRoute: "mastra", phase: "waiting_for_recovery" }),
+  );
+  await expect(f.invoke(contentCommand, target)).resolves.toMatchObject(
+    value("conflict", {
+      reason: { kind: "fixed", code: "waiting_for_recovery" },
+    }),
+  );
+  await expect(f.close()).resolves.toEqual(value("conflict"));
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+  expect(f.backend.agentRunFinishFinalizing).not.toHaveBeenCalled();
 });
 
 it.each([
@@ -848,10 +1292,46 @@ it.each([
   { pending: { kind: "未知", interactionId: "i", version: 2 } },
 ])("未知・矛盾のある行は unavailable（%j）", async (row) => {
   const f = fixture(row);
-  await expect(f.invoke()).resolves.toEqual(value("unavailable"));
+  await expect(f.invoke()).resolves.toEqual(
+    value("unavailable", { runId: view.runId, version: view.version }),
+  );
 });
 
-// 本文があるかもしれないのに起点を確かめられない行は、破棄の範囲を決めない。
+it.each([
+  {
+    ...checkpoint,
+    origin: { ...checkpoint.origin, user: { ...user, id: "other" } },
+  },
+  { ...checkpoint, route: null },
+  { ...checkpoint, v: "1" },
+])(
+  "控えの中身が不正なら、会話で依頼文を確認できた場合だけ破棄できる (%#)",
+  async (payload) => {
+    const f = fixture();
+    f.backend.agentRunReadResumeState.mockResolvedValue(
+      JSON.stringify({ ...f.readState, checkpoint: payload }),
+    );
+    const reference = { runId: view.runId, version: view.version };
+    await expect(f.invoke()).resolves.toEqual(value("unavailable", reference));
+    await expect(f.close()).resolves.toEqual(value("unavailable"));
+    expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+    f.persistence(true);
+    await expect(f.invoke()).resolves.toMatchObject(
+      value("found", {
+        ...reference,
+        canDiscardUnreadable: true,
+        contentAvailable: false,
+      }),
+    );
+    await expect(f.close()).resolves.toEqual(value("discarded_unreadable"));
+    expect(f.backend.agentRunDiscard).toHaveBeenCalledExactlyOnceWith({
+      ...reference,
+      replyOnly: true,
+    });
+  },
+);
+
+// 控えの起点も会話の依頼文も確かめられない場合は破棄しない。
 it.each([
   [
     "既知版で作者の起点 ID が違う",
@@ -1006,9 +1486,13 @@ it("停止保存でも Run の route が Mastra なら起点を読まない", as
     notResumableReason: "route_unsupported",
   });
   await f.recover();
-  await expect(f.invoke()).resolves.toEqual(value("none"));
-  await expect(f.invoke(contentCommand, target)).resolves.toEqual(
-    value("conflict"),
+  await expect(f.invoke()).resolves.toMatchObject(
+    value("found", { originRoute: "mastra", phase: "waiting_for_recovery" }),
+  );
+  await expect(f.invoke(contentCommand, target)).resolves.toMatchObject(
+    value("conflict", {
+      reason: { kind: "fixed", code: "waiting_for_recovery" },
+    }),
   );
   expect(f.backend.agentRunReadFinalizingOrigin).not.toHaveBeenCalled();
 });
@@ -1161,9 +1645,284 @@ it("status は定義した欄だけを返し、content とログに別の本文�
   f.backend.agentRunReadResumeState.mockRejectedValue(
     new Error("秘密の作者本文と秘密のパス"),
   );
-  await expect(f.invoke()).resolves.toEqual(value("unavailable"));
+  await expect(f.invoke()).resolves.toEqual(
+    value("unavailable", { runId: view.runId, version: view.version }),
+  );
   for (const log of logs) expect(log).not.toHaveBeenCalled();
 });
+
+function partialFixture(
+  changes: Record<string, unknown> = {},
+  phase = "batch",
+) {
+  const f = fixture({ ledgerEntryCount: 2, ...changes });
+  f.lifecycle.deadlineMs = 5000;
+  const state = {
+    ...f.readState,
+    checkpoint: {
+      ...checkpoint,
+      phase,
+      injection: { items: [], unrecorded: false },
+      counters: { ...checkpoint.counters, totalCalls: 1 },
+      conversation: [
+        {
+          executionId: "read",
+          text: "最初の文",
+          thinkingBlocks: [{ type: "thinking", thinking: "思考の目印" }],
+          toolUseIds: ["scene"],
+          results: [
+            {
+              toolUseId: "scene",
+              content: "結果の目印",
+              summary: "要約の目印",
+              tokensUsed: 3,
+              isError: false,
+              basis: [
+                { sourceKind: "tree_node", sourceId: "scene", version: "1" },
+              ],
+            },
+          ],
+        },
+        {
+          executionId: "empty",
+          text: "",
+          thinkingBlocks: [],
+          toolUseIds: [],
+          results: [],
+        },
+        {
+          executionId: "last",
+          text: "次の文",
+          thinkingBlocks: [],
+          toolUseIds: ["pending"],
+          results: [],
+        },
+      ],
+      question:
+        phase === "question"
+          ? {
+              toolUseId: "pending",
+              spec: { questions: [{ question: "質問の目印" }] },
+            }
+          : null,
+    },
+    ledger: [
+      ["read", "scene", "get_scene"],
+      [
+        "last",
+        "pending",
+        phase === "question" ? "ask_user" : "update_foreshadow",
+      ],
+    ].map(([executionId, toolCallId, name]) => ({
+      executionId,
+      toolCallId,
+      name,
+      canonicalArgs: { value: "引数の目印" },
+      argsDigest: "digest",
+      chatMessageId: assistant.id,
+      mainOwnedProvenanceId: "",
+      model: "model",
+      capabilityState: "not_issued",
+      executionState: "pending",
+    })),
+  };
+  f.backend.agentRunReadResumeState.mockImplementation(async () =>
+    JSON.stringify({
+      ...state,
+      checkpointDigest: sha256Hex(canonicalJson(state.checkpoint)),
+    }),
+  );
+  const dbExecute = vi.fn(async () => '{"rows":[]}');
+  const deps = {
+    backend: { dbExecute, getAiSettings: vi.fn() },
+    capabilities: new Map(),
+  };
+  f.persistence(true);
+  return {
+    ...f,
+    state,
+    dbExecute,
+    content: () => f.invoke(contentCommand, target, undefined, deps),
+    discard: (extra = {}) =>
+      f.invoke(closeCommand, { ...closeRequest, ...extra }, undefined, deps),
+  };
+}
+
+const onlyUser = value("found", {
+  next: "discard",
+  scope: "user_only",
+  userMessage: user,
+  assistantMessage: null,
+});
+
+it.each(["batch", "question", "approval", "blocked", "finalizing"])(
+  "%s は応答の本文だけを順に返し、返答の保存前には閉じない",
+  async (kind) => {
+    const changes =
+      kind === "blocked"
+        ? { resumeBlockDetail: "model_unavailable" }
+        : kind === "finalizing"
+          ? {
+              finalizingTargetStatus: "completed",
+              finalizingTargetReason: "completed",
+            }
+          : kind === "approval" || kind === "question"
+            ? {
+                pending: {
+                  interactionId: "pending",
+                  version: 1,
+                  kind: kind === "question" ? "user_question" : "approval",
+                },
+              }
+            : {};
+    const f = partialFixture(
+      changes,
+      kind === "question" || kind === "approval" ? kind : "batch",
+    );
+    await expect(f.invoke(contentCommand, target)).resolves.toEqual(onlyUser);
+    await expect(f.content()).resolves.toEqual(
+      value("found", {
+        next: "discard",
+        scope: "user_and_assistant",
+        userMessage: user,
+        assistantMessage: { ...assistant, content: "最初の文\n\n次の文" },
+      }),
+    );
+    await expect(f.discard()).resolves.toEqual(value("needs_preserve"));
+    expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+    f.dbExecute.mockClear();
+    f.backend.agentRunReadTurnPersistence.mockResolvedValue(
+      JSON.stringify({
+        userMessageComplete: true,
+        assistantMessageComplete: true,
+        assistantContentPresent: true,
+      }),
+    );
+    await expect(f.discard()).resolves.toEqual(value("discarded"));
+    expect(f.dbExecute).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  "hidden_source_read",
+  "checkpoint_write_failed",
+  "ledger_write_failed",
+  "route_unsupported",
+  "空白",
+  "返答確定済み",
+])("%s では現在値を照会しない", async (reason) => {
+  const f = partialFixture(
+    reason.includes("_")
+      ? { resumable: false, notResumableReason: reason }
+      : {},
+  );
+  if (reason === "空白")
+    f.state.checkpoint.conversation.forEach((row) => (row.text = " \t"));
+  if (reason === "返答確定済み") f.persistence(true, true);
+  await expect(f.content()).resolves.toEqual(onlyUser);
+  await expect(f.discard()).resolves.toEqual(value("discarded"));
+  expect(f.dbExecute).not.toHaveBeenCalled();
+});
+
+it("応答前は依頼文の取得と破棄で判定の部品を読み込まない", async () => {
+  const f = fixture();
+  f.persistence(true);
+  const load = vi.fn(() => {
+    throw new Error("unexpected load");
+  });
+  vi.doMock("./agentRunPartialReply.js", load);
+  onTestFinished(() => {
+    vi.doUnmock("./agentRunPartialReply.js");
+  });
+  const deps = {
+    backend: { dbExecute: f.backend.dbExecute, getAiSettings: vi.fn() },
+    capabilities: new Map(),
+  };
+  await expect(
+    f.invoke(contentCommand, target, undefined, deps),
+  ).resolves.toEqual(onlyUser);
+  await expect(
+    f.invoke(closeCommand, closeRequest, undefined, deps),
+  ).resolves.toEqual(value("discarded"));
+  expect(load).not.toHaveBeenCalled();
+});
+
+it("履歴の切断では返答を判定しない", async () => {
+  const f = partialFixture();
+  f.backend.agentRunReadTurnPersistence.mockResolvedValue(
+    JSON.stringify({
+      userMessageComplete: false,
+      assistantMessageComplete: false,
+      assistantContentPresent: false,
+      historyCutAllowed: true,
+    }),
+  );
+  await expect(f.discard({ historyCutMessageId: "earlier" })).resolves.toEqual(
+    value("discarded"),
+  );
+  expect(f.dbExecute).not.toHaveBeenCalled();
+});
+
+it.each(["読込失敗", "例外", "期限"])(
+  "判定の%sでも依頼文を保存して破棄できる",
+  async (reason) => {
+    const f = partialFixture();
+    const load = vi.fn(() => {
+      throw new Error("load");
+    });
+    if (reason === "読込失敗") {
+      vi.doMock("./agentRunPartialReply.js", load);
+      onTestFinished(() => {
+        vi.doUnmock("./agentRunPartialReply.js");
+      });
+    } else if (reason === "例外")
+      f.dbExecute.mockRejectedValue(new ReadFailure("unavailable"));
+    else {
+      vi.useFakeTimers({
+        toFake: ["setTimeout", "clearTimeout", "performance"],
+      });
+      f.dbExecute.mockImplementation(() => new Promise(() => {}));
+    }
+    for (const [read, expected] of [
+      [f.content, onlyUser],
+      [f.discard, value("discarded")],
+    ] as const) {
+      const result = read();
+      if (reason === "期限") {
+        await vi.dynamicImportSettled();
+        await vi.advanceTimersByTimeAsync(5000);
+      }
+      await expect(result).resolves.toEqual(expected);
+    }
+    expect(reason === "読込失敗" ? load : f.dbExecute).toHaveBeenCalled();
+  },
+);
+
+it.each(["refused", "conflict", "窓", "作品", "版"] as const)(
+  "判定中の %s で依頼文も返さず閉じない",
+  async (reason) => {
+    for (const close of [false, true]) {
+      const f = partialFixture();
+      f.dbExecute.mockImplementation(async () => {
+        if (reason === "refused" || reason === "conflict")
+          throw new ReadFailure(reason);
+        if (reason === "窓") f.win.isDestroyed.mockReturnValue(true);
+        if (reason === "作品") f.switchAwayAndBack();
+        if (reason === "版")
+          f.backend.agentRunGetRunView.mockResolvedValue(
+            JSON.stringify({ ...view, version: 3 }),
+          );
+        return '{"rows":[]}';
+      });
+      await expect(close ? f.discard() : f.content()).resolves.toEqual(
+        value(
+          reason === "版" || reason === "conflict" ? "conflict" : "refused",
+        ),
+      );
+      expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+    }
+  },
+);
 
 it("結果と未解決の質問があっても、作者の発言だけを保存して破棄する", async () => {
   const checkpointWithProgress = {
@@ -1247,8 +2006,9 @@ it("同じ path の workspace を recorder が切り替えたら本文を読ま�
   expect(f.backend.agentRunReadResumeState).not.toHaveBeenCalled();
 });
 
-it("台帳の破損で起点を読めなければ再開不可と表示し保存計画も破棄も拒む", async () => {
+it("台帳の破損で起点を読めない回は返信だけを対象に破棄する", async () => {
   const f = fixture({ ledgerEntryCount: 1 });
+  f.persistence(true);
   f.backend.agentRunReadResumeState.mockRejectedValue(
     new Error("AGENT_RUN_CHECKPOINT_INVALID"),
   );
@@ -1256,14 +2016,19 @@ it("台帳の破損で起点を読めなければ再開不可と表示し保存�
     value("found", {
       phase: "not_resumable",
       contentAvailable: false,
+      canDiscardUnreadable: true,
       reason: { kind: "fixed", code: "checkpoint_invalid" },
     }),
   );
   await expect
     .soft(f.invoke(contentCommand, target))
     .resolves.toEqual(value("unavailable"));
-  await expect.soft(f.close()).resolves.toEqual(value("unavailable"));
-  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+  await expect(f.close()).resolves.toEqual(value("discarded_unreadable"));
+  expect(f.backend.agentRunDiscard).toHaveBeenCalledExactlyOnceWith({
+    runId: view.runId,
+    version: view.version,
+    replyOnly: true,
+  });
   expect(f.backend.agentRunFinishFinalizing).not.toHaveBeenCalled();
 });
 
@@ -1308,7 +2073,9 @@ it("assistant の元 ID がない旧い行は unavailable にする", async () =
     checkpointStep: 0,
     checkpointBytes: 0,
   });
-  await expect(f.invoke()).resolves.toEqual(value("unavailable"));
+  await expect(f.invoke()).resolves.toEqual(
+    value("unavailable", { runId: view.runId, version: view.version }),
+  );
   await expect(f.invoke(contentCommand, target)).resolves.toEqual(
     value("unavailable"),
   );

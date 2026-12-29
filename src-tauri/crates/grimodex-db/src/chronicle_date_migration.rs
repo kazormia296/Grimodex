@@ -176,6 +176,7 @@ fn fill_project(
         }
         actions.push(AssignedProvisionalDate);
         columns.push("start_time");
+        columns.push("date_origin");
         for (changed, column) in [
             (e.start_minute.is_some(), "start_minute"),
             (e.start_granularity != "day", "start_granularity"),
@@ -188,7 +189,8 @@ fn fill_project(
         // I3 (orphan end) and I2 (placement) are one write for an event without a start day.
         conn.execute(
             "UPDATE events SET start_time = ?, start_minute = NULL, start_granularity = 'day',
-                    precision = 'unknown', end_time = NULL, end_minute = NULL, end_granularity = 'none'
+                    precision = 'unknown', end_time = NULL, end_minute = NULL, end_granularity = 'none',
+                    date_origin = 'app-provisional'
               WHERE id = ?", params![day, e.id],
         )?;
         report.changed.push(ChronicleDateChange {

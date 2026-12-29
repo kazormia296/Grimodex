@@ -7,7 +7,7 @@
 import { db } from "@/db/client";
 import { unreadableSummaryMark } from "@/../electron/shared/summaryReadSafety";
 import { treeNodes } from "@/db/schema";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull } from "drizzle-orm";
 import { prosemirrorToText } from "@/lib/prosemirror";
 import {
   runPostEffectMulti,
@@ -37,11 +37,16 @@ import {
 import { buildCodexSnapshot, type CodexSnapshotResult } from "./snapshot";
 import { getBaseline, saveBaseline } from "./baseline";
 import { narrowCandidateScenes, type SceneCandidate } from "./narrowing";
+import {
+  listDetailOverridesByPhaseIds,
+  listPhasesByEntry,
+} from "@/features/codex/phaseApi";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import {
   readAiPhaseModeValue,
   resolveAiPhaseMode,
 } from "@/features/codex/context/aiPhaseResolution";
+import { resolveApplicablePhases } from "@/features/codex/context/resolveApplicablePhases";
 import {
   filterImpactReferenceDetails,
   resolveVisibleImpactReferences,
@@ -51,7 +56,8 @@ import {
   currentHasRestrictedPhases as resolveCurrentHasRestrictedPhases,
   effectiveRestrictedPhaseIds,
   evaluateImpactGate,
-  redactRestrictedPhases,
+  impactDiffSnapshots,
+  lacksDefinitionIds,
 } from "./impactGate";
 
 /** Rust の process_impact_review_scene が読む per-scene 差分ペイロード（契約固定）。 */
@@ -111,7 +117,7 @@ function sortDetails(
   );
 }
 
-/** Order-insensitive fingerprint of every source value used by this run. */
+/** Order-insensitive fingerprint of source values and rules that affect this run. */
 function impactSourceFingerprint(source: CodexSnapshotResult): string {
   const snapshot = source.snapshot;
   return stableStringify({
@@ -120,6 +126,9 @@ function impactSourceFingerprint(source: CodexSnapshotResult): string {
     entryName: source.entryName,
     contextMode: source.contextMode,
     hasRestrictedPhases: source.hasRestrictedPhases,
+    includedDetails: [...source.includedDetails].sort((a, b) =>
+      compareText(a[0], b[0]),
+    ),
     summaryUnreadable: source.summaryUnreadable,
     unreadablePhaseSummaryIds: [...source.unreadablePhaseSummaryIds].sort(
       compareText,
@@ -156,10 +165,114 @@ function changesForAi(
     const phaseId = phaseSummaryIds.get(change);
     const unreadable =
       (change.field === "summary" && built.summaryUnreadable) ||
-      (phaseId !== undefined && built.unreadablePhaseSummaryIds.has(phaseId));
+      (change.field === "phase_summary" &&
+        phaseId !== undefined &&
+        built.unreadablePhaseSummaryIds.has(phaseId));
     return unreadable
       ? { ...change, old: change.old && mark, new: change.new && mark }
       : change;
+  });
+}
+
+async function payloadsForScenes(
+  scenes: readonly { scene_id: string; scene_text: string }[],
+  entryId: string,
+  entryName: string,
+  entryType: string,
+  changeId: string,
+  changes: ImpactChange[],
+  phaseIdsByChange: ReadonlyMap<ImpactChange, string>,
+  built: CodexSnapshotResult,
+  lang: string,
+): Promise<ImpactScenePayload[]> {
+  const phases = await listPhasesByEntry(entryId);
+  const detailOverrides = await listDetailOverridesByPhaseIds(
+    phases.map((phase) => phase.id),
+  );
+  const detailOverridePhaseIds = new Map<string, Set<string>>();
+  for (const override of detailOverrides) {
+    if (override.value === undefined) continue;
+    const definitions =
+      detailOverridePhaseIds.get(override.phaseId) ?? new Set();
+    definitions.add(override.definitionId);
+    detailOverridePhaseIds.set(override.phaseId, definitions);
+  }
+  const state = usePhaseStore.getState();
+  const mode = resolveAiPhaseMode(readAiPhaseModeValue(state));
+  const existingPhaseIds = new Set(phases.map((phase) => phase.id));
+  const positionedPhaseIds = new Set(
+    phases
+      .filter(
+        (phase) =>
+          phase.anchorNodeId !== null &&
+          state.sceneTimeIndex.readingOrder.has(phase.anchorNodeId),
+      )
+      .map((phase) => phase.id),
+  );
+  return scenes.flatMap((scene) => {
+    const applicablePhases =
+      mode.kind === "resolved"
+        ? resolveApplicablePhases({
+            phases,
+            index: state.sceneTimeIndex,
+            mode: mode.mode,
+            anchor: { kind: "scene", sceneId: scene.scene_id },
+          }).applicablePhases
+        : [];
+    const applicableIds = new Set([
+      ...applicablePhases.map((phase) => phase.id),
+      ...(mode.kind === "resolved"
+        ? phases
+            .filter((phase) => phase.anchorNodeId === null)
+            .map((phase) => phase.id)
+        : []),
+    ]);
+    const sceneChanges = changesForAi(
+      changes.filter((change) => {
+        const phaseId = phaseIdsByChange.get(change);
+        const isOverridden = (phase: (typeof applicablePhases)[number]) => {
+          if (change.field === "summary" || change.field === "phase_summary") {
+            return phase.summaryOverride != null;
+          }
+          if (change.field === "content" || change.field === "phase_content") {
+            return phase.contentOverride != null;
+          }
+          const definitionId = [...built.includedDetails].find(
+            ([, name]) => name === change.name,
+          )?.[0];
+          return (
+            definitionId !== undefined &&
+            (detailOverridePhaseIds.get(phase.id)?.has(definitionId) ?? false)
+          );
+        };
+        if (phaseId === undefined) {
+          return !applicablePhases.some(isOverridden);
+        }
+        if (!existingPhaseIds.has(phaseId)) return true;
+        if (!positionedPhaseIds.has(phaseId)) return false;
+        if (!applicableIds.has(phaseId)) return false;
+        const phaseIndex = applicablePhases.findIndex(
+          (phase) => phase.id === phaseId,
+        );
+        return !applicablePhases.slice(phaseIndex + 1).some(isOverridden);
+      }),
+      phaseIdsByChange,
+      built,
+      lang,
+    );
+    if (sceneChanges.length === 0) return [];
+    const payload: ImpactDiffPayload = {
+      change_id: changeId,
+      entry_id: entryId,
+      entry_name: entryName,
+      entry_type: entryType,
+      change_summary: summarizeChanges(sceneChanges),
+      changes: sceneChanges,
+    };
+    return {
+      ...scene,
+      codex_payload_json: JSON.stringify(payload),
+    };
   });
 }
 
@@ -225,9 +338,10 @@ function emptyBaselineWithRestrictionMetadata(
 async function getScenePlainTexts(
   projectId: string,
   sceneIds: string[],
-): Promise<Map<string, string>> {
+): Promise<{ texts: Map<string, string>; archivedSceneIds: Set<string> }> {
   const texts = new Map<string, string>();
-  if (sceneIds.length === 0) return texts;
+  const archivedSceneIds = new Set<string>();
+  if (sceneIds.length === 0) return { texts, archivedSceneIds };
   const rows = await db
     .select({ id: treeNodes.id, content: treeNodes.content })
     .from(treeNodes)
@@ -235,13 +349,29 @@ async function getScenePlainTexts(
       and(
         eq(treeNodes.projectId, projectId),
         eq(treeNodes.nodeType, "scene"),
+        isNull(treeNodes.archivedAt),
         inArray(treeNodes.id, sceneIds),
       ),
     );
   for (const row of rows) {
     texts.set(row.id, prosemirrorToText(row.content ?? "{}"));
   }
-  return texts;
+  const missingSceneIds = sceneIds.filter((id) => !texts.has(id));
+  if (missingSceneIds.length > 0) {
+    const archivedRows = await db
+      .select({ id: treeNodes.id })
+      .from(treeNodes)
+      .where(
+        and(
+          eq(treeNodes.projectId, projectId),
+          eq(treeNodes.nodeType, "scene"),
+          isNotNull(treeNodes.archivedAt),
+          inArray(treeNodes.id, missingSceneIds),
+        ),
+      );
+    for (const row of archivedRows) archivedSceneIds.add(row.id);
+  }
+  return { texts, archivedSceneIds };
 }
 
 interface ImpactSceneSource {
@@ -249,34 +379,41 @@ interface ImpactSceneSource {
   scene_text: string;
 }
 
+interface ImpactScenePayload extends ImpactSceneSource {
+  codex_payload_json: string;
+}
+
 async function getCandidateSceneSources(
   projectId: string,
   candidates: SceneCandidate[],
-): Promise<ImpactSceneSource[]> {
-  const texts = await getScenePlainTexts(
+): Promise<{ sources: ImpactSceneSource[]; archivedSceneIds: Set<string> }> {
+  const { texts, archivedSceneIds } = await getScenePlainTexts(
     projectId,
     candidates.map((candidate) => candidate.sceneId),
   );
-  return candidates.flatMap((candidate) => {
+  const sources = candidates.flatMap((candidate) => {
     const sceneText = texts.get(candidate.sceneId) ?? "";
     return sceneText.trim() === ""
       ? []
       : [{ scene_id: candidate.sceneId, scene_text: sceneText }];
   });
+  return { sources, archivedSceneIds };
 }
 
 function sameSceneSourceSet(
-  expected: readonly ImpactSceneSource[],
-  actual: readonly ImpactSceneSource[],
+  expected: readonly ImpactScenePayload[],
+  actual: readonly ImpactScenePayload[],
 ): boolean {
   if (expected.length !== actual.length) return false;
-  const actualById = new Map(
-    actual.map((scene) => [scene.scene_id, scene.scene_text]),
-  );
-  if (actualById.size !== actual.length) return false;
-  return expected.every(
-    (scene) => actualById.get(scene.scene_id) === scene.scene_text,
-  );
+  const actualByScene = new Map(actual.map((scene) => [scene.scene_id, scene]));
+  if (actualByScene.size !== actual.length) return false;
+  return expected.every((scene) => {
+    const current = actualByScene.get(scene.scene_id);
+    return (
+      current?.scene_text === scene.scene_text &&
+      current.codex_payload_json === scene.codex_payload_json
+    );
+  });
 }
 
 function baselineIsCurrent(
@@ -308,7 +445,13 @@ interface ImpactInputValidation {
   mentionTerms: string[];
   referenceIds: readonly string[];
   visibleReferences: ReadonlySet<string>;
-  expectedScenes: readonly ImpactSceneSource[];
+  expectedScenes: readonly ImpactScenePayload[];
+  entryName: string;
+  entryType: string;
+  changeId: string;
+  changes: ImpactChange[];
+  phaseIdsByChange: ReadonlyMap<ImpactChange, string>;
+  lang: string;
 }
 
 async function captureValidatedImpactInputs({
@@ -322,6 +465,12 @@ async function captureValidatedImpactInputs({
   referenceIds,
   visibleReferences,
   expectedScenes,
+  entryName,
+  entryType,
+  changeId,
+  changes,
+  phaseIdsByChange,
+  lang,
 }: ImpactInputValidation): Promise<SqliteSourceRevisionGuard | null> {
   // Capture the revision first. The backend (or guarded baseline write) rejects
   // any mutation that races the baseline/candidate/text reads below.
@@ -365,9 +514,20 @@ async function captureValidatedImpactInputs({
     mentionTerms,
     { limit: CANDIDATE_LIMIT },
   );
-  const latestScenes = await getCandidateSceneSources(
+  const { sources: latestSceneSources } = await getCandidateSceneSources(
     projectId,
     latestCandidates,
+  );
+  const latestScenes = await payloadsForScenes(
+    latestSceneSources,
+    entryId,
+    entryName,
+    entryType,
+    changeId,
+    changes,
+    phaseIdsByChange,
+    latest,
+    lang,
   );
   return hasKnownPhaseMode() && sameSceneSourceSet(expectedScenes, latestScenes)
     ? latest.sourceRevision
@@ -445,11 +605,12 @@ export async function runImpactReview(
 
   const restrictedPhaseIds = effectiveRestrictedPhaseIds(baseline, snapshot);
 
-  const safeBaseline = redactRestrictedPhases(baseline, restrictedPhaseIds);
-  const safeSnapshot = redactRestrictedPhases(
+  const { safeBaseline, safeSnapshot } = impactDiffSnapshots(
+    baseline,
     snapshot,
     restrictedPhaseIds,
-  ) as CodexSnapshot;
+    built.includedDetails,
+  );
   const localChanges = computeCodexDiff(safeBaseline, safeSnapshot);
 
   if (localChanges.length === 0) {
@@ -458,7 +619,8 @@ export async function runImpactReview(
     if (
       (restrictedPhaseIds.size > 0 ||
         (baseline?.restrictedPhaseIds?.length ?? 0) > 0 ||
-        (baseline?.visibleDeletedPhaseIds?.length ?? 0) > 0) &&
+        (baseline?.visibleDeletedPhaseIds?.length ?? 0) > 0 ||
+        lacksDefinitionIds(baseline)) &&
       evaluateImpactGate({
         contextMode,
         currentHasRestrictedPhases,
@@ -484,8 +646,7 @@ export async function runImpactReview(
   // a hidden/suppressed Codex body to an AI provider. Do not advance the local
   // baseline here: if the author later exposes the entry, the pending change
   // should still be reviewed.
-  // Impact review is not yet phase-resolved per candidate scene, so the
-  // presence of even one restricted phase also fails closed for the whole run.
+  // Restricted phases still fail closed for the whole run, even though visible changes are resolved per scene.
   const gate = evaluateImpactGate({ contextMode, currentHasRestrictedPhases });
   if (gate.reason !== null || !hasKnownPhaseMode()) {
     return {
@@ -523,6 +684,7 @@ export async function runImpactReview(
     .filter((s) => s.trim() !== "")
     .join("。");
   const mentionTerms = [entryName, ...snapshot.aliases];
+  const lang = getCurrentProjectLanguage();
   const validationContext = {
     entryId,
     projectId,
@@ -533,9 +695,15 @@ export async function runImpactReview(
     mentionTerms,
     referenceIds: filtered.referenceIds,
     visibleReferences: filtered.visibleReferences,
+    entryName,
+    entryType,
+    changeId,
+    changes,
+    phaseIdsByChange: phaseSummaryIds,
+    lang,
   };
   const advanceBaselineIfInputsCurrent = async (
-    expectedScenes: readonly ImpactSceneSource[],
+    expectedScenes: readonly ImpactScenePayload[],
   ): Promise<boolean> => {
     const sourceGuard = await captureValidatedImpactInputs({
       ...validationContext,
@@ -563,8 +731,19 @@ export async function runImpactReview(
     mentionTerms,
     { limit: CANDIDATE_LIMIT },
   );
+  const excludedArchivedSceneIds = new Set(
+    candidates.excludedArchivedSceneIds ?? [],
+  );
 
   if (candidates.length === 0) {
+    if (excludedArchivedSceneIds.size > 0) {
+      return {
+        status: "no-candidates",
+        changeCount: changes.length,
+        changeSummary,
+        candidateSceneCount: 0,
+      };
+    }
     // Candidate membership is a source input too: a semantic mark can be added
     // without changing Codex values. Re-run it and make the baseline write use
     // the same SQLite revision as one atomic statement.
@@ -577,25 +756,29 @@ export async function runImpactReview(
     };
   }
 
-  const lang = getCurrentProjectLanguage();
-  const diffPayload: ImpactDiffPayload = {
-    change_id: changeId,
-    entry_id: entryId,
-    entry_name: entryName,
-    entry_type: entryType,
-    change_summary: changeSummary,
-    changes: changesForAi(changes, phaseSummaryIds, built, lang),
-  };
-  const codexPayloadJson = JSON.stringify(diffPayload);
-
-  const sceneSources = await getCandidateSceneSources(projectId, candidates);
-  const scenes = sceneSources.map((scene) => ({
-    scene_id: scene.scene_id,
-    codex_payload_json: codexPayloadJson,
-    scene_text: scene.scene_text,
-  }));
+  const { sources: sceneSources, archivedSceneIds } =
+    await getCandidateSceneSources(projectId, candidates);
+  const scenes = await payloadsForScenes(
+    sceneSources,
+    entryId,
+    entryName,
+    entryType,
+    changeId,
+    changes,
+    phaseSummaryIds,
+    built,
+    lang,
+  );
 
   if (scenes.length === 0) {
+    if (archivedSceneIds.size > 0 || excludedArchivedSceneIds.size > 0) {
+      return {
+        status: "no-candidates",
+        changeCount: changes.length,
+        changeSummary,
+        candidateSceneCount: 0,
+      };
+    }
     const advanced = await advanceBaselineIfInputsCurrent([]);
     return {
       status: advanced ? "no-candidates" : "source-changed",
@@ -606,8 +789,7 @@ export async function runImpactReview(
   }
 
   const ov = resolveRoleSendOverride("post_effect_impact_review");
-  const model =
-    ov.model ?? useAiSettingsStore.getState().settings?.model ?? "gpt-4o-mini";
+  const model = ov.model ?? useAiSettingsStore.getState().settings?.model ?? "";
   const systemPrompt = (await loadPostEffectPrompts(lang)).impactReviewSystem;
 
   const inputHash = await computeInputHash({
@@ -616,7 +798,7 @@ export async function runImpactReview(
     effectType: "impact_review",
     provider: ov.provider,
     endpointId: ov.endpointId,
-    codex: diffPayload,
+    codex: scenes.map((scene) => scene.codex_payload_json),
     scene: scenes.map((s) => normalizeText(s.scene_text)).join("|"),
     scope: `impact:${entryId}:${changeId}`,
   });
@@ -663,8 +845,14 @@ export async function runImpactReview(
         // 部分失敗 (summary あり = 一部シーンが未解析) では前進させない:
         // ここで進めると computeCodexDiff が次回 'no-change' になり、失敗した
         // シーンはこの変更について二度と再チェックされなくなる。据え置けば
-        // 再実行で全候補シーンが同じ差分で再チェックされる。
-        if (!e.summary && !currentHasRestrictedPhases) {
+        // 再実行で同じ差分が再チェックされる。
+        // 除外候補がある run では baseline を据え置く。
+        if (
+          !e.summary &&
+          !currentHasRestrictedPhases &&
+          archivedSceneIds.size === 0 &&
+          excludedArchivedSceneIds.size === 0
+        ) {
           try {
             await advanceBaselineIfInputsCurrent(request.scenes);
           } catch {

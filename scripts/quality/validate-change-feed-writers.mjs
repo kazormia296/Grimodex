@@ -294,6 +294,7 @@ const ELECTRON_MUTATING_ROUTES = [
   "narrative_extraction_apply_commit",
   "narrative_extraction_undo_commit",
   "narrative_extraction_redo_commit",
+  "narrative_extraction_discard_unreadable_d4_proposal",
 ];
 
 const REQUIRED_RENDERER_AUTHORITY_COMMANDS = new Set([

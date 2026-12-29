@@ -21,6 +21,7 @@ import {
   AGENT_RUN_STATUSES,
   parseAgentRunErrorCode,
 } from "../shared/agentRunTypes.js";
+import type { NapiBackendLike } from "../shared/ipcContract.js";
 import { hasAgentRunCheckpointV1State } from "./agentRunCheckpoint.js";
 import { AGENT_RUN_TAKEOVER_STALE_SECS } from "./agentRunHeartbeat.js";
 import {
@@ -123,14 +124,17 @@ function terminal(status: string): status is keyof typeof TERMINAL_REASONS {
   return Object.hasOwn(TERMINAL_REASONS, status);
 }
 
-function requireReference(row: unknown, request: Scope) {
+function requireReference(
+  row: unknown,
+  request: Scope,
+  onMatchedReference?: (reference: { runId: string; version: number }) => void,
+) {
   if (
     !isRecord(row) ||
     !isBoundedId(row.runId) ||
     !isVersion(row.version) ||
     !isBoundedId(row.projectId) ||
-    !isBoundedId(row.chatSessionId) ||
-    !isWord(AGENT_RUN_STATUSES, row.status)
+    !isBoundedId(row.chatSessionId)
   )
     return unavailable();
   // Native は Run の作成時に会話がプロジェクトに属することを検査する。
@@ -139,7 +143,23 @@ function requireReference(row: unknown, request: Scope) {
     row.chatSessionId !== request.chatSessionId
   )
     throw new ReadFailure("refused");
-  return { runId: row.runId, version: row.version, status: row.status };
+  onMatchedReference?.({ runId: row.runId, version: row.version });
+  if (!isWord(AGENT_RUN_STATUSES, row.status)) return unavailable();
+  return {
+    runId: row.runId,
+    projectId: row.projectId,
+    chatSessionId: row.chatSessionId,
+    version: row.version,
+    status: row.status,
+  };
+}
+
+async function currentReference(reader: Reader, request: Scope) {
+  const discovered = await reader.native("agentRunGetUnfinishedForSession", {
+    chatSessionId: request.chatSessionId,
+  });
+  if (discovered === null) return;
+  return requireReference(discovered, request);
 }
 
 function parseRunView(row: unknown, request: Scope) {
@@ -218,6 +238,7 @@ function parseRunView(row: unknown, request: Scope) {
 
   if (
     !terminal(ref.status) &&
+    !(route === "mastra" && ref.status === "interrupted") &&
     (checkpointStep === 0) !== (checkpointBytes === 0)
   )
     return unavailable();
@@ -270,12 +291,22 @@ function fixed(
   return { kind: "fixed", code };
 }
 
+type PartialBackend = Pick<
+  NapiBackendLike,
+  "dbExecute" | "agentRunReadInteractions"
+>;
+type PartialCandidate = Extract<
+  Awaited<ReturnType<typeof readInterruptedOrigin>>,
+  { checkpoint: unknown }
+>;
+
 type Plan =
   | {
       next: "discard";
       user: InterruptedUserMessage | null;
       // 部分保存の assistant 行の参照。無ければ null（DR-A3R-12）。
       assistant: InterruptedMessageRef | null;
+      candidate?: PartialCandidate;
     }
   | {
       next: "finish_replay";
@@ -384,8 +415,14 @@ export function readyRead<T extends MastraAgentTurnInvokeContext>(
   const { check, read } = timedRunReader(checkCurrent, deadlineAt);
   const native = (method: Parameters<RunScope["read"]>[0], payload: unknown) =>
     read(() => port.read(method, payload));
-  const readView = async (runId: string) => {
-    const row = await native("agentRunGetRunView", { runId });
+  const readView = async (runId: string, onReadFailure?: () => void) => {
+    let row: unknown;
+    try {
+      row = await native("agentRunGetRunView", { runId });
+    } catch (error) {
+      onReadFailure?.();
+      throw error;
+    }
     if (row === null) throw new ReadFailure("conflict");
     const view = parseRunView(row, request);
     if (view.runId !== runId) return unavailable();
@@ -470,15 +507,15 @@ export function hasSavedAssistantMessage(
   return saved.assistantMessageComplete || saved.assistantPartial;
 }
 
-// 本文があるかもしれないのに起点を確かめられない行。範囲を決めず、何も破棄させない。
-// 本文が無いと確定できるのは、step 0 と写しから戻した行（scope=none）だけ。
+// 控えの起点を使わず、回の記録と会話の行だけで破棄の可否を判定する。
+// Mastra の途中の控えは復元せず、回の起点を照合して scope=none で閉じる。
 const unverifiedOrigin = {
   originUnavailable: true,
   missing: "checkpoint_invalid",
 } as const;
 
 export async function readInterruptedOrigin(reader: Reader, row: RunView) {
-  if (row.checkpointStep === 0)
+  if (row.checkpointStep === 0 && row.checkpointBytes === 0)
     return { missing: "checkpoint_missing" } as const;
 
   let result: unknown;
@@ -487,7 +524,7 @@ export async function readInterruptedOrigin(reader: Reader, row: RunView) {
       runId: row.runId,
     });
   } catch (error) {
-    // 台帳だけの破損でも起点を消さない（起点だけを読む経路を Native に足すまで破棄できない）。
+    // legacy の台帳が壊れていても、依頼文を確認できないまま消さない。
     if (nativeErrorCode(error) === "AGENT_RUN_CHECKPOINT_INVALID")
       return { ...unverifiedOrigin };
     throw error;
@@ -505,9 +542,30 @@ export async function readInterruptedOrigin(reader: Reader, row: RunView) {
   if (
     result.ownedByCaller !== row.ownedByCaller ||
     result.checkpointStep !== row.checkpointStep ||
+    !Array.isArray(result.ledger)
+  )
+    return unavailable();
+  if (row.route === "mastra") {
+    const origin = result.originOnly;
+    if (
+      row.status !== "interrupted" ||
+      !isRecord(origin) ||
+      origin.route !== row.route ||
+      origin.projectId !== row.projectId ||
+      origin.chatSessionId !== row.chatSessionId ||
+      origin.turnId !== row.turnId ||
+      origin.originUserMessageId !== row.originUserMessageId ||
+      origin.originAssistantMessageId !== row.originAssistantMessageId ||
+      result.checkpoint !== null ||
+      result.checkpointDigest !== null ||
+      result.ledger.length !== 0
+    )
+      return unavailable();
+    return { missing: "checkpoint_missing" } as const;
+  }
+  if (
     typeof result.checkpointDigest !== "string" ||
     !result.checkpointDigest ||
-    !Array.isArray(result.ledger) ||
     result.ledger.length !== row.ledgerEntryCount ||
     !isRecord(result.checkpoint)
   )
@@ -559,7 +617,13 @@ async function classify(
   row: RunView,
   checks?: ResumeChecks,
 ): Promise<Classification | undefined> {
-  if (terminal(row.status) || row.route !== "legacy") return;
+  if (
+    terminal(row.status) ||
+    (row.route !== "legacy" && row.route !== "mastra")
+  )
+    return;
+  if (row.route === "mastra" && row.status !== "interrupted")
+    return waitingForRecovery;
   if (row.status !== "interrupted") {
     const needsStopReplay = reader.port.needsStopReplay(row.runId, row.version);
     if (
@@ -636,6 +700,13 @@ async function classify(
         : {
             next: "discard",
             user,
+            candidate:
+              checkpoint?.checkpoint &&
+              row.resumable &&
+              !evidence.assistantMessageComplete &&
+              !checkpoint.beforeResponse
+                ? checkpoint
+                : undefined,
             assistant: assistantPartial
               ? (checkpoint?.origin?.assistant ?? null)
               : null,
@@ -712,17 +783,35 @@ async function checkUnchanged(reader: Reader, row: RunView) {
   reader.check();
 }
 
-async function discoverRun(reader: Reader, request: Scope) {
+async function discoverRun(
+  reader: Reader,
+  request: Scope,
+  onReadFailure?: (reference: { runId: string; version: number }) => void,
+) {
   const discovered = await reader.native("agentRunGetUnfinishedForSession", {
     chatSessionId: request.chatSessionId,
   });
   if (discovered === null) return;
-  const ref = requireReference(discovered, request);
+  const ref = requireReference(discovered, request, onReadFailure);
   if (terminal(ref.status)) return;
   const run = await reader.readView(ref.runId);
   if (run.view.version !== ref.version || run.view.status !== ref.status)
     throw new ReadFailure("conflict");
   return run;
+}
+
+function canDiscardUnreadable(
+  reader: Reader,
+  row: RunView,
+  state: Classification,
+) {
+  return (
+    state.plan === "unavailable" &&
+    state.userMessageComplete === true &&
+    row.status === "interrupted" &&
+    !row.ownedByCaller &&
+    !reader.port.isDriving(row.runId, row.chatSessionId, row.turnId)
+  );
 }
 
 async function projectStatus(
@@ -741,11 +830,16 @@ async function projectStatus(
     (await readPersistence(reader, request, row)).userMessageComplete;
   await checkUnchanged(reader, row);
   if (terminal(row.status)) return unavailable();
+  const unreadable = state.plan === "unavailable";
+  if (unreadable && !canDiscardUnreadable(reader, row, state))
+    return { status: "unavailable", runId: row.runId, version: row.version };
   return {
     status: "found",
+    ...(unreadable ? { canDiscardUnreadable: true } : {}),
     runId: row.runId,
     version: row.version,
     runStatus: row.status,
+    ...(row.route === "mastra" ? { originRoute: row.route } : {}),
     phase: state.phase,
     waitingFor: row.waitingFor,
     resumable: state.phase === "resumable",
@@ -786,6 +880,7 @@ export async function readInterruptedStatus(
   gate: CallerGate | undefined,
   checks?: ResumeChecks,
 ): Promise<Status> {
+  let reference: { runId: string; version: number } | undefined;
   try {
     const reader = readyRead(
       interruptedStatus,
@@ -798,10 +893,24 @@ export async function readInterruptedStatus(
     const initialPending = initialRetry?.pending;
     let before: Status | undefined;
     try {
-      const run = await discoverRun(reader, request);
+      const run = await discoverRun(reader, request, (value) => {
+        reference = value;
+      });
       reader.check();
       if (!run) return { status: "none" };
       const { view, activityAt } = run;
+      if (
+        view.route === "mastra" &&
+        view.status !== "interrupted" &&
+        reader.port.isDriving(view.runId, request.chatSessionId, view.turnId)
+      ) {
+        await checkUnchanged(reader, view);
+        return {
+          status: "mastra_active",
+          runId: view.runId,
+          version: view.version,
+        };
+      }
       before = await projectStatus(reader, request, view, checks);
       reader.check();
       // SQLite の datetime('now') は UTC。本当の下限は Native が書込み時に判定する。
@@ -856,8 +965,52 @@ export async function readInterruptedStatus(
     }
   } catch (error) {
     const failure = failureValue(error, false);
-    return failure.status === "conflict" ? { status: "unavailable" } : failure;
+    return failure.status === "conflict"
+      ? { status: "unavailable", ...reference }
+      : failure.status === "unavailable"
+        ? { ...failure, ...reference }
+        : failure;
   }
+}
+
+async function partialReply(
+  reader: Reader,
+  request: Target,
+  plan: Plan,
+  backend?: PartialBackend,
+) {
+  if (!backend || plan.next !== "discard" || !plan.candidate) return;
+  const { candidate } = plan;
+  // 全体の期限内に、判定できなくても依頼文の保存と終端の照合に進めるようにする。
+  const timeoutMs = 2_500;
+  const deadline = performance.now() + timeoutMs;
+  const check = () => {
+    reader.check();
+    if (performance.now() >= deadline) unavailable();
+  };
+  try {
+    const result = await raceDeadline(
+      import("./agentRunPartialReply.js").then(({ readPartialReply }) =>
+        readPartialReply(reader, backend, request, candidate, check),
+      ),
+      timeoutMs,
+    );
+    if (result !== TIMED_OUT) return result;
+  } catch (error) {
+    const { status } = failureValue(error, true);
+    if (status === "refused" || status === "conflict")
+      throw new ReadFailure(status);
+    if (
+      error instanceof Error &&
+      [
+        "AGENT_RUN_QUIESCING",
+        "AGENT_RUN_WORKSPACE_CHANGED",
+        "AGENT_RUN_NOT_RECORDING",
+      ].includes(error.message)
+    )
+      throw error;
+  }
+  reader.check();
 }
 
 export async function readInterruptedContent(
@@ -865,6 +1018,7 @@ export async function readInterruptedContent(
   lifecycle: AgentRunLifecycle,
   getContext: Context,
   gate: CallerGate | undefined,
+  backend?: PartialBackend,
 ): Promise<Content> {
   try {
     const reader = readyRead(
@@ -874,9 +1028,20 @@ export async function readInterruptedContent(
       getContext,
       gate,
     );
-    const { view: row } = await reader.readView(request.runId);
-    if (row.version !== request.expectedVersion) return { status: "conflict" };
+    const ref = await currentReference(reader, request);
+    if (!ref || ref.runId !== request.runId) {
+      await reader.readView(request.runId);
+      return { status: "conflict" };
+    }
+    if (ref.version !== request.expectedVersion || terminal(ref.status))
+      return { status: "conflict" };
+    const { view: row } = await reader.readView(ref.runId);
+    if (row.version !== ref.version) return { status: "conflict" };
     const state = await classify(reader, request, row);
+    const reply =
+      state?.plan && state.plan !== "unavailable"
+        ? await partialReply(reader, request, state.plan, backend)
+        : undefined;
     await checkUnchanged(reader, row);
     reader.check();
     if (!state) return { status: "conflict" };
@@ -887,6 +1052,14 @@ export async function readInterruptedContent(
         reason: { kind: "fixed", code: "waiting_for_recovery" },
       };
     const { plan } = state;
+    if (reply && plan.user)
+      return {
+        status: "found",
+        next: "discard",
+        scope: "user_and_assistant",
+        userMessage: plan.user,
+        assistantMessage: reply,
+      };
     const message = preservationContent(plan);
     return plan.next === "discard"
       ? {
@@ -912,6 +1085,7 @@ export async function closeInterruptedAfterPreserve(
   lifecycle: AgentRunLifecycle,
   getContext: Context,
   gate: CallerGate | undefined,
+  backend?: PartialBackend,
 ): Promise<Close> {
   const blocked = {
     status: "conflict",
@@ -925,14 +1099,53 @@ export async function closeInterruptedAfterPreserve(
       getContext,
       gate,
     );
+    const ref = await currentReference(reader, request);
+    if (!ref || ref.runId !== request.runId) {
+      await reader.readView(request.runId);
+      return { status: "conflict" };
+    }
+    if (ref.version !== request.expectedVersion || terminal(ref.status))
+      return { status: "conflict" };
     const { runId, expectedVersion, historyCutMessageId } = request;
     const result = await reader.waitBeforeDeadline(
       reader.port.enqueueClose(runId, async (): Promise<Close> => {
         const { view: row } = await reader.readView(runId);
         if (row.version !== expectedVersion) return { status: "conflict" };
         const state = await classify(reader, request, row);
+        if (state?.plan === "unavailable") {
+          if (historyCutMessageId !== undefined || !state.userMessageComplete)
+            return { status: "unavailable" };
+          const raw = await reader.native("agentRunGetRunView", { runId });
+          if (
+            !isRecord(raw) ||
+            raw.runId !== ref.runId ||
+            raw.version !== ref.version ||
+            raw.status !== "interrupted" ||
+            typeof raw.ownedByCaller !== "boolean" ||
+            !isBoundedId(raw.turnId) ||
+            raw.ownedByCaller ||
+            raw.turnId !== row.turnId
+          )
+            return { status: "conflict" };
+          await checkUnchanged(reader, row);
+          if (
+            !(await readPersistence(reader, request, row)).userMessageComplete
+          )
+            return { status: "unavailable" };
+          if (!canDiscardUnreadable(reader, row, state))
+            return { status: "conflict" };
+          reader.check();
+          const status = await reader.port.close({
+            runId,
+            version: row.version,
+            status: "discarded",
+            discardReplyOnly: true,
+          });
+          return status === "discarded"
+            ? { status: "discarded_unreadable" }
+            : { status: "conflict" };
+        }
         const plan = state?.plan;
-        if (plan === "unavailable") return { status: "unavailable" };
         if (!plan)
           return state?.recoveryBlocked ? blocked : { status: "conflict" };
 
@@ -949,16 +1162,27 @@ export async function closeInterruptedAfterPreserve(
                   ? { originUserCreatedAt: plan.user.createdAt }
                   : {}),
               };
-        const {
-          userMessageComplete,
-          assistantMessageComplete,
-          historyCutAllowed,
-        } = await readPersistence(reader, request, row, historyCut);
-        const { scope } = preservationContent(plan);
+        let saved = await readPersistence(reader, request, row, historyCut);
+        const needsReplyCheck =
+          !historyCut &&
+          !replay &&
+          backend &&
+          plan.candidate &&
+          saved.userMessageComplete &&
+          !saved.assistantContentPresent;
+        const reply = needsReplyCheck
+          ? await partialReply(reader, request, plan, backend)
+          : undefined;
+        if (needsReplyCheck) {
+          await checkUnchanged(reader, row);
+          saved = await readPersistence(reader, request, row);
+        }
         const preserved = replay
-          ? userMessageComplete && assistantMessageComplete
-          : scope === "none" || userMessageComplete;
-        const mayClose = historyCut ? historyCutAllowed : preserved;
+          ? saved.userMessageComplete && saved.assistantMessageComplete
+          : !plan.user ||
+            (saved.userMessageComplete &&
+              (!reply || saved.assistantContentPresent));
+        const mayClose = historyCut ? saved.historyCutAllowed : preserved;
         if (historyCut || !mayClose) await checkUnchanged(reader, row);
         if (!mayClose) return { status: "needs_preserve" };
 

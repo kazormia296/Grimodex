@@ -148,14 +148,17 @@ async function compute(input: Partial<AuthorOrderGraphsInput> = {}) {
 }
 
 function relations(graph: TemporalConstraintGraph) {
-  return graph.constraints.filter((item) => item.kind === "interval-relation");
+  return graph.constraints.filter(
+    (item) =>
+      item.kind === "interval-relation" && item.id.startsWith("author-order:"),
+  );
 }
 
 it("keeps only the registered relations on each shared axis", async () => {
   const { axes, results, undetermined } = await compute();
   expect(axes.map(({ timeline }) => timeline)).toEqual([axisA, primary]);
   expect(axes.map(({ graph }) => relations(graph).map(({ id }) => id))).toEqual(
-    [["author-order:P_b"], ["author-order:P_a"]],
+    [[], ["author-order:P_a"]],
   );
   expect(results).toEqual([
     { orderId: "P_a", timeline: primary, basis: "story-order", kind: "before" },
@@ -182,25 +185,95 @@ it("omits nodes and constraints used only by unresolved pairs", async () => {
   expect(ids).not.toContain("author-order:P_d");
 });
 
-it("requires a precise scene axis and agreement among all linked scenes", async () => {
+it("uses only fully unresolved or absent scene axes as the main line", async () => {
+  const unknown = {
+    timeline: { kind: "unresolved", reason: "legacy-axis-unknown" },
+    worldline: { kind: "unresolved", reason: "legacy-axis-unknown" },
+    narrativeLayer: { kind: "unresolved", reason: "legacy-axis-unknown" },
+  } as const;
+  const partial = { ...unknown, worldline: { kind: "any" } } as const;
   const result = await compute({
-    scenes: [...scenes, scene("unknown", unspecified, "c")],
+    scenes: [
+      ...scenes,
+      scene("unknown", unknown, "c"),
+      scene("partial", partial, "d"),
+    ],
     events: [
       event("empty", []),
       event("mixed", ["S1", "S3"]),
-      event("missing", ["S1", "absent"]),
+      event("discarded-only", ["absent"]),
     ],
     pairs: [
       pair("a", s("unknown"), s("S1")),
       pair("b", e("empty"), s("S1")),
       pair("c", s("S1"), e("mixed")),
-      pair("d", s("S1"), e("missing")),
+      pair("d", s("partial"), s("S1")),
+      pair("e", e("discarded-only"), s("S1")),
     ],
   });
-  expect(result.undetermined).toEqual(
-    ["a", "b", "c", "d"].map((orderId) => ({ orderId, reason: "no-axis" })),
-  );
-  expect(result.axes).toEqual([]);
+  expect(result.undetermined).toEqual([
+    { orderId: "c", reason: "no-axis" },
+    { orderId: "d", reason: "no-axis" },
+  ]);
+  expect(result.axes.map(({ timeline }) => timeline)).toEqual([primary]);
+  expect(result.results).toEqual([
+    { orderId: "a", timeline: primary, basis: "story-order", kind: "after" },
+    { orderId: "b", timeline: primary, basis: "none", kind: "undetermined" },
+    { orderId: "e", timeline: primary, basis: "none", kind: "undetermined" },
+  ]);
+});
+
+it("treats discarded-only links as primary but keeps present links authoritative", async () => {
+  const result = await compute({
+    scenes: [scene("S1", main, "a", 2), ...scenes.slice(1)],
+    events: [
+      event("discarded-only", ["discarded"], 1),
+      event("mixed", ["S3", "discarded"], 1),
+    ],
+    pairs: [
+      pair("discarded-only", e("discarded-only"), s("S1")),
+      pair("mixed", e("mixed"), s("S1")),
+    ],
+  });
+  expect(result.results).toEqual([
+    {
+      orderId: "discarded-only",
+      timeline: primary,
+      basis: "dates",
+      kind: "before",
+    },
+  ]);
+  expect(result.undetermined).toEqual([
+    { orderId: "mixed", reason: "cross-axis" },
+  ]);
+});
+
+it("treats events linked only to unset-axis scenes as primary", async () => {
+  const unsetIdentity = {
+    timeline: { kind: "unresolved", reason: "author-unset" },
+    worldline: { kind: "unresolved", reason: "author-unset" },
+    narrativeLayer: { kind: "unresolved", reason: "author-unset" },
+  } as const;
+  const unset = scene("unset", unsetIdentity, "c");
+  const unsetOnly = event("unset-only", ["unset"]);
+  const both = event("both", ["S1", "unset"]);
+  const result = await compute({
+    scenes: [...scenes, unset],
+    events: [unsetOnly, both],
+    pairs: [
+      pair("unset-scene", s("S1"), s("unset")),
+      pair("unset-event", e("unset-only"), s("S1")),
+      pair("both-scenes", e("both"), s("S1")),
+    ],
+  });
+  expect(result.undetermined).toEqual([]);
+  expect(
+    result.results.map(({ orderId, timeline }) => [orderId, timeline]),
+  ).toEqual([
+    ["both-scenes", primary],
+    ["unset-event", primary],
+    ["unset-scene", primary],
+  ]);
 });
 
 it.each([
@@ -320,51 +393,34 @@ it("recomputes a saved pair from current scope without changing it", async () =>
     } else {
       expect(result.undetermined).toEqual([]);
       expect(result.axes.map(({ timeline }) => timeline)).toEqual([axisA]);
-      expect(relations(result.axes[0].graph)).toMatchObject([
-        {
-          id: "author-order:P_c",
-          leftNodeId: "tn:scene:S1",
-          relation: "before",
-          rightNodeId: "tn:event:E1",
-        },
+      expect(relations(result.axes[0].graph)).toEqual([
+        expect.objectContaining({ id: "author-order:P_c" }),
       ]);
     }
   }
 });
 
-it("propagates the end of an interval to the next event", async () => {
-  const { axes } = await compute();
-  const graph = axes[0].graph;
-  expect.soft(relations(graph)).toMatchObject([
-    {
-      id: "author-order:P_b",
-      leftNodeId: "tn:event:E1",
-      relation: "before",
-      rightNodeId: "tn:event:E2",
-    },
-  ]);
-  expect(graph.nodes[0].shape).toBe("interval");
+it("compares interval starts without propagating the interval end", async () => {
+  const war = event("war", [], 10, 12);
+  const death = event("death", [], 11);
+  const result = await compute({
+    events: [war, death],
+    pairs: [pair("war-before-death", e("war"), e("death"))],
+  });
+  expect(result.undetermined).toEqual([]);
+  expect(result.results[0].kind).toBe("before");
+  const graph = result.axes[0].graph;
+  expect(relations(graph)).toEqual([]);
   const solution = solveTemporalGraph(graph);
   expect(solution.conflicts).toEqual([]);
-  const end = solution.hardResolution.find((r) => r.nodeId === "tn:event:E1")!
-    .actualEnd!.earliest;
-  const start = solution.hardResolution.find((r) => r.nodeId === "tn:event:E2")!
-    .actualStart.earliest;
-  expect(end).not.toBeNull();
-  expect(start).not.toBeNull();
-  expect(start).toBeGreaterThanOrEqual(end! + 1);
-  const control = await buildTemporalConstraintGraph({
-    ...graph,
-    constraints: graph.constraints.filter(
-      ({ id }) => id !== "author-order:P_b",
-    ),
-  });
-  if (!control.ok) throw new Error(JSON.stringify(control.diagnostics));
   expect(
-    solveTemporalGraph(control.graph).hardResolution.find(
-      (r) => r.nodeId === "tn:event:E2",
-    )!.actualStart.earliest,
-  ).toBeNull();
+    solution.hardResolution.find((r) => r.nodeId === "tn:event:war")
+      ?.actualStart.earliest,
+  ).toBe(10 * 1440);
+  expect(
+    solution.hardResolution.find((r) => r.nodeId === "tn:event:death")
+      ?.actualStart.earliest,
+  ).toBe(11 * 1440);
 });
 
 it("reports a hard conflict for two points registered against their dates", async () => {
@@ -466,6 +522,7 @@ it("marks provisional event dates only when the dates determine an order", async
   expect(overlap.results).toMatchObject([
     { basis: "none", kind: "undetermined" },
   ]);
+  expect(solveTemporalGraph(overlap.axes[0].graph).conflicts).toEqual([]);
   expect(overlap.annotations).toEqual([]);
   expect(overlap.undetermined).toEqual([]);
 });
@@ -572,7 +629,7 @@ it.each([
   },
 );
 
-it("fingerprints the encoded hard relation as confirmed by the user", async () => {
+it("fingerprints a point-only encoded hard relation as user-confirmed", async () => {
   const { axes } = await compute({ pairs: [{ ...a, orderId: "a:/ b" }] });
   const relation = {
     id: "author-order:a%3A%2F%20b",
@@ -650,13 +707,34 @@ it.each([null, "b"])(
   },
 );
 
+it.each([
+  ["approx" as const, "approx" as const],
+  ["approx" as const, "exact" as const],
+  ["unknown" as const, "exact" as const],
+])(
+  "does not mark a date conflict for %s and %s precision",
+  async (beforePrecision, afterPrecision) => {
+    const rows = [
+      { ...points[0], precision: beforePrecision },
+      { ...points[1], precision: afterPrecision },
+    ];
+    const result = await compute({ pairs: [order], events: rows });
+    expect(result.results).toMatchObject([{ basis: "dates", kind: "after" }]);
+    expect(result.annotations.map(({ kind }) => kind)).toEqual([
+      "borrowed-time-axis",
+      ...(rows.some(({ precision }) => precision === "unknown")
+        ? ["unknown-precision"]
+        : []),
+    ]);
+  },
+);
+
 it("marks unknown precision without changing the order", async () => {
   const unsure = { ...points[1], precision: "unknown" };
   const result = await compute({ pairs: [order], events: [points[0], unsure] });
   expect(result.results).toMatchObject([{ basis: "dates", kind: "after" }]);
   expect(result.annotations.map(({ kind }) => kind)).toEqual([
     "borrowed-time-axis",
-    "date-conflict",
     "unknown-precision",
   ]);
   const scenePair = await compute({

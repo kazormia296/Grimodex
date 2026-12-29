@@ -397,8 +397,26 @@ const NIR1_CACHE_WRITERS = {
 // WRITER_TO_MODULES に足すと basename の一致でも通り（writer.rs・undo.rs などの同名の
 // file すべて）、同じ writer の全部の表に広がるので、そこには足さない。
 const TABLE_EXACT_WRITERS = {
+  // 文脈の記録（Codex の設定欄の本文）の書込みと、項目の削除（domain_writes の cascade）。
+  // 完了の取引（記録・成果物・task の完了）と同じ transaction で書くため、codex_context.rs から直に書く。
+  narrative_codex_context_texts: [
+    "src-tauri/crates/grimodex-db/src/narrative_extraction/codex_context.rs",
+    "src-tauri/crates/grimodex-db/src/domain_writes.rs",
+  ],
+  narrative_codex_context_clear_marks: [
+    "src-tauri/crates/grimodex-db/src/narrative_extraction/codex_context.rs",
+    "src-tauri/crates/grimodex-db/src/domain_writes.rs",
+  ],
+  // 文脈の記録の完了・失敗（同じ取引の中で task と attempt を終える）。
+  narrative_extraction_tasks: [
+    "src-tauri/crates/grimodex-db/src/narrative_extraction/codex_context.rs",
+  ],
+  narrative_extraction_attempts: [
+    "src-tauri/crates/grimodex-db/src/narrative_extraction/codex_context.rs",
+  ],
   // run の状態の遷移と終端の記録。
   narrative_extraction_runs: [
+    "src-tauri/crates/grimodex-db/src/narrative_extraction/codex_context.rs",
     "src-tauri/crates/grimodex-db/src/narrative_extraction/execution_state.rs",
     "src-tauri/crates/grimodex-db/src/narrative_extraction/incremental_freshness.rs",
     "src-tauri/crates/grimodex-db/src/narrative_extraction/maintenance_lifecycle.rs",
@@ -424,7 +442,11 @@ const TABLE_EXACT_WRITERS = {
   ],
   // ゴミ箱の復元（codex-entry）が、項目と同じ transaction でフェーズとフェーズごとの値を戻す（DR-M2R-19）。
   // `phases.rs` は同名の file に広がらないよう、WRITER_TO_MODULES ではなくここに完全一致の path で登録する。
-  codex_entry_phases: ["src-tauri/crates/grimodex-db/src/trash_bin/phases.rs"],
+  codex_entry_phases: [
+    "src-tauri/crates/grimodex-db/src/trash_bin/phases.rs",
+    // サンプル作成の normalize_seed_phase_summaries が Phase 概要を保存形式にそろえる。
+    "src-tauri/crates/grimodex-db/src/sample_seed.rs",
+  ],
   codex_phase_detail_overrides: ["src-tauri/crates/grimodex-db/src/trash_bin/phases.rs"],
   // 整合性の修復と undo／redo の復元。
   codex_entries: [

@@ -36,6 +36,16 @@ import {
 import type { LegacyAgentApprovalHold } from "./agentApprovalLegacyHold.js";
 import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
 import { isMastraRunRegistered } from "./mastraRunRegistry.js";
+import {
+  connectionTestBackend,
+  isConnectionTest,
+} from "./mastraConnectionTest.js";
+import {
+  singleShotAgentBackend,
+  singleShotBackend,
+  streamShotBackend,
+  type SingleShotAgentControllers,
+} from "./mastraSingleShot.js";
 import type { AgentRunLifecycle } from "./agentRunLifecycleRoute.js";
 import {
   createAgentRunSwitchCoordinator,
@@ -45,7 +55,7 @@ import {
 import { classifyWorkspaceSwitchOutcome } from "./workspaceSwitchOutcome.js";
 import { classifyAiPolicy } from "../shared/aiPolicy/classifyAiPolicy.js";
 import { MAIN_READ_CALLER_TIMEOUT_MS } from "../shared/ipcCallerTimeouts.js";
-import { runNativeRead } from "./mastraRead/nativeCall.js";
+import { runNativeRead, type MainReadHooks } from "./mastraRead/nativeCall.js";
 import {
   hasMastraAgentTurnForbiddenKey,
   isMastraAgentTurnCommand,
@@ -102,6 +112,7 @@ import {
 import { chatAgentIrGateRefusal } from "./chatAgentIr.js";
 import {
   AGENT_APPROVAL_PROTECTED_TOOLS,
+  MASTRA_APPROVAL_TOOLS,
   AGENT_APPROVAL_VERSIONED_TOOLS,
   agentApprovalExpectedKind,
   agentApprovalRequiresBodyWrite,
@@ -220,8 +231,11 @@ const RENDERER_CHRONICLE_COMMANDS = new Set([
 ]);
 
 const HUMAN_ONLY_CANONICAL_WRITER_COMMANDS = new Set([
+  "narrative_author_order_create",
+  "narrative_author_order_cancel",
   // 構造の健全性の判断（保留・確認済み・却下・再開）。人の操作の経路だけを通す。
   "narrative_structure_health_decide",
+  "narrative_extraction_discard_unreadable_d4_proposal",
   // entity_tags_set stays in this set so that an origin without a route is
   // still blanked (bound) below; authorityRouteForRendererCommand gives it
   // import-apply as well, before the human-only branch.
@@ -312,8 +326,9 @@ export interface AgentAuthorityCapabilityGrant {
 const AGENT_AUTHORITY_CAPABILITY_TTL_MS = 5 * 60 * 1000;
 const agentAuthorityCapabilities = new Map<
   string,
-  AgentAuthorityCapabilityRecord
+  AgentAuthorityCapabilityRecord & { turnHooks?: MainReadHooks }
 >();
+const mastraOwners = new WeakMap<NapiBackendLike, MastraTurnOwner>();
 
 export const AGENT_TOOL_COMMANDS: Readonly<
   Record<string, { command: string; policy: AgentAuthorityPolicy }>
@@ -413,6 +428,7 @@ const RELATED_SCENES_MUTATION_WAKE_COMMANDS = new Set([
   "nir1_entity_relation_revision_prepare",
   "narrative_extraction_create_human_derived_revision",
   "narrative_extraction_append_revision",
+  "narrative_extraction_discard_unreadable_d4_proposal",
   "identity_correction_extraction_apply",
   "identity_correction_rule_reapply",
   "narrative_extraction_append_decision",
@@ -702,6 +718,18 @@ async function policyAllowsAgentTool(
   if (column === UNREADABLE_POLICY_ROW) return false;
   const { toggles } = classifyAiPolicy(column);
   return toggles[policy] && (!requireBodyWrite || toggles.bodyWrite);
+}
+
+function delegatedTurnIsLive(token: string): boolean {
+  const record = agentAuthorityCapabilities.get(token);
+  if (record?.issuer !== "mastra") return true;
+  if (!record.turnHooks?.assertLive) return false;
+  try {
+    record.turnHooks.assertLive();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Check the approved grant's axes from the same policy row, before one-shot consumption. */
@@ -1105,6 +1133,10 @@ function mainOwnedContentSpans(
   }
 }
 
+function recordedAuthorshipModel(model: string | null): string | null {
+  return model?.startsWith("__lane_") && model.endsWith("__") ? null : model;
+}
+
 function mainOwnedCodexAuthorship(
   payload: CommandArgs,
   capability: AgentAuthorityCapabilityRecord,
@@ -1116,7 +1148,7 @@ function mainOwnedCodexAuthorship(
       fromPos: 0,
       toPos: payload.summary.length,
       source: "ai",
-      model: capability.model ?? "__lane_summary__",
+      model: "__lane_summary__",
       timestamp,
       chatMsgId: capability.chatMessageId,
       traceId: capability.mainOwnedProvenanceId,
@@ -1285,6 +1317,10 @@ function bindMainOwnedAgentMutation(
   ) {
     return null;
   }
+  const recorded = {
+    ...capability,
+    model: recordedAuthorshipModel(capability.model),
+  };
   const bound: CommandArgs = {
     ...payload,
     projectId: capability.projectId,
@@ -1293,7 +1329,7 @@ function bindMainOwnedAgentMutation(
     chatMessageId: capability.chatMessageId,
     toolCallId: capability.toolCallId,
     traceId: capability.mainOwnedProvenanceId,
-    model: capability.model,
+    model: recorded.model,
   };
   if (!bindApprovedAgentTarget(bound, capability)) return null;
   if (
@@ -1327,7 +1363,7 @@ function bindMainOwnedAgentMutation(
     bound.stagingId = capability.stagingId;
     bound.sourceSurface = "in-app-agent";
   }
-  bindMainOwnedRichTextFields(bound, capability);
+  bindMainOwnedRichTextFields(bound, recorded);
   if (capability.expectedEntityId !== null) {
     const identityField = (() => {
       switch (capability.toolName) {
@@ -1360,7 +1396,7 @@ function bindMainOwnedAgentMutation(
     capability.toolName === "create_codex_entry" ||
     capability.toolName === "update_codex_entry"
   ) {
-    const spans = mainOwnedCodexAuthorship(bound, capability);
+    const spans = mainOwnedCodexAuthorship(bound, recorded);
     const hasAuthorshipPatch =
       capability.toolName === "create_codex_entry" ||
       bound.summary !== undefined ||
@@ -1380,10 +1416,10 @@ function bindMainOwnedAgentMutation(
     bound.sourceChatMessageId = capability.chatMessageId;
     bound.authorshipSpans = mainOwnedContentSpans(
       bound.content,
-      capability.model,
-      capability.chatMessageId,
-      capability.mainOwnedProvenanceId,
-      mainOwnedAuthorshipTimestamp(capability),
+      recorded.model,
+      recorded.chatMessageId,
+      recorded.mainOwnedProvenanceId,
+      mainOwnedAuthorshipTimestamp(recorded),
     ).map(({ lane: _lane, ...span }) => span);
   }
   return bound;
@@ -1506,6 +1542,12 @@ export async function issueAgentAuthorityCapabilitiesForSender(
 
   pruneAgentAuthorityCapabilities();
   const issued = new Map<string, AgentAuthorityCapabilityGrant>();
+  // 同じ turnId の次の回ではなく、読取り前の発行元に検査を固定する。
+  const turnId = args.auditContext.operationId;
+  const turnHooks =
+    issuer === "mastra" && typeof turnId === "string"
+      ? mastraOwners.get(backend)?.readHooks(turnId)
+      : undefined;
   for (const block of responseBlocks(response)) {
     if (block.type !== "tool_use") continue;
     const toolCallId = block.id;
@@ -1516,6 +1558,7 @@ export async function issueAgentAuthorityCapabilitiesForSender(
       !definition ||
       !isNonEmptyTrimmedString(toolCallId) ||
       !isNonEmptyTrimmedString(toolName) ||
+      (issuer === "mastra" && MASTRA_APPROVAL_TOOLS.has(toolName)) ||
       (legacyApprovalEnabled && AGENT_APPROVAL_PROTECTED_TOOLS.has(toolName))
     ) {
       continue;
@@ -1565,8 +1608,20 @@ export async function issueAgentAuthorityCapabilitiesForSender(
     ) {
       continue;
     }
-    if (deferActivation) deferActivation(() => prepared.activate(ledgerCall));
-    else prepared.activate(ledgerCall);
+    const activate = () => {
+      prepared.activate(ledgerCall);
+      if (
+        turnHooks &&
+        (toolName === "apply_ai_tree_plan" || toolName === "propose_scene_body")
+      ) {
+        const record = agentAuthorityCapabilities.get(
+          prepared.grant.capability,
+        );
+        if (record) record.turnHooks = turnHooks;
+      }
+    };
+    if (deferActivation) deferActivation(activate);
+    else activate();
     issued.set(toolCallId, prepared.grant);
   }
   if (issued.size === 0 || !isRecord(response)) return response;
@@ -1869,6 +1924,13 @@ function authorityRouteForRendererCommand(
     return payload.origin === "human" ? "human-direct" : undefined;
   }
 
+  if (
+    cmd === "narrative_extraction_discard_unreadable_d4_proposal" &&
+    HUMAN_ONLY_CANONICAL_WRITER_COMMANDS.has(cmd)
+  ) {
+    return "human-direct";
+  }
+
   if (HUMAN_ONLY_CANONICAL_WRITER_COMMANDS.has(cmd)) {
     return payload.origin === "human" ? "human-direct" : undefined;
   }
@@ -1906,6 +1968,7 @@ function commandRequiresRendererAuthority(cmd: string): boolean {
     CODEX_RENDERER_COMMANDS.has(cmd) ||
     RENDERER_CHRONICLE_COMMANDS.has(cmd) ||
     HUMAN_ONLY_CANONICAL_WRITER_COMMANDS.has(cmd) ||
+    cmd === "narrative_extraction_discard_unreadable_d4_proposal" ||
     IDENTITY_CORRECTION_RULE_WRITER_COMMANDS.has(cmd) ||
     AGENT_AUTHORITY_COMMANDS.has(cmd) ||
     HISTORY_REPLAY_COMMANDS.has(cmd) ||
@@ -1953,7 +2016,9 @@ export function bindRendererAuthorityForIpc(
   legacyApprovalEnabled = false,
 ): CommandArgs {
   if (cmd.startsWith("plot_thread_")) return bindPlotHistoryLineage(cmd, args);
-  const directPayloadCommand = cmd === "foreshadow_setup_create_ai";
+  const directPayloadCommand =
+    cmd === "foreshadow_setup_create_ai" ||
+    cmd === "narrative_extraction_discard_unreadable_d4_proposal";
   const payloadKey =
     cmd === "foreshadow_update" || cmd === "foreshadow_update_setup"
       ? "patch"
@@ -1979,6 +2044,9 @@ export function bindRendererAuthorityForIpc(
     return directPayloadCommand
       ? invalidPayload
       : { ...args, [payloadKey]: invalidPayload };
+  }
+  if (cmd === "narrative_extraction_discard_unreadable_d4_proposal") {
+    return args;
   }
   let payloadForBinding = payload;
   if (typeof senderId === "number" && Number.isInteger(senderId)) {
@@ -2093,6 +2161,19 @@ export function bindRendererAuthorityForIpc(
     // Typed Foreshadow inverses (for example create -> delete) may allocate
     // their new journal inside Native. Reserve an opaque lineage id at the
     // main boundary so the strict route is complete before dispatch.
+    boundPayload.undoJournalId = randomUUID();
+  }
+  if (
+    cmd === "codex_mutate" &&
+    route === "history-replay" &&
+    (payload.origin === "undo" || payload.origin === "redo") &&
+    [
+      "phase.create",
+      "phase.update",
+      "phase.aggregate",
+      "phase.delete",
+    ].includes(String(payload.operation))
+  ) {
     boundPayload.undoJournalId = randomUUID();
   }
   if (cmd === "ai_tree_plan_apply" && payload.redo === true) {
@@ -2211,6 +2292,7 @@ export function registerIpcRouter(
 ): void {
   const legacyApprovalEnabled =
     agentApprovalWiring?.legacyApprovalEnabled === true;
+  if (backend && mastraTurnOwner) mastraOwners.set(backend, mastraTurnOwner);
   // 監視の登録が途中で投げた窓は、再読込を見落とし得るので、以後の承認も預からない。
   const unwatchableSenders = new WeakSet<object>();
   const agentLedgerSettle = legacyRunRecording.enabled
@@ -2253,6 +2335,23 @@ export function registerIpcRouter(
     profileEgress,
     owner: mastraTurnOwner,
   });
+  const connectionBackend =
+    backend && connectionTestBackend(backend, mastraAgentTurn.open);
+  // 会話の単発・逐次送信には同じ 1 往復の実行口を使う。
+  const chatRoundTrip = mastraTurnOwner?.singleShotRoundTrip;
+  const singleShotOf = (base: NapiBackendLike | null) =>
+    base && singleShotBackend(base, mastraAgentTurn.open, chatRoundTrip);
+  const streamShotOf = (base: NapiBackendLike | null) =>
+    base && streamShotBackend(base, mastraAgentTurn.open, chatRoundTrip);
+  const singleShotAgentControllers: SingleShotAgentControllers = new Map();
+  const singleShotAgentOf = (base: NapiBackendLike | null) =>
+    base &&
+    singleShotAgentBackend(
+      base,
+      mastraAgentTurn.open,
+      mastraTurnOwner?.singleShotRoundTrip,
+      singleShotAgentControllers,
+    );
   const relatedScenesReconciler = createRelatedScenesReconciler({
     reconcile: async (periodic) => {
       if (!backend?.relatedScenesReconcile)
@@ -2303,6 +2402,12 @@ export function registerIpcRouter(
           return {
             ok: false,
             error: "IPC_INVALID_REQUEST: command name must be a string",
+          };
+        }
+        if (cmd === "send_chat_message" && isConnectionTest(args)) {
+          return {
+            ok: false,
+            error: "AI_CONNECTION_TEST_MAIN_TRANSPORT_REQUIRED",
           };
         }
         // Background memory transport is Main-owned. The same Native transport
@@ -2357,6 +2462,22 @@ export function registerIpcRouter(
             ? extraShellHandlers(win)
             : extraShellHandlers;
         const rawArgs = isRecord(args) ? args : {};
+        if (cmd === "narrative_extraction_discard_unreadable_d4_proposal") {
+          const keys = Object.keys(rawArgs).sort();
+          if (
+            keys.join(",") !== "projectId,proposalId" ||
+            !isNonEmptyTrimmedString(rawArgs.projectId) ||
+            rawArgs.projectId.length > 512 ||
+            !isNonEmptyTrimmedString(rawArgs.proposalId) ||
+            rawArgs.proposalId.length > 512
+          ) {
+            return {
+              ok: false,
+              error:
+                "invalid args for narrative_extraction_discard_unreadable_d4_proposal",
+            };
+          }
+        }
         const callerIdentity = profileEgress?.issueCallerIdentity(
           event.sender.id,
         );
@@ -2379,16 +2500,25 @@ export function registerIpcRouter(
             profileEgress?.assertInvoke(cmd, { callerIdentity });
           },
         );
-        if (policy && (!(await policy) || !approvalOwnerIsCurrent())) {
-          // Revoke even if the policy read succeeded after its window or workspace ended.
+        // 本文提案は方針を再読込みしないが、発行元の回の生存は確認する。
+        const checkDelegatedTurn =
+          mastraTurnOwner &&
+          (cmd === "agent_propose_scene_body" ||
+            (cmd === "ai_tree_plan_apply" && policy !== undefined));
+        if (policy || checkDelegatedTurn) {
+          const token = isRecord(rawArgs.payload)
+            ? rawArgs.payload.agentAuthorityCapability
+            : undefined;
           if (
-            isRecord(rawArgs.payload) &&
-            typeof rawArgs.payload.agentAuthorityCapability === "string"
-          )
-            agentAuthorityCapabilities.delete(
-              rawArgs.payload.agentAuthorityCapability,
-            );
-          return { ok: false, error: "AGENT_TOOL_POLICY_DENIED" };
+            (policy && (!(await policy) || !approvalOwnerIsCurrent())) ||
+            (checkDelegatedTurn &&
+              typeof token === "string" &&
+              !delegatedTurnIsLive(token))
+          ) {
+            if (typeof token === "string")
+              agentAuthorityCapabilities.delete(token);
+            return { ok: false, error: "AGENT_TOOL_POLICY_DENIED" };
+          }
         }
         const ledger = agentLedgerSettle?.beginInvoke(
           cmd,
@@ -2613,7 +2743,24 @@ export function registerIpcRouter(
             // 台帳の有無や分岐によらず、Native の直前で確かめる。
             assertStillApproved();
             return await dispatchInvoke(cmd, args, {
-              backend: sceneWrite ? sceneWrite.wrap(backend) : backend,
+              backend:
+                cmd === "test_ai_connection"
+                  ? connectionBackend
+                  : cmd === "send_chat_message"
+                    ? singleShotOf(
+                        sceneWrite ? sceneWrite.wrap(backend) : backend,
+                      )
+                    : cmd === "send_chat_message_stream"
+                      ? streamShotOf(backend)
+                      : cmd === "send_inline_ai_stream" ||
+                          cmd === "send_agent_message" ||
+                          cmd === "abort_chat_stream"
+                        ? singleShotAgentOf(
+                            sceneWrite ? sceneWrite.wrap(backend) : backend,
+                          )
+                        : sceneWrite
+                          ? sceneWrite.wrap(backend)
+                          : backend,
               shell: {
                 ...buildShellCommandHandlers(win),
                 ...injectedHandlers,

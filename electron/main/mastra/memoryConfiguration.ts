@@ -71,12 +71,23 @@ function beforeObservation({ messages }: { messages: MastraDBMessage[] }) {
         ["tool-invocation", "tool-call", "tool-result"].includes(part.type),
       )
     ) {
-      return [message];
+      const parts = sourceParts.filter((part) => part.type !== "reasoning");
+      if (parts.length === sourceParts.length && !("reasoning" in content))
+        return [message];
+      if (
+        !content.content &&
+        !parts.some((part) => ["text", "file", "image"].includes(part.type))
+      )
+        return [];
+      const visible = { ...content };
+      delete visible.reasoning;
+      if (Array.isArray(content.parts)) visible.parts = parts;
+      return [{ ...message, content: visible }];
     }
     // Rebuild mixed messages from observer-visible parts. The SDK can also read
     // legacy content when parts is empty, or a tool's provider-specific output.
     const parts = sourceParts.filter((part) =>
-      ["text", "reasoning", "file", "image"].includes(part.type),
+      ["text", "file", "image"].includes(part.type),
     );
     if (!parts.length) return [];
     return [

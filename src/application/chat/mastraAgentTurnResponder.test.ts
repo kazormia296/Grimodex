@@ -13,6 +13,7 @@ const response = vi.hoisted(() => ({
     createUiOperationLimitHandler: vi.fn(),
   },
   toolExecutors: { executeTool: vi.fn() },
+  showFigureTool: vi.fn(),
 }));
 
 vi.mock("@/lib/mastraAgentTurn", () => ({
@@ -20,6 +21,9 @@ vi.mock("@/lib/mastraAgentTurn", () => ({
   answerMastraAgentTurnQuestion: response.answer,
 }));
 vi.mock("@/features/chat/agent/appHelpTools", () => response.help);
+vi.mock("@/features/chat/agent/chatFigureTools", () => ({
+  showFigureTool: response.showFigureTool,
+}));
 vi.mock("./chatAgentToolHandlers", () => response.chatAgent);
 vi.mock("@/features/chat/agent/toolExecutors", () => response.toolExecutors);
 vi.mock("@/features/commands/commandContext", () => ({
@@ -38,6 +42,7 @@ vi.mock("@/features/chat/agent/askUser", () => ({
 import type { MastraAgentTurnQuestionPayload } from "@/../electron/shared/mastraAgentTurnWire";
 import { useLayoutStore } from "@/features/layout/layoutStore";
 import { registerMastraAgentTurnResponder } from "./mastraAgentTurnResponder";
+import { createChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
 
 describe("registerMastraAgentTurnResponder", () => {
   let receive!: (payload: MastraAgentTurnQuestionPayload) => void;
@@ -58,6 +63,47 @@ describe("registerMastraAgentTurnResponder", () => {
     response.chatAgent.createUiOperationLimitHandler.mockReturnValue(
       () => null,
     );
+  });
+
+  it("図を回の作品・場面で解決し、書込みに渡さず結果と別の欄に返す", async () => {
+    const scope = { projectId: "work", currentSceneId: "scene" };
+    const args = { title: "図", nodes: [], edges: [] };
+    const figure = { ...args, version: 1, kind: "relation", note: null };
+    const content = { shown: true, fixes: [] };
+    response.showFigureTool.mockResolvedValue({
+      content,
+      figure,
+      summary: "shown",
+      tokensUsed: 1,
+    });
+    const unregister = await registerMastraAgentTurnResponder(
+      "turn-1",
+      vi.fn(),
+      {} as never,
+      scope,
+    );
+    receive({
+      turnId: "turn-1",
+      requestId: "req-1",
+      toolCallId: "f",
+      toolName: "show_figure",
+      args,
+      deadlineAt: Date.now() + 10000,
+    });
+    await vi.waitFor(() =>
+      expect(response.answer).toHaveBeenCalledWith({
+        requestId: "req-1",
+        result: expect.objectContaining({
+          content,
+          figure,
+          toolCallId: "f",
+          name: "show_figure",
+        }),
+      }),
+    );
+    expect(response.showFigureTool).toHaveBeenCalledWith(args, scope);
+    expect(response.toolExecutors.executeTool).not.toHaveBeenCalled();
+    unregister();
   });
 
   it("does not start an expired tool handler", async () => {
@@ -270,44 +316,19 @@ describe("registerMastraAgentTurnResponder", () => {
     unregister();
   });
 
-  it("clears an unanswered ask_user when the turn responder is unregistered", async () => {
-    const resolveQuestion: {
-      current: ((result: unknown) => void) | null;
-    } = { current: null };
-    const pendingUserQuestion: { current: unknown } = { current: null };
-    const runtime = {
-      register: vi.fn((resolve: (result: unknown) => void) => {
-        resolveQuestion.current = resolve;
-      }),
-      resolve: vi.fn(),
-      cancel: vi.fn((result: unknown) => resolveQuestion.current?.(result)),
+  it("解除時は応答していない質問だけを破棄し、ほかの待ちを残す", async () => {
+    const runtime = createChatUserQuestionRuntime();
+    const set = vi.fn();
+    const question = {
+      projectId: "project",
+      sceneId: "scene",
+      sessionId: "session-1",
+      toolCallId: "tool-1",
+      dismissNote: "Skipped",
+      spec: { questions: [] },
     };
-    const set = vi.fn((update: unknown) => {
-      if (typeof update === "function") {
-        pendingUserQuestion.current = (
-          update as (state: { pendingUserQuestion: unknown }) => {
-            pendingUserQuestion: unknown;
-          }
-        )({
-          pendingUserQuestion: pendingUserQuestion.current,
-        }).pendingUserQuestion;
-      } else if (
-        update !== null &&
-        typeof update === "object" &&
-        "pendingUserQuestion" in update
-      ) {
-        pendingUserQuestion.current = update.pendingUserQuestion;
-      }
-    });
-    response.chatAgent.createAskUserToolHandler.mockImplementation(
-      (context: { runtime: typeof runtime; set: typeof set }) =>
-        (_name: string, toolCallId: string) =>
-          new Promise((resolve) => {
-            context.runtime.register(resolve);
-            context.set({
-              pendingUserQuestion: { toolCallId },
-            });
-          }),
+    response.chatAgent.createAskUserToolHandler.mockReturnValue(
+      () => new Promise((resolve) => runtime.register(question, resolve, set)),
     );
     const unregister = await registerMastraAgentTurnResponder(
       "turn-1",
@@ -328,81 +349,15 @@ describe("registerMastraAgentTurnResponder", () => {
       args: { questions: [{ question: "Continue?", kind: "text" }] },
       deadlineAt: Date.now() + 30 * 60_000,
     });
-    await vi.waitFor(
-      () =>
-        expect(pendingUserQuestion.current).toEqual({ toolCallId: "tool-1" }),
-      { timeout: 10_000 },
-    );
-
+    await vi.waitFor(() => expect(set).toHaveBeenCalledOnce());
+    const other = vi.fn();
+    runtime.register({ ...question, toolCallId: "tool-2" }, other, set);
+    runtime.register({ ...question, sessionId: "session-2" }, other, set);
     unregister();
-    await vi.waitFor(() => expect(runtime.cancel).toHaveBeenCalledOnce(), {
-      timeout: 10_000,
-    });
-    expect(pendingUserQuestion.current).toBeNull();
+    const pending = set.mock.calls.at(-1)![0].pendingUserQuestionBySession;
+    expect(pending.get("session-1").toolCallId).toBe("tool-2");
+    expect(pending.get("session-2").toolCallId).toBe("tool-1");
+    expect(other).not.toHaveBeenCalled();
     expect(response.answer).not.toHaveBeenCalled();
-  });
-
-  it("does not cancel a different pending ask_user resolver on unregister", async () => {
-    const resolveQuestion: {
-      current: ((result: unknown) => void) | null;
-    } = { current: null };
-    const pendingUserQuestion: { current: unknown } = {
-      current: { toolCallId: "tool-2" },
-    };
-    const runtime = {
-      register: vi.fn((resolve: (result: unknown) => void) => {
-        resolveQuestion.current = resolve;
-      }),
-      resolve: vi.fn(),
-      cancel: vi.fn((result: unknown) => resolveQuestion.current?.(result)),
-    };
-    const set = vi.fn((update: unknown) => {
-      if (typeof update === "function") {
-        pendingUserQuestion.current =
-          (
-            update as (state: { pendingUserQuestion: unknown }) => {
-              pendingUserQuestion: unknown;
-            }
-          )({ pendingUserQuestion: pendingUserQuestion.current })
-            .pendingUserQuestion ?? pendingUserQuestion.current;
-      }
-    });
-    response.chatAgent.createAskUserToolHandler.mockImplementation(
-      (context: { runtime: typeof runtime; set: typeof set }) =>
-        (_name: string, toolCallId: string) =>
-          new Promise((resolve) => {
-            context.runtime.register(resolve);
-            context.set({ pendingUserQuestion: { toolCallId } });
-          }),
-    );
-    const unregister = await registerMastraAgentTurnResponder(
-      "turn-1",
-      () => {},
-      {
-        runtime,
-        set,
-        getSessionId: () => "session-1",
-        dismissNote: "Skipped",
-      } as never,
-    );
-
-    receive({
-      turnId: "turn-1",
-      requestId: "req-1",
-      toolCallId: "tool-1",
-      toolName: "ask_user",
-      args: { questions: [{ question: "Continue?", kind: "text" }] },
-      deadlineAt: Date.now() + 30 * 60_000,
-    });
-    await vi.waitFor(() => expect(runtime.register).toHaveBeenCalledOnce(), {
-      timeout: 10_000,
-    });
-    pendingUserQuestion.current = { toolCallId: "tool-2" };
-
-    unregister();
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(runtime.cancel).not.toHaveBeenCalled();
-    expect(pendingUserQuestion.current).toEqual({ toolCallId: "tool-2" });
   });
 });

@@ -1,3 +1,4 @@
+import { resolveResumeAnchor } from "../shared/agentRunResumeAnchor.js";
 import { parseAgentRunStartW0 } from "../shared/agentRunLifecycleWire.js";
 import {
   AGENT_RUN_LEDGER_MAX_BYTES,
@@ -6,6 +7,7 @@ import {
 import {
   AGENT_RUN_FIXED_TEXT_KEYS,
   FIXED_TEXT_MAX_BYTES,
+  isAgentRunReadRecord,
   isAgentRunResumeBatch,
   type AgentRunFixedTexts,
   type AgentRunResumeRequests,
@@ -97,8 +99,61 @@ export async function readBatchResumeStatus(
   return result.kind === "candidate";
 }
 
+/** 照合の起点。控えだけで決まらない時は会話の行を読む。決められなければ null。 */
+export async function readResumeAnchor(
+  reader: Pick<Reader, "read" | "context">,
+  backend: Pick<Backend, "dbExecute">,
+  request: { projectId: string; chatSessionId: string },
+  turn: Parameters<typeof resolveResumeAnchor>[0],
+) {
+  const anchor = resolveResumeAnchor(turn);
+  if (anchor) return anchor;
+  const result = await reader.read(() =>
+    backend.dbExecute(
+      "SELECT node_id, codex_anchor_id, snippet_anchor_id FROM chat_sessions WHERE id = ? AND project_id = ?",
+      [request.chatSessionId, request.projectId],
+      "all",
+      JSON.stringify(reader.context.callerIdentity),
+    ),
+  );
+  if (
+    !isAgentRunReadRecord(result) ||
+    !Array.isArray(result.rows) ||
+    result.rows.length !== 1
+  )
+    return null;
+  const row: unknown = result.rows[0];
+  if (!isAgentRunReadRecord(row)) return null;
+  return resolveResumeAnchor(turn, {
+    nodeId: row.node_id,
+    codexAnchorId: row.codex_anchor_id,
+    snippetAnchorId: row.snippet_anchor_id,
+  });
+}
+
+export function verifyBatchRecords(
+  runId: string,
+  state: Extract<
+    Awaited<ReturnType<typeof readInterruptedOrigin>>,
+    { checkpoint: unknown }
+  >,
+) {
+  const ledger = parseAgentRunLedger(state.ledger);
+  if (!ledger) return unavailable();
+  // 固定文の形だけでは出所が分からない。採用行があれば run とその call も digest に照合する。
+  const checkpoint = state.checkpoint as Checkpoint;
+  const calls = fixedCreateCallIds(checkpoint, ledger);
+  const plainDigest = sha256Hex(canonicalJson(checkpoint));
+  if (bindAdoptedCreateDigest(plainDigest, runId, calls) !== state.digest) {
+    if (calls.length && plainDigest === state.digest)
+      return stop("records_incomplete");
+    return unavailable();
+  }
+  return { kind: "verified" as const, checkpoint, ledger, calls };
+}
+
 function currentDeps(
-  reader: Pick<Reader, "read" | "check">,
+  reader: Pick<Reader, "read"> & { check: () => void },
   backend: Pick<Backend, "dbExecute">,
   identity: unknown,
 ): Parameters<typeof readResumeCurrent>[0] {
@@ -116,16 +171,40 @@ function currentDeps(
   };
 }
 
-async function readCurrent(
-  reader: Pick<Reader, "read" | "check">,
+export function currentReader(
+  reader: Reader,
   backend: Pick<Backend, "dbExecute">,
-  identity: unknown,
-  input: Parameters<typeof readResumeCurrent>[1],
+  check: () => void = reader.check,
+): Parameters<typeof assembleBatchResume>[0]["readCurrent"] {
+  return async (input) =>
+    (await import("./agentRunResumeNow.js")).readResumeCurrent(
+      currentDeps(
+        { read: reader.read, check },
+        backend,
+        reader.context.callerIdentity,
+      ),
+      input,
+    );
+}
+
+export function interactionStatesReader(
+  reader: Pick<Reader, "read">,
+  backend: Pick<Backend, "agentRunReadInteractions">,
+  request: Parameters<typeof readAgentRunInteractionStates>[1],
 ) {
-  return (await import("./agentRunResumeNow.js")).readResumeCurrent(
-    currentDeps(reader, backend, identity),
-    input,
-  );
+  return () =>
+    readAgentRunInteractionStates(
+      {
+        agentRunReadInteractions: async (scope) =>
+          JSON.stringify(
+            await reader.read(() => {
+              if (!backend.agentRunReadInteractions) return unavailable();
+              return backend.agentRunReadInteractions(scope);
+            }),
+          ),
+      },
+      request,
+    );
 }
 
 export async function recheckResumeSend(
@@ -236,18 +315,11 @@ async function readCandidate(
     limits: checkpoint.limits,
   });
   if (!w0) return unavailable();
-  const ledger = parseAgentRunLedger(state.ledger);
-  if (!ledger) return unavailable();
-
-  // 固定文の形だけでは出所が分からない。採用行があれば run とその call も digest に照合する。
-  const verifiedCheckpoint = checkpoint as Checkpoint;
-  const calls = fixedCreateCallIds(verifiedCheckpoint, ledger);
-  const plainDigest = sha256Hex(canonicalJson(checkpoint));
-  if (bindAdoptedCreateDigest(plainDigest, request.runId, calls) !== digest) {
-    if (calls.length && plainDigest === digest)
-      return stop("records_incomplete");
-    return unavailable();
-  }
+  const verified = verifyBatchRecords(request.runId, state);
+  if (verified.kind === "stop") return verified;
+  const { checkpoint: verifiedCheckpoint, ledger, calls } = verified;
+  const anchor = await readResumeAnchor(reader, backend, request, w0.turn);
+  if (!anchor) return unavailable();
   let interactionStateOf:
     | Awaited<ReturnType<typeof readAgentRunInteractionStates>>
     | undefined;
@@ -257,25 +329,18 @@ async function readCandidate(
     await import("./agentRunResumeAssemble.js");
   const assembled = await assemble(
     {
-      readCurrent: (input) =>
-        readCurrent(reader, backend, reader.context.callerIdentity, input),
+      readCurrent: currentReader(reader, backend),
       readInteractionStates: async () =>
-        (interactionStateOf = await readAgentRunInteractionStates(
-          {
-            agentRunReadInteractions: async (scope) =>
-              JSON.stringify(
-                await reader.read(() => {
-                  if (!backend.agentRunReadInteractions) return unavailable();
-                  return backend.agentRunReadInteractions(scope);
-                }),
-              ),
-          },
+        (interactionStateOf = await interactionStatesReader(
+          reader,
+          backend,
           request,
-        )),
+        )()),
     },
     {
       projectId: request.projectId,
       checkpoint: verifiedCheckpoint,
+      anchor,
       adoptedCreateIds: new Set(calls),
       ledger,
       fixedTexts: toBatchFixedTexts(texts),

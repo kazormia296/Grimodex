@@ -219,6 +219,78 @@ describe("update/delete", () => {
   });
 
   it.each([
+    ["title", "string"],
+    ["note", "string"],
+    ["kind", "string"],
+    ["primaryCodexId", "string"],
+    ["locationCodexId", "string"],
+    ["endTime", "number"],
+    ["startMinute", "number"],
+    ["endMinute", "number"],
+    ["startGranularity", "string"],
+    ["endGranularity", "string"],
+    ["precision", "string"],
+    ["revealSceneId", "string"],
+  ])(
+    "update_event は %s が null なら他の変更も書かない",
+    async (field, type) => {
+      const result = await updateEventTool(
+        {
+          eventId: "e1",
+          [field]: null,
+          [field === "title" ? "note" : "title"]: "変更",
+        },
+        "event-update-request",
+      );
+      expect(result.error).toBe(
+        `invalid args \`${field}\` for command \`agent_event_update\`: expected a ${type}`,
+      );
+      expect(m.agentUpdateEvent).not.toHaveBeenCalled();
+    },
+  );
+
+  it("update_event は null だけの更新でも入力順によらず最初の欄を返す", async () => {
+    const result = await updateEventTool(
+      { eventId: "e1", locationCodexId: null, primaryCodexId: null },
+      "event-update-request",
+    );
+    expect(result.error).toBe(
+      "invalid args `primaryCodexId` for command `agent_event_update`: expected a string",
+    );
+    expect(m.agentUpdateEvent).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [{ primaryCodexId: "", locationCodexId: "" }, "", ""],
+    [{}, undefined, undefined],
+    [{ primaryCodexId: "c1", locationCodexId: "l1" }, "c1", "l1"],
+  ])(
+    "update_event は視点人物と場所の消去と未指定を区別する: %j",
+    async (refs, primaryCodexId, locationCodexId) => {
+      await updateEventTool({ eventId: "e1", ...refs }, "event-update-request");
+      expect(m.agentUpdateEvent.mock.calls[0]?.[0]).toMatchObject({
+        primaryCodexId,
+        locationCodexId,
+      });
+    },
+  );
+
+  it("update_event は作者の視点人物の解除を拒まれたら権限エラーを返す", async () => {
+    const denial =
+      "NEX_FIELD_AUTHORITY_DENIED: event update touches a human-owned field";
+    m.agentUpdateEvent.mockRejectedValueOnce(new Error(denial));
+    const result = await updateEventTool(
+      { eventId: "e1", primaryCodexId: "" },
+      "event-update-request",
+    );
+    expect(m.agentUpdateEvent).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ eventId: "e1", primaryCodexId: "" }),
+      { requestId: "event-update-request" },
+    );
+    expect(result.error).toBe(denial);
+  });
+
+  it.each([
     [{ eventId: "e1", startTime: null }, CHRONICLE_EVENT_DATE_REQUIRED],
     [
       { eventId: "e1", startGranularity: "none" },

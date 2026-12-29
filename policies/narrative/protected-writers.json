@@ -115,6 +115,14 @@
     "enforcement": "active"
   },
   {
+    "aggregate": "narrative-authority",
+    "table": "narrative_author_orders",
+    "protection": "table",
+    "versionColumn": "row_version",
+    "writer": "narrative.authority",
+    "enforcement": "active"
+  },
+  {
     "aggregate": "chronicle-event",
     "table": "events",
     "protection": "table",
@@ -478,6 +486,20 @@
     "table": "narrative_extraction_attempts",
     "protection": "table",
     "writer": "narrative.extraction-attempt",
+    "enforcement": "active"
+  },
+  {
+    "aggregate": "narrative-codex-context-text",
+    "table": "narrative_codex_context_texts",
+    "protection": "table",
+    "writer": "narrative.codex-context-text",
+    "enforcement": "active"
+  },
+  {
+    "aggregate": "narrative-codex-context-clear-mark",
+    "table": "narrative_codex_context_clear_marks",
+    "protection": "table",
+    "writer": "narrative.codex-context-clear-mark",
     "enforcement": "active"
   },
   {

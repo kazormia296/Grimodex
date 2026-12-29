@@ -164,7 +164,7 @@ export const UNREADABLE_DOC: JSONContent = doc(
 );
 
 export function centralSchema() {
-  return getSchema(getEditorExtensions());
+  return getSchema(getEditorExtensions({ scene: false }));
 }
 
 /** 中央の schema で正規化する。schema に合わない本文は例外になる。 */

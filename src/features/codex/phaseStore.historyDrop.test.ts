@@ -36,6 +36,8 @@ vi.mock("@/features/editor/stickies/ownerStickyMemory", () => ({
 
 vi.mock("./phaseApi", async () => {
   const { PhaseVersionConflictError } = await import("./phaseOcc");
+  const { attachNativeMutationMetadata } =
+    await import("@/lib/nativeMutationMetadata");
   const check = (base: number | undefined) => {
     if (base !== db.phase.version) {
       throw new PhaseVersionConflictError("phase-1");
@@ -55,12 +57,26 @@ vi.mock("./phaseApi", async () => {
       return read;
     }),
     listDetailOverridesByPhaseIds: vi.fn(async () => overrides()),
-    createPhase: vi.fn(async () => ({ ...db.phase })),
+    createPhase: vi.fn(async () =>
+      attachNativeMutationMetadata(
+        { ...db.phase },
+        {
+          maintenanceTransactionId: "phase-create",
+        },
+      ),
+    ),
     deletePhase: vi.fn(
       async (_id: string, opts: { expectedVersion?: number }) => {
         check(opts.expectedVersion);
         db.deleted = true;
         return true;
+      },
+    ),
+    deletePhaseWithReceipt: vi.fn(
+      async (_id: string, opts: { expectedVersion?: number }) => {
+        check(opts.expectedVersion);
+        db.deleted = true;
+        return { deleted: true, maintenanceTransactionId: "phase-delete" };
       },
     ),
     updatePhase: vi.fn(
@@ -71,7 +87,12 @@ vi.mock("./phaseApi", async () => {
       ) => {
         check(opts.baseVersion);
         db.phase = { ...db.phase, ...patch, version: db.phase.version + 1 };
-        return { ...db.phase };
+        return attachNativeMutationMetadata(
+          { ...db.phase },
+          {
+            maintenanceTransactionId: "phase-update",
+          },
+        );
       },
     ),
     patchPhaseAggregate: vi.fn(
@@ -84,7 +105,10 @@ vi.mock("./phaseApi", async () => {
           input.detailOverrides.map((o) => [o.definitionId, o.value]),
         );
         db.phase = { ...db.phase, version: db.phase.version + 1 };
-        return { phase: { ...db.phase }, overrides: overrides() };
+        return attachNativeMutationMetadata(
+          { phase: { ...db.phase }, overrides: overrides() },
+          { maintenanceTransactionId: "phase-fields" },
+        );
       },
     ),
   };

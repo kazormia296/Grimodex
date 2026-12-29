@@ -1,5 +1,6 @@
 import { Scissors } from "lucide-react";
-import { memo } from "react";
+import { memo, useMemo } from "react";
+import { exportPlainText } from "@/features/export/exportPlainText";
 import type { NodeProps } from "@xyflow/react";
 import { FloatingHandle } from "./FloatingHandle";
 import { NodeBranchToolbar } from "./NodeBranchToolbar";
@@ -17,7 +18,8 @@ export const SnippetNode = memo(function SnippetNode({
   isConnectable,
 }: NodeProps) {
   const d = data as SnippetNodeData;
-  const label = d.title?.trim() || d.content.trim().slice(0, 40);
+  const text = useMemo(() => exportPlainText(d.content), [d.content]);
+  const label = d.title?.trim() || text.trim().slice(0, 40);
 
   return (
     <div style={{ position: "relative" }}>
@@ -52,10 +54,10 @@ export const SnippetNode = memo(function SnippetNode({
             whiteSpace: "nowrap",
             flex: 1,
           }}
-          title={d.title ?? d.content}
+          title={d.title ?? text}
         >
           {label}
-          {!d.title && d.content.trim().length > 40 ? "…" : ""}
+          {!d.title && text.trim().length > 40 ? "…" : ""}
         </span>
       </div>
     </div>

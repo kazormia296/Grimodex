@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { parseAgentApprovalGetRequest } from "../shared/agentApprovalChannel.js";
 import { AGENT_APPROVAL_CARD_MAX_CHARS } from "./agentApprovalCard.js";
+import { buildAgentApprovalCard } from "./agentApprovalCardDispatch.js";
 import {
   buildAgentApprovalEventUpdateCard,
   type AgentApprovalEventCardFacts,
@@ -25,6 +27,10 @@ function change(
   return Object.freeze({ path, before, after, derived });
 }
 
+function touched(...paths: string[]) {
+  return Object.freeze(paths.map((path) => Object.freeze({ eventId, path })));
+}
+
 function preview(
   fields: readonly unknown[] = [change("/title", "Departure", "Arrival")],
   overrides: Readonly<Record<string, unknown>> = {},
@@ -33,7 +39,7 @@ function preview(
     status: "preview",
     classification: "allow",
     approvalFields: Object.freeze([]),
-    touchedFields: Object.freeze([Object.freeze({ eventId, path: "/title" })]),
+    touchedFields: touched("/title"),
     eventVersion: 7,
     eventFingerprint: "cafe",
     eventTitle,
@@ -64,7 +70,7 @@ function refs(id: string, label: string | null) {
 
 describe("buildAgentApprovalEventUpdateCard", () => {
   it("preserves planned order and converts all 13 fields from frozen input", () => {
-    const input = preview([
+    const fields = [
       change("/endTime", 10, 11),
       change("/title", "Departure", " Arrival "),
       change("/note", null, ""),
@@ -78,7 +84,10 @@ describe("buildAgentApprovalEventUpdateCard", () => {
       change("/primaryCodexId", "missing", "codex"),
       change("/locationCodexId", "", null),
       change("/revealSceneId", "old-scene", "scene"),
-    ]);
+    ];
+    const input = preview(fields, {
+      touchedFields: touched(...fields.map(({ path }) => path)),
+    });
     const facts: AgentApprovalEventCardFacts = Object.freeze({
       eventId,
       preview: input,
@@ -95,32 +104,61 @@ describe("buildAgentApprovalEventUpdateCard", () => {
         toolName: "update_event",
         target: { id: eventId, label: eventTitle },
         fields: [
-          { field: "endTime", before: number(10), after: number(11) },
+          {
+            field: "endTime",
+            owner: "ai",
+            before: number(10),
+            after: number(11),
+          },
           {
             field: "title",
+            owner: "ai",
             before: text("Departure"),
             after: text(" Arrival "),
           },
-          { field: "note", before: null, after: text("") },
-          { field: "kind", before: text("event"), after: text("period") },
-          { field: "precision", before: text("day"), after: null },
+          { field: "note", owner: "ai", before: null, after: text("") },
+          {
+            field: "kind",
+            owner: "ai",
+            before: text("event"),
+            after: text("period"),
+          },
+          { field: "precision", owner: "ai", before: text("day"), after: null },
           {
             field: "startGranularity",
+            owner: "ai",
             before: text("day"),
             after: text("hour"),
           },
-          { field: "endGranularity", before: null, after: text("hour") },
-          { field: "startTime", before: null, after: number(-10) },
-          { field: "startMinute", before: number(15), after: null },
-          { field: "endMinute", before: number(0), after: number(45) },
+          {
+            field: "endGranularity",
+            owner: "ai",
+            before: null,
+            after: text("hour"),
+          },
+          { field: "startTime", owner: "ai", before: null, after: number(-10) },
+          {
+            field: "startMinute",
+            owner: "ai",
+            before: number(15),
+            after: null,
+          },
+          {
+            field: "endMinute",
+            owner: "ai",
+            before: number(0),
+            after: number(45),
+          },
           {
             field: "primaryCodexId",
+            owner: "ai",
             before: refs("missing", null),
             after: refs("codex", "人物"),
           },
-          { field: "locationCodexId", before: null, after: null },
+          { field: "locationCodexId", owner: "ai", before: null, after: null },
           {
             field: "revealSceneId",
+            owner: "ai",
             before: refs("old-scene", null),
             after: refs("scene", "場面"),
           },
@@ -130,6 +168,145 @@ describe("buildAgentApprovalEventUpdateCard", () => {
     expect(buildAgentApprovalEventUpdateCard(facts)).toEqual(result);
     expect(JSON.stringify(input)).toBe(original);
     expect([...refLabels]).toEqual(originalLabels);
+  });
+
+  it("does not accept an owner from the renderer's card request", () => {
+    const request = { projectId: "project", interactionId: "interaction" };
+    expect(parseAgentApprovalGetRequest(request)).toEqual(request);
+    expect(
+      parseAgentApprovalGetRequest({ ...request, owner: "ai" }),
+    ).toBeNull();
+  });
+
+  it("uses Main's approval paths even if input supplies the opposite owners", () => {
+    const input = {
+      eventId,
+      owner: "ai",
+      approvalFields: [{ eventId, path: "/note" }],
+      fields: [
+        { field: "title", owner: "ai" },
+        { field: "note", owner: "protected" },
+      ],
+    };
+    const eventPreview = preview(
+      [
+        { ...change("/title", "Departure", "Arrival"), owner: "ai" },
+        { ...change("/note", null, "A note"), owner: "protected" },
+      ],
+      {
+        classification: "needs-approval",
+        approvalFields: [{ eventId, path: "/title" }],
+        touchedFields: touched("/title", "/note"),
+      },
+    );
+    expect(
+      buildAgentApprovalCard("update_event", input, {
+        eventPreview,
+        refLabels,
+      }),
+    ).toMatchObject({
+      kind: "card",
+      card: {
+        fields: [
+          { field: "title", owner: "protected" },
+          { field: "note", owner: "ai" },
+        ],
+      },
+    });
+  });
+
+  describe.each(["approvalFields", "touchedFields"])("%s", (list) => {
+    it.each([
+      [undefined],
+      ["fields"],
+      [[null]],
+      [[{ eventId }]],
+      [[Object.defineProperty({ eventId }, "path", { get: () => "/title" })]],
+      [[{ eventId, path: "/unknown" }]],
+      [
+        [
+          { eventId, path: "/title" },
+          { eventId, path: 1 },
+        ],
+      ],
+    ])(
+      "protects all fields when paths are missing or unreadable (case %#)",
+      (invalid) => {
+        const fields = [change("/title", "a", "b"), change("/note", null, "c")];
+        const input = preview(fields, {
+          touchedFields: touched("/title", "/note"),
+          [list]: invalid,
+        });
+        expect(build(input)).toMatchObject({
+          kind: "card",
+          card: {
+            fields: [
+              { field: "title", owner: "protected" },
+              { field: "note", owner: "protected" },
+            ],
+          },
+        });
+      },
+    );
+  });
+
+  it("protects even unlisted fields when approval is needed but touched fields are missing", () => {
+    const input = preview(
+      [change("/title", "a", "b"), change("/note", null, "c")],
+      {
+        classification: "needs-approval",
+        approvalFields: [{ eventId, path: "/title" }],
+        touchedFields: undefined,
+      },
+    );
+    expect(build(input)).toMatchObject({
+      kind: "card",
+      card: {
+        fields: [
+          { field: "title", owner: "protected" },
+          { field: "note", owner: "protected" },
+        ],
+      },
+    });
+  });
+
+  it("protects date repairs outside the touched fields even with no approval paths", () => {
+    const input = preview(
+      [
+        change("/title", "Departure", "Arrival"),
+        change("/precision", "unknown", "exact", true),
+        change("/dateOrigin", "app-provisional", null, true),
+      ],
+      { touchedFields: touched("/title") },
+    );
+    expect(build(input)).toMatchObject({
+      kind: "card",
+      card: {
+        fields: [
+          { field: "title", owner: "ai" },
+          { field: "precision", owner: "protected" },
+          { field: "dateOrigin", owner: "protected" },
+        ],
+      },
+    });
+  });
+
+  it("shows the provisional date origin as a planned field", () => {
+    expect(
+      build(preview([change("/dateOrigin", "app-provisional", null)])),
+    ).toMatchObject({
+      kind: "card",
+      card: {
+        fields: [
+          {
+            field: "dateOrigin",
+            owner: "protected",
+            before: text("app-provisional"),
+            after: null,
+          },
+        ],
+      },
+    });
   });
 
   it("keeps a null target title and accepts field lists without an event ID", () => {
@@ -185,6 +362,7 @@ describe("buildAgentApprovalEventUpdateCard", () => {
           ],
           {
             classification: "needs-approval",
+            touchedFields: touched("/note", "/title", "/revealSceneId"),
             approvalFields: [
               { eventId, path: "/title" },
               { eventId, path: "/revealSceneId" },
@@ -196,10 +374,16 @@ describe("buildAgentApprovalEventUpdateCard", () => {
       kind: "card",
       card: {
         fields: [
-          { field: "note", before: null, after: text("A note") },
-          { field: "title", before: text("Departure"), after: text("Arrival") },
+          { field: "note", owner: "ai", before: null, after: text("A note") },
+          {
+            field: "title",
+            owner: "protected",
+            before: text("Departure"),
+            after: text("Arrival"),
+          },
           {
             field: "revealSceneId",
+            owner: "protected",
             before: null,
             after: refs("scene", "場面"),
           },
@@ -280,6 +464,11 @@ describe("buildAgentApprovalEventUpdateCard", () => {
       ).toEqual(unsupported);
     },
   );
+
+  it("still refuses a mismatched event ID before an unreadable entry", () => {
+    const touchedFields = [{ eventId: "other", path: "/title" }, null];
+    expect(build(preview(undefined, { touchedFields }))).toEqual(unsupported);
+  });
 
   it.each([[null], ["fields"], [[]], [{}]])(
     "refuses malformed plannedState %j",
