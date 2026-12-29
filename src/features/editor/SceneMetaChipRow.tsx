@@ -25,6 +25,7 @@ import { formatSceneDateLabel } from "@/features/editor/sceneMeta/sceneDateLabel
 import {
   CHARACTER_DOT_COLOR,
   LOCATION_DOT_COLOR,
+  sceneRefPickerHandler,
 } from "@/features/editor/sceneMeta/ScenePropertyGrid";
 
 const FALLBACK_CALENDAR: ChronicleCalendar = {
@@ -268,9 +269,9 @@ export function SceneMetaChipRow({ groupIndex }: { groupIndex?: 0 | 1 } = {}) {
         searchPlaceholder={t("editor.sceneDetail.searchCharacter")}
         entries={characters}
         value={node.povCharacterId ?? null}
-        onSelect={(id) =>
-          useTreeStore.getState().updatePovCharacter(sceneId, id)
-        }
+        onSelect={sceneRefPickerHandler(t, (id) =>
+          useTreeStore.getState().updatePovCharacter(sceneId, id),
+        )}
         dotColor={CHARACTER_DOT_COLOR}
       />
       <CodexRefPickerPopover
@@ -281,7 +282,9 @@ export function SceneMetaChipRow({ groupIndex }: { groupIndex?: 0 | 1 } = {}) {
         searchPlaceholder={t("editor.sceneDetail.searchLocation")}
         entries={locations}
         value={node.locationId ?? null}
-        onSelect={(id) => useTreeStore.getState().updateLocation(sceneId, id)}
+        onSelect={sceneRefPickerHandler(t, (id) =>
+          useTreeStore.getState().updateLocation(sceneId, id),
+        )}
         dotColor={LOCATION_DOT_COLOR}
       />
       <SceneDatePopover
