@@ -5011,13 +5011,15 @@ export async function createBrowserMock(
       );
     }
     const expected =
-      origin === "redo" ||
-      p.operation === "phase.update" ||
-      p.operation === "phase.aggregate"
-        ? "phase.update"
-        : p.operation === "phase.create"
-          ? "phase.delete"
-          : "phase.create";
+      origin === "redo"
+        ? p.operation === "phase.aggregate"
+          ? "phase.update"
+          : p.operation
+        : p.operation === "phase.update" || p.operation === "phase.aggregate"
+          ? "phase.update"
+          : p.operation === "phase.create"
+            ? "phase.delete"
+            : "phase.create";
     if (forward.entity_type !== "phase" || forward.op_type !== expected) {
       throw new Error(
         "typed inverse Change Feed lineage does not match the forward phase operation",
