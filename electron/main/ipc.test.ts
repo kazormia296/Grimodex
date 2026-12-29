@@ -12440,12 +12440,18 @@ describe("Mastra の委譲（Stop の確認）", () => {
     "propose_scene_body の委譲は有効な turn だけで書き込む（Stop: %s）",
     async (stop) => {
       const h = delegatedFixture(body);
+      const send = vi.spyOn(h.backend, "sendAgentMessage");
       const writer = vi.fn(async () => "{}");
       h.backend.agentProposeSceneBody = writer;
       const started = h.run();
       try {
+        const question = await h.question;
+        expect(question.args).toEqual(body.input);
+        expect(send.mock.calls[0]?.[0]).toMatchObject({
+          auditContext: { pathId: "chat_agent_main" },
+        });
         const payload = {
-          ...delegatedAuthority(await h.question),
+          ...delegatedAuthority(question),
           ...bodyFields,
         };
         if (stop) expect(h.stop()).toBe(true);
@@ -12455,6 +12461,15 @@ describe("Mastra の委譲（Stop の確認）", () => {
           { payload },
         );
         expect(writer).toHaveBeenCalledTimes(stop ? 0 : 1);
+        if (!stop) {
+          expect(writer).toHaveBeenCalledWith(
+            expect.objectContaining({
+              ...bodyFields,
+              authorityRoute: "interactive-agent-command",
+              stagingId: expect.any(String),
+            }),
+          );
+        }
         expect(response).toMatchObject(
           stop
             ? { ok: false, error: "AGENT_TOOL_POLICY_DENIED" }
