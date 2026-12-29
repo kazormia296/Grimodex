@@ -1,9 +1,10 @@
 use anyhow::Context;
 use grimodex_core::workspace_schema::{
-    codex_fts_has_entry_id, has_current_schema_checkpoint_invariants, has_v53_common_invariants,
+    codex_fts_has_entry_id, has_author_reveal_scene_column,
+    has_current_schema_checkpoint_invariants, has_v53_common_invariants,
     has_v54_schema_checkpoint_invariants, has_v55_codex_fts, has_v55_schema_checkpoint_invariants,
-    has_author_reveal_scene_column, has_v56_checkpoint_invariants_without_author_column,
-    has_v57_checkpoint_invariants, CODEX_FTS_DIRTY_TRIGGERS, LEGACY_CODEX_FTS_TRIGGERS,
+    has_v56_checkpoint_invariants_without_author_column, has_v57_checkpoint_invariants,
+    has_v58_checkpoint_invariants, CODEX_FTS_DIRTY_TRIGGERS, LEGACY_CODEX_FTS_TRIGGERS,
     STRUCTURE_HEALTH_V54_DDL,
 };
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
@@ -605,15 +606,21 @@ impl Database {
             && has_context_mode()?
             && has_v56_checkpoint_invariants_without_author_column(&conn)?)
             || (current == 57 && has_context_mode()? && has_v57_checkpoint_invariants(&conn)?)
+            || (current == 58
+                && has_context_mode()?
+                && has_v56_checkpoint_invariants_without_author_column(&conn)?
+                && (!has_author_reveal_scene_column(&conn)?
+                    || has_v58_checkpoint_invariants(&conn)?))
             || (current == 55 && has_v55_schema_checkpoint_invariants(&conn)?)
             || (current == 54 && has_v54_schema_checkpoint_invariants(&conn)?)
             || (current == 53 && has_v53_common_invariants(&conn)?)
             || (current == SCHEMA_VERSION
                 && has_context_mode()?
                 && has_v56_checkpoint_invariants_without_author_column(&conn)?
-                && !has_author_reveal_scene_column(&conn)?)
+                && (!has_author_reveal_scene_column(&conn)?
+                    || !grimodex_core::workspace_schema::has_trash_link_storage(&conn)?))
         {
-            // v56 で作者の開示場面の列だけが欠けた場合も、既存行を変える旧移行を通さない。
+            // 作者の開示場面とゴミ箱の表は既存の行を保つ差分移行で追加する。
             let upgrade = conn.savepoint()?;
             Self::finish_schema_upgrade(&upgrade)?;
             upgrade.commit()?;
@@ -5135,6 +5142,9 @@ impl Database {
             "author_reveal_scene_id",
             "TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL",
         )?;
+        for (_, ddl) in grimodex_core::workspace_schema::TRASH_LINK_TABLES {
+            conn.execute_batch(ddl)?;
+        }
         // Install the per-table clock triggers after all schema additions.
         crate::write_clock::install_write_clock_in_tx(conn)?;
         anyhow::ensure!(
@@ -11185,6 +11195,7 @@ mod tests {
 
     mod author_orders;
     mod codex_context;
+    mod trash_links;
 
     fn sqlite_schema_objects(conn: &Connection) -> anyhow::Result<Vec<(String, String)>> {
         let mut stmt =
@@ -11633,14 +11644,16 @@ mod tests {
                                 trigger_name: "grimodex_clock_codex_state_changes_au",
                                 ..
                             },
-                        )
-                        | (
+                        ) => Authorization::Deny,
+                        (
                             Failure::Stamp,
                             AuthAction::Pragma {
                                 pragma_name: "user_version",
-                                pragma_value: Some("58"),
+                                pragma_value: Some(value),
                             },
-                        ) => Authorization::Deny,
+                        ) if value == grimodex_core::SCHEMA_VERSION.to_string() => {
+                            Authorization::Deny
+                        }
                         _ => Authorization::Allow,
                     }
                 }))?;
