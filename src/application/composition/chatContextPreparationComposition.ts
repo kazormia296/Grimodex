@@ -1,5 +1,10 @@
 import { CHAT_FIGURES_OPEN } from "@/../electron/shared/chatFigureAvailability";
-import { canShowFigure } from "@/../electron/shared/chatFigureTool";
+import {
+  canShowFigure,
+  chatToolAllowed,
+} from "@/../electron/shared/chatFigureTool";
+import { CHAT_PAGES_OPEN } from "@/../electron/shared/chatPageAvailability";
+import { SHOW_PAGE } from "@/../electron/shared/chatPageTool";
 import { getProjectRevision } from "@/application/project/currentProjectAuthority";
 import { getSessionMutationTail } from "@/application/chat/chatSessionAuthority";
 import { estimateContextWindowUsage } from "@/application/chat/chatTurnPayload";
@@ -1676,7 +1681,7 @@ function capturePreparationSnapshot(
             kind: "non-scene",
             captured: captureNonSceneContext(input),
           };
-  if (CHAT_FIGURES_OPEN && input.privacy === "private") {
+  if ((CHAT_FIGURES_OPEN || CHAT_PAGES_OPEN) && input.privacy === "private") {
     const revision = getProjectRevision();
     const session = getSessionMutationTail();
     captured.figureSourceCurrent = () =>
@@ -1691,6 +1696,7 @@ function snapshotInput(
   return {
     privacy: input.privacy,
     showFigureAvailable: input.showFigureAvailable,
+    showPageAvailable: input.showPageAvailable,
     projectId: input.projectId,
     effectiveSceneId: input.effectiveSceneId,
     activeSceneId: input.activeSceneId,
@@ -1950,20 +1956,32 @@ export const chatContextPreparationComposition: ChatContextPreparationPort = {
   prepare(input, snapshot) {
     const captured = resolveCapturedSnapshot(input, snapshot);
     if (
-      CHAT_FIGURES_OPEN &&
+      (CHAT_FIGURES_OPEN || CHAT_PAGES_OPEN) &&
       input.purpose === "send" &&
       input.privacy === "private" &&
       input.mode === "agent" &&
       input.agentToolsAvailable &&
       input.sessionId &&
       (!snapshot || captured.input.figureHistory) &&
-      canShowFigure(input.route?.provider, input.route?.toolProtocol)
+      (canShowFigure(input.route?.provider, input.route?.toolProtocol) ||
+        pageAvailable(input, captured.input))
     )
       return prepareWithFigure(input, captured);
     return prepareBase(input, captured);
   },
   isAuthorityCurrent,
 };
+
+function pageAvailable(
+  input: ChatContextPreparationInput,
+  snapshot: ChatContextPreparationSnapshotInput,
+) {
+  return (
+    CHAT_PAGES_OPEN &&
+    snapshot.showPageAvailable === true &&
+    chatToolAllowed(SHOW_PAGE, input.route?.provider, input.route?.toolProtocol)
+  );
+}
 
 async function prepareWithFigure(
   input: ChatContextPreparationInput,
@@ -1979,6 +1997,10 @@ async function prepareWithFigure(
       input,
       captured.input.figureHistory,
       current,
+      pageAvailable(input, captured.input),
+      CHAT_FIGURES_OPEN &&
+        (!captured.input.showPageAvailable ||
+          !!captured.input.showFigureAvailable),
     );
     if (figure) {
       const block = relationPathBlock(figure.summary);
@@ -2002,14 +2024,13 @@ async function prepareWithFigure(
     return prepareBase(input, captured);
   }
   try {
-    const candidate = attachment.canInsert()
-      ? insertRelationPathBlock(
-          prepared,
-          attachment.block,
-          attachment.tokens,
-          attachment.lang,
-        )
-      : prepared;
+    if (!(await attachment.canInsert())) return prepareBase(input, captured);
+    const candidate = insertRelationPathBlock(
+      prepared,
+      attachment.block,
+      attachment.tokens,
+      attachment.lang,
+    );
     if (figureFits(candidate, input, !!captured.input.figureHistory))
       return candidate;
   } catch {
@@ -2085,13 +2106,19 @@ function prepareCaptured(
       ? trackInjection()
       : undefined;
   const render = exposure?.renderPrompt ?? buildSystemPrompt;
-  const renderPrompt: typeof buildSystemPrompt =
+  const figure =
     CHAT_FIGURES_OPEN &&
     captured.input.showFigureAvailable &&
-    input.purpose === "send" &&
-    input.agentToolsAvailable &&
-    canShowFigure(input.route?.provider, input.route?.toolProtocol)
-      ? (args) => render({ ...args, showFigureAvailable: true })
+    canShowFigure(input.route?.provider, input.route?.toolProtocol);
+  const page = pageAvailable(input, captured.input);
+  const renderPrompt: typeof buildSystemPrompt =
+    (figure || page) && input.purpose === "send" && input.agentToolsAvailable
+      ? (args) =>
+          render({
+            ...args,
+            showFigureAvailable: !!figure,
+            showPageAvailable: !!page,
+          })
       : render;
   const prepared =
     captured.kind === "scene"

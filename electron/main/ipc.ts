@@ -131,6 +131,7 @@ import type {
   MastraTurnOwner,
   MastraTurnSwitchLease,
 } from "./mastraTurnOwner.js";
+import { defaultEventCreatePrecision } from "../shared/chronicleEventDate.js";
 import {
   PROFILE_ACTIVATION_REQUEST_COMMAND,
   PROFILE_EGRESS_STATUS_COMMAND,
@@ -931,7 +932,13 @@ function agentMutationProjectionMatches(
   ) {
     return false;
   }
-  const defaults = AGENT_TOOL_INPUT_DEFAULTS[toolName];
+  const defaults =
+    toolName === "create_event"
+      ? {
+          ...AGENT_TOOL_INPUT_DEFAULTS[toolName],
+          precision: defaultEventCreatePrecision(modelInput),
+        }
+      : AGENT_TOOL_INPUT_DEFAULTS[toolName];
   for (const field of spec.fields) {
     const expected = readAgentProjectionField(
       spec,

@@ -218,6 +218,7 @@ describe("createAuthorStopToolRecords（作者停止の道具の記録）", () =
         "apply_layout_preset",
         "propose_setting_change",
         "show_figure",
+        "show_page",
       ]),
     );
   });
@@ -228,6 +229,7 @@ describe("createAuthorStopToolRecords（作者停止の道具の記録）", () =
     "apply_layout_preset",
     "propose_setting_change",
     "show_figure",
+    "show_page",
   ])(
     "%s の成功は新しい行の列からだけ外し、失敗と通常の列は変えない",
     (name) => {

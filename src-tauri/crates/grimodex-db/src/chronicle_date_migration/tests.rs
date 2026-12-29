@@ -25,6 +25,25 @@ fn day(conn: &Connection, id: &str) -> Result<i64> {
 }
 
 #[test]
+fn forward_repairs_skip_only_fully_undated_rows_without_an_origin() -> Result<()> {
+    let db = crate::test_support::current_schema_memory()?;
+    let conn = db.lock()?;
+    conn.execute_batch(
+        "INSERT INTO projects(id) VALUES ('p');
+         INSERT INTO events(id, project_id, precision, date_origin) VALUES
+             ('old', 'p', 'exact', NULL), ('new', 'p', 'unknown', NULL),
+             ('marked', 'p', 'unknown', 'app-provisional');
+         INSERT INTO events(id, project_id, start_time) VALUES ('partial', 'p', 10);",
+    )?;
+    let ids = BTreeSet::from(["old", "new", "marked", "partial"]);
+    let repairs = update_date_repairs(&conn, "p", &ids)?;
+    assert_eq!(repairs.len(), 2);
+    assert!(matches!(repairs["marked"], DateRepair::Provisional(11)));
+    assert!(matches!(repairs["partial"], DateRepair::StartGranularity(_)));
+    Ok(())
+}
+
+#[test]
 fn orders_per_project_and_only_writes_dates_and_write_clock() -> Result<()> {
     let db = crate::test_support::current_schema_memory()?;
     let conn = db.lock()?;

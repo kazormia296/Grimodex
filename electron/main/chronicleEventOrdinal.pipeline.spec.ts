@@ -181,6 +181,20 @@ describe("Chronicle event ordinals through Native", () => {
     },
   );
 
+  it("前後表示の追加と同じく、日付を入れない出来事も Native に保存される", async () => {
+    const projectId = "undated-create";
+    await seedProject(projectId, legacyVectors[0]![0] as string);
+    // 画面の前後表示の「追加」は日付を入れない（開始の欄を送らない）。
+    const createUndated = uiCreateEvent as unknown as (data: {
+      title: string;
+    }) => Promise<{ id: string; title: string }>;
+    const created = await createUndated({ title: "Undated" });
+    const row = (await listEvents(projectId)).find(
+      ({ id }) => id === created.id,
+    );
+    expect(row).toMatchObject({ title: "Undated", startTime: null });
+  });
+
   it.each(legacyVectors)(
     "Scan は旧末尾 %s のある作品で再取り込み順を保つ",
     async (tail, expected) => {

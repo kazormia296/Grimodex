@@ -4,6 +4,13 @@ import {
   hasRecordedFigure,
   SHOW_FIGURE,
 } from "../../../../electron/shared/chatFigureTool";
+import {
+  hasRecordedPage,
+  restoredPageError,
+  PAGE_SHOWN,
+  SHOW_PAGE,
+} from "../../../../electron/shared/chatPageTool";
+import { PAGE_SUMMARY_FIX } from "../../../../electron/shared/chatPage";
 import type {
   AgentRunCheckpointCounters,
   AgentRunCheckpointCut,
@@ -206,6 +213,10 @@ export function rebuildAgentLoopResume({
   let { totalCalls, userQuestionCalls, totalTokens } = counters;
   let batch: AgentLoopResume["batch"];
   const figureShown = hasRecordedFigure(toolCallRecords);
+  const pageShown = hasRecordedPage(toolCallRecords);
+  const pageAttempts = toolCallRecords.filter(
+    (r) => r.name === SHOW_PAGE,
+  ).length;
   for (const [
     index,
     { text, thinkingBlocks, toolUses, results },
@@ -238,10 +249,36 @@ export function rebuildAgentLoopResume({
     for (const { id, name } of toolUses) {
       const saved = savedResults.get(id);
       if (!saved) continue;
-      const result =
-        name === SHOW_FIGURE && !figureShown && saved.summary === FIGURE_SHOWN
-          ? { content: "Error: No diagram shown. Retry once.", isError: true }
-          : { content: saved.content, isError: saved.isError };
+      let result = { content: saved.content, isError: saved.isError };
+      if (
+        name === SHOW_FIGURE &&
+        !figureShown &&
+        saved.summary === FIGURE_SHOWN
+      ) {
+        result = {
+          content: "Error: No diagram shown. Retry once.",
+          isError: true,
+        };
+      }
+      if (name === SHOW_PAGE) {
+        if (pageShown && !saved.isError && saved.summary === PAGE_SHOWN) {
+          const fixed = JSON.stringify({
+            shown: true,
+            fixes: [PAGE_SUMMARY_FIX],
+          });
+          result.content =
+            saved.content === fixed
+              ? fixed
+              : JSON.stringify({ shown: true, fixes: [] });
+        } else {
+          const reason = restoredPageError(
+            saved.summary,
+            pageShown,
+            pageAttempts,
+          );
+          result = { content: `Error: ${reason}`, isError: true };
+        }
+      }
       if (done) {
         // 保存された計数は前のバッチまで。今回完了した分だけを加える。
         if (name === ASK_USER_TOOL) userQuestionCalls++;
