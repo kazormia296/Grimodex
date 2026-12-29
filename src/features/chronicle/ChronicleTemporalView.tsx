@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { ChronicleTemporalLayoutResult } from "@/application/narrative-extraction/temporal/chronicleTemporalLayout";
 import type { EventRow } from "./api";
@@ -9,12 +9,16 @@ import {
   TEMPORAL_STAGE_WIDTH,
 } from "./chronicleTemporalViewLayout";
 
+const TEMPORAL_EDGE_STROKE = "var(--muted-foreground)";
+const TEMPORAL_EDGE_STROKE_WIDTH = 1.5;
+
 interface ChronicleTemporalViewProps {
   events: readonly EventRow[];
   layout: ChronicleTemporalLayoutResult;
   lanes: readonly LayoutLane[];
   selectedEventId: string | null;
   onSelectEvent: (id: string) => void;
+  showEdges?: boolean;
 }
 
 export function ChronicleTemporalView({
@@ -23,9 +27,23 @@ export function ChronicleTemporalView({
   lanes,
   selectedEventId,
   onSelectEvent,
+  showEdges = true,
 }: ChronicleTemporalViewProps) {
   const { t } = useTranslation();
-  const [viewport, setViewport] = useState({ left: 0, width: 1200 });
+  const arrowId = `temporal-arrow-${useId().replace(/:/g, "")}`;
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [viewport, setViewport] = useState({ left: 0, width: 0 });
+  useEffect(() => {
+    const element = containerRef.current;
+    if (!element) return;
+    const measure = () =>
+      setViewport({ left: element.scrollLeft, width: element.clientWidth });
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
   const view = useMemo(
     () => buildChronicleTemporalViewLayout(events, layout, lanes, viewport),
     [events, layout, lanes, viewport],
@@ -33,12 +51,13 @@ export function ChronicleTemporalView({
 
   return (
     <div
+      ref={containerRef}
       data-testid="chronicle-temporal-view"
       className="min-h-0 flex-1 overflow-auto"
       onScroll={(event) =>
         setViewport({
           left: event.currentTarget.scrollLeft,
-          width: event.currentTarget.clientWidth || 1200,
+          width: event.currentTarget.clientWidth,
         })
       }
     >
@@ -84,18 +103,33 @@ export function ChronicleTemporalView({
             width={view.stageWidth}
             height={view.contentHeight + 12}
           >
-            {view.edges.map(({ from, to, x1, y1, x2, y2, dashed }, index) => (
-              <path
-                key={`${from}:${to}:${index}`}
-                data-testid={`temporal-edge-${from}-${to}`}
-                data-causal={dashed}
-                d={`M ${x1} ${y1} C ${(x1 + x2) / 2} ${y1}, ${(x1 + x2) / 2} ${y2}, ${x2} ${y2}`}
-                fill="none"
-                stroke="var(--muted-foreground)"
-                strokeWidth="1.5"
-                strokeDasharray={dashed ? "5 4" : undefined}
-              />
-            ))}
+            <defs>
+              <marker
+                id={arrowId}
+                markerWidth="6"
+                markerHeight="6"
+                refX="5"
+                refY="3"
+                orient="auto"
+                markerUnits="strokeWidth"
+              >
+                <path d="M 0 0 L 6 3 L 0 6 z" fill={TEMPORAL_EDGE_STROKE} />
+              </marker>
+            </defs>
+            {showEdges &&
+              view.edges.map(({ from, to, x1, y1, x2, y2, dashed }) => (
+                <path
+                  key={`${from}:${to}`}
+                  data-testid={`temporal-edge-${from}-${to}`}
+                  data-causal={dashed}
+                  d={`M ${x1} ${y1} C ${(x1 + x2) / 2} ${y1}, ${(x1 + x2) / 2} ${y2}, ${x2} ${y2}`}
+                  fill="none"
+                  stroke={TEMPORAL_EDGE_STROKE}
+                  strokeWidth={TEMPORAL_EDGE_STROKE_WIDTH}
+                  strokeDasharray={dashed ? "5 4" : undefined}
+                  markerEnd={`url(#${arrowId})`}
+                />
+              ))}
           </svg>
           {view.sections.flatMap((section) => {
             const event = view.eventById.get(section.eventId);
@@ -145,7 +179,7 @@ export function ChronicleTemporalView({
                   data-testid={`temporal-storage-${event.id}`}
                   aria-pressed={selectedEventId === event.id}
                   onClick={() => onSelectEvent(event.id)}
-                  className="max-w-52 truncate rounded border border-border bg-card px-2 py-1 text-left text-xs text-foreground hover:bg-accent"
+                  className={`max-w-52 truncate rounded border px-2 py-1 text-left text-xs ${selectedEventId === event.id ? "border-primary bg-accent text-foreground" : "border-border bg-card text-foreground hover:bg-accent"}`}
                 >
                   {event.title || t("chronicle.untitled", "無題のイベント")}
                 </button>

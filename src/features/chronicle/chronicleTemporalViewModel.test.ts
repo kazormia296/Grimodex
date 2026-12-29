@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildChronicleTemporalViewModel,
   initialChronicleTemporalViewMode,
+  resolveChronicleTemporalMode,
 } from "./chronicleTemporalViewModel";
 import type { ChronicleTemporalInputsV1 } from "@/lib/chronicleTemporalInputs";
 import { MAIN_LINE_REFS, scopeDefaultAxes } from "@/lib/sceneScopeDefault";
@@ -87,6 +88,19 @@ describe("buildChronicleTemporalViewModel", () => {
       }),
     ).toBe("beforeAfter");
     expect(initialChronicleTemporalViewMode(inputs)).toBe("date");
+  });
+
+  it("keeps the first mode for a scope when inputs later gain a date", () => {
+    const undated = { ...inputs, events: [event("undated", null)] };
+    const dated = { ...inputs, events: [event("dated", 3)] };
+    const initial = resolveChronicleTemporalMode(null, "scope-a", undated);
+    expect(initial?.mode).toBe("beforeAfter");
+    expect(resolveChronicleTemporalMode(initial, "scope-a", dated)).toBe(
+      initial,
+    );
+    expect(resolveChronicleTemporalMode(initial, "scope-b", dated)?.mode).toBe(
+      "date",
+    );
   });
 
   it("uses causal relations as evidence and stores disconnected unknown dates", () => {

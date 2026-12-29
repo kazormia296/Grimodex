@@ -226,27 +226,31 @@ export function ChronicleToolbar(props: ChronicleToolbarProps) {
             </button>
           </div>
         )}
-        <button
-          type="button"
-          onClick={props.onToggleLock}
-          disabled={props.disabled}
-          className={toggleCls(props.locked)}
-          title={t(
-            "chronicle.lockHint",
-            "編集ロック（グラフ上のドラッグ移動・端の伸縮・D&D因果エッジ・空白作成を無効化。インスペクタ編集は可）",
-          )}
-        >
-          {props.locked ? (
-            <Lock className="size-3.5" />
-          ) : (
-            <LockOpen className="size-3.5" />
-          )}
-          <span className={collapseLabel}>
-            {props.locked
-              ? t("chronicle.locked", "ロック中")
-              : t("chronicle.lock", "ロック")}
-          </span>
-        </button>
+        {!(
+          props.temporalViewEnabled && props.temporalViewMode === "beforeAfter"
+        ) && (
+          <button
+            type="button"
+            onClick={props.onToggleLock}
+            disabled={props.disabled}
+            className={toggleCls(props.locked)}
+            title={t(
+              "chronicle.lockHint",
+              "編集ロック（グラフ上のドラッグ移動・端の伸縮・D&D因果エッジ・空白作成を無効化。インスペクタ編集は可）",
+            )}
+          >
+            {props.locked ? (
+              <Lock className="size-3.5" />
+            ) : (
+              <LockOpen className="size-3.5" />
+            )}
+            <span className={collapseLabel}>
+              {props.locked
+                ? t("chronicle.locked", "ロック中")
+                : t("chronicle.lock", "ロック")}
+            </span>
+          </button>
+        )}
 
         <div className="ms-auto flex items-center gap-1">
           <button
@@ -300,32 +304,39 @@ export function ChronicleToolbar(props: ChronicleToolbarProps) {
               {t("chronicle.causal", "因果")}
             </span>
           </button>
-          <button
-            type="button"
-            data-testid="toolbar-density"
-            onClick={nextDensity}
-            className={ghost}
-            title={`${t("chronicle.densityLabel", "レーン密度")}: ${t(
-              `chronicle.density.${props.density}`,
-              props.density,
-            )}`}
-          >
-            <Rows3 className="size-3.5" />
-            <span className={collapseLabel}>
-              {t(`chronicle.density.${props.density}`, props.density)}
-            </span>
-          </button>
-          <button
-            type="button"
-            onClick={props.onToggleLabels}
-            className={toggleCls(props.labelsOn)}
-            title={t("chronicle.markerLabels", "ラベル表示")}
-          >
-            <Tags className="size-3.5" />
-            <span className={collapseLabel}>
-              {t("chronicle.labels", "ラベル")}
-            </span>
-          </button>
+          {!(
+            props.temporalViewEnabled &&
+            props.temporalViewMode === "beforeAfter"
+          ) && (
+            <>
+              <button
+                type="button"
+                data-testid="toolbar-density"
+                onClick={nextDensity}
+                className={ghost}
+                title={`${t("chronicle.densityLabel", "レーン密度")}: ${t(
+                  `chronicle.density.${props.density}`,
+                  props.density,
+                )}`}
+              >
+                <Rows3 className="size-3.5" />
+                <span className={collapseLabel}>
+                  {t(`chronicle.density.${props.density}`, props.density)}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={props.onToggleLabels}
+                className={toggleCls(props.labelsOn)}
+                title={t("chronicle.markerLabels", "ラベル表示")}
+              >
+                <Tags className="size-3.5" />
+                <span className={collapseLabel}>
+                  {t("chronicle.labels", "ラベル")}
+                </span>
+              </button>
+            </>
+          )}
           <div className="mx-0.5 h-5 w-px bg-border" />
           {!(
             props.temporalViewEnabled &&

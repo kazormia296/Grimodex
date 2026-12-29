@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { act, fireEvent, render } from "@testing-library/react";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { ChronicleTemporalView } from "./ChronicleTemporalView";
+import { ChronicleViewport } from "./ChronicleViewport";
+import { buildChronicleLayout } from "./chronicleLayout";
 import {
   ChronicleToolbar,
   type ChronicleToolbarProps,
@@ -90,6 +92,63 @@ function ModeHarness() {
     focusDay: 0,
     hasCalendarAxis: true,
   });
+  const dateEvents = useMemo(() => [eventRow("a"), eventRow("b")], []);
+  const dateLanes = useMemo(
+    () => [
+      {
+        codexId: "c1",
+        name: "Person",
+        kind: "character",
+        unassigned: false,
+        eventIds: ["a", "b"],
+      },
+    ],
+    [],
+  );
+  const dateLayout = useMemo(
+    () =>
+      buildChronicleLayout({
+        events: dateEvents.map((event, index) => ({
+          id: event.id,
+          title: event.title,
+          primaryCodexId: "c1",
+          kind: event.kind,
+          precision: event.precision,
+          sceneLinked: false,
+          startDay: index,
+          endDay: null,
+        })),
+        lanes: dateLanes,
+        view: viewport.view,
+        trackW: 700,
+        density: "standard",
+        labelsOn: true,
+        calendar,
+        hasCalendarAxis: true,
+        dataStart: 0,
+        dataEnd: 10,
+        relations: [],
+        causalConflictPairs: new Set(),
+      }),
+    [dateEvents, dateLanes, viewport.view],
+  );
+  const dateEventsById = useMemo(
+    () =>
+      new Map(
+        dateEvents.map((event) => [
+          event.id,
+          {
+            id: event.id,
+            title: event.title,
+            kind: event.kind,
+            precision: event.precision,
+            sceneLinked: false,
+            primaryCodexId: "c1",
+          },
+        ]),
+      ),
+    [dateEvents],
+  );
   return (
     <>
       <ChronicleToolbar {...toolbarProps(mode, setMode)} />
@@ -137,7 +196,24 @@ function ModeHarness() {
           onSelectEvent={noop}
         />
       ) : (
-        <div data-testid="date-view">Date view</div>
+        <div data-testid="date-view" className="h-[420px]">
+          <ChronicleViewport
+            view={viewport.view}
+            onViewChange={viewport.applyView}
+            onMeasureTrack={viewport.setTrackW}
+            trackElRef={viewport.trackElRef}
+            layout={dateLayout}
+            eventsById={dateEventsById}
+            selectedEventId="a"
+            selectedIds={new Set(["a"])}
+            activeLaneKey="c1"
+            conflictIds={new Set()}
+            relatedIds={new Set()}
+            showEdges
+            labelsOn
+            onSelectEvent={() => undefined}
+          />
+        </div>
       )}
     </>
   );
@@ -206,6 +282,11 @@ describe("ChronicleTemporalView browser behavior", () => {
       );
       fireEvent.click(view.getByTestId("chronicle-mode-date"));
       expect(view.getByTestId("date-view")).toBeTruthy();
+      expect(
+        view
+          .getByTestId("date-view")
+          .querySelector("[data-testid='chronicle-lane-gutter']")?.textContent,
+      ).toContain("Person");
       expect(view.getByTestId("saved-date-view").textContent).toBe("2.5:-40");
       expect(view.getByTestId("selection-and-detail").textContent).toBe(
         "selected:a",

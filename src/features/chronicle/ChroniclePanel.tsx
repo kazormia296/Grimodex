@@ -97,6 +97,7 @@ import { CHRONICLE_TEMPORAL_VIEW_ENABLED } from "./chronicleTemporalViewFlag";
 import {
   buildChronicleTemporalViewModel,
   initialChronicleTemporalViewMode,
+  resolveChronicleTemporalMode,
 } from "./chronicleTemporalViewModel";
 import {
   ChronicleEventList,
@@ -550,10 +551,24 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   });
   const chronicleSnapshotOwned =
     scopeKey !== null && snapshotScopeKey === scopeKey;
-  const [temporalViewMode, setTemporalViewMode] = useState<
-    "date" | "beforeAfter" | null
-  >(null);
-  useEffect(() => setTemporalViewMode(null), [scopeKey]);
+  const [temporalModeState, setTemporalModeState] = useState<{
+    scopeKey: string | null;
+    mode: "date" | "beforeAfter";
+  } | null>(null);
+  const temporalViewMode =
+    temporalModeState?.scopeKey === scopeKey ? temporalModeState.mode : null;
+  const initialTemporalMode = initialChronicleTemporalViewMode(temporal.inputs);
+  useEffect(() => {
+    setTemporalModeState((current) =>
+      resolveChronicleTemporalMode(current, scopeKey, temporal.inputs),
+    );
+  }, [scopeKey, temporal.inputs]);
+  const setTemporalViewMode = useCallback(
+    (mode: "date" | "beforeAfter") => {
+      setTemporalModeState({ scopeKey, mode });
+    },
+    [scopeKey],
+  );
   const chronicleInteractive =
     isActive && chronicleSnapshotOwned && isSnapshotFresh;
   // 同じ作品の読み直しの間も詳細画面は残す（外すと、打っている欄が作り直されて文が消える）。
@@ -940,8 +955,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
 
   const temporalViewEnabled =
     CHRONICLE_TEMPORAL_VIEW_ENABLED && temporal.inputs !== null;
-  const activeTemporalViewMode =
-    temporalViewMode ?? initialChronicleTemporalViewMode(temporal.inputs);
+  const activeTemporalViewMode = temporalViewMode ?? initialTemporalMode;
   const temporalLayout = useMemo(
     () =>
       temporalViewEnabled && temporal.inputs
@@ -1240,19 +1254,21 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     if (ids.length === 0) return;
     const id = ids[0];
     setSelectedEventId(id);
+    if (activeTemporalViewMode === "beforeAfter") return;
     const ed = eff.byId.get(id);
     if (ed) centerOnDay(ed.startDay);
-  }, [issueIds, eff, centerOnDay, setSelectedEventId]);
+  }, [issueIds, eff, centerOnDay, setSelectedEventId, activeTemporalViewMode]);
 
   // 一覧クリック＝ナビゲーション（選択＋当該イベントをビュー中央へ寄せる）。
   // 暦軸/並び順どちらのモードでも ed.startDay へ寄せる（handleGotoConflict と同じ挙動）。
   const handleGotoEvent = useCallback(
     (id: string) => {
       setSelectedEventId(id);
+      if (activeTemporalViewMode === "beforeAfter") return;
       const ed = eff.byId.get(id);
       if (ed) centerOnDay(ed.startDay);
     },
-    [eff, centerOnDay, setSelectedEventId],
+    [eff, centerOnDay, setSelectedEventId, activeTemporalViewMode],
   );
 
   // コンテキスト「原因/結果を選択」: 1 世代上/下（複数可）を選択し先頭へスクロール。
@@ -2514,6 +2530,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
             lanes={lanes}
             selectedEventId={selectedEventId}
             onSelectEvent={handleSelectEvent}
+            showEdges={showEdges}
           />
         ) : (
           <ChronicleViewport

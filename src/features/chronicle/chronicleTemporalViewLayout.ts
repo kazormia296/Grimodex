@@ -5,6 +5,7 @@ import type {
 import type { EventRow } from "./api";
 import type { LayoutLane } from "./chronicleLayout";
 import { realEventId } from "./chronicleLayout";
+import { SCENE_EVENT_PREFIX } from "./sceneEventAdapter";
 
 export const TEMPORAL_STAGE_WIDTH = 176;
 export const TEMPORAL_ROW_HEIGHT = 56;
@@ -32,9 +33,10 @@ export function buildChronicleTemporalViewLayout(
   const eventById = new Map(events.map((event) => [event.id, event]));
   const sections: TemporalViewSection[] = layout.sections.map((section) => ({
     ...section,
-    eventId: section.id.replace(/^(event|scene):/, (prefix) =>
-      prefix === "event:" ? "" : "scene:",
-    ),
+    eventId:
+      section.kind === "scene"
+        ? `${SCENE_EVENT_PREFIX}${section.id.replace(/^scene:/, "")}`
+        : section.id.replace(/^event:/, ""),
   }));
   const laneKey = (lane: LayoutLane) =>
     lane.unassigned
@@ -137,7 +139,7 @@ export function buildChronicleTemporalViewLayout(
       const from = sectionById.get(normalize(fromId));
       const to = sectionById.get(normalize(toId));
       if (!from || !to) continue;
-      const key = `${reason.kind}:${from.id}:${to.id}`;
+      const key = `${from.id}:${to.id}`;
       if (seenEdges.has(key)) continue;
       seenEdges.add(key);
       edges.push({
@@ -147,7 +149,7 @@ export function buildChronicleTemporalViewLayout(
         y1: yFor(from.id) + 4,
         x2: xFor(to.stage) + 8,
         y2: yFor(to.id) + 4,
-        dashed: reason.kind === "因果",
+        dashed: false,
       });
     }
   }

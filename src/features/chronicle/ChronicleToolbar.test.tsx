@@ -124,6 +124,9 @@ describe("ChronicleToolbar", () => {
       />,
     );
     expect(view.queryByTestId("toolbar-zoom-in")).toBeNull();
+    expect(view.queryByTestId("toolbar-density")).toBeNull();
+    expect(view.queryByTitle(/編集ロック/)).toBeNull();
+    expect(view.queryByTitle("ラベル表示")).toBeNull();
   });
 
   it("アイコンのみ縮退でも分かるよう主要ボタンに title を付ける", () => {

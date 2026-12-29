@@ -20,10 +20,31 @@ export function useChronicleTemporalInputs(
   relations: EventRelationRow[],
 ): ChronicleTemporalView {
   const eventRevision = JSON.stringify(
-    events.map(({ id, version }) => [id, version]),
+    events.map(
+      ({
+        id,
+        version,
+        startTime,
+        endTime,
+        startMinute,
+        endMinute,
+        startGranularity,
+        endGranularity,
+      }) => [
+        id,
+        version,
+        startTime,
+        endTime,
+        startMinute,
+        endMinute,
+        startGranularity,
+        endGranularity,
+      ],
+    ),
   );
   const [loaded, setLoaded] = useState<{
     key: string;
+    scopeKey: string;
     inputs: ChronicleTemporalInputsV1;
   } | null>(null);
   const [errorState, setErrorState] = useState<{
@@ -45,7 +66,7 @@ export function useChronicleTemporalInputs(
     void readChronicleTemporalInputs(workspacePath, projectId)
       .then((inputs) => {
         if (!cancelled) {
-          setLoaded({ key, inputs });
+          setLoaded({ key, scopeKey: scopeKey!, inputs });
           setErrorState(null);
         }
       })
@@ -63,7 +84,7 @@ export function useChronicleTemporalInputs(
   }, [enabled, key, projectId, workspacePath]);
 
   return {
-    inputs: key && loaded?.key === key ? loaded.inputs : null,
+    inputs: key && loaded?.scopeKey === scopeKey ? loaded.inputs : null,
     relations,
     error: key && errorState?.key === key ? errorState.error : null,
   };

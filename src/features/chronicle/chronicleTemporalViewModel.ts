@@ -22,6 +22,20 @@ export function initialChronicleTemporalViewMode(
     : "beforeAfter";
 }
 
+export interface ChronicleTemporalModeState {
+  scopeKey: string | null;
+  mode: "date" | "beforeAfter";
+}
+
+export function resolveChronicleTemporalMode(
+  current: ChronicleTemporalModeState | null,
+  scopeKey: string | null,
+  inputs: ChronicleTemporalInputsV1 | null,
+): ChronicleTemporalModeState | null {
+  if (!scopeKey || !inputs || current?.scopeKey === scopeKey) return current;
+  return { scopeKey, mode: initialChronicleTemporalViewMode(inputs) };
+}
+
 export function buildChronicleTemporalViewModel(
   inputs: ChronicleTemporalInputsV1,
   relations: readonly EventRelationRow[],

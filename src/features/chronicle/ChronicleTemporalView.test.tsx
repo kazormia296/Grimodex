@@ -4,6 +4,11 @@ import { fireEvent, render } from "@testing-library/react";
 import { ChronicleTemporalView } from "./ChronicleTemporalView";
 import type { EventRow } from "./api";
 import type { ChronicleTemporalLayoutResult } from "@/application/narrative-extraction/temporal/chronicleTemporalLayout";
+import { buildChronicleTemporalViewModel } from "./chronicleTemporalViewModel";
+import { buildSceneEventRow } from "./sceneEventAdapter";
+import type { TreeNodeData } from "@/features/tree/treeStore";
+import type { ChronicleTemporalInputsV1 } from "@/lib/chronicleTemporalInputs";
+import { MAIN_LINE_REFS, scopeDefaultAxes } from "@/lib/sceneScopeDefault";
 
 function event(
   id: string,
@@ -105,45 +110,129 @@ describe("ChronicleTemporalView", () => {
     );
   });
 
-  it("renders dated scenes with a scene label and keeps scene selection separate", () => {
+  it("renders and selects dated scenes through the temporal builder and scene adapter", () => {
     const onSelectEvent = vi.fn();
+    const dated = {
+      id: "dated",
+      projectId: "p",
+      parentId: null,
+      nodeType: "scene",
+      title: "日付のある場面",
+      synopsis: null,
+      intent: null,
+      sortOrder: "a0",
+      status: "draft",
+      storyTimeOrder: "a5",
+      storyTimeLabel: null,
+      povCharacterId: null,
+      locationId: null,
+      chronicleStartTime: 5,
+      chronicleStartMinute: null,
+      chronicleStartGranularity: "day",
+      chronicleEndTime: null,
+      chronicleEndMinute: null,
+      chronicleEndGranularity: "none",
+      chroniclePrecision: "exact",
+      charCount: 0,
+      archivedAt: null,
+      createdAt: "",
+      updatedAt: "",
+    } satisfies TreeNodeData;
+    const primaryAxis = scopeDefaultAxes(MAIN_LINE_REFS);
+    const inputs: ChronicleTemporalInputsV1 = {
+      projectId: "p",
+      scenes: [
+        {
+          sceneId: "dated",
+          storyTimeOrder: "a5",
+          chronicleStartTime: 5,
+          chronicleStartMinute: null,
+          chronicleStartGranularity: "day",
+          chronicleEndTime: null,
+          chronicleEndMinute: null,
+          chronicleEndGranularity: "none",
+          chroniclePrecision: "exact",
+          queryIdentity: primaryAxis,
+          version: 1,
+          updatedAt: "",
+        },
+        {
+          sceneId: "undated",
+          storyTimeOrder: "a6",
+          chronicleStartTime: null,
+          chronicleStartMinute: null,
+          chronicleStartGranularity: "none",
+          chronicleEndTime: null,
+          chronicleEndMinute: null,
+          chronicleEndGranularity: "none",
+          chroniclePrecision: "exact",
+          queryIdentity: primaryAxis,
+          version: 1,
+          updatedAt: "",
+        },
+      ],
+      events: [],
+      calendar: null,
+    };
+    const sceneLayout = buildChronicleTemporalViewModel(inputs, [], {
+      daysPerYear: 365,
+      startYear: 1,
+      seasonBoundaries: [],
+    });
     const { getByTestId, queryByTestId } = render(
       <ChronicleTemporalView
-        events={[
-          ...events,
-          event("scene:dated", "日付のある場面", null),
-          event("scene:undated", "日付のない場面", null),
-        ]}
-        layout={{
-          ...layout,
-          sections: [
-            ...layout.sections,
-            {
-              id: "scene:dated",
-              kind: "scene",
-              stage: 2,
-              earliestStage: 2,
-              latestStage: 2,
-              state: "決定",
-              reasons: [],
-            },
-          ],
-        }}
+        events={[buildSceneEventRow(dated)]}
+        layout={sceneLayout}
         lanes={[]}
         selectedEventId={null}
         onSelectEvent={onSelectEvent}
       />,
     );
-
-    const scene = getByTestId("temporal-node-scene:dated");
+    const scene = getByTestId("temporal-node-dated");
     expect(scene.textContent).toContain("場面：日付のある場面");
-    expect(scene.style.left).not.toBe("");
-    expect(queryByTestId("temporal-node-scene:undated")).toBeNull();
+    expect(queryByTestId("temporal-node-undated")).toBeNull();
     fireEvent.click(scene);
     expect(onSelectEvent).toHaveBeenCalledWith("scene:dated");
   });
 
-  it("renders fixed stage positions, dashed causality and storage; selection stays interactive", () => {
+  it("deduplicates date and causality edges with the same endpoints", () => {
+    const { getAllByTestId } = render(
+      <ChronicleTemporalView
+        events={events}
+        layout={{
+          ...layout,
+          sections: layout.sections.map((section) => ({
+            ...section,
+            reasons: [
+              ...section.reasons,
+              { kind: "日付" as const, id: "before|after" },
+            ],
+          })),
+        }}
+        lanes={[]}
+        selectedEventId={null}
+        onSelectEvent={vi.fn()}
+      />,
+    );
+    expect(getAllByTestId("temporal-edge-before-after")).toHaveLength(1);
+  });
+
+  it("shows selection on a storage item", () => {
+    const { getByTestId } = render(
+      <ChronicleTemporalView
+        events={events}
+        layout={layout}
+        lanes={[]}
+        selectedEventId="unknown"
+        onSelectEvent={vi.fn()}
+      />,
+    );
+    const storage = getByTestId("temporal-storage-unknown");
+    expect(storage.getAttribute("aria-pressed")).toBe("true");
+    expect(storage.className).toContain("border-primary");
+  });
+
+  it("renders one solid edge per pair and storage; selection stays interactive", () => {
     const onSelectEvent = vi.fn();
     const { getByTestId } = render(
       <ChronicleTemporalView
@@ -171,7 +260,10 @@ describe("ChronicleTemporalView", () => {
       getByTestId("temporal-edge-before-after").getAttribute(
         "stroke-dasharray",
       ),
-    ).toBe("5 4");
+    ).toBeNull();
+    expect(
+      getByTestId("temporal-edge-before-after").getAttribute("marker-end"),
+    ).toMatch(/^url\(#temporal-arrow-/);
     expect(getByTestId("temporal-storage-unknown")).toBeTruthy();
     expect(before.getAttribute("aria-pressed")).toBe("true");
     fireEvent.click(after);
