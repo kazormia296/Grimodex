@@ -684,7 +684,7 @@ export function ChronicleInspector({
                 endGranularity={event.endGranularity}
                 onPatch={onPatch}
                 lang={lang}
-                requireDate={!isScene}
+                isEvent={!isScene}
               />
             </div>
 

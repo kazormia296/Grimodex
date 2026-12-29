@@ -40,11 +40,8 @@ export interface EventDateFieldsProps {
   endGranularity: EventGranularity;
   onPatch: (patch: EventDatePatch) => void;
   lang?: DateLang;
-  /**
-   * 年表の出来事の欄（CED/1 の N6）。開始の「なし」は選べない。日付なしで作った
-   * 出来事や復元した日付なしの出来事は「なし」を選択済みで見せる。
-   */
-  requireDate?: boolean;
+  /** 日付のない出来事に日付を入れるときは、年月日か日時を選ぶ。 */
+  isEvent?: boolean;
 }
 
 const selectCls =
@@ -71,7 +68,7 @@ export function EventDateFields({
   endGranularity,
   onPatch,
   lang,
-  requireDate = false,
+  isEvent = false,
 }: EventDateFieldsProps) {
   const { t } = useTranslation();
   const [pickerOpen, setPickerOpen] = useState<"start" | "end" | null>(null);
@@ -159,11 +156,10 @@ export function EventDateFields({
     }
   };
 
-  const startOptions: readonly EventGranularity[] = !requireDate
-    ? EVENT_GRANULARITIES
-    : startGranularity === "none"
+  const startOptions: readonly EventGranularity[] =
+    isEvent && startGranularity === "none"
       ? ["none", "day", "time"]
-      : EVENT_GRANULARITIES.filter((g) => g !== "none");
+      : EVENT_GRANULARITIES;
 
   const startResolved =
     startGranularity === "none"
@@ -199,7 +195,7 @@ export function EventDateFields({
           className={selectCls}
         >
           {startOptions.map((g) => (
-            <option key={g} value={g} disabled={requireDate && g === "none"}>
+            <option key={g} value={g}>
               {t(`chronicle.granularity.${g}`, g)}
             </option>
           ))}
