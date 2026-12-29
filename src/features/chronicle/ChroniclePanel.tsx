@@ -543,6 +543,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   } = useChronicleQuery({
     scope: chronicleScope,
     enabled: isActive && workspaceReady,
+    nodes,
     reloadKey,
     revisionCounter,
     onScopeChanged: resetProjectTransientState,
@@ -1254,21 +1255,35 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     if (ids.length === 0) return;
     const id = ids[0];
     setSelectedEventId(id);
-    if (activeTemporalViewMode === "beforeAfter") return;
+    if (temporalViewEnabled && activeTemporalViewMode === "beforeAfter") return;
     const ed = eff.byId.get(id);
     if (ed) centerOnDay(ed.startDay);
-  }, [issueIds, eff, centerOnDay, setSelectedEventId, activeTemporalViewMode]);
+  }, [
+    issueIds,
+    eff,
+    centerOnDay,
+    setSelectedEventId,
+    temporalViewEnabled,
+    activeTemporalViewMode,
+  ]);
 
   // 一覧クリック＝ナビゲーション（選択＋当該イベントをビュー中央へ寄せる）。
   // 暦軸/並び順どちらのモードでも ed.startDay へ寄せる（handleGotoConflict と同じ挙動）。
   const handleGotoEvent = useCallback(
     (id: string) => {
       setSelectedEventId(id);
-      if (activeTemporalViewMode === "beforeAfter") return;
+      if (temporalViewEnabled && activeTemporalViewMode === "beforeAfter")
+        return;
       const ed = eff.byId.get(id);
       if (ed) centerOnDay(ed.startDay);
     },
-    [eff, centerOnDay, setSelectedEventId, activeTemporalViewMode],
+    [
+      eff,
+      centerOnDay,
+      setSelectedEventId,
+      temporalViewEnabled,
+      activeTemporalViewMode,
+    ],
   );
 
   // コンテキスト「原因/結果を選択」: 1 世代上/下（複数可）を選択し先頭へスクロール。

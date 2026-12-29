@@ -1,0 +1,246 @@
+// @vitest-environment happy-dom
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from "@testing-library/react";
+import { getTableColumns } from "drizzle-orm";
+import { afterEach, expect, it, vi } from "vitest";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { events, treeNodes } from "@/db/schema";
+import { useProjectStore } from "@/features/project/projectStore";
+import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
+import { useWorkspaceStore } from "@/features/workspace/store";
+import { MAIN_LINE_REFS, scopeDefaultAxes } from "@/lib/sceneScopeDefault";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { ChroniclePanel } from "./ChroniclePanel";
+import { useChronicleStore } from "./chronicleStore";
+
+const { flag, centerOnDay } = vi.hoisted(() => ({
+  flag: { CHRONICLE_TEMPORAL_VIEW_ENABLED: false },
+  centerOnDay: vi.fn(),
+}));
+vi.mock("./chronicleTemporalViewFlag", () => flag);
+vi.mock("./useChronicleViewportController", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("./useChronicleViewportController")>();
+  return {
+    useChronicleViewportController: (
+      options: Parameters<typeof actual.useChronicleViewportController>[0],
+    ) => ({
+      ...actual.useChronicleViewportController(options),
+      centerOnDay,
+    }),
+  };
+});
+
+const workspace = "/chronicle-temporal.gdx";
+const projectId = "project";
+const event = {
+  id: "anchor",
+  projectId,
+  title: "基準の出来事",
+  ordinal: "a0",
+  kind: "generic",
+  primaryCodexId: "person",
+  locationCodexId: "east",
+  precision: "exact",
+  startTime: 20,
+  startMinute: null,
+  startGranularity: "day",
+  endTime: 22,
+  endMinute: null,
+  endGranularity: "day",
+  version: 1,
+  createdAt: "",
+  updatedAt: "",
+  secret: 0,
+};
+
+function dbRow(table: typeof events | typeof treeNodes, row: object) {
+  return Object.fromEntries(
+    Object.entries(getTableColumns(table)).map(([key, column]) => [
+      column.name,
+      Reflect.get(row, key) ?? null,
+    ]),
+  );
+}
+
+function openPanel(enabled: boolean) {
+  flag.CHRONICLE_TEMPORAL_VIEW_ENABLED = enabled;
+  const scene: TreeNodeData = {
+    id: "departure",
+    projectId,
+    parentId: null,
+    nodeType: "scene",
+    title: "出発",
+    synopsis: null,
+    intent: null,
+    sortOrder: "a0",
+    status: "draft",
+    storyTimeOrder: null,
+    storyTimeLabel: null,
+    povCharacterId: null,
+    locationId: null,
+    chronicleStartTime: 10,
+    chronicleStartMinute: null,
+    chronicleStartGranularity: "day",
+    chronicleEndTime: null,
+    chronicleEndMinute: null,
+    chronicleEndGranularity: "none",
+    chroniclePrecision: "exact",
+    charCount: 0,
+    archivedAt: null,
+    createdAt: "",
+    updatedAt: "",
+  };
+  const saved = { ...scene, version: 1 };
+  const read = vi.fn(() => ({
+    projectId,
+    calendar: null,
+    events: [{ ...event, eventId: event.id, linkedSceneIds: [] }],
+    scenes: [
+      {
+        ...saved,
+        sceneId: saved.id,
+        queryIdentity: scopeDefaultAxes(MAIN_LINE_REFS),
+      },
+    ],
+  }));
+  vi.stubGlobal("grimodex", {
+    shell: "electron",
+    emit: async () => {},
+    listen: async () => () => {},
+    invoke: async (
+      command: string,
+      args: {
+        sql?: string;
+        payload?: {
+          targetId: string;
+          startTime: number | null;
+          startGranularity: string;
+          precision: string;
+          storyTimeOrder: string | null;
+        };
+      },
+    ) => {
+      if (command === "db_execute") {
+        const rows = [];
+        if (args.sql?.includes('from "events"')) {
+          rows.push(dbRow(events, event));
+          if (!enabled)
+            rows.push(
+              dbRow(events, {
+                ...event,
+                id: "other",
+                title: "別の場所",
+                locationCodexId: "west",
+              }),
+            );
+        } else if (args.sql?.includes('from "tree_nodes"')) {
+          rows.push(dbRow(treeNodes, saved));
+        }
+        return { ok: true, value: { rows } };
+      }
+      if (
+        command === "temporal_scene_patch" &&
+        args.payload?.targetId === saved.id
+      ) {
+        saved.chronicleStartTime = args.payload.startTime;
+        saved.chronicleStartGranularity = args.payload.startGranularity;
+        saved.chroniclePrecision = args.payload.precision;
+        saved.storyTimeOrder = args.payload.storyTimeOrder;
+        saved.version++;
+        return {
+          ok: true,
+          value: {
+            sceneId: saved.id,
+            version: saved.version,
+            updatedAt: String(saved.version),
+            changeEventUid: `change-${saved.version}`,
+            maintenanceTransactionId: `tx-${saved.version}`,
+            undoJournalId: `undo-${saved.version}`,
+          },
+        };
+      }
+      if (command === "chronicle_temporal_inputs_read" && enabled)
+        return { ok: true, value: read() };
+      return { ok: true, value: null };
+    },
+  });
+  publishCurrentProjectId(projectId);
+  setCurrentWorkspaceIdentity({ path: workspace, openRevision: 1 });
+  useWorkspaceStore.setState({
+    activeWorkspaceId: workspace,
+    activeWorkspacePath: workspace,
+    workspaceOpenRevision: 1,
+    workspaceHydrated: true,
+    workspaceSwitchInProgress: false,
+  });
+  useProjectStore.setState({ currentProjectId: projectId });
+  useTreeStore.setState({ projectId, nodes: enabled ? [scene] : [] });
+  render(<ChroniclePanel />);
+  return read;
+}
+
+afterEach(() => {
+  cleanup();
+  useGlobalHistoryStore.getState().clear();
+  useChronicleStore.setState(useChronicleStore.getInitialState());
+  useTreeStore.setState(useTreeStore.getInitialState());
+  useProjectStore.setState(useProjectStore.getInitialState());
+  useWorkspaceStore.setState(useWorkspaceStore.getInitialState());
+  publishCurrentProjectId(null);
+  setCurrentWorkspaceIdentity(null);
+  vi.unstubAllGlobals();
+  centerOnDay.mockClear();
+});
+
+it("旗が閉じていても一覧と整合警告から対象の日へ寄せる", async () => {
+  openPanel(false);
+  fireEvent.click(await screen.findByTitle("イベント一覧"));
+  const list = within(screen.getByTestId("chronicle-event-list"));
+  fireEvent.click(await list.findByText(event.title));
+  expect(screen.queryByTestId("chronicle-temporal-mode")).toBeNull();
+  expect(centerOnDay).toHaveBeenCalledWith(20);
+  centerOnDay.mockClear();
+  fireEvent.click(screen.getByTitle("整合警告 2"));
+  expect(centerOnDay).toHaveBeenCalledWith(20);
+});
+
+it("旗を開けたパネルで前後に切り替え、場面の日付の保存と解除を段と線に反映する", async () => {
+  const read = openPanel(true);
+  fireEvent.click(await screen.findByTestId("chronicle-mode-before-after"));
+  const view = within(screen.getByTestId("chronicle-temporal-view"));
+  const left = (id: string) =>
+    parseFloat(view.getByTestId(`temporal-node-${id}`).style.left);
+  expect(left("departure")).toBeLessThan(left("anchor"));
+  expect(view.getByTestId("temporal-edge-departure-anchor")).toBeTruthy();
+  const { updateChronicleDate, updateStoryTime } = useTreeStore.getState();
+  await act(() => updateChronicleDate("departure", { chronicleStartTime: 30 }));
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(left("departure")).toBeGreaterThan(left("anchor"));
+  expect(view.getByTestId("temporal-edge-anchor-departure")).toBeTruthy();
+  await act(() =>
+    updateChronicleDate("departure", { chroniclePrecision: "unknown" }),
+  );
+  expect(read).toHaveBeenCalledTimes(3);
+  expect(view.queryByTestId(/^temporal-edge-/)).toBeNull();
+  await act(() =>
+    updateChronicleDate("departure", { chroniclePrecision: "exact" }),
+  );
+  expect(view.getByTestId("temporal-edge-anchor-departure")).toBeTruthy();
+  await act(() => updateStoryTime("departure", "a0"));
+  expect(read).toHaveBeenCalledTimes(5);
+  expect(read.mock.results.at(-1)?.value.scenes[0].storyTimeOrder).toBe("a0");
+  await act(() =>
+    updateChronicleDate("departure", { chronicleStartTime: null }),
+  );
+  expect(read).toHaveBeenCalledTimes(6);
+  expect(view.queryByTestId("temporal-node-departure")).toBeNull();
+  expect(view.queryByTestId(/^temporal-edge-/)).toBeNull();
+});

@@ -306,6 +306,36 @@ describe("ChronicleTemporalView browser behavior", () => {
     }
   });
 
+  it("人物名の右から段が始まり、矢印は行き先の節の手前で終わる", () => {
+    const reason = { kind: "因果", id: "a|b" } as const;
+    const view = render(
+      <LargeViewHarness
+        events={[eventRow("a"), eventRow("b")]}
+        layout={{
+          sections: ["a", "b"].map((id, stage) => ({
+            id,
+            kind: "event",
+            stage,
+            earliestStage: stage,
+            latestStage: stage,
+            state: "決定",
+            reasons: [reason],
+          })),
+          storageEventIds: [],
+          disagreements: [],
+        }}
+      />,
+    );
+    fireEvent.click(view.getByTestId("chronicle-mode-before-after"));
+    const name = view.getByText("Person").getBoundingClientRect();
+    const first = view.getByTestId("temporal-node-a").getBoundingClientRect();
+    const second = view.getByTestId("temporal-node-b").getBoundingClientRect();
+    const edge = view.getByTestId("temporal-edge-a-b");
+    expect(edge.getAttribute("marker-end")).toBeTruthy();
+    expect.soft(edge.getBoundingClientRect().right).toBeLessThan(second.left);
+    expect(first.left).toBeGreaterThan(name.right);
+  });
+
   it("switches to the 1,000-event view under two seconds", () => {
     const inputs: ChronicleTemporalInputsV1 = {
       projectId: "p",

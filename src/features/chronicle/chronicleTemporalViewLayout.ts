@@ -9,7 +9,7 @@ import { SCENE_EVENT_PREFIX } from "./sceneEventAdapter";
 
 export const TEMPORAL_STAGE_WIDTH = 176;
 export const TEMPORAL_ROW_HEIGHT = 56;
-export const CAUSAL_EDGE_DASHARRAY = "5 4";
+export const TEMPORAL_LANE_NAME_WIDTH = 128;
 
 export interface TemporalViewSection extends ChronicleTemporalLayoutSection {
   eventId: string;
@@ -30,15 +30,21 @@ export function buildChronicleTemporalViewLayout(
   layout: ChronicleTemporalLayoutResult,
   lanes: readonly LayoutLane[],
   viewport: { left: number; width: number },
+  showCausalEdges: boolean,
 ) {
   const eventById = new Map(events.map((event) => [event.id, event]));
-  const sections: TemporalViewSection[] = layout.sections.map((section) => ({
-    ...section,
-    eventId:
-      section.kind === "scene"
-        ? `${SCENE_EVENT_PREFIX}${section.id.replace(/^scene:/, "")}`
-        : section.id.replace(/^event:/, ""),
-  }));
+  // 読み直し中も、日付を外した場面に古い線を残さない。
+  const sections: TemporalViewSection[] = layout.sections
+    .map((section) => ({
+      ...section,
+      eventId:
+        section.kind === "scene"
+          ? `${SCENE_EVENT_PREFIX}${section.id.replace(/^scene:/, "")}`
+          : section.id.replace(/^event:/, ""),
+    }))
+    .filter(
+      (section) => section.kind !== "scene" || eventById.has(section.eventId),
+    );
   const laneKey = (lane: LayoutLane) =>
     lane.unassigned
       ? lane.groupId
@@ -116,7 +122,9 @@ export function buildChronicleTemporalViewLayout(
   const minStage = Math.min(0, ...stageValues);
   const maxStage = Math.max(0, ...stageValues);
   const xFor = (stage: number | null) =>
-    24 + ((stage ?? 0) - minStage) * TEMPORAL_STAGE_WIDTH;
+    TEMPORAL_LANE_NAME_WIDTH +
+    24 +
+    ((stage ?? 0) - minStage) * TEMPORAL_STAGE_WIDTH;
   const yFor = (id: string) => {
     const laneId = sectionLanes.get(id)?.[0] ?? "__unassigned";
     return nodeY.get(`${id}:${laneId}`) ?? laneTop.get(laneId) ?? 16;
@@ -134,6 +142,7 @@ export function buildChronicleTemporalViewLayout(
     id.startsWith("event:") || id.startsWith("scene:") ? id.slice(6) : id;
   for (const section of visibleSections) {
     for (const reason of section.reasons) {
+      if (!showCausalEdges && reason.kind === "因果") continue;
       const [fromId, toId] = reason.id.split("|");
       if (!fromId || !toId) continue;
       const from = sectionById.get(normalize(fromId));
@@ -152,7 +161,7 @@ export function buildChronicleTemporalViewLayout(
         to: to.id,
         x1: xFor(from.stage) + 88,
         y1: yFor(from.id) + 4,
-        x2: xFor(to.stage) + 8,
+        x2: xFor(to.stage) - 8,
         y2: yFor(to.id) + 4,
         dashed: reason.kind === "因果",
       });
@@ -168,8 +177,7 @@ export function buildChronicleTemporalViewLayout(
     laneHeight,
     nodeY,
     edges,
-    stageWidth:
-      Math.max(1, maxStage - minStage + 1) * TEMPORAL_STAGE_WIDTH + 48,
+    stageWidth: xFor(maxStage + 1) + 24,
     stageCount: maxStage - minStage + 1,
     minStage,
     contentHeight: Math.max(TEMPORAL_ROW_HEIGHT, contentHeight),

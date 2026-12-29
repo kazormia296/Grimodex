@@ -97,6 +97,21 @@ describe("ChronicleToolbar", () => {
     expect(getByTestId("toolbar-legend").querySelector("svg")).toBeTruthy();
   });
 
+  it("日付表示の凡例は因果と因果の矛盾を破線で示し、前後表示では日付の操作説明を隠す", () => {
+    const props = makeProps({
+      showLegend: true,
+      temporalViewMode: "beforeAfter",
+    });
+    const view = render(<ChronicleToolbar {...props} />);
+    expect(view.getByText(/ドラッグで移動/)).toBeTruthy();
+    const lines = view.container.querySelectorAll("[stroke-dasharray]");
+    expect(lines).toHaveLength(2);
+    for (const line of lines)
+      expect(line.getAttribute("stroke-dasharray")).toBe("5 4");
+    view.rerender(<ChronicleToolbar {...props} temporalViewEnabled />);
+    expect(view.queryByText(/ドラッグで移動/)).toBeNull();
+  });
+
   it("前後切り替えは有効時だけ表示し、表示モードを切り替える", () => {
     const onSetTemporalViewMode = vi.fn();
     const hidden = render(<ChronicleToolbar {...makeProps()} />);

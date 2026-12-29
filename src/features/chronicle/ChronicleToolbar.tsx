@@ -19,6 +19,7 @@ import {
   Info,
   RotateCcw,
 } from "lucide-react";
+import { CAUSAL_EDGE_DASHARRAY, DATE_EDGE_STYLE } from "./chronicleEdgeStyle";
 import type { LaneDensity } from "./chronicleLayout";
 import type { ChronicleCalendar } from "./chronicleTime";
 import { ChronicleCalendarPopover } from "./ChronicleCalendarPopover";
@@ -107,6 +108,8 @@ export function ChronicleToolbar(props: ChronicleToolbarProps) {
           { count: removedCount },
         )
       : removedApprovals;
+  const beforeAfter =
+    props.temporalViewEnabled && props.temporalViewMode === "beforeAfter";
   const hasCalendar =
     !!props.calendar && props.calendar.seasonBoundaries.length > 0;
 
@@ -226,9 +229,7 @@ export function ChronicleToolbar(props: ChronicleToolbarProps) {
             </button>
           </div>
         )}
-        {!(
-          props.temporalViewEnabled && props.temporalViewMode === "beforeAfter"
-        ) && (
+        {!beforeAfter && (
           <button
             type="button"
             onClick={props.onToggleLock}
@@ -304,10 +305,7 @@ export function ChronicleToolbar(props: ChronicleToolbarProps) {
               {t("chronicle.causal", "因果")}
             </span>
           </button>
-          {!(
-            props.temporalViewEnabled &&
-            props.temporalViewMode === "beforeAfter"
-          ) && (
+          {!beforeAfter && (
             <>
               <button
                 type="button"
@@ -335,14 +333,7 @@ export function ChronicleToolbar(props: ChronicleToolbarProps) {
                   {t("chronicle.labels", "ラベル")}
                 </span>
               </button>
-            </>
-          )}
-          <div className="mx-0.5 h-5 w-px bg-border" />
-          {!(
-            props.temporalViewEnabled &&
-            props.temporalViewMode === "beforeAfter"
-          ) && (
-            <>
+              <div className="mx-0.5 h-5 w-px bg-border" />
               <button
                 type="button"
                 data-testid="toolbar-zoom-out"
@@ -372,24 +363,24 @@ export function ChronicleToolbar(props: ChronicleToolbarProps) {
                   {t("chronicle.fitShort", "全体")}
                 </span>
               </button>
+              <button
+                type="button"
+                data-testid="toolbar-legend"
+                onClick={props.onToggleLegend}
+                className={toggleCls(props.showLegend)}
+                title={t("chronicle.legend", "凡例")}
+              >
+                <Info className="size-3.5" />
+                <span className={collapseLabel}>
+                  {t("chronicle.legend", "凡例")}
+                </span>
+              </button>
             </>
           )}
-          <button
-            type="button"
-            data-testid="toolbar-legend"
-            onClick={props.onToggleLegend}
-            className={toggleCls(props.showLegend)}
-            title={t("chronicle.legend", "凡例")}
-          >
-            <Info className="size-3.5" />
-            <span className={collapseLabel}>
-              {t("chronicle.legend", "凡例")}
-            </span>
-          </button>
         </div>
       </div>
 
-      {props.showLegend && <ChronicleLegend />}
+      {!beforeAfter && props.showLegend && <ChronicleLegend />}
     </>
   );
 }
@@ -401,6 +392,17 @@ function ChronicleLegend() {
       {swatch}
       {label}
     </span>
+  );
+  const causalSwatch = (kind: keyof typeof DATE_EDGE_STYLE) => (
+    <svg aria-hidden="true" width="20" height="4">
+      <line
+        x2="20"
+        y1="2"
+        y2="2"
+        {...DATE_EDGE_STYLE[kind].line}
+        strokeDasharray={CAUSAL_EDGE_DASHARRAY}
+      />
+    </svg>
   );
   // 出来事の外周線サンプル（確度）。確定=実線 / おおよそ=実線+減光 / 不明=破線。
   const confSwatch = (style: "solid" | "dashed", faded = false) => (
@@ -492,20 +494,9 @@ function ChronicleLegend() {
         </span>,
         t("chronicle.legendConflict", "整合警告"),
       )}
+      {item(causalSwatch("normal"), t("chronicle.legendCausal", "因果"))}
       {item(
-        <span
-          style={{
-            width: 20,
-            height: 0,
-            borderTop: "1.5px solid var(--muted-foreground)",
-          }}
-        />,
-        t("chronicle.legendCausal", "因果"),
-      )}
-      {item(
-        <span
-          style={{ width: 20, height: 0, borderTop: "2px solid #d6463f" }}
-        />,
+        causalSwatch("conflict"),
         t("chronicle.legendCausalConflict", "因果の矛盾"),
       )}
       <span className="ms-auto text-muted-foreground/70">

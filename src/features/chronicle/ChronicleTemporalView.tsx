@@ -4,14 +4,15 @@ import type { ChronicleTemporalLayoutResult } from "@/application/narrative-extr
 import type { EventRow } from "./api";
 import type { LayoutLane } from "./chronicleLayout";
 import {
-  buildChronicleTemporalViewLayout,
   CAUSAL_EDGE_DASHARRAY,
+  TEMPORAL_EDGE_STYLE,
+} from "./chronicleEdgeStyle";
+import {
+  buildChronicleTemporalViewLayout,
+  TEMPORAL_LANE_NAME_WIDTH,
   TEMPORAL_ROW_HEIGHT,
   TEMPORAL_STAGE_WIDTH,
 } from "./chronicleTemporalViewLayout";
-
-const TEMPORAL_EDGE_STROKE = "var(--muted-foreground)";
-const TEMPORAL_EDGE_STROKE_WIDTH = 1.5;
 
 interface ChronicleTemporalViewProps {
   events: readonly EventRow[];
@@ -46,8 +47,15 @@ export function ChronicleTemporalView({
     return () => observer.disconnect();
   }, []);
   const view = useMemo(
-    () => buildChronicleTemporalViewLayout(events, layout, lanes, viewport),
-    [events, layout, lanes, viewport],
+    () =>
+      buildChronicleTemporalViewLayout(
+        events,
+        layout,
+        lanes,
+        viewport,
+        showEdges,
+      ),
+    [events, layout, lanes, viewport, showEdges],
   );
 
   return (
@@ -67,6 +75,10 @@ export function ChronicleTemporalView({
         style={{ minWidth: view.stageWidth }}
       >
         <div className="sticky top-0 z-10 flex h-8 border-b border-border bg-card/95 text-[11px] text-muted-foreground">
+          <div
+            className="sticky left-0 flex-none bg-card"
+            style={{ width: TEMPORAL_LANE_NAME_WIDTH }}
+          />
           {Array.from({ length: view.stageCount }, (_, index) => (
             <div
               key={view.minStage + index}
@@ -85,13 +97,16 @@ export function ChronicleTemporalView({
             <div
               key={id}
               data-testid={`temporal-lane-${id}`}
-              className="absolute inset-x-0 border-b border-border/50 px-2 text-[11px] text-muted-foreground"
+              className="absolute inset-x-0 border-b border-border/50 text-[11px] text-muted-foreground"
               style={{
                 top: view.laneTop.get(id) ?? index * TEMPORAL_ROW_HEIGHT,
                 height: view.laneHeight.get(id) ?? TEMPORAL_ROW_HEIGHT,
               }}
             >
-              <span className="sticky left-2 top-0 inline-block pt-2">
+              <span
+                className="sticky left-0 z-[2] block h-full truncate bg-card px-2 pt-2"
+                style={{ width: TEMPORAL_LANE_NAME_WIDTH }}
+              >
                 {id === "__unassigned"
                   ? t("chronicle.unassigned", "未割当")
                   : (view.laneNames.get(id) ?? id)}
@@ -114,23 +129,24 @@ export function ChronicleTemporalView({
                 orient="auto"
                 markerUnits="strokeWidth"
               >
-                <path d="M 0 0 L 6 3 L 0 6 z" fill={TEMPORAL_EDGE_STROKE} />
+                <path
+                  d="M 0 0 L 6 3 L 0 6 z"
+                  fill={TEMPORAL_EDGE_STYLE.stroke}
+                />
               </marker>
             </defs>
-            {showEdges &&
-              view.edges.map(({ from, to, x1, y1, x2, y2, dashed }) => (
-                <path
-                  key={`${from}:${to}`}
-                  data-testid={`temporal-edge-${from}-${to}`}
-                  data-causal={dashed}
-                  d={`M ${x1} ${y1} C ${(x1 + x2) / 2} ${y1}, ${(x1 + x2) / 2} ${y2}, ${x2} ${y2}`}
-                  fill="none"
-                  stroke={TEMPORAL_EDGE_STROKE}
-                  strokeWidth={TEMPORAL_EDGE_STROKE_WIDTH}
-                  strokeDasharray={dashed ? CAUSAL_EDGE_DASHARRAY : undefined}
-                  markerEnd={`url(#${arrowId})`}
-                />
-              ))}
+            {view.edges.map(({ from, to, x1, y1, x2, y2, dashed }) => (
+              <path
+                key={`${from}:${to}`}
+                data-testid={`temporal-edge-${from}-${to}`}
+                data-causal={dashed}
+                d={`M ${x1} ${y1} C ${(x1 + x2) / 2} ${y1}, ${(x1 + x2) / 2} ${y2}, ${x2} ${y2}`}
+                fill="none"
+                {...TEMPORAL_EDGE_STYLE}
+                strokeDasharray={dashed ? CAUSAL_EDGE_DASHARRAY : undefined}
+                markerEnd={`url(#${arrowId})`}
+              />
+            ))}
           </svg>
           {view.sections.flatMap((section) => {
             const event = view.eventById.get(section.eventId);

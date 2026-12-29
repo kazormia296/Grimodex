@@ -217,6 +217,43 @@ describe("ChronicleTemporalView", () => {
     expect(getAllByTestId("temporal-edge-before-after")).toHaveLength(1);
   });
 
+  it("因果を隠しても日付と場面の順の線を残す（因果との重複を含む）", () => {
+    const { getByTestId, queryByTestId } = render(
+      <ChronicleTemporalView
+        events={events}
+        layout={{
+          ...layout,
+          sections: [
+            {
+              ...layout.sections[0],
+              reasons: [
+                { kind: "因果", id: "before|after" },
+                { kind: "因果", id: "before|unknown" },
+                { kind: "日付", id: "before|unknown" },
+                { kind: "場面の順", id: "after|unknown" },
+              ],
+            },
+            { ...layout.sections[1], reasons: [] },
+            { ...layout.sections[1], id: "unknown", stage: 2, reasons: [] },
+          ],
+          storageEventIds: [],
+        }}
+        lanes={[]}
+        selectedEventId={null}
+        onSelectEvent={vi.fn()}
+        showEdges={false}
+      />,
+    );
+    expect(queryByTestId("temporal-edge-before-after")).toBeNull();
+    for (const from of ["before", "after"]) {
+      expect(
+        getByTestId(`temporal-edge-${from}-unknown`).getAttribute(
+          "stroke-dasharray",
+        ),
+      ).toBeNull();
+    }
+  });
+
   it("keeps date edges solid", () => {
     const { getByTestId } = render(
       <ChronicleTemporalView
