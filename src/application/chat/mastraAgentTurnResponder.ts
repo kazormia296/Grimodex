@@ -3,7 +3,7 @@ import type {
   MastraAgentTurnQuestionToolName,
   MastraAgentTurnUiToolResult,
 } from "@/../electron/shared/mastraAgentTurnWire";
-import { PAGE_ERRORS } from "@/../electron/shared/chatPage";
+import { PAGE_ERRORS } from "../../../electron/shared/chatPage";
 import type { createAskUserToolHandler } from "./chatAgentToolHandlers";
 import {
   answerMastraAgentTurnQuestion,
