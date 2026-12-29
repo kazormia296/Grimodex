@@ -1469,13 +1469,43 @@ async fn single_comments_keep_persona_and_live_shape_after_abort() {
             Start::Single(a),
             AiProvider::Anthropic,
         );
+        let auth = f.issue(0);
+        assert_eq!(f.plans[0].live, live);
         assert!(f.abort());
+        assert!(matches!(
+            f.consume(0, &auth),
+            Err(Reject::Cancelled)
+        ));
+        assert_eq!(f.finish().status, "cancelled");
+
+        let mut a = single_args(SCENE, "hash");
+        a.effect_type = "pseudo_comment".into();
+        a.persona = Some("reader".into());
+        a.live = live;
+        let f = Fixture::new(
+            current_schema_runtime(),
+            Start::Single(a),
+            AiProvider::Anthropic,
+        );
         let auth = f.start(0);
         f.success(0, &auth).unwrap();
         let row = json!({"content":" comment ","found_text":"本文"});
         let saved = f.save(0, json!({"comments":[row,row]})).await.unwrap();
         assert_eq!(saved.saved_count, 1);
         assert!(!saved.filtered);
+        f.host
+            .rt
+            .db
+            .with_conn(|conn| {
+                let persona: String = conn.query_row(
+                    "SELECT persona FROM post_effect_annotations WHERE run_id=?",
+                    [&f.run],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(persona, "reader");
+                Ok(())
+            })
+            .unwrap();
         let partial = f
             .host
             .rt
@@ -1488,6 +1518,22 @@ async fn single_comments_keep_persona_and_live_shape_after_abort() {
             .1
             .clone();
         assert_eq!(partial["live_comment"].is_object(), live);
-        assert_eq!(f.finish().status, "cancelled");
+        assert_eq!(f.finish().status, "completed");
     }
+}
+
+#[test]
+fn single_abort_before_issue_does_not_dispatch() {
+    let f = Fixture::new(
+        current_schema_runtime(),
+        Start::Single(single_args(SCENE, "hash")),
+        AiProvider::Anthropic,
+    );
+    assert!(f.abort());
+    assert!(matches!(
+        f.confirm(0, Some(f.envelope(0)), Step::Issue),
+        Err(Reject::Cancelled)
+    ));
+    assert_eq!(f.host.acquisitions.load(Ordering::SeqCst), 0);
+    assert_eq!(f.finish().status, "cancelled");
 }

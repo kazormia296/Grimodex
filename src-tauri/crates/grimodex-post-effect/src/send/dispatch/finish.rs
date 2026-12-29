@@ -100,7 +100,7 @@ impl<H: DispatchHost> Registry<H> {
             run.stop
                 .get_or_insert_with(|| StateChanged.message().into());
         }
-        let cancelled = run.multi && entry.rt.is_aborted(&entry.id);
+        let cancelled = entry.rt.is_aborted(&entry.id);
         if cancelled || run.stop.is_some() {
             entry.close_unsent(&mut run, cancelled);
         }
