@@ -642,8 +642,9 @@ async fn single_abort_after_dispatch_records_and_saves_before_cancelled_finish()
     }
 }
 
+// 製品の全停止（epoch を進めて stopping を立てる）は native 側の試験で守られる。ここは中止の印だけの状態。
 #[tokio::test]
-async fn single_abort_all_marker_records_and_saves_with_cancelled_audit() {
+async fn single_abort_marker_only_records_and_saves_with_cancelled_audit() {
     let f = Fixture::new(
         current_schema_runtime(),
         Start::Single(single_args(SCENE, "hash")),
