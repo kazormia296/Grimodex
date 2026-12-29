@@ -98,7 +98,7 @@ impl<H: DispatchHost> Entry<H> {
     }
 
     fn write(&self, run: &Run, i: usize, parsed: Save) -> Result<Saved, Reject> {
-        self.validate()?;
+        self.validate(run.multi)?;
         let slot = &run.slots[i];
         let scene = &slot.input;
         let context = &slot.context;
@@ -170,7 +170,7 @@ impl<H: DispatchHost> Registry<H> {
             if !matches!(slot.state, State::InFlight(_)) || authorization != slot.token {
                 return Err(InvalidResult);
             }
-            entry.validate()?;
+            entry.validate(run.multi)?;
             let result = match &outcome {
                 Outcome::Success(output)
                     if output.detected_model == run.route.model
@@ -213,7 +213,7 @@ impl<H: DispatchHost> Registry<H> {
         let Some(key) = key else {
             let (mut run, rejection) = match entry.run.lock() {
                 Ok(mut run) if !run.finished && phase == Phase::Worker && run.stop.is_none() => {
-                    entry.validate()?;
+                    entry.validate(run.multi)?;
                     run.stop = Some(run.diagnostic(owner, message).message);
                     return Ok(());
                 }
@@ -228,7 +228,7 @@ impl<H: DispatchHost> Registry<H> {
             return Err(rejection);
         };
         entry.scene(key, |run, i| {
-            entry.validate()?;
+            entry.validate(run.multi)?;
             let diagnostic = run.diagnostic(owner, message);
             let s = &run.slots[i];
             match (&s.state, phase) {
@@ -268,7 +268,7 @@ impl<H: DispatchHost> Registry<H> {
                 if !matches!(run.slots[i].state, State::Audited) {
                     return Err(InvalidResult);
                 }
-                entry.validate()?;
+                entry.validate(run.multi)?;
                 if run.contains_private(owner, &parsed.data.to_string()) {
                     run.slots[i].state = State::Failed(Phase::Save, InvalidResult.message().into());
                     return Err(InvalidResult);

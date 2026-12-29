@@ -1,7 +1,7 @@
 use super::*;
 
 impl<H: DispatchHost> Entry<H> {
-    pub(super) fn validate(&self) -> Result<(), Reject> {
+    pub(super) fn validate(&self, allow_cancelled: bool) -> Result<(), Reject> {
         if !self.host.current(&self.caller, &self.db) {
             return Err(OwnerInvalid);
         }
@@ -27,7 +27,7 @@ impl<H: DispatchHost> Entry<H> {
             .map_err(|e| Reject::Database(e.into()))?;
         match status.as_deref() {
             Some("running") => Ok(()),
-            Some("cancelled") if binding.aborted.contains(&self.id) => Ok(()),
+            Some("cancelled") if allow_cancelled && binding.aborted.contains(&self.id) => Ok(()),
             _ => Err(StateChanged),
         }
     }
@@ -75,7 +75,7 @@ impl<H: DispatchHost> Entry<H> {
                 if run.stop.is_some() || self.stopping() {
                     return Err(StateChanged);
                 }
-                if run.multi && self.rt.is_aborted(&self.id) {
+                if self.rt.is_aborted(&self.id) {
                     return Err(Cancelled);
                 }
                 run.next_issue += 1;
@@ -99,12 +99,12 @@ impl<H: DispatchHost> Entry<H> {
             _ => return Err(InvalidResult),
         }
         let current = Material::read(&self.rt, run.multi, &run.baseline, &s.context, &s.input);
-        let rejection = if run.multi && self.rt.is_aborted(&self.id) && !self.stopping() {
+        let rejection = if self.rt.is_aborted(&self.id) && !self.stopping() {
             Some(Cancelled)
         } else if run.stop.is_some() || self.stopping() {
             Some(StateChanged)
         } else {
-            self.validate().err()
+            self.validate(run.multi).err()
         };
         if let Some(error) = rejection {
             return self.reject(run, i, error);
@@ -184,7 +184,7 @@ impl<H: DispatchHost> Entry<H> {
         }
         // 個別 CAS と最後の状態遷移を同じ lock で直列化する。
         let binding = self.rt.abort_registry().lock();
-        if self.stopping() || run.multi && binding.aborted.contains(&self.id) {
+        if self.stopping() || binding.aborted.contains(&self.id) {
             drop(binding);
             return self.reject(
                 run,
@@ -254,7 +254,7 @@ impl<H: DispatchHost> Entry<H> {
         if !permit() || self.stopping() || !self.host.current(&self.caller, &self.db) {
             return self.reject_guard(run, i, guard, PermitRejected);
         }
-        if run.multi && self.rt.is_aborted(&self.id) {
+        if self.rt.is_aborted(&self.id) {
             return self.reject_guard(run, i, guard, Cancelled);
         }
         let authorization = Uuid::new_v4().to_string();
