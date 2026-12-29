@@ -577,6 +577,29 @@ async fn abort_flag_after_all_saves_keeps_completed() {
 }
 
 #[tokio::test]
+async fn single_abort_after_dispatch_records_and_saves_before_cancelled_finish() {
+    let f = Fixture::new(
+        current_schema_runtime(),
+        Start::Single(single_args(SCENE, "hash")),
+        AiProvider::Anthropic,
+    );
+    let sent = f.start(0);
+    assert!(f.abort());
+    f.success(0, &sent).unwrap();
+    f.save(0, json!({"findings":[{"title":"saved"}]}))
+        .await
+        .unwrap();
+    assert_eq!(f.finish().status, "cancelled");
+    assert_eq!(
+        f.events()
+            .iter()
+            .filter(|e| e.0 == "execution.cancelled")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn abort_keeps_in_flight_and_cancels_unused_dispatches() {
     let f = Fixture::multi(3);
     let sent = f.start(0);
@@ -1472,10 +1495,7 @@ async fn single_comments_keep_persona_and_live_shape_after_abort() {
         let auth = f.issue(0);
         assert_eq!(f.plans[0].live, live);
         assert!(f.abort());
-        assert!(matches!(
-            f.consume(0, &auth),
-            Err(Reject::Cancelled)
-        ));
+        assert!(matches!(f.consume(0, &auth), Err(Reject::Cancelled)));
         assert_eq!(f.finish().status, "cancelled");
 
         let mut a = single_args(SCENE, "hash");
