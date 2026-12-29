@@ -34,6 +34,7 @@ interface TrashCapture {
   node: TreeNodeData;
   content: string;
   beats: string;
+  unplacedBeatsUnreadable: boolean;
   folderHintName: string | null;
   tempId: string;
 }
@@ -270,9 +271,15 @@ async function deleteTreeSubtreeWithAuthority(
   const trashTempIds = new Map<string, string>();
   const trashCaptures = new Map<string, Omit<TrashCapture, "tempId">>();
   function trashContent(nodeId: string) {
+    const beats = restoreSnapshots[nodeId]?.restoreState.unplacedBeatsDoc;
+    const unplacedBeatsUnreadable = beats == null;
+    if (unplacedBeatsUnreadable) {
+      debugLog.warn("tree", "unplaced beats unreadable", nodeId);
+    }
     return {
       content: contentSnapshots[nodeId] ?? "",
-      beats: restoreSnapshots[nodeId]?.restoreState.unplacedBeatsDoc ?? "[]",
+      beats: beats ?? "[]",
+      unplacedBeatsUnreadable,
     };
   }
   if (trackHistory) {

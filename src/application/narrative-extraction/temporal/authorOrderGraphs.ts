@@ -27,14 +27,14 @@ import {
   adaptEventTemporalRows,
   type EventTemporalDomainRow,
 } from "./eventTemporalAdapter";
-import { borrowedAxis, compareStartDates } from "./eventTimeAxisOrder";
+import { compareStartDates } from "./eventTimeAxisOrder";
+import { authorTimeAxis } from "./authorTimeAxis";
 import {
   adaptSceneTemporalRows,
   type SceneTemporalDomainRow,
 } from "./sceneTemporalAdapter";
 import { sceneTimeAxisOrder } from "./sceneTimeAxisOrder";
 import type { StoryOrderDomainRow } from "./storyOrderAdapter";
-import { timeAxisKey } from "./timeAxisKey";
 
 type End =
   | { readonly kind: "scene"; readonly sceneId: string }
@@ -282,46 +282,6 @@ export async function buildAuthorOrderGraphs(
       ? scenes.get(end.sceneId)
       : events.get(end.eventId);
   }
-  function primary(identity: Scene["queryIdentity"]) {
-    if (timeAxisKey(identity)?.kind === "primary") return true;
-    const { timeline, worldline, narrativeLayer } = identity;
-    return [timeline, worldline, narrativeLayer].every(
-      (axis) =>
-        axis.kind === "unresolved" &&
-        (axis.reason === "legacy-axis-unknown" ||
-          axis.reason === "author-unset"),
-    );
-  }
-  function axis(row: Row) {
-    if ("sceneId" in row) {
-      return (
-        timeAxisKey(row.queryIdentity) ??
-        (primary(row.queryIdentity) ? ({ kind: "primary" } as const) : null)
-      );
-    }
-    const linked = row.linkedSceneIds
-      .map((id) => identities.get(id))
-      .filter(
-        (identity): identity is NonNullable<typeof identity> => !!identity,
-      );
-    if (row.linkedSceneIds.every((id) => !identities.has(id)))
-      return { kind: "primary" } as const;
-    const first = timeAxisKey(linked[0]);
-    if (primary(linked[0]) && linked.every(primary))
-      return { kind: "primary" } as const;
-    if (
-      !first ||
-      !borrowedAxis(
-        {
-          ...row,
-          linkedSceneIds: row.linkedSceneIds.filter((id) => identities.has(id)),
-        },
-        identities,
-      )
-    )
-      return null;
-    return first;
-  }
 
   const groups = new Map<string, Candidate[]>();
   const undetermined: Undetermined[] = [];
@@ -333,8 +293,8 @@ export async function buildAuthorOrderGraphs(
       undetermined.push({ orderId, reason: "missing-end" });
       continue;
     }
-    const left = axis(before);
-    const right = axis(after);
+    const left = authorTimeAxis(before, identities);
+    const right = authorTimeAxis(after, identities);
     if (!left || !right) {
       undetermined.push({ orderId, reason: "no-axis" });
       continue;

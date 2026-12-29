@@ -1,3 +1,4 @@
+import { hasChronicleDate } from "@/../electron/shared/readDomain/features/chronicle/chronicleSpan";
 import type { EventPrecision } from "@/db/schema";
 import type { ChronicleCalendar } from "@/features/chronicle/chronicleTime";
 import type { Binding } from "@/features/editor/sceneMeta/sceneScopeTypes";
@@ -26,6 +27,8 @@ import {
   sceneNodeId,
   snapshotAdapterInput,
 } from "./adapterTypes";
+import type { ChronicleLayoutScene } from "./chronicleTemporalLayout";
+import type { StoryOrderDomainRow } from "./storyOrderAdapter";
 import {
   endpointPrecedes,
   makeAbsoluteConstraint,
@@ -54,6 +57,37 @@ export interface SceneTemporalDomainRow {
   readonly chronicleEndMinute: number | null;
   readonly chronicleEndGranularity: string;
   readonly chroniclePrecision: string;
+}
+
+export function toChronicleLayoutScene(
+  row: Pick<
+    SceneTemporalDomainRow,
+    | "sceneId"
+    | "queryIdentity"
+    | "chronicleStartTime"
+    | "chronicleStartMinute"
+    | "chronicleStartGranularity"
+    | "chroniclePrecision"
+  > &
+    Pick<StoryOrderDomainRow, "storyTimeOrder">,
+): ChronicleLayoutScene {
+  const date = {
+    startTime: row.chronicleStartTime,
+    startMinute: row.chronicleStartMinute,
+    startGranularity: row.chronicleStartGranularity,
+  };
+  return {
+    id: row.sceneId,
+    timeAxis: row.queryIdentity,
+    date: hasChronicleDate(date) ? date : null,
+    certainty:
+      row.chroniclePrecision === "exact"
+        ? "確定"
+        : row.chroniclePrecision === "approx"
+          ? "おおよそ"
+          : "不明",
+    sceneTimeAxisOrder: row.storyTimeOrder,
+  };
 }
 
 export interface SceneTemporalProjectionContext {

@@ -8391,6 +8391,9 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "list_scene_lens_for_project",
       "list_system_fonts",
       "map_write_bundle",
+      "narrative_author_order_cancel",
+      "narrative_author_order_create",
+      "narrative_author_order_list",
       "narrative_extraction_append_decision",
       "narrative_extraction_append_human_decision",
       "narrative_extraction_append_revision",
@@ -15941,6 +15944,53 @@ describe("resolveRequiredAiKeyAndSettings is shared, not copied (MP-3b, DR-MP3-1
       resolveRequiredAiKeyAndSettings(backend, {}, { backend, shell: {} }, "c"),
     ).rejects.toThrow("IPC_SECRETS_UNAVAILABLE");
     expect(settingsReads).toHaveLength(1);
+  });
+});
+
+describe("作者の前後関係の端が null の場合", () => {
+  it("取り消しでは null をそのまま Native に渡す", async () => {
+    const cancel = vi.fn(async () => "{}");
+    const backend = {
+      narrativeAuthorOrderCancel: cancel,
+    } as unknown as NapiBackendLike;
+    for (const seen of [
+      { before: null, after: 1 },
+      { before: 1, after: null },
+    ]) {
+      const payload = {
+        ...mutationIdentity("cancel"),
+        orderId: "id",
+        rowVersion: 0,
+        seen,
+      };
+      await NAPI_COMMANDS.narrative_author_order_cancel.run(
+        backend,
+        { payload },
+        {} as never,
+      );
+      expect(cancel).toHaveBeenLastCalledWith(payload);
+    }
+  });
+
+  it("登録では null を Native に渡さず拒む", async () => {
+    const create = vi.fn(async () => "{}");
+    const backend = {
+      narrativeAuthorOrderCreate: create,
+    } as unknown as NapiBackendLike;
+    const payload = {
+      ...mutationIdentity("create"),
+      before: { kind: "scene", sceneId: "s" },
+      after: { kind: "event", eventId: "e" },
+      seen: { before: null, after: 1 },
+    };
+    await expect(
+      NAPI_COMMANDS.narrative_author_order_create.run(
+        backend,
+        { payload },
+        {} as never,
+      ),
+    ).rejects.toThrow("invalid scene seen");
+    expect(create).not.toHaveBeenCalled();
   });
 });
 

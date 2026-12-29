@@ -21,7 +21,7 @@ import {
 describe("toolDefinitions", () => {
   it("legacy の全 tool が再開時の露出の分類表に載っている", () => {
     expect(Object.keys(AGENT_RUN_TOOL_EXPOSURE).sort()).toEqual(
-      AGENT_TOOLS.map(({ name }) => name).sort(),
+      [...AGENT_TOOLS.map(({ name }) => name), "show_figure"].sort(),
     );
   });
 
@@ -201,7 +201,8 @@ describe("toolDefinitions", () => {
     for (const name of SESSION_PLAN_TOOL_NAMES) {
       expect(legacyNames).not.toContain(name);
     }
-    expect(legacyNames.sort()).toEqual(
+    expect(legacyNames).not.toContain("show_figure");
+    expect([...legacyNames, "show_figure"].sort()).toEqual(
       MANIFEST_TOOL_NAMES.filter(
         (name) => !SESSION_PLAN_TOOL_NAMES.includes(name),
       ).sort(),

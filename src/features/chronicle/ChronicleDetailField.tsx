@@ -37,8 +37,13 @@ import {
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
   externalDocumentStateKey,
+  useExternalReloadNonce,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
+import {
+  holdConflict,
+  KeepInterruptedError,
+} from "@/features/concurrency/keepConflictHold";
 import {
   captureMutationAuthority,
   isCurrentMutationAuthority,
@@ -55,6 +60,7 @@ import {
 import { watchOpenedTabs } from "@/features/editor/centerOpenSaveFailure";
 import { keepMineInStandaloneEditor } from "@/features/editor/standaloneKeepMine";
 import { debugLog, errorDetail } from "@/lib/debugLog";
+import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
 import { toast } from "sonner";
 import type { ChronicleWriteOptions } from "@/application/chronicle/chronicleCommands";
 
@@ -121,8 +127,14 @@ export function ChronicleDetailField({
   const editGenerationRef = useRef(0);
   const compositionGenerationRef = useRef(0);
   const composingRef = useRef(false);
-  /** 「保持」で書く間は、押した時の編集の世代。 */
-  const keepGenerationRef = useRef<number | null>(null);
+  /** 「保持」で書く間は、押した時の編集の世代と、選ぶ前に読んだ詳細。 */
+  const keepRef = useRef<{
+    generation: number;
+    detail: string;
+    held: ReturnType<typeof holdConflict>;
+    /** 外の書込みが分かり、書かずに取りやめた。 */
+    stopped: boolean;
+  } | null>(null);
   const editorInstanceIdRef = useRef(createEditorInstanceId("event-mini"));
   /** 中央がこの本文を持つ間と、その後の読み直しまで true。受け渡しの hook が設定する。 */
   const bodyBlockedRef = useRef(false);
@@ -132,9 +144,7 @@ export function ChronicleDetailField({
     [event.id],
   );
   const documentStateKey = externalDocumentStateKey(documentKey);
-  const externalReloadNonce = useExternalWriteStore(
-    (state) => state.reloadNonce[documentStateKey] ?? 0,
-  );
+  const externalReloadNonce = useExternalReloadNonce(documentKey);
   const hasExternalConflict = useExternalWriteStore((state) =>
     state.conflicts.some(
       (conflict) =>
@@ -272,7 +282,7 @@ export function ChronicleDetailField({
       const saveGeneration = editGenerationRef.current;
       const detail = contentRef.current;
       const baseVersion = loadedVersionRef.current;
-      const keepGeneration = keepGenerationRef.current;
+      const keep = keepRef.current;
       // 欄が外れた後のやり直し、戻した下書き、触らず「保持」した後の最初の保存、手元より
       // 新しい版の行を見た後の保存は、土台の詳細が変わっていたら書かない。パネルは版を
       // 大きい方で書くので、版の衝突では上書きが止まらない。読みと書きは順番待ちの中で行う。
@@ -280,8 +290,18 @@ export function ChronicleDetailField({
         const latest = await getEvent(getCurrentProjectId(), event.id);
         if (!latest) throw new Error(`Event '${event.id}' no longer exists`);
         const currentDetail = latest.detail ?? "";
-        if (keepGeneration !== null) {
-          assertUntouchedSince(keepGeneration);
+        if (keep !== null) {
+          assertUntouchedSince(keep.generation);
+          keep.held.assertCurrent(() => {
+            keep.stopped = true;
+          });
+          // 保持が読んだ後に、外の書込みが詳細を替えた。
+          if (currentDetail !== keep.detail) {
+            keep.stopped = true;
+            throw new KeepInterruptedError(
+              "Chronicle detail changed while it was being kept",
+            );
+          }
           // 保持を選んだ時の詳細を、外れた後の比較の土台にする。
           savedDetailRef.current = currentDetail;
         } else if (
@@ -313,7 +333,7 @@ export function ChronicleDetailField({
         ...(options?.preexistingDraft === true
           ? { preexistingDraft: true }
           : {}),
-        ...(keepGeneration !== null ||
+        ...(keep !== null ||
         retiredRef.current ||
         verifyBaseRef.current ||
         rowVersionRef.current > loadedVersionRef.current
@@ -390,6 +410,7 @@ export function ChronicleDetailField({
       getCurrentProjectId(),
       getCurrentProjectId,
     );
+    const held = holdConflict(documentKey);
     const generation = editGenerationRef.current;
     const compositionGeneration = compositionGenerationRef.current;
     const titleActivity = readTitleActivity?.();
@@ -405,6 +426,7 @@ export function ChronicleDetailField({
     let latest: EventRow | null;
     try {
       latest = await getEvent(authority.projectId, event.id);
+      await held.confirmRead();
     } catch (error) {
       assertCurrentOwner();
       throw error;
@@ -429,19 +451,29 @@ export function ChronicleDetailField({
       detailDirtyRef.current &&
       !isSameDetail(contentRef.current, savedDetailRef.current)
     ) {
-      keepGenerationRef.current = generation;
+      const keep = {
+        generation,
+        detail: latest.detail ?? "",
+        held,
+        stopped: false,
+      };
+      keepRef.current = keep;
       try {
         resume();
         schedule();
         await flush();
       } catch (error) {
-        // 打ち足した分は、帯を残したまま自動で書かない。
-        if (editGenerationRef.current !== generation || composingRef.current) {
+        // 保持を取りやめた時は帯を残し、自動で書かない（pause の effect は走り直さない）。
+        if (
+          editGenerationRef.current !== generation ||
+          composingRef.current ||
+          keep.stopped
+        ) {
           pause();
         }
         throw error;
       } finally {
-        keepGenerationRef.current = null;
+        keepRef.current = null;
       }
     } else {
       // 触っていない本文は書かず、外の変更を残す。土台は動かさず、次の保存は照合する。
@@ -454,12 +486,28 @@ export function ChronicleDetailField({
           .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
       }
     }
-    // 本文は中央が持つ。中央に版を取り直させて保存させる。
-    if (bodyBlockedRef.current) await keepMineInStandaloneEditor(documentKey);
+    try {
+      held.assertCurrent();
+      if (bodyBlockedRef.current) {
+        // 詳細の保存を待つ間に、帯の出ない書込みが通り過ぎた可能性がある。
+        await held.confirmRead();
+        assertCurrentOwner();
+        assertUntouchedSince(generation);
+      }
+      // 本文は中央が持つ。中央に版を取り直させて保存させる。
+      if (bodyBlockedRef.current) await keepMineInStandaloneEditor(documentKey);
+    } catch (error) {
+      assertCurrentOwner();
+      // 照合の間に中央の帯で解決されていれば、再開の合図はもう来ない。
+      // 中央の保持が取りやめた時も、帯が残るなら自動保存は止めたままにする。
+      if (hasExternalEditConflictForStateKey(documentStateKey)) pause();
+      throw error;
+    }
   }, [
     assertUntouchedSince,
     cancel,
     documentKey,
+    documentStateKey,
     event.id,
     flush,
     onResolveExternalVersion,

@@ -3401,6 +3401,16 @@ it.each(
 );
 
 describe("AgentRun approval port contract against Native", () => {
+  it("returns the next Run version on approval", async () => {
+    const { recorder, approval, pending } = await approvalFixture();
+    await recorder.openApproval(approval);
+    const decided = await recorder.decideApproval({
+      ...pending,
+      decision: "approved",
+    });
+    expect(decided.version).toBe(pending.expectedVersion + 1);
+  });
+
   it("stores a null resolution when an approval is superseded", async () => {
     const { native, recorder, runId, approval, pending } =
       await approvalFixture();

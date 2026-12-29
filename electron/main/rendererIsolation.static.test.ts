@@ -142,6 +142,25 @@ it("keeps local memory embedding out of renderer IPC", () => {
 });
 
 describe("(c) CSP", () => {
+  it("静的ページの枠と応答は allow-scripts 以外の権限を持たない", async () => {
+    const { CHAT_PAGE_SANDBOX, CHAT_PAGE_URL } =
+      await import("../shared/chatPageBridge.js");
+    const { VIEW_CONTENT_SECURITY_POLICY } = await import("./protocol.js");
+    expect(CHAT_PAGE_URL).toBe("app://view/");
+    expect(CHAT_PAGE_SANDBOX).toBe("allow-scripts");
+    expect(VIEW_CONTENT_SECURITY_POLICY).toBe(
+      "default-src 'none'; script-src app://view/bridge-static.js; " +
+        "style-src 'unsafe-inline'; img-src data: blob:; font-src data:; " +
+        "form-action 'none'; base-uri 'none'; frame-ancestors app://bundle; sandbox allow-scripts",
+    );
+    expect(APP_CONTENT_SECURITY_POLICY).toBe(
+      "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; " +
+        "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; " +
+        "font-src 'self' data:; connect-src 'self'; object-src 'none'; " +
+        "base-uri 'self'; form-action 'self'; frame-src app://view",
+    );
+  });
+
   it("script-src は unsafe-inline・unsafe-eval・外部 origin を含まない", () => {
     const scriptSrc = APP_CONTENT_SECURITY_POLICY.split(";")
       .map((part) => part.trim().split(/\s+/))
@@ -863,21 +882,28 @@ describe("DA-2: spellchecker、grant を伴わない activation、gate の entry
     // Native module.
     expect(text).not.toMatch(/@mastra\b/);
     expect(text).not.toMatch(/from\s+["'][^"']*native[^"']*["']/i);
-    // The wire imports only the shared M4 names, UI definitions and settings catalog.
-    const wire = stripComments(
-      readFileSync(
-        path.join(REPO, "electron/shared/mastraAgentTurnWire.ts"),
-        "utf8",
-      ),
-    );
-    const wireImports = [
-      ...wire.matchAll(/^\s*import\b[\s\S]*?from\s+["']([^"']+)["']/gm),
-    ].map((match) => match[1]);
-    expect(wireImports).toEqual([
+    // 図の検査も含め、wire の依存先を共有モジュールに限る。
+    const sharedImports = (file: string) => {
+      const source = stripComments(
+        readFileSync(path.join(REPO, "electron/shared", file), "utf8"),
+      );
+      return [
+        ...source.matchAll(/^\s*import\b[\s\S]*?from\s+["']([^"']+)["']/gm),
+      ].map((match) => match[1]);
+    };
+    expect(sharedImports("mastraAgentTurnWire.ts")).toEqual([
       "./agentReadToolDefinitions.js",
       "./mastraUiToolDefinitions.js",
       "./agentSettingCatalog.js",
+      "./chatFigure.js",
+      "./chatFigureTool.js",
     ]);
+    expect(sharedImports("chatFigureTool.ts")).toEqual([
+      "./chatFigureAvailability.js",
+      "./chatFigure.js",
+    ]);
+    expect(sharedImports("chatFigure.ts")).toEqual([]);
+    expect(sharedImports("chatFigureAvailability.ts")).toEqual([]);
     const toolNames = stripComments(
       readFileSync(
         path.join(REPO, "electron/shared/agentReadToolDefinitions.ts"),

@@ -119,6 +119,7 @@ export async function loadWritingStatsData(
       .select({
         id: changeEvents.id,
         timestamp: changeEvents.timestamp,
+        opType: changeEvents.opType,
         payload: changeEvents.payload,
       })
       .from(changeEvents)
@@ -135,10 +136,20 @@ export async function loadWritingStatsData(
     getProjectUsageSummary(projectId).catch(() => null),
   ]);
 
-  const events: WritingEvent[] = rows.map((r) => ({
-    timestamp: r.timestamp,
-    chars: insertedCharsForEvent(r.id, r.payload),
-  }));
+  const events: WritingEvent[] = rows
+    .filter(({ opType, payload }) => {
+      if (opType !== "scene.content_update") return true;
+      try {
+        const parsed = JSON.parse(payload) as { via?: unknown } | null;
+        return parsed?.via !== "codexRename";
+      } catch {
+        return true;
+      }
+    })
+    .map((r) => ({
+      timestamp: r.timestamp,
+      chars: insertedCharsForEvent(r.id, r.payload),
+    }));
 
   const attribution: AttributionTotals = {
     human: 0,
