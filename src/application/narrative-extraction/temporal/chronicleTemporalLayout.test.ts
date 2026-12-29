@@ -266,6 +266,30 @@ it("uses the displayed stage of shifted anchors for approximate date bands", () 
   expect(x.earliestStage).toBeGreaterThan(a.stage!);
 });
 
+it("keeps the later bound of approximate date bands at the anchor's latest stage", () => {
+  const result = buildChronicleTemporalLayout(
+    input(
+      [
+        event("a", 1),
+        event("c", 5),
+        event("p", null),
+        event("q", null),
+        event("r", null),
+        event("x", 3, "おおよそ"),
+      ],
+      {
+        registrations: [
+          { id: "p-q", beforeId: "p", afterId: "q", createdOrder: 0 },
+          { id: "q-r", beforeId: "q", afterId: "r", createdOrder: 1 },
+        ],
+        calendar,
+      },
+    ),
+  );
+  const x = result.sections.find(({ id }) => id === "x")!;
+  expect(x).toMatchObject({ earliestStage: 1, latestStage: 1, stage: 1 });
+});
+
 it("keeps approximate dates provisional and unrelated events undetermined", () => {
   const result = buildChronicleTemporalLayout(
     input([event("approx", 1, "おおよそ"), event("other", 2)]),

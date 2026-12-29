@@ -270,10 +270,15 @@ export function buildChronicleTemporalLayout(
     return value;
   };
   for (const { id } of nodes) reverseVisit(id);
-  const displayStage = (id: string) =>
-    incoming.get(id)!.length === 0 && outgoing.get(id)!.length > 0
-      ? Math.min(...outgoing.get(id)!.map(({ to }) => depth.get(to)! - 1))
-      : depth.get(id)!;
+  // 入る線が無く出る線だけある節は、出る線の先の段の手前へ寄せて表示する。
+  const displayStages = new Map<string, number>();
+  for (const { id } of nodes)
+    displayStages.set(
+      id,
+      incoming.get(id)!.length === 0 && outgoing.get(id)!.length > 0
+        ? Math.min(...outgoing.get(id)!.map(({ to }) => depth.get(to)! - 1))
+        : depth.get(id)!,
+    );
   const sections: ChronicleTemporalLayoutSection[] = [];
   const storageEventIds: string[] = [];
   for (const { id, sourceId, kind, date, certainty } of nodes) {
@@ -298,10 +303,10 @@ export function buildChronicleTemporalLayout(
           if (order === "before")
             earliestStage = Math.max(
               earliestStage,
-              displayStage(anchor.id) + 1,
+              displayStages.get(anchor.id)! + 1,
             );
           if (order === "after")
-            latestStage = Math.min(latestStage, displayStage(anchor.id) - 1);
+            latestStage = Math.min(latestStage, latest.get(anchor.id)! - 1);
         }
         // 見込みだけで段を増やさず、間に空きがなければ隣接する段を帯にする。
         earliestStage = Math.min(earliestStage, maxDepth);
@@ -312,7 +317,7 @@ export function buildChronicleTemporalLayout(
     }
     const stage =
       before.length === 0 && after.length > 0
-        ? displayStage(id)
+        ? displayStages.get(id)!
         : earliestStage;
     sections.push({
       id: sourceId,
