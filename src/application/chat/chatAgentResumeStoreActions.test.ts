@@ -19,6 +19,7 @@ import {
 
 const mocks = vi.hoisted(() => ({
   enabled: true,
+  figures: false,
   restricted: false,
   englishUnloaded: false,
   approvalEnabled: false,
@@ -42,6 +43,11 @@ const mocks = vi.hoisted(() => ({
   recall: vi.fn(),
   beforeLoad: vi.fn(),
   reserveTimelapse: vi.fn(() => ({ commit: vi.fn(), discard: vi.fn() })),
+}));
+vi.mock("@/../electron/shared/chatFigureAvailability", () => ({
+  get CHAT_FIGURES_OPEN() {
+    return mocks.figures;
+  },
 }));
 vi.mock("sonner", () => ({ toast: { error: mocks.toast } }));
 vi.mock("@/features/codex/context/codexHiddenFromAi", async (original) => ({
@@ -343,6 +349,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  mocks.figures = false;
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -2736,6 +2743,38 @@ function nonSceneClaim(activeSceneId: string | null = "origin", batch = false) {
     sql.includes("codex_entries") ? [target.id] : [],
   );
 }
+
+it.each([true, false])(
+  "再開用の道具に合わせて図の指示を選ぶ（定義あり: %s）",
+  async (available) => {
+    mocks.figures = true;
+    const { resume, chat } = await setup();
+    chat.setState({
+      sessionAgentToolsSnapshot: [
+        {
+          name: available ? "show_figure" : "get_scene",
+          description: "道具",
+          inputSchema: { type: "object", properties: {}, required: [] },
+        },
+      ],
+    });
+    await resume!();
+    expect(mocks.prepare.mock.calls[0][0].showFigureAvailable).toBe(available);
+  },
+);
+
+it("対象なしの再開では図にも控えの場面と最後の状態の判定を渡す", async () => {
+  mocks.figures = true;
+  nonSceneClaim();
+  const { resume, chat } = await setup();
+  chat.setState({ activeSceneId: "different", chatScope: "project" });
+  await resume!();
+  expect(mocks.prepare.mock.calls[0]?.[0].figureResumeAnchor).toEqual({
+    anchorSceneId: "origin",
+    checkLatest: true,
+  });
+  expect(mocks.send).toHaveBeenCalledOnce();
+});
 
 it.each([false, true])(
   "作品全体の照合は今の場面でなく控えの場面で送る（batch: %s）",

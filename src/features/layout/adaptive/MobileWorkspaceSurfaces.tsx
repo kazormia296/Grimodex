@@ -533,6 +533,7 @@ function ConnectedAiSurface({
           id: message.id,
           role: message.role as "user" | "assistant",
           text: message.content,
+          metadata: message.metadata,
           streaming:
             isStreaming &&
             index === visible.length - 1 &&

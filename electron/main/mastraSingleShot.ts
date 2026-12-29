@@ -245,6 +245,12 @@ export function singleShotAgentBackend(
   return new Proxy(backend, {
     get(target, property) {
       if (property === "sendAgentMessage") return send;
+      if (
+        property === "sendInlineAiStream" &&
+        typeof target.sendInlineAiStream === "function"
+      ) {
+        return streamShotSend(target, property, open, roundTrip);
+      }
       if (property === "abortChatStream") {
         return async (executionId: string) => {
           controllers.get(executionId)?.abort();
@@ -257,17 +263,13 @@ export function singleShotAgentBackend(
   });
 }
 
-export function streamShotBackend(
+function streamShotSend(
   backend: NapiBackendLike,
+  method: "sendChatMessageStream" | "sendInlineAiStream",
   open: boolean,
   roundTrip?: SingleShotRoundTrip,
-): NapiBackendLike {
-  if (!open) return backend;
-  const send: NapiBackendLike["sendChatMessageStream"] = async (
-    args,
-    settings,
-    apiKey,
-  ) => {
+): NapiBackendLike["sendChatMessageStream"] {
+  return async (args, settings, apiKey) => {
     if (
       !isRecord(args) ||
       typeof args.streamId !== "string" ||
@@ -282,7 +284,11 @@ export function streamShotBackend(
           typeof message.content === "string",
       )
     ) {
-      throw new Error("invalid messages for send_chat_message_stream");
+      const command =
+        method === "sendInlineAiStream"
+          ? "send_inline_ai_stream"
+          : "send_chat_message_stream";
+      throw new Error(`invalid messages for ${command}`);
     }
     const run = roundTrip ?? loadMastraRoundTrip(open);
     const dispose = mainRoundTripStreamTap.register(args.streamId, () => {});
@@ -296,7 +302,7 @@ export function streamShotBackend(
             ? settings.provider
             : null,
         async send(request) {
-          await backend.sendChatMessageStream(request, settings, apiKey);
+          await backend[method]!(request, settings, apiKey);
           return { blocks: [], stopReason: "end_turn" };
         },
       });
@@ -304,6 +310,20 @@ export function streamShotBackend(
       dispose();
     }
   };
+}
+
+export function streamShotBackend(
+  backend: NapiBackendLike,
+  open: boolean,
+  roundTrip?: SingleShotRoundTrip,
+): NapiBackendLike {
+  if (!open) return backend;
+  const send = streamShotSend(
+    backend,
+    "sendChatMessageStream",
+    open,
+    roundTrip,
+  );
   return new Proxy(backend, {
     get(target, property) {
       if (property === "sendChatMessageStream") return send;

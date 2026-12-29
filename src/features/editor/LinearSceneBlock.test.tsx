@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, waitFor, act } from "@testing-library/react";
 import type { Editor } from "@tiptap/core";
 import { getDocText } from "@/features/editor/RubyNode";
@@ -66,8 +66,13 @@ vi.mock("@tiptap/react", async (importOriginal) => {
 });
 
 const mockSaveBeatsOnly = vi.hoisted(() => vi.fn());
+const keepBanner = vi.hoisted(() => ({
+  onKeepMine: async () => {},
+  version: vi.fn(),
+}));
 vi.mock("@/features/tree/api", () => ({
   loadSceneFull: mockLoadSceneFull,
+  getSceneVersion: keepBanner.version,
   saveSceneBeatsOnly: mockSaveBeatsOnly,
 }));
 // Grid の書込みの直前の読み（loadBeatOperationTarget）は、各試験の偽の DB の列を返す模型にする。
@@ -288,7 +293,10 @@ vi.mock("@/features/editor/editorSessionStore", () => ({
 // conflict バナーは i18n + tabStore に依存するので描画だけ落とす
 // (バナー自体の挙動は ExternalEditConflictBanner 側の責務)。
 vi.mock("@/features/editor/ExternalEditConflictBanner", () => ({
-  ExternalEditConflictBanner: () => null,
+  ExternalEditConflictBanner: (props: { onKeepMine: () => Promise<void> }) => {
+    keepBanner.onKeepMine = props.onKeepMine;
+    return null;
+  },
 }));
 
 class StubResizeObserver {
@@ -350,6 +358,11 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
 import { useSceneContentStore } from "@/features/editor/sceneContentStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import {
+  holdConflict,
+  setUnseenWriteDelivery,
+} from "@/features/concurrency/keepConflictHold";
+import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import { useProjectStore } from "@/features/project/projectStore";
 import {
@@ -2183,5 +2196,249 @@ describe("LinearSceneBlock: 画面を通さない書込みの後の版の引継�
       expect(getDocText(editor.state.doc)).toContain("反映後は"),
     );
     unmount();
+  });
+});
+
+describe("LinearSceneBlock: 帯の保持の途中に届く 2 件目", () => {
+  const SCENE_ID = "scene-0001";
+  const documentKey = {
+    kind: "tree",
+    id: SCENE_ID,
+    storage: "database",
+  } as const;
+  const push = () =>
+    useExternalWriteStore.getState().pushConflict({
+      documentKey,
+      sceneId: SCENE_ID,
+      domain: "editor",
+      opType: "doc.step",
+      entityId: SCENE_ID,
+    });
+  afterEach(() => {
+    vi.useRealTimers();
+    setUnseenWriteDelivery(null);
+    useExternalWriteStore.getState().clear();
+  });
+
+  it.each([
+    ["先", "自動保存"],
+    ["先", "保存"],
+    ["後", "自動保存"],
+    ["後", "保存"],
+  ])(
+    "版の読みの間に書かれたら取りやめ、書かない（通知が%s、後の%s）",
+    async (order, trigger) => {
+      const db = { version: 0, content: MENTION_CONTENT };
+      mockLoadSceneFull.mockImplementation(async () => ({
+        ...db,
+        unplacedBeatsDoc: "[]",
+        projectId: TEST_PROJECT_ID,
+      }));
+      mockPersist.mockReset();
+      mockPersist.mockImplementation(
+        async (
+          id: string,
+          doc: { toJSON(): unknown },
+          options: { baseVersion?: number },
+        ) => {
+          if (options.baseVersion !== db.version)
+            throw new Error(`scene content conflict: ${id}`);
+          db.content = JSON.stringify(doc.toJSON());
+          db.version += 1;
+          return {
+            contentJson: db.content,
+            placedBeatPreview: null,
+            unplacedBeatPreview: null,
+            contentVersion: db.version,
+            contentUpdatedAt: "",
+            dbTransactionCount: 1,
+            foreshadowRows: [],
+          };
+        },
+      );
+      useTreeStore.setState({
+        projectId: TEST_PROJECT_ID,
+        nodes: [{ id: SCENE_ID, nodeType: "scene", sourceUri: null } as never],
+      });
+      const { unmount } = renderBlock();
+      await waitFor(() => {
+        expect(lastEditor().isEditable).toBe(true);
+        expect(getDocText(lastEditor().state.doc)).toContain("主人公は");
+      });
+      await act(async () => {});
+      act(() => push());
+      vi.useFakeTimers();
+      act(() => {
+        lastEditor().commands.insertContentAt(1, "追記");
+      });
+      let versionRead = false;
+      keepBanner.version.mockImplementationOnce(async () => {
+        Object.assign(db, { version: 2, content: "2 件目" });
+        if (order === "先") push();
+        versionRead = true;
+        return db.version;
+      });
+      setUnseenWriteDelivery(() => async () => {
+        if (order === "後" && versionRead) push();
+      });
+      await act(async () => {
+        // 帯と同じく、成功した時だけ外す。
+        await keepBanner.onKeepMine().then(
+          () => useExternalWriteStore.getState().shiftConflict(documentKey),
+          () => {},
+        );
+      });
+      if (trigger === "保存") {
+        await act(async () => {
+          await saveScene(SCENE_ID).catch(() => {});
+        });
+      } else {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(600_000 + 5_000);
+        });
+      }
+      expect(db.content).toBe("2 件目");
+      if (trigger === "自動保存") expect(mockPersist).not.toHaveBeenCalled();
+      expect(useExternalWriteStore.getState().conflicts).toHaveLength(1);
+      unmount();
+    },
+  );
+});
+
+describe("LinearSceneBlock: 保持の確認を待つ間に画面を外す", () => {
+  const SCENE_ID = "scene-0001";
+  const documentKey = {
+    kind: "tree",
+    id: SCENE_ID,
+    storage: "database",
+  } as const;
+  const push = () =>
+    useExternalWriteStore.getState().pushConflict({
+      documentKey,
+      sceneId: SCENE_ID,
+      domain: "editor",
+      opType: "doc.step",
+      entityId: SCENE_ID,
+    });
+  afterEach(() => {
+    vi.useRealTimers();
+    setUnseenWriteDelivery(null);
+    useExternalWriteStore.getState().clear();
+  });
+
+  it.each([
+    [
+      "版の読みの間に画面を外したら、保持を取りやめて帯を残し、書かない",
+      "版の読みの間",
+      true,
+    ],
+    [
+      "照合の間に画面を外したら、保持を取りやめて帯を残し、書かない",
+      "照合の間",
+      true,
+    ],
+    ["画面を外さなければ、版を読み直して書き、帯を外す", "版の読みの間", false],
+  ])("%s", async (_title, cut, leave) => {
+    const db = { version: 0, content: MENTION_CONTENT };
+    mockLoadSceneFull.mockImplementation(async () => ({
+      ...db,
+      unplacedBeatsDoc: "[]",
+      projectId: TEST_PROJECT_ID,
+    }));
+    mockPersist.mockReset();
+    mockPersist.mockImplementation(
+      async (
+        id: string,
+        doc: { toJSON(): unknown },
+        options: { baseVersion?: number },
+      ) => {
+        if (options.baseVersion !== db.version)
+          throw new Error(`scene content conflict: ${id}`);
+        db.content = JSON.stringify(doc.toJSON());
+        db.version += 1;
+        return {
+          contentJson: db.content,
+          placedBeatPreview: null,
+          unplacedBeatPreview: null,
+          contentVersion: db.version,
+          contentUpdatedAt: "",
+          dbTransactionCount: 1,
+          foreshadowRows: [],
+        };
+      },
+    );
+    useTreeStore.setState({
+      projectId: TEST_PROJECT_ID,
+      nodes: [{ id: SCENE_ID, nodeType: "scene", sourceUri: null } as never],
+    });
+    const view = renderBlock();
+    await waitFor(() => {
+      expect(lastEditor().isEditable).toBe(true);
+      expect(getDocText(lastEditor().state.doc)).toContain("主人公は");
+    });
+    await act(async () => {});
+    // 帯の原因になる外の書込み（版と本文を進める）。
+    Object.assign(db, { version: 2, content: "2 件目" });
+    act(() => push());
+    vi.useFakeTimers();
+    act(() => {
+      lastEditor().commands.insertContentAt(1, "追記");
+    });
+    let settleVersion: (() => void) | undefined;
+    let settleDelivery: (() => void) | undefined;
+    if (cut === "版の読みの間") {
+      keepBanner.version.mockImplementationOnce(
+        () =>
+          new Promise<number>((resolve) => {
+            settleVersion = () => resolve(db.version);
+          }),
+      );
+      setUnseenWriteDelivery(() => async () => {});
+    } else {
+      keepBanner.version.mockImplementationOnce(async () => db.version);
+      setUnseenWriteDelivery(
+        () => () =>
+          new Promise<void>((resolve) => {
+            settleDelivery = resolve;
+          }),
+      );
+    }
+    // 帯（ExternalEditConflictBanner）と同じ順で、押した時に保持を開き、成功した時だけ外す。
+    const held = holdConflict(documentKey);
+    const kept = keepBanner.onKeepMine().then(
+      () => held.release(),
+      (error: unknown) => error,
+    );
+    await act(async () => {});
+    // 待つ間に再描画を挟んでも、保持は取りやめない。
+    view.rerender(
+      <LinearSceneBlock
+        sceneId={SCENE_ID}
+        isMounted={true}
+        isActive={false}
+        placeholderHeight={300}
+        onHeightChange={() => {}}
+        onFocus={() => {}}
+      />,
+    );
+    if (leave) view.unmount();
+    await act(async () => {
+      settleVersion?.();
+      settleDelivery?.();
+    });
+    const outcome = await kept;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(600_000 + 5_000);
+    });
+    if (leave) {
+      expect(outcome).toBeInstanceOf(AlreadyNotifiedSaveError);
+      expect(useExternalWriteStore.getState().conflicts).toHaveLength(1);
+      expect(mockPersist).not.toHaveBeenCalled();
+    } else {
+      expect(outcome).toBe(true);
+      expect(useExternalWriteStore.getState().conflicts).toHaveLength(0);
+      expect(mockPersist).toHaveBeenCalledTimes(1);
+      expect(mockPersist.mock.calls[0]?.[2]).toMatchObject({ baseVersion: 2 });
+    }
   });
 });

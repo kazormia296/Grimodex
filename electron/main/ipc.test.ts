@@ -9645,6 +9645,72 @@ describe("NIR-1 router sender binding", () => {
     },
   );
 
+  it.each([false, true])(
+    "inline は門 %s で送信だけを切り替え、中断は同じ Native に渡す",
+    async (open) => {
+      vi.spyOn(mastraGate, "openMastraAgentTurnGate").mockReturnValue(open);
+      const run = vi.fn(runRoundTrip);
+      const load = vi
+        .spyOn(mastraLoader, "loadMastraRoundTrip")
+        .mockReturnValue(run);
+      const settings = { provider: "ollama", model: "fixture-model" };
+      const stream = deferred<void>();
+      const sendInlineAiStream = vi.fn(() => stream.promise);
+      const abortInlineAiStream = vi.fn(async () => {
+        stream.resolve();
+        return true;
+      });
+      registerIpcRouter(
+        {
+          getAiSettings: async () => JSON.stringify(settings),
+          sendInlineAiStream,
+          abortInlineAiStream,
+        } as unknown as NapiBackendLike,
+        {},
+        { resolveApiKeyForRequest: () => "fixture" },
+      );
+      const streamId = "inline-execution";
+      const request = {
+        streamId,
+        messages: [{ role: "user", content: "本文" }],
+        provider: null,
+        model: null,
+        apiVariant: null,
+        endpointId: null,
+        auditContext: {
+          expectedWorkspacePath: "/workspace",
+          projectId: "project",
+          operationId: "operation",
+          executionId: streamId,
+          parentExecutionId: null,
+          pathId: "inline_ai_stream",
+        },
+      };
+      const invoke = invokeHandler();
+      const event = { sender: { id: 42 } };
+      const pending = invoke(event, "send_inline_ai_stream", request);
+      await vi.waitFor(() => expect(sendInlineAiStream).toHaveBeenCalledOnce());
+      expect(
+        await invoke(event, "abort_inline_ai_stream", { streamId }),
+      ).toEqual({
+        ok: true,
+        value: {
+          abortCommandAcknowledged: true,
+          transportTerminationObserved: true,
+        },
+      });
+      expect(abortInlineAiStream).toHaveBeenCalledExactlyOnceWith(streamId);
+      expect(await pending).toEqual({ ok: true, value: null });
+      expect(load).toHaveBeenCalledTimes(open ? 1 : 0);
+      expect(run).toHaveBeenCalledTimes(open ? 1 : 0);
+      expect(sendInlineAiStream).toHaveBeenCalledExactlyOnceWith(
+        request,
+        settings,
+        "fixture",
+      );
+    },
+  );
+
   describe("単発送信の 1 往復", () => {
     const args = {
       messages: [{ role: "user", content: "fixture" }],
