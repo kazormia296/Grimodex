@@ -88,6 +88,8 @@ interface ChronicleBulkInvokePayload {
   projectId: string;
   sessionId: string;
   surface: "manual";
+  /** Manual panel bulk edits are human-direct; Main derives the route from this. */
+  origin: "human";
   operations: ChronicleBulkOperation[];
 }
 
@@ -189,6 +191,7 @@ export async function uiMutateChronicleBulk(
       projectId: authority.projectId,
       sessionId: getRecorderSessionId(),
       surface: "manual",
+      origin: "human",
       operations: stableOperations,
     }),
   );

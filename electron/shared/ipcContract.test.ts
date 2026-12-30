@@ -16120,6 +16120,32 @@ describe("resolveRequiredAiKeyAndSettings is shared, not copied (MP-3b, DR-MP3-1
   });
 });
 
+it("作者の前後関係の一覧は skipBrokenRows の真偽値だけを追加で受ける", async () => {
+  const list = vi.fn(async () => "[]");
+  const backend = {
+    narrativeAuthorOrderList: list,
+  } as unknown as NapiBackendLike;
+  const run = (args: object) =>
+    NAPI_COMMANDS.narrative_author_order_list.run(
+      backend,
+      { projectId: "p", ...args },
+      {} as never,
+    );
+  await run({});
+  expect(list).toHaveBeenCalledExactlyOnceWith("p");
+  for (const skipBrokenRows of [false, true]) {
+    await run({ skipBrokenRows });
+    expect(list).toHaveBeenLastCalledWith("p", skipBrokenRows);
+  }
+  for (const skipBrokenRows of [null, undefined, 0, "true", {}, []]) {
+    await expect(run({ skipBrokenRows })).rejects.toThrow(/boolean/);
+  }
+  await expect(run({ skipBrokenRows: true, extra: false })).rejects.toThrow(
+    /unknown field/,
+  );
+  expect(list).toHaveBeenCalledTimes(3);
+});
+
 describe("作者の前後関係の端が null の場合", () => {
   it("取り消しでは null をそのまま Native に渡す", async () => {
     const cancel = vi.fn(async () => "{}");

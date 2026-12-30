@@ -34,7 +34,10 @@ import { extractPlainText } from "../shared/readDomain/features/codex/prosemirro
 import type { CoreReadExecutor } from "../shared/readDomain/core/toolResult.js";
 import type { MastraAgentToolBinding } from "./mastra/agentRuntime.js";
 import { createMainReadDb } from "./mastraRead/db.js";
-import { createMainTypedReads } from "./mastraRead/typed.js";
+import {
+  createMainTypedReads,
+  readMainAuthorOrders,
+} from "./mastraRead/typed.js";
 import type { MainReadHooks } from "./mastraRead/nativeCall.js";
 import type { MainIssuedCallerIdentity } from "./profileEgress.js";
 
@@ -167,7 +170,12 @@ export async function createTurnReadBindings(
         }),
       ),
       ...createCodexEntryExecutors(codexEntry),
-      ...createChronicleReadExecutors({ ...ctx, resultTokenCap }),
+      ...createChronicleReadExecutors({
+        ...ctx,
+        resultTokenCap,
+        listAuthorOrders: (projectId) =>
+          readMainAuthorOrders(backend, hooks, projectId),
+      }),
       ...createChronicleSearchExecutors(
         createMainChronicleSearchContext({ db, turn, countTokens, native }),
       ),
