@@ -152,6 +152,39 @@ describe("deriveSceneBodySnapshot", () => {
     expect(snapshot.beatPovOverrides).toEqual(["char-1"]);
   });
 
+  it("excludes all authorship sources inside sceneBeat from saved spans", () => {
+    const beat = { type: { name: "sceneBeat" }, attrs: {}, isText: false };
+    const beatTexts = (["ai", "unknown", "human"] as const).map((source) => ({
+      type: { name: "text" },
+      isText: true,
+      text: source,
+      marks: [mark("authorship", { source })],
+    }));
+    const bodyText = {
+      type: { name: "text" },
+      isText: true,
+      text: "本文",
+      marks: [mark("authorship", { source: "ai" })],
+    };
+    const doc = {
+      descendants: (
+        callback: (node: unknown, pos: number, parent: unknown) => void,
+      ) => {
+        beatTexts.forEach((text, index) => callback(text, index + 1, beat));
+        callback(bodyText, 10, { type: { name: "paragraph" } });
+      },
+      toJSON: () => ({ type: "doc" }),
+      content: { size: 12 },
+    } as unknown as ProseMirrorNode;
+
+    const snapshot = deriveSceneBodySnapshot(doc, []);
+
+    expect(snapshot.charCount).toBe(2);
+    expect(snapshot.authorshipSpans).toEqual([
+      expect.objectContaining({ fromPos: 10, toPos: 12, source: "ai" }),
+    ]);
+  });
+
   it("skips sidecar extraction for file-backed scenes but keeps core metadata", () => {
     const text = {
       type: { name: "text" },

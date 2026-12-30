@@ -1,9 +1,13 @@
 // @vitest-environment happy-dom
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { AuthorshipMark } from "./AuthorshipMark";
-import { spansToMarkData } from "./api";
+import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
+
+vi.mock("@/lib/tauri", () => ({ invoke: vi.fn() }));
+
+import { saveAuthorshipSpansWithHash, spansToMarkData } from "./api";
 import type { AuthorshipSpan } from "@/db/schema";
 
 function createTestEditor(content = "") {
@@ -12,6 +16,41 @@ function createTestEditor(content = "") {
     content,
   });
 }
+
+describe("extractDbSpans via saveAuthorshipSpansWithHash", () => {
+  it("excludes sceneBeat authorship while preserving body spans", async () => {
+    const beat = { type: { name: "sceneBeat" } };
+    const marked = (text: string, source: string) => ({
+      isText: true,
+      text,
+      marks: [{ type: { name: "authorship" }, attrs: { source } }],
+    });
+    const doc = {
+      descendants: (
+        callback: (node: unknown, pos: number, parent: unknown) => void,
+      ) => {
+        callback(marked("AI", "ai"), 1, beat);
+        callback(marked("unknown", "unknown"), 3, beat);
+        callback(marked("human", "human"), 10, beat);
+        callback(marked("Body", "ai"), 20, { type: { name: "paragraph" } });
+      },
+    } as unknown as ProseMirrorNode;
+    const { invoke } = await import("@/lib/tauri");
+
+    await saveAuthorshipSpansWithHash("scene-1", doc);
+
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith(
+      "authorship_replace_lane",
+      expect.objectContaining({
+        payload: expect.objectContaining({
+          spans: [
+            expect.objectContaining({ source: "ai", fromPos: 20, toPos: 24 }),
+          ],
+        }),
+      }),
+    );
+  });
+});
 
 describe("spansToMarkData", () => {
   it("converts DB rows to mark-compatible data", () => {

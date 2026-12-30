@@ -180,7 +180,7 @@ export function deriveSceneBodySnapshot(
     const authorship = node.marks.find(
       (mark) => mark.type.name === "authorship",
     );
-    if (authorship) {
+    if (authorship && parent?.type.name !== "sceneBeat") {
       authorshipSpans.push({
         fromPos: pos,
         toPos,
