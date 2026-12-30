@@ -6453,6 +6453,7 @@
     "noScene": "No scene"
   },
   "chronicle": {
+    "undatedColumn": "No date",
     "newEvent": "New event",
     "untitled": "Untitled event",
     "detail": {
