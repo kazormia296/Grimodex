@@ -1581,17 +1581,27 @@ pub fn revert_undo_journal_in_tx(
         },
         "snippet" => match row.op_kind.as_str() {
             "create" => {
-                let deleted = conn.execute(
-                    "DELETE FROM snippets WHERE id = ?1 AND project_id = ?2 AND version = ?3",
-                    params![row.entity_id, project_id, row.result_version],
-                )?;
-                if deleted == 0 {
+                // 使用は履歴に積まれないため、取り消す時点の回数をやり直し用に控える。
+                let Some(usage_count) = conn
+                    .query_row(
+                        "DELETE FROM snippets WHERE id = ?1 AND project_id = ?2 AND version = ?3
+                         RETURNING usage_count",
+                        params![row.entity_id, project_id, row.result_version],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?
+                else {
                     anyhow::bail!(
                         "revert create: snippet '{}' version {} not found",
                         row.entity_id,
                         row.result_version
                     );
-                }
+                };
+                conn.execute(
+                    "UPDATE undo_journal SET after_json = json_set(after_json, '$.usageCount', ?1)
+                     WHERE id = ?2 AND project_id = ?3",
+                    params![usage_count, row.id, project_id],
+                )?;
             }
             "update" => {
                 let before = row

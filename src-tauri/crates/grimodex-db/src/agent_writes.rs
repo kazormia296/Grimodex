@@ -2415,6 +2415,26 @@ fn normalize_codex_parent_id(parent_id: Option<&str>) -> Option<&str> {
     parent_id.filter(|value| !value.is_empty())
 }
 
+pub(crate) fn restore_child_parent_in_tx(
+    conn: &rusqlite::Connection,
+    project: &str,
+    child: &str,
+    parent: &str,
+) -> anyhow::Result<Option<&'static str>> {
+    if let Err(error) = validate_codex_parent_in_project(conn, project, child, Some(parent), None) {
+        if error.is::<rusqlite::Error>() {
+            return Err(error);
+        }
+        return Ok(Some("mismatch"));
+    }
+    let changed = conn.execute(
+        "UPDATE codex_entries SET parent_id=?1
+        WHERE id=?2 AND project_id=?3 AND parent_id IS NULL",
+        [parent, child, project],
+    )?;
+    Ok((changed == 0).then_some("occupied"))
+}
+
 fn validate_codex_parent_in_project(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -8413,7 +8433,7 @@ fn batch_insert_scene_events(
 /// Restore the exact logical generation captured by an aggregate snapshot.
 /// A delete/restore round-trip represents the same association generation;
 /// only a new unlink/relink operation allocates a fresh incarnation token.
-fn batch_insert_scene_event_incarnations(
+pub(crate) fn batch_insert_scene_event_incarnations(
     conn: &rusqlite::Connection,
     event_id: &str,
     incarnations: &SceneEventLinks,
@@ -9408,6 +9428,45 @@ pub(crate) fn restore_event_participant_in_tx(
     );
     batch_insert_event_participants(conn, event_id, &[(codex_entry_id, role)])?;
     rebind_event_history(conn, project_id, event_id, base_version, result_version)
+}
+
+/// 項目の参照は版を照合し、空の欄を埋めた時だけ出来事の履歴を付け替える。
+pub(crate) fn restore_event_reference_in_tx(
+    conn: &rusqlite::Connection,
+    project: &str,
+    event: &str,
+    field: &str,
+    entry: &str,
+) -> anyhow::Result<bool> {
+    let column = match field {
+        "primaryCodexId" => "primary_codex_id",
+        "locationCodexId" => "location_codex_id",
+        _ => anyhow::bail!("invalid event reference"),
+    };
+    let base: i64 = conn.query_row(
+        "SELECT version FROM events WHERE id=?1 AND project_id=?2",
+        [event, project],
+        |r| r.get(0),
+    )?;
+    let version = next_event_replay_version(base, "link restore")?;
+    let changed = conn.execute(
+        &format!(
+            "UPDATE events SET {column}=?1,version=?2,updated_at=?3
+        WHERE id=?4 AND project_id=?5 AND version=?6 AND {column} IS NULL"
+        ),
+        rusqlite::params![
+            entry,
+            version,
+            chrono::Utc::now().to_rfc3339(),
+            event,
+            project,
+            base
+        ],
+    )? == 1;
+    if changed {
+        rebind_event_history(conn, project, event, base, version)?;
+    }
+    Ok(changed)
 }
 
 /// 場面の復元で出来事の開示の場面を戻す。履歴の再生と同じ版の照合と書き手を通す。

@@ -131,6 +131,33 @@ fn replay(db: &Database, journal_id: &str, direction: &str, request_id: &str) {
 }
 
 #[test]
+fn snippet_create_undo_redo_preserves_usage_count() -> anyhow::Result<()> {
+    let db = fixture();
+    create(&db, create_payload("create"))?;
+    db.with_conn(|conn| {
+        for _ in 0..7 {
+            conn.execute(
+                "UPDATE snippets SET usage_count = usage_count + 1 WHERE id = 'snippet-1'",
+                [],
+            )?;
+        }
+        Ok(())
+    })?;
+    replay(&db, "create", "undo", "undo-create");
+    assert_eq!(count(&db, "snippets"), 0);
+    replay(&db, "create", "redo", "redo-create");
+    let restored: i64 = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT usage_count FROM snippets WHERE id = 'snippet-1'",
+            [],
+            |row| row.get(0),
+        )?)
+    })?;
+    assert_eq!(restored, 7);
+    Ok(())
+}
+
+#[test]
 fn snippet_delete_undo_preserves_usage_count() -> anyhow::Result<()> {
     let db = fixture();
     create(&db, create_payload("create"))?;

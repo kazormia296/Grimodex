@@ -3829,6 +3829,9 @@
       "childEntry": "子エントリ"
     },
     "linkReasons": {
+      "pending": "{{items}}：相手はゴミ箱にあります。相手を復元した時に結びます",
+      "limit": "{{items}}は、保存の上限を超えたため戻していません",
+      "expired": "{{items}}は、保存期限を過ぎていたため戻していません",
       "notFound": "{{items}}は、相手が見つからないため戻していません",
       "notRestored": "{{items}}は戻していません",
       "notSaved": "{{items}}は、控えがないため戻していません",
@@ -4974,7 +4977,8 @@
         "map_source_links": "マップの出所の参照",
         "snippet_source_message": "スニペットの元のチャットメッセージ",
         "analysis_run_links": "分析の実行との関連",
-        "analysis_annotations": "分析の注釈"
+        "analysis_annotations": "分析の注釈",
+        "plot_thread_plans": "プロットの予定"
       }
     }
   },
@@ -5417,6 +5421,23 @@
     }
   },
   "externalMount": {
+    "missingScenes": {
+      "notice_one": "外部フォルダでファイルが見つからなくなったシーンが {{count}} 件あります。",
+      "notice_other": "外部フォルダでファイルが見つからなくなったシーンが {{count}} 件あります。",
+      "view": "シーンを見る",
+      "keep": "アプリの中に残す",
+      "dismiss": "知らせを閉じる",
+      "kept_one": "{{count}} 件のシーンをアプリの中に残しました。",
+      "kept_other": "{{count}} 件のシーンをアプリの中に残しました。",
+      "title": "見つからなくなったシーン",
+      "trash": "要らないシーンはここで削除できます。削除したシーンはゴミ箱に入ります。",
+      "noTrash": "要らないシーンはここで削除できます。ゴミ箱を使わない設定のため、削除したシーンはゴミ箱に入りません。",
+      "delete": "削除",
+      "close": "閉じる",
+      "empty": "見つからなくなったシーンはありません。",
+      "returnedOne": "見つからなくなっていたシーン「{{title}}」が戻りました。本文はファイルの内容です。前の本文はリビジョン履歴にあります。",
+      "returnedMany": "見つからなくなっていたシーン {{count}} 件が戻りました。本文はファイルの内容です。前の本文は、それぞれのリビジョン履歴にあります。"
+    },
     "title": "外部 MD ルート",
     "description": "Markdown ファイルのフォルダをマウントします。ファイルと双方向同期し、Git 管理は外部で行います。",
     "remove": "マウントを解除",
@@ -6401,6 +6422,7 @@
     "noScene": "場面がありません"
   },
   "chronicle": {
+    "undatedColumn": "日付なし",
     "newEvent": "新しいイベント",
     "untitled": "無題のイベント",
     "detail": {
@@ -6513,6 +6535,10 @@
     "pull": "シーンから取込",
     "pullHint": "参照シーンの作中時間をこのイベントへ取り込む",
     "linkedScenes": "参照シーン",
+    "sceneLinkKind": "結びの種類",
+    "sceneLinkDraw": "描く",
+    "sceneLinkTouch": "触れる",
+    "sceneLinkUnclassified": "未分類",
     "linkScene": "シーンを追加",
     "linkSceneSearch": "シーンを検索…",
     "noLinkedScenes": "参照シーンなし",

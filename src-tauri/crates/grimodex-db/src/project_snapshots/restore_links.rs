@@ -73,6 +73,7 @@ pub(super) const KIND_ORDER: &[&str] = &[
     "snippet_source_message",
     "analysis_run_links",
     "analysis_annotations",
+    "plot_thread_plans",
     "scene_scope_bindings_reset",
 ];
 
@@ -370,7 +371,14 @@ pub(super) const PARK_COLUMNS: &[ParkColumn] = &[
         Some("scene_labels"),
     ),
     // -- Plot threads, restored by Body ----------------------------------
-    col("plot_thread_plans", "thread_id", Pt, Cascade, None, None),
+    col(
+        "plot_thread_plans",
+        "thread_id",
+        Pt,
+        Cascade,
+        None,
+        Some("plot_thread_plans"),
+    ),
     // -- Codex entries, restored by Codex --------------------------------
     col(
         "chat_session_pinned_codex",

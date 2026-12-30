@@ -3,6 +3,8 @@ import { toast } from "sonner";
 import i18next from "@/lib/i18n";
 import "@/application/composition/runtimeStoreComposition";
 import { useProjectStore } from "@/features/project/projectStore";
+import { useLabelStore } from "@/features/labels/labelStore";
+import { usePlotThreadStore } from "@/features/plot-threads/plotThreadStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { useSceneCodexPinsStore } from "@/features/codex/sceneCodexPinsStore";
@@ -51,6 +53,9 @@ describe("ゴミ箱の復元結果", () => {
       useSceneCodexPinsStore.getState(),
       "loadAllForProject",
     ).mockResolvedValue();
+    vi.spyOn(useLabelStore.getState(), "load").mockResolvedValue();
+    vi.spyOn(usePlotThreadStore.getState(), "load").mockResolvedValue();
+    vi.spyOn(useTreeStore.getState(), "loadTree").mockResolvedValue();
     vi.spyOn(useTreeStore.getState(), "loadPinnedCodexIds").mockResolvedValue();
     vi.spyOn(useChronicleStore.getState(), "bumpRevision").mockImplementation(
       () => {},
@@ -78,6 +83,9 @@ describe("ゴミ箱の復元結果", () => {
     expect(
       useSceneCodexPinsStore.getState().loadAllForProject,
     ).toHaveBeenCalledWith("p");
+    expect(useTreeStore.getState().loadTree).toHaveBeenCalledWith("p");
+    expect(useLabelStore.getState().load).toHaveBeenCalledWith("p");
+    expect(usePlotThreadStore.getState().load).toHaveBeenCalledWith("p");
     expect(useTreeStore.getState().loadPinnedCodexIds).toHaveBeenCalledOnce();
     expect(useForeshadowStore.getState().load).toHaveBeenCalledOnce();
     expect(useChronicleStore.getState().bumpRevision).toHaveBeenCalledOnce();
@@ -94,6 +102,26 @@ describe("ゴミ箱の復元結果", () => {
       activeSessionId: null,
       pinsVersion: 4,
     });
+  });
+
+  it("伏線と保留していた紐づけの一覧を一度だけ更新する", async () => {
+    vi.mocked(restoreStructuralTrashItem).mockResolvedValueOnce({
+      newId: "f",
+      brokenLinks: [],
+    });
+    await pickupAndDispatch(
+      { projectId: "p", subKind: "foreshadow" } as TrashItemData,
+      {
+        id: "foreshadow",
+        kind: "foreshadow-panel",
+        rect: () => null,
+        accepts: () => true,
+        onDrop: async () => {},
+      },
+      { x: 0, y: 0 },
+    );
+    expect(useForeshadowStore.getState().load).toHaveBeenCalledOnce();
+    expect(usePlotThreadStore.getState().load).toHaveBeenCalledOnce();
   });
 
   it("種類ごとの件数を理由でまとめ、一覧を更新する", async () => {

@@ -701,6 +701,46 @@ test("AgentRun binds pending approval to the latest ledger entry and returns its
   );
 });
 
+test("AgentRun の切り出した承認判断は平坦な入力を受け付け、未知の欄を拒む", async (t) => {
+  const backend = await openWorkspace(t);
+  await backend.agentRunStart({ ...startPayload, route: "mastra" });
+  const toolName = "codex_update";
+  await backend.agentRunAppendToolCalls({
+    runId,
+    entries: [
+      { ...ledgerEntry, name: toolName, capabilityState: "awaiting_approval" },
+    ],
+  });
+  const opened = JSON.parse(
+    await backend.agentRunOpenDetachedApproval({
+      ...interaction,
+      toolName,
+      request: "Update this Codex entry?",
+    }),
+  );
+  const payload = {
+    runId,
+    runVersion: opened.version,
+    interactionId: interaction.interactionId,
+    interactionVersion: opened.interactionVersion,
+    executionId: interaction.executionId,
+    toolCallId: interaction.toolCallId,
+    decision: "approved",
+  };
+  await assert.rejects(
+    backend.agentRunDecideDetachedApproval({ ...payload, owner: "caller" }),
+    /unknown field `owner`/,
+  );
+  assert.deepEqual(
+    JSON.parse(await backend.agentRunDecideDetachedApproval(payload)),
+    runState(2, "running"),
+  );
+  assert.equal(
+    JSON.parse(await backend.agentRunGetPendingApproval({ runId })),
+    null,
+  );
+});
+
 test("AgentRun interrupts and claims with the Native owner", async (t) => {
   const backend = await openWorkspace(t);
   await backend.agentRunStart(startPayload);

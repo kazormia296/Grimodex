@@ -27,6 +27,7 @@ import { useSettingsStore } from "@/features/settings/settingsStore";
 import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { toast } from "sonner";
+import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { useEditor, EditorContent } from "@tiptap/react";
 import { useAttribution } from "@/features/attribution/useAttribution";
 import { useCodexHighlight } from "@/features/editor/useCodexHighlight";
@@ -189,6 +190,7 @@ export function SnippetDetailContent({
   const titleRef = useRef(title);
   const titleDirtyRef = useRef(false);
   const contentDirtyRef = useRef(false);
+  const savingContentRef = useRef(false);
   const latestContentRef = useRef(snippet.content);
   const loadedVersionRef = useRef(snippet.version);
   /** loadedVersionRef の版で保存されている題。 */
@@ -378,7 +380,7 @@ export function SnippetDetailContent({
   );
   // 読めない再読込で受けた原文。それ以外の読めない間は snippet.content が原文。
   const reloadedContentRef = useRef<string | null>(null);
-  /** 読めない本文を受けたら、待ちの本文の保存を落とす（題名の保存は残す）。 */
+  /** 本文の未保存の印だけを落とす（題名の保存は残す）。 */
   const dropContentDraft = useCallback(() => {
     contentDirtyRef.current = false;
     if (titleDirtyRef.current) return;
@@ -578,6 +580,37 @@ export function SnippetDetailContent({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [snippet.id, editor]);
 
+  // 入力でも保持でも末尾の空段落を区別する。土台が変わるまで同じ doc と比べる。
+  const matchesSavedBody = useMemo(() => {
+    let base: { raw: string; doc: ProseMirrorNode } | undefined;
+    return (mode: "input" | "keep") => {
+      if (!editor || editor.isDestroyed)
+        return draftBase.same("content", latestContentRef.current);
+      const raw = draftBase.saved.content;
+      if (base?.raw !== raw) {
+        const saved = readDetailContent(raw);
+        if (!saved.readable) return false;
+        // 空文字と子のない doc は、欄では空段落 1 つで開く。
+        const body = saved.content;
+        const doc =
+          body && body.content?.length
+            ? editor.schema.nodeFromJSON(body)
+            : editor.schema.topNodeType.createAndFill();
+        if (!doc) return false;
+        base = { raw, doc };
+      }
+      // 段落以外の末尾に欄が補った 1 段落だけで、保持時に外の本文を上書きしない。
+      if (
+        mode === "keep" &&
+        base.doc.lastChild?.type.name !== "paragraph" &&
+        editor.state.doc.childCount === base.doc.childCount + 1
+      ) {
+        return draftBase.same("content", editor.getHTML());
+      }
+      return editor.state.doc.eq(base.doc);
+    };
+  }, [draftBase, editor]);
+
   // Auto-save on editor content change + live-broadcast to sceneContentStore
   // so an open EditorPane snippet tab reflects edits within a frame instead
   // of waiting for the 2-second autosave + store refresh round trip.
@@ -592,9 +625,16 @@ export function SnippetDetailContent({
         return;
       }
       draftBase.edited.add("content");
-      markDirty("content");
       latestContentRef.current = editor.getHTML();
-      scheduleAutoSaveRef.current();
+      // 保存中に戻した場合は、その保存で土台が変わるので次の予約を残す。
+      if (!savingContentRef.current && matchesSavedBody("input")) {
+        editGenerationRef.current += 1;
+        dropContentDraft();
+        if (!titleDirtyRef.current) cancelAutoSaveRef.current();
+      } else {
+        markDirty("content");
+        scheduleAutoSaveRef.current();
+      }
       try {
         useSceneContentStore
           .getState()
@@ -616,7 +656,9 @@ export function SnippetDetailContent({
     draftBase,
     editor,
     unreadableRef,
+    dropContentDraft,
     markDirty,
+    matchesSavedBody,
     snippet.id,
     isBodyBlockedNow,
   ]);
@@ -678,7 +720,6 @@ export function SnippetDetailContent({
       const content = editor && !editor.isDestroyed
         ? editor.getHTML()
         : latestContentRef.current;
-      const saveGeneration = editGenerationRef.current;
       const saveTitle = titleDirtyRef.current;
       // 読めない本文の間は、editor の中身で原文を上書きしない。
       // 中央が読んだ後は本文を書かない（中央が読む前の保存は通す）。
@@ -706,6 +747,7 @@ export function SnippetDetailContent({
         : undefined;
       let outcome: Awaited<ReturnType<typeof onSave>>;
       const baseVersion = loadedVersionRef.current;
+      savingContentRef.current = saveContent;
       try {
         outcome = await onSave(snippetId, data, {
           baseVersion,
@@ -719,6 +761,7 @@ export function SnippetDetailContent({
           ...(capture ? { ownSaveCapture: capture } : {}),
         });
       } finally {
+        savingContentRef.current = false;
         // api に届いた場合は内側で release 済み（冪等）。届かない経路の owner。
         capture?.release();
       }
@@ -760,11 +803,8 @@ export function SnippetDetailContent({
         // 保存した本文が手元と同じなら、読み直した原文は持たない（コピーは保存後の本文から取る）。
         reloadedContentRef.current = null;
       }
-      if (
-        editGenerationRef.current === saveGeneration &&
-        !titleDirtyRef.current &&
-        !contentDirtyRef.current
-      ) {
+      // 題の保存中に本文を打って戻すと、編集の世代は進んでも両欄とも保存済みになる。
+      if (!titleDirtyRef.current && !contentDirtyRef.current) {
         useEditorSessionStore
           .getState()
           .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
@@ -1006,13 +1046,17 @@ export function SnippetDetailContent({
     // 打った欄のうち、書く値が土台と違うものだけを手元で変えた欄とする。
     const titleChanged =
       titleDirtyRef.current &&
-      (titleRef.current.trim() || snippet.title) !== draftBase.saved.title;
-    const content =
-      editor && !editor.isDestroyed
-        ? editor.getHTML()
-        : latestContentRef.current;
+      !draftBase.same("title", titleRef.current.trim() || snippet.title);
+    // 数字のルビや文字中の改行は、保存した HTML を読み直すと doc が変わる。
+    const revertedToSavedHtml =
+      contentDirtyRef.current &&
+      !!editor &&
+      !editor.isDestroyed &&
+      editor.getHTML() === draftBase.saved.content;
     const contentChanged =
-      contentDirtyRef.current && content !== draftBase.saved.content;
+      contentDirtyRef.current &&
+      !revertedToSavedHtml &&
+      !matchesSavedBody("keep");
     for (const [field, changed] of [
       ["title", titleChanged],
       ["content", contentChanged],
@@ -1021,15 +1065,22 @@ export function SnippetDetailContent({
       if (changed) draftBase.restored.delete(field);
       else draftBase.restored.add(field);
     }
+    // 保存中に戻した本文は、先の保存が成功すれば書き直し、失敗すれば保存先と照合する。
+    const keepContent =
+      contentChanged || (contentDirtyRef.current && savingContentRef.current);
     titleDirtyRef.current = titleChanged;
-    if (!bodyBlockedRef.current) contentDirtyRef.current = contentChanged;
+    if (!bodyBlockedRef.current) contentDirtyRef.current = keepContent;
     if (!titleDirtyRef.current && !contentDirtyRef.current) {
+      if (!bodyBlockedRef.current) cancelAutoSave();
       useEditorSessionStore
         .getState()
         .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
+      // 戻した本文の保存予約だけを取り消し、外の本文が変わっていれば帯を残す。
+      if (revertedToSavedHtml && !draftBase.same("content", latest.content))
+        return false;
     }
     resumeAutoSave();
-    if (titleChanged || (!bodyBlockedRef.current && contentChanged)) {
+    if (titleChanged || (!bodyBlockedRef.current && keepContent)) {
       scheduleAutoSave();
       await flushAutoSave();
     }
@@ -1143,7 +1194,7 @@ export function SnippetDetailContent({
             setIsReloading(true);
             return bumpReloadNonce(draftConflictKey);
           }
-          await handleKeepMine();
+          if ((await handleKeepMine()) === false) return false;
           draft.drop();
         }}
       />

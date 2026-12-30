@@ -10,6 +10,12 @@ import { ModelDownloadToast } from "@/features/semantic-search/ModelDownloadToas
 import { UpdateToast } from "@/features/updater/UpdateToast";
 import { ReloadConflictDialog } from "@/features/external-mount/components/ReloadConflictDialog";
 
+import { useExternalRootStore } from "@/features/external-mount/externalRootStore";
+import { useTreeStore } from "@/features/tree/treeStore";
+
+const MissingScenesNotice = lazy(
+  () => import("@/features/external-mount/components/MissingScenesNotice"),
+);
 const SettingsDialog = lazy(() =>
   import("@/features/settings/SettingsDialog").then((module) => ({
     default: module.SettingsDialog,
@@ -85,8 +91,17 @@ export function EditorWorkspaceDialogs({
   onCloseTransfer,
   onSetHostedHandoff,
 }: EditorWorkspaceDialogsProps) {
+  const initialized = useExternalRootStore((s) => s.isInitialized);
+  const treeKey = useTreeStore(
+    (s) => `${s.hydratedWorkspaceOpenRevision}:${s.projectId}`,
+  );
   return (
     <>
+      <Suspense fallback={null}>
+        {runtimeCapabilities.externalMount && initialized && (
+          <MissingScenesNotice key={treeKey} />
+        )}
+      </Suspense>
       <Suspense fallback={null}>
         {showSettings && (
           <SettingsDialog

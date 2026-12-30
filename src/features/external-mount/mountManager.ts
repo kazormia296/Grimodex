@@ -98,6 +98,7 @@ import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { scheduleBodyMentionScan } from "@/features/editor/persistSceneBody";
 import { publishExternalDocumentReload } from "@/lib/externalDocumentReloadRegistry";
 import { runTreeTopologyMutation } from "@/application/tree/treeTopologyMutationRegistry";
+import { withExternalTreeRefresh } from "@/application/tree/deleteTreeSubtree";
 
 const RENAME_WINDOW_MS = 5000;
 const REMOVE_PREFLIGHT_MS = 10_000;
@@ -198,6 +199,21 @@ function extendRootFileEventChain(
       fileEventRootChains.delete(chainKey);
     }
   });
+}
+
+/** 保管行の再確認から書込みの終了までを、同じフォルダの監視・解除と直列にする。 */
+export function runInMountOrder<T>(
+  rootId: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const token = mountAuthorityToken;
+  const task = beginRootFileEvent(rootId, token, async () => {
+    if (token !== mountAuthorityToken)
+      throw new ExternalMountAuthoritySupersededError();
+    return operation();
+  });
+  extendRootFileEventChain(rootId, token, task);
+  return task;
 }
 
 function externalPathKey(rootId: string, relPath: string): string {
@@ -628,6 +644,7 @@ function captureMountAuthority(rootId?: string): CapturedMountAuthority | null {
 /** @internal test helper */
 export function _resetMountAuthorityForTests(): void {
   mountAuthorityToken = 0;
+  pendingReplacements.clear();
   rootAuthorityTokens.clear();
   inFlightInit = null;
   _resetPendingArchives();
@@ -682,6 +699,7 @@ export async function initializeExternalMounts(
   // delayed archive owned by the prior Workspace before either init resumes.
   _resetPendingArchives();
   recentDeletes.length = 0;
+  pendingReplacements.clear();
   rootAuthorityTokens.clear();
   useExternalRootStore.setState({
     roots: [],
@@ -701,7 +719,7 @@ export async function initializeExternalMounts(
   entry.promise = (async () => {
     if (previousInit) await previousInit.catch(() => {});
     try {
-      await doInitializeExternalMounts(scope);
+      await withExternalTreeRefresh(() => doInitializeExternalMounts(scope));
     } finally {
       if (inFlightInit === entry) inFlightInit = null;
     }
@@ -729,6 +747,7 @@ async function doInitializeExternalMounts(
   }
 
   const missing: ExternalRoot[] = [];
+  const replacedTitles: string[] = [];
   let treeMayHaveChanged = false;
   try {
     assertMountAuthorityCurrent(isCurrent);
@@ -765,7 +784,7 @@ async function doInitializeExternalMounts(
         continue;
       }
       try {
-        await reconcileRoot(root, scan, projectId, isCurrent);
+        await reconcileRoot(root, scan, projectId, isCurrent, replacedTitles);
       } catch (err) {
         if (err instanceof ExternalMountAuthoritySupersededError) throw err;
         debugLog.error(
@@ -794,6 +813,7 @@ async function doInitializeExternalMounts(
       missing,
       treeMayHaveChanged,
     );
+    if (isCurrent()) announceReplacedScenes(replacedTitles);
   }
 }
 
@@ -916,7 +936,7 @@ export async function addExternalMount(
   label?: string,
 ): Promise<void> {
   return runTreeTopologyMutation(() =>
-    addExternalMountWithAuthority(path, label),
+    withExternalTreeRefresh(() => addExternalMountWithAuthority(path, label)),
   );
 }
 
@@ -960,7 +980,7 @@ async function addExternalMountWithAuthority(
 
 export async function removeExternalMount(rootId: string): Promise<void> {
   return runTreeTopologyMutation(() =>
-    removeExternalMountWithAuthority(rootId),
+    withExternalTreeRefresh(() => removeExternalMountWithAuthority(rootId)),
   );
 }
 
@@ -1402,11 +1422,40 @@ async function reconcilePathSpellings(
   }
 }
 
+function announceReplacedScenes(titles: readonly string[]): void {
+  if (!titles.length) return;
+  toast.info(
+    titles.length === 1
+      ? i18next.t("externalMount.missingScenes.returnedOne", {
+          title: titles[0],
+        })
+      : i18next.t("externalMount.missingScenes.returnedMany", {
+          count: titles.length,
+        }),
+  );
+}
+
 async function reconcileRoot(
   root: ExternalRoot,
   scan: ScanResult,
-  projectId = getCurrentProjectId(),
-  isCurrent: MountAuthorityGuard = () => true,
+  projectId: string,
+  isCurrent: MountAuthorityGuard,
+  batch?: string[],
+): Promise<void> {
+  const replacedTitles = batch ?? [];
+  try {
+    await reconcileRootFiles(root, scan, projectId, isCurrent, replacedTitles);
+  } finally {
+    if (!batch && isCurrent()) announceReplacedScenes(replacedTitles);
+  }
+}
+
+async function reconcileRootFiles(
+  root: ExternalRoot,
+  scan: ScanResult,
+  projectId: string,
+  isCurrent: MountAuthorityGuard,
+  replacedTitles: string[],
 ): Promise<void> {
   const failureRevisionAtStart = fileEventFailureRevision;
   assertMountAuthorityCurrent(isCurrent);
@@ -1585,6 +1634,7 @@ async function reconcileRoot(
         recordKeptArchive(root.id, file.relPath, isCurrent);
         continue;
       }
+      if (unarchived.replaced) replacedTitles.push(existing.title);
       // 本文を保存し直した後なので、下の取り込みは読み直す。
       knownContent = undefined;
     }
@@ -1613,6 +1663,7 @@ async function reconcileRoot(
         folderIds,
         projectId,
         isCurrent,
+        replacedTitles,
       );
     }
     assertMountAuthorityCurrent(isCurrent);
@@ -1750,6 +1801,7 @@ async function upsertSceneFromFile(
   folderIds: Map<string, string>,
   projectId: string,
   isCurrent: MountAuthorityGuard,
+  replacedTitles: string[],
 ): Promise<void> {
   assertMountAuthorityCurrent(isCurrent);
   const uri = buildSourceUri(root.id, file.relPath);
@@ -1767,6 +1819,7 @@ async function upsertSceneFromFile(
         recordKeptArchive(root.id, file.relPath, isCurrent);
         return;
       }
+      if (unarchived.replaced) replacedTitles.push(existing.title);
     }
     await syncFileCache(existing.id, uri, file, projectId, isCurrent);
     return;
@@ -1848,6 +1901,7 @@ function importUnlessLocalDraft(
   projectId: string,
   isCurrent: MountAuthorityGuard,
   workspaceOpenRevision?: number,
+  onContentReplaced?: () => void,
 ): Promise<boolean> {
   const { nodeId, rootId, relPath } = target;
   return runExclusiveDocumentMutation(
@@ -1873,7 +1927,10 @@ function importUnlessLocalDraft(
         projectId,
         isCurrent,
         workspaceOpenRevision,
-        markAuthoritativeMutation,
+        () => {
+          markAuthoritativeMutation();
+          onContentReplaced?.();
+        },
       );
       return true;
     },
@@ -1912,6 +1969,9 @@ async function keepArchivedBody(
   }
 }
 
+// 本文保存後に保管解除だけが失敗しても、同じ起動中の再試行で知らせる。本文は保持しない。
+const pendingReplacements = new Map<string, string>();
+
 /**
  * 保管中の場面を、同じパスの file に合わせて表示中にする。本文が違う時は、前の本文を
  * 版の履歴に残し、file の本文の保存が済んでから保管を外す。途中で失敗した場面は
@@ -1924,7 +1984,7 @@ async function unarchiveSceneForFile(
   projectId: string,
   isCurrent: MountAuthorityGuard,
   knownPersistedContent?: string,
-): Promise<boolean> {
+): Promise<false | { replaced: boolean }> {
   assertMountAuthorityCurrent(isCurrent);
   const persisted = knownPersistedContent ?? (await loadSceneContent(nodeId));
   assertMountAuthorityCurrent(isCurrent);
@@ -1950,7 +2010,9 @@ async function unarchiveSceneForFile(
   if (hasReloadConflict(nodeId) || hasLocalSceneDraft(nodeId)) return false;
   await updateNode(nodeId, { archivedAt: null, sourceMtime: file.mtime });
   assertMountAuthorityCurrent(isCurrent);
-  return true;
+  const replaced = pendingReplacements.get(nodeId) === uri;
+  pendingReplacements.delete(nodeId);
+  return { replaced };
 }
 
 /** 表示にできなかった保管中の場面を、そのパスの失敗として残す。 */
@@ -1984,6 +2046,11 @@ async function syncFileCache(
     knownPersistedContent ?? (await loadSceneContent(nodeId));
   assertMountAuthorityCurrent(isCurrent);
   const bodyChanged = !isSameBody(persistedContent, file.content);
+  const markReplacement = () => {
+    if (replaceBody && persistedContent !== "{}" && isCurrent()) {
+      pendingReplacements.set(nodeId, uri);
+    }
+  };
   // 置き換える前の本文を版の履歴に残す（強制終了の後の起動でも取り出せる）。
   if (bodyChanged && persistedContent !== "{}") {
     await createRevision({
@@ -2019,6 +2086,8 @@ async function syncFileCache(
       },
       projectId,
       isCurrent,
+      undefined,
+      markReplacement,
     );
     if (imported) return;
   }
@@ -2051,6 +2120,7 @@ async function syncFileCache(
       },
     });
     assertMountAuthorityCurrent(isCurrent);
+    markReplacement();
   }
   await updateNode(nodeId, {
     sourceMtime: file.mtime,
@@ -2561,10 +2631,12 @@ async function handleFileAdded(
   }
 
   markRootWide();
-  await reconcileRoot(root, scan, projectId, isCurrent);
-  assertMountAuthorityCurrent(isCurrent);
-  await useTreeStore.getState().loadTree(projectId, workspaceOpenRevision);
-  assertMountAuthorityCurrent(isCurrent);
+  await withExternalTreeRefresh(async () => {
+    await reconcileRoot(root, scan, projectId, isCurrent);
+    assertMountAuthorityCurrent(isCurrent);
+    await useTreeStore.getState().loadTree(projectId, workspaceOpenRevision);
+    assertMountAuthorityCurrent(isCurrent);
+  });
   return { kind: "root", rootId: root.id };
 }
 

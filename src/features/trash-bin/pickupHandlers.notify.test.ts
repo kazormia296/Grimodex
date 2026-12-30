@@ -85,6 +85,22 @@ describe("notifyRestoreOutcome", () => {
     );
   });
 
+  it("相手の復元を待つピンは件数と一緒に一度だけ知らせる", () => {
+    notifyRestoreOutcome({
+      ok: true,
+      newId: "n",
+      brokenLinks: [],
+      skippedLinks: [
+        { kind: "scenePin", reason: "pending", count: 1 },
+        { kind: "scenePin", reason: "pending", count: 2 },
+      ],
+    });
+    expect(toasts.warning).toHaveBeenCalledExactlyOnceWith(
+      "シーンのピン 3 件：相手はゴミ箱にあります。相手を復元した時に結びます",
+      LINE_BREAKS,
+    );
+  });
+
   it("理由の行は件数の多い順に並べる", () => {
     notifyRestoreOutcome({
       ok: true,

@@ -130,6 +130,58 @@ const SETUP: &str = "
       VALUES('d','default-project','lore','定義');";
 
 #[test]
+fn 復元前に開いた場面の本文を保存しても戻した視点と場所は残る() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SETUP)?;
+    run(
+        &db,
+        "INSERT INTO tree_nodes(id,project_id,node_type,pov_character_id,location_id,version,updated_at)
+         VALUES ('s','default-project','scene','x','x',7,'2099-01-01T00:00:00Z')",
+    )?;
+    db.with_conn(|conn| {
+        crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
+            conn,
+            PROJECT,
+            "s",
+            "2099-01-01T00:00:00Z",
+            crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
+        )
+    })?;
+    let receipt = capture(&db, "codex-entry", "x")?;
+    delete_entry(&db)?;
+    record_codex(&db, &receipt)?;
+    let base: i64 = one(&db, "SELECT version FROM tree_nodes WHERE id='s'")?;
+    let save = serde_json::from_value(json!({
+        "projectId": PROJECT, "sceneId": "s", "sessionId": "session", "origin": "human",
+        "requestId": "save", "eventUid": "save", "baseVersion": base, "includeSidecars": true,
+        "updatedAt": "2100-01-01T00:00:00Z",
+        "contentJson": json!({"type":"doc", "content":[{
+            "type":"paragraph", "content":[{"type":"text", "text":"編集"}]
+        }]}).to_string(),
+        "charCount": 2, "docContentSize": 4, "unplacedBeatsDoc": "[]", "authorshipSpans": [],
+        "foreshadowSetups": [], "foreshadowPayoffs": [], "foreshadowBaseVersions": {},
+        "annotationAnchors": [], "beatMentions": [], "beatPovOverrides": []
+    }))?;
+    let transactions = "SELECT count(*) FROM narrative_change_transactions";
+    let before: i64 = one(&db, transactions)?;
+    let result = restore(&db, restore_request("item"))?;
+    assert!(result.skipped_links.is_empty());
+    assert_eq!(one::<i64>(&db, transactions)?, before + 1);
+    let updated: String = one(&db, "SELECT updated_at FROM tree_nodes WHERE id='s'")?;
+    let saved = crate::scene_body::save_scene_body_bundle(&db, save)?;
+    assert_eq!(saved.content_version, base + 1);
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(&updated)?
+            > chrono::DateTime::parse_from_rfc3339("2099-01-01T00:00:00Z")?
+    );
+    for column in ["pov_character_id", "location_id"] {
+        let sql = format!("SELECT {column} FROM tree_nodes WHERE id='s'");
+        assert_eq!(one::<String>(&db, &sql)?, result.new_id);
+    }
+    Ok(())
+}
+
+#[test]
 fn 復元は出来事の版を進め伏線の版は保って記録し後の普通の編集につながる() -> anyhow::Result<()> {
     let db = test_db();
     run(&db, SETUP)?;
@@ -470,6 +522,73 @@ fn participants(db: &Database) -> anyhow::Result<String> {
            (SELECT codex_entry_id FROM event_participants WHERE event_id='e'
              ORDER BY codex_entry_id)",
     )
+}
+
+fn event_with_references() -> anyhow::Result<Database> {
+    let db = test_db();
+    run(&db, SETUP)?;
+    run(
+        &db,
+        "UPDATE events SET primary_codex_id='x', location_codex_id='x' WHERE id='e'",
+    )?;
+    Ok(db)
+}
+
+fn trash_event_entry(db: &Database) -> anyhow::Result<()> {
+    let receipt = capture(db, "codex-entry", "x")?;
+    delete_entry(db)?;
+    record_codex(db, &receipt)
+}
+
+fn check_event(db: &Database, title: &str, entry: &str) -> anyhow::Result<()> {
+    let snapshot = db.with_conn(|conn| crate::agent_writes::collect_event_snapshot(conn, "e"))?;
+    let event = &snapshot["eventData"];
+    assert_eq!(event["title"], title);
+    assert_eq!(event["primaryCodexId"], entry);
+    assert_eq!(event["locationCodexId"], entry);
+    Ok(())
+}
+
+#[test]
+fn 主役と場所の復元後に題名を編集し削除前まで取り消せる() -> anyhow::Result<()> {
+    let db = event_with_references()?;
+    let first = edit_title(&db, "削除前")?;
+    trash_event_entry(&db)?;
+    let entry = restore(&db, restore_request("item"))?.new_id;
+    let last = edit_title(&db, "復元後")?;
+    check_event(&db, "復元後", &entry)?;
+    replay(&db, &last, "undo")?;
+    check_event(&db, "削除前", &entry)?;
+    replay(&db, &first, "undo")?;
+    check_event(&db, "出来事", &entry)
+}
+
+#[test]
+fn 主役と場所の削除と復元の間の題名編集を取り消してやり直せる() -> anyhow::Result<()> {
+    let db = event_with_references()?;
+    trash_event_entry(&db)?;
+    let edit = edit_title(&db, "間の編集")?;
+    let entry = restore(&db, restore_request("item"))?.new_id;
+    check_event(&db, "間の編集", &entry)?;
+    replay(&db, &edit, "undo")?;
+    check_event(&db, "出来事", &entry)?;
+    replay(&db, &edit, "redo")?;
+    check_event(&db, "間の編集", &entry)
+}
+
+#[test]
+fn 主役と場所が参加者でも復元後に題名編集を取り消せる() -> anyhow::Result<()> {
+    let db = event_with_references()?;
+    edit_participants(&db, &["x"])?;
+    trash_event_entry(&db)?;
+    let edit = edit_title(&db, "間の編集")?;
+    let entry = restore(&db, restore_request("item"))?.new_id;
+    check_event(&db, "間の編集", &entry)?;
+    assert_eq!(participants(&db)?, entry);
+    replay(&db, &edit, "undo")?;
+    check_event(&db, "出来事", &entry)?;
+    assert_eq!(participants(&db)?, entry);
+    Ok(())
 }
 
 #[test]
@@ -1006,16 +1125,63 @@ fn 同じ項目の記録を逆の順に復元しても両方の写しが履歴�
 }
 
 fn bulk_delete_event(db: &Database) -> anyhow::Result<Value> {
+    bulk_event(db, json!({"kind": "eventDelete"}))
+}
+
+fn bulk_event(db: &Database, mut operation: Value) -> anyhow::Result<Value> {
     let base: i64 = one(db, "SELECT version FROM events WHERE id='e'")?;
+    operation["eventId"] = json!("e");
+    operation["baseVersion"] = json!(base);
     crate::chronicle_bulk::agent_chronicle_bulk_mutate_impl(
         db,
         serde_json::from_value(json!({
             "requestId": uuid::Uuid::new_v4().to_string(), "projectId": PROJECT,
             "sessionId": "session", "surface": "manual",
-            "operations": [{"kind": "eventDelete", "eventId": "e", "baseVersion": base}]
+            "operations": [operation]
         }))?,
     )
     .and_then(|result| Ok(serde_json::to_value(result)?))
+}
+
+#[test]
+fn 削除と復元の間の一括レーン割当を取り消してやり直しても主役が残る() -> anyhow::Result<()> {
+    let db = event_with_references()?;
+    run(&db, "UPDATE events SET lane_group='組' WHERE id='e'")?;
+    trash_event_entry(&db)?;
+    let edit = bulk_event(
+        &db,
+        json!({"kind": "eventSetLane", "primaryCodexId": null, "laneGroup": null}),
+    )?;
+    let entry = restore(&db, restore_request("item"))?.new_id;
+    let group = "SELECT lane_group FROM events WHERE id='e'";
+    check_event(&db, "出来事", &entry)?;
+    replay(&db, &edit, "undo")?;
+    check_event(&db, "出来事", &entry)?;
+    assert_eq!(one::<String>(&db, group)?, "組");
+    replay(&db, &edit, "redo")?;
+    check_event(&db, "出来事", &entry)?;
+    assert_eq!(one::<Option<String>>(&db, group)?, None);
+    Ok(())
+}
+
+#[test]
+fn 削除前の一括レーン割当を取り消してやり直すと復元した項目が主役になる() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SETUP)?;
+    let edit = bulk_event(
+        &db,
+        json!({"kind": "eventSetLane", "primaryCodexId": "x", "laneGroup": null}),
+    )?;
+    trash_event_entry(&db)?;
+    let entry = restore(&db, restore_request("item"))?.new_id;
+    let primary = "SELECT primary_codex_id FROM events WHERE id='e'";
+    assert_ne!(entry, "x");
+    assert_eq!(one::<String>(&db, primary)?, entry);
+    replay(&db, &edit, "undo")?;
+    assert_eq!(one::<Option<String>>(&db, primary)?, None);
+    replay(&db, &edit, "redo")?;
+    assert_eq!(one::<String>(&db, primary)?, entry);
+    Ok(())
 }
 
 fn table_rows(db: &Database, table: &str) -> anyhow::Result<Vec<Value>> {

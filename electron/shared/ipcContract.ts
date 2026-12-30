@@ -761,7 +761,6 @@ export const LINK_KINDS = [
   "reveal",
   "authorReveal",
   "unknown",
-  // 控えない紐づけは、件数だけを返す。
   "label",
   "setups",
   "payoffScene",
@@ -790,6 +789,9 @@ export const LINK_REASONS = [
   "withheld",
   "notRestored",
   "notSaved",
+  "pending",
+  "limit",
+  "expired",
 ] as const;
 
 export interface SkippedLink {
@@ -921,6 +923,15 @@ export interface IdentityCorrectionRuleReapplyResult {
   };
 }
 
+interface DetachedApprovalRef {
+  runId: string;
+  runVersion: number;
+  interactionId: string;
+  interactionVersion: number;
+  executionId: string;
+  toolCallId: string;
+}
+
 export interface NapiBackendLike {
   // Main-only AgentRun storage (DR-A3-19). These methods return JSON strings.
   agentRunStart?(payload: unknown): Promise<string>;
@@ -942,6 +953,31 @@ export interface NapiBackendLike {
   agentRunOpenApproval?(payload: unknown): Promise<string>;
   agentRunDecideApproval?(payload: unknown): Promise<string>;
   agentRunInvalidateApproval?(payload: unknown): Promise<string>;
+  agentRunOpenDetachedApproval?(payload: {
+    runId: string;
+    expectedVersion: number;
+    interactionId: string;
+    executionId: string;
+    toolCallId: string;
+    toolName: string;
+    argsDigest: string;
+    request: string;
+    targetBasis?: ReadonlyArray<
+      { sourceKind: string; sourceId: string } & (
+        | { version: string }
+        | { contentHash: string }
+      )
+    > | null;
+  }): Promise<string>;
+  agentRunDecideDetachedApproval?(
+    payload: DetachedApprovalRef & { decision: "approved" | "rejected" },
+  ): Promise<string>;
+  agentRunInvalidateDetachedApproval?(
+    payload: DetachedApprovalRef,
+  ): Promise<string>;
+  agentRunExpireDetachedApproval?(
+    payload: DetachedApprovalRef,
+  ): Promise<string>;
   agentRunGetPendingApproval?(payload: unknown): Promise<string>;
   agentRunRecover?(payload: unknown): Promise<string>;
   agentRunRecoverFinalizing?(payload: unknown): Promise<string>;
@@ -9606,25 +9642,34 @@ const chronicleChecks = (() => {
       record({ timeline: axis, worldline: axis, narrativeLayer: axis }),
     ),
   };
+  const eventFields = {
+    eventId: text,
+    ordinal: text,
+    precision: text,
+    linkedSceneIds: list(text),
+    startTime: time,
+    startMinute: time,
+    startGranularity: text,
+    endTime: time,
+    endMinute: time,
+    endGranularity: text,
+    createdAt: text,
+    ...revision,
+  };
+  const event = record(eventFields);
+  const eventWithLinks = record({
+    ...eventFields,
+    linkedSceneLinks: list(
+      record({
+        sceneId: text,
+        kind: (v) => v === "draw" || v === "touch" || v === "unclassified",
+      }),
+    ),
+  });
   const valid = record({
     projectId: text,
     scenes: list(record({ sceneId: text, ...sceneTime, ...revision })),
-    events: list(
-      record({
-        eventId: text,
-        ordinal: text,
-        precision: text,
-        linkedSceneIds: list(text),
-        startTime: time,
-        startMinute: time,
-        startGranularity: text,
-        endTime: time,
-        endMinute: time,
-        endGranularity: text,
-        createdAt: text,
-        ...revision,
-      }),
-    ),
+    events: list((v) => eventWithLinks(v) || event(v)),
     calendar: nullable(
       record({
         daysPerYear: Number.isSafeInteger,

@@ -80,6 +80,19 @@ function deepFreeze(value: unknown) {
 }
 
 describe("buildAuthorshipReportV2", () => {
+  it("HTML の出典割合ではビート枠を除き通常本文を数える", () => {
+    const { snippets } = buildAuthorshipReportV2({
+      ...empty,
+      knowledge: {
+        ...empty.knowledge,
+        snippets: [
+          '<div data-type="scene-beat"><span data-authorship="ai">枠文</span></div><p><span data-authorship="human">本文</span></p>',
+        ],
+      },
+    }).knowledge;
+    expect(snippets).toEqual({ ...zero, human: 2, total: 2, humanRatio: 1 });
+  });
+
   it("指定された日時と章・場面、別枠の資料を含む v2 の項目だけを返す", () => {
     const ai = doc(marked("文", "ai", "m"));
     const report = buildAuthorshipReportV2({

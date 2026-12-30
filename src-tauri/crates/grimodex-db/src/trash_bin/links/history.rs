@@ -1,6 +1,6 @@
-//! 復元で戻した参加と開示を、出来事の編集の履歴の写しにも入れる。
+//! 復元で戻した参加と参照（主役・場所・開示）を、出来事の編集の履歴の写しにも入れる。
 //! 復元は版を付け替えるので、削除と復元の間の編集も取り消せる。写しがそのままだと、
-//! その取り消しで参加と開示が写しの値（空）になる。
+//! その取り消しで参加と参照が写しの値（空）になる。
 
 use rusqlite::{params, types::ValueRef, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 pub(super) enum Restored<'a> {
     Participant(Option<&'a str>),
     /// 写しの `eventData` の欄の名前。
-    Reveal(&'a [&'a str]),
+    EventReferences(&'a [&'a str]),
 }
 
 /// 控えを作る時点の、この作品の最後の履歴。
@@ -121,7 +121,7 @@ pub(super) fn carry(
     Ok(())
 }
 
-/// 一括編集の写しは、出来事ごとの写しを持つ状態だけを直す。
+/// 一括編集では、出来事の写しのほかにレーン割当の欄にも主役がある。
 fn patch_bulk(
     sides: &mut [Option<Value>; 2],
     event: &str,
@@ -131,40 +131,66 @@ fn patch_bulk(
     survives: bool,
     restored: &Restored<'_>,
 ) -> [bool; 2] {
-    let [before, after] = sides.each_mut().map(|side| {
-        side.as_mut()
-            .and_then(|side| side.get_mut("events")?.as_array_mut())
-            .into_iter()
-            .flatten()
+    let mut states = sides.each_mut().map(|side| {
+        side.as_mut()?
+            .get_mut("events")?
+            .as_array_mut()?
+            .iter_mut()
             .find(|state| state["eventId"] == event)
-            .and_then(|state| state.get_mut("snapshot"))
     });
-    patch(
-        [before, after],
-        ids,
-        peers,
-        after_deletion,
-        survives,
-        restored,
-    )
+    let snapshots = states
+        .each_mut()
+        .map(|state| state.as_mut()?.get_mut("snapshot"));
+    let mut changed = patch(snapshots, ids, peers, after_deletion, survives, restored);
+    if matches!(restored, Restored::EventReferences(keys) if keys.contains(&"primaryCodexId")) {
+        for (state, changed) in states.into_iter().zip(&mut changed) {
+            let Some(fields) = state.and_then(|state| state.get_mut("fields")) else {
+                continue;
+            };
+            if fields["stateKind"] == "lane" {
+                *changed |= patch_reference(fields, "primaryCodexId", ids, after_deletion, survives);
+            }
+        }
+    }
+    changed
+}
+
+/// 前と後は別々に見る。削除後に作者が参照を空にした編集も、やり直すと戻した値になる。
+fn patch_reference(
+    data: &mut Value,
+    key: &str,
+    (original, id): (&str, &str),
+    after_deletion: bool,
+    survives: bool,
+) -> bool {
+    let Some(data) = data.as_object_mut() else {
+        return false;
+    };
+    let fill = after_deletion && data.get(key).is_none_or(Value::is_null);
+    if fill || (!survives && data.get(key).is_some_and(|value| value == original)) {
+        data.insert(key.to_owned(), json!(id));
+        return true;
+    }
+    false
 }
 
 /// 1 つの操作の前後の写しを直し、直した側を返す。原本が無い時は、元の番号を戻した番号に替える。
 /// 参加は、`peers` を名指す側にも同じ役で戻した番号を足す。
 /// 削除の後の操作では、参加は前後のどちらも戻した番号を持たない時に足し、
-/// 開示は空の側を戻した値で埋める。
+/// 参照は空の側を戻した値で埋める。
 fn patch(
     sides: [Option<&mut Value>; 2],
-    (original, id): (&str, &str),
+    ids: (&str, &str),
     peers: &[String],
     after_deletion: bool,
     survives: bool,
     restored: &Restored<'_>,
 ) -> [bool; 2] {
-    let replaced = (!survives).then_some(original);
     let mut changed = [false; 2];
     match restored {
         Restored::Participant(role) => {
+            let (original, id) = ids;
+            let replaced = (!survives).then_some(original);
             let names = |who: &Value| {
                 who["codexEntryId"] == id || replaced.is_some_and(|old| who["codexEntryId"] == old)
             };
@@ -203,26 +229,13 @@ fn patch(
                 }
             }
         }
-        Restored::Reveal(keys) => {
-            let mut sides = sides.map(|side| {
-                side.and_then(|side| side.get_mut("eventData"))
-                    .and_then(Value::as_object_mut)
-            });
-            for key in *keys {
-                for (data, changed) in sides.iter_mut().zip(&mut changed) {
-                    let Some(data) = data else {
-                        continue;
-                    };
-                    // 前と後は別々に見る。作者が開示を空にした編集も、やり直すと戻した値に
-                    // なる。空の側を埋める方を取り、この形は変えない。
-                    let fill = after_deletion && data.get(*key).is_none_or(Value::is_null);
-                    if fill
-                        || replaced
-                            .is_some_and(|old| data.get(*key).is_some_and(|value| value == old))
-                    {
-                        data.insert((*key).to_owned(), json!(id));
-                        *changed = true;
-                    }
+        Restored::EventReferences(keys) => {
+            for (side, changed) in sides.into_iter().zip(&mut changed) {
+                let Some(data) = side.and_then(|side| side.get_mut("eventData")) else {
+                    continue;
+                };
+                for key in *keys {
+                    *changed |= patch_reference(data, key, ids, after_deletion, survives);
                 }
             }
         }
