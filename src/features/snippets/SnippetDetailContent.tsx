@@ -584,6 +584,24 @@ export function SnippetDetailContent({
   // of waiting for the 2-second autosave + store refresh round trip.
   useEffect(() => {
     if (!editor) return;
+    // 入力では末尾の空段落も区別する。土台が変わるまで同じ doc と比べる。
+    let base: { raw: string; doc: typeof editor.state.doc } | undefined;
+    const matchesSavedBody = () => {
+      const raw = draftBase.saved.content;
+      if (base?.raw !== raw) {
+        const saved = readDetailContent(raw);
+        if (!saved.readable) return false;
+        // 空文字と子のない doc は、欄では空段落 1 つで開く。
+        const body = saved.content;
+        const doc =
+          body && body.content?.length
+            ? editor.schema.nodeFromJSON(body)
+            : editor.schema.topNodeType.createAndFill();
+        if (!doc) return false;
+        base = { raw, doc };
+      }
+      return editor.state.doc.eq(base.doc);
+    };
     const handleUpdate = () => {
       if (
         isApplyingExternalUpdate.current ||
@@ -595,10 +613,7 @@ export function SnippetDetailContent({
       draftBase.edited.add("content");
       latestContentRef.current = editor.getHTML();
       // 保存中に戻した場合は、その保存で土台が変わるので次の予約を残す。
-      if (
-        !savingContentRef.current &&
-        draftBase.same("content", latestContentRef.current)
-      ) {
+      if (!savingContentRef.current && matchesSavedBody()) {
         editGenerationRef.current += 1;
         dropContentDraft();
         if (!titleDirtyRef.current) cancelAutoSaveRef.current();
@@ -1021,8 +1036,10 @@ export function SnippetDetailContent({
       editor && !editor.isDestroyed
         ? editor.getHTML()
         : latestContentRef.current;
+    // 先の保存が終わると土台が変わるので、保存中に戻した分は保持する。
     const contentChanged =
-      contentDirtyRef.current && !draftBase.same("content", content);
+      contentDirtyRef.current &&
+      (savingContentRef.current || !draftBase.same("content", content));
     for (const [field, changed] of [
       ["title", titleChanged],
       ["content", contentChanged],

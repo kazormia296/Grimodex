@@ -19,6 +19,7 @@ import {
   detailDraftKey,
   type DocumentKey,
 } from "@/features/editor/document/documentKey";
+import * as storedBody from "@/features/editor/document/readStoredBody";
 import { claimCenterBody } from "@/features/editor/centerBodyClaims";
 import { registerStandaloneKeepMine } from "@/features/editor/standaloneKeepMine";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
@@ -247,21 +248,28 @@ describe("断片の本文を打って戻した時の保存", () => {
     ["MCP", mcpBody],
     ["空文字", ""],
     ["空段落", "<p></p>"],
+    ["空の doc", JSON.stringify({ type: "doc", content: [] })],
   ];
 
-  function typeInBody(content: string) {
+  function openBody(content: string) {
     row = { ...snippet, content };
     const detail = openDetail(row);
     const editor = detail.container.querySelector<
       HTMLElement & { editor: Editor }
     >(".ProseMirror")!.editor;
+    return { ...detail, editor };
+  }
+
+  function typeInBody(content: string) {
+    const detail = openBody(content);
+    const { editor } = detail;
     act(() => {
       editor.commands.insertContentAt(editor.state.doc.content.size - 1, "追");
     });
     expect(useEditorSessionStore.getState().isDocumentDirty(documentKey)).toBe(
       true,
     );
-    return { ...detail, editor };
+    return detail;
   }
 
   function typeAndUndo(content: string) {
@@ -301,6 +309,61 @@ describe("断片の本文を打って戻した時の保存", () => {
       expect(detail.onSave).not.toHaveBeenCalled();
     },
   );
+
+  function editEnd(editor: Editor, command: "splitBlock" | "joinBackward") {
+    act(() => {
+      editor.commands.setTextSelection(editor.state.doc.content.size - 1);
+      editor.commands[command]();
+    });
+  }
+
+  it.each([
+    ["末尾に空行を足す", "<p>甲</p>", "splitBlock", "<p>甲</p><p></p>"],
+    ["末尾の空行を消す", "<p>甲</p><p></p>", "joinBackward", "<p>甲</p>"],
+    ["空の本文に空行を足す", "", "splitBlock", "<p></p><p></p>"],
+  ] as const)(
+    "%sと未保存の印が付き、本文が保存される",
+    async (_, before, command, after) => {
+      const { editor } = openBody(before);
+      editEnd(editor, command);
+      expect(editor.getHTML()).toBe(after);
+      expect(
+        useEditorSessionStore.getState().isDocumentDirty(documentKey),
+      ).toBe(true);
+      await runDebounce();
+      expect(row.content).toBe(after);
+      expect(
+        useEditorSessionStore.getState().isDocumentDirty(documentKey),
+      ).toBe(false);
+    },
+  );
+
+  it("末尾に空行を足して題も変えると両方が保存される", async () => {
+    const { editor, editTitle } = openBody("<p>甲</p>");
+    editEnd(editor, "splitBlock");
+    editTitle();
+    await runDebounce();
+    expect(row).toMatchObject({
+      title: draftTitle,
+      content: "<p>甲</p><p></p>",
+    });
+  });
+
+  it("続けて打つ間は本文を読み直さず、保存後は新しい土台と比べる", async () => {
+    const { editor } = typeInBody("<p>甲</p>");
+    const read = vi.spyOn(storedBody, "readStoredBody");
+    act(() => {
+      editor.commands.insertContentAt(3, "乙");
+    });
+    expect(read).not.toHaveBeenCalled();
+    await runDebounce();
+    expect(row.content).toBe("<p>甲追乙</p>");
+    act(() => {
+      editor.commands.deleteRange({ from: 2, to: 4 });
+    });
+    await runDebounce();
+    expect(row.content).toBe("<p>甲</p>");
+  });
 
   it("本文を戻しても題の予約は残り、保持で題だけを書く", async () => {
     const detail = typeInBody("甲");
@@ -355,6 +418,27 @@ describe("断片の本文を打って戻した時の保存", () => {
     await runDebounce();
     expect(write).toHaveBeenCalledTimes(2);
     expect(row.content).toBe("<p>甲</p>");
+  });
+
+  it("本文の保存中に戻して保持を押すと、先の保存後に戻した本文を書く", async () => {
+    const detail = typeInBody("<p>甲</p>");
+    const finish = await startWrite();
+    expect(write.mock.lastCall?.[0].content).toBe("<p>甲追</p>");
+    act(() => {
+      detail.editor.commands.undo();
+      pushConflict(documentKey);
+    });
+    await act(async () => {
+      fireEvent.click(detail.getByTestId("external-edit-keep"));
+    });
+    await act(async () => finish());
+    await runDebounce();
+    expect(row.content).toBe("<p>甲</p>");
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(detail.queryByTestId(banner)).not.toBeInTheDocument();
+    expect(useEditorSessionStore.getState().isDocumentDirty(documentKey)).toBe(
+      false,
+    );
   });
 
   it.each([
