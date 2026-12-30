@@ -12,7 +12,8 @@ function sceneBeatNodeSize(node: SceneBeatJsonNode): number {
     node.type === "mention" ||
     node.type === "hardBreak" ||
     node.type === "horizontalRule" ||
-    node.type === "sceneBreak"
+    node.type === "sceneBreak" ||
+    node.type === "image"
   ) {
     return 1;
   }
@@ -22,7 +23,6 @@ function sceneBeatNodeSize(node: SceneBeatJsonNode): number {
       0,
     );
   }
-  if (node.type === "sceneBeat" && !node.content?.length) return 0;
   return (
     (node.content ?? []).reduce(
       (size, child) => size + sceneBeatNodeSize(child),
@@ -38,7 +38,7 @@ export function sceneBeatRanges(content: string): [number, number][] {
     const visit = (node: SceneBeatJsonNode, pos: number): void => {
       const size = sceneBeatNodeSize(node);
       if (node.type === "sceneBeat") {
-        ranges.push([pos + 1, size === 0 ? pos + 1 : pos + size - 1]);
+        ranges.push([pos + 1, pos + size - 1]);
       }
       let childPos = pos + (node.type === "doc" ? 0 : 1);
       for (const child of node.content ?? []) {

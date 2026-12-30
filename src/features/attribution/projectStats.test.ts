@@ -14,6 +14,7 @@ import StarterKit from "@tiptap/starter-kit";
 import { RubyNode } from "@/features/editor/RubyNode";
 import { SceneBeatNode } from "@/features/editor/SceneBeatNode";
 import { SceneBreakNode } from "@/features/editor/SceneBreakNode";
+import { StoredImage } from "@/features/editor/storedNodeClipboard";
 import { loadProjectAttributionStats } from "./projectStats";
 import { sceneBeatRanges } from "./sceneBeatRanges";
 
@@ -206,6 +207,42 @@ describe("loadProjectAttributionStats", () => {
     expect(sceneBeatRanges(content)).toEqual(beatRanges);
     expect(result.s1?.ai).toBe(0);
     expect(result.s1?.total).toBe(counted);
+  });
+
+  it("matches ProseMirror positions around empty beats and inline images", () => {
+    const schema = getSchema([
+      StarterKit,
+      SceneBeatNode,
+      SceneBreakNode,
+      StoredImage,
+    ]);
+    const text = (value: string) => schema.text(value);
+    const paragraph = (value: string) =>
+      schema.nodes.paragraph.create(null, text(value));
+    const emptyBeat = () => schema.nodes.sceneBeat.create();
+    const aiBeat = () => schema.nodes.sceneBeat.create(null, text("AI"));
+    const cases = [
+      [emptyBeat(), paragraph("AI"), aiBeat()],
+      [emptyBeat(), emptyBeat(), paragraph("AI"), aiBeat()],
+      [
+        schema.nodes.paragraph.create(null, [
+          schema.nodes.image.create({ src: "stored" }),
+        ]),
+        aiBeat(),
+      ],
+    ];
+
+    for (const contentNodes of cases) {
+      const document = schema.nodes.doc.create(null, contentNodes);
+      const expected: Array<[number, number]> = [];
+      document.descendants((node, pos) => {
+        if (node.type.name === "sceneBeat") {
+          expected.push([pos + 1, pos + node.nodeSize - 1]);
+        }
+      });
+      const content = JSON.stringify(document.toJSON());
+      expect(sceneBeatRanges(content)).toEqual(expected);
+    }
   });
 
   it("returns empty map for empty scene id list", async () => {

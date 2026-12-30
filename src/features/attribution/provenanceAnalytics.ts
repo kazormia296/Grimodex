@@ -45,16 +45,18 @@ function passageModel(passage: ResolvedPassage): string {
  */
 export function rollupModelContribution(
   passages: ResolvedPassage[],
+  charCounts: number[] = passages.map((passage) => passage.charCount),
 ): ModelContributionRow[] {
   const byModel = new Map<string, ModelContributionRow>();
-  for (const passage of passages) {
+  for (const [index, passage] of passages.entries()) {
+    const chars = charCounts[index] ?? passage.charCount;
     const model = passageModel(passage);
     const cur = byModel.get(model);
     if (cur) {
-      cur.chars += passage.charCount;
+      cur.chars += chars;
       cur.passages += 1;
     } else {
-      byModel.set(model, { model, chars: passage.charCount, passages: 1 });
+      byModel.set(model, { model, chars, passages: 1 });
     }
   }
   return [...byModel.values()].sort(
@@ -93,6 +95,7 @@ function addBucket(bucket: KindBucket, chars: number): void {
  */
 export function rollupKindDistribution(
   passages: ResolvedPassage[],
+  charCounts: number[] = passages.map((passage) => passage.charCount),
 ): KindDistribution {
   const dist: KindDistribution = {
     chat: emptyBucket(),
@@ -103,8 +106,8 @@ export function rollupKindDistribution(
     totalChars: 0,
     totalPassages: 0,
   };
-  for (const passage of passages) {
-    const c = passage.charCount;
+  for (const [index, passage] of passages.entries()) {
+    const c = charCounts[index] ?? passage.charCount;
     switch (passage.provenance.kind) {
       case "chat":
         addBucket(dist.chat, c);
@@ -283,10 +286,11 @@ export interface ProvenanceAnalyticsReport {
 export function buildProvenanceAnalytics(
   passages: ResolvedPassage[],
   usageRows: AiUsageCostRow[],
+  charCounts?: number[],
 ): ProvenanceAnalyticsReport {
   return {
-    modelContribution: rollupModelContribution(passages),
-    kindDistribution: rollupKindDistribution(passages),
+    modelContribution: rollupModelContribution(passages, charCounts),
+    kindDistribution: rollupKindDistribution(passages, charCounts),
     costByModel: rollupCostByModel(usageRows),
     costByKind: rollupCostByKind(usageRows),
     hasUsageData: usageRows.length > 0,
@@ -304,8 +308,15 @@ export async function loadProvenanceAnalytics(
   projectId: string,
 ): Promise<ProvenanceAnalyticsReport> {
   const [report, usageRows] = await Promise.all([
-    buildProvenanceBreakdown(projectId, { includePassageExcerpts: true }),
+    buildProvenanceBreakdown(projectId, {
+      includePassageExcerpts: true,
+      includeAnalyticsCharCounts: true,
+    }),
     loadProjectUsageCostRows(projectId),
   ]);
-  return buildProvenanceAnalytics(report.passages ?? [], usageRows);
+  return buildProvenanceAnalytics(
+    report.passages ?? [],
+    usageRows,
+    report.analyticsCharCounts,
+  );
 }

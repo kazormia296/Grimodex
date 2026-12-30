@@ -157,6 +157,8 @@ export interface ProvenanceDisclosureReport {
   breakdown: ProvenanceBreakdown;
   orphanChatCount: number;
   passages?: ResolvedPassage[];
+  /** Scene-beat-excluded passage counts, aligned with passages; charCount is unchanged. */
+  analyticsCharCounts?: number[];
   /** Present only when the project has AI-authored map content. Independent of
    * `totals`/`breakdown` (which remain body-text-only). */
   map?: MapProvenance;
@@ -477,23 +479,35 @@ function emptyBreakdown(): ProvenanceBreakdown {
   };
 }
 
-export function buildProvenanceBreakdownWithoutSceneBeats(
+function sceneBeatExcludedCharCounts(
   passages: ResolvedPassage[],
   contentByScene: Map<string, string>,
-): ProvenanceBreakdown {
-  const breakdown = emptyBreakdown();
-  for (const passage of passages) {
-    const ranges = sceneBeatRanges(contentByScene.get(passage.nodeId) ?? "");
+): number[] {
+  const rangesByScene = new Map<string, [number, number][]>();
+  return passages.map((passage) => {
+    let ranges = rangesByScene.get(passage.nodeId);
+    if (!ranges) {
+      ranges = sceneBeatRanges(contentByScene.get(passage.nodeId) ?? "");
+      rangesByScene.set(passage.nodeId, ranges);
+    }
     const beatChars = ranges.reduce(
       (count, [from, to]) =>
         count +
         Math.max(0, Math.min(passage.to, to) - Math.max(passage.from, from)),
       0,
     );
-    const included = {
-      ...passage,
-      charCount: Math.max(0, passage.charCount - beatChars),
-    };
+    return Math.max(0, passage.charCount - beatChars);
+  });
+}
+
+export function buildProvenanceBreakdownWithoutSceneBeats(
+  passages: ResolvedPassage[],
+  contentByScene: Map<string, string>,
+  charCounts = sceneBeatExcludedCharCounts(passages, contentByScene),
+): ProvenanceBreakdown {
+  const breakdown = emptyBreakdown();
+  for (const [index, passage] of passages.entries()) {
+    const included = { ...passage, charCount: charCounts[index] };
     switch (included.provenance.kind) {
       case "chat":
         breakdown.chat += included.charCount;
@@ -625,6 +639,7 @@ export async function buildProvenanceBreakdown(
     includePassageExcerpts?: boolean;
     includePrompts?: boolean;
     includeFullSystemPrompt?: boolean;
+    includeAnalyticsCharCounts?: boolean;
   } = {},
 ): Promise<ProvenanceDisclosureReport> {
   const authorshipReport = await buildProjectAuthorshipReport(projectId);
@@ -672,9 +687,14 @@ export async function buildProvenanceBreakdown(
     );
   }
 
+  const analyticsCharCounts = sceneBeatExcludedCharCounts(
+    passages,
+    contentByScene,
+  );
   const breakdown = buildProvenanceBreakdownWithoutSceneBeats(
     passages,
     contentByScene,
+    analyticsCharCounts,
   );
 
   // Map AI content is disclosed as its own lane (never folded into the
@@ -691,6 +711,7 @@ export async function buildProvenanceBreakdown(
     orphanChatCount: passages.filter((p) => p.provenance.kind === "orphan-chat")
       .length,
     ...((includePassageExcerpts || includePrompts) && { passages }),
+    ...(options.includeAnalyticsCharCounts && { analyticsCharCounts }),
     ...(map.stickyCount > 0 && { map }),
     ...(includePrompts && { includePrompts: true }),
     ...(includeFullSystemPrompt && { includeFullSystemPrompt: true }),
