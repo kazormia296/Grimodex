@@ -82,7 +82,10 @@ export function checkSelectedRun(
     cached.phase === "waiting_for_recovery";
   if (
     (cached === "none" && !requireMastra) ||
-    (waitingForRecovery && !cut && !requireMastra)
+    (waitingForRecovery &&
+      cached.originRoute !== "mastra" &&
+      !cut &&
+      !requireMastra)
   )
     return passKnownStatus(cached);
 
@@ -91,7 +94,9 @@ export function checkSelectedRun(
   checking = true;
   return (async () => {
     const run =
-      typeof cached === "object" && !waitingForRecovery
+      typeof cached === "object" &&
+      !waitingForRecovery &&
+      !(cut && cached.status === "mastra_active")
         ? cached
         : await store.getState().refresh();
     if (!canProceed() || store.getState().selection?.key !== selection.key)
@@ -144,7 +149,16 @@ export function checkSelectedRun(
         return true;
       }
       if (!cut) return !unavailable && entry !== "discard";
-      if (run !== "none" && unverified) {
+      const mastraRecovery =
+        typeof run === "object" &&
+        run.status === "found" &&
+        run.originRoute === "mastra" &&
+        run.phase === "waiting_for_recovery";
+      if (
+        (run !== "none" && unverified) ||
+        (typeof run === "object" && run.status === "mastra_active") ||
+        mastraRecovery
+      ) {
         ensureAgentRunInterruptTranslations();
         toast.error(i18next.t("agentRunInterrupt.historyCutUnverified"));
         return false;
@@ -292,8 +306,11 @@ export async function interruptedDeletionNote(
       if (!isCurrent()) return null;
       if (
         typeof status === "object" &&
-        status.status === "unavailable" &&
-        !canDiscardUnreadableRun(status)
+        ((status.status === "unavailable" &&
+          !canDiscardUnreadableRun(status)) ||
+          (status.status === "found" &&
+            status.originRoute === "mastra" &&
+            status.phase === "waiting_for_recovery"))
       ) {
         note = "deleteNoticeUnverified";
         continue;

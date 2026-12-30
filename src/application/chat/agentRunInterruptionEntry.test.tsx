@@ -987,6 +987,74 @@ const mastraRun: AgentRunInterruptedStatus = {
   userMessageComplete: true,
 };
 
+const approvalRecovery: AgentRunInterruptedStatus = {
+  ...run,
+  version: run.version - 1,
+  resumable: false,
+  resumeKind: null,
+  contentAvailable: false,
+  userMessageComplete: true,
+  phase: "waiting_for_recovery",
+  runStatus: "waiting_approval",
+  waitingFor: "approval",
+  reason: { kind: "fixed", code: "waiting_for_recovery" },
+};
+
+const mastraApprovalRecovery: AgentRunInterruptedStatus = {
+  ...approvalRecovery,
+  originRoute: "mastra",
+};
+
+async function setupApprovalRecovery(recovery: AgentRunInterruptedStatus) {
+  respond(recovery);
+  const entry = await setup();
+  await entry.loadAgentRunInterruptionGate();
+  const { useAgentRunInterruptionStore } =
+    await import("./agentRunInterruptionStore");
+  await waitFor(() => {
+    const { selection, byConversation } =
+      useAgentRunInterruptionStore.getState();
+    expect(selection && byConversation.get(selection.key)).toEqual(recovery);
+  });
+  mocks.invoke.mockClear();
+  return entry;
+}
+
+it("Mastra の承認回収待ちが続いていれば読み直し後に返答の削除を通す", async () => {
+  const { start, operation } = await setupApprovalRecovery(
+    mastraApprovalRecovery,
+  );
+  await expect(start("deleteReply")).resolves.toBe(true);
+  expect(mocks.invoke).toHaveBeenCalledWith(status, request);
+  expect(mocks.dialogLoaded).not.toHaveBeenCalled();
+  expect(operation).toHaveBeenCalledOnce();
+});
+
+it("旧経路の承認回収待ちなら読み直さず同期で返答の削除を通す", async () => {
+  const { start, operation } = await setupApprovalRecovery(approvalRecovery);
+  expect(start("deleteReply")).toBe(true);
+  expect(mocks.invoke).not.toHaveBeenCalled();
+  expect(operation).toHaveBeenCalledOnce();
+});
+
+it.each(["deleteReply", "adopt"] as const)(
+  "%s は Mastra の承認回収待ちを読み直し、中断に変わっていれば破棄を確認する",
+  async (kind) => {
+    const { start, operation } = await setupApprovalRecovery(
+      mastraApprovalRecovery,
+    );
+    respond(mastraRun);
+    const decision = start(kind);
+    expect(operation).not.toHaveBeenCalled();
+    const cancel = await screen.findByTestId("agent-run-discard-cancel");
+    expect(mocks.invoke).toHaveBeenCalledWith(status, request);
+    expect(operation).not.toHaveBeenCalled();
+    fireEvent.click(cancel);
+    await expect(decision).resolves.toBe(false);
+    expect(operation).not.toHaveBeenCalled();
+  },
+);
+
 async function confirmOnce(key: "historyCut", accept: boolean) {
   const { default: i18next } = await import("@/lib/i18n");
   const button = await screen.findByTestId(
@@ -1491,6 +1559,22 @@ it.each(["会話", "プロジェクトの全チャット履歴"])(
       mocks.invoke.mock.calls.every(([command]) => command === status),
     ).toBe(true);
     expect(mocks.addMessage).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["会話", "全履歴"])(
+  "Mastra の承認回収待ちなら%sの削除確認に未確認の注記を足す",
+  async (scope) => {
+    respond(mastraApprovalRecovery);
+    const { chat, captureAgentRunEntryAuthority, checkAgentRunDeletion } =
+      await setup();
+    mocks.listSessions.mockResolvedValue([{ id: request.chatSessionId }]);
+    const note = await checkAgentRunDeletion(
+      captureAgentRunEntryAuthority(chat.getState),
+      request.projectId,
+      scope === "会話" ? request.chatSessionId : undefined,
+    );
+    expect(note).toBe("中断した実行がある場合は、それも残しません。");
   },
 );
 
