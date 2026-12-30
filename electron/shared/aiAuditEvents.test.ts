@@ -17,6 +17,7 @@ import {
   TERMINAL_AI_AUDIT_EVENT_TYPES,
   type AiAuditEventContext,
 } from "./aiAuditEvents.js";
+import { AI_AUDIT_EVENT_TYPES as IPC_EVENT_TYPES } from "./ipcContract.js";
 
 const CONTEXT: AiAuditEventContext = {
   executionId: "exec-1",
@@ -150,7 +151,9 @@ describe("the builders", () => {
       "execution.skipped",
       "execution.succeeded",
     ]);
-    expect(AI_AUDIT_EVENT_TYPES).toHaveLength(14);
+    expect(AI_AUDIT_EVENT_TYPES).toHaveLength(15);
+    expect(AI_AUDIT_EVENT_TYPES).toContain("request.input.injected");
+    expect(IPC_EVENT_TYPES).toEqual(AI_AUDIT_EVENT_TYPES);
   });
 });
 

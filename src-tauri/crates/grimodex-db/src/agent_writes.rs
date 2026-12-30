@@ -5584,6 +5584,22 @@ pub fn agent_propose_scene_body_impl(
             if let Some(saved) = load_idempotent_response(conn, &request)? {
                 return Ok(serde_json::from_value(saved)?);
             }
+            let linked_scope_mismatch: bool = conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1
+                    FROM session_work_task_links l
+                    JOIN session_work_tasks t ON t.task_id = l.task_id
+                    JOIN session_work_plans p ON p.plan_id = t.plan_id AND p.project_id = t.project_id
+                    WHERE l.kind = 'tool_call' AND l.effect = 'stage'
+                      AND l.ref_id = ?1
+                      AND p.project_id <> ?2
+                )",
+                rusqlite::params![staging_id, payload.project_id],
+                |row| row.get(0),
+            )?;
+            if linked_scope_mismatch {
+                return Err(crate::session_work::SessionWorkError::Conflict.into());
+            }
             let (base_version, source_uri): (i64, Option<String>) = conn.query_row(
                 "SELECT version, source_uri FROM tree_nodes
                  WHERE id = ?1 AND project_id = ?2 AND node_type = 'scene'",
@@ -18775,6 +18791,81 @@ pub(crate) mod tests {
         .expect("codex with a reserved assistant row as source");
         assert_eq!(table_count(&db, "snippets"), 1);
         assert_eq!(table_count(&db, "codex_entries"), 1);
+    }
+
+    #[test]
+    fn session_tasks_proposal_checks_linked_project_before_insert() {
+        // 書き手の ID（recorder の UUID）は会話の ID ではないため、ここでは会話を照合しない。
+        // 会話の照合は link の書込み時（require_plan_chat）で行う。
+        let run = |linked: bool, linked_project_differs: bool, outcome: &str| {
+            let db = test_db();
+            let project = insert_project(&db);
+            let other_project = insert_project(&db);
+            let scene = insert_scene(&db, &project);
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO chat_sessions (id, project_id) VALUES ('stage-chat', ?1)",
+                    [&project],
+                )?;
+                if linked {
+                    let task_project = if linked_project_differs {
+                        &other_project
+                    } else {
+                        &project
+                    };
+                    let plan_chat = if linked_project_differs {
+                        "other-project-chat"
+                    } else {
+                        "stage-chat"
+                    };
+                    if plan_chat != "stage-chat" {
+                        conn.execute(
+                            "INSERT INTO chat_sessions (id, project_id) VALUES (?1, ?2)",
+                            rusqlite::params![plan_chat, task_project],
+                        )?;
+                    }
+                    conn.execute(
+                        "INSERT INTO session_work_plans(plan_id, project_id, chat_session_id, status)
+                         VALUES ('stage-plan', ?1, ?2, 'active')",
+                        rusqlite::params![task_project, plan_chat],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO session_work_tasks(task_id, plan_id, project_id, position, title, status)
+                         VALUES ('stage-task', 'stage-plan', ?1, 0, 'Task', 'ready')",
+                        [task_project],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO session_work_task_links(task_id, kind, ref_id, effect, outcome)
+                         VALUES ('stage-task', 'tool_call', 'linked-stage', 'stage', ?1)",
+                        [outcome],
+                    )?;
+                }
+                Ok(())
+            }).unwrap();
+            let input = json!({
+                "stagingId": "linked-stage", "projectId": project, "sceneId": scene,
+                "sessionId": "recorder-writer", "sourceSurface": "in-app-agent", "proposedContent": "text",
+                "mode": "append"
+            });
+            let result = agent_propose_scene_body_impl(&db, serde_json::from_value(input).unwrap());
+            (db, result)
+        };
+
+        let (db, result) = run(true, false, "pending");
+        assert!(result.is_ok(), "same-project linked staging must insert");
+        assert_eq!(table_count(&db, "prose_staging"), 1);
+
+        let (db, result) = run(true, true, "pending");
+        assert!(result.unwrap_err().to_string().contains("conflict"));
+        assert_eq!(table_count(&db, "prose_staging"), 0);
+
+        let (db, result) = run(true, true, "proposed");
+        assert!(result.unwrap_err().to_string().contains("conflict"));
+        assert_eq!(table_count(&db, "prose_staging"), 0);
+
+        let (db, result) = run(false, false, "pending");
+        assert!(result.is_ok(), "unlinked staging must retain existing behavior");
+        assert_eq!(table_count(&db, "prose_staging"), 1);
     }
 
     #[test]

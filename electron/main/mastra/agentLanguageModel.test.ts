@@ -726,6 +726,30 @@ describe("audit の順序と 1 回ずつ", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
+  it("dispatched が失敗したら send しない", async () => {
+    const h = harness([endStep()]);
+    const error = new Error("dispatched boom");
+    const failing = {
+      ...h.audit,
+      dispatched: async () => {
+        throw error;
+      },
+    };
+    const send = vi.fn(async () => endStep());
+    const { model } = createAgentLanguageModel({
+      originalTools: TOOLS,
+      audit: failing,
+      send,
+    });
+    await expect(
+      model.doGenerate({
+        prompt: prompt(withPath),
+        providerOptions: providerOptions(),
+      }),
+    ).rejects.toMatchObject({ origin: error });
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it("complete が失敗したら投げる（成功扱いにしない）。signal は send に届く", async () => {
     const h = harness([endStep()]);
     const failing = {

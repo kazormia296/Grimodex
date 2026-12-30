@@ -131,6 +131,54 @@ async function begun(sink: MainAgentAuditSink) {
 }
 
 describe("begin and dispatched", () => {
+  it("差し込んだ発言を最初の送信と同じ batch の直後にだけ記録する", async () => {
+    const { sink, calls } = makeSink((_, index) => {
+      if (index === 1) throw new Error("lost append reply");
+    });
+    const input = { conversationId: "chat-1", inputId: "i-1", turnId: "op-1" };
+    for (const inputId of ["i-1", "i-1", "i-2"]) {
+      const handle = await sink.begin(request());
+      await sink.dispatched(handle, { ...input, inputId });
+      await sink.complete(handle, COMPLETION);
+    }
+    expect(calls[1]).toEqual(calls[2]);
+    const dispatches = calls.filter((call) =>
+      types(call).includes("request.dispatched"),
+    );
+    expect(dispatches.map(types)).toEqual([
+      ["request.dispatched", "request.input.injected"],
+      ["request.dispatched", "request.input.injected"],
+      ["request.dispatched"],
+      ["request.dispatched", "request.input.injected"],
+    ]);
+    const [dispatch, injected] = calls[1].events;
+    expect(injected.executionId).toBe(dispatch.executionId);
+    expect(injected.eventId).not.toBe(dispatch.eventId);
+    expect(injected.payload).toEqual({
+      ...input,
+      midTurn: true,
+      captureState: "complete",
+      appVersion: "9.9.9",
+    });
+    expect(dispatches[3].events[1].payload.inputId).toBe("i-2");
+  });
+
+  it("差し込みの記録が確定しなければ同じ入力の次の送信も通さない", async () => {
+    const { sink, calls } = makeSink((_, index) => {
+      if (index === 1 || index === 2) throw new Error("append failed");
+    });
+    const input = { conversationId: "chat-1", inputId: "i-1", turnId: "op-1" };
+    const first = await sink.begin(request());
+    await expect(sink.dispatched(first, input)).rejects.toThrow(
+      "append failed",
+    );
+    const next = await sink.begin(request());
+    await expect(sink.dispatched(next, input)).rejects.toThrow(
+      "AGENT_AUDIT_INPUT_UNCONFIRMED",
+    );
+    expect(calls).toHaveLength(4);
+  });
+
   it.each(["memory_observer", "memory_reflector"] as const)(
     "records every audit event and the Native chat command under %s",
     async (pathId) => {

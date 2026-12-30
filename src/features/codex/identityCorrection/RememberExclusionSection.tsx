@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useReducer, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import {
@@ -11,7 +11,10 @@ import {
   listIdentityCorrectionRules,
   type IdentityCorrectionRuleRevisionRow,
 } from "../identityCorrectionApi";
+import { captureRuleWorkspace } from "../reviewWorkspace";
 import {
+  captureReapplyScope,
+  useReapplyBusy,
   useReapplyLedgerStore,
   type PendingReapply,
 } from "./reapplyLedgerStore";
@@ -25,7 +28,10 @@ interface RememberExclusionSectionProps {
   readonly projectId: string;
   readonly proposal: CodexEntityReviewProposal;
   readonly catalog: CodexStructureCatalogSnapshot | null | undefined;
-  readonly reapply: (entries: readonly PendingReapply[]) => Promise<void>;
+  readonly reapply: (
+    entries: readonly PendingReapply[],
+    isCurrent: () => boolean,
+  ) => Promise<void>;
 }
 
 function exclusionTarget(
@@ -63,10 +69,11 @@ export function RememberExclusionSection({
   const { t } = useTranslation();
   const target = exclusionTarget(proposal, catalog);
   const scope = useCodexStructureExtractionStore((state) => state.projection);
-  const busy = useReapplyLedgerStore((state) => state.busy[projectId] === true);
+  const { busy } = useReapplyBusy(projectId);
   const [rules, setRules] = useState<
     IdentityCorrectionRuleRevisionRow[] | null
   >(null);
+  const [reload, requestReload] = useReducer((n: number) => n + 1, 0);
   const entryId = target?.entryId;
   const surface = target?.surface;
 
@@ -84,7 +91,7 @@ export function RememberExclusionSection({
     return () => {
       cancelled = true;
     };
-  }, [busy, entryId, projectId, surface]);
+  }, [busy, entryId, projectId, reload, surface]);
 
   if (!target || !rules) return null;
   const isRemembered = hasSurfaceLinkRule(rules, "cannot-link-surface", target);
@@ -114,26 +121,32 @@ export function RememberExclusionSection({
 
   const remember = async () => {
     const ledger = useReapplyLedgerStore.getState();
-    if (ledger.busy[projectId] || !stillShown()) return;
-    ledger.setBusy(projectId, true);
-    let written: IdentityCorrectionRuleRevisionRow | undefined;
+    const workspace = captureReapplyScope(projectId);
+    if (workspace && ledger.busy[workspace.key]) return;
+    const isCurrent = captureRuleWorkspace(projectId);
+    if (!isCurrent || !workspace || !stillShown()) return requestReload();
+    ledger.setBusy(workspace.key, true);
+    let queued: PendingReapply | undefined;
     try {
       const fresh = await listIdentityCorrectionRules(projectId);
-      if (!stillShown()) return;
+      if (!isCurrent() || !stillShown()) return;
       setRules(fresh);
       if (
         hasSurfaceLinkRule(fresh, "cannot-link-surface", target) ||
         hasSurfaceLinkRule(fresh, "must-link-surface", target)
       )
         return;
-      written = await createIdentityCorrectionRule(projectId, {
+      const written = await createIdentityCorrectionRule(projectId, {
         kind: "cannot-link-surface",
         scopeKind: "any",
         surfaceText: target.surface,
         entryId: target.entryId,
       });
-      setRules([...fresh, written]);
+      if (isCurrent()) setRules([...fresh, written]);
+      await ledger.add(workspace, written.id, "learn");
+      queued = { id: written.id, kind: "learn" };
     } catch (error) {
+      if (!isCurrent()) return;
       if (
         String(error).includes(
           "IDENTITY_CORRECTION_CANNOT_LINK_SURFACE_DUPLICATE",
@@ -149,11 +162,9 @@ export function RememberExclusionSection({
         ),
       );
     } finally {
-      if (!written) ledger.setBusy(projectId, false);
+      if (!queued || !isCurrent()) ledger.setBusy(workspace.key, false);
     }
-    if (!written) return;
-    await ledger.add(projectId, written.id, "learn");
-    await reapply([{ id: written.id, kind: "learn" }]);
+    if (queued && isCurrent()) await reapply([queued], isCurrent);
   };
 
   return (

@@ -27,6 +27,7 @@ export const AI_AUDIT_EVENT_TYPES = [
   "execution.started",
   "request.prepared",
   "request.dispatched",
+  "request.input.injected",
   "transport.attempt.started",
   "transport.attempt.finished",
   "response.partial",
@@ -363,6 +364,41 @@ export function buildAiAuditBeginEvents(
       startedAt,
     ),
   ];
+}
+
+const MAX_INJECTED_INPUT_ID_CHARS = 128;
+const INJECTED_INPUT_KEYS = new Set([
+  "captureState",
+  "appVersion",
+  "conversationId",
+  "inputId",
+  "turnId",
+  "midTurn",
+]);
+
+export function validateAiAuditInjectedInput(
+  payload: Readonly<Record<string, unknown>>,
+): void {
+  if (Object.keys(payload).some((key) => !INJECTED_INPUT_KEYS.has(key))) {
+    throw new Error("request.input.injected has an unexpected payload key");
+  }
+  for (const key of ["conversationId", "inputId", "turnId"]) {
+    const value = payload[key];
+    if (typeof value !== "string" || !value.trim()) {
+      throw new Error(`request.input.injected requires payload.${key}`);
+    }
+    // Rust の chars() と同じくコードポイントで数え、巨大な配列は作らない。
+    if (
+      key === "inputId" &&
+      (value.length > MAX_INJECTED_INPUT_ID_CHARS * 2 ||
+        Array.from(value).length > MAX_INJECTED_INPUT_ID_CHARS)
+    ) {
+      throw new Error("request.input.injected payload.inputId is too long");
+    }
+  }
+  if (payload.midTurn !== true) {
+    throw new Error("request.input.injected requires payload.midTurn=true");
+  }
 }
 
 export function buildAiAuditDispatchedEvent(
