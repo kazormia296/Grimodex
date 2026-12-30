@@ -119,6 +119,12 @@ export type ForeshadowReviewExtractionParams = {
     id: string;
     title: string;
     intent: string | null;
+    payoff: {
+      sourceRef: string;
+      from: number | null;
+      to: number | null;
+      confirmed: boolean;
+    } | null;
   }[];
   codexEntries: readonly {
     id: string;
@@ -142,10 +148,16 @@ export function buildForeshadowReviewExtractionPromptJa(
     ? `<${AUTHOR_POLICY_TAG}>\n${escapeReservedTags(custom)}\n</${AUTHOR_POLICY_TAG}>\n`
     : "";
   const existing = params.existingForeshadows
-    .map(
-      ({ id, title, intent }) =>
-        `- id: ${id}／題: ${title}／意図: ${intent || "(未設定)"}`,
-    )
+    .map(({ id, title, intent, payoff }) => {
+      let line = `- id: ${id}／題: ${title}`;
+      if (payoff) {
+        const { sourceRef, from, to, confirmed } = payoff;
+        const range =
+          from !== null && to !== null ? `${from} から ${to}、` : "";
+        line += `／回収予定: ${sourceRef}（${range}${confirmed ? "確定" : "未確定"}）`;
+      }
+      return `${line}\n  意図: ${intent || "(なし)"}`;
+    })
     .join("\n");
   const entries = params.codexEntries
     .map(({ name, id, summary, content, details }) => {

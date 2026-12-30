@@ -119,10 +119,15 @@ export function buildForeshadowReviewExtractionPromptEn(
     ? `<${AUTHOR_POLICY_TAG}>\n${escapeReservedTags(custom)}\n</${AUTHOR_POLICY_TAG}>\n`
     : "";
   const existing = params.existingForeshadows
-    .map(
-      ({ id, title, intent }) =>
-        `- id: ${id} / title: ${title} / intent: ${intent || "(not set)"}`,
-    )
+    .map(({ id, title, intent, payoff }) => {
+      let line = `- id: ${id} / title: ${title}`;
+      if (payoff) {
+        const { sourceRef, from, to, confirmed } = payoff;
+        const range = from !== null && to !== null ? `${from} to ${to}, ` : "";
+        line += ` / planned payoff: ${sourceRef} (${range}${confirmed ? "confirmed" : "unconfirmed"})`;
+      }
+      return `${line}\n  Intent: ${intent || "(none)"}`;
+    })
     .join("\n");
   const entries = params.codexEntries
     .map(({ name, id, summary, content, details }) => {
