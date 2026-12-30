@@ -26,6 +26,7 @@ import type { LanguageModel } from "ai";
 import type { MastraModelConfig } from "@mastra/core/llm";
 import type { BackgroundMemoryRole } from "../../shared/mastraBackgroundConsent.js";
 import { SHOW_FIGURE } from "../../shared/chatFigureTool.js";
+import { SHOW_PAGE } from "../../shared/chatPageTool.js";
 
 import {
   AgentModelError,
@@ -593,7 +594,10 @@ function parseBlock(value: unknown): AgentWireBlock {
     case "tool_use": {
       // 図の形式エラーは道具の検査で返し、会話を続ける。
       const input =
-        value.name === SHOW_FIGURE && !isRecord(value.input) ? {} : value.input;
+        (value.name === SHOW_FIGURE || value.name === SHOW_PAGE) &&
+        !isRecord(value.input)
+          ? {}
+          : value.input;
       if (
         typeof value.id !== "string" ||
         typeof value.name !== "string" ||

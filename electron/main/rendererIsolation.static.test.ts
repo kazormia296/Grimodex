@@ -897,11 +897,24 @@ describe("DA-2: spellchecker、grant を伴わない activation、gate の entry
       "./agentSettingCatalog.js",
       "./chatFigure.js",
       "./chatFigureTool.js",
+      "./chatPage.js",
+      "./chatPageTool.js",
     ]);
     expect(sharedImports("chatFigureTool.ts")).toEqual([
       "./chatFigureAvailability.js",
-      "./chatFigure.js",
+      "./chatPageAvailability.js",
+      "./chatPageTool.js",
     ]);
+    expect(sharedImports("chatPageTool.ts")).toEqual([]);
+    expect(sharedImports("chatDisplayTurn.ts")).toEqual([
+      "./chatFigure.js",
+      "./chatFigureTool.js",
+      "./chatPage.js",
+      "./chatPageTool.js",
+    ]);
+    expect(sharedImports("chatPage.ts")).toEqual([]);
+    expect(sharedImports("chatPageBridge.ts")).toEqual([]);
+    expect(sharedImports("chatPageAvailability.ts")).toEqual([]);
     expect(sharedImports("chatFigure.ts")).toEqual([]);
     expect(sharedImports("chatFigureAvailability.ts")).toEqual([]);
     const toolNames = stripComments(

@@ -9,6 +9,7 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog";
 import { parseChatMessageMetadata, type ChatMessage } from "../chatTypes";
+import { pageMessageText } from "../page/pageMessageText";
 import { stripToolProtocol } from "../toolProtocol";
 import { isQuiescenceLeaseActive } from "@/application/lifecycle/quiescenceLease";
 import { useQuiescenceLeaseActive } from "@/application/lifecycle/useQuiescenceLeaseActive";
@@ -84,7 +85,7 @@ export function AccessibleChatTranscriptDialog({
           {messages.map((message) => {
             const isAssistant = message.role === "assistant";
             const content = isAssistant
-              ? stripToolProtocol(message.content)
+              ? pageMessageText(message, stripToolProtocol(message.content))
               : message.content;
             const approvalTimedOut =
               isAssistant &&

@@ -40,6 +40,9 @@ import { useCodexMarkdownComponents } from "@/features/chat/hooks/useCodexMarkdo
 import { recordMark } from "@/lib/perfLog";
 import { isResuming } from "@/application/chat/chatMessageMetadata";
 
+const ChatPageCard = lazy(() =>
+  import("../page/ChatPageCard").catch(() => ({ default: () => null })),
+);
 const ChatFigureCard = lazy(() =>
   import("../figure/ChatFigureCard").catch(() => ({ default: () => null })),
 );
@@ -154,7 +157,9 @@ function ChatMessageImpl({
   );
   const showActions = !isStreaming && safeContent.length > 0 && !isSummary;
   const toolCalls =
-    isAssistant && !isSummary ? (parsedMeta.tool_calls ?? []) : [];
+    isAssistant && !isSummary && Array.isArray(parsedMeta.tool_calls)
+      ? parsedMeta.tool_calls
+      : [];
   const thinkingBlocks =
     isAssistant && !isSummary ? (parsedMeta.thinking_blocks ?? []) : [];
   const citations =
@@ -288,13 +293,24 @@ function ChatMessageImpl({
             {toolCalls.length > 0 && (
               <div className="mb-2 space-y-1">
                 {toolCalls.map((record, i) =>
-                  record.name === "ask_user" ? (
+                  typeof record?.name !== "string" ? null : record.name ===
+                    "ask_user" ? (
                     <AnsweredQuestionBlock key={i} record={record} />
                   ) : record.name === "propose_setting_change" &&
                     record.settingProposal ? (
                     <div key={i}>
                       <ToolCallBlock record={record} />
                       <SettingProposalCard proposal={record.settingProposal} />
+                    </div>
+                  ) : record.name === "show_page" && record.page != null ? (
+                    <div key={i} className="[overflow-wrap:anywhere]">
+                      <Suspense fallback={null}>
+                        <ChatPageCard
+                          page={record.page}
+                          message={msg}
+                          index={i}
+                        />
+                      </Suspense>
                     </div>
                   ) : record.name === "show_figure" && record.figure != null ? (
                     <div key={i} className="[overflow-wrap:anywhere]">

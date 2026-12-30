@@ -849,12 +849,12 @@ interface TreeState {
     id: string,
     codexEntryId: string | null,
     options?: TreeNodeMutationOptions,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   updateLocation: (
     id: string,
     codexEntryId: string | null,
     options?: TreeNodeMutationOptions,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   /** シーンの作中暦日付（chronicle*）を永続化＋store 楽観更新する。 */
   updateChronicleDate: (
     id: string,
@@ -2111,9 +2111,9 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
 
   async updatePovCharacter(id, codexEntryId, options) {
     const node = get().nodes.find((n) => n.id === id);
-    if (!node) return;
+    if (!node) return false;
     const old = node.povCharacterId ?? null;
-    if (old === codexEntryId) return; // 同値は書込み・履歴とも no-op（ドラッグ等の空振り対策）
+    if (old === codexEntryId) return true; // 同値は書込み・履歴とも no-op（ドラッグ等の空振り対策）
     const persisted = await updateNodeWithMutationOptions(
       id,
       { povCharacterId: codexEntryId },
@@ -2174,13 +2174,14 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
         },
       });
     }
+    return persisted !== undefined;
   },
 
   async updateLocation(id, codexEntryId, options) {
     const node = get().nodes.find((n) => n.id === id);
-    if (!node) return;
+    if (!node) return false;
     const old = node.locationId ?? null;
-    if (old === codexEntryId) return; // 同値は no-op
+    if (old === codexEntryId) return true; // 同値は no-op
     const persisted = await updateNodeWithMutationOptions(
       id,
       { locationId: codexEntryId },
@@ -2241,6 +2242,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
         },
       });
     }
+    return persisted !== undefined;
   },
 
   async updateChronicleDate(id, patch, options) {

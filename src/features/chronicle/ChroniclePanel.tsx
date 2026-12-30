@@ -93,9 +93,12 @@ import { ChronicleViewport } from "./ChronicleViewport";
 import { ChronicleToolbar } from "./ChronicleToolbar";
 import { ChronicleInspector } from "./ChronicleInspector";
 import { ChronicleTemporalView } from "./ChronicleTemporalView";
+import { ChronicleAuthorOrders } from "./ChronicleAuthorOrders";
+import { useChronicleAuthorOrders } from "./useChronicleAuthorOrders";
 import { CHRONICLE_TEMPORAL_VIEW_ENABLED } from "./chronicleTemporalViewFlag";
 import {
   buildChronicleTemporalViewModel,
+  findChronicleAuthorOrderConflicts,
   initialChronicleTemporalViewMode,
   resolveChronicleTemporalMode,
 } from "./chronicleTemporalViewModel";
@@ -957,12 +960,48 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   const temporalViewEnabled =
     CHRONICLE_TEMPORAL_VIEW_ENABLED && temporal.inputs !== null;
   const activeTemporalViewMode = temporalViewMode ?? initialTemporalMode;
+  const notifyActionFailed = useCallback(() => {
+    toast.error(t("chronicle.actionFailed", "操作に失敗しました"));
+  }, [t]);
+  const authorOrders = useChronicleAuthorOrders(
+    chronicleScope,
+    temporalViewEnabled,
+    temporal,
+    notifyActionFailed,
+  );
+  const authorOrderConflicts = useMemo(
+    () =>
+      temporalViewEnabled &&
+      activeTemporalViewMode === "beforeAfter" &&
+      temporal.inputs &&
+      authorOrders.orders?.length
+        ? findChronicleAuthorOrderConflicts(
+            temporal.inputs,
+            relations,
+            cal,
+            authorOrders.orders,
+          )
+        : new Set<string>(),
+    [
+      activeTemporalViewMode,
+      cal,
+      relations,
+      temporal.inputs,
+      temporalViewEnabled,
+      authorOrders.orders,
+    ],
+  );
   const temporalLayout = useMemo(
     () =>
       temporalViewEnabled && temporal.inputs
-        ? buildChronicleTemporalViewModel(temporal.inputs, relations, cal)
+        ? buildChronicleTemporalViewModel(
+            temporal.inputs,
+            relations,
+            cal,
+            authorOrders.orders ?? [],
+          )
         : null,
-    [cal, relations, temporal.inputs, temporalViewEnabled],
+    [cal, relations, temporal.inputs, temporalViewEnabled, authorOrders.orders],
   );
 
   // 参加者（追加レーン所属）の eventId → codexId[]。
@@ -2362,6 +2401,24 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   );
 
   const n = renderEvents.length;
+  const beforeAfterLayout =
+    temporalViewEnabled && activeTemporalViewMode === "beforeAfter"
+      ? temporalLayout
+      : null;
+  // 出来事が無くても、登録した組や選べる場面があれば前後表示を出す。
+  const beforeAfterHasContent =
+    beforeAfterLayout !== null &&
+    ((authorOrders.orders?.length ?? 0) > 0 ||
+      authorOrders.loadFailed ||
+      authorRevealScenes.length > 1);
+  const emptyChronicle = (
+    <div className="flex flex-1 items-center justify-center p-6 text-sm text-muted-foreground">
+      {t(
+        "chronicle.empty",
+        "イベントがまだありません。「追加」で作成できます。",
+      )}
+    </div>
+  );
 
   // ── ステータスバー（縦ライン位置＝ルーラー解像度依存 / 選択イベント開始終了＝設定解像度依存）──
   const rulerLevel = layout.ticks.level;
@@ -2533,24 +2590,32 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
           <div className="flex flex-1 items-center justify-center p-6 text-sm text-muted-foreground">
             {t("chronicle.loadFailed", "年表を読み込めませんでした。")}
           </div>
-        ) : n === 0 ? (
-          <div className="flex flex-1 items-center justify-center p-6 text-sm text-muted-foreground">
-            {t(
-              "chronicle.empty",
-              "イベントがまだありません。「追加」で作成できます。",
+        ) : n === 0 && !beforeAfterHasContent ? (
+          emptyChronicle
+        ) : beforeAfterLayout ? (
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+            {n === 0 ? (
+              emptyChronicle
+            ) : (
+              <ChronicleTemporalView
+                events={renderEvents}
+                layout={beforeAfterLayout}
+                lanes={lanes}
+                selectedEventId={selectedEventId}
+                onSelectEvent={handleSelectEvent}
+                showEdges={showEdges}
+              />
             )}
+            <ChronicleAuthorOrders
+              key={scopeKey}
+              state={authorOrders}
+              events={events}
+              scenes={authorRevealScenes}
+              sceneTitles={new Map(scenes.map(({ id, title }) => [id, title]))}
+              conflictIds={authorOrderConflicts}
+              disabled={!chronicleInteractive}
+            />
           </div>
-        ) : temporalViewEnabled &&
-          activeTemporalViewMode === "beforeAfter" &&
-          temporalLayout ? (
-          <ChronicleTemporalView
-            events={renderEvents}
-            layout={temporalLayout}
-            lanes={lanes}
-            selectedEventId={selectedEventId}
-            onSelectEvent={handleSelectEvent}
-            showEdges={showEdges}
-          />
         ) : (
           <ChronicleViewport
             isActive={isActive && chronicleSnapshotReady}
