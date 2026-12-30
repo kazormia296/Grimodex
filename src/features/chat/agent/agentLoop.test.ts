@@ -17,7 +17,7 @@ import type {
   ResponseBlock,
 } from "./agentTypes";
 import { parseHermesToolCalls } from "../toolProtocolParse";
-import { showFigureTool } from "./chatFigureTools";
+import { showFigureTool, showPageTool } from "./chatFigureTools";
 
 /** テスト用の最小ツール定義（dispatch 宣言ゲートが参照するのは name のみ）。 */
 function tool(name: string): AgentToolDefinition {
@@ -75,6 +75,52 @@ function baseOptions(over: Partial<AgentLoopOptions> = {}): AgentLoopOptions {
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
 describe("runAgentLoop", () => {
+  it.each([true, false])(
+    "ページの訂正は一度だけ（成功 %s）",
+    async (corrected) => {
+      const name = "show_page";
+      const args = {
+        title: "題",
+        html: "<b>文</b>",
+        summary: "概要",
+        refs: [],
+      };
+      const executeTool = vi.fn<AgentLoopOptions["executeTool"]>(
+        async (_, toolCallId, input) => ({
+          ...(await showPageTool(input, {
+            projectId: null,
+            currentSceneId: null,
+          })),
+          toolCallId,
+        }),
+      );
+      let calls = 0;
+      const sendToLLM = vi.fn<AgentLoopOptions["sendToLLM"]>(async () =>
+        ++calls <= 3
+          ? toolUseResponse(
+              name,
+              String(calls),
+              calls === 1 || !corrected ? { title: "題" } : args,
+            )
+          : endResponse(),
+      );
+      const { toolCallRecords } = await runAgentLoop(
+        baseOptions({ tools: [tool(name)], sendToLLM, executeTool }),
+      );
+      expect(executeTool).toHaveBeenCalledTimes(2);
+      expect(toolCallRecords.map((r) => r.params)).toEqual(
+        Array(3).fill({ title: "題", kind: "html" }),
+      );
+      expect(toolCallRecords.flatMap((r) => r.page ?? [])).toEqual(
+        corrected ? [{ version: 1, kind: "html", ...args }] : [],
+      );
+      expect(sendToLLM.mock.calls.at(-1)![0].at(-1)).toMatchObject({
+        content: expect.stringContaining(
+          corrected ? "Only one" : "answer in text",
+        ),
+      });
+    },
+  );
   it.each([null, "図", 1])(
     "図の引数 %j は空の題で記録し、失敗を返して続ける",
     async (input) => {

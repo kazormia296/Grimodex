@@ -38,6 +38,32 @@ it("引数のキー順に依らず照合し、同じ引数で実行した別の�
   ]);
 });
 
+it("保存ページを再検査し、照合後も引数には題と種類だけを残す", () => {
+  const params = { kind: "html", title: "題" };
+  const call = { ...record("show_page", params), resultSummary: "Page shown." };
+  const page = {
+    ...params,
+    version: 1,
+    summary: "概要",
+    html: "<b>文</b>",
+    refs: [],
+  };
+  const restore = (saved: object) =>
+    mergeResumeToolCalls(
+      [call],
+      JSON.stringify({ tool_calls: [{ ...call, params: page, page: saved }] }),
+    );
+  expect(restore(page)).toEqual([{ ...call, page }]);
+  expect(restore({ ...page, version: 2 })).toEqual([call]);
+  const failed = { ...call, resultSummary: "Invalid page arguments or size." };
+  expect(
+    mergeResumeToolCalls(
+      [failed],
+      JSON.stringify({ tool_calls: [{ ...call, page }] }),
+    ),
+  ).toEqual([failed]);
+});
+
 it("後続の一致を失う位置の重複を照合しない", () => {
   const repeated = record("same");
   const anchor = record("anchor");

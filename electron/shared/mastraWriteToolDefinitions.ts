@@ -218,7 +218,7 @@ export function createMastraWriteToolDefinitions(): AgentReadToolDefinition[] {
     {
       name: "create_event",
       description:
-        "Create a new chronicle event (an in-world fabula event). Requires knowledgeWrite policy. kind is 'birth', 'death', or 'generic' (default). startTime is required and is days from the in-world epoch; precision is required: 'exact', 'approx', or 'unknown'. startGranularity is inferred from the supplied date/time when omitted and cannot be 'none'. If the date is uncertain, provide an estimated date and express the uncertainty with precision. primaryCodexId is the home-lane character; participantCodexIds are other involved characters; sceneIds stamps the event onto scenes. Returns the new event id.",
+        "Create a new chronicle event (an in-world fabula event). Requires knowledgeWrite policy. kind is 'birth', 'death', or 'generic' (default). Dates are optional. To put an undated event in the holding area, omit both dates and minutes and omit both granularities or use 'none'. For a dated event, supply startTime and precision ('exact', 'approx', or 'unknown'); omitted granularities are inferred. primaryCodexId is the home-lane character; participantCodexIds are other involved characters; sceneIds stamps the event onto scenes. Returns the new event id.",
       inputSchema: {
         type: "object",
         properties: {
@@ -231,7 +231,8 @@ export function createMastraWriteToolDefinitions(): AgentReadToolDefinition[] {
           precision: {
             type: "string",
             enum: ["exact", "approx", "unknown"],
-            description: "Required confidence in the event date",
+            description:
+              "Required for dated events; undated events are treated as unknown",
           },
           primaryCodexId: {
             type: "string",
@@ -240,7 +241,7 @@ export function createMastraWriteToolDefinitions(): AgentReadToolDefinition[] {
           locationCodexId: { type: "string", description: "Location Codex id" },
           startTime: {
             type: "number",
-            description: "Required date in days from the in-world epoch",
+            description: "Optional date in days from the in-world epoch",
           },
           endTime: { type: "number", description: "Interval end (days)" },
           startMinute: {
@@ -255,7 +256,7 @@ export function createMastraWriteToolDefinitions(): AgentReadToolDefinition[] {
           },
           startGranularity: {
             type: "string",
-            enum: ["season", "year", "month", "day", "time"],
+            enum: ["none", "season", "year", "month", "day", "time"],
             description:
               "How precise the start date is; inferred from the supplied date/time when omitted",
           },
@@ -280,7 +281,7 @@ export function createMastraWriteToolDefinitions(): AgentReadToolDefinition[] {
             description: "Scene ids to stamp the event onto",
           },
         },
-        required: ["title", "startTime", "precision"],
+        required: ["title"],
       },
     },
     {

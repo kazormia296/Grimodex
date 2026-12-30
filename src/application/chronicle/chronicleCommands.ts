@@ -88,12 +88,12 @@ export interface ChronicleCommandPorts {
       sceneId: string,
       codexId: string | null,
       options?: ChronicleWriteOptions,
-    ): Promise<void>;
+    ): Promise<boolean | void>;
     updateLocation(
       sceneId: string,
       codexId: string | null,
       options?: ChronicleWriteOptions,
-    ): Promise<void>;
+    ): Promise<boolean | void>;
     updateDate(
       sceneId: string,
       patch: ChronicleDatePatch,

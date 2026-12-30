@@ -5,11 +5,11 @@ import {
 
 const ignored = /[\p{White_Space}\p{Default_Ignorable_Code_Point}]/gu;
 
-function comparisonKey(text: string): string {
+export function comparisonKey(text: string): string {
   return text.normalize("NFKC").toLowerCase().toUpperCase();
 }
 
-function compactKey(text: string): string {
+export function compactKey(text: string): string {
   return text
     .replace(ignored, "")
     .normalize("NFKC")

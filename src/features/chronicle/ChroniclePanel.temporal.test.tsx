@@ -1,0 +1,384 @@
+// @vitest-environment happy-dom
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { getTableColumns } from "drizzle-orm";
+import { afterEach, expect, it, vi } from "vitest";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { events, treeNodes } from "@/db/schema";
+import { useProjectStore } from "@/features/project/projectStore";
+import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
+import { useWorkspaceStore } from "@/features/workspace/store";
+import type { AuthorOrderRow } from "@/lib/chronicleAuthorOrders";
+import { MAIN_LINE_REFS, scopeDefaultAxes } from "@/lib/sceneScopeDefault";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { ChroniclePanel } from "./ChroniclePanel";
+import { useChronicleStore } from "./chronicleStore";
+
+const { flag, centerOnDay } = vi.hoisted(() => ({
+  flag: { CHRONICLE_TEMPORAL_VIEW_ENABLED: false },
+  centerOnDay: vi.fn(),
+}));
+const { createEventMock } = vi.hoisted(() => ({
+  createEventMock: vi.fn(async (_input: Record<string, unknown>) => ({
+    id: "created",
+  })),
+}));
+vi.mock(
+  "@/application/chronicle/chronicleCommands",
+  async (importOriginal) => ({
+    ...(await importOriginal<
+      typeof import("@/application/chronicle/chronicleCommands")
+    >()),
+    createChronicleEvent: createEventMock,
+  }),
+);
+vi.mock("./chronicleTemporalViewFlag", () => flag);
+vi.mock("./useChronicleViewportController", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("./useChronicleViewportController")>();
+  return {
+    useChronicleViewportController: (
+      options: Parameters<typeof actual.useChronicleViewportController>[0],
+    ) => ({
+      ...actual.useChronicleViewportController(options),
+      centerOnDay,
+    }),
+  };
+});
+
+const orders: AuthorOrderRow[] = [];
+const workspace = "/chronicle-temporal.gdx";
+const projectId = "project";
+const event = {
+  id: "anchor",
+  projectId,
+  title: "基準の出来事",
+  ordinal: "a0",
+  kind: "generic",
+  primaryCodexId: "person",
+  locationCodexId: "east",
+  precision: "exact",
+  startTime: 20,
+  startMinute: null,
+  startGranularity: "day",
+  endTime: 22,
+  endMinute: null,
+  endGranularity: "day",
+  version: 1,
+  createdAt: "",
+  updatedAt: "",
+  secret: 0,
+};
+
+function dbRow(table: typeof events | typeof treeNodes, row: object) {
+  return Object.fromEntries(
+    Object.entries(getTableColumns(table)).map(([key, column]) => [
+      column.name,
+      Reflect.get(row, key) ?? null,
+    ]),
+  );
+}
+
+function openPanel(
+  enabled: boolean,
+  {
+    withEvent = true,
+    savedOrders = [] as AuthorOrderRow[],
+    failOrderList = false,
+    datedScene = true,
+  } = {},
+) {
+  flag.CHRONICLE_TEMPORAL_VIEW_ENABLED = enabled;
+  const scene: TreeNodeData = {
+    id: "departure",
+    projectId,
+    parentId: null,
+    nodeType: "scene",
+    title: "出発",
+    synopsis: null,
+    intent: null,
+    sortOrder: "a0",
+    status: "draft",
+    storyTimeOrder: null,
+    storyTimeLabel: null,
+    povCharacterId: null,
+    locationId: null,
+    chronicleStartTime: 10,
+    chronicleStartMinute: null,
+    chronicleStartGranularity: "day",
+    chronicleEndTime: null,
+    chronicleEndMinute: null,
+    chronicleEndGranularity: "none",
+    chroniclePrecision: "exact",
+    charCount: 0,
+    archivedAt: null,
+    createdAt: "",
+    updatedAt: "",
+  };
+  if (!datedScene) {
+    scene.chronicleStartTime = null;
+    scene.chronicleStartGranularity = "none";
+  }
+  const saved = { ...scene, version: 1 };
+  orders.length = 0;
+  orders.push(...savedOrders);
+  const read = vi.fn(() => ({
+    projectId,
+    calendar: null,
+    events: withEvent
+      ? [{ ...event, eventId: event.id, linkedSceneIds: [] }]
+      : [],
+    scenes: [
+      {
+        ...saved,
+        sceneId: saved.id,
+        queryIdentity: scopeDefaultAxes(MAIN_LINE_REFS),
+      },
+    ],
+  }));
+  vi.stubGlobal("grimodex", {
+    shell: "electron",
+    emit: async () => {},
+    listen: async () => () => {},
+    invoke: async (
+      command: string,
+      args: {
+        sql?: string;
+        payload?: {
+          targetId: string;
+          startTime: number | null;
+          startGranularity: string;
+          precision: string;
+          storyTimeOrder: string | null;
+        };
+      },
+    ) => {
+      if (command === "db_execute") {
+        const rows = [];
+        if (args.sql?.includes('from "events"') && withEvent) {
+          rows.push(dbRow(events, event));
+          if (!enabled)
+            rows.push(
+              dbRow(events, {
+                ...event,
+                id: "other",
+                title: "別の場所",
+                locationCodexId: "west",
+              }),
+            );
+        } else if (args.sql?.includes('from "tree_nodes"')) {
+          rows.push(dbRow(treeNodes, saved));
+        }
+        return { ok: true, value: { rows } };
+      }
+      if (
+        command === "temporal_scene_patch" &&
+        args.payload?.targetId === saved.id
+      ) {
+        saved.chronicleStartTime = args.payload.startTime;
+        saved.chronicleStartGranularity = args.payload.startGranularity;
+        saved.chroniclePrecision = args.payload.precision;
+        saved.storyTimeOrder = args.payload.storyTimeOrder;
+        saved.version++;
+        return {
+          ok: true,
+          value: {
+            sceneId: saved.id,
+            version: saved.version,
+            updatedAt: String(saved.version),
+            changeEventUid: `change-${saved.version}`,
+            maintenanceTransactionId: `tx-${saved.version}`,
+            undoJournalId: `undo-${saved.version}`,
+          },
+        };
+      }
+      if (command === "chronicle_temporal_inputs_read" && enabled)
+        return { ok: true, value: read() };
+      if (command === "narrative_author_order_list") {
+        if (failOrderList) throw new Error("broken");
+        return { ok: true, value: [...orders] };
+      }
+      if (command === "narrative_author_order_create") {
+        const { before, after, seen } = args.payload as unknown as Pick<
+          AuthorOrderRow,
+          "before" | "after" | "seen"
+        >;
+        orders.push({ orderId: "o1", before, after, rowVersion: 0, seen });
+        return { ok: true, value: {} };
+      }
+      if (command === "narrative_author_order_cancel") {
+        orders.length = 0;
+        return { ok: true, value: {} };
+      }
+      return { ok: true, value: null };
+    },
+  });
+  publishCurrentProjectId(projectId);
+  setCurrentWorkspaceIdentity({ path: workspace, openRevision: 1 });
+  useWorkspaceStore.setState({
+    activeWorkspaceId: workspace,
+    activeWorkspacePath: workspace,
+    workspaceOpenRevision: 1,
+    workspaceHydrated: true,
+    workspaceSwitchInProgress: false,
+  });
+  useProjectStore.setState({ currentProjectId: projectId });
+  useTreeStore.setState({ projectId, nodes: enabled ? [scene] : [] });
+  render(<ChroniclePanel />);
+  return read;
+}
+
+afterEach(() => {
+  cleanup();
+  useGlobalHistoryStore.getState().clear();
+  useChronicleStore.setState(useChronicleStore.getInitialState());
+  useTreeStore.setState(useTreeStore.getInitialState());
+  useProjectStore.setState(useProjectStore.getInitialState());
+  useWorkspaceStore.setState(useWorkspaceStore.getInitialState());
+  publishCurrentProjectId(null);
+  setCurrentWorkspaceIdentity(null);
+  vi.unstubAllGlobals();
+  centerOnDay.mockClear();
+  createEventMock.mockClear();
+});
+
+it("旗が閉じていても一覧と整合警告から対象の日へ寄せる", async () => {
+  openPanel(false);
+  fireEvent.click(await screen.findByTitle("イベント一覧"));
+  const list = within(screen.getByTestId("chronicle-event-list"));
+  fireEvent.click(await list.findByText(event.title));
+  expect(screen.queryByTestId("chronicle-temporal-mode")).toBeNull();
+  expect(centerOnDay).toHaveBeenCalledWith(20);
+  centerOnDay.mockClear();
+  fireEvent.click(screen.getByTitle("整合警告 2"));
+  expect(centerOnDay).toHaveBeenCalledWith(20);
+});
+
+it("旗を開けたパネルで前後に切り替え、場面の日付の保存と解除を段と線に反映する", async () => {
+  const read = openPanel(true);
+  fireEvent.click(await screen.findByTestId("chronicle-mode-before-after"));
+  const view = within(screen.getByTestId("chronicle-temporal-view"));
+  const left = (id: string) =>
+    parseFloat(view.getByTestId(`temporal-node-${id}`).style.left);
+  expect(left("departure")).toBeLessThan(left("anchor"));
+  expect(view.getByTestId("temporal-edge-departure-anchor")).toBeTruthy();
+  const { updateChronicleDate, updateStoryTime } = useTreeStore.getState();
+  await act(() => updateChronicleDate("departure", { chronicleStartTime: 30 }));
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(left("departure")).toBeGreaterThan(left("anchor"));
+  expect(view.getByTestId("temporal-edge-anchor-departure")).toBeTruthy();
+  await act(() =>
+    updateChronicleDate("departure", { chroniclePrecision: "unknown" }),
+  );
+  expect(read).toHaveBeenCalledTimes(3);
+  expect(view.queryByTestId(/^temporal-edge-/)).toBeNull();
+  await act(() =>
+    updateChronicleDate("departure", { chroniclePrecision: "exact" }),
+  );
+  expect(view.getByTestId("temporal-edge-anchor-departure")).toBeTruthy();
+  await act(() => updateStoryTime("departure", "a0"));
+  expect(read).toHaveBeenCalledTimes(5);
+  expect(read.mock.results.at(-1)?.value.scenes[0].storyTimeOrder).toBe("a0");
+  await act(() =>
+    updateChronicleDate("departure", { chronicleStartTime: null }),
+  );
+  expect(read).toHaveBeenCalledTimes(6);
+  expect(view.queryByTestId("temporal-node-departure")).toBeNull();
+  expect(view.queryByTestId(/^temporal-edge-/)).toBeNull();
+});
+
+it("前後表示の「追加」は、選んでいた日を入れずに出来事を作る", async () => {
+  openPanel(true);
+  fireEvent.click(await screen.findByTestId("chronicle-mode-before-after"));
+  act(() => useChronicleStore.setState({ selectedDay: 20 }));
+  fireEvent.click(screen.getByTestId("toolbar-new"));
+  await waitFor(() => expect(createEventMock).toHaveBeenCalledTimes(1));
+  const input = createEventMock.mock.calls[0]?.[0];
+  expect(input).not.toHaveProperty("startTime");
+  expect(input).not.toHaveProperty("startGranularity");
+});
+
+it("前後の登録を追加すると一覧と線に出て、日付と逆なら矛盾を示し、外せる", async () => {
+  openPanel(true);
+  fireEvent.click(await screen.findByTestId("chronicle-mode-before-after"));
+  const panel = within(screen.getByTestId("chronicle-author-orders"));
+  await panel.findByText("登録した前後はまだありません。");
+  const select = (testId: string, value: string) =>
+    fireEvent.change(panel.getByTestId(testId), { target: { value } });
+  // 場面は 10 日、出来事は 20 日。逆向きの登録は日付と食い違う。
+  await waitFor(() =>
+    expect(panel.getByTestId("author-order-before")).toHaveProperty(
+      "disabled",
+      false,
+    ),
+  );
+  select("author-order-before", "event:anchor");
+  select("author-order-after", "scene:departure");
+  fireEvent.click(panel.getByTestId("author-order-add"));
+  const row = await panel.findByTestId("author-order-o1");
+  expect(row.textContent).toBe("基準の出来事→場面：出発矛盾外す");
+  expect(orders[0]?.seen).toMatchObject({
+    before: 1,
+    after: { version: 1, chronicleStartTime: 10 },
+  });
+  fireEvent.click(within(row).getByRole("button"));
+  await panel.findByText("登録した前後はまだありません。");
+});
+
+it("日付の無い場面を変えた後も、その場面の登録は一度で通る", async () => {
+  const read = openPanel(true);
+  fireEvent.click(await screen.findByTestId("chronicle-mode-before-after"));
+  const panel = within(screen.getByTestId("chronicle-author-orders"));
+  const { updateChronicleDate, updateStoryTime } = useTreeStore.getState();
+  await act(() =>
+    updateChronicleDate("departure", { chronicleStartTime: null }),
+  );
+  await act(() => updateStoryTime("departure", "a1"));
+  await waitFor(() =>
+    expect(read.mock.results.at(-1)?.value.scenes[0].storyTimeOrder).toBe("a1"),
+  );
+  await panel.findByText("登録した前後はまだありません。");
+  fireEvent.change(panel.getByTestId("author-order-before"), {
+    target: { value: "event:anchor" },
+  });
+  fireEvent.change(panel.getByTestId("author-order-after"), {
+    target: { value: "scene:departure" },
+  });
+  fireEvent.click(panel.getByTestId("author-order-add"));
+  const row = await panel.findByTestId("author-order-o1");
+  expect(row.textContent).toBe("基準の出来事→場面：出発外す");
+  expect(orders[0]?.seen).toMatchObject({
+    after: { storyTimeOrder: "a1", chronicleStartTime: null },
+  });
+});
+
+const lost: AuthorOrderRow = {
+  orderId: "lost",
+  before: { kind: "event", eventId: "gone" },
+  after: { kind: "scene", sceneId: "gone" },
+  rowVersion: 0,
+  seen: { before: null, after: null },
+};
+
+it.each([
+  ["両端の消えた組が残る", { savedOrders: [lost] }, "author-order-lost"],
+  ["一覧を読み込めない", { failOrderList: true }, "chronicle-author-orders"],
+])(
+  "出来事が無く%s時は、空の案内と一覧を両方出す",
+  async (_, options, testId) => {
+    openPanel(true, { withEvent: false, datedScene: false, ...options });
+    await screen.findByTestId(testId);
+    expect(
+      screen.getByText("イベントがまだありません。「追加」で作成できます。"),
+    ).toBeTruthy();
+    expect(screen.queryByTestId("chronicle-temporal-view")).toBeNull();
+  },
+);
