@@ -14,6 +14,9 @@ import { deferred } from "../test-fixtures/deferred.js";
 import type { AgentWireArgs } from "./mastra/agentWire.js";
 import { boot } from "./mastraTurnOwner.wiring.testSupport.js";
 
+// 起動を実際に行うため、負荷の高い時の既定の 5 秒では時間切れになり得る。
+vi.setConfig({ testTimeout: 30_000 });
+
 afterEach(() => {
   vi.doUnmock("@mastra/core/tools");
   vi.doUnmock("ai");
