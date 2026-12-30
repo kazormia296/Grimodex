@@ -1486,6 +1486,28 @@ describe("MP-5 UI question and answer wire", () => {
     ).toEqual({ ok: false, issue: "args" });
   });
 
+  it("limits apply_ai_tree_plan argument keys and values to 16,384 UTF-16 units in total", () => {
+    const parse = (title: string) =>
+      parseMastraAgentTurnQuestionPayload(
+        question({
+          toolName: "apply_ai_tree_plan",
+          args: { kind: "scaffold", ops: [{ op: "create", title }] },
+          authorization: {
+            capability: "cap-1",
+            executionId: "execution-1",
+            chatMessageId: "message-1",
+            mainOwnedProvenanceId: "provenance-1",
+          },
+        }),
+      );
+    const fixedText = ["kind", "scaffold", "ops", "op", "create", "title"].join(
+      "",
+    );
+    const title = "x".repeat(16_384 - fixedText.length);
+    expect(parse(title).ok).toBe(true);
+    expect(parse(`${title}x`)).toEqual({ ok: false, issue: "args" });
+  });
+
   it("rejects a scene-body question whose mode is not append or insert", () => {
     const parse = (mode: string) =>
       parseMastraAgentTurnQuestionPayload(
