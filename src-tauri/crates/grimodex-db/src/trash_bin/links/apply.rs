@@ -491,11 +491,16 @@ impl Owner<'_> {
                 }
             }
             "sceneEvent" if self.kind == "scene" && row["scene_id"] == self.original => {
-                let (Some(event), Some(token), Some(kind)) = (
-                    key(row, "event_id"),
-                    row["incarnation_token"].as_str(),
-                    row["kind"].as_str(),
-                ) else {
+                // 種類の無い古い控えは「未分類」で戻す。知らない値は拒む。
+                let kind = match &row["kind"] {
+                    serde_json::Value::Null => Some("unclassified"),
+                    value => value
+                        .as_str()
+                        .filter(|k| matches!(*k, "draw" | "touch" | "unclassified")),
+                };
+                let (Some(event), Some(token), Some(kind)) =
+                    (key(row, "event_id"), row["incarnation_token"].as_str(), kind)
+                else {
                     return invalid;
                 };
                 if let Some(reason) = self.peer("events", event)? {

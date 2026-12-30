@@ -13,6 +13,18 @@ fn deleted_and_restored(
     delete: &str,
     strip_unsaved: bool,
 ) -> anyhow::Result<TrashBinRestoreResult> {
+    deleted_and_restored_edit(db, kind, original, delete, strip_unsaved, None)
+}
+
+/// 控えを作ってから復元までの間に、控えを書き換える sql を流せる版。
+fn deleted_and_restored_edit(
+    db: &Database,
+    kind: &str,
+    original: &str,
+    delete: &str,
+    strip_unsaved: bool,
+    edit: Option<&str>,
+) -> anyhow::Result<TrashBinRestoreResult> {
     let receipt =
         db.with_conn(|c| super::super::links::capture(c, PROJECT, kind, original, "j"))?;
     run(db, delete)?;
@@ -30,6 +42,9 @@ fn deleted_and_restored(
             "UPDATE trash_link_snapshots
                 SET rows_json=json_remove(rows_json,'$.unsaved','$.journal_mark')",
         )?;
+    }
+    if let Some(sql) = edit {
+        run(db, sql)?;
     }
     restore(db, restore_request("item"))
 }
@@ -154,16 +169,31 @@ fn 紐づけの無い場面は何も知らせない() -> anyhow::Result<()> {
     Ok(())
 }
 
+const SCENE_EVENTS_SETUP: &str = "INSERT INTO events(id,project_id,title,ordinal) VALUES
+           ('e1','default-project','A','a1'),('e2','default-project','B','a2'),('e3','default-project','C','a3');
+         INSERT INTO scene_events(scene_id,event_id,kind) VALUES ('s','e1','draw'),('s','e2','touch'),('s','e3','unclassified');";
+
+fn event_kinds(db: &Database) -> anyhow::Result<Vec<(String, String)>> {
+    db.with_conn(|conn| {
+        let mut statement = conn.prepare("SELECT event_id,kind FROM scene_events ORDER BY event_id")?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<(String, String)>, _>>()?;
+        Ok(rows)
+    })
+}
+
+fn expected_kinds(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+    rows.iter()
+        .map(|(event, kind)| ((*event).to_owned(), (*kind).to_owned()))
+        .collect()
+}
+
 #[test]
-fn 場面と出来事の結びは種類を問わず戻さず件数だけ知らせる() -> anyhow::Result<()> {
+fn 場面と出来事の結びは三つの種類を保って戻す() -> anyhow::Result<()> {
     let db = test_db();
     run(&db, SCENE)?;
-    run(
-        &db,
-        "INSERT INTO events(id,project_id,title,ordinal) VALUES
-           ('e1','default-project','A','a1'),('e2','default-project','B','a2');
-         INSERT INTO scene_events(scene_id,event_id,kind) VALUES ('s','e1','draw'),('s','e2','touch');",
-    )?;
+    run(&db, SCENE_EVENTS_SETUP)?;
     let result = deleted_and_restored(
         &db,
         "scene",
@@ -171,11 +201,57 @@ fn 場面と出来事の結びは種類を問わず戻さず件数だけ知ら�
         "DELETE FROM tree_nodes WHERE id='s'",
         false,
     )?;
-    assert_eq!(not_saved(&result), rows(&[("sceneEvent", 2)]));
-    db.with_conn(|conn| {
-        assert!(!conn.prepare("SELECT 1 FROM scene_events")?.exists([])?);
-        Ok(())
-    })
+    assert!(result.skipped_links.is_empty());
+    assert_eq!(
+        event_kinds(&db)?,
+        expected_kinds(&[("e1", "draw"), ("e2", "touch"), ("e3", "unclassified")])
+    );
+    Ok(())
+}
+
+#[test]
+fn 種類の無い古い控えの結びは未分類で戻す() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SCENE)?;
+    run(&db, SCENE_EVENTS_SETUP)?;
+    let result = deleted_and_restored_edit(
+        &db,
+        "scene",
+        "s",
+        "DELETE FROM tree_nodes WHERE id='s'",
+        false,
+        Some("UPDATE trash_link_snapshots
+                SET rows_json=json_remove(rows_json,'$.rows.sceneEvent[0].kind','$.rows.sceneEvent[1].kind','$.rows.sceneEvent[2].kind')"),
+    )?;
+    assert!(result.skipped_links.is_empty());
+    assert_eq!(
+        event_kinds(&db)?,
+        expected_kinds(&[("e1", "unclassified"), ("e2", "unclassified"), ("e3", "unclassified")])
+    );
+    Ok(())
+}
+
+#[test]
+fn 出来事の無い結びは戻さず件数だけ知らせ残りは種類を保つ() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SCENE)?;
+    run(&db, SCENE_EVENTS_SETUP)?;
+    let result = deleted_and_restored(
+        &db,
+        "scene",
+        "s",
+        "DELETE FROM tree_nodes WHERE id='s'; DELETE FROM events WHERE id='e3'",
+        false,
+    )?;
+    assert_eq!(
+        serde_json::to_value(&result)?["skippedLinks"],
+        json!([{"kind":"sceneEvent","reason":"missing","count":1}])
+    );
+    assert_eq!(
+        event_kinds(&db)?,
+        expected_kinds(&[("e1", "draw"), ("e2", "touch")])
+    );
+    Ok(())
 }
 
 #[test]
