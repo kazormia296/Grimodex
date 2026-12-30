@@ -410,9 +410,9 @@ export function createTurnRecovery(input: {
 
   const sessionStore = input.sessionStore ?? input;
   const hasManualSessionTitleInStore = (sessionId: string): boolean => {
-    const session = sessionStore.get().sessions.find(
-      (candidate) => candidate.id === sessionId,
-    );
+    const session = sessionStore
+      .get()
+      .sessions.find((candidate) => candidate.id === sessionId);
     return Boolean(session && session.titleManual !== 0);
   };
   const hasManualSessionTitle = async (

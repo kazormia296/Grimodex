@@ -20,7 +20,10 @@ import {
 
 vi.mock("./turn/turnCoordinator", async (original) => {
   const actual = await original<typeof import("./turn/turnCoordinator")>();
-  return { ...actual, createTurnCoordinator: vi.fn(actual.createTurnCoordinator) };
+  return {
+    ...actual,
+    createTurnCoordinator: vi.fn(actual.createTurnCoordinator),
+  };
 });
 const coordinator = vi.mocked(createTurnCoordinator).mock.results[0]
   .value as ReturnType<typeof createTurnCoordinator>;

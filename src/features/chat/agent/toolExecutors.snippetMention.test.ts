@@ -14,7 +14,8 @@ vi.mock("@/db/client", () => ({
             id: "snippet",
             title: "題",
             tagsCache: null,
-            content: '<p>文<span data-type="mention" data-id="h">@旧名</span></p>',
+            content:
+              '<p>文<span data-type="mention" data-id="h">@旧名</span></p>',
           },
         ],
       }),

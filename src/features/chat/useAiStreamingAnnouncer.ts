@@ -26,7 +26,8 @@ export function useAiStreamingAnnouncer(): void {
   useEffect(() => {
     const prev = prevRef.current;
     prevRef.current = { sessionId, isStreaming };
-    if (prev.sessionId !== sessionId || prev.isStreaming === isStreaming) return;
+    if (prev.sessionId !== sessionId || prev.isStreaming === isStreaming)
+      return;
     if (isStreaming) {
       announce(t("a11y.aiGenerating"));
     } else {
