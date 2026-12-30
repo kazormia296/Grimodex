@@ -890,6 +890,15 @@ describe("with the gate open (3b: the checks run, a start is not run)", () => {
       answer: vi.fn(async () => ({ status: "refused", reason: "no-pending" })),
     };
     const open = await rig({ launch: activeLaunch(), owner });
+    expect(
+      valueOf(
+        await open.invoke(MASTRA_AGENT_TURN_START_COMMAND, {
+          ...START,
+          sessionVisible: "true",
+          tools: ["run_app_command", "apply_layout_preset"],
+        }),
+      ),
+    ).toEqual(REFUSED("start", "invalid"));
     const { userMessageId: _user, ...missingUser } = START;
     expect(
       valueOf(await open.invoke(MASTRA_AGENT_TURN_START_COMMAND, missingUser)),

@@ -130,7 +130,9 @@ export function createConfiguredChatTurnStoreActions(
       if (!options?._rateLimitRetry && content.trim()) retry.cancel();
       // 「編集して送る」の削除が終わるまで送らない。失敗したら受け付けない。
       return afterEditDeletion(ports.get, () =>
-        send(content, instruction, options),
+        options?._retryTurn && !options._retryTurn.current()
+          ? Promise.resolve()
+          : send(content, instruction, options),
       );
     },
   });
@@ -201,6 +203,8 @@ export function createConfiguredChatTurnStoreActions(
         ? messages.find(({ id }) => id === replacement)
         : null;
       const targetIsCurrent = () => {
+        if (sendOptions._retryTurn && !sendOptions._retryTurn.current())
+          return false;
         if (interruptedContinuation) return interruptedContinuation();
         if (!replacement) return true;
         const { messages } = ports.get();

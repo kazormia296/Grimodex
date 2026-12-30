@@ -606,7 +606,7 @@ impl Database {
             && has_context_mode()?
             && has_v56_checkpoint_invariants_without_author_column(&conn)?)
             || (current == 57 && has_context_mode()? && has_v57_checkpoint_invariants(&conn)?)
-            || (matches!(current, 58..=60)
+            || (matches!(current, 58..=61)
                 && has_context_mode()?
                 && has_v56_checkpoint_invariants_without_author_column(&conn)?
                 && (!has_author_reveal_scene_column(&conn)?
@@ -1954,7 +1954,9 @@ impl Database {
                 depth_hint          INTEGER,
                 source_map_edge_id  TEXT,
                 created_at          TEXT NOT NULL DEFAULT (datetime('now')),
-                updated_at          TEXT NOT NULL DEFAULT (datetime('now'))
+                updated_at          TEXT NOT NULL DEFAULT (datetime('now')),
+                category            TEXT,
+                category_source     TEXT NULL CHECK (category_source IS NULL OR category_source IN ('ai', 'human'))
             );
             CREATE INDEX IF NOT EXISTS idx_codex_relations_project
                 ON codex_relations(project_id);
@@ -5115,6 +5117,16 @@ impl Database {
         Ok(())
     }
 
+    pub(super) fn add_codex_relation_category_columns(conn: &Connection) -> anyhow::Result<()> {
+        Self::add_column_if_missing(conn, "codex_relations", "category", "TEXT")?;
+        Self::add_column_if_missing(
+            conn,
+            "codex_relations",
+            "category_source",
+            "TEXT NULL CHECK (category_source IS NULL OR category_source IN ('ai', 'human'))",
+        )
+    }
+
     // Runs inside the caller's migration savepoint, including the schema stamp.
     fn finish_schema_upgrade(conn: &Connection) -> anyhow::Result<()> {
         conn.execute_batch(STRUCTURE_HEALTH_V54_DDL)?;
@@ -5157,6 +5169,7 @@ impl Database {
             "kind",
             "TEXT NOT NULL DEFAULT 'unclassified'",
         )?;
+        Self::add_codex_relation_category_columns(conn)?;
         conn.execute_batch(&grimodex_core::workspace_schema::plot_thread_plans_ddl())?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_plot_thread_plans_thread
@@ -16286,6 +16299,46 @@ mod tests {
             Ok(())
         })
         .expect("verify upgraded codex_relations");
+    }
+
+    #[test]
+    fn relation_category_upgrade_preserves_existing_relation_and_version() -> anyhow::Result<()> {
+        let db = Database::new(std::path::Path::new(":memory:"))?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "ALTER TABLE codex_relations DROP COLUMN category_source;
+                 ALTER TABLE codex_relations DROP COLUMN category;
+                 INSERT INTO projects (id) VALUES ('p');
+                 INSERT INTO codex_entries (id, project_id) VALUES ('a','p'), ('b','p');
+                 INSERT INTO codex_relations
+                    (id, project_id, from_codex_id, to_codex_id, label, semantic_key, version, updated_at)
+                 VALUES ('r','p','a','b','Friend','key',7,'original');",
+            )?;
+            conn.pragma_update(None, "user_version", 61)?;
+            assert!(!has_current_schema_checkpoint_invariants(conn)?);
+            Ok(())
+        })?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            assert!(has_current_schema_checkpoint_invariants(conn)?);
+            assert!(conn
+                .prepare(
+                    "SELECT 1 FROM codex_relations WHERE id='r' AND project_id='p'
+                   AND from_codex_id='a' AND to_codex_id='b' AND label='Friend'
+                   AND semantic_key='key' AND version=7 AND updated_at='original'
+                   AND category IS NULL AND category_source IS NULL",
+                )?
+                .exists([])?);
+            let error = conn
+                .execute("UPDATE codex_relations SET category_source='other'", [])
+                .unwrap_err();
+            assert_eq!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::ConstraintViolation)
+            );
+            Ok(())
+        })
     }
 
     #[test]

@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   __resetChatNavigationGuardForTests,
   isChatSceneTransitionBlocked,
+  isChatNavigationBlocked,
+  tryAcquireTreeCreationLease,
 } from "@/lib/chatNavigationGuard";
 import {
   publishSceneAuthorityCommit,
@@ -34,7 +36,31 @@ describe("installChatNavigationBlockers", () => {
     expect(stopGeneration).toHaveBeenCalledExactlyOnceWith("workspace_switch");
   });
 
-  it("uses the accepted turn surface when Agent is an override", () => {
+  it("裏で応答中は切替と削除だけを拒み、場面移動は許可する", () => {
+    installChatNavigationBlockers({
+      getState: () => ({
+        activeSessionId: "b",
+        streamingSessionIds: new Set(["a"]),
+        turnStartGeneration: 7,
+        agentMode: false,
+        isStreaming: false,
+        setActiveSceneId: vi.fn(),
+        stopGeneration: vi.fn(),
+      }),
+      hasPendingPersistence: () => false,
+      activeTurnSurface: () => null,
+    });
+    expect(isChatSceneTransitionBlocked()).toBe(false);
+    expect(isChatNavigationBlocked()).toBe(true);
+    expect(getActiveTurnStopper()?.scope?.()).toEqual({
+      sessionId: "b",
+      generation: 7,
+      hasOtherTurn: true,
+    });
+    expect(getActiveTurnStopper()?.isActive()).toBe(true);
+  });
+
+  it("表示中の会話の Agent の応答中は場面を移さず、木の作成も許可しない", () => {
     installChatNavigationBlockers({
       getState: () => ({
         agentMode: false,
@@ -47,6 +73,27 @@ describe("installChatNavigationBlockers", () => {
     });
 
     expect(isChatSceneTransitionBlocked()).toBe(true);
+    expect(tryAcquireTreeCreationLease()).toBeNull();
+  });
+
+  it("別の会話の Agent の応答中は場面を移せ、表示中の会話の木の作成は止める", () => {
+    installChatNavigationBlockers({
+      getState: () => ({
+        activeSessionId: "shown",
+        agentMode: false,
+        isStreaming: true,
+        streamingSessionIds: ["background"],
+        setActiveSceneId: vi.fn(),
+        stopGeneration: vi.fn(),
+      }),
+      hasPendingPersistence: () => false,
+      activeTurnSurface: () => null,
+      activeTurn: (id: string) =>
+        id === "background" ? { surface: "agent" } : undefined,
+    } as never);
+
+    expect(isChatSceneTransitionBlocked()).toBe(false);
+    expect(tryAcquireTreeCreationLease()).toBeNull();
   });
 
   it("does not overblock an accepted normal turn when Agent mode was overridden off", () => {

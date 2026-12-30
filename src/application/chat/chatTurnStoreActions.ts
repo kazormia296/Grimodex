@@ -48,6 +48,8 @@ import {
   createAuthorStopToolRecords,
   createRetryableCompletedTurnPersistence,
   createTurnRecovery,
+  createTurnView,
+  removeTurnRows,
   createDraftStream,
   runMastraChatStream,
   shouldUseMastraChatStream,
@@ -113,6 +115,7 @@ import {
   computeChatHistoryRevision,
   createCompletedCodexBinding,
   createNormalTurnFinalize,
+  createViewSwitchCheck,
 } from "./chatNormalTurnFinalize";
 import { createAgentTextBatcher } from "@/features/chat/agent/agentTextBatcher";
 import type { ToolCallRecord } from "@/features/chat/agent/agentTypes";
@@ -189,8 +192,6 @@ export function createChatTurnStoreActions(
   ports: ChatTurnStoreActionCompositionPorts & ChatTurnStoreActionDependencies,
 ): Pick<ChatState, "sendMessage" | "stopGeneration"> {
   const {
-    set,
-    get,
     prepareChatTurn,
     turnRuntime,
     userQuestionRuntime,
@@ -219,31 +220,18 @@ export function createChatTurnStoreActions(
     toast,
     i18next,
   } = ports;
-  const turnLifecycle = createChatTurnLifecycle({
-    set,
-    get,
-    turnRuntime,
-    isCapturedWorkspaceCurrent,
-    getCurrentProjectId,
-    codexAppApi,
-    debugLog,
-    errorDetail,
-  });
+  const turnLifecycle = createChatTurnLifecycle(ports);
   return {
     sendMessage: withRelationPathPreparation(async (...args) => {
       const [content, commandInstruction, options, begin] = args;
       if (!content.trim() || englishPrompts.guard()) return;
       if (options?._retryTurn && !options._retryTurn.current()) return;
-      const sendStopGeneration = turnLifecycle.stopGenerationVersion();
+      const sourceId = ports.get().activeSessionId;
+      const sendStopGeneration = turnLifecycle.stopGenerationVersion(sourceId);
       const turnCoordinator = turnRuntime.coordinator;
-      const pendingCaptureWork = turnLifecycle.beforeSend(sendStopGeneration);
-      if (
-        pendingCaptureWork instanceof Promise
-          ? !(await pendingCaptureWork)
-          : !pendingCaptureWork
-      ) {
-        return;
-      }
+      const ready = turnLifecycle.beforeSend(sendStopGeneration, sourceId);
+      if (!(ready instanceof Promise ? await ready : ready)) return;
+      if (ports.get().activeSessionId !== sourceId) return;
       const preflightDecision = prepareChatTurn({
         content,
         commandInstruction,
@@ -254,7 +242,7 @@ export function createChatTurnStoreActions(
           ? await preflightDecision
           : preflightDecision;
       if (
-        !turnLifecycle.isStopGenerationCurrent(sendStopGeneration) ||
+        !turnLifecycle.isStopGenerationCurrent(sendStopGeneration, sourceId) ||
         !preflight
       )
         return;
@@ -292,8 +280,6 @@ export function createChatTurnStoreActions(
       // 元の発言行は追加・削除・変更しない。新規採番する SDK では再利用できない。
       const reusesUserRow = Boolean(options?._sourceUserMessage);
       const rowApi = userRowApi(chatApi, userMsg, options?._sourceUserMessage);
-      const finalizeStreamingDraft =
-        turnLifecycle.createStreamingDraftFinalizer(assistantMsg.id);
       const turnRequest = createTurnRequest({
         requestId: crypto.randomUUID(),
         workspace: turnWorkspaceIdentity,
@@ -314,19 +300,29 @@ export function createChatTurnStoreActions(
           turnRoute?.transport ??
           (turnRoute?.provider === "cli" ? "cli-exec" : "http"),
       });
-      if (!turnCoordinator.claim(sendControl)) return;
+      const mastraChat =
+        !useAgentPath &&
+        shouldUseMastraChatStream(agentModeForThisSend, sendControl.transport);
+      const exclusive = !useAgentPath && !mastraChat;
+      if (!turnLifecycle.claimForSend(sendControl, exclusive)) return;
+      // 回の文脈と保存にはこの view、画面の操作と移動の検出には ports.get を使う。
+      const view = createTurnView(ports, sendControl);
+      const { get, set } = view;
+      const finalizeStreamingDraft =
+        turnLifecycle.createStreamingDraftFinalizer(assistantMsg.id, view);
+      sendControl.rows = { user: userMsg, assistant: assistantMsg };
       const pathSend = begin?.();
-      // A turn that starts without a persisted session is allowed to adopt the
-      // session it creates below. Any other session transition invalidates it.
       let turnSessionId = activeSessionId;
       let transportStarted = false;
       let observedResponseText = "";
-      const captureTurn = turnLifecycle.createTurn(sendControl, turnRoute);
-      turnRuntime.setStoppedStreamFinalizer(null);
+      const captureTurn = turnLifecycle.createTurn(
+        sendControl,
+        turnRoute,
+        view,
+      );
       const isCurrentTurn = (): boolean =>
         turnCoordinator.isCurrent(sendControl);
-      // A stale async result can retain one project ID after another source
-      // has switched; compare all injected project projections each time.
+      // 非同期処理後の切替を検出するため、作品 ID は全取得元で毎回照合する。
       const capturedProjectIsCurrent = (): boolean =>
         isCapturedProjectCurrent(turnProjectId, ports);
       const capturedWorkspaceIsCurrent = (): boolean =>
@@ -403,26 +399,13 @@ export function createChatTurnStoreActions(
           currentState.chatScope === chatScope &&
           currentState.scopeAnchorId === scopeAnchorId &&
           currentState.activeSceneId === activeSceneId;
-        set((state) => {
-          const messages = state.messages.filter(
-            (message) =>
-              message.id !== assistantMsg.id &&
-              (keepCapturedHuman || reusesUserRow || message.id !== userMsg.id),
-          );
-          if (
-            keepCapturedHuman &&
-            !messages.some((message) => message.id === userMsg.id)
-          ) {
-            messages.push(userMsg);
-          }
-          return {
-            messages,
-            streamingDraft:
-              state.streamingDraft?.messageId === assistantMsg.id
-                ? null
-                : state.streamingDraft,
-          };
-        });
+        removeTurnRows(
+          set,
+          userMsg,
+          assistantMsg.id,
+          keepCapturedHuman,
+          reusesUserRow,
+        );
       };
       const cancelBeforeTransport = (): boolean => {
         if (!shouldAbortTurn()) return false;
@@ -435,23 +418,20 @@ export function createChatTurnStoreActions(
         }
         removeOwnedTurnMessages();
         if (ownedInvalidTurn) set({ isStreaming: false });
-        turnRuntime.clearActiveRouteIf(turnRoute);
+        turnRuntime.clearActiveRouteIf(turnRoute, sendControl);
         return true;
       };
       const failBeforeTransport = (error: unknown): void => {
-        if (shouldAbortTurn()) {
-          cancelBeforeTransport();
-          return;
-        }
+        if (cancelBeforeTransport()) return;
         sendControl.aborted = true;
         removeOwnedTurnMessages();
         set({ isStreaming: false, error: turnErrorText(error) });
-        turnRuntime.clearActiveRouteIf(turnRoute);
+        turnRuntime.clearActiveRouteIf(turnRoute, sendControl);
         turnCoordinator.release(sendControl, "failed");
       };
       const preserveFailedCaptureCancellation = (error: unknown): void =>
         captureTurn.preserveFailedCancellation(error, removeOwnedTurnMessages);
-      // Guard concurrent sends before tokenizer initialization yields control.
+      // tokenizer 初期化で制御を渡す前に、枠と送信条件を確定する。
       set({
         messages: withTurnRows(visiblePrevMessages, userMsg, assistantMsg),
         streamingDraft: useAgentPath
@@ -460,7 +440,6 @@ export function createChatTurnStoreActions(
         isStreaming: true,
         error: null,
       });
-      // Route + every mutable context input are fixed before this first await.
       try {
         await ensureTokenizer();
       } catch (error) {
@@ -478,7 +457,7 @@ export function createChatTurnStoreActions(
         return;
       }
       if (cancelBeforeTransport()) return;
-      turnRuntime.setActiveRoute(turnRoute);
+      turnRuntime.setActiveRoute(turnRoute, sendControl);
       // Capture an owned scene Human before any protected-session read.
       const captureRouteEligible = turnLifecycle.captureRouteIsEligible({
         turnRoute,
@@ -549,9 +528,14 @@ export function createChatTurnStoreActions(
           if (session.projectId !== turnProjectId) {
             throw new Error("chat session project mismatch");
           }
-          sessionIdForPersist = session.id;
-          turnSessionId = session.id;
-          sendControl.sessionId = session.id;
+          if (!turnCoordinator.adopt(sendControl, session.id))
+            throw new Error(i18next.t("common.error"));
+          sessionIdForPersist = turnSessionId = session.id;
+          sendControl.rows.user = { ...userMsg, sessionId: session.id };
+          sendControl.rows.assistant = {
+            ...assistantMsg,
+            sessionId: session.id,
+          };
           creation.adopt(session);
         } catch (e) {
           debugLog.error("ChatStore", "auto-create session", errorDetail(e));
@@ -569,9 +553,6 @@ export function createChatTurnStoreActions(
         }
       }
       if (cancelBeforeTransport()) return;
-      const mastraChat =
-        !useAgentPath &&
-        shouldUseMastraChatStream(agentModeForThisSend, sendControl.transport);
       if (mastraChat) {
         const { attachments } = parseMetadataRecord(userMsg.metadata);
         if (reusesUserRow || (Array.isArray(attachments) && attachments.length))
@@ -612,6 +593,7 @@ export function createChatTurnStoreActions(
         : null;
       const mastraContext = {
         ...admission,
+        automatic: !!options?._retryTurn,
         currentSceneId: effectiveSceneId,
         chatMessageId: assistantMsg.id,
         userMessageId: userMsg.id,
@@ -622,6 +604,8 @@ export function createChatTurnStoreActions(
         assertAuthority: assertTurnAuthority,
         signal: sendControl.abortController.signal,
         subscribeChat: ports.subscribe,
+        isSessionVisible: () =>
+          ports.get().activeSessionId === sessionIdForPersist,
         bindingIsCurrent: capturedBindingIsCurrent,
         checkRunningAuthority: () => {
           if (mastraChat ? shouldAbortTurn() : mastraAuthorityLost())
@@ -635,11 +619,24 @@ export function createChatTurnStoreActions(
           mastraTurnAdmitted = false;
         },
       };
+      const mastraAttempted = Boolean(mastraTurnAttempt);
+      const viewSwitchedSinceStart = createViewSwitchCheck(
+        () => ports.get().messages,
+        sessionIdForPersist,
+      );
       if (fallbackRefusal && !mastraTurnAttempt) {
         if (!shouldAbortTurn()) notifyRefusal();
         return failBeforeTransport(fallbackRefusal);
       }
-      mastraTurnAdmitted = Boolean(mastraTurnAttempt);
+      // 対象外と Main の拒否のどちらも、従来経路は単独の回だけで実行する。
+      const enterLegacy = () => {
+        if (turnLifecycle.claimForSend(sendControl, true)) return true;
+        turnCoordinator.abort(sendControl);
+        cancelBeforeTransport();
+        return false;
+      };
+      if (useAgentPath && !mastraAttempted && !enterLegacy()) return;
+      mastraTurnAdmitted = mastraAttempted;
       const agentRun = createTurnAgentRun({
         agentPath: useAgentPath && !publicWebSearchPath,
         operationId: sendTurnId,
@@ -659,6 +656,8 @@ export function createChatTurnStoreActions(
         authorStop,
         runtime: turnRuntime,
         turnId: sendTurnId,
+        mastraTurn: mastraAttempted,
+        viewSwitchedSinceStart,
         workspaceIdentity: turnWorkspaceIdentity,
         projectId: turnProjectId,
         userMessage: userMsg,
@@ -667,6 +666,7 @@ export function createChatTurnStoreActions(
         chatApi: rowApi,
         get,
         set,
+        sessionStore: ports,
         getSessionId: () => sessionIdForPersist,
         isCapturedWorkspaceCurrent: capturedWorkspaceIsCurrent,
         isCapturedProjectCurrent: capturedProjectIsCurrent,
@@ -827,6 +827,7 @@ export function createChatTurnStoreActions(
           const mentions = agentRun?.captureMentions(options) ?? options;
           const prepared = await get().refreshContextLayers({
             purpose: "send",
+            turnSessionId: sessionIdForPersist,
             conversationMessages: [...summarizedAgentHistory, userMsg],
             outgoingUserMessage: content,
             commandInstruction,
@@ -867,9 +868,7 @@ export function createChatTurnStoreActions(
           // thinking パラメータ / usage 記録を全て実モデルから導出する。これにより
           // send_agent_message に渡す override（resolveModelForPath / 一時モデル）と
           // thinking 等が一致する（未設定なら既定モデル = byte-identical）。
-          // agent ロールの横断割り当て（別プロバイダ/別エンドポイント）。chat_agent_main /
-          // agent_research_subagent は同一 "agent" ロールなので、ここで解決した
-          // provider/endpoint/variant をサブエージェント送信にも流用する。
+          // 同じ agent ロールのサブエージェントにも、この provider/endpoint/variant を使う。
           const agentRole = resolveRolePathConfig(
             "chat_agent_main",
             undefined,
@@ -894,10 +893,7 @@ export function createChatTurnStoreActions(
             ? snapshotInputTokenRoute(turnRoute)
             : null;
           const tokenEstimatorFamily = getTokenEstimatorFamily();
-          // The prepared context is the immutable payload for this turn. The
-          // live store publication may be suppressed when authority changes
-          // while preparation is awaiting I/O, so telemetry must never read
-          // the mutable UI projection here.
+          // 準備中の権限変更で画面への反映が止まる場合も、計測にはこの回の送信内容を使う。
           const agentContextPlanDigest = prepared?.contextPlan?.digest ?? null;
           const agentApiVariant = turnRoute
             ? turnRoute.apiVariant
@@ -1008,6 +1004,7 @@ export function createChatTurnStoreActions(
             },
           });
           const guardedExecuteTool = h.createGuardedExecuteTool({
+            isSessionVisible: mastraContext.isSessionVisible,
             executeTool: toolContext.executeTool,
             assertTurnAuthority,
             handleAskUserTool,
@@ -1072,6 +1069,7 @@ export function createChatTurnStoreActions(
               agentLoopResult = mastraResult.result;
             } else {
               if (fallbackRefusal) throw fallbackRefusal;
+              if (mastraAttempted && !enterLegacy()) return;
               mastraTurnAdmitted = false;
               const runWithUiLimit = withUiOperationLimit(guardedExecuteTool);
               agentLoopResult = await runAgentLoop({
@@ -1085,6 +1083,7 @@ export function createChatTurnStoreActions(
                 tokenBudgetMessage: agentControl.tokenBudgetMessage,
                 userQuestionLimitMessage: agentControl.userQuestionLimitMessage,
                 sendToLLM: createAgentSendToLLM({
+                  isSessionVisible: mastraContext.isSessionVisible,
                   turnRoute,
                   xprov,
                   agentRole,
@@ -1242,11 +1241,7 @@ export function createChatTurnStoreActions(
 
           turnCoordinator.transition(sendControl, "persisting");
           const userMetadata = mentionedScenesMetadata(options);
-          // 回答待ちでない場面の強制切替で破棄した Mastra の途中行は確定しない。
-          const lastMsg =
-            mastraTurnAdmitted && sendControl.stoppedBySceneReset
-              ? undefined
-              : rows.assistant;
+          const lastMsg = rows.assistant;
           // 実際のモデルを完了時に固定し、再試行も同じ ID と値を使う。
           const agentModel = currentModel || undefined;
           await recovery.persistAgentTurn({
@@ -1277,9 +1272,8 @@ export function createChatTurnStoreActions(
             commitAssistantReplacement: commitAgentReplacement,
             finalize: async () =>
               recovery.finalizeAgentTurn({
-                // 条件が変わった回は、題の自動生成を新しい接続先へ送らない。
-                // 保存の間に条件が変わった場合も送らない（Mastra は自分の判定）。
-                // 自動生成の対象は保存後も返答が表示されている回だけ。
+                // 保存中に条件が変わった場合も新しい接続先へ送らない（Mastra は自分の判定）。
+                // 表示先ではなく、保存後も起点の回に残っている返答で判定する。
                 generateTitle:
                   !sendConditionLost &&
                   (mastraTurnAdmitted || sendConditionIsCurrent()) &&
@@ -1383,7 +1377,7 @@ export function createChatTurnStoreActions(
           // 準備中の停止や例外でも、この回の回答待ちを残さない。
           if (isCurrentTurn()) {
             get()._cancelPendingUserQuestion(sendControl.sessionId);
-            turnRuntime.clearActiveRouteIf(turnRoute);
+            turnRuntime.clearActiveRouteIf(turnRoute, sendControl);
             turnCoordinator.release(sendControl);
             set({
               isStreaming: false,
@@ -1410,6 +1404,7 @@ export function createChatTurnStoreActions(
           content,
           commandInstruction,
           retryOptions(options, userMsg, captureTurn.committed),
+          { activeSceneId, chatScope, scopeAnchorId },
         ));
       try {
         const projectCtx = await fetchRequiredProjectContext(turnProjectId);
@@ -1471,6 +1466,7 @@ export function createChatTurnStoreActions(
         if (cancelBeforeTransport()) return;
         const prepared = await get().refreshContextLayers({
           purpose: "send",
+          turnSessionId: sessionIdForPersist,
           conversationMessages: messagesForApi,
           outgoingUserMessage: content,
           commandInstruction,
@@ -1589,8 +1585,6 @@ export function createChatTurnStoreActions(
         const codexBootstrapHistory = isCodexAppServer
           ? buildCodexBootstrapHistory(priorHistoryMessages)
           : undefined;
-        // Web Crypto yields while hashing the imported history. Stop/session
-        // changes during that await must be observed before start_turn is issued.
         if (cancelBeforeTransport()) return;
         let codexThreadId: string | undefined;
         let codexTurnId: string | undefined;
@@ -1612,7 +1606,17 @@ export function createChatTurnStoreActions(
           let memorySaved: boolean | undefined;
           let callbacksSettled = false;
           let turnStreamCleanup: (() => void) | null = null;
-          turnRuntime.setPendingDeltaFlusher(flushDelta);
+          turnRuntime.setPendingDeltaFlusher(flushDelta, sendControl);
+          const clearStoppedFinalizer = () =>
+            turnRuntime.clearStoppedStreamFinalizerIf(
+              finalizeStoppedStream,
+              sendControl,
+            );
+          const cleanupStream = () => {
+            if (!turnStreamCleanup) return;
+            turnStreamCleanup();
+            turnRuntime.clearStreamCleanupIf(turnStreamCleanup, sendControl);
+          };
 
           const callbacks: StreamCallbacks = {
             onTextDelta: (delta: string) => {
@@ -1630,7 +1634,7 @@ export function createChatTurnStoreActions(
               if (callbacksSettled) return;
               callbacksSettled = true;
               cliInput.received();
-              turnRuntime.clearStoppedStreamFinalizerIf(finalizeStoppedStream);
+              clearStoppedFinalizer();
               if (!isCurrentTurn()) {
                 draft.clear();
                 turnStreamCleanup?.();
@@ -1639,7 +1643,7 @@ export function createChatTurnStoreActions(
               }
               // 末尾の buffered delta を確定前に同期反映。
               flushDelta();
-              turnRuntime.clearPendingDeltaFlusherIf(flushDelta);
+              turnRuntime.clearPendingDeltaFlusherIf(flushDelta, sendControl);
               const chatDurationMs = Math.round(
                 performance.now() - chatStartTime,
               );
@@ -1810,6 +1814,8 @@ export function createChatTurnStoreActions(
                   turnProjectId,
                   sendTurnId,
                   titleEligibleAtTurnStart,
+                  mastraTurn: mastraAttempted,
+                  viewSwitchedSinceStart,
                   isFirstResponse,
                   lastMsg,
                   content,
@@ -1852,10 +1858,7 @@ export function createChatTurnStoreActions(
                   },
                 )
                 .finally(() => {
-                  turnStreamCleanup?.();
-                  if (turnStreamCleanup) {
-                    turnRuntime.clearStreamCleanupIf(turnStreamCleanup);
-                  }
+                  cleanupStream();
                   if (isCurrentTurn()) set({ isStreaming: false });
                 })
                 .then(resolve, async (error: unknown) => {
@@ -1879,7 +1882,7 @@ export function createChatTurnStoreActions(
             onError: (message: string) => {
               if (callbacksSettled) return;
               callbacksSettled = true;
-              turnRuntime.clearStoppedStreamFinalizerIf(finalizeStoppedStream);
+              clearStoppedFinalizer();
               if (!isCurrentTurn()) {
                 if (cliInput.restore()) removeOwnedTurnMessages();
                 draft.clear();
@@ -1892,11 +1895,8 @@ export function createChatTurnStoreActions(
               // エラー時も partial content を保持するため同期 flush。
               flushDelta();
               finalizeStreamingDraft();
-              turnRuntime.clearPendingDeltaFlusherIf(flushDelta);
-              turnStreamCleanup?.();
-              if (turnStreamCleanup) {
-                turnRuntime.clearStreamCleanupIf(turnStreamCleanup);
-              }
+              turnRuntime.clearPendingDeltaFlusherIf(flushDelta, sendControl);
+              cleanupStream();
               markFailedReply(
                 set,
                 assistantMsg.id,
@@ -1932,7 +1932,10 @@ export function createChatTurnStoreActions(
           const finalizeStoppedStream = () => {
             callbacks.onDone({ stopReason: "stopped" });
           };
-          turnRuntime.setStoppedStreamFinalizer(finalizeStoppedStream);
+          turnRuntime.setStoppedStreamFinalizer(
+            finalizeStoppedStream,
+            sendControl,
+          );
 
           const beginStream = () => {
             assertTurnAuthority();
@@ -1974,10 +1977,8 @@ export function createChatTurnStoreActions(
             )
               .then(() => !callbacksSettled && resolve(), reject)
               .finally(() => {
-                turnRuntime.clearStoppedStreamFinalizerIf(
-                  finalizeStoppedStream,
-                );
-                turnRuntime.clearPendingDeltaFlusherIf(flushDelta);
+                clearStoppedFinalizer();
+                turnRuntime.clearPendingDeltaFlusherIf(flushDelta, sendControl);
                 draft.clear();
               });
             return;
@@ -2072,7 +2073,7 @@ export function createChatTurnStoreActions(
               if (callbacksSettled || !isCurrentTurn()) {
                 cleanup();
               } else {
-                turnRuntime.setStreamCleanup(cleanup);
+                turnRuntime.setStreamCleanup(cleanup, sendControl);
               }
             })
             .catch((error) => {
@@ -2087,7 +2088,7 @@ export function createChatTurnStoreActions(
       } catch (caught) {
         let e = caught;
         if (isCurrentTurn() && chatFailure(e).kind === "rate_limit") {
-          turnRuntime.setStoppedStreamFinalizer(null);
+          turnRuntime.setStoppedStreamFinalizer(null, sendControl);
           reserveRetry();
         }
         let captureCleanupFailed = false;
@@ -2111,7 +2112,11 @@ export function createChatTurnStoreActions(
           // completed turn could not become durable in that old scope.
           throw e;
         }
-        if (!captureCleanupFailed && (await preserveFailedAnchoredTurn(e))) {
+        // 移動後の保存判定だけは、送信元と実際の表示先を比較する。
+        if (
+          !captureCleanupFailed &&
+          (await preserveFailedAnchoredTurn(e, ports.get()))
+        ) {
           retry?.release();
           return;
         }
@@ -2158,6 +2163,7 @@ export function createChatTurnStoreActions(
           turnLifecycle.dropTurnRows(
             keepsUserRow ? "" : userMsg.id,
             assistantMsg.id,
+            view,
           );
           if (ticket.attempt > MAX_RATE_LIMIT_RETRIES || captureCleanupFailed) {
             ticket.cancel();
@@ -2190,17 +2196,11 @@ export function createChatTurnStoreActions(
         const unresolvedCurrentCapture = captureTurn.resolveFinally(
           capturedWorkspaceIsCurrent(),
         );
-        if (isCurrentTurn()) {
-          if (!captureTurn.isCaptureOnly()) {
-            // isStreaming is set to false inside onDone/onError callbacks
-            // but guard here in case of early exit.
-            if (get().isStreaming) set({ isStreaming: false });
-            turnRuntime.clearActiveRouteIf(turnRoute);
-          }
-          if (!unresolvedCurrentCapture) turnCoordinator.release(sendControl);
-        } else if (!unresolvedCurrentCapture) {
-          turnCoordinator.release(sendControl);
+        if (isCurrentTurn() && !captureTurn.isCaptureOnly()) {
+          if (get().isStreaming) set({ isStreaming: false });
+          turnRuntime.clearActiveRouteIf(turnRoute, sendControl);
         }
+        if (!unresolvedCurrentCapture) turnCoordinator.release(sendControl);
       }
     }),
 

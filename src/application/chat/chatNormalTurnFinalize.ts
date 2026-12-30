@@ -94,6 +94,8 @@ interface NormalTurnFinalizeInput {
   turnProjectId: string;
   sendTurnId: string;
   titleEligibleAtTurnStart: boolean;
+  mastraTurn: boolean;
+  viewSwitchedSinceStart: () => boolean;
   isFirstResponse: boolean;
   lastMsg: ChatMessage;
   content: string;
@@ -108,6 +110,23 @@ interface NormalTurnFinalizeInput {
 }
 
 /** 保存の再試行でも同じ値で動くように、この回の値をここで固定する。 */
+/** 回を始めた時の表示の一覧と、今の表示の一覧を比べ、別の会話の発言に替わったかを返す。 */
+export function createViewSwitchCheck(
+  readMessages: () => ChatMessage[],
+  sessionId: string | null,
+): () => boolean {
+  const atStart = readMessages();
+  return () => {
+    const now = readMessages();
+    return (
+      now !== atStart &&
+      now.some(
+        (message) => !!message.sessionId && message.sessionId !== sessionId,
+      )
+    );
+  };
+}
+
 export function createNormalTurnFinalize(
   input: NormalTurnFinalizeInput,
 ): () => Promise<void> {
@@ -122,6 +141,8 @@ export function createNormalTurnFinalize(
     turnProjectId,
     sendTurnId,
     titleEligibleAtTurnStart,
+    mastraTurn,
+    viewSwitchedSinceStart,
     isFirstResponse,
     lastMsg,
     content,
@@ -178,9 +199,12 @@ export function createNormalTurnFinalize(
     const titleEligible = currentSession
       ? currentSession.titleManual === 0
       : titleEligibleAtTurnStart;
+    // Mastra の回が裏で完了した時は、題名を付けない（master と同じ。AI への送信を増やさない）。
+    const mastraInBackground = mastraTurn && viewSwitchedSinceStart();
     if (
       isFirstResponse &&
       titleEligible &&
+      !mastraInBackground &&
       lastMsg?.role === "assistant" &&
       lastMsg.content
     ) {

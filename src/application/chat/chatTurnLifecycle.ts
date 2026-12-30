@@ -9,7 +9,10 @@ import { resolveActiveOpenaiCompatibleEndpoint } from "@/features/chat/types";
 import type { AiSettings } from "@/features/chat/types";
 import { tryAcquireChatTurnAdmissionLease } from "@/lib/chatNavigationGuard";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
-import type { ChatStoreSet } from "./chatStoreActionPorts";
+import type {
+  ChatStoreActionPorts,
+  ChatStoreSet,
+} from "./chatStoreActionPorts";
 import type { ChatState } from "./chatStoreTypes";
 import type { ChatTurnRuntime } from "./chatTurnRuntime";
 import type { ResolvedChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
@@ -55,6 +58,8 @@ interface ChatTurnLifecycleDependencies {
   set: ChatStoreSet;
   get: () => ChatState;
   turnRuntime: ChatTurnRuntime;
+  toast: typeof import("sonner").toast;
+  i18next: typeof import("@/lib/i18n").default;
   isCapturedWorkspaceCurrent: typeof import("./chatSessionAuthority").isCapturedWorkspaceCurrent;
   getCurrentProjectId: typeof import("@/application/project/currentProjectAuthority").getCurrentProjectId;
   codexAppApi: typeof import("@/features/chat/lazyRuntimeApi").codexAppApi;
@@ -165,6 +170,13 @@ export function captureRouteIsEligible(
   );
 }
 
+export function stopTargetTurnId(
+  sessionId: string | null,
+  control: TurnControl | null,
+): string | null {
+  return control?.sessionId === sessionId ? control.id : null;
+}
+
 export function createChatTurnLifecycle(
   dependencies: ChatTurnLifecycleDependencies,
 ) {
@@ -188,13 +200,16 @@ export function createChatTurnLifecycle(
     TurnControl,
     () => Promise<void>
   >();
-  let stopGenerationVersion = 0;
+  const stopVersions = new Map<string | null, number>();
+  const stopGenerationVersion = (sessionId: string | null) =>
+    stopVersions.get(sessionId) ?? 0;
 
   const beforeSend = (
     sendStopGeneration: number,
+    sessionId: string | null,
   ): boolean | Promise<boolean> => {
     const turnCoordinator = turnRuntime.coordinator;
-    const pendingControl = turnCoordinator.current();
+    const pendingControl = turnCoordinator.current(sessionId);
     if (!pendingControl?.preTransportAdmissionPending) return true;
     if (!isCapturedWorkspaceCurrent(pendingControl.request.workspace)) {
       if (pendingCaptureOnlyControls.has(pendingControl)) {
@@ -212,7 +227,10 @@ export function createChatTurnLifecycle(
               : state.streamingDraft,
           isStreaming: false,
         }));
-        turnRuntime.clearActiveRouteIf(turnRuntime.activeRoute());
+        turnRuntime.clearActiveRouteIf(
+          turnRuntime.activeRoute(pendingControl),
+          pendingControl,
+        );
       }
       pendingCaptureOnlyControls.delete(pendingControl);
       pendingCaptureCancellationActions.delete(pendingControl);
@@ -264,7 +282,7 @@ export function createChatTurnLifecycle(
         );
         return false;
       }
-      if (sendStopGeneration !== stopGenerationVersion) return false;
+      if (sendStopGeneration !== stopGenerationVersion(sessionId)) return false;
       if (pendingControl.preTransportAdmissionPending) return false;
       pendingCaptureOnlyControls.delete(pendingControl);
       pendingCaptureCancellationActions.delete(pendingControl);
@@ -276,6 +294,7 @@ export function createChatTurnLifecycle(
   const createTurn = (
     sendControl: TurnControl,
     turnRoute: ResolvedChatTurnRoute | null,
+    { set }: ChatStoreActionPorts = dependencies,
   ): ChatTurnCaptureLifecycle => {
     let acceptedNotified = false;
     let captureAttempted = false;
@@ -310,7 +329,7 @@ export function createChatTurnLifecycle(
           isStreaming: false,
           error: error instanceof Error ? error.message : String(error),
         });
-        turnRuntime.clearActiveRouteIf(turnRoute);
+        turnRuntime.clearActiveRouteIf(turnRoute, sendControl);
       }
       if (pendingCaptureCancellationRetries.has(sendControl)) {
         pendingCaptureCancellationRetriesReady.add(sendControl);
@@ -345,7 +364,7 @@ export function createChatTurnLifecycle(
           captureAttempted = false;
           sendControl.preTransportAdmissionPending = false;
           if (pendingCaptureOnlyControls.has(sendControl)) {
-            turnRuntime.clearActiveRouteIf(turnRoute);
+            turnRuntime.clearActiveRouteIf(turnRoute, sendControl);
             pendingCaptureOnlyControls.delete(sendControl);
             pendingCaptureCancellationActions.delete(sendControl);
           }
@@ -504,19 +523,22 @@ export function createChatTurnLifecycle(
     cause: ChatStopCause = "author_stop",
     origin?: "author_button",
   ): void => {
-    stopGenerationVersion += 1;
+    const stoppedSessionId = get().activeSessionId;
+    stopVersions.set(
+      stoppedSessionId,
+      stopGenerationVersion(stoppedSessionId) + 1,
+    );
     // A send may still be waiting for Ollama metadata before placeholders are
     // published. Invalidate that claim so Stop (or a new authority) can recover
     // without waiting for the endpoint timeout.
-    turnRuntime.clearSendPreflight();
+    turnRuntime.clearSendPreflight(stoppedSessionId);
     // agent ループの中断を要求してから、回答待ちの ask_user を sentinel 解決する。
     // フラグを先に立てるので、resolve で再開したループは shouldAbort を見て
     // tool_result を送らずに即 return する（stop が agent path を止められない
     // 問題への対処）。フラグ→resolve の順序が肝。
     const turnCoordinator = turnRuntime.coordinator;
-    const stoppedControl = turnCoordinator.current();
-    const stoppedTurnId = stoppedControl?.id ?? null;
-    const stoppedSessionId = stoppedControl?.sessionId ?? get().activeSessionId;
+    const stoppedControl = turnCoordinator.current(stoppedSessionId);
+    const stoppedTurnId = stopTargetTurnId(stoppedSessionId, stoppedControl);
     const stoppedProjectId =
       stoppedControl?.request.projectId ??
       get().activeProjectId ??
@@ -550,14 +572,15 @@ export function createChatTurnLifecycle(
     }
     // Flush while this turn still owns the identity; flushDelta deliberately
     // rejects stale owners, so clearing the id first would drop the final frame.
-    turnRuntime.flushPendingDelta();
+    if (stoppedControl) turnRuntime.flushPendingDelta(stoppedControl);
     // オフの回も本体の保存結果を待つ。先に部分本文を書き始めると二重保存になる。
     const agentTransportWillFinalize = Boolean(
       stoppedControl?.transportStarted &&
-      (stoppedControl.surface === "agent" || turnRuntime.hasActiveMastraTurn()),
+      (stoppedControl.surface === "agent" ||
+        turnRuntime.hasActiveMastraTurn(stoppedSessionId)),
     );
     if (stoppedControl?.transportStarted && !agentTransportWillFinalize) {
-      turnRuntime.finalizeStoppedStream();
+      turnRuntime.finalizeStoppedStream(stoppedControl);
     }
     // Keep the turn claim while a committed capture is awaiting its exact
     // terminal cancellation; a replacement may enter only after that receipt.
@@ -588,12 +611,8 @@ export function createChatTurnLifecycle(
     }
     // Stop は送信開始時に凍結した transport を使う。Codex App Server は
     // subprocess 全体を終了せず、対象 Thread/Turn だけを interrupt する。
-    const stoppedTransport =
-      stoppedControl?.transport ??
-      turnRuntime.activeRoute()?.transport ??
-      "http";
     if (
-      stoppedTransport === "codex-app-server" &&
+      stoppedControl?.transport === "codex-app-server" &&
       stoppedTurnId &&
       stoppedSessionId
     ) {
@@ -605,8 +624,8 @@ export function createChatTurnLifecycle(
         })
         .catch(() => {});
     }
-    if (!agentTransportWillFinalize) {
-      turnRuntime.runStreamCleanup();
+    if (stoppedControl && !agentTransportWillFinalize) {
+      turnRuntime.runStreamCleanup(stoppedControl);
     }
     get()._cancelPendingUserQuestion(stoppedSessionId);
     set({
@@ -619,6 +638,7 @@ export function createChatTurnLifecycle(
   const dropTurnRows = (
     userMessageId: string,
     assistantMessageId: string,
+    { set }: ChatStoreActionPorts = dependencies,
   ): void => {
     set((state) => ({
       messages: state.messages.filter(
@@ -656,6 +676,20 @@ export function createChatTurnLifecycle(
           return;
         const notify = pending;
         pending = undefined;
+        // 選択だけが先に替わった場合も、応答のない CLI の仮行を次の送信に使わない。
+        if (get().activeSessionId !== control.sessionId) {
+          set((state) => {
+            const messages = state.messages.filter(
+              (row) =>
+                row.sessionId !== control.sessionId ||
+                (row.id !== control.userMessageId &&
+                  row.id !== control.assistantMessageId),
+            );
+            return messages.length === state.messages.length
+              ? state
+              : { messages };
+          });
+        }
         try {
           return notify(control.sessionId);
         } catch {
@@ -666,7 +700,10 @@ export function createChatTurnLifecycle(
   };
 
   const createStreamingDraftFinalizer =
-    (assistantMessageId: string): ((metadata?: string) => void) =>
+    (
+      assistantMessageId: string,
+      { set }: ChatStoreActionPorts = dependencies,
+    ): ((metadata?: string) => void) =>
     (metadata) => {
       set((state) => {
         const draft =
@@ -699,10 +736,20 @@ export function createChatTurnLifecycle(
 
   return {
     stopGeneration,
-    stopGenerationVersion: () => stopGenerationVersion,
-    isStopGenerationCurrent: (version: number) =>
-      version === stopGenerationVersion,
+    stopGenerationVersion,
+    isStopGenerationCurrent: (version: number, sessionId: string | null) =>
+      version === stopGenerationVersion(sessionId),
     beforeSend,
+    claimForSend(control: TurnControl, exclusive: boolean) {
+      const claim = exclusive ? "claimExclusive" : "claim";
+      if (turnRuntime.coordinator[claim](control)) return true;
+      if (!control.aborted) {
+        const { i18next, toast } = dependencies;
+        const message = i18next.t("chat.replying");
+        toast.error(i18next.t("chat.sendFailed", { message }));
+      }
+      return false;
+    },
     createTurn,
     createCliInputRecovery,
     dropTurnRows,

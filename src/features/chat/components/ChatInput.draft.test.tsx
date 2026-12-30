@@ -243,6 +243,55 @@ describe("ChatInput の書きかけの保存", () => {
     expect(notify).not.toHaveBeenCalled();
   });
 
+  it("別会話の受付中も送信でき、先の受付が次の入力欄を解放しない", async () => {
+    const accepted: Array<(accepted: boolean) => void> = [];
+    const { editor } = renderInput(
+      () => new Promise<boolean>((resolve) => accepted.push(resolve)),
+    );
+    const send = (text: string) => {
+      act(() => {
+        editor().commands.insertContent(text);
+      });
+      fireEvent.click(screen.getByTestId("chat-send"));
+    };
+    send("A");
+    expect(editor().isEditable).toBe(false);
+    act(() => useChatStore.setState({ activeSessionId: "s2" }));
+    expect(editor().isEditable).toBe(true);
+    send("B");
+    expect(accepted).toHaveLength(2);
+    await act(async () => accepted[0]!(true));
+    expect(editor().getText()).toBe("B");
+    expect(editor().isEditable).toBe(false);
+    await act(async () => accepted[1]!(true));
+    expect(editor().getText()).toBe("");
+    expect(editor().isEditable).toBe(true);
+  });
+
+  it("従来経路の A の準備中に busy で断られた B の本文は、A の受付後も入力欄に残る", async () => {
+    let acceptA!: (accepted: boolean) => void;
+    const onSend = vi
+      .fn(async () => false)
+      .mockImplementationOnce(
+        () => new Promise<boolean>((resolve) => (acceptA = resolve)),
+      );
+    const { editor } = renderInput(onSend);
+    act(() => {
+      editor().commands.insertContent("質問 A");
+    });
+    fireEvent.click(screen.getByTestId("chat-send"));
+    act(() => useChatStore.setState({ activeSessionId: "s2" }));
+    act(() => {
+      editor().commands.insertContent("質問 B");
+    });
+    await act(async () => fireEvent.click(screen.getByTestId("chat-send")));
+    expect(onSend).toHaveBeenCalledTimes(2);
+    expect(editor().getText()).toBe("質問 B");
+    expect(editor().isEditable).toBe(true);
+    await act(async () => acceptA(true));
+    expect(editor().getText()).toBe("質問 B");
+  });
+
   it("CLI の通知が送信受付の処理より先のときの状態", async () => {
     const { editor } = renderInput(async (_, options) => {
       if (

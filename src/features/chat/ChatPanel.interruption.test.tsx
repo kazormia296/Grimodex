@@ -1089,7 +1089,7 @@ it.each(["会話", "作業領域"])(
       if (command !== statusCommand) return otherIpcResponse(command);
       if (chatSessionId !== "chat-a") return { status: "none" };
       if (statusCalls().length === 1) return found;
-      return statusCalls().length === 2 ? reread.promise : { status: "none" };
+      return statusCalls().length === 3 ? reread.promise : { status: "none" };
     });
     const { ChatPanel, open, select, useChatStore } = await setup();
     open(1);
@@ -1100,21 +1100,28 @@ it.each(["会話", "作業領域"])(
     await waitFor(() => expect(resumeCalls()).toHaveLength(1));
     expect(useChatStore.getState().isStreaming).toBe(true);
     await select("chat-b");
-    expect(useChatStore.getState().activeSessionId).toBe("chat-a");
-    expect(band).toBeInTheDocument();
+    expect(useChatStore.getState().activeSessionId).toBe("chat-b");
+    expect(band).not.toBeInTheDocument();
+    await useChatStore.getState().sendMessage("再開の受付中");
+    expect(useChatStore.getState().streamingSessionIds).toEqual(
+      new Set(["chat-a"]),
+    );
+    await select("chat-a");
+    const pendingBand = await region();
+    expect(statusCalls()).toHaveLength(2);
 
     await act(async () => claim.resolve({ status: "unavailable" }));
-    await waitFor(() => expect(statusCalls()).toHaveLength(2));
+    await waitFor(() => expect(statusCalls()).toHaveLength(3));
     expect(useChatStore.getState().isStreaming).toBe(false);
-    expect(band).toHaveAttribute("aria-busy", "true");
+    expect(pendingBand).toHaveAttribute("aria-busy", "true");
 
     if (scope === "会話") await select("chat-b");
     else open(2);
     expect(useChatStore.getState().activeSessionId).toBe(
       scope === "会話" ? "chat-b" : "chat-a",
     );
-    expect(band).not.toBeInTheDocument();
-    await waitFor(() => expect(statusCalls()).toHaveLength(3));
+    expect(pendingBand).not.toBeInTheDocument();
+    await waitFor(() => expect(statusCalls()).toHaveLength(4));
 
     const tokenizerStarted = deferred<void>();
     const stop = deferred<void>();

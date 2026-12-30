@@ -38,6 +38,23 @@ describe("useAiStreamingAnnouncer", () => {
     expect(afterEnd).toContain("完了");
   });
 
+  it("送信中の会話から移って戻るだけでは完了も開始も読み上げない", () => {
+    useChatStore.setState({ activeSessionId: "A", isStreaming: true });
+    render(<Harness />);
+    act(() => {
+      useChatStore.setState({ activeSessionId: "B", isStreaming: false });
+    });
+    expect(getAnnouncerState().polite).toBe("");
+    act(() => {
+      useChatStore.setState({ activeSessionId: "A", isStreaming: true });
+    });
+    expect(getAnnouncerState().polite).toBe("");
+    act(() => {
+      useChatStore.setState({ isStreaming: false });
+    });
+    expect(getAnnouncerState().polite).toContain("完了");
+  });
+
   it("does NOT announce completion when the stream ended with an error (Sonner reads the toast)", () => {
     render(<Harness />);
     act(() => {

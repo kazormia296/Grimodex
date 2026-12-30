@@ -361,11 +361,17 @@ fn migration_routes_preserve_existing_data() -> anyhow::Result<()> {
         (current, "ALTER TABLE events DROP COLUMN date_origin", Full),
         (current, NO_VERSION, Reject),
         (
+            61,
+            "ALTER TABLE codex_relations DROP COLUMN category_source; ALTER TABLE codex_relations DROP COLUMN category",
+            Differential,
+        ),
+        (61, "", Stamp),
+        (
             60,
             "ALTER TABLE scene_events DROP COLUMN kind",
             Differential,
         ),
-        (60, "", Stamp),
+        (60, "", Differential),
         (59, "", Differential),
         (58, "", Differential),
         (58, NO_VERSION, Reject),
@@ -394,7 +400,7 @@ fn migration_routes_preserve_existing_data() -> anyhow::Result<()> {
         (54, "", Differential),
         (53, "", Differential),
     ];
-    for marker in [58, 59, 60, current] {
+    for marker in [58, 59, 60, 61, current] {
         cases.push((
             marker,
             "ALTER TABLE events DROP COLUMN author_reveal_scene_id",
@@ -631,6 +637,8 @@ fn previous_marker_requires_all_current_storage() -> anyhow::Result<()> {
         )?;
         assert!(is_previous_workspace_schema_write_compatible(conn)?);
         for ddl in [
+            "ALTER TABLE codex_relations DROP COLUMN category",
+            "ALTER TABLE codex_relations DROP COLUMN category_source",
             "ALTER TABLE scene_events DROP COLUMN kind",
             "DROP TABLE plot_thread_plans",
             "DROP INDEX idx_plot_thread_plans_thread",

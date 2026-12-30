@@ -4,11 +4,15 @@ mod open;
 use super::*;
 use crate::chat_typed_writes::{self as chat, DeleteMessagesRequest};
 
-fn reply(db: &Database, session: &str, id: &str) {
-    save_reply(db, session, id, None);
+fn seed_reply(db: &Database, session: &str, id: &str) {
+    let project = if session == "foreign" { "q" } else { "p" };
+    crate::mastra_memory::tests::start_memory_run(db, project, session, "prior");
+    save_reply(db, session, id, "prior");
+    // 過去の会話だけを残し、検査対象の回の控えと混ぜない。
+    execute(db, "DELETE FROM agent_runs WHERE run_id='prior'");
 }
 
-fn save_reply(db: &Database, session: &str, id: &str, run: Option<&str>) {
+fn save_reply(db: &Database, session: &str, id: &str, run: &str) {
     let calls = [json!({"id":"argmark"}), json!({})]
         .into_iter()
         .enumerate()
@@ -17,11 +21,11 @@ fn save_reply(db: &Database, session: &str, id: &str, run: Option<&str>) {
             "toolName":"read_scene","args":args,"result":format!("resultmark{i}")})
         })
         .collect::<Vec<_>>();
-    crate::mastra_memory::message_write_with_owner(
+    let saved = crate::mastra_memory::message_write_with_owner(
         db,
         MessageWriteCommand::Save {
-            run_id: run.map(String::from),
-            turn_id: run.map(|_| "turn".into()),
+            run_id: Some(run.into()),
+            turn_id: Some("turn".into()),
             messages: vec![MemoryMessageInput {
                 id: id.into(),
                 thread_id: session.into(),
@@ -39,20 +43,23 @@ fn save_reply(db: &Database, session: &str, id: &str, run: Option<&str>) {
                 expected_seed_digest: None,
             }],
         },
-        run.map(|_| "owner"),
+        Some("owner"),
     )
     .unwrap();
+    assert_eq!(saved["messages"][0]["id"], id);
 }
 
 fn history() -> Database {
     let db = current_schema_memory().unwrap();
     seed_sessions(&db);
-    save(&db, "old-user", "user").unwrap();
-    for (session, id) in [("s", "old"), ("other", "neighbor"), ("foreign", "outside")] {
-        reply(&db, session, id);
-    }
+    start(&db, "prior", "s", RunRoute::Mastra, true);
+    save_row(&db, "old-user", "user", "prior").unwrap();
+    save_reply(&db, "s", "old", "prior");
+    execute(&db, "DELETE FROM agent_runs WHERE run_id='prior'");
+    seed_reply(&db, "other", "neighbor");
+    seed_reply(&db, "foreign", "outside");
     begin(&db, &initial()).unwrap();
-    save_reply(&db, "s", "new", Some("m"));
+    save_reply(&db, "s", "new", "m");
     db
 }
 
@@ -175,10 +182,13 @@ fn recover(db: &Database) -> runs::RecoveryOutcome {
     .outcome
 }
 
-fn next_writes(db: &Database) {
-    save(db, "sent", "user").unwrap();
-    reply(db, "s", "edited");
-    save(db, "edited", "assistant").unwrap();
+fn next_writes(db: &Database, already_started: bool) {
+    if !already_started {
+        start(db, "next", "s", RunRoute::Mastra, true);
+    }
+    save_row(db, "sent", "user", "next").unwrap();
+    save_reply(db, "s", "edited", "next");
+    save_row(db, "edited", "assistant", "next").unwrap();
     assert!(scalar::<bool>(
         db,
         "SELECT content='ordinary' FROM chat_messages WHERE id='edited'"
@@ -205,7 +215,7 @@ fn next_writes(db: &Database) {
 }
 
 #[test]
-fn 記憶の新規行を四状態で控え中断中は控えない() {
+fn 記憶の新規行を実行中だけ控え待機中と終了処理中と中断中は拒む() {
     for state in [
         "running",
         "waiting_user",
@@ -219,8 +229,9 @@ fn 記憶の新規行を四状態で控え中断中は控えない() {
         } else {
             execute(&db, &format!("UPDATE agent_runs SET status='{state}'"));
         }
-        save(&db, "sdk-assistant", "assistant").unwrap();
-        if state == "interrupted" {
+        let saved = save_owned(&db, "sdk-assistant", "assistant").unwrap();
+        if state != "running" {
+            assert_eq!(saved["refusedNewMessages"], 1);
             assert!(checkpoint(&db).get("writtenMessageIds").is_none());
         } else {
             assert_eq!(
@@ -237,7 +248,7 @@ fn 破棄と置き換えは起点と以前の行を保ち控えの行だけを�
         for origin in [false, true] {
             let db = history();
             if origin {
-                save(&db, "origin-user", "user").unwrap();
+                save_owned(&db, "origin-user", "user").unwrap();
             }
             save_owned(&db, "copy", "user").unwrap();
             execute(
@@ -284,7 +295,7 @@ fn 破棄と置き換えは起点と以前の行を保ち控えの行だけを�
                 &db,
                 "SELECT checkpoint IS NULL FROM agent_runs WHERE run_id='m'"
             ));
-            next_writes(&db);
+            next_writes(&db, replace);
         }
     }
 }
@@ -292,7 +303,7 @@ fn 破棄と置き換えは起点と以前の行を保ち控えの行だけを�
 #[test]
 fn 読めない回の破棄は依頼文を残し途中の返答だけを消す() {
     let db = history();
-    save(&db, "origin-user", "user").unwrap();
+    save_owned(&db, "origin-user", "user").unwrap();
     interrupt(&db);
 
     let state = runs::discard_run_reply_only(&db, "m", "owner", 1).unwrap();
@@ -385,8 +396,8 @@ fn 完了失敗停止回収は考えだけ除き本文と道具の字句と要�
     for path in ["complete", "fail", "stop", "recover"] {
         let db = history();
         observe(&db, Some("new"));
-        save(&db, "origin-user", "user").unwrap();
-        save_reply(&db, "s", "thought", Some("m"));
+        save_owned(&db, "origin-user", "user").unwrap();
+        save_reply(&db, "s", "thought", "m");
         execute(
             &db,
             r#"UPDATE mastra_message_parts SET parts_json='{"format":2,"parts":[{"type":"reasoning","reasoning":"partthought"}]}' WHERE message_id='thought';
@@ -439,6 +450,6 @@ fn 完了失敗停止回収は考えだけ除き本文と道具の字句と要�
             ),
             "answernew"
         );
-        next_writes(&db);
+        next_writes(&db, false);
     }
 }

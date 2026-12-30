@@ -48,6 +48,7 @@ import {
   acquireQuiescenceLease,
   type QuiescenceLease,
 } from "@/application/lifecycle/quiescenceLease";
+import { StrictQuiescenceError } from "@/application/lifecycle/quiescenceCoordinator";
 import { acquireQuiescenceLeaseAfterTimelapseGenesis as acquire } from "@/features/timelapse/genesisQuiescence";
 import {
   createQuiescenceProviderId,
@@ -2288,7 +2289,10 @@ it.each(["予約後", "予約前"])(
     await advance(timing === "予約後" ? 2 : 10_001);
     if (timing === "予約前") vi.useRealTimers();
     drain.release();
-    leases.push(await switching);
+    // 切替の準備中に新しい回が始まれば、429 で終了済みでも切替は断る。
+    if (timing === "予約前")
+      await expect(switching).rejects.toThrow(StrictQuiescenceError);
+    else leases.push(await switching);
     expect(send).toHaveBeenCalledOnce();
     expect(editor().getText()).toBe(A);
   },
@@ -2395,7 +2399,9 @@ it.each(["停止", "project-load"])("再送前の読込み中の %s", async (met
     pending.promise.then(() => project),
   );
   await advance();
-  expect(runtime.coordinator.current()?.transportStarted).toBe(false);
+  expect(
+    runtime.coordinator.current(state().activeSessionId)?.transportStarted,
+  ).toBe(false);
   if (method === "停止") await stop();
   else
     await act(async () => {

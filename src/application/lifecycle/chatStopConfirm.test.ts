@@ -27,6 +27,41 @@ describe("confirmStopActiveTurn", () => {
     expect(stop).toHaveBeenCalledExactlyOnceWith(cause);
   });
 
+  it.each(["close", "switch"] as const)(
+    "%s は裏の回があれば確認も停止もしない",
+    async (kind) => {
+      const stop = vi.fn();
+      registerActiveTurnStopper({
+        isActive: () => true,
+        scope: () => ({ sessionId: "a", generation: 2, hasOtherTurn: true }),
+        stop,
+      });
+      const decision = confirmStopActiveTurn(kind);
+      expect(useChatStopConfirmStore.getState().request).toBeNull();
+      expect(await decision).toBe(false);
+      expect(stop).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { sessionId: "a", generation: 1, hasOtherTurn: true },
+    { sessionId: "b", generation: 1, hasOtherTurn: false },
+    { sessionId: "a", generation: 2, hasOtherTurn: false },
+  ])("確認中に対象が変われば承諾を使わない: %j", async (next) => {
+    const stop = vi.fn();
+    let scope = { sessionId: "a", generation: 1, hasOtherTurn: false };
+    registerActiveTurnStopper({
+      isActive: () => true,
+      scope: () => scope,
+      stop,
+    });
+    const decision = confirmStopActiveTurn("switch", "project_switch");
+    scope = next;
+    useChatStopConfirmStore.getState().request?.answer(true);
+    expect(await decision).toBe(false);
+    expect(stop).not.toHaveBeenCalled();
+  });
+
   it("does not stop after a declined switch", async () => {
     const stop = vi.fn();
     registerActiveTurnStopper({ isActive: () => true, stop });

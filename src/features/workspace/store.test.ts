@@ -545,6 +545,22 @@ describe("useWorkspaceStore", () => {
       expect(isQuiescenceLeaseActive()).toBe(false);
     });
 
+    it("切替確認の直後に別の回が始まったら静止を始めない", async () => {
+      let generation = 1;
+      const cancelPendingRetry = vi.fn();
+      registerActiveTurnStopper({
+        isActive: () => true,
+        scope: () => ({ sessionId: "a", generation, hasOtherTurn: false }),
+        cancelPendingRetry,
+        stop: vi.fn(),
+      });
+      const opening = useWorkspaceStore.getState().openWorkspace("replacement");
+      useChatStopConfirmStore.getState().request?.answer(true);
+      generation++;
+      await expect(opening).resolves.toBe("blocked");
+      expect(cancelPendingRetry).not.toHaveBeenCalled();
+    });
+
     it("stops the active turn before acquiring the lease and opening the Workspace", async () => {
       const order: string[] = [];
       let active = true;

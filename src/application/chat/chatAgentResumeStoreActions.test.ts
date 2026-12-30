@@ -423,7 +423,10 @@ async function setup() {
     createChatUserQuestionStoreActions({
       get: chat.getState,
       runtime: question,
-      abortTurn: () => runtime.coordinator.abort(),
+      abortTurn: (sessionId) => {
+        const turn = runtime.coordinator.current(sessionId);
+        if (turn) runtime.coordinator.abort(turn);
+      },
     }),
   );
   const prepareChatTurn = vi.fn(() => null);
@@ -660,6 +663,51 @@ it("ACK の成功まで文脈も送信も待ち、選択中の関係の道を添
   expect(notificationOrder("finalized")).toBeGreaterThan(
     mocks.add.mock.invocationCallOrder[1],
   );
+});
+
+it("再開の受領時は枠を解放せず、別会話の送信も終端まで受け付けない", async () => {
+  const { resume, runtime, chat, actions, prepareChatTurn } = await setup();
+  const ack = deferred<{ status: string }>();
+  const base = notify;
+  notify = (request) =>
+    request.event === "resume_ack" ? ack.promise : base(request);
+  const release = vi.spyOn(runtime.coordinator, "release");
+  const send = deferred<typeof reply>();
+  mocks.send.mockReturnValueOnce(send.promise);
+  const task = resume!();
+  await vi.waitFor(() => expect(events()).toEqual(["resume_ack"]));
+  chat.setState({ activeSessionId: "other", isStreaming: false, messages: [] });
+  ack.resolve({ status: "recorded" });
+  await vi.waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+  try {
+    expect(release).not.toHaveBeenCalled();
+    expect(runtime.coordinator.current("session")?.assistantMessageId).toBe(
+      assistant.id,
+    );
+    interrupted = false;
+    await actions.sendMessage("別の会話の依頼");
+    expect(prepareChatTurn).not.toHaveBeenCalled();
+  } finally {
+    send.resolve(reply);
+    await task;
+  }
+  expect(release).toHaveBeenCalledOnce();
+  expect(events()).toEqual(["resume_ack", "finalizing", "finalized"]);
+  expect(chat.getState().messages).toEqual([]);
+  expect(storedReply()).toMatchObject({
+    sessionId: "session",
+    content: "続き",
+  });
+});
+
+it("受領後に再開の枠を差し替えられなければ送信せず一度だけ閉じる", async () => {
+  const { resume, runtime, chat } = await setup();
+  vi.spyOn(runtime.coordinator, "replace").mockReturnValueOnce(false);
+  await resume!();
+  expect(mocks.send).not.toHaveBeenCalled();
+  expect(events()).toEqual(["resume_ack", "closed"]);
+  expect(runtime.coordinator.current("session")).toBeNull();
+  expect(chat.getState().isStreaming).toBe(false);
 });
 
 it.each(["claim", "ACK"])(
@@ -1382,7 +1430,8 @@ it.each([
       chat.setState({ activeSessionId: "other", messages: [] });
     if (when === "描画後") frame!();
     if (when === "窓の終了") actions.stopGeneration("window_close");
-    else if (when === "失敗") runtime.coordinator.abort();
+    else if (when === "失敗")
+      runtime.coordinator.abort(runtime.coordinator.current("session")!);
     else actions.stopGeneration("author_stop", "author_button");
     atStop = screen();
     if (when === "作者停止後に切替")
@@ -1399,7 +1448,17 @@ it.each([
         ? "途中"
         : "",
   );
-  if (byAuthor || when === "作者停止後に切替" || when === "別会話で停止") {
+  if (when === "別会話で停止") {
+    expect(screen()).toBeUndefined();
+    expect(storedReply()).toMatchObject({
+      sessionId: "session",
+      content: "途中\n\n続き",
+    });
+    expect(events()).toEqual(["resume_ack", "finalizing", "finalized"]);
+    expect(notificationRequests()[1]).not.toMatchObject({
+      word: "author_stop",
+    });
+  } else if (byAuthor || when === "作者停止後に切替") {
     expect(screen()).toBe(byAuthor ? "途中" : undefined);
     expect(storedReply()).toMatchObject({
       sessionId: "session",
@@ -3081,6 +3140,47 @@ const otherContextSettings = {
   mapBoardId: "other-map",
 };
 
+it("再開の送信直前の確認中に会話を移ったら、画面操作の道具を提示せず実行もしない", async () => {
+  const { resume, chat } = await setup();
+  const context = await import("./chatAgentResumeContext");
+  const prepare = context.prepareResumeContext;
+  const spy = vi
+    .spyOn(context, "prepareResumeContext")
+    .mockImplementationOnce(async (...args) => {
+      const result = await prepare(...args);
+      return {
+        ...result,
+        confirm: async () => {
+          const allow = await result.confirm();
+          chat.setState({
+            activeSessionId: "other",
+            isStreaming: false,
+            messages: [],
+          });
+          return allow;
+        },
+      };
+    });
+  const tools = ["get_scene", "run_app_command", "apply_layout_preset"].map(
+    (name) => ({
+      name,
+      description: name,
+      inputSchema: { type: "object" as const, properties: {}, required: [] },
+    }),
+  );
+  chat.setState({ sessionAgentToolsSnapshot: tools });
+  resumeTools(["run_app_command", "apply_layout_preset"]);
+  try {
+    await resume!();
+  } finally {
+    spy.mockRestore();
+  }
+  expect(mocks.send.mock.calls[0]?.[1]).toEqual([tools[0]]);
+  expect(mocks.tool).not.toHaveBeenCalled();
+  expect(storedReply().content).toBe("続き");
+  expect(chat.getState().messages).toEqual([]);
+});
+
 it("再開後に別会話へ移っても開始時の除外と本文設定で送る", async () => {
   const { resume, chat } = await setup();
   chat.setState({
@@ -3158,9 +3258,10 @@ it("再開の質問待ちに別会話へ移って戻る前後で外した項目�
   const { chat, runtime, answer } = await waitForAnswer();
   const { createChatSessionStoreActions } =
     await import("./chatSessionStoreActions");
+  const { projectTurnSelection } = await import("./chatTurnView");
   const { selectSession } = createChatSessionStoreActions({
     get: chat.getState,
-    set: chat.setState,
+    set: projectTurnSelection(chat.setState, runtime.coordinator.current),
     repository: {
       ...(await import("@/features/chat/chatApi")),
       addSystemMessage: vi.fn(),
@@ -3243,10 +3344,7 @@ it.each(["session", "other"])(
     await task;
     expect(mocks.prepare.mock.calls[1]![0]).toMatchObject({
       inputPinnedEntryIds: ["pin"],
-      excludedAutoEntryIds:
-        activeSessionId === "other"
-          ? ["before", "both", "now", "other-exclusion"]
-          : ["before", "both", "now"],
+      excludedAutoEntryIds: ["before", "both", "now"],
       sessionStableCodexIds: ["stable"],
       sessionStableContextInitialized: true,
       includeBodies: false,
@@ -3283,7 +3381,7 @@ it("作品の会話で場面を移っても再開した質問に答えて保存�
 
 it("再開中は表示を切り替えても質問が残り、元の会話の回答で続く", async () => {
   const { chat, runtime, task } = await waitForAnswer();
-  const turn = runtime.coordinator.current()!;
+  const turn = runtime.coordinator.current("session")!;
   expect(chat.getState().isStreaming).toBe(true);
   chat.setState({
     activeSessionId: "other",
@@ -3322,7 +3420,7 @@ it.each(["session", "other"])(
   "再開中に権限を失うと回答待ちを解決して回を止める（表示: %s）",
   async (activeSessionId) => {
     const { chat, runtime, task } = await waitForAnswer();
-    const turn = runtime.coordinator.current();
+    const turn = runtime.coordinator.current("session");
     chat.setState({ activeSessionId });
     expect(turn?.aborted).toBe(false);
     mocks.restricted = true;
@@ -3332,7 +3430,7 @@ it.each(["session", "other"])(
     expect(turn?.aborted).toBe(true);
     expect(chat.getState().pendingUserQuestionBySession.size).toBe(0);
     await task;
-    expect(runtime.coordinator.current()).toBeNull();
+    expect(runtime.coordinator.current("session")).toBeNull();
     expect(mocks.send).not.toHaveBeenCalled();
     expect(events()).toEqual(["resume_ack", "closed"]);
   },

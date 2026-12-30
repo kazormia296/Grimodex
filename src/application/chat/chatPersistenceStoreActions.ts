@@ -209,7 +209,11 @@ export function createChatPersistenceStoreActions(
     },
 
     deleteMessage: async (messageId, edit) => {
-      if ((!edit && get().isStreaming) || blockForPendingCompletedTurn())
+      if (
+        (!edit &&
+          (get().isStreaming || get().pendingUserQuestionBySession.size > 0)) ||
+        blockForPendingCompletedTurn()
+      )
         return;
       let { activeSessionId, messages } = get();
       const index = messages.findIndex((message) => message.id === messageId);
@@ -347,7 +351,11 @@ export function createChatPersistenceStoreActions(
     },
 
     editUserMessage: (messageId) => {
-      if (get().isStreaming || blockForPendingCompletedTurn())
+      if (
+        get().isStreaming ||
+        get().pendingUserQuestionBySession.size > 0 ||
+        blockForPendingCompletedTurn()
+      )
         return { content: "" };
       const { activeSessionId, messages } = get();
       const index = messages.findIndex((message) => message.id === messageId);

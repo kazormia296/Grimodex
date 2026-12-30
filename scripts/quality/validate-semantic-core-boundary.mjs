@@ -89,7 +89,8 @@ const REPO_ROOT = path.resolve(
 // v59 は Native 専用のゴミ箱の紐づけの控え・復元の対応・保留の表を追加する。公開経路は増えない。
 // v60 は Native 専用のプロットの予定表を追加する。公開経路は増えない。
 // v61 は結びの種類（scene_events.kind）の列を足す。種類を変える画面専用の命令を 1 つ増やすが、AI・MCP の経路は増えない。
-export const EXPECTED_SCHEMA_VERSION = 61;
+// v62 は関係に分類と付けた主体を追加する。
+export const EXPECTED_SCHEMA_VERSION = 62;
 
 // The manifest may add narrower roots as the architecture evolves, but it
 // may not remove the roots that currently contain semantic interpreters,

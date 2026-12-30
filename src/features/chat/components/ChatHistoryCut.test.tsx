@@ -28,6 +28,7 @@ import { useWorkspaceStore } from "@/features/workspace/store";
 import { useTreeStore } from "@/features/tree/treeStore";
 import i18next from "@/lib/i18n";
 import { useChatStore } from "../chatStore";
+import { createChatTurnRuntime } from "@/application/chat/chatTurnRuntime";
 import { useChatMessageActions } from "../useChatMessageActions";
 import { configureCloudRoute } from "../editCaptureRoute.testSupport";
 import { resetNonSceneEditClosureForTest } from "../chatEgressClosure";
@@ -177,12 +178,7 @@ beforeAll(() => {
     get: useChatStore.getState,
     set: useChatStore.setState,
     subscribe: useChatStore.subscribe,
-    turnRuntime: {
-      coordinator: { current: () => null },
-      hasPendingTurns: () => false,
-      hasPendingCompletedTurnPersistence: () => false,
-      trackTurn: <T,>(promise: Promise<T>) => promise,
-    } as Parameters<typeof observeInterruptedRuns>[0]["turnRuntime"],
+    turnRuntime: createChatTurnRuntime(),
   });
 });
 

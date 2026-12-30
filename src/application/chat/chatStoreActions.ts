@@ -15,6 +15,7 @@ export {
 } from "./chatComposerAuthority";
 export { createChatSessionStoreActions } from "./chatSessionStoreActions";
 export { createChatTurnRuntime } from "./chatTurnRuntime";
+export { projectTurnSelection } from "./chatTurnView";
 export { createChatTurnPreflight } from "./chatTurnPreflight";
 export { createConfiguredChatTurnStoreActions } from "./chatTurnStoreComposition";
 export {

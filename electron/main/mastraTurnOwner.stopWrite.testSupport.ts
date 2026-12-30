@@ -119,7 +119,20 @@ export function fixture(
   const backend = {
     aiAuditAppendBatch: async () => "{}",
     getAiSettings: async () => '{"provider":"anthropic"}',
-    dbExecute: async () => policyRow(true),
+    // 承認の前の読みは、参照先（親・直前の場面）が木に実在することを要する。
+    dbExecute: async (sql: string, params?: unknown[]) => {
+      if (/FROM tree_nodes/.test(sql)) {
+        return JSON.stringify({
+          __grimodexDbResultKind: "read",
+          rows: (params ?? [])
+            .filter(
+              (id): id is string => typeof id === "string" && id !== projectId,
+            )
+            .map((id) => ({ id, version: 1, title: id, parent_id: null })),
+        });
+      }
+      return policyRow(true);
+    },
     sendAgentMessage: async () => {
       const call = calls[sends++];
       return JSON.stringify(
@@ -188,6 +201,7 @@ export function fixture(
       projectId,
       projectLoaded: true,
       chatSessionId: "chat",
+      sessionVisible: true,
       writerSessionId: "writer",
       currentSceneId: "scene",
       chatMessageId: "message",
