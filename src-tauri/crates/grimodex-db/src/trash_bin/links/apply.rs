@@ -874,6 +874,8 @@ impl Owner<'_> {
                                 "semanticKey": semantic,
                                 "version": version,
                                 "depthHint": row["depth_hint"],
+                                "category": row["category"],
+                                "categorySource": row["category_source"],
                                 "sourceMapEdgeId": row["source_map_edge_id"],
                                 "createdAt": created,
                                 "updatedAt": updated,
