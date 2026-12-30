@@ -12541,6 +12541,19 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       { origin: "ai-apply" },
     ])
       expect((await invoke(patch)).ok).toBe(false);
+    const aiResult = await invoke({
+      ...bindCanonicalAuthorityContext(
+        { ...payload, origin: "ai-apply" },
+        "interactive-agent-command",
+      ),
+      caller: "manual-wrapper",
+    });
+    expect(aiResult).toMatchObject({
+      ok: false,
+      error: expect.stringContaining(
+        "interactive-agent-command is not allowed",
+      ),
+    });
     expect(calls).toHaveLength(0);
     for (const kind of ["draw", "touch", "unclassified"]) {
       expect((await invoke({ kind })).ok).toBe(true);
