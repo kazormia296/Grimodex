@@ -12,6 +12,13 @@ const FEATURE_TRANSLATIONS: ReadonlyArray<{
   install: () => Promise<void>;
 }> = [
   {
+    file: "features/chronicle/chronicleAuthorOrderTranslations.ts",
+    install: async () =>
+      (
+        await import("@/features/chronicle/chronicleAuthorOrderTranslations")
+      ).ensureChronicleAuthorOrderTranslations(),
+  },
+  {
     file: "features/chronicle/chronicleChangeTranslations.ts",
     install: async () =>
       (
@@ -158,6 +165,12 @@ const FEATURE_TRANSLATIONS: ReadonlyArray<{
     file: "features/chat/figure/chatFigureTranslations.ts",
     install: async () => {
       await import("@/features/chat/figure/chatFigureTranslations");
+    },
+  },
+  {
+    file: "features/chat/page/chatPageTranslations.ts",
+    install: async () => {
+      await import("@/features/chat/page/chatPageTranslations");
     },
   },
   {

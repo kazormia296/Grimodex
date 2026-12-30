@@ -320,6 +320,7 @@ export const SESSION_PLAN_PROPOSAL_TOOL_NAMES: ReadonlySet<string> = new Set([
   "propose_scene_body",
   "propose_setting_change",
   "show_figure",
+  "show_page",
 ]);
 
 /**

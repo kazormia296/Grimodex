@@ -45,7 +45,7 @@
     },
     {
       "path": "pnpm-lock.yaml",
-      "sha256": "8434c290bf87322eeb61f5758a6db39f9e94d1ee693de196452fb62825fd26b8"
+      "sha256": "6dbdbf9f8db1e0fc7f3e916fd27310b7f2519e7781c1baf7b6821af693ab7bd4"
     },
     {
       "path": "src-tauri/Cargo.toml",

@@ -46,7 +46,7 @@ const golden = {
     "set_event_participants",
     "add_event_relation",
   ],
-  stage: ["propose_scene_body", "show_figure"],
+  stage: ["propose_scene_body", "show_figure", "show_page"],
   destructive: ["delete_event", "remove_event_relation"],
   ui: ["run_app_command", "apply_layout_preset", "propose_setting_change"],
   plan: ["update_session_plan"],
@@ -59,17 +59,18 @@ describe("agent tool manifest safety metadata", () => {
     );
   });
 
-  it("keeps the 46 tool classifications and approval modes at the reviewed golden", () => {
-    expect(AGENT_TOOL_MANIFEST).toHaveLength(46);
-    expect(AGENT_TOOL_MANIFEST).toContainEqual({
-      name: "show_figure",
-      capability: "write",
-      effect: "stage",
-      approvalMode: "none",
-      requiredPolicy: "chat",
-      allowedChannels: ["agent", "native"],
-      requiresUserConfirmation: false,
-    });
+  it("keeps the 47 tool classifications and approval modes at the reviewed golden", () => {
+    expect(AGENT_TOOL_MANIFEST).toHaveLength(47);
+    for (const name of ["show_figure", "show_page"])
+      expect(AGENT_TOOL_MANIFEST).toContainEqual({
+        name,
+        capability: "write",
+        effect: "stage",
+        approvalMode: "none",
+        requiredPolicy: "chat",
+        allowedChannels: ["agent", "native"],
+        requiresUserConfirmation: false,
+      });
     for (const [effect, names] of Object.entries(golden)) {
       expect(
         AGENT_TOOL_MANIFEST.filter((tool) => tool.effect === effect)

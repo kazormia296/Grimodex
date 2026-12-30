@@ -12,7 +12,12 @@ import { resolveChatTurnRoutePolicy } from "./chatTurnRouting";
 import { resolveAgentPrivacyPlan } from "@/features/chat/agent/agentPrivacy";
 import type { ResolvedChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
 
-const flags = vi.hoisted(() => ({ figures: false }));
+const flags = vi.hoisted(() => ({ figures: false, pages: false }));
+vi.mock("@/../electron/shared/chatPageAvailability", () => ({
+  get CHAT_PAGES_OPEN() {
+    return flags.pages;
+  },
+}));
 vi.mock("@/../electron/shared/chatFigureAvailability", () => ({
   get CHAT_FIGURES_OPEN() {
     return flags.figures;
@@ -185,6 +190,7 @@ describe("図の履歴の控え（chatTurnPreflight）", () => {
     "Hermes",
   ])("%s：今回の経路と会話で図が使えるときだけ控える", async (kind) => {
     flags.figures = kind !== "旗を閉じる";
+    flags.pages = flags.figures;
     const route = {
       ...(kind === "Hermes" ? HERMES_ROUTE : NATIVE_ROUTE),
       provider: "openai" as const,
@@ -206,11 +212,12 @@ describe("図の履歴の控え（chatTurnPreflight）", () => {
       description: "図",
       inputSchema: { type: "object" as const, properties: {}, required: [] },
     };
-    ports.runtime.snapshotAgentTools = () => [tool];
+    const tools = [tool, { ...tool, name: "show_page" }];
+    ports.runtime.snapshotAgentTools = () => tools;
     Object.assign(ports.get(), {
       agentMode: kind !== "Agentなし",
       activeSessionId: kind === "新規会話" ? null : reply.sessionId,
-      sessionAgentToolsSnapshot: kind === "道具なし" ? [] : [tool],
+      sessionAgentToolsSnapshot: kind === "道具なし" ? [] : tools,
       messages: [
         reply,
         { ...reply, id: "other", sessionId: "other" },
@@ -225,8 +232,16 @@ describe("図の履歴の控え（chatTurnPreflight）", () => {
     try {
       const result = await createChatTurnPreflight(ports)({
         content: "続けて",
+        options: {
+          pageRevision: (message) => (message === reply ? 0 : undefined),
+        },
       });
       const snapshot = result?.preparationSnapshot?.value;
+      expect(
+        Boolean(
+          (snapshot as { showPageAvailable?: boolean })?.showPageAvailable,
+        ),
+      ).toBe(kind === "対象" || kind === "新規会話");
       expect(snapshot).toBeDefined();
       if (kind === "対象" || kind === "新規会話")
         expect(snapshot).toHaveProperty("showFigureAvailable", true);
@@ -235,11 +250,13 @@ describe("図の履歴の控え（chatTurnPreflight）", () => {
         expect(snapshot).toHaveProperty("figureHistory", {
           sessionId: reply.sessionId,
           metadata: [reply.metadata],
+          revise: { row: 0, index: 0 },
         });
       } else expect(snapshot).not.toHaveProperty("figureHistory");
     } finally {
       restore();
       flags.figures = false;
+      flags.pages = false;
     }
   });
 });
