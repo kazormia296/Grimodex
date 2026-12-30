@@ -6594,7 +6594,13 @@ fn graph_with_pin_overflow_is_unavailable_without_partial_graph() -> Result<()> 
     );
     assert!(reader.connection.as_ref().unwrap().is_autocommit());
 
-    let mut worker = fixture.worker_reader()?;
+    // Copy-supplied Scope rows no longer count toward the shared 2,048 remainder
+    // (DR-CQA-10・11 at 802), so this pin-overflow expectation is pinned to the
+    // no-copy path; the copy boundary is in registered_reads.rs.
+    let mut worker = crate::narrative_extraction::project_scope_authority::registered_scope::with_copy_fault(
+        "arena",
+        || fixture.worker_reader(),
+    )?;
     let response = worker.query_for_worker_with_maintenance_deadline(
         &graph_request("nir1-alice"),
         Duration::from_secs(2),
