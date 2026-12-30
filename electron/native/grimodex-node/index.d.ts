@@ -62,6 +62,14 @@ export declare class Backend {
   agentRunOpenApproval(payload: any): Promise<string>
   agentRunDecideApproval(payload: any): Promise<string>
   agentRunInvalidateApproval(payload: any): Promise<string>
+  /** Mastra の回を実行中のまま、承認待ちを開く。 */
+  agentRunOpenDetachedApproval(payload: { runId: string; expectedVersion: number; interactionId: string; executionId: string; toolCallId: string; toolName: string; argsDigest: string; request: string; targetBasis?: ReadonlyArray<{ sourceKind: string; sourceId: string } & ({ version: string } | { contentHash: string })> | null }): Promise<string>
+  /** 切り出した承認待ちに作者の判断を記録する。 */
+  agentRunDecideDetachedApproval(payload: { runId: string; runVersion: number; interactionId: string; interactionVersion: number; executionId: string; toolCallId: string; decision: 'approved' | 'rejected' }): Promise<string>
+  /** 対象が変わったため、切り出した承認待ちを無効にする。 */
+  agentRunInvalidateDetachedApproval(payload: { runId: string; runVersion: number; interactionId: string; interactionVersion: number; executionId: string; toolCallId: string }): Promise<string>
+  /** 回を中断せず、切り出した承認待ちだけを期限切れにする。 */
+  agentRunExpireDetachedApproval(payload: { runId: string; runVersion: number; interactionId: string; interactionVersion: number; executionId: string; toolCallId: string }): Promise<string>
   agentRunGetPendingApproval(payload: any): Promise<string>
   agentRunRecover(payload: any): Promise<string>
   agentRunRecoverFinalizing(payload: any): Promise<string>
