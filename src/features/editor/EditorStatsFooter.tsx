@@ -15,6 +15,7 @@ import { useCurrentProject } from "@/features/project/projectStore";
 import { useSettingNumber } from "@/features/settings/useSettingControl";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { getDocText } from "@/features/editor/RubyNode";
+import { countSceneBodyCharsForDisplay } from "@/features/editor/charCountForBody";
 import { markStart, markEnd } from "@/lib/perfLog";
 import { CSS_DURATIONS } from "@/lib/animation";
 import { cn } from "@/lib/utils";
@@ -89,7 +90,7 @@ export function EditorStatsFooter({
 
   const recompute = useCallback((e: Editor) => {
     const text = getDocText(e.state.doc);
-    const count = text.length;
+    const count = countSceneBodyCharsForDisplay(e.state.doc);
     setCharCount(count);
     setWordCount(countWords(text, langRef.current));
     const bc = countBeats(e.state.doc);

@@ -1,4 +1,5 @@
 import type { Node as PMNode } from "@tiptap/pm/model";
+import { sceneBeatRanges } from "@/features/attribution/sceneBeatRanges";
 
 interface PmJsonNode {
   type?: string;
@@ -36,6 +37,17 @@ export function countSceneBodyCharsFromJson(json: string | PmJsonNode): number {
  * generatedProseBlock 内のテキスト（生成 prose）は含める。
  * 設計書: Beat はプロンプトであって本文ではない（§「本文文字数カウント」）。
  */
+export function countSceneBodyCharsForDisplay(doc: PMNode): number {
+  const beatRanges = sceneBeatRanges(JSON.stringify(doc.toJSON()));
+  let count = 0;
+  doc.descendants((node, pos) => {
+    if (!node.isText) return;
+    if (beatRanges.some(([from, to]) => pos >= from && pos < to)) return;
+    count += node.text?.length ?? 0;
+  });
+  return count;
+}
+
 export function countSceneBodyChars(doc: PMNode): number {
   let count = 0;
   doc.descendants((node, _pos, parent) => {

@@ -118,6 +118,7 @@ import { useWorkspaceStore } from "@/features/workspace/store";
 import { buildEditorContentStyle } from "@/features/editor/editorLayout";
 import { useAttributionStore } from "@/features/attribution/attributionStore";
 import { getDocText } from "@/features/editor/RubyNode";
+import { countSceneBodyCharsForDisplay } from "@/features/editor/charCountForBody";
 import {
   countUnitLabelKey,
   countWords,
@@ -731,7 +732,7 @@ function MountedSceneBlock({
         // 全文 walk する (EditorPane.onUpdate と同じ制限 — 一度本文を観測
         // したらこの分岐は恒久 skip)。
         if (wasEmptyRef.current) {
-          const count = getDocText(e.state.doc).length;
+          const count = countSceneBodyCharsForDisplay(e.state.doc);
           if (count > 0) {
             wasEmptyRef.current = false;
             if (shouldAutoDraftTransition(count, true, nodeStatusRef.current)) {
@@ -753,7 +754,7 @@ function MountedSceneBlock({
         statTimerRef.current = window.setTimeout(() => {
           statTimerRef.current = null;
           if (e.isDestroyed) return;
-          const count = getDocText(e.state.doc).length;
+          const count = countSceneBodyCharsForDisplay(e.state.doc);
           setCharCount(count);
           useTreeStore.getState().setCharCount(sceneId, count);
         }, 200);
@@ -856,7 +857,7 @@ function MountedSceneBlock({
           commit: (baseline) => {
             sceneVersionRef.current = baseline.version;
             sceneBodyBaselineRef.current = baseline;
-            const count = getDocText(editor.state.doc).length;
+            const count = countSceneBodyCharsForDisplay(editor.state.doc);
             setCharCount(count);
             useTreeStore.getState().setCharCount(sceneId, count);
           },
@@ -1041,7 +1042,7 @@ function MountedSceneBlock({
         } finally {
           finishExternalUpdate();
         }
-        const count = getDocText(currentEditor.state.doc).length;
+        const count = countSceneBodyCharsForDisplay(currentEditor.state.doc);
         setCharCount(count);
         useTreeStore.getState().setCharCount(sceneId, count);
       }
@@ -1150,7 +1151,7 @@ function MountedSceneBlock({
         } finally {
           finishExternalUpdate();
         }
-        const count = getDocText(editor.state.doc).length;
+        const count = countSceneBodyCharsForDisplay(editor.state.doc);
         setCharCount(count);
         useTreeStore.getState().setCharCount(sceneId, count);
       },
@@ -1383,8 +1384,7 @@ function MountedSceneBlock({
         finishExternalUpdate();
       }
 
-      const text = getDocText(editor!.state.doc);
-      const count = text.length;
+      const count = countSceneBodyCharsForDisplay(editor!.state.doc);
       setCharCount(count);
       setIsLoading(false);
       wasEmptyRef.current = count === 0;

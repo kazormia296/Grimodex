@@ -76,6 +76,7 @@ import {
 } from "./document/loadFailure";
 import { previousSceneSave } from "./document/previousSceneSave";
 import { getDocText } from "@/features/editor/RubyNode";
+import { countSceneBodyCharsForDisplay } from "@/features/editor/charCountForBody";
 import { useForeshadowNavStore } from "@/features/foreshadow/foreshadowNavStore";
 import { useSemanticNavStore } from "@/features/semantic-search/semanticNavStore";
 import { findChunkInDoc } from "@/features/semantic-search/findChunkInDoc";
@@ -829,7 +830,7 @@ export function useEditorPaneDocumentLoad({
 
           // 表示用の count 系は EditorStatsFooter が isLoading の false 遷移で
           // 再計算・tree 同期する。ここでは auto-draft 判定用の空判定だけ行う。
-          const count = getDocText(editor!.state.doc).length;
+          const count = countSceneBodyCharsForDisplay(editor!.state.doc);
           setIsDirtyRef.current(!!loadedBinding.restoredFrom);
           if (loadedBinding.restoredFrom) {
             useEditorSessionStore

@@ -5,7 +5,10 @@ import StarterKit from "@tiptap/starter-kit";
 import { SceneBeatNode } from "./SceneBeatNode";
 import { GeneratedProseBlockNode } from "./GeneratedProseBlockNode";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
-import { countSceneBodyChars } from "./charCountForBody";
+import {
+  countSceneBodyChars,
+  countSceneBodyCharsForDisplay,
+} from "./charCountForBody";
 
 function createEditor(content = "") {
   return new Editor({
@@ -18,6 +21,37 @@ function createEditor(content = "") {
     content,
   });
 }
+
+describe("countSceneBodyCharsForDisplay", () => {
+  it("sceneBeat を除いた表示文字数を返し、段落境界は数えない", () => {
+    const editor = createEditor();
+    editor.commands.insertContent([
+      { type: "paragraph", content: [{ type: "text", text: "本文" }] },
+      {
+        type: "sceneBeat",
+        attrs: { id: "b1", beatType: "free", pov: null, collapsed: false },
+        content: [{ type: "text", text: "枠の文" }],
+      },
+      { type: "paragraph", content: [{ type: "text", text: "後文" }] },
+    ]);
+    expect(countSceneBodyCharsForDisplay(editor.state.doc)).toBe(4);
+    expect(countSceneBodyCharsForDisplay(editor.state.doc)).toBe(
+      countSceneBodyChars(editor.state.doc),
+    );
+    editor.destroy();
+  });
+
+  it("枠だけの場面は0文字", () => {
+    const editor = createEditor();
+    editor.commands.insertContent({
+      type: "sceneBeat",
+      attrs: { id: "b1", beatType: "free", pov: null, collapsed: false },
+      content: [{ type: "text", text: "枠の文" }],
+    });
+    expect(countSceneBodyCharsForDisplay(editor.state.doc)).toBe(0);
+    editor.destroy();
+  });
+});
 
 describe("countSceneBodyChars", () => {
   it("通常段落のテキストを集計する", () => {

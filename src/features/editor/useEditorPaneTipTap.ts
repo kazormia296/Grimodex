@@ -35,7 +35,7 @@ import {
 } from "@/features/editor/sceneContentStore";
 import { createSenderVersionReader } from "@/features/editor/document/liveMirrorVersion";
 import { shouldAutoDraftTransition } from "@/features/editor/autoStatusTransition";
-import { getDocText } from "@/features/editor/RubyNode";
+import { countSceneBodyCharsForDisplay } from "@/features/editor/charCountForBody";
 import { debugLog } from "@/lib/debugLog";
 import { summarizeTransactionSteps } from "@/features/editor/transactionLogSummary";
 import { markStart, markEnd } from "@/lib/perfLog";
@@ -357,7 +357,7 @@ export function useEditorPaneTipTap({
           // Only walk the doc text while wasEmptyRef is still true — once we've
           // seen any content, this branch is skipped permanently.
           if (!isEntryMode && wasEmptyRef.current) {
-            const count = getDocText(e.state.doc).length;
+            const count = countSceneBodyCharsForDisplay(e.state.doc);
             if (count > 0) {
               wasEmptyRef.current = false;
               const nodeStatus = useTreeStore
