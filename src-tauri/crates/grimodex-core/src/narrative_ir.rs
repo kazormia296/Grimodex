@@ -1855,6 +1855,26 @@ pub fn validate_chronicle_scene_event_proposal_payload(
     Ok(())
 }
 
+/// AI の出力など、外から来た候補の版の入力を検査する。
+///
+/// 結び（`codexLinks`）はアプリの照合だけが作る。外からの入力では、この鍵を
+/// 形の検査より前に拒む。保存済みの版を読む経路は、受け入れる
+/// [`validate_chronicle_scene_event_proposal_payload`] を使う。
+pub fn validate_chronicle_scene_event_proposal_payload_for_input(
+    value: &Value,
+) -> Result<(), NarrativeIrValidationError> {
+    if value
+        .as_object()
+        .is_some_and(|object| object.contains_key("codexLinks"))
+    {
+        return Err(validation_error(
+            "invalid-proposal-payload",
+            "proposalPayload.codexLinks",
+        ));
+    }
+    validate_chronicle_scene_event_proposal_payload(value)
+}
+
 fn validate_chronicle_codex_links(
     links: &Value,
     metadata: &Map<String, Value>,

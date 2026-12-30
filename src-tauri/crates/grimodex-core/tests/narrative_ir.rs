@@ -950,3 +950,17 @@ fn codex_links_reject_unknown_surface_duplicate_id_and_mismatched_date() {
     let empty = proposal_with_codex_links(json!({}));
     assert!(validate_chronicle_scene_event_proposal_payload(&empty).is_err());
 }
+
+#[test]
+fn input_validation_rejects_codex_links_while_stored_read_accepts_them() {
+    use grimodex_core::narrative_ir::validate_chronicle_scene_event_proposal_payload_for_input;
+    let proposal = proposal_with_codex_links(json!({
+        "participants": [{"surface": "太郎", "codexId": "codex:taro"}],
+    }));
+    assert!(validate_chronicle_scene_event_proposal_payload(&proposal).is_ok());
+    assert!(validate_chronicle_scene_event_proposal_payload_for_input(&proposal).is_err());
+    let plain = proposal_with_codex_links(json!(null));
+    let mut plain = plain;
+    plain.as_object_mut().expect("object").remove("codexLinks");
+    assert!(validate_chronicle_scene_event_proposal_payload_for_input(&plain).is_ok());
+}
