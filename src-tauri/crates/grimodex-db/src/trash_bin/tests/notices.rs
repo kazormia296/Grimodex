@@ -232,6 +232,31 @@ fn 種類の無い古い控えの結びは未分類で戻す() -> anyhow::Result
 }
 
 #[test]
+fn 知らない種類の結びは戻さず読めない件数として知らせる() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SCENE)?;
+    run(&db, SCENE_EVENTS_SETUP)?;
+    let result = deleted_and_restored_edit(
+        &db,
+        "scene",
+        "s",
+        "DELETE FROM tree_nodes WHERE id='s'",
+        false,
+        Some("UPDATE trash_link_snapshots
+                SET rows_json=json_set(rows_json,'$.rows.sceneEvent[0].kind','x')"),
+    )?;
+    assert_eq!(
+        serde_json::to_value(&result)?["skippedLinks"],
+        json!([{"kind":"sceneEvent","reason":"unreadable","count":1}])
+    );
+    assert_eq!(
+        event_kinds(&db)?,
+        expected_kinds(&[("e2", "touch"), ("e3", "unclassified")])
+    );
+    Ok(())
+}
+
+#[test]
 fn 出来事の無い結びは戻さず件数だけ知らせ残りは種類を保つ() -> anyhow::Result<()> {
     let db = test_db();
     run(&db, SCENE)?;
