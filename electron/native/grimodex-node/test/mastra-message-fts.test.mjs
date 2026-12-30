@@ -82,10 +82,24 @@ for (const [language, original, revised] of [
       { type: "text", text: revised },
       { type: "data-fts-proof", data: { included: true } },
     ];
+    const key = { runId: "fts-run", turnId: "fts-turn" };
+    await backend.agentRunStart({
+      ...key,
+      projectId,
+      chatSessionId: sessionId,
+      route: "mastra",
+      mastraMemoryTurn: true,
+      originUserMessageId: "fts-user",
+      originAssistantMessageId: messageId,
+      modelProviderId: "fixture",
+      modelId: "fixture",
+      endpointHash: "fixture",
+    });
     const save = async (content) =>
       JSON.parse(
         await backend.memoryMessageWrite({
           operation: "save",
+          ...key,
           messages: [
             {
               id: messageId,

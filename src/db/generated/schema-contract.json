@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 60,
+  "schemaVersion": 61,
   "tables": {
     "ab_comparison_runs": {
       "kind": "table",
@@ -15359,6 +15359,13 @@
           "default": "''",
           "primaryKey": 0
         },
+        "kind": {
+          "ordinal": 3,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": "'unclassified'",
+          "primaryKey": 0
+        },
         "scene_id": {
           "ordinal": 0,
           "declaredType": "TEXT",
@@ -15390,7 +15397,7 @@
         }
       ],
       "uniqueConstraints": [],
-      "createSql": "CREATE TABLE scene_events ( scene_id TEXT NOT NULL REFERENCES tree_nodes(id) ON DELETE CASCADE, event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE, incarnation_token TEXT NOT NULL DEFAULT '', PRIMARY KEY (scene_id, event_id) )"
+      "createSql": "CREATE TABLE scene_events ( scene_id TEXT NOT NULL REFERENCES tree_nodes(id) ON DELETE CASCADE, event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE, incarnation_token TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'unclassified', PRIMARY KEY (scene_id, event_id) )"
     },
     "scene_lens_data": {
       "kind": "table",

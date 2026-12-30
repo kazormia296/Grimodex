@@ -932,6 +932,28 @@
           "__unknown_model__": 2
         }
       }
+    },
+    {
+      "name": "html:scene-beat-ignores-divider-close",
+      "value": "<div data-type=\"scene-beat\">a</divider>b</div><p>ok</p>",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 2,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:scene-beat-ignores-div-attributes-close",
+      "value": "<div data-type=\"scene-beat\">a</div x>b</div><p>ok</p>",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 2,
+        "aiByModel": {}
+      }
     }
   ]
 }

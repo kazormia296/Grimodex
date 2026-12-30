@@ -915,6 +915,7 @@ function assertSynchronousClosureResult(value: unknown, name: string): void {
 export interface CreateAgentLanguageModelOptions<H extends AgentAuditHandle> {
   readonly send: AgentSend;
   readonly audit: AgentAuditSink<H>;
+  readonly agentOff?: true;
   /** main が持つ turn 開始時の tool 定義（`snapshotAgentTools` の結果）。名前で引いて元の定義へ戻す。 */
   readonly originalTools: readonly AgentWireToolDefinition[];
   /** 同一ターンの完了済み応答で main が観測した tool use。SDK の履歴から失われた引数順だけを補う。 */
@@ -986,6 +987,7 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
           grimodex.route.provider,
           grimodex.route,
           options.fixedRequestOptions,
+          options.agentOff,
         );
     assertSupportedCallOptions(callOptions);
     const messages = promptToWireMessages(callOptions.prompt, originalToolUses);

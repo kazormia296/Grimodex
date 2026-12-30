@@ -128,20 +128,16 @@ fn 今の形の開始は保ち新しい起点は旗付きのマストラだけ�
     );
 }
 
-fn save(db: &Database, id: &str, role: &str) -> Result<Value> {
-    save_row(db, id, role, None)
-}
-
 fn save_owned(db: &Database, id: &str, role: &str) -> Result<Value> {
-    save_row(db, id, role, Some("m"))
+    save_row(db, id, role, "m")
 }
 
-fn save_row(db: &Database, id: &str, role: &str, run: Option<&str>) -> Result<Value> {
+fn save_row(db: &Database, id: &str, role: &str, run: &str) -> Result<Value> {
     crate::mastra_memory::message_write_with_owner(
         db,
         MessageWriteCommand::Save {
-            run_id: run.map(String::from),
-            turn_id: run.map(|_| "turn".into()),
+            run_id: Some(run.into()),
+            turn_id: Some("turn".into()),
             messages: vec![MemoryMessageInput {
                 id: id.into(),
                 thread_id: "s".into(),
@@ -154,7 +150,7 @@ fn save_row(db: &Database, id: &str, role: &str, run: Option<&str>) -> Result<Va
                 expected_seed_digest: None,
             }],
         },
-        run.map(|_| "owner"),
+        Some("owner"),
     )
 }
 
@@ -163,8 +159,11 @@ fn 旗が閉じたマストラの実行中は記憶の新規行の番号を控�
     let db = current_schema_memory().unwrap();
     seed_sessions(&db);
     start(&db, "m", "s", RunRoute::Mastra, false);
-    save(&db, "copy", "user").unwrap();
-    assert!(scalar::<bool>(
+    assert_eq!(
+        save_owned(&db, "copy", "user").unwrap()["refusedNewMessages"],
+        1
+    );
+    assert!(!scalar::<bool>(
         &db,
         "SELECT EXISTS(SELECT 1 FROM chat_messages WHERE id='copy' AND session_id='s')"
     ));
@@ -188,7 +187,7 @@ fn processを落としても記憶の新規行だけに同じ取引で番号が�
          INSERT INTO chat_messages(id,session_id,role,content) VALUES
            ('screen','s','user','old'),('patch','s','assistant','old');",
     );
-    save(&db, "screen", "user").unwrap();
+    save_owned(&db, "screen", "user").unwrap();
     message_write(
         &db,
         MessageWriteCommand::Update {
@@ -201,7 +200,7 @@ fn processを落としても記憶の新規行だけに同じ取引で番号が�
         },
     )
     .unwrap();
-    save(&db, "ignored", "other").unwrap();
+    save_owned(&db, "ignored", "other").unwrap();
     assert!(scalar::<bool>(
         &db,
         "SELECT checkpoint IS NULL FROM agent_runs"
@@ -235,7 +234,10 @@ fn processを落としても記憶の新規行だけに同じ取引で番号が�
         runs::InterruptReason::AppShutdown,
     )
     .unwrap();
-    save(&db, "later", "assistant").unwrap();
+    assert_eq!(
+        save_owned(&db, "later", "assistant").unwrap()["refusedNewMessages"],
+        1
+    );
     assert_eq!(checkpoint(&db), expected);
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();

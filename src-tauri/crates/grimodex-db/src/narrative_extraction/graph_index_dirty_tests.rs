@@ -1603,7 +1603,7 @@ const FEED_APPEND_CALLERS: [(&str, usize); 27] = [
 
 /// Files that can name a Scene feed object key, and why each can or cannot
 /// write a body-only transaction.
-const SCENE_KEY_BUILDER_FILES: [(&str, &str); 17] = [
+const SCENE_KEY_BUILDER_FILES: [(&str, &str); 18] = [
     ("authorship_fields.rs", "returns a Scene key to the caller; read only, no feed append"),
     ("chat_source_unlink_feed.rs", "the source links a chat deletion clears: Codex entry and snippet keys only, never a Scene key"),
     ("chronicle_bulk.rs", "Chronicle date paths, outside P_body"),
@@ -1621,6 +1621,10 @@ const SCENE_KEY_BUILDER_FILES: [(&str, &str); 17] = [
     ("scene_body.rs", "the body save: body-only (hook-tested)"),
     ("trash_bin.rs", "restore from the trash: mutation restore"),
     ("trash_bin/phases.rs", "restore of a Codex entry's phases from the trash: codex_phase keys only, never a Scene key"),
+    // A restored POV or location reference is a Scene metadata event (never a body path):
+    // its restore mutation is not body-only (transaction_is_scene_body_only), so the
+    // Graph Index is dirtied as for any other restore.
+    ("trash_bin/links/apply/references.rs", "restore of a scene POV or location reference from the trash: metadata paths only, mutation restore"),
 ];
 
 fn production_files() -> Vec<(String, String)> {

@@ -15,6 +15,7 @@ import {
   describe,
   expect,
   it,
+  onTestFinished,
   vi,
 } from "vitest";
 import {
@@ -98,7 +99,7 @@ const deleteScope = {
   sessionId: "s",
 };
 const run = {
-  status: "found",
+  status: "found" as const,
   runId: "r",
   version: 2,
   runStatus: "interrupted",
@@ -222,7 +223,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function setup(entry: Entry, enabled = true) {
+async function setup(entry: Entry, enabled = true, expectedStatus = "found") {
   mocks.enabled = enabled;
   setCurrentWorkspaceIdentity(workspace);
   useWorkspaceStore.setState({
@@ -235,7 +236,7 @@ async function setup(entry: Entry, enabled = true) {
       const { selection, byConversation } =
         useAgentRunInterruptionStore.getState();
       expect(selection && byConversation.get(selection.key)).toEqual(
-        expect.objectContaining({ status: "found" }),
+        expect.objectContaining({ status: expectedStatus }),
       );
     });
   }
@@ -532,6 +533,130 @@ it.each(["行メニュー", "右クリック", "ArrowUp"] as const)(
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(editor.current?.getText()).toBe("確認中の入力");
     noAction();
+  },
+);
+
+function respondApprovalRecovery(route: { originRoute?: "mastra" } = {}) {
+  const recovery = {
+    ...run,
+    ...route,
+    runStatus: "waiting_approval",
+    phase: "waiting_for_recovery",
+    waitingFor: "approval",
+    resumable: false,
+    resumeKind: null,
+    contentAvailable: false,
+    reason: { kind: "fixed", code: "waiting_for_recovery" },
+  } as const;
+  mocks.invoke.mockImplementation(async (cmd) =>
+    cmd === status ? recovery : { state: "unrestricted" },
+  );
+  return recovery;
+}
+
+it("旧経路の承認回収待ちなら確認も破棄も挟まず自分の発言を削除する", async () => {
+  respondApprovalRecovery();
+  const { start } = await setup("自分の発言の削除");
+  start();
+  await waitFor(() => expect(mocks.deleteMessages).toHaveBeenCalledOnce());
+  expect(closeCalls()).toEqual([]);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(mocks.error).not.toHaveBeenCalledWith(
+    i18next.t("agentRunInterrupt.historyCutUnverified"),
+  );
+});
+
+it("Mastra の承認回収待ちなら自分の発言を削除せず、履歴を確認できない旨を知らせる", async () => {
+  respondApprovalRecovery({ originRoute: "mastra" });
+  const { start } = await setup("自分の発言の削除");
+  start();
+  await waitFor(() =>
+    expect(mocks.error).toHaveBeenCalledWith(
+      i18next.t("agentRunInterrupt.historyCutUnverified"),
+    ),
+  );
+  noAction();
+  expect(useChatStore.getState().messages).toEqual([user, reply]);
+});
+
+it("Mastra の質問回収待ちでも自分の発言の削除を拒む", async () => {
+  const recovery = respondApprovalRecovery({ originRoute: "mastra" });
+  const { start } = await setup("自分の発言の削除");
+  // 現行の wire は承認以外の Mastra 回収待ちを通さないため、検証後の値を渡す。
+  const api = await import("@/lib/agentRunResumeApi");
+  const read = vi.spyOn(api, "invokeAgentRunInterruptedStatus");
+  onTestFinished(() => read.mockRestore());
+  read.mockResolvedValueOnce({
+    ...recovery,
+    runStatus: "waiting_user",
+    waitingFor: "user_question",
+  });
+  start();
+  await waitFor(() =>
+    expect(mocks.error).toHaveBeenCalledWith(
+      i18next.t("agentRunInterrupt.historyCutUnverified"),
+    ),
+  );
+  expect(read).toHaveBeenCalledOnce();
+  noAction();
+});
+
+function respondMastraActive() {
+  mocks.invoke.mockImplementation(async (cmd) =>
+    cmd === status
+      ? { status: "mastra_active", runId: run.runId, version: run.version }
+      : { state: "unrestricted" },
+  );
+}
+
+it("Mastra が駆動中なら自分の発言を削除せず、履歴を確認できない旨を知らせる", async () => {
+  respondMastraActive();
+  const { start } = await setup("自分の発言の削除", true, "mastra_active");
+  start();
+  await waitFor(() =>
+    expect(mocks.error).toHaveBeenCalledWith(
+      i18next.t("agentRunInterrupt.historyCutUnverified"),
+    ),
+  );
+  noAction();
+  expect(useChatStore.getState().messages).toEqual([user, reply]);
+});
+
+it("Mastra の駆動終了後は状態を読み直して自分の発言を削除する", async () => {
+  respondMastraActive();
+  const { start } = await setup("自分の発言の削除", true, "mastra_active");
+  start();
+  await waitFor(() => expect(mocks.error).toHaveBeenCalledOnce());
+  noAction();
+
+  mocks.invoke.mockClear();
+  mocks.invoke.mockImplementation(async (cmd) =>
+    cmd === status ? { status: "none" } : { state: "unrestricted" },
+  );
+  start();
+  await waitFor(() =>
+    expect(mocks.deleteMessages).toHaveBeenCalledWith(["u", "a"], deleteScope),
+  );
+  expect(mocks.invoke).toHaveBeenCalledWith(status, expect.anything());
+  expect(closeCalls()).toEqual([]);
+  expect(mocks.error).toHaveBeenCalledOnce();
+});
+
+it.each(["行メニュー", "ArrowUp"] as const)(
+  "Mastra が駆動中なら%sでの編集を拒み、一度だけ知らせる",
+  async (entry) => {
+    respondMastraActive();
+    const { start, editor } = await setup(entry, true, "mastra_active");
+    start();
+    await waitFor(() =>
+      expect(mocks.error).toHaveBeenCalledWith(
+        i18next.t("agentRunInterrupt.historyCutUnverified"),
+      ),
+    );
+    expect(mocks.error).toHaveBeenCalledOnce();
+    noAction();
+    expect(useChatStore.getState().messages).toEqual([user, reply]);
+    expect(editor.current?.isEmpty).toBe(true);
   },
 );
 

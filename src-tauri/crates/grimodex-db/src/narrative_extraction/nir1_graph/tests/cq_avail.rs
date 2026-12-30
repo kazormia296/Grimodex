@@ -1674,7 +1674,8 @@ fn budget_fixture(total: usize, decoys: usize) -> Result<Fixture> {
 /// rows their principals name once each, the
 /// registry for each of the two reads that make it, the project and the query
 /// Scene twice each, its POV and the Epoch).
-fn rows_charged_by_the_seed_query(fixture: &Fixture) -> Result<(usize, usize)> {
+/// Returns (total without a copy, shared, supplied by a Scope copy).
+fn rows_charged_by_the_seed_query(fixture: &Fixture) -> Result<(usize, usize, usize)> {
     fixture.authority.with_read_transaction(|conn| {
         let count = |sql: &str, parameters: &[&dyn rusqlite::ToSql]| -> Result<usize> {
             Ok(usize::try_from(conn.query_row(sql, parameters, |row| row.get::<_, i64>(0))?)?)
@@ -1754,8 +1755,9 @@ fn rows_charged_by_the_seed_query(fixture: &Fixture) -> Result<(usize, usize)> {
         // project 2 and query Scene 2 (each is read twice in a query: by the
         // authority's load and the Scene's source, and by the Scene's source
         // and its viewpoint), its POV 0 (the fixture's Scene has none)
-        let shared = tree + bindings + principals + 2 * registry + 2 + 2 + epoch;
-        Ok((candidates + revisions + shared, shared))
+        let scope = tree + bindings + principals + 2 * registry + 1;
+        let shared = scope + 1 + 2 + epoch;
+        Ok((candidates + revisions + shared, shared, scope))
     })
 }
 
@@ -1775,21 +1777,23 @@ fn rows_charged_by_the_seed_query(fixture: &Fixture) -> Result<(usize, usize)> {
 const BUDGET_REVISIONS: usize = 10;
 
 fn record_budget_query(decoys_over: usize) -> Result<(usize, Nir1GraphResponse)> {
-    let (base, shared) = rows_charged_by_the_seed_query(&budget_fixture(BUDGET_REVISIONS, 0)?)?;
+    let (base, shared, _) = rows_charged_by_the_seed_query(&budget_fixture(BUDGET_REVISIONS, 0)?)?;
     assert!(
         base + 300 < MAX_GRAPH_QUERY_RECORDS,
         "{base} rows to start from"
     );
     let decoys = MAX_GRAPH_QUERY_RECORDS - base + decoys_over;
     let fixture = budget_fixture(BUDGET_REVISIONS, decoys)?;
-    let (rows, shared_rows) = rows_charged_by_the_seed_query(&fixture)?;
+    let (rows, shared_rows, _) = rows_charged_by_the_seed_query(&fixture)?;
     assert_eq!(
         rows,
         MAX_GRAPH_QUERY_RECORDS + decoys_over,
         "the fixture is at the boundary"
     );
     assert_eq!(shared_rows, shared);
-    let response = run_query(&fixture, Lane::Worker, &request_for("nir1-alice", "nir1"))?;
+    let response = with_copy_fault("arena", || {
+        run_query(&fixture, Lane::Worker, &request_for("nir1-alice", "nir1"))
+    })?;
     Ok((rows, response))
 }
 
@@ -1856,11 +1860,11 @@ fn a_revision_costs_its_own_rows_and_none_of_the_shared_ones() -> Result<()> {
     let mut previous: Option<(usize, usize)> = None;
     for total in [2usize, 6, 10] {
         let fixture = budget_fixture(total, 0)?;
-        let (stored, shared) = rows_charged_by_the_seed_query(&fixture)?;
+        let (stored, shared, _) = rows_charged_by_the_seed_query(&fixture)?;
         assert_eq!(*shared_rows.get_or_insert(shared), shared);
         for lane in [Lane::Reader, Lane::Worker] {
             assert_eq!(
-                admitted_rows(&fixture, lane)?,
+                with_copy_fault("arena", || admitted_rows(&fixture, lane))?,
                 stored,
                 "{lane:?}: {total} Revisions"
             );
@@ -2482,7 +2486,7 @@ fn same_entity_product_fixture_with_shaped_scenes(
     })
 }
 
-// The floor of a one-Revision project: the number of bound Scenes at which no
+// The floor without a copy: the number of bound Scenes at which no
 // seed gets a Graph, on the worker's configuration run in process (the
 // admission it measures is the code the worker runs). What the shared reads
 // charge, once per query (DR-CQA-6 and DR-CQA-7): one row per tree node (every
@@ -2504,7 +2508,7 @@ const FOLDERS_AND_NOTES_FLOOR_SCENES: usize = 632;
 const CHARACTER_PRINCIPALS_FLOOR_SCENES: usize = 491;
 
 fn floor_query(shape: SceneShape, total_scenes: usize) -> Result<Nir1GraphResponse> {
-    floor_query_of(1, shape, total_scenes)
+    with_copy_fault("arena", || floor_query_of(1, shape, total_scenes))
 }
 
 /// The Scenes a product fixture has bound before the extra ones: three of its
@@ -2669,8 +2673,7 @@ fn the_tree_and_the_principals_codex_rows_are_charged_once_each() -> Result<()> 
     let rows = |shape: SceneShape| -> Result<usize> {
         let fixture = same_entity_product_fixture_with_shaped_scenes(1, 300_000, EXTRA, shape)?;
         LAST_QUERY_ROWS.take();
-        let response = fixture
-            .worker_reader()?
+        let response = with_copy_fault("arena", || fixture.worker_reader())?
             .query_for_worker_with_maintenance_deadline(
                 &request_for("v00", "nir1"),
                 LARGE_N_LEASE,

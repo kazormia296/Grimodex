@@ -51,7 +51,13 @@ export default function InterruptedRunBar() {
         role="region"
         className="min-w-0 shrink-0 border-t border-border bg-muted/30 px-4 py-2 text-sm"
       >
-        <h3 className="font-medium">{t("agentRunInterrupt.title")}</h3>
+        <h3 className="font-medium">
+          {t(
+            discardable
+              ? "agentRunInterrupt.title"
+              : "agentRunInterrupt.previousRunUnverified",
+          )}
+        </h3>
         <p className="text-muted-foreground">
           {t(
             discardable
@@ -59,6 +65,11 @@ export default function InterruptedRunBar() {
               : "agentRunInterrupt.stateUnavailable",
           )}
         </p>
+        {!discardable && (
+          <p className="text-muted-foreground">
+            {t("agentRunInterrupt.checkAgainHint")}
+          </p>
+        )}
         <button
           type="button"
           disabled={saving}
@@ -80,7 +91,11 @@ export default function InterruptedRunBar() {
             });
           }}
         >
-          {t(discardable ? "agentRunInterrupt.discard" : "common.retry")}
+          {t(
+            discardable
+              ? "agentRunInterrupt.discard"
+              : "agentRunInterrupt.checkAgain",
+          )}
         </button>
       </section>
     );

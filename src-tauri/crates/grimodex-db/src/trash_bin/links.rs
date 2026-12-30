@@ -10,17 +10,32 @@ use serde_json::{json, Value};
 use super::{NarrativeChangeEventInput, SkippedLink};
 
 mod apply;
+pub(super) use apply::finish;
 mod history;
 mod unsaved;
 
 pub(crate) use unsaved::foreshadow_unsaved;
 
 const SCENE_DIRECT: [&str; 2] = ["label", "scenePin"];
+const NEW_LINKS: &[&str] = &[
+    "setups", "payoffs", "payoffScene", "payoffSupport", "sceneEvent", "plot", "plotBranch",
+    "plotStart", "plotEnd", "phaseAnchor", "snippetScene", "povCharacter", "location",
+    "eventPrimary", "eventLocation", "childEntry",
+];
+
+fn notice_kind(name: &str) -> &str {
+    match name {
+        "plotBranch" | "plotStart" | "plotEnd" => "plot",
+        _ => name,
+    }
+}
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
     rows: BTreeMap<String, Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    discarded: Vec<SkippedLink>,
     unreadable: BTreeMap<String, usize>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     mismatch: BTreeMap<String, usize>,
@@ -35,6 +50,7 @@ struct Snapshot {
 #[derive(Default)]
 pub(crate) struct Outcome {
     wrote_links: bool,
+    before: BTreeMap<(&'static str, String), Option<crate::reference_cascade_feed::ReferenceCascade>>,
     pub events: Vec<NarrativeChangeEventInput>,
     pub skipped: Vec<SkippedLink>,
     pub expired: bool,
@@ -44,6 +60,7 @@ pub(crate) struct Outcome {
 
 impl Outcome {
     fn skip(&mut self, kind: &str, reason: &str, count: usize) {
+        let kind = notice_kind(kind);
         if let Some(row) = self
             .skipped
             .iter_mut()
@@ -76,11 +93,25 @@ pub(crate) fn read_row(row: &rusqlite::Row<'_>) -> Option<Value> {
 }
 
 impl Snapshot {
-    fn check_project(&mut self, conn: &Connection, project: &str, kind: &str) -> anyhow::Result<()> {
+    fn check_project(
+        &mut self,
+        conn: &Connection,
+        project: &str,
+        kind: &str,
+    ) -> anyhow::Result<()> {
         for (name, rows) in &mut self.rows {
             let (table, column) = match name.as_str() {
-                "participant" => ("events", "event_id"),
-                "foreshadow" => ("foreshadows", "foreshadow_id"),
+                "participant" | "sceneEvent" | "eventPrimary" | "eventLocation" => {
+                    ("events", "event_id")
+                }
+                "foreshadow" | "setups" | "payoffs" | "payoffScene" | "payoffSupport" => {
+                    ("foreshadows", "foreshadow_id")
+                }
+                "plot" | "plotStart" | "plotEnd" => ("plot_threads", "thread_id"),
+                "plotBranch" => ("plot_threads", ""),
+                "phaseAnchor" | "childEntry" => ("codex_entries", "entry_id"),
+                "snippetScene" => ("snippets", "snippet_id"),
+                "povCharacter" | "location" => ("tree_nodes", "scene_id"),
                 "detail" => ("codex_detail_definitions", "definition_id"),
                 "tag" => ("codex_tags", "tag_id"),
                 "label" => ("labels", "label_id"),
@@ -96,6 +127,11 @@ impl Snapshot {
             for row in rows.drain(..) {
                 let mut belongs = |key: &str| stmt.exists(params![row[key].as_str(), project]);
                 let matches = match name.as_str() {
+                    "plotBranch" => {
+                        row["project_id"] == project
+                            && belongs("from_thread_id")?
+                            && belongs("to_thread_id")?
+                    }
                     "relation" => {
                         row["project_id"] == project
                             && belongs("from_codex_id")?
@@ -146,6 +182,11 @@ pub(crate) fn capture(
     match kind {
         "codex-entry" => {
             for (name, query) in [
+                ("childEntry", "SELECT id AS entry_id,parent_id FROM codex_entries WHERE parent_id=?1"),
+                ("povCharacter", "SELECT id AS scene_id,pov_character_id FROM tree_nodes WHERE pov_character_id=?1"),
+                ("location", "SELECT id AS scene_id,location_id FROM tree_nodes WHERE location_id=?1"),
+                ("eventPrimary", "SELECT id AS event_id,primary_codex_id FROM events WHERE primary_codex_id=?1"),
+                ("eventLocation", "SELECT id AS event_id,location_codex_id FROM events WHERE location_codex_id=?1"),
                 (
                     "detail",
                     "SELECT * FROM codex_detail_values WHERE entry_id=?1",
@@ -186,6 +227,25 @@ pub(crate) fn capture(
             [original],
         )?,
         "scene" => {
+            // 行ごと消える紐づけは全列、参照だけが空になる相手は番号と対象の欄だけを控える。
+            for (name, query) in [
+                ("setups", "SELECT * FROM foreshadow_setups WHERE scene_id=?1"),
+                ("payoffs", "SELECT * FROM foreshadow_payoffs WHERE scene_id=?1"),
+                ("payoffSupport", "SELECT l.* FROM foreshadow_setup_payoff_links l
+                    JOIN foreshadow_setups s ON s.id=l.setup_id AND s.foreshadow_id=l.foreshadow_id
+                    JOIN foreshadow_payoffs p ON p.id=l.payoff_id AND p.foreshadow_id=l.foreshadow_id
+                    WHERE s.scene_id=?1 OR p.scene_id=?1"),
+                ("payoffScene", "SELECT id AS foreshadow_id,payoff_scene_id FROM foreshadows WHERE payoff_scene_id=?1"),
+                ("plot", "SELECT * FROM plot_thread_scene_links WHERE node_id=?1"),
+                ("plotBranch", "SELECT * FROM plot_thread_branches WHERE at_node_id=?1"),
+                ("plotStart", "SELECT id AS thread_id,start_node_id FROM plot_threads WHERE start_node_id=?1"),
+                ("plotEnd", "SELECT id AS thread_id,end_node_id FROM plot_threads WHERE end_node_id=?1"),
+                ("sceneEvent", "SELECT * FROM scene_events WHERE scene_id=?1"),
+                ("phaseAnchor", "SELECT id AS phase_id,entry_id,anchor_node_id FROM codex_entry_phases WHERE anchor_node_id=?1"),
+                ("snippetScene", "SELECT id AS snippet_id,scene_id FROM snippets WHERE scene_id=?1"),
+            ] {
+                snapshot.collect(conn, name, query, [original])?;
+            }
             snapshot.collect(
                 conn,
                 "label",
@@ -587,4 +647,74 @@ pub(super) fn restore(
         )?;
     }
     Ok(outcome)
+}
+
+/// 保留そのものは期限・件数で破棄し、相手の記録が残る場合にだけ理由と件数を渡す。
+pub(super) fn prune_pending(
+    conn: &Connection,
+    project: &str,
+    cutoff: &str,
+    limit: i64,
+) -> anyhow::Result<()> {
+    let mut removed = BTreeMap::<(String, String), Outcome>::new();
+    for (reason, condition, bound) in [
+        (
+            "expired",
+            "julianday(created_at)<julianday(?2)",
+            cutoff.to_owned(),
+        ),
+        (
+            "limit",
+            "rowid IN (SELECT rowid FROM trash_pending_links WHERE project_id=?1
+                      ORDER BY created_at DESC,rowid DESC LIMIT -1 OFFSET ?2)",
+            limit.to_string(),
+        ),
+    ] {
+        let mut stmt = conn.prepare(&format!(
+            "DELETE FROM trash_pending_links WHERE project_id=?1 AND {condition}
+            RETURNING kind,original_id,CASE WHEN json_valid(rows_json) THEN rows_json->>'name' END"
+        ))?;
+        let mut rows = stmt.query([project, &bound])?;
+        while let Some(row) = rows.next()? {
+            let name = snapshot_json(row, 2)?;
+            let name = if name.trim().is_empty() { "unknown" } else { &name };
+            removed
+                .entry((row.get(0)?, row.get(1)?))
+                .or_default()
+                .skip(name, reason, 1);
+        }
+    }
+    for ((kind, original), counts) in removed {
+        let item: Option<String> = conn.query_row(
+            "SELECT id FROM trash_items WHERE project_id=?1 AND kind='structure-item' AND sub_kind=?2
+            AND CASE WHEN json_valid(payload) THEN payload->>'originalId'=?3 END ORDER BY rowid DESC LIMIT 1",
+            [project, &kind, &original], |row| row.get(0)).optional()?;
+        let Some(item) = item else {
+            continue;
+        };
+        let raw = conn.query_row(
+            "SELECT rows_json FROM trash_link_snapshots WHERE item_id=?1 AND project_id=?2 AND kind=?3 AND original_id=?4",
+            [&item,project,&kind,&original], |row| snapshot_json(row,0)).optional()?;
+        // 控えのない旧記録や伏線にも、本文や相手の番号は持たず件数だけを記録に結ぶ。
+        let mut snapshot = match raw {
+            Some(raw) => match serde_json::from_str::<Snapshot>(&raw) {
+                Ok(value) => value,
+                Err(_) => continue,
+            },
+            None => Snapshot::default(),
+        };
+        let mut prior = Outcome {
+            skipped: snapshot.discarded,
+            ..Default::default()
+        };
+        for row in counts.skipped {
+            prior.skip(&row.kind, &row.reason, row.count);
+        }
+        snapshot.discarded = prior.skipped;
+        conn.execute("INSERT INTO trash_link_snapshots(receipt_id,project_id,kind,original_id,item_id,rows_json,created_at)
+            VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(item_id) DO UPDATE SET rows_json=excluded.rows_json
+            WHERE project_id=excluded.project_id AND kind=excluded.kind AND original_id=excluded.original_id",
+            params![uuid::Uuid::new_v4().to_string(),project,kind,original,item,serde_json::to_string(&snapshot)?,Utc::now().to_rfc3339()])?;
+    }
+    Ok(())
 }

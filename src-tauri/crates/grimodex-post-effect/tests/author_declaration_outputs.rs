@@ -56,7 +56,8 @@ async fn check(
         .base_url(settings.endpoints())
         .starts_with("http://127.0.0.1:"));
     assert_eq!(
-        call_post_effect_api_prepared(&settings, "test-key", &prepared).await?,
+        call_post_effect_api_prepared(&settings, "test-key", &prepared, std::future::pending())
+            .await?,
         "ok"
     );
     let requests = server.requests.lock().unwrap();

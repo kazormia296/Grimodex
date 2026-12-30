@@ -321,8 +321,21 @@ test("automatic backup restores working memory, observations and the linked vect
     operation: "save",
     thread: { id: threadId, resourceId, title: "The crossing" },
   });
+  const key = { runId: "backup-run", turnId: "backup-turn" };
+  await backend.agentRunStart({
+    ...key,
+    projectId,
+    chatSessionId: threadId,
+    route: "mastra",
+    mastraMemoryTurn: true,
+    originUserMessageId: messageId,
+    modelProviderId: "fixture",
+    modelId: "fixture",
+    endpointHash: "fixture",
+  });
   await backend.memoryMessageWrite({
     operation: "save",
+    ...key,
     messages: [
       {
         id: messageId,
@@ -332,6 +345,11 @@ test("automatic backup restores working memory, observations and the linked vect
         content: { text: "A ferry arrives." },
       },
     ],
+  });
+  await backend.agentRunFinishWithoutMessages({
+    runId: key.runId,
+    expectedVersion: 0,
+    target: "completed",
   });
   await backend.memoryObservationalMemoryWrite({
     operation: "save",

@@ -100,28 +100,35 @@ pub fn count_html(mut html: &str) -> AuthorshipCounts {
             if tag.eq_ignore_ascii_case("div")
                 && data_type.is_some_and(|value| value.eq_ignore_ascii_case("scene-beat"))
             {
-                let close = rest.to_ascii_lowercase().find("</div");
-                html = close
-                    .and_then(|start| rest[start..].find('>').map(|end| &rest[start + end + 1..]))
+                let lower = rest.to_ascii_lowercase();
+                html = lower
+                    .match_indices("</div")
+                    .find_map(|(start, _)| {
+                        let after = start + 5;
+                        let tail = &lower[after..];
+                        tail.trim_start_matches(char::is_whitespace)
+                            .starts_with('>')
+                            .then(|| {
+                                tail.find('>')
+                                    .and_then(|end| rest.get(after + end + 1..))
+                            })
+                            .flatten()
+                    })
                     .unwrap_or("");
                 continue;
             } else if span {
                 frames.push(
-                    if frame.0 == "skip" {
-                        ("skip", None)
-                    } else {
-                        match source.map(|s| decoded(s).collect::<String>()).as_deref() {
-                            Some("human") => ("human", None),
-                            Some("unknown") => ("unknown", None),
-                            Some("ai") => {
-                                let model = model.filter(|s| !s.is_empty());
-                                let model = decoded(model.unwrap_or("__unknown_model__"))
-                                    .collect::<String>();
-                                ("ai", Some(Rc::from(model)))
-                            }
-                            Some(_) => ("unmarked", None),
-                            None => frame.clone(),
+                    match source.map(|s| decoded(s).collect::<String>()).as_deref() {
+                        Some("human") => ("human", None),
+                        Some("unknown") => ("unknown", None),
+                        Some("ai") => {
+                            let model = model.filter(|s| !s.is_empty());
+                            let model = decoded(model.unwrap_or("__unknown_model__"))
+                                .collect::<String>();
+                            ("ai", Some(Rc::from(model)))
                         }
+                        Some(_) => ("unmarked", None),
+                        None => frame.clone(),
                     },
                 );
             }
@@ -144,7 +151,6 @@ pub fn count_html(mut html: &str) -> AuthorshipCounts {
                     counts.ai += length;
                     *counts.ai_by_model.entry(model.to_string()).or_default() += length;
                 }
-                ("skip", _) => {}
                 _ => counts.unmarked += length,
             }
             html = &html[end..];

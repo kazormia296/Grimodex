@@ -5,7 +5,7 @@
   "sources": [
     {
       "path": ".github/workflows/canonical-ci.yml",
-      "sha256": "6fca3aa313e4e9f95788a7f62b831dfd310437c2dd6727bffea2a9279d91a2bf"
+      "sha256": "8cc204616de46e916f93f4032ebc2376a0515a91e58922a609c42b6df40f5c0c"
     },
     {
       "path": "scripts/local-ci-registry.json",
@@ -117,7 +117,7 @@
     },
     {
       "path": "src/db/generated/schema-contract.json",
-      "sha256": "54826b51199d3449c2742328492f891da1390d43cba1324c6fa12fef49a5b7fa"
+      "sha256": "178b76ff3a9b4c215f192b52999ebf70901bf8f4f0478dce6c6fccdda0a735c7"
     },
     {
       "path": "docs/pr610-full-workload-risk.md",

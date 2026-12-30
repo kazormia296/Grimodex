@@ -761,7 +761,6 @@ export const LINK_KINDS = [
   "reveal",
   "authorReveal",
   "unknown",
-  // 控えない紐づけは、件数だけを返す。
   "label",
   "setups",
   "payoffScene",
@@ -790,6 +789,9 @@ export const LINK_REASONS = [
   "withheld",
   "notRestored",
   "notSaved",
+  "pending",
+  "limit",
+  "expired",
 ] as const;
 
 export interface SkippedLink {
@@ -921,6 +923,15 @@ export interface IdentityCorrectionRuleReapplyResult {
   };
 }
 
+interface DetachedApprovalRef {
+  runId: string;
+  runVersion: number;
+  interactionId: string;
+  interactionVersion: number;
+  executionId: string;
+  toolCallId: string;
+}
+
 export interface NapiBackendLike {
   // Main-only AgentRun storage (DR-A3-19). These methods return JSON strings.
   agentRunStart?(payload: unknown): Promise<string>;
@@ -942,6 +953,31 @@ export interface NapiBackendLike {
   agentRunOpenApproval?(payload: unknown): Promise<string>;
   agentRunDecideApproval?(payload: unknown): Promise<string>;
   agentRunInvalidateApproval?(payload: unknown): Promise<string>;
+  agentRunOpenDetachedApproval?(payload: {
+    runId: string;
+    expectedVersion: number;
+    interactionId: string;
+    executionId: string;
+    toolCallId: string;
+    toolName: string;
+    argsDigest: string;
+    request: string;
+    targetBasis?: ReadonlyArray<
+      { sourceKind: string; sourceId: string } & (
+        | { version: string }
+        | { contentHash: string }
+      )
+    > | null;
+  }): Promise<string>;
+  agentRunDecideDetachedApproval?(
+    payload: DetachedApprovalRef & { decision: "approved" | "rejected" },
+  ): Promise<string>;
+  agentRunInvalidateDetachedApproval?(
+    payload: DetachedApprovalRef,
+  ): Promise<string>;
+  agentRunExpireDetachedApproval?(
+    payload: DetachedApprovalRef,
+  ): Promise<string>;
   agentRunGetPendingApproval?(payload: unknown): Promise<string>;
   agentRunRecover?(payload: unknown): Promise<string>;
   agentRunRecoverFinalizing?(payload: unknown): Promise<string>;
@@ -1727,6 +1763,7 @@ export interface NapiBackendLike {
   agentSceneEventLink(payload: unknown): Promise<string>;
   agentSceneEventLinkBatch?(payload: unknown): Promise<string>;
   agentSceneEventUnlink(payload: unknown): Promise<string>;
+  agentSceneEventSetKind?(payload: unknown): Promise<string>;
   agentEventRelationAdd(payload: unknown): Promise<string>;
   agentEventRelationRemove(payload: unknown): Promise<string>;
   eventCreate?(payload: unknown): Promise<string>;
@@ -9605,25 +9642,34 @@ const chronicleChecks = (() => {
       record({ timeline: axis, worldline: axis, narrativeLayer: axis }),
     ),
   };
+  const eventFields = {
+    eventId: text,
+    ordinal: text,
+    precision: text,
+    linkedSceneIds: list(text),
+    startTime: time,
+    startMinute: time,
+    startGranularity: text,
+    endTime: time,
+    endMinute: time,
+    endGranularity: text,
+    createdAt: text,
+    ...revision,
+  };
+  const event = record(eventFields);
+  const eventWithLinks = record({
+    ...eventFields,
+    linkedSceneLinks: list(
+      record({
+        sceneId: text,
+        kind: (v) => v === "draw" || v === "touch" || v === "unclassified",
+      }),
+    ),
+  });
   const valid = record({
     projectId: text,
     scenes: list(record({ sceneId: text, ...sceneTime, ...revision })),
-    events: list(
-      record({
-        eventId: text,
-        ordinal: text,
-        precision: text,
-        linkedSceneIds: list(text),
-        startTime: time,
-        startMinute: time,
-        startGranularity: text,
-        endTime: time,
-        endMinute: time,
-        endGranularity: text,
-        createdAt: text,
-        ...revision,
-      }),
-    ),
+    events: list((v) => eventWithLinks(v) || event(v)),
     calendar: nullable(
       record({
         daysPerYear: Number.isSafeInteger,
@@ -14014,6 +14060,33 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           ),
         ),
       ),
+  },
+  agent_scene_event_set_kind: {
+    run: async (b, a) => {
+      const command = "agent_scene_event_set_kind";
+      const payload = requireCanonicalWriterIdentity(a, command, [
+        "human-direct",
+      ]);
+      requireNonEmptyString(payload, "sceneId", command);
+      requireNonEmptyString(payload, "eventId", command);
+      if (payload.caller !== "manual-wrapper" || payload.surface !== "manual") {
+        throw new Error(`invalid authority for command \`${command}\``);
+      }
+      if (
+        !["draw", "touch", "unclassified"].includes(
+          requireString(payload, "kind", command),
+        )
+      ) {
+        throw new Error(`invalid kind for command \`${command}\``);
+      }
+      return parseWire(
+        await requireNapiMethod(
+          b,
+          b.agentSceneEventSetKind,
+          "agentSceneEventSetKind",
+        )(payload),
+      );
+    },
   },
   agent_scene_event_unlink: {
     run: async (b, a) =>

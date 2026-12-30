@@ -108,11 +108,17 @@ export const MASTRA_AGENT_TURN_REFUSAL_REASONS = [
 export type MastraAgentTurnRefusalReason =
   (typeof MASTRA_AGENT_TURN_REFUSAL_REASONS)[number];
 
-/** The providers the adapter handles (`electron/main/mastra/agentModelPolicy.ts`, U-6). */
-export const MASTRA_AGENT_TURN_PROVIDERS = [
+export const MASTRA_AGENT_TURN_BASE_PROVIDERS = [
   "anthropic",
   "openai",
   "openrouter",
+] as const;
+export const MASTRA_AGENT_TURN_PROVIDERS = [
+  ...MASTRA_AGENT_TURN_BASE_PROVIDERS,
+  "ollama",
+  "openai-compatible",
+  "sakana",
+  "ai-novelist",
 ] as const;
 export type MastraAgentTurnProvider =
   (typeof MASTRA_AGENT_TURN_PROVIDERS)[number];
@@ -169,6 +175,7 @@ export const MASTRA_AGENT_TURN_ASK_USER_TIMEOUT_MS = 30 * 60 * 1_000;
 export const MASTRA_AGENT_TURN_QUESTION_ID_UTF16_MAX = 200;
 export const MASTRA_AGENT_TURN_QUESTION_TEXT_UTF16_MAX = 4_000;
 export const MASTRA_AGENT_TURN_QUESTION_ARGS_UTF16_MAX = 16_384;
+export const MASTRA_AGENT_TURN_PROPOSE_BODY_TEXT_UTF16_MAX = 60_000;
 export const MASTRA_AGENT_TURN_QUESTION_ARRAY_MAX = 20;
 // 図は 40 項目・60 本の線。id も含めて文字列単体と全体の両方を制限する。
 const FIGURE_STRING_MAX = 8_192;
@@ -435,6 +442,7 @@ export type MastraAgentTurnQuestionWireIssue =
   | "tool-call-id"
   | "tool-name"
   | "args"
+  | "body-too-long"
   | "deadline"
   | "result"
   | "refusal"
@@ -775,13 +783,17 @@ function isBoundedJsonObject(value: unknown): boolean {
 
 function parseRoute(
   value: unknown,
+  agentOff: boolean,
 ): MastraAgentTurnParse<MastraAgentTurnRoute> {
   const entries = plainEntries(value);
   if (entries === null) return fail("route");
   const issue = keyIssue(entries, ROUTE_REQUIRED_KEYS, ROUTE_OPTIONAL_KEYS);
   if (issue !== null) return fail(issue === "missing-key" ? "route" : issue);
   const provider = entries.get("provider");
-  if (!(MASTRA_AGENT_TURN_PROVIDERS as readonly unknown[]).includes(provider)) {
+  const providers = agentOff
+    ? MASTRA_AGENT_TURN_BASE_PROVIDERS
+    : MASTRA_AGENT_TURN_PROVIDERS;
+  if (!providers.some((name) => name === provider)) {
     return fail("provider");
   }
   const checks: ReadonlyArray<readonly [string, (value: unknown) => boolean]> =
@@ -975,7 +987,10 @@ export function parseMastraAgentTurnStartRequest(
   if (!isScopeId(entries.get("userMessageId"))) return fail("user-message-id");
   const messages = parseMessages(entries.get("messages"));
   if (!messages.ok) return messages;
-  const route = parseRoute(entries.get("route"));
+  const route = parseRoute(
+    entries.get("route"),
+    entries.get("agentOff") === true,
+  );
   if (!route.ok) return route;
   // The cache segments and the volatile tail are model-visible text too: they
   // count toward the same total as the messages.
@@ -1435,7 +1450,20 @@ export function parseMastraAgentTurnQuestionPayload(
     !hasMastraUiToolArgumentBounds(
       toolName as MastraAgentTurnQuestionToolName,
       args as Readonly<Record<string, unknown>>,
-    ) ||
+    )
+  ) {
+    return questionFail("args");
+  }
+  if (toolName === "propose_scene_body") {
+    const text = plainEntries(args)?.get("text");
+    if (
+      typeof text === "string" &&
+      text.length > MASTRA_AGENT_TURN_PROPOSE_BODY_TEXT_UTF16_MAX
+    ) {
+      return questionFail("body-too-long");
+    }
+  }
+  if (
     !isBoundedQuestionJson(
       args,
       toolName === SHOW_PAGE
@@ -1443,7 +1471,11 @@ export function parseMastraAgentTurnQuestionPayload(
         : toolName === SHOW_FIGURE
           ? FIGURE_JSON_LIMITS
           : {
-              text: MASTRA_AGENT_TURN_QUESTION_ARGS_UTF16_MAX,
+              text:
+                MASTRA_AGENT_TURN_QUESTION_ARGS_UTF16_MAX +
+                (toolName === "propose_scene_body"
+                  ? MASTRA_AGENT_TURN_PROPOSE_BODY_TEXT_UTF16_MAX
+                  : 0),
               nodes: MASTRA_AGENT_TURN_QUESTION_JSON_NODES_MAX,
               depth: MASTRA_AGENT_TURN_QUESTION_JSON_DEPTH_MAX,
               array:
