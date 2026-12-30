@@ -54,7 +54,7 @@ export interface AgentApprovalRequest {
   readonly toolName: string;
   readonly model: string | null;
   readonly modelInput: Record<string, unknown>;
-  readonly observed: AgentApprovalObservation | null;
+  readonly observed: AgentApprovalTarget | null;
   readonly run: AgentApprovalRunHandle;
   readonly signal: AbortSignal;
 }
@@ -68,8 +68,6 @@ export type AgentApprovalReopenRequest = Pick<
 };
 
 export interface AgentApprovalTarget extends AgentApprovalObservation {
-  /** Main の再読専用。台帳の basis や Native の版には含めない。 */
-  readonly treeStateHash?: string;
   readonly summary: string;
   readonly expected: AgentApprovalExpected | null;
   readonly cardFacts?: AgentApprovalCardFacts;
@@ -245,9 +243,12 @@ function canonicalVersions(
 }
 
 function sameObservation(
+  toolName: string,
   observed: AgentApprovalObservation | null,
   target: AgentApprovalTarget,
 ): boolean {
+  if (toolName === "apply_ai_tree_plan" && !target.treeStateHash) return false;
+  if (observed?.treeStateHash !== target.treeStateHash) return false;
   if (observed === null)
     return (
       target.basis === null &&
@@ -256,8 +257,6 @@ function sameObservation(
     );
   return (
     sameBasis(observed.basis, target.basis) &&
-    (!("treeStateHash" in observed) ||
-      observed.treeStateHash === target.treeStateHash) &&
     canonicalVersions(observed.baseVersions) ===
       canonicalVersions(target.baseVersions) &&
     sameExpected(observed.expected, target.expected)
@@ -633,7 +632,11 @@ export function createAgentApprovalExchange<
     let targetMatches = false;
     if (target !== null) {
       try {
-        targetMatches = sameObservation(originalTarget, target);
+        targetMatches = sameObservation(
+          request.toolName,
+          originalTarget,
+          target,
+        );
       } catch {
         targetMatches = false;
       }
@@ -855,7 +858,7 @@ export function createAgentApprovalExchange<
     let release: ((counted: boolean) => void) | null | undefined;
     try {
       let modelInput: Record<string, unknown>;
-      let observed: AgentApprovalObservation | null;
+      let observed: AgentApprovalRequest["observed"];
       try {
         modelInput = cloneFrozenJson(input.modelInput);
         if (!Object.hasOwn(input, "observed"))
@@ -904,7 +907,11 @@ export function createAgentApprovalExchange<
         return { kind: "refused", reason: "target_unreadable" };
       let observationMatches = false;
       try {
-        observationMatches = sameObservation(observed, target);
+        observationMatches = sameObservation(
+          captured.toolName,
+          observed,
+          target,
+        );
       } catch {
         observationMatches = false;
       }

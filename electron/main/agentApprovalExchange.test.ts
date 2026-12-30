@@ -90,13 +90,7 @@ function makeFixture(
     : defaultTarget;
   const observed = Object.hasOwn(options, "observed")
     ? options.observed!
-    : initialTarget
-      ? {
-          basis: initialTarget.basis,
-          baseVersions: initialTarget.baseVersions,
-          expected: initialTarget.expected,
-        }
-      : null;
+    : initialTarget;
   const request: AgentApprovalRequest = {
     senderId: 11,
     projectId: "project-1",
@@ -1775,11 +1769,6 @@ describe("agent approval exchange", () => {
   it.each(["basis", "baseVersions", "expected"] as const)(
     "refuses when the observed target %s changes before opening",
     async (changed) => {
-      const observed = {
-        basis: defaultTarget.basis,
-        baseVersions: defaultTarget.baseVersions,
-        expected: defaultTarget.expected,
-      };
       const freshTarget: AgentApprovalTarget = {
         ...defaultTarget,
         ...(changed === "basis"
@@ -1800,7 +1789,7 @@ describe("agent approval exchange", () => {
               }),
       };
       const f = makeFixture({
-        observed,
+        observed: defaultTarget,
         readTarget: vi.fn(() => freshTarget),
       });
       await f.appendToolCall();
@@ -2120,7 +2109,11 @@ describe("agent approval exchange", () => {
     const f = makeFixture({
       toolName,
       input,
-      target: { ...defaultTarget, baseVersions: null },
+      target: {
+        ...defaultTarget,
+        baseVersions: null,
+        ...(toolName === "apply_ai_tree_plan" && { treeStateHash: "tree" }),
+      },
     });
     await f.appendToolCall();
     const openApproval = vi.spyOn(f.port, "openApproval");
@@ -2150,6 +2143,7 @@ describe("agent approval exchange", () => {
   ] as const)("tree plan version rule: %s", async (_label, ops, accepted) => {
     const target: AgentApprovalTarget = {
       summary: "Apply tree plan",
+      treeStateHash: "tree",
       basis: null,
       baseVersions: null,
       expected: null,
@@ -2177,18 +2171,7 @@ describe("agent approval exchange", () => {
     await expect(completion).resolves.toMatchObject({ kind: "approved" });
   });
 
-  it.each([
-    ["移動先の改名", "UPDATE tree_nodes SET title = 'Changed' WHERE id = 'to'"],
-    [
-      "移動先の移動",
-      "UPDATE tree_nodes SET parent_id = 'from' WHERE id = 'to'",
-    ],
-    [
-      "対象の改名",
-      "UPDATE tree_nodes SET title = 'Changed' WHERE id = 'scene'",
-    ],
-    ["対象の移動", "UPDATE tree_nodes SET parent_id = NULL WHERE id = 'scene'"],
-  ])("版が同じでも承認待ち中の%sで構成案を無効にする", async (_, change) => {
+  async function treeApproval(op: "create" | "move") {
     const sqlite = new DatabaseSync(":memory:");
     onTestFinished(() => sqlite.close());
     sqlite.exec(`
@@ -2211,14 +2194,26 @@ describe("agent approval exchange", () => {
     const toolName = "apply_ai_tree_plan";
     const input = {
       kind: "reorganize",
-      ops: [{ op: "move", nodeId: "scene", newParentRef: "to" }],
+      ops: [
+        op === "move"
+          ? { op, nodeId: "scene", newParentRef: "to" }
+          : {
+              op,
+              tempId: "tmp:new",
+              nodeType: "scene",
+              title: "New scene",
+              parentRef: "to",
+            },
+      ],
     };
     const observed = await readTarget({
       projectId: "project-1",
       toolName,
       modelInput: input,
     });
-    expect(observed?.baseVersions).toEqual([{ id: "scene", version: 5 }]);
+    expect(observed?.baseVersions).toEqual(
+      op === "move" ? [{ id: "scene", version: 5 }] : null,
+    );
     const f = makeFixture({
       toolName,
       input,
@@ -2227,19 +2222,100 @@ describe("agent approval exchange", () => {
       buildCard: buildAgentApprovalCard,
     });
     await f.appendToolCall();
-    const completion = f.exchange.request(f.request);
-    await f.pendingEntered;
-    sqlite.exec(change);
-    f.exchange.resolve({
-      interactionId: "interaction-1",
-      senderId: 11,
-      projectId: "project-1",
-      decision: "approved",
-    });
-    await expect(completion).resolves.toEqual({ kind: "superseded" });
-    expect(f.port.readInteraction("interaction-1")?.status).toBe("superseded");
-    expect(f.dependencies.prepareCapability).not.toHaveBeenCalled();
+    return { f, sqlite };
+  }
+
+  it("承認を開く前に移動先の題が変わったら構成案を開かない", async () => {
+    const { f, sqlite } = await treeApproval("move");
+    sqlite.exec("UPDATE tree_nodes SET title = 'Changed' WHERE id = 'to'");
+    const open = vi.spyOn(f.port, "openApproval");
+    await expect(
+      Promise.race([f.exchange.request(f.request), f.pendingEntered]),
+    ).resolves.toEqual({ kind: "refused", reason: "target_changed" });
+    expect(open).not.toHaveBeenCalled();
+    expect(f.dependencies.onPending).not.toHaveBeenCalled();
   });
+
+  it("承認を開く前に作成先が消えたら読み取り不能として拒む", async () => {
+    const { f, sqlite } = await treeApproval("create");
+    sqlite.exec("DELETE FROM tree_nodes WHERE id = 'to'");
+    await expect(
+      Promise.race([f.exchange.request(f.request), f.pendingEntered]),
+    ).resolves.toEqual({ kind: "refused", reason: "target_unreadable" });
+    expect(f.dependencies.onPending).not.toHaveBeenCalled();
+  });
+
+  it.each(["観測側", "再読側", "両側"])(
+    "%sで treeStateHash が欠けた構成案は開かない",
+    async (missing) => {
+      const { f } = await treeApproval("move");
+      const observed = { ...f.request.observed! };
+      const target = { ...observed };
+      if (missing !== "再読側")
+        Reflect.deleteProperty(observed, "treeStateHash");
+      if (missing !== "観測側") Reflect.deleteProperty(target, "treeStateHash");
+      const exchange = createAgentApprovalExchange({
+        ...f.dependencies,
+        readTarget: () => target,
+      });
+      const open = vi.spyOn(f.port, "openApproval");
+      await expect(
+        Promise.race([
+          exchange.request({ ...f.request, observed }),
+          f.pendingEntered,
+        ]),
+      ).resolves.toEqual({ kind: "refused", reason: "target_changed" });
+      expect(open).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    [
+      "移動先の改名",
+      "move",
+      "UPDATE tree_nodes SET title = 'Changed' WHERE id = 'to'",
+    ],
+    ["移動先の削除", "move", "DELETE FROM tree_nodes WHERE id = 'to'"],
+    [
+      "作成先の改名",
+      "create",
+      "UPDATE tree_nodes SET title = 'Changed' WHERE id = 'to'",
+    ],
+    [
+      "移動先の移動",
+      "move",
+      "UPDATE tree_nodes SET parent_id = 'from' WHERE id = 'to'",
+    ],
+    [
+      "対象の改名",
+      "move",
+      "UPDATE tree_nodes SET title = 'Changed' WHERE id = 'scene'",
+    ],
+    [
+      "対象の移動",
+      "move",
+      "UPDATE tree_nodes SET parent_id = NULL WHERE id = 'scene'",
+    ],
+  ] as const)(
+    "版が同じでも承認待ち中の%sで構成案を無効にする",
+    async (_, op, change) => {
+      const { f, sqlite } = await treeApproval(op);
+      const completion = f.exchange.request(f.request);
+      await f.pendingEntered;
+      sqlite.exec(change);
+      f.exchange.resolve({
+        interactionId: "interaction-1",
+        senderId: 11,
+        projectId: "project-1",
+        decision: "approved",
+      });
+      await expect(completion).resolves.toEqual({ kind: "superseded" });
+      expect(f.port.readInteraction("interaction-1")?.status).toBe(
+        "superseded",
+      );
+      expect(f.dependencies.prepareCapability).not.toHaveBeenCalled();
+    },
+  );
 
   it("supersedes changed input, disabled policy, or changed target basis", async () => {
     const changedDigest = vi
@@ -2340,6 +2416,7 @@ describe("agent approval exchange", () => {
     };
     const target: AgentApprovalTarget = {
       summary: "Apply the tree plan",
+      treeStateHash: "tree",
       basis: [{ sourceKind: "tree_node", sourceId: "node-1", version: "v1" }],
       baseVersions: [{ id: "node-1", version: 1 }],
       expected: null,
@@ -2404,12 +2481,11 @@ describe("agent approval exchange", () => {
     const reordered = makeFixture({
       input: { eventId: "event-1", title: "Updated" },
       observed: {
+        ...defaultTarget,
         basis: [
           { sourceKind: "event", sourceId: "event-2", version: "v2" },
           { sourceKind: "event", sourceId: "event-1", version: "v1" },
         ],
-        baseVersions: defaultTarget.baseVersions,
-        expected: defaultTarget.expected,
       },
       readTarget: reorderedTarget,
     });

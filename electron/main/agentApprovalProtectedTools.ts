@@ -160,6 +160,8 @@ export function agentApprovalRequiresBodyWrite(
 }
 
 export interface AgentApprovalObservation {
+  /** 構成案の再読専用。台帳の basis や Native の版には含めない。 */
+  readonly treeStateHash?: string;
   readonly basis: readonly AnalysisReadBasisEntryV1[] | null;
   readonly baseVersions:
     | readonly { readonly id: string; readonly version: number }[]
