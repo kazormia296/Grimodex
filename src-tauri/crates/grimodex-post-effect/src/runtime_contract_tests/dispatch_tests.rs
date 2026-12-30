@@ -1229,6 +1229,46 @@ async fn completed_cache_reuse_needs_no_permit_and_live_always_starts() {
     }
 }
 
+#[tokio::test]
+async fn live_pseudo_comment_uses_the_same_comment_row_validation() {
+    let mut args = single_args(SCENE, "live-hash");
+    args.effect_type = "pseudo_comment".into();
+    args.live = true;
+    let f = Fixture::new(
+        current_schema_runtime(),
+        Start::Single(args),
+        AiProvider::Ollama,
+    );
+    assert!(f.plans[0].live);
+    let prompt_version = f
+        .host
+        .rt
+        .db
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT prompt_version FROM post_effect_runs WHERE id=?",
+                [&f.run],
+                |row| row.get::<_, String>(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(prompt_version, LIVE_PSEUDO_COMMENT_PROMPT_VERSION);
+
+    let auth = f.start(0);
+    f.success(0, &auth).unwrap();
+    assert_eq!(
+        f.save(0, json!({"comments":[{"content":"comment"}]}))
+            .await
+            .unwrap()
+            .saved_count,
+        1
+    );
+    assert!(matches!(
+        f.save(0, json!({"comments":[{}]})).await,
+        Err(Reject::InvalidResult)
+    ));
+}
+
 #[test]
 fn prepared_audit_failure_skips_permit_and_other_scene_continues() {
     let f = Fixture::multi(2);
