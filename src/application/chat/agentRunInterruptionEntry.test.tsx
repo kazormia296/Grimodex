@@ -823,6 +823,36 @@ it("参照付きの読めない回は帯から破棄でき、返された参照�
   );
 });
 
+it.each([
+  [
+    "ja",
+    {
+      previousRunUnverified: "前の回の状態を、まだ確かめられていません。",
+      checkAgainHint: "少し時間をおいてから、もう一度確かめてください。",
+      checkAgain: "もう一度確かめる",
+      rewriteRefused: "今回は、AI が書き換えることはできません。",
+    },
+  ],
+  [
+    "en",
+    {
+      previousRunUnverified:
+        "The state of the previous reply has not been confirmed yet.",
+      checkAgainHint: "Please wait a little, then check again.",
+      checkAgain: "Check again",
+      rewriteRefused: "The AI can't rewrite anything this time.",
+    },
+  ],
+] as const)("再確認と書き換えの断りの文言 (%s)", async (language, expected) => {
+  const { ensureAgentRunInterruptTranslations } =
+    await import("./agentRunInterruptTranslations");
+  const { default: i18next } = await import("@/lib/i18n");
+  ensureAgentRunInterruptTranslations();
+  expect(
+    i18next.getResource(language, "translation", "agentRunInterrupt"),
+  ).toMatchObject(expected);
+});
+
 it("控えが不正で依頼文を確認できない帯は、破棄を出さずに再確認できる", async () => {
   respond({ status: "unavailable", runId: run.runId, version: 9 });
   const { chat, start, checkAgentRunEntry } = await setup();
@@ -830,6 +860,14 @@ it("控えが不正で依頼文を確認できない帯は、破棄を出さず�
   const { default: InterruptedRunBar } =
     await import("@/features/chat/components/InterruptedRunBar");
   render(<InterruptedRunBar />);
+  expect(
+    screen.getByRole("heading", {
+      name: "前の回の状態を、まだ確かめられていません。",
+    }),
+  ).toBeTruthy();
+  expect(
+    screen.getByText("少し時間をおいてから、もう一度確かめてください。"),
+  ).toBeTruthy();
   expect(
     screen.getByText("再開に必要な記録を確認できませんでした。"),
   ).toBeTruthy();
@@ -853,8 +891,13 @@ it("控えが不正で依頼文を確認できない帯は、破棄を出さず�
   ];
   mocks.listMessages.mockResolvedValue(saved);
   respond(discardable, "discarded_unreadable");
-  fireEvent.click(screen.getByRole("button", { name: "再試行" }));
-  fireEvent.click(await screen.findByRole("button", { name: "破棄" }));
+  fireEvent.click(screen.getByRole("button", { name: "もう一度確かめる" }));
+  const discard = await screen.findByRole("button", { name: "破棄" });
+  expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith(status, request);
+  expect(
+    screen.queryByText("少し時間をおいてから、もう一度確かめてください。"),
+  ).toBeNull();
+  fireEvent.click(discard);
   fireEvent.click(await screen.findByTestId("agent-run-discard-accept"));
   await waitFor(() => expect(chat.getState().messages).toEqual(saved));
 });
