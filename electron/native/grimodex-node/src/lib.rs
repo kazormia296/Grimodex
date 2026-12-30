@@ -1357,6 +1357,10 @@ mod narrative_freshness_restore_lock_tests {
             value["events"][0]["linkedSceneIds"],
             serde_json::json!(["s"])
         );
+        assert_eq!(
+            value["events"][0]["linkedSceneLinks"],
+            serde_json::json!([{"sceneId": "s", "kind": "unclassified"}])
+        );
         serde_json::json!([
             value["scenes"][0]["version"],
             value["events"][0]["version"],
@@ -16474,6 +16478,17 @@ impl Backend {
                     Some(context),
                 )
             },
+        )
+        .await
+    }
+
+    #[napi]
+    pub async fn agent_scene_event_set_kind(&self, payload: serde_json::Value) -> Result<String> {
+        canonical_agent_write_cmd(
+            Arc::clone(&self.state),
+            "payload",
+            payload,
+            agent_writes::agent_scene_event_set_kind_impl,
         )
         .await
     }

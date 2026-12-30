@@ -6624,8 +6624,8 @@ mod tests {
 
     fn restore_with_plot_thread_plan(
         scope: RestoreScope,
-        thread_id: &str,
-        after_node_id: &str,
+        plan: Option<(&str, &str)>,
+        expected_loss: Option<i64>,
     ) -> anyhow::Result<Vec<RawRow>> {
         let db = fixture();
         db.with_conn(|conn| {
@@ -6645,15 +6645,29 @@ mod tests {
                  VALUES ('later-scene', 'p1', 'scene', 'b');
                  UPDATE labels SET name = 'Changed' WHERE id = 'l1';",
             )?;
-            conn.execute(
-                "INSERT INTO plot_thread_plans (id, thread_id, after_node_id, note, sort_order)
-                 VALUES ('plan', ?1, ?2, 'Note', 'a')",
-                [thread_id, after_node_id],
-            )?;
+            if let Some((thread_id, after_node_id)) = plan {
+                conn.execute(
+                    "INSERT INTO plot_thread_plans (id, thread_id, after_node_id, note, sort_order)
+                     VALUES ('plan', ?1, ?2, 'Note', 'a')",
+                    [thread_id, after_node_id],
+                )?;
+            }
             Ok(())
         })?;
+        let preview =
+            project_snapshot_restore_context(&db, "p1".into(), "before-plan".into(), vec![scope])?;
         let payload = canonical_restore_payload(&db, "restore", "before-plan", vec![scope]);
-        assert!(!apply_project_snapshot_restore(&db, payload)?.no_op);
+        let restored = apply_project_snapshot_restore(&db, payload)?;
+        assert!(!restored.no_op);
+        assert_eq!(restored.dropped, preview.loss_notices);
+        assert_eq!(
+            restored
+                .dropped
+                .iter()
+                .find(|notice| notice.kind == "plot_thread_plans")
+                .map(|notice| notice.count),
+            expected_loss
+        );
         db.execute(
             "SELECT id, thread_id, after_node_id, note FROM plot_thread_plans",
             &[],
@@ -6664,7 +6678,7 @@ mod tests {
     #[test]
     fn restore_links_keeps_plot_thread_plan_and_scene() -> anyhow::Result<()> {
         assert_eq!(
-            restore_with_plot_thread_plan(RestoreScope::Body, "saved", "t1")?,
+            restore_with_plot_thread_plan(RestoreScope::Body, Some(("saved", "t1")), None)?,
             [raw(json!({
                 "id": "plan", "thread_id": "saved", "after_node_id": "t1", "note": "Note"
             }))]
@@ -6675,7 +6689,11 @@ mod tests {
     #[test]
     fn restore_links_clears_plot_thread_plan_position_for_missing_scene() -> anyhow::Result<()> {
         assert_eq!(
-            restore_with_plot_thread_plan(RestoreScope::Body, "saved", "later-scene")?,
+            restore_with_plot_thread_plan(
+                RestoreScope::Body,
+                Some(("saved", "later-scene")),
+                None,
+            )?,
             [raw(json!({
                 "id": "plan", "thread_id": "saved", "after_node_id": null, "note": "Note"
             }))]
@@ -6685,14 +6703,26 @@ mod tests {
 
     #[test]
     fn restore_links_removes_plot_thread_plan_for_missing_thread() -> anyhow::Result<()> {
-        assert!(restore_with_plot_thread_plan(RestoreScope::Body, "later", "t1")?.is_empty());
+        let rows =
+            restore_with_plot_thread_plan(RestoreScope::Body, Some(("later", "t1")), Some(1))?;
+        assert!(rows.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn restore_links_omits_plot_thread_plan_notice_without_plans() -> anyhow::Result<()> {
+        assert!(restore_with_plot_thread_plan(RestoreScope::Body, None, None)?.is_empty());
         Ok(())
     }
 
     #[test]
     fn restore_links_leaves_plot_thread_plan_untouched_without_body() -> anyhow::Result<()> {
         assert_eq!(
-            restore_with_plot_thread_plan(RestoreScope::Labels, "later", "later-scene")?,
+            restore_with_plot_thread_plan(
+                RestoreScope::Labels,
+                Some(("later", "later-scene")),
+                None,
+            )?,
             [raw(json!({
                 "id": "plan", "thread_id": "later", "after_node_id": "later-scene", "note": "Note"
             }))]

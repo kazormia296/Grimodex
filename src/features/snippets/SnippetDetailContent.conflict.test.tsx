@@ -6,6 +6,7 @@ import { getTableColumns } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { snippets } from "@/db/schema";
+import { markCodexContentAsAi } from "@/features/agent-writes/codex";
 import {
   externalDocumentStateKey,
   useExternalWriteStore,
@@ -18,11 +19,16 @@ import {
   detailDraftKey,
   type DocumentKey,
 } from "@/features/editor/document/documentKey";
+import * as storedBody from "@/features/editor/document/readStoredBody";
 import { claimCenterBody } from "@/features/editor/centerBodyClaims";
 import { registerStandaloneKeepMine } from "@/features/editor/standaloneKeepMine";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
-import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
+import {
+  discardAllAutoSaves,
+  flushAllAutoSaves,
+  hasAnyPendingOrFailedAutoSave,
+} from "@/hooks/useAutoSave";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import type { Snippet } from "./api";
@@ -213,6 +219,347 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+describe("断片の本文を打って戻した時の保存", () => {
+  const doc = (marks: object[] = []) =>
+    JSON.stringify({
+      type: "doc",
+      content: [
+        { type: "paragraph", content: [{ type: "text", text: "甲", marks }] },
+      ],
+    });
+  const mcpBody = doc([
+    {
+      type: "authorship",
+      attrs: {
+        source: "ai",
+        model: null,
+        timestamp: "2026-12-25T00:00:00.000000000+00:00",
+        chatMessageId: null,
+        traceId: null,
+      },
+    },
+  ]);
+  const forms = [
+    ["平文", "甲\r\n乙"],
+    ["HTML", "<p>甲</p>"],
+    ["AI", markCodexContentAsAi(doc(), { chatMessageId: "msg-1" })],
+    ["MCP", mcpBody],
+    ["空文字", ""],
+    ["空段落", "<p></p>"],
+    ["空の doc", JSON.stringify({ type: "doc", content: [] })],
+  ];
+
+  function openBody(content: string) {
+    row = { ...snippet, content };
+    const detail = openDetail(row);
+    const editor = detail.container.querySelector<
+      HTMLElement & { editor: Editor }
+    >(".ProseMirror")!.editor;
+    return { ...detail, editor };
+  }
+
+  function typeInBody(content: string) {
+    const detail = openBody(content);
+    const { editor } = detail;
+    act(() => {
+      editor.commands.insertContentAt(editor.state.doc.content.size - 1, "追");
+    });
+    expect(useEditorSessionStore.getState().isDocumentDirty(documentKey)).toBe(
+      true,
+    );
+    return detail;
+  }
+
+  function typeAndUndo(content: string) {
+    const detail = typeInBody(content);
+    act(() => {
+      detail.editor.commands.undo();
+    });
+    return detail;
+  }
+
+  async function keep(detail: ReturnType<typeof openDetail>, content: string) {
+    row = { ...row, content, version: 7 };
+    act(() => pushConflict(documentKey));
+    await act(async () => {
+      fireEvent.click(detail.getByTestId("external-edit-keep"));
+    });
+    expect(detail.queryByTestId(banner)).not.toBeInTheDocument();
+    await runDebounce();
+  }
+
+  it.each(forms)("%s：保持で外の変更を上書きしない", async (_, content) => {
+    const detail = typeAndUndo(content);
+    await keep(detail, "外の本文");
+    expect(row.content).toBe("外の本文");
+    expect(detail.onSave).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      "数字のルビ",
+      { type: "ruby", attrs: { base: "12", annotation: "じゅうに" } },
+    ],
+    ["文字内に改行のある JSON", { type: "text", text: "甲\n乙" }],
+  ] as const)(
+    "%s：保存後に打って戻すと、保持で外の本文を書き換えず帯を残す",
+    async (_, inline) => {
+      const detail = openBody("");
+      const { editor } = detail;
+      act(() => {
+        editor.commands.setContent({
+          type: "doc",
+          content: [{ type: "paragraph", content: [inline] }],
+        });
+      });
+      await runDebounce();
+      expect(write).toHaveBeenCalledOnce();
+      const saved = row.content;
+      expect(saved).toBe(editor.getHTML());
+      write.mockClear();
+
+      act(() => {
+        const end = editor.state.doc.content.size - 1;
+        editor.commands.insertContentAt(end, "追");
+        editor.commands.undo();
+      });
+      expect(editor.getHTML()).toBe(saved);
+      row = { ...row, content: "外の本文", version: 7 };
+      act(() => pushConflict(documentKey));
+      await act(async () => {
+        fireEvent.click(detail.getByTestId("external-edit-keep"));
+      });
+      await runDebounce();
+      expect(row.content).toBe("外の本文");
+      expect(write).not.toHaveBeenCalled();
+      expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
+      expect(detail.getByTestId(banner)).toBeInTheDocument();
+    },
+  );
+
+  it.each(forms)(
+    "%s：戻すだけで未保存の印と予約が外れる",
+    async (_, content) => {
+      const detail = typeAndUndo(content);
+      expect(
+        useEditorSessionStore.getState().isDocumentDirty(documentKey),
+      ).toBe(false);
+      expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
+      await runDebounce();
+      expect(detail.onSave).not.toHaveBeenCalled();
+    },
+  );
+
+  function editEnd(editor: Editor, command: "splitBlock" | "joinBackward") {
+    act(() => {
+      editor.commands.setTextSelection(editor.state.doc.content.size - 1);
+      editor.commands[command]();
+    });
+  }
+
+  it.each([
+    ["末尾に空行を足す", "<p>甲</p>", "splitBlock", "<p>甲</p><p></p>"],
+    ["末尾の空行を消す", "<p>甲</p><p></p>", "joinBackward", "<p>甲</p>"],
+    ["空の本文に空行を足す", "", "splitBlock", "<p></p><p></p>"],
+  ] as const)(
+    "%sと未保存の印が付き、本文が保存される",
+    async (_, before, command, after) => {
+      const { editor } = openBody(before);
+      editEnd(editor, command);
+      expect(editor.getHTML()).toBe(after);
+      expect(
+        useEditorSessionStore.getState().isDocumentDirty(documentKey),
+      ).toBe(true);
+      await runDebounce();
+      expect(row.content).toBe(after);
+      expect(
+        useEditorSessionStore.getState().isDocumentDirty(documentKey),
+      ).toBe(false);
+    },
+  );
+
+  it("末尾に空行を足して外で題だけが変わると、保持で本文だけを1回保存する", async () => {
+    const detail = openBody("<p>甲</p>");
+    editEnd(detail.editor, "splitBlock");
+    row = { ...row, title: "外の題" };
+    await keep(detail, row.content);
+    expect(write).toHaveBeenCalledOnce();
+    expect(write.mock.lastCall?.[0]).not.toHaveProperty("title");
+    expect(row).toMatchObject({ title: "外の題", content: "<p>甲</p><p></p>" });
+  });
+
+  it("欄が見出しの後に補った空行だけなら、保持で外の本文を上書きしない", async () => {
+    const detail = typeAndUndo("<h2>甲</h2>");
+    expect(detail.editor.getHTML()).toBe("<h2>甲</h2><p></p>");
+    await keep(detail, "外の本文");
+    expect(write).not.toHaveBeenCalled();
+    expect(row.content).toBe("外の本文");
+  });
+
+  it("末尾に空行を足して題も変えると両方が保存される", async () => {
+    const { editor, editTitle } = openBody("<p>甲</p>");
+    editEnd(editor, "splitBlock");
+    editTitle();
+    await runDebounce();
+    expect(row).toMatchObject({
+      title: draftTitle,
+      content: "<p>甲</p><p></p>",
+    });
+  });
+
+  it("続けて打つ間は本文を読み直さず、保存後は新しい土台と比べる", async () => {
+    const { editor } = typeInBody("<p>甲</p>");
+    const read = vi.spyOn(storedBody, "readStoredBody");
+    act(() => {
+      editor.commands.insertContentAt(3, "乙");
+    });
+    expect(read).not.toHaveBeenCalled();
+    await runDebounce();
+    expect(row.content).toBe("<p>甲追乙</p>");
+    act(() => {
+      editor.commands.deleteRange({ from: 2, to: 4 });
+    });
+    await runDebounce();
+    expect(row.content).toBe("<p>甲</p>");
+  });
+
+  it("本文を戻しても題の予約は残り、保持で題だけを書く", async () => {
+    const detail = typeInBody("甲");
+    detail.editTitle();
+    act(() => {
+      detail.editor.commands.undo();
+    });
+    expect(hasAnyPendingOrFailedAutoSave()).toBe(true);
+    await keep(detail, "外の本文");
+    expect(row).toMatchObject({ title: draftTitle, content: "外の本文" });
+    expect(write.mock.lastCall?.[0]).not.toHaveProperty("content");
+  });
+
+  async function startWrite() {
+    const original = write.getMockImplementation()!;
+    let finish!: () => void;
+    write.mockImplementationOnce(
+      (payload) =>
+        new Promise((resolve) => {
+          finish = () => resolve(original(payload));
+        }),
+    );
+    await runDebounce();
+    expect(write).toHaveBeenCalledOnce();
+    return finish;
+  }
+
+  it("題の保存中に本文を打って戻しても、保存後に未保存の印が残らない", async () => {
+    const detail = typeAndUndo("甲");
+    detail.editTitle();
+    const finish = await startWrite();
+    await act(async () => {
+      detail.editor.commands.insertContentAt(2, "追");
+      detail.editor.commands.undo();
+      finish();
+    });
+    await runDebounce();
+    expect(row).toMatchObject({ title: draftTitle, content: "甲" });
+    expect(write).toHaveBeenCalledOnce();
+    expect(useEditorSessionStore.getState().isDocumentDirty(documentKey)).toBe(
+      false,
+    );
+  });
+
+  it("本文の保存中に戻した場合は、先の保存後に戻した本文を書く", async () => {
+    const detail = typeInBody("甲");
+    const finish = await startWrite();
+    await act(async () => {
+      detail.editor.commands.undo();
+      finish();
+    });
+    await runDebounce();
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(row.content).toBe("<p>甲</p>");
+  });
+
+  it("本文の保存中に戻して保持を押すと、先の保存後に戻した本文を書く", async () => {
+    const detail = typeInBody("<p>甲</p>");
+    const finish = await startWrite();
+    expect(write.mock.lastCall?.[0].content).toBe("<p>甲追</p>");
+    act(() => {
+      detail.editor.commands.undo();
+      pushConflict(documentKey);
+    });
+    await act(async () => {
+      fireEvent.click(detail.getByTestId("external-edit-keep"));
+    });
+    await act(async () => finish());
+    await runDebounce();
+    expect(row.content).toBe("<p>甲</p>");
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(detail.queryByTestId(banner)).not.toBeInTheDocument();
+    expect(useEditorSessionStore.getState().isDocumentDirty(documentKey)).toBe(
+      false,
+    );
+  });
+
+  it("本文の保存中に戻して保持を押し、先の保存が版違いで失敗しても外の本文を上書きしない", async () => {
+    const detail = typeInBody("<p>甲</p>");
+    const finish = await startWrite();
+    expect(write.mock.lastCall?.[0]).toMatchObject({
+      baseVersion: 3,
+      content: "<p>甲追</p>",
+    });
+    row = { ...row, content: "外の本文", version: 7 };
+    act(() => pushConflict(documentKey));
+    act(() => {
+      detail.editor.commands.undo();
+    });
+    await act(async () => {
+      fireEvent.click(detail.getByTestId("external-edit-keep"));
+    });
+    await act(async () => finish());
+    await expect(write.mock.results[0].value).resolves.toEqual(rejectedWrite());
+    await runDebounce();
+    expect(detail.getByTestId(banner)).toBeInTheDocument();
+    expect(row.content).toBe("外の本文");
+
+    const keepAgain = detail.getByTestId("external-edit-keep");
+    expect(keepAgain).toBeEnabled();
+    await act(async () => {
+      fireEvent.click(keepAgain);
+    });
+    await runDebounce();
+    expect(row.content).toBe("外の本文");
+    expect(write).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["同じ文", "甲", "甲", false],
+    ["打ち足した文", "甲", "<p>甲追</p>", false],
+    ["平文から HTML に変わった文", "甲", "<p>甲</p>", true],
+    ["別の文", "甲", "外の本文", true],
+    ["末尾に空行を足した文", "<p>甲</p>", "<p>甲</p><p></p>", true],
+    ["末尾の空行を消した文", "<p>甲</p><p></p>", "<p>甲</p>", true],
+    ["打ち足した文と末尾の空行だけが違う文", "甲", "<p>甲追</p><p></p>", true],
+  ] as const)(
+    "保持後に打ち足す時、保存先が%sか照合する",
+    async (_, before, content, conflict) => {
+      const detail = typeAndUndo(before);
+      await keep(detail, content);
+      act(() => {
+        detail.editor.commands.insertContentAt(2, "追");
+      });
+      await runDebounce();
+      if (conflict) {
+        expect(detail.getByTestId(banner)).toBeInTheDocument();
+        expect(row.content).toBe(content);
+        expect(write).not.toHaveBeenCalled();
+      } else {
+        expect(detail.queryByTestId(banner)).not.toBeInTheDocument();
+        expect(row.content).toBe(detail.editor.getHTML());
+        expect(write).toHaveBeenCalledOnce();
+      }
+    },
+  );
 });
 
 describe("断片の詳細欄の保存競合", () => {

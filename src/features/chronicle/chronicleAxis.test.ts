@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   effectiveDays,
+  undatedEventIds,
   clampPxPerDay,
   fitAll,
   zoomAt,
@@ -78,7 +79,7 @@ describe("effectiveDays", () => {
     expect(r.byId.get("a")).toEqual({ startDay: 0, endDay: 100 });
   });
 
-  it("mixed input keeps dated coordinates and puts undated proxies after the dated range", () => {
+  it("mixed input keeps dated coordinates without extending the calendar range for undated proxies", () => {
     const r = effectiveDays([
       ev("z", "a2", null, null),
       ev("y", "a0", 5, 8),
@@ -97,11 +98,11 @@ describe("effectiveDays", () => {
       startDay: 10.5,
       endDay: null,
     });
-    // 日付未設定だけを ordinal 順に並べ、実日付範囲の直後へ proxy 配置する。
+    // 日付未設定の仮位置は日付軸の表示範囲を広げない。
     expect(r.byId.get("x")).toEqual({ startDay: 11.5, endDay: null });
     expect(r.byId.get("z")).toEqual({ startDay: 12.5, endDay: null });
     expect(r.dataStart).toBe(5);
-    expect(r.dataEnd).toBe(12.5);
+    expect(r.dataEnd).toBe(10.5);
   });
 
   it("mixed input proxy order tie-breaks equal ordinals by id string", () => {
@@ -114,7 +115,7 @@ describe("effectiveDays", () => {
     expect(r.byId.get("a")).toEqual({ startDay: 26, endDay: null });
     expect(r.byId.get("b")).toEqual({ startDay: 27, endDay: null });
     expect(r.dataStart).toBe(20);
-    expect(r.dataEnd).toBe(27);
+    expect(r.dataEnd).toBe(25);
   });
 
   it("sequence mode only when every startTime is missing; ranks in cmpKeys order", () => {
@@ -141,6 +142,19 @@ describe("effectiveDays", () => {
     expect(r.byId.get("a")).toEqual({ startDay: 0, endDay: null });
     expect(r.byId.get("b")).toEqual({ startDay: 1, endDay: null });
     expect(r.dataEnd).toBe(1);
+  });
+});
+
+describe("undatedEventIds", () => {
+  it("returns only undated events by creation time with id tie-breaks", () => {
+    expect(
+      undatedEventIds([
+        { ...ev("later", "a0", null), createdAt: "2026-03-03" },
+        { ...ev("dated", "a0", 10), createdAt: "2026-03-01" },
+        { ...ev("b", "a2", null), createdAt: "2026-03-02" },
+        { ...ev("a", "a1", null), createdAt: "2026-03-02" },
+      ]),
+    ).toEqual(["a", "b", "later"]);
   });
 });
 

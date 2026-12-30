@@ -1446,6 +1446,39 @@ describe("Mastra の道具だけの返答の保存", () => {
     expect(legacy.runAgentLoop).not.toHaveBeenCalled();
   });
 
+  it.each(["開始前", "開始拒否後"])(
+    "Mastra-only の書き換えを%sに断るときは、今回の制限を通知する",
+    async (when) => {
+      const { ensureAgentRunInterruptTranslations } =
+        await import("./agentRunInterruptTranslations");
+      ensureAgentRunInterruptTranslations();
+      const error = vi.spyOn(toast, "error").mockReturnValue("test");
+      useChatStore.setState({
+        sessionAgentToolsSnapshot: AGENT_TOOLS.filter(
+          ({ name }) => name === "create_foreshadow",
+        ),
+      });
+      if (when === "開始拒否後") {
+        vi.spyOn(engine, "createMastraTurnAttempt").mockReturnValueOnce({
+          preflight: Promise.resolve(false),
+          skip: () => false,
+          run: async () => ({ kind: "fallback" }),
+          release: vi.fn(),
+        });
+      }
+      await useChatStore
+        .getState()
+        .sendMessage("書き換えて", undefined, { _mastraOnly: true });
+      expect(error).toHaveBeenCalledExactlyOnceWith(
+        "今回は、AI が書き換えることはできません。",
+      );
+      expect(useChatStore.getState().error).toBe(
+        i18next.t("agentRunInterrupt.rewriteUnavailable"),
+      );
+      expect(legacy.runAgentLoop).not.toHaveBeenCalled();
+    },
+  );
+
   it.each(["経路非対応", "書換え道具が未受付"])(
     "Mastra-only 送信は %s なら旧経路を使わない",
     async (failure) => {

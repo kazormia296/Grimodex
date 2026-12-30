@@ -94,7 +94,7 @@ export interface ChronicleSnapshotInput {
   events: EventRow[];
   participants: ParticipantRow[];
   relations: EventRelationRow[];
-  sceneEvents: { sceneId: string; eventId: string }[];
+  sceneEvents: SceneEventRow[];
   calendar: ChronicleCalendar | null;
   /** スナップショットに載せる人物 codexId（C4 の pickSnapshotCharacters で絞り込み済み）。 */
   characterIds: string[];
@@ -325,12 +325,14 @@ function deriveUnresolvedCausal(
 function deriveOffpageEvents(
   anchor: ChronicleAnchor,
   events: EventRow[],
-  sceneEvents: { sceneId: string; eventId: string }[],
+  sceneEvents: SceneEventRow[],
   calendar: ChronicleCalendar | null,
   lang: DateLang,
   revealOf: ReturnType<typeof chronicleRevealMarks>,
 ): SnapshotEvent[] {
-  const stamped = new Set(sceneEvents.map((se) => se.eventId));
+  const stamped = new Set(
+    sceneEvents.filter((se) => se.kind !== "touch").map((se) => se.eventId),
+  );
   const kindRank = (k: EventRow["kind"]) => (k === "generic" ? 1 : 0); // birth/death 優先
   return events
     .filter((e) => !stamped.has(e.id))

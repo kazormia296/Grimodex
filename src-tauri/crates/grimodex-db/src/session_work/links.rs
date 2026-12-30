@@ -7,8 +7,8 @@ use super::write::{
 };
 use super::{
     evidence_from_links, is_valid_effect_outcome, transition, DoneBy, LinkKind, LinkOutcome,
-    PlanStatus, Result, SessionPlan, SessionTask, SessionWorkError, ToolEffect, TransitionActor,
-    WorkTaskCompletionEvidence, WorkTaskStatus,
+    PlanStatus, Result, SessionPlan, SessionTask, SessionWorkError, StoredLinkValue, ToolEffect,
+    TransitionActor, WorkTaskCompletionEvidence, WorkTaskStatus,
 };
 use crate::Database;
 
@@ -165,6 +165,58 @@ pub fn main_resolve_stale_stage_links(
            )",
         [project_id, chat_session_id],
     )?)
+}
+
+impl SessionPlan {
+    /// 回の回収後、呼び手の取引内で同じ会話の古い承認待ちだけを閉じる。
+    /// 承認が pending のまま中断した回も、承認自体は変えずに結び付きを failed で閉じる。
+    /// Mastra の再開対応までは、再開可能な回には結び付きを作らない。
+    pub fn main_resolve_stale_approval_links(
+        conn: &Connection,
+        project_id: &str,
+        chat_session_id: &str,
+    ) -> Result<usize> {
+        // 終端の片付けで resolved の判定が消えた場合も、未実行とは断定できない。
+        Ok(conn.execute(
+            "WITH approvals AS (
+                 SELECT i.interaction_id, i.status, i.resolution, r.status AS run_status
+                 FROM agent_run_interactions i JOIN agent_runs r USING (run_id, root_run_id, chat_session_id)
+                 WHERE r.project_id = ?1 AND r.chat_session_id = ?2 AND i.kind = 'approval'
+             )
+             UPDATE session_work_task_links AS link
+             SET outcome = CASE WHEN EXISTS (
+                     SELECT 1 FROM approvals WHERE interaction_id = link.ref_id
+                       AND status = 'resolved' AND resolution IS NOT 'rejected'
+                 ) THEN 'unknown' ELSE 'failed' END,
+                 updated_at = datetime('now')
+             WHERE kind = 'tool_call' AND effect IN ('stage', 'mutate', 'destructive')
+               AND outcome = 'pending_approval'
+               AND task_id IN (
+                   SELECT t.task_id FROM session_work_tasks t
+                   JOIN session_work_plans p USING (plan_id, project_id)
+                   WHERE p.project_id = ?1 AND p.chat_session_id = ?2
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM approvals WHERE interaction_id = link.ref_id
+                     AND run_status IN ('running', 'waiting_user', 'waiting_approval', 'finalizing')
+               )",
+            [project_id, chat_session_id],
+        )?)
+    }
+
+    /// 承認待ちを除く進行中の手順がちょうど一つの時だけ、提案先を返す。
+    pub fn proposal_candidate(tasks: &[SessionTask]) -> Option<&SessionTask> {
+        let mut candidates = tasks.iter().filter(|task| {
+            task.status == WorkTaskStatus::InProgress
+                && !task.links.iter().any(|link| {
+                    link.kind == LinkKind::ToolCall
+                        && link.outcome
+                            == Some(StoredLinkValue::Known(LinkOutcome::PendingApproval))
+                })
+        });
+        let candidate = candidates.next()?;
+        candidates.next().is_none().then_some(candidate)
+    }
 }
 
 /// 本文保存・取り消し・破棄の取引内でのみ呼ぶ。手順の正本は保護された link。

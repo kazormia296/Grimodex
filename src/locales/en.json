@@ -5012,7 +5012,8 @@
         "map_source_links": "Map source references",
         "snippet_source_message": "Snippet source chat messages",
         "analysis_run_links": "Analysis run links",
-        "analysis_annotations": "Analysis annotations"
+        "analysis_annotations": "Analysis annotations",
+        "plot_thread_plans": "Plot plans"
       }
     }
   },
@@ -6452,6 +6453,7 @@
     "noScene": "No scene"
   },
   "chronicle": {
+    "undatedColumn": "No date",
     "newEvent": "New event",
     "untitled": "Untitled event",
     "detail": {
@@ -6644,6 +6646,10 @@
     "pull": "Pull from scene",
     "pullHint": "Read the linked scene's story-time into this event",
     "linkedScenes": "Linked scenes",
+    "sceneLinkKind": "Link type",
+    "sceneLinkDraw": "Depicts",
+    "sceneLinkTouch": "Mentions",
+    "sceneLinkUnclassified": "Unclassified",
     "linkScene": "Link a scene",
     "linkSceneSearch": "Search scenes…",
     "noLinkedScenes": "No linked scenes",
