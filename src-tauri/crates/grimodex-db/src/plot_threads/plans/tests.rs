@@ -168,6 +168,24 @@ fn author_edits_unplaced_plans_without_feed_and_thread_delete_cascades() -> anyh
 }
 
 #[test]
+fn deleting_scene_clears_position_but_keeps_plan() -> anyhow::Result<()> {
+    let db = seeded()?;
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO plot_thread_plans(id,thread_id,after_node_id,sort_order)
+                VALUES ('a','t','s','a0');
+             DELETE FROM tree_nodes WHERE id='s';",
+        )?;
+        Ok(())
+    })?;
+    let rows = list(&db, "p")?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], "a");
+    assert_eq!(rows[0].get("after_node_id"), Some(&serde_json::Value::Null));
+    Ok(())
+}
+
+#[test]
 fn valid_non_author_routes_cannot_write_plans() -> anyhow::Result<()> {
     let db = seeded()?;
     let existing = plan("a");
