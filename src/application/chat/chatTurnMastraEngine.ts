@@ -444,7 +444,7 @@ export function createMastraTurnAttempt(
               context.isSessionVisible,
             );
         let unwatchVisibility: (() => void) | undefined;
-        let sessionVisible = true;
+        let sessionVisible: boolean;
         let visibilityRevision = 0;
         const syncVisibility = () => {
           if (context.signal.aborted) return;
@@ -518,7 +518,7 @@ export function createMastraTurnAttempt(
         const requestMaxOutputTokens =
           route.outputBudget.requestMaxOutputTokens ?? route.wireOutputTokens;
         const thinking = route.thinking.thinking;
-        const request: Omit<MastraAgentTurnStartRequest, "writerSessionId"> = {
+        const base: Omit<MastraAgentTurnStartRequest, "writerSessionId"> = {
           ...(context.stream ? { agentOff: true } : {}),
           turnId: input.turnId,
           chatSessionId: context.chatSessionId,
@@ -626,6 +626,9 @@ export function createMastraTurnAttempt(
         try {
           // 保存や Native の終了は表示側から分からない。未受理の同じ要求だけを再確認する。
           for (;;) {
+            // 受付待ちの間にも会話は切り替わる。受理後はこの値との差だけを通知する。
+            sessionVisible = context.isSessionVisible();
+            const request = { ...base, sessionVisible };
             outcome = await dependencies.startMastraAgentTurn(request, () => {
               context.checkRunningAuthority();
               if (context.signal.aborted) return false;

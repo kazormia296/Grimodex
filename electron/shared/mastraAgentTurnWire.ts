@@ -330,6 +330,8 @@ export interface MastraAgentTurnStartRequest {
   readonly turnId: string;
   /** The chat session (`sessionIdForPersist ?? activeSessionId`); one turn per sender and session. */
   readonly chatSessionId: string;
+  /** 開始要求時の会話の表示状態。未指定の従来の要求は表示中として扱う。 */
+  readonly sessionVisible?: boolean;
   /** Renderer recorder session used as the native writerSessionId. */
   readonly writerSessionId: string;
   /**
@@ -952,6 +954,15 @@ function parseMessages(
   return { ok: true, total };
 }
 
+function validSessionVisibility(
+  entries: ReadonlyMap<string, unknown>,
+): boolean {
+  return (
+    !entries.has("sessionVisible") ||
+    typeof entries.get("sessionVisible") === "boolean"
+  );
+}
+
 /**
  * Checks a start request: exact keys, a UUID turn ID, trimmed session IDs,
  * the scope fields (`projectId`, boolean `projectLoaded`, `currentSceneId`,
@@ -965,8 +976,9 @@ export function parseMastraAgentTurnStartRequest(
 ): MastraAgentTurnParse<MastraAgentTurnStartRequest> {
   const entries = plainEntries(value);
   if (entries === null) return fail("not-object");
-  const issue = keyIssue(entries, START_KEYS, ["agentOff"]);
+  const issue = keyIssue(entries, START_KEYS, ["agentOff", "sessionVisible"]);
   if (issue !== null) return fail(issue);
+  if (!validSessionVisibility(entries)) return fail("session-visible");
   if (!isMastraAgentTurnId(entries.get("turnId"))) return fail("turn-id");
   if (!isTrimmedId(entries.get("chatSessionId"))) {
     return fail("chat-session-id");
@@ -1098,11 +1110,7 @@ export function parseMastraAgentTurnCancelRequest(
   const issue = keyIssue(entries, ["turnId"], ["sessionVisible"]);
   if (issue !== null) return fail(issue);
   if (!isMastraAgentTurnId(entries.get("turnId"))) return fail("turn-id");
-  if (
-    entries.has("sessionVisible") &&
-    typeof entries.get("sessionVisible") !== "boolean"
-  )
-    return fail("session-visible");
+  if (!validSessionVisibility(entries)) return fail("session-visible");
   return { ok: true, value: value as MastraAgentTurnCancelRequest };
 }
 

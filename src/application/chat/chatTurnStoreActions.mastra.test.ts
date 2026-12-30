@@ -990,6 +990,25 @@ describe("Mastra の道具だけの返答の保存", () => {
     expect(legacy.runAgentLoop).not.toHaveBeenCalled();
   });
 
+  it("開始要求に直前の非表示を載せ、初回受理までに戻れば表示を通知する", async () => {
+    mastraMocks.listenProgress.mockImplementationOnce(async () => {
+      useChatStore.setState({ activeSessionId: "other" });
+      return vi.fn();
+    });
+    const respondNow = mastraMocks.start.getMockImplementation()!;
+    mastraMocks.start.mockImplementationOnce((request, dispatch) =>
+      respondNow(request, () => {
+        const dispatched = dispatch();
+        useChatStore.setState({ activeSessionId: session.id });
+        return dispatched;
+      }),
+    );
+    await useChatStore.getState().sendMessage("test");
+    const request = mastraMocks.start.mock.calls[0]![0];
+    expect(request.sessionVisible).toBe(false);
+    expect(mastraMocks.visibility.mock.calls).toEqual([[request.turnId, true]]);
+  });
+
   it("初回の send-accepted より前に会話を離れたら受理時に非表示を通知する", async () => {
     const respondNow = mastraMocks.start.getMockImplementation()!;
     mastraMocks.start.mockImplementationOnce((request, dispatch) =>

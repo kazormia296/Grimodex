@@ -330,6 +330,15 @@ describe("parseMastraAgentTurnStartRequest", () => {
     if (parsed.ok) expect(parsed.value).toBe(request);
   });
 
+  it("開始時の表示状態は省略または boolean だけを受ける", () => {
+    for (const sessionVisible of [false, true]) {
+      expect(issueOf(start({ sessionVisible }))).toBeNull();
+    }
+    for (const sessionVisible of [undefined, null, 1, "false"]) {
+      expect(issueOf(start({ sessionVisible }))).toBe("session-visible");
+    }
+  });
+
   it("accepts null segments and tail, all supported providers and the optional route keys", () => {
     for (const provider of MASTRA_AGENT_TURN_PROVIDERS) {
       expect(

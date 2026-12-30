@@ -9372,6 +9372,66 @@ describe("MP-5 main-owned question holds", () => {
     expect(h.owner.activeTurnCount()).toBe(0);
   });
 
+  it.each([
+    ["非表示", false, ["get_ui_state"]],
+    [
+      "表示中",
+      true,
+      ["run_app_command", "get_ui_state", "apply_layout_preset"],
+    ],
+  ] as const)(
+    "%sの会話では初回送信から画面操作の定義を出し分ける",
+    async (_, sessionVisible, expected) => {
+      const h = harness();
+      const { context } = h.newContext();
+      const request = startRequest(TURN_A, {
+        sessionVisible,
+        tools: ["run_app_command", "get_ui_state", "apply_layout_preset"],
+      });
+      completed(await h.owner.start(context, request));
+      expect(h.sends[0]?.args.tools.map(({ name }) => name)).toEqual(expected);
+    },
+  );
+
+  it("初回送信の準備中に会話を離れたら定義は残し、画面操作だけを断って完了する", async () => {
+    const h = harness({
+      runTurn: driveCoreReadOwnerLoop,
+      responses: [
+        {
+          stopReason: "tool_use",
+          blocks: [
+            {
+              type: "tool_use",
+              id: "command",
+              name: "run_app_command",
+              input: { command: "focusScenes" },
+            },
+          ],
+        },
+      ],
+    });
+    const { context } = h.newContext();
+    h.hooks.onAppend = (types) => {
+      if (!types.includes("request.dispatched")) return;
+      h.hooks.onAppend = null;
+      expect(h.sends).toHaveLength(0);
+      h.owner.cancel(context, { turnId: TURN_A, sessionVisible: false });
+    };
+    const request = startRequest(TURN_A, {
+      sessionVisible: true,
+      tools: ["run_app_command"],
+    });
+    const result = completed(await h.owner.start(context, request));
+    expect(h.sends[0]?.args.tools.map(({ name }) => name)).toEqual([
+      "run_app_command",
+    ]);
+    expect(questionDeliveries).toHaveLength(0);
+    expect(result.loopResult?.toolCallRecords[0]?.resultSummary).toBe(
+      "Tool not available this turn: run_app_command",
+    );
+    expect(result.loopResult?.stoppedReason).toBe("completed");
+  });
+
   it("会話を離れた間は画面操作を提示・実行せず、戻った次の送信で復元する", async () => {
     const operations = ["run_app_command", "apply_layout_preset"] as const;
     const tools = [...operations, "get_ui_state"] as const;

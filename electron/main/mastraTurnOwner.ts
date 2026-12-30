@@ -2388,7 +2388,7 @@ export function createMastraTurnOwner(
       projectId: request.projectId,
       projectLoaded: request.projectLoaded,
       chatSessionId: request.chatSessionId,
-      sessionVisible: true,
+      sessionVisible: request.sessionVisible ?? true,
       writerSessionId: request.writerSessionId,
       currentSceneId: request.currentSceneId,
       chatMessageId: request.chatMessageId,
