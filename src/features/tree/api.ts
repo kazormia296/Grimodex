@@ -1,6 +1,6 @@
 import { db } from "@/db/client";
 import { treeNodes } from "@/db/schema";
-import { eq, and, isNull, inArray } from "drizzle-orm";
+import { eq, and, isNull, isNotNull, inArray } from "drizzle-orm";
 import { buildUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
 import { extractPlacedBeatPreviewFromString } from "@/features/editor/beat/placedBeatPreview";
 import { handOffSceneVersion } from "@/features/editor/sceneVersionHandoff";
@@ -280,6 +280,26 @@ export async function listNodes(
     .select(treeNodeLiteColumns())
     .from(treeNodes)
     .where(and(eq(treeNodes.projectId, projectId), notArchived));
+}
+
+export async function listArchivedScenes(projectId: string) {
+  return db
+    .select({
+      id: treeNodes.id,
+      title: treeNodes.title,
+      sourceUri: treeNodes.sourceUri,
+      archivedAt: treeNodes.archivedAt,
+    })
+    .from(treeNodes)
+    .where(
+      and(
+        eq(treeNodes.projectId, projectId),
+        eq(treeNodes.nodeType, "scene"),
+        isNotNull(treeNodes.archivedAt),
+        isNotNull(treeNodes.sourceUri),
+      ),
+    )
+    .orderBy(treeNodes.sourceUri, treeNodes.id);
 }
 
 /** Includes archived nodes — for external mount reconciliation only. */

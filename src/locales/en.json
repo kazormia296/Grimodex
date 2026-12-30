@@ -5455,6 +5455,23 @@
     }
   },
   "externalMount": {
+    "missingScenes": {
+      "notice_one": "{{count}} scene from external folders can no longer be found.",
+      "notice_other": "{{count}} scenes from external folders can no longer be found.",
+      "view": "View scenes",
+      "keep": "Keep in app",
+      "dismiss": "Dismiss notice",
+      "kept_one": "Kept {{count}} scene in the app.",
+      "kept_other": "Kept {{count}} scenes in the app.",
+      "title": "Missing scenes",
+      "trash": "You can delete scenes you don't need here. Deleted scenes go to the Trash.",
+      "noTrash": "You can delete scenes you don't need here. The trash is turned off, so deleted scenes will not go to the trash.",
+      "delete": "Delete",
+      "close": "Close",
+      "empty": "There are no missing scenes.",
+      "returnedOne": "The missing scene \"{{title}}\" is back with the text from the file. The previous text is in Revision History.",
+      "returnedMany": "{{count}} missing scenes are back with the text from their files. The previous text is in each scene's Revision History."
+    },
     "title": "External MD Roots",
     "description": "Mount a folder of Markdown files. Files sync bidirectionally; Git is managed externally.",
     "remove": "Remove mount",

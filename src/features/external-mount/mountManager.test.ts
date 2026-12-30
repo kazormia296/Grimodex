@@ -3567,6 +3567,81 @@ describe("外部フォルダの照合", () => {
       expectUntouched();
     });
 
+    const rows = (...ids: string[]) =>
+      mockListAllNodes.mockResolvedValue([
+        folder,
+        scene("a"),
+        scene("b"),
+        ...ids.map((id) => ({
+          ...scene(id),
+          title: id === "old" ? "雨の夜" : id,
+          archivedAt,
+        })),
+      ]);
+    const oneNotice =
+      "見つからなくなっていたシーン「雨の夜」が戻りました。本文はファイルの内容です。前の本文はリビジョン履歴にあります。";
+
+    it.each(["起動", "added"] as const)(
+      "本文が違う 1 件は題を添えて知らせる（%s）",
+      async (kind) => {
+        rows("old");
+        if (kind === "起動") await initializeExternalMounts();
+        else await notify(kind);
+        expect(vi.mocked(toast.info).mock.calls).toEqual([[oneNotice]]);
+      },
+    );
+
+    it("本文が違う複数の場面は件数で 1 回知らせる", async () => {
+      rows("old", "old2");
+      mockRegisterMount.mockResolvedValue(
+        scanFiles("a.md", "b.md", "old.md", "old2.md"),
+      );
+      mockLoadSceneContent.mockImplementation(async (id: string) =>
+        id.startsWith("old") ? previous : body,
+      );
+      await initializeExternalMounts();
+      expect(vi.mocked(toast.info).mock.calls).toEqual([
+        [
+          "見つからなくなっていたシーン 2 件が戻りました。本文はファイルの内容です。前の本文は、それぞれのリビジョン履歴にあります。",
+        ],
+      ]);
+    });
+
+    it("本文が同じ場面は知らせにも件数にも入れない", async () => {
+      rows("old", "old2");
+      mockRegisterMount.mockResolvedValue(
+        scanFiles("a.md", "b.md", "old.md", "old2.md"),
+      );
+      await initializeExternalMounts();
+      expect(callsFor(mockUpdateNode, "old2")).toContainEqual([
+        "old2",
+        expect.objectContaining({ archivedAt: null }),
+      ]);
+      expect(vi.mocked(toast.info).mock.calls).toEqual([[oneNotice]]);
+    });
+
+    it("保管のままの場面は知らせず、表示中にできた時に知らせる", async () => {
+      rows("old");
+      let persisted = previous;
+      mockLoadSceneContent.mockImplementation(async (id: string) =>
+        id === "old" ? persisted : body,
+      );
+      await mockUpdateNode.withImplementation(
+        async (id, patch) => {
+          if (id === "old" && patch.archivedAt === null)
+            throw new Error("busy");
+        },
+        async () => {
+          await initializeExternalMounts();
+        },
+      );
+      expect(callsFor(mockSaveSceneContent, "old")).toHaveLength(1);
+      expect(toast.info).not.toHaveBeenCalled();
+      persisted = body;
+      await notify("added");
+      expect(vi.mocked(toast.info).mock.calls).toEqual([[oneNotice]]);
+    });
+
     it("最新の版が同じ本文の時は整理の対象にならない版を残し直す", async () => {
       mockWriteRevision.mockResolvedValueOnce({ created: false });
       await initializeExternalMounts();
@@ -3774,6 +3849,28 @@ describe("外部フォルダの照合", () => {
         expect(mockWriteExternalFile).not.toHaveBeenCalled();
       },
     );
+
+    it("本文保存に失敗し、ファイルも元の本文に戻った時は置換を知らせない", async () => {
+      failAt = "body";
+      await initializeExternalMounts();
+      expect(row.archivedAt).toBe(archivedAt);
+      failAt = null;
+      const scan = scanFiles("a.md", "b.md", "old.md");
+      mockScanMount.mockResolvedValue({
+        ...scan,
+        files: scan.files.map((file) =>
+          file.relPath === "old.md" ? { ...file, content: "Before.\n" } : file,
+        ),
+      });
+      await handleFileEvent({
+        kind: "added",
+        rootId: root.id,
+        relPath: "old.md",
+      });
+      expect(row.archivedAt).toBeNull();
+      expect(rowBody).toBe(previous);
+      expect(toast.info).not.toHaveBeenCalled();
+    });
 
     it("通知で止まった場面は失敗として残り、次の通知で表示にする", async () => {
       useExternalRootStore.setState({ roots: [root] });

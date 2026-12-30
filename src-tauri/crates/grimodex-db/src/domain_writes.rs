@@ -4401,12 +4401,28 @@ pub fn tree_node_create_wire_with_authority(
         } else {
             0
         };
+        // 一覧から直接削除した場面を同じファイルに結び直す時だけ、記録の保管日時を使う。
+        let archived_at = if payload.origin == NarrativeChangeOrigin::Undo
+            && payload.node_type == "scene"
+            && payload.source_uri.is_some()
+        {
+            tx.query_row(
+                "SELECT json_extract(before_json, '$.nodes[0].archivedAt') FROM undo_journal
+                  WHERE id = ?1 AND project_id = ?2 AND entity_id = ?3 AND op_kind = 'delete'
+                    AND json_extract(before_json, '$.nodes[0].id') = ?3
+                    AND json_extract(before_json, '$.nodes[0].sourceUri') = ?4",
+                params![payload.undo_journal_id, payload.project_id, payload.id, payload.source_uri],
+                |row| row.get::<_, Option<String>>(0),
+            ).optional()?.flatten()
+        } else {
+            None
+        };
         Database::execute_with_conn(
             &tx,
             "INSERT INTO tree_nodes
               (id, project_id, parent_id, node_type, title, sort_order, synopsis, status,
-               source_uri, source_mtime, content, char_count, created_at, updated_at, version)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, ?14)",
+               source_uri, source_mtime, content, char_count, created_at, updated_at, version, archived_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, ?14, ?15)",
             &[
                 Value::String(payload.id.clone()),
                 Value::String(payload.project_id.clone()),
@@ -4428,6 +4444,7 @@ pub fn tree_node_create_wire_with_authority(
                 Value::from(char_count),
                 Value::String(now.clone()),
                 Value::from(version),
+                archived_at.map_or(Value::Null, Value::String),
             ],
             "run",
         )?;
@@ -4594,6 +4611,129 @@ mod tree_create_undo_guard;
 #[path = "tree_delete_redo_guard.rs"]
 mod tree_delete_redo_guard;
 
+/// 親から順にたどり、章の削除対象と、配下ごと直下へ移す行を分ける。
+fn split_mount_children(nodes: Vec<Value>) -> (Vec<Value>, Vec<Value>) {
+    let mut hidden = HashSet::new();
+    let mut carried = HashSet::new();
+    let mut kept = Vec::new();
+    let mut remaining = Vec::new();
+    for (index, node) in nodes.into_iter().enumerate() {
+        let id = node["id"].as_str().unwrap_or_default().to_owned();
+        let parent = node["parentId"].as_str().unwrap_or_default();
+        let archived = !node["archivedAt"].is_null();
+        let inside = hidden.contains(parent);
+        if carried.contains(parent) {
+            carried.insert(id);
+        } else if index > 0
+            && ((archived && node["nodeType"] == "scene")
+                || (inside && !archived && node["sourceUri"].is_null()))
+        {
+            carried.insert(id);
+            kept.push(node);
+        } else {
+            if node["nodeType"] == "folder" && (inside || archived) {
+                hidden.insert(id);
+            }
+            remaining.push(node);
+        }
+    }
+    (remaining, kept)
+}
+
+/// 保管の場面はファイル名の鍵のまま、アプリの項目は保管中の鍵とも重ならない先頭へ。
+fn move_mount_children_to_root(
+    tx: &rusqlite::Connection,
+    project: &str,
+    mut kept: Vec<Value>,
+    archiving: bool,
+) -> anyhow::Result<Vec<NarrativeChangeEventInput>> {
+    let mut events = Vec::new();
+    if kept.is_empty() {
+        return Ok(events);
+    }
+    kept.sort_by(|a, b| a["sortOrder"].as_str().cmp(&b["sortOrder"].as_str()));
+    let mut first = kept
+        .iter()
+        .filter(|n| !n["archivedAt"].is_null())
+        .filter_map(|n| n["sortOrder"].as_str())
+        .filter(|key| validate_order_key(key).is_ok())
+        .min()
+        .map(str::to_owned);
+    let mut statement =
+        tx.prepare("SELECT sort_order FROM tree_nodes WHERE project_id=?1 AND parent_id IS NULL")?;
+    let mut rows = statement.query([project])?;
+    while let Some(row) = rows.next()? {
+        let key = row.get_ref(0)?.as_str()?;
+        if validate_order_key(key).is_ok() && first.as_deref().is_none_or(|old| key < old) {
+            first = Some(key.to_owned());
+        }
+    }
+    let count = kept.iter().filter(|n| n["archivedAt"].is_null()).count();
+    let mut orders = generate_n_keys_between(None, first.as_deref(), count)?.into_iter();
+    for before in &kept {
+        let id = before["id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("tree node snapshot has no id"))?;
+        let order = if before["archivedAt"].is_null() {
+            orders.next()
+        } else {
+            None
+        };
+        let updated_at =
+            strictly_later_updated_at(None, before["updatedAt"].as_str().unwrap_or_default())?;
+        let moved = tx.execute(
+            "UPDATE tree_nodes SET parent_id = NULL, sort_order = coalesce(?3, sort_order), updated_at = ?4
+              WHERE id = ?1 AND project_id = ?2",
+            params![id, project, order, updated_at],
+        )?;
+        anyhow::ensure!(moved == 1, "tree node '{id}' not found");
+        let after = select_tree_node(tx, project, id)?;
+        let paths: &[&str] = if before["sortOrder"] == after["sortOrder"] {
+            &["/parentId"]
+        } else {
+            &["/parentId", "/sortOrder"]
+        };
+        let mut scopes = BTreeSet::new();
+        let impact = if after["nodeType"] == "folder" {
+            scopes.extend(live_scene_subtree_ids(tx, project, id)?);
+            let count = scopes.len() as i64;
+            Some((if archiving { count } else { 0 }, count))
+        } else {
+            if after["nodeType"] == "scene" {
+                record_scene_field_change(
+                    tx,
+                    project,
+                    id,
+                    &after,
+                    paths,
+                    "tree-node-writer",
+                    true,
+                )?;
+                scopes.insert(id.to_owned());
+            }
+            None
+        };
+        events.push(tree_feed_event(
+            id,
+            Some(before),
+            Some(&after),
+            "order",
+            "update",
+            paths.iter().map(|path| path.to_string()).collect(),
+            impact,
+        )?);
+        events.extend(
+            crate::narrative_extraction::refresh_scene_scope_source_tokens_in_tx(
+                tx,
+                project,
+                &scopes,
+                &updated_at,
+            )?,
+        );
+    }
+    Ok(events)
+}
+
 pub fn tree_node_delete_with_authority(
     db: &Database,
     payload: TreeNodeDeletePayload,
@@ -4694,8 +4834,23 @@ pub fn tree_node_delete_wire_with_authority(
         } else {
             select_tree_subtree(&tx, &payload.project_id, &payload.node_id)?
         };
+        // 全配下の作品境界を検査してから、残す項目を履歴・ゴミ箱・削除通知の対象から外す。
+        let (before_nodes, kept) = if before_nodes.first().is_some_and(|n| n["nodeType"] == "folder") {
+            split_mount_children(before_nodes)
+        } else {
+            (before_nodes, Vec::new())
+        };
         if payload.origin == NarrativeChangeOrigin::Redo {
             tree_delete_redo_guard::ensure_recoverable(&tx, &payload, &before_nodes)?;
+            if let Some(scene) = before_nodes.first().filter(|n| n["nodeType"] == "scene") {
+                tx.execute(
+                    "UPDATE undo_journal SET before_json = json_set(before_json, '$.nodes[0].archivedAt', ?4)
+                      WHERE id = ?1 AND project_id = ?2 AND entity_id = ?3 AND op_kind = 'delete'
+                        AND json_extract(before_json, '$.nodes[0].id') = ?3
+                        AND json_extract(before_json, '$.nodes[0].archivedAt') IS NOT ?4",
+                    params![payload.undo_journal_id, payload.project_id, payload.node_id, scene["archivedAt"].as_str()],
+                )?;
+            }
         }
         let before = before_nodes
             .first()
@@ -4723,7 +4878,7 @@ pub fn tree_node_delete_wire_with_authority(
             .clone()
             .unwrap_or_else(|| payload.request_id.clone());
         let mut snapshots = Vec::new();
-        let mut cascade_events = Vec::new();
+        let mut cascade_events = move_mount_children_to_root(&tx, &payload.project_id, kept, false)?;
         for node in &before_nodes {
             if node.get("nodeType").and_then(Value::as_str) == Some("scene") {
                 let node_id = node
@@ -5287,6 +5442,59 @@ fn apply_tree_node_patch_in_tx(
     Ok(response)
 }
 
+fn record_scene_field_change(
+    tx: &rusqlite::Connection,
+    project: &str,
+    id: &str,
+    row: &Value,
+    paths: &[&str],
+    session: &str,
+    human: bool,
+) -> anyhow::Result<()> {
+    let updated_at = row["updatedAt"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("tree node row has no updatedAt"))?;
+    let version = row["version"]
+        .as_i64()
+        .ok_or_else(|| anyhow::anyhow!("tree node row has no version"))?;
+    if human {
+        crate::narrative_extraction::record_human_field_write(
+            tx, project, "scene", id, paths, updated_at,
+        )?;
+    }
+    crate::narrative_extraction::propagate_source_change_freshness_in_tx(
+        tx,
+        project,
+        "scene-body",
+        &format!("project:scene:{id}"),
+        Some(&format!("v{version}@{updated_at}")),
+        updated_at,
+        session,
+    )?;
+    Ok(())
+}
+
+/// 保管の照合では外部ファイルの本文を全件読み直さず、移す行だけを読む。
+fn app_children_for_archive(
+    tx: &rusqlite::Connection,
+    project: &str,
+    folder: &str,
+) -> anyhow::Result<Vec<Value>> {
+    let mut statement = tx.prepare(
+        "WITH RECURSIVE folders(id) AS (
+             SELECT ?2 UNION
+             SELECT n.id FROM tree_nodes n JOIN folders f ON n.parent_id = f.id
+              WHERE n.project_id = ?1 AND n.node_type = 'folder'
+                AND (n.source_uri IS NOT NULL OR n.archived_at IS NOT NULL)
+         )
+         SELECT n.id FROM tree_nodes n JOIN folders f ON n.parent_id = f.id
+          WHERE n.project_id = ?1 AND n.source_uri IS NULL AND n.archived_at IS NULL
+          ORDER BY n.id",
+    )?;
+    let ids = statement.query_map(params![project, folder], |row| row.get::<_, String>(0))?;
+    ids.map(|id| select_tree_node(tx, project, &id?)).collect()
+}
+
 /// 検査を済ませた 1 行を書き、履歴と通知を残す。
 /// `OrderMaintenance` は書いた行を、ほかは書込みの応答を返す。
 fn tree_node_patch_in_tx(
@@ -5324,6 +5532,21 @@ fn tree_node_patch_in_tx(
         .as_ref()
         .map(|event| event.timestamp)
         .unwrap_or_else(|| event_timestamp(&effective_updated_at));
+    // 保管で一覧の親を失う普通の項目を先に移す。移した場面の範囲は下の章更新と二重に進めない。
+    let moved_events = if before["nodeType"] == "folder"
+        && before["sourceUri"]
+            .as_str()
+            .is_some_and(|uri| uri.starts_with("external-root://"))
+        && payload
+            .patch
+            .get("archivedAt")
+            .is_some_and(Value::is_string)
+    {
+        let kept = app_children_for_archive(tx, &payload.project_id, &payload.node_id)?;
+        move_mount_children_to_root(tx, &payload.project_id, kept, true)?
+    } else {
+        Vec::new()
+    };
     let before_live_scene_subtree_count =
         if before.get("nodeType").and_then(Value::as_str) == Some("folder") {
             Some(live_scene_subtree_count(
@@ -5524,38 +5747,18 @@ fn tree_node_patch_in_tx(
             .filter_map(|key| tree_patch_path(key))
             .collect();
         if !field_paths.is_empty() {
-            let updated_at = row
-                .get("updatedAt")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("tree node row has no updatedAt"))?;
-            let version = row
-                .get("version")
-                .and_then(Value::as_i64)
-                .ok_or_else(|| anyhow::anyhow!("tree node row has no version"))?;
-            if mode != TreePatchMode::OrderMaintenance {
-                crate::narrative_extraction::record_human_field_write(
-                    tx,
-                    &payload.project_id,
-                    "scene",
-                    &payload.node_id,
-                    &field_paths,
-                    updated_at,
-                )?;
-            }
-            let source_key = format!("project:scene:{}", payload.node_id);
-            let source_token = format!("v{version}@{updated_at}");
-            crate::narrative_extraction::propagate_source_change_freshness_in_tx(
+            record_scene_field_change(
                 tx,
                 &payload.project_id,
-                "scene-body",
-                &source_key,
-                Some(&source_token),
-                updated_at,
+                &payload.node_id,
+                &row,
+                &field_paths,
                 payload
                     .change_event
                     .as_ref()
                     .map(|event| event.session_id.as_str())
                     .unwrap_or("tree-node-writer"),
+                mode != TreePatchMode::OrderMaintenance,
             )?;
         }
     }
@@ -5689,6 +5892,7 @@ fn tree_node_patch_in_tx(
         feed_events.push(scene_scope_refresh_event);
     }
     feed_events.extend(folder_scene_scope_refresh_events);
+    feed_events.extend(moved_events);
     let append = append_tree_feed_result(
         tx,
         TreeFeedAppend {
@@ -11608,7 +11812,7 @@ mod tests {
             ),
             (
                 "archived_at",
-                "the tree store only carries rows with archived_at IS NULL, so a node it restores is never archived",
+                "ordinary tree undo restores live rows; only a direct missing-scene undo reads archived_at from the matching journal and source URI",
             ),
         ];
         let db = fixture();

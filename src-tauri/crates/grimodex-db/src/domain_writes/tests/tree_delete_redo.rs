@@ -114,6 +114,173 @@ fn redo(db: &Database, deleted: &Value) -> anyhow::Result<Value> {
     )
 }
 
+const ARCHIVE: &str = "2026-01-02T00:00:00Z";
+
+fn mounted_subtree(already_archived: bool) -> Database {
+    let db = fixture();
+    create(&db, "earlier", "scene", "Zz", None);
+    patch(&db, "earlier", ARCHIVE, json!({"archivedAt": ARCHIVE})).unwrap();
+    create(&db, "f", "folder", "a2", None);
+    let mut folder = tree_create_payload("dir", "folder", "a0", Some("f"));
+    folder.source_uri = Some("external-root://r/dir".into());
+    tree_node_create(&db, folder).unwrap();
+    if already_archived {
+        patch(&db, "dir", ARCHIVE, json!({"archivedAt": ARCHIVE})).unwrap();
+    }
+    for (id, kind, key) in [("draft", "scene", "a0"), ("memo", "note", "a1")] {
+        let mut node = tree_create_payload(id, kind, key, Some("dir"));
+        node.content = Some(BODY.into());
+        tree_node_create(&db, node).unwrap();
+    }
+    create(&db, "group", "folder", "a2", Some("dir"));
+    create(&db, "nested", "scene", "a0", Some("group"));
+    create(&db, "visible", "scene", "a1", Some("f"));
+    let mut file = tree_create_payload("file", "scene", "file.md", Some("dir"));
+    file.source_uri = Some("external-root://r/dir/file.md".into());
+    file.content = Some(BODY.into());
+    tree_node_create(&db, file).unwrap();
+    patch(&db, "file", ARCHIVE, json!({"archivedAt": ARCHIVE})).unwrap();
+    db
+}
+
+fn check_listed_drafts(db: &Database) {
+    db.with_conn(|conn| {
+        let rows = conn
+            .prepare(include_str!("../list_nodes.sql"))?
+            .query_map(["p1"], |row| {
+                Ok((row.get::<_, String>("id")?, row.get::<_, Option<String>>("parent_id")?))
+            })?
+            .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
+        for id in ["draft", "memo", "group"] {
+            assert_eq!(rows[id], None, "{id} must be reachable from the project root");
+        }
+        assert_eq!(rows["nested"].as_deref(), Some("group"));
+        assert!(!rows.contains_key("file"));
+        assert!(!rows.contains_key("dir"));
+        let keys = conn.prepare("SELECT id FROM tree_nodes WHERE project_id='p1' AND parent_id IS NULL AND sort_order < 'Zz' ORDER BY sort_order")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(keys, ["draft", "memo", "group"]);
+        let count: i64 = conn.query_row(
+            "SELECT count(*) FROM tree_nodes WHERE project_id='p1' AND id IN ('draft','memo') AND content=?1",
+            [BODY], |row| row.get(0),
+        )?;
+        assert_eq!(count, 2);
+        for id in ["draft", "nested"] {
+            assert!(crate::domain_writes::is_live_scene(conn, "p1", id)?);
+        }
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn mount_missing_chapter_delete_preserves_archives_and_hidden_drafts() {
+    let db = mounted_subtree(true);
+    let deleted = tree_node_delete(&db, tree_delete_payload("f")).unwrap();
+    assert_eq!(deleted["deletedIds"], json!(["f", "dir", "visible"]));
+    check_listed_drafts(&db);
+    db.with_conn(|conn| {
+        let count: i64 = conn.query_row(
+            "SELECT count(*) FROM tree_nodes WHERE id='file' AND parent_id IS NULL
+               AND archived_at=?1 AND content=?2 AND source_uri='external-root://r/dir/file.md'",
+            [ARCHIVE, BODY],
+            |row| row.get(0),
+        )?;
+        assert_eq!(count, 1);
+        Ok(())
+    })
+    .unwrap();
+    for node in [
+        tree_create_payload("f", "folder", "a2", None),
+        tree_create_payload("visible", "scene", "a1", Some("f")),
+    ] {
+        tree_node_create(&db, replay_of(&deleted, NarrativeChangeOrigin::Undo, node)).unwrap();
+    }
+    assert_eq!(
+        redo(&db, &deleted).unwrap()["deletedIds"],
+        json!(["f", "visible"])
+    );
+    check_listed_drafts(&db);
+}
+
+#[test]
+fn mount_missing_folder_archive_alone_lists_ordinary_drafts() {
+    let db = mounted_subtree(false);
+    patch(&db, "dir", ARCHIVE, json!({"archivedAt": ARCHIVE})).unwrap();
+    check_listed_drafts(&db);
+    save_scope(&db, "draft", "moved");
+    save_scope(&db, "nested", "moved");
+}
+
+#[test]
+fn mount_missing_moves_roll_back_with_chapter_delete() {
+    let db = mounted_subtree(false);
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER require_detached BEFORE DELETE ON tree_nodes
+               WHEN OLD.id = 'f' AND EXISTS (
+                   SELECT 1 FROM tree_nodes WHERE id = 'file' AND parent_id IS NULL)
+             BEGIN SELECT RAISE(ABORT, 'after archive move'); END;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let error = tree_node_delete(&db, tree_delete_payload("f")).unwrap_err();
+    assert!(error.to_string().contains("after archive move"));
+    db.with_conn(|conn| {
+        let parent: String = conn.query_row(
+            "SELECT parent_id FROM tree_nodes WHERE id = 'file'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(parent, "dir");
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn mount_missing_scene_undo_follows_archive_state_at_each_delete() {
+    for originally_archived in [true, false] {
+        let db = fixture();
+        let mut scene = tree_create_payload("s", "scene", "a2", None);
+        scene.source_uri = Some("external-root://r/s.md".into());
+        tree_node_create(&db, scene.clone()).unwrap();
+        if originally_archived {
+            patch(&db, "s", ARCHIVE, json!({"archivedAt": ARCHIVE})).unwrap();
+        }
+        let deleted = tree_node_delete(&db, tree_delete_payload("s")).unwrap();
+        let undo = |attempt: &str| {
+            let mut payload = replay_of(&deleted, NarrativeChangeOrigin::Undo, scene.clone());
+            payload.request_id.push_str(attempt);
+            payload.event_uid.push_str(attempt);
+            tree_node_create(&db, payload).unwrap()
+        };
+        assert_eq!(
+            undo("-1")["archivedAt"],
+            json!(originally_archived.then_some(ARCHIVE))
+        );
+        let next = (!originally_archived).then_some(ARCHIVE);
+        patch(
+            &db,
+            "s",
+            "2026-01-03T00:00:00Z",
+            json!({"archivedAt": next}),
+        )
+        .unwrap();
+        tree_node_delete(
+            &db,
+            replay_of(
+                &deleted,
+                NarrativeChangeOrigin::Redo,
+                tree_delete_payload("s"),
+            ),
+        )
+        .unwrap();
+        assert_eq!(undo("-2")["archivedAt"], json!(next));
+    }
+}
+
 fn node_count(db: &Database) -> i64 {
     db.with_conn(|conn| {
         Ok(conn.query_row(
