@@ -14,6 +14,7 @@ import {
   detailDraftKey,
   type DetailDraftSource,
 } from "@/features/editor/document/documentKey";
+import { canonicalStoredBody } from "@/features/editor/document/storedBodyCompare";
 import { getSnippet } from "./api";
 
 export type SnippetField = "title" | "content";
@@ -21,6 +22,11 @@ export type SnippetField = "title" | "content";
 const FIELDS: readonly SnippetField[] = ["title", "content"];
 
 type Texts = Partial<Record<SnippetField, string>>;
+
+/** 欄の HTML と保存された平文・HTML・doc は、照合の時だけ同じ形にする。 */
+function comparable(field: SnippetField, value: string): string {
+  return field === "content" ? canonicalStoredBody(value) : value;
+}
 
 export interface SnippetDraftBase {
   /** 欄ごとの土台：読んだ値か、最後に保存した値。 */
@@ -34,6 +40,7 @@ export interface SnippetDraftBase {
   /** 保存先を読み直している数。読み直す間は下書きを移さない。 */
   reloading: number;
   load: (latest: Texts) => void;
+  same: (field: SnippetField, value: string) => boolean;
   assertStillBased: (current: Texts) => Promise<void>;
 }
 
@@ -55,6 +62,9 @@ export function createSnippetDraftBase(
         base.restored.delete(field);
       }
     },
+    same(field, value) {
+      return comparable(field, base.saved[field]) === comparable(field, value);
+    },
     async assertStillBased(current) {
       const fields = FIELDS.filter(
         (field) => current[field] !== undefined && base.restored.has(field),
@@ -63,11 +73,13 @@ export function createSnippetDraftBase(
       const latest = await getSnippet(snippet.projectId, snippet.id);
       const moved =
         !latest ||
-        fields.some(
-          (field) =>
-            latest[field] !== base.saved[field] &&
-            latest[field] !== current[field],
-        );
+        fields.some((field) => {
+          const stored = comparable(field, latest[field]);
+          return (
+            stored !== comparable(field, base.saved[field]) &&
+            stored !== comparable(field, current[field]!)
+          );
+        });
       if (!moved) return;
       const message = `snippet changed since the draft: ${snippet.id}`;
       if (base.retired) {

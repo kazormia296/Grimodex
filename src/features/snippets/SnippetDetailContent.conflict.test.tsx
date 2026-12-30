@@ -6,6 +6,7 @@ import { getTableColumns } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { snippets } from "@/db/schema";
+import { markCodexContentAsAi } from "@/features/agent-writes/codex";
 import {
   externalDocumentStateKey,
   useExternalWriteStore,
@@ -22,7 +23,11 @@ import { claimCenterBody } from "@/features/editor/centerBodyClaims";
 import { registerStandaloneKeepMine } from "@/features/editor/standaloneKeepMine";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
-import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
+import {
+  discardAllAutoSaves,
+  flushAllAutoSaves,
+  hasAnyPendingOrFailedAutoSave,
+} from "@/hooks/useAutoSave";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import type { Snippet } from "./api";
@@ -213,6 +218,168 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+describe("断片の本文を打って戻した時の保存", () => {
+  const doc = (marks: object[] = []) =>
+    JSON.stringify({
+      type: "doc",
+      content: [
+        { type: "paragraph", content: [{ type: "text", text: "甲", marks }] },
+      ],
+    });
+  const mcpBody = doc([
+    {
+      type: "authorship",
+      attrs: {
+        source: "ai",
+        model: null,
+        timestamp: "2026-12-25T00:00:00.000000000+00:00",
+        chatMessageId: null,
+        traceId: null,
+      },
+    },
+  ]);
+  const forms = [
+    ["平文", "甲\r\n乙"],
+    ["HTML", "<p>甲</p>"],
+    ["AI", markCodexContentAsAi(doc(), { chatMessageId: "msg-1" })],
+    ["MCP", mcpBody],
+    ["空文字", ""],
+    ["空段落", "<p></p>"],
+  ];
+
+  function typeInBody(content: string) {
+    row = { ...snippet, content };
+    const detail = openDetail(row);
+    const editor = detail.container.querySelector<
+      HTMLElement & { editor: Editor }
+    >(".ProseMirror")!.editor;
+    act(() => {
+      editor.commands.insertContentAt(editor.state.doc.content.size - 1, "追");
+    });
+    expect(useEditorSessionStore.getState().isDocumentDirty(documentKey)).toBe(
+      true,
+    );
+    return { ...detail, editor };
+  }
+
+  function typeAndUndo(content: string) {
+    const detail = typeInBody(content);
+    act(() => {
+      detail.editor.commands.undo();
+    });
+    return detail;
+  }
+
+  async function keep(detail: ReturnType<typeof openDetail>, content: string) {
+    row = { ...row, content, version: 7 };
+    act(() => pushConflict(documentKey));
+    await act(async () => {
+      fireEvent.click(detail.getByTestId("external-edit-keep"));
+    });
+    expect(detail.queryByTestId(banner)).not.toBeInTheDocument();
+    await runDebounce();
+  }
+
+  it.each(forms)("%s：保持で外の変更を上書きしない", async (_, content) => {
+    const detail = typeAndUndo(content);
+    await keep(detail, "外の本文");
+    expect(row.content).toBe("外の本文");
+    expect(detail.onSave).not.toHaveBeenCalled();
+  });
+
+  it.each(forms)(
+    "%s：戻すだけで未保存の印と予約が外れる",
+    async (_, content) => {
+      const detail = typeAndUndo(content);
+      expect(
+        useEditorSessionStore.getState().isDocumentDirty(documentKey),
+      ).toBe(false);
+      expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
+      await runDebounce();
+      expect(detail.onSave).not.toHaveBeenCalled();
+    },
+  );
+
+  it("本文を戻しても題の予約は残り、保持で題だけを書く", async () => {
+    const detail = typeInBody("甲");
+    detail.editTitle();
+    act(() => {
+      detail.editor.commands.undo();
+    });
+    expect(hasAnyPendingOrFailedAutoSave()).toBe(true);
+    await keep(detail, "外の本文");
+    expect(row).toMatchObject({ title: draftTitle, content: "外の本文" });
+    expect(write.mock.lastCall?.[0]).not.toHaveProperty("content");
+  });
+
+  async function startWrite() {
+    const original = write.getMockImplementation()!;
+    let finish!: () => void;
+    write.mockImplementationOnce(
+      (payload) =>
+        new Promise((resolve) => {
+          finish = () => resolve(original(payload));
+        }),
+    );
+    await runDebounce();
+    expect(write).toHaveBeenCalledOnce();
+    return finish;
+  }
+
+  it("題の保存中に本文を打って戻しても、保存後に未保存の印が残らない", async () => {
+    const detail = typeAndUndo("甲");
+    detail.editTitle();
+    const finish = await startWrite();
+    await act(async () => {
+      detail.editor.commands.insertContentAt(2, "追");
+      detail.editor.commands.undo();
+      finish();
+    });
+    await runDebounce();
+    expect(row).toMatchObject({ title: draftTitle, content: "甲" });
+    expect(write).toHaveBeenCalledOnce();
+    expect(useEditorSessionStore.getState().isDocumentDirty(documentKey)).toBe(
+      false,
+    );
+  });
+
+  it("本文の保存中に戻した場合は、先の保存後に戻した本文を書く", async () => {
+    const detail = typeInBody("甲");
+    const finish = await startWrite();
+    await act(async () => {
+      detail.editor.commands.undo();
+      finish();
+    });
+    await runDebounce();
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(row.content).toBe("<p>甲</p>");
+  });
+
+  it.each([
+    ["同じ文", "<p>甲</p>", false],
+    ["別の文", "外の本文", true],
+  ] as const)(
+    "保持後に打ち足す時、保存先が%sか照合する",
+    async (_, content, conflict) => {
+      const detail = typeAndUndo("甲");
+      await keep(detail, content);
+      act(() => {
+        detail.editor.commands.insertContentAt(2, "追");
+      });
+      await runDebounce();
+      if (conflict) {
+        expect(detail.getByTestId(banner)).toBeInTheDocument();
+        expect(row.content).toBe(content);
+        expect(write).not.toHaveBeenCalled();
+      } else {
+        expect(detail.queryByTestId(banner)).not.toBeInTheDocument();
+        expect(row.content).toBe(detail.editor.getHTML());
+        expect(write).toHaveBeenCalledOnce();
+      }
+    },
+  );
 });
 
 describe("断片の詳細欄の保存競合", () => {
