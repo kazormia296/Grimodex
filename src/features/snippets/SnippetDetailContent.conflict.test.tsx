@@ -441,6 +441,37 @@ describe("断片の本文を打って戻した時の保存", () => {
     );
   });
 
+  it("本文の保存中に戻して保持を押し、先の保存が版違いで失敗しても外の本文を上書きしない", async () => {
+    const detail = typeInBody("<p>甲</p>");
+    const finish = await startWrite();
+    expect(write.mock.lastCall?.[0]).toMatchObject({
+      baseVersion: 3,
+      content: "<p>甲追</p>",
+    });
+    row = { ...row, content: "外の本文", version: 7 };
+    act(() => pushConflict(documentKey));
+    act(() => {
+      detail.editor.commands.undo();
+    });
+    await act(async () => {
+      fireEvent.click(detail.getByTestId("external-edit-keep"));
+    });
+    await act(async () => finish());
+    await expect(write.mock.results[0].value).resolves.toEqual(rejectedWrite());
+    await runDebounce();
+    expect(detail.getByTestId(banner)).toBeInTheDocument();
+    expect(row.content).toBe("外の本文");
+
+    const keepAgain = detail.getByTestId("external-edit-keep");
+    expect(keepAgain).toBeEnabled();
+    await act(async () => {
+      fireEvent.click(keepAgain);
+    });
+    await runDebounce();
+    expect(row.content).toBe("外の本文");
+    expect(write).toHaveBeenCalledOnce();
+  });
+
   it.each([
     ["同じ文", "<p>甲</p>", false],
     ["別の文", "外の本文", true],

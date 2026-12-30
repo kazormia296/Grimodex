@@ -1036,10 +1036,8 @@ export function SnippetDetailContent({
       editor && !editor.isDestroyed
         ? editor.getHTML()
         : latestContentRef.current;
-    // 先の保存が終わると土台が変わるので、保存中に戻した分は保持する。
     const contentChanged =
-      contentDirtyRef.current &&
-      (savingContentRef.current || !draftBase.same("content", content));
+      contentDirtyRef.current && !draftBase.same("content", content);
     for (const [field, changed] of [
       ["title", titleChanged],
       ["content", contentChanged],
@@ -1048,8 +1046,11 @@ export function SnippetDetailContent({
       if (changed) draftBase.restored.delete(field);
       else draftBase.restored.add(field);
     }
+    // 保存中に戻した本文は、先の保存が成功すれば書き直し、失敗すれば保存先と照合する。
+    const keepContent =
+      contentChanged || (contentDirtyRef.current && savingContentRef.current);
     titleDirtyRef.current = titleChanged;
-    if (!bodyBlockedRef.current) contentDirtyRef.current = contentChanged;
+    if (!bodyBlockedRef.current) contentDirtyRef.current = keepContent;
     if (!titleDirtyRef.current && !contentDirtyRef.current) {
       if (!bodyBlockedRef.current) cancelAutoSave();
       useEditorSessionStore
@@ -1057,7 +1058,7 @@ export function SnippetDetailContent({
         .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
     }
     resumeAutoSave();
-    if (titleChanged || (!bodyBlockedRef.current && contentChanged)) {
+    if (titleChanged || (!bodyBlockedRef.current && keepContent)) {
       scheduleAutoSave();
       await flushAutoSave();
     }
