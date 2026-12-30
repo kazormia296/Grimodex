@@ -7,6 +7,7 @@
 
 use serde::{de::Error as _, Deserialize, Deserializer};
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 use thiserror::Error;
 
 use crate::canonical_json::{canonical_json_digest, canonical_json_string};
@@ -1731,6 +1732,7 @@ pub fn validate_chronicle_scene_event_proposal_payload(
             "evidenceDocumentRefs",
             "disclosure",
             "unresolvedMetadata",
+            "codexLinks",
         ],
         path,
     )?;
@@ -1842,7 +1844,205 @@ pub fn validate_chronicle_scene_event_proposal_payload(
         )?,
         "proposalPayload.unresolvedMetadata.temporalExpressions",
         false,
-    )
+    )?;
+    if let Some(links) = value.get("codexLinks") {
+        validate_chronicle_codex_links(
+            links,
+            metadata,
+            metadata.get("temporalExpressions").unwrap_or(&Value::Null),
+        )?;
+    }
+    Ok(())
+}
+
+/// AI の出力など、外から来た候補の版の入力を検査する。
+///
+/// 結び（`codexLinks`）はアプリの照合だけが作る。外からの入力では、この鍵を
+/// 形の検査より前に拒む。保存済みの版を読む経路は、受け入れる
+/// [`validate_chronicle_scene_event_proposal_payload`] を使う。
+pub fn validate_chronicle_scene_event_proposal_payload_for_input(
+    value: &Value,
+) -> Result<(), NarrativeIrValidationError> {
+    if value
+        .as_object()
+        .is_some_and(|object| object.contains_key("codexLinks"))
+    {
+        return Err(validation_error(
+            "invalid-proposal-payload",
+            "proposalPayload.codexLinks",
+        ));
+    }
+    validate_chronicle_scene_event_proposal_payload(value)
+}
+
+fn validate_chronicle_codex_links(
+    links: &Value,
+    metadata: &Map<String, Value>,
+    temporal: &Value,
+) -> Result<(), NarrativeIrValidationError> {
+    let path = "proposalPayload.codexLinks";
+    let links = object(links, path)?;
+    reject_unknown(links, &["participants", "location", "date"], path)?;
+    if links.is_empty() {
+        return Err(validation_error("invalid-proposal-payload", path));
+    }
+    let surfaces = metadata
+        .get("participantSurfaces")
+        .and_then(Value::as_array)
+        .ok_or_else(|| validation_error("invalid-proposal-payload", path))?;
+    let mut seen_surfaces = HashSet::new();
+    let mut seen_ids = HashSet::new();
+    let mut previous_position = None;
+    if let Some(participants) = links.get("participants") {
+        let participants = participants
+            .as_array()
+            .filter(|rows| !rows.is_empty())
+            .ok_or_else(|| {
+                validation_error("invalid-proposal-payload", format!("{path}.participants"))
+            })?;
+        for participant in participants {
+            let entry = object(participant, &format!("{path}.participants"))?;
+            reject_unknown(
+                entry,
+                &["surface", "codexId"],
+                &format!("{path}.participants"),
+            )?;
+            let surface = require(entry, "surface", path)?
+                .as_str()
+                .filter(|surface| surfaces.iter().any(|item| item.as_str() == Some(*surface)))
+                .ok_or_else(|| {
+                    validation_error(
+                        "invalid-proposal-payload",
+                        format!("{path}.participants.surface"),
+                    )
+                })?;
+            let codex_id = require(entry, "codexId", path)?
+                .as_str()
+                .filter(|id| is_contract_non_empty(id))
+                .ok_or_else(|| {
+                    validation_error(
+                        "invalid-proposal-payload",
+                        format!("{path}.participants.codexId"),
+                    )
+                })?;
+            let position = surfaces
+                .iter()
+                .position(|item| item.as_str() == Some(surface));
+            if !seen_surfaces.insert(surface)
+                || !seen_ids.insert(codex_id)
+                || position.is_none_or(|position| {
+                    previous_position.is_some_and(|previous| position <= previous)
+                })
+            {
+                return Err(validation_error(
+                    "invalid-proposal-payload",
+                    format!("{path}.participants"),
+                ));
+            }
+            previous_position = position;
+        }
+    }
+    if let Some(location) = links.get("location") {
+        let entry = object(location, &format!("{path}.location"))?;
+        reject_unknown(entry, &["surface", "codexId"], &format!("{path}.location"))?;
+        let surface = require(entry, "surface", path)?.as_str();
+        if surface != metadata.get("locationSurface").and_then(Value::as_str)
+            || !surface.is_some_and(is_contract_non_empty)
+            || !require(entry, "codexId", path)?
+                .as_str()
+                .is_some_and(is_contract_non_empty)
+        {
+            return Err(validation_error(
+                "invalid-proposal-payload",
+                format!("{path}.location"),
+            ));
+        }
+    }
+    if let Some(date) = links.get("date") {
+        let entry = object(date, &format!("{path}.date"))?;
+        reject_unknown(
+            entry,
+            &[
+                "surface",
+                "year",
+                "month",
+                "day",
+                "dayNumber",
+                "calendarVersion",
+            ],
+            &format!("{path}.date"),
+        )?;
+        let expression = temporal
+            .as_array()
+            .filter(|rows| rows.len() == 1)
+            .and_then(|rows| rows[0].as_str())
+            .ok_or_else(|| {
+                validation_error("invalid-proposal-payload", format!("{path}.date.surface"))
+            })?;
+        let parsed = parse_chronicle_date_expression(expression).ok_or_else(|| {
+            validation_error("invalid-proposal-payload", format!("{path}.date.surface"))
+        })?;
+        let surface = require(entry, "surface", path)?.as_str();
+        let numbers = ["year", "month", "day", "dayNumber", "calendarVersion"];
+        let mut values = Vec::with_capacity(numbers.len());
+        for field in numbers {
+            let number = require(entry, field, path)?
+                .as_number()
+                .filter(|number| number.as_i64().is_some() || number.as_u64().is_some())
+                .ok_or_else(|| {
+                    validation_error("invalid-proposal-payload", format!("{path}.date.{field}"))
+                })?;
+            values.push(number);
+        }
+        let year = values[0].as_u64().or_else(|| {
+            values[0]
+                .as_i64()
+                .and_then(|value| u64::try_from(value).ok())
+        });
+        if surface != Some(expression)
+            || year != Some(parsed.0)
+            || values[1].as_u64() != Some(parsed.1)
+            || values[2].as_u64() != Some(parsed.2)
+        {
+            return Err(validation_error(
+                "invalid-proposal-payload",
+                format!("{path}.date"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_chronicle_date_expression(value: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = value.split('年');
+    let year = parts.next()?;
+    let rest = parts.next()?;
+    if parts.next().is_some() || !(1..=9).contains(&year.chars().count()) {
+        return None;
+    }
+    let mut month_parts = rest.split('月');
+    let month = month_parts.next()?;
+    let rest = month_parts.next()?;
+    if month_parts.next().is_some() || !(1..=2).contains(&month.chars().count()) {
+        return None;
+    }
+    let day = rest.strip_suffix('日')?;
+    if !(1..=2).contains(&day.chars().count()) {
+        return None;
+    }
+    let parse = |digits: &str| -> Option<u64> {
+        digits.chars().try_fold(0u64, |value, digit| {
+            let digit = match digit {
+                '0'..='9' => digit as u32 - '0' as u32,
+                '０'..='９' => digit as u32 - '０' as u32,
+                _ => return None,
+            };
+            value.checked_mul(10)?.checked_add(u64::from(digit))
+        })
+    };
+    let result = (parse(year)?, parse(month)?, parse(day)?);
+    // 年には下限を置かない（作成の側の契約と同じ）。月と日は 1 始まり。
+    (result.1 > 0 && result.2 > 0).then_some(result)
 }
 
 fn clone_boundary(value: &Value, path: &str) -> Result<Value, NarrativeIrValidationError> {
