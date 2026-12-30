@@ -2893,6 +2893,7 @@ export async function resolveReloadConflict(
         }
         if (!written) return refreshConflict(latest);
 
+        let databaseReplaced = false;
         try {
           await applyExternalContent(
             sceneId,
@@ -2903,10 +2904,16 @@ export async function resolveReloadConflict(
             getCurrentProjectId(),
             () => true,
             undefined,
-            markAuthoritativeMutation,
+            () => {
+              databaseReplaced = true;
+              markAuthoritativeMutation();
+            },
           );
         } catch (error) {
-          if (pendingContent !== undefined) {
+          if (databaseReplaced) {
+            discardAutoSavesForDocument(documentKey);
+            discardRegisteredDocumentDrafts(documentKey);
+          } else if (pendingContent !== undefined) {
             scheduleWriteBack(sceneId, uri, pendingContent);
           }
           throw error;

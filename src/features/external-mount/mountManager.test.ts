@@ -2464,7 +2464,16 @@ describe("reload conflict queue", () => {
       expectDrafts(true);
     });
 
-    it("外部書込み成功後に DB 差し替えが失敗しても、下書きと予約を残す", async () => {
+    it("外部書込み成功後に DB 差し替えが失敗しても、下書きと予約を残す", async ({
+      onTestFinished,
+    }) => {
+      const schedule = vi.spyOn(
+        await import("./writeBack"),
+        "scheduleWriteBack",
+      );
+      onTestFinished(() => schedule.mockRestore());
+      const savedDraft = pm("local draft\n");
+      mockLoadSceneContent.mockResolvedValueOnce(savedDraft);
       const error = new Error("database replacement failed");
       mockSaveSceneContent.mockRejectedValueOnce(error);
 
@@ -2480,6 +2489,32 @@ describe("reload conflict queue", () => {
         expect.objectContaining({ content: pm("external\n") }),
       );
       expectDrafts(true);
+      expect(schedule.mock.calls).toEqual([[key.id, sceneUri1, savedDraft]]);
+      expect(useExternalRootStore.getState().conflicts).toEqual([
+        conflictFor("external\n"),
+      ]);
+    });
+
+    it("DB 差し替え後の失敗では下書きと書き戻し予約を破棄する", async ({
+      onTestFinished,
+    }) => {
+      const schedule = vi.spyOn(
+        await import("./writeBack"),
+        "scheduleWriteBack",
+      );
+      onTestFinished(() => schedule.mockRestore());
+      const error = new Error("metadata update failed");
+      mockLoadSceneContent.mockResolvedValueOnce(pm("local draft\n"));
+      mockUpdateNode.mockRejectedValueOnce(error);
+
+      await expect(resolveReloadConflict("reload")).rejects.toBe(error);
+
+      expect(mockSaveSceneContent).toHaveBeenCalledWith(
+        "scene-1",
+        expect.objectContaining({ content: pm("external\n") }),
+      );
+      expectDrafts(false);
+      expect(schedule).not.toHaveBeenCalled();
       expect(useExternalRootStore.getState().conflicts).toEqual([
         conflictFor("external\n"),
       ]);
