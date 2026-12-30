@@ -535,10 +535,10 @@ it.each(["行メニュー", "右クリック", "ArrowUp"] as const)(
   },
 );
 
-it("Mastra の承認回収待ちなら自分の発言を削除せず、履歴を確認できない旨を知らせる", async () => {
+function respondApprovalRecovery(route: { originRoute?: "mastra" } = {}) {
   const recovery = {
     ...run,
-    originRoute: "mastra",
+    ...route,
     runStatus: "waiting_approval",
     phase: "waiting_for_recovery",
     waitingFor: "approval",
@@ -550,6 +550,22 @@ it("Mastra の承認回収待ちなら自分の発言を削除せず、履歴を
   mocks.invoke.mockImplementation(async (cmd) =>
     cmd === status ? recovery : { state: "unrestricted" },
   );
+}
+
+it("旧経路の承認回収待ちなら確認も破棄も挟まず自分の発言を削除する", async () => {
+  respondApprovalRecovery();
+  const { start } = await setup("自分の発言の削除");
+  start();
+  await waitFor(() => expect(mocks.deleteMessages).toHaveBeenCalledOnce());
+  expect(closeCalls()).toEqual([]);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(mocks.error).not.toHaveBeenCalledWith(
+    i18next.t("agentRunInterrupt.historyCutUnverified"),
+  );
+});
+
+it("Mastra の承認回収待ちなら自分の発言を削除せず、履歴を確認できない旨を知らせる", async () => {
+  respondApprovalRecovery({ originRoute: "mastra" });
   const { start } = await setup("自分の発言の削除");
   start();
   await waitFor(() =>
