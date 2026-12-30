@@ -1118,7 +1118,9 @@ fn update_event_to_fields(
     let next = checked_next_version(expected_version)?;
     // A repaired lane carries its date on both journal sides; old lane journals omit it.
     let (date, lane, updated_at, target_date_origin) = match &*target {
-        BulkEventFields::Date { date, updated_at, .. } => {
+        BulkEventFields::Date {
+            date, updated_at, ..
+        } => {
             let date_changed: bool = conn.query_row(
                 "SELECT start_time IS NOT ?1 OR start_minute IS NOT ?2
                         OR end_time IS NOT ?3 OR end_minute IS NOT ?4
@@ -2007,6 +2009,18 @@ pub fn agent_chronicle_bulk_mutate_with_authority_impl(
                         if let Some(repair) = date_repairs.get(event_id) {
                             repair.record_authority(conn, &payload.project_id, event_id, &now)?;
                         }
+                        // 消去は人が決めた空欄なので、日付の欄の持ち主を人にする。
+                        // 残すと、AI が承認なしで同じ欄に日付を入れ直せてしまう。
+                        if state.kind == "eventClearDate" {
+                            crate::narrative_extraction::record_human_field_write(
+                                conn,
+                                &payload.project_id,
+                                "event",
+                                event_id,
+                                crate::narrative_extraction::TEMPORAL_FIELD_PATHS,
+                                &now,
+                            )?;
+                        }
                         state.last_version = version;
                         event_results.push(BulkEventResult {
                             kind: state.kind.clone(),
@@ -2261,7 +2275,8 @@ mod tests {
         let apply = |context| {
             agent_chronicle_bulk_mutate_with_authority_impl(&db, payload.clone(), context)
         };
-        let agent = crate::agent_writes::tests::renderer_agent_context(&payload.request_id, "agent");
+        let agent =
+            crate::agent_writes::tests::renderer_agent_context(&payload.request_id, "agent");
         let import: RendererCanonicalWriteContext = serde_json::from_value(json!({
             "requestId": payload.request_id, "eventUid": "import", "origin": "import",
             "authorityRoute": "import-apply", "caller": "import-session",
@@ -2322,6 +2337,39 @@ mod tests {
     }
 
     #[test]
+    fn clear_date_makes_temporal_fields_human_owned() -> anyhow::Result<()> {
+        let db = test_db();
+        let (project, _, normal, _, _) = setup(&db);
+        let payload =
+            serde_json::from_value(serde_json::to_value(clear_payload(&project, &normal))?)?;
+        let context = human_context(&payload);
+        agent_chronicle_bulk_mutate_with_authority_impl(&db, payload, Some(context))?;
+        let temporal = crate::narrative_extraction::TEMPORAL_FIELD_PATHS;
+        let (human, total): (i64, i64) = db.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT owner_kind FROM narrative_field_authority
+                 WHERE project_id = ?1 AND entity_kind = 'event' AND entity_id = ?2 AND field_path = ?3",
+            )?;
+            let mut human = 0;
+            for path in temporal {
+                let owner: String = stmt.query_row(
+                    rusqlite::params![project, normal, path],
+                    |row| row.get(0),
+                )?;
+                if owner == "human" {
+                    human += 1;
+                }
+            }
+            Ok((human, temporal.len() as i64))
+        })?;
+        assert_eq!(
+            human, total,
+            "消去の後、日付の欄はすべて人の持ち主であること"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn clear_date_human_undo_restores_range_precision_and_origin() -> anyhow::Result<()> {
         let db = test_db();
         let (project, _, normal, provisional, _) = setup(&db);
@@ -2339,7 +2387,8 @@ mod tests {
         for id in [&normal, &provisional] {
             let read = || {
                 db.with_conn(|conn| {
-                    let records = load_event_records(conn, &project, &BTreeSet::from([id.clone()]))?;
+                    let records =
+                        load_event_records(conn, &project, &BTreeSet::from([id.clone()]))?;
                     let record = &records[id];
                     Ok((
                         serde_json::to_value(record.date_fields())?,
@@ -3586,10 +3635,7 @@ mod tests {
             .and_then(|events| events.iter().find(|event| event["eventId"] == edited))
             .expect("edited event in after journal");
         assert_eq!(edited_after["fields"]["dateOrigin"], Value::Null);
-        for (direction, expected) in [
-            ("undo", Some("app-provisional")),
-            ("redo", None),
-        ] {
+        for (direction, expected) in [("undo", Some("app-provisional")), ("redo", None)] {
             crate::agent_writes::agent_undo_journal_impl(
                 &db,
                 crate::agent_writes::AgentUndoJournalPayload {
