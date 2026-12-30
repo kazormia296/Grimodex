@@ -336,6 +336,53 @@ fn normalized(source: &str) -> String {
         .replace(" (", "(")
 }
 
+#[test]
+fn plot_thread_plan_writes_have_no_callers_outside_the_plans_module() -> anyhow::Result<()> {
+    use std::path::Path;
+
+    let db = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = db.ancestors().nth(2).expect("src-tauri");
+    let plans = db.join("src/plot_threads");
+    let allowed = [plans.join("plans.rs"), plans.join("plans/tests.rs")];
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                if !matches!(entry.file_name().to_str(), Some("target" | "node_modules")) {
+                    dirs.push(path);
+                }
+                continue;
+            }
+            if !kind.is_file()
+                || path.extension().is_none_or(|ext| ext != "rs")
+                || allowed.contains(&path)
+            {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path)?;
+            if !source.contains("plans") {
+                continue;
+            }
+            let text = normalized(&source);
+            for method in ["create", "update", "delete"] {
+                let call = format!("plans::{method}(");
+                let called = text.match_indices(&call).any(|(at, _)| {
+                    !text[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                });
+                assert!(
+                    !called,
+                    "{} calls {call}",
+                    path.strip_prefix(root)?.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Every `UPDATE` of `change_events` in the (normalized) source, from `update`
 /// to the quote that ends the string it is written in. Also finds
 /// `UPDATE OR <conflict> change_events` and a quoted table name; an `UPDATE` it

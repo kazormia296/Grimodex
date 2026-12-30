@@ -85,6 +85,7 @@ pub(super) const ID_CHUNK: usize = 500;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Parent {
     TreeNodes,
+    PlotThreads,
     CodexEntries,
     CodexTags,
     CodexEntryPhases,
@@ -94,8 +95,9 @@ pub(super) enum Parent {
 }
 
 impl Parent {
-    pub(super) const ALL: [Parent; 7] = [
+    pub(super) const ALL: [Parent; 8] = [
         Parent::TreeNodes,
+        Parent::PlotThreads,
         Parent::CodexEntries,
         Parent::CodexTags,
         Parent::CodexEntryPhases,
@@ -107,6 +109,7 @@ impl Parent {
     pub(super) fn table(self) -> &'static str {
         match self {
             Self::TreeNodes => "tree_nodes",
+            Self::PlotThreads => "plot_threads",
             Self::CodexEntries => "codex_entries",
             Self::CodexTags => "codex_tags",
             Self::CodexEntryPhases => "codex_entry_phases",
@@ -119,7 +122,7 @@ impl Parent {
     /// The scope whose restore deletes (and inserts again) these rows.
     pub(super) fn scope(self) -> RestoreScope {
         match self {
-            Self::TreeNodes | Self::Events => RestoreScope::Body,
+            Self::TreeNodes | Self::PlotThreads | Self::Events => RestoreScope::Body,
             Self::CodexEntries | Self::CodexTags | Self::CodexEntryPhases => RestoreScope::Codex,
             Self::Snippets => RestoreScope::Snippet,
             Self::MapStickies => RestoreScope::Map,
@@ -129,6 +132,7 @@ impl Parent {
     fn plan_table(self) -> SnapshotRestoreTable {
         match self {
             Self::TreeNodes => SnapshotRestoreTable::TreeNodes,
+            Self::PlotThreads => SnapshotRestoreTable::PlotThreads,
             Self::CodexEntries => SnapshotRestoreTable::CodexEntries,
             Self::CodexTags => SnapshotRestoreTable::CodexTags,
             Self::CodexEntryPhases => SnapshotRestoreTable::CodexEntryPhases,
@@ -142,6 +146,7 @@ impl Parent {
     fn project_ids_sql(self) -> &'static str {
         match self {
             Self::TreeNodes => "SELECT id FROM tree_nodes WHERE project_id = :p",
+            Self::PlotThreads => "SELECT id FROM plot_threads WHERE project_id = :p",
             Self::CodexEntries => "SELECT id FROM codex_entries WHERE project_id = :p",
             Self::CodexTags => "SELECT id FROM codex_tags WHERE project_id = :p",
             Self::CodexEntryPhases => {
@@ -201,7 +206,7 @@ const fn col(
 use OnDelete::{Cascade, SetNull};
 use Parent::{
     CodexEntries as Cx, CodexEntryPhases as Ph, CodexTags as Tg, Events as Ev, MapStickies as St,
-    Snippets as Sn, TreeNodes as Tn,
+    PlotThreads as Pt, Snippets as Sn, TreeNodes as Tn,
 };
 use RestoreScope::{Body, Codex, Foreshadow, Labels, Lint, Map, Snippet};
 
@@ -304,6 +309,14 @@ pub(super) const PARK_COLUMNS: &[ParkColumn] = &[
         Some("map_placements"),
     ),
     col(
+        "plot_thread_plans",
+        "after_node_id",
+        Tn,
+        SetNull,
+        None,
+        None,
+    ),
+    col(
         "post_effect_runs",
         "scope_target_id",
         Tn,
@@ -356,6 +369,8 @@ pub(super) const PARK_COLUMNS: &[ParkColumn] = &[
         Some(Labels),
         Some("scene_labels"),
     ),
+    // -- Plot threads, restored by Body ----------------------------------
+    col("plot_thread_plans", "thread_id", Pt, Cascade, None, None),
     // -- Codex entries, restored by Codex --------------------------------
     col(
         "chat_session_pinned_codex",
