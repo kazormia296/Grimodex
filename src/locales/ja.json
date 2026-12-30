@@ -3828,6 +3828,9 @@
       "childEntry": "子エントリ"
     },
     "linkReasons": {
+      "pending": "{{items}}：相手はゴミ箱にあります。相手を復元した時に結びます",
+      "limit": "{{items}}は、保存の上限を超えたため戻していません",
+      "expired": "{{items}}は、保存期限を過ぎていたため戻していません",
       "notFound": "{{items}}は、相手が見つからないため戻していません",
       "notRestored": "{{items}}は戻していません",
       "notSaved": "{{items}}は、控えがないため戻していません",
