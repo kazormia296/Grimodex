@@ -1125,16 +1125,63 @@ fn 同じ項目の記録を逆の順に復元しても両方の写しが履歴�
 }
 
 fn bulk_delete_event(db: &Database) -> anyhow::Result<Value> {
+    bulk_event(db, json!({"kind": "eventDelete"}))
+}
+
+fn bulk_event(db: &Database, mut operation: Value) -> anyhow::Result<Value> {
     let base: i64 = one(db, "SELECT version FROM events WHERE id='e'")?;
+    operation["eventId"] = json!("e");
+    operation["baseVersion"] = json!(base);
     crate::chronicle_bulk::agent_chronicle_bulk_mutate_impl(
         db,
         serde_json::from_value(json!({
             "requestId": uuid::Uuid::new_v4().to_string(), "projectId": PROJECT,
             "sessionId": "session", "surface": "manual",
-            "operations": [{"kind": "eventDelete", "eventId": "e", "baseVersion": base}]
+            "operations": [operation]
         }))?,
     )
     .and_then(|result| Ok(serde_json::to_value(result)?))
+}
+
+#[test]
+fn 削除と復元の間の一括レーン割当を取り消してやり直しても主役が残る() -> anyhow::Result<()> {
+    let db = event_with_references()?;
+    run(&db, "UPDATE events SET lane_group='組' WHERE id='e'")?;
+    trash_event_entry(&db)?;
+    let edit = bulk_event(
+        &db,
+        json!({"kind": "eventSetLane", "primaryCodexId": null, "laneGroup": null}),
+    )?;
+    let entry = restore(&db, restore_request("item"))?.new_id;
+    let group = "SELECT lane_group FROM events WHERE id='e'";
+    check_event(&db, "出来事", &entry)?;
+    replay(&db, &edit, "undo")?;
+    check_event(&db, "出来事", &entry)?;
+    assert_eq!(one::<String>(&db, group)?, "組");
+    replay(&db, &edit, "redo")?;
+    check_event(&db, "出来事", &entry)?;
+    assert_eq!(one::<Option<String>>(&db, group)?, None);
+    Ok(())
+}
+
+#[test]
+fn 削除前の一括レーン割当を取り消してやり直すと復元した項目が主役になる() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SETUP)?;
+    let edit = bulk_event(
+        &db,
+        json!({"kind": "eventSetLane", "primaryCodexId": "x", "laneGroup": null}),
+    )?;
+    trash_event_entry(&db)?;
+    let entry = restore(&db, restore_request("item"))?.new_id;
+    let primary = "SELECT primary_codex_id FROM events WHERE id='e'";
+    assert_ne!(entry, "x");
+    assert_eq!(one::<String>(&db, primary)?, entry);
+    replay(&db, &edit, "undo")?;
+    assert_eq!(one::<Option<String>>(&db, primary)?, None);
+    replay(&db, &edit, "redo")?;
+    assert_eq!(one::<String>(&db, primary)?, entry);
+    Ok(())
 }
 
 fn table_rows(db: &Database, table: &str) -> anyhow::Result<Vec<Value>> {
