@@ -419,6 +419,7 @@ it.each([
       break;
     case "自動適用が受け持つ":
       vi.mocked(isAutoAcceptEnabled).mockResolvedValueOnce(true);
+      act(() => state().failStreak(proposal.sceneId));
       break;
     case "外部の版の再読込み":
       useExternalWriteStore.getState().bumpReloadNonce(key());
@@ -439,6 +440,14 @@ it.each([
   dirty(true);
   await confirm();
   expect(toast.info).not.toHaveBeenCalled();
+});
+
+it("自動適用がオフなら追記提案の保存確認を知らせる", async () => {
+  await expired("append");
+  act(() => state().failStreak(proposal.sceneId));
+  vi.mocked(isAutoAcceptEnabled).mockResolvedValueOnce(false);
+  await confirm();
+  expectConfirmed();
 });
 
 it("場面で「あとで」にした提案は知らせない", async () => {
