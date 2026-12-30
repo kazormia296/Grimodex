@@ -11,7 +11,7 @@ import { useCodexStore } from "@/features/codex/codexStore";
 import { isEntryExclusionPending } from "@/features/codex/entryExclusion";
 import { gridBeatScope } from "@/features/editor/beat/gridBeatMutationQueue";
 import { isPanelWindow } from "@/features/layout/multiwindow/panelWindow";
-import { useTreeStore } from "@/features/tree/treeStore";
+import { watchBeatSceneDeletion } from "./watchBeatSceneDeletion";
 import {
   beatFieldColumn,
   finishBeatDrafts,
@@ -163,30 +163,14 @@ export function MatrixTable({
   useLayoutEffect(() => {
     if (!beat) return;
     const { field, sceneId, column } = beat;
-    const retained = getBeatDraft(field);
-    if (retained) {
-      retained.stopWatching?.();
-      retained.stopWatching = undefined;
-    }
+    // 開き直した稿には、配信待ちの親と削除行を含む監視を引き継ぐ。
+    if (getBeatDraft(field)?.stopWatching) return;
     function deleted() {
       const draft = getBeatDraft(field);
       if (draft) releaseBeatDraft(field, draft);
       else setPopover(null);
     }
-    const stopTree = useTreeStore.subscribe((next, prev) => {
-      if (
-        next.nodes !== prev.nodes &&
-        !prev.isLoading &&
-        !next.isLoading &&
-        next.projectId === prev.projectId &&
-        next.hydratedWorkspaceOpenRevision ===
-          prev.hydratedWorkspaceOpenRevision &&
-        !next.nodes.some((n) => n.id === sceneId) &&
-        prev.nodes.some((n) => n.id === sceneId)
-      ) {
-        deleted();
-      }
-    });
+    const stopTree = watchBeatSceneDeletion(field, sceneId, deleted);
     // 項目の削除も再読込を経る。検索に依存しない一覧と対象の変更を照合する。
     const stopCodex =
       column &&
