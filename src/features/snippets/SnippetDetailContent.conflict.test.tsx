@@ -338,6 +338,24 @@ describe("断片の本文を打って戻した時の保存", () => {
     },
   );
 
+  it("末尾に空行を足して外で題だけが変わると、保持で本文だけを1回保存する", async () => {
+    const detail = openBody("<p>甲</p>");
+    editEnd(detail.editor, "splitBlock");
+    row = { ...row, title: "外の題" };
+    await keep(detail, row.content);
+    expect(write).toHaveBeenCalledOnce();
+    expect(write.mock.lastCall?.[0]).not.toHaveProperty("title");
+    expect(row).toMatchObject({ title: "外の題", content: "<p>甲</p><p></p>" });
+  });
+
+  it("欄が見出しの後に補った空行だけなら、保持で外の本文を上書きしない", async () => {
+    const detail = typeAndUndo("<h2>甲</h2>");
+    expect(detail.editor.getHTML()).toBe("<h2>甲</h2><p></p>");
+    await keep(detail, "外の本文");
+    expect(write).not.toHaveBeenCalled();
+    expect(row.content).toBe("外の本文");
+  });
+
   it("末尾に空行を足して題も変えると両方が保存される", async () => {
     const { editor, editTitle } = openBody("<p>甲</p>");
     editEnd(editor, "splitBlock");

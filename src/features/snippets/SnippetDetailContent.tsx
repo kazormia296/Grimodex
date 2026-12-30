@@ -27,6 +27,7 @@ import { useSettingsStore } from "@/features/settings/settingsStore";
 import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { toast } from "sonner";
+import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { useEditor, EditorContent } from "@tiptap/react";
 import { useAttribution } from "@/features/attribution/useAttribution";
 import { useCodexHighlight } from "@/features/editor/useCodexHighlight";
@@ -579,14 +580,12 @@ export function SnippetDetailContent({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [snippet.id, editor]);
 
-  // Auto-save on editor content change + live-broadcast to sceneContentStore
-  // so an open EditorPane snippet tab reflects edits within a frame instead
-  // of waiting for the 2-second autosave + store refresh round trip.
-  useEffect(() => {
-    if (!editor) return;
-    // 入力では末尾の空段落も区別する。土台が変わるまで同じ doc と比べる。
-    let base: { raw: string; doc: typeof editor.state.doc } | undefined;
-    const matchesSavedBody = () => {
+  // 入力でも保持でも末尾の空段落を区別する。土台が変わるまで同じ doc と比べる。
+  const matchesSavedBody = useMemo(() => {
+    let base: { raw: string; doc: ProseMirrorNode } | undefined;
+    return (mode: "input" | "keep") => {
+      if (!editor || editor.isDestroyed)
+        return draftBase.same("content", latestContentRef.current);
       const raw = draftBase.saved.content;
       if (base?.raw !== raw) {
         const saved = readDetailContent(raw);
@@ -600,8 +599,23 @@ export function SnippetDetailContent({
         if (!doc) return false;
         base = { raw, doc };
       }
+      // 段落以外の末尾に欄が補った 1 段落だけで、保持時に外の本文を上書きしない。
+      if (
+        mode === "keep" &&
+        base.doc.lastChild?.type.name !== "paragraph" &&
+        editor.state.doc.childCount === base.doc.childCount + 1
+      ) {
+        return draftBase.same("content", editor.getHTML());
+      }
       return editor.state.doc.eq(base.doc);
     };
+  }, [draftBase, editor]);
+
+  // Auto-save on editor content change + live-broadcast to sceneContentStore
+  // so an open EditorPane snippet tab reflects edits within a frame instead
+  // of waiting for the 2-second autosave + store refresh round trip.
+  useEffect(() => {
+    if (!editor) return;
     const handleUpdate = () => {
       if (
         isApplyingExternalUpdate.current ||
@@ -613,7 +627,7 @@ export function SnippetDetailContent({
       draftBase.edited.add("content");
       latestContentRef.current = editor.getHTML();
       // 保存中に戻した場合は、その保存で土台が変わるので次の予約を残す。
-      if (!savingContentRef.current && matchesSavedBody()) {
+      if (!savingContentRef.current && matchesSavedBody("input")) {
         editGenerationRef.current += 1;
         dropContentDraft();
         if (!titleDirtyRef.current) cancelAutoSaveRef.current();
@@ -644,6 +658,7 @@ export function SnippetDetailContent({
     unreadableRef,
     dropContentDraft,
     markDirty,
+    matchesSavedBody,
     snippet.id,
     isBodyBlockedNow,
   ]);
@@ -1032,12 +1047,7 @@ export function SnippetDetailContent({
     const titleChanged =
       titleDirtyRef.current &&
       !draftBase.same("title", titleRef.current.trim() || snippet.title);
-    const content =
-      editor && !editor.isDestroyed
-        ? editor.getHTML()
-        : latestContentRef.current;
-    const contentChanged =
-      contentDirtyRef.current && !draftBase.same("content", content);
+    const contentChanged = contentDirtyRef.current && !matchesSavedBody("keep");
     for (const [field, changed] of [
       ["title", titleChanged],
       ["content", contentChanged],
