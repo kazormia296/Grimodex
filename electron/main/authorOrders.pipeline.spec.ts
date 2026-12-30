@@ -40,7 +40,7 @@ it("実 Native の作者前後関係一覧で壊れた行を指定時だけ省�
   try {
     const workspace = join(root, "workspace");
     await backend.openWorkspace(workspace);
-    const snapshots = [];
+    const snapshots: Record<string, unknown>[] = [];
     for (const id of ["a0", "a1"]) {
       const scene = JSON.parse(
         await backend.treeNodeCreate({
@@ -124,7 +124,7 @@ async function roundTrip(mode: "direct" | "main" | "delete-scene") {
   try {
     const workspace = join(root, "workspace");
     await backend.openWorkspace(workspace);
-    const snapshots = [];
+    const snapshots: Record<string, unknown>[] = [];
     for (const id of ["a0", "a1"]) {
       const scene = JSON.parse(
         await backend.treeNodeCreate({
