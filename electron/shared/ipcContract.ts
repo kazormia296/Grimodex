@@ -76,6 +76,7 @@ import {
   MASTRA_AGENT_TURN_CANCEL_COMMAND,
   MASTRA_AGENT_TURN_START_COMMAND,
 } from "./mastraAgentTurnWire.js";
+import { validateAiAuditInjectedInput } from "./aiAuditEvents.js";
 import { nir1LocalAuditReservedField } from "./nir1LocalAuditNamespace.js";
 import {
   PROFILE_ACTIVATION_REQUEST_COMMAND,
@@ -4303,6 +4304,7 @@ export const AI_AUDIT_EVENT_TYPES = [
   "execution.started",
   "request.prepared",
   "request.dispatched",
+  "request.input.injected",
   "transport.attempt.started",
   "transport.attempt.finished",
   "response.partial",
@@ -4753,6 +4755,9 @@ function requireAiAuditEvents(args: CommandArgs): CommandArgs[] {
       throw new Error(
         `invalid args \`credentialsExcluded\` for command \`${command}\`: request.prepared requires true`,
       );
+    }
+    if (eventType === "request.input.injected") {
+      validateAiAuditInjectedInput(payload);
     }
     validateAiAuditRedactions(payload, command, index);
     validateAuditJsonValue(

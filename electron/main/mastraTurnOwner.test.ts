@@ -3110,6 +3110,32 @@ describe("reply text progress", () => {
 });
 
 describe("start: the turn's route and result", () => {
+  it("差し込みの記録に Turn の会話と回を使い、送信引数には加えない", async () => {
+    const injectedInputIdForDispatch = vi.fn(() => "input-7");
+    const h = harness({ injectedInputIdForDispatch });
+    const request = startRequest(TURN_A);
+    const result = completed(
+      await h.owner.start(h.newContext().context, request),
+    );
+    expect(injectedInputIdForDispatch).toHaveBeenCalledWith(
+      TURN_A,
+      result.executionId,
+    );
+    expect(h.appended[1].events).toMatchObject([
+      { eventType: "request.dispatched" },
+      {
+        eventType: "request.input.injected",
+        payload: {
+          conversationId: request.chatSessionId,
+          inputId: "input-7",
+          turnId: TURN_A,
+          midTurn: true,
+        },
+      },
+    ]);
+    expect(h.sends[0].args).not.toHaveProperty("inputId");
+  });
+
   it("メモリの旗が閉じていれば通常の送信と監査だけを行う", async () => {
     const memoryCall = vi.fn(async () => {
       throw new Error("unexpected memory call");
