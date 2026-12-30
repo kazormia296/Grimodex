@@ -919,6 +919,19 @@
         "unmarked": 0,
         "aiByModel": {}
       }
+    },
+    {
+      "name": "html:ai-span-survives-nested-div-close",
+      "value": "<span data-authorship=\"ai\"><div>x</div>y</span>",
+      "expected": {
+        "human": 0,
+        "ai": 2,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "__unknown_model__": 2
+        }
+      }
     }
   ]
 }

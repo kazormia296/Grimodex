@@ -57,10 +57,7 @@ function fieldHasAiMark(table: AiMarkOwnerTable, value: unknown): boolean {
     return (
       htmlTables.has(table) &&
       value.trimStart().startsWith("<") &&
-      (countHtml(value).ai > 0 ||
-        /<span\b(?=[^>]*\bdata-authorship\s*=\s*["']ai["'])[^>]*>[^<]+<\/span\s*>/i.test(
-          value,
-        ))
+      countHtml(value, true).ai > 0
     );
   }
 }

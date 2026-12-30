@@ -71,7 +71,10 @@ function startTag(rest: string) {
   }
 }
 
-export function countHtml(html: string): AuthorshipCounts {
+export function countHtml(
+  html: string,
+  includeSceneBeatMarks = false,
+): AuthorshipCounts {
   const counts: AuthorshipCounts = {
     human: 0,
     ai: 0,
@@ -80,6 +83,7 @@ export function countHtml(html: string): AuthorshipCounts {
     aiByModel: Object.create(null) as Record<string, number>,
   };
   const frames: Frame[] = [];
+  let sceneBeatDepth = 0;
   while (html) {
     const frame = frames.at(-1) ?? unmarked;
     if (html.startsWith("<!--")) {
@@ -94,9 +98,12 @@ export function countHtml(html: string): AuthorshipCounts {
       const token = startTag(html.slice(tag[0].length));
       if (!token) break;
       if (token.dataType === "scene-beat") {
-        const close = /<\/div\s*>/i.exec(token.rest);
-        html = close ? token.rest.slice(close.index + close[0].length) : "";
-        continue;
+        if (!includeSceneBeatMarks) {
+          const close = /<\/div\s*>/i.exec(token.rest);
+          html = close ? token.rest.slice(close.index + close[0].length) : "";
+          continue;
+        }
+        sceneBeatDepth++;
       }
       if (span) {
         const source = decode(token.source ?? "");
@@ -114,13 +121,16 @@ export function countHtml(html: string): AuthorshipCounts {
       const end = html.indexOf(">", tag?.[0].length ?? 2);
       if (end < 0) break;
       if (span) frames.pop();
+      if (tag?.[2].toLowerCase() === "div" && sceneBeatDepth > 0)
+        sceneBeatDepth--;
       html = html.slice(end + 1);
     } else {
       const end = html.indexOf("<", 1);
       const text = end < 0 ? html : html.slice(0, end);
       const length = decode(text).length;
-      counts[frame.source] += length;
-      if (frame.model)
+      if (sceneBeatDepth === 0 || includeSceneBeatMarks)
+        counts[frame.source] += length;
+      if ((sceneBeatDepth === 0 || includeSceneBeatMarks) && frame.model)
         counts.aiByModel[frame.model] =
           (counts.aiByModel[frame.model] ?? 0) + length;
       html = html.slice(text.length);

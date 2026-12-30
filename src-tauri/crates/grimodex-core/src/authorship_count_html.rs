@@ -100,7 +100,11 @@ pub fn count_html(mut html: &str) -> AuthorshipCounts {
             if tag.eq_ignore_ascii_case("div")
                 && data_type.is_some_and(|value| value.eq_ignore_ascii_case("scene-beat"))
             {
-                frames.push(("skip", None));
+                let close = rest.to_ascii_lowercase().find("</div");
+                html = close
+                    .and_then(|start| rest[start..].find('>').map(|end| &rest[start + end + 1..]))
+                    .unwrap_or("");
+                continue;
             } else if span {
                 frames.push(
                     if frame.0 == "skip" {
@@ -124,7 +128,7 @@ pub fn count_html(mut html: &str) -> AuthorshipCounts {
             html = rest;
         } else if !tag.is_empty() || html.starts_with("<!") || html.starts_with("<?") {
             html = html.split_once('>').map_or("", |(_, rest)| rest);
-            if span || tag.eq_ignore_ascii_case("div") {
+            if span {
                 frames.pop();
             }
         } else {
