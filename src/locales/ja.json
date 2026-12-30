@@ -3780,6 +3780,7 @@
     "linksNotSaved": "この記録は紐づけを保存していないため、紐づけは戻りません",
     "linksExpired": "紐づけの保存期限を過ぎていたため戻せません",
     "linksOnCopy": "紐づけはゴミ箱から復元した写しの側に付いています",
+    "versionsRestored": "版の履歴は {{versions}} 件のうち {{restored}} 件を戻しました",
     "linkCount": "{{kind}} {{count}} 件",
     "linkSeparator": "、",
     "linkKinds": {

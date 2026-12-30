@@ -3814,6 +3814,7 @@
     "linksNotSaved": "Links were not saved in this record, so they will not be restored.",
     "linksExpired": "The links could not be restored because their retention period has expired.",
     "linksOnCopy": "The links are on the copy restored from the Trash.",
+    "versionsRestored": "Restored {{restored}} of {{versions}} versions.",
     "linkCount": "{{kind}}: {{count}}",
     "linkSeparator": ", ",
     "linkKinds": {

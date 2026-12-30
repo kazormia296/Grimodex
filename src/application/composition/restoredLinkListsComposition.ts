@@ -6,6 +6,7 @@ import { useChronicleStore } from "@/features/chronicle/chronicleStore";
 import { useSceneCodexPinsStore } from "@/features/codex/sceneCodexPinsStore";
 import { reloadForeshadowsAfterCommit } from "@/features/foreshadow/foreshadowStore";
 import { useLabelStore } from "@/features/labels/labelStore";
+import { useMapStore } from "@/features/map/mapStore";
 import { usePlotThreadStore } from "@/features/plot-threads/plotThreadStore";
 import type { RestoredLinkListsReloader } from "@/features/trash-bin/restoreLinks";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -32,6 +33,7 @@ export const reloadRestoredLinkLists: RestoredLinkListsReloader = async (
   isCurrent,
 ) => {
   useChronicleStore.getState().bumpRevision();
+  useMapStore.getState().bumpBoardDataVersion();
   const chatHistory = useChatHistoryStore.getState();
   await Promise.all([
     reloadRestoredChatLinks(projectId),

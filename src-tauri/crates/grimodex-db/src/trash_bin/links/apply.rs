@@ -1,6 +1,7 @@
 use std::collections::{btree_map::Entry, BTreeMap};
 
 use super::*;
+mod map;
 mod pending;
 mod references;
 use pending::Resolution;
@@ -109,6 +110,7 @@ pub(super) fn write(
             }
         }
     }
+    let journal_mark = snapshot.journal_mark.take();
     let owner = Owner {
         conn,
         project,
@@ -118,7 +120,7 @@ pub(super) fn write(
         journal_mark: snapshot
             .unsaved
             .is_some()
-            .then_some(snapshot.journal_mark.as_deref()),
+            .then_some(journal_mark.as_deref()),
     };
     // 「元に戻す」は元の番号で戻すので、控えない分の件数はゴミ箱の復元でだけ知らせる。
     if id != original {
@@ -146,6 +148,8 @@ pub(super) fn write(
             outcome.skip(name, MISMATCH, *count);
         }
     }
+    owner.restore_map(&mut snapshot, &mut outcome)?;
+    owner.restore_versions(&mut snapshot, &mut outcome)?;
     let mut reveals = Reveals::new();
     // 回収と仕込みの両端を確定してから、その組を結ぶ。
     let mut groups = snapshot.rows.iter().collect::<Vec<_>>();
@@ -277,6 +281,69 @@ fn unreadable_data(error: &anyhow::Error) -> bool {
 type Skip = Option<&'static str>;
 
 impl Owner<'_> {
+    fn restore_versions(&self, snapshot: &mut Snapshot, outcome: &mut Outcome) -> anyhow::Result<()> {
+        let rows = snapshot.rows.remove("versions").unwrap_or_default();
+        let mut limited = snapshot.versions_over_limit.unwrap_or_default();
+        let total = limited.saturating_add(rows.len()).saturating_add(
+            snapshot.unreadable.get("versions").copied().unwrap_or_default(),
+        );
+        let mut remaining = VERSION_BYTES;
+        let mut restored = 0;
+        for (index, row) in rows.iter().enumerate() {
+            let (
+                Some(old),
+                Some(entity @ ("scene" | "note")),
+                Some(number),
+                Some(content),
+                Some(kind @ ("auto" | "manual")),
+                Some(created),
+            ) = (
+                key(row, "id"),
+                key(row, "entity_type"),
+                row["version_number"].as_i64(),
+                row["content"].as_str(),
+                key(row, "snapshot_type"),
+                row["created_at"].as_str(),
+            ) else {
+                outcome.skip("versions", UNREADABLE, 1);
+                continue;
+            };
+            if row["entity_id"] != self.original || self.kind != "scene" {
+                outcome.skip("versions", MISMATCH, 1);
+                continue;
+            }
+            if content.len() > remaining {
+                limited = limited.saturating_add(rows.len() - index);
+                break;
+            }
+            remaining -= content.len();
+            let id = if self.id == self.original {
+                old.to_owned()
+            } else {
+                uuid::Uuid::new_v4().to_string()
+            };
+            let changed = self.conn.execute(
+                "INSERT INTO content_versions(id,entity_type,entity_id,content,version_number,snapshot_type,created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT DO NOTHING",
+                params![id, entity, self.id, content, number, kind, created],
+            )?;
+            if changed == 0 {
+                outcome.skip("versions", OCCUPIED, 1);
+            }
+            restored += changed;
+        }
+        outcome.wrote_links |= restored > 0;
+        if limited > 0 {
+            outcome.skipped.push(SkippedLink {
+                kind: "versions".into(),
+                reason: "limit".into(),
+                count: limited,
+                version_counts: Some(super::super::VersionCounts { total, restored }),
+            });
+        }
+        Ok(())
+    }
+
     /// 戻した参加と参照を、出来事の履歴の写しにも入れる。
     fn carry(&self, event: &str, restored: &history::Restored<'_>) -> anyhow::Result<()> {
         if self.id == self.original {

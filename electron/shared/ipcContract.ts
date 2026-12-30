@@ -798,6 +798,7 @@ export interface SkippedLink {
   kind: (typeof LINK_KINDS)[number];
   reason: (typeof LINK_REASONS)[number];
   count: number;
+  versionCounts?: { total: number; restored: number };
 }
 
 export interface LinkRestoreResult {
@@ -9020,13 +9021,28 @@ function parseLinkResponse(json: string): unknown {
     );
   } else delete receipt.sceneLinkSnapshots;
   if (Array.isArray(receipt.skippedLinks)) {
-    receipt.skippedLinks = receipt.skippedLinks.filter(
+    const skipped = receipt.skippedLinks.filter(
       (row) =>
         LINK_KINDS.includes(row?.kind) &&
         LINK_REASONS.includes(row.reason) &&
         Number.isSafeInteger(row.count) &&
         row.count > 0,
     );
+    for (const row of skipped) {
+      if (row?.versionCounts === undefined) continue;
+      const { total, restored } = row.versionCounts ?? {};
+      if (
+        row.kind !== "versions" ||
+        row.reason !== "limit" ||
+        !Number.isSafeInteger(total) ||
+        !Number.isSafeInteger(restored) ||
+        restored < 0 ||
+        restored > total - row.count
+      ) {
+        delete row.versionCounts;
+      }
+    }
+    receipt.skippedLinks = skipped;
   } else delete receipt.skippedLinks;
   return receipt;
 }
