@@ -150,7 +150,11 @@ export function checkSelectedRun(
         run.originRoute === "mastra" &&
         run.phase === "waiting_for_recovery" &&
         run.waitingFor === "approval";
-      if ((run !== "none" && unverified) || mastraApprovalRecovery) {
+      if (
+        (run !== "none" && unverified) ||
+        (typeof run === "object" && run.status === "mastra_active") ||
+        mastraApprovalRecovery
+      ) {
         ensureAgentRunInterruptTranslations();
         toast.error(i18next.t("agentRunInterrupt.historyCutUnverified"));
         return false;
