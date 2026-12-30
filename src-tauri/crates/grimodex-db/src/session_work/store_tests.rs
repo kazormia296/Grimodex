@@ -563,6 +563,9 @@ fn resolves_only_stale_approval_links_in_the_same_chat_once() {
     add(&db, &["t"]);
     let cases = [
         ("missing", Effect::Stage, Outcome::Failed),
+        ("pending", Effect::Stage, Outcome::Failed),
+        ("superseded", Effect::Stage, Outcome::Failed),
+        ("expired", Effect::Stage, Outcome::Failed),
         ("cancelled", Effect::Stage, Outcome::Failed),
         ("cancelled-null", Effect::Stage, Outcome::Failed),
         ("rejected", Effect::Mutate, Outcome::Failed),
@@ -588,6 +591,9 @@ fn resolves_only_stale_approval_links_in_the_same_chat_once() {
             )?;
         }
         for (id, run, status, resolution) in [
+            ("pending", "old", "pending", None),
+            ("superseded", "old", "superseded", None),
+            ("expired", "old", "expired", None),
             ("cancelled", "old", "cancelled", Some("")),
             ("cancelled-null", "old", "cancelled", None),
             ("rejected", "old", "resolved", Some("rejected")),
@@ -608,7 +614,7 @@ fn resolves_only_stale_approval_links_in_the_same_chat_once() {
         let resolve = |project, chat| SessionPlan::main_resolve_stale_approval_links(tx, project, chat);
         assert_eq!(resolve(OTHER_PROJECT, CHAT)?, 0);
         assert_eq!(resolve(PROJECT, OTHER_CHAT)?, 0);
-        assert_eq!(resolve(PROJECT, CHAT)?, 8);
+        assert_eq!(resolve(PROJECT, CHAT)?, 8 + 3);
         assert_eq!(resolve(PROJECT, CHAT)?, 0);
         for (status, target) in [
             ("waiting_approval", None),
