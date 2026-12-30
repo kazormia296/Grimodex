@@ -7,10 +7,10 @@ import { authorOrderRegistrations } from "./chronicleAuthorOrderModel";
 import { toChronicleLayoutScene } from "@/application/narrative-extraction/temporal/sceneTemporalAdapter";
 import {
   buildChronicleTemporalLayout,
+  findChronicleRegistrationConflicts,
   type ChronicleTemporalLayoutInput,
   type ChronicleTemporalLayoutResult,
 } from "@/application/narrative-extraction/temporal/chronicleTemporalLayout";
-import { findChronicleRegistrationConflicts } from "@/application/narrative-extraction/temporal/chronicleRegistrationConflicts";
 
 export function initialChronicleTemporalViewMode(
   inputs: ChronicleTemporalInputsV1 | null,

@@ -5,7 +5,7 @@ import type {
   ChronicleTemporalLayoutInput,
 } from "./chronicleTemporalLayout";
 import { toChronicleLayoutScene } from "./sceneTemporalAdapter";
-import { findChronicleRegistrationConflicts } from "./chronicleRegistrationConflicts";
+import { findChronicleRegistrationConflicts } from "./chronicleTemporalLayout";
 import { MAIN_LINE_REFS, scopeDefaultAxes } from "@/lib/sceneScopeDefault";
 
 const axis = scopeDefaultAxes(MAIN_LINE_REFS);
