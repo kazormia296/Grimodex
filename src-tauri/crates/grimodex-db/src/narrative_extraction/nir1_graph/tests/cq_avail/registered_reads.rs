@@ -412,6 +412,24 @@ mod worker {
     }
 
     #[test]
+    fn registered_reads_fallback_charges_the_project_rows_once() -> Result<()> {
+        let f = budget_fixture(BUDGET_REVISIONS, 0)?;
+        let (total, shared) = rows_charged_by_the_seed_query(&f)?;
+        assert!(shared > 0);
+        let request = graph_request(SEED);
+        let copied = answer(&f, &request, "")?;
+        assert_eq!(copied.status, "available");
+        let expected = serde_json::to_value(copied)?;
+        for fault in FALLBACK {
+            LAST_QUERY_ROWS.take();
+            let fallback = answer(&f, &request, fault)?;
+            assert_eq!(LAST_QUERY_ROWS.take(), Some(total), "{fault}");
+            assert_eq!(serde_json::to_value(fallback)?, expected, "{fault}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn registered_reads_keep_the_record_limit() -> Result<()> {
         let (base, _) = rows_charged_by_the_seed_query(&budget_fixture(BUDGET_REVISIONS, 0)?)?;
         for rows in [2048, 2049] {
