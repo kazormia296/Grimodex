@@ -1,3 +1,4 @@
+use super::recording_db as db;
 use super::*;
 
 fn store(conn: &Connection, id: &str, content: Value, patch: bool) -> Result<Value> {
@@ -14,7 +15,7 @@ fn store(conn: &Connection, id: &str, content: Value, patch: bool) -> Result<Val
     } else {
         let mut message = input(id, "s1", "assistant", "");
         message.content = content;
-        write_message(conn, message, None, None, &mut 0)?
+        write_message(conn, message, Some(("s1", "turn")), Some("owner"), &mut 0)?
     }
     .expect("message written");
     Ok(message_value(conn, id)?.unwrap()["content"].take())

@@ -111,7 +111,15 @@ it.each([
         createdAt: now.toISOString(),
         updatedAt: now.toISOString(),
       });
-      const storage = new NativeMemoryStorage(backend, projectId);
+      const key = { runId: "vector-run", turnId: "vector-turn" };
+      const storage = new NativeMemoryStorage(
+        backend,
+        projectId,
+        undefined,
+        undefined,
+        undefined,
+        () => key,
+      );
       // This test-only indexer records the IDs that Native saved during this turn.
       // It follows the existing history or observation processor in both configurations.
       const savedTurnIds = new Set<string>();
@@ -170,6 +178,17 @@ it.each([
           createdAt: now,
           updatedAt: now,
         },
+      });
+      await backend.agentRunStart!({
+        ...key,
+        projectId,
+        chatSessionId: threadId,
+        route: "mastra",
+        mastraMemoryTurn: true,
+        originUserMessageId: "vector-user",
+        modelProviderId: "fixture",
+        modelId: "fixture",
+        endpointHash: "fixture",
       });
       if (observe) {
         await storage.initializeObservationalMemory({

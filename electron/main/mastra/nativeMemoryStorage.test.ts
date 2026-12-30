@@ -6,6 +6,7 @@ import type { NapiMemoryBackendLike } from "./napiMemoryBackend.js";
 import { NativeMemoryStorage } from "./nativeMemoryStorage.js";
 
 const json = (value: unknown) => JSON.stringify(value);
+const getSaveRun = () => ({ runId: "run", turnId: "turn" });
 
 function mockedStorage(ids?: Map<string, string>) {
   const calls: Array<[string, unknown]> = [];
@@ -44,6 +45,7 @@ function mockedStorage(ids?: Map<string, string>) {
     undefined,
     undefined,
     ids,
+    getSaveRun,
   );
   return { calls, backend, storage };
 }
@@ -58,7 +60,7 @@ describe("NativeMemoryStorage", () => {
       undefined,
       undefined,
       undefined,
-      undefined,
+      getSaveRun,
       (outcome) => outcomes.push(outcome),
     );
     const row = (id: string) => ({
@@ -91,7 +93,7 @@ describe("NativeMemoryStorage", () => {
       undefined,
       undefined,
       undefined,
-      undefined,
+      getSaveRun,
       () => {
         throw new Error("listener");
       },
@@ -111,10 +113,14 @@ describe("NativeMemoryStorage", () => {
   it("only degrades the bound history list and keeps writes and other refusals terminal", async () => {
     const { backend } = mockedStorage();
     const onUnavailable = vi.fn();
-    const storage = new NativeMemoryStorage(backend, "p1", undefined, {
-      threadId: "t1",
-      onUnavailable,
-    });
+    const storage = new NativeMemoryStorage(
+      backend,
+      "p1",
+      undefined,
+      { threadId: "t1", onUnavailable },
+      undefined,
+      getSaveRun,
+    );
     const read = {
       threadId: "t1",
       resourceId: "r1",
@@ -257,6 +263,7 @@ describe("NativeMemoryStorage", () => {
       else await storage.updateMessages({ messages: [appended] });
       expect(backend.memoryMessageWrite).toHaveBeenCalledWith({
         operation,
+        ...(operation === "save" ? getSaveRun() : {}),
         messages: [
           expect.objectContaining({
             id: past.id,
@@ -577,6 +584,7 @@ describe("NativeMemoryStorage", () => {
         "messageWrite",
         {
           operation: "save",
+          ...getSaveRun(),
           messages: [{ ...messages[0], createdAt: "2026-11-27T00:00:00.000Z" }],
         },
       ],
@@ -866,6 +874,10 @@ describe("NativeMemoryStorage", () => {
     const native = new NativeMemoryStorage(
       backend as unknown as NapiMemoryBackendLike,
       "p1",
+      undefined,
+      undefined,
+      undefined,
+      getSaveRun,
     );
     const memory = new InMemoryMemory({
       db: {
@@ -987,6 +999,10 @@ describe("NativeMemoryStorage", () => {
     const native = new NativeMemoryStorage(
       backend as unknown as NapiMemoryBackendLike,
       "p1",
+      undefined,
+      undefined,
+      undefined,
+      getSaveRun,
     );
     const memory = new InMemoryMemory({
       db: {

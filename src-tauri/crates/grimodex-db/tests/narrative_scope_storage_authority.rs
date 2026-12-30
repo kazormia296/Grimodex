@@ -26,8 +26,9 @@
 //! 5. the Scene rewrites that do not advance `version`: only W1
 //!    (`tree_node_patch_in_tx`, which `tree_node_patch_with_authority`
 //!    delegates to; `bumpVersion=false`) and W2
-//!    (`update_scene_to_state`, Chronicle bulk) may exist, and both keep
-//!    `updated_at` strictly later as an instant. A sixth, DR-UND-1, is not a rewrite
+//!    (`update_scene_to_state`, Chronicle bulk) may exist, plus W3
+//!    (`move_mount_children_to_root`, mounted chapter delete), and all keep
+//!    `updated_at` strictly later as an instant. Another, DR-UND-1, is not a rewrite
 //!    of an existing row: `restore_tree_node_state_in_tx` finishes the row that
 //!    the Undo of a delete just INSERTed, in the same transaction (class
 //!    `TreeRestoreInCreateTx`; see its contract below).
@@ -303,6 +304,13 @@ const MANIFEST: &[ManifestRow] = &[
         "UPDATE tree_nodes",
         1,
         TreeRestoreInCreateTx,
+    ),
+    (
+        "src-tauri/crates/grimodex-db/src/domain_writes.rs",
+        "move_mount_children_to_root",
+        "UPDATE tree_nodes",
+        1,
+        TreeScopeWriter,
     ),
     (
         "src-tauri/crates/grimodex-db/src/domain_writes.rs",
@@ -1253,6 +1261,12 @@ fn only_w1_and_w2_rewrite_a_scene_without_advancing_version() {
             "src-tauri/crates/grimodex-db/src/chronicle_bulk.rs",
             "update_scene_to_state",
         ),
+        // W3: deleting a mounted chapter moves the kept Scenes and notes to the
+        // root without bumping version; updated_at stays strictly later.
+        (
+            "src-tauri/crates/grimodex-db/src/domain_writes.rs",
+            "move_mount_children_to_root",
+        ),
         (
             "src-tauri/crates/grimodex-db/src/migrate.rs",
             "migrate_tree_nodes_note_context",
@@ -1274,6 +1288,13 @@ fn only_w1_and_w2_rewrite_a_scene_without_advancing_version() {
         .find(|hit| hit.function == "tree_node_patch_in_tx")
         .expect("W1");
     assert_body_contains(w1, &["strictly_later_updated_at("]);
+
+    // W3: the move draws each new `updated_at` from the same helper.
+    let w3 = hits
+        .iter()
+        .find(|hit| hit.function == "move_mount_children_to_root")
+        .expect("W3");
+    assert_body_contains(w3, &["strictly_later_updated_at("]);
 
     // W2: `fresh_updated_at` delegates to the same helper, and every caller of
     // `update_scene_to_state` draws the new `updated_at` from it.
