@@ -1,9 +1,16 @@
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { userEvent } from "vitest/browser";
+import { registerExternalWriteProjectors } from "@/application/externalWrites/externalWriteProjectors";
+import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { beginEntryExclusion } from "@/features/codex/entryExclusion";
+import {
+  processExternalEventsForTest,
+  stopExternalWriteFeed,
+} from "@/features/concurrency/externalWriteFeed";
 import { gridBeatScope } from "@/features/editor/beat/gridBeatMutationQueue";
+import { createNode, deleteNode } from "@/features/tree/api";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { hasUnresolvedMatrixBeatDrafts } from "@/lib/editorQuiescence";
 import { makeNodeData } from "@/test-utils/nodeFixture";
@@ -105,6 +112,103 @@ it("場面削除で行見出しの入力欄が閉じ、稿を解放する", asyn
     "Add beat (with @太郎)",
   );
   expect(remaining).toHaveValue("@太郎 ");
+});
+
+it("削除 command が完了すると木の更新を待たずに配下の場面の稿を解放する", async () => {
+  const projectId = getCurrentProjectId();
+  const parentId = crypto.randomUUID();
+  await createNode({
+    id: parentId,
+    projectId,
+    nodeType: "folder",
+    title: "章",
+    sortOrder: "z8",
+  });
+  await createNode({
+    id: scene.id,
+    parentId,
+    projectId,
+    nodeType: "scene",
+    title: scene.title,
+    sortOrder: "a0",
+  });
+  render(table());
+  const input = await openBeat(
+    await screen.findByText(scene.title),
+    "Add beat to this scene",
+  );
+  await typeDraft(input, "note");
+  await act(async () => {
+    await deleteNode(parentId, projectId);
+  });
+  expect(hasUnresolvedMatrixBeatDrafts()).toBe(false);
+  expect(getBeatDraft(field(null))).toBeUndefined();
+  expect(input).not.toBeInTheDocument();
+});
+
+it("外部の削除行が届くと再読込で消えた場面の保存失敗稿を解放する", async () => {
+  const projectId = getCurrentProjectId();
+  registerExternalWriteProjectors({
+    reloadForeshadows: vi.fn(),
+    bumpChronicleRevision: vi.fn(),
+    reloadPlotThreads: vi.fn(),
+    reloadLabels: vi.fn(),
+    reloadProjects: vi.fn(),
+  });
+  const save = () => Promise.reject(new Error());
+  const { unmount } = render(table(undefined, columns, save));
+  const input = await openBeat(
+    await screen.findByTestId("mx-cell-1-0"),
+    "Add beat (with @太郎)",
+  );
+  await typeDraft(input, "@太郎 note");
+  await act(() => userEvent.keyboard("{Enter}"));
+  unmount();
+  expect(getBeatDraft(field(entry.id))?.failed).toBe(true);
+  const reloadTreeOrThrow = useTreeStore.getState().reloadTreeOrThrow;
+  useTreeStore.setState({
+    reloadTreeOrThrow: async () => {
+      useTreeStore.setState({ isLoading: true });
+      useTreeStore.setState({ nodes: [other], isLoading: false });
+    },
+  });
+  const deletion = {
+    id: 1,
+    sequence: 1,
+    eventUid: "uid",
+    sessionId: "other",
+    projectId,
+    domain: "tree",
+    opType: "tree.node.delete",
+    entityType: "tree_node",
+    sceneId: null,
+    entityId: scene.id,
+    payload: JSON.stringify({ id: scene.id }),
+    timestamp: Date.now(),
+    prevHash: "0",
+    hash: "1",
+  };
+  try {
+    await processExternalEventsForTest(
+      [
+        { ...deletion, opType: "tree.node.patch" },
+        { ...deletion, projectId: "other" },
+        {
+          ...deletion,
+          entityId: other.id,
+          payload: JSON.stringify({ id: other.id }),
+        },
+      ],
+      projectId,
+    );
+    expect(hasUnresolvedMatrixBeatDrafts()).toBe(true);
+    await processExternalEventsForTest([deletion], projectId);
+    expect(hasUnresolvedMatrixBeatDrafts()).toBe(false);
+    expect(getBeatDraft(field(entry.id))).toBeUndefined();
+  } finally {
+    stopExternalWriteFeed();
+    useTreeStore.setState({ reloadTreeOrThrow });
+  }
 });
 
 it("列非表示でセルの入力欄が閉じ、稿を解放する", async () => {

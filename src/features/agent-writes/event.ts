@@ -11,6 +11,7 @@ import { scheduleEventIndex } from "@/features/semantic-search/scheduler";
 import { markCodexContentAsAi } from "./codex";
 import { applyUndoJournal } from "./undoJournal";
 import type { EventKind, EventPrecision, EventGranularity } from "@/db/schema";
+import { defaultEventCreatePrecision } from "@/../electron/shared/chronicleEventDate";
 import { getEventVersion } from "@/features/chronicle/version";
 import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
 import { createCanonicalWriteContext } from "@/features/native-writes/writeContext";
@@ -468,7 +469,7 @@ export async function agentCreateEvent(
       ...(input.endGranularity !== undefined
         ? { endGranularity: input.endGranularity }
         : {}),
-      precision: input.precision ?? "exact",
+      precision: input.precision ?? defaultEventCreatePrecision(input),
       kind: input.kind ?? "generic",
       secret: false,
       revealSceneId: input.revealSceneId ?? null,

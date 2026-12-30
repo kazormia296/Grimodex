@@ -10,8 +10,8 @@ use sha2::{Digest, Sha256};
 
 use grimodex_core::chronicle_time::{
     normalize_chronicle_timestamp, require_event_date, resolve_chronicle_granularity,
-    validate_canonical_chronicle_date_range, validate_chronicle_date_range, ChronicleDateRange,
-    ChronicleTimestamp,
+    validate_canonical_chronicle_date_range, validate_chronicle_date_range,
+    validate_event_create_dates, ChronicleDateRange, ChronicleTimestamp,
 };
 use grimodex_core::snapshots::codex_summary;
 use grimodex_core::summary_document::{
@@ -1888,7 +1888,7 @@ fn event_create_request_hash(payload: &AgentEventCreatePayload) -> anyhow::Resul
     normalized.title = Some(normalized.title.unwrap_or_default());
     // Keep the original fingerprint for requests saved before append-on-create.
     normalized.ordinal = Some(normalized.ordinal.unwrap_or_else(|| "a0".to_string()));
-    normalized.precision = Some(normalized.precision.unwrap_or_else(|| "exact".to_string()));
+    normalized.precision = Some(event_create_precision(payload).to_owned());
     normalized.kind = Some(normalized.kind.unwrap_or_else(|| "generic".to_string()));
     normalized.start_granularity = Some(
         normalized
@@ -9774,14 +9774,20 @@ pub(crate) struct EventCreateDefaults {
     pub(crate) reveal_scene_id: Option<String>,
 }
 
+fn event_create_precision(payload: &AgentEventCreatePayload) -> &str {
+    let default = if payload.start_time.is_some() {
+        "exact"
+    } else {
+        "unknown"
+    };
+    payload.precision.as_deref().unwrap_or(default)
+}
+
 pub(crate) fn resolve_event_create_defaults(
     payload: &AgentEventCreatePayload,
 ) -> EventCreateDefaults {
     let title = payload.title.clone().unwrap_or_default();
-    let precision = payload
-        .precision
-        .clone()
-        .unwrap_or_else(|| "exact".to_string());
+    let precision = event_create_precision(payload).to_owned();
     let kind = payload
         .kind
         .clone()
@@ -10064,8 +10070,15 @@ pub fn agent_event_create_with_authority_impl(
             )? {
                 return Ok(existing);
             }
-            // 再送は保存済みの結果を返す。日時の必須化（CED/1 の N3）は新しい作成にだけ当てる。
-            require_event_date(payload.start_time, &start_granularity)?;
+            // 再送は保存済みの結果を返す。新規の日時は正規化で値が消える前に検査する。
+            validate_event_create_dates(
+                payload.start_time,
+                payload.start_minute,
+                &start_granularity,
+                payload.end_time,
+                payload.end_minute,
+                &end_granularity,
+            )?;
             let ordinal = match payload.ordinal.as_deref() {
                 Some(ordinal) => ordinal.to_string(),
                 None => crate::narrative_extraction::next_project_event_ordinal(
@@ -20644,7 +20657,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn event_update_legacy_date_repair_is_system_owned_and_excluded_from_approval() {
+    fn event_update_approved_title_preserves_undated_row_and_date_ownership() {
         let db = test_db();
         let project = insert_project(&db);
         let event = "legacy";
@@ -20685,17 +20698,17 @@ pub(crate) mod tests {
         .unwrap();
 
         assert_eq!(event_title(&db, event).as_deref(), Some("After"));
-        assert_eq!(event_start(&db, event), Some(0));
+        assert_eq!(event_start(&db, event), None);
         db.with_conn(|conn| {
             for path in crate::narrative_extraction::TEMPORAL_FIELD_PATHS {
-                let owner: String = conn.query_row(
+                let owner: Option<String> = conn.query_row(
                     "SELECT owner_kind FROM narrative_field_authority
                       WHERE project_id = ?1 AND entity_kind = 'event' AND entity_id = ?2
                         AND field_path = ?3",
                     rusqlite::params![project, event, path],
                     |row| row.get(0),
-                )?;
-                assert_eq!(owner, "system", "{path}");
+                ).optional()?;
+                assert_eq!(owner.as_deref(), (*path == "/precision").then_some("human"), "{path}");
             }
             Ok(())
         })
@@ -23151,6 +23164,55 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn event_create_preserves_undated_range_after_title_edit() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let mut input = empty_create(&project, "Before");
+        input.start_time = None;
+        let created = agent_event_create_impl(&db, input).unwrap();
+        let id = created["entityId"].as_str().unwrap();
+        let mut expected = EventDateState {
+            start_time: None,
+            end_time: None,
+            start_minute: None,
+            end_minute: None,
+            start_granularity: "none".into(),
+            end_granularity: "none".into(),
+            version: 1,
+        };
+        assert_eq!(event_date_state(&db, id), expected);
+        let mut edit = empty_update(&project, id);
+        edit.title = Some("After".into());
+        agent_event_update_impl(&db, edit).unwrap();
+        expected.version = 2;
+        assert_eq!(event_date_state(&db, id), expected);
+        assert_eq!(event_title(&db, id).as_deref(), Some("After"));
+        assert_eq!(event_date_origin(&db, id).unwrap(), None);
+    }
+
+    #[test]
+    fn event_create_undated_keeps_unknown_when_adding_a_day() -> anyhow::Result<()> {
+        let db = test_db();
+        let project = insert_project(&db);
+        let mut input = empty_create(&project, "Undated");
+        input.start_time = None;
+        let created = agent_event_create_impl(&db, input.clone())?;
+        let id = created["entityId"].as_str().unwrap();
+        input.precision = Some("unknown".into());
+        assert_eq!(agent_event_create_impl(&db, input)?, created);
+
+        let mut edit = empty_update(&project, id);
+        edit.start_time = Some(0);
+        agent_event_update_impl(&db, edit)?;
+        let saved = db
+            .with_conn(|conn| load_current_chronicle_range(conn, &project, id))?
+            .unwrap();
+        assert_eq!(saved.start_time, Some(0));
+        assert_eq!(saved.precision, "unknown");
+        Ok(())
+    }
+
+    #[test]
     fn event_create_rejects_invalid_chronicle_dates_without_side_effects() {
         let db = test_db();
         let project_id = insert_project(&db);
@@ -23187,7 +23249,14 @@ pub(crate) mod tests {
 
         let mut explicitly_undated = empty_create(&project_id, "day with none");
         explicitly_undated.start_granularity = Some("none".into());
+        let mut end_minute_only = empty_create(&project_id, "end minute without day");
+        end_minute_only.end_minute = Some(11);
+        end_minute_only.end_granularity = Some("none".into());
         for (payload, expected) in [
+            (
+                end_minute_only,
+                grimodex_core::chronicle_time::CHRONICLE_EVENT_DATE_REQUIRED,
+            ),
             (
                 explicitly_undated,
                 grimodex_core::chronicle_time::CHRONICLE_EVENT_DATE_REQUIRED,
@@ -23221,7 +23290,7 @@ pub(crate) mod tests {
         payload.start_minute = Some(18 * 60);
         payload.start_granularity = Some("day".to_string());
         payload.end_time = Some(11);
-        payload.end_minute = Some(20 * 60);
+        payload.end_minute = Some(121);
         payload.end_granularity = Some("none".to_string());
 
         let created = agent_event_create_impl(&db, payload).expect("canonical create");
@@ -23432,10 +23501,11 @@ pub(crate) mod tests {
         patch.precision = Some("exact".into());
         let updated = agent_event_update_impl(&db, patch).unwrap();
         let journal = updated["undoJournalId"].as_str().unwrap();
-        for (direction, title, start) in [("undo", "legacy", None), ("redo", "edited", Some(0))] {
+        assert_eq!(event_start(&db, &id), None);
+        for (direction, title) in [("undo", "legacy"), ("redo", "edited")] {
             agent_undo_journal_impl(&db, undo_payload(&project, journal, direction)).unwrap();
             assert_eq!(event_title(&db, &id).as_deref(), Some(title));
-            assert_eq!(event_start(&db, &id), start);
+            assert_eq!(event_start(&db, &id), None);
         }
     }
 

@@ -1424,7 +1424,7 @@ fn restore_snippet_fields(
     let updated = conn.execute(
         "UPDATE snippets SET
             title = ?1, content = ?2, tags_cache = ?3, content_source = ?4,
-            scene_id = ?5, source_chat_message_id = ?6, usage_count = ?7,
+            scene_id = ?5, source_chat_message_id = ?6, usage_count = COALESCE(?7, usage_count),
             version = ?8, updated_at = datetime('now')
           WHERE id = ?9 AND project_id = ?10 AND version = ?11",
         params![
@@ -1434,7 +1434,8 @@ fn restore_snippet_fields(
             snippet_nullable_string(snap, "contentSource", Some("human")),
             snippet_nullable_string(snap, "sceneId", None),
             snippet_nullable_string(snap, "sourceChatMessageId", None),
-            snap["usageCount"].as_i64().unwrap_or(0),
+            // 控えに使用回数が無い時は、今の値を残す（編集の控えは使用回数を持たない）。
+            snap["usageCount"].as_i64(),
             replay_version,
             entity_id,
             project_id,
