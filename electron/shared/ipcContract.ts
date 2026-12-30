@@ -9606,25 +9606,34 @@ const chronicleChecks = (() => {
       record({ timeline: axis, worldline: axis, narrativeLayer: axis }),
     ),
   };
+  const eventFields = {
+    eventId: text,
+    ordinal: text,
+    precision: text,
+    linkedSceneIds: list(text),
+    startTime: time,
+    startMinute: time,
+    startGranularity: text,
+    endTime: time,
+    endMinute: time,
+    endGranularity: text,
+    createdAt: text,
+    ...revision,
+  };
+  const event = record(eventFields);
+  const eventWithLinks = record({
+    ...eventFields,
+    linkedSceneLinks: list(
+      record({
+        sceneId: text,
+        kind: (v) => v === "draw" || v === "touch" || v === "unclassified",
+      }),
+    ),
+  });
   const valid = record({
     projectId: text,
     scenes: list(record({ sceneId: text, ...sceneTime, ...revision })),
-    events: list(
-      record({
-        eventId: text,
-        ordinal: text,
-        precision: text,
-        linkedSceneIds: list(text),
-        startTime: time,
-        startMinute: time,
-        startGranularity: text,
-        endTime: time,
-        endMinute: time,
-        endGranularity: text,
-        createdAt: text,
-        ...revision,
-      }),
-    ),
+    events: list((v) => eventWithLinks(v) || event(v)),
     calendar: nullable(
       record({
         daysPerYear: Number.isSafeInteger,

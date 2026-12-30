@@ -11685,6 +11685,96 @@ export async function createBrowserMock(
     });
   }
 
+  function readBrowserTemporalInputs(args: Record<string, unknown>) {
+    const command = "chronicle_temporal_inputs_read";
+    const projectId = requiredBrowserString(command, args, "projectId");
+    const workspace = requiredBrowserString(
+      command,
+      args,
+      "expectedWorkspacePath",
+    );
+    if (
+      Object.keys(args).length !== 2 ||
+      workspace !== activeBrowserWorkspacePath()
+    ) {
+      throw new Error(`${command}: invalid request or workspace changed`);
+    }
+    if (!queryOne("SELECT 1 FROM projects WHERE id = ?", [projectId])) {
+      throw new Error(`${command}: project not found`);
+    }
+
+    // chronicle_read.rs の LIVE_SCENE_SELECT と同じく、兄弟の順位をつないだ木順で読む。
+    const scenes = queryAll(
+      `WITH RECURSIVE siblings AS (
+         SELECT id, parent_id, node_type,
+                printf('%016x', row_number() OVER (PARTITION BY parent_id ORDER BY sort_order, id)) AS position
+           FROM tree_nodes WHERE project_id = ? AND archived_at IS NULL
+       ), live(id, node_type, path) AS (
+         SELECT id, node_type, position FROM siblings WHERE parent_id IS NULL
+         UNION ALL
+         SELECT child.id, child.node_type, live.path || child.position
+           FROM live JOIN siblings child ON child.parent_id = live.id WHERE live.node_type = 'folder'
+       )
+       SELECT n.id AS sceneId, n.story_time_order AS storyTimeOrder,
+              n.chronicle_start_time AS chronicleStartTime, n.chronicle_start_minute AS chronicleStartMinute,
+              n.chronicle_start_granularity AS chronicleStartGranularity,
+              n.chronicle_end_time AS chronicleEndTime, n.chronicle_end_minute AS chronicleEndMinute,
+              n.chronicle_end_granularity AS chronicleEndGranularity, n.chronicle_precision AS chroniclePrecision,
+              b.query_identity_json AS identityJson, n.version, n.updated_at AS updatedAt
+         FROM live JOIN tree_nodes n ON n.id = live.id
+         LEFT JOIN narrative_scene_scope_bindings b ON b.project_id = n.project_id AND b.scene_id = n.id
+        WHERE live.node_type = 'scene' ORDER BY live.path`,
+      [projectId],
+    ).map(({ sceneId, identityJson, ...scene }) => ({
+      ...scene,
+      sceneId: String(sceneId),
+      queryIdentity:
+        identityJson === null ? null : JSON.parse(String(identityJson)),
+    }));
+    const ranks = new Map(scenes.map((scene, i) => [scene.sceneId, i]));
+    const links = new Map<
+      string,
+      { sceneId: string; kind: ReturnType<typeof sceneEventKind> }[]
+    >();
+    for (const row of queryAll(
+      `SELECT l.event_id, l.scene_id, l.kind FROM scene_events l
+         JOIN events e ON e.id = l.event_id WHERE e.project_id = ?`,
+      [projectId],
+    )) {
+      const sceneId = String(row.scene_id);
+      if (!ranks.has(sceneId)) continue;
+      const eventId = String(row.event_id);
+      const group = links.get(eventId) ?? [];
+      group.push({ sceneId, kind: sceneEventKind(row.kind) });
+      links.set(eventId, group);
+    }
+    const events = queryAll(
+      `SELECT id AS eventId, ordinal, precision, start_time AS startTime, start_minute AS startMinute,
+              start_granularity AS startGranularity, end_time AS endTime, end_minute AS endMinute,
+              end_granularity AS endGranularity, version, created_at AS createdAt, updated_at AS updatedAt
+         FROM events WHERE project_id = ? ORDER BY ordinal, id`,
+      [projectId],
+    ).map((event) => {
+      const linkedSceneLinks = links.get(String(event.eventId)) ?? [];
+      linkedSceneLinks.sort(
+        (a, b) => ranks.get(a.sceneId)! - ranks.get(b.sceneId)!,
+      );
+      return {
+        ...event,
+        linkedSceneIds: linkedSceneLinks.map((link) => link.sceneId),
+        linkedSceneLinks,
+      };
+    });
+    const calendar = queryOne(
+      `SELECT days_per_year AS daysPerYear, season_boundaries AS seasonBoundaries,
+              start_year AS startYear, months, weekday_names AS weekdayNames, weekday_start_index AS weekdayStartIndex,
+              leap_rule AS leapRule, age_reckoning AS ageReckoning, reform, version, updated_at AS updatedAt
+         FROM project_calendar WHERE project_id = ?`,
+      [projectId],
+    );
+    return { projectId, scenes, events, calendar };
+  }
+
   function selectProjectCalendarRow(
     projectId: string,
   ): Record<string, unknown> | null {
@@ -25446,6 +25536,16 @@ export async function createBrowserMock(
     });
   }
 
+  function activeBrowserWorkspacePath(): string {
+    const settingsIdentity = handleGetGlobalSettings().lastActiveWorkspace;
+    return (
+      options.workspaceIdentity ??
+      (typeof settingsIdentity === "string" && settingsIdentity.trim()
+        ? settingsIdentity
+        : BROWSER_WORKSPACE_PATH)
+    );
+  }
+
   function assertBrowserTimelapseWorkspace(
     args: Record<string, unknown>,
   ): void {
@@ -25455,12 +25555,7 @@ export async function createBrowserMock(
     ) {
       throw new Error("expectedWorkspacePath is required");
     }
-    const settingsIdentity = handleGetGlobalSettings().lastActiveWorkspace;
-    const activeWorkspacePath =
-      options.workspaceIdentity ??
-      (typeof settingsIdentity === "string" && settingsIdentity.trim()
-        ? settingsIdentity
-        : BROWSER_WORKSPACE_PATH);
+    const activeWorkspacePath = activeBrowserWorkspacePath();
     if (args.expectedWorkspacePath !== activeWorkspacePath) {
       throw new Error(
         `TIMELAPSE_WORKSPACE_CHANGED: expected ${args.expectedWorkspacePath}, active ${activeWorkspacePath}`,
@@ -29124,6 +29219,8 @@ export async function createBrowserMock(
       // The browser mock keeps no narrative apply records, so the audit list is empty.
       case "chronicle_ai_event_list":
         return [] as T;
+      case "chronicle_temporal_inputs_read":
+        return readBrowserTemporalInputs(args) as T;
       case "lint_ignore_list":
         return handleLintIgnoreList(args) as T;
       case "lint_ignore_list_scene":

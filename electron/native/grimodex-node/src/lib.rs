@@ -1357,6 +1357,10 @@ mod narrative_freshness_restore_lock_tests {
             value["events"][0]["linkedSceneIds"],
             serde_json::json!(["s"])
         );
+        assert_eq!(
+            value["events"][0]["linkedSceneLinks"],
+            serde_json::json!([{"sceneId": "s", "kind": "unclassified"}])
+        );
         serde_json::json!([
             value["scenes"][0]["version"],
             value["events"][0]["version"],

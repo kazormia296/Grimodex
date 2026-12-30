@@ -447,9 +447,17 @@ struct TemporalEvent {
     start_granularity: String,
     end_granularity: String,
     linked_scene_ids: Vec<String>,
+    linked_scene_links: Vec<TemporalSceneLink>,
     version: i64,
     created_at: String,
     updated_at: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TemporalSceneLink {
+    scene_id: String,
+    kind: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -562,6 +570,7 @@ pub fn read_chronicle_temporal_inputs(
                 created_at: row.get(10)?,
                 updated_at: row.get(11)?,
                 linked_scene_ids: Vec::new(),
+                linked_scene_links: Vec::new(),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -571,22 +580,27 @@ pub fn read_chronicle_temporal_inputs(
         .enumerate()
         .map(|(rank, scene)| (scene.scene_id.as_str(), rank))
         .collect();
-    let mut links = BTreeMap::<String, Vec<String>>::new();
+    let mut links = BTreeMap::<String, Vec<TemporalSceneLink>>::new();
     let mut statement = conn.prepare(
-        "SELECT l.event_id, l.scene_id FROM events e JOIN scene_events l ON l.event_id = e.id
+        "SELECT l.event_id, l.scene_id, l.kind FROM events e JOIN scene_events l ON l.event_id = e.id
           WHERE e.project_id = ?1",
     )?;
     let mut rows = statement.query([project_id])?;
     while let Some(row) = rows.next()? {
-        let id: String = row.get(1)?;
-        if ranks.contains_key(id.as_str()) {
-            links.entry(row.get(0)?).or_default().push(id);
+        let scene_id: String = row.get(1)?;
+        if ranks.contains_key(scene_id.as_str()) {
+            let link = TemporalSceneLink {
+                scene_id,
+                kind: row.get(2)?,
+            };
+            links.entry(row.get(0)?).or_default().push(link);
         }
     }
     for event in &mut events {
-        if let Some(mut ids) = links.remove(&event.event_id) {
-            ids.sort_unstable_by_key(|id| ranks.get(id.as_str()));
-            event.linked_scene_ids = ids;
+        if let Some(mut group) = links.remove(&event.event_id) {
+            group.sort_unstable_by_key(|link| ranks.get(link.scene_id.as_str()));
+            event.linked_scene_ids = group.iter().map(|link| link.scene_id.clone()).collect();
+            event.linked_scene_links = group;
         }
     }
 
@@ -3052,6 +3066,32 @@ mod tests {
     }
 
     #[test]
+    fn temporal_inputs_keep_link_kinds_in_scene_order() -> Result<()> {
+        migrated_db().with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order) VALUES
+                    ('z', 'p1', 'scene', 'First', 'Zz'), ('a', 'p1', 'scene', 'Last', 'a1');
+                 INSERT INTO events (id, project_id) VALUES ('e', 'p1');
+                 INSERT INTO scene_events (scene_id, event_id, kind) VALUES
+                    ('a', 'e', 'touch'), ('z', 'e', 'draw');
+                 INSERT INTO scene_events (scene_id, event_id) VALUES ('s1', 'e');",
+            )?;
+            backfill_scene_scope_storage_in_tx(conn)?;
+            let event = &temporal_json(conn, "p1")?["events"][0];
+            assert_eq!(event["linkedSceneIds"], json!(["z", "s1", "a"]));
+            assert_eq!(
+                event["linkedSceneLinks"],
+                json!([
+                    {"sceneId": "z", "kind": "draw"},
+                    {"sceneId": "s1", "kind": "unclassified"},
+                    {"sceneId": "a", "kind": "touch"}
+                ])
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
     fn temporal_inputs_keep_undated_scenes_and_events_without_live_links() -> Result<()> {
         migrated_db().with_conn(|conn| {
             conn.execute_batch(
@@ -3075,6 +3115,7 @@ mod tests {
             for (event, id) in events.iter().zip(["z", "a", "b"]) {
                 assert_eq!(event["eventId"], id);
                 assert_eq!(event["linkedSceneIds"], json!([]));
+                assert_eq!(event["linkedSceneLinks"], json!([]));
             }
             // 作品の権威は場面の下の子を拒むため、共有の場面判定を直接確かめる。
             conn.execute("UPDATE tree_nodes SET parent_id = 's1' WHERE id = 'child'", [])?;
@@ -3148,7 +3189,7 @@ mod tests {
                     "queryIdentity":{"timeline":axis, "worldline":axis, "narrativeLayer":axis}, "version":5, "updatedAt":"s"}],
                 "events":[{"eventId":"e", "ordinal":"a0", "startTime":1, "endTime":2, "startMinute":3,
                     "endMinute":4, "startGranularity":"day", "endGranularity":"time", "precision":"unknown",
-                    "linkedSceneIds":[], "version":6, "createdAt":"c", "updatedAt":"u"}],
+                    "linkedSceneIds":[], "linkedSceneLinks":[], "version":6, "createdAt":"c", "updatedAt":"u"}],
                 "calendar":{"daysPerYear":360, "seasonBoundaries":"[]", "startYear":0, "months":"[]",
                     "weekdayNames":"[]", "weekdayStartIndex":0, "leapRule":"{\"kind\":\"none\"}",
                     "ageReckoning":"full", "reform":"null", "version":7, "updatedAt":"t"}
