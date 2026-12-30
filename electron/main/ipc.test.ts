@@ -11863,6 +11863,30 @@ describe("作者の前後関係", () => {
     expect(method).toHaveBeenCalledTimes(1);
   });
 
+  it("一覧の省略指定は Main で真偽値に限り、未知の欄を拒む", async () => {
+    const method = vi.fn(async () => "[]");
+    registerIpcRouter({
+      narrativeAuthorOrderList: method,
+    } as unknown as NapiBackendLike);
+    const run = (args: object) =>
+      invokeHandler()({ sender: { id: 911 } }, list, {
+        projectId: "p",
+        ...args,
+      });
+    for (const args of [
+      { skipBrokenRows: "false" },
+      { skipBrokenRows: null },
+      { extra: true },
+    ]) {
+      await expect(run(args)).resolves.toMatchObject({ ok: false });
+    }
+    expect(method).not.toHaveBeenCalled();
+    await expect(run({ skipBrokenRows: true })).resolves.toMatchObject({
+      ok: true,
+    });
+    expect(method).toHaveBeenCalledExactlyOnceWith("p", true);
+  });
+
   it("場面と出来事の識別子、一覧の作品、Native の有無を検証する", async () => {
     const method = vi.fn(async () => "[]");
     const backend = {
