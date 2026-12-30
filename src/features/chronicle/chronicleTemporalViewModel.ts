@@ -2,6 +2,8 @@ import { hasChronicleDate } from "@/../electron/shared/readDomain/features/chron
 import type { EventRelationRow } from "@/../electron/shared/readDomain/features/chronicle/eventRows";
 import type { ChronicleCalendar } from "./chronicleTime";
 import type { ChronicleTemporalInputsV1 } from "@/lib/chronicleTemporalInputs";
+import type { AuthorOrderRow } from "@/lib/chronicleAuthorOrders";
+import { authorOrderRegistrations } from "./chronicleAuthorOrderModel";
 import { toChronicleLayoutScene } from "@/application/narrative-extraction/temporal/sceneTemporalAdapter";
 import {
   buildChronicleTemporalLayout,
@@ -40,6 +42,7 @@ export function buildChronicleTemporalViewModel(
   inputs: ChronicleTemporalInputsV1,
   relations: readonly EventRelationRow[],
   calendar: ChronicleCalendar,
+  authorOrders: readonly AuthorOrderRow[] = [],
 ): ChronicleTemporalLayoutResult {
   const scenes = inputs.scenes.flatMap((scene) =>
     scene.queryIdentity
@@ -81,7 +84,7 @@ export function buildChronicleTemporalViewModel(
     timeAxisKey: { kind: "primary" },
     events,
     scenes,
-    registrations: [],
+    registrations: authorOrderRegistrations(authorOrders),
     causalRelations: relations.map(({ causeId, effectId }) => ({
       causeEventId: causeId,
       resultEventId: effectId,

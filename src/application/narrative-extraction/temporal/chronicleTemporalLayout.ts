@@ -205,7 +205,8 @@ export function buildChronicleTemporalLayout(
         id: registration.id,
         from,
         to,
-        reason: { kind: "登録", id: registration.id },
+        // ほかの理由と同じ「前|後」の形にする（画面はこの 2 つの節を線で結ぶ）。
+        reason: { kind: "登録", id: `${from}|${to}` },
       });
   }
   const primaryIdentity = scopeDefaultAxes(MAIN_LINE_REFS);
