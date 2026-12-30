@@ -11,7 +11,13 @@ import {
   narrativeChangeTransactions,
 } from "@/db/schema";
 import { eq, and } from "drizzle-orm";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
+import { buildDuplicateCodexEntry } from "@/features/codex/buildDuplicateCodexEntry";
 import { listCodexEntries } from "@/features/codex/api";
+import * as codex from "@/features/codex/api";
+import { importCodexEntries } from "@/features/import/importApi";
+import { createScanImportOperations } from "@/features/import/scan/scanImportOperations";
+import { restoreCodexEntry } from "@/features/trash-bin/restorers/codex";
 import { seedCodexTypesFromProject } from "./seedCodexTypes";
 import { PROJECT_ID } from "./constants";
 import { createBrowserMock } from "@/lib/browser-mock";
@@ -77,10 +83,167 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   publishCurrentProjectId(null);
 });
 
+it("複製先だけ概要を正規化して作成する", async () => {
+  const marked =
+    '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"甲\\r\\n乙","marks":[{"type":"authorship","attrs":{"source":"ai","timestamp":"10:00","model":null,"chatMessageId":null,"traceId":null,"toolName":null,"toolVersion":null,"manualOverride":false,"originalLength":null}}]}]}]}';
+  for (const [summary, expected] of [
+    ['{"type": "doc"}', ""],
+    [
+      '{ "content": [{"type":"paragraph","content":[{"text":"文A","type":"text"}]}], "type":"doc" }',
+      summaryDocFromPlain("文A"),
+    ],
+    [JSON.stringify(JSON.parse(marked), null, 2), marked],
+    [
+      '{"type":"doc","content":[{"type":"heading","content":[{"type":"text","text":"甲\\r\\n乙","marks":[{"type":"bold"},{"type":"authorship","attrs":{"source":"ai","timestamp":"10:00","originalLength":1.0}}]}]}]}',
+      marked,
+    ],
+    ...["2", "9007199254740993"].map((length) => {
+      const doc = marked.replace(
+        '"originalLength":null',
+        `"originalLength":${length}`,
+      );
+      return [` ${doc}`, doc];
+    }),
+  ]) {
+    const id = crypto.randomUUID();
+    await db.insert(codexEntries).values({
+      id,
+      projectId: TARGET,
+      type: "character",
+      name: "項目",
+      content: "{}",
+      summary,
+    });
+    const source = await codex.getCodexEntry(TARGET, id);
+    const data = await buildDuplicateCodexEntry(TARGET, id);
+    if (!data) throw new Error("複製元がありません");
+    const copy = await codex.createCodexEntry(
+      { ...data, projectId: TARGET, id: crypto.randomUUID() },
+      { summaryForm: "stored" },
+    );
+    expect(copy.summary).toBe(expected);
+    expect(await codex.getCodexEntry(TARGET, id)).toEqual(source);
+  }
+});
+
 describe("seedCodexTypesFromProject", () => {
+  it.each([null, "", summaryDocFromPlain('{"type": "doc"}')])(
+    "複写と復元は文字列の概要だけを保存値として渡す（%j）",
+    async (summary) => {
+      const create = vi.spyOn(codex, "createCodexEntry");
+      await db.insert(codexEntries).values({
+        id: "source",
+        projectId: SOURCE,
+        type: "character",
+        name: "項目",
+        content: "{}",
+        summary,
+      });
+      await seedCodexTypesFromProject(SOURCE, TARGET, ["character"]);
+      const restored = await restoreCodexEntry(
+        {
+          id: "trash",
+          projectId: TARGET,
+          kind: "structure-item",
+          subKind: "codex-entry",
+          originSceneId: null,
+          originCodexId: null,
+          previewText: "",
+          previewMeta: null,
+          charCount: 0,
+          isInteresting: false,
+          deletedAt: "2026-01-01",
+          payload: {
+            originalId: "entry",
+            category: "character",
+            name: "復元",
+            body: "{}",
+            summary,
+            aliases: null,
+            excludedAliases: null,
+            icon: null,
+            notes: null,
+            contextMode: "mentioned",
+            childrenBudget: "compact",
+            parentId: null,
+            fields: [],
+            links: [],
+            imageRefs: [],
+          },
+        },
+        { projectId: TARGET },
+      );
+      expect(restored.ok).toBe(true);
+      if (!restored.ok) throw new Error(restored.message);
+      expect(await codex.getCodexEntry(TARGET, restored.newId)).toMatchObject({
+        name: "復元",
+        summary: summary ?? "",
+      });
+      expect(create).toHaveBeenCalledTimes(2);
+      for (const [data, opts] of create.mock.calls) {
+        expect(await codex.getCodexEntry(TARGET, data.id)).toMatchObject({
+          summary: summary ?? "",
+        });
+        expect(data.summary ?? null).toBe(summary);
+        expect(data).not.toHaveProperty("summaryForm");
+        if (summary === null)
+          expect(opts ?? {}).not.toHaveProperty("summaryForm");
+        else expect(opts?.summaryForm).toBe("stored");
+      }
+    },
+  );
+
+  it("通常の取込みと原稿の取込みは保存値の指定を付けない", async () => {
+    const create = vi.spyOn(codex, "createCodexEntry");
+    const update = vi.spyOn(codex, "updateCodexEntry");
+    const entry = {
+      id: "entry",
+      type: "character" as const,
+      name: "人物",
+      summary: '{"type":"doc"}',
+      aliases: [],
+    };
+    await importCodexEntries([
+      {
+        ...entry,
+        ncId: "source",
+        content: "{}",
+        contextMode: "mentioned",
+        tagsCache: "[]",
+      },
+    ]);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledTimes(1);
+    const created = await create.mock.results[0].value;
+    create.mockResolvedValueOnce(created);
+    update.mockResolvedValueOnce(created);
+    await createScanImportOperations().importCodexEntries(TARGET, [
+      {
+        ...entry,
+        id: "scan",
+        sourceEntityId: "source",
+        parentId: entry.id,
+        evidence: [],
+        confidence: 1,
+      },
+    ]);
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(create.mock.calls[1][0].summary).toBe(entry.summary);
+    for (const [data, opts] of create.mock.calls) {
+      expect(data).not.toHaveProperty("summaryForm");
+      expect(opts).not.toHaveProperty("summaryForm");
+    }
+    for (const [, , data, opts] of update.mock.calls) {
+      expect(data).not.toHaveProperty("summaryForm");
+      expect(opts).not.toHaveProperty("summaryForm");
+    }
+  });
+
   it("copies entries and detail values for selected types with remapped ids", async () => {
     await db.insert(codexDetailDefinitions).values({
       id: "def-age",

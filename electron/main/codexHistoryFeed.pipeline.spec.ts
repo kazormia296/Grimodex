@@ -14,7 +14,10 @@ import {
   vi,
 } from "vitest";
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
-import { summaryPlain } from "../shared/summaryDocument.js";
+import {
+  summaryDocFromPlain,
+  summaryPlain,
+} from "../shared/summaryDocument.js";
 import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 
 type Handler = (
@@ -122,11 +125,15 @@ let history: () => {
 type Seen = { version: number; type: string; summary: string | null };
 let codex: () => {
   entries: ({ id: string } & Seen)[];
-  create: (data: {
-    type: string;
-    name: string;
-    summary?: string;
-  }) => Promise<{ id: string }>;
+  create: (
+    data: { type: string; name: string; summary?: string },
+    options?: { summaryForm: "stored" },
+  ) => Promise<{ id: string }>;
+  updateText: (
+    id: string,
+    patch: { summary: string },
+    options?: { summaryForm: "stored" },
+  ) => Promise<{ persisted: boolean }>;
   update: (
     id: string,
     patch: { name: string } | { summary: string },
@@ -335,12 +342,64 @@ it("undoes a Codex creation after redoing it", async () => {
   await expectLabel("codex_entries", id, null);
 });
 
-it("概要の下書きを保存し、文字と出典を同じ下書きに読み戻せる", async () => {
-  const { summaryDraftFromPlain, summaryDraftFromStored } = await renderer(
-    "@/features/codex/components/summaryDraft",
+async function createStoredSummary(
+  summary: string,
+  origin: "human" | "import",
+) {
+  const { createCanonicalWriteContext } = await renderer(
+    "@/features/native-writes/writeContext",
   );
-  const { useCodexStore } = await renderer("@/features/codex/codexStore");
-  const id = await createCodex("Summary", "初期値");
+  const entryId = crypto.randomUUID();
+  const payload = {
+    ...createCanonicalWriteContext(origin),
+    entryId,
+    projectId,
+    surface: "manual",
+    typeSlug: "character",
+    name: `Summary ${entryId}`,
+    authorshipSpans: [],
+    summary,
+    summaryForm: "stored",
+  };
+  ok(await route("codex_create", { payload }));
+  const [row] = await query<{ summary: string }>(
+    "SELECT summary FROM codex_entries WHERE id = ?",
+    [entryId],
+  );
+  return row.summary;
+}
+
+it("保存値を指定して作成した項目の概要を同じ形で読み戻せる", async () => {
+  const document = summaryDocFromPlain("文D");
+  expect(await createStoredSummary(document, "human")).toBe(document);
+});
+
+it("復元で非正規の概要文書を渡しても、master と同じく作成が通り正規化して保存する", async () => {
+  const { restoreCodexEntry } = await renderer(
+    "@/features/trash-bin/restorers/codex",
+  );
+  const name = `復元 ${crypto.randomUUID()}`;
+  const result = await restoreCodexEntry(
+    {
+      subKind: "codex-entry",
+      payload: {
+        category: "character",
+        name,
+        body: "{}",
+        summary: '{"type": "doc"}',
+        contextMode: "mentioned",
+        childrenBudget: "compact",
+      },
+    },
+    { projectId },
+  );
+  expect(result).toMatchObject({ ok: true });
+  expect(
+    await query("SELECT summary FROM codex_entries WHERE name = ?", [name]),
+  ).toEqual([{ summary: "" }]);
+});
+
+function markedSummary() {
   const attrs = {
     source: "ai",
     timestamp: "10:00",
@@ -352,7 +411,7 @@ it("概要の下書きを保存し、文字と出典を同じ下書きに読み�
     manualOverride: true,
     originalLength: 2,
   };
-  const marked = JSON.stringify({
+  return JSON.stringify({
     type: "doc",
     content: [
       {
@@ -367,6 +426,94 @@ it("概要の下書きを保存し、文字と出典を同じ下書きに読み�
       },
     ],
   });
+}
+
+it("項目の複製と別の作品からの複写で概要の出典が残る", async () => {
+  const source = await createStoredSummary(markedSummary(), "human");
+  expect(source).toBe(markedSummary());
+  for (const origin of ["human", "import"] as const) {
+    expect(await createStoredSummary(source, origin)).toBe(source);
+  }
+});
+
+it("非正規の概要を複製すると写しだけが正規形になり AI の印を保つ", async () => {
+  const { buildDuplicateCodexEntry } = await renderer(
+    "@/features/codex/buildDuplicateCodexEntry",
+  );
+  const id = await createCodex("複製元");
+  const raw = JSON.stringify(JSON.parse(markedSummary()), null, 2);
+  const fixture = await openSqliteInChildProcess(
+    path.join(root!, "workspace", "grimodex.db"),
+  );
+  try {
+    await fixture
+      .prepare("UPDATE codex_entries SET summary = ? WHERE id = ?")
+      .run(raw, id);
+  } finally {
+    await fixture.close();
+  }
+  const read = (entryId: string) =>
+    query("SELECT * FROM codex_entries WHERE id = ?", [entryId]);
+  const source = await read(id);
+  expect(source).toMatchObject([{ summary: raw }]);
+  const data = await buildDuplicateCodexEntry(projectId, id);
+  expect(data).toMatchObject({ summary: markedSummary() });
+  const copy = await codex().create(data, { summaryForm: "stored" });
+  expect(copy.id).not.toBe(id);
+  expect(await read(copy.id)).toMatchObject([{ summary: markedSummary() }]);
+  expect(await read(id)).toEqual(source);
+});
+
+it("store の updateText に CRLF の平文を渡しても LF の概要の AI の印を保つ", async () => {
+  const id = await createCodex("改行と出典");
+  const entry = codex().entries.find((row) => row.id === id)!;
+  const marked = JSON.parse(markedSummary());
+  marked.content = ["甲", "乙"].map((text) => ({
+    type: "paragraph",
+    content: [{ ...marked.content[0].content[0], text }],
+  }));
+  const summary = JSON.stringify(marked);
+  const invoke = vi.spyOn(bridge, "invoke");
+  try {
+    for (const [i, value] of [summary, "甲\r\n乙"].entries()) {
+      invoke.mockClear();
+      expect(
+        await codex().updateText(
+          id,
+          { summary: value },
+          i === 0 ? { summaryForm: "stored" } : undefined,
+        ),
+      ).toMatchObject({ persisted: true });
+      const updates = invoke.mock.calls.filter(
+        ([cmd]) => cmd === "codex_update",
+      );
+      expect(updates).toHaveLength(1);
+      const payload = updates[0][1]?.payload;
+      expect(payload).toMatchObject({
+        entryId: id,
+        baseVersion: entry.version + i,
+        summary: value,
+      });
+      if (i === 0) expect(payload).toHaveProperty("summaryForm", "stored");
+      else expect(payload).not.toHaveProperty("summaryForm");
+      expect(
+        await query("SELECT summary, version FROM codex_entries WHERE id = ?", [
+          id,
+        ]),
+      ).toEqual([{ summary, version: entry.version + i + 1 }]);
+    }
+  } finally {
+    invoke.mockRestore();
+  }
+});
+
+it("概要の下書きを保存し、文字と出典を同じ下書きに読み戻せる", async () => {
+  const { summaryDraftFromPlain, summaryDraftFromStored } = await renderer(
+    "@/features/codex/components/summaryDraft",
+  );
+  const { useCodexStore } = await renderer("@/features/codex/codexStore");
+  const id = await createCodex("Summary", "初期値");
+  const marked = markedSummary();
   for (const [draft, expected] of [
     [summaryDraftFromPlain(""), ""],
     [summaryDraftFromStored(marked), "概要"],
@@ -376,7 +523,9 @@ it("概要の下書きを保存し、文字と出典を同じ下書きに読み�
     [summaryDraftFromStored(marked), "概要"],
   ]) {
     expect(
-      await useCodexStore.getState().updateText(id, { summary: draft }),
+      await useCodexStore
+        .getState()
+        .updateText(id, { summary: draft }, { summaryForm: "stored" }),
     ).toMatchObject({ persisted: true });
     const [{ summary }] = await query<{ summary: string }>(
       "SELECT summary FROM codex_entries WHERE id = ?",
@@ -415,7 +564,9 @@ it("生成した概要を保存し、全段落の AI の出典を同じ属性で
     })),
   });
   expect(
-    await useCodexStore.getState().updateText(id, { summary: draft }),
+    await useCodexStore
+      .getState()
+      .updateText(id, { summary: draft }, { summaryForm: "stored" }),
   ).toMatchObject({ persisted: true });
   const [{ summary }] = await query<{ summary: string }>(
     "SELECT summary FROM codex_entries WHERE id = ?",
@@ -433,7 +584,7 @@ it("restores the stored summary even when replay sends display text", async () =
   const read = () =>
     query("SELECT summary FROM codex_entries WHERE id = ?", [id]);
   expect(
-    await codex().update(id, { summary: raw }, { baseVersion: 1 }),
+    await codex().update(id, { summary: "概要" }, { baseVersion: 1 }),
   ).toMatchObject({ persisted: true });
   // 別プロセスで旧形式の生値を項目と履歴の両方に置く。
   const fixture = await openSqliteInChildProcess(

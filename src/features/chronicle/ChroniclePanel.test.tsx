@@ -8,6 +8,7 @@ import {
   act,
 } from "@testing-library/react";
 import type { EventRow } from "./api";
+import { EventDateFields } from "./EventDateFields";
 import type { ChronicleLayout } from "./chronicleLayout";
 import { createEditorInstanceId } from "@/features/editor/document/documentKey";
 import {
@@ -309,6 +310,13 @@ vi.mock("./ChronicleInspector", () => ({
       </span>
       <span data-testid="insp-detail">{event.detail}</span>
       <span data-testid="insp-version">{event.version}</span>
+      <span data-testid="insp-precision">{event.precision}</span>
+      <EventDateFields
+        {...event}
+        isEvent={!isScene}
+        calendar={{ daysPerYear: 360, seasonBoundaries: [] }}
+        onPatch={onPatch}
+      />
       <span data-testid="insp-is-scene">{isScene ? "yes" : "no"}</span>
       <span data-testid="insp-can-open">{onOpenScene ? "yes" : "no"}</span>
       <button data-testid="open-scene-btn" onClick={() => onOpenScene?.()}>
@@ -1258,6 +1266,60 @@ describe("ChroniclePanel project switch", () => {
 });
 
 describe("ChroniclePanel optimistic patch", () => {
+  it("詳細の未指定は一件だけ日付を外し、次の編集に新しい版を使う", async () => {
+    apiMocks.listEvents.mockResolvedValue([
+      makeEvent({ startTime: 10, startGranularity: "day", version: 4 }),
+      makeEvent({ id: "eb" }),
+    ]);
+    useProjectStore.setState({ currentProjectId: "p1" });
+    render(<ChroniclePanel />);
+    await screen.findByTestId("viewport");
+    act(() => useChronicleStore.getState().setSelectedEventId("ea"));
+    fireEvent.change(screen.getByLabelText("開始の粒度"), {
+      target: { value: "none" },
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("insp-version")).toHaveTextContent("5"),
+    );
+    expect(bulkMocks.uiMutateChronicleBulk).toHaveBeenCalledWith([
+      { kind: "eventClearDate", eventId: "ea", baseVersion: 4 },
+    ]);
+    expect(eventMocks.uiUpdateEvent).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("開始の粒度")).toHaveValue("none");
+    expect(screen.getByTestId("insp-precision")).toHaveTextContent("unknown");
+    fireEvent.click(screen.getByTestId("patch-btn"));
+    await waitFor(() =>
+      expect(eventMocks.uiUpdateEvent).toHaveBeenCalledWith(
+        { eventId: "ea", baseVersion: 5, title: "新題" },
+        { suppressDocumentNotification: true },
+      ),
+    );
+    act(() => useChronicleStore.setState({ selectedEventIds: ["ea", "eb"] }));
+    expect(screen.queryByLabelText("開始の粒度")).toBeNull();
+    expect(bulkMocks.uiMutateChronicleBulk).toHaveBeenCalledTimes(1);
+  });
+
+  it("日付を外せなければ、表示の日付と確度を一緒に戻す", async () => {
+    apiMocks.listEvents.mockResolvedValue([
+      makeEvent({
+        startTime: 10,
+        startGranularity: "day",
+        precision: "approx",
+      }),
+    ]);
+    bulkMocks.uiMutateChronicleBulk.mockRejectedValueOnce(new Error("failed"));
+    useProjectStore.setState({ currentProjectId: "p1" });
+    render(<ChroniclePanel />);
+    await screen.findByTestId("viewport");
+    act(() => useChronicleStore.getState().setSelectedEventId("ea"));
+    fireEvent.change(screen.getByLabelText("開始の粒度"), {
+      target: { value: "none" },
+    });
+    await waitFor(() => expect(toastMocks.error).toHaveBeenCalledTimes(1));
+    expect(screen.getByLabelText("開始の粒度")).toHaveValue("day");
+    expect(screen.getByTestId("insp-precision")).toHaveTextContent("approx");
+  });
+
   it("Inspector の開示シーン patch を保存し、secret は送らない", async () => {
     apiMocks.listEvents.mockResolvedValue([
       makeEvent({ id: "ea", version: 4 }),

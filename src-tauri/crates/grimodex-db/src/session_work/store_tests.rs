@@ -472,6 +472,92 @@ fn recorded_final_link_outcomes_ignore_replays_and_reject_conflicting_outcomes()
 }
 
 #[test]
+fn resolves_only_missing_and_discarded_pending_stage_links_once() {
+    let db = fixture();
+    add(&db, &["t"]);
+    write::immediate(&db, |tx| {
+        tx.execute(
+            "INSERT INTO tree_nodes(id, project_id, node_type, title)
+             VALUES ('scene', ?1, 'scene', 'Scene')",
+            [PROJECT],
+        )?;
+        let stage = |status: &str| {
+            tx.execute(
+                "INSERT INTO prose_staging(id, project_id, scene_id, proposed_content,
+                                           base_version, status, source_surface)
+                 VALUES (?1, ?2, 'scene', '', 0, ?1, 'app')",
+                [status, PROJECT],
+            )
+        };
+        stage("discarded")?;
+        stage("accepted")?;
+        stage("proposed")?;
+        // 現行の staging の CHECK にない状態も、破棄扱いしないことを確かめる。
+        tx.execute_batch("PRAGMA ignore_check_constraints = ON")?;
+        stage("pending_approval")?;
+        tx.execute_batch("PRAGMA ignore_check_constraints = OFF")?;
+
+        let cases = [
+            ("missing", "tool_call", "stage", "pending", "unknown"),
+            ("discarded", "tool_call", "stage", "pending", "unknown"),
+            ("accepted", "tool_call", "stage", "pending", "pending"),
+            ("proposed", "tool_call", "stage", "pending", "pending"),
+            ("pending_approval", "tool_call", "stage", "pending", "pending"),
+            ("settled", "tool_call", "stage", "proposed", "proposed"),
+            ("mutation", "tool_call", "mutate", "pending", "pending"),
+            ("message", "chat_message", "stage", "pending", "pending"),
+        ];
+        for (id, kind, effect, outcome, _) in cases {
+            tx.execute(
+                "INSERT INTO session_work_task_links(task_id, kind, ref_id, effect, outcome, updated_at)
+                 VALUES ('t', ?1, ?2, ?3, ?4, 'before')",
+                [kind, id, effect, outcome],
+            )?;
+        }
+        assert_eq!(main_resolve_stale_stage_links(tx, PROJECT, CHAT)?, 2);
+        assert_eq!(main_resolve_stale_stage_links(tx, PROJECT, CHAT)?, 0);
+        for (id, _, _, before, expected) in cases {
+            let (outcome, updated): (String, bool) = tx.query_row(
+                "SELECT outcome, updated_at <> 'before' FROM session_work_task_links WHERE ref_id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(outcome, expected, "{id}");
+            assert_eq!(updated, before != expected, "{id}");
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn stale_stage_links_scope_plans_by_project_and_chat_and_staging_by_project() {
+    let db = fixture();
+    add(&db, &["t"]);
+    for id in ["missing", "foreign-stage"] {
+        record(&db, "t", id, Effect::Stage, Outcome::Pending).unwrap();
+    }
+    write::immediate(&db, |tx| {
+        tx.execute(
+            "INSERT INTO tree_nodes(id, project_id, node_type, title)
+             VALUES ('foreign-scene', ?1, 'scene', 'Scene')",
+            [OTHER_PROJECT],
+        )?;
+        tx.execute(
+            "INSERT INTO prose_staging(id, project_id, scene_id, proposed_content,
+                                       base_version, status, source_surface)
+             VALUES ('foreign-stage', ?1, 'foreign-scene', '', 0, 'proposed', 'app')",
+            [OTHER_PROJECT],
+        )?;
+        assert_eq!(main_resolve_stale_stage_links(tx, OTHER_PROJECT, CHAT)?, 0);
+        assert_eq!(main_resolve_stale_stage_links(tx, PROJECT, OTHER_CHAT)?, 0);
+        assert_eq!(main_resolve_stale_stage_links(tx, PROJECT, CHAT)?, 2);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn failed_stage_link_ignores_a_proposed_replay() {
     let db = fixture();
     add(&db, &["task"]);

@@ -15,7 +15,8 @@ use grimodex_core::chronicle_time::{
 };
 use grimodex_core::snapshots::codex_summary;
 use grimodex_core::summary_document::{
-    normalize_summary_for_storage, summary_plain, AiMarkAttrs, SummaryOrigin,
+    is_summary_document, is_valid_stored_summary, normalize_summary_for_storage, summary_plain,
+    AiMarkAttrs, SummaryOrigin,
 };
 use grimodex_core::undo_journal::{
     advance_codex_replay_token, checked_codex_source, codex_journal_snapshot,
@@ -1722,12 +1723,16 @@ fn renderer_codex_request_hash<T: Serialize>(
     payload: &T,
     context: &RendererCanonicalWriteContext,
     tags: Option<&[String]>,
+    stored_summary: bool,
 ) -> anyhow::Result<String> {
     let mut payload = serde_json::to_value(payload)?;
     if let Some(object) = payload.as_object_mut() {
         object.remove("requestId");
         object.remove("sessionId");
         object.remove("timelapseDocStepCoverage");
+        if stored_summary {
+            object.insert("summaryForm".into(), json!("stored"));
+        }
     }
     let mut context = serde_json::to_value(context)?;
     if let Some(object) = context.as_object_mut() {
@@ -2148,12 +2153,57 @@ fn ensure_mcp_replay_surface(
 const LANE_SUMMARY_MODEL: &str = "__lane_summary__";
 const LANE_CONTENT_MODEL: &str = "__lane_content__";
 
+#[derive(Clone, Debug)]
+enum SummaryForm {
+    Stored,
+}
+
+// 欄の省略だけを None とし、明示された null は文字列として拒む。
+fn stored_summary_form<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<SummaryForm>, D::Error> {
+    match String::deserialize(deserializer)?.as_str() {
+        "stored" => Ok(Some(SummaryForm::Stored)),
+        _ => Err(serde::de::Error::custom("summaryForm must be stored")),
+    }
+}
+
 enum SummaryWriter {
     Ai,
     Unmarked,
+    Text,
 }
 
 impl SummaryWriter {
+    fn renderer(
+        form: Option<SummaryForm>,
+        summary: Option<&str>,
+        context: &RendererCanonicalWriteContext,
+        create: bool,
+        require_scan_staging: bool,
+    ) -> anyhow::Result<Self> {
+        let Some(SummaryForm::Stored) = form else {
+            return Ok(Self::Text);
+        };
+        anyhow::ensure!(
+            !(create && require_scan_staging)
+                && context.authority_route != "interactive-agent-command"
+                && !is_renderer_replay(Some(context)),
+            "summaryForm is not accepted for this write"
+        );
+        let value = summary.ok_or_else(|| anyhow::anyhow!("summaryForm requires summary"))?;
+        // 別作品からの複写だけは旧文書も作成時に正規化する。
+        // 作成は、読める文書（非正規の余白やキー順を含む）も正規化して保存する（master と同じ）。
+        // 読めない文書と、更新の非正規の文書は拒む。
+        let copy = create && context.origin == NarrativeChangeOrigin::Import;
+        let readable_create = create && is_summary_document(value);
+        anyhow::ensure!(
+            copy || readable_create || is_valid_stored_summary(value),
+            "summaryForm requires a canonical document or legacy text"
+        );
+        Ok(Self::Unmarked)
+    }
+
     fn origin<'a>(
         &self,
         timestamp: &'a str,
@@ -2162,6 +2212,7 @@ impl SummaryWriter {
         trace_id: Option<&'a str>,
     ) -> SummaryOrigin<'a> {
         match self {
+            Self::Text => SummaryOrigin::Text,
             Self::Unmarked => SummaryOrigin::Unmarked,
             Self::Ai => SummaryOrigin::Ai(AiMarkAttrs {
                 timestamp,
@@ -2597,7 +2648,7 @@ pub(crate) fn apply_codex_entry_patch_in_tx(
     conn: &rusqlite::Connection,
     input: CodexEntryPatchTxInput<'_>,
 ) -> anyhow::Result<CodexEntryPatchTxResult> {
-    patch_codex_entry(conn, input, None, SummaryWriter::Unmarked)
+    patch_codex_entry(conn, input, None, SummaryWriter::Text)
 }
 
 fn ensure_alias_storage_shape(field: &str, raw: &str) -> anyhow::Result<()> {
@@ -4084,6 +4135,8 @@ pub fn renderer_codex_create_impl(
 pub struct RendererCodexCreateWire {
     #[serde(flatten)]
     pub payload: AgentCodexCreatePayload,
+    #[serde(default, deserialize_with = "stored_summary_form")]
+    summary_form: Option<SummaryForm>,
     pub link_receipt_id: Option<String>,
     #[serde(default)]
     pub require_scan_staging: bool,
@@ -4096,6 +4149,13 @@ pub fn renderer_codex_create_wire_impl(
 ) -> anyhow::Result<Value> {
     let payload = wire.payload;
     validate_renderer_codex_identity(&payload.project_id, &payload.session_id, &context)?;
+    let writer = SummaryWriter::renderer(
+        wire.summary_form,
+        payload.summary.as_deref(),
+        &context,
+        true,
+        wire.require_scan_staging,
+    )?;
     agent_codex_create_internal(
         db,
         payload,
@@ -4103,7 +4163,7 @@ pub fn renderer_codex_create_wire_impl(
         Some(context),
         wire.require_scan_staging,
         wire.link_receipt_id,
-        SummaryWriter::Unmarked,
+        writer,
     )
 }
 
@@ -4136,7 +4196,13 @@ fn agent_codex_create_internal(
             if let Some(id) = &link_receipt_id {
                 fingerprint["linkReceiptId"] = json!(id);
             }
-            renderer_codex_request_hash("renderer_agent_codex_create", &fingerprint, context, tags)?
+            renderer_codex_request_hash(
+                "renderer_agent_codex_create",
+                &fingerprint,
+                context,
+                tags,
+                matches!(writer, SummaryWriter::Unmarked),
+            )?
         }
         None => codex_create_request_hash(&payload, tags)?,
     };
@@ -4433,6 +4499,8 @@ pub fn renderer_codex_update_impl(
 pub struct RendererCodexUpdateWire {
     #[serde(flatten)]
     pub payload: AgentCodexUpdatePayload,
+    #[serde(default, deserialize_with = "stored_summary_form")]
+    summary_form: Option<SummaryForm>,
     #[serde(default)]
     pub require_scan_staging: bool,
 }
@@ -4444,6 +4512,13 @@ pub fn renderer_codex_update_wire_impl(
 ) -> anyhow::Result<Value> {
     let payload = wire.payload;
     validate_renderer_codex_identity(&payload.project_id, &payload.session_id, &context)?;
+    let writer = SummaryWriter::renderer(
+        wire.summary_form,
+        payload.summary.as_deref(),
+        &context,
+        false,
+        wire.require_scan_staging,
+    )?;
     agent_codex_update_internal(
         db,
         payload,
@@ -4451,7 +4526,7 @@ pub fn renderer_codex_update_wire_impl(
         None,
         Some(context),
         wire.require_scan_staging,
-        SummaryWriter::Unmarked,
+        writer,
     )
 }
 
@@ -4474,6 +4549,7 @@ fn agent_codex_update_internal(
             &payload,
             context,
             tags,
+            matches!(writer, SummaryWriter::Unmarked),
         )?),
         None => request_id
             .map(|_| codex_update_request_hash(&payload, tags))
@@ -4895,7 +4971,7 @@ fn agent_codex_delete_internal(
                 payload: &payload,
                 collect_links,
             };
-            renderer_codex_request_hash("renderer_agent_codex_delete", &wire, context, None)
+            renderer_codex_request_hash("renderer_agent_codex_delete", &wire, context, None, false)
         })
         .transpose()?;
     let idempotency_request = request_hash
@@ -12631,6 +12707,7 @@ pub fn agent_event_relation_mutate_with_authority_impl(
 #[cfg(test)]
 pub(crate) mod tests {
     mod snapshot_reach;
+    mod summary_form;
     mod summary_history;
 
     use super::*;
@@ -16654,6 +16731,7 @@ pub(crate) mod tests {
             &db,
             RendererCodexUpdateWire {
                 payload: undo,
+                summary_form: None,
                 require_scan_staging: false,
             },
             codex_history_renderer_context(&db, NarrativeChangeOrigin::Undo, Some(&updated)),
@@ -16745,6 +16823,7 @@ pub(crate) mod tests {
             &db,
             RendererCodexUpdateWire {
                 payload: undo,
+                summary_form: None,
                 require_scan_staging: false,
             },
             codex_history_renderer_context(&db, NarrativeChangeOrigin::Undo, Some(&updated)),
@@ -27489,6 +27568,7 @@ pub(crate) mod tests {
                     &db,
                     RendererCodexUpdateWire {
                         payload: patch,
+                        summary_form: None,
                         require_scan_staging: false,
                     },
                     codex_history_renderer_context(&db, origin, receipt),

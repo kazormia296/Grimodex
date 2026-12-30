@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 use grimodex_core::chronicle_time::{
     require_event_date, validate_canonical_chronicle_date_range, ChronicleDateRange,
-    ChronicleTimestamp,
+    ChronicleTimestamp, CHRONICLE_EVENT_DATE_REQUIRED,
 };
 
 use crate::agent_writes::canonical_payload_with_authority_context;
@@ -63,6 +63,7 @@ pub enum ChronicleBulkOperation {
         event_id: String,
         base_version: i64,
     },
+    #[serde(deserialize_with = "deserialize_event_clear_date")]
     EventClearDate {
         event_id: String,
         base_version: i64,
@@ -102,6 +103,29 @@ pub enum ChronicleBulkOperation {
         end_minute: Option<i64>,
         end_granularity: String,
     },
+}
+
+// EventClearDate は日時を持たない。余分な日時が serde で捨てられて消去に化けるのを防ぐ。
+fn deserialize_event_clear_date<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<(String, i64), D::Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ClearDate {
+        event_id: String,
+        base_version: i64,
+        #[serde(flatten)]
+        fields: BTreeMap<String, Value>,
+    }
+    let clear = ClearDate::deserialize(deserializer)?;
+    for (key, value) in clear.fields {
+        match key.as_str() {
+            "startTime" | "startMinute" | "endTime" | "endMinute" if value.is_null() => {}
+            "startGranularity" | "endGranularity" if value == "none" => {}
+            _ => return Err(serde::de::Error::custom(CHRONICLE_EVENT_DATE_REQUIRED)),
+        }
+    }
+    Ok((clear.event_id, clear.base_version))
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -918,7 +942,10 @@ impl BulkEventRecord {
 fn event_fields(record: &BulkEventRecord, kind: &str) -> anyhow::Result<BulkEventFields> {
     match kind {
         "eventClearDate" | "eventSetDate" => Ok(BulkEventFields::Date {
-            date: record.date_fields(),
+            date: BulkDateFields {
+                precision: (kind == "eventClearDate").then(|| record.precision.clone()),
+                ..record.date_fields()
+            },
             updated_at: record.updated_at.clone(),
             version: record.version,
         }),
@@ -1091,7 +1118,9 @@ fn update_event_to_fields(
     let next = checked_next_version(expected_version)?;
     // A repaired lane carries its date on both journal sides; old lane journals omit it.
     let (date, lane, updated_at, target_date_origin) = match &*target {
-        BulkEventFields::Date { date, updated_at, .. } => {
+        BulkEventFields::Date {
+            date, updated_at, ..
+        } => {
             let date_changed: bool = conn.query_row(
                 "SELECT start_time IS NOT ?1 OR start_minute IS NOT ?2
                         OR end_time IS NOT ?3 OR end_minute IS NOT ?4
@@ -1462,6 +1491,20 @@ pub fn agent_chronicle_bulk_mutate_with_authority_impl(
     if payload.operations.is_empty() {
         anyhow::bail!("chronicle bulk operations must not be empty");
     }
+    // 再送の結果は経路をまたいで共有されるので、読み出す前に消去の権限を検査する。
+    if payload
+        .operations
+        .iter()
+        .any(|op| matches!(op, ChronicleBulkOperation::EventClearDate { .. }))
+    {
+        anyhow::ensure!(
+            payload.operations.len() == 1
+                && renderer_context
+                    .as_ref()
+                    .is_some_and(|context| context.authority_route == "human-direct"),
+            CHRONICLE_EVENT_DATE_REQUIRED
+        );
+    }
     if serde_json::to_vec(&payload)?.len() > MAX_CHRONICLE_BULK_PAYLOAD_BYTES {
         anyhow::bail!("chronicle bulk payload exceeds the 8 MiB limit");
     }
@@ -1625,7 +1668,7 @@ pub fn agent_chronicle_bulk_mutate_with_authority_impl(
                         }
                         let kind = match operation {
                             ChronicleBulkOperation::EventDelete { .. } => "eventDelete",
-                            ChronicleBulkOperation::EventClearDate { .. } => anyhow::bail!(grimodex_core::chronicle_time::CHRONICLE_EVENT_DATE_REQUIRED),
+                            ChronicleBulkOperation::EventClearDate { .. } => "eventClearDate",
                             ChronicleBulkOperation::EventSetLane { .. } => "eventSetLane",
                             ChronicleBulkOperation::EventSetDate { .. } => "eventSetDate",
                             _ => unreachable!(),
@@ -1670,6 +1713,23 @@ pub fn agent_chronicle_bulk_mutate_with_authority_impl(
                             ) => {
                                 *next_primary = primary_codex_id.clone();
                                 *next_group = lane_group.clone();
+                                *updated_at = fresh_updated_at(&record.updated_at)?;
+                                *version = next_version;
+                            }
+                            (
+                                ChronicleBulkOperation::EventClearDate { .. },
+                                BulkEventFields::Date { date, updated_at, version },
+                            ) => {
+                                *date = BulkDateFields {
+                                    start_time: None,
+                                    start_minute: None,
+                                    start_granularity: "none".into(),
+                                    end_time: None,
+                                    end_minute: None,
+                                    end_granularity: "none".into(),
+                                    precision: Some("unknown".into()),
+                                    date_origin: None,
+                                };
                                 *updated_at = fresh_updated_at(&record.updated_at)?;
                                 *version = next_version;
                             }
@@ -1806,6 +1866,9 @@ pub fn agent_chronicle_bulk_mutate_with_authority_impl(
             let mut repair_ids = BTreeSet::new();
             if crate::agent_writes::is_forward_chronicle_edit(renderer_context.as_ref()) {
                 for state in &after.events {
+                    if state.kind == "eventClearDate" {
+                        continue;
+                    }
                     let record = &event_records[&state.event_id];
                     let (start, granularity) = match &state.fields {
                         Some(BulkEventFields::Lane { .. }) => (record.start_time, &record.start_granularity),
@@ -1945,6 +2008,18 @@ pub fn agent_chronicle_bulk_mutate_with_authority_impl(
                         )?;
                         if let Some(repair) = date_repairs.get(event_id) {
                             repair.record_authority(conn, &payload.project_id, event_id, &now)?;
+                        }
+                        // 消去は人が決めた空欄なので、日付の欄の持ち主を人にする。
+                        // 残すと、AI が承認なしで同じ欄に日付を入れ直せてしまう。
+                        if state.kind == "eventClearDate" {
+                            crate::narrative_extraction::record_human_field_write(
+                                conn,
+                                &payload.project_id,
+                                "event",
+                                event_id,
+                                crate::narrative_extraction::TEMPORAL_FIELD_PATHS,
+                                &now,
+                            )?;
                         }
                         state.last_version = version;
                         event_results.push(BulkEventResult {
@@ -2169,6 +2244,229 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    fn clear_payload(project: &str, id: &str) -> AgentChronicleBulkPayload {
+        AgentChronicleBulkPayload {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            project_id: project.into(),
+            session_id: "session".into(),
+            surface: Some("manual".into()),
+            operations: vec![ChronicleBulkOperation::EventClearDate {
+                event_id: id.into(),
+                base_version: 1,
+            }],
+        }
+    }
+
+    fn human_context(payload: &AgentChronicleBulkPayload) -> RendererCanonicalWriteContext {
+        serde_json::from_value(json!({
+            "requestId": payload.request_id, "eventUid": uuid::Uuid::new_v4().to_string(),
+            "authorityRoute": "human-direct", "origin": "human", "caller": "human-ui",
+            "controls": ["runtime-policy", "actor-context", "typed-writer", "occ", "change-event", "change-feed"]
+        })).unwrap()
+    }
+
+    #[test]
+    fn clear_date_rejects_agent_and_import_even_on_human_retry() -> anyhow::Result<()> {
+        let db = test_db();
+        let (project, _, _, id, _) = setup(&db);
+        let payload = clear_payload(&project, &id);
+        let apply = |context| {
+            agent_chronicle_bulk_mutate_with_authority_impl(&db, payload.clone(), context)
+        };
+        let agent =
+            crate::agent_writes::tests::renderer_agent_context(&payload.request_id, "agent");
+        let import: RendererCanonicalWriteContext = serde_json::from_value(json!({
+            "requestId": payload.request_id, "eventUid": "import", "origin": "import",
+            "authorityRoute": "import-apply", "caller": "import-session",
+            "controls": ["import-policy", "source-package-evidence", "typed-writer", "occ", "change-event", "change-feed"]
+        }))?;
+        let projection = serde_json::from_value(json!({
+            "requestId": payload.request_id, "eventUid": "projection", "origin": "ai-apply",
+            "authorityRoute": "interpreter-projection", "caller": "interpreter",
+            "controls": ["proposal-revision", "decision", "prepared-commit", "application-id",
+                         "source-basis-occ", "field-authority", "typed-writer"]
+        }))?;
+        assert!(apply(Some(projection)).is_err());
+        for committed in [false, true] {
+            if committed {
+                apply(Some(human_context(&payload)))?;
+            }
+            for context in [Some(agent.clone()), Some(import.clone()), None] {
+                assert_eq!(
+                    apply(context).unwrap_err().to_string(),
+                    grimodex_core::chronicle_time::CHRONICLE_EVENT_DATE_REQUIRED
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn clear_date_rejects_human_bulk_and_malformed_dates() {
+        let db = test_db();
+        let (project, _, other, id, _) = setup(&db);
+        let mut payload = clear_payload(&project, &id);
+        payload.operations.push(set_event_day(other, 1));
+        let context = human_context(&payload);
+        assert_eq!(
+            agent_chronicle_bulk_mutate_with_authority_impl(&db, payload, Some(context))
+                .unwrap_err()
+                .to_string(),
+            grimodex_core::chronicle_time::CHRONICLE_EVENT_DATE_REQUIRED
+        );
+        for invalid in [
+            json!({"startTime": 1, "startGranularity": "none"}),
+            json!({"endTime": 2, "endGranularity": "day"}),
+            json!({"startGranularity": "time"}),
+            json!({"endGranularity": "day"}),
+            json!({"startMinute": 0}),
+            json!({"endMinute": 0}),
+        ] {
+            let mut raw = serde_json::to_value(clear_payload(&project, &id)).unwrap();
+            raw["operations"][0]
+                .as_object_mut()
+                .unwrap()
+                .extend(invalid.as_object().unwrap().clone());
+            assert!(
+                serde_json::from_value::<AgentChronicleBulkPayload>(raw).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn clear_date_rejects_history_replay_and_restore_routes() -> anyhow::Result<()> {
+        let db = test_db();
+        let (project, _, _, id, _) = setup(&db);
+        let payload = clear_payload(&project, &id);
+        let replay: RendererCanonicalWriteContext = serde_json::from_value(json!({
+            "requestId": payload.request_id, "eventUid": "replay", "origin": "undo",
+            "authorityRoute": "history-replay", "caller": "undo-redo-command",
+            "controls": history_replay_controls()
+        }))?;
+        let restore: RendererCanonicalWriteContext = serde_json::from_value(json!({
+            "requestId": payload.request_id, "eventUid": "restore", "origin": "import",
+            "authorityRoute": "restore-or-migration", "caller": "restore-session",
+            "controls": ["import-policy", "source-package-evidence", "typed-writer", "occ", "change-event", "change-feed"]
+        }))?;
+        for context in [replay, restore] {
+            let result = agent_chronicle_bulk_mutate_with_authority_impl(
+                &db,
+                payload.clone(),
+                Some(context),
+            );
+            assert!(result.is_err(), "消去は履歴の再生・復元の経路では拒むこと");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn clear_date_makes_temporal_fields_human_owned() -> anyhow::Result<()> {
+        let db = test_db();
+        let (project, _, normal, _, _) = setup(&db);
+        let payload =
+            serde_json::from_value(serde_json::to_value(clear_payload(&project, &normal))?)?;
+        let context = human_context(&payload);
+        agent_chronicle_bulk_mutate_with_authority_impl(&db, payload, Some(context))?;
+        let temporal = crate::narrative_extraction::TEMPORAL_FIELD_PATHS;
+        let (human, total): (i64, i64) = db.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT owner_kind FROM narrative_field_authority
+                 WHERE project_id = ?1 AND entity_kind = 'event' AND entity_id = ?2 AND field_path = ?3",
+            )?;
+            let mut human = 0;
+            for path in temporal {
+                let owner: String = stmt.query_row(
+                    rusqlite::params![project, normal, path],
+                    |row| row.get(0),
+                )?;
+                if owner == "human" {
+                    human += 1;
+                }
+            }
+            Ok((human, temporal.len() as i64))
+        })?;
+        assert_eq!(
+            human, total,
+            "消去の後、日付の欄はすべて人の持ち主であること"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn clear_date_human_undo_restores_range_precision_and_origin() -> anyhow::Result<()> {
+        let db = test_db();
+        let (project, _, normal, provisional, _) = setup(&db);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE events SET date_origin = 'app-provisional' WHERE id = ?1",
+                [&provisional],
+            )?;
+            Ok(())
+        })?;
+        let empty = json!({
+            "startTime": null, "startMinute": null, "startGranularity": "none",
+            "endTime": null, "endMinute": null, "endGranularity": "none"
+        });
+        for id in [&normal, &provisional] {
+            let read = || {
+                db.with_conn(|conn| {
+                    let records =
+                        load_event_records(conn, &project, &BTreeSet::from([id.clone()]))?;
+                    let record = &records[id];
+                    Ok((
+                        serde_json::to_value(record.date_fields())?,
+                        record.precision.clone(),
+                        record.version,
+                    ))
+                })
+            };
+            let before = read()?;
+            let mut raw = serde_json::to_value(clear_payload(&project, id))?;
+            if id == &provisional {
+                raw["operations"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(empty.as_object().unwrap().clone());
+            }
+            let payload = serde_json::from_value(raw)?;
+            let context = human_context(&payload);
+            let result =
+                agent_chronicle_bulk_mutate_with_authority_impl(&db, payload, Some(context))?;
+            assert_eq!(read()?, (empty.clone(), "unknown".into(), 2));
+            for direction in ["undo", "redo"] {
+                crate::agent_writes::agent_undo_journal_impl(
+                    &db,
+                    crate::agent_writes::AgentUndoJournalPayload {
+                        request_id: uuid::Uuid::new_v4().to_string(),
+                        project_id: project.clone(),
+                        session_id: "session".into(),
+                        journal_id: result["undoJournalId"].as_str().unwrap().into(),
+                        direction: direction.into(),
+                        authority_route: "history-replay".into(),
+                        origin: direction.into(),
+                        caller: "undo-redo-command".into(),
+                        controls: history_replay_controls(),
+                    },
+                )?;
+                if direction == "undo" {
+                    assert_eq!(read()?, (before.0.clone(), before.1.clone(), 3));
+                } else {
+                    assert_eq!(read()?, (empty.clone(), "unknown".into(), 4));
+                }
+            }
+            crate::agent_writes::agent_event_update_impl(
+                &db,
+                serde_json::from_value(json!({
+                    "projectId": project, "eventId": id, "sessionId": "session", "surface": "manual",
+                    "baseVersion": 4, "title": "After"
+                }))?,
+            )?;
+            assert_eq!(read()?, (empty.clone(), "unknown".into(), 5));
+        }
+        Ok(())
     }
 
     #[test]
@@ -3363,10 +3661,7 @@ mod tests {
             .and_then(|events| events.iter().find(|event| event["eventId"] == edited))
             .expect("edited event in after journal");
         assert_eq!(edited_after["fields"]["dateOrigin"], Value::Null);
-        for (direction, expected) in [
-            ("undo", Some("app-provisional")),
-            ("redo", None),
-        ] {
+        for (direction, expected) in [("undo", Some("app-provisional")), ("redo", None)] {
             crate::agent_writes::agent_undo_journal_impl(
                 &db,
                 crate::agent_writes::AgentUndoJournalPayload {
