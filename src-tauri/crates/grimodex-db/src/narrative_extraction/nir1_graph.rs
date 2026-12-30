@@ -2039,25 +2039,18 @@ fn query_in_snapshot(
                     // once below. What belongs to one Revision is admitted for
                     // each.
                     let first_project_reads = project_reads.is_none();
+                    let mut deferred_scope_rows = 0;
                     if first_project_reads {
-                        #[cfg(feature = "nir1-material-diagnostics")]
-                        let shared_preflight = input::preflight_project_reads_observed(
+                        let shared_admission = input::preflight_project_reads_inner(
                             conn,
                             &request.project_id,
                             &request.query_scene_id,
                             MAX_GRAPH_QUERY_RECORDS - usage.rows,
                             MAX_GRAPH_INPUT_BYTES - usage.bytes,
+                            scope_copy.map(|_| &mut deferred_scope_rows),
+                            #[cfg(feature = "nir1-material-diagnostics")]
                             _observation.as_deref_mut().map(|value| &mut value.a3_sql),
-                        );
-                        #[cfg(not(feature = "nir1-material-diagnostics"))]
-                        let shared_preflight = input::preflight_project_reads(
-                            conn,
-                            &request.project_id,
-                            &request.query_scene_id,
-                            MAX_GRAPH_QUERY_RECORDS - usage.rows,
-                            MAX_GRAPH_INPUT_BYTES - usage.bytes,
-                        );
-                        let shared_admission = shared_preflight?;
+                        )?;
                         usage.admit(shared_admission.rows, shared_admission.bytes)?;
                         usage.admit_transient_material_reserve(
                             shared_admission.bytes,
@@ -2110,13 +2103,24 @@ fn query_in_snapshot(
                     #[cfg(feature = "nir1-material-diagnostics")]
                     let a3_started = _observation.as_ref().map(|_| Instant::now());
                     if first_project_reads {
-                        // Decode only after admission. A bad copy fails the query, not the authority read.
-                        project_reads = Some(match scope_copy {
-                            Some(copy) => Nir1ProjectReads::load_from(
+                        // A failed decode supplies no rows. Charge them and refuse without rereading.
+                        let scope = match scope_copy.map(RegisteredScope::decode).transpose() {
+                            Ok(scope) => scope,
+                            Err(error) => {
+                                ensure!(
+                                    deferred_scope_rows <= MAX_GRAPH_QUERY_RECORDS - usage.rows,
+                                    input::DISCLOSURE_ROW_LIMIT
+                                );
+                                usage.admit(deferred_scope_rows, 0)?;
+                                return Err(error);
+                            }
+                        };
+                        project_reads = Some(match scope {
+                            Some(scope) => Nir1ProjectReads::load_from(
                                 conn,
                                 &request.project_id,
                                 &request.query_scene_id,
-                                Some(copy.decode()?),
+                                Some(scope),
                             )?,
                             None => Nir1ProjectReads::load(
                                 conn,

@@ -372,7 +372,7 @@ mod worker {
     }
 
     #[test]
-    fn registered_reads_keep_charges_and_reduce_steps() -> Result<()> {
+    fn registered_reads_keep_pages_and_bytes_and_reduce_rows_and_steps() -> Result<()> {
         let f = novel_fixture(10, 5, ReviewMode::Scene)?.fixture;
         for seed in ["m5", "m1"] {
             let request = request_for(seed, "nir1");
@@ -395,7 +395,8 @@ mod worker {
             let (before, previous_steps) = measure("arena")?;
             let (after, steps) = measure("")?;
             eprintln!("{seed}: (rows, pages, bytes) {before:?} -> {after:?}; steps {previous_steps} -> {steps}");
-            assert_eq!(before, after);
+            assert!(after.0 < before.0);
+            assert_eq!((before.1, before.2), (after.1, after.2));
             assert!(steps < previous_steps);
             let (_, reads) = project_reads_of(&f, seed, false)?;
             use project_read_probe::Read;
@@ -414,11 +415,13 @@ mod worker {
     #[test]
     fn registered_reads_fallback_charges_the_project_rows_once() -> Result<()> {
         let f = budget_fixture(BUDGET_REVISIONS, 0)?;
-        let (total, shared) = rows_charged_by_the_seed_query(&f)?;
-        assert!(shared > 0);
+        let (total, shared, scope) = rows_charged_by_the_seed_query(&f)?;
+        assert!(shared > scope && scope > 0);
         let request = graph_request(SEED);
+        LAST_QUERY_ROWS.take();
         let copied = answer(&f, &request, "")?;
         assert_eq!(copied.status, "available");
+        assert_eq!(LAST_QUERY_ROWS.take(), Some(total - scope));
         let expected = serde_json::to_value(copied)?;
         for fault in FALLBACK {
             LAST_QUERY_ROWS.take();
@@ -430,24 +433,58 @@ mod worker {
     }
 
     #[test]
-    fn registered_reads_keep_the_record_limit() -> Result<()> {
-        let (base, _) = rows_charged_by_the_seed_query(&budget_fixture(BUDGET_REVISIONS, 0)?)?;
+    fn registered_reads_keep_the_record_limit_on_actual_reads() -> Result<()> {
+        let (base, _, scope) =
+            rows_charged_by_the_seed_query(&budget_fixture(BUDGET_REVISIONS, 0)?)?;
         for rows in [2048, 2049] {
-            let f = budget_fixture(BUDGET_REVISIONS, rows - base)?;
-            assert_eq!(rows_charged_by_the_seed_query(&f)?.0, rows);
-            let request = graph_request(SEED);
-            let copied = answer(&f, &request, "")?;
-            let shared = answer(&f, &request, "arena")?;
-            assert_eq!(
-                serde_json::to_value(&copied)?,
-                serde_json::to_value(shared)?
-            );
+            let f = budget_fixture(BUDGET_REVISIONS, rows - (base - scope))?;
+            let (total, _, supplied) = rows_charged_by_the_seed_query(&f)?;
+            assert_eq!(total - supplied, rows);
+            DECODE_ATTEMPTS.set(0);
+            LAST_QUERY_ROWS.take();
+            let copied = answer(&f, &graph_request(SEED), "")?;
+            assert_eq!(DECODE_ATTEMPTS.get(), 1);
             if rows == 2048 {
-                assert_eq!(copied.status, "available");
+                assert_eq!(copied.status, "available", "{:?}", copied.reason);
+                assert_eq!(LAST_QUERY_ROWS.take(), Some(rows));
+                assert_eq!(copied.graph.unwrap().edges.len(), BUDGET_REVISIONS);
             } else {
                 assert_eq!(copied.status, "unavailable");
                 assert!(copied.reason.unwrap().contains("record-limit"));
                 assert!(copied.graph.is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn registered_reads_only_a_successful_decode_exempts_scope_rows() -> Result<()> {
+        // Tree, bindings and two character principals alone exceed 2,048 rows.
+        let f = same_entity_product_fixture_with_shaped_scenes(
+            1,
+            0,
+            520,
+            SceneShape {
+                character_principals: true,
+                ..Default::default()
+            },
+        )?;
+        let request = request_for("v00", "nir1");
+        for fault in ["", "decode", "arena"] {
+            reopen(&f)?;
+            let mut reader = with_copy_fault(fault, || f.worker_reader())?;
+            DECODE_ATTEMPTS.set(0);
+            let response = with_copy_fault(fault, || {
+                reader.query_for_worker_with_maintenance_deadline(&request, LARGE_N_LEASE)
+            })?;
+            assert_eq!(DECODE_ATTEMPTS.get(), usize::from(fault != "arena"));
+            if fault.is_empty() {
+                assert_eq!(response.status, "available", "{:?}", response.reason);
+            } else {
+                assert_unavailable(
+                    &response,
+                    "query-worker-work-disclosure-record-limit-pre-cleanup-work-failed-disclosure-record-limit",
+                );
             }
         }
         Ok(())
