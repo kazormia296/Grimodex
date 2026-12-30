@@ -672,7 +672,7 @@ describe("with the gate open (3b: the checks run, a start is not run)", () => {
       { ...START, chatSessionId: "" },
       { ...START, chatSessionId: undefined },
       { ...START, turnId: "turn-1" },
-      { ...START, route: { ...START.route, provider: "ollama" } },
+      { ...START, route: { ...START.route, provider: "unknown-provider" } },
       { ...START, messages: [{ role: "user", content: [{ type: "image" }] }] },
       // what is Main's, sent by the renderer
       { ...START, capability: "c" },

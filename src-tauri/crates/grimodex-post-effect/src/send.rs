@@ -1,5 +1,6 @@
 //! 校閲 worker の内部送信口。開始済み run の権限だけを保持し、鍵は保持しない。
 use std::collections::HashMap;
+use std::future::pending;
 use std::sync::{Arc, Mutex};
 
 use grimodex_ai::{post_effect_wire, AiSettings};
@@ -210,7 +211,7 @@ impl SendRegistry {
             return Err(OwnerInvalid);
         }
         let (route, wire) = run.commit(&pinned, scene, args, settings)?;
-        let result = post_effect_wire::send(&run.settings, route, api_key, wire)
+        let result = post_effect_wire::send(&run.settings, route, api_key, wire, pending())
             .await
             .map_err(|error| {
                 let mut message = sanitize_provider_error(&error.to_string());

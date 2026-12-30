@@ -572,27 +572,49 @@ describe("provider の会計（usage）と stopReason", () => {
   );
 });
 
-describe("対象外の provider は明示のエラー（送信も audit もしない）", () => {
-  it.each([
-    "ollama",
-    "openai-compatible",
-    "sakana",
-    "ai-novelist",
-    "cli",
-    null,
-    "",
-  ])("provider=%j", async (provider) => {
-    const h = harness([endStep()]);
-    const agent = makeAgent(h);
-    await expect(
-      agent.generate(USER, {
+describe("通常の Agent の提供元", () => {
+  it.each(["ollama", "openai-compatible", "sakana", "ai-novelist"])(
+    "native を明示した回は %s に送る",
+    async (provider) => {
+      const h = harness([endStep()]);
+      const apiVariant = provider === "ai-novelist" ? "v1" : null;
+      await makeAgent(h).generate(USER, {
         ...AGENT_CALL_OPTIONS,
-        providerOptions: providerOptions({ provider }),
-      }),
-    ).rejects.toThrow(/does not support provider/);
-    expect(h.sends.length).toBe(0);
-    expect(h.audit.events.length).toBe(0);
-  });
+        providerOptions: providerOptions({
+          provider,
+          apiVariant,
+          resolvedToolProtocol: "native",
+        }),
+      });
+      expect(h.sends).toMatchObject([{ provider, apiVariant }]);
+    },
+  );
+
+  it.each([
+    ["ollama", null],
+    ["openai-compatible", null],
+    ["sakana", null],
+    ["ai-novelist", "v1"],
+    ["unknown-provider", null],
+    ["ai-novelist", null],
+    ["cli", null],
+    [null, null],
+    ["", null],
+  ])(
+    "プロトコル省略時は %j / %j を監査・送信前に断る",
+    async (provider, apiVariant) => {
+      const h = harness([endStep()]);
+      const agent = makeAgent(h);
+      await expect(
+        agent.generate(USER, {
+          ...AGENT_CALL_OPTIONS,
+          providerOptions: providerOptions({ provider, apiVariant }),
+        }),
+      ).rejects.toThrow(/does not support provider/);
+      expect(h.sends.length).toBe(0);
+      expect(h.audit.events.length).toBe(0);
+    },
+  );
 
   it("Mastra が足した設定・未宣言の tool・添付は黙って落とさず投げる", async () => {
     const prompt: CallOptions["prompt"] = [

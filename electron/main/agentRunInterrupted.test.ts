@@ -1,4 +1,5 @@
-import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, assert, expect, it, onTestFinished, vi } from "vitest";
+import { isAgentRunResumeResponse } from "../shared/agentRunResumeWire.js";
 import { deferred } from "../test-fixtures/deferred.js";
 import {
   buildAgentRunResponseCheckpoint,
@@ -247,8 +248,10 @@ afterEach(() => {
   getWindow.mockReset();
 });
 
-it("live Mastra Run は帯を返さず mastra_active として分ける", async () => {
-  const f = fixture({ status: "running", route: "mastra" });
+const approval = { kind: "approval", interactionId: "approval", version: 1 };
+
+it.each([null, approval])("駆動中は mastra_active（%j）", async (pending) => {
+  const f = fixture({ status: "running", route: "mastra", pending });
   const open = f.recorder.openInterruptedRun.bind(f.recorder);
   vi.spyOn(f.recorder, "openInterruptedRun").mockImplementation(() => ({
     ...open(),
@@ -710,6 +713,15 @@ it.each([
     false,
     null,
   ],
+  [
+    "他 owner の running で承認待ち",
+    { status: "running", interruptReason: null, pending: approval },
+    {},
+    "waiting_for_recovery",
+    false,
+    false,
+    null,
+  ],
   ["未回収の停止保存", stop, {}, "waiting_for_recovery", false, false, null],
 ] as const)(
   "%s を分類する",
@@ -1117,12 +1129,38 @@ it("Mastra の部分保存は再開の候補にせず、破棄で本文を追加
   await expect(f.invoke(contentCommand, target)).resolves.toEqual(discardOnly);
 });
 
+it("Mastra の承認回収の応答は waiting_approval でも running でも検証を通る", async () => {
+  const f = fixture({
+    ...mastra,
+    status: "waiting_approval",
+    interruptReason: null,
+    pending: { kind: "approval", interactionId: "pending", version: 1 },
+  });
+  const result = await f.invoke();
+  assert(result?.ok);
+  expect(result.value).toMatchObject({
+    status: "found",
+    originRoute: "mastra",
+    runStatus: "waiting_approval",
+    phase: "waiting_for_recovery",
+    waitingFor: "approval",
+  });
+  assert(isAgentRunResumeResponse(statusCommand, result.value));
+  expect(
+    isAgentRunResumeResponse(statusCommand, {
+      ...result.value,
+      runStatus: "running",
+    }),
+  ).toBe(true);
+});
+
 it.each([
   ["running", null],
+  ["running", "approval"],
   ["waiting_user", "user_question"],
   ["waiting_approval", "approval"],
   ["finalizing", null],
-] as const)("Mastra の %s は破棄の対象にしない", async (status, kind) => {
+] as const)("Mastra の %s（%s）は破棄の対象にしない", async (status, kind) => {
   const f = fixture({
     ...mastra,
     ...(status === "finalizing" ? stop : {}),
@@ -1131,7 +1169,12 @@ it.each([
     pending: kind && { kind, interactionId: "pending", version: 1 },
   });
   await expect(f.invoke()).resolves.toMatchObject(
-    value("found", { originRoute: "mastra", phase: "waiting_for_recovery" }),
+    value("found", {
+      originRoute: "mastra",
+      runStatus: status,
+      waitingFor: kind,
+      phase: "waiting_for_recovery",
+    }),
   );
   await expect(f.invoke(contentCommand, target)).resolves.toMatchObject(
     value("conflict", {
@@ -1144,17 +1187,19 @@ it.each([
 });
 
 it.each([
-  ["running", null],
-  ["finalizing", null],
-  ["finalizing", 1],
-  ["finalizing", 2],
+  ["running", null, null],
+  ["running", null, approval],
+  ["finalizing", null, null],
+  ["finalizing", 1, null],
+  ["finalizing", 2, null],
 ] as const)(
   // 画面の消失などの中断でも、流し直し待ちを読めることは下の試験が固定する。
-  "自 owner が追跡する %s を流し直しの版 %s で分類する",
-  async (status, replayVersion) => {
+  "自 owner が追跡する %s を流し直しの版 %s で分類する（pending: %j）",
+  async (status, replayVersion, pending) => {
     const f = fixture({
       ...(status === "finalizing" ? stop : {}),
       status,
+      pending,
       interruptReason: null,
       ownedByCaller: true,
     });
@@ -1290,6 +1335,8 @@ it.each([
   { checkpointBytes: 0 },
   { checkpointStep: 0 },
   { pending: { kind: "未知", interactionId: "i", version: 2 } },
+  { status: "running", pending: { ...approval, kind: "user_question" } },
+  { status: "waiting_approval", pending: null },
 ])("未知・矛盾のある行は unavailable（%j）", async (row) => {
   const f = fixture(row);
   await expect(f.invoke()).resolves.toEqual(

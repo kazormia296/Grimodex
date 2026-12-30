@@ -1646,6 +1646,7 @@ const BROWSER_DOMAIN_MIGRATION_COLUMNS = [
     "TEXT NULL CHECK (date_origin IS NULL OR date_origin = 'app-provisional')",
   ],
   ["scene_events", "incarnation_token", "TEXT NOT NULL DEFAULT ''"],
+  ["scene_events", "kind", "TEXT NOT NULL DEFAULT 'unclassified'"],
   ["plot_threads", "version", "INTEGER NOT NULL DEFAULT 0"],
   ["plot_thread_scene_links", "version", "INTEGER NOT NULL DEFAULT 0"],
   ["plot_thread_scene_links", "semantic_key", "TEXT NOT NULL DEFAULT ''"],
@@ -5821,6 +5822,7 @@ export async function createBrowserMock(
         eventId: snapshot.eventId,
         sceneIds: snapshot.sceneIds,
         linked: snapshot.linked,
+        ...(snapshot.kindChange ? { kindChange: true } : {}),
       };
     }
     if (snapshotKind === "relation") {
@@ -6276,9 +6278,11 @@ export async function createBrowserMock(
                   : "snippet.delete"
                 : "snippet.update"
             : isSceneEventBatch
-              ? direction === "undo"
-                ? "event.unstamp"
-                : "event.stamp"
+              ? canonicalDetails.kindChange
+                ? "event.scene-kind"
+                : canonicalDetails.linked
+                  ? "event.stamp"
+                  : "event.unstamp"
               : isEventRelation
                 ? parseBrowserEventRelationSnapshot(
                     direction === "undo"
@@ -9337,7 +9341,11 @@ export async function createBrowserMock(
   type BrowserEventSnapshot = {
     eventData: Record<string, unknown>;
     participants: Array<{ codexEntryId: string; role: string | null }>;
-    sceneLinks: Array<{ sceneId: string; incarnationToken: string }>;
+    sceneLinks: Array<{
+      sceneId: string;
+      incarnationToken: string;
+      kind?: string;
+    }>;
     relations: {
       asCause: Array<{ projectId: string; effectEventId: string }>;
       asEffect: Array<{ projectId: string; causeEventId: string }>;
@@ -9440,12 +9448,13 @@ export async function createBrowserMock(
       role: browserEventNullableString(participant.role),
     }));
     const sceneLinks = queryAll(
-      `SELECT scene_id, incarnation_token
+      `SELECT scene_id, incarnation_token, kind
          FROM scene_events WHERE event_id = ? ORDER BY scene_id`,
       [eventId],
     ).map((link) => ({
       sceneId: String(link.scene_id),
       incarnationToken: String(link.incarnation_token),
+      ...(link.kind !== "unclassified" ? { kind: String(link.kind) } : {}),
     }));
     const asCause = queryAll(
       `SELECT project_id, effect_event_id FROM event_relations
@@ -9590,6 +9599,7 @@ export async function createBrowserMock(
       return {
         sceneId: raw.sceneId,
         incarnationToken: raw.incarnationToken,
+        ...(raw.kind !== undefined ? { kind: sceneEventKind(raw.kind) } : {}),
       };
     });
     return { ...(parsed as BrowserEventSnapshot), sceneLinks };
@@ -9873,9 +9883,9 @@ export async function createBrowserMock(
         throw new Error(`scene '${sceneId}' is not in project '${projectId}'`);
       }
       db.run(
-        `INSERT INTO scene_events (scene_id, event_id, incarnation_token)
-         VALUES (?, ?, ?)`,
-        [sceneId, eventId, incarnationToken],
+        `INSERT INTO scene_events (scene_id, event_id, incarnation_token, kind)
+         VALUES (?, ?, ?, ?)`,
+        [sceneId, eventId, incarnationToken, link.kind ?? "unclassified"],
       );
     }
     db.run(
@@ -10386,15 +10396,31 @@ export async function createBrowserMock(
     });
   }
 
+  function sceneEventKind(kind: unknown) {
+    if (kind === "draw" || kind === "touch" || kind === "unclassified")
+      return kind;
+    throw new Error("invalid scene event kind");
+  }
+
   async function handleAgentSceneEventMutation(
     args: Record<string, unknown>,
-    link: boolean,
+    action: "link" | "unlink" | "set_kind",
   ): Promise<Record<string, unknown>> {
-    const command = link
-      ? "agent_scene_event_link"
-      : "agent_scene_event_unlink";
+    const command = `agent_scene_event_${action}`;
+    const link = action !== "unlink";
     const payload = nativeCodexPayload(args);
     const identity = browserEventMutationIdentity(payload, command);
+    const kind =
+      action === "set_kind" ? sceneEventKind(payload.kind) : undefined;
+    if (
+      kind &&
+      (identity.origin !== "human" ||
+        payload.origin !== "human" ||
+        (payload.authorityRoute !== undefined &&
+          payload.authorityRoute !== "human-direct"))
+    ) {
+      throw new Error("invalid scene event kind authority");
+    }
     const sceneId = browserCodexRequiredNonEmptyPayloadString(
       payload,
       "sceneId",
@@ -10435,7 +10461,8 @@ export async function createBrowserMock(
         const stateMatches = link
           ? current?.linked === true &&
             current.incarnationToken ===
-              originalAfter.incarnationTokens?.[sceneId]
+              originalAfter.incarnationTokens?.[sceneId] &&
+            (!kind || current.kind === kind)
           : current?.linked === false;
         if (!stateMatches) {
           throw new Error(
@@ -10452,7 +10479,11 @@ export async function createBrowserMock(
         projectId: identity.projectId,
         sceneId,
         domain: "event",
-        opType: link ? "event.stamp" : "event.unstamp",
+        opType: kind
+          ? "event.scene-kind"
+          : link
+            ? "event.stamp"
+            : "event.unstamp",
         entityType: "event",
         entityId: eventId,
         payload: JSON.stringify({ sceneId, eventId, requestHash }),
@@ -10493,7 +10524,7 @@ export async function createBrowserMock(
           );
         }
         const existing = queryOne(
-          `SELECT incarnation_token FROM scene_events
+          `SELECT incarnation_token, kind FROM scene_events
             WHERE scene_id = ? AND event_id = ?`,
           [sceneId, eventId],
         );
@@ -10514,8 +10545,16 @@ export async function createBrowserMock(
             ? { [sceneId]: String(existing.incarnation_token) }
             : undefined,
         );
+        if (existing) before.kind = String(existing.kind);
         let afterToken: string | undefined;
-        if (link) {
+        if (kind) {
+          if (!existing) throw new Error("scene-event association not found");
+          afterToken = String(existing.incarnation_token);
+          db.run(
+            "UPDATE scene_events SET kind = ? WHERE scene_id = ? AND event_id = ? AND incarnation_token = ?",
+            [kind, sceneId, eventId, afterToken],
+          );
+        } else if (link) {
           afterToken = existing
             ? String(existing.incarnation_token)
             : crypto.randomUUID();
@@ -10544,6 +10583,11 @@ export async function createBrowserMock(
           link,
           afterToken ? { [sceneId]: afterToken } : undefined,
         );
+        if (link) after.kind = kind ?? before.kind ?? "unclassified";
+        if (kind) {
+          before.kindChange = true;
+          after.kindChange = true;
+        }
         const afterState = loadBrowserEventSnapshot(
           eventId,
           identity.projectId,
@@ -24254,6 +24298,7 @@ export async function createBrowserMock(
 
   interface BrowserSceneEventLinkState {
     sceneId: string;
+    kind: string;
     linked: boolean;
     incarnationToken: string | null;
   }
@@ -24268,6 +24313,8 @@ export async function createBrowserMock(
     sceneIds: string[];
     linked: boolean;
     incarnationTokens?: Record<string, string>;
+    kind?: string;
+    kindChange?: boolean;
   }
 
   interface BrowserSceneEventLinkBatchState {
@@ -24283,12 +24330,13 @@ export async function createBrowserMock(
       eventId,
       sceneLinks: sceneIds.map((sceneId) => {
         const row = queryOne(
-          `SELECT incarnation_token FROM scene_events
+          `SELECT incarnation_token, kind FROM scene_events
             WHERE scene_id = ? AND event_id = ?`,
           [sceneId, eventId],
         );
         return {
           sceneId,
+          kind: String(row?.kind ?? "unclassified"),
           linked: Boolean(row),
           incarnationToken: row ? String(row.incarnation_token) : null,
         };
@@ -24400,6 +24448,10 @@ export async function createBrowserMock(
       eventId: parsed.eventId,
       sceneIds,
       linked: parsed.linked,
+      ...(parsed.kind !== undefined
+        ? { kind: sceneEventKind(parsed.kind) }
+        : {}),
+      ...(parsed.kindChange === true ? { kindChange: true } : {}),
       ...(incarnationTokens ? { incarnationTokens } : {}),
     };
   }
@@ -24441,7 +24493,9 @@ export async function createBrowserMock(
     for (const link of current.sceneLinks) {
       const valid = snapshot.linked
         ? link.linked &&
-          link.incarnationToken === snapshot.incarnationTokens?.[link.sceneId]
+          link.incarnationToken ===
+            snapshot.incarnationTokens?.[link.sceneId] &&
+          link.kind === (snapshot.kind ?? "unclassified")
         : !link.linked;
       if (!valid) {
         throw new Error(
@@ -24560,7 +24614,12 @@ export async function createBrowserMock(
     validateBrowserSceneEventLinkBatchScope(projectId, source);
     validateBrowserSceneEventLinkBatchSource(source);
 
-    if (source.linked && !target.linked) {
+    if (source.linked && target.linked && source.kind !== target.kind) {
+      db.run(
+        "UPDATE scene_events SET kind = ? WHERE scene_id = ? AND event_id = ?",
+        [target.kind ?? "unclassified", target.sceneIds[0], target.eventId],
+      );
+    } else if (source.linked && !target.linked) {
       for (const sceneId of source.sceneIds) {
         db.run(
           `DELETE FROM scene_events
@@ -24578,9 +24637,9 @@ export async function createBrowserMock(
       for (const sceneId of target.sceneIds) {
         const token = crypto.randomUUID();
         db.run(
-          `INSERT INTO scene_events (scene_id, event_id, incarnation_token)
-           VALUES (?, ?, ?)`,
-          [sceneId, target.eventId, token],
+          `INSERT INTO scene_events (scene_id, event_id, incarnation_token, kind)
+           VALUES (?, ?, ?, ?)`,
+          [sceneId, target.eventId, token, target.kind ?? "unclassified"],
         );
         if (db.getRowsModified() !== 1) {
           throw new Error(
@@ -29029,13 +29088,15 @@ export async function createBrowserMock(
         return (await handleAgentEventSetParticipants(args)) as T;
       case "agent_scene_event_link":
       case "scene_event_link":
-        return (await handleAgentSceneEventMutation(args, true)) as T;
+        return (await handleAgentSceneEventMutation(args, "link")) as T;
+      case "agent_scene_event_set_kind":
+        return (await handleAgentSceneEventMutation(args, "set_kind")) as T;
       case "agent_scene_event_link_batch":
       case "scene_event_link_batch":
         return (await handleAgentSceneEventLinkBatch(args)) as T;
       case "agent_scene_event_unlink":
       case "scene_event_unlink":
-        return (await handleAgentSceneEventMutation(args, false)) as T;
+        return (await handleAgentSceneEventMutation(args, "unlink")) as T;
       case "agent_event_relation_add":
       case "event_relation_add":
         return (await handleAgentEventRelationMutation(args, true)) as T;

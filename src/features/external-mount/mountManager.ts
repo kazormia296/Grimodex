@@ -2893,19 +2893,33 @@ export async function resolveReloadConflict(
         }
         if (!written) return refreshConflict(latest);
 
+        let databaseReplaced = false;
+        try {
+          await applyExternalContent(
+            sceneId,
+            rootId,
+            relPath,
+            incomingContent,
+            conflict.incomingMtime,
+            getCurrentProjectId(),
+            () => true,
+            undefined,
+            () => {
+              databaseReplaced = true;
+              markAuthoritativeMutation();
+            },
+          );
+        } catch (error) {
+          if (databaseReplaced) {
+            discardAutoSavesForDocument(documentKey);
+            discardRegisteredDocumentDrafts(documentKey);
+          } else if (pendingContent !== undefined) {
+            scheduleWriteBack(sceneId, uri, pendingContent);
+          }
+          throw error;
+        }
         discardAutoSavesForDocument(documentKey);
         discardRegisteredDocumentDrafts(documentKey);
-        await applyExternalContent(
-          sceneId,
-          rootId,
-          relPath,
-          incomingContent,
-          conflict.incomingMtime,
-          getCurrentProjectId(),
-          () => true,
-          undefined,
-          markAuthoritativeMutation,
-        );
       },
       { didMutate: () => false },
     );

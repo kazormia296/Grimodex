@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { AiAuditEventInput } from "../../shared/aiAuditEvents.js";
 import { MASTRA_AGENT_TURN_MESSAGE_TEXT_UTF16_MAX } from "../../shared/mastraAgentTurnWire.js";
 import { createMastraAgentTurnRoute } from "../mastraAgentTurnGate.js";
+import { projectAiChatPolicyAllows } from "../mastraChatPolicy.js";
 import { createMainAgentAuditSink } from "./agentAuditSink.js";
 import { createTurnInjection, type InjectionState } from "./turnInjection.js";
 
@@ -99,6 +100,7 @@ describe("途中の発言の受け口", () => {
       content: first.text,
     });
     expect(port.inject(owner, second)).toEqual({ status: "ok" });
+    expect(port.inject(owner, first)).toEqual(refused("invalid"));
     expect(port.takeForSend(1, [])).toBeUndefined();
     expect(port.takeForSend(2, [])?.message.content).toBe(second.text);
     expect(port.inject(owner, { ...first, text: "別の本文" })).toEqual(
@@ -173,20 +175,56 @@ describe("途中の発言の受け口", () => {
     ).toEqual([visible]);
   });
 
-  it("裏に移った後も画面を動かす二つの道具は呼べない", () => {
-    const { port, current } = setup(true);
-    const names = ["run_app_command", "apply_layout_preset", "get_ui_state"];
-    expect(names.filter(port.toolAllowed)).toEqual(names);
-    current.background = true;
-    expect(names.filter(port.toolAllowed)).toEqual(["get_ui_state"]);
-    expect(port.toolAllowed("run_app_command")).toBe(false);
-    expect(port.toolAllowed("apply_layout_preset")).toBe(false);
-  });
+  it.each(["run_app_command", "apply_layout_preset"])(
+    "%s は表で許し、裏で拒み、表に戻ると再び許す",
+    (name) => {
+      const { port, current } = setup(true);
+      const names = [name, "get_ui_state"];
+      expect(names.filter(port.toolAllowed)).toEqual(names);
+      current.background = true;
+      expect(names.filter(port.toolAllowed)).toEqual(["get_ui_state"]);
+      expect(port.toolAllowed(name)).toBe(false);
+      current.background = false;
+      expect(port.toolAllowed(name)).toBe(true);
+    },
+  );
 });
 
 describe("引渡し後の送信境界", () => {
-  it.each(["送信失敗", "保存失敗", "停止", "結末不明", "監査失敗"])(
-    "%s でも一度渡した分を待ちに戻さない",
+  it("取り出し後の方針確認に失敗しても終了後に未送信の本文を回収できる", () => {
+    const { port, owner } = setup(true);
+    port.inject(owner, first);
+    const taken = port.takeForSend(1, [])!;
+    expect(projectAiChatPolicyAllows(JSON.stringify({ rows: [] }))).toBe(false);
+    expect(port.finish()).toBeUndefined();
+    expect(taken.takeUnsent()).toEqual(first);
+    expect(taken.takeUnsent()).toBeUndefined();
+  });
+
+  it("渡し済みの番号は同じ本文でも別の本文でも拒み、待ちに入れない", () => {
+    const { port, owner } = setup(true);
+    port.inject(owner, first);
+    const taken = port.takeForSend(1, [])!;
+    taken.markDispatched();
+    for (const text of [first.text, "別の本文"]) {
+      expect(port.inject(owner, { ...first, text })).toEqual(
+        refused("invalid"),
+      );
+    }
+    expect(port.takeForSend(2, [])).toBeUndefined();
+    expect(port.finish()).toBeUndefined();
+    expect(taken.takeUnsent()).toBeUndefined();
+  });
+
+  it.each([
+    "送信準備失敗",
+    "監査失敗",
+    "送信失敗",
+    "保存失敗",
+    "停止",
+    "結末不明",
+  ])(
+    "%s：監査には取り出した inputId だけを記録し、引渡し前の失敗だけ本文を返す",
     async (failure) => {
       const { port, owner } = setup(true);
       const batches: AiAuditEventInput[][] = [];
@@ -194,6 +232,12 @@ describe("引渡し後の送信境界", () => {
         backend: {
           async aiAuditAppendBatch(_workspace, _project, events) {
             const batch = events as AiAuditEventInput[];
+            if (
+              failure === "送信準備失敗" &&
+              batch.some((row) => row.eventType === "request.prepared")
+            ) {
+              throw new Error("prepare failed");
+            }
             if (
               failure === "監査失敗" &&
               batch[0].eventType === "request.dispatched"
@@ -218,7 +262,8 @@ describe("引渡し後の送信境界", () => {
       port.inject(owner, first);
       const taken = port.takeForSend(1, [])!;
       expect(batches).toEqual([]);
-      const handle = await sink.begin({
+      expect(taken.injected.inputId).toBe(first.inputId);
+      const begin = sink.begin({
         messages: [taken.message],
         tools: [],
         thinking: null,
@@ -234,6 +279,16 @@ describe("引渡し後の送信境界", () => {
         endpointId: null,
         expectedOllamaEndpoint: null,
       });
+      if (failure === "送信準備失敗") {
+        expect(port.inject(owner, second)).toEqual({ status: "ok" });
+        await expect(begin).rejects.toThrow("prepare failed");
+        expect(batches).toEqual([]);
+        expect(taken.takeUnsent()).toEqual(first);
+        expect(taken.takeUnsent()).toBeUndefined();
+        expect(port.finish()).toEqual(second);
+        return;
+      }
+      const handle = await begin;
       const injected = () =>
         batches
           .flat()
@@ -241,8 +296,9 @@ describe("引渡し後の送信境界", () => {
       expect(injected()).toHaveLength(0);
       const dispatch = sink.dispatched(handle, taken.injected);
       if (failure === "監査失敗") {
-        await expect(dispatch).rejects.toThrow();
+        await expect(dispatch).rejects.toThrow("append failed");
         expect(injected()).toHaveLength(0);
+        expect(taken.takeUnsent()).toEqual(first);
       } else {
         await dispatch;
         expect(batches.at(-1)?.map((row) => row.eventType)).toEqual([
@@ -252,9 +308,10 @@ describe("引渡し後の送信境界", () => {
         expect(injected()[0].payload).toMatchObject({
           conversationId: "chat-1",
           turnId,
-          inputId: first.inputId,
+          inputId: taken.injected.inputId,
           midTurn: true,
         });
+        taken.markDispatched();
         if (failure === "停止")
           await sink.cancel(handle, { reason: "user-stop" });
         if (failure === "結末不明")
@@ -283,6 +340,7 @@ describe("引渡し後の送信境界", () => {
         }
         expect(injected()).toHaveLength(1);
       }
+      expect(taken.takeUnsent()).toBeUndefined();
       expect(port.takeForSend(2, [])).toBeUndefined();
       expect(port.inject(owner, first)).toEqual(refused("invalid"));
       expect(port.finish()).toBeUndefined();

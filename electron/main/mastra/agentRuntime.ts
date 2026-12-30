@@ -728,6 +728,7 @@ function createRuntime(
             })
           : undefined;
       const { model } = createAgentLanguageModel({
+        agentOff: input.agentOff,
         send: input.send,
         audit: input.audit,
         originalTools: toolDefinitions,

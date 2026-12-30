@@ -1047,13 +1047,13 @@ pub(crate) async fn post_effect_prepared(
     settings: &AiSettings,
     api_key: &str,
     body: &Value,
+    cancel: impl std::future::Future<Output = ()>,
 ) -> anyhow::Result<String> {
     let client = crate::ai_http_client()?;
     let endpoints = settings.endpoints();
 
     let req = build_request(&client, &settings.provider, api_key, endpoints, body);
-    let resp = crate::reject_redirect(req.send().await?)?.error_for_status()?;
-    let result: Value = resp.json().await?;
+    let result = crate::post_effect_wire::send_json(req.send(), None, cancel).await?;
     extract_first_output_text(&result)
 }
 
@@ -1065,7 +1065,7 @@ pub async fn post_effect(
     scene_content: &str,
 ) -> anyhow::Result<String> {
     let body = post_effect_body(settings, system_prompt, codex_content, scene_content);
-    post_effect_prepared(settings, api_key, &body).await
+    post_effect_prepared(settings, api_key, &body, std::future::pending()).await
 }
 
 #[cfg(test)]

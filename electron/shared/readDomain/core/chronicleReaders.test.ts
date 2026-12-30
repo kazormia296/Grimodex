@@ -236,15 +236,16 @@ describe("readEventParticipantsForProject", () => {
 describe("readSceneEventsForProject", () => {
   const ROW = { scene_id: "s1", event_id: "ev-1" };
 
-  it("joins events and scopes by events.project_id, selecting the two bridge columns", async () => {
-    const { client, captured } = clientAnswering([ROW]);
+  it("joins events and scopes the link kind and ids by events.project_id", async () => {
+    const { client, captured } = clientAnswering([{ ...ROW, kind: "touch" }]);
     const rows = await readSceneEventsForProject(
       createCoreReadDb(client),
       "p1",
     );
-    expect(rows).toEqual([{ sceneId: "s1", eventId: "ev-1" }]);
+    expect(rows).toEqual([{ sceneId: "s1", eventId: "ev-1", kind: "touch" }]);
     expect(selectColumns(captured[0]!.sql).sort()).toEqual([
       "event_id",
+      "kind",
       "scene_id",
     ]);
     expect(captured[0]!.sql.toLowerCase()).toContain('inner join "events"');
