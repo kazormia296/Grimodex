@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildChronicleSceneOrder,
   buildChronicleTemporalViewModel,
   initialChronicleTemporalViewMode,
   resolveChronicleTemporalMode,
@@ -121,6 +122,45 @@ describe("buildChronicleTemporalViewModel", () => {
     expect(
       result.sections.find(({ id }) => id === "known-a")?.reasons,
     ).toContainEqual({ kind: "日付", id: "event:known-a|scene:dated-scene" });
+  });
+
+  it("時間軸のない場面も作中順に並べ、日付の段と線には加えない", () => {
+    const [dated, undated] = inputs.scenes;
+    const mixed = {
+      ...inputs,
+      scenes: [
+        dated,
+        { ...undated, sceneId: "unset", storyTimeOrder: null },
+        { ...undated, queryIdentity: null, storyTimeOrder: "a0" },
+      ],
+    };
+    const nodes = mixed.scenes.map(({ sceneId, storyTimeOrder }, i) => ({
+      id: sceneId,
+      title: sceneId,
+      projectId: inputs.projectId,
+      nodeType: "scene" as const,
+      sortOrder: `a${i}`,
+      storyTimeOrder,
+      parentId: null,
+      synopsis: null,
+      intent: null,
+      status: null,
+      storyTimeLabel: null,
+      povCharacterId: null,
+      locationId: null,
+      charCount: 0,
+      createdAt: "",
+      updatedAt: "",
+    }));
+    expect(buildChronicleSceneOrder(mixed, nodes).map(({ id }) => id)).toEqual([
+      "undated-scene",
+      "dated-scene",
+      "unset",
+    ]);
+    const baseline = { ...inputs, scenes: [dated] };
+    expect(buildChronicleTemporalViewModel(mixed, [], calendar)).toEqual(
+      buildChronicleTemporalViewModel(baseline, [], calendar),
+    );
   });
 
   it("builds the 1,000-event screen model within two seconds", () => {

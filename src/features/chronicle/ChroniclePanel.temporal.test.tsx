@@ -54,6 +54,7 @@ vi.mock("./useChronicleViewportController", async (importOriginal) => {
   };
 });
 
+const scenePatch = vi.fn();
 const orders: AuthorOrderRow[] = [];
 const workspace = "/chronicle-temporal.gdx";
 const projectId = "project";
@@ -94,6 +95,8 @@ function openPanel(
     savedOrders = [] as AuthorOrderRow[],
     failOrderList = false,
     datedScene = true,
+    withArrival = false,
+    sceneVersion = 1,
   } = {},
 ) {
   flag.CHRONICLE_TEMPORAL_VIEW_ENABLED = enabled;
@@ -127,7 +130,14 @@ function openPanel(
     scene.chronicleStartTime = null;
     scene.chronicleStartGranularity = "none";
   }
-  const saved = { ...scene, version: 1 };
+  const saved = { ...scene, version: sceneVersion };
+  const arrival = {
+    ...saved,
+    id: "arrival",
+    title: "到着",
+    sortOrder: "a1",
+    storyTimeOrder: "a2",
+  };
   orders.length = 0;
   orders.push(...savedOrders);
   const read = vi.fn(() => ({
@@ -140,8 +150,11 @@ function openPanel(
       {
         ...saved,
         sceneId: saved.id,
-        queryIdentity: scopeDefaultAxes(MAIN_LINE_REFS),
+        queryIdentity: datedScene ? scopeDefaultAxes(MAIN_LINE_REFS) : null,
       },
+      ...(withArrival
+        ? [{ ...arrival, sceneId: arrival.id, queryIdentity: null }]
+        : []),
     ],
   }));
   vi.stubGlobal("grimodex", {
@@ -183,6 +196,7 @@ function openPanel(
         command === "temporal_scene_patch" &&
         args.payload?.targetId === saved.id
       ) {
+        scenePatch(args.payload);
         saved.chronicleStartTime = args.payload.startTime;
         saved.chronicleStartGranularity = args.payload.startGranularity;
         saved.chroniclePrecision = args.payload.precision;
@@ -231,7 +245,10 @@ function openPanel(
     workspaceSwitchInProgress: false,
   });
   useProjectStore.setState({ currentProjectId: projectId });
-  useTreeStore.setState({ projectId, nodes: enabled ? [scene] : [] });
+  useTreeStore.setState({
+    projectId,
+    nodes: enabled ? [scene, ...(withArrival ? [arrival] : [])] : [],
+  });
   render(<ChroniclePanel />);
   return read;
 }
@@ -248,6 +265,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   centerOnDay.mockClear();
   createEventMock.mockClear();
+  scenePatch.mockClear();
 });
 
 it("旗が閉じていても一覧と整合警告から対象の日へ寄せる", async () => {
@@ -293,6 +311,37 @@ it("旗を開けたパネルで前後に切り替え、場面の日付の保存�
   expect(read).toHaveBeenCalledTimes(6);
   expect(view.queryByTestId("temporal-node-departure")).toBeNull();
   expect(view.queryByTestId(/^temporal-edge-/)).toBeNull();
+});
+
+it("出来事も日付もないときに場面を動かすと、現在の版で temporal_scene_patch を送る", async () => {
+  openPanel(true, {
+    withEvent: false,
+    datedScene: false,
+    withArrival: true,
+    sceneVersion: 7,
+  });
+  const order = within(await screen.findByTestId("chronicle-scene-order"));
+  const departure = order.getByText("出発");
+  await waitFor(() => expect(departure.getAttribute("draggable")).toBe("true"));
+  fireEvent.dragStart(departure);
+  fireEvent.dragOver(order.getByText("到着"), { clientY: 0 });
+  fireEvent.drop(order.getByText("到着"), { clientY: 0 });
+  await waitFor(() => expect(scenePatch).toHaveBeenCalledTimes(1));
+  expect(scenePatch).toHaveBeenCalledWith(
+    expect.objectContaining({
+      projectId,
+      targetId: "departure",
+      baseVersion: 7,
+      storyTimeOrder: "a1",
+      startTime: null,
+      startGranularity: "none",
+    }),
+  );
+  await waitFor(() =>
+    expect(
+      order.getAllByRole("listitem").map((row) => row.textContent),
+    ).toEqual(["出発", "到着"]),
+  );
 });
 
 it("前後表示の「追加」は、選んでいた日を入れずに出来事を作る", async () => {

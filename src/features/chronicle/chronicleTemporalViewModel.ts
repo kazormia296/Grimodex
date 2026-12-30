@@ -1,5 +1,7 @@
 import { hasChronicleDate } from "@/../electron/shared/readDomain/features/chronicle/chronicleSpan";
 import type { EventRelationRow } from "@/../electron/shared/readDomain/features/chronicle/eventRows";
+import { computeTimelineSceneOrder } from "@/features/timeline/timelineSceneOrder";
+import type { TreeNodeData } from "@/features/tree/types";
 import type { ChronicleCalendar } from "./chronicleTime";
 import type { ChronicleTemporalInputsV1 } from "@/lib/chronicleTemporalInputs";
 import type { AuthorOrderRow } from "@/lib/chronicleAuthorOrders";
@@ -38,6 +40,20 @@ export function resolveChronicleTemporalMode(
 ): ChronicleTemporalModeState | null {
   if (!scopeKey || !inputs || current?.scopeKey === scopeKey) return current;
   return { scopeKey, mode: initialChronicleTemporalViewMode(inputs) };
+}
+
+/** 段組みとは別に、時間軸の有無を問わず現在の作品の場面を Timeline と同じ順で並べる。 */
+export function buildChronicleSceneOrder(
+  inputs: ChronicleTemporalInputsV1,
+  nodes: TreeNodeData[],
+) {
+  const live = new Set(inputs.scenes.map(({ sceneId }) => sceneId));
+  return computeTimelineSceneOrder(nodes, "story", "uniform").scenes.filter(
+    (scene) =>
+      scene.projectId === inputs.projectId &&
+      !scene.archivedAt &&
+      live.has(scene.id),
+  );
 }
 
 function chronicleTemporalLayoutInput(

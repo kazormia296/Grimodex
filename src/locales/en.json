@@ -6502,6 +6502,8 @@
     "temporalDate": "Date",
     "temporalBeforeAfter": "Before / after",
     "temporalStorage": "Storage",
+    "sceneOrder": "Scene order",
+    "sceneOrderUnset": "No story order set",
     "unassigned": "Unassigned",
     "viewportLabel": "Story chronicle",
     "scrollbarLabel": "Horizontal story chronicle scroll",
