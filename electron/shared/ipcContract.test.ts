@@ -11731,11 +11731,8 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     expect(linked.ok).toBe(true);
   });
 
-  // No tool or wrapper calls agent_codex_mutate, so Main issues no capability
-  // for it. Its refusal of the scan import flag is pinned at this layer.
-  it("agent_codex_mutate: requireScanStaging はどの深さでも拒み、backend を呼ばない", async () => {
-    const { backend, calls } = fakeBackend();
-    const payload = {
+  function agentCodexPayload() {
+    return {
       requestId: "mutate-request-1",
       eventUid: "mutate-event-1",
       origin: "ai-apply",
@@ -11763,6 +11760,122 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       sessionId: "s1",
       entryId: "e1",
     };
+  }
+
+  it.each(["agent_codex_create", "agent_codex_update", "agent_codex_mutate"])(
+    "%s はどの深さの summaryForm も拒む",
+    async (command) => {
+      const { backend, calls } = fakeBackend();
+      const payload = agentCodexPayload();
+      const send = (extra: Record<string, unknown>) =>
+        dispatchInvoke(
+          command,
+          { payload: { ...payload, ...extra } },
+          { backend, shell: noShell },
+        );
+      expect(await send({})).toMatchObject({ ok: true });
+      for (const extra of [
+        { summaryForm: "stored" },
+        { fields: { summaryForm: "stored" } },
+        { fields: [{ summaryForm: null }] },
+      ]) {
+        expect.soft(await send(extra)).toMatchObject({
+          ok: false,
+          error: expect.stringContaining(
+            `invalid args \`summaryForm\` for command \`${command}\``,
+          ),
+        });
+      }
+      expect(calls).toHaveLength(1);
+    },
+  );
+
+  describe.each(["codex_create", "codex_update"])(
+    "%s の summaryForm",
+    (command) => {
+      const identity = mutationIdentity("summary");
+      const replay = {
+        ...identity,
+        authorityRoute: "history-replay",
+        origin: "redo",
+        caller: "undo-redo-command",
+        controls: [
+          "original-transaction",
+          "journal-lineage",
+          "typed-writer",
+          "occ",
+          "change-event",
+          "change-feed",
+        ],
+        originalTransactionId: "transaction",
+        undoJournalId: "journal",
+      };
+      it("指定なしと文字列の保存値をそのまま渡す", async () => {
+        const { backend, calls } = fakeBackend();
+        for (const payload of [
+          identity,
+          replay,
+          { ...identity, summaryForm: "stored", summary: "" },
+        ]) {
+          expect(
+            await dispatchInvoke(
+              command,
+              { payload },
+              { backend, shell: noShell },
+            ),
+          ).toMatchObject({ ok: true });
+          expect(calls.at(-1)?.args).toStrictEqual([payload]);
+        }
+      });
+      it.each([
+        ...["text", "", 0, false, null, undefined].map((summaryForm) => ({
+          ...identity,
+          summaryForm,
+          summary: "文",
+        })),
+        { ...identity, summaryForm: "stored" },
+        { ...identity, summaryForm: "stored", summary: null },
+        { ...replay, summaryForm: "stored", summary: "文" },
+      ])(
+        "$origin: $summaryForm と $summary の組み合わせを拒む",
+        async (payload) => {
+          const { backend, calls } = fakeBackend();
+          expect(
+            await dispatchInvoke(
+              command,
+              { payload },
+              { backend, shell: noShell },
+            ),
+          ).toMatchObject({
+            ok: false,
+            error: expect.stringContaining(
+              `invalid args \`summaryForm\` for command \`${command}\``,
+            ),
+          });
+          expect(calls).toHaveLength(0);
+        },
+      );
+    },
+  );
+
+  it("codex_mutate は summaryForm をそのまま渡す", async () => {
+    const { backend, calls } = fakeBackend();
+    const payload = { ...mutationIdentity("phase"), summaryForm: "stored" };
+    expect(
+      await dispatchInvoke(
+        "codex_mutate",
+        { payload },
+        { backend, shell: noShell },
+      ),
+    ).toMatchObject({ ok: true });
+    expect(calls).toEqual([{ method: "codexMutate", args: [payload] }]);
+  });
+
+  // No tool or wrapper calls agent_codex_mutate, so Main issues no capability
+  // for it. Its refusal of the scan import flag is pinned at this layer.
+  it("agent_codex_mutate: requireScanStaging はどの深さでも拒み、backend を呼ばない", async () => {
+    const { backend, calls } = fakeBackend();
+    const payload = agentCodexPayload();
     const send = (extra: Record<string, unknown>) =>
       dispatchInvoke(
         "agent_codex_mutate",

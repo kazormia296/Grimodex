@@ -723,6 +723,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn codex_summary_form_create_and_update_mark_document_strings_as_ai_text() {
+        let input = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"人の印","marks":[{"type":"authorship","attrs":{"source":"human"}}]}]}]}"#;
+        for create in [true, false] {
+            let server = make_writable_server();
+            if create {
+                create_codex_entry(
+                    &server,
+                    CreateCodexEntryParams {
+                        request_id: "summary-create".into(),
+                        type_slug: "character".into(),
+                        name: "Alice".into(),
+                        aliases: None,
+                        summary: Some(input.into()),
+                        content: None,
+                        tags: None,
+                    },
+                )
+                .await
+                .unwrap();
+            } else {
+                seed_updatable_codex_entry(&server, "mentioned");
+                let mut params = codex_update_params("entry");
+                params.summary = Some(input.into());
+                update_codex_entry(&server, params).await.unwrap();
+            }
+            let stored: String = server
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT summary FROM codex_entries", [], |row| row.get(0))
+                .unwrap();
+            let doc: serde_json::Value = serde_json::from_str(&stored).unwrap();
+            let node = &doc["content"][0]["content"][0];
+            assert_eq!(node["text"], input);
+            let marks = node["marks"].as_array().unwrap();
+            assert_eq!(marks.len(), 1);
+            assert_eq!(marks[0]["type"], "authorship");
+            assert_eq!(marks[0]["attrs"]["source"], "ai");
+            assert_eq!(
+                grimodex_core::summary_document::summary_plain(&stored),
+                input
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn update_codex_entry_missing_id_returns_internal_error() {
         let server = make_writable_server();
         let error = update_codex_entry(&server, codex_update_params("missing"))

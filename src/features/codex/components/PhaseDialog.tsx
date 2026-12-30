@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { X } from "lucide-react";
 import { toast } from "sonner";
@@ -58,6 +58,7 @@ export function PhaseDialog({
   isSelectableAnchor,
 }: PhaseDialogProps) {
   const { t } = useTranslation();
+  const titleId = useId();
   const createPhase = usePhaseStore((s) => s.createPhase);
   const updatePhase = usePhaseStore((s) => s.updatePhase);
 
@@ -247,10 +248,10 @@ export function PhaseDialog({
       className="w-[420px] rounded-lg border border-border bg-background shadow-xl"
       backdropClassName="bg-black/40"
     >
-      <>
+      <div role="dialog" aria-modal="true" aria-labelledby={titleId}>
         {/* Header */}
         <div className="flex items-center justify-between border-b border-border px-4 py-3">
-          <h3 className="text-sm font-semibold">
+          <h3 id={titleId} className="text-sm font-semibold">
             {isEditing ? t("phase.editTitle") : t("phase.addTitle")}
           </h3>
           <button
@@ -359,6 +360,7 @@ export function PhaseDialog({
                 </label>
                 {summaryEnabled && (
                   <textarea
+                    data-testid="phase-dialog-summary"
                     value={summaryValue}
                     onChange={(e) =>
                       changeSummary(
@@ -432,7 +434,7 @@ export function PhaseDialog({
             {isSubmitting ? t("phase.saving") : t("common.save")}
           </button>
         </div>
-      </>
+      </div>
     </AnimatedOverlay>
   );
 }

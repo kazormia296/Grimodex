@@ -66,6 +66,16 @@ vi.mock(
     narrativeExtractionReapproveAppliedProposals: reapproveAppliedMock,
   }),
 );
+// The batch apply reads the narrative runtime policy first. In the browser mock
+// that read waits for sql.js initialisation (about a second), which can outlast
+// the test's waitFor. Resolve it directly so the wait only covers the test's own
+// steps; the policy value itself is not part of these expectations.
+vi.mock(
+  "@/features/narrative-extraction/runtime/narrativeRuntimePolicyApi",
+  () => ({
+    getNarrativeRuntimePolicy: vi.fn(async () => null),
+  }),
+);
 vi.mock("./extraction/compiler", () => ({
   compileCreateChronicleEventOperation: vi.fn(),
 }));

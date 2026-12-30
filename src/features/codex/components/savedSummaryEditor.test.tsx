@@ -40,6 +40,7 @@ import * as api from "../api";
 import type { CodexEntry } from "../api";
 import { useCodexStore } from "../codexStore";
 import { CodexDetailContent } from "./CodexDetailContent";
+import * as tabs from "./DetailsTab";
 import { summaryEditorDoc } from "./summaryDraft";
 import * as drafts from "./codexDraftRestore";
 import {
@@ -117,6 +118,7 @@ let row: CodexEntry;
 let failed = false;
 let observeCommand: ((command: string, events: string[]) => void) | undefined;
 const writes: string[] = [];
+const summaryPayloads: { summaryForm?: string }[] = [];
 const notes: string[] = [];
 const bodies: string[] = [];
 const generate = vi.spyOn(chat, "generateSynopsisFromContent");
@@ -161,7 +163,7 @@ beforeEach(() => {
   };
   failed = false;
   observeCommand = undefined;
-  writes.length = notes.length = bodies.length = 0;
+  writes.length = notes.length = bodies.length = summaryPayloads.length = 0;
   generate.mockReset();
   publishCurrentProjectId(row.projectId);
   setCurrentWorkspaceIdentity({ path: "/summary.gdx", openRevision: 1 });
@@ -184,6 +186,7 @@ beforeEach(() => {
         events?: { eventType: string }[];
         payload?: {
           summary?: string;
+          summaryForm?: string;
           content?: string | null;
           notes?: string;
           baseVersion: number;
@@ -210,7 +213,10 @@ beforeEach(() => {
       }
       if (command !== "codex_update") return { ok: true, value: [] };
       const { summary, content, notes: memo, baseVersion } = args.payload!;
-      if (summary !== undefined) writes.push(summary);
+      if (summary !== undefined) {
+        writes.push(summary);
+        summaryPayloads.push(args.payload!);
+      }
       if (content !== undefined) bodies.push(content ?? "");
       if (memo !== undefined) notes.push(memo);
       if (failed || baseVersion !== row.version)
@@ -1403,6 +1409,8 @@ it.each(
     const ai = generatedAttrs();
     await finish(same ? "甲乙丙丁" : "生成");
     expect(writes).toEqual(mode === "別の文" ? [doc(text("生成", ai))] : []);
+    if (mode === "別の文")
+      expect(summaryPayloads[0].summaryForm).toBe("stored");
     act(() => useCodexStore.setState({ previewPhaseByEntry: {} }));
     view.rerender(detail());
     expect(summaryText(field())).toBe(summaryDisplay(row.summary));
@@ -1438,4 +1446,23 @@ it.each(
   expect(writes).toEqual([
     value === marked ? marked : plain(value === "\ud800" ? "�" : value),
   ]);
+  expect(summaryPayloads[0].summaryForm).toBe("stored");
+});
+
+it("概要の欄から正規形でない文字列を渡した場合は保存値の指定を付けない", async () => {
+  const value = "平文";
+  const tab = vi
+    .spyOn(tabs, "DetailsTab")
+    .mockImplementation(({ onSummaryChange }) => (
+      <button onClick={() => onSummaryChange(value)}>変更</button>
+    ));
+  onTestFinished(() => {
+    tab.mockRestore();
+  });
+  render(detail());
+  fireEvent.click(screen.getByText("変更"));
+  await tick(1100);
+  expect(writes).toEqual([value]);
+  expect(summaryPayloads[0]).not.toHaveProperty("summaryForm");
+  expect(row.summary).toBe(plain(value));
 });

@@ -121,14 +121,17 @@ function publishEventEffects(
       operation.kind === "eventSetLane" ||
       operation.kind === "eventSetDate"
     ) {
-      notifySameRendererDocumentWrite(
-        { kind: "chronicle-event", id: operation.eventId },
-        {
-          domain: "event",
-          opType: "event.update",
-          entityId: operation.eventId,
-        },
-      );
+      // 詳細欄からの消去は、他の欄の保存と同じくパネルが確定版を通知する。
+      if (operation.kind !== "eventClearDate" || direction !== "initial") {
+        notifySameRendererDocumentWrite(
+          { kind: "chronicle-event", id: operation.eventId },
+          {
+            domain: "event",
+            opType: "event.update",
+            entityId: operation.eventId,
+          },
+        );
+      }
       scheduleEventIndex(operation.eventId);
     }
   }
@@ -160,6 +163,12 @@ export async function uiMutateChronicleBulk(
 ): Promise<ChronicleBulkMutationResult> {
   if (operations.length === 0) {
     throw new Error("Chronicle bulk mutation requires at least one operation");
+  }
+  if (
+    operations.length > 1 &&
+    operations.some((operation) => operation.kind === "eventClearDate")
+  ) {
+    throw new Error("CHRONICLE_EVENT_DATE_REQUIRED");
   }
   const stableOperations = operations.map((operation) => ({ ...operation }));
   const authority = captureMutationAuthority(

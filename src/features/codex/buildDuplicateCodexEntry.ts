@@ -1,3 +1,4 @@
+import type { JSONContent } from "@tiptap/core";
 import { awaitPendingEditorWrites } from "@/lib/editorQuiescence";
 import { getCodexEntry } from "./api";
 import { copiedContextSettings } from "./copiedContextSettings";
@@ -23,6 +24,93 @@ export class DuplicateSourceUnsettledError extends Error {
   ) {
     super(`Codex entry '${entryId}' has a save that is not confirmed`);
   }
+}
+
+// serde_json が整数として読む originalLength だけを、丸めずに残す。
+function parseOriginalLength(
+  key: string,
+  value: unknown,
+  context?: { source?: string },
+) {
+  if (key !== "originalLength") return value;
+  const raw = context?.source;
+  if (typeof value !== "number") return null;
+  if (!raw) throw new Error("Missing JSON number source");
+  if (!/^-?\d+$/.test(raw) || raw === "-0") return null;
+  if (Number.isSafeInteger(value)) return value;
+  if (raw.length > 20 || BigInt(raw) < -(2n ** 63n) || BigInt(raw) >= 2n ** 64n)
+    return null;
+  const { rawJSON } = JSON as typeof JSON & { rawJSON: (s: string) => unknown };
+  return rawJSON(raw);
+}
+
+function copyMark(attrs: Record<string, unknown>) {
+  const text = (key: string) =>
+    typeof attrs[key] === "string" ? attrs[key] : null;
+  return {
+    type: "authorship",
+    attrs: {
+      source:
+        attrs.source === "ai" || attrs.source === "human"
+          ? attrs.source
+          : "unknown",
+      timestamp: text("timestamp"),
+      model: text("model"),
+      chatMessageId: text("chatMessageId"),
+      traceId: text("traceId"),
+      toolName: text("toolName"),
+      toolVersion: text("toolVersion"),
+      manualOverride: attrs.manualOverride === true,
+      originalLength: attrs.originalLength ?? null,
+    },
+  };
+}
+
+// 通常作成と同じ human 経路に渡す前に、写しだけを summary_document::document_storage
+// に揃える。編集用の下書きと違い、改行や隣接する文字の印の境界は変えない。
+function duplicateSummary(value: string | null) {
+  if (!value) return value ?? undefined;
+  let doc: JSONContent;
+  try {
+    doc = JSON.parse(value, parseOriginalLength);
+  } catch {
+    return value;
+  }
+  if (doc?.type !== "doc") return value;
+
+  const children = (node: JSONContent) =>
+    Array.isArray(node?.content) ? node.content : [];
+  const content: JSONContent[] = [];
+  for (const block of children(doc)) {
+    const line: JSONContent[] = [];
+    const collect = (node: JSONContent, breaks: boolean) => {
+      if (node?.type === "hardBreak") {
+        if (breaks) line.push({ type: "hardBreak" });
+      } else if (node?.type === "text") {
+        if (typeof node.text !== "string" || !node.text) return;
+        const marks = [];
+        for (const mark of Array.isArray(node.marks) ? node.marks : []) {
+          if (mark?.type !== "authorship") continue;
+          marks.push(copyMark(mark.attrs ?? {}));
+        }
+        line.push({
+          type: "text",
+          text: node.text,
+          ...(marks.length && { marks }),
+        });
+      } else {
+        const keep =
+          breaks && (node?.type === "paragraph" || node?.type === "doc");
+        for (const child of children(node)) collect(child, keep);
+      }
+    };
+    collect(block, true);
+    if (line.length) content.push({ type: "paragraph", content: line });
+    else if (block?.type === "paragraph") content.push({ type: "paragraph" });
+  }
+  return content.length <= 1 && !content[0]?.content
+    ? ""
+    : JSON.stringify({ type: "doc", content });
 }
 
 export async function buildDuplicateCodexEntry(projectId: string, id: string) {
@@ -67,7 +155,7 @@ export async function buildDuplicateCodexEntry(projectId: string, id: string) {
   return {
     type: entry.type,
     name: `${entry.name} (copy)`,
-    summary: entry.summary ?? undefined,
+    summary: duplicateSummary(entry.summary),
     aliases: entry.aliases ?? undefined,
     excludedAliases: entry.excludedAliases ?? undefined,
     ...copiedContextSettings(entry, phases),

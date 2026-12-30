@@ -238,7 +238,12 @@ export async function seedCodexTypesFromProject(
           sourceChatMessageId: null,
           notes: entry.notes,
         },
-        { writeContext: createCanonicalWriteContext("import") },
+        {
+          writeContext: createCanonicalWriteContext("import"),
+          ...(typeof entry.summary === "string"
+            ? { summaryForm: "stored" }
+            : {}),
+        },
       );
     }
   }
