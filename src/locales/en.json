@@ -5012,7 +5012,8 @@
         "map_source_links": "Map source references",
         "snippet_source_message": "Snippet source chat messages",
         "analysis_run_links": "Analysis run links",
-        "analysis_annotations": "Analysis annotations"
+        "analysis_annotations": "Analysis annotations",
+        "plot_thread_plans": "Plot plans"
       }
     }
   },
