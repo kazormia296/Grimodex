@@ -1038,6 +1038,33 @@ export function createMastraTurnOwner(
     turn.assertCurrentMemoryRun?.();
   };
 
+  const projectWriteTails = new Map<string, Promise<void>>();
+
+  async function runProjectWrite<T>(
+    turn: Turn,
+    write: () => Promise<T>,
+  ): Promise<T> {
+    const key = JSON.stringify([turn.identity.workspaceId, turn.projectId]);
+    const previous = projectWriteTails.get(key);
+    // 先頭は待たずに開始する。再入に備え、書込みを呼ぶ前に末尾を登録する。
+    let release!: () => void;
+    const tail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    projectWriteTails.set(key, tail);
+    try {
+      if (previous) {
+        await previous;
+        if (turn.finished) throw new Error("MASTRA_AGENT_TURN_NOT_ACTIVE");
+        assertActionLive(turn);
+      }
+      return await write();
+    } finally {
+      if (projectWriteTails.get(key) === tail) projectWriteTails.delete(key);
+      release();
+    }
+  }
+
   /** Whether reply text may go to this turn's window now. Reads only: unlike `assertLive`, it ends nothing. */
   const mayShowReplyText = (turn: Turn): boolean =>
     !turn.finished &&
@@ -2929,7 +2956,8 @@ export function createMastraTurnOwner(
             releaseSlotIfIdle(turn);
           }
         };
-        return dispatchWrite();
+        // 承認待ちや拒否の処理では作品の書込みを止めない。
+        return grant ? runProjectWrite(turn, dispatchWrite) : dispatchWrite();
       };
       const writeToolBindings = writeToolNames.map((name) => {
         const definition = writeTools?.get(name);

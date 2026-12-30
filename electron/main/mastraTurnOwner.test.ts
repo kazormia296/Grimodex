@@ -9775,12 +9775,49 @@ describe("MP-5 main-owned question holds", () => {
     };
   }
 
-  it("直接の書込みが Native で失敗しても枠を解放する", async () => {
-    const { owner, native, started } = await holdDirectWrite();
+  it("同じ作品の書込みだけを直列にし、Native で失敗しても枠を解放して次へ進む", async () => {
+    const { name, responses, writer } = foreshadowWriteSequence([
+      "first",
+      "next",
+      "other",
+    ]);
+    const dispatched = deferred<void>();
+    const native = deferred<string>();
+    const write = vi
+      .fn<(payload: unknown) => Promise<string>>(writer)
+      .mockImplementationOnce(() => {
+        dispatched.resolve();
+        return native.promise;
+      });
+    const h = foreshadowWriteHarness(responses, write);
+    const start = (projectId: string) =>
+      h.owner.start(
+        h.newContext().context,
+        startRequest(uuid(), { projectId, tools: [name] }),
+      );
+    const first = start(PROJECT_ID);
+    await dispatched.promise;
     expect(writeCalls.start).toBe(1);
-    native.reject(new Error("write failed"));
-    completed(await started);
-    expect(owner.slotsInUse()).toBe(0);
+    const next = start(PROJECT_ID);
+    const other = start("project-2");
+    try {
+      completed(await other);
+      expect(writeCalls.start).toBe(2);
+      expect(write.mock.calls[1]?.[0]).toMatchObject({
+        projectId: "project-2",
+        toolCallId: "other",
+      });
+    } finally {
+      native.reject(new Error("write failed"));
+      completed(await first);
+      completed(await next);
+    }
+    expect(write).toHaveBeenCalledTimes(3);
+    expect(write.mock.calls[2]?.[0]).toMatchObject({
+      projectId: PROJECT_ID,
+      toolCallId: "next",
+    });
+    expect(h.owner.slotsInUse()).toBe(0);
   });
 
   it.each([
