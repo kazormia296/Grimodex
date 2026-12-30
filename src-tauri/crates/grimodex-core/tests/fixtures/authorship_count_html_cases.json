@@ -908,6 +908,17 @@
         "unmarked": 10,
         "aiByModel": {}
       }
+    },
+    {
+      "name": "html:scene-beat-excluded",
+      "value": "<div data-type=\"scene-beat\">plain<span data-authorship=\"human\">人</span><span data-authorship=\"ai\" model=\"m\">AI</span></div><p><span data-authorship=\"human\">本文</span></p>",
+      "expected": {
+        "human": 2,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {}
+      }
     }
   ]
 }

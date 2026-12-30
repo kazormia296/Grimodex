@@ -44,8 +44,8 @@ fn prefix(text: &str, predicate: impl FnMut(char) -> bool) -> &str {
     &text[..text.len() - tail.len()]
 }
 
-fn start_tag(mut rest: &str) -> Option<(&str, [Option<&str>; 2])> {
-    let mut attrs = [None, None];
+fn start_tag(mut rest: &str) -> Option<(&str, [Option<&str>; 3])> {
+    let mut attrs = [None, None, None];
     while !rest.is_empty() {
         rest = rest.trim_start();
         if let Some(tail) = rest.strip_prefix('>').or_else(|| rest.strip_prefix("/>")) {
@@ -71,6 +71,8 @@ fn start_tag(mut rest: &str) -> Option<(&str, [Option<&str>; 2])> {
             attrs[0].get_or_insert(value);
         } else if name.eq_ignore_ascii_case("model") {
             attrs[1].get_or_insert(value);
+        } else if name.eq_ignore_ascii_case("data-type") {
+            attrs[2].get_or_insert(value);
         }
     }
     None
@@ -92,29 +94,37 @@ pub fn count_html(mut html: &str) -> AuthorshipCounts {
             .map_or("", |s| prefix(s, |c| c.is_ascii_alphanumeric() || c == '-'));
         let span = tag.eq_ignore_ascii_case("span");
         if !tag.is_empty() && !end_tag {
-            let Some((rest, [source, model])) = start_tag(&html[1 + tag.len()..]) else {
+            let Some((rest, [source, model, data_type])) = start_tag(&html[1 + tag.len()..]) else {
                 break;
             };
-            if span {
+            if tag.eq_ignore_ascii_case("div")
+                && data_type.is_some_and(|value| value.eq_ignore_ascii_case("scene-beat"))
+            {
+                frames.push(("skip", None));
+            } else if span {
                 frames.push(
-                    match source.map(|s| decoded(s).collect::<String>()).as_deref() {
-                        Some("human") => ("human", None),
-                        Some("unknown") => ("unknown", None),
-                        Some("ai") => {
-                            let model = model.filter(|s| !s.is_empty());
-                            let model =
-                                decoded(model.unwrap_or("__unknown_model__")).collect::<String>();
-                            ("ai", Some(Rc::from(model)))
+                    if frame.0 == "skip" {
+                        ("skip", None)
+                    } else {
+                        match source.map(|s| decoded(s).collect::<String>()).as_deref() {
+                            Some("human") => ("human", None),
+                            Some("unknown") => ("unknown", None),
+                            Some("ai") => {
+                                let model = model.filter(|s| !s.is_empty());
+                                let model = decoded(model.unwrap_or("__unknown_model__"))
+                                    .collect::<String>();
+                                ("ai", Some(Rc::from(model)))
+                            }
+                            Some(_) => ("unmarked", None),
+                            None => frame.clone(),
                         }
-                        Some(_) => ("unmarked", None),
-                        None => frame.clone(),
                     },
                 );
             }
             html = rest;
         } else if !tag.is_empty() || html.starts_with("<!") || html.starts_with("<?") {
             html = html.split_once('>').map_or("", |(_, rest)| rest);
-            if span {
+            if span || tag.eq_ignore_ascii_case("div") {
                 frames.pop();
             }
         } else {
@@ -130,6 +140,7 @@ pub fn count_html(mut html: &str) -> AuthorshipCounts {
                     counts.ai += length;
                     *counts.ai_by_model.entry(model.to_string()).or_default() += length;
                 }
+                ("skip", _) => {}
                 _ => counts.unmarked += length,
             }
             html = &html[end..];

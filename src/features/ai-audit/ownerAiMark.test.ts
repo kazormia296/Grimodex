@@ -62,6 +62,15 @@ describe("ownerRowHasAiMark", () => {
     expect(ownerRowHasAiMark("codex_entries", { content })).toBe(false);
   });
 
+  it("scene-beat 内だけの HTML の AI 印も行選択に使う", () => {
+    expect(
+      ownerRowHasAiMark("snippets", {
+        content:
+          '<div data-type="scene-beat"><span data-authorship="ai">枠</span></div>',
+      }),
+    ).toBe(true);
+  });
+
   it("HTML の AI の印は断片と付箋で読む", () => {
     const html = '<p><span data-authorship="ai">合成</span></p>';
     expect(ownerRowHasAiMark("snippets", { content: html })).toBe(true);
