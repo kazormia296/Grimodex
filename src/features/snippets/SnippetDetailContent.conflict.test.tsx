@@ -533,12 +533,17 @@ describe("断片の本文を打って戻した時の保存", () => {
   });
 
   it.each([
-    ["同じ文", "<p>甲</p>", false],
-    ["別の文", "外の本文", true],
+    ["同じ文", "甲", "甲", false],
+    ["打ち足した文", "甲", "<p>甲追</p>", false],
+    ["平文から HTML に変わった文", "甲", "<p>甲</p>", true],
+    ["別の文", "甲", "外の本文", true],
+    ["末尾に空行を足した文", "<p>甲</p>", "<p>甲</p><p></p>", true],
+    ["末尾の空行を消した文", "<p>甲</p><p></p>", "<p>甲</p>", true],
+    ["打ち足した文と末尾の空行だけが違う文", "甲", "<p>甲追</p><p></p>", true],
   ] as const)(
     "保持後に打ち足す時、保存先が%sか照合する",
-    async (_, content, conflict) => {
-      const detail = typeAndUndo("甲");
+    async (_, before, content, conflict) => {
+      const detail = typeAndUndo(before);
       await keep(detail, content);
       act(() => {
         detail.editor.commands.insertContentAt(2, "追");

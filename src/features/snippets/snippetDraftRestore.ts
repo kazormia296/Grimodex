@@ -73,13 +73,11 @@ export function createSnippetDraftBase(
       const latest = await getSnippet(snippet.projectId, snippet.id);
       const moved =
         !latest ||
-        fields.some((field) => {
-          const stored = comparable(field, latest[field]);
-          return (
-            stored !== comparable(field, base.saved[field]) &&
-            stored !== comparable(field, current[field]!)
-          );
-        });
+        fields.some(
+          (field) =>
+            latest[field] !== base.saved[field] &&
+            latest[field] !== current[field],
+        );
       if (!moved) return;
       const message = `snippet changed since the draft: ${snippet.id}`;
       if (base.retired) {
