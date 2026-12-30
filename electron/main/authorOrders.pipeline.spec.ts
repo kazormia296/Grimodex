@@ -95,12 +95,10 @@ it("実 Native の作者前後関係一覧で壊れた行を指定時だけ省�
     }
 
     await expect(run("narrative_author_order_list", { projectId })).rejects.toThrow();
-    const result = JSON.parse(
-      (await run("narrative_author_order_list", {
-        projectId,
-        skipBrokenRows: true,
-      })) as string,
-    );
+    const result = (await run("narrative_author_order_list", {
+      projectId,
+      skipBrokenRows: true,
+    })) as { skippedBroken: number; orders: { before: { sceneId: string } }[] };
     expect(result).toMatchObject({ skippedBroken: 1, orders: [{ before: { sceneId: "a1" } }] });
     expect(result.orders).toHaveLength(1);
   } finally {
