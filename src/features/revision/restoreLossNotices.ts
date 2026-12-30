@@ -25,6 +25,7 @@ export const KNOWN_RESTORE_LOSS_KINDS = [
   "snippet_source_message",
   "analysis_run_links",
   "analysis_annotations",
+  "plot_thread_plans",
   "scene_scope_bindings_reset",
 ] as const;
 
