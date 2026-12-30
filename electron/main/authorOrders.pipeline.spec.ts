@@ -1,5 +1,4 @@
 import { mkdtempSync, rmSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +8,7 @@ import {
   NAPI_COMMANDS,
   type NapiBackendLike,
 } from "../shared/ipcContract.js";
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 
 vi.mock("@grimodex/scan-contract", () =>
   vi.importActual("../../packages/scan-contract/src/index.ts"),
@@ -85,21 +85,28 @@ it("実 Native の作者前後関係一覧で壊れた行を指定時だけ省�
     await create("first", 0, 1);
     await create("second", 1, 0);
 
-    const db = new DatabaseSync(join(workspace, "grimodex.db"));
+    const db = await openSqliteInChildProcess(join(workspace, "grimodex.db"));
     try {
-      db.prepare(
-        "UPDATE narrative_author_orders SET row_version='broken' WHERE before_id='a0'",
-      ).run();
+      await db
+        .prepare(
+          "UPDATE narrative_author_orders SET row_version='broken' WHERE before_id='a0'",
+        )
+        .run();
     } finally {
-      db.close();
+      await db.close();
     }
 
-    await expect(run("narrative_author_order_list", { projectId })).rejects.toThrow();
+    await expect(
+      run("narrative_author_order_list", { projectId }),
+    ).rejects.toThrow();
     const result = (await run("narrative_author_order_list", {
       projectId,
       skipBrokenRows: true,
     })) as { skippedBroken: number; orders: { before: { sceneId: string } }[] };
-    expect(result).toMatchObject({ skippedBroken: 1, orders: [{ before: { sceneId: "a1" } }] });
+    expect(result).toMatchObject({
+      skippedBroken: 1,
+      orders: [{ before: { sceneId: "a1" } }],
+    });
     expect(result.orders).toHaveLength(1);
   } finally {
     await backend.shutdownWorkspaceLifecycle!();
