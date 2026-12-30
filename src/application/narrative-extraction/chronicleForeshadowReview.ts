@@ -98,10 +98,12 @@ async function readReviewPlan({
     excluded.set(id, (excluded.get(id) ?? true) && hidden);
   }
   // 仕掛けが一つもない行は、公開を確認できた行に含めない。
-  const existingForeshadows = rows.map((row) => ({
-    ...readForeshadowReviewFields(row),
-    excludedFromAi: archived.has(row.id) || excluded.get(row.id),
-  }));
+  const existingForeshadows = rows
+    .filter((row) => !row.abandoned)
+    .map((row) => ({
+      ...readForeshadowReviewFields(row),
+      excludedFromAi: archived.has(row.id) || excluded.get(row.id),
+    }));
   const planDigest = await digestStableJson({
     activeSessionId,
     exclusions,
@@ -162,7 +164,9 @@ export async function reviewChronicleForeshadows(
     route.apiVariant ?? settings?.modelApiVariant,
   ).maxOutputTokens;
   const caps = capLimitsFor(capsMaxOutputTokens);
-  return runForeshadowReviewExtractionCore(
+  // 監査の終了待ちで状態が戻っても、実際に止めた時点の理由を返す。
+  let stopped: "changed" | "blocked" | undefined;
+  const result = await runForeshadowReviewExtractionCore(
     {
       planDigest: plan.planDigest,
       existingForeshadows: plan.existingForeshadows,
@@ -197,9 +201,14 @@ export async function reviewChronicleForeshadows(
               projectId,
               pathId: role,
               ipcDispatchGuard: {
-                allow: () =>
-                  current() && plan.chatIsCurrent() && !blockNarrativeAiTask(),
-                cancellationReason: "send-authority-lost",
+                allow: () => {
+                  if (!current() || !plan.chatIsCurrent()) stopped = "changed";
+                  else if (blockNarrativeAiTask()) stopped = "blocked";
+                  return !stopped;
+                },
+                get cancellationReason() {
+                  return stopped ?? "send-authority-lost";
+                },
               },
             },
             undefined,
@@ -211,8 +220,10 @@ export async function reviewChronicleForeshadows(
             route.endpointId,
             caps.kind === "decided" ? caps.outputCap : undefined,
           );
-          if (!isCurrentWorkspaceIdentity(workspace))
+          if (!isCurrentWorkspaceIdentity(workspace)) {
+            stopped = "changed";
             return { ok: false, kind: "failed" };
+          }
           void recordAiUsage({
             projectId,
             surface: "foreshadow",
@@ -223,9 +234,11 @@ export async function reviewChronicleForeshadows(
           });
           return { ok: true, body: response.text };
         } catch {
-          return { ok: false, kind: "failed" };
+          return { ok: false, kind: stopped ? "refused" : "failed" };
         }
       },
     },
   );
+  if (stopped) return { ok: false, reason: stopped };
+  return result;
 }

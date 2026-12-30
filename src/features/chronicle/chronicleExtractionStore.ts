@@ -1,3 +1,4 @@
+import type { ForeshadowReviewResult } from "@/application/narrative-extraction/aiTasks/foreshadowReviewExtractionCore";
 import type { MutationAuthority } from "@/features/concurrency/mutationAuthority";
 import type {
   ChronicleExistingMatch,
@@ -405,6 +406,11 @@ const EMPTY_TASK_COUNTS: NarrativeExtractionTaskCounts = {
 interface ChronicleExtractionState {
   /** Active review projection for the current dialog scope (DB mirror). */
   projection: ChronicleExtractionReviewProjection | null;
+  foreshadowReview: ForeshadowReviewResult | null;
+  receiveForeshadowReview: (
+    identity: ChronicleReviewProjectionIdentity,
+    review: ForeshadowReviewResult,
+  ) => void;
   /** Durable Task recovery is independent from an older review projection. */
   recovery: ChronicleExtractionRecoveryState;
   selectedProposalId: string | null;
@@ -549,6 +555,12 @@ export const useChronicleExtractionStore = create<ChronicleExtractionState>(
     bulkJudgementReads: 0,
     applyMutationInFlight: false,
 
+    foreshadowReview: null,
+    receiveForeshadowReview: (identity, review) => {
+      if (sameProjectionIdentity(get().projection, identity))
+        set({ foreshadowReview: review });
+    },
+
     setProjection: (projection) => {
       const selected =
         projection.proposals.find(
@@ -560,6 +572,9 @@ export const useChronicleExtractionStore = create<ChronicleExtractionState>(
       // previous one must not be applied over it.
       set({
         projection,
+        foreshadowReview: sameProjectionIdentity(get().projection, projection)
+          ? get().foreshadowReview
+          : null,
         selectedProposalId: selected,
         reviewGeneration: get().reviewGeneration + 1,
         reviewNeedsReload: false,
@@ -570,6 +585,7 @@ export const useChronicleExtractionStore = create<ChronicleExtractionState>(
     clearProjection: () => {
       set({
         projection: null,
+        foreshadowReview: null,
         selectedProposalId: null,
         reviewGeneration: get().reviewGeneration + 1,
         bulkJudgementEpoch: get().bulkJudgementEpoch + 1,
@@ -595,6 +611,7 @@ export const useChronicleExtractionStore = create<ChronicleExtractionState>(
           ...(projectionMismatch
             ? {
                 projection: null,
+                foreshadowReview: null,
                 selectedProposalId: null,
                 reviewGeneration: get().reviewGeneration + 1,
                 bulkJudgementEpoch: get().bulkJudgementEpoch + 1,
@@ -972,6 +989,7 @@ export function emptyTaskCounts(): NarrativeExtractionTaskCounts {
 export function resetChronicleExtractionStoreForTests(): void {
   useChronicleExtractionStore.setState({
     projection: null,
+    foreshadowReview: null,
     recovery: EMPTY_RECOVERY_STATE,
     selectedProposalId: null,
     reviewMutationCount: 0,

@@ -389,6 +389,53 @@ describe("Chronicle product cold-start Task recovery", () => {
     },
   );
 
+  it.each([true, false])(
+    "同時再開の後続の受取口にも一度の見直し結果を返す（先着の受取口: %s）",
+    async (withFirst) => {
+      const item = candidate({
+        executionMode: "ai",
+        specJson: { ...candidate().specJson, executionMode: "ai" },
+      });
+      listCandidatesMock.mockResolvedValue([item]);
+      coordinatorMock.mockResolvedValue({
+        ...terminalCoordinatorResult(),
+        snapshot: {
+          documents: [
+            { origin: { kind: "project-node", nodeId: "scene-resume" } },
+          ],
+        },
+      });
+      const result = { ok: false, reason: "blocked" };
+      review.mockResolvedValue(result);
+      const request = { ...SCOPE, candidate: item, authority: authority() };
+      const first = vi.fn();
+      const second = vi.fn();
+      const store = useChronicleExtractionStore;
+      store.getState().setRecoveryCandidates(SCOPE, [item]);
+      const resumed = resumeChronicleExtraction(
+        request,
+        withFirst ? first : undefined,
+      );
+      if (!withFirst) {
+        // 完了通知を受けてから、先着の Promise が戻る前に合流する。
+        await new Promise<void>((resolve) => {
+          const unsubscribe = store.subscribe(({ recovery }) => {
+            if (recovery.resumingRunId !== null) return;
+            unsubscribe();
+            resolve();
+          });
+        });
+      }
+      await Promise.all([resumed, resumeChronicleExtraction(request, second)]);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await vi.dynamicImportSettled();
+      expect(coordinatorMock).toHaveBeenCalledOnce();
+      expect(second).toHaveBeenCalledExactlyOnceWith(item.runId, result);
+      expect(first).toHaveBeenCalledTimes(withFirst ? 1 : 0);
+      expect(review).toHaveBeenCalledOnce();
+    },
+  );
+
   it("同じrunning Runの同時resumeをworkspace/project/run単位でsingle-flight化する", async () => {
     const resumableCandidate = candidate();
     useChronicleExtractionStore

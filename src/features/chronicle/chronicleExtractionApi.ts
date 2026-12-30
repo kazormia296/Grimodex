@@ -141,7 +141,12 @@ interface SnapshotArtifactPayload {
 }
 
 const proposalSetIdByRunId = new Map<string, string>();
-const resumeInFlight = new Map<string, Promise<{ runId: string }>>();
+type ReviewReceiver = (runId: string, review: ForeshadowReviewResult) => void;
+type ReviewReceivers = Map<ReviewReceiver, MutationAuthority>;
+const resumeInFlight = new Map<
+  string,
+  { pending: Promise<{ runId: string }>; receivers: ReviewReceivers }
+>();
 const discardInFlight = new Map<string, Promise<{ runId: string }>>();
 
 function artifactCacheScope(input: {
@@ -730,25 +735,29 @@ async function projectChronicleCoordinatorResult(
   return confirmed;
 }
 
-type ReviewReceiver = (runId: string, review: ForeshadowReviewResult) => void;
-const pendingReviews = new Set<string>();
+const pendingReviews = new Map<string, ReviewReceivers>();
 
 // 欄と帯が結果を受け取れるまでは、製品の抽出からは予約しない。
 function scheduleForeshadowReview(
   request: ChronicleExtractionRequest,
   { runId, snapshot }: ChronicleExtractionResult,
-  receive?: ReviewReceiver,
+  receivers: ReviewReceivers,
 ): void {
-  if (!receive || !snapshot.documents.length) return;
-  const { authority } = request;
-  const key = JSON.stringify([
-    authority.workspacePath,
-    authority.workspaceOpenRevision,
-    request.projectId,
+  if (!receivers.size || !snapshot.documents.length) return;
+  const { authority, projectId } = request;
+  const identity = {
+    workspacePath: authority.workspacePath,
+    openRevision: authority.workspaceOpenRevision,
+    projectId,
     runId,
-  ]);
-  if (pendingReviews.has(key)) return;
-  pendingReviews.add(key);
+  };
+  const key = JSON.stringify(identity);
+  const existing = pendingReviews.get(key);
+  if (existing) {
+    for (const [receive, owner] of receivers) existing.set(receive, owner);
+    return;
+  }
+  pendingReviews.set(key, receivers);
   // 抽出を待つ画面の後処理を先に済ませる。見直しは年表の投影を操作しない。
   setTimeout(async () => {
     try {
@@ -756,7 +765,16 @@ function scheduleForeshadowReview(
       const { reviewChronicleForeshadows } =
         await import("@/application/narrative-extraction/chronicleForeshadowReview");
       const review = await reviewChronicleForeshadows(request, snapshot);
-      if (isCurrentMutationAuthority(authority)) await receive(runId, review);
+      if (!isCurrentMutationAuthority(authority)) return;
+      useChronicleExtractionStore
+        .getState()
+        .receiveForeshadowReview(identity, review);
+      // 一つの受取口が失敗・停滞しても、他の受取口と予約の解放を待たせない。
+      void Promise.allSettled(
+        Array.from(receivers, async ([receive, owner]) => {
+          if (isCurrentMutationAuthority(owner)) await receive(runId, review);
+        }),
+      );
     } catch {
       // 見直しや結果の受け取りに失敗しても、保存済みの年表は成功のままにする。
     } finally {
@@ -796,8 +814,12 @@ export async function startChronicleExtraction(
     result,
     capturedRequest,
   );
-  if (completed && capturedRequest.useAi !== false)
-    scheduleForeshadowReview(coordinatorRequest, result, receive);
+  if (completed && capturedRequest.useAi !== false && receive)
+    scheduleForeshadowReview(
+      coordinatorRequest,
+      result,
+      new Map([[receive, capturedRequest.authority]]),
+    );
   return { runId: result.runId };
 }
 
@@ -1252,11 +1274,14 @@ export async function resumeChronicleExtraction(
     captured.candidate.runId,
   ].join("\u0000");
   const existing = resumeInFlight.get(inFlightKey);
-  if (existing) return existing;
+  const receivers: ReviewReceivers = existing?.receivers ?? new Map();
+  if (receive) receivers.set(receive, captured.authority);
+  if (existing) return existing.pending;
 
   useChronicleExtractionStore
     .getState()
     .beginCandidateResume(captured.candidate.runId);
+  let scheduleReview: (() => void) | undefined;
   const pending = (async () => {
     try {
       const currentExistingEvents = await revalidateChronicleResumeCandidate(
@@ -1296,7 +1321,8 @@ export async function resumeChronicleExtraction(
         .getState()
         .completeCandidateResume(captured.candidate.runId);
       if (completed && captured.candidate.executionMode === "ai")
-        scheduleForeshadowReview(coordinatorRequest, result, receive);
+        scheduleReview = () =>
+          scheduleForeshadowReview(coordinatorRequest, result, receivers);
       return { runId: result.runId };
     } catch (error) {
       const errorCode = errorCodeFrom(error, "NEX_CHRONICLE_RESUME_FAILED");
@@ -1334,11 +1360,14 @@ export async function resumeChronicleExtraction(
       throw error;
     }
   })();
-  resumeInFlight.set(inFlightKey, pending);
+  resumeInFlight.set(inFlightKey, { pending, receivers });
   try {
-    return await pending;
+    const run = await pending;
+    // 完了通知からの合流も含め、受付を閉じる直前に受取口を確定する。
+    scheduleReview?.();
+    return run;
   } finally {
-    if (resumeInFlight.get(inFlightKey) === pending) {
+    if (resumeInFlight.get(inFlightKey)?.pending === pending) {
       resumeInFlight.delete(inFlightKey);
     }
   }
