@@ -69,3 +69,8 @@ export function readChronicleTemporalInputs(
     projectId,
   });
 }
+
+/** 出来事と場面の結び 1 件（読み取りの形）。 */
+export type SceneEventLink = NonNullable<
+  ChronicleTemporalInputsV1["events"][number]["linkedSceneLinks"]
+>[number];

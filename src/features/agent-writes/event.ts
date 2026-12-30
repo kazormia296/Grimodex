@@ -1,6 +1,6 @@
 import i18next from "i18next";
 import { invoke } from "@/lib/tauri";
-import type { ChronicleTemporalInputsV1 } from "@/lib/chronicleTemporalInputs";
+import type { SceneEventLink } from "@/lib/chronicleTemporalInputs";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { AiPolicyWriteBlockedError } from "@/features/ai-policy/writeBlockedError";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
@@ -800,9 +800,7 @@ export function uiLinkSceneEvent(
   });
 }
 
-export type SceneEventLink = NonNullable<
-  ChronicleTemporalInputsV1["events"][number]["linkedSceneLinks"]
->[number];
+export type { SceneEventLink };
 
 export async function uiSetSceneEventKind(
   sceneId: string,
