@@ -921,6 +921,15 @@ export interface IdentityCorrectionRuleReapplyResult {
   };
 }
 
+interface DetachedApprovalRef {
+  runId: string;
+  runVersion: number;
+  interactionId: string;
+  interactionVersion: number;
+  executionId: string;
+  toolCallId: string;
+}
+
 export interface NapiBackendLike {
   // Main-only AgentRun storage (DR-A3-19). These methods return JSON strings.
   agentRunStart?(payload: unknown): Promise<string>;
@@ -942,6 +951,31 @@ export interface NapiBackendLike {
   agentRunOpenApproval?(payload: unknown): Promise<string>;
   agentRunDecideApproval?(payload: unknown): Promise<string>;
   agentRunInvalidateApproval?(payload: unknown): Promise<string>;
+  agentRunOpenDetachedApproval?(payload: {
+    runId: string;
+    expectedVersion: number;
+    interactionId: string;
+    executionId: string;
+    toolCallId: string;
+    toolName: string;
+    argsDigest: string;
+    request: string;
+    targetBasis?: ReadonlyArray<
+      { sourceKind: string; sourceId: string } & (
+        | { version: string }
+        | { contentHash: string }
+      )
+    > | null;
+  }): Promise<string>;
+  agentRunDecideDetachedApproval?(
+    payload: DetachedApprovalRef & { decision: "approved" | "rejected" },
+  ): Promise<string>;
+  agentRunInvalidateDetachedApproval?(
+    payload: DetachedApprovalRef,
+  ): Promise<string>;
+  agentRunExpireDetachedApproval?(
+    payload: DetachedApprovalRef,
+  ): Promise<string>;
   agentRunGetPendingApproval?(payload: unknown): Promise<string>;
   agentRunRecover?(payload: unknown): Promise<string>;
   agentRunRecoverFinalizing?(payload: unknown): Promise<string>;
