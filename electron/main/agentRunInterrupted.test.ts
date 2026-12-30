@@ -1,4 +1,5 @@
-import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, assert, expect, it, onTestFinished, vi } from "vitest";
+import { isAgentRunResumeResponse } from "../shared/agentRunResumeWire.js";
 import { deferred } from "../test-fixtures/deferred.js";
 import {
   buildAgentRunResponseCheckpoint,
@@ -1126,6 +1127,31 @@ it("Mastra の部分保存は再開の候補にせず、破棄で本文を追加
     value("found", { resumable: false, resumeKind: null }),
   );
   await expect(f.invoke(contentCommand, target)).resolves.toEqual(discardOnly);
+});
+
+it("Mastra の承認回収の応答は waiting_approval でも running でも検証を通る", async () => {
+  const f = fixture({
+    ...mastra,
+    status: "waiting_approval",
+    interruptReason: null,
+    pending: { kind: "approval", interactionId: "pending", version: 1 },
+  });
+  const result = await f.invoke();
+  assert(result?.ok);
+  expect(result.value).toMatchObject({
+    status: "found",
+    originRoute: "mastra",
+    runStatus: "waiting_approval",
+    phase: "waiting_for_recovery",
+    waitingFor: "approval",
+  });
+  assert(isAgentRunResumeResponse(statusCommand, result.value));
+  expect(
+    isAgentRunResumeResponse(statusCommand, {
+      ...result.value,
+      runStatus: "running",
+    }),
+  ).toBe(true);
 });
 
 it.each([

@@ -1,5 +1,6 @@
 import i18next from "i18next";
 import { invoke } from "@/lib/tauri";
+import type { ChronicleTemporalInputsV1 } from "@/lib/chronicleTemporalInputs";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { AiPolicyWriteBlockedError } from "@/features/ai-policy/writeBlockedError";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
@@ -213,7 +214,9 @@ async function trackedEventWrite(
     commandKind === "agent_event_create" || commandKind === "agent_event_delete"
       ? createOwnerStickyMemory(projectId)
       : undefined;
-  const requiresRequestId = commandKind !== null;
+  // 種類変更は人専用で、通常のリンクのような AI 用と手動用の命令の対を持たない。
+  const isSetSceneKind = command === "agent_scene_event_set_kind";
+  const requiresRequestId = commandKind !== null || isSetSceneKind;
   const suppliedRequestId =
     opts?.requestId ??
     (typeof payload.requestId === "string" &&
@@ -255,7 +258,12 @@ async function trackedEventWrite(
             ? { mainOwnedProvenanceId: opts.mainOwnedProvenanceId }
             : {}),
         })
-      : createCanonicalWriteContext(authorityOrigin, undefined, requestId)
+      : createCanonicalWriteContext(
+          authorityOrigin,
+          undefined,
+          requestId,
+          isSetSceneKind ? { caller: "manual-wrapper" } : undefined,
+        )
     : null;
   if (commandKind === "agent_event_delete" && writeHistorySink()) {
     const eventId = payload.eventId as string;
@@ -790,6 +798,23 @@ export function uiLinkSceneEvent(
     ...UI_WRITE_OPTS,
     requestId: crypto.randomUUID(),
   });
+}
+
+export type SceneEventLink = NonNullable<
+  ChronicleTemporalInputsV1["events"][number]["linkedSceneLinks"]
+>[number];
+
+export async function uiSetSceneEventKind(
+  sceneId: string,
+  eventId: string,
+  kind: SceneEventLink["kind"],
+): Promise<void> {
+  await trackedEventWrite(
+    "agent_scene_event_set_kind",
+    { requestId: crypto.randomUUID(), sceneId, eventId, kind },
+    "chronicle.agentHistoryUpdate",
+    UI_WRITE_OPTS,
+  );
 }
 
 export function uiUnlinkSceneEvent(

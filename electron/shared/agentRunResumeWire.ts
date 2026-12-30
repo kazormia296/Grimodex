@@ -347,7 +347,8 @@ function isStatusResult(value: Record<string, unknown>): boolean {
     isAgentRunReadVersion(value.version) &&
     isAgentRunReadWord(INTERRUPTED_RUN_STATUSES, value.runStatus) &&
     (value.originRoute === undefined ||
-      (value.runStatus === "interrupted" &&
+      ((value.runStatus === "interrupted" ||
+        (recovery && value.waitingFor === "approval")) &&
         !resumable &&
         value.contentAvailable === false)) &&
     isAgentRunReadWord(INTERRUPTED_PHASES, value.phase) &&

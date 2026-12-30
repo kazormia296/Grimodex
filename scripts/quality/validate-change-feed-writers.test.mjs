@@ -147,6 +147,45 @@ describe("validate-change-feed-writers", () => {
     );
   });
 
+  it("verifies the manual-only scene link kind writer on both routes with its own runtime evidence", () => {
+    const { operations } = JSON.parse(
+      readFileSync(
+        path.join(REPO_ROOT, "policies/narrative/change-feed-writers.json"),
+        "utf8",
+      ),
+    );
+    const op = operations.find(({ id }) => id === "agent.event.scene-kind-set");
+    assert.equal(op?.authorityRoute, "human-direct");
+    assert.deepEqual(
+      op.authorityVariants.map(({ authorityRoute, allowedCallers }) => [
+        authorityRoute,
+        allowedCallers,
+      ]),
+      [["human-direct", undefined]],
+    );
+    assert.deepEqual(op.writerIds, ["chronicle.event"]);
+    assert.equal(op.feedPolicy, "required");
+    assert.equal(op.coverageStatus, "verified");
+    assert.equal(op.runtimeEvidence?.evidenceId, "scene-kind-set-regressions");
+    for (const id of [
+      "agent.event.scene-link",
+      "agent.event.scene-link-batch",
+    ]) {
+      const link = operations.find((operation) => operation.id === id);
+      assert.equal(link?.coverageStatus, "verified", id);
+      assert.equal(link.runtimeEvidence, undefined, id);
+    }
+    for (const inventory of [op.routes, KNOWN_CHANGE_FEED_ROUTES]) {
+      assert.deepEqual(
+        inventory
+          .filter(({ name }) => name === "agent_scene_event_set_kind")
+          .map(({ surface }) => surface)
+          .sort(),
+        ["electron-ipc", "napi"],
+      );
+    }
+  });
+
   it("pins the unreadable D4 discard route in the policy and route validator", () => {
     const manifest = JSON.parse(
       readFileSync(

@@ -13,6 +13,8 @@ const names = [
   "readChronicleTemporalInputs",
   "read_chronicle_temporal_inputs",
   "ChronicleTemporalInputsV1",
+  "linkedSceneLinks",
+  "linked_scene_links",
 ];
 const source = (file: string) => readFileSync(path.join(root, file), "utf8");
 const containsName = (text: string) =>
@@ -53,6 +55,7 @@ it("年表の入力を読む名前は作者の画面の経路と試験だけに�
     "src-tauri/crates/grimodex-db/src/narrative_extraction/scene_scope.rs",
     "src-tauri/crates/grimodex-db/src/narrative_extraction/mod.rs",
     "src-tauri/crates/grimodex-db/src/chronicle_read.rs",
+    "src/lib/browser-mock.ts",
     "src/lib/chronicleTemporalInputs.ts",
     "src/lib/chronicleTemporalInputs.test.ts",
     "src/lib/tauri.ts",

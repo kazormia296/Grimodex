@@ -1172,6 +1172,68 @@ fn tree_order_redo_records_and_checks_the_persisted_key() -> anyhow::Result<()> 
 }
 
 #[test]
+fn ai_tree_plan_undo_rejects_a_parent_child_cycle_before_redo() -> anyhow::Result<()> {
+    let db = fixture();
+    run_sql(
+        &db,
+        "UPDATE tree_nodes SET parent_id = 'root' WHERE id = 'created-parent'",
+    );
+    seed_ai_tree_authority(&db, "created-parent");
+    seed_ai_tree_authority(&db, "root");
+
+    let mut lift_parent = ai_tree_payload("lift-parent");
+    lift_parent.creates.clear();
+    lift_parent.updates = vec![AiTreePlanUpdateInput {
+        id: "created-parent".into(),
+        base_version: 0,
+        placement: Some(AiTreePlanPlacementInput {
+            parent_id: None,
+            sort_order: "a1".into(),
+        }),
+        title: None,
+    }];
+    lift_parent.ops = Some(vec![json!({
+        "op": "move", "nodeId": "created-parent", "newParentRef": null,
+    })]);
+    let receipt = apply_ai_tree_plan(&db, lift_parent)?;
+    let mut move_root = ai_tree_payload("move-root-under-parent");
+    move_root.creates.clear();
+    move_root.updates = vec![AiTreePlanUpdateInput {
+        id: "root".into(),
+        base_version: 0,
+        placement: Some(AiTreePlanPlacementInput {
+            parent_id: Some("created-parent".into()),
+            sort_order: "a0".into(),
+        }),
+        title: None,
+    }];
+    move_root.ops = Some(vec![json!({
+        "op": "move", "nodeId": "root", "newParentRef": "created-parent", "pos": {},
+    })]);
+    apply_ai_tree_plan(&db, move_root)?;
+
+    let before = rows(
+        &db,
+        "SELECT id, parent_id FROM tree_nodes WHERE id IN ('created-parent', 'root') ORDER BY id",
+    );
+    assert_eq!(before[0]["parent_id"], Value::Null);
+    assert_eq!(before[1]["parent_id"], "created-parent");
+
+    let error = undo_ai_tree_plan(&db, undo_payload(&receipt, "undo-lift-parent"))
+        .expect_err("restoring the old parent would create a cycle")
+        .to_string();
+    assert!(error.contains("would create a cycle"), "{error}");
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT id, parent_id FROM tree_nodes WHERE id IN ('created-parent', 'root') ORDER BY id",
+        ),
+        before,
+    );
+    Ok(())
+}
+
+#[test]
 fn ai_tree_plan_redo_preserves_nodes_added_after_undo() {
     let db = fixture();
     let mut plan = scaffold("forward", "ai-folder", "root", "folder");

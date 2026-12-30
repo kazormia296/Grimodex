@@ -584,14 +584,13 @@ export function createChatTurnStoreActions(
       }
       const tools =
         agentModeForThisSend && useAgentPath ? turnAgentToolsSnapshot : [];
-
-      const unsafeFallback = handlers?.hasUnsafeFallback(
-        tools,
-        turnRoute?.provider,
-      );
-      const fallbackRefusalText = i18next.t(
-        "agentRunInterrupt.rewriteUnavailable",
-      );
+      const fallbackRefusal =
+        options?._mastraOnly &&
+        handlers?.hasUnsafeFallback(tools, turnRoute?.provider)
+          ? new Error(i18next.t("agentRunInterrupt.rewriteUnavailable"))
+          : null;
+      const notifyRefusal = () =>
+        toast.error(i18next.t("agentRunInterrupt.rewriteRefused"));
       const admission = {
         turnId: sendTurnId,
         provider: turnRoute?.provider,
@@ -636,10 +635,11 @@ export function createChatTurnStoreActions(
           mastraTurnAdmitted = false;
         },
       };
-      const mastraAttempted = Boolean(mastraTurnAttempt);
-      if (options?._mastraOnly && !mastraAttempted && unsafeFallback)
-        return failBeforeTransport(new Error(fallbackRefusalText));
-      mastraTurnAdmitted = mastraAttempted;
+      if (fallbackRefusal && !mastraTurnAttempt) {
+        if (!shouldAbortTurn()) notifyRefusal();
+        return failBeforeTransport(fallbackRefusal);
+      }
+      mastraTurnAdmitted = Boolean(mastraTurnAttempt);
       const agentRun = createTurnAgentRun({
         agentPath: useAgentPath && !publicWebSearchPath,
         operationId: sendTurnId,
@@ -1071,8 +1071,7 @@ export function createChatTurnStoreActions(
               completion = mastraResult;
               agentLoopResult = mastraResult.result;
             } else {
-              if (options?._mastraOnly && unsafeFallback)
-                throw new Error(fallbackRefusalText);
+              if (fallbackRefusal) throw fallbackRefusal;
               mastraTurnAdmitted = false;
               const runWithUiLimit = withUiOperationLimit(guardedExecuteTool);
               agentLoopResult = await runAgentLoop({
@@ -1355,7 +1354,8 @@ export function createChatTurnStoreActions(
             agentRun,
           );
           if (isNotifiedCodexReadError(e)) return;
-          if (kind === "context") toast.error(msg);
+          if (fallbackRefusal && e === fallbackRefusal) notifyRefusal();
+          else if (kind === "context") toast.error(msg);
           else if (kind === "auth") {
             toast.error(i18next.t("chat.invalidApiKey"));
           } else if (kind === "network") {

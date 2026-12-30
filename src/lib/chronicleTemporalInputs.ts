@@ -37,6 +37,10 @@ export type ChronicleTemporalInputsV1 = {
     endGranularity: string;
     precision: string;
     linkedSceneIds: string[];
+    linkedSceneLinks?: {
+      sceneId: string;
+      kind: "draw" | "touch" | "unclassified";
+    }[];
     version: number;
     createdAt: string;
     updatedAt: string;

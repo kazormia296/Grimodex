@@ -1,0 +1,50 @@
+name: Graph registered real-worker tests (nightly)
+
+# Graph の登録時の写しを使う実 worker 試験 4 本（registered_reads_real_worker_*）。
+# test-seam 付きの worker と lib test を作るため、merge の検査には入れず、夜間だけ
+# Linux で 1 回ずつ直列に走らせる。試験の中身と閾値は変えない。
+# 判断の記録: docs/plans/nir1-lane-decisions/cqavail-decisions.md（DR-CQA-10 の結論）。
+
+on:
+  schedule:
+    - cron: "37 18 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nir1-registered-real-worker
+  cancel-in-progress: false
+
+jobs:
+  registered-real-worker:
+    name: Graph registered real-worker tests (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: 1.100.0
+
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        with:
+          workspaces: src-tauri
+          key: nir1-registered-real-worker
+
+      - name: Build the test-seam worker
+        run: >-
+          cargo build --locked --release --manifest-path src-tauri/Cargo.toml
+          -p grimodex-db --features nir1-c-query-test-seam --bin nir1-c-query-worker
+
+      - name: Run the four registered real-worker tests once each, serially
+        env:
+          NIR1_C_QUERY_WORKER_BIN: ${{ github.workspace }}/src-tauri/target/release/nir1-c-query-worker
+        run: >-
+          cargo test --locked --release --manifest-path src-tauri/Cargo.toml
+          -p grimodex-db --features nir1-c-query-test-seam --lib
+          registered_reads_real_worker -- --ignored --nocapture --test-threads=1

@@ -67,7 +67,10 @@ afterAll(async () => {
   for (const root of roots) rmSync(root, { recursive: true, force: true });
 });
 
-async function startMain({ loseWriterReply = false } = {}) {
+async function startMain({
+  loseWriterReply = false,
+  proposedText = "試験本文",
+}: { loseWriterReply?: boolean; proposedText?: string } = {}) {
   vi.resetModules();
   mocks.handlers.clear();
   const appRoot = mkdtempSync(path.join(os.tmpdir(), "grimodex-prose-auth-"));
@@ -97,7 +100,7 @@ async function startMain({ loseWriterReply = false } = {}) {
                 name: "propose_scene_body",
                 input: {
                   sceneId: scene.id,
-                  text: "試験本文",
+                  text: proposedText,
                   mode: "append",
                 },
               },
@@ -158,6 +161,7 @@ async function startMain({ loseWriterReply = false } = {}) {
     readRows,
     appData,
     propose,
+    proposedText,
     async close() {
       expect(
         JSON.parse(await backend.shutdownWorkspaceLifecycle()).status,
@@ -220,7 +224,7 @@ async function prepareProposal(
     origin: "ai-apply",
     sessionId: "valid-session",
     sceneId: scene.id,
-    proposedContent: "試験本文",
+    proposedContent: rig.proposedText,
     mode: "append",
     sourceSurface: "in-app-agent",
     chatMessageId: "assistant-propose",
@@ -362,7 +366,10 @@ describe("prose body renderer authority through the real Native addon", () => {
   it.each(["ai-apply", "human"] as const)(
     "commits the scene body and acceptance together and refuses a second apply (%s)",
     async (origin) => {
-      const rig = await startMain();
+      const rig = await startMain({
+        proposedText: '日本語\n\\"'.repeat(10_000),
+      });
+      expect(rig.proposedText).toHaveLength(60_000);
       const { seeded, scene, readRows } = rig;
       const { base, grant } = await prepareProposal(
         rig,

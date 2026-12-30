@@ -40,7 +40,9 @@ import {
   uiRemoveEventRelation,
   uiSetEventParticipants,
   uiLinkSceneEvent,
+  uiSetSceneEventKind,
   uiUnlinkSceneEvent,
+  type SceneEventLink,
 } from "@/features/agent-writes/event";
 import {
   uiMutateChronicleBulk,
@@ -56,7 +58,10 @@ import type { SceneLinkMode } from "./SceneLinkField";
 import { directCauses, directEffects } from "./causalTraversal";
 import { findCausalityConflicts, causalIssueEventIds } from "./eventCausality";
 import { findTwoPlacesConflicts, twoPlacesEventIds } from "./twoPlaces";
-import { effectiveDays } from "./chronicleAxis";
+import {
+  effectiveDays,
+  undatedEventIds as getUndatedEventIds,
+} from "./chronicleAxis";
 import {
   buildChronicleWorldGeometry,
   projectChronicleWorldGeometry,
@@ -1135,6 +1140,11 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
       return out;
     });
   }, [renderEvents, entries, eff, scenedEventIds, participantsByEvent]);
+
+  const undatedEventIds = useMemo(
+    () => new Set(getUndatedEventIds(renderEvents)),
+    [renderEvents],
+  );
 
   const causalPairs = useMemo(
     () => causalConflictPairSet(causalConflicts),
@@ -2389,6 +2399,17 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     },
     [selected, projectId, t, chronicleCommandPorts],
   );
+  const handleSetSceneKind = useCallback(
+    async (sceneId: string, kind: SceneEventLink["kind"]) => {
+      if (!selected || !projectId || isSceneEventId(selected.id)) return;
+      try {
+        await uiSetSceneEventKind(sceneId, selected.id, kind);
+      } catch {
+        toast.error(t("chronicle.actionFailed", "操作に失敗しました"));
+      }
+    },
+    [selected, projectId, t],
+  );
   const handleUnlinkScene = useCallback(
     async (sceneId: string) => {
       if (!selected || !projectId || isSceneEventId(selected.id)) return;
@@ -2659,6 +2680,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
             trackElRef={trackElRef}
             layout={layout}
             eventsById={eventsById}
+            undatedEventIds={undatedEventIds}
             selectedEventId={selectedEventId}
             selectedIds={selectedIdSet}
             activeLaneKey={activeLaneKey}
@@ -2719,6 +2741,11 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
               isScene={selectedIsScene}
               linkedSceneCount={selectedSceneIds.length}
               linkedSceneIds={selectedSceneIds}
+              linkedSceneLinks={
+                temporal.inputs?.events.find((e) => e.eventId === selected.id)
+                  ?.linkedSceneLinks
+              }
+              onSetSceneKind={handleSetSceneKind}
               onLinkScene={handleLinkScene}
               onUnlinkScene={handleUnlinkScene}
               onOpenScene={

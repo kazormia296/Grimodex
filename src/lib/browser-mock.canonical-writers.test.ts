@@ -518,6 +518,10 @@ describe("Browser Mock canonical Tree and Codex writers", () => {
     ["agent_scene_event_link_batch", { sceneIds: ["scene"], eventId: "event" }],
     ["agent_scene_event_unlink", { sceneId: "scene", eventId: "event" }],
     [
+      "agent_scene_event_set_kind",
+      { sceneId: "scene", eventId: "event", kind: "draw" },
+    ],
+    [
       "agent_event_relation_add",
       { causeEventId: "cause", effectEventId: "effect" },
     ],
