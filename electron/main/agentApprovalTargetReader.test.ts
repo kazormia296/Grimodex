@@ -1812,6 +1812,7 @@ describe("createAgentApprovalTargetReader", () => {
     expect(result).toEqual({
       summary:
         '{"v":1,"tool":"apply_ai_tree_plan","count":1,"targets":[{"kind":"tree_node","id":"scene-1"}]}',
+      treeStateHash: expect.stringMatching(/^[0-9a-f]{64}$/),
       basis: [{ sourceKind: "tree_node", sourceId: "scene-1", version: "5" }],
       baseVersions: [{ id: "scene-1", version: 5 }],
       expected: null,
@@ -1827,14 +1828,34 @@ describe("createAgentApprovalTargetReader", () => {
       },
     });
     expect(query).toHaveBeenCalledTimes(2);
-    expect(query.mock.calls[0]?.[1]).toEqual(["p1", "scene-1"]);
+    expect(query.mock.calls[0]?.[1]).toEqual(["p1", "scene-1", "new-parent"]);
     expect(query.mock.calls[1]?.[1]).toEqual([
       "p1",
-      "new-parent",
       "sibling",
       "old-parent",
       "scene-other",
     ]);
+  });
+
+  it("同じ題の移動先を区別し、移動先の版だけの変化は照合に含めない", async () => {
+    const { sqlite, readDb } = makeDb();
+    insertNode(sqlite, "folder-1", "Folder");
+    insertNode(sqlite, "folder-2", "Folder");
+    const readTarget = createAgentApprovalTargetReader({ readDb });
+    const read = (newParentRef: string) =>
+      readTarget(
+        requestFor("p1", "apply_ai_tree_plan", {
+          ops: [{ op: "move", nodeId: "scene-1", newParentRef }],
+        }),
+      );
+    const before = await read("folder-1");
+    expect(before?.treeStateHash).toBeDefined();
+    const other = await read("folder-2");
+    expect(other?.treeStateHash).toBeDefined();
+    expect(other?.treeStateHash).not.toBe(before?.treeStateHash);
+    sqlite.exec("UPDATE tree_nodes SET version = 2 WHERE id = 'folder-1'");
+    expect(await read("folder-1")).toEqual(before);
+    expect(await read("scene-other")).toBeNull();
   });
 
   it("gives create-only plans display labels even when the lookup fails", async () => {

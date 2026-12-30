@@ -68,6 +68,8 @@ export type AgentApprovalReopenRequest = Pick<
 };
 
 export interface AgentApprovalTarget extends AgentApprovalObservation {
+  /** Main の再読専用。台帳の basis や Native の版には含めない。 */
+  readonly treeStateHash?: string;
   readonly summary: string;
   readonly expected: AgentApprovalExpected | null;
   readonly cardFacts?: AgentApprovalCardFacts;
@@ -254,6 +256,8 @@ function sameObservation(
     );
   return (
     sameBasis(observed.basis, target.basis) &&
+    (!("treeStateHash" in observed) ||
+      observed.treeStateHash === target.treeStateHash) &&
     canonicalVersions(observed.baseVersions) ===
       canonicalVersions(target.baseVersions) &&
     sameExpected(observed.expected, target.expected)

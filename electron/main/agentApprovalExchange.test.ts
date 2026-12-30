@@ -2177,6 +2177,70 @@ describe("agent approval exchange", () => {
     await expect(completion).resolves.toMatchObject({ kind: "approved" });
   });
 
+  it.each([
+    ["移動先の改名", "UPDATE tree_nodes SET title = 'Changed' WHERE id = 'to'"],
+    [
+      "移動先の移動",
+      "UPDATE tree_nodes SET parent_id = 'from' WHERE id = 'to'",
+    ],
+    [
+      "対象の改名",
+      "UPDATE tree_nodes SET title = 'Changed' WHERE id = 'scene'",
+    ],
+    ["対象の移動", "UPDATE tree_nodes SET parent_id = NULL WHERE id = 'scene'"],
+  ])("版が同じでも承認待ち中の%sで構成案を無効にする", async (_, change) => {
+    const sqlite = new DatabaseSync(":memory:");
+    onTestFinished(() => sqlite.close());
+    sqlite.exec(`
+      CREATE TABLE tree_nodes (id TEXT, project_id TEXT, version INTEGER, title TEXT, parent_id TEXT);
+      INSERT INTO tree_nodes VALUES
+        ('scene', 'project-1', 5, 'Scene', 'from'),
+        ('from', 'project-1', 1, 'From', NULL),
+        ('to', 'project-1', 1, 'To', NULL);
+    `);
+    const readTarget = createAgentApprovalTargetReader({
+      async readDb(sql, params) {
+        return {
+          rows: sqlite
+            .prepare(sql)
+            .all(...(params as never[]))
+            .map((row) => Object.values(row)),
+        };
+      },
+    });
+    const toolName = "apply_ai_tree_plan";
+    const input = {
+      kind: "reorganize",
+      ops: [{ op: "move", nodeId: "scene", newParentRef: "to" }],
+    };
+    const observed = await readTarget({
+      projectId: "project-1",
+      toolName,
+      modelInput: input,
+    });
+    expect(observed?.baseVersions).toEqual([{ id: "scene", version: 5 }]);
+    const f = makeFixture({
+      toolName,
+      input,
+      readTarget,
+      observed,
+      buildCard: buildAgentApprovalCard,
+    });
+    await f.appendToolCall();
+    const completion = f.exchange.request(f.request);
+    await f.pendingEntered;
+    sqlite.exec(change);
+    f.exchange.resolve({
+      interactionId: "interaction-1",
+      senderId: 11,
+      projectId: "project-1",
+      decision: "approved",
+    });
+    await expect(completion).resolves.toEqual({ kind: "superseded" });
+    expect(f.port.readInteraction("interaction-1")?.status).toBe("superseded");
+    expect(f.dependencies.prepareCapability).not.toHaveBeenCalled();
+  });
+
   it("supersedes changed input, disabled policy, or changed target basis", async () => {
     const changedDigest = vi
       .fn()

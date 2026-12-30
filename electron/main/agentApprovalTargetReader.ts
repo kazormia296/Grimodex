@@ -788,47 +788,59 @@ export function createAgentApprovalTargetReader({
             null,
             await readTreeCardFacts(readDb, projectId, ops),
           );
-        const ids = [
-          ...new Set(
-            ops.flatMap((op) =>
-              op.op === "move" || op.op === "rename"
-                ? [op.nodeId as string]
-                : [],
-            ),
-          ),
-        ].sort(compareCodeUnits);
+        const targetIds = new Set<string>();
+        const destinations: (string | null)[] = [];
+        for (const { op, nodeId, newParentRef } of ops) {
+          if (op !== "move" && op !== "rename") continue;
+          if (!isId(nodeId)) return null;
+          targetIds.add(nodeId);
+          if (op === "move") {
+            const ref = newParentRef ?? null;
+            if (ref !== null && !isId(ref)) return null;
+            destinations.push(ref);
+          }
+        }
         if (
-          ids.length === 0 ||
-          ids.length > MAX_TREE_NODES ||
-          ids.some((id) => !isId(id))
+          targetIds.size === 0 ||
+          targetIds.size > MAX_TREE_NODES ||
+          destinations.length > MAX_TREE_NODES
         )
           return null;
 
+        // 移動先も対象と同じ時点で読む。ルートと構成案の仮 ID に既存の行はない。
+        const ids = [...targetIds].sort(compareCodeUnits);
+        const readIds = new Set(ids);
+        for (const ref of destinations) {
+          if (ref !== null && !ref.startsWith("tmp:")) readIds.add(ref);
+        }
         const { rows } = await readDb(
-          `SELECT id, version, title, parent_id FROM tree_nodes WHERE project_id = ? AND id IN (${ids.map(() => "?").join(", ")})`,
-          [projectId, ...ids],
+          `SELECT id, version, title, parent_id FROM tree_nodes WHERE project_id = ? AND id IN (${[...readIds].map(() => "?").join(", ")})`,
+          [projectId, ...readIds],
           "all",
         );
-        if (rows.length !== ids.length) return null;
+        if (rows.length !== readIds.size) return null;
         const nodes = new Map<string, TreeNode>();
         const treeNodes = new Map<string, TreeNodeBefore>();
         for (const [id, version, title, parentId] of rows) {
           if (
             !isId(id) ||
-            !ids.includes(id) ||
-            !isVersion(version) ||
+            !readIds.has(id) ||
+            typeof title !== "string" ||
             !isNullableString(parentId) ||
-            nodes.has(id)
+            treeNodes.has(id)
           ) {
             return null;
           }
-          nodes.set(id, { id, version });
-          treeNodes.set(id, {
-            title: typeof title === "string" ? title : null,
-            parentId,
-          });
+          treeNodes.set(id, { title, parentId });
+          if (targetIds.has(id)) {
+            if (!isVersion(version)) return null;
+            nodes.set(id, { id, version });
+          }
         }
-        if (nodes.size !== ids.length) return null;
+        const treeStateHash = contentHash({
+          nodes: [...readIds].map((id) => [id, treeNodes.get(id)]),
+          destinations,
+        });
         const ordered = ids.map((id) => nodes.get(id)!);
         const versions = ordered.map(({ id, version }) => ({ id, version }));
         const basis: readonly AnalysisReadBasisEntryV1[] = ordered.map(
@@ -850,14 +862,17 @@ export function createAgentApprovalTargetReader({
                   ),
                 },
               ];
-        return target(
-          toolName,
-          ordered.map(({ id }) => ({ kind: "tree_node", id })),
-          boundedBasis,
-          versions,
-          null,
-          await readTreeCardFacts(readDb, projectId, ops, treeNodes),
-        );
+        return {
+          ...target(
+            toolName,
+            ordered.map(({ id }) => ({ kind: "tree_node", id })),
+            boundedBasis,
+            versions,
+            null,
+            await readTreeCardFacts(readDb, projectId, ops, treeNodes),
+          ),
+          treeStateHash,
+        };
       }
 
       return null;
