@@ -12,6 +12,7 @@ import { ATTRIBUTION_COLORS } from "./attributionColors";
 import type { ProjectAuthorshipReport } from "./projectAuthorship";
 import type { ProvenanceDisclosureReport, ResolvedPassage } from "./provenance";
 import type { ProvenanceAnalyticsReport } from "./provenanceAnalytics";
+import { buildProvenanceBreakdownWithoutSceneBeats } from "./provenance";
 
 const sampleReport: ProjectAuthorshipReport = {
   projectId: "p1",
@@ -173,6 +174,65 @@ const disclosureReport: ProvenanceDisclosureReport = {
 };
 
 describe("exportProvenanceDisclosureMarkdown", () => {
+  const sceneContent = JSON.stringify({
+    type: "doc",
+    content: [
+      { type: "paragraph", content: [{ type: "text", text: "body" }] },
+      {
+        type: "sceneBeat",
+        content: [{ type: "text", text: "beattext" }],
+      },
+    ],
+  });
+
+  it("excludes sceneBeat AI spans from the exported AI percentage", () => {
+    const passages: ResolvedPassage[] = [
+      { ...passageWithChapter, from: 1, to: 5, charCount: 4 },
+      {
+        ...passageWithChapter,
+        id: "beat-ai",
+        from: 7,
+        to: 15,
+        charCount: 8,
+      },
+    ];
+    const breakdown = buildProvenanceBreakdownWithoutSceneBeats(
+      passages,
+      new Map([["s1", sceneContent]]),
+    );
+    const out = exportProvenanceDisclosureMarkdown({
+      ...disclosureReport,
+      totals: { ...disclosureReport.totals, ai: 4, total: 10 },
+      breakdown,
+    });
+
+    expect(breakdown.inlineAi).toBe(4);
+    expect(out).toContain("| Slash | 4 | 100% |");
+    expect(out).not.toContain("200%");
+  });
+
+  it("returns 0% when AI spans exist only inside sceneBeat", () => {
+    const breakdown = buildProvenanceBreakdownWithoutSceneBeats(
+      [
+        {
+          ...passageWithChapter,
+          from: 7,
+          to: 15,
+          charCount: 8,
+        },
+      ],
+      new Map([["s1", sceneContent]]),
+    );
+    const out = exportProvenanceDisclosureMarkdown({
+      ...disclosureReport,
+      totals: { ...disclosureReport.totals, ai: 0, total: 10 },
+      breakdown,
+    });
+
+    expect(breakdown.inlineAi).toBe(0);
+    expect(out).toContain("| Slash | 0 | 0% |");
+  });
+
   it("includes 'Chapter / Scene' for chaptered passages", () => {
     const out = exportProvenanceDisclosureMarkdown(disclosureReport);
     expect(out).toContain("Slash in Prologue / Opening");

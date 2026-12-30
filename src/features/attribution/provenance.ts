@@ -17,6 +17,7 @@ import type {
 import { buildProjectAuthorshipReport } from "./projectAuthorship";
 import { getMessagePrompt } from "@/features/chat/chatApi";
 import type { LayerBreakdown } from "@/features/chat/contextBuilder";
+import { sceneBeatRanges } from "./sceneBeatRanges";
 
 export interface SpanRef {
   id: string;
@@ -476,27 +477,42 @@ function emptyBreakdown(): ProvenanceBreakdown {
   };
 }
 
-function addToBreakdown(
-  breakdown: ProvenanceBreakdown,
-  passage: ResolvedPassage,
-): void {
-  switch (passage.provenance.kind) {
-    case "chat":
-      breakdown.chat += passage.charCount;
-      break;
-    case "inline-ai":
-      breakdown.inlineAi += passage.charCount;
-      break;
-    case "beat":
-      breakdown.beat += passage.charCount;
-      break;
-    case "orphan-chat":
-      breakdown.orphanChat += passage.charCount;
-      break;
-    case "unknown":
-      breakdown.unknownAi += passage.charCount;
-      break;
+export function buildProvenanceBreakdownWithoutSceneBeats(
+  passages: ResolvedPassage[],
+  contentByScene: Map<string, string>,
+): ProvenanceBreakdown {
+  const breakdown = emptyBreakdown();
+  for (const passage of passages) {
+    const ranges = sceneBeatRanges(contentByScene.get(passage.nodeId) ?? "");
+    const beatChars = ranges.reduce(
+      (count, [from, to]) =>
+        count +
+        Math.max(0, Math.min(passage.to, to) - Math.max(passage.from, from)),
+      0,
+    );
+    const included = {
+      ...passage,
+      charCount: Math.max(0, passage.charCount - beatChars),
+    };
+    switch (included.provenance.kind) {
+      case "chat":
+        breakdown.chat += included.charCount;
+        break;
+      case "inline-ai":
+        breakdown.inlineAi += included.charCount;
+        break;
+      case "beat":
+        breakdown.beat += included.charCount;
+        break;
+      case "orphan-chat":
+        breakdown.orphanChat += included.charCount;
+        break;
+      case "unknown":
+        breakdown.unknownAi += included.charCount;
+        break;
+    }
   }
+  return breakdown;
 }
 
 function sceneIdsFromTotals(report: {
@@ -618,9 +634,8 @@ export async function buildProvenanceBreakdown(
   const includePrompts = options.includePrompts === true;
   const includeFullSystemPrompt =
     includePrompts && options.includeFullSystemPrompt === true;
-  // Prompts need the scene bodies too (for full output text), so load content
-  // whenever either excerpts or prompts are requested.
-  const needContent = includePassageExcerpts || includePrompts;
+  // Scene bodies are needed to exclude sceneBeat spans from the breakdown.
+  const needContent = sceneIds.length > 0;
 
   let contentByScene = new Map<string, string>();
   if (needContent && sceneIds.length > 0) {
@@ -654,8 +669,10 @@ export async function buildProvenanceBreakdown(
     );
   }
 
-  const breakdown = emptyBreakdown();
-  for (const passage of passages) addToBreakdown(breakdown, passage);
+  const breakdown = buildProvenanceBreakdownWithoutSceneBeats(
+    passages,
+    contentByScene,
+  );
 
   // Map AI content is disclosed as its own lane (never folded into the
   // body-text totals/breakdown above). Only attach when there is any.
