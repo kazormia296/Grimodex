@@ -91,7 +91,9 @@ export function checkSelectedRun(
   checking = true;
   return (async () => {
     const run =
-      typeof cached === "object" && !waitingForRecovery
+      typeof cached === "object" &&
+      !waitingForRecovery &&
+      !(cut && cached.status === "mastra_active")
         ? cached
         : await store.getState().refresh();
     if (!canProceed() || store.getState().selection?.key !== selection.key)

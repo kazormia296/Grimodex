@@ -577,12 +577,16 @@ it("Mastra の承認回収待ちなら自分の発言を削除せず、履歴を
   expect(useChatStore.getState().messages).toEqual([user, reply]);
 });
 
-it("Mastra が駆動中なら自分の発言を削除せず、履歴を確認できない旨を知らせる", async () => {
+function respondMastraActive() {
   mocks.invoke.mockImplementation(async (cmd) =>
     cmd === status
       ? { status: "mastra_active", runId: run.runId, version: run.version }
       : { state: "unrestricted" },
   );
+}
+
+it("Mastra が駆動中なら自分の発言を削除せず、履歴を確認できない旨を知らせる", async () => {
+  respondMastraActive();
   const { start } = await setup("自分の発言の削除", true, "mastra_active");
   start();
   await waitFor(() =>
@@ -593,6 +597,44 @@ it("Mastra が駆動中なら自分の発言を削除せず、履歴を確認で
   noAction();
   expect(useChatStore.getState().messages).toEqual([user, reply]);
 });
+
+it("Mastra の駆動終了後は状態を読み直して自分の発言を削除する", async () => {
+  respondMastraActive();
+  const { start } = await setup("自分の発言の削除", true, "mastra_active");
+  start();
+  await waitFor(() => expect(mocks.error).toHaveBeenCalledOnce());
+  noAction();
+
+  mocks.invoke.mockClear();
+  mocks.invoke.mockImplementation(async (cmd) =>
+    cmd === status ? { status: "none" } : { state: "unrestricted" },
+  );
+  start();
+  await waitFor(() =>
+    expect(mocks.deleteMessages).toHaveBeenCalledWith(["u", "a"], deleteScope),
+  );
+  expect(mocks.invoke).toHaveBeenCalledWith(status, expect.anything());
+  expect(closeCalls()).toEqual([]);
+  expect(mocks.error).toHaveBeenCalledOnce();
+});
+
+it.each(["行メニュー", "ArrowUp"] as const)(
+  "Mastra が駆動中なら%sでの編集を拒み、一度だけ知らせる",
+  async (entry) => {
+    respondMastraActive();
+    const { start, editor } = await setup(entry, true, "mastra_active");
+    start();
+    await waitFor(() =>
+      expect(mocks.error).toHaveBeenCalledWith(
+        i18next.t("agentRunInterrupt.historyCutUnverified"),
+      ),
+    );
+    expect(mocks.error).toHaveBeenCalledOnce();
+    noAction();
+    expect(useChatStore.getState().messages).toEqual([user, reply]);
+    expect(editor.current?.isEmpty).toBe(true);
+  },
+);
 
 it("確認の後に編集の許可を失った場合は破棄しない", async () => {
   const { start } = await setup("行メニュー");
