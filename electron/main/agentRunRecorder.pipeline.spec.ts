@@ -2998,14 +2998,20 @@ it.each(
       stopReason: "tool_use",
     };
     let dispatched = false;
+    // 方針の読みは呼出しの順で分ける。Mastra の承認では、窓の先頭で開く前の確認（先）と消費時の再読（後）。
     const consumePolicyReads = vi.fn();
+    const openPolicyReads = vi.fn();
+    let postDispatchReads = 0;
     const dbExecute: NapiBackendLike["dbExecute"] = async (...args) => {
       const result = await native.dbExecute(...args);
       if (
         dispatched &&
         args[0] === "SELECT ai_policy FROM projects WHERE id = ? LIMIT 1"
       ) {
-        consumePolicyReads(args[1]);
+        const isWindowStart =
+          mainApproval !== undefined && postDispatchReads === 0;
+        if (mainApproval !== undefined) postDispatchReads += 1;
+        (isWindowStart ? openPolicyReads : consumePolicyReads)(args[1]);
         if (scenario === "方針の読み取り中に workspace 切替") {
           profile.observeBackendEvent?.("workspace:opened", {
             path: path.join(workspacePath, "switched"),
@@ -3368,6 +3374,11 @@ it.each(
     expect(consumePolicyReads).toHaveBeenCalledTimes(fromApproval ? 1 : 0);
     if (fromApproval)
       expect(consumePolicyReads).toHaveBeenCalledWith([projectId]);
+    // Mastra の承認（表示する窓がある）だけ、承認を開く前に一回の確認の読みがある。
+    const windowOpenRead = mainApproval !== undefined && scenario === "承認";
+    expect(openPolicyReads).toHaveBeenCalledTimes(windowOpenRead ? 1 : 0);
+    if (windowOpenRead)
+      expect(openPolicyReads).toHaveBeenCalledWith([projectId]);
     expect(mutation).toHaveBeenCalledTimes(denied ? 0 : 1);
     if (denied) return;
     const [payload] = mutation.mock.calls[0]!;
