@@ -1282,52 +1282,67 @@ fn author_stopped(conn: &Connection, message_id: &str) -> Result<bool> {
         .unwrap_or(false))
 }
 
-/// 同じ ID の保存・更新では、既存の metadata を残して入力を重ね、
-/// 中断の印（stop_reason・stopped・resuming）を外して finalized を足す。
-/// 作者が止めた行は、停止の印を残し finalized は足さない。判定は既存の metadata で行う。
+/// 同じ ID の保存・更新では、空でない assistant 行だけに finalized を足す。
+/// 中断の印は本文が伸びるか完了が明示されるまで残し、作者の停止は常に守る。
 fn merge_row_metadata(
     conn: &Connection,
     message_id: &str,
+    body: &str,
     incoming: Option<&Value>,
-) -> Result<String> {
-    let raw: Option<Option<String>> = conn
-        .query_row(
-            "SELECT metadata FROM chat_messages WHERE id = ?1",
-            params![message_id],
-            |row| row.get(0),
-        )
-        .optional()?;
+) -> Result<Option<String>> {
+    let (role, previous_body, raw): (String, String, Option<String>) = conn.query_row(
+        "SELECT role, content, metadata FROM chat_messages WHERE id = ?1",
+        params![message_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
     let mut merged = raw
-        .flatten()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| match value {
-            Value::Object(map) => Some(map),
-            _ => None,
-        })
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<serde_json::Map<String, Value>>(text).ok())
         .unwrap_or_default();
     let was_author_stop = is_author_stop(&merged);
-    if let Some(incoming) = incoming {
-        let extra = incoming.as_object().ok_or(MemoryRefusal::InvalidRequest)?;
+    let extra = incoming
+        .map(|value| value.as_object().ok_or(MemoryRefusal::InvalidRequest))
+        .transpose()?;
+    let finalize = !was_author_stop && role == "assistant" && !body.is_empty();
+    // SDK が読んだ metadata をそのまま返す場合は、完了の通知ではない。
+    let explicit_completion = extra.is_some_and(|input| {
+        input.get("finalized") == Some(&Value::Bool(true)) && input != &merged
+    });
+    let grew = body.len() > previous_body.len() && body.contains(&previous_body);
+    let clear_marks = finalize && (grew || explicit_completion);
+    if clear_marks {
+        if merged.get("stop_reason").and_then(Value::as_str) == Some("approval_timeout") {
+            merged.remove("stop_reason");
+        }
+        merged.remove("stopped");
+        merged.remove("resuming");
+    }
+    if let Some(extra) = extra {
         for (key, value) in extra {
-            // 作者の停止の行は、完了の metadata が停止の印や中断の印を書き換えない。
-            if was_author_stop
-                && matches!(
-                    key.as_str(),
-                    "stop_reason" | "stopped" | "resuming" | "finalized"
-                )
-            {
-                continue;
+            let keep = match key.as_str() {
+                "finalized" => true,
+                "stopped" | "resuming" => {
+                    was_author_stop || clear_marks || merged.get(key) == Some(&Value::Bool(true))
+                }
+                "stop_reason" => {
+                    was_author_stop
+                        || merged.contains_key(key)
+                        || (clear_marks && value == "approval_timeout")
+                }
+                _ => false,
+            };
+            if !keep {
+                merged.insert(key.clone(), value.clone());
             }
-            merged.insert(key.clone(), value.clone());
         }
     }
-    if !was_author_stop {
-        for key in ["stop_reason", "stopped", "resuming"] {
-            merged.remove(key);
-        }
+    if finalize {
         merged.insert("finalized".into(), json!(true));
     }
-    Ok(serde_json::to_string(&Value::Object(merged))?)
+    if merged.is_empty() {
+        return Ok(raw);
+    }
+    Ok(Some(serde_json::to_string(&merged)?))
 }
 
 fn stored_message(
@@ -1661,9 +1676,9 @@ fn write_message(
         ObservationMessageWrite::Keep(current) => return Ok(current),
     };
     let content_json = serde_json::to_string(&content)?;
-    let body = text_content(&content);
+    let body = author_body.unwrap_or_else(|| text_content(&content));
     let metadata = if existing.is_some() && !captured {
-        Some(merge_row_metadata(conn, &message.id, content.get("metadata"))?)
+        merge_row_metadata(conn, &message.id, &body, content.get("metadata"))?
     } else {
         content.get("metadata").map(json_object).transpose()?
     };
@@ -1718,7 +1733,7 @@ fn write_message(
                 message.id,
                 message.thread_id,
                 message.role,
-                author_body.clone().unwrap_or_else(|| body.clone()),
+                body,
                 metadata,
                 created_at
             ],
@@ -1788,7 +1803,7 @@ fn patch_message(conn: &Connection, message: MemoryMessagePatch) -> Result<Optio
         )?;
     } else {
         let body = text_content(&content);
-        let metadata = merge_row_metadata(conn, &message.id, content.get("metadata"))?;
+        let metadata = merge_row_metadata(conn, &message.id, &body, content.get("metadata"))?;
         conn.execute(
             "UPDATE chat_messages SET content = ?1, metadata = ?2
               WHERE id = ?3 AND session_id NOT LIKE 'nir1-local-%'
@@ -3576,6 +3591,55 @@ mod tests {
     }
 
     #[test]
+    fn same_id_empty_observation_seed_keeps_null_metadata() -> Result<()> {
+        let db = db();
+        observational_memory_write(
+            &db,
+            ObservationalMemoryWriteCommand::Save {
+                record: om_record("om1", "r1", Some("s1")),
+            },
+        )?;
+        db.with_conn(|conn| {
+            let mut seed = input("m1", "s1", "assistant", "");
+            seed.content["parts"] = json!([{
+                "type": "data-om-observation-start", "data": {"recordId": "om1"}
+            }]);
+            let saved = write_message(conn, seed.clone(), None, None, &mut 0)?.expect("seed");
+            seed.expected_seed_digest =
+                Some(saved["observationSeedDigest"].as_str().unwrap().into());
+            seed.content["parts"][0]["type"] = json!("data-om-observation-end");
+            let end = write_message(conn, seed, None, None, &mut 0)?.expect("end");
+            assert_eq!(
+                end["content"]["parts"][0]["type"],
+                "data-om-observation-end"
+            );
+            assert!(conn.query_row(
+                "SELECT metadata IS NULL FROM chat_messages WHERE id = 'm1'",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn same_id_save_and_patch_do_not_finalize_user_or_system_rows() -> Result<()> {
+        for role in ["user", "system"] {
+            db().with_conn(|conn| {
+                let first = input("m1", "s1", role, "first");
+                write_message(conn, first, None, None, &mut 0)?;
+                let next = input("m1", "s1", role, "first continued");
+                write_message(conn, next.clone(), None, None, &mut 0)?.expect("saved");
+                assert_eq!(row_metadata(conn)?, Value::Null);
+                patch_content(conn, next.content)?;
+                assert_eq!(row_metadata(conn)?, Value::Null);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn same_id_save_merges_metadata_with_matching_body_or_matching_parts() -> Result<()> {
         db().with_conn(|conn| {
             let mut first = input("m1", "s1", "assistant", "answer");
@@ -3594,7 +3658,15 @@ mod tests {
                 "tool_calls": [{"name": "lookup"}], "citations": ["source"],
                 "revision": 2, "finalized": true
             });
-            assert_eq!(row_metadata(conn)?, expected);
+            let mut interrupted = expected.clone();
+            interrupted["stopped"] = json!(true);
+            interrupted["stop_reason"] = json!("approval_timeout");
+            interrupted["resuming"] = json!(true);
+            assert_eq!(row_metadata(conn)?, interrupted);
+            let mut replay = input("m1", "s1", "assistant", "answer");
+            replay.content["metadata"] = interrupted.clone();
+            write_message(conn, replay, None, None, &mut 0)?.expect("metadata replay");
+            assert_eq!(row_metadata(conn)?, interrupted);
             let extended = input("m1", "s1", "assistant", "answer continued");
             write_message(conn, extended, None, None, &mut 0)?.expect("matching parts allow save");
             assert_eq!(row_metadata(conn)?, expected);
@@ -3603,7 +3675,7 @@ mod tests {
     }
 
     #[test]
-    fn same_id_patch_merges_metadata_and_finishes_a_resume() -> Result<()> {
+    fn same_id_patch_merges_metadata_and_preserves_marks_until_body_grows() -> Result<()> {
         db().with_conn(|conn| {
             let mut first = input("m1", "s1", "assistant", "answer");
             first.content["metadata"] =
@@ -3614,12 +3686,42 @@ mod tests {
                 "tool_calls": [{"name": "lookup"}], "stop_reason": "approval_timeout"
             });
             patch_content(conn, content)?;
-            let expected = json!({
-                "citations": ["source"], "tool_calls": [{"name": "lookup"}], "finalized": true
+            let interrupted = json!({
+                "citations": ["source"], "tool_calls": [{"name": "lookup"}], "finalized": true,
+                "stopped": true, "resuming": true, "stop_reason": "approval_timeout"
             });
-            assert_eq!(row_metadata(conn)?, expected);
+            assert_eq!(row_metadata(conn)?, interrupted);
             patch_content(conn, input("m1", "s1", "assistant", "answer").content)?;
-            assert_eq!(row_metadata(conn)?, expected);
+            assert_eq!(row_metadata(conn)?, interrupted);
+            patch_content(
+                conn,
+                input("m1", "s1", "assistant", "answer continued").content,
+            )?;
+            assert_eq!(
+                row_metadata(conn)?,
+                json!({
+                    "citations": ["source"], "tool_calls": [{"name": "lookup"}], "finalized": true
+                })
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn same_id_replacement_keeps_marks_and_explicit_completion_keeps_other_reasons() -> Result<()> {
+        db().with_conn(|conn| {
+            let mut first = input("m1", "s1", "assistant", "answer");
+            first.content["metadata"] = json!({"stop_reason": "other", "resuming": true});
+            write_message(conn, first, None, None, &mut 0)?;
+            let mut next = input("m1", "s1", "assistant", "different reply");
+            write_message(conn, next.clone(), None, None, &mut 0)?.expect("replacement");
+            assert_eq!(row_metadata(conn)?["resuming"], true);
+            next.content["metadata"] = json!({"finalized": true});
+            patch_content(conn, next.content)?;
+            assert_eq!(
+                row_metadata(conn)?,
+                json!({"stop_reason": "other", "finalized": true})
+            );
             Ok(())
         })
     }
