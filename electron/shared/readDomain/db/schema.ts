@@ -1354,6 +1354,9 @@ export const codexRelations = sqliteTable(
     sourceMapEdgeId: text("source_map_edge_id"),
     createdAt: text("created_at").notNull().$defaultFn(nowInstantString),
     updatedAt: text("updated_at").notNull().$defaultFn(nowInstantString),
+    // 関係の分類。項目の種別ではない。
+    category: text("category"),
+    categorySource: text("category_source", { enum: ["ai", "human"] }),
   },
   (table) => [
     index("idx_codex_relations_project").on(table.projectId),

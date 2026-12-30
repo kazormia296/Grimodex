@@ -913,9 +913,19 @@ pub fn has_v13_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> 
 /// v59 はゴミ箱の紐づけの控え・復元の対応・保留の表を追加する。
 /// v60 は場面を指定せずに置けるプロットの予定を追加する。
 /// v61 は場面と出来事の結びに種類を追加する。
+/// v62 は関係に分類と付けた主体を追加する。
 pub fn has_current_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
+    let relations = table_columns(conn, "codex_relations")?;
     Ok(has_v59_checkpoint_invariants(conn)?
         && has_plot_thread_plan_storage(conn)?
+        && ["category", "category_source"].iter().all(|name| {
+            relations.iter().any(|column| {
+                column.name == *name
+                    && column.declared_type == "TEXT"
+                    && !column.not_null
+                    && column.default.is_none()
+            })
+        })
         && table_columns(conn, "scene_events")?.iter().any(|column| {
             column.name == "kind"
                 && column.declared_type == "TEXT"

@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 61,
+  "schemaVersion": 62,
   "tables": {
     "ab_comparison_runs": {
       "kind": "table",
@@ -2920,6 +2920,20 @@
     "codex_relations": {
       "kind": "table",
       "columns": {
+        "category": {
+          "ordinal": 14,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "category_source": {
+          "ordinal": 15,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
         "created_at": {
           "ordinal": 12,
           "declaredType": "TEXT",
@@ -3052,7 +3066,7 @@
         }
       ],
       "uniqueConstraints": [],
-      "createSql": "CREATE TABLE codex_relations ( id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, from_codex_id TEXT NOT NULL REFERENCES codex_entries(id) ON DELETE CASCADE, to_codex_id TEXT NOT NULL REFERENCES codex_entries(id) ON DELETE CASCADE, relation_type TEXT NOT NULL DEFAULT 'custom', label TEXT, directionality TEXT NOT NULL DEFAULT 'directed' CHECK (directionality IN ('directed', 'symmetric')), inverse_label TEXT, semantic_key TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1, depth_hint INTEGER, source_map_edge_id TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')) )"
+      "createSql": "CREATE TABLE codex_relations ( id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, from_codex_id TEXT NOT NULL REFERENCES codex_entries(id) ON DELETE CASCADE, to_codex_id TEXT NOT NULL REFERENCES codex_entries(id) ON DELETE CASCADE, relation_type TEXT NOT NULL DEFAULT 'custom', label TEXT, directionality TEXT NOT NULL DEFAULT 'directed' CHECK (directionality IN ('directed', 'symmetric')), inverse_label TEXT, semantic_key TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1, depth_hint INTEGER, source_map_edge_id TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')), category TEXT, category_source TEXT NULL CHECK (category_source IS NULL OR category_source IN ('ai', 'human')) )"
     },
     "codex_state_captures": {
       "kind": "table",

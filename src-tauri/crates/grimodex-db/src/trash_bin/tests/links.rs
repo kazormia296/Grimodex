@@ -209,6 +209,7 @@ fn 両端の復元で関係を新しい番号に結び列と時刻を保つ() ->
         conn.execute_batch("INSERT INTO codex_entries(id,project_id,type) VALUES ('a','default-project','lore'), ('b','default-project','lore');
         INSERT INTO codex_relations (id,project_id,from_codex_id,to_codex_id,label,semantic_key,depth_hint) VALUES
         ('r','default-project','b','a',' 仲  間 ','old-key',3),('copy','default-project','b','a','仲 間','old-key',3);
+        UPDATE codex_relations SET category='友人', category_source='human';
         INSERT INTO codex_dismissed_relations VALUES ('a','b'),('b','a');
         INSERT INTO codex_tags(id,project_id,name) VALUES ('t','default-project','赤');
         INSERT INTO codex_entry_tags VALUES ('a','t');
@@ -270,14 +271,14 @@ fn 両端の復元で関係を新しい番号に結び列と時刻を保つ() ->
         "仲 間",
         None,
     );
-    assert_eq!(
-        db.execute(
-            "SELECT semantic_key FROM codex_relations WHERE depth_hint=3",
-            &[],
-            "get"
-        )?[0]["semantic_key"],
-        key
-    );
+    let restored = db.execute(
+        "SELECT semantic_key, category, category_source FROM codex_relations WHERE depth_hint=3",
+        &[],
+        "get",
+    )?;
+    assert_eq!(restored[0]["semantic_key"], key);
+    assert_eq!(restored[0]["category"], "友人");
+    assert_eq!(restored[0]["category_source"], "human");
     assert_eq!(count(&db, "SELECT count(*) FROM codex_relations")?, 1);
     assert_eq!(
         count(&db, "SELECT count(*) FROM codex_dismissed_relations")?,

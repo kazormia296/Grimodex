@@ -65,7 +65,8 @@ describe("narrative maintenance Change Feed schema (SCHEMA 22)", () => {
     // SCHEMA 59 は Native 専用のゴミ箱の紐づけの表を追加する。
     // SCHEMA 60 は Native 専用のプロットの予定表を追加する。
     // SCHEMA 61 は場面と出来事の結びに種類を追加する。
-    expect(contractJson.schemaVersion).toBe(61);
+    // SCHEMA 62 は関係に分類と付けた主体を追加する。
+    expect(contractJson.schemaVersion).toBe(62);
     expect(
       contractJson.tables.narrative_change_transactions.columns
         .source_change_event_uid,

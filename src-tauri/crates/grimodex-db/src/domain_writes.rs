@@ -10835,6 +10835,62 @@ mod tests {
     }
 
     #[test]
+    fn codex_rename_preserves_relation_category_when_updating_label() -> anyhow::Result<()> {
+        let db = fixture();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO codex_entries (id, project_id, type, name) VALUES ('c2','p1','character','Two');
+                 INSERT INTO codex_relations
+                    (id, project_id, from_codex_id, to_codex_id, label, category, category_source)
+                 VALUES ('r','p1','c1','c2','Oneの弟','家族','human');",
+            )?;
+            Ok(())
+        })?;
+        crate::agent_writes::agent_codex_update_impl(
+            &db,
+            serde_json::from_value(json!({
+                "projectId": "p1", "sessionId": "sess", "entryId": "c1", "baseVersion": 0, "name": "New"
+            }))?,
+        )?;
+        apply_codex_rename(
+            &db,
+            CodexRenameApplyPayload {
+                request_id: "rename-category".into(),
+                project_id: "p1".into(),
+                session_id: "sess".into(),
+                surface: Some("manual".into()),
+                entry_id: "c1".into(),
+                updated_at: "2026-08-13T00:00:01Z".into(),
+                updates: vec![CodexRenameUndoUpdate {
+                    kind: "codex-relation-label".into(),
+                    ref_id: "r".into(),
+                    detail_definition_id: None,
+                    base_version: 1,
+                    value: "Newの弟".into(),
+                    char_count: None,
+                    placed_beat_preview: None,
+                }],
+                event_summary: "{}".into(),
+                event_uid: "rename-category-event".into(),
+                timestamp: 1,
+                redo: false,
+                original_transaction_id: None,
+                undo_journal_id: None,
+            },
+        )?;
+        db.with_conn(|conn| {
+            assert!(conn
+                .prepare(
+                    "SELECT 1 FROM codex_relations r JOIN codex_entries e ON e.id=r.from_codex_id
+                 WHERE r.id='r' AND e.name='New' AND r.label='Newの弟'
+                   AND r.category='家族' AND r.category_source='human'",
+                )?
+                .exists([])?);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn codex_rename_cas_authority_and_undo_event_cover_all_storage_lanes() {
         let db = fixture();
         let (original_transaction_id, undo_journal_id) = seed_rename_lineage(&db, "lanes");
