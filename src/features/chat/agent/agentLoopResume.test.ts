@@ -160,6 +160,89 @@ function foldCuts(cuts: AgentLoopCut[]) {
 }
 
 describe("agent loop の途中経過", () => {
+  it("ページを訂正した後の再開も検査した理由と成否だけを返す", () => {
+    const name = "show_page";
+    const params = { title: "題", kind: "html" } as const;
+    const page = {
+      ...params,
+      version: 1,
+      summary: "概要",
+      html: "文",
+      refs: [],
+    } as const;
+    const reason = "Invalid page title. Correct the page and retry once.";
+    const { messages } = rebuildAgentLoopResume({
+      turns: [
+        {
+          text: "",
+          thinkingBlocks: [],
+          toolUses: ["a", "b"].map((id) => ({ id, name, input: params })),
+          results: [reason, "Page shown."].map((summary, i) => ({
+            toolUseId: i ? "b" : "a",
+            isError: !i,
+            content: "private",
+            summary,
+            tokensUsed: 1,
+          })),
+        },
+      ],
+      toolCallRecords: [
+        { name, params, resultSummary: reason, tokensUsed: 1 },
+        { name, params, page, resultSummary: "Page shown.", tokensUsed: 1 },
+      ],
+      counters: initialCounters,
+      phase: "awaiting_response",
+      savedLimits: fixture.limits,
+      currentLimits: fixture.limits,
+      ...limitMessages,
+    });
+    expect(messages.slice(-2)).toMatchObject([
+      { isError: true, content: `Error: ${reason}` },
+      { isError: false, content: JSON.stringify({ shown: true, fixes: [] }) },
+    ]);
+  });
+  it.each(["batch", "awaiting_response"] as const)(
+    "%s の再開はページ本体を結果に入れず、記録がなければ訂正を求める",
+    (phase) => {
+      const { messages, resume } = rebuildAgentLoopResume({
+        turns: [
+          {
+            text: "",
+            thinkingBlocks: [],
+            toolUses: [
+              {
+                id: "p",
+                name: "show_page",
+                input: { title: "題", html: "文" },
+              },
+            ],
+            results: [
+              {
+                toolUseId: "p",
+                isError: false,
+                content: "private",
+                summary: "Page shown.",
+                tokensUsed: 1,
+              },
+            ],
+          },
+        ],
+        counters: initialCounters,
+        phase,
+        savedLimits: fixture.limits,
+        currentLimits: fixture.limits,
+        ...limitMessages,
+      });
+      expect(resume.toolCallRecords[0]?.params).toEqual({
+        kind: "html",
+        title: "題",
+      });
+      expect(resume.batch?.done.get("p") ?? messages.at(-1)).toMatchObject({
+        isError: true,
+        content: expect.stringContaining("No page shown"),
+      });
+    },
+  );
   it.each(["batch", "awaiting_response"] as const)(
     "%s の再開時に図が残っていなければ再作成できる結果を返す",
     (phase) => {

@@ -36,6 +36,16 @@ import {
   type ChatFigure,
 } from "./chatFigure.js";
 import { SHOW_FIGURE } from "./chatFigureTool.js";
+import {
+  CHAT_PAGE_LIMITS,
+  PAGE_ERRORS,
+  PAGE_SUMMARY_FIX,
+  isChatPageTitle,
+  parseChatPageInput,
+  parseStoredChatPage,
+  type ChatPage,
+} from "./chatPage.js";
+import { PAGE_SHOWN, SHOW_PAGE } from "./chatPageTool.js";
 
 export const MASTRA_AGENT_WRITE_TOOL_NAMES = [
   "create_codex_entry",
@@ -186,6 +196,13 @@ const MASTRA_AGENT_TURN_START_TOOL_NAMES: readonly string[] = [
   ...MASTRA_UI_TOOL_NAMES,
   ...MASTRA_AGENT_WRITE_TOOL_NAMES,
 ];
+const PAGE_JSON_LIMITS = {
+  text:
+    MASTRA_AGENT_TURN_QUESTION_ARGS_UTF16_MAX + CHAT_PAGE_LIMITS.htmlChars * 2,
+  nodes: MASTRA_AGENT_TURN_QUESTION_JSON_NODES_MAX,
+  depth: MASTRA_AGENT_TURN_QUESTION_JSON_DEPTH_MAX,
+  array: CHAT_PAGE_LIMITS.refs,
+};
 const MASTRA_UI_TOOL_DEFINITION_MAP = new Map(
   createMastraUiToolDefinitions().map((tool) => [tool.name, tool]),
 );
@@ -381,6 +398,7 @@ export interface MastraAgentTurnUiToolResult {
   readonly error?: string;
   readonly undoId?: string;
   readonly figure?: ChatFigure;
+  readonly page?: ChatPage;
   readonly settingProposal?: {
     readonly id: string;
     readonly key: string;
@@ -520,6 +538,7 @@ export interface MastraAgentTurnToolCallRecord {
   readonly undoId?: string;
   readonly content?: unknown;
   readonly figure?: ChatFigure;
+  readonly page?: ChatPage;
   readonly settingProposal?: Readonly<Record<string, unknown>>;
 }
 
@@ -1404,34 +1423,34 @@ export function parseMastraAgentTurnQuestionPayload(
         isQuestionWireId(authEntries.get("expectedEntityId"))));
   if (
     !authValid ||
-    (isWriteQuestion
-      ? !hasMastraUiToolArgumentBounds(
-          toolName as MastraAgentTurnQuestionToolName,
-          args as Readonly<Record<string, unknown>>,
-        )
-      : !tool ||
-        !matchesMastraUiSchema(
-          args,
-          tool.inputSchema,
-          toolName === SHOW_FIGURE,
-        ) ||
-        !hasMastraUiToolArgumentBounds(
-          toolName as MastraAgentTurnQuestionToolName,
-          args as Readonly<Record<string, unknown>>,
-        )) ||
+    (!isWriteQuestion &&
+      (!tool ||
+        (toolName === SHOW_PAGE
+          ? !parseChatPageInput(args).ok
+          : !matchesMastraUiSchema(
+              args,
+              tool.inputSchema,
+              toolName === SHOW_FIGURE,
+            )))) ||
+    !hasMastraUiToolArgumentBounds(
+      toolName as MastraAgentTurnQuestionToolName,
+      args as Readonly<Record<string, unknown>>,
+    ) ||
     !isBoundedQuestionJson(
       args,
-      toolName === SHOW_FIGURE
-        ? FIGURE_JSON_LIMITS
-        : {
-            text: MASTRA_AGENT_TURN_QUESTION_ARGS_UTF16_MAX,
-            nodes: MASTRA_AGENT_TURN_QUESTION_JSON_NODES_MAX,
-            depth: MASTRA_AGENT_TURN_QUESTION_JSON_DEPTH_MAX,
-            array:
-              toolName === "apply_ai_tree_plan"
-                ? 200
-                : MASTRA_AGENT_TURN_QUESTION_OPTIONS_MAX,
-          },
+      toolName === SHOW_PAGE
+        ? PAGE_JSON_LIMITS
+        : toolName === SHOW_FIGURE
+          ? FIGURE_JSON_LIMITS
+          : {
+              text: MASTRA_AGENT_TURN_QUESTION_ARGS_UTF16_MAX,
+              nodes: MASTRA_AGENT_TURN_QUESTION_JSON_NODES_MAX,
+              depth: MASTRA_AGENT_TURN_QUESTION_JSON_DEPTH_MAX,
+              array:
+                toolName === "apply_ai_tree_plan"
+                  ? 200
+                  : MASTRA_AGENT_TURN_QUESTION_OPTIONS_MAX,
+            },
     )
   ) {
     return questionFail("args");
@@ -1447,6 +1466,13 @@ export function parseMastraAgentTurnQuestionPayload(
     return questionFail("deadline");
   }
   return { ok: true, value: value as MastraAgentTurnQuestionPayload };
+}
+
+function isStoredPage(value: unknown): value is ChatPage {
+  return (
+    parseStoredChatPage(value) !== null &&
+    isBoundedQuestionJson(value, PAGE_JSON_LIMITS)
+  );
 }
 
 function isStoredFigure(value: unknown): value is ChatFigure {
@@ -1487,7 +1513,7 @@ function isMastraAgentTurnUiToolResult(
     questionKeyIssue(
       entries,
       ["toolCallId", "name", "content", "summary", "tokensUsed"],
-      ["error", "undoId", "settingProposal", "figure"],
+      ["error", "undoId", "settingProposal", "figure", "page"],
     ) !== null
   ) {
     return false;
@@ -1522,6 +1548,34 @@ function isMastraAgentTurnUiToolResult(
   ) {
     return false;
   }
+  if (name === SHOW_PAGE) {
+    if (
+      entries.has("undoId") ||
+      entries.has("settingProposal") ||
+      entries.has("figure")
+    )
+      return false;
+    if (entries.has("error"))
+      return (
+        !entries.has("page") &&
+        content === null &&
+        summary === entries.get("error") &&
+        Object.values(PAGE_ERRORS).some((reason) => reason === summary)
+      );
+    const reply = plainEntries(content);
+    const fixes = reply?.get("fixes");
+    return (
+      summary === PAGE_SHOWN &&
+      reply !== null &&
+      sameKeys(reply, ["shown", "fixes"]) &&
+      reply.get("shown") === true &&
+      Array.isArray(fixes) &&
+      (fixes.length === 0 ||
+        (fixes.length === 1 && fixes[0] === PAGE_SUMMARY_FIX)) &&
+      isStoredPage(entries.get("page"))
+    );
+  }
+  if (entries.has("page")) return false;
   if (name === SHOW_FIGURE) {
     if (entries.has("undoId") || entries.has("settingProposal")) return false;
     if (entries.has("error")) return !entries.has("figure");
@@ -1642,8 +1696,29 @@ function isToolCallRecord(
   const issue = keyIssue(
     entries,
     ["name", "params", "resultSummary", "tokensUsed"],
-    ["undoId", "settingProposal", "content", "figure"],
+    ["undoId", "settingProposal", "content", "figure", "page"],
   );
+  if (entries.get("name") === SHOW_PAGE) {
+    const params = plainEntries(entries.get("params"));
+    if (
+      !params ||
+      !sameKeys(params, ["kind", "title"]) ||
+      params.get("kind") !== "html" ||
+      (params.get("title") !== "" && !isChatPageTitle(params.get("title"))) ||
+      entries.has("content") ||
+      entries.has("undoId") ||
+      entries.has("settingProposal")
+    )
+      return false;
+    const page = entries.get("page");
+    if (
+      entries.has("page") &&
+      (entries.get("resultSummary") !== PAGE_SHOWN ||
+        !isStoredPage(page) ||
+        page.title !== params.get("title"))
+    )
+      return false;
+  } else if (entries.has("page")) return false;
   return (
     issue === null &&
     typeof entries.get("name") === "string" &&

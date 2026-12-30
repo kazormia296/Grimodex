@@ -15,6 +15,8 @@ mod unsaved;
 
 pub(crate) use unsaved::foreshadow_unsaved;
 
+const SCENE_DIRECT: [&str; 2] = ["label", "scenePin"];
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
@@ -74,13 +76,15 @@ pub(crate) fn read_row(row: &rusqlite::Row<'_>) -> Option<Value> {
 }
 
 impl Snapshot {
-    fn check_project(&mut self, conn: &Connection, project: &str) -> anyhow::Result<()> {
+    fn check_project(&mut self, conn: &Connection, project: &str, kind: &str) -> anyhow::Result<()> {
         for (name, rows) in &mut self.rows {
             let (table, column) = match name.as_str() {
                 "participant" => ("events", "event_id"),
                 "foreshadow" => ("foreshadows", "foreshadow_id"),
                 "detail" => ("codex_detail_definitions", "definition_id"),
                 "tag" => ("codex_tags", "tag_id"),
+                "label" => ("labels", "label_id"),
+                "scenePin" if kind == "scene" => ("codex_entries", "entry_id"),
                 "scenePin" => ("tree_nodes", "scene_id"),
                 "relation" | "dismissed" => ("codex_entries", ""),
                 _ => continue,
@@ -184,6 +188,19 @@ pub(crate) fn capture(
         "scene" => {
             snapshot.collect(
                 conn,
+                "label",
+                "SELECT n.*, l.* FROM tree_node_labels n
+                 LEFT JOIN labels l ON l.id=n.label_id AND l.project_id=?2 WHERE n.node_id=?1",
+                [original, project],
+            )?;
+            snapshot.collect(
+                conn,
+                "scenePin",
+                "SELECT * FROM scene_codex_pins WHERE scene_id=?1",
+                [original],
+            )?;
+            snapshot.collect(
+                conn,
                 "reveal",
                 "SELECT id AS event_id FROM events WHERE project_id=?1 AND reveal_scene_id=?2",
                 [project, original],
@@ -221,10 +238,13 @@ pub(crate) fn capture(
             [project, original],
         )?;
     }
-    snapshot.check_project(conn, project)?;
+    // 場面のラベルとピンは下の予約件数に含まれる。作品の照合で分ける前に一度だけ数える。
+    let mut count = snapshot.rows.iter()
+        .filter(|(name, _)| kind != "scene" || !SCENE_DIRECT.contains(&name.as_str()))
+        .map(|(_, rows)| rows.len())
+        .sum::<usize>();
+    snapshot.check_project(conn, project, kind)?;
     let unsaved = unsaved::count(conn, kind, original)?;
-    let mut count = snapshot.rows.values().map(Vec::len).sum::<usize>()
-        + snapshot.mismatch.values().sum::<usize>();
     // 本文が空でもピンやラベルがあれば、ゴミ箱への記録を予約する。
     if kind == "scene" {
         count += unsaved.get("scenePin").copied().unwrap_or_default()
@@ -529,6 +549,20 @@ pub(super) fn restore(
             |r| Ok((r.get::<_, String>(0)?, snapshot_json(r, 1)?)),
         )
         .optional()?;
+    let remember = |wrote_links: bool| {
+        conn.query_row(
+            "INSERT INTO trash_restored_ids
+             (project_id,kind,original_id,new_id,created_at,receipt_id,wrote_links)
+             VALUES (?1,?2,?3,?4,?5,?6,?7) RETURNING new_id",
+            params![
+                project, kind, original, new_id, Utc::now().to_rfc3339(),
+                row.as_ref().map(|(receipt, _)| receipt), wrote_links
+            ],
+            |r| r.get::<_, String>(0),
+        )
+    };
+    // 場面は今回の対応行の番号で結ぶ。項目の履歴照合は従来どおり今回の対応を記す前に行う。
+    let scene = (kind == "scene").then(|| remember(false)).transpose()?;
     let outcome = row
         .as_ref()
         .map(|(_, raw)| {
@@ -537,25 +571,20 @@ pub(super) fn restore(
                 project,
                 kind,
                 original,
-                new_id,
+                scene.as_deref().unwrap_or(new_id),
                 raw,
                 withhold_sessions,
             )
         })
         .transpose()?;
-    conn.execute(
-        "INSERT INTO trash_restored_ids
-         (project_id,kind,original_id,new_id,created_at,receipt_id,wrote_links)
-         VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        params![
-            project,
-            kind,
-            original,
-            new_id,
-            Utc::now().to_rfc3339(),
-            row.map(|(receipt, _)| receipt),
-            outcome.as_ref().is_some_and(|links| links.wrote_links)
-        ],
-    )?;
+    let wrote_links = outcome.as_ref().is_some_and(|links| links.wrote_links);
+    if scene.is_none() {
+        remember(wrote_links)?;
+    } else if wrote_links {
+        conn.execute(
+            "UPDATE trash_restored_ids SET wrote_links=1 WHERE project_id=?1 AND kind=?2 AND new_id=?3",
+            [project, kind, new_id],
+        )?;
+    }
     Ok(outcome)
 }

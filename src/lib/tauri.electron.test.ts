@@ -990,6 +990,7 @@ describe("caller timeout policy（electron 分岐）", () => {
     "foreshadow_get",
     "narrative_scene_body_declaration_state",
     "get_model_capability_snapshot",
+    "narrative_author_order_list",
   ])(
     "%s は lifecycle quiescence を保持せず read caller を cancel する",
     async (command) => {

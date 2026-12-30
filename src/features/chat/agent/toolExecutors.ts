@@ -956,6 +956,15 @@ function codexEntryExecutor(): Executor {
   };
 }
 
+function displayScope(context?: ChatToolRunContext) {
+  const scene = turnSceneId(context);
+  return {
+    projectId: context?.scope?.projectId ?? getLoadedProjectId(),
+    currentSceneId:
+      scene === undefined ? useTreeStore.getState().activeSceneId : scene,
+  };
+}
+
 function turnSceneId(
   context?: ChatToolRunContext | ChatReadOnlyToolRunContext,
 ): string | null | undefined {
@@ -1457,13 +1466,12 @@ export const MUTATING_EXECUTORS: Record<string, Executor> = {
   apply_layout_preset: async (params) =>
     (await import("./appUiTools")).applyLayoutPresetTool(params),
   show_figure: async (params, _requestId, _authorization, context) => {
-    const scene = turnSceneId(context);
-    const scope = {
-      projectId: context?.scope?.projectId ?? getLoadedProjectId(),
-      currentSceneId:
-        scene === undefined ? useTreeStore.getState().activeSceneId : scene,
-    };
+    const scope = displayScope(context);
     return (await import("./chatFigureTools")).showFigureTool(params, scope);
+  },
+  show_page: async (params, _requestId, _authorization, context) => {
+    const scope = displayScope(context);
+    return (await import("./chatFigureTools")).showPageTool(params, scope);
   },
   // 設定変更の提案。設定は変えず、検証済みの提案を返す（適用は利用者のカードのクリック）。
   // 実装は初回の呼び出しまで読み込まない。DURABLE_MUTATION_TOOLS には入れない（DB を書かない）。

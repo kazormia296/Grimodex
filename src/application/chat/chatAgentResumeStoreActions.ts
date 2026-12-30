@@ -16,6 +16,8 @@ import {
   getAgentToolCallBudgetForContext,
   getToolTokenBudgetForContext,
 } from "@/features/chat/agent/modelLimits";
+import { CHAT_PAGES_OPEN } from "@/../electron/shared/chatPageAvailability";
+import { SHOW_PAGE } from "@/../electron/shared/chatPageTool";
 import { CHAT_FIGURES_OPEN } from "@/../electron/shared/chatFigureAvailability";
 import {
   SHOW_FIGURE,
@@ -633,6 +635,14 @@ export async function resumeAgentRun(
                 activeSceneId: turn.activeSceneId ?? "",
                 activeProjectId: projectId,
                 effectiveSceneId: turn.effectiveSceneId,
+                ...(CHAT_PAGES_OPEN
+                  ? {
+                      figureResumeAnchor: anchor,
+                      showPageAvailable: tools.some(
+                        ({ name }) => name === SHOW_PAGE,
+                      ),
+                    }
+                  : {}),
                 ...(CHAT_FIGURES_OPEN
                   ? {
                       figureResumeAnchor: anchor,

@@ -260,6 +260,7 @@ describe("the commands and the refusal set", () => {
       createMastraUiToolDefinitions().map((tool) => JSON.stringify(tool)),
     ).toEqual(lines);
     expect(issueOf(start({ tools: ["show_figure"] }))).toBe("tools");
+    expect(issueOf(start({ tools: ["show_page"] }))).toBe("tools");
   });
 
   it("supports the three providers of the adapter", () => {

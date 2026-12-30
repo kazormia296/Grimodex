@@ -8,8 +8,10 @@ import {
   normalizeSetupLabelInput,
   normalizeSetupRow,
   openForeshadowsFromWire,
+  readForeshadowReviewFields,
   type SetupLabelInput,
 } from "./readRows.js";
+import { normalizeForeshadowRow } from "./normalizeForeshadowRow.js";
 import type { ForeshadowRow } from "./types.js";
 
 const T = 1_767_225_600_000;
@@ -125,6 +127,27 @@ describe("normalizeSetupRow", () => {
         "strength",
       ].sort(),
     );
+  });
+});
+
+it("見直しには全件の行から題・意図・回収予定を取り、メモを渡さない", () => {
+  const row = normalizeForeshadowRow(
+    nativeForeshadow({
+      notes: "メモ",
+      payoff_scene_id: "scene",
+      payoff_from_pos: 0,
+      payoff_to_pos: 12,
+      payoff_confirmed: 1,
+    }),
+  );
+  expect(readForeshadowReviewFields(row)).toEqual({
+    id: "f1",
+    title: "杖",
+    intent: "意図",
+    payoffSceneId: "scene",
+    payoffFromPos: 0,
+    payoffToPos: 12,
+    payoffConfirmed: true,
   });
 });
 

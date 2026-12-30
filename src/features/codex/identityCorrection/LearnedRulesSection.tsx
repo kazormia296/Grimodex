@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { DialogFooter } from "@/components/ui/dialog";
@@ -13,14 +13,14 @@ import {
 import { currentSurfaceRulesForEntry } from "./currentRules";
 import "./learnedRulesTranslations";
 import {
+  captureReapplyScope,
+  usePendingReapply,
   useReapplyLedgerStore,
   type PendingReapply,
 } from "./reapplyLedgerStore";
 import { ReapplyResult } from "./ReapplyResult";
 import { reapplyRuleRevisions } from "./reapplyRuleRevisions";
 import type { ReapplySummary } from "./reapplySummary";
-
-const NO_PENDING: readonly PendingReapply[] = [];
 
 export interface LearnedRulesSectionProps {
   readonly projectId: string;
@@ -44,14 +44,9 @@ export default function LearnedRulesSection({
   const [confirming, setConfirming] =
     useState<IdentityCorrectionRuleRevisionRow | null>(null);
   const [done, setDone] = useState<ReapplySummary | null>(null);
-  const busy = useReapplyLedgerStore((state) => state.busy[projectId] === true);
-  const allPending = useReapplyLedgerStore(
-    (state) => state.pending[projectId] ?? NO_PENDING,
-  );
-  // 撤回の失敗の知らせはここ。覚えるの失敗は、確認画面に出す。
-  const pending = useMemo(
-    () => allPending.filter(({ kind }) => kind === "retire"),
-    [allPending],
+  const { key, busy, pending, deferred } = usePendingReapply(
+    projectId,
+    "retire",
   );
   const mounted = useRef(true);
   useEffect(() => {
@@ -73,10 +68,6 @@ export default function LearnedRulesSection({
     void load();
   }, [load]);
 
-  // 反映できていない撤回の控えを、作品設定から 1 回だけ読む。
-  useEffect(() => {
-    void useReapplyLedgerStore.getState().hydrate(projectId);
-  }, [projectId]);
   // 当て直しが終わったら（別のタブで動いていた分も）一覧を読み直す。
   const wasBusy = useRef(false);
   useEffect(() => {
@@ -86,42 +77,57 @@ export default function LearnedRulesSection({
 
   /** 渡した版の当て直しを 1 本ずつ行う。成功した版は控えから消し、失敗した版は残す。 */
   const reapplyAll = useCallback(
-    async (entries: readonly PendingReapply[]) => {
+    async (
+      entries: readonly PendingReapply[],
+      workspace = captureReapplyScope(projectId),
+    ) => {
+      if (!workspace || workspace.key !== key) return;
+      const { isCurrent } = workspace;
       setDone(null);
       const { summaries, failed } = await reapplyRuleRevisions(
         projectId,
         entries,
+        { isCurrent },
       );
-      if (!failed && summaries.retire && mounted.current) {
+      if (isCurrent() && !failed && summaries.retire && mounted.current) {
         setDone(summaries.retire);
       }
     },
-    [projectId],
+    [key, projectId],
   );
 
   const retire = useCallback(
     async (rule: IdentityCorrectionRuleRevisionRow) => {
       setConfirming(null);
       const ledger = useReapplyLedgerStore.getState();
-      if (ledger.busy[projectId]) return;
-      ledger.setBusy(projectId, true);
+      const workspace = captureReapplyScope(projectId);
+      if (!workspace || workspace.key !== key || ledger.busy[workspace.key])
+        return;
+      ledger.setBusy(workspace.key, true);
       setDone(null);
-      let retiredId: string;
+      let queued: PendingReapply | undefined;
       try {
-        retiredId = (await retireIdentityCorrectionRule(projectId, rule.id)).id;
+        if (!workspace.isCurrent()) return;
+        const { id } = await retireIdentityCorrectionRule(
+          workspace.projectId,
+          rule.id,
+        );
+        await ledger.add(workspace, id, "retire");
+        queued = { id, kind: "retire" };
       } catch {
+        if (!workspace.isCurrent()) return;
         toast.error(t("common.error"));
         // 時間切れなどで結果が分からないまま、Native 側では撤回が成立していることがある。
         // その時に古い控えが残らないよう、失敗でも捨てる。
         useCodexStructureExtractionStore.getState().clearProjection();
-        ledger.setBusy(projectId, false);
         return;
+      } finally {
+        if (!queued || !workspace.isCurrent())
+          ledger.setBusy(workspace.key, false);
       }
-      // 当て直しの前に控える（途中でアプリが閉じても、次に開いた時に呼び直せる）。
-      await ledger.add(projectId, retiredId, "retire");
-      await reapplyAll([{ id: retiredId, kind: "retire" }]);
+      if (workspace.isCurrent()) await reapplyAll([queued], workspace);
     },
-    [projectId, reapplyAll, t],
+    [key, projectId, reapplyAll, t],
   );
 
   const sceneLabel = (rule: IdentityCorrectionRuleRevisionRow): string => {
@@ -138,8 +144,9 @@ export default function LearnedRulesSection({
     });
   };
 
-  const showFailed = !busy && pending.length > 0;
-  if (rules.length === 0 && !done && !busy && !showFailed) return null;
+  const hasFailure = pending.some(({ id }) => !deferred?.has(id));
+  const showRetry = !busy && pending.length > 0;
+  if (rules.length === 0 && !done && !busy && !showRetry) return null;
 
   return (
     <section
@@ -208,13 +215,13 @@ export default function LearnedRulesSection({
           reasonTestIdPrefix="codex-learned-rules-not-fixed-"
         />
       )}
-      {showFailed && (
+      {showRetry && (
         <div
-          role="alert"
+          role={hasFailure ? "alert" : undefined}
           className="flex items-center justify-between gap-2 rounded border border-border px-2 py-1.5 text-xs"
-          data-testid="codex-learned-rules-failed"
+          data-testid={hasFailure ? "codex-learned-rules-failed" : undefined}
         >
-          <span>{t("codex.learnedRules.failed")}</span>
+          {hasFailure && <span>{t("codex.learnedRules.failed")}</span>}
           <button
             type="button"
             className="shrink-0 rounded px-1.5 py-0.5 text-primary hover:bg-primary/10 disabled:opacity-40"
