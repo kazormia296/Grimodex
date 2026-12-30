@@ -151,7 +151,9 @@ const mainWriteCompletionTools = new Set<string>(
 /** Starts a turn; settles when the turn does. */
 export async function startMastraAgentTurn(
   // writerSessionId はこの wrapper が付ける（呼び手は渡さない）。
-  request: Omit<MastraAgentTurnStartRequest, "writerSessionId">,
+  request: Omit<MastraAgentTurnStartRequest, "writerSessionId"> & {
+    readonly sessionVisible: boolean;
+  },
   beforeDispatch?: () => boolean,
 ): Promise<MastraAgentTurnStartOutcome> {
   const cancelled = Symbol();

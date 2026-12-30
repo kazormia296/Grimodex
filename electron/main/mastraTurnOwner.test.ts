@@ -672,7 +672,10 @@ async function startPendingUiQuestion(
   });
   ownerRef.owner = h.owner;
   const { context, sender, win } = h.newContext();
-  const start = h.owner.start(context, startRequest(TURN_A));
+  const start = h.owner.start(
+    context,
+    startRequest(TURN_A, { sessionVisible: true }),
+  );
   void start.catch(() => undefined);
   const { pending } = await pendingReady.promise;
   await flush();
@@ -740,6 +743,7 @@ async function startAdapterPendingUiTool(
   const request = startRequest(TURN_A);
   const start = h.owner.start(context, {
     ...request,
+    sessionVisible: true,
     tools: [toolName],
     loop: { ...request.loop, ...loop },
   });
@@ -9373,19 +9377,20 @@ describe("MP-5 main-owned question holds", () => {
   });
 
   it.each([
-    ["非表示", false, ["get_ui_state"]],
+    ["非表示", { sessionVisible: false }, ["get_ui_state"]],
+    ["表示状態未指定", {}, ["get_ui_state"]],
     [
       "表示中",
-      true,
+      { sessionVisible: true },
       ["run_app_command", "get_ui_state", "apply_layout_preset"],
     ],
   ] as const)(
     "%sの会話では初回送信から画面操作の定義を出し分ける",
-    async (_, sessionVisible, expected) => {
+    async (_, visibility, expected) => {
       const h = harness();
       const { context } = h.newContext();
       const request = startRequest(TURN_A, {
-        sessionVisible,
+        ...visibility,
         tools: ["run_app_command", "get_ui_state", "apply_layout_preset"],
       });
       completed(await h.owner.start(context, request));
@@ -9482,7 +9487,7 @@ describe("MP-5 main-owned question holds", () => {
     });
     const { context } = h.newContext();
     const { context: other } = h.newContext();
-    const request = startRequest(TURN_A, { tools });
+    const request = startRequest(TURN_A, { tools, sessionVisible: true });
     const result = completed(
       await h.owner.start(context, {
         ...request,
@@ -9536,6 +9541,7 @@ describe("MP-5 main-owned question holds", () => {
     });
     const { context } = h.newContext();
     const request = startRequest(TURN_A, {
+      sessionVisible: true,
       tools: ["get_ui_state", "run_app_command", "apply_layout_preset"],
     });
     completed(await h.owner.start(context, request));
@@ -9596,6 +9602,7 @@ describe("MP-5 main-owned question holds", () => {
     const result = completed(
       await h.owner.start(caller.context, {
         ...request,
+        sessionVisible: true,
         tools: ["run_app_command", "apply_layout_preset"],
         loop: {
           ...request.loop,

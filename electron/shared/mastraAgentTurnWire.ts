@@ -330,7 +330,7 @@ export interface MastraAgentTurnStartRequest {
   readonly turnId: string;
   /** The chat session (`sessionIdForPersist ?? activeSessionId`); one turn per sender and session. */
   readonly chatSessionId: string;
-  /** 開始要求時の会話の表示状態。未指定の従来の要求は表示中として扱う。 */
+  /** 開始要求時の会話の表示状態。true のときだけ画面操作の道具を提示する。 */
   readonly sessionVisible?: boolean;
   /** Renderer recorder session used as the native writerSessionId. */
   readonly writerSessionId: string;

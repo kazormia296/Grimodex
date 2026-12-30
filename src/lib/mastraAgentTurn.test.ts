@@ -39,8 +39,9 @@ import {
 
 const TURN_ID = "8f14e45f-ceea-467e-a5d4-1b9c6d0e2f3a";
 
-const REQUEST: MastraAgentTurnStartRequest = {
+const REQUEST = {
   turnId: TURN_ID,
+  sessionVisible: false,
   chatSessionId: "session-1",
   writerSessionId: "writer-session-1",
   projectId: "project-1",
@@ -79,7 +80,7 @@ const REQUEST: MastraAgentTurnStartRequest = {
     fallbackSystem: "system",
   },
   tools: [],
-};
+} satisfies MastraAgentTurnStartRequest;
 
 beforeEach(() => {
   invokeMock.mockReset();

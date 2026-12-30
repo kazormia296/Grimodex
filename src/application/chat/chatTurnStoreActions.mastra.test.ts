@@ -593,6 +593,9 @@ describe("Mastra turn wiring", () => {
       expect(mastraMocks.start.mock.calls[1]![0]).toEqual(
         mastraMocks.start.mock.calls[0]![0],
       );
+      expect(
+        mastraMocks.start.mock.calls.map(([request]) => request.sessionVisible),
+      ).toEqual([true, true]);
       expect(context.onLegacyFallback).not.toHaveBeenCalled();
       expect(context.assertAuthority).toHaveBeenCalledTimes(2);
     },

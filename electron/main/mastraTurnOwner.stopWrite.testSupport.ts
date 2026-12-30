@@ -188,6 +188,7 @@ export function fixture(
       projectId,
       projectLoaded: true,
       chatSessionId: "chat",
+      sessionVisible: true,
       writerSessionId: "writer",
       currentSceneId: "scene",
       chatMessageId: "message",

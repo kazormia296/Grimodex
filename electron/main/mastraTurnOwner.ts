@@ -2451,7 +2451,7 @@ export function createMastraTurnOwner(
       projectId: request.projectId,
       projectLoaded: request.projectLoaded,
       chatSessionId: request.chatSessionId,
-      sessionVisible: request.sessionVisible ?? true,
+      sessionVisible: request.sessionVisible === true,
       writerSessionId: request.writerSessionId,
       currentSceneId: request.currentSceneId,
       chatMessageId: request.chatMessageId,
@@ -3404,7 +3404,7 @@ export function createMastraTurnOwner(
           try {
             const tools = restrictedTools ?? auditRequest.tools;
             prepare(
-              turn.sessionVisible
+              turn.sessionVisible === true
                 ? restrictedTools
                 : tools.filter(({ name }) => !isUiOperationTool(name)),
             );
