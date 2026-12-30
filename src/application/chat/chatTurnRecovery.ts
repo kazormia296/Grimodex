@@ -918,7 +918,7 @@ export function createTurnRecovery(input: {
       );
       // Mastra の回が裏で完了した時は、題名を付けない（master と同じ。AI への送信を増やさない）。
       const mastraInBackground =
-        (!!turn.mastraWord || input.mastraTurn === true) &&
+        input.mastraTurn === true &&
         (input.viewSwitchedSinceStart?.() ?? false);
       if (
         turn.generateTitle === false ||

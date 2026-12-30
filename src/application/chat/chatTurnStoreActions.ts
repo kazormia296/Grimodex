@@ -115,6 +115,7 @@ import {
   computeChatHistoryRevision,
   createCompletedCodexBinding,
   createNormalTurnFinalize,
+  createViewSwitchCheck,
 } from "./chatNormalTurnFinalize";
 import { createAgentTextBatcher } from "@/features/chat/agent/agentTextBatcher";
 import type { ToolCallRecord } from "@/features/chat/agent/agentTypes";
@@ -623,18 +624,10 @@ export function createChatTurnStoreActions(
         },
       };
       const mastraAttempted = Boolean(mastraTurnAttempt);
-      // 回を始めた時の表示の一覧。切替が起きたかは、この一覧が別の会話のものに替わったかで見る。
-      const messagesAtTurnStart = ports.get().messages;
-      const viewSwitchedSinceStart = () => {
-        const now = ports.get().messages;
-        return (
-          now !== messagesAtTurnStart &&
-          now.some(
-            (message) =>
-              !!message.sessionId && message.sessionId !== sessionIdForPersist,
-          )
-        );
-      };
+      const viewSwitchedSinceStart = createViewSwitchCheck(
+        () => ports.get().messages,
+        sessionIdForPersist,
+      );
       if (options?._mastraOnly && !mastraAttempted && unsafeFallback)
         return failBeforeTransport(new Error(fallbackRefusalText));
       mastraTurnAdmitted = mastraAttempted;
