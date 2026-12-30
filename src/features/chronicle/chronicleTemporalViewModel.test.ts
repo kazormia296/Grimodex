@@ -152,7 +152,17 @@ describe("buildChronicleTemporalViewModel", () => {
       createdAt: "",
       updatedAt: "",
     }));
-    expect(buildChronicleSceneOrder(mixed, nodes).map(({ id }) => id)).toEqual([
+    const { visible, all } = buildChronicleSceneOrder(mixed, [
+      ...nodes,
+      { ...nodes[0], id: "hidden" },
+    ]);
+    expect(all.map(({ id }) => id)).toEqual([
+      "undated-scene",
+      "dated-scene",
+      "hidden",
+      "unset",
+    ]);
+    expect(visible.map(({ id }) => id)).toEqual([
       "undated-scene",
       "dated-scene",
       "unset",

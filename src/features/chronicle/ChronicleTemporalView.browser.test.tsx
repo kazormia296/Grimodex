@@ -259,6 +259,11 @@ function LargeViewHarness({
 describe("ChronicleTemporalView browser behavior", () => {
   it("場面の順の列で、日付のない場面を別の場面の下へドラッグできる", async () => {
     const updateStoryTime = vi.fn(async () => {});
+    const scenes = [
+      { id: "first", title: "出発", storyTimeOrder: "a0" },
+      { id: "last", title: "到着", storyTimeOrder: "a1" },
+      { id: "unset", title: "寄り道", storyTimeOrder: null },
+    ];
     const view = render(
       <ChronicleTemporalView
         events={[eventRow("a")]}
@@ -266,11 +271,7 @@ describe("ChronicleTemporalView browser behavior", () => {
         lanes={[]}
         selectedEventId={null}
         onSelectEvent={noop}
-        sceneOrder={[
-          { id: "first", title: "出発", storyTimeOrder: "a0" },
-          { id: "last", title: "到着", storyTimeOrder: "a1" },
-          { id: "unset", title: "寄り道", storyTimeOrder: null },
-        ]}
+        sceneOrder={{ visible: scenes, all: scenes }}
         updateStoryTime={updateStoryTime}
       />,
     );
@@ -290,13 +291,14 @@ describe("ChronicleTemporalView browser behavior", () => {
 
   it("全て未設定でも境目に置いて作中順を付けられ、ロック中は動かせない", async () => {
     const updateStoryTime = vi.fn(async () => {});
+    const scenes = [{ id: "only", title: "最初の場面", storyTimeOrder: null }];
     const props = {
       events: [],
       layout: { sections: [], storageEventIds: [], disagreements: [] },
       lanes: [],
       selectedEventId: null,
       onSelectEvent: noop,
-      sceneOrder: [{ id: "only", title: "最初の場面", storyTimeOrder: null }],
+      sceneOrder: { visible: scenes, all: scenes },
     };
     const view = render(<ChronicleTemporalView {...props} />);
     const scene = view.getByText("最初の場面");

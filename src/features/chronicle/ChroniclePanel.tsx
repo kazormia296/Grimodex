@@ -2463,7 +2463,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     () =>
       beforeAfterLayout && temporal.inputs
         ? buildChronicleSceneOrder(temporal.inputs, nodes)
-        : [],
+        : undefined,
     [beforeAfterLayout, temporal.inputs, nodes],
   );
   // 出来事が無くても、登録した組や選べる場面があれば前後表示を出す。
@@ -2471,7 +2471,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     beforeAfterLayout !== null &&
     ((authorOrders.orders?.length ?? 0) > 0 ||
       authorOrders.loadFailed ||
-      sceneOrder.length > 0 ||
+      (sceneOrder?.visible.length ?? 0) > 0 ||
       authorRevealScenes.length > 1);
   const emptyChronicle = (
     <div className="flex flex-1 items-center justify-center p-6 text-sm text-muted-foreground">

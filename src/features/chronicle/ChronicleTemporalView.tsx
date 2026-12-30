@@ -40,7 +40,7 @@ export function ChronicleTemporalView({
     ) : (
       <ChronicleTemporalGraph {...graph} />
     );
-  if (!sceneOrder?.length) return content;
+  if (!sceneOrder?.visible.length) return content;
   return (
     <div className="flex min-h-0 min-w-0 flex-1">
       <ChronicleSceneOrder

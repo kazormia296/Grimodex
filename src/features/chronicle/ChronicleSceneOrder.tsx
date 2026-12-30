@@ -5,8 +5,10 @@ import { applyStoryTimeWrites } from "@/features/timeline/storyTimeDrop";
 import type { TreeNodeData } from "@/features/tree/types";
 import { planChronicleSceneDrop } from "./chronicleSceneDrop";
 
+type Scene = Pick<TreeNodeData, "id" | "title" | "storyTimeOrder">;
+
 export interface ChronicleSceneOrderProps {
-  sceneOrder: readonly Pick<TreeNodeData, "id" | "title" | "storyTimeOrder">[];
+  sceneOrder: { visible: readonly Scene[]; all: readonly Scene[] };
   updateStoryTime?: Parameters<typeof applyStoryTimeWrites>[1];
 }
 
@@ -19,8 +21,9 @@ export function ChronicleSceneOrder({
   const [position, setPosition] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
   const disabled = !updateStoryTime || saving;
-  const unset = sceneOrder.findIndex((scene) => scene.storyTimeOrder === null);
-  const end = unset < 0 ? sceneOrder.length : unset;
+  const { visible } = sceneOrder;
+  const unset = visible.findIndex((scene) => scene.storyTimeOrder === null);
+  const end = unset < 0 ? visible.length : unset;
 
   async function move(id: string, at: number) {
     if (!updateStoryTime || saving) return;
@@ -75,7 +78,7 @@ export function ChronicleSceneOrder({
         {t("chronicle.sceneOrder", "場面の順")}
       </h3>
       <ol>
-        {sceneOrder.map(({ id, title }, index) => (
+        {visible.map(({ id, title }, index) => (
           <li key={id}>
             {index === unset && (
               <div

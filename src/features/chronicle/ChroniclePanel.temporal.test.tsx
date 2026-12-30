@@ -9,10 +9,13 @@ import {
   within,
 } from "@testing-library/react";
 import { getTableColumns } from "drizzle-orm";
+import { toast } from "sonner";
 import { afterEach, expect, it, vi } from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { events, treeNodes } from "@/db/schema";
 import { useProjectStore } from "@/features/project/projectStore";
+import { planTiedStoryTimeDrop } from "@/features/timeline/storyTimeDrop";
+import { computeTimelineSceneOrder } from "@/features/timeline/timelineSceneOrder";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import type { AuthorOrderRow } from "@/lib/chronicleAuthorOrders";
@@ -95,7 +98,13 @@ function openPanel(
     savedOrders = [] as AuthorOrderRow[],
     failOrderList = false,
     datedScene = true,
-    withArrival = false,
+    extraScenes = [] as {
+      id: string;
+      title: string;
+      storyTimeOrder: string;
+      hidden?: boolean;
+    }[],
+    failPatchAt = 0,
     sceneVersion = 1,
   } = {},
 ) {
@@ -130,14 +139,15 @@ function openPanel(
     scene.chronicleStartTime = null;
     scene.chronicleStartGranularity = "none";
   }
-  const saved = { ...scene, version: sceneVersion };
-  const arrival = {
-    ...saved,
-    id: "arrival",
-    title: "到着",
-    sortOrder: "a1",
-    storyTimeOrder: "a2",
-  };
+  const savedScenes = [
+    { ...scene, version: sceneVersion, hidden: false },
+    ...extraScenes.map((extra, index) => ({
+      ...scene,
+      version: sceneVersion,
+      sortOrder: `a${index + 1}`,
+      ...extra,
+    })),
+  ];
   orders.length = 0;
   orders.push(...savedOrders);
   const read = vi.fn(() => ({
@@ -146,16 +156,13 @@ function openPanel(
     events: withEvent
       ? [{ ...event, eventId: event.id, linkedSceneIds: [] }]
       : [],
-    scenes: [
-      {
+    scenes: savedScenes
+      .filter((saved) => !saved.hidden)
+      .map((saved) => ({
         ...saved,
         sceneId: saved.id,
         queryIdentity: datedScene ? scopeDefaultAxes(MAIN_LINE_REFS) : null,
-      },
-      ...(withArrival
-        ? [{ ...arrival, sceneId: arrival.id, queryIdentity: null }]
-        : []),
-    ],
+      })),
   }));
   vi.stubGlobal("grimodex", {
     shell: "electron",
@@ -165,6 +172,7 @@ function openPanel(
       command: string,
       args: {
         sql?: string;
+        params?: unknown[];
         payload?: {
           targetId: string;
           startTime: number | null;
@@ -188,15 +196,19 @@ function openPanel(
               }),
             );
         } else if (args.sql?.includes('from "tree_nodes"')) {
-          rows.push(dbRow(treeNodes, saved));
+          const saved = savedScenes.find((row) => row.id === args.params?.[0]);
+          if (saved) rows.push(dbRow(treeNodes, saved));
         }
         return { ok: true, value: { rows } };
       }
-      if (
-        command === "temporal_scene_patch" &&
-        args.payload?.targetId === saved.id
-      ) {
+      if (command === "temporal_scene_patch" && args.payload) {
+        const saved = savedScenes.find(
+          (row) => row.id === args.payload?.targetId,
+        );
+        if (!saved) throw new Error("unknown scene");
         scenePatch(args.payload);
+        if (scenePatch.mock.calls.length === failPatchAt)
+          throw new Error("broken");
         saved.chronicleStartTime = args.payload.startTime;
         saved.chronicleStartGranularity = args.payload.startGranularity;
         saved.chroniclePrecision = args.payload.precision;
@@ -214,7 +226,7 @@ function openPanel(
           },
         };
       }
-      if (command === "chronicle_temporal_inputs_read" && enabled)
+      if (command === "chronicle_temporal_inputs_read")
         return { ok: true, value: read() };
       if (command === "narrative_author_order_list") {
         if (failOrderList) throw new Error("broken");
@@ -247,7 +259,7 @@ function openPanel(
   useProjectStore.setState({ currentProjectId: projectId });
   useTreeStore.setState({
     projectId,
-    nodes: enabled ? [scene, ...(withArrival ? [arrival] : [])] : [],
+    nodes: savedScenes.map((row) => ({ ...row })),
   });
   render(<ChroniclePanel />);
   return read;
@@ -266,6 +278,7 @@ afterEach(() => {
   centerOnDay.mockClear();
   createEventMock.mockClear();
   scenePatch.mockClear();
+  vi.restoreAllMocks();
 });
 
 it("旗が閉じていても一覧と整合警告から対象の日へ寄せる", async () => {
@@ -313,19 +326,108 @@ it("旗を開けたパネルで前後に切り替え、場面の日付の保存�
   expect(view.queryByTestId(/^temporal-edge-/)).toBeNull();
 });
 
-it("出来事も日付もないときに場面を動かすと、現在の版で temporal_scene_patch を送る", async () => {
-  openPanel(true, {
-    withEvent: false,
-    datedScene: false,
-    withArrival: true,
-    sceneVersion: 7,
-  });
+const arrival = { id: "arrival", title: "到着", storyTimeOrder: "a2" };
+const tiedScenes = [
+  { id: "rest", title: "休憩", storyTimeOrder: "a2" },
+  arrival,
+  { id: "last", title: "終点", storyTimeOrder: "a2" },
+];
+
+async function dragDepartureBeforeArrival() {
   const order = within(await screen.findByTestId("chronicle-scene-order"));
   const departure = order.getByText("出発");
   await waitFor(() => expect(departure.getAttribute("draggable")).toBe("true"));
   fireEvent.dragStart(departure);
   fireEvent.dragOver(order.getByText("到着"), { clientY: 0 });
   fireEvent.drop(order.getByText("到着"), { clientY: 0 });
+  return order;
+}
+
+it("旗が閉じていれば場面があっても場面の順の列を出さない", async () => {
+  const read = openPanel(false, {
+    withEvent: false,
+    datedScene: false,
+    extraScenes: [arrival],
+  });
+  await screen.findByText("イベントがまだありません。「追加」で作成できます。");
+  expect(useTreeStore.getState().nodes).toHaveLength(2);
+  expect(read.mock.results.at(-1)?.value.scenes).toHaveLength(2);
+  expect(screen.queryByTestId("chronicle-scene-order")).toBeNull();
+});
+
+it("列にない同値の場面と上限も含めて Timeline と同じ順で保存し、1 回の undo で戻す", async () => {
+  openPanel(true, {
+    withEvent: false,
+    datedScene: false,
+    extraScenes: [
+      ...tiedScenes,
+      { id: "hidden", title: "非表示", storyTimeOrder: "a2", hidden: true },
+      { id: "upper", title: "上限", storyTimeOrder: "a3", hidden: true },
+    ],
+  });
+  const before = useTreeStore.getState().nodes;
+  const timeline = computeTimelineSceneOrder(before, "story", "uniform");
+  const expected = planTiedStoryTimeDrop(
+    timeline.scenes.filter((row) => row.storyTimeOrder !== null),
+    "departure",
+    "arrival",
+  );
+  const order = await dragDepartureBeforeArrival();
+  const titles = () => order.getAllByTitle(/.+/).map((row) => row.title);
+  await waitFor(() =>
+    expect(useGlobalHistoryStore.getState().canUndo).toBe(true),
+  );
+  expect(
+    scenePatch.mock.calls.map(([patch]) => ({
+      id: patch.targetId,
+      order: patch.storyTimeOrder,
+    })),
+  ).toEqual(expected);
+  expect(titles()).toEqual(["休憩", "出発", "到着", "終点"]);
+  await act(() => useGlobalHistoryStore.getState().undo());
+  expect(titles()).toEqual(["休憩", "到着", "終点", "出発"]);
+  expect(
+    useTreeStore.getState().nodes.map((row) => row.storyTimeOrder),
+  ).toEqual(before.map((row) => row.storyTimeOrder));
+  expect(useGlobalHistoryStore.getState().canUndo).toBe(false);
+});
+
+it("2 件目の保存が失敗したら通知し、読み直した順を列に表示する", async () => {
+  const notify = vi.spyOn(toast, "error");
+  const read = openPanel(true, {
+    withEvent: false,
+    datedScene: false,
+    extraScenes: tiedScenes,
+    failPatchAt: 2,
+  });
+  const order = await dragDepartureBeforeArrival();
+  await waitFor(() =>
+    expect(notify).toHaveBeenCalledWith("操作に失敗しました"),
+  );
+  expect(scenePatch).toHaveBeenCalledTimes(2);
+  await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+  const reloaded: TreeNodeData[] = read.mock.results.at(-1)!.value.scenes;
+  expect(reloaded.map((row) => row.storyTimeOrder)).toEqual([
+    null,
+    "a2",
+    "a2",
+    scenePatch.mock.calls[0][0].storyTimeOrder,
+  ]);
+  expect(order.getAllByTitle(/.+/).map((row) => row.title)).toEqual(
+    computeTimelineSceneOrder(reloaded, "story", "uniform").scenes.map(
+      (row) => row.title,
+    ),
+  );
+});
+
+it("出来事も日付もないときに場面を動かすと、現在の版で temporal_scene_patch を送る", async () => {
+  openPanel(true, {
+    withEvent: false,
+    datedScene: false,
+    extraScenes: [arrival],
+    sceneVersion: 7,
+  });
+  const order = await dragDepartureBeforeArrival();
   await waitFor(() => expect(scenePatch).toHaveBeenCalledTimes(1));
   expect(scenePatch).toHaveBeenCalledWith(
     expect.objectContaining({

@@ -48,12 +48,14 @@ export function buildChronicleSceneOrder(
   nodes: TreeNodeData[],
 ) {
   const live = new Set(inputs.scenes.map(({ sceneId }) => sceneId));
-  return computeTimelineSceneOrder(nodes, "story", "uniform").scenes.filter(
+  const { scenes: all } = computeTimelineSceneOrder(nodes, "story", "uniform");
+  const visible = all.filter(
     (scene) =>
       scene.projectId === inputs.projectId &&
       !scene.archivedAt &&
       live.has(scene.id),
   );
+  return { visible, all };
 }
 
 function chronicleTemporalLayoutInput(

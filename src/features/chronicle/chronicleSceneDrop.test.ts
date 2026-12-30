@@ -3,13 +3,15 @@ import { describe, expect, it } from "vitest";
 import { planTiedStoryTimeDrop } from "@/features/timeline/storyTimeDrop";
 import { planChronicleSceneDrop } from "./chronicleSceneDrop";
 
-const scenes = [
+const all = [
   { id: "a", storyTimeOrder: "a0" },
   { id: "b", storyTimeOrder: "a1" },
   { id: "c", storyTimeOrder: "a1" },
   { id: "d", storyTimeOrder: "a2" },
   { id: "u", storyTimeOrder: null },
 ];
+
+const scenes = { visible: all, all };
 
 describe("planChronicleSceneDrop", () => {
   it.each([
@@ -25,16 +27,18 @@ describe("planChronicleSceneDrop", () => {
     },
   );
 
-  it("同値の間なら Timeline と同じ場面を同じ順で振り直す", () => {
-    expect(planChronicleSceneDrop(scenes, "u", 2)).toEqual(
-      planTiedStoryTimeDrop(scenes.slice(0, 4), "u", "c"),
+  it("同値の間なら表示列の直後の場面を基準に Timeline と同じ順で振り直す", () => {
+    const visible = all.filter(({ id }) => id !== "a" && id !== "d");
+    expect(planChronicleSceneDrop({ visible, all }, "u", 1)).toEqual(
+      planTiedStoryTimeDrop(all.slice(0, 4), "u", "c"),
     );
   });
 
   it("全て未設定でも先頭に置ける", () => {
-    expect(planChronicleSceneDrop([scenes[4]], "u", 0)).toEqual([
-      { id: "u", order: generateKeyBetween(null, null) },
-    ]);
+    const unset = [all[4]];
+    expect(
+      planChronicleSceneDrop({ visible: unset, all: unset }, "u", 0),
+    ).toEqual([{ id: "u", order: generateKeyBetween(null, null) }]);
   });
 
   it("元の位置や一覧にない場面なら書かない", () => {
