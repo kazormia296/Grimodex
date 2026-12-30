@@ -630,6 +630,7 @@ async function projectChronicleCoordinatorResult(
     readonly openRevision: number;
     readonly existingEvents?: readonly ExistingChronicleEventCatalogRecord[];
   },
+  reviewRequest?: ChronicleExtractionRequest,
 ): Promise<{ runId: string }> {
   rememberProposalSetId(result.runId, result.savedProposalSetId);
 
@@ -685,7 +686,8 @@ async function projectChronicleCoordinatorResult(
     };
     taskCounts = runProjection.taskCounts;
   } catch {
-    // Native get_run may be unavailable in unit tests; keep local defaults.
+    // 表示用の既定値を追加送信の根拠にしない。
+    reviewRequest = undefined;
   }
 
   const planned =
@@ -724,6 +726,19 @@ async function projectChronicleCoordinatorResult(
   // The seeds come from the save, which carries no judgement: read Native's
   // bulk-approval judgement once now (B3). A failed read leaves it unknown.
   await refreshChronicleBulkApprovalJudgements();
+  if (
+    reviewRequest &&
+    status === "completed" &&
+    result.snapshot.documents.length
+  ) {
+    try {
+      const { reviewChronicleForeshadows } =
+        await import("@/application/narrative-extraction/chronicleForeshadowReview");
+      await reviewChronicleForeshadows(reviewRequest, result.snapshot);
+    } catch {
+      // 見直しの準備ができなくても、保存済みの年表の抽出は成功のままにする。
+    }
+  }
   return { runId: result.runId };
 }
 
@@ -753,7 +768,11 @@ export async function startChronicleExtraction(
   const result = await runChronicleExtractionCoordinator(coordinatorRequest, {
     useAi: capturedRequest.useAi ?? true,
   });
-  return projectChronicleCoordinatorResult(result, capturedRequest);
+  return projectChronicleCoordinatorResult(
+    result,
+    capturedRequest,
+    capturedRequest.useAi === false ? undefined : coordinatorRequest,
+  );
 }
 
 function errorCodeFrom(error: unknown, fallback: string): string {
@@ -1242,10 +1261,16 @@ export async function resumeChronicleExtraction(
           "NEX_CHRONICLE_RESUME_AUTHORITY_STALE: resumed Run completed outside its captured workspace authority",
         );
       }
-      const projected = await projectChronicleCoordinatorResult(result, {
-        ...scope,
-        existingEvents: currentExistingEvents,
-      });
+      const projected = await projectChronicleCoordinatorResult(
+        result,
+        {
+          ...scope,
+          existingEvents: currentExistingEvents,
+        },
+        captured.candidate.executionMode === "ai"
+          ? coordinatorRequest
+          : undefined,
+      );
       useChronicleExtractionStore
         .getState()
         .completeCandidateResume(captured.candidate.runId);

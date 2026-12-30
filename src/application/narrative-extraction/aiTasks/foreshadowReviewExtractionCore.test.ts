@@ -442,14 +442,15 @@ describe("D4 foreshadow review extraction prep", () => {
     expect(twentyOne.send).not.toHaveBeenCalled();
   });
 
-  it("stops with invalid-input and sends nothing for an excluded foreshadow", async () => {
+  it("送信できる伏線がなければ対象なしで返す", async () => {
     const d = deps();
     expect(
       await run(
         input({ existingForeshadows: [foreshadow({ excludedFromAi: true })] }),
         d,
       ),
-    ).toMatchObject({ ok: false, reason: "invalid-input" });
+    ).toMatchObject({ ok: true, outcome: "no-targets" });
+    expect(promptState.calls).toHaveLength(0);
     expect(d.send).not.toHaveBeenCalled();
   });
 
@@ -949,7 +950,7 @@ describe("D4 foreshadow review extraction prep", () => {
         input({ existingForeshadows: [foreshadow({ excludedFromAi: true })] }),
         deps(),
       ),
-    ).toMatchObject({ ok: false, reason: "invalid-input" });
+    ).toMatchObject({ ok: true, outcome: "no-targets" });
     expect(
       await run(
         input(),
