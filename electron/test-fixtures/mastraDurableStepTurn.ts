@@ -179,7 +179,15 @@ try {
   );
   writeFileSync(path.join(root, "effects.jsonl"), "");
   const time = new Date();
-  const storage = new NativeMemoryStorage(native, projectId);
+  const getSaveRun = () => ({ runId, turnId });
+  const storage = new NativeMemoryStorage(
+    native,
+    projectId,
+    undefined,
+    undefined,
+    undefined,
+    getSaveRun,
+  );
   const resourceId = "mp9-resource";
   await storage.saveResource({
     resource: { id: resourceId, createdAt: time, updatedAt: time },
@@ -222,6 +230,7 @@ try {
               : backend,
           projectId,
           chatSessionId,
+          getSaveRun,
           durableRun: { runId, turnId, assistantMessageId: "mp9-assistant" },
         },
         audit: fixtureAudit(projectId, turnId),

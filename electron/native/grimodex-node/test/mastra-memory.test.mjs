@@ -51,15 +51,35 @@ test("all typed Mastra memory commands roundtrip through the main-only N-API", a
   assert.ok(wire(await backend.memoryThreadRead({
     operation: "get", threadId, resourceId: resource.id,
   })));
+  const key = { runId: "memory-run", turnId: "memory-turn" };
+  await backend.agentRunStart({
+    ...key,
+    projectId: resource.projectId,
+    chatSessionId: threadId,
+    route: "mastra",
+    mastraMemoryTurn: true,
+    originUserMessageId: messageId,
+    modelProviderId: "fixture",
+    modelId: "fixture",
+    endpointHash: "fixture",
+  });
   await backend.memoryMessageWrite({
     operation: "save",
-    messages: [{
-      id: messageId,
-      threadId,
-      role: "user",
-      createdAt: "2026-11-27T00:00:00.000Z",
-      content: { text: "hello" },
-    }],
+    ...key,
+    messages: [
+      {
+        id: messageId,
+        threadId,
+        role: "user",
+        createdAt: "2026-11-27T00:00:00.000Z",
+        content: { text: "hello" },
+      },
+    ],
+  });
+  await backend.agentRunFinishWithoutMessages({
+    runId: key.runId,
+    expectedVersion: 0,
+    target: "completed",
   });
   assert.equal(wire(await backend.memoryMessageRead({
     operation: "byId", messageIds: [messageId],
