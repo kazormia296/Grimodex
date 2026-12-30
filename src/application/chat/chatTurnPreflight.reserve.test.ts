@@ -124,6 +124,7 @@ function preflightPorts(route: ResolvedChatTurnRoute | null) {
     blockIfPolicyOff: () => false,
     blockIfUnlicensed: () => false,
     snapshotAgentTools: () => [],
+    awaitAgentToolCatalog: () => null,
     readSetting: (_key: string, defaultValue: string) => defaultValue,
     translate: (key: string) => key,
     notifyError: vi.fn(),
@@ -334,3 +335,57 @@ describe("公開 Web 検索の予約量（chatTurnPreflight）", () => {
 // この試験の基点（application の送信コードは master と同じ）で測った予約量（token 数）。
 // PR-B の変更で値が変わったら、この試験が落ちる。
 const RESERVE_PINS = { reserve: 423, reserveHermes: 497 };
+
+describe("道具の一覧の読み込みを送信が待つ（chatTurnPreflight）", () => {
+  let restoreContextPreparation: () => void = () => undefined;
+  beforeEach(() => {
+    restoreContextPreparation = registerChatContextPreparation({
+      prepare: async () => {
+        throw new Error("not used by the load-wait test");
+      },
+      isAuthorityCurrent: () => true,
+    });
+  });
+  afterEach(() => {
+    restoreContextPreparation();
+    vi.clearAllMocks();
+  });
+  const route = {
+    ...NATIVE_ROUTE,
+    provider: "openai" as const,
+    capabilities: { ...NATIVE_ROUTE.capabilities, supportsTools: true },
+  };
+
+  it("読み込み前の送信は、読み込みの完了まで決まらない", async () => {
+    setPublicWebSearch(false, route);
+    const { ports } = preflightPorts(route);
+    let finishLoading: () => void = () => undefined;
+    const loading = new Promise<void>((resolve) => {
+      finishLoading = resolve;
+    });
+    const snapshot = vi.fn(() => []);
+    ports.runtime.awaitAgentToolCatalog = () => loading;
+    ports.runtime.snapshotAgentTools = snapshot;
+
+    const decision = createChatTurnPreflight(ports)({ content: "こんにちは" });
+    expect(decision).toBeInstanceOf(Promise);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(snapshot).not.toHaveBeenCalled();
+
+    finishLoading();
+    expect(await decision).not.toBeNull();
+    expect(snapshot).toHaveBeenCalledTimes(1);
+  });
+
+  it("読み込みに失敗したら送らず、エラーを返す", async () => {
+    setPublicWebSearch(false, route);
+    const { ports } = preflightPorts(route);
+    ports.runtime.awaitAgentToolCatalog = () =>
+      Promise.reject(new Error("道具の定義の読み込みに失敗"));
+
+    await expect(
+      createChatTurnPreflight(ports)({ content: "こんにちは" }),
+    ).rejects.toThrow("道具の定義の読み込みに失敗");
+    expect(ports.runtime.releaseSendPreflight).toHaveBeenCalledWith("claim-1");
+  });
+});
