@@ -48,10 +48,13 @@ impl Owner<'_> {
                 return Ok(Some(UNREADABLE));
             };
             let found: Option<String> = conn.query_row(
-                "SELECT p.id FROM codex_entry_phases p JOIN codex_entries e ON p.entry_id=e.id
-                 WHERE e.project_id=?1 AND e.id=?2 AND (p.id=?3 OR p.id IN
-                    (SELECT new_id FROM trash_restored_ids WHERE project_id=?1 AND kind='codex-phase' AND original_id=?3))
-                 ORDER BY p.id=?3 DESC LIMIT 1", [project, entry, target], |r| r.get(0)).optional()?;
+                &format!("{RESTORED_IDS}
+                    SELECT p.id FROM codex_entry_phases p JOIN codex_entries e ON p.entry_id=e.id
+                    WHERE e.project_id=?1 AND e.id=?4 AND p.id IN copies
+                    ORDER BY p.id=?3 DESC LIMIT 1"),
+                [project, "codex-phase", target, entry],
+                |r| r.get(0),
+            ).optional()?;
             let Some(found) = found else {
                 return Ok(Some(MISSING));
             };

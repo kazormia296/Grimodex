@@ -1514,8 +1514,7 @@ fn 場面以外の番号にピンを結ばず保留もしない() -> anyhow::Res
     Ok(())
 }
 
-#[test]
-fn 仕込みと回収が別の場面にある時は両方の復元で組を結ぶ() -> anyhow::Result<()> {
+fn deleted_support_pair() -> anyhow::Result<Database> {
     let db = test_db();
     scene_sql(&db, "INSERT INTO tree_nodes(id,project_id,node_type) VALUES
         ('s','default-project','scene'),('t','default-project','scene');
@@ -1529,6 +1528,12 @@ fn 仕込みと回収が別の場面にある時は両方の復元で組を結�
         let receipt = delete_scene(&db, id)?;
         record(&db, id, "scene", id, &receipt["sceneLinkSnapshots"][0])?;
     }
+    Ok(db)
+}
+
+#[test]
+fn 仕込みと回収が別の場面にある時は両方の復元で組を結ぶ() -> anyhow::Result<()> {
+    let db = deleted_support_pair()?;
     let first = restore(&db, restore_request("s"))?;
     assert_eq!(
         serde_json::to_value(first)?["skippedLinks"],
@@ -1600,6 +1605,213 @@ fn 控えを持たない伏線でも保留の期限を件数で知らせる() ->
         json!([
             {"kind":"payoffScene","reason":"expired","count":1}
         ])
+    );
+    Ok(())
+}
+
+fn trash_foreshadow(db: &Database) -> anyhow::Result<()> {
+    scene_sql(db, "DELETE FROM foreshadows WHERE id='f'")?;
+    create(
+        db,
+        structure_payload("f", "foreshadow", json!({"originalId":"f","title":"F"})),
+    )?;
+    Ok(())
+}
+
+fn assert_support_pair(db: &Database) -> anyhow::Result<()> {
+    assert_eq!(
+        count(db, "SELECT count(*) FROM foreshadow_setup_payoff_links l
+            JOIN foreshadow_setups s ON s.foreshadow_id=l.foreshadow_id AND s.id=l.setup_id
+            JOIN foreshadow_payoffs p ON p.foreshadow_id=l.foreshadow_id AND p.id=l.payoff_id
+            WHERE l.foreshadow_id='restored-foreshadow:f' AND l.setup_id='u' AND l.payoff_id='p'
+              AND s.scene_id='restored-scene:s' AND p.scene_id='restored-scene:t'")?,
+        1
+    );
+    assert_eq!(count(db, "SELECT count(*) FROM trash_pending_links")?, 0);
+    Ok(())
+}
+
+#[test]
+fn 保留の再開で伏線を最後に復元しても仕込みと回収の組を結ぶ() -> anyhow::Result<()> {
+    let db = deleted_support_pair()?;
+    trash_foreshadow(&db)?;
+    for item in ["s", "t", "f"] {
+        restore(&db, restore_request(item))?;
+    }
+    assert_support_pair(&db)
+}
+
+#[test]
+fn 保留の再開で先に復元した伏線の組は元の番号の控えから回収を待つ() -> anyhow::Result<()> {
+    let db = deleted_support_pair()?;
+    trash_foreshadow(&db)?;
+    restore(&db, restore_request("f"))?;
+    let scene = restore(&db, restore_request("s"))?;
+    assert_eq!(
+        serde_json::to_value(scene)?["skippedLinks"],
+        json!([{"kind":"payoffSupport","reason":"pending","count":1}])
+    );
+    restore(&db, restore_request("t"))?;
+    assert_support_pair(&db)
+}
+
+fn trash_scene_again(db: &Database, id: &str) -> anyhow::Result<()> {
+    let deleted = delete_scene(db, id)?;
+    record(db, "again", "scene", id, &deleted["sceneLinkSnapshots"][0])
+}
+
+#[test]
+fn 保留の再開で仕込みの場面を再削除しても元の伏線の組を結ぶ() -> anyhow::Result<()> {
+    let db = deleted_support_pair()?;
+    trash_foreshadow(&db)?;
+    let scene = restore(&db, restore_request("s"))?;
+    trash_scene_again(&db, &scene.new_id)?;
+    restore(&db, restore_request("f"))?;
+    restore(&db, restore_request("again"))?;
+    restore(&db, restore_request("t"))?;
+    assert_eq!(count(&db, "SELECT count(*) FROM foreshadow_setup_payoff_links
+        WHERE foreshadow_id='restored-foreshadow:f' AND setup_id='u' AND payoff_id='p'")?, 1);
+    Ok(())
+}
+
+#[test]
+fn 保留の再開で伏線を再削除しても元の控えから回収を待つ() -> anyhow::Result<()> {
+    let db = deleted_support_pair()?;
+    trash_foreshadow(&db)?;
+    let f = restore(&db, restore_request("f"))?;
+    scene_sql(&db, "DELETE FROM foreshadows")?;
+    create(&db, structure_payload("again", "foreshadow", json!({
+        "originalId":f.new_id, "title":"F"
+    })))?;
+    for item in ["s", "again", "t"] {
+        restore(&db, restore_request(item))?;
+    }
+    assert_eq!(count(&db, "SELECT count(*) FROM foreshadow_setup_payoff_links
+        WHERE foreshadow_id='restored-foreshadow:again' AND setup_id='u' AND payoff_id='p'")?, 1);
+    Ok(())
+}
+
+#[test]
+fn 保留の再開で再削除された場面の番号を待ってピンを結ぶ() -> anyhow::Result<()> {
+    let db = deleted_pin_pair()?;
+    let scene = restore(&db, restore_request("item"))?;
+    trash_scene_again(&db, &scene.new_id)?;
+    let entry = restore(&db, restore_request("entry"))?;
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM trash_pending_links
+            WHERE kind='scene' AND original_id='restored-scene:item'")?,
+        1
+    );
+    let again = restore(&db, restore_request("again"))?;
+    assert_eq!(
+        db.execute(
+            "SELECT * FROM scene_codex_pins WHERE scene_id=?1 AND entry_id=?2",
+            &[json!(again.new_id), json!(entry.new_id)],
+            "all"
+        )?.len(),
+        1
+    );
+    assert_eq!(count(&db, "SELECT count(*) FROM trash_pending_links")?, 0);
+    Ok(())
+}
+
+#[test]
+fn 保留の再開で二度復元した項目とフェーズをたどってアンカーを結ぶ() -> anyhow::Result<()> {
+    let db = test_db();
+    scene_sql(&db, "INSERT INTO tree_nodes(id,project_id,node_type) VALUES ('s','default-project','scene');
+        INSERT INTO codex_entries(id,project_id,type) VALUES ('a','default-project','lore');
+        INSERT INTO codex_entry_phases(id,entry_id,label,anchor_node_id) VALUES ('h','a','H','s');")?;
+    let deleted = delete_scene(&db, "s")?;
+    record(&db, "s", "scene", "s", &deleted["sceneLinkSnapshots"][0])?;
+    for (item, entry, phase) in [
+        ("entry", "a", "h"),
+        ("again", "restored-codex-entry:entry", "restored-phase:entry:0"),
+    ] {
+        scene_sql(&db, "DELETE FROM codex_entries")?;
+        create(&db, structure_payload(item, "codex-entry", json!({
+            "originalId":entry,"category":"lore","name":"名","contextMode":"hidden",
+            "phases":[{"id":phase,"label":"H","contextModeOverride":"hidden"}]
+        })))?;
+        restore(&db, restore_request(item))?;
+    }
+    restore(&db, restore_request("s"))?;
+    assert_eq!(count(&db, "SELECT count(*) FROM codex_entry_phases
+        WHERE id='restored-phase:again:0' AND anchor_node_id='restored-scene:s'")?, 1);
+    Ok(())
+}
+
+fn assert_foreshadow_update(db: &Database, paths: Value) -> anyhow::Result<()> {
+    let events = db.execute(
+        "SELECT e.changed_paths_json FROM narrative_change_events e
+         JOIN narrative_change_transactions t ON t.id=e.transaction_id
+         WHERE t.source_domain='trash.restore' AND t.request_id='restore-request:again'
+           AND e.object_key_json->>'kind'='foreshadow'
+           AND e.object_key_json->>'foreshadowId'='restored-foreshadow:f'
+           AND e.mutation_kind='update' AND e.before_version=0 AND e.after_version=0
+           AND e.before_digest<>e.after_digest",
+        &[],
+        "all",
+    )?;
+    assert_eq!(events.len(), 1);
+    let actual: Value = serde_json::from_str(events[0]["changed_paths_json"].as_str().unwrap())?;
+    assert_eq!(actual, paths);
+    Ok(())
+}
+
+#[test]
+fn 保留の再開で再削除した場面の仕込みと回収先を伏線の台帳に記す() -> anyhow::Result<()> {
+    let db = test_db();
+    scene_sql(&db, "INSERT INTO tree_nodes(id,project_id,node_type) VALUES ('s','default-project','scene');
+        INSERT INTO foreshadows(id,project_id,title,payoff_scene_id,created_at,updated_at)
+            VALUES ('f','default-project','F','s',0,0);
+        INSERT INTO foreshadow_setups(id,foreshadow_id,scene_id,from_pos,to_pos,kind,semantic_key,created_at,updated_at)
+            VALUES ('u','f','s',1,3,'designated_existing','f|s|1|3',4,5);")?;
+    let deleted = delete_scene(&db, "s")?;
+    record(&db, "s", "scene", "s", &deleted["sceneLinkSnapshots"][0])?;
+    trash_foreshadow(&db)?;
+    let scene = restore(&db, restore_request("s"))?;
+    trash_scene_again(&db, &scene.new_id)?;
+    restore(&db, restore_request("f"))?;
+    restore(&db, restore_request("again"))?;
+    assert_eq!(count(&db, "SELECT count(*) FROM foreshadow_setups
+        WHERE scene_id='restored-scene:again' AND foreshadow_id='restored-foreshadow:f'")?, 1);
+    assert_foreshadow_update(&db, json!(["/payoffSceneId", "/setups"]))
+}
+
+#[test]
+fn 保留の再開で再削除した項目の紐づけを伏線の台帳に記す() -> anyhow::Result<()> {
+    let db = test_db();
+    scene_sql(&db, "INSERT INTO codex_entries(id,project_id,type) VALUES ('a','default-project','lore');
+        INSERT INTO foreshadows(id,project_id,title,created_at,updated_at) VALUES ('f','default-project','F',0,0);
+        INSERT INTO foreshadow_codex_links(foreshadow_id,codex_entry_id) VALUES ('f','a');")?;
+    let mut id = "a".to_string();
+    for item in ["entry", "again"] {
+        let receipt = db.with_conn(|conn| {
+            super::super::links::capture(conn, PROJECT, "codex-entry", &id, item)
+        })?;
+        scene_sql(&db, "DELETE FROM codex_entries")?;
+        record(&db, item, "codex-entry", &id, &receipt)?;
+        if item == "entry" {
+            trash_foreshadow(&db)?;
+        } else {
+            restore(&db, restore_request("f"))?;
+        }
+        id = restore(&db, restore_request(item))?.new_id;
+    }
+    assert_foreshadow_update(&db, json!(["/codexEntryIds"]))
+}
+
+#[test]
+fn 保留の再開前に掃除した壊れた行は種類不明として数える() -> anyhow::Result<()> {
+    let db = deleted_pin_pair()?;
+    restore(&db, restore_request("entry"))?;
+    scene_sql(&db, "UPDATE trash_items SET deleted_at=datetime('now');
+        UPDATE trash_pending_links SET rows_json='{', created_at=datetime('now','-2 days')")?;
+    prune(&db, PROJECT.into(), 1, 50)?;
+    let scene = restore(&db, restore_request("item"))?;
+    assert_eq!(
+        serde_json::to_value(scene)?["skippedLinks"],
+        json!([{"kind":"unknown","reason":"expired","count":1}])
     );
     Ok(())
 }

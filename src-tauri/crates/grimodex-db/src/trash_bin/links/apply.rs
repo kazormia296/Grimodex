@@ -1,8 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{btree_map::Entry, BTreeMap};
 
 use super::*;
 mod pending;
 mod references;
+use pending::Resolution;
 use crate::agent_writes::{
     insert_restored_codex_detail, insert_restored_codex_relation, restore_event_participant_in_tx,
     restore_event_reveal_in_tx, restored_cascade_event,
@@ -11,6 +12,13 @@ use crate::canonical_feed_snapshots::{
     canonical_codex_detail_snapshot, canonical_codex_relation_snapshot,
 };
 use crate::codex_relation_keys::build_codex_relation_semantic_key;
+
+// 元の番号と同じ作品・種類の写しをたどる。循環した対応も UNION で一度だけ読む。
+const RESTORED_IDS: &str = "WITH RECURSIVE copies(id) AS (
+    VALUES(?3) UNION
+    SELECT m.new_id FROM trash_restored_ids m JOIN copies c ON c.id=m.original_id
+    WHERE m.project_id=?1 AND m.kind=?2
+)";
 
 const MISSING: &str = "missing";
 const MISMATCH: &str = "mismatch";
@@ -128,55 +136,6 @@ pub(super) fn write(
             None => outcome.unrecorded = true,
         }
     }
-    // 台帳の変更前の写しも、復元済みの伏線の番号から取る。
-    if id != original {
-        for row in snapshot.rows.values_mut().flatten() {
-            if let Some(old) = key(row, "foreshadow_id") {
-                if let Ok(current) = owner.resolve("foreshadow", old)? {
-                    row["foreshadow_id"] = json!(current);
-                }
-            }
-        }
-    }
-    let ids = |field: &str| {
-        snapshot
-            .rows
-            .values()
-            .flatten()
-            .filter_map(|r| key(r, field))
-            .collect::<Vec<_>>()
-    };
-    // 写しが取れない相手は、その紐づけだけを書かない。
-    let mut before = Vec::new();
-    let mut unreadable_peers = BTreeSet::new();
-    for field in ["event_id", "foreshadow_id"] {
-        for peer in ids(field).into_iter().collect::<BTreeSet<_>>() {
-            let one = [peer];
-            let (events, foreshadows): (&[&str], &[&str]) = if field == "event_id" {
-                (&one, &[])
-            } else {
-                (&[], &one)
-            };
-            match crate::reference_cascade_feed::collect_for_link_restore(
-                conn,
-                project,
-                events,
-                foreshadows,
-            ) {
-                Ok(cascade) => {
-                    before.push(cascade);
-                    // 版を照合して書くので、版が数でない相手は読めない扱いにする。
-                    if unversioned(conn, field, peer)? {
-                        unreadable_peers.insert((field, peer));
-                    }
-                }
-                Err(error) if unreadable_data(&error) => {
-                    unreadable_peers.insert((field, peer));
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    }
     for (name, count) in &snapshot.unreadable {
         if *count > 0 {
             outcome.skip(name, UNREADABLE, *count);
@@ -200,12 +159,6 @@ pub(super) fn write(
             }
             if withhold_sessions && matches!(name.as_str(), "spotlight" | "anchor") {
                 outcome.skip(name, WITHHELD, 1);
-                continue;
-            }
-            if ["event_id", "foreshadow_id"].iter().any(|&field| {
-                key(row, field).is_some_and(|peer| unreadable_peers.contains(&(field, peer)))
-            }) {
-                outcome.skip(name, UNREADABLE, 1);
                 continue;
             }
             let reason = if id != original && owner.target(name, row).is_some() {
@@ -237,10 +190,53 @@ pub(super) fn write(
     {
         owner.rebuild_tags()?;
     }
-    for cascade in before {
-        outcome.events.extend(cascade.update_events(conn, project)?);
-    }
+    outcome.append_changes(conn, project)?;
     Ok(outcome)
+}
+
+impl Outcome {
+    // 通常の復元と保留の再開のどちらも、番号を解決してから最初の書込みの前に一度だけ控える。
+    fn collect_before(&mut self, owner: &Owner<'_>, row: &Value) -> anyhow::Result<Skip> {
+        for field in ["event_id", "foreshadow_id"] {
+            let Some(mut peer) = key(row, field) else {
+                continue;
+            };
+            if field == "foreshadow_id" && owner.kind == "foreshadow" {
+                peer = owner.id;
+            }
+            let before = match self.before.entry((field, peer.to_owned())) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let one = [peer];
+                    let (events, foreshadows): (&[&str], &[&str]) = if field == "event_id" {
+                        (&one, &[])
+                    } else {
+                        (&[], &one)
+                    };
+                    let cascade = crate::reference_cascade_feed::collect_for_link_restore(
+                        owner.conn, owner.project, events, foreshadows,
+                    );
+                    entry.insert(match cascade {
+                        Ok(before) if !unversioned(owner.conn, field, peer)? => Some(before),
+                        Ok(_) => None,
+                        Err(error) if unreadable_data(&error) => None,
+                        Err(error) => return Err(error),
+                    })
+                }
+            };
+            if before.is_none() {
+                return Ok(Some(UNREADABLE));
+            }
+        }
+        Ok(None)
+    }
+
+    fn append_changes(&mut self, conn: &Connection, project: &str) -> anyhow::Result<()> {
+        for cascade in std::mem::take(&mut self.before).into_values().flatten() {
+            self.events.extend(cascade.update_events(conn, project)?);
+        }
+        Ok(())
+    }
 }
 
 fn unversioned(conn: &Connection, field: &str, peer: &str) -> rusqlite::Result<bool> {
@@ -427,6 +423,9 @@ impl Owner<'_> {
         let undo = id == self.original;
         let snippet = self.kind == "snippet";
         let codex = self.kind == "codex-entry";
+        if let Some(reason) = outcome.collect_before(self, row)? {
+            return Ok(Some(reason));
+        }
         let invalid = Ok(Some(UNREADABLE));
         let changed = match name {
             "childEntry" | "povCharacter" | "location" | "phaseAnchor" | "snippetScene"
@@ -465,16 +464,7 @@ impl Owner<'_> {
                 let Some(scene) = key(row, "payoff_scene_id") else {
                     return invalid;
                 };
-                let before = crate::reference_cascade_feed::collect_for_link_restore(
-                    conn,
-                    project,
-                    &[],
-                    &[id],
-                )?;
-                let changed =
-                    crate::foreshadow::restore_payoff_scene_in_tx(conn, project, id, scene)?;
-                outcome.events.extend(before.update_events(conn, project)?);
-                changed
+                crate::foreshadow::restore_payoff_scene_in_tx(conn, project, id, scene)?
             }
             "setups" | "payoffs" | "payoffScene" | "payoffSupport" if self.kind == "scene" => {
                 let Some(foreshadow) = key(row, "foreshadow_id") else {
@@ -492,27 +482,12 @@ impl Owner<'_> {
                     if name != "payoffSupport" && row["scene_id"] != self.original {
                         return invalid;
                     }
-                    let before = if name == "payoffSupport" && row.get("support_scene_id").is_some()
-                    {
-                        Some(crate::reference_cascade_feed::collect_for_link_restore(
-                            conn,
-                            project,
-                            &[],
-                            &[foreshadow],
-                        )?)
-                    } else {
-                        None
-                    };
-                    let reason = crate::narrative_extraction::restore_foreshadow_scene_link(
+                    return crate::narrative_extraction::restore_foreshadow_scene_link(
                         conn,
                         name,
                         writer_row(row),
                         id,
-                    )?;
-                    if let Some(before) = before {
-                        outcome.events.extend(before.update_events(conn, project)?);
-                    }
-                    return Ok(reason);
+                    );
                 }
             }
             "sceneEvent" if self.kind == "scene" && row["scene_id"] == self.original => {
@@ -1007,7 +982,7 @@ pub(in crate::trash_bin) fn finish(
         let Some(peer) = key(&row, field) else {
             continue;
         };
-        if matches!(owner.resolve(peer_kind, peer)?, Err(MISSING)) {
+        if matches!(owner.resolve(peer_kind, peer)?, Resolution::Skip(MISSING)) {
             continue;
         }
         if name == "phaseAnchor" && owner.peer("tree_nodes", peer)?.is_none() {
@@ -1018,5 +993,6 @@ pub(in crate::trash_bin) fn finish(
             outcome.skip(name, reason, 1);
         }
     }
-    pending::resume(&owner, outcome)
+    pending::resume(&owner, outcome)?;
+    outcome.append_changes(conn, project)
 }

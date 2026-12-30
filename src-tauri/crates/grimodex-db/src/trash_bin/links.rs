@@ -50,6 +50,7 @@ struct Snapshot {
 #[derive(Default)]
 pub(crate) struct Outcome {
     wrote_links: bool,
+    before: BTreeMap<(&'static str, String), Option<crate::reference_cascade_feed::ReferenceCascade>>,
     pub events: Vec<NarrativeChangeEventInput>,
     pub skipped: Vec<SkippedLink>,
     pub expired: bool,
@@ -676,10 +677,11 @@ pub(super) fn prune_pending(
         let mut rows = stmt.query([project, &bound])?;
         while let Some(row) = rows.next()? {
             let name = snapshot_json(row, 2)?;
+            let name = if name.trim().is_empty() { "unknown" } else { &name };
             removed
                 .entry((row.get(0)?, row.get(1)?))
                 .or_default()
-                .skip(&name, reason, 1);
+                .skip(name, reason, 1);
         }
     }
     for ((kind, original), counts) in removed {
