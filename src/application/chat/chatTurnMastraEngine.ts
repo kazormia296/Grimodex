@@ -109,6 +109,7 @@ export interface MastraTurnAdmissionInput {
 }
 
 export interface MastraTurnExecutionContext {
+  automatic?: boolean;
   turnId: string;
   chatSessionId: string;
   projectId: string;
@@ -299,6 +300,19 @@ function toAgentLoopResult(
   };
 }
 
+function waitForAdmissionRetry(signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, 1000);
+    signal.addEventListener("abort", finish);
+  });
+}
+
 let gateClosedObserved = false;
 
 type RuntimeAdmission = Pick<
@@ -313,6 +327,7 @@ export function createMastraTurnAttempt(
   runtimeValues: MastraTurnEngineRuntimeValues,
 ): MastraTurnAttempt | null {
   if (
+    !input.chatSessionId ||
     !shouldUse({
       provider: input.provider,
       chatSessionId: input.chatSessionId,
@@ -321,12 +336,12 @@ export function createMastraTurnAttempt(
       tools: input.tools.map((tool) => tool.name),
       mainToolNames: MASTRA_MAIN_TOOL_NAMES,
       gateClosedObserved,
-      pendingStart: runtime.hasActiveMastraTurn(),
+      pendingStart: runtime.hasActiveMastraTurn(input.chatSessionId),
       hasAttachments: hasAttachments(input.userMessage),
       toolProtocol: input.toolProtocol,
       publicWebSearch: input.publicWebSearch,
     }) ||
-    !runtime.claimMastraTurn(input.turnId)
+    !runtime.claimMastraTurn(input.turnId, input.chatSessionId)
   ) {
     return null;
   }
@@ -609,14 +624,29 @@ export function createMastraTurnAttempt(
           ReturnType<typeof dependencies.startMastraAgentTurn>
         >;
         try {
-          outcome = await dependencies.startMastraAgentTurn(request, () => {
-            // Cancel uses a separate IPC lane. A cancellation that precedes
-            // the start's queue slot must prevent dispatch to Main entirely.
-            context.checkRunningAuthority();
-            if (context.signal.aborted) return false;
-            dispatched = true;
-            return true;
-          });
+          // 保存や Native の終了は表示側から分からない。未受理の同じ要求だけを再確認する。
+          for (;;) {
+            outcome = await dependencies.startMastraAgentTurn(request, () => {
+              context.checkRunningAuthority();
+              if (context.signal.aborted) return false;
+              dispatched = true;
+              return true;
+            });
+            if (
+              outcome.kind !== "refused" ||
+              shownText ||
+              !context.automatic ||
+              (outcome.reason !== "capacity" && outcome.reason !== "busy")
+            )
+              break;
+            dispatched = false;
+            await waitForAdmissionRetry(context.signal);
+            if (context.signal.aborted) {
+              outcome = { kind: "cancelled-before-dispatch" };
+              break;
+            }
+            context.assertAuthority();
+          }
         } catch (error) {
           if (!dispatched && context.signal.aborted) {
             startInvoked = false;
@@ -635,7 +665,8 @@ export function createMastraTurnAttempt(
         if (outcome.kind === "refused") {
           dependencies.abandonPendingAiAuditExecution(input.turnId);
           auditReservation = false;
-          if (context.stream) throw new Error("MASTRA_AGENT_TURN_FAILED");
+          if (context.stream || outcome.reason === "capacity")
+            throw new Error("MASTRA_AGENT_TURN_FAILED");
           if (outcome.reason === "gate-closed") gateClosedObserved = true;
           // Reply text is already shown: the turn fails here, and `admitted` stays
           // true, as for the other throws after dispatch. The legacy path would run

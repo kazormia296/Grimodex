@@ -13,25 +13,49 @@ import type { ChatState } from "./chatStoreTypes";
 import type { ChatTurnStoreActionCompositionPorts } from "./chatTurnStoreActions";
 
 type Options = NonNullable<Parameters<ChatState["sendMessage"]>[2]>;
+type Scope = Pick<ChatState, "activeSceneId" | "chatScope" | "scopeAnchorId">;
+export type ChatRetryTarget = Readonly<
+  Scope & Pick<ChatState, "activeProjectId" | "activeSessionId">
+>;
+
+export function matchesRetryTarget(state: ChatState, target: ChatRetryTarget) {
+  return (
+    target.activeSessionId !== null &&
+    state.activeSessionId === target.activeSessionId &&
+    state.activeProjectId === target.activeProjectId &&
+    state.activeSceneId === target.activeSceneId &&
+    state.chatScope === target.chatScope &&
+    state.scopeAnchorId === target.scopeAnchorId
+  );
+}
 
 export function createChatRateLimitRetry(
   ports: ChatTurnStoreActionCompositionPorts,
 ) {
   const { get, set, subscribe } = ports;
-  let pending:
-    | { cancel: (stopping?: boolean) => boolean; detach(): void }
-    | undefined;
+  const pending = new Map<
+    string | null,
+    { cancel(stopping?: boolean): boolean; detach(): void; scheduled: boolean }
+  >();
 
   function reserve(
     control: TurnControl,
     text: string,
-    instruction?: string,
-    options?: Options,
+    instruction: string | undefined,
+    options: Options | undefined,
+    { activeSceneId, chatScope, scopeAnchorId }: Scope,
   ) {
     const {
       sessionId,
       request: { projectId, workspace },
     } = control;
+    const target: ChatRetryTarget = Object.freeze({
+      activeSessionId: sessionId,
+      activeProjectId: projectId,
+      activeSceneId,
+      chatScope,
+      scopeAnchorId,
+    });
     const attempt = (options?._rateLimitRetry ?? 0) + 1;
     const admitted = canScheduleQuiescenceMutation();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -40,11 +64,9 @@ export function createChatRateLimitRetry(
     // 対象を移った回の保存判定が終わるまで、停止では札だけを外す。
     let decidingPreservation = true;
     let cancelled = false;
-    const current = () => pending === ticket;
+    const current = () => pending.get(sessionId) === ticket;
     const sameTarget = () =>
-      sessionId !== null &&
-      get().activeSessionId === sessionId &&
-      get().activeProjectId === projectId &&
+      matchesRetryTarget(get(), target) &&
       isCapturedWorkspaceCurrent(workspace);
     const allowed = () =>
       sameTarget() &&
@@ -62,14 +84,18 @@ export function createChatRateLimitRetry(
       }
     };
     const detach = () => {
-      pending = undefined;
+      if (current()) pending.delete(sessionId);
       clearTimeout(timer);
       unsubscribe.forEach((off) => off());
     };
     const release = () => {
       if (!current()) return false;
       detach();
-      if (get().isRateLimitRetryPending)
+      const state = get();
+      if (
+        state.isRateLimitRetryPending &&
+        !pending.get(state.activeSessionId)?.scheduled
+      )
         set({ isRateLimitRetryPending: false });
       return true;
     };
@@ -80,7 +106,7 @@ export function createChatRateLimitRetry(
       release();
       return !decidingPreservation && restore();
     };
-    const ticket = { cancel, detach };
+    const ticket = { cancel, detach, scheduled: false };
     const check = () => {
       if (!sameTarget()) cancel();
     };
@@ -92,8 +118,8 @@ export function createChatRateLimitRetry(
       }),
     ];
     // 受付前に次の 429 が届いたときも、本文は新しい札だけが持つ。
-    pending?.detach();
-    pending = ticket;
+    pending.get(sessionId)?.detach();
+    pending.set(sessionId, ticket);
     return {
       release,
       cancel,
@@ -110,6 +136,7 @@ export function createChatRateLimitRetry(
         }
         const fail = () => {
           if (!current()) return;
+          if (!sameTarget()) return cancel();
           detach();
           set({ isRateLimitRetryPending: false, error });
           restore();
@@ -119,7 +146,7 @@ export function createChatRateLimitRetry(
           if (!current()) return;
           retry = createRetryRun(
             ports,
-            { attempt, current, allowed, detach, release, restore },
+            { target, attempt, current, allowed, detach, release, restore },
             text,
             instruction,
             options,
@@ -130,12 +157,14 @@ export function createChatRateLimitRetry(
           if (!retry) return fail();
           void retry.run().catch(() => {});
         }, 10_000);
+        ticket.scheduled = true;
         set({ isRateLimitRetryPending: true });
       },
     };
   }
   return {
     reserve,
-    cancel: (stopping = false) => pending?.cancel(stopping) ?? false,
+    cancel: (stopping = false) =>
+      pending.get(get().activeSessionId)?.cancel(stopping) ?? false,
   };
 }

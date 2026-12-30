@@ -92,7 +92,8 @@ export function isMastraAgentTurnCommand(
  * - `restricted`: the profile is restricted (3c's owner; before that the
  *   profile gate refuses `start` as an `old-external-ai` denial).
  * - `unsupported`: Main cannot run this turn (3b: there is no owner yet).
- * - `busy`: the session already has a turn, or a limit of turns is reached.
+ * - `busy`: duplicate turn/session or workspace switch in progress.
+ * - `capacity` (start only): sender or global turn limit reached.
  * - `sender-refused`: the sender, its window or the caller identity is not
  *   one Main issued.
  * - `invalid`: the request is not the exact wire below.
@@ -105,8 +106,8 @@ export const MASTRA_AGENT_TURN_REFUSAL_REASONS = [
   "sender-refused",
   "invalid",
 ] as const;
-export type MastraAgentTurnRefusalReason =
-  (typeof MASTRA_AGENT_TURN_REFUSAL_REASONS)[number];
+type CommonRefusalReason = (typeof MASTRA_AGENT_TURN_REFUSAL_REASONS)[number];
+export type MastraAgentTurnRefusalReason = CommonRefusalReason | "capacity";
 
 export const MASTRA_AGENT_TURN_BASE_PROVIDERS = [
   "anthropic",
@@ -521,7 +522,7 @@ export type MastraAgentTurnCancelResult =
   | {
       readonly status: "refused";
       readonly command: "cancel";
-      readonly reason: MastraAgentTurnRefusalReason;
+      readonly reason: CommonRefusalReason;
     }
   | {
       readonly status: "ok";
@@ -582,9 +583,10 @@ export function mastraAgentTurnRefusalValue(
   command: MastraAgentTurnCommand,
   reason: MastraAgentTurnRefusalReason,
 ): MastraAgentTurnStartResult | MastraAgentTurnCancelResult {
-  return command === MASTRA_AGENT_TURN_START_COMMAND
-    ? { status: "refused", command: "start", reason }
-    : { status: "refused", command: "cancel", reason };
+  if (command === MASTRA_AGENT_TURN_START_COMMAND)
+    return { status: "refused", command: "start", reason };
+  if (reason === "capacity") throw new TypeError("Invalid cancel refusal");
+  return { status: "refused", command: "cancel", reason };
 }
 
 // ---------------------------------------------------------------------------
@@ -1702,9 +1704,7 @@ export function parseMastraAgentTurnAnswerResult(
 // The check of a result (the renderer's wrapper).
 // ---------------------------------------------------------------------------
 
-function isRefusalReason(
-  value: unknown,
-): value is MastraAgentTurnRefusalReason {
+function isRefusalReason(value: unknown): value is CommonRefusalReason {
   return (MASTRA_AGENT_TURN_REFUSAL_REASONS as readonly unknown[]).includes(
     value,
   );
@@ -1876,7 +1876,8 @@ export function parseMastraAgentTurnStartResult(
   if (entries.get("status") === "refused") {
     return sameKeys(entries, ["status", "command", "reason"]) &&
       entries.get("command") === "start" &&
-      isRefusalReason(entries.get("reason"))
+      (entries.get("reason") === "capacity" ||
+        isRefusalReason(entries.get("reason")))
       ? (value as MastraAgentTurnStartResult)
       : null;
   }

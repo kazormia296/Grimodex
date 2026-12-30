@@ -84,7 +84,9 @@ vi.mock("@/features/chat/contextBuilder", () => ({}));
 vi.mock("@/features/ai-usage/inputTokenDrift", () => ({}));
 vi.mock("@/features/chat/agent/askUser", () => ({}));
 vi.mock("@/features/chat/agent/chatAgentIrAvailability", () => ({}));
-vi.mock("@/features/chat/agent/uiOperationTools", () => ({}));
+vi.mock("@/features/chat/agent/uiOperationTools", () => ({
+  UI_OPERATION_TOOL_NAMES: [],
+}));
 vi.mock("../../src/application/chat/chatSessionAuthority", () => ({}));
 vi.mock("../../src/application/chat/researchExposure", () => ({}));
 vi.mock("../../src/application/chat/chatTurnPayload", () => ({}));

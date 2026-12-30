@@ -54,6 +54,34 @@ export function overlayAgentRows(
   );
 }
 
+export function removeTurnRows(
+  set: ChatStoreSet,
+  user: ChatMessage,
+  assistantId: string,
+  keepCapturedHuman: boolean,
+  reusesUserRow: boolean,
+) {
+  set((state) => {
+    const messages = state.messages.filter(
+      (message) =>
+        message.id !== assistantId &&
+        (keepCapturedHuman || reusesUserRow || message.id !== user.id),
+    );
+    if (
+      keepCapturedHuman &&
+      !messages.some((message) => message.id === user.id)
+    )
+      messages.push(user);
+    return {
+      messages,
+      streamingDraft:
+        state.streamingDraft?.messageId === assistantId
+          ? null
+          : state.streamingDraft,
+    };
+  });
+}
+
 export type SourceUserRow = Pick<ChatMessage, "id" | "createdAt" | "metadata">;
 
 /** 一覧に回の user 行と返答の行を足す。元の user 行が一覧にあれば足さない。 */

@@ -5,7 +5,7 @@ import {
   createTurnControl,
   createTurnRequest,
 } from "@/features/chat/turn/turnCoordinator";
-import { createChatTurnLifecycle } from "./chatTurnLifecycle";
+import { createChatTurnLifecycle, stopTargetTurnId } from "./chatTurnLifecycle";
 import { createChatTurnRuntime } from "./chatTurnRuntime";
 
 vi.mock("@/lib/tauri", () => ({
@@ -18,7 +18,10 @@ vi.mock("@/lib/tauri", () => ({
 function lifecycle(turnRuntime = {}) {
   return createChatTurnLifecycle({
     set: vi.fn(),
-    get: () => ({ _cancelPendingUserQuestion: vi.fn() }),
+    get: () => ({
+      activeSessionId: "session-1",
+      _cancelPendingUserQuestion: vi.fn(),
+    }),
     turnRuntime,
     isCapturedWorkspaceCurrent: vi.fn(),
     getCurrentProjectId: vi.fn(),
@@ -144,26 +147,64 @@ describe("captureRouteIsEligible", () => {
 });
 
 describe("stopGeneration", () => {
+  it("停止の対象は表示中の会話と一致する回の ID に限る", () => {
+    const { control } = activeAgentTurn();
+    expect(stopTargetTurnId("session-1", control)).toBe("turn-1");
+    expect(stopTargetTurnId("session-2", control)).toBeNull();
+    expect(stopTargetTurnId("session-1", null)).toBeNull();
+  });
+
+  it("表示中の回だけに停止を届け、裏の回の版・経路・後片付けを保つ", () => {
+    const { runtime, control, stopGeneration, stopGenerationVersion } =
+      activeAgentTurn();
+    const other = createTurnControl({
+      ...control,
+      request: createTurnRequest({
+        ...control.request,
+        requestId: "turn-2",
+        sessionId: "session-2",
+      }),
+    });
+    expect(runtime.coordinator.claim(other)).toBe(true);
+    const first = vi.fn();
+    const second = vi.fn();
+    runtime.setPendingDeltaFlusher(first, control);
+    runtime.setPendingDeltaFlusher(second, other);
+    const route = eligibilityInput("http://127.0.0.1:1234/v1").turnRoute;
+    runtime.setActiveRoute(route, control);
+    runtime.setActiveRoute(route, other);
+    runtime.clearActiveRouteIf(route, control);
+    expect(runtime.activeRoute(control)).toBeNull();
+    expect(runtime.activeRoute(other)).toBe(route);
+    stopGeneration();
+    expect(first).toHaveBeenCalledOnce();
+    expect(second).not.toHaveBeenCalled();
+    expect(control.aborted).toBe(true);
+    expect(other.aborted).toBe(false);
+    expect(stopGenerationVersion("session-1")).toBe(1);
+    expect(stopGenerationVersion("session-2")).toBe(0);
+  });
+
   it("同じ ID でも control ごとに登録を分け、停止した回だけを枠の解放後に片付ける", () => {
     const { runtime, control: first, stopGeneration } = activeAgentTurn();
     const second = createTurnControl({ ...first, surface: "chat" });
     const previous = vi.fn();
-    runtime.setPendingDeltaFlusher(previous);
-    runtime.setStoppedStreamFinalizer(previous);
-    runtime.setStreamCleanup(previous);
+    runtime.setPendingDeltaFlusher(previous, first);
+    runtime.setStoppedStreamFinalizer(previous, first);
+    runtime.setStreamCleanup(previous, first);
     runtime.coordinator.release(first);
     expect(runtime.coordinator.claim(second)).toBe(true);
     second.transportStarted = true;
 
     const order: string[] = [];
-    runtime.setPendingDeltaFlusher(previous);
-    runtime.setPendingDeltaFlusher(() => order.push("flush"));
-    runtime.clearPendingDeltaFlusherIf(previous);
-    runtime.setStoppedStreamFinalizer(() => order.push("finalize"));
+    runtime.setPendingDeltaFlusher(previous, second);
+    runtime.setPendingDeltaFlusher(() => order.push("flush"), second);
+    runtime.clearPendingDeltaFlusherIf(previous, second);
+    runtime.setStoppedStreamFinalizer(() => order.push("finalize"), second);
     runtime.setStreamCleanup(() => {
-      expect(runtime.coordinator.current()).toBeNull();
+      expect(runtime.coordinator.current(second.sessionId)).toBeNull();
       order.push("cleanup");
-    });
+    }, second);
 
     expect(runtime.finalizersFor(first)).toMatchObject({
       flushPendingDelta: previous,
@@ -190,7 +231,7 @@ describe("stopGeneration", () => {
     expect(causeAtAbort).toHaveBeenCalledExactlyOnceWith("project_switch");
     expect(control.stopCause).toBe("project_switch");
 
-    expect(runtime.coordinator.current()).toBe(control);
+    expect(runtime.coordinator.current(control.sessionId)).toBe(control);
     stopGeneration("window_close");
     expect(control.stopCause).toBe("project_switch");
   });
@@ -198,7 +239,7 @@ describe("stopGeneration", () => {
   it("does not record a stop cause for an already aborted turn", () => {
     const { control, runtime, stopGeneration } = activeAgentTurn();
     expect(runtime.coordinator.abort(control)).toBe(true);
-    expect(runtime.coordinator.current()).toBe(control);
+    expect(runtime.coordinator.current(control.sessionId)).toBe(control);
 
     stopGeneration("project_switch");
 

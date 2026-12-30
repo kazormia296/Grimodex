@@ -5916,7 +5916,7 @@ describe("re-entry and limits (DR-MP3-4)", () => {
           startRequest(uuid(), { chatSessionId: "over" }),
         ),
       ),
-    ).toBe("busy");
+    ).toBe("capacity");
     // Other senders fill the rest; the total stops the next.
     for (
       let i = 0;
@@ -5933,7 +5933,7 @@ describe("re-entry and limits (DR-MP3-4)", () => {
     const last = h.newContext();
     expect(
       refusalReason(await h.owner.start(last.context, startRequest(uuid()))),
-    ).toBe("busy");
+    ).toBe("capacity");
     for (const hold of h.nativeSends) hold.resolve(JSON.stringify(RESPONSE));
     await Promise.all(running);
     expect(h.owner.slotsInUse()).toBe(0);
@@ -11744,6 +11744,39 @@ describe("the session-plan link of a proposal (D9a, D50, D51)", () => {
       taskId: "task-1",
       outcome: "proposed",
     });
+  });
+
+  it("作業場の切替は、委譲した提案の結果を手順に書き終わるまで待つ", async () => {
+    const gate = deferred<void>();
+    const settle = vi.fn(() => gate.promise);
+    const link = vi
+      .fn<SessionPlanProposalPort["link"]>()
+      .mockResolvedValue({ taskId: "task-1" });
+    const { h, context, started } = await startProposalTurn(
+      { stagingIdOf: agentAuthorityStagingIdFor, link, settle },
+      {},
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    await h.owner.answer(
+      context,
+      resultFor(question, { stagingId: link.mock.calls[0]![0].stagingId }),
+    );
+    await vi.waitFor(() => expect(settle).toHaveBeenCalledOnce());
+    const switched = vi.fn();
+    const switching = h.owner.quiesceForWorkspaceSwitch();
+    void switching.then(switched);
+    try {
+      await expect(started).rejects.toThrow("ABORTED: workspace-switch");
+      await flush();
+      expect(switched).not.toHaveBeenCalled();
+      expect(h.owner.slotsInUse()).toBe(1);
+    } finally {
+      gate.resolve();
+      await (await switching).resume(false);
+    }
+    expect(h.owner.slotsInUse()).toBe(0);
   });
 
   it.each(["停止", "権限喪失"])(

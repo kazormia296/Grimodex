@@ -2162,14 +2162,9 @@ export function createMastraTurnOwner(
       throw new Error("MASTRA_AGENT_TURN_FAILED");
     if (switchDepth > 0 || options.memoryOwner?.accepting === false)
       return refusal("busy");
-    if (
-      attached.has(request.turnId) ||
-      active ||
-      senderCount(sender.id) >= perSenderMax ||
-      slots.size >= totalMax
-    ) {
-      return refusal("busy");
-    }
+    if (attached.has(request.turnId) || active) return refusal("busy");
+    if (senderCount(sender.id) >= perSenderMax || slots.size >= totalMax)
+      return refusal("capacity");
     return null;
   };
 
@@ -2940,14 +2935,20 @@ export function createMastraTurnOwner(
             assertLive(turn);
             if (linking && stagingId && linked) {
               // D51(a)・D14：生きている turn の中でだけ、proposed に更新する。
-              await linking.settle({
-                backend,
-                projectId: turn.projectId,
-                chatSessionId: turn.chatSessionId,
-                stagingId,
-                taskId: linked.taskId,
-                outcome: "proposed",
-              });
+              const finish = turn.writes.open().start();
+              try {
+                await linking.settle({
+                  backend,
+                  projectId: turn.projectId,
+                  chatSessionId: turn.chatSessionId,
+                  stagingId,
+                  taskId: linked.taskId,
+                  outcome: "proposed",
+                });
+              } finally {
+                finish();
+                releaseSlotIfIdle(turn);
+              }
             }
             const text = JSON.stringify(result.content);
             return {
@@ -3104,7 +3105,10 @@ export function createMastraTurnOwner(
             assertActionLive(turn);
             const executionId = turn.handle?.executionId;
             // 委譲は窓の先頭で承認を取り、許可を得てから作品の書込み順を待つ。
-            if (name === "apply_ai_tree_plan" || name === "propose_scene_body") {
+            if (
+              name === "apply_ai_tree_plan" ||
+              name === "propose_scene_body"
+            ) {
               return withWindowInteraction(turn, (open) =>
                 executeWrite(name, args, toolCallId, executionId, open),
               );

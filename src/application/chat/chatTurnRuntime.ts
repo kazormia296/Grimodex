@@ -44,13 +44,22 @@ export interface ChatTurnRuntime {
   hasPendingTurns: () => boolean;
   awaitPendingTurns: () => Promise<void>;
   scheduleInputPinnedRefresh: (refresh: () => void) => void;
-  claimSendPreflight: (scopeKey: string) => string | null;
+  claimSendPreflight: (
+    scopeKey: string,
+    sessionId: string | null,
+  ) => string | null;
   releaseSendPreflight: (claimId: string) => void;
   isSendPreflightCurrent: (claimId: string) => boolean;
-  clearSendPreflight: () => void;
-  setActiveRoute: (route: ResolvedChatTurnRoute | null) => void;
-  activeRoute: () => ResolvedChatTurnRoute | null;
-  clearActiveRouteIf: (route: ResolvedChatTurnRoute | null) => void;
+  clearSendPreflight: (sessionId: string | null) => void;
+  setActiveRoute: (
+    route: ResolvedChatTurnRoute | null,
+    control: TurnControl,
+  ) => void;
+  activeRoute: (control: TurnControl) => ResolvedChatTurnRoute | null;
+  clearActiveRouteIf: (
+    route: ResolvedChatTurnRoute | null,
+    control: TurnControl,
+  ) => void;
   shouldAbortMastraTurn: (input: {
     explicitlyAborted: boolean;
     isCurrentTurn: boolean;
@@ -63,21 +72,33 @@ export interface ChatTurnRuntime {
   tryMastraTurn: (
     input: import("./chatTurnMastraEngine").MastraTurnAdmissionInput,
   ) => Promise<import("./chatTurnMastraEngine").MastraTurnAttempt | null>;
-  claimMastraTurn: (turnId: string) => boolean;
-  hasActiveMastraTurn: () => boolean;
+  claimMastraTurn: (turnId: string, sessionId: string) => boolean;
+  hasActiveMastraTurn: (sessionId: string | null) => boolean;
   releaseMastraTurn: (turnId: string) => void;
   finalizersFor: (
     control: TurnControl,
   ) => Readonly<StreamFinalizers> | undefined;
-  setStreamCleanup: (cleanup: (() => void) | null) => void;
-  clearStreamCleanupIf: (cleanup: () => void) => void;
-  runStreamCleanup: () => void;
-  setPendingDeltaFlusher: (flush: (() => void) | null) => void;
-  clearPendingDeltaFlusherIf: (flush: () => void) => void;
-  flushPendingDelta: () => void;
-  setStoppedStreamFinalizer: (finalize: (() => void) | null) => void;
-  clearStoppedStreamFinalizerIf: (finalize: () => void) => void;
-  finalizeStoppedStream: () => void;
+  setStreamCleanup: (
+    cleanup: (() => void) | null,
+    control: TurnControl,
+  ) => void;
+  clearStreamCleanupIf: (cleanup: () => void, control: TurnControl) => void;
+  runStreamCleanup: (control: TurnControl) => void;
+  setPendingDeltaFlusher: (
+    flush: (() => void) | null,
+    control: TurnControl,
+  ) => void;
+  clearPendingDeltaFlusherIf: (flush: () => void, control: TurnControl) => void;
+  flushPendingDelta: (control: TurnControl) => void;
+  setStoppedStreamFinalizer: (
+    finalize: (() => void) | null,
+    control: TurnControl,
+  ) => void;
+  clearStoppedStreamFinalizerIf: (
+    finalize: () => void,
+    control: TurnControl,
+  ) => void;
+  finalizeStoppedStream: (control: TurnControl) => void;
 }
 
 export function createChatTurnRuntime(options?: {
@@ -92,24 +113,17 @@ export function createChatTurnRuntime(options?: {
       ? productionPendingCompletedTurnPersistence
       : createPendingCompletedTurnPersistenceRegistry());
   let inputPinnedRefreshTimer: ReturnType<typeof setTimeout> | null = null;
-  let sendPreflightClaimId: string | null = null;
-  let sendPreflightClaimScopeKey: string | null = null;
-  let activeTurnRoute: ResolvedChatTurnRoute | null = null;
-  let activeMastraTurnId: string | null = null;
+  const preflights = new Map<string | null, { id: string; scopeKey: string }>();
+  const routes = new WeakMap<TurnControl, ResolvedChatTurnRoute | null>();
+  const sessionByMastraTurn = new Map<string, string>();
   const finalizers = new WeakMap<TurnControl, StreamFinalizers>();
-  let cleanupOwner: TurnControl | null = null;
-  const currentControl = () => runtime.coordinator.current();
-
-  function finalizersFor(control = currentControl()) {
-    return control ? finalizers.get(control) : undefined;
-  }
+  const finalizersFor = (control: TurnControl) => finalizers.get(control);
 
   function setFinalizer(
     key: keyof StreamFinalizers,
     value: (() => void) | null,
+    control: TurnControl,
   ) {
-    const control = currentControl();
-    if (!control) return;
     let entry = finalizersFor(control);
     if (!entry) {
       entry = {
@@ -219,45 +233,42 @@ export function createChatTurnRuntime(options?: {
       }, 500);
     },
 
-    claimSendPreflight(scopeKey) {
-      if (
-        sendPreflightClaimId !== null &&
-        sendPreflightClaimScopeKey === scopeKey
-      ) {
+    claimSendPreflight(scopeKey, sessionId) {
+      const previous = preflights.get(sessionId);
+      if (previous && (sessionId === null || previous.scopeKey === scopeKey))
         return null;
-      }
-      const claimId = crypto.randomUUID();
-      sendPreflightClaimId = claimId;
-      sendPreflightClaimScopeKey = scopeKey;
-      return claimId;
+      const id = crypto.randomUUID();
+      preflights.set(sessionId, { id, scopeKey });
+      return id;
     },
 
     releaseSendPreflight(claimId) {
-      if (sendPreflightClaimId === claimId) {
-        sendPreflightClaimId = null;
-        sendPreflightClaimScopeKey = null;
+      for (const [sessionId, claim] of preflights) {
+        if (claim.id === claimId) preflights.delete(sessionId);
       }
     },
 
     isSendPreflightCurrent(claimId) {
-      return sendPreflightClaimId === claimId;
+      for (const claim of preflights.values()) {
+        if (claim.id === claimId) return true;
+      }
+      return false;
     },
 
-    clearSendPreflight() {
-      sendPreflightClaimId = null;
-      sendPreflightClaimScopeKey = null;
+    clearSendPreflight(sessionId) {
+      preflights.delete(sessionId);
     },
 
-    setActiveRoute(route) {
-      activeTurnRoute = route;
+    setActiveRoute(route, control) {
+      routes.set(control, route);
     },
 
-    activeRoute() {
-      return activeTurnRoute;
+    activeRoute(control) {
+      return routes.get(control) ?? null;
     },
 
-    clearActiveRouteIf(route) {
-      if (activeTurnRoute === route) activeTurnRoute = null;
+    clearActiveRouteIf(route, control) {
+      if (routes.get(control) === route) routes.delete(control);
     },
 
     shouldAbortMastraTurn(input) {
@@ -284,70 +295,79 @@ export function createChatTurnRuntime(options?: {
       }
     },
 
-    claimMastraTurn(turnId) {
-      if (activeMastraTurnId !== null) return false;
-      activeMastraTurnId = turnId;
+    claimMastraTurn(turnId, sessionId) {
+      if (
+        sessionByMastraTurn.has(turnId) ||
+        runtime.hasActiveMastraTurn(sessionId)
+      )
+        return false;
+      sessionByMastraTurn.set(turnId, sessionId);
       return true;
     },
 
-    hasActiveMastraTurn() {
-      return activeMastraTurnId !== null;
+    hasActiveMastraTurn(sessionId) {
+      for (const id of sessionByMastraTurn.values()) {
+        if (id === sessionId) return true;
+      }
+      return false;
     },
 
     releaseMastraTurn(turnId) {
-      if (activeMastraTurnId === turnId) activeMastraTurnId = null;
+      sessionByMastraTurn.delete(turnId);
     },
 
     finalizersFor,
 
-    setStreamCleanup(cleanup) {
-      setFinalizer("streamCleanup", cleanup);
+    setStreamCleanup(cleanup, control) {
+      setFinalizer("streamCleanup", cleanup, control);
     },
 
-    clearStreamCleanupIf(cleanup) {
-      const entry = finalizersFor();
+    clearStreamCleanupIf(cleanup, control) {
+      const entry = finalizersFor(control);
       if (entry?.streamCleanup === cleanup) entry.streamCleanup = null;
     },
 
-    runStreamCleanup() {
-      const entry = finalizersFor(cleanupOwner ?? currentControl());
-      cleanupOwner = null;
+    runStreamCleanup(control) {
+      const entry = finalizersFor(control);
       if (!entry) return;
-      entry.streamCleanup?.();
+      const cleanup = entry.streamCleanup;
       entry.streamCleanup = null;
+      cleanup?.();
     },
 
-    setPendingDeltaFlusher(flush) {
-      setFinalizer("flushPendingDelta", flush);
+    setPendingDeltaFlusher(flush, control) {
+      setFinalizer("flushPendingDelta", flush, control);
     },
 
-    clearPendingDeltaFlusherIf(flush) {
-      const entry = finalizersFor();
+    clearPendingDeltaFlusherIf(flush, control) {
+      const entry = finalizersFor(control);
       if (entry?.flushPendingDelta === flush) entry.flushPendingDelta = null;
     },
 
-    flushPendingDelta() {
-      const control = currentControl();
+    flushPendingDelta(control) {
       const entry = finalizersFor(control);
-      // Stop は差分反映と後片付けの間に枠を解放するため、所有者だけ引き継ぐ。
-      cleanupOwner = entry?.streamCleanup ? control : null;
       if (!entry) return;
-      entry.flushPendingDelta?.();
+      const flush = entry.flushPendingDelta;
       entry.flushPendingDelta = null;
+      flush?.();
     },
 
-    setStoppedStreamFinalizer(finalize) {
-      setFinalizer("finalizeStoppedStream", finalize);
+    setStoppedStreamFinalizer(finalize, control) {
+      setFinalizer("finalizeStoppedStream", finalize, control);
     },
 
-    clearStoppedStreamFinalizerIf(finalize) {
-      const entry = finalizersFor();
+    clearStoppedStreamFinalizerIf(finalize, control) {
+      const entry = finalizersFor(control);
       if (entry?.finalizeStoppedStream === finalize)
         entry.finalizeStoppedStream = null;
     },
 
-    finalizeStoppedStream() {
-      finalizersFor()?.finalizeStoppedStream?.();
+    finalizeStoppedStream(control) {
+      const entry = finalizersFor(control);
+      if (!entry) return;
+      const finalize = entry.finalizeStoppedStream;
+      entry.finalizeStoppedStream = null;
+      finalize?.();
     },
   };
   if (options?.registerQuiescence) {
@@ -358,7 +378,7 @@ export function createChatTurnRuntime(options?: {
         if (!runtime.hasPendingTurns()) return;
         // Invalidate only an asynchronous preflight. An active stream drains
         // naturally, including callback finalization and old-scope persistence.
-        runtime.clearSendPreflight();
+        preflights.clear();
         await runtime.awaitPendingTurns();
       },
       discard: () => {

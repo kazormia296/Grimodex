@@ -1665,6 +1665,14 @@ describe("MP-5 UI question and answer wire", () => {
 });
 
 describe("the results", () => {
+  it("上限の拒否は開始応答だけで受け取る", () => {
+    const refused = { status: "refused", command: "start", reason: "capacity" };
+    expect(parseMastraAgentTurnStartResult(refused)).toBe(refused);
+    expect(
+      parseMastraAgentTurnCancelResult({ ...refused, command: "cancel" }),
+    ).toBeNull();
+  });
+
   it("accepts a refusal for each reason and the completed value", () => {
     for (const reason of MASTRA_AGENT_TURN_REFUSAL_REASONS) {
       const refused = { status: "refused", command: "start", reason };

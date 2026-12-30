@@ -315,19 +315,16 @@ describe("AgentRun の開始から保存まで", () => {
       else if (change === "スコープ") chat.setChatScope("project");
       else if (change === "プロジェクト") chat.setActiveProjectId("project-2");
       else await chat.selectSession(other.id);
-      expect(useChatStore.getState().activeSessionId).not.toBe(session.id);
+      if (change === "プロジェクト") {
+        expect(useChatStore.getState().activeProjectId).toBe(session.projectId);
+        expect(useChatStore.getState().activeSessionId).toBe(session.id);
+      } else {
+        expect(useChatStore.getState().activeSessionId).not.toBe(session.id);
+        expect(useChatStore.getState().messages).toEqual([]);
+      }
+      if (change === "別会話で停止") chat.stopGeneration();
       expect(waiting()).toBe(true);
       expect(turn.aborted).toBe(false);
-      expect(useChatStore.getState().messages).toEqual([]);
-      if (change === "別会話で停止") {
-        chat.stopGeneration();
-        expect(turn.aborted).toBe(true);
-        expect(waiting()).toBe(false);
-        await sending;
-        await expectSaved("途中");
-        expect(useChatStore.getState().messages).toEqual([]);
-        return;
-      }
       if (change === "場面") chat.setActiveSceneId("scene");
       if (change === "スコープ") chat.setChatScope("scene");
       if (change === "プロジェクト") chat.setActiveProjectId(session.projectId);
@@ -399,15 +396,25 @@ describe("AgentRun の開始から保存まで", () => {
     },
   );
 
-  it("保存中に別会話へ移っても元の返答の使用量だけを記録し、題名は生成しない", async () => {
-    useChatStore.setState({ sessions: [{ ...session, titleManual: 0 }] });
+  it("保存中に別会話へ移っても元の返答の使用量を記録し、一覧の元の会話だけに題名を付ける", async () => {
+    const origin = { ...session, titleManual: 0 };
+    const other = { ...session, id: "other" };
+    useChatStore.setState({ sessions: [origin] });
+    vi.mocked(chatApi.getSessionForProject).mockResolvedValue(origin);
+    const update = vi
+      .spyOn(chatApi, "updateSessionTitleIfAutomatic")
+      .mockResolvedValue(true);
     const title = vi
       .spyOn(chatApi, "generateSessionTitle")
       .mockResolvedValue("題");
     const add = vi.mocked(chatApi.addMessage);
     const save = add.getMockImplementation()!;
     add.mockImplementationOnce(async (...args) => {
-      useChatStore.setState({ activeSessionId: "other", messages: [] });
+      useChatStore.setState({
+        activeSessionId: other.id,
+        sessions: [other, origin],
+        messages: [],
+      });
       return save(...args);
     });
     await useChatStore.getState().sendMessage("作者の発言");
@@ -420,7 +427,14 @@ describe("AgentRun の開始から保存まで", () => {
         traceId: assistant.id,
       }),
     );
-    expect(title).not.toHaveBeenCalled();
+    expect(title).toHaveBeenCalledOnce();
+    await vi.waitFor(() =>
+      expect(useChatStore.getState().sessions).toEqual([
+        other,
+        { ...origin, title: "題" },
+      ]),
+    );
+    expect(update).toHaveBeenCalledExactlyOnceWith(session.id, "題");
     expect(useChatStore.getState().messages).toEqual([]);
   });
 

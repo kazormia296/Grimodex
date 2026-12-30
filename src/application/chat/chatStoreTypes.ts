@@ -110,7 +110,10 @@ export interface ChatState {
    * delta publish で messages の配列参照と過去 message の identity を維持する。
    */
   streamingDraft: { messageId: string; content: string } | null;
+  /** 表示中の会話の状態。null は新規会話の仮枠。 */
   isStreaming: boolean;
+  streamingSessionIds: ReadonlySet<string | null>;
+  turnStartGeneration: number;
   isRateLimitRetryPending: boolean;
   cancelRateLimitRetry: () => boolean;
   error: string | null;
@@ -349,7 +352,12 @@ export interface ChatState {
       pageRevision?: (message: ChatMessage) => number | undefined;
       relationPath?: ChatContextPreparationInput["relationPath"];
       _pathSend?: ChatContextPreparationInput["pathSend"];
-      _retryTurn?: { current(): boolean; saved(): void; aborted(): void };
+      _retryTurn?: {
+        target: import("./chatRateLimitRetry").ChatRetryTarget;
+        current(): boolean;
+        saved(): void;
+        aborted(): void;
+      };
       /** Internal UI handshake fired exactly when this draft is accepted. */
       _onAccepted?: () => void;
       _onCliNoResponse?: (
@@ -439,6 +447,7 @@ export interface ChatState {
     ragActiveOverride?: boolean;
     /** Chat-owned immutable selectors captured before send's first await. */
     preparationSeed?: ChatContextTurnSeed;
+    turnSessionId?: string;
     /** Opaque concrete Store snapshot owned by the application composition. */
     preparationSnapshot?: ChatContextPreparationSnapshot;
   }) => Promise<{

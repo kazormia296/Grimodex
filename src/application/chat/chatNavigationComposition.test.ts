@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   __resetChatNavigationGuardForTests,
   isChatSceneTransitionBlocked,
+  isChatNavigationBlocked,
+  tryAcquireTreeCreationLease,
 } from "@/lib/chatNavigationGuard";
 import {
   publishSceneAuthorityCommit,
@@ -34,7 +36,31 @@ describe("installChatNavigationBlockers", () => {
     expect(stopGeneration).toHaveBeenCalledExactlyOnceWith("workspace_switch");
   });
 
-  it("uses the accepted turn surface when Agent is an override", () => {
+  it("裏で応答中は切替と削除だけを拒み、場面移動は許可する", () => {
+    installChatNavigationBlockers({
+      getState: () => ({
+        activeSessionId: "b",
+        streamingSessionIds: new Set(["a"]),
+        turnStartGeneration: 7,
+        agentMode: false,
+        isStreaming: false,
+        setActiveSceneId: vi.fn(),
+        stopGeneration: vi.fn(),
+      }),
+      hasPendingPersistence: () => false,
+      activeTurnSurface: () => null,
+    });
+    expect(isChatSceneTransitionBlocked()).toBe(false);
+    expect(isChatNavigationBlocked()).toBe(true);
+    expect(getActiveTurnStopper()?.scope?.()).toEqual({
+      sessionId: "b",
+      generation: 7,
+      hasOtherTurn: true,
+    });
+    expect(getActiveTurnStopper()?.isActive()).toBe(true);
+  });
+
+  it("Agent の応答中も場面を移れるが、木の作成は許可しない", () => {
     installChatNavigationBlockers({
       getState: () => ({
         agentMode: false,
@@ -46,7 +72,8 @@ describe("installChatNavigationBlockers", () => {
       activeTurnSurface: () => "agent",
     });
 
-    expect(isChatSceneTransitionBlocked()).toBe(true);
+    expect(isChatSceneTransitionBlocked()).toBe(false);
+    expect(tryAcquireTreeCreationLease()).toBeNull();
   });
 
   it("does not overblock an accepted normal turn when Agent mode was overridden off", () => {

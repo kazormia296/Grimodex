@@ -47,6 +47,7 @@ export interface InterruptedConversation {
 }
 
 interface ResumingRun {
+  rechecking?: boolean;
   selection: InterruptedConversation;
   run: AgentRunInterruptedStatus;
 }
@@ -193,7 +194,7 @@ export function observeInterruptedRuns(
   }
 
   const isIdle = () =>
-    !turnRuntime.hasPendingTurns() && !turnRuntime.coordinator.current();
+    !turnRuntime.hasPendingTurns() && !turnRuntime.coordinator.any();
 
   const isSameConversation = (selection: InterruptedConversation) =>
     isCurrentWorkspaceIdentity(selection.workspace) &&
@@ -213,7 +214,7 @@ export function observeInterruptedRuns(
         !isWriteRestrictedByLicense() &&
         canScheduleQuiescenceMutation() &&
         !get().isStreaming &&
-        !turnRuntime.coordinator.current() &&
+        !turnRuntime.coordinator.any() &&
         !hasPendingSessionMutations() &&
         run.phase === "resumable" &&
         isSelectedInterruptedRun(selection, run.runId, run.version);
@@ -228,15 +229,24 @@ export function observeInterruptedRuns(
         return;
 
       // 読込中の Stop も既存の送信準備の取消で拾う。
-      const preflight = turnRuntime.claimSendPreflight(selection.key);
+      const preflight = turnRuntime.claimSendPreflight(
+        selection.key,
+        selection.request.chatSessionId,
+      );
       if (!preflight) return;
       // 送信開始で状態のキャッシュを消しても、再開中の帯は元の回を表示する。
-      const operation = { selection, run };
+      let operation: ResumingRun = { selection, run };
       useAgentRunInterruptionStore.setState(({ resuming }) => ({
         resuming: new Map(resuming).set(selection.key, operation),
       }));
       const refreshCurrent = () => {
         if (!sameConversation()) return;
+        // 再開の終了後は、状態の再照会が済むまで元の会話だけを保護する。
+        useAgentRunInterruptionStore.setState(({ resuming }) => {
+          if (resuming.get(selection.key) !== operation) return {};
+          operation = { ...operation, rechecking: true };
+          return { resuming: new Map(resuming).set(selection.key, operation) };
+        });
         inFlight = null;
         return refresh();
       };
@@ -305,7 +315,7 @@ export function observeInterruptedRuns(
           !isCurrent() ||
           !canScheduleQuiescenceMutation() ||
           get().isStreaming ||
-          turnRuntime.coordinator.current() ||
+          turnRuntime.coordinator.any() ||
           turnRuntime.hasPendingCompletedTurnPersistence({
             kind: "session-id",
             sessionId: selection.request.chatSessionId,

@@ -243,6 +243,31 @@ describe("ChatInput の書きかけの保存", () => {
     expect(notify).not.toHaveBeenCalled();
   });
 
+  it("別会話の受付中も送信でき、先の受付が次の入力欄を解放しない", async () => {
+    const accepted: Array<(accepted: boolean) => void> = [];
+    const { editor } = renderInput(
+      () => new Promise<boolean>((resolve) => accepted.push(resolve)),
+    );
+    const send = (text: string) => {
+      act(() => {
+        editor().commands.insertContent(text);
+      });
+      fireEvent.click(screen.getByTestId("chat-send"));
+    };
+    send("A");
+    expect(editor().isEditable).toBe(false);
+    act(() => useChatStore.setState({ activeSessionId: "s2" }));
+    expect(editor().isEditable).toBe(true);
+    send("B");
+    expect(accepted).toHaveLength(2);
+    await act(async () => accepted[0]!(true));
+    expect(editor().getText()).toBe("B");
+    expect(editor().isEditable).toBe(false);
+    await act(async () => accepted[1]!(true));
+    expect(editor().getText()).toBe("");
+    expect(editor().isEditable).toBe(true);
+  });
+
   it("CLI の通知が送信受付の処理より先のときの状態", async () => {
     const { editor } = renderInput(async (_, options) => {
       if (

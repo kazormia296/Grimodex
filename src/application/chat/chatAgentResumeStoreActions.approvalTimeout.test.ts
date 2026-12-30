@@ -584,28 +584,47 @@ it.each([
   },
 );
 
-it("再開した回の承認満了と同時に会話の権限が失われると保存しない", async () => {
-  const run = await setup();
-  const { useChatStore, runtime } = run;
-  const { coordinator } = runtime;
-  const abort = coordinator.abort.bind(coordinator);
-  vi.spyOn(coordinator, "abort").mockImplementation((control, reason) => {
-    const aborted = abort(control, reason);
-    if (reason === "approval_timeout") {
-      useChatStore.setState({ activeSessionId: "next", messages: [] });
+it.each([false, true])(
+  "再開した回の承認満了と同時に別会話へ移っても作品の権限を保つ時だけ起点へ保存する（作品切替: %s）",
+  async (projectChanged) => {
+    const run = await setup();
+    const { useChatStore, runtime } = run;
+    const { coordinator } = runtime;
+    const abort = coordinator.abort.bind(coordinator);
+    vi.spyOn(coordinator, "abort").mockImplementation((control, reason) => {
+      const aborted = abort(control, reason);
+      if (reason === "approval_timeout") {
+        useChatStore.setState({
+          activeSessionId: "next",
+          isStreaming: false,
+          messages: [],
+        });
+        if (projectChanged) publishCurrentProjectId("next-project");
+      }
+      return aborted;
+    });
+    run.decide({ kind: "timeout" });
+    try {
+      await run.task;
+    } finally {
+      if (projectChanged) publishCurrentProjectId("project");
     }
-    return aborted;
-  });
-  run.decide({ kind: "timeout" });
-  await run.task;
-  expect(coordinator.abort).toHaveBeenCalledWith(
-    expect.anything(),
-    "approval_timeout",
-  );
-  expectAbandoned(run);
-  expect(run.add).not.toHaveBeenCalled();
-  expect(useChatStore.getState().messages).toEqual([]);
-});
+    expect(coordinator.abort).toHaveBeenCalledWith(
+      expect.anything(),
+      "approval_timeout",
+    );
+    expectAbandoned(run);
+    if (projectChanged) expect(run.add).not.toHaveBeenCalled();
+    else
+      expect(run.add).toHaveBeenCalledExactlyOnceWith(
+        reservedRow.sessionId,
+        "assistant",
+        textBeforeApproval,
+        expect.objectContaining({ metadata: timeoutMetadata }),
+      );
+    expect(useChatStore.getState().messages).toEqual([]);
+  },
+);
 
 it("再開した回を作者が止めたときは承認満了の理由を付けない", async () => {
   const run = await setup();

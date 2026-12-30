@@ -25,6 +25,9 @@ type ChatNavigationState = Pick<
   Partial<
     Pick<
       ChatState,
+      | "activeSessionId"
+      | "streamingSessionIds"
+      | "turnStartGeneration"
       | "cancelRateLimitRetry"
       | "pendingUserQuestionBySession"
       | "_cancelPendingUserQuestion"
@@ -39,25 +42,33 @@ export function installChatNavigationBlockers(input: {
   activeTurnSurface: () => "chat" | "agent" | null;
   activeTurn?: TurnCoordinator["current"];
 }): void {
-  setChatNavigationBlocker(() => {
+  const isActive = () => {
     const state = input.getState();
-    return isChatAuthorityMutationBlocked({
-      isStreaming: state.isStreaming,
+    return state.isStreaming || !!state.streamingSessionIds?.size;
+  };
+  setChatNavigationBlocker(() =>
+    isChatAuthorityMutationBlocked({
+      isStreaming: isActive(),
       hasPendingCompletedTurnPersistence: input.hasPendingPersistence(),
-    });
-  });
+    }),
+  );
   setChatTreeMoveBlocker(() => input.hasPendingPersistence());
-  setChatSceneTransitionBlocker(() => {
+  setChatSceneTransitionBlocker((operation) => {
+    if (input.hasPendingPersistence()) return true;
+    if (operation === "select") return false;
     const state = input.getState();
-    // 同時に動く回は一つ。並行化時は切替対象の回の回答待ちを判定する。
-    const activeTurnSurface = input.activeTurnSurface();
-    return (
-      input.hasPendingPersistence() ||
-      (state.isStreaming &&
-        !state.pendingUserQuestionBySession?.size &&
-        (activeTurnSurface === "agent" ||
-          (activeTurnSurface === null && state.agentMode)))
-    );
+    const sessions =
+      state.streamingSessionIds ??
+      (state.isStreaming ? [state.activeSessionId ?? null] : []);
+    for (const id of sessions) {
+      if (state.pendingUserQuestionBySession?.has(id)) continue;
+      const surface =
+        id === (state.activeSessionId ?? null)
+          ? input.activeTurnSurface()
+          : input.activeTurn?.(id)?.surface;
+      if (surface === "agent" || (!surface && state.agentMode)) return true;
+    }
+    return false;
   });
   registerSceneAuthorityCommitSink((sceneId) => {
     input.getState().setActiveSceneId(sceneId);
@@ -74,7 +85,7 @@ export function installChatNavigationBlockers(input: {
       sceneId,
     } of chat.pendingUserQuestionBySession.values()) {
       if (projectId !== tree.projectId) continue;
-      const turn = input.activeTurn?.();
+      const turn = input.activeTurn?.(sessionId);
       const origin =
         turn?.sessionId === sessionId && turn.request.projectId === projectId
           ? turn.request
@@ -113,7 +124,19 @@ export function installChatNavigationBlockers(input: {
   });
   // 終了や切替の前の確認（chatStopConfirm）が使う。
   registerActiveTurnStopper({
-    isActive: () => input.getState().isStreaming,
+    isActive,
+    scope: () => {
+      const { activeSessionId, turnStartGeneration, streamingSessionIds } =
+        input.getState();
+      const sessionId = activeSessionId ?? null;
+      return {
+        sessionId,
+        generation: turnStartGeneration ?? 0,
+        hasOtherTurn: [...(streamingSessionIds ?? [])].some(
+          (id) => id !== sessionId,
+        ),
+      };
+    },
     cancelPendingRetry: () => {
       input.getState().cancelRateLimitRetry?.();
       flushUnboundChatInputReturns?.();

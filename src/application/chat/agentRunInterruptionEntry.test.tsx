@@ -304,6 +304,7 @@ async function setup() {
       ({
         activeSessionId: request.chatSessionId,
         activeProjectId: request.projectId,
+        pendingUserQuestionBySession: new Map(),
         chatScope: "project",
         messages: [],
       }) as unknown as ChatState,
@@ -337,7 +338,7 @@ async function setup() {
       set: chat.setState,
       subscribe: chat.subscribe,
       turnRuntime: {
-        coordinator: { current: () => null },
+        coordinator: { any: () => null },
         hasPendingCompletedTurnPersistence: () => false,
         hasPendingTurns: () => false,
         trackTurn,
