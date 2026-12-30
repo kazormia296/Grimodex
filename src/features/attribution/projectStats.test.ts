@@ -36,7 +36,6 @@ function setupDb(spanRows: SpanRow[], nodeRows: NodeCharRow[]): void {
     const selection = fields as
       | { charCount?: unknown; content?: unknown }
       | undefined;
-    if (selection?.content) contentSelectMock();
     const rows = selection?.charCount
       ? selection?.content
         ? nodeRows
@@ -46,7 +45,28 @@ function setupDb(spanRows: SpanRow[], nodeRows: NodeCharRow[]): void {
         : spanRows;
     return {
       from: () => ({
-        where: () => Promise.resolve(rows),
+        where: (condition: { queryChunks?: unknown[] }) => {
+          const ids = new Set<string>();
+          const collectValues = (value: unknown): void => {
+            if (Array.isArray(value)) {
+              value.forEach(collectValues);
+              return;
+            }
+            if (!value || typeof value !== "object") return;
+            if ("value" in value && typeof value.value === "string") {
+              ids.add(value.value);
+            }
+            if ("queryChunks" in value && Array.isArray(value.queryChunks)) {
+              value.queryChunks.forEach(collectValues);
+            }
+          };
+          collectValues(condition);
+          const filteredRows = rows.filter((row) =>
+            ids.has("id" in row ? row.id : (row.nodeId ?? "")),
+          );
+          if (selection?.content) contentSelectMock([...ids]);
+          return Promise.resolve(filteredRows);
+        },
       }),
     };
   });
@@ -106,6 +126,61 @@ describe("loadProjectAttributionStats", () => {
     expect(result["unknown-scene"]?.unknown).toBe(0);
     expect(result["unknown-scene"]?.human).toBe(8);
     expect(result["ai-scene"]?.ai).toBe(0);
+  });
+
+  it("excludes unknown text inside a beat when the scene has no AI spans", async () => {
+    const content = JSON.stringify({
+      type: "doc",
+      content: [
+        { type: "sceneBeat", content: [{ type: "text", text: "XYZ" }] },
+      ],
+    });
+    setupDb(
+      [span("unknown-only", 1, 4, "unknown")],
+      [{ id: "unknown-only", charCount: 3, content }],
+    );
+
+    const result = await loadProjectAttributionStats(["unknown-only"]);
+
+    expect(result["unknown-only"]).toMatchObject({
+      unknown: 0,
+      human: 3,
+      total: 3,
+    });
+  });
+
+  it("fetches content only for AI and unknown scenes in a mixed batch", async () => {
+    setupDb(
+      [
+        span("ai-scene", 1, 2, "ai"),
+        span("human-scene", 1, 5, "human"),
+        span("unknown-scene", 1, 3, "unknown"),
+      ],
+      [
+        { id: "ai-scene", charCount: 8, content: "{}" },
+        { id: "human-scene", charCount: 8, content: "{}" },
+        { id: "no-span-scene", charCount: 8, content: "{}" },
+        { id: "unknown-scene", charCount: 8, content: "{}" },
+      ],
+    );
+
+    const result = await loadProjectAttributionStats([
+      "ai-scene",
+      "human-scene",
+      "no-span-scene",
+      "unknown-scene",
+    ]);
+
+    expect(contentSelectMock).toHaveBeenCalledOnce();
+    expect(contentSelectMock).toHaveBeenCalledWith([
+      "ai-scene",
+      "unknown-scene",
+    ]);
+    expect(result["human-scene"]).toMatchObject({
+      human: 8,
+      ai: 0,
+      unknown: 0,
+    });
   });
 
   it("uses char_count as total when there are no spans", async () => {
