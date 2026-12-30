@@ -5590,11 +5590,11 @@ pub fn agent_propose_scene_body_impl(
                     FROM session_work_task_links l
                     JOIN session_work_tasks t ON t.task_id = l.task_id
                     JOIN session_work_plans p ON p.plan_id = t.plan_id AND p.project_id = t.project_id
-                    WHERE l.kind = 'tool_call' AND l.effect = 'stage' AND l.outcome = 'pending'
+                    WHERE l.kind = 'tool_call' AND l.effect = 'stage'
                       AND l.ref_id = ?1
-                      AND (p.project_id <> ?2 OR p.chat_session_id <> ?3)
+                      AND p.project_id <> ?2
                 )",
-                rusqlite::params![staging_id, payload.project_id, payload.session_id],
+                rusqlite::params![staging_id, payload.project_id],
                 |row| row.get(0),
             )?;
             if linked_scope_mismatch {
@@ -18794,8 +18794,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn session_tasks_proposal_checks_linked_scope_before_insert() {
-        let run = |linked_project_differs: bool, linked_session_differs: bool, linked: bool| {
+    fn session_tasks_proposal_checks_linked_project_before_insert() {
+        // 書き手の ID（recorder の UUID）は会話の ID ではないため、ここでは会話を照合しない。
+        // 会話の照合は link の書込み時（require_plan_chat）で行う。
+        let run = |linked: bool, linked_project_differs: bool| {
             let db = test_db();
             let project = insert_project(&db);
             let other_project = insert_project(&db);
@@ -18811,15 +18813,10 @@ pub(crate) mod tests {
                     } else {
                         &project
                     };
-                    let task_chat = if linked_session_differs {
-                        "other-chat"
-                    } else {
-                        "stage-chat"
-                    };
                     let plan_chat = if linked_project_differs {
                         "other-project-chat"
                     } else {
-                        task_chat
+                        "stage-chat"
                     };
                     if plan_chat != "stage-chat" {
                         conn.execute(
@@ -18847,24 +18844,22 @@ pub(crate) mod tests {
             }).unwrap();
             let input = json!({
                 "stagingId": "linked-stage", "projectId": project, "sceneId": scene,
-                "sessionId": "stage-chat", "sourceSurface": "in-app-agent", "proposedContent": "text",
+                "sessionId": "recorder-writer", "sourceSurface": "in-app-agent", "proposedContent": "text",
                 "mode": "append"
             });
             let result = agent_propose_scene_body_impl(&db, serde_json::from_value(input).unwrap());
             (db, result)
         };
 
-        let (db, result) = run(false, false, true);
-        assert!(result.is_ok(), "matching linked scope must insert");
+        let (db, result) = run(true, false);
+        assert!(result.is_ok(), "same-project linked staging must insert");
         assert_eq!(table_count(&db, "prose_staging"), 1);
 
-        for (project_differs, session_differs) in [(true, false), (false, true)] {
-            let (db, result) = run(project_differs, session_differs, true);
-            assert!(result.unwrap_err().to_string().contains("conflict"));
-            assert_eq!(table_count(&db, "prose_staging"), 0);
-        }
+        let (db, result) = run(true, true);
+        assert!(result.unwrap_err().to_string().contains("conflict"));
+        assert_eq!(table_count(&db, "prose_staging"), 0);
 
-        let (db, result) = run(false, false, false);
+        let (db, result) = run(false, false);
         assert!(result.is_ok(), "unlinked staging must retain existing behavior");
         assert_eq!(table_count(&db, "prose_staging"), 1);
     }
