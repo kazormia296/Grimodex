@@ -181,7 +181,7 @@ describe("update-model-capabilities workflow（構造）", () => {
     assert.equal(step.id, "app-token");
     assert.equal(
       step.uses,
-      "actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc",
+      "actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e",
     );
     assert.deepEqual(step.with, {
       "client-id": "${{ secrets.MODEL_REGISTRY_APP_CLIENT_ID }}",

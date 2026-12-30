@@ -5,7 +5,8 @@ use chrono::{DateTime, Utc};
 use grimodex_core::{
     canonical_json_digest,
     narrative_ir::{
-        validate_chronicle_scene_event_proposal_payload, CHRONICLE_EVENT_PROPOSAL_KIND,
+        validate_chronicle_scene_event_proposal_payload,
+        validate_chronicle_scene_event_proposal_payload_for_input, CHRONICLE_EVENT_PROPOSAL_KIND,
     },
     narrative_scope_authority_basis::{
         build_narrative_scope_authority_basis_v2, NarrativeScopeAuthorityDocumentInputV2,
@@ -3554,7 +3555,7 @@ fn validate_chronicle_plan_proposal_set_finish_input(
             proposal_keys.insert(saved_proposal.proposal_key.as_str()),
             "NEX_CHRONICLE_PLAN_PROPOSAL_SET_ARTIFACT_INVALID: duplicate proposalKey in typed ProposalSet"
         );
-        validate_chronicle_scene_event_proposal_payload(artifact_proposal).map_err(|error| {
+        validate_chronicle_scene_event_proposal_payload_for_input(artifact_proposal).map_err(|error| {
             anyhow::anyhow!(
                 "NEX_CHRONICLE_PLAN_PROPOSAL_SET_ARTIFACT_INVALID: proposal plan entry {index} is invalid: {error}"
             )
@@ -5710,7 +5711,7 @@ fn insert_proposal_seed(
                 seed.kind == envelope_kind,
                 "NEX_ENVELOPE_PROPOSAL_KIND_MISMATCH: ProposalSeed.kind does not match projectionBinding.proposalKind"
             );
-            validate_chronicle_scene_event_proposal_payload(&seed.payload_json).map_err(
+            validate_chronicle_scene_event_proposal_payload_for_input(&seed.payload_json).map_err(
                 |error| anyhow::anyhow!("NEX_ENVELOPE_PROPOSAL_PAYLOAD_INVALID: {error}"),
             )?;
             anyhow::ensure!(

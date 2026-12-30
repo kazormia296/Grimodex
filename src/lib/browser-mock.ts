@@ -190,6 +190,7 @@ const RUST_ONLY_BROWSER_TABLES = new Set([
   "trash_link_snapshots",
   "trash_pending_links",
   "trash_restored_ids",
+  "plot_thread_plans",
   "fts_meta",
   "codex_fts",
   "codex_fts_dirty",

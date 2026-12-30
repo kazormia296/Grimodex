@@ -69,7 +69,7 @@ describe("uiMutateChronicleBulk", () => {
     mocks.invoke.mockResolvedValue({
       eventResults: [
         { kind: "eventDelete", eventId: "e1", version: null },
-        { kind: "eventClearDate", eventId: "e2", version: 4 },
+        { kind: "eventSetLane", eventId: "e2", version: 4 },
         { kind: "eventSetLane", eventId: "e3", version: 6 },
       ],
       sceneResults: [],
@@ -86,10 +86,48 @@ describe("uiMutateChronicleBulk", () => {
     );
   });
 
+  it("日付の消去は手動の一件だけを送り、混在する一括操作は送らない", async () => {
+    const clear = {
+      kind: "eventClearDate",
+      eventId: "e2",
+      baseVersion: 3,
+    } as const;
+    await expect(
+      uiMutateChronicleBulk([
+        { kind: "eventDelete", eventId: "e1", baseVersion: 2 },
+        clear,
+      ]),
+    ).rejects.toThrow("CHRONICLE_EVENT_DATE_REQUIRED");
+    expect(mocks.invoke).not.toHaveBeenCalled();
+    mocks.invoke.mockResolvedValueOnce({
+      eventResults: [{ kind: clear.kind, eventId: clear.eventId, version: 4 }],
+      sceneResults: [],
+      changeEventUid: "ce1",
+      undoJournalId: "uj1",
+    });
+    await uiMutateChronicleBulk([clear]);
+    expect(mocks.invoke).toHaveBeenCalledWith("chronicle_bulk_mutate", {
+      payload: expect.objectContaining({
+        surface: "manual",
+        operations: [clear],
+      }),
+    });
+    expect(mocks.notify).not.toHaveBeenCalled();
+    await mocks.push.mock.calls[0][0].undo();
+    expect(mocks.notify).toHaveBeenCalledTimes(1);
+  });
+
   it("mixed selection を1 IPC・1 revision・1 history entryとして発行する", async () => {
+    const unassign = {
+      kind: "eventSetLane",
+      eventId: "e2",
+      baseVersion: 3,
+      primaryCodexId: null,
+      laneGroup: null,
+    } as const;
     await uiMutateChronicleBulk([
       { kind: "eventDelete", eventId: "e1", baseVersion: 2 },
-      { kind: "eventClearDate", eventId: "e2", baseVersion: 3 },
+      unassign,
       {
         kind: "eventSetLane",
         eventId: "e3",
@@ -109,7 +147,7 @@ describe("uiMutateChronicleBulk", () => {
         origin: "human",
         operations: [
           { kind: "eventDelete", eventId: "e1", baseVersion: 2 },
-          { kind: "eventClearDate", eventId: "e2", baseVersion: 3 },
+          unassign,
           {
             kind: "eventSetLane",
             eventId: "e3",

@@ -202,6 +202,9 @@ fn check_upgrade(entry: Entry, marker: i32, damage: &str, route: Route) -> anyho
              VALUES ('review','p','review','project','model','v1','running',?1)",
             [message],
         )?;
+        if marker <= 59 && route != Route::Stamp {
+            conn.execute_batch("DROP TABLE IF EXISTS plot_thread_plans")?;
+        }
         if marker <= 57 {
             conn.execute_batch(V57)?;
         } else if marker == 58 && route != Route::Stamp {
@@ -356,6 +359,7 @@ fn migration_routes_preserve_existing_data() -> anyhow::Result<()> {
         ),
         (60, "", Stamp),
         (59, "", Differential),
+        (59, "", Stamp),
         (58, "", Differential),
         (58, NO_VERSION, Reject),
         (58, NO_CONTEXT, Full),
@@ -615,6 +619,8 @@ fn previous_marker_requires_all_current_storage() -> anyhow::Result<()> {
         assert!(is_previous_workspace_schema_write_compatible(conn)?);
         for ddl in [
             "ALTER TABLE scene_events DROP COLUMN kind",
+            "DROP TABLE plot_thread_plans",
+            "DROP INDEX idx_plot_thread_plans_thread",
             "DROP TABLE narrative_author_orders",
             "ALTER TABLE events DROP COLUMN date_origin",
             NO_VERSION,

@@ -125,11 +125,13 @@ export function createAgentToolLoop(): AgentToolLoop {
       }
       const delivered = seen.get(id);
       const waiting = pending.get(id);
-      // 読みのない出来事は、一覧の欄の版だけを持つ。
+      const advance = version === base + 1;
+      // 読みのない出来事は、一覧の欄の版だけを持つ。次の版でなければ基準版を記録する。
       if (!delivered && !waiting) {
-        seen.set(id, { version });
+        seen.set(id, { version: advance ? version : base });
         return;
       }
+      if (!advance) return;
       // 前の応答までの版と、この応答で渡す版を分けたまま、基準版と同じ欄だけを進める。
       // この応答の読みは、commit まで書込みの根拠にしない。
       for (const held of [delivered, waiting]) {

@@ -2,7 +2,10 @@ import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { userEvent } from "vitest/browser";
 import { registerExternalWriteProjectors } from "@/application/externalWrites/externalWriteProjectors";
-import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  getCurrentProjectId,
+  publishCurrentProjectId,
+} from "@/application/project/currentProjectAuthority";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { beginEntryExclusion } from "@/features/codex/entryExclusion";
 import {
@@ -13,6 +16,7 @@ import { gridBeatScope } from "@/features/editor/beat/gridBeatMutationQueue";
 import { createNode, deleteNode } from "@/features/tree/api";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { hasUnresolvedMatrixBeatDrafts } from "@/lib/editorQuiescence";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { makeNodeData } from "@/test-utils/nodeFixture";
 import { finishBeatDraft, getBeatDraft, releaseBeatDraft } from "./beatDraft";
 import { deriveRows } from "./lib/deriveRows";
@@ -64,13 +68,20 @@ beforeEach(() => {
 
 afterEach(async () => {
   cleanup();
-  useTreeStore.setState({ nodes: [], isLoading: false });
+  useTreeStore.setState({
+    nodes: [],
+    isLoading: false,
+    projectId: useTreeStore.getInitialState().projectId,
+    hydratedWorkspaceOpenRevision: null,
+  });
   useMatrixStore.setState({ hiddenColumnIds: [] });
   useCodexStore.setState({ completionTargets: [] });
   for (const key of [field(null), field(entry.id)]) {
     const draft = getBeatDraft(key);
     if (draft) await finishBeatDraft(key, draft);
   }
+  setCurrentWorkspaceIdentity(null);
+  publishCurrentProjectId(null);
   expect(hasUnresolvedMatrixBeatDrafts()).toBe(false);
 });
 
@@ -210,6 +221,246 @@ it("外部の削除行が届くと再読込で消えた場面の保存失敗稿�
     useTreeStore.setState({ reloadTreeOrThrow });
   }
 });
+
+const folder = makeNodeData({ id: "root", nodeType: "folder" });
+const chapter = makeNodeData({
+  id: "chapter",
+  nodeType: "folder",
+  parentId: folder.id,
+});
+const nested = { ...scene, parentId: chapter.id };
+const destination = makeNodeData({ id: "destination", nodeType: "folder" });
+const outer = makeNodeData({ id: "outer", nodeType: "folder" });
+const newFolder = makeNodeData({
+  id: "new-folder",
+  nodeType: "folder",
+  parentId: destination.id,
+});
+const workspace = { path: "matrix-test", openRevision: 41 };
+
+it.each<{
+  name: string;
+  id: string;
+  moves?: [typeof scene, string | null][];
+  created?: typeof folder;
+  deletedIds?: unknown[];
+  nodes?: (typeof scene)[];
+  keep?: boolean;
+  saving?: boolean;
+  ahead?: boolean;
+  otherRevision?: boolean;
+  otherProject?: boolean;
+  loading?: boolean;
+}>([
+  {
+    name: "同じ組の移動先を削除",
+    id: destination.id,
+    moves: [[nested, destination.id]],
+  },
+  {
+    name: "同じ組で章を移動して移動先を削除",
+    id: destination.id,
+    moves: [[chapter, destination.id]],
+  },
+  {
+    name: "同じ組で場面と移動先を順に移動して親を削除",
+    id: outer.id,
+    moves: [
+      [nested, destination.id],
+      [destination, outer.id],
+    ],
+  },
+  {
+    name: "同じ組で新設したフォルダへ場面を移動して親を削除（id のみ）",
+    id: destination.id,
+    created: newFolder,
+    moves: [[nested, newFolder.id]],
+  },
+  {
+    name: "同じ組で新設したフォルダへ場面を移動して親を削除（deletedIds に場面あり）",
+    id: destination.id,
+    created: newFolder,
+    moves: [[nested, newFolder.id]],
+    deletedIds: [destination.id, newFolder.id, scene.id],
+  },
+  {
+    name: "deletedIds が空配列なら元の祖先の削除で稿を解放する",
+    id: folder.id,
+    deletedIds: [],
+  },
+  {
+    name: "deletedIds に文字列がなければ章の移動先の削除で稿を解放する",
+    id: destination.id,
+    moves: [[chapter, destination.id]],
+    deletedIds: [1, null],
+  },
+  { name: "場面自体を削除", id: scene.id, nodes: [folder, chapter] },
+  { name: "行の配信前に部分木が消えた", id: folder.id, ahead: true },
+  { name: "無関係な削除", id: other.id, keep: true },
+  {
+    name: "元の祖先を削除しても deletedIds に場面なし",
+    id: folder.id,
+    keep: true,
+    deletedIds: [folder.id, chapter.id],
+  },
+  {
+    name: "同じ組の移動元を削除",
+    id: folder.id,
+    moves: [[nested, destination.id]],
+    keep: true,
+  },
+  {
+    name: "同じ組で章を最上位へ移動して移動元を削除",
+    id: folder.id,
+    moves: [[chapter, null]],
+    keep: true,
+  },
+  {
+    name: "同じ作品の別世代の削除行",
+    id: folder.id,
+    keep: true,
+    otherRevision: true,
+  },
+  {
+    name: "入力欄とは別作品の同じ場面を削除",
+    id: scene.id,
+    otherProject: true,
+    keep: true,
+  },
+  { name: "根が残る", id: folder.id, nodes: [folder], keep: true },
+  { name: "場面が移動済み", id: folder.id, nodes: [scene], keep: true },
+  { name: "保存中", id: folder.id, saving: true },
+  { name: "読込中", id: folder.id, loading: true },
+  {
+    name: "読込完了時に根が残れば次の再読込にも削除を持ち越さない",
+    id: folder.id,
+    nodes: [folder],
+    loading: true,
+    keep: true,
+  },
+])(
+  "外部の削除: $name",
+  async ({
+    id,
+    nodes = [],
+    moves = [],
+    created,
+    deletedIds,
+    keep,
+    ahead,
+    saving,
+    otherRevision,
+    otherProject,
+    loading,
+  }) => {
+    setCurrentWorkspaceIdentity(workspace);
+    const projectId = scene.projectId;
+    publishCurrentProjectId(otherProject ? "another" : projectId);
+    useTreeStore.setState({
+      projectId,
+      hydratedWorkspaceOpenRevision: workspace.openRevision,
+      nodes: [folder, chapter, nested, other, destination, outer],
+    });
+    let reject!: (error: Error) => void;
+    const wait = new Promise<void>((_, fail) => (reject = fail));
+    const { unmount } = render(table([nested], columns, () => wait));
+    const input = await openBeat(
+      await screen.findByText(scene.title),
+      "Add beat to this scene",
+    );
+    await typeDraft(input, "note");
+    await act(() => userEvent.keyboard("{Enter}"));
+    expect(getBeatDraft(field(null))?.saving).toBeDefined();
+    if (!saving) {
+      await act(async () => reject(new Error()));
+      expect(getBeatDraft(field(null))?.failed).toBe(true);
+      unmount();
+    }
+    if (ahead) {
+      useTreeStore.setState({ isLoading: true });
+      useTreeStore.setState({ nodes: [other], isLoading: false });
+      expect(getBeatDraft(field(null))?.failed).toBe(true);
+    }
+    registerExternalWriteProjectors({
+      reloadForeshadows: asyncNoop,
+      bumpChronicleRevision: noop,
+      reloadPlotThreads: asyncNoop,
+      reloadLabels: asyncNoop,
+      reloadProjects: asyncNoop,
+    });
+    const { reloadTreeOrThrow } = useTreeStore.getState();
+    useTreeStore.setState({
+      reloadTreeOrThrow: async () => {
+        useTreeStore.setState({ isLoading: true });
+        useTreeStore.setState({ nodes, isLoading: false });
+        if (loading) useTreeStore.setState({ isLoading: true });
+      },
+    });
+    const row = (
+      sequence: number,
+      opType: string,
+      entityId: string,
+      payload: object,
+    ) => ({
+      id: sequence,
+      projectId,
+      sequence,
+      eventUid: `tree-${sequence}`,
+      sessionId: "external",
+      domain: "tree",
+      opType,
+      entityType: "tree_node",
+      entityId,
+      sceneId: null,
+      payload: JSON.stringify(payload),
+      timestamp: sequence,
+      prevHash: String(sequence - 1),
+      hash: String(sequence),
+    });
+    const events = created
+      ? [row(1, "tree.node.create", created.id, { parentId: created.parentId })]
+      : [];
+    for (const [node, parentId] of moves) {
+      events.push(
+        row(events.length + 1, "tree.node.patch", node.id, {
+          fields: ["parentId"],
+          before: { parentId: node.parentId },
+          after: { parentId },
+        }),
+      );
+    }
+    events.push(
+      row(events.length + 1, "tree.node.delete", id, { id, deletedIds }),
+    );
+    try {
+      if (otherRevision)
+        setCurrentWorkspaceIdentity({ ...workspace, openRevision: 42 });
+      if (saving) expect(screen.getByRole("textbox")).toBe(input);
+      await act(() => processExternalEventsForTest(events, projectId));
+      if (loading) expect(getBeatDraft(field(null))?.failed).toBe(true);
+      if (saving) {
+        expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+        expect(getBeatDraft(field(null))).toBeUndefined();
+      }
+    } finally {
+      if (otherRevision) setCurrentWorkspaceIdentity(workspace);
+      stopExternalWriteFeed();
+      useTreeStore.setState({ reloadTreeOrThrow, isLoading: false });
+      if (saving) await act(async () => reject(new Error()));
+    }
+    if (loading && keep) {
+      useTreeStore.setState({ isLoading: true });
+      useTreeStore.setState({ nodes: [], isLoading: false });
+    }
+    if (keep) {
+      expect(getBeatDraft(field(null))?.text).toBe("note");
+      expect(hasUnresolvedMatrixBeatDrafts()).toBe(true);
+    } else {
+      expect(getBeatDraft(field(null))).toBeUndefined();
+      expect(hasUnresolvedMatrixBeatDrafts()).toBe(false);
+    }
+  },
+);
 
 it("列非表示でセルの入力欄が閉じ、稿を解放する", async () => {
   const { rerender } = render(table());

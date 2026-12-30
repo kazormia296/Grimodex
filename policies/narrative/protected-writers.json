@@ -115,6 +115,14 @@
     "enforcement": "active"
   },
   {
+    "aggregate": "plot-thread",
+    "table": "plot_thread_plans",
+    "protection": "table",
+    "versionColumn": "version",
+    "writer": "plot_threads.plan",
+    "enforcement": "active"
+  },
+  {
     "aggregate": "narrative-authority",
     "table": "narrative_author_orders",
     "protection": "table",
