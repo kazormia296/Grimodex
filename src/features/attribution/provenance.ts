@@ -634,20 +634,23 @@ export async function buildProvenanceBreakdown(
   const includePrompts = options.includePrompts === true;
   const includeFullSystemPrompt =
     includePrompts && options.includeFullSystemPrompt === true;
-  // Scene bodies are needed to exclude sceneBeat spans from the breakdown.
-  const needContent = sceneIds.length > 0;
+  // Only AI-authorship spans enter the breakdown or its passage excerpts.
+  const contentSceneIds = [
+    ...new Set(
+      spans.filter((span) => span.source === "ai").map((span) => span.nodeId),
+    ),
+  ];
 
   let contentByScene = new Map<string, string>();
-  if (needContent && sceneIds.length > 0) {
+  if (contentSceneIds.length > 0) {
     const rows = await db
       .select({ id: treeNodes.id, content: treeNodes.content })
       .from(treeNodes)
-      .where(inArray(treeNodes.id, sceneIds));
+      .where(inArray(treeNodes.id, contentSceneIds));
     contentByScene = new Map(rows.map((row) => [row.id, row.content]));
   }
 
   const passagesRaw = await resolveProvenance(spans, (nodeId, from, to) => {
-    if (!needContent) return "";
     return excerptFromPmJson(contentByScene.get(nodeId) ?? "", from, to);
   });
 
