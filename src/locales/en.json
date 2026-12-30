@@ -3862,6 +3862,9 @@
       "childEntry": "Child entries"
     },
     "linkReasons": {
+      "pending": "{{items}}: The other item is in the trash. The link will be restored when you restore that item.",
+      "limit": "Not restored because the storage limit was exceeded: {{items}}.",
+      "expired": "Not restored because the retention period expired: {{items}}.",
       "notFound": "Not restored because the linked items could not be found: {{items}}.",
       "notRestored": "Not restored: {{items}}.",
       "notSaved": "Not restored because no copy was saved: {{items}}.",

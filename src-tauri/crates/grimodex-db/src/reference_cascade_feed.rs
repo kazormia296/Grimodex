@@ -315,6 +315,9 @@ pub(crate) fn collect_for_link_restore(
             Target::Event,
             &[
                 ("/participants", "/participants"),
+                ("/primaryCodexId", "/eventData/primaryCodexId"),
+                ("/locationCodexId", "/eventData/locationCodexId"),
+                ("/sceneIds", "/sceneLinks"),
                 ("/revealSceneId", "/eventData/revealSceneId"),
                 ("/authorRevealSceneId", "/eventData/authorRevealSceneId"),
             ],
@@ -332,7 +335,13 @@ pub(crate) fn collect_for_link_restore(
             project_id,
             &ids,
             Target::Foreshadow,
-            &[("/codexEntryIds", "/codexEntryIds")],
+            &[
+                ("/codexEntryIds", "/codexEntryIds"),
+                ("/payoffSceneId", "/payoffSceneId"),
+                ("/setups", "/setups"),
+                ("/payoffs", "/payoffs"),
+                ("/supportEdges", "/supportEdges"),
+            ],
         )?;
     }
     Ok(before)

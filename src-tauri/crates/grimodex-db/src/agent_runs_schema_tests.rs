@@ -12,7 +12,7 @@ use crate::agent_runs::{
     ResumeBlockReason, ResumeGate, RunRoute, RunStart, RunState, RunStatus, TerminalOutcome,
     ToolCallUpdate, UnfinishedRun,
 };
-use crate::mastra_memory::{message_write, MemoryMessageInput, MessageWriteCommand};
+use crate::mastra_memory::{message_write_with_owner, MemoryMessageInput, MessageWriteCommand};
 use crate::{test_support::current_schema_memory, Database};
 
 pub(crate) fn temp_workspace() -> std::path::PathBuf {
@@ -450,6 +450,7 @@ fn 保存の読み取りは不正な入力を拒む() {
 const EXECUTION_ID: &str = "execution";
 
 mod commit_evidence;
+mod detached_approval;
 
 fn ledger_entry(id: &str) -> LedgerEntry {
     LedgerEntry {
@@ -5043,11 +5044,12 @@ pub(crate) fn seed_snapshot_contents(path: &Path) -> Database {
         Ok(())
     })
     .expect("index, vector and summary for active reply");
-    message_write(
+    crate::mastra_memory::tests::start_memory_run(&db, "p", "s", "history");
+    message_write_with_owner(
         &db,
         MessageWriteCommand::Save {
-            run_id: None,
-            turn_id: None,
+            run_id: Some("history".into()),
+            turn_id: Some("turn".into()),
             messages: vec![MemoryMessageInput {
                 id: "mastra-message".into(),
                 thread_id: "s".into(),
@@ -5070,8 +5072,14 @@ pub(crate) fn seed_snapshot_contents(path: &Path) -> Database {
                 expected_seed_digest: None,
             }],
         },
+        Some("owner"),
     )
     .expect("save synthetic Mastra message");
+    // 写しの検査では s は記憶の回のない会話として残す。
+    db.lock()
+        .unwrap()
+        .execute("DELETE FROM agent_runs WHERE run_id='history'", [])
+        .unwrap();
     agent_runs::start_run(&db, &start("r", "s", "owner")).expect("start");
     let ledger = LedgerEntry {
         canonical_args: json!({"body": SNAPSHOT_BODY_MARKERS[1]}),

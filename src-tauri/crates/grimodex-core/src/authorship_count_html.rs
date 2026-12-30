@@ -44,8 +44,8 @@ fn prefix(text: &str, predicate: impl FnMut(char) -> bool) -> &str {
     &text[..text.len() - tail.len()]
 }
 
-fn start_tag(mut rest: &str) -> Option<(&str, [Option<&str>; 2])> {
-    let mut attrs = [None, None];
+fn start_tag(mut rest: &str) -> Option<(&str, [Option<&str>; 3])> {
+    let mut attrs = [None, None, None];
     while !rest.is_empty() {
         rest = rest.trim_start();
         if let Some(tail) = rest.strip_prefix('>').or_else(|| rest.strip_prefix("/>")) {
@@ -71,6 +71,8 @@ fn start_tag(mut rest: &str) -> Option<(&str, [Option<&str>; 2])> {
             attrs[0].get_or_insert(value);
         } else if name.eq_ignore_ascii_case("model") {
             attrs[1].get_or_insert(value);
+        } else if name.eq_ignore_ascii_case("data-type") {
+            attrs[2].get_or_insert(value);
         }
     }
     None
@@ -92,18 +94,37 @@ pub fn count_html(mut html: &str) -> AuthorshipCounts {
             .map_or("", |s| prefix(s, |c| c.is_ascii_alphanumeric() || c == '-'));
         let span = tag.eq_ignore_ascii_case("span");
         if !tag.is_empty() && !end_tag {
-            let Some((rest, [source, model])) = start_tag(&html[1 + tag.len()..]) else {
+            let Some((rest, [source, model, data_type])) = start_tag(&html[1 + tag.len()..]) else {
                 break;
             };
-            if span {
+            if tag.eq_ignore_ascii_case("div")
+                && data_type.is_some_and(|value| value.eq_ignore_ascii_case("scene-beat"))
+            {
+                let lower = rest.to_ascii_lowercase();
+                html = lower
+                    .match_indices("</div")
+                    .find_map(|(start, _)| {
+                        let after = start + 5;
+                        let tail = &lower[after..];
+                        tail.trim_start_matches(char::is_whitespace)
+                            .starts_with('>')
+                            .then(|| {
+                                tail.find('>')
+                                    .and_then(|end| rest.get(after + end + 1..))
+                            })
+                            .flatten()
+                    })
+                    .unwrap_or("");
+                continue;
+            } else if span {
                 frames.push(
                     match source.map(|s| decoded(s).collect::<String>()).as_deref() {
                         Some("human") => ("human", None),
                         Some("unknown") => ("unknown", None),
                         Some("ai") => {
                             let model = model.filter(|s| !s.is_empty());
-                            let model =
-                                decoded(model.unwrap_or("__unknown_model__")).collect::<String>();
+                            let model = decoded(model.unwrap_or("__unknown_model__"))
+                                .collect::<String>();
                             ("ai", Some(Rc::from(model)))
                         }
                         Some(_) => ("unmarked", None),

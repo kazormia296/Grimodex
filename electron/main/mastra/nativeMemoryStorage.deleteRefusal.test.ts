@@ -75,6 +75,10 @@ describe("a refused message deletion in the conversation memory", () => {
     const storage = new NativeMemoryStorage(
       backend as unknown as NapiMemoryBackendLike,
       "p1",
+      undefined,
+      undefined,
+      undefined,
+      () => ({ runId: "run", turnId: "turn" }),
     );
     await expect(storage.deleteMessages(["m1"])).rejects.toThrow(REFUSAL);
 

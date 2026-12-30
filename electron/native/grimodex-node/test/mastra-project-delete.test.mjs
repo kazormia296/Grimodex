@@ -88,8 +88,22 @@ async function projectsWithMemory(t) {
       operation: "save",
       thread: { id: threadId, resourceId, title: projectId },
     });
+    const key = { runId: `run-${projectId}`, turnId: `turn-${projectId}` };
+    await backend.agentRunStart({
+      ...key,
+      projectId,
+      chatSessionId: threadId,
+      route: "mastra",
+      mastraMemoryTurn: true,
+      originUserMessageId: `user-${projectId}`,
+      originAssistantMessageId: messageId,
+      modelProviderId: "fixture",
+      modelId: "fixture",
+      endpointHash: "fixture",
+    });
     await backend.memoryMessageWrite({
       operation: "save",
+      ...key,
       messages: [
         {
           id: messageId,
@@ -102,6 +116,11 @@ async function projectsWithMemory(t) {
           createdAt,
         },
       ],
+    });
+    await backend.agentRunFinishWithoutMessages({
+      runId: key.runId,
+      expectedVersion: 0,
+      target: "completed",
     });
     await backend.memoryObservationalMemoryWrite({
       operation: "save",

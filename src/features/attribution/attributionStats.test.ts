@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { describe, it, expect } from "vitest";
-import { Editor } from "@tiptap/core";
+import { Editor, Node } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { AuthorshipMark } from "./AuthorshipMark";
 import { computeAttributionStats } from "./attributionStats";
@@ -19,6 +19,49 @@ describe("computeAttributionStats", () => {
     expect(stats.total).toBe(0);
     expect(stats.human).toBe(0);
     expect(stats.ai).toBe(0);
+    editor.destroy();
+  });
+
+  it("excludes unmarked, human, and AI text inside sceneBeat", () => {
+    const SceneBeat = Node.create({
+      name: "sceneBeat",
+      group: "block",
+      content: "inline*",
+      renderHTML: () => ["div", 0],
+    });
+    const editor = new Editor({
+      extensions: [StarterKit, AuthorshipMark, SceneBeat],
+      content: {
+        type: "doc",
+        content: [
+          {
+            type: "sceneBeat",
+            content: [
+              { type: "text", text: "素" },
+              {
+                type: "text",
+                text: "人",
+                marks: [{ type: "authorship", attrs: { source: "human" } }],
+              },
+              {
+                type: "text",
+                text: "AI",
+                marks: [{ type: "authorship", attrs: { source: "ai" } }],
+              },
+            ],
+          },
+          { type: "paragraph", content: [{ type: "text", text: "本文" }] },
+        ],
+      },
+    });
+
+    expect(computeAttributionStats(editor.state.doc)).toMatchObject({
+      total: 2,
+      human: 0,
+      ai: 0,
+      unmarked: 2,
+      modelBreakdown: {},
+    });
     editor.destroy();
   });
 

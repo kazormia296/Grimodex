@@ -51,7 +51,7 @@ fn write_run(db: &Database, id: &str, row: &str) {
         ..run()
     };
     runs::start_run_with_checkpoint(db, &run, &initial(), "input-digest").unwrap();
-    save_reply(db, "s", row, Some(id));
+    save_reply(db, "s", row, id);
 }
 
 fn leave_pending(db: &Database, id: &str, row: &str) {

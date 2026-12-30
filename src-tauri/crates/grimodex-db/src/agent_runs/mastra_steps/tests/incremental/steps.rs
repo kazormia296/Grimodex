@@ -472,18 +472,16 @@ fn 開く埋める閉じるには同じ持ち主と旗と実行中の回と返�
     ] {
         denied("owner", other);
     }
-    let mut recorded = Vec::new();
+    let before = checkpoint(&db);
     for status in ["waiting_approval", "waiting_user", "interrupted"] {
         execute(
             &db,
             &format!("UPDATE agent_runs SET status='{status}',origin_assistant_message_id='{status}' WHERE run_id='m'"),
         );
         denied("owner", key(1));
-        save(&db, status, "assistant").unwrap();
-        if status != "interrupted" {
-            recorded.push(status);
-        }
-        assert_eq!(checkpoint(&db)["writtenMessageIds"], json!(recorded));
+        let saved = save_owned(&db, status, "assistant").unwrap();
+        assert_eq!(saved["refusedNewMessages"], 1);
+        assert_eq!(checkpoint(&db), before);
     }
     runs::discard_run(&db, "m", "owner", 0).unwrap();
     denied("owner", key(1));

@@ -697,19 +697,10 @@ describe("agent approval target reader through the real Native addon", () => {
     for (const toolName of AGENT_APPROVAL_PROTECTED_TOOLS) {
       const modelInput = modelInputs[toolName]!;
       const layout = cardLayouts[toolName];
-      const observedTarget = await readTarget({
-        projectId,
-        toolName,
-        modelInput,
-      });
-      expect(observedTarget, toolName).not.toBeNull();
-      if (!observedTarget) throw new Error(`missing target for ${toolName}`);
+      const observed = await readTarget({ projectId, toolName, modelInput });
+      expect(observed, toolName).not.toBeNull();
+      if (!observed) throw new Error(`missing target for ${toolName}`);
 
-      const observed = {
-        basis: observedTarget.basis,
-        baseVersions: observedTarget.baseVersions,
-        expected: observedTarget.expected,
-      };
       const runId = `run-${toolName}`;
       const callId = `call-${toolName}`;
       const interactionId = `interaction-${toolName}`;

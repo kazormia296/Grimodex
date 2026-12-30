@@ -54,9 +54,11 @@ function fieldHasAiMark(table: AiMarkOwnerTable, value: unknown): boolean {
   try {
     return nodeContainsAiMark(JSON.parse(value) as unknown);
   } catch {
-    return htmlTables.has(table) && value.trimStart().startsWith("<")
-      ? countHtml(value).ai > 0
-      : false;
+    return (
+      htmlTables.has(table) &&
+      value.trimStart().startsWith("<") &&
+      countHtml(value, true).ai > 0
+    );
   }
 }
 

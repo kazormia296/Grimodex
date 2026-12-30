@@ -1,6 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{btree_map::Entry, BTreeMap};
 
 use super::*;
+mod pending;
+mod references;
+use pending::Resolution;
 use crate::agent_writes::{
     insert_restored_codex_detail, insert_restored_codex_relation, restore_event_participant_in_tx,
     restore_event_reveal_in_tx, restored_cascade_event,
@@ -9,6 +12,13 @@ use crate::canonical_feed_snapshots::{
     canonical_codex_detail_snapshot, canonical_codex_relation_snapshot,
 };
 use crate::codex_relation_keys::build_codex_relation_semantic_key;
+
+// 元の番号と同じ作品・種類の写しをたどる。循環した対応も UNION で一度だけ読む。
+const RESTORED_IDS: &str = "WITH RECURSIVE copies(id) AS (
+    VALUES(?3) UNION
+    SELECT m.new_id FROM trash_restored_ids m JOIN copies c ON c.id=m.original_id
+    WHERE m.project_id=?1 AND m.kind=?2
+)";
 
 const MISSING: &str = "missing";
 const MISMATCH: &str = "mismatch";
@@ -35,6 +45,23 @@ fn key<'a>(row: &'a Value, name: &str) -> Option<&'a str> {
     row[name].as_str().filter(|s| !s.trim().is_empty())
 }
 
+fn writer_row(row: &Value) -> Value {
+    let mut result = serde_json::Map::new();
+    for (column, value) in row.as_object().into_iter().flatten() {
+        let mut parts = column.split('_');
+        let mut field = parts.next().unwrap_or_default().to_owned();
+        for part in parts {
+            let mut chars = part.chars();
+            if let Some(first) = chars.next() {
+                field.push(first.to_ascii_uppercase());
+            }
+            field.push_str(chars.as_str());
+        }
+        result.insert(field, value.clone());
+    }
+    Value::Object(result)
+}
+
 fn optional_text(row: &Value, name: &str) -> bool {
     row.get(name).is_some_and(|v| v.is_null() || v.is_string())
 }
@@ -57,6 +84,13 @@ pub(super) fn write(
         outcome.skip("unknown", UNREADABLE, 1);
         return Ok(outcome);
     };
+    if id == original {
+        for &name in NEW_LINKS {
+            snapshot.rows.remove(name);
+            snapshot.mismatch.remove(name);
+            snapshot.unreadable.remove(name);
+        }
+    }
     if kind == "scene" {
         for name in SCENE_DIRECT {
             if id == original {
@@ -88,6 +122,9 @@ pub(super) fn write(
     };
     // 「元に戻す」は元の番号で戻すので、控えない分の件数はゴミ箱の復元でだけ知らせる。
     if id != original {
+        for link in &snapshot.discarded {
+            outcome.skip(&link.kind, &link.reason, link.count);
+        }
         match &snapshot.unsaved {
             Some(unsaved) => {
                 for (name, count) in unsaved {
@@ -97,45 +134,6 @@ pub(super) fn write(
                 }
             }
             None => outcome.unrecorded = true,
-        }
-    }
-    let ids = |field: &str| {
-        snapshot
-            .rows
-            .values()
-            .flatten()
-            .filter_map(|r| key(r, field))
-            .collect::<Vec<_>>()
-    };
-    // 写しが取れない相手は、その紐づけだけを書かない。
-    let mut before = Vec::new();
-    let mut unreadable_peers = BTreeSet::new();
-    for field in ["event_id", "foreshadow_id"] {
-        for peer in ids(field).into_iter().collect::<BTreeSet<_>>() {
-            let one = [peer];
-            let (events, foreshadows): (&[&str], &[&str]) = if field == "event_id" {
-                (&one, &[])
-            } else {
-                (&[], &one)
-            };
-            match crate::reference_cascade_feed::collect_for_link_restore(
-                conn,
-                project,
-                events,
-                foreshadows,
-            ) {
-                Ok(cascade) => {
-                    before.push(cascade);
-                    // 版を照合して書くので、版が数でない相手は読めない扱いにする。
-                    if unversioned(conn, field, peer)? {
-                        unreadable_peers.insert((field, peer));
-                    }
-                }
-                Err(error) if unreadable_data(&error) => {
-                    unreadable_peers.insert((field, peer));
-                }
-                Err(error) => return Err(error),
-            }
         }
     }
     for (name, count) in &snapshot.unreadable {
@@ -149,7 +147,10 @@ pub(super) fn write(
         }
     }
     let mut reveals = Reveals::new();
-    for (name, rows) in &snapshot.rows {
+    // 回収と仕込みの両端を確定してから、その組を結ぶ。
+    let mut groups = snapshot.rows.iter().collect::<Vec<_>>();
+    groups.sort_by_key(|(name, _)| name.as_str() == "payoffSupport");
+    for (name, rows) in groups {
         for (index, row) in rows.iter().enumerate() {
             // 作者が外した固定は、コンテキストの設定より先に理由にする。
             if owner.released(name, row)? {
@@ -160,13 +161,12 @@ pub(super) fn write(
                 outcome.skip(name, WITHHELD, 1);
                 continue;
             }
-            if ["event_id", "foreshadow_id"].iter().any(|&field| {
-                key(row, field).is_some_and(|peer| unreadable_peers.contains(&(field, peer)))
-            }) {
-                outcome.skip(name, UNREADABLE, 1);
-                continue;
-            }
-            if let Some(reason) = owner.insert(name, row, index, &mut reveals, &mut outcome)? {
+            let reason = if id != original && owner.target(name, row).is_some() {
+                owner.connect(name, row, index, &mut outcome)?
+            } else {
+                owner.insert(name, row, index, &mut reveals, &mut outcome)?
+            };
+            if let Some(reason) = reason {
                 outcome.skip(name, reason, 1);
             }
         }
@@ -179,7 +179,7 @@ pub(super) fn write(
             }
         } else {
             outcome.wrote_links = true;
-            owner.carry(event, &history::Restored::Reveal(&keys))?;
+            owner.carry(event, &history::Restored::EventReferences(&keys))?;
         }
     }
     if kind != "scene"
@@ -190,10 +190,53 @@ pub(super) fn write(
     {
         owner.rebuild_tags()?;
     }
-    for cascade in before {
-        outcome.events.extend(cascade.update_events(conn, project)?);
-    }
+    outcome.append_changes(conn, project)?;
     Ok(outcome)
+}
+
+impl Outcome {
+    // 通常の復元と保留の再開のどちらも、番号を解決してから最初の書込みの前に一度だけ控える。
+    fn collect_before(&mut self, owner: &Owner<'_>, row: &Value) -> anyhow::Result<Skip> {
+        for field in ["event_id", "foreshadow_id"] {
+            let Some(mut peer) = key(row, field) else {
+                continue;
+            };
+            if field == "foreshadow_id" && owner.kind == "foreshadow" {
+                peer = owner.id;
+            }
+            let before = match self.before.entry((field, peer.to_owned())) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let one = [peer];
+                    let (events, foreshadows): (&[&str], &[&str]) = if field == "event_id" {
+                        (&one, &[])
+                    } else {
+                        (&[], &one)
+                    };
+                    let cascade = crate::reference_cascade_feed::collect_for_link_restore(
+                        owner.conn, owner.project, events, foreshadows,
+                    );
+                    entry.insert(match cascade {
+                        Ok(before) if !unversioned(owner.conn, field, peer)? => Some(before),
+                        Ok(_) => None,
+                        Err(error) if unreadable_data(&error) => None,
+                        Err(error) => return Err(error),
+                    })
+                }
+            };
+            if before.is_none() {
+                return Ok(Some(UNREADABLE));
+            }
+        }
+        Ok(None)
+    }
+
+    fn append_changes(&mut self, conn: &Connection, project: &str) -> anyhow::Result<()> {
+        for cascade in std::mem::take(&mut self.before).into_values().flatten() {
+            self.events.extend(cascade.update_events(conn, project)?);
+        }
+        Ok(())
+    }
 }
 
 fn unversioned(conn: &Connection, field: &str, peer: &str) -> rusqlite::Result<bool> {
@@ -234,7 +277,7 @@ fn unreadable_data(error: &anyhow::Error) -> bool {
 type Skip = Option<&'static str>;
 
 impl Owner<'_> {
-    /// 戻した参加と開示を、出来事の履歴の写しにも入れる。
+    /// 戻した参加と参照を、出来事の履歴の写しにも入れる。
     fn carry(&self, event: &str, restored: &history::Restored<'_>) -> anyhow::Result<()> {
         if self.id == self.original {
             return Ok(());
@@ -380,8 +423,103 @@ impl Owner<'_> {
         let undo = id == self.original;
         let snippet = self.kind == "snippet";
         let codex = self.kind == "codex-entry";
+        if let Some(reason) = outcome.collect_before(self, row)? {
+            return Ok(Some(reason));
+        }
         let invalid = Ok(Some(UNREADABLE));
         let changed = match name {
+            "childEntry" | "povCharacter" | "location" | "phaseAnchor" | "snippetScene"
+                if !undo && self.target(name, row).is_some() =>
+            {
+                return self.reference(name, row, outcome);
+            }
+            "plot" | "plotBranch" | "plotStart" | "plotEnd" if self.kind == "scene" => {
+                let (column, threads): (_, &[&str]) = match name {
+                    "plot" => ("node_id", &["thread_id"]),
+                    "plotBranch" => ("at_node_id", &["from_thread_id", "to_thread_id"]),
+                    "plotStart" => ("start_node_id", &["thread_id"]),
+                    _ => ("end_node_id", &["thread_id"]),
+                };
+                if row[column] != self.original {
+                    return invalid;
+                }
+                for field in threads {
+                    let Some(thread) = key(row, field) else {
+                        return invalid;
+                    };
+                    if let Some(reason) = self.peer("plot_threads", thread)? {
+                        return Ok(Some(reason));
+                    }
+                }
+                return crate::plot_threads::restore_scene_link_in_tx(
+                    conn,
+                    project,
+                    id,
+                    name,
+                    writer_row(row),
+                    &mut outcome.events,
+                );
+            }
+            "payoffScene" if self.kind == "foreshadow" && row["foreshadow_id"] == self.original => {
+                let Some(scene) = key(row, "payoff_scene_id") else {
+                    return invalid;
+                };
+                crate::foreshadow::restore_payoff_scene_in_tx(conn, project, id, scene)?
+            }
+            "setups" | "payoffs" | "payoffScene" | "payoffSupport" if self.kind == "scene" => {
+                let Some(foreshadow) = key(row, "foreshadow_id") else {
+                    return invalid;
+                };
+                if let Some(reason) = self.peer("foreshadows", foreshadow)? {
+                    return Ok(Some(reason));
+                }
+                if name == "payoffScene" {
+                    if row["payoff_scene_id"] != self.original {
+                        return invalid;
+                    }
+                    crate::foreshadow::restore_payoff_scene_in_tx(conn, project, foreshadow, id)?
+                } else {
+                    if name != "payoffSupport" && row["scene_id"] != self.original {
+                        return invalid;
+                    }
+                    return crate::narrative_extraction::restore_foreshadow_scene_link(
+                        conn,
+                        name,
+                        writer_row(row),
+                        id,
+                    );
+                }
+            }
+            "sceneEvent" if self.kind == "scene" && row["scene_id"] == self.original => {
+                // 種類の無い古い控えは「未分類」で戻す。知らない値は拒む。
+                let kind = match &row["kind"] {
+                    serde_json::Value::Null => Some("unclassified"),
+                    value => value
+                        .as_str()
+                        .filter(|k| matches!(*k, "draw" | "touch" | "unclassified")),
+                };
+                let (Some(event), Some(token), Some(kind)) =
+                    (key(row, "event_id"), row["incarnation_token"].as_str(), kind)
+                else {
+                    return invalid;
+                };
+                if let Some(reason) = self.peer("events", event)? {
+                    return Ok(Some(reason));
+                }
+                if conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM scene_events WHERE scene_id=?1 AND event_id=?2)",
+                    [id, event],
+                    |r| r.get(0),
+                )? {
+                    return Ok(Some(OCCUPIED));
+                }
+                crate::agent_writes::batch_insert_scene_event_incarnations(
+                    conn,
+                    event,
+                    &BTreeMap::from([(id.into(), (token.into(), kind.into()))]),
+                )?;
+                1
+            }
             "reveal" | "authorReveal" if self.kind == "scene" => {
                 let Some(event) = key(row, "event_id").filter(|_| shape(row, 1)) else {
                     return invalid;
@@ -416,6 +554,35 @@ impl Owner<'_> {
                 } else {
                     0
                 }
+            }
+            "eventPrimary" | "eventLocation" if codex => {
+                let (column, field) = if name == "eventPrimary" {
+                    ("primary_codex_id", "primaryCodexId")
+                } else {
+                    ("location_codex_id", "locationCodexId")
+                };
+                let Some(event) = key(row, "event_id").filter(|_| row[column] == self.original)
+                else {
+                    return invalid;
+                };
+                if let Some(reason) = self.peer("events", event)? {
+                    return Ok(Some(reason));
+                }
+                let empty: bool = conn.query_row(
+                    &format!("SELECT {column} IS NULL FROM events WHERE id=?1 AND project_id=?2"),
+                    [event, project],
+                    |r| r.get(0),
+                )?;
+                if !empty {
+                    return Ok(Some(OCCUPIED));
+                }
+                if !crate::agent_writes::restore_event_reference_in_tx(
+                    conn, project, event, field, id,
+                )? {
+                    return Ok(Some(UNREADABLE));
+                }
+                self.carry(event, &history::Restored::EventReferences(&[field]))?;
+                1
             }
             "spotlight" | "anchor" if codex || snippet => {
                 let Some(session) = key(row, "session_id") else {
@@ -490,7 +657,9 @@ impl Owner<'_> {
             }
             "scenePin" if codex || self.kind == "scene" => {
                 let (Some(scene), Some(entry), Some(created)) = (
-                    key(row, "scene_id"), key(row, "entry_id"), row["created_at"].as_str(),
+                    key(row, "scene_id"),
+                    key(row, "entry_id"),
+                    row["created_at"].as_str(),
                 ) else {
                     return invalid;
                 };
@@ -726,8 +895,10 @@ impl Owner<'_> {
             }
             _ => return invalid,
         };
-        // 場面のラベルとピンは知らせの印を立てない（「元に戻す」の知らせを変えない）。
-        if !(self.kind == "scene" && matches!(name, "label" | "scenePin")) {
+        // ゴミ箱専用の行は「元に戻す」の知らせに含めない。
+        if !(NEW_LINKS.contains(&name)
+            || (self.kind == "scene" && matches!(name, "label" | "scenePin")))
+        {
             outcome.wrote_links |= changed > 0;
         }
         Ok((changed == 0).then_some(OCCUPIED))
@@ -751,4 +922,87 @@ impl Owner<'_> {
         )?;
         Ok(())
     }
+}
+
+/// 本体の写しが持つ参照にも、控えと同じ相手の対応表と保留を使う。
+pub(in crate::trash_bin) fn finish(
+    conn: &Connection,
+    project: &str,
+    kind: &str,
+    payload: &Value,
+    restored: &mut super::super::RestoredStructure,
+    outcome: &mut Outcome,
+) -> anyhow::Result<()> {
+    let Some(original) = key(payload, "originalId") else {
+        return Ok(());
+    };
+    let owner = Owner {
+        conn,
+        project,
+        kind,
+        original,
+        id: &restored.new_id,
+        journal_mark: None,
+    };
+    let mut fields = Vec::new();
+    match kind {
+        "scene" => {
+            fields.push((
+                "povCharacter",
+                "povCharacter",
+                json!({"scene_id":original,"pov_character_id":payload["povCharacterId"]}),
+            ));
+            fields.push((
+                "location",
+                "location",
+                json!({"scene_id":original,"location_id":payload["metadata"]["locationId"]}),
+            ));
+        }
+        "codex-entry" => {
+            fields.push((
+                "parent",
+                "childEntry",
+                json!({"entry_id":original,"parent_id":payload["parentId"]}),
+            ));
+            for phase in payload["phases"].as_array().into_iter().flatten() {
+                if key(phase, "id").is_some() && key(phase, "anchorNodeId").is_some() {
+                    fields.push(("phaseAnchor", "phaseAnchor", json!({"entry_id":original,"phase_id":phase["id"],"anchor_node_id":phase["anchorNodeId"]})));
+                }
+            }
+        }
+        "foreshadow" => fields.push((
+            "payoffScene",
+            "payoffScene",
+            json!({"foreshadow_id":original,"payoff_scene_id":payload["payoffSceneRef"]}),
+        )),
+        "snippet" => fields.push((
+            "scene",
+            "snippetScene",
+            json!({"snippet_id":original,"scene_id":payload["sceneId"]}),
+        )),
+        _ => (),
+    }
+    for (broken, name, row) in fields {
+        let Some(pos) = restored.broken_links.iter().position(|s| s == broken) else {
+            continue;
+        };
+        let Some((peer_kind, field)) = owner.target(name, &row) else {
+            continue;
+        };
+        let Some(peer) = key(&row, field) else {
+            continue;
+        };
+        if matches!(owner.resolve(peer_kind, peer)?, Resolution::Skip(MISSING)) {
+            continue;
+        }
+        if name == "phaseAnchor" && owner.peer("tree_nodes", peer)?.is_none() {
+            continue;
+        }
+        restored.broken_links.remove(pos);
+        if let Some(reason) = owner.connect(name, &row, 0, outcome)? {
+            outcome.skip(name, reason, 1);
+        }
+    }
+    pending::resume(&owner, outcome)?;
+    outcome.append_changes(conn, project)
 }

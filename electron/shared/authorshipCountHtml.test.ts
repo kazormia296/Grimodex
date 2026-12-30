@@ -17,3 +17,11 @@ it.each(cases)("$name", ({ name, value, expected }) => {
   const count = name.startsWith("html:") ? countHtml : countJsonHtmlOrPlain;
   expect(count(value)).toEqual(expected);
 });
+
+it("excludes scene-beat frame text while counting ordinary prose", () => {
+  expect(
+    countHtml(
+      '<div data-type="scene-beat"><span data-authorship="ai">枠文</span></div><p><span data-authorship="human">本文</span></p>',
+    ),
+  ).toMatchObject({ human: 2, ai: 0, unmarked: 0 });
+});

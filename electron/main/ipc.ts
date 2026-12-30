@@ -307,6 +307,7 @@ export interface AgentAuthorityCapabilityRecord {
   readonly stillApproved?: () => boolean;
   readonly approvedTarget?: AgentApprovalApprovedTarget;
   readonly humanApproval?: AgentEventUpdateApproval;
+  readonly onTreeCommitted?: (updates: unknown, versions: unknown) => void;
   /**
    * Main-issued staging id of a `propose_scene_body` capability (D47). The
    * renderer and the model never supply it; bind replaces any payload value.
@@ -536,6 +537,7 @@ export interface PrepareAgentAuthorityCapabilityInput {
   readonly stillApproved?: () => boolean;
   readonly approvedTarget?: AgentApprovalApprovedTarget;
   readonly humanApproval?: AgentEventUpdateApproval;
+  readonly onTreeCommitted?: AgentAuthorityCapabilityRecord["onTreeCommitted"];
 }
 
 function snapshotHumanApproval(approval: AgentEventUpdateApproval) {
@@ -596,6 +598,9 @@ export function prepareAgentAuthorityCapability(
     ...(input.origin ? { origin: input.origin } : {}),
     ...(input.issuer ? { issuer: input.issuer } : {}),
     ...(input.stillApproved ? { stillApproved: input.stillApproved } : {}),
+    ...(input.onTreeCommitted
+      ? { onTreeCommitted: input.onTreeCommitted }
+      : {}),
     ...(input.humanApproval
       ? { humanApproval: snapshotHumanApproval(input.humanApproval) }
       : {}),
@@ -2552,6 +2557,7 @@ export function registerIpcRouter(
           approvalOwnerIsCurrent,
         );
         let stillApproved: AgentAuthorityCapabilityRecord["stillApproved"];
+        let onTreeCommitted: AgentAuthorityCapabilityRecord["onTreeCommitted"];
         let humanApproval: AgentEventUpdateApproval | undefined;
         const canonicalArgs = bindRendererAuthorityForIpc(
           cmd,
@@ -2560,6 +2566,11 @@ export function registerIpcRouter(
           (capability) => {
             const { stillApproved: check, expiresAt } = capability;
             humanApproval = capability.humanApproval;
+            if (
+              capability.origin === "approval-exchange" &&
+              cmd === "ai_tree_plan_apply"
+            )
+              onTreeCommitted = capability.onTreeCommitted;
             // 承認の後の期限は、受付だけでなく書込みの直前にも守る。
             if (check) stillApproved = () => Date.now() < expiresAt && check();
             ledger?.bindCapability(capability);
@@ -3298,6 +3309,17 @@ export function registerIpcRouter(
           }
         }
         if (envelope.ok) {
+          if (
+            onTreeCommitted &&
+            isRecord(canonicalArgs.payload) &&
+            isRecord(envelope.value) &&
+            envelope.value.changeEventUid === canonicalArgs.payload.requestId
+          ) {
+            onTreeCommitted(
+              canonicalArgs.payload.updates,
+              envelope.value.versions,
+            );
+          }
           postprocessSuccessfulWriter(
             cmd,
             boundArgs,
