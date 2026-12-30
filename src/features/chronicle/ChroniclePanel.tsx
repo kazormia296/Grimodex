@@ -40,7 +40,9 @@ import {
   uiRemoveEventRelation,
   uiSetEventParticipants,
   uiLinkSceneEvent,
+  uiSetSceneEventKind,
   uiUnlinkSceneEvent,
+  type SceneEventLink,
 } from "@/features/agent-writes/event";
 import {
   uiMutateChronicleBulk,
@@ -2389,6 +2391,17 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     },
     [selected, projectId, t, chronicleCommandPorts],
   );
+  const handleSetSceneKind = useCallback(
+    async (sceneId: string, kind: SceneEventLink["kind"]) => {
+      if (!selected || !projectId || isSceneEventId(selected.id)) return;
+      try {
+        await uiSetSceneEventKind(sceneId, selected.id, kind);
+      } catch {
+        toast.error(t("chronicle.actionFailed", "操作に失敗しました"));
+      }
+    },
+    [selected, projectId, t],
+  );
   const handleUnlinkScene = useCallback(
     async (sceneId: string) => {
       if (!selected || !projectId || isSceneEventId(selected.id)) return;
@@ -2719,6 +2732,11 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
               isScene={selectedIsScene}
               linkedSceneCount={selectedSceneIds.length}
               linkedSceneIds={selectedSceneIds}
+              linkedSceneLinks={
+                temporal.inputs?.events.find((e) => e.eventId === selected.id)
+                  ?.linkedSceneLinks
+              }
+              onSetSceneKind={handleSetSceneKind}
               onLinkScene={handleLinkScene}
               onUnlinkScene={handleUnlinkScene}
               onOpenScene={
