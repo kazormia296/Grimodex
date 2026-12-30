@@ -36,9 +36,15 @@ const skipSpace = (text: string) => text.replace(/^\p{White_Space}+/u, "");
 function startTag(rest: string) {
   let source: string | undefined;
   let model: string | undefined;
+  let dataType: string | undefined;
   while ((rest = skipSpace(rest))) {
     if (rest.startsWith(">") || rest.startsWith("/>")) {
-      return { rest: rest.slice(rest[0] === ">" ? 1 : 2), source, model };
+      return {
+        rest: rest.slice(rest[0] === ">" ? 1 : 2),
+        source,
+        model,
+        dataType,
+      };
     }
     if (rest.startsWith("/")) {
       rest = rest.slice(1);
@@ -61,6 +67,7 @@ function startTag(rest: string) {
     }
     if (/^data-authorship$/i.test(name)) source ??= value;
     if (/^model$/i.test(name)) model ??= value;
+    if (/^data-type$/i.test(name)) dataType ??= value;
   }
 }
 
@@ -86,6 +93,11 @@ export function countHtml(html: string): AuthorshipCounts {
     if (tag?.[1] === "") {
       const token = startTag(html.slice(tag[0].length));
       if (!token) break;
+      if (token.dataType === "scene-beat") {
+        const close = /<\/div\s*>/i.exec(token.rest);
+        html = close ? token.rest.slice(close.index + close[0].length) : "";
+        continue;
+      }
       if (span) {
         const source = decode(token.source ?? "");
         if (source === "ai") {
