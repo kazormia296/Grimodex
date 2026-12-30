@@ -11,6 +11,7 @@
 
 use std::collections::HashSet;
 
+use grimodex_core::workspace_schema::PLOT_PHASE_TYPES;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 
@@ -28,7 +29,8 @@ use crate::narrative_extraction::change_feed::{
     NarrativeChangeCauseKind, NarrativeChangeEventInput, NarrativeChangeOrigin,
 };
 
-const PHASE_TYPES: [&str; 5] = ["introduce", "develop", "turn", "climax", "resolve"];
+pub mod plans;
+
 const BRANCH_KINDS: [&str; 2] = ["branch", "merge"];
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
@@ -359,7 +361,7 @@ fn normalize_plot_feed_events_in_tx(
 }
 
 fn validate_phase(p: &str) -> anyhow::Result<()> {
-    if PHASE_TYPES.contains(&p) {
+    if PLOT_PHASE_TYPES.contains(&p) {
         Ok(())
     } else {
         Err(anyhow::anyhow!("invalid phase_type: {p:?}"))

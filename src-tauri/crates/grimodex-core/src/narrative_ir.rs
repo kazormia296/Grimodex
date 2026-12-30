@@ -1950,7 +1950,9 @@ fn validate_chronicle_codex_links(
             || !surface.is_some_and(is_contract_non_empty)
             || !require(entry, "codexId", path)?
                 .as_str()
-                .is_some_and(is_contract_non_empty)
+                .is_some_and(|id| {
+                    is_contract_non_empty(id) && id.len() <= 128 && id.trim() == id
+                })
         {
             return Err(validation_error(
                 "invalid-proposal-payload",
@@ -1998,7 +2000,7 @@ fn validate_chronicle_codex_links(
         const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
         if values[3]
             .as_i64()
-            .is_none_or(|day_number| day_number.abs() > MAX_SAFE_INTEGER)
+            .is_none_or(|day_number| day_number.unsigned_abs() > MAX_SAFE_INTEGER as u64)
         {
             return Err(validation_error(
                 "invalid-proposal-payload",

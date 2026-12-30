@@ -2894,6 +2894,7 @@ mod tests {
             "plot_threads",
             "plot_thread_scene_links",
             "plot_thread_branches",
+            "plot_thread_plans",
             "lint_ignored_diagnostics",
             "lint_term_dictionary",
             "narrative_consumer_freshness",
@@ -6045,8 +6046,9 @@ mod tests {
             .iter()
             .filter(|table| is_read_open_table(table.name))
             .count();
-        assert_eq!((closed, read_open), (53, 58));
+        assert_eq!((closed, read_open), (54, 58));
         for name in [
+            "plot_thread_plans",
             "narrative_author_orders",
             "narrative_codex_context_texts",
             "narrative_codex_context_clear_marks",

@@ -6622,6 +6622,84 @@ mod tests {
         create_project_snapshot(&db, later)
     }
 
+    fn restore_with_plot_thread_plan(
+        scope: RestoreScope,
+        thread_id: &str,
+        after_node_id: &str,
+    ) -> anyhow::Result<Vec<RawRow>> {
+        let db = fixture();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO plot_threads (id, project_id, name, sort_order)
+                 VALUES ('saved', 'p1', 'Saved', 'a')",
+                [],
+            )?;
+            Ok(())
+        })?;
+        create_project_snapshot(&db, empty_snapshot("before-plan"))?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO plot_threads (id, project_id, name, sort_order)
+                 VALUES ('later', 'p1', 'Later', 'b');
+                 INSERT INTO tree_nodes (id, project_id, node_type, sort_order)
+                 VALUES ('later-scene', 'p1', 'scene', 'b');
+                 UPDATE labels SET name = 'Changed' WHERE id = 'l1';",
+            )?;
+            conn.execute(
+                "INSERT INTO plot_thread_plans (id, thread_id, after_node_id, note, sort_order)
+                 VALUES ('plan', ?1, ?2, 'Note', 'a')",
+                [thread_id, after_node_id],
+            )?;
+            Ok(())
+        })?;
+        let payload = canonical_restore_payload(&db, "restore", "before-plan", vec![scope]);
+        assert!(!apply_project_snapshot_restore(&db, payload)?.no_op);
+        db.execute(
+            "SELECT id, thread_id, after_node_id, note FROM plot_thread_plans",
+            &[],
+            "all",
+        )
+    }
+
+    #[test]
+    fn restore_links_keeps_plot_thread_plan_and_scene() -> anyhow::Result<()> {
+        assert_eq!(
+            restore_with_plot_thread_plan(RestoreScope::Body, "saved", "t1")?,
+            [raw(json!({
+                "id": "plan", "thread_id": "saved", "after_node_id": "t1", "note": "Note"
+            }))]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restore_links_clears_plot_thread_plan_position_for_missing_scene() -> anyhow::Result<()> {
+        assert_eq!(
+            restore_with_plot_thread_plan(RestoreScope::Body, "saved", "later-scene")?,
+            [raw(json!({
+                "id": "plan", "thread_id": "saved", "after_node_id": null, "note": "Note"
+            }))]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restore_links_removes_plot_thread_plan_for_missing_thread() -> anyhow::Result<()> {
+        assert!(restore_with_plot_thread_plan(RestoreScope::Body, "later", "t1")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn restore_links_leaves_plot_thread_plan_untouched_without_body() -> anyhow::Result<()> {
+        assert_eq!(
+            restore_with_plot_thread_plan(RestoreScope::Labels, "later", "later-scene")?,
+            [raw(json!({
+                "id": "plan", "thread_id": "later", "after_node_id": "later-scene", "note": "Note"
+            }))]
+        );
+        Ok(())
+    }
+
     #[test]
     fn body_restore_clears_an_author_reveal_scene_missing_from_the_snapshot() -> anyhow::Result<()> {
         let db = fixture();

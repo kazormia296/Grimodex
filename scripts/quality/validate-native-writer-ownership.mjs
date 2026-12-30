@@ -397,6 +397,7 @@ const NIR1_CACHE_WRITERS = {
 // WRITER_TO_MODULES に足すと basename の一致でも通り（writer.rs・undo.rs などの同名の
 // file すべて）、同じ writer の全部の表に広がるので、そこには足さない。
 const TABLE_EXACT_WRITERS = {
+  plot_thread_plans: ["src-tauri/crates/grimodex-db/src/plot_threads/plans.rs"],
   // 文脈の記録（Codex の設定欄の本文）の書込みと、項目の削除（domain_writes の cascade）。
   // 完了の取引（記録・成果物・task の完了）と同じ transaction で書くため、codex_context.rs から直に書く。
   narrative_codex_context_texts: [

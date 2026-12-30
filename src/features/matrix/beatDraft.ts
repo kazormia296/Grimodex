@@ -1,8 +1,4 @@
-import {
-  parseChangePayload,
-  payloadString,
-  payloadStringArray,
-} from "@/features/concurrency/changeEventPayload";
+import type { ChangeEventRow } from "@/features/concurrency/externalWriteFeedRead";
 import { subscribeExternalWrites } from "@/features/concurrency/externalWriteListReloads";
 import {
   beatInputKey,
@@ -57,29 +53,23 @@ function beatFieldPart(field: string, index: 0 | 1): unknown {
 }
 export const beatFieldColumn = (field: string) => beatFieldPart(field, 1);
 
-// 再読込で行が消えただけでは破棄しない。外部の削除行は sceneId が null の場合もある。
-function watchDeletions() {
-  return subscribeExternalWrites((events) => {
-    const scope = beatInputScope();
-    const deletedIds: string[] = [];
-    for (const event of events) {
-      if (
-        event.projectId !== scope.projectId ||
-        event.domain !== "tree" ||
-        event.opType !== "tree.node.delete"
-      )
-        continue;
-      const payload = parseChangePayload(event.payload);
-      const id =
-        event.entityId ?? event.sceneId ?? payloadString(payload, "id");
-      if (id) deletedIds.push(id);
-      for (const child of payloadStringArray(payload, "deletedIds"))
-        deletedIds.push(child);
-    }
-    if (deletedIds.length) finishBeatDrafts({ ...scope, deletedIds });
-  });
-}
+type DeletionListener = (events: readonly ChangeEventRow[]) => void;
+const deletionListeners = new Set<DeletionListener>();
 let stopDeletions: (() => void) | undefined;
+
+export function onBeatDraftDeletion(
+  field: string,
+  sceneId: string,
+  listener: DeletionListener,
+) {
+  const key = beatFieldPart(field, 0);
+  const notify: DeletionListener = (events) => {
+    if (drafts.has(field) && key === beatInputKey(beatInputScope(), sceneId))
+      listener(events);
+  };
+  deletionListeners.add(notify);
+  return () => deletionListeners.delete(notify);
+}
 
 export function markBeatDraft(field: string, text: string, close: () => void) {
   let draft = drafts.get(field);
@@ -87,7 +77,9 @@ export function markBeatDraft(field: string, text: string, close: () => void) {
     const id = crypto.randomUUID();
     draft = { id, generation: 0, text, close, release: guardBeatDraft(id) };
     drafts.set(field, draft);
-    stopDeletions ??= watchDeletions();
+    stopDeletions ??= subscribeExternalWrites((events) => {
+      for (const notify of deletionListeners) notify(events);
+    });
   }
   draft.text = text;
   draft.generation++;

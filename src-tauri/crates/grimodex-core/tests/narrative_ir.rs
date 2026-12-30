@@ -1000,4 +1000,12 @@ fn codex_links_reject_out_of_range_numbers_and_padded_ids() {
         "participants": [{"surface": "太郎", "codexId": "x".repeat(129)}],
     }));
     assert!(validate_chronicle_scene_event_proposal_payload(&long).is_err());
+    let padded_location = proposal_with_codex_links(json!({
+        "location": {"surface": "港", "codexId": " codex:port"},
+    }));
+    assert!(validate_chronicle_scene_event_proposal_payload(&padded_location).is_err());
+    let long_location = proposal_with_codex_links(json!({
+        "location": {"surface": "港", "codexId": "x".repeat(129)},
+    }));
+    assert!(validate_chronicle_scene_event_proposal_payload(&long_location).is_err());
 }

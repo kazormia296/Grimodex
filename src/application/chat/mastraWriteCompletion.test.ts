@@ -127,6 +127,12 @@ const cases = [
   ["event.relation_remove", "agent_event_relation_remove", "Update"],
 ];
 
+const receiptTypes: Record<string, [domain: string, entityKind: string]> = {
+  entry: ["codex", "codex_entry"],
+  tree: ["grid", "tree_batch"],
+  prose: ["prose", "prose_staging"],
+};
+
 function insertReceipt(
   id: string,
   op = "event.update",
@@ -136,8 +142,8 @@ function insertReceipt(
   fields: readonly string[] = [],
   resultVersion = 1,
 ) {
-  const domain = op.startsWith("entry.") ? "codex" : op.split(".")[0];
-  const kind = domain === "codex" ? "codex_entry" : domain;
+  const prefix = op.split(".")[0];
+  const [domain, kind] = receiptTypes[prefix] ?? [prefix, prefix];
   database.run("INSERT INTO undo_journal VALUES (?,?,?,?,?,?,?)", [
     id,
     project,
@@ -255,6 +261,23 @@ describe("Mastra の完了通知", () => {
     });
     expect(mock.listen).not.toHaveBeenCalled();
     expect(mock.project).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["apply_ai_tree_plan", "tree.aiScaffold"],
+    ["apply_ai_tree_plan", "tree.aiReorganize"],
+    ["propose_scene_body", "prose.propose"],
+  ] as const)("購読中も %s の %s を再投影しない", async (tool, op) => {
+    // 本文提案には通常の完了通知がないため、照合可能な履歴と通知を模擬する。
+    insertReceipt("renderer", op);
+    onRead = vi.fn();
+    onStart = () => deliver("renderer");
+    await startMastraAgentTurn({ ...request, tools: ["update_event", tool] });
+    expect(onRead).toHaveBeenCalledOnce();
+    expect(mock.project).not.toHaveBeenCalled();
+    expect(mock.codex).not.toHaveBeenCalled();
+    expect(mock.foreshadow).not.toHaveBeenCalled();
+    expect(mock.snippet).not.toHaveBeenCalled();
   });
 
   it("作成の完了は、作成が書いた版を projectCodexWrite の writtenVersion へ渡す", async () => {

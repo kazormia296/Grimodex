@@ -10600,6 +10600,31 @@ mod unit_tests {
     }
 
     #[test]
+    fn seed_insert_rejects_codex_links_before_writing() {
+        let db = test_db();
+        let mut proposal = valid_chronicle_proposal("event:seed-codex-links", "Seed codex links");
+        proposal["codexLinks"] = json!({
+            "participants": [{"surface": "太郎", "codexId": "codex:taro"}],
+        });
+        let seed = ProposalSeed {
+            proposal_id: None,
+            proposal_key: "seed-codex-links".into(),
+            kind: CHRONICLE_EVENT_PROPOSAL_KIND.into(),
+            payload_json: proposal,
+            reconciliation_envelope: None,
+        };
+        let mut owner = crate::narrative_extraction::source_revision::ForegroundValidationControl;
+        let err = db
+            .with_conn_mut(|conn| {
+                insert_proposal_seed(conn, "set-seed", "run-seed", "project-1", &seed, &mut owner)
+            })
+            .expect_err("seed insert must reject codexLinks from outside the matching");
+        assert!(
+            err.to_string().contains("NEX_PROPOSAL_CODEX_LINKS_NOT_ACCEPTED"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn plan_finish_rejects_codex_links_and_leaves_no_proposal_set() {
         let db = test_db();
@@ -10607,6 +10632,7 @@ mod unit_tests {
         create_current_chronicle_run(&db, run_id);
         let (task_id, attempt_id) = claim_current_plan(&db, run_id);
         let mut proposal = valid_chronicle_proposal("event:codex-links", "Codex links");
+        proposal["unresolvedMetadata"]["participantSurfaces"] = json!(["太郎"]);
         proposal["codexLinks"] = json!({
             "participants": [{"surface": "太郎", "codexId": "codex:taro"}],
         });
@@ -10622,10 +10648,11 @@ mod unit_tests {
         )
         .expect_err("plan finish must reject codexLinks from outside the matching");
         assert!(
-            err.to_string().contains("NEX_PROPOSAL_CODEX_LINKS_NOT_ACCEPTED")
-                || err.to_string().contains("codexLinks"),
+            err.to_string()
+                .contains("NEX_CHRONICLE_PLAN_PROPOSAL_SET_ARTIFACT_INVALID"),
             "{err}"
         );
+        assert!(err.to_string().contains("codexLinks"), "{err}");
         let rows: i64 = db
             .with_conn(|conn| {
                 Ok(conn.query_row(
@@ -10638,6 +10665,7 @@ mod unit_tests {
         assert_eq!(rows, 0, "a rejected finish must not leave a ProposalSet row");
     }
 
+    #[test]
     fn chronicle_lists_plan_finish_counts_only_its_run_proposal_set() {
         let db = test_db();
         let d4_run_id = "d4-count-fixture";

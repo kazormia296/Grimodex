@@ -911,8 +911,49 @@ pub fn has_v13_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> 
 /// v57 は Codex 文脈の文と消去の印を追加する。
 /// v58 は出来事の日付の由来と時間軸が未確定の前後関係を追加する。
 /// v59 はゴミ箱の紐づけの控え・復元の対応・保留の表を追加する。
+/// v60 は場面を指定せずに置けるプロットの予定を追加する。
 pub fn has_current_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
+    Ok(has_v59_checkpoint_invariants(conn)? && has_plot_thread_plan_storage(conn)?)
+}
+
+pub fn has_v59_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
     Ok(has_v58_checkpoint_invariants(conn)? && has_trash_link_storage(conn)?)
+}
+
+pub const PLOT_PHASE_TYPES: [&str; 5] = ["introduce", "develop", "turn", "climax", "resolve"];
+
+pub fn plot_thread_plans_ddl() -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS plot_thread_plans (
+            id TEXT PRIMARY KEY NOT NULL,
+            thread_id TEXT NOT NULL REFERENCES plot_threads(id) ON DELETE CASCADE,
+            note TEXT NOT NULL DEFAULT '',
+            phase_type TEXT CHECK(phase_type IN ('{}')),
+            after_node_id TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL,
+            sort_order TEXT NOT NULL,
+            version INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )",
+        PLOT_PHASE_TYPES.join("','")
+    )
+}
+
+pub fn has_plot_thread_plan_storage(conn: &Connection) -> anyhow::Result<bool> {
+    Ok(table_exists(conn, "plot_thread_plans")?
+        && table_sql(conn, "plot_thread_plans")?
+            .split_ascii_whitespace()
+            .eq(plot_thread_plans_ddl()
+                .replacen(" IF NOT EXISTS", "", 1)
+                .split_ascii_whitespace())
+        && has_plain_query_indexes(
+            conn,
+            &[(
+                "plot_thread_plans",
+                "idx_plot_thread_plans_thread",
+                &["thread_id", "sort_order", "id"],
+            )],
+        )?)
 }
 
 pub fn has_v58_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
