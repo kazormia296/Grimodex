@@ -25,6 +25,25 @@ const extractionMocks = vi.hoisted(() => ({
 }));
 vi.mock("./extractEventsApi", () => extractionMocks);
 
+const coordinator = vi.hoisted(() => vi.fn());
+const reviewForeshadows = vi.hoisted(() => vi.fn());
+vi.mock("@/application/narrative-extraction/extractionCoordinator", () => ({
+  runChronicleExtractionCoordinator: coordinator,
+}));
+vi.mock("@/application/narrative-extraction/chronicleForeshadowReview", () => ({
+  reviewChronicleForeshadows: reviewForeshadows,
+}));
+vi.mock("@/application/narrative-extraction/artifactRepository", () => ({
+  loadInlineJsonArtifact: async () => null,
+}));
+const readBundle = vi.hoisted(() => vi.fn());
+vi.mock("@/application/narrative-extraction/nativeApi", () => ({
+  narrativeExtractionGetRunReviewBundle: readBundle,
+}));
+vi.mock("@/application/narrative-extraction/runRepository", () => ({
+  getRun: async () => ({ run: { status: "completed", coverageJson: {} } }),
+}));
+
 const editorMocks = vi.hoisted(() => ({
   saveScene: vi.fn(),
 }));
@@ -707,6 +726,72 @@ describe("ChronicleExtractDialog run-path cutover", () => {
     expect(retryApply).not.toHaveBeenCalled();
     act(() => useChronicleExtractionStore.getState().endReviewMutation());
     expect(batchButton()).toBeEnabled();
+  });
+
+  it("見直し中も承認でき、閉じて開き直した後に見直しが終わっても提案が残る", async () => {
+    const { startChronicleExtraction } =
+      await import("./chronicleExtractionApi");
+    const receive = vi.fn();
+    extractionMocks.startChronicleExtraction.mockImplementationOnce((request) =>
+      startChronicleExtraction(request, receive),
+    );
+    seedProjection({ status: "unreviewed" });
+    const proposal =
+      useChronicleExtractionStore.getState().projection!.proposals[0];
+    useChronicleExtractionStore.getState().clearProjection();
+    readBundle.mockResolvedValueOnce({
+      runId: "run-1",
+      projectId: SCOPE_A.projectId,
+      proposals: [
+        {
+          ...proposal,
+          proposalSetId: "proposal-set-1",
+          currentRevisionId: proposal.revisionId,
+          payloadJson: proposal.payload,
+        },
+      ],
+    });
+    coordinator.mockResolvedValueOnce({
+      runId: "run-1",
+      snapshot: {
+        documents: [{ origin: { kind: "project-node", nodeId: "scene-a" } }],
+      },
+      proposals: [proposal.payload],
+      savedProposals: [{ ...proposal, proposalKey: "event-1:0" }],
+      savedProposalSetId: "proposal-set-1",
+    });
+    let finish!: () => void;
+    reviewForeshadows.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const dialog = (open: boolean) => (
+      <ChronicleExtractDialog
+        open={open}
+        scope={SCOPE_A}
+        isActive
+        onOpenChange={vi.fn()}
+      />
+    );
+    const { rerender } = render(dialog(true));
+    await analyze();
+    try {
+      await waitFor(() => expect(reviewForeshadows).toHaveBeenCalledOnce());
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "承認" })).toBeEnabled(),
+      );
+      expect(receive).not.toHaveBeenCalled();
+      rerender(dialog(false));
+      rerender(dialog(true));
+      expect(await screen.findByText("抽出候補")).toBeVisible();
+    } finally {
+      await act(async () => {
+        finish();
+      });
+    }
+    expect(receive).toHaveBeenCalledOnce();
+    expect(screen.getByText("抽出候補")).toBeVisible();
   });
 
   it("LLM待機中にscopeが変わると候補を破棄してDialogを閉じる", async () => {

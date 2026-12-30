@@ -63,7 +63,6 @@ export interface ForeshadowReviewDeps {
 }
 
 export type ForeshadowReviewResult =
-  | { readonly ok: true; readonly outcome: "no-targets" }
   | {
       readonly ok: false;
       readonly reason: D4GateReason;
@@ -106,7 +105,6 @@ export async function runForeshadowReviewExtractionCore(
   const visible = input.existingForeshadows.filter(
     ({ excludedFromAi }) => excludedFromAi === false,
   );
-  if (!visible.length) return { ok: true, outcome: "no-targets" };
 
   // 空の場面は指示文にも出ないため、回収先にも使わない。
   const refs = new Map(

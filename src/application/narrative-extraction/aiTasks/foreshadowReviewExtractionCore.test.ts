@@ -442,17 +442,26 @@ describe("D4 foreshadow review extraction prep", () => {
     expect(twentyOne.send).not.toHaveBeenCalled();
   });
 
-  it("送信できる伏線がなければ対象なしで返す", async () => {
-    const d = deps();
-    expect(
-      await run(
-        input({ existingForeshadows: [foreshadow({ excludedFromAi: true })] }),
-        d,
-      ),
-    ).toMatchObject({ ok: true, outcome: "no-targets" });
-    expect(promptState.calls).toHaveLength(0);
-    expect(d.send).not.toHaveBeenCalled();
-  });
+  it.each(["0 件", "全件除外"])(
+    "伏線が %s でも場面の題と本文を送る",
+    async (kind) => {
+      const d = deps();
+      const existingForeshadows =
+        kind === "0 件"
+          ? []
+          : [foreshadow({ excludedFromAi: true, title: "除外の題" })];
+      expect(await run(input({ existingForeshadows }), d)).toMatchObject({
+        ok: true,
+        outcome: "no-candidates",
+        sentForeshadowIds: [],
+      });
+      expect(d.send).toHaveBeenCalledOnce();
+      const [instruction] = instructionsSent(d.send);
+      expect(instruction).toContain(scene.title);
+      expect(instruction).toContain(scene.bodyText);
+      expect(instruction).not.toContain("除外の題");
+    },
+  );
 
   it("stops with invalid-input for a mode the current mention cannot expose, and passes the modes it can", async () => {
     for (const mode of ["hidden", "suppress", "unknown-mode", ""]) {
@@ -945,12 +954,6 @@ describe("D4 foreshadow review extraction prep", () => {
     expect(
       await run(input({ capsMaxOutputTokens: 80_000 }), deps()),
     ).toMatchObject({ ok: false, reason: "undecided-band" });
-    expect(
-      await run(
-        input({ existingForeshadows: [foreshadow({ excludedFromAi: true })] }),
-        deps(),
-      ),
-    ).toMatchObject({ ok: true, outcome: "no-targets" });
     expect(
       await run(
         input(),

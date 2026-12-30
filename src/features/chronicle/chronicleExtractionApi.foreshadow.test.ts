@@ -6,13 +6,17 @@ import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { startChronicleExtraction } from "./chronicleExtractionApi";
 import { resetChronicleExtractionStoreForTests } from "./chronicleExtractionStore";
 
-const { extract, wire, nodes, send, chat } = vi.hoisted(() => ({
-  extract: vi.fn(),
-  wire: vi.fn(),
-  nodes: vi.fn(),
-  send: vi.fn(),
-  chat: vi.fn(),
-}));
+const { extract, wire, nodes, send, chat, getRun, blocked, currentProject } =
+  vi.hoisted(() => ({
+    getRun: vi.fn(),
+    blocked: vi.fn(),
+    currentProject: vi.fn(),
+    extract: vi.fn(),
+    wire: vi.fn(),
+    nodes: vi.fn(),
+    send: vi.fn(),
+    chat: vi.fn(),
+  }));
 vi.mock("@/application/narrative-extraction/chronicleForeshadowReview", {
   spy: true,
 });
@@ -30,12 +34,12 @@ vi.mock("@/application/narrative-extraction/nativeApi", () => ({
   }),
 }));
 vi.mock("@/application/narrative-extraction/runRepository", () => ({
-  getRun: async () => ({ run: { status: "completed", coverageJson: {} } }),
+  getRun,
 }));
 vi.mock("@/features/foreshadow/api", () => ({
   readForeshadowListWithLabelsWire: wire,
 }));
-vi.mock("@/features/tree/api", () => ({ listNodes: nodes }));
+vi.mock("@/features/tree/api", () => ({ listAllNodes: nodes }));
 vi.mock("@/features/chat/chatStore", () => ({
   useChatStore: { getState: chat },
 }));
@@ -54,7 +58,7 @@ vi.mock("@/features/ai-usage/recordAiUsage", () => ({
 vi.mock(
   "@/application/narrative-extraction/aiTasks/narrativeAiTaskGuard",
   () => ({
-    blockNarrativeAiTask: () => false,
+    blockNarrativeAiTask: blocked,
   }),
 );
 
@@ -67,7 +71,7 @@ const request = {
   openRevision: 1,
   authority: {
     projectId,
-    currentProjectId: () => projectId,
+    currentProjectId: currentProject,
     workspacePath: "workspace",
     workspaceOpenRevision: 1,
   },
@@ -108,6 +112,7 @@ const bundle = {
   ].map(([foreshadow_id, scene_id]) => ({
     foreshadow_id,
     scene_id,
+    is_orphan: 0,
     ai_reasoning: "仕掛けの説明",
   })),
 };
@@ -120,11 +125,27 @@ const tree = [
     contextMode: id === "hidden-note" ? "hidden" : null,
     content: "ノート本文",
   })),
-];
+].map((node) => ({ ...node, archivedAt: null }));
+
+const receive = vi.fn();
+async function flushReviewStart() {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await vi.dynamicImportSettled();
+}
+async function startWithReview() {
+  const run = await startChronicleExtraction(request, receive);
+  await flushReviewStart();
+  expect(reviewChronicleForeshadows).toHaveBeenCalledOnce();
+  await vi.mocked(reviewChronicleForeshadows).mock.results[0].value;
+  return run;
+}
 
 beforeEach(() => {
   vi.resetAllMocks();
   setCurrentWorkspaceIdentity({ path: "workspace", openRevision: 1 });
+  getRun.mockResolvedValue({ run: { status: "completed", coverageJson: {} } });
+  blocked.mockReturnValue(false);
+  currentProject.mockReturnValue(projectId);
   extract.mockResolvedValue(result);
   wire.mockResolvedValue(bundle);
   nodes.mockResolvedValue(tree);
@@ -152,11 +173,23 @@ it("年表の抽出完了後に一度だけ、場面と除外されない伏線�
     completed();
     return result;
   });
-  const run = await startChronicleExtraction(request);
+  const run = await startWithReview();
   expect(send).toHaveBeenCalledOnce();
   expect(completed).toHaveBeenCalledBefore(send);
   const [[message], audit] = send.mock.calls[0];
-  expect(audit).toEqual({ projectId, pathId: "foreshadow_audit_chapter" });
+  expect(audit).toEqual({
+    projectId,
+    pathId: "foreshadow_audit_chapter",
+    ipcDispatchGuard: {
+      allow: expect.any(Function),
+      cancellationReason: "send-authority-lost",
+    },
+  });
+  expect(audit.ipcDispatchGuard.allow()).toBe(true);
+  expect(receive).toHaveBeenCalledWith(
+    "run",
+    expect.objectContaining({ ok: true }),
+  );
   expect(message.content).toContain("場面の本文");
   expect(message.content).toContain("mixedの題");
   expect(message.content).toContain("visible-noteの意図");
@@ -178,6 +211,35 @@ it.each([
     () => wire.mockResolvedValue({ foreshadows: bundle.foreshadows }),
   ],
   ["仕掛けの読取失敗", () => wire.mockRejectedValue(new Error())],
+  [
+    "孤立状態の欠損",
+    () =>
+      wire.mockResolvedValue({
+        ...bundle,
+        setups: bundle.setups.map((setup) => ({
+          ...setup,
+          is_orphan: undefined,
+        })),
+      }),
+  ],
+  [
+    "アーカイブ状態の欠損",
+    () =>
+      nodes.mockResolvedValue(
+        tree.map((node) =>
+          node.id === "public-note" ? { ...node, archivedAt: undefined } : node,
+        ),
+      ),
+  ],
+  [
+    "抽出場面がアーカイブ済み",
+    () =>
+      nodes.mockResolvedValue(
+        tree.map((node) =>
+          node.id === "scene" ? { ...node, archivedAt: "2026-12-01" } : node,
+        ),
+      ),
+  ],
   [
     "不明な仕掛け先の種別",
     () =>
@@ -206,7 +268,7 @@ it.each([
   ],
 ] as const)("%s では invalid-input で見直しの送信は 0 回", async (_, fail) => {
   fail();
-  const run = await startChronicleExtraction(request);
+  const run = await startWithReview();
   expect(send).not.toHaveBeenCalled();
   expect(run).toEqual({ runId: "run" });
   expect(reviewChronicleForeshadows).toHaveResolvedWith({
@@ -221,7 +283,7 @@ it("送信直前に除外が変われば送らない", async () => {
     .mockResolvedValue(
       tree.map((node) => ({ ...node, contextMode: "hidden" })),
     );
-  await startChronicleExtraction(request);
+  await startWithReview();
   expect(send).not.toHaveBeenCalled();
   expect(reviewChronicleForeshadows).toHaveResolvedWith({
     ok: false,
@@ -234,14 +296,15 @@ it("見直しの応答待ちに開き直した作業場には利用量を記録�
     setCurrentWorkspaceIdentity({ path: "workspace", openRevision: 2 });
     return { text: "{}" };
   });
-  await startChronicleExtraction(request);
+  await startWithReview();
   expect(send).toHaveBeenCalledOnce();
+  expect(receive).not.toHaveBeenCalled();
   expect(recordAiUsage).not.toHaveBeenCalled();
 });
 
 it("見直しの送信失敗で年表の完了結果を変えない", async () => {
   send.mockRejectedValueOnce(new Error());
-  await expect(startChronicleExtraction(request)).resolves.toEqual({
+  await expect(startWithReview()).resolves.toEqual({
     runId: "run",
   });
   expect(reviewChronicleForeshadows).toHaveResolvedWith({
@@ -250,8 +313,175 @@ it("見直しの送信失敗で年表の完了結果を変えない", async () =
   });
 });
 
-it("非 AI の抽出では見直しを始めない", async () => {
-  await startChronicleExtraction({ ...request, useAi: false });
-  expect(wire).not.toHaveBeenCalled();
+it.each(["製品の呼び出し", "非 AI", "getRun 失敗", "未完了"])(
+  "%s では見直しを始めない",
+  async (kind) => {
+    if (kind === "getRun 失敗") getRun.mockRejectedValueOnce(new Error());
+    if (kind === "未完了")
+      getRun.mockResolvedValueOnce({
+        run: { status: "running", coverageJson: {} },
+      });
+    if (kind === "製品の呼び出し") await startChronicleExtraction(request);
+    else
+      await startChronicleExtraction(
+        { ...request, useAi: kind !== "非 AI" },
+        receive,
+      );
+    await flushReviewStart();
+    expect(reviewChronicleForeshadows).not.toHaveBeenCalled();
+    expect(wire).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  },
+);
+
+it("予約後に作業場が替わったら見直しを始めない", async () => {
+  await startChronicleExtraction(request, receive);
+  setCurrentWorkspaceIdentity({ path: "workspace", openRevision: 2 });
+  await flushReviewStart();
+  expect(reviewChronicleForeshadows).not.toHaveBeenCalled();
+  expect(receive).not.toHaveBeenCalled();
+});
+
+it("仕掛けが 0 件の伏線だけを外す", async () => {
+  wire.mockResolvedValue({
+    ...bundle,
+    setups: bundle.setups.filter((s) => s.foreshadow_id !== "mixed"),
+  });
+  await startWithReview();
+  expect(send.mock.calls[0][0][0].content).not.toContain("mixedの題");
+  expect(receive).toHaveBeenCalledWith(
+    "run",
+    expect.objectContaining({ sentForeshadowIds: ["visible-note"] }),
+  );
+});
+
+it("孤立した場面の仕掛けは公開の根拠にしない", async () => {
+  wire.mockResolvedValue({
+    ...bundle,
+    setups: bundle.setups.map((s) =>
+      s.scene_id === "scene" ? { ...s, is_orphan: 1 } : s,
+    ),
+  });
+  await startWithReview();
+  expect(send.mock.calls[0][0][0].content).not.toContain("mixedの題");
+  expect(receive).toHaveBeenCalledWith(
+    "run",
+    expect.objectContaining({ sentForeshadowIds: ["visible-note"] }),
+  );
+});
+
+it.each(["scene", "note"])(
+  "アーカイブ済みの %s にも仕掛けがある伏線だけを外す",
+  async (nodeType) => {
+    nodes.mockResolvedValue([
+      ...tree,
+      {
+        id: "archive",
+        nodeType,
+        projectId,
+        contextMode: null,
+        archivedAt: "2026-12-01",
+      },
+    ]);
+    wire.mockResolvedValue({
+      ...bundle,
+      setups: [
+        ...bundle.setups,
+        { foreshadowId: "mixed", sceneId: "archive", isOrphan: false },
+      ],
+    });
+    await startWithReview();
+    expect(send.mock.calls[0][0][0].content).not.toContain("mixedの題");
+    expect(receive).toHaveBeenCalledWith(
+      "run",
+      expect.objectContaining({ sentForeshadowIds: ["visible-note"] }),
+    );
+  },
+);
+
+it("再読時に会話の除外が変われば送らない", async () => {
+  chat.mockReturnValueOnce({
+    activeProjectId: projectId,
+    activeSessionId: "session",
+    excludedAutoEntryIds: [],
+  });
+  await startWithReview();
   expect(send).not.toHaveBeenCalled();
+  expect(receive).toHaveBeenCalledWith("run", { ok: false, reason: "changed" });
+});
+
+it.each(["作業場", "作品", "方針", "会話の除外"])(
+  "監査待ちに%sが変われば IPC 送信を止める",
+  async (kind) => {
+    const dispatch = vi.fn();
+    send.mockImplementationOnce(async (_, audit) => {
+      await Promise.resolve();
+      if (kind === "作業場")
+        setCurrentWorkspaceIdentity({ path: "workspace", openRevision: 2 });
+      if (kind === "作品") currentProject.mockReturnValue("other");
+      if (kind === "方針") blocked.mockReturnValue(true);
+      if (kind === "会話の除外")
+        chat.mockReturnValue({
+          activeProjectId: projectId,
+          activeSessionId: "session",
+          excludedAutoEntryIds: ["public-note"],
+        });
+      if (audit.ipcDispatchGuard && !audit.ipcDispatchGuard.allow())
+        throw new Error("cancelled");
+      return dispatch();
+    });
+    await startWithReview();
+    expect(send).toHaveBeenCalledOnce();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(recordAiUsage).not.toHaveBeenCalled();
+  },
+);
+
+it("応答待ちに作品だけが変われば元の作品に利用量を記録する", async () => {
+  send.mockImplementationOnce(async () => {
+    currentProject.mockReturnValue("other");
+    return { text: "{}", inputTokens: 9, outputTokens: 2 };
+  });
+  await startWithReview();
+  expect(recordAiUsage).toHaveBeenCalledWith(
+    expect.objectContaining({ projectId, tokensIn: 9, tokensOut: 2 }),
+  );
+  expect(receive).not.toHaveBeenCalled();
+});
+
+it("抽出は見直し開始前に戻り、見直し中の同じ Run は二重送信しない", async () => {
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const returned = vi.fn();
+  send.mockImplementationOnce(async () => {
+    await pending;
+    return { text: "{}" };
+  });
+  const first = startChronicleExtraction(request, receive).then(returned);
+  try {
+    await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+    expect(returned).toHaveBeenCalledWith({ runId: "run" });
+    expect(returned).toHaveBeenCalledBefore(reviewChronicleForeshadows);
+    await startChronicleExtraction(request, receive);
+    await flushReviewStart();
+    expect(reviewChronicleForeshadows).toHaveBeenCalledOnce();
+    expect(receive).not.toHaveBeenCalled();
+  } finally {
+    finish();
+    await first;
+    await vi.mocked(reviewChronicleForeshadows).mock.results[0]?.value;
+  }
+});
+
+it("見直しの例外で確定を取り消さず同じ Run の予約を解放する", async () => {
+  vi.mocked(reviewChronicleForeshadows).mockRejectedValueOnce(new Error());
+  await expect(startChronicleExtraction(request, receive)).resolves.toEqual({
+    runId: "run",
+  });
+  await flushReviewStart();
+  await startChronicleExtraction(request, receive);
+  await vi.waitFor(() => expect(receive).toHaveBeenCalledOnce());
+  expect(reviewChronicleForeshadows).toHaveBeenCalledTimes(2);
 });

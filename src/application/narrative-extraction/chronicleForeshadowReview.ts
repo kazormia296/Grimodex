@@ -11,7 +11,7 @@ import { isCurrentMutationAuthority } from "@/features/concurrency/mutationAutho
 import { readForeshadowListWithLabelsWire } from "@/features/foreshadow/api";
 import { digestStableJson } from "@/features/narrative-extraction/source/digest";
 import type { NarrativeCorpusSnapshot } from "@/features/narrative-extraction/source/types";
-import { listNodes } from "@/features/tree/api";
+import { listAllNodes } from "@/features/tree/api";
 import {
   getCurrentWorkspaceIdentity,
   isCurrentWorkspaceIdentity,
@@ -20,6 +20,7 @@ import {
   runForeshadowReviewExtractionCore,
   type ForeshadowReviewResult,
 } from "./aiTasks/foreshadowReviewExtractionCore";
+import { blockNarrativeAiTask } from "./aiTasks/narrativeAiTaskGuard";
 import { capLimitsFor } from "./d4SendLimits";
 import type { ChronicleExtractionRequest } from "./extractionCoordinator";
 
@@ -29,7 +30,7 @@ async function readReviewPlan({
 }: ChronicleExtractionRequest) {
   const [wire, nodes] = await Promise.all([
     readForeshadowListWithLabelsWire(projectId),
-    listNodes(projectId),
+    listAllNodes(projectId),
   ]);
   const { activeProjectId, activeSessionId, excludedAutoEntryIds } =
     useChatStore.getState();
@@ -50,7 +51,10 @@ async function readReviewPlan({
   if (
     byId.size !== nodes.length ||
     nodes.some((node) => node.projectId !== projectId) ||
-    sceneIds.some((id) => byId.get(id)?.nodeType !== "scene")
+    sceneIds.some((id) => {
+      const node = byId.get(id);
+      return node?.nodeType !== "scene" || node.archivedAt !== null;
+    })
   )
     return null;
   const rows = wire.foreshadows.map(normalizeForeshadowRow);
@@ -61,14 +65,19 @@ async function readReviewPlan({
   )
     return null;
 
-  const excludedAutoIds = new Set(excludedAutoEntryIds);
+  const exclusions = [...excludedAutoEntryIds];
+  const excludedAutoIds = new Set(exclusions);
   const excluded = new Map<string, boolean>();
+  const archived = new Set<string>();
   for (const setup of wire.setups) {
     const id = setup.foreshadowId ?? setup.foreshadow_id;
     const node = byId.get(setup.sceneId ?? setup.scene_id);
+    const orphan = setup.isOrphan ?? setup.is_orphan;
     if (
       !ids.has(id) ||
+      ![false, true, 0, 1].includes(orphan) ||
       !node ||
+      node.archivedAt === undefined ||
       (node.nodeType !== "scene" && node.nodeType !== "note")
     )
       return null;
@@ -78,6 +87,11 @@ async function readReviewPlan({
       typeof node.contextMode !== "string"
     )
       return null;
+    if (node.archivedAt !== null) {
+      archived.add(id);
+      continue;
+    }
+    if (orphan) continue;
     const hidden =
       node.nodeType === "note" &&
       (isNoteHiddenFromAi(node) || excludedAutoIds.has(node.id));
@@ -86,13 +100,24 @@ async function readReviewPlan({
   // 仕掛けが一つもない行は、公開を確認できた行に含めない。
   const existingForeshadows = rows.map((row) => ({
     ...readForeshadowReviewFields(row),
-    excludedFromAi: excluded.get(row.id),
+    excludedFromAi: archived.has(row.id) || excluded.get(row.id),
   }));
   const planDigest = await digestStableJson({
     activeSessionId,
+    exclusions,
     existingForeshadows,
   });
-  return { existingForeshadows, planDigest };
+  const chatIsCurrent = () => {
+    const chat = useChatStore.getState();
+    return (
+      chat.activeProjectId === activeProjectId &&
+      chat.activeSessionId === activeSessionId &&
+      Array.isArray(chat.excludedAutoEntryIds) &&
+      chat.excludedAutoEntryIds.length === exclusions.length &&
+      exclusions.every((id, i) => chat.excludedAutoEntryIds[i] === id)
+    );
+  };
+  return { existingForeshadows, planDigest, chatIsCurrent };
 }
 
 export async function reviewChronicleForeshadows(
@@ -102,7 +127,8 @@ export async function reviewChronicleForeshadows(
   const { projectId, authority, sceneIds } = request;
   const current = () =>
     authority.projectId === projectId && isCurrentMutationAuthority(authority);
-  if (!current()) return { ok: false, reason: "changed" };
+  const workspace = getCurrentWorkspaceIdentity();
+  if (!workspace || !current()) return { ok: false, reason: "changed" };
   if (
     snapshot.origin.projectId !== projectId ||
     snapshot.documents.length !== sceneIds.length ||
@@ -138,7 +164,8 @@ export async function reviewChronicleForeshadows(
   const caps = capLimitsFor(capsMaxOutputTokens);
   return runForeshadowReviewExtractionCore(
     {
-      ...plan,
+      planDigest: plan.planDigest,
+      existingForeshadows: plan.existingForeshadows,
       language: snapshot.language === "en" ? "en" : "ja",
       scenes: snapshot.documents.map(
         ({ origin, title, orderIndex, canonical }, index) => ({
@@ -157,7 +184,7 @@ export async function reviewChronicleForeshadows(
     },
     {
       workspace: {
-        capture: getCurrentWorkspaceIdentity,
+        capture: () => workspace,
         isCurrent: (identity) =>
           current() && isCurrentWorkspaceIdentity(identity),
       },
@@ -166,7 +193,15 @@ export async function reviewChronicleForeshadows(
         try {
           const response = await sendChatMessageWithThinking(
             [{ role: "user", content: instruction }],
-            { projectId, pathId: role },
+            {
+              projectId,
+              pathId: role,
+              ipcDispatchGuard: {
+                allow: () =>
+                  current() && plan.chatIsCurrent() && !blockNarrativeAiTask(),
+                cancellationReason: "send-authority-lost",
+              },
+            },
             undefined,
             undefined,
             route.apiVariant,
@@ -176,7 +211,8 @@ export async function reviewChronicleForeshadows(
             route.endpointId,
             caps.kind === "decided" ? caps.outputCap : undefined,
           );
-          if (!current()) return { ok: false, kind: "failed" };
+          if (!isCurrentWorkspaceIdentity(workspace))
+            return { ok: false, kind: "failed" };
           void recordAiUsage({
             projectId,
             surface: "foreshadow",

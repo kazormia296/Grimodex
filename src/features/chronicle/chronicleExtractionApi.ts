@@ -1,3 +1,4 @@
+import type { ForeshadowReviewResult } from "@/application/narrative-extraction/aiTasks/foreshadowReviewExtractionCore";
 import type { EventHypothesis } from "@/features/narrative-extraction/ir/inferences/eventHypothesis";
 import type { RawChronicleEventObservation } from "@/features/narrative-extraction/ir/observations/eventOccurrence";
 import {
@@ -630,8 +631,7 @@ async function projectChronicleCoordinatorResult(
     readonly openRevision: number;
     readonly existingEvents?: readonly ExistingChronicleEventCatalogRecord[];
   },
-  reviewRequest?: ChronicleExtractionRequest,
-): Promise<{ runId: string }> {
+): Promise<boolean> {
   rememberProposalSetId(result.runId, result.savedProposalSetId);
 
   const proposalArtifact =
@@ -656,6 +656,7 @@ async function projectChronicleCoordinatorResult(
   };
   let taskCounts = emptyTaskCounts();
   let status: ChronicleExtractionReviewProjection["status"] = "completed";
+  let confirmed = false;
 
   try {
     const runProjection = await getRun(result.runId, scope.projectId);
@@ -685,9 +686,9 @@ async function projectChronicleCoordinatorResult(
         : [],
     };
     taskCounts = runProjection.taskCounts;
+    confirmed = status === "completed";
   } catch {
     // 表示用の既定値を追加送信の根拠にしない。
-    reviewRequest = undefined;
   }
 
   const planned =
@@ -726,20 +727,42 @@ async function projectChronicleCoordinatorResult(
   // The seeds come from the save, which carries no judgement: read Native's
   // bulk-approval judgement once now (B3). A failed read leaves it unknown.
   await refreshChronicleBulkApprovalJudgements();
-  if (
-    reviewRequest &&
-    status === "completed" &&
-    result.snapshot.documents.length
-  ) {
+  return confirmed;
+}
+
+type ReviewReceiver = (runId: string, review: ForeshadowReviewResult) => void;
+const pendingReviews = new Set<string>();
+
+// 欄と帯が結果を受け取れるまでは、製品の抽出からは予約しない。
+function scheduleForeshadowReview(
+  request: ChronicleExtractionRequest,
+  { runId, snapshot }: ChronicleExtractionResult,
+  receive?: ReviewReceiver,
+): void {
+  if (!receive || !snapshot.documents.length) return;
+  const { authority } = request;
+  const key = JSON.stringify([
+    authority.workspacePath,
+    authority.workspaceOpenRevision,
+    request.projectId,
+    runId,
+  ]);
+  if (pendingReviews.has(key)) return;
+  pendingReviews.add(key);
+  // 抽出を待つ画面の後処理を先に済ませる。見直しは年表の投影を操作しない。
+  setTimeout(async () => {
     try {
+      if (!isCurrentMutationAuthority(authority)) return;
       const { reviewChronicleForeshadows } =
         await import("@/application/narrative-extraction/chronicleForeshadowReview");
-      await reviewChronicleForeshadows(reviewRequest, result.snapshot);
+      const review = await reviewChronicleForeshadows(request, snapshot);
+      if (isCurrentMutationAuthority(authority)) await receive(runId, review);
     } catch {
-      // 見直しの準備ができなくても、保存済みの年表の抽出は成功のままにする。
+      // 見直しや結果の受け取りに失敗しても、保存済みの年表は成功のままにする。
+    } finally {
+      pendingReviews.delete(key);
     }
-  }
-  return { runId: result.runId };
+  }, 0);
 }
 
 /**
@@ -749,6 +772,7 @@ async function projectChronicleCoordinatorResult(
  */
 export async function startChronicleExtraction(
   request: StartChronicleExtractionRequest,
+  receive?: ReviewReceiver,
 ): Promise<{ runId: string }> {
   const capturedRequest = captureStartChronicleExtractionRequest(request);
   const coordinatorRequest: ChronicleExtractionRequest = {
@@ -768,11 +792,13 @@ export async function startChronicleExtraction(
   const result = await runChronicleExtractionCoordinator(coordinatorRequest, {
     useAi: capturedRequest.useAi ?? true,
   });
-  return projectChronicleCoordinatorResult(
+  const completed = await projectChronicleCoordinatorResult(
     result,
     capturedRequest,
-    capturedRequest.useAi === false ? undefined : coordinatorRequest,
   );
+  if (completed && capturedRequest.useAi !== false)
+    scheduleForeshadowReview(coordinatorRequest, result, receive);
+  return { runId: result.runId };
 }
 
 function errorCodeFrom(error: unknown, fallback: string): string {
@@ -1211,6 +1237,7 @@ async function revalidateChronicleResumeCandidate(
 /** Continue one exact durable Chronicle Run. Never creates or falls back. */
 export async function resumeChronicleExtraction(
   request: ResumeChronicleExtractionRequest,
+  receive?: ReviewReceiver,
 ): Promise<{ runId: string }> {
   const captured = captureResumeRequest(request);
   const scope: ChronicleExtractionRecoveryScope = {
@@ -1261,20 +1288,16 @@ export async function resumeChronicleExtraction(
           "NEX_CHRONICLE_RESUME_AUTHORITY_STALE: resumed Run completed outside its captured workspace authority",
         );
       }
-      const projected = await projectChronicleCoordinatorResult(
-        result,
-        {
-          ...scope,
-          existingEvents: currentExistingEvents,
-        },
-        captured.candidate.executionMode === "ai"
-          ? coordinatorRequest
-          : undefined,
-      );
+      const completed = await projectChronicleCoordinatorResult(result, {
+        ...scope,
+        existingEvents: currentExistingEvents,
+      });
       useChronicleExtractionStore
         .getState()
         .completeCandidateResume(captured.candidate.runId);
-      return projected;
+      if (completed && captured.candidate.executionMode === "ai")
+        scheduleForeshadowReview(coordinatorRequest, result, receive);
+      return { runId: result.runId };
     } catch (error) {
       const errorCode = errorCodeFrom(error, "NEX_CHRONICLE_RESUME_FAILED");
       const recovery = useChronicleExtractionStore.getState().recovery;

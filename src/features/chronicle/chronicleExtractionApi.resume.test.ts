@@ -1,5 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+const review = vi.hoisted(() => vi.fn());
+vi.mock("@/application/narrative-extraction/chronicleForeshadowReview", () => ({
+  reviewChronicleForeshadows: review,
+}));
 const coordinatorMock = vi.hoisted(() => vi.fn());
 const loadArtifactMock = vi.hoisted(() => vi.fn());
 const getRunMock = vi.hoisted(() => vi.fn());
@@ -17,6 +21,20 @@ vi.mock(
     return {
       ...actual,
       captureNarrativeExtractionWorkspaceBinding: captureWorkspaceBindingMock,
+      narrativeExtractionGetRunReviewBundle: async () => {
+        const { runId, savedProposalSetId, savedProposals } =
+          terminalCoordinatorResult();
+        return {
+          runId,
+          projectId: SCOPE.projectId,
+          proposals: savedProposals.map((row) => ({
+            ...row,
+            proposalSetId: savedProposalSetId,
+            currentRevisionId: row.revisionId,
+            payloadJson: row.payload,
+          })),
+        };
+      },
     };
   },
 );
@@ -295,6 +313,81 @@ describe("Chronicle product cold-start Task recovery", () => {
       [],
     );
   });
+
+  it.each(["ai", "deterministic-fallback", "製品"] as const)(
+    "%s の再開は見直しを待たず、受取口がある AI のときだけ完了後に見直す",
+    async (kind) => {
+      const executionMode = kind === "製品" ? "ai" : kind;
+      const item = candidate({
+        executionMode,
+        specJson: { ...candidate().specJson, executionMode },
+      });
+      listCandidatesMock.mockResolvedValue([item]);
+      useChronicleExtractionStore
+        .getState()
+        .setRecoveryCandidates(SCOPE, [item]);
+      const snapshot = {
+        documents: [
+          { origin: { kind: "project-node", nodeId: "scene-resume" } },
+        ],
+      };
+      coordinatorMock.mockResolvedValue({
+        ...terminalCoordinatorResult(),
+        snapshot,
+      });
+      let finish!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      const receive = vi.fn();
+      const returned = vi.fn();
+      review.mockImplementation(async () => {
+        await pending;
+        return { ok: false, reason: "blocked" };
+      });
+      const request = { ...SCOPE, candidate: item, authority: authority() };
+      const resumed = (
+        kind === "製品"
+          ? resumeChronicleExtraction(request)
+          : resumeChronicleExtraction(request, receive)
+      ).then(returned);
+      try {
+        if (kind !== "ai") {
+          await resumed;
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          await vi.dynamicImportSettled();
+          expect(review).not.toHaveBeenCalled();
+          return;
+        }
+        await vi.waitFor(() => expect(review).toHaveBeenCalledOnce());
+        expect(review).toHaveBeenCalledWith(
+          expect.objectContaining({
+            resume: true,
+            runId: item.runId,
+            sceneIds: ["scene-resume"],
+          }),
+          snapshot,
+        );
+        expect(returned).toHaveBeenCalledWith({ runId: item.runId });
+        expect(returned).toHaveBeenCalledBefore(review);
+        expect(
+          useChronicleExtractionStore.getState().recovery.resumingRunId,
+        ).toBeNull();
+        expect(
+          useChronicleExtractionStore.getState().recovery.candidates,
+        ).toEqual([]);
+        expect(receive).not.toHaveBeenCalled();
+      } finally {
+        finish();
+        await resumed;
+        await review.mock.results[0]?.value;
+      }
+      expect(receive).toHaveBeenCalledWith(item.runId, {
+        ok: false,
+        reason: "blocked",
+      });
+    },
+  );
 
   it("同じrunning Runの同時resumeをworkspace/project/run単位でsingle-flight化する", async () => {
     const resumableCandidate = candidate();
