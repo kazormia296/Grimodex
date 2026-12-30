@@ -85,16 +85,6 @@ describe("loadProvenanceAnalytics scene-beat exclusion", () => {
       ])
       .mockResolvedValueOnce([
         {
-          traceId: "trace-1",
-          kind: "beat",
-          commandId: null,
-          instruction: null,
-          model: "test-model",
-          promptFull: null,
-        },
-      ])
-      .mockResolvedValueOnce([
-        {
           id: "scene-1",
           content: JSON.stringify({
             type: "doc",
@@ -111,16 +101,32 @@ describe("loadProvenanceAnalytics scene-beat exclusion", () => {
           }),
         },
       ])
+      .mockResolvedValueOnce([
+        {
+          traceId: "trace-1",
+          kind: "beat",
+          commandId: null,
+          instruction: null,
+          model: "test-model",
+          promptFull: null,
+        },
+      ])
       .mockResolvedValueOnce([]);
 
     const report = await loadProvenanceAnalytics("project-1");
 
-    expect(selectedTables).toContain(authorshipSpans);
-    expect(selectedTables).toContain(generationLogs);
-    expect(selectedTables).toContain(treeNodes);
-    expect(selectedTables).toContain(mapBoards);
-    expect(report.modelContribution).toHaveLength(1);
-    expect(report.kindDistribution.totalPassages).toBe(1);
+    expect(selectedTables).toEqual([
+      authorshipSpans,
+      treeNodes,
+      generationLogs,
+      mapBoards,
+    ]);
+    expect(report.modelContribution).toEqual([
+      { model: "test-model", chars: 7, passages: 1 },
+    ]);
+    expect(report.kindDistribution.beat).toEqual({ chars: 7, passages: 1 });
+    expect(report.kindDistribution.totalChars).toBe(7);
+    expect(report.totalAiCharsBeforeSceneBeatExclusion).toBe(12);
   });
 
   it("keeps AI presence when all AI text is inside a scene beat", async () => {

@@ -474,6 +474,7 @@ const analyticsReport: ProvenanceAnalyticsReport = {
     { model: "claude-sonnet-4-6", chars: 7, passages: 1 },
     { model: "__unknown_model__", chars: 3, passages: 1 },
   ],
+  totalAiCharsBeforeSceneBeatExclusion: 10,
   kindDistribution: {
     chat: { chars: 3, passages: 1 },
     inlineAi: { chars: 7, passages: 1 },
