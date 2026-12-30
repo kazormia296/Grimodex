@@ -3266,7 +3266,7 @@ fn finish_workspace_lifecycle_transition_admission(
             // participant leases remain visible until the task observes this
             // cancellation, so acquire_physical_exclusive cannot publish a
             // replacement over a live old-authority reader.
-            state.post_effect_abort.abort_all();
+            state.post_effect_dispatch.stop(state);
             state.semantic.semantic_cancel_background();
             let _ = state.related_scenes.stop_for_workspace_transition();
             let view = state
@@ -4483,7 +4483,7 @@ async fn finish_workspace_shutdown(state: Arc<AppState>) -> Result<()> {
     // Independent of the Core edge, so a poisoned Core cannot keep it open.
     state.workspace_lifecycle.nir1_startup_gate().close_for_shutdown();
     state.nir1_graph.close_for_shutdown();
-    state.post_effect_abort.abort_all();
+    state.post_effect_dispatch.stop(&state);
     state.semantic.semantic_cancel_background();
     let _ = state.related_scenes.stop_for_workspace_transition();
     // Keep the existing main-owned 30-second observation budget. Native retains
@@ -7869,14 +7869,19 @@ pub(crate) struct ProfileEgressStopRequests {
     chat: state::StreamQuiescence,
     inline: state::StreamQuiescence,
     post_effect: usize,
+    post_effect_epoch: u64,
     legacy: usize,
 }
 
 pub(crate) fn request_profile_egress_stop(state: &AppState) -> ProfileEgressStopRequests {
+    let chat = state.chat_streams.request_abort_all();
+    let inline = state.inline_ai_streams.request_abort_all();
+    let (post_effect, post_effect_epoch) = state.post_effect_dispatch.stop(state);
     ProfileEgressStopRequests {
-        chat: state.chat_streams.request_abort_all(),
-        inline: state.inline_ai_streams.request_abort_all(),
-        post_effect: state.post_effect_abort.abort_all(),
+        chat,
+        inline,
+        post_effect,
+        post_effect_epoch,
         legacy: state.profile_egress.cancel_legacy_dispatches(),
     }
 }
@@ -7885,10 +7890,10 @@ pub(crate) fn request_profile_egress_stop(state: &AppState) -> ProfileEgressStop
 /// transition, unless a profile stop must keep going (restricted with the
 /// stop unconfirmed, or unavailable). Only the stop barrier's own success
 /// clears it then (DR-DA2-20, R2).
-pub(crate) fn clear_post_effect_abort_after_workspace_transition(state: &AppState) {
+pub(crate) fn clear_post_effect_abort_after_workspace_transition(state: &AppState, epoch: u64) {
     state
         .profile_egress
-        .unless_stop_must_continue(|| state.post_effect_abort.clear_abort_all());
+        .unless_stop_must_continue(|| state.post_effect_dispatch.clear(state, epoch));
 }
 
 /// The stop barrier of a restricted profile: at startup, and as stage 5 of
@@ -7950,7 +7955,7 @@ pub(crate) async fn settle_profile_egress_bounded(
         }
     };
     // Only a confirmed stop withdraws the post-effect abort-all request.
-    state.post_effect_abort.clear_abort_all();
+    state.post_effect_dispatch.clear(state, requests.post_effect_epoch);
     debug_assert!(status.in_flight_stopped);
     profile_egress_status_json(
         status,
@@ -12107,6 +12112,7 @@ impl Backend {
                 database_file_identity.as_deref(),
             ));
         }
+        let post_effect_epoch = self.state.post_effect_dispatch.epoch();
         let state = Arc::clone(&self.state);
         let trace_enabled = native_workspace_open_trace_enabled();
         let trace_started_at = Instant::now();
@@ -12267,7 +12273,7 @@ impl Backend {
             // The transition has joined, activated, and released every
             // participant. Future post-effect launches may bind again; the
             // old detached runs remain cancelled in their own terminal path.
-            clear_post_effect_abort_after_workspace_transition(&self.state);
+            clear_post_effect_abort_after_workspace_transition(&self.state, post_effect_epoch);
             let wire = result?;
             let opened_ready = serde_json::from_str::<serde_json::Value>(&wire)
                 .ok()
@@ -12566,6 +12572,7 @@ impl Backend {
                 .unwrap_or_else(|| "lifecycle-not-admitted".to_owned());
             return restore_not_admitted_outcome(&self.state, &reason_code);
         }
+        let post_effect_epoch = self.state.post_effect_dispatch.epoch();
         // The transition admission must win before reading any owner state,
         // so a concurrent Restore reports the lifecycle rejection rather than
         // the ordinary Transition DB-access error. Once this exact owner is
@@ -12769,7 +12776,7 @@ impl Backend {
         }
 
         if result.is_ok() {
-            clear_post_effect_abort_after_workspace_transition(&self.state);
+            clear_post_effect_abort_after_workspace_transition(&self.state, post_effect_epoch);
             let recovery_revision = (lifecycle.status == WorkspaceLifecycleStatus::Ready
                 && lifecycle.activation
                     == workspace_lifecycle_view::WorkspaceLifecycleActivation::Ready)
@@ -12893,6 +12900,7 @@ impl Backend {
             .begin_workspace_operation()
             .map_err(|error| app_err_to_napi(AppError::Anyhow(error)))?;
         begin_workspace_lifecycle_recovery(&self.state).map_err(app_err_to_napi)?;
+        let post_effect_epoch = self.state.post_effect_dispatch.epoch();
         let state = Arc::clone(&self.state);
         let result = run_blocking(move || {
             let _physical_exclusive = state
@@ -12907,7 +12915,7 @@ impl Backend {
             result
         } else {
             lifecycle.map_err(app_err_to_napi)?;
-            clear_post_effect_abort_after_workspace_transition(&self.state);
+            clear_post_effect_abort_after_workspace_transition(&self.state, post_effect_epoch);
             result
         }
     }
@@ -15589,12 +15597,21 @@ impl Backend {
     }
 
     #[napi]
-    pub async fn narrative_author_order_list(&self, project_id: String) -> Result<String> {
+    pub async fn narrative_author_order_list(
+        &self,
+        project_id: String,
+        skip_broken_rows: Option<bool>,
+    ) -> Result<String> {
         let state = Arc::clone(&self.state);
         run_blocking(move || {
             let _operation = state.begin_workspace_operation().map_err(AppError::Anyhow)?;
             with_db_state(&state.ws, |db| {
-                Ok(grimodex_db::author_orders::list(db, &project_id)?.to_string())
+                Ok(grimodex_db::author_orders::list(
+                    db,
+                    &project_id,
+                    skip_broken_rows.unwrap_or(false),
+                )?
+                .to_string())
             })
         })
         .await

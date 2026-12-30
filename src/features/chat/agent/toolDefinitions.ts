@@ -1,3 +1,4 @@
+import { CHAT_PAGES_OPEN } from "@/../electron/shared/chatPageAvailability";
 import { CHAT_FIGURES_OPEN } from "@/../electron/shared/chatFigureAvailability";
 import type { AgentToolDefinition } from "./agentTypes";
 import { READ_ONLY_TOOL_NAMES } from "./toolManifest";
@@ -159,6 +160,7 @@ export const AGENT_TOOLS: AgentToolDefinition[] = [
   // ── 設定変更の提案（write・確認あり。設定は変えず、カードを出すだけ）────────
   mastraUiTool("propose_setting_change"),
   ...(CHAT_FIGURES_OPEN ? [mastraUiTool("show_figure")] : []),
+  ...(CHAT_PAGES_OPEN ? [mastraUiTool("show_page")] : []),
 ];
 
 /** Deterministic tool list: name order + sorted schema keys. */

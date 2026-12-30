@@ -1,3 +1,5 @@
+import { CHAT_PAGES_OPEN } from "@/../electron/shared/chatPageAvailability";
+import { SHOW_PAGE } from "@/../electron/shared/chatPageTool";
 import { CHAT_FIGURES_OPEN } from "@/../electron/shared/chatFigureAvailability";
 import {
   SHOW_FIGURE,
@@ -109,6 +111,8 @@ interface ChatTurnPreflightRuntimePorts {
   blockIfPolicyOff: () => boolean;
   blockIfUnlicensed: () => boolean;
   snapshotAgentTools: () => AgentToolDefinition[];
+  /** 道具の定義が読み込み前なら、その読み込みを待つ。読み込み済みなら null。 */
+  awaitAgentToolCatalog: () => Promise<void> | null;
   readSetting: (key: string, defaultValue: string) => string;
   translate: (key: string, options?: Record<string, unknown>) => string;
   notifyError: (message: string) => void;
@@ -117,6 +121,7 @@ interface ChatTurnPreflightRuntimePorts {
 }
 
 export interface ChatTurnPreflightOptions {
+  pageRevision?: (message: ChatMessage) => number | undefined;
   relationPath?: ChatContextTurnSeed["relationPath"];
   _pathSend?: ChatContextTurnSeed["pathSend"];
   _rateLimitRetry?: number;
@@ -598,17 +603,32 @@ export function createChatTurnPreflight(
           mapBoardId: preparationSeed.mapBoardId,
         };
         if (
-          CHAT_FIGURES_OPEN &&
+          (CHAT_FIGURES_OPEN || CHAT_PAGES_OPEN) &&
           !publicWebSearchPath &&
           useAgentPath &&
-          agentModeForThisSend &&
-          turnAgentToolsSnapshot.some(({ name }) => name === SHOW_FIGURE)
+          agentModeForThisSend
         ) {
-          snapshotInput.showFigureAvailable = true;
-          if (activeSessionId) {
+          if (
+            CHAT_FIGURES_OPEN &&
+            turnAgentToolsSnapshot.some(({ name }) => name === SHOW_FIGURE)
+          )
+            snapshotInput.showFigureAvailable = true;
+          if (
+            CHAT_PAGES_OPEN &&
+            turnAgentToolsSnapshot.some(({ name }) => name === SHOW_PAGE)
+          )
+            snapshotInput.showPageAvailable = true;
+          if (
+            activeSessionId &&
+            (snapshotInput.showFigureAvailable ||
+              snapshotInput.showPageAvailable)
+          ) {
             snapshotInput.figureHistory = captureFigureHistory(
               activeSessionId,
               initialMessages,
+              snapshotInput.showPageAvailable
+                ? options?.pageRevision
+                : undefined,
             );
           }
         }
@@ -718,12 +738,26 @@ export function createChatTurnPreflight(
     };
 
     // Preserve Send's synchronous authority snapshot on the normal fast path.
-    // Only a queued session mutation or an Ollama selected-model probe yields.
-    if (runtime.hasPendingSessionMutations()) {
-      return runtime.getSessionMutationTail().then(
+    // A queued session mutation, an unloaded tool catalog, or an Ollama
+    // selected-model probe yields.
+    const catalogReady = runtime.awaitAgentToolCatalog();
+    const sessionTail = runtime.hasPendingSessionMutations()
+      ? runtime.getSessionMutationTail()
+      : null;
+    if (catalogReady || sessionTail) {
+      return Promise.all([catalogReady, sessionTail]).then(
         () => {
           if (
             captureSendInvocationAiAuthority() !== sendInvocationAiAuthority
+          ) {
+            releaseSendPreflightClaim();
+            return null;
+          }
+          // 一覧だけを待った時は、待つ間に会話や場面が変わっていないかを読み直す。
+          if (
+            !sessionTail &&
+            (captureSendPreflightScopeKey() !== sendPreflightScopeKey ||
+              !runtime.isSendPreflightCurrent(sendPreflightClaimId))
           ) {
             releaseSendPreflightClaim();
             return null;

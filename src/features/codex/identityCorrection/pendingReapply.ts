@@ -3,6 +3,7 @@ import {
   getProjectSetting,
   setProjectSetting,
 } from "@/features/settings/api";
+import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import { CODEX_PENDING_REAPPLY_SETTING_KEY } from "./pendingReapplyKey";
 
 /** 当て直しが済んでいない版の保存の上限（これを超えたら古い方から捨てる）。 */
@@ -89,11 +90,14 @@ export function addPendingReapply(
   revisionId: string,
   kind: PendingReapplyKind,
 ): Promise<void> {
+  const { isCurrent } = captureWorkspaceWriteScope(projectId);
   return serialize(projectId, async () => {
+    if (!isCurrent()) return;
     const current = parse(
       await getProjectSetting(projectId, CODEX_PENDING_REAPPLY_SETTING_KEY),
     );
-    if (current.some((entry) => entry.id === revisionId)) return;
+    if (!isCurrent() || current.some((entry) => entry.id === revisionId))
+      return;
     await write(
       projectId,
       [...current, { id: revisionId, kind }].slice(-MAX_PENDING),
@@ -106,11 +110,14 @@ export function removePendingReapply(
   projectId: string,
   revisionId: string,
 ): Promise<void> {
+  const { isCurrent } = captureWorkspaceWriteScope(projectId);
   return serialize(projectId, async () => {
+    if (!isCurrent()) return;
     const current = parse(
       await getProjectSetting(projectId, CODEX_PENDING_REAPPLY_SETTING_KEY),
     );
-    if (!current.some((entry) => entry.id === revisionId)) return;
+    if (!isCurrent() || !current.some((entry) => entry.id === revisionId))
+      return;
     await write(
       projectId,
       current.filter((entry) => entry.id !== revisionId),

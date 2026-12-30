@@ -97,6 +97,7 @@ export interface D4CodexSelection {
     readonly id: string;
     readonly name: string;
     readonly summary: string | null;
+    readonly summaryUnreadable: boolean;
     readonly content: string;
     readonly mode: string;
     readonly details: readonly {
@@ -166,6 +167,22 @@ function isReferenceValue(value: string, entryIds: ReadonlySet<string>) {
   }
 }
 
+function codexTextFilter(entries: readonly D4CodexEntryRow[]) {
+  const aliases = [
+    ...new Set(entries.flatMap((entry) => entry.excludedAliases)),
+  ]
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length)
+    .map((alias) => alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const excluded = aliases.length ? new RegExp(aliases.join("|"), "gi") : null;
+  return (text: string) => {
+    if (!excluded) return text;
+    const filtered = text.replace(excluded, "");
+    // 削除の前後がつながって別の除外名になった場合は、その文を渡さない。
+    return filtered !== text && filtered.search(excluded) >= 0 ? "" : filtered;
+  };
+}
+
 export async function selectD4CodexEntries(
   input: D4CodexSelectionInput,
 ): Promise<D4CodexSelection> {
@@ -216,13 +233,18 @@ export async function selectD4CodexEntries(
     entries,
     input.matchText,
   );
-  const resolutionMode: CodexResolutionState = scenes.every(({ sceneId }) =>
-    sceneTimeIndex.readingOrder.has(sceneId),
+  const resolutionMode: CodexResolutionState = scenes.every(
+    ({ sceneId }) =>
+      sceneId &&
+      sceneId === sceneId.trim() &&
+      sceneTimeIndex.readingOrder.has(sceneId),
   )
     ? resolveAiPhaseMode(phaseResolutionMode)
     : { kind: "unresolved" };
   const context = { entries, phases, sceneTimeIndex, resolutionMode };
-  let remaining = new Set(bodyMentions.keys());
+  // 各場面で公開に戻っても、基で閉じていた項目は見直しには渡さない。
+  const base = decideCodexAiVisibility({ ...context, sceneId: null });
+  let remaining = new Set(base.texts.keys());
   for (const { sceneId } of scenes) {
     const { included } = planChronicleExtractionContext({
       ...context,
@@ -244,13 +266,19 @@ export async function selectD4CodexEntries(
     sceneId: last.sceneId,
   });
   const entryIds = new Set(entries.map((entry) => entry.id));
+  const filterText = codexTextFilter(entries);
   function detailText(raw: string | null | undefined) {
     // 型変更前の ID 列は平文化で空になることもあるので、保存値でも調べる。
     if (!raw || isReferenceValue(raw, entryIds)) return null;
     const value = input.detailPlainText(raw);
-    if (!value.trim() || (value !== raw && isReferenceValue(value, entryIds)))
+    if (value !== raw && isReferenceValue(value, entryIds)) return null;
+    const filtered = filterText(value);
+    if (
+      !filtered.trim() ||
+      (filtered !== value && isReferenceValue(filtered, entryIds))
+    )
       return null;
-    return value;
+    return filtered;
   }
   const rows = entries
     .filter((entry) => remaining.has(entry.id))
@@ -297,10 +325,7 @@ export async function selectD4CodexEntries(
       markFilled(row.id, definitionId, values?.get(definitionId));
     }
   }
-  // 末尾の値だけを候補にし、選択範囲のどこかで非公開・消去なら欄を外す。
-  const phasedRows = rows.filter(
-    (row) => row.details.length && phasesByEntry.has(row.id),
-  );
+  const phasedRows = rows.filter((row) => phasesByEntry.has(row.id));
   if (resolutionMode.kind === "resolved" && phasedRows.length) {
     for (const scene of scenes) {
       const at: TemporalAnchor =
@@ -314,14 +339,8 @@ export async function selectD4CodexEntries(
               anchor: at,
             }).resolvedById;
       for (const { id, contextMode, details } of phasedRows) {
-        const values = resolvedById.get(id)?.detailValues;
-        if (!values?.size) continue;
-        // 場面ごとの解決で一度入った値は、末尾で消されても「値があった」欄として残す（hidden の場面も含む）。
-        const visible = current.get(id)?.detailValues;
-        for (const { definitionId } of details) {
-          markFilled(id, definitionId, visible?.get(definitionId));
-        }
-        // AI 用の解決が飛ばす hidden Phase も、詳細の公開可否には反映する。
+        if (!remaining.has(id)) continue;
+        // 会話の解決が飛ばす hidden Phase も、詳細の有無を問わず項目ごと閉じる。
         const phase = findEffectiveOverridePhase(
           resolveApplicablePhases({
             phases: phasesByEntry.get(id) ?? [],
@@ -333,12 +352,15 @@ export async function selectD4CodexEntries(
         );
         const mode = phase?.contextModeOverride ?? contextMode;
         if (!canIncludeResolvedCodexContext(mode, "current-mention")) {
-          values.clear();
+          remaining.delete(id);
           continue;
         }
-        if (current === resolvedById) continue;
+        const values = resolvedById.get(id)?.detailValues;
+        if (current === resolvedById || !values?.size) continue;
+        const visible = current.get(id)?.detailValues;
         for (const { definitionId } of details) {
           const raw = visible?.get(definitionId);
+          markFilled(id, definitionId, raw);
           const lastValue = values.get(definitionId);
           if (!lastValue || raw === lastValue) continue;
           if (!detailText(raw)) values.delete(definitionId);
@@ -350,18 +372,20 @@ export async function selectD4CodexEntries(
   for (const id of remaining) {
     const row = entriesById.get(id);
     const text = texts.get(id);
-    if (!row || !text) {
+    const name = row && filterText(row.name);
+    if (!row || !text || !name?.trim()) {
       counts.gateExcluded++;
       continue;
     }
-    const content = input.plainText(text.content);
+    const summary = text.summary === null ? null : filterText(text.summary);
+    const content = filterText(input.plainText(text.content));
     const values = resolvedById.get(id)?.detailValues;
     const details = row.details.flatMap(({ definitionId, label }) => {
       const value = detailText(values?.get(definitionId));
-      return value ? [{ label, value }] : [];
+      return value ? [{ label: filterText(label), value }] : [];
     });
     const chars =
-      (text.summary?.length ?? 0) +
+      (summary?.length ?? 0) +
       content.length +
       details.reduce((sum, detail) => sum + detail.value.length, 0);
     if (chars > budget.maxCharsPerEntry) {
@@ -377,8 +401,9 @@ export async function selectD4CodexEntries(
       if (droppedFilled) counts.detailsExcluded++;
       codexEntries.push({
         id,
-        name: row.name,
-        summary: text.summary,
+        name,
+        summary,
+        summaryUnreadable: text.summaryUnreadable ?? false,
         content,
         mode: text.mode,
         details,

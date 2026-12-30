@@ -304,6 +304,7 @@ const READ_ONLY_COMMAND_TIMEOUTS = new Map<string, number>([
   ["get_model_capability_snapshot", IPC_TIMEOUT_MS],
   ["narrative_extraction_capture_workspace_binding", IPC_TIMEOUT_MS],
   ["chronicle_temporal_inputs_read", IPC_TIMEOUT_MS],
+  ["narrative_author_order_list", IPC_TIMEOUT_MS],
   ["validate_workspace_path", IPC_TIMEOUT_MS],
   ["list_backups", IPC_TIMEOUT_MS],
   ["list_system_fonts", IPC_TIMEOUT_MS],

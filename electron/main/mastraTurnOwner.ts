@@ -87,11 +87,13 @@ import {
   type M4ReadToolName,
 } from "../shared/agentReadToolDefinitions.js";
 import {
-  canShowFigure,
   chatToolRecordParams,
   createFigureTurn,
-  SHOW_FIGURE,
-} from "../shared/chatFigureTool.js";
+  createPageTurn,
+} from "../shared/chatDisplayTurn.js";
+import { chatToolAllowed, SHOW_FIGURE } from "../shared/chatFigureTool.js";
+import { SHOW_PAGE } from "../shared/chatPageTool.js";
+import { PAGE_ERRORS } from "../shared/chatPage.js";
 import {
   createMastraUiToolDefinitions,
   MASTRA_UI_TOOL_NAMES,
@@ -358,6 +360,11 @@ export type MastraTurnBackend = NapiBackendLike;
 
 export interface MastraTurnOwnerOptions {
   readonly runRecording?: ProductAgentRunRecording;
+  /** この送信に含めた途中の発言だけを Main 側で特定する。 */
+  readonly injectedInputIdForDispatch?: (
+    turnId: string,
+    executionId: string,
+  ) => string | undefined;
   readonly approval?: MastraApprovalPorts;
   /** Main's optional M journey participant. The app does not supply it while M is closed. */
   readonly memoryOwner?: MemoryRuntimeOwner;
@@ -1152,7 +1159,20 @@ export function createMastraTurnOwner(
       },
       async dispatched(handle) {
         assertActionLive(turn);
-        await inner.dispatched(handle);
+        const inputId = options.injectedInputIdForDispatch?.(
+          turn.turnId,
+          handle.executionId,
+        );
+        await inner.dispatched(
+          handle,
+          inputId === undefined
+            ? undefined
+            : {
+                conversationId: turn.chatSessionId,
+                inputId,
+                turnId: turn.turnId,
+              },
+        );
       },
       async complete(handle, completion: AgentAuditCompletion) {
         // A forced abort already closed the execution: the late completion is dropped.
@@ -2132,8 +2152,8 @@ export function createMastraTurnOwner(
       (options.sessionPlanToolsOpen ?? SESSION_PLAN_TOOLS_OPEN);
     for (const name of request.tools) {
       if (
-        name === SHOW_FIGURE &&
-        !canShowFigure(
+        !chatToolAllowed(
+          name,
           request.route.provider,
           request.route.resolvedToolProtocol,
         )
@@ -2521,6 +2541,7 @@ export function createMastraTurnOwner(
         });
       }
       const runFigure = createFigureTurn();
+      const runPage = createPageTurn();
       const uiToolBindings = uiToolNames.map((name) => {
         const definition = uiTools?.get(name);
         if (!definition) throw new Error("MASTRA_AGENT_UI_TOOL_MISSING");
@@ -2552,24 +2573,30 @@ export function createMastraTurnOwner(
                 args as Readonly<Record<string, unknown>>,
               );
             const result: MastraAgentTurnUiToolResult =
-              name === SHOW_FIGURE
-                ? await runFigure(toolCallId, async () => {
-                    try {
-                      return await requestTool();
-                    } catch (error) {
-                      if (
-                        !(error instanceof Error) ||
-                        error.message !== "MASTRA_AGENT_TURN_QUESTION_INVALID"
-                      )
-                        throw error;
-                      return {
-                        content: null,
-                        summary: "",
-                        error: "Invalid diagram arguments or size.",
-                        tokensUsed: 0,
-                      };
-                    }
-                  })
+              name === SHOW_FIGURE || name === SHOW_PAGE
+                ? await (name === SHOW_PAGE ? runPage : runFigure)(
+                    toolCallId,
+                    async () => {
+                      try {
+                        return await requestTool();
+                      } catch (error) {
+                        if (
+                          !(error instanceof Error) ||
+                          error.message !== "MASTRA_AGENT_TURN_QUESTION_INVALID"
+                        )
+                          throw error;
+                        return {
+                          content: null,
+                          summary: "",
+                          error:
+                            name === SHOW_PAGE
+                              ? PAGE_ERRORS.input
+                              : "Invalid diagram arguments or size.",
+                          tokensUsed: 0,
+                        };
+                      }
+                    },
+                  )
                 : await requestTool();
             uiToolResults.set(key, result);
             if (result.error) {
@@ -3282,6 +3309,9 @@ export function createMastraTurnOwner(
                 ...(typeof writeResult?.undoId === "string"
                   ? { undoId: writeResult.undoId }
                   : {}),
+                ...(toolName === SHOW_PAGE && uiResult?.page && !uiResult.error
+                  ? { page: uiResult.page }
+                  : {}),
                 ...(toolName === SHOW_FIGURE &&
                 uiResult?.figure &&
                 !uiResult.error
@@ -3475,10 +3505,14 @@ export function createMastraTurnOwner(
             undoId,
             settingProposal,
             figure,
+            page,
             summary,
             tokensUsed,
           } = result;
-          if (error !== undefined || (!undoId && !settingProposal && !figure))
+          if (
+            error !== undefined ||
+            (!undoId && !settingProposal && !figure && !page)
+          )
             continue;
           const i = toolCallRecordIndexes.get(key);
           if (i === undefined || completedToolCallKeys.has(key)) continue;
@@ -3492,6 +3526,7 @@ export function createMastraTurnOwner(
             ...(undoId ? { undoId } : {}),
             ...(settingProposal ? { settingProposal } : {}),
             ...(figure && call.name === SHOW_FIGURE ? { figure } : {}),
+            ...(page && call.name === SHOW_PAGE ? { page } : {}),
           };
           deferrable[i] = true;
           loopState = recordToolResultTokens(loopState, tokensUsed);

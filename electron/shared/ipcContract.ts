@@ -76,6 +76,7 @@ import {
   MASTRA_AGENT_TURN_CANCEL_COMMAND,
   MASTRA_AGENT_TURN_START_COMMAND,
 } from "./mastraAgentTurnWire.js";
+import { validateAiAuditInjectedInput } from "./aiAuditEvents.js";
 import { nir1LocalAuditReservedField } from "./nir1LocalAuditNamespace.js";
 import {
   PROFILE_ACTIVATION_REQUEST_COMMAND,
@@ -1812,7 +1813,10 @@ export interface NapiBackendLike {
   narrativeExtractionUndoCommit(payload: unknown): Promise<string>;
   narrativeExtractionRedoCommit(payload: unknown): Promise<string>;
   narrativeAuthorOrderCreate?(payload: unknown): Promise<string>;
-  narrativeAuthorOrderList?(projectId: string): Promise<string>;
+  narrativeAuthorOrderList?(
+    projectId: string,
+    skipBrokenRows?: boolean,
+  ): Promise<string>;
   narrativeAuthorOrderCancel?(payload: unknown): Promise<string>;
   // Structure health: author decision
   narrativeStructureHealthDecide?(payload: unknown): Promise<string>;
@@ -2537,6 +2541,17 @@ const STRUCTURE_HEALTH_DECIDE_DECISIONS: ReadonlySet<string> = new Set([
   "reopen",
 ]);
 const STRUCTURE_HEALTH_DECIDE_IDENTIFIER_MAX_BYTES = 256;
+
+export function requireAuthorOrderListArgs(
+  args: CommandArgs,
+): [projectId: string, skipBrokenRows?: boolean] {
+  const command = "narrative_author_order_list";
+  requireExactKeys(args, ["projectId", "skipBrokenRows"], command);
+  const projectId = requireNonEmptyString(args, "projectId", command);
+  return Object.hasOwn(args, "skipBrokenRows")
+    ? [projectId, requireBoolean(args, "skipBrokenRows", command)]
+    : [projectId];
+}
 
 function requireAuthorOrderWrite(
   args: CommandArgs,
@@ -4303,6 +4318,7 @@ export const AI_AUDIT_EVENT_TYPES = [
   "execution.started",
   "request.prepared",
   "request.dispatched",
+  "request.input.injected",
   "transport.attempt.started",
   "transport.attempt.finished",
   "response.partial",
@@ -4753,6 +4769,9 @@ function requireAiAuditEvents(args: CommandArgs): CommandArgs[] {
       throw new Error(
         `invalid args \`credentialsExcluded\` for command \`${command}\`: request.prepared requires true`,
       );
+    }
+    if (eventType === "request.input.injected") {
+      validateAiAuditInjectedInput(payload);
     }
     validateAiAuditRedactions(payload, command, index);
     validateAuditJsonValue(
@@ -14428,14 +14447,13 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   },
   narrative_author_order_list: {
     run: async (b, a) => {
-      const command = "narrative_author_order_list";
-      requireExactKeys(a, ["projectId"], command);
+      const args = requireAuthorOrderListArgs(a);
       return parseWire(
         await requireNapiMethod(
           b,
           b.narrativeAuthorOrderList,
           "narrativeAuthorOrderList",
-        )(requireNonEmptyString(a, "projectId", command)),
+        )(...args),
       );
     },
   },

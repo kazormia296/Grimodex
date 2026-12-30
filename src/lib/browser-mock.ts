@@ -18,6 +18,7 @@ import type {
 } from "@/application/narrative-extraction/nativeApi";
 import schemaContract from "@/db/generated/schema-contract.json";
 import protectedWriterPolicy from "../../policies/narrative/protected-writers.json";
+import { validateAiAuditInjectedInput } from "@/../electron/shared/aiAuditEvents";
 import {
   CHRONICLE_EVENT_DATE_REQUIRED,
   defaultEventCreatePrecision,
@@ -677,6 +678,7 @@ const AI_AUDIT_EVENT_TYPES = new Set([
   "execution.started",
   "request.prepared",
   "request.dispatched",
+  "request.input.injected",
   "transport.attempt.started",
   "transport.attempt.finished",
   "response.partial",
@@ -772,6 +774,7 @@ function validateBrowserAiAuditLifecycleTransition(
         );
       }
       return;
+    case "request.input.injected":
     case "transport.attempt.started":
     case "transport.attempt.finished":
     case "response.partial":
@@ -1066,6 +1069,9 @@ function validateBrowserAiAuditEvent(
     throw new Error(
       `events[${index}].payload.credentialsExcluded must be true`,
     );
+  }
+  if (event.eventType === "request.input.injected") {
+    validateAiAuditInjectedInput(event.payload);
   }
   const redactions = event.payload.redactions;
   if (redactions !== undefined) {
@@ -26130,6 +26136,17 @@ export async function createBrowserMock(
           executionStates.set(event.executionId, identity);
         }
 
+        if (event.eventType === "request.input.injected") {
+          const previous = preparedEvents.at(-1)?.event;
+          if (
+            previous?.eventType !== "request.dispatched" ||
+            previous.executionId !== event.executionId
+          ) {
+            throw new Error(
+              "request.input.injected must immediately follow request.dispatched in the same batch",
+            );
+          }
+        }
         sequence += 1;
         const recordedAt = Date.now();
         const hash = await browserAiAuditHash({

@@ -85,6 +85,27 @@ import {
 } from "./chronicleReadTools";
 import { invalidateChronicleToolCache } from "./chronicleToolCache";
 
+it("旧経路でも AI 用の前後登録だけは壊れた行の省略を指定する", async () => {
+  const invoke = vi
+    .spyOn(await import("@/lib/tauri"), "invoke")
+    .mockResolvedValue({
+      orders: [],
+      skippedBroken: 0,
+    });
+  try {
+    await LEGACY_CHRONICLE_READ_CONTEXT.listAuthorOrders?.("p1");
+    expect(invoke).toHaveBeenCalledExactlyOnceWith(
+      "narrative_author_order_list",
+      {
+        projectId: "p1",
+        skipBrokenRows: true,
+      },
+    );
+  } finally {
+    invoke.mockRestore();
+  }
+});
+
 function ev(p: Record<string, unknown>): Record<string, unknown> {
   return {
     id: p.id,

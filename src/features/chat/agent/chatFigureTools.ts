@@ -1,4 +1,10 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
+import {
+  PAGE_ERRORS,
+  parseChatPageInput,
+  type ChatPageRef,
+} from "@/../electron/shared/chatPage";
+import { SHOW_PAGE, PAGE_SHOWN } from "@/../electron/shared/chatPageTool";
 import { parseChatFigureInput } from "@/../electron/shared/chatFigure";
 import { FIGURE_SHOWN, SHOW_FIGURE } from "@/../electron/shared/chatFigureTool";
 import {
@@ -6,7 +12,7 @@ import {
   getProjectRevision,
 } from "@/application/project/currentProjectAuthority";
 import { db } from "@/db/client";
-import { codexEntries } from "@/db/schema";
+import { codexEntries, treeNodes } from "@/db/schema";
 import { listCodexIdsClosedForAiWithoutScene } from "@/features/codex/context/codexHiddenAnyPhase";
 import {
   listCodexIdsHiddenFromAi,
@@ -39,12 +45,92 @@ export async function listFigureExclusions(
   return closed;
 }
 
+type DisplayScope = { projectId: string | null; currentSceneId: string | null };
+
+async function canReferencePageItems(
+  refs: readonly ChatPageRef[],
+  { projectId, currentSceneId }: DisplayScope,
+) {
+  if (!refs.length) return true;
+  const revision = getProjectRevision();
+  if (!projectId || getLoadedProjectId() !== projectId) return false;
+  const entries = new Set<string>();
+  const scenes = new Set<string>();
+  for (const { kind, id } of refs)
+    (kind === "codex" ? entries : scenes).add(id);
+  const ids = [...entries];
+  if (ids.length) {
+    const rows = await db
+      .select({ id: codexEntries.id })
+      .from(codexEntries)
+      .where(
+        and(
+          eq(codexEntries.projectId, projectId),
+          inArray(codexEntries.id, ids),
+        ),
+      );
+    for (const { id } of rows) entries.delete(id);
+    if (entries.size) return false;
+  }
+  if (scenes.size) {
+    const rows = await db
+      .select({ id: treeNodes.id })
+      .from(treeNodes)
+      .where(
+        and(
+          eq(treeNodes.projectId, projectId),
+          eq(treeNodes.nodeType, "scene"),
+          isNull(treeNodes.archivedAt),
+          isNull(treeNodes.contextMode),
+          inArray(treeNodes.id, [...scenes]),
+        ),
+      );
+    for (const { id } of rows) scenes.delete(id);
+    if (scenes.size) return false;
+  }
+  if (
+    ids.length &&
+    (await listFigureExclusions(projectId, ids, currentSceneId)).size
+  )
+    return false;
+  return (
+    getProjectRevision() === revision && getLoadedProjectId() === projectId
+  );
+}
+
+export async function showPageTool(
+  args: Record<string, unknown>,
+  scope: DisplayScope,
+): Promise<Omit<ToolResult, "toolCallId">> {
+  const name = SHOW_PAGE;
+  const fail = (error: string) => ({
+    name,
+    error,
+    summary: error,
+    content: null,
+    tokensUsed: 0,
+  });
+  const result = parseChatPageInput(args);
+  if (!result.ok) return fail(result.reason);
+  try {
+    if (!(await canReferencePageItems(result.page.refs, scope)))
+      return fail(PAGE_ERRORS.unavailable);
+    const content = { shown: true, fixes: result.fixes };
+    return {
+      name,
+      content,
+      summary: PAGE_SHOWN,
+      tokensUsed: countTokens(JSON.stringify(content)),
+      page: result.page,
+    };
+  } catch {
+    return fail(PAGE_ERRORS.unavailable);
+  }
+}
+
 export async function showFigureTool(
   args: Record<string, unknown>,
-  {
-    projectId,
-    currentSceneId,
-  }: { projectId: string | null; currentSceneId: string | null },
+  { projectId, currentSceneId }: DisplayScope,
 ): Promise<Omit<ToolResult, "toolCallId">> {
   const name = SHOW_FIGURE;
   const fail = (error: string) => ({

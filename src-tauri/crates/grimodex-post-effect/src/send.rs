@@ -22,6 +22,7 @@ use PostEffectReject::*;
 
 mod body;
 mod candidates;
+pub mod dispatch;
 mod results;
 use results::Execution;
 pub use results::SavedScene;

@@ -4,9 +4,16 @@ import {
   expect,
   beforeEach,
   afterEach,
+  beforeAll,
   onTestFinished,
   vi,
 } from "vitest";
+import { loadToolCatalog } from "./agent/toolCatalog";
+
+// 道具の一覧は送信の前に読み込まれる。この試験は読み込み後の状態で、送信と同じ道具を使う。
+beforeAll(async () => {
+  await loadToolCatalog();
+});
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { getActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
 import { useTreeStore } from "@/features/tree/treeStore";

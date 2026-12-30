@@ -1,4 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadToolCatalog } from "@/features/chat/agent/toolCatalog";
+
+// 道具の一覧は送信の前に読み込まれる。この試験は読み込み後の状態で、送信と同じ道具を使う。
+beforeAll(async () => {
+  await loadToolCatalog();
+});
 
 const gates = vi.hoisted(() => ({ licenseRestricted: false, quiescent: true }));
 vi.mock("@/features/license/gate", () => ({
