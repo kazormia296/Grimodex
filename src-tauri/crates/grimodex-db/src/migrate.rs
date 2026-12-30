@@ -606,7 +606,7 @@ impl Database {
             && has_context_mode()?
             && has_v56_checkpoint_invariants_without_author_column(&conn)?)
             || (current == 57 && has_context_mode()? && has_v57_checkpoint_invariants(&conn)?)
-            || (matches!(current, 58 | 59)
+            || (matches!(current, 58..=60)
                 && has_context_mode()?
                 && has_v56_checkpoint_invariants_without_author_column(&conn)?
                 && (!has_author_reveal_scene_column(&conn)?

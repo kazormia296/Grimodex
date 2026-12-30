@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 60,
+  "schemaVersion": 61,
   "tables": {
     "ab_comparison_runs": {
       "kind": "table",

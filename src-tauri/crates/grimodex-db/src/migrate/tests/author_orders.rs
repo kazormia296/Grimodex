@@ -350,11 +350,12 @@ fn migration_routes_preserve_existing_data() -> anyhow::Result<()> {
         (current, "ALTER TABLE events DROP COLUMN date_origin", Full),
         (current, NO_VERSION, Reject),
         (
-            59,
+            60,
             "ALTER TABLE scene_events DROP COLUMN kind",
             Differential,
         ),
-        (59, "", Stamp),
+        (60, "", Stamp),
+        (59, "", Differential),
         (58, "", Differential),
         (58, NO_VERSION, Reject),
         (58, NO_CONTEXT, Full),
@@ -382,7 +383,7 @@ fn migration_routes_preserve_existing_data() -> anyhow::Result<()> {
         (54, "", Differential),
         (53, "", Differential),
     ];
-    for marker in [58, 59, current] {
+    for marker in [58, 59, 60, current] {
         cases.push((
             marker,
             "ALTER TABLE events DROP COLUMN author_reveal_scene_id",
