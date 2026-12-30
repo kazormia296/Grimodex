@@ -4,6 +4,10 @@ import type { ChronicleTemporalLayoutResult } from "@/application/narrative-extr
 import type { EventRow } from "./api";
 import type { LayoutLane } from "./chronicleLayout";
 import {
+  ChronicleSceneOrder,
+  type ChronicleSceneOrderProps,
+} from "./ChronicleSceneOrder";
+import {
   CAUSAL_EDGE_DASHARRAY,
   TEMPORAL_EDGE_STYLE,
 } from "./chronicleEdgeStyle";
@@ -14,7 +18,8 @@ import {
   TEMPORAL_STAGE_WIDTH,
 } from "./chronicleTemporalViewLayout";
 
-interface ChronicleTemporalViewProps {
+interface ChronicleTemporalViewProps extends Partial<ChronicleSceneOrderProps> {
+  empty?: React.ReactNode;
   events: readonly EventRow[];
   layout: ChronicleTemporalLayoutResult;
   lanes: readonly LayoutLane[];
@@ -24,6 +29,30 @@ interface ChronicleTemporalViewProps {
 }
 
 export function ChronicleTemporalView({
+  sceneOrder,
+  updateStoryTime,
+  empty,
+  ...graph
+}: ChronicleTemporalViewProps) {
+  const content =
+    graph.events.length === 0 && empty ? (
+      empty
+    ) : (
+      <ChronicleTemporalGraph {...graph} />
+    );
+  if (!sceneOrder?.visible.length) return content;
+  return (
+    <div className="flex min-h-0 min-w-0 flex-1">
+      <ChronicleSceneOrder
+        sceneOrder={sceneOrder}
+        updateStoryTime={updateStoryTime}
+      />
+      {content}
+    </div>
+  );
+}
+
+function ChronicleTemporalGraph({
   events,
   layout,
   lanes,
