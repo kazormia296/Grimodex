@@ -327,4 +327,54 @@ describe("ChronicleTemporalView", () => {
     fireEvent.click(after);
     expect(onSelectEvent).toHaveBeenCalledWith("after");
   });
+
+  it("作者の登録を線で結び、日付と逆の登録は結ばずに食い違いにする", () => {
+    const dated = (eventId: string, startTime: number | null) => ({
+      eventId,
+      ordinal: eventId,
+      startTime,
+      startMinute: null,
+      startGranularity: startTime === null ? "none" : "day",
+      endTime: null,
+      endMinute: null,
+      endGranularity: "none",
+      precision: startTime === null ? "unknown" : "exact",
+      linkedSceneIds: [],
+      version: 1,
+      createdAt: "",
+      updatedAt: "",
+    });
+    const order = (orderId: string, before: string, after: string) => ({
+      orderId,
+      before: { kind: "event" as const, eventId: before },
+      after: { kind: "event" as const, eventId: after },
+      rowVersion: 0,
+      seen: { before: 1, after: 1 },
+    });
+    const built = buildChronicleTemporalViewModel(
+      {
+        projectId: "p",
+        scenes: [],
+        events: [dated("before", 1), dated("after", 2), dated("unknown", null)],
+        calendar: null,
+      },
+      [],
+      { daysPerYear: 365, startYear: 1, seasonBoundaries: [] },
+      [order("o1", "before", "unknown"), order("o2", "after", "before")],
+    );
+    // happy-dom の表示幅は 0 なので、線が出るのは 1 段目の節に接するもの。
+    expect(built.storageEventIds).toEqual([]);
+    expect(built.disagreements).toEqual(["o2"]);
+    const { getByTestId, queryByTestId } = render(
+      <ChronicleTemporalView
+        events={events}
+        layout={built}
+        lanes={[]}
+        selectedEventId={null}
+        onSelectEvent={vi.fn()}
+      />,
+    );
+    expect(getByTestId("temporal-edge-before-unknown")).toBeTruthy();
+    expect(queryByTestId("temporal-edge-after-before")).toBeNull();
+  });
 });

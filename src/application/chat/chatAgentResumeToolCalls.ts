@@ -1,3 +1,6 @@
+import { chatToolRecordParams } from "@/../electron/shared/chatDisplayTurn";
+import { parseStoredChatPage } from "@/../electron/shared/chatPage";
+import { PAGE_SHOWN, SHOW_PAGE } from "@/../electron/shared/chatPageTool";
 import type { ToolCallRecord } from "@/features/chat/agent/agentTypes";
 import { stableJsonStringify } from "@/features/narrative-extraction/source/digest";
 import { parseMetadataRecord } from "./chatMessageMetadata";
@@ -32,7 +35,20 @@ export function mergeResumeToolCalls(
 ): ToolCallRecord[] {
   const { tool_calls } = parseMetadataRecord(metadata);
   const stored = Array.isArray(tool_calls)
-    ? tool_calls.filter(isToolCallRecord)
+    ? tool_calls.filter(isToolCallRecord).map((call): ToolCallRecord => {
+        if (call.name !== SHOW_PAGE) return call;
+        const { name, resultSummary, tokensUsed } = call;
+        const params = chatToolRecordParams(name, call.params);
+        const page =
+          resultSummary === PAGE_SHOWN && parseStoredChatPage(call.page);
+        return {
+          name,
+          params,
+          resultSummary,
+          tokensUsed,
+          ...(page && page.title === params.title ? { page } : {}),
+        };
+      })
     : [];
   if (!stored.length) return [...rebuilt];
   if (!rebuilt.length) return stored;
@@ -58,10 +74,13 @@ export function mergeResumeToolCalls(
   let r = 0;
   while (s < stored.length && r < rebuilt.length) {
     if (storedKeys[s] === rebuiltKeys[r]) {
-      merged.push({
-        ...stored[s++]!,
-        resultSummary: rebuilt[r++]!.resultSummary,
-      });
+      const original = stored[s++]!;
+      const current = rebuilt[r++]!;
+      merged.push(
+        original.name === SHOW_PAGE && current.resultSummary !== PAGE_SHOWN
+          ? current
+          : { ...original, resultSummary: current.resultSummary },
+      );
     } else if (matches[s + 1]![r]! >= matches[s]![r + 1]!) {
       merged.push(stored[s++]!);
     } else {

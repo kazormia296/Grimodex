@@ -1,7 +1,12 @@
 import { expect, it, vi } from "vitest";
+import { MASTRA_AGENT_WRITE_TOOL_NAMES } from "@/../electron/shared/mastraAgentTurnWire";
+import { snapshotAgentTools } from "@/features/chat/agent/toolDefinitions";
 import { useChatStore } from "@/features/chat/chatStore";
 import i18next from "@/lib/i18n";
-import { loadMastraTurnEngineDependencies } from "./chatTurnMastraEngine";
+import {
+  chatTurnMastraEngine,
+  loadMastraTurnEngineDependencies,
+} from "./chatTurnMastraEngine";
 import {
   closed,
   damaged,
@@ -17,6 +22,22 @@ vi.mock("@/lib/mastraAgentTurn", () => ({ startMastraAgentTurn: start }));
 vi.mock("./mastraAgentTurnProductGate", () => ({
   MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN: true,
 }));
+
+it("門を開けても書込みのうち本文提案だけを Mastra の回に渡す", async () => {
+  const h = prepare(valid);
+  const tools = snapshotAgentTools().filter(
+    ({ name }) => name === "search_codex" || name === "propose_scene_body",
+  );
+  useChatStore.setState({ sessionAgentToolsSnapshot: tools });
+  await h.send();
+  expect(start).toHaveBeenCalledOnce();
+  expect(start.mock.calls[0]![0].tools).toEqual(tools.map(({ name }) => name));
+  expect(h.fallback).not.toHaveBeenCalled();
+  const allowed = new Set<string>(chatTurnMastraEngine.mainToolNames);
+  expect(
+    MASTRA_AGENT_WRITE_TOOL_NAMES.filter((name) => allowed.has(name)),
+  ).toEqual(["propose_scene_body"]);
+});
 
 function expectFinite(value: unknown) {
   if (typeof value === "number") expect(Number.isFinite(value)).toBe(true);
