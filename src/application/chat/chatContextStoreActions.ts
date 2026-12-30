@@ -14,7 +14,7 @@ import {
   estimateContextWindowUsage,
   resolveContextPreparationBudget,
 } from "./chatTurnPayload";
-import { snapshotAgentTools } from "@/features/chat/agent/toolDefinitions";
+import { loadAgentToolsSnapshot } from "@/features/chat/agent/toolCatalog";
 import {
   trackRecallForPromote,
   type RecallPromoteState,
@@ -305,7 +305,8 @@ export function createChatContextStoreActions(
         : privateMessages.filter((message) => !message.isSummarized);
       const usageAgentTools = effectiveAgentMode
         ? requestedAgentMode
-          ? (state.sessionAgentToolsSnapshot ?? snapshotAgentTools())
+          ? (state.sessionAgentToolsSnapshot ??
+            (await loadAgentToolsSnapshot()))
           : []
         : undefined;
       const usageWebSearchConfig = publicWebSearchPath

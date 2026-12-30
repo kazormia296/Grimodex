@@ -23,7 +23,7 @@ import {
   SHOW_FIGURE,
   toolsForChatRoute,
 } from "@/../electron/shared/chatFigureTool";
-import { snapshotAgentTools } from "@/features/chat/agent/toolDefinitions";
+import { loadAgentToolsSnapshot } from "@/features/chat/agent/toolCatalog";
 import {
   executeReadOnlyTool,
   executeTool,
@@ -566,7 +566,7 @@ export async function resumeAgentRun(
     putRows(held.getMessages());
 
     const tools = toolsForChatRoute(
-      state.sessionAgentToolsSnapshot ?? snapshotAgentTools(),
+      state.sessionAgentToolsSnapshot ?? (await loadAgentToolsSnapshot()),
       route,
     );
     let prepared: Awaited<ReturnType<typeof prepareChatContext>> | undefined;

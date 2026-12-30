@@ -15597,12 +15597,21 @@ impl Backend {
     }
 
     #[napi]
-    pub async fn narrative_author_order_list(&self, project_id: String) -> Result<String> {
+    pub async fn narrative_author_order_list(
+        &self,
+        project_id: String,
+        skip_broken_rows: Option<bool>,
+    ) -> Result<String> {
         let state = Arc::clone(&self.state);
         run_blocking(move || {
             let _operation = state.begin_workspace_operation().map_err(AppError::Anyhow)?;
             with_db_state(&state.ws, |db| {
-                Ok(grimodex_db::author_orders::list(db, &project_id)?.to_string())
+                Ok(grimodex_db::author_orders::list(
+                    db,
+                    &project_id,
+                    skip_broken_rows.unwrap_or(false),
+                )?
+                .to_string())
             })
         })
         .await

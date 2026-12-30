@@ -5,7 +5,7 @@
  * It implements the adapter's `AgentAuditSink` (`agentWire.ts`) and writes
  * through the existing `ai_audit_append_batch`, with the same checks the
  * renderer's batches pass (`runAiAuditAppendBatch`). The path ID stays
- * `chat_agent_main`: a new path ID or event type is not made, so the capability
+ * `chat_agent_main`: a new path ID is not made, so the capability
  * issue conditions, the model routing and the journey's SQL, which depend on the
  * path ID, are unchanged. The owner is told apart by the registry's extra owner
  * field (`aiPathRegistry.ts`); a row itself carries no owner label (its
@@ -15,7 +15,7 @@
  * What it writes, in order, for one execution (the Rust side requires the three
  * rows of a dispatch to be durable, in this order, before it sends):
  *   1. `begin`: one batch of `execution.started` and `request.prepared`, awaited;
- *   2. `dispatched`: one batch of `request.dispatched`, awaited;
+ *   2. `dispatched`: `request.dispatched` and any first `request.input.injected` in one awaited batch;
  *   3. one terminal batch: `complete`, `fail`, or an ambiguous terminal.
  * The execution ID is Main's (the sink issues it); the parent is `null` (tool 0:
  * there is no child call); the sink holds no capability and never writes one; and
@@ -43,6 +43,7 @@ import {
   buildAiAuditCompletedEvents,
   buildAiAuditDispatchedEvent,
   buildAiAuditFailedEvents,
+  createAiAuditEvent,
   sanitizeAiAuditDiagnostic,
   sanitizedErrorSnapshot,
   type AiAuditCaptureState,
@@ -88,6 +89,14 @@ export interface MainAgentAuditSink extends AgentAuditSink<MainAgentAuditHandle>
     request: AgentAuditRequest,
     input?: { readonly parentExecutionId?: string | null },
   ): Promise<MainAgentAuditHandle>;
+  dispatched(
+    handle: MainAgentAuditHandle,
+    injected?: {
+      readonly conversationId: string;
+      readonly inputId: string;
+      readonly turnId: string;
+    },
+  ): Promise<void>;
   /** 利用者が止めた実行。送信の前に止めた時と、送信の中で止めた時に使う */
   cancel(
     handle: MainAgentAuditHandle,
@@ -225,6 +234,8 @@ export function createMainAgentAuditSink(
   const pending = new Map<string, Promise<boolean>>();
   /** executionIds whose begin batch is durable and whose dispatch is not yet written. */
   const dispatchable = new Set<string>();
+  // One sink per turn: later model steps can carry the same input in history.
+  const injectedInputs = new Map<string, "unconfirmed" | "written">();
 
   const contextOf = (handle: MainAgentAuditHandle): AiAuditEventContext => ({
     executionId: handle.executionId,
@@ -336,7 +347,7 @@ export function createMainAgentAuditSink(
       return handle;
     },
 
-    async dispatched(handle) {
+    async dispatched(handle, injected) {
       // After a terminal (a forced abort) nothing is dispatched: the throw
       // reaches the adapter before the send.
       if (stopped.has(handle.executionId)) {
@@ -345,9 +356,11 @@ export function createMainAgentAuditSink(
       if (!dispatchable.has(handle.executionId)) {
         throw new Error("AGENT_AUDIT_NOT_BEGUN");
       }
-      await append(handle, [
+      const context = contextOf(handle);
+      const timestamp = now();
+      const events = [
         buildAiAuditDispatchedEvent(
-          contextOf(handle),
+          context,
           {
             command:
               options.pathId === "memory_observer" ||
@@ -360,9 +373,33 @@ export function createMainAgentAuditSink(
             providerReceiptObserved: false,
             modelDispatched: null,
           },
-          now(),
+          timestamp,
         ),
-      ]);
+      ];
+      const state = injected && injectedInputs.get(injected.inputId);
+      if (state === "unconfirmed") {
+        throw new Error("AGENT_AUDIT_INPUT_UNCONFIRMED");
+      }
+      if (injected && state === undefined) {
+        const { conversationId, inputId, turnId } = injected;
+        events.push(
+          createAiAuditEvent(
+            context,
+            "request.input.injected",
+            {
+              captureState: "complete",
+              conversationId,
+              inputId,
+              turnId,
+              midTurn: true,
+            },
+            timestamp,
+          ),
+        );
+        injectedInputs.set(inputId, "unconfirmed");
+      }
+      await append(handle, events);
+      if (injected) injectedInputs.set(injected.inputId, "written");
       // A stop requested while the append was in flight (a forced abort): the
       // send must not follow, whatever the terminal's own append does.
       if (stopped.has(handle.executionId)) {

@@ -75,6 +75,7 @@ function setup(activeSessionId: string | null = null) {
   };
   const runtime = {
     snapshotAgentTools: () => null as never,
+    awaitAgentToolCatalog: () => null,
     resetRecallPromote: vi.fn(),
     hasPendingCompletedTurnPersistence: () => false,
     translate: (key: string) => key,

@@ -57,6 +57,40 @@ const NO_DEPS: DispatchDeps = Object.freeze({
   shell: Object.freeze({}),
 }) as unknown as DispatchDeps;
 
+/** 年表の道具専用。汎用の CoreNativeReads には作者向けの一覧を渡さない。 */
+export async function readMainAuthorOrders(
+  backend: Pick<NapiBackendLike, "narrativeAuthorOrderList">,
+  hooks: MainReadHooks,
+  projectId: string,
+) {
+  assertCoreProjectId(projectId);
+  const reader = Object.freeze({
+    narrativeAuthorOrderList: backend.narrativeAuthorOrderList?.bind(backend),
+  });
+  const result = await runNativeRead(
+    () =>
+      NAPI_COMMANDS.narrative_author_order_list.run(
+        reader as NapiBackendLike,
+        { projectId, skipBrokenRows: true },
+        NO_DEPS,
+      ),
+    { command: "narrative_author_order_list", timeoutMs: null, hooks },
+  );
+  if (
+    !result ||
+    typeof result !== "object" ||
+    !("orders" in result) ||
+    !Array.isArray(result.orders) ||
+    !("skippedBroken" in result) ||
+    typeof result.skippedBroken !== "number" ||
+    !Number.isSafeInteger(result.skippedBroken) ||
+    result.skippedBroken < 0
+  ) {
+    throw new Error("Invalid author order list");
+  }
+  return { orders: result.orders, skippedBroken: result.skippedBroken };
+}
+
 const FTS_SCOPES: ReadonlySet<string> = new Set<FtsScope>([
   "codex",
   "scenes",
