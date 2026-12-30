@@ -13,6 +13,7 @@ import { listCodexContextMetadata } from "@/features/codex/api";
 import { createEntryExclusionWatch } from "@/features/codex/context/codexExclusionCheck";
 import { isNoteHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
 import { fetchProjectContext } from "@/features/project/contextAtoms";
+import { loadAgentToolsSnapshot } from "@/features/chat/agent/toolCatalog";
 import { listAllNodes } from "@/features/tree/api";
 import { isCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { listFigureExclusions } from "../agent/chatFigureTools";
@@ -74,7 +75,10 @@ export async function prepareFigureAttachment(
   )
     return;
   // 再開時はその回より前に限った履歴が直接渡される。
-  const tools = useChatStore.getState().sessionAgentToolsSnapshot;
+  const tools =
+    useChatStore.getState().sessionAgentToolsSnapshot ??
+    (await loadAgentToolsSnapshot());
+  if (!isCurrent()) return;
   const allowed = (tool: string) =>
     history || !tools || tools.some(({ name }) => name === tool);
   // 使える道具で絞る前に最後の表示を決め、添付できなくても遡らない。

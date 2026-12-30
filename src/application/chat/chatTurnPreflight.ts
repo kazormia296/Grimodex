@@ -111,6 +111,8 @@ interface ChatTurnPreflightRuntimePorts {
   blockIfPolicyOff: () => boolean;
   blockIfUnlicensed: () => boolean;
   snapshotAgentTools: () => AgentToolDefinition[];
+  /** 道具の定義が読み込み前なら、その読み込みを待つ。読み込み済みなら null。 */
+  awaitAgentToolCatalog: () => Promise<void> | null;
   readSetting: (key: string, defaultValue: string) => string;
   translate: (key: string, options?: Record<string, unknown>) => string;
   notifyError: (message: string) => void;
@@ -737,8 +739,12 @@ export function createChatTurnPreflight(
 
     // Preserve Send's synchronous authority snapshot on the normal fast path.
     // Only a queued session mutation or an Ollama selected-model probe yields.
-    if (runtime.hasPendingSessionMutations()) {
-      return runtime.getSessionMutationTail().then(
+    const catalogReady = runtime.awaitAgentToolCatalog();
+    const sessionTail = runtime.hasPendingSessionMutations()
+      ? runtime.getSessionMutationTail()
+      : null;
+    if (catalogReady || sessionTail) {
+      return Promise.all([catalogReady, sessionTail]).then(
         () => {
           if (
             captureSendInvocationAiAuthority() !== sendInvocationAiAuthority
