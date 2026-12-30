@@ -1,6 +1,6 @@
-//! 復元で戻した参加と開示を、出来事の編集の履歴の写しにも入れる。
+//! 復元で戻した参加と参照（主役・場所・開示）を、出来事の編集の履歴の写しにも入れる。
 //! 復元は版を付け替えるので、削除と復元の間の編集も取り消せる。写しがそのままだと、
-//! その取り消しで参加と開示が写しの値（空）になる。
+//! その取り消しで参加と参照が写しの値（空）になる。
 
 use rusqlite::{params, types::ValueRef, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 pub(super) enum Restored<'a> {
     Participant(Option<&'a str>),
     /// 写しの `eventData` の欄の名前。
-    Reveal(&'a [&'a str]),
+    EventReferences(&'a [&'a str]),
 }
 
 /// 控えを作る時点の、この作品の最後の履歴。
@@ -152,7 +152,7 @@ fn patch_bulk(
 /// 1 つの操作の前後の写しを直し、直した側を返す。原本が無い時は、元の番号を戻した番号に替える。
 /// 参加は、`peers` を名指す側にも同じ役で戻した番号を足す。
 /// 削除の後の操作では、参加は前後のどちらも戻した番号を持たない時に足し、
-/// 開示は空の側を戻した値で埋める。
+/// 参照は空の側を戻した値で埋める。
 fn patch(
     sides: [Option<&mut Value>; 2],
     (original, id): (&str, &str),
@@ -203,7 +203,7 @@ fn patch(
                 }
             }
         }
-        Restored::Reveal(keys) => {
+        Restored::EventReferences(keys) => {
             let mut sides = sides.map(|side| {
                 side.and_then(|side| side.get_mut("eventData"))
                     .and_then(Value::as_object_mut)
@@ -213,7 +213,7 @@ fn patch(
                     let Some(data) = data else {
                         continue;
                     };
-                    // 前と後は別々に見る。作者が開示を空にした編集も、やり直すと戻した値に
+                    // 前と後は別々に見る。作者が参照を空にした編集も、やり直すと戻した値に
                     // なる。空の側を埋める方を取り、この形は変えない。
                     let fill = after_deletion && data.get(*key).is_none_or(Value::is_null);
                     if fill

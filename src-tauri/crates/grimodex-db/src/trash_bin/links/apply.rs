@@ -179,7 +179,7 @@ pub(super) fn write(
             }
         } else {
             outcome.wrote_links = true;
-            owner.carry(event, &history::Restored::Reveal(&keys))?;
+            owner.carry(event, &history::Restored::EventReferences(&keys))?;
         }
     }
     if kind != "scene"
@@ -277,7 +277,7 @@ fn unreadable_data(error: &anyhow::Error) -> bool {
 type Skip = Option<&'static str>;
 
 impl Owner<'_> {
-    /// 戻した参加と開示を、出来事の履歴の写しにも入れる。
+    /// 戻した参加と参照を、出来事の履歴の写しにも入れる。
     fn carry(&self, event: &str, restored: &history::Restored<'_>) -> anyhow::Result<()> {
         if self.id == self.original {
             return Ok(());
@@ -574,6 +574,7 @@ impl Owner<'_> {
                 )? {
                     return Ok(Some(UNREADABLE));
                 }
+                self.carry(event, &history::Restored::EventReferences(&[field]))?;
                 1
             }
             "spotlight" | "anchor" if codex || snippet => {

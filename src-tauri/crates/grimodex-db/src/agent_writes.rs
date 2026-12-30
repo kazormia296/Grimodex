@@ -9239,7 +9239,7 @@ pub(crate) fn restore_event_participant_in_tx(
     rebind_event_history(conn, project_id, event_id, base_version, result_version)
 }
 
-/// 項目の参照は版を照合し、空の欄だけを埋める。削除の履歴には書き込まない。
+/// 項目の参照は版を照合し、空の欄を埋めた時だけ出来事の履歴を付け替える。
 pub(crate) fn restore_event_reference_in_tx(
     conn: &rusqlite::Connection,
     project: &str,
@@ -9258,7 +9258,7 @@ pub(crate) fn restore_event_reference_in_tx(
         |r| r.get(0),
     )?;
     let version = next_event_replay_version(base, "link restore")?;
-    Ok(conn.execute(
+    let changed = conn.execute(
         &format!(
             "UPDATE events SET {column}=?1,version=?2,updated_at=?3
         WHERE id=?4 AND project_id=?5 AND version=?6 AND {column} IS NULL"
@@ -9271,7 +9271,11 @@ pub(crate) fn restore_event_reference_in_tx(
             project,
             base
         ],
-    )? == 1)
+    )? == 1;
+    if changed {
+        rebind_event_history(conn, project, event, base, version)?;
+    }
+    Ok(changed)
 }
 
 /// 場面の復元で出来事の開示の場面を戻す。履歴の再生と同じ版の照合と書き手を通す。

@@ -255,14 +255,6 @@ const MANIFEST: &[ManifestRow] = &[
         1,
         CodexNoTypeChange,
     ),
-    // 3b: restores a Scene POV (a Scope column; advances version and reaches the Scope refresh helper) or a location (version advanced).
-    (
-        "src-tauri/crates/grimodex-db/src/domain_writes.rs",
-        "restore_scene_reference_in_tx",
-        "UPDATE tree_nodes",
-        2,
-        TreeScopeWriter,
-    ),
     (
         "src-tauri/crates/grimodex-db/src/domain_writes.rs",
         "apply_ai_tree_plan",
@@ -1783,10 +1775,10 @@ fn scene_scope_default_inheritance_is_reachable_only_from_the_three_creation_wri
     assert_eq!(
         literal,
         vec![
-            // 3b: a restored POV creates a binding only when none exists, with UnknownRepairOrRestore (never inherits).
+            // W1 repairs a missing binding only for a restored POV, without inheritance.
             (
                 "src-tauri/crates/grimodex-db/src/domain_writes.rs",
-                "restore_scene_reference_in_tx"
+                "tree_node_patch_in_tx"
             ),
             (
                 "src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_capacity_fixtures.rs",
