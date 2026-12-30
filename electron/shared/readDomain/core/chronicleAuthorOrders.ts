@@ -131,7 +131,8 @@ export function projectAuthorOrders(
   const edges = new Map<Item, Set<Item>>();
   const registered: Pair[] = [];
   const inferred: Pair[] = [];
-  let omitted = Array.isArray(list) ? 0 : list.skippedBroken;
+  // 壊れた行は端の種別が読めず、隠した出来事かどうか判別できないので数えない（問849）。
+  let omitted = 0;
   let overflow = false;
   for (const row of rows) {
     if (!record(row) || !record(row.seen)) continue;

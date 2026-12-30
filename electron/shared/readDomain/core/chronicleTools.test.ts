@@ -311,7 +311,7 @@ describe("年表の読み取り結果の前後登録", () => {
   );
 
   it.each(tools)(
-    "%s: 壊れた登録も時間軸不明の組と合わせて省略数に含める",
+    "%s: 壊れた登録は省略数に含めず、時間軸不明の組だけを数える",
     async (tool, args) => {
       enableOrders();
       const narrativeAuthorOrderList = vi.fn(async () =>
@@ -340,7 +340,33 @@ describe("年表の読み取り結果の前後登録", () => {
       expect(result.content).toHaveProperty("authorOrders", {
         registered: [pair("s1", "a")],
         inferred: [],
-        omitted: 2,
+        omitted: 1,
+      });
+    },
+  );
+
+  it.each(tools)(
+    "%s: 壊れた行だけがあるときは省略数も案内も出さない",
+    async (tool, args) => {
+      enableOrders();
+      const { executors } = makeCtx({
+        events,
+        sceneEvents: [],
+        listAuthorOrders: (id) =>
+          readMainAuthorOrders(
+            {
+              narrativeAuthorOrderList: vi.fn(async () =>
+                JSON.stringify({ orders: [], skippedBroken: 5 }),
+              ),
+            },
+            {},
+            id,
+          ),
+      });
+      const result = await executors[tool](args);
+      expect(result.content).toHaveProperty("authorOrders", {
+        registered: [],
+        inferred: [],
       });
     },
   );
