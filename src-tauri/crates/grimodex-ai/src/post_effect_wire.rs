@@ -14,11 +14,44 @@ pub fn destination(settings: &AiSettings) -> anyhow::Result<String> {
     )
 }
 
+/// `anyhow::Error::is::<Cancelled>()` で通信エラーと区別する。
+#[derive(Debug)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("post-effect request cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+pub(crate) async fn send_json(
+    send: impl Future<Output = reqwest::Result<reqwest::Response>>,
+    error_body_url: Option<&str>,
+    cancel: impl Future<Output = ()>,
+) -> anyhow::Result<serde_json::Value> {
+    let exchange = async {
+        let response = send.await?;
+        let response = match error_body_url {
+            Some(url) => error_with_response_body(response, url).await?,
+            None => reject_redirect(response)?.error_for_status()?,
+        };
+        Ok(response.json().await?)
+    };
+    tokio::select! {
+        biased;
+        () = cancel => Err(Cancelled.into()),
+        result = exchange => result,
+    }
+}
+
 pub async fn send(
     settings: &AiSettings,
     route: PostEffectRequestRoute,
     api_key: &str,
     body: String,
+    cancel: impl Future<Output = ()>,
 ) -> anyhow::Result<String> {
     let url = destination(settings)?;
     let client = reqwest::Client::builder()
@@ -39,11 +72,7 @@ pub async fn send(
             .header("X-Title", "Grimodex"),
         _ => request.bearer_auth(api_key),
     };
-    let response = request.body(body).send().await?;
-    let value = error_with_response_body(response, &url)
-        .await?
-        .json()
-        .await?;
+    let value = send_json(request.body(body).send(), Some(&url), cancel).await?;
     let result = match route {
         PostEffectRequestRoute::AnthropicMessages => parse_anthropic_response(&value)?,
         PostEffectRequestRoute::Responses => ai_responses::parse_output(
