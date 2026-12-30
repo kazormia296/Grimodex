@@ -4667,6 +4667,20 @@ pub fn tree_node_create_wire_with_authority(
     })
 }
 
+fn resolve_stage_links_after_scene_delete(
+    tx: &Transaction<'_>,
+    project_id: &str,
+) -> anyhow::Result<()> {
+    let mut stmt = tx
+        .prepare("SELECT DISTINCT chat_session_id FROM session_work_plans WHERE project_id = ?1")?;
+    let mut chats = stmt.query([project_id])?;
+    while let Some(row) = chats.next()? {
+        let chat_session_id: String = row.get(0)?;
+        crate::session_work::main_resolve_stale_stage_links(tx, project_id, &chat_session_id)?;
+    }
+    Ok(())
+}
+
 pub fn tree_node_delete(db: &Database, payload: TreeNodeDeletePayload) -> anyhow::Result<Value> {
     tree_node_delete_with_authority(db, payload, None)
 }
@@ -4942,8 +4956,10 @@ pub fn tree_node_delete_wire_with_authority(
             .unwrap_or_else(|| payload.request_id.clone());
         let mut snapshots = Vec::new();
         let mut cascade_events = move_mount_children_to_root(&tx, &payload.project_id, kept)?;
+        let mut deletes_scene = false;
         for node in &before_nodes {
             if node.get("nodeType").and_then(Value::as_str) == Some("scene") {
+                deletes_scene = true;
                 let node_id = node
                     .get("id")
                     .and_then(Value::as_str)
@@ -4985,6 +5001,9 @@ pub fn tree_node_delete_wire_with_authority(
             params![payload.node_id, payload.project_id],
         )?;
         anyhow::ensure!(deleted == 1, "tree node '{}' not found", payload.node_id);
+        if deletes_scene {
+            resolve_stage_links_after_scene_delete(&tx, &payload.project_id)?;
+        }
         cascade_events.extend(crate::phase_cascade_feed::update_events(
             &tx,
             phase_cascade,
@@ -8222,8 +8241,10 @@ pub fn undo_ai_tree_plan(db: &Database, payload: UndoAiTreePlanPayload) -> anyho
             &payload.project_id,
             &journal.created_ids,
         )?;
+        let mut deletes_scene = false;
         for id in journal.created_ids.iter().rev() {
             if before[id]["nodeType"] == "scene" {
+                deletes_scene = true;
                 scene_scope_events.extend(scene_scope_delete_event_in_tx(
                     &tx,
                     &payload.project_id,
@@ -8240,6 +8261,9 @@ pub fn undo_ai_tree_plan(db: &Database, payload: UndoAiTreePlanPayload) -> anyho
                 ai_tree_plan_undo_guard::CONTENT_ADDED,
                 id
             );
+        }
+        if deletes_scene {
+            resolve_stage_links_after_scene_delete(&tx, &payload.project_id)?;
         }
         // Advance the Scope generation of every Scene that was or is live below
         // a folder this undo really re-placed. Scenes already refreshed above
@@ -12278,6 +12302,101 @@ mod tests {
             Ok(())
         })
         .expect("inspect deterministic subtree transaction");
+    }
+
+    fn seed_pending_stage_links(db: &Database, scene_id: &str) -> anyhow::Result<()> {
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO chat_sessions(id, project_id)
+                   VALUES ('chat-a', 'p1'), ('chat-b', 'p1'), ('foreign', 'p2');
+                 INSERT INTO session_work_plans(plan_id, project_id, chat_session_id, status)
+                   VALUES ('a', 'p1', 'chat-a', 'active'), ('b', 'p1', 'chat-b', 'closed'),
+                          ('other', 'p2', 'foreign', 'active');
+                 INSERT INTO session_work_tasks(task_id, plan_id, project_id, position, title, status)
+                   SELECT plan_id, plan_id, project_id, 0, 'Task', 'ready' FROM session_work_plans;
+                 INSERT INTO session_work_task_links(task_id, kind, ref_id, effect, outcome, updated_at)
+                   SELECT task_id, 'tool_call', task_id, 'stage', 'pending', 'before'
+                   FROM session_work_tasks;",
+            )?;
+            conn.execute(
+                "INSERT INTO prose_staging(id, project_id, scene_id, proposed_content, base_version, source_surface)
+                 VALUES ('a', 'p1', ?1, '', 0, 'app'), ('b', 'p1', ?1, '', 0, 'app')",
+                [scene_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn scene_delete_resolves_stage_links_across_chats_only_in_its_project() -> anyhow::Result<()> {
+        let db = fixture();
+        seed_pending_stage_links(&db, "moved")?;
+        db.with_conn(|conn| {
+            // pending_approval は現行の CHECK 外。既存の解決関数の試験と同じくこの行だけ許す。
+            conn.execute_batch(
+                "INSERT INTO tree_nodes(id, project_id, node_type, title) VALUES ('kept', 'p1', 'scene', 'Kept');
+                 INSERT INTO prose_staging(id, project_id, scene_id, proposed_content, base_version, status, source_surface)
+                   VALUES ('accepted', 'p1', 'kept', '', 0, 'accepted', 'app'),
+                          ('proposed', 'p1', 'kept', '', 0, 'proposed', 'app');
+                 PRAGMA ignore_check_constraints = ON;
+                 INSERT INTO prose_staging(id, project_id, scene_id, proposed_content, base_version, status, source_surface)
+                   VALUES ('pending_approval', 'p1', 'kept', '', 0, 'pending_approval', 'app');
+                 PRAGMA ignore_check_constraints = OFF;
+                 INSERT INTO session_work_task_links(task_id, kind, ref_id, effect, outcome, updated_at)
+                   SELECT 'a', 'tool_call', id, 'stage', 'pending', 'before' FROM prose_staging WHERE scene_id = 'kept';",
+            )?;
+            Ok(())
+        })?;
+        tree_node_delete(&db, tree_delete_payload("moved"))?;
+        db.with_conn(|conn| {
+            for id in ["a", "b", "accepted", "proposed", "pending_approval", "other"] {
+                let (outcome, updated): (String, bool) = conn.query_row(
+                    "SELECT outcome, updated_at <> 'before' FROM session_work_task_links WHERE ref_id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                let resolved = matches!(id, "a" | "b");
+                assert_eq!(outcome, if resolved { "unknown" } else { "pending" }, "{id}");
+                assert_eq!(updated, resolved, "{id}");
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn subtree_scene_delete_rolls_back_stage_links_on_feed_failure() -> anyhow::Result<()> {
+        let db = fixture();
+        tree_node_create(
+            &db,
+            tree_create_payload("child", "scene", "a0", Some("root")),
+        )?;
+        seed_pending_stage_links(&db, "child")?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_tree_subtree_feed BEFORE INSERT ON narrative_change_events
+                 WHEN (SELECT count(*) FROM session_work_task_links WHERE outcome = 'unknown') = 2
+                 BEGIN SELECT RAISE(ABORT, 'forced feed failure after resolution'); END;",
+            )?;
+            Ok(())
+        })?;
+        let error = tree_node_delete(&db, tree_delete_payload("root")).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("forced feed failure after resolution"),
+            "{error}"
+        );
+        db.with_conn(|conn| {
+            let restored: i64 = conn.query_row(
+                "SELECT count(*) FROM session_work_task_links l JOIN prose_staging s ON s.id = l.ref_id
+                 JOIN tree_nodes n ON n.id = s.scene_id
+                 WHERE n.id = 'child' AND l.outcome = 'pending' AND l.updated_at = 'before'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(restored, 2);
+            Ok(())
+        })
     }
 
     #[test]
