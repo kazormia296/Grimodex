@@ -4,16 +4,34 @@ import {
   createAgentLanguageModel,
   grimodexProviderOptions,
 } from "./agentLanguageModel.js";
-import { AGENT_SUPPORTED_PROVIDERS } from "./agentModelPolicy.js";
+import {
+  AGENT_SUPPORTED_PROVIDERS,
+  assertSupportedAgentProvider,
+} from "./agentModelPolicy.js";
 import { createMastraMemoryConfiguration } from "./memoryConfiguration.js";
 
 const added = ["ollama", "openai-compatible", "sakana", "ai-novelist"];
 
-it("製品の入口は従来の3提供元に限り、Agent の変換ではさらに4提供元を扱う", () => {
-  expect(AGENT_SUPPORTED_PROVIDERS).toEqual([
-    ...MASTRA_AGENT_TURN_PROVIDERS,
-    ...added,
-  ]);
+it("Agent の wire と変換の提供元は順序も一致する", () => {
+  expect(MASTRA_AGENT_TURN_PROVIDERS).toEqual(AGENT_SUPPORTED_PROVIDERS);
+});
+
+it.each(["anthropic", "openai", "openrouter"])(
+  "%s は用途未指定の固定経路でも許可する",
+  (provider) => {
+    expect(
+      assertSupportedAgentProvider(provider, { apiVariant: null }, {}),
+    ).toBe(provider);
+  },
+);
+
+it.each(added)("%s は Hermes の Agent では許可しない", (provider) => {
+  expect(() =>
+    assertSupportedAgentProvider(provider, {
+      apiVariant: provider === "ai-novelist" ? "v1" : null,
+      resolvedToolProtocol: "hermes",
+    }),
+  ).toThrow(expect.objectContaining({ kind: "unsupported-provider" }));
 });
 
 function options(provider: string, apiVariant: string | null) {

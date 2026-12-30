@@ -113,6 +113,10 @@ export const MASTRA_AGENT_TURN_PROVIDERS = [
   "anthropic",
   "openai",
   "openrouter",
+  "ollama",
+  "openai-compatible",
+  "sakana",
+  "ai-novelist",
 ] as const;
 export type MastraAgentTurnProvider =
   (typeof MASTRA_AGENT_TURN_PROVIDERS)[number];

@@ -3797,6 +3797,26 @@ describe("per-send payload finalization (R2-b1)", () => {
     });
   });
 
+  it.each([
+    ["unknown-provider", null],
+    ["ai-novelist", null],
+    ["ai-novelist", "legacy"],
+    ["ai-novelist", "v2"],
+  ])(
+    "Agent の対象外の %s / %s は起動前に断る",
+    async (provider, apiVariant) => {
+      const h = harness();
+      const request = startRequest(TURN_A);
+      Object.assign(request.route, { provider, apiVariant });
+      expect(
+        refusalReason(await h.owner.start(h.newContext().context, request)),
+      ).toBe("invalid");
+      expect(h.loads.count).toBe(0);
+      expect(h.appended).toHaveLength(0);
+      expect(h.sends).toHaveLength(0);
+    },
+  );
+
   it("refuses an unresolved model as invalid and refuses absent or unready tokenizers as unsupported", async () => {
     const model = harness();
     const modelContext = model.newContext();

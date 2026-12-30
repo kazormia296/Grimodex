@@ -263,23 +263,16 @@ describe("the commands and the refusal set", () => {
     expect(issueOf(start({ tools: ["show_page"] }))).toBe("tools");
   });
 
-  it("supports the three providers of the adapter", () => {
+  it("supports the seven providers of the adapter", () => {
     expect(MASTRA_AGENT_TURN_PROVIDERS).toEqual([
       "anthropic",
       "openai",
       "openrouter",
+      "ollama",
+      "openai-compatible",
+      "sakana",
+      "ai-novelist",
     ]);
-    // The adapter's own list is the authority; a drift fails here.
-    const policy = readFileSync(
-      new URL("../main/mastra/agentModelPolicy.ts", import.meta.url),
-      "utf8",
-    );
-    const listed = /AGENT_SUPPORTED_PROVIDERS = \[([^\]]*)\]/u.exec(
-      policy,
-    )?.[1];
-    expect(
-      listed?.match(/"([a-z]+)"/gu)?.map((name) => name.slice(1, -1)),
-    ).toEqual([...MASTRA_AGENT_TURN_PROVIDERS]);
   });
 
   it("the route's keys are the adapter's route keys (the wire does not drift from AgentWireArgs)", () => {
@@ -311,13 +304,14 @@ describe("parseMastraAgentTurnStartRequest", () => {
     if (parsed.ok) expect(parsed.value).toBe(request);
   });
 
-  it("accepts null segments and tail, the three providers and the optional route keys", () => {
+  it("accepts null segments and tail, all supported providers and the optional route keys", () => {
     for (const provider of MASTRA_AGENT_TURN_PROVIDERS) {
       expect(
         issueOf(
           start({
             route: route({
               provider,
+              apiVariant: provider === "ai-novelist" ? "v1" : null,
               requestMaxOutputTokens: 4096,
               resolvedToolProtocol: "native",
               thinking: { type: "enabled", budget: 1024 },
@@ -1048,10 +1042,7 @@ describe("parseMastraAgentTurnStartRequest", () => {
     expect(issueOf(start({ route: missing }))).toBe("route");
     expect(issueOf(start({ route: route({ extra: 1 }) }))).toBe("unknown-key");
     for (const provider of [
-      "ollama",
-      "openai-compatible",
-      "sakana",
-      "ai-novelist",
+      "unknown-provider",
       "cli",
       "",
       null,

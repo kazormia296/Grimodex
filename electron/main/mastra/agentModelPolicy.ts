@@ -1,7 +1,7 @@
 /**
  * adapter の方針（Mastra 移行 MP-2）：対象 provider、usage の会計、stopReason の写像、再試行しない固定、error。
  *
- * - Agent の native 道具の回、記憶の要約・見直し、1 往復は 7 提供元。
+ * - Agent の道具の回（省略・native）、記憶の要約・見直し、1 往復は 7 提供元。
  * - 再試行しない（GDX-POLICY-001：副作用を盲目的に再試行しない）。
  */
 import {
@@ -102,7 +102,7 @@ export type AgentModelErrorKind =
 
 // ---- provider ------------------------------------------------------------
 
-/** 製品の入口と同じ既定の範囲。用途の指定がない固定経路や提供元名だけの判定に使う。 */
+/** 用途の指定がない固定経路と Hermes の回は従来の 3 提供元に限る。 */
 const DEFAULT_AGENT_SUPPORTED_PROVIDERS = [
   "anthropic",
   "openai",
@@ -141,7 +141,8 @@ export function assertSupportedAgentProvider(
 ): AgentSupportedProvider {
   const extended = fixed
     ? isBackgroundMemoryRole(fixed.memoryRole)
-    : turn?.resolvedToolProtocol === "native";
+    : turn?.resolvedToolProtocol === undefined ||
+      turn.resolvedToolProtocol === "native";
   const providers =
     extended && (provider !== "ai-novelist" || turn?.apiVariant === "v1")
       ? AGENT_SUPPORTED_PROVIDERS

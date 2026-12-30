@@ -37,6 +37,7 @@ import { MAIN_READ_CALLER_TIMEOUT_MS } from "../shared/ipcCallerTimeouts.js";
 import type { SingleShotRoundTrip } from "./mastraSingleShot.js";
 import {
   mastraAgentTurnRefusalValue,
+  MASTRA_AGENT_TURN_PROVIDERS,
   MASTRA_AGENT_TURN_START_COMMAND,
   type MastraAgentTurnProgressUsage,
   type MastraAgentTurnProgressEvent,
@@ -2075,8 +2076,14 @@ export function createMastraTurnOwner(
   ): Promise<MastraAgentTurnStartResult> {
     const refused = admissionRefusal(context);
     if (refused !== null) return refused;
-    const model = request.route.model;
-    if (typeof model !== "string" || model.trim() === "") {
+    const { model, provider, apiVariant } = request.route;
+    if (
+      typeof model !== "string" ||
+      model.trim() === "" ||
+      (!request.agentOff &&
+        (!MASTRA_AGENT_TURN_PROVIDERS.includes(provider) ||
+          (provider === "ai-novelist" && apiVariant !== "v1")))
+    ) {
       return refusal("invalid");
     }
     const { sender, win, callerIdentity } = context;
