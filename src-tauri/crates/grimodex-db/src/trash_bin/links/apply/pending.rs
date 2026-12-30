@@ -154,8 +154,14 @@ impl Owner<'_> {
         let Some(peer) = key(row, field) else {
             return Ok(Some(UNREADABLE));
         };
+        let undo_edge = name == "mapEdge" && self.id == self.original;
+        if undo_edge && self.map_peer_awaits_undo(kind, peer)? {
+            return Ok(None);
+        }
         let id = match self.resolve(kind, peer)? {
             Resolution::Live(id) => id,
+            // 取り消しは保留を再開しない。別の削除で不在の相手はその場で数える。
+            Resolution::Waiting(_) if undo_edge => return Ok(Some(MISSING)),
             Resolution::Waiting(id) => {
                 let mut row = row.clone();
                 row[field] = json!(id);

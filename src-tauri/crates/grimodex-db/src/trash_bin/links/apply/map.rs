@@ -94,6 +94,22 @@ impl Owner<'_> {
         Ok((changed == 0).then_some(OCCUPIED))
     }
 
+    // 同じ削除で控えた場面同士の線は、後から取り消す側の控えで結ぶ。
+    pub(super) fn map_peer_awaits_undo(&self, kind: &str, peer: &str) -> anyhow::Result<bool> {
+        if self.kind != "scene" || kind != "scene" {
+            return Ok(false);
+        }
+        Ok(self.conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM tree_nodes WHERE id=?3) AND EXISTS(
+                SELECT 1 FROM trash_link_snapshots a JOIN trash_link_snapshots b
+                  USING(project_id,kind,journal_id)
+                WHERE a.project_id=?1 AND a.kind='scene' AND a.original_id=?2 AND b.original_id=?3
+            )",
+            [self.project, self.original, peer],
+            |r| r.get(0),
+        )?)
+    }
+
     // 保留を再開する時にも、同じ位置が同じボードで同じ対象を指すかを確かめる。
     fn endpoint(
         &self,
@@ -172,13 +188,20 @@ impl Owner<'_> {
         } else {
             (peer, position)
         };
-        let id = if self.id == self.original {
-            e.id
-        } else {
-            // 同じ章の二つの場面から同じ辺を控えても、復元する行は一つ。
-            let digest = narrative_snapshot_digest(&json!([from, to, e.id]))?;
-            format!("restored-edge:{digest}")
-        };
+        let digest = narrative_snapshot_digest(&json!([from, to, e.id]))?;
+        let restored_id = format!("restored-edge:{digest}");
+        // 両端の向きにかかわらず、同じ線の再開は成功、別の線なら上書きせずに知らせる。
+        let same_edge: Option<bool> = self.conn.query_row(
+            "SELECT max(id IN (?1,?2)) FROM map_edges WHERE board_id=?3 AND (
+                (from_position_id=?4 AND to_position_id=?5) OR
+                (from_position_id=?5 AND to_position_id=?4))",
+            params![e.id, restored_id, e.board_id, from, to],
+            |r| r.get(0),
+        )?;
+        if let Some(same) = same_edge {
+            return Ok((!same).then_some(OCCUPIED));
+        }
+        let id = if self.id == self.original { e.id } else { restored_id };
         let changed = self.conn.execute(
             "INSERT INTO map_edges(id,board_id,from_position_id,to_position_id,forward_label,backward_label,
                                    labels,style,color,direction,created_at,updated_at)

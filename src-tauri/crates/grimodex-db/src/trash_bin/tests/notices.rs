@@ -408,18 +408,31 @@ fn record_map_peer(db: &Database) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn undo_scene(db: &Database, deleted: &Value) -> anyhow::Result<()> {
+fn undo_node(
+    db: &Database,
+    deleted: &Value,
+    id: &str,
+    kind: &str,
+    parent: Option<&str>,
+    order: &str,
+) -> anyhow::Result<Value> {
+    let receipt = deleted["sceneLinkSnapshots"].as_array().expect("snapshots")
+        .iter().find(|row| row["sceneId"] == id).map(|row| &row["receiptId"]);
     let request = json!({
-        "id":"s", "nodeType":"scene", "title":"場面", "sortOrder":"a0", "projectId":PROJECT,
-        "requestId":"undo", "sessionId":"session", "eventUid":"undo-event", "origin":"undo",
+        "id":id, "nodeType":kind, "parentId":parent, "title":"場面", "sortOrder":order, "projectId":PROJECT,
+        "requestId":format!("undo:{id}"), "sessionId":"session", "eventUid":format!("undo-event:{id}"), "origin":"undo",
         "originalTransactionId":deleted["maintenanceTransactionId"], "undoJournalId":deleted["undoJournalId"],
         "authorityRoute":"history-replay", "caller":"history-controller",
         "controls":["original-transaction","journal-lineage","typed-writer","occ","change-event","change-feed"],
-        "linkReceiptId":deleted["sceneLinkSnapshots"][0]["receiptId"]
+        "linkReceiptId":receipt
     });
-    let undone = crate::domain_writes::tree_node_create_wire_with_authority(
+    crate::domain_writes::tree_node_create_wire_with_authority(
         db, serde_json::from_value(request.clone())?, Some(serde_json::from_value(request)?),
-    )?;
+    )
+}
+
+fn undo_scene(db: &Database, deleted: &Value) -> anyhow::Result<()> {
+    let undone = undo_node(db, deleted, "s", "scene", None, "a0")?;
     assert_eq!(undone["skippedLinks"], json!([]));
     Ok(())
 }
@@ -438,9 +451,13 @@ fn scalar(db: &Database, sql: &str) -> anyhow::Result<i64> {
 }
 
 fn stage_scene(db: &Database) -> anyhow::Result<Value> {
+    stage_tree(db, "s", true)
+}
+
+fn stage_tree(db: &Database, root: &str, record: bool) -> anyhow::Result<Value> {
     let request = json!({
-        "projectId": PROJECT, "nodeId": "s", "sessionId": "session", "collectLinks": true,
-        "requestId": "delete", "eventUid": "delete-event", "origin": "human",
+        "projectId": PROJECT, "nodeId": root, "sessionId": "session", "collectLinks": true,
+        "requestId": format!("delete:{root}"), "eventUid": format!("delete-event:{root}"), "origin": "human",
         "authorityRoute": "human-direct", "caller": "human-ui",
         "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"]
     });
@@ -449,10 +466,15 @@ fn stage_scene(db: &Database) -> anyhow::Result<Value> {
         serde_json::from_value(request.clone())?,
         Some(serde_json::from_value(request)?),
     )?;
-    let receipt = &deleted["sceneLinkSnapshots"][0];
-    let mut item = structure_payload("item", "scene", json!({"originalId":"s","title":"場面","body":"{}"}));
-    item.link_receipt_id = receipt["receiptId"].as_str().map(str::to_owned);
-    create(db, item)?;
+    if record {
+        for receipt in deleted["sceneLinkSnapshots"].as_array().expect("snapshots") {
+            let scene = receipt["sceneId"].as_str().expect("scene");
+            let item_id = if scene == root { "item" } else { scene };
+            let mut item = structure_payload(item_id, "scene", json!({"originalId":scene,"title":"場面","body":"{}"}));
+            item.link_receipt_id = receipt["receiptId"].as_str().map(str::to_owned);
+            create(db, item)?;
+        }
+    }
     Ok(deleted)
 }
 
@@ -766,5 +788,98 @@ fn 取り消しでも先に復元された相手の位置に辺を戻す() -> an
         &[json!(entry.new_id)], "get",
     )?;
     assert_eq!(edge[0]["to_position_id"], "pos");
+    Ok(())
+}
+
+const CHAPTER_MAP: &str = "
+    INSERT INTO tree_nodes(id,project_id,node_type,parent_id,sort_order) VALUES
+      ('chapter','default-project','folder',NULL,'a0'),
+      ('a','default-project','scene','chapter','a0'),('b','default-project','scene','chapter','a1');
+    INSERT INTO map_boards(id,project_id) VALUES('board','default-project');
+    INSERT INTO map_node_positions(id,board_id,node_ref_type,tree_node_id,x,y) VALUES
+      ('pa','board','scene','a',0,0),('pb','board','scene','b',1,1);
+    INSERT INTO map_edges(id,board_id,from_position_id,to_position_id) VALUES('edge','board','pa','pb');";
+
+fn undo_chapter(db: &Database, record: bool) -> anyhow::Result<Value> {
+    run(db, CHAPTER_MAP)?;
+    let deleted = stage_tree(db, "chapter", record)?;
+    undo_node(db, &deleted, "chapter", "folder", None, "a0")?;
+    let a = undo_node(db, &deleted, "a", "scene", Some("chapter"), "a0")?;
+    let b = undo_node(db, &deleted, "b", "scene", Some("chapter"), "a1")?;
+    Ok(json!([a["skippedLinks"], b["skippedLinks"]]))
+}
+
+#[test]
+fn 章の二つの場面を結ぶ線は取り消しで一度だけ戻り保留も知らせも残さない() -> anyhow::Result<()> {
+    for record in [false, true] {
+        let db = test_db();
+        let notices = undo_chapter(&db, record)?;
+        assert_eq!(scalar(&db, "SELECT count(*) FROM map_edges")?, 1);
+        assert_eq!(scalar(&db, "SELECT count(*) FROM trash_pending_links")?, 0);
+        assert_eq!(notices, json!([[], []]));
+    }
+    Ok(())
+}
+
+#[test]
+fn 章の取り消し後に片方を再削除して復元しても線は一本() -> anyhow::Result<()> {
+    let db = test_db();
+    undo_chapter(&db, true)?;
+    stage_tree(&db, "b", true)?;
+    let restored = restore(&db, restore_request("item"))?;
+    assert_eq!(scalar(&db, "SELECT count(*) FROM map_edges")?, 1);
+    assert_eq!(db.execute(
+        "SELECT p.tree_node_id FROM map_edges e JOIN map_node_positions p ON p.id=e.to_position_id
+          WHERE e.board_id='board' AND e.from_position_id='pa'", &[], "get",
+    )?[0]["tree_node_id"], restored.new_id);
+    assert!(restored.skipped_links.is_empty(), "{:?}", restored.skipped_links);
+    Ok(())
+}
+
+#[test]
+fn 同じ章の二つの場面を順に復元しても線を戻せないと知らせない() -> anyhow::Result<()> {
+    for (first, second) in [("a", "b"), ("b", "a")] {
+        let db = test_db();
+        run(&db, CHAPTER_MAP)?;
+        stage_tree(&db, "chapter", true)?;
+        let waiting = restore(&db, restore_request(first))?;
+        assert_eq!(json!(waiting.skipped_links), json!([{"kind":"mapEdge","reason":"pending","count":1}]));
+        let restored = restore(&db, restore_request(second))?;
+        assert_eq!(scalar(&db, "SELECT count(*) FROM map_edges")?, 1);
+        assert_eq!(scalar(&db, "SELECT count(*) FROM trash_pending_links")?, 0);
+        assert!(restored.skipped_links.is_empty(), "{:?}", restored.skipped_links);
+    }
+    Ok(())
+}
+
+#[test]
+fn 同じ両端に別の線があれば向きによらずその線を保ち一件知らせる() -> anyhow::Result<()> {
+    for ends in ["'peer',NEW.id", "NEW.id,'peer'"] {
+        let db = test_db();
+        run(&db, SCENE)?;
+        run(&db, BOARD)?;
+        stage_scene(&db)?;
+        run(&db, &format!("CREATE TRIGGER occupied AFTER INSERT ON map_node_positions BEGIN
+            INSERT INTO map_edges(id,board_id,from_position_id,to_position_id,forward_label)
+              VALUES('current',NEW.board_id,{ends},'指定済み'); END;"))?;
+        let result = restore(&db, restore_request("item"))?;
+        assert_eq!(scalar(&db, "SELECT count(*) FROM map_edges")?, 1);
+        assert_eq!(scalar(&db, "SELECT count(*) FROM map_edges WHERE id='current' AND forward_label='指定済み'")?, 1);
+        assert_eq!(json!(result.skipped_links), json!([{"kind":"mapEdge","reason":"occupied","count":1}]));
+    }
+    Ok(())
+}
+
+#[test]
+fn 取り消す削除とは別に消した場面への線は保留せず一件知らせる() -> anyhow::Result<()> {
+    for record in [false, true] {
+        let db = test_db();
+        run(&db, CHAPTER_MAP)?;
+        let deleted = stage_tree(&db, "a", false)?;
+        stage_tree(&db, "b", record)?;
+        let undone = undo_node(&db, &deleted, "a", "scene", Some("chapter"), "a0")?;
+        assert_eq!(scalar(&db, "SELECT count(*) FROM trash_pending_links")?, 0);
+        assert_eq!(undone["skippedLinks"], json!([{"kind":"mapEdge","reason":"missing","count":1}]));
+    }
     Ok(())
 }
