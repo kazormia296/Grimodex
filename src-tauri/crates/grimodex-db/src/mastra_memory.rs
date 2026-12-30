@@ -3799,7 +3799,7 @@ pub(crate) mod tests {
         })
     }
 
-    fn recording_db() -> Result<Database> {
+    fn completion_recording_db() -> Result<Database> {
         use crate::agent_runs::{start_run, RunRoute, RunStart};
 
         let db = db();
@@ -3825,7 +3825,7 @@ pub(crate) mod tests {
 
     #[test]
     fn same_id_completion_on_author_body_clears_marks() -> Result<()> {
-        recording_db()?.with_conn(|conn| {
+        completion_recording_db()?.with_conn(|conn| {
             let mut first = input("m1", "s1", "assistant", "author edit");
             let interrupted = json!({
                 "stopped": true, "stop_reason": "approval_timeout", "resuming": true
