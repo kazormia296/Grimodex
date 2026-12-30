@@ -3670,14 +3670,17 @@ pub(crate) fn restore_scene_reference_in_tx(
     pov: bool,
     events: &mut Vec<NarrativeChangeEventInput>,
 ) -> anyhow::Result<usize> {
+    // A restored POV or location is a Scene rewrite that changes the row, so it
+    // advances `version` and moves `updated_at` forward, like the other Scene
+    // writers (the body Source token `v{version}@{updated_at}` must change).
+    let now = chrono::Utc::now().to_rfc3339();
     let sql = if pov {
-        "UPDATE tree_nodes SET pov_character_id=?1 WHERE id=?2 AND project_id=?3 AND node_type='scene' AND pov_character_id IS NULL"
+        "UPDATE tree_nodes SET pov_character_id=?1, version=version+1, updated_at=?4 WHERE id=?2 AND project_id=?3 AND node_type='scene' AND pov_character_id IS NULL"
     } else {
-        "UPDATE tree_nodes SET location_id=?1 WHERE id=?2 AND project_id=?3 AND node_type='scene' AND location_id IS NULL"
+        "UPDATE tree_nodes SET location_id=?1, version=version+1, updated_at=?4 WHERE id=?2 AND project_id=?3 AND node_type='scene' AND location_id IS NULL"
     };
-    let changed = conn.execute(sql, [entry, scene, project])?;
+    let changed = conn.execute(sql, rusqlite::params![entry, scene, project, now])?;
     if pov && changed == 1 {
-        let now = chrono::Utc::now().to_rfc3339();
         crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
             conn,
             project,

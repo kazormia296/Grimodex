@@ -247,6 +247,22 @@ const MANIFEST: &[ManifestRow] = &[
         1,
         TreeScopeWriter,
     ),
+    // 3b: restores a Codex entry's parent only where it is NULL, after validating the parent. No type, no delete.
+    (
+        "src-tauri/crates/grimodex-db/src/agent_writes.rs",
+        "restore_child_parent_in_tx",
+        "UPDATE codex_entries",
+        1,
+        CodexNoTypeChange,
+    ),
+    // 3b: restores a Scene POV (a Scope column; advances version and reaches the Scope refresh helper) or a location (version advanced).
+    (
+        "src-tauri/crates/grimodex-db/src/domain_writes.rs",
+        "restore_scene_reference_in_tx",
+        "UPDATE tree_nodes",
+        2,
+        TreeScopeWriter,
+    ),
     (
         "src-tauri/crates/grimodex-db/src/domain_writes.rs",
         "apply_ai_tree_plan",
@@ -1505,6 +1521,9 @@ fn chronicle_event_write_inventory() {
         // Explicit replay and restore exclusions.
         ("grimodex-db/src/agent_writes.rs", "apply_event_snapshot", "INSERT", 1),
         ("grimodex-db/src/agent_writes.rs", "restore_event_update_snapshot", "UPDATE", 1),
+        // 3b: a restored Event Codex reference (primary or location). It advances the
+        // Event version (next_event_replay_version) and its UPDATE is guarded by the base version.
+        ("grimodex-db/src/agent_writes.rs", "restore_event_reference_in_tx", "UPDATE", 1),
         ("grimodex-db/src/narrative_extraction/temporal_operations.rs", "restore_event_chronicle_patch", "UPDATE", 1),
         // Seed and migration.
         // CED/1 I2・I3: fills missing dates; not a user write (no version bump).
@@ -1764,6 +1783,11 @@ fn scene_scope_default_inheritance_is_reachable_only_from_the_three_creation_wri
     assert_eq!(
         literal,
         vec![
+            // 3b: a restored POV creates a binding only when none exists, with UnknownRepairOrRestore (never inherits).
+            (
+                "src-tauri/crates/grimodex-db/src/domain_writes.rs",
+                "restore_scene_reference_in_tx"
+            ),
             (
                 "src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_capacity_fixtures.rs",
                 "seed_catalog_and_authorities"
