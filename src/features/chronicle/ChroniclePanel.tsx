@@ -191,6 +191,32 @@ function rollbackOptimisticEventPatch(
   return restored;
 }
 
+function isEventDateClear(patch: Partial<EventRow>) {
+  return (
+    patch.startTime === null &&
+    patch.startMinute === null &&
+    patch.startGranularity === "none" &&
+    patch.endTime === null &&
+    patch.endMinute === null &&
+    patch.endGranularity === "none"
+  );
+}
+
+async function clearChronicleEventDate(eventId: string, baseVersion: number) {
+  const { eventResults } = await uiMutateChronicleBulk([
+    { kind: "eventClearDate", eventId, baseVersion },
+  ]);
+  const [result] = eventResults;
+  if (
+    result?.kind !== "eventClearDate" ||
+    result.eventId !== eventId ||
+    result.version == null
+  ) {
+    throw new Error(`Chronicle date clear returned no version: ${eventId}`);
+  }
+  return { version: result.version };
+}
+
 function absoluteChronicleDateFields(
   event: EventRow,
   patch: Partial<EventRow>,
@@ -393,18 +419,20 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
             input.baseVersion,
             async (baseVersion) => {
               options?.onBaseVersion?.(baseVersion);
-              const result = await uiUpdateEvent(
-                {
-                  ...(input as Parameters<typeof uiUpdateEvent>[0]),
-                  baseVersion,
-                },
-                options?.preexistingDraft === true
-                  ? {
-                      suppressDocumentNotification: true,
-                      preexistingDraft: true,
-                    }
-                  : { suppressDocumentNotification: true },
-              );
+              const result = isEventDateClear(input)
+                ? await clearChronicleEventDate(input.eventId, baseVersion)
+                : await uiUpdateEvent(
+                    {
+                      ...(input as Parameters<typeof uiUpdateEvent>[0]),
+                      baseVersion,
+                    },
+                    options?.preexistingDraft === true
+                      ? {
+                          suppressDocumentNotification: true,
+                          preexistingDraft: true,
+                        }
+                      : { suppressDocumentNotification: true },
+                  );
               announcePersistedBinding(
                 { kind: "chronicle-event", id: input.eventId },
                 documentVersionOriginRef.current,
@@ -2124,7 +2152,11 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
         }
         return;
       }
-      return patchRealEvent(id, patch, options);
+      return patchRealEvent(
+        id,
+        isEventDateClear(patch) ? { ...patch, precision: "unknown" } : patch,
+        options,
+      );
     },
     [selected, projectId, t, chronicleCommandPorts, patchRealEvent],
   );
