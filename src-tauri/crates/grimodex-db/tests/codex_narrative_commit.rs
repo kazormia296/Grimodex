@@ -1491,12 +1491,16 @@ fn record_apply_fill(db: &Database) -> String {
 
 // 概要の補完（kind は fill-if-empty か set）。
 fn record_apply_summary(db: &Database, kind: &str) -> String {
+    record_apply_summary_value(db, kind, "補完")
+}
+
+fn record_apply_summary_value(db: &Database, kind: &str, value: &str) -> String {
     let items = [(
         "codex.entry.patch",
         json!({
             "entryId": RECORD_ENTRY,
             "baseVersion": 3,
-            "summary": { "kind": kind, "value": "補完" },
+            "summary": { "kind": kind, "value": value },
             "narrativeEntityId": "ent:summary-record"
         }),
     )];
@@ -2048,17 +2052,37 @@ fn nex_summary_fill_preserves_nonempty_document_and_row() {
 }
 
 #[test]
-fn nex_summary_create_stores_plain_as_document_and_normalizes_imports() {
+fn nex_summary_form_create_and_fill_store_document_strings_as_text() {
+    let inputs = [
+        r#"{"type":"doc"}"#,
+        r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"人の印","marks":[{"type":"authorship","attrs":{"source":"human"}}]}]}]}"#,
+    ];
+    let saved = inputs.map(|text| {
+        let created = migrated_db();
+        record_create_with_summary(&created, "summary-create", RECORD_ENTRY, text);
+        let filled = migrated_db();
+        record_seed_entry(&filled);
+        record_apply_summary_value(&filled, "fill-if-empty", text);
+        [record_raw_summary(&created), record_raw_summary(&filled)]
+    });
+    assert_eq!(
+        saved,
+        inputs.map(|text| {
+            let doc = summary_doc_from_plain(text);
+            [Some(doc.clone()), Some(doc)]
+        })
+    );
+}
+
+#[test]
+fn nex_summary_create_stores_input_as_document_text() {
     for text in [
         "補完",
         r#"{"type":"doc","content":[{"type":"heading","content":[{"type":"text","text":"補完","marks":[{"type":"bold"}],"attrs":{"extra":1}}]}]}"#,
     ] {
         let db = migrated_db();
         record_create_with_summary(&db, "summary-create", RECORD_ENTRY, text);
-        assert_eq!(
-            record_raw_summary(&db),
-            Some(summary_doc_from_plain("補完"))
-        );
+        assert_eq!(record_raw_summary(&db), Some(summary_doc_from_plain(text)));
     }
 }
 
@@ -2066,12 +2090,7 @@ fn nex_summary_create_stores_plain_as_document_and_normalizes_imports() {
 #[test]
 fn nex_summary_record_create_round_trips_a_formatted_summary() {
     let db = migrated_db();
-    let commit = record_create_with_summary(
-        &db,
-        "summary-record-doc",
-        RECORD_ENTRY,
-        RECORD_FORMATTED_FILL,
-    );
+    let commit = record_create_with_summary(&db, "summary-record-doc", RECORD_ENTRY, "補完");
     record_raw_summary_set(&db, RECORD_FORMATTED_FILL);
     record_insert_row(&db, "row-created-doc", RECORD_TIME);
     record_edit_journal(&db, &commit, |entity| {
@@ -2139,7 +2158,7 @@ fn nex_summary_record_chain_through_null_empty_formatted_and_plain_round_trips()
     record_seed_entry(&db);
     record_set_raw_summary(&db, Value::Null);
     record_chain_set(&db, "chain-empty", 3, "");
-    let second = record_chain_set(&db, "chain-doc", 4, RECORD_EMPTY_DOC);
+    let second = record_chain_set(&db, "chain-doc", 4, "");
     assert_eq!(record_raw_summary(&db).as_deref(), Some(""));
     record_raw_summary_set(&db, RECORD_EMPTY_DOC);
     record_edit_journal(&db, &second, |entity| {

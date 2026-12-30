@@ -31,23 +31,28 @@ export async function restoreCodexEntry(
   }
 
   try {
-    await createCodexEntry({
-      id: newId,
-      projectId: options.projectId,
-      type: payload.category,
-      name: payload.name,
-      summary: payload.summary ?? undefined,
-      aliases: payload.aliases ?? undefined,
-      excludedAliases: payload.excludedAliases ?? undefined,
-      readings:
-        typeof payload.readings === "string" ? payload.readings : undefined,
-      parentId: parentId ?? undefined,
-      content: payload.body,
-      icon: payload.icon ?? undefined,
-      notes: payload.notes ?? undefined,
-      contextMode: payload.contextMode,
-      childrenBudget: payload.childrenBudget,
-    });
+    await createCodexEntry(
+      {
+        id: newId,
+        projectId: options.projectId,
+        type: payload.category,
+        name: payload.name,
+        summary: payload.summary ?? undefined,
+        aliases: payload.aliases ?? undefined,
+        excludedAliases: payload.excludedAliases ?? undefined,
+        readings:
+          typeof payload.readings === "string" ? payload.readings : undefined,
+        parentId: parentId ?? undefined,
+        content: payload.body,
+        icon: payload.icon ?? undefined,
+        notes: payload.notes ?? undefined,
+        contextMode: payload.contextMode,
+        childrenBudget: payload.childrenBudget,
+      },
+      typeof payload.summary === "string"
+        ? { summaryForm: "stored" }
+        : undefined,
+    );
   } catch (e) {
     return {
       ok: false,
