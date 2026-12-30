@@ -43,6 +43,7 @@ export function watchProposalSave(
   guard: ProposalSaveGuard,
   editor: () => Editor | null,
   loadRemaining: () => Promise<PendingProseProposal | null>,
+  canResumeAfterSave: (row: PendingProseProposal) => boolean,
 ) {
   const { key, stagingId } = guard;
   const stateKey = externalDocumentStateKey(key);
@@ -110,7 +111,7 @@ export function watchProposalSave(
       )
         return "unavailable";
     }
-    return "notify";
+    return canResumeAfterSave(row) ? "stop" : "notify";
   }
 
   function check() {

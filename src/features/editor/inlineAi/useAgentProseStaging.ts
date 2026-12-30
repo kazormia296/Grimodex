@@ -125,6 +125,11 @@ function hasUnsavedProse(key: DocumentKey, dedicated: boolean) {
   );
 }
 
+// 受取画面が替わると置換元の稿を比べられない。開き直すまで列に残す。
+function canResumeAfterSave({ sceneId, mode }: PendingProseProposal) {
+  return !state().gate[sceneId]?.paused && mode !== "replace";
+}
+
 function replacementBaseMoved(
   editor: Editor,
   base: ProseMirrorNode | null,
@@ -441,8 +446,7 @@ export function useAgentProseStaging(
         reeval((n) => n + 1);
         return;
       }
-      // 受取画面が替わると置換元の稿を比べられない。開き直すまで列に残す。
-      if (head.mode === "replace")
+      if (!canResumeAfterSave(head))
         return setAutoApplyUnapplied(head.stagingId, true);
       // 保存待ちで始まった期限は延ばさない。列へ戻った後は保存を発行せず、
       // 待ちが解けた時にだけ通常の先頭の照合に戻す。
@@ -883,6 +887,7 @@ export function useAgentProseStaging(
             guard,
             () => currentEditor.current,
             loadRemaining,
+            canResumeAfterSave,
           );
         })
         .catch((error) => {

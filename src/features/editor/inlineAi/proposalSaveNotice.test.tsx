@@ -86,10 +86,7 @@ beforeEach(async () => {
   proposal = {
     sceneId: `scene-${serial}`,
     stagingId: `proposal-${serial}`,
-    // 挿入・追記は保存後すぐ再表示される。開き直しまで残る置換で通知を調べる。
-    mode: "replace",
-    replaceFrom: 1,
-    replaceTo: 3,
+    mode: "insert",
     text: "提案",
   };
   load.mockImplementation(async (id) =>
@@ -123,7 +120,12 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function start(enqueue = true) {
+function start(mode: PendingProseProposal["mode"] = "insert", enqueue = true) {
+  proposal = {
+    ...proposal,
+    mode,
+    ...(mode === "replace" && { replaceFrom: 1, replaceTo: 3 }),
+  };
   const saving = gate();
   save.mockReturnValue(saving.promise);
   dirty(true);
@@ -197,8 +199,8 @@ async function settle() {
   });
 }
 
-async function expired() {
-  const hook = start();
+async function expired(mode: PendingProseProposal["mode"] = "insert") {
+  const hook = start(mode);
   expire();
   await settle();
   return hook;
@@ -215,8 +217,121 @@ function expectConfirmed() {
   );
 }
 
-it("期限の後に保存を確認できたら一度だけ知らせる", async () => {
-  const { saving } = await expired();
+const orders = [
+  ["insert", "保存確認が先"],
+  ["insert", "読みが先"],
+  ["append", "保存確認が先"],
+  ["append", "読みが先"],
+] as const;
+
+function delayRead() {
+  const reading = gate();
+  const byId = vi.mocked(loadProposedProseById);
+  const read = byId.getMockImplementation()!;
+  byId.mockImplementationOnce(async (...args) => {
+    await reading.promise;
+    return read(...args);
+  });
+  return reading;
+}
+
+function expectShownWithoutNotice() {
+  expect(showProvidedText).toHaveBeenCalledExactlyOnceWith(
+    proposal.text,
+    expect.objectContaining({ stagingId: proposal.stagingId }),
+  );
+  expect(toast.info).not.toHaveBeenCalled();
+}
+
+it.each(orders)(
+  "期限前に保存と提案の読みが終われば一度だけ表示し、知らせない（%s、%s）",
+  async (mode, order) => {
+    const { saving } = start(mode, false);
+    const saved = coordinator.runCoordinatedDocumentSave(key(), async () => {
+      await saving.promise;
+      dirty(false);
+    });
+    const reading = delayRead();
+    act(() => state().enqueueArrival(proposal));
+    expect(loadProposedProseById).toHaveBeenCalledOnce();
+    if (order === "保存確認が先") saving.release();
+    else reading.release();
+    await settle();
+    expect(state().pending).toBe(order === "保存確認が先" ? null : proposal);
+    act(() => {
+      vi.advanceTimersByTime(9_999);
+    });
+    expect(showProvidedText).not.toHaveBeenCalled();
+    saving.release();
+    reading.release();
+    await saved;
+    await settle();
+    advanceToDeadline();
+    expect(toast.error).not.toHaveBeenCalled();
+    expectShownWithoutNotice();
+  },
+);
+
+it.each(orders)(
+  "初回の期限後は保存確認と再表示の読みの順によらず一度だけ表示し、知らせない（%s、%s）",
+  async (mode, order) => {
+    const { saving } = await expired(mode);
+    const reading = delayRead();
+    // 未保存の印を下ろして両方の照合を始め、通知側の最新行は保存の応答と一緒に返す。
+    load.mockImplementationOnce(async () => {
+      await saving.promise;
+      return proposal;
+    });
+    await confirm();
+    expect(load).toHaveBeenCalledExactlyOnceWith(proposal.sceneId);
+    expect(loadProposedProseById).toHaveBeenCalledExactlyOnceWith(
+      proposal.stagingId,
+      { projectId: "project", sceneId: proposal.sceneId },
+    );
+    if (order === "保存確認が先") {
+      saving.release();
+      await settle();
+      expect(showProvidedText).not.toHaveBeenCalled();
+      expect(toast.info).not.toHaveBeenCalled();
+      reading.release();
+    } else {
+      reading.release();
+      await settle();
+      expectShownWithoutNotice();
+      saving.release();
+    }
+    await settle();
+    expectShownWithoutNotice();
+    dirty(true);
+    await confirm();
+    expectShownWithoutNotice();
+    expect(save).toHaveBeenCalledOnce();
+    expect(state().pending).toBeNull();
+  },
+);
+
+it("保存確認の読みの間に表示が停止したら、読み終えてから一度だけ知らせる", async () => {
+  await expired();
+  const reading = delayRead();
+  const checking = gate();
+  load.mockImplementationOnce(async () => {
+    await checking.promise;
+    return proposal;
+  });
+  await confirm();
+  expect(load).toHaveBeenCalledOnce();
+  expect(toast.info).not.toHaveBeenCalled();
+  act(() => state().failStreak(proposal.sceneId));
+  expect(state().gate[proposal.sceneId].paused).toBe(true);
+  checking.release();
+  reading.release();
+  await settle();
+  expectConfirmed();
+  expect(showProvidedText).not.toHaveBeenCalled();
+});
+
+it("置換は期限の後に保存を確認できたら一度だけ知らせる", async () => {
+  const { saving } = await expired("replace");
   expect(toast.info).not.toHaveBeenCalled();
   saving.release();
   await confirm();
@@ -230,7 +345,7 @@ it("期限の後に保存を確認できたら一度だけ知らせる", async (
 });
 
 it("未保存の印が下りても保存列が残る間は知らせず、決着の後に一度だけ知らせる", async () => {
-  await expired();
+  await expired("replace");
   const tail = gate();
   const saving = coordinator.runCoordinatedDocumentSave(key(), async () => {
     dirty(false);
@@ -246,7 +361,7 @@ it("未保存の印が下りても保存列が残る間は知らせず、決着�
 });
 
 it("文書の排他の間は知らせず、解除の後に一度だけ知らせる", async () => {
-  await expired();
+  await expired("replace");
   const lease = coordinator.acquireExclusiveDocumentMutationLease(key());
   await confirm();
   expect(toast.info).not.toHaveBeenCalled();
@@ -256,7 +371,7 @@ it("文書の排他の間は知らせず、解除の後に一度だけ知らせ�
 });
 
 it("提案を読み直す間に追加入力があれば、その保存を確認するまで知らせない", async () => {
-  await expired();
+  await expired("replace");
   const reading = gate();
   load.mockClear().mockImplementationOnce(async () => {
     await reading.promise;
@@ -274,7 +389,7 @@ it("提案を読み直す間に追加入力があれば、その保存を確認�
 });
 
 it("別の生成の間は知らせず、終わった後に一度だけ知らせる", async () => {
-  await expired();
+  await expired("replace");
   act(() => useInlineAiStore.setState({ status: "generating" }));
   await confirm();
   expect(toast.info).not.toHaveBeenCalled();
@@ -293,8 +408,7 @@ it.each([
   "作業場の切替",
   "提案の読みの失敗",
 ])("%s なら知らせない", async (reason) => {
-  if (reason === "自動適用が受け持つ") proposal.mode = "append";
-  await expired();
+  await expired(reason === "自動適用が受け持つ" ? "append" : "replace");
   switch (reason) {
     case "反映済み":
     case "破棄済み":
@@ -328,7 +442,7 @@ it.each([
 });
 
 it("場面で「あとで」にした提案は知らせない", async () => {
-  const { defer } = await expired();
+  const { defer } = await expired("replace");
   await defer(proposal.stagingId);
   await confirm();
   expect(toast.info).not.toHaveBeenCalled();
@@ -346,15 +460,19 @@ it("同じ提案を受け直したら知らせず、既存の表示に任せる"
   expect(toast.info).not.toHaveBeenCalled();
 });
 
-it("受け直した後にもう一度期限が切れても、確認の知らせは一度だけ", async () => {
-  await expired();
-  act(() => state().enqueue({ ...proposal }));
-  expire(i18next.t("inlineAi.proposalSavePaused"));
-  expect(state().gate[proposal.sceneId].paused).toBe(true);
-  await confirm();
-  expect(toast.error).toHaveBeenCalledTimes(2);
-  expectConfirmed();
-});
+it.each(["insert", "append", "replace"] as const)(
+  "受け直した後にもう一度期限が切れても、確認の知らせは一度だけ（%s）",
+  async (mode) => {
+    await expired(mode);
+    act(() => state().enqueue({ ...proposal }));
+    expire(i18next.t("inlineAi.proposalSavePaused"));
+    expect(state().gate[proposal.sceneId].paused).toBe(true);
+    await confirm();
+    expect(toast.error).toHaveBeenCalledTimes(2);
+    expectConfirmed();
+    expect(showProvidedText).not.toHaveBeenCalled();
+  },
+);
 
 it("優先の期限が先に切れた時は見張らない", async () => {
   acquireReproposalPriority(
@@ -381,7 +499,7 @@ it.each([
   "読込み後の場面の切替",
   "読込み後のunmount",
 ])("%s で購読を解く", async (exit) => {
-  const hook = start();
+  const hook = start("replace");
   const dirtySubscribe = useEditorSessionStore.subscribe;
   const autoSubscribe = autoSave.subscribeAutoSaveUnsavedState;
   const leaseSubscribe = coordinator.subscribeExclusiveDocumentLease;
@@ -453,7 +571,7 @@ it.each([
   "読込み前の全部の破棄",
   "保存待ちの間の全部の破棄",
 ])("%s の後は知らせない", async (when) => {
-  start();
+  start("replace");
   const waiting = when.startsWith("保存待ち");
   if (!waiting) expire();
   if (!when.startsWith("読込み前")) await settle();
@@ -473,7 +591,7 @@ it.each([
 });
 
 it("「あとで」にした新しい提案が先に出る時は知らせない", async () => {
-  const { defer } = start(false);
+  const { defer } = start("replace", false);
   const newer = { ...proposal, stagingId: `new-${serial}` };
   await defer(newer.stagingId);
   load.mockImplementation(async (_, exclude) =>
@@ -493,7 +611,9 @@ it.each(["保存の成功", "保存の reject", "unmount", "知らせた後"])(
   async (exit) => {
     const register = vi.spyOn(registry, "registerDiscardHandler");
     const unregister = vi.spyOn(registry, "unregisterDiscardHandler");
-    const { saving, unmount } = start();
+    const { saving, unmount } = start(
+      exit === "知らせた後" ? "replace" : "insert",
+    );
     expect(register).toHaveBeenCalledTimes(2);
     const calls = register.mock.calls;
     expect(calls.map(([, , , group]) => group)).toEqual([0, 1]);
@@ -515,7 +635,7 @@ it.each(["保存の成功", "保存の reject", "unmount", "知らせた後"])(
 );
 
 it("置換の提案で editor が無い時は、どちらの文も出さない", async () => {
-  const { rerender } = await expired();
+  const { rerender } = await expired("replace");
   rerender({ scene: proposal.sceneId, current: null });
   load.mockClear();
   await confirm();

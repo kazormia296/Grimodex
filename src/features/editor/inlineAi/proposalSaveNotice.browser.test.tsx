@@ -3,7 +3,11 @@ import { toast } from "sonner";
 import { afterEach, expect, it, vi } from "vitest";
 import { userEvent } from "vitest/browser";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
-import { loadLatestProposedProse } from "@/features/agent-writes/prose";
+import { setAutoApplyUnapplied } from "@/features/agent-writes/autoAcceptGate";
+import {
+  loadLatestProposedProse,
+  loadProposedProseById,
+} from "@/features/agent-writes/prose";
 import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { discardAllAutoSaves } from "@/hooks/useAutoSave";
@@ -22,6 +26,7 @@ import { useInlineAiStore } from "./inlineAiStore";
 vi.mock("@/features/agent-writes/prose", async (original) => ({
   ...(await original<typeof import("@/features/agent-writes/prose")>()),
   loadLatestProposedProse: vi.fn(),
+  loadProposedProseById: vi.fn(),
 }));
 vi.mock("@/features/settings/hooks/useEditorSettings", async (original) => {
   const actual =
@@ -48,12 +53,7 @@ const sceneId = "scene-notice";
 const other = "other-scene";
 const original = "窓が開いていた。";
 const otherText = "日が暮れた。";
-const proposal = {
-  sceneId,
-  stagingId: "proposal-notice",
-  mode: "insert",
-  text: "白い鳥が飛び立った。",
-} as const;
+const stagingId = "proposal-notice";
 const tabs = useTabStore.getState;
 const diff = () => document.querySelector(".tiptap.ProseMirror .diff-add");
 
@@ -173,17 +173,31 @@ afterEach(() => {
   useTabStore.setState(useTabStore.getInitialState());
   setCurrentWorkspaceIdentity(null);
   publishCurrentProjectId(null);
+  setAutoApplyUnapplied(stagingId, false);
   vi.mocked(loadLatestProposedProse).mockReset();
+  vi.mocked(loadProposedProseById).mockReset();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
 it.each([
-  ["場面を開き直す", false],
-  ["別の場面へ移って戻る", true],
+  ["insert", "そのまま表示"],
+  ["append", "そのまま表示"],
+  ["insert", "場面を開き直す"],
+  ["insert", "別の場面へ移って戻る"],
+  ["replace", "場面を開き直す"],
 ] as const)(
-  "保存を確認できた知らせの後に%sと、残った提案の差分が見える",
-  async (_, switchScene) => {
+  "保存確認後、開き直すまで残る提案だけを知らせ、差分を表示する（%s、%s）",
+  async (mode, action) => {
+    const immediate = action === "そのまま表示";
+    const switchScene = action === "別の場面へ移って戻る";
+    const proposal = {
+      sceneId,
+      stagingId,
+      mode,
+      ...(mode === "replace" && { replaceFrom: 1, replaceTo: 3 }),
+      text: "白い鳥が飛び立った。",
+    };
     const read = gate();
     const save = gate();
     const writes = installBridge(save.promise);
@@ -206,6 +220,13 @@ it.each([
       await read.promise;
       return id === sceneId ? proposal : null;
     });
+    vi.mocked(loadProposedProseById).mockImplementation(async (id, scope) =>
+      id === stagingId &&
+      scope.projectId === projectId &&
+      scope.sceneId === sceneId
+        ? proposal
+        : null,
+    );
     tabs().openPinned(sceneId);
     render(<Workspace />);
     try {
@@ -224,6 +245,17 @@ it.each([
           ),
         { timeout: 15_000 },
       );
+      if (!immediate && mode !== "replace") {
+        act(() => useProseStagingStore.getState().enqueue({ ...proposal }));
+        await waitFor(
+          () =>
+            expect(error).toHaveBeenCalledWith(
+              i18next.t("inlineAi.proposalSavePaused"),
+            ),
+          { timeout: 15_000 },
+        );
+        expect(useProseStagingStore.getState().gate[sceneId].paused).toBe(true);
+      }
       expect(info).not.toHaveBeenCalled();
       expect(diff()).toBeNull();
       await act(async () => save.release());
@@ -231,16 +263,18 @@ it.each([
         expect(info).toHaveBeenCalledExactlyOnceWith(
           i18next.t("inlineAi.proposalSaveConfirmed"),
         );
-      await waitFor(confirmed);
-      expect(diff()).toBeNull();
-      if (switchScene) {
-        act(() => tabs().openPinned(other));
-        await editable(otherText);
-        act(() => tabs().setActiveTab(sceneId));
-      } else {
-        act(() => tabs().closeTab(sceneId));
-        expect(document.querySelector(".tiptap.ProseMirror")).toBeNull();
-        act(() => tabs().openPinned(sceneId));
+      if (!immediate) {
+        await waitFor(confirmed);
+        expect(diff()).toBeNull();
+        if (switchScene) {
+          act(() => tabs().openPinned(other));
+          await editable(otherText);
+          act(() => tabs().setActiveTab(sceneId));
+        } else {
+          act(() => tabs().closeTab(sceneId));
+          expect(document.querySelector(".tiptap.ProseMirror")).toBeNull();
+          act(() => tabs().openPinned(sceneId));
+        }
       }
       await waitFor(() => {
         const add = diff();
@@ -252,7 +286,12 @@ it.each([
           useEditorStore.getState().editor?.view.dom.textContent,
         ).toContain("x");
       });
-      confirmed();
+      expect(loadProposedProseById).toHaveBeenCalledExactlyOnceWith(stagingId, {
+        projectId,
+        sceneId,
+      });
+      if (immediate) expect(info).not.toHaveBeenCalled();
+      else confirmed();
       expect(writes).toEqual([sceneId]);
     } finally {
       read.release();

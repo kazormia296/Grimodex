@@ -4204,13 +4204,22 @@ describe("本文提案の保存待ちの後", () => {
   }
 
   it.each(["insert", "append"] as const)(
-    "初回の期限後に保存を確認できたら、開き直さずに同じ提案を表示する（%s）",
+    "初回の期限後に保存を確認できたら、知らせを出さずに同じ提案を表示する（%s）",
     async (proposalMode) => {
       mode = proposalMode;
       await expire();
       await confirmSave(edited, PROPOSAL);
       expect(useInlineAiStore.getState().stagingId).toBe(STAGING);
       expect(bodyHasProposal()).toBe(false);
+      expect(notices()).toEqual([]);
+      await act(async () =>
+        fireEvent.click(screen.getByRole("button", { name: "あとで" })),
+      );
+      expect(diff()).toBeNull();
+      await reopen();
+      expect(diff()).toBe(PROPOSAL);
+      expect(editorBody()?.textContent).toContain("追記");
+      expect(notices()).toEqual([]);
     },
   );
 
@@ -4289,7 +4298,7 @@ describe("本文提案の保存待ちの後", () => {
     expect(diff()).toBeNull();
   }
 
-  it.each(["insert", "replace"] as const)(
+  it.each(["insert", "append", "replace"] as const)(
     "保存を確認できたら一度だけ知らせ、開き直すと提案を表示する（%s）",
     async (proposalMode) => {
       mode = proposalMode;
