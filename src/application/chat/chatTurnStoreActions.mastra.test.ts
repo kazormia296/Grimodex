@@ -1140,6 +1140,81 @@ describe("Mastra の道具だけの返答の保存", () => {
       return saving.release;
     }
 
+    it("busy から従来経路に移った回の実行中は別の会話を開始せず、終了後は送信できる", async () => {
+      const writing = gate();
+      const run = vi.mocked(legacy.runAgentLoop).getMockImplementation()!;
+      vi.mocked(legacy.runAgentLoop).mockImplementationOnce(async (options) => {
+        await writing.promise;
+        return run(options);
+      });
+      mastraMocks.start.mockResolvedValueOnce({
+        kind: "refused",
+        reason: "busy",
+      });
+      const sending = chat().sendMessage("質問 A");
+      try {
+        await vi.waitFor(() =>
+          expect(legacy.runAgentLoop).toHaveBeenCalledOnce(),
+        );
+        await chat().selectSession(other.id);
+        useChatStore.setState({
+          sessionAgentToolsSnapshot: AGENT_TOOLS.filter(
+            ({ name }) => name === tool.name,
+          ),
+        });
+        await chat().sendMessage("質問 B");
+        expect(mastraMocks.start).toHaveBeenCalledOnce();
+        expect(legacy.runAgentLoop).toHaveBeenCalledOnce();
+        expect(chat().messages).toEqual([prior]);
+      } finally {
+        writing.release();
+        await sending;
+      }
+      await chat().sendMessage("質問 B");
+      expect(mastraMocks.start).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(["busy", "対象外"])(
+      "Mastra 実行中は別の会話の %s から従来経路を開始しない",
+      async (reason) => {
+        const finish = holdReply();
+        const sending = chat().sendMessage("質問 A");
+        try {
+          await vi.waitFor(() =>
+            expect(mastraMocks.start).toHaveBeenCalledOnce(),
+          );
+          await chat().selectSession(other.id);
+          useChatStore.setState({
+            sessionAgentToolsSnapshot: AGENT_TOOLS.filter(
+              ({ name }) => name === tool.name,
+            ),
+          });
+          if (reason === "busy")
+            mastraMocks.start.mockResolvedValueOnce({
+              kind: "refused",
+              reason: "busy",
+            });
+          else
+            useAiSettingsStore.setState({
+              settings: {
+                ...DEFAULT_AI_SETTINGS,
+                provider: "openai-compatible",
+                model: session.model,
+              },
+            });
+          await chat().sendMessage("質問 B");
+          expect(mastraMocks.start).toHaveBeenCalledTimes(
+            reason === "busy" ? 2 : 1,
+          );
+          expect(legacy.runAgentLoop).not.toHaveBeenCalled();
+          expect(chat().isStreaming).toBe(false);
+        } finally {
+          finish();
+          await sending;
+        }
+      },
+    );
+
     it("手動で上限に達したら再送も旧経路への移行もせずに失敗する", async () => {
       mastraMocks.start.mockResolvedValueOnce({
         kind: "refused",

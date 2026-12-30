@@ -325,6 +325,7 @@ export class MastraAgentUiRefused extends MastraAgentLoopStopped {}
 export interface MastraTurnSender extends MastraAgentTurnSender {
   on(event: "destroyed", listener: () => void): unknown;
   on(event: "render-process-gone", listener: () => void): unknown;
+  on(event: "did-navigate", listener: () => void): unknown;
   on(
     event: "did-start-navigation",
     listener: (details?: {
@@ -793,6 +794,15 @@ export function createMastraTurnOwner(
   /** Turns with a Native read that has not settled (attached or not). */
   const readTurns = new Set<Turn>();
   const questionsByRequest = new Map<string, PendingQuestion>();
+  // 回の終了後も残るのは、委譲の完了を照合する情報だけ。
+  const delegatedWrites = new Map<
+    string,
+    Pick<
+      PendingQuestion,
+      "senderId" | "windowId" | "toolName" | "toolCallId"
+    > & { finish: () => void }
+  >();
+  type HoldWrite = (done: Promise<void>) => void;
   type OpenInteraction = <T>(show: () => Promise<T>) => Promise<T>;
   type Interaction = {
     turn: Turn;
@@ -1057,7 +1067,7 @@ export function createMastraTurnOwner(
 
   async function runProjectWrite<T>(
     turn: Turn,
-    write: () => Promise<T>,
+    write: (hold: HoldWrite) => Promise<T>,
   ): Promise<T> {
     const key = JSON.stringify([turn.identity.workspaceId, turn.projectId]);
     const previous = projectWriteTails.get(key);
@@ -1067,16 +1077,24 @@ export function createMastraTurnOwner(
       release = resolve;
     });
     projectWriteTails.set(key, tail);
+    let receipt: Promise<void> | undefined;
+    const finish = () => {
+      if (projectWriteTails.get(key) === tail) projectWriteTails.delete(key);
+      release();
+    };
     try {
       if (previous) {
         await previous;
         if (turn.finished) throw new Error("MASTRA_AGENT_TURN_NOT_ACTIVE");
         assertActionLive(turn);
       }
-      return await write();
+      return await write((done) => {
+        receipt = done;
+      });
     } finally {
-      if (projectWriteTails.get(key) === tail) projectWriteTails.delete(key);
-      release();
+      // 委譲後の停止・期限切れは呼び手だけに返す。後続は実行の終了を待つ。
+      if (receipt) void receipt.then(finish);
+      else finish();
     }
   }
 
@@ -1933,6 +1951,7 @@ export function createMastraTurnOwner(
     toolName: MastraAgentTurnQuestionToolName,
     args: Readonly<Record<string, unknown>>,
     authorization?: AgentWireCapabilityGrant,
+    hold?: HoldWrite,
   ) {
     const timeoutMs =
       toolName === "ask_user"
@@ -1961,18 +1980,55 @@ export function createMastraTurnOwner(
         turn,
         { ...parsed.value, deadlineAt: Date.now() + timeoutMs },
         timeoutMs,
+        hold,
       );
+  }
+
+  function trackDelegatedWrite({
+    turn: { sender, win },
+    requestId,
+    senderId,
+    windowId,
+    toolName,
+    toolCallId,
+  }: PendingQuestion) {
+    return new Promise<void>((resolve) => {
+      const finish = () => {
+        delegatedWrites.delete(requestId);
+        sender.removeListener("destroyed", finish);
+        sender.removeListener("render-process-gone", finish);
+        sender.removeListener("did-navigate", finish);
+        win.removeListener("closed", finish);
+        resolve();
+      };
+      delegatedWrites.set(requestId, {
+        senderId,
+        windowId,
+        toolName,
+        toolCallId,
+        finish,
+      });
+      sender.on("destroyed", finish);
+      sender.on("render-process-gone", finish);
+      // 移動開始だけでは元の画面が残る場合がある。
+      sender.on("did-navigate", finish);
+      win.on("closed", finish);
+    });
   }
 
   function deliverQuestion(
     turn: Turn,
     payload: MastraAgentTurnQuestionPayload,
     timeoutMs: number,
+    hold?: HoldWrite,
   ): Promise<MastraAgentTurnUiToolResult> {
     // 同じ窓の別の質問を待つ間にも表示は変わる。
     if (!turn.sessionVisible && isUiOperationTool(payload.toolName))
       throw new Error(`Tool not available this turn: ${payload.toolName}`);
-    if (questionsByRequest.has(payload.requestId)) {
+    if (
+      questionsByRequest.has(payload.requestId) ||
+      delegatedWrites.has(payload.requestId)
+    ) {
       throw new Error("MASTRA_AGENT_TURN_QUESTION_ID_COLLISION");
     }
     const { toolCallId, toolName, deadlineAt, authorization } = payload;
@@ -1997,6 +2053,7 @@ export function createMastraTurnOwner(
       },
     );
     questionsByRequest.set(pending.requestId, pending);
+    if (hold) hold(trackDelegatedWrite(pending));
 
     let sent = false;
     try {
@@ -2005,6 +2062,7 @@ export function createMastraTurnOwner(
     } catch {
       // A synchronous transport error closes the registered question below.
     }
+    if (!sent) delegatedWrites.get(pending.requestId)?.finish();
     if (!sent && removeQuestion(pending)) {
       pending.reject(new Error("MASTRA_AGENT_TURN_QUESTION_DELIVERY_FAILED"));
     }
@@ -2016,20 +2074,25 @@ export function createMastraTurnOwner(
     request: MastraAgentTurnAnswerRequest,
   ): Promise<MastraAgentTurnAnswerResult> {
     const pending = questionsByRequest.get(request.requestId);
+    const delegated = delegatedWrites.get(request.requestId);
+    const target = pending ?? delegated;
     if (
-      !pending ||
-      pending.senderId !== context.sender.id ||
-      pending.windowId !== context.win?.id
+      !target ||
+      target.senderId !== context.sender.id ||
+      target.windowId !== context.win?.id
     ) {
       return { status: "refused", reason: "no-pending" };
     }
     if (
       "result" in request &&
-      (request.result.toolCallId !== pending.toolCallId ||
-        request.result.name !== pending.toolName)
+      (request.result.toolCallId !== target.toolCallId ||
+        request.result.name !== target.toolName)
     ) {
       return { status: "refused", reason: "invalid" };
     }
+    // 実行終了の通知と回答の採用は別。遅れた回答は回に戻さない。
+    delegated?.finish();
+    if (!pending) return { status: "refused", reason: "no-pending" };
     if (Date.now() >= pending.deadlineAt) {
       expireQuestion(pending);
       return { status: "refused", reason: "no-pending" };
@@ -2761,7 +2824,7 @@ export function createMastraTurnOwner(
           : writeCapabilities.get(key);
         writeCapabilities.delete(key);
 
-        const dispatchWrite = async () => {
+        const dispatchWrite = async (hold?: HoldWrite) => {
           if (needsApproval) {
             assertLive(turn);
             if (!grant || !exchange?.stillApproved())
@@ -2820,6 +2883,7 @@ export function createMastraTurnOwner(
               name,
               normalized,
               grant,
+              hold,
             );
             // D9a・D50・D51：結び付けは注入された時だけ行う（注入しない既定では行わない）。
             // D66: the link is written only while the plan tools are open.

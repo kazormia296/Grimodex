@@ -300,7 +300,11 @@ export function createChatTurnStoreActions(
           turnRoute?.transport ??
           (turnRoute?.provider === "cli" ? "cli-exec" : "http"),
       });
-      if (!turnCoordinator.claim(sendControl)) return;
+      const mastraChat =
+        !useAgentPath &&
+        shouldUseMastraChatStream(agentModeForThisSend, sendControl.transport);
+      const claim = useAgentPath || mastraChat ? "claim" : "claimExclusive";
+      if (!turnCoordinator[claim](sendControl)) return;
       // 回の文脈と保存にはこの view、画面の操作と移動の検出には ports.get を使う。
       const view = createTurnView(ports, sendControl);
       const { get, set } = view;
@@ -318,8 +322,7 @@ export function createChatTurnStoreActions(
       );
       const isCurrentTurn = (): boolean =>
         turnCoordinator.isCurrent(sendControl);
-      // A stale async result can retain one project ID after another source
-      // has switched; compare all injected project projections each time.
+      // 非同期処理後の切替を検出するため、作品 ID は全取得元で毎回照合する。
       const capturedProjectIsCurrent = (): boolean =>
         isCapturedProjectCurrent(turnProjectId, ports);
       const capturedWorkspaceIsCurrent = (): boolean =>
@@ -419,10 +422,7 @@ export function createChatTurnStoreActions(
         return true;
       };
       const failBeforeTransport = (error: unknown): void => {
-        if (shouldAbortTurn()) {
-          cancelBeforeTransport();
-          return;
-        }
+        if (cancelBeforeTransport()) return;
         sendControl.aborted = true;
         removeOwnedTurnMessages();
         set({ isStreaming: false, error: turnErrorText(error) });
@@ -431,7 +431,7 @@ export function createChatTurnStoreActions(
       };
       const preserveFailedCaptureCancellation = (error: unknown): void =>
         captureTurn.preserveFailedCancellation(error, removeOwnedTurnMessages);
-      // Guard concurrent sends before tokenizer initialization yields control.
+      // tokenizer 初期化で制御を渡す前に、枠と送信条件を確定する。
       set({
         messages: withTurnRows(visiblePrevMessages, userMsg, assistantMsg),
         streamingDraft: useAgentPath
@@ -440,7 +440,6 @@ export function createChatTurnStoreActions(
         isStreaming: true,
         error: null,
       });
-      // Route + every mutable context input are fixed before this first await.
       try {
         await ensureTokenizer();
       } catch (error) {
@@ -554,9 +553,6 @@ export function createChatTurnStoreActions(
         }
       }
       if (cancelBeforeTransport()) return;
-      const mastraChat =
-        !useAgentPath &&
-        shouldUseMastraChatStream(agentModeForThisSend, sendControl.transport);
       if (mastraChat) {
         const { attachments } = parseMetadataRecord(userMsg.metadata);
         if (reusesUserRow || (Array.isArray(attachments) && attachments.length))
@@ -632,6 +628,14 @@ export function createChatTurnStoreActions(
         if (!shouldAbortTurn()) notifyRefusal();
         return failBeforeTransport(fallbackRefusal);
       }
+      // 対象外と Main の拒否のどちらも、従来経路は単独の回だけで実行する。
+      const enterLegacy = () => {
+        if (turnCoordinator.claimExclusive(sendControl)) return true;
+        turnCoordinator.abort(sendControl);
+        cancelBeforeTransport();
+        return false;
+      };
+      if (useAgentPath && !mastraAttempted && !enterLegacy()) return;
       mastraTurnAdmitted = mastraAttempted;
       const agentRun = createTurnAgentRun({
         agentPath: useAgentPath && !publicWebSearchPath,
@@ -864,9 +868,7 @@ export function createChatTurnStoreActions(
           // thinking パラメータ / usage 記録を全て実モデルから導出する。これにより
           // send_agent_message に渡す override（resolveModelForPath / 一時モデル）と
           // thinking 等が一致する（未設定なら既定モデル = byte-identical）。
-          // agent ロールの横断割り当て（別プロバイダ/別エンドポイント）。chat_agent_main /
-          // agent_research_subagent は同一 "agent" ロールなので、ここで解決した
-          // provider/endpoint/variant をサブエージェント送信にも流用する。
+          // 同じ agent ロールのサブエージェントにも、この provider/endpoint/variant を使う。
           const agentRole = resolveRolePathConfig(
             "chat_agent_main",
             undefined,
@@ -891,10 +893,7 @@ export function createChatTurnStoreActions(
             ? snapshotInputTokenRoute(turnRoute)
             : null;
           const tokenEstimatorFamily = getTokenEstimatorFamily();
-          // The prepared context is the immutable payload for this turn. The
-          // live store publication may be suppressed when authority changes
-          // while preparation is awaiting I/O, so telemetry must never read
-          // the mutable UI projection here.
+          // 準備中の権限変更で画面への反映が止まる場合も、計測にはこの回の送信内容を使う。
           const agentContextPlanDigest = prepared?.contextPlan?.digest ?? null;
           const agentApiVariant = turnRoute
             ? turnRoute.apiVariant
@@ -1070,6 +1069,7 @@ export function createChatTurnStoreActions(
               agentLoopResult = mastraResult.result;
             } else {
               if (fallbackRefusal) throw fallbackRefusal;
+              if (mastraAttempted && !enterLegacy()) return;
               mastraTurnAdmitted = false;
               const runWithUiLimit = withUiOperationLimit(guardedExecuteTool);
               agentLoopResult = await runAgentLoop({

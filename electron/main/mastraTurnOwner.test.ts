@@ -10254,6 +10254,114 @@ describe("MP-5 main-owned question holds", () => {
     expect(h.owner.slotsInUse()).toBe(0);
   });
 
+  const proposal = {
+    type: "tool_use" as const,
+    id: "proposal",
+    name: "propose_scene_body" as const,
+    input: { sceneId: "scene-1", text: "dummy", mode: "append" },
+  };
+
+  it("委譲を送信できなければ窓の消失を待たず同じ作品の次の書込みを通す", async () => {
+    const { name, responses, writer } = foreshadowWriteSequence(["next"]);
+    const write = vi.fn(writer);
+    const h = foreshadowWriteHarness(
+      [{ blocks: [proposal], stopReason: "tool_use" }, ...responses],
+      write,
+      { sendQuestion: () => false },
+    );
+    const { context, win } = h.newContext();
+    completed(
+      await h.owner.start(
+        context,
+        startRequest(TURN_A, { tools: [proposal.name, name] }),
+      ),
+    );
+    expect(write).toHaveBeenCalledOnce();
+    expect(win.listenerCount("closed")).toBe(0);
+  });
+
+  it.each([
+    ["停止", "完了"],
+    ["期限切れ", "完了"],
+    ["停止", "未実行の通知"],
+    ["停止", "画面の交替"],
+    ["停止", "窓の消失"],
+    ["期限切れ", "窓の消失"],
+  ])(
+    "委譲後の%sで呼び手だけ戻り、%sまで同じ作品の書込みを待つ",
+    async (end, receipt) => {
+      vi.useFakeTimers();
+      const { name, responses, writer } = foreshadowWriteSequence(["next"]);
+      const write = vi.fn(writer);
+      const executing = vi.fn();
+      const turns: AgentWireResponse[] = [
+        { blocks: [proposal], stopReason: "tool_use" },
+      ];
+      const h = foreshadowWriteHarness(turns, write, {
+        runTurn: (input) => driveCoreReadOwnerLoop(input, false, executing),
+      });
+      const { context, win, sender } = h.newContext();
+      const first = h.owner.start(
+        context,
+        startRequest(TURN_A, { tools: [proposal.name] }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      const question =
+        questionDeliveries[0]![2] as MastraAgentTurnQuestionPayload;
+      if (end === "停止") h.owner.cancel(context, { turnId: TURN_A });
+      else
+        await vi.advanceTimersByTimeAsync(MASTRA_AGENT_TURN_UI_TOOL_TIMEOUT_MS);
+      completed(await first);
+      const next = h.newContext();
+      const answer = {
+        requestId: question.requestId,
+        result: {
+          toolCallId: proposal.id,
+          name: proposal.name,
+          content: null,
+          summary: "done",
+          tokensUsed: 1,
+        },
+      };
+      await h.owner.answer(next.context, answer);
+      await h.owner.answer(context, {
+        ...answer,
+        result: { ...answer.result, toolCallId: "other" },
+      });
+      sender.emit("did-start-navigation", { isMainFrame: true });
+      turns[h.sends.length] = responses[0]!;
+      const second = h.owner.start(
+        next.context,
+        startRequest(uuid(), { tools: [name] }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(executing).toHaveBeenCalledTimes(2);
+      expect(write).not.toHaveBeenCalled();
+      if (receipt === "完了" || receipt === "未実行の通知") {
+        const response =
+          receipt === "完了"
+            ? answer
+            : {
+                requestId: question.requestId,
+                refusal: "authority-revoked" as const,
+              };
+        expect(await h.owner.answer(context, response)).toEqual({
+          status: "refused",
+          reason: "no-pending",
+        });
+      } else if (receipt === "画面の交替") {
+        sender.emit("did-navigate");
+      } else {
+        win.destroyed = true;
+        win.emit("closed");
+      }
+      completed(await second);
+      expect(write).toHaveBeenCalledOnce();
+      expect(win.listenerCount("closed")).toBe(0);
+      expect(sender.listenerCount("destroyed")).toBe(0);
+    },
+  );
+
   async function queueProjectWrites() {
     vi.useFakeTimers();
     const { name, responses, records, writer } = foreshadowWriteSequence([

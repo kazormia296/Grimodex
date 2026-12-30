@@ -149,6 +149,19 @@ export type KeyedTurnCoordinator = Pick<
   ) => ReturnType<TurnCoordinator[K]>;
 };
 
+// この窓の Mastra の回が先に終了しても、委譲先の書込み中は従来経路を開かない。
+let delegatedWrites = 0;
+export async function runDelegatedWrite<T>(
+  write: () => Promise<T>,
+): Promise<T> {
+  delegatedWrites++;
+  try {
+    return await write();
+  } finally {
+    delegatedWrites--;
+  }
+}
+
 export function createKeyedTurnCoordinator(): KeyedTurnCoordinator {
   const slots = new Map<string | null, TurnControl>();
   let exclusive: TurnControl | null = null;
@@ -164,7 +177,12 @@ export function createKeyedTurnCoordinator(): KeyedTurnCoordinator {
   return {
     claim,
     claimExclusive(id, control) {
-      if (slots.size || !claim(id, control)) return false;
+      // fallback は既に取った会話枠を手放さず、ほかの回がなければ排他にする。
+      if (delegatedWrites || control.aborted || isTerminal(control.phase))
+        return false;
+      if (slots.size && (slots.size !== 1 || !isCurrent(id, control)))
+        return false;
+      if (!claim(id, control)) return false;
       exclusive = control;
       return true;
     },

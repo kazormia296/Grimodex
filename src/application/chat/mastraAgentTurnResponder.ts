@@ -6,6 +6,7 @@ import type {
 import { isUiOperationTool } from "../../../electron/shared/mastraUiToolDefinitions";
 import { PAGE_ERRORS } from "../../../electron/shared/chatPage";
 import type { createAskUserToolHandler } from "./chatAgentToolHandlers";
+import { runDelegatedWrite } from "../../features/chat/turn/turnCoordinator";
 import {
   answerMastraAgentTurnQuestion,
   listenMastraAgentTurnQuestion,
@@ -281,7 +282,13 @@ export async function registerMastraAgentTurnResponder(
       ) {
         const { executeTool } =
           await import("@/features/chat/agent/toolExecutors");
-        if (!active) return;
+        if (!active) {
+          await answerMastraAgentTurnQuestion({
+            requestId: question.requestId,
+            refusal: "authority-revoked",
+          }).catch(() => undefined);
+          return;
+        }
         try {
           assertTurnAuthority();
         } catch {
@@ -291,11 +298,13 @@ export async function registerMastraAgentTurnResponder(
           }).catch(() => undefined);
           return;
         }
-        const executed = await executeTool(
-          question.toolName,
-          question.toolCallId,
-          { ...question.args },
-          question.authorization,
+        const executed = await runDelegatedWrite(() =>
+          executeTool(
+            question.toolName,
+            question.toolCallId,
+            { ...question.args },
+            question.authorization,
+          ),
         );
         result = {
           toolCallId: question.toolCallId,
@@ -321,7 +330,8 @@ export async function registerMastraAgentTurnResponder(
     } finally {
       activeQuestions.delete(question.toolCallId);
     }
-    if (!active) return;
+    // 解除済みでも、委譲の終了は Main の作品列に知らせる。
+    if (!active && !question.authorization) return;
     await answerMastraAgentTurnQuestion({
       requestId: question.requestId,
       result,

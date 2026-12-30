@@ -43,6 +43,11 @@ vi.mock("@/features/chat/agent/askUser", () => ({
 
 import type { MastraAgentTurnQuestionPayload } from "@/../electron/shared/mastraAgentTurnWire";
 import { useLayoutStore } from "@/features/layout/layoutStore";
+import {
+  createTurnControl,
+  createTurnCoordinator,
+  createTurnRequest,
+} from "@/features/chat/turn/turnCoordinator";
 import { registerMastraAgentTurnResponder } from "./mastraAgentTurnResponder";
 import { createChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
 
@@ -315,6 +320,78 @@ describe("registerMastraAgentTurnResponder", () => {
     expect(response.help.getUiStateTool).not.toHaveBeenCalled();
     unregister();
   });
+
+  it.each(["読込中", "実行中"])(
+    "委譲の%sに解除しても未実行か完了を返し、実行中だけ従来経路を止める",
+    async (phase) => {
+      const coordinator = createTurnCoordinator();
+      const control = createTurnControl({
+        request: createTurnRequest({
+          requestId: "next",
+          workspace: null,
+          projectId: "p",
+          sceneId: null,
+          sessionId: "other",
+          scope: "project",
+          scopeAnchorId: null,
+          routeAuthorityKey: null,
+        }),
+        userMessageId: "user",
+        assistantMessageId: "assistant",
+        surface: "agent",
+        transport: "http",
+      });
+      let finish!: () => void;
+      const writing = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      response.toolExecutors.executeTool.mockImplementation(async () => {
+        await writing;
+        return { content: null, summary: "done", tokensUsed: 1 };
+      });
+      const unregister = await registerMastraAgentTurnResponder(
+        "turn-1",
+        () => {},
+        {} as never,
+      );
+      receive({
+        turnId: "turn-1",
+        requestId: "req-1",
+        toolCallId: "call",
+        toolName: "propose_scene_body",
+        args: {},
+        authorization: {
+          capability: "cap",
+          executionId: "execution",
+          chatMessageId: "message",
+          mainOwnedProvenanceId: "provenance",
+        },
+        deadlineAt: Date.now() + 10_000,
+      });
+      if (phase === "実行中")
+        await vi.waitFor(() =>
+          expect(response.toolExecutors.executeTool).toHaveBeenCalledOnce(),
+        );
+      unregister();
+      try {
+        if (phase === "実行中")
+          expect(coordinator.claimExclusive(control)).toBe(false);
+      } finally {
+        finish();
+      }
+      await vi.waitFor(() => expect(response.answer).toHaveBeenCalledOnce());
+      expect(response.answer).toHaveBeenCalledWith({
+        requestId: "req-1",
+        ...(phase === "読込中"
+          ? { refusal: "authority-revoked" }
+          : { result: expect.objectContaining({ toolCallId: "call" }) }),
+      });
+      expect(response.toolExecutors.executeTool).toHaveBeenCalledTimes(
+        phase === "実行中" ? 1 : 0,
+      );
+      expect(coordinator.claimExclusive(control)).toBe(true);
+    },
+  );
 
   it("runs a Main-authorized tree tool through the existing renderer writer and returns its undo id", async () => {
     const authorization = {
