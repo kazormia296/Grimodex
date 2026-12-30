@@ -3776,6 +3776,50 @@ fn tree_node_scope_placement_changed(before: &Value, after: &Value) -> bool {
         .any(|field| before.get(field) != after.get(field))
 }
 
+pub(crate) fn restore_scene_reference_in_tx(
+    conn: &rusqlite::Connection,
+    project: &str,
+    scene: &str,
+    entry: &str,
+    pov: bool,
+    events: &mut Vec<NarrativeChangeEventInput>,
+) -> anyhow::Result<usize> {
+    let field = if pov { "povCharacterId" } else { "locationId" };
+    let before = select_tree_node(conn, project, scene)?;
+    if before["nodeType"] != "scene" || !before[field].is_null() {
+        return Ok(0);
+    }
+    let payload = TreeNodePatchPayload {
+        project_id: project.into(),
+        request_id: uuid::Uuid::new_v4().to_string(),
+        session_id: "trash.restore".into(),
+        event_uid: uuid::Uuid::new_v4().to_string(),
+        node_id: scene.into(),
+        patch: [(field.into(), json!(entry))].into_iter().collect(),
+        base_version: tree_version(Some(&before)),
+        bump_version: false,
+        updated_at: chrono::Utc::now().to_rfc3339(),
+        change_event: None,
+        timelapse_doc_step_coverage: None,
+        origin: NarrativeChangeOrigin::Restore,
+        original_transaction_id: None,
+        undo_journal_id: None,
+        source_domain: None,
+        op_type: None,
+        canonical_payload: None,
+    };
+    prepare_tree_node_patch(&payload, None)?;
+    tree_node_patch_in_tx(
+        conn,
+        &payload,
+        before,
+        None,
+        TreePatchMode::Request,
+        Some(events),
+    )?;
+    Ok(1)
+}
+
 /// True when a Scene's value for any field that decides its Scope differs
 /// between two snapshots: where it sits in the Reading order (`parentId`,
 /// `sortOrder`, `storyTimeOrder`), whether it is archived (`archivedAt`) and its
@@ -5416,7 +5460,7 @@ fn apply_tree_node_patch_in_tx(
     } else {
         mode
     };
-    let response = tree_node_patch_in_tx(tx, &first, before, renderer_context, row_mode)?;
+    let response = tree_node_patch_in_tx(tx, &first, before, renderer_context, row_mode, None)?;
     if row_mode == TreePatchMode::MountUnbind {
         move_file_stickies_in_tx(tx, &payload.project_id, &payload.node_id)?;
     }
@@ -5429,7 +5473,7 @@ fn apply_tree_node_patch_in_tx(
             member.node_id = id;
             member.request_id = uuid::Uuid::new_v4().to_string();
             member.event_uid = uuid::Uuid::new_v4().to_string();
-            tree_node_patch_in_tx(tx, &member, before, renderer_context, row_mode)?;
+            tree_node_patch_in_tx(tx, &member, before, renderer_context, row_mode, None)?;
             move_file_stickies_in_tx(tx, &member.project_id, &member.node_id)?;
         }
         remove_mount_setting_in_tx(tx, &payload.project_id, &root_id)?;
@@ -5473,13 +5517,14 @@ fn record_scene_field_change(
 }
 
 /// 検査を済ませた 1 行を書き、履歴と通知を残す。
-/// `OrderMaintenance` は書いた行を、ほかは書込みの応答を返す。
+/// 表示順の整備とゴミ箱の参照復元は書いた行を、ほかは書込みの応答を返す。
 fn tree_node_patch_in_tx(
     tx: &rusqlite::Connection,
     payload: &TreeNodePatchPayload,
     before: Value,
     renderer_context: Option<&RendererCanonicalWriteContext>,
     mode: TreePatchMode,
+    trash_events: Option<&mut Vec<NarrativeChangeEventInput>>,
 ) -> anyhow::Result<Value> {
     let is_restore = payload.origin == NarrativeChangeOrigin::Restore;
     let source_domain = if is_restore {
@@ -5694,6 +5739,15 @@ fn tree_node_patch_in_tx(
         // alone (X1-2).
         if scene_scope_fields_changed(&before, &row) {
             if let Some(updated_at) = row.get("updatedAt").and_then(Value::as_str) {
+                if trash_events.is_some() {
+                    crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
+                        tx,
+                        &payload.project_id,
+                        &payload.node_id,
+                        updated_at,
+                        crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
+                    )?;
+                }
                 scene_scope_refresh_event = Some(
                     crate::narrative_extraction::refresh_scene_scope_source_token_in_tx(
                         tx,
@@ -5720,9 +5774,14 @@ fn tree_node_patch_in_tx(
                     .as_ref()
                     .map(|event| event.session_id.as_str())
                     .unwrap_or("tree-node-writer"),
-                mode != TreePatchMode::OrderMaintenance,
+                mode != TreePatchMode::OrderMaintenance && trash_events.is_none(),
             )?;
         }
+    }
+    // 参照の変更は復元元が trash.restore にまとめる。別の編集履歴は作らない。
+    if let Some(events) = trash_events {
+        events.extend(scene_scope_refresh_event);
+        return Ok(row);
     }
     let mut changed_paths = patch
         .keys()

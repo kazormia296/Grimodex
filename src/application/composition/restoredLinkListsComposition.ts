@@ -5,6 +5,8 @@ import { useChatStore } from "@/features/chat/chatStore";
 import { useChronicleStore } from "@/features/chronicle/chronicleStore";
 import { useSceneCodexPinsStore } from "@/features/codex/sceneCodexPinsStore";
 import { reloadForeshadowsAfterCommit } from "@/features/foreshadow/foreshadowStore";
+import { useLabelStore } from "@/features/labels/labelStore";
+import { usePlotThreadStore } from "@/features/plot-threads/plotThreadStore";
 import type { RestoredLinkListsReloader } from "@/features/trash-bin/restoreLinks";
 import { useTreeStore } from "@/features/tree/treeStore";
 
@@ -39,6 +41,8 @@ export const reloadRestoredLinkLists: RestoredLinkListsReloader = async (
         })
       : chatHistory.loadSessions(projectId),
     reloadForeshadowsAfterCommit(projectId, isCurrent),
+    useLabelStore.getState().load(projectId),
+    usePlotThreadStore.getState().load(projectId),
     useSceneCodexPinsStore.getState().loadAllForProject(projectId),
     useTreeStore.getState().loadPinnedCodexIds(),
   ]);

@@ -761,7 +761,6 @@ export const LINK_KINDS = [
   "reveal",
   "authorReveal",
   "unknown",
-  // 控えない紐づけは、件数だけを返す。
   "label",
   "setups",
   "payoffScene",
@@ -790,6 +789,9 @@ export const LINK_REASONS = [
   "withheld",
   "notRestored",
   "notSaved",
+  "pending",
+  "limit",
+  "expired",
 ] as const;
 
 export interface SkippedLink {

@@ -1,7 +1,7 @@
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
-use super::{project_row_exists, restore_sticky_list_in_tx};
+use super::restore_sticky_list_in_tx;
 use crate::editor_stickies;
 use crate::narrative_extraction::{
     change_feed::{narrative_object_key, narrative_snapshot_digest, NarrativeChangeEventInput},
@@ -67,6 +67,22 @@ pub(super) fn entry_context_mode<'a>(
     }
 }
 
+pub(super) fn restore_anchor(
+    conn: &Connection,
+    phase: &str,
+    scene: &str,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE codex_entry_phases SET anchor_node_id=?1 WHERE id=?2 AND anchor_node_id IS NULL",
+        [scene, phase],
+    )
+}
+
+pub(super) fn scene_exists(conn: &Connection, project: &str, id: &str) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM tree_nodes WHERE project_id=?1 AND id=?2 AND node_type='scene')",
+        [project,id], |r| r.get(0))
+}
+
 pub(super) fn restore_in_tx(
     conn: &Connection,
     project_id: &str,
@@ -90,7 +106,7 @@ pub(super) fn restore_in_tx(
         let anchor = match phase.get("anchorNodeId") {
             None | Some(Value::Null) => None,
             Some(Value::String(id))
-                if project_row_exists(conn, "tree_nodes", "id", id, project_id)? =>
+                if scene_exists(conn, project_id, id)? =>
             {
                 Some(id.as_str())
             }
@@ -130,6 +146,10 @@ pub(super) fn restore_in_tx(
                 phase.get("updatedAt").and_then(Value::as_str),
             ],
         )?;
+        if let Some(original) = phase.get("id").and_then(Value::as_str) {
+            conn.execute("INSERT INTO trash_restored_ids(project_id,kind,original_id,new_id,created_at)
+                VALUES (?1,'codex-phase',?2,?3,?4)", params![project_id,original,id,chrono::Utc::now().to_rfc3339()])?;
+        }
         if let Some(details) = phase.get("detailOverrides") {
             restore_values_in_tx(conn, project_id, &id, details, broken_links)?;
         }

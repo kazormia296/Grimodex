@@ -303,6 +303,7 @@ fn insert_setup_snapshot(
     conn: &Connection,
     setup: &ForeshadowSetupSnapshot,
     timestamp: i64,
+    updated_at: i64,
 ) -> anyhow::Result<()> {
     conn.execute(
         "INSERT INTO foreshadow_setups
@@ -310,7 +311,7 @@ fn insert_setup_snapshot(
              ai_strength, ai_reasoning, attribution, ai_rationale, last_evaluated_at,
              is_orphan, evidence_anchor_id, semantic_key, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                 ?14, ?15, ?16, ?17, ?17)",
+                 ?14, ?15, ?16, ?17, ?18)",
         params![
             setup.id,
             setup.foreshadow_id,
@@ -329,6 +330,7 @@ fn insert_setup_snapshot(
             setup.evidence_anchor_id,
             setup.semantic_key,
             timestamp,
+            updated_at,
         ],
     )?;
     Ok(())
@@ -338,6 +340,7 @@ fn insert_payoff_snapshot(
     conn: &Connection,
     payoff: &ForeshadowPayoffSnapshot,
     timestamp: i64,
+    updated_at: i64,
 ) -> anyhow::Result<()> {
     conn.execute(
         "INSERT INTO foreshadow_payoffs
@@ -345,7 +348,7 @@ fn insert_payoff_snapshot(
              is_primary, attribution, ai_rationale, is_orphan, evidence_anchor_id,
              semantic_key, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                 ?14, ?14)",
+                 ?14, ?15)",
         params![
             payoff.id,
             payoff.foreshadow_id,
@@ -361,6 +364,7 @@ fn insert_payoff_snapshot(
             payoff.evidence_anchor_id,
             payoff.semantic_key,
             timestamp,
+            updated_at,
         ],
     )?;
     Ok(())
@@ -387,16 +391,108 @@ fn insert_support_edge_snapshot(
     Ok(())
 }
 
+/// 復元の写しでは、作成と更新の時刻を別々に保つ。
+pub(crate) fn restore_foreshadow_scene_link(
+    conn: &Connection,
+    name: &str,
+    row: Value,
+    scene: &str,
+) -> anyhow::Result<Option<&'static str>> {
+    let Some(created) = row["createdAt"].as_i64() else {
+        return Ok(Some("unreadable"));
+    };
+    if name == "payoffSupport" {
+        let peer_scene = row["supportSceneId"].as_str().map(str::to_owned);
+        let Ok(edge) = serde_json::from_value::<ForeshadowSupportEdgeSnapshot>(row) else {
+            return Ok(Some("unreadable"));
+        };
+        let eligible: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM foreshadow_setups s
+            JOIN foreshadow_payoffs p ON p.foreshadow_id=s.foreshadow_id
+            JOIN foreshadows f ON f.id=s.foreshadow_id
+            JOIN tree_nodes a ON a.id=s.scene_id AND a.project_id=f.project_id AND a.node_type='scene'
+            JOIN tree_nodes b ON b.id=p.scene_id AND b.project_id=f.project_id AND b.node_type='scene'
+            WHERE s.foreshadow_id=?1 AND s.id=?2 AND p.id=?3 AND (s.scene_id=?4 OR p.scene_id=?4)
+                AND (?5 IS NULL OR s.scene_id=?5 OR p.scene_id=?5))",
+            rusqlite::params![edge.foreshadow_id,edge.setup_id,edge.payoff_id,scene,peer_scene],
+            |r| r.get(0),
+        )?;
+        if !eligible {
+            return Ok(Some("missing"));
+        }
+        if conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM foreshadow_setup_payoff_links
+            WHERE foreshadow_id=?1 AND setup_id=?2 AND payoff_id=?3)",
+            [&edge.foreshadow_id, &edge.setup_id, &edge.payoff_id],
+            |r| r.get(0),
+        )? {
+            return Ok(Some("occupied"));
+        }
+        insert_support_edge_snapshot(conn, &edge, created)?;
+        return Ok(None);
+    }
+    let Some(updated) = row["updatedAt"].as_i64() else {
+        return Ok(Some("unreadable"));
+    };
+    let taken = |table: &str, id: &str, key: &str| {
+        conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id=?1 OR semantic_key=?2)"),
+            [id, key],
+            |r| r.get::<_, bool>(0),
+        )
+    };
+    let suffix = row["semanticKey"]
+        .as_str()
+        .and_then(|k| k.rsplit_once("#dup:"))
+        .map(|(_, id)| format!("#dup:{id}"))
+        .unwrap_or_default();
+    if name == "setups" {
+        let Ok(mut setup) = serde_json::from_value::<ForeshadowSetupSnapshot>(row) else {
+            return Ok(Some("unreadable"));
+        };
+        setup.scene_id = scene.into();
+        setup.semantic_key = crate::foreshadow::setup_semantic_key(
+            &setup.foreshadow_id,
+            scene,
+            setup.from_pos,
+            setup.to_pos,
+        ) + &suffix;
+        if taken("foreshadow_setups", &setup.id, &setup.semantic_key)? {
+            return Ok(Some("occupied"));
+        }
+        insert_setup_snapshot(conn, &setup, created, updated)?;
+    } else {
+        let Ok(mut payoff) = serde_json::from_value::<ForeshadowPayoffSnapshot>(row) else {
+            return Ok(Some("unreadable"));
+        };
+        payoff.scene_id = scene.into();
+        let pos = |n: Option<i64>| n.map(|p| p.to_string()).unwrap_or_default();
+        payoff.semantic_key = format!(
+            "{}|{scene}|{}|{}{suffix}",
+            payoff.foreshadow_id,
+            pos(payoff.from_pos),
+            pos(payoff.to_pos)
+        );
+        if taken("foreshadow_payoffs",&payoff.id,&payoff.semantic_key)? || (payoff.is_primary != 0 && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM foreshadow_payoffs WHERE foreshadow_id=?1 AND is_primary<>0)
+             OR EXISTS(SELECT 1 FROM foreshadows WHERE id=?1 AND payoff_scene_id<>?2)", [&payoff.foreshadow_id,scene], |r| r.get::<_,bool>(0))?) {
+            return Ok(Some("occupied"));
+        }
+        insert_payoff_snapshot(conn, &payoff, created, updated)?;
+    }
+    Ok(None)
+}
+
 fn insert_children_from_snapshot(
     conn: &Connection,
     snapshot: &ForeshadowAggregateSnapshot,
 ) -> anyhow::Result<()> {
     let timestamp = Utc::now().timestamp_millis();
     for setup in &snapshot.setups {
-        insert_setup_snapshot(conn, setup, timestamp)?;
+        insert_setup_snapshot(conn, setup, timestamp, timestamp)?;
     }
     for payoff in &snapshot.payoffs {
-        insert_payoff_snapshot(conn, payoff, timestamp)?;
+        insert_payoff_snapshot(conn, payoff, timestamp, timestamp)?;
     }
     for edge in &snapshot.support_edges {
         insert_support_edge_snapshot(conn, edge, timestamp)?;
