@@ -169,6 +169,7 @@ pub fn main_resolve_stale_stage_links(
 
 impl SessionPlan {
     /// 回の回収後、呼び手の取引内で同じ会話の古い承認待ちだけを閉じる。
+    /// Mastra の再開対応までは、承認が pending のまま中断した回の結び付きはここで閉じない前提とし、再開可能な旧経路の回には作らない。
     pub fn main_resolve_stale_approval_links(
         conn: &Connection,
         project_id: &str,
@@ -184,7 +185,7 @@ impl SessionPlan {
              UPDATE session_work_task_links AS link
              SET outcome = CASE WHEN EXISTS (
                      SELECT 1 FROM approvals WHERE interaction_id = link.ref_id
-                       AND status = 'resolved' AND resolution IN ('approved', '')
+                       AND status = 'resolved' AND resolution IS NOT 'rejected'
                  ) THEN 'unknown' ELSE 'failed' END,
                  updated_at = datetime('now')
              WHERE kind = 'tool_call' AND effect IN ('stage', 'mutate', 'destructive')

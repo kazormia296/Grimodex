@@ -564,8 +564,12 @@ fn resolves_only_stale_approval_links_in_the_same_chat_once() {
     let cases = [
         ("missing", Effect::Stage, Outcome::Failed),
         ("cancelled", Effect::Stage, Outcome::Failed),
+        ("cancelled-null", Effect::Stage, Outcome::Failed),
+        ("rejected", Effect::Mutate, Outcome::Failed),
         ("approved", Effect::Destructive, Outcome::Unknown),
         ("cleared", Effect::Mutate, Outcome::Unknown),
+        ("resolved-null", Effect::Stage, Outcome::Unknown),
+        ("unrecognized", Effect::Stage, Outcome::Unknown),
         ("live", Effect::Stage, Outcome::PendingApproval),
         ("writing", Effect::Destructive, Outcome::PendingApproval),
     ];
@@ -584,9 +588,13 @@ fn resolves_only_stale_approval_links_in_the_same_chat_once() {
             )?;
         }
         for (id, run, status, resolution) in [
-            ("cancelled", "old", "cancelled", None),
+            ("cancelled", "old", "cancelled", Some("")),
+            ("cancelled-null", "old", "cancelled", None),
+            ("rejected", "old", "resolved", Some("rejected")),
             ("approved", "old", "resolved", Some("approved")),
             ("cleared", "old", "resolved", Some("")),
+            ("resolved-null", "old", "resolved", None),
+            ("unrecognized", "old", "resolved", Some("future-value")),
             ("live", "current", "pending", None),
             ("writing", "current", "resolved", Some("approved")),
         ] {
@@ -600,8 +608,21 @@ fn resolves_only_stale_approval_links_in_the_same_chat_once() {
         let resolve = |project, chat| SessionPlan::main_resolve_stale_approval_links(tx, project, chat);
         assert_eq!(resolve(OTHER_PROJECT, CHAT)?, 0);
         assert_eq!(resolve(PROJECT, OTHER_CHAT)?, 0);
-        assert_eq!(resolve(PROJECT, CHAT)?, 4);
+        assert_eq!(resolve(PROJECT, CHAT)?, 8);
         assert_eq!(resolve(PROJECT, CHAT)?, 0);
+        for (status, target) in [
+            ("waiting_approval", None),
+            ("waiting_user", None),
+            ("finalizing", Some("completed")),
+        ] {
+            tx.execute(
+                "UPDATE agent_runs SET status = ?1, finalizing_target_status = ?2,
+                    finalizing_target_reason = ?2, origin_assistant_message_id = 'assistant'
+                 WHERE run_id = 'current'",
+                rusqlite::params![status, target],
+            )?;
+            assert_eq!(resolve(PROJECT, CHAT)?, 0, "{status}");
+        }
         Ok(())
     })
     .unwrap();
@@ -611,6 +632,37 @@ fn resolves_only_stale_approval_links_in_the_same_chat_once() {
         let link = links.iter().find(|link| link.ref_id == id).unwrap();
         assert_eq!(link.outcome, Some(StoredLinkValue::Known(expected)), "{id}");
     }
+}
+
+#[test]
+fn stale_approval_links_preserve_other_effects_kinds_and_chats() {
+    let db = fixture();
+    add(&db, &["t"]);
+    add_tasks(&db, PROJECT, OTHER_CHAT, "other-plan", &[new_task("other")]).unwrap();
+    write::immediate(&db, |tx| {
+        for (task, id, kind, effect) in [
+            ("t", "read", "tool_call", "read"),
+            ("t", "ui", "tool_call", "ui"),
+            ("t", "message", "chat_message", "stage"),
+            ("other", "other-chat", "tool_call", "mutate"),
+        ] {
+            tx.execute(
+                "INSERT INTO session_work_task_links(task_id, kind, ref_id, effect, outcome, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 'pending_approval', 'before')",
+                [task, kind, id, effect],
+            )?;
+        }
+        assert_eq!(SessionPlan::main_resolve_stale_approval_links(tx, PROJECT, CHAT)?, 0);
+        let unchanged: i64 = tx.query_row(
+            "SELECT count(*) FROM session_work_task_links
+             WHERE outcome = 'pending_approval' AND updated_at = 'before'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(unchanged, 4);
+        Ok(())
+    })
+    .unwrap();
 }
 
 #[test]
