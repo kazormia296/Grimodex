@@ -193,6 +193,28 @@ describe("ProjectMenu (in the unified WorkspaceMenu)", () => {
     }
   });
 
+  it("切替確認の直後に別の回が始まったら読み込みを始めない", async () => {
+    const loadProject = vi.fn().mockResolvedValue(undefined);
+    useProjectStore.setState({ loadProject });
+    let generation = 1;
+    registerActiveTurnStopper({
+      isActive: () => true,
+      scope: () => ({ sessionId: "a", generation, hasOtherTurn: false }),
+      stop: vi.fn(),
+    });
+    try {
+      render(<WorkspaceMenu />);
+      fireEvent.click(screen.getByTestId("workspace-menu-trigger"));
+      fireEvent.click(screen.getByTestId("project-switch-proj-b"));
+      useChatStopConfirmStore.getState().request?.answer(true);
+      generation++;
+      await Promise.resolve();
+      expect(loadProject).not.toHaveBeenCalled();
+    } finally {
+      registerActiveTurnStopper({ isActive: () => false, stop: vi.fn() });
+    }
+  });
+
   it("inline AI の保留中は、生成中の応答を止めずに切替を断る", async () => {
     const loadProject = vi.fn().mockResolvedValue(undefined);
     useProjectStore.setState({ loadProject });

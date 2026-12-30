@@ -1149,6 +1149,8 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
         fallbackSystem: base.loop.fallbackSystem,
         tools: [{ name: tool }],
         signal: new AbortController().signal,
+        // 表示中の会話として扱う（この試験は画面の切替を見ない）。
+        isSessionVisible: () => true,
         assertAuthority: noop,
         checkRunningAuthority: noop,
         transitionAgentRunning: noop,

@@ -61,6 +61,8 @@ const session: ChatSession = {
   updatedAt: "2026-01-01T00:00:00Z",
 };
 let mockSessions: ChatSession[] = [{ ...session }];
+const replying = new Set<string>();
+const waiting = new Map<string, object>();
 let mockChatScope: ChatScope = "snippet";
 let mockScopeAnchorId: string | null = "snip-1";
 let mockActiveSceneId = "";
@@ -84,6 +86,8 @@ const mockSelectSession = vi.fn(() => Promise.resolve());
 function readMockChatState() {
   return {
     sessions: mockSessions,
+    streamingSessionIds: replying,
+    pendingUserQuestionBySession: waiting,
     isLoadingSessions: false,
     activeSessionId: null,
     activeSceneId: mockActiveSceneId,
@@ -112,6 +116,8 @@ describe("SessionsPanel — snippet スコープのセッションキー伝播",
     _resetQuiescenceParticipantsForTests();
     vi.clearAllMocks();
     mockSessions = [{ ...session }];
+    replying.clear();
+    waiting.clear();
     mockChatScope = "snippet";
     mockScopeAnchorId = "snip-1";
     mockActiveSceneId = "";
@@ -165,6 +171,21 @@ describe("SessionsPanel — snippet スコープのセッションキー伝播",
       );
     });
   }
+
+  it("会話ごとに返事中と回答待ちを示し、回答待ちから起点へ移れる", () => {
+    mockSessions.push({ ...session, id: "B", title: "B" });
+    replying.add(session.id).add("B");
+    waiting.set("B", {});
+    renderPanel();
+    expect(screen.getByText("chat.replying")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("chat.waitingForAnswer"));
+    expect(mockSelectSession).toHaveBeenCalledWith("B");
+    fireEvent.click(
+      screen.getAllByRole("button", { name: "chat.sessionMenu" })[0]!,
+    );
+    expect(screen.getByText("common.delete")).toBeDisabled();
+    expect(screen.getByText("New session")).toBeEnabled();
+  });
 
   it("disables create, rename, and delete while session mutations are blocked", () => {
     render(

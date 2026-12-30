@@ -881,7 +881,11 @@ describe("createChatResearchSubagentHandler", () => {
 
 describe("createGuardedExecuteTool", () => {
   function setup(
-    overrides: { authorityThrows?: boolean; beforeFails?: boolean } = {},
+    overrides: {
+      authorityThrows?: boolean;
+      beforeFails?: boolean;
+      visible?: boolean;
+    } = {},
   ) {
     const calls: string[] = [];
     const executeTool = vi.fn<ExecuteTool>(async (name, id) => {
@@ -914,6 +918,7 @@ describe("createGuardedExecuteTool", () => {
       handleAskUserTool,
       runResearchSubagent,
       beforeExecute,
+      isSessionVisible: () => overrides.visible !== false,
       fullyInjectedIds: new Set(["injected-1"]),
       chatMessageId: "assistant-1",
     });
@@ -927,6 +932,16 @@ describe("createGuardedExecuteTool", () => {
       guarded,
     };
   }
+
+  it.each(["run_app_command", "apply_layout_preset"])(
+    "裏の会話から %s は実行できない",
+    async (name) => {
+      const s = setup({ visible: false });
+      const out = await s.guarded(name, "t1", {});
+      expect(s.executeTool).not.toHaveBeenCalled();
+      expect(out.error).toBe(`Tool not available this turn: ${name}`);
+    },
+  );
 
   it("checks the turn authority before anything else", async () => {
     const s = setup({ authorityThrows: true });

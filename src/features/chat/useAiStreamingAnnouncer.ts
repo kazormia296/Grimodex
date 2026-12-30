@@ -20,16 +20,19 @@ import { useChatStore } from "./chatStore";
 export function useAiStreamingAnnouncer(): void {
   const { t } = useTranslation();
   const isStreaming = useChatStore((s) => s.isStreaming);
-  const prevRef = useRef(isStreaming);
+  const sessionId = useChatStore((s) => s.activeSessionId);
+  const prevRef = useRef({ sessionId, isStreaming });
 
   useEffect(() => {
     const prev = prevRef.current;
-    if (isStreaming && !prev) {
+    prevRef.current = { sessionId, isStreaming };
+    if (prev.sessionId !== sessionId || prev.isStreaming === isStreaming)
+      return;
+    if (isStreaming) {
       announce(t("a11y.aiGenerating"));
-    } else if (!isStreaming && prev) {
+    } else {
       const hadError = useChatStore.getState().error != null;
       if (!hadError) announce(t("a11y.aiGenerated"));
     }
-    prevRef.current = isStreaming;
-  }, [isStreaming, t]);
+  }, [sessionId, isStreaming, t]);
 }

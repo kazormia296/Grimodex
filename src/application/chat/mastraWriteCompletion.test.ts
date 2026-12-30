@@ -8,7 +8,6 @@ import {
   vi,
 } from "vitest";
 import initSqlJs, { type Database } from "sql.js";
-import type { MastraAgentTurnStartRequest } from "@/../electron/shared/mastraAgentTurnWire";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import {
@@ -82,11 +81,12 @@ vi.mock("@/features/agent-writes/snippet", () => ({
   projectSnippetWrite: mock.snippet,
   agentCreateSnippet: mock.legacyWrite,
 }));
-const request: Omit<MastraAgentTurnStartRequest, "writerSessionId"> = {
+const request: Parameters<typeof startMastraAgentTurn>[0] = {
   turnId: "8f14e45f-ceea-467e-a5d4-1b9c6d0e2f3a",
   projectId: "p",
   projectLoaded: true,
   chatSessionId: "session",
+  sessionVisible: true,
   chatMessageId: "m",
   userMessageId: "user",
   currentSceneId: null,
