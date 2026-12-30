@@ -23,8 +23,10 @@ import {
   MASTRA_AGENT_TURN_ANSWER_CONTENT_UTF16_MAX,
   MASTRA_AGENT_TURN_ASK_USER_TIMEOUT_MS,
   MASTRA_AGENT_TURN_QUESTION_ARRAY_MAX,
+  MASTRA_AGENT_TURN_QUESTION_FIELD_UTF16_MAX,
   MASTRA_AGENT_TURN_QUESTION_OPTIONS_MAX,
   MASTRA_AGENT_TURN_QUESTION_TEXT_UTF16_MAX,
+  MASTRA_AGENT_TURN_PROPOSE_BODY_TEXT_UTF16_MAX,
   MASTRA_AGENT_TURN_TOOLS_MAX,
   MASTRA_AGENT_TURN_UI_TOOL_TIMEOUT_MS,
   MASTRA_AGENT_TURN_CONTROL_MESSAGE_UTF16_MAX,
@@ -1481,6 +1483,43 @@ describe("MP-5 UI question and answer wire", () => {
           toolName: "propose_scene_body",
           args: { sceneId: "scene-1", text: "Proposal" },
           authorization: { ...authorization, extra: true },
+        }),
+      ),
+    ).toEqual({ ok: false, issue: "args" });
+  });
+
+  it("allows 60,000 UTF-16 units of body text and reports a body-specific overflow", () => {
+    const parseBody = (text: string) =>
+      parseMastraAgentTurnQuestionPayload(
+        question({
+          toolName: "propose_scene_body",
+          args: {
+            sceneId: "s".repeat(MASTRA_AGENT_TURN_QUESTION_FIELD_UTF16_MAX),
+            text,
+            mode: "append",
+          },
+          authorization: {
+            capability: "cap-1",
+            executionId: "execution-1",
+            chatMessageId: "message-1",
+            mainOwnedProvenanceId: "provenance-1",
+          },
+        }),
+      );
+
+    const body = '日🌸\n\\"'.repeat(10_000);
+    expect(body).toHaveLength(60_000);
+    expect(parseBody(body).ok).toBe(true);
+    expect(MASTRA_AGENT_TURN_PROPOSE_BODY_TEXT_UTF16_MAX).toBe(60_000);
+    expect(parseBody(`${body}あ`)).toEqual({
+      ok: false,
+      issue: "body-too-long",
+    });
+    expect(
+      parseMastraAgentTurnQuestionPayload(
+        question({
+          toolName: "ask_user",
+          args: { questions: [{ question: "x".repeat(16_385), kind: "text" }] },
         }),
       ),
     ).toEqual({ ok: false, issue: "args" });

@@ -231,6 +231,9 @@ import {
   type MainIssuedCallerIdentity,
 } from "./profileEgress.js";
 
+const PROPOSE_SCENE_BODY_DESCRIPTION_SUFFIX =
+  " At most 60,000 characters (UTF-16); for a longer body, propose it in several calls.";
+
 /** `T_quit`: the quit finalizer's wait for the owner (provisional; DR-MP3-13, P11). */
 export const MASTRA_TURN_QUIT_BOUND_MS = 5_000;
 /** The bound of a workspace switch's wait for the turns' terminals (the participant frame, DR-MP3-12). */
@@ -1857,7 +1860,14 @@ export function createMastraTurnOwner(
       deadlineAt: Date.now() + timeoutMs,
     };
     const parsed = parseMastraAgentTurnQuestionPayload(payload);
-    if (!parsed.ok) throw new Error("MASTRA_AGENT_TURN_QUESTION_INVALID");
+    if (!parsed.ok) {
+      if (parsed.issue === "body-too-long") {
+        throw new Error(
+          "Scene body text exceeds 60,000 UTF-16 characters. Propose it in several calls.",
+        );
+      }
+      throw new Error("MASTRA_AGENT_TURN_QUESTION_INVALID");
+    }
     if (questionsByRequest.has(payload.requestId)) {
       throw new Error("MASTRA_AGENT_TURN_QUESTION_ID_COLLISION");
     }
@@ -2146,7 +2156,15 @@ export function createMastraTurnOwner(
       (MASTRA_AGENT_WRITE_TOOL_NAMES as readonly string[]).includes(name),
     )
       ? new Map(
-          createMastraWriteToolDefinitions().map((tool) => [tool.name, tool]),
+          createMastraWriteToolDefinitions().map((tool) => [
+            tool.name,
+            tool.name === "propose_scene_body"
+              ? {
+                  ...tool,
+                  description: `${tool.description}${PROPOSE_SCENE_BODY_DESCRIPTION_SUFFIX}`,
+                }
+              : tool,
+          ]),
         )
       : null;
     const toolDefinitions: AgentReadToolDefinition[] = [];

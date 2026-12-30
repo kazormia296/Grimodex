@@ -140,6 +140,7 @@ import * as turnEvents from "./mastraAgentTurnEvents.js";
 import { createAgentLanguageModel } from "./mastra/agentLanguageModel.js";
 import { AgentModelError } from "./mastra/agentModelPolicy.js";
 import { createMastraAgentTools } from "./mastra/agentToolAdapter.js";
+import { createMastraWriteToolDefinitions } from "../shared/mastraWriteToolDefinitions.js";
 import { runNativeRead } from "./mastraRead/nativeCall.js";
 import { MemoryRuntimeOwner } from "./mastra/memoryRuntimeOwner.js";
 import { mastraMemoryOwnerWiring } from "./mastraMemoryOwnerWiring.js";
@@ -11610,12 +11611,14 @@ describe("the session-plan tools: the flag, the presentation, the bindings (D35,
     readonly errors: { readonly id: string; readonly message: string }[];
     readonly bindings: string[][];
     readonly toolDefinitions: string[][];
+    readonly descriptions: string[][];
   }
   const newObserved = (): Observed => ({
     results: [],
     errors: [],
     bindings: [],
     toolDefinitions: [],
+    descriptions: [],
   });
 
   /**
@@ -11629,6 +11632,11 @@ describe("the session-plan tools: the flag, the presentation, the bindings (D35,
       );
       observed.toolDefinitions.push(
         (input.toolDefinitions ?? []).map((definition) => definition.name),
+      );
+      observed.descriptions.push(
+        (input.toolDefinitions ?? []).map(
+          (definition) => definition.description,
+        ),
       );
       for (let sendIndex = 0; sendIndex < 8; sendIndex += 1) {
         const { response } = await sendPreparedRequest(
@@ -11787,6 +11795,67 @@ describe("the session-plan tools: the flag, the presentation, the bindings (D35,
     expect(observed.errors).toEqual([
       { id: "update", message: registry.MASTRA_WRITE_REFUSED },
     ]);
+  });
+
+  it("returns the body-too-long reason from the owner binding", async () => {
+    const observed = newObserved();
+    const h = harness({
+      ...proposalWiring(),
+      responses: [
+        callsResponse([
+          {
+            id: "call-too-long",
+            name: "propose_scene_body",
+            input: { ...PROPOSAL_ARGS, text: "x".repeat(60_001) },
+          },
+        ]),
+        END_RESPONSE,
+      ],
+      runTurn: scriptedRun(observed),
+    });
+
+    completed(
+      await h.owner.start(
+        h.newContext().context,
+        startRequest(TURN_A, { tools: ["propose_scene_body"] as never }),
+      ),
+    );
+
+    expect(observed.errors).toEqual([
+      {
+        id: "call-too-long",
+        message:
+          "Scene body text exceeds 60,000 UTF-16 characters. Propose it in several calls.",
+      },
+    ]);
+    expect(questionDeliveries).toHaveLength(0);
+  });
+
+  it("adds body length guidance only to the Mastra proposal tool description", async () => {
+    const observed = newObserved();
+    const h = harness({
+      responses: [END_RESPONSE],
+      runTurn: scriptedRun(observed),
+    });
+    completed(
+      await h.owner.start(
+        h.newContext().context,
+        startRequest(TURN_A, { tools: ["propose_scene_body"] as never }),
+      ),
+    );
+
+    const index =
+      observed.toolDefinitions[0]?.indexOf("propose_scene_body") ?? -1;
+    expect(index).toBeGreaterThanOrEqual(0);
+    const description = observed.descriptions[0]?.[index] ?? "";
+    expect(description).toContain("60,000");
+    expect(description).toContain("several calls");
+    const sharedDescription = createMastraWriteToolDefinitions().find(
+      ({ name }) => name === "propose_scene_body",
+    )?.description;
+    expect(sharedDescription).toBeDefined();
+    expect(sharedDescription).not.toContain("60,000");
+    expect(sharedDescription).not.toContain("several calls");
   });
 
   it("(a) with the flag open, reads, sets a task in progress, links the proposal pending before delivery, and settles it proposed (D35, D62)", async () => {
@@ -12630,9 +12699,10 @@ describe("MP-6 Main bindings for the tree plan and staged scene body", () => {
   it("routes propose_scene_body to the renderer staging handler without completing a body write", async () => {
     const sendWriteCompleted = vi.fn(() => true);
     const resolveMastraMemoryRun = vi.fn(() => "trusted-run");
+    const text = "🌸".repeat(30_000);
     const { h, context, started, question } = await startWrite(
       "propose_scene_body",
-      { sceneId: "scene-1", text: "Proposal", mode: "append" },
+      { sceneId: "scene-1", text, mode: "append" },
       sendWriteCompleted,
       {
         memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
@@ -12641,7 +12711,7 @@ describe("MP-6 Main bindings for the tree plan and staged scene body", () => {
     );
     expect(question).toMatchObject({
       toolName: "propose_scene_body",
-      args: { sceneId: "scene-1", text: "Proposal", mode: "append" },
+      args: { sceneId: "scene-1", text, mode: "append" },
       authorization: { capability: expect.any(String) },
     });
     await h.owner.answer(context, {
