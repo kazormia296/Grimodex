@@ -144,7 +144,13 @@ export function checkSelectedRun(
         return true;
       }
       if (!cut) return !unavailable && entry !== "discard";
-      if (run !== "none" && unverified) {
+      const mastraApprovalRecovery =
+        typeof run === "object" &&
+        run.status === "found" &&
+        run.originRoute === "mastra" &&
+        run.phase === "waiting_for_recovery" &&
+        run.waitingFor === "approval";
+      if ((run !== "none" && unverified) || mastraApprovalRecovery) {
         ensureAgentRunInterruptTranslations();
         toast.error(i18next.t("agentRunInterrupt.historyCutUnverified"));
         return false;

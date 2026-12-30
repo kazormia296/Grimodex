@@ -535,6 +535,32 @@ it.each(["行メニュー", "右クリック", "ArrowUp"] as const)(
   },
 );
 
+it("Mastra の承認回収待ちなら自分の発言を削除せず、履歴を確認できない旨を知らせる", async () => {
+  const recovery = {
+    ...run,
+    originRoute: "mastra",
+    runStatus: "waiting_approval",
+    phase: "waiting_for_recovery",
+    waitingFor: "approval",
+    resumable: false,
+    resumeKind: null,
+    contentAvailable: false,
+    reason: { kind: "fixed", code: "waiting_for_recovery" },
+  };
+  mocks.invoke.mockImplementation(async (cmd) =>
+    cmd === status ? recovery : { state: "unrestricted" },
+  );
+  const { start } = await setup("自分の発言の削除");
+  start();
+  await waitFor(() =>
+    expect(mocks.error).toHaveBeenCalledWith(
+      i18next.t("agentRunInterrupt.historyCutUnverified"),
+    ),
+  );
+  noAction();
+  expect(useChatStore.getState().messages).toEqual([user, reply]);
+});
+
 it("確認の後に編集の許可を失った場合は破棄しない", async () => {
   const { start } = await setup("行メニュー");
   start();
