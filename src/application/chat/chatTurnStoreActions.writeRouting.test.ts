@@ -1,10 +1,13 @@
 import { expect, it, vi } from "vitest";
+import type { MastraAgentTurnLoopResult } from "@/../electron/shared/mastraAgentTurnWire";
 import * as events from "@/features/agent-writes/event";
 import * as chronicle from "@/features/chat/agent/chronicleWriteTools";
 import { snapshotAgentTools } from "@/features/chat/agent/toolDefinitions";
 import * as executors from "@/features/chat/agent/toolExecutors";
 import { useChatStore } from "@/features/chat/chatStore";
-import { MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN } from "./mastraAgentTurnProductGate";
+import * as ipc from "@/lib/tauri";
+import { parseMetadataRecord } from "./chatMessageMetadata";
+import { chatTurnMastraEngine } from "./chatTurnMastraEngine";
 import { prepare, start, valid } from "./mastraPolicy.testSupport";
 
 vi.mock("@/lib/mastraAgentTurn", () => ({ startMastraAgentTurn: start }));
@@ -19,24 +22,46 @@ function watchLegacyWrite() {
   };
 }
 
-it("Mastra で完了した回は返答を反映し、旧ループにも書込みにも渡さない", async () => {
+it("Mastra の完了時に create_event の記録を返答に反映し、再実行しない", async () => {
   const h = prepare(valid);
   const legacy = watchLegacyWrite();
+  const invoke = vi.spyOn(ipc, "invoke");
+  const record = {
+    name: "create_event",
+    params: { title: "A", startTime: 1, precision: "exact" },
+    resultSummary: "作成済み",
+    tokensUsed: 1,
+    undoId: "undo",
+  };
+  // 開始時の許可一覧は変えず、Main が書込み済みの記録を返す場合を模擬する。
+  start.mockResolvedValueOnce({
+    kind: "completed",
+    response: { blocks: [] },
+    loopResult: {
+      finalText: "reply",
+      toolCallRecords: [record],
+      stoppedReason: "completed",
+      usage: { totalTokens: 2, tokensIn: 1, tokensOut: 1, cost: null },
+      citations: [],
+      finalThinkingBlocks: [],
+    } satisfies MastraAgentTurnLoopResult,
+  });
   await h.send();
 
   expect(start).toHaveBeenCalledOnce();
   expect(start.mock.calls[0][0].tools).toEqual(["search_codex"]);
-  expect(useChatStore.getState().messages.at(-1)).toMatchObject({
-    role: "assistant",
-    content: "reply",
-  });
+  const reply = useChatStore.getState().messages.at(-1);
+  expect(reply).toMatchObject({ role: "assistant", content: "reply" });
+  expect(parseMetadataRecord(reply?.metadata).tool_calls).toEqual([record]);
   expect(h.fallback).not.toHaveBeenCalled();
   expect(legacy.dispatch).not.toHaveBeenCalled();
   expect(legacy.create).not.toHaveBeenCalled();
   expect(legacy.write).not.toHaveBeenCalled();
+  const commands = invoke.mock.calls.map(([command]) => command);
+  expect(commands).not.toContainEqual(expect.stringMatching(/^agent_/));
 });
 
-it("門が閉じた製品の create_event は Mastra を開始せず旧経路で一度だけ書く", async () => {
+it("画面の許可一覧にない create_event は Mastra を開始せず旧経路で一度だけ書く", async () => {
   const h = prepare(valid);
   const legacy = watchLegacyWrite();
   useChatStore.setState({
@@ -61,7 +86,7 @@ it("門が閉じた製品の create_event は Mastra を開始せず旧経路で
   });
   await h.send();
 
-  expect(MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN).toBe(false);
+  expect(chatTurnMastraEngine.mainToolNames).not.toContain("create_event");
   expect(h.attempt).toHaveReturnedWith(null);
   expect(start).not.toHaveBeenCalled();
   expect(h.fallback).toHaveBeenCalledOnce();
