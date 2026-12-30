@@ -16,7 +16,7 @@ vi.mock("./windows.js", () => ({}));
 // 直す前は origin が無く、Main が経路を決められずに拒んでいた。
 it("画面の形の一括の消去（origin: human）を実 Native で 1 回通す", async () => {
   const { Backend } = createRequire(import.meta.url)(
-    "../native/grimodex-node/grimodex-node.linux-x64-gnu.node",
+    "../native/grimodex-node/grimodex-node.node",
   ) as { Backend: new (appData: string) => NapiBackendLike };
   const root = mkdtempSync(join(tmpdir(), "chronicle-bulk-origin-"));
   const backend = new Backend(root);
