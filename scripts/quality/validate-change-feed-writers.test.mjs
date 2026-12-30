@@ -161,7 +161,7 @@ describe("validate-change-feed-writers", () => {
         authorityRoute,
         allowedCallers,
       ]),
-      [["human-direct", ["manual-wrapper"]]],
+      [["human-direct", undefined]],
     );
     assert.deepEqual(op.writerIds, ["chronicle.event"]);
     assert.equal(op.feedPolicy, "required");

@@ -4371,7 +4371,7 @@
       "authorityRoute": "human-direct",
       "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],
       "authorityVariants": [
-        {"authorityRoute":"human-direct","controls":["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],"allowedCallers":["manual-wrapper"]}
+        {"authorityRoute":"human-direct","controls":["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"]}
       ],
       "feedPolicy": "required",
       "coverageStatus": "verified",
