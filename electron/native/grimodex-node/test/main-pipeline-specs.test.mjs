@@ -49,5 +49,6 @@ test("Electron main の pipeline 試験（vitest.electron-native.config.ts）が
   assert.equal(result.error, undefined, String(result.error));
   assert.equal(result.status, 0, `vitest が失敗した\n${output}`);
   assert.match(output, /Test Files\s+\d+ passed/, output);
-  assert.doesNotMatch(output, /\bfailed\b/i, output);
+  // 見るのは vitest の集計の行だけ。試験が出す log の文（例：Failed query）は対象にしない。
+  assert.doesNotMatch(output, /^\s*(?:Test Files|Tests)\s.*\bfailed\b/m, output);
 });
