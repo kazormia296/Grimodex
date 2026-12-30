@@ -5,7 +5,7 @@ export interface SceneBeatJsonNode {
   content?: SceneBeatJsonNode[];
 }
 
-function sceneBeatNodeSize(node: SceneBeatJsonNode): number {
+export function pmJsonNodeSize(node: SceneBeatJsonNode): number {
   if (node.type === "text") return node.text?.length ?? 0;
   if (
     node.type === "ruby" ||
@@ -19,13 +19,13 @@ function sceneBeatNodeSize(node: SceneBeatJsonNode): number {
   }
   if (node.type === "doc") {
     return (node.content ?? []).reduce(
-      (size, child) => size + sceneBeatNodeSize(child),
+      (size, child) => size + pmJsonNodeSize(child),
       0,
     );
   }
   return (
     (node.content ?? []).reduce(
-      (size, child) => size + sceneBeatNodeSize(child),
+      (size, child) => size + pmJsonNodeSize(child),
       0,
     ) + 2
   );
@@ -36,14 +36,14 @@ export function sceneBeatRanges(content: string): [number, number][] {
     const root = JSON.parse(content) as SceneBeatJsonNode;
     const ranges: [number, number][] = [];
     const visit = (node: SceneBeatJsonNode, pos: number): void => {
-      const size = sceneBeatNodeSize(node);
+      const size = pmJsonNodeSize(node);
       if (node.type === "sceneBeat") {
         ranges.push([pos + 1, pos + size - 1]);
       }
       let childPos = pos + (node.type === "doc" ? 0 : 1);
       for (const child of node.content ?? []) {
         visit(child, childPos);
-        childPos += sceneBeatNodeSize(child);
+        childPos += pmJsonNodeSize(child);
       }
     };
     visit(root, 0);
