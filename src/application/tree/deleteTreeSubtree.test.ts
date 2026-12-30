@@ -4,6 +4,7 @@ import i18next from "@/lib/i18n";
 import { debugLog } from "@/lib/debugLog";
 import {
   deleteTreeSubtree,
+  withExternalTreeRefresh,
   type DeleteTreeSubtreePorts,
 } from "./deleteTreeSubtree";
 import type { TreeNodeData } from "@/features/tree/treeStore";
@@ -114,6 +115,68 @@ describe("deleteTreeSubtree", () => {
       expect.objectContaining({ id: "scene" }),
       "content",
     );
+  });
+
+  it("章を削除する間は同期による再表示を待ち、同期中は章を削除しない", async () => {
+    const tree = ports([node("folder", null, "folder")]);
+    const deletion = deleteTreeSubtree("folder", tree);
+    const refresh = vi.fn(async () => {
+      expect(tree.current).toEqual([]);
+      const next = ports([node("next", null, "folder")]);
+      expect(await deleteTreeSubtree("next", next)).toBe(false);
+      expect(next.deletePersisted).not.toHaveBeenCalled();
+    });
+    const pending = withExternalTreeRefresh(refresh);
+    expect(refresh).not.toHaveBeenCalled();
+    await Promise.all([deletion, pending]);
+    expect(refresh).toHaveBeenCalledOnce();
+  });
+
+  it("保管中の親が一覧に無くても、移った項目と配下を残して並びを読み直す", async () => {
+    const tree = ports([
+      node("folder", null, "folder"),
+      node("scene", "folder"),
+      node("group", "archived", "folder"),
+      node("kept", "group"),
+    ]);
+    const moved = { ...node("group", null, "folder"), sortOrder: "Zz" };
+    tree.loadMovedNodes = vi.fn().mockResolvedValue([moved]);
+    vi.mocked(tree.deletePersisted).mockResolvedValue([
+      "folder",
+      "archived",
+      "scene",
+    ]);
+    await deleteTreeSubtree("folder", tree);
+    const kept = [moved, node("kept", "group")];
+    expect(tree.current).toEqual(kept);
+    expect(tree.captureTrash).toHaveBeenCalledTimes(1);
+    await tree.history[0]!.undo();
+    expect(tree.restorePersisted).toHaveBeenCalledTimes(2);
+    await tree.history[0]!.redo();
+    expect(tree.current).toEqual(kept);
+  });
+
+  it("削除直前に保管された場面をゴミ箱や取り消しに含めない", async () => {
+    const tree = ports([
+      node("folder", null, "folder"),
+      node("scene", "folder"),
+    ]);
+    tree.loadMovedNodes = vi.fn().mockResolvedValue([]);
+    vi.mocked(tree.deletePersisted).mockResolvedValue(["folder"]);
+    await deleteTreeSubtree("folder", tree);
+    expect(tree.current).toEqual([]);
+    expect(tree.captureTrash).not.toHaveBeenCalled();
+    await tree.history[0]!.undo();
+    expect(tree.restorePersisted).toHaveBeenCalledTimes(1);
+  });
+
+  it("保管行の控えを読めない時は削除を始めない", async () => {
+    const tree = ports([]);
+    tree.archivedScene = { ...node("s", null), archivedAt: "2026-01-01" };
+    tree.loadRestoreSnapshot = vi.fn().mockResolvedValue(null);
+    await expect(deleteTreeSubtree("s", tree)).resolves.toBe(false);
+    expect(tree.deletePersisted).not.toHaveBeenCalled();
+    expect(tree.history).toHaveLength(0);
   });
 
   it("does not change projection or history after an atomic deletion failure", async () => {

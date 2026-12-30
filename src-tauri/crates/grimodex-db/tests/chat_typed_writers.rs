@@ -985,16 +985,36 @@ fn mastra_save_replaces_the_resume_mark_on_the_same_row() {
 
     let db = fixture();
     set_resume_metadata(&db, Some(r#"{"stop_reason":"approval_timeout"}"#));
-    let sdk_save: MessageWriteCommand = serde_json::from_value(json!({
-        "operation": "save",
-        "messages": [{
-            "id": "m2", "threadId": "s1", "role": "assistant",
-            "createdAt": "2026-01-01T00:00:02.000Z",
-            "content": {"format": 2, "parts": [{"type": "text", "text": "finished"}], "metadata": {"finalized": true}}
-        }]
-    })).unwrap();
+    let save = |text: &str| {
+        let sdk_save: MessageWriteCommand = serde_json::from_value(json!({
+            "operation": "save",
+            "messages": [{
+                "id": "m2", "threadId": "s1", "role": "assistant",
+                "createdAt": "2026-01-01T00:00:02.000Z",
+                "content": {
+                    "format": 2, "parts": [{"type": "text", "text": text}],
+                    "metadata": {"finalized": true}
+                }
+            }]
+        }))
+        .unwrap();
+        message_write(&db, sdk_save).unwrap();
+    };
     record_resume_mark(&db, resume_mark(ResumeMark::BeginResume)).unwrap();
-    message_write(&db, sdk_save).unwrap();
+    // 作者の本文が残る場合も、部品を本文に合わせた場合も、finalized だけでは再開の印を外さない。
+    for text in ["finished", "answer"] {
+        save(text);
+        assert_eq!(
+            scalar(&db, "SELECT content FROM chat_messages WHERE id = 'm2'").as_deref(),
+            Some("answer")
+        );
+        let raw = scalar(&db, "SELECT metadata FROM chat_messages WHERE id = 'm2'").unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&raw).unwrap(),
+            json!({"finalized": true, "resuming": true})
+        );
+    }
+    save("answer finished");
     for kind in [ResumeMark::BeginResume, ResumeMark::ClearResuming] {
         assert_refused(
             record_resume_mark(&db, resume_mark(kind)),
@@ -1005,10 +1025,9 @@ fn mastra_save_replaces_the_resume_mark_on_the_same_row() {
         scalar(&db, "SELECT metadata FROM chat_messages WHERE id = 'm2'").as_deref(),
         Some(r#"{"finalized":true}"#)
     );
-    // 作者の画面の本文（answer）は残し、完了の部品と metadata だけを書く。
     assert_eq!(
         scalar(&db, "SELECT content FROM chat_messages WHERE id = 'm2'").as_deref(),
-        Some("answer")
+        Some("answer finished")
     );
 }
 
