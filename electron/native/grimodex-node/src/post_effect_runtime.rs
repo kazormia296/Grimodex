@@ -316,9 +316,13 @@ impl PostEffectAiClient for NodePostEffectAiClient {
                 }
                 let api_key = self.resolve_api_key(&settings)?;
                 let detected_model = settings.model.clone();
-                let raw_response =
-                    grimodex_ai::call_post_effect_api_prepared(&settings, &api_key, &prepared)
-                        .await?;
+                let raw_response = grimodex_ai::call_post_effect_api_prepared(
+                    &settings,
+                    &api_key,
+                    &prepared,
+                    std::future::pending(),
+                )
+                .await?;
                 Ok(PostEffectAiOutput {
                     raw_response,
                     detected_model,
