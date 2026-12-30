@@ -231,8 +231,22 @@ fn thread_plans_require_author_and_exact_snapshot() -> anyhow::Result<()> {
     assert!(super::super::delete_snapshot(&db, stale.clone()).is_err());
     let current = thread_delete(&db)?.with_plan_snapshot(&db, &author)?;
     super::super::delete_snapshot(&db, current.clone())?;
-    assert!(current.undo_thread_delete(&db, &agent).is_err());
-    assert!(stale.undo_thread_delete(&db, &author).is_err());
+    let agent_undo =
+        agent_writes::tests::renderer_agent_context("agent-undo-request", "agent-undo-event");
+    let err = current.undo_thread_delete(&db, &agent_undo).unwrap_err();
+    assert!(
+        err.to_string().contains("is not allowed for this writer"),
+        "{err}"
+    );
+    let mut author_undo = human()?;
+    author_undo.request_id = "author-undo-request".into();
+    author_undo.event_uid = "author-undo-event".into();
+    let err = stale.undo_thread_delete(&db, &author_undo).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("PLOT_THREAD_DELETE_IDEMPOTENCY_CONFLICT"),
+        "{err}"
+    );
     assert!(list(&db, "p")?.is_empty());
     Ok(())
 }
