@@ -204,15 +204,6 @@ fn mount_missing_chapter_delete_preserves_archives_and_hidden_drafts() {
 }
 
 #[test]
-fn mount_missing_folder_archive_alone_lists_ordinary_drafts() {
-    let db = mounted_subtree(false);
-    patch(&db, "dir", ARCHIVE, json!({"archivedAt": ARCHIVE})).unwrap();
-    check_listed_drafts(&db);
-    save_scope(&db, "draft", "moved");
-    save_scope(&db, "nested", "moved");
-}
-
-#[test]
 fn mount_missing_moves_roll_back_with_chapter_delete() {
     let db = mounted_subtree(false);
     db.with_conn(|conn| {

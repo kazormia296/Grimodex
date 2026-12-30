@@ -4645,7 +4645,6 @@ fn move_mount_children_to_root(
     tx: &rusqlite::Connection,
     project: &str,
     mut kept: Vec<Value>,
-    archiving: bool,
 ) -> anyhow::Result<Vec<NarrativeChangeEventInput>> {
     let mut events = Vec::new();
     if kept.is_empty() {
@@ -4696,8 +4695,7 @@ fn move_mount_children_to_root(
         let mut scopes = BTreeSet::new();
         let impact = if after["nodeType"] == "folder" {
             scopes.extend(live_scene_subtree_ids(tx, project, id)?);
-            let count = scopes.len() as i64;
-            Some((if archiving { count } else { 0 }, count))
+            Some((0, scopes.len() as i64))
         } else {
             if after["nodeType"] == "scene" {
                 record_scene_field_change(
@@ -4878,7 +4876,7 @@ pub fn tree_node_delete_wire_with_authority(
             .clone()
             .unwrap_or_else(|| payload.request_id.clone());
         let mut snapshots = Vec::new();
-        let mut cascade_events = move_mount_children_to_root(&tx, &payload.project_id, kept, false)?;
+        let mut cascade_events = move_mount_children_to_root(&tx, &payload.project_id, kept)?;
         for node in &before_nodes {
             if node.get("nodeType").and_then(Value::as_str) == Some("scene") {
                 let node_id = node
@@ -5474,27 +5472,6 @@ fn record_scene_field_change(
     Ok(())
 }
 
-/// 保管の照合では外部ファイルの本文を全件読み直さず、移す行だけを読む。
-fn app_children_for_archive(
-    tx: &rusqlite::Connection,
-    project: &str,
-    folder: &str,
-) -> anyhow::Result<Vec<Value>> {
-    let mut statement = tx.prepare(
-        "WITH RECURSIVE folders(id) AS (
-             SELECT ?2 UNION
-             SELECT n.id FROM tree_nodes n JOIN folders f ON n.parent_id = f.id
-              WHERE n.project_id = ?1 AND n.node_type = 'folder'
-                AND (n.source_uri IS NOT NULL OR n.archived_at IS NOT NULL)
-         )
-         SELECT n.id FROM tree_nodes n JOIN folders f ON n.parent_id = f.id
-          WHERE n.project_id = ?1 AND n.source_uri IS NULL AND n.archived_at IS NULL
-          ORDER BY n.id",
-    )?;
-    let ids = statement.query_map(params![project, folder], |row| row.get::<_, String>(0))?;
-    ids.map(|id| select_tree_node(tx, project, &id?)).collect()
-}
-
 /// 検査を済ませた 1 行を書き、履歴と通知を残す。
 /// `OrderMaintenance` は書いた行を、ほかは書込みの応答を返す。
 fn tree_node_patch_in_tx(
@@ -5532,21 +5509,6 @@ fn tree_node_patch_in_tx(
         .as_ref()
         .map(|event| event.timestamp)
         .unwrap_or_else(|| event_timestamp(&effective_updated_at));
-    // 保管で一覧の親を失う普通の項目を先に移す。移した場面の範囲は下の章更新と二重に進めない。
-    let moved_events = if before["nodeType"] == "folder"
-        && before["sourceUri"]
-            .as_str()
-            .is_some_and(|uri| uri.starts_with("external-root://"))
-        && payload
-            .patch
-            .get("archivedAt")
-            .is_some_and(Value::is_string)
-    {
-        let kept = app_children_for_archive(tx, &payload.project_id, &payload.node_id)?;
-        move_mount_children_to_root(tx, &payload.project_id, kept, true)?
-    } else {
-        Vec::new()
-    };
     let before_live_scene_subtree_count =
         if before.get("nodeType").and_then(Value::as_str) == Some("folder") {
             Some(live_scene_subtree_count(
@@ -5892,7 +5854,6 @@ fn tree_node_patch_in_tx(
         feed_events.push(scene_scope_refresh_event);
     }
     feed_events.extend(folder_scene_scope_refresh_events);
-    feed_events.extend(moved_events);
     let append = append_tree_feed_result(
         tx,
         TreeFeedAppend {
