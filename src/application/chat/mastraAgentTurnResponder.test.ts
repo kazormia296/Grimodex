@@ -321,6 +321,95 @@ describe("registerMastraAgentTurnResponder", () => {
     unregister();
   });
 
+  const delegatedQuestion = {
+    turnId: "turn-1",
+    requestId: "req-1",
+    toolCallId: "call",
+    toolName: "propose_scene_body",
+    args: {},
+    authorization: {
+      capability: "cap",
+      executionId: "execution",
+      chatMessageId: "message",
+      mainOwnedProvenanceId: "provenance",
+    },
+  } as const;
+
+  it.each(["期限切れ", "権限失効"])(
+    "委譲の%sは通信失敗後も未実行の通知だけを再送し、no-pending で終える",
+    async (reason) => {
+      const unregister = await registerMastraAgentTurnResponder(
+        "turn-1",
+        () => {
+          throw new Error("revoked");
+        },
+        {} as never,
+      );
+      vi.useFakeTimers();
+      try {
+        response.answer
+          .mockRejectedValueOnce(new Error("offline"))
+          .mockResolvedValueOnce({ kind: "invalid-response" })
+          .mockResolvedValueOnce({ kind: "refused", reason: "no-pending" });
+        receive({
+          ...delegatedQuestion,
+          deadlineAt: Date.now() + (reason === "期限切れ" ? -1 : 10_000),
+        });
+        unregister();
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(response.answer).toHaveBeenCalledTimes(3);
+        expect(response.answer.mock.calls[1]).toEqual(
+          response.answer.mock.calls[0],
+        );
+        expect(response.answer.mock.calls[2]).toEqual(
+          response.answer.mock.calls[0],
+        );
+        expect(response.toolExecutors.executeTool).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("結果を複製できなくても、期限後は送れる終了通知に切り替える", async () => {
+    const unregister = await registerMastraAgentTurnResponder(
+      "turn-1",
+      () => {},
+      {} as never,
+    );
+    const summary = "x".repeat(3998) + "🌲x";
+    response.toolExecutors.executeTool.mockResolvedValue({
+      content: { invalid: () => {} },
+      summary,
+      tokensUsed: 1,
+    });
+    const received = vi.fn();
+    response.answer.mockImplementation(async (request) => {
+      received(structuredClone(request));
+      return { kind: "refused", reason: "no-pending" };
+    });
+    vi.useFakeTimers();
+    try {
+      receive({ ...delegatedQuestion, deadlineAt: Date.now() + 10_000 });
+      await vi.waitFor(() => expect(response.answer).toHaveBeenCalledOnce());
+      expect(response.answer.mock.calls[0]![0].result.summary).toBe(
+        "x".repeat(3998) + "…",
+      );
+      unregister();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(received).toHaveBeenCalledExactlyOnceWith({
+        requestId: "req-1",
+        result: expect.objectContaining({
+          toolCallId: "call",
+          error: expect.any(String),
+        }),
+      });
+      expect(response.toolExecutors.executeTool).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each(["読込中", "実行中"])(
     "委譲の%sに解除しても未実行か完了を返し、実行中だけ従来経路を止める",
     async (phase) => {

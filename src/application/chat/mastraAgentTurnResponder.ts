@@ -1,8 +1,11 @@
-import type {
-  MastraAgentTurnQuestionPayload,
-  MastraAgentTurnQuestionToolName,
-  MastraAgentTurnUiToolResult,
-} from "@/../electron/shared/mastraAgentTurnWire";
+import {
+  MASTRA_AGENT_TURN_ANSWER_TEXT_UTF16_MAX,
+  type MastraAgentTurnAnswerRequest,
+  type MastraAgentTurnQuestionPayload,
+  type MastraAgentTurnQuestionToolName,
+  type MastraAgentTurnUiToolResult,
+} from "../../../electron/shared/mastraAgentTurnWire";
+import { waitForIpcMutationBarrierRelease } from "../../lib/ipcQueue";
 import { isUiOperationTool } from "../../../electron/shared/mastraUiToolDefinitions";
 import { PAGE_ERRORS } from "../../../electron/shared/chatPage";
 import type { createAskUserToolHandler } from "./chatAgentToolHandlers";
@@ -60,6 +63,55 @@ function errorResult(
     tokensUsed: 0,
     error: message,
   };
+}
+
+function fitAnswerText(text: string): string {
+  const max = MASTRA_AGENT_TURN_ANSWER_TEXT_UTF16_MAX;
+  if (text.length <= max) return text;
+  return text.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, "") + "…";
+}
+
+async function sendAnswer(
+  question: MastraAgentTurnQuestionPayload,
+  result: MastraAgentTurnUiToolResult | "authority-revoked",
+): Promise<void> {
+  const { requestId } = question;
+  let request: MastraAgentTurnAnswerRequest =
+    result === "authority-revoked"
+      ? { requestId, refusal: result }
+      : { requestId, result };
+  // 委譲だけは停止後も作品列を保持する。再送するのは同じ要求への通知だけ。
+  let delay = 100;
+  for (;;) {
+    let invalid = false;
+    try {
+      const reply = await answerMastraAgentTurnQuestion(request);
+      if (!question.authorization) return;
+      if (reply.kind === "refused") {
+        if (reply.reason === "no-pending") return;
+        invalid = true;
+      } else if (reply.kind !== "invalid-response") return;
+    } catch {
+      if (!question.authorization) return;
+      const barrier = waitForIpcMutationBarrierRelease();
+      if (barrier) {
+        await barrier;
+        continue;
+      }
+    }
+    // 検証で拒否された結果や期限後も送れない内容は捨て、未実行の refusal にはしない。
+    if ("result" in request && (invalid || Date.now() >= question.deadlineAt)) {
+      request = {
+        requestId,
+        result: errorResult(
+          question,
+          request.result.error || "UI tool handler failed",
+        ),
+      };
+    }
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    delay = Math.min(delay * 2, 5_000);
+  }
 }
 
 function isRecordWithUndoId(value: unknown): value is { undoId: string } {
@@ -147,37 +199,29 @@ export async function registerMastraAgentTurnResponder(
   const answerQuestion = async (
     question: MastraAgentTurnQuestionPayload,
   ): Promise<void> => {
-    if (Date.now() >= question.deadlineAt) {
-      await answerMastraAgentTurnQuestion({
-        requestId: question.requestId,
-        result: errorResult(
-          question,
-          "UI tool request expired before execution",
-        ),
-      }).catch(() => undefined);
-      return;
-    }
+    const expired = () =>
+      sendAnswer(
+        question,
+        errorResult(question, "UI tool request expired before execution"),
+      );
+    if (Date.now() >= question.deadlineAt) return expired();
 
     try {
       assertTurnAuthority();
     } catch {
-      await answerMastraAgentTurnQuestion({
-        requestId: question.requestId,
-        refusal: "authority-revoked",
-      }).catch(() => undefined);
-      return;
+      return sendAnswer(question, "authority-revoked");
     }
 
     const uiOperation = isUiOperationTool(question.toolName);
     // authority-revoked は回全体を止めるので、非表示は未提示の道具と同じ失敗で返す。
     const unavailable = () =>
-      answerMastraAgentTurnQuestion({
-        requestId: question.requestId,
-        result: errorResult(
+      sendAnswer(
+        question,
+        errorResult(
           question,
           `Tool not available this turn: ${question.toolName}`,
         ),
-      }).catch(() => undefined);
+      );
     if (uiOperation && !isSessionVisible()) {
       await unavailable();
       return;
@@ -190,34 +234,20 @@ export async function registerMastraAgentTurnResponder(
       try {
         handler = await loadHandler(question.toolName, askUserContext, scope);
       } catch {
-        await answerMastraAgentTurnQuestion({
-          requestId: question.requestId,
-          result: errorResult(question, "UI tool handler failed to load"),
-        }).catch(() => undefined);
-        return;
+        return sendAnswer(
+          question,
+          errorResult(question, "UI tool handler failed to load"),
+        );
       }
     }
     if (!active) return;
-    if (Date.now() >= question.deadlineAt) {
-      await answerMastraAgentTurnQuestion({
-        requestId: question.requestId,
-        result: errorResult(
-          question,
-          "UI tool request expired before execution",
-        ),
-      }).catch(() => undefined);
-      return;
-    }
+    if (Date.now() >= question.deadlineAt) return expired();
 
     if (uiOperation) {
       try {
         assertTurnAuthority();
       } catch {
-        await answerMastraAgentTurnQuestion({
-          requestId: question.requestId,
-          refusal: "authority-revoked",
-        }).catch(() => undefined);
-        return;
+        return sendAnswer(question, "authority-revoked");
       }
       if (uiOperationLimit === null) {
         const [
@@ -238,37 +268,20 @@ export async function registerMastraAgentTurnResponder(
       }
       const limited = uiOperationLimit(question.toolName, question.toolCallId);
       if (limited) {
-        await answerMastraAgentTurnQuestion({
-          requestId: question.requestId,
-          result: {
-            ...limited,
-            toolCallId: question.toolCallId,
-            name: question.toolName,
-          },
-        }).catch(() => undefined);
-        return;
+        return sendAnswer(question, {
+          ...limited,
+          toolCallId: question.toolCallId,
+          name: question.toolName,
+        });
       }
     }
 
-    if (Date.now() >= question.deadlineAt) {
-      await answerMastraAgentTurnQuestion({
-        requestId: question.requestId,
-        result: errorResult(
-          question,
-          "UI tool request expired before execution",
-        ),
-      }).catch(() => undefined);
-      return;
-    }
+    if (Date.now() >= question.deadlineAt) return expired();
 
     try {
       assertTurnAuthority();
     } catch {
-      await answerMastraAgentTurnQuestion({
-        requestId: question.requestId,
-        refusal: "authority-revoked",
-      }).catch(() => undefined);
-      return;
+      return sendAnswer(question, "authority-revoked");
     }
 
     let result: MastraAgentTurnUiToolResult;
@@ -282,21 +295,11 @@ export async function registerMastraAgentTurnResponder(
       ) {
         const { executeTool } =
           await import("@/features/chat/agent/toolExecutors");
-        if (!active) {
-          await answerMastraAgentTurnQuestion({
-            requestId: question.requestId,
-            refusal: "authority-revoked",
-          }).catch(() => undefined);
-          return;
-        }
+        if (!active) return sendAnswer(question, "authority-revoked");
         try {
           assertTurnAuthority();
         } catch {
-          await answerMastraAgentTurnQuestion({
-            requestId: question.requestId,
-            refusal: "authority-revoked",
-          }).catch(() => undefined);
-          return;
+          return sendAnswer(question, "authority-revoked");
         }
         const executed = await runDelegatedWrite(() =>
           executeTool(
@@ -310,9 +313,9 @@ export async function registerMastraAgentTurnResponder(
           toolCallId: question.toolCallId,
           name: question.toolName,
           content: executed.content,
-          summary: executed.summary,
+          summary: fitAnswerText(executed.summary),
           tokensUsed: executed.tokensUsed,
-          ...(executed.error ? { error: executed.error } : {}),
+          ...(executed.error ? { error: fitAnswerText(executed.error) } : {}),
           ...(question.toolName === "apply_ai_tree_plan" &&
           isRecordWithUndoId(executed.content)
             ? { undoId: executed.content.undoId }
@@ -332,10 +335,7 @@ export async function registerMastraAgentTurnResponder(
     }
     // 解除済みでも、委譲の終了は Main の作品列に知らせる。
     if (!active && !question.authorization) return;
-    await answerMastraAgentTurnQuestion({
-      requestId: question.requestId,
-      result,
-    }).catch(() => undefined);
+    await sendAnswer(question, result);
   };
 
   const unlisten = await listenMastraAgentTurnQuestion((question) => {

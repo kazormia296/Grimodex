@@ -44,6 +44,7 @@ let activeMutationCount = 0;
 let readAdmissionBarrierCount = 0;
 let derivedAdmissionBarrierCount = 0;
 let mutationAdmissionBarrierCount = 0;
+const mutationAdmissionWaiters = new Set<() => void>();
 let auditExportSafeReadAllowanceCount = 0;
 let auditExportActualTaskTrackingCount = 0;
 const auditExportActualTaskFailures = new Set<unknown>();
@@ -322,7 +323,17 @@ export function acquireIpcMutationAdmissionBarrier(): () => void {
       0,
       mutationAdmissionBarrierCount - 1,
     );
+    if (mutationAdmissionBarrierCount === 0) {
+      for (const wake of mutationAdmissionWaiters) wake();
+      mutationAdmissionWaiters.clear();
+    }
   };
+}
+
+/** 遮断中の通知は drain に加えず、解除後の再送時に改めて受付を検査する。 */
+export function waitForIpcMutationBarrierRelease(): Promise<void> | null {
+  if (mutationAdmissionBarrierCount === 0) return null;
+  return new Promise<void>((resolve) => mutationAdmissionWaiters.add(resolve));
 }
 
 /**
@@ -511,6 +522,7 @@ export function resetIpcQueueForTests(): void {
   readAdmissionBarrierCount = 0;
   derivedAdmissionBarrierCount = 0;
   mutationAdmissionBarrierCount = 0;
+  mutationAdmissionWaiters.clear();
   auditExportSafeReadAllowanceCount = 0;
   auditExportActualTaskTrackingCount = 0;
   auditExportActualTaskFailures.clear();
