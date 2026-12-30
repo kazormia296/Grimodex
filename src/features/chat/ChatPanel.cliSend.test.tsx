@@ -9,6 +9,8 @@ import {
 import type { Editor } from "@tiptap/core";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { toast } from "sonner";
+import { AppToaster } from "@/components/AppToaster";
+import i18next from "@/lib/i18n";
 import "@/features/chat/cliFailureTranslations";
 import { registerChatContextPreparation } from "@/application/chat/chatContextPreparation";
 import { chatContextPreparationComposition } from "@/application/composition/chatContextPreparationComposition";
@@ -377,6 +379,76 @@ it.each(["追記", "別の稿", "削除", "全消去", "本文", "thinking", "�
     expect(cliApi.sendCliChatStream).toHaveBeenCalledTimes(1);
   },
 );
+
+it("従来経路の A の読み込み中は busy の理由と B の本文を表示し、A だけを一度送信して元の会話に回答を残す", async () => {
+  useAiSettingsStore.setState({
+    settings: { ...DEFAULT_AI_SETTINGS, provider: "anthropic", model: "test" },
+  });
+  vi.mocked(toast.error).mockRestore();
+  let releaseA!: () => void;
+  const readingA = new Promise<typeof session>((resolve) => {
+    releaseA = () => resolve(session);
+  });
+  vi.mocked(chatApi.getSessionForProject)
+    .mockReturnValueOnce(readingA)
+    .mockResolvedValueOnce({ ...session, id: "s2" });
+  vi.spyOn(chatApi, "listMessages").mockResolvedValue([]);
+  vi.spyOn(chatApi, "saveMessagePrompt").mockResolvedValue(undefined);
+  const send = vi
+    .spyOn(chatApi, "sendChatMessageStream")
+    .mockImplementation(async (_, __, callbacks) => {
+      callbacks.onTextDelta("回答 A");
+      callbacks.onDone({ stopReason: "end_turn" });
+      return () => {};
+    });
+  render(
+    <>
+      <ChatPanel />
+      <AppToaster />
+    </>,
+  );
+  const input = screen.getByRole("textbox") as HTMLElement & { editor: Editor };
+  const sendText = async (text: string) => {
+    act(() => {
+      input.editor.commands.insertContent(text);
+    });
+    await act(async () => fireEvent.click(screen.getByTestId("chat-send")));
+  };
+  const expectDraftB = () => {
+    expect(input).toBeVisible();
+    expect(input).toHaveTextContent(/^質問 B$/);
+    expect(input.editor.getText()).toBe("質問 B");
+    expect(input.editor.isEditable).toBe(true);
+  };
+  try {
+    await sendText("質問 A");
+    await expectSettled(() =>
+      expect(chatApi.getSessionForProject).toHaveBeenCalledWith("s1", "p"),
+    );
+    await act(async () => state().selectSession("s2"));
+    expect(state().activeSessionId).toBe("s2");
+    await sendText("質問 B");
+    const reason = i18next.t("chat.sendFailed", {
+      message: i18next.t("chat.replying"),
+    });
+    await expectSettled(() => expect(screen.getByText(reason)).toBeVisible());
+    expectDraftB();
+    expect(send).not.toHaveBeenCalled();
+  } finally {
+    await act(async () => releaseA());
+  }
+  await expectSettled(() => expect(state().streamingSessionIds.size).toBe(0));
+  expect(send).toHaveBeenCalledOnce();
+  expect(send.mock.calls[0][0].at(-1)?.content).toBe("質問 A");
+  expect(
+    vi.mocked(chatApi.addMessage).mock.calls.map((args) => args.slice(0, 3)),
+  ).toEqual([
+    ["s1", "user", "質問 A"],
+    ["s1", "assistant", "回答 A"],
+  ]);
+  expect(state().messages).toEqual([]);
+  expectDraftB();
+});
 
 it.each(["auto", "app-server", "http"] as const)(
   "返答が無い回の経路: %s",
