@@ -3797,6 +3797,91 @@ describe("per-send payload finalization (R2-b1)", () => {
     });
   });
 
+  function providerHarness() {
+    const { recorder, runRecording } = recording();
+    const stream = vi.fn(async (args: unknown) => {
+      h.owner.handleBackendEvent("chat:stream-done", {
+        streamId: (args as { streamId: string }).streamId,
+        stop_reason: "end_turn",
+      });
+    });
+    const h = harness({
+      runRecording,
+      nativeMemoryMethods: {
+        abortChatStream: async () => true,
+        sendChatMessageStream: stream,
+      },
+    });
+    return { ...h, recorder, stream };
+  }
+
+  async function expectInvalidProvider(request: MastraAgentTurnStartRequest) {
+    const h = providerHarness();
+    expect(
+      refusalReason(await h.owner.start(h.newContext().context, request)),
+    ).toBe("invalid");
+    expect(h.loads.count).toBe(0);
+    expect(h.recorder.start).not.toHaveBeenCalled();
+    expect(h.appended).toHaveLength(0);
+    expect(h.sends).toHaveLength(0);
+    expect(h.stream).not.toHaveBeenCalled();
+  }
+
+  it.each([
+    ["unknown-provider", null],
+    ["ai-novelist", null],
+    ["ai-novelist", "legacy"],
+    ["ai-novelist", "v2"],
+  ])(
+    "native でも対象外の %s / %s は起動前に断る",
+    async (provider, apiVariant) => {
+      const request = startRequest(TURN_A);
+      Object.assign(request.route, {
+        provider,
+        apiVariant,
+        resolvedToolProtocol: "native",
+      });
+      await expectInvalidProvider(request);
+    },
+  );
+
+  describe.each(["ollama", "openai-compatible", "sakana", "ai-novelist"])(
+    "%s の開始条件",
+    (provider) => {
+      it.each([
+        ["Agent オフ", true, { resolvedToolProtocol: "native" }],
+        ["Hermes", undefined, { resolvedToolProtocol: "hermes" }],
+        ["プロトコル省略", undefined, {}],
+      ] as const)("%s は起動前に断る", async (_, agentOff, protocol) => {
+        const request = startRequest(TURN_A, { agentOff });
+        Object.assign(request.route, {
+          provider,
+          apiVariant: provider === "ai-novelist" ? "v1" : null,
+          ...protocol,
+        });
+        await expectInvalidProvider(request);
+      });
+    },
+  );
+
+  it.each(["anthropic", "openai", "openrouter"] as const)(
+    "Agent オフでも %s は記録を開始してチャットで送る",
+    async (provider) => {
+      const h = providerHarness();
+      const request = startRequest(TURN_A, { agentOff: true });
+      completed(
+        await h.owner.start(h.newContext().context, {
+          ...request,
+          route: { ...request.route, provider },
+        }),
+      );
+      expect(h.recorder.start).toHaveBeenCalledOnce();
+      expect(h.stream).toHaveBeenCalledOnce();
+      expect(h.stream.mock.calls[0]![0]).toMatchObject({ provider });
+      expect(h.sends).toHaveLength(0);
+    },
+  );
+
   it("refuses an unresolved model as invalid and refuses absent or unready tokenizers as unsupported", async () => {
     const model = harness();
     const modelContext = model.newContext();
@@ -6258,7 +6343,10 @@ describe("workspace lifecycle with the optional M participant", () => {
         const capture = async (legacy: boolean) => {
           const request = startRequest(TURN_A);
           // 製品の入口は広げず、検証後の Main の境界から試す。
-          if (!legacy) Object.assign(request.route, selection);
+          if (!legacy)
+            Object.assign(request.route, selection, {
+              resolvedToolProtocol: "native",
+            });
           const authorize = vi.fn(async () => {});
           const send = vi.fn(async (_args: unknown) =>
             JSON.stringify(RESPONSE),
