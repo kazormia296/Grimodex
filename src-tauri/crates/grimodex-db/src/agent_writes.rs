@@ -15,8 +15,8 @@ use grimodex_core::chronicle_time::{
 };
 use grimodex_core::snapshots::codex_summary;
 use grimodex_core::summary_document::{
-    is_valid_stored_summary, normalize_summary_for_storage, summary_plain, AiMarkAttrs,
-    SummaryOrigin,
+    is_summary_document, is_valid_stored_summary, normalize_summary_for_storage, summary_plain,
+    AiMarkAttrs, SummaryOrigin,
 };
 use grimodex_core::undo_journal::{
     advance_codex_replay_token, checked_codex_source, codex_journal_snapshot,
@@ -2193,9 +2193,12 @@ impl SummaryWriter {
         );
         let value = summary.ok_or_else(|| anyhow::anyhow!("summaryForm requires summary"))?;
         // 別作品からの複写だけは旧文書も作成時に正規化する。
+        // 作成は、読める文書（非正規の余白やキー順を含む）も正規化して保存する（master と同じ）。
+        // 読めない文書と、更新の非正規の文書は拒む。
         let copy = create && context.origin == NarrativeChangeOrigin::Import;
+        let readable_create = create && is_summary_document(value);
         anyhow::ensure!(
-            copy || is_valid_stored_summary(value),
+            copy || readable_create || is_valid_stored_summary(value),
             "summaryForm requires a canonical document or legacy text"
         );
         Ok(Self::Unmarked)

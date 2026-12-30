@@ -6,6 +6,7 @@ const EMPTY: &str = r#"{"type":"doc"}"#;
 const HUMAN: &str = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"人の印","marks":[{"type":"authorship","attrs":{"source":"human"}}]}]}]}"#;
 const T: &str =
     r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"文A"}]}]}"#;
+const BROKEN: &str = r#"{"type":"doc","content":[{"type":"text","text":"\ud800"}]}"#;
 const SPACED: &str = r#"{"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "文A"}]}]}"#;
 
 fn database() -> Database {
@@ -247,13 +248,10 @@ fn human_update_requires_canonical_document() {
 }
 
 #[test]
-fn human_create_refuses_noncanonical_empty_document() {
+fn human_create_normalizes_empty_document() {
     let db = database();
-    refused(
-        &db,
-        payload(0, r#"{"type": "doc"}"#, true),
-        context(&db, Human),
-    );
+    write(&db, payload(0, r#"{"type": "doc"}"#, true), context(&db, Human)).unwrap();
+    assert_eq!(raw(&db), "");
 }
 
 #[test]
@@ -265,11 +263,22 @@ fn human_crlf_edit_keeps_ai_summary() {
 }
 
 #[test]
-fn direct_create_requires_canonical_document() {
-    let db = database();
+fn direct_create_normalizes_readable_document() {
     for origin in [Human, Migration] {
-        refused(&db, payload(0, SPACED, true), context(&db, origin));
+        let db = database();
+        write(&db, payload(0, SPACED, true), context(&db, origin)).unwrap();
+        assert_eq!(raw(&db), T);
     }
+}
+
+/// ゴミ箱からの復元は、保存値の指定付きの作成（Human）で送る。非正規の文書も master と同じく通る。
+#[test]
+fn restore_create_accepts_noncanonical_document_and_refuses_unreadable() {
+    let db = database();
+    write(&db, payload(0, SPACED, true), context(&db, Human)).unwrap();
+    assert_eq!(raw(&db), T);
+    let db = database();
+    refused(&db, payload(0, BROKEN, true), context(&db, Human));
 }
 
 #[test]

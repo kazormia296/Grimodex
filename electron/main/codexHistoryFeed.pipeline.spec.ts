@@ -374,7 +374,7 @@ it("保存値を指定して作成した項目の概要を同じ形で読み戻�
   expect(await createStoredSummary(document, "human")).toBe(document);
 });
 
-it("復元で非正規の概要文書を渡すと作成を拒む", async () => {
+it("復元で非正規の概要文書を渡しても、master と同じく作成が通り正規化して保存する", async () => {
   const { restoreCodexEntry } = await renderer(
     "@/features/trash-bin/restorers/codex",
   );
@@ -393,15 +393,10 @@ it("復元で非正規の概要文書を渡すと作成を拒む", async () => {
     },
     { projectId },
   );
-  expect(result).toMatchObject({
-    ok: false,
-    message: expect.stringContaining(
-      "summaryForm requires a canonical document",
-    ),
-  });
+  expect(result).toMatchObject({ ok: true });
   expect(
-    await query("SELECT id FROM codex_entries WHERE name = ?", [name]),
-  ).toEqual([]);
+    await query("SELECT summary FROM codex_entries WHERE name = ?", [name]),
+  ).toEqual([{ summary: "" }]);
 });
 
 function markedSummary() {
