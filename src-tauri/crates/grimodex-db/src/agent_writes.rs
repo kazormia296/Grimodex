@@ -18797,7 +18797,7 @@ pub(crate) mod tests {
     fn session_tasks_proposal_checks_linked_project_before_insert() {
         // 書き手の ID（recorder の UUID）は会話の ID ではないため、ここでは会話を照合しない。
         // 会話の照合は link の書込み時（require_plan_chat）で行う。
-        let run = |linked: bool, linked_project_differs: bool| {
+        let run = |linked: bool, linked_project_differs: bool, outcome: &str| {
             let db = test_db();
             let project = insert_project(&db);
             let other_project = insert_project(&db);
@@ -18836,8 +18836,8 @@ pub(crate) mod tests {
                     )?;
                     conn.execute(
                         "INSERT INTO session_work_task_links(task_id, kind, ref_id, effect, outcome)
-                         VALUES ('stage-task', 'tool_call', 'linked-stage', 'stage', 'pending')",
-                        [],
+                         VALUES ('stage-task', 'tool_call', 'linked-stage', 'stage', ?1)",
+                        [outcome],
                     )?;
                 }
                 Ok(())
@@ -18851,15 +18851,19 @@ pub(crate) mod tests {
             (db, result)
         };
 
-        let (db, result) = run(true, false);
+        let (db, result) = run(true, false, "pending");
         assert!(result.is_ok(), "same-project linked staging must insert");
         assert_eq!(table_count(&db, "prose_staging"), 1);
 
-        let (db, result) = run(true, true);
+        let (db, result) = run(true, true, "pending");
         assert!(result.unwrap_err().to_string().contains("conflict"));
         assert_eq!(table_count(&db, "prose_staging"), 0);
 
-        let (db, result) = run(false, false);
+        let (db, result) = run(true, true, "proposed");
+        assert!(result.unwrap_err().to_string().contains("conflict"));
+        assert_eq!(table_count(&db, "prose_staging"), 0);
+
+        let (db, result) = run(false, false, "pending");
         assert!(result.is_ok(), "unlinked staging must retain existing behavior");
         assert_eq!(table_count(&db, "prose_staging"), 1);
     }
