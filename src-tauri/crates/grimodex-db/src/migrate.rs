@@ -606,7 +606,7 @@ impl Database {
             && has_context_mode()?
             && has_v56_checkpoint_invariants_without_author_column(&conn)?)
             || (current == 57 && has_context_mode()? && has_v57_checkpoint_invariants(&conn)?)
-            || (current == 58
+            || (matches!(current, 58..=60)
                 && has_context_mode()?
                 && has_v56_checkpoint_invariants_without_author_column(&conn)?
                 && (!has_author_reveal_scene_column(&conn)?
@@ -2780,6 +2780,7 @@ impl Database {
                 scene_id  TEXT NOT NULL REFERENCES tree_nodes(id) ON DELETE CASCADE,
                 event_id  TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
                 incarnation_token TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT 'unclassified',
                 PRIMARY KEY (scene_id, event_id)
             );
             CREATE INDEX IF NOT EXISTS idx_scene_events_event
@@ -5150,6 +5151,12 @@ impl Database {
         for (_, ddl) in grimodex_core::workspace_schema::TRASH_LINK_TABLES {
             conn.execute_batch(ddl)?;
         }
+        Self::add_column_if_missing(
+            conn,
+            "scene_events",
+            "kind",
+            "TEXT NOT NULL DEFAULT 'unclassified'",
+        )?;
         conn.execute_batch(&grimodex_core::workspace_schema::plot_thread_plans_ddl())?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_plot_thread_plans_thread
@@ -16279,6 +16286,36 @@ mod tests {
             Ok(())
         })
         .expect("verify upgraded codex_relations");
+    }
+
+    #[test]
+    fn scene_event_kind_upgrades_existing_links_without_replacing_them() -> anyhow::Result<()> {
+        let db = Database::new(std::path::Path::new(":memory:"))?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "ALTER TABLE scene_events DROP COLUMN kind;
+                 INSERT INTO projects (id) VALUES ('p');
+                 INSERT INTO tree_nodes (id, project_id, node_type) VALUES ('s','p','scene');
+                 INSERT INTO events (id, project_id, title, ordinal, created_at, updated_at)
+                 VALUES ('e','p','E','a0',datetime('now'),datetime('now'));
+                 INSERT INTO scene_events (scene_id,event_id,incarnation_token) VALUES ('s','e','original');",
+            )?;
+            conn.pragma_update(None, "user_version", grimodex_core::PREVIOUS_COMPATIBLE_SCHEMA_VERSION)?;
+            assert!(!has_current_schema_checkpoint_invariants(conn)?);
+            Ok(())
+        })?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            assert!(has_current_schema_checkpoint_invariants(conn)?);
+            assert!(conn
+                .prepare(
+                    "SELECT 1 FROM scene_events WHERE scene_id='s' AND event_id='e'
+                AND incarnation_token='original' AND kind='unclassified'"
+                )?
+                .exists([])?);
+            Ok(())
+        })
     }
 
     #[test]

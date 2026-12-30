@@ -15,6 +15,7 @@ import {
   effectiveRevealSceneId,
 } from "./deleteRevealCount";
 import { useTreeStore } from "./treeStore";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 
 describe("deleteConfirmGate", () => {
   beforeEach(() => {
@@ -39,6 +40,29 @@ describe("deleteConfirmGate", () => {
       requestDeleteConfirm({ ids: ["a"], projectId: "p" }),
     ).resolves.toBe(false);
     expect(gate).toHaveBeenCalledWith({ ids: ["a"], projectId: "p" });
+  });
+
+  it("同じ場面 ID でも別作品の確認は独立して扱う", async () => {
+    registerDeleteConfirmGate(async ({ projectId }) => projectId === "a");
+    const answers = await Promise.all([
+      requestDeleteConfirm({ ids: ["scene"], projectId: "a" }),
+      requestDeleteConfirm({ ids: ["scene"], projectId: "b" }),
+    ]);
+    expect(answers).toEqual([true, false]);
+  });
+
+  it("開き直す前の確認では同じ作品の同じ場面も削除しない", async () => {
+    registerDeleteConfirmGate(async () => true);
+    try {
+      const request = { ids: ["scene"], projectId: "p" };
+      const first = requestDeleteConfirm(request);
+      setCurrentWorkspaceIdentity({ path: "test", openRevision: 2 });
+      const second = requestDeleteConfirm(request);
+      await expect(first).resolves.toBe(false);
+      await expect(second).resolves.toBe(true);
+    } finally {
+      setCurrentWorkspaceIdentity(null);
+    }
   });
 
   it("shares one dialog for the same ids while it is open", async () => {

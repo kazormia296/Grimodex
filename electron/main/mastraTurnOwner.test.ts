@@ -140,6 +140,7 @@ import * as turnEvents from "./mastraAgentTurnEvents.js";
 import { createAgentLanguageModel } from "./mastra/agentLanguageModel.js";
 import { AgentModelError } from "./mastra/agentModelPolicy.js";
 import { createMastraAgentTools } from "./mastra/agentToolAdapter.js";
+import { createMastraWriteToolDefinitions } from "../shared/mastraWriteToolDefinitions.js";
 import { runNativeRead } from "./mastraRead/nativeCall.js";
 import { MemoryRuntimeOwner } from "./mastra/memoryRuntimeOwner.js";
 import { mastraMemoryOwnerWiring } from "./mastraMemoryOwnerWiring.js";
@@ -9863,12 +9864,127 @@ describe("MP-5 main-owned question holds", () => {
     };
   }
 
-  it("直接の書込みが Native で失敗しても枠を解放する", async () => {
-    const { owner, native, started } = await holdDirectWrite();
+  it("同じ作品の書込みだけを直列にし、Native で失敗しても枠を解放して次へ進む", async () => {
+    const { name, responses, writer } = foreshadowWriteSequence([
+      "first",
+      "next",
+      "other",
+    ]);
+    const dispatched = deferred<void>();
+    const native = deferred<string>();
+    const write = vi
+      .fn<(payload: unknown) => Promise<string>>(writer)
+      .mockImplementationOnce(() => {
+        dispatched.resolve();
+        return native.promise;
+      });
+    const h = foreshadowWriteHarness(responses, write);
+    const start = (projectId: string) =>
+      h.owner.start(
+        h.newContext().context,
+        startRequest(uuid(), { projectId, tools: [name] }),
+      );
+    const first = start(PROJECT_ID);
+    await dispatched.promise;
     expect(writeCalls.start).toBe(1);
-    native.reject(new Error("write failed"));
-    completed(await started);
-    expect(owner.slotsInUse()).toBe(0);
+    const next = start(PROJECT_ID);
+    const other = start("project-2");
+    try {
+      completed(await other);
+      expect(writeCalls.start).toBe(2);
+      expect(write.mock.calls[1]?.[0]).toMatchObject({
+        projectId: "project-2",
+        toolCallId: "other",
+      });
+    } finally {
+      native.reject(new Error("write failed"));
+      completed(await first);
+      completed(await next);
+    }
+    expect(write).toHaveBeenCalledTimes(3);
+    expect(write.mock.calls[2]?.[0]).toMatchObject({
+      projectId: PROJECT_ID,
+      toolCallId: "next",
+    });
+    expect(h.owner.slotsInUse()).toBe(0);
+  });
+
+  async function queueProjectWrites() {
+    vi.useFakeTimers();
+    const { name, responses, records, writer } = foreshadowWriteSequence([
+      "a",
+      "b",
+      "c",
+    ]);
+    const native = deferred<string>();
+    const write = vi
+      .fn<(payload: unknown) => Promise<string>>(writer)
+      .mockImplementationOnce(() => native.promise);
+    const executing = vi.fn();
+    const h = foreshadowWriteHarness(responses, write, {
+      runTurn: (input) => driveCoreReadOwnerLoop(input, false, executing),
+    });
+    const start = async (position: number) => {
+      const { context } = h.newContext();
+      const turnId = uuid();
+      const result = h.owner.start(
+        context,
+        startRequest(turnId, { tools: [name] }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(executing).toHaveBeenCalledTimes(position);
+      return { context, turnId, result };
+    };
+    const a = await start(1);
+    expect(write).toHaveBeenCalledOnce();
+    const b = await start(2);
+    return {
+      owner: h.owner,
+      a,
+      b,
+      startC: () => start(3),
+      finishA: () => native.resolve(JSON.stringify(records[0]!.content)),
+      async checkWrites(c: typeof a) {
+        completed(await c.result);
+        expect(write.mock.calls).toMatchObject([
+          [{ toolCallId: "a" }],
+          [{ toolCallId: "c" }],
+        ]);
+        // 束縛後にも生存を確認するので、待機直後に札を開いていないことも見る。
+        expect(writeCalls).toEqual({ open: 2, start: 2 });
+        expect(h.owner.slotsInUse()).toBe(0);
+      },
+    };
+  }
+
+  it("同じ作品の書込み待ちで B を停止すると、A の後に B の札を開かず C を書き込む", async () => {
+    const { owner, a, b, startC, finishA, checkWrites } =
+      await queueProjectWrites();
+    const c = await startC();
+    expect(owner.cancel(b.context, { turnId: b.turnId })).toMatchObject({
+      found: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(writeCalls.open).toBe(1);
+    finishA();
+    completed(await a.result);
+    expect(completed(await b.result).loopResult?.stoppedReason).toBe("aborted");
+    await checkWrites(c);
+  });
+
+  it("同じ作品の書込み待ちで作業場を切り替えると、B の札を開かず再開後の C を書き込む", async () => {
+    const { owner, a, b, startC, finishA, checkWrites } =
+      await queueProjectWrites();
+    const lease = owner.quiesceForWorkspaceSwitch();
+    await expect(a.result).rejects.toThrow("ABORTED: workspace-switch");
+    await expect(b.result).rejects.toThrow("ABORTED: workspace-switch");
+    await vi.advanceTimersByTimeAsync(MASTRA_TURN_FORCED_BOUND_MS);
+    await (await lease).resume(false);
+    const c = await startC();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(writeCalls.open).toBe(1);
+    finishA();
+    await checkWrites(c);
   });
 
   it.each([
@@ -11610,12 +11726,14 @@ describe("the session-plan tools: the flag, the presentation, the bindings (D35,
     readonly errors: { readonly id: string; readonly message: string }[];
     readonly bindings: string[][];
     readonly toolDefinitions: string[][];
+    readonly descriptions: string[][];
   }
   const newObserved = (): Observed => ({
     results: [],
     errors: [],
     bindings: [],
     toolDefinitions: [],
+    descriptions: [],
   });
 
   /**
@@ -11629,6 +11747,11 @@ describe("the session-plan tools: the flag, the presentation, the bindings (D35,
       );
       observed.toolDefinitions.push(
         (input.toolDefinitions ?? []).map((definition) => definition.name),
+      );
+      observed.descriptions.push(
+        (input.toolDefinitions ?? []).map(
+          (definition) => definition.description,
+        ),
       );
       for (let sendIndex = 0; sendIndex < 8; sendIndex += 1) {
         const { response } = await sendPreparedRequest(
@@ -11787,6 +11910,67 @@ describe("the session-plan tools: the flag, the presentation, the bindings (D35,
     expect(observed.errors).toEqual([
       { id: "update", message: registry.MASTRA_WRITE_REFUSED },
     ]);
+  });
+
+  it("returns the body-too-long reason from the owner binding", async () => {
+    const observed = newObserved();
+    const h = harness({
+      ...proposalWiring(),
+      responses: [
+        callsResponse([
+          {
+            id: "call-too-long",
+            name: "propose_scene_body",
+            input: { ...PROPOSAL_ARGS, text: "x".repeat(60_001) },
+          },
+        ]),
+        END_RESPONSE,
+      ],
+      runTurn: scriptedRun(observed),
+    });
+
+    completed(
+      await h.owner.start(
+        h.newContext().context,
+        startRequest(TURN_A, { tools: ["propose_scene_body"] as never }),
+      ),
+    );
+
+    expect(observed.errors).toEqual([
+      {
+        id: "call-too-long",
+        message:
+          "Scene body text exceeds 60,000 UTF-16 characters. Propose it in several calls.",
+      },
+    ]);
+    expect(questionDeliveries).toHaveLength(0);
+  });
+
+  it("adds body length guidance only to the Mastra proposal tool description", async () => {
+    const observed = newObserved();
+    const h = harness({
+      responses: [END_RESPONSE],
+      runTurn: scriptedRun(observed),
+    });
+    completed(
+      await h.owner.start(
+        h.newContext().context,
+        startRequest(TURN_A, { tools: ["propose_scene_body"] as never }),
+      ),
+    );
+
+    const index =
+      observed.toolDefinitions[0]?.indexOf("propose_scene_body") ?? -1;
+    expect(index).toBeGreaterThanOrEqual(0);
+    const description = observed.descriptions[0]?.[index] ?? "";
+    expect(description).toContain("60,000");
+    expect(description).toContain("several calls");
+    const sharedDescription = createMastraWriteToolDefinitions().find(
+      ({ name }) => name === "propose_scene_body",
+    )?.description;
+    expect(sharedDescription).toBeDefined();
+    expect(sharedDescription).not.toContain("60,000");
+    expect(sharedDescription).not.toContain("several calls");
   });
 
   it("(a) with the flag open, reads, sets a task in progress, links the proposal pending before delivery, and settles it proposed (D35, D62)", async () => {
@@ -12630,9 +12814,10 @@ describe("MP-6 Main bindings for the tree plan and staged scene body", () => {
   it("routes propose_scene_body to the renderer staging handler without completing a body write", async () => {
     const sendWriteCompleted = vi.fn(() => true);
     const resolveMastraMemoryRun = vi.fn(() => "trusted-run");
+    const text = "🌸".repeat(30_000);
     const { h, context, started, question } = await startWrite(
       "propose_scene_body",
-      { sceneId: "scene-1", text: "Proposal", mode: "append" },
+      { sceneId: "scene-1", text, mode: "append" },
       sendWriteCompleted,
       {
         memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
@@ -12641,7 +12826,7 @@ describe("MP-6 Main bindings for the tree plan and staged scene body", () => {
     );
     expect(question).toMatchObject({
       toolName: "propose_scene_body",
-      args: { sceneId: "scene-1", text: "Proposal", mode: "append" },
+      args: { sceneId: "scene-1", text, mode: "append" },
       authorization: { capability: expect.any(String) },
     });
     await h.owner.answer(context, {

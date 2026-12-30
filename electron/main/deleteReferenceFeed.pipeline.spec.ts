@@ -246,6 +246,78 @@ describe("deleting references through the real router and Native addon", () => {
     });
   });
 
+  it("場面削除後も残った結びの種類を画面からだけ変更・取消できる", async () => {
+    const eventId = randomUUID();
+    const sceneId = randomUUID();
+    const removed = randomUUID();
+    await createScene(sceneId, "z3");
+    await createScene(removed, "z4");
+    await write("event_create", {
+      eventId,
+      title: "Event",
+      ordinal: "z1",
+      startTime: 0,
+      startGranularity: "day",
+      kind: "generic",
+      surface: "manual",
+      sceneIds: [sceneId, removed],
+      participantCodexIds: [],
+    });
+    const command = "agent_scene_event_set_kind";
+    const pair = { eventId, sceneId, surface: "manual" };
+    const read = () =>
+      row<{ kind: string; incarnation_token: string }>(
+        "SELECT kind, incarnation_token FROM scene_events WHERE scene_id = ?",
+        sceneId,
+      );
+    const before = await read();
+    expect(before.kind).toBe("unclassified");
+    await expect(write(command, { ...pair, kind: "other" })).rejects.toThrow(
+      /invalid kind/,
+    );
+    await expect(
+      write(command, {
+        ...pair,
+        kind: "draw",
+        origin: "ai-apply",
+        originalTransactionId: null,
+        undoJournalId: null,
+        authorityRoute: "interactive-agent-command",
+      }),
+    ).rejects.toThrow(/authority/i);
+    expect(await read()).toEqual(before);
+    await write(command, { ...pair, kind: "draw" });
+    await write(command, { ...pair, sceneId: removed, kind: "touch" });
+    await write("tree_node_delete", {
+      nodeId: removed,
+      canonicalPayload: { id: removed },
+    });
+    expect(await read()).toEqual({ ...before, kind: "draw" });
+    const change = await write<{ undoJournalId: string }>(command, {
+      ...pair,
+      kind: "touch",
+    });
+    expect(await read()).toEqual({ ...before, kind: "touch" });
+    await write("agent_apply_undo_journal", {
+      journalId: change.undoJournalId,
+      direction: "undo",
+      origin: "undo",
+    });
+    expect(await read()).toEqual({ ...before, kind: "draw" });
+    const unlink = await write<{ undoJournalId: string }>(
+      "scene_event_unlink",
+      pair,
+    );
+    await write("agent_apply_undo_journal", {
+      journalId: unlink.undoJournalId,
+      direction: "undo",
+      origin: "undo",
+    });
+    expect((await read()).kind).toBe("draw");
+    await write(command, { ...pair, kind: "unclassified" });
+    expect((await read()).kind).toBe("unclassified");
+  });
+
   it("edits a snippet after deleting its scene", async () => {
     const sceneId = randomUUID();
     const snippetId = randomUUID();

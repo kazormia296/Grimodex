@@ -52,6 +52,7 @@ vi.mock("./undoJournal", () => ({ applyUndoJournal: h.applyUndoJournal }));
 
 import {
   uiLinkSceneEvent,
+  uiSetSceneEventKind,
   uiUnlinkSceneEvent,
   agentLinkSceneEvent,
   agentLinkSceneEventsBatch,
@@ -72,7 +73,7 @@ const writeResult = {
   undoJournalId: "j1",
 };
 
-describe("uiLinkSceneEvent / uiUnlinkSceneEvent (手動リンクの tracked-write)", () => {
+describe("シーンと出来事の手動リンクの tracked-write", () => {
   beforeEach(() => {
     h.blockIfPolicyOff.mockClear();
     h.blockIfPolicyOff.mockReturnValue(false);
@@ -114,6 +115,26 @@ describe("uiLinkSceneEvent / uiUnlinkSceneEvent (手動リンクの tracked-writ
       documentKey: { kind: "chronicle-event", id: "e1" },
       retainOnVersionConflict: true,
     });
+  });
+
+  it("種類変更は人専用の manual-wrapper でシーン・出来事・種類を送る", async () => {
+    await uiSetSceneEventKind("s1", "e1", "touch");
+    expect(h.blockIfPolicyOff).not.toHaveBeenCalled();
+    expect(h.invoke).toHaveBeenCalledWith("agent_scene_event_set_kind", {
+      payload: expect.objectContaining({
+        requestId: expect.any(String),
+        projectId: "p1",
+        sessionId: "sess-1",
+        sceneId: "s1",
+        eventId: "e1",
+        kind: "touch",
+        origin: "human",
+        authorityRoute: "human-direct",
+        surface: "manual",
+        caller: "manual-wrapper",
+      }),
+    });
+    expect(h.bumpRevision).toHaveBeenCalledTimes(1);
   });
 
   it("unlink も surface='manual' で scene_event_unlink を invoke する", async () => {

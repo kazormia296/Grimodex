@@ -2017,6 +2017,55 @@ describe("browser mock scene-event batch tracked write", () => {
       expect.objectContaining({ sceneIds: ["batch-new"] }),
     ]);
 
+    const pair = {
+      projectId: "default-project",
+      sessionId: "batch-session",
+      origin: "human",
+      surface: "manual",
+      eventId: "batch-event",
+      sceneId: "batch-new",
+    };
+    const kind = () =>
+      query(mock, "SELECT kind FROM scene_events WHERE scene_id = 'batch-new'");
+    expect(await kind()).toEqual([{ kind: "unclassified" }]);
+    await expect(
+      mock.invoke("agent_scene_event_set_kind", {
+        payload: {
+          ...pair,
+          requestId: "invalid-kind-authority",
+          kind: "touch",
+          authorityRoute: "interactive-agent-command",
+        },
+      }),
+    ).rejects.toThrow(/authority/);
+    await mock.invoke("agent_scene_event_set_kind", {
+      payload: { ...pair, requestId: "set-kind", kind: "touch" },
+    });
+    expect(await kind()).toEqual([{ kind: "touch" }]);
+    await mock.invoke("scene_event_unlink", {
+      payload: { ...pair, requestId: "remove-kind" },
+    });
+    for (const [journalId, expected] of [
+      ["remove-kind", "touch"],
+      ["set-kind", "unclassified"],
+    ]) {
+      await mock.invoke("agent_apply_undo_journal", {
+        payload: {
+          ...pair,
+          requestId: `undo-${journalId}`,
+          journalId,
+          direction: "undo",
+        },
+      });
+      expect(await kind()).toEqual([{ kind: expected }]);
+    }
+    expect(
+      await query(
+        mock,
+        "SELECT COUNT(*) AS changes FROM change_events WHERE op_type = 'event.scene-kind' AND entity_id = 'batch-event'",
+      ),
+    ).toEqual([{ changes: 2 }]);
+
     const beforeFailure = await query(
       mock,
       `SELECT

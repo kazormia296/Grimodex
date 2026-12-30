@@ -60,7 +60,19 @@ function detail(
   return { definitionId: label, label, baseValue, fieldType, includeInContext };
 }
 
-async function prepare(unresolved = false) {
+interface SendOptions {
+  unresolved?: boolean;
+  sceneId?: string;
+  language?: "ja" | "en";
+  extraEntries?: D4CodexEntryRow[];
+}
+
+async function prepare({
+  unresolved = false,
+  sceneId = "scene-last",
+  language = "ja",
+  extraEntries = [],
+}: SendOptions = {}) {
   const first: D4CodexScene = {
     sceneId: "scene-first",
     title: "始まり",
@@ -71,7 +83,7 @@ async function prepare(unresolved = false) {
   };
   const last = {
     ...first,
-    sceneId: "scene-last",
+    sceneId,
     title: "結末",
     orderIndex: 8,
     bodyText: "場面の文",
@@ -83,6 +95,7 @@ async function prepare(unresolved = false) {
       first,
     ],
     entries: [
+      ...extraEntries,
       entry("基点", "あかり", "hidden"),
       entry("途中闇", "月"),
       entry("未知指定", "森", "future"),
@@ -135,7 +148,7 @@ async function prepare(unresolved = false) {
     detailPlainText: (text) => text,
   });
   const input = {
-    language: "ja" as const,
+    language,
     scenes: selection.scenes,
     codexEntries: selection.codexEntries,
     customInstruction: "今回だけの指示",
@@ -171,8 +184,8 @@ const row = normalizeForeshadowRow({
 const existing = { ...readForeshadowReviewFields(row), excludedFromAi: false };
 
 describe.each(["伏線", "プロット"])("%s の見直しの送信内容", (kind) => {
-  async function send(unresolved = false) {
-    const { input, deps } = await prepare(unresolved);
+  async function send(options?: SendOptions) {
+    const { input, deps } = await prepare(options);
     if (kind === "伏線") {
       await runForeshadowReviewExtractionCore(
         { ...input, existingForeshadows: [existing] },
@@ -188,37 +201,95 @@ describe.each(["伏線", "プロット"])("%s の見直しの送信内容", (kin
     return deps.send.mock.calls[0][0].instruction;
   }
 
-  it("base・一場面でも非公開・不明な設定を項目ごと外し、除外別名と参照値を送らない", async () => {
-    const instruction = await send();
-    expect(instruction).not.toMatch(
-      /基点|途中闇|未知指定|未知の変化|別名\.\*|mentioned|always/,
-    );
-    expect(instruction).not.toMatch(
-      /参照欄|参照値|以前の参照|対象外|非対象値|未対応|未知の値/,
-    );
-    expect(instruction).not.toMatch(/ノート専用|伏線メモ|scene-last/);
-    if (kind === "伏線") {
-      expect(instruction).toContain("\n  意図: 一つ目の意図");
-    } else {
-      expect(instruction).not.toContain("一つ目の意図");
-    }
-    for (const text of [
-      "公開の名",
-      "公開の概要",
-      "公開の本文",
-      "色: 赤",
-      "形: 丸",
-      "今回だけの指示",
-      "[S0002] 結末（順序 8）",
-      "場面の文",
-      `${kind}の題`,
-    ]) {
-      expect(instruction).toContain(text);
-    }
+  it.each(["ja", "en"] as const)(
+    "%s: base・一場面でも非公開・不明な設定を項目ごと外し、除外別名と参照値を送らない",
+    async (language) => {
+      const instruction = await send({ language });
+      const ja = language === "ja";
+      expect(instruction).not.toMatch(
+        /基点|途中闇|未知指定|未知の変化|別名\.\*|mentioned|always/,
+      );
+      expect(instruction).not.toMatch(
+        /参照欄|参照値|以前の参照|対象外|非対象値|未対応|未知の値/,
+      );
+      expect(instruction).not.toMatch(/ノート専用|伏線メモ|scene-last/);
+      if (kind === "伏線") {
+        expect(instruction).toContain(
+          `\n  ${ja ? "意図" : "Intent"}: 一つ目の意図`,
+        );
+      } else {
+        expect(instruction).not.toContain("一つ目の意図");
+      }
+      for (const text of [
+        "公開の名",
+        "公開の概要",
+        "公開の本文",
+        "色: 赤",
+        "形: 丸",
+        "今回だけの指示",
+        ja ? "[S0002] 結末（順序 8）" : "[S0002] 結末 (order 8)",
+        "場面の文",
+        `${kind}の題`,
+      ]) {
+        expect(instruction).toContain(text);
+      }
+    },
+  );
+
+  it("除外別名は大文字小文字を区別せず、設定の名前と本文の途中からも消す", async () => {
+    const instruction = await send({
+      extraEntries: [
+        {
+          ...entry("色彩", "場面の文"),
+          name: "空aO色",
+          content: "青いAo花ao。",
+          excludedAliases: ["青", "AO"],
+        },
+      ],
+    });
+    expect(instruction).toContain("- 空色（id: 色彩）");
+    expect(instruction).toContain("本文: い花。\n");
+    expect(instruction).not.toMatch(/青|ao/i);
+  });
+
+  it("別の非公開項目の除外別名も公開項目の本文から消す", async () => {
+    const instruction = await send({
+      extraEntries: [
+        { ...entry("秘蔵", "月", "hidden"), excludedAliases: ["月影"] },
+        { ...entry("街", "場面の文"), content: "路地に月影が差す。" },
+      ],
+    });
+    expect(instruction).toContain("本文: 路地にが差す。\n");
+    expect(instruction).not.toMatch(/秘蔵|月影/);
+  });
+
+  it("欄名が除外別名だけなら、空の欄名で値を送る", async () => {
+    const instruction = await send({
+      extraEntries: [
+        {
+          ...entry("装備", "場面の文"),
+          excludedAliases: ["秘称"],
+          details: [detail("秘称", "銀の鍵")],
+        },
+      ],
+    });
+    expect(instruction).toContain("\n  - : 銀の鍵\n");
+    expect(instruction).not.toContain("秘称");
+  });
+
+  it.each([
+    ["空", ""],
+    ["空白だけ", " \t "],
+    ["前後に空白", " scene-last "],
+  ])("sceneId が%sなら場面本文は送り、設定は送らない", async (_, sceneId) => {
+    // 読み順にも同じ ID を入れ、索引にないための除外と区別する。
+    const instruction = await send({ sceneId });
+    expect(instruction).toContain("[S0002] 結末（順序 8）\n場面の文");
+    expect(instruction).toContain("<codex_entries>\n(なし)\n</codex_entries>");
   });
 
   it("場面が一つでも解決できないときは設定を一つも送らない", async () => {
-    const instruction = await send(true);
+    const instruction = await send({ unresolved: true });
     expect(instruction).not.toMatch(
       /基点|途中闇|未知指定|未知の変化|公開の|色: 赤/,
     );

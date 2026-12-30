@@ -705,6 +705,10 @@ function fakeBackend(overrides: Partial<NapiBackendLike> = {}): {
       "sceneEventLinkBatch",
       AGENT_WRITE_RESULT,
     ) as never,
+    agentSceneEventSetKind: record(
+      "agentSceneEventSetKind",
+      AGENT_WRITE_RESULT,
+    ) as never,
     agentSceneEventUnlink: record(
       "agentSceneEventUnlink",
       AGENT_WRITE_RESULT,
@@ -2823,6 +2827,17 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
         ).ok;
       };
       expect(await check(response)).toBe(true);
+      const withLink = (link: unknown) => ({
+        ...response,
+        events: [{ ...response.events[0], linkedSceneLinks: [link] }],
+      });
+      for (const kind of ["draw", "touch", "unclassified"]) {
+        expect(await check(withLink({ sceneId: "s", kind }))).toBe(true);
+      }
+      expect(await check(withLink({ sceneId: "s", kind: "other" }))).toBe(
+        false,
+      );
+      expect(await check(withLink({ sceneId: 1, kind: "draw" }))).toBe(false);
       expect(
         await check({
           ...response,
@@ -8258,6 +8273,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "agent_revert_prose_stage",
       "agent_scene_event_link",
       "agent_scene_event_link_batch",
+      "agent_scene_event_set_kind",
       "agent_scene_event_unlink",
       "agent_snippet_create",
       "agent_write_bundle",
@@ -12612,6 +12628,74 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     expect(env.ok).toBe(false);
     if (!env.ok) expect(env.error).toContain("requestId");
     expect(calls).toHaveLength(0);
+  });
+
+  it("agent_scene_event_set_kind は画面の3値だけを Native に渡す", async () => {
+    const command = "agent_scene_event_set_kind";
+    const { backend, calls } = fakeBackend();
+    const payload = {
+      ...bindCanonicalAuthorityContext(
+        {
+          requestId: "r",
+          projectId: "p",
+          sessionId: "s",
+          sceneId: "scene",
+          eventId: "event",
+          origin: "human",
+          surface: "manual",
+        },
+        "human-direct",
+      ),
+      caller: "manual-wrapper",
+      kind: "draw",
+    };
+    const invoke = (patch: Record<string, unknown>) =>
+      dispatchInvoke(
+        command,
+        { payload: { ...payload, ...patch } },
+        { backend, shell: noShell },
+      );
+    for (const patch of [
+      { kind: null },
+      { kind: "Draw" },
+      { kind: " touch" },
+      { sceneId: "" },
+      { eventId: "" },
+      { authorityRoute: "interactive-agent-command" },
+      { origin: "ai-apply" },
+    ])
+      expect((await invoke(patch)).ok).toBe(false);
+    const aiResult = await invoke({
+      ...bindCanonicalAuthorityContext(
+        { ...payload, origin: "ai-apply" },
+        "interactive-agent-command",
+      ),
+      caller: "manual-wrapper",
+    });
+    expect(aiResult).toMatchObject({
+      ok: false,
+      error: expect.stringContaining(
+        "interactive-agent-command is not allowed",
+      ),
+    });
+    expect(calls).toHaveLength(0);
+    for (const kind of ["draw", "touch", "unclassified"]) {
+      expect((await invoke({ kind })).ok).toBe(true);
+      expect(calls).toContainEqual({
+        method: "agentSceneEventSetKind",
+        args: [{ ...payload, kind }],
+      });
+    }
+    expect(
+      await dispatchInvoke(
+        command,
+        { payload },
+        { shell: noShell, backend: null },
+      ),
+    ).toMatchObject({
+      ok: false,
+      error: `${IPC_BACKEND_UNAVAILABLE_MARKER} ${command}`,
+    });
   });
 
   it("agent_scene_event_link_batch: validated payloadを1回だけN-APIへ渡す", async () => {

@@ -1150,6 +1150,86 @@ fn event_deleted_after_the_snapshot_can_be_updated_and_deleted_after_the_restore
     }
 }
 
+fn set_kind(db: &Database, scene: &str, kind: &str, req: &str) -> anyhow::Result<Value> {
+    grimodex_db::agent_writes::agent_scene_event_set_kind_impl(
+        db,
+        de(json!({
+            "requestId": req, "projectId": P, "sessionId": SESSION, "surface": "manual",
+            "sceneId": scene, "eventId": "e1", "kind": kind
+        }))?,
+        RendererCanonicalWriteContext {
+            caller: "manual-wrapper".into(),
+            ..human_context(req)
+        },
+    )
+}
+
+#[test]
+fn scene_event_kind_and_unlink_undo_preserve_the_link() -> anyhow::Result<()> {
+    let db = new_db();
+    scene_create(&db, "s1")?;
+    bare_event_create(&db, "create", "e1", "event")?;
+    let read = || one_string(&db, "SELECT kind FROM scene_events", &[]);
+    assert!(set_kind(&db, "s1", "draw", "missing").is_err());
+    ev_scene_link(&db, "e1", "s1", "link", true)?;
+    let token = || one_string(&db, "SELECT incarnation_token FROM scene_events", &[]);
+    let original = token();
+    assert!(set_kind(&db, "s1", "invalid", "invalid").is_err());
+    assert_eq!(read().as_deref(), Some("unclassified"));
+    let first = set_kind(&db, "s1", "draw", "draw")?;
+    assert_eq!(first, set_kind(&db, "s1", "draw", "draw")?);
+    assert!(set_kind(&db, "s1", "touch", "draw").is_err());
+    set_kind(&db, "s1", "touch", "touch")?;
+    assert_eq!(token(), original);
+    assert!(set_kind(&db, "s1", "draw", "draw").is_err());
+    assert!(undo_replay(&db, "draw", "undo").is_err());
+    ev_scene_link(&db, "e1", "s1", "unlink", false)?;
+    assert!(read().is_none());
+    undo_replay(&db, "unlink", "undo")?;
+    assert_eq!(read().as_deref(), Some("touch"));
+    assert_ne!(token(), original);
+    undo_replay(&db, "touch", "undo")?;
+    assert_eq!(read().as_deref(), Some("draw"));
+    undo_replay(&db, "touch", "redo")?;
+    assert_eq!(read().as_deref(), Some("touch"));
+    set_kind(&db, "s1", "unclassified", "clear")?;
+    assert_eq!(read().as_deref(), Some("unclassified"));
+    Ok(())
+}
+
+#[test]
+fn scene_event_kinds_survive_body_snapshot_restore() -> anyhow::Result<()> {
+    let db = new_db();
+    codex_create(&db, "c1")?;
+    scene_create(&db, "s1")?;
+    scene_create(&db, "s2")?;
+    ev_create(&db, "e1", "s1", "c1")?;
+    ev_scene_link(&db, "e1", "s2", "link", true)?;
+    let read = |scene: &str| {
+        one_string(
+            &db,
+            "SELECT kind FROM scene_events WHERE event_id='e1' AND scene_id=?1",
+            &[scene],
+        )
+    };
+    for (scene, kind) in [("s1", "draw"), ("s2", "touch")] {
+        assert_eq!(read(scene).as_deref(), Some("unclassified"));
+        set_kind(&db, scene, kind, kind)?;
+    }
+    snapshot(&db, "S1");
+    ev_delete(&db, "e1", "del")?;
+    assert!(read("s1").is_none());
+    body(&db, "r1", "S1")?;
+    assert_eq!(read("s1").as_deref(), Some("draw"));
+    assert_eq!(read("s2").as_deref(), Some("touch"));
+    ev_update(&db, "e1", "edit", "after")?;
+    ev_delete(&db, "e1", "delete-after")?;
+    undo_replay(&db, "delete-after", "undo")?;
+    assert_eq!(read("s1").as_deref(), Some("draw"));
+    assert_eq!(read("s2").as_deref(), Some("touch"));
+    Ok(())
+}
+
 #[test]
 fn event_with_participants_and_scene_links_is_writable_after_the_restore() {
     let db = new_db();

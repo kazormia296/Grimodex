@@ -13,6 +13,18 @@ fn deleted_and_restored(
     delete: &str,
     strip_unsaved: bool,
 ) -> anyhow::Result<TrashBinRestoreResult> {
+    deleted_and_restored_edit(db, kind, original, delete, strip_unsaved, None)
+}
+
+/// 控えを作ってから復元までの間に、控えを書き換える sql を流せる版。
+fn deleted_and_restored_edit(
+    db: &Database,
+    kind: &str,
+    original: &str,
+    delete: &str,
+    strip_unsaved: bool,
+    edit: Option<&str>,
+) -> anyhow::Result<TrashBinRestoreResult> {
     let receipt =
         db.with_conn(|c| super::super::links::capture(c, PROJECT, kind, original, "j"))?;
     run(db, delete)?;
@@ -30,6 +42,9 @@ fn deleted_and_restored(
             "UPDATE trash_link_snapshots
                 SET rows_json=json_remove(rows_json,'$.unsaved','$.journal_mark')",
         )?;
+    }
+    if let Some(sql) = edit {
+        run(db, sql)?;
     }
     restore(db, restore_request("item"))
 }
@@ -101,7 +116,7 @@ fn 題も本文も空の場面はピンだけでもゴミ箱の記録対象に�
 }
 
 #[test]
-fn 空の場面の記録件数には控えない紐づけのうちラベルとピンだけを足す() -> anyhow::Result<()> {
+fn 空の場面の記録件数にラベルとピンとスニペットを含める() -> anyhow::Result<()> {
     let db = test_db();
     run(&db, SCENE)?;
     run(
@@ -113,7 +128,7 @@ fn 空の場面の記録件数には控えない紐づけのうちラベルと�
     let capture = || db.with_conn(|c| super::super::links::capture(c, PROJECT, "scene", "s", "j"));
     assert_eq!(capture()?["count"], 1);
     run(&db, SCENE_LINKS)?;
-    assert_eq!(capture()?["count"], 3);
+    assert_eq!(capture()?["count"], 4);
     Ok(())
 }
 
@@ -131,7 +146,7 @@ fn 場面の控えない紐づけは種類と実数で知らせる() -> anyhow::
     )?;
     assert_eq!(
         not_saved(&result),
-        rows(&[("chatSession", 1), ("snippetScene", 1), ("versions", 1)])
+        rows(&[("chatSession", 1), ("versions", 1)])
     );
     assert!(!result.skipped_links.iter().any(|row| row.kind == "scenePin"));
     assert!(result.broken_links.is_empty(), "{:?}", result.broken_links);
@@ -154,6 +169,116 @@ fn 紐づけの無い場面は何も知らせない() -> anyhow::Result<()> {
     Ok(())
 }
 
+const SCENE_EVENTS_SETUP: &str = "INSERT INTO events(id,project_id,title,ordinal) VALUES
+           ('e1','default-project','A','a1'),('e2','default-project','B','a2'),('e3','default-project','C','a3');
+         INSERT INTO scene_events(scene_id,event_id,kind) VALUES ('s','e1','draw'),('s','e2','touch'),('s','e3','unclassified');";
+
+fn event_kinds(db: &Database) -> anyhow::Result<Vec<(String, String)>> {
+    db.with_conn(|conn| {
+        let mut statement = conn.prepare("SELECT event_id,kind FROM scene_events ORDER BY event_id")?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<(String, String)>, _>>()?;
+        Ok(rows)
+    })
+}
+
+fn expected_kinds(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+    rows.iter()
+        .map(|(event, kind)| ((*event).to_owned(), (*kind).to_owned()))
+        .collect()
+}
+
+#[test]
+fn 場面と出来事の結びは三つの種類を保って戻す() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SCENE)?;
+    run(&db, SCENE_EVENTS_SETUP)?;
+    let result = deleted_and_restored(
+        &db,
+        "scene",
+        "s",
+        "DELETE FROM tree_nodes WHERE id='s'",
+        false,
+    )?;
+    assert!(result.skipped_links.is_empty());
+    assert_eq!(
+        event_kinds(&db)?,
+        expected_kinds(&[("e1", "draw"), ("e2", "touch"), ("e3", "unclassified")])
+    );
+    Ok(())
+}
+
+#[test]
+fn 種類の無い古い控えの結びは未分類で戻す() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SCENE)?;
+    run(&db, SCENE_EVENTS_SETUP)?;
+    let result = deleted_and_restored_edit(
+        &db,
+        "scene",
+        "s",
+        "DELETE FROM tree_nodes WHERE id='s'",
+        false,
+        Some("UPDATE trash_link_snapshots
+                SET rows_json=json_remove(rows_json,'$.rows.sceneEvent[0].kind','$.rows.sceneEvent[1].kind','$.rows.sceneEvent[2].kind')"),
+    )?;
+    assert!(result.skipped_links.is_empty());
+    assert_eq!(
+        event_kinds(&db)?,
+        expected_kinds(&[("e1", "unclassified"), ("e2", "unclassified"), ("e3", "unclassified")])
+    );
+    Ok(())
+}
+
+#[test]
+fn 知らない種類の結びは戻さず読めない件数として知らせる() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SCENE)?;
+    run(&db, SCENE_EVENTS_SETUP)?;
+    let result = deleted_and_restored_edit(
+        &db,
+        "scene",
+        "s",
+        "DELETE FROM tree_nodes WHERE id='s'",
+        false,
+        Some("UPDATE trash_link_snapshots
+                SET rows_json=json_set(rows_json,'$.rows.sceneEvent[0].kind','x')"),
+    )?;
+    assert_eq!(
+        serde_json::to_value(&result)?["skippedLinks"],
+        json!([{"kind":"sceneEvent","reason":"unreadable","count":1}])
+    );
+    assert_eq!(
+        event_kinds(&db)?,
+        expected_kinds(&[("e2", "touch"), ("e3", "unclassified")])
+    );
+    Ok(())
+}
+
+#[test]
+fn 出来事の無い結びは戻さず件数だけ知らせ残りは種類を保つ() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, SCENE)?;
+    run(&db, SCENE_EVENTS_SETUP)?;
+    let result = deleted_and_restored(
+        &db,
+        "scene",
+        "s",
+        "DELETE FROM tree_nodes WHERE id='s'; DELETE FROM events WHERE id='e3'",
+        false,
+    )?;
+    assert_eq!(
+        serde_json::to_value(&result)?["skippedLinks"],
+        json!([{"kind":"sceneEvent","reason":"missing","count":1}])
+    );
+    assert_eq!(
+        event_kinds(&db)?,
+        expected_kinds(&[("e1", "draw"), ("e2", "touch")])
+    );
+    Ok(())
+}
+
 #[test]
 fn 件数を持たない控えは紐づけを保存していないと知らせる() -> anyhow::Result<()> {
     let db = test_db();
@@ -172,7 +297,7 @@ fn 件数を持たない控えは紐づけを保存していないと知らせ�
 }
 
 #[test]
-fn 項目の控えない参照は実数で知らせる() -> anyhow::Result<()> {
+fn 項目の参照は空の欄に復元し件数に含めない() -> anyhow::Result<()> {
     let db = test_db();
     run(&db, SCENE)?;
     run(
@@ -180,7 +305,8 @@ fn 項目の控えない参照は実数で知らせる() -> anyhow::Result<()> {
         "UPDATE tree_nodes SET pov_character_id='a', location_id='a' WHERE id='s';
          UPDATE codex_entries SET parent_id='a' WHERE id='b';
          INSERT INTO events(id,project_id,title,ordinal,primary_codex_id) VALUES
-           ('e1','default-project','1','a0','a'),('e2','default-project','2','a1','a');",
+           ('e1','default-project','1','a0','a'),('e2','default-project','2','a1','a');
+         UPDATE events SET location_codex_id='a' WHERE id='e1';",
     )?;
     let result = deleted_and_restored(
         &db,
@@ -189,15 +315,25 @@ fn 項目の控えない参照は実数で知らせる() -> anyhow::Result<()> {
         "DELETE FROM codex_entries WHERE id='a'",
         false,
     )?;
-    assert_eq!(
-        not_saved(&result),
-        rows(&[
-            ("childEntry", 1),
-            ("eventPrimary", 2),
-            ("location", 1),
-            ("povCharacter", 1)
-        ])
+    assert!(
+        result.skipped_links.is_empty(),
+        "{:?}",
+        result.skipped_links
     );
+    for (sql, expected) in [
+        (
+            "SELECT count(*) FROM tree_nodes WHERE pov_character_id=?1 AND location_id=?1",
+            1,
+        ),
+        ("SELECT count(*) FROM codex_entries WHERE parent_id=?1", 1),
+        ("SELECT count(*) FROM events WHERE primary_codex_id=?1", 2),
+        ("SELECT count(*) FROM events WHERE location_codex_id=?1", 1),
+    ] {
+        assert_eq!(
+            db.execute(sql, &[json!(result.new_id)], "get")?[0]["count(*)"],
+            expected
+        );
+    }
     Ok(())
 }
 

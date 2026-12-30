@@ -88,9 +88,11 @@ function deferred<T>() {
 async function open({
   extraRows = [],
   readDelay = 60,
+  sceneKind,
 }: {
   extraRows?: ReturnType<typeof makeRow>[];
   readDelay?: number;
+  sceneKind?: string;
 } = {}) {
   const row = makeRow("event-1", "project-1");
   const rows = [row, makeRow("event-2", "project-2"), ...extraRows];
@@ -128,8 +130,39 @@ async function open({
         payload?: Record<string, unknown>;
       },
     ) => {
+      if (sceneKind && command === "chronicle_temporal_inputs_read") {
+        const event = {
+          ...row,
+          eventId: row.id,
+          linkedSceneIds: ["s1"],
+          linkedSceneLinks: [{ sceneId: "s1", kind: sceneKind }],
+        };
+        return {
+          ok: true,
+          value: {
+            projectId: row.projectId,
+            events: [event],
+            scenes: [],
+            calendar: null,
+          },
+        };
+      }
+      if (sceneKind && command === "agent_scene_event_set_kind") {
+        writes.push(args!.payload!);
+        sceneKind = String(args!.payload!.kind);
+        return {
+          ok: true,
+          value: { entityId: row.id, undoJournalId: "link-1" },
+        };
+      }
       if (command === "db_execute") {
         const sql = args!.sql!;
+        if (sceneKind && sql.includes('from "scene_events"')) {
+          return {
+            ok: true,
+            value: { rows: [{ scene_id: "s1", event_id: row.id }] },
+          };
+        }
         if (!sql.startsWith("select ") || !sql.includes('from "events"'))
           return { ok: true, value: { rows: [] } };
         const params = args!.params!;
@@ -266,6 +299,20 @@ afterEach(() => {
   setCurrentWorkspaceIdentity(null);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+it("出来事の詳細で結びの種類を読み、変更後の再読み込みで選択を更新する", async () => {
+  const { view, writes } = await open({ sceneKind: "draw" });
+  const kind = () =>
+    within(view.getByTestId("linked-scene")).getByRole<HTMLSelectElement>(
+      "combobox",
+    );
+  await waitFor(() => expect(kind().value).toBe("draw"));
+  await act(() => userEvent.selectOptions(kind(), "touch"));
+  expect(writes).toMatchObject([
+    { eventId: "event-1", sceneId: "s1", kind: "touch" },
+  ]);
+  await waitFor(() => expect(kind().value).toBe("touch"));
 });
 
 describe("年表の詳細欄で打ち続ける間の自動保存", () => {

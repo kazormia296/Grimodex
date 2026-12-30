@@ -462,6 +462,15 @@ describe("D4 foreshadow review extraction prep", () => {
       expect(instruction).not.toContain("除外の題");
     },
   );
+  it("excludedFromAi が false の伏線を送る", async () => {
+    const d = deps();
+    const item = foreshadow({ excludedFromAi: false });
+    const result = await run(input({ existingForeshadows: [item] }), d);
+    expect(result).toMatchObject({ ok: true, sentForeshadowIds: [item.id] });
+    expect(d.send).toHaveBeenCalledOnce();
+    expect(instructionsSent(d.send)[0]).toContain("- id: f1／題: Key");
+  });
+
 
   it("stops with invalid-input for a mode the current mention cannot expose, and passes the modes it can", async () => {
     for (const mode of ["hidden", "suppress", "unknown-mode", ""]) {

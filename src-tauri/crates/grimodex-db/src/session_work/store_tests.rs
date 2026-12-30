@@ -558,6 +558,147 @@ fn stale_stage_links_scope_plans_by_project_and_chat_and_staging_by_project() {
 }
 
 #[test]
+fn resolves_only_stale_approval_links_in_the_same_chat_once() {
+    let db = fixture();
+    add(&db, &["t"]);
+    let cases = [
+        ("missing", Effect::Stage, Outcome::Failed),
+        ("pending", Effect::Stage, Outcome::Failed),
+        ("superseded", Effect::Stage, Outcome::Failed),
+        ("expired", Effect::Stage, Outcome::Failed),
+        ("cancelled", Effect::Stage, Outcome::Failed),
+        ("cancelled-null", Effect::Stage, Outcome::Failed),
+        ("rejected", Effect::Mutate, Outcome::Failed),
+        ("approved", Effect::Destructive, Outcome::Unknown),
+        ("cleared", Effect::Mutate, Outcome::Unknown),
+        ("resolved-null", Effect::Stage, Outcome::Unknown),
+        ("unrecognized", Effect::Stage, Outcome::Unknown),
+        ("live", Effect::Stage, Outcome::PendingApproval),
+        ("writing", Effect::Destructive, Outcome::PendingApproval),
+    ];
+    for (id, effect, _) in cases {
+        record(&db, "t", id, effect, Outcome::PendingApproval).unwrap();
+    }
+    record(&db, "t", "proposal", Effect::Stage, Outcome::Pending).unwrap();
+    write::immediate(&db, |tx| {
+        for (run, status) in [("old", "interrupted"), ("current", "running")] {
+            tx.execute(
+                "INSERT INTO agent_runs(run_id, root_run_id, project_id, chat_session_id, turn_id,
+                    route, origin_user_message_id, model_provider_id, model_id, endpoint_hash,
+                    execution_owner, status)
+                 VALUES (?1, ?1, ?2, ?3, ?1, 'mastra', 'user', 'provider', 'model', 'hash', 'owner', ?4)",
+                [run, PROJECT, CHAT, status],
+            )?;
+        }
+        for (id, run, status, resolution) in [
+            ("pending", "old", "pending", None),
+            ("superseded", "old", "superseded", None),
+            ("expired", "old", "expired", None),
+            ("cancelled", "old", "cancelled", Some("")),
+            ("cancelled-null", "old", "cancelled", None),
+            ("rejected", "old", "resolved", Some("rejected")),
+            ("approved", "old", "resolved", Some("approved")),
+            ("cleared", "old", "resolved", Some("")),
+            ("resolved-null", "old", "resolved", None),
+            ("unrecognized", "old", "resolved", Some("future-value")),
+            ("live", "current", "pending", None),
+            ("writing", "current", "resolved", Some("approved")),
+        ] {
+            tx.execute(
+                "INSERT INTO agent_run_interactions(interaction_id, run_id, root_run_id,
+                    chat_session_id, kind, tool_call_id, tool_name, args_digest, request, status, resolution)
+                 VALUES (?1, ?2, ?2, ?3, 'approval', ?1, 'tool', 'digest', '', ?4, ?5)",
+                rusqlite::params![id, run, CHAT, status, resolution],
+            )?;
+        }
+        let resolve = |project, chat| SessionPlan::main_resolve_stale_approval_links(tx, project, chat);
+        assert_eq!(resolve(OTHER_PROJECT, CHAT)?, 0);
+        assert_eq!(resolve(PROJECT, OTHER_CHAT)?, 0);
+        assert_eq!(resolve(PROJECT, CHAT)?, 8 + 3);
+        assert_eq!(resolve(PROJECT, CHAT)?, 0);
+        for (status, target) in [
+            ("waiting_approval", None),
+            ("waiting_user", None),
+            ("finalizing", Some("completed")),
+        ] {
+            tx.execute(
+                "UPDATE agent_runs SET status = ?1, finalizing_target_status = ?2,
+                    finalizing_target_reason = ?2, origin_assistant_message_id = 'assistant'
+                 WHERE run_id = 'current'",
+                rusqlite::params![status, target],
+            )?;
+            assert_eq!(resolve(PROJECT, CHAT)?, 0, "{status}");
+        }
+        Ok(())
+    })
+    .unwrap();
+    let plan = active(&db);
+    let links = &plan.tasks[0].links;
+    for (id, _, expected) in cases {
+        let link = links.iter().find(|link| link.ref_id == id).unwrap();
+        assert_eq!(link.outcome, Some(StoredLinkValue::Known(expected)), "{id}");
+    }
+}
+
+#[test]
+fn stale_approval_links_preserve_other_effects_kinds_and_chats() {
+    let db = fixture();
+    add(&db, &["t"]);
+    add_tasks(&db, PROJECT, OTHER_CHAT, "other-plan", &[new_task("other")]).unwrap();
+    write::immediate(&db, |tx| {
+        for (task, id, kind, effect) in [
+            ("t", "read", "tool_call", "read"),
+            ("t", "ui", "tool_call", "ui"),
+            ("t", "message", "chat_message", "stage"),
+            ("other", "other-chat", "tool_call", "mutate"),
+        ] {
+            tx.execute(
+                "INSERT INTO session_work_task_links(task_id, kind, ref_id, effect, outcome, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 'pending_approval', 'before')",
+                [task, kind, id, effect],
+            )?;
+        }
+        assert_eq!(SessionPlan::main_resolve_stale_approval_links(tx, PROJECT, CHAT)?, 0);
+        let unchanged: i64 = tx.query_row(
+            "SELECT count(*) FROM session_work_task_links
+             WHERE outcome = 'pending_approval' AND updated_at = 'before'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(unchanged, 4);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn proposal_candidate_requires_one_in_progress_task_without_pending_approval() {
+    let db = fixture();
+    add(&db, &["waiting", "free", "ready"]);
+    agent_set_task_status(&db, PROJECT, CHAT, "waiting", 0, Status::InProgress, None).unwrap();
+    record(
+        &db,
+        "waiting",
+        "wait",
+        Effect::Stage,
+        Outcome::PendingApproval,
+    )
+    .unwrap();
+    assert!(SessionPlan::proposal_candidate(&active(&db).tasks).is_none());
+
+    agent_set_task_status(&db, PROJECT, CHAT, "free", 0, Status::InProgress, None).unwrap();
+    record(&db, "free", "proposal", Effect::Stage, Outcome::Pending).unwrap();
+    let plan = active(&db);
+    assert_eq!(
+        SessionPlan::proposal_candidate(&plan.tasks),
+        Some(&plan.tasks[1])
+    );
+
+    record(&db, "waiting", "wait", Effect::Stage, Outcome::Failed).unwrap();
+    assert!(SessionPlan::proposal_candidate(&active(&db).tasks).is_none());
+}
+
+#[test]
 fn failed_stage_link_ignores_a_proposed_replay() {
     let db = fixture();
     add(&db, &["task"]);

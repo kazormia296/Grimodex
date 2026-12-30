@@ -912,8 +912,16 @@ pub fn has_v13_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> 
 /// v58 は出来事の日付の由来と時間軸が未確定の前後関係を追加する。
 /// v59 はゴミ箱の紐づけの控え・復元の対応・保留の表を追加する。
 /// v60 は場面を指定せずに置けるプロットの予定を追加する。
+/// v61 は場面と出来事の結びに種類を追加する。
 pub fn has_current_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
-    Ok(has_v59_checkpoint_invariants(conn)? && has_plot_thread_plan_storage(conn)?)
+    Ok(has_v59_checkpoint_invariants(conn)?
+        && has_plot_thread_plan_storage(conn)?
+        && table_columns(conn, "scene_events")?.iter().any(|column| {
+            column.name == "kind"
+                && column.declared_type == "TEXT"
+                && column.not_null
+                && column.default.as_deref() == Some("'unclassified'")
+        }))
 }
 
 pub fn has_v59_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
