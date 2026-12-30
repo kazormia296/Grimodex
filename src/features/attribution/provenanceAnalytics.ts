@@ -272,6 +272,8 @@ export function rollupCostByKind(rows: AiUsageCostRow[]): CostByKind {
 export interface ProvenanceAnalyticsReport {
   modelContribution: ModelContributionRow[];
   kindDistribution: KindDistribution;
+  /** AI characters before scene-beat exclusion, for display-presence decisions. */
+  totalAiCharsBeforeSceneBeatExclusion: number;
   costByModel: ModelCostRow[];
   costByKind: CostByKind;
   /** ai_usage 行が1件でもあったか。false の時 UI/エクスポートはコスト欄を隠す。 */
@@ -291,6 +293,10 @@ export function buildProvenanceAnalytics(
   return {
     modelContribution: rollupModelContribution(passages, charCounts),
     kindDistribution: rollupKindDistribution(passages, charCounts),
+    totalAiCharsBeforeSceneBeatExclusion: passages.reduce(
+      (total, passage) => total + passage.charCount,
+      0,
+    ),
     costByModel: rollupCostByModel(usageRows),
     costByKind: rollupCostByKind(usageRows),
     hasUsageData: usageRows.length > 0,

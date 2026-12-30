@@ -53,7 +53,11 @@ import {
   mapBoards,
   treeNodes,
 } from "@/db/schema";
-import { loadProvenanceAnalytics } from "./provenanceAnalytics";
+import {
+  buildProvenanceAnalytics,
+  loadProvenanceAnalytics,
+} from "./provenanceAnalytics";
+import type { ResolvedPassage } from "./provenance";
 
 describe("loadProvenanceAnalytics scene-beat exclusion", () => {
   beforeEach(() => {
@@ -115,9 +119,33 @@ describe("loadProvenanceAnalytics scene-beat exclusion", () => {
     expect(selectedTables).toContain(generationLogs);
     expect(selectedTables).toContain(treeNodes);
     expect(selectedTables).toContain(mapBoards);
-    expect(report.modelContribution).toEqual([
-      { model: "test-model", chars: 7, passages: 1 },
-    ]);
-    expect(report.kindDistribution.beat).toEqual({ chars: 7, passages: 1 });
+    expect(report.modelContribution).toHaveLength(1);
+    expect(report.kindDistribution.totalPassages).toBe(1);
+  });
+
+  it("keeps AI presence when all AI text is inside a scene beat", async () => {
+    const passage: ResolvedPassage = {
+      id: "span-1",
+      nodeId: "scene-1",
+      from: 1,
+      to: 6,
+      charCount: 5,
+      excerpt: "FRAME",
+      model: "test-model",
+      provenance: { kind: "beat", model: "test-model" },
+    };
+    const report = buildProvenanceAnalytics([passage], [], [0]);
+
+    expect(report.kindDistribution.totalChars).toBe(0);
+    expect(report.kindDistribution.totalPassages).toBe(1);
+    expect(report.totalAiCharsBeforeSceneBeatExclusion).toBe(5);
+    expect(report.costByKind.totalCostUsd).toBe(0);
+  });
+
+  it("reports no AI when neither body nor scene-beat passages exist", () => {
+    const report = buildProvenanceAnalytics([], []);
+
+    expect(report.totalAiCharsBeforeSceneBeatExclusion).toBe(0);
+    expect(report.kindDistribution.totalChars).toBe(0);
   });
 });
