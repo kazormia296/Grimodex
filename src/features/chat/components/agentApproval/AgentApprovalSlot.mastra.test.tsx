@@ -190,7 +190,7 @@ it.each(["suspended", "cancelled"] as const)(
     expect(getPendingAgentApproval("chat")).toEqual(event);
     setClosed(state);
     if (state === "suspended") {
-      // 決着通知が遅れても、期限後の再読で回答ボタンは消える。
+      // 決着通知が遅れても、期限後の再読で回答ボタンは表示されない。
       await act(async () => {
         await vi.advanceTimersByTimeAsync(expiryMs + 1_000);
       });
