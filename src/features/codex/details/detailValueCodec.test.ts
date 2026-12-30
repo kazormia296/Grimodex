@@ -47,6 +47,23 @@ describe("detailValueCodec", () => {
     );
   });
 
+  it("matches the shared Rust storage examples, except unknown labels are unresolved only in Rust", () => {
+    const cases = [
+      { name: "legacy", field: TEXT_DEFINITION, stored: "共和国監察局に所属", expected: { kind: "text", text: "共和国監察局に所属" } },
+      { name: "document", field: TEXT_DEFINITION, stored: CANONICAL_TEXT, expected: { kind: "text", text: "共和国監察局に所属" } },
+      { name: "known-label", field: DROPDOWN_DEFINITION, stored: "主人公", expected: { kind: "enum", optionRef: "O001" } },
+      { name: "unknown-label (差: TS例外 / Rust未解決)", field: DROPDOWN_DEFINITION, stored: "敵対者", throws: /option/i },
+      { name: "unresolvable", field: TEXT_DEFINITION, stored: '{"type":"doc","content":"invalid"}', throws: /neither|invalid/i },
+    ] as const;
+    for (const example of cases) {
+      if ("throws" in example) {
+        expect(() => detailValueCodec.decode(example.field, example.stored), example.name).toThrow(example.throws);
+      } else {
+        expect(detailValueCodec.decode(example.field, example.stored), example.name).toEqual(example.expected);
+      }
+    }
+  });
+
   it("decodes both legacy plain Phase text and canonical ProseMirror text", () => {
     expect(
       detailValueCodec.decode(TEXT_DEFINITION, "共和国監察局に所属"),

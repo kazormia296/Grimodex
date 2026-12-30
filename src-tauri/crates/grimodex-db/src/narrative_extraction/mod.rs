@@ -220,7 +220,10 @@ pub use material_membership_root::{
 mod models;
 mod nir_feed_canonical;
 mod phase_fields;
-pub use phase_fields::{read_phase_field_definition, PhaseFieldDefinition, PhaseFieldReadError};
+pub use phase_fields::{
+    decode_phase_field_value, read_phase_field_definition, PhaseFieldDefinition,
+    PhaseFieldOption, PhaseFieldReadError, PhaseFieldStoredValue,
+};
 mod phase_operations;
 mod phase_review;
 mod phase_snapshots;

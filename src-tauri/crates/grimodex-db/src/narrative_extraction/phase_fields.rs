@@ -1,6 +1,123 @@
 //! Read the definition and semantic target of a phase detail field.
 
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{OptionalExtension, params};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PhaseFieldStoredValue {
+    Document(String),
+    LegacyText(String),
+    Dropdown { label: String, option_ref: String },
+    Unresolved(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhaseFieldOption {
+    pub label: String,
+    pub option_ref: String,
+}
+
+/// Decode a stored text or dropdown value without changing its persisted form.
+pub fn decode_phase_field_value(
+    definition: &PhaseFieldDefinition,
+    stored_value: &str,
+    options: &[PhaseFieldOption],
+) -> PhaseFieldStoredValue {
+    match definition.field_type.as_str() {
+        "text" => decode_text_value(stored_value),
+        "dropdown" => options
+            .iter()
+            .find(|option| option.label == stored_value)
+            .map(|option| PhaseFieldStoredValue::Dropdown {
+                label: stored_value.to_owned(),
+                option_ref: option.option_ref.clone(),
+            })
+            .unwrap_or_else(|| PhaseFieldStoredValue::Unresolved(stored_value.to_owned())),
+        _ => PhaseFieldStoredValue::Unresolved(stored_value.to_owned()),
+    }
+}
+
+fn decode_text_value(stored_value: &str) -> PhaseFieldStoredValue {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(stored_value) else {
+        return PhaseFieldStoredValue::LegacyText(stored_value.to_owned());
+    };
+    if let Some(object) = parsed.as_object() {
+        if object.is_empty() {
+            return PhaseFieldStoredValue::Document(String::new());
+        }
+        if object.get("type").and_then(serde_json::Value::as_str) == Some("doc") {
+            let Some(content_value) = object.get("content") else {
+                return PhaseFieldStoredValue::Document(String::new());
+            };
+            let Some(content) = content_value.as_array() else {
+                return PhaseFieldStoredValue::Unresolved(stored_value.to_owned());
+            };
+            return decode_document_content(content)
+                .map(PhaseFieldStoredValue::Document)
+                .unwrap_or_else(|| PhaseFieldStoredValue::Unresolved(stored_value.to_owned()));
+        }
+        return PhaseFieldStoredValue::Unresolved(stored_value.to_owned());
+    }
+    PhaseFieldStoredValue::LegacyText(stored_value.to_owned())
+}
+
+fn decode_document_content(content: &[serde_json::Value]) -> Option<String> {
+    let mut output = String::new();
+    let mut previous_block = false;
+    for node in content {
+        let (text, is_block) = decode_document_node(node)?;
+        if !output.is_empty() && (previous_block || is_block) {
+            output.push('\n');
+        }
+        output.push_str(&text);
+        previous_block = is_block;
+    }
+    Some(output)
+}
+
+fn decode_document_node(node: &serde_json::Value) -> Option<(String, bool)> {
+    let object = node.as_object()?;
+    let node_type = object.get("type")?.as_str()?;
+    if node_type == "text" {
+        return Some((object.get("text")?.as_str()?.to_owned(), false));
+    }
+    if node_type == "hardBreak" {
+        return Some(("\n".to_owned(), false));
+    }
+    let is_block = matches!(
+        node_type,
+        "doc"
+            | "paragraph"
+            | "heading"
+            | "blockquote"
+            | "bulletList"
+            | "orderedList"
+            | "listItem"
+            | "taskList"
+            | "taskItem"
+            | "codeBlock"
+            | "table"
+            | "tableRow"
+            | "tableCell"
+            | "tableHeader"
+            | "sceneBeat"
+            | "generatedProseBlock"
+    );
+    let Some(content) = object.get("content") else {
+        return Some((String::new(), is_block));
+    };
+    let children = content.as_array()?;
+    let mut text = String::new();
+    let mut previous_block = false;
+    for child in children {
+        let (child_text, child_block) = decode_document_node(child)?;
+        if !text.is_empty() && (previous_block || child_block) {
+            text.push('\n');
+        }
+        text.push_str(&child_text);
+        previous_block = child_block;
+    }
+    Some((text, is_block))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhaseFieldDefinition {
@@ -165,6 +282,66 @@ mod tests {
         version: i64,
     ) -> Result<PhaseFieldDefinition, PhaseFieldReadError> {
         read_phase_field_definition(db, "p1", "phase1", definition_id, version)
+    }
+
+    #[test]
+    fn decodes_the_shared_storage_examples() -> anyhow::Result<()> {
+        let definition = PhaseFieldDefinition {
+            name: "役割".into(),
+            field_type: "dropdown".into(),
+            definition_version: 4,
+            facet_key: "character.role".into(),
+            projection_kind: "scalar-text".into(),
+            temporal_policy: "manual-only".into(),
+        };
+        let options = [
+            PhaseFieldOption {
+                label: "主人公".into(),
+                option_ref: "O001".into(),
+            },
+            PhaseFieldOption {
+                label: "主要人物".into(),
+                option_ref: "O002".into(),
+            },
+        ];
+        let cases = [
+            (
+                "legacy",
+                "共和国監察局に所属",
+                PhaseFieldStoredValue::LegacyText("共和国監察局に所属".into()),
+            ),
+            (
+                "document",
+                r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"共和国監察局に所属"}]}]}"#,
+                PhaseFieldStoredValue::Document("共和国監察局に所属".into()),
+            ),
+            (
+                "known-label",
+                "主人公",
+                PhaseFieldStoredValue::Dropdown {
+                    label: "主人公".into(),
+                    option_ref: "O001".into(),
+                },
+            ),
+            (
+                "unknown-label (差: TS例外 / Rust未解決)",
+                "敵対者",
+                PhaseFieldStoredValue::Unresolved("敵対者".into()),
+            ),
+            (
+                "unresolvable",
+                r#"{"type":"doc","content":"invalid"}"#,
+                PhaseFieldStoredValue::Unresolved(r#"{"type":"doc","content":"invalid"}"#.into()),
+            ),
+        ];
+        for (name, stored, expected) in cases {
+            let mut field = definition.clone();
+            if name == "legacy" || name == "document" || name == "unresolvable" {
+                field.field_type = "text".into();
+            }
+            assert_eq!(decode_phase_field_value(&field, stored, &options), expected);
+        }
+        Ok(())
     }
 
     #[test]
