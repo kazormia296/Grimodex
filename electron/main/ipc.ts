@@ -27,6 +27,7 @@ import {
   IPC_BACKEND_UNAVAILABLE_MARKER,
   IPC_UNIMPLEMENTED_MARKER,
   isNir1LocalGenerationCommand,
+  requireAuthorOrderListArgs,
   toErrorString,
 } from "../shared/ipcContract.js";
 import {
@@ -2481,6 +2482,13 @@ export function registerIpcRouter(
             ? extraShellHandlers(win)
             : extraShellHandlers;
         const rawArgs = isRecord(args) ? args : {};
+        if (cmd === "narrative_author_order_list") {
+          try {
+            requireAuthorOrderListArgs(rawArgs);
+          } catch (error) {
+            return { ok: false, error: toErrorString(error) };
+          }
+        }
         if (cmd === "narrative_extraction_discard_unreadable_d4_proposal") {
           const keys = Object.keys(rawArgs).sort();
           if (

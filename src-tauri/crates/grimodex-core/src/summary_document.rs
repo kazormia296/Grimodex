@@ -189,11 +189,29 @@ pub struct AiMarkAttrs<'a> {
 }
 
 pub enum SummaryOrigin<'a> {
+    Text,
     Unmarked,
     Ai(AiMarkAttrs<'a>),
 }
 
-/// 保存用に概要を正規化する。AI の入力は文書の形でも平文として扱う。
+fn document_storage(doc: &Value) -> String {
+    let normalized = normalize_document(doc);
+    if node_plain(&normalized).is_empty() {
+        String::new()
+    } else {
+        normalized.to_string()
+    }
+}
+
+/// 保存値の旧平文と空文字は許容し、文書は保存時のバイト列と照合する。
+pub fn is_valid_stored_summary(value: &str) -> bool {
+    match serde_json::from_str::<Value>(value) {
+        Ok(node) => node["type"] != "doc" || document_storage(&node) == value,
+        Err(_) => unrepresentable_root_type(value).as_deref() != Some("doc"),
+    }
+}
+
+/// 保存用に概要を正規化する。文字と AI の入力は文書の形でも平文として扱う。
 pub fn normalize_summary_for_storage(
     value: &str,
     origin: &SummaryOrigin<'_>,
@@ -205,19 +223,17 @@ pub fn normalize_summary_for_storage(
     if matches!(origin, SummaryOrigin::Unmarked) {
         if let Some(doc) = parse_summary_document(value) {
             // 平文が同じでも、入力文書の出典編集は残す。
-            let normalized = normalize_document(&doc);
-            return if node_plain(&normalized).is_empty() {
-                String::new()
-            } else {
-                normalized.to_string()
-            };
+            return document_storage(&doc);
         }
     }
-    if let Some(current) = current.filter(|current| summary_plain(current) == value) {
+    let summary_lf = |text: &str| text.replace("\r\n", "\n").replace('\r', "\n");
+    if let Some(current) =
+        current.filter(|current| summary_lf(&summary_plain(current)) == summary_lf(value))
+    {
         return current.to_owned();
     }
     match origin {
-        SummaryOrigin::Unmarked => summary_doc_from_plain(value),
+        SummaryOrigin::Unmarked | SummaryOrigin::Text => summary_doc_from_plain(value),
         SummaryOrigin::Ai(attrs) => {
             let model = attrs.model.filter(|model| {
                 !model
@@ -730,6 +746,31 @@ mod tests {
     #[test]
     fn normalize_current_passthrough() {
         check_normalization(normalize_cases().current);
+    }
+
+    #[test]
+    fn normalize_current_compares_only_line_endings_as_lf() {
+        let mark = authorship_mark(&json!({"source": "human"}));
+        for (input, stored_plain, reuse) in [
+            ("a\nb", "a\nb", true),
+            ("a\r\nb", "a\nb", true),
+            ("a\rb", "a\nb", true),
+            ("a\r\nb\nc\rd", "a\nb\nc\nd", true),
+            ("a\nb\nc", "a\r\nb\rc", true),
+            ("abc\n", "abc", false),
+            ("abc", "abc", true),
+            ("abc", "xyz", false),
+            ("a\r\nb\rc", "a\nb\nx", false),
+        ] {
+            let current = doc_from_plain(stored_plain, Some(&mark));
+            let actual = normalize_summary_for_storage(input, &SummaryOrigin::Text, Some(&current));
+            let expected = if reuse {
+                current
+            } else {
+                summary_doc_from_plain(input)
+            };
+            assert_eq!(actual, expected, "input={input:?}, stored={stored_plain:?}");
+        }
     }
 
     #[test]

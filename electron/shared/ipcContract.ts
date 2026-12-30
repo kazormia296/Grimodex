@@ -76,6 +76,7 @@ import {
   MASTRA_AGENT_TURN_CANCEL_COMMAND,
   MASTRA_AGENT_TURN_START_COMMAND,
 } from "./mastraAgentTurnWire.js";
+import { validateAiAuditInjectedInput } from "./aiAuditEvents.js";
 import { nir1LocalAuditReservedField } from "./nir1LocalAuditNamespace.js";
 import {
   PROFILE_ACTIVATION_REQUEST_COMMAND,
@@ -1813,7 +1814,10 @@ export interface NapiBackendLike {
   narrativeExtractionUndoCommit(payload: unknown): Promise<string>;
   narrativeExtractionRedoCommit(payload: unknown): Promise<string>;
   narrativeAuthorOrderCreate?(payload: unknown): Promise<string>;
-  narrativeAuthorOrderList?(projectId: string): Promise<string>;
+  narrativeAuthorOrderList?(
+    projectId: string,
+    skipBrokenRows?: boolean,
+  ): Promise<string>;
   narrativeAuthorOrderCancel?(payload: unknown): Promise<string>;
   // Structure health: author decision
   narrativeStructureHealthDecide?(payload: unknown): Promise<string>;
@@ -2538,6 +2542,17 @@ const STRUCTURE_HEALTH_DECIDE_DECISIONS: ReadonlySet<string> = new Set([
   "reopen",
 ]);
 const STRUCTURE_HEALTH_DECIDE_IDENTIFIER_MAX_BYTES = 256;
+
+export function requireAuthorOrderListArgs(
+  args: CommandArgs,
+): [projectId: string, skipBrokenRows?: boolean] {
+  const command = "narrative_author_order_list";
+  requireExactKeys(args, ["projectId", "skipBrokenRows"], command);
+  const projectId = requireNonEmptyString(args, "projectId", command);
+  return Object.hasOwn(args, "skipBrokenRows")
+    ? [projectId, requireBoolean(args, "skipBrokenRows", command)]
+    : [projectId];
+}
 
 function requireAuthorOrderWrite(
   args: CommandArgs,
@@ -4304,6 +4319,7 @@ export const AI_AUDIT_EVENT_TYPES = [
   "execution.started",
   "request.prepared",
   "request.dispatched",
+  "request.input.injected",
   "transport.attempt.started",
   "transport.attempt.finished",
   "response.partial",
@@ -4755,6 +4771,9 @@ function requireAiAuditEvents(args: CommandArgs): CommandArgs[] {
         `invalid args \`credentialsExcluded\` for command \`${command}\`: request.prepared requires true`,
       );
     }
+    if (eventType === "request.input.injected") {
+      validateAiAuditInjectedInput(payload);
+    }
     validateAiAuditRedactions(payload, command, index);
     validateAuditJsonValue(
       payload,
@@ -5015,23 +5034,46 @@ function requireScanStagingFlag(
   return payload;
 }
 
-function hasScanStagingKey(value: unknown): boolean {
-  if (typeof value !== "object" || value === null) return false;
-  return Object.entries(value).some(
-    ([key, item]) => key === "requireScanStaging" || hasScanStagingKey(item),
-  );
+function requireCodexEntryWrite(
+  args: CommandArgs,
+  command: "codex_create" | "codex_update",
+): CommandArgs {
+  const payload = requireCanonicalWriterIdentity(args, command, [
+    "human-direct",
+    "import-apply",
+    "history-replay",
+    "restore-or-migration",
+  ]);
+  if (
+    Object.hasOwn(payload, "summaryForm") &&
+    (payload.summaryForm !== "stored" ||
+      typeof payload.summary !== "string" ||
+      payload.authorityRoute === "history-replay")
+  ) {
+    throw new Error(
+      `invalid args \`summaryForm\` for command \`${command}\`: expected stored with a string summary outside replay`,
+    );
+  }
+  return requireScanStagingFlag(payload, command);
 }
 
-/** Agent commands take no scan import flag, at any depth. */
-function refuseScanStagingFlag(
+/** Agent commands take no renderer-only flags, at any depth. */
+function refuseRendererCodexFlags(
   payload: CommandArgs,
   command: string,
 ): CommandArgs {
-  if (hasScanStagingKey(payload)) {
-    throw new Error(
-      `invalid args \`requireScanStaging\` for command \`${command}\`: not accepted`,
-    );
+  function check(value: unknown): void {
+    if (typeof value !== "object" || value === null) return;
+    for (const [key, item] of Object.entries(value)) {
+      if (key === "requireScanStaging" || key === "summaryForm") {
+        throw new Error(
+          `invalid args \`${key}\` for command \`${command}\`: not accepted`,
+        );
+      }
+      check(item);
+    }
   }
+  check(payload);
   return payload;
 }
 
@@ -13604,7 +13646,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
     run: async (b, a) =>
       parseWire(
         await b.agentCodexCreate(
-          refuseScanStagingFlag(
+          refuseRendererCodexFlags(
             requireCanonicalWriterIdentity(a, "agent_codex_create", [
               "interactive-agent-command",
             ]),
@@ -13617,7 +13659,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
     run: async (b, a) =>
       parseWire(
         await b.agentCodexUpdate(
-          refuseScanStagingFlag(
+          refuseRendererCodexFlags(
             requireCanonicalWriterIdentity(a, "agent_codex_update", [
               "interactive-agent-command",
             ]),
@@ -13643,29 +13685,13 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           b,
           b.codexCreate,
           "codexCreate",
-        )(
-          requireScanStagingFlag(
-            requireCanonicalWriterIdentity(a, "codex_create", [
-              "human-direct",
-              "import-apply",
-              "history-replay",
-              "restore-or-migration",
-            ]),
-            "codex_create",
-          ),
-        ),
+        )(requireCodexEntryWrite(a, "codex_create")),
       ),
   },
   codex_update: {
     run: async (b, a) => {
-      const payload = requireCanonicalWriterIdentity(a, "codex_update", [
-        "human-direct",
-        "import-apply",
-        "history-replay",
-        "restore-or-migration",
-      ]);
+      const payload = requireCodexEntryWrite(a, "codex_update");
       requireTimelapseDocStepCoverage(payload, "codex_update");
-      requireScanStagingFlag(payload, "codex_update");
       return parseWire(
         await requireNapiMethod(b, b.codexUpdate, "codexUpdate")(payload),
       );
@@ -13692,7 +13718,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
     run: async (b, a) =>
       parseWire(
         await b.agentCodexMutate(
-          refuseScanStagingFlag(
+          refuseRendererCodexFlags(
             requireCanonicalWriterIdentity(a, "agent_codex_mutate", [
               "interactive-agent-command",
             ]),
@@ -14456,14 +14482,13 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   },
   narrative_author_order_list: {
     run: async (b, a) => {
-      const command = "narrative_author_order_list";
-      requireExactKeys(a, ["projectId"], command);
+      const args = requireAuthorOrderListArgs(a);
       return parseWire(
         await requireNapiMethod(
           b,
           b.narrativeAuthorOrderList,
           "narrativeAuthorOrderList",
-        )(requireNonEmptyString(a, "projectId", command)),
+        )(...args),
       );
     },
   },

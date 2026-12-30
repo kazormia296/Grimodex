@@ -13,9 +13,12 @@ import {
   type IdentityCorrectionRuleFields,
   type IdentityCorrectionRuleRevisionRow,
 } from "../identityCorrectionApi";
+import { captureRuleWorkspace } from "../reviewWorkspace";
 import "./learnedRulesTranslations";
 import { ReapplyResult } from "./ReapplyResult";
 import {
+  captureReapplyScope,
+  usePendingReapply,
   useReapplyLedgerStore,
   type PendingReapply,
 } from "./reapplyLedgerStore";
@@ -31,8 +34,6 @@ import {
   hasSurfaceLinkRule,
   isSurfaceLinkRuleConflict,
 } from "./surfaceLinkRule";
-
-const NO_PENDING: readonly PendingReapply[] = [];
 
 export interface RememberRuleSectionProps {
   readonly proposal: CodexEntityReviewProposal;
@@ -79,13 +80,9 @@ export default function RememberRuleSection({
     IdentityCorrectionRuleRevisionRow[] | null
   >(null);
   const [done, setDone] = useState<ReapplySummary | null>(null);
-  const busy = useReapplyLedgerStore((state) => state.busy[projectId] === true);
-  const allPending = useReapplyLedgerStore(
-    (state) => state.pending[projectId] ?? NO_PENDING,
-  );
-  const pending = useMemo(
-    () => allPending.filter(({ kind }) => kind === "learn"),
-    [allPending],
+  const { key, busy, pending, deferred } = usePendingReapply(
+    projectId,
+    "learn",
   );
   const mounted = useRef(true);
   useEffect(() => {
@@ -94,11 +91,6 @@ export default function RememberRuleSection({
       mounted.current = false;
     };
   }, []);
-
-  // 反映できていない「覚える」の控えを、作品設定から 1 回だけ読む（アプリを閉じても残る）。
-  useEffect(() => {
-    void useReapplyLedgerStore.getState().hydrate(projectId);
-  }, [projectId]);
 
   const targetKey = target ? `${target.surface}\u0000${target.entryId}` : null;
   const load = useCallback(async () => {
@@ -141,13 +133,23 @@ export default function RememberRuleSection({
   const shown = state && (state.kind === "learn" || previousName !== null);
 
   const reapply = useCallback(
-    async (entries: readonly PendingReapply[]) => {
+    async (
+      entries: readonly PendingReapply[],
+      isCurrent = captureReapplyScope(projectId)?.key === key
+        ? captureRuleWorkspace(projectId)
+        : null,
+    ) => {
       setDone(null);
+      if (!isCurrent) return load();
       const { summaries, failed, reloadFailed } = await reapplyRuleRevisions(
         projectId,
         entries,
-        { refreshReview: refreshCodexStructureReviewAfterRuleReapply },
+        {
+          refreshReview: refreshCodexStructureReviewAfterRuleReapply,
+          isCurrent,
+        },
       );
+      if (!reloadFailed && !isCurrent()) return;
       // 読み直しに失敗すると確認画面の中身ごと消えるので、画面の外に知らせる。
       if (!failed && reloadFailed) {
         toast.warning(t("codex.rememberRule.reloadFailed"));
@@ -156,21 +158,25 @@ export default function RememberRuleSection({
         setDone(summaries.learn);
       }
     },
-    [projectId, t],
+    [key, load, projectId, t],
   );
 
   const remember = useCallback(async () => {
     const ledger = useReapplyLedgerStore.getState();
-    if (!target || !state || ledger.busy[projectId]) return;
+    if (!target || !state) return;
+    const workspace = captureReapplyScope(projectId);
+    if (workspace && ledger.busy[workspace.key]) return;
+    const isCurrent = captureRuleWorkspace(projectId);
+    if (!isCurrent || !workspace) return load();
     // 規則を読む前に印を立て、二重に押せないようにする。
-    ledger.setBusy(projectId, true);
+    ledger.setBusy(workspace.key, true);
     setDone(null);
-    let written: IdentityCorrectionRuleRevisionRow;
+    let queued: PendingReapply | undefined;
     try {
       const fresh = await listIdentityCorrectionRules(projectId);
+      if (!isCurrent()) return;
       if (hasSurfaceLinkRule(fresh, "cannot-link-surface", target)) {
         toast.error(t("codex.rememberExclusion.negativeConflict"));
-        ledger.setBusy(projectId, false);
         return;
       }
       const now = rememberRuleState(
@@ -182,7 +188,6 @@ export default function RememberRuleSection({
       if (now === null || !sameState(now, state)) {
         // 表示中の形と違う。「覚える」の押下で黙って置き換えたりせず、区画を更新するだけにする。
         if (mounted.current) setRules(fresh);
-        ledger.setBusy(projectId, false);
         return;
       }
       const fields: IdentityCorrectionRuleFields = {
@@ -191,7 +196,7 @@ export default function RememberRuleSection({
         surfaceText: target.surface,
         entryId: target.entryId,
       };
-      written =
+      const written =
         now.kind === "replace"
           ? await supersedeIdentityCorrectionRule(
               projectId,
@@ -199,7 +204,10 @@ export default function RememberRuleSection({
               fields,
             )
           : await createIdentityCorrectionRule(projectId, fields);
+      await ledger.add(workspace, written.id, "learn");
+      queued = { id: written.id, kind: "learn" };
     } catch (error) {
+      if (!isCurrent()) return;
       toast.error(
         t(
           isSurfaceLinkRuleConflict(error)
@@ -207,14 +215,16 @@ export default function RememberRuleSection({
             : "common.error",
         ),
       );
-      ledger.setBusy(projectId, false);
       return;
+    } finally {
+      if (!queued || !isCurrent()) ledger.setBusy(workspace.key, false);
     }
-    await ledger.add(projectId, written.id, "learn");
-    await reapply([{ id: written.id, kind: "learn" }]);
-  }, [existingEntryIds, projectId, reapply, state, t, target]);
+    if (isCurrent()) await reapply([queued], isCurrent);
+  }, [existingEntryIds, load, projectId, reapply, state, t, target]);
 
-  const showFailed = !busy && pending.length > 0;
+  const hasFailure = pending.some(({ id }) => !deferred?.has(id));
+  const showRetry =
+    !busy && pending.length > 0 && captureRuleWorkspace(projectId) !== null;
   const exclusion =
     includeExclusion && proposal.status === "rejected" ? (
       <RememberExclusionSection
@@ -225,7 +235,7 @@ export default function RememberRuleSection({
         reapply={reapply}
       />
     ) : null;
-  if (!shown && !done && !busy && !showFailed) return exclusion;
+  if (!shown && !done && !busy && !showRetry) return exclusion;
 
   const rememberSection = (
     <section
@@ -281,13 +291,13 @@ export default function RememberRuleSection({
           reasonTestIdPrefix="codex-remember-rule-not-fixed-"
         />
       )}
-      {showFailed && (
+      {showRetry && (
         <div
-          role="alert"
+          role={hasFailure ? "alert" : undefined}
           className="flex items-center justify-between gap-2"
-          data-testid="codex-remember-rule-failed"
+          data-testid={hasFailure ? "codex-remember-rule-failed" : undefined}
         >
-          <span>{t("codex.rememberRule.failed")}</span>
+          {hasFailure && <span>{t("codex.rememberRule.failed")}</span>}
           <button
             type="button"
             className="shrink-0 rounded px-1.5 py-0.5 text-primary hover:bg-primary/10 disabled:opacity-40"

@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
 
+mod attribution_v2;
+
 // ─── Schema types ────────────────────────────────────────────────────────────
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -3668,6 +3670,7 @@ pub(crate) mod tests {
     use grimodex_core::summary_document::summary_doc_from_plain;
     use rusqlite::Connection;
 
+    mod attribution_report_v2;
     mod phase_detail_hidden;
     mod summary_attribution_fixture;
     mod summary_documents;

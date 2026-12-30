@@ -15,7 +15,8 @@ use grimodex_core::chronicle_time::{
 };
 use grimodex_core::snapshots::codex_summary;
 use grimodex_core::summary_document::{
-    normalize_summary_for_storage, summary_plain, AiMarkAttrs, SummaryOrigin,
+    is_summary_document, is_valid_stored_summary, normalize_summary_for_storage, summary_plain,
+    AiMarkAttrs, SummaryOrigin,
 };
 use grimodex_core::undo_journal::{
     advance_codex_replay_token, checked_codex_source, codex_journal_snapshot,
@@ -1722,12 +1723,16 @@ fn renderer_codex_request_hash<T: Serialize>(
     payload: &T,
     context: &RendererCanonicalWriteContext,
     tags: Option<&[String]>,
+    stored_summary: bool,
 ) -> anyhow::Result<String> {
     let mut payload = serde_json::to_value(payload)?;
     if let Some(object) = payload.as_object_mut() {
         object.remove("requestId");
         object.remove("sessionId");
         object.remove("timelapseDocStepCoverage");
+        if stored_summary {
+            object.insert("summaryForm".into(), json!("stored"));
+        }
     }
     let mut context = serde_json::to_value(context)?;
     if let Some(object) = context.as_object_mut() {
@@ -2152,12 +2157,57 @@ fn ensure_mcp_replay_surface(
 const LANE_SUMMARY_MODEL: &str = "__lane_summary__";
 const LANE_CONTENT_MODEL: &str = "__lane_content__";
 
+#[derive(Clone, Debug)]
+enum SummaryForm {
+    Stored,
+}
+
+// 欄の省略だけを None とし、明示された null は文字列として拒む。
+fn stored_summary_form<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<SummaryForm>, D::Error> {
+    match String::deserialize(deserializer)?.as_str() {
+        "stored" => Ok(Some(SummaryForm::Stored)),
+        _ => Err(serde::de::Error::custom("summaryForm must be stored")),
+    }
+}
+
 enum SummaryWriter {
     Ai,
     Unmarked,
+    Text,
 }
 
 impl SummaryWriter {
+    fn renderer(
+        form: Option<SummaryForm>,
+        summary: Option<&str>,
+        context: &RendererCanonicalWriteContext,
+        create: bool,
+        require_scan_staging: bool,
+    ) -> anyhow::Result<Self> {
+        let Some(SummaryForm::Stored) = form else {
+            return Ok(Self::Text);
+        };
+        anyhow::ensure!(
+            !(create && require_scan_staging)
+                && context.authority_route != "interactive-agent-command"
+                && !is_renderer_replay(Some(context)),
+            "summaryForm is not accepted for this write"
+        );
+        let value = summary.ok_or_else(|| anyhow::anyhow!("summaryForm requires summary"))?;
+        // 別作品からの複写だけは旧文書も作成時に正規化する。
+        // 作成は、読める文書（非正規の余白やキー順を含む）も正規化して保存する（master と同じ）。
+        // 読めない文書と、更新の非正規の文書は拒む。
+        let copy = create && context.origin == NarrativeChangeOrigin::Import;
+        let readable_create = create && is_summary_document(value);
+        anyhow::ensure!(
+            copy || readable_create || is_valid_stored_summary(value),
+            "summaryForm requires a canonical document or legacy text"
+        );
+        Ok(Self::Unmarked)
+    }
+
     fn origin<'a>(
         &self,
         timestamp: &'a str,
@@ -2166,6 +2216,7 @@ impl SummaryWriter {
         trace_id: Option<&'a str>,
     ) -> SummaryOrigin<'a> {
         match self {
+            Self::Text => SummaryOrigin::Text,
             Self::Unmarked => SummaryOrigin::Unmarked,
             Self::Ai => SummaryOrigin::Ai(AiMarkAttrs {
                 timestamp,
@@ -2601,7 +2652,7 @@ pub(crate) fn apply_codex_entry_patch_in_tx(
     conn: &rusqlite::Connection,
     input: CodexEntryPatchTxInput<'_>,
 ) -> anyhow::Result<CodexEntryPatchTxResult> {
-    patch_codex_entry(conn, input, None, SummaryWriter::Unmarked)
+    patch_codex_entry(conn, input, None, SummaryWriter::Text)
 }
 
 fn ensure_alias_storage_shape(field: &str, raw: &str) -> anyhow::Result<()> {
@@ -4088,6 +4139,8 @@ pub fn renderer_codex_create_impl(
 pub struct RendererCodexCreateWire {
     #[serde(flatten)]
     pub payload: AgentCodexCreatePayload,
+    #[serde(default, deserialize_with = "stored_summary_form")]
+    summary_form: Option<SummaryForm>,
     pub link_receipt_id: Option<String>,
     #[serde(default)]
     pub require_scan_staging: bool,
@@ -4100,6 +4153,13 @@ pub fn renderer_codex_create_wire_impl(
 ) -> anyhow::Result<Value> {
     let payload = wire.payload;
     validate_renderer_codex_identity(&payload.project_id, &payload.session_id, &context)?;
+    let writer = SummaryWriter::renderer(
+        wire.summary_form,
+        payload.summary.as_deref(),
+        &context,
+        true,
+        wire.require_scan_staging,
+    )?;
     agent_codex_create_internal(
         db,
         payload,
@@ -4107,7 +4167,7 @@ pub fn renderer_codex_create_wire_impl(
         Some(context),
         wire.require_scan_staging,
         wire.link_receipt_id,
-        SummaryWriter::Unmarked,
+        writer,
     )
 }
 
@@ -4140,7 +4200,13 @@ fn agent_codex_create_internal(
             if let Some(id) = &link_receipt_id {
                 fingerprint["linkReceiptId"] = json!(id);
             }
-            renderer_codex_request_hash("renderer_agent_codex_create", &fingerprint, context, tags)?
+            renderer_codex_request_hash(
+                "renderer_agent_codex_create",
+                &fingerprint,
+                context,
+                tags,
+                matches!(writer, SummaryWriter::Unmarked),
+            )?
         }
         None => codex_create_request_hash(&payload, tags)?,
     };
@@ -4437,6 +4503,8 @@ pub fn renderer_codex_update_impl(
 pub struct RendererCodexUpdateWire {
     #[serde(flatten)]
     pub payload: AgentCodexUpdatePayload,
+    #[serde(default, deserialize_with = "stored_summary_form")]
+    summary_form: Option<SummaryForm>,
     #[serde(default)]
     pub require_scan_staging: bool,
 }
@@ -4448,6 +4516,13 @@ pub fn renderer_codex_update_wire_impl(
 ) -> anyhow::Result<Value> {
     let payload = wire.payload;
     validate_renderer_codex_identity(&payload.project_id, &payload.session_id, &context)?;
+    let writer = SummaryWriter::renderer(
+        wire.summary_form,
+        payload.summary.as_deref(),
+        &context,
+        false,
+        wire.require_scan_staging,
+    )?;
     agent_codex_update_internal(
         db,
         payload,
@@ -4455,7 +4530,7 @@ pub fn renderer_codex_update_wire_impl(
         None,
         Some(context),
         wire.require_scan_staging,
-        SummaryWriter::Unmarked,
+        writer,
     )
 }
 
@@ -4478,6 +4553,7 @@ fn agent_codex_update_internal(
             &payload,
             context,
             tags,
+            matches!(writer, SummaryWriter::Unmarked),
         )?),
         None => request_id
             .map(|_| codex_update_request_hash(&payload, tags))
@@ -4899,7 +4975,7 @@ fn agent_codex_delete_internal(
                 payload: &payload,
                 collect_links,
             };
-            renderer_codex_request_hash("renderer_agent_codex_delete", &wire, context, None)
+            renderer_codex_request_hash("renderer_agent_codex_delete", &wire, context, None, false)
         })
         .transpose()?;
     let idempotency_request = request_hash
@@ -5587,6 +5663,22 @@ pub fn agent_propose_scene_body_impl(
         let result = (|| -> anyhow::Result<ProseStageResult> {
             if let Some(saved) = load_idempotent_response(conn, &request)? {
                 return Ok(serde_json::from_value(saved)?);
+            }
+            let linked_scope_mismatch: bool = conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1
+                    FROM session_work_task_links l
+                    JOIN session_work_tasks t ON t.task_id = l.task_id
+                    JOIN session_work_plans p ON p.plan_id = t.plan_id AND p.project_id = t.project_id
+                    WHERE l.kind = 'tool_call' AND l.effect = 'stage'
+                      AND l.ref_id = ?1
+                      AND p.project_id <> ?2
+                )",
+                rusqlite::params![staging_id, payload.project_id],
+                |row| row.get(0),
+            )?;
+            if linked_scope_mismatch {
+                return Err(crate::session_work::SessionWorkError::Conflict.into());
             }
             let (base_version, source_uri): (i64, Option<String>) = conn.query_row(
                 "SELECT version, source_uri FROM tree_nodes
@@ -12764,6 +12856,7 @@ pub fn agent_event_relation_mutate_with_authority_impl(
 #[cfg(test)]
 pub(crate) mod tests {
     mod snapshot_reach;
+    mod summary_form;
     mod summary_history;
 
     use super::*;
@@ -16787,6 +16880,7 @@ pub(crate) mod tests {
             &db,
             RendererCodexUpdateWire {
                 payload: undo,
+                summary_form: None,
                 require_scan_staging: false,
             },
             codex_history_renderer_context(&db, NarrativeChangeOrigin::Undo, Some(&updated)),
@@ -16878,6 +16972,7 @@ pub(crate) mod tests {
             &db,
             RendererCodexUpdateWire {
                 payload: undo,
+                summary_form: None,
                 require_scan_staging: false,
             },
             codex_history_renderer_context(&db, NarrativeChangeOrigin::Undo, Some(&updated)),
@@ -18924,6 +19019,81 @@ pub(crate) mod tests {
         .expect("codex with a reserved assistant row as source");
         assert_eq!(table_count(&db, "snippets"), 1);
         assert_eq!(table_count(&db, "codex_entries"), 1);
+    }
+
+    #[test]
+    fn session_tasks_proposal_checks_linked_project_before_insert() {
+        // 書き手の ID（recorder の UUID）は会話の ID ではないため、ここでは会話を照合しない。
+        // 会話の照合は link の書込み時（require_plan_chat）で行う。
+        let run = |linked: bool, linked_project_differs: bool, outcome: &str| {
+            let db = test_db();
+            let project = insert_project(&db);
+            let other_project = insert_project(&db);
+            let scene = insert_scene(&db, &project);
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO chat_sessions (id, project_id) VALUES ('stage-chat', ?1)",
+                    [&project],
+                )?;
+                if linked {
+                    let task_project = if linked_project_differs {
+                        &other_project
+                    } else {
+                        &project
+                    };
+                    let plan_chat = if linked_project_differs {
+                        "other-project-chat"
+                    } else {
+                        "stage-chat"
+                    };
+                    if plan_chat != "stage-chat" {
+                        conn.execute(
+                            "INSERT INTO chat_sessions (id, project_id) VALUES (?1, ?2)",
+                            rusqlite::params![plan_chat, task_project],
+                        )?;
+                    }
+                    conn.execute(
+                        "INSERT INTO session_work_plans(plan_id, project_id, chat_session_id, status)
+                         VALUES ('stage-plan', ?1, ?2, 'active')",
+                        rusqlite::params![task_project, plan_chat],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO session_work_tasks(task_id, plan_id, project_id, position, title, status)
+                         VALUES ('stage-task', 'stage-plan', ?1, 0, 'Task', 'ready')",
+                        [task_project],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO session_work_task_links(task_id, kind, ref_id, effect, outcome)
+                         VALUES ('stage-task', 'tool_call', 'linked-stage', 'stage', ?1)",
+                        [outcome],
+                    )?;
+                }
+                Ok(())
+            }).unwrap();
+            let input = json!({
+                "stagingId": "linked-stage", "projectId": project, "sceneId": scene,
+                "sessionId": "recorder-writer", "sourceSurface": "in-app-agent", "proposedContent": "text",
+                "mode": "append"
+            });
+            let result = agent_propose_scene_body_impl(&db, serde_json::from_value(input).unwrap());
+            (db, result)
+        };
+
+        let (db, result) = run(true, false, "pending");
+        assert!(result.is_ok(), "same-project linked staging must insert");
+        assert_eq!(table_count(&db, "prose_staging"), 1);
+
+        let (db, result) = run(true, true, "pending");
+        assert!(result.unwrap_err().to_string().contains("conflict"));
+        assert_eq!(table_count(&db, "prose_staging"), 0);
+
+        let (db, result) = run(true, true, "proposed");
+        assert!(result.unwrap_err().to_string().contains("conflict"));
+        assert_eq!(table_count(&db, "prose_staging"), 0);
+
+        let (db, result) = run(false, false, "pending");
+        assert!(result.is_ok(), "unlinked staging must retain existing behavior");
+        assert_eq!(table_count(&db, "prose_staging"), 1);
     }
 
     #[test]
@@ -27547,6 +27717,7 @@ pub(crate) mod tests {
                     &db,
                     RendererCodexUpdateWire {
                         payload: patch,
+                        summary_form: None,
                         require_scan_staging: false,
                     },
                     codex_history_renderer_context(&db, origin, receipt),

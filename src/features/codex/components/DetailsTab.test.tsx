@@ -928,6 +928,49 @@ describe("DetailsTab Phase preview", () => {
     expect(phaseState.updatePhase).toHaveBeenCalledOnce();
   });
 
+  it.each(["明示", "継承"] as const)(
+    "%s概要は別の窓が編集中なら読み取り専用",
+    (summaryKind) => {
+      phaseState.phasesByEntry["entry-1"] = [
+        {
+          ...phase,
+          summaryOverride: summaryKind === "明示" ? "段階の概要" : null,
+        },
+      ];
+      render(
+        <DetailsTab
+          entry={entry}
+          readOnly
+          draftContextModeRef={{ current: entry.contextMode }}
+          summary={entry.summary ?? ""}
+          onSummaryChange={vi.fn()}
+          onContentChange={vi.fn()}
+        />,
+      );
+
+      const field = screen.getByTestId("codex-phase-summary");
+      expect(field).toHaveAttribute("readonly");
+      act(() => fireEvent.change(field, { target: { value: "変更" } }));
+      expect(phaseState.updatePhase).not.toHaveBeenCalled();
+    },
+  );
+
+  it("通常の詳細窓では時期の概要を編集できる", () => {
+    render(
+      <DetailsTab
+        entry={entry}
+        draftContextModeRef={{ current: entry.contextMode }}
+        summary={entry.summary ?? ""}
+        onSummaryChange={vi.fn()}
+        onContentChange={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId("codex-phase-summary")).not.toHaveAttribute(
+      "readonly",
+    );
+  });
+
   it("forces the content editor read-only while previewing an exact Phase", () => {
     useCodexStore.setState({ previewPhaseByEntry: { [entry.id]: phase.id } });
     render(

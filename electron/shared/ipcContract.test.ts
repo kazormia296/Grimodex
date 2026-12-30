@@ -11736,11 +11736,8 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     expect(linked.ok).toBe(true);
   });
 
-  // No tool or wrapper calls agent_codex_mutate, so Main issues no capability
-  // for it. Its refusal of the scan import flag is pinned at this layer.
-  it("agent_codex_mutate: requireScanStaging はどの深さでも拒み、backend を呼ばない", async () => {
-    const { backend, calls } = fakeBackend();
-    const payload = {
+  function agentCodexPayload() {
+    return {
       requestId: "mutate-request-1",
       eventUid: "mutate-event-1",
       origin: "ai-apply",
@@ -11768,6 +11765,122 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       sessionId: "s1",
       entryId: "e1",
     };
+  }
+
+  it.each(["agent_codex_create", "agent_codex_update", "agent_codex_mutate"])(
+    "%s はどの深さの summaryForm も拒む",
+    async (command) => {
+      const { backend, calls } = fakeBackend();
+      const payload = agentCodexPayload();
+      const send = (extra: Record<string, unknown>) =>
+        dispatchInvoke(
+          command,
+          { payload: { ...payload, ...extra } },
+          { backend, shell: noShell },
+        );
+      expect(await send({})).toMatchObject({ ok: true });
+      for (const extra of [
+        { summaryForm: "stored" },
+        { fields: { summaryForm: "stored" } },
+        { fields: [{ summaryForm: null }] },
+      ]) {
+        expect.soft(await send(extra)).toMatchObject({
+          ok: false,
+          error: expect.stringContaining(
+            `invalid args \`summaryForm\` for command \`${command}\``,
+          ),
+        });
+      }
+      expect(calls).toHaveLength(1);
+    },
+  );
+
+  describe.each(["codex_create", "codex_update"])(
+    "%s の summaryForm",
+    (command) => {
+      const identity = mutationIdentity("summary");
+      const replay = {
+        ...identity,
+        authorityRoute: "history-replay",
+        origin: "redo",
+        caller: "undo-redo-command",
+        controls: [
+          "original-transaction",
+          "journal-lineage",
+          "typed-writer",
+          "occ",
+          "change-event",
+          "change-feed",
+        ],
+        originalTransactionId: "transaction",
+        undoJournalId: "journal",
+      };
+      it("指定なしと文字列の保存値をそのまま渡す", async () => {
+        const { backend, calls } = fakeBackend();
+        for (const payload of [
+          identity,
+          replay,
+          { ...identity, summaryForm: "stored", summary: "" },
+        ]) {
+          expect(
+            await dispatchInvoke(
+              command,
+              { payload },
+              { backend, shell: noShell },
+            ),
+          ).toMatchObject({ ok: true });
+          expect(calls.at(-1)?.args).toStrictEqual([payload]);
+        }
+      });
+      it.each([
+        ...["text", "", 0, false, null, undefined].map((summaryForm) => ({
+          ...identity,
+          summaryForm,
+          summary: "文",
+        })),
+        { ...identity, summaryForm: "stored" },
+        { ...identity, summaryForm: "stored", summary: null },
+        { ...replay, summaryForm: "stored", summary: "文" },
+      ])(
+        "$origin: $summaryForm と $summary の組み合わせを拒む",
+        async (payload) => {
+          const { backend, calls } = fakeBackend();
+          expect(
+            await dispatchInvoke(
+              command,
+              { payload },
+              { backend, shell: noShell },
+            ),
+          ).toMatchObject({
+            ok: false,
+            error: expect.stringContaining(
+              `invalid args \`summaryForm\` for command \`${command}\``,
+            ),
+          });
+          expect(calls).toHaveLength(0);
+        },
+      );
+    },
+  );
+
+  it("codex_mutate は summaryForm をそのまま渡す", async () => {
+    const { backend, calls } = fakeBackend();
+    const payload = { ...mutationIdentity("phase"), summaryForm: "stored" };
+    expect(
+      await dispatchInvoke(
+        "codex_mutate",
+        { payload },
+        { backend, shell: noShell },
+      ),
+    ).toMatchObject({ ok: true });
+    expect(calls).toEqual([{ method: "codexMutate", args: [payload] }]);
+  });
+
+  // No tool or wrapper calls agent_codex_mutate, so Main issues no capability
+  // for it. Its refusal of the scan import flag is pinned at this layer.
+  it("agent_codex_mutate: requireScanStaging はどの深さでも拒み、backend を呼ばない", async () => {
+    const { backend, calls } = fakeBackend();
+    const payload = agentCodexPayload();
     const send = (extra: Record<string, unknown>) =>
       dispatchInvoke(
         "agent_codex_mutate",
@@ -16028,6 +16141,70 @@ describe("runAiAuditAppendBatch (the sink's way into ai_audit_append_batch, MP-3
     return { backend, calls };
   }
 
+  const injectedPayload = {
+    captureState: "complete",
+    appVersion: "1.2.3",
+    conversationId: "chat-1",
+    inputId: "input-1",
+    turnId: "o-1",
+    midTurn: true,
+  };
+
+  function injectedBatch(payload: Record<string, unknown>) {
+    return {
+      expectedWorkspacePath: "/ws",
+      projectId: "p",
+      events: [
+        { ...event, eventType: "request.dispatched" },
+        {
+          ...event,
+          eventId: "e-2",
+          eventType: "request.input.injected",
+          payload,
+        },
+      ],
+    };
+  }
+
+  it.each(["conversationId", "inputId", "turnId", "midTurn"])(
+    "差し込みの %s が欠けた batch は Native に渡さない",
+    async (key) => {
+      const { backend, calls } = appendBackend();
+      const payload: Record<string, unknown> = { ...injectedPayload };
+      delete payload[key];
+      await expect(
+        runAiAuditAppendBatch(backend, injectedBatch(payload)),
+      ).rejects.toThrow(key);
+      expect(calls).toEqual([]);
+    },
+  );
+
+  it.each([
+    ["余分な欄", { request: { text: "extra" } }],
+    ["129 文字の inputId", { inputId: "a".repeat(129) }],
+    ["絵文字 129 文字の inputId", { inputId: "😀".repeat(129) }],
+  ] as const)("汎用 append で差し込みの %s を拒否する", async (_, extra) => {
+    const { backend, calls } = appendBackend();
+    await expect(
+      NAPI_COMMANDS.ai_audit_append_batch.run(
+        backend,
+        injectedBatch({ ...injectedPayload, ...extra }),
+        { backend, shell: {} },
+      ),
+    ).rejects.toThrow(/request\.input\.injected/);
+    expect(calls).toEqual([]);
+  });
+
+  it("差し込みの inputId は 128 文字まで Native に渡す", async () => {
+    const { backend, calls } = appendBackend();
+    const args = injectedBatch({
+      ...injectedPayload,
+      inputId: "😀".repeat(128),
+    });
+    await runAiAuditAppendBatch(backend, args);
+    expect(calls).toEqual([["/ws", "p", args.events]]);
+  });
+
   it("makes the same call as the NAPI entry for the same arguments", async () => {
     const args = {
       expectedWorkspacePath: "/ws",
@@ -16127,6 +16304,32 @@ describe("resolveRequiredAiKeyAndSettings is shared, not copied (MP-3b, DR-MP3-1
     ).rejects.toThrow("IPC_SECRETS_UNAVAILABLE");
     expect(settingsReads).toHaveLength(1);
   });
+});
+
+it("作者の前後関係の一覧は skipBrokenRows の真偽値だけを追加で受ける", async () => {
+  const list = vi.fn(async () => "[]");
+  const backend = {
+    narrativeAuthorOrderList: list,
+  } as unknown as NapiBackendLike;
+  const run = (args: object) =>
+    NAPI_COMMANDS.narrative_author_order_list.run(
+      backend,
+      { projectId: "p", ...args },
+      {} as never,
+    );
+  await run({});
+  expect(list).toHaveBeenCalledExactlyOnceWith("p");
+  for (const skipBrokenRows of [false, true]) {
+    await run({ skipBrokenRows });
+    expect(list).toHaveBeenLastCalledWith("p", skipBrokenRows);
+  }
+  for (const skipBrokenRows of [null, undefined, 0, "true", {}, []]) {
+    await expect(run({ skipBrokenRows })).rejects.toThrow(/boolean/);
+  }
+  await expect(run({ skipBrokenRows: true, extra: false })).rejects.toThrow(
+    /unknown field/,
+  );
+  expect(list).toHaveBeenCalledTimes(3);
 });
 
 describe("作者の前後関係の端が null の場合", () => {

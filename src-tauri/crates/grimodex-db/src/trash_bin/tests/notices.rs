@@ -131,13 +131,9 @@ fn 場面の控えない紐づけは種類と実数で知らせる() -> anyhow::
     )?;
     assert_eq!(
         not_saved(&result),
-        rows(&[
-            ("chatSession", 1),
-            ("scenePin", 2),
-            ("snippetScene", 1),
-            ("versions", 1)
-        ])
+        rows(&[("chatSession", 1), ("snippetScene", 1), ("versions", 1)])
     );
+    assert!(!result.skipped_links.iter().any(|row| row.kind == "scenePin"));
     assert!(result.broken_links.is_empty(), "{:?}", result.broken_links);
     Ok(())
 }

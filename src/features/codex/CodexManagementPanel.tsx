@@ -1017,7 +1017,12 @@ export function CodexManagementPanel({
           },
         );
         if (!data || !isCurrentMutationAuthority(authority)) return;
-        const newEntry = await create(data).catch(() => undefined);
+        const newEntry = await create(
+          data,
+          typeof data.summary === "string"
+            ? { summaryForm: "stored" }
+            : undefined,
+        ).catch(() => undefined);
         if (!newEntry) return;
         // 詳細欄に入力中なら選択を移さず、写しは一覧に出す。
         const active = document.activeElement;

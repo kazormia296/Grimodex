@@ -2,6 +2,11 @@ import type {
   ChronicleRelation,
   ChronicleScenePosition,
 } from "../features/chronicle/chronicleOrder.js";
+import type { projectAuthorOrders } from "./chronicleAuthorOrders.js";
+
+type AuthorOrders = ReturnType<typeof projectAuthorOrders> & {
+  omitted?: number;
+};
 
 interface ChronicleListRow<Row> {
   row: Row;
@@ -10,7 +15,97 @@ interface ChronicleListRow<Row> {
   dated: boolean;
 }
 
+// Token boundaries can change when rows are joined. Recount whole prefixes.
+function fitPrefix<T extends { tokensUsed: number }>(
+  best: T,
+  high: number,
+  target: number,
+  measure: (keep: number) => T,
+) {
+  let low = 0;
+  while (high - low > 1) {
+    const middle = Math.floor((low + high) / 2);
+    const candidate = measure(middle);
+    if (candidate.tokensUsed <= target) {
+      best = candidate;
+      low = middle;
+    } else {
+      high = middle;
+    }
+  }
+  return best;
+}
+
+function orderPrefix(orders: AuthorOrders, keep: number): AuthorOrders {
+  const { registered, inferred } = orders;
+  return {
+    ...orders,
+    registered: registered.slice(0, keep),
+    inferred: inferred.slice(0, Math.max(0, keep - registered.length)),
+    omitted: (orders.omitted ?? 0) + registered.length + inferred.length - keep,
+  };
+}
+
+// 結合した JSON を測る。登録を先に残し、推移を含めて組の途中では切らない。
+export function fitChronicleResult<Body extends object>(
+  body: Body,
+  orders: AuthorOrders | undefined,
+  cap: number | undefined,
+  countTokens: (text: string) => number,
+  header?: object,
+) {
+  const measure = (authorOrders?: AuthorOrders) => {
+    const content: Body & { authorOrders?: AuthorOrders } = authorOrders
+      ? { ...(header ?? body), authorOrders, ...body }
+      : body;
+    return { content, tokensUsed: countTokens(JSON.stringify(content)) };
+  };
+  const full = measure(orders);
+  if (!orders || cap === undefined || full.tokensUsed <= cap) return full;
+  const prefix = (keep: number) => measure(orderPrefix(orders, keep));
+  const empty = prefix(0);
+  if (empty.tokensUsed > cap) return measure();
+  return fitPrefix(
+    empty,
+    orders.registered.length + orders.inferred.length,
+    cap,
+    prefix,
+  );
+}
+
 export function fitChronicleList<Header extends { currentScene: unknown }, Row>(
+  header: Header,
+  rows: readonly ChronicleListRow<Row>[],
+  resultTokenCap: number | undefined,
+  countTokens: (text: string) => number,
+  orders?: AuthorOrders,
+) {
+  const base = fitEvents(header, rows, resultTokenCap, countTokens);
+  if (!orders) return base;
+  // 一覧の既存の欄順を保ったまま、出来事を選び終えてから残りを使う。
+  const fitted = fitChronicleResult(
+    base.content,
+    orders,
+    resultTokenCap,
+    countTokens,
+    header,
+  );
+  if (resultTokenCap === undefined || fitted.content.authorOrders)
+    return fitted;
+  // 全件が上限ぎりぎりの場合だけ、省略数の分を確保して選び直す。
+  const counted = fitEvents(
+    { ...header, authorOrders: orderPrefix(orders, 0) },
+    rows,
+    resultTokenCap,
+    countTokens,
+  );
+  return counted.tokensUsed > resultTokenCap ||
+    (base.content.events.length && !counted.content.events.length)
+    ? base
+    : counted;
+}
+
+function fitEvents<Header extends { currentScene: unknown }, Row>(
   header: Header,
   rows: readonly ChronicleListRow<Row>[],
   resultTokenCap: number | undefined,
@@ -77,20 +172,10 @@ export function fitChronicleList<Header extends { currentScene: unknown }, Row>(
   const fitted = measure(rank.size);
   if (fitted.tokensUsed <= target) return fitted;
 
-  // Token boundaries can change when rows are joined. Check prefixes of the
-  // insertion order so removing the last additions takes at most log(n) recounts.
-  let best = { content: empty, tokensUsed: emptyTokens };
-  let low = 0;
-  let high = rank.size;
-  while (high - low > 1) {
-    const middle = Math.floor((low + high) / 2);
-    const candidate = measure(middle);
-    if (candidate.tokensUsed <= target) {
-      best = candidate;
-      low = middle;
-    } else {
-      high = middle;
-    }
-  }
-  return best;
+  return fitPrefix(
+    { content: empty, tokensUsed: emptyTokens },
+    rank.size,
+    target,
+    measure,
+  );
 }
