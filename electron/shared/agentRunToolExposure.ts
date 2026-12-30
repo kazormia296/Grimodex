@@ -51,6 +51,7 @@ const toolExposure = {
   apply_layout_preset: "none",
   propose_setting_change: "none",
   show_figure: "none",
+  show_page: "none",
 } satisfies Record<string, AgentRunToolExposure>;
 
 // 未対応の道具が 0 件でも、再開判定には unsupported を残す。

@@ -1,7 +1,9 @@
 //! Read-only planned event creation for the author's approval card.
 use std::collections::HashSet;
 
-use grimodex_core::chronicle_time::{require_event_date, ChronicleDateRange, ChronicleTimestamp};
+use grimodex_core::chronicle_time::{
+    validate_event_create_dates, ChronicleDateRange, ChronicleTimestamp,
+};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -79,7 +81,14 @@ fn preview_in_snapshot(
 ) -> anyhow::Result<AgentEventCreatePreviewResult> {
     validate_event_create_request(payload)?;
     let defaults = resolve_event_create_defaults(payload);
-    require_event_date(payload.start_time, &defaults.start_granularity)?;
+    validate_event_create_dates(
+        payload.start_time,
+        payload.start_minute,
+        &defaults.start_granularity,
+        payload.end_time,
+        payload.end_minute,
+        &defaults.end_granularity,
+    )?;
     let (start, end) = normalize_event_create_range(ChronicleDateRange {
         start: ChronicleTimestamp {
             day: payload.start_time,
@@ -360,6 +369,30 @@ mod tests {
     }
 
     #[test]
+    fn undated_preview_matches_saved_event() {
+        let after = assert_writer_matches_preview(
+            payload(
+                "undated",
+                json!({"startTime": null, "startGranularity": "none", "endGranularity": "none"}),
+            ),
+            &[],
+            &[],
+        );
+        assert_eq!(after["/startTime"], Value::Null);
+        assert_eq!(after["/endTime"], Value::Null);
+        assert_eq!(after["/startGranularity"], "none");
+        assert_eq!(after["/endGranularity"], "none");
+        assert_eq!(after["/precision"], "unknown");
+
+        let explicit = assert_writer_matches_preview(
+            payload("explicit", json!({"startTime": null, "precision": "exact"})),
+            &[],
+            &[],
+        );
+        assert_eq!(explicit["/precision"], "exact");
+    }
+
+    #[test]
     fn normalizes_coarse_minutes_and_none_endpoint() {
         let after = assert_writer_matches_preview(
             payload(
@@ -407,6 +440,22 @@ mod tests {
                 json!({"startGranularity": "none", "startMinute": 42}),
                 CHRONICLE_EVENT_DATE_REQUIRED,
             ),
+            (
+                json!({"startTime": null, "endTime": 11}),
+                CHRONICLE_EVENT_DATE_REQUIRED,
+            ),
+            (
+                json!({"startTime": null, "startMinute": 0}),
+                CHRONICLE_EVENT_DATE_REQUIRED,
+            ),
+            (
+                json!({"startTime": null, "endMinute": 0}),
+                CHRONICLE_EVENT_DATE_REQUIRED,
+            ),
+            (
+                json!({"endGranularity": "none", "endMinute": 121}),
+                CHRONICLE_EVENT_DATE_REQUIRED,
+            ),
             (json!({"endTime": 11}), "must not precede start timestamp"),
             (
                 json!({"startMinute": 1440}),
@@ -429,7 +478,7 @@ mod tests {
                 "FOREIGN KEY constraint failed",
             ),
             (
-                // 開始側の不正な粒度は、writer では日時の必須化の検査が先に拒む。
+                // 開始側の不正な粒度は、正規化前に拒む。
                 json!({"startGranularity": "week"}),
                 CHRONICLE_EVENT_DATE_REQUIRED,
             ),

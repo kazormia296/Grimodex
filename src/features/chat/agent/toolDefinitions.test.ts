@@ -21,7 +21,11 @@ import {
 describe("toolDefinitions", () => {
   it("legacy の全 tool が再開時の露出の分類表に載っている", () => {
     expect(Object.keys(AGENT_RUN_TOOL_EXPOSURE).sort()).toEqual(
-      [...AGENT_TOOLS.map(({ name }) => name), "show_figure"].sort(),
+      [
+        ...AGENT_TOOLS.map(({ name }) => name),
+        "show_figure",
+        "show_page",
+      ].sort(),
     );
   });
 
@@ -37,20 +41,23 @@ describe("toolDefinitions", () => {
     ]).toEqual([false, "none"]);
   });
 
-  it("requires a dated event with explicit precision and documents uncertainty handling", () => {
+  it("allows undated creates and documents precision for dated events", () => {
     const tools = new Map(AGENT_TOOLS.map((tool) => [tool.name, tool]));
     const create = tools.get("create_event")!;
     const update = tools.get("update_event")!;
-    expect(create.inputSchema.required).toEqual(
-      expect.arrayContaining(["startTime", "precision"]),
+    expect(create.inputSchema.required).toEqual(["title"]);
+    expect(create.inputSchema.properties.startGranularity.enum).toContain(
+      "none",
     );
     expect(create.inputSchema.properties.precision.enum).toEqual([
       "exact",
       "approx",
       "unknown",
     ]);
-    expect(create.description).toContain(
-      "provide an estimated date and express the uncertainty with precision",
+    expect(create.description).toContain("undated event in the holding area");
+    expect(create.description).toContain("supply startTime and precision");
+    expect(update.inputSchema.properties.startGranularity.enum).not.toContain(
+      "none",
     );
     expect(update.inputSchema.properties.precision.enum).toEqual([
       "exact",
@@ -202,7 +209,8 @@ describe("toolDefinitions", () => {
       expect(legacyNames).not.toContain(name);
     }
     expect(legacyNames).not.toContain("show_figure");
-    expect([...legacyNames, "show_figure"].sort()).toEqual(
+    expect(legacyNames).not.toContain("show_page");
+    expect([...legacyNames, "show_figure", "show_page"].sort()).toEqual(
       MANIFEST_TOOL_NAMES.filter(
         (name) => !SESSION_PLAN_TOOL_NAMES.includes(name),
       ).sort(),

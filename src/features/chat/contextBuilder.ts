@@ -1,4 +1,6 @@
 import type { Tiktoken } from "tiktoken/lite/init";
+import { CHAT_PAGES_OPEN } from "@/../electron/shared/chatPageAvailability";
+import { PAGE_INSTRUCTION } from "@/../electron/shared/chatPageTool";
 import { CHAT_FIGURES_OPEN } from "@/../electron/shared/chatFigureAvailability";
 import i18next from "@/lib/i18n";
 import type { TreeNodeData } from "@/features/tree/treeStore";
@@ -308,6 +310,7 @@ export interface BuildSystemPromptInput {
   /** Agent モードでは事前注入を優先し、今回の道具に応じた指示を L0 に加える。 */
   agentMode?: boolean;
   showFigureAvailable?: boolean;
+  showPageAvailable?: boolean;
   /**
    * ユーザーがプロジェクトごとに設定する、チャット用の追記カスタム指示
    * (project_settings: aiPrompt.custom.chat)。L0 baseText 末尾に追記され、
@@ -1114,9 +1117,7 @@ function buildSystemPromptWithActiveTokenMode(
   input: BuildSystemPromptInput,
 ): SystemPromptResult {
   const s = getChatSystemPrompts(input.lang ?? "ja");
-  // 伏線ブロックのラベルは catalog (lang 対応) だが、括弧/引用符/件 のタイポグラフィは
-  // 従来ハードコード日本語だった。en では straight quote / 半角括弧 / 件なし にする
-  // (ja は byte 不変 = 既存プロンプトキャッシュ温存)。
+  // 伏線の引用符・括弧・件数は英語だけ切り替え、日本語のキャッシュを維持する。
   const isEnLang = input.lang?.startsWith("en") ?? false;
   const fsQuote = (t: string) => (isEnLang ? `"${t}"` : `「${t}」`);
   const fsParen = (t: string) => (isEnLang ? `(${t})` : `（${t}）`);
@@ -1129,11 +1130,10 @@ function buildSystemPromptWithActiveTokenMode(
     : s.baseText;
   if (CHAT_FIGURES_OPEN && input.agentMode && input.showFigureAvailable)
     baseText += `\n\n${s.figureInstruction}`;
+  if (CHAT_PAGES_OPEN && input.agentMode && input.showPageAvailable)
+    baseText += `\n\n${PAGE_INSTRUCTION[input.lang === "en" ? "en" : "ja"]}`;
   let fixedPolicyText = "";
-  // Author/project instructions are intentional instructions, not reference
-  // data. Keep them outside <project_info> and give them a separate trim slot
-  // so a large but valid project configuration cannot make every request
-  // overflow the window.
+  // 作者の指示は資料の <project_info> と分けて、独立した枠で長さを調整する。
   const authorPolicyLines: string[] = [];
   if (input.project?.styleGuide?.trim()) {
     authorPolicyLines.push(

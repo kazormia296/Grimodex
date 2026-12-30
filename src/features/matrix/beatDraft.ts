@@ -1,3 +1,14 @@
+import {
+  parseChangePayload,
+  payloadString,
+  payloadStringArray,
+} from "@/features/concurrency/changeEventPayload";
+import { subscribeExternalWrites } from "@/features/concurrency/externalWriteListReloads";
+import {
+  beatInputKey,
+  beatInputScope,
+  type BeatInputScope,
+} from "@/features/editor/beat/beatInputState";
 import { guardBeatDraft } from "./beatDraftGuard";
 
 interface Draft {
@@ -12,20 +23,63 @@ interface Draft {
 }
 const drafts = new Map<string, Draft>();
 export const getBeatDraft = (field: string) => drafts.get(field);
-// 欄を閉じずに稿を解放する（列の非表示・Matrix の取外し）。保存中の稿は未発行分だけ取り消し、
-// 保存に失敗した稿は取消か再試行まで残す。
-export function finishBeatDrafts(match: (field: string) => boolean) {
+
+// 削除が確定した場面は保存中・保存失敗後の稿も開き直せない。
+export function finishBeatDrafts(
+  target:
+    | ((field: string) => boolean)
+    | (BeatInputScope & { deletedIds: readonly string[] }),
+) {
+  if (!drafts.size) return;
+  if (typeof target !== "function") {
+    const deleted = new Set(
+      target.deletedIds.map((id) => beatInputKey(target, id)),
+    );
+    for (const [field, draft] of [...drafts]) {
+      const scope = beatFieldPart(field, 0);
+      if (typeof scope === "string" && deleted.has(scope))
+        releaseBeatDraft(field, draft);
+    }
+    return;
+  }
+  // 列の非表示・Matrix の取外しでは、保存に失敗した稿は取消か再試行まで残す。
   for (const [field, draft] of [...drafts])
-    if (match(field) && !draft.failed) void finishBeatDraft(field, draft);
+    if (target(field) && !draft.failed) void finishBeatDraft(field, draft);
 }
-// 稿の field は [場面の範囲, 列] の JSON。列が読めなければ null。
-export function beatFieldColumn(field: string): unknown {
+
+// 稿の field は [場面の範囲, 列] の JSON。
+function beatFieldPart(field: string, index: 0 | 1): unknown {
   try {
-    return (JSON.parse(field) as unknown[])[1] ?? null;
+    return (JSON.parse(field) as unknown[])[index] ?? null;
   } catch {
     return null;
   }
 }
+export const beatFieldColumn = (field: string) => beatFieldPart(field, 1);
+
+// 再読込で行が消えただけでは破棄しない。外部の削除行は sceneId が null の場合もある。
+function watchDeletions() {
+  return subscribeExternalWrites((events) => {
+    const scope = beatInputScope();
+    const deletedIds: string[] = [];
+    for (const event of events) {
+      if (
+        event.projectId !== scope.projectId ||
+        event.domain !== "tree" ||
+        event.opType !== "tree.node.delete"
+      )
+        continue;
+      const payload = parseChangePayload(event.payload);
+      const id =
+        event.entityId ?? event.sceneId ?? payloadString(payload, "id");
+      if (id) deletedIds.push(id);
+      for (const child of payloadStringArray(payload, "deletedIds"))
+        deletedIds.push(child);
+    }
+    if (deletedIds.length) finishBeatDrafts({ ...scope, deletedIds });
+  });
+}
+let stopDeletions: (() => void) | undefined;
 
 export function markBeatDraft(field: string, text: string, close: () => void) {
   let draft = drafts.get(field);
@@ -33,6 +87,7 @@ export function markBeatDraft(field: string, text: string, close: () => void) {
     const id = crypto.randomUUID();
     draft = { id, generation: 0, text, close, release: guardBeatDraft(id) };
     drafts.set(field, draft);
+    stopDeletions ??= watchDeletions();
   }
   draft.text = text;
   draft.generation++;
@@ -72,6 +127,10 @@ export async function finishBeatDraft(
 export function releaseBeatDraft(field: string, draft: Draft) {
   if (drafts.get(field)?.id !== draft.id) return;
   drafts.delete(field);
+  if (!drafts.size) {
+    stopDeletions?.();
+    stopDeletions = undefined;
+  }
   draft.stopWatching?.();
   draft.release(drafts.size);
   draft.close?.();
