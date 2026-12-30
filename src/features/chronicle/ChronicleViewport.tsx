@@ -1667,7 +1667,7 @@ export function ChronicleViewport({
           data-testid="chronicle-undated-column-heading"
           className="pointer-events-none absolute right-0 top-0 z-20 flex h-8 w-[250px] items-center border-b border-l border-border bg-card px-3 text-xs font-medium text-muted-foreground"
         >
-          {t("chronicle.none", "なし")}
+          {t("chronicle.undatedColumn", "日付なし")}
         </div>
       )}
 

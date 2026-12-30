@@ -387,7 +387,7 @@ describe("ChronicleViewport geometry (real Chromium)", () => {
         column.getBoundingClientRect().left,
       );
       expect(mounted.getByTestId("undated-marker-label").textContent).toBe(
-        "なし",
+        "日付なし",
       );
       expect(
         mounted.container.querySelector('[data-causal-edge="e2|e-undated"]'),

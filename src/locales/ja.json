@@ -6400,6 +6400,7 @@
     "noScene": "場面がありません"
   },
   "chronicle": {
+    "undatedColumn": "日付なし",
     "newEvent": "新しいイベント",
     "untitled": "無題のイベント",
     "detail": {
