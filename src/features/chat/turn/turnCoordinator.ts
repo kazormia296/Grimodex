@@ -186,3 +186,49 @@ export function createTurnCoordinator(): TurnCoordinator {
     },
   };
 }
+
+export type KeyedTurnCoordinator = {
+  [K in keyof TurnCoordinator]: (
+    conversationId: string,
+    ...args: Parameters<TurnCoordinator[K]>
+  ) => ReturnType<TurnCoordinator[K]>;
+};
+
+export function createKeyedTurnCoordinator(): KeyedTurnCoordinator {
+  const slots = new Map<string, TurnCoordinator>();
+
+  return {
+    claim(conversationId, control) {
+      let slot = slots.get(conversationId);
+      if (!slot) {
+        slot = createTurnCoordinator();
+        slots.set(conversationId, slot);
+      }
+      return slot.claim(control);
+    },
+
+    current(conversationId) {
+      return slots.get(conversationId)?.current() ?? null;
+    },
+
+    isCurrent(conversationId, control) {
+      return slots.get(conversationId)?.isCurrent(control) ?? false;
+    },
+
+    transition(conversationId, control, phase) {
+      return slots.get(conversationId)?.transition(control, phase) ?? false;
+    },
+
+    abort(conversationId, control, reason) {
+      return slots.get(conversationId)?.abort(control, reason) ?? false;
+    },
+
+    release(conversationId, control, finalPhase) {
+      if (!slots.get(conversationId)?.release(control, finalPhase)) {
+        return false;
+      }
+      slots.delete(conversationId);
+      return true;
+    },
+  };
+}

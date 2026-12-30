@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  createKeyedTurnCoordinator,
   createTurnControl,
   createTurnCoordinator,
   createTurnRequest,
@@ -106,5 +107,76 @@ describe("turn coordinator", () => {
     );
     expect(turn.stopReason).toBe("approval_timeout");
     expect(turn.stopCause).toBeUndefined();
+  });
+});
+
+describe("会話ごとのターン管理", () => {
+  it("別の会話は同時に枠を取得でき、進行と解放は互いに影響しない", () => {
+    const coordinator = createKeyedTurnCoordinator();
+    const first = control();
+    const second = control(request({ sessionId: "session-b" }));
+
+    expect(coordinator.claim("a", first)).toBe(true);
+    expect(coordinator.claim("b", second)).toBe(true);
+    expect(coordinator.current("a")).toBe(first);
+    expect(coordinator.current("b")).toBe(second);
+    expect(coordinator.isCurrent("b", first)).toBe(false);
+    expect(coordinator.transition("a", first, "streaming")).toBe(true);
+    expect(first.phase).toBe("streaming");
+    expect(second.phase).toBe("preparing");
+    expect(coordinator.release("a", first, "failed")).toBe(true);
+    expect(first.phase).toBe("failed");
+    expect(coordinator.current("a")).toBeNull();
+    expect(coordinator.isCurrent("b", second)).toBe(true);
+  });
+
+  it("同じ会話では所有者の再取得を許し、解放までは別のターンを拒む", () => {
+    const coordinator = createKeyedTurnCoordinator();
+    const first = control();
+    const next = control(request({ requestId: "turn-2" }));
+
+    expect(coordinator.claim("a", first)).toBe(true);
+    expect(coordinator.claim("a", first)).toBe(true);
+    expect(coordinator.claim("a", next)).toBe(false);
+    expect(coordinator.current("a")).toBe(first);
+    expect(coordinator.release("a", first)).toBe(true);
+    expect(coordinator.claim("a", next)).toBe(true);
+    expect(coordinator.current("a")).toBe(next);
+  });
+
+  it("同じ会話の以前の所有者は次のターンを解放・中断・遷移できない", () => {
+    const coordinator = createKeyedTurnCoordinator();
+    const previous = control();
+    const current = control();
+
+    coordinator.claim("a", previous);
+    coordinator.release("a", previous);
+    coordinator.claim("a", current);
+    expect(coordinator.isCurrent("a", previous)).toBe(false);
+    expect(coordinator.release("a", previous)).toBe(false);
+    expect(coordinator.abort("a", previous)).toBe(false);
+    expect(coordinator.transition("a", previous, "streaming")).toBe(false);
+    expect(coordinator.current("a")).toBe(current);
+    expect(current.phase).toBe("preparing");
+    expect(current.abortController.signal.aborted).toBe(false);
+  });
+
+  it("指定した会話だけを中断し、解放までは所有を保つ", () => {
+    const coordinator = createKeyedTurnCoordinator();
+    const first = control();
+    const second = control(request({ sessionId: "session-b" }));
+
+    coordinator.claim("a", first);
+    coordinator.claim("b", second);
+    expect(coordinator.abort("a", undefined, "approval_timeout")).toBe(true);
+    expect(first.abortController.signal.aborted).toBe(true);
+    expect(first.stopReason).toBe("approval_timeout");
+    expect(coordinator.isCurrent("a", first)).toBe(true);
+    expect(coordinator.claim("a", control())).toBe(false);
+    expect(second.abortController.signal.aborted).toBe(false);
+    expect(coordinator.transition("b", second, "streaming")).toBe(true);
+    expect(coordinator.release("a", first)).toBe(true);
+    expect(first.phase).toBe("aborted");
+    expect(coordinator.abort("a")).toBe(false);
   });
 });
