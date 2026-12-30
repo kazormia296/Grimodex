@@ -611,16 +611,21 @@ impl Database {
                 && has_v56_checkpoint_invariants_without_author_column(&conn)?
                 && (!has_author_reveal_scene_column(&conn)?
                     || has_v58_checkpoint_invariants(&conn)?))
+            || (current == 59
+                && has_context_mode()?
+                && grimodex_core::workspace_schema::has_v59_checkpoint_invariants(&conn)?)
             || (current == 55 && has_v55_schema_checkpoint_invariants(&conn)?)
             || (current == 54 && has_v54_schema_checkpoint_invariants(&conn)?)
             || (current == 53 && has_v53_common_invariants(&conn)?)
-            || (current == SCHEMA_VERSION
+            || (matches!(current, 59 | SCHEMA_VERSION)
                 && has_context_mode()?
                 && has_v56_checkpoint_invariants_without_author_column(&conn)?
                 && (!has_author_reveal_scene_column(&conn)?
-                    || !grimodex_core::workspace_schema::has_trash_link_storage(&conn)?))
+                    || !grimodex_core::workspace_schema::has_trash_link_storage(&conn)?
+                    || (current == SCHEMA_VERSION
+                        && !grimodex_core::workspace_schema::has_plot_thread_plan_storage(&conn)?)))
         {
-            // 作者の開示場面とゴミ箱の表は既存の行を保つ差分移行で追加する。
+            // 作者の開示場面、ゴミ箱の表、プロットの予定は既存の行を保つ差分移行で追加する。
             let upgrade = conn.savepoint()?;
             Self::finish_schema_upgrade(&upgrade)?;
             upgrade.commit()?;
@@ -5145,6 +5150,11 @@ impl Database {
         for (_, ddl) in grimodex_core::workspace_schema::TRASH_LINK_TABLES {
             conn.execute_batch(ddl)?;
         }
+        conn.execute_batch(&grimodex_core::workspace_schema::plot_thread_plans_ddl())?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_plot_thread_plans_thread
+                ON plot_thread_plans(thread_id, sort_order, id)",
+        )?;
         // Install the per-table clock triggers after all schema additions.
         crate::write_clock::install_write_clock_in_tx(conn)?;
         anyhow::ensure!(

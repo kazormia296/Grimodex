@@ -66,6 +66,7 @@ const RUST_ONLY_TABLES = new Set([
   "trash_link_snapshots",
   "trash_pending_links",
   "trash_restored_ids",
+  "plot_thread_plans",
   "chronicle_date_migration_events",
   "fts_meta",
   "codex_fts",

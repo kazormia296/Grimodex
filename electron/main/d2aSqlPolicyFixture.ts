@@ -57,6 +57,7 @@ export const NATIVE_CLOSED_TABLES: readonly string[] = [
   "trash_link_snapshots",
   "trash_restored_ids",
   "trash_pending_links",
+  "plot_thread_plans",
 ];
 
 export const NATIVE_READ_OPEN_TABLES: readonly string[] = [
