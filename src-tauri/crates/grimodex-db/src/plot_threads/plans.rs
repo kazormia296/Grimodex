@@ -1,6 +1,9 @@
 //! 場面未指定の予定は作者のメモであり、筋の変更記録には含めない。
 
-use super::{project_of_conn, require_project_scene, validate_phase, Database};
+use super::{
+    project_of_conn, require_project_scene, validate_phase, Database, NarrativeChangeOrigin,
+    PlotThreadDeleteSnapshotPayload, PlotThreadRestoreSnapshotPayload, PlotThreadSnapshotRow,
+};
 use crate::agent_writes::{
     validate_renderer_authority_context_for_routes, RendererCanonicalWriteContext,
 };
@@ -121,6 +124,160 @@ pub fn validate_after_node(
     let project_id = project_of_conn(conn, "plot_threads", thread_id)?
         .ok_or_else(|| anyhow::anyhow!("plot thread not found"))?;
     require_project_scene(conn, node_id, &project_id, "after_node_id")
+}
+
+#[derive(Clone, PartialEq, serde::Serialize)]
+pub(super) struct SnapshotRow {
+    id: String,
+    note: String,
+    phase_type: Option<String>,
+    after_node_id: Option<String>,
+    sort_order: String,
+    version: i64,
+    created_at: String,
+    updated_at: String,
+}
+
+impl PlotThreadDeleteSnapshotPayload {
+    /// 印・分岐と一緒に削除前の写しを保持する。再試行時は取り直さない。
+    pub fn with_plan_snapshot(
+        mut self,
+        db: &Database,
+        context: &RendererCanonicalWriteContext,
+    ) -> anyhow::Result<Self> {
+        validate_renderer_authority_context_for_routes(context, &["human-direct"])?;
+        anyhow::ensure!(
+            matches!(
+                self.origin,
+                NarrativeChangeOrigin::Human | NarrativeChangeOrigin::Redo
+            ) && self.request_id == context.request_id
+                && self.event_uid == context.event_uid,
+            "plot plan snapshot requires the author's delete request"
+        );
+        let thread = self
+            .thread
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("expected thread deletion"))?;
+        db.with_conn(|conn| {
+            super::require_project_member(
+                conn,
+                "plot_threads",
+                &thread.id,
+                &self.project_id,
+                "thread",
+            )?;
+            thread.plans = thread.read_plans(conn)?;
+            Ok(())
+        })?;
+        Ok(self)
+    }
+
+    /// 予定そのものは台帳に残さず、元の削除と同じ写しかをハッシュで照合する。
+    pub fn undo_thread_delete(
+        &self,
+        db: &Database,
+        context: &RendererCanonicalWriteContext,
+    ) -> anyhow::Result<Value> {
+        validate_renderer_authority_context_for_routes(context, &["human-direct"])?;
+        anyhow::ensure!(self.thread.is_some(), "expected thread deletion");
+        let hash = super::delete_snapshot_hash(self)?;
+        let receipt = db
+            .with_conn(|conn| {
+                super::load_idempotent_response(
+                    conn,
+                    &super::IdempotencyRequest {
+                        domain: "plot_thread_delete_snapshot",
+                        request_id: Some(&self.request_id),
+                        payload_hash: &hash,
+                        conflict_marker: "PLOT_THREAD_DELETE_IDEMPOTENCY_CONFLICT",
+                    },
+                )
+            })?
+            .ok_or_else(|| anyhow::anyhow!("missing thread deletion receipt"))?;
+        let original_transaction_id = self.original_transaction_id.clone().or_else(|| {
+            receipt["maintenanceTransactionId"]
+                .as_str()
+                .map(str::to_owned)
+        });
+        super::restore_snapshot(
+            db,
+            PlotThreadRestoreSnapshotPayload {
+                request_id: context.request_id.clone(),
+                event_uid: context.event_uid.clone(),
+                session_id: self.session_id.clone(),
+                origin: NarrativeChangeOrigin::Undo,
+                original_transaction_id,
+                project_id: self.project_id.clone(),
+                thread: self.thread.clone(),
+                links: self.links.clone(),
+                branches: self.branches.clone(),
+            },
+        )
+    }
+}
+
+impl PlotThreadSnapshotRow {
+    pub(super) fn read_plans(&self, conn: &Connection) -> anyhow::Result<Vec<SnapshotRow>> {
+        let mut stmt = conn.prepare(
+            "SELECT id, note, phase_type, after_node_id, sort_order, version, created_at, updated_at
+             FROM plot_thread_plans WHERE thread_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map([&self.id], |row| {
+            Ok(SnapshotRow {
+                id: row.get(0)?,
+                note: row.get(1)?,
+                phase_type: row.get(2)?,
+                after_node_id: row.get(3)?,
+                sort_order: row.get(4)?,
+                version: row.get(5)?,
+                created_at: row.get(6)?,
+                updated_at: row.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(super) fn include_plans_in_fingerprint(&self, payload: &mut Value) -> anyhow::Result<()> {
+        if !self.plans.is_empty() {
+            payload["plans"] = serde_json::to_value(&self.plans)?;
+        }
+        Ok(())
+    }
+
+    fn restored_plans(&self, conn: &Connection) -> anyhow::Result<Vec<SnapshotRow>> {
+        let mut plans = self.plans.clone();
+        for plan in &mut plans {
+            plan.version = plan
+                .version
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("plot plan restore version overflow"))?;
+            if let Some(id) = &plan.after_node_id {
+                if !conn.prepare_cached(
+                    "SELECT 1 FROM tree_nodes WHERE id = ?1 AND project_id = ?2 AND node_type = 'scene'",
+                )?.exists(params![id, self.project_id])? {
+                    plan.after_node_id = None;
+                }
+            }
+        }
+        Ok(plans)
+    }
+
+    pub(super) fn restored_plans_match(&self, conn: &Connection) -> anyhow::Result<bool> {
+        Ok(self.plans.is_empty() || self.read_plans(conn)? == self.restored_plans(conn)?)
+    }
+
+    pub(super) fn restore_plans(&self, conn: &Connection) -> anyhow::Result<()> {
+        for plan in self.restored_plans(conn)? {
+            conn.execute(
+                "INSERT INTO plot_thread_plans
+                 (id, thread_id, note, phase_type, after_node_id, sort_order, version, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![plan.id, self.id, plan.note, plan.phase_type, plan.after_node_id,
+                        plan.sort_order, plan.version, plan.created_at, plan.updated_at],
+            )?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

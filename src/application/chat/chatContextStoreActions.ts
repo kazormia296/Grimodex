@@ -303,76 +303,76 @@ export function createChatContextStoreActions(
       const usageMessages = publicWebSearchPath
         ? publicMessages
         : privateMessages.filter((message) => !message.isSummarized);
-      const usageAgentTools = effectiveAgentMode
-        ? requestedAgentMode
-          ? (state.sessionAgentToolsSnapshot ??
-            (await loadAgentToolsSnapshot()))
-          : []
-        : undefined;
-      const usageWebSearchConfig = publicWebSearchPath
-        ? resolveCurrentTurnWebSearchConfig({
-            agentMode: requestedAgentMode,
-            ragActive:
-              opts?.ragActiveOverride ??
-              inferredRoutePolicy?.ragActive ??
-              false,
-          })
-        : null;
-      const inputOverheadTokens =
-        opts?.inputOverheadTokens ??
-        estimateContextInputOverhead({
-          route,
-          messages: usageMessages,
-          tools: usageAgentTools,
-          webSearch: usageWebSearchConfig,
-        });
-      const mode =
-        publicWebSearchPath || !effectiveAgentMode ? "chat" : "agent";
-      const input: ChatContextPreparationInput = {
-        requestId: crypto.randomUUID(),
-        ...(seed?.relationPath && {
-          relationPath: seed.relationPath,
-          pathSend: seed.pathSend,
-        }),
-        purpose,
-        privacy: publicWebSearchPath ? "public-web" : "private",
-        projectId,
-        ...(seed?.workspaceIdentity
-          ? { workspaceIdentity: { ...seed.workspaceIdentity } }
-          : {}),
-        sessionId: activeSessionId,
-        effectiveSceneId: publicWebSearchPath ? null : effectiveSceneId,
-        activeSceneId,
-        activeProjectId,
-        chatScope,
-        scopeAnchorId,
-        threadFocus,
-        mode,
-        agentToolsAvailable: effectiveAgentMode,
-        route,
-        budget: resolveContextPreparationBudget({
-          mode,
-          route,
-          inputOverheadTokens,
-        }),
-        messages: publicWebSearchPath ? [] : privateMessages,
-        outgoingUserMessage: opts?.outgoingUserMessage ?? "",
-        commandInstruction: opts?.commandInstruction,
-        mentionedSceneIds: opts?.mentionedSceneIds ?? [],
-        mentionedCodexIds: opts?.mentionedCodexIds ?? [],
-        inputPinnedEntryIds,
-        excludedAutoEntryIds,
-        sessionStableCodexIds,
-        sessionStableContextInitialized,
-        includeBodies,
-        includeMapBoard,
-        mapBoardId,
-        trackRecallPromote: opts?.trackRecallPromote ?? false,
-        allowSceneRecallSeedFallback:
-          opts?.allowSceneRecallSeedFallback ?? false,
-      };
-
       try {
+        const usageAgentTools = effectiveAgentMode
+          ? requestedAgentMode
+            ? (state.sessionAgentToolsSnapshot ??
+              (await loadAgentToolsSnapshot()))
+            : []
+          : undefined;
+        const usageWebSearchConfig = publicWebSearchPath
+          ? resolveCurrentTurnWebSearchConfig({
+              agentMode: requestedAgentMode,
+              ragActive:
+                opts?.ragActiveOverride ??
+                inferredRoutePolicy?.ragActive ??
+                false,
+            })
+          : null;
+        const inputOverheadTokens =
+          opts?.inputOverheadTokens ??
+          estimateContextInputOverhead({
+            route,
+            messages: usageMessages,
+            tools: usageAgentTools,
+            webSearch: usageWebSearchConfig,
+          });
+        const mode =
+          publicWebSearchPath || !effectiveAgentMode ? "chat" : "agent";
+        const input: ChatContextPreparationInput = {
+          requestId: crypto.randomUUID(),
+          ...(seed?.relationPath && {
+            relationPath: seed.relationPath,
+            pathSend: seed.pathSend,
+          }),
+          purpose,
+          privacy: publicWebSearchPath ? "public-web" : "private",
+          projectId,
+          ...(seed?.workspaceIdentity
+            ? { workspaceIdentity: { ...seed.workspaceIdentity } }
+            : {}),
+          sessionId: activeSessionId,
+          effectiveSceneId: publicWebSearchPath ? null : effectiveSceneId,
+          activeSceneId,
+          activeProjectId,
+          chatScope,
+          scopeAnchorId,
+          threadFocus,
+          mode,
+          agentToolsAvailable: effectiveAgentMode,
+          route,
+          budget: resolveContextPreparationBudget({
+            mode,
+            route,
+            inputOverheadTokens,
+          }),
+          messages: publicWebSearchPath ? [] : privateMessages,
+          outgoingUserMessage: opts?.outgoingUserMessage ?? "",
+          commandInstruction: opts?.commandInstruction,
+          mentionedSceneIds: opts?.mentionedSceneIds ?? [],
+          mentionedCodexIds: opts?.mentionedCodexIds ?? [],
+          inputPinnedEntryIds,
+          excludedAutoEntryIds,
+          sessionStableCodexIds,
+          sessionStableContextInitialized,
+          includeBodies,
+          includeMapBoard,
+          mapBoardId,
+          trackRecallPromote: opts?.trackRecallPromote ?? false,
+          allowSceneRecallSeedFallback:
+            opts?.allowSceneRecallSeedFallback ?? false,
+        };
+
         const prepared = await prepareChatContext(
           input,
           opts?.preparationSnapshot,

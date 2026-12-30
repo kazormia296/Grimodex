@@ -442,6 +442,15 @@ describe("D4 foreshadow review extraction prep", () => {
     expect(twentyOne.send).not.toHaveBeenCalled();
   });
 
+  it("excludedFromAi が false の伏線を送る", async () => {
+    const d = deps();
+    const item = foreshadow({ excludedFromAi: false });
+    const result = await run(input({ existingForeshadows: [item] }), d);
+    expect(result).toMatchObject({ ok: true, sentForeshadowIds: [item.id] });
+    expect(d.send).toHaveBeenCalledOnce();
+    expect(instructionsSent(d.send)[0]).toContain("- id: f1／題: Key");
+  });
+
   it("stops with invalid-input and sends nothing for an excluded foreshadow", async () => {
     const d = deps();
     expect(

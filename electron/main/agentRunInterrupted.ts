@@ -245,7 +245,9 @@ function parseRunView(row: unknown, request: Scope) {
   if (
     (ref.status === "waiting_user" && waitingFor !== "user_question") ||
     (ref.status === "waiting_approval" && waitingFor !== "approval") ||
-    (ref.status === "running" && waitingFor !== null)
+    (ref.status === "running" &&
+      waitingFor !== null &&
+      waitingFor !== "approval")
   )
     return unavailable();
 

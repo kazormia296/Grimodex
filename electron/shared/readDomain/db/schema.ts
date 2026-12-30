@@ -1603,6 +1603,7 @@ export const sceneEvents = sqliteTable(
       .notNull()
       .references(() => events.id, { onDelete: "cascade" }),
     incarnationToken: text("incarnation_token").notNull().default(""),
+    kind: text("kind").notNull().default("unclassified"),
   },
   (table) => [
     primaryKey({ columns: [table.sceneId, table.eventId] }),

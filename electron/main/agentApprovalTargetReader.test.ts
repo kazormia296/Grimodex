@@ -62,7 +62,8 @@ function makeDb() {
     );
     CREATE TABLE scene_events (
       scene_id TEXT NOT NULL, event_id TEXT NOT NULL,
-      incarnation_token TEXT NOT NULL, PRIMARY KEY(scene_id, event_id)
+      incarnation_token TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'unclassified',
+      PRIMARY KEY(scene_id, event_id)
     );
     CREATE TABLE event_relations (
       project_id TEXT NOT NULL, cause_event_id TEXT NOT NULL,
@@ -1026,7 +1027,7 @@ describe("createAgentApprovalTargetReader", () => {
     sqlite.exec(`
       INSERT INTO codex_entries (id, project_id, name, version) VALUES ('entry-2', 'p1', 'Second', 1);
       INSERT INTO event_participants VALUES ('event-1', 'entry-2', NULL), ('event-1', 'entry-1', 'private role');
-      INSERT INTO scene_events VALUES ('scene-1', 'event-1', '');
+      INSERT INTO scene_events (scene_id, event_id, incarnation_token) VALUES ('scene-1', 'event-1', '');
       INSERT INTO events (id, project_id, title, version) VALUES ('event-3', 'p1', 'Third', 1);
       INSERT INTO event_relations VALUES ('p1', 'event-1', 'event-2'), ('p1', 'event-3', 'event-1');
     `);
@@ -1104,7 +1105,7 @@ describe("createAgentApprovalTargetReader", () => {
         start_minute = 75, end_minute = 135, primary_codex_id = 'entry-1',
         location_codex_id = 'location', reveal_scene_id = 'reveal' WHERE id = 'event-1';
       INSERT INTO event_participants VALUES ('event-1', 'entry-1', 'lead'), ('event-1', 'entry-2', NULL);
-      INSERT INTO scene_events VALUES ('scene-1', 'event-1', 'link');
+      INSERT INTO scene_events (scene_id, event_id, incarnation_token) VALUES ('scene-1', 'event-1', 'link');
       INSERT INTO event_relations VALUES ('p1', 'event-1', 'event-2'), ('p1', 'event-2', 'event-1');
     `);
     const request = requestFor("p1", "delete_event", { eventId: "event-1" });
@@ -1219,7 +1220,7 @@ describe("createAgentApprovalTargetReader", () => {
 
   it.each([
     "INSERT INTO event_participants VALUES ('event-1', 'entry-other', 'role')",
-    "INSERT INTO scene_events VALUES ('scene-other', 'event-1', '')",
+    "INSERT INTO scene_events (scene_id, event_id, incarnation_token) VALUES ('scene-other', 'event-1', '')",
     "INSERT INTO event_relations VALUES ('p1', 'event-1', 'event-other')",
     "INSERT INTO event_relations VALUES ('p1', 'event-other', 'event-1')",
     "INSERT INTO event_relations VALUES ('p2', 'event-1', 'event-2')",
@@ -1573,7 +1574,9 @@ describe("createAgentApprovalTargetReader", () => {
       refLabels: sceneLinkLabels,
       linkedBefore: false,
     });
-    sqlite.exec("INSERT INTO scene_events VALUES ('scene-1', 'event-1', '')");
+    sqlite.exec(
+      "INSERT INTO scene_events (scene_id, event_id, incarnation_token) VALUES ('scene-1', 'event-1', '')",
+    );
     const linkPresent = await read("stamp_scene_event", {
       sceneId: "scene-1",
       eventId: "event-1",

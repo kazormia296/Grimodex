@@ -224,6 +224,164 @@ pub(super) fn check_existing_phase(
     })
 }
 
+#[allow(dead_code)] // D3-12: the caller is intentionally not wired yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PhaseReconciliationStamp<'a> {
+    pub project_id: &'a str,
+    pub phase_id: &'a str,
+    pub phase_version: i64,
+    pub definition_versions: Vec<(&'a str, i64)>,
+    pub catalog_revision_token: &'a str,
+}
+
+#[allow(dead_code)] // D3-12: the caller is intentionally not wired yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PhaseReconciliationStop {
+    Phase,
+    Definition,
+    Catalog,
+}
+
+#[allow(dead_code)] // D3-12: the caller is intentionally not wired yet.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PhaseReconciliationGuard<T> {
+    Confirmed(T),
+    Stopped(PhaseReconciliationStop),
+}
+
+/// Keep the caller's reconciliation result unchanged unless its read basis is stale.
+#[allow(dead_code)] // D3-12: the caller is intentionally not wired yet.
+pub(super) fn guard_phase_reconciliation<T>(
+    conn: &Connection,
+    result: T,
+    stamp: &PhaseReconciliationStamp<'_>,
+) -> anyhow::Result<PhaseReconciliationGuard<T>> {
+    anyhow::ensure!(
+        !conn.is_autocommit(),
+        "phase reconciliation guard requires a caller-owned transaction"
+    );
+    let phase_version: Option<i64> = conn
+        .query_row(
+            "SELECT p.version FROM codex_entry_phases p
+             JOIN codex_entries e ON e.id = p.entry_id
+             WHERE p.id = ?1 AND e.project_id = ?2",
+            params![stamp.phase_id, stamp.project_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if phase_version != Some(stamp.phase_version) {
+        return Ok(PhaseReconciliationGuard::Stopped(
+            PhaseReconciliationStop::Phase,
+        ));
+    }
+    for &(definition_id, expected_version) in &stamp.definition_versions {
+        let version: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM codex_detail_definitions
+                 WHERE id = ?1 AND project_id = ?2",
+                params![definition_id, stamp.project_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if version != Some(expected_version) {
+            return Ok(PhaseReconciliationGuard::Stopped(
+                PhaseReconciliationStop::Definition,
+            ));
+        }
+    }
+    let catalog = super::source_revision::resolve_source_revision(
+        conn,
+        stamp.project_id,
+        "",
+        "codex-catalog",
+        &format!("project:codex-catalog:{}", stamp.project_id),
+    )?;
+    if catalog.revision_token != stamp.catalog_revision_token {
+        return Ok(PhaseReconciliationGuard::Stopped(
+            PhaseReconciliationStop::Catalog,
+        ));
+    }
+    Ok(PhaseReconciliationGuard::Confirmed(result))
+}
+
+#[cfg(test)]
+mod reconcile_guard_tests {
+    use super::{
+        guard_phase_reconciliation, PhaseReconciliationGuard, PhaseReconciliationStamp,
+        PhaseReconciliationStop,
+    };
+    use crate::narrative_extraction::source_revision::resolve_source_revision;
+
+    #[test]
+    fn distinguishes_phase_definition_and_catalog_changes() -> anyhow::Result<()> {
+        let db = crate::test_support::current_schema_memory()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id) VALUES ('p');
+                 INSERT INTO codex_entries (id, project_id, type) VALUES ('e', 'p', 'character');
+                 INSERT INTO codex_entry_phases (id, entry_id, version) VALUES ('phase', 'e', 2);
+                 INSERT INTO codex_detail_definitions
+                    (id, project_id, type_slug, name, field_type, version)
+                 VALUES ('definition', 'p', 'character', 'Age', 'text', 3);",
+            )?;
+            Ok(())
+        })?;
+        let catalog = db.with_read_transaction(|conn| {
+            Ok(
+                resolve_source_revision(conn, "p", "", "codex-catalog", "project:codex-catalog:p")?
+                    .revision_token,
+            )
+        })?;
+        let stamp = PhaseReconciliationStamp {
+            project_id: "p",
+            phase_id: "phase",
+            phase_version: 2,
+            definition_versions: vec![("definition", 3)],
+            catalog_revision_token: &catalog,
+        };
+        db.with_read_transaction(|conn| {
+            assert_eq!(
+                guard_phase_reconciliation(conn, "ready", &stamp)?,
+                PhaseReconciliationGuard::Confirmed("ready")
+            );
+            Ok(())
+        })?;
+        for (sql, reason) in [
+            (
+                "UPDATE codex_entry_phases SET version = 4 WHERE id = 'phase'",
+                PhaseReconciliationStop::Phase,
+            ),
+            (
+                "UPDATE codex_detail_definitions SET version = 4 WHERE id = 'definition'",
+                PhaseReconciliationStop::Definition,
+            ),
+            (
+                "UPDATE codex_entries SET name = 'Changed' WHERE id = 'e'",
+                PhaseReconciliationStop::Catalog,
+            ),
+        ] {
+            db.with_conn(|conn| {
+                conn.execute_batch(sql)?;
+                Ok(())
+            })?;
+            db.with_read_transaction(|conn| {
+                assert_eq!(
+                    guard_phase_reconciliation(conn, "ready", &stamp)?,
+                    PhaseReconciliationGuard::Stopped(reason)
+                );
+                Ok(())
+            })?;
+            db.with_conn(|conn| {
+                conn.execute_batch("UPDATE codex_entry_phases SET version = 2 WHERE id = 'phase';
+                                    UPDATE codex_detail_definitions SET version = 3 WHERE id = 'definition';
+                                    UPDATE codex_entries SET name = '' WHERE id = 'e';")?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod existing_phase_tests {
     use super::{check_existing_phase, ExistingPhaseCheck::*};

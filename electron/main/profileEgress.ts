@@ -634,6 +634,7 @@ const INTERNAL_COMMANDS = new Set([
   "scan_staging_project_create",
   "scan_staging_project_publish",
   "scene_event_link",
+  "agent_scene_event_set_kind",
   "scene_event_link_batch",
   "scene_event_unlink",
   "seed_sample_workspace",

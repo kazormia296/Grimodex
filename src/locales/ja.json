@@ -4973,7 +4973,8 @@
         "map_source_links": "マップの出所の参照",
         "snippet_source_message": "スニペットの元のチャットメッセージ",
         "analysis_run_links": "分析の実行との関連",
-        "analysis_annotations": "分析の注釈"
+        "analysis_annotations": "分析の注釈",
+        "plot_thread_plans": "プロットの予定"
       }
     }
   },
@@ -6417,6 +6418,7 @@
     "noScene": "場面がありません"
   },
   "chronicle": {
+    "undatedColumn": "日付なし",
     "newEvent": "新しいイベント",
     "untitled": "無題のイベント",
     "detail": {

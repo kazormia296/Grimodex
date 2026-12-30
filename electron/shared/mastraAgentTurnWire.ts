@@ -175,6 +175,7 @@ export const MASTRA_AGENT_TURN_ASK_USER_TIMEOUT_MS = 30 * 60 * 1_000;
 export const MASTRA_AGENT_TURN_QUESTION_ID_UTF16_MAX = 200;
 export const MASTRA_AGENT_TURN_QUESTION_TEXT_UTF16_MAX = 4_000;
 export const MASTRA_AGENT_TURN_QUESTION_ARGS_UTF16_MAX = 16_384;
+export const MASTRA_AGENT_TURN_PROPOSE_BODY_TEXT_UTF16_MAX = 60_000;
 export const MASTRA_AGENT_TURN_QUESTION_ARRAY_MAX = 20;
 // 図は 40 項目・60 本の線。id も含めて文字列単体と全体の両方を制限する。
 const FIGURE_STRING_MAX = 8_192;
@@ -441,6 +442,7 @@ export type MastraAgentTurnQuestionWireIssue =
   | "tool-call-id"
   | "tool-name"
   | "args"
+  | "body-too-long"
   | "deadline"
   | "result"
   | "refusal"
@@ -1448,7 +1450,20 @@ export function parseMastraAgentTurnQuestionPayload(
     !hasMastraUiToolArgumentBounds(
       toolName as MastraAgentTurnQuestionToolName,
       args as Readonly<Record<string, unknown>>,
-    ) ||
+    )
+  ) {
+    return questionFail("args");
+  }
+  if (toolName === "propose_scene_body") {
+    const text = plainEntries(args)?.get("text");
+    if (
+      typeof text === "string" &&
+      text.length > MASTRA_AGENT_TURN_PROPOSE_BODY_TEXT_UTF16_MAX
+    ) {
+      return questionFail("body-too-long");
+    }
+  }
+  if (
     !isBoundedQuestionJson(
       args,
       toolName === SHOW_PAGE
@@ -1456,7 +1471,11 @@ export function parseMastraAgentTurnQuestionPayload(
         : toolName === SHOW_FIGURE
           ? FIGURE_JSON_LIMITS
           : {
-              text: MASTRA_AGENT_TURN_QUESTION_ARGS_UTF16_MAX,
+              text:
+                MASTRA_AGENT_TURN_QUESTION_ARGS_UTF16_MAX +
+                (toolName === "propose_scene_body"
+                  ? MASTRA_AGENT_TURN_PROPOSE_BODY_TEXT_UTF16_MAX
+                  : 0),
               nodes: MASTRA_AGENT_TURN_QUESTION_JSON_NODES_MAX,
               depth: MASTRA_AGENT_TURN_QUESTION_JSON_DEPTH_MAX,
               array:

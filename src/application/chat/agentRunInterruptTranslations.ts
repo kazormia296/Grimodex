@@ -1,6 +1,6 @@
 import i18next from "@/lib/i18n";
 
-// 確定済みの見出し以外は利用者確認前の案。
+// 確定済みの見出し・再確認・書き換えの断り以外は利用者確認前の案。
 const translations = {
   ja: {
     agentRunInterrupt: {
@@ -72,6 +72,10 @@ const translations = {
       discardUnsavedRequest:
         "この依頼は保存されていません。先に破棄してから、新しい依頼をしてください。",
       stateUnavailable: "再開に必要な記録を確認できませんでした。",
+      previousRunUnverified: "前の回の状態を、まだ確かめられていません。",
+      checkAgainHint: "少し時間をおいてから、もう一度確かめてください。",
+      checkAgain: "もう一度確かめる",
+      rewriteRefused: "今回は、AI が書き換えることはできません。",
       unreadableDiscard: "回の状態を確認できません。破棄することはできます。",
       showRequest: "依頼文を表示",
       hideRequest: "依頼文を閉じる",
@@ -178,6 +182,11 @@ const translations = {
         "This request was not saved. Discard it first, then send a new request.",
       stateUnavailable:
         "The information needed to resume could not be verified.",
+      previousRunUnverified:
+        "The state of the previous reply has not been confirmed yet.",
+      checkAgainHint: "Please wait a little, then check again.",
+      checkAgain: "Check again",
+      rewriteRefused: "The AI can't rewrite anything this time.",
       unreadableDiscard:
         "The run state could not be verified. You can discard it.",
       showRequest: "Show request",
