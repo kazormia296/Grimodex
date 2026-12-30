@@ -87,8 +87,8 @@ const REPO_ROOT = path.resolve(
 // v57 は Native 専用の Codex 文脈の文の表と消去の印の表を追加する。公開経路は増えない。
 // v58 は出来事の日付の由来と、時間軸が未確定の組を記録する Native 専用の表を追加する。
 // v59 は Native 専用のゴミ箱の紐づけの控え・復元の対応・保留の表を追加する。公開経路は増えない。
-// v61 は Native 専用のプロットの予定表を追加する。公開経路は増えない。
-export const EXPECTED_SCHEMA_VERSION = 61;
+// v60 は Native 専用のプロットの予定表を追加する。公開経路は増えない。
+export const EXPECTED_SCHEMA_VERSION = 60;
 
 // The manifest may add narrower roots as the architecture evolves, but it
 // may not remove the roots that currently contain semantic interpreters,

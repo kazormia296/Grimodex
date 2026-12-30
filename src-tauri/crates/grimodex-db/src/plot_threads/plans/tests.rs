@@ -34,7 +34,7 @@ fn upgrade_from_59_preserves_threads_without_full_migration() -> anyhow::Result<
     db.with_conn(|conn| {
         assert_eq!(
             conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))?,
-            61
+            60
         );
         assert!(has_current_schema_checkpoint_invariants(conn)?);
         assert!(conn
