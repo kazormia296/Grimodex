@@ -2464,6 +2464,27 @@ describe("reload conflict queue", () => {
       expectDrafts(true);
     });
 
+    it("外部書込み成功後に DB 差し替えが失敗しても、下書きと予約を残す", async () => {
+      const error = new Error("database replacement failed");
+      mockSaveSceneContent.mockRejectedValueOnce(error);
+
+      await expect(resolveReloadConflict("reload")).rejects.toBe(error);
+
+      expect(mockWriteExternalFile).toHaveBeenCalledWith(
+        "root-1",
+        "chapter/01.md",
+        "external\n",
+      );
+      expect(mockSaveSceneContent).toHaveBeenCalledWith(
+        "scene-1",
+        expect.objectContaining({ content: pm("external\n") }),
+      );
+      expectDrafts(true);
+      expect(useExternalRootStore.getState().conflicts).toEqual([
+        conflictFor("external\n"),
+      ]);
+    });
+
     it("外が表示内容と同じなら、照合後に下書きを捨てて file と DB に反映する", async () => {
       mockReadExternalFile.mockImplementationOnce(async () => {
         expectDrafts(true);
