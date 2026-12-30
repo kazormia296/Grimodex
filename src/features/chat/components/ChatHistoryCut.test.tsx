@@ -15,6 +15,7 @@ import {
   describe,
   expect,
   it,
+  onTestFinished,
   vi,
 } from "vitest";
 import {
@@ -98,7 +99,7 @@ const deleteScope = {
   sessionId: "s",
 };
 const run = {
-  status: "found",
+  status: "found" as const,
   runId: "r",
   version: 2,
   runStatus: "interrupted",
@@ -546,10 +547,11 @@ function respondApprovalRecovery(route: { originRoute?: "mastra" } = {}) {
     resumeKind: null,
     contentAvailable: false,
     reason: { kind: "fixed", code: "waiting_for_recovery" },
-  };
+  } as const;
   mocks.invoke.mockImplementation(async (cmd) =>
     cmd === status ? recovery : { state: "unrestricted" },
   );
+  return recovery;
 }
 
 it("旧経路の承認回収待ちなら確認も破棄も挟まず自分の発言を削除する", async () => {
@@ -575,6 +577,28 @@ it("Mastra の承認回収待ちなら自分の発言を削除せず、履歴を
   );
   noAction();
   expect(useChatStore.getState().messages).toEqual([user, reply]);
+});
+
+it("Mastra の質問回収待ちでも自分の発言の削除を拒む", async () => {
+  const recovery = respondApprovalRecovery({ originRoute: "mastra" });
+  const { start } = await setup("自分の発言の削除");
+  // 現行の wire は承認以外の Mastra 回収待ちを通さないため、検証後の値を渡す。
+  const api = await import("@/lib/agentRunResumeApi");
+  const read = vi.spyOn(api, "invokeAgentRunInterruptedStatus");
+  onTestFinished(() => read.mockRestore());
+  read.mockResolvedValueOnce({
+    ...recovery,
+    runStatus: "waiting_user",
+    waitingFor: "user_question",
+  });
+  start();
+  await waitFor(() =>
+    expect(mocks.error).toHaveBeenCalledWith(
+      i18next.t("agentRunInterrupt.historyCutUnverified"),
+    ),
+  );
+  expect(read).toHaveBeenCalledOnce();
+  noAction();
 });
 
 function respondMastraActive() {

@@ -82,7 +82,10 @@ export function checkSelectedRun(
     cached.phase === "waiting_for_recovery";
   if (
     (cached === "none" && !requireMastra) ||
-    (waitingForRecovery && !cut && !requireMastra)
+    (waitingForRecovery &&
+      cached.originRoute !== "mastra" &&
+      !cut &&
+      !requireMastra)
   )
     return passKnownStatus(cached);
 
@@ -146,16 +149,15 @@ export function checkSelectedRun(
         return true;
       }
       if (!cut) return !unavailable && entry !== "discard";
-      const mastraApprovalRecovery =
+      const mastraRecovery =
         typeof run === "object" &&
         run.status === "found" &&
         run.originRoute === "mastra" &&
-        run.phase === "waiting_for_recovery" &&
-        run.waitingFor === "approval";
+        run.phase === "waiting_for_recovery";
       if (
         (run !== "none" && unverified) ||
         (typeof run === "object" && run.status === "mastra_active") ||
-        mastraApprovalRecovery
+        mastraRecovery
       ) {
         ensureAgentRunInterruptTranslations();
         toast.error(i18next.t("agentRunInterrupt.historyCutUnverified"));
@@ -304,8 +306,11 @@ export async function interruptedDeletionNote(
       if (!isCurrent()) return null;
       if (
         typeof status === "object" &&
-        status.status === "unavailable" &&
-        !canDiscardUnreadableRun(status)
+        ((status.status === "unavailable" &&
+          !canDiscardUnreadableRun(status)) ||
+          (status.status === "found" &&
+            status.originRoute === "mastra" &&
+            status.phase === "waiting_for_recovery"))
       ) {
         note = "deleteNoticeUnverified";
         continue;
