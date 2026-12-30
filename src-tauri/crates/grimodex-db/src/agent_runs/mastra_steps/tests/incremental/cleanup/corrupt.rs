@@ -513,8 +513,16 @@ fn with_second_run(status: &str, unreadable: bool) -> Database {
         )
     })
     .unwrap();
-    save_row(&db, "user2", "user", "second").unwrap();
-    save_reply(&db, "s", "assistant2", "second");
+    // 起点の2行は控えに含めず、起点として保護されることを確かめる。
+    execute(
+        &db,
+        r#"INSERT INTO chat_messages(id,session_id,role,content) VALUES
+             ('user2','s','user','ordinary'),('assistant2','s','assistant','answer');
+           INSERT INTO mastra_message_parts(message_id,parts_json) VALUES
+             ('user2','{"format":2,"parts":[{"type":"text","text":"ordinary"}]}'),
+             ('assistant2','{"format":2,"parts":[{"type":"reasoning","reasoning":"partthought"},
+                                                  {"type":"text","text":"answer"}]}');"#,
+    );
     save_reply(&db, "s", "second-row", "second");
     if status == "finalizing" {
         begin_finalizing(
@@ -552,6 +560,10 @@ fn 控えを読める別の回の起点と記録は再開可能な間は保つ()
         "interrupted",
     ] {
         let db = with_second_run(status, false);
+        assert_eq!(
+            written_message_ids(&db.lock().unwrap(), "second").unwrap(),
+            ["second-row"]
+        );
         let protected = "id IN ('user2','assistant2','second-row')";
         let before = rows(&db, protected);
         let old = without_reasoning(&db, "old");
