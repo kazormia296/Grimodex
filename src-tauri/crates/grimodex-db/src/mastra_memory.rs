@@ -3600,7 +3600,7 @@ pub(crate) mod tests {
 
     #[test]
     fn same_id_empty_observation_seed_keeps_null_metadata() -> Result<()> {
-        let db = db();
+        let db = recording_db();
         observational_memory_write(
             &db,
             ObservationalMemoryWriteCommand::Save {
@@ -3612,7 +3612,14 @@ pub(crate) mod tests {
             seed.content["parts"] = json!([{
                 "type": "data-om-observation-start", "data": {"recordId": "om1"}
             }]);
-            let saved = write_message(conn, seed.clone(), None, None, &mut 0)?.expect("seed");
+            let saved = write_message(
+                conn,
+                seed.clone(),
+                Some(("s1", "turn")),
+                Some("owner"),
+                &mut 0,
+            )?
+            .expect("seed");
             seed.expected_seed_digest =
                 Some(saved["observationSeedDigest"].as_str().unwrap().into());
             seed.content["parts"][0]["type"] = json!("data-om-observation-end");
@@ -3633,9 +3640,9 @@ pub(crate) mod tests {
     #[test]
     fn same_id_save_and_patch_do_not_finalize_user_or_system_rows() -> Result<()> {
         for role in ["user", "system"] {
-            db().with_conn(|conn| {
+            recording_db().with_conn(|conn| {
                 let first = input("m1", "s1", role, "first");
-                write_message(conn, first, None, None, &mut 0)?;
+                write_message(conn, first, Some(("s1", "turn")), Some("owner"), &mut 0)?;
                 let next = input("m1", "s1", role, "first continued");
                 write_message(conn, next.clone(), None, None, &mut 0)?.expect("saved");
                 assert_eq!(row_metadata(conn)?, Value::Null);
@@ -3649,14 +3656,14 @@ pub(crate) mod tests {
 
     #[test]
     fn same_id_save_merges_metadata_with_matching_body_or_matching_parts() -> Result<()> {
-        db().with_conn(|conn| {
+        recording_db().with_conn(|conn| {
             let mut first = input("m1", "s1", "assistant", "answer");
             let original = json!({
                 "tool_calls": [{"name": "lookup"}], "citations": ["source"], "revision": 1,
                 "stopped": true, "stop_reason": "approval_timeout"
             });
             first.content["metadata"] = original.clone();
-            write_message(conn, first, None, None, &mut 0)?;
+            write_message(conn, first, Some(("s1", "turn")), Some("owner"), &mut 0)?;
             assert_eq!(row_metadata(conn)?, original);
 
             let mut next = input("m1", "s1", "assistant", "answer");
@@ -3684,11 +3691,11 @@ pub(crate) mod tests {
 
     #[test]
     fn same_id_patch_merges_metadata_and_preserves_marks_until_body_grows() -> Result<()> {
-        db().with_conn(|conn| {
+        recording_db().with_conn(|conn| {
             let mut first = input("m1", "s1", "assistant", "answer");
             first.content["metadata"] =
                 json!({"citations": ["source"], "stopped": true, "resuming": true});
-            write_message(conn, first, None, None, &mut 0)?;
+            write_message(conn, first, Some(("s1", "turn")), Some("owner"), &mut 0)?;
             let mut content = input("m1", "s1", "assistant", "answer").content;
             content["metadata"] = json!({
                 "tool_calls": [{"name": "lookup"}], "stop_reason": "approval_timeout"
@@ -3717,10 +3724,10 @@ pub(crate) mod tests {
 
     #[test]
     fn same_id_replacement_keeps_marks_and_explicit_completion_keeps_other_reasons() -> Result<()> {
-        db().with_conn(|conn| {
+        recording_db().with_conn(|conn| {
             let mut first = input("m1", "s1", "assistant", "answer");
             first.content["metadata"] = json!({"stop_reason": "other", "resuming": true});
-            write_message(conn, first, None, None, &mut 0)?;
+            write_message(conn, first, Some(("s1", "turn")), Some("owner"), &mut 0)?;
             let mut next = input("m1", "s1", "assistant", "different reply");
             write_message(conn, next.clone(), None, None, &mut 0)?.expect("replacement");
             assert_eq!(row_metadata(conn)?["resuming"], true);
@@ -3736,10 +3743,10 @@ pub(crate) mod tests {
 
     #[test]
     fn same_id_save_and_patch_preserve_author_stop_marks() -> Result<()> {
-        db().with_conn(|conn| {
+        recording_db().with_conn(|conn| {
             let mut first = input("m1", "s1", "assistant", "answer");
             first.content["metadata"] = json!({"stopped": true, "stop_reason": "cancelled"});
-            write_message(conn, first, None, None, &mut 0)?;
+            write_message(conn, first, Some(("s1", "turn")), Some("owner"), &mut 0)?;
             let mut next = input("m1", "s1", "assistant", "answer");
             next.content["metadata"] = json!({
                 "stopped": false, "stop_reason": "approval_timeout", "resuming": true,
@@ -3757,9 +3764,15 @@ pub(crate) mod tests {
 
     #[test]
     fn same_id_save_and_patch_still_reject_non_object_metadata() -> Result<()> {
-        db().with_conn(|conn| {
+        recording_db().with_conn(|conn| {
             let mut message = input("m1", "s1", "assistant", "answer");
-            write_message(conn, message.clone(), None, None, &mut 0)?;
+            write_message(
+                conn,
+                message.clone(),
+                Some(("s1", "turn")),
+                Some("owner"),
+                &mut 0,
+            )?;
             message.content["metadata"] = json!([]);
             for error in [
                 write_message(conn, message.clone(), None, None, &mut 0).unwrap_err(),
