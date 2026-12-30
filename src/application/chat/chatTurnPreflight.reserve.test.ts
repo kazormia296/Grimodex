@@ -369,7 +369,7 @@ describe("道具の一覧の読み込みを送信が待つ（chatTurnPreflight�
 
     const decision = createChatTurnPreflight(ports)({ content: "こんにちは" });
     expect(decision).toBeInstanceOf(Promise);
-    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(snapshot).not.toHaveBeenCalled();
 
     finishLoading();
@@ -386,5 +386,6 @@ describe("道具の一覧の読み込みを送信が待つ（chatTurnPreflight�
     await expect(
       createChatTurnPreflight(ports)({ content: "こんにちは" }),
     ).rejects.toThrow("道具の定義の読み込みに失敗");
+    expect(ports.runtime.releaseSendPreflight).toHaveBeenCalledWith("claim-1");
   });
 });

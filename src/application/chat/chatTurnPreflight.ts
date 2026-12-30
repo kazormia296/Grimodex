@@ -738,7 +738,8 @@ export function createChatTurnPreflight(
     };
 
     // Preserve Send's synchronous authority snapshot on the normal fast path.
-    // Only a queued session mutation or an Ollama selected-model probe yields.
+    // A queued session mutation, an unloaded tool catalog, or an Ollama
+    // selected-model probe yields.
     const catalogReady = runtime.awaitAgentToolCatalog();
     const sessionTail = runtime.hasPendingSessionMutations()
       ? runtime.getSessionMutationTail()
@@ -748,6 +749,15 @@ export function createChatTurnPreflight(
         () => {
           if (
             captureSendInvocationAiAuthority() !== sendInvocationAiAuthority
+          ) {
+            releaseSendPreflightClaim();
+            return null;
+          }
+          // 一覧だけを待った時は、待つ間に会話や場面が変わっていないかを読み直す。
+          if (
+            !sessionTail &&
+            (captureSendPreflightScopeKey() !== sendPreflightScopeKey ||
+              !runtime.isSendPreflightCurrent(sendPreflightClaimId))
           ) {
             releaseSendPreflightClaim();
             return null;
