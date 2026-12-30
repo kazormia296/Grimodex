@@ -144,6 +144,29 @@ pub fn main_complete_applied_proposal(
     })
 }
 
+/// 呼び手の取引内で、提案が消えたか破棄された未確定の結び付きだけを解く。
+pub fn main_resolve_stale_stage_links(
+    conn: &Connection,
+    project_id: &str,
+    chat_session_id: &str,
+) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE session_work_task_links AS link
+         SET outcome = 'unknown', updated_at = datetime('now')
+         WHERE kind = 'tool_call' AND effect = 'stage' AND outcome = 'pending'
+           AND task_id IN (
+               SELECT t.task_id FROM session_work_tasks t
+               JOIN session_work_plans p USING (plan_id, project_id)
+               WHERE p.project_id = ?1 AND p.chat_session_id = ?2
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM prose_staging s
+               WHERE s.id = link.ref_id AND s.project_id = ?1 AND s.status <> 'discarded'
+           )",
+        [project_id, chat_session_id],
+    )?)
+}
+
 /// 本文保存・取り消し・破棄の取引内でのみ呼ぶ。手順の正本は保護された link。
 pub(crate) fn record_prose_outcome_in_tx(
     tx: &Connection,
