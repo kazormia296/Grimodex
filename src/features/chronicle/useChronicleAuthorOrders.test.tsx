@@ -3,6 +3,7 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AuthorOrderRow } from "@/lib/chronicleAuthorOrders";
 import type { AuthorOrderInputs } from "./chronicleAuthorOrderModel";
+import { awaitPendingEditorWrites } from "@/lib/editorQuiescence";
 import { tryAcquireChronicleAction } from "./chronicleActionLock";
 import { useChronicleAuthorOrders } from "./useChronicleAuthorOrders";
 import type { ChronicleTemporalView } from "./useChronicleTemporalInputs";
@@ -211,5 +212,77 @@ describe("useChronicleAuthorOrders", () => {
     release();
     expect(mocks.create).not.toHaveBeenCalled();
     expect(mocks.cancel).not.toHaveBeenCalled();
+  });
+
+  it("直前の読み取りの間に作品を切り替えたら、登録を送らない", async () => {
+    let resolve!: (value: AuthorOrderInputs) => void;
+    const view = temporal();
+    view.readLatest = vi.fn(
+      () => new Promise<AuthorOrderInputs>((done) => (resolve = done)),
+    );
+    const { result, rerender, failed } = setup(view);
+    await waitFor(() => expect(result.current.orders).toEqual([row]));
+    let added!: Promise<boolean>;
+    act(() => {
+      added = result.current.add(a, b);
+    });
+    rerender({ projectId: "q" });
+    await act(async () => {
+      resolve(inputs);
+      await added;
+    });
+    expect(mocks.create).not.toHaveBeenCalled();
+    expect(failed).not.toHaveBeenCalled();
+  });
+
+  it("一覧の読み直しの間に作品を切り替えたら、取り消しを送らない", async () => {
+    const { result, rerender } = setup();
+    await waitFor(() => expect(result.current.orders).toEqual([row]));
+    let resolve!: (rows: AuthorOrderRow[]) => void;
+    mocks.list.mockReturnValueOnce(
+      new Promise<AuthorOrderRow[]>((done) => (resolve = done)),
+    );
+    let removed!: Promise<boolean>;
+    act(() => {
+      removed = result.current.remove(row);
+    });
+    rerender({ projectId: "q" });
+    await act(async () => {
+      resolve([row]);
+      await removed;
+    });
+    expect(mocks.cancel).not.toHaveBeenCalled();
+  });
+
+  it("送った書き込みは切り替えで許可を失い、終わりを待てる", async () => {
+    let finish!: () => void;
+    let allow!: () => boolean;
+    mocks.create.mockImplementation(
+      (_input: unknown, guard: { allow: () => boolean }) => {
+        allow = guard.allow;
+        return new Promise<void>((done) => (finish = done));
+      },
+    );
+    const { result, rerender } = setup();
+    await waitFor(() => expect(result.current.orders).toEqual([row]));
+    let added!: Promise<boolean>;
+    act(() => {
+      added = result.current.add(a, b);
+    });
+    await waitFor(() => expect(mocks.create).toHaveBeenCalled());
+    expect(result.current.busy).toBe(true);
+    expect(allow()).toBe(true);
+    let drained = false;
+    const drain = awaitPendingEditorWrites().then(() => (drained = true));
+    rerender({ projectId: "q" });
+    expect(allow()).toBe(false);
+    await Promise.resolve();
+    expect(drained).toBe(false);
+    await act(async () => {
+      finish();
+      await added;
+      await drain;
+    });
+    expect(drained).toBe(true);
   });
 });

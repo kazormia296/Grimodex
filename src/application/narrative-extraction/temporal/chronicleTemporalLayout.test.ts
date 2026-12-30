@@ -8,7 +8,10 @@ import type {
   ChronicleTemporalLayoutResult,
 } from "./chronicleTemporalLayout";
 import { toChronicleLayoutScene } from "./sceneTemporalAdapter";
-import { buildChronicleTemporalLayout } from "./chronicleTemporalLayout";
+import {
+  buildChronicleTemporalLayout,
+  findChronicleRegistrationConflicts,
+} from "./chronicleTemporalLayout";
 import { MAIN_LINE_REFS, scopeDefaultAxes } from "@/lib/sceneScopeDefault";
 
 const axis = scopeDefaultAxes(MAIN_LINE_REFS);
@@ -468,4 +471,90 @@ it("measures the 1,000-node mixed layout separately", () => {
   expect(result.sections).toHaveLength(1000);
   expect(elapsedMs).toBeLessThan(10_000);
   console.info(`1,000-node mixed layout: ${elapsedMs.toFixed(2)} ms`);
+});
+
+const order = (
+  id: string,
+  beforeId: string,
+  afterId: string,
+  createdOrder: number,
+) => ({ id, beforeId, afterId, createdOrder });
+const conflicts = (source: ChronicleTemporalLayoutInput) =>
+  [...findChronicleRegistrationConflicts(source)].sort();
+
+it("日付の無い場面を端にした輪と、日付との食い違いも矛盾にする", () => {
+  const scenes = [scene("s1", null, "unknown"), scene("s2", null, "unknown")];
+  expect(
+    conflicts(
+      input([], {
+        scenes,
+        registrations: [order("o1", "s1", "s2", 0), order("o2", "s2", "s1", 1)],
+      }),
+    ),
+  ).toEqual(["o2"]);
+  expect(
+    conflicts(
+      input([event("e1", 20), event("e2", 10)], {
+        scenes,
+        registrations: [order("o1", "e1", "s1", 0), order("o2", "s1", "e2", 1)],
+      }),
+    ),
+  ).toEqual(["o2"]);
+});
+
+it("因果や場面の順と逆向きの登録を矛盾にする", () => {
+  const events = [event("a", null), event("b", null)];
+  expect(
+    conflicts(
+      input(events, {
+        registrations: [order("o1", "b", "a", 0)],
+        causalRelations: [{ causeEventId: "a", resultEventId: "b" }],
+      }),
+    ),
+  ).toEqual(["o1"]);
+  expect(
+    conflicts(
+      input([], {
+        scenes: [
+          scene("s1", 1, "unknown", "a"),
+          scene("s2", 1, "unknown", "b"),
+        ],
+        registrations: [order("o1", "s2", "s1", 0)],
+      }),
+    ),
+  ).toEqual(["o1"]);
+  // 因果と同じ向きの登録は矛盾にしない。
+  expect(
+    conflicts(
+      input(events, {
+        registrations: [order("o1", "a", "b", 0)],
+        causalRelations: [{ causeEventId: "a", resultEventId: "b" }],
+      }),
+    ),
+  ).toEqual([]);
+});
+
+it("主な時間軸のほかの組と、時間軸をまたぐ輪も矛盾にする", () => {
+  const other = scopeDefaultAxes({
+    ...MAIN_LINE_REFS,
+    timeline: "timeline:other",
+  });
+  const alternate = (id: string, day: number | null) =>
+    scene(id, day, "exact", null, other);
+  expect(
+    conflicts(
+      input([], {
+        scenes: [alternate("s1", 10), alternate("s2", 20)],
+        registrations: [order("o1", "s2", "s1", 0)],
+      }),
+    ),
+  ).toEqual(["o1"]);
+  expect(
+    conflicts(
+      input([event("e", null)], {
+        scenes: [alternate("s1", null)],
+        registrations: [order("o1", "e", "s1", 0), order("o2", "s1", "e", 1)],
+      }),
+    ),
+  ).toEqual(["o2"]);
 });

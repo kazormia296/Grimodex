@@ -47,6 +47,11 @@ export interface ChronicleTemporalLayoutInput {
   readonly registrations: readonly ChronicleLayoutRegistration[];
   readonly causalRelations: readonly ChronicleLayoutCausality[];
   readonly calendar: Parameters<typeof compareStartDates>[2];
+  /**
+   * 矛盾の判定だけに使う指定（画面の段組みでは渡さない）。指定した日付の無い場面も
+   * 節にし、日付のほかの線が輪になる時は、その輪にある登録も disagreements に入れる。
+   */
+  readonly judging?: { readonly undatedSceneIds: ReadonlySet<string> };
 }
 
 export type ChronicleLayoutReasonKind = "日付" | "登録" | "因果" | "場面の順";
@@ -134,7 +139,8 @@ export function buildChronicleTemporalLayout(
       return (
         axis !== null &&
         temporalTimelineKey(axis) === selected &&
-        scene.date !== null
+        (scene.date !== null ||
+          input.judging?.undatedSceneIds.has(scene.id) === true)
       );
     }),
   );
@@ -167,6 +173,16 @@ export function buildChronicleTemporalLayout(
     // 確定日付の厳密な前後だけでは輪にならない。
     if (edge.reason.kind !== "日付" && hasPath(outgoing, edge.to, edge.from)) {
       disagreements.push(edge.id);
+      if (input.judging && edge.reason.kind !== "登録") {
+        for (const other of [...outgoing.values()].flat()) {
+          if (
+            other.reason.kind === "登録" &&
+            hasPath(outgoing, edge.to, other.from) &&
+            hasPath(outgoing, other.to, edge.from)
+          )
+            disagreements.push(other.id);
+        }
+      }
       return;
     }
     incoming.get(edge.to)!.push(edge);
@@ -335,4 +351,65 @@ export function buildChronicleTemporalLayout(
     storageEventIds: storageEventIds.sort(),
     disagreements: disagreements.sort(),
   };
+}
+
+/**
+ * ほかの登録・日付・場面の順・因果と合わない登録の id。時間軸ごとに判定するので、
+ * 画面の段組み（主な時間軸）に出ない組も対象になる。
+ */
+export function findChronicleRegistrationConflicts(
+  input: ChronicleTemporalLayoutInput,
+): Set<string> {
+  const identities = new Map(
+    input.scenes.map(({ id, timeAxis }) => [id, timeAxis]),
+  );
+  const ends = new Set(
+    input.registrations.flatMap((row) => [row.beforeId, row.afterId]),
+  );
+  const axes = new Map<string, TemporalTimelineRef>();
+  const addAxis = (axis: TemporalTimelineRef | null) => {
+    if (axis) axes.set(temporalTimelineKey(axis), axis);
+  };
+  for (const { id, linkedSceneIds } of input.events)
+    if (ends.has(id)) addAxis(authorTimeAxis({ linkedSceneIds }, identities));
+  for (const { id, timeAxis } of input.scenes)
+    if (ends.has(id))
+      addAxis(
+        authorTimeAxis({ sceneId: id, queryIdentity: timeAxis }, identities),
+      );
+
+  const conflicts = new Set<string>();
+  const registrationIds = new Set(input.registrations.map(({ id }) => id));
+  for (const timeAxisKey of axes.values()) {
+    const { disagreements } = buildChronicleTemporalLayout({
+      ...input,
+      timeAxisKey,
+      judging: { undatedSceneIds: ends },
+    });
+    for (const id of disagreements)
+      if (registrationIds.has(id)) conflicts.add(id);
+  }
+
+  // 時間軸をまたぐ組は上の判定に入らないので、登録だけの輪は別に調べる。
+  const known = new Set([
+    ...input.events.map(({ id }) => id),
+    ...input.scenes.map(({ id }) => id),
+  ]);
+  const outgoing = new Map([...known].map((id) => [id, [] as Edge[]]));
+  for (const row of [...input.registrations].sort(
+    (a, b) => a.createdOrder - b.createdOrder || a.id.localeCompare(b.id),
+  )) {
+    if (!known.has(row.beforeId) || !known.has(row.afterId)) continue;
+    if (hasPath(outgoing, row.afterId, row.beforeId)) {
+      conflicts.add(row.id);
+      continue;
+    }
+    outgoing.get(row.beforeId)!.push({
+      id: row.id,
+      from: row.beforeId,
+      to: row.afterId,
+      reason: { kind: "登録", id: `${row.beforeId}|${row.afterId}` },
+    });
+  }
+  return conflicts;
 }

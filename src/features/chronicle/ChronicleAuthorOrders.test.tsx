@@ -108,6 +108,20 @@ describe("ChronicleAuthorOrders", () => {
     expect(state.retry).toHaveBeenCalled();
   });
 
+  it("書き込みの最中は追加も取り外しもできない", () => {
+    open({ busy: true });
+    expect(before().disabled).toBe(true);
+    expect(after().disabled).toBe(true);
+    expect(add().disabled).toBe(true);
+    expect(
+      (
+        screen.getByRole("button", {
+          name: "外す：王の死 → 戴冠",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+  });
+
   it("書き込めない間は追加も取り外しもできない", () => {
     open({}, true);
     expect(before().disabled).toBe(true);

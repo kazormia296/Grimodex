@@ -35,8 +35,7 @@ export function useChronicleTemporalInputs(
             (node) =>
               node.projectId === projectId &&
               node.nodeType === "scene" &&
-              !node.archivedAt &&
-              node.chronicleStartTime != null,
+              !node.archivedAt,
           )
           .map((node) => [
             node.id,
