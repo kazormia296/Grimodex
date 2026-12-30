@@ -35,7 +35,8 @@ function link(graph: Graph, from: string, to: string) {
  *
  * 画面の段組みは登録を順に置くため判定には使わず、日付・場面の順・因果の線を先に置いてから、
  * 登録を作成の古い順に調べる。日付の線と輪になる場面の順の線、それまでの線と輪になる因果の線は
- * 置かない（輪があると、それを通る道で誤って判定する）。日付と場面の順は同じ時間軸の中だけで比べ、因果と登録は
+ * 置かない（輪があると、それを通る道で誤って判定する）。場面の順の線は隣り合う場面の間だけなので、
+ * 置けなかった線があっても順が切れないように、登録の端の場面どうしの線も置く。日付と場面の順は同じ時間軸の中だけで比べ、因果と登録は
  * 時間軸をまたいで扱う。日付などの線だけで同じ前後が言える登録は、因果と直接逆向きの時を
  * 除いて矛盾にしない（線どうしの食い違いは登録のせいではない）。
  */
@@ -103,7 +104,15 @@ export function findChronicleRegistrationConflicts(
   const addUnlessCycle = (before: string, after: string) => {
     if (!hasPath([base], after, before)) link(base, before, after);
   };
-  for (const [before, after] of sceneTimeAxisOrder(orderedScenes))
+  const ends = new Set(
+    input.registrations.flatMap((row) => [row.beforeId, row.afterId]),
+  );
+  for (const [before, after] of [
+    ...sceneTimeAxisOrder(orderedScenes),
+    ...sceneTimeAxisOrder(
+      orderedScenes.filter(({ sceneId }) => ends.has(sceneId)),
+    ),
+  ])
     addUnlessCycle(before, after);
   const causal: Graph = new Map();
   for (const { causeEventId, resultEventId } of [...input.causalRelations].sort(

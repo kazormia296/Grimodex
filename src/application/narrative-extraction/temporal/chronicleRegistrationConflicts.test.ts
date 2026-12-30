@@ -259,3 +259,25 @@ it("線どうしの食い違いを、日付と合う登録のせいにしない"
     ),
   ).toEqual([]);
 });
+
+it("場面の順の一部が日付と食い違っても、ほかの場面の順と逆の登録を見落とさない", () => {
+  const scenes = [
+    scene("s1", null, "unknown", "a1"),
+    scene("s2", 20, "exact", "a2"),
+    scene("s3", 10, "exact", "a3"),
+    scene("s4", null, "unknown", "a4"),
+  ];
+  expect(
+    conflicts(
+      input([], { scenes, registrations: [order("o1", "s4", "s1", 0)] }),
+    ),
+  ).toEqual(["o1"]);
+  expect(
+    conflicts(
+      input([event("u", null)], {
+        scenes,
+        registrations: [order("o1", "s4", "u", 0), order("o2", "u", "s1", 1)],
+      }),
+    ),
+  ).toEqual(["o2"]);
+});
