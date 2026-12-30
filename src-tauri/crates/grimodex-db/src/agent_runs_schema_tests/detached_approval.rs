@@ -114,6 +114,98 @@ fn detached_outcomes_only_advance_run_version_and_close_once() {
     }
 }
 
+fn assert_close_rejected(db: &Database, key: &DetachedApproval<'_>) {
+    let before = 読み取り前後の状態(db);
+    assert!(expire_detached_approval(db, key).is_err());
+    assert!(invalidate_detached_approval(db, key).is_err());
+    assert!(decide_detached_approval(db, key, ApprovalDecision::Approved).is_err());
+    assert!(decide_detached_approval(db, key, ApprovalDecision::Rejected).is_err());
+    assert!(読み取り前後の状態(db) == before);
+}
+
+#[test]
+fn detached_close_rejects_another_running_mastra_run() {
+    let db = current_schema_memory().unwrap();
+    seed(&db, &["r", "other"]);
+    for (run_id, interaction_id) in [("r", "a"), ("other", "b")] {
+        let run = RunStart {
+            route: RunRoute::Mastra,
+            ..start(run_id, run_id, "owner")
+        };
+        agent_runs::start_run(&db, &run).unwrap();
+        let entry = LedgerEntry {
+            capability_state: CapabilityState::AwaitingApproval,
+            ..ledger_entry("tool")
+        };
+        agent_runs::append_tool_calls(&db, run_id, "owner", vec![entry]).unwrap();
+        let opened =
+            open_detached_approval(&db, &approval(interaction_id, run_id, "owner", 0)).unwrap();
+        assert_eq!((opened.status.as_str(), opened.version), ("running", 1));
+    }
+    let wrong_run = DetachedApproval {
+        run_id: "other",
+        ..target()
+    };
+    assert_close_rejected(&db, &wrong_run);
+    for id in ["a", "b"] {
+        assert_eq!(
+            interaction_state(&db, id),
+            ("approval".into(), "pending".into(), None, 0)
+        );
+    }
+}
+
+#[test]
+fn detached_late_closes_preserve_run_version_and_ledger() {
+    type Close = fn(&Database, &DetachedApproval<'_>) -> anyhow::Result<RunState>;
+    let outcomes: [Close; 4] = [
+        expire_detached_approval,
+        invalidate_detached_approval,
+        |db, key| decide_detached_approval(db, key, ApprovalDecision::Rejected),
+        |db, key| decide_detached_approval(db, key, ApprovalDecision::Approved),
+    ];
+    for close in outcomes {
+        let db = setup(RunRoute::Mastra);
+        open_detached_approval(&db, &approval("a", "r", "owner", 0)).unwrap();
+        let closed = close(&db, &target()).unwrap();
+        let interaction = interaction_state(&db, "a");
+        let current = DetachedApproval {
+            run_version: closed.version,
+            interaction_version: interaction.3,
+            ..target()
+        };
+        assert_close_rejected(&db, &target());
+        assert_close_rejected(&db, &current);
+        assert_eq!(interaction_state(&db, "a"), interaction);
+    }
+}
+
+#[test]
+fn finishing_running_run_cancels_pending_detached_approval() {
+    let db = setup(RunRoute::Mastra);
+    open_detached_approval(&db, &approval("a", "r", "owner", 0)).unwrap();
+    assert_eq!(run_state(&db, "r"), ("running".into(), 1, "owner".into()));
+    assert_eq!(interaction_state(&db, "a").1, "pending");
+
+    let finished =
+        agent_runs::finish_run_without_messages(&db, "r", "owner", 1, TerminalOutcome::Completed)
+            .unwrap();
+    assert_eq!(
+        (finished.status.as_str(), finished.version),
+        ("completed", 2)
+    );
+    assert_eq!(
+        interaction_state(&db, "a"),
+        (
+            "approval".into(),
+            "cancelled".into(),
+            Some(String::new()),
+            1
+        )
+    );
+    assert!(ledger_and_audit_ids(&db, "r").0.is_empty());
+}
+
 #[test]
 fn detached_pending_follows_execution_across_reused_call_ids() {
     let db = setup(RunRoute::Mastra);
