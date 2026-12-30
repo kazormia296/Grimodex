@@ -162,6 +162,7 @@ export function createTurnRecovery(input: {
   >;
   get: ChatStoreActionPorts["get"];
   set: ChatStoreActionPorts["set"];
+  sessionStore?: ChatStoreActionPorts;
   isCapturedWorkspaceCurrent: () => boolean;
   isCapturedProjectCurrent: () => boolean;
   isCurrentTurn: () => boolean;
@@ -407,8 +408,9 @@ export function createTurnRecovery(input: {
     });
   };
 
+  const sessionStore = input.sessionStore ?? input;
   const hasManualSessionTitleInStore = (sessionId: string): boolean => {
-    const session = get().sessions.find(
+    const session = sessionStore.get().sessions.find(
       (candidate) => candidate.id === sessionId,
     );
     return Boolean(session && session.titleManual !== 0);
@@ -915,7 +917,8 @@ export function createTurnRecovery(input: {
       if (
         turn.generateTitle === false ||
         !firstAgentResponse ||
-        currentSession?.titleManual !== 0
+        currentSession?.titleManual !== 0 ||
+        hasManualSessionTitleInStore(turn.sessionId)
       ) {
         return;
       }
@@ -941,9 +944,16 @@ export function createTurnRecovery(input: {
           ) {
             return;
           }
-          input.set((state) => ({
+          if (
+            !input.isCapturedWorkspaceCurrent() ||
+            !input.isCapturedProjectCurrent()
+          )
+            return;
+          sessionStore.set((state) => ({
             sessions: state.sessions.map((session) =>
-              session.id === turn.sessionId ? { ...session, title } : session,
+              session.id === turn.sessionId && session.projectId === projectId
+                ? { ...session, title }
+                : session,
             ),
           }));
         })

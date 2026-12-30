@@ -653,6 +653,7 @@ export function createChatTurnStoreActions(
         chatApi: rowApi,
         get,
         set,
+        sessionStore: ports,
         getSessionId: () => sessionIdForPersist,
         isCapturedWorkspaceCurrent: capturedWorkspaceIsCurrent,
         isCapturedProjectCurrent: capturedProjectIsCurrent,
@@ -1263,15 +1264,14 @@ export function createChatTurnStoreActions(
             commitAssistantReplacement: commitAgentReplacement,
             finalize: async () =>
               recovery.finalizeAgentTurn({
-                // 条件が変わった回は、題の自動生成を新しい接続先へ送らない。
-                // 保存の間に条件が変わった場合も送らない（Mastra は自分の判定）。
-                // 自動生成の対象は保存後も返答が表示されている回だけ。
+                // 保存中に条件が変わった場合も新しい接続先へ送らない（Mastra は自分の判定）。
+                // 表示先ではなく、保存後も起点の回に残っている返答で判定する。
                 generateTitle:
                   !sendConditionLost &&
                   (mastraTurnAdmitted || sendConditionIsCurrent()) &&
-                  ports
-                    .get()
-                    .messages.some((message) => message.id === assistantMsg.id),
+                  get().messages.some(
+                    (message) => message.id === assistantMsg.id,
+                  ),
                 // 会話を切り替えても、使用量は保存した回の返答に記録する。
                 sessionId: sessionIdForPersist,
                 lastMessage: lastMsg,

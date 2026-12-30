@@ -635,8 +635,8 @@ export function createMastraTurnAttempt(
             if (
               outcome.kind !== "refused" ||
               shownText ||
-              (outcome.reason !== "capacity" &&
-                !(context.automatic && outcome.reason === "busy"))
+              !context.automatic ||
+              (outcome.reason !== "capacity" && outcome.reason !== "busy")
             )
               break;
             dispatched = false;
@@ -665,7 +665,8 @@ export function createMastraTurnAttempt(
         if (outcome.kind === "refused") {
           dependencies.abandonPendingAiAuditExecution(input.turnId);
           auditReservation = false;
-          if (context.stream) throw new Error("MASTRA_AGENT_TURN_FAILED");
+          if (context.stream || outcome.reason === "capacity")
+            throw new Error("MASTRA_AGENT_TURN_FAILED");
           if (outcome.reason === "gate-closed") gateClosedObserved = true;
           // Reply text is already shown: the turn fails here, and `admitted` stays
           // true, as for the other throws after dispatch. The legacy path would run

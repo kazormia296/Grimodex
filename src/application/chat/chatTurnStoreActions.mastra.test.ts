@@ -519,6 +519,42 @@ describe("Mastra turn wiring", () => {
     );
   });
 
+  it("上限で待っている自動開始を止めると再送も未受理の回の取消しも行わない", async () => {
+    const controller = new AbortController();
+    mastraMocks.start.mockReset().mockImplementation(async (_, dispatch) => {
+      expect(dispatch()).toBe(true);
+      return { kind: "refused", reason: "capacity" };
+    });
+    mastraMocks.cancel.mockClear();
+    mastraMocks.registerQuestion.mockResolvedValue(vi.fn());
+    mastraMocks.listenProgress.mockResolvedValue(vi.fn());
+    mastraMocks.flushSceneWrites.mockResolvedValue(undefined);
+    const releaseMastraTurn = vi.fn();
+    const attempt = createMastraTurnAttempt(admission, {
+      claimMastraTurn: () => true,
+      hasActiveMastraTurn: () => false,
+      releaseMastraTurn,
+    })!;
+    await attempt.preflight;
+    const context = executionContext();
+    const running = attempt.run({
+      ...context,
+      signal: controller.signal,
+      automatic: true,
+    });
+    try {
+      await vi.waitFor(() => expect(mastraMocks.start).toHaveBeenCalledOnce());
+    } finally {
+      controller.abort();
+    }
+    await expect(running).resolves.toEqual({ kind: "cancelled" });
+    expect(mastraMocks.start).toHaveBeenCalledOnce();
+    expect(mastraMocks.cancel).not.toHaveBeenCalled();
+    expect(context.onLegacyFallback).not.toHaveBeenCalled();
+    expect(releaseMastraTurn).toHaveBeenCalledOnce();
+    expect(_pendingAiAuditExecutionCountForTests()).toBe(0);
+  });
+
   it.each(["capacity", "busy"])(
     "%s の後の自動開始は宛先を変えずに待つ",
     async (reason) => {
@@ -1071,6 +1107,19 @@ describe("Mastra の道具だけの返答の保存", () => {
       return saving.release;
     }
 
+    it("手動で上限に達したら再送も旧経路への移行もせずに失敗する", async () => {
+      mastraMocks.start.mockResolvedValueOnce({
+        kind: "refused",
+        reason: "capacity",
+      });
+      await chat().sendMessage("質問");
+      expect(mastraMocks.start).toHaveBeenCalledOnce();
+      expect(legacy.runAgentLoop).not.toHaveBeenCalled();
+      expect(chat().error).toBeTruthy();
+      expect(chat().isStreaming).toBe(false);
+      expect(_pendingAiAuditExecutionCountForTests()).toBe(0);
+    });
+
     it("移動後の差分を混ぜず、起点の本文と道具の記録を一度だけ保存してから返す", async () => {
       const finish = holdReply();
       const commitSave = holdAssistantSave();
@@ -1447,7 +1496,7 @@ describe("Mastra の道具だけの返答の保存", () => {
       expect(useChatStore.getState().error).toBeTruthy();
     });
 
-    it.each(["busy", "gate-closed", "preflight", "setup"])(
+    it.each(["busy", "capacity", "gate-closed", "preflight", "setup"])(
       "開いた画面で %s は再送せずエラーにする",
       async (reason) => {
         if (reason === "preflight")

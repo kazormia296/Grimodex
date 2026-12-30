@@ -12,12 +12,18 @@ import { ChatPanel } from "./ChatPanel";
 import { useChatStore } from "./chatStore";
 import { respondToCodexServerRequest } from "./codexAppApi";
 
-const active = vi.hoisted(() => new Map<string, string>());
-vi.mock("./chatStore", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("./chatStore")>()),
-  isCurrentCodexTurn: (session: string, turn: string) =>
-    active.get(session) === turn,
-}));
+import {
+  createTurnControl,
+  createTurnCoordinator,
+  createTurnRequest,
+} from "./turn/turnCoordinator";
+
+vi.mock("./turn/turnCoordinator", async (original) => {
+  const actual = await original<typeof import("./turn/turnCoordinator")>();
+  return { ...actual, createTurnCoordinator: vi.fn(actual.createTurnCoordinator) };
+});
+const coordinator = vi.mocked(createTurnCoordinator).mock.results[0]
+  .value as ReturnType<typeof createTurnCoordinator>;
 vi.mock("./codexAppApi", () => ({
   respondToCodexServerRequest: vi.fn().mockResolvedValue(undefined),
 }));
@@ -28,6 +34,10 @@ vi.mock("./components/ChatInput", () => ({ ChatInput: () => null }));
 
 afterEach(() => {
   cleanup();
+  for (const id of ["A", "B"]) {
+    const turn = coordinator.current(id);
+    if (turn) coordinator.release(turn);
+  }
   vi.unstubAllGlobals();
   vi.clearAllMocks();
   vi.useRealTimers();
@@ -53,8 +63,25 @@ const open = (sessionId: string, projectId = "p") =>
   );
 
 async function setup() {
-  active.set("A", "turn-A");
-  active.set("B", "turn-B");
+  for (const sessionId of ["A", "B"]) {
+    const turn = createTurnControl({
+      request: createTurnRequest({
+        requestId: `turn-${sessionId}`,
+        workspace: null,
+        projectId: "p",
+        sceneId: `scene-${sessionId}`,
+        sessionId,
+        scope: "scene",
+        scopeAnchorId: null,
+        routeAuthorityKey: null,
+      }),
+      surface: "chat",
+      transport: "codex-app-server",
+      userMessageId: "m",
+      assistantMessageId: `reply-${sessionId}`,
+    });
+    expect(coordinator.claim(turn)).toBe(true);
+  }
   let emit: (payload: unknown) => void;
   vi.stubGlobal("grimodex", {
     shell: "electron",
@@ -125,6 +152,19 @@ it("会話と場面を移っても承認を拒まず、裏に届いた分も起�
   expect(card()).toHaveTextContent("B-r");
 });
 
+it("登録した会話と回と Codex の経路がすべて一致する要求だけを受け付ける", async () => {
+  const { request } = await setup();
+  request("A", "other", "turn-B");
+  expect(card()).toBeNull();
+  coordinator.current("B")!.transport = "http";
+  request("B");
+  open("B");
+  expect(card()).toBeNull();
+  request("A");
+  open("A");
+  expect(card()).toHaveTextContent("A-r");
+});
+
 it("表示を切り替えた直後に古いカードから回答を送らない", async () => {
   const { request } = await setup();
   request("A");
@@ -142,7 +182,7 @@ it("明示停止した回の要求や遅着は残さず、ほかの会話の承�
   const { request } = await setup();
   request("A");
   request("B");
-  active.delete("A");
+  coordinator.abort(coordinator.current("A")!);
   act(() => useChatStore.setState({ isStreaming: false }));
   expect(card()).toBeNull();
   request("A", "late");
