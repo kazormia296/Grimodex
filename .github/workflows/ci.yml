@@ -2258,8 +2258,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     # The macOS leg spends most of its time in the release build; it took 43 to
     # 45 minutes and ran out of time on 2026-11-29 (limit 45) and 2026-12-29
-    # (limit 60). Only macOS gets 90.
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 90 || 45 }}
+    # (limit 60), so macOS gets 90. The Windows leg takes 36 to 37 minutes when
+    # it passes and ran out of time more than once on 2026-12-30, so it gets 60.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 90 || matrix.os == 'windows-latest' && 60 || 45 }}
     steps:
       - name: Validate standalone C-query worker selection
         if: inputs.canonical_profile
