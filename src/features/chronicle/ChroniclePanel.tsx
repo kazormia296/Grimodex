@@ -971,7 +971,10 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   );
   const authorOrderConflicts = useMemo(
     () =>
-      temporalViewEnabled && temporal.inputs && authorOrders.orders?.length
+      temporalViewEnabled &&
+      activeTemporalViewMode === "beforeAfter" &&
+      temporal.inputs &&
+      authorOrders.orders?.length
         ? findChronicleAuthorOrderConflicts(
             temporal.inputs,
             relations,
@@ -979,7 +982,14 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
             authorOrders.orders,
           )
         : new Set<string>(),
-    [cal, relations, temporal.inputs, temporalViewEnabled, authorOrders.orders],
+    [
+      activeTemporalViewMode,
+      cal,
+      relations,
+      temporal.inputs,
+      temporalViewEnabled,
+      authorOrders.orders,
+    ],
   );
   const temporalLayout = useMemo(
     () =>

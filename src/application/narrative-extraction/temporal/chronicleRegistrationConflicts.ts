@@ -33,8 +33,9 @@ function link(graph: Graph, from: string, to: string) {
 /**
  * 日付・場面の順・因果・ほかの登録と合わない登録の id。
  *
- * 画面の段組みは登録を順に置くため判定には使わず、日付・場面の順・因果の線を先に全部置いてから、
- * 登録を作成の古い順に調べる。日付と場面の順は同じ時間軸の中だけで比べ、因果と登録は
+ * 画面の段組みは登録を順に置くため判定には使わず、日付・場面の順・因果の線を先に置いてから、
+ * 登録を作成の古い順に調べる。日付の線と輪になる場面の順の線、それまでの線と輪になる因果の線は
+ * 置かない（輪があると、それを通る道で誤って判定する）。日付と場面の順は同じ時間軸の中だけで比べ、因果と登録は
  * 時間軸をまたいで扱う。日付などの線だけで同じ前後が言える登録は、因果と直接逆向きの時を
  * 除いて矛盾にしない（線どうしの食い違いは登録のせいではない）。
  */
@@ -99,12 +100,19 @@ export function findChronicleRegistrationConflicts(
         if (order === "after") link(base, rows[j].id, rows[i].id);
       }
   }
+  const addUnlessCycle = (before: string, after: string) => {
+    if (!hasPath([base], after, before)) link(base, before, after);
+  };
   for (const [before, after] of sceneTimeAxisOrder(orderedScenes))
-    link(base, before, after);
+    addUnlessCycle(before, after);
   const causal: Graph = new Map();
-  for (const { causeEventId, resultEventId } of input.causalRelations) {
+  for (const { causeEventId, resultEventId } of [...input.causalRelations].sort(
+    (a, b) =>
+      a.causeEventId.localeCompare(b.causeEventId) ||
+      a.resultEventId.localeCompare(b.resultEventId),
+  )) {
     if (!known.has(causeEventId) || !known.has(resultEventId)) continue;
-    link(base, causeEventId, resultEventId);
+    addUnlessCycle(causeEventId, resultEventId);
     link(causal, causeEventId, resultEventId);
   }
 

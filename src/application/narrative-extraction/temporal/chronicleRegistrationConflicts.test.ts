@@ -217,3 +217,45 @@ it("場面の順の線が日付と食い違う時も、場面の順を通る輪�
     ),
   ).toEqual(["o0", "o1"]);
 });
+
+it("線どうしの食い違いがあっても、日付と逆の登録を見落とさない", () => {
+  const events = [
+    event("a", 10),
+    event("x", 12),
+    event("y", 15),
+    event("b", 20),
+  ];
+  expect(
+    conflicts(
+      input(events, {
+        registrations: [order("o1", "y", "x", 0)],
+        causalRelations: [{ causeEventId: "b", resultEventId: "a" }],
+      }),
+    ),
+  ).toEqual(["o1"]);
+  expect(
+    conflicts(
+      input([event("x", 12), event("y", 15)], {
+        scenes: [
+          scene("s1", 20, "exact", "a1"),
+          scene("s2", 10, "exact", "a2"),
+        ],
+        registrations: [order("o1", "y", "x", 0)],
+      }),
+    ),
+  ).toEqual(["o1"]);
+});
+
+it("線どうしの食い違いを、日付と合う登録のせいにしない", () => {
+  expect(
+    conflicts(
+      input(
+        [event("a", 10), event("x", 12), event("b", 20), event("u", null)],
+        {
+          registrations: [order("o1", "a", "u", 0), order("o2", "u", "x", 1)],
+          causalRelations: [{ causeEventId: "b", resultEventId: "a" }],
+        },
+      ),
+    ),
+  ).toEqual([]);
+});
