@@ -626,7 +626,7 @@ describe("ChronicleInspector — 下部アクションの narrow 縮退", () => 
   });
 });
 
-describe("ChronicleInspector の開始の粒度（CED/1 の N6）", () => {
+describe("ChronicleInspector の開始の粒度", () => {
   const hasNone = (isScene: boolean) => {
     const { getByRole } = renderInspector({ isScene });
     const select = getByRole("combobox", { name: "開始の粒度" });
@@ -636,8 +636,20 @@ describe("ChronicleInspector の開始の粒度（CED/1 の N6）", () => {
     ).includes("none");
   };
 
-  it("出来事の欄には「なし」が無い", () => {
-    expect(hasNone(false)).toBe(false);
+  it("出来事の開始を未指定にすると終了も含めて外す", () => {
+    const onPatch = vi.fn();
+    const { getByLabelText } = renderInspector({ isScene: false, onPatch });
+    const select = getByLabelText("開始の粒度");
+    expect(select.querySelector('option[value="none"]')).toBeEnabled();
+    fireEvent.change(select, { target: { value: "none" } });
+    expect(onPatch).toHaveBeenCalledWith({
+      startTime: null,
+      startMinute: null,
+      startGranularity: "none",
+      endTime: null,
+      endMinute: null,
+      endGranularity: "none",
+    });
   });
 
   it("場面の欄には「なし」が残る", () => {

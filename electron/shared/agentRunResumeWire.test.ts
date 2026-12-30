@@ -278,6 +278,33 @@ describe("中断状態の resumeKind", () => {
   };
   const notResumable = { phase: "not_resumable", resumable: false };
 
+  it("Mastra の running は本文のない承認待ちの回収だけを通す", () => {
+    const recovery = {
+      ...status,
+      originRoute: "mastra",
+      runStatus: "running",
+      phase: "waiting_for_recovery",
+      waitingFor: "approval",
+      resumable: false,
+      resumeKind: null,
+      contentAvailable: false,
+      reason: { kind: "fixed", code: "waiting_for_recovery" },
+    };
+    const accepts = (value: unknown) =>
+      isAgentRunResumeResponse("agent_run_interrupted_status", value);
+    expect(accepts(recovery)).toBe(true);
+    expect(accepts({ ...recovery, waitingFor: "user_question" })).toBe(false);
+    expect(accepts({ ...recovery, waitingFor: null })).toBe(false);
+    expect(accepts({ ...recovery, contentAvailable: true })).toBe(false);
+    expect(
+      accepts({
+        ...recovery,
+        runStatus: "finalizing",
+        phase: "waiting_for_save_replay",
+      }),
+    ).toBe(false);
+  });
+
   it.each([
     ["応答前", { resumeKind: "before_response" }, true],
     [

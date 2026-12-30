@@ -2,6 +2,12 @@
 // 利用方針が壊れた作品で、実物の門と書き込みの処理を通ると、会話の画面の行には
 // 確認済みの文が、モデルには固定の英語が返る。
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadToolCatalog } from "./toolCatalog";
+
+// 道具の一覧は送信の前に読み込まれる。この試験は読み込み後の状態で、送信と同じ道具を使う。
+beforeAll(async () => {
+  await loadToolCatalog();
+});
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/tauri", () => ({ invoke }));

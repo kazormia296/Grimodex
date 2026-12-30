@@ -4485,6 +4485,8 @@
     "proposalApplyFailed": "反映できませんでした。本文は変わっていません。",
     "proposalSaveNotConfirmed": "本文の保存を確認できず、この提案は表示を見送りました。場面を開き直すと表示される場合があります。",
     "proposalSavePaused": "本文の保存を続けて確認できないため、この場面では提案の表示を止めました。場面を開き直すと再開します。",
+    "proposalSaveConfirmed": "本文の保存を確認できました。止めていた提案は、場面を開き直すと表示されます。本文が変わって位置が合わない提案は表示されません。",
+    "proposalSaveConfirmedUnavailable": "本文の保存を確認できました。本文が変わったため、残っていた提案は表示できません。",
     "proposalApplyUnknown": "反映できたかを確かめられません。「反映」を押すと、もう一度確かめます。",
     "proposalApplyConflictRetry": "本文が更新されたため、読み直して提案を出し直しました。",
     "proposalApplyConflictReplace": "本文が更新されたため、提案を閉じました。提案は残っています。",
@@ -4974,7 +4976,8 @@
         "map_source_links": "マップの出所の参照",
         "snippet_source_message": "スニペットの元のチャットメッセージ",
         "analysis_run_links": "分析の実行との関連",
-        "analysis_annotations": "分析の注釈"
+        "analysis_annotations": "分析の注釈",
+        "plot_thread_plans": "プロットの予定"
       }
     }
   },
@@ -6394,7 +6397,14 @@
       "unknownThread": "（不明なスレッド）"
     }
   },
+  "phaseSourcePicker": {
+    "choices": "出典候補",
+    "confirm": "確定",
+    "emptyQuote": "引用が空です",
+    "noScene": "場面がありません"
+  },
   "chronicle": {
+    "undatedColumn": "日付なし",
     "newEvent": "新しいイベント",
     "untitled": "無題のイベント",
     "detail": {
@@ -6507,6 +6517,10 @@
     "pull": "シーンから取込",
     "pullHint": "参照シーンの作中時間をこのイベントへ取り込む",
     "linkedScenes": "参照シーン",
+    "sceneLinkKind": "結びの種類",
+    "sceneLinkDraw": "描く",
+    "sceneLinkTouch": "触れる",
+    "sceneLinkUnclassified": "未分類",
     "linkScene": "シーンを追加",
     "linkSceneSearch": "シーンを検索…",
     "noLinkedScenes": "参照シーンなし",

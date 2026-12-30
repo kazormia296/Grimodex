@@ -1,4 +1,18 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
+import { loadToolCatalog } from "@/features/chat/agent/toolCatalog";
+
+// 道具の一覧は送信の前に読み込まれる。書き換えの経路は読み込み後に試す。
+beforeAll(async () => {
+  await loadToolCatalog();
+});
 import type {
   AgentToolAuthorization,
   ToolResult,
@@ -127,6 +141,7 @@ describe("承認の旗が開いているとき", () => {
     ({ createGuardedExecuteTool: createGuarded } =
       await import("./chatAgentToolHandlers"));
     // 再読込したストアに利用方針を設定し、許可の照合結果が現れるようにする。
+    await (await import("@/features/chat/agent/toolCatalog")).loadToolCatalog();
     (await import("@/test-utils/writableProject")).seedWritableProject();
   });
 

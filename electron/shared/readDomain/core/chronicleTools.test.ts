@@ -2,12 +2,14 @@
 // These tests fix the project gate, read order, CSR/1 Codex visibility rule,
 // and result shape. Renderer parity is updated separately in PR-3d. Relative
 // imports only (the electron vitest config has no `@` alias).
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   MAX_APPLIED_PHASES,
   MAX_EXPOSURE_ITEMS,
 } from "../../agentRunLimits.js";
 import { judgeResume } from "../../agentRunResumeJudge.js";
+import { formatToolResult } from "../../../main/mastra/agentLoopRules.js";
+import { readMainAuthorOrders } from "../../../main/mastraRead/typed.js";
 import { buildSceneTimeIndex } from "../features/codex/context/sceneTimeIndex.js";
 
 import {
@@ -31,6 +33,7 @@ import {
   createChronicleReadExecutors,
 } from "./chronicleReadExecutors.js";
 import { CORE_READ_TOOL_NAMES } from "./readExecutors.js";
+import * as orderFlag from "./chronicleAuthorOrderFlag.js";
 
 const event = (id: string, over: Partial<EventRow> = {}): EventRow => ({
   id,
@@ -83,6 +86,7 @@ const NODES: CoreTreeNode[] = [
 ];
 
 interface World {
+  listAuthorOrders?: CoreChronicleReadContext["listAuthorOrders"];
   projectId?: string;
   nodes?: CoreTreeNode[];
   activeSceneId?: string | null;
@@ -175,6 +179,7 @@ function makeCtx(world: World = {}) {
     getUiLanguage,
     chronicle,
     resultTokenCap: world.resultTokenCap,
+    listAuthorOrders: world.listAuthorOrders,
   };
   return {
     executors: createChronicleReadExecutors(ctx),
@@ -185,6 +190,646 @@ function makeCtx(world: World = {}) {
     nodes,
   };
 }
+
+describe("年表の読み取り結果の前後登録", () => {
+  afterEach(() => vi.restoreAllMocks());
+  const tools = [
+    ["list_events", {}],
+    ["get_event_detail", { eventId: "a" }],
+    ["get_character_timeline", { codexId: "visible" }],
+    ["get_chronicle_state", {}],
+  ] as const;
+  const item = (eventId: string) => ({ kind: "event", eventId });
+  const start = { kind: "scene", sceneId: "s1" };
+  const exact = (ref: string) => ({ kind: "exact", ref });
+  const main = {
+    timeline: exact("timeline:main"),
+    worldline: exact("worldline:prime"),
+    narrativeLayer: exact("layer:manuscript"),
+  };
+  const onMain = (events: EventRow[]) => ({
+    events,
+    sceneEvents: events.map(({ id }) => ({ sceneId: "s1", eventId: id })),
+  });
+  const order = (
+    before: object,
+    after: object,
+    beforeAxes: readonly unknown[] = [main],
+    afterAxes: readonly unknown[] = [main],
+  ) => ({
+    before,
+    after,
+    axes: { before: beforeAxes, after: afterAxes },
+    seen: {
+      before: before === start ? { version: 0, queryIdentity: main } : 0,
+      after: 0,
+    },
+    orderId: "internal",
+    semanticKey: "internal",
+    rowVersion: 7,
+    createdAt: "internal",
+    savedMark: "undetermined",
+  });
+  const pair = (before: string, after: string) => ({
+    before:
+      before === "s1"
+        ? { kind: "scene", title: "scene-s1" }
+        : { kind: "event", title: `title-${before}` },
+    after: { kind: "event", title: `title-${after}` },
+    relation: "before",
+  });
+  const events = [
+    event("a", { primaryCodexId: "visible" }),
+    event("b"),
+    event("c"),
+    event("primary", { primaryCodexId: "hidden-person" }),
+    event("location", { locationCodexId: "hidden-place" }),
+    event("participant"),
+  ];
+  const rows = [
+    order(start, item("a")),
+    order(item("a"), item("b")),
+    ...["primary", "location", "participant"].flatMap((id) => [
+      order(item("a"), item(id)),
+      order(item(id), item("c")),
+    ]),
+  ];
+  function enableOrders() {
+    vi.spyOn(
+      orderFlag,
+      "CHRONICLE_AUTHOR_ORDERS_FOR_AI",
+      "get",
+    ).mockReturnValue(true);
+  }
+  function setup(enabled = true) {
+    if (enabled) enableOrders();
+    const listAuthorOrders = vi.fn(async () => rows);
+    const { chronicle, executors } = makeCtx({
+      ...onMain(events),
+      participants: [
+        { eventId: "participant", codexEntryId: "hidden-guest", role: null },
+      ],
+      listAuthorOrders,
+    });
+    const hidden = (ids: readonly string[]) =>
+      new Set(ids.filter((id) => id.startsWith("hidden-")));
+    chronicle.listHiddenCodexIds.mockImplementation(async (_, ids) =>
+      hidden(ids),
+    );
+    chronicle.listHiddenCodexIdsWithEvidence.mockImplementation(
+      async (_, ids) => ({ hidden: hidden(ids) }),
+    );
+    return { executors, listAuthorOrders };
+  }
+
+  it.each(tools)(
+    "%s: 門が閉じている時は登録を読まず欄も出さない",
+    async (tool, args) => {
+      expect(orderFlag.CHRONICLE_AUTHOR_ORDERS_FOR_AI).toBe(false);
+      const { executors, listAuthorOrders } = setup(false);
+      expect((await executors[tool](args)).content).not.toHaveProperty(
+        "authorOrders",
+      );
+      expect(listAuthorOrders).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(tools)(
+    "%s: 隠した人物・場所・参加者の両側の登録と、それを経由する推移を除く",
+    async (tool, args) => {
+      const { executors, listAuthorOrders } = setup();
+      for (const exposure of [false, true]) {
+        const result = await executors[tool](args, undefined, exposure);
+        expect(listAuthorOrders).toHaveBeenCalledWith("p1");
+        expect(result.content).toHaveProperty("authorOrders", {
+          registered: [pair("s1", "a"), pair("a", "b")],
+          inferred: [pair("s1", "b")],
+        });
+        expect(result.tokensUsed).toBe(JSON.stringify(result.content).length);
+      }
+    },
+  );
+
+  it.each(tools)(
+    "%s: 壊れた登録は省略数に含めず、時間軸不明の組だけを数える",
+    async (tool, args) => {
+      enableOrders();
+      const narrativeAuthorOrderList = vi.fn(async () =>
+        JSON.stringify({
+          orders: [
+            order(start, item("a")),
+            order(start, item("b"), [main], [null]),
+          ],
+          skippedBroken: 1,
+        }),
+      );
+      const { executors } = makeCtx({
+        events,
+        sceneEvents: [
+          { sceneId: "s1", eventId: "a" },
+          { sceneId: "s3", eventId: "b" },
+        ],
+        listAuthorOrders: (id) =>
+          readMainAuthorOrders({ narrativeAuthorOrderList }, {}, id),
+      });
+      const result = await executors[tool](args);
+      expect(narrativeAuthorOrderList).toHaveBeenCalledExactlyOnceWith(
+        "p1",
+        true,
+      );
+      expect(result.content).toHaveProperty("authorOrders", {
+        registered: [pair("s1", "a")],
+        inferred: [],
+        omitted: 1,
+      });
+    },
+  );
+
+  it.each(tools)(
+    "%s: 壊れた行だけがあるときは省略数も案内も出さない",
+    async (tool, args) => {
+      enableOrders();
+      const { executors } = makeCtx({
+        events,
+        sceneEvents: [],
+        listAuthorOrders: (id) =>
+          readMainAuthorOrders(
+            {
+              narrativeAuthorOrderList: vi.fn(async () =>
+                JSON.stringify({ orders: [], skippedBroken: 5 }),
+              ),
+            },
+            {},
+            id,
+          ),
+      });
+      const result = await executors[tool](args);
+      expect(result.content).toHaveProperty("authorOrders", {
+        registered: [],
+        inferred: [],
+      });
+    },
+  );
+
+  it.each(tools)("%s: 登録の管理欄を送らない", async (tool, args) => {
+    const { executors } = setup();
+    const result = await executors[tool](args);
+    expect(result.content).toHaveProperty("authorOrders");
+    expect(JSON.stringify(result)).not.toMatch(
+      /order_?id|semantic_?key|row_?version|created_?at|saved_?mark|internal|"seen"|"axes"|"query_?identity"/iu,
+    );
+  });
+
+  const scenePair = (left: object, right: object) => ({
+    ...order(start, { kind: "scene", sceneId: "s2" }, [left], [right]),
+    seen: {
+      before: { version: 0, queryIdentity: left },
+      after: { version: 0, queryIdentity: right },
+    },
+  });
+  const alternate = { ...main, timeline: exact("timeline:other") };
+  const unset = { kind: "unresolved", reason: "author-unset" };
+  const legacy = { kind: "unresolved", reason: "legacy-axis-unknown" };
+  const unresolved = (axis: object) => ({
+    timeline: axis,
+    worldline: axis,
+    narrativeLayer: axis,
+  });
+
+  const links = (eventId: string, axes: readonly unknown[]) =>
+    axes.map((_, i) => ({ eventId, sceneId: `s${i + 1}` }));
+
+  it.each([
+    ["端にない主軸の場面", [main], [main]],
+    ["端にない別軸の場面", [alternate], [alternate]],
+    ["結び付きなし", [], []],
+    ["結び付きなしと明示主軸", [], [main]],
+    [
+      "主軸と未設定の場面",
+      [main, unresolved(legacy)],
+      [main, unresolved(legacy)],
+    ],
+  ] as const)(
+    "出来事だけの登録（%s）を同じ軸の1組として返す",
+    async (_, left, right) => {
+      enableOrders();
+      const { executors } = makeCtx({
+        events,
+        sceneEvents: [...links("a", left), ...links("b", right)],
+        listAuthorOrders: async () => [
+          order(item("a"), item("b"), left, right),
+        ],
+      });
+      expect((await executors.list_events({})).content).toHaveProperty(
+        "authorOrders",
+        {
+          registered: [pair("a", "b")],
+          inferred: [],
+        },
+      );
+    },
+  );
+
+  it.each([
+    ["結び付きなしと主軸", [], main, true],
+    ["結び付きなしと別軸", [], alternate, false],
+    ["主軸と別軸に結ばれた出来事と主軸", [main, alternate], main, false],
+  ] as const)(
+    "出来事と場面（%s）は主軸どうしの組だけを返す",
+    async (_, axes, sceneAxis, send) => {
+      enableOrders();
+      const { executors } = makeCtx({
+        events,
+        sceneEvents: links("a", axes),
+        listAuthorOrders: async () => [
+          {
+            ...order(item("a"), start, axes, [sceneAxis]),
+            seen: {
+              before: 0,
+              after: { version: 0, queryIdentity: sceneAxis },
+            },
+          },
+        ],
+      });
+      const registered = [
+        {
+          before: { kind: "event", title: "title-a" },
+          after: { kind: "scene", title: "scene-s1" },
+          relation: "before",
+        },
+      ];
+      expect((await executors.list_events({})).content).toHaveProperty(
+        "authorOrders",
+        send
+          ? { registered, inferred: [] }
+          : { registered: [], inferred: [], omitted: 1 },
+      );
+    },
+  );
+
+  it.each([
+    ["legacy-axis-unknown 同士", unresolved(legacy), unresolved(legacy)],
+    ["主軸と author-unset", main, unresolved(unset)],
+  ] as const)(
+    "場面の組（%s）は主軸として0組から1組に増える",
+    async (_, left, right) => {
+      enableOrders();
+      const { executors } = makeCtx({
+        listAuthorOrders: async () => [scenePair(left, right)],
+      });
+      expect((await executors.list_events({})).content).toHaveProperty(
+        "authorOrders",
+        {
+          registered: [
+            {
+              before: { kind: "scene", title: "scene-s1" },
+              after: { kind: "scene", title: "scene-s2" },
+              relation: "before",
+            },
+          ],
+          inferred: [],
+        },
+      );
+    },
+  );
+
+  it("検証に失敗した場面を seen の主軸で補わない", async () => {
+    enableOrders();
+    const { executors } = makeCtx({
+      listAuthorOrders: async () => [
+        { ...scenePair(main, main), axes: { before: [null], after: [main] } },
+      ],
+    });
+    expect((await executors.list_events({})).content).toHaveProperty(
+      "authorOrders",
+      {
+        registered: [],
+        inferred: [],
+        omitted: 1,
+      },
+    );
+  });
+
+  it("行の読み取り中の SQL 障害は省略せず道具のエラーになる", async () => {
+    enableOrders();
+    const failure = new Error("no such column: version");
+    const narrativeAuthorOrderList = vi.fn(async () => {
+      throw failure;
+    });
+    const { executors } = makeCtx({
+      listAuthorOrders: (id) =>
+        readMainAuthorOrders({ narrativeAuthorOrderList }, {}, id),
+    });
+    await expect(executors.list_events({})).rejects.toBe(failure);
+    expect(narrativeAuthorOrderList).toHaveBeenCalledExactlyOnceWith(
+      "p1",
+      true,
+    );
+  });
+
+  it.each([
+    [
+      "3軸とも対象外の理由で未解決",
+      {
+        timeline: { kind: "unresolved", reason: "unknown-timeline" },
+        worldline: { kind: "unresolved", reason: "unknown-worldline" },
+        narrativeLayer: { kind: "unresolved", reason: "unknown-layer" },
+      },
+    ],
+    ["時間軸が未解決", { ...main, timeline: unset }],
+    ["時間軸が異なる", alternate],
+    ["世界線が異なる", { ...main, worldline: exact("worldline:other") }],
+    ["物語層が異なる", { ...main, narrativeLayer: exact("layer:other") }],
+  ] as const)("場面の組（%s）は送らず省略数に含める", async (_, right) => {
+    enableOrders();
+    const { executors } = makeCtx({
+      listAuthorOrders: async () => [scenePair(main, right)],
+    });
+    expect((await executors.list_events({})).content).toHaveProperty(
+      "authorOrders",
+      { registered: [], inferred: [], omitted: 1 },
+    );
+  });
+
+  it.each(tools)(
+    "%s: 後の登録にある同じ別軸の場面から出来事の軸を借りる",
+    async (tool, args) => {
+      enableOrders();
+      const { executors, chronicle } = makeCtx({
+        events,
+        sceneEvents: [
+          { eventId: "a", sceneId: "s1" },
+          { eventId: "a", sceneId: "s2" },
+          { eventId: "b", sceneId: "s2" },
+        ],
+        listAuthorOrders: async () => [
+          order(item("a"), item("b"), [alternate, alternate], [alternate]),
+          scenePair(alternate, alternate),
+        ],
+      });
+      const { content } = await executors[tool](args);
+      expect(content).toHaveProperty("authorOrders", {
+        registered: [
+          pair("a", "b"),
+          {
+            before: { kind: "scene", title: "scene-s1" },
+            after: { kind: "scene", title: "scene-s2" },
+            relation: "before",
+          },
+        ],
+        inferred: [],
+      });
+      expect(chronicle.getSceneEvents).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    ["軸の情報なし", ["s3"]],
+    ["一部の軸が不明", ["s1", "s3"]],
+    ["複数軸に結び付き", ["s1", "s2"]],
+    ["相手と別軸", ["s2"]],
+  ] as const)("出来事（%s）の登録と推移を送らない", async (_, ids) => {
+    enableOrders();
+    const axes = ids.map((id) =>
+      id === "s1" ? main : id === "s2" ? alternate : null,
+    );
+    const { executors } = makeCtx({
+      events,
+      sceneEvents: [
+        ...ids.map((sceneId) => ({ eventId: "a", sceneId })),
+        { eventId: "b", sceneId: "s1" },
+      ],
+      listAuthorOrders: async () => [
+        order(start, item("a"), [main], axes),
+        order(item("a"), item("b"), axes),
+        scenePair(main, alternate),
+      ],
+    });
+    expect((await executors.list_events({})).content).toHaveProperty(
+      "authorOrders",
+      { registered: [], inferred: [], omitted: 3 },
+    );
+  });
+
+  it.each(tools)(
+    "%s: 64k の予算で本体を残し、省いた登録と推移を数え、送信・再開とも JSON を保つ",
+    async (tool, args) => {
+      enableOrders();
+      const chain = Array.from({ length: 20 }, (_, i) =>
+        event(i === 0 ? "a" : String(i), { primaryCodexId: "visible" }),
+      );
+      const budget = 64_000;
+      const count = (text: string) => text.length;
+      const world = { ...onMain(chain), resultTokenCap: budget / 4 };
+      const original = await makeCtx(world).executors[tool](args);
+      const { executors } = makeCtx({
+        ...world,
+        listAuthorOrders: async () =>
+          chain
+            .slice(1)
+            .map((e, i) =>
+              order(i === 0 ? start : item(chain[i].id), item(e.id)),
+            ),
+      });
+      const result = await executors[tool](args);
+      const text = JSON.stringify(result.content);
+      const main = formatToolResult(
+        { text, summary: result.summary },
+        budget,
+        count,
+      );
+      const path = "../../../../src/features/chat/agent/agentLoopResume.ts";
+      const { formatAgentLoopToolResult } = await import(path);
+      const resumed = formatAgentLoopToolResult(
+        { ...result, toolCallId: "call" },
+        budget,
+        count,
+      );
+      expect(resumed.content).toBe(main.content);
+      expect(main.content.length).toBeLessThanOrEqual(world.resultTokenCap);
+      expect(result.tokensUsed).toBe(main.content.length);
+      const { authorOrders, ...body } = JSON.parse(main.content);
+      expect(body).toEqual(original.content);
+      if (tool === "list_events" || tool === "get_character_timeline") {
+        expect(body.events).toHaveLength(chain.length);
+        expect(Object.keys(result.content as object)).toEqual([
+          ...(tool === "get_character_timeline" ? ["character"] : []),
+          "currentScene",
+          "authorOrders",
+          "events",
+        ]);
+      }
+      expect(authorOrders.registered).toHaveLength(19);
+      expect(authorOrders.inferred.length).toBeGreaterThan(0);
+      expect(authorOrders.omitted).toBe(171 - authorOrders.inferred.length);
+      expect(authorOrders.omitted).toBeGreaterThan(0);
+    },
+  );
+
+  it.each(["list_events", "get_character_timeline"] as const)(
+    "%s: 出来事だけでも上限を超えるとき、登録より先に出来事を確保する",
+    async (tool) => {
+      enableOrders();
+      const many = Array.from({ length: 200 }, (_, i) =>
+        event(String(i), { primaryCodexId: "visible" }),
+      );
+      const world = { ...onMain(many), resultTokenCap: 16_000 };
+      const args = { codexId: "visible" };
+      const original = await makeCtx(world).executors[tool](args);
+      const result = await makeCtx({
+        ...world,
+        listAuthorOrders: async () => many.map((e) => order(start, item(e.id))),
+      }).executors[tool](args);
+      expect(result.tokensUsed).toBeLessThanOrEqual(world.resultTokenCap);
+      const { events, omitted, authorOrders } = JSON.parse(
+        JSON.stringify(result.content),
+      );
+      expect(events.length).toBeGreaterThan(0);
+      expect(original.content).toEqual(
+        expect.objectContaining({ events, omitted }),
+      );
+      expect(omitted.undated).toBe(many.length - events.length);
+      expect(authorOrders.omitted).toBe(
+        many.length - authorOrders.registered.length,
+      );
+    },
+  );
+
+  it("出来事だけで上限ちょうどのときも省いた組数を残す", async () => {
+    enableOrders();
+    const original = await makeCtx(onMain(events)).executors.list_events({});
+    const { executors } = makeCtx({
+      ...onMain(events),
+      resultTokenCap: original.tokensUsed,
+      listAuthorOrders: async () => [order(start, item("a"))],
+    });
+    const result = await executors.list_events({});
+    expect(result.tokensUsed).toBeLessThanOrEqual(original.tokensUsed);
+    expect(result.content).toHaveProperty("events.0");
+    expect(result.content).toHaveProperty("authorOrders.omitted", 1);
+  });
+
+  it("一周する登録は矛盾とし、そこを経由した推移だけを除く", async () => {
+    enableOrders();
+    const cycle = [
+      ["a", "b"],
+      ["b", "c"],
+      ["c", "a"],
+    ] as const;
+    const { executors } = makeCtx({
+      ...onMain([...events, event("d")]),
+      listAuthorOrders: async () => [
+        ...cycle.map(([a, b]) => order(item(a), item(b))),
+        order(start, item("d")),
+        order(item("d"), item("a")),
+      ],
+    });
+    expect((await executors.list_events({})).content).toHaveProperty(
+      "authorOrders",
+      {
+        registered: [
+          ...cycle.map(([a, b]) => ({ ...pair(a, b), relation: "conflict" })),
+          pair("s1", "d"),
+          pair("d", "a"),
+        ],
+        inferred: [pair("s1", "a")],
+      },
+    );
+  });
+
+  it("表示上限より後ろの登録で一周しても矛盾を見落とさない", async () => {
+    enableOrders();
+    const extra = Array.from({ length: 198 }, (_, i) => event(String(i)));
+    const { executors } = makeCtx({
+      ...onMain([...events, ...extra]),
+      listAuthorOrders: async () => [
+        order(item("a"), item("b")),
+        order(item("b"), item("c")),
+        ...extra.map(({ id }) => order(start, item(id))),
+        order(item("c"), item("a")),
+      ],
+    });
+    const { content } = await executors.list_events({});
+    expect(content).toHaveProperty(
+      "authorOrders.registered.0.relation",
+      "conflict",
+    );
+    expect(content).toHaveProperty(
+      "authorOrders.registered.1.relation",
+      "conflict",
+    );
+    expect(content).toHaveProperty(
+      "authorOrders.registered.2.relation",
+      "before",
+    );
+    expect(content).toHaveProperty("authorOrders.inferred", []);
+  });
+
+  it("複数の経路と登録済みの推移は重複せず、削除・版違いの端点を経由しない", async () => {
+    const { executors, listAuthorOrders } = setup();
+    listAuthorOrders.mockResolvedValue([
+      order(start, item("a")),
+      order(item("a"), item("b")),
+      order(start, item("b")),
+      order(item("b"), item("c")),
+      order(item("missing"), item("c")),
+      { ...order(item("c"), item("a")), seen: { before: 1, after: 0 } },
+    ]);
+    expect((await executors.list_events({})).content).toHaveProperty(
+      "authorOrders",
+      {
+        registered: [
+          pair("s1", "a"),
+          pair("a", "b"),
+          pair("s1", "b"),
+          pair("b", "c"),
+        ],
+        inferred: [pair("s1", "c"), pair("a", "c")],
+      },
+    );
+  });
+
+  it.each([
+    { total: 200, transitive: false },
+    { total: 201, transitive: false },
+    { total: 200, transitive: true },
+    { total: 201, transitive: true },
+  ])(
+    "隠した組を除き $total 組（推移あり: $transitive）の上限と案内",
+    async ({ total, transitive }) => {
+      enableOrders();
+      const extra = Array.from(
+        { length: transitive ? total - 3 : total },
+        (_, i) => event(String(i)),
+      );
+      const { executors, chronicle } = makeCtx({
+        ...onMain([...events, ...extra]),
+        listAuthorOrders: async () => [
+          order(start, item("primary")),
+          ...extra.map(({ id }) => order(start, item(id))),
+          ...(transitive
+            ? [order(item("a"), item("b")), order(item("b"), item("c"))]
+            : []),
+        ],
+      });
+      chronicle.listHiddenCodexIds.mockResolvedValue(
+        new Set(["hidden-person"]),
+      );
+      const { content } = await executors.list_events({});
+      expect(content).toHaveProperty("authorOrders", {
+        registered: [
+          ...extra.slice(0, 200).map(({ id }) => pair("s1", id)),
+          ...(transitive ? [pair("a", "b"), pair("b", "c")] : []),
+        ],
+        inferred: transitive && total === 200 ? [pair("a", "c")] : [],
+        ...(total === 201 && { notice: "ほかにも登録があります" }),
+      });
+      expect(
+        JSON.stringify(content).split("ほかにも登録があります").length - 1,
+      ).toBe(total - 200);
+    },
+  );
+});
 
 describe("Chronicle Codex exposure", () => {
   const participants: ParticipantRow[] = [
@@ -1574,6 +2219,17 @@ describe("get_event_detail", () => {
     ],
     activeSceneId: "s2",
     ...over,
+  });
+
+  it("場面と出来事の結びの種類は AI に返さない", async () => {
+    const c = makeCtx(
+      detailWorld({
+        sceneEvents: [{ sceneId: "s1", eventId: "e1", kind: "touch" }],
+      }),
+    );
+    const result = await c.executors.get_event_detail({ eventId: "e1" });
+    expect(result.content).toMatchObject({ scenes: [{ sceneId: "s1" }] });
+    expect(JSON.stringify(result.content)).not.toContain('"touch"');
   });
 
   it("出来事に結び付けた節点は AI に見せるものだけを返す", async () => {

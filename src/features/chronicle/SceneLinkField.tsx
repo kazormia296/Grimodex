@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Plus, X } from "lucide-react";
+import type { SceneEventLink } from "@/features/agent-writes/event";
 import { SceneLinkModeDialog } from "./SceneLinkModeDialog";
 
 export interface SceneOption {
@@ -23,6 +24,8 @@ export interface SceneLinkFieldProps {
   scenes: SceneOption[];
   /** このイベントに現在リンク済みのシーン id。 */
   linkedSceneIds: string[];
+  linkedSceneLinks?: SceneEventLink[];
+  onSetKind?: (sceneId: string, kind: SceneEventLink["kind"]) => void;
   onLink: (sceneId: string, mode: SceneLinkMode) => void;
   onUnlink: (sceneId: string) => void;
   /** ピル(タイトル)クリックで該当シーンを開く。未指定ならクリック不可の表示のみ。 */
@@ -55,6 +58,8 @@ export function filterLinkableScenes(
 export function SceneLinkField({
   scenes,
   linkedSceneIds,
+  linkedSceneLinks,
+  onSetKind,
   onLink,
   onUnlink,
   onOpenScene,
@@ -77,6 +82,12 @@ export function SceneLinkField({
     return (id: string) =>
       m.get(id) || t("chronicle.untitledScene", "無題のシーン");
   }, [scenes, t]);
+
+  const kindByScene = useMemo(
+    () =>
+      new Map(linkedSceneLinks?.map(({ sceneId, kind }) => [sceneId, kind])),
+    [linkedSceneLinks],
+  );
 
   const candidates = useMemo(
     () => filterLinkableScenes(scenes, linkedSceneIds, query),
@@ -121,6 +132,25 @@ export function SceneLinkField({
               ) : (
                 <span className="truncate">{titleOf(id)}</span>
               )}
+              <select
+                aria-label={`${t("chronicle.sceneLinkKind", "結びの種類")}: ${titleOf(id)}`}
+                className="h-6 shrink-0 rounded border border-border bg-background px-1 text-[11px] text-foreground"
+                value={kindByScene.get(id) ?? "unclassified"}
+                disabled={!onSetKind}
+                onChange={(e) =>
+                  onSetKind?.(id, e.target.value as SceneEventLink["kind"])
+                }
+              >
+                <option value="draw">
+                  {t("chronicle.sceneLinkDraw", "描く")}
+                </option>
+                <option value="touch">
+                  {t("chronicle.sceneLinkTouch", "触れる")}
+                </option>
+                <option value="unclassified">
+                  {t("chronicle.sceneLinkUnclassified", "未分類")}
+                </option>
+              </select>
               <button
                 type="button"
                 data-testid="unlink-scene"
@@ -129,7 +159,7 @@ export function SceneLinkField({
                 aria-label={`${t("chronicle.unlinkScene", "リンクを外す")}: ${titleOf(
                   id,
                 )}`}
-                className="inline-flex size-4 items-center justify-center rounded text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                className="inline-flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
               >
                 <X className="size-3" />
               </button>

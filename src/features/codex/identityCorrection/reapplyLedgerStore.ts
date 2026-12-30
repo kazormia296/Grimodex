@@ -1,4 +1,11 @@
+import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { create } from "zustand";
+import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
+import {
+  getCurrentWorkspaceIdentity,
+  getWorkspaceBindingRevision,
+  subscribeCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
 import {
   addPendingReapply,
   listPendingReapply,
@@ -9,26 +16,40 @@ import {
 
 export type { PendingReapply, PendingReapplyKind };
 
-/**
- * 撤回のあとの当て直しの、画面をまたぐ状態。
- * - `busy`：当て直しの実行中（作品ごと）。項目の詳細のタブを離れて戻っても、実行中の表示と
- *   押せない状態が続くように、部品の外に置く。
- * - `pending`：当て直しが済んでいない規則の版の ID と種類（作品ごと）。作品設定にも書き、アプリを
- *   閉じても残す。書けなくても、このアプリの間は覚えておく。
- */
+/** 開き直しても同じ控えを使う。開き直しの番号は古い応答の判定だけに使う。 */
+export function workspaceKey(projectId: string, path: string): string {
+  return JSON.stringify([path, projectId]);
+}
+
+function currentKey(projectId: string) {
+  const workspace = getCurrentWorkspaceIdentity();
+  return workspace ? workspaceKey(projectId, workspace.path) : null;
+}
+
+export function captureReapplyScope(projectId: string) {
+  const key = currentKey(projectId);
+  return key ? { key, ...captureWorkspaceWriteScope(projectId) } : null;
+}
+
+type ReapplyScope = NonNullable<ReturnType<typeof captureReapplyScope>>;
+
+/** タブを離れても実行中の印と再試行の控えを作業場・作品ごとに保つ。 */
 interface ReapplyLedgerState {
   readonly busy: Readonly<Record<string, boolean>>;
-  /** 読み込み前の作品は載っていない。 */
+  /** 読み終わる前にも撤回の応答が届くので、控えの有無と読み込み済みの印は分ける。 */
+  readonly hydrated: Readonly<Record<string, boolean>>;
   readonly pending: Readonly<Record<string, readonly PendingReapply[]>>;
-  readonly setBusy: (projectId: string, busy: boolean) => void;
-  /** 作品設定から 1 回だけ読む（読み込み済みなら何もしない）。 */
+  /** 見送った控えは再試行できるが、失敗とは知らせない（画面用。作品設定には書かない）。 */
+  readonly deferred: Readonly<Record<string, ReadonlySet<string>>>;
+  readonly setBusy: (key: string, busy: boolean) => void;
+  readonly markFailed: (key: string, revisionId: string) => void;
   readonly hydrate: (projectId: string) => Promise<void>;
   readonly add: (
-    projectId: string,
+    scope: ReapplyScope,
     revisionId: string,
     kind: PendingReapplyKind,
   ) => Promise<void>;
-  readonly remove: (projectId: string, revisionId: string) => Promise<void>;
+  readonly remove: (scope: ReapplyScope, revisionId: string) => Promise<void>;
 }
 
 const hydrating = new Map<string, Promise<void>>();
@@ -45,16 +66,39 @@ function mergeById(
   return [...byId.values()];
 }
 
+function withoutDeferred(
+  { deferred }: ReapplyLedgerState,
+  key: string,
+  revisionId: string,
+) {
+  if (!deferred[key]?.has(revisionId)) return deferred;
+  const ids = new Set(deferred[key]);
+  ids.delete(revisionId);
+  return { ...deferred, [key]: ids };
+}
+
 export const useReapplyLedgerStore = create<ReapplyLedgerState>()(
   (set, get) => ({
     busy: {},
+    hydrated: {},
     pending: {},
-    setBusy: (projectId, busy) =>
-      set((state) => ({ busy: { ...state.busy, [projectId]: busy } })),
+    deferred: {},
+    setBusy: (key, busy) =>
+      set((state) => ({ busy: { ...state.busy, [key]: busy } })),
+    markFailed: (key, revisionId) =>
+      set((state) => ({ deferred: withoutDeferred(state, key, revisionId) })),
     hydrate: (projectId) => {
-      if (get().pending[projectId]) return Promise.resolve();
-      const running = hydrating.get(projectId);
-      if (running) return running;
+      const scope = captureReapplyScope(projectId);
+      if (!scope || get().hydrated[scope.key]) return Promise.resolve();
+      const { key, isCurrent } = scope;
+      const running = hydrating.get(key);
+      if (running) {
+        // 読み終わる前に開き直した場合は、古い読みを捨てた後で読み直す。
+        return running.then(() => {
+          if (isCurrent() && !get().hydrated[key])
+            return get().hydrate(projectId);
+        });
+      }
       const task = (async () => {
         let stored: PendingReapply[] = [];
         try {
@@ -62,41 +106,52 @@ export const useReapplyLedgerStore = create<ReapplyLedgerState>()(
         } catch {
           // 読めない時は空として扱う（撤回や当て直しは止めない）。
         }
+        if (!isCurrent()) return;
         // 読む間に足された分を消さない。
         set((state) => ({
+          hydrated: { ...state.hydrated, [key]: true },
           pending: {
             ...state.pending,
-            [projectId]: mergeById(stored, state.pending[projectId] ?? []),
+            [key]: mergeById(stored, state.pending[key] ?? []),
           },
         }));
-      })().finally(() => hydrating.delete(projectId));
-      hydrating.set(projectId, task);
+      })().finally(() => hydrating.delete(key));
+      hydrating.set(key, task);
       return task;
     },
-    add: async (projectId, revisionId, kind) => {
+    add: async ({ key, projectId, isCurrent }, revisionId, kind) => {
       set((state) => ({
+        // 新しい版は、当て直しの失敗が確定するまで再試行だけを案内する。
+        deferred: {
+          ...state.deferred,
+          [key]: new Set(state.deferred[key]).add(revisionId),
+        },
         pending: {
           ...state.pending,
-          [projectId]: mergeById(state.pending[projectId] ?? [], [
+          [key]: mergeById(state.pending[key] ?? [], [
             { id: revisionId, kind },
           ]),
         },
       }));
+      // 作業場が替わっていたら、元の作品のメモリ上だけに控える。
+      if (!isCurrent()) return;
       try {
         await addPendingReapply(projectId, revisionId, kind);
       } catch {
         // 控えを書けなくても当て直しは続ける（このアプリの間は覚えている）。
       }
     },
-    remove: async (projectId, revisionId) => {
+    remove: async ({ key, projectId, isCurrent }, revisionId) => {
       set((state) => ({
+        deferred: withoutDeferred(state, key, revisionId),
         pending: {
           ...state.pending,
-          [projectId]: (state.pending[projectId] ?? []).filter(
+          [key]: (state.pending[key] ?? []).filter(
             (entry) => entry.id !== revisionId,
           ),
         },
       }));
+      if (!isCurrent()) return;
       try {
         await removePendingReapply(projectId, revisionId);
       } catch {
@@ -105,3 +160,33 @@ export const useReapplyLedgerStore = create<ReapplyLedgerState>()(
     },
   }),
 );
+
+export function useReapplyBusy(projectId: string) {
+  const binding = useSyncExternalStore(
+    subscribeCurrentWorkspaceIdentity,
+    getWorkspaceBindingRevision,
+  );
+  const key = currentKey(projectId);
+  const busy = useReapplyLedgerStore(
+    (state) => key !== null && state.busy[key] === true,
+  );
+  return { key, busy, binding };
+}
+
+export function usePendingReapply(projectId: string, kind: PendingReapplyKind) {
+  const { key, busy, binding } = useReapplyBusy(projectId);
+  const entries = useReapplyLedgerStore((state) =>
+    key ? state.pending[key] : undefined,
+  );
+  const deferred = useReapplyLedgerStore((state) =>
+    key ? state.deferred[key] : undefined,
+  );
+  const pending = useMemo(
+    () => entries?.filter((entry) => entry.kind === kind) ?? [],
+    [entries, kind],
+  );
+  useEffect(() => {
+    void useReapplyLedgerStore.getState().hydrate(projectId);
+  }, [projectId, binding]);
+  return { key, busy, pending, deferred };
+}

@@ -740,7 +740,7 @@ describe("release workflow boundary", () => {
     assert.doesNotMatch(lockfile, /^ {2}http-cache-semantics@4\.[0-2]\./m);
   });
 
-  it("scopes the Rust audit exception to zbus in the legacy shell, keeps libsqlite3-sys on the fixed bundled SQLite, and zip out of both Cargo.lock files", async () => {
+  it("keeps no Rust audit exception, libsqlite3-sys on the fixed bundled SQLite, and zip out of both Cargo.lock files", async () => {
     const config = await readFile(
       path.join(repoRoot, ".cargo/audit.toml"),
       "utf8",
@@ -764,22 +764,14 @@ describe("release workflow boundary", () => {
     const shared = await packagesOf("src-tauri/Cargo.lock");
     const native = await packagesOf("electron/native/grimodex-node/Cargo.lock");
 
-    // The only exception: RUSTSEC-2026-0724 (zbus < 6.9.0), locked only for the
-    // frozen legacy Tauri shell and absent from the shipped Electron native
-    // graph. Earlier exceptions (libsqlite3-sys RUSTSEC-2026-0459, zip
-    // RUSTSEC-2026-0367..0369) were removed by updating or dropping the
-    // dependency. A further exception needs its own scope, reason and expiry
-    // assertions here.
-    assert.deepEqual(ignored, ["RUSTSEC-2026-0724"]);
-    const expiresAt = config.match(/^# expires-at: (\S+)$/m)?.[1];
-    assert.equal(expiresAt, "2027-01-18T00:00:00+09:00");
-    assert.ok(
-      Date.now() < Date.parse(expiresAt),
-      "the zbus audit exception has expired",
-    );
+    // No audit exception remains: earlier ones (libsqlite3-sys RUSTSEC-2026-0459,
+    // zip RUSTSEC-2026-0367..0369, zbus RUSTSEC-2026-0724) were removed by
+    // updating or dropping the dependency. A new exception needs its own scope,
+    // reason and expiry assertions here.
+    assert.deepEqual(ignored, []);
     assert.deepEqual(
       shared.filter((pkg) => pkg.name === "zbus").map((pkg) => pkg.version),
-      ["5.14.0"],
+      ["5.19.2"],
     );
     // Only the legacy shell reaches zbus, so the sidecars built from the same
     // lock cannot pull it in without failing here.

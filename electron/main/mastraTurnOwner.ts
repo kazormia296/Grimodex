@@ -103,7 +103,10 @@ import {
 } from "../shared/mastraUiToolDefinitions.js";
 import type * as MastraTurnReadBindings from "./mastraTurnReadBindings.js";
 import type { CoreTokenizer } from "../shared/mastraRead/tokenizer.js";
-import { isAgentModelError } from "./mastra/agentModelPolicy.js";
+import {
+  allowedAgentProviders,
+  isAgentModelError,
+} from "./mastra/agentModelPolicy.js";
 import {
   createAgentLoopRuleState,
   getAgentLimitReason,
@@ -227,6 +230,9 @@ import {
   type MainEgressParticipantContext,
   type MainIssuedCallerIdentity,
 } from "./profileEgress.js";
+
+const PROPOSE_SCENE_BODY_DESCRIPTION_SUFFIX =
+  " At most 60,000 characters (UTF-16); for a longer body, propose it in several calls.";
 
 /** `T_quit`: the quit finalizer's wait for the owner (provisional; DR-MP3-13, P11). */
 export const MASTRA_TURN_QUIT_BOUND_MS = 5_000;
@@ -360,6 +366,11 @@ export type MastraTurnBackend = NapiBackendLike;
 
 export interface MastraTurnOwnerOptions {
   readonly runRecording?: ProductAgentRunRecording;
+  /** この送信に含めた途中の発言だけを Main 側で特定する。 */
+  readonly injectedInputIdForDispatch?: (
+    turnId: string,
+    executionId: string,
+  ) => string | undefined;
   readonly approval?: MastraApprovalPorts;
   /** Main's optional M journey participant. The app does not supply it while M is closed. */
   readonly memoryOwner?: MemoryRuntimeOwner;
@@ -1033,6 +1044,33 @@ export function createMastraTurnOwner(
     turn.assertCurrentMemoryRun?.();
   };
 
+  const projectWriteTails = new Map<string, Promise<void>>();
+
+  async function runProjectWrite<T>(
+    turn: Turn,
+    write: () => Promise<T>,
+  ): Promise<T> {
+    const key = JSON.stringify([turn.identity.workspaceId, turn.projectId]);
+    const previous = projectWriteTails.get(key);
+    // 先頭は待たずに開始する。再入に備え、書込みを呼ぶ前に末尾を登録する。
+    let release!: () => void;
+    const tail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    projectWriteTails.set(key, tail);
+    try {
+      if (previous) {
+        await previous;
+        if (turn.finished) throw new Error("MASTRA_AGENT_TURN_NOT_ACTIVE");
+        assertActionLive(turn);
+      }
+      return await write();
+    } finally {
+      if (projectWriteTails.get(key) === tail) projectWriteTails.delete(key);
+      release();
+    }
+  }
+
   /** Whether reply text may go to this turn's window now. Reads only: unlike `assertLive`, it ends nothing. */
   const mayShowReplyText = (turn: Turn): boolean =>
     !turn.finished &&
@@ -1154,7 +1192,20 @@ export function createMastraTurnOwner(
       },
       async dispatched(handle) {
         assertActionLive(turn);
-        await inner.dispatched(handle);
+        const inputId = options.injectedInputIdForDispatch?.(
+          turn.turnId,
+          handle.executionId,
+        );
+        await inner.dispatched(
+          handle,
+          inputId === undefined
+            ? undefined
+            : {
+                conversationId: turn.chatSessionId,
+                inputId,
+                turnId: turn.turnId,
+              },
+        );
       },
       async complete(handle, completion: AgentAuditCompletion) {
         // A forced abort already closed the execution: the late completion is dropped.
@@ -1836,7 +1887,14 @@ export function createMastraTurnOwner(
       deadlineAt: Date.now() + timeoutMs,
     };
     const parsed = parseMastraAgentTurnQuestionPayload(payload);
-    if (!parsed.ok) throw new Error("MASTRA_AGENT_TURN_QUESTION_INVALID");
+    if (!parsed.ok) {
+      if (parsed.issue === "body-too-long") {
+        throw new Error(
+          "Scene body text exceeds 60,000 UTF-16 characters. Propose it in several calls.",
+        );
+      }
+      throw new Error("MASTRA_AGENT_TURN_QUESTION_INVALID");
+    }
     if (questionsByRequest.has(payload.requestId)) {
       throw new Error("MASTRA_AGENT_TURN_QUESTION_ID_COLLISION");
     }
@@ -2057,8 +2115,12 @@ export function createMastraTurnOwner(
   ): Promise<MastraAgentTurnStartResult> {
     const refused = admissionRefusal(context);
     if (refused !== null) return refused;
-    const model = request.route.model;
-    if (typeof model !== "string" || model.trim() === "") {
+    const { model, provider } = request.route;
+    if (
+      typeof model !== "string" ||
+      model.trim() === "" ||
+      !allowedAgentProviders(request.route, request.agentOff).includes(provider)
+    ) {
       return refusal("invalid");
     }
     const { sender, win, callerIdentity } = context;
@@ -2121,7 +2183,15 @@ export function createMastraTurnOwner(
       (MASTRA_AGENT_WRITE_TOOL_NAMES as readonly string[]).includes(name),
     )
       ? new Map(
-          createMastraWriteToolDefinitions().map((tool) => [tool.name, tool]),
+          createMastraWriteToolDefinitions().map((tool) => [
+            tool.name,
+            tool.name === "propose_scene_body"
+              ? {
+                  ...tool,
+                  description: `${tool.description}${PROPOSE_SCENE_BODY_DESCRIPTION_SUFFIX}`,
+                }
+              : tool,
+          ]),
         )
       : null;
     const toolDefinitions: AgentReadToolDefinition[] = [];
@@ -2596,6 +2666,324 @@ export function createMastraTurnOwner(
           },
         };
       });
+      const executeWrite = async (
+        name: MastraAgentWriteToolName,
+        args: unknown,
+        toolCallId: string,
+        executionId: string | undefined,
+      ) => {
+        const key = toolCallKey(executionId, toolCallId);
+        const needsApproval = MASTRA_APPROVAL_TOOLS.has(name);
+        if (turn.recordingRefused && !needsApproval)
+          throw new Error(MASTRA_WRITE_REFUSED);
+        const exchange =
+          needsApproval && !turn.recordingRefused
+            ? await turn.approval
+                ?.begin(name, executionId, toolCallId)
+                .catch(() => undefined)
+            : undefined;
+        if (exchange?.result.kind === "timeout") {
+          turn.userStop = true;
+          turn.cancelObserved = true;
+          throw new MastraAgentLoopStopped();
+        }
+        const grant = needsApproval
+          ? exchange?.grant
+          : writeCapabilities.get(key);
+        writeCapabilities.delete(key);
+
+        const dispatchWrite = async () => {
+          if (needsApproval) {
+            assertLive(turn);
+            if (!grant || !exchange?.stillApproved())
+              throw new Error(
+                mastraApprovalText(request.loop.language, exchange?.result),
+              );
+            turn.assertCurrentMemoryRun?.();
+          }
+          if (!grant || !options.issueWriteCapabilities) {
+            throw new Error("MASTRA_AGENT_WRITE_CAPABILITY_MISSING");
+          }
+          const command = MASTRA_WRITE_COMMANDS[name];
+          const backend = options.backend;
+          if (!backend) throw new Error("IPC_BACKEND_UNAVAILABLE: writer");
+          const spec = NAPI_COMMANDS[command];
+          if (!spec) throw new Error("MASTRA_AGENT_WRITE_COMMAND_MISSING");
+          if (!args || typeof args !== "object" || Array.isArray(args)) {
+            throw new Error("MASTRA_AGENT_WRITE_INPUT_INVALID");
+          }
+          const requestId = options.agentAuthorityRequestId?.({
+            toolName: name,
+            projectId: turn.projectId,
+            executionId: grant.executionId,
+            toolCallId,
+          });
+          if (!requestId || !options.bindWriteCapability) {
+            throw new Error("MASTRA_AGENT_WRITE_BINDING_UNAVAILABLE");
+          }
+          const normalized = normalizeMastraAgentWriteInput(
+            name,
+            args as Record<string, unknown>,
+          );
+          if (name === "apply_ai_tree_plan" || name === "propose_scene_body") {
+            // D9a・D50・D51：結び付けは注入された時だけ行う（注入しない既定では行わない）。
+            // D66: the link is written only while the plan tools are open.
+            const linking =
+              planToolsOpen && name === SESSION_PLAN_LINKED_PROPOSAL_TOOL_NAME
+                ? options.sessionPlanProposal
+                : undefined;
+            const stagingId = linking
+              ? linking.stagingIdOf(grant.capability, {
+                  senderId: turn.senderId,
+                  projectId: turn.projectId,
+                  toolCallId,
+                  executionId: grant.executionId,
+                })
+              : null;
+            if (linking && !stagingId) {
+              throw new Error("MASTRA_AGENT_WRITE_CAPABILITY_MISSING");
+            }
+            const linked: { value: SessionPlanLinkResult | null } = {
+              value: null,
+            };
+            const result = await requestUiTool(
+              turn.turnId,
+              toolCallId,
+              name,
+              normalized,
+              grant,
+              linking && stagingId
+                ? async () => {
+                    linked.value = await linking.link({
+                      backend,
+                      projectId: turn.projectId,
+                      chatSessionId: turn.chatSessionId,
+                      stagingId,
+                      assertLive: () => assertActionLive(turn),
+                    });
+                  }
+                : undefined,
+            ).catch(async (error: unknown) => {
+              // D51(c) と (g2)：拒否の回答（renderer の authority-revoked。回答の時点の
+              // chat 権限の確認が落ちた拒否を含む）だけが「実行しなかった」（failed）。
+              // 結果の回答は renderer が既に実行しているので pending のまま。利用者の
+              // 停止・期限切れ・配送の失敗なども pending のまま。
+              if (
+                linking &&
+                stagingId &&
+                linked.value &&
+                (error instanceof MastraAgentUiRefused ||
+                  isMarked(refusedAnswerChecks, error))
+              ) {
+                try {
+                  await linking.settle({
+                    backend,
+                    projectId: turn.projectId,
+                    chatSessionId: turn.chatSessionId,
+                    stagingId,
+                    taskId: linked.value.taskId,
+                    outcome: "failed",
+                  });
+                } catch (settleError) {
+                  // 例外の伝わり方は変えない（settle の例外が出る）。記録だけを残す（P3-3）。
+                  log("warn", "MASTRA_AGENT_SESSION_PLAN_LINK_SETTLE_FAILED");
+                  throw settleError;
+                }
+              }
+              throw error;
+            });
+            uiToolResults.set(key, result);
+            if (result.error) throw new Error(result.error);
+            if (linking && stagingId && linked.value) {
+              // D51(a)：発行値と一致しない結果は壊れている。何も更新せず、link は pending のまま。
+              const content = result.content as
+                | Record<string, unknown>
+                | undefined;
+              if (content?.stagingId !== stagingId) {
+                throw new Error("MASTRA_AGENT_WRITE_RESULT_INVALID");
+              }
+            }
+            if (result.content !== undefined) {
+              writeToolResults.set(key, {
+                content: result.content,
+                ...(result.undoId ? { undoId: result.undoId } : {}),
+              });
+            }
+            if (name === "apply_ai_tree_plan") {
+              if (!result.undoId) {
+                throw new Error("MASTRA_AGENT_WRITE_RESULT_INVALID");
+              }
+              writeToolResults.set(key, {
+                content: result.content,
+                undoId: result.undoId,
+              });
+              const content = result.content as Record<string, unknown>;
+              const targetId = ["createdIds", "movedIds", "renamedIds"]
+                .flatMap((key) =>
+                  Array.isArray(content?.[key])
+                    ? (content[key] as unknown[])
+                    : [],
+                )
+                .find((id): id is string => typeof id === "string");
+              sendWriteCompleted(turn.senderId, {
+                targetId: targetId ?? requestId,
+                undoId: result.undoId,
+              });
+            }
+            assertLive(turn);
+            if (linking && stagingId && linked.value) {
+              // D51(a)・D14：生きている turn の中でだけ、proposed に更新する。
+              await linking.settle({
+                backend,
+                projectId: turn.projectId,
+                chatSessionId: turn.chatSessionId,
+                stagingId,
+                taskId: linked.value.taskId,
+                outcome: "proposed",
+              });
+            }
+            const text = JSON.stringify(result.content);
+            return {
+              text,
+              summary: result.summary,
+              tokensUsed: result.tokensUsed,
+            };
+          }
+          const ticket = turn.writes.open();
+          if (name === "update_codex_entry") {
+            const entryId =
+              typeof normalized.entryId === "string"
+                ? normalized.entryId.trim()
+                : "";
+            if (!entryId) throw new Error("Entry not found");
+            normalized.entryId = entryId;
+            let resolved = false;
+            try {
+              const raw = await runNativeRead(
+                () =>
+                  backend.dbExecute(
+                    "SELECT version FROM codex_entries WHERE id = ? AND project_id = ? LIMIT 1",
+                    [entryId, turn.projectId],
+                    "get",
+                    JSON.stringify(turn.identity),
+                  ),
+                {
+                  command: "db_execute",
+                  timeoutMs: MAIN_READ_CALLER_TIMEOUT_MS.db_execute,
+                  hooks: readHooksOf(turn),
+                },
+              );
+              const rows = (JSON.parse(raw) as { rows?: unknown }).rows;
+              const version: unknown = Array.isArray(rows)
+                ? rows[0]?.version
+                : undefined;
+              if (typeof version === "number") {
+                normalized.baseVersion = version;
+                const reads = await loadReadBindings();
+                resolved = await reads.canResolveCodexEntry(
+                  readContext,
+                  entryId,
+                  turnReadBindings?.codexEntry,
+                );
+              }
+            } catch {
+              assertActionLive(turn);
+              throw new Error("MASTRA_AGENT_ENTRY_CHECK_UNAVAILABLE");
+            }
+            assertActionLive(turn);
+            if (!resolved) throw new Error("Entry not found");
+          }
+          if (
+            name === "update_event" ||
+            name === "delete_event" ||
+            name === "set_event_participants"
+          ) {
+            if (typeof backend.eventGetVersion !== "function") {
+              throw new Error("MASTRA_AGENT_EVENT_VERSION_UNAVAILABLE");
+            }
+            const rawVersion = await backend.eventGetVersion(
+              turn.projectId,
+              String(normalized.eventId ?? ""),
+            );
+            const version: unknown = JSON.parse(rawVersion);
+            if (typeof version !== "number" || !Number.isSafeInteger(version)) {
+              throw new Error("Event not found");
+            }
+            normalized.baseVersion = version;
+          }
+          const payload: CommandArgs = {
+            ...normalized,
+            projectId: turn.projectId,
+            sessionId: turn.writerSessionId,
+            writerSessionId: turn.writerSessionId,
+            requestId,
+            eventUid: `${requestId}:event`,
+            origin: "ai-apply",
+            originalTransactionId: null,
+            undoJournalId: null,
+            toolCallId,
+            executionId: grant.executionId,
+            chatMessageId: grant.chatMessageId,
+            mainOwnedProvenanceId: grant.mainOwnedProvenanceId,
+            agentAuthorityCapability: grant.capability,
+          };
+          turn.assertCurrentMemoryRun?.();
+          const bound = await options.bindWriteCapability(
+            command,
+            payload,
+            turn.senderId,
+            backend,
+            turn.identity,
+          );
+          if (!bound) throw new Error("MASTRA_AGENT_WRITE_CAPABILITY_INVALID");
+          assertActionLive(turn);
+          if (win.isDestroyed()) throw new MastraTurnAborted("sender-gone");
+          if (exchange && !exchange.stillApproved())
+            throw new Error(
+              mastraApprovalText(request.loop.language, exchange.result),
+            );
+          const finishWrite = ticket.start();
+          try {
+            turn.writeDispatched = true;
+            const content = await runMastraWriteForAgent(
+              command,
+              request.loop.language,
+              () =>
+                spec.run(backend, { payload: bound }, { backend, shell: {} }),
+            );
+            if (
+              !content ||
+              typeof content !== "object" ||
+              typeof (content as Record<string, unknown>).entityId !==
+                "string" ||
+              typeof (content as Record<string, unknown>).undoJournalId !==
+                "string"
+            ) {
+              throw new Error("MASTRA_AGENT_WRITE_RESULT_INVALID");
+            }
+            const result = content as {
+              entityId: string;
+              undoJournalId: string;
+            };
+            writeToolResults.set(key, {
+              content,
+              undoId: result.undoJournalId,
+            });
+            sendWriteCompleted(turn.senderId, {
+              targetId: result.entityId,
+              undoId: result.undoJournalId,
+            });
+            successfulWriteProcessor?.(command, bound, content, turn.senderId);
+            assertLive(turn);
+            return nativeWriteOutput(name, content);
+          } finally {
+            finishWrite();
+            releaseSlotIfIdle(turn);
+          }
+        };
+        // 承認待ちや拒否の処理では作品の書込みを止めない。
+        return grant ? runProjectWrite(turn, dispatchWrite) : dispatchWrite();
+      };
       const writeToolBindings = writeToolNames.map((name) => {
         const definition = writeTools?.get(name);
         if (!definition) throw new Error("MASTRA_AGENT_WRITE_TOOL_MISSING");
@@ -2608,324 +2996,7 @@ export function createMastraTurnOwner(
           ) => {
             assertActionLive(turn);
             const executionId = turn.handle?.executionId;
-            const key = toolCallKey(executionId, toolCallId);
-            const needsApproval = MASTRA_APPROVAL_TOOLS.has(name);
-            if (turn.recordingRefused && !needsApproval)
-              throw new Error(MASTRA_WRITE_REFUSED);
-            const exchange =
-              needsApproval && !turn.recordingRefused
-                ? await turn.approval
-                    ?.begin(name, executionId, toolCallId)
-                    .catch(() => undefined)
-                : undefined;
-            if (exchange?.result.kind === "timeout") {
-              turn.userStop = true;
-              turn.cancelObserved = true;
-              throw new MastraAgentLoopStopped();
-            }
-            const grant = needsApproval
-              ? exchange?.grant
-              : writeCapabilities.get(key);
-            writeCapabilities.delete(key);
-            if (needsApproval) {
-              assertLive(turn);
-              if (!grant || !exchange?.stillApproved())
-                throw new Error(
-                  mastraApprovalText(request.loop.language, exchange?.result),
-                );
-              turn.assertCurrentMemoryRun?.();
-            }
-            if (!grant || !options.issueWriteCapabilities) {
-              throw new Error("MASTRA_AGENT_WRITE_CAPABILITY_MISSING");
-            }
-            const command = MASTRA_WRITE_COMMANDS[name];
-            const backend = options.backend;
-            if (!backend) throw new Error("IPC_BACKEND_UNAVAILABLE: writer");
-            const spec = NAPI_COMMANDS[command];
-            if (!spec) throw new Error("MASTRA_AGENT_WRITE_COMMAND_MISSING");
-            if (!args || typeof args !== "object" || Array.isArray(args)) {
-              throw new Error("MASTRA_AGENT_WRITE_INPUT_INVALID");
-            }
-            const requestId = options.agentAuthorityRequestId?.({
-              toolName: name,
-              projectId: turn.projectId,
-              executionId: grant.executionId,
-              toolCallId,
-            });
-            if (!requestId || !options.bindWriteCapability) {
-              throw new Error("MASTRA_AGENT_WRITE_BINDING_UNAVAILABLE");
-            }
-            const normalized = normalizeMastraAgentWriteInput(
-              name,
-              args as Record<string, unknown>,
-            );
-            if (
-              name === "apply_ai_tree_plan" ||
-              name === "propose_scene_body"
-            ) {
-              // D9a・D50・D51：結び付けは注入された時だけ行う（注入しない既定では行わない）。
-              // D66: the link is written only while the plan tools are open.
-              const linking =
-                planToolsOpen && name === SESSION_PLAN_LINKED_PROPOSAL_TOOL_NAME
-                  ? options.sessionPlanProposal
-                  : undefined;
-              const stagingId = linking
-                ? linking.stagingIdOf(grant.capability, {
-                    senderId: turn.senderId,
-                    projectId: turn.projectId,
-                    toolCallId,
-                    executionId: grant.executionId,
-                  })
-                : null;
-              if (linking && !stagingId) {
-                throw new Error("MASTRA_AGENT_WRITE_CAPABILITY_MISSING");
-              }
-              const linked: { value: SessionPlanLinkResult | null } = {
-                value: null,
-              };
-              const result = await requestUiTool(
-                turn.turnId,
-                toolCallId,
-                name,
-                normalized,
-                grant,
-                linking && stagingId
-                  ? async () => {
-                      linked.value = await linking.link({
-                        backend,
-                        projectId: turn.projectId,
-                        chatSessionId: turn.chatSessionId,
-                        stagingId,
-                        assertLive: () => assertActionLive(turn),
-                      });
-                    }
-                  : undefined,
-              ).catch(async (error: unknown) => {
-                // D51(c) と (g2)：拒否の回答（renderer の authority-revoked。回答の時点の
-                // chat 権限の確認が落ちた拒否を含む）だけが「実行しなかった」（failed）。
-                // 結果の回答は renderer が既に実行しているので pending のまま。利用者の
-                // 停止・期限切れ・配送の失敗なども pending のまま。
-                if (
-                  linking &&
-                  stagingId &&
-                  linked.value &&
-                  (error instanceof MastraAgentUiRefused ||
-                    isMarked(refusedAnswerChecks, error))
-                ) {
-                  try {
-                    await linking.settle({
-                      backend,
-                      projectId: turn.projectId,
-                      chatSessionId: turn.chatSessionId,
-                      stagingId,
-                      taskId: linked.value.taskId,
-                      outcome: "failed",
-                    });
-                  } catch (settleError) {
-                    // 例外の伝わり方は変えない（settle の例外が出る）。記録だけを残す（P3-3）。
-                    log("warn", "MASTRA_AGENT_SESSION_PLAN_LINK_SETTLE_FAILED");
-                    throw settleError;
-                  }
-                }
-                throw error;
-              });
-              uiToolResults.set(key, result);
-              if (result.error) throw new Error(result.error);
-              if (linking && stagingId && linked.value) {
-                // D51(a)：発行値と一致しない結果は壊れている。何も更新せず、link は pending のまま。
-                const content = result.content as
-                  | Record<string, unknown>
-                  | undefined;
-                if (content?.stagingId !== stagingId) {
-                  throw new Error("MASTRA_AGENT_WRITE_RESULT_INVALID");
-                }
-              }
-              if (result.content !== undefined) {
-                writeToolResults.set(key, {
-                  content: result.content,
-                  ...(result.undoId ? { undoId: result.undoId } : {}),
-                });
-              }
-              if (name === "apply_ai_tree_plan") {
-                if (!result.undoId) {
-                  throw new Error("MASTRA_AGENT_WRITE_RESULT_INVALID");
-                }
-                writeToolResults.set(key, {
-                  content: result.content,
-                  undoId: result.undoId,
-                });
-                const content = result.content as Record<string, unknown>;
-                const targetId = ["createdIds", "movedIds", "renamedIds"]
-                  .flatMap((key) =>
-                    Array.isArray(content?.[key])
-                      ? (content[key] as unknown[])
-                      : [],
-                  )
-                  .find((id): id is string => typeof id === "string");
-                sendWriteCompleted(turn.senderId, {
-                  targetId: targetId ?? requestId,
-                  undoId: result.undoId,
-                });
-              }
-              assertLive(turn);
-              if (linking && stagingId && linked.value) {
-                // D51(a)・D14：生きている turn の中でだけ、proposed に更新する。
-                await linking.settle({
-                  backend,
-                  projectId: turn.projectId,
-                  chatSessionId: turn.chatSessionId,
-                  stagingId,
-                  taskId: linked.value.taskId,
-                  outcome: "proposed",
-                });
-              }
-              const text = JSON.stringify(result.content);
-              return {
-                text,
-                summary: result.summary,
-                tokensUsed: result.tokensUsed,
-              };
-            }
-            const ticket = turn.writes.open();
-            if (name === "update_codex_entry") {
-              const entryId =
-                typeof normalized.entryId === "string"
-                  ? normalized.entryId.trim()
-                  : "";
-              if (!entryId) throw new Error("Entry not found");
-              normalized.entryId = entryId;
-              let resolved = false;
-              try {
-                const raw = await runNativeRead(
-                  () =>
-                    backend.dbExecute(
-                      "SELECT version FROM codex_entries WHERE id = ? AND project_id = ? LIMIT 1",
-                      [entryId, turn.projectId],
-                      "get",
-                      JSON.stringify(turn.identity),
-                    ),
-                  {
-                    command: "db_execute",
-                    timeoutMs: MAIN_READ_CALLER_TIMEOUT_MS.db_execute,
-                    hooks: readHooksOf(turn),
-                  },
-                );
-                const rows = (JSON.parse(raw) as { rows?: unknown }).rows;
-                const version: unknown = Array.isArray(rows)
-                  ? rows[0]?.version
-                  : undefined;
-                if (typeof version === "number") {
-                  normalized.baseVersion = version;
-                  const reads = await loadReadBindings();
-                  resolved = await reads.canResolveCodexEntry(
-                    readContext,
-                    entryId,
-                    turnReadBindings?.codexEntry,
-                  );
-                }
-              } catch {
-                assertActionLive(turn);
-                throw new Error("MASTRA_AGENT_ENTRY_CHECK_UNAVAILABLE");
-              }
-              assertActionLive(turn);
-              if (!resolved) throw new Error("Entry not found");
-            }
-            if (
-              name === "update_event" ||
-              name === "delete_event" ||
-              name === "set_event_participants"
-            ) {
-              if (typeof backend.eventGetVersion !== "function") {
-                throw new Error("MASTRA_AGENT_EVENT_VERSION_UNAVAILABLE");
-              }
-              const rawVersion = await backend.eventGetVersion(
-                turn.projectId,
-                String(normalized.eventId ?? ""),
-              );
-              const version: unknown = JSON.parse(rawVersion);
-              if (
-                typeof version !== "number" ||
-                !Number.isSafeInteger(version)
-              ) {
-                throw new Error("Event not found");
-              }
-              normalized.baseVersion = version;
-            }
-            const payload: CommandArgs = {
-              ...normalized,
-              projectId: turn.projectId,
-              sessionId: turn.writerSessionId,
-              writerSessionId: turn.writerSessionId,
-              requestId,
-              eventUid: `${requestId}:event`,
-              origin: "ai-apply",
-              originalTransactionId: null,
-              undoJournalId: null,
-              toolCallId,
-              executionId: grant.executionId,
-              chatMessageId: grant.chatMessageId,
-              mainOwnedProvenanceId: grant.mainOwnedProvenanceId,
-              agentAuthorityCapability: grant.capability,
-            };
-            turn.assertCurrentMemoryRun?.();
-            const bound = await options.bindWriteCapability(
-              command,
-              payload,
-              turn.senderId,
-              backend,
-              turn.identity,
-            );
-            if (!bound)
-              throw new Error("MASTRA_AGENT_WRITE_CAPABILITY_INVALID");
-            assertActionLive(turn);
-            if (win.isDestroyed()) throw new MastraTurnAborted("sender-gone");
-            if (exchange && !exchange.stillApproved())
-              throw new Error(
-                mastraApprovalText(request.loop.language, exchange.result),
-              );
-            const finishWrite = ticket.start();
-            try {
-              turn.writeDispatched = true;
-              const content = await runMastraWriteForAgent(
-                command,
-                request.loop.language,
-                () =>
-                  spec.run(backend, { payload: bound }, { backend, shell: {} }),
-              );
-              if (
-                !content ||
-                typeof content !== "object" ||
-                typeof (content as Record<string, unknown>).entityId !==
-                  "string" ||
-                typeof (content as Record<string, unknown>).undoJournalId !==
-                  "string"
-              ) {
-                throw new Error("MASTRA_AGENT_WRITE_RESULT_INVALID");
-              }
-              const result = content as {
-                entityId: string;
-                undoJournalId: string;
-              };
-              writeToolResults.set(key, {
-                content,
-                undoId: result.undoJournalId,
-              });
-              sendWriteCompleted(turn.senderId, {
-                targetId: result.entityId,
-                undoId: result.undoJournalId,
-              });
-              successfulWriteProcessor?.(
-                command,
-                bound,
-                content,
-                turn.senderId,
-              );
-              assertLive(turn);
-              return nativeWriteOutput(name, content);
-            } finally {
-              finishWrite();
-              releaseSlotIfIdle(turn);
-            }
+            return executeWrite(name, args, toolCallId, executionId);
           },
         };
       });

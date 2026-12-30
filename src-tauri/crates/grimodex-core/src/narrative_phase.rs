@@ -30,9 +30,23 @@ pub enum PhaseSummaryChange<'a> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub enum PhaseDetailWriteChange<'a> {
+    Inherit,
+    Clear,
+    Set(&'a Value),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PhaseDetailChange<'a> {
+    pub definition_ref: &'a str,
+    pub write: PhaseDetailWriteChange<'a>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub struct PhaseChanges<'a> {
     pub label: Option<&'a str>,
     pub summary: PhaseSummaryChange<'a>,
+    pub details: Vec<PhaseDetailChange<'a>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -50,6 +64,63 @@ fn required_text<'a>(
         .as_str()
         .filter(|text| is_contract_non_empty(text))
         .ok_or_else(|| validation_error("invalid-phase-string", format!("{path}.{key}")))
+}
+
+fn validate_phase_details(
+    value: Option<&Value>,
+) -> Result<Vec<PhaseDetailChange<'_>>, NarrativeIrValidationError> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let items = value
+        .as_array()
+        .ok_or_else(|| validation_error("invalid-phase-details", "changes.details"))?;
+    let mut details = Vec::with_capacity(items.len());
+    let mut definitions = std::collections::HashSet::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let path = format!("changes.details[{index}]");
+        let fields = object(item, &path)?;
+        reject_unknown(fields, &["definitionRef", "write"], &path)?;
+        let definition_ref = required_text(fields, "definitionRef", &path)?;
+        if !definitions.insert(definition_ref) {
+            return Err(validation_error(
+                "duplicate-phase-detail-definition",
+                "changes.details",
+            ));
+        }
+        let write_path = format!("{path}.write");
+        let write_fields = object(require(fields, "write", &path)?, &write_path)?;
+        let kind = require(write_fields, "kind", &write_path)?
+            .as_str()
+            .ok_or_else(|| {
+                validation_error("invalid-phase-detail-write", format!("{write_path}.kind"))
+            })?;
+        let write = match kind {
+            "inherit" => {
+                reject_unknown(write_fields, &["kind"], &write_path)?;
+                PhaseDetailWriteChange::Inherit
+            }
+            "clear" => {
+                reject_unknown(write_fields, &["kind"], &write_path)?;
+                PhaseDetailWriteChange::Clear
+            }
+            "set" => {
+                reject_unknown(write_fields, &["kind", "value"], &write_path)?;
+                PhaseDetailWriteChange::Set(require(write_fields, "value", &write_path)?)
+            }
+            _ => {
+                return Err(validation_error(
+                    "invalid-phase-detail-write",
+                    format!("{write_path}.kind"),
+                ))
+            }
+        };
+        details.push(PhaseDetailChange {
+            definition_ref,
+            write,
+        });
+    }
+    Ok(details)
 }
 
 fn validate_binding(value: &Value) -> Result<PhaseBinding<'_>, NarrativeIrValidationError> {
@@ -97,7 +168,7 @@ pub fn validate_phase_proposal(
     reject_unknown(phase, &["binding", "changes"], "phase")?;
     let binding = validate_binding(require(phase, "binding", "phase")?)?;
     let changes = object(require(phase, "changes", "phase")?, "changes")?;
-    reject_unknown(changes, &["label", "summary"], "changes")?;
+    reject_unknown(changes, &["label", "summary", "details"], "changes")?;
     if changes.is_empty() {
         return Err(validation_error("empty-phase-changes", "changes"));
     }
@@ -107,6 +178,7 @@ pub fn validate_phase_proposal(
         } else {
             None
         };
+    let details = validate_phase_details(changes.get("details"))?;
     let summary = match changes.get("summary") {
         None => PhaseSummaryChange::Keep,
         Some(Value::Null) => PhaseSummaryChange::Inherit,
@@ -116,7 +188,11 @@ pub fn validate_phase_proposal(
     };
     Ok(PhaseProposal {
         binding,
-        changes: PhaseChanges { label, summary },
+        changes: PhaseChanges {
+            label,
+            summary,
+            details,
+        },
     })
 }
 
@@ -300,6 +376,65 @@ mod tests {
         for invalid in [json!(null), json!(""), json!("　"), json!(false)] {
             value["changes"] = json!({"summary": null, "label": invalid});
             rejected(&value, "changes.label");
+        }
+    }
+
+    #[test]
+    fn phase_details_accept_each_write_shape_and_default_to_empty() {
+        let mut value = existing();
+        let proposal = validate_phase_proposal(&value).unwrap();
+        assert!(proposal.changes.details.is_empty());
+
+        value["changes"]["details"] = json!([
+            {"definitionRef": "d-inherit", "write": {"kind": "inherit"}},
+            {"definitionRef": "d-clear", "write": {"kind": "clear"}},
+            {"definitionRef": "d-set", "write": {"kind": "set", "value": {"arbitrary": [1, null]}}}
+        ]);
+        let details = validate_phase_proposal(&value).unwrap().changes.details;
+        assert_eq!(details.len(), 3);
+        assert_eq!(details[0].definition_ref, "d-inherit");
+        assert_eq!(details[0].write, PhaseDetailWriteChange::Inherit);
+        assert_eq!(details[1].write, PhaseDetailWriteChange::Clear);
+        assert_eq!(
+            details[2].write,
+            PhaseDetailWriteChange::Set(&json!({"arbitrary": [1, null]}))
+        );
+    }
+
+    #[test]
+    fn phase_details_reject_duplicates_and_invalid_shapes() {
+        let cases = [
+            (
+                json!([{"definitionRef": "d", "write": {"kind": "inherit"}}, {"definitionRef": "d", "write": {"kind": "clear"}}]),
+                "changes.details",
+            ),
+            (
+                json!([{"definitionRef": "d", "write": {"kind": "other"}}]),
+                "changes.details[0].write.kind",
+            ),
+            (
+                json!([{"definitionRef": "d", "write": {"kind": "set"}}]),
+                "changes.details[0].write.value",
+            ),
+            (json!({"definitionRef": "d"}), "changes.details"),
+            (json!([null]), "changes.details[0]"),
+            (
+                json!([{"definitionRef": "", "write": {"kind": "clear"}}]),
+                "changes.details[0].definitionRef",
+            ),
+            (
+                json!([{"definitionRef": "d", "write": {"kind": "clear", "extra": true}}]),
+                "changes.details[0].write.extra",
+            ),
+            (
+                json!([{"definitionRef": "d", "write": {"kind": "inherit"}, "extra": true}]),
+                "changes.details[0].extra",
+            ),
+        ];
+        for (details, path) in cases {
+            let mut value = existing();
+            value["changes"]["details"] = details;
+            rejected(&value, path);
         }
     }
 

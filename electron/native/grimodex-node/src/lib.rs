@@ -1357,6 +1357,10 @@ mod narrative_freshness_restore_lock_tests {
             value["events"][0]["linkedSceneIds"],
             serde_json::json!(["s"])
         );
+        assert_eq!(
+            value["events"][0]["linkedSceneLinks"],
+            serde_json::json!([{"sceneId": "s", "kind": "unclassified"}])
+        );
         serde_json::json!([
             value["scenes"][0]["version"],
             value["events"][0]["version"],
@@ -15597,12 +15601,21 @@ impl Backend {
     }
 
     #[napi]
-    pub async fn narrative_author_order_list(&self, project_id: String) -> Result<String> {
+    pub async fn narrative_author_order_list(
+        &self,
+        project_id: String,
+        skip_broken_rows: Option<bool>,
+    ) -> Result<String> {
         let state = Arc::clone(&self.state);
         run_blocking(move || {
             let _operation = state.begin_workspace_operation().map_err(AppError::Anyhow)?;
             with_db_state(&state.ws, |db| {
-                Ok(grimodex_db::author_orders::list(db, &project_id)?.to_string())
+                Ok(grimodex_db::author_orders::list(
+                    db,
+                    &project_id,
+                    skip_broken_rows.unwrap_or(false),
+                )?
+                .to_string())
             })
         })
         .await
@@ -16465,6 +16478,17 @@ impl Backend {
                     Some(context),
                 )
             },
+        )
+        .await
+    }
+
+    #[napi]
+    pub async fn agent_scene_event_set_kind(&self, payload: serde_json::Value) -> Result<String> {
+        canonical_agent_write_cmd(
+            Arc::clone(&self.state),
+            "payload",
+            payload,
+            agent_writes::agent_scene_event_set_kind_impl,
         )
         .await
     }

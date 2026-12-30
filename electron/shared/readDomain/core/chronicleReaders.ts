@@ -121,7 +121,11 @@ export async function readSceneEventsForProject(
   if (opts?.eventIds) conds.push(inArray(sceneEvents.eventId, opts.eventIds));
   if (opts?.sceneIds) conds.push(inArray(sceneEvents.sceneId, opts.sceneIds));
   const rows = await db
-    .select({ sceneId: sceneEvents.sceneId, eventId: sceneEvents.eventId })
+    .select({
+      sceneId: sceneEvents.sceneId,
+      eventId: sceneEvents.eventId,
+      kind: sceneEvents.kind,
+    })
     .from(sceneEvents)
     .innerJoin(events, eq(sceneEvents.eventId, events.id))
     .where(and(...conds));

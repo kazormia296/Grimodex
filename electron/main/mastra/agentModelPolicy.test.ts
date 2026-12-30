@@ -4,16 +4,41 @@ import {
   createAgentLanguageModel,
   grimodexProviderOptions,
 } from "./agentLanguageModel.js";
-import { AGENT_SUPPORTED_PROVIDERS } from "./agentModelPolicy.js";
+import {
+  AGENT_SUPPORTED_PROVIDERS,
+  assertSupportedAgentProvider,
+} from "./agentModelPolicy.js";
 import { createMastraMemoryConfiguration } from "./memoryConfiguration.js";
 
 const added = ["ollama", "openai-compatible", "sakana", "ai-novelist"];
 
-it("製品の入口は従来の3提供元に限り、Agent の変換ではさらに4提供元を扱う", () => {
-  expect(AGENT_SUPPORTED_PROVIDERS).toEqual([
-    ...MASTRA_AGENT_TURN_PROVIDERS,
-    ...added,
-  ]);
+it("Agent の wire と変換の提供元は順序も一致する", () => {
+  expect(MASTRA_AGENT_TURN_PROVIDERS).toEqual(AGENT_SUPPORTED_PROVIDERS);
+});
+
+it.each(["anthropic", "openai", "openrouter"])(
+  "%s は省略・Hermes・用途未指定の固定経路でも許可する",
+  (provider) => {
+    expect(assertSupportedAgentProvider(provider)).toBe(provider);
+    expect(
+      assertSupportedAgentProvider(provider, {
+        apiVariant: null,
+        resolvedToolProtocol: "hermes",
+      }),
+    ).toBe(provider);
+    expect(
+      assertSupportedAgentProvider(provider, { apiVariant: null }, {}),
+    ).toBe(provider);
+  },
+);
+
+it.each(added)("%s は Hermes の Agent では許可しない", (provider) => {
+  expect(() =>
+    assertSupportedAgentProvider(provider, {
+      apiVariant: provider === "ai-novelist" ? "v1" : null,
+      resolvedToolProtocol: "hermes",
+    }),
+  ).toThrow(expect.objectContaining({ kind: "unsupported-provider" }));
 });
 
 function options(provider: string, apiVariant: string | null) {
@@ -48,6 +73,21 @@ function fakeTransport() {
     },
   };
 }
+
+it.each(added)("Agent オフでは native でも %s に送らない", async (provider) => {
+  const transport = fakeTransport();
+  const { model } = createAgentLanguageModel({ ...transport, agentOff: true });
+  await expect(
+    model.doGenerate({
+      prompt: [],
+      providerOptions: grimodexProviderOptions(
+        options(provider, provider === "ai-novelist" ? "v1" : null),
+      ),
+    }),
+  ).rejects.toMatchObject({ kind: "unsupported-provider" });
+  expect(transport.audit.begin).not.toHaveBeenCalled();
+  expect(transport.send).not.toHaveBeenCalled();
+});
 
 it.each(added)("%s は用途未指定の固定経路では送らない", async (provider) => {
   const transport = fakeTransport();

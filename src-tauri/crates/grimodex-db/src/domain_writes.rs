@@ -2587,7 +2587,131 @@ pub mod author_orders {
         })
     }
 
-    pub fn list(db: &Database, project_id: &str) -> Result<Value> {
+    // 一覧の読み取り中だけ共有する。対象外の場面 (None) と検証できない束縛 (null) を区別する。
+    #[derive(Default)]
+    struct AiAxes {
+        scenes: HashMap<String, Option<Value>>,
+        events: HashMap<String, Value>,
+    }
+
+    impl AiAxes {
+        fn scene(&mut self, conn: &Connection, project: &str, id: &str) -> Result<Option<Value>> {
+            if let Some(axis) = self.scenes.get(id) {
+                return Ok(axis.clone());
+            }
+            let axis = if is_live_scene(conn, project, id)? {
+                use crate::narrative_extraction::read_narrative_scene_scope;
+                Some(match read_narrative_scene_scope(conn, project, id) {
+                    Ok(scope) => json!(scope.binding.query_identity),
+                    Err(e) if e.is::<rusqlite::Error>() && !broken_row(&e) => return Err(e),
+                    Err(_) => Value::Null,
+                })
+            } else {
+                None
+            };
+            self.scenes.insert(id.to_owned(), axis.clone());
+            Ok(axis)
+        }
+
+        fn endpoint(&mut self, conn: &Connection, project: &str, end: &End) -> Result<Value> {
+            let End::Event { event_id } = end else {
+                return Ok(json!([self.scene(conn, project, end.key().1)?]));
+            };
+            if let Some(axes) = self.events.get(event_id) {
+                return Ok(axes.clone());
+            }
+            let mut stmt = conn.prepare_cached(
+                "SELECT l.scene_id FROM scene_events l JOIN events e ON e.id=l.event_id
+                 WHERE e.project_id=?1 AND e.id=?2",
+            )?;
+            let mut rows = stmt.query(params![project, event_id])?;
+            let mut axes = Vec::new();
+            while let Some(row) = rows.next()? {
+                if let Some(axis) = self.scene(conn, project, &row.get::<_, String>(0)?)? {
+                    axes.push(axis);
+                }
+            }
+            let axes = Value::Array(axes);
+            self.events.insert(event_id.clone(), axes.clone());
+            Ok(axes)
+        }
+    }
+
+    fn read_order(
+        conn: &Connection,
+        project: &str,
+        row: &rusqlite::Row<'_>,
+        axes: Option<&mut AiAxes>,
+    ) -> Result<Value> {
+        let before = End::from_row(row, 1)?;
+        let after = End::from_row(row, 3)?;
+        let mut order = json!({
+            "orderId": row.get::<_, String>(0)?, "before": before, "after": after,
+            "savedMark": row.get::<_, String>(5)?, "rowVersion": row.get::<_, i64>(6)?,
+            "seen": {"before": before.seen(conn, project)?, "after": after.seen(conn, project)?}
+        });
+        if let Some(axes) = axes {
+            order["axes"] = json!({
+                "before": axes.endpoint(conn, project, &before)?,
+                "after": axes.endpoint(conn, project, &after)?,
+            });
+        }
+        Ok(order)
+    }
+
+    // 端の種別不正 (InvalidQuery) と値の復号失敗だけを省き、DB 自体の障害は返す。
+    fn broken_row(error: &anyhow::Error) -> bool {
+        use rusqlite::Error;
+        error.is::<serde_json::Error>()
+            || matches!(
+                error.downcast_ref::<Error>(),
+                Some(
+                    Error::InvalidQuery
+                        | Error::InvalidColumnType(..)
+                        | Error::FromSqlConversionFailure(..)
+                        | Error::IntegralValueOutOfRange(..)
+                        | Error::Utf8Error(..)
+                )
+            )
+    }
+
+    fn collect_orders(
+        conn: &Connection,
+        project_id: &str,
+        mut rows: rusqlite::Rows<'_>,
+        skip_broken_rows: bool,
+    ) -> Result<Value> {
+        let mut orders = Vec::new();
+        let mut skipped_broken = 0usize;
+        let mut axes = skip_broken_rows.then(AiAxes::default);
+        while let Some(row) = rows.next()? {
+            match read_order(conn, project_id, row, axes.as_mut()) {
+                Ok(order) => orders.push(order),
+                Err(error) if skip_broken_rows && broken_row(&error) => skipped_broken += 1,
+                Err(error) => return Err(error),
+            }
+        }
+        if !skip_broken_rows {
+            return Ok(Value::Array(orders));
+        }
+        let mut result = json!({"skippedBroken": skipped_broken});
+        result["orders"] = Value::Array(orders);
+        Ok(result)
+    }
+
+    #[test]
+    fn author_orders_invalid_column_index_is_not_a_broken_row() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        let mut stmt = conn.prepare("SELECT 'order', 'scene'")?;
+        let error = collect_orders(&conn, "p", stmt.query([])?, true).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::InvalidColumnIndex(_))
+        ));
+        Ok(())
+    }
+
+    pub fn list(db: &Database, project_id: &str, skip_broken_rows: bool) -> Result<Value> {
         db.with_read_transaction(|conn| {
             require_non_empty(project_id, "projectId")?;
             ensure!(conn.prepare("SELECT 1 FROM projects WHERE id=?1")?.exists([project_id])?, "AUTHOR_ORDER_PROJECT_NOT_FOUND");
@@ -2595,18 +2719,8 @@ pub mod author_orders {
                 "SELECT order_id, before_kind, before_id, after_kind, after_id, saved_mark, row_version
                  FROM narrative_author_orders WHERE project_id=?1 ORDER BY created_at, order_id",
             )?;
-            let mut rows = stmt.query([project_id])?;
-            let mut orders = Vec::new();
-            while let Some(row) = rows.next()? {
-                let before = End::from_row(row, 1)?;
-                let after = End::from_row(row, 3)?;
-                orders.push(json!({
-                    "orderId": row.get::<_, String>(0)?, "before": before, "after": after,
-                    "savedMark": row.get::<_, String>(5)?, "rowVersion": row.get::<_, i64>(6)?,
-                    "seen": {"before": before.seen(conn, project_id)?, "after": after.seen(conn, project_id)?}
-                }));
-            }
-            Ok(Value::Array(orders))
+            let rows = stmt.query([project_id])?;
+            collect_orders(conn, project_id, rows, skip_broken_rows)
         })
     }
 

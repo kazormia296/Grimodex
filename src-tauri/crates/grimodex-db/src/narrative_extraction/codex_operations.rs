@@ -391,7 +391,7 @@ pub(crate) fn apply_codex_entry_create(
     );
     let summary = normalize_summary_for_storage(
         payload.summary.as_deref().unwrap_or_default(),
-        &SummaryOrigin::Unmarked,
+        &SummaryOrigin::Text,
         None,
     );
     let content = payload

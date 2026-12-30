@@ -5,7 +5,7 @@
   "sources": [
     {
       "path": ".github/workflows/canonical-ci.yml",
-      "sha256": "6fca3aa313e4e9f95788a7f62b831dfd310437c2dd6727bffea2a9279d91a2bf"
+      "sha256": "8cc204616de46e916f93f4032ebc2376a0515a91e58922a609c42b6df40f5c0c"
     },
     {
       "path": "scripts/local-ci-registry.json",
@@ -45,7 +45,7 @@
     },
     {
       "path": "pnpm-lock.yaml",
-      "sha256": "8434c290bf87322eeb61f5758a6db39f9e94d1ee693de196452fb62825fd26b8"
+      "sha256": "6dbdbf9f8db1e0fc7f3e916fd27310b7f2519e7781c1baf7b6821af693ab7bd4"
     },
     {
       "path": "src-tauri/Cargo.toml",
@@ -53,7 +53,7 @@
     },
     {
       "path": "src-tauri/Cargo.lock",
-      "sha256": "517f0db5e809a8e488750cf308f7bd61815ce8d68cf2a3dfd23ae66b40fb5156"
+      "sha256": "2136e8d2dbc792a5c2780c8cecb510828953ec9d6349d25bfcb03683995d5156"
     },
     {
       "path": "electron/native/grimodex-node/Cargo.toml",
@@ -117,7 +117,7 @@
     },
     {
       "path": "src/db/generated/schema-contract.json",
-      "sha256": "e4516ff9dc40d5633c645119326e2be0b71ffb92a80c834e76ca05327fa8149a"
+      "sha256": "178b76ff3a9b4c215f192b52999ebf70901bf8f4f0478dce6c6fccdda0a735c7"
     },
     {
       "path": "docs/pr610-full-workload-risk.md",

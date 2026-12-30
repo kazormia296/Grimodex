@@ -1,8 +1,13 @@
 use crate::{
     agent_writes::RendererCanonicalWriteContext,
-    author_orders::{cancel, create, list},
+    author_orders::{self, cancel, create},
+    narrative_extraction::{
+        read_narrative_scene_scope, recreate_scene_scope_binding_in_tx,
+        update_narrative_scene_scope_registry, NarrativeSceneScopeRegistryUpdatePayload,
+    },
     Database,
 };
+use grimodex_core::narrative_scene_scope::{source_token, NarrativeScopeCompatibilityMarkerV1};
 use serde_json::{json, Value};
 
 fn axis() -> Value {
@@ -11,6 +16,24 @@ fn axis() -> Value {
         "worldline": {"kind":"exact", "ref":"worldline:prime"},
         "narrativeLayer": {"kind":"exact", "ref":"layer:manuscript"}
     })
+}
+
+fn bind_axis(conn: &rusqlite::Connection, scene: &str, identity: Value) -> anyhow::Result<()> {
+    recreate_scene_scope_binding_in_tx(conn, "p", scene, "now", 1)?;
+    let scope = read_narrative_scene_scope(conn, "p", scene)?;
+    let mut binding = scope.binding;
+    binding.query_identity = serde_json::from_value(identity)?;
+    binding.compatibility_marker = NarrativeScopeCompatibilityMarkerV1::Explicit;
+    conn.execute(
+        "UPDATE narrative_scene_scope_bindings SET compatibility_marker='explicit',
+            query_identity_json=?1, source_token=?2 WHERE scene_id=?3",
+        rusqlite::params![
+            serde_json::to_string(&binding.query_identity)?,
+            source_token(&scope.registry, &binding)?,
+            scene
+        ],
+    )?;
+    Ok(())
 }
 
 fn setup() -> anyhow::Result<Database> {
@@ -26,12 +49,7 @@ fn setup() -> anyhow::Result<Database> {
                 VALUES ('e','p','E',42,'day','unknown',3),('f','q','F',42,'day','unknown',3);
              INSERT INTO scene_events(scene_id,event_id) VALUES ('s','e');",
         )?;
-        crate::narrative_extraction::recreate_scene_scope_binding_in_tx(conn, "p", "s", "now", 1)?;
-        conn.execute(
-            "UPDATE narrative_scene_scope_bindings SET query_identity_json=?1 WHERE scene_id='s'",
-            [axis().to_string()],
-        )?;
-        Ok(())
+        bind_axis(conn, "s", axis())
     })?;
     Ok(db)
 }
@@ -60,6 +78,10 @@ fn pair(project: &str, scene: &str, event: &str) -> Value {
 
 fn add(db: &Database, input: Value, request: &str) -> anyhow::Result<Value> {
     create(db, serde_json::from_value(input)?, human(request))
+}
+
+fn list(db: &Database, project: &str) -> anyhow::Result<Value> {
+    author_orders::list(db, project, false)
 }
 
 fn remove(db: &Database, project: &str, row: &Value, seen: i64) -> anyhow::Result<Value> {
@@ -124,6 +146,190 @@ fn author_orders_are_directed_and_unique() -> anyhow::Result<()> {
     let reverse = add(&db, other, "reverse")?;
     assert_ne!(first["orderId"], reverse["orderId"]);
     assert_eq!(list(&db, "p")?.as_array().unwrap().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn author_orders_skip_preserves_valid_rows_and_project_errors() -> anyhow::Result<()> {
+    let db = setup()?;
+    add(&db, pair("p", "s", "e"), "first")?;
+    let mut expected = list(&db, "p")?;
+    expected[0]["axes"] = json!({"before":[axis()], "after":[axis()]});
+    assert_eq!(
+        author_orders::list(&db, "p", true)?,
+        json!({"orders": expected, "skippedBroken": 0})
+    );
+    assert!(author_orders::list(&db, "missing", true).is_err());
+    Ok(())
+}
+
+fn add_event_pair(db: &Database, scene_for_f: &str) -> anyhow::Result<Value> {
+    db.with_conn(|conn| {
+        conn.execute("UPDATE events SET project_id='p' WHERE id='f'", [])?;
+        conn.execute(
+            "INSERT INTO scene_events(scene_id,event_id) VALUES (?1,'f')",
+            [scene_for_f],
+        )?;
+        Ok(())
+    })?;
+    let mut input = pair("p", "s", "f");
+    input["before"] = json!({"kind":"event", "eventId":"e"});
+    input["seen"]["before"] = json!(3);
+    add(db, input, "events")
+}
+
+#[test]
+fn author_orders_ai_borrows_only_validated_axes_without_scene_endpoints() -> anyhow::Result<()> {
+    let db = setup()?;
+    let order = add_event_pair(&db, "s")?;
+    let read = || author_orders::list(&db, "p", true);
+    assert_eq!(
+        read()?["orders"][0]["axes"],
+        json!({"before":[axis()], "after":[axis()]})
+    );
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "DELETE FROM scene_events WHERE event_id='f';
+             DELETE FROM narrative_scene_scope_bindings WHERE scene_id='s';",
+        )?;
+        recreate_scene_scope_binding_in_tx(conn, "p", "s", "now", 1)
+    })?;
+    let unknown = json!({"kind":"unresolved", "reason":"legacy-axis-unknown"});
+    let legacy = json!({"timeline":unknown, "worldline":unknown, "narrativeLayer":unknown});
+    let result = read()?;
+    assert_eq!(result["orders"][0]["seen"], order["seen"]);
+    assert_eq!(
+        result["orders"][0]["axes"],
+        json!({"before":[legacy], "after":[]})
+    );
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE narrative_scene_scope_bindings
+             SET source_token='sha256:' || hex(zeroblob(32)) WHERE scene_id='s'",
+            [],
+        )?;
+        Ok(())
+    })?;
+    assert_eq!(
+        read()?["orders"][0]["axes"],
+        json!({"before":[null], "after":[]})
+    );
+    assert_eq!(list(&db, "p")?, json!([order]));
+    Ok(())
+}
+
+fn events_on_distinct_axes() -> anyhow::Result<(Database, Value)> {
+    let db = setup()?;
+    let mut scope = db.with_conn(|conn| read_narrative_scene_scope(conn, "p", "s"))?;
+    scope.registry.timeline_refs.push("timeline:other".into());
+    update_narrative_scene_scope_registry(
+        &db,
+        NarrativeSceneScopeRegistryUpdatePayload {
+            project_id: "p".into(),
+            request_id: "registry".into(),
+            session_id: "session".into(),
+            event_uid: "event-registry".into(),
+            base_version: scope.registry_revision,
+            updated_at: "2026-10-17T01:00:00.000Z".into(),
+            registry: scope.registry,
+        },
+    )?;
+    let mut alternate = axis();
+    alternate["timeline"]["ref"] = json!("timeline:other");
+    db.with_conn(|conn| {
+        conn.execute("UPDATE tree_nodes SET project_id='p' WHERE id='t'", [])?;
+        bind_axis(conn, "t", alternate.clone())
+    })?;
+    add_event_pair(&db, "t")?;
+    Ok((db, alternate))
+}
+
+#[test]
+fn author_orders_ai_collects_both_main_and_alternate_scene_axes() -> anyhow::Result<()> {
+    let (db, alternate) = events_on_distinct_axes()?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO scene_events(scene_id,event_id) VALUES ('s','f')",
+            [],
+        )?;
+        Ok(())
+    })?;
+    let result = author_orders::list(&db, "p", true)?;
+    let axes = result["orders"][0]["axes"]["after"].as_array().unwrap();
+    assert_eq!(axes.len(), 2);
+    assert!(axes.contains(&axis()) && axes.contains(&alternate));
+    Ok(())
+}
+
+#[test]
+fn author_orders_ai_ignores_archived_alternate_scene() -> anyhow::Result<()> {
+    let (db, alternate) = events_on_distinct_axes()?;
+    let read = || author_orders::list(&db, "p", true);
+    assert_eq!(read()?["orders"][0]["axes"]["after"], json!([alternate]));
+    db.with_conn(|conn| {
+        conn.execute("UPDATE tree_nodes SET archived_at='now' WHERE id='t'", [])?;
+        Ok(())
+    })?;
+    assert_eq!(
+        read()?["orders"][0]["axes"],
+        json!({"before":[axis()], "after":[]})
+    );
+    Ok(())
+}
+
+#[test]
+fn author_orders_skip_propagates_sql_failure_inside_row() -> anyhow::Result<()> {
+    for (table, column) in [
+        ("events", "version"),
+        ("narrative_scene_scope_bindings", "source_token"),
+    ] {
+        let db = setup()?;
+        add(&db, pair("p", "s", "e"), "first")?;
+        db.with_conn(|conn| {
+            conn.execute(
+                &format!("ALTER TABLE {table} RENAME COLUMN {column} TO old_column"),
+                [],
+            )?;
+            Ok(())
+        })?;
+        let error = author_orders::list(&db, "p", true).unwrap_err();
+        let expected = format!("no such column: {column}");
+        assert!(error.to_string().contains(&expected), "{error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn author_orders_skip_only_broken_rows_when_requested() -> anyhow::Result<()> {
+    for (damage, event_axis) in [
+        (
+            "UPDATE narrative_scene_scope_bindings SET query_identity_json='{}' WHERE scene_id='s'",
+            Value::Null,
+        ),
+        (
+            "UPDATE narrative_author_orders SET row_version='broken' WHERE before_id='s'",
+            axis(),
+        ),
+    ] {
+        let db = setup()?;
+        let broken = add(&db, pair("p", "s", "e"), "first")?;
+        db.with_conn(|conn| {
+            conn.execute("UPDATE tree_nodes SET project_id='p' WHERE id='t'", [])?;
+            Ok(())
+        })?;
+        let mut valid = add(&db, pair("p", "t", "e"), "second")?;
+        valid["axes"] = json!({"before":[null], "after":[event_axis]});
+        db.with_conn(|conn| {
+            conn.execute(damage, [])?;
+            Ok(())
+        })?;
+        assert!(list(&db, "p").is_err());
+        assert_eq!(
+            author_orders::list(&db, "p", true)?,
+            json!({"orders": [valid], "skippedBroken": 1})
+        );
+        assert!(remove(&db, "p", &broken, 0).is_err());
+    }
     Ok(())
 }
 

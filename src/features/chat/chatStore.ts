@@ -53,7 +53,7 @@ import {
   parseMentionedSceneIdsFromMetadata,
 } from "@/application/chat/chatStoreSupport";
 
-import { snapshotAgentTools } from "./agent/toolDefinitions";
+import { agentToolCatalogRuntime } from "./agent/toolCatalog";
 import { useAiSettingsStore, refreshDynamicCapsForProvider } from "./store";
 import { resolvedChatTurnRouteAuthorityKey } from "./turn/resolveTurnRoute";
 import {
@@ -112,7 +112,7 @@ function getConfiguredChatTurnPreflight(
       getCurrentProjectId: () => getCurrentProjectId(),
       blockIfPolicyOff: () => blockIfPolicyOff("chat"),
       blockIfUnlicensed: () => blockIfUnlicensed(),
-      snapshotAgentTools: () => snapshotAgentTools(),
+      ...agentToolCatalogRuntime,
       readSetting: (key, defaultValue) => readRuntimeSetting(key, defaultValue),
       translate: (key, options) => i18next.t(key, options),
       notifyError: (message) => toast.error(message),
@@ -287,7 +287,7 @@ export const useChatStore = create<ChatState>()((set, get, store) => ({
     },
     runtime: {
       activeTurn: turnRuntime.coordinator.current,
-      snapshotAgentTools,
+      snapshotAgentTools: () => agentToolCatalogRuntime.peekSnapshot(),
       resetRecallPromote: () => resetRecallPromote(recallPromoteTracker),
       hasPendingCompletedTurnPersistence: () =>
         turnRuntime.hasPendingCompletedTurnPersistence(),

@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
 
+mod attribution_v2;
+
 // ─── Schema types ────────────────────────────────────────────────────────────
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -3668,6 +3670,7 @@ pub(crate) mod tests {
     use grimodex_core::summary_document::summary_doc_from_plain;
     use rusqlite::Connection;
 
+    mod attribution_report_v2;
     mod phase_detail_hidden;
     mod summary_attribution_fixture;
     mod summary_documents;
@@ -4105,6 +4108,7 @@ pub(crate) mod tests {
                 scene_id TEXT NOT NULL,
                 event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
                 incarnation_token TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT 'unclassified',
                 PRIMARY KEY (scene_id, event_id)
             );
             CREATE TABLE event_relations (
@@ -6658,7 +6662,7 @@ pub(crate) mod tests {
         let initial_token: String = conn
             .query_row(
                 "SELECT incarnation_token FROM scene_events
-                 WHERE scene_id = 's1' AND event_id = ?1",
+                 WHERE scene_id = 's1' AND event_id = ?1 AND kind = 'unclassified'",
                 params![created.entity_id],
                 |row| row.get(0),
             )
@@ -6688,7 +6692,7 @@ pub(crate) mod tests {
         let replacement_token: String = conn
             .query_row(
                 "SELECT incarnation_token FROM scene_events
-                 WHERE scene_id = 's1' AND event_id = ?1",
+                 WHERE scene_id = 's1' AND event_id = ?1 AND kind = 'unclassified'",
                 params![created.entity_id],
                 |row| row.get(0),
             )

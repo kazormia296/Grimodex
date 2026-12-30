@@ -11,6 +11,7 @@
 
 use std::collections::HashSet;
 
+use grimodex_core::workspace_schema::PLOT_PHASE_TYPES;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 
@@ -28,7 +29,8 @@ use crate::narrative_extraction::change_feed::{
     NarrativeChangeCauseKind, NarrativeChangeEventInput, NarrativeChangeOrigin,
 };
 
-const PHASE_TYPES: [&str; 5] = ["introduce", "develop", "turn", "climax", "resolve"];
+pub mod plans;
+
 const BRANCH_KINDS: [&str; 2] = ["branch", "merge"];
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
@@ -359,7 +361,7 @@ fn normalize_plot_feed_events_in_tx(
 }
 
 fn validate_phase(p: &str) -> anyhow::Result<()> {
-    if PHASE_TYPES.contains(&p) {
+    if PLOT_PHASE_TYPES.contains(&p) {
         Ok(())
     } else {
         Err(anyhow::anyhow!("invalid phase_type: {p:?}"))
@@ -720,6 +722,9 @@ pub struct PlotThreadSnapshotRow {
     updated_at: String,
     #[serde(default)]
     version: i64,
+    // 作者の履歴だけに保持し、IPC 入力や筋の変更記録には含めない。
+    #[serde(skip)]
+    plans: Vec<plans::SnapshotRow>,
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -1408,7 +1413,7 @@ fn load_exact_restore_snapshot(
         let Some(row) = load_map(conn, "plot_threads", &expected.id)? else {
             return Ok(None);
         };
-        if !thread_row_matches(&row, expected) {
+        if !thread_row_matches(&row, expected) || !expected.restored_plans_match(conn)? {
             return Ok(None);
         }
     }
@@ -3311,7 +3316,7 @@ pub fn restore_snapshot(
     )?;
     let (cause_kind, origin, original_transaction_id) =
         plot_history_semantics(payload.origin, payload.original_transaction_id.clone())?;
-    let fingerprint_payload = json!({
+    let mut fingerprint_payload = json!({
         "projectId": payload.project_id,
         "thread": payload.thread,
         "links": payload.links,
@@ -3319,6 +3324,9 @@ pub fn restore_snapshot(
         "origin": origin,
         "originalTransactionId": original_transaction_id,
     });
+    if let Some(thread) = &payload.thread {
+        thread.include_plans_in_fingerprint(&mut fingerprint_payload)?;
+    }
     let payload_hash = payload_fingerprint("plot_thread_restore_snapshot", &fingerprint_payload)?;
     let mut restored = payload;
     advance_restore_snapshot_versions(&mut restored)?;
@@ -3338,6 +3346,9 @@ pub fn restore_snapshot(
                 insert_or_validate_thread(conn, thread)?;
             }
             validate_restore_snapshot_membership(conn, &restored)?;
+            if let Some(thread) = &restored.thread {
+                thread.restore_plans(conn)?;
+            }
             for link in &restored.links {
                 insert_or_validate_link(conn, link)?;
             }
@@ -3496,6 +3507,10 @@ fn validate_thread_delete_snapshot(
         anyhow::bail!("PLOT_THREAD_DELETE_PRECONDITION_FAILED: thread changed since snapshot");
     }
 
+    anyhow::ensure!(
+        thread.read_plans(conn)? == thread.plans,
+        "PLOT_THREAD_DELETE_PRECONDITION_FAILED: thread plans changed since snapshot"
+    );
     let expected_links = load_sorted_ids(
         conn,
         "SELECT id FROM plot_thread_scene_links WHERE thread_id = ? ORDER BY id",
@@ -3552,6 +3567,22 @@ fn validate_thread_delete_snapshot(
         }
     }
     Ok(())
+}
+
+fn delete_snapshot_hash(payload: &PlotThreadDeleteSnapshotPayload) -> anyhow::Result<String> {
+    let mut fingerprint = json!({
+        "projectId": payload.project_id,
+        "thread": payload.thread,
+        "link": payload.link,
+        "links": payload.links,
+        "branches": payload.branches,
+        "origin": payload.origin,
+        "originalTransactionId": payload.original_transaction_id,
+    });
+    if let Some(thread) = &payload.thread {
+        thread.include_plans_in_fingerprint(&mut fingerprint)?;
+    }
+    payload_fingerprint("plot_thread_delete_snapshot", &fingerprint)
 }
 
 pub fn delete_snapshot(
@@ -3612,16 +3643,7 @@ pub fn delete_snapshot(
     )?;
     let (cause_kind, origin, original_transaction_id) =
         plot_history_semantics(payload.origin, payload.original_transaction_id.clone())?;
-    let fingerprint_payload = json!({
-        "projectId": payload.project_id,
-        "thread": payload.thread,
-        "link": payload.link,
-        "links": payload.links,
-        "branches": payload.branches,
-        "origin": origin,
-        "originalTransactionId": original_transaction_id,
-    });
-    let payload_hash = payload_fingerprint("plot_thread_delete_snapshot", &fingerprint_payload)?;
+    let payload_hash = delete_snapshot_hash(&payload)?;
 
     run_atomic_create(
         db,
@@ -4880,6 +4902,7 @@ mod tests {
             created_at: "2026-01-01T00:00:00.000Z".into(),
             updated_at: "2026-01-02T00:00:00.000Z".into(),
             version: 0,
+            plans: vec![],
         }
     }
 

@@ -1080,7 +1080,7 @@ export declare class Backend {
    */
   plotThreadListLinks(projectId: string): Promise<string>
   narrativeAuthorOrderCreate(payload: any): Promise<string>
-  narrativeAuthorOrderList(projectId: string): Promise<string>
+  narrativeAuthorOrderList(projectId: string, skipBrokenRows?: boolean | undefined | null): Promise<string>
   narrativeAuthorOrderCancel(payload: any): Promise<string>
   identityCorrectionRuleCreate(payload: any): Promise<string>
   identityCorrectionRuleSupersede(previousRevisionId: string, payload: any): Promise<string>
@@ -1227,6 +1227,7 @@ export declare class Backend {
   agentEventSetParticipants(payload: any): Promise<string>
   agentSceneEventLink(payload: any): Promise<string>
   agentSceneEventLinkBatch(payload: any): Promise<string>
+  agentSceneEventSetKind(payload: any): Promise<string>
   agentSceneEventUnlink(payload: any): Promise<string>
   agentEventRelationAdd(payload: any): Promise<string>
   agentEventRelationRemove(payload: any): Promise<string>

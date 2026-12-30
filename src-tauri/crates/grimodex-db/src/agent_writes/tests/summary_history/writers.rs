@@ -2,7 +2,6 @@ use super::*;
 use grimodex_core::summary_document::{summary_doc_from_plain, summary_plain};
 
 const EMPTY: &str = r#"{"type":"doc","content":[]}"#;
-const IMPORT: &str = r#"{"type":"doc","content":[{"type":"heading","content":[{"type":"text","text":"概要","attrs":{"extra":true},"marks":[{"type":"bold"}]}]}]}"#;
 
 fn raw(db: &Database) -> String {
     codex_root_and_spans(db, ENTRY)["summary"]
@@ -85,6 +84,7 @@ fn wire_create(
     db: &Database,
     project: &str,
     text: Option<&str>,
+    summary_form: Option<SummaryForm>,
     context: RendererCanonicalWriteContext,
 ) -> anyhow::Result<Value> {
     let mut payload = create(project, text);
@@ -94,6 +94,7 @@ fn wire_create(
         db,
         RendererCodexCreateWire {
             payload,
+            summary_form,
             link_receipt_id: None,
             require_scan_staging: false,
         },
@@ -109,6 +110,18 @@ fn wire(
     origin: NarrativeChangeOrigin,
     receipt: Option<&Value>,
 ) -> anyhow::Result<Value> {
+    wire_form(db, project, version, summary, None, origin, receipt)
+}
+
+fn wire_form(
+    db: &Database,
+    project: &str,
+    version: i64,
+    summary: Option<&str>,
+    summary_form: Option<SummaryForm>,
+    origin: NarrativeChangeOrigin,
+    receipt: Option<&Value>,
+) -> anyhow::Result<Value> {
     let mut payload = patch(project, version, "");
     payload.summary = summary.map(str::to_owned);
     payload.surface = Some("manual".into());
@@ -118,6 +131,7 @@ fn wire(
         db,
         RendererCodexUpdateWire {
             payload,
+            summary_form,
             require_scan_staging: false,
         },
         codex_history_renderer_context(db, origin, receipt),
@@ -125,11 +139,16 @@ fn wire(
 }
 
 #[test]
-fn wire_create_stores_unmarked_plain_and_normalizes_imports() {
-    for (input, expected) in [
-        (None, String::new()),
-        (Some("概要"), summary_doc_from_plain("概要")),
-        (Some(IMPORT), summary_doc_from_plain("概要")),
+fn wire_create_stores_text_and_documents() {
+    let plain = summary_doc_from_plain("概要");
+    for (input, form, expected) in [
+        (None, None, String::new()),
+        (Some("概要"), None, summary_doc_from_plain("概要")),
+        (
+            Some(plain.as_str()),
+            Some(SummaryForm::Stored),
+            summary_doc_from_plain("概要"),
+        ),
     ] {
         let db = test_db();
         let project = insert_project(&db);
@@ -137,6 +156,7 @@ fn wire_create_stores_unmarked_plain_and_normalizes_imports() {
             &db,
             &project,
             input,
+            form,
             codex_history_renderer_context(&db, Human, None),
         )
         .unwrap();
@@ -145,11 +165,20 @@ fn wire_create_stores_unmarked_plain_and_normalizes_imports() {
 }
 
 #[test]
-fn wire_update_stores_unmarked_plain_and_normalizes_imports() {
+fn wire_update_stores_text_and_documents() {
     let (db, project) = setup(Some("元値"));
     wire(&db, &project, 1, Some("別"), Human, None).unwrap();
     assert_eq!(raw(&db), summary_doc_from_plain("別"));
-    wire(&db, &project, 2, Some(IMPORT), Human, None).unwrap();
+    wire_form(
+        &db,
+        &project,
+        2,
+        Some(&summary_doc_from_plain("概要")),
+        Some(SummaryForm::Stored),
+        Human,
+        None,
+    )
+    .unwrap();
     assert_eq!(raw(&db), summary_doc_from_plain("概要"));
 }
 
@@ -172,15 +201,28 @@ fn wire_documents_compare_normalized_bytes_including_mark_edits() {
     let (db, project) = setup(Some(&plain));
     replace(&db, vec![span(Some(OLD))]);
     let before = physical(&db);
-    for (version, input) in [(1, IMPORT), (2, "概要")] {
-        wire(&db, &project, version, Some(input), Human, None).unwrap();
+    for (version, input, form) in [
+        (1, plain.as_str(), Some(SummaryForm::Stored)),
+        (2, "概要", None),
+    ] {
+        wire_form(&db, &project, version, Some(input), form, Human, None).unwrap();
         assert_eq!(raw(&db), plain);
         assert_eq!(physical(&db), before);
     }
     let mut doc: Value = serde_json::from_str(&plain).unwrap();
     doc["content"][0]["content"][0]["marks"] =
         json!([{"type":"authorship","attrs":{"source":"human"}}]);
-    wire(&db, &project, 3, Some(&doc.to_string()), Human, None).unwrap();
+    let stored = normalize_summary_for_storage(&doc.to_string(), &SummaryOrigin::Unmarked, None);
+    wire_form(
+        &db,
+        &project,
+        3,
+        Some(&stored),
+        Some(SummaryForm::Stored),
+        Human,
+        None,
+    )
+    .unwrap();
     let marked = raw(&db);
     assert_eq!(summary_plain(&marked), "概要");
     assert_ne!(marked, plain);
@@ -193,7 +235,7 @@ fn wire_documents_compare_normalized_bytes_including_mark_edits() {
 #[test]
 fn clear_compares_null_empty_and_document_and_keeps_phase_rows() {
     for current in [None, Some(""), Some(EMPTY), Some(DOCUMENT)] {
-        for input in ["", EMPTY] {
+        for form in [None, Some(SummaryForm::Stored)] {
             let (db, project) = setup(current);
             replace(&db, vec![span(Some(OLD))]);
             db.with_conn(|conn| {
@@ -203,7 +245,7 @@ fn clear_compares_null_empty_and_document_and_keeps_phase_rows() {
                 Ok(())
             }).unwrap();
             let before = physical(&db);
-            wire(&db, &project, 1, Some(input), Human, None).unwrap();
+            wire_form(&db, &project, 1, Some(""), form, Human, None).unwrap();
             assert_eq!(raw(&db), "");
             assert_eq!(
                 physical(&db),
@@ -519,13 +561,16 @@ fn renderer_replay_of_raw_edits_preserves_identical_scoped_rows() {
 
 #[test]
 fn wire_request_hash_distinguishes_inputs_stored_as_empty() {
-    for (first, second) in [("", EMPTY), (EMPTY, "")] {
+    for (first, second) in [
+        (None, Some(SummaryForm::Stored)),
+        (Some(SummaryForm::Stored), None),
+    ] {
         let db = test_db();
         let project = insert_project(&db);
         let context = codex_history_renderer_context(&db, Human, None);
-        wire_create(&db, &project, Some(first), context.clone()).unwrap();
+        wire_create(&db, &project, Some(""), first, context.clone()).unwrap();
         assert_eq!(raw(&db), "");
-        let error = wire_create(&db, &project, Some(second), context).unwrap_err();
+        let error = wire_create(&db, &project, Some(""), second, context).unwrap_err();
         assert!(error
             .to_string()
             .contains("AGENT_CODEX_CREATE_IDEMPOTENCY_CONFLICT"));

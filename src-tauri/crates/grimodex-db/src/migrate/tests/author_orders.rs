@@ -76,7 +76,10 @@ fn assert_migration_rows_allow_marker_time(
             assert_eq!(old.2, new.2, "{}", old.0);
         }
     }
-    assert_eq!(marker_count, 1, "the named migration marker must exist once");
+    assert_eq!(
+        marker_count, 1,
+        "the named migration marker must exist once"
+    );
 }
 
 fn assert_clock_rows_allow_increment(
@@ -87,7 +90,12 @@ fn assert_clock_rows_allow_increment(
     assert_eq!(before.len(), after.len());
     for (old, new) in before.iter().zip(after) {
         assert_eq!(old.0, new.0);
-        assert_eq!(new.1 - old.1, if old.0 == "*" { increment } else { 0 }, "{}", old.0);
+        assert_eq!(
+            new.1 - old.1,
+            if old.0 == "*" { increment } else { 0 },
+            "{}",
+            old.0
+        );
     }
 }
 
@@ -202,6 +210,9 @@ fn check_upgrade(entry: Entry, marker: i32, damage: &str, route: Route) -> anyho
              VALUES ('review','p','review','project','model','v1','running',?1)",
             [message],
         )?;
+        if marker <= 59 && route != Route::Stamp {
+            conn.execute_batch("DROP TABLE IF EXISTS plot_thread_plans")?;
+        }
         if marker <= 57 {
             conn.execute_batch(V57)?;
         } else if marker == 58 && route != Route::Stamp {
@@ -332,20 +343,31 @@ fn check_upgrade(entry: Entry, marker: i32, damage: &str, route: Route) -> anyho
 #[test]
 fn migration_routes_preserve_existing_data() -> anyhow::Result<()> {
     use Route::*;
+    let current = grimodex_core::SCHEMA_VERSION;
     let mut cases = vec![
-        (59, "", Current),
-        (59, NO_CONTEXT, Current),
-        (59, "DROP INDEX uq_narrative_author_orders_semantic_key", Full),
+        (current, "", Current),
+        (current, NO_CONTEXT, Current),
         (
-            59,
+            current,
+            "DROP INDEX uq_narrative_author_orders_semantic_key",
+            Full,
+        ),
+        (
+            current,
             "DROP TRIGGER grimodex_clock_narrative_author_orders_ai",
             Full,
         ),
-        (59, "DROP TABLE narrative_author_orders", Full),
-        (59, "ALTER TABLE events DROP COLUMN date_origin", Full),
-        (59, NO_VERSION, Reject),
+        (current, "DROP TABLE narrative_author_orders", Full),
+        (current, "ALTER TABLE events DROP COLUMN date_origin", Full),
+        (current, NO_VERSION, Reject),
+        (
+            60,
+            "ALTER TABLE scene_events DROP COLUMN kind",
+            Differential,
+        ),
+        (60, "", Stamp),
+        (59, "", Differential),
         (58, "", Differential),
-        (58, "", Stamp),
         (58, NO_VERSION, Reject),
         (58, NO_CONTEXT, Full),
         (
@@ -372,7 +394,7 @@ fn migration_routes_preserve_existing_data() -> anyhow::Result<()> {
         (54, "", Differential),
         (53, "", Differential),
     ];
-    for marker in [58, 59] {
+    for marker in [58, 59, 60, current] {
         cases.push((
             marker,
             "ALTER TABLE events DROP COLUMN author_reveal_scene_id",
@@ -386,6 +408,44 @@ fn migration_routes_preserve_existing_data() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn scene_event_rows_survive_upgrade_from_v59_as_unclassified() -> anyhow::Result<()> {
+    let db = Database::new(std::path::Path::new(":memory:"))?;
+    db.migrate()?;
+    db.with_conn(|conn| {
+        seed(conn)?;
+        conn.execute_batch(
+            "ALTER TABLE scene_events DROP COLUMN kind;
+             INSERT INTO tree_nodes(id,project_id,node_type) VALUES ('s2','p','scene');
+             INSERT INTO events(id,project_id,title,start_time,start_granularity,precision)
+                 VALUES ('e2','p','second',43,'day','unknown');
+             INSERT INTO scene_events(scene_id,event_id,incarnation_token)
+                 VALUES ('s','e','original'), ('s2','e2','original2');
+             PRAGMA user_version=59;",
+        )?;
+        assert!(!has_current_schema_checkpoint_invariants(conn)?);
+        Ok(())
+    })?;
+
+    db.migrate()?;
+    db.with_conn(|conn| {
+        assert_eq!(version(conn)?, grimodex_core::SCHEMA_VERSION);
+        let mut stmt = conn.prepare(
+            "SELECT scene_id, event_id, incarnation_token, kind FROM scene_events ORDER BY scene_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        for (scene, event, token) in [("s", "e", "original"), ("s2", "e2", "original2")] {
+            let row = rows.next()?.expect("missing scene-event link");
+            assert_eq!(row.get::<_, String>(0)?, scene);
+            assert_eq!(row.get::<_, String>(1)?, event);
+            assert_eq!(row.get::<_, String>(2)?, token);
+            assert_eq!(row.get::<_, String>(3)?, "unclassified");
+        }
+        assert!(rows.next()?.is_none());
+        Ok(())
+    })
 }
 
 /// 最新の版で一意の索引・context_mode が欠けた DB を開いても、既に入っている由来と組の行は残る。
@@ -411,12 +471,18 @@ fn current_version_damage_keeps_existing_values() -> anyhow::Result<()> {
         let opened = open_workspace(workspace, grimodex_core::SCHEMA_VERSION, fast)?;
         opened.database.with_conn(|conn| {
             assert_eq!(version(conn)?, grimodex_core::SCHEMA_VERSION, "{damage}");
-            assert!(conn
-                .prepare("SELECT 1 FROM events WHERE id='e' AND date_origin='app-provisional'")?
-                .exists([])?, "{damage}");
-            assert!(conn
-                .prepare("SELECT 1 FROM narrative_author_orders WHERE order_id='o'")?
-                .exists([])?, "{damage}");
+            assert!(
+                conn.prepare(
+                    "SELECT 1 FROM events WHERE id='e' AND date_origin='app-provisional'"
+                )?
+                .exists([])?,
+                "{damage}"
+            );
+            assert!(
+                conn.prepare("SELECT 1 FROM narrative_author_orders WHERE order_id='o'")?
+                    .exists([])?,
+                "{damage}"
+            );
             Ok(())
         })?;
         drop(opened);
@@ -558,9 +624,16 @@ fn previous_marker_requires_all_current_storage() -> anyhow::Result<()> {
     db.with_conn(|conn| {
         conn.pragma_update(None, "user_version", 57)?;
         assert!(!is_previous_workspace_schema_write_compatible(conn)?);
-        conn.pragma_update(None, "user_version", 58)?;
+        conn.pragma_update(
+            None,
+            "user_version",
+            grimodex_core::PREVIOUS_COMPATIBLE_SCHEMA_VERSION,
+        )?;
         assert!(is_previous_workspace_schema_write_compatible(conn)?);
         for ddl in [
+            "ALTER TABLE scene_events DROP COLUMN kind",
+            "DROP TABLE plot_thread_plans",
+            "DROP INDEX idx_plot_thread_plans_thread",
             "DROP TABLE narrative_author_orders",
             "ALTER TABLE events DROP COLUMN date_origin",
             NO_VERSION,
@@ -585,8 +658,11 @@ fn full_upgrade_can_compare_event_snapshots_before_adding_origin() -> anyhow::Re
     let db = crate::test_support::fresh_migrated_memory()?;
     db.with_conn(|conn| {
         seed(conn)?;
+        conn.execute_batch("INSERT INTO scene_events(scene_id,event_id) VALUES ('s','e')")?;
         let expected = crate::agent_writes::collect_event_snapshot(conn, "e")?;
         assert!(expected["eventData"].get("dateOrigin").is_none());
+        assert!(expected["sceneLinks"][0].get("kind").is_none());
+        conn.execute_batch("ALTER TABLE scene_events DROP COLUMN kind")?;
         conn.execute_batch(V57)?;
         assert_eq!(
             crate::agent_writes::collect_event_snapshot(conn, "e")?,

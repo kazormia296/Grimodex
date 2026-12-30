@@ -125,3 +125,39 @@ fn valid_row(effect: &str, row: &Value) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn intent_drift_accepts_title_or_found_text_and_requires_one() {
+        assert!(rows("intent_drift", json!({"findings":[{"title":"title"}]})).is_ok());
+        assert!(rows("intent_drift", json!({"findings":[{"found_text":"text"}]})).is_ok());
+        assert!(matches!(
+            rows("intent_drift", json!({"findings":[{}]})),
+            Err(InvalidResult)
+        ));
+    }
+
+    #[test]
+    fn pseudo_comment_requires_content_for_normal_and_live_effect() {
+        assert!(rows("pseudo_comment", json!({"comments":[{"content":"comment"}]})).is_ok());
+        assert!(matches!(
+            rows("pseudo_comment", json!({"comments":[{}]})),
+            Err(InvalidResult)
+        ));
+    }
+
+    #[test]
+    fn intent_drift_rejects_fields_outside_findings() {
+        assert!(matches!(
+            rows(
+                "intent_drift",
+                json!({"findings":[{"title":"title"}],"extra":true})
+            ),
+            Err(InvalidResult)
+        ));
+    }
+}
