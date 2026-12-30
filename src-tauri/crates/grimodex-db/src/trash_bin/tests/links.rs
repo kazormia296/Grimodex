@@ -1196,7 +1196,7 @@ fn 場面の伏線とプロットと出来事と参照を全列で復元する()
             VALUES ('h','c','H','s','hidden');
         INSERT INTO snippets(id,project_id,title,content,scene_id) VALUES ('n','default-project','N','{}','s');
         INSERT INTO events(id,project_id,reveal_scene_id) VALUES ('e','default-project','s');
-        INSERT INTO scene_events VALUES ('s','e','token');
+        INSERT INTO scene_events(scene_id,event_id,incarnation_token) VALUES ('s','e','token');
         INSERT INTO foreshadows(id,project_id,title,payoff_scene_id,created_at,updated_at)
             VALUES ('f','default-project','F','s',0,0);
         INSERT INTO foreshadow_setups(id,foreshadow_id,scene_id,from_pos,to_pos,kind,strength,ai_reasoning,semantic_key,created_at,updated_at)
@@ -1330,13 +1330,13 @@ fn 復元する相手の作品と種類と空欄と同じキーを確かめる()
     scene_sql(&db, "INSERT INTO projects(id,title) VALUES ('other','別');
         INSERT INTO tree_nodes(id,project_id,node_type) VALUES ('s','default-project','scene'), ('live','default-project','scene');
         INSERT INTO events(id,project_id) VALUES ('a','default-project'),('b','default-project'),('c','default-project');
-        INSERT INTO scene_events VALUES ('s','a','old'),('s','b','old'),('s','c','old');
+        INSERT INTO scene_events(scene_id,event_id,incarnation_token) VALUES ('s','a','old'),('s','b','old'),('s','c','old');
         INSERT INTO snippets(id,project_id,scene_id) VALUES ('n','default-project','s');")?;
     let receipt = delete_scene(&db, "s")?;
     record(&db, "item", "scene", "s", &receipt["sceneLinkSnapshots"][0])?;
     scene_sql(&db, "UPDATE events SET project_id='other' WHERE id='b'; DELETE FROM events WHERE id='c';
         UPDATE snippets SET scene_id='live' WHERE id='n';
-        CREATE TRIGGER keep AFTER INSERT ON tree_nodes BEGIN INSERT INTO scene_events VALUES (NEW.id,'a','now'); END;")?;
+        CREATE TRIGGER keep AFTER INSERT ON tree_nodes BEGIN INSERT INTO scene_events(scene_id,event_id,incarnation_token) VALUES (NEW.id,'a','now'); END;")?;
     let result = restore(&db, restore_request("item"))?;
     assert_eq!(
         count(

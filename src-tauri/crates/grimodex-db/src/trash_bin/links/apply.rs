@@ -491,9 +491,11 @@ impl Owner<'_> {
                 }
             }
             "sceneEvent" if self.kind == "scene" && row["scene_id"] == self.original => {
-                let (Some(event), Some(token)) =
-                    (key(row, "event_id"), row["incarnation_token"].as_str())
-                else {
+                let (Some(event), Some(token), Some(kind)) = (
+                    key(row, "event_id"),
+                    row["incarnation_token"].as_str(),
+                    row["kind"].as_str(),
+                ) else {
                     return invalid;
                 };
                 if let Some(reason) = self.peer("events", event)? {
@@ -509,7 +511,7 @@ impl Owner<'_> {
                 crate::agent_writes::batch_insert_scene_event_incarnations(
                     conn,
                     event,
-                    &BTreeMap::from([(id.into(), token.into())]),
+                    &BTreeMap::from([(id.into(), (token.into(), kind.into()))]),
                 )?;
                 1
             }
