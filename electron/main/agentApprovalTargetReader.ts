@@ -125,6 +125,159 @@ function contentHash(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
+function treeReferences(input: unknown) {
+  if (agentTreePlanRequiresVersion(input) === null) return null;
+  const ops = input as Array<Record<string, unknown>>;
+  const targetIds = new Set<string>();
+  const destinations: (string | null)[] = [];
+  for (const { op, nodeId, parentRef, newParentRef } of ops) {
+    if (op === "move" || op === "rename") {
+      if (!isId(nodeId)) return null;
+      targetIds.add(nodeId);
+    }
+    if (op === "move" || op === "create") {
+      const ref = (op === "move" ? newParentRef : parentRef) ?? null;
+      if (ref !== null && !isId(ref)) return null;
+      destinations.push(ref);
+    }
+  }
+  if (targetIds.size > MAX_TREE_NODES || destinations.length > MAX_TREE_NODES)
+    return null;
+
+  // 作成先・移動先も対象と同じ時点で読む。ルートと構成案の仮 ID に既存の行はない。
+  const ids = [...targetIds].sort(compareCodeUnits);
+  const readIds = new Set(ids);
+  for (const ref of destinations) {
+    if (ref !== null && !ref.startsWith("tmp:")) readIds.add(ref);
+  }
+  return { ops, targetIds, ids, readIds, destinations };
+}
+
+function treeObservation(
+  projectId: string,
+  {
+    ids,
+    readIds,
+    destinations,
+  }: NonNullable<ReturnType<typeof treeReferences>>,
+  nodes: ReadonlyMap<string, TreeNode>,
+  treeNodes: ReadonlyMap<string, TreeNodeBefore>,
+) {
+  const versions = ids.length ? ids.map((id) => nodes.get(id)!) : null;
+  const treeStateHash = contentHash({
+    nodes: [...readIds].map((id) => [id, treeNodes.get(id)]),
+    destinations,
+  });
+  const basis =
+    versions?.map(({ id, version }) => ({
+      sourceKind: "tree_node",
+      sourceId: id,
+      version: String(version),
+    })) ?? null;
+  return {
+    treeStateHash,
+    baseVersions: versions,
+    basis:
+      basis &&
+      (basis.length > 64 || utf8Bytes(JSON.stringify(basis)) > 32 * 1024)
+        ? [
+            {
+              sourceKind: "tree_node_set",
+              sourceId: projectId,
+              contentHash: contentHash(versions),
+            },
+          ]
+        : basis,
+  };
+}
+
+export interface CommittedTreeUpdate {
+  readonly id: string;
+  readonly before: TreeNodeBefore;
+  readonly after: TreeNodeBefore;
+  readonly baseVersion: number;
+  readonly version: number;
+}
+
+/** Native が同じ取引で書いた更新行と返した版を組にする。後から DB を読むと別の編集も混ざる。 */
+export function committedTreeUpdates(
+  approved: AgentApprovalTarget,
+  updates: unknown,
+  versions: unknown,
+): CommittedTreeUpdate[] {
+  if (!Array.isArray(updates) || !Array.isArray(versions)) return [];
+  const committed = new Map<string, number>();
+  for (const row of versions) {
+    if (
+      !isRecord(row) ||
+      !isId(row.id) ||
+      !isVersion(row.version) ||
+      committed.has(row.id)
+    )
+      return [];
+    committed.set(row.id, row.version);
+  }
+  const result: CommittedTreeUpdate[] = [];
+  for (const update of updates) {
+    if (!isRecord(update) || !isId(update.id)) return [];
+    const { id, baseVersion, title, placement } = update;
+    const before = approved.cardFacts?.treeNodes?.get(id);
+    const version = committed.get(id);
+    if (
+      !before ||
+      !isVersion(baseVersion) ||
+      !isVersion(version) ||
+      version !== baseVersion + 1 ||
+      !isNullableString(title) ||
+      (placement !== null && !isRecord(placement))
+    )
+      return [];
+    const parentId = placement === null ? before.parentId : placement.parentId;
+    if (!isNullableString(parentId)) return [];
+    const after = { title: title ?? before.title, parentId };
+    result.push({ id, before, after, baseVersion, version });
+  }
+  return result;
+}
+
+/** 再読値は使わず、応答時の観測に同じ応答の確定済み差分だけを順に重ねる。 */
+export function advanceTreeObservation(
+  { projectId, modelInput }: TargetRequest,
+  observed: AgentApprovalTarget,
+  updates: readonly CommittedTreeUpdate[],
+): AgentApprovalTarget | null {
+  const refs = treeReferences(modelInput.ops);
+  if (!refs || !observed.treeStateHash || !observed.cardFacts?.treeNodes)
+    return null;
+  const treeNodes = new Map(observed.cardFacts.treeNodes);
+  const nodes = new Map(observed.baseVersions?.map((row) => [row.id, row]));
+  if (
+    treeObservation(projectId, refs, nodes, treeNodes).treeStateHash !==
+    observed.treeStateHash
+  )
+    return null;
+  for (const { id, before, after, baseVersion, version } of updates) {
+    if (!refs.readIds.has(id)) continue;
+    const current = treeNodes.get(id);
+    if (
+      !current ||
+      current.title !== before.title ||
+      current.parentId !== before.parentId
+    )
+      return null;
+    if (refs.targetIds.has(id)) {
+      if (nodes.get(id)?.version !== baseVersion) return null;
+      nodes.set(id, { id, version });
+    }
+    treeNodes.set(id, after);
+  }
+  return {
+    ...observed,
+    ...treeObservation(projectId, refs, nodes, treeNodes),
+    cardFacts: { ...observed.cardFacts, treeNodes },
+  };
+}
+
 function eventParticipantsHash(preview: unknown): string | undefined {
   if (!isRecord(preview) || !Array.isArray(preview.before)) return;
   const rows: [string, string | null, boolean][] = [];
@@ -776,34 +929,9 @@ export function createAgentApprovalTargetReader({
       }
 
       if (toolName === "apply_ai_tree_plan") {
-        const requiresVersion = agentTreePlanRequiresVersion(modelInput.ops);
-        if (requiresVersion === null) return null;
-        const ops = modelInput.ops as Array<Record<string, unknown>>;
-        const targetIds = new Set<string>();
-        const destinations: (string | null)[] = [];
-        for (const { op, nodeId, parentRef, newParentRef } of ops) {
-          if (op === "move" || op === "rename") {
-            if (!isId(nodeId)) return null;
-            targetIds.add(nodeId);
-          }
-          if (op === "move" || op === "create") {
-            const ref = (op === "move" ? newParentRef : parentRef) ?? null;
-            if (ref !== null && !isId(ref)) return null;
-            destinations.push(ref);
-          }
-        }
-        if (
-          targetIds.size > MAX_TREE_NODES ||
-          destinations.length > MAX_TREE_NODES
-        )
-          return null;
-
-        // 作成先・移動先も対象と同じ時点で読む。ルートと構成案の仮 ID に既存の行はない。
-        const ids = [...targetIds].sort(compareCodeUnits);
-        const readIds = new Set(ids);
-        for (const ref of destinations) {
-          if (ref !== null && !ref.startsWith("tmp:")) readIds.add(ref);
-        }
+        const refs = treeReferences(modelInput.ops);
+        if (!refs) return null;
+        const { ops, targetIds, ids, readIds } = refs;
         const { rows } =
           readIds.size === 0
             ? { rows: [] }
@@ -831,41 +959,17 @@ export function createAgentApprovalTargetReader({
             nodes.set(id, { id, version });
           }
         }
-        const treeStateHash = contentHash({
-          nodes: [...readIds].map((id) => [id, treeNodes.get(id)]),
-          destinations,
-        });
-        const ordered = ids.map((id) => nodes.get(id)!);
-        const versions = ordered.map(({ id, version }) => ({ id, version }));
-        const basis: readonly AnalysisReadBasisEntryV1[] = ordered.map(
-          ({ id, version }) => ({
-            sourceKind: "tree_node",
-            sourceId: id,
-            version: String(version),
-          }),
-        );
-        const boundedBasis =
-          basis.length <= 64 && utf8Bytes(JSON.stringify(basis)) <= 32 * 1024
-            ? basis
-            : [
-                {
-                  sourceKind: "tree_node_set",
-                  sourceId: projectId,
-                  contentHash: contentHash(
-                    versions.map(({ id, version }) => ({ id, version })),
-                  ),
-                },
-              ];
+        const observation = treeObservation(projectId, refs, nodes, treeNodes);
         return {
           ...target(
             toolName,
-            ordered.map(({ id }) => ({ kind: "tree_node", id })),
-            requiresVersion ? boundedBasis : null,
-            requiresVersion ? versions : null,
+            ids.map((id) => ({ kind: "tree_node", id })),
+            observation.basis,
+            observation.baseVersions,
             null,
             await readTreeCardFacts(readDb, projectId, ops, treeNodes),
           ),
-          treeStateHash,
+          treeStateHash: observation.treeStateHash,
         };
       }
 

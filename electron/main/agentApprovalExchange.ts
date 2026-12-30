@@ -55,6 +55,7 @@ export interface AgentApprovalRequest {
   readonly model: string | null;
   readonly modelInput: Record<string, unknown>;
   readonly observed: AgentApprovalTarget | null;
+  readonly onTreeCommitted?: (updates: unknown, versions: unknown) => void;
   readonly run: AgentApprovalRunHandle;
   readonly signal: AbortSignal;
 }
