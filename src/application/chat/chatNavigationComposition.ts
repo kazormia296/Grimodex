@@ -55,17 +55,20 @@ export function installChatNavigationBlockers(input: {
   setChatTreeMoveBlocker(() => input.hasPendingPersistence());
   setChatSceneTransitionBlocker((operation) => {
     if (input.hasPendingPersistence()) return true;
-    if (operation === "select") return false;
     const state = input.getState();
-    const sessions =
-      state.streamingSessionIds ??
-      (state.isStreaming ? [state.activeSessionId ?? null] : []);
+    // 表示中の会話は、送信中の一覧に無くても isStreaming で数える（master と同じ判定）。
+    const shown = state.isStreaming ? [state.activeSessionId ?? null] : [];
+    const sessions = [
+      ...new Set([...(state.streamingSessionIds ?? []), ...shown]),
+    ];
     for (const id of sessions) {
       if (state.pendingUserQuestionBySession?.has(id)) continue;
-      const surface =
-        id === (state.activeSessionId ?? null)
-          ? input.activeTurnSurface()
-          : input.activeTurn?.(id)?.surface;
+      const isActive = id === (state.activeSessionId ?? null);
+      // 場面の選択は、表示中の会話の Agent 回だけを止める。別の会話の回は止めない。
+      if (operation === "select" && !isActive) continue;
+      const surface = isActive
+        ? input.activeTurnSurface()
+        : input.activeTurn?.(id)?.surface;
       if (surface === "agent" || (!surface && state.agentMode)) return true;
     }
     return false;

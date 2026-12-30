@@ -60,7 +60,7 @@ describe("installChatNavigationBlockers", () => {
     expect(getActiveTurnStopper()?.isActive()).toBe(true);
   });
 
-  it("Agent の応答中も場面を移れるが、木の作成は許可しない", () => {
+  it("表示中の会話の Agent の応答中は場面を移さず、木の作成も許可しない", () => {
     installChatNavigationBlockers({
       getState: () => ({
         agentMode: false,
@@ -71,6 +71,26 @@ describe("installChatNavigationBlockers", () => {
       hasPendingPersistence: () => false,
       activeTurnSurface: () => "agent",
     });
+
+    expect(isChatSceneTransitionBlocked()).toBe(true);
+    expect(tryAcquireTreeCreationLease()).toBeNull();
+  });
+
+  it("別の会話の Agent の応答中は場面を移せ、表示中の会話の木の作成は止める", () => {
+    installChatNavigationBlockers({
+      getState: () => ({
+        activeSessionId: "shown",
+        agentMode: false,
+        isStreaming: true,
+        streamingSessionIds: ["background"],
+        setActiveSceneId: vi.fn(),
+        stopGeneration: vi.fn(),
+      }),
+      hasPendingPersistence: () => false,
+      activeTurnSurface: () => null,
+      activeTurn: (id: string) =>
+        id === "background" ? { surface: "agent" } : undefined,
+    } as never);
 
     expect(isChatSceneTransitionBlocked()).toBe(false);
     expect(tryAcquireTreeCreationLease()).toBeNull();
