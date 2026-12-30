@@ -10369,6 +10369,71 @@ describe("MP-5 main-owned question holds", () => {
     },
   );
 
+  it.each(["完了通知", "窓の消失"])(
+    "委譲待ちの直接書込みは停止ですぐ枠を返し、後続は%sまで待つ",
+    async (receipt) => {
+      vi.useFakeTimers();
+      const { name, responses, writer } = foreshadowWriteSequence(["b", "c"]);
+      const write = vi.fn<(payload: unknown) => Promise<string>>(writer);
+      const executing = vi.fn();
+      const h = foreshadowWriteHarness(
+        [{ blocks: [proposal], stopReason: "tool_use" }, ...responses],
+        write,
+        { runTurn: (input) => driveCoreReadOwnerLoop(input, false, executing) },
+      );
+      const a = h.newContext();
+      const first = h.owner.start(
+        a.context,
+        startRequest(TURN_A, { tools: [proposal.name] }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      const question =
+        questionDeliveries[0]![2] as MastraAgentTurnQuestionPayload;
+      h.owner.cancel(a.context, { turnId: TURN_A });
+      completed(await first);
+
+      const b = h.newContext();
+      const turnId = uuid();
+      const second = h.owner.start(
+        b.context,
+        startRequest(turnId, { tools: [name] }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(executing).toHaveBeenCalledTimes(2);
+      expect(h.owner.slotsInUse()).toBe(1);
+      h.owner.cancel(b.context, { turnId });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.owner.slotsInUse()).toBe(0);
+      expect(completed(await second).loopResult?.stoppedReason).toBe("aborted");
+
+      const third = h.owner.start(
+        h.newContext().context,
+        startRequest(uuid(), { tools: [name] }),
+      );
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(executing).toHaveBeenCalledTimes(3);
+      expect(writeCalls.open).toBe(0);
+      if (receipt === "窓の消失") {
+        a.win.destroyed = true;
+        a.win.emit("closed");
+      } else {
+        await h.owner.answer(a.context, {
+          requestId: question.requestId,
+          result: {
+            toolCallId: question.toolCallId,
+            name: question.toolName,
+            content: null,
+            summary: "done",
+            tokensUsed: 1,
+          },
+        });
+      }
+      completed(await third);
+      expect(write.mock.calls).toMatchObject([[{ toolCallId: "c" }]]);
+      expect(h.owner.slotsInUse()).toBe(0);
+    },
+  );
+
   async function queueProjectWrites() {
     vi.useFakeTimers();
     const { name, responses, records, writer } = foreshadowWriteSequence([

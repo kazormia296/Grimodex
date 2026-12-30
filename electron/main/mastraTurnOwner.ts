@@ -555,6 +555,7 @@ interface Turn {
     MainAgentAuditSink
   >;
   readonly writes: AgentWriteCounter;
+  readonly writeWaiters: Set<() => void>;
   writeDispatched: boolean;
   recordingStarted?: { runId: string; modelId: string };
   recordingRefused: boolean;
@@ -892,7 +893,7 @@ export function createMastraTurnOwner(
     if (turn.forcedTerminal !== null) return turn.forcedTerminal;
     turn.forcedCause = cause;
     turn.approval?.close("interrupted");
-    closeTurnQuestions(turn, new MastraTurnAborted(cause));
+    closeTurnWaits(turn, new MastraTurnAborted(cause));
     turn.controller.abort();
     turn.rejectForced(new MastraTurnAborted(cause));
     const backgroundTerminals = [...turn.backgroundExecutions].map(
@@ -1005,7 +1006,8 @@ export function createMastraTurnOwner(
     return true;
   };
 
-  const closeTurnQuestions = (turn: Turn, error: Error): void => {
+  const closeTurnWaits = (turn: Turn, error: Error): void => {
+    for (const wake of turn.writeWaiters) wake();
     for (const item of interactions.get(turn.windowId) ?? []) {
       if (item.turn === turn) item.reject(error);
     }
@@ -1077,16 +1079,26 @@ export function createMastraTurnOwner(
       release = resolve;
     });
     projectWriteTails.set(key, tail);
-    let receipt: Promise<void> | undefined;
+    // 待機中に停止した分の末尾も、先行の書込みが終わるまで渡さない。
+    let receipt = previous;
     const finish = () => {
       if (projectWriteTails.get(key) === tail) projectWriteTails.delete(key);
       release();
     };
     try {
       if (previous) {
-        await previous;
+        if (!turn.finished && !turn.userStop && turn.forcedCause === null) {
+          let wake!: () => void;
+          await new Promise<void>((resolve) => {
+            wake = resolve;
+            turn.writeWaiters.add(wake);
+            void previous.then(wake);
+          });
+          turn.writeWaiters.delete(wake);
+        }
         if (turn.finished) throw new Error("MASTRA_AGENT_TURN_NOT_ACTIVE");
         assertActionLive(turn);
+        receipt = undefined;
       }
       return await write((done) => {
         receipt = done;
@@ -1927,7 +1939,7 @@ export function createMastraTurnOwner(
       const index = queue.indexOf(item);
       queue.splice(index, 1);
       if (index === 0 && turn.userStop)
-        closeTurnQuestions(turn, new MastraAgentLoopStopped());
+        closeTurnWaits(turn, new MastraAgentLoopStopped());
       if (!queue.length) interactions.delete(turn.windowId);
       else if (index === 0) queue[0]!.start();
     }
@@ -2462,6 +2474,7 @@ export function createMastraTurnOwner(
       beginPromise: null,
       backgroundExecutions: new Map(),
       writes: createAgentWriteCounter({ now: Date.now }),
+      writeWaiters: new Set(),
       writeDispatched: false,
       returned: false,
       memorySaveFailed: false,
@@ -2816,7 +2829,7 @@ export function createMastraTurnOwner(
         if (exchange?.result.kind === "timeout") {
           turn.userStop = true;
           turn.cancelObserved = true;
-          closeTurnQuestions(turn, new MastraAgentLoopStopped());
+          closeTurnWaits(turn, new MastraAgentLoopStopped());
           throw new MastraAgentLoopStopped();
         }
         const grant = needsApproval
@@ -3833,7 +3846,7 @@ export function createMastraTurnOwner(
     } finally {
       turn.approval?.close("finished");
       turn.writes.closeAll();
-      closeTurnQuestions(turn, new MastraAgentLoopStopped());
+      closeTurnWaits(turn, new MastraAgentLoopStopped());
       turn.finished = true;
       attached.delete(turn.turnId);
       if (bySession.get(turn.chatSessionId) === turn)
@@ -3869,7 +3882,7 @@ export function createMastraTurnOwner(
     turn.userStop = true;
     turn.stopStream?.();
     turn.approval?.close("stopped");
-    closeTurnQuestions(turn, new MastraAgentLoopStopped());
+    closeTurnWaits(turn, new MastraAgentLoopStopped());
     return { status: "ok", turnId: request.turnId, found: true };
   }
 
