@@ -86,7 +86,7 @@ pub(super) fn check_phase_evidence(
     {
         return Ok(InvalidInput);
     }
-    if parse_leading_version(revision_token).is_some_and(|version| version <= 0) {
+    if parse_leading_version(revision_token).is_some_and(|version| version < 0) {
         return Ok(InvalidInput);
     }
     if scene_id != expected_scene_id {
@@ -522,12 +522,15 @@ mod tests {
             assert_eq!(check("s", "s", "一節\nあ", "")?, InvalidInput);
             assert_eq!(check("s", "s", "一節\nあ", "\u{feff}　")?, InvalidInput);
             assert_eq!(check("s", "s", "一節\nあ", "v-1@old")?, InvalidInput);
-            assert_eq!(check("s", "s", "一節\nあ", "v0@old")?, InvalidInput);
+            assert_eq!(check("s", "s", "一節\nあ", "v0@old")?, VersionMismatch);
             let zero = resolve_scene_body_by_id(conn, "p", "zero")?;
             assert!(zero.revision_token.starts_with("v0@"));
             assert_eq!(
                 check("zero", "zero", "一節", &zero.revision_token)?,
-                InvalidInput
+                Matched {
+                    start_utf16: 0,
+                    end_utf16: 2
+                }
             );
             Ok(())
         })
