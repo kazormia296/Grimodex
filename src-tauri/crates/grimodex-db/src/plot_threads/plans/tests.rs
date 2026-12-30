@@ -167,6 +167,89 @@ fn author_edits_unplaced_plans_without_feed_and_thread_delete_cascades() -> anyh
     })
 }
 
+fn thread_delete(db: &Database) -> anyhow::Result<super::super::PlotThreadDeleteSnapshotPayload> {
+    let row = &db.execute("SELECT * FROM plot_threads WHERE id='t'", &[], "get")?[0];
+    Ok(serde_json::from_value(json!({
+        "requestId":"request", "eventUid":"event", "sessionId":"session", "origin":"human",
+        "projectId":"p", "thread":{
+            "id":"t", "projectId":"p", "name":"Thread", "sortOrder":"a0",
+            "createdAt":row["created_at"], "updatedAt":row["updated_at"]
+        }
+    }))?)
+}
+
+#[test]
+fn thread_undo_restores_plans_and_only_surviving_positions() -> anyhow::Result<()> {
+    let db = seeded()?;
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO tree_nodes(id,project_id,node_type) VALUES ('gone','p','scene');
+             INSERT INTO plot_thread_plans(id,thread_id,note,phase_type,after_node_id,sort_order,version)
+             VALUES ('a','t','later',NULL,'gone','a1',0), ('b','t','first','turn','s','a0',3);",
+        )?;
+        Ok(())
+    })?;
+    let mut expected = list(&db, "p")?;
+    let snapshot = thread_delete(&db)?.with_plan_snapshot(&db, &human()?)?;
+    let receipt = super::super::delete_snapshot(&db, snapshot.clone())?;
+    assert!(receipt["deleted"].as_bool().unwrap());
+    assert!(list(&db, "p")?.is_empty());
+    db.execute("DELETE FROM tree_nodes WHERE id='gone'", &[], "run")?;
+    let mut undo = human()?;
+    undo.request_id = "undo-request".into();
+    undo.event_uid = "undo-event".into();
+    let result = snapshot.undo_thread_delete(&db, &undo)?;
+    assert_eq!(result["thread"]["id"], "t");
+    let replay = snapshot.undo_thread_delete(&db, &undo)?;
+    assert_eq!(replay["__idempotency"]["entityPresent"], true);
+    expected[0]["version"] = json!(4);
+    expected[1]["version"] = json!(1);
+    expected[1]["after_node_id"] = Value::Null;
+    assert_eq!(list(&db, "p")?, expected);
+    let counts = db.execute(
+        "SELECT (SELECT count(*) FROM narrative_change_events) AS events,
+                (SELECT count(*) FROM change_events) AS changes",
+        &[],
+        "get",
+    )?;
+    assert_eq!(counts[0]["events"], 2);
+    assert_eq!(counts[0]["changes"], 2);
+    Ok(())
+}
+
+#[test]
+fn thread_plans_require_author_and_exact_snapshot() -> anyhow::Result<()> {
+    let db = seeded()?;
+    let author = human()?;
+    let mut first = plan("a");
+    create(&db, "p", &first, &author)?;
+    let agent = agent_writes::tests::renderer_agent_context("request", "event");
+    assert!(thread_delete(&db)?.with_plan_snapshot(&db, &agent).is_err());
+    let stale = thread_delete(&db)?.with_plan_snapshot(&db, &author)?;
+    first.note = "new note".into();
+    update(&db, "p", &first, 0, &author)?;
+    assert!(super::super::delete_snapshot(&db, stale.clone()).is_err());
+    let current = thread_delete(&db)?.with_plan_snapshot(&db, &author)?;
+    super::super::delete_snapshot(&db, current.clone())?;
+    assert!(current.undo_thread_delete(&db, &agent).is_err());
+    assert!(stale.undo_thread_delete(&db, &author).is_err());
+    assert!(list(&db, "p")?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn thread_delete_rejects_a_missing_plan_snapshot() -> anyhow::Result<()> {
+    let db = seeded()?;
+    let snapshot = thread_delete(&db)?;
+    create(&db, "p", &plan("late"), &human()?)?;
+    let err = super::super::delete_snapshot(&db, snapshot).unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("PLOT_THREAD_DELETE_PRECONDITION_FAILED"));
+    assert_eq!(list(&db, "p")?.len(), 1);
+    Ok(())
+}
+
 #[test]
 fn deleting_scene_clears_position_but_keeps_plan() -> anyhow::Result<()> {
     let db = seeded()?;
