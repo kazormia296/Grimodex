@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
+import { getSchema } from "@tiptap/core";
+import StarterKit from "@tiptap/starter-kit";
+import { SceneBeatNode } from "./SceneBeatNode";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import {
   deriveSceneAiRatio,
@@ -253,6 +256,7 @@ describe("deriveSceneAiRatio", () => {
     expect(
       deriveSceneAiRatio({
         charCount: 100,
+        contentJson: JSON.stringify({ type: "doc", content: [] }),
         authorshipSpans: [
           {
             fromPos: 1,
@@ -272,6 +276,7 @@ describe("deriveSceneAiRatio", () => {
     expect(
       deriveSceneAiRatio({
         charCount: 100,
+        contentJson: JSON.stringify({ type: "doc", content: [] }),
         authorshipSpans: [
           {
             fromPos: 1,
@@ -296,13 +301,56 @@ describe("deriveSceneAiRatio", () => {
     ).toBe(Math.round((200 / 230) * 100));
   });
 
+  it("matches the read-after-save ratio when AI spans are inside a scene beat", () => {
+    const schema = getSchema([StarterKit, SceneBeatNode]);
+    const doc = schema.nodes.doc.create(null, [
+      schema.nodes.paragraph.create(null, schema.text("BODY")),
+      schema.nodes.sceneBeat.create(null, [schema.text("AI!")]),
+    ]);
+    const authorshipSpans: Array<{
+      fromPos: number;
+      toPos: number;
+      source: "human" | "ai";
+      model: string | null;
+      timestamp: null;
+      chatMsgId: null;
+      traceId: null;
+    }> = [];
+    doc.descendants((node, pos, parent) => {
+      if (node.isText && node.text) {
+        authorshipSpans.push({
+          fromPos: pos,
+          toPos: pos + node.nodeSize,
+          source: parent?.type.name === "sceneBeat" ? "ai" : "human",
+          model: null,
+          timestamp: null,
+          chatMsgId: null,
+          traceId: null,
+        });
+      }
+    });
+
+    expect(
+      deriveSceneAiRatio({
+        charCount: 4,
+        contentJson: JSON.stringify(doc.toJSON()),
+        authorshipSpans,
+      }),
+    ).toBe(0);
+  });
+
   it("omits an empty scene and does not count unknown text as AI", () => {
     expect(
-      deriveSceneAiRatio({ charCount: 0, authorshipSpans: [] }),
+      deriveSceneAiRatio({
+        charCount: 0,
+        contentJson: JSON.stringify({ type: "doc", content: [] }),
+        authorshipSpans: [],
+      }),
     ).toBeUndefined();
     expect(
       deriveSceneAiRatio({
         charCount: 100,
+        contentJson: JSON.stringify({ type: "doc", content: [] }),
         authorshipSpans: [
           {
             fromPos: 1,

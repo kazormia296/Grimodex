@@ -9,7 +9,13 @@ vi.mock("@/db/client", () => ({
   },
 }));
 
+import { getSchema, Node } from "@tiptap/core";
+import StarterKit from "@tiptap/starter-kit";
+import { RubyNode } from "@/features/editor/RubyNode";
+import { SceneBeatNode } from "@/features/editor/SceneBeatNode";
+import { SceneBreakNode } from "@/features/editor/SceneBreakNode";
 import { loadProjectAttributionStats } from "./projectStats";
+import { sceneBeatRanges } from "./sceneBeatRanges";
 
 type SpanRow = {
   nodeId: string | null;
@@ -143,6 +149,63 @@ describe("loadProjectAttributionStats", () => {
       unknown: 50,
       human: 250,
     });
+  });
+
+  it("uses real ProseMirror positions to exclude beats after atoms and empty beats", async () => {
+    const Mention = Node.create({
+      name: "mention",
+      inline: true,
+      group: "inline",
+      atom: true,
+      addAttributes: () => ({ id: { default: null } }),
+      parseHTML: () => [],
+      renderHTML: () => ["span", 0],
+    });
+    const schema = getSchema([
+      StarterKit,
+      RubyNode,
+      SceneBeatNode,
+      SceneBreakNode,
+      Mention,
+    ]);
+    const text = (value: string) => schema.text(value);
+    const paragraph = (...children: ReturnType<typeof text>[]) =>
+      schema.nodes.paragraph.create(null, children);
+    const document = schema.nodes.doc.create(null, [
+      paragraph(
+        text("a"),
+        schema.nodes.ruby.create({ base: "漢", annotation: "かん" }),
+        text("b"),
+      ),
+      schema.nodes.sceneBeat.create(null, [
+        schema.nodes.mention.create({ id: "entry" }),
+        text("AI"),
+      ]),
+      schema.nodes.sceneBreak.create(),
+      schema.nodes.sceneBeat.create(null, [text("X")]),
+      schema.nodes.sceneBeat.create(),
+      paragraph(text("z")),
+    ]);
+    const beatRanges: Array<[number, number]> = [];
+    const aiSpans: SpanRow[] = [];
+    document.descendants((node, pos, parent) => {
+      if (node.type.name === "sceneBeat") {
+        beatRanges.push([pos + 1, pos + node.nodeSize - 1]);
+      }
+      if (node.isText && parent?.type.name === "sceneBeat") {
+        aiSpans.push(span("s1", pos, pos + node.nodeSize, "ai"));
+      }
+    });
+    const content = JSON.stringify(document.toJSON());
+    const counted = 3;
+    setupDb(aiSpans, [{ id: "s1", charCount: counted, content }]);
+
+    const result = await loadProjectAttributionStats(["s1"]);
+
+    expect(beatRanges).toHaveLength(3);
+    expect(sceneBeatRanges(content)).toEqual(beatRanges);
+    expect(result.s1?.ai).toBe(0);
+    expect(result.s1?.total).toBe(counted);
   });
 
   it("returns empty map for empty scene id list", async () => {

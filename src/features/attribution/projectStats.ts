@@ -12,46 +12,7 @@ export interface SceneAttributionStats extends AttributionStats {
   sceneId: string;
 }
 
-function sceneBeatRanges(content: string): [number, number][] {
-  try {
-    const root = JSON.parse(content) as {
-      type?: string;
-      content?: { type?: string; text?: string; content?: unknown[] }[];
-    };
-    const ranges: [number, number][] = [];
-    const visit = (
-      node: { type?: string; text?: string; content?: unknown[] },
-      pos: number,
-      isRoot = false,
-    ): number => {
-      if (node.type === "sceneBeat") {
-        ranges.push([pos + 1, pos + nodeSize(node) - 1]);
-      }
-      let childPos = isRoot ? pos : pos + 1;
-      for (const child of node.content ?? []) {
-        const childNode = child as {
-          type?: string;
-          text?: string;
-          content?: unknown[];
-        };
-        childPos += visit(childNode, childPos);
-      }
-      return isRoot ? childPos - pos : nodeSize(node);
-    };
-    const nodeSize = (node: { text?: string; content?: unknown[] }): number =>
-      node.text !== undefined
-        ? node.text.length
-        : (node.content ?? []).reduce(
-            (size, child) =>
-              size + nodeSize(child as { text?: string; content?: unknown[] }),
-            0,
-          ) + 2;
-    visit(root, 0, true);
-    return ranges;
-  } catch {
-    return [];
-  }
-}
+import { sceneBeatRanges } from "./sceneBeatRanges";
 
 /**
  * Load attribution stats for multiple scenes from the DB.
