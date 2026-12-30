@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AgentRunInterruptReason } from "../shared/agentRunTypes.js";
+import type { NapiBackendLike } from "../shared/ipcContract.js";
 import {
   AGENT_APPROVAL_WAIT_TIMEOUT_MS,
   createAgentApprovalExchange,
@@ -47,13 +48,35 @@ const target: AgentApprovalTarget = {
 
 type Update = Parameters<AgentRunApprovalPort["updateToolCall"]>;
 type Decision = Parameters<AgentRunApprovalPort["decideApproval"]>[0];
+type DetachedRef = Parameters<
+  NonNullable<NapiBackendLike["agentRunExpireDetachedApproval"]>
+>[0];
 type Interrupt = Pick<AgentRunState, "runId" | "version"> & {
   expectedStatus: AgentRunState["status"];
   reason: AgentRunInterruptReason;
 };
 
-async function fixture() {
+async function fixture(detached = false) {
   const native = new FakeAgentRunApprovalPort();
+  const route = detached ? "mastra" : "legacy";
+  const warn = vi.fn();
+  const duringWrite: (string | undefined)[] = [];
+  const lookup = (): string | undefined =>
+    recorder.resolveMastraMemoryRun(turn);
+  const detachedCas = ({
+    runVersion,
+    executionId,
+    toolCallId,
+    ...ids
+  }: DetachedRef) => {
+    duringWrite.push(lookup());
+    expect(ids).toEqual({ runId, interactionId, interactionVersion: 0 });
+    return {
+      ...ids,
+      expectedVersion: runVersion,
+      detached: { executionId, toolCallId },
+    };
+  };
   const gate = () => {
     let release!: () => void;
     const promise = new Promise<void>((resolve) => {
@@ -74,7 +97,27 @@ async function fixture() {
   };
   const recorder = createAgentRunRecorder({
     backend: {
-      agentRunStart: wire(() => native.createRunningRun(runId)),
+      agentRunStart: wire(() => native.createRunningRun(runId, runId, route)),
+      agentRunOpenDetachedApproval: wire(
+        (input: Parameters<typeof native.openApproval>[0]) => {
+          duringWrite.push(lookup());
+          expect(input).not.toHaveProperty("detached");
+          return native.openApproval({ ...input, detached: true });
+        },
+      ),
+      agentRunDecideDetachedApproval: wire(
+        ({ decision, ...ref }: DetachedRef & Pick<Decision, "decision">) =>
+          native.decideApproval({ ...detachedCas(ref), decision }),
+      ),
+      agentRunInvalidateDetachedApproval: wire((ref: DetachedRef) =>
+        native.invalidateApproval({
+          ...detachedCas(ref),
+          outcome: "superseded",
+        }),
+      ),
+      agentRunExpireDetachedApproval: wire((ref: DetachedRef) =>
+        native.invalidateApproval({ ...detachedCas(ref), outcome: "expired" }),
+      ),
       agentRunStartSuperseding: unexpected,
       agentRunGetStatus: wire(({ runId }: { runId: string }) => ({
         ...readRun(runId),
@@ -125,10 +168,11 @@ async function fixture() {
       agentRunInvalidateApproval: unexpected,
     },
     isEnabled: () => true,
+    logger: { warn },
     toolInputDigest: () => "digest",
     newRunId: () => runId,
   });
-  await recorder.start(turn);
+  await recorder.start({ ...turn, route, mastraMemoryTurn: detached });
   expect(
     await recorder.recordResponse({
       ...response,
@@ -144,12 +188,13 @@ async function fixture() {
   const onPending = vi.fn(pending.release);
   let expire!: () => void;
   const newId = vi.fn(() => interactionId);
+  const readTarget = vi.fn((): AgentApprovalTarget | null => target);
   const exchange = createAgentApprovalExchange({
     port: recorder,
     acquireWait: () => () => undefined,
     isPolicyAllowed: () => true,
     inputDigest: () => "digest",
-    readTarget: () => target,
+    readTarget,
     prepareCapability: () => ({
       grant: { mainOwnedProvenanceId: "grant" },
       activate: vi.fn(),
@@ -165,9 +210,26 @@ async function fixture() {
   });
 
   return {
+    native,
+    lookup,
+    warn,
+    duringWrite,
+    readTarget,
+    transactions,
+    appendResponse: () =>
+      recorder.recordResponse({
+        ...response,
+        executionId: "next-execution",
+        toolUses: [{ id: "other", name: toolName, input: modelInput }],
+      }),
+    interrupt: vi.spyOn(recorder, "interruptForApprovalTimeout"),
+    update: vi.spyOn(recorder, "updateToolCall"),
+    reject: () =>
+      exchange.resolve({ ...turn, interactionId, decision: "rejected" }),
     request: () =>
       exchange.request({
         ...response,
+        ...(detached && { detached: true as const }),
         run,
         toolName,
         modelInput,
@@ -202,6 +264,94 @@ async function fixture() {
     }),
   };
 }
+
+describe("Detached approval recording", () => {
+  it.each([
+    ["timeout", "expired"],
+    ["rejected", "resolved"],
+    ["superseded", "superseded"],
+  ] as const)(
+    "keeps the Run visible during open and %s without issuing",
+    async (kind, status) => {
+      const f = await fixture(true);
+      const request = f.request();
+      await f.pending;
+      expect(f.lookup()).toBe(runId);
+      if (kind === "timeout") f.expire();
+      else if (kind === "rejected") f.reject();
+      else {
+        f.readTarget.mockReturnValue(null);
+        f.approve();
+      }
+      expect(await request).toEqual({ kind });
+      expect(f.duringWrite).toEqual([runId, runId]);
+      expect(f.lookup()).toBe(runId);
+      expect(f.native.readRun(runId)).toEqual({
+        runId,
+        version: 2,
+        status: "running",
+      });
+      expect(f.interrupt).not.toHaveBeenCalled();
+      expect(f.state().interaction).toBe(status);
+      expect(f.approve()).not.toBe("accepted");
+      expect(f.update).not.toHaveBeenCalledWith(
+        runId,
+        call,
+        expect.objectContaining({ capabilityState: "issued" }),
+      );
+      if (kind === "timeout") expect(f.update).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("does not accept a stale expiry receipt as a closed approval", async () => {
+    const f = await fixture(true);
+    const request = f.request();
+    await f.pending;
+    vi.spyOn(f.native, "invalidateApproval").mockResolvedValueOnce(
+      f.native.readRun(runId),
+    );
+    f.expire();
+    expect(await request).toEqual({ kind: "refused", reason: "port_failed" });
+    expect(f.lookup()).toBeUndefined();
+    expect(f.state().interaction).toBe("pending");
+  });
+
+  it("preserves ordinary timeout handling when interruption fails", async () => {
+    const f = await fixture();
+    const request = f.request();
+    await f.pending;
+    f.transactions.mockRejectedValueOnce(new Error("transaction failed"));
+    f.expire();
+    expect(await request).toEqual({ kind: "timeout" });
+    expect(f.warn).not.toHaveBeenCalled();
+  });
+
+  it.each(["open", "expire", "transaction"] as const)(
+    "refuses the next Run check after %s fails",
+    async (failure) => {
+      const f = await fixture(true);
+      const error = new Error("private data");
+      if (failure === "open")
+        vi.spyOn(f.native, "openApproval").mockRejectedValueOnce(error);
+      const request = f.request();
+      if (failure !== "open") {
+        await f.pending;
+        if (failure === "expire")
+          vi.spyOn(f.native, "invalidateApproval").mockRejectedValueOnce(error);
+        else f.transactions.mockRejectedValueOnce(error);
+        f.expire();
+      }
+      expect(await request).toEqual({ kind: "refused", reason: "port_failed" });
+      // A queued append refreshes the Run status, not the failed Interaction.
+      expect(await f.appendResponse()).toBe("recorded");
+      expect(f.lookup()).toBeUndefined();
+      expect(f.warn).toHaveBeenCalled();
+      expect(JSON.stringify(f.warn.mock.calls)).not.toContain("private data");
+      expect(f.interrupt).not.toHaveBeenCalled();
+      expect(f.state().capabilityState).toBe("awaiting_approval");
+    },
+  );
+});
 
 describe("Agent approval exchange during a recorder switch", () => {
   it("opens an admitted request before interrupting the Run", async () => {

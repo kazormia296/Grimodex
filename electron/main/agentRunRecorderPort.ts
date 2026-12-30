@@ -67,15 +67,18 @@ interface RunCas {
 interface InteractionCas extends RunCas {
   readonly interactionId: string;
   readonly interactionVersion: number;
+  /** 切り出した待ちは Interaction の版に加えて台帳の行も照合する。 */
+  readonly detached?: AgentRunToolCallKey;
 }
 
 /** Gate A の A2 が呼ぶ main 専用の操作（DR-A3-15、DR-A3-17）。owner は Native が保持する。 */
 export interface AgentRunApprovalPort {
-  /** running → waiting_approval。新しい Interaction の version は 0。 */
+  /** 通常は waiting_approval へ遷移。切り出しは開閉とも running のまま版だけ進める。 */
   openApproval(
     input: RunCas & {
       readonly interactionId: string;
-      /** (executionId, toolCallId) は台帳にある最後の toolCallId の行であること。 */
+      /** 切り出しでは同じ toolCallId のうち最後の承認待ちの行を使う。 */
+      readonly detached?: true;
       readonly executionId: string;
       readonly toolCallId: string;
       readonly toolName: string;
@@ -90,7 +93,7 @@ export interface AgentRunApprovalPort {
   decideApproval(
     input: InteractionCas & { readonly decision: ApprovalResolution },
   ): Promise<AgentRunState>;
-  /** 確かめ直しに通らないとき。Native の引数は runVersion と invalidation。 */
+  /** 切り出しの expired は専用の期限切れ操作で、承認だけを閉じる。 */
   invalidateApproval(
     input: InteractionCas & { readonly outcome: "superseded" | "expired" },
   ): Promise<AgentRunState>;
@@ -131,6 +134,8 @@ export type AgentRunResolution =
       readonly chatSessionId?: string;
       /** 解決した回と workspace が引き続き台帳更新を受け付けるか。 */
       isCurrent(): boolean;
+      /** 期限切れの書込みに入る前に失敗した場合も、この回を要確認にする。 */
+      recordDetachedApprovalFailure?(): void;
       /**
        * 今の version を op に渡し、返った version を持つ。Run ごとに直列。
        * op は Native の呼出し 1 回にし、中で承認を待たない。再入しない。
