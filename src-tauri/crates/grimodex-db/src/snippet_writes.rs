@@ -539,6 +539,18 @@ pub fn create(db: &Database, payload: SnippetCreatePayload) -> anyhow::Result<Va
     })
 }
 
+pub(crate) fn restore_scene_in_tx(
+    conn: &rusqlite::Connection,
+    project: &str,
+    snippet: &str,
+    scene: &str,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE snippets SET scene_id=?1 WHERE id=?2 AND project_id=?3 AND scene_id IS NULL",
+        [scene, snippet, project],
+    )
+}
+
 pub fn update(db: &Database, payload: SnippetUpdatePayload) -> anyhow::Result<Value> {
     validate_identity(&payload)?;
     anyhow::ensure!(

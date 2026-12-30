@@ -3662,6 +3662,38 @@ fn tree_node_scope_placement_changed(before: &Value, after: &Value) -> bool {
         .any(|field| before.get(field) != after.get(field))
 }
 
+pub(crate) fn restore_scene_reference_in_tx(
+    conn: &rusqlite::Connection,
+    project: &str,
+    scene: &str,
+    entry: &str,
+    pov: bool,
+    events: &mut Vec<NarrativeChangeEventInput>,
+) -> anyhow::Result<usize> {
+    let sql = if pov {
+        "UPDATE tree_nodes SET pov_character_id=?1 WHERE id=?2 AND project_id=?3 AND node_type='scene' AND pov_character_id IS NULL"
+    } else {
+        "UPDATE tree_nodes SET location_id=?1 WHERE id=?2 AND project_id=?3 AND node_type='scene' AND location_id IS NULL"
+    };
+    let changed = conn.execute(sql, [entry, scene, project])?;
+    if pov && changed == 1 {
+        let now = chrono::Utc::now().to_rfc3339();
+        crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
+            conn,
+            project,
+            scene,
+            &now,
+            crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
+        )?;
+        events.push(
+            crate::narrative_extraction::refresh_scene_scope_source_token_in_tx(
+                conn, project, scene, &now,
+            )?,
+        );
+    }
+    Ok(changed)
+}
+
 /// True when a Scene's value for any field that decides its Scope differs
 /// between two snapshots: where it sits in the Reading order (`parentId`,
 /// `sortOrder`, `storyTimeOrder`), whether it is archived (`archivedAt`) and its

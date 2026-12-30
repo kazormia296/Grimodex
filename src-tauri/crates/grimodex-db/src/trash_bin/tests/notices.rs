@@ -101,7 +101,7 @@ fn 題も本文も空の場面はピンだけでもゴミ箱の記録対象に�
 }
 
 #[test]
-fn 空の場面の記録件数には控えない紐づけのうちラベルとピンだけを足す() -> anyhow::Result<()> {
+fn 空の場面の記録件数にラベルとピンとスニペットを含める() -> anyhow::Result<()> {
     let db = test_db();
     run(&db, SCENE)?;
     run(
@@ -113,7 +113,7 @@ fn 空の場面の記録件数には控えない紐づけのうちラベルと�
     let capture = || db.with_conn(|c| super::super::links::capture(c, PROJECT, "scene", "s", "j"));
     assert_eq!(capture()?["count"], 1);
     run(&db, SCENE_LINKS)?;
-    assert_eq!(capture()?["count"], 3);
+    assert_eq!(capture()?["count"], 4);
     Ok(())
 }
 
@@ -131,7 +131,7 @@ fn 場面の控えない紐づけは種類と実数で知らせる() -> anyhow::
     )?;
     assert_eq!(
         not_saved(&result),
-        rows(&[("chatSession", 1), ("snippetScene", 1), ("versions", 1)])
+        rows(&[("chatSession", 1), ("versions", 1)])
     );
     assert!(!result.skipped_links.iter().any(|row| row.kind == "scenePin"));
     assert!(result.broken_links.is_empty(), "{:?}", result.broken_links);
@@ -172,7 +172,7 @@ fn 件数を持たない控えは紐づけを保存していないと知らせ�
 }
 
 #[test]
-fn 項目の控えない参照は実数で知らせる() -> anyhow::Result<()> {
+fn 項目の参照は空の欄に復元し件数に含めない() -> anyhow::Result<()> {
     let db = test_db();
     run(&db, SCENE)?;
     run(
@@ -180,7 +180,8 @@ fn 項目の控えない参照は実数で知らせる() -> anyhow::Result<()> {
         "UPDATE tree_nodes SET pov_character_id='a', location_id='a' WHERE id='s';
          UPDATE codex_entries SET parent_id='a' WHERE id='b';
          INSERT INTO events(id,project_id,title,ordinal,primary_codex_id) VALUES
-           ('e1','default-project','1','a0','a'),('e2','default-project','2','a1','a');",
+           ('e1','default-project','1','a0','a'),('e2','default-project','2','a1','a');
+         UPDATE events SET location_codex_id='a' WHERE id='e1';",
     )?;
     let result = deleted_and_restored(
         &db,
@@ -189,15 +190,25 @@ fn 項目の控えない参照は実数で知らせる() -> anyhow::Result<()> {
         "DELETE FROM codex_entries WHERE id='a'",
         false,
     )?;
-    assert_eq!(
-        not_saved(&result),
-        rows(&[
-            ("childEntry", 1),
-            ("eventPrimary", 2),
-            ("location", 1),
-            ("povCharacter", 1)
-        ])
+    assert!(
+        result.skipped_links.is_empty(),
+        "{:?}",
+        result.skipped_links
     );
+    for (sql, expected) in [
+        (
+            "SELECT count(*) FROM tree_nodes WHERE pov_character_id=?1 AND location_id=?1",
+            1,
+        ),
+        ("SELECT count(*) FROM codex_entries WHERE parent_id=?1", 1),
+        ("SELECT count(*) FROM events WHERE primary_codex_id=?1", 2),
+        ("SELECT count(*) FROM events WHERE location_codex_id=?1", 1),
+    ] {
+        assert_eq!(
+            db.execute(sql, &[json!(result.new_id)], "get")?[0]["count(*)"],
+            expected
+        );
+    }
     Ok(())
 }
 
