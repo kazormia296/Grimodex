@@ -2337,6 +2337,32 @@ mod tests {
     }
 
     #[test]
+    fn clear_date_rejects_history_replay_and_restore_routes() -> anyhow::Result<()> {
+        let db = test_db();
+        let (project, _, _, id, _) = setup(&db);
+        let payload = clear_payload(&project, &id);
+        let replay: RendererCanonicalWriteContext = serde_json::from_value(json!({
+            "requestId": payload.request_id, "eventUid": "replay", "origin": "undo",
+            "authorityRoute": "history-replay", "caller": "undo-redo-command",
+            "controls": history_replay_controls()
+        }))?;
+        let restore: RendererCanonicalWriteContext = serde_json::from_value(json!({
+            "requestId": payload.request_id, "eventUid": "restore", "origin": "import",
+            "authorityRoute": "restore-or-migration", "caller": "restore-session",
+            "controls": ["import-policy", "source-package-evidence", "typed-writer", "occ", "change-event", "change-feed"]
+        }))?;
+        for context in [replay, restore] {
+            let result = agent_chronicle_bulk_mutate_with_authority_impl(
+                &db,
+                payload.clone(),
+                Some(context),
+            );
+            assert!(result.is_err(), "消去は履歴の再生・復元の経路では拒むこと");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn clear_date_makes_temporal_fields_human_owned() -> anyhow::Result<()> {
         let db = test_db();
         let (project, _, normal, _, _) = setup(&db);
