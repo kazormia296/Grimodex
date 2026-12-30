@@ -1918,7 +1918,7 @@ fn validate_chronicle_codex_links(
                 })?;
             let codex_id = require(entry, "codexId", path)?
                 .as_str()
-                .filter(|id| is_contract_non_empty(id))
+                .filter(|id| is_contract_non_empty(id) && id.len() <= 128 && id.trim() == *id)
                 .ok_or_else(|| {
                     validation_error(
                         "invalid-proposal-payload",
@@ -1993,6 +1993,23 @@ fn validate_chronicle_codex_links(
                     validation_error("invalid-proposal-payload", format!("{path}.date.{field}"))
                 })?;
             values.push(number);
+        }
+        // 作中暦の番号は、日付の欄で JS の安全な整数に収まり、版の番号は 0 以上。
+        const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+        if values[3]
+            .as_i64()
+            .is_none_or(|day_number| day_number.abs() > MAX_SAFE_INTEGER)
+        {
+            return Err(validation_error(
+                "invalid-proposal-payload",
+                format!("{path}.date.dayNumber"),
+            ));
+        }
+        if values[4].as_u64().is_none() {
+            return Err(validation_error(
+                "invalid-proposal-payload",
+                format!("{path}.date.calendarVersion"),
+            ));
         }
         let year = values[0].as_u64().or_else(|| {
             values[0]

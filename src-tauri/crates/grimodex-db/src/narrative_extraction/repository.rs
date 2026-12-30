@@ -5690,6 +5690,11 @@ fn insert_proposal_seed(
     let revision_id = Uuid::new_v4().to_string();
     let created_at = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
     super::d4_save_check::check_seed_identity(conn, run_id, seed)?;
+    // 結びは照合だけが作る。V2 の分岐の外でも、外からの codexLinks は鍵の有無で拒む。
+    anyhow::ensure!(
+        !(seed.kind == CHRONICLE_EVENT_PROPOSAL_KIND && seed.payload_json.get("codexLinks").is_some()),
+        "NEX_PROPOSAL_CODEX_LINKS_NOT_ACCEPTED: codexLinks are written only by the app's matching"
+    );
     let mut validated_envelope = validate_reconciliation_envelope(
         conn,
         project_id,
@@ -6199,6 +6204,12 @@ pub(super) fn append_revision_on_conn_with_catalog_tokens(
         &proposal_kind,
         &payload.payload_json,
     )?;
+    // 結びは照合だけが作る。版の追加から外の codexLinks を入れさせない。
+    anyhow::ensure!(
+        !(proposal_kind == CHRONICLE_EVENT_PROPOSAL_KIND
+            && payload.payload_json.get("codexLinks").is_some()),
+        "NEX_PROPOSAL_CODEX_LINKS_NOT_ACCEPTED: codexLinks are written only by the app's matching"
+    );
     if set_kind == CHRONICLE_PROPOSAL_SET_KIND {
         // The Event lookups read the stored JSON through SQLite, so compare what they
         // read: the JSON type and the `json_extract` value, which keeps object key
@@ -7825,6 +7836,22 @@ mod unit_tests {
             Ok(())
         })?;
         Ok(db)
+    }
+
+    #[test]
+    fn chronicle_append_rejects_codex_links_from_outside_matching() {
+        let stored = json!({"eventId": "event-1"});
+        let db = phase_revision_fixture(CHRONICLE_EVENT_PROPOSAL_KIND, &stored).expect("fixture");
+        let with_links = json!({
+            "eventId": "event-1",
+            "codexLinks": {"participants": [{"surface": "太郎", "codexId": "codex:taro"}]},
+        });
+        let err = append_revision(&db, phase_append_payload(with_links)).expect_err("rejected");
+        assert!(
+            err.to_string().contains("NEX_PROPOSAL_CODEX_LINKS_NOT_ACCEPTED"),
+            "{err}"
+        );
+        assert_eq!(phase_revision_state(&db).expect("state").0, 1);
     }
 
     fn phase_append_payload(payload_json: Value) -> AppendRevisionPayload {
@@ -10573,6 +10600,44 @@ mod unit_tests {
     }
 
     #[test]
+    #[test]
+    fn plan_finish_rejects_codex_links_and_leaves_no_proposal_set() {
+        let db = test_db();
+        let run_id = "codex-links-finish-fixture";
+        create_current_chronicle_run(&db, run_id);
+        let (task_id, attempt_id) = claim_current_plan(&db, run_id);
+        let mut proposal = valid_chronicle_proposal("event:codex-links", "Codex links");
+        proposal["codexLinks"] = json!({
+            "participants": [{"surface": "太郎", "codexId": "codex:taro"}],
+        });
+        let err = finish_task(
+            &db,
+            current_plan_finish_payload(
+                run_id,
+                &task_id,
+                &attempt_id,
+                vec![proposal.clone()],
+                Some(vec![proposal]),
+            ),
+        )
+        .expect_err("plan finish must reject codexLinks from outside the matching");
+        assert!(
+            err.to_string().contains("NEX_PROPOSAL_CODEX_LINKS_NOT_ACCEPTED")
+                || err.to_string().contains("codexLinks"),
+            "{err}"
+        );
+        let rows: i64 = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM narrative_proposal_sets WHERE run_id = ?1",
+                    params![run_id],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("count");
+        assert_eq!(rows, 0, "a rejected finish must not leave a ProposalSet row");
+    }
+
     fn chronicle_lists_plan_finish_counts_only_its_run_proposal_set() {
         let db = test_db();
         let d4_run_id = "d4-count-fixture";

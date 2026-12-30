@@ -964,3 +964,40 @@ fn input_validation_rejects_codex_links_while_stored_read_accepts_them() {
     plain.as_object_mut().expect("object").remove("codexLinks");
     assert!(validate_chronicle_scene_event_proposal_payload_for_input(&plain).is_ok());
 }
+
+#[test]
+fn codex_links_reject_out_of_range_numbers_and_padded_ids() {
+    let date = |day_number: serde_json::Value, calendar_version: serde_json::Value| {
+        proposal_with_codex_links(json!({
+            "date": {
+                "surface": "1200年3月5日",
+                "year": 1200,
+                "month": 3,
+                "day": 5,
+                "dayNumber": day_number,
+                "calendarVersion": calendar_version,
+            },
+        }))
+    };
+    assert!(validate_chronicle_scene_event_proposal_payload(&date(json!(1), json!(0))).is_ok());
+    assert!(validate_chronicle_scene_event_proposal_payload(&date(json!(1), json!(-1))).is_err());
+    assert!(validate_chronicle_scene_event_proposal_payload(&date(
+        json!(9007199254740992_i64),
+        json!(0)
+    ))
+    .is_err());
+    assert!(validate_chronicle_scene_event_proposal_payload(&date(
+        json!(-9007199254740992_i64),
+        json!(0)
+    ))
+    .is_err());
+
+    let padded = proposal_with_codex_links(json!({
+        "participants": [{"surface": "太郎", "codexId": " codex:taro"}],
+    }));
+    assert!(validate_chronicle_scene_event_proposal_payload(&padded).is_err());
+    let long = proposal_with_codex_links(json!({
+        "participants": [{"surface": "太郎", "codexId": "x".repeat(129)}],
+    }));
+    assert!(validate_chronicle_scene_event_proposal_payload(&long).is_err());
+}
