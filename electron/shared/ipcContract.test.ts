@@ -2827,6 +2827,17 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
         ).ok;
       };
       expect(await check(response)).toBe(true);
+      const withLink = (link: unknown) => ({
+        ...response,
+        events: [{ ...response.events[0], linkedSceneLinks: [link] }],
+      });
+      for (const kind of ["draw", "touch", "unclassified"]) {
+        expect(await check(withLink({ sceneId: "s", kind }))).toBe(true);
+      }
+      expect(await check(withLink({ sceneId: "s", kind: "other" }))).toBe(
+        false,
+      );
+      expect(await check(withLink({ sceneId: 1, kind: "draw" }))).toBe(false);
       expect(
         await check({
           ...response,
