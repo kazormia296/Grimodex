@@ -4,8 +4,14 @@ import type { Editor } from "@tiptap/core";
 import { toast } from "sonner";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
-import { isAutoAcceptEnabled } from "@/features/agent-writes/autoAcceptGate";
-import { loadLatestProposedProse } from "@/features/agent-writes/prose";
+import {
+  isAutoAcceptEnabled,
+  setAutoApplyUnapplied,
+} from "@/features/agent-writes/autoAcceptGate";
+import {
+  loadLatestProposedProse,
+  loadProposedProseById,
+} from "@/features/agent-writes/prose";
 import { markProseDeferred } from "@/features/agent-writes/proseDeferral";
 import {
   useProseStagingStore as staging,
@@ -31,6 +37,7 @@ import { useAgentProseStaging } from "./useAgentProseStaging";
 vi.mock("@/features/agent-writes/prose", async (original) => ({
   ...(await original<typeof import("@/features/agent-writes/prose")>()),
   loadLatestProposedProse: vi.fn(),
+  loadProposedProseById: vi.fn(),
 }));
 vi.mock("@/features/agent-writes/proseDeferral", () => ({
   markProseDeferred: vi.fn(async () => {}),
@@ -79,11 +86,21 @@ beforeEach(async () => {
   proposal = {
     sceneId: `scene-${serial}`,
     stagingId: `proposal-${serial}`,
-    mode: "insert",
+    // 挿入・追記は保存後すぐ再表示される。開き直しまで残る置換で通知を調べる。
+    mode: "replace",
+    replaceFrom: 1,
+    replaceTo: 3,
     text: "提案",
   };
   load.mockImplementation(async (id) =>
     id === proposal.sceneId ? proposal : null,
+  );
+  vi.mocked(loadProposedProseById).mockImplementation(async (id, scope) =>
+    id === proposal.stagingId &&
+    scope.sceneId === proposal.sceneId &&
+    scope.projectId === "project"
+      ? proposal
+      : null,
   );
   vi.mocked(isAutoAcceptEnabled).mockResolvedValue(false);
 });
@@ -91,6 +108,7 @@ beforeEach(async () => {
 afterEach(() => {
   cleanup();
   state().reproposalHold?.release("left-scene");
+  setAutoApplyUnapplied(proposal.stagingId, false);
   staging.setState(staging.getInitialState(), true);
   useInlineAiStore.getState().reset();
   useEditorSessionStore.getState().resetForProject();
@@ -108,9 +126,9 @@ afterEach(() => {
 function start(enqueue = true) {
   const saving = gate();
   save.mockReturnValue(saving.promise);
-  load.mockResolvedValueOnce(null);
   dirty(true);
   if (enqueue) state().enqueue(proposal);
+  else load.mockResolvedValueOnce(null); // pending があると初読は行わない。
   const doc = { content: { size: 10 }, eq: (other: unknown) => other === doc };
   const editor = {
     state: { doc },
@@ -166,12 +184,10 @@ function advanceToDeadline() {
   });
 }
 
-function expire() {
+function expire(message = i18next.t("inlineAi.proposalSaveNotConfirmed")) {
   advanceToDeadline();
   expect(state().pending).toBeNull();
-  expect(toast.error).toHaveBeenCalledWith(
-    i18next.t("inlineAi.proposalSaveNotConfirmed"),
-  );
+  expect(toast.error).toHaveBeenLastCalledWith(message);
 }
 
 async function settle() {
@@ -333,7 +349,8 @@ it("同じ提案を受け直したら知らせず、既存の表示に任せる"
 it("受け直した後にもう一度期限が切れても、確認の知らせは一度だけ", async () => {
   await expired();
   act(() => state().enqueue({ ...proposal }));
-  expire();
+  expire(i18next.t("inlineAi.proposalSavePaused"));
+  expect(state().gate[proposal.sceneId].paused).toBe(true);
   await confirm();
   expect(toast.error).toHaveBeenCalledTimes(2);
   expectConfirmed();
@@ -387,7 +404,8 @@ it.each([
   await confirm();
   expect(
     load.mock.calls.filter(([scene]) => scene === proposal.sceneId),
-  ).toHaveLength(1);
+  ).toHaveLength(0);
+  expect(loadProposedProseById).not.toHaveBeenCalled();
   expect(toast.info).not.toHaveBeenCalled();
   for (const spy of [dirtySpy, autoSpy, leaseSpy]) {
     expect(spy).toHaveBeenCalledTimes(loaded ? 1 : 0);
@@ -401,6 +419,10 @@ it("場面を切り替えて戻すと提案を読み直して表示する", asyn
   await confirm();
   switchScene(proposal.sceneId);
   await settle();
+  expect(loadProposedProseById).toHaveBeenCalledExactlyOnceWith(
+    proposal.stagingId,
+    { projectId: "project", sceneId: proposal.sceneId },
+  );
   expect(showProvidedText).toHaveBeenCalledExactlyOnceWith(
     proposal.text,
     expect.objectContaining({ stagingId: proposal.stagingId }),
@@ -493,7 +515,6 @@ it.each(["保存の成功", "保存の reject", "unmount", "知らせた後"])(
 );
 
 it("置換の提案で editor が無い時は、どちらの文も出さない", async () => {
-  proposal = { ...proposal, mode: "replace", replaceFrom: 1, replaceTo: 3 };
   const { rerender } = await expired();
   rerender({ scene: proposal.sceneId, current: null });
   load.mockClear();

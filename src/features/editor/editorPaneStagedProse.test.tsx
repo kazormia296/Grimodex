@@ -4158,25 +4158,41 @@ describe("本文提案の保存待ちの後", () => {
       });
       expect(editor.state.doc.content.size).toBeLessThan(replaceTo);
     }
+    await deadline(i18next.t("inlineAi.proposalSaveNotConfirmed"));
+  }
+
+  async function deadline(message: string) {
     await advance(10_000);
     await vi.dynamicImportSettled();
     expect(useProseStagingStore.getState().pending).toBeNull();
-    expect(
-      harness.toasts.filter(
-        (message) => message === i18next.t("inlineAi.proposalSaveNotConfirmed"),
-      ),
-    ).toHaveLength(1);
+    expect(harness.toasts.filter((text) => text === message)).toHaveLength(1);
     expect(diff()).toBeNull();
     expect(saves).toHaveLength(0);
   }
 
-  async function confirmSave(text = edited) {
+  async function waitForReopen(shorten = false) {
+    await expire(shorten);
+    if (mode === "replace") return;
+    // 挿入・追記は一度の期限切れでは再表示される。同じ提案を受け直し、連続失敗で止める。
+    const state = useProseStagingStore.getState;
+    const head = state().peekHead(SCENE)!;
+    expect(head.stagingId).toBe(STAGING);
+    act(() => state().enqueue({ ...head }));
+    expect(state().pending?.stagingId).toBe(STAGING);
+    await deadline(i18next.t("inlineAi.proposalSavePaused"));
+    expect(state().gate[SCENE].paused).toBe(true);
+  }
+
+  async function confirmSave(
+    text = edited,
+    expectedDiff: string | null = null,
+  ) {
     await act(async () => acceptGate.release());
     await advance(100);
     expect(saves.at(-1)?.result).toBe("saved");
     expect(body.content).toContain(text);
     expect(dirty()).toBe(false);
-    expect(diff()).toBeNull();
+    expect(diff()).toBe(expectedDiff);
   }
 
   async function reopen(text = edited, visible = true) {
@@ -4187,11 +4203,22 @@ describe("本文提案の保存待ちの後", () => {
     expect(staging).toBe("proposed");
   }
 
+  it.each(["insert", "append"] as const)(
+    "初回の期限後に保存を確認できたら、開き直さずに同じ提案を表示する（%s）",
+    async (proposalMode) => {
+      mode = proposalMode;
+      await expire();
+      await confirmSave(edited, PROPOSAL);
+      expect(useInlineAiStore.getState().stagingId).toBe(STAGING);
+      expect(bodyHasProposal()).toBe(false);
+    },
+  );
+
   it.each(["insert", "replace", "append"] as const)(
     "保存の確認を待ち終えた後も、保存済みの場面を開き直すと同じ提案を表示する（%s）",
     async (proposalMode) => {
       mode = proposalMode;
-      await expire();
+      await waitForReopen();
       await confirmSave();
       await reopen();
       expect(diff()).toBe(PROPOSAL);
@@ -4216,7 +4243,7 @@ describe("本文提案の保存待ちの後", () => {
   });
 
   it("開いている場面を選び直しても、残った提案は表示しない", async () => {
-    await expire();
+    await waitForReopen();
     await confirmSave();
     const reads = proposalReads;
     await act(async () => useTabStore.getState().setActiveTab(SCENE));
@@ -4247,7 +4274,7 @@ describe("本文提案の保存待ちの後", () => {
   }
 
   async function failSave(shorten = false) {
-    await expire(shorten);
+    await waitForReopen(shorten);
     if (shorten) {
       await act(async () => acceptGate.release());
       expect(body.content).toContain(edited);
@@ -4266,7 +4293,7 @@ describe("本文提案の保存待ちの後", () => {
     "保存を確認できたら一度だけ知らせ、開き直すと提案を表示する（%s）",
     async (proposalMode) => {
       mode = proposalMode;
-      await expire();
+      await waitForReopen();
       expect(notices()).toEqual([]);
       await confirmSave();
       expect(notices()).toEqual([confirmed]);
