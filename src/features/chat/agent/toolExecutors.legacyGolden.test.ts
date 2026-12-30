@@ -746,19 +746,6 @@ describe("store の読取り位置の固定（legacy は await の後で読む�
     legacyReadInvokeBridge.reset();
   });
 
-  it("年表の基準を省略したときは、表示中の場面でなく回の場面を使う", async () => {
-    await setLegacyReadWorld(MAIN_S1);
-    const tool = "get_scene_timeline_neighbors";
-    const origin = await executeTool(tool, "c", { sceneId: "n-s3" });
-    const displayed = await executeTool(tool, "c", { sceneId: "n-s1" });
-    expect(origin.error).toBeUndefined();
-    expect(origin.content).not.toEqual(displayed.content);
-    const result = await executeTool(tool, "c", {}, undefined, {
-      currentSceneId: "n-s3",
-    });
-    expect(result).toEqual(origin);
-  });
-
   /** 最初の特定の command が呼ばれた瞬間に場面を書き換える hook。 */
   function switchSceneOn(cmd: string, sceneId: string): void {
     let done = false;

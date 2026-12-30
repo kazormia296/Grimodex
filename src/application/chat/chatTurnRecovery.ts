@@ -169,6 +169,8 @@ export function createTurnRecovery(input: {
   isAborted: () => boolean;
   transportStarted: () => boolean;
   isAgentPath: boolean;
+  mastraTurn?: boolean;
+  viewSwitchedSinceStart?: () => boolean;
   transport: string | null;
   getSessionId: () => string | null;
   chatScope: ChatState["chatScope"];
@@ -914,8 +916,13 @@ export function createTurnRecovery(input: {
       const currentSession = get().sessions.find(
         (session) => session.id === turn.sessionId,
       );
+      // Mastra の回が裏で完了した時は、題名を付けない（master と同じ。AI への送信を増やさない）。
+      const mastraInBackground =
+        (!!turn.mastraWord || input.mastraTurn === true) &&
+        (input.viewSwitchedSinceStart?.() ?? false);
       if (
         turn.generateTitle === false ||
+        mastraInBackground ||
         !firstAgentResponse ||
         currentSession?.titleManual !== 0 ||
         hasManualSessionTitleInStore(turn.sessionId)

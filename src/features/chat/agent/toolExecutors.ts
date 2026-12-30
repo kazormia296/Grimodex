@@ -865,15 +865,9 @@ function coreReadExecutor(name: CoreReadToolName): Executor {
     const run = (
       sceneId === undefined ? CORE_READ_EXECUTORS : coreReadsForScene(sceneId)
     )[name];
-    const target =
-      name === "get_scene_timeline_neighbors" &&
-      params["sceneId"] === undefined &&
-      sceneId
-        ? { ...params, sceneId }
-        : params;
     try {
       // 版を返さない tool の executor は、2 つ目の引数を受けない。
-      return await run(target, context?.includeSourceBasis);
+      return await run(params, context?.includeSourceBasis);
     } catch (e) {
       if (e instanceof CoreProjectRequiredError) {
         return {

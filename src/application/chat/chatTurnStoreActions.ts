@@ -623,6 +623,18 @@ export function createChatTurnStoreActions(
         },
       };
       const mastraAttempted = Boolean(mastraTurnAttempt);
+      // 回を始めた時の表示の一覧。切替が起きたかは、この一覧が別の会話のものに替わったかで見る。
+      const messagesAtTurnStart = ports.get().messages;
+      const viewSwitchedSinceStart = () => {
+        const now = ports.get().messages;
+        return (
+          now !== messagesAtTurnStart &&
+          now.some(
+            (message) =>
+              !!message.sessionId && message.sessionId !== sessionIdForPersist,
+          )
+        );
+      };
       if (options?._mastraOnly && !mastraAttempted && unsafeFallback)
         return failBeforeTransport(new Error(fallbackRefusalText));
       mastraTurnAdmitted = mastraAttempted;
@@ -645,6 +657,8 @@ export function createChatTurnStoreActions(
         authorStop,
         runtime: turnRuntime,
         turnId: sendTurnId,
+        mastraTurn: mastraAttempted,
+        viewSwitchedSinceStart,
         workspaceIdentity: turnWorkspaceIdentity,
         projectId: turnProjectId,
         userMessage: userMsg,
@@ -1798,6 +1812,8 @@ export function createChatTurnStoreActions(
                   turnProjectId,
                   sendTurnId,
                   titleEligibleAtTurnStart,
+                  mastraTurn: mastraAttempted,
+                  viewSwitchedSinceStart,
                   isFirstResponse,
                   lastMsg,
                   content,

@@ -94,6 +94,8 @@ interface NormalTurnFinalizeInput {
   turnProjectId: string;
   sendTurnId: string;
   titleEligibleAtTurnStart: boolean;
+  mastraTurn: boolean;
+  viewSwitchedSinceStart: () => boolean;
   isFirstResponse: boolean;
   lastMsg: ChatMessage;
   content: string;
@@ -122,6 +124,8 @@ export function createNormalTurnFinalize(
     turnProjectId,
     sendTurnId,
     titleEligibleAtTurnStart,
+    mastraTurn,
+    viewSwitchedSinceStart,
     isFirstResponse,
     lastMsg,
     content,
@@ -178,9 +182,12 @@ export function createNormalTurnFinalize(
     const titleEligible = currentSession
       ? currentSession.titleManual === 0
       : titleEligibleAtTurnStart;
+    // Mastra の回が裏で完了した時は、題名を付けない（master と同じ。AI への送信を増やさない）。
+    const mastraInBackground = mastraTurn && viewSwitchedSinceStart();
     if (
       isFirstResponse &&
       titleEligible &&
+      !mastraInBackground &&
       lastMsg?.role === "assistant" &&
       lastMsg.content
     ) {
