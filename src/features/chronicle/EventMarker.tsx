@@ -25,6 +25,7 @@ export interface MarkerEvent {
 
 export interface EventMarkerProps {
   event: MarkerEvent;
+  undated?: boolean;
   /** DOM/layout identity. Participant copies keep their synthetic marker id. */
   markerInstanceId?: string;
   /** Exact rendered lane identity (Codex id / unassigned group key). */
@@ -94,6 +95,7 @@ const RESIZE_GRIP: CSSProperties = {
  */
 function EventMarkerBase({
   event,
+  undated = false,
   markerInstanceId = event.id,
   laneKey,
   homeInstance = true,
@@ -287,6 +289,7 @@ function EventMarkerBase({
     );
   }
   if (conflict) ariaParts.push(t("chronicle.hasIssue", "整合警告あり"));
+  if (undated) ariaParts.push(t("chronicle.none", "なし"));
 
   // 種別は先頭グリフ（凡例と同じ三角/菱形/丸）で示すため、文字タグは廃止。
   // 確度チップ（確定は無印・おおよそ/不明のみ明示）。線種だけでは判別しづらい問題への対策。
@@ -330,6 +333,14 @@ function EventMarkerBase({
           }}
         >
           {event.title || t("chronicle.untitled", "無題のイベント")}
+        </span>
+      )}
+      {undated && (
+        <span
+          data-testid="undated-marker-label"
+          style={{ flex: "none", fontSize: 10, lineHeight: 1 }}
+        >
+          {t("chronicle.none", "なし")}
         </span>
       )}
       {precisionTag && (

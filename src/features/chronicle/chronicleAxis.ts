@@ -13,6 +13,7 @@ export interface AxisEventInput {
   ordinal: string;
   startTime: number | null;
   endTime: number | null;
+  createdAt?: string;
   /** 時刻(0..1439)。日番号へ分数日として畳み込み、時刻を横軸に反映する。 */
   startMinute?: number | null;
   endMinute?: number | null;
@@ -85,7 +86,6 @@ export function effectiveDays(events: AxisEventInput[]): EffectiveDaysResult {
     undatedEvents.forEach((event, index) => {
       const proxyDay = datedDataEnd + index + 1;
       byId.set(event.id, { startDay: proxyDay, endDay: null });
-      dataEnd = proxyDay;
     });
 
     return { byId, hasCalendarAxis: true, dataStart, dataEnd };
@@ -102,6 +102,18 @@ export function effectiveDays(events: AxisEventInput[]): EffectiveDaysResult {
     dataStart: 0,
     dataEnd: Math.max(sorted.length - 1, 0),
   };
+}
+
+export function undatedEventIds(events: readonly AxisEventInput[]): string[] {
+  return events
+    .filter((event) => event.startTime == null)
+    .sort((a, b) => {
+      if (a.createdAt && b.createdAt && a.createdAt !== b.createdAt) {
+        return a.createdAt < b.createdAt ? -1 : 1;
+      }
+      return compareByOrdinalAndId(a, b);
+    })
+    .map((event) => event.id);
 }
 
 function compareByOrdinalAndId(

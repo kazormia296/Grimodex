@@ -151,6 +151,7 @@ export interface ChronicleViewportProps {
   trackElRef?: React.MutableRefObject<HTMLDivElement | null>;
   layout: ChronicleLayout;
   eventsById: Map<string, MarkerEvent>;
+  undatedEventIds?: Set<string>;
   /** プライマリ選択（アンカー＝因果エッジ作成ハンドルを出す対象）。 */
   selectedEventId: string | null;
   /** 複数選択集合（リング強調の対象。未指定時は selectedEventId のみ）。 */
@@ -249,6 +250,7 @@ export function ChronicleViewport({
   trackElRef: externalTrackElRef,
   layout,
   eventsById,
+  undatedEventIds,
   selectedEventId,
   selectedIds,
   activeLaneKey,
@@ -754,15 +756,17 @@ export function ChronicleViewport({
         }, WHEEL_VIEW_COMMIT_MS);
       };
       el.addEventListener("wheel", onWheel, { passive: false });
+      const dateAxisWidth = () =>
+        Math.max(1, el.clientWidth - (undatedEventIds?.size ? 250 : 0));
       const ro =
         typeof ResizeObserver !== "undefined"
           ? new ResizeObserver(() => {
-              const w = el.clientWidth;
+              const w = dateAxisWidth();
               if (w > 0) onMeasureRef.current(w);
             })
           : null;
       ro?.observe(el);
-      if (el.clientWidth > 0) onMeasureRef.current(el.clientWidth);
+      if (el.clientWidth > 0) onMeasureRef.current(dateAxisWidth());
       cleanupRef.current = () => {
         el.removeEventListener("wheel", onWheel);
         ro?.disconnect();
@@ -772,7 +776,13 @@ export function ChronicleViewport({
         }
       };
     },
-    [commitPreviewView, externalTrackElRef, isInteractive, previewView],
+    [
+      commitPreviewView,
+      externalTrackElRef,
+      isInteractive,
+      previewView,
+      undatedEventIds,
+    ],
   );
   useEffect(
     () => () => {
@@ -1456,38 +1466,61 @@ export function ChronicleViewport({
   // はドロップ後にしか更新されないため）。動いた端点の center を追従オフセット(dx,dy)で
   // ずらして bezier を再計算し、無関係なエッジは元のまま流用する（毎フレーム軽量）。
   const liveEdges = useMemo(() => {
-    if (!dragPreview || !relations || relations.length === 0) return edges;
-    const moved = new Set(dragPreview.ids);
+    if (!relations?.length) return edges;
+    const moved = new Set(dragPreview?.ids ?? []);
+    const undated = undatedEventIds ?? new Set<string>();
     const affected = relations.filter(
-      (r) => moved.has(r.causeId) || moved.has(r.effectId),
+      (relation) =>
+        moved.has(relation.causeId) ||
+        moved.has(relation.effectId) ||
+        undated.has(relation.causeId) ||
+        undated.has(relation.effectId),
     );
     if (affected.length === 0) return edges;
-    const shifted = new Map(pack.centers);
+    const centers = new Map(pack.centers);
+    for (const id of undated) {
+      const center = centers.get(id);
+      if (!center) continue;
+      const columnX = scroll.trackW + 125 - layout.worldOffsetX;
+      centers.set(id, { ...center, cx: columnX, outX: columnX });
+    }
     for (const id of moved) {
-      const c = pack.centers.get(id);
-      if (c)
-        shifted.set(id, {
-          cx: c.cx + dragPreview.dx,
-          cy: c.cy + dragPreview.dy,
-          outX: c.outX + dragPreview.dx,
+      const center = centers.get(id);
+      if (center) {
+        centers.set(id, {
+          ...center,
+          cx: center.cx + (dragPreview?.dx ?? 0),
+          cy: center.cy + (dragPreview?.dy ?? 0),
+          outX: center.outX + (dragPreview?.dx ?? 0),
         });
+      }
     }
     const conflictPairs = new Set(
-      edges.filter((e) => e.conflict).map((e) => `${e.causeId}|${e.effectId}`),
+      edges
+        .filter((edge) => edge.conflict)
+        .map((edge) => `${edge.causeId}|${edge.effectId}`),
     );
     const recomputed = buildCausalBezier({
       relations: affected,
-      centers: shifted,
+      centers,
       conflictPairs,
     });
-    const affectedKeys = new Set(
-      affected.map((r) => `${r.causeId}|${r.effectId}`),
+    const keys = new Set(
+      affected.map(({ causeId, effectId }) => `${causeId}|${effectId}`),
     );
-    const kept = edges.filter(
-      (e) => !affectedKeys.has(`${e.causeId}|${e.effectId}`),
-    );
-    return [...kept, ...recomputed];
-  }, [edges, dragPreview, pack.centers, relations]);
+    return [
+      ...edges.filter((edge) => !keys.has(`${edge.causeId}|${edge.effectId}`)),
+      ...recomputed,
+    ];
+  }, [
+    edges,
+    dragPreview,
+    layout.worldOffsetX,
+    pack.centers,
+    relations,
+    scroll.trackW,
+    undatedEventIds,
+  ]);
   const windowingEnabled =
     isActive && markerById.size > CHRONICLE_WINDOWING_THRESHOLD;
   const verticalRenderWindow = useMemo(
@@ -1554,6 +1587,7 @@ export function ChronicleViewport({
         if (
           horizontalRenderWindow &&
           !retained &&
+          !undatedEventIds?.has(realEventId(marker.eventId)) &&
           !chronicleMarkerIntersectsHorizontalRenderWindow({
             markerLeft: render.left,
             markerWidth: render.isInterval
@@ -1574,6 +1608,7 @@ export function ChronicleViewport({
     markerById,
     laneOffsets,
     pack.lanes,
+    undatedEventIds,
     retainedMarkerIds,
     spacing.maxTok,
     spacing.tokenH,
@@ -1627,6 +1662,14 @@ export function ChronicleViewport({
         ticks={ticks}
         contentRef={rulerContentRef}
       />
+      {undatedEventIds && undatedEventIds.size > 0 && (
+        <div
+          data-testid="chronicle-undated-column-heading"
+          className="pointer-events-none absolute right-0 top-0 z-20 flex h-8 w-[250px] items-center border-b border-l border-border bg-card px-3 text-xs font-medium text-muted-foreground"
+        >
+          {t("chronicle.none", "なし")}
+        </div>
+      )}
 
       <div
         ref={scrollAreaRef}
@@ -1729,6 +1772,13 @@ export function ChronicleViewport({
               />
             ))}
           </div>
+
+          {undatedEventIds && undatedEventIds.size > 0 && (
+            <div
+              data-testid="chronicle-undated-column"
+              className="absolute inset-y-0 right-0 z-[2] w-[250px] border-l border-border bg-card/95"
+            />
+          )}
 
           {/* ドラッグ中ガイド（viewport px） */}
           {ghostX != null && (
@@ -1861,10 +1911,15 @@ export function ChronicleViewport({
                   >
                     <EventMarker
                       event={ev}
+                      undated={undatedEventIds?.has(realId)}
                       markerInstanceId={m.eventId}
                       laneKey={laneKeyOf(lane)}
                       homeInstance={m.eventId === realId}
-                      left={render.left}
+                      left={
+                        undatedEventIds?.has(realId)
+                          ? Math.max(8, scroll.trackW + 8 - layout.worldOffsetX)
+                          : render.left
+                      }
                       top={render.top}
                       offsetY={laneOffsetY}
                       tokenH={spacing.tokenH}
