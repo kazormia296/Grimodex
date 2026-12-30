@@ -19,7 +19,7 @@ type SpanRow = {
   model?: string | null;
 };
 
-type NodeCharRow = { id: string; charCount: number };
+type NodeCharRow = { id: string; charCount: number; content?: string };
 
 function setupDb(spanRows: SpanRow[], nodeRows: NodeCharRow[]): void {
   dbSelectMock.mockImplementation((fields?: unknown) => {
@@ -80,26 +80,34 @@ describe("loadProjectAttributionStats", () => {
     });
   });
 
-  it("bumps total to ai+unknown when spans exceed char_count", async () => {
-    // sceneBeat-internal text covered by authorship spans is not in
-    // treeNodes.charCount, so ai/unknown can outstrip the body-only total.
-    // The loader must bump total so downstream pct math stays <=100%.
+  it("excludes saved authorship spans inside sceneBeat from every bucket", async () => {
+    const content = JSON.stringify({
+      type: "doc",
+      content: [
+        { type: "paragraph", content: [{ type: "text", text: "BODY" }] },
+        { type: "sceneBeat", content: [{ type: "text", text: "AIU" }] },
+      ],
+    });
     setupDb(
-      [span("s1", 0, 200, "ai"), span("s1", 200, 230, "unknown")],
-      [{ id: "s1", charCount: 100 }],
+      [
+        span("s1", 1, 5, "ai", "gpt-4"),
+        span("s1", 7, 8, "ai", "gpt-4"),
+        span("s1", 8, 9, "unknown"),
+        span("s1", 9, 10, "human"),
+      ],
+      [{ id: "s1", charCount: 4, content }],
     );
 
     const result = await loadProjectAttributionStats(["s1"]);
 
-    expect(result.s1?.ai).toBe(200);
-    expect(result.s1?.unknown).toBe(30);
-    expect(result.s1?.human).toBe(0);
-    expect(result.s1?.total).toBe(230);
-    // pct(ai, total) must be <=100% for every consumer of these stats.
-    expect((result.s1!.ai / result.s1!.total) * 100).toBeLessThanOrEqual(100);
-    expect((result.s1!.unknown / result.s1!.total) * 100).toBeLessThanOrEqual(
-      100,
-    );
+    expect(result.s1).toEqual({
+      human: 0,
+      ai: 4,
+      unknown: 0,
+      unmarked: 0,
+      total: 4,
+      modelBreakdown: { "gpt-4": 4 },
+    });
   });
 
   it("leaves total untouched when ai+unknown fit within char_count", async () => {

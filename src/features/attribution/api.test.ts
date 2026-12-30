@@ -18,7 +18,7 @@ function createTestEditor(content = "") {
 }
 
 describe("extractDbSpans via saveAuthorshipSpansWithHash", () => {
-  it("excludes sceneBeat authorship while preserving body spans", async () => {
+  it("persists sceneBeat and body authorship spans", async () => {
     const beat = { type: { name: "sceneBeat" } };
     const marked = (text: string, source: string) => ({
       isText: true,
@@ -44,6 +44,17 @@ describe("extractDbSpans via saveAuthorshipSpansWithHash", () => {
       expect.objectContaining({
         payload: expect.objectContaining({
           spans: [
+            expect.objectContaining({ source: "ai", fromPos: 1, toPos: 3 }),
+            expect.objectContaining({
+              source: "unknown",
+              fromPos: 3,
+              toPos: 10,
+            }),
+            expect.objectContaining({
+              source: "human",
+              fromPos: 10,
+              toPos: 15,
+            }),
             expect.objectContaining({ source: "ai", fromPos: 20, toPos: 24 }),
           ],
         }),

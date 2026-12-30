@@ -171,13 +171,13 @@ function extractDbSpans(
   const spans: NewAuthorshipSpan[] = [];
   const now = new Date().toISOString();
 
-  doc.descendants((node, pos, parent) => {
+  doc.descendants((node, pos) => {
     if (!node.isText) return;
 
     const len = node.text?.length ?? 0;
     const mark = node.marks.find((m) => m.type.name === "authorship");
 
-    if (mark && parent?.type.name !== "sceneBeat") {
+    if (mark) {
       spans.push({
         id: crypto.randomUUID(),
         nodeId,

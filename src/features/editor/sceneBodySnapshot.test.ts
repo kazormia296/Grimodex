@@ -152,7 +152,7 @@ describe("deriveSceneBodySnapshot", () => {
     expect(snapshot.beatPovOverrides).toEqual(["char-1"]);
   });
 
-  it("excludes all authorship sources inside sceneBeat from saved spans", () => {
+  it("keeps all authorship sources inside sceneBeat in saved spans", () => {
     const beat = { type: { name: "sceneBeat" }, attrs: {}, isText: false };
     const beatTexts = (["ai", "unknown", "human"] as const).map((source) => ({
       type: { name: "text" },
@@ -181,6 +181,9 @@ describe("deriveSceneBodySnapshot", () => {
 
     expect(snapshot.charCount).toBe(2);
     expect(snapshot.authorshipSpans).toEqual([
+      expect.objectContaining({ fromPos: 1, toPos: 3, source: "ai" }),
+      expect.objectContaining({ fromPos: 2, toPos: 9, source: "unknown" }),
+      expect.objectContaining({ fromPos: 3, toPos: 8, source: "human" }),
       expect.objectContaining({ fromPos: 10, toPos: 12, source: "ai" }),
     ]);
   });

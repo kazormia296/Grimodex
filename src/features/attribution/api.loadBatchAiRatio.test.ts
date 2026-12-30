@@ -23,7 +23,7 @@ type SpanRow = {
   model?: string | null;
 };
 
-type NodeCharRow = { id: string; charCount: number };
+type NodeCharRow = { id: string; charCount: number; content?: string };
 
 function setupDb(spanRows: SpanRow[], nodeRows: NodeCharRow[]): void {
   dbSelectMock.mockImplementation((fields?: unknown) => {
@@ -72,17 +72,27 @@ describe("loadBatchAiRatio", () => {
     expect(result.s1).toBe(30);
   });
 
-  it("caps at 100% when sceneBeat-internal spans exceed body charCount", async () => {
-    // sceneBeat 内テキストは charCount に入らないが spans は覆う。
-    // パネル同様 total を ai+unknown まで bump して <=100% を保つ。
+  it("excludes saved AI, unknown, and human sceneBeat spans from AI ratio", async () => {
+    const content = JSON.stringify({
+      type: "doc",
+      content: [
+        { type: "paragraph", content: [{ type: "text", text: "BODY" }] },
+        { type: "sceneBeat", content: [{ type: "text", text: "AIU" }] },
+      ],
+    });
     setupDb(
-      [span("s1", 0, 200, "ai"), span("s1", 200, 230, "unknown")],
-      [{ id: "s1", charCount: 100 }],
+      [
+        span("s1", 1, 5, "human"),
+        span("s1", 7, 8, "ai"),
+        span("s1", 8, 9, "unknown"),
+        span("s1", 9, 10, "human"),
+      ],
+      [{ id: "s1", charCount: 4, content }],
     );
 
     const result = await loadBatchAiRatio(["s1"]);
 
-    expect(result.s1).toBe(Math.round((200 / 230) * 100));
+    expect(result.s1).toBe(0);
   });
 
   it("does not count unknown spans as AI", async () => {

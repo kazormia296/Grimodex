@@ -12,6 +12,47 @@ export interface SceneAttributionStats extends AttributionStats {
   sceneId: string;
 }
 
+function sceneBeatRanges(content: string): [number, number][] {
+  try {
+    const root = JSON.parse(content) as {
+      type?: string;
+      content?: { type?: string; text?: string; content?: unknown[] }[];
+    };
+    const ranges: [number, number][] = [];
+    const visit = (
+      node: { type?: string; text?: string; content?: unknown[] },
+      pos: number,
+      isRoot = false,
+    ): number => {
+      if (node.type === "sceneBeat") {
+        ranges.push([pos + 1, pos + nodeSize(node) - 1]);
+      }
+      let childPos = isRoot ? pos : pos + 1;
+      for (const child of node.content ?? []) {
+        const childNode = child as {
+          type?: string;
+          text?: string;
+          content?: unknown[];
+        };
+        childPos += visit(childNode, childPos);
+      }
+      return isRoot ? childPos - pos : nodeSize(node);
+    };
+    const nodeSize = (node: { text?: string; content?: unknown[] }): number =>
+      node.text !== undefined
+        ? node.text.length
+        : (node.content ?? []).reduce(
+            (size, child) =>
+              size + nodeSize(child as { text?: string; content?: unknown[] }),
+            0,
+          ) + 2;
+    visit(root, 0, true);
+    return ranges;
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Load attribution stats for multiple scenes from the DB.
  * Returns a map of sceneId → AttributionStats.
@@ -27,7 +68,11 @@ export async function loadProjectAttributionStats(
       .from(authorshipSpans)
       .where(inArray(authorshipSpans.nodeId, sceneIds)),
     db
-      .select({ id: treeNodes.id, charCount: treeNodes.charCount })
+      .select({
+        id: treeNodes.id,
+        charCount: treeNodes.charCount,
+        content: treeNodes.content,
+      })
       .from(treeNodes)
       .where(inArray(treeNodes.id, sceneIds)),
   ]);
@@ -44,9 +89,21 @@ export async function loadProjectAttributionStats(
     };
   }
 
+  const beatRanges = new Map<string, [number, number][]>();
+  for (const node of nodes) {
+    beatRanges.set(node.id, sceneBeatRanges(node.content));
+  }
+
   for (const span of spans) {
     const id = span.nodeId;
     if (!id || !result[id]) continue;
+    if (
+      beatRanges
+        .get(id)
+        ?.some(([from, to]) => span.fromPos >= from && span.toPos <= to)
+    ) {
+      continue;
+    }
     const len = span.toPos - span.fromPos;
     switch (span.source) {
       case "ai":
@@ -65,10 +122,8 @@ export async function loadProjectAttributionStats(
 
   for (const id of Object.keys(result)) {
     const r = result[id];
-    // treeNodes.charCount excludes sceneBeat-internal text, but
-    // authorshipSpans can still cover it. When ai+unknown exceed the
-    // body-only total, bump total so percentages stay <=100% across all
-    // consumers (UI rows, disclosure report, JSON/HTML/MD export).
+    // sceneBeat spans have already been removed, so only body spans can
+    // contribute to the display total.
     if (r.ai + r.unknown > r.total) r.total = r.ai + r.unknown;
     r.human = Math.max(0, r.total - r.ai - r.unknown);
   }

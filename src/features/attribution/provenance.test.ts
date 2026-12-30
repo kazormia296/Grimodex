@@ -428,7 +428,11 @@ describe("extractSpansFromDoc → excerptFromPmJson round-trip", () => {
 
     const spans = extractSpansFromDoc(editor.state.doc, "scene-1");
     expect(spans).toHaveLength(1);
-    expect(spans[0]).toMatchObject({ from: beat.from, to: beat.to });
+    expect(spans[0]).toMatchObject({
+      from: beat.from,
+      to: beat.to,
+      source: "ai",
+    });
     // sceneBeat text is suppressed from disclosure excerpts even though
     // the span is real (this is why projectStats can see ai > body chars).
     expect(excerptFor(editor, spans[0])).toBe("");
