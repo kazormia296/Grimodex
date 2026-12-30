@@ -74,6 +74,8 @@ it("画面の形の一括の消去（origin: human）を実 Native で 1 回通�
     const result = await run("chronicle_bulk_mutate", bulkArgs);
     expect(JSON.stringify(result)).toContain("eventClearDate");
   } finally {
+    // Native の裏の書込みを止めてから消す。止めないと rmdir が ENOTEMPTY で落ちる。
+    await backend.shutdownWorkspaceLifecycle?.();
     rmSync(root, { recursive: true, force: true });
   }
 }, 120_000);
@@ -139,6 +141,8 @@ it("画面の形の一括のレーン変更（origin: human）を実 Native で 
     const result = await run("chronicle_bulk_mutate", bulkArgs);
     expect(JSON.stringify(result)).toContain("eventSetLane");
   } finally {
+    // Native の裏の書込みを止めてから消す。止めないと rmdir が ENOTEMPTY で落ちる。
+    await backend.shutdownWorkspaceLifecycle?.();
     rmSync(root, { recursive: true, force: true });
   }
 }, 120_000);
@@ -208,6 +212,8 @@ it("画面の形の一括の移動（origin: human）を実 Native で 1 回通�
     const result = await run("chronicle_bulk_mutate", bulkArgs);
     expect(JSON.stringify(result)).toContain("eventSetDate");
   } finally {
+    // Native の裏の書込みを止めてから消す。止めないと rmdir が ENOTEMPTY で落ちる。
+    await backend.shutdownWorkspaceLifecycle?.();
     rmSync(root, { recursive: true, force: true });
   }
 }, 120_000);
