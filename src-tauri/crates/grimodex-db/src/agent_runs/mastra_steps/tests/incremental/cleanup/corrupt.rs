@@ -61,7 +61,7 @@ fn 壊れた控えでは同じ会話の返答の番号と種別が合う行だ�
         ("neighbor", "content='',metadata=NULL", false),
     ] {
         let db = history();
-        save(&db, "origin-user", "user").unwrap();
+        save_owned(&db, "origin-user", "user").unwrap();
         interrupt(&db);
         execute(
             &db,
@@ -153,7 +153,7 @@ fn migrate_with_broken_checkpoint(db: &Database) {
 #[test]
 fn 読めない控えの再試行は起点の返答もほかの空行も残す() {
     let db = history();
-    save_reply(&db, "s", "another", Some(run().run_id));
+    save_reply(&db, "s", "another", run().run_id);
     execute(
         &db,
         "DELETE FROM mastra_message_parts WHERE message_id IN ('new','another');
@@ -395,7 +395,7 @@ fn 控えが読めない時は破棄と完了の記録前に会話の考えだ�
     for complete in [false, true] {
         let db = history();
         observe(&db, Some("new"));
-        reply(&db, "s", "broken");
+        save_reply(&db, "s", "broken", "m");
         execute(
             &db,
             "PRAGMA ignore_check_constraints=ON;
@@ -460,7 +460,7 @@ fn 控えが読めない時は破棄と完了の記録前に会話の考えだ�
 #[test]
 fn 会話の削除は控えが読めない回の行と要約と索引も消す() {
     let db = started();
-    reply(&db, "s", "new");
+    save_reply(&db, "s", "new", "m");
     observe(&db, Some("new"));
     interrupt(&db);
     execute(&db, "UPDATE agent_runs SET checkpoint='invalid'");
@@ -505,8 +505,6 @@ fn with_second_run(status: &str, unreadable: bool) -> Database {
         origin_assistant_message_id: Some("assistant2"),
         ..run_start("second", "s", RunRoute::Mastra, true)
     };
-    save(&db, "user2", "user").unwrap();
-    reply(&db, "s", "assistant2");
     immediate(&db, |tx| {
         runs::insert_run(
             tx,
@@ -515,7 +513,9 @@ fn with_second_run(status: &str, unreadable: bool) -> Database {
         )
     })
     .unwrap();
-    save_reply(&db, "s", "second-row", Some("second"));
+    save_row(&db, "user2", "user", "second").unwrap();
+    save_reply(&db, "s", "assistant2", "second");
+    save_reply(&db, "s", "second-row", "second");
     if status == "finalizing" {
         begin_finalizing(
             &db,
@@ -631,7 +631,7 @@ fn 記憶を使わない回と控えのない回は記録を変更しない() {
     ] {
         let db = current_schema_memory().unwrap();
         seed_sessions(&db);
-        reply(&db, "s", "old");
+        seed_reply(&db, "s", "old");
         start(&db, "m", "s", route, memory);
         if !memory {
             execute(&db, "UPDATE agent_runs SET checkpoint='other-format'");

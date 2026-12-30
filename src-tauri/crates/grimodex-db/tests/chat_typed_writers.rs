@@ -979,22 +979,53 @@ fn concurrent_resume_transitions_commit_once() {
     );
 }
 
-#[test]
-fn mastra_save_replaces_the_resume_mark_on_the_same_row() {
-    use grimodex_db::mastra_memory::{message_write, MessageWriteCommand};
-
+fn recording_fixture() -> Database {
+    use grimodex_db::agent_runs::{start_run, RunRoute, RunStart};
     let db = fixture();
-    set_resume_metadata(&db, Some(r#"{"stop_reason":"approval_timeout"}"#));
-    let sdk_save: MessageWriteCommand = serde_json::from_value(json!({
-        "operation": "save",
+    start_run(
+        &db,
+        &RunStart {
+            run_id: "run",
+            turn_id: "turn",
+            project_id: "p1",
+            chat_session_id: "s1",
+            route: RunRoute::Mastra,
+            mastra_memory_turn: true,
+            origin_user_message_id: "m1",
+            origin_assistant_message_id: Some("m2"),
+            model_provider_id: "fixture",
+            model_id: "fixture",
+            endpoint_hash: "fixture",
+            execution_owner: "owner",
+        },
+    )
+    .unwrap();
+    db
+}
+
+fn save_completion(db: &Database, content: Value) {
+    let request = serde_json::from_value(json!({
+        "operation": "save", "runId": "run", "turnId": "turn",
         "messages": [{
             "id": "m2", "threadId": "s1", "role": "assistant",
-            "createdAt": "2026-01-01T00:00:02.000Z",
-            "content": {"format": 2, "parts": [{"type": "text", "text": "finished"}], "metadata": {"finalized": true}}
+            "createdAt": "2026-01-01T00:00:02.000Z", "content": content
         }]
-    })).unwrap();
+    }))
+    .unwrap();
+    let result =
+        grimodex_db::mastra_memory::message_write_with_owner(db, request, Some("owner")).unwrap();
+    assert_eq!(result["messages"][0]["id"], "m2");
+}
+
+#[test]
+fn mastra_save_replaces_the_resume_mark_on_the_same_row() {
+    let db = recording_fixture();
+    set_resume_metadata(&db, Some(r#"{"stop_reason":"approval_timeout"}"#));
     record_resume_mark(&db, resume_mark(ResumeMark::BeginResume)).unwrap();
-    message_write(&db, sdk_save).unwrap();
+    save_completion(
+        &db,
+        json!({"format": 2, "parts": [{"type": "text", "text": "finished"}], "metadata": {"finalized": true}}),
+    );
     for kind in [ResumeMark::BeginResume, ResumeMark::ClearResuming] {
         assert_refused(
             record_resume_mark(&db, resume_mark(kind)),
@@ -1014,26 +1045,16 @@ fn mastra_save_replaces_the_resume_mark_on_the_same_row() {
 
 #[test]
 fn mastra_save_keeps_a_trimmed_author_text_when_its_parts_are_longer() {
-    use grimodex_db::mastra_memory::{message_write, MessageWriteCommand};
-
-    let db = fixture();
-    let completion = || -> MessageWriteCommand {
-        serde_json::from_value(json!({
-            "operation": "save",
-            "messages": [{
-                "id": "m2", "threadId": "s1", "role": "assistant",
-                "createdAt": "2026-01-01T00:00:02.000Z",
-                "content": {"format": 2, "parts": [{"type": "text", "text": "answer and the rest"}]}
-            }]
-        })).unwrap()
-    };
-    message_write(&db, completion()).unwrap();
+    let db = recording_fixture();
+    let completion =
+        json!({"format": 2, "parts": [{"type": "text", "text": "answer and the rest"}]});
+    save_completion(&db, completion.clone());
     db.with_conn(|conn| {
         conn.execute("UPDATE chat_messages SET content = 'answer' WHERE id = 'm2'", [])?;
         Ok(())
     })
     .expect("author trims the reply");
-    message_write(&db, completion()).unwrap();
+    save_completion(&db, completion);
     assert_eq!(
         scalar(&db, "SELECT content FROM chat_messages WHERE id = 'm2'").as_deref(),
         Some("answer")
@@ -1042,18 +1063,11 @@ fn mastra_save_keeps_a_trimmed_author_text_when_its_parts_are_longer() {
 
 #[test]
 fn mastra_save_takes_the_completion_when_the_screen_text_is_its_prefix() {
-    use grimodex_db::mastra_memory::{message_write, MessageWriteCommand};
-
-    let db = fixture();
-    let sdk_save: MessageWriteCommand = serde_json::from_value(json!({
-        "operation": "save",
-        "messages": [{
-            "id": "m2", "threadId": "s1", "role": "assistant",
-            "createdAt": "2026-01-01T00:00:02.000Z",
-            "content": {"format": 2, "parts": [{"type": "text", "text": "answer and the rest"}]}
-        }]
-    })).unwrap();
-    message_write(&db, sdk_save).unwrap();
+    let db = recording_fixture();
+    save_completion(
+        &db,
+        json!({"format": 2, "parts": [{"type": "text", "text": "answer and the rest"}]}),
+    );
     assert_eq!(
         scalar(&db, "SELECT content FROM chat_messages WHERE id = 'm2'").as_deref(),
         Some("answer and the rest")
@@ -1062,20 +1076,13 @@ fn mastra_save_takes_the_completion_when_the_screen_text_is_its_prefix() {
 
 #[test]
 fn mastra_save_keeps_a_user_stopped_reply_as_the_author_stopped_it() {
-    use grimodex_db::mastra_memory::{message_write, MessageWriteCommand};
-
-    let db = fixture();
+    let db = recording_fixture();
     // The author's stop leaves only `stopped` on the row (no stop_reason).
     set_resume_metadata(&db, Some(r#"{"stopped":true}"#));
-    let sdk_save: MessageWriteCommand = serde_json::from_value(json!({
-        "operation": "save",
-        "messages": [{
-            "id": "m2", "threadId": "s1", "role": "assistant",
-            "createdAt": "2026-01-01T00:00:02.000Z",
-            "content": {"format": 2, "parts": [{"type": "text", "text": "answer and the rest"}]}
-        }]
-    })).unwrap();
-    message_write(&db, sdk_save).unwrap();
+    save_completion(
+        &db,
+        json!({"format": 2, "parts": [{"type": "text", "text": "answer and the rest"}]}),
+    );
     assert_eq!(
         scalar(&db, "SELECT content FROM chat_messages WHERE id = 'm2'").as_deref(),
         Some("answer")
@@ -1087,28 +1094,21 @@ fn mastra_save_keeps_a_user_stopped_reply_as_the_author_stopped_it() {
 
 #[test]
 fn mastra_save_does_not_let_a_completion_rewrite_the_author_stop_marks() {
-    use grimodex_db::mastra_memory::{message_write, MessageWriteCommand};
-
-    let db = fixture();
+    let db = recording_fixture();
     set_resume_metadata(&db, Some(r#"{"stopped":true}"#));
     db.with_conn(|conn| {
         conn.execute("UPDATE chat_messages SET content = 'answer' WHERE id = 'm2'", [])?;
         Ok(())
     })
     .expect("author stopped the reply");
-    let completion: MessageWriteCommand = serde_json::from_value(json!({
-        "operation": "save",
-        "messages": [{
-            "id": "m2", "threadId": "s1", "role": "assistant",
-            "createdAt": "2026-01-01T00:00:02.000Z",
-            "content": {
-                "format": 2,
-                "parts": [{"type": "text", "text": "answer and the rest"}],
-                "metadata": {"finalized": true, "stop_reason": "approval_timeout", "resuming": true}
-            }
-        }]
-    })).unwrap();
-    message_write(&db, completion).unwrap();
+    save_completion(
+        &db,
+        json!({
+            "format": 2,
+            "parts": [{"type": "text", "text": "answer and the rest"}],
+            "metadata": {"finalized": true, "stop_reason": "approval_timeout", "resuming": true}
+        }),
+    );
     let raw = scalar(&db, "SELECT metadata FROM chat_messages WHERE id = 'm2'").unwrap();
     let metadata: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(metadata["stopped"], json!(true), "{metadata}");
@@ -1119,46 +1119,25 @@ fn mastra_save_does_not_let_a_completion_rewrite_the_author_stop_marks() {
 
 #[test]
 fn mastra_save_of_a_trimmed_reply_keeps_its_metadata_and_drops_the_stop_marks() {
-    use grimodex_db::mastra_memory::{message_write, MessageWriteCommand};
-
-    let db = fixture();
+    let db = recording_fixture();
     set_resume_metadata(
         &db,
         Some(r#"{"stopped":true,"stop_reason":"approval_timeout","insertedToEditor":true}"#),
     );
-    let completion: MessageWriteCommand = serde_json::from_value(json!({
-        "operation": "save",
-        "messages": [{
-            "id": "m2", "threadId": "s1", "role": "assistant",
-            "createdAt": "2026-01-01T00:00:02.000Z",
-            "content": {
-                "format": 2,
-                "parts": [{"type": "text", "text": "answer and the rest"}],
-                "metadata": {"finalized": true}
-            }
-        }]
-    })).unwrap();
+    let completion = json!({
+        "format": 2,
+        "parts": [{"type": "text", "text": "answer and the rest"}],
+        "metadata": {"finalized": true}
+    });
     // The completion arrives first and takes over the interrupted reply.
-    message_write(&db, completion).unwrap();
+    save_completion(&db, completion.clone());
     // The author then trims the reply on screen; a later save must keep the trimmed text.
     db.with_conn(|conn| {
         conn.execute("UPDATE chat_messages SET content = 'answer' WHERE id = 'm2'", [])?;
         Ok(())
     })
     .expect("author trims the reply");
-    let again: MessageWriteCommand = serde_json::from_value(json!({
-        "operation": "save",
-        "messages": [{
-            "id": "m2", "threadId": "s1", "role": "assistant",
-            "createdAt": "2026-01-01T00:00:02.000Z",
-            "content": {
-                "format": 2,
-                "parts": [{"type": "text", "text": "answer and the rest"}],
-                "metadata": {"finalized": true}
-            }
-        }]
-    })).unwrap();
-    message_write(&db, again).unwrap();
+    save_completion(&db, completion);
     assert_eq!(
         scalar(&db, "SELECT content FROM chat_messages WHERE id = 'm2'").as_deref(),
         Some("answer")

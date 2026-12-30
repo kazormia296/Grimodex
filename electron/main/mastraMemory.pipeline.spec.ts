@@ -184,6 +184,50 @@ async function openSampleWorkspace(withMemoryOwner = false) {
   };
 }
 
+function saveKey(runId: string) {
+  return { runId, turnId: `turn-${runId}` };
+}
+
+async function startMemoryRun(
+  backend: NativeBackendInstance,
+  projectId: string,
+  chatSessionId: string,
+  runId = chatSessionId,
+) {
+  const key = saveKey(runId);
+  await backend.agentRunStart!({
+    ...key,
+    projectId,
+    chatSessionId,
+    route: "mastra",
+    mastraMemoryTurn: true,
+    originUserMessageId: `user-${runId}`,
+    originAssistantMessageId: `assistant-${runId}`,
+    modelProviderId: "anthropic",
+    modelId: "fixture",
+    endpointHash: "fixture",
+  });
+  return key;
+}
+
+function fixtureStorage(
+  backend: NapiMemoryBackendLike,
+  projectId: string,
+  runId?: string,
+) {
+  return new NativeMemoryStorage(
+    backend,
+    projectId,
+    undefined,
+    undefined,
+    undefined,
+    () => {
+      if (!runId) throw new Error("Unexpected message save");
+      return saveKey(runId);
+    },
+  );
+}
+
 async function syntheticSummaryEngine(
   backend: NativeBackendInstance,
   storage: NativeMemoryStorage,
@@ -244,7 +288,7 @@ async function syntheticSummaryEngine(
 describe("記憶が受け取った行の ID", () => {
   async function setup() {
     const { backend, projectId } = await openSampleWorkspace();
-    const writer = new NativeMemoryStorage(backend, projectId);
+    const writer = fixtureStorage(backend, projectId, "first");
     const threadId = "history";
     const resourceId = "resource";
     const createdAt = new Date("2026-01-01T00:00:00Z");
@@ -255,6 +299,7 @@ describe("記憶が受け取った行の ID", () => {
       await writer.saveThread({
         thread: { id, resourceId, title: id, createdAt, updatedAt: createdAt },
       });
+    const first = await startMemoryRun(backend, projectId, threadId, "first");
     const message = (id: string, index = 0) => ({
       id,
       threadId,
@@ -280,6 +325,7 @@ describe("記憶が受け取った行の ID", () => {
       backend,
       projectId,
       writer,
+      first,
       threadId,
       resourceId,
       message,
@@ -289,13 +335,14 @@ describe("記憶が受け取った行の ID", () => {
     };
   }
 
-  it.each(["記録なし", "別の窓", "次の回"])(
-    "%s で既読・保存済みの行を入れ直さず、新しい行だけを追加する",
+  it.each(["鍵なし", "別の窓", "次の回"])(
+    "%s で既読行を戻さず、実行中の回の鍵がある時だけ新規行を追加する",
     async (scenario) => {
       const {
         backend,
         projectId,
         writer,
+        first,
         threadId,
         resourceId,
         message,
@@ -303,25 +350,9 @@ describe("記憶が受け取った行の ID", () => {
         read,
         raw,
       } = await setup();
-      const start = async (runId: string) => {
-        const key = { runId, turnId: `turn-${runId}` };
-        await backend.agentRunStart!({
-          ...key,
-          projectId,
-          chatSessionId: threadId,
-          route: "mastra",
-          mastraMemoryTurn: true,
-          originUserMessageId: `user-${runId}`,
-          originAssistantMessageId: `assistant-${runId}`,
-          modelProviderId: "anthropic",
-          modelId: "fixture",
-          endpointHash: "fixture",
-        });
-        return key;
-      };
-      const first = scenario === "記録なし" ? undefined : await start("first");
       const ids = ["list", "include", "byId", "update", "turnHistory"];
-      await writer.saveMessages({
+      await startMemoryRun(backend, projectId, "peer");
+      await fixtureStorage(backend, projectId, "peer").saveMessages({
         messages: [{ ...message("foreign"), threadId: "peer" }],
       });
       await new NativeMemoryStorage(
@@ -335,7 +366,7 @@ describe("記憶が受け取った行の ID", () => {
       await new MemoryRuntimeOwner(raw).withTurn(
         () => undefined,
         async (scoped) => {
-          let key = first;
+          let key: typeof first | undefined = first;
           const storage = new NativeMemoryStorage(
             scoped,
             projectId,
@@ -366,7 +397,7 @@ describe("記憶が受け取った行の ID", () => {
           const saved = await storage.saveMessages({
             messages: [message("save")],
           });
-          key = undefined;
+          if (scenario === "鍵なし") key = undefined;
           const known = [
             ...listed.messages,
             ...included.messages,
@@ -385,7 +416,7 @@ describe("記憶が受け取った行の ID", () => {
             storage.saveMessages({ messages: [message("foreign")] }),
           ).rejects.toThrow("scope-mismatch");
           const remove = async () => {
-            if (scenario === "記録なし") {
+            if (scenario === "鍵なし") {
               await storage.deleteMessages(known.map((m) => m.id));
             } else {
               await backend.agentRunInterrupt!({
@@ -400,7 +431,7 @@ describe("記憶が受け取った行の ID", () => {
           };
           if (scenario === "次の回") {
             await remove();
-            key = await start("next");
+            key = await startMemoryRun(backend, projectId, threadId, "next");
           }
           const release = deferred<void>();
           write.mockImplementationOnce(async (input) => {
@@ -424,18 +455,19 @@ describe("記憶が受け取った行の ID", () => {
             ...known.map(({ id }) => [id, true]),
             ["fresh", undefined],
           ]);
-          if (!key) await remove();
+          if (scenario !== "次の回") await remove();
           release.resolve();
           const result = await pending;
-          expect(result.messages.map((m) => m.id)).toEqual(["fresh"]);
-          if (scenario === "記録なし") {
+          const expected = scenario === "次の回" ? ["fresh"] : [];
+          expect(result.messages.map((m) => m.id)).toEqual(expected);
+          if (scenario === "鍵なし") {
             expect(
               (await storage.saveMessages({ messages: known })).messages,
             ).toEqual([]);
           }
           expect(
             (await writer.listMessages(scope)).messages.map((m) => m.id),
-          ).toEqual(["fresh"]);
+          ).toEqual(expected);
           if (key) expect(payload).toMatchObject(key);
           else expect(payload).not.toHaveProperty("runId");
         },
@@ -467,7 +499,7 @@ describe("記憶が受け取った行の ID", () => {
       const { messages } = await writer.saveMessages({
         messages: [target, { ...message("prompt", 1), role: "user" }],
       });
-      const storage = new NativeMemoryStorage(raw, projectId);
+      const storage = fixtureStorage(raw, projectId, "first");
       const { om } = await syntheticSummaryEngine(
         raw,
         storage,
@@ -504,6 +536,7 @@ describe("記憶が受け取った行の ID", () => {
       }
       expect(write).toHaveBeenCalledWith({
         operation: "save",
+        ...saveKey("first"),
         messages: [
           expect.objectContaining({ id: "observed", previouslyStored: true }),
         ],
@@ -515,16 +548,28 @@ describe("記憶が受け取った行の ID", () => {
 describe("Mastra memory adapters against the real Native addon", () => {
   it("returns the requested neighbours and history page within their thread", async () => {
     const { backend, projectId } = await openSampleWorkspace();
-    const native = new NativeMemoryStorage(backend, projectId);
+    const threadId = "range-thread";
+    const native = fixtureStorage(backend, projectId, threadId);
     const { InMemoryDB, InMemoryMemory } = await import("@mastra/core/storage");
     const sdk = new InMemoryMemory({ db: new InMemoryDB() });
-    const threadId = "range-thread";
     const resourceId = "range-resource";
     const createdAt = new Date("2026-11-29T00:00:00.000Z");
     for (const store of [native, sdk]) {
       await store.saveResource({
         resource: { id: resourceId, createdAt, updatedAt: createdAt },
       });
+      const messages = ["a", "b", "other", "c", "d", "e", "f"].map((id, i) => ({
+        id,
+        threadId: id === "other" ? "range-other-thread" : threadId,
+        resourceId,
+        role: "assistant" as const,
+        createdAt: new Date(createdAt.getTime() + i * 1000),
+        content: {
+          format: 2 as const,
+          parts: [{ type: "text" as const, text: id }],
+          metadata: { picked: id === "f" },
+        },
+      }));
       for (const id of [threadId, "range-other-thread"]) {
         await store.saveThread({
           thread: {
@@ -535,21 +580,15 @@ describe("Mastra memory adapters against the real Native addon", () => {
             updatedAt: createdAt,
           },
         });
+        if (store === native) await startMemoryRun(backend, projectId, id);
+        const writer =
+          store === native && id !== threadId
+            ? fixtureStorage(backend, projectId, id)
+            : store;
+        await writer.saveMessages({
+          messages: messages.filter((row) => row.threadId === id),
+        });
       }
-      await store.saveMessages({
-        messages: ["a", "b", "other", "c", "d", "e", "f"].map((id, i) => ({
-          id,
-          threadId: id === "other" ? "range-other-thread" : threadId,
-          resourceId,
-          role: "assistant",
-          createdAt: new Date(createdAt.getTime() + i * 1000),
-          content: {
-            format: 2,
-            parts: [{ type: "text", text: id }],
-            metadata: { picked: id === "f" },
-          },
-        })),
-      });
     }
     const aroundB = {
       id: "b",
@@ -650,7 +689,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
     const { noopObserve } = await import("@mastra/core/tools");
     const { Memory } = await import("@mastra/memory");
     const { MockLanguageModelV4 } = await import("ai/test");
-    const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
+    const storage = fixtureStorage(ws.backend, ws.projectId);
     const resourceId = "capability-resource";
     const threadId = "visible-thread";
     const now = new Date();
@@ -770,10 +809,10 @@ describe("Mastra memory adapters against the real Native addon", () => {
     "includes stored author and observation context once in the primary request (cached=%s)",
     async (cached) => {
       const ws = await openSampleWorkspace();
-      const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
       const now = new Date();
       const resourceId = "memory-context-resource";
       const chatSessionId = "memory-context-thread";
+      const storage = fixtureStorage(ws.backend, ws.projectId, chatSessionId);
       const observation = "The silver telescope is locked in the west gallery.";
       const preference = "Use short paragraphs and a restrained voice.";
       const instructions = "Respond to the author.";
@@ -794,6 +833,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
           updatedAt: now,
         },
       });
+      const key = await startMemoryRun(ws.backend, ws.projectId, chatSessionId);
       const initial = await storage.initializeObservationalMemory({
         threadId: chatSessionId,
         resourceId,
@@ -851,6 +891,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
               backend,
               projectId: ws.projectId,
               chatSessionId,
+              getSaveRun: () => key,
               authorWorkingMemoryEnabled: true,
               summary: {
                 language: "en",
@@ -946,8 +987,8 @@ describe("Mastra memory adapters against the real Native addon", () => {
   const resetActions = ["message deletion", "manual clear"] as const;
   async function checkNextTurn(action: (typeof resetActions)[number]) {
     const ws = await openSampleWorkspace();
-    const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
     const threadId = "purged-observation-thread";
+    const storage = fixtureStorage(ws.backend, ws.projectId, threadId);
     const resourceId = "purged-observation-resource";
     const now = new Date("2026-01-01T00:00:00.000Z");
     const survivingText = "Keep the chapter outline for the next reply.";
@@ -965,6 +1006,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
         updatedAt: now,
       },
     });
+    const key = await startMemoryRun(ws.backend, ws.projectId, threadId);
     await storage.saveMessages({
       messages: [
         {
@@ -1078,6 +1120,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
           messages: [{ role: "user", content: "Continue the outline." }],
           memory: {
             backend,
+            getSaveRun: () => key,
             projectId: ws.projectId,
             chatSessionId: threadId,
             summary: {
@@ -1154,7 +1197,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
         note: "unused",
       }),
     ).rejects.toThrow("scope-mismatch");
-    const storage = new NativeMemoryStorage(backend, scope.projectId);
+    const storage = fixtureStorage(backend, scope.projectId);
     expect(await storage.getProjectResource()).toBeNull();
     await route("author_memory_note_set", { ...scope, note: null });
     expect(await storage.getProjectResource()).toBeNull();
@@ -1231,7 +1274,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
   it("manually clears every generation and SDK cursor for just the selected conversation", async () => {
     const { route, backend, scope, memoryOwner } =
       await openSampleWorkspace(true);
-    const storage = new NativeMemoryStorage(backend, scope.projectId);
+    const storage = fixtureStorage(backend, scope.projectId);
     const resourceId = "existing-resource";
     const now = new Date();
     await storage.saveResource({
@@ -1334,7 +1377,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
     const turn = memoryOwner!.withTurn(
       () => {},
       async (scoped) => {
-        const sdkStorage = new NativeMemoryStorage(scoped, scope.projectId);
+        const sdkStorage = fixtureStorage(scoped, scope.projectId);
         const observed = await sdkStorage.getThreadById({
           threadId: thread.threadId,
           resourceId,
@@ -1623,7 +1666,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
     },
   );
 
-  it("承認待ちの回と記録なしの窓の返答を区別する", async () => {
+  it("承認待ちの回で鍵なしの窓からの新規保存を拒み画面の返答を保つ", async () => {
     const { backend, db, run, start, rows, digest } =
       await terminalFixture(false);
     const { runId } = start;
@@ -1676,10 +1719,8 @@ describe("Mastra memory adapters against the real Native addon", () => {
       const checkpoint = await db
         .prepare("SELECT checkpoint FROM agent_runs WHERE run_id=?")
         .get(runId);
-      const id = messages.find((m) =>
-        String(m.parts_json).includes(digest),
-      )?.id;
-      expect(id).toBeDefined();
+      expect(messages).toHaveLength(1);
+      expect(JSON.stringify(messages)).not.toContain(digest);
       expect(checkpoint?.checkpoint).toBeNull();
       await backend.agentRunInterrupt!({
         runId,
@@ -1846,10 +1887,10 @@ describe("Mastra memory adapters against the real Native addon", () => {
     const { fixtureAudit, route, tool } =
       await import("../test-fixtures/mastraDurableStepProtocol.js");
     const { backend, projectId } = await openSampleWorkspace();
-    const storage = new NativeMemoryStorage(backend, projectId);
+    const threadId = "reuse-thread";
+    const storage = fixtureStorage(backend, projectId, threadId);
     const owner = new MemoryRuntimeOwner(backend);
     const resourceId = "reuse-resource";
-    const threadId = "reuse-thread";
     const now = new Date();
     await storage.saveResource({
       resource: { id: resourceId, createdAt: now, updatedAt: now },
@@ -1863,6 +1904,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
         updatedAt: now,
       },
     });
+    const key = await startMemoryRun(backend, projectId, threadId);
     const inputs = ["A", "B"].map((id) => ({ id, chapter: "fixture" }));
     const requests: AgentWireArgs[] = [];
     let execution = 0;
@@ -1871,7 +1913,12 @@ describe("Mastra memory adapters against the real Native addon", () => {
         () => {},
         (scoped) =>
           createMastraAgentRuntime().runTurn({
-            memory: { backend: scoped, projectId, chatSessionId: threadId },
+            memory: {
+              backend: scoped,
+              projectId,
+              chatSessionId: threadId,
+              getSaveRun: () => key,
+            },
             instructions: "system",
             messages: [{ role: "user", content }],
             route,
@@ -2017,7 +2064,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
       updatedAt: now.toISOString(),
     });
     async function setupProject(projectId: string, threadIds: string[]) {
-      const storage = new NativeMemoryStorage(ws.backend, projectId);
+      const storage = fixtureStorage(ws.backend, projectId);
       const resourceId = `resource-for-${projectId}`;
       await storage.saveResource({
         resource: { id: resourceId, createdAt: now, updatedAt: now },
@@ -2026,6 +2073,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
         await storage.saveThread({
           thread: { id, resourceId, title: id, createdAt: now, updatedAt: now },
         });
+        await startMemoryRun(ws.backend, projectId, id);
       }
       return { storage, resourceId };
     }
@@ -2087,6 +2135,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
               backend,
               projectId,
               chatSessionId,
+              getSaveRun: () => saveKey(chatSessionId),
               onHistoryUnavailable,
             },
           }),
@@ -2251,7 +2300,9 @@ describe("Mastra memory adapters against the real Native addon", () => {
         threadId: "peer",
         resourceId: first.resourceId,
       });
-      await first.storage.saveMessages({ messages: recent });
+      await fixtureStorage(ws.backend, ws.projectId, "peer").saveMessages({
+        messages: recent,
+      });
       await fixtureDb
         .prepare(
           "UPDATE chat_messages SET content=CAST(content AS BLOB) WHERE id=?",
@@ -2315,6 +2366,11 @@ describe("Mastra memory adapters against the real Native addon", () => {
         operation: "save",
         thread: { id, resourceId: resource, title: id },
       });
+      await startMemoryRun(
+        backend,
+        resource === foreignResource ? otherProject : projectId,
+        id,
+      );
     }
     const index = projectId + ":recall";
     await backend.memoryVectorCreateIndex(index, 2);
@@ -2332,6 +2388,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
     for (const { id, threadId, projectId: owner, vector } of inputs) {
       await backend.memoryMessageWrite({
         operation: "save",
+        ...saveKey(threadId),
         messages: [
           {
             id,
@@ -2398,7 +2455,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
   it("initializes one Native observation generation through independent SDK owners", async () => {
     const { ObservationalMemory } = await import("@mastra/memory/processors");
     const ws = await openSampleWorkspace();
-    const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
+    const storage = fixtureStorage(ws.backend, ws.projectId);
     const resourceId = "observation-resource";
     const threadId = "observation-thread";
     const now = new Date();
@@ -2533,9 +2590,9 @@ describe("Mastra memory adapters against the real Native addon", () => {
 
   it("commits a synchronous SDK observation with its cursor and rejects competing or erased observations", async () => {
     const ws = await openSampleWorkspace();
-    const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
     const resourceId = "observer-resource";
     const threadId = "observer-thread";
+    const storage = fixtureStorage(ws.backend, ws.projectId, threadId);
     const now = new Date("2026-01-01T00:00:00Z");
     await storage.saveResource({
       resource: { id: resourceId, createdAt: now, updatedAt: now },
@@ -2549,6 +2606,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
         updatedAt: now,
       },
     });
+    await startMemoryRun(ws.backend, ws.projectId, threadId);
     const text = "The brass key is in the cellar.";
     const hiddenTool = "synthetic-tool-body";
     const summary = "* 🟡 The cellar holds the brass key.";
@@ -2625,7 +2683,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
         ],
       },
     };
-    await new NativeMemoryStorage(ws.backend, ws.projectId).saveMessages({
+    await fixtureStorage(ws.backend, ws.projectId, threadId).saveMessages({
       messages: [doomed],
     });
     const { messages } = await storage.listMessagesById({
@@ -2686,7 +2744,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
       /superseded/,
     );
     expect(await om.getRecord(threadId, resourceId)).toEqual(reflected);
-    const outside = new NativeMemoryStorage(ws.backend, "another-project");
+    const outside = fixtureStorage(ws.backend, "another-project");
     await expect(
       outside.commitActiveObservations({ ...input, id: reflected.id }),
     ).rejects.toThrow();
@@ -2703,8 +2761,8 @@ describe("Mastra memory adapters against the real Native addon", () => {
     "keeps cleared observation cursors and markers from overwriting a concurrent %s",
     async (action) => {
       const ws = await openSampleWorkspace();
-      const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
       const threadId = "publication-thread";
+      const storage = fixtureStorage(ws.backend, ws.projectId, threadId);
       const resourceId = "publication-resource";
       const at = new Date("2026-01-01T00:00:00Z");
       await storage.saveResource({
@@ -2720,6 +2778,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
           metadata: { authorTag: "keep" },
         },
       });
+      await startMemoryRun(ws.backend, ws.projectId, threadId);
       const { messages } = await storage.saveMessages({
         messages: [
           {
@@ -2852,10 +2911,10 @@ describe("Mastra memory adapters against the real Native addon", () => {
 
   it("keeps new model text appended to its own empty SDK reply and preserves an independently edited reply", async () => {
     const ws = await openSampleWorkspace();
-    const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
-    const author = new NativeMemoryStorage(ws.backend, ws.projectId);
     const resourceId = "empty-reply-resource",
       threadId = "empty-reply-thread";
+    const storage = fixtureStorage(ws.backend, ws.projectId, threadId);
+    const author = fixtureStorage(ws.backend, ws.projectId);
     const at = new Date("2026-01-01T00:00:00Z");
     await storage.saveResource({
       resource: { id: resourceId, createdAt: at, updatedAt: at },
@@ -2869,6 +2928,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
         updatedAt: at,
       },
     });
+    await startMemoryRun(ws.backend, ws.projectId, threadId);
     const head = await storage.initializeObservationalMemory({
       threadId,
       resourceId,
@@ -2960,8 +3020,8 @@ describe("Mastra memory adapters against the real Native addon", () => {
 
   it("recovers a persisted reflection flag at the next turn and preserves a live reflection", async () => {
     const ws = await openSampleWorkspace();
-    const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
     const threadId = "reflection-restart-thread";
+    const storage = fixtureStorage(ws.backend, ws.projectId, threadId);
     const resourceId = "reflection-restart-resource";
     const now = new Date("2026-01-01T00:00:00Z");
     await storage.saveResource({
@@ -3054,9 +3114,10 @@ describe("Mastra memory adapters against the real Native addon", () => {
       audit,
       assertSendAllowed: () => undefined,
     };
+    const key = await startMemoryRun(ws.backend, ws.projectId, threadId);
     const duplicate = await syntheticSummaryEngine(
       ws.backend,
-      new NativeMemoryStorage(ws.backend, ws.projectId),
+      fixtureStorage(ws.backend, ws.projectId, threadId),
       async () => {
         throw new Error("a second reflector must not start");
       },
@@ -3077,6 +3138,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
             backend,
             projectId: ws.projectId,
             chatSessionId: threadId,
+            getSaveRun: () => key,
             summary: {
               language: "en",
               observer: { ...role, send: observer },
@@ -3126,7 +3188,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
 
   it("commits a synchronous SDK reflection once and preserves observations appended during its model call", async () => {
     const ws = await openSampleWorkspace();
-    const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
+    const storage = fixtureStorage(ws.backend, ws.projectId);
     const resourceId = "reflect-resource";
     const threadId = "reflect-thread";
     const now = new Date("2026-01-01T00:00:00Z");
@@ -3264,13 +3326,13 @@ describe("Mastra memory adapters against the real Native addon", () => {
     const { InMemoryStore, MastraCompositeStore } =
       await import("@mastra/core/storage");
     const { Memory } = await import("@mastra/memory");
-    const native = new NativeMemoryStorage(ws.backend, ws.projectId);
+    const threadId = "source-thread";
+    const native = fixtureStorage(ws.backend, ws.projectId, threadId);
     const reference = new InMemoryStore();
     const inMemory = await reference.getStore("memory");
     if (!inMemory) throw new Error("Expected an SDK memory domain");
 
     const resourceId = "thread-copy-resource";
-    const threadId = "source-thread";
     const now = new Date("2026-11-27T00:00:00.000Z");
     const thread = {
       id: threadId,
@@ -3295,6 +3357,8 @@ describe("Mastra memory adapters against the real Native addon", () => {
     });
     for (const storage of [native, inMemory]) {
       await storage.saveThread({ thread });
+      if (storage === native)
+        await startMemoryRun(ws.backend, ws.projectId, threadId);
       await storage.saveMessages({ messages: [message] });
     }
     const sourceArgs = { threadId, resourceId, perPage: false as const };
@@ -3341,16 +3405,13 @@ describe("Mastra memory adapters against the real Native addon", () => {
 
   it("round-trips resource dates and OM, and cascades vector chunks with message deletion", async () => {
     const ws = await openSampleWorkspace();
-    const storage = new NativeMemoryStorage(
-      ws.backend as unknown as NapiMemoryBackendLike,
-      ws.projectId,
-    );
+    const threadId = `mp8b-thread-${Date.now()}`;
+    const storage = fixtureStorage(ws.backend, ws.projectId, threadId);
     const vector = new NativeMemoryVector(
       ws.backend as unknown as NapiMemoryVectorBackendLike,
       ws.projectId,
     );
     const resourceId = `mp8b-resource-${Date.now()}`;
-    const threadId = `mp8b-thread-${Date.now()}`;
     const messageId = `mp8b-message-${Date.now()}`;
     const now = new Date();
 
@@ -3380,6 +3441,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
         metadata: threadFilter.metadata,
       },
     });
+    await startMemoryRun(ws.backend, ws.projectId, threadId);
     const updatedThreadId = `${threadId}-updated`;
     await storage.saveThread({
       thread: {
@@ -3489,10 +3551,10 @@ describe("Mastra memory adapters against the real Native addon", () => {
     const { Agent, createTool, jsonSchema, guard } = kit;
     const { Memory } = await import("@mastra/memory");
     const { MastraCompositeStore } = await import("@mastra/core/storage");
-    const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
-    const reader = new NativeMemoryStorage(ws.backend, ws.projectId);
     const resourceId = "mp9-fixture-resource";
     const threadId = "mp9-fixture-thread";
+    const storage = fixtureStorage(ws.backend, ws.projectId, threadId);
+    const reader = fixtureStorage(ws.backend, ws.projectId);
     const now = new Date();
     await storage.saveResource({
       resource: { id: resourceId, createdAt: now, updatedAt: now },
@@ -3506,6 +3568,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
         updatedAt: now,
       },
     });
+    await startMemoryRun(ws.backend, ws.projectId, threadId);
     const saves = vi.spyOn(storage, "saveMessages");
     const memory = new Memory({
       storage: new MastraCompositeStore({

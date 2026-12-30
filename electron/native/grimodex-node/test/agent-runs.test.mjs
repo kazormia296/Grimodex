@@ -994,7 +994,7 @@ for (const discard of [false, true]) {
   }
 }
 
-test("N-API: 記憶の保存の鍵は対で受け、所有者は Native が決める", async (t) => {
+test("N-API: 鍵なしの新規保存は拒み、鍵は対で受け、所有者は Native が決める", async (t) => {
   const root = tempRoot();
   const backend = await openWorkspace(t, root);
   const save = { operation: "save", messages: [assistant("ordinary")] };
@@ -1007,12 +1007,18 @@ test("N-API: 記憶の保存の鍵は対で受け、所有者は Native が決�
   ]) {
     await assert.rejects(backend.memoryMessageWrite({ ...save, ...key }));
   }
-  const saved = JSON.parse(await backend.memoryMessageWrite(save));
-  assert.equal(saved.messages[0].id, "ordinary");
-  assert.equal("refusedNewMessages" in saved, false);
+  assert.deepEqual(JSON.parse(await backend.memoryMessageWrite(save)), {
+    messages: [],
+    refusedNewMessages: 1,
+  });
   const locks = join(root, "workspace", ".grimodex", "agent-run-owners");
   assert.equal(existsSync(locks) && readdirSync(locks).length > 0, false);
   await backend.agentRunStart(memoryRun);
+  const saved = JSON.parse(
+    await backend.memoryMessageWrite({ ...save, ...memoryKey }),
+  );
+  assert.equal(saved.messages[0].id, "ordinary");
+  assert.equal("refusedNewMessages" in saved, false);
   const owners = readdirSync(locks);
   const content = {
     format: 2,

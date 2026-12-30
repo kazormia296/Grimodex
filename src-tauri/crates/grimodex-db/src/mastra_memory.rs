@@ -1695,7 +1695,7 @@ fn write_message(
                     &project_id,
                     &message.thread_id,
                 )?,
-                None => true,
+                None => false,
             };
             if message.previously_stored || !allowed {
                 *refused += 1;
@@ -3045,7 +3045,7 @@ pub fn observational_memory_write(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use rusqlite::Connection;
     use std::path::Path;
@@ -3193,6 +3193,46 @@ mod tests {
             observation_cycles: Default::default(),
             expected_seed_digest: None,
         }
+    }
+
+    pub(crate) fn start_memory_run(db: &Database, project: &str, session: &str, run: &str) {
+        use crate::agent_runs::{start_run, RunRoute, RunStart};
+        start_run(
+            db,
+            &RunStart {
+                run_id: run,
+                project_id: project,
+                chat_session_id: session,
+                turn_id: "turn",
+                route: RunRoute::Mastra,
+                mastra_memory_turn: true,
+                origin_user_message_id: "fixture-user",
+                origin_assistant_message_id: None,
+                model_provider_id: "provider",
+                model_id: "model",
+                endpoint_hash: "hash",
+                execution_owner: "owner",
+            },
+        )
+        .unwrap();
+    }
+
+    fn recording_db() -> Database {
+        let db = db();
+        start_memory_run(&db, "p1", "s1", "s1");
+        db
+    }
+
+    fn save(db: &Database, run: &str, messages: Vec<MemoryMessageInput>) -> Result<Value> {
+        message_write_with_owner(
+            db,
+            MessageWriteCommand::Save {
+                run_id: Some(run.into()),
+                turn_id: Some("turn".into()),
+                messages,
+            },
+            Some("owner"),
+        )
     }
 
     mod redaction;
@@ -3490,39 +3530,15 @@ mod tests {
 
     #[test]
     fn message_save_skips_unsupported_and_injected_messages_and_preserves_identity() {
-        let db = db();
+        let db = recording_db();
         let mut signal = input("signal", "s1", "signal", "skip");
         let mut injected = input("injected", "s1", "user", "skip");
         injected.is_injected = true;
-        let result = message_write(
-            &db,
-            MessageWriteCommand::Save {
-                run_id: None,
-                turn_id: None,
-                messages: vec![signal.clone(), injected],
-            },
-        )
-        .unwrap();
+        let result = save(&db, "s1", vec![signal.clone(), injected]).unwrap();
         assert_eq!(result["messages"].as_array().unwrap().len(), 0);
         signal = input("m1", "s1", "user", "first");
-        message_write(
-            &db,
-            MessageWriteCommand::Save {
-                run_id: None,
-                turn_id: None,
-                messages: vec![signal],
-            },
-        )
-        .unwrap();
-        message_write(
-            &db,
-            MessageWriteCommand::Save {
-                run_id: None,
-                turn_id: None,
-                messages: vec![input("m1", "s1", "user", "changed")],
-            },
-        )
-        .unwrap();
+        save(&db, "s1", vec![signal]).unwrap();
+        save(&db, "s1", vec![input("m1", "s1", "user", "changed")]).unwrap();
         let row: (String, String, String) = db
             .with_conn(|conn| {
                 Ok(conn.query_row(
@@ -3533,15 +3549,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(row, ("s1".into(), "user".into(), CREATED.into()));
-        let error = message_write(
-            &db,
-            MessageWriteCommand::Save {
-                run_id: None,
-                turn_id: None,
-                messages: vec![input("m1", "s2", "user", "collision")],
-            },
-        )
-        .unwrap_err();
+        let error = save(&db, "s1", vec![input("m1", "s2", "user", "collision")]).unwrap_err();
         assert!(matches!(
             error.downcast_ref::<MemoryRefusal>(),
             Some(MemoryRefusal::ScopeMismatch)
@@ -3550,16 +3558,8 @@ mod tests {
 
     #[test]
     fn captured_message_save_updates_parts_without_changing_body() {
-        let db = db();
-        message_write(
-            &db,
-            MessageWriteCommand::Save {
-                run_id: None,
-                turn_id: None,
-                messages: vec![input("captured", "s1", "user", "original")],
-            },
-        )
-        .unwrap();
+        let db = recording_db();
+        save(&db, "s1", vec![input("captured", "s1", "user", "original")]).unwrap();
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO nir1_generation_message_versions(id,project_id,session_id,message_id,origin,body_digest,created_at_ms) VALUES ('version-captured','p1','s1','captured','human','sha256:test',1)",
@@ -3568,13 +3568,10 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        message_write(
+        save(
             &db,
-            MessageWriteCommand::Save {
-                run_id: None,
-                turn_id: None,
-                messages: vec![input("captured", "s1", "user", "replacement")],
-            },
+            "s1",
+            vec![input("captured", "s1", "user", "replacement")],
         )
         .unwrap();
         let values: (String, String) = db.with_conn(|conn| Ok(conn.query_row(
@@ -3651,18 +3648,15 @@ mod tests {
 
     #[test]
     fn message_reads_tie_break_by_id_and_never_expose_local_sessions() {
-        let db = db();
+        let db = recording_db();
         db.with_conn(|conn| { conn.execute("INSERT INTO chat_messages (id,session_id,role,content,created_at) VALUES ('private','nir1-local-private','user','secret',?1)", [CREATED])?; Ok(()) }).unwrap();
-        message_write(
+        save(
             &db,
-            MessageWriteCommand::Save {
-                run_id: None,
-                turn_id: None,
-                messages: vec![
-                    input("z", "s1", "assistant", "z"),
-                    input("a", "s1", "assistant", "a"),
-                ],
-            },
+            "s1",
+            vec![
+                input("z", "s1", "assistant", "z"),
+                input("a", "s1", "assistant", "a"),
+            ],
         )
         .unwrap();
         let result = message_read(
@@ -3696,26 +3690,16 @@ mod tests {
             .as_array()
             .unwrap()
             .is_empty());
-        let collision = message_write(
-            &db,
-            MessageWriteCommand::Save {
-                run_id: None,
-                turn_id: None,
-                messages: vec![input("private", "s1", "user", "overwrite")],
-            },
-        )
-        .unwrap_err();
+        let collision =
+            save(&db, "s1", vec![input("private", "s1", "user", "overwrite")]).unwrap_err();
         assert!(matches!(
             collision.downcast_ref::<MemoryRefusal>(),
             Some(MemoryRefusal::ScopeMismatch)
         ));
-        let error = message_write(
+        let error = save(
             &db,
-            MessageWriteCommand::Save {
-                run_id: None,
-                turn_id: None,
-                messages: vec![input("private", "nir1-local-private", "user", "no")],
-            },
+            "s1",
+            vec![input("private", "nir1-local-private", "user", "no")],
         )
         .unwrap_err();
         assert!(matches!(
@@ -3784,19 +3768,10 @@ mod tests {
 
     #[test]
     fn delete_messages_groups_ids_and_refuses_pending_generation_atomically() {
-        let db = db();
-        message_write(
-            &db,
-            MessageWriteCommand::Save {
-                run_id: None,
-                turn_id: None,
-                messages: vec![
-                    input("m1", "s1", "user", "one"),
-                    input("m2", "s2", "user", "two"),
-                ],
-            },
-        )
-        .unwrap();
+        let db = recording_db();
+        start_memory_run(&db, "p1", "s2", "s2");
+        save(&db, "s1", vec![input("m1", "s1", "user", "one")]).unwrap();
+        save(&db, "s2", vec![input("m2", "s2", "user", "two")]).unwrap();
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO nir1_generation_attempts(id,project_id,session_id,binding_json,payload_digest,input_digest,created_at_ms,expires_at_ms) VALUES ('attempt-s2','p1','s2','{}','payload','input',1,2)",
