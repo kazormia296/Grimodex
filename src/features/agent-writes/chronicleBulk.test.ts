@@ -106,6 +106,7 @@ describe("uiMutateChronicleBulk", () => {
         projectId: "project-1",
         sessionId: "session-1",
         surface: "manual",
+        origin: "human",
         operations: [
           { kind: "eventDelete", eventId: "e1", baseVersion: 2 },
           { kind: "eventClearDate", eventId: "e2", baseVersion: 3 },
