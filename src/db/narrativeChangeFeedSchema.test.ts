@@ -63,8 +63,8 @@ describe("narrative maintenance Change Feed schema (SCHEMA 22)", () => {
     // SCHEMA 57 は Native 専用の Codex 文脈の文と消去の印を追加する。
     // SCHEMA 58 は出来事の日付の由来と、時間軸が未確定の組を追加する。
     // SCHEMA 59 は Native 専用のゴミ箱の紐づけの表を追加する。
-    // SCHEMA 61 は Native 専用のプロットの予定表を追加する。
-    expect(contractJson.schemaVersion).toBe(61);
+    // SCHEMA 60 は Native 専用のプロットの予定表を追加する。
+    expect(contractJson.schemaVersion).toBe(60);
     expect(
       contractJson.tables.narrative_change_transactions.columns
         .source_change_event_uid,

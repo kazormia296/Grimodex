@@ -336,17 +336,17 @@ fn check_upgrade(entry: Entry, marker: i32, damage: &str, route: Route) -> anyho
 fn migration_routes_preserve_existing_data() -> anyhow::Result<()> {
     use Route::*;
     let mut cases = vec![
-        (61, "", Current),
-        (61, NO_CONTEXT, Current),
-        (61, "DROP INDEX uq_narrative_author_orders_semantic_key", Full),
+        (60, "", Current),
+        (60, NO_CONTEXT, Current),
+        (60, "DROP INDEX uq_narrative_author_orders_semantic_key", Full),
         (
-            61,
+            60,
             "DROP TRIGGER grimodex_clock_narrative_author_orders_ai",
             Full,
         ),
-        (61, "DROP TABLE narrative_author_orders", Full),
-        (61, "ALTER TABLE events DROP COLUMN date_origin", Full),
-        (61, NO_VERSION, Reject),
+        (60, "DROP TABLE narrative_author_orders", Full),
+        (60, "ALTER TABLE events DROP COLUMN date_origin", Full),
+        (60, NO_VERSION, Reject),
         (59, "", Differential),
         (59, "", Stamp),
         (58, "", Differential),
@@ -376,7 +376,7 @@ fn migration_routes_preserve_existing_data() -> anyhow::Result<()> {
         (54, "", Differential),
         (53, "", Differential),
     ];
-    for marker in [58, 59, 61] {
+    for marker in [58, 59, 60] {
         cases.push((
             marker,
             "ALTER TABLE events DROP COLUMN author_reveal_scene_id",
