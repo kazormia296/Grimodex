@@ -23,19 +23,29 @@ export async function loadProjectAttributionStats(
 ): Promise<Record<string, AttributionStats>> {
   if (sceneIds.length === 0) return {};
 
-  const [spans, nodes] = await Promise.all([
+  const spans = await db
+    .select()
+    .from(authorshipSpans)
+    .where(inArray(authorshipSpans.nodeId, sceneIds));
+  const contentSceneIds = [
+    ...new Set(
+      spans
+        .filter((span) => span.source === "ai" || span.source === "unknown")
+        .map((span) => span.nodeId)
+        .filter((id): id is string => id !== null),
+    ),
+  ];
+  const [nodes, contentNodes] = await Promise.all([
     db
-      .select()
-      .from(authorshipSpans)
-      .where(inArray(authorshipSpans.nodeId, sceneIds)),
-    db
-      .select({
-        id: treeNodes.id,
-        charCount: treeNodes.charCount,
-        content: treeNodes.content,
-      })
+      .select({ id: treeNodes.id, charCount: treeNodes.charCount })
       .from(treeNodes)
       .where(inArray(treeNodes.id, sceneIds)),
+    contentSceneIds.length > 0
+      ? db
+          .select({ id: treeNodes.id, content: treeNodes.content })
+          .from(treeNodes)
+          .where(inArray(treeNodes.id, contentSceneIds))
+      : Promise.resolve([]),
   ]);
 
   const result: Record<string, AttributionStats> = {};
@@ -51,7 +61,7 @@ export async function loadProjectAttributionStats(
   }
 
   const beatRanges = new Map<string, [number, number][]>();
-  for (const node of nodes) {
+  for (const node of contentNodes) {
     beatRanges.set(node.id, sceneBeatRanges(node.content));
   }
 

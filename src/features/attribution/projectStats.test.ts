@@ -1,7 +1,10 @@
 // @vitest-environment happy-dom
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { dbSelectMock } = vi.hoisted(() => ({ dbSelectMock: vi.fn() }));
+const { dbSelectMock, contentSelectMock } = vi.hoisted(() => ({
+  dbSelectMock: vi.fn(),
+  contentSelectMock: vi.fn(),
+}));
 
 vi.mock("@/db/client", () => ({
   db: {
@@ -30,10 +33,20 @@ type NodeCharRow = { id: string; charCount: number; content?: string };
 
 function setupDb(spanRows: SpanRow[], nodeRows: NodeCharRow[]): void {
   dbSelectMock.mockImplementation((fields?: unknown) => {
-    const isCharCountQuery = fields != null && typeof fields === "object";
+    const selection = fields as
+      | { charCount?: unknown; content?: unknown }
+      | undefined;
+    if (selection?.content) contentSelectMock();
+    const rows = selection?.charCount
+      ? selection?.content
+        ? nodeRows
+        : nodeRows.map(({ id, charCount }) => ({ id, charCount }))
+      : selection?.content
+        ? nodeRows.filter((node) => node.content !== undefined)
+        : spanRows;
     return {
       from: () => ({
-        where: () => Promise.resolve(isCharCountQuery ? nodeRows : spanRows),
+        where: () => Promise.resolve(rows),
       }),
     };
   });
@@ -52,6 +65,47 @@ function span(
 describe("loadProjectAttributionStats", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    contentSelectMock.mockClear();
+  });
+
+  it("does not fetch content for scenes without AI or unknown spans", async () => {
+    setupDb(
+      [span("human-only", 1, 5, "human")],
+      [
+        { id: "no-spans", charCount: 10 },
+        { id: "human-only", charCount: 10 },
+      ],
+    );
+
+    await loadProjectAttributionStats(["no-spans", "human-only"]);
+
+    expect(contentSelectMock).not.toHaveBeenCalled();
+  });
+
+  it("fetches content for AI and unknown spans and excludes beat-contained unknown text", async () => {
+    const content = JSON.stringify({
+      type: "doc",
+      content: [
+        { type: "sceneBeat", content: [{ type: "text", text: "beat" }] },
+      ],
+    });
+    setupDb(
+      [span("ai-scene", 1, 3, "ai"), span("unknown-scene", 1, 5, "unknown")],
+      [
+        { id: "ai-scene", charCount: 8, content },
+        { id: "unknown-scene", charCount: 8, content },
+      ],
+    );
+
+    const result = await loadProjectAttributionStats([
+      "ai-scene",
+      "unknown-scene",
+    ]);
+
+    expect(contentSelectMock).toHaveBeenCalledOnce();
+    expect(result["unknown-scene"]?.unknown).toBe(0);
+    expect(result["unknown-scene"]?.human).toBe(8);
+    expect(result["ai-scene"]?.ai).toBe(0);
   });
 
   it("uses char_count as total when there are no spans", async () => {
