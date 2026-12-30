@@ -3784,6 +3784,61 @@ mod tests {
         })
     }
 
+    fn recording_db() -> Result<Database> {
+        use crate::agent_runs::{start_run, RunRoute, RunStart};
+
+        let db = db();
+        start_run(
+            &db,
+            &RunStart {
+                run_id: "s1",
+                project_id: "p1",
+                chat_session_id: "s1",
+                turn_id: "turn",
+                route: RunRoute::Mastra,
+                mastra_memory_turn: true,
+                origin_user_message_id: "origin-user",
+                origin_assistant_message_id: None,
+                model_provider_id: "provider",
+                model_id: "model",
+                endpoint_hash: "hash",
+                execution_owner: "owner",
+            },
+        )?;
+        Ok(db)
+    }
+
+    #[test]
+    fn same_id_completion_on_author_body_clears_marks() -> Result<()> {
+        recording_db()?.with_conn(|conn| {
+            let mut first = input("m1", "s1", "assistant", "author edit");
+            let interrupted = json!({
+                "stopped": true, "stop_reason": "approval_timeout", "resuming": true
+            });
+            first.content["metadata"] = interrupted.clone();
+            write_message(conn, first, Some(("s1", "turn")), Some("owner"), &mut 0)?
+                .expect("saved");
+            conn.execute(
+                "DELETE FROM mastra_message_parts WHERE message_id = 'm1'",
+                [],
+            )?;
+            assert_eq!(stored_parts_text(conn, "m1")?, None);
+            assert_eq!(row_metadata(conn)?, interrupted);
+
+            let next = input("m1", "s1", "assistant", "different reply");
+            write_message_with_completion(conn, next, None, None, &mut 0, true)?
+                .expect("completed");
+            let body: String = conn.query_row(
+                "SELECT content FROM chat_messages WHERE id = 'm1'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(body, "author edit");
+            assert_eq!(row_metadata(conn)?, json!({"finalized": true}));
+            Ok(())
+        })
+    }
+
     #[test]
     fn same_id_replacement_keeps_marks_and_explicit_completion_keeps_other_reasons() -> Result<()> {
         db().with_conn(|conn| {
