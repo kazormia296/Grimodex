@@ -242,6 +242,7 @@ it.each<{
   name: string;
   id: string;
   moves?: [typeof scene, string | null][];
+  separateDelivery?: boolean;
   created?: typeof folder;
   deletedIds?: unknown[];
   nodes?: (typeof scene)[];
@@ -256,6 +257,22 @@ it.each<{
     name: "同じ組の移動先を削除",
     id: destination.id,
     moves: [[nested, destination.id]],
+  },
+  {
+    name: "次の配信組で移動先を削除しても前の組の移動から推定しない",
+    id: destination.id,
+    moves: [[nested, destination.id]],
+    separateDelivery: true,
+    keep: true,
+  },
+  {
+    name: "章と移動先の親が循環しても元の祖先の削除で稿を解放しない",
+    id: folder.id,
+    moves: [
+      [chapter, destination.id],
+      [destination, chapter.id],
+    ],
+    keep: true,
   },
   {
     name: "同じ組で章を移動して移動先を削除",
@@ -344,6 +361,7 @@ it.each<{
     id,
     nodes = [],
     moves = [],
+    separateDelivery,
     created,
     deletedIds,
     keep,
@@ -355,7 +373,7 @@ it.each<{
   }) => {
     setCurrentWorkspaceIdentity(workspace);
     const projectId = scene.projectId;
-    publishCurrentProjectId(otherProject ? "another" : projectId);
+    publishCurrentProjectId(projectId);
     useTreeStore.setState({
       projectId,
       hydratedWorkspaceOpenRevision: workspace.openRevision,
@@ -403,7 +421,7 @@ it.each<{
       payload: object,
     ) => ({
       id: sequence,
-      projectId,
+      projectId: otherProject ? "another" : projectId,
       sequence,
       eventUid: `tree-${sequence}`,
       sessionId: "external",
@@ -436,6 +454,11 @@ it.each<{
       if (otherRevision)
         setCurrentWorkspaceIdentity({ ...workspace, openRevision: 42 });
       if (saving) expect(screen.getByRole("textbox")).toBe(input);
+      if (separateDelivery) {
+        const movesOnly = events.splice(0, events.length - 1);
+        await act(() => processExternalEventsForTest(movesOnly, projectId));
+        expect(getBeatDraft(field(null))?.failed).toBe(true);
+      }
       await act(() => processExternalEventsForTest(events, projectId));
       if (loading) expect(getBeatDraft(field(null))?.failed).toBe(true);
       if (saving) {
