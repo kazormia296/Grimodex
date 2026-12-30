@@ -1,9 +1,13 @@
 /**
  * adapter の方針（Mastra 移行 MP-2）：対象 provider、usage の会計、stopReason の写像、再試行しない固定、error。
  *
- * - Agent の道具の回（省略・native）、記憶の要約・見直し、1 往復は 7 提供元。
+ * - 通常 Agent の native 明示時、記憶の要約・見直し、1 往復は 7 提供元。
  * - 再試行しない（GDX-POLICY-001：副作用を盲目的に再試行しない）。
  */
+import {
+  MASTRA_AGENT_TURN_BASE_PROVIDERS,
+  MASTRA_AGENT_TURN_PROVIDERS,
+} from "../../shared/mastraAgentTurnWire.js";
 import {
   isBackgroundMemoryRole,
   type BackgroundMemoryRole,
@@ -102,19 +106,7 @@ export type AgentModelErrorKind =
 
 // ---- provider ------------------------------------------------------------
 
-/** 用途の指定がない固定経路と Hermes の回は従来の 3 提供元に限る。 */
-const DEFAULT_AGENT_SUPPORTED_PROVIDERS = [
-  "anthropic",
-  "openai",
-  "openrouter",
-] as const;
-export const AGENT_SUPPORTED_PROVIDERS = [
-  ...DEFAULT_AGENT_SUPPORTED_PROVIDERS,
-  "ollama",
-  "openai-compatible",
-  "sakana",
-  "ai-novelist",
-] as const;
+export const AGENT_SUPPORTED_PROVIDERS = MASTRA_AGENT_TURN_PROVIDERS;
 export type AgentSupportedProvider = (typeof AGENT_SUPPORTED_PROVIDERS)[number];
 
 export function isSupportedAgentProvider(
@@ -133,20 +125,35 @@ export function assertRoundTripProvider(provider: unknown): RoundTripProvider {
   );
 }
 
-/** 固定経路の用途は Main が指定する。SDK の道具設定では許可範囲を広げない。 */
-export function assertSupportedAgentProvider(
-  provider: unknown,
-  turn?: Pick<AgentRoute, "resolvedToolProtocol" | "apiVariant">,
-  fixed?: { readonly memoryRole?: BackgroundMemoryRole },
-): AgentSupportedProvider {
+type ProviderRoute = Pick<AgentRoute, "resolvedToolProtocol" | "apiVariant">;
+type FixedRoute = { readonly memoryRole?: BackgroundMemoryRole };
+
+/** 省略時は Native が Hermes を選ぶことがある。固定経路の用途は Main だけが指定する。 */
+export function allowedAgentProviders(
+  route: Partial<ProviderRoute> & { readonly provider: unknown },
+  agentOff?: true,
+  fixed?: FixedRoute,
+): readonly AgentSupportedProvider[] {
   const extended = fixed
     ? isBackgroundMemoryRole(fixed.memoryRole)
-    : turn?.resolvedToolProtocol === undefined ||
-      turn.resolvedToolProtocol === "native";
-  const providers =
-    extended && (provider !== "ai-novelist" || turn?.apiVariant === "v1")
-      ? AGENT_SUPPORTED_PROVIDERS
-      : DEFAULT_AGENT_SUPPORTED_PROVIDERS;
+    : !agentOff && route.resolvedToolProtocol === "native";
+  return extended &&
+    (route.provider !== "ai-novelist" || route.apiVariant === "v1")
+    ? AGENT_SUPPORTED_PROVIDERS
+    : MASTRA_AGENT_TURN_BASE_PROVIDERS;
+}
+
+export function assertSupportedAgentProvider(
+  provider: unknown,
+  turn?: ProviderRoute,
+  fixed?: FixedRoute,
+  agentOff?: true,
+): AgentSupportedProvider {
+  const providers = allowedAgentProviders(
+    { ...turn, provider },
+    agentOff,
+    fixed,
+  );
   const supported = providers.find((name) => name === provider);
   if (supported) return supported;
   throw new AgentModelError(

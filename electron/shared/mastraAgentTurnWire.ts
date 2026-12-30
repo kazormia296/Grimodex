@@ -108,11 +108,13 @@ export const MASTRA_AGENT_TURN_REFUSAL_REASONS = [
 export type MastraAgentTurnRefusalReason =
   (typeof MASTRA_AGENT_TURN_REFUSAL_REASONS)[number];
 
-/** The providers the adapter handles (`electron/main/mastra/agentModelPolicy.ts`, U-6). */
-export const MASTRA_AGENT_TURN_PROVIDERS = [
+export const MASTRA_AGENT_TURN_BASE_PROVIDERS = [
   "anthropic",
   "openai",
   "openrouter",
+] as const;
+export const MASTRA_AGENT_TURN_PROVIDERS = [
+  ...MASTRA_AGENT_TURN_BASE_PROVIDERS,
   "ollama",
   "openai-compatible",
   "sakana",
@@ -779,13 +781,17 @@ function isBoundedJsonObject(value: unknown): boolean {
 
 function parseRoute(
   value: unknown,
+  agentOff: boolean,
 ): MastraAgentTurnParse<MastraAgentTurnRoute> {
   const entries = plainEntries(value);
   if (entries === null) return fail("route");
   const issue = keyIssue(entries, ROUTE_REQUIRED_KEYS, ROUTE_OPTIONAL_KEYS);
   if (issue !== null) return fail(issue === "missing-key" ? "route" : issue);
   const provider = entries.get("provider");
-  if (!(MASTRA_AGENT_TURN_PROVIDERS as readonly unknown[]).includes(provider)) {
+  const providers = agentOff
+    ? MASTRA_AGENT_TURN_BASE_PROVIDERS
+    : MASTRA_AGENT_TURN_PROVIDERS;
+  if (!providers.some((name) => name === provider)) {
     return fail("provider");
   }
   const checks: ReadonlyArray<readonly [string, (value: unknown) => boolean]> =
@@ -979,7 +985,10 @@ export function parseMastraAgentTurnStartRequest(
   if (!isScopeId(entries.get("userMessageId"))) return fail("user-message-id");
   const messages = parseMessages(entries.get("messages"));
   if (!messages.ok) return messages;
-  const route = parseRoute(entries.get("route"));
+  const route = parseRoute(
+    entries.get("route"),
+    entries.get("agentOff") === true,
+  );
   if (!route.ok) return route;
   // The cache segments and the volatile tail are model-visible text too: they
   // count toward the same total as the messages.

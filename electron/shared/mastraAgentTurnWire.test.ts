@@ -156,6 +156,30 @@ it("Agent オフの明示は true と道具なしの組だけ受ける", () => {
   }
 });
 
+it.each(["anthropic", "openai", "openrouter"])(
+  "Agent オフでも %s を受ける",
+  (provider) => {
+    expect(issueOf(start({ agentOff: true, route: route({ provider }) }))).toBe(
+      null,
+    );
+  },
+);
+
+it.each(["ollama", "openai-compatible", "sakana", "ai-novelist"])(
+  "Agent オフでは native でも %s を断る",
+  (provider) => {
+    const request = start({
+      agentOff: true,
+      route: route({
+        provider,
+        apiVariant: provider === "ai-novelist" ? "v1" : null,
+        resolvedToolProtocol: "native",
+      }),
+    });
+    expect(issueOf(request)).toBe("provider");
+  },
+);
+
 function question(overrides: Record<string, unknown> = {}) {
   return {
     turnId: TURN_ID,

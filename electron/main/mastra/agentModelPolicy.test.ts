@@ -17,8 +17,15 @@ it("Agent の wire と変換の提供元は順序も一致する", () => {
 });
 
 it.each(["anthropic", "openai", "openrouter"])(
-  "%s は用途未指定の固定経路でも許可する",
+  "%s は省略・Hermes・用途未指定の固定経路でも許可する",
   (provider) => {
+    expect(assertSupportedAgentProvider(provider)).toBe(provider);
+    expect(
+      assertSupportedAgentProvider(provider, {
+        apiVariant: null,
+        resolvedToolProtocol: "hermes",
+      }),
+    ).toBe(provider);
     expect(
       assertSupportedAgentProvider(provider, { apiVariant: null }, {}),
     ).toBe(provider);
@@ -66,6 +73,21 @@ function fakeTransport() {
     },
   };
 }
+
+it.each(added)("Agent オフでは native でも %s に送らない", async (provider) => {
+  const transport = fakeTransport();
+  const { model } = createAgentLanguageModel({ ...transport, agentOff: true });
+  await expect(
+    model.doGenerate({
+      prompt: [],
+      providerOptions: grimodexProviderOptions(
+        options(provider, provider === "ai-novelist" ? "v1" : null),
+      ),
+    }),
+  ).rejects.toMatchObject({ kind: "unsupported-provider" });
+  expect(transport.audit.begin).not.toHaveBeenCalled();
+  expect(transport.send).not.toHaveBeenCalled();
+});
 
 it.each(added)("%s は用途未指定の固定経路では送らない", async (provider) => {
   const transport = fakeTransport();

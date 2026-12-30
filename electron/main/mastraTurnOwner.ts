@@ -37,7 +37,6 @@ import { MAIN_READ_CALLER_TIMEOUT_MS } from "../shared/ipcCallerTimeouts.js";
 import type { SingleShotRoundTrip } from "./mastraSingleShot.js";
 import {
   mastraAgentTurnRefusalValue,
-  MASTRA_AGENT_TURN_PROVIDERS,
   MASTRA_AGENT_TURN_START_COMMAND,
   type MastraAgentTurnProgressUsage,
   type MastraAgentTurnProgressEvent,
@@ -104,7 +103,10 @@ import {
 } from "../shared/mastraUiToolDefinitions.js";
 import type * as MastraTurnReadBindings from "./mastraTurnReadBindings.js";
 import type { CoreTokenizer } from "../shared/mastraRead/tokenizer.js";
-import { isAgentModelError } from "./mastra/agentModelPolicy.js";
+import {
+  allowedAgentProviders,
+  isAgentModelError,
+} from "./mastra/agentModelPolicy.js";
 import {
   createAgentLoopRuleState,
   getAgentLimitReason,
@@ -2076,13 +2078,11 @@ export function createMastraTurnOwner(
   ): Promise<MastraAgentTurnStartResult> {
     const refused = admissionRefusal(context);
     if (refused !== null) return refused;
-    const { model, provider, apiVariant } = request.route;
+    const { model, provider } = request.route;
     if (
       typeof model !== "string" ||
       model.trim() === "" ||
-      (!request.agentOff &&
-        (!MASTRA_AGENT_TURN_PROVIDERS.includes(provider) ||
-          (provider === "ai-novelist" && apiVariant !== "v1")))
+      !allowedAgentProviders(request.route, request.agentOff).includes(provider)
     ) {
       return refusal("invalid");
     }
