@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import type { TreeNodeData } from "@/features/tree/types";
 import { isElectron } from "@/lib/tauri";
 import {
@@ -12,6 +12,10 @@ export interface ChronicleTemporalView {
   inputs: ChronicleTemporalInputsV1 | null;
   relations: EventRelationRow[];
   error: Error | null;
+  /** 書き込みの直前の照合に使う、今の値の読み取り。画面の値は変えない。 */
+  readLatest: () => Promise<ChronicleTemporalInputsV1 | null>;
+  /** 画面の値を読み直す。読み直しの間は前の値を残す。 */
+  reload: () => void;
 }
 
 export function useChronicleTemporalInputs(
@@ -31,8 +35,7 @@ export function useChronicleTemporalInputs(
             (node) =>
               node.projectId === projectId &&
               node.nodeType === "scene" &&
-              !node.archivedAt &&
-              node.chronicleStartTime != null,
+              !node.archivedAt,
           )
           .map((node) => [
             node.id,
@@ -85,6 +88,15 @@ export function useChronicleTemporalInputs(
     : null;
   const key = scopeKey ? `${scopeKey}:${eventRevision}:${sceneRevision}` : null;
   const workspacePath = scope?.workspacePath;
+  const [reloadCount, setReloadCount] = useState(0);
+  const reload = useCallback(() => setReloadCount((count) => count + 1), []);
+  const readLatest = useCallback(
+    async () =>
+      enabled && workspacePath && projectId && isElectron()
+        ? readChronicleTemporalInputs(workspacePath, projectId)
+        : null,
+    [enabled, workspacePath, projectId],
+  );
 
   useEffect(() => {
     if (!enabled || !key || !workspacePath || !projectId || !isElectron()) {
@@ -109,11 +121,13 @@ export function useChronicleTemporalInputs(
     return () => {
       cancelled = true;
     };
-  }, [enabled, key, scopeKey, projectId, workspacePath]);
+  }, [enabled, key, scopeKey, projectId, workspacePath, reloadCount]);
 
   return {
     inputs: key && loaded?.scopeKey === scopeKey ? loaded.inputs : null,
     relations,
     error: key && errorState?.key === key ? errorState.error : null,
+    readLatest,
+    reload,
   };
 }

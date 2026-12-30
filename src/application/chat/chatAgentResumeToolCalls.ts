@@ -1,4 +1,4 @@
-import { chatToolRecordParams } from "@/../electron/shared/chatFigureTool";
+import { chatToolRecordParams } from "@/../electron/shared/chatDisplayTurn";
 import { parseStoredChatPage } from "@/../electron/shared/chatPage";
 import { PAGE_SHOWN, SHOW_PAGE } from "@/../electron/shared/chatPageTool";
 import type { ToolCallRecord } from "@/features/chat/agent/agentTypes";
