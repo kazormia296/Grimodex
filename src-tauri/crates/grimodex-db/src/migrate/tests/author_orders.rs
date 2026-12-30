@@ -399,6 +399,44 @@ fn migration_routes_preserve_existing_data() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn scene_event_rows_survive_upgrade_from_v59_as_unclassified() -> anyhow::Result<()> {
+    let db = Database::new(std::path::Path::new(":memory:"))?;
+    db.migrate()?;
+    db.with_conn(|conn| {
+        seed(conn)?;
+        conn.execute_batch(
+            "ALTER TABLE scene_events DROP COLUMN kind;
+             INSERT INTO tree_nodes(id,project_id,node_type) VALUES ('s2','p','scene');
+             INSERT INTO events(id,project_id,title,start_time,start_granularity,precision)
+                 VALUES ('e2','p','second',43,'day','unknown');
+             INSERT INTO scene_events(scene_id,event_id,incarnation_token)
+                 VALUES ('s','e','original'), ('s2','e2','original2');
+             PRAGMA user_version=59;",
+        )?;
+        assert!(!has_current_schema_checkpoint_invariants(conn)?);
+        Ok(())
+    })?;
+
+    db.migrate()?;
+    db.with_conn(|conn| {
+        assert_eq!(version(conn)?, grimodex_core::SCHEMA_VERSION);
+        let mut stmt = conn.prepare(
+            "SELECT scene_id, event_id, incarnation_token, kind FROM scene_events ORDER BY scene_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        for (scene, event, token) in [("s", "e", "original"), ("s2", "e2", "original2")] {
+            let row = rows.next()?.expect("missing scene-event link");
+            assert_eq!(row.get::<_, String>(0)?, scene);
+            assert_eq!(row.get::<_, String>(1)?, event);
+            assert_eq!(row.get::<_, String>(2)?, token);
+            assert_eq!(row.get::<_, String>(3)?, "unclassified");
+        }
+        assert!(rows.next()?.is_none());
+        Ok(())
+    })
+}
+
 /// 最新の版で一意の索引・context_mode が欠けた DB を開いても、既に入っている由来と組の行は残る。
 /// 欠けた context_mode は fast 経路では直らないので、この試験は値の残存だけを見る。
 #[test]
