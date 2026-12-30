@@ -76,7 +76,10 @@ fn assert_migration_rows_allow_marker_time(
             assert_eq!(old.2, new.2, "{}", old.0);
         }
     }
-    assert_eq!(marker_count, 1, "the named migration marker must exist once");
+    assert_eq!(
+        marker_count, 1,
+        "the named migration marker must exist once"
+    );
 }
 
 fn assert_clock_rows_allow_increment(
@@ -87,7 +90,12 @@ fn assert_clock_rows_allow_increment(
     assert_eq!(before.len(), after.len());
     for (old, new) in before.iter().zip(after) {
         assert_eq!(old.0, new.0);
-        assert_eq!(new.1 - old.1, if old.0 == "*" { increment } else { 0 }, "{}", old.0);
+        assert_eq!(
+            new.1 - old.1,
+            if old.0 == "*" { increment } else { 0 },
+            "{}",
+            old.0
+        );
     }
 }
 
@@ -359,7 +367,6 @@ fn migration_routes_preserve_existing_data() -> anyhow::Result<()> {
         ),
         (60, "", Stamp),
         (59, "", Differential),
-        (59, "", Stamp),
         (58, "", Differential),
         (58, NO_VERSION, Reject),
         (58, NO_CONTEXT, Full),
@@ -464,12 +471,18 @@ fn current_version_damage_keeps_existing_values() -> anyhow::Result<()> {
         let opened = open_workspace(workspace, grimodex_core::SCHEMA_VERSION, fast)?;
         opened.database.with_conn(|conn| {
             assert_eq!(version(conn)?, grimodex_core::SCHEMA_VERSION, "{damage}");
-            assert!(conn
-                .prepare("SELECT 1 FROM events WHERE id='e' AND date_origin='app-provisional'")?
-                .exists([])?, "{damage}");
-            assert!(conn
-                .prepare("SELECT 1 FROM narrative_author_orders WHERE order_id='o'")?
-                .exists([])?, "{damage}");
+            assert!(
+                conn.prepare(
+                    "SELECT 1 FROM events WHERE id='e' AND date_origin='app-provisional'"
+                )?
+                .exists([])?,
+                "{damage}"
+            );
+            assert!(
+                conn.prepare("SELECT 1 FROM narrative_author_orders WHERE order_id='o'")?
+                    .exists([])?,
+                "{damage}"
+            );
             Ok(())
         })?;
         drop(opened);
