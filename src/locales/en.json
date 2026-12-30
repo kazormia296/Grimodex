@@ -6445,6 +6445,12 @@
       "unknownThread": "(unknown thread)"
     }
   },
+  "phaseSourcePicker": {
+    "choices": "Source choices",
+    "confirm": "Confirm",
+    "emptyQuote": "The quote is empty",
+    "noScene": "No scene"
+  },
   "chronicle": {
     "newEvent": "New event",
     "untitled": "Untitled event",

@@ -6393,6 +6393,12 @@
       "unknownThread": "（不明なスレッド）"
     }
   },
+  "phaseSourcePicker": {
+    "choices": "出典候補",
+    "confirm": "確定",
+    "emptyQuote": "引用が空です",
+    "noScene": "場面がありません"
+  },
   "chronicle": {
     "newEvent": "新しいイベント",
     "untitled": "無題のイベント",
