@@ -1047,7 +1047,16 @@ export function SnippetDetailContent({
     const titleChanged =
       titleDirtyRef.current &&
       !draftBase.same("title", titleRef.current.trim() || snippet.title);
-    const contentChanged = contentDirtyRef.current && !matchesSavedBody("keep");
+    // 数字のルビや文字中の改行は、保存した HTML を読み直すと doc が変わる。
+    const revertedToSavedHtml =
+      contentDirtyRef.current &&
+      !!editor &&
+      !editor.isDestroyed &&
+      editor.getHTML() === draftBase.saved.content;
+    const contentChanged =
+      contentDirtyRef.current &&
+      !revertedToSavedHtml &&
+      !matchesSavedBody("keep");
     for (const [field, changed] of [
       ["title", titleChanged],
       ["content", contentChanged],
@@ -1066,6 +1075,9 @@ export function SnippetDetailContent({
       useEditorSessionStore
         .getState()
         .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
+      // 戻した本文の保存予約だけを取り消し、外の本文が変わっていれば帯を残す。
+      if (revertedToSavedHtml && !draftBase.same("content", latest.content))
+        return false;
     }
     resumeAutoSave();
     if (titleChanged || (!bodyBlockedRef.current && keepContent)) {
@@ -1182,7 +1194,7 @@ export function SnippetDetailContent({
             setIsReloading(true);
             return bumpReloadNonce(draftConflictKey);
           }
-          await handleKeepMine();
+          if ((await handleKeepMine()) === false) return false;
           draft.drop();
         }}
       />

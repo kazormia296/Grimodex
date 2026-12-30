@@ -297,6 +297,48 @@ describe("断片の本文を打って戻した時の保存", () => {
     expect(detail.onSave).not.toHaveBeenCalled();
   });
 
+  it.each([
+    [
+      "数字のルビ",
+      { type: "ruby", attrs: { base: "12", annotation: "じゅうに" } },
+    ],
+    ["文字内に改行のある JSON", { type: "text", text: "甲\n乙" }],
+  ] as const)(
+    "%s：保存後に打って戻すと、保持で外の本文を書き換えず帯を残す",
+    async (_, inline) => {
+      const detail = openBody("");
+      const { editor } = detail;
+      act(() => {
+        editor.commands.setContent({
+          type: "doc",
+          content: [{ type: "paragraph", content: [inline] }],
+        });
+      });
+      await runDebounce();
+      expect(write).toHaveBeenCalledOnce();
+      const saved = row.content;
+      expect(saved).toBe(editor.getHTML());
+      write.mockClear();
+
+      act(() => {
+        const end = editor.state.doc.content.size - 1;
+        editor.commands.insertContentAt(end, "追");
+        editor.commands.undo();
+      });
+      expect(editor.getHTML()).toBe(saved);
+      row = { ...row, content: "外の本文", version: 7 };
+      act(() => pushConflict(documentKey));
+      await act(async () => {
+        fireEvent.click(detail.getByTestId("external-edit-keep"));
+      });
+      await runDebounce();
+      expect(row.content).toBe("外の本文");
+      expect(write).not.toHaveBeenCalled();
+      expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
+      expect(detail.getByTestId(banner)).toBeInTheDocument();
+    },
+  );
+
   it.each(forms)(
     "%s：戻すだけで未保存の印と予約が外れる",
     async (_, content) => {
