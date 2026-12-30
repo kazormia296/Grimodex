@@ -1751,10 +1751,14 @@ describe("createAgentApprovalTargetReader", () => {
     await expect(
       readTarget(
         requestFor("p1", "apply_ai_tree_plan", {
-          ops: [{ op: "create", tempId: "tmp:1" }],
+          ops: [
+            { op: "create", tempId: "tmp:1", parentRef: null },
+            { op: "create", tempId: "tmp:2", parentRef: "tmp:1" },
+          ],
         }),
       ),
     ).resolves.toMatchObject({
+      treeStateHash: expect.any(String),
       basis: null,
       baseVersions: null,
       expected: null,
@@ -1808,13 +1812,19 @@ describe("createAgentApprovalTargetReader", () => {
             parentRef: "scene-1",
             pos: { afterRef: "tmp:2" },
           },
-          { op: "create", tempId: "tmp:2", parentRef: "scene-other" },
+          {
+            op: "create",
+            tempId: "tmp:2",
+            parentRef: "new-parent",
+            pos: { afterRef: "scene-other" },
+          },
         ],
       }),
     );
     expect(result).toEqual({
       summary:
         '{"v":1,"tool":"apply_ai_tree_plan","count":1,"targets":[{"kind":"tree_node","id":"scene-1"}]}',
+      treeStateHash: expect.stringMatching(/^[0-9a-f]{64}$/),
       basis: [{ sourceKind: "tree_node", sourceId: "scene-1", version: "5" }],
       baseVersions: [{ id: "scene-1", version: 5 }],
       expected: null,
@@ -1830,39 +1840,97 @@ describe("createAgentApprovalTargetReader", () => {
       },
     });
     expect(query).toHaveBeenCalledTimes(2);
-    expect(query.mock.calls[0]?.[1]).toEqual(["p1", "scene-1"]);
+    expect(query.mock.calls[0]?.[1]).toEqual(["p1", "scene-1", "new-parent"]);
     expect(query.mock.calls[1]?.[1]).toEqual([
       "p1",
-      "new-parent",
       "sibling",
       "old-parent",
       "scene-other",
     ]);
   });
 
-  it("gives create-only plans display labels even when the lookup fails", async () => {
+  it("同じ題の移動先を区別し、移動先の版だけの変化は照合に含めない", async () => {
+    const { sqlite, readDb } = makeDb();
+    insertNode(sqlite, "folder-1", "Folder");
+    insertNode(sqlite, "folder-2", "Folder");
+    const readTarget = createAgentApprovalTargetReader({ readDb });
+    const read = (newParentRef: string) =>
+      readTarget(
+        requestFor("p1", "apply_ai_tree_plan", {
+          ops: [{ op: "move", nodeId: "scene-1", newParentRef }],
+        }),
+      );
+    const before = await read("folder-1");
+    expect(before?.treeStateHash).toBeDefined();
+    const other = await read("folder-2");
+    expect(other?.treeStateHash).toBeDefined();
+    expect(other?.treeStateHash).not.toBe(before?.treeStateHash);
+    sqlite.exec("UPDATE tree_nodes SET version = 2 WHERE id = 'folder-1'");
+    expect(await read("folder-1")).toEqual(before);
+    expect(await read("scene-other")).toBeNull();
+  });
+
+  it.each([false, true])(
+    "作成先の ID・題・親だけを照合し、別作品の作成先を拒む（混在: %s）",
+    async (mixed) => {
+      const { sqlite, readDb } = makeDb();
+      insertNode(sqlite, "folder-1", "Folder");
+      insertNode(sqlite, "folder-2", "Folder");
+      const readTarget = createAgentApprovalTargetReader({ readDb });
+      const read = (parentRef: string) =>
+        readTarget(
+          requestFor("p1", "apply_ai_tree_plan", {
+            ops: [
+              { op: "create", tempId: "tmp:1", parentRef },
+              ...(mixed ? [{ op: "rename", nodeId: "scene-1" }] : []),
+            ],
+          }),
+        );
+      const before = await read("folder-1");
+      expect(before?.treeStateHash).toBeDefined();
+      expect(before?.baseVersions).toEqual(
+        mixed ? [{ id: "scene-1", version: 5 }] : null,
+      );
+      expect((await read("folder-2"))?.treeStateHash).not.toBe(
+        before?.treeStateHash,
+      );
+      sqlite.exec("UPDATE tree_nodes SET version = 2 WHERE id = 'folder-1'");
+      expect(await read("folder-1")).toEqual(before);
+      for (const change of [
+        "parent_id = 'folder-2'",
+        "parent_id = NULL, title = 'Changed'",
+      ]) {
+        sqlite.exec(`UPDATE tree_nodes SET ${change} WHERE id = 'folder-1'`);
+        const after = await read("folder-1");
+        expect(after?.treeStateHash).toBeDefined();
+        expect(after?.treeStateHash).not.toBe(before?.treeStateHash);
+        expect(after?.basis).toEqual(before?.basis);
+      }
+      expect(await read("scene-other")).toBeNull();
+    },
+  );
+
+  it("作成だけの案でも作成先を読めなければ拒む", async () => {
     const query = vi.fn(makeDb().readDb);
     const readTarget = createAgentApprovalTargetReader({ readDb: query });
     const request = requestFor("p1", "apply_ai_tree_plan", {
       ops: [{ op: "create", tempId: "tmp:1", parentRef: "scene-1" }],
     });
-    const observation = {
+    await expect(readTarget(request)).resolves.toEqual({
       summary: '{"v":1,"tool":"apply_ai_tree_plan","count":0,"targets":[]}',
+      treeStateHash: expect.any(String),
       basis: null,
       baseVersions: null,
       expected: null,
-    };
-    for (const title of ["Scene one", null]) {
-      if (title === null)
-        query.mockRejectedValueOnce(new Error("label read failed"));
-      await expect(readTarget(request)).resolves.toEqual({
-        ...observation,
-        cardFacts: {
-          refLabels: new Map(),
-          treeNodes: new Map([["scene-1", { title, parentId: null }]]),
-        },
-      });
-    }
+      cardFacts: {
+        refLabels: new Map(),
+        treeNodes: new Map([
+          ["scene-1", { title: "Scene one", parentId: null }],
+        ]),
+      },
+    });
+    query.mockRejectedValueOnce(new Error("parent read failed"));
+    await expect(readTarget(request)).resolves.toBeNull();
     expect(query).toHaveBeenCalledTimes(2);
     await expect(
       readTarget(requestFor("p1", "apply_ai_tree_plan", { ops: [null] })),
@@ -1978,13 +2046,8 @@ describe("createAgentApprovalTargetReader", () => {
     });
     for (const toolName of AGENT_APPROVAL_PROTECTED_TOOLS) {
       const modelInput = inputFor(toolName);
-      const target = await readTarget(requestFor("p1", toolName, modelInput));
-      expect(target).not.toBeNull();
-      const observed = {
-        basis: target!.basis,
-        baseVersions: target!.baseVersions,
-        expected: target!.expected,
-      };
+      const observed = await readTarget(requestFor("p1", toolName, modelInput));
+      expect(observed).not.toBeNull();
       const runId = `run-${toolName}`;
       const callId = `call-${toolName}`;
       const interactionId = `interaction-${toolName}`;

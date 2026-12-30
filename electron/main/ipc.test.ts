@@ -66,6 +66,7 @@ import {
   createAgentApprovalExchange,
 } from "./agentApprovalExchange.js";
 import { createMainAgentApprovalExchange } from "./agentApprovalMainReads.js";
+import { buildAgentApprovalCard } from "./agentApprovalCardDispatch.js";
 import { FakeAgentRunApprovalPort } from "./agentRunApprovalPort.fake.js";
 import * as agentLedgerSettle from "./agentLedgerSettle.js";
 import { AGENT_RUN_CHECKPOINT_COMMAND } from "../shared/agentRunCheckpointWire.js";
@@ -2644,6 +2645,252 @@ describe("承認の許可期限", () => {
       }
     },
   );
+});
+
+describe("同じ応答の構成案の再読", () => {
+  async function plans(
+    op: "create" | "move" | "rename",
+    executionId = "reply",
+  ) {
+    const sender = { id: 719, isDestroyed: () => false };
+    const folder = { id: "F", version: 1, title: "Before", parent_id: null };
+    const scene = { id: "S", version: 3, title: "Scene", parent_id: null };
+    const common = {
+      senderId: sender.id,
+      projectId: "p1",
+      chatMessageId: "message",
+      model: "gpt-test",
+      toolName: "apply_ai_tree_plan",
+    };
+    const rename = {
+      ...common,
+      toolCallId: "call-1",
+      executionId: "reply",
+      modelInput: {
+        kind: "reorganize",
+        ops: [{ op: "rename", nodeId: folder.id, title: "Approved" }],
+      },
+    };
+    const next = {
+      ...common,
+      toolCallId: "call-2",
+      executionId,
+      modelInput: {
+        kind: "reorganize",
+        ops: [
+          op === "create"
+            ? {
+                op,
+                tempId: "tmp:new",
+                nodeType: "scene",
+                title: "New",
+                parentRef: folder.id,
+              }
+            : op === "move"
+              ? { op, nodeId: scene.id, newParentRef: folder.id }
+              : { op, nodeId: folder.id, title: "Next" },
+        ],
+      },
+    };
+    const requestId = agentAuthorityRequestId(rename);
+    const receipt = {
+      changeEventUid: requestId,
+      versions: [{ id: folder.id, version: 2 }],
+    };
+    const aiTreePlanApply = vi.fn(async () => {
+      folder.title = "Approved";
+      folder.version++;
+      return JSON.stringify(receipt);
+    });
+    const backend = {
+      dbExecute: async (sql: string, params: unknown) =>
+        sql.includes("FROM tree_nodes") && Array.isArray(params)
+          ? nativeDbReadResult(
+              [folder, scene].filter(({ id }) => params.includes(id)),
+            )
+          : policyRow(true, true),
+      aiTreePlanApply,
+    };
+    registerIpcRouter(backend as unknown as NapiBackendLike);
+    const port = new FakeAgentRunApprovalPort();
+    const runId = "run-tree";
+    port.createRunningRun(runId);
+    for (const call of [rename, next]) {
+      await port.appendToolCalls(runId, [
+        {
+          ...call,
+          name: call.toolName,
+          canonicalArgs: call.modelInput,
+          argsDigest: agentToolInputDigest(call.toolName, call.modelInput)!,
+          mainOwnedProvenanceId: "",
+          capabilityState: "not_issued",
+          executionState: "pending",
+        },
+      ]);
+    }
+    let decision: "approved" | "rejected" = "approved";
+    const onNextCard = vi.fn();
+    let pending = 0;
+    const exchange = createMainAgentApprovalExchange(
+      {
+        backend,
+        projectId: common.projectId,
+        sender,
+        identity: {
+          senderId: sender.id,
+          profileId: "profile",
+          callerId: "caller",
+          callerEpoch: 1,
+          workspaceId: "workspace",
+          sessionId: "session",
+        },
+        profile: {
+          isIssuedCallerIdentity: () => true,
+          restricted: false,
+          activating: false,
+          unavailable: false,
+        },
+      },
+      {
+        port,
+        acquireWait: () => () => {},
+        buildCard: buildAgentApprovalCard,
+        newId: () => `interaction-${++pending}`,
+        setTimer: () => () => {},
+        onPending(info) {
+          if (info.toolCallId === next.toolCallId)
+            onNextCard(exchange.getAwaiting(info)?.card);
+          exchange.resolve({ ...info, decision });
+        },
+      },
+    );
+    const first = await exchange.observeResponse(rename);
+    const later = await exchange.observeResponse(next);
+    if (!first || !later) throw new Error("構成案の観測に失敗");
+    const controller = new AbortController();
+    onTestFinished(() => controller.abort());
+    const run: Parameters<typeof first>[0] = {
+      runId,
+      transact: (op) => op(port.readRun(runId).version),
+    };
+    return {
+      folder,
+      scene,
+      receipt,
+      onNextCard,
+      later: () => later(run, controller.signal),
+      async rename(
+        outcome: "committed" | "rejected" | "failed" | "unused" = "committed",
+      ) {
+        decision = outcome === "rejected" ? "rejected" : "approved";
+        const result = await first(run, controller.signal);
+        expect(result.kind).toBe(decision);
+        decision = "approved";
+        if (result.kind !== "approved" || outcome === "unused") return;
+        if (outcome === "failed")
+          aiTreePlanApply.mockRejectedValueOnce(new Error("failed"));
+        const payload = agentCapabilityPayload(
+          { ...result.grant, requestId },
+          {
+            ...rename.modelInput,
+            sessionId: "session",
+            surface: "in-app-agent",
+            updatedAt: "2026-11-29T00:00:00Z",
+            model: rename.model,
+            traceId: null,
+            creates: [],
+            updates: [
+              {
+                id: folder.id,
+                placement: null,
+                title: "Approved",
+                baseVersion: 1,
+              },
+            ],
+            redo: false,
+            undoJournalId: null,
+            originalTransactionId: null,
+          },
+        );
+        const response = await invokeHandler()(
+          { sender },
+          "ai_tree_plan_apply",
+          { payload },
+        );
+        expect(aiTreePlanApply).toHaveBeenCalledOnce();
+        expect(response.ok).toBe(outcome === "committed");
+      },
+    };
+  }
+
+  it.each(["create", "move", "rename"] as const)(
+    "承認して実行した改名の後は同じ応答の %s を許す",
+    async (op) => {
+      const f = await plans(op);
+      await f.rename();
+      expect((await f.later()).kind).toBe("approved");
+      expect(JSON.stringify(f.onNextCard.mock.calls[0])).toContain("Approved");
+    },
+  );
+
+  const changed = { kind: "refused", reason: "target_changed" };
+  it.each(["識別子", "版"])(
+    "実行結果の%sが一致しない改名を反映しない",
+    async (field) => {
+      const f = await plans("create");
+      if (field === "識別子") f.receipt.changeEventUid = "other";
+      else f.receipt.versions[0].version++;
+      await f.rename();
+      expect(await f.later()).toEqual(changed);
+    },
+  );
+
+  it("承認した改名を反映したカードの表示中に作者が改名したら無効にする", async () => {
+    const f = await plans("move");
+    await f.rename();
+    f.onNextCard.mockImplementation(() => {
+      f.folder.title = "Author";
+    });
+    expect((await f.later()).kind).toBe("superseded");
+  });
+  it("作者による作成先の改名を拒む", async () => {
+    const f = await plans("create");
+    f.folder.title = "Approved";
+    expect(await f.later()).toEqual(changed);
+  });
+
+  it("同じ回でも別の応答で実行した改名を拒む", async () => {
+    const f = await plans("move", "another-reply");
+    await f.rename();
+    expect(await f.later()).toEqual(changed);
+  });
+
+  it.each(["rejected", "failed", "unused"] as const)(
+    "改名の呼び出しが %s なら同じ題への変化も拒む",
+    async (outcome) => {
+      const f = await plans("create");
+      await f.rename(outcome);
+      f.folder.title = "Approved";
+      expect(await f.later()).toEqual(changed);
+    },
+  );
+
+  it.each(["Author", "Before"])(
+    "実行後に作者が %s に改名したら拒む",
+    async (title) => {
+      const f = await plans("create");
+      await f.rename();
+      f.folder.title = title;
+      expect(await f.later()).toEqual(changed);
+    },
+  );
+
+  it("移動先の改名を実行しても移動対象の変化を拒む", async () => {
+    const f = await plans("move");
+    await f.rename();
+    f.scene.title = "Author";
+    expect(await f.later()).toEqual(changed);
+  });
 });
 
 describe("Agent approval capability exchange helpers", () => {
