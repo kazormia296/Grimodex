@@ -52,6 +52,7 @@ export interface ParticipantRow {
 export interface SceneEventRow {
   sceneId: string;
   eventId: string;
+  kind?: "draw" | "touch" | "unclassified";
 }
 
 // ───────── event_relations（因果エッジ） ─────────

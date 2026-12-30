@@ -264,6 +264,7 @@ const ELECTRON_MUTATING_ROUTES = [
   "agent_scene_event_link",
   "agent_scene_event_link_batch",
   "agent_scene_event_unlink",
+  "agent_scene_event_set_kind",
   "agent_event_relation_add",
   "agent_event_relation_remove",
   "event_create",
