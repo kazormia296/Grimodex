@@ -170,6 +170,62 @@ describe("registerMastraAgentTurnResponder", () => {
     unregister();
   });
 
+  it.each([
+    ["run_app_command", "runAppCommandTool", { command: "focusScenes" }],
+    [
+      "apply_layout_preset",
+      "applyLayoutPresetTool",
+      { preset: "builtin:plan" },
+    ],
+  ] as const)(
+    "準備中に別会話に移ったら %s を実行せず道具のエラーを返す",
+    async (toolName, handler, args) => {
+      const tools = await import("@/features/chat/agent/appUiTools");
+      const execute = vi.spyOn(tools, handler).mockImplementation(() => {
+        throw new Error("unexpected execution");
+      });
+      let visible = true;
+      const unregister = await registerMastraAgentTurnResponder(
+        "turn-1",
+        vi.fn(),
+        {} as never,
+        undefined,
+        () => visible,
+      );
+      try {
+        const question = {
+          turnId: "turn-1",
+          requestId: "req-1",
+          toolCallId: "tool-1",
+          toolName,
+          args,
+          deadlineAt: Date.now() + 10000,
+        };
+        receive(question);
+        visible = false;
+        await vi.waitFor(() => expect(response.answer).toHaveBeenCalledOnce());
+        expect(execute).not.toHaveBeenCalled();
+        expect(response.answer).toHaveBeenCalledWith({
+          requestId: "req-1",
+          result: expect.objectContaining({
+            name: toolName,
+            error: `Tool not available this turn: ${toolName}`,
+          }),
+        });
+        // 非表示で届いた要求は、直後に元の会話を開いても実行しない。
+        receive({ ...question, requestId: "req-2", toolCallId: "tool-2" });
+        visible = true;
+        await vi.waitFor(() =>
+          expect(response.answer).toHaveBeenCalledTimes(2),
+        );
+        expect(execute).not.toHaveBeenCalled();
+      } finally {
+        unregister();
+        execute.mockRestore();
+      }
+    },
+  );
+
   it("refuses a revoked turn before the layout handler can reserve a save", async () => {
     const applyPreset = vi
       .spyOn(useLayoutStore.getState(), "applyPreset")

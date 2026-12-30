@@ -643,6 +643,29 @@ function pruneAgentAuthorityCapabilities(now = Date.now()): void {
   }
 }
 
+/** 画面への依頼直前の確認。実行時の一回限りの消費はここでは行わない。 */
+export function isAgentAuthorityGrantCurrent(
+  grant: AgentAuthorityCapabilityGrant,
+  senderId: number,
+  projectId: string,
+  toolCallId: string,
+  toolName: string,
+): boolean {
+  const record = agentAuthorityCapabilities.get(grant.capability);
+  return (
+    !!record &&
+    record.senderId === senderId &&
+    record.projectId === projectId &&
+    record.toolCallId === toolCallId &&
+    record.toolName === toolName &&
+    record.executionId === grant.executionId &&
+    record.mainOwnedProvenanceId === grant.mainOwnedProvenanceId &&
+    record.chatMessageId === grant.chatMessageId &&
+    record.expiresAt > Date.now() &&
+    (record.stillApproved?.() ?? true)
+  );
+}
+
 /**
  * Main-internal read of the staging id a proposal capability carries (D47).
  * It does not consume the grant, and it returns the id only when the sender,

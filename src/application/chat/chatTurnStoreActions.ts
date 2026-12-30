@@ -622,6 +622,7 @@ export function createChatTurnStoreActions(
         assertAuthority: assertTurnAuthority,
         signal: sendControl.abortController.signal,
         subscribeChat: ports.subscribe,
+        isSessionVisible: () => get().activeSessionId === sessionIdForPersist,
         bindingIsCurrent: capturedBindingIsCurrent,
         checkRunningAuthority: () => {
           if (mastraChat ? shouldAbortTurn() : mastraAuthorityLost())

@@ -1306,6 +1306,25 @@ describe("parseMastraAgentTurnStartRequest", () => {
 });
 
 describe("parseMastraAgentTurnCancelRequest", () => {
+  it("表示の通知には真偽値だけを受け付け、停止と混同しない", () => {
+    for (const sessionVisible of [false, true]) {
+      const value = { turnId: TURN_ID, sessionVisible };
+      expect(parseMastraAgentTurnCancelRequest(value)).toEqual({
+        ok: true,
+        value,
+      });
+      expect(parseMastraAgentTurnCancelRequest({ ...value, extra: 1 }).ok).toBe(
+        false,
+      );
+    }
+    for (const sessionVisible of [undefined, null, 1, "false"]) {
+      expect(
+        parseMastraAgentTurnCancelRequest({ turnId: TURN_ID, sessionVisible })
+          .ok,
+      ).toBe(false);
+    }
+  });
+
   it("accepts exactly a UUID turnId", () => {
     const request = { turnId: TURN_ID };
     const parsed = parseMastraAgentTurnCancelRequest(request);

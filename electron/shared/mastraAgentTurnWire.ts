@@ -488,6 +488,8 @@ const CONTROL_MESSAGE_KEYS = [
 
 export interface MastraAgentTurnCancelRequest {
   readonly turnId: string;
+  /** 省略時だけ停止。指定時は起点の会話の表示状態だけを更新する。 */
+  readonly sessionVisible?: boolean;
 }
 
 /** The answer of a start: a refusal, or (3c) the turn's own raw response. */
@@ -597,6 +599,7 @@ export type MastraAgentTurnWireIssue =
   | "forbidden-key"
   | "turn-id"
   | "chat-session-id"
+  | "session-visible"
   | "writer-session-id"
   | "project-id"
   | "project-loaded"
@@ -1090,9 +1093,14 @@ export function parseMastraAgentTurnCancelRequest(
 ): MastraAgentTurnParse<MastraAgentTurnCancelRequest> {
   const entries = plainEntries(value);
   if (entries === null) return fail("not-object");
-  const issue = keyIssue(entries, ["turnId"], []);
+  const issue = keyIssue(entries, ["turnId"], ["sessionVisible"]);
   if (issue !== null) return fail(issue);
   if (!isMastraAgentTurnId(entries.get("turnId"))) return fail("turn-id");
+  if (
+    entries.has("sessionVisible") &&
+    typeof entries.get("sessionVisible") !== "boolean"
+  )
+    return fail("session-visible");
   return { ok: true, value: value as MastraAgentTurnCancelRequest };
 }
 

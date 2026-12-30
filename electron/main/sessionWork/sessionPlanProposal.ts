@@ -142,7 +142,23 @@ export async function linkSessionPlanProposal(
     refuse,
   );
   if (!isLinkWritten(written)) throw refuse();
-  input.assertLive();
+  try {
+    input.assertLive();
+  } catch (error) {
+    // taskId をまだ owner に返していないので、ここで同じ提案を閉じる。
+    try {
+      await settleSessionPlanProposal({
+        ...scope,
+        backend: input.backend,
+        stagingId: input.stagingId,
+        taskId: task.taskId,
+        outcome: "failed",
+      });
+    } catch {
+      console.warn("MASTRA_AGENT_SESSION_PLAN_LINK_SETTLE_FAILED");
+    }
+    throw error;
+  }
   return { taskId: task.taskId };
 }
 

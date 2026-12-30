@@ -105,7 +105,13 @@ function runQueuedItem<T>(item: QueueItem<T>): Promise<void> {
     // lease until it actually settles. Releasing the slot at timeout would
     // allow an unbounded number of still-running native operations to sit
     // behind the advertised MAX_CONCURRENT limit.
-    const actualTask = Promise.resolve().then(item.run);
+    // 唯一の例外は Main が同時実行を管理する mastra_agent_turn_start。
+    const actualTask = Promise.resolve().then(() => {
+      const task = item.run();
+      // 送信後は枠だけを返し、静止確認は完了まで残す。
+      if (item.cmd === "mastra_agent_turn_start") done();
+      return task;
+    });
     allActualTasks.set(actualTask, { cmd: item.cmd, category: item.category });
     void actualTask.then(
       () => allActualTasks.delete(actualTask),

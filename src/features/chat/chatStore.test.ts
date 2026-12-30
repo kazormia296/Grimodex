@@ -3346,6 +3346,29 @@ describe("useChatStore", () => {
       },
     );
 
+    it("同じ toolCallId でも別会話の質問への回答や古い回答を受け取らない", () => {
+      const { pending, resolve, runtime } = waitForQuestion();
+      const other = vi.fn();
+      const second = { ...pending, sessionId: session2.id };
+      runtime.register(second, other, useChatStore.setState);
+      const answer = {
+        answers: [{ questionIndex: 0, question: "Q", text: "B" }],
+      };
+      useChatStore.setState({ activeSessionId: session2.id });
+      const chat = useChatStore.getState();
+      chat.resolveUserQuestion(answer, pending);
+      expect(other).not.toHaveBeenCalled();
+      chat.resolveUserQuestion(answer, second);
+      expect(other).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ content: answer }),
+      );
+      useChatStore.setState({ activeSessionId: session1.id });
+      chat.resolveUserQuestion(answer, second);
+      expect(resolve).not.toHaveBeenCalled();
+      chat.dismissUserQuestion(pending);
+      expect(resolve).toHaveBeenCalledOnce();
+    });
+
     it("can dismiss a pending question without aborting the turn", () => {
       const { resolve, abortTurn } = waitForQuestion();
       useChatStore
