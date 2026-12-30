@@ -108,8 +108,8 @@ export function createTurnInjection(options: InjectionOptions) {
       } catch {
         return { status: "refused", reason: "invalid" };
       }
-      if (pending) return { status: "refused", reason: "already-pending" };
       if (taken.has(inputId)) return { status: "refused", reason: "invalid" };
+      if (pending) return { status: "refused", reason: "already-pending" };
       pending = { turnId, inputId, text };
       return { status: "ok" };
     },
@@ -121,8 +121,9 @@ export function createTurnInjection(options: InjectionOptions) {
       if (!Number.isSafeInteger(sequence) || sequence <= lastSend) return;
       lastSend = sequence;
       if (!pending || refusal(owner)) return;
+      // 取り出した分は呼び手が管理し、回収しても待ちには戻さない。
+      let unsent: TurnInput | undefined = pending;
       const { inputId, text } = pending;
-      // 以後の監査・送信・保存の成否を問わず、同じ発言を待ちに戻さない。
       pending = undefined;
       taken.add(inputId);
       return {
@@ -131,6 +132,15 @@ export function createTurnInjection(options: InjectionOptions) {
           canIncludeResolvedCodexContext(contextMode, reason),
         ),
         injected: { conversationId, inputId, turnId },
+        /** sink.dispatched の成功後は送信結果が不明でも未送信にしない。 */
+        markDispatched() {
+          unsent = undefined;
+        },
+        takeUnsent() {
+          const input = unsent;
+          unsent = undefined;
+          return input;
+        },
       };
     },
 
@@ -142,7 +152,7 @@ export function createTurnInjection(options: InjectionOptions) {
       );
     },
 
-    /** 残った控えだけが未送信。監査から発言を復元しない。 */
+    /** 未取り出しの控えだけを返す。監査から発言を復元しない。 */
     finish() {
       finished = true;
       const unsent = pending;
