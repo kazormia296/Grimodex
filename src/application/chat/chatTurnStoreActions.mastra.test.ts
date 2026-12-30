@@ -52,6 +52,7 @@ import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordin
 import type { MastraAgentTurnStartOutcome } from "@/lib/mastraAgentTurn";
 import { parseMastraAgentTurnReplyTextPayload } from "@/../electron/shared/mastraAgentTurnReplyText";
 import {
+  MASTRA_AGENT_WRITE_TOOL_NAMES,
   parseMastraAgentTurnLoopResult,
   parseMastraAgentTurnStartRequest,
   parseMastraAgentTurnProgressPayload,
@@ -366,6 +367,19 @@ describe("Mastra renderer turn admission", () => {
       ...MASTRA_UI_TOOL_NAMES,
     ]);
   });
+
+  it.each(MASTRA_AGENT_WRITE_TOOL_NAMES)(
+    "門が閉じていると読取に %s を加えた回は旧経路に残す",
+    (name) => {
+      expect(
+        chatTurnMastraEngine.shouldUse({
+          ...eligibility,
+          mainToolNames: chatTurnMastraEngine.mainToolNames,
+          tools: [...eligibility.tools, name],
+        }),
+      ).toBe(false);
+    },
+  );
 
   it("uses the captured persisted session after session creation", () => {
     expect(
