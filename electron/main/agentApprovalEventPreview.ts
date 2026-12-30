@@ -1,3 +1,7 @@
+import {
+  defaultEventCreatePrecision,
+  validEventCreateDates,
+} from "../shared/chronicleEventDate.js";
 import { MAIN_READ_CALLER_TIMEOUT_MS } from "../shared/ipcCallerTimeouts.js";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import type { AgentApprovalCardFacts } from "./agentApprovalCard.js";
@@ -56,7 +60,9 @@ function validField(tool: EventTool, key: string, value: unknown): boolean {
     case "endTime":
     case "startMinute":
     case "endMinute":
-      return typeof value === "number" && Number.isFinite(value);
+      return (
+        (tool === "create_event" && value === null) || Number.isFinite(value)
+      );
     case "kind":
       return AGENT_APPROVAL_EVENT_KINDS.some((kind) => kind === value);
     case "precision":
@@ -65,7 +71,7 @@ function validField(tool: EventTool, key: string, value: unknown): boolean {
       );
     case "startGranularity":
       return (
-        value !== "none" &&
+        (tool === "create_event" || value !== "none") &&
         AGENT_APPROVAL_EVENT_GRANULARITIES.some((unit) => unit === value)
       );
     case "endGranularity":
@@ -105,8 +111,8 @@ function previewRequest(
   if (tool === "create_event") {
     if (
       typeof title !== "string" ||
-      patch.startTime === undefined ||
-      patch.precision === undefined
+      !validEventCreateDates(patch) ||
+      (patch.startTime != null && patch.precision === undefined)
     )
       return;
     return {
@@ -121,6 +127,8 @@ function previewRequest(
         note: null,
         primaryCodexId: null,
         locationCodexId: null,
+        startTime: null,
+        precision: defaultEventCreatePrecision(patch),
         endTime: null,
         startMinute: null,
         endMinute: null,

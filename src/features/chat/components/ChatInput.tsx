@@ -50,6 +50,7 @@ import {
   ROLE_PROVIDERS_KEY,
 } from "../modelRouting";
 import { resolveAinoveristApiVariant } from "../aiNovelist";
+import { PageRevisionNotice } from "../page/PageRevisionNotice";
 import { getChatInputExtensions } from "../extensions/chatInputExtensions";
 import { useCodexHighlight } from "@/features/editor/useCodexHighlight";
 import { CodexPopover } from "@/features/editor/CodexPopover";
@@ -1131,6 +1132,7 @@ export function ChatInput({
 
       {/* 場面の範囲で開いているノートが AI から除外なら、送られない旨を 1 行出す */}
       <ExcludedSceneNoteNotice />
+      <PageRevisionNotice />
 
       {/* 1px border + 8px inset + 16px action radius = 25px. The shell and
           Send/Stop arcs therefore share the same bottom-right centre. */}

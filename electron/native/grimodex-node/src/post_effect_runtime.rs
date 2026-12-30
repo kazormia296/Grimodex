@@ -26,6 +26,7 @@ use crate::profile_egress::{CallerIdentity, ProfileDispatchPermit};
 use crate::state::AppState;
 use crate::Backend;
 
+pub(crate) mod dispatch;
 mod results;
 
 /// DB/event/abort state を同じ Backend instanceへ束縛する runtime。

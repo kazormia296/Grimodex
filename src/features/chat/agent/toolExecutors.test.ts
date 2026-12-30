@@ -454,6 +454,7 @@ describe("EXECUTORS — read-only allowlist invariant", () => {
     "run_app_command",
     "set_event_participants",
     "show_figure",
+    "show_page",
     "stamp_scene_event",
     "unstamp_scene_event",
     "update_codex_entry",
