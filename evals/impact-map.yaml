@@ -211,9 +211,43 @@ rules:
       - GDX-POLICY-001
     suites:
       - tool-policy
+  - id: chat-page-instruction
+    reason: HTML page instructions and private context follow the current tools and the author's revision choice.
+    paths:
+      - electron/shared/chatDisplayTurn.ts
+      - electron/shared/chatPageAvailability.ts
+      - electron/shared/chatPage.ts
+      - electron/shared/chatPageBridge.ts
+      - electron/shared/chatPageTool.ts
+      - src/features/chat/page/**
+      - src/features/chat/figure/buildFigureSummary.ts
+      - src/features/chat/figure/prepareFigureAttachment.ts
+      - src/features/chat/components/ChatMessage.tsx
+      - src/features/chat/components/ChatInput.tsx
+      - src/features/chat/components/AccessibleChatTranscriptDialog.tsx
+      - src/features/chat/components/AccessibleChatTranscriptDialog.test.tsx
+      - src/features/layout/adaptive/MobileWorkspaceSurfaces.tsx
+      - src/features/layout/adaptive/MobileWorkspaceSurfaces.ai.test.tsx
+      - src/features/chat/ChatPanel.tsx
+      - src/application/chat/chatStoreTypes.ts
+      - src/application/chat/chatTurnPreflight.ts
+      - src/application/chat/chatAgentResumeStoreActions.ts
+      - src/application/chat/chatContextPreparation.ts
+      - src/application/composition/chatContextPreparationComposition.ts
+      - src/application/composition/chatContextPreparationComposition.test.ts
+      - src/features/chat/context/agentRunInjectionExposure.ts
+      - src/prompts/ja/chatSystem.ts
+      - src/prompts/en/chatSystem.ts
+    requirements:
+      - GDX-TOOL-001
+      - GDX-GROUND-001
+      - GDX-AI-CONSENT-001
+    suites:
+      - tool-policy
   - id: chat-figure-instruction
     reason: The localized diagram instruction follows the tools declared for each send and resume.
     paths:
+      - electron/shared/chatDisplayTurn.ts
       - electron/shared/chatFigureAvailability.ts
       - electron/shared/chatFigureTool.ts
       - src/application/chat/chatTurnPreflight.ts

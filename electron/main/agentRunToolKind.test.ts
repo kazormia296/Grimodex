@@ -11,6 +11,7 @@ const ui = [
   "apply_layout_preset",
   "propose_setting_change",
   "show_figure",
+  "show_page",
 ];
 const reads = toolNames.filter(
   (name) => ![...writes, ...ask, ...ui].includes(name),

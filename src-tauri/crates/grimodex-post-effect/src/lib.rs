@@ -4019,7 +4019,29 @@ where
         findings_count = findings.len(),
         "[post_effect] intent_drift: parsed findings"
     );
+    save_intent_drift_scene(
+        runtime,
+        run_id,
+        project_id,
+        scene_id,
+        scene_text,
+        &detected_model,
+        &findings,
+        on_stage,
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+fn save_intent_drift_scene(
+    runtime: &impl PostEffectRuntime,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    scene_text: &str,
+    detected_model: &str,
+    findings: &[Value],
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<usize> {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let deduped: Vec<&Value> = findings
         .iter()
@@ -4856,7 +4878,31 @@ where
         comments_count = comments.len(),
         "[post_effect] pseudo_comment: parsed comments"
     );
+    save_pseudo_comment_scene(
+        runtime,
+        run_id,
+        project_id,
+        scene_id,
+        scene_text,
+        persona,
+        &detected_model,
+        &comments,
+        on_stage,
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+fn save_pseudo_comment_scene(
+    runtime: &impl PostEffectRuntime,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    scene_text: &str,
+    persona: Option<&str>,
+    detected_model: &str,
+    comments: &[Value],
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<usize> {
     // dedupe: 同じ scene 内で同じ (found_text + content) を 1 件にまとめる
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let deduped: Vec<&Value> = comments
@@ -5055,6 +5101,29 @@ where
     let comments = extract_array_field(&parsed, "comments")
         .map_err(|e| anyhow::anyhow!("LLM 出力の構造が不正: {e}"))?;
 
+    save_live_pseudo_comment_scene(
+        runtime,
+        run_id,
+        project_id,
+        scene_id,
+        persona,
+        &detected_model,
+        &comments,
+        on_stage,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_live_pseudo_comment_scene(
+    runtime: &impl PostEffectRuntime,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    persona: Option<&str>,
+    detected_model: &str,
+    comments: &[Value],
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<usize> {
     // 永続 run と同じ dedupe 契約を保つ。
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let deduped: Vec<&Value> = comments
@@ -6304,12 +6373,12 @@ fn claim_terminal<R: PostEffectRuntime>(
     run_id: &str,
     status: &str,
     error_message: Option<&str>,
-    filtered: bool,
+    clear_hash: bool,
 ) -> Result<TerminalClaim, AppError> {
     runtime.with_db(|db| {
         db.with_conn(|conn| {
             let changed = match status {
-                "completed" if filtered => conn.execute(
+                "completed" if clear_hash => conn.execute(
                     "UPDATE post_effect_runs
                         SET status = 'completed', completed_at = datetime('now'), input_hash = NULL
                       WHERE id = ? AND status = 'running'",
@@ -6323,9 +6392,10 @@ fn claim_terminal<R: PostEffectRuntime>(
                 )?,
                 "failed" => conn.execute(
                     "UPDATE post_effect_runs
-                        SET status = 'failed', error_message = ?, completed_at = datetime('now')
+                        SET status = 'failed', error_message = ?, completed_at = datetime('now'),
+                            input_hash = CASE WHEN ? THEN NULL ELSE input_hash END
                       WHERE id = ? AND status = 'running'",
-                    params![error_message, run_id],
+                    params![error_message, clear_hash, run_id],
                 )?,
                 other => anyhow::bail!("unsupported post-effect terminal status: {other}"),
             };
@@ -7320,31 +7390,32 @@ pub fn abort_post_effect_run<R: PostEffectRuntime>(
     // DB の所有権+running CASが取れたときだけ registry を立てる。これにより
     // cross-project run の停止と、terminal/cache runへのlate abortリークを防ぐ。
     runtime.request_abort_if(run_id, |bound_db| {
-        let cancel = |db: &Database| -> Result<bool, AppError> {
-            Ok(db.with_conn(|conn| {
-                let changed = conn.execute(
-                    "UPDATE post_effect_runs
-                        SET status = 'cancelled', completed_at = datetime('now')
-                      WHERE id = ? AND project_id = ? AND status = 'running'",
-                    params![run_id, project_id],
-                )?;
-                Ok(changed == 1)
-            })?)
-        };
-
         match bound_db {
             // start 時に bind 済みなら workspace switch 後も開始元 DB を cancel。
-            Some(db) => cancel(db),
+            Some(db) => cancel_running(db, run_id, project_id),
             // 移行前/手動seed run は現在 workspace 上で従来どおり照合する。
-            None => runtime.with_db(|db| Ok(cancel(db)?)),
+            None => runtime.with_db(|db| Ok(cancel_running(db, run_id, project_id)?)),
         }
     })?;
     Ok(())
 }
 
+fn cancel_running(db: &Database, run_id: &str, project_id: &str) -> Result<bool, AppError> {
+    Ok(db.with_conn(|conn| {
+        let changed = conn.execute(
+            "UPDATE post_effect_runs
+                        SET status = 'cancelled', completed_at = datetime('now')
+                      WHERE id = ? AND project_id = ? AND status = 'running'",
+            params![run_id, project_id],
+        )?;
+        Ok(changed == 1)
+    })?)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod runtime_contract_tests {
+    mod dispatch_tests;
     mod send_tests;
 
     use super::*;

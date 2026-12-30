@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
 import { DEFAULT_AI_SETTINGS, useAiSettingsStore } from "@/features/chat/store";
 import { useChatStore } from "@/features/chat/chatStore";
+import { star } from "@/features/chat/figure/chatFigure.fixture";
 import { useProjectStore } from "@/features/project/projectStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { ConnectedMobileWorkspaceSurface } from "./MobileWorkspaceSurfaces";
@@ -83,6 +84,50 @@ describe("ConnectedMobileWorkspaceSurface AI readiness", () => {
   afterEach(async () => {
     cleanup();
     await i18n.changeLanguage("ja");
+  });
+
+  it("同じ返事の図とページを文字で表示し、ページは題と説明だけにする", async () => {
+    const base = star(3);
+    const figure = {
+      ...base,
+      edges: base.edges.map((edge) => ({ ...edge, label: "connects" })),
+    };
+    const page = {
+      version: 1,
+      kind: "html",
+      title: "航路",
+      summary: "島への道",
+      html: "<p>海図</p>",
+      refs: [],
+    };
+    useChatStore.setState({
+      sessions: [chatSession("chat-1", "scene-1")],
+      activeSessionId: "chat-1",
+      messages: [
+        {
+          id: "reply",
+          sessionId: "chat-1",
+          role: "assistant",
+          content: "",
+          createdAt: "",
+          metadata: JSON.stringify({
+            tool_calls: [
+              { name: "show_figure", figure },
+              { name: "show_page", page },
+            ],
+          }),
+        },
+      ],
+    });
+    render(
+      <ConnectedMobileWorkspaceSurface
+        surface="ai"
+        onOpenSettings={() => {}}
+      />,
+    );
+    expect(await screen.findByText("航路 島への道")).toBeInTheDocument();
+    expect(await screen.findByText(figure.title)).toBeInTheDocument();
+    expect(screen.queryByText(/海図/)).toBeNull();
   });
 
   it("keeps the draft editable but blocks submit until the provider is ready", () => {
