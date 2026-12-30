@@ -21,6 +21,7 @@ import {
 } from "@/application/lifecycle/quiescenceLease";
 import { flushQuiescenceParticipants } from "@/application/lifecycle/quiescenceParticipants";
 import { createCloseQuiescenceController } from "@/application/lifecycle/closeQuiescenceController";
+import { discardCloseDrafts } from "@/application/bootstrap/closeUnload";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { autoApplyProseProposal } from "@/features/agent-writes/autoApplyProse";
 import * as prose from "@/features/agent-writes/prose";
@@ -53,6 +54,7 @@ import {
   discardAllAutoSaves,
   flushAllAutoSaves,
   hasAnyPendingOrFailedAutoSave,
+  hasPendingOrFailedAutoSaveForDocument,
 } from "@/hooks/useAutoSave";
 import { useTrashBinStore } from "@/features/trash-bin/trashBinStore";
 import {
@@ -71,6 +73,7 @@ import { EditorPane } from "./EditorPane";
 import {
   _resetDocumentSaveCoordinatorForTests,
   acquireExclusiveDocumentMutationLease,
+  hasPendingCoordinatedDocumentMutation,
   runCoordinatedDocumentSave,
 } from "./document/documentSaveCoordinator";
 import {
@@ -4104,5 +4107,242 @@ describe("確定の後の取り消し", () => {
       });
       await waitFor(() => expect(diff()).toBe(PROPOSAL));
     });
+  });
+});
+
+describe("本文提案の保存待ちの後", () => {
+  const key = documentKeyForEditor("scene", SCENE);
+  const dirty = () => useEditorSessionStore.getState().isDocumentDirty(key);
+  const edited = ORIGINAL + "追記";
+  const shortened = ORIGINAL.slice(0, 3);
+
+  afterEach(() => {
+    useTrashBinStore.setState({ activeProjectId: null, pendingQueue: [] });
+  });
+
+  async function advance(ms: number) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+  }
+
+  function append(text: string) {
+    const editor = useEditorStore.getState().editor!;
+    editor.commands.insertContentAt(editor.state.doc.content.size - 1, text);
+  }
+
+  async function expire(shorten = false) {
+    if (shorten) {
+      useTrashBinStore.setState({ activeProjectId: PROJECT, pendingQueue: [] });
+      mode = "replace";
+      replaceTo = 9;
+    }
+    render(<Workspace />);
+    act(() => useTabStore.getState().openPinned(SCENE));
+    await waitFor(() => {
+      expect(editorBody()?.textContent).toContain(ORIGINAL);
+      expect(editorBody()?.getAttribute("contenteditable")).toBe("true");
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    void serializeSceneWrite(SCENE, () => acceptGate.promise);
+    act(() => append("追記"));
+    await act(async () => proposalGate.release());
+    expect(useProseStagingStore.getState().pending?.stagingId).toBe(STAGING);
+    if (shorten) {
+      const editor = useEditorStore.getState().editor!;
+      act(() => {
+        editor.commands.deleteRange({
+          from: 4,
+          to: editor.state.doc.content.size - 1,
+        });
+      });
+      expect(editor.state.doc.content.size).toBeLessThan(replaceTo);
+    }
+    await advance(10_000);
+    await vi.dynamicImportSettled();
+    expect(useProseStagingStore.getState().pending).toBeNull();
+    expect(
+      harness.toasts.filter(
+        (message) => message === i18next.t("inlineAi.proposalSaveNotConfirmed"),
+      ),
+    ).toHaveLength(1);
+    expect(diff()).toBeNull();
+    expect(saves).toHaveLength(0);
+  }
+
+  async function confirmSave(text = edited) {
+    await act(async () => acceptGate.release());
+    await advance(100);
+    expect(saves.at(-1)?.result).toBe("saved");
+    expect(body.content).toContain(text);
+    expect(dirty()).toBe(false);
+    expect(diff()).toBeNull();
+  }
+
+  async function reopen(text = edited, visible = true) {
+    vi.useRealTimers();
+    act(() => useTabStore.getState().closeTab(SCENE));
+    expect(editorBody()).toBeNull();
+    await openScene(text, visible);
+    expect(staging).toBe("proposed");
+  }
+
+  it.each(["insert", "replace", "append"] as const)(
+    "保存の確認を待ち終えた後も、保存済みの場面を開き直すと同じ提案を表示する（%s）",
+    async (proposalMode) => {
+      mode = proposalMode;
+      await expire();
+      await confirmSave();
+      await reopen();
+      expect(diff()).toBe(PROPOSAL);
+      expect(editorBody()?.textContent).toContain("追記");
+      if (mode === "replace")
+        expect(useInlineAiStore.getState().originalText).toBe("窓が");
+    },
+  );
+
+  it("置換の範囲が本文に収まらない時は、開き直しても差分を表示しない", async () => {
+    await expire(true);
+    await confirmSave(shortened);
+    expect(body.content).not.toContain("追記");
+    await reopen(shortened, false);
+    const pending = () => useProseStagingStore.getState().pending?.stagingId;
+    await waitFor(() => expect(pending()).toBe(STAGING));
+    await act(async () => {});
+    expect(pending()).toBe(STAGING);
+    expect(diff()).toBeNull();
+    expect(applyButton()).toBeNull();
+    expect(staging).toBe("proposed");
+  });
+
+  it("開いている場面を選び直しても、残った提案は表示しない", async () => {
+    await expire();
+    await confirmSave();
+    const reads = proposalReads;
+    await act(async () => useTabStore.getState().setActiveTab(SCENE));
+    await act(async () => useTabStore.getState().openPinned(SCENE));
+    expect(proposalReads).toBe(reads);
+    expect(diff()).toBeNull();
+    await reopen();
+    expect(diff()).toBe(PROPOSAL);
+  });
+
+  const confirmed =
+    "本文の保存を確認できました。止めていた提案は、場面を開き直すと表示されます。本文が変わって位置が合わない提案は表示されません。";
+  const unavailable =
+    "本文の保存を確認できました。本文が変わったため、残っていた提案は表示できません。";
+  const notices = () =>
+    harness.toasts.filter((text) => text === confirmed || text === unavailable);
+
+  async function saveAgain() {
+    saveFault = "none";
+    const before = saves.length;
+    act(() => append("再入力"));
+    await advance(100);
+    expect(saves.length).toBeGreaterThan(before);
+    expect(saves.at(-1)?.result).toBe("saved");
+    expect(body.content).toContain("再入力");
+    expect(dirty()).toBe(false);
+    expect(diff()).toBeNull();
+  }
+
+  async function failSave(shorten = false) {
+    await expire(shorten);
+    if (shorten) {
+      await act(async () => acceptGate.release());
+      expect(body.content).toContain(edited);
+      expect(dirty()).toBe(true);
+    }
+    saveFault = "fail";
+    if (!shorten) await act(async () => acceptGate.release());
+    await advance(100);
+    expect(saves.at(-1)?.result).toBe("failed");
+    expect(hasPendingOrFailedAutoSaveForDocument(key, true)).toBe(true);
+    expect(notices()).toEqual([]);
+    expect(diff()).toBeNull();
+  }
+
+  it.each(["insert", "replace"] as const)(
+    "保存を確認できたら一度だけ知らせ、開き直すと提案を表示する（%s）",
+    async (proposalMode) => {
+      mode = proposalMode;
+      await expire();
+      expect(notices()).toEqual([]);
+      await confirmSave();
+      expect(notices()).toEqual([confirmed]);
+      await saveAgain();
+      expect(notices()).toEqual([confirmed]);
+      await reopen(edited + "再入力");
+      expect(diff()).toBe(PROPOSAL);
+      if (mode === "replace")
+        expect(useInlineAiStore.getState().originalText).toBe("窓が");
+    },
+  );
+
+  it("本文の保存が失敗している間は知らせず、次の保存を確認した後に一度だけ知らせる", async () => {
+    await failSave();
+    await saveAgain();
+    expect(notices()).toEqual([confirmed]);
+  });
+
+  it("保存せずに閉じた時は知らせない", async () => {
+    await expire();
+    act(() => {
+      registry.discardDocumentInGroup(SCENE, 0);
+      useTabStore.getState().closeTab(SCENE);
+    });
+    expect(editorBody()).toBeNull();
+    expect(notices()).toEqual([]);
+    await act(async () => acceptGate.release());
+    await advance(100);
+    expect(notices()).toEqual([]);
+  });
+
+  async function discardAndKeepOpen() {
+    act(() => discardCloseDrafts());
+    expect(editorBody()).not.toBeNull();
+    expect(dirty()).toBe(false);
+    expect(hasPendingOrFailedAutoSaveForDocument(key, true)).toBe(false);
+    expect(hasPendingCoordinatedDocumentMutation(key)).toBe(false);
+    await advance(0);
+    expect(notices()).toEqual([]);
+    await saveAgain();
+    expect(notices()).toEqual([]);
+  }
+
+  it("保存の失敗の後に本文を破棄して画面を残した時は知らせない", async () => {
+    await failSave();
+    await discardAndKeepOpen();
+  });
+
+  it("保存の失敗の後に保存せずに閉じた時は知らせない", async () => {
+    await failSave();
+    act(() => registry.discardDocumentInGroup(SCENE, 0));
+    await advance(0);
+    await vi.dynamicImportSettled();
+    expect(notices()).toEqual([]);
+    await act(async () => useTabStore.getState().closeTab(SCENE));
+    expect(editorBody()).toBeNull();
+    expect(notices()).toEqual([]);
+  });
+
+  it("置換の範囲が本文に収まらない時は、表示できないことを一度だけ知らせる", async () => {
+    await expire(true);
+    await confirmSave(shortened);
+    expect(saves.map((save) => save.result)).toEqual(["saved", "saved"]);
+    expect(body.content).not.toContain("追記");
+    expect(notices()).toEqual([unavailable]);
+    await saveAgain();
+    expect(notices()).toEqual([unavailable]);
+    expect(staging).toBe("proposed");
+    expect(acceptRequests).toHaveLength(0);
+    expect(discards).toBe(0);
+    expect(deferralMarker).toBeNull();
+    expect(useProseStagingStore.getState().pending).toBeNull();
+  });
+
+  it("置換の範囲が本文に収まらない時も、本文を破棄した後は知らせない", async () => {
+    await failSave(true);
+    await discardAndKeepOpen();
   });
 });
