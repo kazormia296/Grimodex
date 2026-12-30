@@ -58,6 +58,8 @@ interface ChatTurnLifecycleDependencies {
   set: ChatStoreSet;
   get: () => ChatState;
   turnRuntime: ChatTurnRuntime;
+  toast: typeof import("sonner").toast;
+  i18next: typeof import("@/lib/i18n").default;
   isCapturedWorkspaceCurrent: typeof import("./chatSessionAuthority").isCapturedWorkspaceCurrent;
   getCurrentProjectId: typeof import("@/application/project/currentProjectAuthority").getCurrentProjectId;
   codexAppApi: typeof import("@/features/chat/lazyRuntimeApi").codexAppApi;
@@ -738,6 +740,16 @@ export function createChatTurnLifecycle(
     isStopGenerationCurrent: (version: number, sessionId: string | null) =>
       version === stopGenerationVersion(sessionId),
     beforeSend,
+    claimForSend(control: TurnControl, exclusive: boolean) {
+      const claim = exclusive ? "claimExclusive" : "claim";
+      if (turnRuntime.coordinator[claim](control)) return true;
+      if (!control.aborted) {
+        const { i18next, toast } = dependencies;
+        const message = i18next.t("chat.replying");
+        toast.error(i18next.t("chat.sendFailed", { message }));
+      }
+      return false;
+    },
     createTurn,
     createCliInputRecovery,
     dropTurnRows,

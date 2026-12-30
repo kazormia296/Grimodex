@@ -303,8 +303,8 @@ export function createChatTurnStoreActions(
       const mastraChat =
         !useAgentPath &&
         shouldUseMastraChatStream(agentModeForThisSend, sendControl.transport);
-      const claim = useAgentPath || mastraChat ? "claim" : "claimExclusive";
-      if (!turnCoordinator[claim](sendControl)) return;
+      const exclusive = !useAgentPath && !mastraChat;
+      if (!turnLifecycle.claimForSend(sendControl, exclusive)) return;
       // 回の文脈と保存にはこの view、画面の操作と移動の検出には ports.get を使う。
       const view = createTurnView(ports, sendControl);
       const { get, set } = view;
@@ -630,7 +630,7 @@ export function createChatTurnStoreActions(
       }
       // 対象外と Main の拒否のどちらも、従来経路は単独の回だけで実行する。
       const enterLegacy = () => {
-        if (turnCoordinator.claimExclusive(sendControl)) return true;
+        if (turnLifecycle.claimForSend(sendControl, true)) return true;
         turnCoordinator.abort(sendControl);
         cancelBeforeTransport();
         return false;

@@ -14724,7 +14724,7 @@ describe("useChatStore", () => {
       });
     });
 
-    it("会話ごとの送信: 準備中に別の会話へ移っても、除外を送信元の文脈だけに反映する", async () => {
+    it("会話ごとの送信: 従来経路の読み込み中は B を busy で断り、除外を反映した A だけを送信・保存する", async () => {
       const { listCodexEntriesForContext } =
         await import("@/features/codex/api");
       vi.mocked(listCodexEntriesForContext).mockResolvedValue([
@@ -14745,6 +14745,7 @@ describe("useChatStore", () => {
       });
       const reading = deferred<ChatSession>();
       mockGetSessionForProject.mockReturnValueOnce(reading.promise);
+      const acceptedB = vi.fn();
       const sending = chat().sendMessage("質問 A");
       try {
         await vi.waitFor(() =>
@@ -14753,19 +14754,30 @@ describe("useChatStore", () => {
         await chat().selectSession(session2.id);
         expect(chat().activeSessionId).toBe(session2.id);
         expect(chat().excludedAutoEntryIds).toEqual([]);
-        await chat().sendMessage("質問 B");
+        await chat().sendMessage("質問 B", undefined, {
+          _onAccepted: acceptedB,
+        });
+        expect(acceptedB).not.toHaveBeenCalled();
+        expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+          i18next.t("chat.sendFailed", { message: i18next.t("chat.replying") }),
+        );
+        expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+        expect(chat().streamingSessionIds).toEqual(new Set([session1.id]));
       } finally {
         reading.resolve(session1);
         await sending;
       }
-      const requests = mockSendChatMessageStream.mock.calls.map(
-        ([messages]) => messages,
+      expect(mockSendChatMessageStream).toHaveBeenCalledOnce();
+      const [messages] = mockSendChatMessageStream.mock.calls[0];
+      expect(messages.at(-1)?.content).toBe("質問 A");
+      expect(messages[0].content).not.toContain(alwaysEntry.id);
+      expect(mockAddMessage.mock.calls.map((args) => args.slice(0, 3))).toEqual(
+        [
+          [session1.id, "user", "質問 A"],
+          [session1.id, "assistant", "回答"],
+        ],
       );
-      expect(requests).toHaveLength(2);
-      expect(requests[0].at(-1)?.content).toBe("質問 B");
-      expect(requests[0][0].content).toContain(alwaysEntry.id);
-      expect(requests[1].at(-1)?.content).toBe("質問 A");
-      expect(requests[1][0].content).not.toContain(alwaysEntry.id);
+      expect(chat().messages).toEqual([]);
     });
 
     it("scene スコープ: 除外した always は refresh 後も注入・ピル復活しない", async () => {

@@ -1143,6 +1143,56 @@ describe("Mastra の道具だけの返答の保存", () => {
       return saving.release;
     }
 
+    it("Mastra の読み込み中は B と A の両方を送り、除外は A だけに反映する", async () => {
+      mastraMocks.agentOffOpen = true;
+      onTestFinished(() => {
+        mastraMocks.agentOffOpen = false;
+      });
+      const refreshContextLayers = vi.fn(chat().refreshContextLayers);
+      useChatStore.setState({
+        agentMode: false,
+        excludedAutoEntryIds: ["always-1"],
+        refreshContextLayers,
+      });
+      respond({ finalText: "回答", toolCallRecords: [] });
+      const reading = gate();
+      vi.mocked(chatApi.getSessionForProject).mockReturnValueOnce(
+        reading.promise.then(() => session),
+      );
+      const sending = chat().sendMessage("質問 A");
+      try {
+        await vi.waitFor(() =>
+          expect(chatApi.getSessionForProject).toHaveBeenCalled(),
+        );
+        await chat().selectSession(other.id);
+        await chat().sendMessage("質問 B");
+        expect(mastraMocks.start).toHaveBeenCalledOnce();
+      } finally {
+        reading.release();
+        await sending;
+      }
+      expect(
+        mastraMocks.start.mock.calls.map(([request]) => [
+          request.chatSessionId,
+          request.messages.at(-1).content,
+        ]),
+      ).toEqual([
+        [other.id, "質問 B"],
+        [session.id, "質問 A"],
+      ]);
+      expect(
+        refreshContextLayers.mock.calls
+          .filter(([input]) => input?.purpose === "send")
+          .map(([input]) => [
+            input?.turnSessionId,
+            input?.preparationSeed?.excludedAutoEntryIds,
+          ]),
+      ).toEqual([
+        [other.id, []],
+        [session.id, ["always-1"]],
+      ]);
+    });
+
     it("busy から従来経路に移った回の実行中は別の会話を開始せず、終了後は送信できる", async () => {
       const writing = gate();
       const run = vi.mocked(legacy.runAgentLoop).getMockImplementation()!;

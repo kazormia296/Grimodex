@@ -268,6 +268,30 @@ describe("ChatInput の書きかけの保存", () => {
     expect(editor().isEditable).toBe(true);
   });
 
+  it("従来経路の A の準備中に busy で断られた B の本文は、A の受付後も入力欄に残る", async () => {
+    let acceptA!: (accepted: boolean) => void;
+    const onSend = vi
+      .fn(async () => false)
+      .mockImplementationOnce(
+        () => new Promise<boolean>((resolve) => (acceptA = resolve)),
+      );
+    const { editor } = renderInput(onSend);
+    act(() => {
+      editor().commands.insertContent("質問 A");
+    });
+    fireEvent.click(screen.getByTestId("chat-send"));
+    act(() => useChatStore.setState({ activeSessionId: "s2" }));
+    act(() => {
+      editor().commands.insertContent("質問 B");
+    });
+    await act(async () => fireEvent.click(screen.getByTestId("chat-send")));
+    expect(onSend).toHaveBeenCalledTimes(2);
+    expect(editor().getText()).toBe("質問 B");
+    expect(editor().isEditable).toBe(true);
+    await act(async () => acceptA(true));
+    expect(editor().getText()).toBe("質問 B");
+  });
+
   it("CLI の通知が送信受付の処理より先のときの状態", async () => {
     const { editor } = renderInput(async (_, options) => {
       if (
