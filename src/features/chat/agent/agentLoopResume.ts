@@ -1,12 +1,14 @@
 import {
   chatToolRecordParams,
-  FIGURE_SHOWN,
   hasRecordedFigure,
+  hasRecordedPage,
+  restoredPageError,
+} from "../../../../electron/shared/chatDisplayTurn";
+import {
+  FIGURE_SHOWN,
   SHOW_FIGURE,
 } from "../../../../electron/shared/chatFigureTool";
 import {
-  hasRecordedPage,
-  restoredPageError,
   PAGE_SHOWN,
   SHOW_PAGE,
 } from "../../../../electron/shared/chatPageTool";

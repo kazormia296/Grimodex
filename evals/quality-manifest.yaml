@@ -244,6 +244,7 @@ requirements:
       - agent-tool-manifest.json
       - src/features/chat/agent/toolManifest.ts
       - src/features/chat/agent/toolDefinitions.ts
+      - electron/shared/chatDisplayTurn.ts
       - electron/shared/chatPageAvailability.ts
       - electron/shared/chatPageTool.ts
       - electron/shared/chatPageBridge.ts

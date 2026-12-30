@@ -1,12 +1,10 @@
 import {
   chatToolRecordParams,
   createFigureTurn,
-  SHOW_FIGURE,
-} from "../../../../electron/shared/chatFigureTool";
-import {
   createPageTurn,
-  SHOW_PAGE,
-} from "../../../../electron/shared/chatPageTool";
+} from "../../../../electron/shared/chatDisplayTurn";
+import { SHOW_FIGURE } from "../../../../electron/shared/chatFigureTool";
+import { SHOW_PAGE } from "../../../../electron/shared/chatPageTool";
 import type {
   AgentLLMResponse,
   AgentMessagePayload,

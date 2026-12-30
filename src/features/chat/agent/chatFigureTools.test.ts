@@ -1,8 +1,6 @@
 import { beforeEach, expect, it, vi } from "vitest";
-import {
-  createFigureTurn,
-  FIGURE_SHOWN,
-} from "@/../electron/shared/chatFigureTool";
+import { createFigureTurn } from "@/../electron/shared/chatDisplayTurn";
+import { FIGURE_SHOWN } from "@/../electron/shared/chatFigureTool";
 import { showFigureTool, showPageTool } from "./chatFigureTools";
 import { AGENT_TOOLS, getResearchSubagentTools } from "./toolDefinitions";
 import { createMastraUiToolDefinitions } from "@/../electron/shared/mastraUiToolDefinitions";
