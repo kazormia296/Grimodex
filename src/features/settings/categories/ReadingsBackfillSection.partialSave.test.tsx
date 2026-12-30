@@ -115,10 +115,12 @@ let db: DatabaseSync;
 let log: CodexUpdateLog[];
 // 読み直し（codex_entries の取得）の直後に一度だけ、作者の書込みを差し込む（版の照合の試験用）。
 let afterRead: { id: string; write: () => void } | null = null;
-// 書込みの後の読み直し（codex_entries の取得）を一度だけ失敗させる（書込みは済んでいる）。試験用。
+// 書込み後の codex_entries 読み直しを指定回数だけ失敗させる（書込みは済んでいる）。試験用。
 let breakEntryReadAfterWrite = false;
 let brokenReadArmed = false;
+let remainingReadFailures = 0;
 let injectedReadFailures = 0;
+let failWriteResponseAfterCommit = false;
 
 const ok = (value: unknown = null) => ({ ok: true, value });
 
@@ -204,6 +206,10 @@ function codexUpdate(payload: Record<string, unknown>) {
     payload.entryId as string,
     JSON.stringify(payload.canonicalPayload ?? sent),
   );
+  if (failWriteResponseAfterCommit) {
+    failWriteResponseAfterCommit = false;
+    return { ok: false, error: "write response failed after commit (fixture)" };
+  }
   return ok({
     entityId: payload.entryId,
     version: Number(payload.baseVersion) + 1,
@@ -348,10 +354,12 @@ beforeEach(async () => {
           const sql = args?.sql ?? "";
           if (
             brokenReadArmed &&
+            remainingReadFailures > 0 &&
             /^\s*select\b/i.test(sql) &&
             sql.includes("codex_entries")
           ) {
-            brokenReadArmed = false;
+            remainingReadFailures -= 1;
+            if (remainingReadFailures === 0) brokenReadArmed = false;
             injectedReadFailures += 1;
             throw new Error("read after write failed (fixture)");
           }
@@ -412,7 +420,9 @@ beforeEach(async () => {
   inferReadingsMock.mockReset();
   breakEntryReadAfterWrite = false;
   brokenReadArmed = false;
+  remainingReadFailures = 0;
   injectedReadFailures = 0;
+  failWriteResponseAfterCommit = false;
   vi.mocked(listYomiHiddenIds).mockReset();
   vi.mocked(listYomiHiddenIds).mockResolvedValue(new Set<string>());
   vi.mocked(toast.error).mockClear();
@@ -699,6 +709,7 @@ describe("読みの一括推定の保存と、版つきの保存（実の DB・�
     seedEntry({ id: "entry-0", name: "霧0" });
     await useCodexStore.getState().loadEntries();
     breakEntryReadAfterWrite = true;
+    remainingReadFailures = 1;
     inferReadingsMock.mockImplementation(async (entries) => answerAll(entries));
 
     await runBackfill();
@@ -714,6 +725,24 @@ describe("読みの一括推定の保存と、版つきの保存（実の DB・�
     );
     // 一覧の行も、書けた読みを映す（画面を読み直した）。
     expect(storeEntry("entry-0")?.readings).toContain(yomi);
+  });
+
+  it("書込み後の読み直しが2回失敗すると、保存値と画面の revision がずれる", async () => {
+    seedEntry({ id: "entry-0", name: "霧0" });
+    await useCodexStore.getState().loadEntries();
+    breakEntryReadAfterWrite = true;
+    remainingReadFailures = 2;
+    failWriteResponseAfterCommit = true;
+    inferReadingsMock.mockImplementation(async (entries) => answerAll(entries));
+
+    await runBackfill();
+    await waitFor(() => expect(injectedReadFailures).toBe(2), {
+      timeout: 15000,
+    });
+
+    expect(storeEntry("entry-0")?.version).toBe(row("entry-0").version);
+    expect(storeEntry("entry-0")?.readings).toBe(row("entry-0").readings);
+    expect(parseReadings(row("entry-0").readings)).toEqual({ 霧0: [yomi] });
   });
 
   it("一つも書けず、版の不一致だけだった時は、件数を入れない元の失敗の文を出す", async () => {
