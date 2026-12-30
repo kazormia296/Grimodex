@@ -1254,6 +1254,120 @@ fn insert_or_validate_branch(
     Ok(())
 }
 
+/// ゴミ箱の場面の新しい番号でキーを組み直し、通常の履歴と同じ書き手に渡す。
+pub(crate) fn restore_scene_link_in_tx(
+    conn: &Connection,
+    project: &str,
+    scene: &str,
+    name: &str,
+    row: Value,
+    events: &mut Vec<NarrativeChangeEventInput>,
+) -> anyhow::Result<Option<&'static str>> {
+    let suffix = row["semanticKey"]
+        .as_str()
+        .and_then(|k| k.rsplit_once("#dup:"))
+        .map(|(_, id)| format!("#dup:{id}"))
+        .unwrap_or_default();
+    let taken = |table: &str, id: &str, key: &str| {
+        conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id=?1 OR semantic_key=?2)"),
+            [id, key],
+            |r| r.get::<_, bool>(0),
+        )
+    };
+    let mut event = match name {
+        "plot" => {
+            let Ok(mut link) = serde_json::from_value::<PlotThreadLinkSnapshotRow>(row) else {
+                return Ok(Some("unreadable"));
+            };
+            if validate_phase(&link.phase_type).is_err() {
+                return Ok(Some("unreadable"));
+            }
+            link.node_id = scene.into();
+            link.semantic_key = Some(link_natural_key(&link) + &suffix);
+            if taken(
+                "plot_thread_scene_links",
+                &link.id,
+                &link_semantic_key(&link),
+            )? {
+                return Ok(Some("occupied"));
+            }
+            insert_or_validate_link(conn, &link)?;
+            plot_marker_feed_event(
+                &link.id,
+                "association",
+                "restore",
+                None,
+                Some(&serde_json::to_value(&link)?),
+                vec!["/".into()],
+            )?
+        }
+        "plotBranch" => {
+            let Ok(mut branch) = serde_json::from_value::<PlotThreadBranchSnapshotRow>(row) else {
+                return Ok(Some("unreadable"));
+            };
+            if validate_branch_kind(&branch.kind).is_err()
+                || branch.project_id != project
+                || branch.from_thread_id == branch.to_thread_id
+            {
+                return Ok(Some("mismatch"));
+            }
+            branch.at_node_id = scene.into();
+            branch.semantic_key = Some(branch_natural_key(&branch) + &suffix);
+            if taken(
+                "plot_thread_branches",
+                &branch.id,
+                &branch_semantic_key(&branch),
+            )? {
+                return Ok(Some("occupied"));
+            }
+            insert_or_validate_branch(conn, &branch)?;
+            plot_branch_feed_event(
+                &branch.id,
+                "association",
+                "restore",
+                None,
+                Some(&serde_json::to_value(&branch)?),
+                vec!["/".into()],
+            )?
+        }
+        _ => {
+            let Some(thread) = row["threadId"].as_str() else {
+                return Ok(Some("unreadable"));
+            };
+            let (column, path) = if name == "plotStart" {
+                ("start_node_id", "/startNodeId")
+            } else {
+                ("end_node_id", "/endNodeId")
+            };
+            let before = crate::canonical_feed_snapshots::canonical_plot_thread_snapshot(
+                conn, project, thread,
+            )?;
+            if conn.execute(&format!("UPDATE plot_threads SET {column}=?1 WHERE id=?2 AND project_id=?3 AND {column} IS NULL"),
+                [scene,thread,project])? == 0 { return Ok(Some("occupied")); }
+            plot_root_feed_event(
+                thread,
+                "metadata",
+                "update",
+                Some(&before),
+                None,
+                vec![path.into()],
+            )?
+        }
+    };
+    let identity = crate::canonical_feed_snapshots::object_key_identity(&event.object_key)?;
+    if let Some((_, Some(_))) =
+        crate::narrative_extraction::change_feed::previous_event_after_state(
+            conn, project, &identity,
+        )?
+    {
+        event.mutation_kind = "update".into();
+    }
+    normalize_plot_feed_events_in_tx(conn, project, std::slice::from_mut(&mut event))?;
+    events.push(event);
+    Ok(None)
+}
+
 fn restore_snapshot_response(
     request_id: &str,
     payload: &PlotThreadRestoreSnapshotPayload,

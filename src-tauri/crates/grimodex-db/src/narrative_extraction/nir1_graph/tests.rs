@@ -4216,6 +4216,9 @@ const REGISTRY33_CHARGED_ROWS: usize = 510;
 const Q512_ENTITIES: usize = 82;
 const Q512_REGISTRY_ROWS: usize = 6;
 const Q512_SHARED_ROWS: usize = 141;
+// The disposable negative fixture uses the worker's copy. Only the source's
+// project row, two Scene reads and the Epoch remain live.
+const Q2049_LIVE_SHARED_ROWS: usize = 1 + 2 + 1;
 const Q512_REVISION_ROWS: usize = 1 + Q512_ENTITIES;
 const REGISTRY33_ENTITIES: usize = 144;
 const REGISTRY33_SHARED_ROWS: usize = 75;
@@ -4261,8 +4264,8 @@ fn native_worker_refuses_exact_2049_seed_local_unrelated_reverse_index_edges() -
         shared_rows: Q512_SHARED_ROWS,
         charged_rows: Q512_CHARGED_ROWS,
         revision_rows: Q512_REVISION_ROWS,
-        // 390 charged rows + 1,659 = 2,049: one over the query limit.
-        unrelated_seed_edges: MAX_GRAPH_QUERY_RECORDS + 1 - Q512_CHARGED_ROWS,
+        unrelated_seed_edges: MAX_GRAPH_QUERY_RECORDS + 1
+            - (Q512_CHARGED_ROWS - Q512_SHARED_ROWS + Q2049_LIVE_SHARED_ROWS),
         native_runs: 1,
     })
 }
@@ -4717,12 +4720,16 @@ fn run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(
             a2_rows += a2.rows;
             if !shared_charged {
                 // The first Revision to reach A3 admits the shared reads.
-                let shared = match super::input::preflight_project_reads(
+                let mut deferred = 0;
+                let shared = match super::input::preflight_project_reads_inner(
                     conn,
                     PROJECT,
                     QUERY_SCENE,
                     MAX_GRAPH_QUERY_RECORDS - usage.rows,
                     MAX_GRAPH_INPUT_BYTES - usage.bytes,
+                    (case.unrelated_seed_edges > 0).then_some(&mut deferred),
+                    #[cfg(feature = "nir1-material-diagnostics")]
+                    None,
                 ) {
                     Ok(admission) => admission,
                     Err(error) => {
@@ -4781,6 +4788,11 @@ fn run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(
         post_maintenance.6
     );
     let extra = case.unrelated_seed_edges;
+    let expected_shared = if extra > 0 {
+        Q2049_LIVE_SHARED_ROWS
+    } else {
+        case.shared_rows
+    };
     let expected_refusal = (extra > 0).then(|| "A3: NIR1_GRAPH_DISCLOSURE_RECORD_LIMIT".to_owned());
     // One more candidate row (the decoy) leaves the Revision's own A3 rows one
     // short of the budget: the shared rows were admitted, the Revision's were
@@ -4791,12 +4803,12 @@ fn run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(
             2 + extra,
             1,
             2 * case.entity_count,
-            case.shared_rows,
+            expected_shared,
             if extra == 0 { case.revision_rows } else { 0 },
             if extra == 0 {
                 case.charged_rows
             } else {
-                2 + extra + 2 * case.entity_count + case.shared_rows
+                2 + extra + 2 * case.entity_count + expected_shared
             },
             expected_refusal,
         )
@@ -6582,7 +6594,13 @@ fn graph_with_pin_overflow_is_unavailable_without_partial_graph() -> Result<()> 
     );
     assert!(reader.connection.as_ref().unwrap().is_autocommit());
 
-    let mut worker = fixture.worker_reader()?;
+    // Copy-supplied Scope rows no longer count toward the shared 2,048 remainder
+    // (DR-CQA-10・11 at 802), so this pin-overflow expectation is pinned to the
+    // no-copy path; the copy boundary is in registered_reads.rs.
+    let mut worker = crate::narrative_extraction::project_scope_authority::registered_scope::with_copy_fault(
+        "arena",
+        || fixture.worker_reader(),
+    )?;
     let response = worker.query_for_worker_with_maintenance_deadline(
         &graph_request("nir1-alice"),
         Duration::from_secs(2),

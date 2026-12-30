@@ -92,6 +92,46 @@ impl TryFrom<StateChangeRow> for StateHistoryEntry {
     }
 }
 
+/// Digest only a state value using the Change Feed's existing canonicalization.
+/// `None` is represented as JSON null, distinct from every concrete value.
+#[allow(dead_code)] // D3-H5 is not issued yet.
+fn state_value_digest(value: Option<&StateValue>) -> anyhow::Result<String> {
+    crate::narrative_extraction::change_feed::narrative_snapshot_digest(
+        &serde_json::to_value(value).map_err(anyhow::Error::from)?,
+    )
+}
+
+/// Canonical digests for the value-bearing fields only; metadata is deliberately excluded.
+#[allow(dead_code)] // D3-H5 is not issued yet.
+fn state_change_value_digests(
+    change: &StateChange,
+) -> anyhow::Result<(String, String)> {
+    Ok((
+        state_value_digest(Some(&change.before))?,
+        state_value_digest(Some(&change.after))?,
+    ))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+#[allow(dead_code)] // D3-H5 is not issued yet.
+enum StateValueDigestContinuity {
+    Match,
+    Mismatch,
+    Missing,
+}
+
+#[allow(dead_code)] // D3-H5 is not issued yet.
+fn check_state_value_digest_continuity(
+    previous_after: Option<&str>,
+    next_before: Option<&str>,
+) -> StateValueDigestContinuity {
+    match (previous_after, next_before) {
+        (Some(previous), Some(next)) if previous == next => StateValueDigestContinuity::Match,
+        (Some(_), Some(_)) => StateValueDigestContinuity::Mismatch,
+        _ => StateValueDigestContinuity::Missing,
+    }
+}
+
 const PAGE_SIZE: i64 = 64;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1019,6 +1059,49 @@ pub fn codex_state_history_list(
 mod tests {
     use super::*;
     use serde_json::{json, Value};
+
+    #[test]
+    fn state_change_value_digests_are_canonical_and_ignore_other_fields() {
+        let original = entry().state;
+        let mut changed_metadata = original.clone();
+        changed_metadata.revision_token.push_str("-changed");
+        changed_metadata.updated_at.push_str("-changed");
+        changed_metadata.deleted = !changed_metadata.deleted;
+
+        let original_digests = state_change_value_digests(&original).unwrap();
+        assert_eq!(
+            original_digests,
+            state_change_value_digests(&changed_metadata).unwrap()
+        );
+        assert_eq!(
+            state_value_digest(Some(&StateValue::Text { text: "same".into() })).unwrap(),
+            state_value_digest(Some(&StateValue::Text { text: "same".into() })).unwrap()
+        );
+        assert_ne!(
+            state_value_digest(None).unwrap(),
+            state_value_digest(Some(&StateValue::Text { text: String::new() })).unwrap()
+        );
+    }
+
+    #[test]
+    fn state_value_digest_continuity_has_three_results() {
+        assert_eq!(
+            check_state_value_digest_continuity(Some("same"), Some("same")),
+            StateValueDigestContinuity::Match
+        );
+        assert_eq!(
+            check_state_value_digest_continuity(Some("before"), Some("after")),
+            StateValueDigestContinuity::Mismatch
+        );
+        assert_eq!(
+            check_state_value_digest_continuity(None, Some("after")),
+            StateValueDigestContinuity::Missing
+        );
+        assert_eq!(
+            check_state_value_digest_continuity(Some("before"), None),
+            StateValueDigestContinuity::Missing
+        );
+    }
 
     fn entry() -> StateHistoryEntry {
         StateHistoryEntry {

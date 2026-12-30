@@ -48,37 +48,6 @@ const SCENE: &[(&str, &str)] = &[
         "SELECT COUNT(*) FROM scene_codex_pins WHERE scene_id=?1",
     ),
     (
-        "setups",
-        "SELECT COUNT(*) FROM foreshadow_setups WHERE scene_id=?1",
-    ),
-    (
-        "payoffScene",
-        "SELECT COUNT(*) FROM foreshadows WHERE payoff_scene_id=?1",
-    ),
-    (
-        "payoffs",
-        "SELECT COUNT(*) FROM foreshadow_payoffs WHERE scene_id=?1",
-    ),
-    (
-        "plot",
-        "SELECT (SELECT COUNT(*) FROM plot_thread_scene_links WHERE node_id=?1)
-              + (SELECT COUNT(*) FROM plot_thread_branches WHERE at_node_id=?1)
-              + (SELECT COUNT(*) FROM plot_threads WHERE start_node_id=?1)
-              + (SELECT COUNT(*) FROM plot_threads WHERE end_node_id=?1)",
-    ),
-    (
-        "sceneEvent",
-        "SELECT COUNT(*) FROM scene_events WHERE scene_id=?1",
-    ),
-    (
-        "phaseAnchor",
-        "SELECT COUNT(*) FROM codex_entry_phases WHERE anchor_node_id=?1",
-    ),
-    (
-        "snippetScene",
-        "SELECT COUNT(*) FROM snippets WHERE scene_id=?1",
-    ),
-    (
         "chatSession",
         "SELECT COUNT(*) FROM chat_sessions WHERE node_id=?1",
     ),
@@ -91,26 +60,6 @@ const SCENE: &[(&str, &str)] = &[
 ];
 
 const CODEX: &[(&str, &str)] = &[
-    (
-        "povCharacter",
-        "SELECT COUNT(*) FROM tree_nodes WHERE pov_character_id=?1",
-    ),
-    (
-        "location",
-        "SELECT COUNT(*) FROM tree_nodes WHERE location_id=?1",
-    ),
-    (
-        "eventPrimary",
-        "SELECT COUNT(*) FROM events WHERE primary_codex_id=?1",
-    ),
-    (
-        "eventLocation",
-        "SELECT COUNT(*) FROM events WHERE location_codex_id=?1",
-    ),
-    (
-        "childEntry",
-        "SELECT COUNT(*) FROM codex_entries WHERE parent_id=?1",
-    ),
     (
         "mapPosition",
         "SELECT COUNT(*) FROM map_node_positions WHERE codex_entry_id=?1",

@@ -2151,6 +2151,19 @@ fn insert_codex_link_in_tx(
     )? == 1)
 }
 
+pub(crate) fn restore_payoff_scene_in_tx(
+    conn: &Connection,
+    project: &str,
+    foreshadow: &str,
+    scene: &str,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE foreshadows SET payoff_scene_id=?1 WHERE id=?2 AND project_id=?3 AND payoff_scene_id IS NULL
+            AND NOT EXISTS(SELECT 1 FROM foreshadow_payoffs WHERE foreshadow_id=?2 AND is_primary<>0 AND scene_id<>?1)",
+        [scene, foreshadow, project],
+    )
+}
+
 /// 項目の復元で紐づけを 1 件戻す。削除で紐づけが消える時と同じく伏線の版は変えないので、
 /// 削除の前に積んだ取り消しはそのまま当たる。呼び手は、伏線が同じ作品にあることを確かめる。
 pub(crate) fn restore_codex_link_in_tx(

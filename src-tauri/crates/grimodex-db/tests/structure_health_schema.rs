@@ -71,12 +71,13 @@ fn trash_tables_complete_both_schema_markers_preserving_rows() -> anyhow::Result
 
 #[test]
 fn trash_tables_are_native_and_cascade_by_project() -> anyhow::Result<()> {
+    // メモリ DB の削除権は作品 ID ごとに共有されるので、並行する健全性の試験と分ける。
     let db = fresh_db()?;
     db.with_conn(|conn| {
         conn.execute_batch(
-            "INSERT INTO projects(id) VALUES ('keep'), ('delete');
+            "INSERT INTO projects(id) VALUES ('keep'), ('trash-delete');
              INSERT INTO trash_link_snapshots(receipt_id,project_id,kind,original_id,rows_json,created_at)
-               SELECT id,id,'scene','scene','{}','today' FROM projects WHERE id IN ('keep','delete');
+               SELECT id,id,'scene','scene','{}','today' FROM projects WHERE id IN ('keep','trash-delete');
              INSERT INTO trash_restored_ids(project_id,kind,original_id,new_id,created_at)
                SELECT project_id,kind,original_id,'new','today' FROM trash_link_snapshots;
              INSERT INTO trash_pending_links(project_id,kind,original_id,rows_json,created_at)
@@ -87,7 +88,7 @@ fn trash_tables_are_native_and_cascade_by_project() -> anyhow::Result<()> {
     project_delete(
         &db,
         ProjectDeletePayload {
-            project_id: "delete".into(),
+            project_id: "trash-delete".into(),
         },
     )?;
     for table in TRASH_TABLES {

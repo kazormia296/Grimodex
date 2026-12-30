@@ -68,6 +68,12 @@ it("年表の入力を読む名前は作者の画面の経路と試験だけに�
     "src/features/chronicle/ChronicleTemporalView.test.tsx",
     "src/features/chronicle/chronicleTemporalViewModel.test.ts",
     "src/features/chronicle/chronicleTemporalViewModel.ts",
+    // 作者が結びの種類を見て選ぶ欄。作者の画面の部品と、その試験だけ。
+    "src/features/chronicle/ChronicleInspector.tsx",
+    "src/features/chronicle/ChroniclePanel.tsx",
+    "src/features/chronicle/ChroniclePanelTyping.browser.test.tsx",
+    "src/features/chronicle/SceneLinkField.tsx",
+    "src/features/chronicle/SceneLinkField.test.tsx",
   ]);
   const hits = execFileSync(
     "git",

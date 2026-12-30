@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use thiserror::Error;
 
 use crate::canonical_json::{canonical_json_digest, canonical_json_string};
-use crate::contract_string::is_contract_non_empty;
+use crate::contract_string::{is_contract_non_empty, is_contract_trimmed_non_empty};
 use crate::narrative_dependency::{
     canonicalize_dependency_selector, proposal_revision_role_effects,
     validate_dependency_selector_value, DependencyRole,
@@ -1918,7 +1918,7 @@ fn validate_chronicle_codex_links(
                 })?;
             let codex_id = require(entry, "codexId", path)?
                 .as_str()
-                .filter(|id| is_contract_non_empty(id))
+                .filter(|id| is_contract_trimmed_non_empty(id) && id.len() <= 128)
                 .ok_or_else(|| {
                     validation_error(
                         "invalid-proposal-payload",
@@ -1950,7 +1950,9 @@ fn validate_chronicle_codex_links(
             || !surface.is_some_and(is_contract_non_empty)
             || !require(entry, "codexId", path)?
                 .as_str()
-                .is_some_and(is_contract_non_empty)
+                .is_some_and(|id| {
+                    is_contract_trimmed_non_empty(id) && id.len() <= 128
+                })
         {
             return Err(validation_error(
                 "invalid-proposal-payload",
@@ -1993,6 +1995,26 @@ fn validate_chronicle_codex_links(
                     validation_error("invalid-proposal-payload", format!("{path}.date.{field}"))
                 })?;
             values.push(number);
+        }
+        // 作中暦の番号は、日付の欄で JS の安全な整数に収まり、版の番号は 0 以上。
+        const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+        if values[3]
+            .as_i64()
+            .is_none_or(|day_number| day_number.unsigned_abs() > MAX_SAFE_INTEGER as u64)
+        {
+            return Err(validation_error(
+                "invalid-proposal-payload",
+                format!("{path}.date.dayNumber"),
+            ));
+        }
+        if values[4]
+            .as_u64()
+            .is_none_or(|version| version > MAX_SAFE_INTEGER as u64)
+        {
+            return Err(validation_error(
+                "invalid-proposal-payload",
+                format!("{path}.date.calendarVersion"),
+            ));
         }
         let year = values[0].as_u64().or_else(|| {
             values[0]

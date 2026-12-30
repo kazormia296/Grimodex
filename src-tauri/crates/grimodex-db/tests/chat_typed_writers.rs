@@ -1022,9 +1022,25 @@ fn mastra_save_replaces_the_resume_mark_on_the_same_row() {
     let db = recording_fixture();
     set_resume_metadata(&db, Some(r#"{"stop_reason":"approval_timeout"}"#));
     record_resume_mark(&db, resume_mark(ResumeMark::BeginResume)).unwrap();
+    // 作者の本文が残る場合も、部品を本文に合わせた場合も、finalized だけでは再開の印を外さない。
+    for text in ["finished", "answer"] {
+        save_completion(
+            &db,
+            json!({"format": 2, "parts": [{"type": "text", "text": text}], "metadata": {"finalized": true}}),
+        );
+        assert_eq!(
+            scalar(&db, "SELECT content FROM chat_messages WHERE id = 'm2'").as_deref(),
+            Some("answer")
+        );
+        let raw = scalar(&db, "SELECT metadata FROM chat_messages WHERE id = 'm2'").unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&raw).unwrap(),
+            json!({"finalized": true, "resuming": true})
+        );
+    }
     save_completion(
         &db,
-        json!({"format": 2, "parts": [{"type": "text", "text": "finished"}], "metadata": {"finalized": true}}),
+        json!({"format": 2, "parts": [{"type": "text", "text": "answer finished"}], "metadata": {"finalized": true}}),
     );
     for kind in [ResumeMark::BeginResume, ResumeMark::ClearResuming] {
         assert_refused(
@@ -1036,10 +1052,9 @@ fn mastra_save_replaces_the_resume_mark_on_the_same_row() {
         scalar(&db, "SELECT metadata FROM chat_messages WHERE id = 'm2'").as_deref(),
         Some(r#"{"finalized":true}"#)
     );
-    // 作者の画面の本文（answer）は残し、完了の部品と metadata だけを書く。
     assert_eq!(
         scalar(&db, "SELECT content FROM chat_messages WHERE id = 'm2'").as_deref(),
-        Some("answer")
+        Some("answer finished")
     );
 }
 

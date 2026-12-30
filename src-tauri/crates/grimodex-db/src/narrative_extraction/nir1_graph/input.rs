@@ -14,7 +14,7 @@ use super::super::nir1_entity_relation::{
 
 const INPUT_LIMIT: &str = "NIR1_GRAPH_REVISION_INPUT_LIMIT";
 const ROW_LIMIT: &str = "NIR1_GRAPH_REVISION_RECORD_LIMIT";
-const DISCLOSURE_ROW_LIMIT: &str = "NIR1_GRAPH_DISCLOSURE_RECORD_LIMIT";
+pub(super) const DISCLOSURE_ROW_LIMIT: &str = "NIR1_GRAPH_DISCLOSURE_RECORD_LIMIT";
 const INPUT_BYTES: usize = 2 * 1024 * 1024;
 /// The per-Revision preflight limit on A2 admission bytes, which the worker's
 /// registration also applies before it parses or loads a Revision (CQ-LIM-2).
@@ -336,7 +336,7 @@ fn admit_rows(
         .ok_or_else(|| anyhow::anyhow!(DISCLOSURE_ROW_LIMIT))?;
     *total = total
         .checked_add(additional)
-        .filter(|value| *value <= remaining.min(MAX_GRAPH_QUERY_RECORDS))
+        .filter(|value| *value <= remaining)
         .ok_or_else(|| anyhow::anyhow!(DISCLOSURE_ROW_LIMIT))?;
     Ok(())
 }
@@ -1043,8 +1043,7 @@ pub(super) const SHARED_REGISTRY_READS: usize = 2;
 /// Shared by every Revision of a query: the project's tree, Scene bindings and
 /// registry (the Scope authority), its phase mode, the latest Semantic Epoch,
 /// and the query Scene's source and POV. They are read once in the pinned
-/// snapshot (`Nir1ProjectReads`), so [`preflight_project_reads`] counts them
-/// once, before that first read.
+/// snapshot (`Nir1ProjectReads`), except for Scope rows supplied by registration.
 ///
 /// Bound to one Revision: its Decision, and the Codex rows its Entities name.
 /// [`preflight_disclosure_revision`] counts those for each Revision. Neither
@@ -1100,7 +1099,8 @@ pub(super) fn preflight_disclosure(
 }
 
 /// The shared project-level reads of A3 (see [`DisclosureReads`]), admitted
-/// once per query before the first of them.
+/// once per query before the first of them, without a registered copy.
+#[cfg(test)]
 pub(super) fn preflight_project_reads(
     conn: &Connection,
     project: &str,
@@ -1114,40 +1114,35 @@ pub(super) fn preflight_project_reads(
         query_scene_id,
         remaining_rows,
         remaining_bytes,
+        None,
         #[cfg(feature = "nir1-material-diagnostics")]
         None,
     )
 }
 
-#[cfg(feature = "nir1-material-diagnostics")]
-pub(super) fn preflight_project_reads_observed(
+/// Only a successful decode discharges the deferred Scope reads. The SQL and
+/// byte checks still cover the entire project before decoding.
+pub(super) fn preflight_project_reads_inner(
     conn: &Connection,
     project: &str,
     query_scene_id: &str,
     remaining_rows: usize,
     remaining_bytes: usize,
-    observation: Option<&mut A3SqlObservation>,
-) -> anyhow::Result<DisclosureAdmission> {
-    preflight_project_reads_inner(
-        conn,
-        project,
-        query_scene_id,
-        remaining_rows,
-        remaining_bytes,
-        observation,
-    )
-}
-
-fn preflight_project_reads_inner(
-    conn: &Connection,
-    project: &str,
-    query_scene_id: &str,
-    remaining_rows: usize,
-    remaining_bytes: usize,
+    mut deferred_scope_rows: Option<&mut usize>,
     #[cfg(feature = "nir1-material-diagnostics")] mut observation: Option<&mut A3SqlObservation>,
 ) -> anyhow::Result<DisclosureAdmission> {
     const ERROR: &str = "NIR1_GRAPH_DISCLOSURE_INPUT_LIMIT";
     let mut rows = 0usize;
+    let remaining_rows = remaining_rows.min(MAX_GRAPH_QUERY_RECORDS);
+    let mut admit_shared = |value, multiplier: usize, scope_reads| {
+        let live_reads = if let Some(deferred) = deferred_scope_rows.as_deref_mut() {
+            admit_rows(deferred, value, scope_reads, usize::MAX)?;
+            multiplier - scope_reads
+        } else {
+            multiplier
+        };
+        admit_rows(&mut rows, value, live_reads, remaining_rows)
+    };
     #[cfg(feature = "nir1-material-diagnostics")]
     let global_row_queries = DISCLOSURE_GLOBAL_ROWS_SQL.iter().enumerate();
     #[cfg(not(feature = "nir1-material-diagnostics"))]
@@ -1159,7 +1154,9 @@ fn preflight_project_reads_inner(
         #[cfg(feature = "nir1-material-diagnostics")]
         let started = start_a3_sql_timer(&observation);
         let value_query: rusqlite::Result<i64> = match parameters {
-            DisclosureGlobalRowsParams::Project => conn.query_row(sql, [project], |row| row.get(0)),
+            DisclosureGlobalRowsParams::Project { .. } => {
+                conn.query_row(sql, [project], |row| row.get(0))
+            }
             DisclosureGlobalRowsParams::ProjectScene => {
                 conn.query_row(sql, params![project, query_scene_id], |row| row.get(0))
             }
@@ -1172,13 +1169,11 @@ fn preflight_project_reads_inner(
             started,
             value_query.is_err(),
         );
-        let value = value_query?;
-        let multiplier = if multiplier == 0 {
-            SHARED_REGISTRY_READS
-        } else {
-            multiplier
+        let scope_reads = match parameters {
+            DisclosureGlobalRowsParams::Project { scope_reads } => scope_reads,
+            _ => 0,
         };
-        admit_rows(&mut rows, value, multiplier, remaining_rows)?;
+        admit_shared(value_query?, multiplier, scope_reads)?;
     }
     // The Codex rows the Scope extension's binding read makes through its two
     // principal joins, once each (DR-CQA-7). The statement is the extension's
@@ -1197,7 +1192,7 @@ fn preflight_project_reads_inner(
         started,
         principal_rows_query.is_err(),
     );
-    admit_rows(&mut rows, principal_rows_query?, 1, remaining_rows)?;
+    admit_shared(principal_rows_query?, 1, 1)?;
     let mut bytes = 0usize;
     #[cfg(feature = "nir1-material-diagnostics")]
     let global_byte_queries = global_bytes_sql().iter().enumerate();
@@ -1220,9 +1215,8 @@ fn preflight_project_reads_inner(
             value_query.is_err(),
         );
         let value = value_query?;
-        // 0 reads as the registry's read count: the rows table's convention,
-        // and the registry's byte statement before DR-CQA-8. No statement of
-        // the bytes table has a 0 now (it writes the reads it makes in its own
+        // 0 means the registry's read count before DR-CQA-8. No statement
+        // of the bytes table has a 0 now (it writes the reads it makes in its own
         // text and runs once; `the_shared_byte_statements_run_once_each` pins
         // it), so the branch is not taken. It stays because the legacy table
         // (`with_legacy_shared_bytes`, tests only) is read through this same
@@ -1247,7 +1241,7 @@ fn preflight_project_reads_inner(
 /// The A3 reads bound to one Revision (see [`DisclosureReads`]). A2 has
 /// already admitted the payload's scalar byte length before any JSON1 work;
 /// `payload_bytes` reuses it. `shared_bytes` are the bytes
-/// [`preflight_project_reads`] admitted: the check of one Revision still sees
+/// [`preflight_project_reads_inner`] admitted: the check of one Revision still sees
 /// the shared reads it evaluates against, so shared and own bytes together
 /// stay within the per-Revision preflight (2 MiB), as before CQ-AVAIL.
 pub(super) fn preflight_disclosure_revision(
@@ -1307,6 +1301,7 @@ fn preflight_disclosure_revision_inner(
 ) -> anyhow::Result<DisclosureAdmission> {
     const ERROR: &str = "NIR1_GRAPH_DISCLOSURE_INPUT_LIMIT";
     anyhow::ensure!(payload_bytes <= INPUT_BYTES, ERROR);
+    let remaining_rows = remaining_rows.min(MAX_GRAPH_QUERY_RECORDS);
     // The Revision's own bytes may use what the query's budget has left (the
     // shared bytes were admitted from it already) and what the shared reads
     // leave of the per-Revision preflight.
@@ -1411,7 +1406,7 @@ fn preflight_disclosure_revision_inner(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DisclosureGlobalRowsParams {
-    Project,
+    Project { scope_reads: usize },
     ProjectScene,
     Revision,
 }
@@ -1423,7 +1418,7 @@ const DISCLOSURE_GLOBAL_ROWS_SQL: &[(&str, usize, DisclosureGlobalRowsParams)] =
     (
         "SELECT COUNT(*) FROM tree_nodes WHERE project_id=?1",
         1,
-        DisclosureGlobalRowsParams::Project,
+        DisclosureGlobalRowsParams::Project { scope_reads: 1 },
     ),
     (
         "SELECT COALESCE(SUM(
@@ -1438,8 +1433,10 @@ const DISCLOSURE_GLOBAL_ROWS_SQL: &[(&str, usize, DisclosureGlobalRowsParams)] =
                            THEN COALESCE(json_array_length(r.narrative_layer_refs_json), 0)
                            ELSE 0 END), 0)
            FROM narrative_scope_registries r WHERE r.project_id=?1",
-        0,
-        DisclosureGlobalRowsParams::Project,
+        SHARED_REGISTRY_READS,
+        DisclosureGlobalRowsParams::Project {
+            scope_reads: SHARED_REGISTRY_READS,
+        },
     ),
     // Once, not twice (DR-CQA-6): the 2 dated from when A3 loaded the Scope
     // authority twice per Revision; one load reads each binding row once. The
@@ -1448,7 +1445,7 @@ const DISCLOSURE_GLOBAL_ROWS_SQL: &[(&str, usize, DisclosureGlobalRowsParams)] =
         "SELECT COUNT(*) FROM narrative_scene_scope_bindings
           WHERE project_id=?1",
         1,
-        DisclosureGlobalRowsParams::Project,
+        DisclosureGlobalRowsParams::Project { scope_reads: 1 },
     ),
     // Twice (DR-CQA-7): the project row is read by the Scope authority's
     // load (`SELECT 1 FROM projects`) and again by the query Scene's source
@@ -1456,7 +1453,7 @@ const DISCLOSURE_GLOBAL_ROWS_SQL: &[(&str, usize, DisclosureGlobalRowsParams)] =
     (
         "SELECT COUNT(*) FROM projects WHERE id=?1",
         2,
-        DisclosureGlobalRowsParams::Project,
+        DisclosureGlobalRowsParams::Project { scope_reads: 1 },
     ),
     // Twice (DR-CQA-7), besides the authority's read of the whole tree: the
     // query Scene's row is read by the Scene's source and again by
@@ -1480,7 +1477,7 @@ const DISCLOSURE_GLOBAL_ROWS_SQL: &[(&str, usize, DisclosureGlobalRowsParams)] =
               WHERE project_id=?1 ORDER BY epoch_number DESC LIMIT 1
          )",
         1,
-        DisclosureGlobalRowsParams::Project,
+        DisclosureGlobalRowsParams::Project { scope_reads: 0 },
     ),
     (
         "SELECT COUNT(*) FROM narrative_proposal_decisions d
@@ -1916,9 +1913,7 @@ mod disclosure_tests {
     #[test]
     fn the_shared_byte_statements_run_once_each() {
         for (index, &(_, multiplier, _)) in DISCLOSURE_GLOBAL_BYTES_SQL.iter().enumerate() {
-            // 0 is the rows table's convention for the registry's read count
-            // (`SHARED_REGISTRY_READS`); a bytes statement writes the reads it
-            // makes in its own text, so every statement runs exactly once.
+            // Each byte statement writes the reads it makes in its own text.
             assert_eq!(multiplier, 1, "statement {index}");
         }
     }
@@ -1971,12 +1966,13 @@ mod disclosure_tests {
         .unwrap();
         let payload_bytes = 0;
         let mut observation = A3SqlObservation::default();
-        let shared = preflight_project_reads_observed(
+        let shared = preflight_project_reads_inner(
             &conn,
             "project",
             "scene",
             MAX_GRAPH_QUERY_RECORDS,
             INPUT_BYTES,
+            None,
             Some(&mut observation),
         )
         .unwrap();
@@ -2010,12 +2006,13 @@ mod disclosure_tests {
         conn.execute_batch("DROP TABLE narrative_scope_registries")
             .unwrap();
         let mut failed = A3SqlObservation::default();
-        assert!(preflight_project_reads_observed(
+        assert!(preflight_project_reads_inner(
             &conn,
             "project",
             "scene",
             MAX_GRAPH_QUERY_RECORDS,
             INPUT_BYTES,
+            None,
             Some(&mut failed),
         )
         .is_err());
