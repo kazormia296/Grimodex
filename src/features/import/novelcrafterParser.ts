@@ -75,6 +75,8 @@ export interface ParseResult {
   codexEntries: ParsedCodexEntry[];
   snippets: ParsedSnippet[];
   chapters: ParsedChapter[];
+  /** Nonblank lines after a chapter heading but before its first scene. */
+  skippedBodyLines: number;
   chatSessions: ParsedChatSession[];
 }
 
@@ -124,7 +126,7 @@ export function parseNovelcrafterZip(zipBytes: Uint8Array): ParseResult {
   const projectTitle = parseProjectTitle(files);
   const { entries } = parseCodexEntries(files);
   const snippets = parseSnippets(files);
-  const chapters = parseNovelBody(files);
+  const { chapters, skippedBodyLines } = parseNovelBody(files);
   const chatSessions = parseChatSessions(files);
 
   return {
@@ -132,6 +134,7 @@ export function parseNovelcrafterZip(zipBytes: Uint8Array): ParseResult {
     codexEntries: entries,
     snippets,
     chapters,
+    skippedBodyLines,
     chatSessions,
   };
 }
@@ -395,9 +398,11 @@ interface NcMetadata {
  * as the scene `body` — bullet lists, `---` separators, and prose are all
  * treated as part of the same document.
  */
-function parseNovelBody(files: Record<string, Uint8Array>): ParsedChapter[] {
+function parseNovelBody(
+  files: Record<string, Uint8Array>,
+): Pick<ParseResult, "chapters" | "skippedBodyLines"> {
   const novelMd = files["novel.md"];
-  if (!novelMd) return [];
+  if (!novelMd) return { chapters: [], skippedBodyLines: 0 };
 
   const text = strFromU8(novelMd).replace(/\r\n/g, "\n");
   const lines = text.split("\n");
@@ -407,6 +412,8 @@ function parseNovelBody(files: Record<string, Uint8Array>): ParsedChapter[] {
   let currentScene: ParsedScene | null = null;
 
   let bodyLines: string[] = [];
+  let skippedBodyLines = 0;
+  let fence = "";
 
   function flushScene(): void {
     if (!currentScene) return;
@@ -415,23 +422,32 @@ function parseNovelBody(files: Record<string, Uint8Array>): ParsedChapter[] {
   }
 
   for (const line of lines) {
-    // Chapter heading: "## ..." (but not "### ...")
-    const chapterMatch = /^##\s+(.+?)\s*$/.exec(line);
-    if (chapterMatch && !line.startsWith("###")) {
+    // Only a bare run of the same marker, at least as long, closes a fence.
+    const delimiter = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (delimiter) {
+      const marker = delimiter[1];
+      const rest = line.slice(delimiter[0].length);
+      if (fence) {
+        if (marker.startsWith(fence) && /^[ \t]*$/.test(rest)) fence = "";
+      } else if (marker[0] === "~" || !rest.includes("`")) {
+        fence = marker;
+      }
+    }
+
+    const heading = !fence && /^(#{2,3})\s+(.+?)\s*$/.exec(line);
+    if (heading && heading[1] === "##") {
       flushScene();
       currentScene = null;
       currentChapter = {
         id: crypto.randomUUID(),
-        title: chapterMatch[1].trim(),
+        title: heading[2].trim(),
         scenes: [],
       };
       chapters.push(currentChapter);
       continue;
     }
 
-    // Scene heading: "### ..."
-    const sceneMatch = /^###\s+(.+?)\s*$/.exec(line);
-    if (sceneMatch) {
+    if (heading) {
       flushScene();
       // Scenes without an enclosing chapter are placed under a synthetic chapter
       if (!currentChapter) {
@@ -444,20 +460,20 @@ function parseNovelBody(files: Record<string, Uint8Array>): ParsedChapter[] {
       }
       currentScene = {
         id: crypto.randomUUID(),
-        title: sceneMatch[1].trim(),
+        title: heading[2].trim(),
         body: "",
       };
       currentChapter.scenes.push(currentScene);
       continue;
     }
 
-    if (!currentScene) continue; // pre-scene preamble (title / author)
-    bodyLines.push(line);
+    if (currentScene) bodyLines.push(line);
+    else if (currentChapter && line.trim()) skippedBodyLines++;
   }
 
   flushScene();
 
-  return chapters;
+  return { chapters, skippedBodyLines };
 }
 
 // ─────────────────────────────────────────────────────────────────
