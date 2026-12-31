@@ -1,3 +1,5 @@
+import { classifyStreamEnd } from "../../../electron/shared/chatStreamEnd";
+import { isTruncatedStopReason } from "./agent/agentTypes";
 import type { ChatMessage } from "./chatTypes";
 
 type RowLike = Pick<ChatMessage, "id" | "role" | "content"> & {
@@ -15,11 +17,46 @@ function parseRecord(raw: string | null | undefined): Record<string, unknown> {
   }
 }
 
+/** 既存の印なしの回答は完成扱い。終端不明の本文は単独なら履歴に残す。 */
+export function savedAnswerKind(metadata: Record<string, unknown>) {
+  const reason = metadata.stop_reason;
+  if (
+    metadata.stopped === true ||
+    metadata.output_truncated === true ||
+    metadata.missing_terminal === true
+  )
+    return "partial";
+  if (typeof reason === "string") {
+    const end = classifyStreamEnd(reason);
+    if (
+      end === "abnormal" &&
+      reason !== "stopped" &&
+      reason !== "missing_terminal" &&
+      !isTruncatedStopReason(reason)
+    )
+      return "failed";
+    if (end !== "normal") return "partial";
+  }
+  return "runtime_error" in metadata ? "partial" : "complete";
+}
+
+export function isCompletedAnswer(row: RowLike): boolean {
+  if (row.role !== "assistant" || !row.content.trim()) return false;
+  const metadata = parseRecord(row.metadata);
+  return (
+    !("summary_id" in metadata) && savedAnswerKind(metadata) === "complete"
+  );
+}
+
+function isStoppedOrTruncated(row: RowLike): boolean {
+  const metadata = parseRecord(row.metadata);
+  return metadata.stopped === true || metadata.output_truncated === true;
+}
+
 /**
- * 再生成の元になる user の行。対象の assistant の直前（system と要約のマーカーを除く）が
- * user のときだけ返す。失敗・停止した turn は user の行を完了時にしか保存しないので、
- * 再読込の後には「直前に user の無い assistant 行」が残る。そこから遡って別の turn の
- * user を探すと、前の発話を再送してしまう。
+ * 停止・上限切れだけが並ぶときは、どの回答からでも同じ依頼を再生成できる。
+ * 同じ依頼に完成回答があるときは、開き直して途中回答が先に並んでも完成回答を置き換える。
+ * 完成回答を越えて、依頼のない失敗・停止の残り行から前の依頼を再送しない。
  */
 export function regenerationSourceUser<T extends RowLike>(
   messages: readonly T[],
@@ -28,7 +65,13 @@ export function regenerationSourceUser<T extends RowLike>(
   const index = messages.findIndex(
     (message) => message.id === assistantMessageId,
   );
-  if (index === -1) return null;
+  const target = messages[index];
+  if (
+    target?.role !== "assistant" ||
+    "summary_id" in parseRecord(target.metadata)
+  )
+    return null;
+  const complete = isCompletedAnswer(target);
   for (let i = index - 1; i >= 0; i -= 1) {
     const candidate = messages[i]!;
     if (
@@ -37,7 +80,23 @@ export function regenerationSourceUser<T extends RowLike>(
     ) {
       continue;
     }
-    return candidate.role === "user" ? candidate : null;
+    if (candidate.role === "assistant") {
+      if (isCompletedAnswer(candidate)) return null;
+      if (
+        !complete &&
+        !(isStoppedOrTruncated(target) && isStoppedOrTruncated(candidate))
+      )
+        return null;
+      continue;
+    }
+    if (!complete) {
+      for (let j = index + 1; j < messages.length; j += 1) {
+        const next = messages[j]!;
+        if (next.role === "user") break;
+        if (isCompletedAnswer(next)) return null;
+      }
+    }
+    return candidate;
   }
   return null;
 }
@@ -53,7 +112,7 @@ const DISPLAYED_METADATA_LISTS = [
 /**
  * 表示するものが何も無く、かつ「残り行」の印のある assistant の行。本文が空で、tool_calls・
  * thinking_blocks・引用・Codex の項目も無く、metadata が無い（出典用に予約したまま
- * 確定されなかった行）か、`stopped`／`runtime_error` の印がある（停止・失敗の残り）。
+ * 確定されなかった行）か、停止・失敗の印がある。
  * 正常に完了した空の回答（reasoning が上限で本文なしに終わった等。model・token の
  * meta 行を出す）や要約のマーカーは含めない。生成中かどうかは呼び出し側で判断する。
  */
@@ -70,7 +129,10 @@ export function isBlankAssistantRow(message: RowLike): boolean {
   return (
     Object.keys(metadata).length === 0 ||
     metadata.stopped === true ||
-    "runtime_error" in metadata
+    "runtime_error" in metadata ||
+    (typeof metadata.stop_reason === "string" &&
+      metadata.output_truncated !== true &&
+      classifyStreamEnd(metadata.stop_reason) !== "normal")
   );
 }
 

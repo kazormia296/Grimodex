@@ -74,7 +74,33 @@ describe("isBlankAssistantRow / visibleChatRows", () => {
     ).toBe(true);
   });
 
+  it.each(["error", "refusal", "content_filter", "interrupted"])(
+    "失敗理由 %s だけの空行を隠し、本文や道具の記録は残す",
+    (stop_reason) => {
+      const blank = row("blank", "assistant", " ", { stop_reason });
+      const text = row("text", "assistant", "途中", { stop_reason });
+      const tool = row("tool", "assistant", "", {
+        stop_reason,
+        tool_calls: [{}],
+      });
+      expect(visibleChatRows([blank, text, tool], false)).toEqual([text, tool]);
+    },
+  );
+
   it("keeps a normally completed empty answer (its meta row is shown)", () => {
+    expect(
+      isBlankAssistantRow(
+        row("a", "assistant", "", { stop_reason: "completed" }),
+      ),
+    ).toBe(false);
+    expect(
+      isBlankAssistantRow(
+        row("a", "assistant", "", {
+          stop_reason: "max_tokens",
+          output_truncated: true,
+        }),
+      ),
+    ).toBe(false);
     expect(
       isBlankAssistantRow(row("a", "assistant", "", { tool_calls: [] })),
     ).toBe(false);

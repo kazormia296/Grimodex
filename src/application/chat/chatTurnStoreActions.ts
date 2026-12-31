@@ -57,11 +57,8 @@ import {
   normalTurnLoopOptions,
   type createSessionForCurrentRuntime,
   type fetchRequiredProjectContext,
-  classifyStreamEnd,
   isTruncatedStopReason,
   agentContinuationReason,
-  streamAssistantMetadata,
-  sendableHistory,
   parseMetadataRecord,
   turnErrorText,
   markFailedReply,
@@ -118,6 +115,8 @@ import {
   createCompletedCodexBinding,
   createNormalTurnFinalize,
   createMastraBackgroundCheck,
+  normalTurnResult,
+  prepareTurnHistory,
 } from "./chatNormalTurnFinalize";
 import { createAgentTextBatcher } from "@/features/chat/agent/agentTextBatcher";
 import type { ToolCallRecord } from "@/features/chat/agent/agentTypes";
@@ -282,6 +281,8 @@ export function createChatTurnStoreActions(
       const titleRoute = resolveTitleRoute(turnRoute);
       // 元の発言行は追加・削除・変更しない。新規採番する SDK では再利用できない。
       const reusesUserRow = Boolean(options?._sourceUserMessage);
+      const sendHistory = prepareTurnHistory(preflight, reusesUserRow);
+      if (!sendHistory) return;
       const rowApi = userRowApi(chatApi, userMsg, options?._sourceUserMessage);
       const turnRequest = createTurnRequest({
         requestId: crypto.randomUUID(),
@@ -811,7 +812,7 @@ export function createChatTurnStoreActions(
           const projectCtx = await fetchRequiredProjectContext(turnProjectId);
           if (cancelBeforeTransport()) return;
           const projectCtxLang = projectCtx?.language ?? "ja";
-          let agentMessages = publicWebSearchPath ? [] : prevMessages;
+          let agentMessages = sendHistory;
           if (sessionIdForPersist && !publicWebSearchPath) {
             const agentApiVariant = turnRoute
               ? turnRoute.apiVariant
@@ -837,7 +838,7 @@ export function createChatTurnStoreActions(
               sessionIdForPersist,
               turnProjectId,
               sendTurnId,
-              prevMessages,
+              sendHistory,
               mastraTurnAttempt?.skip() ? Number.POSITIVE_INFINITY : budgets.l5,
               projectCtxLang,
               set,
@@ -845,17 +846,12 @@ export function createChatTurnStoreActions(
             );
             if (cancelBeforeTransport()) return;
           }
-          const summarizedAgentHistory = sendableHistory(agentMessages).filter(
-            (message) =>
-              message.id !== userMsg.id &&
-              message.id !== assistantMsg.id &&
-              !message.isSummarized,
-          );
+          const agentHistory = agentMessages.filter((m) => !m.isSummarized);
           const mentions = agentRun?.captureMentions(options) ?? options;
           const prepared = await get().refreshContextLayers({
             purpose: "send",
             turnSessionId: sessionIdForPersist,
-            conversationMessages: [...summarizedAgentHistory, userMsg],
+            conversationMessages: [...agentHistory, userMsg],
             outgoingUserMessage: content,
             commandInstruction,
             mentionedSceneIds: mentions?.mentionedSceneIds,
@@ -883,7 +879,7 @@ export function createChatTurnStoreActions(
           const fullyInjectedIds = new Set(prepared?.fullyInjectedIds ?? []);
           const agentMsgs = buildAgentPayloadMessages({
             systemPrompt: systemPromptForAgent,
-            history: summarizedAgentHistory,
+            history: agentHistory,
             content,
           });
           // Token budget + thinking params
@@ -1298,18 +1294,24 @@ export function createChatTurnStoreActions(
             commitAssistantReplacement: commitAgentReplacement,
             finalize: async () =>
               recovery.finalizeAgentTurn({
-                // 保存中に条件が変わった場合も新しい接続先へ送らない（Mastra は自分の判定）。
-                // 表示先ではなく、保存後も起点の回に残っている返答で判定する。
+                // Mastra は停止要求と実際の終端が異なることがある。旧経路は保存後も送信条件を照合する。
                 generateTitle:
                   !sendConditionLost &&
-                  (mastraTurnAdmitted || sendConditionIsCurrent()) &&
+                  (mastraTurnAdmitted
+                    ? agentLoopResult.stoppedReason !== "aborted"
+                    : !sendControl.aborted && sendConditionIsCurrent()) &&
                   get().messages.some(
                     (message) => message.id === assistantMsg.id,
                   ),
                 // 会話を切り替えても、使用量は保存した回の返答に記録する。
                 sessionId: sessionIdForPersist,
                 lastMessage: lastMsg,
-                previousMessages: prevMessages,
+                // 題名の初回判定では、停止した回答を数えない。
+                previousMessages: prevMessages.filter(
+                  (message) =>
+                    message.role !== "assistant" ||
+                    parseMetadataRecord(message.metadata).stopped !== true,
+                ),
                 content,
                 model: agentModel,
                 provider: currentProvider,
@@ -1444,13 +1446,13 @@ export function createChatTurnStoreActions(
           xprov,
         });
 
-        let currentMessages = prevMessages;
+        let priorHistoryMessages = sendHistory;
         if (sessionIdForPersist) {
-          currentMessages = await maybeRunSummarization(
+          priorHistoryMessages = await maybeRunSummarization(
             sessionIdForPersist,
             turnProjectId,
             sendTurnId,
-            prevMessages,
+            sendHistory,
             budgets.l5,
             projectCtx?.language ?? "ja",
             set,
@@ -1458,11 +1460,6 @@ export function createChatTurnStoreActions(
           );
           if (cancelBeforeTransport()) return;
         }
-        // 要約後の一覧から今回の仮の2行を除き、App Server の初期履歴と版の計算で二重に扱わない。
-        const priorHistoryMessages = sendableHistory(currentMessages).filter(
-          (message) =>
-            message.id !== userMsg.id && message.id !== assistantMsg.id,
-        );
 
         // APIペイロードを構築（要約済みメッセージを除外）
         const messagesForApi: ChatMessage[] = [
@@ -1575,11 +1572,7 @@ export function createChatTurnStoreActions(
         if (cancelBeforeTransport()) return;
         const chatStartTime = performance.now();
 
-        // Accumulate thinking text locally during streaming
         let thinkingAccumulator = "";
-        const isFirstResponse =
-          prevMessages.filter((m) => m.role === "assistant").length === 0;
-
         // CLI プロバイダ選択時は subprocess 経由のストリームに切り替える。
         // CLI は単一プロンプトしか受け付けないので、会話履歴は role タグ付きで
         // 平坦化する。
@@ -1649,6 +1642,11 @@ export function createChatTurnStoreActions(
             onDone: (info) => {
               if (callbacksSettled) return;
               callbacksSettled = true;
+              // 停止と終端の処理順をここで固定し、保存中の停止では覆さない。
+              const stopReason =
+                sendControl.aborted && !mastraTurnAdmitted
+                  ? "stopped"
+                  : info.stopReason;
               cliInput.received();
               clearStoppedFinalizer();
               if (!isCurrentTurn()) {
@@ -1703,9 +1701,8 @@ export function createChatTurnStoreActions(
                   : null,
               });
 
-              const outputTruncated = isTruncatedStopReason(info.stopReason);
-              const chatMetadata = streamAssistantMetadata({
-                stopReason: info.stopReason,
+              const { completed, metadata: chatMetadata } = normalTurnResult({
+                stopReason,
                 regenerating: !!preflight.replacementAssistantMessageId,
                 thinking: thinkingAccumulator,
                 codex:
@@ -1721,9 +1718,20 @@ export function createChatTurnStoreActions(
 
               finalizeStreamingDraft(chatMetadata);
 
+              const lastMsg = get().messages.find(
+                (message) => message.id === assistantMsg.id,
+              ) ?? {
+                ...assistantMsg,
+                content: observedResponseText,
+              };
+              // 保存再試行でも、版・置換・題名にはこの回の同じ完了判定を使う。
+              const completeAnswer =
+                lastMsg.role === "assistant" &&
+                completed &&
+                lastMsg.content.trim().length > 0;
               const completedCodexBinding = createCompletedCodexBinding({
                 transport: sendControl.transport,
-                stopReason: info.stopReason,
+                completed: completeAnswer,
                 codexHistoryRevision,
                 codexThreadId,
                 codexTurnId,
@@ -1733,17 +1741,11 @@ export function createChatTurnStoreActions(
                 assistantMsg,
               });
 
-              const lastMsg = get().messages.find(
-                (message) => message.id === assistantMsg.id,
-              ) ?? {
-                ...assistantMsg,
-                content: observedResponseText,
-              };
               const userMetadata = mentionedScenesMetadata(options);
               turnCoordinator.transition(sendControl, "persisting");
               const recoverableAssistant =
-                lastMsg?.role === "assistant" &&
-                (lastMsg.content || outputTruncated) &&
+                lastMsg.role === "assistant" &&
+                (lastMsg.content || isTruncatedStopReason(stopReason)) &&
                 sessionIdForPersist
                   ? {
                       ...lastMsg,
@@ -1790,16 +1792,14 @@ export function createChatTurnStoreActions(
                       );
                   }
                 },
-                ...(sessionIdForPersist &&
-                lastMsg?.role === "assistant" &&
-                (lastMsg.content || outputTruncated)
+                ...(recoverableAssistant
                   ? {
                       persistAssistant: async () => {
                         if (!memorySaved)
                           await chatApi.addMessage(
-                            sessionIdForPersist,
+                            recoverableAssistant.sessionId,
                             "assistant",
-                            lastMsg.content,
+                            recoverableAssistant.content,
                             {
                               id: assistantMsg.id,
                               model: chatModel || undefined,
@@ -1813,8 +1813,7 @@ export function createChatTurnStoreActions(
                               recordTimelapse: false,
                             },
                           );
-                        if (classifyStreamEnd(info.stopReason) === "normal")
-                          await commitAssistantReplacement();
+                        if (completeAnswer) await commitAssistantReplacement();
                       },
                     }
                   : {}),
@@ -1830,7 +1829,10 @@ export function createChatTurnStoreActions(
                   sendTurnId,
                   titleEligibleAtTurnStart,
                   mastraInBackground,
-                  isFirstResponse,
+                  previousMessages: visiblePrevMessages,
+                  completed: completeAnswer,
+                  stopVersion: () =>
+                    turnLifecycle.stopGenerationVersion(sessionIdForPersist),
                   lastMsg,
                   content,
                   titleRoute,
@@ -1851,13 +1853,11 @@ export function createChatTurnStoreActions(
                   ? { mastra: true, terminalWord: "completed" as const }
                   : {}),
                 ...(userMetadata ? { userMetadata } : {}),
-                ...(recoverableAssistant
-                  ? { assistantMessage: recoverableAssistant }
-                  : {}),
+                assistantMessage: recoverableAssistant,
               })
                 .then(
                   async () => {
-                    if (info.stopReason === "stopped" || sendControl.aborted) {
+                    if (stopReason === "stopped" || sendControl.aborted) {
                       await captureTurn.cancel();
                     } else {
                       captureTurn.keepCurrent();
@@ -1909,7 +1909,7 @@ export function createChatTurnStoreActions(
                 reserveRetry();
               // エラー時も partial content を保持するため同期 flush。
               flushDelta();
-              finalizeStreamingDraft();
+              finalizeStreamingDraft(JSON.stringify({ stop_reason: "error" }));
               turnRuntime.clearPendingDeltaFlusherIf(flushDelta, sendControl);
               cleanupStream();
               markFailedReply(

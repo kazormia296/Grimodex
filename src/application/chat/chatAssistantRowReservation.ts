@@ -1,5 +1,5 @@
 import type * as chatApi from "@/features/chat/chatApi";
-import { classifyStreamEnd } from "../../../electron/shared/chatStreamEnd";
+import { savedAnswerKind } from "@/features/chat/chatMessageRows";
 import { cliFailureText } from "@/features/chat/cliFailureText";
 import type { ChatMessage } from "@/features/chat/chatTypes";
 import type { ToolResult } from "@/features/chat/agent/agentTypes";
@@ -14,46 +14,57 @@ import type { AgentRunTurnHooks } from "./agentRunTurnHooks";
 export { parseMetadataRecord } from "./chatMessageMetadata";
 
 /**
- * 本文のない assistant と、直前に user のない失敗・停止・置換しなかった再生成の
- * 返答を履歴から除く。system の行と要約のマーカー（metadata の `summary_id`）は通し、
- * 交互には数えない。印の無い既存の行は位置で落とさない。要約は live store から列を
- * 作り直すので、`maybeRunSummarization` の戻り値（`isSummarized` で絞る前）に掛ける。
+ * 送信と要約に使う履歴。同じ依頼（次の user まで）に本文のある通常の返答があれば、
+ * その前後の途中の返答は送らない。system と要約のマーカーは判定に含めず、そのまま通す。
+ * 要約後も通常の返答を判定できるよう、`isSummarized` で絞る前に掛ける。
  */
 export function sendableHistory<
   T extends Pick<ChatMessage, "role" | "content"> & {
     metadata?: string | null;
   },
 >(messages: readonly T[]): T[] {
-  const sendable: T[] = [];
-  let previousRole: ChatMessage["role"] | null = null;
+  const sendable: (T | null)[] = [];
+  const partialIndices: number[] = [];
+  let hasAnswer = false;
+  let hasRequest = false;
   for (const message of messages) {
     const metadata = parseMetadataRecord(message.metadata);
-    if (message.role === "system" || "summary_id" in metadata) {
-      sendable.push(message);
-      continue;
-    }
     // 欄へ返した文は、表示用の仮行ではなく次の送信からだけ渡す。
     if (
       message.role === "user" &&
       metadata.runtime_error === CLI_INPUT_RETURNED
     )
       continue;
-    const extraReply =
-      previousRole !== "user" &&
-      ("runtime_error" in metadata ||
-        metadata.stopped === true ||
-        metadata.missing_terminal === true ||
-        metadata.output_truncated === true ||
-        (typeof metadata.stop_reason === "string" &&
-          classifyStreamEnd(metadata.stop_reason) !== "normal"));
-    const orphan =
-      message.role === "assistant" && (!message.content.trim() || extraReply);
-    if (!orphan) {
+    if (message.role === "system" || "summary_id" in metadata) {
       sendable.push(message);
-      previousRole = message.role;
+      continue;
     }
+    if (message.role === "user") {
+      partialIndices.length = 0;
+      hasAnswer = false;
+      hasRequest = true;
+    } else {
+      if (!message.content.trim()) continue;
+      const kind = savedAnswerKind(metadata);
+      if (kind === "failed") continue;
+      if (kind === "partial") {
+        // 依頼を欠く出典行と、回答の後に残った失敗行は送らない。停止同士は残す。
+        if (
+          !hasRequest ||
+          hasAnswer ||
+          ("runtime_error" in metadata && partialIndices.length > 0)
+        )
+          continue;
+        partialIndices.push(sendable.length);
+      } else if (!hasAnswer) {
+        // 開き直すと再生成した返答が途中の行より後ろに並ぶこともある。
+        for (const index of partialIndices) sendable[index] = null;
+        hasAnswer = true;
+      }
+    }
+    sendable.push(message);
   }
-  return sendable;
+  return sendable.filter((message) => message !== null);
 }
 
 export interface AssistantRowReservation {

@@ -95,6 +95,96 @@ describe("sendableHistory", () => {
     ).toEqual([]);
   });
 
+  it.each([
+    { stopped: true },
+    { runtime_error: "down" },
+    { output_truncated: true },
+    { missing_terminal: true },
+    { stop_reason: "other" },
+  ])(
+    "同じ依頼に本文のある回答があれば前後の途中回答を送らない: %j",
+    (marker) => {
+      const messages = [
+        m("u1", "user", "q1"),
+        m("before", "assistant", "途中1", marker),
+        m("s", "system", "sys"),
+        m("summary", "assistant", "要約", { summary_id: "1" }),
+        m("a1", "assistant", "回答"),
+        m("after", "assistant", "途中2", marker),
+        m("a2", "assistant", "補足"),
+        m("u2", "user", "q2"),
+        m("only", "assistant", "途中3", marker),
+        m("blank", "assistant", " \n"),
+        m("summary2", "assistant", "要約2", { summary_id: "2" }),
+        m("u3", "user", "q3"),
+        m("a3", "assistant", "別の回答"),
+      ];
+      expect(sendableHistory(messages).map((row) => row.id)).toEqual([
+        "u1",
+        "s",
+        "summary",
+        "a1",
+        "a2",
+        "u2",
+        "only",
+        "summary2",
+        "u3",
+        "a3",
+      ]);
+    },
+  );
+
+  it.each([
+    "error",
+    "content_filter",
+    "refusal",
+    "model_context_window_exceeded",
+    "interrupted",
+    "cancelled",
+    "canceled",
+  ])("異常終了 %s の回答は単独でも完成回答の前後でも送らない", (reason) => {
+    const failure = { stop_reason: reason };
+    expect(
+      sendableHistory([
+        m("u1", "user", "質問"),
+        m("only", "assistant", "失敗", failure),
+        m("u2", "user", "次の質問"),
+        m("before", "assistant", "失敗", failure),
+        m("answer", "assistant", "完成", { stop_reason: "completed" }),
+        m("after", "assistant", "失敗", failure),
+      ]).map((row) => row.id),
+    ).toEqual(["u1", "u2", "answer"]);
+  });
+
+  it("完成回答がない依頼では、上限切れを挟んでも停止回答をすべて残す", () => {
+    const stopped = { stopped: true };
+    const messages = [
+      m("u", "user", "質問"),
+      m("s1", "assistant", "途中1", stopped),
+      m("s2", "assistant", "途中2", stopped),
+      m("limit", "assistant", "途中3", { output_truncated: true }),
+      m("s3", "assistant", "途中4", stopped),
+    ];
+    const answer = m("a", "assistant", "完成");
+    expect(sendableHistory(messages)).toEqual(messages);
+    expect(sendableHistory([...messages, answer])).toEqual([
+      messages[0],
+      answer,
+    ]);
+    expect(sendableHistory(messages.slice(1, 3))).toEqual([]);
+  });
+
+  it("途中回答だけなら従来どおり発話を欠く停止・失敗の行だけを外す", () => {
+    expect(
+      sendableHistory([
+        m("u", "user", "質問"),
+        m("stopped", "assistant", "途中1", { stopped: true }),
+        m("truncated", "assistant", "途中2", { output_truncated: true }),
+        m("orphan", "assistant", "失敗", { runtime_error: "down" }),
+      ]).map((row) => row.id),
+    ).toEqual(["u", "stopped", "truncated"]);
+  });
+
   it("keeps an unmarked assistant row regardless of its position", () => {
     const messages = [
       m("a0", "assistant", "greeting"),

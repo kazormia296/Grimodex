@@ -1,4 +1,3 @@
-import { sendableHistory } from "./chatAssistantRowReservation";
 import { finalizeChatTurnPayload } from "./chatTurnPayload";
 import { getChatApiVariant } from "./chatTurnRouting";
 import type { ChatState } from "./chatStoreTypes";
@@ -22,6 +21,7 @@ export async function maybeRunSummarization(
   sessionId: string,
   projectId: string,
   operationId: string,
+  // 送信対象に絞った履歴。再生成で元の user 行を外した後は依頼の境界を判定し直せない。
   messages: ChatMessage[],
   l5Budget: number,
   lang: string,
@@ -40,11 +40,8 @@ export async function maybeRunSummarization(
   }
   if (!isAuthorized()) return messages;
 
-  // 要約の入力は送信と同じ絞り（失敗・停止した turn が残した行を除く）を通す。
-  // 戻り値は絞る前の列のまま返し、呼び出し側が送信の前に同じ絞りを掛ける。
-  const eligibleMessages = sendableHistory(messages);
   const summaryTexts = summaries.map((s) => s.summary);
-  const l5Used = computeL5UsedTokens(eligibleMessages, summaryTexts, l5Budget);
+  const l5Used = computeL5UsedTokens(messages, summaryTexts, l5Budget);
   const maxGen =
     summaries.length > 0 ? Math.max(...summaries.map((s) => s.generation)) : 0;
 
@@ -55,11 +52,11 @@ export async function maybeRunSummarization(
     });
   }
 
-  if (!shouldSummarize(eligibleMessages, l5Budget, l5Used)) {
+  if (!shouldSummarize(messages, l5Budget, l5Used)) {
     return messages;
   }
 
-  const candidates = selectSummarizationCandidates(eligibleMessages, l5Budget);
+  const candidates = selectSummarizationCandidates(messages, l5Budget);
   if (candidates.length === 0) return messages;
 
   try {
@@ -177,13 +174,18 @@ export async function maybeRunSummarization(
         (acc, m, idx) => (candidateIds.includes(m.id) ? idx : acc),
         -1,
       );
-      resultMessages = [
+      const withSummary = [
         ...updatedMessages.slice(0, lastCandidateIdx + 1),
         summaryMarkerMsg,
         ...updatedMessages.slice(lastCandidateIdx + 1),
       ];
+      // 画面には全行を残し、送信履歴に加えるのは今回の要約だけ。
+      const historyIds = new Set(messages.map(({ id }) => id));
+      resultMessages = withSummary.filter(
+        (row) => row === summaryMarkerMsg || historyIds.has(row.id),
+      );
       return {
-        messages: resultMessages,
+        messages: withSummary,
         summaryCount: summaries.length + 1,
         maxSummaryGeneration: generation,
       };

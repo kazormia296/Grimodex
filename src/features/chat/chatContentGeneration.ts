@@ -113,6 +113,7 @@ export async function generateSessionTitle(
   route: SessionTitleRoute | null,
   lang = "ja",
   projectId?: string | null,
+  canSend?: () => boolean,
 ): Promise<string | null> {
   // CLI 自体は単発送信に対応しない。応答後に追加された HTTP ロールも使わない。
   if (!route || route.provider === "cli") return null;
@@ -127,6 +128,7 @@ export async function generateSessionTitle(
     const baseUrl = endpoint?.baseUrl?.trim();
     const allow = () => {
       if (
+        canSend?.() === false ||
         isAiFeatureBlockedByPolicy("chat", titleProjectId) ||
         isWriteRestrictedByLicense()
       )

@@ -1,7 +1,10 @@
-// 通常経路（非 Agent）の回を保存した後の処理：Codex App Server の履歴の版と、
-// 最初の応答のあとの題の自動生成。
+// 送信履歴の組み立てと、通常経路の保存後の処理（Codex の履歴の版、題の自動生成）。
 import type * as chatApi from "@/features/chat/chatApi";
 import type { ChatMessage } from "@/features/chat/chatTypes";
+import {
+  isCompletedAnswer,
+  regenerationSourceUser,
+} from "@/features/chat/chatMessageRows";
 import {
   buildCodexBootstrapHistory,
   computeChatHistoryRevision,
@@ -12,11 +15,80 @@ import type { TurnTransport } from "@/features/chat/turn/turnCoordinator";
 import type { ImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
 import type { debugLog, errorDetail } from "@/lib/debugLog";
 import type { ChatTurnStorePorts } from "./chatStoreActionPorts";
-import type { fetchRequiredProjectContext } from "./chatStoreSupport";
+import {
+  type fetchRequiredProjectContext,
+  classifyStreamEnd,
+  parseMetadataRecord,
+  sendableHistory,
+  streamAssistantMetadata,
+} from "./chatStoreSupport";
+import type { ChatTurnPreflightResult } from "./chatTurnPreflight";
 import type { createTurnRecovery } from "./chatTurnRecovery";
 import type { ChatTurnRuntime } from "./chatTurnRuntime";
 
 export { buildCodexBootstrapHistory, computeChatHistoryRevision };
+
+/** 再生成する依頼は末尾に一度だけ渡す。その回の回答と道具の記録は要約にも渡さない。 */
+export function prepareTurnHistory(
+  turn: ChatTurnPreflightResult,
+  reusesUserRow: boolean,
+) {
+  const {
+    capturedMessages,
+    userMsg,
+    replacementAssistantMessageId: target,
+  } = turn;
+  let sourceId = userMsg.id;
+  if (target) {
+    // 再生成の受付から送信までに、回答と依頼の対応が変わることがある。
+    const source = regenerationSourceUser(capturedMessages, target);
+    if (
+      !source ||
+      (reusesUserRow && source.id !== userMsg.id) ||
+      source.content !== userMsg.content
+    )
+      return null;
+    sourceId = source.id;
+  }
+  const sendHistory: ChatMessage[] = [];
+  if (turn.publicWebSearchPath) return sendHistory;
+  let sameRequest = false;
+  // 依頼の境界と完成回答が残っているうちに途中回答を絞る。
+  for (const row of sendableHistory(capturedMessages)) {
+    if (row.role === "user") sameRequest = !!target && row.id === sourceId;
+    if (row.id === sourceId) continue;
+    if (
+      sameRequest &&
+      row.role === "assistant" &&
+      !("summary_id" in parseMetadataRecord(row.metadata))
+    )
+      continue;
+    sendHistory.push(row);
+  }
+  return sendHistory;
+}
+
+/** CLI・HTTP でも、停止や上限とは別の異常終了を開き直した後に判別できるようにする。 */
+export function normalTurnResult(
+  input: Parameters<typeof streamAssistantMetadata>[0],
+) {
+  const { stopReason } = input;
+  const end = classifyStreamEnd(stopReason);
+  const metadata = streamAssistantMetadata(input);
+  if (end === "normal" || input.codex || input.regenerating)
+    return { completed: end === "normal", metadata };
+  const flags = parseMetadataRecord(metadata);
+  if (flags.stopped || flags.output_truncated || flags.missing_terminal)
+    return { completed: false, metadata };
+  // 提供元の未知の文字列は、再生成と同じく保存しない。
+  return {
+    completed: false,
+    metadata: JSON.stringify({
+      ...flags,
+      stop_reason: end === "unknown" ? "other" : stopReason,
+    }),
+  };
+}
 
 /**
  * この回が 2 通とも保存できたら進める Codex の履歴の版。対象外の回は null。
@@ -24,7 +96,7 @@ export { buildCodexBootstrapHistory, computeChatHistoryRevision };
  */
 export function createCompletedCodexBinding({
   transport,
-  stopReason,
+  completed,
   codexHistoryRevision,
   codexThreadId,
   codexTurnId,
@@ -34,7 +106,7 @@ export function createCompletedCodexBinding({
   assistantMsg,
 }: {
   transport: TurnTransport;
-  stopReason: string;
+  completed: boolean;
   codexHistoryRevision: string | null;
   codexThreadId: string | undefined;
   codexTurnId: string | undefined;
@@ -49,7 +121,7 @@ export function createCompletedCodexBinding({
   // exec fallback deliberately leave the old revision in place, which
   // forces a safe new thread on the next send.
   return transport === "codex-app-server" &&
-    stopReason !== "stopped" &&
+    completed &&
     codexHistoryRevision !== null &&
     codexThreadId &&
     codexTurnId &&
@@ -96,7 +168,9 @@ interface NormalTurnFinalizeInput {
   sendTurnId: string;
   titleEligibleAtTurnStart: boolean;
   mastraInBackground: () => boolean;
-  isFirstResponse: boolean;
+  previousMessages: ChatMessage[];
+  completed: boolean;
+  stopVersion: () => number;
   lastMsg: ChatMessage;
   content: string;
   titleRoute: SessionTitleRoute | null;
@@ -128,6 +202,12 @@ export function createMastraBackgroundCheck(
   };
 }
 
+// 題名の要求中に完成した回答も、要求が停止したら次回の初回判定に数えない。
+const titleAttempts = new Map<
+  string,
+  { version: number; answerIds: Set<string> }
+>();
+
 export function createNormalTurnFinalize(
   input: NormalTurnFinalizeInput,
 ): () => Promise<void> {
@@ -143,7 +223,9 @@ export function createNormalTurnFinalize(
     sendTurnId,
     titleEligibleAtTurnStart,
     mastraInBackground,
-    isFirstResponse,
+    previousMessages,
+    completed,
+    stopVersion,
     lastMsg,
     content,
     titleRoute,
@@ -155,6 +237,7 @@ export function createNormalTurnFinalize(
     debugLog,
     errorDetail,
   } = input;
+  const titleVersion = stopVersion();
   return async () => {
     if (!sessionIdForPersist) return;
     if (completedCodexBinding) {
@@ -162,7 +245,7 @@ export function createNormalTurnFinalize(
         const nextHistoryRevision =
           await completedCodexBinding.nextHistoryRevision;
         const liveHistoryRevision = await computeChatHistoryRevision(
-          get().messages.map((message) => ({ ...message })),
+          sendableHistory(get().messages),
         );
         if (liveHistoryRevision !== nextHistoryRevision) {
           debugLog.warn(
@@ -200,13 +283,28 @@ export function createNormalTurnFinalize(
       ? currentSession.titleManual === 0
       : titleEligibleAtTurnStart;
     // Mastra の回が裏で完了した時は、題名を付けない（master と同じ。AI への送信を増やさない）。
+    const prior = titleAttempts.get(sessionIdForPersist);
     if (
-      isFirstResponse &&
+      completed &&
       titleEligible &&
       !mastraInBackground() &&
-      lastMsg?.role === "assistant" &&
-      lastMsg.content
+      !previousMessages.some(
+        (message) =>
+          isCompletedAnswer(message) && !prior?.answerIds.has(message.id),
+      )
     ) {
+      const answerIds = prior?.answerIds ?? new Set<string>();
+      const pending =
+        prior?.version === titleVersion &&
+        previousMessages.some((message) => answerIds.has(message.id));
+      answerIds.add(lastMsg.id);
+      if (pending) return;
+      const attempt = { version: titleVersion, answerIds };
+      titleAttempts.set(sessionIdForPersist, attempt);
+      const canGenerateTitle = () =>
+        stopVersion() === titleVersion &&
+        titleAttempts.get(sessionIdForPersist) === attempt;
+      if (!canGenerateTitle()) return;
       const titleGeneration = chatApi
         .generateSessionTitle(
           content,
@@ -214,8 +312,11 @@ export function createNormalTurnFinalize(
           titleRoute,
           projectCtx?.language ?? "ja",
           turnProjectId,
+          canGenerateTitle,
         )
         .then(async (title) => {
+          if (!canGenerateTitle()) return;
+          titleAttempts.delete(sessionIdForPersist);
           if (!title) {
             title = content.slice(0, 30);
           }
