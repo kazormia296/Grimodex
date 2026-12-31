@@ -565,37 +565,61 @@ it.each([
   }
 });
 
-it("読みの一括補完後の確認に失敗しても、開いたままの詳細欄で補完した版から代表読みを保存する", async () => {
-  row = entryRow("霧雨", 1);
-  await selectCurrent();
-  const input = screen.getByTestId("codex-hero-reading-input");
-  let failures = 0;
-  readEntry = () => {
-    // 書込み後の API の読み直し 2 回と、一括補完の確認 1 回だけ失敗させる。
-    if (row.version === 2 && failures < 3) {
-      failures++;
-      throw new Error("read after write failed");
+it.each([
+  ["一覧内", false, false],
+  ["絞り込みの外", true, false],
+  ["絞り込みの外で入力中", true, true],
+] as const)(
+  "読みの一括補完後の確認に失敗しても、開いたままの詳細欄で補完した版から代表読みを保存する（%s）",
+  async (_, filtered, typing) => {
+    row = entryRow("霧雨", 1);
+    await selectCurrent();
+    const input = screen.getByTestId("codex-hero-reading-input");
+    if (filtered) {
+      listEntriesMock.mockResolvedValue([]);
+      await act(() => useCodexStore.getState().setFilterType("location"));
+      vi.mocked(listCodexMatchTargets).mockImplementationOnce(async () => [
+        { ...row },
+      ]);
     }
-    return { ...row };
-  };
-  render(<ReadingsBackfillSection />);
-  await userEvent.click(screen.getByTestId("readings-backfill-run"));
-  expect(failures).toBe(3);
-  expect(useCodexStore.getState().entries[0]).toEqual(row);
-  expect(useCodexStore.getState().selectedEntry).toEqual(row);
-  expect(input).toBeInTheDocument();
+    let failures = 0;
+    readEntry = () => {
+      // 書込み後の API の読み直し 2 回と、一括補完の確認 1 回だけ失敗させる。
+      if (row.version === 2 && failures < 3) {
+        failures++;
+        throw new Error("read after write failed");
+      }
+      return { ...row };
+    };
+    render(<ReadingsBackfillSection />);
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("readings-backfill-run"));
+      if (typing) {
+        input.focus();
+        fireEvent.change(input, { target: { value: "きりあ" } });
+      }
+    });
+    expect(failures).toBe(3);
+    expect(useCodexStore.getState().entries).toEqual(filtered ? [] : [row]);
+    expect(useCodexStore.getState().selectedEntry).toEqual(row);
+    expect(input).toBeInTheDocument();
+    expect(input).toHaveValue(typing ? "きりあ" : "きりさめ");
 
-  fireEvent.change(input, { target: { value: "きりあめ" } });
-  await act(async () => {
-    fireEvent.blur(input);
-  });
-  expect(inferReadings).toHaveBeenCalledOnce();
-  expect(writes()).toMatchObject([
-    { baseVersion: 1, readings: '{"霧雨":["きりさめ"]}' },
-    { baseVersion: 2, readings: '{"霧雨":["きりあめ"]}' },
-  ]);
-  expect(row).toMatchObject({ version: 3, readings: '{"霧雨":["きりあめ"]}' });
-});
+    fireEvent.change(input, { target: { value: "きりあめ" } });
+    await act(async () => {
+      fireEvent.blur(input);
+    });
+    expect(inferReadings).toHaveBeenCalledOnce();
+    expect(writes()).toMatchObject([
+      { baseVersion: 1, readings: '{"霧雨":["きりさめ"]}' },
+      { baseVersion: 2, readings: '{"霧雨":["きりあめ"]}' },
+    ]);
+    expect(row).toMatchObject({
+      version: 3,
+      readings: '{"霧雨":["きりあめ"]}',
+    });
+  },
+);
 
 it("同じ項目の選び直しでは表示中の要約の版で削除を照合する", async () => {
   await selectCurrent();
