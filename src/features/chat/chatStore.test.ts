@@ -6609,6 +6609,79 @@ describe("useChatStore", () => {
       }
     });
 
+    it.each([
+      ["通常送信", null],
+      ["再生成", null],
+      ["再生成", "null"],
+    ] as const)(
+      "終端なしの互換 SSE でも%sの本文を保存し、元の返答を残す（finish_reason=%j）",
+      async (operation, reason) => {
+        useChatStore.setState({
+          sessions: [session1],
+          activeSessionId: session1.id,
+          messages: [msg1, msg2],
+        });
+        const { createBrowserAiTransport } = await import("@/lib/browser-ai");
+        const frame = JSON.stringify({
+          choices: [{ delta: { content: "受信した" }, finish_reason: reason }],
+        });
+        const fetch = vi
+          .spyOn(globalThis, "fetch")
+          .mockResolvedValueOnce(
+            new Response(
+              `data: ${frame}\n\ndata: {"choices":[{"delta":{"content":"本文"}}]}\n\n`,
+              { headers: { "content-type": "text/event-stream" } },
+            ),
+          );
+        onTestFinished(() => {
+          fetch.mockRestore();
+        });
+        const done = vi.fn();
+        mockSendChatMessageStream.mockImplementationOnce(
+          async (messages, _params, callbacks) => {
+            await createBrowserAiTransport().stream?.(
+              {
+                operation: "chat",
+                streamId: "compat-stream",
+                provider: "openai-compatible",
+                baseUrl: "http://localhost:1234/v1",
+                model: "test",
+                messages,
+              },
+              {
+                text: callbacks.onTextDelta,
+                done: (info) => {
+                  done(info);
+                  callbacks.onDone(info);
+                },
+              },
+            );
+            return () => {};
+          },
+        );
+
+        if (operation === "再生成")
+          await useChatStore.getState().regenerate(msg2.id);
+        else await useChatStore.getState().sendMessage("次の質問");
+
+        const { messages, isStreaming, error } = useChatStore.getState();
+        expect(error).toBeNull();
+        expect(isStreaming).toBe(false);
+        expect(mockAddMessage).toHaveBeenCalledWith(
+          session1.id,
+          "assistant",
+          "受信した本文",
+          expect.anything(),
+        );
+        expect(messages.at(-1)?.content).toBe("受信した本文");
+        expect(chatApi.deleteMessage).not.toHaveBeenCalled();
+        expect(messages).toContainEqual(msg2);
+        expect(done).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ stopReason: "missing_terminal" }),
+        );
+      },
+    );
+
     it("deletes a regenerated answer only after its replacement persists", async () => {
       useChatStore.setState({
         sessions: [session1],

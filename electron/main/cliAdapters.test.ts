@@ -95,6 +95,24 @@ describe("CLI NDJSON adapters", () => {
     ]);
   });
 
+  it.each([
+    [false, null, "end_turn"],
+    [true, "max_tokens", "max_tokens"],
+    [true, null, "missing_terminal"],
+  ] as const)(
+    "Claude result は is_error=%s、stop_reason=%s のとき %s を返す",
+    (isError, reason, expected) => {
+      const events = createCliLineAdapter("claude").parseLine(
+        JSON.stringify({
+          type: "result",
+          is_error: isError,
+          stop_reason: reason,
+        }),
+      );
+      expect(events).toMatchObject([{ type: "done", stopReason: expected }]);
+    },
+  );
+
   it("Codexはmessage差分とreasoningを分離しusageを集約する", () => {
     const adapter = createCliLineAdapter("codex");
     expect(

@@ -155,7 +155,7 @@ export interface BrowserAiRequest {
 export type BrowserAiCompletion = AgentLLMResponse;
 
 export interface BrowserAiStreamDone {
-  stopReason: AgentLLMResponse["stopReason"] | "stopped";
+  stopReason: AgentLLMResponse["stopReason"] | "stopped" | "missing_terminal";
   inputTokens?: number;
   outputTokens?: number;
   /** Internal transport evidence used when abort races provider completion. */
@@ -1136,8 +1136,13 @@ async function streamBrowserAiRequest(
       ) {
         sink.text(thinking, "thinking");
       }
-      if (choice.finish_reason != null && !providerTerminalObserved) {
-        stopReason = normalizeStopReason(choice.finish_reason);
+      const reason = choice.finish_reason;
+      if (
+        !providerTerminalObserved &&
+        typeof reason === "string" &&
+        reason !== "null"
+      ) {
+        stopReason = normalizeStopReason(reason);
         observeProviderTerminal();
       }
     }
@@ -1150,7 +1155,8 @@ async function streamBrowserAiRequest(
     }
     refreshProviderTerminal();
   });
-  finish();
+  if (providerTerminalObserved) finish();
+  else sink.done({ stopReason: "missing_terminal", inputTokens, outputTokens });
 }
 
 export function createBrowserAiTransport(

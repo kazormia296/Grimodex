@@ -5043,8 +5043,13 @@ pub(crate) fn resolve_provider_stream_item<T, E: std::fmt::Display>(
         Some(Err(_)) if provider_terminal_observed => Ok(None),
         Some(Err(error)) => Err(anyhow::anyhow!("stream error: {error}")),
         None => {
-            if local_abort_observed && !provider_terminal_observed {
-                *stop_reason = "stopped".to_string();
+            if !provider_terminal_observed {
+                *stop_reason = if local_abort_observed {
+                    "stopped"
+                } else {
+                    "missing_terminal"
+                }
+                .to_string();
             }
             Ok(None)
         }
@@ -10503,6 +10508,69 @@ mod tests {
             });
             assert!(observe_anthropic_terminal_marker(&event, &mut stop_reason)?);
             assert_eq!(stop_reason, reason);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stream_abort_and_error_before_terminal_are_not_clean_eof() -> anyhow::Result<()> {
+        let mut reason = "end_turn".to_string();
+        let aborted = resolve_provider_stream_item::<(), &str>(None, true, false, &mut reason)?;
+        assert!(aborted.is_none());
+        assert_eq!(reason, "stopped");
+        let failed =
+            resolve_provider_stream_item(Some(Err::<(), _>("reset")), false, false, &mut reason);
+        assert!(failed.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn openai_stream_keeps_text_and_distinguishes_missing_terminal() -> anyhow::Result<()> {
+        #[derive(Default)]
+        struct Events(Mutex<Vec<(String, serde_json::Value)>>);
+        impl emit::StreamEmitter for Events {
+            fn emit(&self, channel: &str, payload: serde_json::Value) {
+                self.0.lock().unwrap().push((channel.into(), payload));
+            }
+        }
+
+        for (terminal, expected) in [
+            ("data: [DONE]\n\n", "end_turn"),
+            (
+                "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n",
+                "end_turn",
+            ),
+            ("", "missing_terminal"),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+            let mut settings = AiSettings::default();
+            settings.openai_compatible.base_url = format!("http://{}/v1", listener.local_addr()?);
+            let mut params = anthropic_audit_test_params(&settings, "test-model");
+            params.provider = &AiProvider::OpenaiCompatible;
+            let server = async {
+                let (mut socket, _) = listener.accept().await?;
+                read_test_http_request(&mut socket).await?;
+                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"本文\"},\"finish_reason\":null}]}\n\n";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}{terminal}"
+                );
+                socket.write_all(response.as_bytes()).await?;
+                socket.shutdown().await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let events = Events::default();
+            let send = send_chat_stream(&params, &[], Arc::default(), &events, "chat");
+            let (sent, served) =
+                tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(send, server) })
+                    .await?;
+            served?;
+            sent?;
+            let events = events.0.into_inner().unwrap();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].0, "chat:stream-chunk");
+            assert_eq!(events[0].1["delta"], "本文");
+            assert_eq!(events[1].0, "chat:stream-done");
+            assert_eq!(events[1].1["stop_reason"], expected);
         }
         Ok(())
     }

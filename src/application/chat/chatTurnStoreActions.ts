@@ -1718,7 +1718,6 @@ export function createChatTurnStoreActions(
                 assistantMsg,
               });
 
-              // Persist to DB
               const lastMsg = get().messages.find(
                 (message) => message.id === assistantMsg.id,
               ) ?? {
@@ -1799,7 +1798,8 @@ export function createChatTurnStoreActions(
                               recordTimelapse: false,
                             },
                           );
-                        await commitAssistantReplacement();
+                        if (info.stopReason !== "missing_terminal")
+                          await commitAssistantReplacement();
                       },
                     }
                   : {}),
