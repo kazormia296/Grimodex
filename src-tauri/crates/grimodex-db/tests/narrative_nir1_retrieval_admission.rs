@@ -2906,10 +2906,8 @@ fn rewrite_run_artifact(conn: &Connection, run: &str, kind: &str, edit: impl FnO
 /// Envelope digests and the Plan manifest are re-sealed. `narrativeFrame` /
 /// `attribution` (and a value the product never writes, such as an empty
 /// significance, used by negatives) live in the Envelope only: the Envelope is the
-/// only place the judgement reads them. The upstream model-output records
-/// (hypotheses, stage synthesis) are bound to the stage receipts and the model
-/// response digests, so they keep what the model recorded; no writer or judgement
-/// under test reads them.
+/// only place the bulk-approval judgement reads them. For scene links, use
+/// `set_observation_frame` separately to bind the synthesis output to its receipt.
 fn reseal_assertion_values(conn: &Connection, revision: &str, edits: &[(&str, &str)]) {
     reseal_event(conn, revision, &|_| {}, edits);
 }
@@ -4294,13 +4292,30 @@ fn an_earlier_different_answer_keeps_the_proposal_out_of_the_bulk_approval() {
     );
 }
 
-/// 2 観測をまとめた合成結果の片方を回想にし、取り込みが照合する受領書と計画も結び直す。
 fn set_one_flashback(fixture: &Fixture, index: usize) -> anyhow::Result<()> {
     let conn = Connection::open(&fixture.path)?;
     let run = fixture.manifest["runId"].as_str().expect("run");
+    set_observation_frame(&conn, run, fixture.root(), index, "flashback")
+}
+
+/// 指定した版の観測の枠を変え、取り込みが照合する受領書と計画も結び直す。
+fn set_observation_frame(
+    conn: &Connection,
+    run: &str,
+    revision: &str,
+    index: usize,
+    frame: &str,
+) -> anyhow::Result<()> {
+    let envelope = envelope_of(conn, revision);
+    let cluster = envelope["effectiveMaterialBasis"]["dependencySet"]
+        .as_array()
+        .expect("dependencies")
+        .iter()
+        .find_map(|d| d["inputRef"].as_str()?.strip_prefix("cluster:"))
+        .expect("synthesis cluster");
     let mut terminal = Value::Null;
     rewrite_run_artifact(
-        &conn,
+        conn,
         run,
         "chronicle.stage-synthesis-outputs@1",
         |payload| {
@@ -4308,10 +4323,14 @@ fn set_one_flashback(fixture: &Fixture, index: usize) -> anyhow::Result<()> {
                 .as_array_mut()
                 .expect("outputs")
                 .iter_mut()
-                .find(|o| o["output"]["observationCount"] == 2)
-                .expect("two observations");
-            output["rawObservations"]["observations"][index]["assertion"]["narrativeFrame"] =
-                json!("flashback");
+                .find(|o| o["clusterRef"] == cluster)
+                .expect("synthesis output");
+            let observation = &mut output["rawObservations"]["observations"][index];
+            assert_eq!(
+                observation["localId"],
+                envelope["assertion"]["payload"]["observationRefs"][index]
+            );
+            observation["assertion"]["narrativeFrame"] = json!(frame);
             output["output"]["rawObservationsDigest"] =
                 json!(canonical_json_digest(&output["rawObservations"]).unwrap());
             let mut parsed = output["output"].clone();
@@ -4351,7 +4370,7 @@ fn set_one_flashback(fixture: &Fixture, index: usize) -> anyhow::Result<()> {
           WHERE run_id = ?1 AND stage_execution_id = ?2",
         params![run, execution, canonical_json_string(&receipt)?, digest],
     )?;
-    let set = set_of_revision(&conn, fixture.child());
+    let set = set_of_revision(conn, revision);
     let summary: String = conn.query_row(
         "SELECT summary_json FROM narrative_proposal_sets WHERE id = ?1",
         [&set],
@@ -4369,7 +4388,7 @@ fn set_one_flashback(fixture: &Fixture, index: usize) -> anyhow::Result<()> {
         "UPDATE narrative_proposal_sets SET summary_json = ?2 WHERE id = ?1",
         params![set, canonical_json_string(&summary)?],
     )?;
-    rebind_plan_manifest(&conn, &set);
+    rebind_plan_manifest(conn, &set);
     Ok(())
 }
 
@@ -4475,6 +4494,26 @@ fn chronicle_approval_classifies_each_scene_of_the_same_event() -> anyhow::Resul
 }
 
 #[test]
+fn single_observation_frame_mismatch_applies_as_unclassified() -> anyhow::Result<()> {
+    // 封筒と受領書に結び付いた観測のどちらかだけが回想でも、承認は止めない。
+    let root = TWO_WINDOW_UNREVIEWED_REVISION;
+    for (envelope, observation) in [("flashback", "story-world"), ("story-world", "flashback")] {
+        let (fixture, db) = bulk_two_window(|conn| {
+            reseal_assertion_values(conn, root, &[("narrativeFrame", envelope)]);
+            set_observation_frame(conn, TWO_WINDOW_RUN, root, 0, observation)
+                .expect("seal mismatched observation");
+            assert_sealed_chain_agrees(conn, root);
+        });
+        assert_eq!(
+            approve_and_read_scene_kinds(&fixture, &db, root)?,
+            ["unclassified"],
+            "envelope: {envelope}, observation: {observation}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn chronicle_approval_only_marks_flashback_scene_links_as_touch() {
     let root = TWO_WINDOW_UNREVIEWED_REVISION;
     for (frame, expected) in [
@@ -4487,6 +4526,8 @@ fn chronicle_approval_only_marks_flashback_scene_links_as_touch() {
     ] {
         let (fixture, db) = bulk_two_window(|conn| {
             reseal_assertion_values(conn, root, &[("narrativeFrame", frame)]);
+            set_observation_frame(conn, TWO_WINDOW_RUN, root, 0, frame)
+                .expect("seal matching observation");
             assert_sealed_chain_agrees(conn, root);
         });
         // 回想など一括承認の対象外の案も、作者が個別に確認して取り込める。

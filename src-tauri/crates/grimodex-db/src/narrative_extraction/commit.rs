@@ -3440,21 +3440,6 @@ impl VerifiedChronicleCommitDocumentAuthority {
         let Some(refs) = assertion["observationRefs"].as_array() else {
             return Ok(BTreeSet::new());
         };
-        // 観測が一つなら版の枠はその観測自身のもの。複数なら代表値は使わない。
-        if refs.len() == 1 {
-            let mut scenes = BTreeSet::new();
-            if assertion["narrativeFrame"] == "flashback" {
-                for evidence in material["evidenceSet"].as_array().into_iter().flatten() {
-                    if let Some((scene, _)) = evidence["documentRef"]
-                        .as_str()
-                        .and_then(|doc| self.documents.get(doc))
-                    {
-                        scenes.insert(scene.clone());
-                    }
-                }
-            }
-            return Ok(scenes);
-        }
 
         // 作者が編集した版でも、同じ取引で受領書と照合した合成結果だけを読む。
         let artifacts: Vec<_> = sources
@@ -3492,6 +3477,10 @@ impl VerifiedChronicleCommitDocumentAuthority {
         }
 
         let scenes = flashback_only_scenes(&self.scene_by_source_ref, refs, &observations);
+        // 観測が一つなら封筒の枠も回想のときだけ採用する。複数なら代表値は使わない。
+        if refs.len() == 1 && assertion["narrativeFrame"] != "flashback" {
+            return Ok(BTreeSet::new());
+        }
         Ok(scenes.unwrap_or_default())
     }
 }
