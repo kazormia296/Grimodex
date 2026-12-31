@@ -8,6 +8,7 @@ import {
 } from "@/features/post-effect/autoResolveOnLintFix";
 import type { Diagnostic } from "./types";
 import { useLintStore } from "./lintStore";
+import { completedProjectScan, useLintProjectStore } from "./lintProjectStore";
 import { runLintNow } from "./useLinter";
 
 /**
@@ -34,43 +35,8 @@ export function applyLintFix(
   editor: Editor,
   sceneId: string | null,
   d: Diagnostic,
-): void {
-  if (!d.fix) return;
-  if (guardInlineAiPending()) return;
-  const before = buildOffsetMap(editor.state.doc);
-  const from = strOffsetToPmPos(before, d.fix.range.start);
-  const to = strOffsetToPmPos(before, d.fix.range.end);
-  if (from == null || to == null) return;
-  const beforeDisableCount = before.disables.length;
-  // AI typo annotation の auto-resolve 候補は Fix 適用前の doc/位置を必須とする
-  const autoResolveIds = sceneId
-    ? collectTypoAnnotationsResolvedByFix(
-        sceneId,
-        editor.state.doc,
-        from,
-        to,
-        d.fix.replacement,
-      )
-    : [];
-  editor.chain().focus().insertContentAt({ from, to }, d.fix.replacement).run();
-  // Fix 結果として disable directive が消滅した場合は 1 回だけ通知する。
-  const afterDisableCount = buildOffsetMap(editor.state.doc).disables.length;
-  const removed = beforeDisableCount - afterDisableCount;
-  if (removed > 0) {
-    useLintStore.getState().pushNotification(
-      i18next.t("lint.fix.disablesRemoved", {
-        count: removed,
-        defaultValue:
-          "Fix 適用により {{count}} 件の Lint 無効化が削除されました",
-      }),
-    );
-  }
-  if (autoResolveIds.length > 0) {
-    void applyAutoResolvedTypos(autoResolveIds, editor, sceneId);
-  }
-  if (sceneId) {
-    void runLintNow(editor, sceneId);
-  }
+): boolean {
+  return applyFixes(editor, sceneId, [d], false);
 }
 
 /**
@@ -82,55 +48,90 @@ export function applyAllLintFixes(
   sceneId: string | null,
   diagnostics: Diagnostic[],
 ): void {
-  if (guardInlineAiPending()) return;
-  const withFix = diagnostics.filter((d) => d.fix);
-  if (withFix.length === 0) return;
-  const map = buildOffsetMap(editor.state.doc);
-  const beforeDisableCount = map.disables.length;
-  const sorted = [...withFix].sort(
-    (a, b) => b.fix!.range.start - a.fix!.range.start,
+  applyFixes(editor, sceneId, diagnostics, true);
+}
+
+function applyFixes(
+  editor: Editor,
+  sceneId: string | null,
+  diagnostics: Diagnostic[],
+  bulk: boolean,
+): boolean {
+  if (!sceneId || editor.isDestroyed || guardInlineAiPending()) return false;
+  const live = useLintStore.getState();
+  const scanned = completedProjectScan(useLintProjectStore.getState())?.find(
+    (scene) => scene.sceneId === sceneId,
   );
-  // 適用前 doc で全 Fix の auto-resolve 候補を集める（Fix 後は textSnapshot が
-  // ずれて resolveAnnotationRange が orphan を返すため）。
-  const preDoc = editor.state.doc;
+  const doc = editor.state.doc;
+  const map = buildOffsetMap(doc);
+  // 同じ位置・ルールの旧候補を受け取っても、現在の診断そのものしか使わない。
+  const fixes = diagnostics.flatMap((diag) => {
+    if (!diag.fix) return [];
+    const text =
+      live.currentSceneId === sceneId && live.diagnostics.includes(diag)
+        ? live.lastSceneText
+        : scanned?.diagnostics.includes(diag)
+          ? scanned.sceneText
+          : null;
+    const {
+      range: { start, end },
+      replacement,
+    } = diag.fix;
+    if (text === null || start < 0 || end < start || end > text.length)
+      return [];
+    const from = strOffsetToPmPos(map, start);
+    const to = strOffsetToPmPos(map, end);
+    if (from == null || to == null || from > to || to > doc.content.size)
+      return [];
+    // 挿入には比較する文字がないので、検査時の本文全体と照合する。
+    const matches =
+      start === end
+        ? map.blocks.map((b) => b.text).join("\n") === text
+        : doc.textBetween(from, to, "\n", "\ufffc") === text.slice(start, end);
+    return matches ? [{ from, to, replacement }] : [];
+  });
+  if (!fixes.length) return false;
+  const beforeDisableCount = map.disables.length;
   const autoResolveIds: string[] = [];
-  if (sceneId) {
-    for (const d of sorted) {
-      const from = strOffsetToPmPos(map, d.fix!.range.start);
-      const to = strOffsetToPmPos(map, d.fix!.range.end);
-      if (from == null || to == null) continue;
-      autoResolveIds.push(
-        ...collectTypoAnnotationsResolvedByFix(
-          sceneId,
-          preDoc,
-          from,
-          to,
-          d.fix!.replacement,
-        ),
-      );
-    }
-  }
   let chain = editor.chain().focus();
-  for (const d of sorted) {
-    const from = strOffsetToPmPos(map, d.fix!.range.start);
-    const to = strOffsetToPmPos(map, d.fix!.range.end);
-    if (from == null || to == null) continue;
-    chain = chain.insertContentAt({ from, to }, d.fix!.replacement);
+  fixes.sort((a, b) => b.from - a.from);
+  let boundary = doc.content.size;
+  for (const { from, to, replacement } of fixes) {
+    // 一括修正で先に置換した文字を重ねて書き換えない。
+    if (to > boundary) continue;
+    boundary = from;
+    autoResolveIds.push(
+      ...collectTypoAnnotationsResolvedByFix(
+        sceneId,
+        doc,
+        from,
+        to,
+        replacement,
+      ),
+    );
+    chain = chain.insertContentAt({ from, to }, replacement);
   }
-  chain.run();
+  if (!chain.run()) return false;
   const afterDisableCount = buildOffsetMap(editor.state.doc).disables.length;
   const removed = beforeDisableCount - afterDisableCount;
   if (removed > 0) {
     useLintStore.getState().pushNotification(
-      i18next.t("lint.fix.disablesRemovedBulk", {
-        count: removed,
-        defaultValue:
-          "一括 Fix 適用により {{count}} 件の Lint 無効化が削除されました",
-      }),
+      bulk
+        ? i18next.t("lint.fix.disablesRemovedBulk", {
+            count: removed,
+            defaultValue:
+              "一括 Fix 適用により {{count}} 件の Lint 無効化が削除されました",
+          })
+        : i18next.t("lint.fix.disablesRemoved", {
+            count: removed,
+            defaultValue:
+              "Fix 適用により {{count}} 件の Lint 無効化が削除されました",
+          }),
     );
   }
   if (autoResolveIds.length > 0) {
     void applyAutoResolvedTypos([...new Set(autoResolveIds)], editor, sceneId);
   }
-  if (sceneId) void runLintNow(editor, sceneId);
+  void runLintNow(editor, sceneId);
+  return true;
 }

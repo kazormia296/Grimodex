@@ -649,6 +649,13 @@ const graphOnlyRow = {
     ],
   },
 };
+const graphListRow = {
+  sceneId: "other",
+  sceneTitle: "Other title",
+  rank: 1,
+  reason: "ally",
+  citations: { ...graphOnlyRow.path, hop: 1 },
+};
 const seeded = () => ({ graphSeedEntityId: "entity-seed" });
 const pendingBegin = (): RelatedScenesBeginResponse => ({
   ...beginResponse(),
@@ -697,6 +704,29 @@ describe("NIR1 Graph join wiring (CP-3a)", () => {
     expect(response.result.scenes[0].sceneId).toBe("a");
     expect(h.graphSettle).toHaveBeenCalledExactlyOnceWith("ticket-a", "used");
     expect(h.release).not.toHaveBeenCalled();
+  });
+
+  it("projects only the list display fields, dropping invalid rows independently", async () => {
+    const row = graphListRow;
+    h.begin.mockResolvedValue(pendingBegin());
+    h.graphContinue.mockResolvedValue({
+      ...graphWire(),
+      graphOnlyList: [
+        {
+          ...graphOnlyRow,
+          ...row,
+          citations: { ...row.citations, extra: true },
+        },
+        { ...row, rank: 2, citations: { edges: [] } },
+        { ...row, rank: 3, sceneId: "another" },
+      ],
+    });
+    const response = await fetchHybrid(seeded());
+    expect(response.graph).toMatchObject({ graphOnly: null });
+    expect(response.graph).toHaveProperty("graphOnlyList", [
+      row,
+      { ...row, rank: 3, sceneId: "another" },
+    ]);
   });
 
   it("publishes graph-late at the deadline with R+IR and declares the ticket unused", async () => {
@@ -864,24 +894,44 @@ describe("NIR1 Graph join wiring (CP-3a)", () => {
       expect(response.session?.retain()).not.toBeNull();
     });
 
-    it("releases a raw result without a Graph-only row, after the settle reached Native", async () => {
-      h.begin.mockResolvedValue(pendingBegin());
-      emptyIr();
-      h.graphContinue.mockResolvedValue(graphWire());
-      const settle = deferred<{ status: "settled" }>();
-      h.graphSettle.mockReturnValue(settle.promise);
-      const response = await fetchHybrid(seeded());
-      expect(response.result.kind).toBe("raw");
-      await drain();
-      expect(h.graphSettle).toHaveBeenCalledExactlyOnceWith("ticket-a", "used");
-      expect(h.release).not.toHaveBeenCalled();
-      settle.resolve({ status: "settled" });
-      await drain();
-      expect(h.release).toHaveBeenCalledExactlyOnceWith("ticket-a");
-      expect(h.graphSettle.mock.invocationCallOrder[0]).toBeLessThan(
-        h.release.mock.invocationCallOrder[0],
-      );
-    });
+    it.each([
+      { graphOnlyList: undefined },
+      { graphOnlyList: [] },
+      { graphOnlyList: [graphListRow] },
+    ])(
+      "keeps a raw Operation after settle only for a nonempty list ($graphOnlyList)",
+      async ({ graphOnlyList }) => {
+        h.begin.mockResolvedValue(pendingBegin());
+        emptyIr();
+        h.graphContinue.mockResolvedValue(graphWire({ graphOnlyList }));
+        const settle = deferred<{ status: "settled" }>();
+        h.graphSettle.mockReturnValue(settle.promise);
+        const response = await fetchHybrid(seeded());
+        expect(response.result.kind).toBe("raw");
+        expect(response.graph?.graphOnly).toBeNull();
+        expect(response.graph?.graphOnlyList).toEqual(graphOnlyList);
+        await drain();
+        expect(h.graphSettle).toHaveBeenCalledExactlyOnceWith(
+          "ticket-a",
+          "used",
+        );
+        expect(h.release).not.toHaveBeenCalled();
+        settle.resolve({ status: "settled" });
+        await drain();
+        if (graphOnlyList?.length) {
+          expect(h.release).not.toHaveBeenCalled();
+          const withdrawn = vi.fn();
+          response.session?.subscribeInvalidation(withdrawn);
+          h.invalidate!("query-a");
+          expect(withdrawn).toHaveBeenCalledExactlyOnceWith("invalidated");
+          expect(response.session?.isActive()).toBe(false);
+        }
+        expect(h.release).toHaveBeenCalledExactlyOnceWith("ticket-a");
+        expect(h.graphSettle.mock.invocationCallOrder[0]).toBeLessThan(
+          h.release.mock.invocationCallOrder[0],
+        );
+      },
+    );
 
     it("still releases after a rejected settle", async () => {
       h.begin.mockResolvedValue(pendingBegin());

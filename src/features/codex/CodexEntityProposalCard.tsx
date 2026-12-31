@@ -17,6 +17,7 @@ import type { ProposalSceneNote } from "./extraction/proposalSceneNotes";
 export interface CodexEntityProposalCardProps {
   readonly proposal: CodexEntityReviewProposal;
   readonly selected?: boolean;
+  readonly applying?: boolean;
   /** 結び先 Entry の名前（既存への結び付けのとき）。無ければ不透明な ref を出す。 */
   readonly targetName?: string;
   /** 同じ名前の提案が複数ある時の、場面の注記（一覧の行で見分けるため）。 */
@@ -63,6 +64,7 @@ function bindingLabel(
 export function CodexEntityProposalCard({
   proposal,
   selected = false,
+  applying = false,
   targetName,
   sceneNote,
   onSelect,
@@ -207,7 +209,9 @@ export function CodexEntityProposalCard({
             <button
               type="button"
               className="rounded px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10 disabled:opacity-40"
-              disabled={ruleChanged || proposal.status === "approved"}
+              disabled={
+                applying || ruleChanged || proposal.status === "approved"
+              }
               onClick={() => onDecide?.("approved")}
             >
               {t("codex.structureReview.entityCard.approve")}
@@ -216,7 +220,7 @@ export function CodexEntityProposalCard({
           <button
             type="button"
             className="rounded px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent disabled:opacity-40"
-            disabled={proposal.status === "rejected"}
+            disabled={applying || proposal.status === "rejected"}
             onClick={() => onDecide?.("rejected")}
           >
             {t("codex.structureReview.entityCard.reject")}
@@ -225,7 +229,9 @@ export function CodexEntityProposalCard({
             type="button"
             className="rounded px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent disabled:opacity-40"
             disabled={
-              proposal.status === "deferred" || proposal.status === "held"
+              applying ||
+              proposal.status === "deferred" ||
+              proposal.status === "held"
             }
             onClick={() => onDecide?.("deferred")}
           >
