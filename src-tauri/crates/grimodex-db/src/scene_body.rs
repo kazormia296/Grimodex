@@ -659,14 +659,23 @@ fn write_scene_body_bundle(
             let stored_beats = before_scene["unplacedBeatsDoc"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("missing stored unplaced beats"))?;
-            let is_array = |doc: &str| {
-                doc == "[]" || serde_json::from_str::<Value>(doc).is_ok_and(|v| v.is_array())
+            // JSON.stringify がエスケープした単独サロゲートも配列として判定し、値は展開しない。
+            let is_array = |doc: &str| -> rusqlite::Result<bool> {
+                if doc == "[]" {
+                    return Ok(true);
+                }
+                conn.query_row(
+                    "SELECT CASE WHEN instr(?1, char(0)) > 0 OR NOT json_valid(?1) THEN 0
+                                 ELSE json_type(?1) = 'array' END",
+                    [doc],
+                    |row| row.get(0),
+                )
             };
-            let write_beats = is_array(stored_beats);
+            let write_beats = is_array(stored_beats)?;
             anyhow::ensure!(
                 payload.unplaced_beats_doc == stored_beats
                     || payload.unplaced_beats_doc == "[]"
-                    || (write_beats && is_array(&payload.unplaced_beats_doc)),
+                    || (write_beats && is_array(&payload.unplaced_beats_doc)?),
                 "scene content conflict: unreadable unplaced beats"
             );
             let update = if write_beats {
