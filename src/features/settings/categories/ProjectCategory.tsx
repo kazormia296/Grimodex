@@ -28,7 +28,8 @@ const LANGUAGE_OPTIONS = [
 
 export function ProjectCategory() {
   const { t } = useTranslation();
-  const { project, isLoading, updateField } = useProjectSettings();
+  const { project, isLoading, updateField, titleDraft, cancelEmptyTitle } =
+    useProjectSettings();
   const folderNaming = useSettingControl("tree.folderNaming", "auto");
   const sceneNaming = useSettingControl(
     "tree.sceneNaming",
@@ -124,10 +125,16 @@ export function ProjectCategory() {
     <div className="p-6">
       <SettingSection title={t("settings.project.basic")}>
         <SettingRow label={t("settings.project.title")}>
+          {titleDraft !== undefined && (
+            <span className="text-xs text-muted-foreground">
+              {t("editor.status.unsaved")}
+            </span>
+          )}
           <input
             type="text"
-            value={project.title}
+            value={titleDraft ?? project.title}
             onChange={(e) => updateField("title", e.target.value)}
+            onBlur={cancelEmptyTitle}
             className="w-48 rounded-md border border-input bg-background px-2 py-1 text-sm focus:outline-none"
           />
         </SettingRow>

@@ -24,6 +24,10 @@ import {
 export function useProjectSettings() {
   const [project, setProject] = useState<Project | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [titleDraft, setTitleDraft] = useState<Pick<Project, "title"> | null>(
+    null,
+  );
+  const [clearingTitle, setClearingTitle] = useState(false);
   // まだ保存が確定していない AI 使用方針の変更。表示は保存値の上に重ねる。
   const [unsavedPolicy, setUnsavedPolicy] = useState<AiPolicyChange | null>(
     null,
@@ -50,6 +54,8 @@ export function useProjectSettings() {
   useEffect(() => {
     let cancelled = false;
     setIsLoading(true);
+    setTitleDraft(null);
+    setClearingTitle(false);
     setUnsavedPolicy(null);
     policyOperation.current += 1;
     readPolicy(currentProjectId).then((p) => {
@@ -96,6 +102,28 @@ export function useProjectSettings() {
       onPersist?: () => void,
     ) => {
       if (!canScheduleQuiescenceMutation()) return;
+      if (field === "title") {
+        // 空欄は入力中だけの表示。保存待ちや再試行中の題を置き換えない。
+        setClearingTitle(value === "");
+        if (!value) return;
+        const draft = { title: value };
+        setTitleDraft(draft);
+        scheduleProjectMetadataWrite({
+          projectId: currentProjectId,
+          field,
+          value,
+          onPersist: () => {
+            setProject((prev) =>
+              prev?.id === currentProjectId ? { ...prev, ...draft } : prev,
+            );
+            // 同じ題に打ち直した場合も、新しい下書きは消さない。
+            setTitleDraft((latest) => (latest === draft ? null : latest));
+            onPersist?.();
+          },
+          onFailure: () => toast.error(i18next.t("common.saveFailed")),
+        });
+        return;
+      }
       const apply = () => {
         const previousValue = project?.[field] ?? null;
         setProject((prev) => (prev ? { ...prev, [field]: value } : prev));
@@ -209,5 +237,12 @@ export function useProjectSettings() {
     [project, unsavedPolicy],
   );
 
-  return { project: shownProject, isLoading, updateField, updateAiPolicy };
+  return {
+    project: shownProject,
+    isLoading,
+    updateField,
+    updateAiPolicy,
+    titleDraft: clearingTitle ? "" : titleDraft?.title,
+    cancelEmptyTitle: () => setClearingTitle(false),
+  };
 }
