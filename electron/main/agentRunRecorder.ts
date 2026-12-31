@@ -321,7 +321,7 @@ interface TrackedRun {
   };
   issuedProvenance: Map<string, string>;
   dirty: boolean;
-  /** 回の状態を再読しても、承認の書込みが成功したかは分からない。 */
+  /** run の状態の再読は、承認の書込みの成否の根拠にならない。 */
   detachedApprovalFailed?: true;
   pendingTransitions: number;
   interruptRequested?: boolean;
