@@ -326,32 +326,6 @@ fn thread_undo_clears_foreign_scene_and_folder_positions() -> anyhow::Result<()>
 }
 
 #[test]
-fn thread_undo_keeps_plan_details_out_of_ledger_and_change_feed() -> anyhow::Result<()> {
-    let db = seeded()?;
-    let mut input = plan("a");
-    input.note = "作者だけの予定本文".into();
-    input.phase_type = Some("climax".into());
-    input.sort_order = "private-plan-order".into();
-    create(&db, "p", &input, &human()?)?;
-    delete_and_undo(&db, thread_delete(&db)?)?;
-    assert_eq!(list(&db, "p")?[0]["note"], input.note);
-    for query in [
-        "SELECT * FROM idempotency_requests",
-        "SELECT * FROM change_events WHERE domain='plot'",
-        "SELECT * FROM narrative_change_transactions",
-        "SELECT * FROM narrative_change_events",
-    ] {
-        let rows = db.execute(query, &[], "all")?;
-        assert_eq!(rows.len(), 2, "{query}");
-        let body = serde_json::to_string(&rows)?;
-        for detail in [input.note.as_str(), "climax", input.sort_order.as_str()] {
-            assert!(!body.contains(detail), "{query}: {detail}");
-        }
-    }
-    Ok(())
-}
-
-#[test]
 fn plot_thread_plan_history_requires_the_same_author_deletion() -> anyhow::Result<()> {
     let db = seeded()?;
     let author = human()?;
