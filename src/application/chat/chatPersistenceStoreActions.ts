@@ -7,6 +7,7 @@ import { PROFILE_ACTIVATION_UI_ENABLED } from "@/features/profile-egress/profile
 import { useAiSettingsStore } from "@/features/chat/store";
 import { AGENT_RUN_NOTIFY_ENABLED } from "./agentRunNotifyAvailability";
 import { isWriteRestrictedByLicense } from "@/features/license/gate";
+import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
 import {
   MESSAGE_DELETE_BATCH,
   type ChatWriteScope,
@@ -23,6 +24,7 @@ import {
 import {
   currentSessionSelectionGeneration,
   hasForeignHistory,
+  isCapturedWorkspaceCurrent,
   isSessionSelectionGenerationCurrent,
 } from "./chatSessionAuthority";
 
@@ -102,15 +104,21 @@ export function createChatPersistenceStoreActions(
   const { set, get, repository, runtime } = deps;
   const captureDeletion = () => {
     const authority = captureAgentRunEntryAuthority(get);
-    const generation = currentSessionSelectionGeneration();
-    const isSelected = () =>
-      isSessionSelectionGenerationCurrent(generation) &&
-      authority.isConversationCurrent();
+    const { activeProjectId } = get();
     const remove = (ids: ReadonlySet<string>) => {
-      if (!isSelected()) return;
-      set((state) => ({ messages: withRowsRemoved(state.messages, ids) }));
+      // 削除済みの行は、同じ会話を開き直した一覧にも残さない。
+      const current = get();
+      if (
+        !isCapturedWorkspaceCurrent(authority.workspace) ||
+        getLoadedProjectId() !== authority.projectId ||
+        current.activeProjectId !== activeProjectId ||
+        current.activeSessionId !== authority.sessionId
+      )
+        return;
+      const messages = withRowsRemoved(current.messages, ids);
+      if (messages !== current.messages) set({ messages });
     };
-    return { authority, isSelected, remove };
+    return { authority, remove };
   };
   const blockForPendingCompletedTurn = (): boolean => {
     if (!runtime.hasPendingCompletedTurnPersistence()) return false;
@@ -238,7 +246,7 @@ export function createChatPersistenceStoreActions(
       const index = messages.findIndex((message) => message.id === messageId);
       if (index === -1) return;
       const message = messages[index];
-      const { authority, isSelected, remove } = captureDeletion();
+      const { authority, remove } = captureDeletion();
       if (AGENT_RUN_NOTIFY_ENABLED && message.role === "user") {
         if (!activeSessionId || !authority.workspace || !authority.projectId)
           return;
@@ -254,7 +262,6 @@ export function createChatPersistenceStoreActions(
           cutIndex() !== -1 &&
           message.sessionId === activeSessionId &&
           get().messages === messages &&
-          isSelected() &&
           authority.isCurrent() &&
           !runtime.hasPendingCompletedTurnPersistence() &&
           !isWriteRestrictedByLicense();
@@ -333,7 +340,7 @@ export function createChatPersistenceStoreActions(
           ),
         );
         if (decision !== true && !(await decision)) return;
-        if (!isSelected()) return;
+        if (!authority.isCurrent()) return;
       }
       try {
         const cut = message.role === "user" ? messages.slice(index) : [message];
@@ -346,12 +353,6 @@ export function createChatPersistenceStoreActions(
               : cut;
           await repository.deleteMessages(toDelete.map(({ id }) => id));
         }
-        if (
-          AGENT_RUN_NOTIFY_ENABLED &&
-          message.role === "assistant" &&
-          !authority.isCurrent()
-        )
-          return;
         remove(cutIds);
       } catch (error) {
         runtime.notifyDeleteFailure();
@@ -382,8 +383,9 @@ export function createChatPersistenceStoreActions(
         .filter((candidate) => candidate.role !== "system");
       if (activeSessionId) {
         // 行は先に一覧から外す。次の送信はこの削除の成功を待つ。失敗は知らせて、
-        // 同じ会話を開いていれば外した行を一覧に出し直す（K3/2 "D の扱い"）。
-        const { isSelected, remove } = captureDeletion();
+        // 開き直していない一覧にだけ外した行を戻す（K3/2 "D の扱い"）。
+        const { authority, remove } = captureDeletion();
+        const generation = currentSessionSelectionGeneration();
         const removed = messages.slice(index);
         const deletedIds = new Set(toDelete.map((candidate) => candidate.id));
         const deletion = repository.deleteMessages([...deletedIds]).then(
@@ -394,7 +396,10 @@ export function createChatPersistenceStoreActions(
           (error: unknown) => {
             runtime.notifyDeleteFailure();
             runtime.reportError("editUserMessage", error);
-            if (isSelected()) {
+            if (
+              isSessionSelectionGenerationCurrent(generation) &&
+              authority.isConversationCurrent()
+            ) {
               set((state) => ({
                 messages: withRowsShownAgain(state.messages, removed, index),
               }));

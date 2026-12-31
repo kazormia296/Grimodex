@@ -3064,7 +3064,8 @@ describe("useChatStore", () => {
     ];
     const historyB = [
       makeMessage("user", "Bの依頼", "B0"),
-      makeMessage("assistant", "Bの返答", "B1"),
+      // 行 ID だけでは別の会話を変更できないことも確かめる。
+      makeMessage("assistant", "Bの返答", "A3"),
     ].map((row) => ({ ...row, sessionId: session2.id }));
 
     beforeEach(() => {
@@ -3079,6 +3080,13 @@ describe("useChatStore", () => {
       );
       mockStreamResponse("新回答");
     });
+
+    function sentContents() {
+      expect(mockSendChatMessageStream).toHaveBeenCalledOnce();
+      return mockSendChatMessageStream.mock.calls[0][0]
+        .filter(({ role }) => role !== "system")
+        .map(({ content }) => content);
+    }
 
     it.each([
       ["A3", ["A3"]],
@@ -3095,16 +3103,11 @@ describe("useChatStore", () => {
         gate.resolve();
         await deletion;
         expect(chat().activeSessionId).toBe(session2.id);
-        expect(chat().messages).toEqual(historyB);
+        expect(chat().messages).toBe(historyB);
         await chat().sendMessage("Bの追加");
         expect(chat().error).toBeNull();
         expect(mockAddMessage.mock.calls.at(-1)?.[0]).toBe(session2.id);
-        const payload = mockSendChatMessageStream.mock.calls[0][0];
-        expect(
-          payload
-            .filter(({ role }) => role !== "system")
-            .map(({ content }) => content),
-        ).toEqual(["Bの依頼", "Bの返答", "Bの追加"]);
+        expect(sentContents()).toEqual(["Bの依頼", "Bの返答", "Bの追加"]);
       },
     );
 
@@ -3116,16 +3119,76 @@ describe("useChatStore", () => {
       expect(chat().messages).toEqual([]);
     });
 
-    it("会話を往復した後は元の削除完了で新しい選択を変更しない", async () => {
+    it.each(["会話", "シーン"])(
+      "%sを往復した後は削除済みの返答だけが一覧と次の送信から消える",
+      async (via) => {
+        const gate = deferred<void>();
+        vi.mocked(chatApi.deleteMessages).mockReturnValueOnce(gate.promise);
+        const deletion = chat().deleteMessage("A3");
+        if (via === "会話") {
+          await chat().selectSession(session2.id);
+        } else {
+          chat().setActiveSceneId("scene-2");
+          chat().setActiveSceneId("scene-1");
+        }
+        const kept = [
+          historyA[0],
+          historyA[1],
+          { ...historyA[2], content: "更新後" },
+        ];
+        mockListMessages.mockResolvedValueOnce([...kept, { ...historyA[3] }]);
+        await chat().selectSession(session1.id);
+        const draft = { messageId: "draft", content: "書きかけ" };
+        useChatStore.setState({ streamingDraft: draft });
+        gate.resolve();
+        await deletion;
+        expect(chat().activeSessionId).toBe(session1.id);
+        expect(chat().streamingDraft).toBe(draft);
+        expect.soft(chat().messages).toEqual(kept);
+        await chat().sendMessage("Aの追加");
+        expect(sentContents()).toEqual([
+          "Aの依頼",
+          "Aの返答",
+          "更新後",
+          "Aの追加",
+        ]);
+      },
+    );
+
+    it("編集して送るときは再選択後も削除を待ち、元の依頼と返答を送らない", async () => {
       const gate = deferred<void>();
       vi.mocked(chatApi.deleteMessages).mockReturnValueOnce(gate.promise);
-      const deletion = chat().deleteMessage("A3");
+      expect(chat().editUserMessage("A2").content).toBe("Aの別の依頼");
+      expect(chatApi.deleteMessages).toHaveBeenCalledWith(["A2", "A3"]);
       await chat().selectSession(session2.id);
       await chat().selectSession(session1.id);
+      expect(chat().messages).toEqual(historyA);
+      const sending = chat().sendMessage("編集後の依頼");
+      expect(chat().isStreaming).toBe(false);
+      expect(mockSendChatMessageStream).not.toHaveBeenCalled();
       gate.resolve();
-      await deletion;
-      expect(chat().messages).toBe(historyA);
+      await sending;
+      expect(sentContents()).toEqual(["Aの依頼", "Aの返答", "編集後の依頼"]);
     });
+
+    it.each([false, true])(
+      "編集の削除に失敗したら送信せず、元の一覧にだけ行を戻す（再選択=%s）",
+      async (reselect) => {
+        const gate = deferred<void>();
+        vi.mocked(chatApi.deleteMessages).mockReturnValueOnce(gate.promise);
+        chat().editUserMessage("A2");
+        const reloaded = historyA.slice(0, 2);
+        if (reselect) {
+          mockListMessages.mockResolvedValueOnce(reloaded);
+          await chat().selectSession(session1.id);
+        }
+        const sending = chat().sendMessage("編集後の依頼");
+        gate.reject(new Error("delete failed"));
+        await sending;
+        expect(chat().messages).toEqual(reselect ? reloaded : historyA);
+        expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+      },
+    );
 
     it.each([false, true])(
       "送信の準備中に別会話の行が入っても送らない（Agent=%s）",
