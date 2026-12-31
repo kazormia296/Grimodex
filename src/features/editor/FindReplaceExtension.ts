@@ -78,16 +78,20 @@ function selectMatch({ commands, editor }: CommandProps, match: FindMatch) {
   scrollMatchIntoView(editor, match.from);
 }
 
+// 親文字の内部は両側が同じ PM 位置。サロゲート対の内部も検索・置換の端にしない。
+function isBoundary({ text, flatPmPos }: ParagraphFlat, offset: number) {
+  return (
+    flatPmPos[offset - 1] !== flatPmPos[offset] &&
+    (text.codePointAt(offset - 1) ?? 0) <= 0xffff
+  );
+}
+
 function collectBlockMatches(
   flat: ParagraphFlat,
   regex: RegExp,
   matches: FindMatch[],
 ) {
   const { text, flatPmPos } = flat;
-  // 親文字の内部は両側が同じ PM 位置。サロゲート対の内部も選択端にしない。
-  const isBoundary = (offset: number) =>
-    flatPmPos[offset - 1] !== flatPmPos[offset] &&
-    (text.codePointAt(offset - 1) ?? 0) <= 0xffff;
 
   function scan(start: number, end: number) {
     const run = text.slice(start, end);
@@ -96,7 +100,7 @@ function collectBlockMatches(
     while ((match = regex.exec(run)) !== null) {
       const from = start + match.index;
       const to = from + match[0].length;
-      if (from === to || !isBoundary(from) || !isBoundary(to)) {
+      if (from === to || !isBoundary(flat, from) || !isBoundary(flat, to)) {
         // 空一致や親文字の部分一致で、次の有効な開始位置を飛ばさない。
         const point = run.codePointAt(match.index) ?? 0;
         regex.lastIndex = match.index + (point > 0xffff ? 2 : 1);
@@ -117,6 +121,20 @@ function collectBlockMatches(
   scan(start, text.length);
 }
 
+function searchRegex(query: string, caseSensitive: boolean, useRegex: boolean) {
+  const flags = caseSensitive ? "g" : "gi";
+  const pattern = useRegex
+    ? query
+    : query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  try {
+    return new RegExp(pattern, `${flags}u`);
+  } catch (error) {
+    // 従来使えた \- など、u でのみ構文エラーになる式を受け付ける。
+    if (!useRegex || !(error instanceof SyntaxError)) throw error;
+    return new RegExp(pattern, flags);
+  }
+}
+
 function buildMatches(
   doc: import("prosemirror-model").Node,
   query: string,
@@ -127,10 +145,7 @@ function buildMatches(
 
   const matches: FindMatch[] = [];
   try {
-    const pattern = useRegex
-      ? query
-      : query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const regex = new RegExp(pattern, caseSensitive ? "gu" : "giu");
+    const regex = searchRegex(query, caseSensitive, useRegex);
 
     doc.descendants((node, pos) => {
       if (!node.isTextblock) return;
@@ -161,20 +176,41 @@ function replaceMatch(
   { from, to }: FindMatch,
   replacement: string,
 ) {
-  if (!replacement) {
-    tr.delete(from, to);
+  const { parent, parentOffset } = tr.doc.resolve(from);
+  const matched = parent.cut(parentOffset, parentOffset + (to - from));
+  const flat = flattenParagraph(matched, from);
+  const { text, flatPmPos } = flat;
+  if (!text || text === replacement) return;
+
+  // 共通の両端は元のノードに残す。親文字やサロゲート対は丸ごと比較する。
+  const limit = Math.min(text.length, replacement.length);
+  let prefix = 0;
+  while (prefix < limit && text[prefix] === replacement[prefix]) prefix++;
+  while (!isBoundary(flat, prefix)) prefix--;
+  let suffix = 0;
+  while (
+    suffix < limit - prefix &&
+    text.at(-1 - suffix) === replacement.at(-1 - suffix)
+  ) {
+    suffix++;
+  }
+  while (!isBoundary(flat, text.length - suffix)) suffix--;
+
+  const start = flatPmPos[prefix] ?? to;
+  const end = flatPmPos[text.length - suffix] ?? to;
+  const middle = replacement.slice(prefix, replacement.length - suffix);
+  if (!middle) {
+    tr.delete(start, end);
     return;
   }
-  const nodes = tr.doc.slice(from, to).content.content;
-  const original = nodes.map((node) => node.text ?? node.attrs.base).join("");
-  if (original === replacement) return;
 
+  const nodes = matched.content.content;
   const marks = nodes[0].marks.filter(
     (mark) =>
       formattingMarks.has(mark.type.name) &&
       nodes.every((node) => mark.isInSet(node.marks)),
   );
-  tr.replaceWith(from, to, tr.doc.type.schema.text(replacement, marks));
+  tr.replaceWith(start, end, tr.doc.type.schema.text(middle, marks));
 }
 
 function buildDecorations(
