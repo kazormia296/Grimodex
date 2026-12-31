@@ -2,6 +2,7 @@ import {
   describe,
   it,
   expect,
+  assert,
   beforeEach,
   afterEach,
   beforeAll,
@@ -60,6 +61,7 @@ import { IpcInvokeError } from "@/lib/tauri";
 import { DrizzleQueryError } from "drizzle-orm/errors";
 import { D2A_RESTRICTED_DB_EXECUTE_DENIAL } from "@/lib/d2aRestrictedGenericSql.testSupport";
 import { rootCause } from "@/lib/debugLog";
+import { createCliLineAdapter } from "@/../electron/main/cliAdapters";
 import { AGENT_RUN_NOTIFY_COMMAND } from "@/../electron/shared/agentRunLifecycleWire";
 import { DEFAULT_MAX_USER_QUESTIONS } from "@/features/chat/agent/agentLoopDefaults";
 import {
@@ -7042,13 +7044,18 @@ describe("useChatStore", () => {
     );
 
     it.each([
-      ["codex", "app-server", "completed"],
-      ["opencode", "exec", "stop"],
-      ["claude", "exec", "stop_sequence"],
-      ["codex", "exec", "end_turn"],
+      ["codex", "app-server", "completed", false],
+      ["opencode", "exec", "stop", false],
+      ["codex", "exec", "end_turn", false],
+      ["claude", "exec", "end_turn", false],
+      ["claude", "exec", "stop_sequence", false],
+      ["claude", "exec", "end_turn", true],
+      ["claude", "exec", "stop_sequence", true],
+      ["claude", "exec", "completed", true],
+      ["claude", "exec", "stop", true],
     ] as const)(
-      "%s (%s) の再生成が %s なら印を付けず、保存後に元の返答を置き換える",
-      async (kind, codexTransport, stopReason) => {
+      "%s (%s) の再生成は正常終了時だけ保存後に元の返答を置き換える（%s、is_error=%s）",
+      async (kind, codexTransport, stopReason, isError) => {
         const previous = useAiSettingsStore.getState().settings;
         onTestFinished(() =>
           useAiSettingsStore.setState({ settings: previous }),
@@ -7066,9 +7073,22 @@ describe("useChatStore", () => {
           activeSessionId: session1.id,
           messages: [msg1, msg2],
         });
+        const text = isError ? "API Error: 400" : "新しい返答";
         const finish = (callbacks: StreamCallbacks) => {
-          callbacks.onTextDelta("新しい返答");
-          callbacks.onDone({ stopReason });
+          callbacks.onTextDelta(text);
+          if (kind === "claude") {
+            const [result] = createCliLineAdapter(kind).parseLine(
+              JSON.stringify({
+                type: "result",
+                is_error: isError,
+                stop_reason: stopReason,
+              }),
+            );
+            assert(result?.type === "done");
+            callbacks.onDone({ stopReason: result.stopReason });
+          } else {
+            callbacks.onDone({ stopReason });
+          }
           return () => {};
         };
         if (codexTransport === "app-server") {
@@ -7091,14 +7111,14 @@ describe("useChatStore", () => {
         const { messages, error } = useChatStore.getState();
         expect(error).toBeNull();
         const reply = messages.at(-1);
-        expect(reply?.content).toBe("新しい返答");
+        expect(reply?.content).toBe(text);
         const saved = mockAddMessage.mock.calls.findIndex(
           ([, role]) => role === "assistant",
         );
         expect(mockAddMessage.mock.calls[saved]).toEqual([
           session1.id,
           "assistant",
-          "新しい返答",
+          text,
           expect.objectContaining({ id: reply?.id }),
         ]);
         const metadata = mockAddMessage.mock.calls[saved][3]?.metadata;
@@ -7112,6 +7132,11 @@ describe("useChatStore", () => {
               }
             : {},
         );
+        if (isError) {
+          expect(chatApi.deleteMessage).not.toHaveBeenCalled();
+          expect(messages).toContainEqual(msg2);
+          return;
+        }
         expect(chatApi.deleteMessage).toHaveBeenCalledExactlyOnceWith(msg2.id);
         expect(mockAddMessage.mock.invocationCallOrder[saved]).toBeLessThan(
           vi.mocked(chatApi.deleteMessage).mock.invocationCallOrder[0],

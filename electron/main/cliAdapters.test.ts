@@ -97,6 +97,12 @@ describe("CLI NDJSON adapters", () => {
 
   it.each([
     [false, null, "end_turn"],
+    [false, "end_turn", "end_turn"],
+    [false, "stop_sequence", "stop_sequence"],
+    [true, "end_turn", "error"],
+    [true, "stop_sequence", "error"],
+    [true, "completed", "error"],
+    [true, "stop", "error"],
     [true, "max_tokens", "max_tokens"],
     [true, null, "missing_terminal"],
   ] as const)(
@@ -109,7 +115,15 @@ describe("CLI NDJSON adapters", () => {
           stop_reason: reason,
         }),
       );
-      expect(events).toMatchObject([{ type: "done", stopReason: expected }]);
+      expect(events).toEqual([
+        {
+          type: "done",
+          inputTokens: null,
+          outputTokens: null,
+          stopReason: expected,
+          ...(isError ? { isError: true } : {}),
+        },
+      ]);
     },
   );
 

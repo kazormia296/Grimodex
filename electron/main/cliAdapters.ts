@@ -215,14 +215,22 @@ class ClaudeLineAdapter implements CliLineAdapter {
     if (eventType === "result") {
       const usage = getProperty(json, "usage");
       const isError = getProperty(json, "is_error") === true;
+      let stopReason =
+        getString(json, "stop_reason") ||
+        (isError ? "missing_terminal" : "end_turn");
+      // API エラーにも再生成で元の返答を置き換える正常終了理由が付くことがある。
+      if (
+        isError &&
+        ["end_turn", "completed", "stop", "stop_sequence"].includes(stopReason)
+      ) {
+        stopReason = "error";
+      }
       return [
         {
           type: "done",
           inputTokens: getTokenCount(getProperty(usage, "input_tokens")),
           outputTokens: getTokenCount(getProperty(usage, "output_tokens")),
-          stopReason:
-            getString(json, "stop_reason") ||
-            (isError ? "missing_terminal" : "end_turn"),
+          stopReason,
           ...(isError ? { isError: true as const } : {}),
         },
       ];
