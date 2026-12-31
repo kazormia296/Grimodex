@@ -282,6 +282,158 @@ describe("年表の読み取り結果の前後登録", () => {
     return { executors, listAuthorOrders };
   }
 
+  it("全4道具で端の位置・開示印を一覧と揃え、参加者端も記録して再送時に除く", async () => {
+    enableOrders();
+    const orderedEvents = [
+      event("before", {
+        primaryCodexId: "person",
+        startTime: 100,
+        startGranularity: "day",
+        revealSceneId: "s2",
+      }),
+      event("current", { startTime: 200, startGranularity: "day" }),
+      event("after", { startTime: 300, startGranularity: "day" }),
+    ];
+    const listAuthorOrders = vi.fn(async () => [
+      order(item("before"), item("current")),
+      order(item("current"), item("after")),
+      order(item("current"), item("participant-end")),
+    ]);
+    const c = makeCtx({
+      events: [
+        ...orderedEvents,
+        event("participant-end", { startTime: 400, startGranularity: "day" }),
+      ],
+      activeSceneId: "s1",
+      nodes: [
+        scene("s1", "a0", {
+          chronicleStartTime: 200,
+          chronicleStartMinute: null,
+          chronicleStartGranularity: "day",
+          chroniclePrecision: "exact",
+        }),
+        ...NODES.slice(1),
+      ],
+      sceneEvents: [
+        { sceneId: "s2", eventId: "before" },
+        { sceneId: "s1", eventId: "current" },
+        { sceneId: "s3", eventId: "after" },
+        { sceneId: "s3", eventId: "participant-end" },
+      ],
+      participants: [
+        { eventId: "participant-end", codexEntryId: "guest", role: null },
+      ],
+      names: { person: "Person", guest: "Guest" },
+      listAuthorOrders,
+    });
+    const output = async (
+      tool: (typeof tools)[number][0],
+      params: Record<string, unknown>,
+    ) =>
+      (await c.executors[tool](params, undefined, true)).content as {
+        authorOrders: { registered: { before: object; after: object }[] };
+      };
+    const listed = await output("list_events", {});
+    const detail = await output("get_event_detail", { eventId: "before" });
+    const timeline = await output("get_character_timeline", {
+      codexId: "person",
+    });
+    const state = await output("get_chronicle_state", { sceneId: "s1" });
+    const endpoint = (value: typeof listed, id: string) =>
+      value.authorOrders.registered
+        .flatMap(({ before, after }) => [before, after])
+        .find((item) => (item as { title?: string }).title === `title-${id}`);
+    for (const value of [detail, timeline, state]) {
+      expect(endpoint(value, "before")).toEqual(endpoint(listed, "before"));
+      expect(endpoint(value, "current")).toEqual(endpoint(listed, "current"));
+      expect(endpoint(value, "after")).toEqual(endpoint(listed, "after"));
+    }
+    expect(endpoint(detail, "before")).toMatchObject({
+      position: "before",
+      revealScene: { id: "s2", revealedToReader: false },
+    });
+    expect(endpoint(detail, "current")).toMatchObject({ position: "current" });
+    expect(endpoint(detail, "after")).toMatchObject({ position: "after" });
+
+    const participantOnly = makeCtx({
+      events: [event("visible"), event("participant-end")],
+      participants: [
+        { eventId: "participant-end", codexEntryId: "guest", role: null },
+      ],
+      listAuthorOrders: vi.fn(async () => [
+        order(item("visible"), item("participant-end")),
+      ]),
+    });
+    participantOnly.chronicle.listHiddenCodexIdsWithEvidence.mockImplementation(
+      async (_p, ids) => ({
+        hidden: new Set(ids.filter((id) => id === "guest")),
+        evidence: {
+          rows: ids.map((id) => ({ id, version: 1 })),
+          texts: new Map(
+            ids
+              .filter((id) => id !== "guest")
+              .map((id) => [id, { released: false }]),
+          ),
+          phases: [],
+        },
+      }),
+    );
+    const recorded = await participantOnly.executors.list_events(
+      {},
+      undefined,
+      true,
+    );
+    expect(recorded.content).toMatchObject({
+      authorOrders: { registered: [], inferred: [] },
+    });
+    expect(recorded.exposure?.map(({ entryId }) => entryId)).not.toContain(
+      "guest",
+    );
+
+    const visible = makeCtx({
+      events: [event("visible"), event("participant-end")],
+      participants: [
+        { eventId: "participant-end", codexEntryId: "guest", role: null },
+      ],
+      listAuthorOrders: vi.fn(async () => [
+        order(item("visible"), item("participant-end")),
+      ]),
+    });
+    const first = await visible.executors.list_events({}, undefined, true);
+    expect(first.exposure?.map(({ entryId }) => entryId)).toContain("guest");
+    expect(
+      judgeResume(
+        {
+          anchorSceneId: "s3",
+          complete: true,
+          items: first.exposure!.map((item) => ({
+            ...item,
+            source: "tool",
+            toolCallId: "orders",
+          })),
+        },
+        {
+          entries: [
+            {
+              id: "guest",
+              version: 3,
+              contextMode: "always",
+              summary: null,
+              content: "",
+            },
+          ],
+          phases: [],
+          sceneTimeIndex: {
+            ...buildSceneTimeIndex([]),
+            readingOrder: new Map([["s3", 0]]),
+            liveSceneCount: 1,
+          },
+          resolutionMode: { kind: "resolved", mode: "reading" },
+        },
+      ),
+    ).toEqual({ kind: "strip", toolCallIds: ["orders"] });
+  });
+
   it("端に一覧と同じ位置・開示印を付け、後の隠しを再送に反映する", async () => {
     enableOrders();
     const orderedEvents = [

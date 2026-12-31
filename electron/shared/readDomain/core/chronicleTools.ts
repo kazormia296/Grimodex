@@ -199,6 +199,9 @@ async function readToolVisibility(
           orderExposureIds.add(event.primaryCodexId);
         if (event.locationCodexId != null)
           orderExposureIds.add(event.locationCodexId);
+        for (const participant of participants)
+          if (participant.eventId === event.id)
+            orderExposureIds.add(participant.codexEntryId);
       },
     );
   return { ...visibility, ordersFor, orderExposureIds };
@@ -359,7 +362,7 @@ export async function getEventDetail(
     { events, sceneEvents: allSceneEvents, calendar },
     lang,
   );
-  const revealOf = chronicleRevealMarks([ev], () => view);
+  const revealOf = chronicleRevealMarks(events, () => view);
   const { hidden, finishExposure, ordersFor, orderExposureIds } =
     await readToolVisibility(
       ctx,
@@ -507,7 +510,7 @@ export async function getCharacterTimeline(
     { events, sceneEvents, calendar },
     ctx.getUiLanguage(),
   );
-  const revealOf = chronicleRevealMarks(involved, () => view);
+  const revealOf = chronicleRevealMarks(events, () => view);
   const { hidden, finishExposure, ordersFor, orderExposureIds } =
     await readToolVisibility(
       ctx,
@@ -624,7 +627,7 @@ export async function getChronicleState(
     participants,
     codexNames: names,
   });
-  const view = { nodes, currentSceneId: tree.activeSceneId, readingOrder };
+  const view = { nodes, currentSceneId: sceneId, readingOrder };
   const { markOf } = chronicleToolScene(
     view,
     {
