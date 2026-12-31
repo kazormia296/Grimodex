@@ -81,20 +81,7 @@ const direct = () => saveScene(key.id);
 const delay = 2000;
 
 // 実際の保存列・世代確定を通し、DB 境界で発行順と確定版を別々に数える。
-function mount() {
-  const pane = createPaneSessionBinding();
-  const gate = pane.mutationGate;
-  gate.commitLoad(createLoadedEditorBinding("scene", key.id));
-  const id = createEditorInstanceId();
-  const state = { doc: schema.node("doc") };
-  const editor = {
-    state,
-    getText: () => state.doc.textContent,
-    getJSON: () => state.doc.toJSON(),
-    view: { dom: document.createElement("div") },
-    on: vi.fn(),
-    off: vi.fn(),
-  } as unknown as Editor;
+function mockStore() {
   const row = { version: 0, text: "" };
   const write = vi.spyOn(services, "persistSceneBody");
   const commit: typeof services.persistSceneBody = async (
@@ -127,20 +114,42 @@ function mount() {
     });
     return { release, fail };
   }
+  return { row, write, hold };
+}
+
+function mount({ loading = false, store = mockStore() } = {}) {
+  const pane = createPaneSessionBinding();
+  const gate = pane.mutationGate;
+  if (!loading) gate.commitLoad(createLoadedEditorBinding("scene", key.id));
+  const id = createEditorInstanceId();
+  const state = { doc: schema.node("doc") };
+  const editor = {
+    state,
+    getText: () => state.doc.textContent,
+    getJSON: () => state.doc.toJSON(),
+    view: { dom: document.createElement("div") },
+    on: vi.fn(),
+    off: vi.fn(),
+  } as unknown as Editor;
+  const loaded = loading ? null : key;
   const options = {
     documentSession: {
       ...pane,
       sceneBodyBaselineRef: { current: null },
       isDirty: false,
     },
-    activeLoadedDocumentKey: key,
-    sceneDocumentKey: key,
+    activeLoadedDocumentKey: loaded,
+    sceneDocumentKey: loaded,
     editorRef: { current: editor },
     editorInstanceIdRef: { current: id },
-    loadedDocumentKeyRef: { current: key },
+    loadedDocumentKeyRef: { current: loaded },
     loadedTimelapseDescriptorRef: { current: null },
-    inputProjectionReadyRef: { current: true },
-    inputProjectionKeyRef: { current: "projection" },
+    inputProjectionReadyRef: { current: !loading },
+    inputProjectionKeyRef: {
+      current: loading
+        ? JSON.stringify(["scope", "scene", key.id, encodeDocumentKey(key)])
+        : "projection",
+    },
     splitLineage: createSplitLineage(id),
     beginApplyingExternalUpdate: () => () => {},
     runProgrammaticProjectionUpdate: (run: () => void) => run(),
@@ -217,9 +226,8 @@ function mount() {
     editor,
     pane,
     gate,
-    row,
-    write,
-    hold,
+    ...store,
+    lineage: options.splitLineage,
     stage,
     projection: options.inputProjectionKeyRef,
     close: view.unmount,
@@ -969,6 +977,97 @@ describe("帯の保持の途中に届く 2 件目（場面）", () => {
 });
 
 describe("登録した面の前倒し保存", () => {
+  it("U1 読込中の中央は面なしの保存不要にせず、対象だけを止める", async () => {
+    const { write, close } = mount({ loading: true });
+    await expect(saveDocumentAcrossSurfaces(key)).resolves.toEqual({
+      kind: "unsettled",
+      reason: "missing-surface",
+    });
+    await expect(
+      saveDocumentAcrossSurfaces({ ...key, id: "other" }),
+    ).resolves.toEqual({
+      kind: "unneeded",
+    });
+    close();
+    await expect(saveDocumentAcrossSurfaces(key)).resolves.toEqual({
+      kind: "unneeded",
+    });
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("U4 読込済みで未編集の中央は保存不要", async () => {
+    const { write } = mount();
+    await expect(saveDocumentAcrossSurfaces(key)).resolves.toEqual({
+      kind: "unneeded",
+    });
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  function split() {
+    const store = mockStore();
+    const a = mount({ store });
+    const b = mount({ store });
+    // 同じ本文を写し合った未保存の二面。相手の保存時は本文を変えず版を引き継ぐ。
+    a.lineage.load("tree");
+    a.lineage.edited();
+    b.lineage.load("tree");
+    b.lineage.adopt(a.lineage.current());
+    a.edit();
+    b.edit();
+    return { a, b, ...store };
+  }
+
+  it.each([false, true])(
+    "U2 A が v1、B が v2 を確定し、A が v2 を引き継ぐ（同じ版で再読込: %s）",
+    async (reloaded) => {
+      const { a, b, write } = split();
+      if (reloaded) {
+        const adopt = a.gate.advancePeerSave;
+        vi.spyOn(a.gate, "advancePeerSave").mockImplementationOnce(
+          (binding) => {
+            const adopted = adopt(binding);
+            a.gate.commitLoad({ ...binding });
+            return adopted;
+          },
+        );
+      }
+      const result = await saveDocumentAcrossSurfaces(key);
+      expect(
+        write.mock.calls.map(([, , options]) => options.baseVersion),
+      ).toEqual([0, 1]);
+      expect(a.gate.captureSave()?.binding.loadedVersion).toBe(2);
+      expect(b.gate.captureSave()?.binding.loadedVersion).toBe(2);
+      expect(result).toEqual(
+        reloaded
+          ? { kind: "unsettled", reason: "surface-changed" }
+          : { kind: "all-persisted" },
+      );
+    },
+  );
+
+  it.each([false, true])(
+    "U2/U3 B の保存中に A で追加入力: %s",
+    async (edited) => {
+      const { a, hold, row, write } = split();
+      hold().release();
+      const second = hold();
+      const saving = saveDocumentAcrossSurfaces(key);
+      await advance();
+      expect(row.version).toBe(1);
+      expect(write).toHaveBeenCalledTimes(2);
+      expect(a.pane.isDirtyRef.current).toBe(false);
+      if (edited) a.edit("乙");
+      second.release();
+      await expect(saving).resolves.toEqual(
+        edited
+          ? { kind: "unsettled", reason: "surface-changed" }
+          : { kind: "all-persisted" },
+      );
+      expect(row.version).toBe(2);
+      expect(a.pane.isDirtyRef.current).toBe(edited);
+    },
+  );
+
   it("P1 prepare の枝から確定版を settled として報告し、全件成立になる", async () => {
     const { edit, write } = mount();
     const options = { prepare: true, report: vi.fn() };

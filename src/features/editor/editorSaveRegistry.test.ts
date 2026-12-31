@@ -68,6 +68,25 @@ describe("saveDocumentAcrossSurfaces", () => {
     expect(unrelated).not.toHaveBeenCalled();
   });
 
+  it.each([1, 3])(
+    "U2 各面の保存版を照合し、当回にない版は通さない（先の面: v%d）",
+    async (current) => {
+      registerSaveHandler(key, first, async (_, options) => {
+        options?.checkSurface?.((v) => v === undefined || v === current);
+        options?.report?.({ kind: "settled", version: 1 });
+      });
+      registerSaveHandler(key, second, async (_, options) => {
+        options?.checkSurface?.((v) => v === undefined || v === 2);
+        options?.report?.(settled);
+      });
+      await expect(saveDocumentAcrossSurfaces(key)).resolves.toEqual(
+        current === 1
+          ? { kind: "all-persisted" }
+          : { kind: "unsettled", reason: "surface-changed" },
+      );
+    },
+  );
+
   it("R2 面が結果を返さない時は missing-surface", async () => {
     registerSaveHandler(key, first, async (_, options) => {
       options?.report?.(settled);

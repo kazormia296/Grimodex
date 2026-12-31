@@ -49,9 +49,14 @@ import type { ForeshadowRow } from "@/features/foreshadow/types";
 export interface SaveDocumentOptions {
   prepare?: boolean;
 }
+export interface RegisteredSaveOptions
+  extends SaveDocumentOptions, SaveAheadReporting {
+  /** この集計の各面が、保存完了時に照合した束ねだけを共有する。 */
+  completedBindings?: Set<LoadedEditorBinding>;
+}
 type SaveHandler = (
   canSaveBeforeInlineAi?: () => boolean,
-  options?: SaveDocumentOptions & SaveAheadReporting,
+  options?: RegisteredSaveOptions,
 ) => Promise<void>;
 type DiscardHandler = () => void;
 type DocumentReference = string | DocumentKey;
@@ -90,6 +95,15 @@ interface HandlerBucket {
   documentId: string;
   handlers: Map<string, SaveHandler>;
   revision: number;
+}
+
+// 読込中は保存口を持たない。通常の保存・列挙に混ぜず、集計だけを止める。
+const loadingSurfaces = new Set<(key: DocumentKey) => boolean>();
+export function registerLoadingSurface(matches: (key: DocumentKey) => boolean) {
+  loadingSurfaces.add(matches);
+  return () => {
+    loadingSurfaces.delete(matches);
+  };
 }
 
 const LEGACY_INSTANCE = "__legacy__";
@@ -580,7 +594,9 @@ export async function saveDocumentAcrossSurfaces(
   const dirty = () =>
     useEditorSessionStore.getState().dirtyEditorInstances[encoded];
   const initiallyDirty = dirty();
-  const checks: ((savedVersion?: number) => boolean)[] = [];
+  const checks: { index: number; check: (version?: number) => boolean }[] = [];
+  const completedBindings =
+    surfaces.length > 1 ? new Set<LoadedEditorBinding>() : undefined;
   const project = getProjectRevision();
   const workspace = getWorkspaceBindingRevision();
 
@@ -594,6 +610,9 @@ export async function saveDocumentAcrossSurfaces(
     if (hasRetainedRecoveryDraftForDocument(key) || hasRetiringSave(key)) {
       return { kind: "unsettled", reason: "retired" };
     }
+    for (const matches of loadingSurfaces) {
+      if (matches(key)) return { kind: "unsettled", reason: "missing-surface" };
+    }
     const live = handlers.get(encoded);
     if ((live?.handlers.size ?? 0) < surfaces.length) {
       return { kind: "unsettled", reason: "retired" };
@@ -603,7 +622,7 @@ export async function saveDocumentAcrossSurfaces(
       live?.revision !== revision ||
       project !== getProjectRevision() ||
       workspace !== getWorkspaceBindingRevision() ||
-      checks.some((check) => !check())
+      checks.some(({ check }) => !check())
     ) {
       return { kind: "unsettled", reason: "surface-changed" };
     }
@@ -632,13 +651,14 @@ export async function saveDocumentAcrossSurfaces(
   const pending = hasPendingOrFailedAutoSaveForDocument(key);
   const previous = currentDocumentMutationSettled(key);
   const results = await Promise.allSettled(
-    surfaces.map(async ([, save]) => {
+    surfaces.map(async ([, save], index) => {
       if (!canSave()) return;
       const reports: SaveAheadResult[] = [];
       await save(canSave, {
         prepare: true,
         report: (result) => reports.push(result),
-        checkSurface: (check) => checks.push(check),
+        checkSurface: (check) => checks.push({ index, check }),
+        completedBindings,
       });
       return reports.length === 1 ? reports[0] : undefined;
     }),
@@ -647,7 +667,8 @@ export async function saveDocumentAcrossSurfaces(
   refused ??= blocked();
   if (refused) return refused;
 
-  let persisted = false;
+  const versions: (number | undefined)[] = [];
+  let latestVersion: number | undefined;
   for (const [index, result] of results.entries()) {
     if (result.status === "rejected") {
       return { kind: "unsettled", reason: "failed" };
@@ -664,11 +685,8 @@ export async function saveDocumentAcrossSurfaces(
       if (!Number.isSafeInteger(report.version) || report.version < 0) {
         return { kind: "unsettled", reason: "missing-surface" };
       }
-      // 先に「不要」を返した面にも、相手が保存した版が届いていること。
-      if (checks.some((check) => !check(report.version))) {
-        return { kind: "unsettled", reason: "surface-changed" };
-      }
-      persisted = true;
+      versions[index] = report.version;
+      latestVersion = Math.max(latestVersion ?? 0, report.version);
     } else if (
       report.kind !== "unneeded" ||
       initiallyDirty?.has(surfaces[index][0])
@@ -676,16 +694,24 @@ export async function saveDocumentAcrossSurfaces(
       return { kind: "unsettled", reason: "missing-surface" };
     }
   }
+  // 保存した面は自分が確定した版、不要だった面は相手が確定した最新版と照合する。
+  for (const { index, check } of checks) {
+    if (!check(versions[index] ?? latestVersion)) {
+      return { kind: "unsettled", reason: "surface-changed" };
+    }
+  }
   if (
     previous ||
-    (pending && !persisted) ||
+    (pending && latestVersion === undefined) ||
     useEditorSessionStore.getState().isDocumentDirty(key) ||
     hasPendingOrFailedAutoSaveForDocument(key) ||
     hasPendingCoordinatedDocumentMutation(key)
   ) {
     return { kind: "unsettled", reason: "failed" };
   }
-  return persisted ? { kind: "all-persisted" } : { kind: "unneeded" };
+  return latestVersion === undefined
+    ? { kind: "unneeded" }
+    : { kind: "all-persisted" };
 }
 
 /** Save every mounted variant of one entity without crossing document kinds. */
