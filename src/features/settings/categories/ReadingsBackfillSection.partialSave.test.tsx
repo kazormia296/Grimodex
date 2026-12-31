@@ -728,25 +728,75 @@ describe("読みの一括推定の保存と、版つきの保存（実の DB・�
     expect(storeEntry("entry-0")?.version).toBe(row("entry-0").version);
   });
 
-  it("読み直しが2回失敗しても、確定した行を画面に反映する", async () => {
+  it("一覧の再読込が3回失敗しても、書込み応答の行を画面に反映して版を知らせる", async () => {
     seedEntry({ id: "entry-0", name: "霧0" });
     await useCodexStore.getState().loadEntries();
-    breakEntryReadAfterWrite = true;
-    remainingReadFailures = 2;
-    failWriteResponseAfterCommit = true;
-    inferReadingsMock.mockImplementation(async (entries) => answerAll(entries));
+    useCodexStore.setState({ selectedEntry: storeEntry("entry-0") ?? null });
+    const key = { kind: "codex" as const, id: "entry-0", phaseId: null };
+    const instanceId = createEditorInstanceId("codex-mini");
+    const seen: unknown[] = [];
+    const loadEntries = useCodexStore.getState().loadEntries;
+    let failedReloads = 3;
+    const handler = (
+      binding: { loadedVersion: number },
+      _content: unknown,
+      _context: unknown,
+      bodylessFrom: number | undefined,
+      comparedVersion: number | undefined,
+    ) => {
+      seen.push({
+        loadedVersion: binding.loadedVersion,
+        bodylessFrom,
+        comparedVersion,
+        shownVersion: useCodexStore.getState().selectedEntry?.version,
+      });
+    };
+    registerPersistedBindingHandler(key, instanceId, handler);
+    try {
+      breakEntryReadAfterWrite = true;
+      remainingReadFailures = 1;
+      useCodexStore.setState({
+        loadEntries: (options) => {
+          if (options?.afterWrite && failedReloads > 0) {
+            failedReloads -= 1;
+            return Promise.reject(new Error("list reload failed (fixture)"));
+          }
+          return loadEntries(options);
+        },
+      });
+      inferReadingsMock.mockImplementation(async (entries) =>
+        answerAll(entries),
+      );
 
-    await runBackfill();
-    await waitFor(() => expect(injectedReadFailures).toBe(2), {
-      timeout: 15000,
-    });
+      await runBackfill();
+      await waitFor(() => expect(failedReloads).toBe(0), {
+        timeout: 15000,
+      });
+      await waitFor(() => expect(toast.success).toHaveBeenCalled(), {
+        timeout: 15000,
+      });
 
-    expect(parseReadings(row("entry-0").readings)).toEqual({ 霧0: [yomi] });
-    expect(storeEntry("entry-0")?.readings).toBe(row("entry-0").readings);
-    expect(storeEntry("entry-0")?.version).toBe(row("entry-0").version);
-  });
+      expect(injectedReadFailures).toBe(1);
+      expect(parseReadings(row("entry-0").readings)).toEqual({ 霧0: [yomi] });
+      expect(useCodexStore.getState().selectedEntry?.version).toBe(2);
+      expect(useCodexStore.getState().selectedEntry?.readings).toBe(
+        row("entry-0").readings,
+      );
+      expect(seen).toEqual([
+        {
+          loadedVersion: 2,
+          bodylessFrom: 1,
+          comparedVersion: 1,
+          shownVersion: 2,
+        },
+      ]);
+    } finally {
+      useCodexStore.setState({ loadEntries });
+      unregisterPersistedBindingHandler(key, instanceId, handler);
+    }
+  }, 30000);
 
-  it("全ての再読込が失敗した時は印を出し、再読込ボタンでDBと同期する", async () => {
+  it("確認の読みが失敗した後、2回目の再読込で同期し、印が消えて通常の文言に戻る", async () => {
     seedEntry({ id: "entry-0", name: "霧0" });
     await useCodexStore.getState().loadEntries();
     useCodexStore.setState({ selectedEntry: storeEntry("entry-0") ?? null });
@@ -757,6 +807,9 @@ describe("読みの一括推定の保存と、版つきの保存（実の DB・�
 
     await runBackfill();
     await waitFor(() => expect(injectedReadFailures).toBe(7), {
+      timeout: 15000,
+    });
+    await waitFor(() => expect(toast.error).toHaveBeenCalled(), {
       timeout: 15000,
     });
     expect(toast.error).toHaveBeenCalledWith("codex.readings.backfillFailed");
