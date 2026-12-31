@@ -1291,7 +1291,10 @@ describe("Mastra の道具だけの返答の保存", () => {
         activeOpenaiCompatibleEndpointId: endpoint.id,
       };
 
-      function observeTitle(beforeDispatch?: () => void) {
+      function observeTitle(
+        beforeDispatch?: () => void,
+        titleResponse?: () => unknown,
+      ) {
         const { activeWorkspacePath } = useWorkspaceStore.getState();
         const { cache } = useSettingsStore.getState();
         onTestFinished(() => {
@@ -1307,6 +1310,7 @@ describe("Mastra の道具だけの返答の保存", () => {
             beforeDispatch?.();
             if (guard && !guard.allow()) return guard.cancelledValue;
             requests.push(args);
+            if (titleResponse) return titleResponse();
             return {
               blocks: [{ type: "text", content: "題" }],
               stopReason: "end_turn",
@@ -1319,6 +1323,47 @@ describe("Mastra の道具だけの返答の保存", () => {
           return requests;
         };
       }
+
+      it.each([
+        "429",
+        "通信断",
+        "鍵の未設定",
+        "応答の形が不正",
+        "空の応答",
+        "日本語の指示文",
+      ])(
+        "HTTP の題名を取得できないとき、再送せず質問の先頭 30 字を付ける（%s）",
+        async (cause) => {
+          const prompts = await import("@/prompts/index");
+          const requests = observeTitle(undefined, () => {
+            if (cause === "応答の形が不正") return { blocks: "invalid" };
+            if (cause === "空の応答")
+              return {
+                blocks: [{ type: "text", content: "  " }],
+                stopReason: "end_turn",
+              };
+            throw new Error(cause);
+          });
+          useAiSettingsStore.setState({ settings: initial });
+          respond({ finalText: "返事", toolCallRecords: [] }, () => {
+            if (cause === "日本語の指示文")
+              vi.spyOn(
+                prompts,
+                "ensurePromptsForLanguage",
+              ).mockRejectedValueOnce(new Error("chunk load failed"));
+          });
+          const question = "質問".repeat(20);
+          await chat().sendMessage(question);
+          expect(await requests()).toHaveLength(
+            cause === "日本語の指示文" ? 0 : 1,
+          );
+          if (cause === "日本語の指示文")
+            expect(prompts.ensurePromptsForLanguage).toHaveBeenCalledWith("ja");
+          expect(
+            chatApi.updateSessionTitleIfAutomatic,
+          ).toHaveBeenCalledExactlyOnceWith(origin.id, question.slice(0, 30));
+        },
+      );
 
       it.each(["Mastra", "従来 stream"])(
         "%s の応答待ちに既定を変えても、題名は返事の接続先とモデルに固定する",
@@ -1444,42 +1489,64 @@ describe("Mastra の道具だけの返答の保存", () => {
         "接続先を削除",
         "同じ ID の URL を変更",
         "API 版を変更",
-      ])("題名ロール：%s → どこにも送らず題名も書かない", async (change) => {
-        const requests = observeTitle(
-          change === "IPC 直前に変更"
-            ? () => setTitleRole(second.id)
-            : undefined,
-        );
-        const target = { ...endpoint };
-        const settings = {
-          ...initial,
-          activeOpenaiCompatibleEndpointId: second.id,
-          openaiCompatibleEndpoints: [target, second],
-        };
-        useAiSettingsStore.setState({ settings });
-        setTitleRole(change === "接続先が未登録" ? "missing" : target.id);
-        respond({ finalText: "返事", toolCallRecords: [] }, () => {
-          if (change === "接続先を変更") setTitleRole(second.id);
-          if (change === "モデルを変更") setTitleRole(target.id, "other");
-          if (change === "ロールを解除") setTitleRole(undefined, "");
-          if (change === "同じ ID の URL を変更")
-            target.baseUrl = second.baseUrl;
-          if (change === "接続先を削除" || change === "API 版を変更") {
-            useAiSettingsStore.setState({
-              settings: {
-                ...settings,
-                openaiCompatibleEndpoints:
-                  change === "接続先を削除"
-                    ? [second]
-                    : [{ ...target, apiVariant: null }, second],
-              },
-            });
-          }
-        });
-        await chat().sendMessage("質問");
-        expect(await requests()).toEqual([]);
-        expect(chatApi.updateSessionTitleIfAutomatic).not.toHaveBeenCalled();
-      });
+        "開始時に最大出力が 0",
+        "応答中に最大出力を 0 に変更",
+        "IPC 直前に最大出力を 0 に変更",
+      ])(
+        "題名ロール：%s → 返事は送り、題名は送らず仮題を付ける",
+        async (change) => {
+          const target = {
+            ...endpoint,
+            customMaxOutput: change === "開始時に最大出力が 0" ? 0 : 4096,
+          };
+          const requests = observeTitle(() => {
+            if (change === "IPC 直前に変更") setTitleRole(second.id);
+            if (change === "IPC 直前に最大出力を 0 に変更")
+              target.customMaxOutput = 0;
+          });
+          const settings = {
+            ...initial,
+            activeOpenaiCompatibleEndpointId: second.id,
+            openaiCompatibleEndpoints: [target, second],
+          };
+          useAiSettingsStore.setState({ settings });
+          setTitleRole(change === "接続先が未登録" ? "missing" : target.id);
+          respond({ finalText: "返事", toolCallRecords: [] }, () => {
+            if (change === "応答中に最大出力を 0 に変更")
+              target.customMaxOutput = 0;
+            if (change === "接続先を変更") setTitleRole(second.id);
+            if (change === "モデルを変更") setTitleRole(target.id, "other");
+            if (change === "ロールを解除") setTitleRole(undefined, "");
+            if (change === "同じ ID の URL を変更")
+              target.baseUrl = second.baseUrl;
+            if (change === "接続先を削除" || change === "API 版を変更") {
+              useAiSettingsStore.setState({
+                settings: {
+                  ...settings,
+                  openaiCompatibleEndpoints:
+                    change === "接続先を削除"
+                      ? [second]
+                      : [{ ...target, apiVariant: null }, second],
+                },
+              });
+            }
+          });
+          await chat().sendMessage("質問");
+          expect(mastraMocks.start).toHaveBeenCalledOnce();
+          expect(mastraMocks.start.mock.calls[0]![0].route.endpointId).toBe(
+            second.id,
+          );
+          expect(savedAssistants()[0]?.slice(0, 3)).toEqual([
+            origin.id,
+            "assistant",
+            "返事",
+          ]);
+          expect(await requests()).toEqual([]);
+          expect(
+            chatApi.updateSessionTitleIfAutomatic,
+          ).toHaveBeenCalledExactlyOnceWith(origin.id, "質問");
+        },
+      );
 
       it("従来 Agent も返事と別の題名用ロールに送る", async () => {
         const requests = observeTitle();
@@ -1513,32 +1580,46 @@ describe("Mastra の道具だけの返答の保存", () => {
         ]);
       });
 
-      it.each(["削除", "同じ ID で URL 変更", "監査後に削除"])(
-        "接続先を%sしたら別の接続先に送らず題名も書かない",
-        async (change) => {
-          const remove = () =>
+      it.each([
+        "削除",
+        "同じ ID で URL 変更",
+        "同じ ID で URL を直接書換え",
+        "監査後に削除",
+        "API 版を変更",
+        "監査後に API 版を変更",
+      ])("題名ロールなし：%s → 題名は送らず仮題を付ける", async (change) => {
+        const target = { ...endpoint, apiVariant: null as "responses" | null };
+        const invalidate = () => {
+          if (change === "同じ ID で URL を直接書換え")
+            target.baseUrl = second.baseUrl;
+          else if (change.includes("API 版")) target.apiVariant = "responses";
+          else
             useAiSettingsStore.setState({
               settings: {
                 ...initial,
                 activeOpenaiCompatibleEndpointId: second.id,
                 openaiCompatibleEndpoints:
                   change === "同じ ID で URL 変更"
-                    ? [{ ...endpoint, baseUrl: second.baseUrl }, second]
+                    ? [{ ...target, baseUrl: second.baseUrl }, second]
                     : [second],
               },
             });
-          const queued = change === "監査後に削除";
-          const requests = observeTitle(queued ? remove : undefined);
-          useAiSettingsStore.setState({ settings: initial });
-          respond(
-            { finalText: "返事", toolCallRecords: [] },
-            queued ? undefined : remove,
-          );
-          await chat().sendMessage("質問");
-          expect(await requests()).toEqual([]);
-          expect(chatApi.updateSessionTitleIfAutomatic).not.toHaveBeenCalled();
-        },
-      );
+        };
+        const queued = change.startsWith("監査後");
+        const requests = observeTitle(queued ? invalidate : undefined);
+        useAiSettingsStore.setState({
+          settings: { ...initial, openaiCompatibleEndpoints: [target, second] },
+        });
+        respond(
+          { finalText: "返事", toolCallRecords: [] },
+          queued ? undefined : invalidate,
+        );
+        await chat().sendMessage("質問");
+        expect(await requests()).toEqual([]);
+        expect(
+          chatApi.updateSessionTitleIfAutomatic,
+        ).toHaveBeenCalledExactlyOnceWith(origin.id, "質問");
+      });
     });
 
     it("Mastra の読み込み中は B と A の両方を送り、除外は A だけに反映する", async () => {

@@ -95,85 +95,72 @@ export async function generateSynopsisFromContent(
     .join("\n");
 }
 
-// active や先頭への代替を許さず、同じ ID の URL 変更も検出する。
-function endpointUrl(settings: AiSettings, id: string | null) {
-  return getOpenaiCompatibleEndpoints(settings)
-    .find((endpoint) => endpoint.id === id)
-    ?.baseUrl?.trim();
+// active や先頭への代替を許さず、同じ ID の URL・API 版の変更も検出する。
+function titleEndpoint(settings: AiSettings, id: string | null) {
+  return getOpenaiCompatibleEndpoints(settings).find(
+    (endpoint) => endpoint.id === id,
+  );
 }
 
 export type SessionTitleRoute = ResolvedChatTurnRoute & {
   readonly isTitleRoleCurrent?: () => boolean;
 };
 
-/** 送信開始時の題名ロール、未指定なら返事の経路を使う。null は仮題、undefined は更新なし。 */
+/** 送信開始時の題名ロール、未指定なら返事の経路を使う。取得できないときは呼び手が仮題を付ける。 */
 export async function generateSessionTitle(
   userMessage: string,
   assistantReply: string,
-  target: SessionTitleRoute | string | null,
+  route: SessionTitleRoute | null,
   lang = "ja",
   projectId?: string | null,
-): Promise<string | null | undefined> {
-  let titleProjectId: string;
-  const allow = () =>
-    !isAiFeatureBlockedByPolicy("chat", titleProjectId) &&
-    !isWriteRestrictedByLicense();
+): Promise<string | null> {
+  // CLI 自体は単発送信に対応しない。応答後に追加された HTTP ロールも使わない。
+  if (!route || route.provider === "cli") return null;
   try {
-    titleProjectId = requireAuditProjectId(
+    const titleProjectId = requireAuditProjectId(
       projectId ?? useTreeStore.getState().projectId,
     );
+    const endpoint =
+      route.provider === "openai-compatible"
+        ? titleEndpoint(route.effectiveSettings, route.resolvedEndpointId)
+        : undefined;
+    const baseUrl = endpoint?.baseUrl?.trim();
+    const allow = () => {
+      if (
+        isAiFeatureBlockedByPolicy("chat", titleProjectId) ||
+        isWriteRestrictedByLicense()
+      )
+        return false;
+      const settings = useAiSettingsStore.getState().settings;
+      if (!settings || route.isTitleRoleCurrent?.() === false) return false;
+      if (!route.provider?.trim() || !route.model.trim()) return false;
+      if (route.provider === "openai-compatible") {
+        const current = titleEndpoint(settings, route.resolvedEndpointId);
+        return (
+          !!route.resolvedEndpointId?.trim() &&
+          !!baseUrl &&
+          current?.baseUrl?.trim() === baseUrl &&
+          (current.apiVariant ?? null) === (endpoint?.apiVariant ?? null)
+        );
+      }
+      if (route.provider === "ollama") {
+        return (
+          !!route.resolvedOllamaEndpoint &&
+          settings.ollamaEndpoint?.trim() === route.resolvedOllamaEndpoint
+        );
+      }
+      return true;
+    };
     if (!allow()) return null;
-  } catch {
-    return null;
-  }
-  if (target === null) return undefined;
-  const route = typeof target === "string" ? null : target;
-  // CLI 自体は単発送信に対応しない。応答後に追加された HTTP ロールも使わない。
-  if (route?.provider === "cli") return undefined;
-  const baseUrl =
-    route?.provider === "openai-compatible"
-      ? endpointUrl(route.effectiveSettings, route.resolvedEndpointId)
-      : undefined;
-  const routeAvailable = () => {
-    if (!route) return true;
-    const settings = useAiSettingsStore.getState().settings;
-    if (!settings || route.isTitleRoleCurrent?.() === false) return false;
-    if (!route.provider?.trim() || !route.model.trim()) return false;
-    if (route.provider === "openai-compatible") {
-      return (
-        !!route.resolvedEndpointId?.trim() &&
-        !!baseUrl &&
-        endpointUrl(settings, route.resolvedEndpointId) === baseUrl
-      );
-    }
-    if (route.provider === "ollama") {
-      return (
-        !!route.resolvedOllamaEndpoint &&
-        settings.ollamaEndpoint?.trim() === route.resolvedOllamaEndpoint
-      );
-    }
-    return true;
-  };
-  if (!routeAvailable()) return undefined;
-  try {
     if (lang !== "en") await ensurePromptsForLanguage(lang);
     const { invokeSingleShotChat } = await loadSingleShotTransport();
-    const ov = route
-      ? {
-          provider: route.provider,
-          model: route.model,
-          apiVariant: route.apiVariant,
-          endpointId: route.resolvedEndpointId,
-          expectedOllamaEndpoint: route.resolvedOllamaEndpoint,
-          ...(baseUrl && { expectedOpenaiCompatibleBaseUrl: baseUrl }),
-        }
-      : resolveRoleSendOverride("session_title");
-    const effectiveModel =
-      ov.model ?? (typeof target === "string" ? target : target.model);
     const thinkingParams = buildThinkingParams(
-      effectiveModel,
+      route.model,
       getEffortForTask("session_title"),
       "omitted",
+      route.effectiveSettings.thinkingEnabled,
+      route.effectiveSettings,
+      route.apiVariant,
     );
     if (englishPromptsPending(lang)) await ensurePromptsForLanguage(lang);
     const messages = [
@@ -192,21 +179,26 @@ export async function generateSessionTitle(
         effort: thinkingParams.effort ?? null,
         reasoningEnabled: thinkingParams.reasoningEnabled ?? null,
         reasoningEffort: thinkingParams.reasoningEffort ?? null,
-        ...ov,
+        provider: route.provider,
+        model: route.model,
+        apiVariant: route.apiVariant,
+        endpointId: route.resolvedEndpointId,
+        expectedOllamaEndpoint: route.resolvedOllamaEndpoint,
+        ...(baseUrl && { expectedOpenaiCompatibleBaseUrl: baseUrl }),
       },
       {
         projectId: titleProjectId,
         pathId: "session_title",
         ipcDispatchGuard: {
-          allow: () => allow() && routeAvailable(),
+          allow,
           cancellationReason: "send-authority-lost",
         },
       },
     );
     void recordAiUsage({
       surface: "session_title",
-      model: effectiveModel,
-      ...(route && { provider: route.provider }),
+      model: route.model,
+      provider: route.provider,
       projectId,
       tokensIn: response.inputTokens,
       tokensOut: response.outputTokens,
@@ -218,6 +210,6 @@ export async function generateSessionTitle(
       .trim();
     return title || null;
   } catch {
-    return route ? undefined : null;
+    return null;
   }
 }

@@ -227,7 +227,7 @@ export function createChatTurnStoreActions(
       const [content, commandInstruction, options, begin] = args;
       if (!content.trim() || englishPrompts.guard()) return;
       if (options?._retryTurn && !options._retryTurn.current()) return;
-      const titleRole = captureSessionTitleRole();
+      const resolveTitleRoute = captureSessionTitleRole();
       const sourceId = ports.get().activeSessionId;
       const sendStopGeneration = turnLifecycle.stopGenerationVersion(sourceId);
       const turnCoordinator = turnRuntime.coordinator;
@@ -275,7 +275,7 @@ export function createChatTurnStoreActions(
         chatModelEarly,
         xprov,
       } = preflight;
-      const titleRoute = titleRole === undefined ? turnRoute : titleRole;
+      const titleRoute = resolveTitleRoute(turnRoute);
       // 元の発言行は追加・削除・変更しない。新規採番する SDK では再利用できない。
       const reusesUserRow = Boolean(options?._sourceUserMessage);
       const rowApi = userRowApi(chatApi, userMsg, options?._sourceUserMessage);

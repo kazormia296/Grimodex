@@ -935,7 +935,6 @@ export function createTurnRecovery(input: {
           projectId,
         )
         .then(async (title) => {
-          if (title === undefined) return;
           if (!title) title = content.slice(0, 30);
           const updated = await chatApi.updateSessionTitleIfAutomatic(
             turn.sessionId!,

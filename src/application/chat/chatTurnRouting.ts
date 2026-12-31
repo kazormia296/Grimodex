@@ -28,45 +28,65 @@ import { useSettingsStore } from "@/features/settings/settingsStore";
 
 // 未指定だけが返事の経路を継承する。明示した宛先が無効なら代替しない。
 function resolveSessionTitleRole(): ResolvedChatTurnRoute | null | undefined {
-  const role = resolveRolePathConfig("session_title");
-  if (!role) return undefined;
-  const { settings } = useAiSettingsStore.getState();
-  if (!settings) return null;
-  const route = resolveChatTurnRoute({
-    surface: "chat",
-    activeSettings: settings,
-    activeApiVariant:
-      settings.provider === "openai-compatible"
-        ? null
-        : settings.modelApiVariant,
-    role: { ...role, apiVariant: role.variant },
-    taskEffort: getEffortForTask("session_title"),
-  });
-  if (role.endpointId && role.endpointId !== route.resolvedEndpointId)
+  try {
+    const role = resolveRolePathConfig("session_title");
+    if (!role) return undefined;
+    const { settings } = useAiSettingsStore.getState();
+    if (!settings) return null;
+    const route = resolveChatTurnRoute({
+      surface: "chat",
+      activeSettings: settings,
+      activeApiVariant:
+        settings.provider === "openai-compatible"
+          ? null
+          : settings.modelApiVariant,
+      role: { ...role, apiVariant: role.variant },
+      taskEffort: getEffortForTask("session_title"),
+    });
+    if (role.endpointId && role.endpointId !== route.resolvedEndpointId)
+      return null;
+    return route;
+  } catch {
+    // 題名用の設定（出力上限など）が不正でも、返事の送信は止めない。
     return null;
-  return route;
+  }
 }
 
+function snapshotTitleRoute(
+  route: ResolvedChatTurnRoute | null,
+  isTitleRoleCurrent?: () => boolean,
+) {
+  if (!route) return null;
+  try {
+    // 経路の freeze は浅い。返事の経路を使う場合も、接続先一覧の書換えに追従しない。
+    return {
+      ...route,
+      effectiveSettings: structuredClone(route.effectiveSettings),
+      isTitleRoleCurrent,
+    };
+  } catch {
+    return null;
+  }
+}
+
+// 明示ロールは今すぐ控え、未指定のときだけ preflight で確定した返事の経路を控える。
 export function captureSessionTitleRole() {
   const route = resolveSessionTitleRole();
-  if (!route) return route;
-  return {
-    ...route,
-    // 経路の freeze は浅い。接続先一覧の URL を後から書き換えられても追従しない。
-    effectiveSettings: structuredClone(route.effectiveSettings),
-    isTitleRoleCurrent: () => {
-      const now = resolveSessionTitleRole();
-      return (
-        !!now &&
-        now.providerOverride === route.providerOverride &&
-        now.provider === route.provider &&
-        now.model === route.model &&
-        now.apiVariant === route.apiVariant &&
-        now.endpointId === route.endpointId &&
-        now.resolvedEndpointId === route.resolvedEndpointId
-      );
-    },
-  };
+  if (route === undefined) return snapshotTitleRoute;
+  if (!route) return () => null;
+  const titleRoute = snapshotTitleRoute(route, () => {
+    const now = resolveSessionTitleRole();
+    return (
+      !!now &&
+      now.providerOverride === route.providerOverride &&
+      now.provider === route.provider &&
+      now.model === route.model &&
+      now.apiVariant === route.apiVariant &&
+      now.endpointId === route.endpointId &&
+      now.resolvedEndpointId === route.resolvedEndpointId
+    );
+  });
+  return () => titleRoute;
 }
 
 export function getChatApiVariant(model: string): string | undefined {

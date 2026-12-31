@@ -1030,7 +1030,7 @@ describe("chatApi - session title usage scope", () => {
         "A",
       );
       if (changed) {
-        expect(title).toBeUndefined();
+        expect(title).toBeNull();
         expect(invoke).not.toHaveBeenCalled();
         return;
       }
@@ -1050,6 +1050,35 @@ describe("chatApi - session title usage scope", () => {
     },
   );
 
+  it("OpenAI 互換では同名の推論モデルの引数を題名に付けない", async () => {
+    const route = resolveChatTurnRoute({
+      surface: "chat",
+      activeSettings: {
+        ...DEFAULT_AI_SETTINGS,
+        provider: "openai-compatible",
+        model: "gpt-5",
+        openaiCompatible: { baseUrl: "https://example.org/v1" },
+      },
+      taskEffort: "low",
+    });
+    useAiSettingsStore.setState({ settings: route.effectiveSettings });
+    vi.mocked(invoke).mockResolvedValueOnce({
+      blocks: [{ type: "text", content: "題" }],
+      stopReason: "end_turn",
+    });
+    await expect(
+      generateSessionTitle("質問", "返事", route, "ja", "A"),
+    ).resolves.toBe("題");
+    expect(invoke).toHaveBeenCalledExactlyOnceWith(
+      "send_chat_message",
+      expect.objectContaining({
+        reasoningEnabled: null,
+        reasoningEffort: null,
+      }),
+      expect.anything(),
+    );
+  });
+
   it("records usage against the project captured by the chat turn", async () => {
     vi.mocked(invoke).mockResolvedValueOnce({
       blocks: [{ type: "text", content: "Captured title" }],
@@ -1062,7 +1091,11 @@ describe("chatApi - session title usage scope", () => {
       generateSessionTitle(
         "Question",
         "Answer",
-        "openrouter/anthropic/claude-sonnet-4.6",
+        resolveChatTurnRoute({
+          surface: "chat",
+          activeSettings: useAiSettingsStore.getState().settings!,
+          taskEffort: "low",
+        }),
         "ja",
         "captured-project",
       ),
@@ -1070,6 +1103,7 @@ describe("chatApi - session title usage scope", () => {
 
     expect(mockRecordAiUsage).toHaveBeenCalledWith({
       surface: "session_title",
+      provider: "openrouter",
       model: "openrouter/anthropic/claude-sonnet-4.6",
       projectId: "captured-project",
       tokensIn: 3,
