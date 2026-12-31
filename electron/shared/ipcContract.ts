@@ -125,6 +125,7 @@ export type Envelope<T = unknown> =
   | {
       ok: false;
       error: string;
+      kind?: "conflict";
       /** Typed wire for new callers; `error` remains for legacy substring checks. */
       errorInfo?: IpcErrorInfo;
       /**
@@ -2044,6 +2045,27 @@ function requireString(args: CommandArgs, key: string, cmd: string): string {
     );
   }
   return value;
+}
+
+export class ExternalMountWriteConflict extends Error {
+  readonly kind = "conflict";
+}
+
+export function requireExternalMountWriteArgs(args: CommandArgs): {
+  rootId: string;
+  relPath: string;
+  content: string;
+  expectedContent?: string;
+} {
+  const cmd = "external_mount_write_file";
+  return {
+    rootId: requireString(args, "rootId", cmd),
+    relPath: requireString(args, "relPath", cmd),
+    content: requireString(args, "content", cmd),
+    ...(args.expectedContent !== undefined && {
+      expectedContent: requireString(args, "expectedContent", cmd),
+    }),
+  };
 }
 
 function requireD4DiscardProposalArgs(args: CommandArgs): CommandArgs {
@@ -15826,6 +15848,9 @@ export async function dispatchInvoke(
     }
     return failureEnvelope(unimplementedError(cmd));
   } catch (e) {
+    if (e instanceof ExternalMountWriteConflict) {
+      return { ...failureEnvelope(e.message), kind: e.kind };
+    }
     if (e instanceof WireErrorValue) {
       return failureEnvelope(e.message, e.value);
     }
