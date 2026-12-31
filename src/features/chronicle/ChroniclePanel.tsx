@@ -904,6 +904,15 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     () => [...events, ...sceneEventRows],
     [events, sceneEventRows],
   );
+  const provisionalEventIds = useMemo(
+    () =>
+      new Set(
+        temporal.inputs?.events
+          .filter((event) => event.dateOrigin === "app-provisional")
+          .map((event) => event.eventId) ?? [],
+      ),
+    [temporal.inputs],
+  );
 
   // 整合チェックの scene 取り込み方針:
   // - 2か所同時 / 年齢 = scene-event も対象（POV人物+場所+日付/本文年齢語を持つため有効）。
@@ -2659,6 +2668,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
             <ChronicleTemporalView
               key={`temporal:${scopeKey}`}
               events={renderEvents}
+              provisionalEventIds={provisionalEventIds}
               layout={beforeAfterLayout}
               lanes={lanes}
               selectedEventId={selectedEventId}

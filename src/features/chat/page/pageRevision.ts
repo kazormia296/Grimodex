@@ -11,13 +11,18 @@ interface Selection {
 
 export const usePageRevision = create<Selection | null>(() => null);
 
-export function takePageRevision(sessionId: string | null) {
+export function preparePageRevision(sessionId: string | null) {
   const selected = usePageRevision.getState();
   if (!selected) return;
-  usePageRevision.setState(null, true);
   const { message, index, revision } = selected;
   if (sessionId !== message.sessionId || revision !== getProjectRevision())
     return;
-  return (row: ChatMessage) =>
-    row === message && revision === getProjectRevision() ? index : undefined;
+  return {
+    pageRevision: (row: ChatMessage) =>
+      row === message && revision === getProjectRevision() ? index : undefined,
+    onAccepted() {
+      if (usePageRevision.getState() === selected)
+        usePageRevision.setState(null, true);
+    },
+  };
 }
