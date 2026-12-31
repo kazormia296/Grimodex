@@ -7,6 +7,8 @@ import { isQuiescenceLeaseActive } from "@/application/lifecycle/quiescenceLease
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { invalidateWorkspaceProjectLoads } from "@/application/project/workspaceProjectCommands";
 import { createEditorInstanceId } from "@/features/editor/document/documentKey";
+import { useTabStore } from "@/features/editor/tabStore";
+import * as settings from "@/features/settings/api";
 import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import {
   clearRetainedEditorRecoveryDraft,
@@ -102,6 +104,46 @@ describe("open_workspace: 実保存未決", () => {
     setCurrentImeWorkspaceIdentity(null);
     publishCurrentProjectId(null);
   });
+
+  it.each([true, false])(
+    "DBを開く前に旧タブを保存し、拒否時は元の束縛が有効な場合だけ購読を戻す（有効=%s）",
+    async (sameBinding) => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const save = vi.spyOn(settings, "setProjectSetting").mockResolvedValue();
+      useTabStore.setState({
+        tabStateHydrated: true,
+        tabStateProjectId: "project",
+      });
+      const tabs = useTabStore.getState();
+      tabs.initAutoSave("project");
+      try {
+        tabs.openPinned("old");
+        tabs.openPinned("last");
+        let subscribedAtOpen = true;
+        vi.mocked(invoke).mockImplementationOnce(async () => {
+          subscribedAtOpen = !!useTabStore.getState().disposeAutoSave;
+          throw refusal(sameBinding ? "old" : "other");
+        });
+        await open(sameBinding);
+        expect(subscribedAtOpen).toBe(false);
+        expect(save).toHaveBeenCalledBefore(vi.mocked(invoke));
+        expect(save).toHaveBeenCalledExactlyOnceWith(
+          "project",
+          "editor.tabState",
+          expect.stringContaining('"activeTabId":"last"'),
+        );
+        tabs.openPinned("after");
+        await vi.advanceTimersByTimeAsync(501);
+        expect(save).toHaveBeenCalledTimes(sameBinding ? 2 : 1);
+        if (sameBinding) {
+          expect(JSON.parse(save.mock.calls[1][2]).activeTabId).toBe("after");
+        }
+      } finally {
+        tabs.resetForProject();
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it("一致時だけ編集画面・読込・IME・記録を戻して案内する", async () => {
     vi.mocked(invoke).mockImplementationOnce(async () => {
