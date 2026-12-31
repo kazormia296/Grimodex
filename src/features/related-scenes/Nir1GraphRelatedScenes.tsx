@@ -125,6 +125,9 @@ export default function Nir1GraphRelatedScenes({ fetch, querySceneId }: Props) {
     fusion.rows,
     fetch.ruleScenes,
   );
+  const list = fusion.graphOnlyList.filter(
+    (row) => !ruleRows.some((rule) => rule.sceneId === row.sceneId),
+  );
   const { attachments } = fusion.dropped;
   useEffect(() => {
     if (attachments > 0)
@@ -156,7 +159,7 @@ export default function Nir1GraphRelatedScenes({ fetch, querySceneId }: Props) {
           {t("relatedScenes.graph.restartRequired")}
         </p>
       )}
-      {rows.length === 0 && ruleRows.length === 0 ? (
+      {rows.length === 0 && ruleRows.length === 0 && list.length === 0 ? (
         <p className="px-3 py-2 text-[11px] text-muted-foreground">
           {t("relatedScenes.empty")}
         </p>
@@ -187,6 +190,34 @@ export default function Nir1GraphRelatedScenes({ fetch, querySceneId }: Props) {
       {ruleRows.map((row) => (
         <Nir1RelatedSceneRow key={row.sceneId} {...row} fetch={fetch} />
       ))}
+      {list.length > 0 && (
+        <section
+          aria-label={t("relatedScenes.graph.listHeading")}
+          className="min-w-0 px-2 py-1.5 text-xs"
+        >
+          <h4 className="font-medium">
+            {t("relatedScenes.graph.listHeading")}
+          </h4>
+          <ol>
+            {list.map(({ sceneId, sceneTitle, reason, citations }) => (
+              <li key={sceneId} className="flex min-w-0 flex-col gap-1 py-1.5">
+                <Nir1GraphText
+                  className="truncate font-medium"
+                  value={sceneTitle || t("relatedScenes.untitled")}
+                />
+                <Nir1GraphText
+                  className="truncate text-muted-foreground"
+                  value={reason}
+                />
+                <Nir1GraphPathEvidence
+                  hop={citations.hop}
+                  edges={citations.edges}
+                />
+              </li>
+            ))}
+          </ol>
+        </section>
+      )}
     </>
   );
 }

@@ -97,6 +97,13 @@ const graphOnly = (
   path: { hop: 1, pinEntityId: "pin-g", edges: [edge("seed", "pin-g")] },
   ...overrides,
 });
+const listRow = (sceneId: string, rank: number) => ({
+  sceneId,
+  sceneTitle: `Scene ${sceneId}`,
+  rank,
+  reason: "knows",
+  citations: graphOnly().path,
+});
 const payload = (
   overrides: Partial<Nir1RelatedScenesGraphPayload> = {},
 ): Nir1RelatedScenesGraphPayload => ({
@@ -172,6 +179,35 @@ describe("fuseNir1RelatedScenesGraph", () => {
     }
   });
 
+  it("keeps a separate ranked list even with eight Raw scenes", () => {
+    const eight = Array.from({ length: 8 }, (_, i) => String(i));
+    const graphOnlyList = ["x", "y", "z", "extra"].map((id, i) =>
+      listRow(id, i + 1),
+    );
+    const fusion = fuseNir1RelatedScenesGraph({
+      ...input(rawResult(eight), undefined),
+      graph: { ...payload({ graphOnly: graphOnly() }), graphOnlyList },
+    });
+    expect(ids(fusion.rows)).toEqual(eight);
+    expect(ids(fusion.graphOnlyList)).toEqual(["x", "y", "z"]);
+  });
+
+  it("excludes the query, displayed scenes and duplicates from the list", () => {
+    const run = (names: string[]) =>
+      fuseNir1RelatedScenesGraph({
+        ...input(fused(["a"]), undefined),
+        graph: {
+          ...payload({ graphOnly: graphOnly() }),
+          graphOnlyList: names.map((id, i) => listRow(id, i + 1)),
+        },
+      });
+    expect(ids(run(["g", "a", "x"]).graphOnlyList)).toEqual(["x"]);
+    expect(ids(run(["x", "x", "current"]).graphOnlyList)).toEqual(["x"]);
+    expect(
+      fuseNir1RelatedScenesGraph(input(fused(["a"]), payload())).graphOnlyList,
+    ).toEqual([]);
+  });
+
   it("graphOnly null gives exactly the R/R+IR rows", () => {
     const fusion = fuseNir1RelatedScenesGraph(
       input(fused(["a", "b"]), payload()),
@@ -243,10 +279,10 @@ describe("fuseNir1RelatedScenesGraph", () => {
     expect(fusion.dropped).toEqual({ attachments: 1 });
   });
 
-  it("a Graph-only scene that is already displayed drops only that row", () => {
+  it("prefers the single Graph-only row over a duplicate base row", () => {
     const fusion = fuseNir1RelatedScenesGraph(
       input(
-        fused(["a", "b"]),
+        fused(["b", "a"]),
         payload({
           pathAttachments: [attachment("a")],
           graphOnly: graphOnly({ sceneId: "b" }),
@@ -254,6 +290,8 @@ describe("fuseNir1RelatedScenesGraph", () => {
       ),
     );
     expect(ids(fusion.rows)).toEqual(["a", "b"]);
+    expect(fusion.rows[1].kind).toBe("graph-only");
+    expect(fusion.rows.map((row) => row.rank)).toEqual([1, 2]);
     expect(fusion.rows[0].kind === "base" && fusion.rows[0].path?.sceneId).toBe(
       "a",
     );

@@ -443,6 +443,154 @@ fn graph_only_scene(qualified: &QualifiedGraphForRelatedScenes) -> Option<&str> 
     }
 }
 
+fn list_ids(result: &QualifiedGraphForRelatedScenes) -> Vec<&str> {
+    result
+        .graph_only_list
+        .iter()
+        .map(|row| row.path.scene_id.as_str())
+        .collect()
+}
+
+#[test]
+fn graph_list_is_separate_ranked_and_never_judges_a_fourth_candidate() {
+    let world = World::new().unwrap();
+    let mut projection = world.projection();
+    let result = qualified(Call::new(&world, &projection, &[]).run());
+    assert_eq!(graph_only_scene(&result), Some("g1"));
+    assert_eq!(list_ids(&result), ["g2", "g3", "g4"]);
+    assert_eq!(result.graph_only_list[0].title, "Title of g2");
+    assert_eq!(
+        result.graph_only_list[0].path.edges[0].evidence[0].quote,
+        "Alice"
+    );
+    let full = AppendSlot {
+        ir_uses_common_slot: false,
+        raw_count: 8,
+    };
+    let run = |projection: &Nir1GraphProjection| {
+        let budget = ample();
+        let result = qualified(
+            Call::new(&world, projection, &[])
+                .with_slot(full)
+                .with_budget(budget.clone())
+                .run(),
+        );
+        assert_eq!(graph_only_scene(&result), None);
+        assert_eq!(list_ids(&result), ["g1", "g2", "g3"]);
+        budget.vm_steps_used()
+    };
+    let with_four = run(&projection);
+    projection.graph.scenes.truncate(3);
+    assert_eq!(run(&projection), with_four);
+}
+
+// Give only g2 a different relation, so hiding its target cannot stale
+// the paths used by the other three scenes.
+fn separate_g2_path(world: &mut World) -> Nir1GraphProjection {
+    world.execute("INSERT INTO codex_entries (id, project_id, type, name, summary, updated_at)
+                   VALUES ('eve', 'default-project', 'character', 'Eve', 'Eve', '2026-09-12T00:00:00Z');
+                   INSERT INTO codex_relations (id, project_id, from_codex_id, to_codex_id, relation_type,
+                       directionality, version, updated_at)
+                   VALUES ('eve-edge', 'default-project', 'nir1-alice', 'eve', 'knows', 'directed', 1, '2026-09-12T00:00:00Z');");
+    let db = world.db();
+    run_incremental_freshness_cycle(db).unwrap();
+    create_typed_run(db, "eve-run").unwrap();
+    let mut request = request_for_run(db, "eve-run", "eve-proposal");
+    let entity = &mut request.bundle.entities[1];
+    entity.entity_id = "eve".into();
+    entity.label = "Eve".into();
+    entity.source_token = "codex:eve@2026-09-12T00:00:00Z".into();
+    entity.evidence[0].source_ref = "codex:eve".into();
+    entity.evidence[0].quote = "Eve".into();
+    let relation = &mut request.bundle.relations[0];
+    relation.edge_id = "eve-edge".into();
+    relation.to_entity_id = "eve".into();
+    relation.source_token = "v1@2026-09-12T00:00:00Z:relation:eve-edge".into();
+    let created = create_nir1_entity_relation_revision(db, request).unwrap();
+    approve_typed_revision(db, "eve-run", &created).unwrap();
+    write_seal(db, GENERATION, false).unwrap();
+    let mut projection = world.projection();
+    world.execute("UPDATE scene_codex_pins SET entry_id='eve' WHERE scene_id='g2';");
+    let eve = created["revisionId"].as_str().unwrap().to_owned();
+    let revisions = std::mem::replace(&mut world.revisions, vec![eve]);
+    let edge = world.projection().graph.edges.remove(0);
+    world.revisions = revisions;
+    projection.graph.edges = world.projection().graph.edges;
+    projection.graph.edges.push(edge);
+    projection.graph.scenes[1].pin_entry_id = "eve".into();
+    projection.graph.scenes[1].path_edge_indices = vec![2];
+    projection
+}
+
+#[test]
+fn graph_list_drops_only_the_hidden_unrevealed_late_or_deleted_row_at_each_position() {
+    for change in [
+        "UPDATE codex_entries SET context_mode = 'hidden' WHERE id = 'eve';",
+        "INSERT INTO foreshadows (id, project_id, title, secret, abandoned, payoff_confirmed, created_at, updated_at)
+           VALUES ('secret', 'default-project', 'F', 1, 0, 0, 0, 0);
+         INSERT INTO foreshadow_codex_links (foreshadow_id, codex_entry_id) VALUES ('secret', 'eve');",
+        "UPDATE tree_nodes SET sort_order='a3' WHERE id='g2';",
+        "DELETE FROM tree_nodes WHERE id = 'g2';",
+    ] {
+        let mut world = World::new().unwrap();
+        let mut projection = separate_g2_path(&mut world);
+        assert_eq!(list_ids(&qualified(Call::new(&world, &projection, &[]).run())), ["g2", "g3", "g4"]);
+        world.execute(change);
+        // Keep the other paths current even when the project generation changes.
+        write_seal(world.db(), GENERATION, false).unwrap();
+        let current = world.projection();
+        projection.scope_revision = current.scope_revision;
+        for (at, edge) in current.graph.edges.into_iter().enumerate() {
+            projection.graph.edges[at] = edge;
+        }
+        for pos in 1..=3 {
+            projection.graph.scenes.swap(1, pos);
+            let result = qualified(Call::new(&world, &projection, &[]).run());
+            assert_eq!(graph_only_scene(&result), Some("g1"));
+            let expected = if pos == 3 { ["g4", "g3"] } else { ["g3", "g4"] };
+            assert_eq!(list_ids(&result), expected, "{change} at {pos}");
+            projection.graph.scenes.swap(1, pos);
+        }
+    }
+}
+
+#[test]
+fn graph_list_budget_and_deadline_are_shared_with_the_original_row() {
+    let world = World::new().unwrap();
+    let projection = world.projection();
+    let run = |budget: GraphOnlyBudget| {
+        qualified(
+            Call::new(&world, &projection, &[])
+                .with_budget(budget)
+                .run(),
+        )
+    };
+    let budget = ample();
+    assert_eq!(list_ids(&run(budget.clone())), ["g2", "g3", "g4"]);
+    let total = budget.vm_steps_used();
+    let limited = GraphOnlyBudget::new(total - 1, None);
+    let short = run(limited.clone());
+    assert_eq!(limited.vm_steps_used(), total - 1);
+    assert_eq!(graph_only_scene(&short), Some("g1"));
+    assert_eq!(list_ids(&short), ["g2", "g3"]);
+    assert_eq!(list_ids(&run(GraphOnlyBudget::new(total, None))).len(), 3);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let budget = GraphOnlyBudget::standard(Some(deadline));
+    let result = Call::new(&world, &projection, &[])
+        .with_budget(budget.clone())
+        .run_with(transaction_budget(), &mut || {
+            if budget.vm_steps_used() >= total - 1 {
+                TEST_NOW.with(|clock| clock.set(Some(deadline)));
+            }
+            Ok(())
+        })
+        .unwrap();
+    TEST_NOW.with(|clock| clock.set(None));
+    let result = qualified(result);
+    assert_eq!(graph_only_scene(&result), Some("g1"));
+    assert_eq!(list_ids(&result), ["g2", "g3"]);
+}
+
 fn evaluated() -> Vec<String> {
     EVALUATED.with(|log| log.borrow().clone())
 }
@@ -886,14 +1034,11 @@ fn graph_only_failure_changes_neither_the_state_nor_the_attachments() {
 }
 
 #[test]
-fn graph_only_slot_closed_makes_no_database_read_for_candidates() {
+fn graph_only_slot_closed_reads_only_the_separate_list_candidates() {
     let world = World::new().unwrap();
     let projection = world.projection();
-    // The reader reads no declaration, whatever the slot. A closed slot makes
-    // none of the candidates' reads: their body (`tree_nodes.content`), their
-    // pins and their A1 scope rows are read only with the slot open (the query
-    // Scene's own rows are read in both, so the closed counts are compared
-    // with the open ones rather than with zero).
+    // Both cases judge three list rows. Only the open slot may judge a
+    // fourth scene for the original excerpt; neither reads declarations.
     let declaration_reads = Arc::new(AtomicUsize::new(0));
     let content_reads = Arc::new(AtomicUsize::new(0));
     let pin_reads = Arc::new(AtomicUsize::new(0));
@@ -946,23 +1091,24 @@ fn graph_only_slot_closed_makes_no_database_read_for_candidates() {
             .for_each(|counter| counter.store(0, Ordering::SeqCst));
         let budget = ample();
         let result = qualified(
-            Call::new(&world, &projection, &["g1", "g2"])
+            Call::new(&world, &projection, &[])
                 .with_slot(slot)
                 .with_budget(budget.clone())
                 .run(),
         );
         assert_eq!(graph_only_scene(&result), None);
-        assert_eq!(scene_ids(&result.attachments), ["g1", "g2"]);
+        assert_eq!(list_ids(&result), ["g1", "g2", "g3"]);
         closed_reads.push(counters.map(|counter| counter.load(Ordering::SeqCst)));
-        assert_eq!(budget.vm_steps_used(), 0, "and installs no budget");
+        assert!(budget.vm_steps_used() > 0);
     }
     // With the slot open the candidates' body, pins and scope rows are read,
     // each more often than a closed slot reads them.
     counters
         .iter()
         .for_each(|counter| counter.store(0, Ordering::SeqCst));
-    let result = qualified(Call::new(&world, &projection, &["g1", "g2"]).run());
-    assert_eq!(graph_only_scene(&result), Some("g3"));
+    let result = qualified(Call::new(&world, &projection, &[]).run());
+    assert_eq!(graph_only_scene(&result), Some("g1"));
+    assert_eq!(list_ids(&result), ["g2", "g3", "g4"]);
     let open_reads = counters.map(|counter| counter.load(Ordering::SeqCst));
     for closed in &closed_reads {
         for (index, name) in [
@@ -998,7 +1144,9 @@ fn graph_only_slot_closed_makes_no_database_read_for_candidates() {
 #[test]
 fn graph_only_sql_budget_n_and_n_plus_one() {
     let world = World::new().unwrap();
-    let projection = world.projection();
+    // Isolate the original slot's exact cost from the following list.
+    let mut projection = world.projection();
+    projection.graph.scenes.truncate(3);
     let displayed = ["g1", "g2"];
     let used = {
         let budget = ample();
@@ -1341,7 +1489,7 @@ fn the_output_types_print_without_their_contents() {
     let projection = world.projection();
     let result = qualified(Call::new(&world, &projection, &["g1", "g2"]).run());
     let printed = format!("{result:?}");
-    for secret in ["Alice", "Bob", "knows", "Title of g3", "first line"] {
+    for secret in ["Alice", "Bob", "knows", "Title of g3", "g4", "first line"] {
         assert!(!printed.contains(secret), "{secret} in {printed}");
     }
 }
@@ -1451,7 +1599,14 @@ fn the_graph_only_path_text_is_made_even_when_no_displayed_path_read_that_revisi
         .iter()
         .flat_map(|edge| &edge.evidence)
         .all(|evidence| !evidence.quote.contains("WORKER")));
-    assert_eq!(evaluated().len(), 1, "g1 needs the first Revision only");
+    assert_eq!(
+        evaluated().len(),
+        2,
+        "the list also needs the second Revision"
+    );
+    for item in &result.graph_only_list {
+        assert_eq!(item.path.edges, row.path.edges);
+    }
 }
 
 #[test]
@@ -1752,8 +1907,8 @@ fn measure_requalification_time() {
 #[test]
 fn every_reason_there_is_no_graph_only_row_leaves_the_same_value_for_the_response() {
     // N-8 (Mandatory defense 9, DR-CP3A-50). Native's response
-    // (`graph_response::response`) is made from `attachments`, `graph_only`
-    // and `graph_only_row` alone, so equal values give equal bytes. No
+    // keeps the original row and path attachments independent of the new
+    // list. For those fields, equal values give equal bytes. No
     // candidate, candidates refused at steps 3 and 4, a Graph-only budget that
     // runs out and a closed slot all leave the same values.
     let displayed = ["g1", "g2"];

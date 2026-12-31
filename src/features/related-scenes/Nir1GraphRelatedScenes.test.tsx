@@ -155,6 +155,42 @@ describe("Nir1GraphRelatedScenes", () => {
     },
   );
 
+  it("shows a separate title, reason and verified quotes without a body or navigation", () => {
+    const row = {
+      rank: 1,
+      sceneId: "other",
+      sceneTitle: "Other title",
+      reason: "knows · helps",
+      citations: graphOnly().path,
+    };
+    const graph = {
+      ...fetchWith().graph!,
+      graphOnlyList: [row, { ...row, sceneId: "rule", rank: 2 }],
+    };
+    view(
+      fetchWith({
+        graph,
+        ruleScenes: [
+          { sceneId: "rule", sceneTitle: "Rule", synopsis: "Summary" },
+        ],
+      }),
+    );
+    const list = screen.getByRole("region", { name: "関係の別の一覧" });
+    expect(within(list).getAllByText("Other title")).toHaveLength(1);
+    expect(list.textContent).toContain(row.reason);
+    expect(list.textContent).toContain("Seed quote");
+    expect(list.textContent).toContain("Mid quote");
+    expect(list.textContent).not.toMatch(/Graph excerpt|本文の該当箇所/);
+    expect(
+      list.querySelector(
+        "button, a, [tabindex], [data-nir1-navigation-identity]",
+      ),
+    ).toBeNull();
+    expect(screen.getByTestId("nir1-graph-only-open").textContent).toContain(
+      "Graph excerpt text",
+    );
+  });
+
   it("shows the path Evidence apart from the body anchor", () => {
     view();
     const rawRow = screen

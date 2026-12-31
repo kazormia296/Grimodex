@@ -17,11 +17,13 @@
 //!    snapshot read, never from the worker;
 //! 3. hands the common extra slot to CB-4's reader (`evaluate_graph_only_scene`)
 //!    once, with a [`GraphPathRevalidator`] that compares the candidate's path
-//!    with the same A3 results (each Revision is evaluated once per call).
+//!    with the same A3 results (each Revision is evaluated once per call);
+//! 4. checks up to three other Scenes for the display-only list, using the
+//!    same snapshot, evaluator, remaining VM steps and absolute deadline.
 //!
-//! The Graph-only judgement (3) is the only part with a resource budget of its
-//! own ([`GraphOnlyBudget`]: SQLite VM steps and a deadline). Exceeding it adds
-//! no Graph-only Scene and changes nothing else: it is a [`NotAppended`], never
+//! The Graph-only judgements (3 and 4) share one resource budget
+//! ([`GraphOnlyBudget`]: SQLite VM steps and a deadline). Exceeding it adds
+//! no further Scene and changes nothing else: it is a [`NotAppended`], never
 //! a failure of the Graph, so a response can not tell a candidate that does not
 //! exist from one that was too costly to judge (Mandatory defense 8, 9; DR-CB4-23).
 //! Only a real cancellation (the caller's checkpoint failing) is an `Err`.
@@ -83,11 +85,8 @@ pub const ATTACHMENT_TEXT_MAX_BYTES: usize = 256 * 1024;
 const PIN_RECHECK_MAX_ROWS: usize = 2 * MAX_GRAPH_SCENES;
 const PIN_RECHECK_MAX_BYTES: usize = 64 * 1024;
 
-/// The default VM-step budget of the Graph-only judgement: the same count the
-/// Graph query itself is held to (`QUERY_SQL_STEPS`, for the whole A2/A3 of up
-/// to 512 edges), so the judgement of one candidate, which evaluates at most
-/// the two Revisions of its path, is never allowed more than the query that
-/// built the Graph. DR-CP3A-4 records the measurements.
+/// The original row and the entire list together are allowed no more VM
+/// steps than the Graph query itself (`QUERY_SQL_STEPS`).
 pub const GRAPH_ONLY_VM_STEPS: u64 = super::QUERY_SQL_STEPS;
 
 /// The budget of the Graph-only judgement of one response (step 3 and the
@@ -127,9 +126,8 @@ impl GraphOnlyBudget {
         self.used.load(Ordering::Relaxed)
     }
 
-    fn expired(&self) -> bool {
-        self.used.load(Ordering::Relaxed) > self.max_vm_steps
-            || self.deadline.is_some_and(|deadline| now() >= deadline)
+    fn deadline_reached(&self) -> bool {
+        self.deadline.is_some_and(|deadline| now() >= deadline)
     }
 }
 
@@ -332,6 +330,12 @@ pub struct GraphOnlyRow {
     pub click_path: GraphClickPath,
 }
 
+/// Only display fields survive a list judgement, never a body or click binding.
+pub struct GraphListRow {
+    pub title: String,
+    pub path: GraphPathAttachment,
+}
+
 macro_rules! hide_contents {
     ($($type:ident),+) => {$(
         impl fmt::Debug for $type {
@@ -348,7 +352,8 @@ hide_contents!(
     GraphPathEdge,
     GraphPathAttachment,
     GraphClickPath,
-    GraphOnlyRow
+    GraphOnlyRow,
+    GraphListRow
 );
 
 /// What survived: the path additions of the displayed Scenes (tuple order),
@@ -361,6 +366,7 @@ pub struct QualifiedGraphForRelatedScenes {
     /// `graph_only` is `Eligible`. A row whose path text can not be made is
     /// not appended (`NotAppended`), like any other Graph-only failure.
     pub graph_only_row: Option<GraphOnlyRow>,
+    pub graph_only_list: Vec<GraphListRow>,
 }
 
 #[derive(Debug)]
@@ -973,15 +979,14 @@ pub fn requalify_graph_for_related_scenes(
         Err(reason) => return dropped(reason),
     };
 
-    // Steps 3 and 4: the common extra slot, judged once, under its own budget.
-    let (graph_only, graph_only_row) = graph_only(conn, input, &evaluator, check)?;
-    Ok(GraphRequalification::Qualified(Box::new(
-        QualifiedGraphForRelatedScenes {
-            attachments,
-            graph_only,
-            graph_only_row,
-        },
-    )))
+    let mut result = QualifiedGraphForRelatedScenes {
+        attachments,
+        graph_only: GraphOnlySceneDisclosure::NotAppended(NotAppended),
+        graph_only_row: None,
+        graph_only_list: Vec::new(),
+    };
+    judge_graph_only(conn, input, &evaluator, check, &mut result)?;
+    Ok(GraphRequalification::Qualified(Box::new(result)))
 }
 
 /// A displayed Scene with its association and the edges of its path.
@@ -1105,39 +1110,12 @@ fn attach_paths(
     Ok(Ok(attachments))
 }
 
-/// The Graph-only judgement, and for an `Eligible` Scene its row (path text and
-/// click means). A row that can not be made (its path text is inconsistent or
-/// over the text limit) is a Graph-only failure like any other: the Scene is
-/// not appended and nothing else changes.
-fn graph_only<'a>(
-    conn: &mut Connection,
-    input: &GraphRequalificationInput<'a>,
-    evaluator: &RefCell<Evaluator<'a>>,
-    check: &mut dyn FnMut() -> Result<()>,
-) -> Result<(GraphOnlySceneDisclosure, Option<GraphOnlyRow>)> {
-    let disclosure = judge_graph_only(conn, input, evaluator, check)?;
-    let GraphOnlySceneDisclosure::Eligible(scene) = &disclosure else {
-        return Ok((disclosure, None));
-    };
-    match graph_only_row(input, evaluator, scene.scene_id()) {
-        Some(row) => Ok((disclosure, Some(row))),
-        None => Ok((GraphOnlySceneDisclosure::NotAppended(NotAppended), None)),
-    }
-}
-
-/// The path text and click means of the Scene the judgement adopted. Its path
-/// was revalidated by the judgement, so its Revisions are in the cache.
-fn graph_only_row<'a>(
-    input: &GraphRequalificationInput<'a>,
-    evaluator: &RefCell<Evaluator<'a>>,
-    scene_id: &str,
-) -> Option<GraphOnlyRow> {
-    let projection = input.projection;
-    let association = projection
-        .graph
-        .scenes
-        .iter()
-        .find(|association| association.scene_id == scene_id)?;
+/// Use only the revalidated Revision text, never labels or quotes from the worker.
+fn graph_only_path(
+    projection: &Nir1GraphProjection,
+    evaluator: &RefCell<Evaluator<'_>>,
+    association: &Nir1GraphSceneAssociation,
+) -> Option<GraphPathAttachment> {
     let edges = path_edges(projection, association)?;
     let mut text = Vec::with_capacity(edges.len());
     for edge in &edges {
@@ -1148,15 +1126,100 @@ fn graph_only_row<'a>(
                 .relation_text(&current, edge.relation_edge_id)?,
         );
     }
-    Some(GraphOnlyRow {
-        path: GraphPathAttachment {
-            scene_id: association.scene_id.clone(),
-            hop: association.path_hop,
-            pin_entity_id: association.pin_entry_id.clone(),
-            edges: text,
-        },
-        click_path: GraphClickPath::from_association(projection, association)?,
+    Some(GraphPathAttachment {
+        scene_id: association.scene_id.clone(),
+        hop: association.path_hop,
+        pin_entity_id: association.pin_entry_id.clone(),
+        edges: text,
     })
+}
+
+fn fill_graph_only<'a>(
+    conn: &Connection,
+    input: &GraphRequalificationInput<'a>,
+    evaluator: &RefCell<Evaluator<'a>>,
+    check: &mut dyn FnMut() -> Result<()>,
+    result: &mut QualifiedGraphForRelatedScenes,
+) -> Result<()> {
+    let projection = input.projection;
+    let scan_input = GraphOnlyScanInput {
+        workspace: input.workspace,
+        query: input.query,
+        slot: input.slot,
+        existing_scene_ids: input.displayed_scene_ids,
+        candidates: &projection.graph.scenes,
+    };
+    let mut revalidator = PathRevalidator {
+        evaluator,
+        projection,
+        query_scene_id: input.query_scene_id,
+    };
+
+    // The original row always has first use of the budget and the only click.
+    let disclosure = evaluate_graph_only_scene(conn, &scan_input, &mut revalidator, check)?;
+    if let GraphOnlySceneDisclosure::Eligible(scene) = &disclosure {
+        let row = scan_input
+            .candidates
+            .iter()
+            .find(|a| a.scene_id == scene.scene_id())
+            .and_then(|a| {
+                Some(GraphOnlyRow {
+                    path: graph_only_path(projection, evaluator, a)?,
+                    click_path: GraphClickPath::from_association(projection, a)?,
+                })
+            });
+        if let Some(row) = row {
+            check()?;
+            result.graph_only = disclosure;
+            result.graph_only_row = Some(row);
+        }
+    }
+
+    let mut seen = HashSet::new();
+    if let Some(row) = &result.graph_only_row {
+        seen.insert(row.path.scene_id.as_str());
+    }
+    for association in scan_input
+        .candidates
+        .iter()
+        .take(MAX_GRAPH_SCENES)
+        .filter(|a| !input.displayed_scene_ids.contains(&a.scene_id) && seen.insert(&a.scene_id))
+        .take(3)
+    {
+        // This slot belongs to the separate list, independent of R+IR. Reuse
+        // the entire disclosure rule on this association alone on both sides.
+        let single = GraphOnlyScanInput {
+            slot: AppendSlot {
+                ir_uses_common_slot: false,
+                raw_count: 0,
+            },
+            candidates: std::slice::from_ref(association),
+            ..scan_input
+        };
+        let GraphOnlySceneDisclosure::Eligible(scene) =
+            evaluate_graph_only_scene(conn, &single, &mut revalidator, check)?
+        else {
+            continue;
+        };
+        let Some(path) = graph_only_path(projection, evaluator, association) else {
+            continue;
+        };
+        let row = GraphListRow {
+            title: scene.title().to_owned(),
+            path,
+        };
+        drop(scene);
+        let GraphOnlySceneDisclosure::Eligible(verified) =
+            evaluate_graph_only_scene(conn, &single, &mut revalidator, check)?
+        else {
+            continue;
+        };
+        check()?;
+        if verified.scene_id() == row.path.scene_id && verified.title() == row.title {
+            result.graph_only_list.push(row);
+        }
+    }
+    Ok(())
 }
 
 fn judge_graph_only<'a>(
@@ -1164,27 +1227,9 @@ fn judge_graph_only<'a>(
     input: &GraphRequalificationInput<'a>,
     evaluator: &RefCell<Evaluator<'a>>,
     check: &mut dyn FnMut() -> Result<()>,
-) -> Result<GraphOnlySceneDisclosure> {
+    output: &mut QualifiedGraphForRelatedScenes,
+) -> Result<()> {
     let budget = input.graph_only_budget;
-    let scan_input = GraphOnlyScanInput {
-        workspace: input.workspace,
-        query: input.query,
-        slot: input.slot,
-        existing_scene_ids: input.displayed_scene_ids,
-        candidates: &input.projection.graph.scenes,
-    };
-    let mut revalidator = PathRevalidator {
-        evaluator,
-        projection: input.projection,
-        query_scene_id: input.query_scene_id,
-    };
-
-    // The reader only reads when the slot is open; a closed slot installs
-    // nothing and reads nothing.
-    if !input.slot.is_open() {
-        return evaluate_graph_only_scene(conn, &scan_input, &mut revalidator, check);
-    }
-
     // The judgement's SQL budget is a progress owner nested in the
     // participant's: it stops SQLite when the budget is exceeded and says
     // nothing else, so the participant's own stop (a real cancel) stays
@@ -1196,28 +1241,33 @@ fn judge_graph_only<'a>(
         let max_vm_steps = budget.max_vm_steps;
         let deadline = budget.deadline;
         nir1_capacity::push_progress_owner(conn, 1, move || {
-            let steps = used.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-            // The clock is read every 1024 steps; the checkpoints below read it
-            // at every statement boundary.
-            let late = steps & 1023 == 0 && deadline.is_some_and(|deadline| now() >= deadline);
-            if steps > max_vm_steps || late {
+            // Admit exactly N steps; do not charge the refused N+1st step.
+            let charged = used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |steps| {
+                (steps < max_vm_steps).then(|| steps + 1)
+            });
+            // The clock is read every 1024 steps and at each checkpoint.
+            let stop = match charged {
+                Ok(previous) => {
+                    (previous + 1) & 1023 == 0 && deadline.is_some_and(|deadline| now() >= deadline)
+                }
+                Err(_) => true,
+            };
+            if stop {
                 exceeded.store(true, Ordering::Release);
-                true
-            } else {
-                false
             }
+            stop
         })?
     };
     let result = {
         let mut guarded = || -> Result<()> {
             check()?;
-            if exceeded.load(Ordering::Acquire) || budget.expired() {
+            if exceeded.load(Ordering::Acquire) || budget.deadline_reached() {
                 exceeded.store(true, Ordering::Release);
                 return Err(anyhow::Error::new(GraphOnlyBudgetExceeded));
             }
             Ok(())
         };
-        evaluate_graph_only_scene(conn, &scan_input, &mut revalidator, &mut guarded)
+        fill_graph_only(conn, input, evaluator, &mut guarded, output)
     };
     if restore.restore(conn).is_err() {
         // The connection's progress owner could not be put back: nothing more
@@ -1229,11 +1279,8 @@ fn judge_graph_only<'a>(
 
     let over_budget = exceeded.load(Ordering::Acquire);
     match result {
-        Ok(_) if over_budget => {
-            check()?;
-            Ok(GraphOnlySceneDisclosure::NotAppended(NotAppended))
-        }
-        Ok(disclosure) => Ok(disclosure),
+        Ok(()) if over_budget => check(),
+        Ok(()) => Ok(()),
         Err(error) => {
             let by_budget = error
                 .chain()
@@ -1241,8 +1288,7 @@ fn judge_graph_only<'a>(
                 || (over_budget && (is_sqlite_interrupt(&error) || is_polled_stop(&error)));
             if by_budget {
                 // A real cancel or timeout is the checkpoint's `Err`.
-                check()?;
-                Ok(GraphOnlySceneDisclosure::NotAppended(NotAppended))
+                check()
             } else {
                 Err(error)
             }
