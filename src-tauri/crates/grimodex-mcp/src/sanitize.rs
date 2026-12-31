@@ -93,7 +93,8 @@ pub fn markdown_to_prosemirror(md: &str) -> String {
     let mut text = String::new();
     // 段落内の LF / CRLF は原文どおり残し、末尾も空行と同じように確定する。
     for line in md.split_inclusive('\n').chain([""]) {
-        if !line.trim().is_empty() {
+        // 全角空白だけの行も本文として残す。
+        if !line.trim_ascii().is_empty() {
             text.push_str(line);
         } else if !text.is_empty() {
             let para = text.trim_end_matches(['\r', '\n']);
@@ -189,6 +190,14 @@ mod tests {
         assert_eq!(doc["content"].as_array().unwrap().len(), 2);
         assert_eq!(doc["content"][0]["content"][0]["text"], "　甲  ");
         assert_eq!(doc["content"][1]["content"][0]["text"], "　乙\r\n続き");
+    }
+
+    #[test]
+    fn markdown_keeps_fullwidth_space_lines_but_splits_on_spaces_and_tabs() {
+        let pm = markdown_to_prosemirror("甲\n　　\n乙\n \t\n丙");
+        let doc: serde_json::Value = serde_json::from_str(&pm).unwrap();
+        assert_eq!(doc["content"][0]["content"][0]["text"], "甲\n　　\n乙");
+        assert_eq!(doc["content"][1]["content"][0]["text"], "丙");
     }
 
     #[test]

@@ -1016,6 +1016,7 @@ MCP サーバーはこれを Markdown に変換して返す。
 
 | ProseMirror Node | Markdown 出力 |
 |-----------------|---------------|
+| `doc` のブロック間 | Codex エントリの `content` とスニペットの `doc` のみ空行で区切る。`notes`・シーン本文・執筆コンテキストは改行 1 つで区切る |
 | `paragraph` | テキスト + 改行 |
 | `heading` | `#` ~ `######` |
 | `bulletList` / `listItem` | `- ` |

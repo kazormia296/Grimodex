@@ -57,4 +57,51 @@ fn codex_read_modify_write_preserves_paragraphs() {
     let body = read[0]["content"].as_str().unwrap();
     c.ok("update_codex_entry",json!({"entry_id":e["id"],"request_id":"change","base_version":read[0]["version"],"content":body.replace("Beta","Gamma")}));
     assert_eq!(paragraphs(), 2, "MCP read {body:?}");
+    let saved = c.ok("get_codex_entry", json!({"entry_id":e["id"]}));
+    assert_eq!(saved[0]["content"], "Alpha\n\nGamma");
+}
+
+#[test]
+fn codex_edit_preserves_untouched_blocks_in_order() {
+    let w = Work::new();
+    let doc = json!({"type":"doc", "content":[
+        {"type":"heading", "attrs":{"level":2}, "content":[{"type":"text", "text":"Title"}]},
+        {"type":"paragraph", "content":[{"type":"text", "text":"Alpha"}]},
+        {"type":"paragraph"},
+        {"type":"paragraph", "content":[{"type":"text", "text":"Beta"}]},
+        {"type":"paragraph", "content":[{"type":"ruby", "attrs":{"base":"漢字", "annotation":"かんじ"}}]},
+        {"type":"paragraph", "content":[{"type":"text", "text":"Gamma"}]}
+    ]});
+    // Markdown 経由では作れないノードを含む本文を、MCP で更新できる設定として用意する。
+    grimodex_db::agent_writes::agent_codex_create_impl(
+        &grimodex_db::Database::new(&w.0.join("grimodex.db")).unwrap(),
+        serde_json::from_value(json!({
+            "requestId":"new", "entryId":"mixed", "projectId":"p1", "sessionId":"test", "surface":"mcp",
+            "typeSlug":"character", "name":"Test", "content":doc.to_string(), "authorshipSpans":[]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut c = w.start();
+    let read = c.ok("get_codex_entry", json!({"entry_id":"mixed"}));
+    let body = read[0]["content"].as_str().unwrap();
+    c.ok(
+        "update_codex_entry",
+        json!({
+            "entry_id":"mixed", "request_id":"change", "base_version":read[0]["version"],
+            "content":body.replace("Beta", "Edited")
+        }),
+    );
+    let saved = c.ok("get_codex_entry", json!({"entry_id":"mixed"}));
+    let blocks: Vec<_> = saved[0]["content"]
+        .as_str()
+        .unwrap()
+        .split("\n\n")
+        .filter(|block| !block.is_empty())
+        .collect();
+    assert_eq!(
+        blocks,
+        ["## Title", "Alpha", "Edited", "{漢字|かんじ}", "Gamma"]
+    );
 }
