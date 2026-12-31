@@ -221,7 +221,7 @@ describe("PlotMarkerInspector", () => {
     expect(getByText("スレッドかマーカーを選択してください")).toBeTruthy();
   });
 
-  it("レーン見出し選択（マーカー無し）でスレッドの改名・削除ができる", async () => {
+  it("レーン見出し選択（マーカー無し）でスレッドの改名・削除ができる", () => {
     const renameThread = vi.fn();
     const deleteThread = vi.fn();
     usePlotThreadStore.setState({ renameThread, deleteThread });
@@ -242,10 +242,7 @@ describe("PlotMarkerInspector", () => {
     expect(deleteThread).not.toHaveBeenCalled();
     fireEvent.click(getByText("削除する"));
     expect(deleteThread).toHaveBeenCalledWith("t1");
-    // 選択は削除が済んでから外す（非同期）。
-    await waitFor(() =>
-      expect(useTimelineStore.getState().selectedPlotThreadId).toBeNull(),
-    );
+    expect(useTimelineStore.getState().selectedPlotThreadId).toBeNull();
   });
 
   it("削除を待つ間は選択を外したままで、もう一度押しても 2 回消さない", () => {
@@ -263,6 +260,25 @@ describe("PlotMarkerInspector", () => {
     expect(useTimelineStore.getState().selectedPlotThreadId).toBeNull();
     expect(queryByText("スレッドを削除")).toBeNull();
     expect(deleteThread).toHaveBeenCalledTimes(1);
+  });
+
+  it("場面も選ばれている時に削除が失敗したら、場面とスレッドの選択を戻す", async () => {
+    vi.mocked(toast.error).mockClear();
+    const deleteThread = vi.fn().mockRejectedValue(new Error("refused"));
+    usePlotThreadStore.setState({ renameThread: vi.fn(), deleteThread });
+    useTimelineStore.setState({
+      selectedNodeIds: ["scene-x"],
+      selectedPlotLinkId: null,
+      selectedPlotThreadId: "t1",
+    });
+    const { getByText } = render(
+      <PlotMarkerInspector width={224} onClose={vi.fn()} />,
+    );
+    fireEvent.click(getByText("スレッドを削除"));
+    fireEvent.click(getByText("削除する"));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+    expect(useTimelineStore.getState().selectedNodeIds).toEqual(["scene-x"]);
+    expect(useTimelineStore.getState().selectedPlotThreadId).toBe("t1");
   });
 
   it("スレッド削除が失敗したら、知らせを 1 回出し、選択を残す", async () => {

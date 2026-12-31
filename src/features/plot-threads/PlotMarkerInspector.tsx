@@ -191,9 +191,6 @@ export function PlotMarkerInspector({
   const setSelectedPlotLinkId = useTimelineStore(
     (s) => s.setSelectedPlotLinkId,
   );
-  const setSelectedPlotThreadId = useTimelineStore(
-    (s) => s.setSelectedPlotThreadId,
-  );
   const links = usePlotThreadStore((s) => s.links);
   const threads = usePlotThreadStore((s) => s.threads);
   const branches = usePlotThreadStore((s) => s.branches);
@@ -251,9 +248,10 @@ export function PlotMarkerInspector({
   const removeSelectedThread = () => {
     if (!thread) return;
     // 先に選択を外す（削除を待つ間にもう一度押せないようにする）。失敗した時だけ戻す。
-    const kept = useTimelineStore.getState().snapshotSelection();
-    setSelectedPlotThreadId(null);
-    setSelectedPlotLinkId(null);
+    // 場面の選択も含めて外す（他の削除の経路と同じ）。失敗した時だけ戻す。
+    const timeline = useTimelineStore.getState();
+    const kept = timeline.snapshotSelection();
+    timeline.clearSelection();
     afterThreadDelete(deleteThread(thread.id), () =>
       useTimelineStore.getState().restoreSelectionIfCleared(kept),
     );

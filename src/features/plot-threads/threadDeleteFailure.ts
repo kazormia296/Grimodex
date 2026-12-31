@@ -24,7 +24,10 @@ export function afterThreadDelete(
   onFailed?: () => void,
 ): void {
   void Promise.resolve(pending).then(undefined, (error: unknown) => {
-    onFailed?.();
-    reportThreadDeleteFailure(error);
+    try {
+      onFailed?.();
+    } finally {
+      reportThreadDeleteFailure(error);
+    }
   });
 }
