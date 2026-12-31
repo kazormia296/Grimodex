@@ -167,10 +167,7 @@ import {
 import type { MastraMemoryRunLookup } from "./agentRunRecorder.js";
 import type { ProductAgentRunRecording } from "./agentRunRecordingFactory.js";
 import { resolveAgentRunBinding } from "./agentRunStartBinding.js";
-import {
-  AGENT_APPROVAL_PROTECTED_TOOLS,
-  MASTRA_APPROVAL_TOOLS,
-} from "./agentApprovalProtectedTools.js";
+import { MASTRA_APPROVAL_TOOLS } from "./agentApprovalProtectedTools.js";
 import {
   createMastraApproval,
   mastraApprovalText,
@@ -1449,6 +1446,7 @@ export function createMastraTurnOwner(
     userMessageId: string,
     settings: unknown,
     route: AgentRoute,
+    mastraMemoryEnabled = false,
   ) {
     const binding = resolveAgentRunBinding(settings, route);
     if (!lifecycle || turn.recordingRefused || !binding || binding.reason) {
@@ -1496,6 +1494,7 @@ export function createMastraTurnOwner(
         userMessageId,
         route: "mastra",
         mastraMemoryTurn: true,
+        mastraMemoryEnabled,
       });
     } catch {
       // Never forward Native error text or treat an unknown failure as a write failure.
@@ -1611,8 +1610,7 @@ export function createMastraTurnOwner(
             chatMessageId: turn.chatMessageId,
             model: args.model ?? turn.recordingStarted.modelId,
             toolUses: response.blocks.flatMap((block) =>
-              block.type === "tool_use" &&
-              AGENT_APPROVAL_PROTECTED_TOOLS.has(block.name)
+              block.type === "tool_use"
                 ? [{ id: block.id, name: block.name, input: block.input }]
                 : [],
             ),
@@ -3635,6 +3633,10 @@ export function createMastraTurnOwner(
               turn.projectId,
             );
             assertActionLive(turn);
+            const memoryEnabled =
+              settings.workingMemory ||
+              settings.observationalMemory ||
+              settings.semanticRecall;
             const summary = settings.observationalMemory
               ? await admittedMemorySummary(
                   turn,
@@ -3655,6 +3657,7 @@ export function createMastraTurnOwner(
                 request.userMessageId,
                 credentials.settings,
                 runtimeInput.route,
+                memoryEnabled,
               );
               assertScope();
             }
@@ -3693,7 +3696,7 @@ export function createMastraTurnOwner(
                     ? undefined
                     : { runId, turnId: turn.turnId };
                 },
-                ...(memoryRunId && !options.runRecording
+                ...(memoryEnabled && memoryRunId && !options.runRecording
                   ? {
                       durableRun: {
                         runId: memoryRunId,

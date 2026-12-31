@@ -177,8 +177,9 @@ export async function fixIssue(issue: UnifiedIssue): Promise<boolean> {
     return result.applied;
   }
   if (issue.source.kind === "lint") {
-    applyLintFix(editor, issue.source.sceneId, issue.source.diag);
-    return true;
+    const { sceneId, diag } = issue.source;
+    if (sceneId !== useTreeStore.getState().activeSceneId) return false;
+    return applyLintFix(editor, sceneId, diag);
   }
   return false;
 }
