@@ -558,6 +558,7 @@ describe("provider の会計（usage）と stopReason", () => {
     ["model_context_window_exceeded", "length"],
     ["refusal", "content-filter"],
     ["pause_turn", "other"],
+    ["missing_terminal", "other"],
     ["something_new", "other"],
   ])(
     "stopReason %s → finishReason %s（raw は wire の値のまま）",
