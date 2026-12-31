@@ -2,7 +2,10 @@ import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { CheckCircle2, Loader2, Sparkles } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { useLintProjectStore } from "@/features/lint/lintProjectStore";
+import {
+  completedProjectScan,
+  useLintProjectStore,
+} from "@/features/lint/lintProjectStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useKouetsuStore } from "../kouetsuStore";
 import { useResolvedKouetsuScope } from "../useResolvedKouetsuScope";
@@ -88,7 +91,9 @@ function Tile({
   const catFilter = useKouetsuStore((s) => s.catFilter);
   const setCatFilter = useKouetsuStore((s) => s.setCatFilter);
   const running = useIsCatRunning(cat);
-  const projectScanDone = useLintProjectStore((s) => s.phase === "done");
+  const projectScanDone = useLintProjectStore(
+    (s) => completedProjectScan(s) !== null,
+  );
   const CatIcon = CAT_ICON[cat];
 
   const n = issues.length;
