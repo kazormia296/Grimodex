@@ -26,21 +26,39 @@ export interface MarkdownFileEntry {
   content: string;
 }
 
+/** Keep source line indices so only structural headings are removed. */
+function* markdownHeadings(lines: string[]) {
+  let fence = "";
+  for (const [index, line] of lines.entries()) {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (marker) {
+      const run = marker[1]!;
+      const rest = line.slice(marker[0].length);
+      if (fence) {
+        if (run.startsWith(fence) && /^[ \t]*$/.test(rest)) fence = "";
+      } else if (run[0] === "~" || !rest.includes("`")) {
+        fence = run;
+      }
+      continue;
+    }
+    if (fence) continue;
+
+    const match = /^(#{1,6})\s+(.+?)\s*$/.exec(line);
+    if (match) {
+      const heading = { level: match[1]!.length, title: match[2]!.trim() };
+      yield [index, heading] as const;
+    }
+  }
+}
+
 /** Parse a single structured markdown file into chapters/scenes. */
 export function parseMarkdownSingle(text: string): MarkdownParseResult {
-  const normalized = text.replace(/\r\n/g, "\n");
-  const lines = normalized.split("\n");
-
-  const headingLevels: number[] = [];
-  for (const line of lines) {
-    const m = /^(#{1,6})\s+(.+?)\s*$/.exec(line);
-    if (m) headingLevels.push(m[1]!.length);
-  }
-
-  const uniqueLevels = [...new Set(headingLevels)].sort((a, b) => a - b);
-  void uniqueLevels;
-  const minLevel = headingLevels.length > 0 ? Math.min(...headingLevels) : 1;
-  const maxLevel = headingLevels.length > 0 ? Math.max(...headingLevels) : 1;
+  const lines = text.split(/\r?\n/);
+  const headings = new Map(markdownHeadings(lines));
+  const levels = new Set<number>();
+  for (const { level } of headings.values()) levels.add(level);
+  const minLevel = levels.size ? Math.min(...levels) : 1;
+  const maxLevel = levels.size ? Math.max(...levels) : 1;
 
   const twoLevelOnly = maxLevel - minLevel <= 1;
   const chapterLevel = twoLevelOnly ? minLevel : minLevel + 1;
@@ -84,11 +102,10 @@ export function parseMarkdownSingle(text: string): MarkdownParseResult {
     return true;
   }
 
-  for (const line of lines) {
-    const headingMatch = /^(#{1,6})\s+(.+?)\s*$/.exec(line);
-    if (headingMatch) {
-      const level = headingMatch[1]!.length;
-      const title = headingMatch[2]!.trim();
+  for (const [index, line] of lines.entries()) {
+    const heading = headings.get(index);
+    if (heading) {
+      const { level, title } = heading;
 
       if (level === minLevel && skipTitle && !titleSkipped) {
         projectTitle = title;
@@ -216,30 +233,8 @@ export function parseMarkdownMulti(
     a.relPath.localeCompare(b.relPath, undefined, { numeric: true }),
   );
 
-  const projectTitle =
-    extractProjectTitle(sorted) ??
-    (sorted[0]
-      ? titleFromFilename(basename(sorted[0].relPath))
-      : "Imported Project");
+  let projectTitle: string | undefined;
 
-  const tree = buildTreeFromFiles(sorted);
-
-  return {
-    projectTitle,
-    chapters: [],
-    tree,
-  };
-}
-
-function extractProjectTitle(files: MarkdownFileEntry[]): string | null {
-  for (const file of files) {
-    const m = /^#\s+(.+?)\s*$/m.exec(file.content.replace(/\r\n/g, "\n"));
-    if (m) return m[1]!.trim();
-  }
-  return null;
-}
-
-function buildTreeFromFiles(files: MarkdownFileEntry[]): ImportedNode[] {
   interface FolderBuilder {
     kind: "folder";
     id: string;
@@ -256,7 +251,7 @@ function buildTreeFromFiles(files: MarkdownFileEntry[]): ImportedNode[] {
     pathKey: "",
   };
 
-  for (const file of files) {
+  for (const file of sorted) {
     const normalized = file.relPath.replace(/\\/g, "/");
     const parts = normalized.split("/");
     const filename = parts.pop()!;
@@ -282,22 +277,37 @@ function buildTreeFromFiles(files: MarkdownFileEntry[]): ImportedNode[] {
       current = child as FolderBuilder;
     }
 
-    const sceneTitle = extractSceneTitle(file.content, filename);
-    const bodyMarkdown = extractSceneBody(file.content);
+    const lines = file.content.split(/\r?\n/);
+    let sceneTitle = titleFromFilename(filename);
+    for (const [index, { level, title }] of markdownHeadings(lines)) {
+      if (level !== 1) continue;
+      projectTitle ??= title;
+      sceneTitle = title;
+      lines.splice(index, 1);
+      break;
+    }
 
     const scene: ImportedNode = {
       kind: "scene",
       id: crypto.randomUUID(),
       title: sceneTitle,
       body: "",
-      bodyMarkdown,
+      bodyMarkdown: lines.join("\n").trim(),
     };
 
     const sceneKey = `__scene__:${filename}`;
     current.children.set(sceneKey, scene);
   }
 
-  return flattenFolderBuilder(root);
+  return {
+    projectTitle:
+      projectTitle ??
+      (sorted[0]
+        ? titleFromFilename(basename(sorted[0].relPath))
+        : "Imported Project"),
+    chapters: [],
+    tree: flattenFolderBuilder(root),
+  };
 }
 
 function flattenFolderBuilder(builder: {
@@ -347,30 +357,6 @@ function flattenFolderBuilder(builder: {
   }
 
   return nodes;
-}
-
-function extractSceneTitle(content: string, filename: string): string {
-  const normalized = content.replace(/\r\n/g, "\n");
-  const m = /^#\s+(.+?)\s*$/m.exec(normalized);
-  if (m) return m[1]!.trim();
-  return titleFromFilename(filename);
-}
-
-function extractSceneBody(content: string): string {
-  const normalized = content.replace(/\r\n/g, "\n");
-  const lines = normalized.split("\n");
-  const bodyLines: string[] = [];
-  let skippedFirstHeading = false;
-
-  for (const line of lines) {
-    if (!skippedFirstHeading && /^#\s+/.test(line)) {
-      skippedFirstHeading = true;
-      continue;
-    }
-    bodyLines.push(line);
-  }
-
-  return bodyLines.join("\n").trim();
 }
 
 /** Count scenes in an ImportedNode tree. */

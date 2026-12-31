@@ -73,6 +73,31 @@ Content here.
     expect(result.chapters[0]?.scenes[0]?.bodyMarkdown).toBe("Content here.");
   });
 
+  it("単一 Markdown: 正規の章・場面見出しがあってもコード内の # 行で分割しない", () => {
+    const body = "Intro\n\n```\n# KEEP-COMMENT\ncode\n```";
+    const parsed = parseMarkdownSingle(`# Chapter\n## First\n${body}`);
+    expect(parsed.chapters).toMatchObject([
+      { title: "Chapter", scenes: [{ title: "First", bodyMarkdown: body }] },
+    ]);
+  });
+
+  it("フェンス内の見出しは階層の推定から除き、閉じた後の場面で分割する", () => {
+    const body =
+      "Intro\n\n  ~~~~md\n### Example\n~~~\n```\n~~~~ text\n## Code\n~~~~~";
+    const parsed = parseMarkdownSingle(
+      `# Chapter\n## First\n${body}\n## Second\nEnd`,
+    );
+    expect(parsed.chapters).toMatchObject([
+      {
+        title: "Chapter",
+        scenes: [
+          { title: "First", bodyMarkdown: body },
+          { title: "Second", bodyMarkdown: "End" },
+        ],
+      },
+    ]);
+  });
+
   it("rescues H2-direct content as a synthetic scene named after the chapter", () => {
     // H1+H2+H3 mixed → chapterLevel=2, sceneLevel=3, skipTitle=true.
     // Content under ## that appears before any ### used to be silently dropped.
@@ -148,6 +173,22 @@ describe("parseMarkdownMulti", () => {
     if (act1?.kind === "folder") {
       expect(act1.children).toHaveLength(2);
     }
+  });
+
+  it("ファイルごとにフェンス外の最初の H1 だけを題名として取り除く", () => {
+    const code = "~~~sh\n# Comment\n~~~";
+    const result = parseMarkdownMulti([
+      { relPath: "01-First.md", content: "```sh\n# Unclosed" },
+      {
+        relPath: "02-Second.md",
+        content: `${code}\n# Title\nBody\n# Later`.replaceAll("\n", "\r\n"),
+      },
+    ]);
+    expect(result.projectTitle).toBe("Title");
+    expect(result.tree).toMatchObject([
+      { title: "First", bodyMarkdown: "```sh\n# Unclosed" },
+      { title: "Title", bodyMarkdown: `${code}\nBody\n# Later` },
+    ]);
   });
 
   it("parses markdown zip", () => {
