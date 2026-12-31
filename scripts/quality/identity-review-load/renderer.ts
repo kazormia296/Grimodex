@@ -76,6 +76,7 @@ import {
 } from "@/features/settings/settingsStore";
 import type { CodexCandidate } from "@/features/codex/candidateExtractor";
 import { parseAliases } from "@/features/codex/codexMatcher";
+import { detailAliases } from "@/features/codex/components/detailAliases";
 import { ensurePromptsForLanguage, getPromptCatalog } from "@/prompts/index";
 import { isAiFeatureBlockedByPolicy } from "@/features/ai-policy/policyGuard";
 import { isWriteRestrictedByLicense } from "@/features/license/gate";
@@ -1564,6 +1565,11 @@ async function bApply(input: {
         counts.missing++;
         continue;
       }
+      const { values } = detailAliases(target.aliases);
+      if (values === null) {
+        counts.missing++;
+        continue;
+      }
       const aliases = parseAliases(target.aliases);
       const key = productCandidateKey(surface);
       const dup =
@@ -1571,7 +1577,7 @@ async function bApply(input: {
         aliases.some((x) => productCandidateKey(x) === key);
       if (!dup) {
         await updateCodexEntry(a.projectId, target.id, {
-          aliases: JSON.stringify([...aliases, surface]),
+          aliases: JSON.stringify([...values, surface]),
         });
       }
       entries = await listCodexEntries(a.projectId);

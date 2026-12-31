@@ -161,11 +161,11 @@ export function CodexCandidatesReport() {
         // 重複の比較は、文字列の別名だけで行う。
         const { values } = detailAliases(fresh.aliases);
         if (values === null) throw new Error("alias column is unreadable");
-        const stringAliases = parseAliases(fresh.aliases);
+        const aliases = parseAliases(fresh.aliases);
         const key = candidateKey(c.surface);
         const dup =
           candidateKey(fresh.name ?? "") === key ||
-          stringAliases.some((a) => candidateKey(a) === key);
+          aliases.some((a) => candidateKey(a) === key);
         if (!dup) {
           const outcome = await trackPendingEditorWrite(
             update(
