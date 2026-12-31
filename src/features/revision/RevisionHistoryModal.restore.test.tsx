@@ -134,6 +134,16 @@ describe("version restore", () => {
     expect(mocks.restore).toHaveBeenCalledBefore(mocks.scheduleSceneIndex);
   });
 
+  it("索引の予約が失敗しても確定した復元を成功として扱う", async () => {
+    mocks.scheduleSceneIndex.mockImplementationOnce(() => {
+      throw new Error("scheduler stopped");
+    });
+    open(null);
+    await restore();
+    expect(mocks.notify).toHaveBeenCalledOnce();
+    expect(toast.success).toHaveBeenCalledWith(i18next.t("revision.restored"));
+  });
+
   it("復元の失敗時は索引を予約しない", async () => {
     mocks.restore.mockRejectedValueOnce(new Error("failed"));
     open(null);
@@ -218,6 +228,8 @@ describe("version restore", () => {
     open("external-root://root/a.md");
     await restore();
 
+    expect(mocks.scheduleSceneIndex.mock.calls).toEqual([["scene-b"]]);
+    expect(mocks.restore).toHaveBeenCalledBefore(mocks.scheduleSceneIndex);
     expect(toast.success).not.toHaveBeenCalled();
     expect(toast.error).toHaveBeenCalledWith(
       i18next.t("revision.restoredFileNotWritten"),

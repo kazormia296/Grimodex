@@ -45,7 +45,7 @@ import {
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
 import { getCurrentProjectId } from "@/features/project/projectStore";
-import { scheduleSceneIndex } from "@/features/semantic-search/scheduler";
+import { scheduleCommittedSceneIndex } from "@/features/semantic-search/sceneIndexAfterSave";
 import { runOrdinaryTimelapseBodyReplacement } from "@/features/timelapse/bodyWriteMode";
 import { treeStorageOf } from "@/features/editor/document/treeDocumentStorage";
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
@@ -478,7 +478,7 @@ export async function applyRenamePropagation(
     const conflicted = new Set<string>();
     if (getCurrentProjectId() === projectId) {
       for (const { kind, refId } of forward) {
-        if (kind === "scene-body") scheduleSceneIndex(refId);
+        if (kind === "scene-body") scheduleCommittedSceneIndex(refId);
       }
       for (const { key, notification } of collectRenameWriteTargets(
         forward,

@@ -7,7 +7,7 @@ import {
   rememberDiskContent,
 } from "./diskContentBaseline";
 import { hasReloadConflict, useExternalRootStore } from "./externalRootStore";
-import { scheduleSceneIndex } from "@/features/semantic-search/scheduler";
+import { scheduleCommittedSceneIndex } from "@/features/semantic-search/sceneIndexAfterSave";
 import {
   createQuiescenceProviderId,
   registerQuiescenceProvider,
@@ -131,7 +131,7 @@ async function flushWriteBack(
   // after a newer editor save and roll the DB back. OUT therefore owns only
   // the external file plus sync metadata/index publication.
   await updateNode(sceneId, { sourceMtime: new Date().toISOString() });
-  scheduleSceneIndex(sceneId);
+  scheduleCommittedSceneIndex(sceneId);
 }
 
 function startWriteBack(sceneId: string, draft: WriteBackDraft): Promise<void> {

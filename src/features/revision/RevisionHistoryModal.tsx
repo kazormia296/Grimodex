@@ -13,7 +13,7 @@ import { EditorContentSkeleton } from "@/features/editor/EditorContentSkeleton";
 import { RevisionRowSkeletonList } from "@/components/ui/skeleton-patterns";
 import type { RevisionMeta } from "./api";
 import { getCurrentProjectId } from "@/features/project/projectStore";
-import { scheduleSceneIndex } from "@/features/semantic-search/scheduler";
+import { scheduleCommittedSceneIndex } from "@/features/semantic-search/sceneIndexAfterSave";
 import { getNode } from "@/features/tree/api";
 import { countSceneBodyCharsFromJson } from "@/features/editor/charCountForBody";
 import { extractPlacedBeatPreviewFromString } from "@/features/editor/beat/placedBeatPreview";
@@ -445,10 +445,12 @@ export function RevisionHistoryModal() {
         })(),
       });
 
-      // file の場面は書き戻し側で予約する。
-      if (!fileUri && node.projectId === getCurrentProjectId()) {
-        scheduleSceneIndex(entityId);
-      }
+      // file の正常時は書き戻し側が予約する。失敗しても DB の復元は確定済み。
+      const schedule = () => {
+        if (node.projectId === getCurrentProjectId())
+          scheduleCommittedSceneIndex(entityId);
+      };
+      if (!fileUri) schedule();
       // 開いている画面は、Native の確定の後に文書ごとの再読込で変える。主の
       // エディタへ直接入れると、分割表示で別の場面の画面を書き換える。
       notifySameRendererDocumentWrite(documentKey, {
@@ -467,6 +469,7 @@ export function RevisionHistoryModal() {
           );
         } catch (writeError) {
           fileWritten = false;
+          schedule();
           debugLog.error(
             "RevisionHistory",
             "restored file was not written",

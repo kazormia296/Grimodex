@@ -24,7 +24,7 @@ import { recordChangeEvent } from "@/features/timelapse/recorder";
 import { rebaselineScenesAtTail } from "@/features/timelapse/rebaseline";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { generateNKeysBetween } from "@/features/tree/fractionalIndex";
-import { scheduleSceneIndex } from "@/features/semantic-search/scheduler";
+import { scheduleCommittedSceneIndex } from "@/features/semantic-search/sceneIndexAfterSave";
 import { useChatStore } from "@/features/chat/chatStore";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
@@ -1853,7 +1853,7 @@ async function upsertSceneFromFile(
   );
   rememberDiskContent(node.id, uri, file.content);
   assertMountAuthorityCurrent(isCurrent);
-  scheduleSceneIndex(node.id);
+  scheduleCommittedSceneIndex(node.id);
 }
 
 /** DB に保存し終えていない入力がある。 */
@@ -2120,6 +2120,7 @@ async function syncFileCache(
       },
     });
     assertMountAuthorityCurrent(isCurrent);
+    scheduleCommittedSceneIndex(nodeId);
     markReplacement();
   }
   await updateNode(nodeId, {
@@ -2135,7 +2136,7 @@ async function syncFileCache(
     assertMountAuthorityCurrent(isCurrent);
   }
   rememberDiskContent(nodeId, uri, file.content);
-  scheduleSceneIndex(nodeId);
+  if (!bodyChanged) scheduleCommittedSceneIndex(nodeId);
 }
 
 function normalizePmJsonForComparison(content: string): string | null {
@@ -2498,6 +2499,7 @@ async function applyExternalContent(
       storage: "file",
     },
   });
+  if (isCurrent()) scheduleCommittedSceneIndex(nodeId);
   // Publish the authoritative DB replacement before any fallible metadata,
   // timelapse, tree, mention, or chat side effect. Mounted editors subscribe
   // to this exact file-backed document nonce and will reload the canonical DB
@@ -2542,7 +2544,6 @@ async function applyExternalContent(
     assertMountAuthorityCurrent(isCurrent);
   }
   assertMountAuthorityCurrent(isCurrent);
-  scheduleSceneIndex(nodeId);
   useTreeStore.getState().setCharCount(nodeId, charCount);
   await useTreeStore.getState().loadTree(projectId, workspaceOpenRevision);
   assertMountAuthorityCurrent(isCurrent);
