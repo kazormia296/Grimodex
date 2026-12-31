@@ -7,10 +7,20 @@ import {
   useRef,
   useState,
   type ChangeEvent,
+  type SyntheticEvent,
 } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { create } from "zustand";
+import type { NarrativeProposalDecision } from "@/features/narrative-extraction/runtime/types";
+import { getWorkspaceBindingRevision } from "@/runtime/workspaceIdentity";
+import {
+  beginEntityDecision,
+  finishEntityDecision,
+  hasUnsavedEntityText,
+  useEntityTextEdits,
+  usePendingEntityDecisions,
+  type EntityTextEdit,
+} from "./entityReviewEdits";
 import {
   captureMutationAuthority,
   isCurrentMutationAuthority,
@@ -92,11 +102,6 @@ const SURFACE_ALIAS_NOTE_KEYS: Partial<Record<SurfaceAliasDecline, string>> = {
 };
 const EMPTY_PROPOSALS: readonly CodexEntityReviewProposal[] = [];
 
-type EntityTextEdit = {
-  readonly value: string;
-  readonly status: "draft" | "saving" | "failed";
-};
-
 function currentRevision(proposalId: string) {
   return useCodexStructureExtractionStore
     .getState()
@@ -104,25 +109,19 @@ function currentRevision(proposalId: string) {
     ?.revisionId;
 }
 
-// 承認は欄ではなく提案が持つ。タブやダイアログを開き直しても二重に送らない。
-const pendingApprovals = new Map<
-  string,
-  { inputs: ReadonlyMap<string, EntityTextEdit>; revisionId: string | null }
->();
-// タブやダイアログを閉じても、同じ抽出を確認し直す間は提案・欄ごとに残す。
-const useEntityTextEdits = create(() => new Map<string, EntityTextEdit>());
 let reviewGeneration = 0;
 useCodexStructureExtractionStore.subscribe(({ projection }, previous) => {
   const before = previous.projection;
   if (
     projection?.runId !== before?.runId ||
+    projection?.proposalSetId !== before?.proposalSetId ||
     projection?.projectId !== before?.projectId ||
     projection?.workspacePath !== before?.workspacePath ||
     projection?.openRevision !== before?.openRevision ||
     projection?.folderId !== before?.folderId
   ) {
     reviewGeneration++;
-    pendingApprovals.clear();
+    usePendingEntityDecisions.setState(new Map(), true);
     useEntityTextEdits.setState(new Map(), true);
   }
 });
@@ -132,14 +131,6 @@ function updateTextEdit(key: string, edit: EntityTextEdit | null) {
   if (edit) edits.set(key, edit);
   else edits.delete(key);
   useEntityTextEdits.setState(edits, true);
-}
-
-export function hasUnsavedEntityText(proposalId?: string) {
-  const edits = useEntityTextEdits.getState();
-  return proposalId === undefined
-    ? edits.size > 0
-    : edits.has(`canonicalName:${proposalId}`) ||
-        edits.has(`summary:${proposalId}`);
 }
 
 /** blur と適用で同じ入力を二度送らず、保存中に打ち直した分は残す。 */
@@ -171,7 +162,7 @@ function useEntityTextDraft(
       () => {
         if (useEntityTextEdits.getState().get(key) === saving) {
           // 押した時の入力（未送信か保存中）の保存で進んだ版だけを承認する。
-          const approval = pendingApprovals.get(proposalId);
+          const approval = usePendingEntityDecisions.getState().get(proposalId);
           const input = approval?.inputs.get(key);
           if (approval && (input === edit || input === saving)) {
             approval.revisionId = currentRevision(proposalId) ?? null;
@@ -236,7 +227,8 @@ function useEntityTextDraft(
         composition.current = { commitAfterEnd: false };
       },
       onCompositionEnd: () => {
-        const pending = composition.current?.commitAfterEnd;
+        if (!composition.current) return;
+        const pending = composition.current.commitAfterEnd;
         composition.current = null;
         if (proposalId && localText !== undefined) {
           updateTextEdit(key, { value: localText, status: "draft" });
@@ -292,6 +284,17 @@ export function CodexEntityProposalReview({
   );
 
   const [bulkApproving, setBulkApproving] = useState(false);
+  const pending = usePendingEntityDecisions();
+  // disabled が描画される前に届いた操作も、詳細欄の入口で止める。
+  const guardInput = (event: SyntheticEvent) => {
+    if (
+      selected &&
+      usePendingEntityDecisions.getState().has(selected.proposalId)
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  };
   const applied = Boolean(selected?.application);
   const editableId =
     boundToStore && !applied ? selected?.proposalId : undefined;
@@ -340,20 +343,25 @@ export function CodexEntityProposalReview({
 
   const captureApprovalScope = () => {
     const generation = reviewGeneration;
+    const workspace = getWorkspaceBindingRevision();
     const authority = captureMutationAuthority(
       getCurrentProjectId(),
       getCurrentProjectId,
     );
-    return () =>
-      !isApplying() &&
-      isCurrentMutationAuthority(authority) &&
-      generation === reviewGeneration &&
-      useCodexStructureExtractionStore.getState().projection?.proposalSetId ===
-        storeProjection?.proposalSetId;
-  };
-  const approvalFailed = () => {
-    toast.error(t("codex.structureReview.errorSave"));
-    return false;
+    return {
+      isCurrent: () =>
+        !isApplying() &&
+        isCurrentMutationAuthority(authority) &&
+        generation === reviewGeneration &&
+        workspace === getWorkspaceBindingRevision(),
+      failed: () => {
+        // 別の作業場には前の承認の通知を出さない。
+        if (workspace === getWorkspaceBindingRevision()) {
+          toast.error(t("codex.structureReview.errorSave"));
+        }
+        return false;
+      },
+    };
   };
 
   const needsSave = (proposalId?: string) =>
@@ -361,7 +369,7 @@ export function CodexEntityProposalReview({
     ((!proposalId || proposalId === editableId) &&
       (draftName.isComposing() || draftSummary.isComposing()));
   const saveBeforeApproval = async (
-    isCurrent: () => boolean,
+    scope: ReturnType<typeof captureApprovalScope>,
     proposalId?: string,
   ) => {
     if (!proposalId || proposalId === editableId) {
@@ -372,8 +380,8 @@ export function CodexEntityProposalReview({
     }
     const result = await settleRelationEdits({ includeDecisions: true });
     if (result === "failed") return false; // 保存側で通知済み。
-    if (!isCurrent() || result === "timeout" || needsSave(proposalId)) {
-      return approvalFailed();
+    if (!scope.isCurrent() || result === "timeout" || needsSave(proposalId)) {
+      return scope.failed();
     }
     return true;
   };
@@ -393,38 +401,48 @@ export function CodexEntityProposalReview({
     }
   };
 
-  const approve = async (proposal: CodexEntityReviewProposal) => {
+  const decide = async (
+    proposal: CodexEntityReviewProposal,
+    status: NarrativeProposalDecision,
+  ) => {
+    if (!boundToStore || isApplying()) return;
     const { proposalId, revisionId } = proposal;
-    if (pendingApprovals.has(proposalId)) return;
-    const isCurrent = captureApprovalScope();
-    const approval = { inputs: useEntityTextEdits.getState(), revisionId };
-    pendingApprovals.set(proposalId, approval);
+    const approval = beginEntityDecision(proposalId, revisionId);
+    if (!approval) return;
     try {
+      if (status !== "approved") {
+        // 欄が無効になると変換終了が遅れて届くか、届かない。未確定の文字は送らない。
+        if (proposalId === editableId) {
+          if (draftName.isComposing()) draftName.clear();
+          if (draftSummary.isComposing()) draftSummary.clear();
+        }
+        await decideCodexStructureProposal({ proposalId, status });
+        return;
+      }
+      const scope = captureApprovalScope();
       if (
         needsSave(proposalId) &&
-        !(await saveBeforeApproval(isCurrent, proposalId))
+        !(await saveBeforeApproval(scope, proposalId))
       ) {
         return;
       }
       const entries = await readApprovalEntries(proposal);
       if (
-        !isCurrent() ||
+        !scope.isCurrent() ||
         needsSave(proposalId) ||
         !approval.revisionId ||
         currentRevision(proposalId) !== approval.revisionId
       ) {
-        return approvalFailed();
+        return scope.failed();
       }
       const saved = await decideCodexStructureProposal({
         proposalId,
         status: "approved",
         ...(entries ? { entries } : {}),
       });
-      if (saved === false) return approvalFailed();
+      if (saved === false) return scope.failed();
     } finally {
-      if (pendingApprovals.get(proposalId) === approval) {
-        pendingApprovals.delete(proposalId);
-      }
+      finishEntityDecision(proposalId, approval);
     }
   };
 
@@ -567,13 +585,20 @@ export function CodexEntityProposalReview({
             <button
               type="button"
               className="rounded px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10 disabled:cursor-not-allowed disabled:opacity-40"
-              disabled={applying || safeCount === 0 || bulkApproving}
+              disabled={
+                applying || safeCount === 0 || bulkApproving || pending.size > 0
+              }
               onClick={async () => {
-                if (applying) return;
+                if (
+                  isApplying() ||
+                  usePendingEntityDecisions.getState().size > 0
+                )
+                  return;
                 setBulkApproving(true);
                 if (
                   needsSave() &&
-                  !(await saveBeforeApproval(captureApprovalScope()))
+                  (!(await saveBeforeApproval(captureApprovalScope())) ||
+                    usePendingEntityDecisions.getState().size > 0)
                 ) {
                   setBulkApproving(false);
                   return;
@@ -678,21 +703,13 @@ export function CodexEntityProposalReview({
               <CodexEntityProposalCard
                 key={proposal.proposalId}
                 proposal={proposal}
-                applying={applying}
+                applying={applying || pending.has(proposal.proposalId)}
                 selected={proposal.proposalId === selectedProposalId}
                 targetName={targetNameOf(proposal)}
                 sceneNote={sceneNotes.get(proposal.proposalId)}
                 onSelect={() => handleSelect(proposal.proposalId)}
                 onDecide={(status) => {
-                  if (!boundToStore) return;
-                  const decision =
-                    status === "approved"
-                      ? approve(proposal)
-                      : decideCodexStructureProposal({
-                          proposalId: proposal.proposalId,
-                          status,
-                        });
-                  void decision.catch((error) => {
+                  void decide(proposal, status).catch((error) => {
                     toast.error(
                       error instanceof CodexSurfaceAliasNotAllowedError
                         ? surfaceAliasErrorMessage(error)
@@ -754,7 +771,14 @@ export function CodexEntityProposalReview({
             {t("codex.structureReview.entityReview.selectProposal")}
           </p>
         ) : (
-          <>
+          <fieldset
+            className="contents"
+            disabled={pending.has(selected.proposalId)}
+            onClickCapture={guardInput}
+            onChangeCapture={guardInput}
+            onBlurCapture={guardInput}
+            onCompositionStartCapture={guardInput}
+          >
             {applied && (
               <p
                 className="text-[10px] text-muted-foreground"
@@ -937,40 +961,40 @@ export function CodexEntityProposalReview({
                   />
                 </Suspense>
               )}
-
-            <CodexExtractionEvidencePane
-              proposal={
-                isLearnedRuleChangeBlocked(selected)
-                  ? {
-                      ...selected,
-                      blockedReason: selected.identityRuleExcluded
-                        ? BLOCKED_REASON_IDENTITY_RULE_EXCLUDED
-                        : BLOCKED_REASON_LEARNED_RULE_CHANGED,
-                    }
-                  : selected
-              }
-              bindingLabels={{
-                entityName: (() => {
-                  const binding = selected.proposal.payload.binding;
-                  return binding.kind === "bind-existing"
-                    ? (storeProjection?.catalog?.entities.find(
-                        (entity) => entity.ref === binding.entityRef,
-                      )?.name ?? null)
-                    : null;
-                })(),
-                typeLabel: (() => {
-                  const typeResolution =
-                    selected.proposal.payload.typeResolution;
-                  return typeResolution.status === "resolved"
-                    ? (storeProjection?.catalog?.types.find(
-                        (type) => type.ref === typeResolution.typeRef,
-                      )?.label ?? null)
-                    : null;
-                })(),
-              }}
-              onEvidenceClick={onEvidenceClick}
-            />
-          </>
+          </fieldset>
+        )}
+        {selected && (
+          <CodexExtractionEvidencePane
+            proposal={
+              isLearnedRuleChangeBlocked(selected)
+                ? {
+                    ...selected,
+                    blockedReason: selected.identityRuleExcluded
+                      ? BLOCKED_REASON_IDENTITY_RULE_EXCLUDED
+                      : BLOCKED_REASON_LEARNED_RULE_CHANGED,
+                  }
+                : selected
+            }
+            bindingLabels={{
+              entityName: (() => {
+                const binding = selected.proposal.payload.binding;
+                return binding.kind === "bind-existing"
+                  ? (storeProjection?.catalog?.entities.find(
+                      (entity) => entity.ref === binding.entityRef,
+                    )?.name ?? null)
+                  : null;
+              })(),
+              typeLabel: (() => {
+                const typeResolution = selected.proposal.payload.typeResolution;
+                return typeResolution.status === "resolved"
+                  ? (storeProjection?.catalog?.types.find(
+                      (type) => type.ref === typeResolution.typeRef,
+                    )?.label ?? null)
+                  : null;
+              })(),
+            }}
+            onEvidenceClick={onEvidenceClick}
+          />
         )}
       </div>
     </div>

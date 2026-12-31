@@ -178,6 +178,17 @@ describe("CodexEntityProposalReview: 別名にも足す", () => {
     expect(screen.getByTestId("codex-surface-alias-toggle")).toBeEnabled();
   });
 
+  it("個別承認中だけ別名の変更を受け付けない", async () => {
+    publish([bindProposal({ proposalId: "p1", surface: "リクさん" })]);
+    render(<CodexEntityProposalReview readEntries={async () => []} />);
+    const toggle = screen.getByTestId("codex-surface-alias-toggle");
+    fireEvent.click(screen.getByRole("button", { name: "承認" }));
+    expect(toggle).toBeDisabled();
+    fireEvent.click(toggle);
+    expect(reviseCodexStructureProposal).not.toHaveBeenCalled();
+    await waitFor(() => expect(toggle).toBeEnabled());
+  });
+
   it("敬称形の表記は、未チェックの行を出し、押すと addSurfaceAlias:true で保存する", () => {
     publish([bindProposal({ proposalId: "p1", surface: "リクさん" })]);
     render(<CodexEntityProposalReview />);
