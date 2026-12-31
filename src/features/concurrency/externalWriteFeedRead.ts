@@ -127,7 +127,7 @@ export function startUnseenWriteDelivery(
       }
       const key = encodeDocumentKey(document);
       const delivered = deliveredSequences.get(key) ?? 0;
-      const unseen = rows
+      const unseen = resolveDetailTargets(rows, projectId)
         .filter(
           (row) =>
             row.sequence > delivered && mayRewriteDocument(row, document),
@@ -148,7 +148,7 @@ export function startUnseenWriteDelivery(
 
 type ExternalRowTarget = Awaited<
   ReturnType<typeof fetchExternalRowTargets>
->[number];
+>[number] & { detailDefinitionId?: string };
 
 const NARRATIVE_COMMITS = new Set([
   "narrative.commit.apply",
@@ -173,8 +173,55 @@ export function isSceneRestore(row: ExternalRowTarget) {
   return row.domain === "revision" && row.opType === "content.restore";
 }
 
+interface DetailValues {
+  projectId: string;
+  entryId: string;
+  byValueId: ReadonlyMap<string, string>;
+}
+
+// 分割表示の片方を閉じても、もう片方の一覧は残す。
+const detailValues = new Set<DetailValues>();
+
+export function registerDetailValues(values: DetailValues) {
+  detailValues.add(values);
+  return () => {
+    detailValues.delete(values);
+  };
+}
+
+/** codex_writes は値の行の直後に、同じトランザクションで持ち主への通知を足す。 */
+export function resolveDetailTargets<T extends ExternalRowTarget>(
+  rows: readonly T[],
+  projectId: string,
+) {
+  if (!detailValues.size) return rows;
+  return rows.map((row, index) => {
+    const value = rows[index - 1];
+    if (
+      row.domain !== "codex" ||
+      row.opType !== "entry.update" ||
+      row.entityType !== "codex_entry" ||
+      value?.domain !== "codex" ||
+      value.opType !== "detail.value.upsert" ||
+      value.entityType !== "detail" ||
+      !value.entityId ||
+      value.sessionId !== row.sessionId ||
+      value.sequence + 1 !== row.sequence
+    )
+      return row;
+    for (const list of detailValues) {
+      if (list.projectId !== projectId || list.entryId !== row.entityId)
+        continue;
+      const detailDefinitionId = list.byValueId.get(value.entityId);
+      if (detailDefinitionId) return { ...row, detailDefinitionId };
+    }
+    return row;
+  });
+}
+
 interface DetailTarget {
   entryId: string;
+  definitionId: string;
   key: DocumentKey;
   dirty: () => boolean;
   compare: () => void;
@@ -247,9 +294,11 @@ export function mayRewriteDocument(
         return (
           dirty &&
           row.entityType === "codex_entry" &&
-          [...(detailTargets.get(document.id) ?? [])].some(
-            ({ entryId }) => entryId === row.entityId,
-          )
+          [...(detailTargets.get(document.id) ?? [])].some((field) => {
+            if (field.entryId !== row.entityId) return false;
+            if (!row.detailDefinitionId) return true;
+            return field.definitionId === row.detailDefinitionId;
+          })
         );
       }
       return (
@@ -283,7 +332,7 @@ export function notifyEditorDocument(
     if (
       documentKey.kind === "codex" &&
       documentKey.draftOnly &&
-      event.domain === "codex" &&
+      (event.domain === "codex" || isUnaddressedWrite(event)) &&
       // 既存の帯には「保持」中の再通知も従来どおり届ける。
       !extStore.conflicts.some(
         ({ documentKey: key }) =>
