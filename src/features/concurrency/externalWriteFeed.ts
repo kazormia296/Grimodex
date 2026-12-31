@@ -20,7 +20,9 @@ import {
 import {
   useProseStagingStore,
   type PendingProseProposal,
+  type ProseWait,
 } from "@/features/agent-writes/proseStagingStore";
+import * as prose from "@/features/agent-writes/proseAdmission";
 import { loadProposedProseById } from "@/features/agent-writes/prose";
 import { scheduleImeExportRefresh } from "@/features/ime/scheduler";
 // 版の衝突の見せ方を登録する（projectStore がこの module を import する）。
@@ -50,18 +52,15 @@ import {
 } from "./changeEventPayload";
 const POLL_MS = 750;
 
-/**
- * Optional handler for incoming MCP/agent prose proposals (headless auto-apply).
- * Injected via {@link setProseProposalHandler} so this low-level concurrency
- * module need not import the heavy auto-apply graph (persistSceneBody → editor
- * side-effects), the same decoupling as in historyConflictSurface. Returns true
- * if it consumed the proposal (auto-applied) — then it is NOT enqueued into the
- * human review UI; false falls back to the existing diff-UI enqueue.
- */
+const proposalOwner = () =>
+  prose.PROSE_ADMISSION_ENABLED && prose.captureProseOwner();
+
+/** 適用側の依存は登録元で読み込む。 */
 type ProseProposalHandler = (
   proposal: PendingProseProposal,
   projectId: string,
   isAuthoritative: () => boolean,
+  wait?: ProseWait,
 ) => boolean | Promise<boolean>;
 
 let proseProposalHandler: ProseProposalHandler | null = null;
@@ -315,6 +314,7 @@ async function fanOut(
   events: ChangeEventRow[],
   projectId: string,
   isAuthoritative: () => boolean,
+  owner: ReturnType<typeof proposalOwner>,
 ): Promise<void> {
   if (!isAuthoritative()) return;
   clearHistoryForRestore(events);
@@ -387,27 +387,40 @@ async function fanOut(
       continue;
     const { sceneId, entityId: stagingId } = ev;
     if (!sceneId || !stagingId) continue;
+    if (owner !== false && owner?.projectId !== projectId) continue;
     if (!isAuthoritative()) return;
     try {
-      // 通知の行だけを対象にする（場面の最新行は使わない）。
       const scope = { projectId, sceneId };
-      const proposal = await loadProposedProseById(stagingId, scope);
+      const row = await loadProposedProseById(stagingId, scope);
       if (!isAuthoritative()) return;
-      if (!proposal) continue;
+      if (!row) continue;
+      const handler = proseProposalHandler;
       let consumed = false;
-      if (proseProposalHandler) {
+      if (owner) {
+        if (row.stagingId !== stagingId || row.sceneId !== sceneId) continue;
+        const admission = prose.getProseAdmission();
+        const wait = admission.admit(owner, sceneId, stagingId);
+        if (!wait) continue;
         try {
-          consumed = await proseProposalHandler(
-            proposal,
-            projectId,
-            isAuthoritative,
-          );
-        } catch (err) {
-          console.warn("[externalWriteFeed] prose auto-apply failed", err);
+          if (
+            handler &&
+            ev.sessionId === row.sourceSessionId &&
+            admission.sourceAllowsAuto(owner, sceneId, row)
+          )
+            consumed = await handler(row, projectId, isAuthoritative, wait);
+        } finally {
+          if (consumed === false && isAuthoritative())
+            admission.keepManual(owner, sceneId, stagingId);
         }
+        continue;
+      }
+      try {
+        if (handler) consumed = await handler(row, projectId, isAuthoritative);
+      } catch (err) {
+        console.warn("[externalWriteFeed] prose auto-apply failed", err);
       }
       if (!isAuthoritative()) return;
-      if (!consumed) useProseStagingStore.getState().enqueueArrival(proposal);
+      if (!consumed) useProseStagingStore.getState().enqueueArrival(row);
     } catch {
       // ignore load failures; user can reopen scene to retry
     }
@@ -471,17 +484,10 @@ async function fanOut(
 }
 
 async function pollTick(
-  requestedAuthority: FeedAuthority | null = captureFeedAuthority(),
+  authority: FeedAuthority | null = captureFeedAuthority(),
 ): Promise<void> {
-  if (
-    !requestedAuthority ||
-    !isCurrentFeedAuthority(requestedAuthority) ||
-    pollInFlightToken
-  ) {
+  if (!authority || !isCurrentFeedAuthority(authority) || pollInFlightToken)
     return;
-  }
-
-  const authority = requestedAuthority;
   const { projectId } = authority;
   const cursor = state.cursor;
   const inFlightToken = Symbol("external-write-poll");
@@ -489,14 +495,9 @@ async function pollTick(
   const isAuthoritative = (): boolean =>
     pollInFlightToken === inFlightToken && isCurrentFeedAuthority(authority);
 
-  // Everything below runs inside one try/catch. pollTick is fired via
-  // `void pollTick()` in setInterval, so ANY throw here (including the DB reads,
-  // not just fan-out) escapes as a [Global] unhandled rejection. In particular
-  // db_execute can hit ipcQueue's 10s timeout when a native modal dialog blocks
-  // IPC dispatch — e.g. the save dialog at the end of a timelapse export. Swallow
-  // + log and retain state.cursor (only advanced on success) so the next tick
-  // retries the same range instead of crashing the poll or dropping events.
+  // タイマーからの呼出しでは読取も含めて例外を受け、同じ cursor から再試行する。
   try {
+    const owner = proposalOwner();
     const sessionId = getRecorderSessionId();
     let rows = await fetchExternalRows(projectId, cursor, sessionId);
     if (!isAuthoritative()) return;
@@ -508,14 +509,12 @@ async function pollTick(
         // Re-fetch once: events may have landed between the first query and tail read.
         rows = await fetchExternalRows(projectId, cursor, sessionId);
         if (!isAuthoritative()) return;
-        if (rows.length === 0) {
-          state.cursor = tail;
-        }
+        if (rows.length === 0) state.cursor = tail;
       }
       if (rows.length === 0) return;
     }
 
-    await fanOut(rows, projectId, isAuthoritative);
+    await fanOut(rows, projectId, isAuthoritative, owner);
     if (!isAuthoritative()) return;
     state.cursor = rows[rows.length - 1].sequence;
   } catch (err) {
@@ -578,7 +577,8 @@ export async function processExternalEventsForTest(
   state.projectId = projectId;
   const authority = captureFeedAuthority();
   if (!authority) return;
-  await fanOut(events, projectId, () => isCurrentFeedAuthority(authority));
+  const current = () => isCurrentFeedAuthority(authority);
+  await fanOut(events, projectId, current, proposalOwner());
 }
 
 /** Test hook: run one poll cycle synchronously. */
