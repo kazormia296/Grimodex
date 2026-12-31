@@ -101,9 +101,13 @@ Content here.
   it.each([
     ["- ```", "  ```"],
     ["1. ```", "   ```"],
+    ["- ```", "\t```"],
+    ["1. ```", "    ```"],
+    ["1. ```", "     ```"],
+    ["1. ```", "      ```"],
     ["* ~~~md", "  ~~~~"],
     ["+ ```", "```"],
-  ])("リストの %s を閉じた後の場面を分ける", (open, close) => {
+  ])("リストの %s を「%s」で閉じた後の場面を分ける", (open, close) => {
     const body = `${open}\n  code\n# Comment\n${close}`;
     const result = parseMarkdownSingle(`# C\n## S1\n${body}\n## S2\nEnd`);
     expect(result.chapters).toMatchObject([
@@ -114,6 +118,53 @@ Content here.
           { title: "S2", bodyMarkdown: "End" },
         ],
       },
+    ]);
+  });
+
+  it.each([
+    ["タブ", "- ```\n  One\n\t```", "```md\nTwo\n```"],
+    ["深い閉じ", "- ```\n  One\n    ```", "```md\nTwo\n```"],
+    ["行頭の閉じ", "- ```\n  One\n```", "```md\nTwo\n```"],
+    ["閉じ忘れ", "- ```\n  One", "```md\nTwo\n```"],
+    ["閉じ忘れと言語指定なし", "- ```\n  One", "```\nTwo\n```"],
+  ])("リストの%s: 次のコードのある場面を分ける", (_, first, second) => {
+    const result = parseMarkdownSingle(
+      `# C\n## S1\n${first}\n## S2\n${second}`,
+    );
+    expect(result.chapters).toMatchObject([
+      {
+        scenes: [
+          { title: "S1", bodyMarkdown: first },
+          { title: "S2", bodyMarkdown: second },
+        ],
+      },
+    ]);
+  });
+
+  it("閉じたフェンスを含む前書きだけを最初の場面に残す", () => {
+    const intro = "Intro\n```\n# x\nCODE\n```\nEND";
+    const section = "# C\n## S1\nB";
+    expect(parseMarkdownSingle(`${intro}\n${section}`).chapters).toMatchObject([
+      { title: "C", scenes: [{ title: "S1", bodyMarkdown: `${intro}\nB` }] },
+    ]);
+    expect(parseMarkdownSingle(`Intro\n${section}`).chapters).toMatchObject([
+      { title: "C", scenes: [{ title: "S1", bodyMarkdown: "B" }] },
+    ]);
+  });
+
+  it("空の章と続く章の本文を分ける", () => {
+    const result = parseMarkdownSingle("#  \nBODY\n# C\n## S1\nB");
+    expect(result.chapters).toMatchObject([
+      { title: "", scenes: [{ bodyMarkdown: "BODY" }] },
+      { title: "C", scenes: [{ title: "S1", bodyMarkdown: "B" }] },
+    ]);
+  });
+
+  it("CRCRLF でも章と本文を分ける", () => {
+    const result = parseMarkdownSingle("# A\r\r\nFIRST\r\r\n# B\r\r\nSECOND");
+    expect(result.chapters).toMatchObject([
+      { title: "A", scenes: [{ bodyMarkdown: "FIRST" }] },
+      { title: "B", scenes: [{ bodyMarkdown: "SECOND" }] },
     ]);
   });
 
@@ -152,12 +203,55 @@ Content here.
     ]);
   });
 
-  it("閉じ忘れの後でも別の閉じたフェンス内は分割しない", () => {
-    const body = "```\n~~~\n# Comment\n~~~";
-    const result = parseMarkdownSingle(`# C\n## S1\n${body}\n## S2\nEnd`);
+  it("~~~ だけの区切り線の間でも場面を分ける", () => {
+    const result = parseMarkdownSingle("# C\n## S1\nOne\n~~~\n## S2\nTwo\n~~~");
     expect(result.chapters).toMatchObject([
-      { scenes: [{ title: "S1", bodyMarkdown: body }, { title: "S2" }] },
+      {
+        scenes: [
+          { title: "S1", bodyMarkdown: "One\n~~~" },
+          { title: "S2", bodyMarkdown: "Two\n~~~" },
+        ],
+      },
     ]);
+  });
+
+  it("通常の閉じ忘れに続く別種のフェンスも末尾まで本文に残す", () => {
+    const body = "```\nOne\n~~~md\n# Comment\n~~~\n## S2\nEnd";
+    const result = parseMarkdownSingle(`# C\n## S1\n${body}`);
+    expect(result.chapters).toMatchObject([
+      { scenes: [{ title: "S1", bodyMarkdown: body }] },
+    ]);
+  });
+
+  it("フェンス・リスト・空見出し・改行の組み合わせで題名と本文に全行が残る", () => {
+    // 空行と空見出しを除き、列挙した構造見出しだけ # と区切り空白を外す。
+    const headings = ["# C", "## S1", "## S2", "#  ", "##  "];
+    const sources = [
+      "Intro\n```\n# x\nCODE\n```\n# C\n## S1\nB",
+      "##  \r\nBODY\r\n## S2\r\nEND",
+      "#  \nBODY\n# C\n## S1\n~~~\n## S2\n~~~\nEND",
+      "# C\n## S1\n- ```\n  CODE\n\t```\n## S2\nEND".replaceAll("\n", "\r\r\n"),
+      "# C\n## S1\n1. ```\n   CODE\n## S2\n```md\n# x\n```\nEND",
+      "# C\n## S1\n````\nOne\n```md\n# x\n```\nEND",
+    ];
+    for (const source of sources) {
+      const { chapters } = parseMarkdownSingle(source);
+      const imported = chapters.flatMap((chapter) => [
+        chapter.title,
+        ...chapter.scenes.flatMap((scene) => [
+          scene.title,
+          ...(scene.bodyMarkdown ?? "").split("\n"),
+        ]),
+      ]);
+      for (const line of source.split(/\r*\n/)) {
+        const value = headings.includes(line)
+          ? line.replace(/^#+ +/, "")
+          : line;
+        if (!value.trim()) continue;
+        expect(imported, source).toContain(value);
+        imported.splice(imported.indexOf(value), 1);
+      }
+    }
   });
 
   it("rescues H2-direct content as a synthetic scene named after the chapter", () => {
@@ -250,14 +344,16 @@ describe("parseMarkdownMulti", () => {
     },
   );
 
-  it("リストの開きより深い記号では閉じず、外の H1 だけを題名にする", () => {
-    const code = "1. ```md\n    ```\n# Comment\n   ````";
+  it("リスト内の閉じの後にある最初の H1 を題名にする", () => {
+    // CommonMark ではリスト本文より 1〜3 桁深い閉じも有効。
+    const code = "1. ```md\n    ```";
+    const rest = "   ````\n# Title\nEnd";
     const result = parseMarkdownMulti([
-      { relPath: "scene.md", content: `${code}\n# Title\nEnd` },
+      { relPath: "scene.md", content: `${code}\n# Comment\n${rest}` },
     ]);
-    expect(result.projectTitle).toBe("Title");
+    expect(result.projectTitle).toBe("Comment");
     expect(result.tree).toMatchObject([
-      { title: "Title", bodyMarkdown: `${code}\nEnd` },
+      { title: "Comment", bodyMarkdown: `${code}\n${rest}` },
     ]);
   });
 

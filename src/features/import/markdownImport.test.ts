@@ -74,6 +74,11 @@ it.each([
     "# C\n## S1\n1. ```\n   ORDERED-CODE\n   ```\n## S2\nORDERED-END",
   ],
   ["閉じ忘れ", "single", "```md\nINTRO\n# C\n## S1\nFIRST\n## S2\nSECOND"],
+  ["閉じた前書き", "single", "```\n# x\nCODE\n```\n# C\n## S1\nB"],
+  ["フェンス内だけに見出し", "single", "Intro\n```\n# x\nCODE\n```\nEND"],
+  ["空の章と次の章", "single", "#  \nBODY\n# C\n## S1\nB"],
+  ["空の H2", "single", "##  \nBODY"],
+  ["CRCRLF", "single", "# A\r\r\nFIRST\r\r\n# B\r\r\nSECOND"],
   ["空白2個", "multi", "#  \nBODY-TWO"],
   ["空白1個", "multi", "# \nBODY-ONE"],
 ])(
@@ -89,9 +94,20 @@ it.each([
     const body = scenes.flatMap((n) =>
       n.kind === "scene" ? (n.bodyMarkdown?.split("\n") ?? []) : [],
     );
+    // コード中の # x は見出しではなく本文として照合する。
+    const headings = [
+      "# A",
+      "# B",
+      "# C",
+      "## S1",
+      "## S2",
+      "#  ",
+      "# ",
+      "##  ",
+    ];
     const lines = source
-      .split("\n")
-      .filter((line) => line.trim() && !line.startsWith("#"));
+      .split(/\r*\n/)
+      .filter((line) => line.trim() && !headings.includes(line));
     expect(body.filter((line) => line.trim())).toEqual(lines);
 
     vi.mocked(createNode).mockClear();
