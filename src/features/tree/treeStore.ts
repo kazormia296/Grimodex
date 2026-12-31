@@ -2545,7 +2545,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
 
   revealInTree(id) {
     const ancestors = getAncestorFolders(get().nodes, id, () => {
-      toast.error(i18next.t("import.markdown.folderError"));
+      toast.error(i18next.t("tree.errors.revealCycle"));
     }).map((folder) => folder.id);
     if (ancestors.length > 0) {
       set((state) => ({

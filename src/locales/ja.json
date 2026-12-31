@@ -4003,7 +4003,8 @@
       "moved": "移動"
     },
     "errors": {
-      "deleteFailed": "ノード削除に失敗しました"
+      "deleteFailed": "ノード削除に失敗しました",
+      "revealCycle": "フォルダの親子関係が壊れているため、この場面をツリーに表示できません。"
     },
     "applyScopeDefaultToChapter": "この章の未設定の場面に既定を当てる"
   },
