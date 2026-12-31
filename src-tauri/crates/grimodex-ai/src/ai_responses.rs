@@ -901,16 +901,13 @@ pub async fn send_stream(
             chunk = stream.next() => chunk,
             _ = crate::wait_for_stream_abort(abort_flag.as_ref()) => None,
         };
-        let Some(bytes) = crate::resolve_provider_stream_item(
-            next_chunk,
-            abort_flag.load(Ordering::Acquire),
-            provider_terminal_observed,
-            &mut stop_reason,
-        )?
-        else {
-            break;
-        };
-        buf.push_str(&String::from_utf8_lossy(&bytes));
+        let aborted = abort_flag.load(Ordering::Acquire);
+        let eof = next_chunk.is_none() && !aborted;
+        if let Some(Ok(bytes)) = &next_chunk {
+            buf.push_str(&String::from_utf8_lossy(bytes));
+        } else if !eof {
+            buf.clear();
+        }
         if buf.len() > crate::MAX_SSE_BUFFER_BYTES
             && crate::find_sse_frame_separator(&buf).is_none()
         {
@@ -923,7 +920,10 @@ pub async fn send_stream(
             ));
         }
 
-        while let Some((pos, sep_len)) = crate::find_sse_frame_separator(&buf) {
+        // 正常な EOF に限り、空行のない末尾も終端判定の前に読み切る。
+        while let Some((pos, sep_len)) = crate::find_sse_frame_separator(&buf)
+            .or_else(|| (eof && !buf.is_empty()).then_some((buf.len(), 0)))
+        {
             let chunk_str = buf[..pos].to_string();
             buf.drain(..pos + sep_len);
 
@@ -991,6 +991,17 @@ pub async fn send_stream(
                     StreamAction::Ignore => {}
                 }
             }
+        }
+
+        if crate::resolve_provider_stream_item(
+            next_chunk,
+            aborted,
+            provider_terminal_observed,
+            &mut stop_reason,
+        )?
+        .is_none()
+        {
+            break;
         }
     }
 

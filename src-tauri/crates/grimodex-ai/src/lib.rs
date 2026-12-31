@@ -10538,6 +10538,7 @@ mod tests {
     #[tokio::test]
     async fn openai_stream_keeps_text_and_distinguishes_missing_terminal() -> anyhow::Result<()> {
         assert_openai_stream_endings(
+            None,
             "data: {\"choices\":[{\"delta\":{\"content\":\"本文\"},\"finish_reason\":null}]}\n\n",
             &[
                 ("data: [DONE]\n\n", "end_turn"),
@@ -10554,6 +10555,7 @@ mod tests {
     #[tokio::test]
     async fn openai_stream_empty_finish_reason_is_not_terminal() -> anyhow::Result<()> {
         assert_openai_stream_endings(
+            None,
             "data: {\"choices\":[{\"delta\":{\"content\":\"本文\"},\"finish_reason\":\"\"}]}\n\n",
             &[("", "missing_terminal"), ("data: [DONE]\n\n", "end_turn")],
         )
@@ -10563,6 +10565,7 @@ mod tests {
     #[tokio::test]
     async fn openai_stream_reads_last_frame_without_blank_line_at_eof() -> anyhow::Result<()> {
         assert_openai_stream_endings(
+            None,
             "data: {\"choices\":[{\"delta\":{\"content\":\"本文\"}}]}\n\n",
             &[
                 ("data: [DONE]", "end_turn"),
@@ -10580,13 +10583,36 @@ mod tests {
     #[tokio::test]
     async fn openai_stream_keeps_final_delta_without_terminal_at_eof() -> anyhow::Result<()> {
         assert_openai_stream_endings(
+            None,
             r#"data: {"choices":[{"delta":{"content":"本文"}}]}"#,
             &[("", "missing_terminal")],
         )
         .await
     }
 
+    #[tokio::test]
+    async fn responses_stream_reads_last_frame_without_blank_line_at_eof() -> anyhow::Result<()> {
+        assert_openai_stream_endings(
+            Some("responses"),
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"本文\"}\n\n",
+            &[
+                (
+                    r#"data: {"type":"response.completed","response":{"status":"completed"}}"#,
+                    "end_turn",
+                ),
+                (
+                    r#"data: {"type":"response.incomplete","response":{"status":"incomplete"}}"#,
+                    "length",
+                ),
+                ("data: [DONE]", "end_turn"),
+                ("", "missing_terminal"),
+            ],
+        )
+        .await
+    }
+
     async fn assert_openai_stream_endings(
+        api_variant: Option<&str>,
         body: &str,
         endings: &[(&str, &str)],
     ) -> anyhow::Result<()> {
@@ -10604,6 +10630,7 @@ mod tests {
             settings.openai_compatible.base_url = format!("http://{}/v1", listener.local_addr()?);
             let mut params = anthropic_audit_test_params(&settings, "test-model");
             params.provider = &AiProvider::OpenaiCompatible;
+            params.api_variant = api_variant.map(str::to_string);
             let server = async {
                 let (mut socket, _) = listener.accept().await?;
                 read_test_http_request(&mut socket).await?;

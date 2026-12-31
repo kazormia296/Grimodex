@@ -1813,7 +1813,7 @@ export function createChatTurnStoreActions(
                               recordTimelapse: false,
                             },
                           );
-                        if (info.stopReason !== "missing_terminal")
+                        if (info.stopReason === "end_turn")
                           await commitAssistantReplacement();
                       },
                     }

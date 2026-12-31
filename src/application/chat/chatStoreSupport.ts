@@ -267,6 +267,9 @@ export function streamAssistantMetadata(input: {
   if (input.stopReason === "stopped") {
     metadataObj.stopped = true;
   }
+  if (input.stopReason === "missing_terminal") {
+    metadataObj.missing_terminal = true;
+  }
   if (isTruncatedStopReason(input.stopReason)) {
     metadataObj.output_truncated = true;
   }

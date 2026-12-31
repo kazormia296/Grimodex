@@ -442,11 +442,11 @@ registerChatContextPreparation(chatContextPreparationComposition);
 /**
  * Helper: set up sendChatMessageStream mock to immediately call onTextDelta + onDone.
  */
-function mockStreamResponse(text: string) {
+function mockStreamResponse(text: string, stopReason = "end_turn") {
   mockSendChatMessageStream.mockImplementation(
     async (_messages, _params, callbacks: StreamCallbacks) => {
       callbacks.onTextDelta(text);
-      callbacks.onDone({ stopReason: "end_turn" });
+      callbacks.onDone({ stopReason });
       return () => {};
     },
   );
@@ -6946,7 +6946,7 @@ describe("useChatStore", () => {
       ["再生成", "", "", "missing_terminal"],
       ["再生成", null, "data: [DONE]", "end_turn"],
     ] as const)(
-      "互換 SSE の%sで本文を保存し、終端があるときだけ元の返答を置き換える（finish_reason=%j、末尾=%j、%s）",
+      "互換 SSE の%sで本文を保存し、正常終了したときだけ元の返答を置き換える（finish_reason=%j、末尾=%j、%s）",
       async (operation, reason, terminal, stopReason) => {
         useChatStore.setState({
           sessions: [session1],
@@ -7013,13 +7013,47 @@ describe("useChatStore", () => {
         expect(done).toHaveBeenCalledExactlyOnceWith(
           expect.objectContaining({ stopReason }),
         );
-        expect(mockAddMessage).toHaveBeenCalledWith(
+        const saved = mockAddMessage.mock.calls.find(
+          ([, role]) => role === "assistant",
+        );
+        expect(saved).toEqual([
           session1.id,
           "assistant",
           "受信した本文",
-          expect.anything(),
-        );
+          expect.objectContaining({ id: messages.at(-1)?.id }),
+        ]);
+        const metadata =
+          stopReason === "missing_terminal"
+            ? JSON.stringify({ missing_terminal: true })
+            : undefined;
+        expect(saved?.[3]?.metadata).toBe(metadata);
+        expect(messages.at(-1)?.metadata ?? undefined).toBe(metadata);
         expect(messages.at(-1)?.content).toBe("受信した本文");
+      },
+    );
+
+    it.each(["error", "length", "max_tokens", "stopped"])(
+      "再生成が %s で終わったときは元の返答と受信した本文を残す",
+      async (stopReason) => {
+        useChatStore.setState({
+          sessions: [session1],
+          activeSessionId: session1.id,
+          messages: [msg1, msg2],
+        });
+        mockStreamResponse("途中の返答", stopReason);
+
+        await useChatStore.getState().regenerate(msg2.id);
+
+        const { messages } = useChatStore.getState();
+        expect(chatApi.deleteMessage).not.toHaveBeenCalled();
+        expect(messages).toContainEqual(msg2);
+        expect(messages.at(-1)?.content).toBe("途中の返答");
+        expect(mockAddMessage).toHaveBeenCalledWith(
+          session1.id,
+          "assistant",
+          "途中の返答",
+          expect.objectContaining({ id: messages.at(-1)?.id }),
+        );
       },
     );
 
