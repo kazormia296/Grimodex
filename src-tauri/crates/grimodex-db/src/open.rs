@@ -559,11 +559,26 @@ fn is_backup_file(name: &str) -> bool {
     crate::backup_restore::parse_backup_file_name(name).is_some()
 }
 
-/// Auto-backup maintenance candidate. Content-addressed restore aliases are
-/// durable restore artifacts and must not participate in age or rotation.
+const AUTO_BACKUP_TIMESTAMP: &str = "%Y%m%d-%H%M%S%3f";
+
+/// Only timestamped generations count for age and rotation. Pre-restore safety
+/// copies and other restore candidates are retained independently.
 fn is_auto_backup_file(name: &str) -> bool {
-    crate::backup_restore::parse_backup_file_name(name)
-        .is_some_and(|(_, expected_digest)| expected_digest.is_none())
+    let name = name.strip_suffix(".gz").unwrap_or(name);
+    let Some(stamp) = name
+        .strip_prefix("grimodex-")
+        .and_then(|s| s.strip_suffix(".db"))
+    else {
+        return false;
+    };
+    let format = match stamp.len() {
+        15 => "%Y%m%d-%H%M%S", // Legacy second precision.
+        18 => AUTO_BACKUP_TIMESTAMP,
+        _ => return false,
+    };
+    // Chrono also accepts unpadded fields; rotation requires the exact spelling.
+    chrono::NaiveDateTime::parse_from_str(stamp, format)
+        .is_ok_and(|time| time.format(format).to_string() == stamp)
 }
 
 /// Age (seconds) of the most recent backup in `dir`, if any.
@@ -632,7 +647,7 @@ fn maybe_auto_backup(ws_path: &Path, db: &Database, config: AutoBackupConfig) {
     // `%3f` = ミリ秒。同一秒に複数バックアップ（連続復元の安全退避や、safety が
     // auto-backup と同秒）を書くと backup_to の rename が既存を上書きして世代を 1 つ失う
     // ため、サブ秒のエントロピを足して衝突を避ける（敵対レビュー minor）。
-    let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S%3f");
+    let ts = chrono::Utc::now().format(AUTO_BACKUP_TIMESTAMP);
     // gzip 圧縮バックアップ（Phase 2）。
     let dest = dir.join(format!("grimodex-{ts}.db.gz"));
     match db.quick_check() {
@@ -1504,6 +1519,27 @@ mod tests {
     }
 
     #[test]
+    fn auto_backup_requires_a_timestamp_even_for_restorable_files() {
+        for name in [
+            "grimodex-20260101-000000.db",
+            "grimodex-20260101-000000.db.gz",
+            "grimodex-20261231-235959123.db",
+            "grimodex-20261231-235959123.db.gz",
+        ] {
+            assert!(is_auto_backup_file(name), "{name}");
+        }
+        for name in [
+            "grimodex-pre-restore-20260101-000000123.db",
+            "grimodex-manual.db.gz",
+            "grimodex-20260230-000000.db",
+            "grimodex-20260101-0000001.db.gz",
+        ] {
+            assert!(is_backup_file(name), "{name}");
+            assert!(!is_auto_backup_file(name), "{name}");
+        }
+    }
+
+    #[test]
     fn newest_backup_age_ignores_content_addressed_alias_when_mixed_with_timestamp_backup() {
         let dir =
             std::env::temp_dir().join(format!("grimodex-auto-backup-age-{}", uuid::Uuid::new_v4()));
@@ -1534,10 +1570,12 @@ mod tests {
             "grimodex-c2zc-restore-fixture--sha256-{}.backup.db",
             "b".repeat(64)
         );
+        let safety = "grimodex-pre-restore-20260101-000300123.db";
         for name in [
             "grimodex-20260101-000000.db",
             "grimodex-20260101-000100.db.gz",
             "grimodex-20260101-000200.db",
+            safety,
             &alias,
         ] {
             std::fs::write(dir.join(name), name.as_bytes()).expect("write backup");
@@ -1548,6 +1586,7 @@ mod tests {
         assert!(!dir.join("grimodex-20260101-000000.db").exists());
         assert!(dir.join("grimodex-20260101-000100.db.gz").exists());
         assert!(dir.join("grimodex-20260101-000200.db").exists());
+        assert!(dir.join(safety).exists());
         assert!(dir.join(alias).exists());
 
         let _ = std::fs::remove_dir_all(dir);
