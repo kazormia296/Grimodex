@@ -122,7 +122,7 @@
     "fix": {
       "disablesRemoved": "Applying the fix removed {{count}} Lint disable(s)",
       "disablesRemovedBulk": "Applying fixes in bulk removed {{count}} Lint disable(s)",
-      "partialRuby": "This suggestion covers only part of the ruby base text and can’t be applied automatically.",
+      "partialRuby": "This can't be replaced automatically because it covers only part of the text that has ruby.",
       "sceneOpenRequired": "Open the scene before applying the fix"
     },
     "export": {

@@ -174,7 +174,8 @@ it.each([
       diag,
     ]);
     expect(toast.error).toHaveBeenCalledWith("置換できませんでした", {
-      description: "ルビの親文字の一部が対象のため、自動で置換できません。",
+      description:
+        "ルビの付いた文字の一部だけが対象のため、自動で置き換えられません。",
     });
   },
 );
