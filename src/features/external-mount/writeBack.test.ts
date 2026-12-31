@@ -1,4 +1,9 @@
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { changeUiLanguage } from "@/lib/i18n";
+import { IpcInvokeError } from "@/lib/tauri";
+
+vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
 
 const {
   mockReadExternalFile,
@@ -141,6 +146,49 @@ describe("writeBack mute", () => {
     await flushAllWriteBacksStrict();
     expect(mockWriteExternalFile).toHaveBeenCalledOnce();
     expect(useExternalRootStore.getState().conflicts).toEqual([]);
+  });
+
+  describe("書き戻しの失敗通知", () => {
+    afterEach(async () => {
+      vi.mocked(toast.error).mockClear();
+      await changeUiLanguage("ja");
+    });
+
+    async function failWrite(code: IpcInvokeError["code"], message: string) {
+      mockWriteExternalFile.mockRejectedValueOnce(
+        new IpcInvokeError("external_mount_write_file", {
+          code,
+          message,
+          retryable: false,
+          outcome: "failed",
+        }),
+      );
+      rememberDiskContent(sceneId, uri, "");
+      save("local");
+      await vi.advanceTimersByTimeAsync(500);
+      expect(mockWriteExternalFile).toHaveBeenCalledOnce();
+      expect(hasPendingWriteBack(sceneId)).toBe(true);
+    }
+
+    it.each([
+      [
+        "ja",
+        "外で内容が変わったため、書き込みませんでした。もう一度読み直してください。",
+      ],
+      [
+        "en",
+        "The file changed outside the app, so nothing was written. Reload it and try again.",
+      ],
+    ])("競合時に読み直しを案内する（%s）", async (language, message) => {
+      await changeUiLanguage(language);
+      await failWrite("EXTERNAL_MOUNT_WRITE_CONFLICT", "File changed");
+      expect(toast.error).toHaveBeenCalledExactlyOnceWith(message);
+    });
+
+    it("ファイルが無いときは競合を通知しない", async () => {
+      await failWrite("UNKNOWN", "ENOENT: no such file");
+      expect(toast.error).not.toHaveBeenCalled();
+    });
   });
 
   it.each(["読込み", "書込み"])(

@@ -1,3 +1,6 @@
+import { toast } from "sonner";
+import i18next from "@/lib/i18n";
+import { IpcInvokeError } from "@/lib/tauri";
 import { getNode, updateNode } from "@/features/tree/api";
 import { parseSourceUri } from "./sourceUri";
 import { pmJsonToMarkdown } from "./markdownBridge";
@@ -147,6 +150,12 @@ function startWriteBack(sceneId: string, draft: WriteBackDraft): Promise<void> {
     .catch((error: unknown) => {
       if (inFlightWrites.get(sceneId) === write) {
         failedWrites.set(sceneId, { draft, error });
+        if (
+          error instanceof IpcInvokeError &&
+          error.code === "EXTERNAL_MOUNT_WRITE_CONFLICT"
+        ) {
+          toast.error(i18next.t("externalMount.toast.writeConflict"));
+        }
       }
     })
     .finally(() => {
