@@ -28,6 +28,7 @@ pub enum PhaseFieldOptionResolution {
 pub enum PhaseFieldOptionUnresolvedReason {
     DefinitionUnavailable,
     OptionRemoved,
+    EmptySelection,
 }
 
 /// Resolve a stored dropdown label against the current definition options.
@@ -35,6 +36,12 @@ pub fn resolve_phase_field_option(
     label: &str,
     options: &[PhaseFieldOption],
 ) -> PhaseFieldOptionResolution {
+    if label.is_empty() {
+        return PhaseFieldOptionResolution::Unresolved {
+            label: label.to_owned(),
+            reason: PhaseFieldOptionUnresolvedReason::EmptySelection,
+        };
+    }
     let matching_refs: Vec<_> = options
         .iter()
         .filter(|option| option.label == label)
@@ -193,8 +200,7 @@ pub enum PhaseFieldReadError {
     Database(String),
 }
 
-/// Read one manually-scoped phase detail field and its target facet in a single
-/// read transaction. `definition_version` is the version observed by the caller.
+/// Resolve the supplied label against the current phase field definition.
 pub fn resolve_phase_field_value(
     db: &crate::Database,
     project_id: &str,
@@ -253,6 +259,8 @@ pub fn resolve_phase_field_value(
     Ok(resolve_phase_field_option(label, &options))
 }
 
+/// Read one manually-scoped phase detail field and its target facet in a single
+/// read transaction. `definition_version` is the version observed by the caller.
 pub fn read_phase_field_definition(
     db: &crate::Database,
     project_id: &str,
@@ -326,18 +334,27 @@ fn read_phase_field_definition_in_tx(
         return Err(PhaseFieldReadError::VersionChanged);
     }
 
-    let binding: Option<(String, String, String)> = conn
-        .query_row(
+    let mut statement = conn
+        .prepare(
             "SELECT facet_key, projection_kind, temporal_policy
              FROM codex_detail_semantic_bindings
              WHERE project_id = ?1 AND definition_id = ?2",
-            params![project_id, definition_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .optional()
         .map_err(|error| PhaseFieldReadError::Database(error.to_string()))?;
-    let (facet_key, projection_kind, temporal_policy) =
-        binding.ok_or(PhaseFieldReadError::NotManual)?;
+    let bindings = statement
+        .query_map(params![project_id, definition_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|error| PhaseFieldReadError::Database(error.to_string()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| PhaseFieldReadError::Database(error.to_string()))?;
+    let [(facet_key, projection_kind, temporal_policy)] = bindings.as_slice() else {
+        return Err(PhaseFieldReadError::NotManual);
+    };
     if temporal_policy != "manual-only" {
         return Err(PhaseFieldReadError::NotManual);
     }
@@ -346,9 +363,9 @@ fn read_phase_field_definition_in_tx(
         field_type,
         field_config,
         definition_version: version,
-        facet_key,
-        projection_kind,
-        temporal_policy,
+        facet_key: facet_key.clone(),
+        projection_kind: projection_kind.clone(),
+        temporal_policy: temporal_policy.clone(),
     })
 }
 
@@ -556,6 +573,156 @@ mod tests {
         assert_eq!(
             resolve_phase_field_value(&db, "p1", "phase1", "d4", 4, "主人公"),
             Err(PhaseFieldReadError::NotManual)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_rejects_multiple_bindings() -> anyhow::Result<()> {
+        let db = fixture()?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO codex_detail_semantic_bindings
+                 (id, project_id, definition_id, facet_key, projection_kind, temporal_policy, source, confirmed)
+                 VALUES ('b6', 'p1', 'd5', 'character.role.alt', 'enum', 'base-only', 'user', 1)",
+                [],
+            )?;
+            Ok(())
+        })?;
+        assert_eq!(
+            resolve_phase_field_value(&db, "p1", "phase1", "d5", 4, "主人公"),
+            Err(PhaseFieldReadError::NotManual)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_distinguishes_empty_selection() -> anyhow::Result<()> {
+        let db = fixture()?;
+        assert_eq!(
+            resolve_phase_field_value(&db, "p1", "phase1", "d5", 4, "")?,
+            PhaseFieldOptionResolution::Unresolved {
+                label: String::new(),
+                reason: PhaseFieldOptionUnresolvedReason::EmptySelection,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_reports_ambiguous_dropdown_label() -> anyhow::Result<()> {
+        let db = fixture()?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE codex_detail_definitions SET field_config = ?1 WHERE id = 'd5'",
+                [r#"{"options":["主人公","主人公"]}"#],
+            )?;
+            Ok(())
+        })?;
+        assert_eq!(
+            resolve_phase_field_value(&db, "p1", "phase1", "d5", 4, "主人公")?,
+            PhaseFieldOptionResolution::Ambiguous {
+                label: "主人公".into(),
+                option_refs: vec!["O001".into(), "O002".into()],
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_reports_removed_label_after_definition_update() -> anyhow::Result<()> {
+        let db = fixture()?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE codex_detail_definitions
+                 SET field_config = ?1, version = 5 WHERE id = 'd5'",
+                [r#"{"options":["主要人物"]}"#],
+            )?;
+            Ok(())
+        })?;
+        assert_eq!(
+            resolve_phase_field_value(&db, "p1", "phase1", "d5", 5, "主人公")?,
+            PhaseFieldOptionResolution::Unresolved {
+                label: "主人公".into(),
+                reason: PhaseFieldOptionUnresolvedReason::OptionRemoved,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_rejects_old_definition_version() -> anyhow::Result<()> {
+        let db = fixture()?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE codex_detail_definitions SET version = 5 WHERE id = 'd5'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        assert_eq!(
+            resolve_phase_field_value(&db, "p1", "phase1", "d5", 4, "主人公"),
+            Err(PhaseFieldReadError::VersionChanged)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_rejects_broken_dropdown_json() -> anyhow::Result<()> {
+        let db = fixture()?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE codex_detail_definitions SET field_config = ?1 WHERE id = 'd5'",
+                ["not-json"],
+            )?;
+            Ok(())
+        })?;
+        assert_eq!(
+            resolve_phase_field_value(&db, "p1", "phase1", "d5", 4, "主人公")?,
+            PhaseFieldOptionResolution::Unresolved {
+                label: "主人公".into(),
+                reason: PhaseFieldOptionUnresolvedReason::DefinitionUnavailable,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_rejects_empty_dropdown_options() -> anyhow::Result<()> {
+        let db = fixture()?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE codex_detail_definitions SET field_config = ?1 WHERE id = 'd5'",
+                [r#"{"options":[]}"#],
+            )?;
+            Ok(())
+        })?;
+        assert_eq!(
+            resolve_phase_field_value(&db, "p1", "phase1", "d5", 4, "主人公")?,
+            PhaseFieldOptionResolution::Unresolved {
+                label: "主人公".into(),
+                reason: PhaseFieldOptionUnresolvedReason::DefinitionUnavailable,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_rejects_non_dropdown_field_type() -> anyhow::Result<()> {
+        let db = fixture()?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE codex_detail_definitions SET field_type = 'text' WHERE id = 'd5'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        assert_eq!(
+            resolve_phase_field_value(&db, "p1", "phase1", "d5", 4, "主人公")?,
+            PhaseFieldOptionResolution::Unresolved {
+                label: "主人公".into(),
+                reason: PhaseFieldOptionUnresolvedReason::DefinitionUnavailable,
+            }
         );
         Ok(())
     }
