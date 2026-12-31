@@ -146,7 +146,11 @@ import {
   useExternalWriteStore,
 } from "./externalWriteStore";
 import { holdConflict, KeepInterruptedError } from "./keepConflictHold";
-import { mayRewriteDocument } from "./externalWriteFeedRead";
+import {
+  mayRewriteDocument,
+  registerDetailTarget,
+  registerDetailValues,
+} from "./externalWriteFeedRead";
 import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
@@ -1601,6 +1605,48 @@ describe("「保持」の途中の未通知の行の照合", () => {
         params: ["p1", 4, getRecorderSessionId()],
       },
     ]);
+  });
+
+  it("保持の宛先読みも登録済みの別欄だけを除き、組にならない項目通知は除かない", async () => {
+    const key = {
+      kind: "codex",
+      id: "detail-override:ph1:d1",
+      phaseId: null,
+      draftOnly: true,
+    } as const;
+    const close = registerDetailTarget({
+      key,
+      entryId: "c1",
+      definitionId: "d1",
+      dirty: () => true,
+      compare: vi.fn(),
+    });
+    const unregister = registerDetailValues({
+      projectId: "p1",
+      entryId: "c1",
+      byValueId: new Map([["v2", "d2"]]),
+    });
+    try {
+      useExternalWriteStore.getState().pushConflict({
+        documentKey: key,
+        sceneId: key.id,
+        domain: "codex",
+        opType: "phase.update",
+        entityId: "ph1",
+      });
+      const value = entity("detail", "v2", "detail.value.upsert");
+      const entry = entity("codex_entry", "c1", "entry.update");
+      h.table!.push(value, { ...entry, sequence: 10 });
+      const held = holdConflict(key);
+      await held.confirmRead();
+      expect(h.reads).toHaveLength(1);
+      expect(h.reads[0].columns).not.toContain("payload");
+      h.table!.push({ ...value, sequence: 11 }, { ...entry, sequence: 13 });
+      await interrupted(held.confirmRead());
+    } finally {
+      unregister();
+      close();
+    }
   });
 
   it("未通知の行で 1 回だけ取りやめ、帯の配列は変えず、押し直しと後の poll では止めない", async () => {
