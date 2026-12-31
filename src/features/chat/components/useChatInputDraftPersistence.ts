@@ -27,7 +27,6 @@ import {
   clearQueuedInput,
   draftScopeSlot,
   queuedInputReturn,
-  textDraft,
   putChatInputReturn,
   receiveChatInputReturns,
   stageReturnedDraft,
@@ -398,14 +397,16 @@ export function useChatInputDraftPersistence(
       if (!queued || binding.queued?.text === queued) return;
       // 次の手入力まで、通常稿と保存しない返却分を分けておく。
       const base = binding.queued?.base ?? editor.state.doc;
-      const rest = isDraftDocEmpty(base) ? [] : (base.toJSON().content ?? []);
-      editor.commands.setContent(
-        {
-          type: "doc",
-          content: [...(textDraft(queued).doc.content ?? []), ...rest],
-        },
-        { emitUpdate: false },
-      );
+      // 返却分だけを Markdown として読み、書きかけのメンションはノードのまま残す。
+      editor
+        .chain()
+        .setContent(queued, { emitUpdate: false })
+        .command(({ tr }) => {
+          if (!isDraftDocEmpty(base))
+            tr.insert(tr.doc.content.size, base.content);
+          return true;
+        })
+        .run();
       latestDocRef.current = editor.state.doc;
       binding.queued = { text: queued, base };
     },

@@ -1,3 +1,5 @@
+import { toast } from "sonner";
+import { aiFailureToastText, turnErrorText } from "./chatStoreSupport";
 import { getChatInputDraftPurges } from "@/features/chat/chatInputDraftPurge";
 import {
   draftScopeSlot,
@@ -19,8 +21,10 @@ export interface QueueTurn {
 }
 
 type Item = ChatState["queuedMessages"][number] & {
+  control?: TurnControl;
   prepare?: () => Promise<boolean>;
   overrideAgentMode?: boolean;
+  onCliNoResponse?: AgentRunSendOptions["_onCliNoResponse"];
 };
 
 export function createChatSendQueue({
@@ -63,11 +67,17 @@ export function createChatSendQueue({
     const items: Item[] = [];
     let pending: Item | undefined;
     const active = (): boolean => queues.get(sessionId) === queue && current();
-    const unsubscribe = subscribe(() => {
-      if (!active() || owner.aborted) restore();
+    let resume: (() => void) | undefined;
+    const unsubscribe = subscribe((state) => {
+      if (!active() || owner.aborted) {
+        restore();
+        // 通常の Mastra は会話切替を許す。列から開始した未受理の回だけを止める。
+        if (pending?.control) turnRuntime.coordinator.abort(pending.control);
+      } else if (!state.isLoadingSessions) resume?.();
     });
     const close = () => {
       unsubscribe();
+      resume?.();
       queues.delete(sessionId);
       publish();
     };
@@ -81,9 +91,20 @@ export function createChatSendQueue({
         remaining.map((item) => item.content).join("\n\n"),
       );
     }
-    async function advance(control: TurnControl, success: boolean) {
+    async function advance(
+      control: TurnControl,
+      success: boolean,
+    ): Promise<void> {
       if (owner !== control) return;
       if (!success || !active() || control.aborted) return restore();
+      // 一覧の読込だけでは会話は変わらない。準備中に開いた場合も読込後に再確認する。
+      while (active() && get().isLoadingSessions) {
+        await new Promise<void>((resolve) => {
+          resume = resolve;
+        });
+        resume = undefined;
+      }
+      if (!active()) return restore();
       const item = items.shift();
       if (!item) return close();
       pending = item;
@@ -91,11 +112,18 @@ export function createChatSendQueue({
       try {
         if (!active() || (item.prepare && !(await item.prepare())) || !active())
           return;
+        if (get().isLoadingSessions) {
+          pending = undefined;
+          items.unshift(item);
+          publish();
+          return advance(control, success);
+        }
         await run(
           item.content,
           undefined,
           {
             overrideAgentMode: item.overrideAgentMode,
+            _onCliNoResponse: item.onCliNoResponse,
             _onAccepted: () => {
               const next = turnRuntime.coordinator.current(sessionId);
               if (!next || !active()) return;
@@ -104,7 +132,7 @@ export function createChatSendQueue({
               if (!items.length) close();
             },
           },
-          () => pending !== item || active(),
+          { item, current: () => pending !== item || active() },
         );
       } finally {
         if (pending === item) restore();
@@ -130,13 +158,14 @@ export function createChatSendQueue({
     content: string,
     instruction?: string,
     options?: AgentRunSendOptions,
-    current?: () => boolean,
+    queued?: { item: Item; current(): boolean },
   ) {
     let owner: TurnControl | undefined;
     const turn: QueueTurn = {
-      current,
+      current: queued?.current,
       claim(control) {
         owner = control;
+        if (queued) queued.item.control = control;
         const state = get();
         const authority = captureSessionMutationAuthority(state);
         const { activeSceneId, threadFocusOverride } = state;
@@ -147,7 +176,6 @@ export function createChatSendQueue({
             live.activeSceneId === activeSceneId &&
             live.threadFocusOverride?.threadId ===
               threadFocusOverride?.threadId &&
-            !live.isLoadingSessions &&
             !live.isLoadingMessages &&
             isSessionMutationAuthorityCurrent(authority, live)
           );
@@ -161,7 +189,13 @@ export function createChatSendQueue({
     } finally {
       if (owner?.sessionId) {
         const queue = queues.get(owner.sessionId);
-        if (queue) void queue.advance(owner, success).catch(queue.restore);
+        if (queue)
+          void queue.advance(owner, success).catch((error) => {
+            queue.restore();
+            toast.error(
+              aiFailureToastText("chat.sendFailed", turnErrorText(error)),
+            );
+          });
       }
     }
   }
@@ -197,7 +231,7 @@ export function createChatSendQueue({
           }
           const owner = turnRuntime.coordinator.current(sessionId);
           const current = owner && turns.get(owner);
-          if (!owner?.transportStarted || owner.aborted || !current) {
+          if (!owner || owner.aborted || !current) {
             if (!options?._onQueued) return run(content, instruction, options);
             return;
           }
@@ -225,6 +259,7 @@ export function createChatSendQueue({
             sessionId,
             content,
             prepare: options?._prepareQueued,
+            onCliNoResponse: options?._onCliNoResponse,
             overrideAgentMode: options?.overrideAgentMode,
           });
           publish();

@@ -4436,6 +4436,119 @@ describe("useChatStore", () => {
       },
     );
 
+    it("会話一覧の再読込中に返答が終わっても、列を保ち読込後に送る", async () => {
+      const list = deferred<ChatSession[]>();
+      mockListSessions.mockReturnValueOnce(list.promise);
+      await chat().sendMessage("続き");
+      const loading = chat().loadSessions("scene-1");
+      try {
+        expect(chat().isLoadingSessions).toBe(true);
+        finish(0);
+        await first;
+        expect(returned()).toBeUndefined();
+        expect(chat().hasQueuedSend).toBe(true);
+        expect(streams).toHaveLength(1);
+      } finally {
+        list.resolve([session1, session2]);
+        await loading;
+      }
+      await vi.waitFor(() => expect(streams).toHaveLength(2));
+      finish(1);
+      await vi.waitFor(() => expect(chat().isStreaming).toBe(false));
+      expect(returned()).toBeUndefined();
+    });
+
+    it("列の送信準備中に一覧を開いても、再読込が済めば続ける", async () => {
+      const ready = deferred<boolean>();
+      const list = deferred<ChatSession[]>();
+      mockListSessions.mockReturnValueOnce(list.promise);
+      await chat().sendMessage("続き", undefined, {
+        _prepareQueued: () => ready.promise,
+      });
+      finish(0);
+      await first;
+      const loading = chat().loadSessions("scene-1");
+      ready.resolve(true);
+      await ready.promise;
+      list.resolve([session1, session2]);
+      await loading;
+      await vi.waitFor(() => expect(streams).toHaveLength(2));
+      expect(returned()).toBeUndefined();
+    });
+
+    it("次の返答の準備中に押した送信も列に積む", async () => {
+      const session = deferred<typeof session1>();
+      mockGetSessionForProject.mockReturnValueOnce(session.promise);
+      await chat().sendMessage("次");
+      finish(0);
+      await first;
+      await vi.waitFor(() => expect(chat().isStreaming).toBe(true));
+      const queued = vi.fn();
+      await chat().sendMessage("後続", undefined, { _onQueued: queued });
+      session.resolve(session1);
+      await vi.waitFor(() => expect(streams).toHaveLength(2));
+      expect(queued).toHaveBeenCalledOnce();
+      expect(chat().queuedMessages.map((item) => item.content)).toEqual([
+        "後続",
+      ]);
+    });
+
+    it("列から送った二件目が失敗したら後続だけを戻す", async () => {
+      await chat().sendMessage("次");
+      await chat().sendMessage("後続");
+      finish(0);
+      await vi.waitFor(() => expect(streams).toHaveLength(2));
+      streams[1].onError("network error");
+      await vi.waitFor(() => expect(returned()).toBe("後続"));
+      expect(streams).toHaveLength(2);
+      expect(chat().hasQueuedSend).toBe(false);
+    });
+
+    it.each(["方針", "利用制限"])(
+      "正常終了後の列の準備中に%sが変わったら送らない",
+      async (reason) => {
+        const { useLicenseStore } = await import("@/features/license/store");
+        const previous = useLicenseStore.getState();
+        const ready = deferred<boolean>();
+        const prepare = vi.fn(() => ready.promise);
+        try {
+          await chat().sendMessage("次", undefined, {
+            _prepareQueued: prepare,
+          });
+          await chat().sendMessage("後続");
+          finish(0);
+          await first;
+          expect(prepare).toHaveBeenCalledOnce();
+          if (reason === "方針") disableProjectChat();
+          else
+            useLicenseStore.setState({
+              licensingEnabled: true,
+              status: "revoked",
+            });
+          ready.resolve(true);
+          await vi.waitFor(() => expect(returned()).toBe("次\n\n後続"));
+          expect(streams).toHaveLength(1);
+        } finally {
+          useLicenseStore.setState(previous);
+        }
+      },
+    );
+
+    it("列の送信準備の例外を通知して文を戻す", async () => {
+      await chat().sendMessage("次", undefined, {
+        _prepareQueued: async () => {
+          throw new Error("保存エラー");
+        },
+      });
+      finish(0);
+      await first;
+      await vi.waitFor(() => expect(returned()).toBe("次"));
+      expect(toast.error).toHaveBeenCalledWith(
+        expect.stringContaining("保存エラー"),
+      );
+      expect(streams).toHaveLength(1);
+    });
+
     it("先頭の送信準備中に切り替えて戻っても、送信を再開しない", async () => {
       const ready = deferred<boolean>();
       const prepare = vi.fn(() => ready.promise);

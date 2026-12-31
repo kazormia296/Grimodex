@@ -317,14 +317,17 @@ export function createChatTurnStoreActions(
       const pathSend = begin?.();
       let turnSessionId = activeSessionId;
       let transportStarted = false;
+      const markTransportStarted = () => {
+        transportStarted = true;
+        sendControl.transportStarted = true;
+      };
       let observedResponseText = "";
       const captureTurn = turnLifecycle.createTurn(
         sendControl,
         turnRoute,
         view,
       );
-      const isCurrentTurn = (): boolean =>
-        turnCoordinator.isCurrent(sendControl);
+      const isCurrentTurn = () => turnCoordinator.isCurrent(sendControl);
       // 非同期処理後の切替を検出するため、作品 ID は全取得元で毎回照合する。
       const capturedProjectIsCurrent = (): boolean =>
         isCapturedProjectCurrent(turnProjectId, ports);
@@ -366,7 +369,7 @@ export function createChatTurnStoreActions(
       const mastraAuthorityLost = (): boolean =>
         turnRuntime.shouldAbortMastraTurn({
           explicitlyAborted: sendControl.aborted,
-          isCurrentTurn: isCurrentTurn(),
+          isCurrentTurn: isCurrentTurn() && queueTurn?.current?.() !== false,
           workspaceIsCurrent: capturedWorkspaceIsCurrent(),
           projectIsCurrent: capturedProjectIsCurrent(),
           chatPolicyAllows: !isAiFeatureBlockedByPolicy("chat"),
@@ -1068,8 +1071,9 @@ export function createChatTurnStoreActions(
                   fallbackSystem: systemPromptForAgent,
                   dismissNote: agentControl.userDismissMessage,
                   onSendAccepted: () => {
-                    transportStarted = true;
-                    sendControl.transportStarted = true;
+                    if (queueTurn?.current?.() === false)
+                      return void turnCoordinator.abort(sendControl);
+                    markTransportStarted();
                     sentSystemPromptForAgent = systemPromptForAgent;
                     captureTurn.notifyAccepted(options?._onAccepted);
                   },
@@ -1136,10 +1140,7 @@ export function createChatTurnStoreActions(
                     captureTurn.notifyAccepted(options?._onAccepted),
                   transitionToAgentRunning: () =>
                     turnCoordinator.transition(sendControl, "agent-running"),
-                  markTransportStarted: () => {
-                    transportStarted = true;
-                    sendControl.transportStarted = true;
-                  },
+                  markTransportStarted,
                   startAgentRun: agentRun?.startFor(tokenBudget, maxToolCalls),
                   canScheduleQuiescenceMutation,
                   shouldAbortTurn,
@@ -1956,8 +1957,7 @@ export function createChatTurnStoreActions(
             captureTurn.notifyAccepted(options?._onAccepted);
             assertTurnAuthority();
             turnCoordinator.transition(sendControl, "streaming");
-            transportStarted = true;
-            sendControl.transportStarted = true;
+            markTransportStarted();
           };
           if (mastraChat && !isCodexAppServer && !isCliExec) {
             mastraTurnAdmitted = true;

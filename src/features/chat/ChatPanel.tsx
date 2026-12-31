@@ -12,6 +12,7 @@ import {
   useState,
   useRef,
   useEffect,
+  useLayoutEffect,
   useSyncExternalStore,
   useCallback,
   useMemo,
@@ -598,6 +599,10 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
   const egressNonSceneClosed = egressClosure === "nonScene";
   const egressSendClosed =
     egressNonSceneClosed || egressClosure === "newConversation";
+  const egressSendClosedRef = useRef(egressSendClosed);
+  useLayoutEffect(() => {
+    egressSendClosedRef.current = egressSendClosed;
+  }, [egressSendClosed]);
   const scopeAnchorId = useChatStore((s) => s.scopeAnchorId);
   const currentScopeAnchor =
     scopeAnchor &&
@@ -974,7 +979,10 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
               activeSceneId,
               scopeAnchorId,
             );
-            return awaitChatComposerAuthority(authority);
+            return (
+              (await awaitChatComposerAuthority(authority)) &&
+              !(PROFILE_ACTIVATION_UI_ENABLED && egressSendClosedRef.current)
+            );
           },
         });
         return queued;

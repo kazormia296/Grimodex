@@ -211,6 +211,31 @@ it.each([
   expect(editor.getText()).toBe("質問B");
 });
 
+it("順番待ちから送った二件目の CLI が無応答なら、仮行を消して入力欄に戻す", async () => {
+  render(<ChatPanel />);
+  const { editor } = screen.getByRole("textbox") as HTMLElement & {
+    editor: Editor;
+  };
+  const calls = vi.mocked(cliApi.sendCliChatStream).mock.calls;
+  for (const text of ["最初", "続き"]) {
+    act(() => {
+      editor.commands.insertContent(text);
+    });
+    await act(async () => fireEvent.click(screen.getByTestId("chat-send")));
+    expect(editor.isEmpty).toBe(true);
+  }
+  await act(async () => {
+    calls[0][2].onTextDelta("返答");
+    calls[0][2].onDone({ stopReason: "end_turn" });
+  });
+  await expectSettled(() => expect(calls).toHaveLength(2));
+  await act(async () => calls[1][2].onError("ENOENT"));
+  await expectSettled(() => expect(state().error).toBe("ENOENT"));
+  expect(editor.getText()).toBe("続き");
+  expect(state().messages.map((m) => m.content)).not.toContain("続き");
+  expect(calls).toHaveLength(2);
+});
+
 it("順番待ちは Enter とボタンの両方から受け、停止で書きかけの前に戻す", async () => {
   render(<ChatPanel />);
   const { editor } = screen.getByRole("textbox") as HTMLElement & {

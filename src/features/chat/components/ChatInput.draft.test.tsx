@@ -154,6 +154,44 @@ describe("ChatInput の書きかけの保存", () => {
     }
   });
 
+  it("順番待ちに入れられないメンションは Enter とボタンの後も欄に残る", async () => {
+    useChatStore.setState({ isStreaming: true });
+    const onSend = vi.fn(async () => true);
+    const { editor, setDisabled } = renderInput(onSend);
+    setDisabled(true);
+    act(() => {
+      editor().commands.insertContent([
+        {
+          type: "mention",
+          attrs: { id: "scene-a", label: "場面", kind: "scene" },
+        },
+        { type: "text", text: "の続き" },
+      ]);
+    });
+    const doc = editor().getJSON();
+    await act(async () => {
+      editor().commands.keyboardShortcut("Enter");
+    });
+    await act(async () => fireEvent.click(screen.getByTestId("chat-send")));
+    expect(onSend).not.toHaveBeenCalled();
+    expect(editor().getJSON()).toEqual(doc);
+  });
+
+  it("順番待ちから戻した Markdown を再送しても記号をエスケープしない", async () => {
+    const onSend = vi.fn(async () => true);
+    const { editor } = renderInput(onSend);
+    act(() => {
+      editor().commands.insertContent("書きかけ");
+      returnQueuedInput(TARGET, 0, "**強調**");
+    });
+    expect(editor().getHTML()).toContain("<strong>強調</strong>");
+    await act(async () => fireEvent.click(screen.getByTestId("chat-send")));
+    expect(onSend).toHaveBeenCalledWith(
+      "**強調**\n\n書きかけ",
+      expect.anything(),
+    );
+  });
+
   it("順番待ちに通常の返却稿が届いても、通常の稿だけを保存する", () => {
     const { editor } = renderInput(async () => true);
     act(() => {
