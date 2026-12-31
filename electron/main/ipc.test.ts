@@ -10181,6 +10181,35 @@ describe("NIR-1 router sender binding", () => {
       expect(pin).not.toHaveBeenCalled();
     });
 
+    it.each([false, true])(
+      "開閉 %s で接続先の照合値だけを外し、呼び出し元の情報は保つ",
+      async (open) => {
+        const { invoke, send, settings, identity } = setup(open);
+        Object.assign(settings.openaiCompatibleEndpoints[0], {
+          baseUrl: "https://example.org/v1",
+        });
+        const data = {
+          ...args,
+          provider: "openai-compatible",
+          endpointId: "selected",
+        };
+        expect(
+          await invoke({
+            ...data,
+            expectedOpenaiCompatibleBaseUrl: "https://example.org/v1",
+          }),
+        ).toStrictEqual({ ok: true, value: reply });
+        expect(send).toHaveBeenCalledExactlyOnceWith(data, settings, "fixture");
+        expect(send.mock.calls[0][0]).not.toHaveProperty(
+          "expectedOpenaiCompatibleBaseUrl",
+        );
+        expect(send.mock.calls[0][0]).toHaveProperty(
+          "callerIdentity",
+          identity,
+        );
+      },
+    );
+
     it.each([
       ["素", {}],
       [

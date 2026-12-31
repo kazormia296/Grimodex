@@ -16,6 +16,9 @@ import {
   getPromptCatalog,
 } from "@/prompts/index";
 import { resolveRoleSendOverride } from "./modelRouting";
+import { useAiSettingsStore } from "./store";
+import type { ResolvedChatTurnRoute } from "./turn/resolveTurnRoute";
+import { getOpenaiCompatibleEndpoints, type AiSettings } from "./types";
 import { sanitizeSceneContent } from "./contextBuilder";
 import { loadSingleShotTransport } from "./lazyTransportApi";
 
@@ -92,43 +95,79 @@ export async function generateSynopsisFromContent(
     .join("\n");
 }
 
-/**
- * セッションタイトルを軽量モデルで自動生成する (P1-2)
- * Returns the generated title, or null if generation failed.
- */
+// active や先頭への代替を許さず、同じ ID の URL・API 版の変更も検出する。
+function titleEndpoint(settings: AiSettings, id: string | null) {
+  return getOpenaiCompatibleEndpoints(settings).find(
+    (endpoint) => endpoint.id === id,
+  );
+}
+
+export type SessionTitleRoute = ResolvedChatTurnRoute & {
+  readonly isTitleRoleCurrent?: () => boolean;
+};
+
+/** 送信開始時の題名ロール、未指定なら返事の経路を使う。取得できないときは呼び手が仮題を付ける。 */
 export async function generateSessionTitle(
   userMessage: string,
   assistantReply: string,
-  model: string,
+  route: SessionTitleRoute | null,
   lang = "ja",
   projectId?: string | null,
 ): Promise<string | null> {
-  let titleProjectId: string;
-  const allow = () =>
-    !isAiFeatureBlockedByPolicy("chat", titleProjectId) &&
-    !isWriteRestrictedByLicense();
+  // CLI 自体は単発送信に対応しない。応答後に追加された HTTP ロールも使わない。
+  if (!route || route.provider === "cli") return null;
   try {
-    titleProjectId = requireAuditProjectId(
+    const titleProjectId = requireAuditProjectId(
       projectId ?? useTreeStore.getState().projectId,
     );
+    const endpoint =
+      route.provider === "openai-compatible"
+        ? titleEndpoint(route.effectiveSettings, route.resolvedEndpointId)
+        : undefined;
+    const baseUrl = endpoint?.baseUrl?.trim();
+    const allow = () => {
+      if (
+        isAiFeatureBlockedByPolicy("chat", titleProjectId) ||
+        isWriteRestrictedByLicense()
+      )
+        return false;
+      const settings = useAiSettingsStore.getState().settings;
+      if (!settings || route.isTitleRoleCurrent?.() === false) return false;
+      if (!route.provider?.trim() || !route.model.trim()) return false;
+      if (route.provider === "openai-compatible") {
+        const current = titleEndpoint(settings, route.resolvedEndpointId);
+        return (
+          !!route.resolvedEndpointId?.trim() &&
+          !!baseUrl &&
+          current?.baseUrl?.trim() === baseUrl &&
+          (current.apiVariant ?? null) === (endpoint?.apiVariant ?? null)
+        );
+      }
+      if (route.provider === "ollama") {
+        return (
+          !!route.resolvedOllamaEndpoint &&
+          settings.ollamaEndpoint?.trim() === route.resolvedOllamaEndpoint
+        );
+      }
+      if (route.provider === "openrouter") {
+        // 固定する上流は、送る時の設定から付く。
+        return (
+          (settings.openrouterProviderPin ?? null) ===
+          (route.effectiveSettings.openrouterProviderPin ?? null)
+        );
+      }
+      return true;
+    };
     if (!allow()) return null;
-  } catch {
-    return null;
-  }
-  try {
-    // 開始時の権限確認の後に読む。日本語の読込に失敗したら、代わりの題（null）に落とす。
     if (lang !== "en") await ensurePromptsForLanguage(lang);
     const { invokeSingleShotChat } = await loadSingleShotTransport();
-    // 機能別モデル: session_title ロールが設定されていればそれを使い、未設定なら
-    // 呼び出し側が渡した既定モデル(model)へフォールバック（thinking/usage 表示用）。
-    // 実生成は invoke の model 引数（roleModel ?? null）で決まり、null は Rust 側で
-    // settings.model に解決される＝未設定時 byte-identical。
-    const ov = resolveRoleSendOverride("session_title");
-    const effectiveModel = ov.model ?? model;
     const thinkingParams = buildThinkingParams(
-      effectiveModel,
+      route.model,
       getEffortForTask("session_title"),
       "omitted",
+      route.effectiveSettings.thinkingEnabled,
+      route.effectiveSettings,
+      route.apiVariant,
     );
     if (englishPromptsPending(lang)) await ensurePromptsForLanguage(lang);
     const messages = [
@@ -147,20 +186,26 @@ export async function generateSessionTitle(
         effort: thinkingParams.effort ?? null,
         reasoningEnabled: thinkingParams.reasoningEnabled ?? null,
         reasoningEffort: thinkingParams.reasoningEffort ?? null,
-        apiVariant: ov.apiVariant,
-        model: ov.model,
-        provider: ov.provider,
-        endpointId: ov.endpointId,
+        provider: route.provider,
+        model: route.model,
+        apiVariant: route.apiVariant,
+        endpointId: route.resolvedEndpointId,
+        expectedOllamaEndpoint: route.resolvedOllamaEndpoint,
+        ...(baseUrl && { expectedOpenaiCompatibleBaseUrl: baseUrl }),
       },
       {
         projectId: titleProjectId,
         pathId: "session_title",
-        ipcDispatchGuard: { allow, cancellationReason: "send-authority-lost" },
+        ipcDispatchGuard: {
+          allow,
+          cancellationReason: "send-authority-lost",
+        },
       },
     );
     void recordAiUsage({
       surface: "session_title",
-      model: effectiveModel,
+      model: route.model,
+      provider: route.provider,
       projectId,
       tokensIn: response.inputTokens,
       tokensOut: response.outputTokens,
