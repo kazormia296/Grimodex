@@ -124,6 +124,8 @@ function duplicateAliasColumn(
   raw: string | null | undefined,
 ): string | undefined {
   if (raw == null) return undefined;
+  // 文字列でない値は、詳細の画面の読み方の対象外なので、そのまま渡す（従来どおり）。
+  if (typeof raw !== "string") return raw;
   const { values, labels } = detailAliases(raw);
   if (values === null || values.every((value) => typeof value === "string")) {
     return raw;
