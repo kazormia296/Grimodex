@@ -168,7 +168,7 @@ async function openFixture({
 }: {
   approvalRuns?: Parameters<typeof createAgentRunRecorder>[0]["approvalRuns"];
   route?: TurnFixture["route"];
-  /** 回の開始時の記憶設定。記憶が無効な回は、承認の対象の引数を台帳に残さない。 */
+  /** 回の開始時の記憶設定。mastra の回で記憶が無効なら、承認の対象の引数を台帳に残さない（legacy は記憶に関係なく残す）。 */
   mastraMemoryEnabled?: boolean;
   projectId?: string;
   readPersistence?: boolean;
