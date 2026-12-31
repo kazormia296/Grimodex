@@ -50,6 +50,8 @@ const NO_GROUP_MODES = new Set<ShowMode>([
 export interface DeriveColumnsOpts {
   /** Tag name used as the Subplot label (default: "subplot") */
   subplotTagName?: string;
+  /** Called once per malformed tag cache used by the filter. */
+  onInvalidTags?: () => void;
   /** Entry IDs in the active Custom set */
   customEntryIds?: string[];
   /** Entry IDs to place first (pinned columns) */
@@ -60,13 +62,29 @@ export interface DeriveColumnsOpts {
   collapsedTypeSections?: string[];
 }
 
-function parseTags(tagsCache: string | null | undefined): string[] {
-  if (!tagsCache) return [];
+function parseTags(
+  tagsCache: string | null | undefined,
+  onInvalidTags?: () => void,
+): string[] {
+  if (tagsCache == null) return [];
+  let tags: unknown;
   try {
-    return JSON.parse(tagsCache) as string[];
+    tags = JSON.parse(tagsCache);
   } catch {
+    tags = null;
+  }
+  if (!Array.isArray(tags)) {
+    onInvalidTags?.();
     return [];
   }
+
+  const names: string[] = [];
+  for (const tag of tags) {
+    const name: unknown = typeof tag === "string" ? tag : tag?.name;
+    if (typeof name === "string" && name) names.push(name);
+  }
+  if (names.length !== tags.length) onInvalidTags?.();
+  return names;
 }
 
 /**
@@ -101,7 +119,9 @@ export function deriveColumns(
     // subplot mode: lore type + matching subplot tag
     filtered = allEntries.filter((e) => {
       if (e.type !== "lore") return false;
-      return parseTags(e.tagsCache).includes(subplotTagName);
+      return parseTags(e.tagsCache, opts.onInvalidTags).includes(
+        subplotTagName,
+      );
     });
   } else {
     const typeFilter = MODE_TYPE_MAP[showMode] ?? null;
@@ -117,7 +137,7 @@ export function deriveColumns(
     !NO_GROUP_MODES.has(showMode)
   ) {
     filtered = filtered.filter((e) => {
-      const tags = parseTags(e.tagsCache);
+      const tags = parseTags(e.tagsCache, opts.onInvalidTags);
       return tagFilter.every((t) => tags.includes(t));
     });
   }

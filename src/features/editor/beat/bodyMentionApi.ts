@@ -1,7 +1,7 @@
 import { db } from "@/db/client";
 import { sceneCodexMentions, treeNodes } from "@/db/schema";
 import { and, eq, exists, notInArray, sql, type SQL } from "drizzle-orm";
-import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
+import { extractTextNodesOnly } from "@/features/codex/prosemirrorTextExtractor";
 import { findMentionedEntriesAsync } from "@/features/codex/rustMatcher";
 import type { CodexMatchTarget } from "@/features/codex/codexMatcher";
 import { bumpMatrixDataVersion } from "@/features/matrix/matrixDataVersion";
@@ -36,7 +36,7 @@ export async function upsertSceneBodyMentions(
   if (allEntries.length === 0) return;
 
   markStart("bodyMention.extractPlainText");
-  const text = extractPlainText(docJsonStr);
+  const text = extractTextNodesOnly(docJsonStr);
   markEnd("bodyMention.extractPlainText");
 
   markStart("bodyMention.findMentionedEntriesAsync");

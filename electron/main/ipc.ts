@@ -233,6 +233,11 @@ const RENDERER_CHRONICLE_COMMANDS = new Set([
 ]);
 
 const HUMAN_ONLY_CANONICAL_WRITER_COMMANDS = new Set([
+  "plot_thread_plan_create",
+  "plot_thread_plan_update",
+  "plot_thread_plan_delete",
+  "plot_thread_plan_delete_snapshot",
+  "plot_thread_plan_restore_snapshot",
   "agent_scene_event_set_kind",
   "narrative_author_order_create",
   "narrative_author_order_cancel",
@@ -2059,7 +2064,12 @@ export function bindRendererAuthorityForIpc(
   onCapability?: (capability: AgentAuthorityCapabilityRecord) => void,
   legacyApprovalEnabled = false,
 ): CommandArgs {
-  if (cmd.startsWith("plot_thread_")) return bindPlotHistoryLineage(cmd, args);
+  if (
+    cmd.startsWith("plot_thread_") &&
+    !HUMAN_ONLY_CANONICAL_WRITER_COMMANDS.has(cmd)
+  ) {
+    return bindPlotHistoryLineage(cmd, args);
+  }
   const directPayloadCommand =
     cmd === "foreshadow_setup_create_ai" ||
     cmd === "narrative_extraction_discard_unreadable_d4_proposal";
@@ -2159,6 +2169,17 @@ export function bindRendererAuthorityForIpc(
       delete payloadForBinding[key];
   }
   const boundPayload = bindCanonicalAuthorityContext(payloadForBinding, route);
+  if (
+    cmd === "plot_thread_plan_delete_snapshot" ||
+    cmd === "plot_thread_plan_restore_snapshot"
+  ) {
+    boundPayload.deletion = bindPlotHistoryLineage(
+      "plot_thread_delete_snapshot",
+      {
+        payload: payload.deletion,
+      },
+    ).payload;
+  }
   // The approval exchange owns Native's optional expected snapshot.
   if (RENDERER_CHRONICLE_COMMANDS.has(cmd)) delete boundPayload.expected;
   if (cmd === "agent_scene_event_set_kind") {
