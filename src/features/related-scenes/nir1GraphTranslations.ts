@@ -13,6 +13,7 @@ export const NIR1_GRAPH_TRANSLATIONS = {
   ja: {
     graphOnlyMark: "Graph",
     graphOnlyMarkLabel: "Graph が関係づけた Scene",
+    listHeading: "関係でつながるほかの場面",
     pathHeading: "Graph の経路",
     pathHop: "{{hop}} 段",
     relationEvidence: "関係の根拠",
@@ -40,6 +41,7 @@ export const NIR1_GRAPH_TRANSLATIONS = {
   en: {
     graphOnlyMark: "Graph",
     graphOnlyMarkLabel: "A Scene related by Graph",
+    listHeading: "Other related scenes",
     pathHeading: "Graph path",
     pathHop: "{{hop}} hop",
     relationEvidence: "Relation evidence",

@@ -57,4 +57,15 @@ describe("Related Scenes Graph translations", () => {
       en.relatedScenes.rank,
     );
   });
+
+  it("register the separate list heading in ja and en", () => {
+    ensureNir1GraphTranslations();
+    const key = "relatedScenes.graph.listHeading";
+    expect(i18next.getResource("ja", "translation", key)).toBe(
+      "関係でつながるほかの場面",
+    );
+    expect(i18next.getResource("en", "translation", key)).toBe(
+      "Other related scenes",
+    );
+  });
 });
