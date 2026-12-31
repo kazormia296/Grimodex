@@ -165,6 +165,7 @@ export interface MastraAgentTurnInput {
       readonly assistantMessageId: string;
       readonly getCounts?: (nextSend: number | null) => MemoryStepCounts;
     };
+    readonly onMissingExposure?: () => void;
     readonly isLimitResponse?: () => boolean;
     readonly authorWorkingMemoryEnabled?: boolean;
     readonly summary?: {
@@ -642,6 +643,7 @@ function createRuntime(
           input.signal,
           providerIdsBySdkId,
           memory.durableRun.getCounts,
+          memory.onMissingExposure,
         );
       const bindings = input.bindings ?? [];
       const bindingNames = bindings.map(({ name }) => name);

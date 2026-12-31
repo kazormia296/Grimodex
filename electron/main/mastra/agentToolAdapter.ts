@@ -48,7 +48,7 @@ export function createMastraAgentTools(input: {
   readonly isTurnStopped?: () => boolean;
   readonly steps?: Pick<
     ReturnType<typeof createDurableMemorySteps>,
-    "fill" | "assertWritable" | "stopped"
+    "fill" | "canExecute" | "stopped"
   >;
   readonly onToolStart?: (event: {
     readonly toolCallId: string;
@@ -97,7 +97,9 @@ export function createMastraAgentTools(input: {
             input.onToolStart?.({ toolCallId, toolName: name });
             if (
               binding === undefined ||
-              input.isToolDeclared?.(name) === false
+              input.isToolDeclared?.(name) === false ||
+              (!binding.readOnly &&
+                input.steps?.canExecute(toolCallId, name) === false)
             ) {
               const message = `Tool not available this turn: ${name}`;
               input.onToolResult?.({
@@ -119,9 +121,6 @@ export function createMastraAgentTools(input: {
               throw new Error(value);
             }
 
-            // SDK は前の道具の保存失敗を拾って次の道具を実行し得る。
-            if (!binding.readOnly)
-              input.steps?.assertWritable(toolCallId, name);
             let result: Awaited<ReturnType<typeof binding.execute>>;
             try {
               result = await binding.execute(args, {

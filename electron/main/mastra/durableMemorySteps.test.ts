@@ -783,7 +783,60 @@ it("承認対象だけ引数を残し、読んだ版は結果と同じ段に渡�
   expect(JSON.stringify(send.mock.calls)).not.toContain("phaseVersion");
 });
 
-it.each(["保存失敗", "計数失敗", "項目の版なし"])(
+it("版のない読みを保存し、同じ応答と後の段で書込みだけを断る", async () => {
+  const f = durableTurnFixture();
+  const write = vi.fn<MastraAgentToolBinding["execute"]>();
+  const readName = "get_codex_entry";
+  const writeName = "create_foreshadow";
+  const batch = (names: string[]) => ({
+    stopReason: "tool_use",
+    blocks: names.map((name) => ({ ...toolCall(name, "entry"), name })),
+  });
+  const nextRead = vi.fn(async () => ({
+    text: "no entries",
+    summary: "",
+    tokensUsed: 1,
+    exposure: [],
+  }));
+  const send = vi
+    .fn<AgentSend>()
+    .mockResolvedValueOnce(batch([readName, writeName, "get_scene"]))
+    .mockResolvedValueOnce(batch(["search_codex", writeName]))
+    .mockResolvedValue(finished);
+  await f.run(send, [
+    { name: readName, description: "read", readOnly: true, execute: f.execute },
+    {
+      name: "get_scene",
+      description: "read",
+      readOnly: true,
+      execute: f.execute,
+    },
+    {
+      name: "search_codex",
+      description: "read",
+      readOnly: true,
+      execute: nextRead,
+    },
+    { name: writeName, description: "write", execute: write },
+  ]);
+  expect(f.execute).toHaveBeenCalledTimes(2);
+  expect(nextRead).toHaveBeenCalledOnce();
+  expect(write).not.toHaveBeenCalled();
+  const fills = f.memoryStepFill.mock.calls.map(([fill]) => fill);
+  expect(fills[0]).not.toHaveProperty("exposure");
+  expect(fills).toMatchObject([
+    { toolCallId: readName, result: "scene text", sourceBasis: f.sourceBasis },
+    { toolCallId: writeName, result: { type: "error-text" } },
+    { toolCallId: "get_scene", result: "scene text" },
+    { toolCallId: "search_codex", result: "no entries", exposure: [] },
+    { toolCallId: writeName, result: { type: "error-text" } },
+  ]);
+  expect(f.memoryStepClose).toHaveBeenCalledTimes(2);
+  expect(send).toHaveBeenCalledTimes(3);
+  expect(f.memoryMessageWrite).toHaveBeenCalledOnce();
+});
+
+it.each(["保存失敗", "計数失敗"])(
   "読みの%sで同じ応答の書込みを止める",
   async (cause) => {
     const f = durableTurnFixture();
@@ -792,7 +845,7 @@ it.each(["保存失敗", "計数失敗", "項目の版なし"])(
       summary: "",
       tokensUsed: 1,
     }));
-    const name = cause === "項目の版なし" ? "get_codex_entry" : "get_scene";
+    const name = "get_scene";
     if (cause === "計数失敗")
       f.onToolResult.mockImplementationOnce(() => {
         throw new Error("MASTRA_AGENT_TOOL_RESULT_TOKENS_INVALID");

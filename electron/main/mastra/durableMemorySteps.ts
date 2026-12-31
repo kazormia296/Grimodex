@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
 import type { IterationCompleteContext } from "@mastra/core/agent";
-import { M4_READ_TOOL_NAMES } from "../../shared/agentReadToolDefinitions.js";
-import { AGENT_RUN_TOOL_EXPOSURE } from "../../shared/agentRunToolExposure.js";
 import { MASTRA_APPROVAL_TOOLS } from "../agentApprovalProtectedTools.js";
 import { canonical, sameJsonValue } from "./agentLanguageModel.js";
 import type { AgentWireBlock } from "./agentWire.js";
+import {
+  durableReadTools,
+  missingCodexExposure,
+} from "./durableMemoryHistory.js";
 import type {
   MemoryStepCounts,
   MemoryStepFill,
@@ -13,11 +15,6 @@ import type {
 } from "./napiMemoryBackend.js";
 
 type ToolResult = string | { type: "error-text"; value: string };
-const codexReads = new Set<string>(
-  M4_READ_TOOL_NAMES.filter(
-    (name) => AGENT_RUN_TOOL_EXPOSURE[name] === "codex",
-  ),
-);
 
 /** One instance per SDK generate. Only the completed iteration may release the next send. */
 export function createDurableMemorySteps(
@@ -27,6 +24,7 @@ export function createDurableMemorySteps(
   signal: AbortSignal,
   providerIdsBySdkId: ReadonlyMap<string, string>,
   getCounts?: (nextSend: number | null) => MemoryStepCounts,
+  onMissingExposure?: () => void,
 ) {
   const providerId = (id: string) => providerIdsBySdkId.get(id) ?? id;
   const expected = new Map<
@@ -39,6 +37,7 @@ export function createDurableMemorySteps(
     }
   >();
   let failure: Error | undefined;
+  let missingExposure = false;
   let stepNumber = 0;
   let filled = 0;
   const stepKey = () => ({
@@ -79,11 +78,13 @@ export function createDurableMemorySteps(
 
   return {
     assertReady,
-    assertWritable(id: string, name: string) {
+    canExecute(id: string, name: string) {
+      // 保存失敗は回を止める。版の欠けは道具を断り、その結果も段に残す。
       assertHealthy();
       // 逐次実行なので、計数などで fill まで届かなかった読みもここで分かる。
       if (callFor(id, name).index !== filled)
         throw fail(new Error("MASTRA_MEMORY_STEP_INCOMPLETE"));
+      return !missingExposure || durableReadTools.has(name);
     },
     stopped() {
       fail(new Error("MASTRA_MEMORY_STEP_NOT_FILLED_ON_STOP"));
@@ -141,8 +142,6 @@ export function createDurableMemorySteps(
       try {
         signal.throwIfAborted();
         const call = callFor(toolCallId, name);
-        if (typeof result === "string" && codexReads.has(name) && !exposure)
-          throw new Error("MASTRA_MEMORY_STEP_FAILED");
         checkReceipt(
           await backend.memoryStepFill({
             ...stepKey(),
@@ -157,6 +156,10 @@ export function createDurableMemorySteps(
             }),
           }),
         );
+        if (!missingExposure && missingCodexExposure(name, result, exposure)) {
+          missingExposure = true;
+          onMissingExposure?.();
+        }
         call.result = result;
         filled++;
       } catch (error) {

@@ -113,6 +113,25 @@ describe("Mastra completed-batch history", () => {
     },
   );
 
+  it("版を返せない Codex の読みが一段でもあれば再開用の履歴を送らない", async () => {
+    const send = vi.fn();
+    const codex = { ...read, toolName: "get_codex_entry" };
+    const replay = (call: SavedMastraStep["calls"][number]) =>
+      restore({
+        toolNames: new Set([read.toolName, codex.toolName]),
+        lastCompletedStep: 3,
+        steps: [step(1), step(2, [call]), step(3)],
+      }).then(send);
+    await expect(replay(codex)).rejects.toThrow(
+      "MASTRA_MEMORY_REENTRY_HISTORY_INVALID",
+    );
+    expect(send).not.toHaveBeenCalled();
+    // 露出なしとは違い、対象がないと分かった読みや失敗は再開を妨げない。
+    await replay({ ...codex, exposure: [] });
+    await replay({ ...codex, result: { type: "error-text", value: "error" } });
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
   it("refuses the whole prefix when a source has become hidden", async () => {
     const evaluate = vi
       .fn<Evaluate>()

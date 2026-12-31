@@ -562,6 +562,7 @@ interface Turn {
   writeDispatched: boolean;
   recordingStarted?: { runId: string; modelId: string };
   recordingRefused: boolean;
+  missingExposure?: boolean;
   approval?: ReturnType<typeof createMastraApproval>;
   readOnlyContinuation?: boolean;
   memorySaveFailed: boolean;
@@ -1627,7 +1628,7 @@ export function createMastraTurnOwner(
         }
         assertActionLive(turn);
       }
-      if (turn.recordingRefused) return response;
+      if (turn.recordingRefused || turn.missingExposure) return response;
       if (turn.approval) {
         await turn.approval
           .observe(
@@ -3674,6 +3675,9 @@ export function createMastraTurnOwner(
               memory: {
                 backend: scopedBackend,
                 isLimitResponse: () => loopState.limitMessageInserted,
+                onMissingExposure: () => {
+                  turn.missingExposure = true;
+                },
                 onSaveOutcome: ({ refusedNewMessages, failedMessages }) => {
                   saveThrew = failedMessages > 0;
                   if (refusedNewMessages > 0 || failedMessages > 0)

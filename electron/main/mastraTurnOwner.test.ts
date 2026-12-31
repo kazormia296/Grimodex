@@ -4827,6 +4827,59 @@ describe("M4 read bindings (T-b)", () => {
     expect(h.types()).toEqual([...audit, ...audit]);
   });
 
+  it("版を返せない読みの後は、次の応答で書込み許可を発行せず読みを続ける", async () => {
+    const request = startRequest(TURN_A, {
+      tools: ["get_codex_entry", "create_foreshadow", "get_scene"],
+    });
+    const issue = vi.fn<
+      NonNullable<MastraTurnOwnerOptions["issueWriteCapabilities"]>
+    >(async (_, __, response) => response);
+    const execute = vi.fn(async () => ({
+      text: "read",
+      summary: "read",
+      tokensUsed: 1,
+    }));
+    const h = harness({
+      memoryOwner: new MemoryRuntimeOwner({
+        memoryResourceRead: async () => '{"id":"resource"}',
+        memoryThreadRead: async () =>
+          JSON.stringify({ id: request.chatSessionId, resourceId: "resource" }),
+        memoryMessageRead: async () =>
+          '{"messages":[],"page":0,"perPage":10,"hasMore":false,"total":0}',
+        memoryMessageWrite: async ({ messages }: { messages: unknown[] }) =>
+          JSON.stringify({ messages }),
+        ...memoryStepMocks(request.chatMessageId),
+      } as unknown as NativeMemoryBackend),
+      memoryRunRecorder: admittedMemoryRun,
+      nativeMemoryMethods: memorySettings(true),
+      issueWriteCapabilities: issue,
+      responses: [
+        responseWith("tool_use", "", ["get_codex_entry"]),
+        responseWith("tool_use", "", ["create_foreshadow", "get_scene"]),
+        responseWith("end_turn", "done"),
+      ],
+      runTurn: async (input) => {
+        const { createMastraAgentRuntime } =
+          await import("./mastra/agentRuntime.js");
+        await createMastraAgentRuntime().runTurn({
+          ...input,
+          bindings: input.bindings?.map((binding) =>
+            binding.readOnly ? { ...binding, execute } : binding,
+          ),
+        });
+      },
+    });
+    const result = completed(
+      await h.owner.start(h.newContext().context, request),
+    );
+    expect(result.loopResult?.finalText).toBe("done");
+    expect(execute).toHaveBeenCalledTimes(2);
+    expect(issue).toHaveBeenCalledOnce();
+    expect(issue.mock.calls[0]![2].blocks).toMatchObject([
+      { name: "get_codex_entry" },
+    ]);
+  });
+
   it.each([
     { durable: true, stopReason: "tool_use" },
     { durable: false, stopReason: "tool_use" },
