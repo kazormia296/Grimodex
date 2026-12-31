@@ -892,6 +892,44 @@ it("codex: 同じ poll で改名の波及が先、項目のタグが後でも概
   expect(entryNonce()).toBeUndefined();
 });
 
+it.each(["タグが先", "改名の取消が先"])(
+  "codex: 同じ poll のタグと改名の取消は共有の帯を出し、自動照合を送らない（%s）",
+  async (order) => {
+    await draftSummary();
+    const tagsFirst = order === "タグが先";
+    insert(changeEvents, tagRow(tagsFirst ? 1 : 2));
+    insert(changeEvents, {
+      ...externalRow(tagsFirst ? 2 : 1, "codex.renameUndo", "rename-1"),
+      entityType: "codex_rename",
+    });
+    await act(() => pollExternalWritesForTest());
+    expect(entryNonce()).toBeUndefined();
+    expectSharedConflict();
+    expect(useExternalWriteStore.getState().conflicts[0].opType).toBe(
+      "codex.renameUndo",
+    );
+  },
+);
+
+it("codex: 同じ poll のタグと項目更新で概要を一度だけ照合し、最新の版を採る", async () => {
+  const field = await draftSummary();
+  insert(changeEvents, tagRow(1));
+  replaceTags("codex", entry.id, ["B"], timestamp);
+  expect(
+    updateCodexRow({ entryId: entry.id, projectId, baseVersion: 1 }).ok,
+  ).toBe(true);
+  insert(changeEvents, externalRow(2, "entry.update"));
+  await act(() => pollExternalWritesForTest());
+  expect(entryNonce()).toBe(1);
+  expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+  expect(summaryText(field)).toBe("手元の概要");
+  await screen.findByRole("button", { name: removeButton("B") });
+  await act(async () => flushAllAutoSaves());
+  expect(codexUpdates()).toMatchObject([
+    { ok: true, payload: { baseVersion: 2 } },
+  ]);
+});
+
 async function holdCleanDetail() {
   const name = await openForExternalTags();
   act(() => useInlineAiStore.setState({ status: "diffShown" }));
@@ -1189,6 +1227,33 @@ function blockWrite(when: "gate" | "afterCommit") {
   });
   return () => act(async () => release());
 }
+
+it("codex: 保存応答待ちに届いた自動照合の番号で、応答後にタグと版を採る", async () => {
+  const field = await draftSummary();
+  const release = blockWrite("afterCommit");
+  const save = flushAllAutoSaves();
+  try {
+    await waitFor(() => expect(tagState("codex").version).toBe(1));
+    await sendExternalTags(undefined, "MCP");
+    expect(entryNonce()).toBe(1);
+    expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+    expect(
+      screen.queryByRole("button", { name: removeButton("A") }),
+    ).toBeNull();
+  } finally {
+    await release();
+    await act(async () => save);
+  }
+  await screen.findByRole("button", { name: removeButton("A") });
+  expect(summaryText(field)).toBe("手元の概要");
+  expectSavedSummary(2);
+  replaceSummary(field, "応答後の概要");
+  await act(async () => flushAllAutoSaves());
+  expect(codexUpdates().map(({ payload }) => payload.baseVersion)).toEqual([
+    0, 2,
+  ]);
+  expect(entryNonce()).toBe(1);
+});
 
 it("codex: 送信が通った後で、その結果を土台に別窓のタグ変更を比べる", async () => {
   const field = await draftSummary();
