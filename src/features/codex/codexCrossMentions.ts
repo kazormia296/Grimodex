@@ -5,7 +5,7 @@ import {
   parseAliases,
   type CodexMatchTarget,
 } from "./codexMatcher";
-import { extractPlainText } from "./prosemirrorTextExtractor";
+import { extractTextNodesOnly } from "./prosemirrorTextExtractor";
 
 /**
  * 逆 mention 走査の候補行に必要な最小列。M10: chat 経路は icon/notes を
@@ -37,7 +37,7 @@ export function getEntryScanText(entry: {
   const cached = plainTextCache.get(entry.id);
   if (cached && cached.stamp === entry.updatedAt) return cached.text;
   const text =
-    `${summaryPlain(entry.summary ?? "")}\n${extractPlainText(entry.content)}`.trim();
+    `${summaryPlain(entry.summary ?? "")}\n${extractTextNodesOnly(entry.content)}`.trim();
   plainTextCache.set(entry.id, { stamp: entry.updatedAt, text });
   return text;
 }
