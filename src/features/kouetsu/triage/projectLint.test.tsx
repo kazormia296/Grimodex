@@ -113,6 +113,7 @@ afterEach(() => {
   useTabStore.setState(useTabStore.getInitialState());
   useLinearEditorStore.setState(useLinearEditorStore.getInitialState());
   scan().clear();
+  useLintConfigStore.setState(useLintConfigStore.getInitialState());
   useLintStore.getState().clear();
   setCurrentWorkspaceIdentity(null);
   vi.clearAllMocks();
@@ -259,16 +260,50 @@ it("既定のサマリーは10件中1件を直すと未実行になり、再検�
   expect(ui.queryByText("未実行")).toBeNull();
 });
 
+async function expectGreenSummary() {
+  const ui = render(<IssuesInbox />);
+  await act(async () => {});
+  expect(ui.getByText("Open の指摘はありません")).toBeInTheDocument();
+  expect(ui.queryByText("未実行")).toBeNull();
+  expect(ui.container.querySelector('svg[class*="kouetsu-ok"]')).not.toBeNull();
+}
+
+it("全章検査が未実行でも0件なら既定のサマリーに緑のチェックを表示する", async () => {
+  await expectGreenSummary();
+});
+
+it("校正が無効でも0件なら既定のサマリーに緑のチェックを表示する", async () => {
+  useLintConfigStore.setState({ userLayer: { enabled: false } });
+  await scan().start("A");
+  expect(scan().phase).toBe("error");
+  await expectGreenSummary();
+});
+
+it.each([
+  ["中止", null],
+  ["失敗", "error"],
+] as const)(
+  "全章検査が%sでも0件なら既定のサマリーに緑のチェックを表示する",
+  async (_, fatalError) => {
+    vi.mocked(scanProject).mockResolvedValueOnce({
+      ...result,
+      finished: false,
+      fatalError,
+    });
+    const pending = scan().start("A");
+    scan().invalidateScene(sceneId, scan().owner);
+    await pending;
+    await expectGreenSummary();
+  },
+);
+
 it("無効化のない全章検査で0件なら既定のサマリーに緑のチェックを表示する", async () => {
   vi.mocked(scanProject).mockResolvedValueOnce({
     ...result,
     scenes: [cleanScene],
   });
   await scan().start("A");
-  const ui = render(<IssuesInbox />);
-  await act(async () => {});
-  expect(ui.getByText("Open の指摘はありません")).toBeInTheDocument();
-  expect(ui.container.querySelector('svg[class*="kouetsu-ok"]')).not.toBeNull();
+  await expectGreenSummary();
 });
 
 it("全体チェック完了後に修正した校正の行は検出なしではなく未実行を表示する", async () => {

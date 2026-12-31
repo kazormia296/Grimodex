@@ -1,5 +1,9 @@
 import { useTranslation } from "react-i18next";
 import { CheckCircle2 } from "lucide-react";
+import {
+  completedProjectScan,
+  useLintProjectStore,
+} from "@/features/lint/lintProjectStore";
 import { useResolvedKouetsuScope } from "../useResolvedKouetsuScope";
 import { SEV_DOT_CLASS, SEV_LABEL_KEY } from "./catalog";
 import { useLintCurrent } from "./DashboardStage";
@@ -7,7 +11,7 @@ import type { SevCounts } from "./issueModel";
 
 /**
  * 既定ステージ（デザイン 1b のサマリーストリップ）: 開いている件数 +
- * 重大度分布バー + 凡例。0 件時は校正済みの範囲だけ緑のチェックを出す。
+ * 重大度分布バー + 凡例。0 件時は範囲内に無効化した場面がなければ緑のチェックを出す。
  * lastCheckLabel は相対時刻の文字列（未実行なら null で非表示）。
  */
 export function SummaryStage({
@@ -19,9 +23,12 @@ export function SummaryStage({
 }) {
   const { t } = useTranslation();
   const lintCurrent = useLintCurrent(useResolvedKouetsuScope());
+  const scanCompleted = useLintProjectStore(
+    (s) => completedProjectScan(s) !== null,
+  );
   const openCount = counts.high + counts.mid + counts.low;
 
-  if (openCount === 0 && !lintCurrent) {
+  if (openCount === 0 && scanCompleted && !lintCurrent) {
     return (
       <div className="shrink-0 border-b border-border px-3 py-2.5 text-xs text-muted-foreground">
         {t("kouetsu.triage.neverRun")}
