@@ -1,13 +1,19 @@
 import { useCallback, useEffect, useState } from "react";
+import { toast } from "sonner";
 import { create } from "zustand";
+import i18next from "@/lib/i18n";
 import {
   gridBeatMutationTail,
   isGridBeatMutationRunning,
 } from "./gridBeatMutationQueue";
+import { toInlineBeats } from "./inlineBeatContent";
 import { type UnplacedBeat, useUnplacedBeatsStore } from "./unplacedBeatsStore";
 import {
   beatDocOf,
-  clearUnplacedBeatBasis,
+  beatDocOfList,
+  getUnreadableBeatBasis,
+  getUnplacedBeatBasis,
+  recordUnreadableBeats,
   recordUnplacedBeatBasis,
 } from "./unplacedBeatBasis";
 
@@ -43,6 +49,7 @@ export function useBeginUnplacedBeatLoad() {
     let retrying = false;
     // 列を読み直している間は解かない（W10r-1）。
     let rereading = false;
+    let onUnsaved: (() => void) | undefined;
     // 読込みの本体が終わったか（finish の後）。読み直しが先に終わっても、本体が終わるまでは解かない。
     let loadDone = false;
     // 場面を離れた（cancel）後は、遅れて届く settle で、次の読込みの解く先を上書きしない（W10r-1）。
@@ -60,7 +67,16 @@ export function useBeginUnplacedBeatLoad() {
     const release = () => {
       if (!retrying && !rereading) hold(false);
     };
+    // 本文の確定と列の読み直しのうち、後に終わった方で一度だけ判定する。
+    const checkUnsaved = () => {
+      if (cancelled || retrying || rereading || !onUnsaved) return;
+      if (hasUnsavedUnreadableBeats(sceneId)) onUnsaved();
+    };
     return {
+      onUnsaved(callback: () => void) {
+        onUnsaved = callback;
+        checkUnsaved();
+      },
       retry() {
         retrying = true;
         hold(true); // 前の保存が時間切れの後に終わった場合は、予約時に取り直す。
@@ -77,6 +93,7 @@ export function useBeginUnplacedBeatLoad() {
       // 読み直しが済んだ。読込みの本体がまだなら、解くのは finish に任せる。
       settle: () => {
         rereading = false;
+        checkUnsaved();
         if (cancelled || !loadDone) return;
         // 解くのは効果の中（commit の後）。同じ release のままだと React は state が変わらないと見て
         // 効果を再実行しないので、毎回新しい関数にする。finish と同じ経路で、読込みの後の書込みは
@@ -106,7 +123,7 @@ export function keepBeatsThroughLoad(beats: readonly { id: string }[]) {
 export function setLoadedBeats(sceneId: string, beats: UnplacedBeat[]) {
   // 配列でない列は読込みを見送る（置き場も保存も触らない）。
   if (!Array.isArray(beats)) return;
-  // 壊れた行（null などの要素）は飛ばして開く。
+  // beatDocOf・loadBeatOperationTarget と同じく、配列の行は残して Grid の書込み時に拒む。
   const rows = beats.filter((beat) => beat != null && typeof beat === "object");
   const store = useUnplacedBeatsStore.getState();
   const kept = store
@@ -115,6 +132,77 @@ export function setLoadedBeats(sceneId: string, beats: UnplacedBeat[]) {
       (beat) => keptIds.has(beat.id) && !rows.some((b) => b.id === beat.id),
     );
   store.setBeats(sceneId, [...rows, ...kept], "load");
+  return rows;
+}
+
+export function hasUnsavedUnreadableBeats(sceneId: string): boolean {
+  const basis = getUnreadableBeatBasis(sceneId);
+  return (
+    !!basis &&
+    basis.shown !==
+      JSON.stringify(useUnplacedBeatsStore.getState().getBeats(sceneId))
+  );
+}
+
+/** 本文とは別に列を読む。配列内の壊れた行だけなら、残りの行は従来どおり使える。 */
+export function loadUnplacedBeatDoc(
+  sceneId: string,
+  version: number,
+  raw: string,
+): boolean {
+  let readable = false;
+  let beats: unknown;
+  const current = useUnplacedBeatsStore.getState().getBeats(sceneId);
+  const unreadable = getUnreadableBeatBasis(sceneId);
+  let shown = unreadable?.shown ?? getUnplacedBeatBasis(sceneId)?.doc;
+  const sameRaw = unreadable?.raw === raw;
+  let displayPending = sameRaw && unreadable.displayPending;
+  try {
+    // 古い表示を保った列だけは、追加分が取り消された後に同じ原文から表示し直す。
+    if (!sameRaw || (displayPending && shown === JSON.stringify(current))) {
+      beats = JSON.parse(raw);
+    }
+  } catch {
+    // 列全体が読めない場合は、置き場には触らない。
+  }
+  if (Array.isArray(beats)) {
+    let rows: UnplacedBeat[];
+    try {
+      rows = toInlineBeats(beats);
+      readable = true;
+    } catch {
+      // 変換できる行だけ表示する。部分的な結果は書き戻す列の基点にしない。
+      rows = beats.flatMap((beat) => {
+        try {
+          return toInlineBeats([beat]);
+        } catch {
+          return [];
+        }
+      });
+    }
+    // 部分表示で未保存の行を消さない。表示を入れ替えたら、残した追加分を除く行だけ控える。
+    const loaded =
+      readable || shown === undefined || shown === JSON.stringify(current)
+        ? setLoadedBeats(sceneId, rows)
+        : undefined;
+    displayPending = !loaded;
+    if (loaded) {
+      shown = beatDocOfList(loaded);
+      if (readable) {
+        recordUnplacedBeatBasis(sceneId, version, shown);
+        if (loaded.length === beats.length) return true;
+      }
+    }
+  }
+  if (!readable) {
+    shown ??= JSON.stringify(current.filter((beat) => !keptIds.has(beat.id)));
+    recordUnreadableBeats(sceneId, raw, shown, displayPending);
+  }
+  toast.error(i18next.t("narrativeMaintenance.inbox.unrecognized"), {
+    description: i18next.t("externalWrite.merge.beats"),
+    id: `unplaced-beats-load:${sceneId}`,
+  });
+  return readable;
 }
 
 /** 読込みを出す直前の置き場の内容（基点と同じ正規化の形）。列が無ければ null。 */
@@ -198,18 +286,7 @@ export async function rereadUnplacedBeatList(
     if (isUnplacedBeatReadStale(sceneId, start, doc.unplacedBeatsDoc)) {
       continue;
     }
-    try {
-      const beats = JSON.parse(doc.unplacedBeatsDoc ?? "[]");
-      setLoadedBeats(sceneId, beats);
-      if (Array.isArray(beats)) {
-        recordUnplacedBeatBasis(sceneId, doc.version, beatDocOf(beats));
-      } else {
-        // 配列でない列は、読めなかった列と同じく基点を消す（前の基点で「戻す」を判定しない）。
-        clearUnplacedBeatBasis(sceneId);
-      }
-    } catch {
-      clearUnplacedBeatBasis(sceneId);
-    }
+    loadUnplacedBeatDoc(sceneId, doc.version, doc.unplacedBeatsDoc ?? "[]");
     return;
   }
 }

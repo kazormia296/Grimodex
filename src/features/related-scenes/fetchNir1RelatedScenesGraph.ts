@@ -1,5 +1,6 @@
 import type {
   RelatedScenesBeginResponse,
+  RelatedScenesGraphListRow,
   RelatedScenesGraphPathAttachment,
   RelatedScenesGraphPathEdge,
   RelatedScenesGraphOnlyRow,
@@ -121,10 +122,62 @@ export function projectGraphArrival(
   const graphOnly = copyGraphOnly(value.graphOnly);
   if (graphOnly === undefined)
     return { status: "unavailable", reason: "failed" };
+  const graphOnlyList = copyGraphList(value.graphOnlyList);
   return {
     status: "available",
-    graph: { queryBinding, pathAttachments, graphOnly },
+    graph: {
+      queryBinding,
+      pathAttachments,
+      graphOnly,
+      ...(graphOnlyList && { graphOnlyList }),
+    },
   };
+}
+
+function copyGraphList(rows: readonly RelatedScenesGraphListRow[] | undefined) {
+  if (!Array.isArray(rows)) return undefined;
+  const list: RelatedScenesGraphListRow[] = [];
+  for (const row of rows.slice(0, 3)) {
+    const path = row?.citations;
+    if (
+      typeof row?.sceneId !== "string" ||
+      !row.sceneId ||
+      typeof row.sceneTitle !== "string" ||
+      !Number.isInteger(row.rank) ||
+      row.rank < 1 ||
+      row.rank > 3 ||
+      typeof row.reason !== "string" ||
+      !row.reason.trim() ||
+      typeof path?.pinEntityId !== "string" ||
+      !path.pinEntityId ||
+      (path.hop !== 1 && path.hop !== 2) ||
+      path.edges?.length !== path.hop
+    )
+      continue;
+    const edges = copyEdges(path.edges);
+    const last = edges?.at(-1);
+    if (
+      !edges ||
+      !last ||
+      (last.from.entityId !== path.pinEntityId &&
+        last.to.entityId !== path.pinEntityId) ||
+      edges.some(
+        (edge) =>
+          !edge.evidence.length ||
+          edge.evidence.some((item) => !item.quote.trim()),
+      )
+    )
+      continue;
+    const { sceneId, sceneTitle, rank, reason } = row;
+    list.push({
+      sceneId,
+      sceneTitle,
+      rank,
+      reason,
+      citations: { hop: path.hop, pinEntityId: path.pinEntityId, edges },
+    });
+  }
+  return list;
 }
 
 function copyEdges(edges: unknown): RelatedScenesGraphPathEdge[] | null {

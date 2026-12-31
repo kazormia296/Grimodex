@@ -46,6 +46,23 @@ describe("loadChronicleExtractionScenes", () => {
     ]);
   });
 
+  it("対象の場面の親文字だけを取り出し、取得結果に混じった対象外の場面は含めない", async () => {
+    const ruby = (base: string) =>
+      JSON.stringify({
+        type: "paragraph",
+        content: [{ type: "ruby", attrs: { base, annotation: "よみ" } }],
+      });
+    const result = await loadChronicleExtractionScenes(
+      [{ id: "selected", title: "駅" }],
+      async () =>
+        new Map([
+          ["selected", ruby("東京")],
+          ["other", ruby("対象外")],
+        ]),
+    );
+    expect(result.map((scene) => scene.bodyText)).toEqual(["東京"]);
+  });
+
   it("rejects a batch failure so the dialog keeps its existing error flow", async () => {
     const loadContents = vi.fn(async (_sceneIds: string[]) => {
       throw new Error("database unavailable");

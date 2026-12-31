@@ -48,7 +48,40 @@
       "dirReverse": "Reverse",
       "dirNone": "No direction",
       "filterZero": "No connections match the filters.",
-      "filterZeroHint": "Clear the filters to see the connections."
+      "filterZeroHint": "Clear the filters to see the connections.",
+      "classify": {
+        "title": "Group relationship names",
+        "names": "Names to send to AI",
+        "description": "Only the relationship names and existing group names below are sent. Entry names and text are not sent.",
+        "destination": "Sent to: {{provider}} ({{model}})",
+        "existing": "Existing groups",
+        "excluded_one": "{{count}} name is not sent, such as a name used only with entries set to \"Exclude from AI\" or \"Manual only\".",
+        "excluded_other": "{{count}} names are not sent, such as names used only with entries set to \"Exclude from AI\" or \"Manual only\".",
+        "deferred_one": "Up to {{max}} relationship names can be sent at once. {{count}} more can be grouped next time.",
+        "deferred_other": "Up to {{max}} relationship names can be sent at once. {{count}} more can be grouped next time.",
+        "send": "Send these names to AI",
+        "notice": "Sending can't be undone. The names are kept in the AI audit log, even after you delete the entries or the work. The returned groups are added to ungrouped relationships right away. They can't be removed all at once, but you can change each one.",
+        "omit": "Don't send this time",
+        "edit": "Change group",
+        "remove": "Remove from group",
+        "sending": "Grouping…",
+        "namesChanged": "The names to send have changed. Please check them again.",
+        "confirmationFailed": "Nothing was sent because the exclusion settings couldn't be checked.",
+        "empty": "There are no names to group.",
+        "done_one": "A group was added to {{count}} relationship.",
+        "done_other": "Groups were added to {{count}} relationships.",
+        "skipped_one": "{{count}} relationship that changed in the meantime was skipped.",
+        "skipped_other": "{{count}} relationships that changed in the meantime were skipped.",
+        "partial_one": "Stopped after adding groups to {{done}} relationships. {{count}} is still ungrouped.",
+        "partial_other": "Stopped after adding groups to {{done}} relationships. {{count}} are still ungrouped.",
+        "failed": "Couldn't group the names. Your relationships are unchanged.",
+        "category": "Group",
+        "ungrouped": "Ungrouped",
+        "ai": "Added by AI",
+        "human": "Added by you",
+        "noMatch": "No names could be grouped. Your relationships are unchanged.",
+        "routeChanged": "The destination has changed. Please check it again."
+      }
     }
   }
 }

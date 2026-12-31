@@ -17,6 +17,7 @@ import i18next from "@/lib/i18n";
 import { useChatStore } from "../chatStore";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { prepareDiscard } from "@/lib/closePreparation";
+import type { CliInputRecoveryResult } from "@/application/chat/chatStoreTypes";
 import { toast } from "sonner";
 import {
   chatInputDraftKey,
@@ -26,6 +27,12 @@ import {
 import { resetChatInputDraftPurgesForTests } from "../chatInputDraftPurge";
 import { CHAT_INPUT_DRAFT_DEBOUNCE_MS } from "./useChatInputDraftPersistence";
 import { ChatInput } from "./ChatInput";
+import * as drafts from "../chatInputDraftStorage";
+import {
+  returnQueuedInput,
+  putChatInputReturn,
+  resetChatInputReturnsForTests,
+} from "../chatInputReturns";
 
 vi.mock("@/features/editor/useCodexHighlight", () => ({
   useCodexHighlight: vi.fn(),
@@ -90,10 +97,144 @@ describe("ChatInput の書きかけの保存", () => {
 
   afterEach(() => {
     cleanup();
+    resetChatInputReturnsForTests();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
     vi.useRealTimers();
     setCurrentWorkspaceIdentity(null);
+  });
+
+  it("順番待ちを一件ずつ取り消せて、戻った文を会話切替や終了で保存しない", async () => {
+    const cancel = vi.fn();
+    const previous = useChatStore.getState().cancelQueuedMessage;
+    useChatStore.setState({
+      isStreaming: true,
+      queuedMessages: [{ id: "one", sessionId: "s1", content: "続き" }],
+      cancelQueuedMessage: cancel,
+    });
+    const save = vi.spyOn(drafts, "writeChatInputDraft");
+    try {
+      const onSend = vi.fn(async () => true);
+      const { editor, setDisabled } = renderInput(onSend);
+      setDisabled(true);
+      expect(editor().isEditable).toBe(true);
+      expect(screen.getByText("続き")).toBeInTheDocument();
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: i18next.t("chat.cancelQueuedMessage"),
+        }),
+      );
+      expect(cancel).toHaveBeenCalledWith("one");
+      act(() => {
+        editor().commands.insertContent("追記");
+      });
+      await act(async () => fireEvent.click(screen.getByTestId("chat-send")));
+      expect(onSend).toHaveBeenCalledOnce();
+      expect(editor().isEmpty).toBe(true);
+      act(() => {
+        returnQueuedInput(TARGET, 0, "戻る文");
+      });
+      expect(editor().getText()).toBe("戻る文");
+      act(() => useChatStore.setState({ activeSessionId: "s2" }));
+      expect(editor().isEmpty).toBe(true);
+      act(() => useChatStore.setState({ activeSessionId: "s1" }));
+      expect(editor().getText()).toBe("戻る文");
+      act(() => {
+        vi.advanceTimersByTime(2000);
+        window.dispatchEvent(new Event("pagehide"));
+      });
+      cleanup();
+      expect(save).not.toHaveBeenCalled();
+      expect(readChatInputDraft(KEY)).toBeNull();
+    } finally {
+      resetChatInputReturnsForTests();
+      useChatStore.setState({
+        queuedMessages: [],
+        cancelQueuedMessage: previous,
+      });
+    }
+  });
+
+  it("順番待ちに入れられないメンションは Enter とボタンの後も欄に残る", async () => {
+    useChatStore.setState({ isStreaming: true });
+    const onSend = vi.fn(async () => true);
+    const { editor, setDisabled } = renderInput(onSend);
+    setDisabled(true);
+    act(() => {
+      editor().commands.insertContent([
+        {
+          type: "mention",
+          attrs: { id: "scene-a", label: "場面", kind: "scene" },
+        },
+        { type: "text", text: "の続き" },
+      ]);
+    });
+    const doc = editor().getJSON();
+    await act(async () => {
+      editor().commands.keyboardShortcut("Enter");
+    });
+    await act(async () => fireEvent.click(screen.getByTestId("chat-send")));
+    expect(onSend).not.toHaveBeenCalled();
+    expect(editor().getJSON()).toEqual(doc);
+  });
+
+  it("順番待ちの復元後は書きかけの末尾から入力を続けられる", () => {
+    const { editor } = renderInput(async () => true);
+    act(() => {
+      editor().commands.insertContent("書きかけ");
+      returnQueuedInput(TARGET, 0, "続き");
+    });
+    const { doc, selection } = editor().state;
+    expect(selection.empty).toBe(true);
+    expect(selection.from).toBe(doc.content.size - 1);
+    act(() => {
+      editor().commands.insertContent("の文");
+    });
+    expect(editor().getText()).toBe("続き\n\n書きかけの文");
+  });
+
+  it("順番待ちから戻した Markdown を再送しても記号をエスケープしない", async () => {
+    const onSend = vi.fn(async () => true);
+    const { editor } = renderInput(onSend);
+    act(() => {
+      editor().commands.insertContent("書きかけ");
+      returnQueuedInput(TARGET, 0, "**強調**");
+    });
+    expect(editor().getHTML()).toContain("<strong>強調</strong>");
+    await act(async () => fireEvent.click(screen.getByTestId("chat-send")));
+    expect(onSend).toHaveBeenCalledWith(
+      "**強調**\n\n書きかけ",
+      expect.anything(),
+    );
+  });
+
+  it("順番待ちに通常の返却稿が届いても、通常の稿だけを保存する", () => {
+    const { editor } = renderInput(async () => true);
+    act(() => {
+      returnQueuedInput(TARGET, 0, "未送信");
+      putChatInputReturn({ target: TARGET, purgeIndex: 0, text: "通常稿" });
+      window.dispatchEvent(new Event("pagehide"));
+    });
+    expect(editor().getText()).toContain("未送信");
+    expect(editor().getText()).toContain("通常稿");
+    expect(JSON.stringify(readChatInputDraft(KEY))).toContain("通常稿");
+    expect(JSON.stringify(readChatInputDraft(KEY))).not.toContain("未送信");
+  });
+
+  it("順番待ちが戻っても、保存できない書きかけの破棄は許可しない", async () => {
+    const { editor } = renderInput(async () => true);
+    vi.spyOn(drafts, "writeChatInputDraft").mockReturnValue("unavailable");
+    vi.spyOn(toast, "error").mockReturnValue(1);
+    act(() => {
+      editor().commands.insertContent("書きかけ");
+      returnQueuedInput(TARGET, 0, "未送信");
+    });
+    expect(editor().getText()).toBe("未送信\n\n書きかけ");
+    expect((await prepareDiscard(new AbortController().signal))()).toBe(false);
+    act(() => useChatStore.setState({ activeSessionId: "s2" }));
+    expect(editor().getText()).toBe("書きかけ");
+    act(() => useChatStore.setState({ activeSessionId: "s1" }));
+    expect(editor().getText()).toBe("未送信\n\n書きかけ");
   });
 
   it("思考モードを保存し直しても入力中の文は残る", async () => {
@@ -315,7 +456,7 @@ describe("ChatInput の書きかけの保存", () => {
   });
 
   it("CLI の通知が送信受付の処理より先で、保存値が欄の文と違うときの戻し", async () => {
-    const results: boolean[] = [];
+    const results: CliInputRecoveryResult[] = [];
     const { editor } = renderInput(async (_, options) => {
       if (
         options &&

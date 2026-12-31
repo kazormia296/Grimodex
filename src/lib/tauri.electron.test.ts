@@ -115,6 +115,27 @@ describe("envelope 解封 = typed error + legacy wire compatibility", () => {
     },
   );
 
+  it.each([
+    { kind: "conflict", error: "File changed" },
+    { kind: undefined, error: "EXTERNAL_MOUNT_WRITE_CONFLICT" },
+  ])(
+    "外部書込みの競合を専用コードで渡す（$error）",
+    async ({ kind, error }) => {
+      installBridge({
+        invoke: vi.fn().mockResolvedValue({ ok: false, kind, error }),
+      });
+      const { invoke, IpcInvokeError } = await import("./tauri");
+      const write = invoke("external_mount_write_file");
+      await expect(write).rejects.toBeInstanceOf(IpcInvokeError);
+      await expect(write).rejects.toMatchObject({
+        code: "EXTERNAL_MOUNT_WRITE_CONFLICT",
+        message: error,
+        retryable: false,
+        outcome: "failed",
+      });
+    },
+  );
+
   it("legacy error 文字列を code 付き IpcInvokeError に正規化する", async () => {
     installBridge({
       invoke: vi

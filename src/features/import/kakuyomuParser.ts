@@ -58,23 +58,6 @@ interface ParsedEpisode {
   bodyProseMirror: string;
 }
 
-const KNOWN_ABOUT_KEYS = new Set([
-  "タイトル",
-  "作者名",
-  "連載状態",
-  "ジャンル",
-  "キャッチコピー",
-  "紹介文（1行）",
-  "セルフレイティング",
-  "タグ",
-  "イメージカラー",
-  "作成日時",
-  "更新日時",
-  "公開日時",
-  "文字数",
-  "目次",
-]);
-
 export function parseKakuyomuZip(zipBytes: Uint8Array): KakuyomuParseResult {
   // zip-bomb / 過大 zip による renderer の OOM/ハングを防ぐ (PIO-3)。
   const files = unzipSync(zipBytes, { filter: zipBombGuard() });
@@ -85,7 +68,10 @@ export function parseKakuyomuZip(zipBytes: Uint8Array): KakuyomuParseResult {
     throw new Error("Missing about.txt in Kakuyomu backup ZIP");
   }
 
-  const aboutSections = parseKakuyomuSections(strFromU8(aboutBytes));
+  const { sections: aboutSections } = parseKakuyomuSections(
+    strFromU8(aboutBytes),
+    "about",
+  );
   const metadata = parseAboutMetadata(aboutSections);
   const projectTitle =
     metadata.title ?? i18next.t("import.kakuyomu.defaultProjectTitle");
@@ -128,10 +114,6 @@ export function parseKakuyomuZip(zipBytes: Uint8Array): KakuyomuParseResult {
 function parseAboutMetadata(sections: Map<string, string>): KakuyomuMetadata {
   const metadata: KakuyomuMetadata = {};
 
-  for (const key of sections.keys()) {
-    if (!KNOWN_ABOUT_KEYS.has(key)) continue;
-  }
-
   metadata.title = sections.get("タイトル")?.trim() || undefined;
   metadata.author = sections.get("作者名")?.trim() || undefined;
   metadata.serialStatus = sections.get("連載状態")?.trim() || undefined;
@@ -158,7 +140,25 @@ function collectEpisodes(
     const m = /^episode_(\d+)\.txt$/.exec(path);
     if (!m) continue;
     const num = Number(m[1]);
-    const sections = parseKakuyomuSections(strFromU8(data));
+    const { sections, lineCountMismatch, bodyBoundary } = parseKakuyomuSections(
+      strFromU8(data),
+    );
+    if (lineCountMismatch) {
+      warnings.push(
+        i18next.t("import.kakuyomu.warnings.bodyLineCountMismatch", {
+          file: path,
+          ...lineCountMismatch,
+        }),
+      );
+    }
+    if (bodyBoundary) {
+      warnings.push(
+        i18next.t("import.kakuyomu.warnings.bodyEndedAtHeading", {
+          file: path,
+          heading: bodyBoundary.heading,
+        }),
+      );
+    }
     const title =
       sections.get("タイトル")?.trim() ||
       i18next.t("import.kakuyomu.defaultEpisodeTitle", { num });

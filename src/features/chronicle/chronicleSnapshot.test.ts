@@ -516,6 +516,24 @@ describe("deriveChronicleSnapshot — unresolved causal", () => {
 });
 
 describe("deriveChronicleSnapshot — offpage (D1)", () => {
+  it("回想のほかに描写の場面がある出来事は承認直後から本文未描写の背景に入らない", () => {
+    const event = mkEvent({ id: "fire", title: "点火", startTime: 1 });
+    const snap = deriveChronicleSnapshot(
+      input({
+        anchor: stamped("a5", 5),
+        events: [event],
+        sceneEvents: [
+          { sceneId: "B", eventId: event.id, kind: "touch" },
+          { sceneId: "A", eventId: event.id, kind: "unclassified" },
+        ],
+      }),
+    );
+    expect(snap.offpage).toEqual([]);
+    expect(renderChronicleSnapshot(snap, "ja")).not.toContain(
+      "本文未描写の背景:",
+    );
+  });
+
   it("触れるだけの既知の出来事を含め、描く・未分類が混ざるものと未来は除く", () => {
     const snap = deriveChronicleSnapshot(
       input({

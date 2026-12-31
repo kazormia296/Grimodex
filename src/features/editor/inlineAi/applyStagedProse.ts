@@ -15,7 +15,11 @@ import { getCurrentProjectId } from "@/features/project/projectStore";
 import { awaitPendingSceneContentWrite } from "@/features/tree/pendingSceneWrites";
 import { useTreeStore } from "@/features/tree/treeStore";
 import i18next from "@/lib/i18n";
-import { beatDocOf, recordUnplacedBeatBasis } from "../beat/unplacedBeatBasis";
+import {
+  beatDocOf,
+  getUnreadableBeatBasis,
+  recordUnplacedBeatBasis,
+} from "../beat/unplacedBeatBasis";
 import { buildSceneBeatIndex } from "../beat/sceneBeatIndex";
 import {
   useUnplacedBeatsStore,
@@ -305,8 +309,11 @@ export async function applyStagedProse(
             const unplaced = useUnplacedBeatsStore.getState();
             if (beats !== unplaced.getBeats(sceneId))
               unplaced.setBeats(sceneId, beats, "load");
-            // 書いた列（置き場へ合わせた後）と、保存の結果の版を基点にする（W10a-1 の R6）。版が無い時は記録しない。
-            if (contentVersion !== undefined) {
+            // 読めない列は beatsForBodySave が原文のまま通した。表示分で控えを置き換えず、本文の版だけ進める。
+            if (
+              contentVersion !== undefined &&
+              !getUnreadableBeatBasis(sceneId)
+            ) {
               recordUnplacedBeatBasis(
                 sceneId,
                 contentVersion,

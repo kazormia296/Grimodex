@@ -8,8 +8,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 use crate::related_scenes::graph_response::{
-    classify, compose, requalify_in_workspace, response, row_wire, Assembled, Composition,
-    GraphStop, Requalify, RowFields, Stopper, GRAPH_ONLY_DEADLINE, VERIFY_SQL_TIMEOUT,
+    classify, compose, list_row_wire, requalify_in_workspace, response, row_wire, Assembled,
+    Composition, GraphStop, Requalify, RowFields, Stopper, GRAPH_ONLY_DEADLINE, VERIFY_SQL_TIMEOUT,
 };
 use grimodex_db::narrative_extraction::nir1_graph::worker_projection::Nir1GraphProjection;
 use grimodex_db::narrative_extraction::nir1_graph::{
@@ -203,6 +203,7 @@ fn qualified(attachments: Vec<GraphPathAttachment>) -> QualifiedGraphForRelatedS
         attachments,
         graph_only: GraphOnlySceneDisclosure::NotAppended(NotAppended),
         graph_only_row: None,
+        graph_only_list: Vec::new(),
     }
 }
 
@@ -236,6 +237,7 @@ fn the_available_response_has_exactly_the_documented_keys() {
                 }],
             }],
             "graphOnly": null,
+            "graphOnlyList": [],
         })
     );
     // No token, digest, revision or edge ID of the material is on the wire.
@@ -243,6 +245,31 @@ fn the_available_response_has_exactly_the_documented_keys() {
     for forbidden in ["edge-1", "Digest", "digest", "token", "revision"] {
         assert!(!text.contains(forbidden), "{forbidden} in {text}");
     }
+}
+
+#[test]
+fn list_rows_carry_only_a_title_rank_reason_and_verified_path() {
+    let mut path = attachment("s-2");
+    let mut second = path_edge();
+    second.relation_type = "helps".into();
+    path.edges.push(second);
+    path.hop = 2;
+    let row = list_row_wire(&path, "Other", 2);
+    let citations = &row["citations"];
+    assert_eq!(citations["hop"], 2);
+    assert_eq!(citations["pinEntityId"], "e-to");
+    assert_eq!(
+        citations["edges"][1]["evidence"][0]["quote"],
+        "Alice knows Bob"
+    );
+    assert_eq!(
+        row,
+        json!({
+            "sceneId": "s-2", "sceneTitle": "Other", "rank": 2,
+            "reason": "knows · helps", "citations": citations,
+        })
+    );
+    assert!(!row.to_string().contains("edge-1"));
 }
 
 #[test]
@@ -448,6 +475,7 @@ fn a_current_empty_graph_answers_available_with_no_paths_and_a_null_graph_only_r
             "queryBinding": "related-scenes-query:test",
             "pathAttachments": [],
             "graphOnly": null,
+            "graphOnlyList": [],
         })
     );
 }
@@ -634,6 +662,8 @@ fn the_graph_only_text_has_no_path_to_the_request_packing_or_evaluation_outputs(
             "related_scenes::graph",
             "ClickEntry",
             "GraphOnlyRow",
+            "GraphListRow",
+            "graph_only_list",
         ] {
             assert!(!source.contains(needle), "{name} names {needle}");
         }

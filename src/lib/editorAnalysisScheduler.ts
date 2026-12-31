@@ -60,8 +60,11 @@ function clearPendingBackgroundLaunch(): void {
 
 function nextDueAt(): number | null {
   let earliest: number | null = null;
+  // 描画待ちの間、次の背景処理の期限で保存のタイマーを塞がない。
+  const saveOnly =
+    activeCriticalSaveCount > 0 || pendingBackgroundTask !== null;
   for (const task of tasks.values()) {
-    if (activeCriticalSaveCount > 0 && task.kind !== "save") continue;
+    if (saveOnly && task.kind !== "save") continue;
     if (earliest === null || task.dueAt < earliest) earliest = task.dueAt;
   }
   return earliest;
@@ -262,7 +265,7 @@ function armWakeTimer(): void {
       (pendingBackgroundTask ? undefined : due[0]);
 
     if (!next) {
-      if (!pendingBackgroundTask) armWakeTimer();
+      armWakeTimer();
       return;
     }
 

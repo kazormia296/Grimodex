@@ -44,7 +44,7 @@ export function ConnectionsDialog({
     candidateUnverifiedEntryIds,
     resultUnverifiedEntryIds,
     relationDetails,
-    evidenceFilter,
+    filter,
   } = useConnectionsLookup({
     entry,
     entries,
@@ -95,7 +95,7 @@ export function ConnectionsDialog({
       result={result ?? { kind: "searching" }}
       entryNames={new Map(entries.map(({ id, name }) => [id, name]))}
       relationDetails={relationDetails}
-      evidenceRelationIds={evidenceFilter?.value.evidenceRelationIds}
+      evidenceRelationIds={filter?.value.evidenceRelationIds}
       excludedEntryIds={resultExcludedEntryIds}
       unverifiedEntryIds={resultUnverifiedEntryIds}
     />
@@ -190,8 +190,8 @@ export function ConnectionsDialog({
             {t("chat.relationPath.timing")}
           </DialogDescription>
         </DialogHeader>
-        {other && evidenceFilter && (
-          <ConnectionsFilters {...evidenceFilter} evidenceOnly labels={[]} />
+        {other && filter && (
+          <ConnectionsFilters {...filter} fields={["evidence", "categories"]} />
         )}
         {!searching && results}
       </DialogContent>

@@ -114,6 +114,37 @@ export async function createCodexRelation(
   return rows[0];
 }
 
+export interface RelationCategoryResult {
+  appliedIds: string[];
+  skippedIds: string[];
+}
+
+export async function setCodexRelationCategories(
+  projectId: string,
+  source: "ai" | "human",
+  items: readonly {
+    id: string;
+    baseVersion: number;
+    category: string | null;
+  }[],
+  options: { writeContext?: CanonicalWriteContext } = {},
+): Promise<RelationCategoryResult> {
+  const wire = await invoke<RelationCategoryResult | string>("codex_mutate", {
+    payload: {
+      operation: "relation.category.set",
+      projectId,
+      ...(options.writeContext ?? createCanonicalWriteContext()),
+      surface: "manual",
+      source,
+      items,
+    },
+  });
+  const result: RelationCategoryResult =
+    typeof wire === "string" ? JSON.parse(wire) : wire;
+  if (result.appliedIds.length) notifyCodexRelationsChanged(projectId);
+  return result;
+}
+
 export async function deleteCodexRelation(id: string): Promise<void> {
   // projectId は (id) 引数からは知れないため、削除前に row を読んで保持する。
   const existing = await db

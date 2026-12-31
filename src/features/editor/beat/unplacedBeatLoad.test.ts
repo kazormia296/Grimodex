@@ -8,6 +8,7 @@ import {
 } from "./gridBeatMutationQueue";
 import {
   beatDocOf,
+  beatsForBodySave,
   clearAllUnplacedBeatBases,
   getUnplacedBeatBasis,
   recordUnplacedBeatBasis,
@@ -16,6 +17,7 @@ import {
   isUnplacedBeatLoading,
   isUnplacedBeatReadStale,
   keepBeatsThroughLoad,
+  loadUnplacedBeatDoc,
   rereadUnplacedBeatList,
   setLoadedBeats,
   startUnplacedBeatRead,
@@ -116,6 +118,14 @@ describe("setLoadedBeats", () => {
     });
   });
 
+  it("基点・Grid と同じ行を残す（配列の行は書込み時に Grid が拒む）", () => {
+    const rows = [[1], { ...makeBeat("b", ""), content: null }];
+    const loaded = [null, 1, ...rows] as unknown as UnplacedBeat[];
+    setLoadedBeats(ID, loaded);
+    expect(beats()).toEqual(rows);
+    expect(beatDocOf(loaded)).toBe(JSON.stringify(beats()));
+  });
+
   it("配列でない読込み（文字列）は見送り、置き場を変えない", () => {
     useUnplacedBeatsStore.getState().addBeat(ID, makeBeat("a", "a"));
 
@@ -124,6 +134,73 @@ describe("setLoadedBeats", () => {
     ).not.toThrow();
 
     expect(beats()).toEqual([makeBeat("a", "a")]);
+  });
+});
+
+describe("読めない未配置列", () => {
+  it("同じ版でも本文の土台に別の原文があれば保存しない", () => {
+    loadUnplacedBeatDoc(ID, 1, "[");
+    expect(() =>
+      beatsForBodySave(ID, "[]", {
+        version: 1,
+        contentJson: "{}",
+        unplacedBeatsDoc: "{",
+      }),
+    ).toThrow();
+  });
+
+  it.each([
+    "[",
+    JSON.stringify([
+      { id: "bad", content: [{ type: "paragraph", content: 1 }] },
+    ]),
+  ])("初回に残した未保存の追加を表示の基点に含めない（%s）", (raw) => {
+    const kept = makeBeat("kept", "generated");
+    useUnplacedBeatsStore.getState().addBeat(ID, kept);
+    const release = keepBeatsThroughLoad([kept]);
+    try {
+      loadUnplacedBeatDoc(ID, 1, raw);
+    } finally {
+      release();
+    }
+    expect(beats()).toEqual([kept]);
+    expect(() => beatsForBodySave(ID, JSON.stringify(beats()), null)).toThrow();
+    expect(beatsForBodySave(ID, "[]", null)).toBe(raw);
+  });
+
+  it("読めていた列が部分表示になっても直前の表示と未保存の追加を保つ", () => {
+    const first = makeBeat("a", "a");
+    const extra = makeBeat("b", "b");
+    loadUnplacedBeatDoc(ID, 1, JSON.stringify([first]));
+    useUnplacedBeatsStore.getState().addBeat(ID, extra);
+    const raw = JSON.stringify([
+      { id: "bad", content: [{ type: "paragraph", content: 1 }] },
+      first,
+    ]);
+    loadUnplacedBeatDoc(ID, 2, raw);
+    expect(beats()).toEqual([first, extra]);
+    expect(() => beatsForBodySave(ID, JSON.stringify(beats()), null)).toThrow();
+    expect(beatsForBodySave(ID, JSON.stringify([first]), null)).toBe(raw);
+  });
+
+  it("一部だけ変換できる列も、再読込みで未保存の追加を消さない", () => {
+    const first = makeBeat("a", "a");
+    const extra = makeBeat("b", "b");
+    const raw = JSON.stringify([
+      { id: "bad", content: [{ type: "paragraph", content: 1 }] },
+      first,
+    ]);
+    loadUnplacedBeatDoc(ID, 1, raw);
+    useUnplacedBeatsStore.getState().addBeat(ID, extra);
+    loadUnplacedBeatDoc(ID, 2, raw);
+    expect(beats()).toEqual([first, extra]);
+    expect(() =>
+      beatsForBodySave(ID, JSON.stringify(beats()), {
+        version: 2,
+        contentJson: "{}",
+        unplacedBeatsDoc: raw,
+      }),
+    ).toThrow();
   });
 });
 
