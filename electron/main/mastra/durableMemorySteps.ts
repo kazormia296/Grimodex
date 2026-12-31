@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import type { IterationCompleteContext } from "@mastra/core/agent";
-import { MASTRA_APPROVAL_TOOLS } from "../agentApprovalProtectedTools.js";
+import {
+  MASTRA_APPROVAL_TOOLS,
+  mastraApprovalArgsTooLarge,
+} from "../agentApprovalProtectedTools.js";
 import { canonical, sameJsonValue } from "./agentLanguageModel.js";
 import type { AgentWireBlock } from "./agentWire.js";
 import {
@@ -109,13 +112,15 @@ export function createDurableMemorySteps(
           if (!id || expected.has(id))
             throw new Error("MASTRA_MEMORY_STEP_MISMATCH");
           expected.set(id, { name, input, index: expected.size });
-          const args = MASTRA_APPROVAL_TOOLS.has(name)
-            ? input
-            : {
-                digest: createHash("sha256")
-                  .update(canonical(input))
-                  .digest("hex"),
-              };
+          const args =
+            MASTRA_APPROVAL_TOOLS.has(name) &&
+            !mastraApprovalArgsTooLarge(name, input)
+              ? input
+              : {
+                  digest: createHash("sha256")
+                    .update(canonical(input))
+                    .digest("hex"),
+                };
           return [{ toolCallId: id, toolName: name, args }];
         });
         if (!calls.length) return;

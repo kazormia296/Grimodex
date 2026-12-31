@@ -171,7 +171,10 @@ import type {
 } from "./agentRunRecorder.js";
 import type { ProductAgentRunRecording } from "./agentRunRecordingFactory.js";
 import { resolveAgentRunBinding } from "./agentRunStartBinding.js";
-import { MASTRA_APPROVAL_TOOLS } from "./agentApprovalProtectedTools.js";
+import {
+  MASTRA_APPROVAL_TOOLS,
+  mastraApprovalArgsTooLarge,
+} from "./agentApprovalProtectedTools.js";
 import {
   createMastraApproval,
   mastraApprovalText,
@@ -565,6 +568,7 @@ interface Turn {
   deferredWriteGrants?: Map<string, () => void>;
   approval?: ReturnType<typeof createMastraApproval>;
   readOnlyContinuation?: boolean;
+  memoryEnabled?: boolean;
   memorySaveFailed: boolean;
   memorySaved?: boolean;
   registryKey?: RegistryKey;
@@ -1640,6 +1644,7 @@ export function createMastraTurnOwner(
             ),
             args.auditContext.executionId,
             args.model ?? null,
+            turn.memoryEnabled,
           )
           .catch(() => undefined);
         assertActionLive(turn);
@@ -3208,6 +3213,13 @@ export function createMastraTurnOwner(
             { toolCallId }: { toolCallId: string },
           ) => {
             assertActionLive(turn);
+            if (turn.memoryEnabled && mastraApprovalArgsTooLarge(name, args))
+              throw new Error(
+                mastraApprovalText(request.loop.language, {
+                  kind: "refused",
+                  reason: "request_too_large",
+                }),
+              );
             const executionId = turn.handle?.executionId;
             // 委譲は窓の先頭で承認を取り、許可を得てから作品の書込み順を待つ。
             if (
@@ -3667,6 +3679,7 @@ export function createMastraTurnOwner(
               settings.workingMemory ||
               settings.observationalMemory ||
               settings.semanticRecall;
+            turn.memoryEnabled = memoryEnabled;
             const summary = settings.observationalMemory
               ? await admittedMemorySummary(
                   turn,

@@ -1,4 +1,5 @@
 import { AGENT_APPROVAL_PROTECTED_TOOL_NAMES } from "../shared/agentApprovalChannel.js";
+import { AGENT_RUN_LEDGER_ENTRY_ARGS_MAX_BYTES } from "../shared/agentRunLimits.js";
 import type { AnalysisReadBasisEntryV1 } from "../shared/agentRunTypes.js";
 
 /** Main-owned list; renderer tool classifications never authorize this set. */
@@ -10,6 +11,30 @@ export const MASTRA_APPROVAL_TOOLS: ReadonlySet<string> = new Set([
   "remove_event_relation",
   "apply_ai_tree_plan",
 ]);
+
+export function mastraApprovalArgsTooLarge(
+  name: string,
+  input: unknown,
+): boolean {
+  if (!MASTRA_APPROVAL_TOOLS.has(name)) return false;
+  // N-API は絶対値が 2^53 を超える整数を f64 で渡す。serde_json の .0 と指数表記で増える分も見込む。
+  let extraBytes = 0;
+  const json = JSON.stringify(input, (_, value: unknown) => {
+    if (typeof value === "number") {
+      const n = Math.abs(value);
+      if (n > 2 ** 53 && n < 1e21)
+        extraBytes +=
+          n < 1e16
+            ? 2
+            : Math.max(0, n.toExponential().length - String(n).length);
+    }
+    return value;
+  });
+  return (
+    Buffer.byteLength(json, "utf8") + extraBytes >
+    AGENT_RUN_LEDGER_ENTRY_ARGS_MAX_BYTES
+  );
+}
 
 export const AGENT_APPROVAL_VERSIONED_TOOLS: ReadonlySet<string> = new Set([
   "update_codex_entry",
