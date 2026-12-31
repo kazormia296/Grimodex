@@ -1550,6 +1550,15 @@ mod tool_route_tests {
     }
 
     #[test]
+    fn standalone_tools_exclude_relation_category_writes() {
+        for tool in GrimodexServer::tool_router().list_all() {
+            let definition = serde_json::to_string(&tool).unwrap();
+            assert!(!definition.contains("relation.category.set"));
+            assert!(!tool.name.contains("relation_category"));
+        }
+    }
+
+    #[test]
     fn standalone_mcp_tool_names_are_pinned_without_identity_correction() {
         let mut router_names: Vec<String> = GrimodexServer::tool_router()
             .list_all()

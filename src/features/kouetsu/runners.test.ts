@@ -260,6 +260,20 @@ describe("runTypoCheck", () => {
     expect(h.flushPendingSceneSaves).toHaveBeenCalled();
   });
 
+  it("本文の準備中に作品が替わったら multi を起動しない", async () => {
+    let current = "p1";
+    h.buildMultiPayload.mockImplementationOnce(async () => {
+      current = "p2";
+      return { scenes: [{ scene_id: "s1" }], inputHash: "h" };
+    });
+    h.runPostEffectMulti.mockImplementation(multiDone({}));
+    await runTypoCheck(
+      { type: "project" },
+      { canDispatch: (id) => id === current },
+    );
+    expect(h.runPostEffectMulti).not.toHaveBeenCalled();
+  });
+
   it("folder は buildMultiPayload に folder/anchor を渡す", async () => {
     h.runPostEffectMulti.mockImplementation(multiDone({ annotation_count: 0 }));
     await runTypoCheck({ type: "folder", anchorId: "ch1" });
@@ -743,6 +757,21 @@ describe("runIntentDriftCheck", () => {
         .scope_target_id,
     ).toBe("sx");
     expect(out).toEqual({ ok: true, fromCache: false, count: 3 });
+  });
+
+  it("場面の準備中に作業場が替わったらその場面も後続も起動しない", async () => {
+    setNodes("静けさ");
+    let current = true;
+    h.buildIntentDriftPayload.mockImplementationOnce(async () => {
+      current = false;
+      return { sceneText: "t", inputHash: "h" };
+    });
+    await runIntentDriftCheck(
+      { type: "project" },
+      { canDispatch: () => current },
+    );
+    expect(h.runPostEffect).not.toHaveBeenCalled();
+    expect(h.buildIntentDriftPayload).toHaveBeenCalledTimes(1);
   });
 
   it("isCancelled が true を返したら残りシーンを起動しない", async () => {

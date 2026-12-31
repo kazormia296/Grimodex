@@ -95,13 +95,18 @@ export function useDetailValueSave({
       (await listValuesByEntry(entryId)).find(
         (row) => row.value.definitionId === definitionId,
       )?.value ?? { value: "", version: null },
-    write: (value, version) =>
-      upsertValue(
+    write: async (value, version) => {
+      const row = await upsertValue(
         entryId,
         definitionId,
         value,
         version === null ? undefined : { baseVersion: version },
-      ),
+      );
+      // upsertValue は書込み後に再読する。自分が書いた版以外は再試行の土台にしない。
+      if (row?.version !== (version ?? 0) + 1)
+        return { supersededBy: row ?? null };
+      return row;
+    },
     isConflict: (error) => error instanceof DetailValueVersionConflictError,
     normalize: (stored) =>
       definition.fieldType === "text"
@@ -124,7 +129,7 @@ interface DetailRowSaveOptions {
     version: number | null,
     baseValue: string | null,
     opts?: { preexistingDraft?: boolean },
-  ) => Promise<DetailValueBase>;
+  ) => Promise<DetailValueBase | { supersededBy: DetailValueBase | null }>;
   isConflict: (error: unknown) => boolean;
   normalize: (value: string | null) => string | null;
   onSaved?: (row: DetailValueBase) => void;
@@ -163,13 +168,14 @@ export function useDetailRowSave({
   const baseRef = useRef<
     DetailValueBase & {
       conflicted?: boolean;
+      interruptedComparison?: CodexDetailDefinition;
       seenValue?: string | null;
       seenMissing?: boolean;
     }
   >(initial);
   const editGeneration = useRef(0);
   const retired = useRef(false);
-  const comparing = useRef<symbol | null>(null);
+  const comparing = useRef<{ definition: CodexDetailDefinition } | null>(null);
 
   const show = (next: string) => {
     valueRef.current = next;
@@ -234,7 +240,11 @@ export function useDetailRowSave({
           );
         },
       );
-      baseRef.current = saved;
+      if ("supersededBy" in saved) return conflict(saved.supersededBy);
+      const { interruptedComparison } = baseRef.current;
+      baseRef.current = interruptedComparison
+        ? { ...saved, interruptedComparison }
+        : saved;
       onSaved?.(saved);
     },
     2000,
@@ -242,12 +252,15 @@ export function useDetailRowSave({
       onActivate: () => {
         retired.current = false;
         if (baseRef.current.conflicted) pauseForConflict();
+        else if (baseRef.current.interruptedComparison) void compare();
       },
       onRetire: () => {
         retired.current = true;
-        // 段階の削除で帯を表示できなくなる。比較中の欄も layout cleanup で競合になる。
+        // 段階の削除で帯を表示できなくなる。比較中でも削除が確かなら知らせる。
         if (
-          (baseRef.current.conflicted || conflicted) &&
+          (baseRef.current.conflicted ||
+            conflicted ||
+            baseRef.current.interruptedComparison) &&
           status() !== "clean" &&
           isPhaseRemoved?.()
         ) {
@@ -257,12 +270,24 @@ export function useDetailRowSave({
     },
   );
   const { schedule, flush, pause, resume, cancel, status } = autoSave;
-  const compare = useEffectEvent(async () => {
+  const compare = async () => {
     // 既に帯がある欄の見た値は「保持」で再確認するまで進めない。
     if (conflicted || baseRef.current.conflicted) return;
-    const request = Symbol();
+    const request = {
+      definition: baseRef.current.interruptedComparison ?? definition,
+    };
     comparing.current = request;
     pause();
+    // pause 中なので追加入力は書かず、進行中の保存が土台を更新するまで待つ。
+    if (status() === "saving") {
+      await flush().catch(() => {});
+      if (
+        comparing.current !== request ||
+        retired.current ||
+        baseRef.current.conflicted
+      )
+        return;
+    }
     const [entry, current, latest] = await Promise.all([
       getCodexEntry(definition.projectId, entryId),
       getDefinition(definition.id),
@@ -272,11 +297,13 @@ export function useDetailRowSave({
     comparing.current = null;
     const base = baseRef.current;
     if (base.conflicted) return;
+    const expected = request.definition;
     if (
       !entry ||
-      current?.fieldType !== definition.fieldType ||
-      current.typeSlug !== definition.typeSlug ||
-      current.projectId !== definition.projectId ||
+      entry.type !== expected.typeSlug ||
+      current?.fieldType !== expected.fieldType ||
+      current.typeSlug !== expected.typeSlug ||
+      current.projectId !== expected.projectId ||
       !latest ||
       !!latest.missing !== !!base.missing ||
       normalize(latest.value) !== normalize(base.value)
@@ -287,23 +314,29 @@ export function useDetailRowSave({
     }
     baseRef.current = latest;
     resume();
-  });
+  };
+  const compareOnNotification = useEffectEvent(compare);
   useLayoutEffect(() => {
     if (!draftKey) return;
     const close = registerDetailTarget({
       key: draftKey,
       entryId,
+      definitionId: definition.id,
       dirty: () => status() !== "clean",
-      compare: () => void compare(),
+      compare: () => void compareOnNotification(),
     });
     return () => {
       if (comparing.current) {
+        // 外れている間は停止したまま、戻った欄で元の定義・土台と比べ直す。
+        baseRef.current = {
+          ...baseRef.current,
+          interruptedComparison: comparing.current.definition,
+        };
         comparing.current = null;
-        baseRef.current = { ...baseRef.current, conflicted: true };
       }
       close();
     };
-  }, [draftKey, entryId, status]);
+  }, [draftKey, entryId, definition.id, status]);
 
   const seenReload = useRef(reloadNonce);
   const reloadClean = useEffectEvent(async (current: () => boolean) => {
@@ -362,6 +395,7 @@ export function useDetailRowSave({
       replace(local.value ?? "");
       schedule();
       if (base.conflicted) pauseForConflict();
+      else if (base.interruptedComparison) void compare();
       else void flush().catch(() => {});
     },
   });

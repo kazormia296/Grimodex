@@ -30,6 +30,29 @@ import type { TimelapseDocumentRef } from "@/features/timelapse/documentCoverage
 import type { QuiescenceProviderFlushOptions } from "@/lib/quiescenceProviders";
 import { GridCardSkeletonList } from "@/components/ui/skeleton-patterns";
 
+function readSnippetTags(raw: string | null) {
+  if (raw === null) return { tags: [], invalid: false };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { tags: [], invalid: true };
+  }
+  if (!Array.isArray(parsed)) return { tags: [], invalid: true };
+
+  const tags = parsed.flatMap((item: unknown) => {
+    // チャットからの抽出ではタグ名だけの配列も保存される。
+    const tag = typeof item === "string" ? { name: item } : item;
+    if (!tag || typeof tag !== "object" || !("name" in tag)) return [];
+    const { name } = tag;
+    const color = "color" in tag ? tag.color : null;
+    if (typeof name !== "string" || !name.trim()) return [];
+    if (color !== null && typeof color !== "string") return [];
+    return [{ name, color }];
+  });
+  return { tags, invalid: tags.length !== parsed.length };
+}
+
 export function SnippetPanel() {
   const { t } = useTranslation();
 
@@ -532,6 +555,9 @@ export function SnippetPanel() {
                   }}
                 >
                   {filteredEntries.map((snippet, idx) => {
+                    const { tags, invalid } = readSnippetTags(
+                      snippet.tagsCache,
+                    );
                     const sceneName = snippet.sceneId
                       ? nodes.find((n) => n.id === snippet.sceneId)?.title
                       : null;
@@ -640,16 +666,11 @@ export function SnippetPanel() {
                               {sceneName}
                             </button>
                           )}
-                          {snippet.tagsCache && (
+                          {(tags.length > 0 || invalid) && (
                             <div className="mt-1 flex flex-wrap gap-1">
-                              {(
-                                JSON.parse(snippet.tagsCache) as {
-                                  name: string;
-                                  color: string | null;
-                                }[]
-                              ).map((tag) => (
+                              {tags.map((tag, index) => (
                                 <span
-                                  key={tag.name}
+                                  key={`${index}:${tag.name}`}
                                   className="inline-block rounded-full px-1.5 py-0.5 text-[10px] text-white"
                                   style={{
                                     backgroundColor: tag.color ?? "#888888",
@@ -658,6 +679,15 @@ export function SnippetPanel() {
                                   {tag.name}
                                 </span>
                               ))}
+                              {invalid && (
+                                <span
+                                  role="status"
+                                  className="text-[10px] text-destructive"
+                                >
+                                  {t("snippets.detail.tagsLabel")}:{" "}
+                                  {t("common.error")}
+                                </span>
+                              )}
                             </div>
                           )}
                         </div>

@@ -31,6 +31,7 @@ import { ManageFieldsDialog } from "./ManageFieldsDialog";
 import { usePhaseOverrideSave } from "./usePhaseOverrideSave";
 import { FormFieldSkeletonList } from "@/components/ui/skeleton-patterns";
 import { useProjectStore } from "@/features/project/projectStore";
+import { registerDetailValues } from "@/features/concurrency/externalWriteFeedRead";
 import { subscribeExternalWrites } from "@/features/concurrency/externalWriteListReloads";
 import {
   openExternalWriteTargets,
@@ -544,6 +545,15 @@ function EntryDetailsSection({
       return [...next.values()];
     });
   }, [loaded, conflicts, entry.id, phaseId]);
+  const [byValueId, setByValueId] = useState<Map<string, string>>();
+  useLayoutEffect(() => {
+    if (!byValueId) return;
+    return registerDetailValues({
+      projectId: entry.projectId,
+      entryId: entry.id,
+      byValueId,
+    });
+  }, [entry.projectId, entry.id, byValueId]);
   const [valuesMap, setValuesMap] = useState<Map<string, string>>(new Map());
   const [valueVersions, setValueVersions] = useState(
     new Map<string, number | null>(),
@@ -589,10 +599,13 @@ function EntryDetailsSection({
       setLoaded(defs);
       const map = new Map<string, string>();
       const versions = new Map<string, number>();
+      const ids = new Map<string, string>();
       vals.forEach((v: DetailValueWithDefinition) => {
+        ids.set(v.value.id, v.value.definitionId);
         map.set(v.value.definitionId, v.value.value ?? "");
         versions.set(v.value.definitionId, v.value.version);
       });
+      setByValueId(ids);
       setValuesMap(map);
       setValueVersions(versions);
     },
