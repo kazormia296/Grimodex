@@ -142,7 +142,11 @@ async function storedAliases(id: string): Promise<{
  * aliases だけを旧データの値に置く。native の接続と競合しないよう子プロセスで開き、
  * 書いたらすぐ閉じる。作成の経路で作った行の指紋とは食い違わせない。
  */
-async function createLegacyEntry(name: string, raw: string): Promise<string> {
+async function createLegacyEntry(
+  name: string,
+  raw: string,
+  excludedRaw = "[]",
+): Promise<string> {
   const template = await createEntry(name);
   const id = crypto.randomUUID();
   const db = await openSqliteInChildProcess(join(workspacePath, "grimodex.db"));
@@ -158,8 +162,10 @@ async function createLegacyEntry(name: string, raw: string): Promise<string> {
       )
       .run(id, template);
     await db
-      .prepare("UPDATE codex_entries SET aliases = ? WHERE id = ?")
-      .run(raw, id);
+      .prepare(
+        "UPDATE codex_entries SET aliases = ?, excluded_aliases = ? WHERE id = ?",
+      )
+      .run(raw, excludedRaw, id);
   } finally {
     await db.close();
   }
@@ -182,7 +188,8 @@ async function createEntry(name: string): Promise<string> {
 
 it("混在の列の項目は、複製すると画面の文字で写り、元の行は変わらない", async () => {
   const legacy = '["別名",1,true]';
-  const id = await createLegacyEntry("複製元", legacy);
+  const excludedLegacy = '["除外",2,false]';
+  const id = await createLegacyEntry("複製元", legacy, excludedLegacy);
   const { useCodexStore } = await renderer("@/features/codex/codexStore");
   await useCodexStore.getState().loadEntries({ propagateError: true });
   const { buildDuplicateCodexEntry } = await renderer(
@@ -190,6 +197,7 @@ it("混在の列の項目は、複製すると画面の文字で写り、元の�
   );
   const payload = await buildDuplicateCodexEntry(projectId, id);
   expect(payload.aliases).toBe('["別名","1","true"]');
+  expect(payload.excludedAliases).toBe('["除外","2","false"]');
   const { createCodexEntry, listCodexEntries } = await renderer(
     "@/features/codex/api",
   );
@@ -200,7 +208,10 @@ it("混在の列の項目は、複製すると画面の文字で写り、元の�
     childrenBudget: "compact",
     ...payload,
   });
-  expect((await storedAliases(id)).aliases).toBe(legacy);
+  expect(await storedAliases(id)).toMatchObject({
+    aliases: legacy,
+    excludedAliases: excludedLegacy,
+  });
   const copies = (await listCodexEntries(projectId)).filter(
     (entry: { name: string }) => entry.name === "複製元 (copy)",
   );
@@ -228,9 +239,44 @@ it("読めない列の項目は、複製が native に断られ、項目は増�
       childrenBudget: "compact",
       ...payload,
     }),
-  ).rejects.toThrow();
+  ).rejects.toThrow("aliases must be a JSON array of strings");
   const copies = (await listCodexEntries(projectId)).filter(
     (entry: { name: string }) => entry.name === "読めない元 (copy)",
   );
   expect(copies).toHaveLength(0);
 });
+
+it.each([
+  { label: "null が混じる", raw: '["別名",null]' },
+  { label: "オブジェクトが混じる", raw: '["別名",{"a":1}]' },
+  { label: "配列でない", raw: '{"x":true}' },
+])(
+  "$label 列の項目は、複製が native に断られ、項目は増えない",
+  async ({ raw }) => {
+    const name = `断る元 ${raw}`;
+    const id = await createLegacyEntry(name, raw);
+    const { useCodexStore } = await renderer("@/features/codex/codexStore");
+    await useCodexStore.getState().loadEntries({ propagateError: true });
+    const { buildDuplicateCodexEntry } = await renderer(
+      "@/features/codex/buildDuplicateCodexEntry",
+    );
+    const payload = await buildDuplicateCodexEntry(projectId, id);
+    expect(payload.aliases).toBe(raw);
+    const { createCodexEntry, listCodexEntries } = await renderer(
+      "@/features/codex/api",
+    );
+    await expect(
+      createCodexEntry({
+        id: crypto.randomUUID(),
+        projectId,
+        contextMode: "mentioned",
+        childrenBudget: "compact",
+        ...payload,
+      }),
+    ).rejects.toThrow("aliases must be a JSON array of strings");
+    const copies = (await listCodexEntries(projectId)).filter(
+      (entry: { name: string }) => entry.name === `${name} (copy)`,
+    );
+    expect(copies).toHaveLength(0);
+  },
+);
